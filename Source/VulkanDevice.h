@@ -40,6 +40,7 @@
 #include "Queues.h"
 #include "GlobalUniform.h"
 #include "RasterizedDataCollector.h"
+#include "VolumetricSmoke.h"
 #include "Framebuffers.h"
 #include "MemoryAllocator.h"
 #include "TextureManager.h"
@@ -475,6 +476,7 @@ private:
     std::shared_ptr<RhiRasterOverlayPass>   rhiRasterOverlayPass;
 
     std::vector<RasterizedDataCollector::DrawInfo> smokeDraws;
+    std::vector<VolumetricSmokePuff>             compactedVolumetricSmokePuffs;
     std::vector<RasterizedDataCollector::DrawInfo> particleDraws;
 
     std::shared_ptr<RhiDecalPass>           rhiDecalPass;

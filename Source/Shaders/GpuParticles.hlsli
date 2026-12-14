@@ -27,6 +27,8 @@
 #define GPU_PARTICLE_MODE_GLOW_ORB      6u
 #define GPU_PARTICLE_MODE_COUNT         7u
 
+#define GPU_PARTICLE_TLAS_INSTANCE_ID   2u
+
 #define GPU_PARTICLE_BUCKET_SPARK           0u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA 1u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ADD   2u
@@ -379,6 +381,132 @@ uint gpuParticleSelectBucket(uint mode, uint flags)
         return GPU_PARTICLE_BUCKET_LIQUID;
     }
     return GPU_PARTICLE_BUCKET_DEBRIS_3D;
+}
+
+struct ShParticleAabb
+{
+    float minX;
+    float minY;
+    float minZ;
+    float maxX;
+    float maxY;
+    float maxZ;
+};
+
+ShParticleAabb gpuMakeInactiveParticleAabb()
+{
+    const float qnan = asfloat(0x7FC00000u);
+    ShParticleAabb aabb;
+    aabb.minX = qnan;
+    aabb.minY = qnan;
+    aabb.minZ = qnan;
+    aabb.maxX = qnan;
+    aabb.maxY = qnan;
+    aabb.maxZ = qnan;
+    return aabb;
+}
+
+ShParticleAabb gpuComputeParticleAabb(const ShGpuParticle p, const float3 camPos, const float3 worldUp)
+{
+    if (p.velAndLife.w <= 0.0 || p.posAndAge.w >= p.velAndLife.w ||
+        !all(isfinite(p.posAndAge.xyz)) || !all(isfinite(p.velAndLife.xyz)))
+    {
+        return gpuMakeInactiveParticleAabb();
+    }
+
+    const uint mode = min(p.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
+    const uint flags = p.meta.x >> 8u;
+    const bool isResting = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u;
+    const uint curMedium = gpuParticleGetMedium(flags);
+    const bool isInLiquid =
+        (curMedium != GPU_PARTICLE_MEDIUM_AIR) && (curMedium != GPU_PARTICLE_MEDIUM_UNINITIALIZED);
+    const bool isFloatingInLiquid = ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u) && isInLiquid;
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
+    const bool settledStain =
+        mode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
+        (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
+        (isResting || stainedOnce);
+
+    const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
+    const float endFade = isFloatingInLiquid
+        ? smoothstep(1.0, 0.15, lifeFrac)
+        : (settledStain ? smoothstep(1.0, 0.35, lifeFrac) : smoothstep(1.0, 0.78, lifeFrac));
+    const float colA = lerp(p.colorStart.a, p.colorEnd.a, lifeFrac) * endFade;
+    if (colA <= 1e-4 || !isfinite(colA))
+    {
+        return gpuMakeInactiveParticleAabb();
+    }
+
+    const float sizeFade = settledStain ? lerp(1.0, 0.35, smoothstep(0.45, 1.0, lifeFrac)) : 1.0;
+    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
+    if (!isfinite(curSize))
+    {
+        return gpuMakeInactiveParticleAabb();
+    }
+
+    float3 center = p.posAndAge.xyz;
+    float3 extent = (float3)0.01;
+    const float3 upDir = dot(worldUp, worldUp) > 0.25 ? safeNormalize(worldUp) : float3(0.0, 0.0, 1.0);
+    const float camDist = all(isfinite(camPos)) ? max(length(center - camPos), 0.1) : 1.0;
+
+    if (mode == GPU_PARTICLE_MODE_SPARK)
+    {
+        const float3 vel = isResting ? (float3)0.0 : p.velAndLife.xyz;
+        const float baseRadius = 0.5 * curSize;
+        const float halfThick = max(baseRadius, min(camDist / 720.0, 0.05));
+        const float halfLen = max(halfThick, baseRadius + 0.5 * length(vel) * max(p.sizeAndStretch.z, 0.0));
+        const float velLen = length(vel);
+        const float3 axis = velLen > 1e-3 ? (vel / velLen) : float3(1.0, 0.0, 0.0);
+        extent = abs(axis) * halfLen + (float3)(halfThick * 1.25);
+    }
+    else if (mode == GPU_PARTICLE_MODE_DEBRIS_3D)
+    {
+        extent = (float3)max(0.88 * curSize, 0.005);
+    }
+    else if (mode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        extent = (float3)max(0.58 * curSize, 0.005);
+    }
+    else if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE)
+    {
+        float renderSize = curSize;
+        if ((flags & GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE) != 0u)
+        {
+            const float distScale = (camDist < 0.5) ? 1.08 : (1.0 + camDist * 0.16);
+            renderSize = curSize * distScale;
+            if (isResting && renderSize > curSize)
+            {
+                center += upDir * (0.5 * (renderSize - curSize));
+            }
+        }
+        extent = (float3)max(0.75 * renderSize, 0.005) + abs(upDir) * 0.025;
+    }
+    else if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        const float3 vel = isResting ? (float3)0.0 : p.velAndLife.xyz;
+        const float r = max(1.5 * curSize + 0.25 * length(vel) * max(p.sizeAndStretch.z, 0.0), 0.01);
+        extent = (float3)r + abs(upDir) * 0.025;
+    }
+    else
+    {
+        extent = (float3)max(0.75 * curSize, 0.005);
+    }
+
+    const float3 bMin = center - extent;
+    const float3 bMax = center + extent;
+    if (!all(isfinite(bMin)) || !all(isfinite(bMax)))
+    {
+        return gpuMakeInactiveParticleAabb();
+    }
+
+    ShParticleAabb aabb;
+    aabb.minX = bMin.x;
+    aabb.minY = bMin.y;
+    aabb.minZ = bMin.z;
+    aabb.maxX = bMax.x;
+    aabb.maxY = bMax.y;
+    aabb.maxZ = bMax.z;
+    return aabb;
 }
 
 #endif

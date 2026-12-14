@@ -46,6 +46,7 @@ struct ParticleSimParams_BT
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> screenHitCounters;
 [[vk::binding(12, 0)]] RWStructuredBuffer<uint> liquidWaveImpulseCounter;
 [[vk::binding(13, 0)]] RWStructuredBuffer<ShLiquidWaveImpulse> liquidWaveImpulseBuffer;
+[[vk::binding(14, 0)]] RWStructuredBuffer<ShParticleAabb> particleAabbs;
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
@@ -589,6 +590,7 @@ void appendParticleToBucket(uint slot, uint mode, uint flags, uint maxParticles)
 void killParticleSlot(const uint slot)
 {
     particlePool[slot] = (ShGpuParticle)0;
+    particleAabbs[slot] = gpuMakeInactiveParticleAabb();
 }
 
 void emitShatterAndReplaceWithChild0(
@@ -636,10 +638,12 @@ void emitShatterAndReplaceWithChild0(
         }
     }
 
-    particlePool[slot] = gpuMakeShatterDroplet(
+    const ShGpuParticle child0 = gpuMakeShatterDroplet(
         hitPos, hitNormal, worldUp, parentSize, basePhi, 0u,
         parentP.colorStart, parentP.colorEnd, childModeAndFlags,
         parentP.meta.y, parentP.meta.z, evtSeed);
+    particlePool[slot] = child0;
+    particleAabbs[slot] = gpuComputeParticleAabb(child0, globalUniform.cameraPosition.xyz, worldUp);
     appendParticleToBucket(slot, mode, cleanChildFlags, simParams.counts.x);
 }
 
@@ -937,6 +941,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     ShGpuParticle p = particlePool[slot];
     if (p.velAndLife.w <= 0.0 || p.posAndAge.w >= p.velAndLife.w)
     {
+        particleAabbs[slot] = gpuMakeInactiveParticleAabb();
         return;
     }
 
@@ -1262,6 +1267,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.spinData.w = asfloat(attachMeta.y);
     p.stainConfig = stainConfig;
     particlePool[slot] = p;
+    particleAabbs[slot] = gpuComputeParticleAabb(
+        p, globalUniform.cameraPosition.xyz, safeNormalize(simParams.worldUpAndDt.xyz));
 
     appendParticleToBucket(slot, mode, flags, maxParticles);
 }

@@ -1138,16 +1138,28 @@ namespace
 
 void FillVolumetricSmokeInputs(const RasterizedDataCollector *collector,
                                QrSmokeRenderMode smokeRenderMode,
+                               std::vector<VolumetricSmokePuff> &compactedOut,
                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
 {
-    if (collector == nullptr)
+    compactedOut.clear();
+    sky.volumetricSmokePuffs = nullptr;
+    sky.volumetricSmokePuffCount = 0u;
+    sky.volumetricSmokeEnabled = (smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
+    sky.volumetricSmokeCompacted = false;
+    if (collector == nullptr || !sky.volumetricSmokeEnabled)
     {
         return;
     }
-    const std::vector<VolumetricSmokePuff> &puffs = collector->GetVolumetricSmokePuffs();
-    sky.volumetricSmokePuffs = puffs.empty() ? nullptr : puffs.data();
-    sky.volumetricSmokePuffCount = static_cast<uint32_t>(puffs.size());
-    sky.volumetricSmokeEnabled = (smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
+    const std::vector<VolumetricSmokePuff> &rawPuffs = collector->GetVolumetricSmokePuffs();
+    if (rawPuffs.empty())
+    {
+        return;
+    }
+    CompactVolumetricSmokePuffs(
+        rawPuffs.data(), static_cast<uint32_t>(rawPuffs.size()), compactedOut);
+    sky.volumetricSmokePuffs = compactedOut.empty() ? nullptr : compactedOut.data();
+    sky.volumetricSmokePuffCount = static_cast<uint32_t>(compactedOut.size());
+    sky.volumetricSmokeCompacted = true;
 }
 
 }
@@ -2664,7 +2676,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         std::lock_guard<std::mutex> lock(fogAndSmokeMutex);
         localSmokeRenderMode = smokeRenderMode;
     }
-    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode, sky);
+    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode, compactedVolumetricSmokePuffs, sky);
 
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());

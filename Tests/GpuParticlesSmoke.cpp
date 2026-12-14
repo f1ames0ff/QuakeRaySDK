@@ -15,6 +15,29 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
+#include <qray/qray.h>
+#include <qray/gpu_context.h>
+
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #define NOMINMAX
+    #include <process.h>
+    #include <windows.h>
+#else
+    #include <X11/Xlib.h>
+    #undef None
+    #undef Success
+    #undef Always
+    #undef Bool
+    #undef True
+    #undef False
+    #undef Status
+    #undef Convex
+    #undef Complex
+    #undef TileShape
+    #include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -22,6 +45,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -2757,6 +2782,1476 @@ void RunLiquidSplashApiSmokeTest(
     }
 }
 
+uint16_t FloatToHalfBits(float value)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = int32_t((bits >> 23u) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0)
+    {
+        return uint16_t(sign);
+    }
+    if (exp >= 31)
+    {
+        return uint16_t(sign | 0x7C00u);
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
+}
+
+std::vector<std::array<float, 6>> ReadbackParticleAabbs(nvrhi::IDevice *dev,
+                                                        nvrhi::IBuffer *aabbBuf,
+                                                        uint32_t count)
+{
+    nvrhi::BufferDesc sd;
+    sd.byteSize = uint64_t(count) * sizeof(float) * 6u;
+    sd.cpuAccess = nvrhi::CpuAccessMode::Read;
+    sd.debugName = "aabbReadbackStage";
+    nvrhi::BufferHandle stage = dev->createBuffer(sd);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(stage, 0u, aabbBuf, 0u, sd.byteSize);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    const auto *mapped = static_cast<const std::array<float, 6> *>(
+        dev->mapBuffer(stage, nvrhi::CpuAccessMode::Read));
+    Require(mapped != nullptr, "map AABB readback buffer");
+    std::vector<std::array<float, 6>> out(mapped, mapped + count);
+    dev->unmapBuffer(stage);
+    return out;
+}
+
+uint32_t CountColor0LitPixels(nvrhi::IDevice *dev, nvrhi::ITexture *color0)
+{
+    nvrhi::TextureDesc sd = color0->getDesc();
+    sd.isRenderTarget = false;
+    sd.keepInitialState = false;
+    auto stage = dev->createStagingTexture(sd, nvrhi::CpuAccessMode::Read);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyTexture(stage, nvrhi::TextureSlice(), color0, nvrhi::TextureSlice());
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0u;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(stage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, "map color0 for discard check");
+    uint32_t lit = 0u;
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const float sum = HalfToFloat(row[x * 4u + 0u]) +
+                              HalfToFloat(row[x * 4u + 1u]) +
+                              HalfToFloat(row[x * 4u + 2u]);
+            if (sum > 0.05f)
+            {
+                lit++;
+            }
+        }
+    }
+    dev->unmapStagingTexture(stage);
+    return lit;
+}
+
+nvrhi::TextureHandle CreateSyntheticGlassFilterTex(nvrhi::IDevice *dev, float paneDepth, float maskAlpha)
+{
+    nvrhi::TextureDesc td;
+    td.width = 64u;
+    td.height = 64u;
+    td.format = nvrhi::Format::RGBA16_FLOAT;
+    td.isShaderResource = true;
+    td.keepInitialState = true;
+    td.initialState = nvrhi::ResourceStates::ShaderResource;
+    td.debugName = "syntheticGlassFilterTex";
+    nvrhi::TextureHandle tex = dev->createTexture(td);
+
+    std::vector<uint16_t> pixels(size_t(64u) * 64u * 4u);
+    const uint16_t hx = FloatToHalfBits(0.0f);
+    const uint16_t hy = FloatToHalfBits(0.0f);
+    const uint16_t hz = FloatToHalfBits(paneDepth);
+    const uint16_t ha = FloatToHalfBits(maskAlpha);
+    for (size_t i = 0; i < size_t(64u) * 64u; i++)
+    {
+        pixels[i * 4u + 0u] = hx;
+        pixels[i * 4u + 1u] = hy;
+        pixels[i * 4u + 2u] = hz;
+        pixels[i * 4u + 3u] = ha;
+    }
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->writeTexture(tex, 0u, 0u, pixels.data(), 64u * 8u);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return tex;
+}
+
+nvrhi::BufferHandle CreateGlassTestUniform(nvrhi::IDevice *dev, uint32_t glassParticlesBits)
+{
+    nvrhi::BufferDesc ud;
+    ud.byteSize = sizeof(ShGlobalUniform);
+    ud.isConstantBuffer = true;
+    ud.keepInitialState = true;
+    ud.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    nvrhi::BufferHandle buf = dev->createBuffer(ud);
+
+    ShGlobalUniform gu = {};
+    const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+    gu.cameraPosition[0] = camPos[0];
+    gu.cameraPosition[1] = camPos[1];
+    gu.cameraPosition[2] = camPos[2];
+    qray::Matrix::GetViewMatrix(gu.view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::Inverse(gu.invView, gu.view);
+    qray::Matrix::MakeProjectionMatrix(gu.projection, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Inverse(gu.invProjection, gu.projection);
+    gu.renderWidth = 64.0f;
+    gu.renderHeight = 64.0f;
+    gu.upscaledRenderWidth = 64.0f;
+    gu.upscaledRenderHeight = 64.0f;
+    gu.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
+    gu.worldUpVector[1] = 1.0f;
+    gu.instanceGeomInfoOffset[0] = 0;
+    gu.instanceGeomCount[0] = 1;
+    gu.glassParticles = glassParticlesBits;
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(buf, &gu, sizeof(gu));
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return buf;
+}
+
+void VerifyAabbAndGlassMaskDiscard(nvrhi::IDevice *dev,
+                                   qray::rhi::RhiFrameContext &frameCtx,
+                                   qray::rhi::RhiTextureTable &texTable,
+                                   const qray::RhiGpuParticlePass::CreateInfo &ci,
+                                   const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass pass;
+    Require(pass.Create(ci), "Create AABB/discard test pass");
+    pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    nvrhi::TextureHandle glassTex = CreateSyntheticGlassFilterTex(dev, 3.0f, 4.5f);
+    nvrhi::BufferHandle glassUniform = CreateGlassTestUniform(dev, 2u);
+    const auto vb = MakeSmokeVertexData(r);
+
+    float view[16] = {}, proj[16] = {}, viewProj[16] = {};
+    const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+    qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Multiply(viewProj, view, proj);
+
+    auto buildBurst = [](float zPos, float life)
+    {
+        qray::RhiGpuParticlePass::SpawnSubmission s = {};
+        s.burst.origin = { { 0.0f, 1.0f, zPos } };
+        s.burst.direction = { { 0.0f, 0.0f, 1.0f } };
+        s.burst.count = 8u;
+        s.burst.speedMin = 0.0f;
+        s.burst.speedMax = 0.0f;
+        s.burst.sizeStartMin = 0.9f;
+        s.burst.sizeStartMax = 0.9f;
+        s.burst.sizeEndScale = 1.0f;
+        s.burst.lifetimeMin = life;
+        s.burst.lifetimeMax = life;
+        s.burst.colorStart = { { 1.0f, 0.1f, 0.1f, 1.0f } };
+        s.burst.colorEnd = { { 1.0f, 0.1f, 0.1f, 1.0f } };
+        s.burst.emission = 6.0f;
+        s.burst.material = QR_NO_MATERIAL;
+        s.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+        s.burst.flags = QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+        return s;
+    };
+
+    auto stepRender = [&](uint32_t fi, const qray::RhiGpuParticlePass::SpawnSubmission *sp, uint32_t spCount,
+                          float dt, nvrhi::ITexture *gTex)
+    {
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+        cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+        cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = glassUniform;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = sp;
+        si.spawnCount = spCount;
+        si.dt = dt;
+        si.worldUp[1] = 1.0f;
+        std::memcpy(si.cameraPos, camPos, sizeof(camPos));
+        Require(pass.Simulate(cmd, si), "AABB/discard Simulate");
+
+        qray::RhiGpuParticlePass::RenderInputs ri = {};
+        ri.frameIndex = fi;
+        ri.pFramebuffer = r.framebuffer;
+        ri.pPingLfShTexture = r.pingSh;
+        ri.pPingLfCocgTexture = r.pingCocg;
+        ri.pQ2GlassFilterTexture = gTex;
+        ri.pUniformBuffer = glassUniform;
+        ri.pTopLevel = r.tlas;
+        ri.pLightSet = r.lightSet;
+        ri.pRayStatsSet = r.rayStatsSet;
+        ri.pViewProj = viewProj;
+        ri.width = 64u;
+        ri.height = 64u;
+        ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+        ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+        pass.Render(cmd, ri);
+        frameCtx.EndSlot(fi);
+        dev->waitForIdle();
+    };
+
+    const auto behindBurst = buildBurst(0.0f, 0.05f);
+    stepRender(0u, &behindBurst, 1u, 0.01f, glassTex);
+    Require(pass.GetLastSimulatedAabbCount() >= 8u, "Expected active AABB count >= 8");
+    const auto pool = ReadbackParticlePool(dev, pass);
+    const auto aabbs = ReadbackParticleAabbs(dev, pass.GetAabbBuffer(), 8u);
+    for (uint32_t i = 0u; i < 8u; i++)
+    {
+        const auto &b = aabbs[i];
+        const float px = pool[i].posAndAge[0];
+        const float py = pool[i].posAndAge[1];
+        const float pz = pool[i].posAndAge[2];
+        Require(std::isfinite(b[0]) && std::isfinite(b[3]) && b[0] < b[3], "Active AABB invalid X");
+        Require(b[0] <= px && px <= b[3] && b[1] <= py && py <= b[4] && b[2] <= pz && pz <= b[5],
+                "Active AABB does not enclose particle position");
+    }
+    Require(CountColor0LitPixels(dev, r.color0) == 0u,
+            "Behind-glass GPU particle was not discarded by glassMask");
+
+    stepRender(1u, nullptr, 0u, 0.08f, glassTex);
+    const uint32_t deadCount = pass.GetLastSimulatedAabbCount();
+    if (deadCount >= 8u)
+    {
+        const auto deadAabbs = ReadbackParticleAabbs(dev, pass.GetAabbBuffer(), 8u);
+        for (uint32_t i = 0u; i < 8u; i++)
+        {
+            Require(std::isnan(deadAabbs[i][0]), "Expired particle slot did not receive NaN AABB");
+        }
+    }
+
+    pass.RequestReset();
+    const auto frontBurst = buildBurst(2.5f, 5.0f);
+    stepRender(0u, &frontBurst, 1u, 0.01f, glassTex);
+    Require(CountColor0LitPixels(dev, r.color0) > 0u,
+            "In-front-of-glass GPU particle was incorrectly discarded");
+    pass.ReleaseTargets();
+}
+
+void E2eOpenFile(const char *path, void *, const void **data, uint32_t *size, void **fileHandle)
+{
+    *data = nullptr;
+    *size = 0;
+    *fileHandle = nullptr;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+    {
+        return;
+    }
+    const std::streamsize length = file.tellg();
+    if (length <= 0)
+    {
+        return;
+    }
+    auto *blob = new std::vector<uint8_t>(size_t(length));
+    file.seekg(0);
+    file.read(reinterpret_cast<char *>(blob->data()), length);
+    if (!file)
+    {
+        delete blob;
+        return;
+    }
+    *data = blob->data();
+    *size = uint32_t(blob->size());
+    *fileHandle = blob;
+}
+
+void E2eCloseFile(void *fileHandle, void *)
+{
+    delete static_cast<std::vector<uint8_t> *>(fileHandle);
+}
+
+void CheckQrOk(QrResult result, const char *what)
+{
+    if (result != QR_SUCCESS)
+    {
+        throw std::runtime_error(std::string(what) + ": " + qrGetResultDescription(result));
+    }
+}
+
+struct E2eTempConfig
+{
+    std::filesystem::path path;
+    ~E2eTempConfig()
+    {
+        if (!path.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+    bool Create()
+    {
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        path = std::filesystem::temp_directory_path() /
+               ("qray_gpu_particle_rr_" + std::to_string(pid) + ".cfg");
+        std::ofstream out(path, std::ios::trunc);
+        if (!out)
+        {
+            return false;
+        }
+        out << "vulkanvalidation\n";
+        return static_cast<bool>(out);
+    }
+};
+
+struct E2eWindow
+{
+    static constexpr uint32_t kW = 640u;
+    static constexpr uint32_t kH = 360u;
+#ifdef _WIN32
+    HWND handle = nullptr;
+#else
+    Display *display = nullptr;
+    ::Window handle = 0;
+#endif
+    ~E2eWindow()
+    {
+#ifdef _WIN32
+        if (handle != nullptr)
+        {
+            DestroyWindow(handle);
+        }
+#else
+        if (display != nullptr)
+        {
+            if (handle != 0)
+            {
+                XDestroyWindow(display, handle);
+            }
+            XCloseDisplay(display);
+        }
+#endif
+    }
+    bool Create()
+    {
+#ifdef _WIN32
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"QuakeRayGpuParticleReflRefrTest";
+        if (RegisterClassExW(&wc) == 0)
+        {
+            return false;
+        }
+        handle = CreateWindowExW(0, wc.lpszClassName, L"QuakeRay GPU particle refl/refr test",
+                                 WS_OVERLAPPEDWINDOW, -32000, -32000, kW, kH,
+                                 nullptr, nullptr, wc.hInstance, nullptr);
+        return handle != nullptr;
+#else
+        display = XOpenDisplay(nullptr);
+        if (display == nullptr)
+        {
+            return false;
+        }
+        XSetWindowAttributes attrs = {};
+        attrs.override_redirect = 1;
+        handle = XCreateWindow(display, DefaultRootWindow(display),
+                               -32000, -32000, kW, kH, 0,
+                               CopyFromParent, InputOutput, CopyFromParent,
+                               CWOverrideRedirect, &attrs);
+        if (handle == 0)
+        {
+            return false;
+        }
+        XMapWindow(display, handle);
+        XSync(display, 0);
+        return true;
+#endif
+    }
+};
+
+struct E2eRoiStats
+{
+    float meanRgb[3] = {};
+    float evenMeanR = 0.0f;
+    float oddMeanR = 0.0f;
+};
+
+struct E2eQuadSpec
+{
+    uint64_t uniqueID = 100ull;
+    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    QrMaterial material = QR_NO_MATERIAL;
+    std::array<std::array<float, 3>, 4> corners = {};
+    std::array<float, 3> normal = { { 0.0f, 0.0f, 1.0f } };
+    std::array<float, 4> color0 = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    std::array<float, 4> color2 = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+    float roughness = 0.0f;
+};
+
+struct E2eViewSpec
+{
+    std::array<float, 3> camPos = { { 0.0f, 0.0f, 0.0f } };
+    float pitchRad = 0.0f;
+    float yawRad = 0.0f;
+    std::array<float, 3> skyColor = { { 0.02f, 0.05f, 0.25f } };
+    QrMediaType cameraMedia = QR_MEDIA_TYPE_VACUUM;
+    float iorWater = 1.60f;
+    std::array<float, 3> waterColor = { { 0.95f, 0.95f, 0.95f } };
+    bool uploadClassicProxy = false;
+    std::array<float, 3> classicPos = { { 0.0f, 0.0f, -6.0f } };
+    float classicSize = 2.0f;
+    uint32_t classicPackedColor = 0xFFFFFFFFu;
+    bool parallelAsyncIllum = false;
+    bool uploadSmokeOverlay = false;
+    bool uploadCompactedSmokeBehindGlass = false;
+    bool uploadPointLight = false;
+    uint32_t captureAfterFrame = 5u;
+    uint32_t maxPollFrames = 16u;
+};
+
+class GpuParticleE2eHarness
+{
+public:
+    QrInstance instance = nullptr;
+    QrMaterial whiteMat = QR_NO_MATERIAL;
+    QrMaterial redMat = QR_NO_MATERIAL;
+    QrMaterial darkMat = QR_NO_MATERIAL;
+    QrMaterial waterMat = QR_NO_MATERIAL;
+    std::atomic<uint32_t> validationErrors{ 0u };
+
+    GpuParticleE2eHarness(const E2eWindow &win, std::string shaderDir,
+                          std::string blueNoise, std::string cfgPath)
+        : m_window(win)
+        , m_shaderDir(std::move(shaderDir))
+        , m_blueNoise(std::move(blueNoise))
+        , m_cfgPath(std::move(cfgPath))
+    {
+    }
+
+    ~GpuParticleE2eHarness()
+    {
+        if (instance != nullptr)
+        {
+            if (whiteMat != QR_NO_MATERIAL) qrDestroyMaterial(instance, whiteMat);
+            if (redMat != QR_NO_MATERIAL) qrDestroyMaterial(instance, redMat);
+            if (darkMat != QR_NO_MATERIAL) qrDestroyMaterial(instance, darkMat);
+            if (waterMat != QR_NO_MATERIAL) qrDestroyMaterial(instance, waterMat);
+            qrDestroyInstance(instance);
+            instance = nullptr;
+        }
+        m_readbackBuf.clear();
+    }
+
+    void Init()
+    {
+#ifdef _WIN32
+        QrWin32SurfaceCreateInfo surf = { GetModuleHandleW(nullptr), m_window.handle };
+#else
+        QrXlibSurfaceCreateInfo surf = { m_window.display, m_window.handle };
+#endif
+        QrInstanceCreateInfo info = {};
+        info.pAppName = "QuakeRay GPU Particle ReflRefr Test";
+        info.pAppGUID = "e7a2b510-7c1d-4d93-9b81-2a0e54f2d111";
+#ifdef _WIN32
+        info.pWin32SurfaceInfo = &surf;
+#else
+        info.pXlibSurfaceCreateInfo = &surf;
+#endif
+        info.pConfigPath = m_cfgPath.c_str();
+        info.pfnPrint = &GpuParticleE2eHarness::OnPrint;
+        info.pUserPrintData = this;
+        info.pfnOpenFile = E2eOpenFile;
+        info.pfnCloseFile = E2eCloseFile;
+        info.pShaderFolderPath = m_shaderDir.c_str();
+        info.pBlueNoiseFilePath = m_blueNoise.c_str();
+        info.primaryRaysMaxAlbedoLayers = 2;
+        info.indirectIlluminationMaxAlbedoLayers = 1;
+        info.rayCullBackFacingTriangles = QR_TRUE;
+        info.allowGeometryWithSkyFlag = QR_TRUE;
+        info.rasterizedMaxVertexCount = 1u << 16;
+        info.rasterizedMaxIndexCount = 1u << 17;
+        info.rasterizedVertexColorGamma = QR_TRUE;
+        info.rasterizedSkyCubemapSize = 64;
+        info.maxTextureCount = 256;
+        info.textureSamplerForceMinificationFilterLinear = QR_TRUE;
+        info.textureSamplerForceNormalMapFilterLinear = QR_TRUE;
+        info.originalAlbedoAlphaTextureIsSRGB = QR_TRUE;
+        info.overridenAlbedoAlphaTextureIsSRGB = QR_TRUE;
+        CheckQrOk(qrCreateInstance(&info, &instance), "create e2e instance");
+
+        QrSpatialConvention conv = {};
+        conv.size = sizeof(conv);
+        conv.version = QR_SPATIAL_CONVENTION_VERSION;
+        conv.sceneXAxis = QR_AXIS_POSITIVE_X;
+        conv.sceneYAxis = QR_AXIS_POSITIVE_Y;
+        conv.sceneZAxis = QR_AXIS_POSITIVE_Z;
+        conv.hostIsRightHanded = QR_TRUE;
+        CheckQrOk(qrSetSpatialConvention(instance, &conv), "set spatial convention");
+        CheckQrOk(qrSetParticleProxyGate(instance, 0u, 1u), "set particle proxy gate");
+
+        CreateTestMaterials();
+    }
+
+    void UploadStaticQuads(const std::vector<E2eQuadSpec> &quads)
+    {
+        CheckQrOk(qrBeginStaticGeometries(instance), "begin e2e static");
+        const uint32_t indices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+        QrTransform identity = {};
+        identity.matrix[0][0] = 1.0f;
+        identity.matrix[1][1] = 1.0f;
+        identity.matrix[2][2] = 1.0f;
+
+        for (const E2eQuadSpec &q : quads)
+        {
+            QrVertex verts[4] = {};
+            const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+            for (int i = 0; i < 4; i++)
+            {
+                std::memcpy(verts[i].position, q.corners[i].data(), sizeof(float) * 3u);
+                std::memcpy(verts[i].normal, q.normal.data(), sizeof(float) * 3u);
+                verts[i].texCoord[0] = uvs[i][0];
+                verts[i].texCoord[1] = uvs[i][1];
+                verts[i].packedColor = 0xFFFFFFFFu;
+            }
+            QrGeometryUploadInfo geom = {};
+            geom.uniqueID = q.uniqueID;
+            geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+            geom.geomType = QR_GEOMETRY_TYPE_STATIC;
+            geom.passThroughType = q.passThrough;
+            geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+            geom.vertexCount = 4u;
+            geom.pVertices = verts;
+            geom.indexCount = 6u;
+            geom.pIndices = indices;
+            geom.layerColors[0] = { q.color0[0], q.color0[1], q.color0[2], q.color0[3] };
+            geom.layerColors[1] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            geom.layerColors[2] = { q.color2[0], q.color2[1], q.color2[2], q.color2[3] };
+            geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+            geom.geomMaterial.layerMaterials[0] = q.material;
+            geom.defaultRoughness = q.roughness;
+            geom.transform = identity;
+            CheckQrOk(qrUploadGeometry(instance, &geom), "upload e2e static quad");
+        }
+        CheckQrOk(qrSubmitStaticGeometries(instance), "submit e2e static");
+
+        const uint8_t skyVisBit = 1u;
+        QrClusterSkyVisibilityUploadInfo skyVis = {};
+        skyVis.numClusters = 1u;
+        skyVis.pClusterSkyVisibility = &skyVisBit;
+        CheckQrOk(qrUploadClusterSkyVisibility(instance, &skyVis), "upload skyVis");
+    }
+
+    void ResetAndSpawnBursts(const std::vector<QrParticleBurstInfo> &bursts)
+    {
+        CheckQrOk(qrResetGpuParticles(instance), "reset gpu particles");
+        m_pendingBursts = bursts;
+    }
+
+    void UploadE2ePointLight()
+    {
+        QrSphericalLightUploadInfo li = {};
+        li.uniqueID = 9001ull;
+        li.color = { { 10.0f, 10.0f, 10.0f } };
+        li.position = { { 0.0f, 1.5f, -5.0f } };
+        li.radius = 0.5f;
+        CheckQrOk(qrUploadSphericalLight(instance, &li), "upload e2e spherical light");
+    }
+
+    void UploadE2eSmokeQuad(const E2eViewSpec &vs)
+    {
+        QrVertex verts[4] = {};
+        const float coords[4][2] = { { -0.6f, -0.6f }, { 0.6f, -0.6f }, { 0.6f, 0.6f }, { -0.6f, 0.6f } };
+        const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+        for (int i = 0; i < 4; i++)
+        {
+            verts[i].position[0] = coords[i][0] + 0.9f;
+            verts[i].position[1] = coords[i][1];
+            verts[i].position[2] = -7.5f;
+            verts[i].normal[0] = 0.25f;
+            verts[i].normal[1] = 0.8f;
+            verts[i].normal[2] = 0.0f;
+            verts[i].texCoord[0] = uvs[i][0];
+            verts[i].texCoord[1] = uvs[i][1];
+            verts[i].texCoordLayer1[0] = 0.7f;
+            verts[i].texCoordLayer1[1] = 1.0f;
+            verts[i].packedColor = 0xFFFFFFFFu;
+        }
+        const uint32_t indices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+        float view[16] = {}, proj[16] = {}, viewProj[16] = {};
+        qray::Matrix::GetViewMatrix(view, vs.camPos.data(), vs.pitchRad, vs.yawRad, 0.0f);
+        qray::Matrix::MakeProjectionMatrix(proj, float(m_rw) / float(std::max(1u, m_rh)),
+                                           1.0471975512f, 0.1f, 100.0f);
+        qray::Matrix::Multiply(viewProj, view, proj);
+
+        QrRasterizedGeometryUploadInfo info = {};
+        info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        info.vertexCount = 4u;
+        info.pVertices = verts;
+        info.indexCount = 6u;
+        info.pIndices = indices;
+        info.transform.matrix[0][0] = 1.0f;
+        info.transform.matrix[1][1] = 1.0f;
+        info.transform.matrix[2][2] = 1.0f;
+        info.color = { { 0.8f, 0.8f, 0.8f, 0.7f } };
+        info.texCoordScale[0] = 1.0f;
+        info.texCoordScale[1] = 1.0f;
+        info.material = whiteMat;
+        info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_SMOKE |
+                             QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+        info.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+        info.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        info.smokeNoise = { { 0.35f, 0.35f, 0.35f, 0.4f } };
+        info.smokeLook = { { 1.0f, 0.8f, 0.5f, 1.2f } };
+        const QrViewport vp = { 0.0f, 0.0f, float(m_rw), float(m_rh), 0.0f, 1.0f };
+        CheckQrOk(qrUploadRasterizedGeometry(instance, &info, viewProj, &vp), "upload e2e smoke quad");
+    }
+
+    void UploadE2eCompactedSmokeBatch()
+    {
+        std::vector<QrVertex> verts;
+        auto appendPuff = [&](float x, float y, float z, float radius,
+                              float age01, float seed, float alpha, float density,
+                              uint32_t packedColor)
+        {
+            static constexpr float kCorners[6][2] = {
+                { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f },
+                { -1.0f, -1.0f }, { 1.0f, 1.0f },  { -1.0f, 1.0f },
+            };
+            for (int c = 0; c < 6; c++)
+            {
+                QrVertex v = {};
+                v.position[0] = x;
+                v.position[1] = y;
+                v.position[2] = z;
+                v.normal[0] = age01;
+                v.normal[1] = radius;
+                v.normal[2] = seed;
+                v.texCoord[0] = kCorners[c][0];
+                v.texCoord[1] = kCorners[c][1];
+                v.texCoordLayer1[0] = alpha;
+                v.texCoordLayer1[1] = density;
+                v.packedColor = packedColor;
+                v.cluster = 1u;
+                verts.push_back(v);
+            }
+        };
+
+        // Leading cluster of overlapping same-color puffs away from center: compaction merges
+        // ~23 of them and shifts every subsequent puff's index relative to raw extraction order.
+        for (uint32_t i = 0u; i < 24u; i++)
+        {
+            appendPuff(-8.0f + 0.004f * float(i), 0.0f, -6.5f, 0.8f,
+                       0.12f + 0.002f * float(i), 1.0f + 0.37f * float(i),
+                       0.8f, 2.0f, 0xFFE8E8E8u);
+        }
+
+        static constexpr float kTargets[4][3] = {
+            {  0.0f,  0.0f, -6.5f },
+            {  0.45f, 0.0f, -6.5f },
+            { -0.45f, 0.0f, -6.5f },
+            {  0.0f,  0.45f, -6.5f },
+        };
+        for (uint32_t k = 0u; k < 4u; k++)
+        {
+            appendPuff(kTargets[k][0], kTargets[k][1], kTargets[k][2], 1.2f,
+                       0.15f, 100.0f + float(k), 0.95f, 3.5f, 0xFFFFFFFFu);
+        }
+
+        QrRasterizedGeometryUploadInfo info = {};
+        info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        info.vertexCount = static_cast<uint32_t>(verts.size());
+        info.pVertices = verts.data();
+        info.transform.matrix[0][0] = 1.0f;
+        info.transform.matrix[1][1] = 1.0f;
+        info.transform.matrix[2][2] = 1.0f;
+        info.color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+        info.material = QR_NO_MATERIAL;
+        info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_SMOKE |
+                             QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+        info.blendFuncSrc = QR_BLEND_FACTOR_ONE;
+        info.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        info.smokeNoise = { { 0.35f, 0.35f, 0.35f, 0.0f } };
+        info.smokeLook = { { 0.35f, 0.25f, 1.2f, 1.4f } };
+        CheckQrOk(qrUploadRasterizedGeometry(instance, &info, nullptr, nullptr),
+                  "upload e2e compacted smoke batch");
+    }
+
+    void RunAndCapture(const E2eViewSpec &viewSpec)
+    {
+        uint64_t reqId = 0u;
+        bool requested = false;
+        bool done = false;
+
+        for (uint32_t frame = 0u; frame < viewSpec.maxPollFrames && !done; frame++)
+        {
+            BeginFrameWithFallback();
+            CheckQrOk(qrAcquireFrame(instance), "acquire e2e frame");
+            EnsureReadbackBuf();
+
+            if (frame == 0u)
+            {
+                for (const QrParticleBurstInfo &b : m_pendingBursts)
+                {
+                    CheckQrOk(qrSpawnParticleBurst(instance, &b), "spawn e2e burst");
+                }
+            }
+            if (viewSpec.uploadPointLight)
+            {
+                UploadE2ePointLight();
+            }
+            if (viewSpec.uploadSmokeOverlay)
+            {
+                UploadE2eSmokeQuad(viewSpec);
+            }
+            if (viewSpec.uploadCompactedSmokeBehindGlass)
+            {
+                UploadE2eCompactedSmokeBatch();
+            }
+            if (viewSpec.uploadClassicProxy)
+            {
+                QrParticlePoint pt = {};
+                const float offset = 0.5f * viewSpec.classicSize;
+                pt.position[0] = viewSpec.classicPos[0] - offset;
+                pt.position[1] = viewSpec.classicPos[1] - offset;
+                pt.position[2] = viewSpec.classicPos[2];
+                pt.packedColor = viewSpec.classicPackedColor;
+                pt.size = viewSpec.classicSize;
+                pt.cluster = 0xFFFFFFFFu;
+
+                QrParticleUploadInfo pi = {};
+                pi.pPoints = &pt;
+                pi.count = 1u;
+                pi.material = redMat;
+                pi.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                                   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+                pi.smokeLook = { { 0.0f, 1.0f, 2.0f, 1.0f } };
+                pi.viewRight = { { 1.0f, 0.0f, 0.0f } };
+                pi.viewUp = { { 0.0f, 1.0f, 0.0f } };
+                CheckQrOk(qrUploadParticles(instance, &pi), "upload e2e classic proxy");
+            }
+
+            if (frame >= viewSpec.captureAfterFrame && !requested)
+            {
+                QrFrameReadbackInfo rb = {};
+                rb.width = m_rw;
+                rb.height = m_rh;
+                rb.rowPitch = m_rowPitch;
+                rb.bufferSize = m_bufSize;
+                rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+                rb.includeUi = QR_TRUE;
+                rb.pDst = m_readbackBuf.data();
+                rb.frameId = QR_FRAME_ID_LATEST;
+                const QrResult rres = qrRequestFrameReadback(instance, &rb, &reqId);
+                if (rres == QR_SUCCESS)
+                {
+                    requested = true;
+                }
+                else if (rres != QR_READBACK_BUSY)
+                {
+                    CheckQrOk(rres, "request e2e readback");
+                }
+            }
+
+            SubmitDrawFrame(viewSpec);
+            if (requested)
+            {
+                QrBool32 ready = QR_FALSE;
+                CheckQrOk(qrGetFrameReadbackStatus(instance, reqId, &ready), "poll e2e readback");
+                done = (ready == QR_TRUE);
+            }
+        }
+        Require(done, "e2e frame readback timed out");
+    }
+
+    E2eRoiStats AnalyzeRoi(uint32_t cx, uint32_t cy, uint32_t halfSize = 8u) const
+    {
+        const uint32_t x0 = cx > halfSize ? cx - halfSize : 0u;
+        const uint32_t x1 = std::min(m_rw, cx + halfSize);
+        const uint32_t y0 = cy > halfSize ? cy - halfSize : 0u;
+        const uint32_t y1 = std::min(m_rh, cy + halfSize);
+        double sum[3] = {};
+        double evenR = 0.0, oddR = 0.0;
+        uint64_t total = 0u, evenN = 0u, oddN = 0u;
+
+        for (uint32_t y = y0; y < y1; y++)
+        {
+            const uint8_t *row = m_readbackBuf.data() + size_t(y) * m_rowPitch;
+            for (uint32_t x = x0; x < x1; x++)
+            {
+                const uint8_t rVal = row[x * 4u + 0u];
+                sum[0] += rVal;
+                sum[1] += row[x * 4u + 1u];
+                sum[2] += row[x * 4u + 2u];
+                total++;
+                if (((x + y) & 1u) == 0u)
+                {
+                    evenR += rVal;
+                    evenN++;
+                }
+                else
+                {
+                    oddR += rVal;
+                    oddN++;
+                }
+            }
+        }
+        E2eRoiStats st = {};
+        const double inv = total > 0u ? (1.0 / double(total)) : 0.0;
+        for (int c = 0; c < 3; c++)
+        {
+            st.meanRgb[c] = float(sum[c] * inv);
+        }
+        st.evenMeanR = evenN > 0u ? float(evenR / double(evenN)) : 0.0f;
+        st.oddMeanR = oddN > 0u ? float(oddR / double(oddN)) : 0.0f;
+        return st;
+    }
+
+    uint32_t Width() const { return m_rw; }
+    uint32_t Height() const { return m_rh; }
+
+private:
+    const E2eWindow &m_window;
+    std::string m_shaderDir;
+    std::string m_blueNoise;
+    std::string m_cfgPath;
+    QrPresentMode m_presentMode = QR_PRESENT_MODE_IMMEDIATE;
+    uint32_t m_rw = E2eWindow::kW;
+    uint32_t m_rh = E2eWindow::kH;
+    uint32_t m_rowPitch = 0u;
+    uint64_t m_bufSize = 0u;
+    bool m_sized = false;
+    std::vector<uint8_t> m_readbackBuf;
+    std::vector<QrParticleBurstInfo> m_pendingBursts;
+    double m_time = 1.0;
+
+    static void OnPrint(const char *msg, void *userData)
+    {
+        if (msg == nullptr)
+        {
+            return;
+        }
+        auto *self = static_cast<GpuParticleE2eHarness *>(userData);
+        if (self != nullptr &&
+            (std::strstr(msg, "Vulkan::ERROR::") != nullptr ||
+             std::strstr(msg, "Validation Error") != nullptr ||
+             std::strstr(msg, "VUID-") != nullptr))
+        {
+            self->validationErrors.fetch_add(1u, std::memory_order_relaxed);
+        }
+        std::fprintf(stderr, "%s\n", msg);
+    }
+
+    QrMaterial CreateSolidMat(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        const uint8_t px[16] = {
+            r, g, b, a,   r, g, b, a,
+            r, g, b, a,   r, g, b, a,
+        };
+        QrMaterialCreateInfo info = {};
+        info.textures.pDataAlbedoAlpha = px;
+        info.size = { 2u, 2u };
+        info.filter = QR_SAMPLER_FILTER_NEAREST;
+        info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+        info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+        QrMaterial mat = QR_NO_MATERIAL;
+        CheckQrOk(qrCreateMaterial(instance, &info, &mat), "create e2e solid material");
+        return mat;
+    }
+
+    void CreateTestMaterials()
+    {
+        whiteMat = CreateSolidMat(255u, 255u, 255u, 255u);
+        redMat = CreateSolidMat(255u, 16u, 16u, 255u);
+        darkMat = CreateSolidMat(12u, 12u, 12u, 255u);
+        waterMat = CreateSolidMat(220u, 235u, 255u, 255u);
+    }
+
+    void BeginFrameWithFallback()
+    {
+        QrStartFrameInfo start = {};
+        start.presentMode = m_presentMode;
+        start.maxFrameLatency = 1u;
+        start.hasFocus = QR_TRUE;
+        QrResult res = qrStartFrame(instance, &start);
+        if (res == QR_FEATURE_UNAVAILABLE && m_presentMode == QR_PRESENT_MODE_IMMEDIATE)
+        {
+            m_presentMode = QR_PRESENT_MODE_VSYNC;
+            start.presentMode = m_presentMode;
+            res = qrStartFrame(instance, &start);
+        }
+        CheckQrOk(res, "start e2e frame");
+    }
+
+    void EnsureReadbackBuf()
+    {
+        if (m_sized)
+        {
+            return;
+        }
+        CheckQrOk(qrGetFrameReadbackRequirements(
+                      instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE,
+                      &m_rw, &m_rh, &m_rowPitch, &m_bufSize),
+                  "e2e readback requirements");
+        m_readbackBuf.resize(size_t(m_bufSize));
+        m_sized = true;
+    }
+
+    void SubmitDrawFrame(const E2eViewSpec &vs)
+    {
+        QrDrawFrameRenderResolutionParams res = {};
+        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+        res.customRenderSize = { m_rw, m_rh };
+
+        QrDrawFrameSkyParams sky = {};
+        sky.skyType = QR_SKY_TYPE_COLOR;
+        sky.skyColorDefault = { vs.skyColor[0], vs.skyColor[1], vs.skyColor[2] };
+        sky.skyColorMultiplier = 1.0f;
+        sky.skyColorSaturation = 1.0f;
+        sky.skyLightMultiplier = 1.0f;
+
+        QrDrawFrameTonemappingParams tm = {};
+        tm.minLogLuminance = -8.0f;
+        tm.maxLogLuminance = 4.0f;
+        tm.luminanceWhitePoint = 20.0f;
+        tm.tonemapPower = 1.0f;
+        tm.chromaPreservation = 0.8f;
+        tm.exposureHighPercentile = 100.0f;
+        tm.minAdaptedLuminance = 0.18f;
+        tm.maxAdaptedLuminance = 0.18f;
+        tm.tonemapType = QR_TONEMAP_MODE_AGX;
+
+        QrDrawFrameBloomParams bloom = {};
+        bloom.inputThreshold = 1.0f;
+
+        QrDrawFrameTexturesParams tex = {};
+        tex.normalMapStrength = 1.0f;
+        tex.emissionMapBoost = 1.0f;
+        tex.emissionMaxScreenColor = 4.0f;
+        tex.emissionSharpMask = 1.0f;
+        tex.minRoughness = 0.02f;
+        tex.emissionBlendStrength = 1.0f;
+        std::fill(std::begin(tex.lightStyleScales), std::end(tex.lightStyleScales), 1.0f);
+
+        QrDrawFrameIlluminationParams illum = {};
+        illum.idTech8Configured = QR_TRUE;
+        illum.lightGridEnabled = 1u;
+        illum.cellWorldSize = 2.0f;
+        illum.giBounceRays = 0.0f;
+        illum.neeLightSamples = 1u;
+        illum.denoiserEnabled = QR_FALSE;
+        illum.q2DepthGradMode = 1u;
+        if (vs.parallelAsyncIllum)
+        {
+            illum.lightVolumeEnabled = 1u;
+            illum.lightVolumeWeight = 0.25f;
+            illum.lightVolumeRays = 16u;
+            illum.radianceCacheEnabled = 1u;
+            illum.radianceCacheSplitEnabled = 1u;
+            illum.transparencyFroxelEnabled = 1u;
+            illum.transparencyFroxelQuality = 1u;
+            illum.transparencyFroxelBlend = 1.0f;
+            illum.finalGatherEnabled = 1u;
+            illum.ssdoEnabled = 1u;
+            illum.ssdoStrength = 1.0f;
+            illum.ssdoRadius = 0.45f;
+            illum.asyncComputeEnabled = 1u;
+            illum.denoiserEnabled = QR_TRUE;
+        }
+
+        QrDrawFrameReflectRefractParams rr = {};
+        rr.maxReflectRefractDepth = 2u;
+        rr.typeOfMediaAroundCamera = vs.cameraMedia;
+        rr.indexOfRefractionGlass = 1.52f;
+        rr.indexOfRefractionWater = vs.iorWater;
+        rr.waterColor = { vs.waterColor[0], vs.waterColor[1], vs.waterColor[2] };
+        rr.acidColor = { 0.0f, 0.66f, 0.55f };
+        rr.acidDensity = 10.0f;
+        rr.waterTextureAreaScale = 1.0f;
+        rr.glassParticles = QR_TRUE;
+
+        QrDrawFrameInfo draw = {};
+        qray::Matrix::GetViewMatrix(draw.view, vs.camPos.data(), vs.pitchRad, vs.yawRad, 0.0f);
+        draw.worldUpVector = { { 0.0f, 1.0f, 0.0f } };
+        draw.fovYRadians = 1.0471975512f;
+        draw.cameraNear = 0.1f;
+        draw.cameraFar = 100.0f;
+        draw.rayLength = 100.0f;
+        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+        draw.currentTime = m_time;
+        m_time += 0.016;
+        draw.disableEyeAdaptation = QR_TRUE;
+        draw.forceAntiFirefly = QR_TRUE;
+        draw.pRenderResolutionParams = &res;
+        draw.pSkyParams = &sky;
+        draw.pTonemappingParams = &tm;
+        draw.pBloomParams = &bloom;
+        draw.pTexturesParams = &tex;
+        draw.pIlluminationParams = &illum;
+        draw.pReflectRefractParams = &rr;
+        CheckQrOk(qrDrawFrame(instance, &draw), "draw e2e frame");
+    }
+};
+
+QrParticleBurstInfo MakeE2eBurst(float x, float y, float z, float size,
+                                 std::array<float, 3> rgb, uint32_t mode, uint32_t flags)
+{
+    QrParticleBurstInfo b = {};
+    b.origin = { { x, y, z } };
+    b.direction = { { 0.0f, 1.0f, 0.0f } };
+    b.count = 1u;
+    b.sizeStartMin = size;
+    b.sizeStartMax = size;
+    b.sizeEndScale = 1.0f;
+    b.lifetimeMin = 20.0f;
+    b.lifetimeMax = 20.0f;
+    b.colorStart = { { rgb[0], rgb[1], rgb[2], 1.0f } };
+    b.colorEnd = { { rgb[0], rgb[1], rgb[2], 1.0f } };
+    b.emission = (flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) != 0u ? 2.0f : 0.0f;
+    b.coreColorPreserve = 1.0f;
+    b.material = QR_NO_MATERIAL;
+    b.renderMode = static_cast<QrGpuParticleRenderMode>(mode);
+    b.flags = flags;
+    return b;
+}
+
+E2eQuadSpec MakeTiltedWaterQuad(QrMaterial mat)
+{
+    const float cos40 = std::cos(40.0f * 3.14159265f / 180.0f);
+    const float sin40 = std::sin(40.0f * 3.14159265f / 180.0f);
+    const std::array<float, 3> c = { { 0.0f, 0.0f, -4.0f } };
+    const float hw = 10.0f;
+    const float hh = 10.0f;
+    E2eQuadSpec q = {};
+    q.uniqueID = 200ull;
+    q.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    q.material = mat;
+    q.normal = { { -sin40, 0.0f, cos40 } };
+    q.corners[0] = { { c[0] - hw * cos40, c[1] - hh, c[2] - hw * sin40 } };
+    q.corners[1] = { { c[0] + hw * cos40, c[1] - hh, c[2] + hw * sin40 } };
+    q.corners[2] = { { c[0] + hw * cos40, c[1] + hh, c[2] + hw * sin40 } };
+    q.corners[3] = { { c[0] - hw * cos40, c[1] + hh, c[2] - hw * sin40 } };
+    return q;
+}
+
+E2eQuadSpec MakeVerticalQuad(uint64_t id, QrGeometryPassThroughType pt, QrMaterial mat,
+                             float z, float halfSize)
+{
+    E2eQuadSpec q = {};
+    q.uniqueID = id;
+    q.passThrough = pt;
+    q.material = mat;
+    q.normal = { { 0.0f, 0.0f, 1.0f } };
+    q.corners[0] = { { -halfSize, -halfSize, z } };
+    q.corners[1] = { {  halfSize, -halfSize, z } };
+    q.corners[2] = { {  halfSize,  halfSize, z } };
+    q.corners[3] = { { -halfSize,  halfSize, z } };
+    if (pt == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
+    {
+        q.color2 = { { 1.52f, 0.0f, 0.0f, 0.0f } };
+    }
+    return q;
+}
+
+std::string FormatRgb(const E2eRoiStats &s)
+{
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "(%.2f, %.2f, %.2f)", s.meanRgb[0], s.meanRgb[1], s.meanRgb[2]);
+    return std::string(buf);
+}
+
+void VerifyTiltedWaterRefractionAndParity(GpuParticleE2eHarness &h)
+{
+    h.UploadStaticQuads({ MakeTiltedWaterQuad(h.waterMat) });
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+
+    // Refracted point along Snell direction (0.280882, 0, -0.959742) at 10 m past (0,0,-4).
+    const float qx = 2.80882f;
+    const float qz = -13.59742f;
+    const float tanHalfX = std::tan(0.5f * 1.0471975512f) * (float(h.Width()) / float(h.Height()));
+    const float ndcDirectX = qx / (-qz * tanHalfX);
+    const uint32_t xDirect = uint32_t(std::lround((ndcDirectX * 0.5f + 0.5f) * float(h.Width())));
+
+    E2eViewSpec baseView = {};
+    baseView.iorWater = 1.60f;
+    baseView.waterColor = { { 0.95f, 0.95f, 0.95f } };
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(baseView);
+    const E2eRoiStats baseDirect = h.AnalyzeRoi(xDirect, cy);
+
+    const auto redBurst = MakeE2eBurst(qx, 0.0f, qz, 1.1f, { { 1.0f, 0.02f, 0.02f } },
+                                       QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    h.ResetAndSpawnBursts({ redBurst });
+    h.RunAndCapture(baseView);
+    const E2eRoiStats clearRefr = h.AnalyzeRoi(cx, cy);
+    const E2eRoiStats clearDirect = h.AnalyzeRoi(xDirect, cy);
+
+    std::cout << "qray_gpu_particles_smoke [e2e_tilted_water]: clearRefr=" << FormatRgb(clearRefr)
+              << " evenR=" << clearRefr.evenMeanR << " oddR=" << clearRefr.oddMeanR
+              << " baseDirect=" << FormatRgb(baseDirect) << " clearDirect=" << FormatRgb(clearDirect) << '\n';
+
+    Require(clearRefr.meanRgb[0] > clearRefr.meanRgb[1] + 40.0f &&
+                clearRefr.meanRgb[0] > clearRefr.meanRgb[2] + 40.0f,
+            "Tilted water refracted ROI did not capture red GPU particle rgb=" + FormatRgb(clearRefr));
+    Require(clearDirect.meanRgb[0] < baseDirect.meanRgb[0] + 15.0f,
+            "Unrefracted direct projection of underwater particle was not discarded base=" +
+                FormatRgb(baseDirect) + " direct=" + FormatRgb(clearDirect));
+
+    const float minFieldR = std::min(clearRefr.evenMeanR, clearRefr.oddMeanR);
+    const float maxFieldR = std::max(clearRefr.evenMeanR, clearRefr.oddMeanR);
+    Require(maxFieldR > 1.0f && minFieldR >= 0.75f * maxFieldR,
+            "Checkerboard field imbalance detected on refracted GPU particle evenR=" +
+                std::to_string(clearRefr.evenMeanR) + " oddR=" + std::to_string(clearRefr.oddMeanR));
+
+    E2eViewSpec absorbView = baseView;
+    absorbView.waterColor = { { 0.72f, 0.95f, 0.95f } };
+    h.ResetAndSpawnBursts({ redBurst });
+    h.RunAndCapture(absorbView);
+    const E2eRoiStats absorbRefr = h.AnalyzeRoi(cx, cy);
+    std::cout << "qray_gpu_particles_smoke [e2e_water_absorb]: absorbRefr=" << FormatRgb(absorbRefr) << '\n';
+    Require(absorbRefr.meanRgb[0] < clearRefr.meanRgb[0] * 0.45f,
+            "Water color absorption did not attenuate underwater GPU particle clear=" +
+                FormatRgb(clearRefr) + " absorb=" + FormatRgb(absorbRefr));
+}
+
+void VerifyParticleInFrontOfWater(GpuParticleE2eHarness &h)
+{
+    const auto frontBurst = MakeE2eBurst(0.0f, 0.0f, -2.0f, 0.55f, { { 0.02f, 1.0f, 0.02f } },
+                                         QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec vs = {};
+    h.ResetAndSpawnBursts({ frontBurst });
+    h.RunAndCapture(vs);
+    const E2eRoiStats center = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    const E2eRoiStats side = h.AnalyzeRoi(h.Width() / 8u, h.Height() / 2u);
+    std::cout << "qray_gpu_particles_smoke [e2e_in_front]: center=" << FormatRgb(center)
+              << " side=" << FormatRgb(side) << '\n';
+    Require(center.meanRgb[1] > center.meanRgb[0] + 40.0f &&
+                center.meanRgb[1] > center.meanRgb[2] + 40.0f,
+            "In-front GPU particle failed direct rasterization center=" + FormatRgb(center));
+    Require(side.meanRgb[1] < center.meanRgb[1] * 0.5f,
+            "In-front GPU particle unexpectedly leaked off-center center=" + FormatRgb(center) +
+                " side=" + FormatRgb(side));
+}
+
+void VerifyMirrorReflection(GpuParticleE2eHarness &h)
+{
+    h.UploadStaticQuads({ MakeVerticalQuad(210ull, QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, h.whiteMat, -6.0f, 12.0f) });
+    const auto behindCamBurst = MakeE2eBurst(0.0f, 0.0f, 2.0f, 1.8f, { { 0.02f, 1.0f, 0.02f } },
+                                             QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec vs = {};
+    h.ResetAndSpawnBursts({ behindCamBurst });
+    h.RunAndCapture(vs);
+    const E2eRoiStats center = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    std::cout << "qray_gpu_particles_smoke [e2e_mirror]: center=" << FormatRgb(center) << '\n';
+    Require(center.meanRgb[1] > center.meanRgb[0] + 40.0f &&
+                center.meanRgb[1] > center.meanRgb[2] + 40.0f,
+            "Mirror surface failed to reflect GPU particle behind camera center=" + FormatRgb(center));
+}
+
+void VerifyUnderwaterLookingUpAndTir(GpuParticleE2eHarness &h)
+{
+    E2eQuadSpec ceiling = {};
+    ceiling.uniqueID = 220ull;
+    ceiling.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    ceiling.material = h.waterMat;
+    ceiling.normal = { { 0.0f, -1.0f, 0.0f } };
+    ceiling.corners[0] = { { -30.0f, 0.0f, -30.0f } };
+    ceiling.corners[1] = { {  30.0f, 0.0f, -30.0f } };
+    ceiling.corners[2] = { {  30.0f, 0.0f,  30.0f } };
+    ceiling.corners[3] = { { -30.0f, 0.0f,  30.0f } };
+    h.UploadStaticQuads({ ceiling });
+
+    // Near-vertical look up (pitch +80 deg): refracts from water (1.33) into air above ceiling.
+    const float degToRad = 3.14159265f / 180.0f;
+    const float inc10 = 10.0f * degToRad;
+    const float hitZ10 = -2.0f * std::tan(inc10);
+    const float sinAir10 = 1.33f * std::sin(inc10);
+    const float cosAir10 = std::sqrt(1.0f - sinAir10 * sinAir10);
+    const auto upRed = MakeE2eBurst(0.0f, 4.0f * cosAir10, hitZ10 - 4.0f * sinAir10, 1.4f,
+                                    { { 1.0f, 0.02f, 0.02f } },
+                                    QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec upView = {};
+    upView.camPos = { { 0.0f, -2.0f, 0.0f } };
+    upView.pitchRad = 80.0f * degToRad;
+    upView.cameraMedia = QR_MEDIA_TYPE_WATER;
+    upView.iorWater = 1.33f;
+    h.ResetAndSpawnBursts({ upRed });
+    h.RunAndCapture(upView);
+    const E2eRoiStats upStats = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    std::cout << "qray_gpu_particles_smoke [e2e_underwater_up]: upStats=" << FormatRgb(upStats) << '\n';
+    Require(upStats.meanRgb[0] > upStats.meanRgb[1] + 35.0f &&
+                upStats.meanRgb[0] > upStats.meanRgb[2] + 35.0f,
+            "Underwater look-up failed to refract above-water GPU particle rgb=" + FormatRgb(upStats));
+
+    // Grazing look up (pitch +20 deg => 70 deg incidence > 48.75 deg critical angle): TIR!
+    const float pitch20 = 20.0f * degToRad;
+    const float zHit = -2.0f / std::tan(pitch20);
+    const auto tirGreen = MakeE2eBurst(0.0f, -2.0f, zHit * 2.0f, 2.0f,
+                                       { { 0.02f, 1.0f, 0.02f } },
+                                       QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    const auto leakRed = MakeE2eBurst(0.0f, +2.0f, zHit * 2.0f, 2.0f,
+                                      { { 1.0f, 0.02f, 0.02f } },
+                                      QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec tirView = upView;
+    tirView.pitchRad = pitch20;
+    h.ResetAndSpawnBursts({ tirGreen, leakRed });
+    h.RunAndCapture(tirView);
+    const E2eRoiStats tirStats = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    std::cout << "qray_gpu_particles_smoke [e2e_underwater_tir]: tirStats=" << FormatRgb(tirStats) << '\n';
+    Require(tirStats.meanRgb[1] > tirStats.meanRgb[0] + 25.0f,
+            "Underwater grazing TIR did not reflect underwater GPU particle rgb=" + FormatRgb(tirStats));
+}
+
+void VerifyDarkRoomBehindGlass(GpuParticleE2eHarness &h)
+{
+    h.UploadStaticQuads({
+        MakeVerticalQuad(230ull, QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT, h.whiteMat, -4.0f, 10.0f),
+        MakeVerticalQuad(231ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.darkMat, -12.0f, 15.0f),
+    });
+
+    const auto darkParticle = MakeE2eBurst(0.0f, 0.0f, -7.0f, 1.8f, { { 0.9f, 0.9f, 0.9f } },
+                                           QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, 0u);
+    E2eViewSpec vs = {};
+    vs.skyColor = { { 0.0f, 0.0f, 0.0f } };
+    h.ResetAndSpawnBursts({ darkParticle });
+    h.RunAndCapture(vs);
+    const E2eRoiStats center = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    const float maxChan = std::max({ center.meanRgb[0], center.meanRgb[1], center.meanRgb[2] });
+    std::cout << "qray_gpu_particles_smoke [e2e_dark_room]: center=" << FormatRgb(center) << '\n';
+    Require(maxChan < 15.0f, "Unlit GPU particle behind glass glowed in dark room rgb=" + FormatRgb(center));
+}
+
+void VerifyMixedProxyDepthAndAdditiveSpark(GpuParticleE2eHarness &h)
+{
+    h.UploadStaticQuads({
+        MakeVerticalQuad(240ull, QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT, h.whiteMat, -4.0f, 10.0f),
+    });
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+
+    // 6a: Near green GPU DEBRIS_3D occludes far red classic QrParticle.
+    const auto nearDebris = MakeE2eBurst(0.0f, 0.0f, -6.0f, 2.0f, { { 0.02f, 1.0f, 0.02f } },
+                                         QR_GPU_PARTICLE_RENDER_DEBRIS_3D, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec viewA = {};
+    viewA.skyColor = { { 0.0f, 0.0f, 0.0f } };
+    viewA.uploadClassicProxy = true;
+    viewA.classicPos = { { 0.0f, 0.0f, -9.0f } };
+    viewA.classicSize = 3.0f;
+    h.ResetAndSpawnBursts({ nearDebris });
+    h.RunAndCapture(viewA);
+    const E2eRoiStats statsA = h.AnalyzeRoi(cx, cy);
+    std::cout << "qray_gpu_particles_smoke [e2e_mixed_a]: statsA=" << FormatRgb(statsA) << '\n';
+    Require(statsA.meanRgb[1] > statsA.meanRgb[0] + 25.0f,
+            "Near GPU debris failed to occlude far CPU proxy behind glass rgb=" + FormatRgb(statsA));
+
+    // 6b: Near red classic QrParticle occludes far green GPU DEBRIS_3D.
+    const auto farDebris = MakeE2eBurst(0.0f, 0.0f, -9.0f, 2.2f, { { 0.02f, 1.0f, 0.02f } },
+                                        QR_GPU_PARTICLE_RENDER_DEBRIS_3D, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec viewB = viewA;
+    viewB.classicPos = { { 0.0f, 0.0f, -6.0f } };
+    viewB.classicSize = 2.6f;
+    h.ResetAndSpawnBursts({ farDebris });
+    h.RunAndCapture(viewB);
+    const E2eRoiStats statsB = h.AnalyzeRoi(cx, cy);
+    std::cout << "qray_gpu_particles_smoke [e2e_mixed_b]: statsB=" << FormatRgb(statsB) << '\n';
+    Require(statsB.meanRgb[0] > statsB.meanRgb[1] + 25.0f,
+            "Near CPU proxy failed to occlude far GPU debris behind glass rgb=" + FormatRgb(statsB));
+
+    // 6c: Near additive blue SPARK does not occlude far opaque green RETRO_SQUARE.
+    const auto nearSpark = MakeE2eBurst(0.0f, 0.0f, -5.5f, 1.4f, { { 0.02f, 0.02f, 1.0f } },
+                                        QR_GPU_PARTICLE_RENDER_SPARK,
+                                        QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT | QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT);
+    const auto farGreen = MakeE2eBurst(0.0f, 0.0f, -7.5f, 1.8f, { { 0.02f, 1.0f, 0.02f } },
+                                       QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT);
+    E2eViewSpec viewC = viewA;
+    viewC.uploadClassicProxy = false;
+    h.ResetAndSpawnBursts({ nearSpark, farGreen });
+    h.RunAndCapture(viewC);
+    const E2eRoiStats statsC = h.AnalyzeRoi(cx, cy);
+    std::cout << "qray_gpu_particles_smoke [e2e_mixed_c]: statsC=" << FormatRgb(statsC) << '\n';
+    Require(statsC.meanRgb[1] > 40.0f && statsC.meanRgb[2] > 40.0f,
+            "Additive spark occluded or lost far opaque GPU particle behind glass rgb=" + FormatRgb(statsC));
+}
+
+void VerifyParallelAsyncDenseParticlesBehindGlassAndWater(GpuParticleE2eHarness &h)
+{
+    h.UploadStaticQuads({
+        MakeVerticalQuad(250ull, QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT, h.whiteMat, -3.0f, 10.0f),
+        MakeVerticalQuad(251ull, QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT, h.waterMat, -4.5f, 10.0f),
+        MakeVerticalQuad(252ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.darkMat, -12.0f, 15.0f),
+    });
+
+    auto makeDenseBurst = [](uint32_t mode, uint32_t flags, std::array<float, 3> rgb, uint32_t count)
+    {
+        QrParticleBurstInfo b = MakeE2eBurst(0.0f, 0.0f, -6.5f, 1.4f, rgb, mode, flags);
+        b.count = count;
+        b.originJitterRadius = 0.25f;
+        return b;
+    };
+
+    const std::vector<QrParticleBurstInfo> bursts = {
+        makeDenseBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT,
+                       { { 0.02f, 1.0f, 0.02f } }, 96u),
+        makeDenseBurst(QR_GPU_PARTICLE_RENDER_SPARK,
+                       QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT | QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT,
+                       { { 0.02f, 0.9f, 0.25f } }, 96u),
+        makeDenseBurst(QR_GPU_PARTICLE_RENDER_LIQUID, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT,
+                       { { 0.02f, 1.0f, 0.02f } }, 96u),
+        makeDenseBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D, 0u,
+                       { { 0.1f, 0.9f, 0.1f } }, 32u),
+    };
+
+    E2eViewSpec vs = {};
+    vs.skyColor = { { 0.0f, 0.0f, 0.0f } };
+    vs.uploadClassicProxy = true;
+    vs.classicPos = { { -0.9f, 0.0f, -6.5f } };
+    vs.classicSize = 1.6f;
+    vs.parallelAsyncIllum = true;
+    vs.uploadSmokeOverlay = true;
+    vs.uploadPointLight = true;
+    vs.captureAfterFrame = 10u;
+    vs.maxPollFrames = 24u;
+
+    h.ResetAndSpawnBursts(bursts);
+    h.RunAndCapture(vs);
+    const E2eRoiStats center = h.AnalyzeRoi(h.Width() / 2u, h.Height() / 2u);
+    std::cout << "qray_gpu_particles_smoke [e2e_parallel_dense]: center=" << FormatRgb(center) << '\n';
+    Require(center.meanRgb[1] > center.meanRgb[0] + 15.0f && center.meanRgb[1] > 25.0f,
+            "Parallel async dense GPU particles missing through glass+water rgb=" + FormatRgb(center));
+}
+
+void VerifyCompactedVolumetricSmokeBehindGlass(GpuParticleE2eHarness &h)
+{
+    CheckQrOk(qrSetSmokeRenderMode(h.instance, QR_SMOKE_RENDER_MODE_VOLUMETRIC),
+              "enable volumetric smoke for e2e test");
+    h.UploadStaticQuads({
+        MakeVerticalQuad(260ull, QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT, h.whiteMat, -3.0f, 10.0f),
+        MakeVerticalQuad(261ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.darkMat, -12.0f, 15.0f),
+    });
+
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+
+    E2eViewSpec baseView = {};
+    baseView.skyColor = { { 0.0f, 0.0f, 0.0f } };
+    baseView.uploadPointLight = true;
+    baseView.parallelAsyncIllum = true;
+    baseView.captureAfterFrame = 8u;
+    baseView.maxPollFrames = 24u;
+
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(baseView);
+    const E2eRoiStats baseStats = h.AnalyzeRoi(cx, cy);
+
+    E2eViewSpec smokeView = baseView;
+    smokeView.uploadCompactedSmokeBehindGlass = true;
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(smokeView);
+    const E2eRoiStats smokeStats = h.AnalyzeRoi(cx, cy);
+
+    const float baseLum = (baseStats.meanRgb[0] + baseStats.meanRgb[1] + baseStats.meanRgb[2]) / 3.0f;
+    const float smokeLum = (smokeStats.meanRgb[0] + smokeStats.meanRgb[1] + smokeStats.meanRgb[2]) / 3.0f;
+    std::cout << "qray_gpu_particles_smoke [e2e_compacted_smoke]: base=" << FormatRgb(baseStats)
+              << " smoke=" << FormatRgb(smokeStats);
+    Require(smokeLum > baseLum + 10.0f,
+            "Compacted volumetric smoke missing behind glass base=" + FormatRgb(baseStats) +
+                " smoke=" + FormatRgb(smokeStats));
+
+    QrParticleBurstInfo sparks = MakeE2eBurst(
+        0.0f, 0.0f, -6.5f, 1.3f, { { 0.02f, 1.0f, 0.02f } },
+        QR_GPU_PARTICLE_RENDER_SPARK,
+        QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT | QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT);
+    sparks.count = 64u;
+    sparks.originJitterRadius = 0.2f;
+    h.ResetAndSpawnBursts({ sparks });
+    h.RunAndCapture(smokeView);
+    const E2eRoiStats combStats = h.AnalyzeRoi(cx, cy);
+    std::cout << " combined=" << FormatRgb(combStats) << '\n';
+    Require(combStats.meanRgb[1] > baseStats.meanRgb[1] + 20.0f &&
+                combStats.meanRgb[0] > baseStats.meanRgb[0] + 10.0f,
+            "Compacted smoke + sparks missing behind glass base=" + FormatRgb(baseStats) +
+                " combined=" + FormatRgb(combStats));
+}
+
+void RunGpuParticleReflRefrEndToEndTests(const std::string &shaderDir, const char *assetsArg)
+{
+    std::string blueNoisePath;
+    if (assetsArg != nullptr && assetsArg[0] != '\0')
+    {
+        blueNoisePath = (std::filesystem::path(assetsArg) / "BlueNoise_LDR_RGBA_128.png").string();
+    }
+    else
+    {
+        std::filesystem::path probe = std::filesystem::weakly_canonical(std::filesystem::path(shaderDir));
+        for (int depth = 0; depth < 5 && blueNoisePath.empty(); depth++)
+        {
+            const std::filesystem::path candidate = probe / "Assets/textures/BlueNoise_LDR_RGBA_128.png";
+            if (std::filesystem::exists(candidate))
+            {
+                blueNoisePath = candidate.string();
+                break;
+            }
+            if (!probe.has_parent_path() || probe.parent_path() == probe)
+            {
+                break;
+            }
+            probe = probe.parent_path();
+        }
+        if (blueNoisePath.empty())
+        {
+            blueNoisePath = "Assets/textures/BlueNoise_LDR_RGBA_128.png";
+        }
+    }
+    Require(std::filesystem::exists(blueNoisePath), "BlueNoise texture missing: " + blueNoisePath);
+
+    E2eTempConfig cfg;
+    Require(cfg.Create(), "Create temporary validation config");
+    E2eWindow win;
+    Require(win.Create(), "Create E2E X11/Win32 test window");
+
+    GpuParticleE2eHarness harness(win, shaderDir, blueNoisePath, cfg.path.string());
+    harness.Init();
+
+    VerifyTiltedWaterRefractionAndParity(harness);
+    VerifyParticleInFrontOfWater(harness);
+    VerifyMirrorReflection(harness);
+    VerifyUnderwaterLookingUpAndTir(harness);
+    VerifyDarkRoomBehindGlass(harness);
+    VerifyMixedProxyDepthAndAdditiveSpark(harness);
+    VerifyParallelAsyncDenseParticlesBehindGlassAndWater(harness);
+    VerifyCompactedVolumetricSmokeBehindGlass(harness);
+
+    Require(harness.validationErrors.load(std::memory_order_relaxed) == 0u,
+            "Vulkan validation errors during E2E GPU particle reflect/refract suite");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2764,111 +4259,115 @@ int main(int argc, char **argv)
     try
     {
         const std::string shaderDir = argc > 1 ? (std::string(argv[1]) + "/") : "Build/";
-        RtSmokeContext ctx;
-        if (!ctx.Init())
+        uint32_t litPixels = 0u;
         {
-            std::cout << "qray_gpu_particles_smoke: skipped (RayQuery / AccelerationStructure unavailable)\n";
-            return 0;
+            RtSmokeContext ctx;
+            if (!ctx.Init())
+            {
+                std::cout << "qray_gpu_particles_smoke: skipped (RayQuery / AccelerationStructure unavailable)\n";
+                return 0;
+            }
+
+            nvrhi::IDevice *dev = ctx.nvrhi.GetDevice();
+            qray::rhi::RhiFrameContext frameCtx;
+            Require(frameCtx.Create(dev, qray::MAX_FRAMES_IN_FLIGHT), "RhiFrameContext::Create");
+            qray::rhi::RhiTextureTable texTable;
+            Require(texTable.Create(dev, 64u, &frameCtx), "RhiTextureTable::Create");
+
+            SmokeSceneResources r;
+            BuildSmokeFloorGeom(dev, r);
+            BuildSmokeTargetsAndBindings(dev, r);
+
+            qray::RhiGpuParticlePass pass;
+            qray::RhiGpuParticlePass::CreateInfo ci = {};
+            ci.pDevice = dev;
+            ci.pFrameContext = &frameCtx;
+            ci.pTextureTable = &texTable;
+            ci.pShaderFolderPath = shaderDir.c_str();
+            ci.maxParticles = 256u;
+            Require(pass.Create(ci), "RhiGpuParticlePass::Create");
+            pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+            std::vector<float> lutVecs(2u * 2u * 2u * 3u, 0.0f);
+            for (size_t i = 0; i < 8u; i++)
+            {
+                lutVecs[i * 3u + 0u] = 4.0f;
+            }
+            const QrVectorFieldCreateInfo vfi = { 2u, 2u, 2u, lutVecs.data() };
+            std::vector<uint16_t> brick;
+            qray::RhiGpuParticlePass::ResampleVectorFieldToBrick(vfi, qray::SpatialFrame(), brick);
+            const uint32_t lutSlot = pass.AllocateVectorFieldSlot(brick);
+            Require(lutSlot != UINT32_MAX, "AllocateVectorFieldSlot");
+
+            qray::RhiGpuParticlePass::VolumeSubmission vol = {};
+            vol.volume.kind = QR_VECTOR_FIELD_KIND_LUT_3D;
+            vol.volume.worldFromLocal.matrix[0][0] = 8.0f;
+            vol.volume.worldFromLocal.matrix[1][1] = 8.0f;
+            vol.volume.worldFromLocal.matrix[2][2] = 8.0f;
+            vol.volume.worldFromLocal.matrix[0][3] = 2.0f;
+            vol.volume.intensity = 1.0f;
+            vol.volume.maxSpeed = 6.0f;
+            vol.volume.tightness = 0.9f;
+            vol.volume.edgeFalloff = 0.0f;
+            vol.atlasSlot = lutSlot;
+
+            const uint32_t colFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                                      QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+                                      QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+            qray::RhiGpuParticlePass::SpawnSubmission colorSampleBurst = MakeModeBurst(
+                QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, 1.2f, 0.12f, 2.5f,
+                colFlags | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT);
+            colorSampleBurst.burst.direction = { { 0.0f, 1.0f, 0.0f } };
+            colorSampleBurst.burst.colorStart = { { 0.64f, 0.59f, 0.50f, 1.0f } };
+            colorSampleBurst.burst.colorEnd = { { 0.42f, 0.39f, 0.34f, 0.55f } };
+
+            const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> spawns = {
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.0f, 0.45f, -3.5f, colFlags),
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_SPARK,         0.0f, 0.6f,  -1.0f, colFlags),
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,    -0.5f, 0.8f,   0.0f, colFlags),
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D,     0.5f, 0.8f,  -2.0f, colFlags),
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,     2.0f, 1.0f,   0.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT),
+                MakeModeBurst(QR_GPU_PARTICLE_RENDER_NAIL_3D,      -1.5f, 0.45f, -2.5f, colFlags),
+                colorSampleBurst,
+            };
+
+            RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);
+            litPixels = VerifySmokePoolAndColorReadback(dev, pass, r);
+
+            VerifyFroxelDebrisLighting(dev, frameCtx, texTable, ci, r);
+            VerifyAabbAndGlassMaskDiscard(dev, frameCtx, texTable, ci, r);
+            VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_LIQUID, "liquid_blood");
+            VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, "retro_blood");
+            VerifyDarkRoomRestingChipParity(dev, frameCtx, texTable, ci, r);
+            VerifyRetroLiquidBloodMaterial(dev, frameCtx, texTable, ci, r);
+            VerifyImpactStainKillAndClear(dev, frameCtx, texTable, ci, r);
+
+            pass.RequestReset();
+            SmokeSceneResources medRes;
+            BuildSmokeFloorGeom(dev, medRes, true);
+            RunMediumPhysicsTests(dev, frameCtx, texTable, pass, medRes);
+
+            pass.RequestReset();
+            VerifyDecalFloorBlocksPassThroughLiquid(dev, frameCtx, texTable, pass);
+
+            pass.RequestReset();
+            RunShatterBoxAndMultiLiquidTests(dev, frameCtx, texTable, pass, r);
+
+            pass.RequestReset();
+            StaticRebuildCtx rebuildCtx = { dev, &frameCtx, &texTable, &pass, 0u };
+            RunStaticRebuildPersistenceTests(rebuildCtx, medRes, r);
+
+            RunScreenHitTests(frameCtx, texTable, pass, r);
+            RunLiquidSplashApiSmokeTest(dev, frameCtx, texTable, pass, r);
+
+            pass.ReleaseTargets();
+            frameCtx.WaitForIdle();
+            Require(ctx.errors == 0u, "Vulkan validation errors during GPU particle smoke");
         }
 
-        nvrhi::IDevice *dev = ctx.nvrhi.GetDevice();
-        qray::rhi::RhiFrameContext frameCtx;
-        Require(frameCtx.Create(dev, qray::MAX_FRAMES_IN_FLIGHT), "RhiFrameContext::Create");
-        qray::rhi::RhiTextureTable texTable;
-        Require(texTable.Create(dev, 64u, &frameCtx), "RhiTextureTable::Create");
-
-        SmokeSceneResources r;
-        BuildSmokeFloorGeom(dev, r);
-        BuildSmokeTargetsAndBindings(dev, r);
-
-        qray::RhiGpuParticlePass pass;
-        qray::RhiGpuParticlePass::CreateInfo ci = {};
-        ci.pDevice = dev;
-        ci.pFrameContext = &frameCtx;
-        ci.pTextureTable = &texTable;
-        ci.pShaderFolderPath = shaderDir.c_str();
-        ci.maxParticles = 256u;
-        Require(pass.Create(ci), "RhiGpuParticlePass::Create");
-        pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
-
-        std::vector<float> lutVecs(2u * 2u * 2u * 3u, 0.0f);
-        for (size_t i = 0; i < 8u; i++)
-        {
-            lutVecs[i * 3u + 0u] = 4.0f;
-        }
-        const QrVectorFieldCreateInfo vfi = { 2u, 2u, 2u, lutVecs.data() };
-        std::vector<uint16_t> brick;
-        qray::RhiGpuParticlePass::ResampleVectorFieldToBrick(vfi, qray::SpatialFrame(), brick);
-        const uint32_t lutSlot = pass.AllocateVectorFieldSlot(brick);
-        Require(lutSlot != UINT32_MAX, "AllocateVectorFieldSlot");
-
-        qray::RhiGpuParticlePass::VolumeSubmission vol = {};
-        vol.volume.kind = QR_VECTOR_FIELD_KIND_LUT_3D;
-        vol.volume.worldFromLocal.matrix[0][0] = 8.0f;
-        vol.volume.worldFromLocal.matrix[1][1] = 8.0f;
-        vol.volume.worldFromLocal.matrix[2][2] = 8.0f;
-        vol.volume.worldFromLocal.matrix[0][3] = 2.0f;
-        vol.volume.intensity = 1.0f;
-        vol.volume.maxSpeed = 6.0f;
-        vol.volume.tightness = 0.9f;
-        vol.volume.edgeFalloff = 0.0f;
-        vol.atlasSlot = lutSlot;
-
-        // Spawn floor-colliding retro square + sparks + billboard + debris + nail_3d,
-        // one set inside the LUT vector field at x = 2.0, and one floor-color-sampled burst.
-        const uint32_t colFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
-                                  QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
-                                  QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
-        qray::RhiGpuParticlePass::SpawnSubmission colorSampleBurst = MakeModeBurst(
-            QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, 1.2f, 0.12f, 2.5f,
-            colFlags | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT);
-        colorSampleBurst.burst.direction = { { 0.0f, 1.0f, 0.0f } };
-        colorSampleBurst.burst.colorStart = { { 0.64f, 0.59f, 0.50f, 1.0f } };
-        colorSampleBurst.burst.colorEnd = { { 0.42f, 0.39f, 0.34f, 0.55f } };
-
-        const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> spawns = {
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.0f, 0.45f, -3.5f, colFlags),
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_SPARK,         0.0f, 0.6f,  -1.0f, colFlags),
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,    -0.5f, 0.8f,   0.0f, colFlags),
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D,     0.5f, 0.8f,  -2.0f, colFlags),
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,     2.0f, 1.0f,   0.0f,
-                          QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT),
-            MakeModeBurst(QR_GPU_PARTICLE_RENDER_NAIL_3D,      -1.5f, 0.45f, -2.5f, colFlags),
-            colorSampleBurst,
-        };
-
-        RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);
-        const uint32_t litPixels = VerifySmokePoolAndColorReadback(dev, pass, r);
-
-        VerifyFroxelDebrisLighting(dev, frameCtx, texTable, ci, r);
-        VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_LIQUID, "liquid_blood");
-        VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, "retro_blood");
-        VerifyDarkRoomRestingChipParity(dev, frameCtx, texTable, ci, r);
-        VerifyRetroLiquidBloodMaterial(dev, frameCtx, texTable, ci, r);
-        VerifyImpactStainKillAndClear(dev, frameCtx, texTable, ci, r);
-
-        pass.RequestReset();
-        SmokeSceneResources medRes;
-        BuildSmokeFloorGeom(dev, medRes, true);
-        RunMediumPhysicsTests(dev, frameCtx, texTable, pass, medRes);
-
-        pass.RequestReset();
-        VerifyDecalFloorBlocksPassThroughLiquid(dev, frameCtx, texTable, pass);
-
-        pass.RequestReset();
-        RunShatterBoxAndMultiLiquidTests(dev, frameCtx, texTable, pass, r);
-
-        pass.RequestReset();
-        StaticRebuildCtx rebuildCtx = { dev, &frameCtx, &texTable, &pass, 0u };
-        RunStaticRebuildPersistenceTests(rebuildCtx, medRes, r);
-
-        RunScreenHitTests(frameCtx, texTable, pass, r);
-        RunLiquidSplashApiSmokeTest(dev, frameCtx, texTable, pass, r);
-
-        pass.ReleaseTargets();
-        frameCtx.WaitForIdle();
-        Require(ctx.errors == 0u, "Vulkan validation errors during GPU particle smoke");
-        std::cout << "qray_gpu_particles_smoke: passed (litPixels=" << litPixels << ")\n";
+        RunGpuParticleReflRefrEndToEndTests(shaderDir, argc > 2 ? argv[2] : nullptr);
+        std::cout << "qray_gpu_particles_smoke: passed (litPixels=" << litPixels << ", e2eReflRefr=8)\n";
         return 0;
     }
     catch (const std::exception &ex)

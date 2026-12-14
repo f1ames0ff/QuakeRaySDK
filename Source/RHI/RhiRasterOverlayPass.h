@@ -225,6 +225,7 @@ public:
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
+        nvrhi::ITexture *pQ2GlassFilterTexture = nullptr;
         nvrhi::IBuffer *pTonemappingBuffer = nullptr;
         const float *pDefaultViewProj = nullptr;
         uint32_t width = 0;

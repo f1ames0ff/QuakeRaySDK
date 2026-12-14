@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.88.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.89.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -1015,7 +1015,7 @@ if(QR_BUILD_TESTS)
         endif()
     endif()
     add_test(NAME qray_gpu_particles_smoke COMMAND qray_gpu_particles_smoke
-        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_gpu_particles_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
@@ -1502,7 +1502,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.88.0")
+set(QRAY_RENDERER_VERSION "0.89.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

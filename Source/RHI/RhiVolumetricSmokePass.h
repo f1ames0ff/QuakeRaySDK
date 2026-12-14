@@ -59,6 +59,7 @@ public:
         const VolumetricSmokePuff *puffs = nullptr;
         uint32_t puffCount = 0;
         VolumetricSmokeParams params{};
+        bool alreadyCompacted = false;
     };
 
     RhiVolumetricSmokePass();

@@ -229,8 +229,19 @@ RsGpuParticleFragOutput main(
     [[vk::location(5)]] float3 inWorldPos   : TEXCOORD4,
     [[vk::location(6)]] float2 inSoftDepth  : TEXCOORD5,
     [[vk::location(7)]] float4 inLiquidInfo : TEXCOORD6,
+    [[vk::location(8)]] float  inViewDepth  : TEXCOORD7,
     float4 fragCoord : SV_Position)
 {
+    if ((globalUniform.glassParticles & 2u) != 0u)
+    {
+        const int2 cbPixGlass = getCheckerboardPix(int2(fragCoord.xy));
+        const float4 glassMask = framebufQ2GlassFilter_Sampled.Load(int3(cbPixGlass, 0));
+        if (abs(glassMask.a) >= 4.0 && inViewDepth > glassMask.z + max(2.5e-4, glassMask.z * 1e-4))
+        {
+            discard;
+        }
+    }
+
     const uint bucket       = drawPush.mode;
     const uint mode         = gpuParticleBucketToMode(bucket);
     const bool isAdditive   = gpuParticleBucketIsAdditive(bucket);

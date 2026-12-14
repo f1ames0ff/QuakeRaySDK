@@ -901,6 +901,23 @@ void main()
 
 
 #if defined(Q2_REFL_REFR_SHADER)
+void q2FlushParticleLayerAndPaint(const int2   cbPix,
+                                  const bool   routeToParticleLayer,
+                                  const float4 particleLayerAccum,
+                                  const float  splitBranchAlphaWeight,
+                                  const float4 surfaceOverlay)
+{
+    if (routeToParticleLayer &&
+        (particleLayerAccum.a > 0.0 ||
+         max(particleLayerAccum.r, max(particleLayerAccum.g, particleLayerAccum.b)) > 0.0))
+    {
+        const int2 regularPix = getRegularPixFromCheckerboardPix(cbPix);
+        framebufQ2ParticleLayer[regularPix] = float4(
+            particleLayerAccum.rgb, particleLayerAccum.a * splitBranchAlphaWeight);
+    }
+    compositeGlassPaint(cbPix, surfaceOverlay);
+}
+
 RAYGEN_PRIMARY_ENTRY_ATTR
 void main()
 {
@@ -1009,6 +1026,12 @@ void main()
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     float activeWaterDensity = 1.0;
     uint liquidBounceCount = 0u;
+    const bool primaryRouteToParticleLayer =
+        globalUniform.glassBlur == 0u &&
+        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+        (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u;
+    float4 particleLayerAccum = (float4)0.0;
+    float splitBranchAlphaWeight = 1.0;
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
@@ -1289,6 +1312,7 @@ void main()
                 if (doSplit)
                 {
                     throughput *= 2.0;
+                    splitBranchAlphaWeight = doRefraction ? (2.0 * (1.0 - F)) : (2.0 * F);
                 }
             }
             else if (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID)
@@ -1333,6 +1357,7 @@ void main()
                     if (doSplit)
                     {
                         throughput *= 2.0;
+                        splitBranchAlphaWeight = doRefraction ? (2.0 * (1.0 - f)) : (2.0 * f);
                     }
                 }
             }
@@ -1363,6 +1388,7 @@ void main()
                 if (doSplit)
                 {
                     throughput *= 2.0;
+                    splitBranchAlphaWeight = doRefraction ? (2.0 * (1.0 - F)) : (2.0 * F);
                 }
             }
         }
@@ -1431,6 +1457,7 @@ void main()
                     if (doSplit)
                     {
                         throughput *= 2.0;
+                        splitBranchAlphaWeight = doRefraction ? (2.0 * (1.0 - f)) : (2.0 * f);
                     }
                 }
             }
@@ -1460,6 +1487,7 @@ void main()
                 if (doSplit)
                 {
                     throughput *= 2.0;
+                    splitBranchAlphaWeight = doRefraction ? (2.0 * (1.0 - F)) : (2.0 * F);
                 }
             }
         }
@@ -1562,6 +1590,7 @@ void main()
             if (doSplit)
             {
                 throughput *= 2.0;
+                splitBranchAlphaWeight = (correctMotionVector == 2) ? (2.0 * (1.0 - F)) : (2.0 * F);
             }
         }
         else
@@ -1613,24 +1642,55 @@ void main()
         currentPayload = traceReflectionRefractionRayWithMask(rayOrigin, rayDir, launchMask, launchTMin);
         rayStatsMark(RAY_STATS_CATEGORY_REFLECTION_REFRACTION);
 
-        if (!doesPayloadContainHitInfo(currentPayload))
+        const bool segHitSurface = doesPayloadContainHitInfo(currentPayload);
+        bool hitSkyBrush = false;
+        float skySegDist = globalUniform.rayLength * 2.0;
+        float segDist = 0.0;
+        float rayLen = 0.0;
+        float emis = 0.0;
+        uint emisBlendCode = 0u;
+
+        if (!segHitSurface)
         {
-            const bool hitSkyBrush = (q2ClassifyPayloadHit(currentPayload) == 2u);
-            const float skySegDist = hitSkyBrush
+            hitSkyBrush = (q2ClassifyPayloadHit(currentPayload) == 2u);
+            skySegDist = hitSkyBrush
                 ? q2ComputePayloadHitDistance(currentPayload, rayOrigin)
                 : (globalUniform.rayLength * 2.0);
+            segDist = skySegDist;
+        }
+        else
+        {
+            h = getHitInfoWithRayCone_ReflectionRefraction(
+                currentPayload, rayCone,
+                rayOrigin, rayDir, cameraRayDir,
+                virtualPos,
+                rayLen,
+                motionCurToPrev, motionDepthLinearCurToPrev,
+                emis,
+                emisBlendCode,
+                traversalBlur
+            );
+            {
+                const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
+                float3 stainEmis;
+                applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+                h.vertexEmission += stainEmis;
+            }
+            segDist = rayLen;
+        }
+
+        /* The particle stand-ins between the pane and the segment end: blended front-to-back
+           across CPU proxies, GPU particles, and volumetric smoke along [rayOrigin, rayOrigin + dir * segDist]. */
+        const float4 segLayer = q2TraceSegmentParticlesAndSmoke(
+            rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, pix);
+        q2FoldSegmentParticleSmokeLayer(segLayer, throughput, primaryRouteToParticleLayer,
+                                        particleLayerAccum, q2Transparent);
+
+        if (!segHitSurface)
+        {
             const float skyLod = primaryIsGlass && globalUniform.glassBlur == 0u ? 0.0 : h.roughness * (SKY_MIP_COUNT - 1.0);
             const float3 env = getSkyVisibleFiltered(rayDir, skyLod);
-            const bool smokeUseParticleLayer =
-                globalUniform.glassParticles != 0u && globalUniform.glassBlur == 0u &&
-                (primaryIsGlass || primaryIsWater);
-            q2BlendVolumetricSmoke(rayOrigin, rayDir, skySegDist, throughput,
-                                   smokeUseParticleLayer, q2Transparent, pix);
-            q2Transparent = q2AlphaBlendPremultiplied(float4(env * throughput, 1.0), q2Transparent);
-
-            /* The segment leaves the pane and reaches the sky: the frame's particle stand-ins
-               are the only thing between the two. */
-            q2BlendParticleProxies(rayOrigin, rayDir, skySegDist, throughput, pix);
+            q2Transparent = q2AlphaBlendPremultiplied(q2Transparent, float4(env * throughput, 1.0));
 
             uint4 q2SegFog1, q2SegFog2;
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
@@ -1659,47 +1719,14 @@ void main()
                god-rays reflection pass, whose sky continuation would otherwise
                march from the camera and count the primary segment twice. */
             framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
-            compositeGlassPaint(pix, surfaceOverlay);
+            q2FlushParticleLayerAndPaint(
+                pix, primaryRouteToParticleLayer, particleLayerAccum, splitBranchAlphaWeight, surfaceOverlay);
             return;
-        }
-
-        float rayLen;
-        float emis;
-        uint emisBlendCode;
-
-        h = getHitInfoWithRayCone_ReflectionRefraction(
-            currentPayload, rayCone,
-            rayOrigin, rayDir, cameraRayDir,
-            virtualPos,
-            rayLen,
-            motionCurToPrev, motionDepthLinearCurToPrev,
-            emis,
-            emisBlendCode,
-            traversalBlur
-        );
-        {
-            const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
-            float3 stainEmis;
-            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
-            h.vertexEmission += stainEmis;
         }
 
         uint4 q2SegFog1, q2SegFog2;
         q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
         q2FogAccum = q2AlphaBlendPremultiplied(q2SegmentFog(q2SegFog1, q2SegFog2, rayLen), q2FogAccum);
-
-        /* The particle stand-ins between the pane and the surface the segment found: blended into
-           the through-glass signal before the segment's material enters the compose, so the
-           sprite's coverage hides the surface behind it exactly as an opaque-adjacent sprite does
-           in the raster path. Every segment of the loop gets its own query: a stack of panes sees
-           the sprites at each interface, at the cost of one more traversal on the pixels that
-           recurse at all. */
-        q2BlendParticleProxies(rayOrigin, rayDir, rayLen, throughput, pix);
-        const bool smokeUseParticleLayer =
-            globalUniform.glassParticles != 0u && globalUniform.glassBlur == 0u &&
-            (primaryIsGlass || primaryIsWater);
-        q2BlendVolumetricSmoke(rayOrigin, rayDir, rayLen, throughput,
-                               smokeUseParticleLayer, q2Transparent, pix);
 
         hitInfoWasOverwritten = true;
         if (correctMotionVector == 2 && isPixOdd)
@@ -1725,7 +1752,8 @@ void main()
     }
 
 
-    compositeGlassPaint(pix, surfaceOverlay);
+    q2FlushParticleLayerAndPaint(
+        pix, primaryRouteToParticleLayer, particleLayerAccum, splitBranchAlphaWeight, surfaceOverlay);
     if (!hitInfoWasOverwritten)
     {
         return;

@@ -64,6 +64,36 @@ float3 resolveCheckerboard( Texture2D<uint4> src, const int2 regularPix, const i
     return lerp( center, crossColor, 0.5 );
 }
 
+float4 resolveParticleLayer(const int2 regularPix, const float4 center)
+{
+    const int width = (int)globalUniform.renderWidth;
+    const int height = (int)globalUniform.renderHeight;
+    const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, 1), int2(0, -1) };
+    float4 accum = (float4)0.0;
+    float weightSum = 0.0;
+
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const int2 tapPix = regularPix + offsets[k];
+        if (tapPix.x < 0 || tapPix.x >= width || tapPix.y < 0 || tapPix.y >= height)
+        {
+            continue;
+        }
+
+        const int2 tapCbPix = getCheckerboardPix(tapPix);
+        const float tapGlass = framebufQ2GlassFilter_Sampled.Load(int3(tapCbPix, 0)).a;
+        if (abs(tapGlass) >= 4.0 && needResolveCheckerboard(tapCbPix))
+        {
+            accum += framebufQ2ParticleLayer_Sampled.Load(int3(tapPix, 0));
+            weightSum += 1.0;
+        }
+    }
+
+    const float4 crossLayer = weightSum > 0.0 ? (accum / weightSum) : center;
+    return lerp(center, crossLayer, 0.5);
+}
+
 float4 sampleGlassLayer(int2 pix, bool reflection)
 {
     return float4(texelFetchScreenEmisRT(pix), framebufDepthNdc.Load(pix).r);
@@ -95,8 +125,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
        covered, so the mask gates the read. */
     if (abs(glass) >= 4.0)
     {
-        const float4 particleLayer = framebufQ2ParticleLayer_Sampled.Load(int3(pix, 0));
-        hdr = particleLayer.rgb + hdr * (1.0 - particleLayer.a);
+        float4 particleLayer = framebufQ2ParticleLayer_Sampled.Load(int3(pix, 0));
+        if (globalUniform.glassBlur == 0u && needResolveCheckerboard(checkerboardPix))
+        {
+            particleLayer = resolveParticleLayer(pix, particleLayer);
+        }
+        hdr = particleLayer.rgb + hdr * (1.0 - saturate(particleLayer.a));
     }
     if (globalUniform.glassBlur != 0u && abs(glass) >= 1.0)
     {

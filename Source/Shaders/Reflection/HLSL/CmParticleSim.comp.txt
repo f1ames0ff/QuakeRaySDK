@@ -46,6 +46,14 @@
 [0] offset 0 v4(float32)
 [1] offset 16 v4(float32)
 [2] offset 32 v4(uint32)
+=== block set 0 binding 14
+
+[0] offset 0 float32
+[1] offset 4 float32
+[2] offset 8 float32
+[3] offset 12 float32
+[4] offset 16 float32
+[5] offset 20 float32
 === block set 0 binding 2
 
 [0] offset 0 array[](uint32) stride 4
@@ -322,6 +330,10 @@ StorageBuffer
 === descriptor set 0 binding 13
 struct
 === descriptor set 0 binding 13: storage class
+StorageBuffer
+=== descriptor set 0 binding 14
+struct
+=== descriptor set 0 binding 14: storage class
 StorageBuffer
 === descriptor set 0 binding 1: storage class
 StorageBuffer

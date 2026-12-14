@@ -2248,8 +2248,73 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
     sim.worldUp[1] = sky.gpuParticles.worldUp[1];
     sim.worldUp[2] = sky.gpuParticles.worldUp[2];
+    if (sky.uniform != nullptr)
+    {
+        std::memcpy(sim.cameraPos, sky.uniform->GetData()->cameraPosition, sizeof(sim.cameraPos));
+    }
     sim.enableCollision = sky.gpuParticles.enableCollision;
     gpuParticlePass->Simulate(commandList, sim);
+}
+
+void NvrhiFrameSkeleton::RecordGpuParticleAccelStructFinalization(nvrhi::ICommandList *commandList,
+                                                                  uint32_t frameIndex,
+                                                                  const SkyFrameInputs &sky,
+                                                                  bool hostWantsGlassParticles)
+{
+    if (reflRefrPass != nullptr)
+    {
+        reflRefrPass->SetGpuParticlePool(
+            (gpuParticlePass != nullptr && gpuParticlePass->IsCreated())
+                ? gpuParticlePass->GetParticlePoolBuffer()
+                : nullptr);
+    }
+
+    if (commandList == nullptr || sky.disableRayTracedGeometry || !hostWantsGlassParticles ||
+        accelStructs == nullptr || gpuParticlePass == nullptr || !gpuParticlePass->IsCreated())
+    {
+        return;
+    }
+
+    const uint32_t aabbCount = gpuParticlePass->GetLastSimulatedAabbCount();
+    nvrhi::IBuffer *pAabbBuffer = gpuParticlePass->GetAabbBuffer();
+    if (aabbCount == 0u || pAabbBuffer == nullptr)
+    {
+        return;
+    }
+
+    const bool appended = accelStructs->AppendAndRebuildGpuParticleAccelStruct(
+        commandList, frameIndex, pAabbBuffer, aabbCount);
+    if (appended && sky.uniform != nullptr && worldUniformBuffer != nullptr)
+    {
+        sky.uniform->GetData()->glassParticles |= 2u;
+        rhi::writeBuffer(commandList, worldUniformBuffer,
+                         &sky.uniform->GetData()->glassParticles,
+                         sizeof(uint32_t),
+                         offsetof(ShGlobalUniform, glassParticles));
+    }
+}
+
+void NvrhiFrameSkeleton::UploadUniformAndRecordPreprocess(nvrhi::ICommandList *commandList,
+                                                          uint32_t frameIndex,
+                                                          const SkyFrameInputs &sky,
+                                                          bool tracedFrame,
+                                                          bool resetHistory)
+{
+    if (sky.uniform == nullptr || worldUniformBuffer == nullptr)
+    {
+        return;
+    }
+
+    const bool hostWantsGlassParticles = sky.uniform->GetData()->glassParticles != 0u;
+    PatchUniformBeforeUpload(sky.uniform->GetData(), accelStructs, rtDirectPass,
+                             frameIndex, tracedFrame, resetHistory);
+    rhi::writeBuffer(commandList, worldUniformBuffer, sky.uniform->GetData(), sizeof(ShGlobalUniform));
+    RecordTracedPreprocessAndStains(commandList, frameIndex, sky, tracedFrame);
+    if (tracedFrame)
+    {
+        RecordGpuParticleAccelStructFinalization(
+            commandList, frameIndex, sky, hostWantsGlassParticles);
+    }
 }
 
 namespace
@@ -2279,6 +2344,7 @@ RhiGpuParticlePass::RenderInputs BuildGpuParticleOverlayInputs(
     ri.pPingLfShTexture = ctx.pPingLfShTexture;
     ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
     ri.pPongHfTexture = ctx.pPongHfTexture;
+    ri.pQ2GlassFilterTexture = ctx.pQ2GlassFilterTexture;
     ri.pGiDiffuseTexture = b.pGiPass != nullptr ? b.pGiPass->GetCurrentDiffuseTexture(b.frameIndex) : nullptr;
     ri.pSsdoTexture = b.pGiPass != nullptr ? b.pGiPass->GetCurrentSsdoTexture(b.frameIndex) : nullptr;
     const bool skyReady = b.pSkyPass != nullptr && b.pSkyPass->IsCreated();
@@ -3169,9 +3235,12 @@ bool NvrhiFrameSkeleton::RecordParallelBridgeAndPrepass(uint32_t frameIndex,
     accelStructs->BuildTopLevelFromPreparedDynamic(cmdBridge, dynInputs, worldUniformBuffer.Get());
     EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
 
+    const bool hostWantsGlassParticles =
+        (sky.uniform != nullptr && sky.uniform->GetData()->glassParticles != 0u);
     PatchUniformBeforeUpload(sky.uniform->GetData(), accelStructs, rtDirectPass, frameIndex, true, false);
     rhi::writeBuffer(cmdBridge, worldUniformBuffer, sky.uniform->GetData(), sizeof(ShGlobalUniform));
     RecordTracedPreprocessAndStains(cmdBridge, frameIndex, sky, true);
+    RecordGpuParticleAccelStructFinalization(cmdBridge, frameIndex, sky, hostWantsGlassParticles);
     EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP);
 
     const rhi::RhiAccelStructs::VertexDataBuffers vertexData = accelStructs->GetVertexDataBuffers(frameIndex);
@@ -4039,27 +4108,9 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     // in its own TLAS order right after the build, and they are patched into the CPU copy here,
     // before it is uploaded - the host's PrepareForBuildingTLAS fills only the static prefix of the
     // engine's own list. A frame whose build produced no instance list leaves the CPU copy alone.
-    if (sky.uniform != nullptr && worldUniformBuffer != nullptr)
-    {
-        PatchUniformBeforeUpload(sky.uniform->GetData(), accelStructs, rtDirectPass,
-                                 frameIndex, tracedFrame, resetHistory);
-
-        // A4.5: fltEnable is no longer forced - the engine's cvar-driven value selects the
-        // denoiser, and the traced branch below derives `filterEnabled` from the same bytes it
-        // uploads here, so the chain the module records and the gradient the raygens read always
-        // agree.
-
-        rhi::writeBuffer(commandList, worldUniformBuffer, sky.uniform->GetData(), sizeof(ShGlobalUniform));
-
-        // The dynamic geometry's shading normals (see RhiAccelStructs::RecordVertexPreprocessing):
-        // the engine's own preprocessing pass writes the engine's dynamic buffers, which the RHI
-        // trace never reads, so the module runs the same shader over its per-slot copies - the very
-        // bytes the TLAS and the traced passes below use. The call has to follow the uniform upload
-        // just above: the pass reads the per-instance geometry ranges out of that uniform, and this
-        // frame's ranges are what the patch above wrote into it. Only the traced modes need it; the
-        // raster chain has no consumer of a normal.
-        RecordTracedPreprocessAndStains(commandList, frameIndex, sky, tracedFrame);
-    }
+    // A4.5 / dynamic preprocessing: patch the per-frame instance ranges, upload the uniform,
+    // preprocess dynamic shading normals/stains, and finalize GPU-particle BLAS/TLAS for traced modes.
+    UploadUniformAndRecordPreprocess(commandList, frameIndex, sky, tracedFrame, resetHistory);
 
     nvrhi::ITexture *uiTarget = sky.renderUiOnly ? PrepareUiTarget(frameIndex, sky) : nullptr;
     EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP);
@@ -6130,6 +6181,7 @@ void NvrhiFrameSkeleton::PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *com
     input.lightSet = lightSet.Get();
     input.puffs = sky.volumetricSmokePuffs;
     input.puffCount = sky.volumetricSmokePuffCount;
+    input.alreadyCompacted = sky.volumetricSmokeCompacted;
     input.params.puffCount = std::min(sky.volumetricSmokePuffCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
     input.params.halfWidth = sky.width;
     input.params.halfHeight = sky.height;

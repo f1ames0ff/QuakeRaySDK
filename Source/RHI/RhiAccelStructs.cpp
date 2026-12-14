@@ -588,6 +588,10 @@ RhiAccelStructs::~RhiAccelStructs()
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         topLevel[i] = nullptr;
+        gpuParticleBlas[i] = nullptr;
+        gpuParticleBlasCapacity[i] = 0;
+        gpuParticleProxyActive[i] = false;
+        lastTlasInstances[i].clear();
 
         for (DynamicBlas &blas : dynamicBlas[i])
         {
@@ -3401,7 +3405,8 @@ void RhiAccelStructs::TryAppendParticleProxyInstance(nvrhi::ICommandList *pComma
 
 void RhiAccelStructs::BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pCommandList,
                                                      uint32_t frameIndex,
-                                                     const std::vector<nvrhi::rt::InstanceDesc> &instances)
+                                                     const std::vector<nvrhi::rt::InstanceDesc> &instances,
+                                                     uint32_t reserveHeadroom)
 {
     if (instances.empty())
     {
@@ -3409,11 +3414,12 @@ void RhiAccelStructs::BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pComma
     }
 
     const uint32_t instanceCount = static_cast<uint32_t>(instances.size());
-    if (topLevel[frameIndex] == nullptr || topLevelCapacity[frameIndex] < instanceCount)
+    const uint32_t requiredCapacity = std::min<uint32_t>(instanceCount + reserveHeadroom, MAX_TOTAL_TLAS_INSTANCES);
+    if (topLevel[frameIndex] == nullptr || topLevelCapacity[frameIndex] < requiredCapacity)
     {
         const bool replacingTlas = (topLevel[frameIndex] != nullptr);
         uint32_t capacity = 1024u;
-        while (capacity < instanceCount && capacity < MAX_TOTAL_TLAS_INSTANCES)
+        while (capacity < requiredCapacity && capacity < MAX_TOTAL_TLAS_INSTANCES)
         {
             capacity <<= 1u;
         }
@@ -3485,7 +3491,8 @@ void RhiAccelStructs::FinalizeTopLevelBuild(nvrhi::ICommandList *pCommandList,
 
     RecordVertexDataCopies(pCommandList, frameIndex);
 
-    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, instances);
+    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, instances, 1u);
+    lastTlasInstances[frameIndex] = instances;
 
     if (summaryDue)
     {
@@ -3558,6 +3565,8 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
     smokeProxyActive[frameIndex] = false;
+    gpuParticleProxyActive[frameIndex] = false;
+    lastTlasInstances[frameIndex].clear();
     pendingSmokePuffs = nullptr;
     pendingSmokePuffCount = 0;
 
@@ -3630,6 +3639,8 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
+    gpuParticleProxyActive[frameIndex] = false;
+    lastTlasInstances[frameIndex].clear();
     preparedDynamicReady[frameIndex] = false;
     preparedParticleReady[frameIndex] = false;
     preparedSmokeReady[frameIndex] = false;
@@ -3678,6 +3689,110 @@ nvrhi::IBuffer *RhiAccelStructs::GetParticleProxyBuffer(uint32_t frameIndex) con
     }
 
     return particleProxyBuffer[frameIndex].Get();
+}
+
+bool RhiAccelStructs::EnsureGpuParticleBlas(uint32_t frameIndex, nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount)
+{
+    const uint32_t maxBufferAabbs =
+        static_cast<uint32_t>(pAabbBuffer->getDesc().byteSize / sizeof(ParticleAabb));
+    if (maxBufferAabbs == 0u || aabbCount > maxBufferAabbs)
+    {
+        return false;
+    }
+
+    if (gpuParticleBlas[frameIndex] != nullptr && gpuParticleBlasCapacity[frameIndex] >= aabbCount)
+    {
+        return true;
+    }
+
+    const uint32_t doubled = gpuParticleBlasCapacity[frameIndex] * 2u;
+    const uint32_t newCap = std::min(maxBufferAabbs, std::max(aabbCount, doubled));
+    nvrhi::rt::GeometryAABBs boxes;
+    boxes.setBuffer(pAabbBuffer).setOffset(0).setCount(newCap).setStride(sizeof(ParticleAabb));
+
+    nvrhi::rt::GeometryDesc geom;
+    geom.setAABBs(boxes);
+    geom.setFlags(nvrhi::rt::GeometryFlags::None);
+
+    nvrhi::rt::AccelStructDesc desc;
+    desc.bottomLevelGeometries = { geom };
+    desc.setBuildFlags(DYNAMIC_BLAS_BUILD_FLAGS);
+    desc.setDebugName("RHI GPU particles slot " + std::to_string(frameIndex));
+
+    nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+    if (handle == nullptr)
+    {
+        print("Warning: RHI: failed to create GPU particle BLAS");
+        return false;
+    }
+
+    if (gpuParticleBlas[frameIndex] != nullptr)
+    {
+        frameContext->Retire(std::move(gpuParticleBlas[frameIndex]));
+    }
+    gpuParticleBlas[frameIndex] = std::move(handle);
+    gpuParticleBlasCapacity[frameIndex] = newCap;
+    return true;
+}
+
+bool RhiAccelStructs::AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList *pCommandList,
+                                                             uint32_t frameIndex,
+                                                             nvrhi::IBuffer *pAabbBuffer,
+                                                             uint32_t aabbCount)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        gpuParticleProxyActive[frameIndex] = false;
+    }
+    if (device == nullptr || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        pAabbBuffer == nullptr || aabbCount == 0u ||
+        lastTlasInstances[frameIndex].empty() ||
+        lastTlasInstances[frameIndex].size() >= MAX_TOTAL_TLAS_INSTANCES)
+    {
+        return false;
+    }
+
+    if (!EnsureGpuParticleBlas(frameIndex, pAabbBuffer, aabbCount))
+    {
+        return false;
+    }
+
+    pCommandList->setBufferState(
+        pAabbBuffer, nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+    pCommandList->commitBarriers();
+
+    nvrhi::rt::GeometryAABBs boxes;
+    boxes.setBuffer(pAabbBuffer).setOffset(0).setCount(aabbCount).setStride(sizeof(ParticleAabb));
+
+    nvrhi::rt::GeometryDesc geometry;
+    geometry.setAABBs(boxes);
+    geometry.setFlags(nvrhi::rt::GeometryFlags::None);
+
+    pCommandList->buildBottomLevelAccelStruct(gpuParticleBlas[frameIndex].Get(), &geometry, 1,
+                                              DYNAMIC_BLAS_BUILD_FLAGS);
+
+    nvrhi::rt::InstanceDesc instance;
+    instance.setBLAS(gpuParticleBlas[frameIndex].Get());
+    instance.setInstanceMask(INSTANCE_MASK_PARTICLE);
+    instance.setInstanceID(GPU_PARTICLE_TLAS_INSTANCE_ID);
+    instance.setInstanceContributionToHitGroupIndex(0);
+    instance.setFlags(nvrhi::rt::InstanceFlags::None);
+    lastTlasInstances[frameIndex].push_back(instance);
+
+    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, lastTlasInstances[frameIndex], 0u);
+    if (topLevel[frameIndex] == nullptr)
+    {
+        return false;
+    }
+
+    tlasInstanceCount = static_cast<uint32_t>(lastTlasInstances[frameIndex].size());
+    gpuParticleProxyActive[frameIndex] = true;
+    return true;
+}
+
+bool RhiAccelStructs::IsGpuParticleProxyActive(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && gpuParticleProxyActive[frameIndex];
 }
 
 RhiAccelStructs::VertexDataBuffers RhiAccelStructs::GetVertexDataBuffers(uint32_t frameIndex) const

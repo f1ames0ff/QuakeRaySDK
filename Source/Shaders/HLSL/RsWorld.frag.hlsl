@@ -77,7 +77,7 @@ RsWorldFragOutput main( [[vk::location(0)]] float4 vertColor    : TEXCOORD0,
        depth (RaygenPrimary.hlsli) and its alpha's magnitude above four marks the normal-map glass
        mode; the fragment's own view depth is the reciprocal of SV_Position.w, the clip-space w the
        perspective divide interpolates to 1/w. The flag is zero for every non-sprite draw. */
-    if (rasterizerFragInfo.particleProxy != 0u && globalUniform.glassParticles != 0u)
+    if (rasterizerFragInfo.particleProxy != 0u && (globalUniform.glassParticles & 1u) != 0u)
     {
         const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
         const float4 glassMask = framebufQ2GlassFilter_Sampled.Load(int3(cbPix, 0));

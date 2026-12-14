@@ -203,6 +203,7 @@ public:
         const VolumetricSmokePuff *volumetricSmokePuffs = nullptr;
         uint32_t volumetricSmokePuffCount = 0;
         bool volumetricSmokeEnabled = true;
+        bool volumetricSmokeCompacted = false;
 
         struct GpuParticles
         {
@@ -891,6 +892,10 @@ private:
                                         const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordGpuParticleAccelStructFinalization(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                                  const SkyFrameInputs &sky, bool hostWantsGlassParticles);
+    void UploadUniformAndRecordPreprocess(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                          const SkyFrameInputs &sky, bool tracedFrame, bool resetHistory);
     void RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                 const SkyFrameInputs &sky, bool tracedFrame);
     void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,

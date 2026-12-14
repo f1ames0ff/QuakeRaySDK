@@ -136,6 +136,7 @@ public:
     {
         float worldUpAndPad[4];
         uint32_t shatterRange[4];
+        float cameraPosAndPad[4];
     };
 
     struct DrawPush
@@ -190,6 +191,7 @@ public:
         float dt = 0.0f;
         float time = 0.0f;
         float worldUp[3] = { 0.0f, 0.0f, 1.0f };
+        float cameraPos[3] = { 0.0f, 0.0f, 0.0f };
         bool enableCollision = true;
     };
 
@@ -203,6 +205,7 @@ public:
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
+        nvrhi::ITexture *pQ2GlassFilterTexture = nullptr;
         nvrhi::ITexture *pGiDiffuseTexture = nullptr;
         nvrhi::ITexture *pSsdoTexture = nullptr;
         nvrhi::ITexture *pSkyCubemapTexture = nullptr;
@@ -267,6 +270,8 @@ public:
     uint32_t GetActiveSlotLimit() const { return activeSlotLimit; }
     bool HasStainCapableParticles() const { return ranStainSimThisFrame || remainingStainLifetime > 0.0f; }
     nvrhi::IBuffer *GetParticlePoolBuffer() const { return particlePoolBuffer; }
+    nvrhi::IBuffer *GetAabbBuffer() const { return particleAabbBuffer; }
+    uint32_t GetLastSimulatedAabbCount() const { return lastSimulatedAabbCount; }
 
 private:
     struct FrameResources
@@ -309,6 +314,7 @@ private:
         nvrhi::ITexture *pingLfShRef = nullptr;
         nvrhi::ITexture *pingLfCocgRef = nullptr;
         nvrhi::ITexture *pongHfRef = nullptr;
+        nvrhi::ITexture *drawQ2GlassFilterRef = nullptr;
         nvrhi::ITexture *drawGiDiffuseRef = nullptr;
         nvrhi::ITexture *drawSsdoRef = nullptr;
         nvrhi::ITexture *drawPreFinalRef = nullptr;
@@ -422,6 +428,7 @@ private:
     nvrhi::Format pipelineColor1Format = nvrhi::Format::UNKNOWN;
 
     nvrhi::BufferHandle particlePoolBuffer;
+    nvrhi::BufferHandle particleAabbBuffer;
     nvrhi::BufferHandle shatterCountersBuffer;
     nvrhi::TextureHandle vectorFieldAtlas;
     nvrhi::SamplerHandle vectorFieldSampler;
@@ -443,6 +450,7 @@ private:
     FrameResources frameSlots[MAX_FRAMES_IN_FLIGHT];
     uint32_t ringWriteCursor = 0u;
     uint32_t activeSlotLimit = 0u;
+    uint32_t lastSimulatedAabbCount = 0u;
     float remainingMaxLifetime = 0.0f;
     float remainingLiquidLifetime = 0.0f;
     float remainingShatterLifetime = 0.0f;
@@ -462,7 +470,7 @@ static_assert(sizeof(RhiGpuParticlePass::ShParticleShatterEvent) == 80, "ShParti
 static_assert(sizeof(RhiGpuParticlePass::ShVectorFieldVolume) == 144, "ShVectorFieldVolume must be 144 bytes");
 static_assert(sizeof(RhiGpuParticlePass::ShMediumVolume) == 96, "ShMediumVolume must be 96 bytes");
 static_assert(sizeof(RhiGpuParticlePass::SimParams) == 64 + 16 * 144, "SimParams layout mismatch");
-static_assert(sizeof(RhiGpuParticlePass::ShatterParams) == 32, "ShatterParams must be 32 bytes");
+static_assert(sizeof(RhiGpuParticlePass::ShatterParams) == 48, "ShatterParams must be 48 bytes");
 static_assert(sizeof(RhiGpuParticlePass::DrawPush) == 80, "DrawPush must be 80 bytes");
 
 }

@@ -30,6 +30,7 @@ namespace qray
     inline constexpr uint32_t SMOKE_FROXEL_CLUSTER_MAX_PUFFS    = 256u;
     inline constexpr uint32_t SMOKE_NOISE_3D_SIZE               = 128u;
     inline constexpr uint32_t SMOKE_TLAS_INSTANCE_ID            = 1u;
+    inline constexpr uint32_t GPU_PARTICLE_TLAS_INSTANCE_ID     = 2u;
 
     struct VolumetricSmokePuff
     {

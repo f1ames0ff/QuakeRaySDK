@@ -137,6 +137,7 @@ void main(
     [[vk::location(5)]] out float3 outWorldPos    : TEXCOORD4,
     [[vk::location(6)]] out float2 outSoftDepth   : TEXCOORD5,
     [[vk::location(7)]] out float4 outLiquidInfo  : TEXCOORD6,
+    [[vk::location(8)]] out float  outViewDepth   : TEXCOORD7,
     out float4 outPosition : SV_Position)
 {
     const uint bucket     = drawPush.mode;
@@ -343,4 +344,5 @@ void main(
     outSoftDepth  = float2(camDist, softRange);
     outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + (isGlowOrb ? 2.0 : 0.0));
     outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    outViewDepth  = outPosition.w;
 }

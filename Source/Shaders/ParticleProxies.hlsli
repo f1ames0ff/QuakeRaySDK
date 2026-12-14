@@ -22,9 +22,12 @@
 #include "SmokeLight.hlsli"
 #include "TransparencyFroxels.hlsli"
 #include "VolumetricSmokeCommon.hlsli"
+#include "GpuParticles.hlsli"
+#include "LiquidOptics.hlsli"
+#include "LightVolumeGpu.hlsli"
 
 // Like DESC_SET_RANDOM in RaygenPrimary.hlsli this is the position itself: the reflect/refract
-// pipeline's fifth layout is this module's one-item proxy layout.
+// pipeline's fifth layout is this module's proxy/smoke/GPU-particle layout.
 #define DESC_SET_PARTICLE_PROXIES 5
 
 // The tenth layout carries the engine's tonemapping array, for the unlit stand-ins' exposure.
@@ -70,16 +73,9 @@ struct ShParticleProxy
 [[vk::binding(3, DESC_SET_PARTICLE_PROXIES)]] StructuredBuffer<ShVolumetricSmokeLit> smokeReflLit;
 [[vk::binding(4, DESC_SET_PARTICLE_PROXIES)]] Texture3D<float4> smokeReflNoise3D;
 [[vk::binding(5, DESC_SET_PARTICLE_PROXIES)]] SamplerState smokeReflNoiseSampler;
+[[vk::binding(6, DESC_SET_PARTICLE_PROXIES)]] StructuredBuffer<ShGpuParticle> gpuParticlePool;
 
 [[vk::binding(0, DESC_SET_PARTICLE_TONEMAPPING)]] StructuredBuffer<ShTonemapping> particleTonemapping;
-
-struct ShParticleHit
-{
-    float3 color;
-    float  opacity;
-    uint   blendOp;
-    bool   valid;
-};
 
 float4 unpackParticleColor(const uint packed)
 {
@@ -206,108 +202,912 @@ float3 particleProxyAmbient(const int2 cbPix)
     return ambient;
 }
 
-// The one inline query of the pixel: the same shadow-ray flags-and-commit shape SmokeLight.hlsli
-// uses, over the particle instance the TLAS carries behind INSTANCE_MASK_PARTICLE - no scene ray's
-// cull mask includes the bit, so only this query ever reaches the proxy BLAS. Committing the
-// accepted candidate and letting traversal continue keeps the nearest stand-in of the segment; the
-// mask is the caller's gate, so a frame without proxies performs no traversal at all.
-ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const float tMin,
-                                 const float tMax, const int2 cbPix)
+#define PARTICLE_HIT_KIND_CPU 0u
+#define PARTICLE_HIT_KIND_GPU 1u
+#define MAX_SEGMENT_PARTICLE_HITS 4u
+#define MAX_SEGMENT_SMOKE_PUFFS 12u
+#define MAX_PARTICLE_QUERY_CANDIDATES 160u
+
+struct ShGpuObbDesc
 {
-    ShParticleHit result;
-    result.color = (float3)0.0;
-    result.opacity = 0.0;
-    result.blendOp = PARTICLE_BLEND_ALPHA_OVER;
-    result.valid = false;
+    float3 center;
+    float3 axisX;
+    float3 axisY;
+    float3 axisZ;
+    float3 halfExtents;
+};
 
-    RayQuery<RAY_FLAG_NONE> query;
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = dir;
-    ray.TMin = tMin;
-    ray.TMax = tMax;
+struct ShGpuGeomHit
+{
+    float  t;
+    float2 uv;
+    float3 normal;
+    float  alphaScale;
+    bool   hit;
+};
 
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, INSTANCE_MASK_PARTICLE, ray);
+struct ShGpuVisualState
+{
+    uint   mode;
+    uint   flags;
+    float4 col;
+    float  curSize;
+    float  lifeFrac;
+    bool   isResting;
+    bool   isFloatingInLiquid;
+    bool   valid;
+};
 
-    float bestT = tMax;
-    float3 bestBary = (float3)0.0;
-    float2 bestUv = (float2)0.0;
-    bool hasBest = false;
+struct ShRayFrame
+{
+    float3 origin;
+    float3 d;
+    float3 basisR;
+    float3 basisU;
+    float3 worldUp;
+    float2 rangeT;
+};
 
-    while (query.Proceed())
+struct ShSegmentParticleHit
+{
+    float t;
+    uint  kindAndIndex;
+    uint  packedUv;
+    uint  packedNormal;
+};
+
+struct ShSegmentMediaDesc
+{
+    uint   mediaType;
+    float3 waterColor;
+    float  waterDensity;
+};
+
+struct ShSegmentCompositeState
+{
+    float3 rgb;
+    float  trans;
+    uint   nextHit;
+    uint   hitCount;
+};
+
+struct ShSegmentSmokeList
+{
+    uint  puffs[MAX_SEGMENT_SMOKE_PUFFS];
+    uint  count;
+    float segMin;
+    float segMax;
+    float minRad;
+};
+
+uint q2PackUnorm2x16(const float2 v)
+{
+    const uint2 q = uint2(clamp(round(saturate(v) * 65535.0), 0.0, 65535.0));
+    return q.x | (q.y << 16u);
+}
+
+float2 q2UnpackUnorm2x16(const uint packed)
+{
+    return float2(float(packed & 0xFFFFu), float(packed >> 16u)) / 65535.0;
+}
+
+uint q2PackOctNormal(const float3 n)
+{
+    const float3 nn = safeNormalize(n);
+    const float l1 = abs(nn.x) + abs(nn.y) + abs(nn.z);
+    float2 oct = nn.xy / max(l1, 1e-6);
+    if (nn.z < 0.0)
     {
-        if (query.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE)
-        {
-            continue;
-        }
+        const float2 signs = float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+        oct = (1.0 - abs(oct.yx)) * signs;
+    }
+    return q2PackUnorm2x16(oct * 0.5 + 0.5);
+}
 
-        if (query.CandidateInstanceID() != 0u)
-        {
-            continue;
-        }
+float3 q2UnpackOctNormal(const uint packed)
+{
+    const float2 oct = q2UnpackUnorm2x16(packed) * 2.0 - 1.0;
+    float3 n = float3(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0)
+    {
+        const float2 signs = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signs;
+    }
+    return safeNormalize(n);
+}
 
-        const ShParticleProxy candidate = particleProxies[query.CandidatePrimitiveIndex()];
+ShGpuGeomHit q2MakeMissGpuHit()
+{
+    ShGpuGeomHit res;
+    res.t = 0.0;
+    res.uv = (float2)0.0;
+    res.normal = float3(0.0, 0.0, 1.0);
+    res.alphaScale = 1.0;
+    res.hit = false;
+    return res;
+}
 
-        float tHit;
-        if (candidate.kind == PARTICLE_PROXY_KIND_TRIANGLE)
+float3 q2EvalSegmentMediaTransmittance(const ShSegmentMediaDesc media, const float dist)
+{
+    if (dist <= 0.0)
+    {
+        return (float3)1.0;
+    }
+    if (media.mediaType == MEDIA_TYPE_WATER)
+    {
+        const float3 ext = -log(max(media.waterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
+        return exp(-dist * ext * max(media.waterDensity, 0.0));
+    }
+    return getMediaTransmittance(media.mediaType, dist);
+}
+
+float3 q2RotateAroundAxis(const float3 v, const float3 axis, const float angle)
+{
+    const float c = cos(angle);
+    const float s = sin(angle);
+    return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
+}
+
+ShGpuGeomHit q2IntersectObb(const float3 origin,
+                            const float3 dir,
+                            const ShGpuObbDesc box,
+                            const float2 rangeT)
+{
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    const float3 rel = origin - box.center;
+    const float3 ro = float3(dot(rel, box.axisX), dot(rel, box.axisY), dot(rel, box.axisZ));
+    const float3 rd = float3(dot(dir, box.axisX), dot(dir, box.axisY), dot(dir, box.axisZ));
+
+    float tNear = rangeT.x;
+    float tFar = rangeT.y;
+    int hitAxis = -1;
+    float hitSign = 1.0;
+
+    [unroll]
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float rdi = rd[axis];
+        const float roi = ro[axis];
+        const float he = max(box.halfExtents[axis], 1e-5);
+        if (abs(rdi) < 1e-8)
         {
-            float3 bary;
-            if (intersectParticleTriangle(candidate, origin, dir, tMin, tMax, tHit, bary))
+            if (abs(roi) > he)
             {
-                query.CommitProceduralPrimitiveHit(tHit);
-                if (tHit < bestT)
-                {
-                    bestT = tHit;
-                    bestBary = bary;
-                    hasBest = true;
-                }
+                return res;
             }
         }
         else
         {
-            float2 uv;
-            if (intersectParticleBillboard(candidate, origin, dir, tMin, tMax, tHit, uv))
+            const float invD = 1.0 / rdi;
+            const float s0 = (-he - roi) * invD;
+            const float s1 = ( he - roi) * invD;
+            const float sMin = min(s0, s1);
+            const float sMax = max(s0, s1);
+            if (sMin > tNear)
             {
-                query.CommitProceduralPrimitiveHit(tHit);
-                if (tHit < bestT)
+                tNear = sMin;
+                hitAxis = axis;
+                hitSign = rdi > 0.0 ? -1.0 : 1.0;
+            }
+            tFar = min(tFar, sMax);
+            if (tNear > tFar)
+            {
+                return res;
+            }
+        }
+    }
+
+    if (tNear < rangeT.x || tNear > rangeT.y)
+    {
+        return res;
+    }
+
+    const float3 localHit = ro + rd * tNear;
+    float3 worldN = -safeNormalize(dir);
+    float2 uv = float2(0.5, 0.5);
+    if (hitAxis == 0)
+    {
+        worldN = box.axisX * hitSign;
+        uv = clamp(0.5 + 0.5 * localHit.yz / max(box.halfExtents.yz, (float2)1e-5), 0.0, 1.0);
+    }
+    else if (hitAxis == 1)
+    {
+        worldN = box.axisY * hitSign;
+        uv = clamp(0.5 + 0.5 * localHit.xz / max(box.halfExtents.xz, (float2)1e-5), 0.0, 1.0);
+    }
+    else if (hitAxis == 2)
+    {
+        worldN = box.axisZ * hitSign;
+        uv = clamp(0.5 + 0.5 * localHit.xy / max(box.halfExtents.xy, (float2)1e-5), 0.0, 1.0);
+    }
+
+    res.hit = true;
+    res.t = tNear;
+    res.normal = worldN;
+    res.uv = uv;
+    return res;
+}
+
+ShGpuGeomHit q2IntersectOrientedQuad(const float3 origin,
+                                     const float3 d,
+                                     const float3 center,
+                                     const float3 axisX,
+                                     const float3 axisY,
+                                     const float2 halfExtents,
+                                     const float2 rangeT)
+{
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    const float planeT = dot(center - origin, d);
+    if (planeT < rangeT.x || planeT > rangeT.y)
+    {
+        return res;
+    }
+
+    const float3 rel = origin + d * planeT - center;
+    const float2 local = float2(
+        dot(rel, axisX) / max(halfExtents.x, 1e-6),
+        dot(rel, axisY) / max(halfExtents.y, 1e-6));
+    if (any(abs(local) > 1.0))
+    {
+        return res;
+    }
+
+    res.hit = true;
+    res.t = planeT;
+    res.uv = local * 0.5 + 0.5;
+    res.normal = -d;
+    return res;
+}
+
+ShGpuVisualState q2EvalGpuVisualState(const ShGpuParticle p)
+{
+    ShGpuVisualState v;
+    v.mode = min(p.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
+    v.flags = p.meta.x >> 8u;
+    v.isResting = (v.flags & GPU_PARTICLE_FLAG_RESTING) != 0u;
+    v.isFloatingInLiquid = false;
+    v.col = (float4)0.0;
+    v.curSize = 0.0;
+    v.lifeFrac = 0.0;
+    v.valid = false;
+
+    if (p.velAndLife.w <= 0.0 || p.posAndAge.w >= p.velAndLife.w ||
+        !all(isfinite(p.posAndAge.xyz)) || !all(isfinite(p.velAndLife.xyz)))
+    {
+        return v;
+    }
+
+    const uint curMedium = gpuParticleGetMedium(v.flags);
+    const bool isInLiquid =
+        (curMedium != GPU_PARTICLE_MEDIUM_AIR) && (curMedium != GPU_PARTICLE_MEDIUM_UNINITIALIZED);
+    v.isFloatingInLiquid = ((v.flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u) && isInLiquid;
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
+    const bool settledStain =
+        v.mode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
+        (v.flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
+        (v.isResting || stainedOnce);
+
+    v.lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
+    const float endFade = v.isFloatingInLiquid
+        ? smoothstep(1.0, 0.15, v.lifeFrac)
+        : (settledStain ? smoothstep(1.0, 0.35, v.lifeFrac) : smoothstep(1.0, 0.78, v.lifeFrac));
+    v.col = lerp(p.colorStart, p.colorEnd, v.lifeFrac);
+    v.col.a *= endFade;
+    if (v.col.a <= 1e-4 || !isfinite(v.col.a))
+    {
+        return v;
+    }
+
+    const float sizeFade = settledStain ? lerp(1.0, 0.35, smoothstep(0.45, 1.0, v.lifeFrac)) : 1.0;
+    v.curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, v.lifeFrac) * sizeFade, 1e-4);
+    v.valid = isfinite(v.curSize);
+    return v;
+}
+
+ShRayFrame q2MakeRayFrame(const float3 origin, const float3 d, const float2 rangeT)
+{
+    ShRayFrame rf;
+    rf.origin = origin;
+    rf.d = d;
+    rf.worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+        ? safeNormalize(globalUniform.worldUpVector.xyz)
+        : float3(0.0, 0.0, 1.0);
+    const float3 refHint = abs(dot(d, rf.worldUp)) < 0.99 ? rf.worldUp : float3(1.0, 0.0, 0.0);
+    rf.basisR = safeNormalize(cross(d, refHint));
+    rf.basisU = cross(rf.basisR, d);
+    rf.rangeT = rangeT;
+    return rf;
+}
+
+ShGpuGeomHit q2IntersectGpuSpark(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    const float3 vel = v.isResting ? (float3)0.0 : p.velAndLife.xyz;
+    const float camDist = max(length(p.posAndAge.xyz - globalUniform.cameraPosition.xyz), 0.1);
+    const float baseRadius = 0.5 * v.curSize;
+    const float halfThick = max(baseRadius, min(camDist / max(float(globalUniform.renderHeight), 1.0), 0.05));
+    const float alphaScale = saturate(baseRadius / halfThick);
+    const float velLen = length(vel);
+    const float halfLen = max(halfThick, baseRadius + 0.5 * velLen * max(p.sizeAndStretch.z, 0.0));
+
+    if (velLen <= 1e-3)
+    {
+        ShGpuGeomHit res = q2IntersectOrientedQuad(
+            rf.origin, rf.d, p.posAndAge.xyz, rf.basisR, rf.basisU, float2(halfThick, halfThick), rf.rangeT);
+        res.alphaScale = alphaScale;
+        return res;
+    }
+
+    const float3 axis = vel / velLen;
+    const float3 perpRaw = cross(rf.d, axis);
+    const float perpLen2 = dot(perpRaw, perpRaw);
+    if (perpLen2 < 1e-4)
+    {
+        ShGpuGeomHit res = q2IntersectOrientedQuad(
+            rf.origin, rf.d, p.posAndAge.xyz, rf.basisR, rf.basisU, float2(halfThick, halfThick), rf.rangeT);
+        res.alphaScale = alphaScale;
+        return res;
+    }
+
+    const float3 perp = perpRaw * rsqrt(perpLen2);
+    const float3 planeN = cross(axis, perp);
+    const float denom = dot(rf.d, planeN);
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    if (abs(denom) < 1e-5)
+    {
+        return res;
+    }
+
+    const float planeT = dot(p.posAndAge.xyz - rf.origin, planeN) / denom;
+    if (planeT < rf.rangeT.x || planeT > rf.rangeT.y)
+    {
+        return res;
+    }
+
+    const float3 rel = rf.origin + rf.d * planeT - p.posAndAge.xyz;
+    const float2 local = float2(
+        dot(rel, axis) / max(halfLen, 1e-6),
+        dot(rel, perp) / max(halfThick, 1e-6));
+    if (any(abs(local) > 1.0))
+    {
+        return res;
+    }
+
+    res.hit = true;
+    res.t = planeT;
+    res.uv = local * 0.5 + 0.5;
+    res.normal = denom < 0.0 ? planeN : -planeN;
+    res.alphaScale = alphaScale;
+    return res;
+}
+
+ShGpuGeomHit q2IntersectGpuBillboard(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    const float halfSize = 0.5 * v.curSize;
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    const float planeT = dot(p.posAndAge.xyz - rf.origin, rf.d);
+    if (planeT < rf.rangeT.x || planeT > rf.rangeT.y)
+    {
+        return res;
+    }
+
+    const float3 rel = rf.origin + rf.d * planeT - p.posAndAge.xyz;
+    const float2 local = float2(dot(rel, rf.basisR), dot(rel, rf.basisU)) / max(halfSize, 1e-6);
+    const float c = cos(p.spinData.x);
+    const float s = sin(p.spinData.x);
+    const float2 corner = float2(local.x * c + local.y * s, -local.x * s + local.y * c);
+    if (any(abs(corner) > 1.0))
+    {
+        return res;
+    }
+
+    res.hit = true;
+    res.t = planeT;
+    res.uv = corner * 0.5 + 0.5;
+    res.normal = -rf.d;
+    return res;
+}
+
+ShGpuGeomHit q2IntersectGpuRetroSquare(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    float3 center = p.posAndAge.xyz;
+    float renderSize = v.curSize;
+    if ((v.flags & GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE) != 0u)
+    {
+        const float camDist = max(length(center - globalUniform.cameraPosition.xyz), 0.1);
+        const float distScale = (camDist < 0.5) ? 1.08 : (1.0 + camDist * 0.16);
+        renderSize = v.curSize * distScale;
+        if (v.isResting && renderSize > v.curSize)
+        {
+            center += rf.worldUp * (0.5 * (renderSize - v.curSize));
+        }
+    }
+    if (v.isFloatingInLiquid)
+    {
+        const float sideSign = (dot(rf.origin - center, rf.worldUp) >= 0.0) ? 1.0 : -1.0;
+        center += rf.worldUp * (0.018 * sideSign);
+    }
+
+    const float halfSize = 0.5 * renderSize;
+    ShGpuGeomHit res = q2IntersectOrientedQuad(
+        rf.origin, rf.d, center, rf.basisR, rf.basisU, float2(halfSize, halfSize), rf.rangeT);
+    if (res.hit && v.isResting)
+    {
+        const bool isStaticRest =
+            (v.flags & (GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) == 0u;
+        res.normal = (isStaticRest && dot(p.velAndLife.xyz, p.velAndLife.xyz) > 0.25)
+            ? safeNormalize(p.velAndLife.xyz)
+            : rf.worldUp;
+    }
+    return res;
+}
+
+ShGpuGeomHit q2IntersectGpuDebris3D(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    uint rng = p.meta.w ^ 0x9E3779B9u;
+    const float3 spinAxis = gpuSampleConeDirection(float3(0.0, 0.0, 1.0), M_PI, rng);
+    ShGpuObbDesc box;
+    box.center = p.posAndAge.xyz;
+    box.axisX = safeNormalize(q2RotateAroundAxis(float3(1.0, 0.0, 0.0), spinAxis, p.spinData.x));
+    box.axisY = safeNormalize(q2RotateAroundAxis(float3(0.0, 1.0, 0.0), spinAxis, p.spinData.x));
+    box.axisZ = cross(box.axisX, box.axisY);
+    box.halfExtents = (0.5 * v.curSize) * float3(1.0, 0.85, 0.72);
+    return q2IntersectObb(rf.origin, rf.d, box, rf.rangeT);
+}
+
+ShGpuGeomHit q2IntersectGpuNail3D(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    float3 axisX, axisY, axisZ;
+    if (v.isResting)
+    {
+        const float3 floorN =
+            ((v.flags & GPU_PARTICLE_FLAG_RESTING_MOVABLE) == 0u && dot(p.velAndLife.xyz, p.velAndLife.xyz) > 0.25)
+                ? safeNormalize(p.velAndLife.xyz)
+                : rf.worldUp;
+        float3 tU, tV;
+        gpuBuildOrthoBasis(floorN, tU, tV);
+        const float yaw = p.spinData.x;
+        axisX = tU * cos(yaw) + tV * sin(yaw);
+        axisY = cross(floorN, axisX);
+        axisZ = floorN;
+    }
+    else
+    {
+        const float3 fwd = dot(p.velAndLife.xyz, p.velAndLife.xyz) > 1e-6
+            ? safeNormalize(p.velAndLife.xyz)
+            : float3(1.0, 0.0, 0.0);
+        float3 u, tV;
+        gpuBuildOrthoBasis(fwd, u, tV);
+        const float tumbleAngle = float(p.meta.w & 0xFFFFu) * (2.0 * M_PI / 65536.0);
+        const float3 tumbleAxis = safeNormalize(u * cos(tumbleAngle) + tV * sin(tumbleAngle));
+        const float ang = p.spinData.x;
+        axisX = safeNormalize(q2RotateAroundAxis(fwd, tumbleAxis, ang));
+        axisY = safeNormalize(q2RotateAroundAxis(u, tumbleAxis, ang));
+        axisZ = cross(axisX, axisY);
+    }
+
+    ShGpuObbDesc box;
+    box.center = p.posAndAge.xyz;
+    box.axisX = axisX;
+    box.axisY = axisY;
+    box.axisZ = axisZ;
+    box.halfExtents = float3(0.50, 0.11, 0.10) * v.curSize;
+    return q2IntersectObb(rf.origin, rf.d, box, rf.rangeT);
+}
+
+ShGpuGeomHit q2IntersectGpuLiquid(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
+{
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    const float sphRadius = max(0.55 * v.curSize, 0.006);
+    const float3 oc = rf.origin - p.posAndAge.xyz;
+    const float b = dot(oc, rf.d);
+    const float c = dot(oc, oc) - sphRadius * sphRadius;
+    const float disc = b * b - c;
+    if (disc < 0.0)
+    {
+        return res;
+    }
+
+    const float root = sqrt(disc);
+    float t = -b - root;
+    if (t < rf.rangeT.x)
+    {
+        t = -b + root;
+    }
+    if (t < rf.rangeT.x || t > rf.rangeT.y)
+    {
+        return res;
+    }
+
+    const float3 hitPos = rf.origin + rf.d * t;
+    const float3 nrm = safeNormalize(hitPos - p.posAndAge.xyz);
+    res.hit = true;
+    res.t = t;
+    res.normal = nrm;
+    res.uv = clamp(float2(dot(nrm, rf.basisR), dot(nrm, rf.basisU)) * 0.5 + 0.5, 0.0, 1.0);
+    return res;
+}
+
+ShGpuGeomHit q2IntersectGpuParticle(const ShGpuParticle p,
+                                    const ShGpuVisualState v,
+                                    const ShRayFrame rf)
+{
+    if (!v.valid)
+    {
+        return q2MakeMissGpuHit();
+    }
+    if (v.mode == GPU_PARTICLE_MODE_SPARK)
+    {
+        return q2IntersectGpuSpark(p, v, rf);
+    }
+    if (v.mode == GPU_PARTICLE_MODE_BILLBOARD || v.mode == GPU_PARTICLE_MODE_GLOW_ORB)
+    {
+        return q2IntersectGpuBillboard(p, v, rf);
+    }
+    if (v.mode == GPU_PARTICLE_MODE_RETRO_SQUARE)
+    {
+        return q2IntersectGpuRetroSquare(p, v, rf);
+    }
+    if (v.mode == GPU_PARTICLE_MODE_DEBRIS_3D)
+    {
+        return q2IntersectGpuDebris3D(p, v, rf);
+    }
+    if (v.mode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        return q2IntersectGpuNail3D(p, v, rf);
+    }
+    return q2IntersectGpuLiquid(p, v, rf);
+}
+
+void q2EvalParticleHdrGains(const float emission,
+                            const float coreHotness,
+                            const float coreWhiteness,
+                            const float sceneExposure,
+                            out float   outAdditiveGain,
+                            out float   outSurfaceEmisGain)
+{
+    const float overbright = max(emission - 6.0, 0.0);
+    const float haloCurve  = 0.55 + emission * 0.38 + overbright * overbright * 0.045;
+    const float coreBoost  = 1.0 + coreHotness * coreWhiteness * (0.55 + overbright * 0.24);
+    outAdditiveGain        = haloCurve * coreBoost * sceneExposure;
+    outSurfaceEmisGain     = (emission * 0.38 + overbright * overbright * 0.045) * sceneExposure;
+}
+
+float3 q2EvalGpuParticleFallbackAmbient(const float3 worldPos,
+                                        const float3 shNormal,
+                                        const int2   cbPix,
+                                        const float  ambientScale)
+{
+    if (globalUniform.lightVolumeParams.x > 0.5)
+    {
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(worldPos, lvSh))
+        {
+            return (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * ambientScale;
+        }
+    }
+    else if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - (int2)1, (int2)0);
+        const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
+
+        Q2SH lf;
+        lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+        return q2SHToIrradiance(lf, shNormal) * ambientScale;
+    }
+    return (float3)0.0;
+}
+
+struct ShGpuSampleDesc
+{
+    uint   renderMode;
+    bool   isAdditive;
+    bool   isGlowOrb;
+    float2 uv;
+    float  coreWhiteness;
+};
+
+float4 q2SampleProceduralBillboardTexel(const ShGpuSampleDesc s, out float outCoreHotness)
+{
+    outCoreHotness = 0.0;
+    const float r = length(s.uv * 2.0 - 1.0);
+    if (s.isGlowOrb)
+    {
+        const float body = smoothstep(0.72, 0.18, r);
+        const float aura = exp(-3.4 * r * r) * smoothstep(1.0, 0.05, r);
+        outCoreHotness = saturate(body * 0.95);
+        return float4(1.0, 1.0, 1.0, saturate(body * 0.88 + aura * 0.45));
+    }
+    if (s.isAdditive)
+    {
+        const float edgeFade = smoothstep(1.0, 0.02, r);
+        const float core = exp(-7.5 * r * r) * edgeFade;
+        outCoreHotness = saturate(core);
+        return float4(1.0, 1.0, 1.0, saturate(core * 0.80 + pow(edgeFade, 2.2) * 0.35));
+    }
+    return float4(1.0, 1.0, 1.0, pow(smoothstep(1.0, 0.05, r), 1.6));
+}
+
+float4 q2FetchGpuParticleTexel(const ShGpuParticle p, const ShGpuSampleDesc s, out float outCoreHotness)
+{
+    outCoreHotness = 0.0;
+    if (p.meta.y != MATERIAL_NO_TEXTURE)
+    {
+        return getTextureSampleLod(p.meta.y, s.uv, 0.0);
+    }
+    if (s.renderMode == GPU_PARTICLE_MODE_SPARK)
+    {
+        const float2 q = s.uv * 2.0 - 1.0;
+        const float headBias = lerp(0.30, 1.0, smoothstep(-1.0, 0.45, q.x));
+        const float axialFade = smoothstep(1.0, 0.04, abs(q.x));
+        const float perpDist = abs(q.y);
+        const float core = exp(-9.5 * perpDist * perpDist) * axialFade * headBias;
+        const float halo = exp(-3.0 * (perpDist * perpDist + 0.35 * q.x * q.x)) * axialFade * smoothstep(1.0, 0.08, perpDist);
+        const float3 incand = lerp(float3(1.0, 1.0, 1.0), float3(1.0, 0.97, 0.88), 0.25 * s.coreWhiteness);
+        outCoreHotness = saturate(core * 1.15);
+        return float4(lerp((float3)1.0, incand, saturate(core * 1.2) * s.coreWhiteness), saturate(core * 0.86 + halo * 0.34));
+    }
+    if (s.renderMode == GPU_PARTICLE_MODE_BILLBOARD)
+    {
+        return q2SampleProceduralBillboardTexel(s, outCoreHotness);
+    }
+    if (s.renderMode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        const float2 q = s.uv * 2.0 - 1.0;
+        const float r = length(q);
+        const float dome = 0.78 + 0.28 * saturate(1.0 - r * r) - 0.12 * q.y;
+        return float4(dome, dome, dome, smoothstep(1.0, 0.42, r));
+    }
+    const uint seedLow = p.meta.w & 0xFFFFu;
+    if (s.renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+    {
+        const float shade = lerp(0.78, 1.12, smokeHash(float3(floor(s.uv * 8.0), float(seedLow))));
+        return float4(shade, shade, shade, 1.0);
+    }
+    if (s.renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        const float shade = lerp(0.88, 1.12, smokeHash(float3(floor(s.uv * 6.0), float(seedLow))));
+        return float4(shade, shade, shade, 1.0);
+    }
+    return float4(1.0, 1.0, 1.0, 1.0);
+}
+
+float3 q2EvalGpuParticleDirectLight(const ShGpuParticle p,
+                                    const uint          renderMode,
+                                    const uint          liquidKind,
+                                    const float3        hitPos,
+                                    const float3        hitNormal,
+                                    const float3        toViewer)
+{
+    const uint cluster = p.meta.z;
+    const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+    const float3 direct = smokeLightAt(hitPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
+    if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+    {
+        const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+        const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(hitNormal, keyDir));
+        return direct * (0.45 * faceShade);
+    }
+    if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        const float3 nrm = safeNormalize(hitNormal);
+        const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+        const float3 halfDir = safeNormalize(keyDir + toViewer);
+        const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
+        const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
+        return direct * (2.0 * diffShade + specGlint);
+    }
+    const float dirGain = (renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45;
+    return direct * dirGain;
+}
+
+float3 q2EvalGpuParticleLightFactor(const ShGpuParticle    p,
+                                    const ShGpuVisualState v,
+                                    const uint             renderMode,
+                                    const float3           hitPos,
+                                    const float3           hitNormal,
+                                    const float3           toViewer,
+                                    const int2             cbPix)
+{
+    const float3 shNormal =
+        (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D || renderMode == GPU_PARTICLE_MODE_NAIL_3D ||
+         (renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && v.isResting))
+            ? safeNormalize(hitNormal)
+            : (float3)0.0;
+    const float3 sdrFloor = (globalUniform.sdrLightingParams.x > 0.0)
+        ? (float3)max(globalUniform.sdrLightingParams.w, 0.0)
+        : (float3)0.0;
+    const float froxelGain =
+        (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D || renderMode == GPU_PARTICLE_MODE_NAIL_3D) ? 0.85 : 0.75;
+
+    float3 froxelIrr = (float3)0.0;
+    float froxelBlend = 0.0;
+    bool hasFroxel = false;
+    bool debugGreen = false;
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float froxelFade = 0.0;
+        if (q2SampleTransparencyFroxel(hitPos, shNormal, froxelIrr, froxelFade))
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                debugGreen = true;
+            }
+            else
+            {
+                hasFroxel = true;
+                froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+                if (froxelBlend >= SMOKE_FROXEL_SKIP_DIRECT)
                 {
-                    bestT = tHit;
-                    bestUv = uv;
-                    hasBest = true;
+                    return max((froxelIrr / M_PI) * froxelGain + sdrFloor, (float3)0.0);
                 }
             }
         }
     }
 
-    if (query.CommittedStatus() != COMMITTED_PROCEDURAL_PRIMITIVE_HIT || !hasBest)
+    const uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
+    const float3 inLit = q2EvalGpuParticleDirectLight(p, renderMode, liquidKind, hitPos, hitNormal, toViewer);
+    const float ambientScale =
+        (renderMode == GPU_PARTICLE_MODE_NAIL_3D && p.meta.y != MATERIAL_NO_TEXTURE) ? 0.85 :
+        (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D ? 0.85 : 0.75);
+    const float3 fallbackAmbient = max(q2EvalGpuParticleFallbackAmbient(hitPos, shNormal, cbPix, ambientScale), (float3)0.0);
+
+    float3 lightFactor = max(inLit + fallbackAmbient + sdrFloor, (float3)0.0);
+    if (hasFroxel)
     {
-        return result;
+        const float3 froxelLit = max((froxelIrr / M_PI) * froxelGain + sdrFloor, (float3)0.0);
+        lightFactor = max(lerp(lightFactor, froxelLit, froxelBlend), (float3)0.0);
+    }
+    else if (debugGreen)
+    {
+        lightFactor = max(lightFactor + float3(0.0, 10.0, 0.0), (float3)0.0);
+    }
+    return lightFactor;
+}
+
+bool q2ShadeGpuParticle(const ShGpuParticle        p,
+                        const ShSegmentParticleHit hit,
+                        const float3               rayOrigin,
+                        const float3               normDir,
+                        const int2                 cbPix,
+                        out float3                 outPremulRgb,
+                        out float                  outCoverage)
+{
+    outPremulRgb = (float3)0.0;
+    outCoverage = 0.0;
+
+    const ShGpuVisualState v = q2EvalGpuVisualState(p);
+    if (!v.valid)
+    {
+        return false;
     }
 
-    const ShParticleProxy proxy = particleProxies[query.CommittedPrimitiveIndex()];
-    const float t = query.CommittedRayT();
+    const uint bucket = gpuParticleSelectBucket(v.mode, v.flags);
+    const uint renderMode = gpuParticleBucketToMode(bucket);
+    const bool isAdditive = gpuParticleBucketIsAdditive(bucket);
+    const bool isGlowOrb = v.mode == GPU_PARTICLE_MODE_GLOW_ORB;
+    const bool selfLit = (renderMode == GPU_PARTICLE_MODE_SPARK) || ((v.flags & GPU_PARTICLE_FLAG_SELF_LIT) != 0u);
+    const float coreWhiteness = 1.0 - float((asuint(p.stainConfig.z) >> 26u) & 0x1Fu) / 31.0;
+    const float2 hitUv = q2UnpackUnorm2x16(hit.packedUv);
 
+    float hitAlphaScale = 1.0;
+    if (v.mode == GPU_PARTICLE_MODE_SPARK)
+    {
+        const float camDist = max(length(p.posAndAge.xyz - globalUniform.cameraPosition.xyz), 0.1);
+        const float baseRadius = 0.5 * v.curSize;
+        const float halfThick = max(baseRadius, min(camDist / max(float(globalUniform.renderHeight), 1.0), 0.05));
+        hitAlphaScale = saturate(baseRadius / halfThick);
+    }
+
+    ShGpuSampleDesc sd;
+    sd.renderMode = renderMode;
+    sd.isAdditive = isAdditive;
+    sd.isGlowOrb = isGlowOrb;
+    sd.uv = hitUv;
+    sd.coreWhiteness = coreWhiteness;
+
+    float coreHotness = 0.0;
+    const float4 texSample = q2FetchGpuParticleTexel(p, sd, coreHotness);
+    const float alpha = saturate(v.col.a * hitAlphaScale * texSample.a);
+    if (alpha <= 1e-4)
+    {
+        return false;
+    }
+
+    const float adaptedLum = (isfinite(particleTonemapping[0].adaptedLuminance) && particleTonemapping[0].adaptedLuminance > 0.0)
+        ? particleTonemapping[0].adaptedLuminance
+        : particleTonemapping[0].avgLuminance;
+    const float sceneExposure = (isfinite(adaptedLum) && adaptedLum > 0.0)
+        ? adaptedLum * exp2(2.0 - particleTonemapping[0].tmExposureBias)
+        : 1.0;
+
+    float additiveGain = 0.0;
+    float surfaceEmisGain = 0.0;
+    q2EvalParticleHdrGains(max(p.sizeAndStretch.w, 0.0), coreHotness, coreWhiteness, sceneExposure, additiveGain, surfaceEmisGain);
+
+    const float3 baseRgb = v.col.rgb * texSample.rgb;
+    if (isAdditive)
+    {
+        const float3 hotRgb = lerp(baseRgb, lerp(baseRgb, float3(1.0, 0.97, 0.90), 0.50), coreHotness * coreWhiteness);
+        outPremulRgb = min(hotRgb * (additiveGain * alpha), (float3)32000.0);
+        outCoverage = 0.0;
+        return true;
+    }
+
+    if (selfLit)
+    {
+        outPremulRgb = min(baseRgb * (0.85 * sceneExposure + surfaceEmisGain), (float3)32000.0) * alpha;
+        outCoverage = alpha;
+        return true;
+    }
+
+    const float3 hitPos = rayOrigin + normDir * hit.t;
+    const float3 hitNormal = q2UnpackOctNormal(hit.packedNormal);
+    const float3 lightFactor = q2EvalGpuParticleLightFactor(p, v, renderMode, hitPos, hitNormal, -normDir, cbPix);
+
+    const uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
+    const bool isLiquidBlood =
+        p.meta.y == MATERIAL_NO_TEXTURE &&
+        liquidKind == LIQUID_KIND_BLOOD &&
+        (renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE || renderMode == GPU_PARTICLE_MODE_LIQUID);
+    if (isLiquidBlood)
+    {
+        const float2 q = hitUv * 2.0 - 1.0;
+        const float domeHeight = saturate(1.0 - 0.40 * saturate(dot(q, q)));
+        const float opticalDepth = v.isResting ? lerp(0.55, 1.05, domeHeight) : lerp(0.45, 0.90, domeHeight);
+        const float3 sigma = liquidSigmaForKind(LIQUID_KIND_BLOOD);
+        const float3 bloodTrans = exp(-sigma * opticalDepth);
+        const float dryDarken = v.isResting ? lerp(1.0, 0.35, smoothstep(0.15, 0.90, v.lifeFrac)) : 1.0;
+        const float scatterWeight = (v.isResting ? 0.42 : 0.50) * dryDarken;
+        const float3 scatterRgb = baseRgb * lightFactor * (scatterWeight * (1.0 - bloodTrans.r));
+        const float avgTrans = dot(bloodTrans, float3(0.2126, 0.7152, 0.0722));
+        outPremulRgb = min(scatterRgb, (float3)32000.0) * alpha;
+        outCoverage = alpha * saturate(1.0 - avgTrans);
+        return true;
+    }
+
+    float3 particleAlbedo = baseRgb;
+    if (globalUniform.fixedAlbedo.x != 0.0)
+    {
+        const bool sdrActive = globalUniform.sdrLightingParams.x > 0.0;
+        particleAlbedo = sdrActive
+            ? (float3)min(globalUniform.fixedAlbedo.x * 0.14, 0.28)
+            : (float3)globalUniform.fixedAlbedo.x;
+    }
+
+    const float3 litRgb = particleAlbedo * lightFactor + baseRgb * surfaceEmisGain;
+    outPremulRgb = min(litRgb, (float3)32000.0) * alpha;
+    outCoverage = alpha;
+    return true;
+}
+
+void q2ShadeCpuProxyHit(const uint                 proxyIdx,
+                         const ShSegmentParticleHit hit,
+                         const float3               rayOrigin,
+                         const float3               normDir,
+                         const int2                 cbPix,
+                         out float3                 outPremulRgb,
+                         out float                  outCoverage)
+{
+    const ShParticleProxy proxy = particleProxies[proxyIdx];
+    const float2 unpackedUv = q2UnpackUnorm2x16(hit.packedUv);
     float2 uv;
     float4 vertexColor;
-
     if (proxy.kind == PARTICLE_PROXY_KIND_TRIANGLE)
     {
-        uv = proxy.uv0 * bestBary.x + proxy.uv1 * bestBary.y + proxy.uv2 * bestBary.z;
-        vertexColor = unpackParticleColor(proxy.packedColor) * bestBary.x +
-                      unpackParticleColor(proxy.colorB) * bestBary.y +
-                      unpackParticleColor(proxy.colorC) * bestBary.z;
+        const float3 bary = float3(unpackedUv.x, unpackedUv.y, saturate(1.0 - unpackedUv.x - unpackedUv.y));
+        uv = proxy.uv0 * bary.x + proxy.uv1 * bary.y + proxy.uv2 * bary.z;
+        vertexColor = unpackParticleColor(proxy.packedColor) * bary.x +
+                      unpackParticleColor(proxy.colorB) * bary.y +
+                      unpackParticleColor(proxy.colorC) * bary.z;
     }
     else
     {
-        uv = bestUv;
+        uv = unpackedUv;
         vertexColor = unpackParticleColor(proxy.packedColor);
     }
 
-    // The raster fragments' shading: a lit sprite takes the sun and the cluster light plus the
-    // screen-space ambient the LF ping carries, an unlit one reproduces the world fragment's flat
-    // palette-and-texture formula with its exposure factor.
     const float4 texel = getTextureSampleLod(proxy.textureIndex, uv, 0.0);
-
     float3 rgb;
     if (proxy.gain < 0.0)
     {
@@ -320,11 +1120,7 @@ ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const fl
     }
     else
     {
-        // The raster sprite's single-count froxel contract (SmokeLight.hlsli), viewed along the
-        // traced ray: lerp(direct + ambient, froxel, weight), the froxel weighted with the mean of
-        // the direct and ambient gains it stands in for.
-        const float3 normDir = normalize(dir);
-        const float3 hitPos = origin + t * normDir;
+        const float3 hitPos = rayOrigin + hit.t * normDir;
         const float3 toViewer = -normDir;
         float3 froxel;
         bool debugGreen;
@@ -344,244 +1140,382 @@ ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const fl
         rgb = texel.rgb * vertexColor.rgb * factor;
     }
 
-    result.color = rgb;
-    result.opacity = texel.a * vertexColor.a * proxy.materialAlpha;
-    result.blendOp = proxy.blendOp;
-    result.valid = true;
-    return result;
-}
-
-// The raster copy's blend operator folded into the composite's premultiplied "over"
-// (CmQ2Adapter.comp.hlsl: `final = q2Transparent.rgb + lit * (1 - q2Transparent.a)`), with the
-// pane's transmission applied to the contribution once.
-void q2BlendParticleProxies(const float3 origin, const float3 dir, const float tMax,
-                            const float3 throughput, const int2 cbPix)
-{
-    if (globalUniform.glassParticles == 0u)
+    const float opacity = texel.a * vertexColor.a * proxy.materialAlpha;
+    if (proxy.blendOp == PARTICLE_BLEND_ADD_ALPHA)
     {
-        return;
+        outPremulRgb = rgb * opacity;
+        outCoverage = 0.0;
     }
-
-    const ShParticleHit hit = traceParticleProxy(origin, dir, 2.5e-4, tMax, cbPix);
-
-    if (!hit.valid)
+    else if (proxy.blendOp == PARTICLE_BLEND_ADD_COLOR)
     {
-        return;
+        outPremulRgb = rgb * rgb;
+        outCoverage = 0.0;
     }
-
-    float3 contribution;
-    float coverage;
-
-    if (hit.blendOp == PARTICLE_BLEND_ADD_ALPHA)
+    else if (proxy.blendOp == PARTICLE_BLEND_MUL_INV_ALPHA)
     {
-        contribution = hit.color * hit.opacity;
-        coverage = 0.0;
+        outPremulRgb = (float3)0.0;
+        outCoverage = opacity;
     }
-    else if (hit.blendOp == PARTICLE_BLEND_ADD_COLOR)
+    else if (proxy.blendOp == PARTICLE_BLEND_PREMUL)
     {
-        contribution = hit.color * hit.color;
-        coverage = 0.0;
-    }
-    else if (hit.blendOp == PARTICLE_BLEND_MUL_INV_ALPHA)
-    {
-        contribution = (float3)0.0;
-        coverage = hit.opacity;
-    }
-    else if (hit.blendOp == PARTICLE_BLEND_PREMUL)
-    {
-        contribution = hit.color;
-        coverage = hit.opacity;
+        outPremulRgb = rgb;
+        outCoverage = opacity;
     }
     else
     {
-        contribution = hit.color * hit.opacity;
-        coverage = hit.opacity;
+        outPremulRgb = rgb * opacity;
+        outCoverage = opacity;
     }
-
-    /* The particle lands in its own layer at plain pixels, not in the pane's half-field signal:
-       that signal is reconstructed with a 50/50 mix of the two checkerboard fields, which mixed a
-       moving particle in and out and made it flicker. CmCheckerboard composites the layer over
-       FINAL (gated by the glass mask it already reads), so the "over" still occludes the
-       background, and the raster overlay draws the raster particles after it - the same temporal
-       treatment. Each pixel belongs to one thread, so the read-modify-write is ordered by
-       construction; the refl/refr main zeroes the layer before its loop. */
-    const int2 layerPix = getRegularPixFromCheckerboardPix(cbPix);
-    framebufQ2ParticleLayer[layerPix] =
-        q2AlphaBlendPremultiplied(float4(contribution * throughput, coverage),
-                                  framebufQ2ParticleLayer[layerPix]);
 }
 
-void q2TraceVolumetricSmokeSegment(const float3 origin,
-                                   const float3 dir,
-                                   const float  tMax,
-                                   const int2   cbPix,
-                                   out float3   outScatter,
-                                   out float    outTransmittance)
+bool q2InsertParticleHit(inout ShSegmentParticleHit hits[MAX_SEGMENT_PARTICLE_HITS],
+                         inout uint                 hitCount,
+                         const ShSegmentParticleHit cand)
 {
-    outScatter = (float3)0.0;
-    outTransmittance = 1.0;
+    if (hitCount == MAX_SEGMENT_PARTICLE_HITS && cand.t >= hits[MAX_SEGMENT_PARTICLE_HITS - 1u].t)
+    {
+        return false;
+    }
 
-    if (smokeReflParams.puffCount == 0u || tMax <= 1e-3)
+    uint pos = hitCount < MAX_SEGMENT_PARTICLE_HITS ? hitCount : (MAX_SEGMENT_PARTICLE_HITS - 1u);
+    while (pos > 0u && cand.t < hits[pos - 1u].t)
+    {
+        hits[pos] = hits[pos - 1u];
+        pos--;
+    }
+    hits[pos] = cand;
+    if (hitCount < MAX_SEGMENT_PARTICLE_HITS)
+    {
+        hitCount++;
+    }
+    return true;
+}
+
+void q2ApplyOneParticleHit(const ShSegmentParticleHit    hit,
+                           const float3                  rayOrigin,
+                           const float3                  normDir,
+                           const ShSegmentMediaDesc      media,
+                           const int2                    cbPix,
+                           inout ShSegmentCompositeState state)
+{
+    const uint hitKind = hit.kindAndIndex >> 31u;
+    const uint hitIdx = hit.kindAndIndex & 0x7FFFFFFFu;
+    float3 hitPremulRgb = (float3)0.0;
+    float hitCoverage = 0.0;
+    if (hitKind == PARTICLE_HIT_KIND_CPU)
+    {
+        q2ShadeCpuProxyHit(hitIdx, hit, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage);
+    }
+    else
+    {
+        const ShGpuParticle p = gpuParticlePool[hitIdx];
+        if (!q2ShadeGpuParticle(p, hit, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage))
+        {
+            return;
+        }
+    }
+
+    const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, hit.t);
+    state.rgb += state.trans * (hitPremulRgb * mediaTrans);
+    state.trans *= saturate(1.0 - saturate(hitCoverage));
+}
+
+void q2ApplyOneSmokeStep(const ShRayFrame              rf,
+                         const ShSegmentMediaDesc      media,
+                         const ShSegmentSmokeList      smokeList,
+                         const float                   dt,
+                         const float                   tStep,
+                         const float3                  reflGi,
+                         inout ShSegmentCompositeState state)
+{
+    const float3 windDir = float3(smokeReflParams.windDirX, smokeReflParams.windDirY, smokeReflParams.windDirZ);
+    const float3 toViewer = -rf.d;
+    const float3 pos = rf.origin + rf.d * tStep;
+    float totalSigmaT = 0.0;
+    float3 weightedLight = (float3)0.0;
+
+    for (uint j = 0u; j < smokeList.count; j++)
+    {
+        const uint pIdx = smokeList.puffs[j];
+        const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
+        float detailValue = 0.0;
+        const float rho = smokeEvalPuffDensity(
+            puff, pos, windDir, smokeReflParams.time,
+            smokeReflNoise3D, smokeReflNoiseSampler, detailValue);
+        if (rho <= 1e-5)
+        {
+            continue;
+        }
+
+        const float sigmaT = rho * max(smokeReflParams.extinctionScale, 0.05);
+        const ShVolumetricSmokeLit lit = smokeReflLit[pIdx];
+        const float3 rawSun = float3(
+            lit.localColorAndParam[0].w,
+            lit.localColorAndParam[1].w,
+            lit.localColorAndParam[2].w);
+        const float3 sunDir = dot(rawSun, rawSun) > 1e-6 ? normalize(rawSun) : float3(0.0, 0.0, 1.0);
+        const float scatterAlbedo = max(smokeReflParams.scatterAlbedo, 0.05);
+        const float legacyGiShare = 1.0 - saturate(lit.ambientIrradiance.w);
+        const float3 stepGi = reflGi * smokeUnpackColor(puff.packedColor) *
+                              (lerp(0.55, 1.15, detailValue) * scatterAlbedo * legacyGiShare);
+        const float3 stepRadiance = stepGi + smokeShadePuffPoint(
+            puff, lit, toViewer, sunDir, sigmaT * smokeList.minRad * 0.35, detailValue,
+            smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, smokeReflParams.scatterAlbedo);
+        totalSigmaT += sigmaT;
+        weightedLight += stepRadiance * sigmaT;
+    }
+
+    if (totalSigmaT > 1e-4)
+    {
+        const float stepTrans = exp(-totalSigmaT * dt);
+        const float3 avgEmission = weightedLight / totalSigmaT;
+        const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, tStep);
+        state.rgb += state.trans * (avgEmission * (1.0 - stepTrans) * mediaTrans);
+        state.trans *= stepTrans;
+    }
+}
+
+void q2FoldSegmentParticleSmokeLayer(const float4 segLayer,
+                                      const float3 throughput,
+                                      const bool   routeToParticleLayer,
+                                      inout float4 particleLayerAccum,
+                                      inout float4 q2Transparent)
+{
+    if (segLayer.a <= 1e-5 && max(segLayer.r, max(segLayer.g, segLayer.b)) <= 1e-6)
     {
         return;
     }
+
+    const float4 segWorld = float4(segLayer.rgb * throughput, segLayer.a);
+    if (routeToParticleLayer)
+    {
+        particleLayerAccum = q2AlphaBlendPremultiplied(particleLayerAccum, segWorld);
+    }
+    else
+    {
+        q2Transparent = q2AlphaBlendPremultiplied(q2Transparent, segWorld);
+    }
+}
+
+bool q2TryCollectCpuProxyCandidate(const uint                 pIdx,
+                                   const ShRayFrame           rf,
+                                   inout ShSegmentParticleHit hits[MAX_SEGMENT_PARTICLE_HITS],
+                                   inout uint                 hitCount)
+{
+    const ShParticleProxy candidate = particleProxies[pIdx];
+    float tHit = 0.0;
+    float2 packedSrcUv = (float2)0.0;
+    bool ok = false;
+    if (candidate.kind == PARTICLE_PROXY_KIND_TRIANGLE)
+    {
+        float3 bary = (float3)0.0;
+        ok = intersectParticleTriangle(candidate, rf.origin, rf.d, rf.rangeT.x, rf.rangeT.y, tHit, bary);
+        packedSrcUv = bary.xy;
+    }
+    else
+    {
+        ok = intersectParticleBillboard(candidate, rf.origin, rf.d, rf.rangeT.x, rf.rangeT.y, tHit, packedSrcUv);
+    }
+    if (!ok)
+    {
+        return false;
+    }
+
+    ShSegmentParticleHit segHit;
+    segHit.t = tHit;
+    segHit.kindAndIndex = (PARTICLE_HIT_KIND_CPU << 31u) | (pIdx & 0x7FFFFFFFu);
+    segHit.packedUv = q2PackUnorm2x16(packedSrcUv);
+    segHit.packedNormal = 0u;
+    return q2InsertParticleHit(hits, hitCount, segHit);
+}
+
+bool q2TryCollectGpuParticleCandidate(const uint                 pIdx,
+                                      const ShRayFrame           rf,
+                                      inout ShSegmentParticleHit hits[MAX_SEGMENT_PARTICLE_HITS],
+                                      inout uint                 hitCount)
+{
+    const ShGpuParticle gp = gpuParticlePool[pIdx];
+    const ShGpuVisualState vis = q2EvalGpuVisualState(gp);
+    const ShGpuGeomHit gh = q2IntersectGpuParticle(gp, vis, rf);
+    if (!gh.hit)
+    {
+        return false;
+    }
+
+    ShSegmentParticleHit segHit;
+    segHit.t = gh.t;
+    segHit.kindAndIndex = (PARTICLE_HIT_KIND_GPU << 31u) | (pIdx & 0x7FFFFFFFu);
+    segHit.packedUv = q2PackUnorm2x16(gh.uv);
+    segHit.packedNormal = q2PackOctNormal(gh.normal);
+    return q2InsertParticleHit(hits, hitCount, segHit);
+}
+
+void q2TryCollectSmokeCandidate(const uint               pIdx,
+                                const ShRayFrame         rf,
+                                inout ShSegmentSmokeList smokeList)
+{
+    if (pIdx >= smokeReflParams.puffCount)
+    {
+        return;
+    }
+
+    const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
+    float h0;
+    float h1;
+    if (!smokeIntersectSphere(rf.origin, rf.d, puff.centerRadius.xyz, puff.centerRadius.w, h0, h1))
+    {
+        return;
+    }
+
+    const float c0 = max(h0, rf.rangeT.x);
+    const float c1 = min(h1, rf.rangeT.y);
+    if (c1 <= c0)
+    {
+        return;
+    }
+
+    if (smokeList.count < MAX_SEGMENT_SMOKE_PUFFS)
+    {
+        smokeList.segMin = min(smokeList.segMin, c0);
+        smokeList.segMax = max(smokeList.segMax, c1);
+        smokeList.minRad = min(smokeList.minRad, puff.centerRadius.w);
+        smokeList.puffs[smokeList.count++] = pIdx;
+    }
+}
+
+float4 q2TraceSegmentParticlesAndSmoke(const float3 origin,
+                                       const float3 dir,
+                                       const float  tMax,
+                                       const uint   mediaType,
+                                       const float3 waterColor,
+                                       const float  waterDensity,
+                                       const int2   cbPix)
+{
+    const bool wantCpuProxies = (globalUniform.glassParticles & 1u) != 0u;
+    const bool wantGpuParticles = (globalUniform.glassParticles & 2u) != 0u;
+    const bool wantSmoke = smokeReflParams.puffCount > 0u;
+    const float3 normDir = safeNormalize(dir);
+    if ((!wantCpuProxies && !wantGpuParticles && !wantSmoke) ||
+        !all(isfinite(origin)) || !all(isfinite(normDir)) || dot(normDir, normDir) < 0.25 ||
+        !isfinite(tMax) || tMax <= 2.5e-4)
+    {
+        return (float4)0.0;
+    }
+
+    const ShRayFrame rf = q2MakeRayFrame(origin, normDir, float2(2.5e-4, tMax));
 
     RayQuery<RAY_FLAG_NONE> query;
     RayDesc ray;
     ray.Origin = origin;
-    ray.Direction = dir;
+    ray.Direction = normDir;
     ray.TMin = 2.5e-4;
     ray.TMax = tMax;
-
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, INSTANCE_MASK_PARTICLE, ray);
 
-    uint hitPuffs[12];
+    ShSegmentParticleHit hits[MAX_SEGMENT_PARTICLE_HITS];
     uint hitCount = 0u;
-    float segMin = tMax;
-    float segMax = 0.0;
-    float minRad = 100.0;
+    ShSegmentSmokeList smokeList;
+    smokeList.count = 0u;
+    smokeList.segMin = tMax;
+    smokeList.segMax = 0.0;
+    smokeList.minRad = 100.0;
+
+    float committedBound = tMax;
+    uint candIter = 0u;
 
     while (query.Proceed())
     {
-        if (query.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE ||
-            query.CandidateInstanceID() != SMOKE_TLAS_INSTANCE_ID)
+        if (++candIter > MAX_PARTICLE_QUERY_CANDIDATES)
+        {
+            query.Abort();
+            break;
+        }
+        if (query.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE)
         {
             continue;
         }
 
+        const uint instId = query.CandidateInstanceID();
         const uint pIdx = query.CandidatePrimitiveIndex();
-        if (pIdx >= smokeReflParams.puffCount)
+        bool insertedHit = false;
+        if (instId == 0u && wantCpuProxies)
         {
-            continue;
+            insertedHit = q2TryCollectCpuProxyCandidate(pIdx, rf, hits, hitCount);
+        }
+        else if (instId == GPU_PARTICLE_TLAS_INSTANCE_ID && wantGpuParticles)
+        {
+            insertedHit = q2TryCollectGpuParticleCandidate(pIdx, rf, hits, hitCount);
+        }
+        else if (instId == SMOKE_TLAS_INSTANCE_ID && wantSmoke)
+        {
+            q2TryCollectSmokeCandidate(pIdx, rf, smokeList);
         }
 
-        const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
-        float h0;
-        float h1;
-        if (!smokeIntersectSphere(origin, dir, puff.centerRadius.xyz, puff.centerRadius.w, h0, h1))
+        if (!wantSmoke && insertedHit && hitCount == MAX_SEGMENT_PARTICLE_HITS)
         {
-            continue;
-        }
-
-        const float c0 = max(h0, 2.5e-4);
-        const float c1 = min(h1, tMax);
-        if (c1 <= c0)
-        {
-            continue;
-        }
-
-        segMin = min(segMin, c0);
-        segMax = max(segMax, c1);
-        minRad = min(minRad, puff.centerRadius.w);
-        if (hitCount < 12u)
-        {
-            hitPuffs[hitCount++] = pIdx;
+            const float boundT = hits[MAX_SEGMENT_PARTICLE_HITS - 1u].t;
+            if (boundT >= rf.rangeT.x && boundT < committedBound)
+            {
+                committedBound = boundT;
+                query.CommitProceduralPrimitiveHit(boundT);
+            }
         }
     }
 
-    if (hitCount == 0u || segMax <= segMin)
+    const bool hasSmoke = smokeList.count > 0u && smokeList.segMax > smokeList.segMin;
+    if (hitCount == 0u && !hasSmoke)
     {
-        return;
+        return (float4)0.0;
     }
 
-    const float span = segMax - segMin;
-    const uint stepCount = clamp(uint(ceil(span / max(minRad * 0.45, 0.12))), 6u, 10u);
-    const float dt = span / float(stepCount);
-    const float3 windDir = float3(smokeReflParams.windDirX, smokeReflParams.windDirY, smokeReflParams.windDirZ);
-    const float3 toViewer = -dir;
-    const float3 reflGi = particleProxyAmbient(cbPix);
+    ShSegmentMediaDesc media;
+    media.mediaType = mediaType;
+    media.waterColor = waterColor;
+    media.waterDensity = waterDensity;
 
-    for (uint s = 0u; s < stepCount; s++)
+    ShSegmentCompositeState state;
+    state.rgb = (float3)0.0;
+    state.trans = 1.0;
+    state.nextHit = 0u;
+    state.hitCount = hitCount;
+
+    const float span = hasSmoke ? (smokeList.segMax - smokeList.segMin) : 0.0;
+    const uint stepCount = hasSmoke
+        ? clamp(uint(ceil(span / max(smokeList.minRad * 0.45, 0.12))), 6u, 10u)
+        : 0u;
+    const float dt = hasSmoke ? (span / float(stepCount)) : 0.0;
+    const float3 reflGi = hasSmoke ? particleProxyAmbient(cbPix) : (float3)0.0;
+    uint smokeStep = 0u;
+
+    while ((state.nextHit < state.hitCount || smokeStep < stepCount) && state.trans > 0.005)
     {
-        if (outTransmittance < 0.02)
+        const float nextSmokeT = (smokeStep < stepCount)
+            ? (smokeList.segMin + (float(smokeStep) + 0.5) * dt)
+            : 0.0;
+        const bool doHit = (state.nextHit < state.hitCount) &&
+                           (smokeStep >= stepCount || hits[state.nextHit].t <= nextSmokeT);
+        if (doHit)
+        {
+            q2ApplyOneParticleHit(hits[state.nextHit++], origin, normDir, media, cbPix, state);
+        }
+        else if (smokeStep < stepCount)
+        {
+            if (state.trans < 0.02)
+            {
+                smokeStep = stepCount;
+            }
+            else
+            {
+                q2ApplyOneSmokeStep(rf, media, smokeList, dt, nextSmokeT, reflGi, state);
+                smokeStep++;
+            }
+        }
+        else
         {
             break;
         }
-
-        const float t = segMin + (float(s) + 0.5) * dt;
-        const float3 pos = origin + dir * t;
-
-        float totalSigmaT = 0.0;
-        float3 weightedLight = (float3)0.0;
-
-        for (uint j = 0u; j < hitCount; j++)
-        {
-            const uint pIdx = hitPuffs[j];
-            const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
-            float detailValue = 0.0;
-            const float rho = smokeEvalPuffDensity(
-                puff, pos, windDir, smokeReflParams.time,
-                smokeReflNoise3D, smokeReflNoiseSampler, detailValue);
-            if (rho <= 1e-5)
-            {
-                continue;
-            }
-
-            const float sigmaT = rho * max(smokeReflParams.extinctionScale, 0.05);
-            const ShVolumetricSmokeLit lit = smokeReflLit[pIdx];
-            const float3 rawSun = float3(
-                lit.localColorAndParam[0].w,
-                lit.localColorAndParam[1].w,
-                lit.localColorAndParam[2].w);
-            const float3 sunDir = dot(rawSun, rawSun) > 1e-6 ? normalize(rawSun) : float3(0.0, 0.0, 1.0);
-            const float scatterAlbedo = max(smokeReflParams.scatterAlbedo, 0.05);
-            // lit.ambientIrradiance already carries the froxel-consistent indirect (Light Volume)
-            // with weight .w (CmSmokeLight); the screen-space GI only fills the legacy share, so
-            // the indirect light is not counted twice in reflections.
-            const float legacyGiShare = 1.0 - saturate(lit.ambientIrradiance.w);
-            const float3 stepGi = reflGi * smokeUnpackColor(puff.packedColor) *
-                                  (lerp(0.55, 1.15, detailValue) * scatterAlbedo * legacyGiShare);
-            const float3 stepRadiance = stepGi + smokeShadePuffPoint(
-                puff, lit, toViewer, sunDir, sigmaT * minRad * 0.35, detailValue,
-                smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, smokeReflParams.scatterAlbedo);
-
-            totalSigmaT += sigmaT;
-            weightedLight += stepRadiance * sigmaT;
-        }
-
-        if (totalSigmaT > 1e-4)
-        {
-            const float stepT = exp(-totalSigmaT * dt);
-            const float3 avgEmission = weightedLight / totalSigmaT;
-            outScatter += outTransmittance * avgEmission * (1.0 - stepT);
-            outTransmittance *= stepT;
-        }
     }
-}
-
-void q2BlendVolumetricSmoke(const float3 origin,
-                            const float3 dir,
-                            const float  tMax,
-                            const float3 throughput,
-                            const bool   routeToParticleLayer,
-                            inout float4 q2Transparent,
-                            const int2   cbPix)
-{
-    if (smokeReflParams.puffCount == 0u)
-    {
-        return;
-    }
-
-    float3 scatter;
-    float transmittance;
-    q2TraceVolumetricSmokeSegment(origin, dir, tMax, cbPix, scatter, transmittance);
-
-    const float coverage = saturate(1.0 - transmittance);
-    if (coverage <= 1e-4 && max(scatter.r, max(scatter.g, scatter.b)) <= 1e-5)
-    {
-        return;
-    }
-
-    const float4 layer = float4(scatter * throughput, coverage);
-    if (routeToParticleLayer)
-    {
-        const int2 layerPix = getRegularPixFromCheckerboardPix(cbPix);
-        framebufQ2ParticleLayer[layerPix] = q2AlphaBlendPremultiplied(layer, framebufQ2ParticleLayer[layerPix]);
-    }
-    else
-    {
-        q2Transparent = q2AlphaBlendPremultiplied(layer, q2Transparent);
-    }
+    return float4(state.rgb, saturate(1.0 - state.trans));
 }
 
 #endif // Q2_REFL_REFR_SHADER

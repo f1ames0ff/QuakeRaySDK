@@ -15,7 +15,10 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
-#include "Utils.hlsli"
+#define DESC_SET_GLOBAL_UNIFORM 2
+#define DESC_SET_FRAMEBUFFERS   6
+
+#include "ShaderCommonHLSLFunc.hlsli"
 
 struct RsGpuFluidFieldOutput
 {
@@ -32,8 +35,19 @@ RsGpuFluidFieldOutput main(
     [[vk::location(3)]] float  inViewDepth   : TEXCOORD2,
     [[vk::location(4)]] float2 inMeta        : TEXCOORD3,
     [[vk::location(5)]] float4 inOptics      : TEXCOORD4,
-    [[vk::location(6)]] float4 inDirectLight : TEXCOORD5)
+    [[vk::location(6)]] float4 inDirectLight : TEXCOORD5,
+    float4 fragCoord : SV_Position)
 {
+    if ((globalUniform.glassParticles & 2u) != 0u)
+    {
+        const int2 cbPixGlass = getCheckerboardPix(int2(fragCoord.xy));
+        const float4 glassMask = framebufQ2GlassFilter_Sampled.Load(int3(cbPixGlass, 0));
+        if (abs(glassMask.a) >= 4.0 && inViewDepth > glassMask.z + max(2.5e-4, glassMask.z * 1e-4))
+        {
+            discard;
+        }
+    }
+
     float2 q = inUv;
     if (inMeta.x < 0.5)
     {

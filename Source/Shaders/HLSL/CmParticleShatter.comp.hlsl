@@ -22,6 +22,7 @@ struct ParticleShatterParams_BT
 {
     float4 worldUpAndPad;
     uint4  shatterRange;
+    float4 cameraPosAndPad;
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<ParticleShatterParams_BT> shatterParams;
@@ -30,6 +31,7 @@ struct ParticleShatterParams_BT
 [[vk::binding(3, 0)]] RWStructuredBuffer<ShGpuParticle> particlePool;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> indirectArgsRaw;
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> renderIndices;
+[[vk::binding(6, 0)]] RWStructuredBuffer<ShParticleAabb> particleAabbs;
 
 [numthreads(64, 1, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -81,6 +83,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         evt.meta.z,
         evt.meta.w);
     particlePool[dstSlot] = p;
+    particleAabbs[dstSlot] = gpuComputeParticleAabb(p, shatterParams.cameraPosAndPad.xyz, worldUp);
 
     const uint mode  = min(evt.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
     const uint flags = evt.meta.x >> 8u;

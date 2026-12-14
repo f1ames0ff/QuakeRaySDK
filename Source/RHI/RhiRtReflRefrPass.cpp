@@ -19,6 +19,7 @@
 
 #include "RhiDescriptors.h"
 #include "RhiFrameContext.h"
+#include "RhiGpuParticlePass.h"
 #include "RhiPipeline.h"
 #include "RhiResources.h"
 #include "RhiRtDirectPass.h"
@@ -307,11 +308,21 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
         }
         target.portalSet = nullptr;
         target.portalBuffer = nullptr;
+        target.particleSet = nullptr;
+        target.particleProxyBuffer = nullptr;
+        target.boundSmokeParamsBuffer = nullptr;
+        target.boundSmokePuffBuffer = nullptr;
+        target.boundSmokeLitBuffer = nullptr;
+        target.boundSmokeNoise3D = nullptr;
+        target.boundSmokeSampler = nullptr;
+        target.boundGpuParticlePoolBuffer = nullptr;
         std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
         target.width = 0;
         target.height = 0;
     }
 
+    gpuParticlePoolBuffer = nullptr;
+    gpuParticleDummyBuffer = nullptr;
     portalBuffer = nullptr;
     renderCubemapSet = nullptr;
     renderCubemapSetSampler = nullptr;
@@ -1154,6 +1165,7 @@ void RhiRtReflRefrPass::ReleaseTarget(Target &target)
     target.boundSmokeLitBuffer = nullptr;
     target.boundSmokeNoise3D = nullptr;
     target.boundSmokeSampler = nullptr;
+    target.boundGpuParticlePoolBuffer = nullptr;
     target.tonemappingSet = nullptr;
     target.tonemappingBuffer = nullptr;
 
@@ -1359,12 +1371,13 @@ nvrhi::BindingLayoutHandle RhiRtReflRefrPass::CreateParticleAndSmokeLayout()
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3));
     desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4));
     desc.addItem(nvrhi::BindingLayoutItem::Sampler(5));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
     return device->createBindingLayout(desc);
 }
 
 bool RhiRtReflRefrPass::CreateDummySmokeResources()
 {
-    if (smokeDummyParamsBuffer != nullptr)
+    if (smokeDummyParamsBuffer != nullptr && gpuParticleDummyBuffer != nullptr)
     {
         return true;
     }
@@ -1397,6 +1410,15 @@ bool RhiRtReflRefrPass::CreateDummySmokeResources()
         smokeDummyLitBuffer = device->createBuffer(desc);
     }
     {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(RhiGpuParticlePass::ShGpuParticle);
+        desc.structStride = sizeof(RhiGpuParticlePass::ShGpuParticle);
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtReflRefrPass gpu particle dummy";
+        gpuParticleDummyBuffer = device->createBuffer(desc);
+    }
+    {
         nvrhi::TextureDesc desc;
         desc.dimension = nvrhi::TextureDimension::Texture3D;
         desc.format = nvrhi::Format::RGBA8_UNORM;
@@ -1417,8 +1439,8 @@ bool RhiRtReflRefrPass::CreateDummySmokeResources()
     smokeDummySampler = device->createSampler(sampDesc);
 
     return smokeDummyParamsBuffer != nullptr && smokeDummyPuffBuffer != nullptr &&
-           smokeDummyLitBuffer != nullptr && smokeDummyNoise3D != nullptr &&
-           smokeDummySampler != nullptr;
+           smokeDummyLitBuffer != nullptr && gpuParticleDummyBuffer != nullptr &&
+           smokeDummyNoise3D != nullptr && smokeDummySampler != nullptr;
 }
 
 void RhiRtReflRefrPass::EnsureDummySmokeResources(nvrhi::ICommandList *pCommandList)
@@ -1431,13 +1453,25 @@ void RhiRtReflRefrPass::EnsureDummySmokeResources(nvrhi::ICommandList *pCommandL
     const VolumetricSmokeParams zeroParams{};
     const VolumetricSmokePuff zeroPuff{};
     const VolumetricSmokeLit zeroLit{};
+    const RhiGpuParticlePass::ShGpuParticle zeroGpuParticle{};
     const uint8_t zeroTexel[4] = { 0, 0, 0, 0 };
 
     pCommandList->writeBuffer(smokeDummyParamsBuffer, &zeroParams, sizeof(zeroParams));
     pCommandList->writeBuffer(smokeDummyPuffBuffer, &zeroPuff, sizeof(zeroPuff));
     pCommandList->writeBuffer(smokeDummyLitBuffer, &zeroLit, sizeof(zeroLit));
+    pCommandList->writeBuffer(gpuParticleDummyBuffer, &zeroGpuParticle, sizeof(zeroGpuParticle));
     pCommandList->writeTexture(smokeDummyNoise3D, 0, 0, zeroTexel, 4, 4);
     smokeDummyInitialized = true;
+}
+
+void RhiRtReflRefrPass::SetGpuParticlePool(nvrhi::IBuffer *pBuffer)
+{
+    if (pBuffer != nullptr && pBuffer->getDesc().structStride == 0u)
+    {
+        gpuParticlePoolBuffer = nullptr;
+        return;
+    }
+    gpuParticlePoolBuffer = pBuffer;
 }
 
 RhiRtReflRefrPass::ResolvedParticleSmokeKeys RhiRtReflRefrPass::ResolveParticleSmokeKeys(
@@ -1464,6 +1498,9 @@ RhiRtReflRefrPass::ResolvedParticleSmokeKeys RhiRtReflRefrPass::ResolveParticleS
     keys.smokeSampler = volumetricSmokeInput.noiseSampler != nullptr
                             ? volumetricSmokeInput.noiseSampler
                             : smokeDummySampler.Get();
+    keys.gpuParticlePool = gpuParticlePoolBuffer != nullptr
+                               ? gpuParticlePoolBuffer
+                               : gpuParticleDummyBuffer.Get();
     return keys;
 }
 
@@ -1479,7 +1516,8 @@ bool RhiRtReflRefrPass::AreParticleSmokeKeysEqual(
            target.boundSmokePuffBuffer == keys.smokePuffs &&
            target.boundSmokeLitBuffer == keys.smokeLit &&
            target.boundSmokeNoise3D == keys.smokeNoise3D &&
-           target.boundSmokeSampler == keys.smokeSampler;
+           target.boundSmokeSampler == keys.smokeSampler &&
+           target.boundGpuParticlePoolBuffer == keys.gpuParticlePool;
 }
 
 bool RhiRtReflRefrPass::PrepareParticleSet(nvrhi::ICommandList *pCommandList, Target &target,
@@ -1506,6 +1544,7 @@ bool RhiRtReflRefrPass::PrepareParticleSet(nvrhi::ICommandList *pCommandList, Ta
     setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, keys.smokeLit));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, keys.smokeNoise3D));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(5, keys.smokeSampler));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, keys.gpuParticlePool));
 
     target.particleSet = device->createBindingSet(setDesc, particleLayout);
 
@@ -1521,6 +1560,7 @@ bool RhiRtReflRefrPass::PrepareParticleSet(nvrhi::ICommandList *pCommandList, Ta
     target.boundSmokeLitBuffer = keys.smokeLit;
     target.boundSmokeNoise3D = keys.smokeNoise3D;
     target.boundSmokeSampler = keys.smokeSampler;
+    target.boundGpuParticlePoolBuffer = keys.gpuParticlePool;
     return true;
 }
 

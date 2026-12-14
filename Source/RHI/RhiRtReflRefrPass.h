@@ -373,6 +373,7 @@ public:
     };
 
     void SetVolumetricSmoke(const VolumetricSmokeInput &input) { volumetricSmokeInput = input; }
+    void SetGpuParticlePool(nvrhi::IBuffer *pBuffer);
 
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
@@ -447,6 +448,7 @@ private:
         nvrhi::IBuffer *boundSmokeLitBuffer = nullptr;
         nvrhi::ITexture *boundSmokeNoise3D = nullptr;
         nvrhi::ISampler *boundSmokeSampler = nullptr;
+        nvrhi::IBuffer *boundGpuParticlePoolBuffer = nullptr;
         nvrhi::BindingSetHandle particleSet;
 
         // Set 10: the tonemapping buffer the set was built over, the same pointer-keyed shape.
@@ -489,6 +491,7 @@ private:
         nvrhi::IBuffer *smokeLit = nullptr;
         nvrhi::ITexture *smokeNoise3D = nullptr;
         nvrhi::ISampler *smokeSampler = nullptr;
+        nvrhi::IBuffer *gpuParticlePool = nullptr;
     };
 
     nvrhi::BindingLayoutHandle CreateParticleAndSmokeLayout();
@@ -548,10 +551,12 @@ private:
     nvrhi::BufferHandle smokeDummyParamsBuffer;
     nvrhi::BufferHandle smokeDummyPuffBuffer;
     nvrhi::BufferHandle smokeDummyLitBuffer;
+    nvrhi::BufferHandle gpuParticleDummyBuffer;
     nvrhi::TextureHandle smokeDummyNoise3D;
     nvrhi::SamplerHandle smokeDummySampler;
     bool smokeDummyInitialized = false;
     VolumetricSmokeInput volumetricSmokeInput;
+    nvrhi::IBuffer *gpuParticlePoolBuffer = nullptr;
 
     // Set 10: the one-item `StructuredBuffer<ShTonemapping>` layout the raygen's exposure read
     // uses, and the placeholder buffer for a frame that brought none.

@@ -383,6 +383,12 @@ public:
     // the next BuildTopLevel of the same slot.
     nvrhi::IBuffer *GetParticleProxyBuffer(uint32_t frameIndex) const;
 
+    bool AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList *pCommandList,
+                                                uint32_t frameIndex,
+                                                nvrhi::IBuffer *pAabbBuffer,
+                                                uint32_t aabbCount);
+    bool IsGpuParticleProxyActive(uint32_t frameIndex) const;
+
     void SetSortedShapeReuse(bool enable);
     void SetShapeRefit(bool enable);
     void SetStaticMovableRefit(bool enable);
@@ -675,7 +681,8 @@ private:
                                         std::vector<nvrhi::rt::InstanceDesc> &instances);
     void BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pCommandList,
                                         uint32_t frameIndex,
-                                        const std::vector<nvrhi::rt::InstanceDesc> &instances);
+                                        const std::vector<nvrhi::rt::InstanceDesc> &instances,
+                                        uint32_t reserveHeadroom = 0u);
     void EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
                                      const ShGeometryInstance *stagingRecords,
                                      std::vector<DirtyDynamicAabb> &currentAabbs);
@@ -950,10 +957,16 @@ private:
     // the reflect/refract pass read.
     bool particleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
 
+    bool EnsureGpuParticleBlas(uint32_t frameIndex, nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount);
+
     nvrhi::BufferHandle smokeAabbBuffer[MAX_FRAMES_IN_FLIGHT];
     uint64_t smokeAabbCapacity[MAX_FRAMES_IN_FLIGHT] = {};
     nvrhi::rt::AccelStructHandle smokeBlas[MAX_FRAMES_IN_FLIGHT];
     bool smokeProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::rt::AccelStructHandle gpuParticleBlas[MAX_FRAMES_IN_FLIGHT];
+    uint32_t gpuParticleBlasCapacity[MAX_FRAMES_IN_FLIGHT] = {};
+    bool gpuParticleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
+    std::vector<nvrhi::rt::InstanceDesc> lastTlasInstances[MAX_FRAMES_IN_FLIGHT];
     bool preparedDynamicReady[MAX_FRAMES_IN_FLIGHT] = {};
     bool preparedParticleReady[MAX_FRAMES_IN_FLIGHT] = {};
     bool preparedSmokeReady[MAX_FRAMES_IN_FLIGHT] = {};

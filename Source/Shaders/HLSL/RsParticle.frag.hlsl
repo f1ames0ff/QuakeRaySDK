@@ -43,7 +43,7 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
        magnitude above four marks the normal-map glass mode, the only mode that writes it. Draws
        the proxy list does not describe (FTE strips and the other blend modes) keep their raster
        copy - the per-draw flag the pass sets is false for them. */
-    if (rasterizerFragInfo.particleProxy != 0u && globalUniform.glassParticles != 0u)
+    if (rasterizerFragInfo.particleProxy != 0u && (globalUniform.glassParticles & 1u) != 0u)
     {
         const float4 glassMask = framebufQ2GlassFilter_Sampled.Load(int3(cbPix, 0));
         if (abs(glassMask.a) >= 4.0 && inViewDepth > glassMask.z + max(2.5e-4, glassMask.z * 1e-4))
