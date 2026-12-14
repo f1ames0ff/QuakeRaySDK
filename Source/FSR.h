@@ -33,6 +33,8 @@ namespace qray
 
     namespace FidelityFX
     {
+        struct FfxApiFunctions;
+
         struct FsrReactiveMask
         {
             VkImage image = VK_NULL_HANDLE;
@@ -62,6 +64,7 @@ namespace qray
         // must never be fed a frame recorded for the analytical one or vice versa.
         struct FsrContextKey
         {
+            const FfxApiFunctions *api = nullptr;
             uint64_t versionId = 0;
             uint32_t renderWidth = 0;
             uint32_t renderHeight = 0;
@@ -71,7 +74,7 @@ namespace qray
 
             bool operator==(const FsrContextKey &o) const
             {
-                return versionId == o.versionId && renderWidth == o.renderWidth &&
+                return api == o.api && versionId == o.versionId && renderWidth == o.renderWidth &&
                        renderHeight == o.renderHeight && displayWidth == o.displayWidth &&
                        displayHeight == o.displayHeight && hdr == o.hdr;
             }
@@ -126,8 +129,8 @@ namespace qray
 
         private:
             void EnsureContext();
-            void RecreateContext(const FsrContextKey &key, const std::vector<FfxProviderVersion> &versions);
-            bool TryCreateContext(uint64_t versionId);
+            void RecreateContext(const FsrContextKey &key, const FfxProviderVersion &selected);
+            bool TryCreateContext(const FfxApiFunctions *ffx, uint64_t versionId);
             void DestroyContext(bool waitIdle);
             std::vector<FfxProviderVersion> QueryVersions() const;
             int SelectVersionIndex(const std::vector<FfxProviderVersion> &versions) const;
@@ -137,6 +140,7 @@ namespace qray
             VkPhysicalDevice m_physDevice;
             UserPrint* m_pUserPrint;
             ffxContext m_context;
+            const FfxApiFunctions *m_activeFfx;
             QrRenderUpscaleTechnique m_requestedTechnique;
             uint32_t m_renderWidth;
             uint32_t m_renderHeight;
@@ -157,6 +161,7 @@ namespace qray
             struct FfxState;
             std::unique_ptr<FfxState> m_ffx;
             static inline ffxContext s_contextForJitter = nullptr;
+            static inline const FfxApiFunctions *s_ffxForJitter = nullptr;
         };
     }
 }

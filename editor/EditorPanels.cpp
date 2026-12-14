@@ -2018,7 +2018,6 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
     ResetIfClicked(s.normalMapStrength, b.normalMapStrength, &nmReset);
 }
 
-#ifdef _WIN32
 void DrawFsr4UpscaleControl(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     const bool fsr4Avail = instance != nullptr &&
@@ -2055,19 +2054,30 @@ void DrawFrameGenModeControls(QrInstance instance, EditorRenderSettings &s, cons
                           qrIsFrameGenerationAvailable(instance, QR_FRAME_GENERATION_MODE_FSR3) == QR_TRUE;
     if (!fg4Avail && !fg3Avail)
     {
+#ifndef _WIN32
+        static constexpr const char *kUnavailable[] = { "Not available on Linux" };
+        static constexpr const char *kUnavailableTip = "AMD FSR 4 Frame Generation is not supported on Linux";
+#else
         static constexpr const char *kUnavailable[] = { "Not available" };
+        static constexpr const char *kUnavailableTip = "AMD Frame Generation is not available";
+#endif
         int32_t unavailableIdx = 0;
         bool unavailableAsync = false;
         EditorGuiCombo("rt_framegen", &unavailableIdx, kUnavailable, 1,
-                       { false, false, "AMD Frame Generation is not available", nullptr, nullptr });
+                       { false, false, kUnavailableTip, nullptr, nullptr });
         EditorGuiCheckbox("rt_framegen_async", &unavailableAsync,
-                          { false, false, "AMD Frame Generation is not available", nullptr, nullptr });
+                          { false, false, kUnavailableTip, nullptr, nullptr });
         return;
     }
 
+#ifndef _WIN32
+    const char *fsr4Label = fg4Avail ? "AMD FSR 4" : "AMD FSR 4 (Not supported on Linux)";
+#else
+    const char *fsr4Label = fg4Avail ? "AMD FSR 4" : "AMD FSR 4 (Not available)";
+#endif
     const char *kFgItems[3] = {
         "off",
-        fg4Avail ? "AMD FSR 4" : "AMD FSR 4 (Not available)",
+        fsr4Label,
         fg3Avail ? "AMD FSR 3" : "AMD FSR 3 (Not available)",
     };
     int32_t fgMode = std::clamp(s.frameGenMode, 0, 2);
@@ -2075,7 +2085,7 @@ void DrawFrameGenModeControls(QrInstance instance, EditorRenderSettings &s, cons
     if (EditorGuiCombo("rt_framegen", &fgMode, kFgItems, 3,
                        { fgMode != std::clamp(b.frameGenMode, 0, 2), true, nullptr, nullptr, &fgReset }))
     {
-        const bool chosenAvail = (fgMode == 0) || (fgMode == 1 && fg4Avail) || (fgMode == 2 && fg3Avail);
+        const bool chosenAvail = (fgMode == 0) || (fgMode == 1 ? fg4Avail : fg3Avail);
         if (chosenAvail)
         {
             s.frameGenMode = fgMode;
@@ -2088,27 +2098,11 @@ void DrawFrameGenModeControls(QrInstance instance, EditorRenderSettings &s, cons
                       { s.frameGenAsync != b.frameGenAsync, true, nullptr, nullptr, &fgAsyncReset });
     ResetIfClicked(s.frameGenAsync, b.frameGenAsync, &fgAsyncReset);
 }
-#endif
 
 void DrawFrameGenerationControls(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
 {
-#ifndef _WIN32
-    (void)instance;
-    (void)s;
-    (void)b;
-    static constexpr const char *kLinuxUnavailable[] = { "Not available on Linux" };
-    int32_t unavailableIdx = 0;
-    bool unavailableAsync = false;
-    EditorGuiCombo("rt_upscale_fsr4", &unavailableIdx, kLinuxUnavailable, 1,
-                   { false, false, "Not available on Linux", nullptr, nullptr });
-    EditorGuiCombo("rt_framegen", &unavailableIdx, kLinuxUnavailable, 1,
-                   { false, false, "Not available on Linux", nullptr, nullptr });
-    EditorGuiCheckbox("rt_framegen_async", &unavailableAsync,
-                      { false, false, "Not available on Linux", nullptr, nullptr });
-#else
     DrawFsr4UpscaleControl(instance, s, b);
     DrawFrameGenModeControls(instance, s, b);
-#endif
 }
 
 void DrawSystemRenderSection(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)

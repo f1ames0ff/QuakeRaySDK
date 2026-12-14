@@ -46,60 +46,6 @@ namespace FidelityFX
 namespace
 {
 
-const FfxApiFunctions *Ffx()
-{
-    return FfxApiLoader::Instance().Get();
-}
-
-bool QueryIsMesaRadv(VkPhysicalDevice physDevice)
-{
-    if (physDevice == VK_NULL_HANDLE)
-    {
-        return false;
-    }
-
-    VkPhysicalDeviceProperties2 props2 = {};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    vkGetPhysicalDeviceProperties2(physDevice, &props2);
-    if (props2.properties.apiVersion < VK_API_VERSION_1_2)
-    {
-        return false;
-    }
-
-    VkPhysicalDeviceDriverProperties driverProps = {};
-    driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-    props2.pNext = &driverProps;
-    vkGetPhysicalDeviceProperties2(physDevice, &props2);
-    return driverProps.driverID == VK_DRIVER_ID_MESA_RADV;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL FfxRadvCreateShaderModule(VkDevice device,
-                                                         const VkShaderModuleCreateInfo *pCreateInfo,
-                                                         const VkAllocationCallbacks *pAllocator,
-                                                         VkShaderModule *pShaderModule)
-{
-    std::vector<uint32_t> patched;
-    if (pCreateInfo != nullptr && pCreateInfo->pCode != nullptr &&
-        (pCreateInfo->codeSize % sizeof(uint32_t)) == 0 &&
-        LegalizeFfxSpirvForRadv(pCreateInfo->pCode, pCreateInfo->codeSize / sizeof(uint32_t), patched))
-    {
-        VkShaderModuleCreateInfo patchedInfo = *pCreateInfo;
-        patchedInfo.codeSize = patched.size() * sizeof(uint32_t);
-        patchedInfo.pCode = patched.data();
-        return vkCreateShaderModule(device, &patchedInfo, pAllocator, pShaderModule);
-    }
-    return vkCreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
-}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxRadvDeviceProcAddr(VkDevice device, const char *pName)
-{
-    if (pName != nullptr && std::strcmp(pName, "vkCreateShaderModule") == 0)
-    {
-        return reinterpret_cast<PFN_vkVoidFunction>(&FfxRadvCreateShaderModule);
-    }
-    return vkGetDeviceProcAddr(device, pName);
-}
-
 FfxApiSurfaceFormat MapVkFormat(VkFormat fmt)
 {
     switch (fmt)
@@ -207,12 +153,11 @@ FrameGeneration::FrameGeneration(VkDevice device,
     , m_physDevice(physDevice)
     , m_queues(std::move(queues))
     , m_pUserPrint(pUserPrint)
-    , m_isMesaRadv(QueryIsMesaRadv(physDevice))
     , m_ffx(std::make_unique<FfxState>())
 {
     m_ffx->deviceContext.vkDevice = m_device;
     m_ffx->deviceContext.vkPhysicalDevice = m_physDevice;
-    m_ffx->deviceContext.vkDeviceProcAddr = m_isMesaRadv ? FfxRadvDeviceProcAddr : vkGetDeviceProcAddr;
+    m_ffx->deviceContext.vkDeviceProcAddr = SelectFfxDeviceProcAddr(m_physDevice);
 }
 
 FrameGeneration::~FrameGeneration()
@@ -241,38 +186,16 @@ std::vector<FfxProviderVersion> FrameGeneration::QueryVersions(uint64_t createDe
         return cache;
     }
 
-    std::vector<FfxProviderVersion> result;
-    const FfxApiFunctions *ffx = Ffx();
-    if (ffx == nullptr)
+    const auto &libraries = FfxApiLoader::Instance().GetLibraries();
+    if (libraries.empty())
     {
         queried = true;
-        return result;
+        return {};
     }
 
     VkDeviceContext deviceContext = m_ffx->deviceContext;
-
-    ffxQueryDescGetVersions q = {};
-    q.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-    q.createDescType = createDescType;
-    q.device         = &deviceContext;
-    uint64_t count   = 0;
-    q.outputCount    = &count;
-
-    if (ffx->query(nullptr, &q.header) == FFX_API_RETURN_OK && count > 0)
-    {
-        std::vector<uint64_t> ids(count);
-        std::vector<const char *> names(count);
-        q.versionIds   = ids.data();
-        q.versionNames = names.data();
-
-        if (ffx->query(nullptr, &q.header) == FFX_API_RETURN_OK)
-        {
-            for (uint64_t i = 0; i < count; i++)
-            {
-                result.push_back({ ids[i], names[i] != nullptr ? names[i] : "" });
-            }
-        }
-    }
+    std::vector<FfxProviderVersion> result = FfxApiLoader::QueryProviderVersions(
+        libraries, createDescType, &deviceContext);
 
     cache = result;
     queried = true;
@@ -290,9 +213,14 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
         return false;
     }
 #ifndef _WIN32
-    return false;
-#else
-    if (Ffx() == nullptr || m_queues == nullptr || !m_queues->GetFrameGenerationPlan().IsValid())
+    // Native Linux ML Frame Generation 4.x is not officially supported yet.
+    if (mode == QR_FRAME_GENERATION_MODE_FSR4)
+    {
+        return false;
+    }
+#endif
+    if (FfxApiLoader::Instance().Get() == nullptr || m_queues == nullptr ||
+        !m_queues->GetFrameGenerationPlan().IsValid())
     {
         return false;
     }
@@ -301,16 +229,23 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
     const auto fgVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
     const auto scVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK);
     const int fgIdx = wantMl ? SelectFfxMlProviderOnly(fgVersions) : SelectFfxProvider(fgVersions, false);
-    return fgIdx >= 0 && SelectFfxProvider(scVersions, wantMl) >= 0;
-#endif
+    const int scIdx = SelectFfxProvider(scVersions, wantMl);
+    if (fgIdx < 0 || scIdx < 0)
+    {
+        return false;
+    }
+    return scVersions[scIdx].api != nullptr && fgVersions[fgIdx].api == scVersions[scIdx].api;
 }
 
 void FrameGeneration::SetRequestedConfig(const QrFrameGenerationInfo &info)
 {
     m_requestedInfo = info;
 #ifndef _WIN32
-    m_requestedInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
-    m_requestedInfo.allowAsyncCompute = QR_FALSE;
+    if (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_FSR4)
+    {
+        m_requestedInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
+        m_requestedInfo.allowAsyncCompute = QR_FALSE;
+    }
 #endif
 }
 
@@ -329,10 +264,11 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
     const bool preferMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_FSR4);
     const auto scVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK);
     const int idx = SelectFfxProvider(scVersions, preferMl);
-    if (idx < 0)
+    if (idx < 0 || scVersions[idx].api == nullptr)
     {
         return false;
     }
+    const FfxApiFunctions *scFfx = scVersions[idx].api;
 
     const FrameGenerationQueuePlan &plan = m_queues->GetFrameGenerationPlan();
 
@@ -367,7 +303,7 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
     s.scOverrideDesc.header.pNext = &s.scModeDesc.header;
     s.scModeDesc.header.pNext    = nullptr;
 
-    ffxReturnCode_t r = Ffx()->createContext(&m_swapchainContext, &s.scDesc.header, nullptr);
+    ffxReturnCode_t r = scFfx->createContext(&m_swapchainContext, &s.scDesc.header, nullptr);
     if (r != FFX_API_RETURN_OK || m_swapchainContext == nullptr)
     {
         m_swapchainContext = nullptr;
@@ -376,10 +312,11 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
         Log(buf);
         return false;
     }
+    m_activeSwapchainFfx = scFfx;
 
     ffxQueryDescSwapchainReplacementFunctionsVK fnQuery = {};
     fnQuery.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
-    if (Ffx()->query(&m_swapchainContext, &fnQuery.header) != FFX_API_RETURN_OK)
+    if (m_activeSwapchainFfx->query(&m_swapchainContext, &fnQuery.header) != FFX_API_RETURN_OK)
     {
         DestroySwapchainContext(true);
         return false;
@@ -396,7 +333,7 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
 
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    Ffx()->query(&m_swapchainContext, &pv.header);
+    m_activeSwapchainFfx->query(&m_swapchainContext, &pv.header);
     m_activeSwapchainProviderName =
         (pv.versionName != nullptr && pv.versionName[0] != '\0') ? pv.versionName : scVersions[idx].name;
 
@@ -408,9 +345,15 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
 }
 
 bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextConfig &config,
+                                                   const FfxApiFunctions *fgFfx,
                                                    uint64_t versionId,
                                                    const std::string &fallbackName)
 {
+    if (fgFfx == nullptr)
+    {
+        return false;
+    }
+
     FfxState &s = *m_ffx;
     s.fgOverrideDesc = {};
     s.fgOverrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
@@ -445,7 +388,7 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
     s.fgHudlessDesc.header.pNext  = &s.backendDesc.header;
     s.backendDesc.header.pNext    = nullptr;
 
-    ffxReturnCode_t r = Ffx()->createContext(&m_fgContext, &s.fgDesc.header, nullptr);
+    ffxReturnCode_t r = fgFfx->createContext(&m_fgContext, &s.fgDesc.header, nullptr);
     if (r != FFX_API_RETURN_OK || m_fgContext == nullptr)
     {
         m_fgContext = nullptr;
@@ -455,6 +398,7 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
         return false;
     }
 
+    m_activeFgFfx           = fgFfx;
     m_activeContextConfig   = config;
     m_activeMode            = m_requestedInfo.mode;
     m_historyResetPending   = true;
@@ -466,7 +410,7 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
 
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    Ffx()->query(&m_fgContext, &pv.header);
+    m_activeFgFfx->query(&m_fgContext, &pv.header);
     m_activeFgProviderName =
         (pv.versionName != nullptr && pv.versionName[0] != '\0') ? pv.versionName : fallbackName;
 
@@ -480,13 +424,13 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
 
 bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextConfig &config)
 {
-    if (m_swapchainContext == nullptr || !WantsEnabled() || Ffx() == nullptr)
+    if (m_swapchainContext == nullptr || m_activeSwapchainFfx == nullptr || !WantsEnabled())
     {
         DestroyFrameGenerationContext(true);
         return false;
     }
 
-    if (m_fgContext != nullptr &&
+    if (IsActive() &&
         m_activeContextConfig == config &&
         m_activeMode == m_requestedInfo.mode)
     {
@@ -496,9 +440,15 @@ bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextC
     DestroyFrameGenerationContext(true);
 
     const bool wantMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_FSR4);
+#ifndef _WIN32
+    if (wantMl)
+    {
+        return false;
+    }
+#endif
     const auto fgVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
     const int idx = wantMl ? SelectFfxMlProviderOnly(fgVersions) : SelectFfxProvider(fgVersions, false);
-    if (idx < 0)
+    if (idx < 0 || fgVersions[idx].api == nullptr)
     {
         if (wantMl)
         {
@@ -507,7 +457,7 @@ bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextC
         return false;
     }
 
-    return CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name);
+    return CreateFrameGenerationContext(config, fgVersions[idx].api, fgVersions[idx].id, fgVersions[idx].name);
 }
 
 void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
@@ -556,7 +506,7 @@ void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
     std::memcpy(prep.cameraRight,    params.cameraRight,    sizeof(prep.cameraRight));
     std::memcpy(prep.cameraForward,  params.cameraForward,  sizeof(prep.cameraForward));
 
-    const ffxReturnCode_t r = Ffx()->dispatch(&m_fgContext, &prep.header);
+    const ffxReturnCode_t r = m_activeFgFfx->dispatch(&m_fgContext, &prep.header);
     if (r != FFX_API_RETURN_OK && !m_loggedPrepareError)
     {
         m_loggedPrepareError = true;
@@ -572,7 +522,7 @@ uint32_t FrameGeneration::FfxDispatchCallback(void *paramsVoid, void *userCtx)
 {
     auto *self = static_cast<FrameGeneration *>(userCtx);
     auto *desc = static_cast<ffxDispatchDescFrameGeneration *>(paramsVoid);
-    if (self == nullptr || self->m_fgContext == nullptr || desc == nullptr)
+    if (self == nullptr || self->m_fgContext == nullptr || self->m_activeFgFfx == nullptr || desc == nullptr)
     {
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
@@ -593,7 +543,7 @@ uint32_t FrameGeneration::FfxDispatchCallback(void *paramsVoid, void *userCtx)
         desc->minMaxLuminance[1] = 100.0f;
     }
 
-    const ffxReturnCode_t r = Ffx()->dispatch(&self->m_fgContext, &desc->header);
+    const ffxReturnCode_t r = self->m_activeFgFfx->dispatch(&self->m_fgContext, &desc->header);
     if (r != FFX_API_RETURN_OK && !self->m_loggedDispatchError)
     {
         self->m_loggedDispatchError = true;
@@ -653,7 +603,7 @@ void FrameGeneration::ConfigureForPresent(const FrameGenerationConfigureParams &
     cfg.frameID                            = m_frameId;
 
     m_lastFrameInterpolated = cfg.frameGenerationEnabled;
-    const ffxReturnCode_t r = Ffx()->configure(&m_fgContext, &cfg.header);
+    const ffxReturnCode_t r = m_activeFgFfx->configure(&m_fgContext, &cfg.header);
     if (r != FFX_API_RETURN_OK && !m_loggedConfigureError)
     {
         m_loggedConfigureError = true;
@@ -675,11 +625,11 @@ void FrameGeneration::AdvanceFrameId()
 
 void FrameGeneration::WaitForPresents()
 {
-    if (m_swapchainContext != nullptr && Ffx() != nullptr)
+    if (m_swapchainContext != nullptr && m_activeSwapchainFfx != nullptr)
     {
         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK waitDesc = {};
         waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
-        Ffx()->dispatch(&m_swapchainContext, &waitDesc.header);
+        m_activeSwapchainFfx->dispatch(&m_swapchainContext, &waitDesc.header);
     }
 }
 
@@ -692,12 +642,13 @@ void FrameGeneration::DestroyFrameGenerationContext(bool waitIdle)
         {
             vkDeviceWaitIdle(m_device);
         }
-        if (const FfxApiFunctions *ffx = Ffx())
+        if (m_activeFgFfx != nullptr)
         {
-            ffx->destroyContext(&m_fgContext, nullptr);
+            m_activeFgFfx->destroyContext(&m_fgContext, nullptr);
         }
         m_fgContext = nullptr;
     }
+    m_activeFgFfx = nullptr;
     m_activeFgProviderName.clear();
     m_activeContextConfig = {};
     m_activeMode = QR_FRAME_GENERATION_MODE_OFF;
@@ -715,12 +666,13 @@ void FrameGeneration::DestroySwapchainContext(bool waitIdle)
         {
             vkDeviceWaitIdle(m_device);
         }
-        if (const FfxApiFunctions *ffx = Ffx())
+        if (m_activeSwapchainFfx != nullptr)
         {
-            ffx->destroyContext(&m_swapchainContext, nullptr);
+            m_activeSwapchainFfx->destroyContext(&m_swapchainContext, nullptr);
         }
         m_swapchainContext = nullptr;
     }
+    m_activeSwapchainFfx = nullptr;
     m_activeSwapchainProviderName.clear();
 }
 

@@ -37,6 +37,8 @@ class RenderResolutionHelper;
 namespace FidelityFX
 {
 
+struct FfxApiFunctions;
+
 struct FrameGenerationSwapchainFunctions
 {
     using PfnCreateSwapchain = VkResult (*)(VkDevice device,
@@ -126,7 +128,11 @@ public:
     FrameGeneration &operator=(FrameGeneration &&) noexcept = delete;
 
     bool IsAvailable(QrFrameGenerationMode mode) const;
-    bool IsActive() const { return m_swapchainContext != nullptr && m_fgContext != nullptr; }
+    bool IsActive() const
+    {
+        return m_swapchainContext != nullptr && m_fgContext != nullptr &&
+               m_activeSwapchainFfx != nullptr && m_activeFgFfx != nullptr;
+    }
 
     void SetRequestedConfig(const QrFrameGenerationInfo &info);
     const QrFrameGenerationInfo &GetRequestedConfig() const { return m_requestedInfo; }
@@ -154,6 +160,7 @@ public:
 
 private:
     bool CreateFrameGenerationContext(const FrameGenerationContextConfig &config,
+                                      const FfxApiFunctions *fgFfx,
                                       uint64_t versionId,
                                       const std::string &fallbackName);
     std::vector<FfxProviderVersion> QueryVersions(uint64_t createDescType) const;
@@ -169,6 +176,8 @@ private:
 
     ffxContext              m_swapchainContext = nullptr;
     ffxContext              m_fgContext = nullptr;
+    const FfxApiFunctions  *m_activeSwapchainFfx = nullptr;
+    const FfxApiFunctions  *m_activeFgFfx = nullptr;
 
     QrFrameGenerationInfo   m_requestedInfo = { QR_FRAME_GENERATION_MODE_OFF, QR_TRUE, QR_FALSE, QR_FALSE };
 
@@ -176,7 +185,6 @@ private:
     FrameGenerationContextConfig m_activeContextConfig;
     QrFrameGenerationMode   m_activeMode = QR_FRAME_GENERATION_MODE_OFF;
 
-    bool                    m_isMesaRadv = false;
     bool                    m_pendingReset = false;
     bool                    m_historyResetPending = true;
     bool                    m_lastFrameInterpolated = false;

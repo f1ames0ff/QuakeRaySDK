@@ -31,10 +31,13 @@ namespace qray
 namespace FidelityFX
 {
 
+struct FfxApiFunctions;
+
 struct FfxProviderVersion
 {
-    uint64_t    id = 0;
-    std::string name;
+    uint64_t               id = 0;
+    std::string            name;
+    const FfxApiFunctions *api = nullptr;
 };
 
 struct FfxSemVer

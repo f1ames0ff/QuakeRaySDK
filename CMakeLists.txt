@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.86.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.87.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -314,6 +314,7 @@ if(QR_BUILD_TESTS)
     target_compile_features(qray_ffx_loader_tests PRIVATE cxx_std_20)
     target_include_directories(qray_ffx_loader_tests SYSTEM PRIVATE ${QR_FFX_INCLUDE_DIRS})
     target_include_directories(qray_ffx_loader_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    target_link_libraries(qray_ffx_loader_tests PRIVATE Vulkan::Vulkan)
     add_test(NAME qray_ffx_loader_tests COMMAND qray_ffx_loader_tests)
     set_tests_properties(qray_ffx_loader_tests PROPERTIES TIMEOUT 30)
 
@@ -1502,7 +1503,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.86.0")
+set(QRAY_RENDERER_VERSION "0.87.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

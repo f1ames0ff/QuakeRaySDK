@@ -1272,8 +1272,7 @@ bool RhiRtGodRaysPass::CreateBlurTargets(uint32_t width, uint32_t height)
             return false;
         }
 
-        nvrhi::ITexture *pOccluderDepth =
-            occluderDepthTextures[i] != nullptr ? occluderDepthTextures[i] : occluderDepthFallback.Get();
+        nvrhi::ITexture *pOccluderDepth = occluderDepthFallback.Get();
         const uint64_t occluderHandle =
             pOccluderDepth != nullptr ? pOccluderDepth->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer : 0;
         if (!RebuildBlurFilterSlotSets(i, pOccluderDepth, occluderHandle))
@@ -1999,6 +1998,11 @@ void RhiRtGodRaysPass::RenderReflections(nvrhi::ICommandList *pCommandList,
 
 void RhiRtGodRaysPass::ReleaseTargets()
 {
+    for (nvrhi::ITexture *&texture : occluderDepthTextures)
+    {
+        texture = nullptr;
+    }
+
     ReleaseLightShaftHistory();
 
     for (Target &target : targets)

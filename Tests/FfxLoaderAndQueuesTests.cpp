@@ -20,6 +20,8 @@
 #include "FfxSpirvLegalize.h"
 #include "FrameGenerationQueuePlan.h"
 
+#include <ffx_upscale.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -66,6 +68,430 @@ void TestLoaderCandidateOrder()
     assert(!candidates[4].isSignedLoader);
     assert(NormalizeTestPath(candidates[4].path) == "/app/bin/amd_fidelityfx_vk.dll");
     assert(candidates.back().origin == FfxLibraryOrigin::SystemSearch);
+}
+
+void TestLinuxLoaderCandidateOrder()
+{
+    FfxLibrarySearchInputs inputs;
+    inputs.environmentDirectory = "/opt/ffx_env";
+    inputs.executableDirectory = "/app/bin";
+    inputs.moduleDirectory = "/app/lib";
+    inputs.windows = false;
+
+    const auto candidates = FfxApiLoader::BuildCandidates(inputs);
+    assert(candidates.size() == 24);
+
+    assert(candidates[0].origin == FfxLibraryOrigin::EnvironmentOverride);
+    assert(candidates[0].kind == FfxLibraryKind::SignedLoader);
+    assert(candidates[0].isSignedLoader);
+    assert(NormalizeTestPath(candidates[0].path) == "/opt/ffx_env/libamd_fidelityfx_loader_vk.so");
+
+    assert(candidates[1].kind == FfxLibraryKind::UpscalerProvider);
+    assert(!candidates[1].isSignedLoader);
+    assert(NormalizeTestPath(candidates[1].path) == "/opt/ffx_env/libamd_fidelityfx_upscaler_vk.so");
+
+    assert(candidates[2].kind == FfxLibraryKind::UpscalerProvider);
+    assert(NormalizeTestPath(candidates[2].path) == "/opt/ffx_env/amd_fidelityfx_upscaler_vk.so");
+
+    assert(candidates[3].kind == FfxLibraryKind::MonolithicProvider);
+    assert(NormalizeTestPath(candidates[3].path) == "/opt/ffx_env/libamd_fidelityfx_vk.so");
+
+    assert(candidates[4].origin == FfxLibraryOrigin::ExecutableDirectory);
+    assert(NormalizeTestPath(candidates[4].path) == "/app/bin/libamd_fidelityfx_loader_vk.so");
+    assert(NormalizeTestPath(candidates[5].path) == "/app/bin/ffx/libamd_fidelityfx_loader_vk.so");
+    assert(NormalizeTestPath(candidates[6].path) == "/app/bin/libamd_fidelityfx_upscaler_vk.so");
+    assert(NormalizeTestPath(candidates[7].path) == "/app/bin/amd_fidelityfx_upscaler_vk.so");
+    assert(NormalizeTestPath(candidates[8].path) == "/app/bin/ffx/libamd_fidelityfx_upscaler_vk.so");
+    assert(NormalizeTestPath(candidates[9].path) == "/app/bin/ffx/amd_fidelityfx_upscaler_vk.so");
+    assert(candidates[10].kind == FfxLibraryKind::MonolithicProvider);
+    assert(NormalizeTestPath(candidates[10].path) == "/app/bin/libamd_fidelityfx_vk.so");
+    assert(NormalizeTestPath(candidates[11].path) == "/app/bin/ffx/libamd_fidelityfx_vk.so");
+
+    assert(candidates[12].origin == FfxLibraryOrigin::ModuleDirectory);
+    assert(candidates[20].origin == FfxLibraryOrigin::SystemSearch);
+    assert(candidates[20].kind == FfxLibraryKind::SignedLoader);
+    assert(candidates[21].kind == FfxLibraryKind::UpscalerProvider);
+    assert(candidates[21].path == "libamd_fidelityfx_upscaler_vk.so");
+    assert(candidates[22].kind == FfxLibraryKind::UpscalerProvider);
+    assert(candidates[22].path == "amd_fidelityfx_upscaler_vk.so");
+    assert(candidates[23].kind == FfxLibraryKind::MonolithicProvider);
+    assert(candidates[23].path == "libamd_fidelityfx_vk.so");
+
+    // Deduplication preserves the higher-priority EnvironmentOverride entry when env == exe.
+    FfxLibrarySearchInputs dupInputs;
+    dupInputs.environmentDirectory = "/app/bin";
+    dupInputs.executableDirectory = "/app/bin";
+    dupInputs.windows = false;
+    const auto dedup = FfxApiLoader::BuildCandidates(dupInputs);
+    int matches = 0;
+    for (const auto &c : dedup)
+    {
+        if (NormalizeTestPath(c.path) == "/app/bin/libamd_fidelityfx_upscaler_vk.so")
+        {
+            assert(c.origin == FfxLibraryOrigin::EnvironmentOverride);
+            ++matches;
+        }
+    }
+    assert(matches == 1);
+}
+
+struct FakeFfxLibrarySpec
+{
+    std::string                     path;
+    void                           *handle = nullptr;
+    bool                            exportsApi = true;
+    std::vector<FfxProviderVersion> upscaleVersions;
+};
+
+struct FakeFfxRegistry
+{
+    std::vector<FakeFfxLibrarySpec> specs;
+    std::vector<void *>             closedHandles;
+
+    const FakeFfxLibrarySpec *FindByPath(const std::string &path) const
+    {
+        const std::string norm = NormalizeTestPath(path);
+        for (const auto &spec : specs)
+        {
+            if (NormalizeTestPath(spec.path) == norm)
+            {
+                return &spec;
+            }
+        }
+        return nullptr;
+    }
+
+    const FakeFfxLibrarySpec *FindByHandle(void *handle) const
+    {
+        for (const auto &spec : specs)
+        {
+            if (spec.handle == handle)
+            {
+                return &spec;
+            }
+        }
+        return nullptr;
+    }
+};
+
+ffxReturnCode_t HandleFakeQuery(const FakeFfxLibrarySpec *spec, ffxContext *context, ffxQueryDescHeader *header)
+{
+    if (context != nullptr || header == nullptr || spec == nullptr)
+    {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if (header->type != FFX_API_QUERY_DESC_TYPE_GET_VERSIONS)
+    {
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+    }
+    auto *q = reinterpret_cast<ffxQueryDescGetVersions *>(header);
+    if (q->createDescType != FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+    {
+        *q->outputCount = 0;
+        return FFX_API_RETURN_OK;
+    }
+    const uint64_t total = static_cast<uint64_t>(spec->upscaleVersions.size());
+    if (q->versionIds == nullptr && q->versionNames == nullptr)
+    {
+        *q->outputCount = total;
+        return FFX_API_RETURN_OK;
+    }
+    const uint64_t count = std::min(*q->outputCount, total);
+    for (uint64_t i = 0; i < count; ++i)
+    {
+        if (q->versionIds != nullptr)
+        {
+            q->versionIds[i] = spec->upscaleVersions[i].id;
+        }
+        if (q->versionNames != nullptr)
+        {
+            q->versionNames[i] = spec->upscaleVersions[i].name.c_str();
+        }
+    }
+    *q->outputCount = count;
+    return FFX_API_RETURN_OK;
+}
+
+template <size_t Slot>
+struct FakeSlotApi
+{
+    static inline const FakeFfxLibrarySpec *s_spec = nullptr;
+
+    static ffxReturnCode_t Create(ffxContext *, ffxCreateContextDescHeader *, const ffxAllocationCallbacks *)
+    {
+        return FFX_API_RETURN_OK;
+    }
+    static ffxReturnCode_t Destroy(ffxContext *, const ffxAllocationCallbacks *) { return FFX_API_RETURN_OK; }
+    static ffxReturnCode_t Configure(ffxContext *, const ffxConfigureDescHeader *) { return FFX_API_RETURN_OK; }
+    static ffxReturnCode_t Dispatch(ffxContext *, const ffxDispatchDescHeader *) { return FFX_API_RETURN_OK; }
+    static ffxReturnCode_t Query(ffxContext *context, ffxQueryDescHeader *header)
+    {
+        return HandleFakeQuery(s_spec, context, header);
+    }
+
+    static FfxApiFunctions Table()
+    {
+        FfxApiFunctions fn;
+        fn.createContext = &Create;
+        fn.destroyContext = &Destroy;
+        fn.configure = &Configure;
+        fn.query = &Query;
+        fn.dispatch = &Dispatch;
+        return fn;
+    }
+};
+
+void *FakeHandle(uintptr_t id)
+{
+    return reinterpret_cast<void *>(id);
+}
+
+bool FakeFileExists(const std::string &path, void *user)
+{
+    const auto *reg = static_cast<const FakeFfxRegistry *>(user);
+    return reg->FindByPath(path) != nullptr;
+}
+
+void *FakeOpenLibrary(const std::string &path, std::string &error, void *user)
+{
+    const auto *reg = static_cast<const FakeFfxRegistry *>(user);
+    const FakeFfxLibrarySpec *spec = reg->FindByPath(path);
+    if (spec == nullptr)
+    {
+        error = "not found";
+        return nullptr;
+    }
+    return spec->handle;
+}
+
+bool FakeResolveFunctions(void *handle, FfxApiFunctions &out, void *user)
+{
+    const auto *reg = static_cast<const FakeFfxRegistry *>(user);
+    const FakeFfxLibrarySpec *spec = reg->FindByHandle(handle);
+    if (spec == nullptr || !spec->exportsApi)
+    {
+        return false;
+    }
+    const uintptr_t slot = reinterpret_cast<uintptr_t>(handle);
+    if (slot == 1u)
+    {
+        FakeSlotApi<1>::s_spec = spec;
+        out = FakeSlotApi<1>::Table();
+        return true;
+    }
+    if (slot == 2u)
+    {
+        FakeSlotApi<2>::s_spec = spec;
+        out = FakeSlotApi<2>::Table();
+        return true;
+    }
+    if (slot == 3u)
+    {
+        FakeSlotApi<3>::s_spec = spec;
+        out = FakeSlotApi<3>::Table();
+        return true;
+    }
+    FakeSlotApi<4>::s_spec = spec;
+    out = FakeSlotApi<4>::Table();
+    return true;
+}
+
+void FakeCloseLibrary(void *handle, void *user)
+{
+    auto *reg = static_cast<FakeFfxRegistry *>(user);
+    reg->closedHandles.push_back(handle);
+}
+
+FfxLibraryOpenCallbacks MakeFakeCallbacks(FakeFfxRegistry &reg)
+{
+    FfxLibraryOpenCallbacks cb;
+    cb.fileExists = &FakeFileExists;
+    cb.openLibrary = &FakeOpenLibrary;
+    cb.resolveFunctions = &FakeResolveFunctions;
+    cb.closeLibrary = &FakeCloseLibrary;
+    cb.user = &reg;
+    return cb;
+}
+
+void TestLinuxMonolithicOnlyLoader()
+{
+    FfxLibrarySearchInputs inputs;
+    inputs.executableDirectory = "/app/bin";
+    inputs.windows = false;
+
+    FakeFfxRegistry reg;
+    reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(1), true, { { 0x314, "3.1.4" } } });
+    const auto cb = MakeFakeCallbacks(reg);
+    const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+        FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+    assert(loader.GetLibraries().size() == 1);
+    assert(loader.Get() != nullptr);
+    assert(loader.GetSecondary() == nullptr);
+    assert(!loader.IsSignedLoader());
+
+    const auto versions = FfxApiLoader::QueryProviderVersions(
+        loader.GetLibraries(), FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, nullptr);
+    assert(versions.size() == 1);
+    assert(versions[0].api == loader.Get());
+    assert(SelectFfxMlProviderOnly(versions) == -1);
+    assert(SelectFfxProvider(versions, false) == 0);
+}
+
+void TestLinuxSplitMlAndMonolithicProviders()
+{
+    FfxLibrarySearchInputs inputs;
+    inputs.executableDirectory = "/app/bin";
+    inputs.windows = false;
+
+    FakeFfxRegistry reg;
+    // Deliberately reuse the same provider id (0x1) across both .so files to ensure selection binds
+    // both id and owning FfxApiFunctions table.
+    reg.specs.push_back({ "/app/bin/ffx/amd_fidelityfx_upscaler_vk.so", FakeHandle(1), true, { { 0x1, "4.1.2" } } });
+    reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(2), true, { { 0x1, "3.1.4" } } });
+    const auto cb = MakeFakeCallbacks(reg);
+    const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+        FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+    assert(loader.GetLibraries().size() == 2);
+    assert(loader.Get() != nullptr);
+    assert(loader.GetSecondary() != nullptr);
+    assert(loader.Get() != loader.GetSecondary());
+    assert(!loader.IsSignedLoader());
+    assert(NormalizeTestPath(loader.GetLibraryPath()) == "/app/bin/ffx/amd_fidelityfx_upscaler_vk.so");
+
+    const auto versions = FfxApiLoader::QueryProviderVersions(
+        loader.GetLibraries(), FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, nullptr);
+    assert(versions.size() == 2);
+    const int fsr4Idx = SelectFfxMlProviderOnly(versions);
+    const int fsr3Idx = SelectFfxProvider(versions, false);
+    assert(fsr4Idx == 0 && versions[fsr4Idx].name == "4.1.2" && versions[fsr4Idx].api == loader.Get());
+    assert(fsr3Idx == 1 && versions[fsr3Idx].name == "3.1.4" && versions[fsr3Idx].api == loader.GetSecondary());
+}
+
+void TestLinuxMonolithicBeforeSystemUpscalerAndSignedLoader()
+{
+    // Monolithic in exe dir + upscaler in SystemSearch: primary stays upscaler, secondary stays monolithic.
+    {
+        FfxLibrarySearchInputs inputs;
+        inputs.executableDirectory = "/app/bin";
+        inputs.windows = false;
+
+        FakeFfxRegistry reg;
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(1), true, { { 0x314, "3.1.4" } } });
+        reg.specs.push_back({ "amd_fidelityfx_upscaler_vk.so", FakeHandle(2), true, { { 0x412, "4.1.2" } } });
+        const auto cb = MakeFakeCallbacks(reg);
+        const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+            FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+        assert(loader.GetLibraries().size() == 2);
+        assert(loader.GetLibraries()[0].kind == FfxLibraryKind::UpscalerProvider);
+        assert(loader.GetLibraries()[1].kind == FfxLibraryKind::MonolithicProvider);
+        assert(loader.GetLibraryPath() == "amd_fidelityfx_upscaler_vk.so");
+    }
+
+    // Signed loader + standalone upscaler + monolithic: loader satisfies preferred slot, upscaler is skipped.
+    {
+        FfxLibrarySearchInputs inputs;
+        inputs.executableDirectory = "/app/bin";
+        inputs.windows = false;
+
+        FakeFfxRegistry reg;
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_loader_vk.so",
+                              FakeHandle(1), true, { { 0x412, "4.1.2" }, { 0x316, "3.1.6" } } });
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_upscaler_vk.so", FakeHandle(2), true, { { 0x400, "4.0.0" } } });
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(3), true, { { 0x314, "3.1.4" } } });
+        const auto cb = MakeFakeCallbacks(reg);
+        const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+            FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+        assert(loader.GetLibraries().size() == 2);
+        assert(loader.IsSignedLoader());
+        assert(loader.GetLibraries()[0].kind == FfxLibraryKind::SignedLoader);
+        assert(loader.GetLibraries()[1].kind == FfxLibraryKind::MonolithicProvider);
+
+        const auto versions = FfxApiLoader::QueryProviderVersions(
+            loader.GetLibraries(), FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, nullptr);
+        const int fsr4Idx = SelectFfxMlProviderOnly(versions);
+        const int fsr3Idx = SelectFfxProvider(versions, false);
+        assert(fsr4Idx >= 0 && versions[fsr4Idx].name == "4.1.2" && versions[fsr4Idx].api == loader.Get());
+        assert(fsr3Idx >= 0 && versions[fsr3Idx].name == "3.1.6" && versions[fsr3Idx].api == loader.Get());
+    }
+}
+
+void TestLinuxFallbackEdgeCasesAndWindowsSingleLibrary()
+{
+    // ML upscaler yields 0 versions on an unsupported GPU -> monolithic FSR 3.1 still works.
+    {
+        FfxLibrarySearchInputs inputs;
+        inputs.executableDirectory = "/app/bin";
+        inputs.windows = false;
+
+        FakeFfxRegistry reg;
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_upscaler_vk.so", FakeHandle(1), true, {} });
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(2), true, { { 0x314, "3.1.4" } } });
+        const auto cb = MakeFakeCallbacks(reg);
+        const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+            FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+        const auto versions = FfxApiLoader::QueryProviderVersions(
+            loader.GetLibraries(), FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, nullptr);
+        assert(SelectFfxMlProviderOnly(versions) == -1);
+        const int fsr3Idx = SelectFfxProvider(versions, false);
+        assert(fsr3Idx == 0 && versions[fsr3Idx].api == loader.GetSecondary());
+    }
+
+    // Broken .so and symlinked duplicate handle are both closed cleanly and never double-registered.
+    {
+        FfxLibrarySearchInputs inputs;
+        inputs.executableDirectory = "/app/bin";
+        inputs.windows = false;
+
+        FakeFfxRegistry reg;
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_loader_vk.so", FakeHandle(4), false, {} });
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_upscaler_vk.so", FakeHandle(1), true, { { 0x412, "4.1.2" } } });
+        reg.specs.push_back({ "/app/bin/libamd_fidelityfx_vk.so", FakeHandle(1), true, { { 0x412, "4.1.2" } } });
+        const auto cb = MakeFakeCallbacks(reg);
+        const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+            FfxApiLoader::BuildCandidates(inputs), true, &cb);
+
+        assert(loader.GetLibraries().size() == 1);
+        assert(reg.closedHandles.size() == 2);
+        assert(reg.closedHandles[0] == FakeHandle(4));
+        assert(reg.closedHandles[1] == FakeHandle(1));
+    }
+
+    // Windows keeps single-library behavior and stops at amd_fidelityfx_loader_vk.dll.
+    {
+        FfxLibrarySearchInputs inputs;
+        inputs.executableDirectory = "/app/bin";
+        inputs.windows = true;
+
+        FakeFfxRegistry reg;
+        reg.specs.push_back({ "/app/bin/amd_fidelityfx_loader_vk.dll", FakeHandle(1), true, { { 0x412, "4.1.2" } } });
+        reg.specs.push_back({ "/app/bin/amd_fidelityfx_vk.dll", FakeHandle(2), true, { { 0x314, "3.1.4" } } });
+        const auto cb = MakeFakeCallbacks(reg);
+        const FfxApiLoader loader = FfxApiLoader::LoadFromCandidatesForTest(
+            FfxApiLoader::BuildCandidates(inputs), false, &cb);
+
+        assert(loader.GetLibraries().size() == 1);
+        assert(loader.GetSecondary() == nullptr);
+        assert(loader.IsSignedLoader());
+    }
+}
+
+void TestMultiProviderLoadingAndSelection()
+{
+    TestLinuxMonolithicOnlyLoader();
+    TestLinuxSplitMlAndMonolithicProviders();
+    TestLinuxMonolithicBeforeSystemUpscalerAndSignedLoader();
+    TestLinuxFallbackEdgeCasesAndWindowsSingleLibrary();
+}
+
+void TestRadvDeviceProcAddrSelection()
+{
+    assert(!QueryIsMesaRadv(VK_NULL_HANDLE));
+    assert(SelectFfxDeviceProcAddr(VK_NULL_HANDLE) == &vkGetDeviceProcAddr);
 }
 
 void TestProviderSelection()
@@ -461,6 +887,9 @@ void TestSpirvInt64SampledImageLegalizer()
 int main()
 {
     TestLoaderCandidateOrder();
+    TestLinuxLoaderCandidateOrder();
+    TestMultiProviderLoadingAndSelection();
+    TestRadvDeviceProcAddrSelection();
     TestProviderSelection();
     TestQueuePlanning();
     TestSpirvHalfImageLegalizer();

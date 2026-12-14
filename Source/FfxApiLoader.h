@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "FfxProviderSelection.h"
+
 #include <ffx_api.h>
 
 #include <string>
@@ -54,11 +56,37 @@ enum class FfxLibraryOrigin
     SystemSearch,         // bare file name: rpath / LD_LIBRARY_PATH / PATH
 };
 
+enum class FfxLibraryKind
+{
+    SignedLoader,       // amd_fidelityfx_loader_vk.{dll,so}
+    UpscalerProvider,   // Linux standalone ML upscaler: libamd_fidelityfx_upscaler_vk.so / amd_fidelityfx_upscaler_vk.so
+    MonolithicProvider, // Source-built open-source provider: amd_fidelityfx_vk.dll / libamd_fidelityfx_vk.so
+};
+
 struct FfxLibraryCandidate
 {
     std::string      path;
     FfxLibraryOrigin origin = FfxLibraryOrigin::SystemSearch;
     bool             isSignedLoader = false;  // amd_fidelityfx_loader_vk (AMD FSR SDK 2.x add-on pack)
+    FfxLibraryKind   kind = FfxLibraryKind::MonolithicProvider;
+};
+
+struct FfxLoadedLibrary
+{
+    FfxApiFunctions functions;
+    std::string     path;
+    bool            isSignedLoader = false;
+    FfxLibraryKind  kind = FfxLibraryKind::MonolithicProvider;
+    void           *handle = nullptr;
+};
+
+struct FfxLibraryOpenCallbacks
+{
+    bool (*fileExists)(const std::string &path, void *user) = nullptr;
+    void *(*openLibrary)(const std::string &path, std::string &error, void *user) = nullptr;
+    bool (*resolveFunctions)(void *handle, FfxApiFunctions &out, void *user) = nullptr;
+    void (*closeLibrary)(void *handle, void *user) = nullptr;
+    void *user = nullptr;
 };
 
 struct FfxLibrarySearchInputs
@@ -78,7 +106,19 @@ public:
     static const FfxApiLoader &Instance();
 
     // nullptr when no FFX library was found (the renderer then keeps its TAAU and native swapchain).
-    const FfxApiFunctions *Get() const { return functions.IsComplete() ? &functions : nullptr; }
+    const FfxApiFunctions *Get() const
+    {
+        return !libraries.empty() && libraries[0].functions.IsComplete() ? &libraries[0].functions : nullptr;
+    }
+
+    // Secondary fallback library loaded alongside a primary signed loader / ML upscaler on Linux
+    // (e.g. source-built libamd_fidelityfx_vk.so providing FSR 3.1 when the ML upscaler .so does not).
+    const FfxApiFunctions *GetSecondary() const
+    {
+        return libraries.size() > 1 && libraries[1].functions.IsComplete() ? &libraries[1].functions : nullptr;
+    }
+
+    const std::vector<FfxLoadedLibrary> &GetLibraries() const { return libraries; }
 
     const std::string &GetLibraryPath() const { return libraryPath; }
     bool IsSignedLoader() const { return isSignedLoader; }
@@ -91,15 +131,31 @@ public:
 
     static const char *GetSignedLoaderFileName(bool windows);
     static const char *GetMonolithicFileName(bool windows);
+    static std::vector<const char *> GetUpscalerProviderFileNames(bool windows);
+
+    // Enumerates providers across all loaded libraries, tagging each entry with its owning API table.
+    static std::vector<FfxProviderVersion> QueryProviderVersions(const std::vector<FfxLoadedLibrary> &libraries,
+                                                                 uint64_t createDescType,
+                                                                 void *device);
+
+    // Deterministic loader entry point for unit tests.
+    static FfxApiLoader LoadFromCandidatesForTest(const std::vector<FfxLibraryCandidate> &candidates,
+                                                  bool allowSecondaryMonolithic,
+                                                  const FfxLibraryOpenCallbacks *pCallbacks = nullptr);
 
 private:
+    struct EmptyTag {};
     FfxApiLoader();
+    explicit FfxApiLoader(EmptyTag) {}
 
-    FfxApiFunctions          functions;
-    std::string              libraryPath;
-    bool                     isSignedLoader = false;
-    std::vector<std::string> searchLog;
-    void                    *libraryHandle = nullptr;
+    void LoadCandidates(const std::vector<FfxLibraryCandidate> &candidates,
+                        bool allowSecondaryMonolithic,
+                        const FfxLibraryOpenCallbacks &callbacks);
+
+    std::vector<FfxLoadedLibrary> libraries;
+    std::string                   libraryPath;
+    bool                          isSignedLoader = false;
+    std::vector<std::string>      searchLog;
 };
 
 }

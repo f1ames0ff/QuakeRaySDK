@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -25,6 +27,13 @@ namespace qray
 {
 namespace FidelityFX
 {
+
+// Returns true when physDevice is driven by Mesa RADV (requires SPIR-V shader legalization).
+bool QueryIsMesaRadv(VkPhysicalDevice physDevice);
+
+// Returns a vkGetDeviceProcAddr wrapper that legalizes incoming FidelityFX SPIR-V modules on
+// Mesa RADV, or raw vkGetDeviceProcAddr on other drivers.
+PFN_vkGetDeviceProcAddr SelectFfxDeviceProcAddr(VkPhysicalDevice physDevice);
 
 // Legalizes SPIR-V shaders that declare OpTypeImage with a 16-bit half sampled type
 // (violating VUID-StandaloneSpirv-OpTypeImage-04656). Returns true and writes patched words

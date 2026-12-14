@@ -22,6 +22,7 @@
 #include <vk/ffx_api_vk.h>
 
 #include "FfxApiLoader.h"
+#include "FfxSpirvLegalize.h"
 #include "RenderResolutionHelper.h"
 #include "QrException.h"
 
@@ -247,11 +248,6 @@ struct qray::FidelityFX::FSR::FfxState
 
 namespace
 {
-    const qray::FidelityFX::FfxApiFunctions *Ffx()
-    {
-        return qray::FidelityFX::FfxApiLoader::Instance().Get();
-    }
-
     void LogFfxSearchOnce(qray::UserPrint *pUserPrint)
     {
         static bool logged = false;
@@ -281,6 +277,7 @@ qray::FidelityFX::FSR::FSR(VkDevice _device, VkPhysicalDevice _physDevice, UserP
     , m_physDevice(_physDevice)
     , m_pUserPrint(pUserPrint)
     , m_context(nullptr)
+    , m_activeFfx(nullptr)
     , m_requestedTechnique(QR_RENDER_UPSCALE_TECHNIQUE_LINEAR)
     , m_renderWidth(0)
     , m_renderHeight(0)
@@ -295,7 +292,7 @@ qray::FidelityFX::FSR::FSR(VkDevice _device, VkPhysicalDevice _physDevice, UserP
 {
     m_ffx->deviceContext.vkDevice = m_device;
     m_ffx->deviceContext.vkPhysicalDevice = m_physDevice;
-    m_ffx->deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+    m_ffx->deviceContext.vkDeviceProcAddr = SelectFfxDeviceProcAddr(m_physDevice);
     LogFfxSearchOnce(m_pUserPrint);
 }
 
@@ -348,58 +345,35 @@ void qray::FidelityFX::FSR::OnFramebuffersSizeChange(const ResolutionState& reso
 
 std::vector<qray::FidelityFX::FfxProviderVersion> qray::FidelityFX::FSR::QueryVersions() const
 {
-    // The provider set of a process does not change at run time (the library is loaded once), so
-    // the query result is cached: availability checks may run every frame.
+    // The provider set of a process does not change at run time (the libraries are loaded once),
+    // so the query result is cached: availability checks may run every frame.
     if (m_versionsQueried)
     {
         return m_versionCache;
     }
 
-    std::vector<FfxProviderVersion> result;
-    const FfxApiFunctions *ffx = Ffx();
-    if (ffx == nullptr)
+    const std::vector<FfxLoadedLibrary> &libraries = FfxApiLoader::Instance().GetLibraries();
+    if (libraries.empty())
     {
         m_versionsQueried = true;
-        return result;
+        return {};
     }
 
     // The device context lets the AMD loader (and driver-side providers) filter the providers by
     // what this GPU supports: an ML provider is only listed where it can run.
     VkDeviceContext deviceContext = m_ffx->deviceContext;
+    std::vector<FfxProviderVersion> result = FfxApiLoader::QueryProviderVersions(
+        libraries, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, &deviceContext);
 
-    ffxQueryDescGetVersions q = {};
-    q.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    q.device         = &deviceContext;
-    uint64_t count   = 0;
-    q.outputCount    = &count;
-
-    if (ffx->query(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0)
+    if (!result.empty())
     {
-        return result;
+        std::string list = "FSR: upscale providers:";
+        for (const FfxProviderVersion &v : result)
+        {
+            list += " \"" + v.name + "\"";
+        }
+        Log(list.c_str());
     }
-
-    std::vector<uint64_t> ids(count);
-    std::vector<const char*> names(count);
-    q.versionIds   = ids.data();
-    q.versionNames = names.data();
-
-    if (ffx->query(nullptr, &q.header) != FFX_API_RETURN_OK)
-    {
-        return result;
-    }
-
-    for (uint64_t i = 0; i < count; i++)
-    {
-        result.push_back({ ids[i], names[i] != nullptr ? names[i] : "" });
-    }
-
-    std::string list = "FSR: upscale providers:";
-    for (const FfxProviderVersion &v : result)
-    {
-        list += " \"" + v.name + "\"";
-    }
-    Log(list.c_str());
 
     m_versionCache = result;
     m_versionsQueried = true;
@@ -414,11 +388,7 @@ int qray::FidelityFX::FSR::SelectVersionIndex(const std::vector<FfxProviderVersi
     }
     if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
     {
-#ifdef _WIN32
         return SelectFfxMlProviderOnly(versions);
-#else
-        return -1;
-#endif
     }
     return SelectFfxProvider(versions, false);
 }
@@ -431,18 +401,14 @@ bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique t
     }
     if (technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
     {
-#ifdef _WIN32
         return SelectFfxMlProviderOnly(QueryVersions()) >= 0;
-#else
-        return false;
-#endif
     }
     return SelectFfxProvider(QueryVersions(), false) >= 0;
 }
 
 void qray::FidelityFX::FSR::EnsureContext()
 {
-    if (!IsFsrTechnique(m_requestedTechnique) || !m_hasSize || Ffx() == nullptr)
+    if (!IsFsrTechnique(m_requestedTechnique) || !m_hasSize || FfxApiLoader::Instance().Get() == nullptr)
     {
         if (m_context)
         {
@@ -453,7 +419,7 @@ void qray::FidelityFX::FSR::EnsureContext()
 
     const std::vector<FfxProviderVersion> versions = QueryVersions();
     const int index = SelectVersionIndex(versions);
-    if (index < 0)
+    if (index < 0 || versions[index].api == nullptr)
     {
         if (m_context)
         {
@@ -469,6 +435,7 @@ void qray::FidelityFX::FSR::EnsureContext()
     }
 
     FsrContextKey key;
+    key.api           = versions[index].api;
     key.versionId     = versions[index].id;
     key.renderWidth   = m_renderWidth;
     key.renderHeight  = m_renderHeight;
@@ -486,10 +453,10 @@ void qray::FidelityFX::FSR::EnsureContext()
         return;
     }
 
-    RecreateContext(key, versions);
+    RecreateContext(key, versions[index]);
 }
 
-void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std::vector<FfxProviderVersion> &versions)
+void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const FfxProviderVersion &selected)
 {
     const std::string previousProvider = m_activeProviderName;
 
@@ -498,7 +465,7 @@ void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std:
     // and harmless otherwise because recreation only happens on configuration changes.
     DestroyContext(true);
 
-    const bool created = TryCreateContext(key.versionId);
+    const bool created = TryCreateContext(key.api, key.versionId);
     const FsrContextKey createdKey = key;
 
     if (!created)
@@ -514,16 +481,18 @@ void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std:
     }
 
     m_activeKey = createdKey;
+    m_activeFfx = key.api;
     m_failedKey = {};
     m_historyResetPending = true;
     m_loggedFirstDispatch = false;
     m_contextGeneration++;
     s_contextForJitter = m_context;
+    s_ffxForJitter = m_activeFfx;
 
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    Ffx()->query(&m_context, &pv.header);
-    m_activeProviderName = pv.versionName ? pv.versionName : "";
+    m_activeFfx->query(&m_context, &pv.header);
+    m_activeProviderName = (pv.versionName != nullptr && pv.versionName[0] != '\0') ? pv.versionName : selected.name;
 
     char buf[256];
     snprintf(buf, sizeof(buf), "FSR: %s context created, provider \"%s\" (id=0x%llx) %ux%u -> %ux%u%s%s%s",
@@ -536,9 +505,8 @@ void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std:
     Log(buf);
 }
 
-bool qray::FidelityFX::FSR::TryCreateContext(uint64_t versionId)
+bool qray::FidelityFX::FSR::TryCreateContext(const FfxApiFunctions *ffx, uint64_t versionId)
 {
-    const FfxApiFunctions *ffx = Ffx();
     if (ffx == nullptr)
     {
         return false;
@@ -571,7 +539,7 @@ bool qray::FidelityFX::FSR::TryCreateContext(uint64_t versionId)
     s.overrideDesc.header.pNext = &s.backendDesc.header;
     s.backendDesc.header.pNext  = nullptr;
 
-    ffxReturnCode_t r = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
+    const ffxReturnCode_t r = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
     if (r == FFX_API_RETURN_OK && m_context != nullptr)
     {
         return true;
@@ -588,16 +556,16 @@ bool qray::FidelityFX::FSR::TryCreateContext(uint64_t versionId)
     s.legacyBackendDesc.vkDeviceProcAddr = s.deviceContext.vkDeviceProcAddr;
     s.overrideDesc.header.pNext = &s.legacyBackendDesc.header;
 
-    r = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
-    if (r == FFX_API_RETURN_OK && m_context != nullptr)
+    const ffxReturnCode_t rLegacy = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
+    if (rLegacy == FFX_API_RETURN_OK && m_context != nullptr)
     {
         return true;
     }
 
     m_context = nullptr;
-    char buf[160];
-    snprintf(buf, sizeof(buf), "Warning: FSR: ffxCreateContext failed for provider id=0x%llx (r=%u)",
-             (unsigned long long)versionId, (unsigned)r);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "Warning: FSR: ffxCreateContext failed for provider id=0x%llx (r=%u, legacy=%u)",
+             (unsigned long long)versionId, (unsigned)r, (unsigned)rLegacy);
     Log(buf);
     return false;
 }
@@ -610,21 +578,26 @@ void qray::FidelityFX::FSR::DestroyContext(bool waitIdle)
         {
             vkDeviceWaitIdle(m_device);
         }
-        if (const FfxApiFunctions *ffx = Ffx())
+        if (s_contextForJitter == m_context)
         {
-            ffx->destroyContext(&m_context, nullptr);
+            s_contextForJitter = nullptr;
+            s_ffxForJitter = nullptr;
+        }
+        if (m_activeFfx != nullptr)
+        {
+            m_activeFfx->destroyContext(&m_context, nullptr);
         }
         m_context = nullptr;
     }
 
+    m_activeFfx = nullptr;
     m_activeKey = {};
     m_activeProviderName.clear();
-    s_contextForJitter = nullptr;
 }
 
 qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(const FsrApplyParams& params)
 {
-    if (!m_context)
+    if (!m_context || m_activeFfx == nullptr)
     {
         static bool logged = false;
         if (!logged)
@@ -681,7 +654,7 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(const FsrApplyParams& p
     info.viewSpaceToMetersFactor = 1.0f;
     info.flags             = 0;
 
-    ffxReturnCode_t r = Ffx()->dispatch(&m_context, &info.header);
+    ffxReturnCode_t r = m_activeFfx->dispatch(&m_context, &info.header);
     if (r != FFX_API_RETURN_OK)
     {
         char buf[128];
@@ -725,7 +698,7 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
 
 QrFloat2D qray::FidelityFX::FSR::GetJitter(const ResolutionState& resolutionState, uint32_t frameId)
 {
-    const FfxApiFunctions *ffx = Ffx();
+    const FfxApiFunctions *ffx = s_ffxForJitter;
     if (!s_contextForJitter || ffx == nullptr)
     {
         static bool logged = false;

@@ -39,11 +39,11 @@ localized inspector field metadata (`EditorFieldCatalog`), 100-step Undo/Redo,
 hybrid local Vulkan + Cloud Gemini AI PBR texture generation with 3x3 seam grid,
 and `EditorSceneRuntime` shared with runtime hosts.
 
-## Features & Renderer Highlights (`0.86.0`)
+## Features & Renderer Highlights (`0.87.0`)
 
 - **id Tech 8-inspired Real-Time Lighting & GI (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, stabilized non-NEE emissive GI + moving-brush/dirty-light invalidation, hybrid Hi-Z SSR/RT specular, single-pass Wronski transparency froxels, multi-window Async Compute overlap, parallel secondary NVRHI command-list recording across independent RHI passes, and hardened multithreaded host geometry/light/material upload synchronization (per-thread upload pools, 64-slot deferred light queue, isolated maintenance submissions, and lock-safe destruction); legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
 - **Analytic 4K Procedural Sky, Volumetric Clouds, Light Shafts & Sky Occlusion**: cached 256 px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon with moon aura, starfield, tilted-ring planets, upgraded 3D cloud noise LUTs + high-altitude cirrus, cached cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies), isolated local volumetric light shafts (no level-wide haze unless explicit level fog is enabled), depth-bounds wall-clipped volumetric fog (`RG32F` min/max intervals, 4-tap bilateral XY accum lookup, hollow-BSP `WORLD_2` sky contract, temporal wall rejection, and near-field LightGrid soft-core clamp), depth-only sky occluder raster state, and automatic RT sky-occluder depth (`g_occluderDepth`) for particles, volumetric smoke, and screen-space distortions behind sky brushes.
-- **Modern Materials, Liquids, Stains & GPU VFX**: native HDR output with AgX wide-gamut tone mapping and brightness-scaled bloom, runtime-loaded AMD FidelityFX SDK 2.4 (`FSR 4.1.2` ML upscaling, `FSR 3.1.6` analytical upscaling, and `Frame Generation 4.0.2 / 3.1.6` with strict VSync pacing and optional signed Windows add-on DLLs packaged via `tools/package_fsr_addon.py`), Relief POM (adaptive near-field layers, binary search, cavity micro-AO, SSDO & contact shadows), real-time SSS, gloss-modulated metalness, host-independent GPU volumetric liquid waves, thin-sheet waterfalls & lock-free coplanar water normal smoothing, 3D froxel volumetric smoke, viewmodel-scale heat haze & weapon barrel heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, and dynamic-only / movable-brush projected decals.
+- **Modern Materials, Liquids, Stains & GPU VFX**: native HDR output with AgX wide-gamut tone mapping and brightness-scaled bloom, runtime-loaded AMD FidelityFX SDK 2.4 (`FSR 4.1.2` ML upscaling on Windows and compatible native Linux providers, `FSR 3.1.6 / 3.1.4` analytical upscaling, and `Frame Generation 4.0.2 / 3.1.6` with strict VSync pacing on Windows; signed Windows add-on DLLs packaged via `tools/package_fsr_addon.py` and native Linux ML upscaler `.so` coexistence with source-built `libamd_fidelityfx_vk.so` fallback; ML Frame Generation 4.x remains disabled on native Linux), Relief POM (adaptive near-field layers, binary search, cavity micro-AO, SSDO & contact shadows), real-time SSS, gloss-modulated metalness, host-independent GPU volumetric liquid waves, thin-sheet waterfalls & lock-free coplanar water normal smoothing, 3D froxel volumetric smoke, viewmodel-scale heat haze & weapon barrel heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, and dynamic-only / movable-brush projected decals.
 - **Engine-Agnostic Level Effects & Sprite Effects (`level_effects.h` / `sprite_effects.h`)**: shared `qray.lights.yaml` effect authoring, multi-layer GPU emitters, Glow Orb, core whiteness, source sync, nozzle tracking, smoke simulation, and BSP group tags (see [docs/sprite-effects.md](docs/sprite-effects.md)).
 - **Host-Independent Audio, Rigging, Dismemberment & Jolt Physics**:
   - `qray::audio` — OpenAL Soft HRTF (bundled `Assets/audio/quakeray-neutral.mhr`), EFX reverb, and ray-traced acoustics (`Include/qray/audio_*.h`).
@@ -54,7 +54,7 @@ and `EditorSceneRuntime` shared with runtime hosts.
 
 ## Package contents
 
-- Package version `0.86.0`; the independently versioned C ABI is
+- Package version `0.87.0`; the independently versioned C ABI is
   `QR_API_VERSION 1.11.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.11.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar
@@ -110,8 +110,12 @@ and `EditorSceneRuntime` shared with runtime hosts.
   `Source/FidelityFX_SDK_1.1.4/windows/build_provider.ps1` on Windows or
   `Source/FidelityFX_SDK_1.1.4/linux/build_provider.sh` on Linux and discovered
   at runtime alongside optional signed Windows AMD FSR 4.1.2 / Frame Generation
-  4.0.2 DLLs (`FfxApiLoader`, packaged via `tools/package_fsr_addon.py`); no
-  FidelityFX binary is linked at build time.
+  4.0.2 DLLs (`FfxApiLoader`, packaged via `tools/package_fsr_addon.py`) or
+  optional native Linux FSR 4.1.2 upscaler `.so` providers (`libamd_fidelityfx_loader_vk.so`,
+  `libamd_fidelityfx_upscaler_vk.so`, or `amd_fidelityfx_upscaler_vk.so`)
+  coexisting with the baseline FSR 3.1 fallback (`libamd_fidelityfx_vk.so`);
+  native Linux ML Frame Generation 4.x remains disabled and no FidelityFX binary
+  is linked at build time.
 
 ## Standalone build
 
@@ -148,6 +152,46 @@ cmake --build build/linux-debug --parallel
 The host repository's `build_linux.sh` performs both steps. The provider is
 loaded through the executable's `RUNPATH`; the `.so` carries the
 `libamd_fidelityfx_vk.so` SONAME.
+
+### Optional native Linux FSR 4 (ML Upscaling)
+
+- **Zero bundled binaries & clean fallback**: `QuakeRaySDK` ships no third-party
+  FSR 4 binaries and links no FidelityFX library at build time. When only the
+  open-source `libamd_fidelityfx_vk.so` is present, Linux runs FSR 3.1
+  normally and dynamically reports FSR 4 upscaling as unavailable. Native Linux
+  ML Frame Generation 4.x remains disabled (unsupported on native Linux).
+- **Runtime discovery & dual-provider coexistence**: On Linux, `FfxApiLoader`
+  scans `$QRAY_FFX_DIR`, `<exe>/` and `<exe>/ffx/`, the renderer module
+  directory (and its `ffx/` subdirectory), and system library paths. It can
+  keep up to two providers loaded simultaneously: a preferred ML provider
+  (`libamd_fidelityfx_loader_vk.so`, `libamd_fidelityfx_upscaler_vk.so`, or
+  `amd_fidelityfx_upscaler_vk.so`) alongside the monolithic open-source
+  `libamd_fidelityfx_vk.so` fallback, routing each context directly to its
+  owning provider function table so FSR 4 and FSR 3.1 can both be selected and
+  switched cleanly.
+- **How native Linux FSR 4 `.so` providers work (transparency & security)**:
+  AMD currently publishes official precompiled FSR 4.1.2 Vulkan shaders and
+  neural network weights only inside its Windows signed DLL
+  (`amd_fidelityfx_upscaler_vk.dll` from `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`
+  `v2.4.0`). Open-source native Linux provider builds such as
+  [fsr4up-vk](https://github.com/auz466/fsr4up-vk) **do not use Wine or
+  Proton and never execute any Windows DLL code at runtime**:
+  1. **Once at build time**: the extractor script reads AMD's official Windows
+     DLL purely as a data container (verifying integrity against AMD `v2.4.0`
+     SHA-256 `4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7`)
+     to unpack AMD's platform-independent Vulkan SPIR-V compute shaders and
+     FP8/INT8 weight initializers, then embeds them with a small auditable C++
+     Vulkan API dispatcher into a standard 64-bit Linux ELF shared library
+     (`amd_fidelityfx_upscaler_vk.so`).
+  2. **At runtime**: no Windows `.dll` is needed or opened; the `.so` dispatches
+     AMD's Vulkan SPIR-V pipelines natively on Mesa RADV / `libvulkan.so.1`
+     (with `SelectFfxDeviceProcAddr` / `FfxSpirvLegalize` legalizing RADV
+     image declarations when required).
+- **Security practice**: never download prebuilt `.so` binaries from unverified
+  sources — inspect the open-source dispatcher and build `amd_fidelityfx_upscaler_vk.so`
+  locally against your own official copy of `amd_fidelityfx_upscaler_vk.dll` from
+  AMD's `FidelityFX-SDK` `v2.4.0` release, then place it into `ffx/` beside the
+  executable (or point `QRAY_FFX_DIR` to its directory).
 
 ## Optional editor build
 

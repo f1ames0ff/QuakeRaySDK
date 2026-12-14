@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -928,6 +929,65 @@ bool LegalizeFfxSpirvForRadv(const uint32_t *words,
         return true;
     }
     return false;
+}
+
+namespace
+{
+
+VKAPI_ATTR VkResult VKAPI_CALL FfxRadvCreateShaderModule(VkDevice device,
+                                                         const VkShaderModuleCreateInfo *pCreateInfo,
+                                                         const VkAllocationCallbacks *pAllocator,
+                                                         VkShaderModule *pShaderModule)
+{
+    std::vector<uint32_t> patched;
+    if (pCreateInfo != nullptr && pCreateInfo->pCode != nullptr &&
+        (pCreateInfo->codeSize % sizeof(uint32_t)) == 0 &&
+        LegalizeFfxSpirvForRadv(pCreateInfo->pCode, pCreateInfo->codeSize / sizeof(uint32_t), patched))
+    {
+        VkShaderModuleCreateInfo patchedInfo = *pCreateInfo;
+        patchedInfo.codeSize = patched.size() * sizeof(uint32_t);
+        patchedInfo.pCode = patched.data();
+        return vkCreateShaderModule(device, &patchedInfo, pAllocator, pShaderModule);
+    }
+    return vkCreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxRadvDeviceProcAddr(VkDevice device, const char *pName)
+{
+    if (pName != nullptr && std::strcmp(pName, "vkCreateShaderModule") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(&FfxRadvCreateShaderModule);
+    }
+    return vkGetDeviceProcAddr(device, pName);
+}
+
+} // namespace
+
+bool QueryIsMesaRadv(VkPhysicalDevice physDevice)
+{
+    if (physDevice == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceProperties2 props2 = {};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    vkGetPhysicalDeviceProperties2(physDevice, &props2);
+    if (props2.properties.apiVersion < VK_API_VERSION_1_2)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceDriverProperties driverProps = {};
+    driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    props2.pNext = &driverProps;
+    vkGetPhysicalDeviceProperties2(physDevice, &props2);
+    return driverProps.driverID == VK_DRIVER_ID_MESA_RADV;
+}
+
+PFN_vkGetDeviceProcAddr SelectFfxDeviceProcAddr(VkPhysicalDevice physDevice)
+{
+    return QueryIsMesaRadv(physDevice) ? &FfxRadvDeviceProcAddr : &vkGetDeviceProcAddr;
 }
 
 }

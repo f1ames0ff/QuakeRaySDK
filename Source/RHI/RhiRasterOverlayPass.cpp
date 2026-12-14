@@ -2548,6 +2548,11 @@ void RhiRasterOverlayPass::RecordParticlePointDraws(nvrhi::ICommandList *pComman
 
 void RhiRasterOverlayPass::ReleaseTargets()
 {
+    for (nvrhi::ITexture *&texture : occluderDepthTextures)
+    {
+        texture = nullptr;
+    }
+
     for (Target &target : targets)
     {
         ReleaseTarget(target);

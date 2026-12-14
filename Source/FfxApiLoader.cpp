@@ -148,6 +148,64 @@ bool ResolveFunctions(void *library, FfxApiFunctions &out)
     return out.IsComplete();
 }
 
+bool DefaultFileExists(const std::string &path, void * /*user*/)
+{
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec);
+}
+
+void *DefaultOpenLibrary(const std::string &path, std::string &error, void * /*user*/)
+{
+    return OpenLibrary(path, error);
+}
+
+bool DefaultResolveFunctions(void *library, FfxApiFunctions &out, void * /*user*/)
+{
+    return ResolveFunctions(library, out);
+}
+
+void DefaultCloseLibrary(void *library, void * /*user*/)
+{
+    CloseLibrary(library);
+}
+
+FfxLibraryOpenCallbacks DefaultLibraryCallbacks()
+{
+    FfxLibraryOpenCallbacks cb;
+    cb.fileExists = &DefaultFileExists;
+    cb.openLibrary = &DefaultOpenLibrary;
+    cb.resolveFunctions = &DefaultResolveFunctions;
+    cb.closeLibrary = &DefaultCloseLibrary;
+    return cb;
+}
+
+FfxLibraryOpenCallbacks ResolveCallbacks(const FfxLibraryOpenCallbacks *pCallbacks)
+{
+    FfxLibraryOpenCallbacks cb = DefaultLibraryCallbacks();
+    if (pCallbacks == nullptr)
+    {
+        return cb;
+    }
+    if (pCallbacks->fileExists != nullptr)
+    {
+        cb.fileExists = pCallbacks->fileExists;
+    }
+    if (pCallbacks->openLibrary != nullptr)
+    {
+        cb.openLibrary = pCallbacks->openLibrary;
+    }
+    if (pCallbacks->resolveFunctions != nullptr)
+    {
+        cb.resolveFunctions = pCallbacks->resolveFunctions;
+    }
+    if (pCallbacks->closeLibrary != nullptr)
+    {
+        cb.closeLibrary = pCallbacks->closeLibrary;
+    }
+    cb.user = pCallbacks->user;
+    return cb;
+}
+
 void AppendDirectoryCandidates(std::vector<FfxLibraryCandidate> &out, const std::string &directory,
                                FfxLibraryOrigin origin, bool windows)
 {
@@ -157,10 +215,16 @@ void AppendDirectoryCandidates(std::vector<FfxLibraryCandidate> &out, const std:
     }
 
     // The signed AMD loader comes first: when the FSR 4 / FG 4 add-on pack is installed it routes
-    // to the newest providers (and to driver-delivered updates). The monolithic open-source
-    // provider (FSR 3.1 / FG 3.1 built from the MIT sources) is the fallback.
-    out.push_back({ JoinPath(directory, FfxApiLoader::GetSignedLoaderFileName(windows)), origin, true });
-    out.push_back({ JoinPath(directory, FfxApiLoader::GetMonolithicFileName(windows)), origin, false });
+    // to the newest providers (and to driver-delivered updates). Standalone Linux ML upscalers
+    // follow before the source-built monolithic open-source provider (FSR 3.1 / FG 3.1).
+    out.push_back({ JoinPath(directory, FfxApiLoader::GetSignedLoaderFileName(windows)),
+                    origin, true, FfxLibraryKind::SignedLoader });
+    for (const char *upscalerName : FfxApiLoader::GetUpscalerProviderFileNames(windows))
+    {
+        out.push_back({ JoinPath(directory, upscalerName), origin, false, FfxLibraryKind::UpscalerProvider });
+    }
+    out.push_back({ JoinPath(directory, FfxApiLoader::GetMonolithicFileName(windows)),
+                    origin, false, FfxLibraryKind::MonolithicProvider });
 }
 
 void AppendDirectoryWithFfxSubdir(std::vector<FfxLibraryCandidate> &out, const std::string &directory,
@@ -174,14 +238,194 @@ void AppendDirectoryWithFfxSubdir(std::vector<FfxLibraryCandidate> &out, const s
     const std::string ffxSubdir = JoinPath(directory, "ffx");
     const char *signedName = FfxApiLoader::GetSignedLoaderFileName(windows);
     const char *monolithicName = FfxApiLoader::GetMonolithicFileName(windows);
+    const std::vector<const char *> upscalerNames = FfxApiLoader::GetUpscalerProviderFileNames(windows);
 
-    // Check the signed AMD loader in both the base directory and `ffx/` before any bundled
-    // monolithic open-source provider, so dropping the FSR 4 / FG 4 add-on into `ffx/`
-    // overrides a bundled `amd_fidelityfx_vk.dll` placed next to the executable.
-    out.push_back({ JoinPath(directory, signedName), origin, true });
-    out.push_back({ JoinPath(ffxSubdir, signedName), origin, true });
-    out.push_back({ JoinPath(directory, monolithicName), origin, false });
-    out.push_back({ JoinPath(ffxSubdir, monolithicName), origin, false });
+    // Check the signed AMD loader and Linux standalone ML upscaler in both the base directory and
+    // `ffx/` before any bundled monolithic open-source provider, so dropping an FSR 4 provider into
+    // `ffx/` takes priority over a bundled FSR 3.1 provider placed next to the executable.
+    out.push_back({ JoinPath(directory, signedName), origin, true, FfxLibraryKind::SignedLoader });
+    out.push_back({ JoinPath(ffxSubdir, signedName), origin, true, FfxLibraryKind::SignedLoader });
+    for (const char *upscalerName : upscalerNames)
+    {
+        out.push_back({ JoinPath(directory, upscalerName), origin, false, FfxLibraryKind::UpscalerProvider });
+    }
+    for (const char *upscalerName : upscalerNames)
+    {
+        out.push_back({ JoinPath(ffxSubdir, upscalerName), origin, false, FfxLibraryKind::UpscalerProvider });
+    }
+    out.push_back({ JoinPath(directory, monolithicName), origin, false, FfxLibraryKind::MonolithicProvider });
+    out.push_back({ JoinPath(ffxSubdir, monolithicName), origin, false, FfxLibraryKind::MonolithicProvider });
+}
+
+bool TryLoadCandidate(const FfxLibraryCandidate &candidate,
+                      const FfxLibraryOpenCallbacks &callbacks,
+                      void *existingHandle,
+                      std::vector<std::string> &searchLog,
+                      FfxLoadedLibrary &out)
+{
+    const bool isBareName = (candidate.origin == FfxLibraryOrigin::SystemSearch);
+    if (!isBareName && !callbacks.fileExists(candidate.path, callbacks.user))
+    {
+        return false;
+    }
+
+    std::string error;
+    void *library = callbacks.openLibrary(candidate.path, error, callbacks.user);
+    if (library == nullptr)
+    {
+        if (!isBareName)
+        {
+            searchLog.push_back("FFX: failed to load " + candidate.path + ": " + error);
+        }
+        return false;
+    }
+
+    if (existingHandle != nullptr && library == existingHandle)
+    {
+        callbacks.closeLibrary(library, callbacks.user);
+        return false;
+    }
+
+    FfxApiFunctions resolved;
+    if (!callbacks.resolveFunctions(library, resolved, callbacks.user))
+    {
+        searchLog.push_back("FFX: " + candidate.path + " does not export the FFX API, skipped");
+        callbacks.closeLibrary(library, callbacks.user);
+        return false;
+    }
+
+    out.functions = resolved;
+    out.path = candidate.path;
+    out.isSignedLoader = candidate.isSignedLoader;
+    out.kind = candidate.kind;
+    out.handle = library;
+    return true;
+}
+
+const char *DescribeLibraryRole(FfxLibraryKind kind, bool isSecondary)
+{
+    if (isSecondary)
+    {
+        return "fallback provider ";
+    }
+    switch (kind)
+    {
+        case FfxLibraryKind::SignedLoader:
+            return "AMD signed loader ";
+        case FfxLibraryKind::UpscalerProvider:
+            return "upscaler provider ";
+        case FfxLibraryKind::MonolithicProvider:
+        default:
+            return "provider ";
+    }
+}
+
+void LogLoadedLibraries(const std::vector<FfxLoadedLibrary> &libraries, std::vector<std::string> &searchLog)
+{
+    if (libraries.empty())
+    {
+        searchLog.push_back("FFX: no AMD FidelityFX library found next to the executable or the renderer; "
+                            "FSR upscaling and frame generation are unavailable");
+        return;
+    }
+
+    for (size_t i = 0; i < libraries.size(); ++i)
+    {
+        const char *role = DescribeLibraryRole(libraries[i].kind, i > 0);
+        searchLog.push_back(std::string("FFX: using ") + role + libraries[i].path);
+    }
+}
+
+struct LoadedSlots
+{
+    FfxLoadedLibrary preferred;
+    FfxLoadedLibrary monolithic;
+    bool             hasPreferred = false;
+    bool             hasMonolithic = false;
+
+    void *ExistingHandle() const
+    {
+        if (hasPreferred)
+        {
+            return preferred.handle;
+        }
+        if (hasMonolithic)
+        {
+            return monolithic.handle;
+        }
+        return nullptr;
+    }
+
+    bool IsSlotFilled(FfxLibraryKind kind) const
+    {
+        return kind == FfxLibraryKind::MonolithicProvider ? hasMonolithic : hasPreferred;
+    }
+
+    void Store(FfxLoadedLibrary &&loaded)
+    {
+        if (loaded.kind == FfxLibraryKind::MonolithicProvider)
+        {
+            monolithic = std::move(loaded);
+            hasMonolithic = true;
+            return;
+        }
+        preferred = std::move(loaded);
+        hasPreferred = true;
+    }
+
+    bool IsDone(bool allowSecondaryMonolithic) const
+    {
+        if (!allowSecondaryMonolithic)
+        {
+            return hasPreferred || hasMonolithic;
+        }
+        return hasPreferred && hasMonolithic;
+    }
+
+    void FlushTo(std::vector<FfxLoadedLibrary> &out)
+    {
+        if (hasPreferred)
+        {
+            out.push_back(std::move(preferred));
+        }
+        if (hasMonolithic)
+        {
+            out.push_back(std::move(monolithic));
+        }
+    }
+};
+
+void AppendLibraryVersions(const FfxApiFunctions &ffx,
+                           uint64_t createDescType,
+                           void *device,
+                           std::vector<FfxProviderVersion> &out)
+{
+    ffxQueryDescGetVersions q = {};
+    q.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = createDescType;
+    q.device         = device;
+    uint64_t count   = 0;
+    q.outputCount    = &count;
+
+    if (ffx.query(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0)
+    {
+        return;
+    }
+
+    std::vector<uint64_t> ids(count);
+    std::vector<const char *> names(count);
+    q.versionIds   = ids.data();
+    q.versionNames = names.data();
+
+    if (ffx.query(nullptr, &q.header) != FFX_API_RETURN_OK)
+    {
+        return;
+    }
+
+    for (uint64_t i = 0; i < count; ++i)
+    {
+        out.push_back({ ids[i], names[i] != nullptr ? names[i] : "", &ffx });
+    }
 }
 
 }
@@ -194,6 +438,15 @@ const char *FfxApiLoader::GetSignedLoaderFileName(bool windows)
 const char *FfxApiLoader::GetMonolithicFileName(bool windows)
 {
     return windows ? "amd_fidelityfx_vk.dll" : "libamd_fidelityfx_vk.so";
+}
+
+std::vector<const char *> FfxApiLoader::GetUpscalerProviderFileNames(bool windows)
+{
+    if (windows)
+    {
+        return {};
+    }
+    return { "libamd_fidelityfx_upscaler_vk.so", "amd_fidelityfx_upscaler_vk.so" };
 }
 
 std::vector<FfxLibraryCandidate> FfxApiLoader::BuildCandidates(const FfxLibrarySearchInputs &inputs)
@@ -212,8 +465,15 @@ std::vector<FfxLibraryCandidate> FfxApiLoader::BuildCandidates(const FfxLibraryS
                                      inputs.windows);
     }
 
-    candidates.push_back({ GetSignedLoaderFileName(inputs.windows), FfxLibraryOrigin::SystemSearch, true });
-    candidates.push_back({ GetMonolithicFileName(inputs.windows), FfxLibraryOrigin::SystemSearch, false });
+    candidates.push_back({ GetSignedLoaderFileName(inputs.windows),
+                           FfxLibraryOrigin::SystemSearch, true, FfxLibraryKind::SignedLoader });
+    for (const char *upscalerName : GetUpscalerProviderFileNames(inputs.windows))
+    {
+        candidates.push_back({ upscalerName, FfxLibraryOrigin::SystemSearch, false,
+                               FfxLibraryKind::UpscalerProvider });
+    }
+    candidates.push_back({ GetMonolithicFileName(inputs.windows),
+                           FfxLibraryOrigin::SystemSearch, false, FfxLibraryKind::MonolithicProvider });
 
     // Drop exact duplicates (e.g. QRAY_FFX_DIR pointing at the executable directory).
     std::vector<FfxLibraryCandidate> unique;
@@ -232,6 +492,63 @@ std::vector<FfxLibraryCandidate> FfxApiLoader::BuildCandidates(const FfxLibraryS
     return unique;
 }
 
+void FfxApiLoader::LoadCandidates(const std::vector<FfxLibraryCandidate> &candidates,
+                                  bool allowSecondaryMonolithic,
+                                  const FfxLibraryOpenCallbacks &callbacks)
+{
+    LoadedSlots slots;
+    for (const FfxLibraryCandidate &candidate : candidates)
+    {
+        if (slots.IsSlotFilled(candidate.kind))
+        {
+            continue;
+        }
+        FfxLoadedLibrary loaded;
+        if (!TryLoadCandidate(candidate, callbacks, slots.ExistingHandle(), searchLog, loaded))
+        {
+            continue;
+        }
+        slots.Store(std::move(loaded));
+        if (slots.IsDone(allowSecondaryMonolithic))
+        {
+            break;
+        }
+    }
+
+    slots.FlushTo(libraries);
+    if (!libraries.empty())
+    {
+        libraryPath = libraries[0].path;
+        isSignedLoader = libraries[0].isSignedLoader;
+    }
+    LogLoadedLibraries(libraries, searchLog);
+}
+
+FfxApiLoader FfxApiLoader::LoadFromCandidatesForTest(const std::vector<FfxLibraryCandidate> &candidates,
+                                                     bool allowSecondaryMonolithic,
+                                                     const FfxLibraryOpenCallbacks *pCallbacks)
+{
+    FfxApiLoader loader(EmptyTag{});
+    loader.LoadCandidates(candidates, allowSecondaryMonolithic, ResolveCallbacks(pCallbacks));
+    return loader;
+}
+
+std::vector<FfxProviderVersion> FfxApiLoader::QueryProviderVersions(const std::vector<FfxLoadedLibrary> &libraries,
+                                                                    uint64_t createDescType,
+                                                                    void *device)
+{
+    std::vector<FfxProviderVersion> result;
+    for (const FfxLoadedLibrary &lib : libraries)
+    {
+        if (!lib.functions.IsComplete())
+        {
+            continue;
+        }
+        AppendLibraryVersions(lib.functions, createDescType, device, result);
+    }
+    return result;
+}
+
 FfxApiLoader::FfxApiLoader()
 {
     FfxLibrarySearchInputs inputs;
@@ -245,48 +562,7 @@ FfxApiLoader::FfxApiLoader()
     inputs.executableDirectory = ExecutableDirectory();
     inputs.moduleDirectory = ModuleDirectory();
 
-    for (const FfxLibraryCandidate &candidate : BuildCandidates(inputs))
-    {
-        const bool isBareName = candidate.origin == FfxLibraryOrigin::SystemSearch;
-        if (!isBareName)
-        {
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(candidate.path, ec))
-            {
-                continue;
-            }
-        }
-
-        std::string error;
-        void *library = OpenLibrary(candidate.path, error);
-        if (library == nullptr)
-        {
-            if (!isBareName)
-            {
-                searchLog.push_back("FFX: failed to load " + candidate.path + ": " + error);
-            }
-            continue;
-        }
-
-        FfxApiFunctions resolved;
-        if (!ResolveFunctions(library, resolved))
-        {
-            searchLog.push_back("FFX: " + candidate.path + " does not export the FFX API, skipped");
-            CloseLibrary(library);
-            continue;
-        }
-
-        functions = resolved;
-        libraryHandle = library;
-        libraryPath = candidate.path;
-        isSignedLoader = candidate.isSignedLoader;
-        searchLog.push_back(std::string("FFX: using ") + (isSignedLoader ? "AMD signed loader " : "provider ") +
-                            candidate.path);
-        return;
-    }
-
-    searchLog.push_back("FFX: no AMD FidelityFX library found next to the executable or the renderer; "
-                        "FSR upscaling and frame generation are unavailable");
+    LoadCandidates(BuildCandidates(inputs), !inputs.windows, DefaultLibraryCallbacks());
 }
 
 const FfxApiLoader &FfxApiLoader::Instance()
