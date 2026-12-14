@@ -713,29 +713,32 @@ void AppendWaterOwnedValues(const EditorMaterialParams &params,
 void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
                                         std::vector<std::pair<const char *, std::string>> &values)
 {
-    if (params.lightMinArea > 0.0f)
-    {
-        values.emplace_back("light_min_area", FormatFloat(params.lightMinArea));
-    }
     if (params.disabledStagesMask != 0u)
     {
         values.emplace_back("disabled_stages", std::to_string(params.disabledStagesMask));
     }
-    if (params.lightShafts)
+    if (params.luma)
     {
-        values.emplace_back("light_shafts", "true");
-    }
-    if (params.lightShaftsPower != 1.0f)
-    {
-        values.emplace_back("light_shafts_power", FormatFloat(params.lightShaftsPower));
-    }
-    if (params.lightShaftsDistance > 0.0f)
-    {
-        values.emplace_back("light_shafts_distance", FormatFloat(params.lightShaftsDistance));
-    }
-    if (params.lightShaftsFalloff != 1.0f)
-    {
-        values.emplace_back("light_shafts_falloff", FormatFloat(params.lightShaftsFalloff));
+        if (params.lightMinArea > 0.0f)
+        {
+            values.emplace_back("light_min_area", FormatFloat(params.lightMinArea));
+        }
+        if (params.lightShafts)
+        {
+            values.emplace_back("light_shafts", "true");
+        }
+        if (params.lightShaftsPower != 1.0f)
+        {
+            values.emplace_back("light_shafts_power", FormatFloat(params.lightShaftsPower));
+        }
+        if (params.lightShaftsDistance > 0.0f)
+        {
+            values.emplace_back("light_shafts_distance", FormatFloat(params.lightShaftsDistance));
+        }
+        if (params.lightShaftsFalloff != 1.0f)
+        {
+            values.emplace_back("light_shafts_falloff", FormatFloat(params.lightShaftsFalloff));
+        }
     }
     AppendOwnedHeatHazeTailValues(params, values);
 }
@@ -854,6 +857,44 @@ void AppendOwnedTextureAndBumpValues(
     }
 }
 
+void AppendOwnedMaterialLightValues(const EditorMaterialParams &params,
+                                    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (!params.luma)
+    {
+        return;
+    }
+
+    auto append = [&values](const char *key, const std::string &value) {
+        values.emplace_back(key, value);
+    };
+
+    if (params.lightStyles)
+    {
+        append("light_styles", "true");
+    }
+    if (params.hasLightColor)
+    {
+        append("light_color", FormatColor(params.lightColor));
+    }
+    if (params.lightBrightness != 1.0f)
+    {
+        append("light_brightness", FormatFloat(params.lightBrightness));
+    }
+    if (params.lightFocus > 0.0f)
+    {
+        append("light_focus", FormatFloat(params.lightFocus));
+    }
+    if (params.lightFocusSoft >= 0.0f)
+    {
+        append("light_focus_soft", FormatFloat(params.lightFocusSoft));
+    }
+    if (params.lightProjector)
+    {
+        append("light_projector", "true");
+    }
+}
+
 // The owned keys of `params`, in canonical order, as `key`/`value` pairs. A key at its file
 // default is left out, which is what keeps a save from growing the file by eleven dead lines.
 std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMaterialParams &params)
@@ -958,35 +999,7 @@ std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMateri
     }
 
     // QRE_WriteMaterial writes the light group's own keys, in this order, after the blocks.
-    if (params.lightStyles)
-    {
-        append("light_styles", "true");
-    }
-
-    if (params.hasLightColor)
-    {
-        append("light_color", FormatColor(params.lightColor));
-    }
-
-    if (params.lightBrightness != 1.0f)
-    {
-        append("light_brightness", FormatFloat(params.lightBrightness));
-    }
-
-    if (params.lightFocus > 0.0f)
-    {
-        append("light_focus", FormatFloat(params.lightFocus));
-    }
-
-    if (params.lightFocusSoft >= 0.0f)
-    {
-        append("light_focus_soft", FormatFloat(params.lightFocusSoft));
-    }
-
-    if (params.lightProjector)
-    {
-        append("light_projector", "true");
-    }
+    AppendOwnedMaterialLightValues(params, values);
 
     AppendOwnedTailValues(params, values);
     return values;

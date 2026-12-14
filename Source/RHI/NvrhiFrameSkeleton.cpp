@@ -246,7 +246,7 @@ GodRaysFrameModes EvaluateGodRaysFrameModes(const NvrhiFrameSkeleton::SkyFrameIn
     }
 
     const bool volumetricMediumActive = (godRays.lightShaftCount > 0u) || godRays.levelFogActive;
-    const bool autoFroxelSun = volumetricMediumActive && !debugGodRays;
+    const bool autoFroxelSun = godRays.levelFogActive && !debugGodRays;
     modes.froxelSunActive = hasSunColor && (godRays.lightShaftSun || autoFroxelSun);
     modes.sunShadowMapNeeded = hasSunColor && (!modes.froxelSunActive || debugGodRays);
     modes.lightShaftsActive = volumetricMediumActive || modes.froxelSunActive;
@@ -418,14 +418,7 @@ void ConfigureLightShaftVolumeMedium(const NvrhiFrameSkeleton::SkyFrameInputs::G
     }
 
     volumeParams.lightShaftCount = godRays.lightShaftCount;
-    float resolvedSigma = godRays.lightShaftDensity;
-    if (godRays.levelFogActive)
-    {
-        resolvedSigma = (godRays.lightShaftCount > 0u)
-            ? std::max(godRays.lightShaftDensity, godRays.levelFogDensity)
-            : godRays.levelFogDensity;
-    }
-    volumeParams.mediumSigma = resolvedSigma;
+    volumeParams.mediumSigma = godRays.levelFogActive ? std::max(godRays.levelFogDensity, 0.0f) : 0.0f;
     volumeParams.mediumLocalScale = godRays.lightShaftLocalFogScale;
     const bool useFogDefaults = godRays.levelFogActive && godRays.lightShaftCount == 0u;
     volumeParams.lightShaftIntensity =
@@ -502,6 +495,7 @@ RhiLightShaftVolumePass::Params BuildLightShaftVolumeParams(
     memcpy(volumeParams.sunDirection, godRays.sunDirection, sizeof(volumeParams.sunDirection));
     ConfigureLightShaftVolumeSun(godRays, lightShaftsActive, froxelSunActive, volumeParams);
     CopyVec3ToVec4(volumeParams.mediumEmissive, godRays.lightShaftEmissive);
+    volumeParams.mediumEmissive[3] = lightShaftsActive ? std::max(godRays.lightShaftDensity, 0.0f) : 0.0f;
     memcpy(volumeParams.prevCameraPosition, prevCamera, sizeof(volumeParams.prevCameraPosition));
     CopySkyLightShafts(godRays, volumeParams.lightShafts);
     return volumeParams;
@@ -5789,7 +5783,8 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     {
         godRaysPass->SetLightShaftVolume(lightShaftVolumePass->GetTexture(frameIndex),
                                          lightShaftVolumePass->GetInjectionTexture(frameIndex),
-                                         lightShaftVolumePass->GetSampler());
+                                         lightShaftVolumePass->GetSampler(),
+                                         lightShaftVolumePass->GetDepthBoundsTexture(frameIndex));
         return true;
     }
 

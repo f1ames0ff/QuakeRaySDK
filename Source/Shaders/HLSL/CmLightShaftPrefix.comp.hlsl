@@ -26,7 +26,7 @@
 #include "Medium.hlsli"
 
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] ConstantBuffer<LightShaftVolumeParams_BT> params;
-[[vk::binding(6, DESC_SET_LIGHT_SHAFT_PARAMS)]] Texture2D<float> depthBounds;
+[[vk::binding(6, DESC_SET_LIGHT_SHAFT_PARAMS)]] Texture2D<float2> depthBounds;
 
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> lightShaftInjection;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_VOLUME), vk::image_format("rgba16f")]] RWTexture3D<float4> lightShaftVolume;

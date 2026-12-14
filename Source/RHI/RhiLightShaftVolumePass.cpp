@@ -366,7 +366,7 @@ bool RhiLightShaftVolumePass::AllocateTargetResources(uint32_t slotIndex, uint32
 
     nvrhi::TextureDesc depthBoundsDesc;
     depthBoundsDesc.dimension = nvrhi::TextureDimension::Texture2D;
-    depthBoundsDesc.format = nvrhi::Format::R32_FLOAT;
+    depthBoundsDesc.format = nvrhi::Format::RG32_FLOAT;
     depthBoundsDesc.width = volumeSizeX;
     depthBoundsDesc.height = volumeSizeY;
     depthBoundsDesc.mipLevels = 1;
@@ -656,7 +656,7 @@ bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, target.depthWorldTexture));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        1, target.depthBoundsTexture, nvrhi::Format::R32_FLOAT, nvrhi::TextureSubresourceSet(),
+        1, target.depthBoundsTexture, nvrhi::Format::RG32_FLOAT, nvrhi::TextureSubresourceSet(),
         nvrhi::TextureDimension::Texture2D));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, pEffectiveOccluder));
     target.depthBoundsSet = device->createBindingSet(setDesc, depthBoundsLayout);
@@ -907,7 +907,7 @@ void RhiLightShaftVolumePass::ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCom
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         pCommandList->clearTextureFloat(targets[i].depthBoundsTexture, nvrhi::AllSubresources,
-                                        nvrhi::Color(1e6f, 0.f, 0.f, 0.f));
+                                        nvrhi::Color(0.f, 1e6f, 0.f, 0.f));
         pCommandList->setTextureState(targets[i].depthBoundsTexture, nvrhi::AllSubresources,
                                       nvrhi::ResourceStates::NonPixelShaderResource);
     }
@@ -958,7 +958,7 @@ bool RhiLightShaftVolumePass::AllocateDryResources()
 
     nvrhi::TextureDesc dbDesc;
     dbDesc.dimension = nvrhi::TextureDimension::Texture2D;
-    dbDesc.format = nvrhi::Format::R32_FLOAT;
+    dbDesc.format = nvrhi::Format::RG32_FLOAT;
     dbDesc.width = 1;
     dbDesc.height = 1;
     dbDesc.mipLevels = 1;
@@ -1055,7 +1055,7 @@ void RhiLightShaftVolumePass::ClearDryResourcesOnce(nvrhi::ICommandList *pComman
 
     const uint32_t zeroWords[4] = {};
     const uint16_t zeroHalf[4] = {};
-    const float zeroFloat = 0.0f;
+    const float zeroFloat2[2] = { 0.0f, 0.0f };
     rhi::writeBuffer(pCommandList, dryResources.dummyLightListBuffer, zeroWords, sizeof(zeroWords));
     rhi::writeBuffer(pCommandList, dryResources.dummySunVisibilityBuffer, zeroWords, sizeof(zeroWords));
     rhi::writeBuffer(pCommandList, dryResources.dummySmokeListBuffer, zeroWords, sizeof(zeroWords));
@@ -1063,7 +1063,7 @@ void RhiLightShaftVolumePass::ClearDryResourcesOnce(nvrhi::ICommandList *pComman
     pCommandList->clearTextureFloat(dryResources.dummyVolumeTex3D, nvrhi::AllSubresources,
                                     nvrhi::Color(0.f, 0.f, 0.f, 0.f));
     pCommandList->writeTexture(dryResources.dummyHistoryTex3D, 0, 0, zeroHalf, sizeof(zeroHalf), sizeof(zeroHalf));
-    pCommandList->writeTexture(dryResources.dummyDepthBoundsTex2D, 0, 0, &zeroFloat, sizeof(zeroFloat), sizeof(zeroFloat));
+    pCommandList->writeTexture(dryResources.dummyDepthBoundsTex2D, 0, 0, zeroFloat2, sizeof(zeroFloat2), sizeof(zeroFloat2));
     dryResources.cleared = true;
 }
 
@@ -1276,6 +1276,16 @@ nvrhi::ITexture *RhiLightShaftVolumePass::GetInjectionTexture(uint32_t frameInde
     }
 
     return targets[frameIndex].texture;
+}
+
+nvrhi::ITexture *RhiLightShaftVolumePass::GetDepthBoundsTexture(uint32_t frameIndex) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+
+    return targets[frameIndex].depthBoundsTexture;
 }
 
 bool RhiLightShaftVolumePass::ConsumeHistoryReset()

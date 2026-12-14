@@ -312,7 +312,7 @@ bool q2SampleTransparencyFroxelSh(const float3 position,
         return false;
     }
 
-    const float invValidWeight = 1.0 / validWeight;
+    const float invValidWeight = 1.0 / max(validWeight, 0.35);
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
@@ -395,7 +395,7 @@ bool q2SampleTransparencyFroxelL0FromUvw(const float3 uvw,
         return false;
     }
 
-    outSh0 *= (1.0 / validWeight);
+    outSh0 *= (1.0 / max(validWeight, 0.35));
     outEdgeFade = q2TransparencyFroxelEdgeFade(uvw);
     return true;
 }

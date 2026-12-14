@@ -267,6 +267,114 @@ inline bool ProjectorFrustumAt(float axialHeight, float radialDistance, float ma
     return true;
 }
 
+inline float EvaluateCornerMiterDistance(float u1, float u2, float n1n2Dot)
+{
+    const float c = std::clamp(n1n2Dot, -0.99f, 0.99f);
+    if (u2 - c * u1 <= 0.0f)
+    {
+        return u1;
+    }
+    if (u1 - c * u2 <= 0.0f)
+    {
+        return u2;
+    }
+    const float num = std::max(u1 * u1 + u2 * u2 - 2.0f * c * u1 * u2, 0.0f);
+    return std::sqrt(num / std::max(1.0f - c * c, 1.0e-4f));
+}
+
+inline void TrackNearestTwoPolygonEdges(float dist,
+                                        float nx,
+                                        float ny,
+                                        float &d1,
+                                        float &d2,
+                                        float n1[2],
+                                        float n2[2])
+{
+    if (dist < d1)
+    {
+        d2 = d1;
+        n2[0] = n1[0];
+        n2[1] = n1[1];
+        d1 = dist;
+        n1[0] = nx;
+        n1[1] = ny;
+    }
+    else if (dist < d2)
+    {
+        d2 = dist;
+        n2[0] = nx;
+        n2[1] = ny;
+    }
+}
+
+inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
+                                            int verts,
+                                            float px,
+                                            float py,
+                                            float softRatio)
+{
+    if (poly2D == nullptr || verts < 3)
+    {
+        return 0.0f;
+    }
+
+    float minApothem = 1.0e30f;
+    float d1 = 1.0e30f;
+    float d2 = 1.0e30f;
+    float n1[2] = {};
+    float n2[2] = {};
+
+    for (int i = 0; i < verts; i++)
+    {
+        const float vax = poly2D[i][0];
+        const float vay = poly2D[i][1];
+        const int next = (i + 1 < verts) ? (i + 1) : 0;
+        const float ex = poly2D[next][0] - vax;
+        const float ey = poly2D[next][1] - vay;
+        const float edgeLen2 = ex * ex + ey * ey;
+        if (!(edgeLen2 > 1.0e-12f))
+        {
+            continue;
+        }
+
+        const float invLen = 1.0f / std::sqrt(edgeLen2);
+        const float c0 = ex * (-vay) - ey * (-vax);
+        const float cP = ex * (py - vay) - ey * (px - vax);
+        const float orient = (c0 >= 0.0f) ? 1.0f : -1.0f;
+        const float dist = (cP * orient) * invLen;
+        if (!(dist > 0.0f))
+        {
+            return 0.0f;
+        }
+
+        minApothem = std::min(minApothem, std::fabs(c0) * invLen);
+        TrackNearestTwoPolygonEdges(dist, -ey * (orient * invLen), ex * (orient * invLen),
+                                    d1, d2, n1, n2);
+    }
+
+    if (!(minApothem < 1.0e20f))
+    {
+        return 0.0f;
+    }
+
+    const float featherWidth = std::clamp(softRatio, 0.0f, 1.0f) * minApothem;
+    if (!(featherWidth > 1.0e-6f))
+    {
+        return 1.0f;
+    }
+
+    float borderPenetration = std::max(featherWidth - d1, 0.0f);
+    if (d1 < featherWidth && d2 < featherWidth)
+    {
+        borderPenetration = EvaluateCornerMiterDistance(
+            featherWidth - d1, featherWidth - d2, n1[0] * n2[0] + n1[1] * n2[1]);
+    }
+
+    const float t = std::clamp(1.0f - borderPenetration / featherWidth, 0.0f, 1.0f);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return smooth * smooth;
+}
+
 inline bool EncodeLightShaftCone(float angleInner, float angleOuter, bool isProjector, bool isSpot, float outCone[2])
 {
     if (outCone == nullptr)

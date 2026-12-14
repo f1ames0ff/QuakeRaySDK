@@ -539,6 +539,100 @@ void getTalUvTiles(const TexturedAreaLight l, out float2 tileMin, out float2 til
     tileMax = max(ceil(uvMax) - 1.0, tileMin);
 }
 
+float evalProjectedPolygonSpotFactor(const float2 poly2D[MAX_TEXTURED_AREA_LIGHT_VERTS],
+                                     int verts,
+                                     float2 p,
+                                     float softRatio)
+{
+    if (verts < 3)
+    {
+        return 0.0;
+    }
+
+    float minApothem = 1e30;
+    float d1 = 1e30;
+    float d2 = 1e30;
+    float2 n1 = (float2)0.0;
+    float2 n2 = (float2)0.0;
+
+    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+    {
+        if (i >= verts)
+        {
+            break;
+        }
+
+        const float2 va = poly2D[i];
+        const float2 vb = poly2D[(i + 1 < verts) ? (i + 1) : 0];
+        const float2 edge = vb - va;
+        const float edgeLen2 = dot(edge, edge);
+        if (!(edgeLen2 > 1e-12))
+        {
+            continue;
+        }
+
+        const float invLen = rsqrt(edgeLen2);
+        const float c0 = edge.x * (-va.y) - edge.y * (-va.x);
+        const float cP = edge.x * (p.y - va.y) - edge.y * (p.x - va.x);
+        const float orient = (c0 >= 0.0) ? 1.0 : -1.0;
+        const float dist = (cP * orient) * invLen;
+        if (!(dist > 0.0))
+        {
+            return 0.0;
+        }
+
+        minApothem = min(minApothem, abs(c0) * invLen);
+        const float2 inwardNormal = float2(-edge.y, edge.x) * (orient * invLen);
+
+        if (dist < d1)
+        {
+            d2 = d1;
+            n2 = n1;
+            d1 = dist;
+            n1 = inwardNormal;
+        }
+        else if (dist < d2)
+        {
+            d2 = dist;
+            n2 = inwardNormal;
+        }
+    }
+
+    if (!(minApothem < 1e20))
+    {
+        return 0.0;
+    }
+
+    const float featherWidth = saturate(softRatio) * minApothem;
+    if (!(featherWidth > 1e-6))
+    {
+        return 1.0;
+    }
+
+    float borderPenetration = max(featherWidth - d1, 0.0);
+    if (d1 < featherWidth && d2 < featherWidth)
+    {
+        const float u1 = featherWidth - d1;
+        const float u2 = featherWidth - d2;
+        const float c = clamp(dot(n1, n2), -0.99, 0.99);
+        if (u2 - c * u1 <= 0.0)
+        {
+            borderPenetration = u1;
+        }
+        else if (u1 - c * u2 <= 0.0)
+        {
+            borderPenetration = u2;
+        }
+        else
+        {
+            const float num = max(u1 * u1 + u2 * u2 - 2.0 * c * u1 * u2, 0.0);
+            borderPenetration = sqrt(num / max(1.0 - c * c, 1e-4));
+        }
+    }
+
+    return square(smoothstep(0.0, 1.0, saturate(1.0 - borderPenetration / featherWidth)));
+}
+
 LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 surfPosition, const float2 pointRnd)
 {
     LightSample r;
@@ -555,13 +649,39 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
     }
 
     const int verts = clamp(l.numVerts, 1, MAX_TEXTURED_AREA_LIGHT_VERTS);
-    float maskRadius = 0.0;
-
-    for (int i = 0; i < verts; i++)
+    if (verts < 3)
     {
-        maskRadius = max(maskRadius, length(texturedAreaLightWorldPos(l, l.uvVerts[i]) - center));
+        return r;
     }
 
+    float3 uAxis = l.A - l.normal * dot(l.A, l.normal);
+    const float uLen2 = dot(uAxis, uAxis);
+    if (uLen2 > 1e-10)
+    {
+        uAxis *= rsqrt(uLen2);
+    }
+    else
+    {
+        uAxis = getColumn(getONB(l.normal), 0);
+    }
+    const float3 vAxis = normalize(cross(l.normal, uAxis));
+
+    float2 poly2D[MAX_TEXTURED_AREA_LIGHT_VERTS];
+    float maxRadiusSq = 0.0;
+
+    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+    {
+        if (i >= verts)
+        {
+            break;
+        }
+        const float3 cornerOffset = texturedAreaLightWorldPos(l, l.uvVerts[i]) - center;
+        const float2 p2 = float2(dot(cornerOffset, uAxis), dot(cornerOffset, vAxis));
+        poly2D[i] = p2;
+        maxRadiusSq = max(maxRadiusSq, dot(p2, p2));
+    }
+
+    const float maskRadius = sqrt(maxRadiusSq);
     if (!(maskRadius > 2.5e-6))
     {
         return r;
@@ -569,14 +689,19 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
 
     const float angleOuter = max(acos(clamp(l.coneCosOuter, 0.001, 1.0)), 1e-3);
     const float angleInner = max(acos(clamp(l.coneCosInner, 0.001, 1.0)), 1e-3);
-    const float maskLod = clamp((angleOuter - angleInner) / angleOuter, 0.0, 1.0) * 8.0;
+    const float softRatio = clamp((angleOuter - angleInner) / angleOuter, 0.0, 1.0);
+    const float maskLod = softRatio * 8.0;
     const float focal = maskRadius / tan(angleOuter);
     const float hApex = h + focal;
     const float3 tangentOffset = centerToSurf - l.normal * h;
-    const float apexDist = sqrt(hApex * hApex + dot(tangentOffset, tangentOffset));
-    const float cosApex = hApex / max(apexDist, 1e-6);
-    const float spotlight = getSpotFactor(max(cosApex, 0.0), l.coneCosInner, l.coneCosOuter);
+    const float2 proj2D = float2(dot(tangentOffset, uAxis), dot(tangentOffset, vAxis)) * (focal / hApex);
 
+    if (dot(proj2D, proj2D) > maxRadiusSq)
+    {
+        return r;
+    }
+
+    const float spotlight = evalProjectedPolygonSpotFactor(poly2D, verts, proj2D, softRatio);
     if (!(spotlight > 0.0))
     {
         return r;
@@ -598,11 +723,6 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
     }
 
     const float2 uv = float2(b1 * a22 - b2 * a12, b2 * a11 - b1 * a12) / det;
-
-    if (!isUvInsideConvexPolygon(l.uvVerts, l.numVerts, uv))
-    {
-        return r;
-    }
 
     const uint textureIndex = asuint(l.textureIndex);
     float mask = 1.0;

@@ -296,9 +296,16 @@ float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, 
         float mass = q2AreaDiskSelectionMass(center, l.normal, l.area, radius, 0.0, p);
         if (l.coneCosOuter > 0.0 && mass > 0.0)
         {
-            const DirectionAndLength centerToSurf = calcDirectionAndLength(center, p);
-            const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
-            mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
+            const float3 rel = p - center;
+            const float h = dot(l.normal, rel);
+            if (h <= 0.0)
+            {
+                return 0.0;
+            }
+            const float rPerp = length(rel - l.normal * h);
+            const float dRim = max(rPerp - radius, 0.0);
+            const float cosRim = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
+            mass *= getSpotFactor(cosRim, l.coneCosInner, l.coneCosOuter);
         }
 
         return mass * brdfW * max(l.meanEmiss, 1e-4);

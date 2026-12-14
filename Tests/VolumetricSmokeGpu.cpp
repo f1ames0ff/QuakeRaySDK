@@ -2030,6 +2030,284 @@ void TestVolumetricAutoFroxelSunPerFroxelAndScale(const SmokeTestEnv &baseEnv, c
             "Auto-froxel sun must evaluate visibility per froxel within the same 8x8 tile");
 }
 
+void TestLightShaftsIsolatedWithoutLevelFog(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass shaftPass;
+    Require(shaftPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create light-shaft isolation test pass");
+    shaftPass.SetSmokeInput({});
+
+    const auto probes = BuildUniformCascade0Probes(2.4f, 1.6f, 1.0f);
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.transparencyFroxelParams[1] = 32u;
+    u.transparencyFroxelParams[2] = 32u;
+    u.transparencyFroxelParams[3] = 16u;
+    u.levelFogSkyBlend[1] = 0.0f;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+    fp.volumeSizeX = 32u;
+    fp.volumeSizeY = 32u;
+    fp.volumeSizeZ = 16u;
+    fp.tilesX = (fp.volumeSizeX + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.tilesY = (fp.volumeSizeY + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+    fp.mediumSigma = 0.0f;
+    fp.mediumEmissive[3] = 0.08f;
+    fp.mediumAlbedo = 1.0f;
+    fp.lightShaftIntensity = 1.0f;
+    fp.lightShaftCount = 1u;
+    fp.sunEnabled = 0u;
+    fp.temporalEnabled = 0u;
+    fp.worldHalfSizeInv[0] = 0.01f;
+    fp.worldHalfSizeInv[1] = 0.01f;
+    fp.worldHalfSizeInv[2] = 0.01f;
+
+    // Localized spot shaft on the left side (-X), pointing right (+X) with finite 2.5m reach.
+    // Froxel at (9, 16, 10) (~z=-6m, x~-2m) lies inside the beam; (30, 16, 14) (~z=-34m, x~+22m) is far outside.
+    fp.lightShafts[0].position[0] = -3.0f;
+    fp.lightShafts[0].position[1] = 0.0f;
+    fp.lightShafts[0].position[2] = -6.0f;
+    fp.lightShafts[0].position[3] = 0.25f;
+    fp.lightShafts[0].direction[0] = 1.0f;
+    fp.lightShafts[0].direction[1] = 0.0f;
+    fp.lightShafts[0].direction[2] = 0.0f;
+    fp.lightShafts[0].color[0] = 40.0f;
+    fp.lightShafts[0].color[1] = 20.0f;
+    fp.lightShafts[0].color[2] = 10.0f;
+    fp.lightShafts[0].cone[0] = std::cos(0.5f);
+    fp.lightShafts[0].cone[1] = std::cos(0.9f);
+    fp.lightShafts[0].emission[1] = 2.5f;
+    fp.lightShafts[0].emission[2] = 1.0f;
+    fp.lightShafts[0].source[2] = 2.75f;
+    fp.lightShafts[0].source[3] = 0.25f;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                     probes.size() * sizeof(CpuLvProbeUniform), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+    Require(shaftPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+            "light-shaft isolation render failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto insideInj = ReadInjectionVoxel(baseEnv.dev, shaftPass.GetInjectionTexture(0u), 10u, 16u, 10u);
+    const auto outsideInj = ReadInjectionVoxel(baseEnv.dev, shaftPass.GetInjectionTexture(0u), 30u, 16u, 14u);
+    const auto outsideInteg = ReadIntegratedSlice(baseEnv.dev, shaftPass.GetTexture(0u), 15u)[size_t(16u) * 32u + 30u];
+    std::cout << "Light shaft isolation (fog OFF): insideR=" << insideInj[0]
+              << " insideExt=" << insideInj[3]
+              << " outsideR=" << outsideInj[0]
+              << " outsideExt=" << outsideInj[3]
+              << " outsideT=" << outsideInteg[3] << '\n';
+    Require(insideInj[0] > 1e-4f && insideInj[3] < 1e-5f,
+            "Light shaft without level fog must scatter inside beam with zero extinction");
+    Require(outsideInj[0] < 1e-5f && outsideInj[3] < 1e-5f && outsideInteg[3] > 0.999f,
+            "Light shaft without level fog must leave unlit level cells clear with zero GI haze or extinction");
+}
+
+nvrhi::rt::AccelStructHandle BuildEnclosedWallTestTlas(nvrhi::IDevice *dev, float wallZ)
+{
+    std::vector<float> verts;
+    std::vector<uint32_t> inds;
+    AppendRoomQuad(verts, inds, { { { -12.f, -6.f, wallZ }, { 12.f, -6.f, wallZ }, { 12.f, 6.f, wallZ }, { -12.f, 6.f, wallZ } } });
+    AppendRoomQuad(verts, inds, { { { -12.f, -6.f, 4.f }, { 12.f, -6.f, 4.f }, { 12.f, 6.f, 4.f }, { -12.f, 6.f, 4.f } } });
+    AppendRoomQuad(verts, inds, { { { -12.f, -6.f, wallZ }, { -12.f, 6.f, wallZ }, { -12.f, 6.f, 4.f }, { -12.f, -6.f, 4.f } } });
+    AppendRoomQuad(verts, inds, { { { 12.f, -6.f, wallZ }, { 12.f, 6.f, wallZ }, { 12.f, 6.f, 4.f }, { 12.f, -6.f, 4.f } } });
+    AppendRoomQuad(verts, inds, { { { -12.f, 6.f, wallZ }, { 12.f, 6.f, wallZ }, { 12.f, 6.f, 4.f }, { -12.f, 6.f, 4.f } } });
+    AppendRoomQuad(verts, inds, { { { -12.f, -6.f, wallZ }, { 12.f, -6.f, wallZ }, { 12.f, -6.f, 4.f }, { -12.f, -6.f, 4.f } } });
+
+    const auto blas = BuildMeshBlas(dev, verts, inds);
+    nvrhi::rt::AccelStructDesc tlasDesc;
+    tlasDesc.setTopLevelMaxInstances(1);
+    auto tlas = dev->createAccelStruct(tlasDesc);
+    const nvrhi::rt::AffineTransform identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    nvrhi::rt::InstanceDesc inst;
+    inst.setBLAS(blas.Get()).setInstanceMask(INSTANCE_MASK_WORLD_0).setInstanceID(0u);
+    inst.setTransform(identity);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->buildTopLevelAccelStruct(tlas.Get(), &inst, 1);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return tlas;
+}
+
+std::vector<CpuLvProbeUniform> BuildSplitWallCascade0Probes(float splitZ, float inSh0, float outSh0)
+{
+    std::vector<CpuLvProbeUniform> probes(4096u);
+    for (int32_t z = -8; z < 8; z++)
+    {
+        const float probeZ = static_cast<float>(z) + 0.5f;
+        const float val = (probeZ > splitZ) ? inSh0 : outSh0;
+        for (int32_t y = -8; y < 8; y++)
+        {
+            for (int32_t x = -8; x < 8; x++)
+            {
+                const uint32_t sx = static_cast<uint32_t>(x) & 15u;
+                const uint32_t sy = static_cast<uint32_t>(y) & 15u;
+                const uint32_t sz = static_cast<uint32_t>(z) & 15u;
+                const uint32_t idx = (sz * 16u + sy) * 16u + sx;
+                probes[idx].sh[0][0] = val;
+                probes[idx].sh[0][1] = val;
+                probes[idx].sh[0][2] = val;
+                probes[idx].meta[0] = 1.0f;
+                probes[idx].meta[1] = 8.0f;
+                probes[idx].meta[2] = 64.0f;
+                probes[idx].meta[3] = std::bit_cast<float>(PackLvCellTag(0u, x, y, z));
+            }
+        }
+    }
+    return probes;
+}
+
+nvrhi::rt::AccelStructHandle BuildBspSkyTestTlas(
+    nvrhi::IDevice *dev, bool includeWall, float wallZ, bool includeSky, float skyZ)
+{
+    std::vector<nvrhi::rt::AccelStructHandle> blasKeepAlive;
+    std::vector<nvrhi::rt::InstanceDesc> instances;
+    const nvrhi::rt::AffineTransform identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+
+    if (includeWall)
+    {
+        std::vector<float> verts;
+        std::vector<uint32_t> inds;
+        AppendRoomQuad(verts, inds, { { { -12.f, -6.f, wallZ }, { 12.f, -6.f, wallZ },
+                                          { 12.f, 6.f, wallZ }, { -12.f, 6.f, wallZ } } });
+        blasKeepAlive.push_back(BuildMeshBlas(dev, verts, inds));
+        nvrhi::rt::InstanceDesc inst;
+        inst.setBLAS(blasKeepAlive.back().Get())
+            .setInstanceMask(INSTANCE_MASK_WORLD_0)
+            .setInstanceID(0u)
+            .setTransform(identity);
+        instances.push_back(inst);
+    }
+
+    if (includeSky)
+    {
+        std::vector<float> verts;
+        std::vector<uint32_t> inds;
+        AppendRoomQuad(verts, inds, { { { -12.f, -6.f, skyZ }, { 12.f, -6.f, skyZ },
+                                          { 12.f, 6.f, skyZ }, { -12.f, 6.f, skyZ } } });
+        blasKeepAlive.push_back(BuildMeshBlas(dev, verts, inds));
+        nvrhi::rt::InstanceDesc inst;
+        inst.setBLAS(blasKeepAlive.back().Get())
+            .setInstanceMask(INSTANCE_MASK_WORLD_2)
+            .setInstanceID(INSTANCE_CUSTOM_INDEX_FLAG_SKY)
+            .setTransform(identity);
+        instances.push_back(inst);
+    }
+
+    nvrhi::rt::AccelStructDesc tlasDesc;
+    tlasDesc.setTopLevelMaxInstances(static_cast<uint32_t>(std::max<size_t>(instances.size(), 1u)));
+    auto tlas = dev->createAccelStruct(tlasDesc);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->buildTopLevelAccelStruct(tlas.Get(), instances.data(), instances.size());
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return tlas;
+}
+
+void TestVolumetricFogNoWallLeak(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    constexpr float kWallZ = -4.0f;
+    const auto roomTlas = BuildEnclosedWallTestTlas(baseEnv.dev, kWallZ);
+    const auto probes = BuildSplitWallCascade0Probes(kWallZ, 0.02f, 20.0f);
+
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create fog wall-leak test pass");
+    fogPass.SetSmokeInput({});
+
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.transparencyFroxelParams[1] = 16u;
+    u.transparencyFroxelParams[2] = 12u;
+    u.transparencyFroxelParams[3] = 8u;
+    u.levelFogSkyBlend[1] = 0.0f;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    const uint32_t volDims[3] = { 32u, 32u, 16u };
+    qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(volDims);
+    fp.mediumSigma = 0.25f;
+    fp.sunEnabled = 2u;
+    fp.sunDirection[0] = 0.0f;
+    fp.sunDirection[1] = 0.0f;
+    fp.sunDirection[2] = -1.0f;
+    fp.sunColor[0] = 10.0f;
+    fp.sunColor[1] = 10.0f;
+    fp.sunColor[2] = 10.0f;
+    fp.sunColor[3] = 0.75f;
+
+    const uint32_t dryDims[3] = { 16u, 12u, 8u };
+    const qray::RhiLightShaftVolumePass::Params dryParams{};
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs dryInputs{};
+    dryInputs.pUniformBuffer = uBuf.Get();
+    dryInputs.pTopLevel = roomTlas.Get();
+    dryInputs.pLightSet = baseEnv.ls->set.Get();
+    dryInputs.pParams = &dryParams;
+    dryInputs.mediumActive = false;
+    dryInputs.froxelDims = dryDims;
+
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs volInputs{};
+    volInputs.pUniformBuffer = uBuf.Get();
+    volInputs.pTopLevel = roomTlas.Get();
+    volInputs.pLightSet = baseEnv.ls->set.Get();
+    volInputs.pParams = &fp;
+    volInputs.mediumActive = true;
+    volInputs.froxelPrepopulated = true;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                     probes.size() * sizeof(CpuLvProbeUniform), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+    dryInputs.pCommandList = cmd;
+    dryInputs.frameIndex = 0u;
+    Require(fogPass.RenderVolume(dryInputs), "wall-leak dry froxel pass failed");
+    cmd->setBufferState(baseEnv.ls->transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
+    cmd->commitBarriers();
+    volInputs.pCommandList = cmd;
+    volInputs.frameIndex = 0u;
+    Require(fogPass.RenderVolume(volInputs), "wall-leak prepopulated fog pass failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    // Slice 9 (~z=-3.50m, in front of wall z=-4.0m) straddles outdoor probes & cz=5 dry froxel.
+    const auto prepopVox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 9u);
+    const float prepopRadR = prepopVox[0] / std::max(prepopVox[3], 1e-5f);
+
+    // Also verify inline mismatch path (no prepopulated froxels) blocks behind-wall LightVolume & sun.
+    auto cmd2 = baseEnv.dev->createCommandList();
+    cmd2->open();
+    cmd2->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd2);
+    Require(fogPass.Render(cmd2, 0u, uBuf.Get(), roomTlas.Get(), baseEnv.ls->set.Get(), fp),
+            "wall-leak inline fog pass failed");
+    cmd2->close();
+    baseEnv.dev->executeCommandList(cmd2);
+    baseEnv.dev->waitForIdle();
+
+    const auto inlineVox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 9u);
+    const float inlineRadR = inlineVox[0] / std::max(inlineVox[3], 1e-5f);
+
+    std::cout << "Fog wall-leak check: prepopIndoorRadR=" << prepopRadR
+              << " inlineIndoorRadR=" << inlineRadR << '\n';
+    Require(prepopRadR < 0.03f,
+            "Volumetric fog prepopulated froxels must not leak exterior sun or GI through walls");
+    Require(inlineRadR < 0.03f,
+            "Volumetric fog inline LightVolume fallback must not leak exterior sun or GI through walls");
+}
+
 struct HalfResUpscaleRig
 {
     static constexpr uint32_t kW = 128u;
@@ -2066,6 +2344,7 @@ struct HalfResUpscaleRig
     nvrhi::TextureHandle volTex;
     nvrhi::TextureHandle noiseTex;
     nvrhi::TextureHandle bnTex;
+    nvrhi::TextureHandle depthBoundsTex;
     nvrhi::SamplerHandle linearClamp;
     nvrhi::BufferHandle gpBuf;
 
@@ -2147,6 +2426,7 @@ void CreateHalfResUpscaleLayoutsAndPipelines(const SmokeTestEnv &baseEnv,
         nvrhi::BindingLayoutItem::Texture_SRV(3),
         nvrhi::BindingLayoutItem::Sampler(4),
         nvrhi::BindingLayoutItem::Texture_SRV(5),
+        nvrhi::BindingLayoutItem::Texture_SRV(6),
     });
     rig.histLayout = CreateTestComputeLayout(baseEnv.dev, {
         nvrhi::BindingLayoutItem::Texture_SRV(0),
@@ -2281,6 +2561,9 @@ void CreateHalfResUpscaleTextures(const SmokeTestEnv &baseEnv, HalfResUpscaleRig
     bnDesc.keepInitialState = true;
     rig.bnTex = baseEnv.dev->createTexture(bnDesc);
 
+    rig.depthBoundsTex = CreateTestTex2D(
+        baseEnv.dev, 16u, 16u, nvrhi::Format::RG32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+
     rig.linearClamp = baseEnv.dev->createSampler(
         nvrhi::SamplerDesc().setMinFilter(true).setMagFilter(true).setMipFilter(false)
             .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
@@ -2304,7 +2587,8 @@ void BuildHalfResBindingSets(const SmokeTestEnv &baseEnv,
             .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.volTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(3, rig.noiseTex))
             .addItem(nvrhi::BindingSetItem::Sampler(4, rig.linearClamp))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(5, rig.dummyOccTex)),
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(5, rig.dummyOccTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(6, rig.depthBoundsTex)),
         rig.volLayout);
     rig.histSet = baseEnv.dev->createBindingSet(
         nvrhi::BindingSetDesc()
@@ -2407,10 +2691,17 @@ void DispatchHalfResUpscaleAndVerify(const SmokeTestEnv &baseEnv,
     gp.volumeActive = 1u;
     gp.accumPad0 = 1u;
 
+    std::vector<float> defaultBounds(16u * 16u * 2u, 0.0f);
+    for (size_t i = 0u; i < 16u * 16u; i++)
+    {
+        defaultBounds[i * 2u + 1u] = 1e6f;
+    }
+
     auto cmd = baseEnv.dev->createCommandList();
     cmd->open();
     cmd->writeBuffer(rig.gpBuf, &gp, sizeof(gp));
     cmd->clearTextureFloat(rig.volTex, nvrhi::AllSubresources, nvrhi::Color(0.3f, 0.2f, 0.1f, 0.6f));
+    cmd->writeTexture(rig.depthBoundsTex, 0u, 0u, defaultBounds.data(), 16u * 2u * sizeof(float));
     cmd->clearTextureFloat(rig.historyPrevTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
     cmd->clearTextureUInt(rig.halfGodRaysTex, nvrhi::AllSubresources, 0u);
     cmd->clearTextureFloat(rig.dummyFbTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f));
@@ -2507,6 +2798,357 @@ void TestGodRaysHalfResUpscale(const SmokeTestEnv &baseEnv, const char *pShaderD
     DispatchHalfResUpscaleAndVerify(baseEnv, rig, depthBuf, surfBuf);
 }
 
+void TestVolumetricFogBspSkyContract(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    constexpr float kWallZ = -4.0f;
+    const auto wallSkyTlas = BuildBspSkyTestTlas(baseEnv.dev, true, kWallZ, true, -20.0f);
+    const auto openSkyTlas = BuildBspSkyTestTlas(baseEnv.dev, false, kWallZ, true, -20.0f);
+    const auto probes = BuildSplitWallCascade0Probes(kWallZ, 0.02f, 20.0f);
+
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create BSP sky contract fog pass");
+    fogPass.SetSmokeInput({});
+
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.transparencyFroxelParams[1] = 16u;
+    u.transparencyFroxelParams[2] = 12u;
+    u.transparencyFroxelParams[3] = 8u;
+    u.levelFogSkyBlend[1] = 0.0f;
+    u.rayCullMaskWorld = INSTANCE_MASK_WORLD_0 | INSTANCE_MASK_WORLD_2;
+    u.rayCullMaskWorld_Shadow = INSTANCE_MASK_WORLD_0;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    const uint32_t volDims[3] = { 32u, 32u, 16u };
+    const uint32_t dryDims[3] = { 16u, 12u, 8u };
+    auto runCase = [&](nvrhi::rt::IAccelStruct *tlas, float sx, float sy, float sz, uint32_t sliceIdx) {
+        qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(volDims);
+        fp.mediumSigma = 0.25f;
+        fp.sunEnabled = 2u;
+        fp.sunDirection[0] = sx;
+        fp.sunDirection[1] = sy;
+        fp.sunDirection[2] = sz;
+        fp.sunColor[0] = 10.0f;
+        fp.sunColor[1] = 10.0f;
+        fp.sunColor[2] = 10.0f;
+        fp.sunColor[3] = 0.75f;
+
+        const qray::RhiLightShaftVolumePass::Params dryParams{};
+        qray::RhiLightShaftVolumePass::VolumeRenderInputs dryIn{};
+        dryIn.pUniformBuffer = uBuf.Get();
+        dryIn.pTopLevel = tlas;
+        dryIn.pLightSet = baseEnv.ls->set.Get();
+        dryIn.pParams = &dryParams;
+        dryIn.mediumActive = false;
+        dryIn.froxelDims = dryDims;
+
+        qray::RhiLightShaftVolumePass::VolumeRenderInputs volIn{};
+        volIn.pUniformBuffer = uBuf.Get();
+        volIn.pTopLevel = tlas;
+        volIn.pLightSet = baseEnv.ls->set.Get();
+        volIn.pParams = &fp;
+        volIn.mediumActive = true;
+        volIn.froxelPrepopulated = true;
+
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                         probes.size() * sizeof(CpuLvProbeUniform), 0);
+        cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+        baseEnv.tt->TrackPendingTextures(cmd);
+        dryIn.pCommandList = cmd;
+        dryIn.frameIndex = 0u;
+        Require(fogPass.RenderVolume(dryIn), "BSP sky dry pass failed");
+        cmd->setBufferState(baseEnv.ls->transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
+        cmd->commitBarriers();
+        volIn.pCommandList = cmd;
+        volIn.frameIndex = 0u;
+        Require(fogPass.RenderVolume(volIn), "BSP sky fog pass failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, sliceIdx);
+    };
+
+    const auto frontWall = runCase(wallSkyTlas.Get(), 0.0f, 0.0f, -1.0f, 8u);
+    const auto behindWall = runCase(wallSkyTlas.Get(), 0.0f, 0.0f, -1.0f, 12u);
+    const auto voidMiss = runCase(wallSkyTlas.Get(), 0.0f, 1.0f, 0.0f, 8u);
+    const auto openCourtyard = runCase(openSkyTlas.Get(), 0.0f, 0.0f, -1.0f, 9u);
+
+    const float frontRadR = frontWall[0] / std::max(frontWall[3], 1e-5f);
+    const float voidRadR = voidMiss[0] / std::max(voidMiss[3], 1e-5f);
+    const float openRadR = openCourtyard[0] / std::max(openCourtyard[3], 1e-5f);
+
+    std::cout << "BSP sky contract: frontWallRadR=" << frontRadR
+              << " behindWallR=" << behindWall[0]
+              << " voidMissRadR=" << voidRadR
+              << " openSkyRadR=" << openRadR << '\n';
+    Require(frontRadR < 0.03f, "Single-sided WORLD_0 wall must block sun behind it");
+    Require(behindWall[0] < 1e-4f && behindWall[3] < 1e-4f, "Behind-wall slice must be clipped to zero");
+    Require(voidRadR < 0.03f, "Hollow BSP void miss must not admit sunlight when WORLD_2 sky exists");
+    Require(openRadR > 0.1f, "Open WORLD_2 sky courtyard must scatter sunlight normally");
+}
+
+void TestBilateralAccumWallSilhouette(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    constexpr uint32_t kW = HalfResUpscaleRig::kW;
+    constexpr uint32_t kH = HalfResUpscaleRig::kH;
+
+    HalfResUpscaleRig rig;
+    CreateHalfResUpscaleLayoutsAndPipelines(baseEnv, pShaderDir, rig);
+    CreateHalfResUpscaleTextures(baseEnv, rig);
+
+    auto u = BuildFroxelParityUniform(kW, kH, 0u, 1.0f, false);
+    u.rayLength = 100.0f;
+    u.volumeCameraNear = 0.05f;
+    u.volumeCameraFar = 64.0f;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+    BuildHalfResBindingSets(baseEnv, uBuf.Get(), rig);
+
+    std::vector<uint16_t> volData(16u * 16u * 8u * 4u, 0u);
+    for (uint32_t z = 0u; z < 8u; z++)
+    {
+        for (uint32_t y = 0u; y < 16u; y++)
+        {
+            for (uint32_t x = 0u; x < 16u; x++)
+            {
+                const size_t idx = ((size_t(z) * 16u + y) * 16u + x) * 4u;
+                const uint16_t rgbHalf = (x >= 8u) ? 0x4000u : 0x0000u;
+                volData[idx + 0u] = rgbHalf;
+                volData[idx + 1u] = rgbHalf;
+                volData[idx + 2u] = rgbHalf;
+                volData[idx + 3u] = 0x3C00u;
+            }
+        }
+    }
+
+    std::vector<float> boundsData(16u * 16u * 2u, 0.0f);
+    for (uint32_t y = 0u; y < 16u; y++)
+    {
+        for (uint32_t x = 0u; x < 16u; x++)
+        {
+            const float d = (x < 8u) ? 3.0f : 20.0f;
+            const size_t idx = (size_t(y) * 16u + x) * 2u;
+            boundsData[idx + 0u] = d;
+            boundsData[idx + 1u] = d;
+        }
+    }
+
+    std::vector<float> depthBuf(size_t(kW) * kH, 0.0f);
+    std::vector<float> surfBuf(size_t(kW) * kH * 4u, 0.0f);
+    for (uint32_t y = 0u; y < kH; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const uint32_t isOdd = (x + (y % 2u)) % 2u;
+            const uint32_t cbX = isOdd * (kW / 2u) + (x / 2u);
+            const size_t cbIdx = size_t(y) * kW + cbX;
+            const float zVal = (x < kW / 2u) ? 3.0f : 20.0f;
+            depthBuf[cbIdx] = zVal;
+            surfBuf[cbIdx * 4u + 2u] = -zVal;
+        }
+    }
+
+    qray::RhiRtGodRaysPass::Params gp{};
+    gp.accumVolumeSizeX = 16u;
+    gp.accumVolumeSizeY = 16u;
+    gp.accumVolumeSizeZ = 8u;
+    gp.volumeActive = 1u;
+    gp.accumPad0 = 0u;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(rig.gpBuf, &gp, sizeof(gp));
+    cmd->clearTextureFloat(rig.historyPrevTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 1.f));
+    cmd->clearTextureFloat(rig.dummyFbTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    const float zeroOcc = 0.0f;
+    cmd->writeTexture(rig.dummyOccTex, 0u, 0u, &zeroOcc, sizeof(zeroOcc));
+    cmd->setTextureState(rig.dummyOccTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->clearTextureFloat(rig.noiseTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
+    cmd->clearTextureFloat(rig.bnTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
+    cmd->writeTexture(rig.volTex, 0u, 0u, volData.data(), 16u * 4u * sizeof(uint16_t), 16u * 16u * 4u * sizeof(uint16_t));
+    cmd->writeTexture(rig.depthBoundsTex, 0u, 0u, boundsData.data(), 16u * 2u * sizeof(float));
+    cmd->writeTexture(rig.depthWorldTex, 0u, 0u, depthBuf.data(), size_t(kW) * sizeof(float));
+    cmd->writeTexture(rig.q2DepthTex, 0u, 0u, depthBuf.data(), size_t(kW) * sizeof(float));
+    cmd->writeTexture(rig.surfPosTex, 0u, 0u, surfBuf.data(), size_t(kW) * 4u * sizeof(float));
+
+    nvrhi::ComputeState cs;
+    cs.setPipeline(rig.accumPso);
+    cs.addBindingSet(rig.volSet).addBindingSet(rig.histSet).addBindingSet(rig.accumFbSet)
+      .addBindingSet(rig.uniformSet).addBindingSet(rig.bnSet).addBindingSet(rig.paramsSet);
+    cmd->setComputeState(cs);
+    cmd->dispatch((kW + 15u) / 16u, (kH + 15u) / 16u, 1u);
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto px = ReadIntegratedSlice(baseEnv.dev, rig.historyTex, 0u);
+    const auto &wallPx = px[size_t(kH / 2u) * kW + (kW / 2u - 1u)];
+    const auto &openPx = px[size_t(kH / 2u) * kW + (kW / 2u)];
+    std::cout << "Bilateral accum silhouette: wallEdgeR=" << wallPx[0]
+              << " openEdgeR=" << openPx[0] << '\n';
+    Require(wallPx[0] < 0.01f, "Bilateral XY lookup must prevent sunlit opening bleed onto foreground wall");
+    Require(openPx[0] > 1.9f, "Bilateral XY lookup must preserve open courtyard radiance next to wall edge");
+}
+
+void TestFogTemporalHistoryWallReject(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    constexpr float kWallZ = -4.0f;
+    const auto roomTlas = BuildEnclosedWallTestTlas(baseEnv.dev, kWallZ);
+
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create temporal wall-reject fog pass");
+    fogPass.SetSmokeInput({});
+
+    auto u0 = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u0.levelFogSkyBlend[1] = 0.0f;
+    auto u1 = u0;
+    std::memcpy(u1.volumeViewProj_Prev, u0.volumeViewProj, sizeof(u1.volumeViewProj_Prev));
+    u1.frameId = 1u;
+    const auto uBuf0 = UploadTestUniformCopy(baseEnv.dev, u0);
+    const auto uBuf1 = UploadTestUniformCopy(baseEnv.dev, u1);
+
+    const uint32_t volDims[3] = { 32u, 32u, 16u };
+    qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(volDims);
+    fp.mediumSigma = 0.25f;
+    fp.sunEnabled = 2u;
+    fp.sunDirection[0] = 0.0f;
+    fp.sunDirection[1] = 0.0f;
+    fp.sunDirection[2] = -1.0f;
+    fp.sunColor[0] = 10.0f;
+    fp.sunColor[1] = 10.0f;
+    fp.sunColor[2] = 10.0f;
+    fp.sunColor[3] = 0.75f;
+    fp.temporalEnabled = 1u;
+    fp.historyValid = 0u;
+    fp.mediumHistoryWeight = 0.9f;
+
+    auto cmd0 = baseEnv.dev->createCommandList();
+    cmd0->open();
+    baseEnv.tt->TrackPendingTextures(cmd0);
+    Require(fogPass.Render(cmd0, 0u, uBuf0.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+            "temporal frame 0 open render failed");
+    cmd0->close();
+    baseEnv.dev->executeCommandList(cmd0);
+    baseEnv.dev->waitForIdle();
+
+    const auto f0Vox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 9u);
+    const float f0RadR = f0Vox[0] / std::max(f0Vox[3], 1e-5f);
+    Require(f0RadR > 0.1f, "Temporal frame 0 open sky must produce bright fog history");
+
+    fp.historyValid = 1u;
+    auto cmd1 = baseEnv.dev->createCommandList();
+    cmd1->open();
+    baseEnv.tt->TrackPendingTextures(cmd1);
+    Require(fogPass.Render(cmd1, 1u, uBuf1.Get(), roomTlas.Get(), baseEnv.ls->set.Get(), fp),
+            "temporal frame 1 wall render failed");
+    cmd1->close();
+    baseEnv.dev->executeCommandList(cmd1);
+    baseEnv.dev->waitForIdle();
+
+    const auto boundaryVox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(1u), 16u, 16u, 9u);
+    const auto behindVox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(1u), 16u, 16u, 12u);
+    const float boundaryRadR = boundaryVox[0] / std::max(boundaryVox[3], 1e-5f);
+
+    std::cout << "Temporal wall-reject check: frame0OpenRadR=" << f0RadR
+              << " frame1BoundaryRadR=" << boundaryRadR
+              << " frame1BehindR=" << behindVox[0] << '\n';
+    Require(behindVox[0] < 1e-4f && behindVox[3] < 1e-4f,
+            "Behind-wall slice must return empty without blending temporal history");
+    Require(boundaryRadR < 0.06f,
+            "Boundary-straddling slice must cap temporal history across wall disocclusion");
+}
+
+void TestFogNearLightFireflyCap(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    const auto probes = BuildSplitWallCascade0Probes(-100.0f, 0.02f, 0.02f);
+
+    const auto lSources = CreateGpuBuf(
+        baseEnv.dev, sizeof(qray::ShLightEncoded) * 2u, sizeof(qray::ShLightEncoded), false, "nearFireflyLights");
+    const uint32_t offsetsWords = Q2_LIGHT_GRID_HEADER_WORDS + Q2_LIGHT_GRID_CELLS;
+    const auto lgOffsets = CreateGpuBuf(
+        baseEnv.dev, uint64_t(offsetsWords) * sizeof(uint32_t), sizeof(uint32_t), false, "nearFireflyLgOff");
+    const auto lgCounts = CreateGpuBuf(
+        baseEnv.dev, uint64_t(Q2_LIGHT_GRID_CELLS) * sizeof(uint32_t), sizeof(uint32_t), false, "nearFireflyLgCnt");
+    const auto lgIds = CreateGpuBuf(
+        baseEnv.dev, 64u * sizeof(uint32_t), sizeof(uint32_t), false, "nearFireflyLgIds");
+
+    std::vector<qray::ShLightEncoded> lights(2u);
+    lights[1].lightType = LIGHT_TYPE_SPHERE;
+    lights[1].color[0] = 5000.0f;
+    lights[1].color[1] = 5000.0f;
+    lights[1].color[2] = 5000.0f;
+    lights[1].data_0[0] = 0.0f;
+    lights[1].data_0[1] = 0.0f;
+    lights[1].data_0[2] = -4.08f;
+    lights[1].data_0[3] = 0.05f;
+
+    std::vector<uint32_t> offData(offsetsWords, 0u);
+    offData[0] = 1u;
+    offData[1] = 1u;
+    offData[2] = std::bit_cast<uint32_t>(-50.0f);
+    offData[3] = std::bit_cast<uint32_t>(-50.0f);
+    offData[4] = std::bit_cast<uint32_t>(-100.0f);
+    offData[2u + Q2_LIGHT_GRID_CASCADES * 3u] = std::bit_cast<uint32_t>(100.0f);
+    std::vector<uint32_t> cntData(Q2_LIGHT_GRID_CELLS, 0u);
+    cntData[0] = 1u;
+    const uint32_t idWord = LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET;
+
+    nvrhi::BindingSetDesc sd;
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, lSources));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, baseEnv.ls->clusterSkyVis));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, baseEnv.ls->dtalMembers));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, lgOffsets));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, lgIds));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, lgCounts));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, baseEnv.ls->lightVolumeProbes));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, baseEnv.ls->transparencyFroxels));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, baseEnv.ls->lightVolumeLocal));
+    sd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, baseEnv.ls->lightVolumeOctaColor));
+    sd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, baseEnv.ls->lightVolumeOctaVis));
+    auto lightSet = baseEnv.dev->createBindingSet(sd, baseEnv.ls->layout);
+
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create near-light firefly fog pass");
+    fogPass.SetSmokeInput({});
+
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.lightCount = 1u;
+    u.levelFogSkyBlend[1] = 0.0f;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    const uint32_t volDims[3] = { 32u, 32u, 16u };
+    qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(volDims);
+    fp.mediumSigma = 0.25f;
+    fp.sunEnabled = 2u;
+    fp.sunDirection[0] = 0.0f;
+    fp.sunDirection[1] = 0.0f;
+    fp.sunDirection[2] = -1.0f;
+    fp.sunColor[3] = 0.75f;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(), probes.size() * sizeof(CpuLvProbeUniform), 0);
+    cmd->writeBuffer(lSources, lights.data(), lights.size() * sizeof(qray::ShLightEncoded), 0);
+    cmd->writeBuffer(lgOffsets, offData.data(), offData.size() * sizeof(uint32_t), 0);
+    cmd->writeBuffer(lgCounts, cntData.data(), cntData.size() * sizeof(uint32_t), 0);
+    cmd->writeBuffer(lgIds, &idWord, sizeof(idWord), 0);
+    baseEnv.tt->TrackPendingTextures(cmd);
+    Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, lightSet.Get(), fp),
+            "near-light firefly fog render failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto vox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 9u);
+    const float radR = vox[0] / std::max(vox[3], 1e-5f);
+    std::cout << "Near-light firefly cap check: radR=" << radR << '\n';
+    Require(radR > 0.2f, "Near LightGrid sphere light must still illuminate nearby fog");
+    Require(radR < 5.0f, "Soft-core regularization and cap must prevent near-field 1/d^2 froxel firefly");
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -2586,7 +3228,13 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestShadowMapStaticCache(env, shaderDir.c_str());
     TestVolumetricLevelFogTint(env, shaderDir.c_str());
     TestVolumetricAutoFroxelSunPerFroxelAndScale(env, shaderDir.c_str());
+    TestLightShaftsIsolatedWithoutLevelFog(env, shaderDir.c_str());
+    TestVolumetricFogNoWallLeak(env, shaderDir.c_str());
     TestGodRaysHalfResUpscale(env, shaderDir.c_str());
+    TestVolumetricFogBspSkyContract(env, shaderDir.c_str());
+    TestBilateralAccumWallSilhouette(env, shaderDir.c_str());
+    TestFogTemporalHistoryWallReject(env, shaderDir.c_str());
+    TestFogNearLightFireflyCap(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

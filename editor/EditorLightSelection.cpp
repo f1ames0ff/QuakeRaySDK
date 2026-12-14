@@ -96,6 +96,7 @@ void AccumulateLightCounts(const EditorLight &l, bool isCustom, MultiLightAggreg
     agg.anyHasOffset = agg.anyHasOffset || l.hasOffset;
     agg.anySpot = agg.anySpot || l.spot;
     agg.anyLightShafts = agg.anyLightShafts || l.lightShafts;
+    agg.anyHeatHaze = agg.anyHeatHaze || l.heatHaze;
 }
 
 void InitLightAggregateFromFirst(const EditorLight &l, bool isCustom, MultiLightAggregate &agg)
@@ -117,6 +118,10 @@ void InitLightAggregateFromFirst(const EditorLight &l, bool isCustom, MultiLight
     agg.lightShaftsPower = l.lightShaftsPower;
     agg.lightShaftsDistance = l.lightShaftsDistance;
     agg.lightShaftsFalloff = l.lightShaftsFalloff;
+    agg.heatHaze = l.heatHaze;
+    agg.heatHazeStrength = l.heatHazeStrength;
+    agg.heatHazeRadius = l.heatHazeRadius;
+    agg.heatHazeHeight = l.heatHazeHeight;
     agg.forceRasterize = l.forceRasterize;
 }
 
@@ -181,6 +186,13 @@ void CompareLightSpatialAndConeDiffs(const EditorLight &l, const EditorLight &fi
         agg.mixedLightShaftsDistance || !FloatNear(l.lightShaftsDistance, first.lightShaftsDistance);
     agg.mixedLightShaftsFalloff =
         agg.mixedLightShaftsFalloff || !FloatNear(l.lightShaftsFalloff, first.lightShaftsFalloff);
+    agg.mixedHeatHaze = agg.mixedHeatHaze || (l.heatHaze != first.heatHaze);
+    agg.mixedHeatHazeStrength =
+        agg.mixedHeatHazeStrength || !FloatNear(l.heatHazeStrength, first.heatHazeStrength);
+    agg.mixedHeatHazeRadius =
+        agg.mixedHeatHazeRadius || !FloatNear(l.heatHazeRadius, first.heatHazeRadius);
+    agg.mixedHeatHazeHeight =
+        agg.mixedHeatHazeHeight || !FloatNear(l.heatHazeHeight, first.heatHazeHeight);
 }
 
 int32_t EmitterStyleIndex(const EditorEmitterLightOverride &ov)
@@ -636,6 +648,50 @@ void ApplyBatchLightShaftsFalloff(const std::vector<EditorLight *> &lights, floa
     }
 }
 
+void ApplyBatchLightHeatHaze(const std::vector<EditorLight *> &lights, bool enabled)
+{
+    for (EditorLight *l : lights)
+    {
+        if (l != nullptr)
+        {
+            l->heatHaze = enabled;
+        }
+    }
+}
+
+void ApplyBatchLightHeatHazeStrength(const std::vector<EditorLight *> &lights, float strength)
+{
+    for (EditorLight *l : lights)
+    {
+        if (l != nullptr)
+        {
+            l->heatHazeStrength = std::clamp(strength, 0.0f, 16.0f);
+        }
+    }
+}
+
+void ApplyBatchLightHeatHazeRadius(const std::vector<EditorLight *> &lights, float radius)
+{
+    for (EditorLight *l : lights)
+    {
+        if (l != nullptr)
+        {
+            l->heatHazeRadius = std::clamp(radius, 0.05f, 25.0f);
+        }
+    }
+}
+
+void ApplyBatchLightHeatHazeHeight(const std::vector<EditorLight *> &lights, float height)
+{
+    for (EditorLight *l : lights)
+    {
+        if (l != nullptr)
+        {
+            l->heatHazeHeight = std::clamp(height, 0.05f, 25.0f);
+        }
+    }
+}
+
 void ApplyBatchLightForceRasterize(const std::vector<EditorLight *> &lights, bool forceRasterize)
 {
     for (EditorLight *l : lights)
@@ -743,12 +799,33 @@ struct MapLightClassDiff
     bool direction = false;
     bool angleInner = false;
     bool angleOuter = false;
+    bool lightShafts = false;
+    bool lightShaftsPower = false;
+    bool lightShaftsDistance = false;
+    bool lightShaftsFalloff = false;
+    bool heatHaze = false;
+    bool heatHazeStrength = false;
+    bool heatHazeRadius = false;
+    bool heatHazeHeight = false;
     bool forceRasterize = false;
 
     bool any() const
     {
-        return enabled || hasOffset || offset || radius || intensity || color || style || spot ||
-               direction || angleInner || angleOuter || forceRasterize;
+        const bool flags[] = {
+            enabled,         hasOffset,         offset,       radius,
+            intensity,       color,             style,        spot,
+            direction,       angleInner,        angleOuter,   lightShafts,
+            lightShaftsPower, lightShaftsDistance, lightShaftsFalloff, heatHaze,
+            heatHazeStrength, heatHazeRadius,   heatHazeHeight, forceRasterize,
+        };
+        for (bool flag : flags)
+        {
+            if (flag)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -761,11 +838,19 @@ MapLightClassDiff ComputeMapLightClassDiff(const EditorLight &before, const Edit
     d.radius = !FloatNear(after.radius, before.radius);
     d.intensity = !FloatNear(after.intensity, before.intensity);
     d.color = (after.hasColor != before.hasColor) || !ColorNear(after.tint, before.tint);
-    d.style = after.style != before.style;
+    d.style = (after.style != before.style) || (after.hasStyle != before.hasStyle);
     d.spot = after.spot != before.spot;
     d.direction = !SameOffsetVec3(after.direction, before.direction);
     d.angleInner = !FloatNear(after.angleInner, before.angleInner);
     d.angleOuter = !FloatNear(after.angleOuter, before.angleOuter);
+    d.lightShafts = after.lightShafts != before.lightShafts;
+    d.lightShaftsPower = !FloatNear(after.lightShaftsPower, before.lightShaftsPower);
+    d.lightShaftsDistance = !FloatNear(after.lightShaftsDistance, before.lightShaftsDistance);
+    d.lightShaftsFalloff = !FloatNear(after.lightShaftsFalloff, before.lightShaftsFalloff);
+    d.heatHaze = after.heatHaze != before.heatHaze;
+    d.heatHazeStrength = !FloatNear(after.heatHazeStrength, before.heatHazeStrength);
+    d.heatHazeRadius = !FloatNear(after.heatHazeRadius, before.heatHazeRadius);
+    d.heatHazeHeight = !FloatNear(after.heatHazeHeight, before.heatHazeHeight);
     d.forceRasterize = after.forceRasterize != before.forceRasterize;
     return d;
 }
@@ -810,6 +895,7 @@ void ApplyMapLightSpotAndStyleDiff(const MapLightClassDiff &diff, const EditorLi
     if (diff.style)
     {
         peer.style = after.style;
+        peer.hasStyle = after.hasStyle;
     }
     if (diff.spot)
     {
@@ -834,6 +920,43 @@ void ApplyMapLightSpotAndStyleDiff(const MapLightClassDiff &diff, const EditorLi
     if (diff.forceRasterize)
     {
         peer.forceRasterize = after.forceRasterize;
+    }
+}
+
+void ApplyMapLightEffectsDiff(const MapLightClassDiff &diff, const EditorLight &after,
+                              EditorLight &peer)
+{
+    if (diff.lightShafts)
+    {
+        peer.lightShafts = after.lightShafts;
+    }
+    if (diff.lightShaftsPower)
+    {
+        peer.lightShaftsPower = after.lightShaftsPower;
+    }
+    if (diff.lightShaftsDistance)
+    {
+        peer.lightShaftsDistance = after.lightShaftsDistance;
+    }
+    if (diff.lightShaftsFalloff)
+    {
+        peer.lightShaftsFalloff = after.lightShaftsFalloff;
+    }
+    if (diff.heatHaze)
+    {
+        peer.heatHaze = after.heatHaze;
+    }
+    if (diff.heatHazeStrength)
+    {
+        peer.heatHazeStrength = after.heatHazeStrength;
+    }
+    if (diff.heatHazeRadius)
+    {
+        peer.heatHazeRadius = after.heatHazeRadius;
+    }
+    if (diff.heatHazeHeight)
+    {
+        peer.heatHazeHeight = after.heatHazeHeight;
     }
 }
 
@@ -1065,6 +1188,7 @@ size_t PropagateMapLightClassEdit(const EditorScene &scene, std::vector<EditorLi
         }
         ApplyMapLightBasicDiff(scene, diff, after, lights[i]);
         ApplyMapLightSpotAndStyleDiff(diff, after, lights[i]);
+        ApplyMapLightEffectsDiff(diff, after, lights[i]);
         updated++;
     }
     return updated;

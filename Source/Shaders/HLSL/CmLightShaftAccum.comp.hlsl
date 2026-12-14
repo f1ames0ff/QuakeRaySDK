@@ -33,6 +33,7 @@
 [[vk::binding(3, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> smokeNoise3D;
 [[vk::binding(4, DESC_SET_LIGHT_SHAFT_VOLUME)]] SamplerState smokeNoiseSampler;
 [[vk::binding(5, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture2D<float> occluderDepthTex;
+[[vk::binding(6, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture2D<float2> lightShaftDepthBounds;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_HISTORY)]] Texture2D<float4> lightShaftHistoryPrev;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_HISTORY), vk::image_format("rgba16f")]] RWTexture2D<float4> lightShaftHistory;
 [[vk::binding(2, DESC_SET_LIGHT_SHAFT_HISTORY)]] SamplerState lightShaftHistorySampler;
@@ -46,7 +47,7 @@ float3 accumVolumeRayDir(float2 uv)
     return normalize(farPoint.xyz - globalUniform.cameraPosition.xyz);
 }
 
-float4 sampleIntegratedVolume(float2 uv, float zNorm, float sliceCount)
+float4 sampleIntegratedVolumeColumn(float2 uv, float zNorm, float sliceCount)
 {
     const float sliceCoord = saturate(zNorm) * sliceCount;
     if (sliceCoord < 1.0)
@@ -60,6 +61,81 @@ float4 sampleIntegratedVolume(float2 uv, float zNorm, float sliceCount)
     const float sampleW = saturate((sliceCoord - 0.5) / sliceCount);
     return lightShaftVolume.SampleLevel(
         lightShaftVolumeSampler, float3(uv, sampleW), 0.0);
+}
+
+// RDR2 / Frostbite depth-aware 4-tap bilateral froxel lookup: prevents bright sunlit openings
+// (archways, columns, corners) from bleeding trilinearly across depth silhouettes onto foreground
+// dark walls. Falls back to standard trilinear column sampling when 1x1 fallback bounds are bound.
+float4 sampleIntegratedVolumeBilateral(float2 uv, float zNorm, float sliceCount,
+                                       int2 volSizeXY, float radialDist, bool isSky, float farPlane)
+{
+    uint dbW = 0u;
+    uint dbH = 0u;
+    lightShaftDepthBounds.GetDimensions(dbW, dbH);
+    if (dbW != (uint)volSizeXY.x || dbH != (uint)volSizeXY.y)
+    {
+        return sampleIntegratedVolumeColumn(uv, zNorm, sliceCount);
+    }
+
+    const int2 maxVolXY = max(volSizeXY - 1, (int2)0);
+    const float2 texPos = uv * float2(volSizeXY) - 0.5;
+    const int2 b0 = int2(floor(texPos));
+    const float2 fracXY = saturate(texPos - float2(b0));
+
+    float4 sum = (float4)0.0;
+    float weightSum = 0.0;
+    float4 bestSample = float4(0.0, 0.0, 0.0, 1.0);
+    float bestErr = 1e30;
+
+    [unroll]
+    for (int dy = 0; dy <= 1; dy++)
+    {
+        const float wy = (dy == 0) ? (1.0 - fracXY.y) : fracXY.y;
+        [unroll]
+        for (int dx = 0; dx <= 1; dx++)
+        {
+            const float wx = (dx == 0) ? (1.0 - fracXY.x) : fracXY.x;
+            const float bilinearW = wx * wy;
+            const int2 c = clamp(b0 + int2(dx, dy), (int2)0, maxVolXY);
+            const float2 bounds = lightShaftDepthBounds.Load(int3(c, 0));
+            const float minD = bounds.x;
+            const float maxD = bounds.y;
+
+            float wDepth = 1.0;
+            float distErr = 0.0;
+            if (isSky)
+            {
+                wDepth = (maxD >= farPlane * 0.90) ? 1.0 : 0.0;
+                distErr = max(0.0, farPlane - maxD);
+            }
+            else
+            {
+                distErr = (radialDist < minD) ? (minD - radialDist) : max(0.0, radialDist - maxD);
+                if ((maxD > 0.0 && maxD < radialDist * 0.85) || (minD > radialDist * 1.25))
+                {
+                    wDepth = 0.0;
+                }
+                else
+                {
+                    const float norm = (distErr / max(radialDist, 0.25)) / 0.10;
+                    wDepth = 1.0 / (1.0 + norm * norm);
+                }
+            }
+
+            const float2 colUv = (float2(c) + 0.5) / float2(volSizeXY);
+            const float4 tap = sampleIntegratedVolumeColumn(colUv, zNorm, sliceCount);
+            const float w = bilinearW * wDepth;
+            sum += tap * w;
+            weightSum += w;
+            if (distErr < bestErr)
+            {
+                bestErr = distErr;
+                bestSample = tap;
+            }
+        }
+    }
+
+    return (weightSum > 1e-4) ? (sum / weightSum) : bestSample;
 }
 
 [numthreads(16, 16, 1)]
@@ -87,7 +163,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
     bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
     float3 uvw = float3((float2(fullPos) + 0.5) / float2(renderSize), 1.0);
-    float maxDepthDist = globalUniform.volumeCameraFar;
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
+    float maxDepthDist = farPlane;
 
     if (!sky)
     {
@@ -102,8 +180,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             return;
         }
 
-        const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
-        const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
         const float radialDistance = length(surfacePos - globalUniform.cameraPosition.xyz);
         maxDepthDist = radialDistance;
         uvw.z = shaftFroxelDistanceToSlice(radialDistance, nearPlane, farPlane);
@@ -118,8 +194,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
             if (occDist > 0.0 && occDist < globalUniform.rayLength)
             {
-                const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
-                const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
                 maxDepthDist = occDist;
                 uvw.z = shaftFroxelDistanceToSlice(occDist, nearPlane, farPlane);
                 sky = false;
@@ -133,7 +207,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                                  (int)lightShaftParams[0].accumVolumeSizeZ);
 
     const float sliceCount = (float)max(volumeSize.z, 1);
-    float4 sample = sampleIntegratedVolume(clampedUvw.xy, clampedUvw.z, sliceCount);
+    float4 sample = sampleIntegratedVolumeBilateral(
+        clampedUvw.xy, clampedUvw.z, sliceCount, volumeSize.xy, maxDepthDist, sky, farPlane);
 
     if (lightShaftParams[0].smokePuffCount > 0u &&
         lightShaftParams[0].accumDebugMode == 0u &&
@@ -150,7 +225,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             for (int step = 0; step < 4; step++)
             {
                 const float wMid = 0.5 * (wLo + wHi);
-                const float midT = sampleIntegratedVolume(clampedUvw.xy, wMid, sliceCount).a;
+                const float midT = sampleIntegratedVolumeBilateral(
+                    clampedUvw.xy, wMid, sliceCount, volumeSize.xy, maxDepthDist, sky, farPlane).a;
                 if (midT > targetT)
                 {
                     wLo = wMid;
@@ -161,8 +237,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 }
             }
             const float wSmoke = 0.5 * (wLo + wHi);
-            const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
-            const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
             const float smokeDist = shaftFroxelSliceToDistance(wSmoke, nearPlane, farPlane);
             const float wallMargin = sky ? 1.0 : saturate((maxDepthDist - smokeDist) * 2.0);
             const float3 smokeWorldPos =
@@ -187,7 +261,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float pertZ = clamp(
                 clampedUvw.z + curl.z * (0.18 / sliceCount) * edgeMask,
                 0.0, clampedUvw.z);
-            sample = sampleIntegratedVolume(pertUv, pertZ, sliceCount);
+            sample = sampleIntegratedVolumeBilateral(
+                pertUv, pertZ, sliceCount, volumeSize.xy, maxDepthDist, sky, farPlane);
         }
     }
 

@@ -255,13 +255,15 @@ struct LightShaftVolumeBindings
     nvrhi::ISampler *noiseSamp = nullptr;
     nvrhi::ITexture *occluderDepth = nullptr;
     uint64_t occluderDepthHandle = 0;
+    nvrhi::ITexture *depthBounds = nullptr;
 
     bool operator==(const LightShaftVolumeBindings &other) const = default;
 
     bool Complete() const
     {
         return texture != nullptr && injection != nullptr && sampler != nullptr &&
-               noise3D != nullptr && noiseSamp != nullptr && occluderDepth != nullptr;
+               noise3D != nullptr && noiseSamp != nullptr &&
+               occluderDepth != nullptr && depthBounds != nullptr;
     }
 };
 
@@ -297,6 +299,22 @@ void EnsureVolumeFallbacksCleared(nvrhi::ICommandList *pCommandList,
     }
 }
 
+void EnsureDepthBoundsFallbackCleared(nvrhi::ICommandList *pCommandList,
+                                       const LightShaftVolumeBindings &b,
+                                       nvrhi::ITexture *depthBoundsFallback,
+                                       bool &depthBoundsFallbackCleared)
+{
+    if (b.depthBounds == depthBoundsFallback && !depthBoundsFallbackCleared)
+    {
+        const float defaultBounds[2] = { 0.0f, 1e6f };
+        pCommandList->writeTexture(depthBoundsFallback, 0, 0, defaultBounds, sizeof(defaultBounds),
+                                   sizeof(defaultBounds));
+        pCommandList->setTextureState(depthBoundsFallback, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        depthBoundsFallbackCleared = true;
+    }
+}
+
 }
 
 RhiRtGodRaysPass::RhiRtGodRaysPass() = default;
@@ -325,6 +343,12 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
 
         target.uniformSet = nullptr;
         target.uniformBuffer = nullptr;
+        target.lightShaftVolumeTexture = nullptr;
+        target.lightShaftInjectionTexture = nullptr;
+        target.lightShaftVolumeSampler = nullptr;
+        target.smokeNoiseTexture = nullptr;
+        target.smokeNoiseSampler = nullptr;
+        target.lightShaftDepthBoundsTexture = nullptr;
         target.occluderDepthTexture = nullptr;
         target.occluderDepthHandle = 0;
         std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
@@ -372,9 +396,12 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
     occluderDepthFallbackCleared = false;
     lightShaftVolumeFallback = nullptr;
     lightShaftVolumeFallbackSampler = nullptr;
+    lightShaftDepthBoundsFallback = nullptr;
+    lightShaftDepthBoundsFallbackCleared = false;
     lightShaftVolumeTexture = nullptr;
     lightShaftInjectionTexture = nullptr;
     lightShaftVolumeSampler = nullptr;
+    lightShaftDepthBoundsTexture = nullptr;
     smokeNoiseFallback = nullptr;
     smokeNoiseFallbackSampler = nullptr;
     smokeNoiseTexture = nullptr;
@@ -624,6 +651,7 @@ bool RhiRtGodRaysPass::CreateLightShaftLayoutsAndFallback()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(4));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(6));
         lightShaftVolumeLayout = device->createBindingLayout(desc);
     }
 
@@ -656,6 +684,11 @@ bool RhiRtGodRaysPass::CreateLightShaftLayoutsAndFallback()
         return false;
     }
 
+    return CreateLightShaftFallbackTextures();
+}
+
+bool RhiRtGodRaysPass::CreateLightShaftFallbackTextures()
+{
     nvrhi::TextureDesc desc;
     desc.dimension = nvrhi::TextureDimension::Texture3D;
     desc.format = nvrhi::Format::RGBA16_FLOAT;
@@ -706,12 +739,23 @@ bool RhiRtGodRaysPass::CreateLightShaftLayoutsAndFallback()
     occDesc.keepInitialState = true;
     occluderDepthFallback = rhi::createTexture(device, occDesc, "RhiRtGodRaysPass occluderDepth fallback");
 
-    if (lightShaftVolumeFallback == nullptr || lightShaftVolumeFallbackSampler == nullptr ||
-        lightShaftHistorySampler == nullptr || smokeNoiseFallback == nullptr ||
-        smokeNoiseFallbackSampler == nullptr || occluderDepthFallback == nullptr)
+    nvrhi::TextureDesc boundsDesc = occDesc;
+    boundsDesc.format = nvrhi::Format::RG32_FLOAT;
+    lightShaftDepthBoundsFallback = rhi::createTexture(device, boundsDesc, "RhiRtGodRaysPass depth bounds fallback");
+
+    const void *const required[] = {
+        lightShaftVolumeFallback.Get(), lightShaftVolumeFallbackSampler.Get(),
+        lightShaftHistorySampler.Get(), smokeNoiseFallback.Get(),
+        smokeNoiseFallbackSampler.Get(), occluderDepthFallback.Get(),
+        lightShaftDepthBoundsFallback.Get(),
+    };
+    for (const void *ptr : required)
     {
-        LogMessage(print, "Warning: RHI: failed to create the god-rays light-shaft volume fallback");
-        return false;
+        if (ptr == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the god-rays light-shaft volume fallback");
+            return false;
+        }
     }
 
     return true;
@@ -892,11 +936,12 @@ void RhiRtGodRaysPass::SetBlueNoiseTexture(nvrhi::ITexture *pBlueNoise)
 }
 
 void RhiRtGodRaysPass::SetLightShaftVolume(nvrhi::ITexture *pVolume, nvrhi::ITexture *pInjection,
-                                           nvrhi::ISampler *pVolumeSampler)
+                                           nvrhi::ISampler *pVolumeSampler, nvrhi::ITexture *pDepthBounds)
 {
     lightShaftVolumeTexture = pVolume;
     lightShaftInjectionTexture = pInjection;
     lightShaftVolumeSampler = pVolumeSampler;
+    lightShaftDepthBoundsTexture = pDepthBounds;
 }
 
 void RhiRtGodRaysPass::SetSmokeNoise(nvrhi::ITexture *pNoise3D, nvrhi::ISampler *pNoiseSampler)
@@ -946,6 +991,7 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target,
         PickOrFallback(smokeNoiseSampler, smokeNoiseFallbackSampler.Get()),
         pOccluderDepth,
         occluderHandle,
+        PickOrFallback(lightShaftDepthBoundsTexture, lightShaftDepthBoundsFallback.Get()),
     };
 
     if (!b.Complete())
@@ -961,6 +1007,7 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target,
         target.smokeNoiseSampler,
         target.occluderDepthTexture,
         target.occluderDepthHandle,
+        target.lightShaftDepthBoundsTexture,
     };
     if (target.lightShaftVolumeSet != nullptr && cached == b)
     {
@@ -970,6 +1017,8 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target,
     EnsureVolumeFallbacksCleared(pCommandList, b,
                                  lightShaftVolumeFallback.Get(), lightShaftVolumeFallbackCleared,
                                  smokeNoiseFallback.Get(), smokeNoiseFallbackCleared);
+    EnsureDepthBoundsFallbackCleared(pCommandList, b,
+                                     lightShaftDepthBoundsFallback.Get(), lightShaftDepthBoundsFallbackCleared);
     if (b.occluderDepth == occluderDepthFallback.Get())
     {
         EnsureOccluderDepthFallbackCleared(pCommandList);
@@ -988,6 +1037,7 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target,
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, b.noise3D));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(4, b.noiseSamp));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, b.occluderDepth));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, b.depthBounds));
     target.lightShaftVolumeSet = device->createBindingSet(setDesc, lightShaftVolumeLayout);
     if (target.lightShaftVolumeSet == nullptr)
     {
@@ -1002,6 +1052,7 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target,
     target.smokeNoiseSampler = b.noiseSamp;
     target.occluderDepthTexture = b.occluderDepth;
     target.occluderDepthHandle = b.occluderDepthHandle;
+    target.lightShaftDepthBoundsTexture = b.depthBounds;
     return true;
 }
 
@@ -2056,6 +2107,7 @@ void RhiRtGodRaysPass::ReleaseTarget(Target &target)
     target.lightShaftVolumeSampler = nullptr;
     target.smokeNoiseTexture = nullptr;
     target.smokeNoiseSampler = nullptr;
+    target.lightShaftDepthBoundsTexture = nullptr;
     target.occluderDepthTexture = nullptr;
     target.occluderDepthHandle = 0;
 
