@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -36,6 +37,54 @@ bool Require(bool condition, const char *message)
         return false;
     }
     return true;
+}
+
+bool VerifyWorkersExecuteOffMainThread(qray::rhi::RhiCommandRecorder &recorder, std::thread::id mainThread)
+{
+    struct WorkerProbe
+    {
+        std::thread::id mainThread;
+        std::atomic<bool> workerObserved{false};
+    };
+
+    WorkerProbe probe{};
+    probe.mainThread = mainThread;
+
+    std::array<qray::rhi::RhiCommandRecorder::Task, qray::rhi::RhiCommandRecorder::kMaxTasks> tasks = {};
+    tasks[0].userData = &probe;
+    tasks[0].fn = [](void *p) {
+        auto *state = static_cast<WorkerProbe *>(p);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        uint32_t spins = 0u;
+        while (!state->workerObserved.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            if ((++spins & 63u) == 0u)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
+        }
+    };
+
+    for (uint32_t i = 1u; i < qray::rhi::RhiCommandRecorder::kMaxTasks; ++i)
+    {
+        tasks[i].userData = &probe;
+        tasks[i].fn = [](void *p) {
+            auto *state = static_cast<WorkerProbe *>(p);
+            if (std::this_thread::get_id() != state->mainThread)
+            {
+                state->workerObserved.store(true, std::memory_order_release);
+            }
+        };
+    }
+
+    recorder.Dispatch(tasks.data(), qray::rhi::RhiCommandRecorder::kMaxTasks);
+    return Require(probe.workerObserved.load(std::memory_order_acquire),
+                   "enabled recorder executes tasks across worker threads");
 }
 
 bool TestWorkerCountAndEnableToggle()
@@ -96,19 +145,7 @@ bool TestWorkerCountAndEnableToggle()
         return false;
     }
 
-    bool sawWorkerThread = false;
-    for (uint32_t round = 0u; round < 32u && !sawWorkerThread; ++round)
-    {
-        recorder.Dispatch(tasks.data(), qray::rhi::RhiCommandRecorder::kMaxTasks);
-        for (uint32_t i = 1u; i < qray::rhi::RhiCommandRecorder::kMaxTasks; ++i)
-        {
-            if (ids[i] != mainThread)
-            {
-                sawWorkerThread = true;
-            }
-        }
-    }
-    return Require(sawWorkerThread, "enabled recorder executes tasks across worker threads");
+    return VerifyWorkersExecuteOffMainThread(recorder, mainThread);
 }
 
 bool TestDisjointWaveBurst()
