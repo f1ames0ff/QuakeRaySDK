@@ -128,6 +128,12 @@ static void TestPresentModes()
     Check(UsesPresentWait2(QR_PRESENT_MODE_ADAPTIVE), "Adaptive must use present wait");
     Check(!UsesPresentWait2(QR_PRESENT_MODE_MAILBOX), "Mailbox must not use present wait");
     Check(!UsesPresentWait2(QR_PRESENT_MODE_IMMEDIATE), "Immediate must not use present wait");
+
+    Check(WantsPresentWait2(true, 1, QR_PRESENT_MODE_ADAPTIVE, false), "Adaptive wants presentWait2 when FG is off");
+    Check(WantsPresentWait2(true, 1, QR_PRESENT_MODE_VSYNC, false), "VSync wants presentWait2 when FG is off");
+    Check(!WantsPresentWait2(true, 1, QR_PRESENT_MODE_ADAPTIVE, true), "Adaptive must disable presentWait2 when FG is active");
+    Check(!WantsPresentWait2(true, 1, QR_PRESENT_MODE_VSYNC, true), "VSync must disable presentWait2 when FG is active");
+    Check(!WantsPresentWait2(true, 0, QR_PRESENT_MODE_ADAPTIVE, false), "Zero latency disables presentWait2");
 }
 
 static void TestHdrSurfaceSelection()
@@ -188,6 +194,89 @@ static void TestHdrSurfaceSelection()
     };
     const auto autoScrgb = SelectSwapchainSurfaceFormat(scrgbOnly, std::size(scrgbOnly), QR_HDR_DISPLAY_MODE_AUTO);
     Check(autoScrgb.activeMode == QR_HDR_DISPLAY_MODE_SCRGB, "AUTO falls back to scRGB before SDR");
+
+    const auto fgSdrUnorm = SelectSwapchainSurfaceFormat(sdrOnly, std::size(sdrOnly), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgSdrUnorm.activeMode == QR_HDR_DISPLAY_MODE_OFF && !fgSdrUnorm.hdrSupported,
+          "FG SDR reports HDR inactive");
+    Check(fgSdrUnorm.surfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM &&
+          fgSdrUnorm.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+          "FG SDR prefers UNORM + sRGB nonlinear over SRGB");
+
+    const VkSurfaceFormatKHR unormRgba[] = {
+        { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    const auto fgRgbaUnorm = SelectSwapchainSurfaceFormat(unormRgba, std::size(unormRgba), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgRgbaUnorm.surfaceFormat.format == VK_FORMAT_R8G8B8A8_UNORM &&
+          fgRgbaUnorm.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+          "FG SDR supports R8G8B8A8_UNORM");
+
+    const VkSurfaceFormatKHR srgbOnly[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+    };
+    const auto fgSrgbFallback = SelectSwapchainSurfaceFormat(srgbOnly, std::size(srgbOnly), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgSrgbFallback.surfaceFormat.format == VK_FORMAT_B8G8R8A8_SRGB,
+          "FG SDR falls back to SRGB when no UNORM exists");
+
+    const auto fgHdrPq = SelectSwapchainSurfaceFormat(srgbOnly, std::size(srgbOnly), QR_HDR_DISPLAY_MODE_HDR10_PQ, true);
+    Check(fgHdrPq.activeMode == QR_HDR_DISPLAY_MODE_HDR10_PQ &&
+          fgHdrPq.surfaceFormat.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+          "FG HDR10_PQ stays preserved when preferUnormSdr is true");
+}
+
+static void TestPresentFpsTracker()
+{
+    PresentFpsTracker tracker;
+
+    Check(!tracker.ObserveFrames(0u, 1000).has_value(), "Zero completed frames must be ignored");
+    Check(!tracker.ObserveFrames(10u, 1000).has_value(), "First completion opens window without emitting FPS");
+    Check(!tracker.ObserveFrames(10u, 1000).has_value(), "Equal timestamp must not divide by zero");
+    Check(!tracker.ObserveFrames(10u, 900).has_value(), "Non-monotonic timestamp must not emit FPS");
+
+    tracker.Reset();
+    Check(!tracker.ObserveFrames(0u, 1000).has_value(), "Zero completed frames must be ignored after Reset");
+    for (int i = 0; i < 29; i++)
+    {
+        const uint64_t t = 1000000ull + static_cast<uint64_t>(i) * 16667ull;
+        Check(!tracker.ObserveFrames(1u, t).has_value(), "Sub-500 ms window must not emit FPS");
+    }
+    const std::optional<uint32_t> fps60 = tracker.ObserveFrames(1u, 1500000ull);
+    Check(fps60.has_value() && *fps60 == 600u, "30 frames over 500,000 us must report 60.0 FPS (600)");
+
+    Check(!tracker.ObserveFrames(1u, 1600000ull).has_value(), "New window under 500 ms must not emit immediately");
+
+    tracker.Reset();
+    Check(!tracker.ObserveMonotonicCount(100u, 2000000ull).has_value(), "Initial count must baseline cleanly");
+    Check(!tracker.ObserveMonotonicCount(100u, 2600000ull).has_value(), "Zero delta must return nullopt");
+    const std::optional<uint32_t> fps48 = tracker.ObserveMonotonicCount(148u, 3000000ull);
+    Check(fps48.has_value() && *fps48 == 480u, "48 presents over 1,000,000 us must report 48.0 FPS (480)");
+
+    Check(!tracker.ObserveMonotonicCount(5u, 3600000ull).has_value(), "Counter decrease must re-baseline cleanly");
+    const std::optional<uint32_t> fpsAfterRebaseline = tracker.ObserveMonotonicCount(35u, 4600000ull);
+    Check(fpsAfterRebaseline.has_value() && *fpsAfterRebaseline == 300u,
+          "30 presents over 1,000,000 us after re-baseline must report 30.0 FPS (300)");
+
+    tracker.Reset();
+    Check(!tracker.ObserveMonotonicCount(50u, 5000000ull).has_value(), "Reset must clear monotonic baseline");
+}
+
+static void TestEffectivePresentModeForFrameGeneration()
+{
+    const QrPresentMode modes[] = {
+        QR_PRESENT_MODE_MAILBOX,
+        QR_PRESENT_MODE_VSYNC,
+        QR_PRESENT_MODE_ADAPTIVE,
+        QR_PRESENT_MODE_IMMEDIATE,
+    };
+    for (const QrPresentMode m : modes)
+    {
+        Check(ResolveEffectivePresentMode(m, false) == m,
+              "Non-FG swapchain must preserve requested present mode");
+        Check(ResolveEffectivePresentMode(m, true) == QR_PRESENT_MODE_VSYNC,
+              "FG swapchain must enforce strict VSYNC regardless of requested present mode");
+    }
 }
 
 int main()
@@ -205,6 +294,8 @@ int main()
         TestExtensions();
         TestPresentModes();
         TestHdrSurfaceSelection();
+        TestPresentFpsTracker();
+        TestEffectivePresentModeForFrameGeneration();
         std::cout << "PASS: suboptimal episodes, 64 extension/order profiles and explicit present modes\n";
         return 0;
     }

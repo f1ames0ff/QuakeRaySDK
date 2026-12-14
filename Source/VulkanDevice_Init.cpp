@@ -53,6 +53,7 @@
 #include "GpuContextInternal.h"
 #include "Generated/ShaderCommonC.h"
 #include "LibraryConfig.h"
+#include "MlDeviceFeatures.h"
 #include "SamplerFilterPolicy.h"
 #include "SwapchainPolicy.h"
 #include "RHI/NvrhiContext.h"
@@ -431,6 +432,16 @@ void VulkanDevice::WireOpticalPassesToSkeleton()
     nvrhiFrameSkeleton->SetMotionBlurPass(rhiMotionBlurPass.get());
 }
 
+void VulkanDevice::InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *info)
+{
+    amdFsr = std::make_shared<FidelityFX::FSR>(device, physDevice->Get(), userPrint.get());
+    amdFrameGeneration = std::make_shared<FidelityFX::FrameGeneration>(
+        device, physDevice->Get(), queues, userPrint.get());
+    swapchain->SetFrameGeneration(amdFrameGeneration);
+    nvDlss = std::make_shared<DLSS>(
+        instance, device, physDevice->Get(), info->pAppGUID, libconfig.dlssValidation);
+}
+
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             const QrayGpuRequirements* pGpuRequirements )
     : instance( VK_NULL_HANDLE )
@@ -605,17 +616,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     rayStats            = std::make_shared<RayStats>(device, memAllocator);
 
-    amdFsr              = std::make_shared<FidelityFX::FSR>(
-        device,
-        physDevice->Get(),
-        userPrint.get());
-
-    nvDlss              = std::make_shared<DLSS>(
-        instance,
-        device,
-        physDevice->Get(),
-        info->pAppGUID,
-        libconfig.dlssValidation);
+    InitUpscalersAndFrameGeneration(info);
 
     shaderManager->Subscribe(decalManager);
     shaderManager->Subscribe(tonemapping);
@@ -845,6 +846,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             nvrhiFrameSkeleton->SetSurfaceStainPass(rhiSurfaceStainPass.get());
             nvrhiFrameSkeleton->SetLiquidWavePass(rhiLiquidWavePass.get());
+            nvrhiFrameSkeleton->SetFrameGeneration(amdFrameGeneration.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
             if (RhiSkyPass *skyPass = nvrhiFrameSkeleton->GetSkyPass())
@@ -905,8 +907,23 @@ VulkanDevice::~VulkanDevice()
     Destroy();
 }
 
+void VulkanDevice::DestroySwapchainAndFrameGeneration() noexcept
+{
+    if (amdFrameGeneration != nullptr)
+    {
+        amdFrameGeneration->DestroyFrameGenerationContext(false);
+    }
+    swapchain.reset();
+    amdFrameGeneration.reset();
+}
+
 void VulkanDevice::Destroy() noexcept
 {
+    if (amdFrameGeneration != nullptr)
+    {
+        amdFrameGeneration->WaitForPresents();
+    }
+
     if (device != VK_NULL_HANDLE)
         vkDeviceWaitIdle(device);
 
@@ -957,9 +974,9 @@ void VulkanDevice::Destroy() noexcept
 
     nvrhi.reset();
 
+    DestroySwapchainAndFrameGeneration();
     physDevice.reset();
     queues.reset();
-    swapchain.reset();
     cmdManager.reset();
     framebuffers.reset();
     tonemapping.reset();
@@ -1506,6 +1523,13 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
             deviceExtensions.push_back(required);
         }
     }
+
+    // FSR 4 / FG 4 (ML) optional features: enabled whenever supported, the FFX providers can only
+    // use what the VkDevice was created with.
+    MlDeviceFeatures mlFeatures;
+    EnableMlDeviceFeatures(physDevice->Get(), supportedDeviceExtensions, vulkan12Features, vulkan13Features,
+                           &physicalDeviceFeatures2.pNext, deviceExtensions, mlFeatures);
+    Print(DescribeMlDeviceFeatures(mlFeatures).c_str());
 
     enabledDeviceExtensions.clear();
     for (const char *n : deviceExtensions)

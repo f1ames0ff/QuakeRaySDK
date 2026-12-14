@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "Common.h"
+#include "FrameGenerationQueuePlan.h"
 
 namespace qray
 {
@@ -54,12 +55,23 @@ public:
     VkQueue GetCompute() const;
     VkQueue GetTransfer() const;
 
+    // The three extra queues the FFX frame-generation swapchain needs besides the graphics queue,
+    // reserved at device creation when the GPU has enough distinct queue slots. Invalid plan (and
+    // null queues) means frame generation cannot be offered on this device.
+    const FrameGenerationQueuePlan &GetFrameGenerationPlan() const { return frameGenerationPlan; }
+    VkQueue GetFrameGenerationPresent() const { return fgPresent; }
+    VkQueue GetFrameGenerationAsyncCompute() const { return fgAsyncCompute; }
+    VkQueue GetFrameGenerationImageAcquire() const { return fgImageAcquire; }
+
 private:
     struct QueueFamilyRequest
     {
         uint32_t index = 0;
         uint32_t count = 0;
     };
+
+    void MergeQueueFamilyRequest(uint32_t index, uint32_t count);
+    void ReserveFrameGenerationQueues(VkPhysicalDevice physDevice, VkSurfaceKHR surface);
 
     std::vector<VkQueueFamilyProperties> queueFamilyProperties;
     std::vector<QueueFamilyRequest> queueFamilyRequests;
@@ -75,6 +87,11 @@ private:
     VkQueue graphics;
     VkQueue compute;
     VkQueue transfer;
+
+    FrameGenerationQueuePlan frameGenerationPlan;
+    VkQueue fgPresent = VK_NULL_HANDLE;
+    VkQueue fgAsyncCompute = VK_NULL_HANDLE;
+    VkQueue fgImageAcquire = VK_NULL_HANDLE;
 };
 
 }

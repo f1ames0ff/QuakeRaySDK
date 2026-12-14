@@ -56,6 +56,7 @@ class RhiBloomPass;
 class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
+namespace FidelityFX { class FrameGeneration; }
 class RhiLensFlarePass;
 class RhiLiquidWavePass;
 class RhiMotionBlurPass;
@@ -116,6 +117,11 @@ struct FrameSubmissionSynchronization
 class NvrhiFrameSkeleton final : public ISwapchainDependency
 {
 public:
+    void SetFrameGeneration(FidelityFX::FrameGeneration *pFg) { frameGeneration = pFg; }
+    VkImage GetCurrentFgHudlessImage() const { return fgHudlessVkImages[fgHudlessSlot]; }
+    VkFormat GetFgHudlessFormat() const { return fgHudlessVkFormat; }
+    bool DidCaptureFgHudless() const { return fgHudlessCapturedThisFrame; }
+    void AdvanceFgHudlessSlot() { fgHudlessSlot = (fgHudlessSlot + 1) & 3u; }
     using PrintFunction = std::function<void(const char *)>;
 
     // The per-frame inputs of the rasterized sky, filled by the host from the same values the
@@ -247,6 +253,7 @@ public:
         uint64_t rasterParticlePointCopyBytes = 0;
         bool disableRasterization = false;
         bool renderUiOnly = false;
+        bool disableFrameGeneration = false;
         CpuFrameProfiler *cpuProfiler = nullptr;
         std::function<bool()> acquireSwapchainForPresent;
         std::function<void(QrayGpuFramePhase, nvrhi::ICommandList *, nvrhi::ITexture *,
@@ -704,6 +711,7 @@ private:
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);
     void RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                              const Swapchain *pSwapchain,
                               uint32_t frameIndex,
                               const SkyFrameInputs &sky,
                               bool filterEnabled,
@@ -1126,6 +1134,20 @@ private:
                                            const SkyFrameInputs &sky,
                                            const RhiRtGodRaysPass::Params &godRaysParams,
                                            bool pending);
+    void BeginFrameGenerationFrame();
+    void ConfigureFrameGenerationForFrame(const Swapchain *pSwapchain,
+                                          bool interpolate,
+                                          bool resetHistory);
+    void EnsureFrameGenerationConfiguredForFrame(const Swapchain *pSwapchain);
+    void PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
+                                      uint32_t frameIndex,
+                                      const SkyFrameInputs &sky,
+                                      bool resetHistory);
+    void CaptureFrameGenerationHudless(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       nvrhi::ITexture *hudlessAlbedo);
+    void CreateFrameGenerationHudlessResources(const Swapchain *pSwapchain);
 
     struct ParallelFrameState
     {
@@ -1164,6 +1186,7 @@ private:
         nvrhi::ITexture *albedo = nullptr;
         nvrhi::ITexture *backBuffer = nullptr;
         nvrhi::IFramebuffer *framebuffer = nullptr;
+        nvrhi::ResourceStates swapchainIdleState = nvrhi::ResourceStates::Present;
         bool traced = false;
         bool compose = false;
         bool allowScreenshot = false;
@@ -1309,6 +1332,15 @@ private:
 
     // One entry per swapchain image, indexed by the acquired image index.
     std::vector<nvrhi::TextureHandle> swapchainTextures;
+
+    FidelityFX::FrameGeneration *frameGeneration = nullptr;
+    nvrhi::TextureHandle fgHudlessTextures[4];
+    nvrhi::FramebufferHandle fgHudlessFramebuffers[4];
+    VkImage fgHudlessVkImages[4] = {};
+    VkFormat fgHudlessVkFormat = VK_FORMAT_UNDEFINED;
+    uint32_t fgHudlessSlot = 0;
+    bool fgHudlessCapturedThisFrame = false;
+    bool fgConfiguredThisFrame = false;
     std::vector<nvrhi::FramebufferHandle> swapchainFramebuffers;
 
     // Set when the pass cannot be used at all: the caller then has to keep the

@@ -62,6 +62,7 @@
 #include "../GlobalUniform.h"
 #include "../RenderResolutionHelper.h"
 #include "../Swapchain.h"
+#include "../FrameGeneration.h"
 #include "../Tonemapping.h"
 
 using namespace qray;
@@ -208,7 +209,7 @@ const RhiPresentParams PRESENT_PARAMS =
 
 // The constant buffer is written every frame, and up to two frames (the engine's pacing) plus the
 // swapchain's images can be in flight, so NVRHI keeps this many versions of it.
-const uint32_t PRESENT_PARAMS_VERSIONS = 4;
+const uint32_t PRESENT_PARAMS_VERSIONS = 8;
 
 constexpr uint32_t kLightShaftVolumeSizes[3][3] = {
     {  96u,  54u, 48u },
@@ -938,19 +939,28 @@ static float FillPresentHdrParams(nvrhi::Format pipelineColorFormat, bool traced
 {
     const bool isPq = pipelineColorFormat == nvrhi::Format::R10G10B10A2_UNORM;
     const bool isScrgb = pipelineColorFormat == nvrhi::Format::RGBA16_FLOAT;
+    const bool isUnormSdr = pipelineColorFormat == nvrhi::Format::RGBA8_UNORM ||
+                            pipelineColorFormat == nvrhi::Format::BGRA8_UNORM;
     const float paperWhite = std::max(hdrPaperWhiteNits, 80.0f);
     presentParams.exposure[0] = (isPq || isScrgb) ? paperWhite : PRESENT_PARAMS.exposure[0];
     presentParams.exposure[1] = traced ? 1.0f : 0.0f;
     presentParams.exposure[2] = needsDirectTexture ? 1.0f : 0.0f;
     if (compose)
     {
-        presentParams.exposure[3] = isScrgb ? 3.0f : (isPq ? 2.0f : 1.0f);
+        presentParams.exposure[3] = isUnormSdr ? 4.0f : (isScrgb ? 3.0f : (isPq ? 2.0f : 1.0f));
     }
     else
     {
-        presentParams.exposure[3] = isScrgb ? -3.0f : (isPq ? -2.0f : 0.0f);
+        presentParams.exposure[3] = isUnormSdr ? -4.0f : (isScrgb ? -3.0f : (isPq ? -2.0f : 0.0f));
     }
     return paperWhite;
+}
+
+static nvrhi::ResourceStates ResolveSwapchainIdleState(const Swapchain *pSwapchain)
+{
+    return (pSwapchain != nullptr && pSwapchain->IsFrameGenerationActive())
+        ? nvrhi::ResourceStates::ShaderResource
+        : nvrhi::ResourceStates::Present;
 }
 
 QrResult NvrhiFrameSkeleton::GetFrameReadbackRequirements(QrFrameReadbackFormat format,
@@ -985,6 +995,30 @@ QrResult NvrhiFrameSkeleton::GetFrameReadbackRequirements(QrFrameReadbackFormat 
     return QR_SUCCESS;
 }
 
+namespace
+{
+QrResult ValidateReadbackSourceDesc(const QrFrameReadbackInfo &info, const nvrhi::TextureDesc &desc)
+{
+    if (desc.width == 0 || desc.height == 0 || info.width != desc.width || info.height != desc.height)
+    {
+        return QR_FRAME_NOT_READY;
+    }
+
+    if (!IsReadbackSourceFormat(desc.format))
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    const uint64_t requiredRowPitch = uint64_t(desc.width) * 4u;
+    const uint64_t requiredSize = requiredRowPitch * desc.height;
+    if (info.rowPitch < requiredRowPitch || info.bufferSize < requiredSize)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    return QR_SUCCESS;
+}
+} // namespace
+
 QrResult NvrhiFrameSkeleton::RequestFrameReadback(uint32_t frameIndex,
                                                    const QrFrameReadbackInfo &info,
                                                    uint64_t &requestId)
@@ -1007,7 +1041,6 @@ QrResult NvrhiFrameSkeleton::RequestFrameReadback(uint32_t frameIndex,
     }
 
     ReadbackSlot &slot = readbackSlots[frameIndex];
-
     if (slot.queued || slot.pending)
     {
         return QR_READBACK_BUSY;
@@ -1019,23 +1052,10 @@ QrResult NvrhiFrameSkeleton::RequestFrameReadback(uint32_t frameIndex,
     }
 
     const nvrhi::TextureDesc &desc = swapchainTextures.front()->getDesc();
-
-    if (desc.width == 0 || desc.height == 0 || info.width != desc.width || info.height != desc.height)
+    const QrResult validateResult = ValidateReadbackSourceDesc(info, desc);
+    if (validateResult != QR_SUCCESS)
     {
-        return QR_FRAME_NOT_READY;
-    }
-
-    if (!IsReadbackSourceFormat(desc.format))
-    {
-        return QR_FEATURE_UNAVAILABLE;
-    }
-
-    const uint64_t requiredRowPitch = uint64_t(desc.width) * 4u;
-    const uint64_t requiredSize = requiredRowPitch * desc.height;
-
-    if (info.rowPitch < requiredRowPitch || info.bufferSize < requiredSize)
-    {
-        return QR_WRONG_ARGUMENT;
+        return validateResult;
     }
 
     slot.info = info;
@@ -3545,7 +3565,8 @@ bool NvrhiFrameSkeleton::RecordParallelTracedFrame(const Swapchain *pSwapchain,
 
     if (rtComposePass != nullptr)
     {
-        RecordComposeAndPost(commandList, frameIndex, sky, presentCtx.filterEnabledNow, presentCtx.resetHistory);
+        RecordComposeAndPost(
+            commandList, pSwapchain, frameIndex, sky, presentCtx.filterEnabledNow, presentCtx.resetHistory);
     }
 
     return RecordParallelComposeAndPresent(
@@ -3711,7 +3732,7 @@ void NvrhiFrameSkeleton::RecordPresentPassAndReadback(nvrhi::ICommandList *comma
     }
 
     commandList->beginTrackingTextureState(inputs.backBuffer, nvrhi::AllSubresources,
-                                           nvrhi::ResourceStates::Present);
+                                           inputs.swapchainIdleState);
     commandList->setTextureState(inputs.backBuffer, nvrhi::AllSubresources,
                                  nvrhi::ResourceStates::RenderTarget);
 
@@ -3736,7 +3757,7 @@ void NvrhiFrameSkeleton::RecordPresentPassAndReadback(nvrhi::ICommandList *comma
                                      nvrhi::ResourceStates::UnorderedAccess);
     }
     commandList->setTextureState(inputs.albedo, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-    commandList->setTextureState(inputs.backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
+    commandList->setTextureState(inputs.backBuffer, nvrhi::AllSubresources, inputs.swapchainIdleState);
     EndGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
 }
 
@@ -3777,6 +3798,7 @@ bool NvrhiFrameSkeleton::RecordParallelComposeAndPresent(const Swapchain *pSwapc
     }
     presentInputs.backBuffer = presentCtx.backBuffer;
     presentInputs.framebuffer = presentCtx.framebuffer;
+    presentInputs.swapchainIdleState = ResolveSwapchainIdleState(pSwapchain);
     presentInputs.traced = true;
     presentInputs.compose = (rtComposePass != nullptr);
     presentInputs.allowScreenshot = false;
@@ -3799,6 +3821,7 @@ bool NvrhiFrameSkeleton::RecordParallelComposeAndPresent(const Swapchain *pSwapc
         }
         state.pendingLists[state.pendingCount++] = commandList;
         presentCtx.slotCommitted = true;
+        EnsureFrameGenerationConfiguredForFrame(pSwapchain);
         frameContext->EndSlotBatch(
             frameIndex, state.pendingLists.data(), state.pendingCount,
             submission.semaphoreToWait, submission.semaphoreToSignal);
@@ -3848,6 +3871,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     bool resetWorldCaches = false;
     const bool resetHistory = ShouldResetHistory(sky, filterEnabledNow, resetWorldCaches);
     frameContext->BeginSlot(frameIndex, cpuProfiler);
+    BeginFrameGenerationFrame();
 
     nvrhi::ICommandList *commandList = frameContext->GetCommandList(frameIndex);
     assert(commandList != nullptr);
@@ -4200,7 +4224,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         if (rtComposePass != nullptr)
         {
             sceneRecording.Finish();
-            RecordComposeAndPost(commandList, frameIndex, sky, filterEnabled, resetHistory);
+            RecordComposeAndPost(commandList, pSwapchain, frameIndex, sky, filterEnabled, resetHistory);
         }
     }
 
@@ -4260,6 +4284,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     presentInputs.albedo = albedo;
     presentInputs.backBuffer = backBuffer;
     presentInputs.framebuffer = framebuffer;
+    presentInputs.swapchainIdleState = ResolveSwapchainIdleState(pSwapchain);
     presentInputs.traced = traced;
     presentInputs.compose = compose;
     presentInputs.allowScreenshot = true;
@@ -4280,6 +4305,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         assert(submission.semaphoreToWait != VK_NULL_HANDLE);
         assert(submission.semaphoreToSignal != VK_NULL_HANDLE);
         slotCommitted = true;
+        EnsureFrameGenerationConfiguredForFrame(pSwapchain);
         frameContext->EndSlot(frameIndex, submission.semaphoreToWait, submission.semaphoreToSignal);
     }
     UpdateHistoryTracking(sky, filterEnabledNow);
@@ -4619,7 +4645,145 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
 }
 
+void NvrhiFrameSkeleton::BeginFrameGenerationFrame()
+{
+    fgHudlessCapturedThisFrame = false;
+    fgConfiguredThisFrame = false;
+}
+
+void NvrhiFrameSkeleton::ConfigureFrameGenerationForFrame(const Swapchain *pSwapchain,
+                                                          bool interpolate,
+                                                          bool resetHistory)
+{
+    fgConfiguredThisFrame = true;
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() ||
+        pSwapchain == nullptr || !pSwapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+
+    const bool willCaptureHudless =
+        interpolate && fgHudlessFramebuffers[fgHudlessSlot] != nullptr;
+    const QrHdrDisplayStatus hdrStatus = pSwapchain->GetHdrDisplayStatus();
+    FidelityFX::FrameGenerationConfigureParams fgCfg;
+    fgCfg.swapchain     = pSwapchain->GetHandle();
+    fgCfg.hudlessImage  = willCaptureHudless ? GetCurrentFgHudlessImage() : VK_NULL_HANDLE;
+    fgCfg.hudlessFormat = GetFgHudlessFormat();
+    fgCfg.width         = pSwapchain->GetWidth();
+    fgCfg.height        = pSwapchain->GetHeight();
+    fgCfg.interpolate   = interpolate;
+    fgCfg.reset         = resetHistory;
+    fgCfg.hdrActive     = hdrStatus.hdrActive != 0;
+    fgCfg.hdrScRgb      = (hdrStatus.activeMode == QR_HDR_DISPLAY_MODE_SCRGB);
+    fgCfg.minLuminance  = 0.0f;
+    fgCfg.maxLuminance  = hdrStatus.peakBrightnessNits;
+    frameGeneration->ConfigureForPresent(fgCfg);
+}
+
+void NvrhiFrameSkeleton::EnsureFrameGenerationConfiguredForFrame(const Swapchain *pSwapchain)
+{
+    if (!fgConfiguredThisFrame)
+    {
+        ConfigureFrameGenerationForFrame(pSwapchain, false, true);
+    }
+}
+
+void NvrhiFrameSkeleton::PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
+                                                      uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
+                                                      bool resetHistory)
+{
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() ||
+        sky.uniform == nullptr || sky.renderResolution == nullptr)
+    {
+        return;
+    }
+
+    const VkCommandBuffer nativeCmd = static_cast<VkCommandBuffer>(
+        commandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
+    if (nativeCmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    const ShGlobalUniform *uniform = sky.uniform->GetData();
+    FidelityFX::FrameGenerationPrepareParams fgPrep;
+    fgPrep.cmd = nativeCmd;
+    fgPrep.frameIndex = frameIndex;
+    fgPrep.pFramebuffers = sky.framebuffers;
+    fgPrep.pRenderResolution = sky.renderResolution;
+    fgPrep.jitterOffset = QrFloat2D{ sky.jitter[0], sky.jitter[1] };
+    fgPrep.timeDelta = uniform->timeDelta;
+    fgPrep.nearPlane = sky.cameraNear;
+    fgPrep.farPlane = sky.cameraFar;
+    fgPrep.fovVerticalRad = sky.fovYRadians;
+    fgPrep.resetAccumulation = resetHistory;
+    // invView is column-major 4x4: col 0 = right, col 1 = up, col 2 = -forward, col 3 = position
+    fgPrep.cameraRight[0]    = uniform->invView[0];
+    fgPrep.cameraRight[1]    = uniform->invView[1];
+    fgPrep.cameraRight[2]    = uniform->invView[2];
+    fgPrep.cameraUp[0]       = uniform->invView[4];
+    fgPrep.cameraUp[1]       = uniform->invView[5];
+    fgPrep.cameraUp[2]       = uniform->invView[6];
+    fgPrep.cameraForward[0]  = -uniform->invView[8];
+    fgPrep.cameraForward[1]  = -uniform->invView[9];
+    fgPrep.cameraForward[2]  = -uniform->invView[10];
+    fgPrep.cameraPosition[0] = uniform->invView[12];
+    fgPrep.cameraPosition[1] = uniform->invView[13];
+    fgPrep.cameraPosition[2] = uniform->invView[14];
+    commandList->commitBarriers();
+    frameGeneration->PrepareFrame(fgPrep);
+}
+
+void NvrhiFrameSkeleton::CaptureFrameGenerationHudless(nvrhi::ICommandList *commandList,
+                                                       uint32_t frameIndex,
+                                                       const SkyFrameInputs &sky,
+                                                       nvrhi::ITexture *hudlessAlbedo)
+{
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() || sky.renderUiOnly ||
+        sky.disableFrameGeneration || fgHudlessFramebuffers[fgHudlessSlot] == nullptr ||
+        hudlessAlbedo == nullptr)
+    {
+        return;
+    }
+
+    nvrhi::ITexture *hudlessTarget = fgHudlessTextures[fgHudlessSlot].Get();
+    if (hudlessTarget == nullptr ||
+        !PreparePresentBindingSet(frameIndex, hudlessAlbedo, presentDirectDummyTexture.Get()))
+    {
+        return;
+    }
+
+    RhiPresentParams presentParams = PRESENT_PARAMS;
+    FillPresentHdrParams(pipelineColorFormat, true, false, true, sky.hdrPaperWhiteNits, presentParams);
+    rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
+    if (commandList->getTextureSubresourceState(hudlessAlbedo, 0, 0) == nvrhi::ResourceStates::Unknown)
+    {
+        commandList->beginTrackingTextureState(hudlessAlbedo, nvrhi::AllSubresources,
+                                               nvrhi::ResourceStates::UnorderedAccess);
+    }
+    commandList->setTextureState(hudlessTarget, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::RenderTarget);
+    nvrhi::GraphicsState state;
+    state.pipeline = pipeline;
+    state.framebuffer = fgHudlessFramebuffers[fgHudlessSlot];
+    state.viewport.addViewportAndScissorRect(nvrhi::Viewport(
+        float(hudlessTarget->getDesc().width), float(hudlessTarget->getDesc().height)));
+    state.addBindingSet(presentBindingSets[frameIndex]);
+    commandList->setGraphicsState(state);
+    nvrhi::DrawArguments args;
+    args.vertexCount = 3;
+    commandList->draw(args);
+    fgHudlessCapturedThisFrame = true;
+    commandList->setTextureState(hudlessTarget, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::ShaderResource);
+    commandList->setTextureState(hudlessAlbedo, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::UnorderedAccess);
+    commandList->commitBarriers();
+}
+
 void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                                              const Swapchain *pSwapchain,
                                               uint32_t frameIndex,
                                               const SkyFrameInputs &sky,
                                               bool filterEnabled,
@@ -4627,10 +4791,21 @@ void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
 {
     RecordComposePass(commandList, frameIndex, sky, filterEnabled);
     RecordUpscale(commandList, frameIndex, sky, resetHistory);
+    const bool interpolateFg = !sky.renderUiOnly && !sky.disableFrameGeneration;
+    ConfigureFrameGenerationForFrame(pSwapchain, interpolateFg, resetHistory);
+    if (interpolateFg)
+    {
+        PrepareFrameGenerationInputs(commandList, frameIndex, sky, resetHistory);
+    }
     ResetPostEffectLastOutput(postEffectPass, frameIndex);
     RecordPostEffects(commandList, frameIndex, sky);
-    RenderUi(commandList, frameIndex, sky,
-             ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex));
+    nvrhi::ITexture *const composeOrPostTexture =
+        ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex);
+    if (interpolateFg)
+    {
+        CaptureFrameGenerationHudless(commandList, frameIndex, sky, composeOrPostTexture);
+    }
+    RenderUi(commandList, frameIndex, sky, composeOrPostTexture);
     RenderPostUi(commandList, frameIndex, sky);
 }
 
@@ -4718,7 +4893,7 @@ void NvrhiFrameSkeleton::RecordUpscale(nvrhi::ICommandList *commandList,
     bool upscaledByFsr = false;
 
     if (fsrPass != nullptr && fsrPass->IsCreated() && sky.renderResolution != nullptr &&
-        uniform != nullptr && sky.renderResolution->IsAmdFsr3Enabled())
+        uniform != nullptr && sky.renderResolution->IsAmdFsrEnabled())
     {
         RhiFsrPass::RenderParams fsrParams;
         fsrParams.pCommandList = commandList;
@@ -4947,6 +5122,10 @@ nvrhi::Format NvrhiFrameSkeleton::ConvertSurfaceFormat(VkFormat format)
 {
     switch (format)
     {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            return nvrhi::Format::RGBA8_UNORM;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return nvrhi::Format::BGRA8_UNORM;
         case VK_FORMAT_R8G8B8A8_SRGB:
             return nvrhi::Format::SRGBA8_UNORM;
         case VK_FORMAT_B8G8R8A8_SRGB:
@@ -5205,6 +5384,38 @@ bool NvrhiFrameSkeleton::CreatePipeline(nvrhi::Format colorFormat)
     return true;
 }
 
+void NvrhiFrameSkeleton::CreateFrameGenerationHudlessResources(const Swapchain *pSwapchain)
+{
+    fgHudlessVkFormat = pSwapchain->GetSurfaceFormat();
+    if (!pSwapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+
+    nvrhi::TextureDesc hudlessDesc;
+    hudlessDesc.width = pSwapchain->GetWidth();
+    hudlessDesc.height = pSwapchain->GetHeight();
+    hudlessDesc.format = pipelineColorFormat;
+    hudlessDesc.isRenderTarget = true;
+    hudlessDesc.isUAV = false;
+    hudlessDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    hudlessDesc.keepInitialState = true;
+    hudlessDesc.debugName = "FG HUDLessColor";
+    for (uint32_t slot = 0; slot < 4; slot++)
+    {
+        fgHudlessTextures[slot] = device->createTexture(hudlessDesc);
+        if (fgHudlessTextures[slot] != nullptr)
+        {
+            fgHudlessVkImages[slot] = static_cast<VkImage>(
+                fgHudlessTextures[slot]->getNativeObject(nvrhi::ObjectTypes::VK_Image).pointer);
+            nvrhi::FramebufferDesc fbDesc;
+            fbDesc.addColorAttachment(fgHudlessTextures[slot]);
+            fgHudlessFramebuffers[slot] = device->createFramebuffer(fbDesc);
+        }
+    }
+    fgHudlessSlot = 0;
+}
+
 bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
 {
     nvrhi::TextureDesc textureDesc;
@@ -5217,6 +5428,8 @@ bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
     textureDesc.sampleCount = 1;
     textureDesc.isRenderTarget = true;
     textureDesc.debugName = "Swapchain image (RHI frame skeleton)";
+
+    CreateFrameGenerationHudlessResources(pSwapchain);
 
     std::vector<nvrhi::TextureHandle> newTextures;
     std::vector<nvrhi::FramebufferHandle> newFramebuffers;
@@ -5393,6 +5606,13 @@ void NvrhiFrameSkeleton::ReleaseOverlayAndParticleTargets()
 
 void NvrhiFrameSkeleton::DestroySwapchainResources()
 {
+    for (uint32_t slot = 0; slot < 4; slot++)
+    {
+        fgHudlessFramebuffers[slot] = nullptr;
+        fgHudlessTextures[slot] = nullptr;
+        fgHudlessVkImages[slot] = VK_NULL_HANDLE;
+    }
+    fgHudlessVkFormat = VK_FORMAT_UNDEFINED;
     DestroyFrameReadback();
 
     std::lock_guard<std::mutex> lock(readbackMutex);

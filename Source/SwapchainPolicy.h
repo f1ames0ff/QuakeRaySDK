@@ -20,13 +20,13 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
-
-#include <qray/qray.h>
 
 #include <qray/qray.h>
 
@@ -44,10 +44,98 @@ inline std::optional<VkPresentModeKHR> TryMapPresentMode(QrPresentMode mode) noe
     }
 }
 
+inline QrPresentMode ResolveEffectivePresentMode(QrPresentMode requestedMode,
+                                                 bool useFrameGeneration) noexcept
+{
+    return useFrameGeneration ? QR_PRESENT_MODE_VSYNC : requestedMode;
+}
+
 inline bool UsesPresentWait2(QrPresentMode mode) noexcept
 {
     return mode == QR_PRESENT_MODE_VSYNC || mode == QR_PRESENT_MODE_ADAPTIVE;
 }
+
+inline bool WantsPresentWait2(bool surfacePresentWait2Supported,
+                              uint64_t maxFrameLatency,
+                              QrPresentMode mode,
+                              bool useFrameGeneration) noexcept
+{
+    return !useFrameGeneration && surfacePresentWait2Supported && maxFrameLatency > 0 && UsesPresentWait2(mode);
+}
+
+/** Tracks presented frames per 500 ms window from explicit completions or a monotonic present counter. */
+class PresentFpsTracker
+{
+public:
+    static constexpr uint64_t kWindowUs = 500000;
+
+    void Reset() noexcept
+    {
+        sampleStartUs = 0;
+        sampleFrames = 0;
+        hasMonotonicCount = false;
+        lastMonotonicCount = 0;
+    }
+
+    std::optional<uint32_t> ObserveFrames(uint32_t completedFrames, uint64_t nowUs) noexcept
+    {
+        if (completedFrames == 0)
+        {
+            return std::nullopt;
+        }
+        if (sampleStartUs == 0)
+        {
+            sampleStartUs = nowUs;
+        }
+        sampleFrames += completedFrames;
+
+        if (nowUs <= sampleStartUs)
+        {
+            return std::nullopt;
+        }
+
+        const uint64_t elapsedUs = nowUs - sampleStartUs;
+        if (elapsedUs < kWindowUs)
+        {
+            return std::nullopt;
+        }
+
+        const double fps = static_cast<double>(sampleFrames) * 1000000.0 / static_cast<double>(elapsedUs);
+        const uint32_t fpsX10 = static_cast<uint32_t>(std::clamp(fps * 10.0, 0.0, 99999.0));
+        sampleStartUs = nowUs;
+        sampleFrames = 0;
+        return fpsX10;
+    }
+
+    std::optional<uint32_t> ObserveMonotonicCount(uint64_t totalPresents, uint64_t nowUs) noexcept
+    {
+        if (!hasMonotonicCount || totalPresents < lastMonotonicCount)
+        {
+            hasMonotonicCount = true;
+            lastMonotonicCount = totalPresents;
+            sampleStartUs = nowUs;
+            sampleFrames = 0;
+            return std::nullopt;
+        }
+
+        const uint64_t delta = totalPresents - lastMonotonicCount;
+        lastMonotonicCount = totalPresents;
+        if (delta == 0)
+        {
+            return std::nullopt;
+        }
+
+        const uint32_t clamped = static_cast<uint32_t>(
+            std::min<uint64_t>(delta, std::numeric_limits<uint32_t>::max()));
+        return ObserveFrames(clamped, nowUs);
+    }
+
+private:
+    uint64_t sampleStartUs = 0;
+    uint64_t sampleFrames = 0;
+    bool     hasMonotonicCount = false;
+    uint64_t lastMonotonicCount = 0;
+};
 
 class SwapchainRecreateState
 {
@@ -192,27 +280,49 @@ inline bool HasHdrSurfaceSupport(const VkSurfaceFormatKHR *formats, size_t count
                                   VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT).has_value();
 }
 
-inline VkSurfaceFormatKHR SelectSdrSurfaceFormat(const VkSurfaceFormatKHR *formats, size_t count)
+inline std::optional<VkSurfaceFormatKHR> FindPreferredSurfaceFormatList(
+    const VkSurfaceFormatKHR *formats, size_t count, const VkFormat (&wanted)[2])
 {
-    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    for (const VkFormat fmt : wanted)
     {
-        if (const auto match = FindSurfaceFormatExact(formats, count, wanted, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
+        if (const auto match = FindSurfaceFormatExact(formats, count, fmt, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
         {
             return *match;
         }
     }
-    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    for (const VkFormat fmt : wanted)
     {
-        if (const auto match = FindSurfaceFormatAnySpace(formats, count, wanted))
+        if (const auto match = FindSurfaceFormatAnySpace(formats, count, fmt))
         {
             return *match;
         }
+    }
+    return std::nullopt;
+}
+
+inline VkSurfaceFormatKHR SelectSdrSurfaceFormat(
+    const VkSurfaceFormatKHR *formats, size_t count, bool preferUnorm = false)
+{
+    static constexpr VkFormat UNORM_FORMATS[2] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+    static constexpr VkFormat SRGB_FORMATS[2]  = { VK_FORMAT_R8G8B8A8_SRGB,  VK_FORMAT_B8G8R8A8_SRGB };
+
+    if (preferUnorm)
+    {
+        if (const auto match = FindPreferredSurfaceFormatList(formats, count, UNORM_FORMATS))
+        {
+            return *match;
+        }
+    }
+    if (const auto match = FindPreferredSurfaceFormatList(formats, count, SRGB_FORMATS))
+    {
+        return *match;
     }
     return formats[0];
 }
 
 inline SwapchainFormatSelection SelectSwapchainSurfaceFormat(
-    const VkSurfaceFormatKHR *formats, size_t count, QrHdrDisplayMode requestedMode)
+    const VkSurfaceFormatKHR *formats, size_t count, QrHdrDisplayMode requestedMode,
+    bool preferUnormSdr = false)
 {
     SwapchainFormatSelection result{};
     if (formats == nullptr || count == 0)
@@ -243,7 +353,7 @@ inline SwapchainFormatSelection SelectSwapchainSurfaceFormat(
         return result;
     }
 
-    result.surfaceFormat = SelectSdrSurfaceFormat(formats, count);
+    result.surfaceFormat = SelectSdrSurfaceFormat(formats, count, preferUnormSdr);
     result.activeMode = QR_HDR_DISPLAY_MODE_OFF;
     return result;
 }

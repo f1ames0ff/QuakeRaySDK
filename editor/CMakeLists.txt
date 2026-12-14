@@ -147,15 +147,19 @@ if(QR_GGML_SOURCE_DIR AND EXISTS "${QR_GGML_SOURCE_DIR}/CMakeLists.txt")
 endif()
 
 if(WIN32)
-    list(APPEND QR_EDITOR_DEPLOY_COMMANDS
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${QR_FFX_VK_RUNTIME_DLL}"
-            "$<TARGET_FILE_DIR:quakerayeditor>/amd_fidelityfx_vk.dll")
+    if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+        list(APPEND QR_EDITOR_DEPLOY_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:quakerayeditor>/amd_fidelityfx_vk.dll")
+    endif()
 else()
-    list(APPEND QR_EDITOR_DEPLOY_COMMANDS
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${QR_FFX_VK_SO}"
-            "$<TARGET_FILE_DIR:quakerayeditor>/libamd_fidelityfx_vk.so")
+    if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+        list(APPEND QR_EDITOR_DEPLOY_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:quakerayeditor>/libamd_fidelityfx_vk.so")
+    endif()
 endif()
 
 if(QR_EDITOR_SHADER_DIR AND EXISTS "${QR_EDITOR_SHADER_DIR}")
