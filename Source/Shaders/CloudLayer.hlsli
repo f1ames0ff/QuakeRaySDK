@@ -16,6 +16,8 @@
 //
 
 static const float CLOUD_EXTINCTION = 9.5;
+static const float CLOUD_VIEW_EXTINCTION_MUL = 3.0;
+static const float CLOUD_TRANSMITTANCE_CUTOFF = 0.004;
 static const float CLOUD_LIGHT_CONE = 0.15;
 static const int   CLOUD_SUN_STEPS_MAX = 64;
 static const int   CLOUD_SHADOW_STEPS = 24;
@@ -349,6 +351,16 @@ float cloudOpticalDepth(CloudLayer layer, float column)
     return column * layer.density * CLOUD_EXTINCTION / layer.thickness;
 }
 
+float cloudViewOpticalDepth(CloudLayer layer, float column)
+{
+    return cloudOpticalDepth(layer, column) * CLOUD_VIEW_EXTINCTION_MUL;
+}
+
+float cloudFinalizeTransmittance(float rawTransmittance)
+{
+    return saturate((rawTransmittance - CLOUD_TRANSMITTANCE_CUTOFF) / (1.0 - CLOUD_TRANSMITTANCE_CUTOFF));
+}
+
 float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 dir,
                                       Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
                                       Texture2D<float4> weatherTex, SamplerState noiseSampler)
@@ -379,7 +391,7 @@ float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 di
         float d = cloudDensity3D(layer, pSample, h, true, shapeTex, detailTex, weatherTex, noiseSampler);
         if (d > 1.0e-3)
         {
-            tau += cloudOpticalDepth(layer, d) * step;
+            tau += cloudViewOpticalDepth(layer, d) * step;
             if (tau > 10.0)
             {
                 return 0.0;
@@ -389,7 +401,7 @@ float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 di
         step *= GROWTH;
     }
 
-    return exp(-tau);
+    return cloudFinalizeTransmittance(exp(-tau));
 }
 
 // High-altitude planar ice-crystal cirrus layer evaluated with 3D LUT domain-warped wisps.
@@ -442,7 +454,7 @@ float4 evalCirrusCloudLayer(float3 dir,
     float thresh = lerp(0.22, 0.74, clamp(coverage, 0.0, 0.99));
     float alphaBase = smoothstep(thresh, min(thresh + 0.24, 0.995), wispField);
     alphaBase = alphaBase * alphaBase * (3.0 - 2.0 * alphaBase);
-    float cirrusAlpha = saturate(alphaBase * clamp(density, 0.0, 2.5) * horizonFade * 0.65);
+    float cirrusAlpha = saturate(alphaBase * clamp(density, 0.0, 4.0) * horizonFade);
     if (cirrusAlpha <= 1.0e-4)
     {
         return float4(0.0, 0.0, 0.0, 1.0);

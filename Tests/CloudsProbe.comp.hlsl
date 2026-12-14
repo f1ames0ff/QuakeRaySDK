@@ -31,10 +31,17 @@
 [[vk::binding(1, 8)]] TextureCube<float4> skyEnvCube;
 [[vk::binding(2, 8)]] SamplerState skySampler;
 
-float evalProbeStarPeak(float3 baseDir, float3 axisU, float3 axisV, float3 envRgb, float envAlpha)
+float evalProbeStarPeak(float3 baseDir, float3 axisU, float3 axisV,
+                        float3 envRgb, float envAlpha, float atmoStarSuppress = 1.0)
 {
+    float starCloudTrans = evalProceduralStarCloudTransmittance(envAlpha);
+    if (starCloudTrans <= 0.001)
+    {
+        return 0.0;
+    }
     float localStarVis = evalProceduralLocalStarVisibility(
-        envRgb, envAlpha, globalUniform.skyColorMultiplier, globalUniform.proceduralSkyStarParams.x);
+        envRgb, envAlpha, globalUniform.skyColorMultiplier,
+        globalUniform.proceduralSkyStarParams.x, atmoStarSuppress);
     if (localStarVis <= 0.002)
     {
         return 0.0;
@@ -51,7 +58,7 @@ float evalProbeStarPeak(float3 baseDir, float3 axisU, float3 axisV, float3 envRg
             float3 s = evalProceduralStarfield(d, localStarVis, globalUniform.proceduralSkyStarParams.y,
                                                globalUniform.proceduralSkyStarParams.z,
                                                globalUniform.proceduralSkyStarParams.w, 0.00075);
-            s *= viewTrans * envAlpha * globalUniform.skyColorMultiplier;
+            s *= viewTrans * starCloudTrans * globalUniform.skyColorMultiplier;
             peak = max(peak, max(s.r, max(s.g, s.b)));
         }
     }
@@ -173,4 +180,31 @@ void main()
         ringShadRgb.r,
         evalPlanetRingPattern(1.60, 1.35, 2.35, 0.005),
         evalPlanetRingPattern(1.93, 1.35, 2.35, 0.005));
+
+    const float3 cosmicEnvRgb = float3(0.6, 0.25, 0.5);
+    const float3 zenithAxisU = float3(1.0, 0.0, 0.0);
+    const float3 zenithAxisV = float3(0.0, 1.0, 0.0);
+    probeOutput[8] = float4(
+        evalProbeStarPeak(zenithDir, zenithAxisU, zenithAxisV, cosmicEnvRgb, 1.0, 0.0),
+        evalProbeStarPeak(zenithDir, zenithAxisU, zenithAxisV, cosmicEnvRgb, 0.10, 0.0),
+        evalProbeStarPeak(zenithDir, zenithAxisU, zenithAxisV, cosmicEnvRgb, 0.015, 0.0),
+        evalProbeStarPeak(zenithDir, zenithAxisU, zenithAxisV, cosmicEnvRgb, 0.50, 0.0));
+
+    const float3 customDir = dot(globalUniform.skyColorDefault.xyz, globalUniform.skyColorDefault.xyz) > 0.01
+        ? normalize(globalUniform.skyColorDefault.xyz)
+        : sunDir;
+    const float3 camWorldPos = globalUniform.cameraPosition.xyz;
+    const float3 shaftBot = camWorldPos + float3(0.0, 0.0, globalUniform.cloudLayerMotion.y);
+    const float3 shaftMid = shaftBot + float3(0.0, 0.0, 0.5 * globalUniform.cloudLayerMotion.z);
+    const float3 shaftAbove = shaftBot + float3(0.0, 0.0, 1.1 * globalUniform.cloudLayerMotion.z);
+    probeOutput[9] = float4(
+        getCloudSunTransmittance(camWorldPos, customDir, false),
+        getCloudSunTransmittance(camWorldPos, customDir, true),
+        getCloudSunTransmittance(shaftAbove, customDir, true),
+        getCloudSunTransmittance(shaftMid, customDir, true));
+    probeOutput[10] = float4(
+        evalProceduralSunCloudTransmittance(1.0),
+        evalProceduralSunCloudTransmittance(0.5),
+        evalProceduralSunCloudTransmittance(0.3),
+        evalProceduralSunCloudTransmittance(0.08));
 }

@@ -132,6 +132,8 @@ public:
                 uint32_t quality = 2);
 
     static std::array<float, 4> MakeShadowPlacement(const LayerParams &params);
+    static std::array<float, 4> MakeShadowPlacement(const LayerParams &params,
+                                                    const ShadowParams &shadowParams);
     std::array<float, 4> ResolveShadowPlacement(const LayerParams &params,
                                                 const ShadowParams &shadowParams,
                                                 uint32_t requestedQuality = 2) const;

@@ -33,9 +33,17 @@ float getCloudSunTransmittance(float3 worldPos, float3 sunDir, bool extendShadow
     }
     const float4 layer = globalUniform.cloudLayerMotion;
     float height = (worldPos.z - globalUniform.cameraPosition.z - layer.y) / max(layer.z, 0.025);
-    float visibility = extendShadow
-        ? exp(-cloudShadowTauNear(cloudShadowVolume, cloudShadowVolume_Sampler, worldPos, sunDir, placement, height))
-        : cloudShadowTransmittance(cloudShadowVolume, cloudShadowVolume_Sampler, worldPos, sunDir, placement, height);
+    float visibility = 1.0;
+    if (extendShadow)
+    {
+        float tau = cloudShadowTauNear(cloudShadowVolume, cloudShadowVolume_Sampler, worldPos, sunDir, placement, height);
+        float rawVis = exp(-tau * CLOUD_SHADOW_SHAFT_EXTINCTION_MUL);
+        visibility = saturate((rawVis - CLOUD_SHADOW_SHAFT_CUTOFF) / (1.0 - CLOUD_SHADOW_SHAFT_CUTOFF));
+    }
+    else
+    {
+        visibility = cloudShadowTransmittance(cloudShadowVolume, cloudShadowVolume_Sampler, worldPos, sunDir, placement, height);
+    }
     return lerp(1.0, visibility, clamp(layer.w, 0.0, 1.0));
 }
 #endif

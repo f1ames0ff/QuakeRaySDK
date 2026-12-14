@@ -146,90 +146,251 @@ float3 evalAlienVoidBackdrop(float3 dir, float scale, float3 seedOff,
     return eldritch;
 }
 
-float3 evalDeepGalaxyCell(float3 dir, float3 seedOff, float gridN,
-                          float3 coreCol, float3 armCol)
+float galaxySmoothWindow(float rNorm)
 {
-    float3 absDir = abs(dir);
-    float maxAxis = max(absDir.x, max(absDir.y, absDir.z));
-    float2 cubeUV;
-    float faceId;
-    if (absDir.x >= absDir.y && absDir.x >= absDir.z)
-    {
-        cubeUV = float2(dir.y, dir.z) / max(absDir.x, 1.0e-4);
-        faceId = dir.x > 0.0 ? 0.0 : 1.0;
-    }
-    else if (absDir.y >= absDir.z)
-    {
-        cubeUV = float2(dir.x, dir.z) / max(absDir.y, 1.0e-4);
-        faceId = dir.y > 0.0 ? 2.0 : 3.0;
-    }
-    else
-    {
-        cubeUV = float2(dir.x, dir.y) / max(absDir.z, 1.0e-4);
-        faceId = dir.z > 0.0 ? 4.0 : 5.0;
-    }
-
-    float2 gridPos = ((atan(cubeUV) / 0.78539816) * 0.5 + 0.5) * gridN;
-    float2 baseCell = floor(gridPos);
-    float3 total = (float3)0.0;
-
-    for (int oy = -1; oy <= 1; oy++)
-    {
-        for (int ox = -1; ox <= 1; ox++)
-        {
-            float2 cell = baseCell + float2(float(ox), float(oy));
-            if (cell.x < 0.0 || cell.x >= gridN || cell.y < 0.0 || cell.y >= gridN)
-            {
-                continue;
-            }
-            float3 h0 = celestialHash33(float3(cell, faceId * 23.0 + gridN) + seedOff * 3.7);
-            if (h0.x > 0.42)
-            {
-                continue;
-            }
-            float3 h1 = celestialHash33(float3(cell + 11.3, faceId * 17.0 + gridN) + seedOff * 1.9);
-            float2 cellW = ((cell + 0.25 + 0.5 * h1.xy) / gridN) * 2.0 - 1.0;
-            float2 uv = tan(cellW * 0.78539816);
-            float3 centerVec = absDir.x >= absDir.y && absDir.x >= absDir.z
-                ? float3(dir.x > 0.0 ? 1.0 : -1.0, uv.x, uv.y)
-                : (absDir.y >= absDir.z
-                    ? float3(uv.x, dir.y > 0.0 ? 1.0 : -1.0, uv.y)
-                    : float3(uv.x, uv.y, dir.z > 0.0 ? 1.0 : -1.0));
-            float3 cDir = normalize(centerVec);
-
-            float3 helper = abs(cDir.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-            float3 tU = normalize(cross(helper, cDir));
-            float3 tV = cross(cDir, tU);
-            float ang = h0.y * 6.2831853;
-            float2 d = float2(dot(dir - cDir, tU), dot(dir - cDir, tV));
-            float2 rot = float2(d.x * cos(ang) - d.y * sin(ang), d.x * sin(ang) + d.y * cos(ang));
-            float tilt = lerp(0.32, 0.92, h0.z);
-            rot.y /= tilt;
-
-            float gRadius = (0.045 + 0.055 * h1.z) / sqrt(max(gridN * 0.14, 1.0));
-            float r = length(rot) / gRadius;
-            if (r > 2.4)
-            {
-                continue;
-            }
-            float phi = atan2(rot.y, rot.x);
-            float spiral = 0.5 + 0.5 * cos(2.0 * phi - log(max(r, 0.05)) * 4.2 + h1.x * 6.28);
-            float core = exp(-r * r * 5.2);
-            float disc = exp(-r * 1.8) * (0.35 + 0.65 * pow(spiral, 1.4));
-            total += coreCol * (core * 1.4) + armCol * (disc * 0.85);
-        }
-    }
-    return total + maxAxis * 0.0;
+    float t = saturate(1.0 - rNorm);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-float3 evalDeepGalaxiesBackdrop(float3 dir, float scale, float3 seedOff,
+void evalSingleGalaxy(float3 dir,
+                      float3 cDir,
+                      float gRadius,
+                      float texelRad,
+                      float3 h0,
+                      float3 h1,
+                      float3 h2,
+                      float detailLevel,
+                      float3 coreCol,
+                      float3 armCol,
+                      out float3 outRadiance,
+                      out float outOpacity)
+{
+    outRadiance = (float3)0.0;
+    outOpacity = 0.0;
+
+    float3 helper = abs(cDir.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    float3 tU = normalize(cross(helper, cDir));
+    float3 tV = cross(cDir, tU);
+    float2 d = float2(dot(dir, tU), dot(dir, tV));
+    if (dot(d, d) >= gRadius * gRadius)
+    {
+        return;
+    }
+
+    float ang = h2.x * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 rot = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+
+    float resolvedDetail = detailLevel * saturate((gRadius / max(texelRad, 1.0e-5) - 3.0) / 8.0);
+    float texelInDisk = texelRad / max(gRadius, 1.0e-4);
+
+    float morphRand = h0.y;
+    bool isElliptical = morphRand < 0.20;
+    float baseMinTilt = isElliptical ? 0.52 : lerp(0.42, 0.22, resolvedDetail);
+    float minTilt = max(baseMinTilt, min(0.82, texelInDisk * 3.0));
+    float tilt = lerp(minTilt, 0.96, pow(h2.y, 0.85));
+
+    float2 diskP = float2(rot.x, rot.y / tilt) / gRadius;
+    float rDisc = length(diskP);
+
+    float bulgeTilt = isElliptical ? tilt : lerp(tilt, 1.0, 0.55);
+    float2 bulgeP = float2(rot.x, rot.y / bulgeTilt) / gRadius;
+    float rBulge = length(bulgeP);
+    if (rDisc >= 1.0 && rBulge >= 1.0)
+    {
+        return;
+    }
+
+    float tintShift = h0.z;
+    float3 gCoreCol = coreCol * lerp(float3(1.08, 0.96, 0.86), float3(0.92, 0.98, 1.10), tintShift);
+    float3 gArmCol = lerp(armCol, coreCol * 0.85 + armCol * 0.30, 0.25 * tintShift);
+    if (isElliptical)
+    {
+        gCoreCol = lerp(gCoreCol, coreCol * float3(1.05, 0.92, 0.78), 0.5);
+    }
+    float3 h2KnotCol = lerp(gCoreCol, float3(1.0, 0.36, 0.58), 0.55);
+
+    float minCoreR = max(0.1336, texelInDisk * 1.40);
+    float spiralCoreSharp = min(56.0, 1.0 / (minCoreR * minCoreR));
+    float ellipCoreSharp = min(34.0, 1.0 / (minCoreR * minCoreR));
+    float aaFluxScale = lerp(1.0, spiralCoreSharp / 56.0, 0.35);
+
+    float bulgeWin = galaxySmoothWindow(rBulge / 0.68);
+    float bulgeShape = (isElliptical
+        ? (exp(-pow(rBulge * 4.6, 1.15)) * 0.85 + exp(-rBulge * rBulge * ellipCoreSharp) * 0.45)
+        : (exp(-rBulge * rBulge * spiralCoreSharp) * 0.95 + exp(-rBulge * 9.0) * 0.32)) * bulgeWin * aaFluxScale;
+
+    float3 discCol = (float3)0.0;
+    float dustOcc = 0.0;
+    float bulgeDustCut = 1.0;
+
+    if (!isElliptical && rDisc < 1.0)
+    {
+        float discWin = galaxySmoothWindow(rDisc);
+        float3 noiseP = float3(diskP * (3.4 + 2.2 * resolvedDetail), h1.x * 37.0 + h0.z * 19.0);
+        float clumpNoise = resolvedDetail > 0.40 ? cosmicFbm3(noiseP, 3) : cosmicValueNoise3(noiseP);
+        float fineClump = resolvedDetail > 0.70 ? cosmicFbm3(noiseP * 2.4 + 7.3, 2) : clumpNoise;
+
+        float armCount = morphRand < 0.75 ? 2.0 : (morphRand < 0.90 ? 3.0 : 4.0);
+        float windSign = h2.z < 0.5 ? 1.0 : -1.0;
+        float tightness = lerp(3.4, 5.4, h1.y);
+        float phaseStep = (tightness + armCount) / max(rDisc, 0.08) * (texelInDisk / max(tilt, 0.20));
+        float armAa = exp(-0.16 * phaseStep * phaseStep);
+        float phi = atan2(diskP.y, diskP.x);
+        float phaseWarp = (clumpNoise - 0.5) * (0.45 + 1.00 * armAa);
+        float spiralPhase = armCount * phi - windSign * log(max(rDisc, 0.04)) * tightness +
+                            h1.x * 6.2831853 + phaseWarp;
+
+        float armSharp = lerp(1.65, 2.55, resolvedDetail);
+        float rawPrimary = pow(0.5 + 0.5 * cos(spiralPhase), armSharp);
+        float primaryArms = lerp(0.30, rawPrimary, armAa);
+        float spurArms = pow(0.5 + 0.5 * cos(spiralPhase * 2.0 + 1.15), 2.4) * (0.28 * armAa);
+        float armFadeIn = smoothstep(0.04, 0.20, rDisc);
+        float armStructure = (primaryArms + spurArms) * armFadeIn;
+
+        float dustRidge = pow(0.5 + 0.5 * cos(spiralPhase + 1.05 * windSign), 2.2) * armFadeIn * armAa;
+        float edgeOnFactor = smoothstep(0.45, 0.22, tilt);
+        float equatorBand = exp(-pow((diskP.y + 0.06) / 0.14, 2.0)) * galaxySmoothWindow(abs(diskP.x));
+        float dustLane = saturate(dustRidge * 0.72 + equatorBand * edgeOnFactor * 0.90);
+        bulgeDustCut = 1.0 - equatorBand * edgeOnFactor * 0.70;
+
+        float radialDisc = exp(-rDisc * 2.85) * discWin;
+        float clumpMod = lerp(0.58, 1.32, smoothstep(0.22, 0.80, clumpNoise)) *
+                         lerp(0.80, 1.22, fineClump);
+        float innerGlow = exp(-rDisc * 5.2) * discWin * (0.12 + 0.10 * clumpNoise);
+        float armBrightness = (armStructure * radialDisc * clumpMod * 1.15 + innerGlow) *
+                              (1.0 - dustLane * 0.72);
+
+        float h2Mask = resolvedDetail > 0.45
+            ? pow(saturate(primaryArms * smoothstep(0.56, 0.88, fineClump)), 2.2) * radialDisc * armFadeIn * armAa
+            : 0.0;
+
+        float3 radialArmCol = lerp(gCoreCol * 0.92, gArmCol, smoothstep(0.08, 0.50, rDisc));
+        discCol = radialArmCol * armBrightness + h2KnotCol * (h2Mask * 0.85);
+        dustOcc = saturate((radialDisc * (0.28 + 0.48 * dustLane) + armBrightness * 0.35) * discWin);
+    }
+
+    float lumVar = lerp(0.58, 1.38, pow(h1.z, 1.2));
+    outRadiance = (gCoreCol * (bulgeShape * 1.35 * bulgeDustCut) + discCol) * lumVar;
+    outOpacity = saturate(bulgeShape * 0.85 + dustOcc * 0.72);
+}
+
+void evalDeepGalaxyTier3D(float3 dir,
+                          float3 tierAxis,
+                          float tierAngle,
+                          float3 tierSeed,
+                          float3 seedOff,
+                          float freq,
+                          float occupancy,
+                          float radiusMinFrac,
+                          float radiusMaxFrac,
+                          float detailLevel,
+                          float gain,
+                          float texelRad,
+                          float3 coreCol,
+                          float3 armCol,
+                          out float3 outRadiance,
+                          out float outAlpha)
+{
+    outRadiance = (float3)0.0;
+    float trans = 1.0;
+
+    float3 rDir = celestialRotateAroundAxis(dir, tierAxis, tierAngle);
+    float3 p = rDir * freq;
+    float3 baseCell = floor(p);
+    float maxRadius = radiusMaxFrac / freq;
+    float maxSin2 = maxRadius * maxRadius;
+
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                float3 cell = baseCell + float3(float(dx), float(dy), float(dz));
+                if (abs(length(cell + 0.5) - freq) > 1.05)
+                {
+                    continue;
+                }
+
+                float3 h0 = celestialHash33(cell + tierSeed + seedOff * 1.37);
+                if (h0.x > occupancy)
+                {
+                    continue;
+                }
+
+                float3 h1 = celestialHash33(cell + tierSeed + float3(19.73, 37.31, 53.17) + seedOff * 2.13);
+                float3 q = cell + (0.20 + 0.60 * h1);
+                float qLen = length(q);
+                if (abs(qLen - freq) > 0.50 || qLen < 1.0e-4)
+                {
+                    continue;
+                }
+
+                float3 cDir = q / qLen;
+                float mu = dot(rDir, cDir);
+                if (mu <= 0.0 || (1.0 - mu * mu) >= maxSin2)
+                {
+                    continue;
+                }
+
+                float3 h2 = celestialHash33(cell + tierSeed + float3(43.19, 13.73, 83.91) + seedOff * 0.89);
+                float sizeRand = pow(h0.x / max(occupancy, 1.0e-4), 1.4);
+                float gRadius = lerp(radiusMinFrac, radiusMaxFrac, sizeRand) / freq;
+
+                float3 gRad;
+                float gAlpha;
+                evalSingleGalaxy(rDir, cDir, gRadius, texelRad, h0, h1, h2, detailLevel, coreCol, armCol, gRad, gAlpha);
+                outRadiance += gRad * gain;
+                trans *= (1.0 - gAlpha);
+            }
+        }
+    }
+
+    outAlpha = saturate(1.0 - trans);
+}
+
+float3 evalDeepGalaxiesBackdrop(float3 dir, float scale, float texelRad, float3 seedOff,
                                 float3 primaryCol, float3 secondaryCol)
 {
-    float3 webP = dir * (2.6 * scale) + seedOff;
-    float web = pow(saturate(cosmicRidged3(webP, 3)), 3.2) * 0.22;
-    float3 galaxies = evalDeepGalaxyCell(dir, seedOff, 6.0, primaryCol, secondaryCol) +
-                      evalDeepGalaxyCell(dir, seedOff + 4.3, 13.0, primaryCol * 0.9, secondaryCol * 1.1) * 0.72;
-    return secondaryCol * web + galaxies;
+    float scaleFreq = pow(clamp(scale, 0.25, 3.0), 0.5);
+    float3 webP = dir * (2.1 * scale) + seedOff;
+    float3 webWarp = float3(
+        cosmicFbm3(webP * 1.15 + float3(4.3, 1.9, 7.1), 3),
+        cosmicFbm3(webP * 1.15 + float3(9.7, 5.2, 2.8), 3),
+        cosmicFbm3(webP * 1.15 + float3(1.4, 8.6, 6.3), 3)) - 0.5;
+    float3 webWarped = webP + webWarp * 1.65;
+    float webRidge = pow(saturate(cosmicRidged3(webWarped * 0.95, 3)), 3.4);
+    float webCloud = smoothstep(0.28, 0.84, cosmicFbm3(webWarped * 0.72 + float3(3.1, -2.4, 1.7), 3));
+    float3 col = secondaryCol * (webRidge * 0.048 + webCloud * 0.022) +
+                 primaryCol * (webRidge * webCloud * 0.032);
+
+    float3 t3Rad;
+    float t3Alpha;
+    evalDeepGalaxyTier3D(dir, normalize(float3(0.54, 0.72, -0.43)), 0.85,
+                         float3(17.3, 41.7, 73.1), seedOff,
+                         21.5 * scaleFreq, 0.062, 0.22, 0.46, 0.25, 0.52, texelRad,
+                         primaryCol * 0.90, secondaryCol * 1.12, t3Rad, t3Alpha);
+
+    float3 t2Rad;
+    float t2Alpha;
+    evalDeepGalaxyTier3D(dir, normalize(float3(-0.37, 0.61, 0.70)), 1.92,
+                         float3(53.9, 11.3, 29.7), seedOff,
+                         10.8 * scaleFreq, 0.055, 0.24, 0.52, 0.65, 0.82, texelRad,
+                         primaryCol * 0.96, secondaryCol * 1.04, t2Rad, t2Alpha);
+
+    float3 t1Rad;
+    float t1Alpha;
+    evalDeepGalaxyTier3D(dir, normalize(float3(0.81, -0.29, 0.51)), 2.74,
+                         float3(89.1, 67.3, 13.9), seedOff,
+                         5.2 * scaleFreq, 0.058, 0.28, 0.58, 1.00, 1.15, texelRad,
+                         primaryCol, secondaryCol, t1Rad, t1Alpha);
+
+    col = col * (1.0 - t3Alpha * 0.55) + t3Rad;
+    col = col * (1.0 - t2Alpha * 0.78) + t2Rad;
+    col = col * (1.0 - t1Alpha * 0.90) + t1Rad;
+    return col;
 }
 
 [numthreads(16, 16, 1)]
@@ -294,7 +455,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         float3 pCol = hasPrim ? customPrim : float3(0.95, 0.76, 0.52);
         float3 sCol = hasSec ? customSec : float3(0.42, 0.62, 0.98);
-        col = evalDeepGalaxiesBackdrop(rotDir, scale, seedOff, pCol, sCol);
+        float texelRad = 1.5707963 / float(max(size.x, 1));
+        col = evalDeepGalaxiesBackdrop(rotDir, scale, texelRad, seedOff, pCol, sCol);
     }
 
     col = clamp(col * intensity, (float3)0.0, (float3)6.0);

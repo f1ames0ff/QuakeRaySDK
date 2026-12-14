@@ -278,6 +278,24 @@ float3 evalCubeSphereStarTier(float3 rotDir, float gridN, float baseOccupancy, f
     return celestialStarTempColor(h0.z) * (baseGain * (0.12 + mag) * (core + halo) * max(scint, 0.4));
 }
 
+float evalProceduralStarCloudTransmittance(float cloudTrans)
+{
+    // Point-source starlight suffers full ballistic extinction and Mie forward-scatter PSF
+    // blurring inside clouds, vanishing smoothly once cloud opacity becomes substantial.
+    float t = saturate((saturate(cloudTrans) - 0.12) / 0.88);
+    return t * t * t;
+}
+
+// Maps linear cloud transmittance (0 = opaque cloud, 1 = clear sky) into perceptual
+// attenuation for the high-HDR solar disc (~120+ radiance) so cirrus streaks and cumulus
+// clouds visibly cover the Sun instead of clipping white under AgX.
+float evalProceduralSunCloudTransmittance(float cloudTrans)
+{
+    float t = saturate((saturate(cloudTrans) - 0.08) / 0.92);
+    float t2 = t * t;
+    return t2 * t2;
+}
+
 float evalProceduralLocalStarVisibility(float3 envRgb, float envAlpha,
                                         float skyColorMultiplier, float starIntensity,
                                         float atmoStarSuppress = 1.0)

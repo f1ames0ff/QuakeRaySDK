@@ -301,10 +301,10 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
     float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
     float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
 
+    float3 planetRadiance = (float3)0.0;
     float planetAlpha = 0.0;
     if (aaaMode && globalUniform.proceduralSkyCosmicMeta.w > 0.5)
     {
-        float3 planetRadiance;
         evalProceduralPlanetSystem(
             direction, sunDir, int(globalUniform.proceduralSkyCosmicMeta.w + 0.5),
             globalUniform.proceduralPlanetDirRadius,
@@ -315,23 +315,43 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
             globalUniform.proceduralPlanetMeta,
             texelFootprint,
             planetRadiance, planetAlpha);
-        if (planetAlpha > 1.0e-4)
-        {
-            float cosmicOcclude = 1.0 - planetAlpha * (1.0 - saturate(globalUniform.proceduralSkyCosmicMeta.z));
-            result *= lerp(1.0, cosmicOcclude, envAlpha);
-            result += planetRadiance * (viewTrans * envAlpha * globalUniform.skyColorMultiplier);
-        }
     }
 
+    float3 moonRadiance = (float3)0.0;
     float moonMask = 0.0;
     if (aaaMode && moonRadius > 0.0)
     {
-        float3 moonRadiance;
         evalProceduralMoon(direction, moonDir, moonRadius, cosMoonBound, moonColor,
                            moonPhase, sunDir, texelFootprint, moonRadiance, moonMask);
+    }
+
+    float bodyOcclude = saturate(1.0 - (1.0 - planetAlpha) * (1.0 - moonMask));
+    float behindBodies = saturate(1.0 - bodyOcclude);
+    float sunBodyTrans = behindBodies * behindBodies * behindBodies;
+
+    bool hasCosmic = globalUniform.proceduralSkyCosmicMeta.x > 0.5;
+    if (aaaMode && hasCosmic && bodyOcclude > 1.0e-4 && envAlpha > 0.05)
+    {
+        float envLuma = dot(result, float3(0.2126, 0.7152, 0.0722));
+        float muSun = saturate(dot(direction, sunDir));
+        float sunMieBoost = (sunAngRad > 0.0) ? (1.0 + 4.0 * pow(muSun, 6.0)) : 1.0;
+        float estAtmoLuma = max(globalUniform.proceduralSkyCosmicMeta.z, 0.0) * sunMieBoost * envAlpha;
+        float atmoFloor = saturate(estAtmoLuma / max(envLuma, 1.0e-5));
+        float clearCloud = envAlpha * envAlpha * envAlpha * envAlpha;
+        float cosmicOcclude = 1.0 - bodyOcclude * (1.0 - atmoFloor) * clearCloud;
+        result *= cosmicOcclude;
+    }
+
+    if (planetAlpha > 1.0e-4)
+    {
+        result += planetRadiance * ((1.0 - moonMask) * viewTrans * envAlpha * globalUniform.skyColorMultiplier);
+    }
+    if (aaaMode && moonRadius > 0.0)
+    {
         result += moonRadiance * envAlpha;
     }
 
+    float sunDiscMask = 0.0;
     if (sunAngRad > 0.0 && max(sunColor.r, max(sunColor.g, sunColor.b)) > 0.0)
     {
         float disc = evalProceduralSunDiscMask(direction, sunDir, sunAngRad, 1.0, texelFootprint);
@@ -344,12 +364,15 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
             float sunHorizon = (aaaMode && hasAtmoExtinction)
                 ? smoothstep(-0.022, 0.006, direction.z)
                 : 1.0;
-            result += sunColor * (disc * sunHorizon * envAlpha);
+            float sunCloudTrans = aaaMode ? evalProceduralSunCloudTransmittance(envAlpha) : envAlpha;
+            sunDiscMask = disc * sunHorizon;
+            result += sunColor * (sunDiscMask * sunCloudTrans * sunBodyTrans);
         }
     }
 
     float starIntensity = globalUniform.proceduralSkyStarParams.x;
-    if (aaaMode && starIntensity > 0.002 && direction.z > -0.02)
+    float starCloudTrans = evalProceduralStarCloudTransmittance(envAlpha);
+    if (aaaMode && starIntensity > 0.002 && starCloudTrans > 0.001 && direction.z > -0.02)
     {
         float localStarVis = evalProceduralLocalStarVisibility(
             envSample.rgb, envAlpha, globalUniform.skyColorMultiplier, starIntensity,
@@ -365,8 +388,8 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
                 texelFootprint);
             if (max(starBase.r, max(starBase.g, starBase.b)) > 0.0)
             {
-                result += starBase * (viewTrans * (1.0 - moonMask) * (1.0 - planetAlpha) *
-                                      envAlpha * globalUniform.skyColorMultiplier);
+                result += starBase * (viewTrans * behindBodies * (1.0 - sunDiscMask) *
+                                      starCloudTrans * globalUniform.skyColorMultiplier);
             }
         }
     }

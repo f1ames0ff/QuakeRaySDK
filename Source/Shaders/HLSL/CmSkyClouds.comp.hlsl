@@ -274,7 +274,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
     const float horizonFade = smoothstep(1.5e-3, 0.035, dir.z);
     const float effectiveOpacity = opacity * horizonFade;
 
-    if (dir.z > 1.5e-3 && lit && effectiveOpacity > 0.0 && params.cloudParams.w > 0.5 &&
+    if (dir.z > 1.5e-3 && effectiveOpacity > 0.0 && params.cloudParams.w > 0.5 &&
         layer.coverage > 1.0e-3 && layer.density > 0.0)
     {
         float tIn;
@@ -383,71 +383,74 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
             else
             {
                 emptyStreak = 0;
-                float sigma = cloudOpticalDepth(layer, density);
+                float sigma = cloudViewOpticalDepth(layer, density);
                 float3 light = (float3)0.0;
 
-                if (sunActive)
+                if (lit)
                 {
-                    float blend = 0.0;
-                    float3 pWorld = float3(pSample.xy, pLocal.z);
-                    float mapTau = (params.cloudShadowPlacement.x > 0.5 && sunDir.z > 0.01)
-                        ? cloudSunTauFromMap(layer, pWorld, h, sunDir, blend)
-                        : -1.0;
-                    float marchTau = -1.0;
-                    if (blend < 1.0)
+                    if (sunActive)
                     {
-                        marchTau = cloudLightTauExp(layer, pLocal, sunDir);
-                    }
-                    float sunTau = (marchTau >= 0.0 && blend > 0.0 && mapTau >= 0.0)
-                        ? lerp(marchTau, mapTau, blend)
-                        : (blend >= 1.0 && mapTau >= 0.0 ? mapTau : marchTau);
+                        float blend = 0.0;
+                        float3 pWorld = float3(pSample.xy, pLocal.z);
+                        float mapTau = (params.cloudShadowPlacement.x > 0.5 && sunDir.z > 0.01)
+                            ? cloudSunTauFromMap(layer, pWorld, h, sunDir, blend)
+                            : -1.0;
+                        float marchTau = -1.0;
+                        if (blend < 1.0)
+                        {
+                            marchTau = cloudLightTauExp(layer, pLocal, sunDir);
+                        }
+                        float sunTau = (marchTau >= 0.0 && blend > 0.0 && mapTau >= 0.0)
+                            ? lerp(marchTau, mapTau, blend)
+                            : (blend >= 1.0 && mapTau >= 0.0 ? mapTau : marchTau);
 
-                    if (layer.detail > 0.02 && density > 0.02 && transmittance > 0.05)
+                        if (layer.detail > 0.02 && density > 0.02 && transmittance > 0.05)
+                        {
+                            float localDist = min(layer.thickness * 0.04, layer.refScale * 0.04);
+                            float localTau = cloudDetailShadowBump(sampleLayer, pLocal, sunDir, localDist);
+                            sunTau += localTau * (0.45 * saturate(layer.detail * 1.6));
+                        }
+
+                        float hClamped = clamp(h, 0.0, 1.0);
+                        float3 sunTransAtH = hClamped < 0.5
+                            ? lerp(gs_sunTransBot, gs_sunTransMid, hClamped * 2.0)
+                            : lerp(gs_sunTransMid, gs_sunTransTop, (hClamped - 0.5) * 2.0);
+                        float3 sunColorHere = aaaMode ? aaaSunBase * sunTransAtH : legacySunColor;
+
+                        light += sunColorHere * evalCloudDirectScattering(sunTau, muSun, phaseG, layer.silverLining, density, h);
+                    }
+
+                    float moonFade = sunActive ? smoothstep(0.04, -0.06, sunDir.z) : 1.0;
+                    if (aaaMode && moonActive && moonFade > 1.0e-4)
                     {
-                        float localDist = min(layer.thickness * 0.04, layer.refScale * 0.04);
-                        float localTau = cloudDetailShadowBump(sampleLayer, pLocal, sunDir, localDist);
-                        sunTau += localTau * (0.45 * saturate(layer.detail * 1.6));
+                        float moonTau = cloudLightTauExp(layer, pLocal, moonDir);
+                        if (layer.detail > 0.02 && density > 0.02 && transmittance > 0.05)
+                        {
+                            float localDist = min(layer.thickness * 0.04, layer.refScale * 0.04);
+                            float localMoonTau = cloudDetailShadowBump(sampleLayer, pLocal, moonDir, localDist);
+                            moonTau += localMoonTau * (0.45 * saturate(layer.detail * 1.6));
+                        }
+                        float3 moonColorHere = moonBase * gs_moonTransMid * (0.032 * moonFade);
+                        light += moonColorHere * evalCloudDirectScattering(moonTau, muMoon, phaseG, layer.silverLining, density, h);
                     }
 
-                    float hClamped = clamp(h, 0.0, 1.0);
-                    float3 sunTransAtH = hClamped < 0.5
-                        ? lerp(gs_sunTransBot, gs_sunTransMid, hClamped * 2.0)
-                        : lerp(gs_sunTransMid, gs_sunTransTop, (hClamped - 0.5) * 2.0);
-                    float3 sunColorHere = aaaMode ? aaaSunBase * sunTransAtH : legacySunColor;
+                    float topVis = lerp(0.14, 0.90, smoothstep(0.0, 0.85, h)) *
+                                   exp(-baseD * layer.density * 1.15 * (1.0 - h));
+                    float botBounce = lerp(0.26, 0.03, smoothstep(0.0, 0.65, h)) *
+                                      exp(-baseD * layer.density * 0.55 * h);
 
-                    light += sunColorHere * evalCloudDirectScattering(sunTau, muSun, phaseG, layer.silverLining, density, h);
-                }
-
-                float moonFade = sunActive ? smoothstep(0.04, -0.06, sunDir.z) : 1.0;
-                if (aaaMode && moonActive && moonFade > 1.0e-4)
-                {
-                    float moonTau = cloudLightTauExp(layer, pLocal, moonDir);
-                    if (layer.detail > 0.02 && density > 0.02 && transmittance > 0.05)
+                    if (aaaMode)
                     {
-                        float localDist = min(layer.thickness * 0.04, layer.refScale * 0.04);
-                        float localMoonTau = cloudDetailShadowBump(sampleLayer, pLocal, moonDir, localDist);
-                        moonTau += localMoonTau * (0.45 * saturate(layer.detail * 1.6));
+                        float align = sunActive ? muSun : muMoon;
+                        float3 localHoriz = lerp(horizAway, horizSunward, smoothstep(-0.65, 0.70, align));
+                        float3 skyFill = lerp(localHoriz * 0.36 + zenithAmbient * 0.64,
+                                              zenithAmbient, smoothstep(0.15, 0.85, h)) * 0.86;
+                        light += skyFill * topVis + localHoriz * (0.24 * botBounce);
                     }
-                    float3 moonColorHere = moonBase * gs_moonTransMid * (0.032 * moonFade);
-                    light += moonColorHere * evalCloudDirectScattering(moonTau, muMoon, phaseG, layer.silverLining, density, h);
-                }
-
-                float topVis = lerp(0.14, 0.90, smoothstep(0.0, 0.85, h)) *
-                               exp(-baseD * layer.density * 1.15 * (1.0 - h));
-                float botBounce = lerp(0.26, 0.03, smoothstep(0.0, 0.65, h)) *
-                                  exp(-baseD * layer.density * 0.55 * h);
-
-                if (aaaMode)
-                {
-                    float align = sunActive ? muSun : muMoon;
-                    float3 localHoriz = lerp(horizAway, horizSunward, smoothstep(-0.65, 0.70, align));
-                    float3 skyFill = lerp(localHoriz * 0.36 + zenithAmbient * 0.64,
-                                          zenithAmbient, smoothstep(0.15, 0.85, h)) * 0.86;
-                    light += skyFill * topVis + localHoriz * (0.24 * botBounce);
-                }
-                else
-                {
-                    light += legacySkyLight * (topVis + 0.18 * botBounce);
+                    else
+                    {
+                        light += legacySkyLight * (topVis + 0.18 * botBounce);
+                    }
                 }
 
                 float stepTransmittance = exp(-sigma * step);
@@ -457,8 +460,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
                 weightSum += stepWeight;
                 transmittance *= stepTransmittance;
 
-                if (transmittance < 0.015)
+                if (transmittance < CLOUD_TRANSMITTANCE_CUTOFF)
                 {
+                    transmittance = 0.0;
                     break;
                 }
             }
@@ -469,7 +473,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
             ++i;
         }
 
-        if (aaaMode && weightSum > 1.0e-4 && atmo.density > 1.0e-4)
+        transmittance = cloudFinalizeTransmittance(transmittance);
+
+        if (lit && aaaMode && weightSum > 1.0e-4 && atmo.density > 1.0e-4)
         {
             float tAvg = tWeighted / weightSum;
             float aerialDist = layer.refScale * 18.0 / max(atmo.density, 0.20);

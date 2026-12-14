@@ -32,6 +32,7 @@ struct CmCloudShadowParams_BT
 [[vk::binding(5, 0)]] Texture2D<float4> cloudWeatherTex;
 
 #include "CloudLayer.hlsli"
+#include "CloudShadowMap.hlsli"
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -58,7 +59,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     cloudApplyShapeParams(layer, params.cloudShape);
     cloudPrepareLayer(layer);
 
-    if (layer.coverage <= 1.0e-3 || layer.density <= 0.0)
+    float3 rawSunDir = normalize(params.sunDirection.xyz);
+    if (layer.coverage <= 1.0e-3 || layer.density <= 0.0 || rawSunDir.z <= CLOUD_SHADOW_HORIZON_CUTOFF)
     {
         for (int k = 0; k < (int)slices; k++)
         {
@@ -72,11 +74,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float extent = max(params.mapProjection.z, 0.025);
     float2 flatPos = params.mapProjection.xy + ((float2)ipos + 0.5) / (float)size * extent;
 
-    float3 sunDir = normalize(params.sunDirection.xyz);
+    float3 sunDir = cloudShadowEffectiveSunDir(rawSunDir);
     float3 origin = float3(flatPos.x, flatPos.y, layer.altitude);
-    origin.xy += sunDir.xy * (params.cloudMarch.w / max(sunDir.z, 1.0e-3));
+    origin.xy += sunDir.xy * (params.cloudMarch.w / sunDir.z);
 
-    float dt = layer.thickness / max(sunDir.z, 0.06) / (float)steps;
+    float dt = layer.thickness / sunDir.z / (float)steps;
     float3 tangent;
     float3 bitangent;
     float sampleStep;

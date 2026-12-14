@@ -691,11 +691,18 @@ void PopulateLegacyProceduralSun(const float sunDir[3], bool hasSun, RhiProcedur
     }
 }
 
-bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
-                                      const ShGlobalUniform *globalUniform,
-                                      Scene &scene,
-                                      RhiProceduralSkyPass::Params &p,
-                                      float outSunColor[3])
+struct ProceduralSkySunState
+{
+    bool applyLegacySunColor = false;
+    bool hasActiveDirLight = false;
+    float dirLightToSource[3] = {};
+};
+
+ProceduralSkySunState ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
+                                                         const ShGlobalUniform *globalUniform,
+                                                         Scene &scene,
+                                                         RhiProceduralSkyPass::Params &p,
+                                                         float outSunColor[3])
 {
     p.skyTint[0] = globalUniform->skyColorDefault[0];
     p.skyTint[1] = globalUniform->skyColorDefault[1];
@@ -731,7 +738,42 @@ bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
     float sunDiscSize = pSkyParams != nullptr ? pSkyParams->sunDiscSize : 1.0f;
     sunDiscSize = std::isfinite(sunDiscSize) ? std::clamp(sunDiscSize, 0.0f, 10.0f) : 1.0f;
     p.skyParams[3] = 0.025f * sunDiscSize;
-    return !configured && hasSun;
+
+    ProceduralSkySunState state;
+    state.applyLegacySunColor = !configured && hasSun;
+    const float dirLum = outSunColor[0] + outSunColor[1] + outSunColor[2];
+    const float rawToSource[3] = { -sunDir[0], -sunDir[1], -sunDir[2] };
+    const float lenSq = rawToSource[0] * rawToSource[0] +
+                        rawToSource[1] * rawToSource[1] +
+                        rawToSource[2] * rawToSource[2];
+    if (hasSun && dirLum > 0.0f && lenSq > 1.0e-8f)
+    {
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        state.dirLightToSource[0] = rawToSource[0] * invLen;
+        state.dirLightToSource[1] = rawToSource[1] * invLen;
+        state.dirLightToSource[2] = rawToSource[2] * invLen;
+        state.hasActiveDirLight = true;
+    }
+    return state;
+}
+
+void PopulateCloudShadowCasterDirection(const RhiProceduralSkyPass::Params &p,
+                                        const ProceduralSkySunState &sunState,
+                                        RhiCloudsPass::ShadowParams &cloudsShadow)
+{
+    if (sunState.hasActiveDirLight && sunState.dirLightToSource[2] > -0.04f)
+    {
+        cloudsShadow.sunDirection[0] = sunState.dirLightToSource[0];
+        cloudsShadow.sunDirection[1] = sunState.dirLightToSource[1];
+        cloudsShadow.sunDirection[2] = sunState.dirLightToSource[2];
+        cloudsShadow.cloudMarch[2] = 1.0f;
+        return;
+    }
+
+    cloudsShadow.sunDirection[0] = p.sunDirection[0];
+    cloudsShadow.sunDirection[1] = p.sunDirection[1];
+    cloudsShadow.sunDirection[2] = p.sunDirection[2];
+    cloudsShadow.cloudMarch[2] = 0.0f;
 }
 
 void AssignCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
@@ -933,7 +975,7 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
 {
     RhiProceduralSkyPass::Params p = {};
     float sunColor[3] = {};
-    const bool applyLegacySunColor = ConfigureProceduralSkySunAndTint(
+    const ProceduralSkySunState sunState = ConfigureProceduralSkySunAndTint(
         drawInfo.pSkyParams, globalUniform, scene, p, sunColor);
 
     const uint32_t cloudsQuality = drawInfo.pSkyParams != nullptr
@@ -986,7 +1028,7 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
     static_assert(offsetof(RhiCloudsPass::LayerParams, cloudMarch) == sizeof(RhiProceduralSkyPass::Params),
                   "the layer params must start with the procedural sky params");
     std::memcpy(&clouds, &p, sizeof(p));
-    if (applyLegacySunColor)
+    if (sunState.applyLegacySunColor)
     {
         clouds.sunDiscColor[0] = sunColor[0];
         clouds.sunDiscColor[1] = sunColor[1];
@@ -999,9 +1041,7 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
     sky.cloudsParams = clouds;
 
     RhiCloudsPass::ShadowParams cloudsShadow = {};
-    cloudsShadow.sunDirection[0] = p.sunDirection[0];
-    cloudsShadow.sunDirection[1] = p.sunDirection[1];
-    cloudsShadow.sunDirection[2] = p.sunDirection[2];
+    PopulateCloudShadowCasterDirection(p, sunState, cloudsShadow);
     cloudsShadow.sunDirection[3] = cloudAltitude;
     cloudsShadow.cloudLayer[0] = cloudThickness;
     cloudsShadow.cloudLayer[1] = p.cloudParams[0];

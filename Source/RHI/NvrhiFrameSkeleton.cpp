@@ -4609,7 +4609,8 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     {
         proceduralSkyPass->SetCloudNoise(cloudsPass->GetShapeNoiseTexture(),
                                          cloudsPass->GetDetailNoiseTexture(),
-                                         cloudsPass->GetNoiseSampler());
+                                         cloudsPass->GetNoiseSampler(),
+                                         cloudsPass->GetWeatherTexture());
     }
     if (cloudsReady && sky.cloudsLayer)
     {
@@ -4626,7 +4627,7 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     }
     else
     {
-        BindCloudShadowTargets({ nullptr, nullptr, nullptr, lightShaftVolumePass },
+        BindCloudShadowTargets({ rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
                                nullptr, nullptr);
     }
 

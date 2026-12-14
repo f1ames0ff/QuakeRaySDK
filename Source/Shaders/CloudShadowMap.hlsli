@@ -16,18 +16,36 @@
 //
 
 static const float CLOUD_SHADOW_FADE = 0.04;
+static const float CLOUD_SHADOW_HORIZON_CUTOFF = -0.04;
+static const float CLOUD_SHADOW_MIN_ELEVATION = 0.06;
+static const float CLOUD_SHADOW_SHAFT_EXTINCTION_MUL = 3.0;
+static const float CLOUD_SHADOW_SHAFT_CUTOFF = 0.004;
+
+float3 cloudShadowEffectiveSunDir(float3 sunDir)
+{
+    if (sunDir.z >= CLOUD_SHADOW_MIN_ELEVATION)
+    {
+        return sunDir;
+    }
+
+    float horizLen = length(sunDir.xy);
+    float2 horizDir = horizLen > 1.0e-5 ? (sunDir.xy / horizLen) : float2(1.0, 0.0);
+    float horizCos = sqrt(1.0 - CLOUD_SHADOW_MIN_ELEVATION * CLOUD_SHADOW_MIN_ELEVATION);
+    return float3(horizDir * horizCos, CLOUD_SHADOW_MIN_ELEVATION);
+}
 
 bool cloudShadowUV(float3 worldPos, float3 sunDir, float4 mapPlacement, out float2 uv, out float blend)
 {
     uv = float2(0.0, 0.0);
     blend = 0.0;
 
-    if (mapPlacement.x <= 0.5 || sunDir.z <= 1.0e-3)
+    if (mapPlacement.x <= 0.5 || sunDir.z <= CLOUD_SHADOW_HORIZON_CUTOFF)
     {
         return false;
     }
 
-    float2 flatPos = worldPos.xy - sunDir.xy * (worldPos.z / sunDir.z);
+    float3 effDir = cloudShadowEffectiveSunDir(sunDir);
+    float2 flatPos = worldPos.xy - effDir.xy * (worldPos.z / effDir.z);
     float2 mapped = (flatPos - mapPlacement.yz) / max(mapPlacement.w, 0.025);
 
     float2 fade = smoothstep(float2(0.0, 0.0), float2(CLOUD_SHADOW_FADE, CLOUD_SHADOW_FADE), mapped) *
@@ -69,12 +87,13 @@ float cloudShadowTau(Texture3D<float> shadowVolume, SamplerState shadowVolume_Sa
 
 float cloudShadowTauNear(Texture3D<float> shadowVolume, SamplerState shadowVolume_Sampler, float3 worldPos, float3 sunDir, float4 mapPlacement, float height)
 {
-    if (mapPlacement.x <= 0.5 || sunDir.z <= 1.0e-3)
+    if (mapPlacement.x <= 0.5 || sunDir.z <= CLOUD_SHADOW_HORIZON_CUTOFF)
     {
         return 0.0;
     }
 
-    float2 flatPos = worldPos.xy - sunDir.xy * (worldPos.z / sunDir.z);
+    float3 effDir = cloudShadowEffectiveSunDir(sunDir);
+    float2 flatPos = worldPos.xy - effDir.xy * (worldPos.z / effDir.z);
     float2 mapped = (flatPos - mapPlacement.yz) / max(mapPlacement.w, 0.025);
 
     return cloudShadowTauFromUV(shadowVolume, shadowVolume_Sampler, clamp(mapped, float2(0.0, 0.0), float2(1.0, 1.0)), height);

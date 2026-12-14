@@ -39,7 +39,7 @@ localized inspector field metadata (`EditorFieldCatalog`), 100-step Undo/Redo,
 hybrid local Vulkan + Cloud Gemini AI PBR texture generation with 3x3 seam grid,
 and `EditorSceneRuntime` shared with runtime hosts.
 
-## Features & Renderer Highlights (`0.87.1`)
+## Features & Renderer Highlights (`0.87.2`)
 
 - **id Tech 8-inspired Real-Time Lighting & GI (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, stabilized non-NEE emissive GI + moving-brush/dirty-light invalidation, hybrid Hi-Z SSR/RT specular, single-pass Wronski transparency froxels, multi-window Async Compute overlap, parallel secondary NVRHI command-list recording across independent RHI passes, and hardened multithreaded host geometry/light/material upload synchronization (per-thread upload pools, 64-slot deferred light queue, isolated maintenance submissions, and lock-safe destruction); legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
 - **Analytic 4K Procedural Sky, Volumetric Clouds, Light Shafts & Sky Occlusion**: cached 256 px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon with moon aura, starfield, tilted-ring planets, upgraded 3D cloud noise LUTs + high-altitude cirrus, cached cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies), isolated local volumetric light shafts (no level-wide haze unless explicit level fog is enabled), depth-bounds wall-clipped volumetric fog (`RG32F` min/max intervals, 4-tap bilateral XY accum lookup, hollow-BSP `WORLD_2` sky contract, temporal wall rejection, and near-field LightGrid soft-core clamp), depth-only sky occluder raster state, and automatic RT sky-occluder depth (`g_occluderDepth`) for particles, volumetric smoke, and screen-space distortions behind sky brushes.
@@ -54,7 +54,7 @@ and `EditorSceneRuntime` shared with runtime hosts.
 
 ## Package contents
 
-- Package version `0.87.1`; the independently versioned C ABI is
+- Package version `0.87.2`; the independently versioned C ABI is
   `QR_API_VERSION 1.12.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.12.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar

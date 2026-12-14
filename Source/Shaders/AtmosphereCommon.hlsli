@@ -153,6 +153,44 @@ float3 evalSunTransmittanceAtAltitude(float altitudeMeters, float3 sunDir, Atmos
     return evalLightTransmittance(altitudeMeters, sunDir.z, cfg);
 }
 
+// Pure Beer-Lambert extinction for unscattered direct celestial discs (Sun / Moon):
+// omits the diffuse multi-scattering floor used for ambient sky/clouds and applies
+// progressive dense-atmosphere turbidity for density > 1 so high rt_sky_atmosphere_density
+// visibly reddens, dims, and veils even high-HDR solar discs (120+ radiance) under AgX.
+float3 evalCelestialDiscAtmoTransmittance(float cosZenith, AtmosphereConfig cfg)
+{
+    float horizon = atmoHorizonMaskCos(10.0, cosZenith);
+    if (horizon <= 0.0)
+    {
+        return (float3)0.0;
+    }
+
+    if (cfg.density <= 1.0e-5)
+    {
+        return (float3)horizon;
+    }
+
+    float safeZ = max(cosZenith, 0.022);
+    float safeH = sqrt(max(0.0, 1.0 - safeZ * safeZ));
+    float3 safeDir = float3(safeH, 0.0, safeZ);
+
+    float3 ro = float3(0.0, 0.0, ATMO_PLANET_RADIUS + 10.0);
+    float2 topHit = atmoRaySphere(ro, safeDir, ATMO_TOP_RADIUS);
+    float rayLen = max(topHit.y, 0.0);
+    float3 od = atmoOpticalDepth(ro, safeDir, rayLen, 4);
+
+    float3 tau = cfg.rayleighExt * od.x + cfg.mieExt * od.y + cfg.ozoneExt * od.z;
+    float extraDensity = max(cfg.density - 1.0, 0.0);
+    if (extraDensity > 0.0)
+    {
+        float airmass = od.x / ATMO_H_RAYLEIGH;
+        tau = tau * (1.0 + extraDensity * 1.10) +
+              (float3)(extraDensity * (0.55 + extraDensity * 0.42) * airmass);
+    }
+
+    return horizon * exp(-tau);
+}
+
 float atmoRayleighPhase(float mu)
 {
     return (3.0 / (16.0 * ATMO_PI)) * (1.0 + mu * mu);

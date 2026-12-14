@@ -159,7 +159,7 @@ std::array<float, 3> PickShadowColumn(nvrhi::IDevice *device, nvrhi::ITexture *t
     throw std::runtime_error("shadow volume has no cloud optical depth");
 }
 
-std::array<float, 32> Probe(nvrhi::IDevice *device, qray::rhi::RhiFrameContext &frames,
+std::array<float, 44> Probe(nvrhi::IDevice *device, qray::rhi::RhiFrameContext &frames,
     qray::RhiCloudsPass &clouds, qray::RhiProceduralSkyPass &sky,
     const qray::ShGlobalUniform &uniform, const std::string &shaderPath, bool withPush)
 {
@@ -175,7 +175,7 @@ std::array<float, 32> Probe(nvrhi::IDevice *device, qray::rhi::RhiFrameContext &
     desc.keepInitialState = true;
     auto params = device->createBuffer(desc);
     desc = {};
-    desc.byteSize = 128;
+    desc.byteSize = 176;
     desc.structStride = 16;
     desc.canHaveUAVs = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
@@ -236,14 +236,14 @@ std::array<float, 32> Probe(nvrhi::IDevice *device, qray::rhi::RhiFrameContext &
     const uint32_t index = 2;
     if (withPush) cmd->setPushConstants(&index, sizeof(index));
     cmd->dispatch(1, 1, 1);
-    cmd->copyBuffer(readback, 0, output, 0, 128);
+    cmd->copyBuffer(readback, 0, output, 0, 176);
     cmd->close();
     device->executeCommandList(cmd);
     device->waitForIdle();
     auto data = device->mapBuffer(readback, nvrhi::CpuAccessMode::Read);
     Require(data != nullptr, "map probe result");
-    std::array<float, 32> result;
-    std::memcpy(result.data(), data, 128);
+    std::array<float, 44> result;
+    std::memcpy(result.data(), data, 176);
     device->unmapBuffer(readback);
     for (float v : result) Require(std::isfinite(v), "non-finite motion or shadow lookup");
     return result;
@@ -1134,10 +1134,14 @@ void CheckCloudQuality2SustainedPerf(nvrhi::IDevice *device,
 
 void CheckCloudNoise3DLutAndPerf(nvrhi::IDevice *device,
                                  qray::rhi::RhiFrameContext &frames,
-                                 qray::RhiCloudsPass &clouds)
+                                 qray::RhiCloudsPass &clouds,
+                                 bool skipPerf)
 {
     CheckCloudNoise3DLutStats(device, clouds);
-    CheckCloudQuality2SustainedPerf(device, frames, clouds);
+    if (!skipPerf)
+    {
+        CheckCloudQuality2SustainedPerf(device, frames, clouds);
+    }
 }
 
 void CheckCirrusLayer(nvrhi::IDevice *device,
@@ -1444,6 +1448,364 @@ void DumpScenarioCapture(nvrhi::IDevice *device,
     std::ofstream out(captureDir + "/" + fileName, std::ios::binary);
     out.write(reinterpret_cast<const char *>(image.data()), image.size() * sizeof(float));
     Require(bool(out), "write scenario sky capture " + fileName);
+}
+
+struct DeepGalaxiesQualityMetrics
+{
+    double meanEdgeDiff = 0.0;
+    double meanInteriorDiff = 0.0;
+    double maxInteriorDiff = 0.0;
+    double maxEdgeDiff = 0.0;
+    double maxExcessEdgeJump = 0.0;
+    double maxFaintHaloStep = 0.0;
+    double minFaceMean = 0.0;
+    double maxFaceMean = 0.0;
+    double minFacePeak = 0.0;
+    double medianLuma = 0.0;
+    double p90Luma = 0.0;
+    double maxLuma = 0.0;
+};
+
+void SampleCubeFaceDirection(uint32_t f, float xPlusHalf, float yPlusHalf,
+                             uint32_t side, const float faceBasis[18][4],
+                             float outDir[3])
+{
+    const float ndcX = xPlusHalf / float(side) * 2.0f - 1.0f;
+    const float ndcY = yPlusHalf / float(side) * 2.0f - 1.0f;
+    const float *r = faceBasis[f * 3u + 0u];
+    const float *u = faceBasis[f * 3u + 1u];
+    const float *fwd = faceBasis[f * 3u + 2u];
+    const float dx = ndcX * r[0] + (-ndcY) * u[0] + fwd[0];
+    const float dy = ndcX * r[1] + (-ndcY) * u[1] + fwd[1];
+    const float dz = ndcX * r[2] + (-ndcY) * u[2] + fwd[2];
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float inv = len > 1e-6f ? (1.0f / len) : 1.0f;
+    outDir[0] = dx * inv;
+    outDir[1] = dy * inv;
+    outDir[2] = dz * inv;
+}
+
+std::array<uint32_t, 3> ProjectDirToCubeTexel(const float dir[3], uint32_t side,
+                                              const float faceBasis[18][4])
+{
+    uint32_t bestFace = 0u;
+    float bestDot = -2.0f;
+    for (uint32_t f = 0u; f < 6u; ++f)
+    {
+        const float *fwd = faceBasis[f * 3u + 2u];
+        const float d = dir[0] * fwd[0] + dir[1] * fwd[1] + dir[2] * fwd[2];
+        if (d > bestDot)
+        {
+            bestDot = d;
+            bestFace = f;
+        }
+    }
+    const float *r = faceBasis[bestFace * 3u + 0u];
+    const float *u = faceBasis[bestFace * 3u + 1u];
+    const float invFwd = 1.0f / std::max(bestDot, 1e-5f);
+    const float ndcX = (dir[0] * r[0] + dir[1] * r[1] + dir[2] * r[2]) * invFwd;
+    const float ndcY = -(dir[0] * u[0] + dir[1] * u[1] + dir[2] * u[2]) * invFwd;
+    const int ix = std::clamp(int(std::floor((ndcX * 0.5f + 0.5f) * float(side))), 0, int(side) - 1);
+    const int iy = std::clamp(int(std::floor((ndcY * 0.5f + 0.5f) * float(side))), 0, int(side) - 1);
+    return { bestFace, uint32_t(ix), uint32_t(iy) };
+}
+
+double CubeTexelLuma(const std::vector<float> &cube, size_t idx)
+{
+    return 0.2126 * double(cube[idx]) + 0.7152 * double(cube[idx + 1u]) +
+           0.0722 * double(cube[idx + 2u]);
+}
+
+double CubeRgbDiff(const std::vector<float> &cube, size_t idxA, size_t idxB)
+{
+    const double dr = std::abs(double(cube[idxA]) - double(cube[idxB]));
+    const double dg = std::abs(double(cube[idxA + 1u]) - double(cube[idxB + 1u]));
+    const double db = std::abs(double(cube[idxA + 2u]) - double(cube[idxB + 2u]));
+    return std::max(dr, std::max(dg, db));
+}
+
+double MaxNeighborhoodLuma5x5(const std::vector<float> &cube, size_t faceOffset,
+                              uint32_t x, uint32_t y, uint32_t side)
+{
+    double peak = 0.0;
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+            const size_t nIdx = faceOffset +
+                (size_t(int(y) + dy) * side + size_t(int(x) + dx)) * 4u;
+            peak = std::max(peak, CubeTexelLuma(cube, nIdx));
+        }
+    }
+    return peak;
+}
+
+uint32_t InwardCubeCoord(uint32_t coord, uint32_t side)
+{
+    if (coord == 0u)
+    {
+        return 1u;
+    }
+    if (coord + 1u >= side)
+    {
+        return side - 2u;
+    }
+    return coord;
+}
+
+struct CubeBorderStep
+{
+    uint32_t x = 0u;
+    uint32_t y = 0u;
+    uint32_t inX = 0u;
+    uint32_t inY = 0u;
+    float ox = 0.0f;
+    float oy = 0.0f;
+};
+
+CubeBorderStep MakeCubeBorderStep(uint32_t border, uint32_t t, uint32_t side)
+{
+    const float ft = float(t) + 0.5f;
+    const float fside = float(side) + 0.5f;
+    switch (border)
+    {
+    case 0u: return { 0u, t, 1u, t, -0.5f, ft };
+    case 1u: return { side - 1u, t, side - 2u, t, fside, ft };
+    case 2u: return { t, 0u, t, 1u, ft, -0.5f };
+    default: return { t, side - 1u, t, side - 2u, ft, fside };
+    }
+}
+
+void AccumulateDeepGalaxiesEdgeStats(const std::vector<float> &cube, uint32_t side,
+                                     const float faceBasis[18][4],
+                                     DeepGalaxiesQualityMetrics &out)
+{
+    const size_t faceStride = size_t(side) * side * 4u;
+    double edgeSum = 0.0;
+    size_t edgeCount = 0u;
+
+    for (uint32_t f = 0u; f < 6u; ++f)
+    {
+        for (uint32_t b = 0u; b < 4u; ++b)
+        {
+            for (uint32_t t = 0u; t < side; ++t)
+            {
+                const CubeBorderStep step = MakeCubeBorderStep(b, t, side);
+                float outDir[3];
+                SampleCubeFaceDirection(f, step.ox, step.oy, side, faceBasis, outDir);
+                const auto adj = ProjectDirToCubeTexel(outDir, side, faceBasis);
+                const size_t idx = size_t(f) * faceStride + (size_t(step.y) * side + step.x) * 4u;
+                const size_t idxIn = size_t(f) * faceStride + (size_t(step.inY) * side + step.inX) * 4u;
+                const size_t idxAdj = size_t(adj[0]) * faceStride +
+                    (size_t(adj[2]) * side + adj[1]) * 4u;
+                const size_t idxAdjIn = size_t(adj[0]) * faceStride +
+                    (size_t(InwardCubeCoord(adj[2], side)) * side + InwardCubeCoord(adj[1], side)) * 4u;
+
+                const double diff = CubeRgbDiff(cube, idx, idxAdj);
+                const double localGrad = std::max(CubeRgbDiff(cube, idx, idxIn),
+                                                  CubeRgbDiff(cube, idxAdj, idxAdjIn));
+                edgeSum += diff;
+                ++edgeCount;
+                out.maxEdgeDiff = std::max(out.maxEdgeDiff, diff);
+                out.maxExcessEdgeJump = std::max(
+                    out.maxExcessEdgeJump, std::max(0.0, diff - localGrad * 2.2 - 0.04));
+            }
+        }
+    }
+    out.meanEdgeDiff = edgeSum / double(std::max<size_t>(edgeCount, 1u));
+}
+
+struct DeepGalaxiesScanAccum
+{
+    double intSum = 0.0;
+    size_t intCount = 0u;
+    std::vector<float> lumaSamples;
+};
+
+void AccumulateDeepGalaxiesFaceStats(const std::vector<float> &cube, uint32_t f, uint32_t side,
+                                     DeepGalaxiesQualityMetrics &out, DeepGalaxiesScanAccum &acc)
+{
+    const size_t faceOffset = size_t(f) * size_t(side) * side * 4u;
+    double faceSum = 0.0;
+    double facePeak = 0.0;
+
+    for (uint32_t y = 0u; y < side; ++y)
+    {
+        for (uint32_t x = 0u; x < side; ++x)
+        {
+            const size_t idx = faceOffset + (size_t(y) * side + x) * 4u;
+            const bool finite = std::isfinite(cube[idx]) && std::isfinite(cube[idx + 1u]) &&
+                                std::isfinite(cube[idx + 2u]);
+            Require(finite, "non-finite deep galaxies texel");
+
+            const double luma = CubeTexelLuma(cube, idx);
+            faceSum += luma;
+            facePeak = std::max(facePeak, luma);
+            out.maxLuma = std::max(out.maxLuma, luma);
+            if (((x | y) & 1u) == 0u)
+            {
+                acc.lumaSamples.push_back(float(luma));
+            }
+            if (x + 1u < side)
+            {
+                const double d = CubeRgbDiff(cube, idx, idx + 4u);
+                acc.intSum += d;
+                out.maxInteriorDiff = std::max(out.maxInteriorDiff, d);
+                ++acc.intCount;
+            }
+            if (y + 1u < side)
+            {
+                const double d = CubeRgbDiff(cube, idx, idx + size_t(side) * 4u);
+                acc.intSum += d;
+                out.maxInteriorDiff = std::max(out.maxInteriorDiff, d);
+                ++acc.intCount;
+            }
+            const bool interior = x >= 2u && x + 2u < side && y >= 2u && y + 2u < side;
+            if (interior && MaxNeighborhoodLuma5x5(cube, faceOffset, x, y, side) < 0.025)
+            {
+                const double sx = std::abs(luma - CubeTexelLuma(cube, idx + 4u));
+                const double sy = std::abs(luma - CubeTexelLuma(cube, idx + size_t(side) * 4u));
+                out.maxFaintHaloStep = std::max(out.maxFaintHaloStep, std::max(sx, sy));
+            }
+        }
+    }
+
+    const double faceMean = faceSum / double(size_t(side) * side);
+    out.minFaceMean = std::min(out.minFaceMean, faceMean);
+    out.maxFaceMean = std::max(out.maxFaceMean, faceMean);
+    out.minFacePeak = std::min(out.minFacePeak, facePeak);
+}
+
+DeepGalaxiesQualityMetrics MeasureDeepGalaxiesQuality(const std::vector<float> &cube,
+                                                      uint32_t side,
+                                                      const float faceBasis[18][4])
+{
+    DeepGalaxiesQualityMetrics out;
+    out.minFaceMean = 1e9;
+    out.minFacePeak = 1e9;
+    DeepGalaxiesScanAccum acc;
+    acc.lumaSamples.reserve(size_t(side / 2u) * (side / 2u) * 6u);
+
+    for (uint32_t f = 0u; f < 6u; ++f)
+    {
+        AccumulateDeepGalaxiesFaceStats(cube, f, side, out, acc);
+    }
+
+    out.meanInteriorDiff = acc.intSum / double(std::max<size_t>(acc.intCount, 1u));
+    AccumulateDeepGalaxiesEdgeStats(cube, side, faceBasis, out);
+
+    const size_t medIdx = acc.lumaSamples.size() / 2u;
+    std::nth_element(acc.lumaSamples.begin(), acc.lumaSamples.begin() + medIdx, acc.lumaSamples.end());
+    out.medianLuma = double(acc.lumaSamples[medIdx]);
+    const size_t p90Idx = (acc.lumaSamples.size() * 9u) / 10u;
+    std::nth_element(acc.lumaSamples.begin(), acc.lumaSamples.begin() + p90Idx, acc.lumaSamples.end());
+    out.p90Luma = double(acc.lumaSamples[p90Idx]);
+    return out;
+}
+
+std::vector<float> RenderDeepGalaxiesScenario(nvrhi::IDevice *device,
+                                              qray::rhi::RhiFrameContext &frames,
+                                              qray::RhiProceduralSkyPass &sky,
+                                              float scale,
+                                              float celestialRot,
+                                              qray::RhiProceduralSkyPass::Params &outSkyParams)
+{
+    outSkyParams = MakeAaaBaseParams();
+    outSkyParams.sunDirection[2] = -0.35f;
+    outSkyParams.sunDirection[0] = std::sqrt(1.0f - 0.35f * 0.35f);
+    outSkyParams.sunDirection[3] = 0.0f;
+    outSkyParams.atmosphereParams[3] = celestialRot;
+
+    qray::RhiProceduralSkyPass::CosmicParams cp{};
+    cp.cosmicConfig[0] = float(QR_COSMIC_SKY_STYLE_DEEP_GALAXIES);
+    cp.cosmicConfig[1] = 1.35f;
+    cp.cosmicConfig[2] = 8.4f;
+    cp.cosmicConfig[3] = scale;
+    cp.cosmicPrimary[0] = 0.95f;
+    cp.cosmicPrimary[1] = 0.76f;
+    cp.cosmicPrimary[2] = 0.52f;
+    cp.cosmicPrimary[3] = 1.0f;
+    cp.cosmicSecondary[0] = 0.42f;
+    cp.cosmicSecondary[1] = 0.62f;
+    cp.cosmicSecondary[2] = 0.98f;
+    cp.cosmicSecondary[3] = 1.0f;
+    cp.cirrusMotion[2] = celestialRot;
+
+    sky.Invalidate();
+    sky.SetCosmicParams(cp);
+    frames.BeginSlot(0);
+    sky.Render(frames.GetCommandList(0), 0, outSkyParams);
+    frames.EndSlot(0);
+    return ReadCube(device, sky.GetCubemapTexture());
+}
+
+void CheckCosmicDeepGalaxiesSeamlessAndSmooth(nvrhi::IDevice *device,
+                                              qray::rhi::RhiFrameContext &frames,
+                                              qray::RhiProceduralSkyPass &sky,
+                                              const std::string &captureDir)
+{
+    qray::RhiProceduralSkyPass::Params skyParams{};
+    const auto cube = RenderDeepGalaxiesScenario(device, frames, sky, 1.0f, 0.73f, skyParams);
+    DumpScenarioCapture(device, sky, captureDir, "deep_galaxies_rot.bin");
+    const auto m = MeasureDeepGalaxiesQuality(cube, 1024u, skyParams.faceBasis);
+
+    std::cout << "Deep galaxies quality: meanEdge=" << m.meanEdgeDiff
+              << ", meanInt=" << m.meanInteriorDiff
+              << ", maxEdge=" << m.maxEdgeDiff
+              << ", maxInt=" << m.maxInteriorDiff
+              << ", maxExcessJump=" << m.maxExcessEdgeJump
+              << ", faintStep=" << m.maxFaintHaloStep
+              << ", faceMean=[" << m.minFaceMean << ", " << m.maxFaceMean << "]"
+              << ", minFacePeak=" << m.minFacePeak
+              << ", luma[med/p90/max]=" << m.medianLuma << "/" << m.p90Luma
+              << "/" << m.maxLuma << '\n';
+
+    Require(m.meanEdgeDiff <= m.meanInteriorDiff * 1.45 + 0.002,
+            "deep galaxies cubemap has edge discontinuity");
+    Require(m.maxEdgeDiff <= std::max(0.25, m.maxInteriorDiff * 1.15) &&
+                m.maxExcessEdgeJump < 0.05,
+            "deep galaxies cubemap has truncated galaxy seam on cube edge");
+    Require(m.minFacePeak > 0.35 && (m.maxFaceMean / std::max(m.minFaceMean, 1e-5)) < 2.8,
+            "deep galaxies distribution is imbalanced across cube faces");
+    Require(m.medianLuma < 0.05 && m.p90Luma < 0.14 && m.maxLuma > 0.60,
+            "deep galaxies contrast or background darkness out of bounds");
+    Require(m.maxFaintHaloStep < 0.020,
+            "deep galaxies outer halo has hard circular cutoff rim");
+
+    const auto envMip6 = ReadCube(device, sky.GetEnvironmentTexture(), 6);
+    float maxEnvLuma = 0.0f;
+    float maxEnvChroma = 0.0f;
+    for (size_t i = 0; i < envMip6.size(); i += 4u)
+    {
+        const float r = envMip6[i];
+        const float g = envMip6[i + 1u];
+        const float b = envMip6[i + 2u];
+        Require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b),
+                "non-finite deep galaxies GI mip");
+        maxEnvLuma = std::max(maxEnvLuma, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+        maxEnvChroma = std::max(maxEnvChroma, std::max(std::abs(r - g), std::abs(r - b)));
+    }
+    Require(maxEnvLuma > 0.015f && maxEnvChroma > 0.005f,
+            "deep galaxies backdrop must provide colored diffuse GI bounce");
+
+    RenderDeepGalaxiesScenario(device, frames, sky, 1.0f, 1.46f, skyParams);
+    DumpScenarioCapture(device, sky, captureDir, "deep_galaxies_rot2.bin");
+
+    for (float testScale : { 0.15f, 3.0f })
+    {
+        const auto scaledCube = RenderDeepGalaxiesScenario(device, frames, sky, testScale, 0.73f, skyParams);
+        const auto sm = MeasureDeepGalaxiesQuality(scaledCube, 1024u, skyParams.faceBasis);
+        std::cout << "Deep galaxies scale=" << testScale
+                  << ": meanEdge=" << sm.meanEdgeDiff
+                  << ", meanInt=" << sm.meanInteriorDiff
+                  << ", maxEdge=" << sm.maxEdgeDiff
+                  << ", maxExcessJump=" << sm.maxExcessEdgeJump << '\n';
+        Require(sm.meanEdgeDiff <= sm.meanInteriorDiff * 1.50 + 0.002 &&
+                    sm.maxExcessEdgeJump < 0.08,
+                "deep galaxies edge continuity failed at extreme scale");
+    }
+
+    sky.SetCosmicParams({});
 }
 
 void CheckCoverageCoherenceScaleAndThickness(nvrhi::IDevice *device,
@@ -2082,36 +2444,1023 @@ void CheckTimeOfDayPresets(nvrhi::IDevice *device,
             "dawn and sunset sunward clouds lacked warm scattering tint");
 }
 
+struct CloudOcclusionScenario
+{
+    qray::RhiProceduralSkyPass::Params sky{};
+    qray::RhiProceduralSkyPass::CosmicParams cosmic{};
+    uint32_t slot = 0u;
+    uint32_t quality = 2u;
+};
+
+struct ZenithOcclusionMetrics
+{
+    size_t opaqueCoreCount = 0u;
+    size_t opaqueStarSpikes = 0u;
+    double maxOpaqueSpike = 0.0;
+    size_t clearCount = 0u;
+    double clearMeanLuma = 0.0;
+    double clearStarPeak = 0.0;
+};
+
+qray::RhiProceduralSkyPass::CosmicParams MakeTestCosmicParams(QrCosmicSkyStyle style, float intensity,
+                                                              float seed, float scale)
+{
+    qray::RhiProceduralSkyPass::CosmicParams cp{};
+    cp.cosmicConfig[0] = float(style);
+    cp.cosmicConfig[1] = intensity;
+    cp.cosmicConfig[2] = seed;
+    cp.cosmicConfig[3] = scale;
+    cp.cosmicPrimary[0] = 0.22f;
+    cp.cosmicPrimary[1] = 0.78f;
+    cp.cosmicPrimary[2] = 0.96f;
+    cp.cosmicPrimary[3] = 1.0f;
+    cp.cosmicSecondary[0] = 0.96f;
+    cp.cosmicSecondary[1] = 0.26f;
+    cp.cosmicSecondary[2] = 0.68f;
+    cp.cosmicSecondary[3] = 1.0f;
+    return cp;
+}
+
+void AddZenithTestPlanet(qray::RhiProceduralSkyPass::CosmicParams &cp, float radius)
+{
+    cp.cirrusMotion[3] = 1.0f;
+    cp.planetDirRadius[0][0] = 0.0f;
+    cp.planetDirRadius[0][1] = 0.0f;
+    cp.planetDirRadius[0][2] = 1.0f;
+    cp.planetDirRadius[0][3] = radius;
+    cp.planetAlbedoSeed[0][0] = 0.92f;
+    cp.planetAlbedoSeed[0][1] = 0.80f;
+    cp.planetAlbedoSeed[0][2] = 0.58f;
+    cp.planetAlbedoSeed[0][3] = 3.5f;
+    cp.planetMeta[0][0] = 1.0f;
+}
+
+void RenderOcclusionScenario(qray::rhi::RhiFrameContext &frames,
+                             qray::RhiCloudsPass &clouds,
+                             qray::RhiProceduralSkyPass &sky,
+                             const CloudOcclusionScenario &sc)
+{
+    const bool cloudsOn = sc.sky.cloudParams[3] > 0.5f && sc.sky.skyParams[1] > 0.0f;
+    qray::RhiCloudsPass::LayerParams layer{};
+    std::memcpy(&layer, &sc.sky, sizeof(sc.sky));
+    layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(sc.quality));
+    layer.cloudMarch[2] = sc.sky.cloudAnchor[3];
+    layer.cloudMarch[3] = 0.72f;
+
+    qray::RhiCloudsPass::ShadowParams shadow{};
+    std::memcpy(shadow.sunDirection, sc.sky.sunDirection, sizeof(shadow.sunDirection));
+    shadow.sunDirection[3] = sc.sky.cloudLayer[0];
+    shadow.cloudLayer[0] = sc.sky.cloudLayer[1];
+    shadow.cloudLayer[1] = sc.sky.cloudParams[0];
+    shadow.cloudLayer[2] = sc.sky.cloudParams[1];
+    shadow.cloudLayer[3] = layer.cloudMarch[2];
+    shadow.cloudMarch[0] = sc.sky.cloudColor[3];
+    shadow.cloudMarch[1] = sc.sky.cloudParams[2];
+    std::memcpy(shadow.cloudShape, sc.sky.cloudShape, sizeof(shadow.cloudShape));
+
+    sky.Invalidate();
+    sky.SetCosmicParams(sc.cosmic);
+    frames.BeginSlot(sc.slot);
+    bool updated = false;
+    uint32_t offset = 0u;
+    uint32_t count = qray::RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
+    if (cloudsOn)
+    {
+        updated = clouds.Render(frames.GetCommandList(sc.slot), sc.slot, layer, shadow, sc.quality);
+        offset = clouds.GetLastUpdatedFaceOffset();
+        count = clouds.GetLastUpdatedFaceCount();
+        Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()),
+                "bind cloud layer for occlusion check");
+    }
+    sky.Render(frames.GetCommandList(sc.slot), sc.slot, sc.sky, updated, offset, count);
+    frames.EndSlot(sc.slot);
+}
+
+bool NeighborsAlphaInRange(const std::vector<float> &cube, size_t faceBase,
+                           uint32_t x, uint32_t y, uint32_t side,
+                           float minAlpha, float maxAlpha)
+{
+    static constexpr int kOffsets[4][2] = { {-3, 0}, {3, 0}, {0, -3}, {0, 3} };
+    for (const auto &off : kOffsets)
+    {
+        const uint32_t nx = uint32_t(int(x) + off[0]);
+        const uint32_t ny = uint32_t(int(y) + off[1]);
+        const float a = cube[faceBase + (size_t(ny) * side + nx) * 4u + 3u];
+        if (a < minAlpha || a > maxAlpha)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+double NeighborMedianLumaAt2(const std::vector<float> &cube, size_t faceBase,
+                             uint32_t x, uint32_t y, uint32_t side)
+{
+    static constexpr int kOffsets[4][2] = { {-2, 0}, {2, 0}, {0, -2}, {0, 2} };
+    std::array<double, 4> vals{};
+    for (size_t i = 0; i < 4u; ++i)
+    {
+        const uint32_t nx = uint32_t(int(x) + kOffsets[i][0]);
+        const uint32_t ny = uint32_t(int(y) + kOffsets[i][1]);
+        vals[i] = CubeTexelLuma(cube, faceBase + (size_t(ny) * side + nx) * 4u);
+    }
+    std::sort(vals.begin(), vals.end());
+    return 0.5 * (vals[1] + vals[2]);
+}
+
+ZenithOcclusionMetrics MeasureZenithStarOcclusion(const std::vector<float> &envCube,
+                                                  const std::vector<float> &visCube,
+                                                  uint32_t side)
+{
+    const size_t faceBase = 4u * size_t(side) * side * 4u;
+    ZenithOcclusionMetrics out;
+    double clearSum = 0.0;
+
+    for (uint32_t y = 4u; y + 4u < side; ++y)
+    {
+        for (uint32_t x = 4u; x + 4u < side; ++x)
+        {
+            const size_t idx = faceBase + (size_t(y) * side + x) * 4u;
+            const float a = envCube[idx + 3u];
+            const double luma = CubeTexelLuma(visCube, idx);
+            if (a < 0.02f && NeighborsAlphaInRange(envCube, faceBase, x, y, side, 0.0f, 0.03f))
+            {
+                ++out.opaqueCoreCount;
+                const double bg = NeighborMedianLumaAt2(visCube, faceBase, x, y, side);
+                if (luma > bg * 1.8 + 0.025)
+                {
+                    ++out.opaqueStarSpikes;
+                    out.maxOpaqueSpike = std::max(out.maxOpaqueSpike, luma - bg);
+                }
+            }
+            else if (a > 0.99f && NeighborsAlphaInRange(envCube, faceBase, x, y, side, 0.99f, 2.0f))
+            {
+                ++out.clearCount;
+                clearSum += luma;
+                const double bg = NeighborMedianLumaAt2(visCube, faceBase, x, y, side);
+                out.clearStarPeak = std::max(out.clearStarPeak, luma - bg);
+            }
+        }
+    }
+
+    out.clearMeanLuma = out.clearCount > 0u ? (clearSum / double(out.clearCount)) : 0.0;
+    return out;
+}
+
+CloudOcclusionScenario MakeCosmicNightCloudScenario(float coverage, float density, float speed)
+{
+    CloudOcclusionScenario sc;
+    sc.sky = MakeAaaBaseParams();
+    sc.sky.sunDirection[0] = 0.0f;
+    sc.sky.sunDirection[1] = 0.0f;
+    sc.sky.sunDirection[2] = -0.8f;
+    sc.sky.sunDirection[3] = 0.0f;
+    sc.sky.moonDirection[0] = 0.65f;
+    sc.sky.moonDirection[1] = 0.25f;
+    sc.sky.moonDirection[2] = 0.7159f;
+    sc.sky.moonDirection[3] = 0.022f;
+    sc.sky.moonParams[0] = 0.85f;
+    sc.sky.moonParams[1] = 0.78f;
+    sc.sky.moonParams[2] = 1.0f;
+    sc.sky.moonParams[3] = 0.85f;
+    sc.sky.starParams[0] = 1.0f;
+    sc.sky.starParams[1] = 2.5f;
+    sc.sky.starParams[2] = 2.0f;
+    sc.sky.cloudColor[0] = sc.sky.cloudColor[1] = sc.sky.cloudColor[2] = 1.0f;
+    sc.sky.cloudParams[0] = coverage;
+    sc.sky.cloudParams[1] = density;
+    sc.sky.cloudParams[2] = speed;
+    sc.sky.cloudParams[3] = 1.0f;
+    sc.sky.cloudAnchor[0] = 420.0f;
+    sc.sky.cloudAnchor[1] = -810.0f;
+    sc.sky.cloudAnchor[2] = 2.0f;
+    sc.sky.cloudAnchor[3] = 0.45f;
+    sc.sky.cloudShape[0] = 1.15f;
+    sc.sky.cloudShape[1] = 0.55f;
+    sc.sky.cloudShape[2] = 1.00f;
+    sc.sky.cloudShape[3] = 0.40f;
+    sc.cosmic = MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_NEBULA_RIFT, 2.0f, 2.5f, 1.1f);
+    return sc;
+}
+
+double PairRgbDiffAt(const std::vector<float> &a, const std::vector<float> &b, size_t idx)
+{
+    const double dr = std::abs(double(a[idx]) - double(b[idx]));
+    const double dg = std::abs(double(a[idx + 1u]) - double(b[idx + 1u]));
+    const double db = std::abs(double(a[idx + 2u]) - double(b[idx + 2u]));
+    return std::max(dr, std::max(dg, db));
+}
+
+void CheckOvercastAndUnlitCloudOcclusion(nvrhi::IDevice *device,
+                                         qray::rhi::RhiFrameContext &frames,
+                                         qray::RhiCloudsPass &clouds,
+                                         qray::RhiProceduralSkyPass &sky,
+                                         const std::string &captureDir)
+{
+    CloudOcclusionScenario sc = MakeCosmicNightCloudScenario(1.0f, 1.0f, 0.0f);
+    AddZenithTestPlanet(sc.cosmic, 0.25f);
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "clouds_overcast_cosmic.bin");
+
+    const auto cloudZenith = ReadCube(device, clouds.GetLayerTexture(), 0, 32);
+    const auto envZenith = ReadCube(device, sky.GetEnvironmentTexture(), 0, 32);
+    const auto visWithCosmic = ReadCube(device, sky.GetCubemapTexture(), 0, 32);
+    const size_t zStart = 4u * 32u * 32u * 4u;
+    const size_t zEnd = 5u * 32u * 32u * 4u;
+    for (size_t i = zStart; i < zEnd; i += 4u)
+    {
+        Require(cloudZenith[i + 3u] == 0.0f && envZenith[i + 3u] == 0.0f,
+                "overcast clouds at density=1.0, opacity=1.0 leaked nonzero transmittance");
+    }
+
+    sc.slot = 1u;
+    sc.cosmic = {};
+    sc.sky.starParams[0] = 0.0f;
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    const auto visCloudOnly = ReadCube(device, sky.GetCubemapTexture(), 0, 32);
+    double maxDiff = 0.0;
+    for (size_t i = zStart; i < zEnd; i += 4u)
+    {
+        maxDiff = std::max(maxDiff, PairRgbDiffAt(visWithCosmic, visCloudOnly, i));
+    }
+    Require(maxDiff < 1e-4, "cosmic nebula/planet/stars leaked through overcast cloud zenith");
+
+    sc = MakeCosmicNightCloudScenario(1.0f, 1.0f, 0.0f);
+    sc.slot = 0u;
+    sc.sky.skyParams[1] = 0.5f;
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    const auto halfCloud = ReadCube(device, clouds.GetLayerTexture(), 0, 16);
+    const float halfAlpha = halfCloud[(4u * 16u * 16u + 8u * 16u + 8u) * 4u + 3u];
+    Require(halfAlpha > 0.49f && halfAlpha < 0.51f,
+            "cloud opacity=0.5 slider broke smooth transmittance blending");
+
+    CloudOcclusionScenario unlit = MakeCosmicNightCloudScenario(1.0f, 1.0f, 0.0f);
+    unlit.slot = 1u;
+    unlit.sky.skyTint[0] = unlit.sky.skyTint[1] = unlit.sky.skyTint[2] = 0.0f;
+    unlit.sky.atmosphereParams[0] = 0.0f;
+    unlit.sky.moonDirection[3] = 0.0f;
+    unlit.sky.moonParams[0] = unlit.sky.moonParams[1] = unlit.sky.moonParams[2] = 0.0f;
+    RenderOcclusionScenario(frames, clouds, sky, unlit);
+    const auto unlitCloud = ReadCube(device, clouds.GetLayerTexture(), 0, 16);
+    const auto unlitSky = ReadCube(device, sky.GetCubemapTexture(), 0, 16);
+    const size_t cIdx = (4u * 16u * 16u + 8u * 16u + 8u) * 4u;
+    Require(unlitCloud[cIdx + 3u] == 0.0f && CubeTexelLuma(unlitSky, cIdx) < 1e-4,
+            "unlit volumetric clouds skipped raymarching instead of occluding cosmic sky");
+}
+
+double ComputeZenithAlphaRmsDiff(const std::vector<float> &a, const std::vector<float> &b, uint32_t side)
+{
+    const size_t faceBase = 4u * size_t(side) * side * 4u;
+    const size_t count = size_t(side) * side;
+    double sumSq = 0.0;
+    for (size_t p = 0u; p < count; ++p)
+    {
+        const double d = double(a[faceBase + p * 4u + 3u]) - double(b[faceBase + p * 4u + 3u]);
+        sumSq += d * d;
+    }
+    return std::sqrt(sumSq / double(std::max<size_t>(count, 1u)));
+}
+
+void CheckScatteredCloudsAndCosmicOcclusion(nvrhi::IDevice *device,
+                                            qray::rhi::RhiFrameContext &frames,
+                                            qray::RhiCloudsPass &clouds,
+                                            qray::RhiProceduralSkyPass &sky,
+                                            const std::string &captureDir)
+{
+    const float windSpeed = qray::RhiCloudsPass::GetWindSpeed(1.5f, 3500.0f);
+    CloudOcclusionScenario sc = MakeCosmicNightCloudScenario(0.55f, 1.0f, windSpeed);
+    sc.sky.cloudColor[3] = 0.0f;
+    AddZenithTestPlanet(sc.cosmic, 0.20f);
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "clouds_scattered_nebula_t0.bin");
+
+    auto envCube0 = ReadCube(device, sky.GetEnvironmentTexture(), 0);
+    auto visCube = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const auto mNebula0 = MeasureZenithStarOcclusion(envCube0, visCube, 1024u);
+    std::cout << "Scattered clouds over Nebula t0: opaqueCore=" << mNebula0.opaqueCoreCount
+              << ", spikes=" << mNebula0.opaqueStarSpikes
+              << ", maxSpike=" << mNebula0.maxOpaqueSpike
+              << ", clearCnt=" << mNebula0.clearCount
+              << ", clearLuma=" << mNebula0.clearMeanLuma
+              << ", clearStarPeak=" << mNebula0.clearStarPeak << '\n';
+    Require(mNebula0.opaqueCoreCount > 10000u && mNebula0.opaqueStarSpikes == 0u,
+            "stars or bright dots leaked through scattered dense clouds (nebula t0)");
+    Require(mNebula0.clearCount > 10000u && mNebula0.clearMeanLuma > 0.04 &&
+                mNebula0.clearStarPeak > 0.25,
+            "clear sky gaps lost cosmic nebula or 4K star visibility");
+
+    sc.slot = 1u;
+    sc.sky.cloudColor[3] = 2.5f;
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "clouds_scattered_nebula_t1.bin");
+    auto envCube1 = ReadCube(device, sky.GetEnvironmentTexture(), 0);
+    visCube = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const auto mNebula1 = MeasureZenithStarOcclusion(envCube1, visCube, 1024u);
+    const double driftRms = ComputeZenithAlphaRmsDiff(envCube0, envCube1, 1024u);
+    Require(driftRms > 0.05, "scattered clouds did not drift across animated frames");
+    Require(mNebula1.opaqueCoreCount > 10000u && mNebula1.opaqueStarSpikes == 0u,
+            "stars leaked through wind-drifted scattered dense clouds (nebula t1)");
+
+    sc = MakeCosmicNightCloudScenario(0.55f, 1.0f, 0.0f);
+    sc.slot = 0u;
+    sc.cosmic = MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_DEEP_GALAXIES, 1.6f, 8.4f, 1.0f);
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "clouds_scattered_galaxies.bin");
+    envCube1 = ReadCube(device, sky.GetEnvironmentTexture(), 0);
+    visCube = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const auto mGal = MeasureZenithStarOcclusion(envCube1, visCube, 1024u);
+    Require(mGal.opaqueCoreCount > 10000u && mGal.opaqueStarSpikes == 0u &&
+                mGal.clearStarPeak > 0.25,
+            "scattered clouds leaked stars/galaxies or lost clear stars in Deep Galaxies");
+
+    sc = MakeCosmicNightCloudScenario(0.55f, 1.0f, 0.0f);
+    sc.slot = 1u;
+    sc.sky.sunDirection[0] = 0.45f;
+    sc.sky.sunDirection[1] = 0.25f;
+    sc.sky.sunDirection[2] = 0.857f;
+    sc.sky.sunDirection[3] = 1.0f;
+    sc.sky.skyTint[0] = 0.25f;
+    sc.sky.skyTint[1] = 0.35f;
+    sc.sky.skyTint[2] = 0.55f;
+    sc.sky.atmosphereParams[0] = 0.15f;
+    sc.cosmic = MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_DEEP_GALAXIES, 1.6f, 8.4f, 1.0f);
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "clouds_sunlit_cosmic.bin");
+    envCube1 = ReadCube(device, sky.GetEnvironmentTexture(), 0);
+    visCube = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const auto mSunlit = MeasureZenithStarOcclusion(envCube1, visCube, 1024u);
+    std::cout << "Sunlit clouds over Deep Galaxies: opaqueCore=" << mSunlit.opaqueCoreCount
+              << ", spikes=" << mSunlit.opaqueStarSpikes
+              << ", clearStarPeak=" << mSunlit.clearStarPeak << '\n';
+    Require(mSunlit.opaqueCoreCount > 10000u && mSunlit.opaqueStarSpikes == 0u &&
+                mSunlit.clearStarPeak > 0.25,
+            "sunlit clouds over Deep Galaxies leaked stars or lost clear sky stars");
+}
+
+struct CirrusOpaqueBleedMetrics
+{
+    double maxGrad = 0.0;
+    double maxOpaqueLuma = 0.0;
+    size_t opaquePairs = 0u;
+};
+
+CirrusOpaqueBleedMetrics MeasureCirrusOpaqueBleed(const std::vector<float> &envCube,
+                                                   const std::vector<float> &visWithCosmic,
+                                                   const std::vector<float> &visNoCosmic,
+                                                   uint32_t side)
+{
+    const size_t faceBase = 4u * size_t(side) * side * 4u;
+    CirrusOpaqueBleedMetrics out;
+    for (uint32_t y = 2u; y + 3u < side; ++y)
+    {
+        for (uint32_t x = 2u; x + 3u < side; ++x)
+        {
+            const size_t idx = faceBase + (size_t(y) * side + x) * 4u;
+            const size_t rightIdx = idx + 4u;
+            if (envCube[idx + 3u] < 1e-4f && envCube[rightIdx + 3u] < 1e-4f)
+            {
+                const double l0 = CubeTexelLuma(visWithCosmic, idx);
+                const double d0 = l0 - CubeTexelLuma(visNoCosmic, idx);
+                const double d1 = CubeTexelLuma(visWithCosmic, rightIdx) - CubeTexelLuma(visNoCosmic, rightIdx);
+                out.maxGrad = std::max(out.maxGrad, std::abs(d1 - d0));
+                out.maxOpaqueLuma = std::max(out.maxOpaqueLuma, l0);
+                ++out.opaquePairs;
+            }
+        }
+    }
+    return out;
+}
+
+void CheckCirrusOccludesCosmicAndStars(nvrhi::IDevice *device,
+                                       qray::rhi::RhiFrameContext &frames,
+                                       qray::RhiCloudsPass &clouds,
+                                       qray::RhiProceduralSkyPass &sky,
+                                       const std::string &captureDir)
+{
+    CloudOcclusionScenario sc = MakeCosmicNightCloudScenario(0.45f, 1.0f, 0.0f);
+    sc.sky.cloudParams[3] = 0.0f;
+    sc.sky.atmosphereParams[0] = 0.0f;
+    sc.sky.moonDirection[3] = 0.0f;
+    sc.sky.moonParams[0] = sc.sky.moonParams[1] = sc.sky.moonParams[2] = 0.0f;
+    sc.cosmic = MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_DEEP_GALAXIES, 1.8f, 8.4f, 1.0f);
+    sc.cosmic.cirrusParams[0] = 1.0f;
+    sc.cosmic.cirrusParams[1] = 0.08f;
+    sc.cosmic.cirrusParams[2] = 1.2f;
+    sc.cosmic.cirrusParams[3] = 7000.0f;
+    sc.cosmic.cirrusMotion[0] = 1.0f;
+    sc.cosmic.cirrusMotion[1] = 2.0f;
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    DumpScenarioCapture(device, sky, captureDir, "cirrus_dense_cosmic.bin");
+
+    const auto envCube = ReadCube(device, sky.GetEnvironmentTexture(), 0);
+    const auto visWithCosmic = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const auto mCirrus = MeasureZenithStarOcclusion(envCube, visWithCosmic, 1024u);
+
+    sc.slot = 1u;
+    sc.cosmic.cosmicConfig[0] = 0.0f;
+    sc.sky.starParams[0] = 0.0f;
+    RenderOcclusionScenario(frames, clouds, sky, sc);
+    const auto visNoCosmic = ReadCube(device, sky.GetCubemapTexture(), 0);
+
+    const CirrusOpaqueBleedMetrics bleed =
+        MeasureCirrusOpaqueBleed(envCube, visWithCosmic, visNoCosmic, 1024u);
+    std::cout << "Dense cirrus over Deep Galaxies: opaqueCore=" << mCirrus.opaqueCoreCount
+              << ", spikes=" << mCirrus.opaqueStarSpikes
+              << ", clearStarPeak=" << mCirrus.clearStarPeak
+              << ", cosmicBleedGrad=" << bleed.maxGrad
+              << ", maxOpaqueLuma=" << bleed.maxOpaqueLuma
+              << " (" << bleed.opaquePairs << " pairs)\n";
+
+    Require(mCirrus.opaqueCoreCount > 1000u,
+            "dense cirrus stayed capped below opaque occlusion (<0.02 transmittance)");
+    Require(mCirrus.opaqueStarSpikes == 0u,
+            "stars leaked through dense opaque cirrus wisps");
+    Require(mCirrus.clearStarPeak > 0.25,
+            "clear sky around cirrus wisps lost 4K stars");
+    Require(bleed.opaquePairs > 1000u && bleed.maxGrad < 0.002 && bleed.maxOpaqueLuma < 0.03,
+            "cirrus copied localized cosmic background onto opaque cloud body");
+    sky.SetCosmicParams({});
+}
+
+void CheckRaygenCosmicStarProbe(nvrhi::IDevice *device,
+                                qray::rhi::RhiFrameContext &frames,
+                                qray::RhiCloudsPass &clouds,
+                                qray::RhiProceduralSkyPass &sky,
+                                const std::string &probePath)
+{
+    const CloudOcclusionScenario sc = MakeCosmicNightCloudScenario(0.45f, 1.0f, 0.0f);
+    qray::ShGlobalUniform uniform{};
+    uniform.skyType = SKY_TYPE_PROCEDURAL;
+    uniform.skyColorMultiplier = 1.0f;
+    uniform.worldUpVector[2] = 1.0f;
+    uniform.view[0] = uniform.view[5] = uniform.view[10] = uniform.view[15] = 1.0f;
+    std::memcpy(uniform.viewPrev, uniform.view, sizeof(uniform.view));
+    uniform.projection[0] = uniform.projection[5] = uniform.projection[10] = uniform.projection[11] = 1.0f;
+    std::memcpy(uniform.projectionPrev, uniform.projection, sizeof(uniform.projection));
+    qray::PopulateProceduralSkyCosmicUniform(sc.sky, sc.cosmic, SKY_TYPE_PROCEDURAL, false, &uniform);
+
+    const auto res = Probe(device, frames, clouds, sky, uniform, probePath, false);
+    std::cout << "4K raygen cosmic star occlusion probe: clear=" << res[32]
+              << ", cloud0.10=" << res[33]
+              << ", cloud0.015=" << res[34]
+              << ", rim0.50=" << res[35] << '\n';
+    Require(res[32] > 0.25f, "clear cosmic sky lost 4K stars in raygen probe");
+    Require(res[33] == 0.0f, "dense cloud (T=0.10) leaked 4K stars under Cosmic Sky mode");
+    Require(res[34] == 0.0f, "near-opaque cloud (T=0.015) leaked 4K stars under Cosmic Sky mode");
+    Require(res[35] < res[32] * 0.15f, "semi-transparent cloud rim did not attenuate 4K stars strongly");
+}
+
+void CheckCloudsOccludeCosmicAndStars(nvrhi::IDevice *device,
+                                      qray::rhi::RhiFrameContext &frames,
+                                      qray::RhiCloudsPass &clouds,
+                                      qray::RhiProceduralSkyPass &sky,
+                                      const std::string &probePath,
+                                      const std::string &captureDir)
+{
+    CheckOvercastAndUnlitCloudOcclusion(device, frames, clouds, sky, captureDir);
+    CheckScatteredCloudsAndCosmicOcclusion(device, frames, clouds, sky, captureDir);
+    CheckCirrusOccludesCosmicAndStars(device, frames, clouds, sky, captureDir);
+    CheckRaygenCosmicStarProbe(device, frames, clouds, sky, probePath);
+}
+
+struct ShadowProbeCaseConfig
+{
+    qray::RhiCloudsPass::LayerParams layer{};
+    qray::RhiCloudsPass::ShadowParams shadow{};
+    float customDir[3] = {};
+    float camPos[3] = {};
+    uint32_t quality = 2u;
+    uint32_t slot = 0u;
+};
+
+ShadowProbeCaseConfig MakeShadowProbeCase(const float skySunDir[3],
+                                          const float casterDir[3],
+                                          float coverage,
+                                          float density,
+                                          uint32_t quality,
+                                          uint32_t slot)
+{
+    ShadowProbeCaseConfig cfg{};
+    const qray::RhiProceduralSkyPass::Params baseSky = MakeAaaBaseParams();
+    std::memcpy(&cfg.layer, &baseSky, sizeof(baseSky));
+    std::memcpy(cfg.layer.sunDirection, skySunDir, sizeof(float) * 3);
+    cfg.layer.sunDirection[3] = 1.0f;
+    std::memcpy(cfg.layer.moonDirection, casterDir, sizeof(float) * 3);
+    cfg.layer.moonDirection[3] = 0.022f;
+    cfg.layer.moonParams[0] = 0.5f;
+    cfg.layer.moonParams[1] = 0.65f;
+    cfg.layer.moonParams[2] = 1.0f;
+    cfg.layer.moonParams[3] = 0.85f;
+    cfg.layer.cloudParams[0] = coverage;
+    cfg.layer.cloudParams[1] = density;
+    cfg.layer.cloudParams[2] = 0.0f;
+    cfg.layer.cloudParams[3] = 1.0f;
+    cfg.layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(quality));
+    cfg.layer.cloudMarch[2] = 0.35f;
+    cfg.layer.cloudMarch[3] = 0.72f;
+
+    std::memcpy(cfg.shadow.sunDirection, casterDir, sizeof(float) * 3);
+    cfg.shadow.sunDirection[3] = cfg.layer.cloudLayer[0];
+    cfg.shadow.cloudLayer[0] = cfg.layer.cloudLayer[1];
+    cfg.shadow.cloudLayer[1] = coverage;
+    cfg.shadow.cloudLayer[2] = density;
+    cfg.shadow.cloudLayer[3] = cfg.layer.cloudMarch[2];
+    cfg.shadow.cloudMarch[2] = 1.0f;
+    std::memcpy(cfg.customDir, casterDir, sizeof(float) * 3);
+    cfg.quality = quality;
+    cfg.slot = slot;
+    return cfg;
+}
+
+qray::ShGlobalUniform BuildCloudShadowProbeUniform(const qray::RhiCloudsPass::LayerParams &layer,
+                                                  const std::array<float, 4> &placement,
+                                                  const float customDir[3],
+                                                  const float camPos[3])
+{
+    qray::ShGlobalUniform uniform{};
+    uniform.skyType = SKY_TYPE_PROCEDURAL;
+    uniform.worldUpVector[2] = 1.0f;
+    std::memcpy(uniform.skyColorDefault, customDir, sizeof(float) * 3);
+    std::memcpy(uniform.cameraPosition, camPos, sizeof(float) * 3);
+    std::memcpy(uniform.cameraPositionPrev, camPos, sizeof(float) * 3);
+    std::memcpy(uniform.cloudShadowPlacement, placement.data(), sizeof(float) * 4);
+    uniform.cloudLayerMotion[1] = layer.cloudLayer[0];
+    uniform.cloudLayerMotion[2] = layer.cloudLayer[1];
+    uniform.cloudLayerMotion[3] = layer.skyParams[1];
+    uniform.view[0] = uniform.view[5] = uniform.view[10] = uniform.view[15] = 1.0f;
+    std::memcpy(uniform.viewPrev, uniform.view, sizeof(uniform.view));
+    uniform.projection[0] = uniform.projection[5] = uniform.projection[10] = uniform.projection[11] = 1.0f;
+    std::memcpy(uniform.projectionPrev, uniform.projection, sizeof(uniform.projection));
+    return uniform;
+}
+
+std::array<float, 4> RenderAndProbeCloudShadowCase(nvrhi::IDevice *device,
+                                                   qray::rhi::RhiFrameContext &frames,
+                                                   qray::RhiCloudsPass &clouds,
+                                                   qray::RhiProceduralSkyPass &sky,
+                                                   const std::string &probePath,
+                                                   const ShadowProbeCaseConfig &cfg)
+{
+    frames.BeginSlot(cfg.slot);
+    const bool updated = clouds.Render(
+        frames.GetCommandList(cfg.slot), cfg.slot, cfg.layer, cfg.shadow, cfg.quality);
+    Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()),
+            "bind cloud layer for god-rays shadow check");
+    qray::RhiProceduralSkyPass::Params skyParams{};
+    std::memcpy(&skyParams, &cfg.layer, sizeof(skyParams));
+    sky.Render(frames.GetCommandList(cfg.slot), cfg.slot, skyParams, updated);
+    frames.EndSlot(cfg.slot);
+
+    const std::array<float, 4> placement = qray::RhiCloudsPass::MakeShadowPlacement(cfg.layer, cfg.shadow);
+    Require(placement[0] > 0.5f, "active celestial caster must enable cloud shadow placement");
+    Require(clouds.ResolveShadowPlacement(cfg.layer, cfg.shadow, cfg.quality)[0] > 0.5f,
+            "ResolveShadowPlacement must enable active celestial caster");
+    const auto uniform = BuildCloudShadowProbeUniform(cfg.layer, placement, cfg.customDir, cfg.camPos);
+    const auto probe = Probe(device, frames, clouds, sky, uniform, probePath, false);
+    return { probe[36], probe[37], probe[38], probe[39] };
+}
+
+void CheckGodRaysCloudOcclusionRegressions(nvrhi::IDevice *device,
+                                           qray::rhi::RhiFrameContext &frames,
+                                           qray::RhiCloudsPass &clouds,
+                                           qray::RhiProceduralSkyPass &sky,
+                                           const std::string &probePath)
+{
+    const float nightSun[3] = { 0.0f, 0.5736f, -0.8192f };
+    const float moonLen = std::sqrt(0.2955f * 0.2955f + 0.7318f * 0.7318f + 0.6141f * 0.6141f);
+    const float moonDir[3] = { -0.2955f / moonLen, -0.7318f / moonLen, 0.6141f / moonLen };
+
+    const auto nightClear = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath,
+        MakeShadowProbeCase(nightSun, moonDir, 0.0f, 1.3f, 0u, 0u));
+    Require(nightClear[0] > 0.99f && nightClear[1] > 0.99f,
+            "clear night sky must keep full moon direct & god-ray transmittance");
+
+    const auto nightOvercast = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath,
+        MakeShadowProbeCase(nightSun, moonDir, 1.0f, 2.0f, 0u, 1u));
+    Require(nightOvercast[1] < 0.005f, "overcast night clouds failed to block moon god rays");
+    Require(nightOvercast[0] < 0.25f, "overcast night clouds failed to attenuate direct moonlight");
+    Require(nightOvercast[2] > 0.99f, "sample above cloud layer was falsely shadowed at night");
+    CheckLayer(ReadCube(device, clouds.GetLayerTexture()));
+
+    const float horizLen = std::sqrt(0.9998f * 0.9998f + 0.015f * 0.015f);
+    const float horizonSun[3] = { 0.9998f / horizLen, 0.0f, -0.015f / horizLen };
+    const auto sunsetOvercast = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath,
+        MakeShadowProbeCase(horizonSun, horizonSun, 1.0f, 2.0f, 2u, 0u));
+    Require(sunsetOvercast[1] < 0.01f, "horizon sunset overcast clouds failed to block god rays");
+
+    const float daySun[3] = { 0.3f, 0.4f, std::sqrt(0.75f) };
+    ShadowProbeCaseConfig scatteredCfg = MakeShadowProbeCase(daySun, daySun, 0.55f, 1.0f, 2u, 1u);
+    RenderAndProbeCloudShadowCase(device, frames, clouds, sky, probePath, scatteredCfg);
+    const auto col = PickShadowColumn(device, clouds.GetShadowTexture(), clouds.GetShadowPlacement());
+    scatteredCfg.camPos[0] = col[0];
+    scatteredCfg.camPos[1] = col[1];
+    scatteredCfg.slot = 0u;
+    const auto colRes = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath, scatteredCfg);
+    Require(std::abs(colRes[0] - std::exp(-col[2])) < 0.003f,
+            "direct sun surface shadow deviated from cloud optical depth");
+    Require(colRes[1] < colRes[0] * 0.45f,
+            "daytime god-ray extinction must follow visual 3x cloud optical depth");
+
+    const auto dayOvercastCfg = MakeShadowProbeCase(daySun, daySun, 1.0f, 2.0f, 2u, 1u);
+    const auto dayOvercast = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath, dayOvercastCfg);
+    Require(dayOvercast[1] < 0.005f, "daytime overcast clouds failed to block god rays");
+
+    const std::array<float, 4> disabledPlacement = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const auto disabledProbe = Probe(
+        device, frames, clouds, sky,
+        BuildCloudShadowProbeUniform(dayOvercastCfg.layer, disabledPlacement, daySun, dayOvercastCfg.camPos),
+        probePath, false);
+    Require(disabledProbe[37] > 0.99f, "disabling cloud shadow must restore god-ray transmittance");
+
+    const auto dayClear = RenderAndProbeCloudShadowCase(
+        device, frames, clouds, sky, probePath,
+        MakeShadowProbeCase(daySun, daySun, 0.0f, 2.0f, 2u, 0u));
+    Require(dayClear[1] > 0.99f, "clearing cloud coverage must restore god-ray transmittance");
+
+    std::cout << "God-rays cloud occlusion checks: nightClear=" << nightClear[1]
+              << ", nightOvercast=" << nightOvercast[1]
+              << ", sunsetOvercast=" << sunsetOvercast[1]
+              << ", dayColDirect=" << colRes[0] << ", dayColShaft=" << colRes[1]
+              << ", dayOvercast=" << dayOvercast[1] << '\n';
+}
+
+qray::RhiProceduralSkyPass::Params MakeHighHdrSunParams(const float sunDir[3], float atmoDensity)
+{
+    qray::RhiProceduralSkyPass::Params p = MakeAaaBaseParams();
+    std::memcpy(p.sunDirection, sunDir, sizeof(float) * 3);
+    p.sunDirection[3] = 1.0f;
+    p.skyParams[2] = 30.0f;
+    p.sunDiscColor[0] = p.sunDiscColor[1] = p.sunDiscColor[2] = 4.0f;
+    p.atmosphereParams[0] = atmoDensity;
+    p.atmosphereParams[1] = 1.0f;
+    p.atmosphereParams[2] = 1.0f;
+    p.cloudParams[3] = 0.0f;
+    return p;
+}
+
+void CheckPlanetAndMoonEclipseSun(nvrhi::IDevice *device,
+                                  qray::rhi::RhiFrameContext &frames,
+                                  qray::RhiProceduralSkyPass &sky)
+{
+    const float zenithSun[3] = { 0.0f, 0.0f, 1.0f };
+    const qray::RhiProceduralSkyPass::Params sunParams = MakeHighHdrSunParams(zenithSun, 1.0f);
+
+    sky.SetCosmicParams({});
+    sky.Invalidate();
+    frames.BeginSlot(0);
+    sky.Render(frames.GetCommandList(0), 0, sunParams);
+    frames.EndSlot(0);
+    const double clearLuma = LumaAtFaceCenter(ReadCube(device, sky.GetCubemapTexture(), 0, 16), 16, 4);
+    Require(clearLuma > 60.0, "120-HDR zenith sun baseline is unexpectedly dim");
+
+    qray::RhiProceduralSkyPass::CosmicParams planetCp = MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_NEBULA_RIFT, 0.9f, 2.0f, 1.0f);
+    planetCp.cosmicPrimary[3] = 0.0f;
+    AddZenithTestPlanet(planetCp, 0.10f);
+    planetCp.planetMeta[0][1] = 1.0f;
+    planetCp.planetRingNormalInner[0][0] = 0.0f;
+    planetCp.planetRingNormalInner[0][1] = 0.0f;
+    planetCp.planetRingNormalInner[0][2] = 1.0f;
+    planetCp.planetRingNormalInner[0][3] = 1.35f;
+    planetCp.planetRingColorOuter[0][0] = 0.9f;
+    planetCp.planetRingColorOuter[0][1] = 0.85f;
+    planetCp.planetRingColorOuter[0][2] = 0.75f;
+    planetCp.planetRingColorOuter[0][3] = 2.35f;
+    sky.SetCosmicParams(planetCp);
+    frames.BeginSlot(1);
+    sky.Render(frames.GetCommandList(1), 1, sunParams);
+    frames.EndSlot(1);
+    const double planetEclipsedLuma = LumaAtFaceCenter(ReadCube(device, sky.GetCubemapTexture(), 0, 16), 16, 4);
+    Require(planetEclipsedLuma < 2.0, "planet sphere failed to eclipse the 120-HDR sun disc");
+
+    // Offset ringed planet so dense B-ring crosses zenith while planet sphere clears it.
+    const float invLen = 1.0f / std::sqrt(1.0f + 0.145f * 0.145f);
+    planetCp.planetDirRadius[0][0] = 0.145f * invLen;
+    planetCp.planetDirRadius[0][1] = 0.0f;
+    planetCp.planetDirRadius[0][2] = 1.0f * invLen;
+    planetCp.planetDirRadius[0][3] = 0.08f;
+    sky.SetCosmicParams(planetCp);
+    frames.BeginSlot(0);
+    sky.Render(frames.GetCommandList(0), 0, sunParams);
+    frames.EndSlot(0);
+    const double ringAttenLuma = LumaAtFaceCenter(ReadCube(device, sky.GetCubemapTexture(), 0, 16), 16, 4);
+    Require(ringAttenLuma < clearLuma * 0.35 && ringAttenLuma > planetEclipsedLuma + 0.3,
+            "translucent planet rings failed to partially attenuate the 120-HDR sun disc");
+
+    qray::RhiProceduralSkyPass::Params moonParams = sunParams;
+    moonParams.moonDirection[0] = 0.0f;
+    moonParams.moonDirection[1] = 0.0f;
+    moonParams.moonDirection[2] = 1.0f;
+    moonParams.moonDirection[3] = 0.06f;
+    moonParams.moonParams[0] = 0.70f;
+    moonParams.moonParams[1] = 0.75f;
+    moonParams.moonParams[2] = 0.85f;
+    moonParams.moonParams[3] = 1.0f;
+    sky.SetCosmicParams({});
+    frames.BeginSlot(1);
+    sky.Render(frames.GetCommandList(1), 1, moonParams);
+    frames.EndSlot(1);
+    const double moonEclipsedLuma = LumaAtFaceCenter(ReadCube(device, sky.GetCubemapTexture(), 0, 16), 16, 4);
+    Require(moonEclipsedLuma < 2.0, "moon failed to eclipse the 120-HDR sun disc");
+    std::cout << "Celestial eclipse checks: clearSun=" << clearLuma
+              << ", behindPlanet=" << planetEclipsedLuma
+              << ", behindRing=" << ringAttenLuma
+              << ", behindMoon=" << moonEclipsedLuma << '\n';
+}
+
+void CheckAtmoDensityAttenuatesSun(nvrhi::IDevice *device,
+                                   qray::rhi::RhiFrameContext &frames,
+                                   qray::RhiProceduralSkyPass &sky)
+{
+    const qray::RhiProceduralSkyPass::Params basis = MakeAaaBaseParams();
+    const float fx = basis.faceBasis[2][0];
+    const float fy = basis.faceBasis[2][1];
+    const float fLen = std::max(std::sqrt(fx * fx + fy * fy), 1.0e-4f);
+    const float sunDir[3] = { (fx / fLen) * 0.8660254f, (fy / fLen) * 0.8660254f, 0.5f };
+
+    const uint32_t side = qray::RhiProceduralSkyPass::CUBEMAP_SIZE;
+    const float rx = basis.faceBasis[0][0], ry = basis.faceBasis[0][1], rz = basis.faceBasis[0][2];
+    const float ux = basis.faceBasis[1][0], uy = basis.faceBasis[1][1], uz = basis.faceBasis[1][2];
+    const float vx = basis.faceBasis[2][0], vy = basis.faceBasis[2][1], vz = basis.faceBasis[2][2];
+    const float rightProj = sunDir[0] * rx + sunDir[1] * ry + sunDir[2] * rz;
+    const float upProj = sunDir[0] * ux + sunDir[1] * uy + sunDir[2] * uz;
+    const float fwdProj = sunDir[0] * vx + sunDir[1] * vy + sunDir[2] * vz;
+    const uint32_t sx = uint32_t(std::clamp(int((0.5f + 0.5f * (rightProj / fwdProj)) * float(side)), 0, int(side - 1u)));
+    const uint32_t sy = uint32_t(std::clamp(int((0.5f - 0.5f * (upProj / fwdProj)) * float(side)), 0, int(side - 1u)));
+    const size_t sunIdx = (size_t(sy) * side + sx) * 4u;
+
+    const float densities[5] = { 0.0f, 1.0f, 2.0f, 3.0f, 4.0f };
+    double cpuR[5] = {};
+    double gpuSunR[5] = {};
+    double gpuSunG[5] = {};
+    double gpuSunB[5] = {};
+    float cpuR4 = 0.0f;
+    float cpuG4 = 0.0f;
+    float cpuB4 = 0.0f;
+
+    sky.SetCosmicParams({});
+    for (int i = 0; i < 5; ++i)
+    {
+        qray::RhiProceduralSkyPass::Params p = MakeHighHdrSunParams(sunDir, densities[i]);
+        qray::ShGlobalUniform uniform{};
+        qray::PopulateProceduralSkyCosmicUniform(p, {}, SKY_TYPE_PROCEDURAL, false, &uniform);
+        cpuR[i] = uniform.proceduralSkySunColorMode[0];
+        if (i == 4)
+        {
+            cpuR4 = uniform.proceduralSkySunColorMode[0];
+            cpuG4 = uniform.proceduralSkySunColorMode[1];
+            cpuB4 = uniform.proceduralSkySunColorMode[2];
+        }
+
+        sky.Invalidate();
+        frames.BeginSlot(0);
+        sky.Render(frames.GetCommandList(0), 0, p);
+        frames.EndSlot(0);
+        const auto withSun = ReadCube(device, sky.GetCubemapTexture(), 0, 0);
+
+        qray::RhiProceduralSkyPass::Params noSun = p;
+        noSun.skyParams[2] = 0.0f;
+        frames.BeginSlot(1);
+        sky.Render(frames.GetCommandList(1), 1, noSun);
+        frames.EndSlot(1);
+        const auto skyOnly = ReadCube(device, sky.GetCubemapTexture(), 0, 0);
+
+        gpuSunR[i] = withSun[sunIdx] - skyOnly[sunIdx];
+        gpuSunG[i] = withSun[sunIdx + 1] - skyOnly[sunIdx + 1];
+        gpuSunB[i] = withSun[sunIdx + 2] - skyOnly[sunIdx + 2];
+        Require(std::abs(gpuSunR[i] - cpuR[i]) < std::max(0.08 * cpuR[i], 0.05),
+                "GPU and CPU atmosphere transmittance of the 30-deg sun disc diverged");
+        if (i > 0)
+        {
+            Require(cpuR[i] < cpuR[i - 1] && gpuSunR[i] < gpuSunR[i - 1],
+                    "increasing rt_sky_atmosphere_density failed to monotonically attenuate sun");
+        }
+    }
+
+    Require(cpuR[1] > 40.0, "standard Earth atmosphere (density=1) over-darkened daytime sun");
+    Require(gpuSunR[2] > gpuSunG[2] && gpuSunG[2] > gpuSunB[2],
+            "elevated atmosphere density (2.0) failed to redden the 120-HDR sun");
+    Require(gpuSunR[4] < 0.25 && cpuR4 < 1.0f && cpuR4 > cpuG4 && cpuG4 > cpuB4,
+            "maximum atmosphere density (4.0) failed to veil and redden the 120-HDR sun");
+    std::cout << "Atmosphere density sun R (d=0/1/2/3/4): " << gpuSunR[0] << '/' << gpuSunR[1]
+              << '/' << gpuSunR[2] << '/' << gpuSunR[3] << '/' << gpuSunR[4] << '\n';
+}
+
+void CheckCloudsAndCirrusCoverHighHdrSun(nvrhi::IDevice *device,
+                                         qray::rhi::RhiFrameContext &frames,
+                                         qray::RhiCloudsPass &clouds,
+                                         qray::RhiProceduralSkyPass &sky,
+                                         const std::string &probePath)
+{
+    qray::ShGlobalUniform probeUniform{};
+    probeUniform.skyType = SKY_TYPE_PROCEDURAL;
+    probeUniform.worldUpVector[2] = 1.0f;
+    probeUniform.view[0] = probeUniform.view[5] = probeUniform.view[10] = probeUniform.view[15] = 1.0f;
+    std::memcpy(probeUniform.viewPrev, probeUniform.view, sizeof(probeUniform.view));
+    probeUniform.projection[0] = probeUniform.projection[5] = probeUniform.projection[10] = probeUniform.projection[11] = 1.0f;
+    std::memcpy(probeUniform.projectionPrev, probeUniform.projection, sizeof(probeUniform.projection));
+    const auto probe = Probe(device, frames, clouds, sky, probeUniform, probePath, false);
+    Require(probe[40] > 0.999f && probe[41] < 0.06f && probe[42] < 0.008f && probe[43] < 1e-5f,
+            "evalProceduralSunCloudTransmittance curve failed");
+
+    const float zenithSun[3] = { 0.0f, 0.0f, 1.0f };
+    qray::RhiProceduralSkyPass::Params cirrusNoSun = MakeHighHdrSunParams(zenithSun, 1.0f);
+    cirrusNoSun.skyParams[2] = 0.0f;
+    qray::RhiProceduralSkyPass::CosmicParams cirrusCp{};
+    cirrusCp.cirrusParams[0] = 1.0f;
+    cirrusCp.cirrusParams[1] = 0.02f;
+    cirrusCp.cirrusParams[2] = 4.0f;
+    cirrusCp.cirrusParams[3] = 9000.0f;
+    cirrusCp.cirrusMotion[0] = 0.0f;
+    cirrusCp.cirrusMotion[1] = 2.0f;
+    sky.SetCosmicParams(cirrusCp);
+    sky.Invalidate();
+    frames.BeginSlot(0);
+    sky.Render(frames.GetCommandList(0), 0, cirrusNoSun);
+    frames.EndSlot(0);
+    const auto cirrusEnv = ReadCube(device, sky.GetEnvironmentTexture(), 0, 0);
+
+    const uint32_t side = qray::RhiProceduralSkyPass::CUBEMAP_SIZE;
+    struct PixelCoord
+    {
+        uint32_t x;
+        uint32_t y;
+    };
+    PixelCoord best{ side / 2u, side / 2u };
+    float minEnvAlpha = 1.0f;
+    const size_t faceBase = size_t(4) * side * side;
+    for (uint32_t y = 128u; y < side - 128u; ++y)
+    {
+        for (uint32_t x = 128u; x < side - 128u; ++x)
+        {
+            const float a = cirrusEnv[(faceBase + size_t(y) * side + x) * 4u + 3u];
+            if (a < minEnvAlpha)
+            {
+                minEnvAlpha = a;
+                best = { x, y };
+            }
+        }
+    }
+    Require(minEnvAlpha < 0.35f, "dense cirrus setup produced no opaque zenith wisp");
+
+    const float ndcX = ((float(best.x) + 0.5f) / float(side)) * 2.0f - 1.0f;
+    const float ndcY = ((float(best.y) + 0.5f) / float(side)) * 2.0f - 1.0f;
+    float aimDir[3] = {
+        ndcX * cirrusNoSun.faceBasis[12][0] - ndcY * cirrusNoSun.faceBasis[13][0] + cirrusNoSun.faceBasis[14][0],
+        ndcX * cirrusNoSun.faceBasis[12][1] - ndcY * cirrusNoSun.faceBasis[13][1] + cirrusNoSun.faceBasis[14][1],
+        ndcX * cirrusNoSun.faceBasis[12][2] - ndcY * cirrusNoSun.faceBasis[13][2] + cirrusNoSun.faceBasis[14][2],
+    };
+    const float aimLen = std::sqrt(aimDir[0] * aimDir[0] + aimDir[1] * aimDir[1] + aimDir[2] * aimDir[2]);
+    aimDir[0] /= aimLen;
+    aimDir[1] /= aimLen;
+    aimDir[2] /= aimLen;
+
+    const qray::RhiProceduralSkyPass::Params cirrusSun = MakeHighHdrSunParams(aimDir, 1.0f);
+    qray::RhiProceduralSkyPass::Params cirrusAimBg = cirrusSun;
+    cirrusAimBg.skyParams[2] = 0.0f;
+    frames.BeginSlot(1);
+    sky.Render(frames.GetCommandList(1), 1, cirrusAimBg);
+    frames.EndSlot(1);
+    const auto cirrusAimBgCube = ReadCube(device, sky.GetCubemapTexture(), 0, 0);
+
+    frames.BeginSlot(0);
+    sky.Render(frames.GetCommandList(0), 0, cirrusSun);
+    frames.EndSlot(0);
+    const auto cirrusCube = ReadCube(device, sky.GetCubemapTexture(), 0, 0);
+    const size_t bestIdx = (faceBase + size_t(best.y) * side + best.x) * 4u;
+    const float cirrusSunAdded = cirrusCube[bestIdx] - cirrusAimBgCube[bestIdx];
+    Require(cirrusSunAdded < 2.0f, "cirrus layer failed to cover the 120-HDR sun disc");
+
+    // Verify metadata flag when cosmic backdrop is disabled (prevents foreground cloud cutout).
+    qray::PopulateProceduralSkyCosmicUniform(cirrusSun, cirrusCp, SKY_TYPE_PROCEDURAL, false, &probeUniform);
+    Require(probeUniform.proceduralSkyCosmicMeta[0] == 0.0f && probeUniform.proceduralSkyCosmicMeta[2] > 0.005f,
+            "AAA daylight cosmic meta failed to preserve foreground clouds and atmosphere");
+    const qray::RhiProceduralSkyPass::CosmicParams cosmicCp =
+        MakeTestCosmicParams(QR_COSMIC_SKY_STYLE_NEBULA_RIFT, 0.9f, 2.0f, 1.0f);
+    qray::PopulateProceduralSkyCosmicUniform(cirrusSun, cosmicCp, SKY_TYPE_PROCEDURAL, false, &probeUniform);
+    Require(probeUniform.proceduralSkyCosmicMeta[0] > 0.5f && probeUniform.proceduralSkyCosmicMeta[2] == 0.0f,
+            "pure space cosmic meta failed to report zero atmosphere floor");
+
+    sky.SetCosmicParams({});
+    std::cout << "Sun cloud transmittance checks: T(1/0.5/0.3/0.08)=" << probe[40] << '/' << probe[41]
+              << '/' << probe[42] << '/' << probe[43]
+              << ", cirrusMinAlpha=" << minEnvAlpha << ", cirrusSunAdded=" << cirrusSunAdded << '\n';
+}
+
+void CheckCumulusCoversHighHdrSun(nvrhi::IDevice *device,
+                                  qray::rhi::RhiFrameContext &frames,
+                                  qray::RhiCloudsPass &clouds,
+                                  qray::RhiProceduralSkyPass &sky)
+{
+    const float zenithSun[3] = { 0.0f, 0.0f, 1.0f };
+    sky.SetCosmicParams({});
+    qray::RhiProceduralSkyPass::Params cumulusSun = MakeHighHdrSunParams(zenithSun, 1.0f);
+    cumulusSun.cloudColor[0] = cumulusSun.cloudColor[1] = cumulusSun.cloudColor[2] = 1.0f;
+    cumulusSun.cloudAnchor[0] = 1600.0f;
+    cumulusSun.cloudAnchor[1] = 3200.0f;
+    cumulusSun.cloudParams[0] = 1.0f;
+    cumulusSun.cloudParams[1] = 8.0f;
+    cumulusSun.cloudParams[3] = 1.0f;
+    qray::RhiCloudsPass::LayerParams cLayer{};
+    std::memcpy(&cLayer, &cumulusSun, sizeof(cumulusSun));
+    cLayer.cloudMarch[0] = 48.0f;
+    cLayer.cloudMarch[2] = 0.35f;
+    cLayer.cloudMarch[3] = 0.75f;
+    qray::RhiCloudsPass::ShadowParams cShadow{};
+    std::memcpy(cShadow.sunDirection, cumulusSun.sunDirection, sizeof(cShadow.sunDirection));
+    cShadow.sunDirection[3] = cumulusSun.cloudLayer[0];
+    cShadow.cloudLayer[0] = cumulusSun.cloudLayer[1];
+    cShadow.cloudLayer[1] = 1.0f;
+    cShadow.cloudLayer[2] = 8.0f;
+    cShadow.cloudLayer[3] = 0.35f;
+    frames.BeginSlot(0);
+    const bool cChanged = clouds.Render(frames.GetCommandList(0), 0, cLayer, cShadow, 2);
+    Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()), "rebind cumulus layer");
+    sky.Render(frames.GetCommandList(0), 0, cumulusSun, cChanged);
+    frames.EndSlot(0);
+    const auto cumulusCube = ReadCube(device, sky.GetCubemapTexture(), 0, 16);
+    const size_t zenithCenterIdx = (size_t(4) * 16u * 16u + 8u * 16u + 8u) * 4u;
+    Require(cumulusCube[zenithCenterIdx] < 2.0f, "overcast cumulus failed to cover the 120-HDR sun disc");
+    std::cout << "Cumulus high-HDR sun occlusion: centerR=" << cumulusCube[zenithCenterIdx] << '\n';
+}
+
+void CheckCelestialLayeringAndSunOcclusion(nvrhi::IDevice *device,
+                                           qray::rhi::RhiFrameContext &frames,
+                                           qray::RhiCloudsPass &clouds,
+                                           qray::RhiProceduralSkyPass &sky,
+                                           const std::string &probePath)
+{
+    CheckPlanetAndMoonEclipseSun(device, frames, sky);
+    CheckAtmoDensityAttenuatesSun(device, frames, sky);
+    CheckCloudsAndCirrusCoverHighHdrSun(device, frames, clouds, sky, probePath);
+    CheckCumulusCoversHighHdrSun(device, frames, clouds, sky);
+}
+
+struct CloudsSmokeCliOptions
+{
+    bool skipPerf = false;
+    std::string captureDir;
+};
+
+CloudsSmokeCliOptions ParseCloudsSmokeCliOptions(int argc, char **argv)
+{
+    CloudsSmokeCliOptions opts;
+    for (int i = 3; i < argc; ++i)
+    {
+        if (std::string(argv[i]) == "--skip-perf")
+        {
+            opts.skipPerf = true;
+        }
+        else if (opts.captureDir.empty())
+        {
+            opts.captureDir = argv[i];
+        }
+    }
+    return opts;
+}
+
 void RunAaaAndCosmicSkyProbes(nvrhi::IDevice *device,
                               qray::rhi::RhiFrameContext &frames,
                               qray::RhiCloudsPass &clouds,
                               qray::RhiProceduralSkyPass &sky,
                               const std::string &probePath,
-                              int argc,
-                              char **argv)
+                              const CloudsSmokeCliOptions &opts)
 {
-    const std::string captureDir = argc > 3 ? std::string(argv[3]) : std::string();
+    const std::string &captureDir = opts.captureDir;
     const double starsOnPeak = CheckAaaZenithAndStars(device, frames, sky);
     CheckAaaCloudEclipse(device, frames, clouds, sky, starsOnPeak);
     CheckAaaSunsetAsymmetryAndNightMoon(device, frames, sky);
     CheckZeroSunDirectionFinite(device, frames, clouds);
     CheckTwilightHorizonStarFade(device, frames, clouds, sky, probePath);
-    CheckProceduralSkyPerformance(device, frames, sky);
-    CheckCloudNoise3DLutAndPerf(device, frames, clouds);
+    CheckGodRaysCloudOcclusionRegressions(device, frames, clouds, sky, probePath);
+    CheckCelestialLayeringAndSunOcclusion(device, frames, clouds, sky, probePath);
+    if (!opts.skipPerf)
+    {
+        CheckProceduralSkyPerformance(device, frames, sky);
+    }
+    CheckCloudNoise3DLutAndPerf(device, frames, clouds, opts.skipPerf);
     CheckCoverageCoherenceScaleAndThickness(device, frames, clouds, sky, captureDir);
     CheckMoonlightAndSilverLining(device, frames, clouds, sky, captureDir);
     CheckCirrusLayer(device, frames, sky);
     CheckLowQualitySoftnessAndLowAltThick(device, frames, clouds, sky, captureDir);
     CheckTimeOfDayPresets(device, frames, clouds, sky, captureDir);
     CheckCosmicBackdropCacheAndGi(device, frames, sky);
+    CheckCosmicDeepGalaxiesSeamlessAndSmooth(device, frames, sky, captureDir);
     CheckAnalyticPlanetsAndRingsProbe(device, frames, clouds, sky, probePath);
+    CheckCloudsOccludeCosmicAndStars(device, frames, clouds, sky, probePath, captureDir);
 }
 
 int main(int argc, char **argv)
 {
     try
     {
-        Require(argc >= 3, "usage: qray_clouds_smoke shader-folder probe-folder [capture-folder]");
+        Require(argc >= 3, "usage: qray_clouds_smoke shader-folder probe-folder [capture-folder] [--skip-perf]");
+        const CloudsSmokeCliOptions cliOpts = ParseCloudsSmokeCliOptions(argc, argv);
         VulkanTestContext gpu;
         {
             auto device = gpu.context.GetDevice();
@@ -2129,10 +3478,10 @@ int main(int argc, char **argv)
                     "bind 3D cloud noise and weather map");
             auto captureSky = [&](const std::string &name)
             {
-                if (argc <= 3) return;
-                std::filesystem::create_directories(argv[3]);
+                if (cliOpts.captureDir.empty()) return;
+                std::filesystem::create_directories(cliOpts.captureDir);
                 const auto image = ReadCube(device, sky.GetCubemapTexture());
-                std::ofstream out(std::string(argv[3]) + "/" + name, std::ios::binary);
+                std::ofstream out(cliOpts.captureDir + "/" + name, std::ios::binary);
                 out.write(reinterpret_cast<const char *>(image.data()), image.size() * sizeof(float));
                 Require(bool(out), "write sky capture");
             };
@@ -2470,7 +3819,7 @@ int main(int argc, char **argv)
             Require(!render(2, 0), "disabled clouds recorded a volume march");
             CheckClear(ReadCube(device, sky.GetEnvironmentTexture(), 0, 16), p.skyTint);
 
-            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv", argc, argv);
+            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv", cliOpts);
 
             frames.WaitForIdle();
         }

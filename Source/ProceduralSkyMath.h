@@ -191,6 +191,40 @@ inline Vec3 EvalLightTransmittance(float altitudeMeters, float cosZenith, const 
     return LerpVec(directT, msFloor, grazing * 0.42f) * horizon;
 }
 
+// Pure Beer-Lambert extinction matching evalCelestialDiscAtmoTransmittance in HLSL.
+inline Vec3 EvalCelestialDiscAtmoTransmittance(float cosZenith, const AtmoConfig &cfg)
+{
+    constexpr float kPlanetRadius = 6360000.0f;
+    constexpr float kTopRadius = 6440000.0f;
+    const float horizon = AtmoHorizonMaskCos(10.0f, cosZenith);
+    if (horizon <= 0.0f)
+    {
+        return { 0.0f, 0.0f, 0.0f };
+    }
+    if (cfg.density <= 1.0e-5f)
+    {
+        return { horizon, horizon, horizon };
+    }
+
+    const float safeZ = std::max(cosZenith, 0.022f);
+    const float safeH = std::sqrt(std::max(0.0f, 1.0f - safeZ * safeZ));
+    const Vec3 safeDir{ safeH, 0.0f, safeZ };
+    const Vec3 ro{ 0.0f, 0.0f, kPlanetRadius + 10.0f };
+    const float rayLen = std::max(RaySphereExit(ro, safeDir, kTopRadius), 0.0f);
+    const Vec3 od = AtmoOpticalDepth4(ro, safeDir, rayLen);
+
+    const float mieTau = cfg.mieExt * od.y;
+    Vec3 tau = cfg.rayleighExt * od.x + Vec3{ mieTau, mieTau, mieTau } + cfg.ozoneExt * od.z;
+    const float extraDensity = std::max(cfg.density - 1.0f, 0.0f);
+    if (extraDensity > 0.0f)
+    {
+        const float airmass = od.x / 8000.0f;
+        const float extraTerm = extraDensity * (0.55f + extraDensity * 0.42f) * airmass;
+        tau = tau * (1.0f + extraDensity * 1.10f) + Vec3{ extraTerm, extraTerm, extraTerm };
+    }
+    return ExpVec(tau * -1.0f) * horizon;
+}
+
 inline float AtmoRayleighPhase(float mu)
 {
     constexpr float kPi = 3.14159265359f;
@@ -312,7 +346,7 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     const Vec3 skyTint{ p.skyTint[0], p.skyTint[1], p.skyTint[2] };
     const AtmoConfig cfg = MakeAtmosphereConfig(skyTint, p.atmosphereParams);
 
-    const Vec3 sunTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalLightTransmittance(10.0f, sunDir.z, cfg), atmoScale);
+    const Vec3 sunTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalCelestialDiscAtmoTransmittance(sunDir.z, cfg), atmoScale);
     const Vec3 sunCol = MaxVec(sunTint * sunTrans * (sunIntensity * sunAmount * multiplier), 0.0f);
     u->proceduralSkySunDirRadius[3] = sunAngRad;
     u->proceduralSkySunColorMode[0] = sunCol.x;
@@ -334,7 +368,7 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
 
     if (moonActive && moonDir.z > -0.10f)
     {
-        const Vec3 moonTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalLightTransmittance(10.0f, moonDir.z, cfg), atmoScale);
+        const Vec3 moonTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalCelestialDiscAtmoTransmittance(moonDir.z, cfg), atmoScale);
         const Vec3 moonLit = moonRaw * moonTrans * multiplier;
         u->proceduralSkyMoonDirRadius[0] = moonDir.x;
         u->proceduralSkyMoonDirRadius[1] = moonDir.y;
@@ -447,11 +481,11 @@ inline void PopulateProceduralSkyCosmicUniform(const RhiProceduralSkyPass::Param
     const float atmoStarSuppress = (!hasCosmicBackdrop && spaceFactor <= 1.0e-4f)
         ? 1.0f
         : skymath::Saturate(atmoScale * skymath::Saturate(zenithLuma * 8.0f));
-    const float atmoDayFloor = aaaMode ? skymath::Saturate(zenithLuma * 2.5f) : 1.0f;
+    const float zenithAtmoLuma = aaaMode ? (zenithLuma * multiplier) : 0.0f;
 
     u->proceduralSkyCosmicMeta[0] = hasCosmicBackdrop ? cp.cosmicConfig[0] : 0.0f;
     u->proceduralSkyCosmicMeta[1] = atmoStarSuppress;
-    u->proceduralSkyCosmicMeta[2] = atmoDayFloor;
+    u->proceduralSkyCosmicMeta[2] = zenithAtmoLuma;
     u->proceduralSkyCosmicMeta[3] = cp.cirrusMotion[3];
 
     static_assert(sizeof(u->proceduralPlanetDirRadius) == sizeof(cp.planetDirRadius), "planet array size");

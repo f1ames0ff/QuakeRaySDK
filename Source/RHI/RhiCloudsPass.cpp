@@ -636,9 +636,26 @@ float RhiCloudsPass::GetWindSpeed(float setting, float altitude)
 
 std::array<float, 4> RhiCloudsPass::MakeShadowPlacement(const LayerParams &params)
 {
+    return MakeShadowPlacement(params, ShadowParams{});
+}
+
+std::array<float, 4> RhiCloudsPass::MakeShadowPlacement(const LayerParams &params,
+                                                        const ShadowParams &shadowParams)
+{
     const float refScale = std::max(params.cloudLayer[0], params.cloudLayer[1] * 0.75f);
     const float extent = std::max(refScale * SHADOW_VOLUME_EXTENT_PER_ALTITUDE, 0.025f);
-    const bool enabled = params.sunDirection[3] > 0.5f && params.sunDirection[2] > 0.01f;
+    bool enabled = false;
+    if (shadowParams.cloudMarch[2] > 0.5f)
+    {
+        const float dirLenSq = shadowParams.sunDirection[0] * shadowParams.sunDirection[0] +
+                               shadowParams.sunDirection[1] * shadowParams.sunDirection[1] +
+                               shadowParams.sunDirection[2] * shadowParams.sunDirection[2];
+        enabled = dirLenSq > 1.0e-8f && shadowParams.sunDirection[2] > -0.04f;
+    }
+    else
+    {
+        enabled = params.sunDirection[3] > 0.5f && params.sunDirection[2] > 0.01f;
+    }
     return { enabled ? 1.0f : 0.0f, params.cloudAnchor[0] - extent * 0.5f,
              params.cloudAnchor[1] - extent * 0.5f, extent };
 }
@@ -844,7 +861,7 @@ void PrepareCloudInputs(const RhiCloudsPass::LayerParams &params,
                         RhiCloudsPass::ShadowParams &outShadow,
                         std::array<float, 4> &outPlacement)
 {
-    outPlacement = RhiCloudsPass::MakeShadowPlacement(params);
+    outPlacement = RhiCloudsPass::MakeShadowPlacement(params, shadowParams);
     outShadow = shadowParams;
     outShadow.mapProjection[0] = outPlacement[1];
     outShadow.mapProjection[1] = outPlacement[2];
@@ -875,6 +892,26 @@ std::array<float, 4> ComputeActiveShadowPlacement(const std::array<float, 4> &pl
         };
     }
     return placement;
+}
+
+bool ShadowMatchesLayerSun(const RhiCloudsPass::LayerParams &layer,
+                           const RhiCloudsPass::ShadowParams &shadow,
+                           const float (&placement)[4])
+{
+    if (placement[0] <= 0.5f || layer.sunDirection[3] <= 0.5f || layer.sunDirection[2] <= 0.01f)
+    {
+        return false;
+    }
+    const float dotProd = layer.sunDirection[0] * shadow.sunDirection[0] +
+                          layer.sunDirection[1] * shadow.sunDirection[1] +
+                          layer.sunDirection[2] * shadow.sunDirection[2];
+    const float shadowLenSq = shadow.sunDirection[0] * shadow.sunDirection[0] +
+                              shadow.sunDirection[1] * shadow.sunDirection[1] +
+                              shadow.sunDirection[2] * shadow.sunDirection[2];
+    const float layerLenSq = layer.sunDirection[0] * layer.sunDirection[0] +
+                             layer.sunDirection[1] * layer.sunDirection[1] +
+                             layer.sunDirection[2] * layer.sunDirection[2];
+    return dotProd > 0.0f && (dotProd * dotProd) > 0.998f * shadowLenSq * layerLenSq;
 }
 
 bool ShouldSkipCloudLayerRender(bool layerValid,
@@ -949,7 +986,14 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
     {
         shadowValid = false;
     }
-    std::memcpy(layer.cloudShadowPlacement, shadowPlacement, sizeof(shadowPlacement));
+    if (ShadowMatchesLayerSun(layer, shadow, shadowPlacement))
+    {
+        std::memcpy(layer.cloudShadowPlacement, shadowPlacement, sizeof(shadowPlacement));
+    }
+    else
+    {
+        std::fill(std::begin(layer.cloudShadowPlacement), std::end(layer.cloudShadowPlacement), 0.0f);
+    }
 
     const CloudLayerUpdate layerUpdate =
         AnalyzeCloudLayerUpdate(layer, lastLayerParams, layerTexture->getDesc().width, layerValid);

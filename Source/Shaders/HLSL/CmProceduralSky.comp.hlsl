@@ -212,7 +212,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 rawViewTrans = saturate(atmoTransCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0).rgb);
     float3 viewTrans = lerp((float3)1.0, rawViewTrans, atmoScale);
 
-    float3 cosmicRgb = (cosmicParams.cosmicConfig.x > 0.5 && cosmicParams.cosmicConfig.y > 0.0)
+    bool hasCosmic = cosmicParams.cosmicConfig.x > 0.5 && cosmicParams.cosmicConfig.y > 0.0;
+    float3 cosmicRgb = hasCosmic
         ? max(cosmicCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0).rgb, (float3)0.0)
         : (float3)0.0;
 
@@ -229,7 +230,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
               sunTransCirrus * smoothstep(-0.04, 0.10, sunDir.z)
             : (float3)0.0;
         float3 cirrusMoonLight = moonActive ? moonAtmoColor * 0.08 : (float3)0.0;
-        float3 cirrusAmbient = max(skyAtmo + cosmicRgb * viewTrans, (float3)0.02) * 0.45;
+        float3 cosmicAmbient = hasCosmic
+            ? max(cosmicCubemap.SampleLevel(cloudCubemap_Sampler, dir, 9.0).rgb, (float3)0.0)
+            : (float3)0.0;
+        float3 cirrusAmbient = max(skyAtmo + cosmicAmbient * viewTrans, (float3)0.02) * 0.45;
         cirrus = evalCirrusCloudLayer(
             dir, params.cloudAnchor.xy,
             cosmicParams.cirrusMotion.y, cosmicParams.cirrusMotion.x,
@@ -242,20 +246,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float totalCloudTrans = cloudTransmittance * cirrus.a;
     float totalDiscTrans = discTransmittance * cirrus.a;
 
-    float3 sunDisc = (float3)0.0;
-    if (disc > 0.0)
-    {
-        float sunHorizon = lerp(1.0, smoothstep(-0.022, 0.006, dir.z), atmoScale);
-        float3 sunTrans = lerp((float3)1.0, evalSunTransmittanceAtAltitude(10.0, sunDir, atmo), atmoScale);
-        sunDisc = sunTint * sunIntensity * disc * sunHorizon * sunTrans * totalDiscTrans;
-    }
-
     float3 moonRadiance = (float3)0.0;
     float moonMask = 0.0;
     float cosMoonBound = cos(min(max(moonAngRad * 3.8, moonAngRad + 0.06), 1.25));
     if (moonActive && moonDir.z > -0.10 && dot(dir, moonDir) >= cosMoonBound)
     {
-        float3 moonTrans = lerp((float3)1.0, evalSunTransmittanceAtAltitude(10.0, moonDir, atmo), atmoScale);
+        float3 moonTrans = lerp((float3)1.0, evalCelestialDiscAtmoTransmittance(moonDir.z, atmo), atmoScale);
         float3 moonLitScale = max(params.moonParams.xyz, (float3)0.0) * moonTrans;
         evalProceduralMoon(dir, moonDir, moonAngRad, cosMoonBound, moonLitScale,
                            params.moonParams.w, sunDir, texelFootprint, moonRadiance, moonMask);
@@ -280,7 +276,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             cosmicParams.planetAtmo, cosmicParams.planetRingNormalInner,
             cosmicParams.planetRingColorOuter, cosmicParams.planetMeta,
             1.5707963 * texelFootprint, planetRadiance, planetAlpha);
+        planetRadiance *= (1.0 - moonMask);
         cloudShare = min(cloudShare, 1.0 - planetAlpha * 0.5);
+    }
+
+    float bodyOcclude = saturate(1.0 - (1.0 - planetAlpha) * (1.0 - moonMask));
+    float behindBodies = saturate(1.0 - bodyOcclude);
+    float sunBodyTrans = behindBodies * behindBodies * behindBodies;
+
+    float3 sunDisc = (float3)0.0;
+    float sunDiscMask = 0.0;
+    if (disc > 0.0)
+    {
+        float sunHorizon = lerp(1.0, smoothstep(-0.022, 0.006, dir.z), atmoScale);
+        float3 sunTrans = lerp((float3)1.0, evalCelestialDiscAtmoTransmittance(sunDir.z, atmo), atmoScale);
+        float sunCloudTrans = evalProceduralSunCloudTransmittance(totalDiscTrans);
+        sunDiscMask = disc * sunHorizon;
+        sunDisc = sunTint * sunIntensity * sunDiscMask * sunTrans * sunCloudTrans * sunBodyTrans;
     }
 
     float twilightCutoff = saturate((0.28 - skyLuma) * 25.0);
@@ -291,10 +303,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 stars = evalProceduralStarfield(dir, starVis, params.starParams.y,
                                            params.atmosphereParams.w, params.starParams.w,
                                            1.5707963 * texelFootprint);
-    stars *= viewTrans * (1.0 - moonMask) * (1.0 - planetAlpha) * totalCloudTrans;
+    float starCloudTrans = evalProceduralStarCloudTransmittance(totalCloudTrans);
+    stars *= viewTrans * behindBodies * (1.0 - sunDiscMask) * starCloudTrans;
 
-    float dayFloor = saturate(skyLuma * 2.5);
-    float3 cosmicOccluded = cosmicRgb * (1.0 - planetAlpha * (1.0 - dayFloor));
+    float3 cosmicOccluded = cosmicRgb * behindBodies;
     float3 visibleSky = skyAtmo + (cosmicOccluded + planetRadiance) * viewTrans;
     float3 visible = visibleSky * totalCloudTrans + stars + sunDisc + moonRadiance + totalCloudRadiance;
     cubemapOut[outPos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
