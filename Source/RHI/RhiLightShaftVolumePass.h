@@ -43,6 +43,7 @@ class RhiTextureTable;
 struct DepthBoundsInput
 {
     const Framebuffers *framebuffers = nullptr;
+    nvrhi::ITexture *occluderDepth = nullptr;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
 };
@@ -224,6 +225,8 @@ private:
         uint64_t depthWorldHandle = 0;
         uint32_t depthWorldWidth = 0;
         uint32_t depthWorldHeight = 0;
+        nvrhi::ITexture *occluderDepthTexture = nullptr;
+        uint64_t occluderDepthHandle = 0;
     };
 
     bool LoadShaders();
@@ -279,6 +282,8 @@ private:
     bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
     bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
     void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
+    bool BuildDepthBoundsSet(Target &target, uint32_t frameIndex,
+                             const DepthBoundsInput &depthBounds, nvrhi::ITexture *pEffectiveOccluder);
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;
@@ -308,9 +313,11 @@ private:
     nvrhi::SamplerHandle sampler;
     nvrhi::SamplerHandle dummySmokeSampler;
     nvrhi::TextureHandle dummySmokeNoise3D;
+    nvrhi::TextureHandle dummyOccluderDepthTexture;
     nvrhi::BufferHandle dummySmokePuffBuffer;
     nvrhi::BufferHandle dummySmokeLitBuffer;
     bool dummySmokeCleared = false;
+    bool dummyOccluderDepthCleared = false;
     SmokeInput smokeInput;
 
     uint32_t volumeSizeX = 0;

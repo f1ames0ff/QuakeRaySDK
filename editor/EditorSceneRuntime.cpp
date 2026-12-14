@@ -872,6 +872,21 @@ ForceRasterSplitResult SplitSurfaceForceRasterized(
     return out;
 }
 
+void ApplyEditorFrameGeneration(QrInstance instance, const EditorRenderSettings &settings)
+{
+    QrFrameGenerationInfo fgInfo = {};
+    fgInfo.mode = (settings.frameGenMode >= 0 && settings.frameGenMode <= 2)
+        ? static_cast<QrFrameGenerationMode>(settings.frameGenMode)
+        : QR_FRAME_GENERATION_MODE_OFF;
+    if (fgInfo.mode != QR_FRAME_GENERATION_MODE_OFF &&
+        !qrIsFrameGenerationAvailable(instance, fgInfo.mode))
+    {
+        fgInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
+    }
+    fgInfo.allowAsyncCompute = settings.frameGenAsync ? QR_TRUE : QR_FALSE;
+    qrSetFrameGeneration(instance, &fgInfo);
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -906,20 +921,28 @@ void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings
         out.resolutionMode = kDlssModes[settings.upscaleDlss - 1];
     }
 
+    static constexpr QrRenderResolutionMode kFsrResModes[6] = {
+        QR_RENDER_RESOLUTION_MODE_NATIVE_AA,
+        QR_RENDER_RESOLUTION_MODE_QUALITY,
+        QR_RENDER_RESOLUTION_MODE_BALANCED,
+        QR_RENDER_RESOLUTION_MODE_PERFORMANCE,
+        QR_RENDER_RESOLUTION_MODE_ULTRA_PERFORMANCE,
+        QR_RENDER_RESOLUTION_MODE_CUSTOM,
+    };
     if (settings.upscaleFsr31 >= 1 && settings.upscaleFsr31 <= 6 &&
         qrIsRenderUpscaleTechniqueAvailable(instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3))
     {
-        static constexpr QrRenderResolutionMode kFsrResModes[6] = {
-            QR_RENDER_RESOLUTION_MODE_NATIVE_AA,
-            QR_RENDER_RESOLUTION_MODE_QUALITY,
-            QR_RENDER_RESOLUTION_MODE_BALANCED,
-            QR_RENDER_RESOLUTION_MODE_PERFORMANCE,
-            QR_RENDER_RESOLUTION_MODE_ULTRA_PERFORMANCE,
-            QR_RENDER_RESOLUTION_MODE_CUSTOM,
-        };
         out.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3;
         out.resolutionMode = kFsrResModes[settings.upscaleFsr31 - 1];
     }
+    if (settings.upscaleFsr4 >= 1 && settings.upscaleFsr4 <= 6 &&
+        qrIsRenderUpscaleTechniqueAvailable(instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4))
+    {
+        out.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4;
+        out.resolutionMode = kFsrResModes[settings.upscaleFsr4 - 1];
+    }
+
+    ApplyEditorFrameGeneration(instance, settings);
 }
 
 bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,

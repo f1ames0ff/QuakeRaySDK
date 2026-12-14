@@ -32,7 +32,8 @@
 [[vk::binding(2, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> lightShaftInjection;
 [[vk::binding(3, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> smokeNoise3D;
 [[vk::binding(4, DESC_SET_LIGHT_SHAFT_VOLUME)]] SamplerState smokeNoiseSampler;
-[[vk::binding(5, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture2D<float2> lightShaftDepthBounds;
+[[vk::binding(5, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture2D<float> occluderDepthTex;
+[[vk::binding(6, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture2D<float2> lightShaftDepthBounds;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_HISTORY)]] Texture2D<float4> lightShaftHistoryPrev;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_HISTORY), vk::image_format("rgba16f")]] RWTexture2D<float4> lightShaftHistory;
 [[vk::binding(2, DESC_SET_LIGHT_SHAFT_HISTORY)]] SamplerState lightShaftHistorySampler;
@@ -160,7 +161,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int2 fullPos = halfRes ? min(pixelPos * 2, renderSize - 1) : pixelPos;
     const int2 cbPix = getCheckerboardPix(fullPos);
     const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
-    const bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
+    bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
     float3 uvw = float3((float2(fullPos) + 0.5) / float2(renderSize), 1.0);
     const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
     const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
@@ -182,6 +183,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float radialDistance = length(surfacePos - globalUniform.cameraPosition.xyz);
         maxDepthDist = radialDistance;
         uvw.z = shaftFroxelDistanceToSlice(radialDistance, nearPlane, farPlane);
+    }
+    else
+    {
+        uint occW = 0u;
+        uint occH = 0u;
+        occluderDepthTex.GetDimensions(occW, occH);
+        if (occW == uint(renderSize.x) && occH == uint(renderSize.y))
+        {
+            const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
+            if (occDist > 0.0 && occDist < globalUniform.rayLength)
+            {
+                maxDepthDist = occDist;
+                uvw.z = shaftFroxelDistanceToSlice(occDist, nearPlane, farPlane);
+                sky = false;
+            }
+        }
     }
 
     const float3 clampedUvw = saturate(uvw);

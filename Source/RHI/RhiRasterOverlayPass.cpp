@@ -512,6 +512,9 @@ RhiRasterOverlayPass::~RhiRasterOverlayPass()
         target.uniformSet = nullptr;
         target.tonemappingSet = nullptr;
         target.depthCopySet = nullptr;
+        target.depthCopyOccluderSet = nullptr;
+        target.depthCopyOccluderTexture = nullptr;
+        target.depthCopyOccluderNativeHandle = 0;
         target.framebuffersSet = nullptr;
         target.smokeFramebuffersSet = nullptr;
         target.smokeTlasSet = nullptr;
@@ -519,10 +522,17 @@ RhiRasterOverlayPass::~RhiRasterOverlayPass()
         target.valid = false;
     }
 
+    for (nvrhi::ITexture *&texture : occluderDepthTextures)
+    {
+        texture = nullptr;
+    }
+    dummyOccluderDepthTexture = nullptr;
+    dummyOccluderDepthInitialized = false;
     worldFramebuffersLayout = nullptr;
     worldPushConstantLayout = nullptr;
     worldTonemappingLayout = nullptr;
     worldUniformLayout = nullptr;
+    depthCopyOccluderLayout = nullptr;
     depthCopyLayout = nullptr;
     worldHoleSet = nullptr;
     smokeTlasLayout = nullptr;
@@ -949,30 +959,13 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The smoke layouts are optional, like the smoke shaders: a failure disables the smoke half.
-    if (smokeVertexShader != nullptr &&
-        (smokePushConstantLayout == nullptr || smokeFramebuffersLayout == nullptr ||
-         smokeTlasLayout == nullptr))
+    if (!CreateOccluderDepthResources())
     {
-        LogMessage(print, "Warning: RHI: failed to create a raster overlay smoke pipeline layout, the smoke half is disabled");
-        smokeVertexShader = nullptr;
-        smokePixelShader = nullptr;
+        return false;
     }
 
-    if (particleVertexShader != nullptr &&
-        (particlePushConstantLayout == nullptr || particleFramebuffersLayout == nullptr ||
-         smokeTlasLayout == nullptr))
-    {
-        LogMessage(print, "Warning: RHI: failed to create a raster overlay particle pipeline layout, the particle half is disabled");
-        particleVertexShader = nullptr;
-        particlePixelShader = nullptr;
-    }
-
-    // The empty set that fills the set-3 hole. A null entry in GraphicsState::bindings is unsafe in
-    // the pinned NVRHI: the automatic-barrier pass dereferences every entry before the bind pass
-    // gets to treat a null as a hole (vulkan-state-tracking.cpp:105), while an empty BindingSet is a
-    // normal set that happens to bind no descriptors. Allocating one from a zero-item layout is
-    // legal Vulkan (a descriptor pool with no pool sizes serves set layouts with no bindings).
+    // The empty set that fills the set-3 hole. A null entry in GraphicsState::bindings would be
+    // dereferenced before the bind pass treats it as a hole, while an empty BindingSet is valid.
     worldHoleSet = device->createBindingSet(nvrhi::BindingSetDesc(), worldPushConstantLayout);
     if (worldHoleSet == nullptr)
     {
@@ -980,32 +973,50 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The smoke half's own empty set and the sampler the lit halves' set 4 bind. The engine's own
-    // framebuffer samplers are VkSampler objects the RHI bridge cannot wrap, and the fragments'
-    // Load reads do not depend on the filter mode, so the bridge's linear/clamp engine-texture
-    // sampler serves the sampled images (RhiTextureSource.h). A failure disables the half it
-    // belongs to; a sampler failure disables both.
-    if (smokeVertexShader != nullptr)
+    InitOptionalOverlayHalves();
+
+    if (!CreateDepthCopyPipeline())
     {
-        smokeHoleSet = device->createBindingSet(nvrhi::BindingSetDesc(), smokePushConstantLayout);
-        if (smokeHoleSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the raster overlay smoke hole set, the smoke half is disabled");
-            smokeVertexShader = nullptr;
-            smokePixelShader = nullptr;
-        }
+        return false;
     }
 
-    if (particleVertexShader != nullptr)
-    {
-        particleHoleSet = device->createBindingSet(nvrhi::BindingSetDesc(), particlePushConstantLayout);
-        if (particleHoleSet == nullptr)
+    pipelineColor0Format = nvrhi::Format::RGBA16_FLOAT;
+    pipelineColor1Format = nvrhi::Format::RGBA16_FLOAT;
+    created = true;
+    return true;
+}
+
+void RhiRasterOverlayPass::InitOptionalOverlayHalves()
+{
+    const auto initHalf = [this](nvrhi::ShaderHandle &vs, nvrhi::ShaderHandle &ps,
+                                 nvrhi::IBindingLayout *pushLayout,
+                                 nvrhi::IBindingLayout *fbLayout,
+                                 nvrhi::BindingSetHandle &holeSet,
+                                 const char *label) {
+        if (vs == nullptr)
         {
-            LogMessage(print, "Warning: RHI: failed to create the raster overlay particle hole set, the particle half is disabled");
-            particleVertexShader = nullptr;
-            particlePixelShader = nullptr;
+            return;
         }
-    }
+        if (pushLayout == nullptr || fbLayout == nullptr || smokeTlasLayout == nullptr)
+        {
+            LogMessage(print, std::string("Warning: RHI: failed to create a raster overlay ") + label + " pipeline layout, the " + label + " half is disabled");
+            vs = nullptr;
+            ps = nullptr;
+            return;
+        }
+        holeSet = device->createBindingSet(nvrhi::BindingSetDesc(), pushLayout);
+        if (holeSet == nullptr)
+        {
+            LogMessage(print, std::string("Warning: RHI: failed to create the raster overlay ") + label + " hole set, the " + label + " half is disabled");
+            vs = nullptr;
+            ps = nullptr;
+        }
+    };
+
+    initHalf(smokeVertexShader, smokePixelShader, smokePushConstantLayout,
+             smokeFramebuffersLayout, smokeHoleSet, "smoke");
+    initHalf(particleVertexShader, particlePixelShader, particlePushConstantLayout,
+             particleFramebuffersLayout, particleHoleSet, "particle");
 
     if (smokeVertexShader != nullptr || particleVertexShader != nullptr)
     {
@@ -1019,44 +1030,68 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
             particlePixelShader = nullptr;
         }
     }
+}
 
-    // The depth copy's pipeline, the legacy's one static pipeline (DepthCopying.cpp:223-329): no
-    // vertex input (the fullscreen quad is driven by SV_VertexID, DepthCopying.cpp:240-249), a
-    // depth-only target, `comparison ALWAYS` with the write on so `SV_Depth` replaces the value
-    // (DepthCopying.cpp:278-286), and the legacy's rasterization state (:263-271).
+bool RhiRasterOverlayPass::CreateOccluderDepthResources()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Pixel;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+    depthCopyOccluderLayout = device->createBindingLayout(desc);
+    if (depthCopyOccluderLayout == nullptr)
     {
-        nvrhi::GraphicsPipelineDesc desc;
-        desc.setVertexShader(depthCopyVertexShader);
-        desc.setPixelShader(depthCopyPixelShader);
-        desc.inputLayout = nullptr;
-        desc.primType = nvrhi::PrimitiveType::TriangleList;
-        desc.renderState.rasterState.setFillSolid();
-        desc.renderState.rasterState.setCullMode(nvrhi::RasterCullMode::None);
-        desc.renderState.rasterState.setFrontCounterClockwise(true);
-        desc.renderState.rasterState.setDepthClipEnable(true);
-        desc.renderState.depthStencilState.setDepthFunc(nvrhi::ComparisonFunc::Always);
-        desc.renderState.depthStencilState.setDepthTestEnable(true);
-        desc.renderState.depthStencilState.setDepthWriteEnable(true);
-        desc.renderState.depthStencilState.setStencilEnable(false);
-        // No blend state: the depth copy has no colour attachment (the legacy's render pass declares
-        // one, DepthCopying.cpp:297-301, but with attachmentCount 0 the backend ignores it).
-        desc.addBindingLayout(depthCopyLayout);
-
-        nvrhi::FramebufferInfo framebufferInfo;
-        framebufferInfo.setDepthFormat(DEPTH_FORMAT);
-        framebufferInfo.setSampleCount(1);
-
-        depthCopyPipeline = rhi::createGraphicsPipeline(device, desc, framebufferInfo, "RhiRasterOverlay depth copy pipeline");
-        if (depthCopyPipeline == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the raster overlay depth copy pipeline");
-            return false;
-        }
+        LogMessage(print, "Warning: RHI: failed to create the raster overlay occluder depth layout");
+        return false;
     }
 
-    pipelineColor0Format = nvrhi::Format::RGBA16_FLOAT;
-    pipelineColor1Format = nvrhi::Format::RGBA16_FLOAT;
-    created = true;
+    nvrhi::TextureDesc occDesc;
+    occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    occDesc.width = 1;
+    occDesc.height = 1;
+    occDesc.format = nvrhi::Format::R32_FLOAT;
+    occDesc.isShaderResource = true;
+    occDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    occDesc.keepInitialState = true;
+    occDesc.debugName = "RhiRasterOverlay_DummyOccluderDepth";
+    dummyOccluderDepthTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+    if (dummyOccluderDepthTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the raster overlay dummy occluder depth texture");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRasterOverlayPass::CreateDepthCopyPipeline()
+{
+    nvrhi::GraphicsPipelineDesc desc;
+    desc.setVertexShader(depthCopyVertexShader);
+    desc.setPixelShader(depthCopyPixelShader);
+    desc.inputLayout = nullptr;
+    desc.primType = nvrhi::PrimitiveType::TriangleList;
+    desc.renderState.rasterState.setFillSolid();
+    desc.renderState.rasterState.setCullMode(nvrhi::RasterCullMode::None);
+    desc.renderState.rasterState.setFrontCounterClockwise(true);
+    desc.renderState.rasterState.setDepthClipEnable(true);
+    desc.renderState.depthStencilState.setDepthFunc(nvrhi::ComparisonFunc::Always);
+    desc.renderState.depthStencilState.setDepthTestEnable(true);
+    desc.renderState.depthStencilState.setDepthWriteEnable(true);
+    desc.renderState.depthStencilState.setStencilEnable(false);
+    desc.addBindingLayout(depthCopyLayout);
+    desc.addBindingLayout(worldUniformLayout);
+    desc.addBindingLayout(depthCopyOccluderLayout);
+
+    nvrhi::FramebufferInfo framebufferInfo;
+    framebufferInfo.setDepthFormat(DEPTH_FORMAT);
+    framebufferInfo.setSampleCount(1);
+
+    depthCopyPipeline = rhi::createGraphicsPipeline(device, desc, framebufferInfo, "RhiRasterOverlay depth copy pipeline");
+    if (depthCopyPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the raster overlay depth copy pipeline");
+        return false;
+    }
     return true;
 }
 
@@ -1161,6 +1196,14 @@ void RhiRasterOverlayPass::SetCustomOverlayCallback(CustomOverlayCallback callba
 void RhiRasterOverlayPass::SetCullBackFaces(bool enable)
 {
     cullBackFaces = enable;
+}
+
+void RhiRasterOverlayPass::SetOccluderDepthTexture(uint32_t frameIndex, nvrhi::ITexture *pTexture)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        occluderDepthTextures[frameIndex] = pTexture;
+    }
 }
 
 void RhiRasterOverlayPass::InvokeCustomOverlay(nvrhi::ICommandList *pCommandList,
@@ -1603,14 +1646,35 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         }
     }
 
-    // The engine leaves every framebuffer image in VK_IMAGE_LAYOUT_GENERAL - Framebuffers creates
-    // each image and immediately barriers it there (Framebuffers.cpp:754-758) and never leaves that
-    // layout - which NVRHI names UnorderedAccess. Announcing that real state lets the first
-    // framebuffer use and the first SRV binding emit the correct transitions; the compose's
-    // checkerboard left FINAL and SCREEN_EMISSION in exactly that state, the raygens left DEPTH_NDC
-    // and the binding-25 image there, and the compose chain's a-trous dispatches left DEPTH_WORLD
-    // and the two LF ping images there (the smoke fragment samples all three, so the same
-    // announcement has to precede its SRV use).
+    BeginTrackingTargetTextures(pCommandList, target);
+
+    PrepareOptionalStorageTarget(
+        pCommandList, framebuffers, frameIndex, width, height,
+        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F),
+                             "RhiRasterOverlay Q2_ATROUS_PONG_HF",
+                             target.directPongHfImage, target.directPongHfTexture });
+    PrepareOptionalStorageTarget(
+        pCommandList, framebuffers, frameIndex, width, height,
+        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_PRE_FINAL),
+                             "RhiRasterOverlay PRE_FINAL",
+                             target.preFinalImage, target.preFinalTexture });
+
+    // The smoke TLAS set: a valid one is part of the smoke half's drawability, a failure (or a null
+    // TLAS) is not fatal to the world half.
+    PrepareSmokeTlasSet(target, pSmokeTopLevel);
+
+    EnsureDummyOccluderDepthInitialized(pCommandList);
+    if (!PrepareDepthCopyOccluderSet(target, frameIndex))
+    {
+        return false;
+    }
+
+    return UpdateBufferSets(target, frameIndex, pUniformBuffer);
+}
+
+void RhiRasterOverlayPass::BeginTrackingTargetTextures(nvrhi::ICommandList *pCommandList,
+                                                       const Target &target) const
+{
     pCommandList->beginTrackingTextureState(target.finalTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->beginTrackingTextureState(target.screenEmissionTexture, nvrhi::AllSubresources,
@@ -1635,35 +1699,11 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         pCommandList->beginTrackingTextureState(target.smokePingLfCocgTexture, nvrhi::AllSubresources,
                                                 nvrhi::ResourceStates::UnorderedAccess);
     }
-    // The particle fragment reads the glass mask (the pane-depth test of its discard), so its
-    // state has to be announced in the list that samples it, exactly as the smoke images above.
-    // The mask is a sampled-only image inside this window: the compose's checkerboard read it last
-    // (through the compose's own wrap) and the compose chain reads it again after the callback
-    // (prepareHdr, the glass blur), so the truthful announce is the read-only state, not
-    // UnorderedAccess - a UAV claim here would make the compose emit an SRV transition whose
-    // GENERAL old layout the image is not in.
     if (target.glassMaskTexture != nullptr)
     {
         pCommandList->beginTrackingTextureState(target.glassMaskTexture, nvrhi::AllSubresources,
                                                 nvrhi::ResourceStates::ShaderResource);
     }
-
-    PrepareOptionalStorageTarget(
-        pCommandList, framebuffers, frameIndex, width, height,
-        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F),
-                             "RhiRasterOverlay Q2_ATROUS_PONG_HF",
-                             target.directPongHfImage, target.directPongHfTexture });
-    PrepareOptionalStorageTarget(
-        pCommandList, framebuffers, frameIndex, width, height,
-        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_PRE_FINAL),
-                             "RhiRasterOverlay PRE_FINAL",
-                             target.preFinalImage, target.preFinalTexture });
-
-    // The smoke TLAS set: a valid one is part of the smoke half's drawability, a failure (or a null
-    // TLAS) is not fatal to the world half.
-    PrepareSmokeTlasSet(target, pSmokeTopLevel);
-
-    return UpdateBufferSets(target, frameIndex, pUniformBuffer);
 }
 
 namespace
@@ -2010,6 +2050,60 @@ bool RhiRasterOverlayPass::UpdateBufferSets(Target &target, uint32_t frameIndex,
     return true;
 }
 
+void RhiRasterOverlayPass::EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList *pCommandList)
+{
+    if (dummyOccluderDepthInitialized || pCommandList == nullptr || dummyOccluderDepthTexture == nullptr)
+    {
+        return;
+    }
+
+    const float zero = 0.0f;
+    pCommandList->writeTexture(dummyOccluderDepthTexture, 0, 0, &zero, sizeof(zero));
+    pCommandList->setTextureState(dummyOccluderDepthTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+    dummyOccluderDepthInitialized = true;
+}
+
+bool RhiRasterOverlayPass::PrepareDepthCopyOccluderSet(Target &target, uint32_t frameIndex)
+{
+    nvrhi::ITexture *pTexture =
+        (frameIndex < MAX_FRAMES_IN_FLIGHT && occluderDepthTextures[frameIndex] != nullptr)
+            ? occluderDepthTextures[frameIndex]
+            : dummyOccluderDepthTexture.Get();
+    if (pTexture == nullptr || depthCopyOccluderLayout == nullptr)
+    {
+        return false;
+    }
+
+    const uint64_t nativeHandle = pTexture->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    if (target.depthCopyOccluderSet != nullptr &&
+        target.depthCopyOccluderTexture == pTexture &&
+        target.depthCopyOccluderNativeHandle == nativeHandle)
+    {
+        return true;
+    }
+
+    if (target.depthCopyOccluderSet != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(target.depthCopyOccluderSet);
+    }
+    target.depthCopyOccluderSet = nullptr;
+
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pTexture));
+    target.depthCopyOccluderSet = device->createBindingSet(desc, depthCopyOccluderLayout);
+    if (target.depthCopyOccluderSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the raster overlay depth copy occluder set");
+        target.depthCopyOccluderTexture = nullptr;
+        target.depthCopyOccluderNativeHandle = 0;
+        return false;
+    }
+
+    target.depthCopyOccluderTexture = pTexture;
+    target.depthCopyOccluderNativeHandle = nativeHandle;
+    return true;
+}
+
 void RhiRasterOverlayPass::RecordDepthCopy(nvrhi::ICommandList *pCommandList, const Target &target,
                                            uint32_t width, uint32_t height)
 {
@@ -2026,9 +2120,9 @@ void RhiRasterOverlayPass::RecordDepthCopy(nvrhi::ICommandList *pCommandList, co
     state.framebuffer = target.depthCopyFramebuffer;
     state.viewport.addViewport(ToLegacyViewport(legacyViewport));
     state.viewport.addScissorRect(nvrhi::Rect(0, static_cast<int>(width), 0, static_cast<int>(height)));
-    // Set 0 is the only layout of this pipeline; it carries the DEPTH_NDC sampled view and the push
-    // block, and it has no other descriptors to bind.
     state.addBindingSet(target.depthCopySet);
+    state.addBindingSet(target.uniformSet);
+    state.addBindingSet(target.depthCopyOccluderSet);
 
     pCommandList->setGraphicsState(state);
 
@@ -2460,6 +2554,39 @@ void RhiRasterOverlayPass::ReleaseTargets()
     }
 }
 
+void RhiRasterOverlayPass::RetireTargetHandles(Target &target)
+{
+    if (frameContext == nullptr)
+    {
+        return;
+    }
+    const auto retireIfSet = [this](auto &handle) {
+        if (handle != nullptr)
+        {
+            frameContext->Retire(handle);
+        }
+    };
+    retireIfSet(target.uniformSet);
+    retireIfSet(target.tonemappingSet);
+    retireIfSet(target.depthCopySet);
+    retireIfSet(target.depthCopyOccluderSet);
+    retireIfSet(target.framebuffersSet);
+    retireIfSet(target.smokeFramebuffersSet);
+    retireIfSet(target.particleFramebuffersSet);
+    retireIfSet(target.smokeTlasSet);
+    retireIfSet(target.framebuffer);
+    retireIfSet(target.depthCopyFramebuffer);
+    retireIfSet(target.depthTexture);
+    retireIfSet(target.finalTexture);
+    retireIfSet(target.screenEmissionTexture);
+    retireIfSet(target.depthNdcTexture);
+    retireIfSet(target.storageTexture);
+    retireIfSet(target.smokeDepthWorldTexture);
+    retireIfSet(target.glassMaskTexture);
+    retireIfSet(target.smokePingLfShTexture);
+    retireIfSet(target.smokePingLfCocgTexture);
+}
+
 void RhiRasterOverlayPass::ReleaseTarget(Target &target)
 {
     // Anything a recorded list may still reference has to go through the frame context's retire
@@ -2467,81 +2594,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     // reading, and the depth texture is an RHI-owned image with the same problem (RhiFrameContext.h
     // documents the queue). The queue takes its reference now, so the handles below can be cleared
     // immediately.
-    if (frameContext != nullptr)
-    {
-        if (target.uniformSet != nullptr)
-        {
-            frameContext->Retire(target.uniformSet);
-        }
-        if (target.tonemappingSet != nullptr)
-        {
-            frameContext->Retire(target.tonemappingSet);
-        }
-        if (target.depthCopySet != nullptr)
-        {
-            frameContext->Retire(target.depthCopySet);
-        }
-        if (target.framebuffersSet != nullptr)
-        {
-            frameContext->Retire(target.framebuffersSet);
-        }
-        if (target.smokeFramebuffersSet != nullptr)
-        {
-            frameContext->Retire(target.smokeFramebuffersSet);
-        }
-        if (target.particleFramebuffersSet != nullptr)
-        {
-            frameContext->Retire(target.particleFramebuffersSet);
-        }
-        if (target.smokeTlasSet != nullptr)
-        {
-            frameContext->Retire(target.smokeTlasSet);
-        }
-        if (target.framebuffer != nullptr)
-        {
-            frameContext->Retire(target.framebuffer);
-        }
-        if (target.depthCopyFramebuffer != nullptr)
-        {
-            frameContext->Retire(target.depthCopyFramebuffer);
-        }
-        if (target.depthTexture != nullptr)
-        {
-            frameContext->Retire(target.depthTexture);
-        }
-        if (target.finalTexture != nullptr)
-        {
-            frameContext->Retire(target.finalTexture);
-        }
-        if (target.screenEmissionTexture != nullptr)
-        {
-            frameContext->Retire(target.screenEmissionTexture);
-        }
-        if (target.depthNdcTexture != nullptr)
-        {
-            frameContext->Retire(target.depthNdcTexture);
-        }
-        if (target.storageTexture != nullptr)
-        {
-            frameContext->Retire(target.storageTexture);
-        }
-        if (target.smokeDepthWorldTexture != nullptr)
-        {
-            frameContext->Retire(target.smokeDepthWorldTexture);
-        }
-        if (target.glassMaskTexture != nullptr)
-        {
-            frameContext->Retire(target.glassMaskTexture);
-        }
-        if (target.smokePingLfShTexture != nullptr)
-        {
-            frameContext->Retire(target.smokePingLfShTexture);
-        }
-        if (target.smokePingLfCocgTexture != nullptr)
-        {
-            frameContext->Retire(target.smokePingLfCocgTexture);
-        }
-    }
+    RetireTargetHandles(target);
 
     ReleaseOptionalStorageTargets(target);
     target.framebuffer = nullptr;
@@ -2558,6 +2611,9 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.uniformSet = nullptr;
     target.tonemappingSet = nullptr;
     target.depthCopySet = nullptr;
+    target.depthCopyOccluderSet = nullptr;
+    target.depthCopyOccluderTexture = nullptr;
+    target.depthCopyOccluderNativeHandle = 0;
     target.framebuffersSet = nullptr;
     target.smokeFramebuffersSet = nullptr;
     target.particleFramebuffersSet = nullptr;
@@ -2750,6 +2806,7 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
     // The legacy world pass uses the same blend attachment state for both of its colour targets
     // (RasterizerPipelines.cpp:406-429), with the alpha factors mirroring the colour ones and an add
     // op, so the pipeline declares the second target explicitly.
+    const nvrhi::ColorMask writeMask = depthOnly ? static_cast<nvrhi::ColorMask>(0) : nvrhi::ColorMask::All;
     nvrhi::BlendState::RenderTarget blendTarget;
     blendTarget.setBlendEnable(blendEnable)
                .setSrcBlend(DecodeBlendFactor(stateFlags, PS_SRC_OFFSET))
@@ -2758,7 +2815,7 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
                .setSrcBlendAlpha(DecodeBlendFactor(stateFlags, PS_SRC_OFFSET))
                .setDestBlendAlpha(DecodeBlendFactor(stateFlags, PS_DST_OFFSET))
                .setBlendOpAlpha(nvrhi::BlendOp::Add)
-               .setColorWriteMask(depthOnly ? static_cast<nvrhi::ColorMask>(0) : nvrhi::ColorMask::All);
+               .setColorWriteMask(writeMask);
 
     nvrhi::GraphicsPipelineDesc desc;
     desc.setVertexShader(specializedVertexShader);
@@ -2789,12 +2846,12 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
                        .setSrcBlendAlpha(nvrhi::BlendFactor::One)
                        .setDestBlendAlpha(nvrhi::BlendFactor::One)
                        .setBlendOpAlpha(nvrhi::BlendOp::Add)
-                       .setColorWriteMask(nvrhi::ColorMask::All);
+                       .setColorWriteMask(writeMask);
     }
     else
     {
         emisBlendTarget.setBlendEnable(false)
-                       .setColorWriteMask(nvrhi::ColorMask::All);
+                       .setColorWriteMask(writeMask);
     }
 
     desc.renderState.blendState.setRenderTarget(0, blendTarget);

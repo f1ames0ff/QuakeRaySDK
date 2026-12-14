@@ -28,6 +28,7 @@
 [[vk::binding(3, DESC_SET_DISTORTION_PASS)]] SamplerState linearSampler;
 [[vk::binding(4, DESC_SET_DISTORTION_PASS)]] RWTexture2D<float4> distortedHdrOut;
 [[vk::binding(5, DESC_SET_DISTORTION_PASS), vk::image_format("r8")]] RWTexture2D<float> reactiveMaskOut;
+[[vk::binding(6, DESC_SET_DISTORTION_PASS)]] Texture2D<float> occluderDepthTex;
 
 bool distReadDepthAndWeapon(const int2 pix, const int2 renderSize, out float outDepth, out bool outIsWeapon)
 {
@@ -36,6 +37,20 @@ bool distReadDepthAndWeapon(const int2 pix, const int2 renderSize, out float out
     const float rawDepth = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
     outDepth = (isfinite(rawDepth) && rawDepth > 0.0) ? rawDepth : (globalUniform.rayLength * 2.0);
     const bool isSky = outDepth > globalUniform.rayLength;
+    if (isSky)
+    {
+        uint occW = 0u;
+        uint occH = 0u;
+        occluderDepthTex.GetDimensions(occW, occH);
+        if (occW == uint(renderSize.x) && occH == uint(renderSize.y))
+        {
+            const float occDist = occluderDepthTex.Load(int3(safePix, 0));
+            if (occDist > 0.0 && occDist < globalUniform.rayLength)
+            {
+                outDepth = occDist;
+            }
+        }
+    }
     const float4 surf = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0));
     outIsWeapon = !isSky && ((asuint(surf.w) & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON) != 0u);
     return !isSky;

@@ -22,6 +22,7 @@
 
 [[vk::binding(0, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float4> depthWorldTex;
 [[vk::binding(1, DESC_SET_DEPTH_BOUNDS), vk::image_format("rg32f")]] RWTexture2D<float2> depthBoundsOut;
+[[vk::binding(2, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float> occluderDepthTex;
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -50,6 +51,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int py0 = (cell.y * renderSize.y) / (int)volH;
     const int py1 = min(renderSize.y, max(py0 + 1, ((cell.y + 1) * renderSize.y + (int)volH - 1) / (int)volH));
 
+    uint occW = 0u;
+    uint occH = 0u;
+    occluderDepthTex.GetDimensions(occW, occH);
+    const bool hasOcc = (occW == uint(renderSize.x) && occH == uint(renderSize.y));
+
     float minDepth = farPlane;
     float maxDepth = 0.0;
     for (int py = py0; py < py1; py++)
@@ -57,7 +63,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         for (int px = px0; px < px1; px++)
         {
             const int2 cbPix = getCheckerboardPix(int2(px, py));
-            const float d = depthWorldTex.Load(int3(cbPix, 0)).x;
+            float d = depthWorldTex.Load(int3(cbPix, 0)).x;
+            if ((!(d > 0.0) || d > globalUniform.rayLength) && hasOcc)
+            {
+                const float occD = occluderDepthTex.Load(int3(px, py, 0));
+                if (occD > 0.0 && occD < globalUniform.rayLength)
+                {
+                    d = occD;
+                }
+            }
             const bool isSky = !(d > 0.0) || d > globalUniform.rayLength;
             const float sampleDepth = isSky ? farPlane : clamp(d, nearPlane, farPlane);
             minDepth = min(minDepth, sampleDepth);

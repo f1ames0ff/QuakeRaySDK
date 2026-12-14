@@ -1356,7 +1356,7 @@ static QrFloat2D ComputeFrameJitter(const RenderResolutionHelper &renderResoluti
     {
         return HaltonSequence::GetJitter_Halton23(frameId);
     }
-    if (renderResolution.IsAmdFsr3Enabled())
+    if (renderResolution.IsAmdFsrEnabled())
     {
         return FidelityFX::FSR::GetJitter(renderResolution.GetResolutionState(), frameId);
     }
@@ -1901,7 +1901,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     ApplySdrLightingUniforms(gu, drawInfo);
 
     const bool externalUpscaler = (nvrhiFrameSkeleton != nullptr)
-        ? renderResolution.IsAmdFsr3Enabled()
+        ? renderResolution.IsAmdFsrEnabled()
         : renderResolution.IsActiveUpscaleEnabled();
     const uint32_t lightIndexIgnoreFpv = (drawInfo.pIlluminationParams != nullptr)
         ? scene->GetLightManager()->GetLightIndexIgnoreFPVShadows(
@@ -2436,6 +2436,76 @@ void SyncFrameHdrDisplayState(const Swapchain *pSwapchain,
 
 } // namespace qray
 
+void VulkanDevice::SyncFrameGenerationBeforeRender()
+{
+    if (amdFrameGeneration == nullptr || swapchain == nullptr || !swapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+
+    const QrHdrDisplayStatus hdrStatus = swapchain->GetHdrDisplayStatus();
+    FidelityFX::FrameGenerationContextConfig fgConfig;
+    fgConfig.displayWidth     = swapchain->GetWidth();
+    fgConfig.displayHeight    = swapchain->GetHeight();
+    fgConfig.maxRenderWidth   = swapchain->GetWidth();
+    fgConfig.maxRenderHeight  = swapchain->GetHeight();
+    fgConfig.backBufferFormat = swapchain->GetSurfaceFormat();
+    fgConfig.hudlessFormat    = swapchain->GetSurfaceFormat();
+    fgConfig.hdrActive        = hdrStatus.hdrActive != 0;
+    amdFrameGeneration->EnsureFrameGenerationContext(fgConfig);
+}
+
+bool VulkanDevice::PrepareScreenshotAndFgDisableFlag(const QrDrawFrameInfo &drawInfo)
+{
+    const bool hasPendingScreenshot = !pendingScreenshotPath.empty();
+    if (hasPendingScreenshot)
+    {
+        nvrhiFrameSkeleton->RequestScreenshot(pendingScreenshotPath);
+        pendingScreenshotPath.clear();
+    }
+    return (drawInfo.renderUiOnly != 0) || hasPendingScreenshot;
+}
+
+std::function<bool()> VulkanDevice::ConfigureSwapchainAcquireForFrame(std::function<void()> acquireForSubmission)
+{
+    const bool eagerForFg =
+        (swapchain != nullptr && swapchain->IsFrameGenerationActive()) ||
+        (amdFrameGeneration != nullptr && amdFrameGeneration->WantsEnabled());
+    if (eagerForFg)
+    {
+        acquireForSubmission();
+        return {};
+    }
+    return [acquire = std::move(acquireForSubmission)] {
+        acquire();
+        return true;
+    };
+}
+
+void VulkanDevice::FinishFrameGenerationAfterPresent()
+{
+    if (amdFrameGeneration == nullptr || swapchain == nullptr || !swapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+    amdFrameGeneration->AdvanceFrameId();
+    if (nvrhiFrameSkeleton != nullptr && nvrhiFrameSkeleton->DidCaptureFgHudless())
+    {
+        nvrhiFrameSkeleton->AdvanceFgHudlessSlot();
+    }
+}
+
+void VulkanDevice::WaitForFrameGenerationSlotIfNeeded(uint32_t frameIndex,
+                                                      CpuFrameProfiler *cpuProfiler)
+{
+    if (swapchain != nullptr && swapchain->IsFrameGenerationActive() &&
+        swapchain->GetMaxFrameLatency() == 1 && rhiFrameContext != nullptr &&
+        rhiFrameContext->IsCreated())
+    {
+        rhiFrameContext->WaitForSlot(frameIndex, cpuProfiler);
+    }
+}
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -2605,11 +2675,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, uniform->GetData());
     }
 
-    if (!pendingScreenshotPath.empty())
-    {
-        nvrhiFrameSkeleton->RequestScreenshot(pendingScreenshotPath);
-        pendingScreenshotPath.clear();
-    }
+    sky.disableFrameGeneration = PrepareScreenshotAndFgDisableFlag(drawInfo);
 
     FrameSubmissionSynchronization submission;
     const auto acquireForSubmission = [&] {
@@ -2669,11 +2735,10 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     }
     else
     {
-        sky.acquireSwapchainForPresent = [&acquireForSubmission] {
-            acquireForSubmission();
-            return true;
-        };
+        sky.acquireSwapchainForPresent = ConfigureSwapchainAcquireForFrame(acquireForSubmission);
     }
+
+    SyncFrameGenerationBeforeRender();
 
     if (!nvrhiFrameSkeleton->Render(swapchain.get(), frameIndex, sky, submission))
     {
@@ -2700,6 +2765,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         }
     }
 
+    FinishFrameGenerationAfterPresent();
+    WaitForFrameGenerationSlotIfNeeded(frameIndex, cpuProfiler);
     frameId++;
     return true;
 }
@@ -2962,6 +3029,67 @@ bool VulkanDevice::IsSurfaceUnavailable() const
     return !swapchain->HasValidExtent();
 }
 
+bool VulkanDevice::IsFrameGenerationAvailable(QrFrameGenerationMode mode) const
+{
+    return amdFrameGeneration != nullptr && amdFrameGeneration->IsAvailable(mode);
+}
+
+QrResult VulkanDevice::SetFrameGeneration(const QrFrameGenerationInfo *pInfo)
+{
+    if (pInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (amdFrameGeneration == nullptr)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+    if (pInfo->mode != QR_FRAME_GENERATION_MODE_OFF && !amdFrameGeneration->IsAvailable(pInfo->mode))
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+    amdFrameGeneration->SetRequestedConfig(*pInfo);
+    if (swapchain != nullptr)
+    {
+        swapchain->SetFrameGeneration(amdFrameGeneration);
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetFrameGenerationStatus(QrFrameGenerationStatus *pStatus) const
+{
+    if (pStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *pStatus = {};
+    if (amdFrameGeneration != nullptr)
+    {
+        const QrFrameGenerationInfo &cfg = amdFrameGeneration->GetRequestedConfig();
+        pStatus->mode      = cfg.mode;
+        pStatus->available =
+            (amdFrameGeneration->IsAvailable(QR_FRAME_GENERATION_MODE_FSR4) ||
+             amdFrameGeneration->IsAvailable(QR_FRAME_GENERATION_MODE_FSR3))
+                ? QR_TRUE
+                : QR_FALSE;
+        pStatus->active    = amdFrameGeneration->IsActive() ? QR_TRUE : QR_FALSE;
+        pStatus->pFrameGenerationProvider = amdFrameGeneration->GetActiveFgProviderName().c_str();
+        pStatus->pSwapchainProvider       = amdFrameGeneration->GetActiveSwapchainProviderName().c_str();
+    }
+    else
+    {
+        pStatus->pFrameGenerationProvider = "";
+        pStatus->pSwapchainProvider       = "";
+    }
+    pStatus->pUpscaleProvider = amdFsr != nullptr ? amdFsr->GetActiveProviderName().c_str() : "";
+    uint32_t fpsX10 = 0;
+    if (swapchain != nullptr && swapchain->GetPresentFpsX10(&fpsX10))
+    {
+        pStatus->presentedFpsX10 = fpsX10;
+    }
+    return QR_SUCCESS;
+}
+
 bool VulkanDevice::IsRenderUpscaleTechniqueAvailable(QrRenderUpscaleTechnique technique) const
 {
     switch (technique)
@@ -2970,7 +3098,8 @@ bool VulkanDevice::IsRenderUpscaleTechniqueAvailable(QrRenderUpscaleTechnique te
         case QR_RENDER_UPSCALE_TECHNIQUE_LINEAR:
             return true;
         case QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3:
-            return FidelityFX::FSR::IsUpscaleVersionAvailable(technique);
+        case QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4:
+            return amdFsr != nullptr && amdFsr->IsUpscaleVersionAvailable(technique);
         case QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS:
             return nvDlss->IsDlssAvailable();
         default:

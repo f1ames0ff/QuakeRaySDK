@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,6 +51,7 @@
 #include "RenderResolutionHelper.h"
 #include "DecalManager.h"
 #include "FSR.h"
+#include "FrameGeneration.h"
 #include "FrameAcquireGate.h"
 #include "FrameState.h"
 #include "LibraryConfig.h"
@@ -195,6 +197,9 @@ public:
     bool IsSuspended() const;
     bool IsSurfaceUnavailable() const;
     bool IsRenderUpscaleTechniqueAvailable(QrRenderUpscaleTechnique technique) const;
+    bool IsFrameGenerationAvailable(QrFrameGenerationMode mode) const;
+    QrResult SetFrameGeneration(const QrFrameGenerationInfo *pInfo);
+    QrResult GetFrameGenerationStatus(QrFrameGenerationStatus *pStatus) const;
 
     void GetFrameStats(uint32_t *pRays, uint32_t *pFpsX10) const;
 
@@ -272,6 +277,7 @@ private:
     void ConnectVolumetricSmokeEnvironment();
     void InitOpticalAndPostPasses(const QrInstanceCreateInfo *info);
     void WireOpticalPassesToSkeleton();
+    void InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *info);
     void CreateSyncPrimitives();
     static VkSurfaceKHR GetSurfaceFromUser(VkInstance instance, const QrInstanceCreateInfo &info);
     void ValidateCreateInfo(const QrInstanceCreateInfo *pInfo);
@@ -370,7 +376,8 @@ private:
     std::shared_ptr<PortalList>             portalList;
     std::shared_ptr<Tonemapping>            tonemapping;
     std::shared_ptr<RayStats>               rayStats;
-    std::shared_ptr<FidelityFX::FSR>        amdFsr;
+    std::shared_ptr<FidelityFX::FSR>             amdFsr;
+    std::shared_ptr<FidelityFX::FrameGeneration> amdFrameGeneration;
     std::shared_ptr<DLSS>                   nvDlss;
 
     std::shared_ptr<SamplerManager>         worldSamplerManager;
@@ -475,6 +482,12 @@ private:
                                      uint32_t upscaledHeight,
                                      QrDrawFramePostEffectsParams &outPostEffectParams,
                                      ScreenLiquids::FrameOutput &outStorage);
+    void SyncFrameGenerationBeforeRender();
+    bool PrepareScreenshotAndFgDisableFlag(const QrDrawFrameInfo &drawInfo);
+    std::function<bool()> ConfigureSwapchainAcquireForFrame(std::function<void()> acquireForSubmission);
+    void FinishFrameGenerationAfterPresent();
+    void WaitForFrameGenerationSlotIfNeeded(uint32_t frameIndex, CpuFrameProfiler *cpuProfiler);
+    void DestroySwapchainAndFrameGeneration() noexcept;
 
     mutable std::mutex                      screenLiquidsMutex;
     ScreenLiquids                           screenLiquids;

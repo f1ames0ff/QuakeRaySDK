@@ -39,11 +39,11 @@ localized inspector field metadata (`EditorFieldCatalog`), 100-step Undo/Redo,
 hybrid local Vulkan + Cloud Gemini AI PBR texture generation with 3x3 seam grid,
 and `EditorSceneRuntime` shared with runtime hosts.
 
-## Features & Renderer Highlights (`0.83.0`)
+## Features & Renderer Highlights (`0.84.0`)
 
 - **id Tech 8-inspired Real-Time Lighting & GI (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, stabilized non-NEE emissive GI + moving-brush/dirty-light invalidation, hybrid Hi-Z SSR/RT specular, single-pass Wronski transparency froxels, multi-window Async Compute overlap, and multithreaded dynamic upload reserve/populate split with a 64-slot deferred light queue; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
-- **Analytic 4K Procedural Sky, Volumetric Clouds, Light Shafts & Sky Occlusion**: cached 256 px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon with moon aura, starfield, tilted-ring planets, upgraded 3D cloud noise LUTs + high-altitude cirrus, cached cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies), isolated local volumetric light shafts (no level-wide haze unless explicit level fog is enabled), depth-bounds wall-clipped volumetric fog (`RG32F` min/max intervals, 4-tap bilateral XY accum lookup, hollow-BSP `WORLD_2` sky contract, temporal wall rejection, and near-field LightGrid soft-core clamp), and depth-only sky occluder raster state.
-- **Modern Materials, Liquids, Stains & GPU VFX**: native HDR output with AgX wide-gamut tone mapping and brightness-scaled bloom, source-built AMD FSR 3.1, Relief POM (adaptive near-field layers, binary search, cavity micro-AO, SSDO & contact shadows), real-time SSS, gloss-modulated metalness, host-independent GPU volumetric liquid waves, thin-sheet waterfalls & lock-free coplanar water normal smoothing, 3D froxel volumetric smoke, viewmodel-scale heat haze & weapon barrel heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, and dynamic-only / movable-brush projected decals.
+- **Analytic 4K Procedural Sky, Volumetric Clouds, Light Shafts & Sky Occlusion**: cached 256 px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon with moon aura, starfield, tilted-ring planets, upgraded 3D cloud noise LUTs + high-altitude cirrus, cached cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies), isolated local volumetric light shafts (no level-wide haze unless explicit level fog is enabled), depth-bounds wall-clipped volumetric fog (`RG32F` min/max intervals, 4-tap bilateral XY accum lookup, hollow-BSP `WORLD_2` sky contract, temporal wall rejection, and near-field LightGrid soft-core clamp), depth-only sky occluder raster state, and automatic RT sky-occluder depth (`g_occluderDepth`) for particles, volumetric smoke, and screen-space distortions behind sky brushes.
+- **Modern Materials, Liquids, Stains & GPU VFX**: native HDR output with AgX wide-gamut tone mapping and brightness-scaled bloom, runtime-loaded AMD FidelityFX SDK 2.4 (`FSR 4.1.2` ML upscaling, `FSR 3.1.6` analytical upscaling, and `Frame Generation 4.0.2 / 3.1.6` with strict VSync pacing and optional signed Windows add-on DLLs packaged via `tools/package_fsr_addon.py`), Relief POM (adaptive near-field layers, binary search, cavity micro-AO, SSDO & contact shadows), real-time SSS, gloss-modulated metalness, host-independent GPU volumetric liquid waves, thin-sheet waterfalls & lock-free coplanar water normal smoothing, 3D froxel volumetric smoke, viewmodel-scale heat haze & weapon barrel heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, and dynamic-only / movable-brush projected decals.
 - **Engine-Agnostic Level Effects & Sprite Effects (`level_effects.h` / `sprite_effects.h`)**: shared `qray.lights.yaml` effect authoring, multi-layer GPU emitters, Glow Orb, core whiteness, source sync, nozzle tracking, smoke simulation, and BSP group tags (see [docs/sprite-effects.md](docs/sprite-effects.md)).
 - **Host-Independent Audio, Rigging, Dismemberment & Jolt Physics**:
   - `qray::audio` — OpenAL Soft HRTF (bundled `Assets/audio/quakeray-neutral.mhr`), EFX reverb, and ray-traced acoustics (`Include/qray/audio_*.h`).
@@ -54,9 +54,9 @@ and `EditorSceneRuntime` shared with runtime hosts.
 
 ## Package contents
 
-- Package version `0.83.0`; the independently versioned C ABI is
-  `QR_API_VERSION 1.10.0000`.
-- `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.10.0000`.
+- Package version `0.84.0`; the independently versioned C ABI is
+  `QR_API_VERSION 1.11.0000`.
+- `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.11.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar
   contracts over the C ABI.
 - `Include/qray/gpu_context.h` — SDK-owned shared NVRHI/Vulkan context,
@@ -103,11 +103,15 @@ and `EditorSceneRuntime` shared with runtime hosts.
 - NVRHI source compatible with pin `d0c8e30d5f8d58c3b838b06aa1d8d0a912bea076`,
   with `c_MaxBindingLayouts` raised to at least 13 (the patch sets it to 16),
   or an existing compatible `nvrhi`/`nvrhi_vk` target with the same limit.
-- FidelityFX SDK 1.1.4 sources, vendored under
-  `Source/FidelityFX_SDK_1.1.4/src`. The Vulkan provider is built from those
-  sources with `Source/FidelityFX_SDK_1.1.4/windows/build_provider.ps1` on
-  Windows or `Source/FidelityFX_SDK_1.1.4/linux/build_provider.sh` on Linux.
-  No checked-in `amd_fidelityfx_vk` binary is linked.
+- FidelityFX SDK 2.4 headers (MIT-licensed subset) vendored under
+  `Source/FidelityFX_SDK_2.4/Kits/FidelityFX` and FidelityFX SDK 1.1.4 sources
+  vendored under `Source/FidelityFX_SDK_1.1.4/src`. The baseline FSR 3.1
+  provider is built from source with
+  `Source/FidelityFX_SDK_1.1.4/windows/build_provider.ps1` on Windows or
+  `Source/FidelityFX_SDK_1.1.4/linux/build_provider.sh` on Linux and discovered
+  at runtime alongside optional signed Windows AMD FSR 4.1.2 / Frame Generation
+  4.0.2 DLLs (`FfxApiLoader`, packaged via `tools/package_fsr_addon.py`); no
+  FidelityFX binary is linked at build time.
 
 ## Standalone build
 

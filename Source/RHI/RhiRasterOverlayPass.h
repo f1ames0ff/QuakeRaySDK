@@ -301,6 +301,7 @@ public:
     void SetParticleTimer(nvrhi::ITimerQuery *pParticleTimerQuery);
     void SetCustomOverlayCallback(CustomOverlayCallback callback);
     void SetCullBackFaces(bool enable);
+    void SetOccluderDepthTexture(uint32_t frameIndex, nvrhi::ITexture *pTexture);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', inside the
     // compose's window (see the class comment). It (re)resolves the engine images, (re)wraps them
@@ -427,9 +428,12 @@ private:
         nvrhi::FramebufferHandle depthCopyFramebuffer;
         nvrhi::FramebufferHandle framebuffer;
 
-        // Set 0 of the depth copy (the DEPTH_NDC sampled view at raw 136) and set 4 of the world
-        // pass (the binding-25 storage image).
+        // Set 0 of the depth copy (the DEPTH_NDC sampled view at raw 136), set 2 (occluder depth SRV),
+        // and set 4 of the world pass (the binding-25 storage image).
         nvrhi::BindingSetHandle depthCopySet;
+        nvrhi::ITexture *depthCopyOccluderTexture = nullptr;
+        uint64_t depthCopyOccluderNativeHandle = 0;
+        nvrhi::BindingSetHandle depthCopyOccluderSet;
         nvrhi::BindingSetHandle framebuffersSet;
 
         // Set 1 (the engine uniform) and set 2 (the slot's tonemapping block), rebuilt when the
@@ -473,6 +477,11 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateOccluderDepthResources();
+    void InitOptionalOverlayHalves();
+    bool CreateDepthCopyPipeline();
+    void BeginTrackingTargetTextures(nvrhi::ICommandList *pCommandList, const Target &target) const;
+    void RetireTargetHandles(Target &target);
 
     // Resolves the engine images, rebuilds the slot's wraps, depth, framebuffers and sets when one
     // of them or the size changed, announces the states and refreshes the slot's uniform and
@@ -507,6 +516,8 @@ private:
     };
 
     bool UpdateBufferSets(Target &target, uint32_t frameIndex, nvrhi::IBuffer *pUniformBuffer);
+    bool PrepareDepthCopyOccluderSet(Target &target, uint32_t frameIndex);
+    void EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList *pCommandList);
     bool PrepareSmokeTlasSet(Target &target, nvrhi::rt::IAccelStruct *pSmokeTopLevel);
     void PrepareOptionalStorageTarget(nvrhi::ICommandList *pCommandList,
                                       const Framebuffers &framebuffers, uint32_t frameIndex,
@@ -632,6 +643,10 @@ private:
     // fragment push block (depthCopyingPush's two uints, which the compiled blob does not read but
     // the NVRHI validation device requires the draw to set).
     nvrhi::BindingLayoutHandle depthCopyLayout;
+    nvrhi::BindingLayoutHandle depthCopyOccluderLayout;
+    nvrhi::TextureHandle dummyOccluderDepthTexture;
+    bool dummyOccluderDepthInitialized = false;
+    nvrhi::ITexture *occluderDepthTextures[MAX_FRAMES_IN_FLIGHT] = {};
 
     // The real, empty set that fills the set-3 hole. A null entry in GraphicsState::bindings would
     // be dereferenced by the backend's automatic-barrier pass (vulkan-state-tracking.cpp:105)

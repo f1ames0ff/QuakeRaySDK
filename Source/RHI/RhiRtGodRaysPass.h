@@ -378,6 +378,7 @@ public:
     void SetLightShaftVolume(nvrhi::ITexture *pVolume, nvrhi::ITexture *pInjection,
                              nvrhi::ISampler *pVolumeSampler, nvrhi::ITexture *pDepthBounds = nullptr);
     void SetSmokeNoise(nvrhi::ITexture *pNoise3D, nvrhi::ISampler *pNoiseSampler);
+    void SetOccluderDepthTexture(uint32_t frameIndex, nvrhi::ITexture *pTexture);
 
     // The input half of the frame's god-rays block (the legacy :964-1006, with the trace(0) at
     // :1003): the params write, the primary march (passIndex 0) and, on the two self-contained
@@ -477,6 +478,8 @@ private:
         nvrhi::ITexture *smokeNoiseTexture = nullptr;
         nvrhi::ISampler *smokeNoiseSampler = nullptr;
         nvrhi::ITexture *lightShaftDepthBoundsTexture = nullptr;
+        nvrhi::ITexture *occluderDepthTexture = nullptr;
+        uint64_t occluderDepthHandle = 0;
 
         // The frame-scoped hand-off of the split entry points: set by RenderInput on the path that
         // defers the reflected half (the same path that returns true) and checked and consumed by
@@ -523,11 +526,15 @@ private:
     bool PrepareFrameBindings(Target &target, uint32_t width, uint32_t height, nvrhi::IBuffer *pUniformBuffer);
 
     // Set 6: builds (or rebuilds, when the slot's TLAS changed) the acceleration-structure set.
-    bool PrepareLightShaftVolumeSet(Target &target, nvrhi::ICommandList *pCommandList);
+    bool PrepareLightShaftVolumeSet(Target &target, uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
 
     bool PrepareLightShaftHistory(uint32_t width, uint32_t height);
     bool CreateBlurTargets(uint32_t width, uint32_t height);
+    bool RebuildBlurFilterSlotSets(uint32_t slot, nvrhi::ITexture *pOccluderDepth, uint64_t occluderHandle);
+    bool EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
+    void EnsureOccluderDepthFallbackCleared(nvrhi::ICommandList *pCommandList);
     void ReleaseLightShaftHistory();
+    bool CreateLightShaftFallbackTextures();
     bool CreateLightShaftLayoutsAndFallback();
     bool CreateTraceAndFilterPipelines();
     bool CreateLightShaftPipelines();
@@ -661,6 +668,11 @@ private:
     bool smokeNoiseFallbackCleared = false;
     nvrhi::ITexture *smokeNoiseTexture = nullptr;
     nvrhi::ISampler *smokeNoiseSampler = nullptr;
+    nvrhi::TextureHandle occluderDepthFallback;
+    bool occluderDepthFallbackCleared = false;
+    nvrhi::ITexture *occluderDepthTextures[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::ITexture *lightShaftBlurFilterOccluderTextures[MAX_FRAMES_IN_FLIGHT] = {};
+    uint64_t lightShaftBlurFilterOccluderHandles[MAX_FRAMES_IN_FLIGHT] = {};
 
     nvrhi::SamplerHandle lightShaftHistorySampler;
     nvrhi::TextureHandle lightShaftHistoryTextures[MAX_FRAMES_IN_FLIGHT];

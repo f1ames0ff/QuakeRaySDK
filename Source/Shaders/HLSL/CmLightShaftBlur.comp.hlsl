@@ -31,6 +31,7 @@ struct LightShaftBlurPush_BT
 [[vk::push_constant]] ConstantBuffer<LightShaftBlurPush_BT> blurPush;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_BLUR)]] Texture2D<float4> lightShaftScatterIn;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_BLUR), vk::image_format("rgba16f")]] RWTexture2D<float4> lightShaftScatterOut;
+[[vk::binding(2, DESC_SET_LIGHT_SHAFT_BLUR)]] Texture2D<float> occluderDepthTex;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] StructuredBuffer<LightShaftParams_BT> lightShaftParams;
 
 [numthreads(16, 16, 1)]
@@ -70,6 +71,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         froxelPx *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
     }
     lightShaftScatterOut[pixelPos] = filterLightShaft1DStride(
-        lightShaftScatterIn, framebufQ2ViewDepth_Sampled, pixelPos, targetSize, renderSize,
+        lightShaftScatterIn, framebufQ2ViewDepth_Sampled, occluderDepthTex, pixelPos, targetSize, renderSize,
         axis, halfRes ? 2 : 1, froxelPx);
 }
