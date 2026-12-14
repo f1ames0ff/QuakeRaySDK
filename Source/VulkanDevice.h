@@ -486,6 +486,7 @@ private:
     bool PrepareScreenshotAndFgDisableFlag(const QrDrawFrameInfo &drawInfo);
     std::function<bool()> ConfigureSwapchainAcquireForFrame(std::function<void()> acquireForSubmission);
     void FinishFrameGenerationAfterPresent();
+    void WaitForFrameGenerationSlotIfNeeded(uint32_t frameIndex, CpuFrameProfiler *cpuProfiler);
     void DestroySwapchainAndFrameGeneration() noexcept;
 
     mutable std::mutex                      screenLiquidsMutex;

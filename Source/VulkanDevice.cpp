@@ -2495,6 +2495,17 @@ void VulkanDevice::FinishFrameGenerationAfterPresent()
     }
 }
 
+void VulkanDevice::WaitForFrameGenerationSlotIfNeeded(uint32_t frameIndex,
+                                                      CpuFrameProfiler *cpuProfiler)
+{
+    if (swapchain != nullptr && swapchain->IsFrameGenerationActive() &&
+        swapchain->GetMaxFrameLatency() == 1 && rhiFrameContext != nullptr &&
+        rhiFrameContext->IsCreated())
+    {
+        rhiFrameContext->WaitForSlot(frameIndex, cpuProfiler);
+    }
+}
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -2755,11 +2766,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     }
 
     FinishFrameGenerationAfterPresent();
-    if (swapchain->IsFrameGenerationActive() && swapchain->GetMaxFrameLatency() == 1 &&
-        rhiFrameContext != nullptr && rhiFrameContext->IsCreated())
-    {
-        rhiFrameContext->WaitForSlot(frameIndex, cpuProfiler);
-    }
+    WaitForFrameGenerationSlotIfNeeded(frameIndex, cpuProfiler);
     frameId++;
     return true;
 }
