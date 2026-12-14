@@ -331,10 +331,14 @@ Zero-initializing structs or passing `nullptr` for optional sub-parameter blocks
 | `drawInfo.pIlluminationParams` | Explicit `idTech8Configured = QR_TRUE`, `cellWorldSize = 2.0f` (meters), `giBounceRays = 1.0f`, `restirEnabled = QR_TRUE` | `nullptr` sets `cellWorldSize = 0.025 m` instead of `2.0 m`. |
 | `pSkyParams` radiometry | `skyColorMultiplier = 0.1f`, `skyLightMultiplier` in `0..8` | Uncalibrated values (e.g. `64`) saturate shadows/ASVGF; opaque raster skybox hides procedural sky behind it. |
 
-#### Frame Lifecycle, `vid_restart`, Resource Caps, `uniqueID` Namespaces, & Config Shadowing
+#### Frame Lifecycle, Thread Safety, `vid_restart`, Resource Caps, `uniqueID` Namespaces, & Config Shadowing
 - **Strict per-frame lifecycle:** Call `qrStartFrame` (if a previous call aborted early and returns `QR_FRAME_WASNT_ENDED`, close/recover cleanly) -> optional `qrAcquireFrame` -> geometry, light, raster, and sky uploads -> `qrDrawFrame`.
   - Raster uploads outside a started frame are **silently dropped** (`Source/VulkanDevice.cpp`); `qrChangeAnimatedMaterialFrame` throws `QR_FRAME_WASNT_STARTED`.
   - `qrCreateMaterial` / `qrUpdateMaterial` calls issued before a frame queue into staging buffers and must be flushed before `qrDestroyInstance`.
+- **Multithreaded host uploads & parallel RHI recording:**
+  - Inside an active frame (`qrStartFrame` .. `qrDrawFrame`), hosts may upload dynamic geometry/light/material data concurrently across worker threads (`qrUploadGeometry` with `QR_GEOMETRY_TYPE_DYNAMIC`, `qrUploadLanePush`/`qrUploadLanePop`, `qrCreateMaterial`/`qrUpdateMaterialContents`/`qrDestroyMaterial`, and deferred light uploads wrapped by `qrBeginDeferredLightUploads`/`qrEndDeferredLightUploads`/`qrFlushDeferredLightUploads`), while `qrStartFrame`, `qrAcquireFrame`, `qrDrawFrame`, `qrDestroyInstance`, static world submissions (`qrBeginStaticGeometries`/`qrSubmitStaticGeometries`), and `qrUploadRasterizedGeometry` remain serialized on the frame owner thread.
+  - `Source/RHI/RhiCommandRecorder` automatically records independent RHI passes across parallel worker threads when enabled (`QRAY_PARALLEL_CMD_RECORD=0` forces single-threaded recording for diagnostics or bisection).
+  - Do **not** drive multiple instances concurrently across external threads, and on teardown let `qrDestroyInstance` drain in-flight work (`vkDeviceWaitIdle` + `FrameState::ResetForDestroy()` + `CommandBufferManager::DiscardPendingCommands()`). On minimized / 0-extent swapchain frames, `Swapchain::AcquireImage` aborts early without throwing so hosts can skip rendering cleanly.
 - **`vid_restart`, teardown order, & 4096 texture limit:**
   - Always call `sceneRuntime.DestroyGpuResources(instance)` **before** `qrDestroyInstance(instance)` (or call `sceneRuntime.ResetGpuHandlesOnly()` if the instance was already destroyed).
   - Across `vid_restart`, recreate UI and lazy-cached `QrMaterial` handles while preserving engine handle (`qhandle_t`) tables so game VMs keep valid indices.

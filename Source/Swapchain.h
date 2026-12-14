@@ -121,6 +121,7 @@ public:
     VkSwapchainKHR GetHandle() const { return swapchain; }
 
 private:
+    bool TryGetOptimalExtent(VkExtent2D &outExtent) const;
     VkExtent2D GetOptimalExtent() const;
     VkResult GetSurfaceCapabilities(VkSurfaceCapabilitiesKHR *outCaps) const;
     void ResetSurfaceCapabilitiesCache() const;
@@ -162,6 +163,17 @@ private:
     void SelectActiveSurfaceFormat();
     void ApplyHdrMetadata();
     void PublishHdrDisplayStatus() noexcept;
+    bool ShouldAbortAcquire() const;
+    bool TryHandleAcquireOutOfDate(VkResult r, bool allowRecreate);
+    void AbortSwapchainCreate(VkSwapchainKHR &oldSwapchain);
+    VkExtent2D ResolveSwapchainExtent(const VkSurfaceCapabilitiesKHR &caps, uint32_t newWidth, uint32_t newHeight) const;
+    void PreparePresentFenceForPresent(VkSwapchainPresentFenceInfoKHR &fenceInfo,
+                                       VkPresentInfoKHR &presentInfo,
+                                       SwapchainPresentTimings &timings);
+    void HandlePresentOutOfDate();
+    void CreateImageViewsAndSyncPrimitives(uint32_t imageCount);
+    bool EvaluateRecreateParametersChanged(const VkExtent2D &requestedExtent,
+                                           QrPresentMode &outEffectivePresentMode);
 
 private:
     VkDevice device;

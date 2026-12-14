@@ -185,6 +185,8 @@ bool qray::GeomInfoManager::CopyFromStaging(VkCommandBuffer cmd, uint32_t frameI
     }
 
     {
+        std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
         VkBufferCopy copyInfos[MAX_TOP_LEVEL_INSTANCE_COUNT];
         VkBufferMemoryBarrier barriers[MAX_TOP_LEVEL_INSTANCE_COUNT];
 
@@ -280,6 +282,8 @@ void qray::GeomInfoManager::ResetOnlyDynamic(uint32_t frameIndex)
 
 void qray::GeomInfoManager::ResetWithStatic()
 {
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
     movableIDToGeomFrameInfo.clear();
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
@@ -298,7 +302,7 @@ void qray::GeomInfoManager::ResetWithStatic()
 
     staticGeomCount = 0;
     dynamicGeomCount = 0;
-    staticContentRevision++;
+    staticContentRevision.fetch_add(1u, std::memory_order_release);
     staticMatchPrevRevision++;
 
     geomType.clear();
@@ -351,6 +355,8 @@ uint32_t qray::GeomInfoManager::ConvertSimpleIndexToGlobal(uint32_t simpleIndex)
 
 void qray::GeomInfoManager::PrepareForFrame(uint32_t frameIndex)
 {
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
     matchPrevCopyInfo.maxDynamicGeomCount = dynamicGeomCount;
     matchPrevCopyInfo.maxStaticGeomCount = staticGeomCount;
 
@@ -397,6 +403,8 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
         return reservation.simpleIndex;
     }
 
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
     const uint32_t simpleIndex = GetCount();
 
     assert(simpleIndex == geomType.size());
@@ -408,7 +416,7 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
     assert(dynamicGeomCount == 0);
     assert(staticGeomCount == simpleIndex);
     staticGeomCount++;
-    staticContentRevision++;
+    staticContentRevision.fetch_add(1u, std::memory_order_release);
     staticMatchPrevRevision++;
 
     const uint32_t globalGeomIndex = GetGlobalGeomIndex(localGeomIndex, flags);
@@ -463,6 +471,8 @@ bool qray::GeomInfoManager::TryReserveDynamicGeomInfo(
     }
     assert(insertedNew);
     (void)insertedNew;
+
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
 
     geomType.push_back(flags);
     simpleToLocalIndex.push_back(localGeomIndex);
@@ -613,6 +623,8 @@ void qray::GeomInfoManager::WriteInfoForNextUsage(
 void qray::GeomInfoManager::WriteStaticGeomInfoMaterials(
     uint32_t simpleIndex, uint32_t layer, const MaterialTextures &src)
 {
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
     assert(simpleIndex < geomType.size());
     assert(!(geomType[simpleIndex] & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
     assert(geomType.size() == simpleToLocalIndex.size());
@@ -631,12 +643,14 @@ void qray::GeomInfoManager::WriteStaticGeomInfoMaterials(
         MarkGeomInfoIndexToCopy(i, simpleToLocalIndex[simpleIndex], flagsId);
     }
 
-    staticContentRevision++;
+    staticContentRevision.fetch_add(1u, std::memory_order_release);
 }
 
 void qray::GeomInfoManager::WriteStaticGeomInfoTransform(
     uint32_t simpleIndex, uint64_t geomUniqueID, const QrTransform &src)
 {
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
     if (simpleIndex >= geomType.size())
     {
         assert(0);

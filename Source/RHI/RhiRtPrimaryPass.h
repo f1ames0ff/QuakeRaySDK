@@ -189,7 +189,9 @@ public:
     // set 11 can never be null.
     nvrhi::BindingSetHandle GetRayStatsSet(uint32_t frameIndex) const;
     nvrhi::BindingSetHandle GetAsyncRayStatsSet(uint32_t frameIndex) const;
+    bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareAsyncRayStatsSet(uint32_t frameIndex) const;
+    bool PrepareOccluderDepthTarget(uint32_t frameIndex, uint32_t width, uint32_t height);
     nvrhi::BindingSetHandle GetOccluderDepthSet(uint32_t frameIndex) const;
     nvrhi::ITexture *GetOccluderDepthTexture(uint32_t frameIndex) const;
 
@@ -321,6 +323,8 @@ private:
         uint32_t height = 0;
         nvrhi::TextureHandle framebufferTextures[29];
         nvrhi::BindingSetHandle framebufferSet;
+        uint32_t occluderDepthWidth = 0;
+        uint32_t occluderDepthHeight = 0;
         nvrhi::TextureHandle occluderDepthTexture;
         nvrhi::BindingSetHandle occluderDepthSet;
 
@@ -348,6 +352,7 @@ private:
     // Retires the slot's image wraps and the framebuffer set over them (the framebuffer re-create
     // path), and the slot's TLAS/uniform/vertex-data sets (ReleaseTargets).
     void ReleaseFramebufferTarget(Target &target);
+    void ReleaseOccluderDepthTarget(Target &target);
     void ReleaseTarget(Target &target);
 
     bool EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
@@ -370,7 +375,6 @@ private:
     // stand-in fallback and the caller still records its dispatch - the ray statistics are
     // diagnostics and must never stop the trace.
     bool InitRayStatsResources();
-    bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareRayStatsSlot(uint32_t frameIndex,
                              VkBuffer rawBuffer,
                              const char *debugPrefix,

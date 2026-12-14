@@ -278,6 +278,45 @@ nvrhi::ITexture *RhiFsrPass::GetOutputTexture(uint32_t frameIndex) const
     return target.valid ? target.outputTexture.Get() : nullptr;
 }
 
+bool RhiFsrPass::IsSteadyStateForFrame(uint32_t frameIndex,
+                                        const Framebuffers *pFramebuffers,
+                                        const RenderResolutionHelper &renderResolution) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || pFramebuffers == nullptr)
+    {
+        return false;
+    }
+
+    const Target &target = targets[frameIndex];
+    if (!target.valid)
+    {
+        return false;
+    }
+
+    const ResolutionState &resolutionState = renderResolution.GetResolutionState();
+    if (target.width != resolutionState.renderWidth || target.height != resolutionState.renderHeight ||
+        target.upscaledWidth != resolutionState.upscaledWidth ||
+        target.upscaledHeight != resolutionState.upscaledHeight)
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
+    {
+        const auto [image, view, format, extent] =
+            pFramebuffers->GetImageHandles(FSR_IMAGES[i], frameIndex, resolutionState);
+        (void)view;
+        (void)format;
+        const uint64_t handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        if (handle == 0 || target.imageHandles[i] != handle ||
+            extent.width == 0 || extent.height == 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 void RhiFsrPass::ReleaseTargets()
 {
     for (Target &target : targets)

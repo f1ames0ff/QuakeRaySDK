@@ -108,6 +108,13 @@ public:
 
     const float *GetViewProjection() const { return lastViewProjection.data(); }
     float GetDepthScale() const { return lastDepthScale; }
+    bool IsReadyForParallel() const { return created && renderedOnce; }
+
+    static void ComputeShadowViewProjection(const float sunDirection[3],
+                                            const float aabbMin[3],
+                                            const float aabbMax[3],
+                                            float outViewProjection[16],
+                                            float *outDepthScale);
 
 private:
     bool CreateDepthResources();
@@ -173,6 +180,7 @@ private:
 
     bool warnedMissingGeometryBuffers = false;
     bool warnedBufferFlags = false;
+    bool renderedOnce = false;
     bool created = false;
 };
 

@@ -2007,6 +2007,27 @@ void RhiRtGodRaysPass::ReleaseTargets()
     }
 }
 
+bool RhiRtGodRaysPass::IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || width == 0u || height == 0u)
+    {
+        return false;
+    }
+
+    const Target &target = targets[frameIndex];
+    return target.width == width &&
+           target.height == height &&
+           target.traceFramebufferSet != nullptr &&
+           target.filterFramebufferSet != nullptr &&
+           target.accumFramebufferSet != nullptr &&
+           target.blurFramebufferSet != nullptr &&
+           target.uniformSet != nullptr &&
+           lightShaftHistoryTextures[frameIndex] != nullptr &&
+           lightShaftHistoryWidth == width &&
+           lightShaftHistoryHeight == height &&
+           lightShaftHistoryCleared;
+}
+
 void RhiRtGodRaysPass::ReleaseFramebufferSets(Target &target)
 {
     // Anything a recorded list may still reference has to go through the frame context's retire

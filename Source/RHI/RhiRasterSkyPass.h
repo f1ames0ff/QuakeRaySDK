@@ -198,6 +198,9 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool IsReadyForParallel(const RasterizedDataCollector::DrawInfo *pDraws,
+                            uint32_t drawCount,
+                            bool applyVertexColorGamma) const;
 
     // The buffers every draw is bound to, in the collector's own formats: QrVertex records of
     // RasterizedDataCollector::GetVertexStride() bytes and R32_UINT indices

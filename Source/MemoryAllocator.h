@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "Common.h"
 #include "Containers.h"
 #include "PhysicalDevice.h"
@@ -83,6 +85,8 @@ private:
     bool isAmd;
     bool hasSharedQueueFamilies = false;
     uint32_t sharedQueueFamilies[2] = {};
+
+    mutable std::mutex allocMutex;
 
     rgl::unordered_map<VkBuffer, VmaAllocation> bufAllocs;
     rgl::unordered_map<VkImage, VmaAllocation> imgAllocs;

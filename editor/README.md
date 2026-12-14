@@ -402,7 +402,7 @@ and the session lifecycle (`qray.materials.yaml`, `qray.lights.yaml` with explic
 `qray.models.yaml` with per-level `models:` placed decorative models) are
 implemented.
 
-## Volumetric shafts, DTAL spotlights & Light Editor fixes (`0.84.0`)
+## Volumetric shafts, DTAL spotlights & Light Editor fixes (`0.85.0`)
 
 - **Isolated local light shafts:** enabling **Light Shafts** without explicit **Level Fog** no longer fills dark rooms with global ambient haze; light-shaft scatter is restricted to the active shafts themselves (`mediumSigma = 0`).
 - **Soft rounded & compound DTAL spotlights:** spotlight edge softness tapers all polygon edges using smooth rounded SDF/planar falloff rather than only the far cone boundary, and contiguous multi-polygon compound `DTAL` surfaces merge automatically into one area-weighted directional spotlight in **Spotlight** mode.

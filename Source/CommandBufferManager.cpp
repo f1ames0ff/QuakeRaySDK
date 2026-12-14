@@ -189,7 +189,7 @@ void CommandBufferManager::Submit(VkCommandBuffer cmd, VkFence fence)
     VK_CHECKERROR(vkQueueSubmit(queue, 1, &submitInfo, fence));
 }
 
-void CommandBufferManager::SubmitMaintenance(VkCommandBuffer cmd)
+void CommandBufferManager::SubmitMaintenance(VkCommandBuffer cmd, VkFence fence)
 {
     const std::shared_ptr<Queues> aliveQueues = queues.lock();
 
@@ -204,7 +204,7 @@ void CommandBufferManager::SubmitMaintenance(VkCommandBuffer cmd)
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
-    VK_CHECKERROR(vkQueueSubmit(aliveQueues->GetGraphics(), 1, &submitInfo, VK_NULL_HANDLE));
+    VK_CHECKERROR(vkQueueSubmit(aliveQueues->GetGraphics(), 1, &submitInfo, fence));
 }
 
 void CommandBufferManager::Submit(VkCommandBuffer cmd, VkSemaphore waitSemaphore, VkPipelineStageFlags waitStages,
@@ -270,6 +270,14 @@ void CommandBufferManager::SubmitForFrame(uint32_t frameIndex,
     frameQueues.erase(cmd);
 
     VK_CHECKERROR(vkQueueSubmit(queue, 1, &submitInfo, fence));
+}
+
+void CommandBufferManager::DiscardPendingCommands() noexcept
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        cmdQueues[i].clear();
+    }
 }
 
 void CommandBufferManager::WaitGraphicsIdle()

@@ -927,6 +927,16 @@ void VulkanDevice::Destroy() noexcept
     if (device != VK_NULL_HANDLE)
         vkDeviceWaitIdle(device);
 
+    {
+        std::lock_guard<std::mutex> materialLock(materialUploadMutex);
+        pendingPreFrameCmd = VK_NULL_HANDLE;
+        currentFrameState.ResetForDestroy();
+        if (cmdManager != nullptr)
+        {
+            cmdManager->DiscardPendingCommands();
+        }
+    }
+
     rhi::setShaderFileLoader( nullptr );
 
     nvrhiFrameSkeleton.reset();

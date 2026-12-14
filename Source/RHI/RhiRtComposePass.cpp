@@ -2665,6 +2665,24 @@ nvrhi::ITexture *RhiRtComposePass::DispatchLensFlarePass(const RenderInputs &inp
     return lensFlarePass->GetResultTexture(inputs.frameIndex);
 }
 
+bool RhiRtComposePass::PrepareTargetsForFrame(const PrepareTargetsInputs &inputs)
+{
+    if (!created || inputs.pCommandList == nullptr)
+    {
+        return false;
+    }
+
+    Target *pTarget = PrepareFrame(inputs.pCommandList, inputs.frameIndex, inputs.pFramebuffers, inputs.width,
+                                   inputs.height, inputs.upscaledWidth, inputs.upscaledHeight, inputs.pUniformBuffer);
+    if (pTarget == nullptr)
+    {
+        return false;
+    }
+
+    EnsureDummyTexturesCleared(inputs.pCommandList);
+    return true;
+}
+
 void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
                                                  Target &target,
                                                  uint32_t groupsX,

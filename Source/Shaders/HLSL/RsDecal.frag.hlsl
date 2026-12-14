@@ -30,8 +30,7 @@ void main(
     [[vk::location(2)]] nointerpolation float4 worldToLocalC1 : TEXCOORD2,
     [[vk::location(3)]] nointerpolation float4 worldToLocalC2 : TEXCOORD3,
     [[vk::location(4)]] nointerpolation float4 worldToLocalC3 : TEXCOORD4,
-    out float4 outAlbedo : SV_Target0,
-    out float4 outScreenEmis : SV_Target1)
+    out float4 outAlbedo : SV_Target0)
 {
     const int2 pix = getCheckerboardPix(int2(fragCoord.xy));
 
@@ -100,5 +99,10 @@ void main(
     }
 
     outAlbedo = decalAlbedo;
-    outScreenEmis = float4(emisColor, 0.0);
+    if (any(emisColor > (float3)0.0))
+    {
+        const int2 regPix = int2(fragCoord.xy);
+        const float3 prevEmis = decodeE5B9G9R9(framebufScreenEmisRT.Load(regPix).r);
+        imageStoreScreenEmisRT(regPix, max(prevEmis, emisColor));
+    }
 }

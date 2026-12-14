@@ -19,6 +19,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -274,6 +275,7 @@ private:
     std::unique_ptr<uint32_t[]> hostIndices;
     std::unique_ptr<VkTransformMatrixKHR[]> hostTransforms;
 
+    mutable std::mutex materialDependencyMutex;
     rgl::unordered_map<uint32_t, std::vector<MaterialRef>> materialDependencies;
     rgl::unordered_map<VertexCollectorFilterTypeFlags, std::shared_ptr<VertexCollectorFilter>> filters;
     std::array<VertexCollectorFilter *, MAX_TOP_LEVEL_INSTANCE_COUNT> filtersById{};

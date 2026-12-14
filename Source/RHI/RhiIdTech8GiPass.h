@@ -107,6 +107,7 @@ public:
     void DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
+    bool BeginParallelFrame(nvrhi::ICommandList *pSetupCmd, uint32_t frameIndex, const RenderInputs &inputs);
 
     void CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
                                nvrhi::ITexture *pBloomInputTexture,
@@ -162,6 +163,8 @@ private:
     bool ValidateCreateDependencies() const;
     bool ValidateSsdoInputs(uint32_t frameIndex, const RenderInputs &inputs);
     bool ValidateFinalGatherInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    bool ValidateParallelFrameInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    bool PrepareParallelFinalGatherSets(uint32_t frameIndex, FrameTarget &target, const RenderInputs &inputs);
     void UpdateFgEnableTransition(bool finalGatherEnabled);
     void UpdateSsdoEnableTransition(bool ssdoEnabled);
     bool CreateLayouts();

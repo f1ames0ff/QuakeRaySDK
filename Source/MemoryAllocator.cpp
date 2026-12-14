@@ -78,6 +78,8 @@ MemoryAllocator::~MemoryAllocator()
 
 VkBuffer MemoryAllocator::CreateStagingSrcTextureBuffer(const VkBufferCreateInfo *info, const char *pDebugName, void **pOutMappedData, VkDeviceMemory *outMemory)
 {
+    std::lock_guard<std::mutex> lock(allocMutex);
+
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
     allocInfo.pUserData = const_cast<char *>(pDebugName);
@@ -116,6 +118,8 @@ VkBuffer MemoryAllocator::CreateStagingSrcTextureBuffer(const VkBufferCreateInfo
 
 VkImage MemoryAllocator::CreateDstTextureImage(const VkImageCreateInfo *info, const char *pDebugName, VkDeviceMemory *outMemory)
 {
+    std::lock_guard<std::mutex> lock(allocMutex);
+
     VkImageCreateInfo adjustedInfo = *info;
     if (hasSharedQueueFamilies && adjustedInfo.sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
         (adjustedInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0)
@@ -162,6 +166,8 @@ VkImage MemoryAllocator::CreateDstTextureImage(const VkImageCreateInfo *info, co
 
 VkImage MemoryAllocator::CreateFramebufferImage(const VkImageCreateInfo *info, const char *pDebugName)
 {
+    std::lock_guard<std::mutex> lock(allocMutex);
+
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.flags = VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
     allocInfo.pUserData = const_cast<char *>(pDebugName);
@@ -188,6 +194,8 @@ void MemoryAllocator::DestroyFramebufferImage(VkImage image)
 
 void MemoryAllocator::DestroyStagingSrcTextureBuffer(VkBuffer buffer)
 {
+    std::lock_guard<std::mutex> lock(allocMutex);
+
     const auto it = bufAllocs.find(buffer);
 
     if (it == bufAllocs.end())
@@ -202,6 +210,8 @@ void MemoryAllocator::DestroyStagingSrcTextureBuffer(VkBuffer buffer)
 
 void MemoryAllocator::DestroyTextureImage(VkImage image)
 {
+    std::lock_guard<std::mutex> lock(allocMutex);
+
     const auto it = imgAllocs.find(image);
 
     if (it == imgAllocs.end())

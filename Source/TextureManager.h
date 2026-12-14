@@ -19,6 +19,7 @@
 
 #include <functional>
 #include <list>
+#include <shared_mutex>
 #include <string>
 
 #include "Common.h"
@@ -136,6 +137,7 @@ private:
 
     void DestroyMaterialTextures(uint32_t frameIndex, uint32_t materialIndex);
     void DestroyMaterialTextures(uint32_t frameIndex, const Material &material);
+    MaterialTextures GetMaterialTexturesUnlocked(uint32_t materialIndex) const;
 
 private:
     struct TalCdfSource
@@ -171,6 +173,7 @@ private:
 
     std::vector<uint8_t> texturesToUpdateDescMarked[MAX_FRAMES_IN_FLIGHT];
 
+    mutable std::shared_mutex materialsMutex;
     rgl::unordered_map<uint32_t, AnimatedMaterial> animatedMaterials;
     rgl::unordered_map<uint32_t, Material> materials;
 
