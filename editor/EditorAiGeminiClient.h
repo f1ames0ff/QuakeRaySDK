@@ -60,6 +60,9 @@ const std::vector<EditorAiPromptPreset> &GetEditorAiPromptPresets();
 const std::vector<std::string> &GetEditorAiGeminiModelPresets();
 std::string SanitizeGeminiModelId(std::string_view modelId);
 std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height);
+void ComputeEditorAiGeminiTargetDimensions(uint32_t srcW, uint32_t srcH,
+                                           std::string_view geminiImageSize,
+                                           uint32_t &outW, uint32_t &outH);
 struct EditorAiGridStripRequest
 {
     uint32_t workW = 0;

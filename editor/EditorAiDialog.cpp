@@ -117,6 +117,7 @@ struct AiTabData
     bool pbrSeamless = true;
     bool useUpscaledDiffuse = true;
     bool useDelitDiffuse = true;
+    bool generatedWithoutReference = false;
     int pbrTarget = kPbrTargetHeight;
 };
 
@@ -169,6 +170,7 @@ struct EditorAiDialogState
     char promptBuf[2048] = {};
     int32_t selectedPreset = 0;
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
+    bool useReference = true;
     bool openResetConfirmModal = false;
     bool resetScrollOnOpen = true;
 
@@ -177,6 +179,7 @@ struct EditorAiDialogState
     std::array<AiTabData, kTabCount> tabs;
 
     int workerTargetTab = kTabPbrFusion;
+    bool workerUsedReference = true;
     bool generating = false;
     std::atomic<bool> cancelRequested{ false };
     std::atomic<bool> workerDone{ false };
@@ -292,6 +295,23 @@ EditorAiProvider EffectiveProviderForTab(const EditorAiDialogState &state, int t
 {
     return TabSupportsCloudProvider(tabIdx) ? state.localConfig.provider
                                             : EditorAiProvider::LocalGguf;
+}
+
+bool TabSupportsReferenceToggle(int tabIdx)
+{
+    return tabIdx == kTabUpscale;
+}
+
+bool CanDisableReferenceForTab(const EditorAiDialogState &state, int tabIdx)
+{
+    return TabSupportsReferenceToggle(tabIdx) &&
+           EditorAiProviderSupportsGenerationWithoutReference(
+               EffectiveProviderForTab(state, tabIdx));
+}
+
+bool IsTabGeneratingWithoutReference(const EditorAiDialogState &state, int tabIdx)
+{
+    return CanDisableReferenceForTab(state, tabIdx) && !state.useReference;
 }
 
 struct SelectedSourceInfo
@@ -1067,9 +1087,8 @@ void BuildPbrFusionHeightAndNormals(const EditorAiDialogState &state, uint32_t t
     BuildCalibratedPbrHeightField(tab.normalSmoothCache.values, srcDiffuse, nIn, normAdjHeight,
                                   normHeightRgba);
     EditorAiNormalParams normCfg{
-        tab.pbrNormal.strength, tab.pbrNormal.microDetail, false,
-        tab.pbrNormal.invertY,  tab.pbrSeamless,           EditorAiReferenceEdge::None,
-        {},                     {},
+        tab.pbrNormal.strength, tab.pbrNormal.microDetail, false, tab.pbrNormal.invertY,
+        tab.pbrSeamless,        EditorAiReferenceEdge::None, {}, {},
     };
     PopulateSeamRefBordersForNormals(state, tab, texW, texH, normCfg.seamBorders);
     BuildEditorNormalMapFromHeight(normAdjHeight, texW, texH, &srcDiffuse, normCfg,
@@ -1107,7 +1126,8 @@ void FinalizeDisplayPreviewAndGpuMat(QrInstance instance, EditorAiDialogState &s
     tab.displayPreviewWidth = tab.resultWidth;
     tab.displayPreviewHeight = tab.resultHeight;
     const bool allow3x3 = state.showSeamPreview3x3 && HasAnyNeighborDiffuse(state) &&
-                          ((tabIdx == kTabUpscale && tab.viewMode == 0) ||
+                          ((tabIdx == kTabUpscale &&
+                            (tab.viewMode == 0 || tab.generatedWithoutReference)) ||
                            tabIdx == kTabPbrFusion);
     if (allow3x3)
     {
@@ -1159,6 +1179,21 @@ void RebuildPbrFusionTabResult(const EditorAiDialogState &state, uint32_t texW, 
 
 void RebuildUpscaleTabResult(QrInstance instance, EditorAiDialogState &state, AiTabData &tab)
 {
+    if (tab.generatedWithoutReference)
+    {
+        EditorAiUpscaleParams genParams = tab.upscaleParams;
+        genParams.outputScale = 4;
+        genParams.strength = 1.0f;
+        const std::vector<uint8_t> emptyOrig;
+        const EditorAiUpscaleInput in{
+            emptyOrig, 0u, 0u, tab.rawColorRgba, tab.rawTexW, tab.rawTexH,
+        };
+        ApplyEditorUpscaleAdjustments(in, genParams, tab.finalRgba, tab.resultWidth,
+                                      tab.resultHeight);
+        tab.displayPreviewRgba = tab.finalRgba;
+        FinalizeDisplayPreviewAndGpuMat(instance, state, kTabUpscale, tab);
+        return;
+    }
     if (state.width == 0u || state.height == 0u)
     {
         return;
@@ -1371,6 +1406,7 @@ void CaptureDialogParamsFromState(const EditorAiDialogState &state, EditorAiDial
     outSaved.prompt = state.promptBuf;
     outSaved.presetId = presets[presetIdx].id;
     outSaved.textureStyle = state.textureStyle;
+    outSaved.useReference = state.useReference;
     outSaved.upscale = state.tabs[kTabUpscale].upscaleParams;
     outSaved.delight = state.tabs[kTabDelight].delightParams;
     outSaved.delightUseUpscaled = state.tabs[kTabDelight].useUpscaledDiffuse;
@@ -1404,6 +1440,7 @@ void ApplySavedDialogParamsToState(const EditorAiDialogSavedParams &saved, Edito
         }
     }
     state.textureStyle = saved.textureStyle;
+    state.useReference = saved.useReference;
     state.tabs[kTabUpscale].upscaleParams = saved.upscale;
     state.tabs[kTabDelight].delightParams = saved.delight;
     state.tabs[kTabDelight].useUpscaledDiffuse = saved.delightUseUpscaled;
@@ -1492,14 +1529,26 @@ void LaunchGenerationWorker(EditorAiDialogState &state)
 
     PersistDialogParamsQuietly(state);
 
+    const bool effectiveUseRef = !IsTabGeneratingWithoutReference(state, tabIdx);
     SelectedSourceInfo srcInfo;
     EditorAiInferenceRequest req;
     req.provider = provider;
     req.backend = ActiveBackendForTab(state, tabIdx);
     req.mapKind = TargetMapKindForTab(state, tabIdx);
-    req.diffuseRgba = SelectTabSourceDiffuse(state, tabIdx, srcInfo);
-    req.width = srcInfo.width;
-    req.height = srcInfo.height;
+    req.useReference = effectiveUseRef;
+    state.workerUsedReference = effectiveUseRef;
+    if (effectiveUseRef)
+    {
+        req.diffuseRgba = SelectTabSourceDiffuse(state, tabIdx, srcInfo);
+        req.width = srcInfo.width;
+        req.height = srcInfo.height;
+    }
+    else
+    {
+        req.diffuseRgba.clear();
+        req.width = state.width;
+        req.height = state.height;
+    }
     req.processingRes = std::max<uint32_t>(512u, state.localConfig.processingRes);
     if (tabIdx == kTabUpscale)
     {
@@ -1529,7 +1578,7 @@ void LaunchGenerationWorker(EditorAiDialogState &state)
         req.neighborGrid = state.neighborBuffers;
         req.styleRefs = state.styleRefBuffers;
         req.bridgeCenterFromNeighbors =
-            (tabIdx == kTabUpscale && state.bridgeCenterFromNeighbors &&
+            (tabIdx == kTabUpscale && effectiveUseRef && state.bridgeCenterFromNeighbors &&
              HasAnyCardinalNeighborDiffuse(state));
     }
     req.progressCb = [&state](int32_t pct, const std::string &stage) {
@@ -1822,7 +1871,8 @@ void DrawModelHeaderRow(EditorAiDialogState &state, int tabIdx, const AiFormGrid
     }
 }
 
-bool DrawWrappedRadioRow(const char *const *labels, int32_t count, float maxRowW, int32_t &value)
+bool DrawWrappedRadioRow(const char *const *labels, int32_t count, float maxRowW, int32_t &value,
+                         float wrapStartX = -1.0f)
 {
     const ImGuiStyle &style = ImGui::GetStyle();
     const float radioChrome = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x;
@@ -1840,6 +1890,10 @@ bool DrawWrappedRadioRow(const char *const *labels, int32_t count, float maxRowW
         }
         else
         {
+            if (i > 0 && wrapStartX >= 0.0f)
+            {
+                ImGui::SetCursorPosX(wrapStartX);
+            }
             lineUsed = itemW;
         }
         changed |= ImGui::RadioButton(labels[i], &value, i);
@@ -1861,21 +1915,66 @@ bool ShouldRebuildAfterSeamlessToggle(const AiTabData &tab, int tabIdx)
 void DrawUpscaleScaleControls(EditorAiDialogState &state, AiTabData &tab, const AiFormGrid &g,
                               bool &needResultRebuild)
 {
+    const bool canDisableRef = CanDisableReferenceForTab(state, kTabUpscale);
+    bool forcedRefOn = true;
+    const char *refTooltip =
+        canDisableRef
+            ? "Use the current material diffuse texture as a 1:1 reference. Uncheck to "
+              "generate a new texture from scratch at the selected Size (1K/2K)."
+            : "Local (GGUF) upscaler always requires a diffuse reference. Switch Provider to "
+              "Cloud (Gemini API) to generate from scratch.";
+    ImGui::BeginDisabled(!canDisableRef);
+    const bool refChanged = DrawFormCheckboxCell(
+        g, g.rightColX, true,
+        { "Reference", "##ai_use_reference",
+          canDisableRef ? &state.useReference : &forcedRefOn, refTooltip });
+    ImGui::EndDisabled();
+    if (refChanged && canDisableRef)
+    {
+        PersistDialogParamsQuietly(state);
+    }
+
+    DrawFormFieldLabel(g, g.startX, "Output");
+    ImGui::AlignTextToFramePadding();
+    if (IsTabGeneratingWithoutReference(state, kTabUpscale))
+    {
+        uint32_t outW = 0u;
+        uint32_t outH = 0u;
+        ComputeEditorAiGeminiTargetDimensions(state.width, state.height,
+                                              state.localConfig.geminiImageSize, outW, outH);
+        const char *szTag = (state.localConfig.geminiImageSize == "2K") ? "2K" : "1K";
+        char outText[96] = {};
+        std::snprintf(outText, sizeof(outText), "%ux%u (%s, no reference)", outW, outH, szTag);
+        const std::string shownOut = EditorGuiEllipsize(outText, g.ctrlW);
+        ImGui::TextDisabled("%s", shownOut.c_str());
+        if (shownOut != outText && ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("%s", outText);
+        }
+        return;
+    }
+
+    char outText[64] = {};
+    std::snprintf(outText, sizeof(outText), "%ux%u -> %ux%u", state.width, state.height,
+                  state.width * uint32_t(tab.upscaleParams.outputScale),
+                  state.height * uint32_t(tab.upscaleParams.outputScale));
+    const std::string shownOut = EditorGuiEllipsize(outText, g.ctrlW);
+    ImGui::TextDisabled("%s", shownOut.c_str());
+    if (shownOut != outText && ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("%s", outText);
+    }
+
     ImGui::SameLine(g.rightColX);
     DrawFormFieldLabel(g, g.rightColX, "Scale");
     static constexpr const char *kScaleLabels[] = { "4x (Native)", "2x" };
     int32_t scaleIdx = (tab.upscaleParams.outputScale == 2) ? 1 : 0;
-    if (DrawWrappedRadioRow(kScaleLabels, 2, g.ctrlW, scaleIdx))
+    if (DrawWrappedRadioRow(kScaleLabels, 2, g.ctrlW, scaleIdx, g.rightColX + g.labelW))
     {
         tab.upscaleParams.outputScale = (scaleIdx == 1) ? 2 : 4;
         needResultRebuild = tab.hasResult;
         PersistDialogParamsQuietly(state);
     }
-    DrawFormFieldLabel(g, g.startX, "Output");
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%ux%u -> %ux%u", state.width, state.height,
-                        state.width * uint32_t(tab.upscaleParams.outputScale),
-                        state.height * uint32_t(tab.upscaleParams.outputScale));
 }
 
 bool ToggleUpstreamSourceCheckbox(QrInstance instance, EditorAiDialogState &state, int tabIdx,
@@ -1894,26 +1993,10 @@ bool ToggleUpstreamSourceCheckbox(QrInstance instance, EditorAiDialogState &stat
     return state.tabs[size_t(tabIdx)].hasResult;
 }
 
-void DrawPbrFusionInputControls(QrInstance instance, EditorAiDialogState &state, int tabIdx,
-                                const AiFormGrid &g, bool inputChanged, bool &needResultRebuild)
+void DrawPbrSourceAndTargetRows(QrInstance instance, EditorAiDialogState &state, int tabIdx,
+                                const AiFormGrid &g, bool &needResultRebuild)
 {
     AiTabData &tab = state.tabs[size_t(tabIdx)];
-    float &preSmooth = ActivePbrPreSmooth(tab);
-    ImGui::PushID(tab.pbrTarget);
-    const bool smoothCommitted = DrawFormSliderCell(
-        g, g.rightColX, true,
-        { "Pre-smooth", "##pbr_presmooth", &preSmooth, 0.0f, 1.0f, "%.2f",
-          "Optional pre-blur applied to the input diffuse (updates when slider is released)." });
-    ImGui::PopID();
-    if (smoothCommitted || (inputChanged && preSmooth > 1e-4f))
-    {
-        RefreshLeftPreviewForActiveTab(instance, state);
-    }
-    if (smoothCommitted)
-    {
-        PersistDialogParamsQuietly(state);
-    }
-
     const bool hasUpscaled = HasReadyTabOutput(state.tabs[kTabUpscale]);
     const bool hasDelit = HasReadyTabOutput(state.tabs[kTabDelight]);
     if (hasDelit || hasUpscaled)
@@ -1922,8 +2005,8 @@ void DrawPbrFusionInputControls(QrInstance instance, EditorAiDialogState &state,
         bool firstSource = true;
         if (hasDelit)
         {
-            needResultRebuild |= ToggleUpstreamSourceCheckbox(instance, state, tabIdx,
-                                                              "Use De-lit diffuse", tab.useDelitDiffuse);
+            needResultRebuild |= ToggleUpstreamSourceCheckbox(
+                instance, state, tabIdx, "Use De-lit diffuse", tab.useDelitDiffuse);
             firstSource = false;
         }
         if (hasUpscaled && (!hasDelit || !tab.useDelitDiffuse))
@@ -1951,6 +2034,29 @@ void DrawPbrFusionInputControls(QrInstance instance, EditorAiDialogState &state,
         RefreshLeftPreviewForActiveTab(instance, state);
         needResultRebuild = tab.hasResult;
     }
+}
+
+void DrawPbrFusionInputControls(QrInstance instance, EditorAiDialogState &state, int tabIdx,
+                                const AiFormGrid &g, bool inputChanged, bool &needResultRebuild)
+{
+    AiTabData &tab = state.tabs[size_t(tabIdx)];
+    float &preSmooth = ActivePbrPreSmooth(tab);
+    ImGui::PushID(tab.pbrTarget);
+    const bool smoothCommitted = DrawFormSliderCell(
+        g, g.rightColX, true,
+        { "Pre-smooth", "##pbr_presmooth", &preSmooth, 0.0f, 1.0f, "%.2f",
+          "Optional pre-blur applied to the input diffuse (updates when slider is released)." });
+    ImGui::PopID();
+    if (smoothCommitted || (inputChanged && preSmooth > 1e-4f))
+    {
+        RefreshLeftPreviewForActiveTab(instance, state);
+    }
+    if (smoothCommitted)
+    {
+        PersistDialogParamsQuietly(state);
+    }
+
+    DrawPbrSourceAndTargetRows(instance, state, tabIdx, g, needResultRebuild);
 }
 
 void DrawUseDelitAndPreSmoothControls(QrInstance instance, EditorAiDialogState &state, int tabIdx,
@@ -2046,15 +2152,39 @@ void DrawGeminiModelAndSizeRow(EditorAiDialogState &state, const AiFormGrid &g)
         SaveLocalConfigQuietly(state);
     }
 
-    static constexpr const char *kSizes[] = { "1K", "2K" };
+    static constexpr const char *kSizeLabels[] = { "1K (1024)", "2K (2048)" };
+    static constexpr const char *kSizeValues[] = { "1K", "2K" };
     int32_t sizeIdx = (state.localConfig.geminiImageSize == "2K") ? 1 : 0;
     ImGui::SameLine(g.rightColX);
     DrawFormFieldLabel(g, g.rightColX, "Size");
     ImGui::SetNextItemWidth(g.ctrlW);
-    if (ImGui::Combo("##gemini_size", &sizeIdx, kSizes, 2))
+    if (ImGui::Combo("##gemini_size", &sizeIdx, kSizeLabels, 2))
     {
-        state.localConfig.geminiImageSize = kSizes[std::clamp(sizeIdx, 0, 1)];
+        state.localConfig.geminiImageSize = kSizeValues[std::clamp(sizeIdx, 0, 1)];
         SaveLocalConfigQuietly(state);
+    }
+}
+
+void DrawGeminiPromptStatusHints(const EditorAiDialogState &state, const AiFormGrid &g)
+{
+    if (IsTabGeneratingWithoutReference(state, state.activeTab) && state.promptBuf[0] == '\0' &&
+        !HasAnyAssignedRefName(state))
+    {
+        ImGui::SetCursorPosX(g.startX + g.labelW);
+        ImGui::PushTextWrapPos(g.startX + g.availW);
+        ImGui::TextDisabled("Reference is off: describe the texture to generate from scratch.");
+        ImGui::PopTextWrapPos();
+    }
+
+    if (ResolveEffectiveGeminiApiKey(state.localConfig).empty())
+    {
+        ImGui::SetCursorPosX(g.startX + g.labelW);
+        ImGui::PushTextWrapPos(g.startX + g.availW);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.28f, 1.0f));
+        ImGui::TextUnformatted(
+            "Gemini API key not configured. Set it in System -> AI Providers -> Google Gemini (or GEMINI_API_KEY).");
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
     }
 }
 
@@ -2140,16 +2270,7 @@ void DrawGeminiPromptControls(EditorAiDialogState &state, const AiFormGrid &g)
         PersistDialogParamsQuietly(state);
     }
 
-    if (ResolveEffectiveGeminiApiKey(state.localConfig).empty())
-    {
-        ImGui::SetCursorPosX(g.startX + g.labelW);
-        ImGui::PushTextWrapPos(g.startX + g.availW);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.28f, 1.0f));
-        ImGui::TextUnformatted(
-            "Gemini API key not configured. Set it in System -> AI Providers -> Google Gemini (or GEMINI_API_KEY).");
-        ImGui::PopStyleColor();
-        ImGui::PopTextWrapPos();
-    }
+    DrawGeminiPromptStatusHints(state, g);
 }
 
 bool ContainsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle)
@@ -2506,6 +2627,12 @@ void DrawGridCellTooltip(const EditorAiDialogState &state, int cell)
     const int digit = EditorAiNumpadDigitForCell(cell);
     if (cell == kEditorAiGridCenter)
     {
+        if (IsTabGeneratingWithoutReference(state, state.activeTab))
+        {
+            ImGui::SetTooltip("Center 5: %s (generated from scratch, no reference)",
+                              state.materialName.c_str());
+            return;
+        }
         ImGui::SetTooltip("Center 5: %s (%ux%u, target)", state.materialName.c_str(), state.width,
                           state.height);
         return;
@@ -2543,10 +2670,17 @@ void DrawGridCellButton(EditorAiDialogState &state, int cell, float cellSz, bool
 
     if (cell == kEditorAiGridCenter)
     {
+        const bool noRef = IsTabGeneratingWithoutReference(state, state.activeTab);
         dl->AddRectFilled(p0, p1, IM_COL32(34, 42, 54, 255), 3.0f);
-        if (state.leftPreviewMat != QR_NO_MATERIAL)
+        if (!noRef && state.leftPreviewMat != QR_NO_MATERIAL)
         {
             dl->AddImage(ImTextureRef(ImTextureID(uintptr_t(state.leftPreviewMat))), p0, p1);
+        }
+        else if (noRef)
+        {
+            const ImVec2 newSz = ImGui::CalcTextSize("New");
+            dl->AddText(ImVec2(p0.x + 0.5f * (cellSz - newSz.x), p0.y + 0.5f * (cellSz - newSz.y)),
+                        IM_COL32(160, 175, 198, 255), "New");
         }
         dl->AddRectFilled(ImVec2(p0.x, p0.y), ImVec2(p0.x + 14.0f * scale, p0.y + 14.0f * scale),
                           IM_COL32(18, 22, 30, 210));
@@ -2716,7 +2850,7 @@ void DrawStyleRefsColumn(EditorAiDialogState &state, const AiFormGrid &g, int ta
     ImGui::TextDisabled("%s", summary.c_str());
 
     if (tabIdx == kTabUpscale && EffectiveProviderForTab(state, tabIdx) == EditorAiProvider::GeminiApi &&
-        HasAnyCardinalNeighborDiffuse(state))
+        !IsTabGeneratingWithoutReference(state, tabIdx) && HasAnyCardinalNeighborDiffuse(state))
     {
         ImGui::Checkbox("Bridge center from neighbors", &state.bridgeCenterFromNeighbors);
         if (ImGui::IsItemHovered())
@@ -2883,6 +3017,12 @@ void DrawRightPreviewModeSelector(QrInstance instance, EditorAiDialogState &stat
 
     if (tabIdx == kTabUpscale)
     {
+        const bool noRef = tab.hasResult ? tab.generatedWithoutReference
+                                         : IsTabGeneratingWithoutReference(state, tabIdx);
+        if (noRef)
+        {
+            return;
+        }
         static constexpr const char *kLabels[] = { "Upscaled", "Split Compare", "Added Detail" };
         changed |= DrawWrappedRadioRow(kLabels, 3, boxW, tab.viewMode);
     }
@@ -2931,6 +3071,17 @@ void FormatLeftPreviewHeader(const EditorAiDialogState &state, int tabIdx, uint3
         {
             gridRefCount++;
         }
+    }
+    if (IsTabGeneratingWithoutReference(state, tabIdx))
+    {
+        if (gridRefCount > 0 || !state.styleRefNames.empty())
+        {
+            std::snprintf(outBuf, outBufSize, "Reference: Off [Grid: %d, Style: %zu]", gridRefCount,
+                          state.styleRefNames.size());
+            return;
+        }
+        std::snprintf(outBuf, outBufSize, "Reference: Off");
+        return;
     }
     if (TabSupportsCloudProvider(tabIdx) && (gridRefCount > 0 || !state.styleRefNames.empty()))
     {
@@ -2999,11 +3150,14 @@ void DrawDualPreviewSection(QrInstance instance, EditorAiDialogState &state, int
     const float maxBoxH = std::max(180.0f * scale, dialogHeight * 0.46f);
     const ImVec2 boxSize(boxW, std::min(boxW, maxBoxH));
 
+    const bool noRef = IsTabGeneratingWithoutReference(state, tabIdx);
     const uint32_t leftW = state.leftPreviewWidth > 0u ? state.leftPreviewWidth : state.width;
     const uint32_t leftH = state.leftPreviewHeight > 0u ? state.leftPreviewHeight : state.height;
     char leftHeader[256] = {};
     FormatLeftPreviewHeader(state, tabIdx, leftW, leftH, leftHeader, sizeof(leftHeader));
-    DrawPreviewImageBox(leftHeader, state.leftPreviewMat, leftW, leftH, boxSize, "No diffuse");
+    DrawPreviewImageBox(leftHeader, noRef ? QR_NO_MATERIAL : state.leftPreviewMat, leftW, leftH,
+                        boxSize,
+                        noRef ? "Reference disabled (generate from scratch)" : "No diffuse");
 
     ImGui::SameLine(g.rightColX);
     DrawRightPreviewColumn(instance, state, tabIdx, boxSize, leftW, leftH);
@@ -3098,8 +3252,16 @@ void DrawInstantAdjustmentsSection(QrInstance instance, EditorAiDialogState &sta
 
     if (tabIdx == kTabUpscale)
     {
-        committed = DrawFormSliderPair(
-            g, { "Strength", "##upscale_strength", &tab.upscaleParams.strength, 0.0f, 1.0f, "%.2f" },
+        const bool noRef = tab.hasResult ? tab.generatedWithoutReference
+                                         : IsTabGeneratingWithoutReference(state, tabIdx);
+        ImGui::BeginDisabled(noRef);
+        committed |= DrawFormSliderCell(
+            g, g.startX, false,
+            { "Strength", "##upscale_strength", &tab.upscaleParams.strength, 0.0f, 1.0f, "%.2f",
+              noRef ? "Disabled when generated without a diffuse reference." : nullptr });
+        ImGui::EndDisabled();
+        committed |= DrawFormSliderCell(
+            g, g.rightColX, true,
             { "Sharpen", "##upscale_sharpen", &tab.upscaleParams.sharpen, 0.0f, 1.0f, "%.2f" });
     }
     else if (tabIdx == kTabDelight)
@@ -3204,6 +3366,46 @@ void ApplyPbrFusionCloudGlossWorkerResult(AiTabData &tab, EditorAiInferenceResul
     }
 }
 
+void ApplyCompletedWorkerResultToTab(QrInstance instance, EditorAiDialogState &state,
+                                     EditorAiInferenceResult &res)
+{
+    const int tabIdx = std::clamp(state.workerTargetTab, 0, kTabCount - 1);
+    AiTabData &tab = state.tabs[size_t(tabIdx)];
+    tab.rawTexW = res.outputWidth > 0u ? res.outputWidth : state.width;
+    tab.rawTexH = res.outputHeight > 0u ? res.outputHeight : state.height;
+    tab.providerBadge = std::move(res.providerLabel);
+    tab.generatedWithoutReference = (tabIdx == kTabUpscale) && !state.workerUsedReference;
+    if (tab.generatedWithoutReference)
+    {
+        tab.viewMode = 0;
+    }
+    tab.hasGeneratedOnce = true;
+    tab.hasResult = true;
+    tab.appliedRelPath.clear();
+
+    if (tabIdx == kTabPbrFusion)
+    {
+        const bool glossOnly = res.rawHeight.empty() && !res.rawColorRgba.empty();
+        const uint8_t prevMask = tab.generatedCardinalMask;
+        tab.generatedCardinalMask = res.activeCardinalMask;
+        if (!res.rawHeight.empty())
+        {
+            ApplyPbrFusionHeightWorkerResult(tab, res, prevMask);
+        }
+        else if (glossOnly)
+        {
+            ApplyPbrFusionCloudGlossWorkerResult(tab, res);
+        }
+        RecomputePbrReferenceCalibrationsForState(state, glossOnly);
+    }
+    else
+    {
+        tab.rawHeight = std::move(res.rawHeight);
+        tab.rawColorRgba = std::move(res.rawColorRgba);
+    }
+    RebuildTabResultAndPreview(instance, state, tabIdx);
+}
+
 void PollGenerationWorkerCompletion(QrInstance instance, EditorAiDialogState &state)
 {
     if (!state.generating || !state.workerDone.load(std::memory_order_acquire))
@@ -3235,40 +3437,7 @@ void PollGenerationWorkerCompletion(QrInstance instance, EditorAiDialogState &st
             res.errorMessage.empty() ? "AI worker inference failed." : res.errorMessage;
         return;
     }
-
-    const int tabIdx = std::clamp(state.workerTargetTab, 0, kTabCount - 1);
-    AiTabData &tab = state.tabs[size_t(tabIdx)];
-    tab.rawTexW = res.outputWidth > 0u ? res.outputWidth : state.width;
-    tab.rawTexH = res.outputHeight > 0u ? res.outputHeight : state.height;
-    tab.providerBadge = std::move(res.providerLabel);
-    const bool glossOnly =
-        (tabIdx == kTabPbrFusion) && res.rawHeight.empty() && !res.rawColorRgba.empty();
-    if (tabIdx == kTabPbrFusion)
-    {
-        const uint8_t prevMask = tab.generatedCardinalMask;
-        tab.generatedCardinalMask = res.activeCardinalMask;
-        if (!res.rawHeight.empty())
-        {
-            ApplyPbrFusionHeightWorkerResult(tab, res, prevMask);
-        }
-        else if (!res.rawColorRgba.empty())
-        {
-            ApplyPbrFusionCloudGlossWorkerResult(tab, res);
-        }
-    }
-    else
-    {
-        tab.rawHeight = std::move(res.rawHeight);
-        tab.rawColorRgba = std::move(res.rawColorRgba);
-    }
-    tab.hasGeneratedOnce = true;
-    tab.hasResult = true;
-    tab.appliedRelPath.clear();
-    if (tabIdx == kTabPbrFusion)
-    {
-        RecomputePbrReferenceCalibrationsForState(state, glossOnly);
-    }
-    RebuildTabResultAndPreview(instance, state, tabIdx);
+    ApplyCompletedWorkerResultToTab(instance, state, res);
 }
 
 void PollModelDownloadCompletion(EditorAiDialogState &state)
@@ -3623,7 +3792,7 @@ void DrawAiGeneratorTabs(QrInstance instance, EditorAiDialogState &state)
         return;
     }
     static constexpr std::array<const char *, 3> kTabLabels = {
-        "Upscale",
+        "Upscale or Generate",
         "De-lighting",
         "PBR Fusion",
     };
@@ -3930,6 +4099,7 @@ void ResetTabGeneratedResultKeepAppliedPath(QrInstance instance, EditorAiDialogS
     DestroyDialogMaterial(instance, state.deferredDestroyMaterials, t.resultPreviewMat);
     t.hasGeneratedOnce = false;
     t.hasResult = false;
+    t.generatedWithoutReference = false;
     t.rawTexW = 0u;
     t.rawTexH = 0u;
     t.resultWidth = 0u;

@@ -902,8 +902,14 @@ bool HasValidGeminiRefDiffuse(const EditorAiInferenceRequest &req)
                size_t(req.refDiffuseWidth) * size_t(req.refDiffuseHeight) * 4u;
 }
 
+bool IsFromScratchGenerationRequest(const EditorAiInferenceRequest &req)
+{
+    return req.mapKind == EditorAiMapKind::Upscale && !req.useReference;
+}
+
 struct PreparedGeminiCanvas
 {
+    bool hasCanvasImage = true;
     uint32_t tileCols = 1u;
     uint32_t tileRows = 1u;
     uint32_t canvasW = 0u;
@@ -975,45 +981,57 @@ EditorAiTextureStyle ResolveEffectiveGeminiTextureStyle(const EditorAiInferenceR
     return req.textureStyle;
 }
 
-void ScaleRgbaForGeminiCanvas(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
-                              bool pixelArt, std::vector<uint8_t> &outRgba, uint32_t &outW,
-                              uint32_t &outH)
+void ComputeGeminiCanvasWorkDimensions(uint32_t srcW, uint32_t srcH, uint32_t &outW, uint32_t &outH)
 {
-    const uint32_t maxDim = std::max(srcW, srcH);
+    const uint32_t effW = (srcW > 0u && srcH > 0u) ? srcW : kGeminiMinCanvasDim;
+    const uint32_t effH = (srcW > 0u && srcH > 0u) ? srcH : kGeminiMinCanvasDim;
+    const uint32_t maxDim = std::max(effW, effH);
     if (maxDim < kGeminiMinCanvasDim)
     {
         const uint32_t scale = (kGeminiMinCanvasDim + maxDim - 1u) / maxDim;
-        outW = srcW * scale;
-        outH = srcH * scale;
-        if (pixelArt)
-        {
-            outRgba.resize(size_t(outW) * size_t(outH) * 4u);
-            for (uint32_t y = 0; y < outH; y++)
-            {
-                const uint32_t sy = y / scale;
-                for (uint32_t x = 0; x < outW; x++)
-                {
-                    const uint32_t sx = x / scale;
-                    std::memcpy(&outRgba[(size_t(y) * outW + x) * 4u],
-                                &srcRgba[(size_t(sy) * srcW + sx) * 4u], 4u);
-                }
-            }
-            return;
-        }
-        ResizeEditorRgbaBilinear(srcRgba, srcW, srcH, outW, outH, outRgba);
+        outW = effW * scale;
+        outH = effH * scale;
         return;
     }
     if (maxDim > kGeminiMaxCanvasDim)
     {
         const double factor = double(kGeminiMaxCanvasDim) / double(maxDim);
-        outW = std::max(1u, uint32_t(std::lround(double(srcW) * factor)));
-        outH = std::max(1u, uint32_t(std::lround(double(srcH) * factor)));
-        ResizeEditorRgbaBilinear(srcRgba, srcW, srcH, outW, outH, outRgba);
+        outW = std::max(1u, uint32_t(std::lround(double(effW) * factor)));
+        outH = std::max(1u, uint32_t(std::lround(double(effH) * factor)));
         return;
     }
-    outW = srcW;
-    outH = srcH;
-    outRgba = srcRgba;
+    outW = effW;
+    outH = effH;
+}
+
+void ScaleRgbaForGeminiCanvas(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
+                              bool pixelArt, std::vector<uint8_t> &outRgba, uint32_t &outW,
+                              uint32_t &outH)
+{
+    ComputeGeminiCanvasWorkDimensions(srcW, srcH, outW, outH);
+    if (outW == srcW && outH == srcH)
+    {
+        outRgba = srcRgba;
+        return;
+    }
+    const uint32_t maxDim = std::max(srcW, srcH);
+    if (maxDim < kGeminiMinCanvasDim && pixelArt)
+    {
+        const uint32_t scale = (kGeminiMinCanvasDim + maxDim - 1u) / maxDim;
+        outRgba.resize(size_t(outW) * size_t(outH) * 4u);
+        for (uint32_t y = 0; y < outH; y++)
+        {
+            const uint32_t sy = y / scale;
+            for (uint32_t x = 0; x < outW; x++)
+            {
+                const uint32_t sx = x / scale;
+                std::memcpy(&outRgba[(size_t(y) * outW + x) * 4u],
+                            &srcRgba[(size_t(sy) * srcW + sx) * 4u], 4u);
+            }
+        }
+        return;
+    }
+    ResizeEditorRgbaBilinear(srcRgba, srcW, srcH, outW, outH, outRgba);
 }
 
 void CapStitchedGeminiCanvasIfNeeded(PreparedGeminiCanvas &canvas)
@@ -1043,51 +1061,81 @@ void CapStitchedGeminiCanvasIfNeeded(PreparedGeminiCanvas &canvas)
     canvas.canvasH = newH;
 }
 
-PreparedGeminiCanvas PrepareGeminiInputCanvas(const EditorAiInferenceRequest &req)
+bool BuildGridStitchedGeminiCanvas(const EditorAiInferenceRequest &req, bool pixelArt,
+                                   bool fromScratch, PreparedGeminiCanvas &out)
 {
-    PreparedGeminiCanvas out;
-    const bool pixelArt = (ResolveEffectiveGeminiTextureStyle(req) == EditorAiTextureStyle::PixelArt);
     const auto &g = req.neighborGrid;
     const bool hasL = g[kEditorAiGridLeft].HasDiffuse();
     const bool hasR = g[kEditorAiGridRight].HasDiffuse();
     const bool hasT = g[kEditorAiGridTop].HasDiffuse();
     const bool hasB = g[kEditorAiGridBottom].HasDiffuse();
-    if (hasL || hasR || hasT || hasB)
+    if (!hasL && !hasR && !hasT && !hasB)
     {
-        std::vector<uint8_t> targetWorkRgba;
-        uint32_t workW = 0u;
-        uint32_t workH = 0u;
+        return false;
+    }
+
+    std::vector<uint8_t> targetWorkRgba;
+    uint32_t workW = 0u;
+    uint32_t workH = 0u;
+    if (fromScratch)
+    {
+        ComputeGeminiCanvasWorkDimensions(req.width, req.height, workW, workH);
+        targetWorkRgba.assign(size_t(workW) * size_t(workH) * 4u, 128u);
+    }
+    else
+    {
         ScaleRgbaForGeminiCanvas(req.diffuseRgba, req.width, req.height, pixelArt, targetWorkRgba,
                                  workW, workH);
-        const EditorAiGridStripRequest stripReq{
-            workW,
-            workH,
-            hasL,
-            hasR,
-            hasT,
-            hasB,
-            ScaledRefAxisForTarget(g[kEditorAiGridLeft], workW, workH, true),
-            ScaledRefAxisForTarget(g[kEditorAiGridRight], workW, workH, true),
-            ScaledRefAxisForTarget(g[kEditorAiGridTop], workW, workH, false),
-            ScaledRefAxisForTarget(g[kEditorAiGridBottom], workW, workH, false),
-        };
-        uint32_t sL = 0u;
-        uint32_t sR = 0u;
-        uint32_t sT = 0u;
-        uint32_t sB = 0u;
-        SelectGeminiGridStripSizes(stripReq, sL, sR, sT, sB);
-        const bool maskCenter =
-            (req.mapKind == EditorAiMapKind::Upscale && req.bridgeCenterFromNeighbors);
-        const EditorAiGridStitchInput stitchIn{
-            targetWorkRgba, workW, workH, g, sL, sR, sT, sB, pixelArt, maskCenter,
-        };
-        if (BuildEditorGridStitchedSeamRgba(stitchIn, out.rgba, out.gridLayout))
-        {
-            out.canvasW = out.gridLayout.canvasW;
-            out.canvasH = out.gridLayout.canvasH;
-            CapStitchedGeminiCanvasIfNeeded(out);
-            return out;
-        }
+    }
+    const EditorAiGridStripRequest stripReq{
+        workW,
+        workH,
+        hasL,
+        hasR,
+        hasT,
+        hasB,
+        ScaledRefAxisForTarget(g[kEditorAiGridLeft], workW, workH, true),
+        ScaledRefAxisForTarget(g[kEditorAiGridRight], workW, workH, true),
+        ScaledRefAxisForTarget(g[kEditorAiGridTop], workW, workH, false),
+        ScaledRefAxisForTarget(g[kEditorAiGridBottom], workW, workH, false),
+    };
+    uint32_t sL = 0u;
+    uint32_t sR = 0u;
+    uint32_t sT = 0u;
+    uint32_t sB = 0u;
+    SelectGeminiGridStripSizes(stripReq, sL, sR, sT, sB);
+    const bool maskCenter =
+        (req.mapKind == EditorAiMapKind::Upscale && req.bridgeCenterFromNeighbors) || fromScratch;
+    const EditorAiGridStitchInput stitchIn{
+        targetWorkRgba, workW, workH, g, sL, sR, sT, sB, pixelArt, maskCenter,
+    };
+    if (!BuildEditorGridStitchedSeamRgba(stitchIn, out.rgba, out.gridLayout))
+    {
+        return false;
+    }
+    out.canvasW = out.gridLayout.canvasW;
+    out.canvasH = out.gridLayout.canvasH;
+    out.hasCanvasImage = true;
+    CapStitchedGeminiCanvasIfNeeded(out);
+    return true;
+}
+
+PreparedGeminiCanvas PrepareGeminiInputCanvas(const EditorAiInferenceRequest &req)
+{
+    PreparedGeminiCanvas out;
+    const bool pixelArt = (ResolveEffectiveGeminiTextureStyle(req) == EditorAiTextureStyle::PixelArt);
+    const bool fromScratch = IsFromScratchGenerationRequest(req);
+    if (BuildGridStitchedGeminiCanvas(req, pixelArt, fromScratch, out))
+    {
+        return out;
+    }
+    if (fromScratch)
+    {
+        out.hasCanvasImage = false;
+        out.rgba.clear();
+        ComputeEditorAiGeminiTargetDimensions(req.width, req.height, req.geminiImageSize,
+                                              out.canvasW, out.canvasH);
+        return out;
     }
 
     if (req.seamless && req.width == req.height * 2u)
@@ -1225,7 +1273,12 @@ void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
 {
     uint32_t outW = req.width;
     uint32_t outH = req.height;
-    if (req.mapKind == EditorAiMapKind::Upscale)
+    if (IsFromScratchGenerationRequest(req))
+    {
+        ComputeEditorAiGeminiTargetDimensions(req.width, req.height, req.geminiImageSize, outW,
+                                              outH);
+    }
+    else if (req.mapKind == EditorAiMapKind::Upscale)
     {
         const uint32_t scale = (req.upscaleScale == 2) ? 2u : 4u;
         const uint32_t reqW = req.width * scale;
@@ -1458,6 +1511,29 @@ std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height)
         }
     }
     return best;
+}
+
+void ComputeEditorAiGeminiTargetDimensions(uint32_t srcW, uint32_t srcH,
+                                           std::string_view geminiImageSize,
+                                           uint32_t &outW, uint32_t &outH)
+{
+    const std::string trimmed = TrimString(geminiImageSize);
+    const uint32_t maxSide =
+        (trimmed == "2K" || trimmed == "2k" || trimmed == "2048") ? 2048u : 1024u;
+    if (srcW == 0u || srcH == 0u || srcW == srcH)
+    {
+        outW = maxSide;
+        outH = maxSide;
+        return;
+    }
+    if (srcW > srcH)
+    {
+        outW = maxSide;
+        outH = std::max(1u, uint32_t(std::lround(double(maxSide) * double(srcH) / double(srcW))));
+        return;
+    }
+    outH = maxSide;
+    outW = std::max(1u, uint32_t(std::lround(double(maxSide) * double(srcW) / double(srcH))));
 }
 
 namespace
@@ -1806,6 +1882,35 @@ const char *UpscaleInstructionForStyle(EditorAiTextureStyle style)
     }
 }
 
+const char *GenerateFromScratchInstructionForStyle(EditorAiTextureStyle style)
+{
+    switch (style)
+    {
+    case EditorAiTextureStyle::PixelArt:
+        return "Generate a brand-new original retro game surface diffuse albedo texture from "
+               "scratch in crisp pixel-art style with bold readable texel blocks and cohesive "
+               "palette shading under neutral even diffuse lighting, flat orthographic view "
+               "with no borders, perspective, or text.";
+    case EditorAiTextureStyle::RetroGame:
+        return "Generate a brand-new original classic 90s/early-2000s retro game surface diffuse "
+               "albedo texture from scratch with authentic painted grit and vintage palette "
+               "character (avoid glossy modern plastic CGI), under neutral even diffuse "
+               "lighting, flat orthographic view with no borders, perspective, or text.";
+    case EditorAiTextureStyle::CartoonComic:
+        return "Generate a brand-new original stylized cartoon/comic game surface diffuse albedo "
+               "texture from scratch with clean bold shapes, cohesive cel/comic shading, and "
+               "stylized inked contours under neutral even diffuse lighting, flat orthographic "
+               "view with no borders, perspective, or text.";
+    case EditorAiTextureStyle::Realism:
+    default:
+        return "Generate a brand-new original rich, crisp, realistic PBR diffuse albedo surface "
+               "texture from scratch with natural fine-grained material microstructure (metal "
+               "grain, stone pores, weathered wear, smooth bevels) under neutral even diffuse "
+               "lighting, flat orthographic view with no borders, perspective, or text. Do NOT "
+               "produce a pixelated or pixel-art look.";
+    }
+}
+
 void AppendTextureStyleAlignmentPrompt(EditorAiMapKind kind, EditorAiTextureStyle style,
                                        std::string &outTask)
 {
@@ -1915,7 +2020,6 @@ PromptRefSummary SummarizePromptRefs(const EditorAiInferenceRequest &req)
     }
     if (anyGrid || !req.styleRefs.empty())
     {
-        out.hasAnyRef = true;
         if (req.neighborGrid[kEditorAiGridLeft].HasDiffuse())
             out.cardinalMask |= kEditorAiCardinalLeft;
         if (req.neighborGrid[kEditorAiGridRight].HasDiffuse())
@@ -1926,6 +2030,7 @@ PromptRefSummary SummarizePromptRefs(const EditorAiInferenceRequest &req)
             out.cardinalMask |= kEditorAiCardinalBottom;
         out.extraRefCount =
             CollectUniqueExtraRefTiles(req, MaxExtraGeminiRefImagesForModel(req.geminiModel)).size();
+        out.hasAnyRef = (out.extraRefCount > 0u || out.cardinalMask != 0u);
         return out;
     }
     if (HasValidGeminiRefDiffuse(req))
@@ -1966,6 +2071,74 @@ std::string DescribeActiveCardinalSides(uint8_t mask)
     return std::string(names[0]) + ", " + names[1] + ", and " + names[2];
 }
 
+std::string FormatExtraImagesDesc(size_t extraRefCount, bool hasCanvasImage)
+{
+    if (!hasCanvasImage)
+    {
+        return (extraRefCount <= 1u)
+                   ? std::string("Image 1 is a finished reference tile.")
+                   : ("Images 1.." + std::to_string(extraRefCount) +
+                      " are finished style reference tiles.");
+    }
+    return (extraRefCount <= 1u)
+               ? std::string("Image 2 is a full finished reference tile for global palette and "
+                             "finish consistency.")
+               : ("Images 2.." + std::to_string(1u + extraRefCount) +
+                  " are finished neighbor and style reference tiles for global palette, lighting "
+                  "tone, and material finish consistency.");
+}
+
+void AppendUpscaleReferencePromptInstructions(const EditorAiInferenceRequest &req,
+                                              const PromptRefSummary &refSummary,
+                                              std::string &outTask)
+{
+    const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
+    const std::string extraImagesDesc = FormatExtraImagesDesc(refSummary.extraRefCount, true);
+    if (refSummary.cardinalMask != 0u)
+    {
+        if (req.bridgeCenterFromNeighbors || IsFromScratchGenerationRequest(req))
+        {
+            outTask +=
+                " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
+                " strip(s) show finished adjacent neighbor tiles around a neutral gray center "
+                "gap. " +
+                extraImagesDesc +
+                " Preserve the finished " + sides +
+                " strip(s) verbatim and synthesize a seamless new center panel bridging all "
+                "horizontal and vertical rails, moldings, trim, bolts, paint hues, and "
+                "surface wear across EVERY joined boundary with ZERO pixel offset and ZERO "
+                "step. Strictly preserve Image 1's exact canvas proportions.";
+            return;
+        }
+        outTask +=
+            " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
+            " strip(s) contain finished adjacent neighbor edges around the center target "
+            "tile. " +
+            extraImagesDesc +
+            " Preserve all finished " + sides +
+            " strip(s) and continue all rails, moldings, trim, bolts, seams, paint hues, and "
+            "surface wear seamlessly across EVERY boundary with ZERO pixel offset, ZERO "
+            "height step, and ZERO color shift while keeping center macro layout 1:1.";
+        return;
+    }
+
+    if (IsFromScratchGenerationRequest(req))
+    {
+        const std::string styleImagesDesc = FormatExtraImagesDesc(refSummary.extraRefCount, false);
+        outTask += " " + styleImagesDesc +
+                   " Generate a brand-new original diffuse texture from scratch matching the "
+                   "reference tiles' exact paint hue, surface finish, lighting tone, and texture "
+                   "fidelity without copying their layout.";
+        return;
+    }
+
+    outTask += " You are given " + extraImagesDesc +
+               " Image 1 is the target diffuse texture whose exact macro layout and geometry "
+               "you must upscale and output 1:1 while matching the reference tiles' exact "
+               "paint hue, surface finish, lighting tone, and texture fidelity without "
+               "copying their layout.";
+}
+
 void AppendReferencePromptInstructions(const EditorAiInferenceRequest &req,
                                        const PromptRefSummary &refSummary, std::string &outTask)
 {
@@ -1973,56 +2146,16 @@ void AppendReferencePromptInstructions(const EditorAiInferenceRequest &req,
     {
         return;
     }
-    const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
-    const std::string extraImagesDesc =
-        (refSummary.extraRefCount <= 1u)
-            ? std::string("Image 2 is a full finished reference tile for global palette and "
-                          "finish consistency.")
-            : ("Images 2.." + std::to_string(1u + refSummary.extraRefCount) +
-               " are finished neighbor and style reference tiles for global palette, lighting "
-               "tone, and material finish consistency.");
-
     if (req.mapKind == EditorAiMapKind::Upscale)
     {
-        if (refSummary.cardinalMask != 0u)
-        {
-            if (req.bridgeCenterFromNeighbors)
-            {
-                outTask +=
-                    " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
-                    " strip(s) show finished adjacent neighbor tiles around a neutral gray center "
-                    "gap. " +
-                    extraImagesDesc +
-                    " Preserve the finished " + sides +
-                    " strip(s) verbatim and synthesize a seamless new center panel bridging all "
-                    "horizontal and vertical rails, moldings, trim, bolts, paint hues, and "
-                    "surface wear across EVERY joined boundary with ZERO pixel offset and ZERO "
-                    "step. Strictly preserve Image 1's exact canvas proportions.";
-                return;
-            }
-            outTask +=
-                " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
-                " strip(s) contain finished adjacent neighbor edges around the center target "
-                "tile. " +
-                extraImagesDesc +
-                " Preserve all finished " + sides +
-                " strip(s) and continue all rails, moldings, trim, bolts, seams, paint hues, and "
-                "surface wear seamlessly across EVERY boundary with ZERO pixel offset, ZERO "
-                "height step, and ZERO color shift while keeping center macro layout 1:1.";
-            return;
-        }
-        outTask += " You are given " + extraImagesDesc +
-                   " Image 1 is the target diffuse texture whose exact macro layout and geometry "
-                   "you must upscale and output 1:1 while matching the reference tiles' exact "
-                   "paint hue, surface finish, lighting tone, and texture fidelity without "
-                   "copying their layout.";
+        AppendUpscaleReferencePromptInstructions(req, refSummary, outTask);
         return;
     }
-
     if (refSummary.cardinalMask != 0u &&
         (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals ||
          req.mapKind == EditorAiMapKind::Gloss))
     {
+        const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
         outTask += " The input image is a stitched canvas combining finished adjacent " + sides +
                    " strip(s) around the center target panel. Produce one globally consistent "
                    "monochrome map across the ENTIRE stitched canvas with uniform depth/value "
@@ -2067,13 +2200,16 @@ bool EncodeGeminiInputImages(const EditorAiInferenceRequest &req,
                              std::vector<std::string> &outB64Images, std::string &outError)
 {
     outB64Images.clear();
-    std::vector<uint8_t> pngBytes;
-    if (!EncodeEditorRgbPng(canvas.canvasW, canvas.canvasH, canvas.rgba, pngBytes))
+    if (canvas.hasCanvasImage)
     {
-        outError = "Failed encoding input PNG for Gemini API.";
-        return false;
+        std::vector<uint8_t> pngBytes;
+        if (!EncodeEditorRgbPng(canvas.canvasW, canvas.canvasH, canvas.rgba, pngBytes))
+        {
+            outError = "Failed encoding input PNG for Gemini API.";
+            return false;
+        }
+        outB64Images.push_back(EncodeBase64(pngBytes.data(), pngBytes.size()));
     }
-    outB64Images.push_back(EncodeBase64(pngBytes.data(), pngBytes.size()));
 
     if (req.mapKind == EditorAiMapKind::Upscale)
     {
@@ -2106,6 +2242,7 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
 {
     const EditorAiTextureStyle style = ResolveEffectiveGeminiTextureStyle(req);
     std::string task;
+    const bool fromScratch = IsFromScratchGenerationRequest(req);
     switch (req.mapKind)
     {
     case EditorAiMapKind::Height:
@@ -2128,7 +2265,8 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
                "glare to yield uniform neutral lighting while keeping all surface pattern details.";
         break;
     case EditorAiMapKind::Upscale:
-        task = UpscaleInstructionForStyle(style);
+        task = fromScratch ? GenerateFromScratchInstructionForStyle(style)
+                           : UpscaleInstructionForStyle(style);
         break;
     case EditorAiMapKind::Emissive:
         task = "Generate a monochrome emissive mask for glowing lights only.";
@@ -2136,7 +2274,10 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
     }
 
     const PromptRefSummary refSummary = SummarizePromptRefs(req);
-    AppendTextureStyleAlignmentPrompt(req.mapKind, style, task);
+    if (!fromScratch)
+    {
+        AppendTextureStyleAlignmentPrompt(req.mapKind, style, task);
+    }
     AppendSeamlessPromptRule(req, refSummary, task);
     AppendReferencePromptInstructions(req, refSummary, task);
     const std::string extra = TrimString(req.userPrompt);
@@ -2239,7 +2380,8 @@ bool ValidateGeminiInferenceInputs(const EditorAiInferenceRequest &req,
         return false;
     }
     const size_t expectedBytes = size_t(req.width) * size_t(req.height) * 4u;
-    if (req.width == 0u || req.height == 0u || req.diffuseRgba.size() != expectedBytes)
+    if (!IsFromScratchGenerationRequest(req) &&
+        (req.width == 0u || req.height == 0u || req.diffuseRgba.size() != expectedBytes))
     {
         outErr = "Invalid diffuse texture buffer.";
         return false;

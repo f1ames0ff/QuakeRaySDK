@@ -605,14 +605,23 @@ bool ParseDialogParamsScalarField(const std::string &k, JsonCursor &c,
             out.textureStyle = EditorAiTextureStyle::PixelArt;
         return true;
     }
-    if (k == "delight_use_upscaled")
-        return ParseJsonBool(c, out.delightUseUpscaled);
-    if (k == "pbr_seamless")
-        return ParseJsonBool(c, out.pbrSeamless);
-    if (k == "pbr_use_upscaled")
-        return ParseJsonBool(c, out.pbrUseUpscaled);
-    if (k == "pbr_use_delit")
-        return ParseJsonBool(c, out.pbrUseDelit);
+    struct BoolField
+    {
+        const char *name;
+        bool *dst;
+    };
+    const BoolField kBoolFields[] = {
+        { "use_reference", &out.useReference },
+        { "delight_use_upscaled", &out.delightUseUpscaled },
+        { "pbr_seamless", &out.pbrSeamless },
+        { "pbr_use_upscaled", &out.pbrUseUpscaled },
+        { "pbr_use_delit", &out.pbrUseDelit },
+    };
+    for (const BoolField &bf : kBoolFields)
+    {
+        if (k == bf.name)
+            return ParseJsonBool(c, *bf.dst);
+    }
     outHandled = false;
     return true;
 }
@@ -763,6 +772,8 @@ void AppendDialogParamsJson(std::string &json, const EditorAiDialogSavedParams &
     AppendEscapedEditorJsonString(json, dp.presetId);
     json += ",\n    \"texture_style\": ";
     AppendEscapedEditorJsonString(json, EditorAiTextureStyleId(dp.textureStyle));
+    json += ",\n    \"use_reference\": ";
+    AppendJsonBool(json, dp.useReference);
     json += ",\n    \"delight_use_upscaled\": ";
     AppendJsonBool(json, dp.delightUseUpscaled);
     json += ",\n    \"pbr_seamless\": ";
@@ -4201,8 +4212,12 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
                                                     const std::atomic<bool> *cancelRequested)
 {
     EditorAiInferenceResult res;
+    const bool allowEmptyDiffuse =
+        (EditorAiProviderSupportsGenerationWithoutReference(req.provider) &&
+         req.mapKind == EditorAiMapKind::Upscale && !req.useReference);
     const size_t expectedBytes = size_t(req.width) * size_t(req.height) * 4u;
-    if (req.width == 0 || req.height == 0 || req.diffuseRgba.size() != expectedBytes)
+    if (!allowEmptyDiffuse &&
+        (req.width == 0 || req.height == 0 || req.diffuseRgba.size() != expectedBytes))
     {
         res.errorMessage = "Invalid diffuse texture buffer.";
         return res;
@@ -4875,7 +4890,8 @@ void ApplyUpscaleUnsharpPass(uint32_t outW, uint32_t outH, bool seamless, float 
 void BlendUpscaledWithOriginal(const EditorAiUpscaleInput &in, uint32_t outW, uint32_t outH,
                                float strength, std::vector<uint8_t> &outRgba)
 {
-    if (!(strength < 0.999f))
+    if (!(strength < 0.999f) || in.origW == 0u || in.origH == 0u ||
+        in.origDiffuseRgba.size() != size_t(in.origW) * size_t(in.origH) * 4u)
     {
         return;
     }
@@ -4898,8 +4914,12 @@ void ApplyEditorUpscaleAdjustments(const EditorAiUpscaleInput &in,
                                    const EditorAiUpscaleParams &params,
                                    std::vector<uint8_t> &outRgba, uint32_t &outW, uint32_t &outH)
 {
-    if (in.origW == 0u || in.origH == 0u || in.rawW == 0u || in.rawH == 0u ||
-        in.origDiffuseRgba.size() != size_t(in.origW) * size_t(in.origH) * 4u ||
+    const bool validOrig =
+        (in.origW > 0u && in.origH > 0u &&
+         in.origDiffuseRgba.size() == size_t(in.origW) * size_t(in.origH) * 4u);
+    const bool explicitlyEmptyOrig =
+        (in.origW == 0u && in.origH == 0u && in.origDiffuseRgba.empty());
+    if ((!validOrig && !explicitlyEmptyOrig) || in.rawW == 0u || in.rawH == 0u ||
         in.rawUpscaledRgba.size() != size_t(in.rawW) * size_t(in.rawH) * 4u)
     {
         outRgba.clear();

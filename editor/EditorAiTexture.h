@@ -35,6 +35,11 @@ enum class EditorAiProvider
     GeminiApi = 1,
 };
 
+inline bool EditorAiProviderSupportsGenerationWithoutReference(EditorAiProvider provider)
+{
+    return provider == EditorAiProvider::GeminiApi;
+}
+
 enum class EditorAiReferenceEdge : uint8_t
 {
     None = 0,
@@ -189,6 +194,7 @@ struct EditorAiDialogSavedParams
     std::string prompt;
     std::string presetId = "auto";
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
+    bool useReference = true;
     EditorAiUpscaleParams upscale;
     EditorAiDelightParams delight;
     bool delightUseUpscaled = true;
@@ -418,6 +424,7 @@ struct EditorAiInferenceRequest
     std::string userPrompt;
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
     bool preservePixelArt = false;
+    bool useReference = true;
     int32_t upscaleScale = 4;
     std::vector<uint8_t> diffuseRgba;
     EditorAiReferenceEdge referenceEdge = EditorAiReferenceEdge::None;
