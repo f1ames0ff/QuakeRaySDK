@@ -259,6 +259,7 @@ TextureManager::TextureManager( VkDevice                                       _
     textureUploader = std::make_shared< TextureUploader >( device, std::move( _memAllocator ) );
 
     textures.resize( maxTextureCount );
+    slotPendingDestroy.assign( maxTextureCount, 0 );
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -352,36 +353,81 @@ void qray::TextureManager::CreateWaterNormalTexture(VkCommandBuffer cmd, uint32_
 
 TextureManager::~TextureManager()
 {
-    const auto destroyTextures = [this](std::vector<Texture> &textureList)
+    for (const PendingTextureDestroy &entry : pendingTextureDestroys)
     {
-        for (auto &texture : textureList)
+        if (entry.slot < textures.size())
         {
-            assert((texture.image == VK_NULL_HANDLE && texture.view == VK_NULL_HANDLE) ||
-                   (texture.image != VK_NULL_HANDLE && texture.view != VK_NULL_HANDLE));
-
-            if (texture.image != VK_NULL_HANDLE)
-            {
-                DestroyTexture(texture);
-            }
+            textures[entry.slot].image = VK_NULL_HANDLE;
+            textures[entry.slot].view = VK_NULL_HANDLE;
+            slotPendingDestroy[entry.slot] = 0;
         }
-    };
+        if (entry.texture.image != VK_NULL_HANDLE)
+        {
+            DestroyTexture(entry.texture);
+        }
+    }
+    pendingTextureDestroys.clear();
 
-    destroyTextures(textures);
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (auto &texture : textures)
     {
-        destroyTextures(texturesToDestroy[i]);
+        assert((texture.image == VK_NULL_HANDLE && texture.view == VK_NULL_HANDLE) ||
+               (texture.image != VK_NULL_HANDLE && texture.view != VK_NULL_HANDLE));
+
+        if (texture.image != VK_NULL_HANDLE)
+        {
+            DestroyTexture(texture);
+        }
+    }
+}
+
+void TextureManager::RetirePendingTexture(const PendingTextureDestroy &entry)
+{
+    if (entry.slot < textures.size())
+    {
+        if (rhiTextureTable != nullptr)
+        {
+            rhiTextureTable->ResetSlot(entry.slot, true);
+        }
+
+        Texture &slotTex = textures[entry.slot];
+        slotTex.image = VK_NULL_HANDLE;
+        slotTex.view = VK_NULL_HANDLE;
+        slotTex.samplerHandle = SamplerManager::Handle();
+        slotTex.swizzling = std::nullopt;
+        slotPendingDestroy[entry.slot] = 0;
+        freeTextureSearchCursor = std::min(freeTextureSearchCursor, entry.slot);
+
+        if (textureDesc != nullptr)
+        {
+            MarkDescDirty(entry.slot);
+        }
+    }
+
+    if (entry.texture.image != VK_NULL_HANDLE)
+    {
+        DestroyTexture(entry.texture);
     }
 }
 
 void TextureManager::PrepareForFrame(uint32_t frameIndex)
 {
-    for (auto &texture : texturesToDestroy[frameIndex])
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < pendingTextureDestroys.size(); i++)
     {
-        DestroyTexture(texture);
-    }
+        PendingTextureDestroy &entry = pendingTextureDestroys[i];
+        if (entry.framesRemaining > 0)
+        {
+            entry.framesRemaining--;
+        }
+        if (entry.framesRemaining > 0)
+        {
+            pendingTextureDestroys[writeIdx++] = entry;
+            continue;
+        }
 
-    texturesToDestroy[frameIndex].clear();
+        RetirePendingTexture(entry);
+    }
+    pendingTextureDestroys.resize(writeIdx);
 
     textureUploader->ClearStaging(frameIndex);
 }
@@ -440,6 +486,12 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
 
     for (uint32_t i : dirty)
     {
+        if (i < slotPendingDestroy.size() && slotPendingDestroy[i] != 0)
+        {
+            texturesToUpdateDescMarked[frameIndex][i] = 0;
+            continue;
+        }
+
         Texture &texture = textures[i];
 
         texture.samplerHandle.SetIfHasDynamicSamplerFilter(newDynamicSamplerFilter);
@@ -943,29 +995,29 @@ void TextureManager::DestroyMaterialTextures(uint32_t frameIndex, uint32_t mater
 
 void TextureManager::DestroyMaterialTextures(uint32_t frameIndex, const Material &material)
 {
+    (void)frameIndex;
+
     for (uint32_t textureIndex : material.textures.indices)
     {
-        if (textureIndex == EMPTY_TEXTURE_INDEX)
+        if (textureIndex == EMPTY_TEXTURE_INDEX || textureIndex >= textures.size())
         {
             continue;
         }
 
-        Texture &texture = textures[textureIndex];
-
-        AddToBeDestroyed(frameIndex, texture);
-
-        if (rhiTextureTable != nullptr)
+        if (slotPendingDestroy[textureIndex] != 0 || textures[textureIndex].image == VK_NULL_HANDLE)
         {
-            rhiTextureTable->ResetSlot(textureIndex);
+            continue;
         }
 
-        texture.image = VK_NULL_HANDLE;
-        texture.view = VK_NULL_HANDLE;
-        texture.samplerHandle = SamplerManager::Handle();
-        texture.swizzling = std::nullopt;
-        freeTextureSearchCursor = std::min(freeTextureSearchCursor, textureIndex);
-
-        MarkDescDirty(textureIndex);
+        // Defer bindless descriptor reset, slot reuse, and VkImage destruction until all in-flight
+        // frames that might sample this slot have finished; resetting or overwriting the shared
+        // bindless table immediately races with GPU texture reads on earlier frames.
+        slotPendingDestroy[textureIndex] = 1;
+        pendingTextureDestroys.push_back(PendingTextureDestroy{
+            .slot = textureIndex,
+            .texture = textures[textureIndex],
+            .framesRemaining = MAX_FRAMES_IN_FLIGHT,
+        });
     }
 }
 
@@ -1026,6 +1078,8 @@ uint32_t TextureManager::InsertTexture(uint32_t frameIndex, VkImage image, VkIma
                                        SamplerManager::Handle samplerHandle, const TextureImageSpec &spec,
                                        std::optional<QrTextureSwizzling> swizzling)
 {
+    (void)frameIndex;
+
     const uint32_t totalSlots = static_cast<uint32_t>(textures.size());
     uint32_t freeSlot = totalSlots;
 
@@ -1034,7 +1088,8 @@ uint32_t TextureManager::InsertTexture(uint32_t frameIndex, VkImage image, VkIma
         const uint32_t start = freeTextureSearchCursor < totalSlots ? freeTextureSearchCursor : 0u;
         for (uint32_t idx = start; idx < totalSlots; idx++)
         {
-            if (textures[idx].image == VK_NULL_HANDLE && textures[idx].view == VK_NULL_HANDLE)
+            if (textures[idx].image == VK_NULL_HANDLE && textures[idx].view == VK_NULL_HANDLE &&
+                slotPendingDestroy[idx] == 0)
             {
                 freeSlot = idx;
                 break;
@@ -1044,7 +1099,8 @@ uint32_t TextureManager::InsertTexture(uint32_t frameIndex, VkImage image, VkIma
         {
             for (uint32_t idx = 0; idx < start; idx++)
             {
-                if (textures[idx].image == VK_NULL_HANDLE && textures[idx].view == VK_NULL_HANDLE)
+                if (textures[idx].image == VK_NULL_HANDLE && textures[idx].view == VK_NULL_HANDLE &&
+                    slotPendingDestroy[idx] == 0)
                 {
                     freeSlot = idx;
                     break;
@@ -1058,7 +1114,11 @@ uint32_t TextureManager::InsertTexture(uint32_t frameIndex, VkImage image, VkIma
         Texture pending = {};
         pending.image = image;
         pending.view = view;
-        AddToBeDestroyed(frameIndex, pending);
+        pendingTextureDestroys.push_back(PendingTextureDestroy{
+            .slot = UINT32_MAX,
+            .texture = pending,
+            .framesRemaining = MAX_FRAMES_IN_FLIGHT,
+        });
 
         assert(false && "Too many textures");
 
@@ -1087,13 +1147,6 @@ void TextureManager::DestroyTexture(const Texture &texture)
 {
     assert(texture.image != VK_NULL_HANDLE && texture.view != VK_NULL_HANDLE);
     textureUploader->DestroyImage(texture.image, texture.view);
-}
-
-void TextureManager::AddToBeDestroyed(uint32_t frameIndex, const Texture &texture)
-{
-    assert(texture.image != VK_NULL_HANDLE && texture.view != VK_NULL_HANDLE);
-
-    texturesToDestroy[frameIndex].push_back(texture);
 }
 
 MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) const

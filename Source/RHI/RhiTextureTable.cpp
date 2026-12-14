@@ -299,7 +299,7 @@ void RhiTextureTable::SetSlot(const SlotDesc &desc)
     s.descriptorWritten = true;
 }
 
-void RhiTextureTable::ResetSlot(uint32_t slot)
+void RhiTextureTable::ResetSlot(uint32_t slot, bool releaseImmediately)
 {
     if (!IsCreated() || slot >= slots.size())
     {
@@ -340,9 +340,11 @@ void RhiTextureTable::ResetSlot(uint32_t slot)
     }
 
     // The caller destroys the image right after this call, and a recorded list can still sample the
-    // wrap the slot drops, so it goes to the tracker instead of dying with the assignment below. A
-    // slot holding the table's own fallback has nothing to release.
-    if (frameContext != nullptr && s.texture != nullptr && s.texture.Get() != fallbackTexture.Get())
+    // wrap the slot drops, so it goes to the tracker instead of dying with the assignment below,
+    // unless releaseImmediately tells us all in-flight frames already drained. A slot holding the
+    // table's own fallback has nothing to release.
+    if (!releaseImmediately && frameContext != nullptr &&
+        s.texture != nullptr && s.texture.Get() != fallbackTexture.Get())
     {
         frameContext->Retire(std::move(s.texture));
     }

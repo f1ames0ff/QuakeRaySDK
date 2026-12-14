@@ -75,6 +75,7 @@ public:
         uint32_t frameIndex = 0;
         const Framebuffers *pFramebuffers = nullptr;
         nvrhi::ITexture *pHdrSource = nullptr;
+        nvrhi::ITexture *pOccluderDepth = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
@@ -158,6 +159,8 @@ private:
 
         nvrhi::ITexture *hdrSourcePtr = nullptr;
         uint64_t hdrSourceNative = 0;
+        nvrhi::ITexture *occluderDepthPtr = nullptr;
+        uint64_t occluderDepthNative = 0;
 
         nvrhi::IBuffer *uniformBuffer = nullptr;
         nvrhi::BindingSetHandle uniformSet;
@@ -174,7 +177,12 @@ private:
     bool EnsureTargetBuffers(Target &target, uint32_t frameIndex);
     bool PrepareFramebufferSets(Target &target, const RenderInputs &inputs);
     bool RebuildFramebufferWraps(Target &target, const RenderInputs &inputs);
-    bool PreparePassSets(Target &target, nvrhi::ITexture *pHdrSource);
+    void EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList *pCommandList);
+    nvrhi::ITexture *ResolveOccluderDepth(nvrhi::ICommandList *pCommandList, nvrhi::ITexture *pRequested);
+    bool EnsureAccumPassSet(Target &target, nvrhi::ITexture *pOccluderDepth, bool occluderChanged);
+    bool EnsureApplyPassSet(Target &target, nvrhi::ITexture *pHdrSource, uint64_t hdrNative,
+                            nvrhi::ITexture *pOccluderDepth);
+    bool PreparePassSets(Target &target, const RenderInputs &inputs);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
 
     void RecordDispatches(const RenderInputs &inputs, Target &target);
@@ -199,6 +207,8 @@ private:
     nvrhi::ComputePipelineHandle applyPipeline;
 
     nvrhi::SamplerHandle linearSampler;
+    nvrhi::TextureHandle dummyOccluderDepthTexture;
+    bool dummyOccluderDepthInitialized = false;
 
     WavesTransition wavesTransition;
     Target targets[MAX_FRAMES_IN_FLIGHT];

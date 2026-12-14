@@ -291,7 +291,9 @@ void TextureUploader::PrepareImage(VkImage image, VkBuffer staging[], const Uplo
     {
         curAccessMask = VK_ACCESS_SHADER_READ_BIT;
         curLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        curStageMask = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        curStageMask = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
 
     if (prepareType != ImagePrepareType::INIT_WITHOUT_COPYING)
@@ -354,7 +356,10 @@ void TextureUploader::PrepareImage(VkImage image, VkBuffer staging[], const Uplo
             cmd, image,
             VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
             curLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             allMipmaps);
     }
     else
@@ -363,7 +368,10 @@ void TextureUploader::PrepareImage(VkImage image, VkBuffer staging[], const Uplo
             cmd, image,
             curAccessMask, VK_ACCESS_SHADER_READ_BIT,
             curLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            curStageMask, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            curStageMask,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             firstMipmap);
     }
 }

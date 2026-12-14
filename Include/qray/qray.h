@@ -42,7 +42,7 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.10.0000"
+#define QR_API_VERSION "1.11.0000"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -2462,8 +2462,7 @@ typedef enum QrRenderUpscaleTechnique
     QR_RENDER_UPSCALE_TECHNIQUE_NEAREST,
     QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3,           /* AMD FSR 3.x analytical upscaler only */
     QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS,
-    QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4,           /* AMD FSR 4.x ML upscaler; falls back to 3.x where the
-                                                       GPU / installed FFX binaries offer no ML provider */
+    QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4,           /* AMD FSR 4.x ML upscaler only (no 3.x fallback) */
 } QrRenderUpscaleTechnique;
 
 typedef enum QrRenderSharpenTechnique

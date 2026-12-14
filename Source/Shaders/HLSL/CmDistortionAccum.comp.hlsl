@@ -25,12 +25,18 @@
 [[vk::binding(0, DESC_SET_DISTORTION_PASS)]] ConstantBuffer<DistortionParams_BT> distortionParams;
 [[vk::binding(1, DESC_SET_DISTORTION_PASS)]] StructuredBuffer<ShDistortionPrimitive> distortionPrimitives;
 [[vk::binding(2, DESC_SET_DISTORTION_PASS), vk::image_format("rgba16f")]] RWTexture2D<float4> distortionFieldOut;
+[[vk::binding(3, DESC_SET_DISTORTION_PASS)]] Texture2D<float> occluderDepthTex;
 
 float distAccumReadMaxNonWeaponDepth(const int2 fieldPix, const int2 renderSize)
 {
     const int2 basePix = fieldPix * 2;
     float maxNonWeapon = -1.0;
     float maxWeapon = -1.0;
+
+    uint occW = 0u;
+    uint occH = 0u;
+    occluderDepthTex.GetDimensions(occW, occH);
+    const bool hasOcc = (occW == uint(renderSize.x) && occH == uint(renderSize.y));
 
     [unroll]
     for (int dy = 0; dy < 2; ++dy)
@@ -41,8 +47,16 @@ float distAccumReadMaxNonWeaponDepth(const int2 fieldPix, const int2 renderSize)
             const int2 p = clamp(basePix + int2(dx, dy), int2(0, 0), renderSize - 1);
             const int2 cbPix = getCheckerboardPix(p);
             const float rawDepth = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
-            const float d = (isfinite(rawDepth) && rawDepth > 0.0) ? rawDepth : (globalUniform.rayLength * 2.0);
+            float d = (isfinite(rawDepth) && rawDepth > 0.0) ? rawDepth : (globalUniform.rayLength * 2.0);
             const bool isSky = d > globalUniform.rayLength;
+            if (isSky && hasOcc)
+            {
+                const float occDist = occluderDepthTex.Load(int3(p, 0));
+                if (occDist > 0.0 && occDist < globalUniform.rayLength)
+                {
+                    d = occDist;
+                }
+            }
             const uint flags = asuint(framebufSurfacePosition_Sampled.Load(int3(cbPix, 0)).w);
             const bool isWeapon = !isSky && ((flags & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON) != 0u);
             if (isWeapon)

@@ -1090,6 +1090,12 @@ private:
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
+    nvrhi::ITexture *GetPrimaryOccluderDepth(uint32_t frameIndex) const;
+    void RecordGodRaysReflectionsIfPending(nvrhi::ICommandList *pCommandList,
+                                           uint32_t frameIndex,
+                                           const SkyFrameInputs &sky,
+                                           const RhiRtGodRaysPass::Params &godRaysParams,
+                                           bool pending);
     void BeginFrameGenerationFrame();
     void ConfigureFrameGenerationForFrame(const Swapchain *pSwapchain,
                                           bool interpolate,

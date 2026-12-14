@@ -112,8 +112,10 @@ public:
     void SetSlot(const SlotDesc &desc);
 
     // Overwrites the slot with the fallback texture and its sampler. Must precede vkDestroyImage for
-    // the slot's image.
-    void ResetSlot(uint32_t slot);
+    // the slot's image. When releaseImmediately is true, the caller has already waited for all
+    // in-flight GPU frames to finish, so the wrapped NVRHI texture is dropped right away instead of
+    // queueing it behind RhiFrameContext.
+    void ResetSlot(uint32_t slot, bool releaseImmediately = false);
 
     // A wrapped engine image is foreign to NVRHI, so the first command list that will sample it has
     // to declare its state (RhiTextureSource.h documents why). The passes call this once per frame,
