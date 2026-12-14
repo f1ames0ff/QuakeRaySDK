@@ -23,6 +23,7 @@
 #include <nvrhi/vulkan.h>
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -166,6 +167,7 @@ private:
     // Wrapped engine textures whose first-use state has not been declared in a command list yet;
     // drained by TrackPendingTextures.
     std::vector<nvrhi::TextureHandle> pendingTracking;
+    mutable std::mutex pendingTrackingMutex;
     uint32_t fallbackSlotCount = 0;
 };
 

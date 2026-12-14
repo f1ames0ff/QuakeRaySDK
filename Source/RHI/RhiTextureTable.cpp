@@ -265,6 +265,7 @@ void RhiTextureTable::SetSlot(const SlotDesc &desc)
             // it has to declare its state (RhiTextureSource.h), so it is left for
             // TrackPendingTextures. The fallback path needs no tracking - the table created that
             // texture itself.
+            std::lock_guard<std::mutex> lock(pendingTrackingMutex);
             pendingTracking.push_back(texture);
         }
 
@@ -333,10 +334,13 @@ void RhiTextureTable::ResetSlot(uint32_t slot, bool releaseImmediately)
 
     // The image is going away: a wrap that has not reached a command list yet must not be tracked
     // later.
-    const auto pending = std::find(pendingTracking.begin(), pendingTracking.end(), s.texture);
-    if (pending != pendingTracking.end())
     {
-        pendingTracking.erase(pending);
+        std::lock_guard<std::mutex> lock(pendingTrackingMutex);
+        const auto pending = std::find(pendingTracking.begin(), pendingTracking.end(), s.texture);
+        if (pending != pendingTracking.end())
+        {
+            pendingTracking.erase(pending);
+        }
     }
 
     // The caller destroys the image right after this call, and a recorded list can still sample the
@@ -358,22 +362,30 @@ void RhiTextureTable::ResetSlot(uint32_t slot, bool releaseImmediately)
 
 void RhiTextureTable::TrackPendingTextures(nvrhi::ICommandList *commandList)
 {
-    if (commandList == nullptr || pendingTracking.empty())
+    if (commandList == nullptr)
     {
         return;
+    }
+
+    std::vector<nvrhi::TextureHandle> toTrack;
+    {
+        std::lock_guard<std::mutex> lock(pendingTrackingMutex);
+        if (pendingTracking.empty())
+        {
+            return;
+        }
+        toTrack.swap(pendingTracking);
     }
 
     // The wrapped images are foreign to NVRHI (RhiTextureSource.h): without this the first command
     // list that samples one would transition it out of an unknown layout, and Vulkan would be free
     // to discard its contents. After this list closes, the tracker starts from the wrapper's
     // initialState (ShaderResource) on its own.
-    for (const nvrhi::TextureHandle &texture : pendingTracking)
+    for (const nvrhi::TextureHandle &texture : toTrack)
     {
         commandList->beginTrackingTextureState(texture, nvrhi::AllSubresources,
                                                nvrhi::ResourceStates::ShaderResource);
     }
-
-    pendingTracking.clear();
 }
 
 void RhiTextureTable::SetSamplerDesc(uint32_t samplerIndex, const nvrhi::SamplerDesc &desc)

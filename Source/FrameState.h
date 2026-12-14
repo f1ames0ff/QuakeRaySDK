@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <memory>
@@ -45,14 +46,21 @@ public:
 
     uint32_t IncrementFrameIndexAndGet()
     {
-        activeSlot = (activeSlot + 1u) % MAX_FRAMES_IN_FLIGHT;
-        return activeSlot;
+        const uint32_t next = (activeSlot.load(std::memory_order_acquire) + 1u) % MAX_FRAMES_IN_FLIGHT;
+        activeSlot.store(next, std::memory_order_release);
+        return next;
+    }
+
+    uint32_t PeekNextFrameIndex() const
+    {
+        return (GetFrameIndex() + 1u) % MAX_FRAMES_IN_FLIGHT;
     }
 
     uint32_t GetFrameIndex() const
     {
-        assert(activeSlot < MAX_FRAMES_IN_FLIGHT);
-        return activeSlot;
+        const uint32_t idx = activeSlot.load(std::memory_order_acquire);
+        assert(idx < MAX_FRAMES_IN_FLIGHT);
+        return idx;
     }
 
     static uint32_t GetPrevFrameIndex(uint32_t frameIndex)
@@ -64,33 +72,33 @@ public:
     void OnBeginFrame(VkCommandBuffer cmd)
     {
         FrameSlot &slot = CurrentSlot();
-        assert(!slot.active);
+        assert(!slot.active.load(std::memory_order_acquire));
         assert(slot.primaryCmd == VK_NULL_HANDLE);
-        slot.active = true;
         slot.primaryCmd = cmd;
+        slot.active.store(true, std::memory_order_release);
     }
 
     void OnEndFrame()
     {
         FrameSlot &slot = CurrentSlot();
-        assert(slot.active);
+        assert(slot.active.load(std::memory_order_acquire));
         assert(slot.preFrameMaterialCmd == VK_NULL_HANDLE);
         assert(slot.inFrameMaterialCmd == VK_NULL_HANDLE);
-        slot.active = false;
+        slot.active.store(false, std::memory_order_release);
         slot.primaryCmd = VK_NULL_HANDLE;
     }
 
     VkCommandBuffer GetCmdBuffer() const
     {
         const FrameSlot &slot = CurrentSlot();
-        assert(slot.active);
+        assert(slot.active.load(std::memory_order_acquire));
         return slot.primaryCmd;
     }
 
     VkCommandBuffer GetCmdBufferForMaterials(const std::shared_ptr<CommandBufferManager> &cmdManager)
     {
         FrameSlot &slot = CurrentSlot();
-        if (slot.active)
+        if (slot.active.load(std::memory_order_acquire))
         {
             if (slot.primaryCmd != VK_NULL_HANDLE)
             {
@@ -114,7 +122,7 @@ public:
 
     bool WasFrameStarted() const
     {
-        return CurrentSlot().active;
+        return CurrentSlot().active.load(std::memory_order_acquire);
     }
 
     void SetSemaphore(VkSemaphore semaphore, VkPipelineStageFlags stage)
@@ -122,6 +130,11 @@ public:
         FrameSlot &slot = CurrentSlot();
         slot.waitSemaphore = semaphore;
         slot.waitStage = stage;
+    }
+
+    bool HasSemaphoreToWait() const
+    {
+        return CurrentSlot().waitSemaphore != VK_NULL_HANDLE;
     }
 
     VkSemaphore GetSemaphoreForWaitAndRemove(VkPipelineStageFlags *outWaitStage)
@@ -134,15 +147,28 @@ public:
         return std::exchange(slot.waitSemaphore, VK_NULL_HANDLE);
     }
 
+    void ResetForDestroy() noexcept
+    {
+        for (FrameSlot &slot : ring)
+        {
+            slot.active.store(false, std::memory_order_release);
+            slot.primaryCmd = VK_NULL_HANDLE;
+            slot.preFrameMaterialCmd = VK_NULL_HANDLE;
+            slot.inFrameMaterialCmd = VK_NULL_HANDLE;
+            slot.waitSemaphore = VK_NULL_HANDLE;
+            slot.waitStage = 0;
+        }
+    }
+
 private:
     struct FrameSlot
     {
-        VkCommandBuffer primaryCmd = VK_NULL_HANDLE;
-        VkCommandBuffer preFrameMaterialCmd = VK_NULL_HANDLE;
-        VkCommandBuffer inFrameMaterialCmd = VK_NULL_HANDLE;
-        VkSemaphore waitSemaphore = VK_NULL_HANDLE;
+        VkCommandBuffer      primaryCmd = VK_NULL_HANDLE;
+        VkCommandBuffer      preFrameMaterialCmd = VK_NULL_HANDLE;
+        VkCommandBuffer      inFrameMaterialCmd = VK_NULL_HANDLE;
+        VkSemaphore          waitSemaphore = VK_NULL_HANDLE;
         VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        bool active = false;
+        std::atomic<bool>    active{ false };
     };
 
     static VkCommandBuffer AcquireOrReuseGraphicsCmd(
@@ -158,17 +184,15 @@ private:
 
     FrameSlot &CurrentSlot()
     {
-        assert(activeSlot < MAX_FRAMES_IN_FLIGHT);
-        return ring[activeSlot];
+        return ring[GetFrameIndex()];
     }
 
     const FrameSlot &CurrentSlot() const
     {
-        assert(activeSlot < MAX_FRAMES_IN_FLIGHT);
-        return ring[activeSlot];
+        return ring[GetFrameIndex()];
     }
 
-    uint32_t activeSlot = MAX_FRAMES_IN_FLIGHT - 1u;
+    std::atomic<uint32_t> activeSlot{ MAX_FRAMES_IN_FLIGHT - 1u };
     std::array<FrameSlot, MAX_FRAMES_IN_FLIGHT> ring{};
 };
 

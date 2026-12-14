@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 
 #include <nvrhi/vulkan.h>
@@ -218,6 +219,7 @@ public:
     }
     nvrhi::BindingSetHandle GetLightSet(uint32_t frameIndex, rhi::LightSetAccess access) const
     {
+        std::lock_guard<std::mutex> lock(lightSetMutex);
         const uint32_t index = static_cast<uint32_t>(access);
         if (frameIndex >= MAX_FRAMES_IN_FLIGHT || index >= rhi::LIGHT_SET_ACCESS_COUNT ||
             targets[frameIndex].lightSet == nullptr)
@@ -417,6 +419,8 @@ private:
     void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
                                   uint32_t width, uint32_t height) const;
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
+    bool PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                             uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
     bool CreatePassLayouts();
     bool CreateTargetLightSet(Target &target);
     void ReleaseLightSetVariants(Target &target, bool retire);
@@ -606,6 +610,7 @@ private:
     bool created = false;
     bool gbuffersPreTransitioned = false;
     rhi::SubpassTimerSink subpassTimers;
+    mutable std::mutex lightSetMutex;
 };
 
 }

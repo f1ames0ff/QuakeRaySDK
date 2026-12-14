@@ -56,6 +56,11 @@ uint32_t SurfacePositionBinding()
     return ShFramebuffers_Sampled_Bindings[FB_IMAGE_INDEX_SURFACE_POSITION];
 }
 
+uint32_t ScreenEmisRtBinding()
+{
+    return ShFramebuffers_Bindings[FB_IMAGE_INDEX_SCREEN_EMIS_R_T];
+}
+
 // The instance stride is the shader's runtime-array stride (the shipped blobs' ArrayStride 80)
 // and the engine's own element (DecalManager.cpp:117, :130, :151); the generated struct is the
 // authority, asserted here so a change of ShDecalInstance cannot silently break the layout and
@@ -194,20 +199,19 @@ bool RhiDecalPass::Create(nvrhi::IDevice *pDevice,
         uniformLayout = rhi::createBindingLayout(device, layoutItems, "RhiDecal uniform", &offsets);
     }
 
-    // Set 1: the partial framebuffers layout, in the same sense RhiSkyPass's world set 4 and
-    // RhiRasterOverlayPass's set 4 are partial - one item for the one image either decal stage
-    // reads. The shader-resource offset is 0 (its default), so the item's slot is the raw
-    // binding itself.
+    // Set 1: partial framebuffers layout — image 19 sampled view (framebufSurfacePosition_Sampled)
+    // and ScreenEmisRT (image 61) storage UAV view for E5B9G9R9 molten emission updates.
     {
         const nvrhi::BindingLayoutItem layoutItems[] =
         {
             nvrhi::BindingLayoutItem::Texture_SRV(SurfacePositionBinding()),
+            nvrhi::BindingLayoutItem::Texture_UAV(ScreenEmisRtBinding()),
         };
         const nvrhi::VulkanBindingOffsets offsets =
-            nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0);
+            nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0).setUnorderedAccessViewOffset(0);
 
         framebuffersLayout = rhi::createBindingLayout(device, layoutItems,
-                                                      "RhiDecal framebuffers (framebufSurfacePosition_Sampled)",
+                                                      "RhiDecal framebuffers (surfacePos + screenEmisRT)",
                                                       &offsets);
     }
 
@@ -428,12 +432,12 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(std::get<1>(handles)));
     };
 
-    // ALBEDO and ScreenEmisRT are colour attachments here, so both take wrapEngineRenderTarget;
-    // the surface position is bound as a sampled view of an image resting in GENERAL.
+    // ALBEDO is the colour attachment here, while ScreenEmisRT (R32_UINT E5B9G9R9) and
+    // surface position are bound as UAV / sampled views resting in GENERAL.
     target.albedoTexture = rhi::wrapEngineRenderTarget(
         device, imageHandle(albedo), viewHandle(albedo), std::get<2>(albedo), width, height,
         "RhiDecal ALBEDO frame " + frameTag);
-    target.screenEmisTexture = rhi::wrapEngineRenderTarget(
+    target.screenEmisTexture = rhi::wrapEngineStorageImage(
         device, imageHandle(screenEmis), viewHandle(screenEmis), std::get<2>(screenEmis), width, height,
         "RhiDecal ScreenEmisRT frame " + frameTag);
     target.surfacePositionTexture = rhi::wrapEngineStorageImage(
@@ -447,11 +451,9 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
         return false;
     }
 
-    // Two colour attachments (ALBEDO + ScreenEmisRT), no depth. NVRHI's loadOp is always LOAD
-    // and its storeOp is STORE.
+    // Single colour attachment (ALBEDO), no depth. NVRHI's loadOp is always LOAD and storeOp is STORE.
     nvrhi::FramebufferDesc framebufferDesc;
     framebufferDesc.addColorAttachment(target.albedoTexture);
-    framebufferDesc.addColorAttachment(target.screenEmisTexture);
 
     target.framebuffer = device->createFramebuffer(framebufferDesc);
     if (target.framebuffer == nullptr)
@@ -460,11 +462,11 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
         return false;
     }
 
-    // Set 1 over the surface-position wrap; its only item is the one binding the fragment blob
-    // declares.
+    // Set 1: sampled surface-position SRV + ScreenEmisRT R32_UINT storage UAV.
     {
         nvrhi::BindingSetDesc desc;
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(SurfacePositionBinding(), target.surfacePositionTexture));
+        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(ScreenEmisRtBinding(), target.screenEmisTexture));
 
         target.framebuffersSet = device->createBindingSet(desc, framebuffersLayout);
 
@@ -476,12 +478,10 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
     }
 
     const nvrhi::Format colorFormat = target.albedoTexture->getDesc().format;
-    const nvrhi::Format emisFormat  = target.screenEmisTexture->getDesc().format;
-    if (pipelineColorFormat != colorFormat || pipelineEmisFormat != emisFormat)
+    if (pipelineColorFormat != colorFormat)
     {
         ReleasePipeline();
         pipelineColorFormat = colorFormat;
-        pipelineEmisFormat  = emisFormat;
     }
 
     if (pipeline == nullptr)
@@ -625,8 +625,7 @@ void RhiDecalPass::ReleasePipeline()
 
 nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
 {
-    assert(pipelineColorFormat != nvrhi::Format::UNKNOWN &&
-           pipelineEmisFormat != nvrhi::Format::UNKNOWN);
+    assert(pipelineColorFormat != nvrhi::Format::UNKNOWN);
 
     // No input layout is set: the legacy pipeline has zero vertex bindings and zero attributes
     // (DecalManager.cpp:360-363), and the backend tolerates a null one (vulkan-graphics.cpp:
@@ -649,8 +648,7 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
     desc.renderState.depthStencilState.setStencilEnable(false);
 
     // RT0 (ALBEDO): alpha blend SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD, R|G|B.
-    // RT1 (ScreenEmisRT): MAX blend ONE / ONE, R|G|B so front+back cube faces and overlapping
-    // molten decals never double-add while zero-emission decals leave existing glow untouched.
+    // ScreenEmisRT is updated via R32_UINT UAV store in RsDecal.frag.hlsl rather than color blending.
     nvrhi::BlendState::RenderTarget blendTarget;
     blendTarget.setBlendEnable(true)
                .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
@@ -661,18 +659,7 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
                .setBlendOpAlpha(nvrhi::BlendOp::Add)
                .setColorWriteMask(nvrhi::ColorMask::Red | nvrhi::ColorMask::Green | nvrhi::ColorMask::Blue);
 
-    nvrhi::BlendState::RenderTarget emisBlendTarget;
-    emisBlendTarget.setBlendEnable(true)
-                   .setSrcBlend(nvrhi::BlendFactor::One)
-                   .setDestBlend(nvrhi::BlendFactor::One)
-                   .setBlendOp(nvrhi::BlendOp::Max)
-                   .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-                   .setDestBlendAlpha(nvrhi::BlendFactor::One)
-                   .setBlendOpAlpha(nvrhi::BlendOp::Max)
-                   .setColorWriteMask(nvrhi::ColorMask::Red | nvrhi::ColorMask::Green | nvrhi::ColorMask::Blue);
-
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
-    desc.renderState.blendState.setRenderTarget(1, emisBlendTarget);
 
     // The four layouts in the shader's own set order: the uniform (0), the partial framebuffers
     // layout (1), the shared texture table (2) and the instances (3). NVRHI's legacy binding
@@ -685,7 +672,6 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
 
     nvrhi::FramebufferInfo framebufferInfo;
     framebufferInfo.addColorFormat(pipelineColorFormat);
-    framebufferInfo.addColorFormat(pipelineEmisFormat);
     framebufferInfo.setSampleCount(1);
 
     nvrhi::GraphicsPipelineHandle result =

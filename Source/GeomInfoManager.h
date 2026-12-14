@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "AutoBuffer.h"
@@ -134,7 +136,7 @@ public:
     VkDeviceSize GetMatchPrevSize() const;
     const int32_t *GetMatchPrevData() const;
 
-    uint64_t GetStaticContentRevision() const { return staticContentRevision; }
+    uint64_t GetStaticContentRevision() const { return staticContentRevision.load(std::memory_order_acquire); }
     uint64_t GetStaticMatchPrevRevision() const { return staticMatchPrevRevision; }
     void GetMatchPrevCopyBounds(uint32_t &outMaxStatic, uint32_t &outMaxDynamic) const;
 
@@ -190,8 +192,9 @@ private:
     std::shared_ptr<AutoBuffer> buffer;
     std::shared_ptr<AutoBuffer> matchPrev;
     std::unique_ptr<int32_t[]> matchPrevShadow;
+    mutable std::mutex staticMaterialMutex;
     MatchPrevCopyInfo matchPrevCopyInfo;
-    uint64_t staticContentRevision = 0;
+    std::atomic<uint64_t> staticContentRevision{ 0 };
     uint64_t staticMatchPrevRevision = 0;
 
     std::vector<uint32_t> copyRegionLowerBounds[MAX_FRAMES_IN_FLIGHT];

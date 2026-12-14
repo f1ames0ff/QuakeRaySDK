@@ -45,7 +45,7 @@ public:
     VkCommandBuffer StartMaintenanceCmd();
 
     void Submit(VkCommandBuffer cmd, VkFence fence = VK_NULL_HANDLE);
-    void SubmitMaintenance(VkCommandBuffer cmd);
+    void SubmitMaintenance(VkCommandBuffer cmd, VkFence fence = VK_NULL_HANDLE);
     void Submit(VkCommandBuffer cmd, VkSemaphore waitSemaphore, VkPipelineStageFlags waitStages, VkSemaphore signalSemaphore, VkFence fence);
     void SubmitForFrame(uint32_t frameIndex,
                         VkCommandBuffer cmd,
@@ -53,6 +53,7 @@ public:
                         VkPipelineStageFlags waitStages,
                         VkSemaphore signalSemaphore,
                         VkFence fence);
+    void DiscardPendingCommands() noexcept;
 
     void WaitGraphicsIdle();
     void WaitComputeIdle();

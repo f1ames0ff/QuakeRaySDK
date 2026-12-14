@@ -175,6 +175,15 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const
+    {
+        return created && pipeline != nullptr && frameIndex < MAX_FRAMES_IN_FLIGHT &&
+               targets[frameIndex].valid &&
+               targets[frameIndex].width == width &&
+               targets[frameIndex].height == height &&
+               targets[frameIndex].uniformSet != nullptr &&
+               targets[frameIndex].instanceSet != nullptr;
+    }
 
     // The shader's set 3 binding 0, the wrap of `DecalManager`'s device-local instance buffer
     // (`DecalManager::GetDeviceLocalBuffer()`, DecalManager.h:70; the engine buffer itself is
@@ -320,7 +329,6 @@ private:
     // tied to its framebuffer's format; the format is only known from the ALBEDO wrap.
     nvrhi::GraphicsPipelineHandle pipeline;
     nvrhi::Format pipelineColorFormat = nvrhi::Format::UNKNOWN;
-    nvrhi::Format pipelineEmisFormat = nvrhi::Format::UNKNOWN;
 
     // One entry per engine frame slot: ALBEDO and the surface position are both swapped engine
     // images, so each slot has its own wraps, framebuffer and sets.

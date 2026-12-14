@@ -555,9 +555,14 @@ bool VertexCollector::TryPrepareGeometrySlice(
     PreparedReservationSlice&    outSlice,
     uint32_t                     ringCount ) const noexcept
 {
+    const bool isDynamic = ( geomFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) != 0u;
+
     if( filter->GetGeometryCount() + 1u >= VertexCollectorFilterTypeFlags_GetAmountInGlobalArray( geomFlags ) )
     {
-        assert( false && "Too many geometries in a group" );
+        if( !isDynamic )
+        {
+            assert( false && "Too many geometries in a group" );
+        }
         return false;
     }
 
@@ -578,7 +583,10 @@ bool VertexCollector::TryPrepareGeometrySlice(
     if( nextVertexCount > maxVertexCount || nextIndexCount > maxIndexCount ||
         transformIndex >= MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT )
     {
-        assert( 0 );
+        if( !isDynamic )
+        {
+            assert( 0 );
+        }
         return false;
     }
 
@@ -625,7 +633,6 @@ bool VertexCollector::TryReserveDynamicGeometry(
 
     if( !geomInfoMgr->CanReserveDynamicGeomInfo( frameIndex ) )
     {
-        assert( 0 );
         return false;
     }
 
@@ -637,7 +644,6 @@ bool VertexCollector::TryReserveDynamicGeometry(
     if( !geomInfoMgr->TryReserveDynamicGeomInfo(
             frameIndex, info.uniqueID, localIndex, geomFlags, slice.reservation ) )
     {
-        assert( 0 );
         return false;
     }
 
@@ -923,7 +929,10 @@ void VertexCollector::Reset()
     liquidWaveGeomSlots.clear();
     liquidWaveBaseToStride.clear();
 
-    materialDependencies.clear();
+    {
+        std::lock_guard<std::mutex> lock( materialDependencyMutex );
+        materialDependencies.clear();
+    }
 
     for( auto& f : filters )
     {
@@ -1244,13 +1253,21 @@ void VertexCollector::AddMaterialDependency( uint32_t simpleIndex,
 {
     if( materialIndex != QR_NO_MATERIAL )
     {
+        std::lock_guard<std::mutex> lock( materialDependencyMutex );
         materialDependencies[ materialIndex ].push_back( { simpleIndex, layer } );
     }
 }
 
 void VertexCollector::OnMaterialChange( uint32_t materialIndex, const MaterialTextures& newInfo )
 {
-    for( const auto& p : materialDependencies[ materialIndex ] )
+    std::lock_guard<std::mutex> lock( materialDependencyMutex );
+    const auto it = materialDependencies.find( materialIndex );
+    if( it == materialDependencies.end() )
+    {
+        return;
+    }
+
+    for( const auto& p : it->second )
     {
         geomInfoMgr->WriteStaticGeomInfoMaterials( p.simpleIndex, p.layer, newInfo );
     }

@@ -649,6 +649,12 @@ bool RhiRtPrimaryPass::CreateOccluderDepthResources()
 bool RhiRtPrimaryPass::EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex,
                                                  uint32_t width, uint32_t height)
 {
+    if (target.occluderDepthTexture != nullptr &&
+        (target.occluderDepthWidth != width || target.occluderDepthHeight != height))
+    {
+        ReleaseOccluderDepthTarget(target);
+    }
+
     if (target.occluderDepthTexture == nullptr)
     {
         nvrhi::TextureDesc occDesc;
@@ -668,6 +674,8 @@ bool RhiRtPrimaryPass::EnsureOccluderDepthTarget(Target &target, uint32_t frameI
             LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth texture");
             return false;
         }
+        target.occluderDepthWidth = width;
+        target.occluderDepthHeight = height;
     }
 
     if (target.occluderDepthSet == nullptr)
@@ -682,6 +690,16 @@ bool RhiRtPrimaryPass::EnsureOccluderDepthTarget(Target &target, uint32_t frameI
         }
     }
     return true;
+}
+
+bool RhiRtPrimaryPass::PrepareOccluderDepthTarget(uint32_t frameIndex, uint32_t width, uint32_t height)
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || width == 0u || height == 0u)
+    {
+        return false;
+    }
+
+    return EnsureOccluderDepthTarget(targets[frameIndex], frameIndex, width, height);
 }
 
 bool RhiRtPrimaryPass::EnsureFramebufferSet(Target &target)
@@ -991,20 +1009,9 @@ void RhiRtPrimaryPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
-
-        if (target.occluderDepthSet != nullptr)
-        {
-            frameContext->Retire(target.occluderDepthSet);
-        }
-        if (target.occluderDepthTexture != nullptr)
-        {
-            frameContext->Retire(target.occluderDepthTexture);
-        }
     }
 
     target.framebufferSet = nullptr;
-    target.occluderDepthSet = nullptr;
-    target.occluderDepthTexture = nullptr;
 
     for (nvrhi::TextureHandle &texture : target.framebufferTextures)
     {
@@ -1016,9 +1023,30 @@ void RhiRtPrimaryPass::ReleaseFramebufferTarget(Target &target)
     target.height = 0;
 }
 
+void RhiRtPrimaryPass::ReleaseOccluderDepthTarget(Target &target)
+{
+    if (frameContext != nullptr)
+    {
+        if (target.occluderDepthSet != nullptr)
+        {
+            frameContext->Retire(target.occluderDepthSet);
+        }
+        if (target.occluderDepthTexture != nullptr)
+        {
+            frameContext->Retire(target.occluderDepthTexture);
+        }
+    }
+
+    target.occluderDepthSet = nullptr;
+    target.occluderDepthTexture = nullptr;
+    target.occluderDepthWidth = 0u;
+    target.occluderDepthHeight = 0u;
+}
+
 void RhiRtPrimaryPass::ReleaseTarget(Target &target)
 {
     ReleaseFramebufferTarget(target);
+    ReleaseOccluderDepthTarget(target);
 
     if (frameContext != nullptr)
     {

@@ -71,6 +71,18 @@ public:
 
     bool Create(const CreateInfo &info);
     bool IsCreated() const { return created; }
+    bool IsReadyForParallel(uint32_t frameIndex) const
+    {
+        if (!created || !noise3DGenerated || !dummyResourcesInitialized ||
+            frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        {
+            return false;
+        }
+        const FrameSlot &slot = slots[frameIndex];
+        return slot.paramsBuffer != nullptr && slot.puffBuffer != nullptr &&
+               slot.litBuffer != nullptr && slot.uniformSet != nullptr &&
+               slot.lightPassSet != nullptr;
+    }
 
     void SetEnvironmentCubemap(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler);
     void ReleaseTargets();

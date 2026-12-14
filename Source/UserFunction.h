@@ -19,6 +19,8 @@
 
 #include "qray/qray.h"
 
+#include <mutex>
+
 namespace qray
 {
 
@@ -38,6 +40,7 @@ public:
 private:
     PFN_qrPrint printFunc;
     void *pUserData;
+    mutable std::mutex printMutex;
 };
 
 
