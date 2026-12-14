@@ -103,7 +103,8 @@ void EditorGuiEndScroll();
 // Notifies the widget layer whether the FontAwesome solid icon font was merged into the atlas.
 void EditorGuiSetIconFontLoaded(bool loaded);
 
-// Draws equal-width tabs plus an optional trash reset button on the right edge.
+// Draws equal-width tabs (wrapping automatically into balanced rows if labels exceed one row)
+// plus an optional trash reset button on the right edge of the first row.
 // Returns true if the user clicked a different tab.
 bool EditorGuiTabs(const char *const *labels, int32_t count, int32_t *activeIndex,
                    bool showResetTrash, bool *outResetClicked, const char *resetTooltip);

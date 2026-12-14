@@ -8813,8 +8813,19 @@ bool VerifyInitialTabRoutingCases()
         { "Decorations", 0, EditorWorkspaceMode::Decorations, true },
         { "Props", 0, EditorWorkspaceMode::Decorations, true },
         { "ModelsLayer", 0, EditorWorkspaceMode::Decorations, true },
-        { "Entity", 0, EditorWorkspaceMode::Light, true },
-        { "LocalGI", 4, EditorWorkspaceMode::Light, true },
+        { "Entity", int32_t(EditorLightTab::Entity), EditorWorkspaceMode::Light, true },
+        { "Custom", int32_t(EditorLightTab::Custom), EditorWorkspaceMode::Light, true },
+        { "Global", int32_t(EditorLightTab::Global), EditorWorkspaceMode::Light, true },
+        { "Sky", int32_t(EditorLightTab::SkySun), EditorWorkspaceMode::Light, true },
+        { "Sun", int32_t(EditorLightTab::SkySun), EditorWorkspaceMode::Light, true },
+        { "SkySun", int32_t(EditorLightTab::SkySun), EditorWorkspaceMode::Light, true },
+        { "Cosmic", int32_t(EditorLightTab::SkySun), EditorWorkspaceMode::Light, true },
+        { "Clouds", int32_t(EditorLightTab::CloudsFog), EditorWorkspaceMode::Light, true },
+        { "Volumetrics", int32_t(EditorLightTab::CloudsFog), EditorWorkspaceMode::Light, true },
+        { "Atmosphere", int32_t(EditorLightTab::CloudsFog), EditorWorkspaceMode::Light, true },
+        { "Fog", int32_t(EditorLightTab::CloudsFog), EditorWorkspaceMode::Light, true },
+        { "LocalGI", int32_t(EditorLightTab::LocalGi), EditorWorkspaceMode::Light, true },
+        { "LightSystem", int32_t(EditorLightTab::System), EditorWorkspaceMode::Light, true },
         { "Models", 1, EditorWorkspaceMode::Material, true },
         { "System", 3, EditorWorkspaceMode::Material, true },
         { "UnknownTab", 0, EditorWorkspaceMode::Material, false },
@@ -8872,6 +8883,7 @@ bool VerifyEffectsTabBarFitAtResolution(float displayW, float displayH)
     {
         const ImGuiStyle &style = ImGui::GetStyle();
         const float rowStartX = ImGui::GetCursorScreenPos().x;
+        const float rowStartY = ImGui::GetCursorScreenPos().y;
         const float rowAvail = ImGui::GetContentRegionAvail().x;
         constexpr int32_t kTabCount = int32_t(EditorEffectsTab::Count);
         const float trashW = EditorGuiIconButtonSize();
@@ -8886,6 +8898,8 @@ bool VerifyEffectsTabBarFitAtResolution(float displayW, float displayH)
         const ImVec2 trashMax = ImGui::GetItemRectMax();
         ok &= Check(trashMax.x <= rowStartX + rowAvail + 1.0f,
                     "unified Effects & VFX tab bar overflowed panel width");
+        ok &= Check(trashMax.y - rowStartY <= ImGui::GetFrameHeight() + 2.0f,
+                    "unified Effects & VFX tab bar unexpectedly wrapped to multiple rows");
 
         for (int32_t i = 0; i < kTabCount; ++i)
         {
@@ -12145,6 +12159,220 @@ bool TestSteamDiscoveryAndBrowserLabels()
            CheckQuakeFlavorSelectionAndAdapterHook();
 }
 
+bool VerifySwitchModLabelCase(const std::vector<std::string> &dirs,
+                              const std::vector<std::string> &expected, const char *caseName)
+{
+    const std::vector<std::string> actual = FormatEditorSwitchModLabels(dirs);
+    if (!Check(actual.size() == expected.size(), caseName))
+    {
+        return false;
+    }
+    for (size_t i = 0; i < expected.size(); ++i)
+    {
+        if (!Check(actual[i] == expected[i], caseName))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestFormatEditorSwitchModLabels()
+{
+    return VerifySwitchModLabelCase(
+               { "/games/Quake/ad", "/games/Quake/dopa", "/games/Quake/mg1" },
+               { "ad", "dopa", "mg1" }, "unique mod names") &&
+           VerifySwitchModLabelCase(
+               { "/steam/Quake/id1", "/steam/Quake/hipnotic", "/steam/Quake/rerelease/id1",
+                 "/steam/Quake/rerelease/hipnotic", "/steam/Quake/rerelease/mg1" },
+               { "id1 (Quake)", "hipnotic (Quake)", "id1 (rerelease)", "hipnotic (rerelease)",
+                 "mg1" },
+               "steam Quake + rerelease mod names") &&
+           VerifySwitchModLabelCase(
+               { "/work/a/build/id1", "/work/b/build/id1" },
+               { "id1 (a/build)", "id1 (b/build)" }, "matching parent mod names") &&
+           VerifySwitchModLabelCase(
+               { "/steam/Quake/ID1", "/steam/Quake/rerelease/id1" },
+               { "ID1 (Quake)", "id1 (rerelease)" }, "case-insensitive mod names");
+}
+
+bool VerifyLightTabPredicates()
+{
+    for (int32_t tab = 0; tab < int32_t(EditorLightTab::Count); ++tab)
+    {
+        const auto tabEnum = static_cast<EditorLightTab>(tab);
+        const bool expectSel = (tabEnum == EditorLightTab::Entity || tabEnum == EditorLightTab::Custom);
+        const bool expectGi = (tabEnum == EditorLightTab::LocalGi);
+        if (!Check(IsEditorLightSelectionTab(tab) == expectSel &&
+                       IsEditorLightLocalGiTab(tab) == expectGi,
+                   "Light Editor tab predicate mismatch"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyLightTabBarLayoutAtResolution(float displayW, float displayH)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(displayW, displayH);
+    EditorGuiApplyStyle(displayW, displayH);
+    ImGui::NewFrame();
+
+    bool ok = EditorGuiBeginPanel("LIGHT EDITOR", displayW, displayH);
+    if (ok)
+    {
+        const ImGuiStyle &style = ImGui::GetStyle();
+        const ImVec2 startPos = ImGui::GetCursorScreenPos();
+        const float rowAvail = ImGui::GetContentRegionAvail().x;
+        const float frameH = ImGui::GetFrameHeight();
+        int32_t activeTab = int32_t(EditorLightTab::Global);
+        bool resetClicked = false;
+        EditorGuiTabs(kEditorLightTabLabels, int32_t(EditorLightTab::Count), &activeTab, true,
+                      &resetClicked, "Reset");
+        const ImVec2 endMax = ImGui::GetItemRectMax();
+        const float totalH = endMax.y - startPos.y;
+        const float row0H = std::max(frameH, EditorGuiIconButtonSize());
+        const float maxTwoRowH = row0H + style.ItemSpacing.y + frameH + 2.0f;
+        ok &= Check(endMax.x <= startPos.x + rowAvail + 1.0f,
+                    "Light Editor tab bar overflowed panel width");
+        ok &= Check(totalH > frameH * 1.5f && totalH <= maxTwoRowH,
+                    "Light Editor 7-tab bar should wrap cleanly into 2 balanced rows");
+    }
+    EditorGuiEndPanel();
+    ImGui::Render();
+    return ok;
+}
+
+void MutateAllLightTabDomains(EditorRenderSettings &s, EditorSunState &sun)
+{
+    s.brightness = 2.2f;
+    s.restirGi = true;
+    s.ssdo = false;
+    s.tonemapWhite = 12.0f;
+    s.hdrPeakNits = 1600.0f;
+
+    s.skyType = QR_SKY_TYPE_CUBEMAP;
+    s.skyScale = 3.5f;
+    s.sunDiscScale = 9.0f;
+    s.starsEnabled = false;
+    s.planetEnabled = true;
+    sun.enabled = true;
+    sun.pitch = 110.0f;
+
+    s.clouds = false;
+    s.cloudsCoverage = 0.85f;
+    s.cirrusEnabled = true;
+    s.godRays = false;
+    s.lightShafts = false;
+    s.fogEnabled = true;
+    s.fogDensity = 0.42f;
+}
+
+bool IsGlobalDomainBaseline(const EditorRenderSettings &s, const EditorRenderSettings &base)
+{
+    return Near(s.brightness, base.brightness) && s.restirGi == base.restirGi &&
+           s.ssdo == base.ssdo && Near(s.tonemapWhite, base.tonemapWhite) &&
+           Near(s.hdrPeakNits, base.hdrPeakNits);
+}
+
+bool IsGlobalDomainMutated(const EditorRenderSettings &s)
+{
+    return Near(s.brightness, 2.2f) && s.restirGi && !s.ssdo &&
+           Near(s.tonemapWhite, 12.0f) && Near(s.hdrPeakNits, 1600.0f);
+}
+
+bool IsSkySunDomainBaseline(const EditorRenderSettings &s, const EditorRenderSettings &base,
+                            const EditorSunState &sun, const EditorSunState &baseSun)
+{
+    return s.skyType == base.skyType && Near(s.skyScale, base.skyScale) &&
+           Near(s.sunDiscScale, base.sunDiscScale) && s.starsEnabled == base.starsEnabled &&
+           s.planetEnabled == base.planetEnabled && sun == baseSun;
+}
+
+bool IsSkySunDomainMutated(const EditorRenderSettings &s, const EditorSunState &sun)
+{
+    return s.skyType == QR_SKY_TYPE_CUBEMAP && Near(s.skyScale, 3.5f) &&
+           Near(s.sunDiscScale, 9.0f) && !s.starsEnabled && s.planetEnabled &&
+           sun.enabled && Near(sun.pitch, 110.0f);
+}
+
+bool IsCloudsFogDomainBaseline(const EditorRenderSettings &s, const EditorRenderSettings &base)
+{
+    return s.clouds == base.clouds && Near(s.cloudsCoverage, base.cloudsCoverage) &&
+           s.cirrusEnabled == base.cirrusEnabled && s.godRays == base.godRays &&
+           s.lightShafts == base.lightShafts && s.fogEnabled == base.fogEnabled &&
+           Near(s.fogDensity, base.fogDensity);
+}
+
+bool IsCloudsFogDomainMutated(const EditorRenderSettings &s)
+{
+    return !s.clouds && Near(s.cloudsCoverage, 0.85f) && s.cirrusEnabled && !s.godRays &&
+           !s.lightShafts && s.fogEnabled && Near(s.fogDensity, 0.42f);
+}
+
+bool VerifyScopedLightTabResets()
+{
+    const EditorRenderSettings base;
+    const EditorSunState baseSun;
+
+    EditorRenderSettings s = base;
+    EditorSunState sun = baseSun;
+    MutateAllLightTabDomains(s, sun);
+    ResetEditorGlobalLightingSettings(s, base);
+    const bool globalResetOk =
+        Check(IsGlobalDomainBaseline(s, base), "Global reset failed") &&
+        Check(IsSkySunDomainMutated(s, sun), "Global reset clobbered Sky & Sun") &&
+        Check(IsCloudsFogDomainMutated(s), "Global reset clobbered Clouds & Fog");
+
+    s = base;
+    sun = baseSun;
+    MutateAllLightTabDomains(s, sun);
+    ResetEditorSkySunSettings(s, base, sun, baseSun);
+    const bool skySunResetOk =
+        Check(IsSkySunDomainBaseline(s, base, sun, baseSun), "Sky & Sun reset failed") &&
+        Check(IsGlobalDomainMutated(s), "Sky & Sun reset clobbered Global") &&
+        Check(IsCloudsFogDomainMutated(s), "Sky & Sun reset clobbered Clouds & Fog");
+
+    s = base;
+    sun = baseSun;
+    MutateAllLightTabDomains(s, sun);
+    ResetEditorCloudsFogSettings(s, base);
+    const bool cloudsFogResetOk =
+        Check(IsCloudsFogDomainBaseline(s, base), "Clouds & Fog reset failed") &&
+        Check(IsGlobalDomainMutated(s), "Clouds & Fog reset clobbered Global") &&
+        Check(IsSkySunDomainMutated(s, sun), "Clouds & Fog reset clobbered Sky & Sun");
+
+    return globalResetOk && skySunResetOk && cloudsFogResetOk;
+}
+
+bool TestLightEditorTabsAndScopedReset()
+{
+    if (!VerifyLightTabPredicates() || !VerifyScopedLightTabResets())
+    {
+        return false;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    return VerifyLightTabBarLayoutAtResolution(1280.0f, 720.0f) &&
+           VerifyLightTabBarLayoutAtResolution(1920.0f, 1080.0f) &&
+           VerifyLightTabBarLayoutAtResolution(2560.0f, 1440.0f) &&
+           VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
+}
+
 } // namespace
 
 int main()
@@ -12228,6 +12456,8 @@ int main()
         TestCastAreaLightDisablesNestedDtalSettings,
         TestMapLightGroupEditAllProperties,
         TestSteamDiscoveryAndBrowserLabels,
+        TestFormatEditorSwitchModLabels,
+        TestLightEditorTabsAndScopedReset,
     };
 
     for (TestFn test : kTests)

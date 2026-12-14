@@ -32,6 +32,40 @@ enum class EditorWorkspaceMode : uint8_t
     Decorations = 4,
 };
 
+// Tab indices inside the Light Editor workspace mode.
+enum class EditorLightTab : int32_t
+{
+    Entity = 0,
+    Custom = 1,
+    Global = 2,
+    SkySun = 3,
+    CloudsFog = 4,
+    LocalGi = 5,
+    System = 6,
+    Count = 7,
+};
+
+inline constexpr const char *kEditorLightTabLabels[static_cast<size_t>(EditorLightTab::Count)] = {
+    "Entity",
+    "Custom",
+    "Global",
+    "Sky & Sun",
+    "Clouds & Fog",
+    "Local GI",
+    "System",
+};
+
+constexpr bool IsEditorLightSelectionTab(int32_t tab)
+{
+    return tab == static_cast<int32_t>(EditorLightTab::Entity) ||
+           tab == static_cast<int32_t>(EditorLightTab::Custom);
+}
+
+constexpr bool IsEditorLightLocalGiTab(int32_t tab)
+{
+    return tab == static_cast<int32_t>(EditorLightTab::LocalGi);
+}
+
 // Unified tab indices inside the Effects & VFX workspace mode.
 enum class EditorEffectsTab : int32_t
 {
@@ -103,11 +137,22 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         int32_t tabIndex;
     };
     static constexpr InitialTabSpec kSpecs[] = {
-        { "Entity", EditorWorkspaceMode::Light, 0 },
-        { "Custom", EditorWorkspaceMode::Light, 1 },
-        { "Global", EditorWorkspaceMode::Light, 2 },
-        { "LocalGI", EditorWorkspaceMode::Light, 4 },
-        { "LocalVolumes", EditorWorkspaceMode::Light, 4 },
+        { "Entity", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::Entity) },
+        { "Custom", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::Custom) },
+        { "Global", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::Global) },
+        { "Sky", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::SkySun) },
+        { "Sun", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::SkySun) },
+        { "SkySun", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::SkySun) },
+        { "SkyAndSun", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::SkySun) },
+        { "Cosmic", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::SkySun) },
+        { "Clouds", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::CloudsFog) },
+        { "CloudsFog", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::CloudsFog) },
+        { "Volumetrics", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::CloudsFog) },
+        { "Atmosphere", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::CloudsFog) },
+        { "Fog", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::CloudsFog) },
+        { "LocalGI", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
+        { "LocalVolumes", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
+        { "LightSystem", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::System) },
         { "Models", EditorWorkspaceMode::Material, 1 },
         { "MDL", EditorWorkspaceMode::Material, 1 },
         { "Entities", EditorWorkspaceMode::Material, 2 },

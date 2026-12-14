@@ -95,7 +95,8 @@ bool IconButton(const char *faGlyph, const char *fallbackAscii, const char *idSu
                 ImVec4 textColor, const char *tooltip, bool allowWhenDisabled = false)
 {
     const std::string label = MakeIconButtonLabel(faGlyph, fallbackAscii, idSuffix);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(0.0f, ImGui::GetStyle().FramePadding.y));
     ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_Text, textColor);
     const bool clicked = ImGui::Button(label.c_str(), size);
@@ -786,6 +787,125 @@ void EditorGuiEndScroll()
     ImGui::EndChild();
 }
 
+namespace
+{
+
+std::vector<float> ComputeTabMinWidths(const char *const *labels, int32_t count)
+{
+    const ImGuiStyle &style = ImGui::GetStyle();
+    const float minW = Scaled(50.0f);
+    std::vector<float> widths(static_cast<size_t>(count), minW);
+    for (int32_t i = 0; i < count; ++i)
+    {
+        const float textW =
+            (labels != nullptr && labels[i] != nullptr) ? ImGui::CalcTextSize(labels[i], nullptr, true).x : 0.0f;
+        widths[static_cast<size_t>(i)] =
+            std::max(minW, textW + style.FramePadding.x * 2.0f + Scaled(4.0f));
+    }
+    return widths;
+}
+
+int32_t TabRowColumnCount(int32_t totalTabs, int32_t rowCount, int32_t rowIndex)
+{
+    const int32_t base = totalTabs / rowCount;
+    const int32_t extra = totalTabs % rowCount;
+    return base + (rowIndex < extra ? 1 : 0);
+}
+
+bool TabsFitInRows(const std::vector<float> &minWidths, int32_t rowCount,
+                   float row0Avail, float totalAvail, float spacing)
+{
+    const int32_t count = static_cast<int32_t>(minWidths.size());
+    int32_t offset = 0;
+    for (int32_t row = 0; row < rowCount; ++row)
+    {
+        const int32_t cols = TabRowColumnCount(count, rowCount, row);
+        const float avail = (row == 0) ? row0Avail : totalAvail;
+        const float tabW =
+            (cols > 0) ? (avail - spacing * float(cols - 1)) / float(cols) : avail;
+        if (tabW < Scaled(50.0f))
+        {
+            return false;
+        }
+        for (int32_t j = 0; j < cols; ++j)
+        {
+            const size_t idx = static_cast<size_t>(offset) + static_cast<size_t>(j);
+            if (minWidths[idx] > tabW + 0.5f)
+            {
+                return false;
+            }
+        }
+        offset += cols;
+    }
+    return true;
+}
+
+int32_t ComputeTabRowCount(const std::vector<float> &minWidths, float row0Avail,
+                           float totalAvail, float spacing)
+{
+    const int32_t count = static_cast<int32_t>(minWidths.size());
+    for (int32_t rows = 1; rows <= count; ++rows)
+    {
+        if (TabsFitInRows(minWidths, rows, row0Avail, totalAvail, spacing))
+        {
+            return rows;
+        }
+    }
+    return std::max<int32_t>(1, count);
+}
+
+bool DrawTabButton(const char *label, int32_t index, float width, int32_t *activeIndex)
+{
+    const bool active = *activeIndex == index;
+    if (active)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(60, 114, 178));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(74, 132, 198));
+    }
+    const bool clicked = ImGui::Button(label != nullptr ? label : "", ImVec2(width, 0.0f));
+    if (active)
+    {
+        ImGui::PopStyleColor(2);
+    }
+    if (clicked)
+    {
+        *activeIndex = index;
+    }
+    return clicked;
+}
+
+void DrawTabsResetTrashButton(float trashSize, const char *resetTooltip, bool *outResetClicked)
+{
+    if (IconButton(kFaTrash, "X", "##TabResetTrash", ImVec2(trashSize, trashSize),
+                   ColorU8(236, 178, 118), resetTooltip) &&
+        outResetClicked != nullptr)
+    {
+        *outResetClicked = true;
+    }
+}
+
+bool DrawTabRow(const char *const *labels, int32_t offset, int32_t cols, float avail,
+                float spacing, int32_t *activeIndex)
+{
+    const float tabW =
+        cols > 0 ? std::max(Scaled(50.0f), (avail - spacing * float(cols - 1)) / float(cols))
+                 : avail;
+    bool changed = false;
+    for (int32_t j = 0; j < cols; ++j)
+    {
+        if (j > 0)
+        {
+            ImGui::SameLine();
+        }
+        const int32_t idx = offset + j;
+        const char *tabLabel = (labels != nullptr) ? labels[idx] : nullptr;
+        changed |= DrawTabButton(tabLabel, idx, tabW, activeIndex);
+    }
+    return changed;
+}
+
+} // namespace
+
 bool EditorGuiTabs(const char *const *labels, int32_t count, int32_t *activeIndex,
                    bool showResetTrash, bool *outResetClicked, const char *resetTooltip)
 {
@@ -796,44 +916,33 @@ bool EditorGuiTabs(const char *const *labels, int32_t count, int32_t *activeInde
 
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float trashSize = showResetTrash ? EditorGuiIconButtonSize() : 0.0f;
-    const float avail = ImGui::GetContentRegionAvail().x - (showResetTrash ? (trashSize + spacing) : 0.0f);
-    const float tabW = count > 0 ? std::max(Scaled(50.0f), (avail - spacing * float(count - 1)) / float(count)) : avail;
-    bool changed = false;
-
-    for (int32_t i = 0; i < count; ++i)
+    const float totalAvail = ImGui::GetContentRegionAvail().x;
+    const float row0Avail = totalAvail - (showResetTrash ? (trashSize + spacing) : 0.0f);
+    if (count <= 0)
     {
-        if (i > 0)
+        if (showResetTrash)
+        {
+            DrawTabsResetTrashButton(trashSize, resetTooltip, outResetClicked);
+        }
+        return false;
+    }
+
+    const std::vector<float> minWidths = ComputeTabMinWidths(labels, count);
+    const int32_t rowCount = ComputeTabRowCount(minWidths, row0Avail, totalAvail, spacing);
+    bool changed = false;
+    int32_t offset = 0;
+    for (int32_t row = 0; row < rowCount; ++row)
+    {
+        const int32_t cols = TabRowColumnCount(count, rowCount, row);
+        const float avail = (row == 0) ? row0Avail : totalAvail;
+        changed |= DrawTabRow(labels, offset, cols, avail, spacing, activeIndex);
+        if (row == 0 && showResetTrash)
         {
             ImGui::SameLine();
+            DrawTabsResetTrashButton(trashSize, resetTooltip, outResetClicked);
         }
-        const bool active = *activeIndex == i;
-        if (active)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(60, 114, 178));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(74, 132, 198));
-        }
-        if (ImGui::Button(labels[i], ImVec2(tabW, 0.0f)))
-        {
-            *activeIndex = i;
-            changed = true;
-        }
-        if (active)
-        {
-            ImGui::PopStyleColor(2);
-        }
+        offset += cols;
     }
-
-    if (showResetTrash)
-    {
-        ImGui::SameLine();
-        if (IconButton(kFaTrash, "X", "##TabResetTrash", ImVec2(trashSize, trashSize),
-                       ColorU8(236, 178, 118), resetTooltip) &&
-            outResetClicked != nullptr)
-        {
-            *outResetClicked = true;
-        }
-    }
-
     return changed;
 }
 

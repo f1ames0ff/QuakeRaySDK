@@ -136,3 +136,8 @@ std::string FindEditorDefaultGameDirectory();
 
 // Formats a directory/file browser entry label ("name/" for directories, "name" for files).
 std::string FormatEditorBrowserEntryLabel(const std::string &name, bool isDir);
+
+// Formats display labels for discovered mod directories. Unique folder names stay unadorned
+// (e.g. "ad"), while case-insensitive duplicates are disambiguated by ancestor path segments
+// (e.g. "id1 (Quake)", "id1 (rerelease)", or "id1 (a/build)" if parents also match).
+std::vector<std::string> FormatEditorSwitchModLabels(const std::vector<std::string> &modDirs);

@@ -3588,7 +3588,7 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
     }
     if (m_editorMode == EditorMode::Light)
     {
-        if (m_lightTab == 4)
+        if (IsEditorLightLocalGiTab(m_lightTab))
         {
             if (BeginLocalVolumeGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
             {
@@ -3614,7 +3614,7 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
         return;
     }
 
-    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
+    if (m_editorMode == EditorMode::Light && IsEditorLightLocalGiTab(m_lightTab))
     {
         return;
     }
@@ -5145,7 +5145,7 @@ void EditorApp::PasteCopiedLights()
     m_selectedLights.clear();
     m_selectedCustomLights = std::move(newIndices);
     m_selectedCustomLight = m_selectedCustomLights.back();
-    m_lightTab = 1;
+    m_lightTab = static_cast<int32_t>(EditorLightTab::Custom);
 
     const EditorLight &last = m_customLights[size_t(m_selectedCustomLight)];
     m_hasPickPoint = true;
@@ -5469,15 +5469,15 @@ void EditorApp::CommitMarqueeSelection()
 
     if (m_selectedLights.empty() && !m_selectedCustomLights.empty())
     {
-        m_lightTab = 1;
+        m_lightTab = static_cast<int32_t>(EditorLightTab::Custom);
     }
     else if (!m_selectedLights.empty() && m_selectedCustomLights.empty())
     {
-        m_lightTab = 0;
+        m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
     }
-    else if (m_lightTab == 2)
+    else if (!IsEditorLightSelectionTab(m_lightTab))
     {
-        m_lightTab = 0;
+        m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
     }
 
     if (const EditorLight *first = SelectedLight())
@@ -5622,7 +5622,7 @@ bool EditorApp::DispatchModeSpecificHover()
         }
         return true;
     }
-    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
+    if (m_editorMode == EditorMode::Light && IsEditorLightLocalGiTab(m_lightTab))
     {
         UpdateLocalVolumesHover();
         return true;
@@ -11532,7 +11532,7 @@ void EditorApp::GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId,
         if (switchToLightMode)
         {
             m_editorMode = EditorMode::Light;
-            m_lightTab = 0;
+            m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
         }
     }
 

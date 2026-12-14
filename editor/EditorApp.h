@@ -604,7 +604,10 @@ private:
     void DrawMultiSelectedLightsInspector();
     void DrawMultiSelectedEmitterFields(const std::vector<int32_t> &emitterIndices);
     void DrawLightEditorCustomTab();
+    void DrawSkyScopeOverrideCheckbox();
     void DrawLightEditorGlobalTab();
+    void DrawLightEditorSkySunTab();
+    void DrawLightEditorCloudsFogTab();
     void DrawEffectsEditorPanel();
     void ResetActiveEffectsTab();
     void DrawEffectsVolumesTab();
@@ -832,7 +835,7 @@ private:
     bool m_choosingMode = true;
     EditorMode m_editorMode = EditorMode::Material;
     int32_t m_materialTab = 0;
-    int32_t m_lightTab = 0;
+    int32_t m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
     int32_t m_effectsTab = 0;
     int32_t m_selectedParticleEmitter = -1;
     int32_t m_selectedVectorField = -1;

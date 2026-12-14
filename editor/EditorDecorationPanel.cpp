@@ -1771,7 +1771,7 @@ void EditorApp::DrawSelectedDecorationSceneLinks(const EditorModelDecoration &de
         {
             SelectLight(attachedLightIdx, false);
             m_editorMode = EditorMode::Light;
-            m_lightTab = 0;
+            m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
         }
         else
         {

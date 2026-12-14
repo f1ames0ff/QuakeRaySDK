@@ -1500,3 +1500,136 @@ void ApplyEditorCosmicPresetToCustom(int32_t presetIndex, EditorRenderSettings &
         }
     }
 }
+
+void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRenderSettings &src)
+{
+    dst.truelight = src.truelight;
+    dst.modelLights = src.modelLights;
+    dst.levelLights = src.levelLights;
+    dst.lightGrid = src.lightGrid;
+    dst.restir = src.restir;
+    dst.brightness = src.brightness;
+    dst.globalLightMult = src.globalLightMult;
+    dst.emissionMapBoost = src.emissionMapBoost;
+    dst.emissionLightIntensity = src.emissionLightIntensity;
+    dst.restirCandidates = src.restirCandidates;
+
+    dst.restirGi = src.restirGi;
+    dst.lightVolume = src.lightVolume;
+    dst.lightVolumeRays = src.lightVolumeRays;
+    dst.lightVolumeWeight = src.lightVolumeWeight;
+    dst.radianceCache = src.radianceCache;
+    dst.radianceCacheSplit = src.radianceCacheSplit;
+    dst.radianceCacheCellSize = src.radianceCacheCellSize;
+    dst.radianceCacheLodDistance = src.radianceCacheLodDistance;
+    dst.radianceCacheAge = src.radianceCacheAge;
+    dst.transparencyFroxel = src.transparencyFroxel;
+    dst.transparencyFroxelQuality = src.transparencyFroxelQuality;
+    dst.transparencyFroxelBlend = src.transparencyFroxelBlend;
+    dst.finalGather = src.finalGather;
+    dst.finalGatherQuality = src.finalGatherQuality;
+    dst.ssdo = src.ssdo;
+    dst.ssdoStrength = src.ssdoStrength;
+    dst.ssdoRadius = src.ssdoRadius;
+    dst.asyncCompute = src.asyncCompute;
+
+    dst.tonemapType = src.tonemapType;
+    dst.autoExposure = src.autoExposure;
+    dst.exposureBias = src.exposureBias;
+    dst.tonemapWhite = src.tonemapWhite;
+    dst.tonemapChroma = src.tonemapChroma;
+    dst.tonemapDesat = src.tonemapDesat;
+    dst.tonemapMaxLog = src.tonemapMaxLog;
+    dst.tonemapMinLog = src.tonemapMinLog;
+
+    dst.hdrDisplayMode = src.hdrDisplayMode;
+    dst.hdrPeakNits = src.hdrPeakNits;
+    dst.hdrPaperWhiteNits = src.hdrPaperWhiteNits;
+}
+
+void ResetEditorSkySunSettings(EditorRenderSettings &dst, const EditorRenderSettings &src,
+                               EditorSunState &dstSun, const EditorSunState &srcSun)
+{
+    dst.skyType = src.skyType;
+    dst.skyScale = src.skyScale;
+    dst.skyBrightness = src.skyBrightness;
+    dst.skyLightMultiplier = src.skyLightMultiplier;
+    std::copy_n(src.skyColor, 3, dst.skyColor);
+    dst.atmosphereDensity = src.atmosphereDensity;
+    dst.atmosphereMie = src.atmosphereMie;
+    dst.atmosphereOzone = src.atmosphereOzone;
+    dst.skyAmbientLod = src.skyAmbientLod;
+    dst.skyNee = src.skyNee;
+
+    dstSun = srcSun;
+    dst.sunDiscScale = src.sunDiscScale;
+    std::copy_n(src.sunColor, 3, dst.sunColor);
+    dst.sunDiscSize = src.sunDiscSize;
+
+    dst.timeOfDayEnable = src.timeOfDayEnable;
+    dst.timeOfDay = src.timeOfDay;
+    dst.timeOfDaySpeed = src.timeOfDaySpeed;
+    dst.skyLatitude = src.skyLatitude;
+    dst.skyAzimuth = src.skyAzimuth;
+    dst.starsEnabled = src.starsEnabled;
+    dst.starDensity = src.starDensity;
+    dst.starIntensity = src.starIntensity;
+    dst.moonIntensity = src.moonIntensity;
+    std::copy_n(src.moonColor, 3, dst.moonColor);
+    dst.moonSize = src.moonSize;
+    dst.moonPhase = src.moonPhase;
+
+    dst.cosmicPreset = src.cosmicPreset;
+    dst.cosmicStyle = src.cosmicStyle;
+    dst.cosmicIntensity = src.cosmicIntensity;
+    dst.cosmicSeed = src.cosmicSeed;
+    dst.cosmicScale = src.cosmicScale;
+    std::copy_n(src.cosmicColor1, 3, dst.cosmicColor1);
+    std::copy_n(src.cosmicColor2, 3, dst.cosmicColor2);
+    dst.spaceFactor = src.spaceFactor;
+
+    dst.planetEnabled = src.planetEnabled;
+    dst.planetType = src.planetType;
+    dst.planetSize = src.planetSize;
+    dst.planetPitch = src.planetPitch;
+    dst.planetYaw = src.planetYaw;
+    dst.planetRings = src.planetRings;
+    dst.planetRingTilt = src.planetRingTilt;
+}
+
+void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderSettings &src)
+{
+    dst.clouds = src.clouds;
+    std::copy_n(src.cloudsColor, 3, dst.cloudsColor);
+    dst.cloudsAlpha = src.cloudsAlpha;
+    dst.cloudsCoverage = src.cloudsCoverage;
+    dst.cloudsDensity = src.cloudsDensity;
+    dst.cloudsSpeed = src.cloudsSpeed;
+    dst.cloudsQuality = src.cloudsQuality;
+    dst.cloudsHeight = src.cloudsHeight;
+    dst.cloudsThickness = src.cloudsThickness;
+    dst.cloudsScale = src.cloudsScale;
+    dst.cloudsType = src.cloudsType;
+    dst.cloudsDetail = src.cloudsDetail;
+    dst.cloudsSoftness = src.cloudsSoftness;
+    dst.cloudsSilverLining = src.cloudsSilverLining;
+
+    dst.cirrusEnabled = src.cirrusEnabled;
+    dst.cirrusCoverage = src.cirrusCoverage;
+    dst.cirrusDensity = src.cirrusDensity;
+    dst.cirrusHeight = src.cirrusHeight;
+    dst.cirrusSpeed = src.cirrusSpeed;
+
+    dst.godRays = src.godRays;
+    dst.godRaysIntensity = src.godRaysIntensity;
+    dst.godRaysSkyThreshold = src.godRaysSkyThreshold;
+    dst.godRaysQuality = src.godRaysQuality;
+
+    dst.lightShafts = src.lightShafts;
+    dst.lightShaftsIntensity = src.lightShaftsIntensity;
+    dst.lightShaftsResolution = src.lightShaftsResolution;
+
+    dst.fogEnabled = src.fogEnabled;
+    std::copy_n(src.fogColor, 3, dst.fogColor);
+    dst.fogDensity = src.fogDensity;
+}

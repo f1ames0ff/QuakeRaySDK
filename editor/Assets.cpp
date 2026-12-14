@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -1690,4 +1691,138 @@ std::string FindEditorDefaultGameDirectory()
 std::string FormatEditorBrowserEntryLabel(const std::string &name, bool isDir)
 {
     return isDir ? (name + "/") : name;
+}
+
+namespace
+{
+
+void SplitModDirPath(const std::string &modDir, std::string &outName,
+                     std::vector<std::string> &outAncestors)
+{
+    std::string trimmed = modDir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
+    {
+        if (trimmed.size() == 3 && trimmed[1] == ':')
+        {
+            break;
+        }
+        trimmed.pop_back();
+    }
+
+    const std::filesystem::path norm = std::filesystem::path(trimmed).lexically_normal();
+    outName = norm.filename().string();
+    if (outName.empty())
+    {
+        outName = modDir;
+    }
+
+    outAncestors.clear();
+    std::filesystem::path cur = norm.parent_path();
+    while (!cur.empty() && cur != cur.root_path())
+    {
+        const std::string seg = cur.filename().string();
+        if (!seg.empty() && seg != ".")
+        {
+            outAncestors.push_back(seg);
+        }
+        const std::filesystem::path next = cur.parent_path();
+        if (next == cur)
+        {
+            break;
+        }
+        cur = next;
+    }
+}
+
+std::string BuildModAncestorSuffix(const std::vector<std::string> &ancestors, size_t depth)
+{
+    if (depth == 0 || ancestors.empty())
+    {
+        return {};
+    }
+    const size_t count = std::min(depth, ancestors.size());
+    std::string suffix;
+    for (size_t i = count; i > 0; --i)
+    {
+        if (!suffix.empty())
+        {
+            suffix.push_back('/');
+        }
+        suffix += ancestors[i - 1];
+    }
+    return suffix;
+}
+
+void DisambiguateModLabelGroup(const std::vector<size_t> &group,
+                               const std::vector<std::string> &names,
+                               const std::vector<std::vector<std::string>> &ancestors,
+                               std::vector<std::string> &outLabels)
+{
+    if (group.size() == 1)
+    {
+        outLabels[group[0]] = names[group[0]];
+        return;
+    }
+
+    std::vector<size_t> depths(group.size(), 1u);
+    for (;;)
+    {
+        std::unordered_map<std::string, size_t> suffixCounts;
+        std::vector<std::string> keys(group.size());
+        for (size_t k = 0; k < group.size(); ++k)
+        {
+            keys[k] = LowerString(BuildModAncestorSuffix(ancestors[group[k]], depths[k]));
+            ++suffixCounts[keys[k]];
+        }
+
+        bool expanded = false;
+        for (size_t k = 0; k < group.size(); ++k)
+        {
+            if (suffixCounts[keys[k]] > 1 && depths[k] < ancestors[group[k]].size())
+            {
+                ++depths[k];
+                expanded = true;
+            }
+        }
+        if (!expanded)
+        {
+            break;
+        }
+    }
+
+    for (size_t k = 0; k < group.size(); ++k)
+    {
+        const size_t idx = group[k];
+        const std::string suffix = BuildModAncestorSuffix(ancestors[idx], depths[k]);
+        outLabels[idx] = suffix.empty() ? names[idx] : (names[idx] + " (" + suffix + ")");
+    }
+}
+
+} // namespace
+
+std::vector<std::string> FormatEditorSwitchModLabels(const std::vector<std::string> &modDirs)
+{
+    if (modDirs.empty())
+    {
+        return {};
+    }
+
+    std::vector<std::string> names(modDirs.size());
+    std::vector<std::vector<std::string>> ancestors(modDirs.size());
+    std::unordered_map<std::string, std::vector<size_t>> groups;
+    groups.reserve(modDirs.size());
+
+    for (size_t i = 0; i < modDirs.size(); ++i)
+    {
+        SplitModDirPath(modDirs[i], names[i], ancestors[i]);
+        groups[LowerString(names[i])].push_back(i);
+    }
+
+    std::vector<std::string> outLabels(modDirs.size());
+    for (const auto &[key, group] : groups)
+    {
+        (void)key;
+        DisambiguateModLabelGroup(group, names, ancestors, outLabels);
+    }
+    return outLabels;
 }

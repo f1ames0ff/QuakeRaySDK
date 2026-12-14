@@ -476,3 +476,9 @@ float EvaluateEditorLightStyle(int32_t styleIndex, double timeSeconds);
 
 // Copies one built-in cosmic preset (`1..5`) into Custom settings fields and resets `cosmicPreset` to 0.
 void ApplyEditorCosmicPresetToCustom(int32_t presetIndex, EditorRenderSettings &settings);
+
+// Scoped resets for the split Light Editor tabs: each copies only the fields authored on its tab.
+void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
+void ResetEditorSkySunSettings(EditorRenderSettings &dst, const EditorRenderSettings &src,
+                               EditorSunState &dstSun, const EditorSunState &srcSun);
+void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
