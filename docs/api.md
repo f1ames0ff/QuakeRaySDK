@@ -11,7 +11,7 @@ with [embedding.md](embedding.md) for a walkthrough and use
 The [host feature matrix](host-feature-matrix.md) links the focused guides for
 sun/god rays, lights/DTAL/NEE, GI/ReSTIR/denoiser and other frame blocks.
 
-Current API version: `QR_API_VERSION 1.11.0000`.
+Current API version: `QR_API_VERSION 1.12.0000`.
 
 The package is source-level: rebuild the host and SDK together when updating.
 `QR_API_VERSION`, `QR_SPATIAL_CONVENTION_VERSION` and the in/out
@@ -422,7 +422,7 @@ owns all output images. Optional pointer blocks select rendering features:
 | `QrDrawFrameTexturesParams` | Normal strength, material sampling (`samplerMipmapMode`: trilinear linear / bilinear nearest; `samplerAnisotropy`: `0` = default 16x clamped to device limit, `1` = off, `2/4/8/16`), emission and light-style behavior. |
 | `QrDrawFrameLevelFogParams` | Global level fog color and density. |
 | `QrDrawFrameDebugParams` | Diagnostic visualization flags. |
-| `QrDrawFramePostEffectsParams` | Wipe, radial/motion blur, tint, bloom, spherical lens flare, HDR distortion, color grading, sharpen, DOF, vignette, film grain, local exposure and gameplay effects. |
+| `QrDrawFramePostEffectsParams` | Wipe, radial/motion blur, tint, bloom, HDR distortion, color grading, sharpen, DOF, vignette, film grain, local exposure and gameplay effects. |
 
 Pass `nullptr` for optional blocks to use renderer defaults. The SDK does not
 retain these pointers after `qrDrawFrame`.
@@ -443,7 +443,6 @@ retain these pointers after `qrDrawFrame`.
 | Function / block | Purpose |
 |---|---|
 | `qrUploadDistortions` | Upload per-frame 3D `QrDistortionPrimitive` emitters (`QR_DISTORTION_TYPE_HEAT_HAZE`, `QR_DISTORTION_TYPE_SHOCKWAVE`, `QR_DISTORTION_TYPE_VORTEX`), cleared on `qrStartFrame`. |
-| `QrPostEffectsLensFlareParams` | Spherical cinema-optics lens flare (`pLensFlare`): HDR threshold/knee, center exclusion, edge fade, peripheral coated ghosts, circular rim arc, veiling glare, chromatic dispersion, optional anamorphic streak and quality tier. |
 | `QrPostEffectsDistortionParams` | HDR refraction post-pass (`pDistortion`): scales heat haze, shockwave, vortex, chromatic dispersion, max pixel offset and quality; emits a per-pixel reactive mask for upscalers. |
 | `QrPostEffectsColorGradingParams` | Scene color grading (`pColorGrading`): temperature, tint, log-pivot contrast, saturation, vibrance and lift/gamma/gain. |
 | `QrPostEffectsMotionBlurParams` | Per-object and optional camera-motion velocity blur (`pMotionBlur`) with sample count, max pixel radius and first-person weapon toggle. |
@@ -456,7 +455,9 @@ mask consumed by FSR 3.1 (`QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3`) and Q2 TAAU
 (`CmQ2TAAU`) to suppress temporal ghosting over refracting pixels.
 
 `QrPostEffectCRT` and `QrDrawFramePostEffectsParams.pCRT` were removed in
-`1.08.0000`.
+`1.08.0000`. `QrPostEffectsLensFlareParams`,
+`QrDrawFramePostEffectsParams.pLensFlare`, and
+`QrComposePostGpuTimings.composeFlareMs` were removed in `1.12.0000`.
 
 ### Readback, screenshots and diagnostics
 

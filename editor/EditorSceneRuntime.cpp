@@ -2500,7 +2500,6 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     outFrameParams.postEffects.pVignette = &outFrameParams.vignette;
     outFrameParams.postEffects.pFilmGrain = &outFrameParams.filmGrain;
     outFrameParams.postEffects.pSharpen = &outFrameParams.sharpen;
-    outFrameParams.postEffects.pLensFlare = &outFrameParams.lensFlare;
     outFrameParams.postEffects.pColorGrading = &outFrameParams.colorGrading;
     outFrameParams.postEffects.pDistortion = &outFrameParams.distortion;
     outFrameParams.postEffects.pMotionBlur = &outFrameParams.motionBlur;

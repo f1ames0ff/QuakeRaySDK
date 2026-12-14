@@ -22,7 +22,6 @@
 #include "RhiDecalPass.h"
 #include "RhiDistortionPass.h"
 #include "RhiFsrPass.h"
-#include "RhiLensFlarePass.h"
 #include "RhiMotionBlurPass.h"
 #include "RhiPostEffectPass.h"
 #include "RhiRtComposePass.h"
@@ -1661,7 +1660,6 @@ void NvrhiFrameSkeleton::FillComposePostGpuTimings(QrComposePostGpuTimings &outT
     outTimings.composeAtrousMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_ATROUS];
     outTimings.composeOverlayMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_OVERLAY];
     outTimings.composeOpticalMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_OPTICAL];
-    outTimings.composeFlareMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_FLARE];
     outTimings.postFinishMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_FINISH];
     outTimings.postCopyMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_COPY];
 }
@@ -4840,7 +4838,6 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.pUniformBuffer = worldUniformBuffer.Get();
     composeInputs.postEffectParams = sky.postEffectParams;
     composeInputs.currentTime = uniform != nullptr ? uniform->time : sky.currentTime;
-    composeInputs.cameraAngle = sky.cameraAngle;
     composeInputs.pDistortionPrimitives = sky.distortionPrimitives;
     composeInputs.distortionPrimitiveCount = sky.distortionPrimitiveCount;
     composeInputs.pInvView = uniform != nullptr ? uniform->invView : nullptr;
@@ -5007,11 +5004,6 @@ void NvrhiFrameSkeleton::ReleaseOptionalEffectTargets()
     if (distortionPass != nullptr)
     {
         distortionPass->ReleaseTargets();
-    }
-
-    if (lensFlarePass != nullptr)
-    {
-        lensFlarePass->ReleaseTargets();
     }
 
     if (motionBlurPass != nullptr)

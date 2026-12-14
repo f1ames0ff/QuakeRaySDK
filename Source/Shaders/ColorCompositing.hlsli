@@ -93,18 +93,6 @@ float3 colorComposeBloom(float3 displayBase, float3 exposedBloom, float bloomStr
     return colorComposeScreen(displayBase, bloomLayer);
 }
 
-float3 colorComposeLensFlare(float3 displayBase, float3 exposedFlare, float flareScale)
-{
-    const float safeScale = isfinite(flareScale) ? max(flareScale, 0.0) : 0.0;
-    if (safeScale <= 0.0)
-    {
-        return colorLimitPreserveHue(displayBase, 1.0);
-    }
-
-    const float3 flareLayer = colorMapOpticalRadiance(exposedFlare * safeScale, 1.15, 0.08);
-    return colorComposeScreen(displayBase, flareLayer);
-}
-
 float3 colorApplyTint(float3 color, float3 tint, float amount)
 {
     return color * lerp((float3)1.0, colorLimitPreserveHue(tint, 1.0), saturate(amount));
@@ -140,22 +128,6 @@ float3 colorCompressGamutToWhite(float3 color, float limit)
 
     const float satScale = saturate((safeLimit - luma) / max(peak - luma, 1e-6));
     return clamp(lerp((float3)luma, clean, satScale), (float3)0.0, (float3)safeLimit);
-}
-
-float3 colorComposeLensFlareHdr(float3 baseColor, float3 exposedFlare, float flareScale, float displayLimit)
-{
-    const float safeLimit = isfinite(displayLimit) ? max(displayLimit, 1.0) : 1.0;
-    const float safeScale = isfinite(flareScale) ? max(flareScale, 0.0) : 0.0;
-    const float3 base = colorCompressGamutToWhite(baseColor, safeLimit);
-    if (safeScale <= 0.0)
-    {
-        return base;
-    }
-
-    const float3 flareLayer = colorMapOpticalRadiance(exposedFlare * safeScale, 1.15, 0.08) * safeLimit;
-    const float3 normBase = saturate(base / safeLimit);
-    const float3 normLayer = colorLimitPreserveHue(flareLayer / safeLimit, 1.0);
-    return (normBase + normLayer * ((float3)1.0 - normBase)) * safeLimit;
 }
 
 #endif

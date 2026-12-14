@@ -39,8 +39,7 @@ by the SDK.
 | GPU physics particles & vector fields | `qrSpawnParticleBurst`, `qrUploadParticleEmitters`, `qrResetGpuParticles`, `qrCreateVectorField`, `qrDestroyVectorField`, `qrSetVectorFieldVolumes` | Persistent GPU simulation with `RayQuery` world collision (`SPARK`, `BILLBOARD`, `RETRO_SQUARE`, `DEBRIS_3D`, `LIQUID`) and up to 16 3D vector field volumes (`.fga` LUT or procedural). |
 | Decals | `qrUploadDecal` | Frame-scoped upload; material owns alpha. |
 | Resolution/upscaler | `QrDrawFrameRenderResolutionParams` | Query availability with `qrIsRenderUpscaleTechniqueAvailable`. |
-| Tone mapping/bloom/post | Corresponding `QrDrawFrame*Params` blocks | All are per-frame pointers or embedded values (`QrPostEffectCRT` / `pCRT` removed in `1.08.0000`). |
-| Lens flare | `QrPostEffectsLensFlareParams` (`pLensFlare`) | Spherical cinema-optics rim arc, coated ghosts, veiling glare (`rt_lens_flare*`). |
+| Tone mapping/bloom/post | Corresponding `QrDrawFrame*Params` blocks | All are per-frame pointers or embedded values (`QrPostEffectCRT` / `pCRT` removed in `1.08.0000`; `QrPostEffectsLensFlareParams` / `pLensFlare` and `composeFlareMs` removed in `1.12.0000`). |
 | Distortion & reactive mask | `qrUploadDistortions`, `QrDistortionPrimitive`, `QrPostEffectsDistortionParams` (`pDistortion`) | Per-frame heat haze / shockwave / vortex emitters (`QR_MAX_DISTORTION_PRIMITIVES = 64`) and waves; reactive mask feeds FSR 3.1 and Q2 TAAU (`rt_distortion*`). |
 | Color grading | `QrPostEffectsColorGradingParams` (`pColorGrading`) | Temperature, tint, contrast/pivot, saturation, vibrance, lift/gamma/gain (`rt_color_grading`, `rt_grade_*`). |
 | Motion blur | `QrPostEffectsMotionBlurParams` (`pMotionBlur`) | Per-object and optional camera velocity blur, max radius, first-person weapon toggle (`rt_motionblur*`). |

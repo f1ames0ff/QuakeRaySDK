@@ -42,7 +42,6 @@ struct PostEffectsControl_BT
 [[vk::push_constant]] ConstantBuffer<PostEffectsControl_BT> postEffectsControl;
 
 [[vk::binding(500, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> bloomResultTexture;
-[[vk::binding(501, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> lensFlareResultTexture;
 [[vk::binding(502, DESC_SET_FRAMEBUFFERS)]] SamplerState opticalResultSampler;
 
 
@@ -614,18 +613,6 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         : 1.0;
 
     float3 color = finalizeColor( hdr, isSky, exposureScale, displayPeak );
-
-    if( postEffectsControl.opticalControl.y > 0.0 )
-    {
-        float3 lensFlare = lensFlareResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
-        if( any( isnan( lensFlare ) ) || any( isinf( lensFlare ) ) )
-        {
-            lensFlare = (float3)0.0;
-        }
-        color = colorComposeLensFlareHdr( color, max( lensFlare, (float3)0.0 ) * exposureScale,
-                                          postEffectsControl.opticalControl.y, displayPeak );
-    }
-
 
     if( globalUniform.debugShowFlags != 0 )
     {

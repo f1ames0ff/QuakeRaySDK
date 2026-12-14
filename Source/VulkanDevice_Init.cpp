@@ -64,7 +64,6 @@
 #include "RHI/RhiDecalPass.h"
 #include "RHI/RhiDistortionPass.h"
 #include "RHI/RhiFsrPass.h"
-#include "RHI/RhiLensFlarePass.h"
 #include "RHI/RhiMotionBlurPass.h"
 #include "RHI/RhiPostEffectPass.h"
 #include "RHI/RhiProceduralSkyPass.h"
@@ -400,14 +399,6 @@ void VulkanDevice::InitOpticalAndPostPasses(const QrInstanceCreateInfo *info)
         Print("Warning: RHI: the distortion pass is unavailable, the frame is drawn without distortion");
     }
 
-    rhiLensFlarePass = std::make_shared<RhiLensFlarePass>();
-    if (!rhiLensFlarePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                  tonemapping.get(), info->pShaderFolderPath, printFn))
-    {
-        rhiLensFlarePass.reset();
-        Print("Warning: RHI: the lens flare pass is unavailable, the frame is drawn without lens flare");
-    }
-
     rhiMotionBlurPass = std::make_shared<RhiMotionBlurPass>();
     if (!rhiMotionBlurPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
                                    info->pShaderFolderPath, printFn))
@@ -420,7 +411,6 @@ void VulkanDevice::InitOpticalAndPostPasses(const QrInstanceCreateInfo *info)
     {
         rhiRtComposePass->SetBloomPass(rhiBloomPass.get());
         rhiRtComposePass->SetDistortionPass(rhiDistortionPass.get());
-        rhiRtComposePass->SetLensFlarePass(rhiLensFlarePass.get());
     }
 }
 
@@ -428,7 +418,6 @@ void VulkanDevice::WireOpticalPassesToSkeleton()
 {
     nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
     nvrhiFrameSkeleton->SetDistortionPass(rhiDistortionPass.get());
-    nvrhiFrameSkeleton->SetLensFlarePass(rhiLensFlarePass.get());
     nvrhiFrameSkeleton->SetMotionBlurPass(rhiMotionBlurPass.get());
 }
 
@@ -944,7 +933,6 @@ void VulkanDevice::Destroy() noexcept
     rhiRtComposePass.reset();
     rhiIdTech8GiPass.reset();
     rhiMotionBlurPass.reset();
-    rhiLensFlarePass.reset();
     rhiDistortionPass.reset();
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();

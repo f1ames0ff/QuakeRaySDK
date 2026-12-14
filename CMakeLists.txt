@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.87.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.87.1 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -132,7 +132,6 @@ set(renderer_SOURCES
     Source/RHI/RhiDistortionPass.cpp
     Source/RHI/RhiFrameContext.cpp
     Source/RHI/RhiFsrPass.cpp
-    Source/RHI/RhiLensFlarePass.cpp
     Source/RHI/RhiMotionBlurPass.cpp
     Source/RHI/RhiPipeline.cpp
     Source/RHI/RhiPostEffectPass.cpp
@@ -1503,7 +1502,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.87.0")
+set(QRAY_RENDERER_VERSION "0.87.1")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

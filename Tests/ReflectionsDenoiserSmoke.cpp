@@ -942,10 +942,8 @@ PassBundle SynthHarness::BuildPrepareFinalPass(const std::string &spvPath)
                               : nvrhi::BindingSetItem::Texture_SRV(slot, fb[e.image]));
     }
     ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(500));
-    ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(501));
     ldesc.addItem(nvrhi::BindingLayoutItem::Sampler(502));
     sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(500, bloomDummyTex));
-    sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(501, bloomDummyTex));
     sdesc.addItem(nvrhi::BindingSetItem::Sampler(502, clampSampler));
 
     PassBundle out;

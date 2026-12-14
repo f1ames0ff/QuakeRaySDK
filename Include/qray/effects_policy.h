@@ -101,12 +101,6 @@ extern "C" {
 #define QR_DEFAULT_LOCAL_EXPOSURE_STR "0.0"
 #define QR_SLIDER_MAX_LOCAL_EXPOSURE 1.0f
 
-#define QR_DEFAULT_LENS_FLARE 1.0f
-#define QR_DEFAULT_LENS_FLARE_STR "1"
-#define QR_DEFAULT_LENS_FLARE_INTENSITY 0.5f
-#define QR_DEFAULT_LENS_FLARE_INTENSITY_STR "0.5"
-#define QR_SLIDER_MAX_LENS_FLARE_INTENSITY 0.5f
-
 #define QR_DEFAULT_DISTORTION 1.0f
 #define QR_DEFAULT_DISTORTION_STR "1"
 
@@ -160,8 +154,6 @@ typedef struct QrEffectsDefaults
     float vignette;
     float filmGrain;
     float localExposure;
-    int   lensFlare;
-    float lensFlareIntensity;
     int   distortion;
     int   motionBlur;
     float motionBlurIntensity;
@@ -200,8 +192,6 @@ static inline QrEffectsDefaults qrGetDefaultEffectsSettings(void)
     d.vignette = QR_DEFAULT_VIGNETTE;
     d.filmGrain = QR_DEFAULT_FILMGRAIN;
     d.localExposure = QR_DEFAULT_LOCAL_EXPOSURE;
-    d.lensFlare = (int)QR_DEFAULT_LENS_FLARE;
-    d.lensFlareIntensity = QR_DEFAULT_LENS_FLARE_INTENSITY;
     d.distortion = (int)QR_DEFAULT_DISTORTION;
     d.motionBlur = (int)QR_DEFAULT_MOTIONBLUR;
     d.motionBlurIntensity = QR_DEFAULT_MOTIONBLUR_INTENSITY;

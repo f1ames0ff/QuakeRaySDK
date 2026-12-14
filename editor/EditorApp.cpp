@@ -9837,18 +9837,6 @@ void CollectPostEffectConfigEntries(const EditorRenderSettings &s, ConfigEntryLi
         { "rt_sharpen_strength", s.sharpenStrength },
         { "rt_local_exposure", s.localExposure },
         { "rt_chromatic_aberration", s.chromaticAberration },
-        { "rt_lens_flare_intensity", s.lensFlareIntensity },
-        { "rt_lens_flare_threshold", s.lensFlareThreshold },
-        { "rt_lens_flare_knee", s.lensFlareKnee },
-        { "rt_lens_flare_center_exclusion", s.lensFlareCenterExclusion },
-        { "rt_lens_flare_edge_fade", s.lensFlareEdgeFade },
-        { "rt_lens_flare_ghost_dispersal", s.lensFlareGhostDispersal },
-        { "rt_lens_flare_arc_intensity", s.lensFlareArcIntensity },
-        { "rt_lens_flare_arc_radius", s.lensFlareArcRadius },
-        { "rt_lens_flare_arc_width", s.lensFlareArcWidth },
-        { "rt_lens_flare_veiling", s.lensFlareVeiling },
-        { "rt_lens_flare_chromatic", s.lensFlareChromatic },
-        { "rt_lens_flare_anamorphic", s.lensFlareAnamorphic },
         { "rt_distortion_heathaze", s.heatHazeScale },
         { "rt_distortion_shockwave", s.shockwaveScale },
         { "rt_distortion_vortex", s.vortexScale },
@@ -9873,9 +9861,6 @@ void CollectPostEffectConfigEntries(const EditorRenderSettings &s, ConfigEntryLi
                FormatConfigFloat(v[2]);
     };
     out.emplace_back("rt_bloom_quality", std::to_string(s.bloomQuality));
-    out.emplace_back("rt_lens_flare", s.lensFlareEnabled ? "1" : "0");
-    out.emplace_back("rt_lens_flare_ghost_count", std::to_string(s.lensFlareGhostCount));
-    out.emplace_back("rt_lens_flare_quality", std::to_string(s.lensFlareQuality));
     out.emplace_back("rt_distortion", s.distortionEnabled ? "1" : "0");
     out.emplace_back("rt_motionblur", s.motionBlurEnabled ? "1" : "0");
     out.emplace_back("rt_motionblur_samples", std::to_string(s.motionBlurSamples));

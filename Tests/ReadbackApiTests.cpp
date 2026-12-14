@@ -21,7 +21,7 @@
 #include <cstdio>
 #include <string_view>
 
-static_assert(std::string_view(QR_API_VERSION) == "1.11.0000", "unexpected QR_API_VERSION");
+static_assert(std::string_view(QR_API_VERSION) == "1.12.0000", "unexpected QR_API_VERSION");
 static_assert(QR_FRAME_ID_LATEST == 0, "QR_FRAME_ID_LATEST must be zero");
 static_assert(sizeof(QrFrameReadbackInfo) == 56, "unexpected QrFrameReadbackInfo size");
 static_assert(offsetof(QrFrameReadbackInfo, pDst) == 40 &&
@@ -34,8 +34,8 @@ static_assert(offsetof(QrIdTech8GpuTimings, valid) == 0 &&
                   sizeof(QrIdTech8GpuTimings) == 88,
               "unexpected QrIdTech8GpuTimings C ABI layout");
 static_assert(offsetof(QrComposePostGpuTimings, valid) == 0 &&
-                  offsetof(QrComposePostGpuTimings, postCopyMs) == 28 &&
-                  sizeof(QrComposePostGpuTimings) == 32,
+                  offsetof(QrComposePostGpuTimings, postCopyMs) == 24 &&
+                  sizeof(QrComposePostGpuTimings) == 28,
               "unexpected QrComposePostGpuTimings C ABI layout");
 
 int main()

@@ -653,7 +653,6 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
     const nvrhi::Color base(0.3f, 0.2f, 0.1f, 1.0f);
     const nvrhi::Color halo(2.0f, 0.5f, 0.25f, 1.0f);
     CheckNonAdditiveOpticalMode(run, matches, 3u, 0.2f, "bloom");
-    CheckNonAdditiveOpticalMode(run, matches, 6u, 1.0f, "lens flare");
     matches(run(5, base, nvrhi::Color(1.0f, 0.15f, 0.1f, 1.0f), 0.5f),
         {0.3f, 0.115f, 0.055f}, "tint filters scene instead of adding a pale layer");
     matches(run(5, nvrhi::Color(0.0f), halo, 1.0f),
@@ -670,8 +669,6 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
         "gamut compress preserves luminance while shifting toward white");
     const auto hdrOrange = run(7, nvrhi::Color(5.0f, 1.5f, 0.25f, 1.0f), nvrhi::Color(0.0f), 5.0f);
     Require(hdrOrange[0] > 4.9f && hdrOrange[1] < 1.6f, "gamut compress keeps HDR headroom above 1.0");
-    const auto hdrFlare = run(8, nvrhi::Color(3.5f, 3.0f, 2.5f, 1.0f), nvrhi::Color(0.5f, 0.25f, 0.1f, 1.0f), 5.0f);
-    Require(hdrFlare[0] > 3.5f && hdrFlare[0] <= 5.0f, "HDR lens flare compositing stays above SDR 1.0");
 }
 
 class BilinearEffectProbe
@@ -2011,395 +2008,6 @@ void CheckBloomSubpixelStabilityAndBlue(nvrhi::IDevice *device, const std::strin
     Require(maxPeak < 8.0f, "bloom peak stays Karis-bounded across adjacent subpixel positions");
 }
 
-struct LensFlareTestPush
-{
-    float threshold = 4.5f;
-    float knee = 0.30f;
-    float intensity = 0.22f;
-    float centerExclusion = 0.35f;
-    float edgeFade = 0.85f;
-    uint32_t ghostCount = 3u;
-    float ghostDispersal = 0.35f;
-    float arcIntensity = 0.65f;
-    float arcRadius = 0.78f;
-    float arcWidth = 0.052f;
-    float veilingIntensity = 0.30f;
-    float chromaticDispersion = 0.35f;
-    float anamorphicIntensity = 0.0f;
-    float cameraAngle = 0.0f;
-    float aspect = 2.0f;
-    float padding = 0.0f;
-};
-
-struct LensFlareExtractTestPush
-{
-    float threshold = 6.0f;
-    float knee = 0.5f;
-    float minAvgLum = 0.12f;
-    float maxAvgLum = 0.18f;
-};
-
-class LensFlareProbe
-{
-public:
-    static constexpr uint32_t SRC_W = 512;
-    static constexpr uint32_t SRC_H = 256;
-    static constexpr uint32_t DST_W = 128;
-    static constexpr uint32_t DST_H = 64;
-    static constexpr uint32_t SOFT_W = 64;
-    static constexpr uint32_t SOFT_H = 32;
-    static constexpr uint32_t HALO_W = 32;
-    static constexpr uint32_t HALO_H = 16;
-
-    LensFlareProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
-    {
-        auto srcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
-            nvrhi::BindingLayoutItem::Sampler(1)});
-        auto extractSrcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
-            nvrhi::BindingLayoutItem::Sampler(1), nvrhi::BindingLayoutItem::Texture_SRV(2)});
-        auto extractDstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0),
-            nvrhi::BindingLayoutItem::Texture_UAV(1), nvrhi::BindingLayoutItem::Texture_UAV(2)});
-        auto compLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
-            nvrhi::BindingLayoutItem::Texture_SRV(1), nvrhi::BindingLayoutItem::Texture_SRV(2),
-            nvrhi::BindingLayoutItem::Texture_SRV(3), nvrhi::BindingLayoutItem::Texture_SRV(4),
-            nvrhi::BindingLayoutItem::Sampler(5)});
-        auto tmLayout = Layout(device, {nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0)});
-        auto dstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0)});
-        auto extractPushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
-        auto featurePushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 64)});
-        auto blurPushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
-
-        extractPipe = Pipeline(device, shaders + "/CmLensFlareExtract.comp.spv",
-            {extractSrcLayout, tmLayout, extractDstLayout, extractPushLayout});
-        featurePipe = Pipeline(device, shaders + "/CmLensFlareFeature.comp.spv",
-            {compLayout, dstLayout, featurePushLayout});
-        blurPipe = Pipeline(device, shaders + "/CmLensFlareBlur.comp.spv",
-            {srcLayout, dstLayout, blurPushLayout});
-
-        srcTex = CreateTexture2D(device, SRC_W, SRC_H, nvrhi::Format::RGBA32_FLOAT, false);
-        isSkyTex = CreateTexture2D(device, SRC_W, SRC_H, nvrhi::Format::R8_UINT, false);
-        sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
-            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
-        tmBuf = CreateUnitTonemappingBuffer(device, 0.18f);
-
-        bright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-        sunBright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-        blindingBright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-        streakA = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-        streakB = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-        softA = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
-        softB = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
-        haloA = MakeLevel(HALO_W, HALO_H, srcLayout, dstLayout);
-        haloB = MakeLevel(HALO_W, HALO_H, srcLayout, dstLayout);
-        sunCorona = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
-        result = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
-
-        srcSet = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, srcTex))
-            .addItem(nvrhi::BindingSetItem::Sampler(1, sampler))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, isSkyTex)), extractSrcLayout);
-        extractDstSet = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, bright.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, sunBright.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(2, blindingBright.tex)), extractDstLayout);
-        tmSet = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
-        compSet = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, bright.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(1, streakA.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, softA.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(3, haloA.tex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(4, sunCorona.tex))
-            .addItem(nvrhi::BindingSetItem::Sampler(5, sampler)), compLayout);
-        Require(srcSet != nullptr && extractDstSet != nullptr && tmSet != nullptr && compSet != nullptr,
-            "create spherical lens flare binding sets");
-    }
-
-    std::vector<float> Run(const std::vector<float> &pixels,
-                           const LensFlareTestPush &push,
-                           float avgLum = 0.18f,
-                           bool isSky = false)
-    {
-        const std::vector<uint8_t> skyMask(size_t(SRC_W) * SRC_H, isSky ? 1u : 0u);
-        return RunWithSkyMask(pixels, skyMask, push, avgLum);
-    }
-
-    std::vector<float> RunWithSkyMask(const std::vector<float> &pixels,
-                                      const std::vector<uint8_t> &skyMask,
-                                      const LensFlareTestPush &push,
-                                      float avgLum = 0.18f)
-    {
-        auto cmd = device->createCommandList();
-        cmd->open();
-        cmd->writeTexture(srcTex, 0, 0, pixels.data(), size_t(SRC_W) * sizeof(float) * 4);
-        cmd->writeTexture(isSkyTex, 0, 0, skyMask.data(), size_t(SRC_W));
-
-        ShTonemapping tm{};
-        tm.avgLuminance = avgLum;
-        tm.adaptedLuminance = avgLum;
-        cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
-
-        const LensFlareExtractTestPush extPush{push.threshold, push.knee, 0.12f, 0.18f};
-        nvrhi::ComputeState eState;
-        eState.pipeline = extractPipe;
-        eState.addBindingSet(srcSet).addBindingSet(tmSet).addBindingSet(extractDstSet);
-        cmd->setComputeState(eState);
-        cmd->setPushConstants(&extPush, sizeof(extPush));
-        cmd->dispatch((DST_W + 15) / 16, (DST_H + 15) / 16);
-
-        RecordStreakAndHalo(cmd, push);
-        RecordSunCorona(cmd, push);
-
-        nvrhi::ComputeState fState;
-        fState.pipeline = featurePipe;
-        fState.addBindingSet(compSet).addBindingSet(result.uav);
-        cmd->setComputeState(fState);
-        cmd->setPushConstants(&push, sizeof(push));
-        cmd->dispatch((DST_W + 15) / 16, (DST_H + 15) / 16);
-        cmd->close();
-        device->executeCommandList(cmd);
-
-        auto values = ReadTextureRGBA(device, result.tex);
-        for (float v : values)
-        {
-            Require(std::isfinite(v), "finite spherical lens flare");
-            Require(v >= 0.0f, "non-negative spherical lens flare");
-        }
-        return values;
-    }
-
-private:
-    struct ProbeLevel
-    {
-        nvrhi::TextureHandle tex;
-        nvrhi::BindingSetHandle srv;
-        nvrhi::BindingSetHandle uav;
-        uint32_t w = 0;
-        uint32_t h = 0;
-    };
-
-    ProbeLevel MakeLevel(uint32_t w,
-                         uint32_t h,
-                         const nvrhi::BindingLayoutHandle &srvLayout,
-                         const nvrhi::BindingLayoutHandle &dstLayout)
-    {
-        ProbeLevel lvl;
-        lvl.w = w;
-        lvl.h = h;
-        lvl.tex = CreateTexture2D(device, w, h, nvrhi::Format::RGBA16_FLOAT, true);
-        lvl.srv = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, lvl.tex))
-            .addItem(nvrhi::BindingSetItem::Sampler(1, sampler)), srvLayout);
-        lvl.uav = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, lvl.tex)), dstLayout);
-        Require(lvl.srv != nullptr && lvl.uav != nullptr, "create lens flare probe level sets");
-        return lvl;
-    }
-
-    void DispatchBlur(nvrhi::ICommandList *cmd,
-                      const ProbeLevel &src,
-                      const ProbeLevel &dst,
-                      const uint32_t (&blurPush)[4])
-    {
-        nvrhi::ComputeState state;
-        state.pipeline = blurPipe;
-        state.addBindingSet(src.srv).addBindingSet(dst.uav);
-        cmd->setComputeState(state);
-        cmd->setPushConstants(blurPush, sizeof(blurPush));
-        cmd->dispatch((dst.w + 15) / 16, (dst.h + 15) / 16);
-    }
-
-    void RecordStreakAndHalo(nvrhi::ICommandList *cmd, const LensFlareTestPush &push)
-    {
-        cmd->clearTextureFloat(streakA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
-
-        if (push.arcIntensity > 1e-4f || push.ghostCount > 0u)
-        {
-            const float haloStep = std::clamp(static_cast<float>(HALO_H) / 45.0f, 0.75f, 1.8f);
-            DispatchBlur(cmd, blindingBright, softA, {2u, std::bit_cast<uint32_t>(1.0f),
-                std::bit_cast<uint32_t>(push.centerExclusion), std::bit_cast<uint32_t>(push.aspect)});
-            DispatchBlur(cmd, softA, softB, {0u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
-            DispatchBlur(cmd, softB, softA, {1u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
-            DispatchBlur(cmd, softA, haloA, {4u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
-            DispatchBlur(cmd, haloA, haloB, {0u, std::bit_cast<uint32_t>(haloStep), 0u, 0u});
-            DispatchBlur(cmd, haloB, haloA, {1u, std::bit_cast<uint32_t>(haloStep), 0u, 0u});
-        }
-        else
-        {
-            cmd->clearTextureFloat(softA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
-            cmd->clearTextureFloat(haloA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
-        }
-    }
-
-    void RecordSunCorona(nvrhi::ICommandList *cmd, const LensFlareTestPush &push)
-    {
-        const float coronaStep = std::clamp(static_cast<float>(SOFT_H) / 90.0f, 1.0f, 2.2f);
-        const float starAngle = push.cameraAngle * 0.3f;
-        DispatchBlur(cmd, sunBright, softB, {4u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
-        DispatchBlur(cmd, softB, sunCorona, {0u, std::bit_cast<uint32_t>(coronaStep), 0u, 0u});
-        DispatchBlur(cmd, sunCorona, softB, {1u, std::bit_cast<uint32_t>(coronaStep), 0u, 0u});
-        DispatchBlur(cmd, softB, sunCorona,
-            {5u, std::bit_cast<uint32_t>(coronaStep), std::bit_cast<uint32_t>(starAngle), 0u});
-    }
-
-    nvrhi::IDevice *device;
-    nvrhi::SamplerHandle sampler;
-    nvrhi::ComputePipelineHandle extractPipe, featurePipe, blurPipe;
-    nvrhi::TextureHandle srcTex, isSkyTex;
-    nvrhi::BufferHandle tmBuf;
-    ProbeLevel bright, sunBright, blindingBright, streakA, streakB, softA, softB, haloA, haloB, sunCorona, result;
-    nvrhi::BindingSetHandle srcSet, extractDstSet, tmSet, compSet;
-};
-
-void RequireWarmHuePreserved(const std::vector<float> &values, uint32_t x, uint32_t y, const char *label)
-{
-    const size_t idx = (size_t(y) * LensFlareProbe::DST_W + x) * 4u;
-    const float r = values[idx + 0u];
-    const float g = values[idx + 1u];
-    const float b = values[idx + 2u];
-    Require(r > 0.005f && r > g && g > b, label);
-}
-
-void CheckTrueColorFlareHues(LensFlareProbe &probe,
-                             const LensFlareTestPush &defaultPush)
-{
-    const std::array<float, 3> yellowRgb = {200.0f, 170.0f, 20.0f};
-    const std::array<float, 3> warmWhiteRgb = {200.0f, 184.0f, 150.0f};
-    for (const auto &lampColor : {yellowRgb, warmWhiteRgb})
-    {
-        auto coloredSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-        FillColoredRect(coloredSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, lampColor);
-
-        auto sunFlare = probe.Run(coloredSun, defaultPush, 0.18f, true);
-        RequireWarmHuePreserved(sunFlare, 88u, 17u, "sun corona preserves warm solar hue");
-        RequireWarmHuePreserved(sunFlare, 44u, 46u, "sun rim arc preserves warm solar hue without blue shift");
-    }
-}
-
-void ExpectZeroFlareRgb(const std::vector<float> &values, const char *label)
-{
-    for (size_t i = 0; i < values.size(); i += 4)
-        for (size_t c = 0; c < 3; c++)
-            Require(values[i + c] < 1e-5f, label);
-}
-
-void CheckSunOnlyNonSkyRejection(LensFlareProbe &probe, const LensFlareTestPush &defaultPush)
-{
-    ExpectZeroFlareRgb(probe.Run(Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 2.0f), defaultPush, 0.005f, true),
-        "sub-threshold sky never triggers sun flare");
-
-    auto centerLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(centerLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 20.0f);
-    ExpectZeroFlareRgb(probe.Run(centerLamp, defaultPush, 1.5f, false),
-        "centered indoor lamp produces zero lens flare");
-
-    auto offAxisLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(offAxisLamp, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
-    ExpectZeroFlareRgb(probe.Run(offAxisLamp, defaultPush, 0.18f, false),
-        "off-axis indoor lamp produces zero lens flare");
-
-    LensFlareTestPush anamorphicPush = defaultPush;
-    anamorphicPush.anamorphicIntensity = 0.35f;
-    auto blazingLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(blazingLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
-    ExpectZeroFlareRgb(probe.Run(blazingLamp, anamorphicPush, 0.18f, false),
-        "non-sky blazing lamp emits zero anamorphic or circular flare");
-
-    auto borderScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(borderScene, LensFlareProbe::SRC_W, 240u, 256u, 112u, 144u, 300.0f);
-    std::vector<uint8_t> borderMask(size_t(LensFlareProbe::SRC_W) * LensFlareProbe::SRC_H, 0u);
-    for (uint32_t y = 0; y < LensFlareProbe::SRC_H; y++)
-        for (uint32_t x = 256u; x < LensFlareProbe::SRC_W; x++)
-        {
-            const uint32_t cbX = ((x + (y & 1u)) & 1u) * (LensFlareProbe::SRC_W / 2u) + (x / 2u);
-            borderMask[size_t(y) * LensFlareProbe::SRC_W + cbX] = 1u;
-        }
-    ExpectZeroFlareRgb(probe.RunWithSkyMask(borderScene, borderMask, anamorphicPush, 0.18f),
-        "non-sky lamp touching sky border does not bleed flare into adjacent sky");
-}
-
-void CheckSphericalLensFlare(nvrhi::IDevice *device, const std::string &shaders)
-{
-    LensFlareProbe probe(device, shaders);
-    const LensFlareTestPush defaultPush;
-    const auto lumAt = [](const std::vector<float> &values, uint32_t x, uint32_t y) {
-        const size_t idx = (y * LensFlareProbe::DST_W + x) * 4u;
-        return std::max({values[idx], values[idx + 1], values[idx + 2]});
-    };
-
-    CheckSunOnlyNonSkyRejection(probe, defaultPush);
-
-    auto offAxisSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(offAxisSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
-    auto flare = probe.Run(offAxisSun, defaultPush, 0.18f, true);
-    const size_t centerIdx = (32u * LensFlareProbe::DST_W + 64u) * 4u;
-    const size_t rimIdx = (46u * LensFlareProbe::DST_W + 44u) * 4u;
-    LensFlareTestPush coronaOnlyPush = defaultPush;
-    coronaOnlyPush.ghostCount = 0u;
-    coronaOnlyPush.arcIntensity = 0.0f;
-    coronaOnlyPush.veilingIntensity = 0.0f;
-    auto coronaOnly = probe.Run(offAxisSun, coronaOnlyPush, 0.18f, true);
-    for (size_t c = 0; c < 3; c++)
-        Require(std::abs(flare[centerIdx + c] - coronaOnly[centerIdx + c]) < 1e-5f,
-            "off-axis sun ghosts and rim arc stay out of center crosshair");
-    Require(std::max(flare[rimIdx], flare[rimIdx + 2]) > 0.02f,
-        "off-axis intense sun produces circular rim arc");
-    Require(lumAt(flare, 42u, 44u) > 0.005f && lumAt(flare, 46u, 48u) > 0.005f,
-        "sun circular rim arc stays continuous across adjacent angles");
-
-    LensFlareTestPush rotatedPush = defaultPush;
-    rotatedPush.cameraAngle = 1.2f;
-    auto rotated = probe.Run(offAxisSun, rotatedPush, 0.18f, true);
-    Require(rotated[rimIdx] != flare[rimIdx], "cameraAngle modulates azimuthal solar shimmer");
-
-    LensFlareTestPush anamorphicPush = defaultPush;
-    anamorphicPush.anamorphicIntensity = 0.35f;
-    auto sunScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.8f);
-    FillRect(sunScene, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
-    auto sunFlare = probe.Run(sunScene, anamorphicPush, 0.18f, true);
-    const float sunRight = lumAt(sunFlare, 72u, 32u);
-    const float sunLeft = lumAt(sunFlare, 56u, 32u);
-    const float sunDown = lumAt(sunFlare, 64u, 40u);
-    const float sunUp = lumAt(sunFlare, 64u, 24u);
-    Require(sunRight > 0.02f && sunLeft > 0.02f && sunDown > 0.02f && sunUp > 0.02f,
-        "sun radiates 360-degree omni-directional corona glow");
-    Require(sunDown > sunRight * 0.65f && sunDown < sunRight * 1.45f,
-        "sun corona radiates isotropically rather than stretching into a horizontal strip");
-    Require(lumAt(sunFlare, 108u, 32u) < 1e-3f,
-        "sun produces zero distant horizontal bar");
-
-    CheckTrueColorFlareHues(probe, defaultPush);
-}
-
-void CheckLensFlareWidescreenFlank(nvrhi::IDevice *device, const std::string &shaders)
-{
-    LensFlareProbe probe(device, shaders);
-    auto flankScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(flankScene, LensFlareProbe::SRC_W, 440u, 464u, 116u, 140u, 200.0f);
-
-    const auto channelPeakAt = [](const std::vector<float> &values, uint32_t x, uint32_t y) {
-        const size_t idx = (size_t(y) * LensFlareProbe::DST_W + x) * 4u;
-        return std::max({values[idx], values[idx + 1u], values[idx + 2u]});
-    };
-
-    const LensFlareTestPush defaultPush;
-    const auto fullFlare = probe.Run(flankScene, defaultPush, 0.18f, true);
-    Require(channelPeakAt(fullFlare, 64u, 32u) < 1e-5f,
-        "widescreen flank sun leaves screen center clean");
-    Require(channelPeakAt(fullFlare, 39u, 32u) > 0.005f,
-        "widescreen flank sun produces visible opposite rim arc at aspect=2.0");
-
-    LensFlareTestPush rimOnlyPush = defaultPush;
-    rimOnlyPush.ghostCount = 0u;
-    rimOnlyPush.veilingIntensity = 0.0f;
-    const auto rimOnly = probe.Run(flankScene, rimOnlyPush, 0.18f, true);
-    Require(channelPeakAt(rimOnly, 39u, 32u) > 0.005f,
-        "isolated widescreen rim arc stays visible for outer flank sun");
-
-    ExpectZeroFlareRgb(probe.Run(flankScene, defaultPush, 0.18f, false),
-        "non-sky widescreen flank lamp produces zero flare");
-}
-
 std::vector<float> ReadTextureR8(nvrhi::IDevice *device, nvrhi::ITexture *texture)
 {
     auto desc = texture->getDesc();
@@ -3308,7 +2916,6 @@ private:
         bDesc.initialState = nvrhi::ResourceStates::ShaderResource;
         bDesc.keepInitialState = true;
         bloomTex = device->createTexture(bDesc);
-        lensFlareDummyTex = device->createTexture(bDesc);
 
         clampSampler = device->createSampler(nvrhi::SamplerDesc()
             .setAllFilters(true).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
@@ -3376,10 +2983,8 @@ private:
         }
 
         ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(500));
-        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(501));
         ldesc.addItem(nvrhi::BindingLayoutItem::Sampler(502));
         sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(500, bloomTex));
-        sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(501, lensFlareDummyTex));
         sdesc.addItem(nvrhi::BindingSetItem::Sampler(502, clampSampler));
         fbLayout = device->createBindingLayout(ldesc);
         fbSet = device->createBindingSet(sdesc, fbLayout);
@@ -3424,7 +3029,7 @@ private:
     nvrhi::BindingSetHandle fbSet, guSet, tmSet, emptySet, volSet;
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::BufferHandle guBuf, tmBuf;
-    nvrhi::TextureHandle volDummyTex, bloomTex, lensFlareDummyTex;
+    nvrhi::TextureHandle volDummyTex, bloomTex;
     nvrhi::TextureHandle finalTex, bloomInputTex, depthWorldTex, surfPosTex;
     std::vector<nvrhi::TextureHandle> fbTextures;
     nvrhi::SamplerHandle clampSampler;
@@ -3511,6 +3116,16 @@ void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::st
     const auto linCore = atCol(linOut, 9);
     Require(linCore[0] > 0.99f && linCore[1] > 0.99f && linCore[2] > 0.99f,
         "linear mode must compress super-bright core to white without flat muddy orange clamp");
+
+    PrepareFinalPush retiredFlarePush = push;
+    retiredFlarePush.opticalControl[1] = 1.0f;
+    const auto retiredFlareOut = probe.Run(0u, input, bloom, retiredFlarePush, tmBase);
+    Require(linOut.size() == retiredFlareOut.size(), "CmPrepareFinal retired flare slot size mismatch");
+    for (size_t i = 0; i < linOut.size(); ++i)
+    {
+        Require(std::abs(linOut[i] - retiredFlareOut[i]) <= 1e-6f,
+            "CmPrepareFinal must ignore retired opticalControl[1] slot and inject zero flare");
+    }
 }
 
 struct TonemapPowerTestContext
@@ -4269,8 +3884,6 @@ int main(int argc, char **argv)
             CheckBloom13TapKaris(device, argv[1]);
             CheckBloomSubpixelStabilityAndBlue(device, argv[1]);
             CheckBloomScalesWithLampBrightness(device, argv[1]);
-            CheckSphericalLensFlare(device, argv[1]);
-            CheckLensFlareWidescreenFlank(device, argv[1]);
             CheckTaauHistoryReset(device, argv[1]);
             CheckHdrDistortionAndReactiveMask(device, argv[1]);
             CheckPerObjectMotionBlur(device, argv[1]);
@@ -4278,7 +3891,7 @@ int main(int argc, char **argv)
         }
         Require(device->waitForIdle(), "finish GPU tests");
         Require(gpu.errors.load() == 0, "Vulkan validation errors");
-        std::cout << "PASS: histogram, adaptation, local exposure, post-finish (vignette, grain, CAS, grading, feedback), bilinear effects, bloom, lens flare, near DOF, TAAU reactive mask, HDR distortion and motion blur\n";
+        std::cout << "PASS: histogram, adaptation, local exposure, post-finish (vignette, grain, CAS, grading, feedback), bilinear effects, bloom, near DOF, TAAU reactive mask, HDR distortion and motion blur\n";
         return 0;
     }
     catch (const std::exception &e)

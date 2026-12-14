@@ -2311,39 +2311,6 @@ void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &
     DrawComboSettingRow("rt_bloom_quality", &s.bloomQuality, b.bloomQuality, kBloomQuality, 3);
 }
 
-void DrawPostLensFlareControls(EditorRenderSettings &s, const EditorRenderSettings &b)
-{
-    ImGui::Separator();
-    DrawBoolSettingRow("rt_lens_flare", &s.lensFlareEnabled, b.lensFlareEnabled);
-    if (!s.lensFlareEnabled)
-    {
-        return;
-    }
-    const FloatSettingRow rowsA[] = {
-        { "rt_lens_flare_intensity", &s.lensFlareIntensity, b.lensFlareIntensity, 0.0f, 2.0f, "%.3f" },
-        { "rt_lens_flare_threshold", &s.lensFlareThreshold, b.lensFlareThreshold, 0.5f, 32.0f, "%.2f" },
-        { "rt_lens_flare_knee", &s.lensFlareKnee, b.lensFlareKnee, 0.0f, 1.0f, "%.2f" },
-        { "rt_lens_flare_center_exclusion", &s.lensFlareCenterExclusion, b.lensFlareCenterExclusion, 0.0f, 0.9f, "%.2f" },
-        { "rt_lens_flare_edge_fade", &s.lensFlareEdgeFade, b.lensFlareEdgeFade, 0.1f, 1.5f, "%.2f" },
-    };
-    DrawFloatSettingRows(rowsA, std::size(rowsA));
-    DrawIntSettingRow("rt_lens_flare_ghost_count", &s.lensFlareGhostCount, b.lensFlareGhostCount, 0,
-                      8);
-    const FloatSettingRow rowsB[] = {
-        { "rt_lens_flare_ghost_dispersal", &s.lensFlareGhostDispersal, b.lensFlareGhostDispersal, 0.05f, 1.0f, "%.2f" },
-        { "rt_lens_flare_arc_intensity", &s.lensFlareArcIntensity, b.lensFlareArcIntensity, 0.0f, 4.0f, "%.2f" },
-        { "rt_lens_flare_arc_radius", &s.lensFlareArcRadius, b.lensFlareArcRadius, 0.2f, 1.2f, "%.2f" },
-        { "rt_lens_flare_arc_width", &s.lensFlareArcWidth, b.lensFlareArcWidth, 0.01f, 0.5f, "%.2f" },
-        { "rt_lens_flare_veiling", &s.lensFlareVeiling, b.lensFlareVeiling, 0.0f, 2.0f, "%.2f" },
-        { "rt_lens_flare_chromatic", &s.lensFlareChromatic, b.lensFlareChromatic, 0.0f, 5.0f, "%.2f" },
-        { "rt_lens_flare_anamorphic", &s.lensFlareAnamorphic, b.lensFlareAnamorphic, 0.0f, 2.0f, "%.2f" },
-    };
-    DrawFloatSettingRows(rowsB, std::size(rowsB));
-    static constexpr const char *kFlareQuality[] = { "quarter", "half" };
-    DrawComboSettingRow("rt_lens_flare_quality", &s.lensFlareQuality, b.lensFlareQuality,
-                        kFlareQuality, 2);
-}
-
 void DrawPostMotionBlurControls(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     ImGui::Separator();
@@ -6091,9 +6058,8 @@ void EditorApp::DrawPostProcessingSection()
 {
     EditorGuiSectionHeader(
         "Post-Processing",
-        "HDR bloom, spherical lens flare, screen distortion, motion blur, color grading and finishing.");
+        "HDR bloom, screen distortion, motion blur, color grading and finishing.");
     DrawPostBloomControls(m_settings, m_baselineSettings);
-    DrawPostLensFlareControls(m_settings, m_baselineSettings);
 
     ImGui::Separator();
     DrawBoolSettingRow("rt_distortion", &m_settings.distortionEnabled, m_baselineSettings.distortionEnabled);

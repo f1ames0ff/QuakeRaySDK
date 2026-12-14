@@ -610,39 +610,6 @@ DistortionPrimitive ConvertQrDistortionPrimitive(const QrDistortionPrimitive &sr
     return dst;
 }
 
-void CrossVec3(const float a[3], const float b[3], float out[3])
-{
-    out[0] = a[1] * b[2] - a[2] * b[1];
-    out[1] = a[2] * b[0] - a[0] * b[2];
-    out[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-float ComputeCameraAzimuthAngle(const float invView[16], const float worldUp[3])
-{
-    static constexpr float kDefaultUp[3] = { 0.0f, 1.0f, 0.0f };
-    float up[3] = {};
-    NormalizeDirectionOrFallback(worldUp, kDefaultUp, up);
-
-    const float ref[3] = {
-        std::fabs(up[2]) < 0.9f ? 0.0f : 1.0f,
-        0.0f,
-        std::fabs(up[2]) < 0.9f ? 1.0f : 0.0f,
-    };
-
-    float rawE0[3] = {};
-    CrossVec3(up, ref, rawE0);
-    float e0[3] = { 1.0f, 0.0f, 0.0f };
-    NormalizeDirectionOrFallback(rawE0, e0, e0);
-
-    float e1[3] = {};
-    CrossVec3(up, e0, e1);
-
-    const float dot0 = invView[0] * e0[0] + invView[1] * e0[1] + invView[2] * e0[2];
-    const float dot1 = invView[0] * e1[0] + invView[1] * e1[1] + invView[2] * e1[2];
-    const float angle = std::atan2(dot1, dot0);
-    return std::isfinite(angle) ? angle : 0.0f;
-}
-
 void PopulateDistortionAndOpticalInputs(std::mutex &distortionUploadMutex,
                                         const std::vector<QrDistortionPrimitive> &frameDistortions,
                                         std::vector<DistortionPrimitive> &convertedDistortions,
@@ -650,7 +617,6 @@ void PopulateDistortionAndOpticalInputs(std::mutex &distortionUploadMutex,
                                         NvrhiFrameSkeleton::SkyFrameInputs &sky)
 {
     sky.currentTime = globalUniform.time;
-    sky.cameraAngle = ComputeCameraAzimuthAngle(globalUniform.invView, globalUniform.worldUpVector);
 
     convertedDistortions.clear();
     {

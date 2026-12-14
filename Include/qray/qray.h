@@ -42,9 +42,9 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.11.0000"
+#define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.87.0"
+#define QR_SDK_VERSION "0.87.1"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -2195,25 +2195,6 @@ typedef struct QrPostEffectsFilmGrainParams
     float       size;
 } QrPostEffectsFilmGrainParams;
 
-typedef struct QrPostEffectsLensFlareParams
-{
-    QrBool32    isActive;
-    float       intensity;
-    float       threshold;
-    float       knee;
-    float       centerExclusion;
-    float       edgeFade;
-    uint32_t    ghostCount;
-    float       ghostDispersal;
-    float       arcIntensity;
-    float       arcRadius;
-    float       arcWidth;
-    float       veilingIntensity;
-    float       chromaticDispersion;
-    float       anamorphicIntensity;
-    uint32_t    quality;
-} QrPostEffectsLensFlareParams;
-
 typedef struct QrPostEffectsColorGradingParams
 {
     QrBool32    isActive;
@@ -2406,7 +2387,6 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsVignetteParams       *pVignette;
     const QrPostEffectsFilmGrainParams      *pFilmGrain;
     float                                   localExposure;
-    const QrPostEffectsLensFlareParams      *pLensFlare;
     const QrPostEffectsColorGradingParams   *pColorGrading;
     const QrPostEffectsDistortionParams     *pDistortion;
     const QrPostEffectsMotionBlurParams     *pMotionBlur;
@@ -2818,7 +2798,6 @@ typedef struct QrComposePostGpuTimings
     float                   composeAtrousMs;
     float                   composeOverlayMs;
     float                   composeOpticalMs;
-    float                   composeFlareMs;
     float                   postFinishMs;
     float                   postCopyMs;
 } QrComposePostGpuTimings;

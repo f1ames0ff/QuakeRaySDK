@@ -344,26 +344,6 @@ void PopulateSkyParams(const EditorRenderSettings &settings, const float sunDire
     sky.skyColorSaturation = settings.cloudsAlpha;
 }
 
-void PopulateLensFlareParams(const EditorRenderSettings &settings, QrPostEffectsLensFlareParams &out)
-{
-    out = {};
-    out.isActive = (settings.lensFlareEnabled && settings.lensFlareIntensity > 0.0f) ? 1 : 0;
-    out.intensity = Clamp(settings.lensFlareIntensity, 0.0f, 4.0f);
-    out.threshold = Clamp(settings.lensFlareThreshold, 0.0f, 50.0f);
-    out.knee = Clamp(settings.lensFlareKnee, 0.0f, 1.0f);
-    out.centerExclusion = Clamp(settings.lensFlareCenterExclusion, 0.0f, 1.0f);
-    out.edgeFade = Clamp(settings.lensFlareEdgeFade, 0.1f, 1.5f);
-    out.ghostCount = uint32_t(std::clamp(settings.lensFlareGhostCount, 0, 8));
-    out.ghostDispersal = Clamp(settings.lensFlareGhostDispersal, 0.05f, 1.0f);
-    out.arcIntensity = Clamp(settings.lensFlareArcIntensity, 0.0f, 4.0f);
-    out.arcRadius = Clamp(settings.lensFlareArcRadius, 0.2f, 1.2f);
-    out.arcWidth = Clamp(settings.lensFlareArcWidth, 0.01f, 0.5f);
-    out.veilingIntensity = Clamp(settings.lensFlareVeiling, 0.0f, 2.0f);
-    out.chromaticDispersion = Clamp(settings.lensFlareChromatic, 0.0f, 5.0f);
-    out.anamorphicIntensity = Clamp(settings.lensFlareAnamorphic, 0.0f, 2.0f);
-    out.quality = uint32_t(std::clamp(settings.lensFlareQuality, 0, 1));
-}
-
 void PopulateColorGradingParams(const EditorRenderSettings &settings,
                                 QrPostEffectsColorGradingParams &out)
 {
@@ -456,7 +436,6 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.chromaticAberration.intensity = Clamp(settings.chromaticAberration, 0.0f, 4.0f);
     out.chromaticAberration.isActive = out.chromaticAberration.intensity > 0.0f ? 1 : 0;
 
-    PopulateLensFlareParams(settings, out.lensFlare);
     PopulateColorGradingParams(settings, out.colorGrading);
     PopulateDistortionAndMotionBlurParams(settings, out);
 
@@ -466,7 +445,6 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.pVignette = &out.vignette;
     out.postEffects.pFilmGrain = &out.filmGrain;
     out.postEffects.pSharpen = &out.sharpen;
-    out.postEffects.pLensFlare = &out.lensFlare;
     out.postEffects.pColorGrading = &out.colorGrading;
     out.postEffects.pDistortion = &out.distortion;
     out.postEffects.pMotionBlur = &out.motionBlur;
@@ -1161,18 +1139,6 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_sharpen_strength", &EditorRenderSettings::sharpenStrength },
         { "rt_local_exposure", &EditorRenderSettings::localExposure },
         { "rt_chromatic_aberration", &EditorRenderSettings::chromaticAberration },
-        { "rt_lens_flare_intensity", &EditorRenderSettings::lensFlareIntensity },
-        { "rt_lens_flare_threshold", &EditorRenderSettings::lensFlareThreshold },
-        { "rt_lens_flare_knee", &EditorRenderSettings::lensFlareKnee },
-        { "rt_lens_flare_center_exclusion", &EditorRenderSettings::lensFlareCenterExclusion },
-        { "rt_lens_flare_edge_fade", &EditorRenderSettings::lensFlareEdgeFade },
-        { "rt_lens_flare_ghost_dispersal", &EditorRenderSettings::lensFlareGhostDispersal },
-        { "rt_lens_flare_arc_intensity", &EditorRenderSettings::lensFlareArcIntensity },
-        { "rt_lens_flare_arc_radius", &EditorRenderSettings::lensFlareArcRadius },
-        { "rt_lens_flare_arc_width", &EditorRenderSettings::lensFlareArcWidth },
-        { "rt_lens_flare_veiling", &EditorRenderSettings::lensFlareVeiling },
-        { "rt_lens_flare_chromatic", &EditorRenderSettings::lensFlareChromatic },
-        { "rt_lens_flare_anamorphic", &EditorRenderSettings::lensFlareAnamorphic },
         { "rt_distortion_heathaze", &EditorRenderSettings::heatHazeScale },
         { "rt_distortion_shockwave", &EditorRenderSettings::shockwaveScale },
         { "rt_distortion_vortex", &EditorRenderSettings::vortexScale },
@@ -1226,8 +1192,6 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
     };
     static constexpr IntBinding kIntBindings[] = {
         { "rt_bloom_quality", &EditorRenderSettings::bloomQuality, 0, 2 },
-        { "rt_lens_flare_ghost_count", &EditorRenderSettings::lensFlareGhostCount, 0, 8 },
-        { "rt_lens_flare_quality", &EditorRenderSettings::lensFlareQuality, 0, 1 },
         { "rt_distortion_quality", &EditorRenderSettings::distortionQuality, 0, 2 },
         { "rt_motionblur_samples", &EditorRenderSettings::motionBlurSamples, 4, 16 },
         { "rt_tonemap", &EditorRenderSettings::tonemapType, 0, int32_t(QR_TONEMAP_MODE_MAX) },
@@ -1261,7 +1225,6 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_level_lights", &EditorRenderSettings::levelLights },
         { "rt_model_lights", &EditorRenderSettings::modelLights },
         { "rt_bloom", &EditorRenderSettings::bloomEnabled },
-        { "rt_lens_flare", &EditorRenderSettings::lensFlareEnabled },
         { "rt_distortion", &EditorRenderSettings::distortionEnabled },
         { "rt_motionblur", &EditorRenderSettings::motionBlurEnabled },
         { "rt_motionblur_weapon", &EditorRenderSettings::motionBlurWeapon },

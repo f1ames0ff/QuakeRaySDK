@@ -22,7 +22,6 @@
 #include "RhiDistortionPass.h"
 #include "RhiFrameContext.h"
 #include "RhiExposureHistory.h"
-#include "RhiLensFlarePass.h"
 #include "RhiPipeline.h"
 #include "RhiResources.h"
 #include "RhiTextureSource.h"
@@ -96,13 +95,10 @@ constexpr uint32_t COMPOSE_ITERATION_PUSH_SIZE = 4;
 constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 64;
 
 constexpr uint32_t COMPOSE_BLOOM_RESULT_BINDING = 500;
-constexpr uint32_t COMPOSE_LENS_FLARE_RESULT_BINDING = 501;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_BINDING = 502;
 constexpr uint32_t TAAU_REACTIVE_MASK_BINDING = 503;
 static_assert(COMPOSE_BLOOM_RESULT_BINDING >= ShFramebuffers_Count * 3,
               "COMPOSE_BLOOM_RESULT_BINDING must stay above the generated framebuffer bindings");
-static_assert(COMPOSE_LENS_FLARE_RESULT_BINDING >= ShFramebuffers_Count * 3,
-              "COMPOSE_LENS_FLARE_RESULT_BINDING must stay above the generated framebuffer bindings");
 static_assert(TAAU_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
               "TAAU_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
 
@@ -125,7 +121,6 @@ constexpr uint32_t FRAMEBUFFER_SRV_OFFSET = ShFramebuffers_Count;
 constexpr uint32_t FRAMEBUFFER_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
 
 constexpr uint32_t COMPOSE_BLOOM_RESULT_SLOT = COMPOSE_BLOOM_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
-constexpr uint32_t COMPOSE_LENS_FLARE_RESULT_SLOT = COMPOSE_LENS_FLARE_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_SLOT = COMPOSE_OPTICAL_SAMPLER_BINDING - FRAMEBUFFER_SAMPLER_OFFSET;
 constexpr uint32_t TAAU_REACTIVE_MASK_SLOT = TAAU_REACTIVE_MASK_BINDING - FRAMEBUFFER_SRV_OFFSET;
 
@@ -1134,10 +1129,6 @@ constexpr uint32_t BLOOM_INPUT_IMAGE_SLOT = FindComposeImage(FB_IMAGE_INDEX_BLOO
 static_assert(BLOOM_INPUT_IMAGE_SLOT != COMPOSE_IMAGE_NONE,
               "BLOOM_INPUT has to be part of the compose image union");
 
-constexpr uint32_t IS_SKY_IMAGE_SLOT = FindComposeImage(FB_IMAGE_INDEX_IS_SKY);
-static_assert(IS_SKY_IMAGE_SLOT != COMPOSE_IMAGE_NONE,
-              "IS_SKY has to be part of the compose image union");
-
 // The exact set-0 layout of one pass: Compute visibility (the RT passes' AllRayTracing layouts have
 // no Compute bit and the pinned backend would skip them for a compute pipeline,
 // validation-device.cpp:1002-1003), one item per declared raw binding, the block's offsets.
@@ -1198,7 +1189,6 @@ nvrhi::BindingLayoutHandle CreatePrepareFinalLayout(nvrhi::IDevice *device)
     }
 
     desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(COMPOSE_BLOOM_RESULT_SLOT));
-    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(COMPOSE_LENS_FLARE_RESULT_SLOT));
     desc.addItem(nvrhi::BindingLayoutItem::Sampler(COMPOSE_OPTICAL_SAMPLER_SLOT));
 
     return device->createBindingLayout(desc);
@@ -1318,12 +1308,10 @@ nvrhi::BindingSetHandle CreateFramebufferSet(nvrhi::IDevice *device,
 nvrhi::BindingSetHandle CreatePrepareFinalSet(nvrhi::IDevice *device,
                                              const nvrhi::TextureHandle *pEngineTextures,
                                              nvrhi::ITexture *pBloomTexture,
-                                             nvrhi::ITexture *pLensFlareTexture,
                                              nvrhi::ISampler *pSampler,
                                              nvrhi::IBindingLayout *pLayout)
 {
-    if (device == nullptr || pLayout == nullptr || pBloomTexture == nullptr ||
-        pLensFlareTexture == nullptr || pSampler == nullptr)
+    if (device == nullptr || pLayout == nullptr || pBloomTexture == nullptr || pSampler == nullptr)
     {
         return nullptr;
     }
@@ -1353,7 +1341,6 @@ nvrhi::BindingSetHandle CreatePrepareFinalSet(nvrhi::IDevice *device,
     }
 
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(COMPOSE_BLOOM_RESULT_SLOT, pBloomTexture));
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(COMPOSE_LENS_FLARE_RESULT_SLOT, pLensFlareTexture));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(COMPOSE_OPTICAL_SAMPLER_SLOT, pSampler));
 
     return device->createBindingSet(setDesc, pLayout);
@@ -1410,27 +1397,6 @@ RhiBloomPass::Settings BuildBloomSettings(const QrPostEffectsBloomParams &params
     return settings;
 }
 
-RhiLensFlarePass::Settings BuildLensFlareSettings(const QrPostEffectsLensFlareParams &params)
-{
-    RhiLensFlarePass::Settings settings;
-    settings.isActive = params.isActive != 0;
-    settings.intensity = params.intensity;
-    settings.threshold = params.threshold;
-    settings.knee = params.knee;
-    settings.centerExclusion = params.centerExclusion;
-    settings.edgeFade = params.edgeFade;
-    settings.ghostCount = params.ghostCount;
-    settings.ghostDispersal = params.ghostDispersal;
-    settings.arcIntensity = params.arcIntensity;
-    settings.arcRadius = params.arcRadius;
-    settings.arcWidth = params.arcWidth;
-    settings.veilingIntensity = params.veilingIntensity;
-    settings.chromaticDispersion = params.chromaticDispersion;
-    settings.anamorphicIntensity = params.anamorphicIntensity;
-    settings.quality = params.quality;
-    return settings;
-}
-
 float SanitizePositiveOrZero(float value)
 {
     return (std::isfinite(value) && value > 0.0f) ? value : 0.0f;
@@ -1477,12 +1443,11 @@ static_assert(sizeof(OpticalControlPush) == COMPOSE_OPTICAL_CONTROL_PUSH_SIZE);
 OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs &inputs,
                                            float bloomStrength,
                                            bool hasBloom,
-                                           bool hasLensFlare,
                                            float opticalCaStrength)
 {
     OpticalControlPush push;
     push.data[0] = bloomStrength;
-    push.data[1] = hasLensFlare ? 1.0f : 0.0f;
+    push.data[1] = 0.0f;
     push.data[2] = hasBloom ? 1.0f : 0.0f;
 
     if (inputs.postEffectParams.pBloom != nullptr)
@@ -1539,11 +1504,6 @@ void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
     distortionPass = pDistortion;
 }
 
-void RhiRtComposePass::SetLensFlarePass(RhiLensFlarePass *pLensFlare)
-{
-    lensFlarePass = pLensFlare;
-}
-
 RhiRtComposePass::~RhiRtComposePass()
 {
     if (device != nullptr)
@@ -1572,7 +1532,6 @@ RhiRtComposePass::~RhiRtComposePass()
         target.prepareFinalSet = nullptr;
         target.taauSet = nullptr;
         target.prepareFinalBloomTexture = nullptr;
-        target.prepareFinalLensFlareTexture = nullptr;
         target.taauReactiveTexture = nullptr;
 
         for (nvrhi::TextureHandle &texture : target.engineTextures)
@@ -2631,40 +2590,6 @@ nvrhi::ITexture *RhiRtComposePass::DispatchBloomPass(const RenderInputs &inputs,
     return pResult;
 }
 
-nvrhi::ITexture *RhiRtComposePass::DispatchLensFlarePass(const RenderInputs &inputs,
-                                                         Target &target,
-                                                         nvrhi::ITexture *pHdrSource)
-{
-    const auto *pFlare = inputs.postEffectParams.pLensFlare;
-    if (lensFlarePass == nullptr || !lensFlarePass->IsCreated() || pFlare == nullptr || !pFlare->isActive)
-    {
-        return nullptr;
-    }
-
-    if (!std::isfinite(pFlare->intensity) || !(pFlare->intensity > 0.0f))
-    {
-        return nullptr;
-    }
-
-    RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_IS_SKY);
-    inputs.pCommandList->commitBarriers();
-
-    RhiLensFlarePass::RenderInputs flareInputs;
-    flareInputs.pCommandList = inputs.pCommandList;
-    flareInputs.frameIndex = inputs.frameIndex;
-    flareInputs.pHdrSource = pHdrSource;
-    flareInputs.pBloomDownsample = nullptr;
-    flareInputs.pIsSkyTexture = target.engineTextures[IS_SKY_IMAGE_SLOT].Get();
-    flareInputs.width = inputs.width;
-    flareInputs.height = inputs.height;
-    flareInputs.cameraAngle = inputs.cameraAngle;
-
-    inputs.timerSink.Begin(inputs.pCommandList, rhi::IDTECH8_TIMER_COMPOSE_FLARE);
-    lensFlarePass->Render(flareInputs, BuildLensFlareSettings(*pFlare));
-    inputs.timerSink.End(inputs.pCommandList, rhi::IDTECH8_TIMER_COMPOSE_FLARE);
-    return lensFlarePass->GetResultTexture(inputs.frameIndex);
-}
-
 bool RhiRtComposePass::PrepareTargetsForFrame(const PrepareTargetsInputs &inputs)
 {
     if (!created || inputs.pCommandList == nullptr)
@@ -2682,7 +2607,6 @@ bool RhiRtComposePass::PrepareTargetsForFrame(const PrepareTargetsInputs &inputs
     EnsureDummyTexturesCleared(inputs.pCommandList);
     return true;
 }
-
 void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
                                                  Target &target,
                                                  uint32_t groupsX,
@@ -2692,19 +2616,16 @@ void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
 
     float bloomStrength = 0.0f;
     nvrhi::ITexture *const pBloomResult = DispatchBloomPass(inputs, pHdrSource, bloomStrength);
-    nvrhi::ITexture *const pLensFlareResult = DispatchLensFlarePass(inputs, target, pHdrSource);
 
     nvrhi::ITexture *const pBloomTexture =
         pBloomResult != nullptr ? pBloomResult : opticalDummyTexture.Get();
-    nvrhi::ITexture *const pLensFlareTexture =
-        pLensFlareResult != nullptr ? pLensFlareResult : opticalDummyTexture.Get();
 
     const float opticalCaStrength =
         EvaluateOpticalCa(inputs.postEffectParams.pChromaticAberration, inputs.currentTime);
-    const OpticalControlPush push = BuildOpticalControlPush(
-        inputs, bloomStrength, pBloomResult != nullptr, pLensFlareResult != nullptr, opticalCaStrength);
+    const OpticalControlPush push =
+        BuildOpticalControlPush(inputs, bloomStrength, pBloomResult != nullptr, opticalCaStrength);
 
-    if (PreparePrepareFinalSet(target, pBloomTexture, pLensFlareTexture))
+    if (PreparePrepareFinalSet(target, pBloomTexture))
     {
         RecordDispatch(inputs.pCommandList, prepareFinalPipeline,
                        { target.prepareFinalSet, target.uniformSet,
@@ -2717,11 +2638,6 @@ void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
     if (pBloomResult != nullptr)
     {
         inputs.pCommandList->setTextureState(pBloomResult, nvrhi::AllSubresources,
-                                             nvrhi::ResourceStates::UnorderedAccess);
-    }
-    if (pLensFlareResult != nullptr)
-    {
-        inputs.pCommandList->setTextureState(pLensFlareResult, nvrhi::AllSubresources,
                                              nvrhi::ResourceStates::UnorderedAccess);
     }
 }
@@ -3211,7 +3127,6 @@ void RhiRtComposePass::ReleaseFramebufferSets(Target &target)
     target.prepareFinalSet = nullptr;
     target.taauSet = nullptr;
     target.prepareFinalBloomTexture = nullptr;
-    target.prepareFinalLensFlareTexture = nullptr;
     target.taauReactiveTexture = nullptr;
 }
 
@@ -3453,12 +3368,10 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
 }
 
 bool RhiRtComposePass::PreparePrepareFinalSet(Target &target,
-                                              nvrhi::ITexture *pBloomTexture,
-                                              nvrhi::ITexture *pLensFlareTexture)
+                                              nvrhi::ITexture *pBloomTexture)
 {
     if (target.prepareFinalSet != nullptr &&
-        target.prepareFinalBloomTexture == pBloomTexture &&
-        target.prepareFinalLensFlareTexture == pLensFlareTexture)
+        target.prepareFinalBloomTexture == pBloomTexture)
     {
         return true;
     }
@@ -3470,11 +3383,9 @@ bool RhiRtComposePass::PreparePrepareFinalSet(Target &target,
 
     target.prepareFinalSet = CreatePrepareFinalSet(device, target.engineTextures,
                                                    pBloomTexture,
-                                                   pLensFlareTexture,
                                                    opticalDummySampler.Get(),
                                                    prepareFinalFramebufferLayout);
     target.prepareFinalBloomTexture = pBloomTexture;
-    target.prepareFinalLensFlareTexture = pLensFlareTexture;
 
     if (target.prepareFinalSet == nullptr)
     {

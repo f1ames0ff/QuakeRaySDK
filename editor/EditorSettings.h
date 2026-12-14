@@ -198,7 +198,7 @@ struct EditorRenderSettings
     int32_t bloomQuality = int32_t(QR_DEFAULT_BLOOM_QUALITY);  // rt_bloom_quality
 
     // Screen post effects. gl_vidsdl.c builds these from rt_vignette, rt_filmgrain,
-    // rt_sharpen_strength, rt_local_exposure, lens flare, distortion, motion blur, color
+    // rt_sharpen_strength, rt_local_exposure, distortion, motion blur, color
     // grading and chromatic aberration on every frame.
     float vignetteIntensity = QR_DEFAULT_VIGNETTE;             // rt_vignette
     float vignetteStart = 0.45f;                               // rt_vignette_start
@@ -209,23 +209,6 @@ struct EditorRenderSettings
     float sharpenStrength = QR_DEFAULT_SHARPEN_STRENGTH;       // rt_sharpen_strength
     float localExposure = QR_DEFAULT_LOCAL_EXPOSURE;           // rt_local_exposure
     float chromaticAberration = QR_DEFAULT_CHROMATIC_ABERRATION; // rt_chromatic_aberration
-
-    // Spherical Lens Flare
-    bool lensFlareEnabled = QR_DEFAULT_LENS_FLARE != 0.0f;         // rt_lens_flare
-    float lensFlareIntensity = QR_DEFAULT_LENS_FLARE_INTENSITY;    // rt_lens_flare_intensity
-    float lensFlareThreshold = 4.5f;        // rt_lens_flare_threshold
-    float lensFlareKnee = 0.30f;            // rt_lens_flare_knee
-    float lensFlareCenterExclusion = 0.35f; // rt_lens_flare_center_exclusion
-    float lensFlareEdgeFade = 0.85f;        // rt_lens_flare_edge_fade
-    int32_t lensFlareGhostCount = 3;        // rt_lens_flare_ghost_count
-    float lensFlareGhostDispersal = 0.35f;  // rt_lens_flare_ghost_dispersal
-    float lensFlareArcIntensity = 0.65f;    // rt_lens_flare_arc_intensity
-    float lensFlareArcRadius = 0.78f;       // rt_lens_flare_arc_radius
-    float lensFlareArcWidth = 0.052f;       // rt_lens_flare_arc_width
-    float lensFlareVeiling = 0.30f;         // rt_lens_flare_veiling
-    float lensFlareChromatic = 0.35f;       // rt_lens_flare_chromatic
-    float lensFlareAnamorphic = 0.0f;       // rt_lens_flare_anamorphic
-    int32_t lensFlareQuality = 0;           // rt_lens_flare_quality
 
     // Screen Distortion (heat haze / shockwaves / vortex)
     bool distortionEnabled = QR_DEFAULT_DISTORTION != 0.0f;        // rt_distortion
@@ -429,7 +412,6 @@ struct EditorFrameParams
     QrPostEffectsVignetteParams vignette = {};
     QrPostEffectsFilmGrainParams filmGrain = {};
     QrPostEffectsSharpenParams sharpen = {};
-    QrPostEffectsLensFlareParams lensFlare = {};
     QrPostEffectsColorGradingParams colorGrading = {};
     QrPostEffectsDistortionParams distortion = {};
     QrPostEffectsMotionBlurParams motionBlur = {};

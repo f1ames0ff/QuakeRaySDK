@@ -57,7 +57,6 @@ class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
 namespace FidelityFX { class FrameGeneration; }
-class RhiLensFlarePass;
 class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
@@ -371,7 +370,6 @@ public:
         QrDrawFramePostEffectsParams postEffectParams = {};
         uint32_t postEffectFrameId = 0;
         float currentTime = 0.0f;
-        float cameraAngle = 0.0f;
         const DistortionPrimitive *distortionPrimitives = nullptr;
         uint32_t distortionPrimitiveCount = 0;
 
@@ -536,7 +534,6 @@ public:
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
     void SetLiquidWavePass(RhiLiquidWavePass *pPass) { liquidWavePass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
-    void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
     void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
 
     NvrhiFrameSkeleton(const NvrhiFrameSkeleton &other) = delete;
@@ -847,7 +844,6 @@ private:
 
     RhiBloomPass *bloomPass = nullptr;
     RhiDistortionPass *distortionPass = nullptr;
-    RhiLensFlarePass *lensFlarePass = nullptr;
     RhiMotionBlurPass *motionBlurPass = nullptr;
 
     // The wraps of the engine DecalManager buffers (A5.6): the per-slot staging as a copy source and
@@ -1050,7 +1046,6 @@ private:
         INTERNAL_GPU_PASS_COMPOSE_ATROUS = rhi::IDTECH8_TIMER_COMPOSE_ATROUS,
         INTERNAL_GPU_PASS_COMPOSE_OVERLAY = rhi::IDTECH8_TIMER_COMPOSE_OVERLAY,
         INTERNAL_GPU_PASS_COMPOSE_OPTICAL = rhi::IDTECH8_TIMER_COMPOSE_OPTICAL,
-        INTERNAL_GPU_PASS_COMPOSE_FLARE = rhi::IDTECH8_TIMER_COMPOSE_FLARE,
         INTERNAL_GPU_PASS_POST_FINISH = rhi::IDTECH8_TIMER_POST_FINISH,
         INTERNAL_GPU_PASS_POST_COPY = rhi::IDTECH8_TIMER_POST_COPY,
         INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT

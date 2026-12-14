@@ -71,7 +71,6 @@ class RhiBloomPass;
 class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
-class RhiLensFlarePass;
 class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
@@ -434,7 +433,6 @@ private:
     std::shared_ptr<RhiRtComposePass>       rhiRtComposePass;
     std::shared_ptr<RhiBloomPass>           rhiBloomPass;
     std::shared_ptr<RhiDistortionPass>      rhiDistortionPass;
-    std::shared_ptr<RhiLensFlarePass>       rhiLensFlarePass;
     std::shared_ptr<RhiMotionBlurPass>      rhiMotionBlurPass;
     std::shared_ptr<RhiShadowMapPass>       rhiShadowMapPass;
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
