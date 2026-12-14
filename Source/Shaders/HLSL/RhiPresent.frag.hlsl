@@ -86,6 +86,14 @@ float3 linearToPq( const float3 nits )
     return pow( ( c1 + c2 * Lm ) / ( 1.0 + c3 * Lm ), m2 );
 }
 
+float3 linearToSrgbExact( const float3 linearRgb )
+{
+    const float3 c = saturate( linearRgb );
+    const float3 lo = c * 12.92;
+    const float3 hi = 1.055 * pow( max( c, (float3)1e-7 ), (float3)( 1.0 / 2.4 ) ) - 0.055;
+    return lerp( hi, lo, step( c, (float3)0.0031308 ) );
+}
+
 float3 encodeDisplayOutput( const float3 linearDisplay, const float modeFlag, const float paperWhite )
 {
     const float safeWhite = ( isfinite( paperWhite ) && paperWhite > 0.0 ) ? paperWhite : 200.0;
@@ -93,6 +101,10 @@ float3 encodeDisplayOutput( const float3 linearDisplay, const float modeFlag, co
         ? (float3)0.0
         : max( linearDisplay, (float3)0.0 );
     const float absMode = abs( modeFlag );
+    if( absMode > 3.5 )
+    {
+        return linearToSrgbExact( clean );
+    }
     if( absMode > 2.5 )
     {
         return clean * ( safeWhite / 80.0 );
@@ -150,10 +162,11 @@ float4 main( [[vk::location(0)]] float2 vUV : TEXCOORD0 ) : SV_Target0
     const float3 curved = exposed / (1.0 + exposed);
 
     // params.exposure.w is the display-referred and HDR output selector:
-    //   |w| in (0.5, 1.5]: SDR display-referred pass-through
+    //   |w| in (0.5, 1.5]: SDR sRGB swapchain pass-through (hardware sRGB conversion)
     //   |w| in (1.5, 2.5]: HDR10 ST.2084 PQ (Rec.2020), paperWhite = exposure.x
-    //   |w| > 2.5:         scRGB FP16 linear (sRGB * paperWhite / 80), paperWhite = exposure.x
-    //   w <= 0:            diagnostic compose (`curved`) before HDR/SDR output.
+    //   |w| in (2.5, 3.5]: scRGB FP16 linear (sRGB * paperWhite / 80), paperWhite = exposure.x
+    //   |w| > 3.5:         SDR UNORM linear-to-sRGB (exact IEC 61966-2-1 encoding)
+    //   w <= 0:            diagnostic compose (`curved`) before HDR/SDR/UNORM output.
     const bool isDisplayReferred = params.exposure.w >= 0.5;
     const float3 linearDisplay = isDisplayReferred ? albedo : curved;
     const float3 display = encodeDisplayOutput( linearDisplay, params.exposure.w, params.exposure.x );

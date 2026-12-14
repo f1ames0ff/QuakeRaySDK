@@ -25,6 +25,7 @@ import copyright_header  # noqa: E402
 DEFAULT_BASE = "origin/main"
 EXCLUDE_PREFIXES = (
     "Source/FidelityFX_SDK_1.1.4/",
+    "Source/FidelityFX_SDK_2.4/",
     "Source/KTX/",
     "Source/Stb/",
     "Source/Vma/",

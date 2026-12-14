@@ -11,7 +11,7 @@ with [embedding.md](embedding.md) for a walkthrough and use
 The [host feature matrix](host-feature-matrix.md) links the focused guides for
 sun/god rays, lights/DTAL/NEE, GI/ReSTIR/denoiser and other frame blocks.
 
-Current API version: `QR_API_VERSION 1.10.0000`.
+Current API version: `QR_API_VERSION 1.11.0000`.
 
 The package is source-level: rebuild the host and SDK together when updating.
 `QR_API_VERSION`, `QR_SPATIAL_CONVENTION_VERSION` and the in/out
@@ -360,7 +360,12 @@ host's entity or map format.
 | `qrDrawFrame` | Consume `QrDrawFrameInfo`, record the scene, join a pending acquire at the present boundary, submit and present. If no explicit acquire occurred, it acquires lazily at that boundary. |
 | `qrSetFogVolumes` | Replace the persistent local fog-volume set. |
 | `qrIsSuspended` | Query whether presentation is currently suspended (for example when minimized). |
-| `qrIsRenderUpscaleTechniqueAvailable` | Query FSR/DLSS/fallback availability before selecting frame resolution settings. |
+| `qrIsRenderUpscaleTechniqueAvailable` | Query FSR 3 / FSR 4 / DLSS / fallback availability (`AMD_FSR4` checks ML provider support directly with no 3.x fallback). |
+| `qrIsFrameGenerationAvailable` | Query whether `QR_FRAME_GENERATION_MODE_FSR4` (ML 4.x+, no 3.x fallback) or `QR_FRAME_GENERATION_MODE_FSR3` (analytical 3.x) is supported on the active device and installed FFX libraries. |
+| `qrSetFrameGeneration` | Request `QrFrameGenerationMode` (`OFF`, `FSR4`, `FSR3`) and async-compute / debug line flags via `QrFrameGenerationInfo` (recreates swapchain when toggled). |
+| `qrGetFrameGenerationStatus` | Read live availability, active state, provider versions (`pUpscaleProvider`, `pFrameGenerationProvider`, `pSwapchainProvider`), and `presentedFpsX10` (actual presented FPS including generated frames). |
+
+At runtime, the FidelityFX loader discovers the signed AMD add-on DLLs (`amd_fidelityfx_loader_vk.dll` + signed provider DLLs) or the open-source `Source/FidelityFX_SDK_1.1.4` provider in priority order: `$QRAY_FFX_DIR`, `<exe>/` and `<exe>/ffx/`, renderer module directory, and system search paths. Neither `QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4` nor `QR_FRAME_GENERATION_MODE_FSR4` silently falls back to analytical 3.x; hosts should expose explicit unavailable states when missing (for example on Linux, where signed AMD FSR 4 binaries are not shipped). While frame generation is active on the swapchain, the SDK enforces `QR_PRESENT_MODE_VSYNC` (`VK_PRESENT_MODE_FIFO_KHR`) to preserve valid interpolation pacing and restores the caller's requested present mode once frame generation turns off.
 
 For the recommended flow, call `qrAcquireFrame` after a successful
 `qrStartFrame` and run it alongside preparation and upload of frame-scoped

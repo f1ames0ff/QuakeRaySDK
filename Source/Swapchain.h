@@ -30,6 +30,7 @@
 #include "CommandBufferManager.h"
 #include "ISwapchainDependency.h"
 #include "SwapchainPolicy.h"
+#include "FrameGeneration.h"
 
 #ifndef VK_USE_PLATFORM_WIN32_KHR
 typedef VkResult(VKAPI_PTR *PFN_vkAcquireFullScreenExclusiveModeEXT)(VkDevice device, VkSwapchainKHR swapchain);
@@ -76,6 +77,7 @@ public:
 
     bool RequestPresentMode(QrPresentMode mode);
     void SetMaxFrameLatency(uint64_t frames);
+    uint64_t GetMaxFrameLatency() const { return maxFrameLatency; }
     void SetFullscreenExclusive(bool want, bool focus);
     void SetPrintFunction(PrintFunction pfnPrint);
     void SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata);
@@ -114,6 +116,10 @@ public:
     bool HasValidExtent() const;
     const char *GetPresentModeName() const;
 
+    void SetFrameGeneration(std::shared_ptr<FidelityFX::FrameGeneration> fg);
+    bool IsFrameGenerationActive() const { return fgSwapchainActive; }
+    VkSwapchainKHR GetHandle() const { return swapchain; }
+
 private:
     VkExtent2D GetOptimalExtent() const;
     VkResult GetSurfaceCapabilities(VkSurfaceCapabilitiesKHR *outCaps) const;
@@ -126,15 +132,29 @@ private:
     bool TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force = false);
 
     void Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode, VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+    bool QueryPresentWait2Support(QrPresentMode mode) const;
+    bool ShouldUseFrameGenerationSwapchain() const;
+    void ApplyFrameGenerationSwapchainUsage(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                            const VkSurfaceCapabilitiesKHR &surfCapabilities,
+                                            bool useFgSwapchain) const;
+    VkResult CreateNativeOrFrameGenerationSwapchain(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                                    VkSwapchainKHR &oldSwapchain,
+                                                    bool useFgSwapchain);
+    PFN_vkGetSwapchainImagesKHR ResolveGetSwapchainImagesFn() const;
+    bool TryCreateFrameGenerationSwapchain(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                           VkSwapchainKHR &oldSwapchain,
+                                           VkResult &outResult);
     void Destroy();
     VkSwapchainKHR DestroyWithoutSwapchain();
 
     void WaitPresentFences();
     void PollPresentFences();
+    void PollFrameGenerationPresentCount();
     void ObservePresentCompletion();
 
     void CallCreateSubscribers();
     void CallDestroySubscribers();
+    void TransitionInitialSwapchainImages() const;
     bool WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquireTimings &timings);
     void UpdateFullscreenExclusiveState();
     void RefreshSurfaceFormats();
@@ -188,6 +208,7 @@ private:
     std::vector<VkImageView> swapchainViews;
     std::vector<VkSemaphore> renderFinishedSemaphores;
 
+    bool presentFencesSupported;
     bool usePresentFences;
     std::vector<VkFence> presentFences;
     std::vector<uint8_t> presentFencePending;
@@ -198,8 +219,7 @@ private:
     uint64_t currentPresentId;
     uint64_t waitablePresentId;
     uint64_t maxFrameLatency;
-    uint64_t presentSampleStartUs;
-    uint32_t presentSampleFrames;
+    PresentFpsTracker presentFpsTracker;
     std::atomic<uint32_t> presentFpsX10;
 
     SwapchainRecreateState recreateState;
@@ -213,6 +233,13 @@ private:
     mutable VkResult cachedSurfaceCapsResult;
     mutable bool cachedSurfaceCapsValid;
     mutable bool cachedIsExtentOptimal;
+
+    std::shared_ptr<FidelityFX::FrameGeneration> frameGeneration;
+    FidelityFX::FrameGenerationSwapchainFunctions fgFunctions;
+    bool fgSwapchainActive = false;
+    bool fgRequested = false;
+    bool fgSwapchainFallbackFailed = false;
+    QrFrameGenerationMode fgFallbackFailedMode = QR_FRAME_GENERATION_MODE_OFF;
 };
 
 }
