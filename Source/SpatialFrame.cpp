@@ -186,6 +186,15 @@ QrFloat3D SpatialFrame::Point(const QrFloat3D &value) const
     } };
 }
 
+QrFloat3D SpatialFrame::PointToHost(const QrFloat3D &value) const
+{
+    return { {
+        invScale * (sceneToHost[0][0] * value.data[0] + sceneToHost[0][1] * value.data[1] + sceneToHost[0][2] * value.data[2]),
+        invScale * (sceneToHost[1][0] * value.data[0] + sceneToHost[1][1] * value.data[1] + sceneToHost[1][2] * value.data[2]),
+        invScale * (sceneToHost[2][0] * value.data[0] + sceneToHost[2][1] * value.data[1] + sceneToHost[2][2] * value.data[2]),
+    } };
+}
+
 QrFloat3D SpatialFrame::SceneUpInHost() const
 {
     return { { sceneToHost[0][1], sceneToHost[1][1], sceneToHost[2][1] } };

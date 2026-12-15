@@ -183,7 +183,7 @@ float3 softClampReflRadiance(const float3 rad, float shoulder)
 float3 traceLiquidRtReflection(
     const float3 worldPos, const float3 surfNormal, const float3 R, const float3 V,
     const float3 camPos, const int2 renderMax, const bool hasSceneBuffers,
-    const Q2SH lf, const float fallbackReflScale)
+    const Q2SH lf, const float fallbackReflScale, const bool skipRefractHits)
 {
     RayDesc ray;
     ray.Origin = worldPos + surfNormal * 0.012;
@@ -191,7 +191,9 @@ float3 traceLiquidRtReflection(
     ray.TMin = 0.012;
     ray.TMax = min(globalUniform.rayLength, 64.0);
 
-    const uint cullMask = globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT;
+    const uint cullMask = skipRefractHits
+        ? (globalUniform.rayCullMaskWorld & ~uint(INSTANCE_MASK_REFRACT))
+        : (globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT);
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(topLevelAS, 0u, cullMask, ray);
 
@@ -348,6 +350,15 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 rawColor = field.rgb * invD;
     const float3 baseN = safeNormalize(geom.xyz * invD);
     const float refDepth = geom.w * invD;
+    const float4 optics = fluidOpticsTex.Load(int3(pix, 0)) * invD;
+    uint liquidKind = uint(round(optics.x));
+    if (liquidKind == 0u)
+    {
+        liquidKind = liquidResolveKind(0u, rawColor);
+    }
+    const float scatterStrength = saturate(optics.y);
+    const float f0 = clamp(optics.z, 0.015, 0.080);
+    const float emissionGain = saturate(optics.w);
 
     const int2 renderMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) - 1, (int2)0);
     const float hTL = sampleNeighborHeight(pix + int2(-1, -1), renderMax, refDepth);
@@ -388,9 +399,13 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
     const float airborneFactor = hasSceneBuffers ? smoothstep(0.06, 0.24, sceneDistHere - rayT) : 1.0;
     const bool isAirborne = airborneFactor > 0.5;
+    const bool isClearAirLiquid =
+        isAirborne && (liquidKind == LIQUID_KIND_WATER || liquidKind == LIQUID_KIND_ACID);
 
     const float hCenter = evalLiquidHeight(D);
-    const float normalBump = isAirborne ? 0.85 : lerp(0.18, 0.0, smoothstep(0.06, 0.26, hCenter));
+    const float normalBump = isAirborne
+        ? (isClearAirLiquid ? 0.50 : 0.85)
+        : lerp(0.18, 0.0, smoothstep(0.06, 0.26, hCenter));
     float3 N = safeNormalize(baseN + (-dHx * dirRight - dHy * dirDown) * normalBump);
     N = safeNormalize(N + V * max(0.0, 0.04 - dot(N, V)));
 
@@ -459,7 +474,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     }
     else
     {
-        airIndirect = max(direct3d * 0.22 + (float3)0.045, (float3)0.0);
+        airIndirect = max(direct3d * 0.22, (float3)0.0);
     }
 
     if (globalUniform.transparencyFroxelParams.x != 0u)
@@ -486,19 +501,18 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 directLit = lerp(groundDirect, airDirect, airborneFactor);
     const float3 indirect = lerp(groundIndirect, airIndirect, airborneFactor);
 
-    const float4 optics = fluidOpticsTex.Load(int3(pix, 0)) * invWeight;
-    uint liquidKind = uint(round(optics.x));
-    if (liquidKind == 0u)
-    {
-        liquidKind = liquidResolveKind(0u, rawColor);
-    }
-    const float scatterStrength = saturate(optics.y);
-    const float f0 = clamp(optics.z, 0.015, 0.080);
-    const float emissionGain = saturate(optics.w);
     const float3 sigma = liquidSigmaForKind(liquidKind);
 
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
-    const float opticalDepth = (isAirborne ? 0.55 : 0.22) + thickness * 1.60;
+    float opticalDepth = (isAirborne ? 0.55 : 0.22) + thickness * 1.60;
+    if (isAirborne && liquidKind == LIQUID_KIND_WATER)
+    {
+        opticalDepth = 0.06 + thickness * 0.26;
+    }
+    else if (isAirborne && liquidKind == LIQUID_KIND_ACID)
+    {
+        opticalDepth = 0.12 + thickness * 0.48;
+    }
     const float3 transmittance = exp(-sigma * opticalDepth);
     const bool suppressRestingWetRefl =
         (globalUniform.surfaceStainWetReflections == 0u) &&
@@ -506,10 +520,12 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float reflWeight = suppressRestingWetRefl ? airborneFactor : 1.0;
 
     // Screen-space refraction: water bends the already composed scene instead of
-    // becoming a white diffuse volume. Blood/acid use a smaller offset.
+    // becoming a white diffuse volume. Blood/lava use a smaller offset.
+    const float waterRefract = isAirborne ? 0.022 : 0.0075;
+    const float acidRefract = isAirborne ? 0.014 : 0.0045;
     const float refractScale = (liquidKind == LIQUID_KIND_WATER
-        ? 0.0075
-        : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025)) * reflWeight;
+        ? waterRefract
+        : (liquidKind == LIQUID_KIND_ACID ? acidRefract : 0.0025)) * reflWeight;
     const float2 refractDir = float2(dot(N, screenRight), dot(N, screenDown));
     const int2 candidatePix = clamp(
         pix + int2(refractDir * refractScale * (0.35 + thickness) *
@@ -528,18 +544,43 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 bgColor = hasSceneBuffers
         ? max(preFinalTex.Load(int3(refractPix, 0)).rgb, (float3)0.0)
         : (float3)0.0;
-    const float3 tint = lerp((float3)1.0, saturate(rawColor), 0.28);
+    float3 tint = lerp((float3)1.0, saturate(rawColor), 0.28);
+    if (isAirborne && liquidKind == LIQUID_KIND_WATER)
+    {
+        tint = (float3)1.0;
+    }
+    else if (isAirborne && liquidKind == LIQUID_KIND_ACID)
+    {
+        tint = lerp((float3)1.0, lerp((float3)1.0, saturate(rawColor), 0.32), smoothstep(0.05, 0.75, thickness));
+    }
     const float scatterVisibility = 1.0 - dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
     const float3 scatterAlbedo = (liquidKind == LIQUID_KIND_LAVA)
         ? float3(0.055, 0.048, 0.044)
         : rawColor;
-    const float3 scatterRgb = scatterAlbedo * max(directLit + indirect, (float3)0.008) *
-                              scatterStrength * scatterVisibility;
+    const float3 rawTotalLit = max(directLit + indirect, (float3)0.0);
+    float3 effScatterLit = rawTotalLit;
+    float effScatterStrength = scatterStrength;
+    if (isAirborne && liquidKind == LIQUID_KIND_WATER)
+    {
+        const float litLum = getLuminance(rawTotalLit);
+        const float compLum = litLum / (1.0 + litLum * 0.55);
+        effScatterLit = rawTotalLit * (compLum / max(litLum, 1e-5));
+        effScatterStrength *= 0.28;
+    }
+    else if (isAirborne && liquidKind == LIQUID_KIND_ACID)
+    {
+        const float litLum = getLuminance(rawTotalLit);
+        const float compLum = litLum / (1.0 + litLum * 0.42);
+        effScatterLit = rawTotalLit * (compLum / max(litLum, 1e-5));
+        effScatterStrength *= 0.32;
+    }
+    const float3 scatterRgb = scatterAlbedo * effScatterLit * effScatterStrength * scatterVisibility;
     const float3 bodyRgb = bgColor * transmittance * tint + scatterRgb;
 
     const float rawNdotV = saturate(dot(N, V));
     const float NdotV = isAirborne ? rawNdotV : max(rawNdotV, saturate(dot(baseN, V)) * 0.75);
-    const float F = f0 + (1.0 - f0) * pow(1.0 - NdotV, 5.0);
+    const float fresnelNdotV = isClearAirLiquid ? lerp(0.28, 1.0, NdotV) : NdotV;
+    const float F = f0 + (1.0 - f0) * pow(1.0 - fresnelNdotV, 5.0);
     const float F_eff = F * reflWeight;
     const float specF = max(F, f0) * reflWeight;
 
@@ -566,18 +607,28 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         }
 
         reflRgb = traceLiquidRtReflection(
-            worldPos, isAirborne ? N : baseN, R, V, camPos, renderMax, hasSceneBuffers, lf, fallbackReflScale);
+            worldPos, isAirborne ? N : baseN, R, V, camPos, renderMax, hasSceneBuffers, lf, fallbackReflScale, isClearAirLiquid);
+        if (isClearAirLiquid)
+        {
+            reflRgb = softClampReflRadiance(reflRgb, 2.5) * 0.45;
+        }
         if (!isAirborne)
         {
             reflRgb *= lerp(0.45, 1.0, surfaceAo);
         }
 
-        const float directLum = getLuminance(directLit);
         float gridSpecVis = 1.0;
         if (!isAirborne && hasSceneBuffers && hasGrid1)
         {
+            const float directLum = getLuminance(directLit);
             const float expectedGridLum = max(getLuminance(gridCol1), 1e-4);
             gridSpecVis = saturate(directLum / max(expectedGridLum * 0.35, 0.015));
+        }
+        else if (isClearAirLiquid && (hasGrid1 || hasGrid2))
+        {
+            const float directLum3d = getLuminance(direct3d);
+            const float expectedGridLum = max(getLuminance(gridCol1) + getLuminance(gridCol2), 1e-4);
+            gridSpecVis = saturate(directLum3d / max(expectedGridLum * 0.25, 0.012));
         }
 
         if (hasGrid1)
@@ -595,6 +646,10 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
             const float sceneSunVis = saturate(dot(groundDirect, float3(0.2126, 0.7152, 0.0722)) * 2.5);
             const float sunVis = lerp(sceneSunVis, sunVis3d, airborneFactor);
             specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * specF * 1.10;
+        }
+        if (isClearAirLiquid)
+        {
+            specRgb = softClampReflRadiance(specRgb * 0.45, 2.5);
         }
     }
 
@@ -635,7 +690,8 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
                             reflRgb * finalF +
                             specRgb * specWeight +
                             lavaEmisRgb;
-    const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
+    const float edgeSoft = isClearAirLiquid ? 0.135 : kFluidEdgeSoft;
+    const float coverage = smoothstep(kFluidThreshold - edgeSoft, kFluidThreshold + edgeSoft, D);
     const float avgTrans = dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
 
     RsGpuFluidResolveOutput o;

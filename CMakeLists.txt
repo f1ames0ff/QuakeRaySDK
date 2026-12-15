@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.90.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.91.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -119,6 +119,8 @@ set(renderer_SOURCES
     Source/RayStats.cpp
     Source/ScreenLiquids.cpp
     Source/VolumetricSmoke.cpp
+    Source/UnderwaterLiquidClouds.cpp
+    Source/UnderwaterBubbles.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
     Source/RHI/NvrhiRequirements.cpp
@@ -1561,7 +1563,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.90.0")
+set(QRAY_RENDERER_VERSION "0.91.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

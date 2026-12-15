@@ -121,6 +121,23 @@ uint16_t FloatToHalfBits(float value)
     return static_cast<uint16_t>(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
 }
 
+float HalfBitsToFloat(uint16_t h)
+{
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    if (exp == 0u)
+    {
+        return std::ldexp(static_cast<float>(mant), -24) * (sign != 0u ? -1.0f : 1.0f);
+    }
+    if (exp == 31u)
+    {
+        return 0.0f;
+    }
+    const uint32_t bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    return std::bit_cast<float>(bits);
+}
+
 uint32_t FloatToUnorm8(float value)
 {
     const float clamped = std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f);
@@ -1093,6 +1110,10 @@ void RhiGpuParticlePass::RequestReset()
     screenHitResetEpoch.fetch_add(1u, std::memory_order_release);
     pendingBloodHits.store(0u, std::memory_order_relaxed);
     pendingAcidHits.store(0u, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lwLock(liquidWaterMutex);
+        pendingLiquidWaterEvents.clear();
+    }
 }
 
 void RhiGpuParticlePass::NotifyStaticGeometryChanged()
@@ -1107,6 +1128,13 @@ void RhiGpuParticlePass::ConsumeScreenHits(uint32_t &outBloodHits, uint32_t &out
 {
     outBloodHits = pendingBloodHits.exchange(0u, std::memory_order_relaxed);
     outAcidHits = pendingAcidHits.exchange(0u, std::memory_order_relaxed);
+}
+
+void RhiGpuParticlePass::ConsumeLiquidWaterEvents(std::vector<LiquidWaterEvent> &outEvents)
+{
+    std::lock_guard<std::mutex> lwLock(liquidWaterMutex);
+    outEvents.swap(pendingLiquidWaterEvents);
+    pendingLiquidWaterEvents.clear();
 }
 
 bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex)
@@ -1133,11 +1161,11 @@ bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t fram
         sizeof(ShParticleShatterEvent), true, false, nvrhi::ResourceStates::UnorderedAccess,
         "RhiGpuParticle shatterEvents" + tag);
     slot.screenHitCounterBuffer = CreateStructuredBuffer(
-        device, sizeof(uint32_t) * 2u, sizeof(uint32_t), true, false,
+        device, sizeof(uint32_t) * SCREEN_HIT_BUFFER_UINTS, sizeof(uint32_t), true, false,
         nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle screenHitCounters" + tag);
     {
         nvrhi::BufferDesc readbackDesc;
-        readbackDesc.byteSize = sizeof(uint32_t) * 2u;
+        readbackDesc.byteSize = sizeof(uint32_t) * SCREEN_HIT_BUFFER_UINTS;
         readbackDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
         readbackDesc.debugName = "RhiGpuParticle screenHitReadback" + tag;
         slot.screenHitReadbackBuffer = rhi::createBuffer(device, readbackDesc, readbackDesc.debugName);
@@ -1484,7 +1512,23 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         cmd.emissionSpinClusterSeed[1] = b.spinSpeed;
         cmd.emissionSpinClusterSeed[2] = std::bit_cast<float>(b.cluster);
         cmd.emissionSpinClusterSeed[3] = std::bit_cast<float>(frameSeedCounter++);
-        PackMediumResponse(b.mediumResponse, cmd.mediumResponse);
+        QrParticleMediumResponse medResp = b.mediumResponse;
+        if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE)
+        {
+            if (medResp.buoyancy == 0.0f)
+            {
+                medResp.buoyancy = 0.85f;
+                if (medResp.dragScale == 0.0f)
+                {
+                    medResp.dragScale = 1.2f;
+                }
+            }
+            if (b.gravityScale == 0.0f)
+            {
+                cmd.physics[0] = -0.16f;
+            }
+        }
+        PackMediumResponse(medResp, cmd.mediumResponse);
         cmd.spawnBoxAndPad[0] = std::max(b.spawnBoxHalfExtents.data[0], 0.0f);
         cmd.spawnBoxAndPad[1] = std::max(b.spawnBoxHalfExtents.data[1], 0.0f);
         cmd.spawnBoxAndPad[2] = std::max(b.spawnBoxHalfExtents.data[2], 0.0f);
@@ -1526,6 +1570,14 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
             {
                 remainingStainLifetime = std::max(remainingStainLifetime, shatterEnd);
             }
+        }
+        if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+            (b.flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u)
+        {
+            const float popEnd = cmd.lifeAndScale[1] + 0.75f;
+            remainingMaxLifetime = std::max(remainingMaxLifetime, popEnd);
+            remainingShatterLifetime = std::max(remainingShatterLifetime, popEnd);
+            remainingLiquidLifetime = std::max(remainingLiquidLifetime, popEnd);
         }
         outCmds.push_back(cmd);
     }
@@ -1761,7 +1813,7 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
         pCommandList->writeBuffer(shatterCountersBuffer, &zeroCount, sizeof(zeroCount), 0u);
     }
 
-    const uint32_t kZeroScreenHits[2] = { 0u, 0u };
+    const uint32_t kZeroScreenHits[4] = { 0u, 0u, 0u, 0u };
     pCommandList->writeBuffer(slot.screenHitCounterBuffer, kZeroScreenHits, sizeof(kZeroScreenHits), 0u);
 
     SimParams simParams = {};
@@ -1779,7 +1831,7 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     pendingStaticAttachInvalidate = false;
 
     pCommandList->copyBuffer(slot.screenHitReadbackBuffer, 0u, slot.screenHitCounterBuffer, 0u,
-                             sizeof(uint32_t) * 2u);
+                             sizeof(uint32_t) * SCREEN_HIT_BUFFER_UINTS);
     slot.screenHitReadbackValid = true;
     slot.screenHitEpoch = screenHitResetEpoch.load(std::memory_order_acquire);
 
@@ -1822,11 +1874,39 @@ void RhiGpuParticlePass::ConsumePendingScreenHitReadback(FrameResources &slot)
         const void *mapped = device->mapBuffer(slot.screenHitReadbackBuffer, nvrhi::CpuAccessMode::Read);
         if (mapped != nullptr)
         {
-            uint32_t hits[2] = {};
-            std::memcpy(hits, mapped, sizeof(hits));
+            uint32_t words[SCREEN_HIT_BUFFER_UINTS] = {};
+            std::memcpy(words, mapped, sizeof(words));
             device->unmapBuffer(slot.screenHitReadbackBuffer);
-            pendingBloodHits.fetch_add(hits[0], std::memory_order_relaxed);
-            pendingAcidHits.fetch_add(hits[1], std::memory_order_relaxed);
+            pendingBloodHits.fetch_add(words[0], std::memory_order_relaxed);
+            pendingAcidHits.fetch_add(words[1], std::memory_order_relaxed);
+
+            const uint32_t lwCount = std::min(words[2], MAX_LIQUID_WATER_EVENTS);
+            if (lwCount > 0u)
+            {
+                std::lock_guard<std::mutex> lwLock(liquidWaterMutex);
+                for (uint32_t i = 0u; i < lwCount; i++)
+                {
+                    const uint32_t base = 4u + i * 4u;
+                    const float px = std::bit_cast<float>(words[base + 0u]);
+                    const float py = std::bit_cast<float>(words[base + 1u]);
+                    const float pz = std::bit_cast<float>(words[base + 2u]);
+                    const uint32_t packed = words[base + 3u];
+                    const uint32_t kind = packed & 0x3u;
+                    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || kind == 0u)
+                    {
+                        continue;
+                    }
+                    LiquidWaterEvent ev;
+                    ev.kind = kind;
+                    ev.position[0] = px;
+                    ev.position[1] = py;
+                    ev.position[2] = pz;
+                    ev.size = HalfBitsToFloat(static_cast<uint16_t>(packed >> 16u));
+                    ev.tint[0] = static_cast<float>((packed >> 4u) & 0x3Fu) / 63.0f;
+                    ev.tint[1] = static_cast<float>((packed >> 10u) & 0x3Fu) / 63.0f;
+                    pendingLiquidWaterEvents.push_back(ev);
+                }
+            }
         }
     }
     slot.screenHitReadbackValid = false;

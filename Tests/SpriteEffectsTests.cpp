@@ -780,6 +780,27 @@ void TestSourceActivationSync()
           "syncToSource emitter goes dormant again after sourceHoldSeconds");
 }
 
+void TestWaterBubblePresetAndYaml()
+{
+    LevelEffect bub = MakeDefaultSpriteEmitter(PresetId::WaterBubbles);
+    Check(bub.gpu.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE,
+          "WaterBubbles level effect preset must default to QR_GPU_PARTICLE_RENDER_BUBBLE");
+    Check((bub.gpu.flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u &&
+              (bub.gpu.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u,
+          "WaterBubbles level effect preset must enable media interaction and surface pop");
+    const GpuLayer roundTripLayer = qray::fx::ToGpuLayer(bub.gpu);
+    Check(roundTripLayer.burst.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+              roundTripLayer.burst.mediumResponse.buoyancy > 0.5f,
+          "ToGpuLayer must preserve bubble render mode and assign underwater buoyancy");
+
+    const std::string yaml = "start:\n  effects:\n" + RenderLevelEffectEntry(bub, {}, 2u);
+    std::vector<LevelEffect> parsed;
+    Check(ParseLevelEffectsYaml(yaml, "start", parsed) && parsed.size() == 1u &&
+              parsed[0].gpu.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+              RenderModeFromName("bubble", 0u) == QR_GPU_PARTICLE_RENDER_BUBBLE,
+          "WaterBubbles YAML round-trip preserves render_mode: bubble");
+}
+
 } // namespace
 
 int main()
@@ -789,6 +810,7 @@ int main()
     TestGlowOrbYamlAndGroupDelta();
     TestMultiLayerYamlRoundTrip();
     TestSourceActivationSync();
+    TestWaterBubblePresetAndYaml();
     TestRulesAndOverrides();
     TestPuffStreamNozzle();
     TestIdReuse();

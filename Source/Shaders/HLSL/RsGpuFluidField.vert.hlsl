@@ -174,7 +174,7 @@ void main(
         const float halfLen        = min(baseRadius * 3.2, max(baseRadius, baseRadius + 0.5 * speed * stretchSec));
 
         worldPos += tangent * (corner.x * halfLen) + perp * (corner.y * baseRadius);
-        worldNormal = toCam;
+        worldNormal = safeNormalize(toCam * 0.68 + tangent * (corner.x * 0.78) + perp * (corner.y * 0.78));
     }
 
     // The stain kind already travels with liquid bursts; use it as the medium id.

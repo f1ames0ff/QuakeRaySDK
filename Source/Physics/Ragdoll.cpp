@@ -2475,8 +2475,10 @@ void RagdollInternal_ApplyLiquidForces (float dt)
 	if (!w.initialized || !w.physics_system)
 		return;
 
-	const float         damp = std::exp (-3.5f * dt);
-	const JPH::Vec3     buoyancy (0.0f, 0.0f, 13.0f * dt);
+	const float         dampVert = std::exp (-4.4f * dt);
+	const float         dampHoriz = std::exp (-2.1f * dt);
+	const float         dampAng = std::exp (-1.75f * dt);
+	const float         buoyancyStep = 17.2f * dt;
 	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
 
 	for (const auto &slot : g_slots)
@@ -2490,9 +2492,16 @@ void RagdollInternal_ApplyLiquidForces (float dt)
 			const JPH::BodyID id = slot.ragdoll->GetBodyID (static_cast<int> (i));
 			if (!bi.IsActive (id))
 				continue;
-			JPH::Vec3 v = bi.GetLinearVelocity (id) * damp + buoyancy;
-			JPH::Vec3 wvel = bi.GetAngularVelocity (id) * damp;
-			bi.SetLinearAndAngularVelocity (id, v, wvel);
+			const JPH::Vec3 v = bi.GetLinearVelocity (id);
+			const JPH::Vec3 wvel = bi.GetAngularVelocity (id);
+			const float     vz = v.GetZ ();
+			const float     quadVert = 1.0f / (1.0f + 0.55f * std::fabs (vz) * dt);
+			const float     horizSpeed = std::hypot (v.GetX (), v.GetY ());
+			const float     quadHoriz = 1.0f / (1.0f + 0.25f * horizSpeed * dt);
+			const float     linScaleH = dampHoriz * quadHoriz;
+			const JPH::Vec3 nextV (v.GetX () * linScaleH, v.GetY () * linScaleH,
+			                       vz * (dampVert * quadVert) + buoyancyStep);
+			bi.SetLinearAndAngularVelocity (id, nextV, wvel * dampAng);
 		}
 	}
 }

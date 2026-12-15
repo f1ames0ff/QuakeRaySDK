@@ -110,6 +110,24 @@ struct ShStainTileMeta
     uint  pad1;
 };
 
+struct ShWaterWetVolume
+{
+    float4 invRow0;
+    float4 invRow1;
+    float4 invRow2;
+    float4 aabbMin; // xyz padded world AABB min, w = asfloat(count) in slot 0 or capillaryHeight in slots 1..N
+    float4 aabbMax; // xyz padded world AABB max, w = wetStrength
+};
+
+struct ShTracedDecal
+{
+    float4 invRow0;
+    float4 invRow1;
+    float4 invRow2;
+    float4 aabbMin; // xyz world AABB min, w = asfloat(count) in slot 0 or asfloat(albedoTexIdx) in slots 1..N
+    float4 aabbMax; // xyz world AABB max, w = asfloat(packedMeta)
+};
+
 uint surfaceStainDominantAxis(const float3 n)
 {
     const float3 a = abs(n);
@@ -265,6 +283,8 @@ bool surfaceStainCanReceive(uint instCustomIndex, uint geometryInstanceFlags)
 [[vk::binding(2, DESC_SET_SURFACE_STAINS)]] Texture2DArray<float4> stainAlbedoTex;
 [[vk::binding(3, DESC_SET_SURFACE_STAINS)]] Texture2DArray<float2> stainSurfaceTex;
 [[vk::binding(4, DESC_SET_SURFACE_STAINS)]] SamplerState stainSampler;
+[[vk::binding(5, DESC_SET_SURFACE_STAINS)]] StructuredBuffer<ShWaterWetVolume> waterWetVolumes;
+[[vk::binding(6, DESC_SET_SURFACE_STAINS)]] StructuredBuffer<ShTracedDecal> tracedDecals;
 
 uint surfaceStainLookupTile(const uint2 key)
 {
@@ -286,8 +306,111 @@ uint surfaceStainLookupTile(const uint2 key)
     return SURFACE_STAIN_INVALID_INDEX;
 }
 
+float evalWaterContactWetness(const float3 worldPos, const float3 worldN, const float3 worldUp)
+{
+    const ShWaterWetVolume hdr = waterWetVolumes[0];
+    const uint count = asuint(hdr.aabbMin.w);
+    if (count == 0u)
+    {
+        return 0.0;
+    }
+
+    // Offset slightly into the medium adjacent to the hit surface so thin dry back-faces
+    // and flat walkway decks above a pool never bleed underwater wetness.
+    const float3 probePos = worldPos + worldN * 0.018;
+    if (any(probePos < hdr.aabbMin.xyz) || any(probePos > hdr.aabbMax.xyz))
+    {
+        return 0.0;
+    }
+
+    const float nDotUp = dot(worldN, worldUp);
+    const bool allowCapillary = (nDotUp > -0.35) && (nDotUp < 0.85);
+    const uint clampedCount = min(count, 256u);
+
+    float maxWet = 0.0;
+    [loop]
+    for (uint i = 1u; i <= clampedCount; i++)
+    {
+        const ShWaterWetVolume vol = waterWetVolumes[i];
+        if (any(probePos < vol.aabbMin.xyz) || any(probePos > vol.aabbMax.xyz))
+        {
+            continue;
+        }
+
+        const float3 p0 = float3(
+            dot(vol.invRow0.xyz, probePos) + vol.invRow0.w,
+            dot(vol.invRow1.xyz, probePos) + vol.invRow1.w,
+            dot(vol.invRow2.xyz, probePos) + vol.invRow2.w);
+        if (all(abs(p0) <= (float3)1.0002))
+        {
+            maxWet = max(maxWet, vol.aabbMax.w);
+            if (maxWet >= 0.999)
+            {
+                return maxWet;
+            }
+            continue;
+        }
+
+        if (!allowCapillary)
+        {
+            continue;
+        }
+
+        const float capH = vol.aabbMin.w;
+        if (capH <= 1e-4)
+        {
+            continue;
+        }
+
+        const float3 d = float3(
+            dot(vol.invRow0.xyz, -worldUp),
+            dot(vol.invRow1.xyz, -worldUp),
+            dot(vol.invRow2.xyz, -worldUp));
+
+        float tMin = 0.0;
+        float tMax = capH;
+        bool hit = true;
+        [unroll]
+        for (uint axis = 0u; axis < 3u; axis++)
+        {
+            const float pVal = p0[axis];
+            const float dVal = d[axis];
+            if (abs(dVal) < 1e-6)
+            {
+                if (abs(pVal) > 1.002)
+                {
+                    hit = false;
+                }
+            }
+            else
+            {
+                const float invD = 1.0 / dVal;
+                const float t0 = (-1.002 - pVal) * invD;
+                const float t1 = (1.002 - pVal) * invD;
+                tMin = max(tMin, min(t0, t1));
+                tMax = min(tMax, max(t0, t1));
+            }
+        }
+
+        if (hit && tMin <= tMax && tMin >= 0.0 && tMin <= capH)
+        {
+            const float wave = 0.5 + 0.5 * (
+                0.60 * sin(worldPos.x * 4.7 + worldPos.y * 5.3 + worldPos.z * 1.9) +
+                0.40 * cos(worldPos.x * 11.3 - worldPos.y * 9.7 + sin(worldPos.z * 3.1)));
+            const float localCapH = capH * lerp(0.48, 1.0, wave);
+            if (tMin < localCapH)
+            {
+                const float wetAbove = (1.0 - smoothstep(0.0, localCapH, tMin)) * 0.90 * vol.aabbMax.w;
+                maxWet = max(maxWet, wetAbove);
+            }
+        }
+    }
+    return maxWet;
+}
+
 void applySurfaceStainSpace(
     const float3 stainPos,
+    const float3 waterWorldPos,
     const float3 stainNormal,
     const float3 worldNormalGeom,
     const uint stainObjectId,
@@ -302,41 +425,66 @@ void applySurfaceStainSpace(
 {
     outStainEmission = (float3)0.0;
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u)
+    const bool hasDynamicStains = (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u);
+    const bool hasWaterWet = (asuint(waterWetVolumes[0].aabbMin.w) != 0u);
+    if (!hasDynamicStains && !hasWaterWet)
     {
         return;
     }
 
-    const float3 N = safeNormalize(stainNormal);
     const float3 worldN = safeNormalize(worldNormalGeom);
-    const float3 biasedPos = stainPos + N * 0.002;
+#if defined(DESC_SET_GLOBAL_UNIFORM)
+    const float3 stainWorldUp = (dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25)
+        ? safeNormalize(globalUniform.worldUpVector.xyz)
+        : float3(0.0, 0.0, 1.0);
+#else
+    const float3 stainWorldUp = float3(0.0, 0.0, 1.0);
+#endif
 
-    uint axis = 0u;
-    float3 uvn = (float3)0.0;
-    surfaceStainProjectPoint(biasedPos, N, axis, uvn);
+    const float waterWet = hasWaterWet ? evalWaterContactWetness(waterWorldPos, worldN, stainWorldUp) : 0.0;
 
-    const int cellU = int(floor(uvn.x / SURFACE_STAIN_TILE_WORLD_SIZE));
-    const int cellV = int(floor(uvn.y / SURFACE_STAIN_TILE_WORLD_SIZE));
-    const int cellN = int(floor(uvn.z / SURFACE_STAIN_NORMAL_SLICE_SIZE));
+    uint tileIndex = SURFACE_STAIN_INVALID_INDEX;
+    float2 tileUV = (float2)0.0;
+    if (hasDynamicStains)
+    {
+        const float3 N = safeNormalize(stainNormal);
+        const float3 biasedPos = stainPos + N * 0.002;
 
-    const uint2 key = surfaceStainMakeKey(cellU, cellV, cellN, axis, stainObjectId);
-    const uint tileIndex = surfaceStainLookupTile(key);
-    if (tileIndex >= SURFACE_STAIN_MAX_TILES)
+        uint axis = 0u;
+        float3 uvn = (float3)0.0;
+        surfaceStainProjectPoint(biasedPos, N, axis, uvn);
+
+        const int cellU = int(floor(uvn.x / SURFACE_STAIN_TILE_WORLD_SIZE));
+        const int cellV = int(floor(uvn.y / SURFACE_STAIN_TILE_WORLD_SIZE));
+        const int cellN = int(floor(uvn.z / SURFACE_STAIN_NORMAL_SLICE_SIZE));
+
+        const uint2 key = surfaceStainMakeKey(cellU, cellV, cellN, axis, stainObjectId);
+        tileIndex = surfaceStainLookupTile(key);
+        if (tileIndex < SURFACE_STAIN_MAX_TILES)
+        {
+            const float2 localFrac = saturate(uvn.xy / SURFACE_STAIN_TILE_WORLD_SIZE - float2(float(cellU), float(cellV)));
+            tileUV =
+                (float(SURFACE_STAIN_TILE_GUTTER) + localFrac * float(SURFACE_STAIN_TILE_INTERIOR)) /
+                float(SURFACE_STAIN_TILE_RES);
+        }
+    }
+
+    if (tileIndex >= SURFACE_STAIN_MAX_TILES && waterWet <= 0.002)
     {
         return;
     }
 
-    const float2 localFrac = saturate(uvn.xy / SURFACE_STAIN_TILE_WORLD_SIZE - float2(float(cellU), float(cellV)));
-    const float2 tileUV =
-        (float(SURFACE_STAIN_TILE_GUTTER) + localFrac * float(SURFACE_STAIN_TILE_INTERIOR)) /
-        float(SURFACE_STAIN_TILE_RES);
     const float lod = clamp(mipLod, 0.0, float(SURFACE_STAIN_MIP_COUNT - 1u));
-
-    const float4 rawAlbedo = stainAlbedoTex.SampleLevel(stainSampler, float3(tileUV, float(tileIndex)), lod);
-    const float2 rawSurf   = stainSurfaceTex.SampleLevel(stainSampler, float3(tileUV, float(tileIndex)), lod);
+    const float4 rawAlbedo = (tileIndex < SURFACE_STAIN_MAX_TILES)
+        ? stainAlbedoTex.SampleLevel(stainSampler, float3(tileUV, float(tileIndex)), lod)
+        : (float4)0.0;
+    const float2 rawSurf = (tileIndex < SURFACE_STAIN_MAX_TILES)
+        ? stainSurfaceTex.SampleLevel(stainSampler, float3(tileUV, float(tileIndex)), lod)
+        : (float2)0.0;
 
     const float density = saturate(rawAlbedo.a);
-    const float wetness = saturate(rawSurf.r);
+    const float tileWetness = saturate(rawSurf.r);
+    const float wetness = max(tileWetness, waterWet);
     const float heat = saturate(rawSurf.g);
     const float3 pigment = saturate(rawAlbedo.rgb * rawAlbedo.rgb);
 
@@ -344,10 +492,12 @@ void applySurfaceStainSpace(
     // bilinear wetness gradient, because intermediate roughness in (0.04, 0.78)
     // triggers wide-cone GGX + roughSpecFallback + white dielectric F0 and
     // draws a bright 360-degree grey outline around every droplet even in shadow.
+    // Level-cached water contact wetness darkens stone porosity without adding
+    // fake air-water mirror reflections to submerged walls.
     const float kLiquidWetnessCutoff = 0.36;
-    const bool isWetLiquid = (wetness >= kLiquidWetnessCutoff) && (heat < 0.02);
+    const bool isWetLiquid = (tileWetness >= kLiquidWetnessCutoff) && (heat < 0.02);
     const float drynessColor = 1.0 - smoothstep(0.0, 0.85, wetness);
-    const float drynessRough = 1.0 - smoothstep(0.04, kLiquidWetnessCutoff, wetness);
+    const float drynessRough = 1.0 - smoothstep(0.04, kLiquidWetnessCutoff, tileWetness);
     const bool bloodLike = pigment.r > max(pigment.g, pigment.b) * 1.8 && heat < 0.20;
     const bool acidLike = pigment.g > max(pigment.r, pigment.b) * 1.8 && heat < 0.20;
 
@@ -361,13 +511,6 @@ void applySurfaceStainSpace(
         // Pure translucent Photoshop Multiply / Beer-Lambert filter: separate neutral
         // attenuation from chromatic absorption so pooled wet blood and acid stay
         // translucent over dark Quake stone while keeping rich pigment saturation.
-#if defined(DESC_SET_GLOBAL_UNIFORM)
-        const float3 stainWorldUp = (dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25)
-            ? safeNormalize(globalUniform.worldUpVector.xyz)
-            : float3(0.0, 0.0, 1.0);
-#else
-        const float3 stainWorldUp = float3(0.0, 0.0, 1.0);
-#endif
         const float wallFactor = 1.0 - smoothstep(0.35, 0.70, abs(dot(worldN, stainWorldUp)));
 
         const float3 pigmentFloor = bloodLike
@@ -491,7 +634,8 @@ void applySurfaceStain(
 {
     outStainEmission = (float3)0.0;
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u)
+    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u &&
+        asuint(waterWetVolumes[0].aabbMin.w) == 0u)
     {
         return;
     }
@@ -502,7 +646,7 @@ void applySurfaceStain(
     }
 
     applySurfaceStainSpace(
-        worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+        worldPos, worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
         shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
 }
 
@@ -524,7 +668,8 @@ void applySurfaceStainForPayload(
 {
     outStainEmission = (float3)0.0;
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u)
+    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u &&
+        asuint(waterWetVolumes[0].aabbMin.w) == 0u)
     {
         return;
     }
@@ -538,7 +683,7 @@ void applySurfaceStainForPayload(
             return;
         }
         applySurfaceStainSpace(
-            worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+            worldPos, worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
             shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
         return;
     }
@@ -559,7 +704,7 @@ void applySurfaceStainForPayload(
     if (stainObjectId == 0u)
     {
         applySurfaceStainSpace(
-            worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+            worldPos, worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
             shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
         return;
     }
@@ -574,8 +719,122 @@ void applySurfaceStainForPayload(
     }
 
     applySurfaceStainSpace(
-        localPos, localNormal, normalGeom, stainObjectId, mipLod, enableWetReflections,
+        localPos, worldPos, localNormal, normalGeom, stainObjectId, mipLod, enableWetReflections,
         shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
+}
+#endif
+
+#if defined(DESC_SET_TEXTURES) && defined(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)
+void applyTracedDecals(
+    const float3 worldPos,
+    const uint instCustomIdx,
+    const uint geometryInstanceFlags,
+    const float mipLod,
+    inout float3 albedo,
+    out float3 outDecalEmission)
+{
+    outDecalEmission = (float3)0.0;
+
+    if ((instCustomIdx & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON | INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u)
+    {
+        return;
+    }
+
+    const uint rejectMask =
+        GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+        GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+        GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+        GEOM_INST_FLAG_TURB_WARP |
+        GEOM_INST_FLAG_PORTAL;
+    if ((geometryInstanceFlags & rejectMask) != 0u)
+    {
+        return;
+    }
+
+    const ShTracedDecal hdr = tracedDecals[0];
+    const uint count = asuint(hdr.aabbMin.w);
+    if (count == 0u)
+    {
+        return;
+    }
+
+    if (any(worldPos < hdr.aabbMin.xyz) || any(worldPos > hdr.aabbMax.xyz))
+    {
+        return;
+    }
+
+    const bool isDynamic = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0u;
+    const bool receivesWorldDecals = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DECALS) != 0u;
+    const float clampedLod = clamp(mipLod, 0.0, 2.0);
+    const uint clampedCount = min(count, 1024u);
+
+    [loop]
+    for (uint i = 1u; i <= clampedCount; i++)
+    {
+        const ShTracedDecal decal = tracedDecals[i];
+        if (any(worldPos < decal.aabbMin.xyz) || any(worldPos > decal.aabbMax.xyz))
+        {
+            continue;
+        }
+
+        const uint meta = asuint(decal.aabbMax.w);
+        const bool dynamicOnly = (meta & 0x80000000u) != 0u;
+        const bool blockedBySurface = dynamicOnly
+            ? (!isDynamic || receivesWorldDecals)
+            : (isDynamic && !receivesWorldDecals);
+        if (blockedBySurface)
+        {
+            continue;
+        }
+
+        const float3 localPos = float3(
+            dot(decal.invRow0.xyz, worldPos) + decal.invRow0.w,
+            dot(decal.invRow1.xyz, worldPos) + decal.invRow1.w,
+            dot(decal.invRow2.xyz, worldPos) + decal.invRow2.w);
+        if (any(abs(localPos) > (float3)0.5))
+        {
+            continue;
+        }
+
+        const float2 texCoord = localPos.xy + 0.5;
+        const uint packedOpacity = meta & 0xFFFFu;
+        const uint packedHeat    = (meta >> 16u) & 0x7FFFu;
+        const float opacity      = packedOpacity != 0u ? saturate(float(packedOpacity) / 65535.0) : 1.0;
+        const float heat         = saturate(float(packedHeat) / 32767.0);
+
+        const uint texIdx = asuint(decal.aabbMin.w);
+        const float4 decalAlbedo = getTextureSampleLod(texIdx, texCoord, clampedLod);
+        const float rawAlpha = decalAlbedo.a;
+        const float alpha = rawAlpha * opacity;
+        if (alpha <= 1e-4)
+        {
+            continue;
+        }
+
+        albedo = lerp(albedo, decalAlbedo.rgb, alpha);
+
+        if (heat > 1e-4)
+        {
+            const float coreMask  = saturate((rawAlpha - 0.30) / 0.66);
+            const float localHeat = heat * pow(coreMask, 0.70) * opacity;
+            if (localHeat > 1e-4)
+            {
+                const float t1 = saturate(localHeat / 0.40);
+                const float t2 = saturate((localHeat - 0.40) / 0.35);
+                const float t3 = saturate((localHeat - 0.75) / 0.25);
+
+                const float3 cDark   = float3(0.0,  0.0,   0.0);
+                const float3 cCherry = float3(0.36, 0.016, 0.001);
+                const float3 cMolten = float3(1.15, 0.22,  0.014);
+                const float3 cHot    = float3(1.85, 0.68,  0.15);
+
+                float3 emisColor = lerp(cDark, cCherry, t1 * t1);
+                emisColor = lerp(emisColor, cMolten, t2);
+                emisColor = lerp(emisColor, cHot, t3 * t3);
+                outDecalEmission = max(outDecalEmission, emisColor);
+            }
+        }
+    }
 }
 #endif
 

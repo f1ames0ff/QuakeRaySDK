@@ -69,24 +69,60 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         ? safeNormalize(shatterParams.worldUpAndPad.xyz)
         : float3(0.0, 0.0, 1.0);
 
-    const ShGpuParticle p = gpuMakeShatterDroplet(
-        evt.posAndSize.xyz,
-        evt.normalAndPhi.xyz,
-        worldUp,
-        evt.posAndSize.w,
-        evt.normalAndPhi.w,
-        siblingIdx,
-        evt.colorStart,
-        evt.colorEnd,
-        evt.meta.x,
-        evt.meta.y,
-        evt.meta.z,
-        evt.meta.w);
+    const bool isBubblePop = (evt.meta.x & GPU_PARTICLE_SHATTER_BUBBLE_POP_BIT) != 0u;
+    ShGpuParticle p;
+    if (isBubblePop)
+    {
+        uint rng = evt.meta.w ^ (siblingIdx * 747796405u + 2891336453u);
+        (void)gpuRand01(rng);
+        const float phi = evt.normalAndPhi.w + float(tid & 1u) * M_PI + (gpuRand01(rng) - 0.5) * 0.40;
+        float3 tangentU, tangentV;
+        gpuBuildOrthoBasis(worldUp, tangentU, tangentV);
+        const float3 outDir = tangentU * cos(phi) + tangentV * sin(phi);
+        const float vUp = lerp(1.35, 1.95, gpuRand01(rng));
+        const float vOut = lerp(0.32, 0.62, gpuRand01(rng));
+        const float childSize = clamp(evt.posAndSize.w * 0.42, 0.008, 0.022);
+        const float life = lerp(0.34, 0.50, gpuRand01(rng));
+        const float3 spawnPos =
+            evt.posAndSize.xyz + worldUp * max(childSize * 0.9, 0.018) + outDir * (childSize * 0.35);
+
+        const uint cleanMetaX = evt.meta.x & ~GPU_PARTICLE_SHATTER_BUBBLE_POP_BIT;
+        const uint exitedMedium = evt.meta.y;
+        const uint liquidKind = (exitedMedium == GPU_PARTICLE_MEDIUM_SLIME) ? 2u : 3u;
+
+        p.posAndAge      = float4(spawnPos, 0.0);
+        p.velAndLife     = float4(worldUp * vUp + outDir * vOut, life);
+        p.colorStart     = evt.colorStart;
+        p.colorEnd       = evt.colorEnd;
+        p.sizeAndStretch = float4(childSize, childSize * 0.70, 0.006, 0.0);
+        p.physics        = float4(1.0, 0.6, 0.0, 1.0);
+        p.meta           = uint4(cleanMetaX, 0u, evt.meta.z, gpuPcgHash(rng));
+        p.spinData       = float4(phi, 0.0, 0.0, 0.0);
+        p.mediumResponse = float4(0.0, 1.0, 0.0, 0.0);
+        p.stainConfig    = float4(0.0, 0.0, asfloat(liquidKind << 16u), 0.0);
+    }
+    else
+    {
+        p = gpuMakeShatterDroplet(
+            evt.posAndSize.xyz,
+            evt.normalAndPhi.xyz,
+            worldUp,
+            evt.posAndSize.w,
+            evt.normalAndPhi.w,
+            siblingIdx,
+            evt.colorStart,
+            evt.colorEnd,
+            evt.meta.x,
+            evt.meta.y,
+            evt.meta.z,
+            evt.meta.w);
+    }
     particlePool[dstSlot] = p;
     particleAabbs[dstSlot] = gpuComputeParticleAabb(p, shatterParams.cameraPosAndPad.xyz, worldUp);
 
-    const uint mode  = min(evt.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
-    const uint flags = evt.meta.x >> 8u;
+    const uint cleanModeAndFlags = isBubblePop ? (evt.meta.x & ~GPU_PARTICLE_SHATTER_BUBBLE_POP_BIT) : evt.meta.x;
+    const uint mode  = min(cleanModeAndFlags & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
+    const uint flags = cleanModeAndFlags >> 8u;
     const uint bucket = gpuParticleSelectBucket(mode, flags);
 
     uint outIdx = 0u;

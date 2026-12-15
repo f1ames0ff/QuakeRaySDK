@@ -47,6 +47,8 @@ bool RhiSurfaceStainBinding::Create(nvrhi::IDevice *pDevice, RhiFrameContext *pF
     desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
     desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
     desc.addItem(nvrhi::BindingLayoutItem::Sampler(4));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
     layout = device->createBindingLayout(desc);
 
     nvrhi::BufferDesc countersDesc;
@@ -89,33 +91,48 @@ bool RhiSurfaceStainBinding::Create(nvrhi::IDevice *pDevice, RhiFrameContext *pF
             .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
         "Surface stain fallback sampler");
 
+    nvrhi::BufferDesc entry80Desc;
+    entry80Desc.byteSize = 80u;
+    entry80Desc.structStride = 80u;
+    entry80Desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    entry80Desc.keepInitialState = true;
+    fallbackWaterWetVolumes = createBuffer(device, entry80Desc, "Surface stain fallback water wet volumes");
+    fallbackTracedDecals = createBuffer(device, entry80Desc, "Surface stain fallback traced decals");
+
     if (layout == nullptr || fallbackCounters == nullptr || fallbackHash == nullptr ||
-        fallbackAlbedo == nullptr || fallbackSurface == nullptr || fallbackSampler == nullptr)
+        fallbackAlbedo == nullptr || fallbackSurface == nullptr || fallbackSampler == nullptr ||
+        fallbackWaterWetVolumes == nullptr || fallbackTracedDecals == nullptr)
     {
         return false;
     }
 
-    return SetResources(nullptr, nullptr, nullptr, nullptr, nullptr);
+    return SetResources(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 void RhiSurfaceStainBinding::EnsureFallbackInitialized(nvrhi::ICommandList *pCommandList)
 {
     if (fallbackInitialized || pCommandList == nullptr ||
         fallbackCounters == nullptr || fallbackHash == nullptr ||
-        fallbackAlbedo == nullptr || fallbackSurface == nullptr)
+        fallbackAlbedo == nullptr || fallbackSurface == nullptr ||
+        fallbackWaterWetVolumes == nullptr || fallbackTracedDecals == nullptr)
     {
         return;
     }
 
     const uint32_t zeroCounters[16] = {};
     const uint32_t zeroHash[4] = {};
+    const uint32_t zeroEntry80[20] = {};
     writeBuffer(pCommandList, fallbackCounters, zeroCounters, sizeof(zeroCounters));
     writeBuffer(pCommandList, fallbackHash, zeroHash, sizeof(zeroHash));
+    writeBuffer(pCommandList, fallbackWaterWetVolumes, zeroEntry80, sizeof(zeroEntry80));
+    writeBuffer(pCommandList, fallbackTracedDecals, zeroEntry80, sizeof(zeroEntry80));
     pCommandList->clearTextureFloat(fallbackAlbedo, nvrhi::AllSubresources, nvrhi::Color(0.0f));
     pCommandList->clearTextureFloat(fallbackSurface, nvrhi::AllSubresources, nvrhi::Color(0.0f));
 
     pCommandList->setBufferState(fallbackCounters, nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->setBufferState(fallbackHash, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(fallbackWaterWetVolumes, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(fallbackTracedDecals, nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->setTextureState(fallbackAlbedo, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->setTextureState(fallbackSurface, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->commitBarriers();
@@ -129,6 +146,8 @@ struct StainResourceRefs
     const nvrhi::ITexture *albedo = nullptr;
     const nvrhi::ITexture *surface = nullptr;
     const nvrhi::ISampler *sampler = nullptr;
+    const nvrhi::IBuffer *waterWetVolumes = nullptr;
+    const nvrhi::IBuffer *tracedDecals = nullptr;
 };
 
 bool MatchesCachedStainResources(const nvrhi::BindingSetHandle &set,
@@ -140,14 +159,18 @@ bool MatchesCachedStainResources(const nvrhi::BindingSetHandle &set,
            cached.hashTable == next.hashTable &&
            cached.albedo == next.albedo &&
            cached.surface == next.surface &&
-           cached.sampler == next.sampler;
+           cached.sampler == next.sampler &&
+           cached.waterWetVolumes == next.waterWetVolumes &&
+           cached.tracedDecals == next.tracedDecals;
 }
 
 bool RhiSurfaceStainBinding::SetResources(nvrhi::IBuffer *pCounters,
                                           nvrhi::IBuffer *pHashTable,
                                           nvrhi::ITexture *pAlbedo,
                                           nvrhi::ITexture *pSurface,
-                                          nvrhi::ISampler *pSampler)
+                                          nvrhi::ISampler *pSampler,
+                                          nvrhi::IBuffer *pWaterWetVolumes,
+                                          nvrhi::IBuffer *pTracedDecals)
 {
     if (device == nullptr || frames == nullptr || layout == nullptr)
     {
@@ -164,11 +187,16 @@ bool RhiSurfaceStainBinding::SetResources(nvrhi::IBuffer *pCounters,
         pSurface = fallbackSurface.Get();
         pSampler = fallbackSampler.Get();
     }
+    pWaterWetVolumes = (pWaterWetVolumes != nullptr) ? pWaterWetVolumes : fallbackWaterWetVolumes.Get();
+    pTracedDecals = (pTracedDecals != nullptr) ? pTracedDecals : fallbackTracedDecals.Get();
 
     const StainResourceRefs cached{
         countersBuffer.Get(), hashTableBuffer.Get(), albedoTexture.Get(), surfaceTexture.Get(), sampler.Get(),
+        waterWetVolumesBuffer.Get(), tracedDecalsBuffer.Get(),
     };
-    const StainResourceRefs requested{ pCounters, pHashTable, pAlbedo, pSurface, pSampler };
+    const StainResourceRefs requested{
+        pCounters, pHashTable, pAlbedo, pSurface, pSampler, pWaterWetVolumes, pTracedDecals,
+    };
     if (MatchesCachedStainResources(set, cached, requested))
     {
         return true;
@@ -182,6 +210,8 @@ bool RhiSurfaceStainBinding::SetResources(nvrhi::IBuffer *pCounters,
     desc.addItem(nvrhi::BindingSetItem::Texture_SRV(
         3, pSurface, nvrhi::Format::UNKNOWN, nvrhi::AllSubresources, nvrhi::TextureDimension::Texture2DArray));
     desc.addItem(nvrhi::BindingSetItem::Sampler(4, pSampler));
+    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, pWaterWetVolumes));
+    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, pTracedDecals));
 
     auto next = device->createBindingSet(desc, layout);
     if (next == nullptr)
@@ -196,6 +226,8 @@ bool RhiSurfaceStainBinding::SetResources(nvrhi::IBuffer *pCounters,
     albedoTexture = pAlbedo;
     surfaceTexture = pSurface;
     sampler = pSampler;
+    waterWetVolumesBuffer = pWaterWetVolumes;
+    tracedDecalsBuffer = pTracedDecals;
     return true;
 }
 

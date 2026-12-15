@@ -1452,6 +1452,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float smokeShaftVis = 1.0;
     float avgSmokeAge = 0.5;
     float avgSmokeWindSpeed = 0.0;
+    bool smokePreserveChroma = false;
     const float3 windDir = float3(globalUniform.smokeWindX, globalUniform.smokeWindY, globalUniform.smokeWindZ);
 
     if (params.smokePuffCount > 0u)
@@ -1479,6 +1480,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float3 sumSunLight = (float3)0.0;
         float3 sumSunDir = (float3)0.0;
         float sumSunWeight = 0.0;
+        float liquidCloudMass = 0.0;
         float3 sumLocalDir = (float3)0.0;
         float sumLocalWeight = 0.0;
         float3 sumAmbient = (float3)0.0;
@@ -1531,6 +1533,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             sumLook += puff.lookParams * massW;
             sumSamplePos += samplePt * massW;
             sumTint += smokeUnpackColor(puff.packedColor) * massW;
+            if ((puff.flags & SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u)
+            {
+                liquidCloudMass += massW;
+            }
 
             const ShVolumetricSmokeLit lit = smokeLit[pIdx];
             sumAmbient += lit.ambientIrradiance.rgb * massW;
@@ -1577,6 +1583,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             avgSmokeWindSpeed = clamp(avgNoise.w, -25.0, 25.0);
             const float3 avgSamplePos = sumSamplePos * invMass;
             smokeTintResolved = sumTint * invMass;
+            smokePreserveChroma = (liquidCloudMass > envMassSum * 0.5);
 
             const ShSmokeTurbulence turb = smokeEvalWorldTurbulence(
                 center, avgNoise, avgLook, windDir,
@@ -1603,7 +1610,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const float localCoreTau =
                     macroSmokeDensity * max(params.smokeMacroExtinctionScale, 0.0) * min(avgRadius * 0.25, 0.35);
                 const float tintPeak = clamp(
-                    max(smokeTintResolved.r, max(smokeTintResolved.g, smokeTintResolved.b)), 0.05, 1.0);
+                    max(smokeTintResolved.r, max(smokeTintResolved.g, smokeTintResolved.b)),
+                    smokePreserveChroma ? 0.01 : 0.05, 1.0);
                 const float effAlbedo = saturate(tintPeak * max(params.smokeScatterAlbedo, 0.05));
                 const float effAlbedo2 = effAlbedo * effAlbedo;
                 const float shadowPenetration = 1.0 - 0.62 * effAlbedo2;
@@ -1612,7 +1620,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const float msA = clamp(params.smokeMultiScatterAtten, 0.2, 0.85);
                 const float singleSunVis = exp(-totalSelfTau);
                 const float singleLocVis = exp(-totalSelfTau * 0.75);
-                const float msOrderGain = lerp(0.18, 1.15, effAlbedo2);
+                const float msOrderGain = smokePreserveChroma ? 0.0 : lerp(0.18, 1.15, effAlbedo2);
                 const float msFillVis = msA * msOrderGain * exp(-totalSelfTau * 0.35) * (1.0 - exp(-totalSelfTau));
                 const float isoPhase = 1.0 / (4.0 * SMOKE_VOL_PI);
                 smokeShaftVis = singleSunVis;
@@ -1624,7 +1632,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
                 const float3 msRaw = avgSun * (isoPhase * msFillVis);
                 const float msLum = dot(msRaw, float3(0.2126, 0.7152, 0.0722));
-                const float3 multiScatterFill = lerp((float3)msLum, msRaw, 0.65) * smokeTintResolved;
+                const float3 multiScatterFill =
+                    lerp((float3)msLum, msRaw, smokePreserveChroma ? 1.0 : 0.65) * smokeTintResolved;
 
                 const float3 ambientIrr = (sumAmbient * invMass) * lerp(0.65, 1.12, turb.wisp);
 
@@ -1863,8 +1872,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float3 shaftCoupled =
             min(shaftOnlyRadiance * (shaftIntensity * 0.10), (float3)0.50) * smokeShaftVis * smokeTintResolved;
         const float scatterRatio = macroSmokeScatter / macroSmokeExtinct;
-        const float3 rawSourceRad = (smokeColoredScatter + shaftCoupled) * (smokeAlbedo * scatterRatio);
-        const float3 compressedSourceRad = smokeCompressSourceRadiance(rawSourceRad, smokeTintResolved);
+        const float liquidScale = smokePreserveChroma ? VOL_SMOKE_LIQUID_CLOUD_SCATTER_SCALE : 1.0;
+        const float3 rawSourceRad =
+            (smokeColoredScatter + shaftCoupled) * (smokeAlbedo * scatterRatio * liquidScale);
+        const float3 compressedSourceRad =
+            smokeCompressSourceRadianceChroma(rawSourceRad, smokeTintResolved, smokePreserveChroma);
         smokeInScatter = compressedSourceRad * macroSmokeExtinct;
     }
 

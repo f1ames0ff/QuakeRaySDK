@@ -303,14 +303,22 @@ inline EffectPreset BuiltInPreset(PresetId id)
         p.gpu.enabled = true;
         p.gpu.spawnRate = 8.0f;
         p.gpu.curl = true;
-        p.gpu.curlIntensity = 1.0f; p.gpu.curlMaxSpeed = 1.0f;
-        b.coneHalfAngleRadians = 0.3f; b.originJitterRadius = 0.08f;
-        b.speedMin = 0.3f; b.speedMax = 0.8f; b.sizeStartMin = 0.02f; b.sizeStartMax = 0.05f;
-        b.lifetimeMin = 2.0f; b.lifetimeMax = 4.0f; b.gravityScale = -0.1f; b.drag = 1.5f;
-        b.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
-        b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT;
-        setColor(b.colorStart, 0.7f, 0.85f, 1.0f, 0.8f);
-        setColor(b.colorEnd, 0.7f, 0.85f, 1.0f, 0.0f);
+        p.gpu.curlIntensity = 0.85f; p.gpu.curlMaxSpeed = 0.9f;
+        b.coneHalfAngleRadians = 0.35f; b.originJitterRadius = 0.08f;
+        b.speedMin = 0.25f; b.speedMax = 0.70f;
+        b.sizeStartMin = 0.016f; b.sizeStartMax = 0.036f; b.sizeEndScale = 1.15f;
+        b.lifetimeMin = 1.8f; b.lifetimeMax = 3.6f; b.gravityScale = -0.18f; b.drag = 1.6f;
+        b.renderMode = QR_GPU_PARTICLE_RENDER_BUBBLE;
+        b.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                  QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT |
+                  QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                  QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT;
+        b.mediumResponse.buoyancy = 0.85f;
+        b.mediumResponse.dragScale = 1.2f;
+        b.mediumResponse.entrySpeedRetention = 0.5f;
+        b.mediumResponse.turbulenceScale = 0.9f;
+        setColor(b.colorStart, 0.85f, 0.94f, 1.0f, 0.78f);
+        setColor(b.colorEnd, 0.85f, 0.94f, 1.0f, 0.38f);
         break;
     case PresetId::MagicMist:
         p.smoke.enabled = true;

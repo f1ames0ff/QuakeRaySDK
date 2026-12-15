@@ -694,6 +694,27 @@ QrResult qrAddLiquidWaveImpulse(QrInstance qrInstance, const QrLiquidWaveImpulse
     return CallParticleApi(qrInstance, &VulkanDevice::AddLiquidWaveImpulse, pImpulseInfo);
 }
 
+uint32_t qrConsumeAutoLiquidSplashes(QrInstance qrInstance,
+                                     uint32_t maxEvents,
+                                     QrAutoLiquidSplashEvent *pOutEvents)
+{
+    if (pOutEvents == nullptr || maxEvents == 0u)
+    {
+        return 0u;
+    }
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return dev.ConsumeAutoLiquidSplashes(maxEvents, pOutEvents);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return 0u;
+    }
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);

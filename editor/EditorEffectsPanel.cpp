@@ -750,6 +750,8 @@ bool DrawGpuFlagToggles(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitte
         { "effect.self_lit", QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT },
         { "effect.additive_blend", QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT },
         { "effect.rest_on_floor", QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT },
+        { "effect.affected_by_media", QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT },
+        { "effect.pop_on_liquid_exit", QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT },
     };
     bool edited = false;
     for (const FlagSpec &f : kFlags)
@@ -871,14 +873,14 @@ void RemoveGpuLayerAt(EditorLevelEffect &fx, size_t idx)
 
 bool DrawGpuLayerRenderMode(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitterSpec *baseGpu)
 {
-    static constexpr const char *kModes[] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb",
+    static constexpr const char *kModes[8] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb", "Bubble",
     };
-    int32_t mode = std::clamp(int32_t(gpu.renderMode), 0, 6);
-    const int32_t baseMode = baseGpu ? std::clamp(int32_t(baseGpu->renderMode), 0, 6) : mode;
+    int32_t mode = std::clamp(int32_t(gpu.renderMode), 0, 7);
+    const int32_t baseMode = baseGpu ? std::clamp(int32_t(baseGpu->renderMode), 0, 7) : mode;
     bool resetMode = false;
     bool edited = false;
-    if (EditorGuiCombo("effect.render_mode", &mode, kModes, 7,
+    if (EditorGuiCombo("effect.render_mode", &mode, kModes, 8,
                        { baseGpu && mode != baseMode, true, nullptr, nullptr, &resetMode }))
     {
         gpu.renderMode = uint32_t(mode);
@@ -1086,13 +1088,13 @@ bool DrawGpuLayerCardActions(EditorLevelEffect &fx, qray::fx::GpuEmitterSpec &la
 bool DrawGpuLayerCard(EditorLevelEffect &fx, const EditorLevelEffect *base, size_t li,
                       int32_t &forceOpenLayer, int32_t &duplicateIdx, int32_t &deleteIdx)
 {
-    static constexpr const char *kModes[] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb",
+    static constexpr const char *kModes[8] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb", "Bubble",
     };
     qray::fx::GpuEmitterSpec &layer = fx.GpuLayerAt(li);
     const qray::fx::GpuEmitterSpec *baseLayer =
         (base && li < base->GpuLayerCount()) ? &base->GpuLayerAt(li) : nullptr;
-    const int32_t mIdx = std::clamp(int32_t(layer.renderMode), 0, 6);
+    const int32_t mIdx = std::clamp(int32_t(layer.renderMode), 0, 7);
 
     ImGui::PushID(int(li) + 1000);
     if (forceOpenLayer == int32_t(li))

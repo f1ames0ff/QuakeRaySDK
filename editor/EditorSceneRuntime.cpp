@@ -3610,15 +3610,18 @@ bool ShouldEmitParticleEntry(const EditorParticleEmitterDef &def)
 void ApplyAcidSettingsTint(const EditorRenderSettings &settings, QrParticleBurstInfo &burst)
 {
     auto linearizeSrgb = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
-    burst.colorStart.data[0] = settings.acidColor[0];
-    burst.colorStart.data[1] = settings.acidColor[1];
-    burst.colorStart.data[2] = settings.acidColor[2];
-    burst.colorEnd.data[0] = settings.acidColor[0] * 0.65f;
-    burst.colorEnd.data[1] = settings.acidColor[1] * 0.65f;
-    burst.colorEnd.data[2] = settings.acidColor[2] * 0.65f;
-    burst.stain.color.data[0] = linearizeSrgb(settings.acidColor[0]) * 0.14f;
-    burst.stain.color.data[1] = linearizeSrgb(settings.acidColor[1]) * 0.28f;
-    burst.stain.color.data[2] = linearizeSrgb(settings.acidColor[2]) * 0.18f;
+    const float linR = linearizeSrgb(settings.acidColor[0]);
+    const float linG = linearizeSrgb(settings.acidColor[1]);
+    const float linB = linearizeSrgb(settings.acidColor[2]);
+    burst.colorStart.data[0] = linR;
+    burst.colorStart.data[1] = linG;
+    burst.colorStart.data[2] = linB;
+    burst.colorEnd.data[0] = linR * 0.65f;
+    burst.colorEnd.data[1] = linG * 0.65f;
+    burst.colorEnd.data[2] = linB * 0.65f;
+    burst.stain.color.data[0] = linR * 0.14f;
+    burst.stain.color.data[1] = linG * 0.28f;
+    burst.stain.color.data[2] = linB * 0.18f;
 }
 
 bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,

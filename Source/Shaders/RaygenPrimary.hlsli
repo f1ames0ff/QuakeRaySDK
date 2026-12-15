@@ -854,6 +854,9 @@ void main()
             float3 stainEmis;
             applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
             h.vertexEmission += stainEmis;
+            float3 decalEmis;
+            applyTracedDecals(h.hitPosition, h.instCustomIndex, h.geometryInstanceFlags, stainLod * 0.5, h.albedo, decalEmis);
+            h.vertexEmission = max(h.vertexEmission, decalEmis);
         }
 
         uint4 q2SegFog1, q2SegFog2;
@@ -1679,6 +1682,9 @@ void main()
                 float3 stainEmis;
                 applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
                 h.vertexEmission += stainEmis;
+                float3 decalEmis;
+                applyTracedDecals(h.hitPosition, h.instCustomIndex, h.geometryInstanceFlags, stainLod * 0.5, h.albedo, decalEmis);
+                h.vertexEmission = max(h.vertexEmission, decalEmis);
             }
             segDist = rayLen;
         }

@@ -39,6 +39,7 @@
 #include "RHI/RhiShadowMapPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "RHI/RhiVolumetricSmokePass.h"
+#include "UnderwaterLiquidClouds.h"
 #include "VolumetricSmoke.h"
 #include "Generated/ShaderCommonC.h"
 #include "Generated/ShaderCommonCFramebuf.h"
@@ -3151,6 +3152,216 @@ void TestFogNearLightFireflyCap(const SmokeTestEnv &baseEnv, const char *pShader
     Require(radR < 5.0f, "Soft-core regularization and cap must prevent near-field 1/d^2 froxel firefly");
 }
 
+void VerifyLiquidCloudDarkRoomNoFloor(const SmokeTestEnv &waterEnv,
+                                      const qray::VolumetricSmokeParams &sp,
+                                      const qray::RhiLightShaftVolumePass::Params &fp,
+                                      const float worldUp[3])
+{
+    qray::ShGlobalUniform darkU = BuildTestUniform(waterEnv.width, waterEnv.height, worldUp, 0.0f);
+    darkU.directionalLightExists = 0u;
+    darkU.lightCount = 0u;
+    darkU.lightVolumeParams[0] = 0.0f;
+    darkU.skyColorMultiplier = 0.0f;
+    darkU.skyLightMultiplier = 0.0f;
+    darkU.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
+    darkU.rayCullMaskWorld_Shadow = INSTANCE_MASK_WORLD_0;
+    const auto darkUBuf = UploadTestUniformCopy(waterEnv.dev, darkU);
+
+    SmokeTestEnv darkEnv = waterEnv;
+    darkEnv.uBuf = darkUBuf.Get();
+
+    auto darkCloudPuff = MakeTestPuff(-1.5f, 0.2f, -8.0f, 1.0f, 0xFF010124u, 4.4f);
+    darkCloudPuff.flags = qray::SMOKE_PUFF_FLAG_LIQUID_CLOUD;
+    auto darkSmokePuff = MakeTestPuff(1.5f, 0.2f, -8.0f, 1.0f, 0xFFD0D0D0u, 5.5f);
+    darkSmokePuff.flags = 0u;
+
+    RunFroxelSmoke(darkEnv, { darkCloudPuff, darkSmokePuff }, sp, fp);
+
+    nvrhi::BufferDesc stageDesc;
+    stageDesc.byteSize = sizeof(qray::VolumetricSmokeLit) * 2u;
+    stageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto stage = waterEnv.dev->createBuffer(stageDesc);
+    auto cmd = waterEnv.dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(stage, 0, darkEnv.pass->GetLitBuffer(0u), 0, stageDesc.byteSize);
+    cmd->close();
+    waterEnv.dev->executeCommandList(cmd);
+    waterEnv.dev->waitForIdle();
+
+    const auto *ptr = static_cast<const qray::VolumetricSmokeLit *>(
+        waterEnv.dev->mapBuffer(stage, nvrhi::CpuAccessMode::Read));
+    Require(ptr != nullptr, "map dark-room liquid cloud litBuffer");
+    const float cloudAmb[3] = { ptr[0].ambientIrradiance[0], ptr[0].ambientIrradiance[1], ptr[0].ambientIrradiance[2] };
+    const float smokeAmbR = ptr[1].ambientIrradiance[0];
+    waterEnv.dev->unmapBuffer(stage);
+    Require(cloudAmb[0] < 1e-4f && cloudAmb[1] < 1e-4f && cloudAmb[2] < 1e-4f,
+            "LIQUID_CLOUD in unlit water must not self-glow with VOL_SMOKE_MIN_LIGHT floor");
+    Require(smokeAmbR >= 0.01f, "Regular volumetric smoke must retain ambient floor");
+}
+
+void TestUnderwaterLiquidCloudsChromaAndWaterLighting(const SmokeTestEnv &baseEnv)
+{
+    // Place an overhead water-surface plane tagged with INSTANCE_MASK_REFRACT above y = 0.6 puffs.
+    std::vector<float> waterVerts;
+    std::vector<uint32_t> waterInds;
+    AppendRoomQuad(waterVerts, waterInds, { { { -8.f, 2.0f, 0.f }, { 8.f, 2.0f, 0.f }, { 8.f, 2.0f, -16.f }, { -8.f, 2.0f, -16.f } } });
+    const auto waterBlas = BuildMeshBlas(baseEnv.dev, waterVerts, waterInds);
+
+    nvrhi::rt::AccelStructDesc tlasDesc;
+    tlasDesc.setTopLevelMaxInstances(1);
+    auto waterTlas = baseEnv.dev->createAccelStruct(tlasDesc);
+    nvrhi::rt::InstanceDesc inst;
+    inst.setBLAS(waterBlas.Get()).setInstanceMask(INSTANCE_MASK_REFRACT).setInstanceID(0u);
+    const nvrhi::rt::AffineTransform identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    inst.setTransform(identity);
+    auto tlasCmd = baseEnv.dev->createCommandList();
+    tlasCmd->open();
+    tlasCmd->buildTopLevelAccelStruct(waterTlas.Get(), &inst, 1);
+    tlasCmd->close();
+    baseEnv.dev->executeCommandList(tlasCmd);
+    baseEnv.dev->waitForIdle();
+
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+    const LightSetup overheadSun = CreateLightSetup(
+        baseEnv.dev,
+        std::array<float, 3>{ 0.0f, -1.0f, 0.0f }.data(),
+        std::array<float, 3>{ 8.0f, 7.8f, 7.5f }.data());
+
+    qray::ShGlobalUniform u = BuildTestUniform(baseEnv.width, baseEnv.height, worldUp, 1.5f);
+    u.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
+    u.rayCullMaskWorld_Shadow = INSTANCE_MASK_WORLD_0;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    SmokeTestEnv waterEnv = baseEnv;
+    waterEnv.tlas = waterTlas.Get();
+    waterEnv.uBuf = uBuf.Get();
+    waterEnv.ls = &overheadSun;
+
+    auto bloodPuff = MakeTestPuff(-2.2f, 0.2f, -8.0f, 1.5f, 0xFF00000Eu, 1.1f);
+    bloodPuff.flags = qray::SMOKE_PUFF_FLAG_LIQUID_CLOUD;
+    auto acidPuff = MakeTestPuff(2.2f, 0.2f, -8.0f, 1.5f, 0xFF01240Au, 2.2f);
+    acidPuff.flags = qray::SMOKE_PUFF_FLAG_LIQUID_CLOUD;
+    auto blockedSmokePuff = MakeTestPuff(0.0f, 0.2f, -8.0f, 1.2f, 0xFFD0D0D0u, 3.3f);
+    blockedSmokePuff.flags = 0u;
+
+    qray::VolumetricSmokeParams sp{};
+    sp.scatterAlbedo = 0.88f;
+    sp.extinctionScale = 1.35f;
+    sp.anisotropyG = 0.38f;
+    sp.multiScatterAtten = 0.55f;
+
+    const std::vector<qray::VolumetricSmokePuff> puffs = { bloodPuff, acidPuff, blockedSmokePuff };
+    const auto fp = BuildSmokeFroxelParams();
+    RunFroxelSmoke(waterEnv, puffs, sp, fp);
+
+    // Readback CmSmokeLight buffer: LIQUID_CLOUD puffs must receive sun through water quad.
+    nvrhi::BufferDesc litStageDesc;
+    litStageDesc.byteSize = sizeof(qray::VolumetricSmokeLit) * 3u;
+    litStageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto litStage = baseEnv.dev->createBuffer(litStageDesc);
+    auto cpy = baseEnv.dev->createCommandList();
+    cpy->open();
+    cpy->copyBuffer(litStage, 0, waterEnv.pass->GetLitBuffer(0u), 0, litStageDesc.byteSize);
+    cpy->close();
+    baseEnv.dev->executeCommandList(cpy);
+    baseEnv.dev->waitForIdle();
+
+    const auto *litPtr = static_cast<const qray::VolumetricSmokeLit *>(
+        baseEnv.dev->mapBuffer(litStage, nvrhi::CpuAccessMode::Read));
+    Require(litPtr != nullptr, "map liquid cloud litBuffer");
+    const float bloodSunR = litPtr[0].sunAndSky[0];
+    const float acidSunG = litPtr[1].sunAndSky[1];
+    const float normalSmokeSun = litPtr[2].sunAndSky[0];
+    baseEnv.dev->unmapBuffer(litStage);
+    Require(bloodSunR > 0.20f && acidSunG > 0.20f && normalSmokeSun < 1e-4f,
+            "LIQUID_CLOUD puffs must receive sun through water surface while regular smoke blocks on refract");
+
+    // Verify blood stays deep crimson and acid stays vivid green in integrated froxels.
+    const auto px = ReadIntegratedSlice(baseEnv.dev, waterEnv.froxelPass->GetTexture(0u), fp.volumeSizeZ - 1u);
+    const uint32_t bloodIdx = size_t(fp.volumeSizeY / 2u) * fp.volumeSizeX + fp.volumeSizeX / 3u;
+    const uint32_t acidIdx = size_t(fp.volumeSizeY / 2u) * fp.volumeSizeX + (2u * fp.volumeSizeX) / 3u;
+    Require(bloodIdx < px.size() && acidIdx < px.size(), "liquid cloud sample pixel indices valid");
+    float maxBloodRatio = 0.0f, maxAcidRatio = 0.0f;
+    for (uint32_t y = fp.volumeSizeY / 3u; y < (2u * fp.volumeSizeY) / 3u; y++)
+    {
+        for (uint32_t x = 0u; x < fp.volumeSizeX; x++)
+        {
+            const auto &c = px[size_t(y) * fp.volumeSizeX + x];
+            if (x < fp.volumeSizeX / 2u && c[0] > 0.003f)
+            {
+                maxBloodRatio = std::max(maxBloodRatio, c[0] / std::max(c[1] + c[2], 1e-4f));
+            }
+            if (x > fp.volumeSizeX / 2u && c[1] > 0.008f)
+            {
+                maxAcidRatio = std::max(maxAcidRatio, c[1] / std::max(c[0] + c[2], 1e-4f));
+            }
+        }
+    }
+    Require(maxBloodRatio > 10.0f && maxAcidRatio > 2.0f,
+            "Underwater blood cloud must stay saturated crimson and acid cloud saturated green in froxels");
+
+    // Verify realistic small-radius UnderwaterLiquidClouds puffs (~0.35-0.45m) produce strong optical extinction.
+    const std::vector<QrMediumVolume> waterPool = [] {
+        QrMediumVolume v{};
+        v.worldFromLocal.matrix[0][0] = 6.0f;
+        v.worldFromLocal.matrix[1][1] = 3.0f;
+        v.worldFromLocal.matrix[2][2] = 6.0f;
+        v.worldFromLocal.matrix[1][3] = 0.5f;
+        v.worldFromLocal.matrix[2][3] = -6.0f;
+        v.kind = QR_PARTICLE_MEDIUM_WATER;
+        return std::vector<QrMediumVolume>{ v };
+    }();
+    qray::UnderwaterLiquidClouds cloudMgr;
+    qray::LiquidCloudEvent bEv;
+    bEv.kind = qray::LiquidCloudKind::Blood;
+    bEv.position[0] = -1.2f;
+    bEv.position[1] = 0.2f;
+    bEv.position[2] = -4.5f;
+    bEv.size = 0.03f;
+    cloudMgr.AddEvent(bEv, waterPool, worldUp);
+    qray::LiquidCloudEvent aEv;
+    aEv.kind = qray::LiquidCloudKind::Acid;
+    aEv.position[0] = 1.2f;
+    aEv.position[1] = 0.2f;
+    aEv.position[2] = -4.5f;
+    aEv.size = 0.03f;
+    cloudMgr.AddEvent(aEv, waterPool, worldUp);
+    std::vector<qray::VolumetricSmokePuff> realPuffs;
+    for (int st = 0; st < 8; st++)
+    {
+        cloudMgr.Step(0.10f, waterPool, worldUp, realPuffs);
+    }
+    Require(realPuffs.size() == 2u, "Realistic underwater blood + acid clouds must both be active");
+    RunFroxelSmoke(waterEnv, realPuffs, sp, fp);
+    const auto realPx = ReadIntegratedSlice(baseEnv.dev, waterEnv.froxelPass->GetTexture(0u), fp.volumeSizeZ - 1u);
+    float minRealTrans = 1.0f;
+    float maxBloodR = 0.0f, maxAcidG = 0.0f;
+    for (uint32_t y = fp.volumeSizeY / 4u; y < (3u * fp.volumeSizeY) / 4u; y++)
+    {
+        for (uint32_t x = 0u; x < fp.volumeSizeX; x++)
+        {
+            const auto &c = realPx[size_t(y) * fp.volumeSizeX + x];
+            minRealTrans = std::min(minRealTrans, c[3]);
+            if (x < fp.volumeSizeX / 2u)
+            {
+                maxBloodR = std::max(maxBloodR, c[0]);
+            }
+            else
+            {
+                maxAcidG = std::max(maxAcidG, c[1]);
+            }
+        }
+    }
+    std::cout << "Underwater liquid clouds: ext=" << (1.0f - minRealTrans)
+              << " maxBloodR=" << maxBloodR << " maxAcidG=" << maxAcidG
+              << " maxBloodRatio=" << maxBloodRatio << " maxAcidRatio=" << maxAcidRatio << '\n';
+    Require((1.0f - minRealTrans) >= 0.25f &&
+                maxBloodR > 0.003f && maxBloodR <= 0.025f &&
+                maxAcidG > 0.006f && maxAcidG <= 0.055f,
+            "Realistic 0.35-0.45m blood and acid clouds must show strong extinction without washing out under bright sun");
+    VerifyLiquidCloudDarkRoomNoFloor(waterEnv, sp, fp, worldUp);
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -3237,6 +3448,7 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestBilateralAccumWallSilhouette(env, shaderDir.c_str());
     TestFogTemporalHistoryWallReject(env, shaderDir.c_str());
     TestFogNearLightFireflyCap(env, shaderDir.c_str());
+    TestUnderwaterLiquidCloudsChromaAndWaterLighting(env);
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

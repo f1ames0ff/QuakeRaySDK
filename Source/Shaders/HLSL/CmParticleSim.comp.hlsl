@@ -647,6 +647,136 @@ void emitShatterAndReplaceWithChild0(
     appendParticleToBucket(slot, mode, cleanChildFlags, simParams.counts.x);
 }
 
+void emitBubblePopAndKill(
+    uint slot,
+    const float3 hitPos,
+    const float3 worldUp,
+    const float  parentSize,
+    const ShGpuParticle parentP,
+    const uint   exitedMediumKind)
+{
+    const uint childFlags =
+        GPU_PARTICLE_FLAG_COLLIDE_WORLD |
+        GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA |
+        GPU_PARTICLE_FLAG_KILL_ON_COLLISION |
+        GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY;
+    const uint cleanChildFlags = gpuParticleSetMedium(childFlags, GPU_PARTICLE_MEDIUM_AIR);
+
+    uint rng = parentP.meta.w ^ (slot * 2654435761u) ^ asuint(simParams.timeAndGravity.x);
+    const float basePhi = 2.0 * M_PI * gpuRand01(rng);
+    const uint evtSeed = gpuPcgHash(rng);
+
+    const uint maxEvents = simParams.shatterInfo.z;
+    if (maxEvents > 0u)
+    {
+        uint evtIdx = 0u;
+        InterlockedAdd(shatterCounters[0], 1u, evtIdx);
+        if (evtIdx < maxEvents)
+        {
+            ShParticleShatterEvent evt;
+            evt.posAndSize   = float4(hitPos, parentSize);
+            evt.normalAndPhi = float4(worldUp, basePhi);
+            if (exitedMediumKind == GPU_PARTICLE_MEDIUM_SLIME)
+            {
+                evt.colorStart = float4(0.18, 0.34, 0.012, 0.65);
+                evt.colorEnd   = float4(0.15, 0.28, 0.010, 0.55);
+            }
+            else
+            {
+                evt.colorStart = float4(0.65, 0.78, 0.88, 0.30);
+                evt.colorEnd   = float4(0.65, 0.78, 0.88, 0.20);
+            }
+            evt.meta = uint4(
+                GPU_PARTICLE_MODE_LIQUID |
+                (cleanChildFlags << 8u) |
+                GPU_PARTICLE_SHATTER_BUBBLE_POP_BIT,
+                exitedMediumKind,
+                parentP.meta.z,
+                evtSeed);
+            shatterEvents[evtIdx] = evt;
+        }
+    }
+
+    if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_LIQUID_WAVES) != 0u)
+    {
+        uint waveIdx = 0u;
+        InterlockedAdd(liquidWaveImpulseCounter[0], 1u, waveIdx);
+        if (waveIdx < LIQUID_WAVE_MAX_GPU_IMPULSES)
+        {
+            ShLiquidWaveImpulse imp;
+            imp.posAndRadius = float4(hitPos, clamp(parentSize * 3.5, 0.10, 0.24));
+            imp.velAndStrength = float4(worldUp * 0.25, 0.06);
+            imp.mediumFlagsAndPad = uint4(exitedMediumKind, LIQUID_WAVE_IMPULSE_RING_BIT, 0u, 0u);
+            liquidWaveImpulseBuffer[waveIdx] = imp;
+        }
+    }
+
+    killParticleSlot(slot);
+}
+
+uint detectLiquidCloudKind(const float4 stainConfig)
+{
+    const uint sc2 = asuint(stainConfig.z);
+    const uint stainKind = (sc2 >> 16u) & 0xFFu;
+    if (stainKind == SURFACE_STAIN_KIND_BLOOD || (sc2 & GPU_PARTICLE_SCREEN_BLOOD_BIT) != 0u)
+    {
+        return GPU_PARTICLE_LIQUID_CLOUD_BLOOD;
+    }
+    if (stainKind == SURFACE_STAIN_KIND_ACID || (sc2 & GPU_PARTICLE_SCREEN_ACID_BIT) != 0u)
+    {
+        return GPU_PARTICLE_LIQUID_CLOUD_ACID;
+    }
+    return 0u;
+}
+
+void emitLiquidWaterCloudEvent(
+    const float3 worldPos,
+    const float  curSize,
+    const uint   cloudKind,
+    const float3 colorRgb)
+{
+    uint evIdx = 0u;
+    InterlockedAdd(screenHitCounters[2], 1u, evIdx);
+    if (evIdx < GPU_PARTICLE_MAX_LIQUID_WATER_EVENTS)
+    {
+        const uint base = 4u + evIdx * 4u;
+        const uint kindBits = cloudKind & 0x3u;
+        const uint r6 = uint(clamp(colorRgb.r, 0.0, 1.0) * 63.0 + 0.5) & 0x3Fu;
+        const uint g6 = uint(clamp(colorRgb.g, 0.0, 1.0) * 63.0 + 0.5) & 0x3Fu;
+        const uint sizeBits = f32tof16(clamp(curSize, 0.004, 1.0));
+        screenHitCounters[base + 0u] = asuint(worldPos.x);
+        screenHitCounters[base + 1u] = asuint(worldPos.y);
+        screenHitCounters[base + 2u] = asuint(worldPos.z);
+        screenHitCounters[base + 3u] = kindBits | (r6 << 4u) | (g6 << 10u) | (sizeBits << 16u);
+    }
+}
+
+void dissolveParticleInWater(inout float4 posAndAge, inout float4 velAndLife)
+{
+    const float maxRemLife = 0.30;
+    velAndLife.w = min(velAndLife.w, posAndAge.w + maxRemLife);
+}
+
+float3 bisectMediumExitPos(const float3 insidePos, const float3 outsidePos, uint mediumCount)
+{
+    float3 inPt = insidePos;
+    float3 outPt = outsidePos;
+    [unroll]
+    for (uint b = 0u; b < 4u; b++)
+    {
+        const float3 mid = 0.5 * (inPt + outPt);
+        if (sampleMediumAt(mid, mediumCount).kind != GPU_PARTICLE_MEDIUM_AIR)
+        {
+            inPt = mid;
+        }
+        else
+        {
+            outPt = mid;
+        }
+    }
+    return 0.5 * (inPt + outPt);
+}
+
 void advanceWithWorldCollision(
     inout float3 pos,
     inout float3 vel,
@@ -782,19 +912,22 @@ void advanceWithWorldCollision(
             continue;
         }
 
-        const bool isLiquidOrNonDecalSurface =
+        const bool isExplicitLiquidSurface =
             (tr.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER |
                                          GEOM_INST_FLAG_MEDIA_TYPE_ACID |
-                                         GEOM_INST_FLAG_TURB_WARP)) != 0u ||
-            (tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) == 0u;
-        if ((flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u && !inPassThrough &&
-            isLiquidOrNonDecalSurface)
+                                         GEOM_INST_FLAG_TURB_WARP)) != 0u;
+        const bool isLiquidOrNonDecalSurface =
+            isExplicitLiquidSurface || (tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) == 0u;
+        if ((flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u)
         {
+            const bool exitingToAir =
+                inPassThrough && isExplicitLiquidSurface &&
+                sampleMediumAt(hitPos + stepDir * 0.06, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR;
             const MediumSample behindMed = sampleMediumAt(hitPos - N * 0.08, mediumCount);
-            if (behindMed.passThrough)
+            if (exitingToAir || (!inPassThrough && isLiquidOrNonDecalSurface && behindMed.passThrough))
             {
-                pos = hitPos + stepDir * 0.002 - N * 0.004;
-                inPassThrough = true;
+                pos = hitPos + stepDir * 0.004 - (exitingToAir ? (float3)0.0 : N * 0.004);
+                inPassThrough = !exitingToAir;
                 remDt *= saturate(1.0 - hitDist / max(stepLen, 1e-5));
                 if (remDt <= 1e-5)
                 {
@@ -917,6 +1050,61 @@ void advanceWithWorldCollision(
     }
 }
 
+bool isUnderwaterSmokeBillboardCandidate(uint mode, uint flags, const ShGpuParticle p, float4 stainConfig)
+{
+    return mode == GPU_PARTICLE_MODE_BILLBOARD &&
+           (flags & GPU_PARTICLE_FLAG_ADDITIVE) == 0u &&
+           p.sizeAndStretch.w <= 0.05 &&
+           detectLiquidCloudKind(stainConfig) == 0u;
+}
+
+void convertSmokeBillboardToBubble(
+    uint mediumKind,
+    inout uint mode,
+    inout uint flags,
+    inout float3 vel,
+    inout ShGpuParticle p,
+    inout float buoyancy,
+    inout float dragScale,
+    inout float quenchRate,
+    inout float hazardRate,
+    inout float entryRetention,
+    inout float turbScale)
+{
+    mode = GPU_PARTICLE_MODE_BUBBLE;
+    p.meta.y = 0u;
+    flags &= ~(GPU_PARTICLE_FLAG_ADDITIVE |
+               GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID |
+               GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY |
+               GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE |
+               GPU_PARTICLE_FLAG_REST_ON_FLOOR |
+               GPU_PARTICLE_FLAG_LEAVE_STAIN);
+    flags |= GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA | GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT;
+    flags = gpuParticleSetMedium(flags, mediumKind);
+
+    const float baseSize = clamp(max(p.sizeAndStretch.x, p.sizeAndStretch.y) * 0.24, 0.018, 0.055);
+    p.sizeAndStretch.x = baseSize;
+    p.sizeAndStretch.y = baseSize * 1.15;
+    p.sizeAndStretch.w = 0.0;
+    p.physics.x = -0.18;
+    p.physics.y = max(p.physics.y, 1.4);
+
+    const bool isSlime = (mediumKind == GPU_PARTICLE_MEDIUM_SLIME);
+    p.colorStart = isSlime ? float4(0.76, 0.96, 0.72, 0.86) : float4(0.85, 0.94, 1.00, 0.86);
+    p.colorEnd   = isSlime ? float4(0.72, 0.92, 0.68, 0.50) : float4(0.85, 0.94, 1.00, 0.50);
+
+    buoyancy = isSlime ? 0.42 : 0.55;
+    dragScale = 1.0;
+    quenchRate = 0.0;
+    hazardRate = 0.0;
+    entryRetention = 0.45;
+    turbScale = 0.85;
+    const uint packedRet = uint(round(saturate(entryRetention) * 255.0));
+    const uint packedTurb = uint(round(saturate(turbScale * 0.25) * 255.0));
+    p.mediumResponse = float4(buoyancy, dragScale, 0.0, asfloat((packedTurb << 24u) | (packedRet << 16u)));
+    vel *= 0.45;
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -953,10 +1141,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    const uint mode = min(p.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
+    uint mode = min(p.meta.x & 0xFFu, GPU_PARTICLE_MODE_COUNT - 1u);
     uint flags = p.meta.x >> 8u;
     const float lifeFrac = saturate(p.posAndAge.w / p.velAndLife.w);
-    const float curSize = lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac);
+    float curSize = lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac);
 
     float3 pos = p.posAndAge.xyz;
     float3 vel = p.velAndLife.xyz;
@@ -984,7 +1172,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         const uint vectorFieldCount = simParams.counts.z & 0xFFFFu;
         const uint mediumCount = min(simParams.counts.z >> 16u, MAX_GPU_MEDIUM_VOLUMES);
-        const bool mediaEnabled = (flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u;
+        bool mediaEnabled = (flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u;
 
         if ((flags & GPU_PARTICLE_FLAG_VECTOR_FIELDS) != 0u && vectorFieldCount > 0u)
         {
@@ -998,15 +1186,48 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float hazardRate = 0.0;
         float entryRetention = 0.35;
         float turbScale = 0.0;
+        uint liquidCloudKind = 0u;
+        bool morphedToBubble = false;
+
+        if (!mediaEnabled && mediumCount > 0u &&
+            isUnderwaterSmokeBillboardCandidate(mode, flags, p, stainConfig))
+        {
+            curMed = sampleMediumAt(pos, mediumCount);
+            if (curMed.kind == GPU_PARTICLE_MEDIUM_WATER || curMed.kind == GPU_PARTICLE_MEDIUM_SLIME)
+            {
+                convertSmokeBillboardToBubble(curMed.kind, mode, flags, vel, p,
+                                              buoyancy, dragScale, quenchRate, hazardRate,
+                                              entryRetention, turbScale);
+                mediaEnabled = true;
+                morphedToBubble = true;
+                curSize = lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac);
+            }
+        }
 
         if (mediaEnabled)
         {
-            gpuUnpackMediumResponse(p.mediumResponse, buoyancy, dragScale, quenchRate,
-                                    hazardRate, entryRetention, turbScale);
-            curMed = sampleMediumAt(pos, mediumCount);
             const uint prevKind = gpuParticleGetMedium(flags);
+            if (!morphedToBubble)
+            {
+                gpuUnpackMediumResponse(p.mediumResponse, buoyancy, dragScale, quenchRate,
+                                        hazardRate, entryRetention, turbScale);
+                curMed = sampleMediumAt(pos, mediumCount);
+                if ((curMed.kind == GPU_PARTICLE_MEDIUM_WATER || curMed.kind == GPU_PARTICLE_MEDIUM_SLIME) &&
+                    isUnderwaterSmokeBillboardCandidate(mode, flags, p, stainConfig))
+                {
+                    convertSmokeBillboardToBubble(curMed.kind, mode, flags, vel, p,
+                                                  buoyancy, dragScale, quenchRate, hazardRate,
+                                                  entryRetention, turbScale);
+                    morphedToBubble = true;
+                    curSize = lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac);
+                }
+            }
+            liquidCloudKind =
+                (!morphedToBubble && curMed.kind == GPU_PARTICLE_MEDIUM_WATER)
+                    ? detectLiquidCloudKind(stainConfig)
+                    : 0u;
 
-            if (prevKind == GPU_PARTICLE_MEDIUM_AIR && curMed.kind != GPU_PARTICLE_MEDIUM_AIR)
+            if (!morphedToBubble && prevKind == GPU_PARTICLE_MEDIUM_AIR && curMed.kind != GPU_PARTICLE_MEDIUM_AIR)
             {
                 if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_LIQUID_WAVES) != 0u &&
                     (curMed.kind == GPU_PARTICLE_MEDIUM_WATER ||
@@ -1035,7 +1256,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                         }
                     }
                 }
-                if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
+                if (liquidCloudKind != 0u)
+                {
+                    emitLiquidWaterCloudEvent(pos, curSize, liquidCloudKind, p.colorStart.rgb);
+                    dissolveParticleInWater(p.posAndAge, p.velAndLife);
+                }
+                if (liquidCloudKind == 0u && (flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
                 {
                     const float3 worldUpInit = safeNormalize(simParams.worldUpAndDt.xyz);
                     emitShatterAndReplaceWithChild0(slot, pos, worldUpInit, worldUpInit, curSize, p, mode, flags);
@@ -1054,8 +1280,20 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                      curMed.kind == GPU_PARTICLE_MEDIUM_AIR &&
                      (flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
             {
-                killParticleSlot(slot);
+                if (mode == GPU_PARTICLE_MODE_BUBBLE)
+                {
+                    const float3 worldUpExit = safeNormalize(simParams.worldUpAndDt.xyz);
+                    emitBubblePopAndKill(slot, pos, worldUpExit, curSize, p, prevKind);
+                }
+                else
+                {
+                    killParticleSlot(slot);
+                }
                 return;
+            }
+            else if (liquidCloudKind != 0u)
+            {
+                dissolveParticleInWater(p.posAndAge, p.velAndLife);
             }
 
             if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u &&
@@ -1095,10 +1333,20 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             if (mediaEnabled)
             {
-                const float effGravity = p.physics.x * curMed.gravityMul - buoyancy * curMed.density;
+                const float effBuoyancy = (liquidCloudKind != 0u) ? min(buoyancy, 0.12) : buoyancy;
+                const float effDragScale = (liquidCloudKind != 0u) ? max(dragScale, 3.2) : dragScale;
+                const float effGravity = p.physics.x * curMed.gravityMul - effBuoyancy * curMed.density;
                 vel -= worldUp * (simParams.timeAndGravity.y * effGravity * dt);
-                const float effDrag = max(p.physics.y, 0.0) + curMed.viscosity * dragScale;
+                const float effDrag = max(p.physics.y, 0.0) + curMed.viscosity * effDragScale;
                 vel = curMed.flow + (vel - curMed.flow) * exp(-effDrag * dt);
+                if (mode == GPU_PARTICLE_MODE_BUBBLE && curMed.kind != GPU_PARTICLE_MEDIUM_AIR)
+                {
+                    float3 tangentU, tangentV;
+                    gpuBuildOrthoBasis(worldUp, tangentU, tangentV);
+                    const float wobblePhase = float(slot) * 1.73 + simParams.timeAndGravity.x * 5.2;
+                    const float3 wobble = (tangentU * cos(wobblePhase) + tangentV * sin(wobblePhase * 0.87)) * 0.38;
+                    vel += wobble * dt;
+                }
                 if (curMed.turbStr > 0.0 && turbScale > 0.0)
                 {
                     vel += gpuParticleCurlNoise(pos * max(curMed.turbFreq, 0.05),
@@ -1178,61 +1426,80 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 MediumSample postMed = sampleMediumAt(pos, mediumCount);
                 if (curMed.kind == GPU_PARTICLE_MEDIUM_AIR && postMed.kind != GPU_PARTICLE_MEDIUM_AIR)
                 {
-                    if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
+                    if ((postMed.kind == GPU_PARTICLE_MEDIUM_WATER || postMed.kind == GPU_PARTICLE_MEDIUM_SLIME) &&
+                        isUnderwaterSmokeBillboardCandidate(mode, flags, p, stainConfig))
                     {
-                        float3 lo = prevPos;
-                        float3 hi = pos;
-                        [unroll]
-                        for (uint b = 0u; b < 4u; b++)
+                        convertSmokeBillboardToBubble(postMed.kind, mode, flags, vel, p,
+                                                      buoyancy, dragScale, quenchRate, hazardRate,
+                                                      entryRetention, turbScale);
+                    }
+                    else
+                    {
+                        const uint postCloudKind = (postMed.kind == GPU_PARTICLE_MEDIUM_WATER)
+                            ? detectLiquidCloudKind(stainConfig)
+                            : 0u;
+                        if (postCloudKind != 0u)
                         {
-                            const float3 mid = 0.5 * (lo + hi);
-                            if (sampleMediumAt(mid, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR)
-                            {
-                                lo = mid;
-                            }
-                            else
-                            {
-                                hi = mid;
-                            }
+                            emitLiquidWaterCloudEvent(pos, curSize, postCloudKind, p.colorStart.rgb);
+                            dissolveParticleInWater(p.posAndAge, p.velAndLife);
+                            liquidCloudKind = postCloudKind;
                         }
-                        emitShatterAndReplaceWithChild0(slot, lo, worldUp, worldUp, curSize, p, mode, flags);
-                        return;
-                    }
-                    if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
-                    {
-                        killParticleSlot(slot);
-                        return;
-                    }
-                    applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
-                                     flags, entryRetention, postMed.quench);
-                    if (p.posAndAge.w >= p.velAndLife.w)
-                    {
-                        killParticleSlot(slot);
-                        return;
-                    }
-                    if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
-                    {
-                        const float vUp = dot(vel, worldUp);
-                        if (vUp < 0.0)
+                        if (postCloudKind == 0u && (flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
                         {
-                            float3 airPt = prevPos;
-                            float3 liqPt = pos;
+                            float3 lo = prevPos;
+                            float3 hi = pos;
                             [unroll]
                             for (uint b = 0u; b < 4u; b++)
                             {
-                                const float3 mid = 0.5 * (airPt + liqPt);
+                                const float3 mid = 0.5 * (lo + hi);
                                 if (sampleMediumAt(mid, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR)
                                 {
-                                    airPt = mid;
+                                    lo = mid;
                                 }
                                 else
                                 {
-                                    liqPt = mid;
+                                    hi = mid;
                                 }
                             }
-                            pos = liqPt;
-                            vel -= worldUp * (vUp * 0.90);
-                            postMed = sampleMediumAt(pos, mediumCount);
+                            emitShatterAndReplaceWithChild0(slot, lo, worldUp, worldUp, curSize, p, mode, flags);
+                            return;
+                        }
+                        if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
+                        {
+                            killParticleSlot(slot);
+                            return;
+                        }
+                        applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
+                                         flags, entryRetention, postMed.quench);
+                        if (p.posAndAge.w >= p.velAndLife.w)
+                        {
+                            killParticleSlot(slot);
+                            return;
+                        }
+                        if (postCloudKind == 0u && (flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
+                        {
+                            const float vUp = dot(vel, worldUp);
+                            if (vUp < 0.0)
+                            {
+                                float3 airPt = prevPos;
+                                float3 liqPt = pos;
+                                [unroll]
+                                for (uint b = 0u; b < 4u; b++)
+                                {
+                                    const float3 mid = 0.5 * (airPt + liqPt);
+                                    if (sampleMediumAt(mid, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR)
+                                    {
+                                        airPt = mid;
+                                    }
+                                    else
+                                    {
+                                        liqPt = mid;
+                                    }
+                                }
+                                pos = liqPt;
+                                vel -= worldUp * (vUp * 0.90);
+                                postMed = sampleMediumAt(pos, mediumCount);
+                            }
                         }
                     }
                 }
@@ -1240,16 +1507,33 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 {
                     if ((flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
                     {
-                        killParticleSlot(slot);
+                        if (mode == GPU_PARTICLE_MODE_BUBBLE)
+                        {
+                            const float3 popPos = bisectMediumExitPos(prevPos, pos, mediumCount);
+                            emitBubblePopAndKill(slot, popPos, worldUp, curSize, p, curMed.kind);
+                        }
+                        else
+                        {
+                            killParticleSlot(slot);
+                        }
                         return;
                     }
-                    if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
+                    if (liquidCloudKind == 0u && (flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
                     {
                         clampFloatToSurface(prevPos, pos, vel, worldUp, mediumCount);
                         postMed = sampleMediumAt(pos, mediumCount);
                     }
                 }
                 flags = gpuParticleSetMedium(flags, postMed.kind);
+            }
+            else if (mediumCount > 0u && isUnderwaterSmokeBillboardCandidate(mode, flags, p, stainConfig))
+            {
+                const MediumSample postMed = sampleMediumAt(pos, mediumCount);
+                if (postMed.kind == GPU_PARTICLE_MEDIUM_WATER || postMed.kind == GPU_PARTICLE_MEDIUM_SLIME)
+                {
+                    float b = 0.0, d = 1.0, q = 0.0, h = 0.0, r = 0.45, ts = 0.85;
+                    convertSmokeBillboardToBubble(postMed.kind, mode, flags, vel, p, b, d, q, h, r, ts);
+                }
             }
         }
         else if (mediaEnabled)

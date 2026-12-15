@@ -71,7 +71,23 @@ float3 sampleGlassBackground( const int2 pix )
 {
     const float4 godRays = framebufGodRaysFiltered_Sampled.Load(int3(pix, 0));
     const float shaftTransmittance = saturate(1.0 - godRays.a);
-    float3 hdr = framebufFinal.Load( pix ).rgb * shaftTransmittance;
+    float3 transRgb = (float3)shaftTransmittance;
+    if (godRays.a > 1e-4)
+    {
+        const float peak = max(godRays.r, max(godRays.g, godRays.b));
+        if (peak > 1e-5)
+        {
+            const float3 normRgb = max(godRays.rgb, (float3)0.0) / peak;
+            const float minNorm = min(normRgb.r, min(normRgb.g, normRgb.b));
+            const float purity = smoothstep(0.65, 0.96, 1.0 - minNorm);
+            if (purity > 1e-4)
+            {
+                const float safeT = max(shaftTransmittance, 1e-4);
+                transRgb = pow((float3)safeT, (float3)1.0 + ((float3)1.0 - normRgb) * (2.2 * purity));
+            }
+        }
+    }
+    float3 hdr = framebufFinal.Load( pix ).rgb * transRgb;
     const float3 screenEmis = framebufScreenEmission_Sampled.Load(int3( pix, 0 )).rgb;
 
     const uint emisBlendMode = decodeEmissionBlendMode(

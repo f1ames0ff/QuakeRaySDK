@@ -305,6 +305,167 @@ void TestDefaultNeutralPoliciesPostDeathHit (const TestMonsterFixture &fix)
 	QR_PhysicsCore_Shutdown ();
 }
 
+void TestRagdollUnderwaterSlowSinking (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	qr_ragdoll_spawn_desc_t air_d = MakeSpawnDesc (20, fix, -120.0f, 160.0f);
+	qr_ragdoll_spawn_desc_t water_d = MakeSpawnDesc (21, fix, 160.0f, 160.0f);
+	Check (QR_PhysicsCore_SpawnRagdoll (&air_d) == 1, "Spawn air ragdoll for sinking comparison");
+	Check (QR_PhysicsCore_SpawnRagdoll (&water_d) == 1, "Spawn water ragdoll for sinking comparison");
+	QR_PhysicsCore_SetRagdollLiquid (21, 1);
+
+	for (int f = 0; f < 30; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t air30 {};
+	qr_ragdoll_render_t water30 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &air30) == 1, "Air ragdoll render at 0.5s");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water30) == 1, "Water ragdoll render at 0.5s");
+	Check (air30.pelvis_world_qu[2] + 35.0f < water30.pelvis_world_qu[2],
+	       "Water ragdoll must sink markedly slower than air ragdoll at 0.5s");
+	Check (water30.pelvis_world_qu[2] < 178.0f && water30.pelvis_world_qu[2] > 120.0f,
+	       "Water ragdoll must begin gentle downward sink at 0.5s");
+
+	for (int f = 0; f < 60; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t air90 {};
+	qr_ragdoll_render_t water90 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &air90) == 1, "Air ragdoll render at 1.5s");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water90) == 1, "Water ragdoll render at 1.5s");
+	Check (air90.pelvis_world_qu[2] < 45.0f, "Air ragdoll should reach floor by 1.5s");
+	Check (water90.pelvis_world_qu[2] < water30.pelvis_world_qu[2] - 5.0f &&
+	           water90.pelvis_world_qu[2] > 60.0f,
+	       "Water ragdoll should still be gently sinking above floor at 1.5s");
+
+	for (int f = 0; f < 360; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t water450 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water450) == 1, "Water ragdoll render at 7.5s");
+	Check (water450.pelvis_world_qu[2] < 50.0f,
+	       "Water ragdoll must eventually settle onto floor instead of hanging mid-water");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
+	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+	qr_ragdoll_spawn_desc_t d = MakeSpawnDesc (30, fix, -120.0f, 160.0f);
+	d.prev_entity_mat12[3] = -134.0f;
+	d.prev_entity_mat12[11] = 160.0f;
+	d.surfaces = &surf_in;
+	d.num_surfaces = 1u;
+	d.meat_uv_box[2] = 1.0f;
+	d.meat_uv_box[3] = 1.0f;
+	d.impulse.has_impulse = 1;
+	d.impulse.is_explosion = 1;
+	d.impulse.damage = 140.0f;
+	d.impulse.allow_gib = 1;
+	d.impulse.hit_pos_qu[0] = -120.0f;
+	d.impulse.hit_pos_qu[1] = 0.0f;
+	d.impulse.hit_pos_qu[2] = 175.0f;
+	d.impulse.hit_dir[0] = 1.0f;
+	d.impulse.hit_dir[1] = 0.25f;
+	d.impulse.hit_dir[2] = -0.15f;
+	Check (QR_PhysicsCore_SpawnDismemberedChunks (&d) >= 1, "Spawn dismembered chunks for water rotation test");
+	Check (QR_PhysicsCore_GetDynamicChunkCount () > 0u, "Dynamic chunks spawned");
+
+	auto markAllChunksWet = [] () {
+		for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+		{
+			qr_chunk_render_t cr {};
+			if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
+				QR_PhysicsCore_SetChunkEnv (s, 1, 0);
+		}
+	};
+
+	markAllChunksWet ();
+	for (int f = 0; f < 15; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
+		markAllChunksWet ();
+	}
+
+	struct Snap
+	{
+		bool  valid = false;
+		float pos[3] {};
+		float mat[3][4] {};
+	};
+	Snap snaps[QR_MAX_ACTIVE_CHUNKS] {};
+	for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+	{
+		qr_chunk_render_t cr {};
+		if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
+		{
+			snaps[s].valid = true;
+			std::memcpy (snaps[s].pos, cr.curr_pos_qu, sizeof (snaps[s].pos));
+			std::memcpy (snaps[s].mat, cr.transform.matrix, sizeof (snaps[s].mat));
+		}
+	}
+
+	for (int f = 0; f < 60; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
+		markAllChunksWet ();
+	}
+
+	float maxRotDiff = 0.0f;
+	float maxHorizDrift = 0.0f;
+	float minZDrop = 1e9f;
+	int   compared = 0;
+	for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+	{
+		if (!snaps[s].valid)
+			continue;
+		qr_chunk_render_t cr {};
+		if (!QR_PhysicsCore_GetChunkRender (s, &cr) || !cr.active)
+			continue;
+		compared++;
+		float rotDiff = 0.0f;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				rotDiff += std::fabs (cr.transform.matrix[r][c] - snaps[s].mat[r][c]);
+		maxRotDiff = std::max (maxRotDiff, rotDiff);
+		const float dx = cr.curr_pos_qu[0] - snaps[s].pos[0];
+		const float dy = cr.curr_pos_qu[1] - snaps[s].pos[1];
+		maxHorizDrift = std::max (maxHorizDrift, std::hypot (dx, dy));
+		minZDrop = std::min (minZDrop, snaps[s].pos[2] - cr.curr_pos_qu[2]);
+	}
+	Check (compared > 0, "Chunks remain active mid-sink at 0.9s");
+	Check (maxRotDiff > 0.12f, "Underwater chunks preserve gentle rotation instead of dropping rigid");
+	Check (maxHorizDrift > 2.0f, "Underwater chunks keep natural horizontal glide/sway");
+	Check (minZDrop > 5.0f, "Underwater chunks sink downward steadily");
+
+	for (int f = 0; f < 360; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
+		markAllChunksWet ();
+	}
+	Check (QR_PhysicsCore_GetFrozenChunkCount () > 0u,
+	       "Underwater chunks eventually settle onto the floor and freeze");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
 } // namespace
 
 int main ()
@@ -315,6 +476,8 @@ int main ()
 	{
 		TestPolicyCallbacksAndWallPin (fix);
 		TestDefaultNeutralPoliciesPostDeathHit (fix);
+		TestRagdollUnderwaterSlowSinking (fix);
+		TestUnderwaterChunksPreserveRotationAndDrift (fix);
 		QR_Rig_Free (fix.rig);
 	}
 	if (g_failures > 0)

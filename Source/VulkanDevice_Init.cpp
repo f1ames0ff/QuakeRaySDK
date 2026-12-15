@@ -214,17 +214,19 @@ void VulkanDevice::WireSurfaceStainPassToRtPasses()
     nvrhi::ITexture *pAlbedo = rhiSurfaceStainPass->GetAlbedoTexture();
     nvrhi::ITexture *pSurface = rhiSurfaceStainPass->GetSurfaceTexture();
     nvrhi::ISampler *pSampler = rhiSurfaceStainPass->GetSampler();
+    nvrhi::IBuffer *pWaterWet = rhiSurfaceStainPass->GetWaterWetVolumesBuffer();
+    nvrhi::IBuffer *pTracedDecals = rhiSurfaceStainPass->GetTracedDecalsBuffer();
     if (rhiRtPrimaryPass != nullptr)
     {
-        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtIndirectPass != nullptr)
     {
-        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtReflRefrPass != nullptr)
     {
-        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
 }
 

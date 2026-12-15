@@ -232,6 +232,7 @@ QrGpuParticleRenderMode ParseRenderModeName(std::string_view val)
         { "liquid", QR_GPU_PARTICLE_RENDER_LIQUID },
         { "nail_3d", QR_GPU_PARTICLE_RENDER_NAIL_3D },
         { "glow_orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+        { "bubble", QR_GPU_PARTICLE_RENDER_BUBBLE },
     };
     val = UnquoteSv(val);
     for (const auto &entry : kModes)
@@ -795,6 +796,16 @@ constexpr PresetTemplate kPresetTemplates[] = {
         { { 48.0f, 48.0f, 24.0f }, 4.0f, false, false, false, false, true },
         { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
+    {
+        EditorParticlePreset::UnderwaterBubbles, QR_GPU_PARTICLE_RENDER_BUBBLE,
+        28.0f, 10.0f, 14u, 10.0f, 28.0f, 0.7f, 1.5f, 1.15f, 0.0f, 1.5f, 3.2f,
+        -0.16f, 1.6f, 0.0f, 0.2f,
+        { 0.85f, 0.94f, 1.0f, 0.85f }, { 0.85f, 0.94f, 1.0f, 0.50f },
+        0.0f, 0.0f, true, false, true, false, false,
+        { true, false, true, false, true, 0.85f, 1.2f, 0.0f, 0.0f, 0.50f, 0.90f },
+        { { 0.0f, 0.0f, 0.0f }, 3.5f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
+    },
 };
 
 void AppendEmitterMediumYaml(std::string &out, const EditorParticleEmitterDef &e)
@@ -1137,6 +1148,7 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
         "WeatherRain",
         "WaterDrip",
         "VolumetricSmoke",
+        "UnderwaterBubbles",
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
@@ -1154,7 +1166,7 @@ const char *EditorSurfaceStainKindLabel(QrSurfaceStainKind kind)
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
 {
     static constexpr const char *kLabels[] = {
-        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d", "glow_orb"
+        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d", "glow_orb", "bubble"
     };
     const uint32_t idx = uint32_t(mode);
     return idx < std::size(kLabels) ? kLabels[idx] : "spark";

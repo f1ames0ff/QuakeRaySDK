@@ -1811,6 +1811,86 @@ void RunScenario15_MovingBrushStains(SmokeRunner &r)
             "Non-decal dynamic entities and movable water must still reject stains");
 }
 
+void RunScenario16_PermanentWaterContactWetness(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    QrMediumVolume waterVol = {};
+    waterVol.worldFromLocal.matrix[0][0] = 2.0f;
+    waterVol.worldFromLocal.matrix[1][1] = 2.0f;
+    waterVol.worldFromLocal.matrix[2][2] = 1.0f;
+    waterVol.worldFromLocal.matrix[2][3] = -1.0f;
+    waterVol.kind = QR_PARTICLE_MEDIUM_WATER;
+    const float upZ[3] = { 0.0f, 0.0f, 1.0f };
+
+    auto uploadWater = [&](const QrMediumVolume *vols, uint32_t count, uint64_t version)
+    {
+        auto cmd = r.dev->createCommandList();
+        cmd->open();
+        r.stainPass->UpdateWaterWetVolumes(cmd, vols, count, upZ, version);
+        cmd->close();
+        r.dev->executeCommandList(cmd);
+        r.dev->waitForIdle();
+    };
+
+    uploadWater(&waterVol, 1u, 1u);
+
+    const auto counters = ReadbackStructBuffer<uint32_t>(r.dev, r.stainPass->GetCountersBuffer(), 16u);
+    Require(counters[4] == 0u && counters[5] == 0u && !r.stainPass->DidLastFrameDispatchWork(),
+            "Water-contact wetness must not allocate dynamic stain tiles or run decay");
+
+    const float inWaterN[3] = { -1.0f, 0.0f, 0.0f };
+    const float outWaterN[3] = { 1.0f, 0.0f, 0.0f };
+    const float upFloorN[3] = { 0.0f, 0.0f, 1.0f };
+
+    const ProbeResult submergedWall = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, -0.8f, 0.0f, 0u, 0u, 0.5f, nullptr, inWaterN, 0u, nullptr, true });
+    Require(submergedWall.albedo[0] < 0.30f && submergedWall.roughness >= 0.79f,
+            "Submerged wall must darken without turning into mirror reflections");
+
+    const ProbeResult thinWallBack = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, -0.8f, 0.0f, 0u, 0u, 0.5f, nullptr, outWaterN, 0u, nullptr, true });
+    Require(std::abs(thinWallBack.albedo[0] - 0.5f) < 1e-3f,
+            "Dry back face of thin wall must stay completely dry");
+
+    const ProbeResult submergedFloor = RunProbeEx(r.dev, *r.scene,
+        { 0.0f, 0.0f, -2.0f, 0.0f, 0u, 0u, 0.5f, nullptr, upFloorN, 0u, nullptr, true });
+    Require(std::abs(submergedFloor.albedo[0] - submergedWall.albedo[0]) < 1e-3f,
+            "Submerged pool floor must match submerged wall wetness darkening");
+
+    const ProbeResult capillaryBand = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, 0.02f, 0.0f, 0u, 0u, 0.5f, nullptr, inWaterN, 0u, nullptr, true });
+    const ProbeResult dryUpperWall = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, 0.35f, 0.0f, 0u, 0u, 0.5f, nullptr, inWaterN, 0u, nullptr, true });
+    const ProbeResult dryWalkwayDeck = RunProbeEx(r.dev, *r.scene,
+        { 0.0f, 0.0f, 0.02f, 0.0f, 0u, 0u, 0.5f, nullptr, upFloorN, 0u, nullptr, true });
+    Require(capillaryBand.albedo[0] < 0.45f && capillaryBand.albedo[0] >= submergedWall.albedo[0] - 1e-3f,
+            "Capillary waterline band above water must darken wall smoothly");
+    Require(std::abs(dryUpperWall.albedo[0] - 0.5f) < 1e-3f &&
+                std::abs(dryWalkwayDeck.albedo[0] - 0.5f) < 1e-3f,
+            "Dry upper wall and flat walkway top above water must stay dry");
+
+    QrSurfaceStainInfo waterSplash = {};
+    waterSplash.position = { { 2.0f, 0.0f, -0.8f } };
+    waterSplash.normal = { { -1.0f, 0.0f, 0.0f } };
+    waterSplash.radius = 0.25f;
+    waterSplash.kind = QR_SURFACE_STAIN_WATER;
+    waterSplash.opacity = 0.0f;
+    waterSplash.wetness = 0.90f;
+    StepFrame(r, { 0.016f, nullptr, 0u, &waterSplash, 1u });
+    const ProbeResult overlap = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, -0.8f, 0.0f, 0u, 0u, 0.5f, nullptr, inWaterN, 0u, nullptr, true });
+    Require(std::abs(overlap.albedo[0] - submergedWall.albedo[0]) < 1e-3f,
+            "Water splash overlapping submerged wall must not double-darken albedo");
+
+    ClearAndSettle(r);
+    uploadWater(nullptr, 0u, 2u);
+    const ProbeResult cleared = RunProbeEx(r.dev, *r.scene,
+        { 2.0f, 0.0f, -0.8f, 0.0f, 0u, 0u, 0.5f, nullptr, inWaterN, 0u, nullptr, true });
+    Require(std::abs(cleared.albedo[0] - 0.5f) < 1e-3f,
+            "Clearing medium volumes must restore dry wall albedo immediately");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1860,7 +1940,8 @@ int main(int argc, char **argv)
                 "Fallback stain binding must leave unstained material unchanged");
         Require(scene.stainBinding.SetResources(
                     stainPass.GetCountersBuffer(), stainPass.GetHashTableBuffer(),
-                    stainPass.GetAlbedoTexture(), stainPass.GetSurfaceTexture(), stainPass.GetSampler()),
+                    stainPass.GetAlbedoTexture(), stainPass.GetSurfaceTexture(), stainPass.GetSampler(),
+                    stainPass.GetWaterWetVolumesBuffer(), stainPass.GetTracedDecalsBuffer()),
                 "SetResources on RhiSurfaceStainBinding");
 
         RunScenario1_BloodParticles(r);
@@ -1879,6 +1960,7 @@ int main(int argc, char **argv)
         RunScenario13_SubmergedBloodNoStain(r);
         RunScenario14_ImpactStainKillAndClear(r);
         RunScenario15_MovingBrushStains(r);
+        RunScenario16_PermanentWaterContactWetness(r);
 
         stainPass.ReleaseTargets();
         partPass.ReleaseTargets();
@@ -1887,7 +1969,7 @@ int main(int argc, char **argv)
         frameCtx.WaitForIdle();
 
         Require(ctx.errors == 0u, "Vulkan validation reported errors during surface stain smoke test");
-        std::cout << "qray_surface_stains_smoke: all 16 scenarios passed with 0 validation errors\n";
+        std::cout << "qray_surface_stains_smoke: all 17 scenarios passed with 0 validation errors\n";
         return 0;
     }
     catch (const std::exception &ex)

@@ -585,6 +585,170 @@ bool TestLavaPoolDynamicsAndImpulses()
                  "lava plunge + wade must emit strong ring + wake");
 }
 
+bool TestMoverPlungeAutoSplashes()
+{
+    const float up[3] = { 0.0f, 0.0f, 1.0f };
+    const auto waterPool = MakeQuadUpload(
+        92ull, QR_PARTICLE_MEDIUM_WATER,
+        { { { -4.0f, -4.0f, 0.0f }, { 4.0f, -4.0f, 0.0f }, { 4.0f, 4.0f, 0.0f }, { -4.0f, 4.0f, 0.0f } } });
+    const auto slimePool = MakeQuadUpload(
+        93ull, QR_PARTICLE_MEDIUM_SLIME,
+        { { { 6.0f, -4.0f, 0.0f }, { 12.0f, -4.0f, 0.0f }, { 12.0f, 4.0f, 0.0f }, { 6.0f, 4.0f, 0.0f } } });
+    const auto lavaPool = MakeQuadUpload(
+        94ull, QR_PARTICLE_MEDIUM_LAVA,
+        { { { -12.0f, -4.0f, 0.0f }, { -6.0f, -4.0f, 0.0f }, { -6.0f, 4.0f, 0.0f }, { -12.0f, 4.0f, 0.0f } } });
+    const qray::LiquidWaveBuildResult res =
+        qray::BuildSubdividedLiquidStaticMeshes({ waterPool, slimePool, lavaPool }, up);
+
+    auto runMovers = [&](const std::vector<qray::LiquidWakeMoverBounds> &movers,
+                         float dt,
+                         bool withCamera,
+                         std::vector<QrLiquidWaveImpulseInfo> &outImp,
+                         std::vector<qray::LiquidAutoSplashEvent> &outSplashes)
+    {
+        qray::LiquidWakeCameraState cam = {};
+        const float cam0[3] = { 0.0f, 0.0f, 1.40f };
+        const float cam1[3] = { 0.10f, 0.0f, 0.80f };
+        qray::LiquidWakeGenerateOutput genOut = { &cam, &outImp, &outSplashes, 64u, 16u };
+        if (withCamera)
+        {
+            qray::GenerateAutomaticLiquidWake(
+                { &res.pools, up, cam0, true, nullptr, dt }, genOut);
+            outImp.clear();
+            outSplashes.clear();
+        }
+        qray::GenerateAutomaticLiquidWake(
+            { &res.pools, up, cam1, withCamera, &movers, dt }, genOut);
+    };
+
+    // 1. Small gib chunk plunging into water -> emits ring + auto-splash.
+    qray::LiquidWakeMoverBounds gib = {};
+    gib.prevMin[0] = -0.15f; gib.prevMin[1] = -0.15f; gib.prevMin[2] = 0.05f;
+    gib.prevMax[0] = 0.15f;  gib.prevMax[1] = 0.15f;  gib.prevMax[2] = 0.35f;
+    gib.min[0] = -0.15f;     gib.min[1] = -0.15f;     gib.min[2] = -0.05f;
+    gib.max[0] = 0.15f;      gib.max[1] = 0.15f;      gib.max[2] = 0.25f;
+    gib.hasPrev = true;
+
+    std::vector<QrLiquidWaveImpulseInfo> imp;
+    std::vector<qray::LiquidAutoSplashEvent> splashes;
+    runMovers({ gib }, 0.025f, false, imp, splashes);
+    if (!Check(imp.size() >= 1u && imp[0].flags == QR_LIQUID_WAVE_IMPULSE_RING_BIT &&
+               splashes.size() == 1u && splashes[0].medium == QR_PARTICLE_MEDIUM_WATER &&
+               splashes[0].sizeScale >= 0.34f && splashes[0].impactEnergy >= 0.65f,
+               "small gib chunk plunging into water must emit ring + auto-splash"))
+    {
+        return false;
+    }
+    const float gibScale = splashes[0].sizeScale;
+
+    // 2. Large ragdoll plunging into slime and lava -> larger splash scale and correct medium.
+    qray::LiquidWakeMoverBounds slimeRag = {};
+    slimeRag.prevMin[0] = 8.45f; slimeRag.prevMin[1] = -0.55f; slimeRag.prevMin[2] = 0.04f;
+    slimeRag.prevMax[0] = 9.55f; slimeRag.prevMax[1] = 0.55f;  slimeRag.prevMax[2] = 1.34f;
+    slimeRag.min[0] = 8.45f;     slimeRag.min[1] = -0.55f;     slimeRag.min[2] = -0.06f;
+    slimeRag.max[0] = 9.55f;     slimeRag.max[1] = 0.55f;      slimeRag.max[2] = 1.24f;
+    slimeRag.hasPrev = true;
+
+    qray::LiquidWakeMoverBounds lavaRag = slimeRag;
+    lavaRag.prevMin[0] = -9.55f; lavaRag.prevMax[0] = -8.45f;
+    lavaRag.min[0] = -9.55f;     lavaRag.max[0] = -8.45f;
+
+    imp.clear();
+    splashes.clear();
+    runMovers({ slimeRag, lavaRag }, 0.025f, false, imp, splashes);
+    if (!Check(splashes.size() == 2u &&
+               splashes[0].medium == QR_PARTICLE_MEDIUM_SLIME &&
+               splashes[1].medium == QR_PARTICLE_MEDIUM_LAVA &&
+               splashes[0].sizeScale > gibScale,
+               "large ragdoll plunging into slime/lava must emit scaled auto-splashes"))
+    {
+        return false;
+    }
+
+    // 3. High-FPS small crossing (< 2 cm below plane: prevZMin=+0.006 -> zMin=-0.006 at dt=0.004, vz=-3m/s).
+    qray::LiquidWakeMoverBounds highFps = {};
+    highFps.prevMin[0] = -0.25f; highFps.prevMin[1] = -0.25f; highFps.prevMin[2] = 0.006f;
+    highFps.prevMax[0] = 0.25f;  highFps.prevMax[1] = 0.25f;  highFps.prevMax[2] = 0.506f;
+    highFps.min[0] = -0.25f;     highFps.min[1] = -0.25f;     highFps.min[2] = -0.006f;
+    highFps.max[0] = 0.25f;      highFps.max[1] = 0.25f;      highFps.max[2] = 0.494f;
+    highFps.hasPrev = true;
+
+    imp.clear();
+    splashes.clear();
+    runMovers({ highFps }, 0.004f, false, imp, splashes);
+    if (!Check(imp.size() >= 1u && imp[0].flags == QR_LIQUID_WAVE_IMPULSE_RING_BIT &&
+               splashes.size() == 1u,
+               "high-FPS small crossing past plane must emit both wave ring and auto-splash"))
+    {
+        return false;
+    }
+
+    // 4. Body center crossing while feet already entered (prevZMin < 0, center +0.05 -> -0.05).
+    qray::LiquidWakeMoverBounds torsoPlunge = {};
+    torsoPlunge.prevMin[0] = -0.35f; torsoPlunge.prevMin[1] = -0.35f; torsoPlunge.prevMin[2] = -0.20f;
+    torsoPlunge.prevMax[0] = 0.35f;  torsoPlunge.prevMax[1] = 0.35f;  torsoPlunge.prevMax[2] = 0.30f;
+    torsoPlunge.min[0] = -0.35f;     torsoPlunge.min[1] = -0.35f;     torsoPlunge.min[2] = -0.30f;
+    torsoPlunge.max[0] = 0.35f;      torsoPlunge.max[1] = 0.35f;      torsoPlunge.max[2] = 0.20f;
+    torsoPlunge.hasPrev = true;
+
+    imp.clear();
+    splashes.clear();
+    runMovers({ torsoPlunge }, 0.03f, false, imp, splashes);
+    if (!Check(splashes.size() == 1u && splashes[0].medium == QR_PARTICLE_MEDIUM_WATER,
+               "torso center crossing plane downward must emit auto-splash"))
+    {
+        return false;
+    }
+
+    // 5. Orientation-invariant 3D volume (upright vs horizontal ragdoll) + gentler -0.55 m/s tumble plunge.
+    qray::LiquidWakeMoverBounds uprightRag = {};
+    uprightRag.prevMin[0] = -0.40f; uprightRag.prevMin[1] = -0.40f; uprightRag.prevMin[2] = 0.02f;
+    uprightRag.prevMax[0] = 0.40f;  uprightRag.prevMax[1] = 0.40f;  uprightRag.prevMax[2] = 1.42f;
+    uprightRag.min[0] = -0.40f;     uprightRag.min[1] = -0.40f;     uprightRag.min[2] = -0.02f;
+    uprightRag.max[0] = 0.40f;      uprightRag.max[1] = 0.40f;      uprightRag.max[2] = 1.38f;
+    uprightRag.hasPrev = true;
+
+    qray::LiquidWakeMoverBounds horizRag = {};
+    horizRag.prevMin[0] = 1.30f; horizRag.prevMin[1] = -0.40f; horizRag.prevMin[2] = 0.02f;
+    horizRag.prevMax[0] = 2.70f; horizRag.prevMax[1] = 0.40f;  horizRag.prevMax[2] = 0.82f;
+    horizRag.min[0] = 1.30f;     horizRag.min[1] = -0.40f;     horizRag.min[2] = -0.02f;
+    horizRag.max[0] = 2.70f;     horizRag.max[1] = 0.40f;      horizRag.max[2] = 0.78f;
+    horizRag.hasPrev = true;
+
+    imp.clear();
+    splashes.clear();
+    runMovers({ uprightRag, horizRag }, 0.04f, false, imp, splashes);
+    if (!Check(splashes.size() == 2u &&
+               Near(splashes[0].sizeScale, splashes[1].sizeScale, 1e-3f) &&
+               splashes[0].sizeScale > gibScale * 2.0f,
+               "equal-volume upright & horizontal ragdolls at -1.0/-0.55 m/s must share sizeScale > 2x gib"))
+    {
+        return false;
+    }
+
+    qray::LiquidWakeMoverBounds gentleTumble = uprightRag;
+    gentleTumble.prevMin[2] = 0.011f; gentleTumble.prevMax[2] = 1.411f;
+    gentleTumble.min[2] = -0.011f;    gentleTumble.max[2] = 1.389f;
+    imp.clear();
+    splashes.clear();
+    runMovers({ gentleTumble }, 0.04f, false, imp, splashes);
+    if (!Check(splashes.size() == 1u,
+               "gentler -0.55 m/s corpse tumble into water must trigger auto-splash"))
+    {
+        return false;
+    }
+
+    // 6. Camera plunge and brush mover (allowAutoSplash=false) emit waves ONLY (0 auto-splashes).
+    qray::LiquidWakeMoverBounds brushMover = gib;
+    brushMover.allowAutoSplash = false;
+
+    imp.clear();
+    splashes.clear();
+    runMovers({ brushMover }, 0.025f, true, imp, splashes);
+    return Check(imp.size() >= 2u && splashes.empty(),
+                 "camera plunge and brush movers must emit waves only without auto-splashes");
+}
+
 } // namespace
 
 int main()
@@ -597,7 +761,8 @@ int main()
         !TestSpatialFrameLiquidWaveImpulse() ||
         !TestAutomaticLiquidWakeImpulses() ||
         !TestNoPhantomWakeOnDryLedges() ||
-        !TestLavaPoolDynamicsAndImpulses())
+        !TestLavaPoolDynamicsAndImpulses() ||
+        !TestMoverPlungeAutoSplashes())
     {
         return 1;
     }

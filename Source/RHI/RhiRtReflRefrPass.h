@@ -308,9 +308,12 @@ public:
                           nvrhi::IBuffer *pHashTable,
                           nvrhi::ITexture *pAlbedo,
                           nvrhi::ITexture *pSurface,
-                          nvrhi::ISampler *pSampler)
+                          nvrhi::ISampler *pSampler,
+                          nvrhi::IBuffer *pWaterWetVolumes = nullptr,
+                          nvrhi::IBuffer *pTracedDecals = nullptr)
     {
-        surfaceStainBinding.SetResources(pCounters, pHashTable, pAlbedo, pSurface, pSampler);
+        surfaceStainBinding.SetResources(
+            pCounters, pHashTable, pAlbedo, pSurface, pSampler, pWaterWetVolumes, pTracedDecals);
     }
 
     void SetLiquidWaves(nvrhi::IBuffer *pCounters,

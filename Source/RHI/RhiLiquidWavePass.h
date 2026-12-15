@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,9 @@ public:
     static constexpr uint32_t MAX_CPU_IMPULSES = 128u;
     static constexpr uint32_t MAX_GPU_IMPULSES = 256u;
     static constexpr uint32_t COUNTER_UINTS = 4u;
+    static constexpr uint32_t MAX_AUTO_SPLASHES_PER_FRAME = 8u;
+    static constexpr uint32_t MAX_RECENT_SPLASH_SPOTS = 64u;
+    static constexpr uint32_t MAX_HOST_AUTO_SPLASHES = 32u;
 
     struct alignas(16) ShLiquidWaveHashEntry
     {
@@ -133,6 +138,8 @@ public:
     void RequestClear();
 
     void Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
+    void ConsumeAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
+    void ConsumeHostAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
     void ReleaseTargets();
 
     uint32_t GetActiveAtlasIndex() const { return pingPongIndex; }
@@ -180,6 +187,25 @@ private:
 
     std::vector<QrLiquidWaveImpulseInfo> mergedImpulsesScratch;
     std::vector<ShLiquidWaveImpulse> gpuImpulsesScratch;
+    std::vector<LiquidAutoSplashEvent> rawAutoSplashesScratch;
+    std::vector<LiquidAutoSplashEvent> pendingAutoSplashEvents;
+    std::mutex hostSplashMutex;
+    std::vector<LiquidAutoSplashEvent> pendingHostAutoSplashes;
+
+    struct RecentSplashSpot
+    {
+        float pos[3] = {};
+        float time = -1e9f;
+        float sizeScale = 1.0f;
+        bool explicitHost = false;
+    };
+    std::array<RecentSplashSpot, MAX_RECENT_SPLASH_SPOTS> recentSplashSpots = {};
+    uint32_t recentSplashCursor = 0u;
+    float lastSplashSimTime = -1e9f;
+
+    void ResetSplashDedupState();
+    void RecordRecentSplashSpot(const float pos[3], float simTime, bool explicitHost, float sizeScale);
+    bool ShouldSuppressAutoSplash(const LiquidAutoSplashEvent &ev, float simTime) const;
 
     nvrhi::ShaderHandle allocShader;
     nvrhi::ShaderHandle simShader;

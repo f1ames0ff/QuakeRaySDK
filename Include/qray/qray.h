@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.90.0"
+#define QR_SDK_VERSION "0.91.0"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -827,6 +827,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
     QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
     QR_GPU_PARTICLE_RENDER_GLOW_ORB = 6,
+    QR_GPU_PARTICLE_RENDER_BUBBLE = 7,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -1118,6 +1119,20 @@ QRAPI uint32_t QRCONV qrBuildLiquidSplashBursts(
     const QrFloat3D                         *pWorldUp,
     uint32_t                                maxBursts,
     QrParticleBurstInfo                     *pOutBursts);
+
+typedef struct QrAutoLiquidSplashEvent
+{
+    QrFloat3D               position;       /* host spatial coordinates on liquid surface */
+    QrFloat3D               velocity;       /* host spatial velocity */
+    float                   sizeScale;      /* linear volume-equivalent scale relative to humanoid (1.0) */
+    float                   impactEnergy;   /* speed-derived energy scalar */
+    QrParticleMediumKind    medium;
+} QrAutoLiquidSplashEvent;
+
+QRAPI uint32_t QRCONV qrConsumeAutoLiquidSplashes(
+    QrInstance                              qrInstance,
+    uint32_t                                maxEvents,
+    QrAutoLiquidSplashEvent                 *pOutEvents);
 
 typedef enum QrDecalUploadFlagBits
 {

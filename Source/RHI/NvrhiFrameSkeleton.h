@@ -35,6 +35,7 @@
 #include "../CpuFrameProfiler.h"
 #include "../ISwapchainDependency.h"
 #include "../RasterizedDataCollector.h"
+#include "../UnderwaterBubbles.h"
 #include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiCommandRecorder.h"
@@ -80,6 +81,7 @@ class Swapchain;
 class Tonemapping;
 class VertexCollector;
 struct DistortionPrimitive;
+struct ShTracedDecal;
 struct ShGlobalUniform;
 
 namespace rhi
@@ -206,6 +208,7 @@ public:
         uint32_t volumetricSmokePuffCount = 0;
         bool volumetricSmokeEnabled = true;
         bool volumetricSmokeCompacted = false;
+        bool hostVolumetricSmokeEnabled = true;
 
         struct GpuParticles
         {
@@ -226,6 +229,9 @@ public:
             const QrSurfaceStainInfo *pCpuStains = nullptr;
             uint32_t cpuStainCount = 0u;
             float dt = 0.0f;
+            uint64_t mediumVolumesVersion = 0u;
+            const ShTracedDecal *pTracedDecals = nullptr;
+            uint32_t tracedDecalCount = 0u;
         } surfaceStains;
 
         struct LiquidWaves
@@ -885,6 +891,11 @@ private:
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
     RhiLiquidWavePass *liquidWavePass = nullptr;
     std::vector<LiquidWakeMoverBounds> wakeMoversScratch;
+    std::vector<LiquidAutoSplashEvent> autoSplashScratch;
+    std::vector<RhiGpuParticlePass::SpawnSubmission> combinedParticleSpawnsScratch;
+    std::vector<QrParticleBurstInfo> moverBubbleBurstsScratch;
+    UnderwaterBubbleEmitter moverBubbleEmitter;
+    float prevMoverBubbleSimTime = 0.0f;
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);

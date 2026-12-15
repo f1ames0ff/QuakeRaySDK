@@ -17,6 +17,7 @@
 
 #include "NvrhiFrameSkeleton.h"
 
+#include "../LiquidSplash.h"
 #include "RhiAccelStructs.h"
 #include "RhiBloomPass.h"
 #include "RhiDecalPass.h"
@@ -2212,6 +2213,77 @@ void NvrhiFrameSkeleton::MaybeInvalidateProceduralSkyForSdrChange(const ShGlobal
     }
 }
 
+static void ResolveLinearMediumTintFromUniform(const float srgb[3],
+                                             QrBool32 &outUseCustom,
+                                             QrFloat3D &outColor)
+{
+    float maxChan = 0.0f;
+    for (int i = 0; i < 3; i++)
+    {
+        if (!std::isfinite(srgb[i]))
+        {
+            outUseCustom = QR_FALSE;
+            outColor = {};
+            return;
+        }
+        maxChan = std::max(maxChan, srgb[i]);
+    }
+    if (maxChan <= 1e-4f)
+    {
+        outUseCustom = QR_FALSE;
+        outColor = {};
+        return;
+    }
+    for (int i = 0; i < 3; i++)
+    {
+        const float c = std::clamp(srgb[i], 0.01f, 1.0f);
+        outColor.data[i] = c * c;
+    }
+    outUseCustom = QR_TRUE;
+}
+
+static void AppendAutoLiquidSplashSpawns(const std::vector<LiquidAutoSplashEvent> &events,
+                                         const ShGlobalUniform *uniform,
+                                         const float worldUp[3],
+                                         std::vector<RhiGpuParticlePass::SpawnSubmission> &outSpawns)
+{
+    std::vector<QrParticleBurstInfo> bursts;
+    for (const LiquidAutoSplashEvent &ev : events)
+    {
+        QrLiquidSplashInfo splash = {};
+        splash.medium = ev.medium;
+        std::memcpy(splash.origin.data, ev.position, sizeof(ev.position));
+        std::memcpy(splash.normal.data, ev.normal, sizeof(ev.normal));
+        std::memcpy(splash.velocity.data, ev.velocity, sizeof(ev.velocity));
+        splash.cluster = 0u;
+        splash.sizeScale = ev.sizeScale;
+        splash.impactEnergy = ev.impactEnergy;
+        splash.emissionScale = 1.0f;
+        splash.flags = QR_LIQUID_SPLASH_DISABLE_WAVES_BIT;
+
+        if (uniform != nullptr)
+        {
+            if (ev.medium == QR_PARTICLE_MEDIUM_WATER)
+            {
+                ResolveLinearMediumTintFromUniform(
+                    uniform->waterColorAndDensity, splash.useCustomColor, splash.customColor);
+            }
+            else if (ev.medium == QR_PARTICLE_MEDIUM_SLIME)
+            {
+                ResolveLinearMediumTintFromUniform(
+                    uniform->acidColorAndDensity, splash.useCustomColor, splash.customColor);
+            }
+        }
+
+        bursts.clear();
+        BuildLiquidSplashBurstsMeters(splash, worldUp, bursts);
+        for (const QrParticleBurstInfo &b : bursts)
+        {
+            outSpawns.push_back({ b, 0u });
+        }
+    }
+}
+
 void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *commandList,
                                                      uint32_t frameIndex,
                                                      const SkyFrameInputs &sky,
@@ -2221,6 +2293,38 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
         accelStructs == nullptr || worldUniformBuffer == nullptr)
     {
         return;
+    }
+
+    if (sky.gpuParticles.time < prevMoverBubbleSimTime)
+    {
+        moverBubbleEmitter.Clear();
+    }
+    prevMoverBubbleSimTime = sky.gpuParticles.time;
+
+    autoSplashScratch.clear();
+    if (liquidWavePass != nullptr && liquidWavePass->IsCreated())
+    {
+        liquidWavePass->ConsumeAutoSplashEvents(autoSplashScratch);
+    }
+    else if (sky.gpuParticles.dt > 0.0f && sky.gpuParticles.mediumVolumeCount > 0u)
+    {
+        accelStructs->CollectDynamicLiquidWakeMovers(frameIndex, wakeMoversScratch);
+    }
+
+    moverBubbleBurstsScratch.clear();
+    if (sky.gpuParticles.dt > 0.0f &&
+        sky.gpuParticles.pMediumVolumes != nullptr &&
+        sky.gpuParticles.mediumVolumeCount > 0u &&
+        !wakeMoversScratch.empty())
+    {
+        UnderwaterBubbleFrameContext bubbleCtx;
+        bubbleCtx.dt = sky.gpuParticles.dt;
+        bubbleCtx.simTime = sky.gpuParticles.time;
+        std::memcpy(bubbleCtx.worldUp, sky.gpuParticles.worldUp, sizeof(bubbleCtx.worldUp));
+        bubbleCtx.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
+        bubbleCtx.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
+        moverBubbleEmitter.EmitFromSubmergedMovers(
+            bubbleCtx, wakeMoversScratch, moverBubbleBurstsScratch);
     }
 
     RhiGpuParticlePass::SimInputs sim = {};
@@ -2249,6 +2353,30 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
     sim.worldUp[1] = sky.gpuParticles.worldUp[1];
     sim.worldUp[2] = sky.gpuParticles.worldUp[2];
+    if ((!autoSplashScratch.empty() || !moverBubbleBurstsScratch.empty()) && sim.dt > 0.0f)
+    {
+        combinedParticleSpawnsScratch.clear();
+        if (sky.gpuParticles.pSpawns != nullptr && sky.gpuParticles.spawnCount > 0u)
+        {
+            combinedParticleSpawnsScratch.assign(
+                sky.gpuParticles.pSpawns,
+                sky.gpuParticles.pSpawns + sky.gpuParticles.spawnCount);
+        }
+        if (!autoSplashScratch.empty())
+        {
+            AppendAutoLiquidSplashSpawns(
+                autoSplashScratch,
+                sky.uniform != nullptr ? sky.uniform->GetData() : nullptr,
+                sim.worldUp,
+                combinedParticleSpawnsScratch);
+        }
+        for (const QrParticleBurstInfo &b : moverBubbleBurstsScratch)
+        {
+            combinedParticleSpawnsScratch.push_back({ b, 0u });
+        }
+        sim.pSpawns = combinedParticleSpawnsScratch.data();
+        sim.spawnCount = static_cast<uint32_t>(combinedParticleSpawnsScratch.size());
+    }
     if (sky.uniform != nullptr)
     {
         std::memcpy(sim.cameraPos, sky.uniform->GetData()->cameraPosition, sizeof(sim.cameraPos));
@@ -2440,6 +2568,14 @@ void NvrhiFrameSkeleton::RecordSurfaceStainUpdate(nvrhi::ICommandList *commandLi
     upd.pCpuStains = sky.surfaceStains.pCpuStains;
     upd.cpuStainCount = sky.surfaceStains.cpuStainCount;
     surfaceStainPass->Update(commandList, upd);
+    surfaceStainPass->UpdateWaterWetVolumes(commandList,
+                                            sky.gpuParticles.pMediumVolumes,
+                                            sky.gpuParticles.mediumVolumeCount,
+                                            sky.gpuParticles.worldUp,
+                                            sky.surfaceStains.mediumVolumesVersion);
+    surfaceStainPass->UpdateTracedDecals(commandList,
+                                         sky.surfaceStains.pTracedDecals,
+                                         sky.surfaceStains.tracedDecalCount);
 }
 
 void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
@@ -5683,6 +5819,8 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
 
 void NvrhiFrameSkeleton::ReleaseOverlayAndParticleTargets()
 {
+    moverBubbleEmitter.Clear();
+    prevMoverBubbleSimTime = 0.0f;
     if (rasterOverlayPass != nullptr)
     {
         rasterOverlayPass->ReleaseTargets();
@@ -6105,6 +6243,7 @@ void NvrhiFrameSkeleton::ReleaseSmokeTargets()
 bool NvrhiFrameSkeleton::HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrameInputs &sky) const
 {
     const bool useVolSmoke =
+        sky.hostVolumetricSmokeEnabled &&
         UseVolumetricSmoke(sky) && sky.volumetricSmokePuffCount > 0u &&
         volumetricSmokePass->GetActivePuffCount(frameIndex) > 0u;
     return !useVolSmoke && sky.smokeDraws != nullptr && sky.smokeDrawCount > 0;
