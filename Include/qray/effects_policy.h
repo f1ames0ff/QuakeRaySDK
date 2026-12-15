@@ -41,8 +41,9 @@ extern "C" {
 
 #define QR_TONEMAP_MENU_COUNT ((int)QR_TONEMAP_MODE_COUNT)
 
-#define QR_DEFAULT_TONEMAP 5.0f
-#define QR_DEFAULT_TONEMAP_STR "5"
+#define QR_DEFAULT_TONEMAP_MODE QR_TONEMAP_MODE_Q2RTX
+#define QR_DEFAULT_TONEMAP 1.0f
+#define QR_DEFAULT_TONEMAP_STR "1"
 #define QR_DEFAULT_TONEMAP_POWER 1.0f
 #define QR_DEFAULT_TONEMAP_POWER_STR "1.0"
 #define QR_SLIDER_MAX_TONEMAP_POWER 1.0f
@@ -194,7 +195,7 @@ static inline QrEffectsDefaults qrGetDefaultEffectsSettings(void)
     d.bloomIntensity = QR_DEFAULT_BLOOM_INTENSITY;
     d.bloomQuality = (int)QR_DEFAULT_BLOOM_QUALITY;
     d.dofNear = QR_DEFAULT_DOF_NEAR;
-    d.tonemapType = (int)QR_TONEMAP_MODE_SDR;
+    d.tonemapType = (int)QR_DEFAULT_TONEMAP_MODE;
     d.tonemapPower = QR_DEFAULT_TONEMAP_POWER;
     d.tonemapWhitePoint = QR_DEFAULT_TONEMAP_WHITE_POINT;
     d.tonemapChroma = QR_DEFAULT_TONEMAP_CHROMA;
@@ -263,15 +264,27 @@ static inline int qrIsLegacyExposureMeteringTuple(float lowPct, float highPct, f
                : 0;
 }
 
-/* Ordered Effects menu entries: SDR first (default), followed by HDR modes. */
+/* Resolves a draw frame's tonemap mode, falling back to the SDK default when params are null. */
+static inline uint32_t qrResolveTonemapMode(const QrDrawFrameTonemappingParams *pParams)
+{
+    if (!pParams)
+    {
+        return (uint32_t)QR_DEFAULT_TONEMAP_MODE;
+    }
+    return (pParams->tonemapType <= QR_TONEMAP_MODE_MAX)
+               ? pParams->tonemapType
+               : (uint32_t)QR_TONEMAP_MODE_MAX;
+}
+
+/* Ordered Effects menu entries: Q2RTX first (default), followed by remaining modes and Off. */
 static inline const QrTonemapMenuEntry *qrGetTonemapMenuTable(void)
 {
     static const QrTonemapMenuEntry table[QR_TONEMAP_MENU_COUNT] = {
-        { (int)QR_TONEMAP_MODE_SDR,      "SDR" },
         { (int)QR_TONEMAP_MODE_Q2RTX,    "Q2RTX (HDR)" },
         { (int)QR_TONEMAP_MODE_REINHARD, "Reinhard (HDR)" },
         { (int)QR_TONEMAP_MODE_ACES,     "ACES (HDR)" },
         { (int)QR_TONEMAP_MODE_AGX,      "AgX (HDR)" },
+        { (int)QR_TONEMAP_MODE_SDR,      "SDR" },
         { (int)QR_TONEMAP_MODE_OFF,      "Off (HDR)" },
     };
     return table;
@@ -283,7 +296,7 @@ static inline int qrGetTonemapMenuCount(void)
     return QR_TONEMAP_MENU_COUNT;
 }
 
-/* Maps an engine tonemap mode value to its Effects menu index, defaulting unknown values to SDR. */
+/* Maps an engine tonemap mode value to its Effects menu index, defaulting unknown values to Q2RTX. */
 static inline int qrGetTonemapMenuIndexFromValue(int tonemapValue)
 {
     const QrTonemapMenuEntry *table = qrGetTonemapMenuTable();

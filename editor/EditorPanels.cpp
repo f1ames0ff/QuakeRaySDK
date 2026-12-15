@@ -3931,21 +3931,7 @@ void EditorApp::DrawMenuBarStatus()
     const std::string status = "Mod: " + modName + "  |  Level: " + levelName +
                                (m_sceneLoaded ? (m_multiplayerMode ? " [MP]" : " [SP]") : "") +
                                (dirty ? "  [Unsaved]" : "");
-    const float pad = 12.0f * EditorGuiScale();
-    const float textW = ImGui::CalcTextSize(status.c_str()).x;
-    const float targetX = std::max(ImGui::GetCursorPosX() + pad, ImGui::GetWindowWidth() - textW - pad);
-
-    ImGui::SetCursorPosX(targetX);
-    if (dirty)
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.78f, 0.38f, 1.0f));
-    }
-    else
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.66f, 0.72f, 0.80f, 1.0f));
-    }
-    ImGui::TextUnformatted(status.c_str());
-    ImGui::PopStyleColor();
+    EditorGuiDrawMenuBarStatus(status.c_str(), dirty, m_fpsCounter);
 }
 
 void EditorApp::DrawMainMenuBar()

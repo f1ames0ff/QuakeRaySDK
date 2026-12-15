@@ -31,6 +31,7 @@
 #include "EditorDismember.h"
 #include "EditorDecorations.h"
 #include "EditorGizmo.h"
+#include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
@@ -1074,6 +1075,7 @@ private:
     bool m_notifyActive = false;
 
     float m_frameTimeMs = 0.0f;
+    EditorFpsCounter m_fpsCounter;
     double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;

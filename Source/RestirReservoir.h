@@ -34,6 +34,24 @@ namespace qray
 
 inline constexpr uint32_t kRestirLightIndexNone = 32767u; // LIGHT_INDEX_NONE
 inline constexpr uint32_t kRestirMaxSamples = 128u;
+inline constexpr uint32_t kRestirCanonicalConfidence = 4u;
+inline constexpr uint32_t kRestirLightIdMask = 0xFFFFu;
+inline constexpr uint32_t kRestirSampleSeedShift = 16u;
+
+inline uint32_t RestirLightId(uint32_t packedLightIndex)
+{
+    return packedLightIndex & kRestirLightIdMask;
+}
+
+inline uint32_t RestirSampleSeed16(uint32_t packedLightIndex)
+{
+    return (packedLightIndex >> kRestirSampleSeedShift) & 0xFFFFu;
+}
+
+inline uint32_t RestirPackLightSample(uint32_t lightId, uint32_t seed16)
+{
+    return (lightId & kRestirLightIdMask) | ((seed16 & 0xFFFFu) << kRestirSampleSeedShift);
+}
 
 struct RestirReservoir
 {
@@ -57,7 +75,7 @@ inline bool RestirIsNonNegativeFinite(float value)
 
 inline bool RestirIsUsable(const RestirReservoir &reservoir)
 {
-    return reservoir.lightIndex < kRestirLightIndexNone &&
+    return RestirLightId(reservoir.lightIndex) < kRestirLightIndexNone &&
            reservoir.sampleCount > 0u &&
            reservoir.sampleCount <= kRestirMaxSamples &&
            RestirIsFinite(reservoir.weightSum) &&
@@ -94,7 +112,7 @@ inline float RestirWeight(const RestirReservoir &reservoir)
 
 // Adds one source sample. `weight` is target(x) / p(x) and `target` is target(x). The random
 // number `u` in [0, 1) picks the new representative with probability weight / weightSum.
-inline void RestirAddSample(RestirReservoir &reservoir,
+inline bool RestirAddSample(RestirReservoir &reservoir,
                             uint32_t lightIndex,
                             float weight,
                             float target,
@@ -116,7 +134,10 @@ inline void RestirAddSample(RestirReservoir &reservoir,
     {
         reservoir.lightIndex = lightIndex;
         reservoir.selectedTarget = target;
+        return true;
     }
+
+    return false;
 }
 
 // Remaps the previous-frame light index into the current frame's light array via prevToCur.
@@ -132,20 +153,22 @@ inline bool RestirRemapHistory(RestirReservoir &reservoir,
         return true;
     }
 
-    if (!RestirIsUsable(reservoir) || prevToCur == nullptr || reservoir.lightIndex >= prevCapacity)
+    const uint32_t lightId = RestirLightId(reservoir.lightIndex);
+    const uint32_t seed16 = RestirSampleSeed16(reservoir.lightIndex);
+    if (!RestirIsUsable(reservoir) || prevToCur == nullptr || lightId >= prevCapacity)
     {
         reservoir = RestirReservoir{};
         return false;
     }
 
-    const uint32_t mapped = prevToCur[reservoir.lightIndex];
+    const uint32_t mapped = prevToCur[lightId];
     if (mapped >= kRestirLightIndexNone)
     {
         reservoir = RestirReservoir{};
         return false;
     }
 
-    reservoir.lightIndex = mapped;
+    reservoir.lightIndex = RestirPackLightSample(mapped, seed16);
     return true;
 }
 
@@ -224,6 +247,20 @@ inline void RestirClampSamples(RestirReservoir &reservoir, uint32_t maxSamples)
     reservoir.sampleCount = maxSamples;
 }
 
+// Re-expresses a non-empty reservoir at a deterministic confidence weight without changing
+// W = weightSum / (sampleCount * target). Mirrors Restir.hlsli::q2RestirSetConfidence.
+inline void RestirSetConfidence(RestirReservoir &reservoir, uint32_t confidence)
+{
+    if (confidence == 0u || reservoir.sampleCount == 0u || reservoir.sampleCount == confidence)
+    {
+        return;
+    }
+
+    const float scale = float(confidence) / float(reservoir.sampleCount);
+    reservoir.weightSum *= scale;
+    reservoir.sampleCount = confidence;
+}
+
 // Combines a local-light canonical reservoir with a deterministic directional sun candidate using
 // mixture probability `sunProb` in (0, 1). Mirrors Restir.hlsli::q2RestirMixSunCandidate.
 inline void RestirMixSunCandidate(RestirReservoir &reservoir,
@@ -282,7 +319,8 @@ inline void RestirClampHistoryPartitionDropWithMean(RestirReservoir &history,
     }
 
     const float safeMeanW = (RestirIsFinite(unoccludedMeanW) && unoccludedMeanW > 0.0f) ? unoccludedMeanW : 0.0f;
-    const bool sameLight = RestirIsUsable(canonical) && (canonical.lightIndex == history.lightIndex);
+    const bool sameLight = RestirIsUsable(canonical) &&
+                           (RestirLightId(canonical.lightIndex) == RestirLightId(history.lightIndex));
     const float maxMeanW = std::fmax(safeMeanW, targetAtCur) * (sameLight ? 2.5f : 6.0f);
     history.weightSum = std::fmin(history.weightSum, maxMeanW * float(history.sampleCount));
 }

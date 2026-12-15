@@ -148,7 +148,7 @@ struct EditorRenderSettings
     float tonemapDesat = QR_DEFAULT_TONEMAP_DESAT;
     float tonemapMaxLog = 0.0f;
     float tonemapMinLog = -8.0f;
-    int32_t tonemapType = int32_t(QR_TONEMAP_MODE_SDR);
+    int32_t tonemapType = int32_t(QR_DEFAULT_TONEMAP_MODE);
     bool autoExposure = true;               // rt_auto_exposure
     float exposureBias = QR_DEFAULT_EXPOSURE_BIAS; // rt_exposure_bias
     int32_t hdrDisplayMode = int32_t(QR_HDR_DISPLAY_MODE_OFF); // rt_hdr_mode (0=Off, 1=HDR10 PQ, 2=scRGB, 3=Auto)

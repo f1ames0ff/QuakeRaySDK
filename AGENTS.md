@@ -46,7 +46,7 @@ Never mix engine-specific game code with SDK/editor core code across PRs or repo
 
 ## 3. Top Pitfalls to Avoid Immediately
 
-See [docs/agent-integration-guide.md § Part 3](docs/agent-integration-guide.md#part-3--graveyard-of-pitfalls-what-broke-and-how-to-avoid-it) for the 1-screen triage table and full root causes / fixes (Pitfalls 1–39):
+See [docs/agent-integration-guide.md § Part 3](docs/agent-integration-guide.md#part-3--graveyard-of-pitfalls-what-broke-and-how-to-avoid-it) for the 1-screen triage table and full root causes / fixes (Pitfalls 1–40):
 
 - **Pitfalls 1–2 (Architecture):** Never duplicate static pipelines between editor and runtime; never commit game-specific adapters inside `QuakeRaySDK/editor/`.
 - **Pitfalls 3–4 (Lights & YAML):** Gate BSP/surface light extraction behind `options.parseBspLights` (`extractBspLightsMemory` + **Generate lights from map**), populate `defaultLightModels` in the adapter, and serialize cleared saved lights as `lights: []`.
@@ -67,6 +67,7 @@ See [docs/agent-integration-guide.md § Part 3](docs/agent-integration-guide.md#
 - **Pitfall 37 (Volumetric Fog Wall Leaks, Froxel Spots, Light Shafts, & DTAL Spotlights):** Keep `RG32F` `(minDepth, maxDepth)` `depthBounds` wired to both `CmLightShaftVolume` (`traceOpaqueWallDist` + `sliceOcc` + 4-tap `prevDepthBounds` history capped at `max(3*lum, 0.02*extinctionSigma)`) and `CmLightShaftAccum` binding 6 (with `occluderDepthTex` at binding 5; fallback `{0, 1e6}`); enforce `WORLD_2` `INSTANCE_CUSTOM_INDEX_FLAG_SKY` in `froxelSunVisible`; decouple coarser `transparencyFroxels` when `sunEnabled != 0u` or `sliceOcc < 0.999`; clamp `max(weightSum, 0.25)` / `max(validWeight, 0.35)` and LightGrid `rCore = 0.5m` / `16.0` cap; keep `mediumSigma = 0` when level fog is off.
 - **Pitfall 38 (Non-Standalone Host CMake & Companion Packaging):** Find `Vulkan` + add `nvrhi` *before* `QuakeRaySDK` when `QR_RENDERER_STANDALONE == OFF`; compile all 12 UI-free `editor/*.cpp` files + `Source/Stb` in shared runtime targets; keep `QR_BUILD_DISMEMBER=ON` with editor; and stage `Assets/audio/quakeray-neutral.mhr` under `<exe>/hrtf/` + call `qrAudioConfigureLocalHrtfPath()` before `alcOpenDevice`.
 - **Pitfall 39 (Unstable Per-Frame Light `uniqueID`s):** Keep every logical light's `uniqueID` stable across frames while it moves or changes intensity/radius — regenerating sequential IDs breaks Direct ReSTIR `prevToCur` remapping and triggers constant 8-frame `DirtyLightAabb` `LightVolume` + 2-frame Final Gather cache thrashing.
+- **Pitfall 40 (Direct ReSTIR Masked DTAL Halos, Packed Local OBB, `O(1)+O(log2 M)` Sampling, & Canonical Confidence):** Never repurpose `ShLightEncoded.__pad0` on `LIGHT_TYPE_TEXTURED_AREA` (stores `fp16x2` local OBB center) and always read `data_2[3]` `numVerts` with `floor()`/`int()` (low `< 0.5` mantissa packs 16-bit log2 half-extents so `q2DecodeTexturedAreaLocalObb` skips the 64 B `uvVerts` cache line); preserve packed `sampleSeed16` + occluded-hint bits in `ShRestirReservoir`; keep strictly 1 canonical shadow ray and zero depth/texture reads inside `M`-loops (`O(1)` Top-8 folding + `O(log2 M)` Talbot Chained RIS); and keep `q2RestirSetConfidence(reservoir, Q2_RESTIR_CANONICAL_CONFIDENCE)` (`4u`) **before** pre-reuse visibility so `rt_restir_candidates` (`1..64`) never erodes temporal/spatial reuse or biases Pairwise MIS.
 
 ---
 

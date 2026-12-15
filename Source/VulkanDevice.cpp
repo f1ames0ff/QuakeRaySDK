@@ -69,10 +69,7 @@ constexpr float kSdrSunDiscIntensity = 3.0f;
 
 bool IsSdrLightingActive(const QrDrawFrameInfo &drawInfo)
 {
-    const uint32_t resolvedTonemapType = (drawInfo.pTonemappingParams != nullptr)
-        ? std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX))
-        : uint32_t(QR_TONEMAP_MODE_SDR);
-    return resolvedTonemapType == uint32_t(QR_TONEMAP_MODE_SDR);
+    return qrResolveTonemapMode(drawInfo.pTonemappingParams) == uint32_t(QR_TONEMAP_MODE_SDR);
 }
 
 void ApplySdrLightingUniforms(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
@@ -2815,7 +2812,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     {
         sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
         sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX));
+        sky.tonemapType = qrResolveTonemapMode(drawInfo.pTonemappingParams);
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
     SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);

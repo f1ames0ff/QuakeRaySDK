@@ -3182,7 +3182,8 @@ void EditorApp::Frame()
     }
 
     const auto now = std::chrono::steady_clock::now();
-    float deltaSeconds = std::chrono::duration<float>(now - m_lastFrameTime).count();
+    const double rawDeltaSeconds = std::chrono::duration<double>(now - m_lastFrameTime).count();
+    float deltaSeconds = float(rawDeltaSeconds);
     m_lastFrameTime = now;
     m_frameTimeSeconds = std::chrono::duration<double>(now - m_startTime).count();
 
@@ -3228,6 +3229,7 @@ void EditorApp::Frame()
         return;
     }
 
+    m_fpsCounter.Sample(rawDeltaSeconds);
     RenderSceneFrameContents(deltaSeconds);
     CommitPendingUndoSnapshotIfNeeded();
     SubmitSceneFrame();
@@ -10897,6 +10899,9 @@ void EditorApp::ProcessDeferredSessionAction()
     default:
         break;
     }
+
+    m_lastFrameTime = std::chrono::steady_clock::now();
+    m_fpsCounter.Reset();
 }
 
 namespace
@@ -12440,6 +12445,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             m_lastFrameTime = std::chrono::steady_clock::now();
+            m_fpsCounter.Reset();
             continue;
         }
 

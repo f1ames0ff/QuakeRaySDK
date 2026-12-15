@@ -1800,3 +1800,123 @@ int32_t EditorGuiDialogVertical(const char *id, const char *title, const char *s
     ImGui::End();
     return clicked;
 }
+
+void EditorFpsCounter::Reset()
+{
+    accumSeconds = 0.0;
+    accumFrames = 0;
+    fps = 0.0f;
+    frameTimeMs = 0.0f;
+    hasSample = false;
+}
+
+void EditorFpsCounter::Sample(double deltaSeconds)
+{
+    static constexpr double kUpdateWindowSeconds = 0.25;
+    static constexpr double kMaxSampleSeconds = 1.5;
+
+    if (!std::isfinite(deltaSeconds) || deltaSeconds <= 0.0 || deltaSeconds > kMaxSampleSeconds)
+    {
+        return;
+    }
+
+    accumSeconds += deltaSeconds;
+    ++accumFrames;
+
+    if (!hasSample)
+    {
+        fps = float(1.0 / deltaSeconds);
+        frameTimeMs = float(deltaSeconds * 1000.0);
+        hasSample = true;
+    }
+
+    if (accumSeconds >= kUpdateWindowSeconds)
+    {
+        fps = float(double(accumFrames) / accumSeconds);
+        frameTimeMs = float((accumSeconds / double(accumFrames)) * 1000.0);
+        hasSample = true;
+        accumSeconds = 0.0;
+        accumFrames = 0;
+    }
+}
+
+std::string EditorFpsCounter::FormatMenuBarText() const
+{
+    if (!hasSample || !(fps > 0.0f) || !std::isfinite(fps))
+    {
+        return "FPS: -- (--.- ms)";
+    }
+
+    const int roundedFps = std::clamp(int(std::lround(fps)), 0, 99999);
+    const float clampedMs = std::clamp(frameTimeMs, 0.0f, 9999.9f);
+    char buf[48] = {};
+    std::snprintf(buf, sizeof(buf), "FPS: %d (%.1f ms)", roundedFps, clampedMs);
+    return std::string(buf);
+}
+
+namespace
+{
+ImVec4 MenuBarFpsColor(const EditorFpsCounter &fpsCounter)
+{
+    if (!fpsCounter.hasSample || !(fpsCounter.fps > 0.0f))
+    {
+        return ImVec4(0.66f, 0.72f, 0.80f, 1.0f);
+    }
+    if (fpsCounter.fps >= 55.0f)
+    {
+        return ImVec4(0.55f, 0.88f, 0.62f, 1.0f);
+    }
+    if (fpsCounter.fps >= 30.0f)
+    {
+        return ImVec4(0.95f, 0.78f, 0.38f, 1.0f);
+    }
+    return ImVec4(0.94f, 0.45f, 0.42f, 1.0f);
+}
+} // namespace
+
+EditorMenuBarStatusLayout EditorGuiDrawMenuBarStatus(const char *statusText, bool dirty,
+                                                     const EditorFpsCounter &fpsCounter)
+{
+    const float pad = 12.0f * EditorGuiScale();
+    const float minX = ImGui::GetCursorPosX() + pad;
+    const float rightEdge = ImGui::GetWindowWidth() - pad;
+    const std::string fpsText = fpsCounter.FormatMenuBarText();
+    const float fpsSlotW =
+        std::max(ImGui::CalcTextSize("FPS: 999 (99.9 ms)").x, ImGui::CalcTextSize(fpsText.c_str()).x);
+    const float fpsX = std::max(minX, rightEdge - fpsSlotW);
+    const float sepW = ImGui::CalcTextSize("  |  ").x;
+
+    EditorMenuBarStatusLayout layout;
+    layout.fpsX = fpsX;
+    layout.fpsWidth = fpsSlotW;
+
+    const float maxStatusW = fpsX - sepW - minX;
+    if (statusText != nullptr && statusText[0] != '\0' && maxStatusW > 24.0f * EditorGuiScale())
+    {
+        const std::string fitted = EditorGuiEllipsize(statusText, maxStatusW);
+        const float statusW = ImGui::CalcTextSize(fitted.c_str()).x;
+        const float statusX = std::max(minX, fpsX - sepW - statusW);
+        layout.statusX = statusX;
+        layout.statusWidth = statusW;
+        layout.drewStatus = true;
+
+        ImGui::SetCursorPosX(statusX);
+        ImGui::PushStyleColor(ImGuiCol_Text,
+                              dirty ? ImVec4(0.95f, 0.78f, 0.38f, 1.0f)
+                                    : ImVec4(0.66f, 0.72f, 0.80f, 1.0f));
+        ImGui::TextUnformatted(fitted.c_str());
+        ImGui::PopStyleColor();
+
+        ImGui::SetCursorPosX(statusX + statusW);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.54f, 0.62f, 1.0f));
+        ImGui::TextUnformatted("  |  ");
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::SetCursorPosX(fpsX);
+    ImGui::PushStyleColor(ImGuiCol_Text, MenuBarFpsColor(fpsCounter));
+    ImGui::TextUnformatted(fpsText.c_str());
+    ImGui::PopStyleColor();
+    ShowTooltip("Editor viewport frame rate (averaged over 0.25 s)");
+    return layout;
+}

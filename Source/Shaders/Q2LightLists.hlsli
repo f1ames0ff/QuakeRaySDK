@@ -264,76 +264,267 @@ float q2AreaDiskSelectionMass(const float3 center, const float3 normal, const fl
         effCosNL = saturate(max(cosDisk, cosTilt));
     }
 
-    return safeSolidAngle(area * effCosNL * safePositiveRcp(square(effDist)));
+    const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(effDist) : square(effDist);
+    return safeSolidAngle(area * effCosNL * safePositiveRcp(distSq));
 }
 
-float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, const float3 n, const float3 V,
-                                  const float3 R, const float baseAlpha,
-                                  const float phongExp, const float phongScale, const float phongWeight)
+bool q2DecodeTexturedAreaLocalObb(const ShLightEncoded encoded, out float3 outUnitN,
+                                  out float3 outUAxis, out float3 outVAxis,
+                                  out float3 outBoxCenter, out float outHalfU, out float outHalfV)
+{
+    const float nLenSq = dot(encoded.data_7.xyz, encoded.data_7.xyz);
+    if (!(nLenSq > 1e-12))
+    {
+        outUnitN = float3(0.0, 0.0, 1.0);
+        outUAxis = float3(1.0, 0.0, 0.0);
+        outVAxis = float3(0.0, 1.0, 0.0);
+        outBoxCenter = encoded.data_2.xyz;
+        outHalfU = 0.05;
+        outHalfV = 0.05;
+        return false;
+    }
+
+    outUnitN = encoded.data_7.xyz * rsqrt(nLenSq);
+    const float3 uAxisRaw = encoded.data_0.xyz - outUnitN * dot(encoded.data_0.xyz, outUnitN);
+    const float uLenSq = dot(uAxisRaw, uAxisRaw);
+    outUAxis = (uLenSq > 1e-10) ? (uAxisRaw * rsqrt(uLenSq)) : getColumn(getONB(outUnitN), 0);
+    outVAxis = normalize(cross(outUnitN, outUAxis));
+
+    const float rawNumVerts = encoded.data_2.w;
+    const uint packedExt16 = (rawNumVerts >= 3.0)
+        ? uint(max(rawNumVerts - floor(rawNumVerts), 0.0) * 131072.0 + 0.5)
+        : 0u;
+    const uint qU = packedExt16 & 0xFFu;
+    const uint qV = (packedExt16 >> 8u) & 0xFFu;
+    if (qU > 0u && qV > 0u)
+    {
+        outHalfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
+        outHalfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
+        const float midU = f16tof32(encoded.__pad0 & 0xFFFFu);
+        const float midV = f16tof32(encoded.__pad0 >> 16u);
+        outBoxCenter = encoded.data_2.xyz + outUAxis * midU + outVAxis * midV;
+        return true;
+    }
+
+    const TexturedAreaLight l = decodeAsTexturedAreaLight(encoded);
+    outBoxCenter = l.C;
+    outHalfU = 0.05;
+    outHalfV = 0.05;
+    if (l.numVerts >= 3)
+    {
+        float3 planeOrigin = (float3)0.0;
+        float uMin = 0.0;
+        float uMax = 0.0;
+        float vMin = 0.0;
+        float vMax = 0.0;
+        for (int i = 0; i < l.numVerts; i++)
+        {
+            const float3 wp = texturedAreaLightWorldPos(l, l.uvVerts[i]);
+            if (i == 0)
+            {
+                planeOrigin = wp;
+            }
+            else
+            {
+                const float3 d = wp - planeOrigin;
+                const float ku = dot(d, outUAxis);
+                const float kv = dot(d, outVAxis);
+                uMin = min(uMin, ku);
+                uMax = max(uMax, ku);
+                vMin = min(vMin, kv);
+                vMax = max(vMax, kv);
+            }
+        }
+        outBoxCenter = planeOrigin + outUAxis * (0.5 * (uMin + uMax)) + outVAxis * (0.5 * (vMin + vMax));
+        outHalfU = max(0.5 * (uMax - uMin), 0.01);
+        outHalfV = max(0.5 * (vMax - vMin), 0.01);
+    }
+    else
+    {
+        const float eqR = max(sqrt(max(l.area, 0.0) / M_PI), 0.05);
+        outHalfU = eqR;
+        outHalfV = eqR;
+    }
+    return true;
+}
+
+float q2LightSelectionMassGeomPrecomp(
+    const ShLightEncoded encoded, const float3 p, const float3 n, const float3 nGeom,
+    const bool allowBackFace, const float3 V, const float3 R, const float baseAlpha,
+    const float phongExp, const float phongScale, const float phongWeight)
 {
     if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
     {
         const TriangleLight l = decodeAsTriangleLight(encoded);
+        if (!allowBackFace &&
+            dot(nGeom, l.position[0] - p) <= 0.0 &&
+            dot(nGeom, l.position[1] - p) <= 0.0 &&
+            dot(nGeom, l.position[2] - p) <= 0.0)
+        {
+            return 0.0;
+        }
         const float3x3 positions = transpose(float3x3(l.position[0], l.position[1], l.position[2]));
         return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight);
     }
     else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
-        const TexturedAreaLight l = decodeAsTexturedAreaLight(encoded);
-        const float3 center = getTexturedAreaLightCenter(l);
-        float radius = 0.0;
-        for (int i = 0; i < l.numVerts; i++)
-        {
-            radius = max(radius, length(texturedAreaLightWorldPos(l, l.uvVerts[i]) - center));
-        }
-        radius = max(radius, max(sqrt(max(l.area, 0.0) / M_PI), 0.05));
-        const float brdfW = q2EvalBrdfSelectionWeightPrecomp(p, n, V, R, baseAlpha, center, radius, phongExp, phongScale, phongWeight);
-        if (brdfW <= 0.0)
+        float3 unitN;
+        float3 uAxis;
+        float3 vAxis;
+        float3 boxCenter;
+        float  halfU;
+        float  halfV;
+        if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
         {
             return 0.0;
         }
 
-        float mass = q2AreaDiskSelectionMass(center, l.normal, l.area, radius, 0.0, p);
-        if (l.coneCosOuter > 0.0 && mass > 0.0)
+        const float lightArea = encoded.data_7.w;
+        const float meanEmiss = encoded.data_1.w;
+        const float coneCosInner = encoded.coneCosInner;
+        const float coneCosOuter = encoded.coneCosOuter;
+
+        const float3 rel = p - boxCenter;
+        const float h = dot(rel, unitN);
+        if (!(h > 1e-4))
         {
-            const float3 rel = p - center;
-            const float h = dot(l.normal, rel);
-            if (h <= 0.0)
-            {
-                return 0.0;
-            }
-            const float rPerp = length(rel - l.normal * h);
-            const float dRim = max(rPerp - radius, 0.0);
-            const float cosRim = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
-            mass *= getSpotFactor(cosRim, l.coneCosInner, l.coneCosOuter);
+            return 0.0;
         }
 
-        return mass * brdfW * max(l.meanEmiss, 1e-4);
+        const float geomProjR = halfU * abs(dot(nGeom, uAxis)) + halfV * abs(dot(nGeom, vAxis));
+        if (!allowBackFace && dot(nGeom, -rel) + geomProjR <= 1e-4)
+        {
+            return 0.0;
+        }
+
+        const float shadProjR = halfU * abs(dot(n, uAxis)) + halfV * abs(dot(n, vAxis));
+        if (dot(n, -rel) + shadProjR <= 1e-4)
+        {
+            return 0.0;
+        }
+
+        const float du = dot(rel, uAxis);
+        const float dv = dot(rel, vAxis);
+        const float3 closestPt = boxCenter + uAxis * clamp(du, -halfU, halfU) + vAxis * clamp(dv, -halfV, halfV);
+        const float exU = max(abs(du) - halfU, 0.0);
+        const float exV = max(abs(dv) - halfV, 0.0);
+        const float dClosest = sqrt(max(h * h + exU * exU + exV * exV, square(DTAL_MIN_DISTANCE)));
+        const float cosRect = saturate(h / dClosest);
+
+        const float spotW = (coneCosOuter > 0.0)
+            ? getSpotFactor(cosRect, coneCosInner, coneCosOuter)
+            : sqrt(cosRect);
+        if (!(spotW > 0.0))
+        {
+            return 0.0;
+        }
+
+        const float uDiff = clamp(du + dot(n, uAxis) * dClosest, -halfU, halfU);
+        const float vDiff = clamp(dv + dot(n, vAxis) * dClosest, -halfV, halfV);
+        const float3 toDiff = (boxCenter + uAxis * uDiff + vAxis * vDiff) - p;
+        const float diffDist = sqrt(max(dot(toDiff, toDiff), 1e-12));
+        const float diffuseTerm = max(
+            max(dot(n, toDiff / diffDist), 0.0),
+            0.15 * saturate((dot(n, -rel) + shadProjR) / max(2.0 * shadProjR, 1e-3)));
+
+        float specTerm = diffuseTerm;
+        if (phongWeight > 1e-4 && dot(V, V) > 0.5)
+        {
+            const float rDotN = dot(R, unitN);
+            const float tSpec = (rDotN < -1e-4) ? min(-h / rDotN, 64.0) : dClosest;
+            const float3 specRel = rel + R * tSpec;
+            const float3 specPt = boxCenter +
+                uAxis * clamp(dot(specRel, uAxis), -halfU, halfU) +
+                vAxis * clamp(dot(specRel, vAxis), -halfV, halfV);
+            const float3 L_spec = safeNormalize(specPt - p);
+            if (dot(n, L_spec) > 0.0)
+            {
+                const float rFoot = sqrt(halfU * halfV);
+                const float sinTheta = saturate(rFoot / max(dClosest, rFoot));
+                const float effAlpha = saturate(baseAlpha + 0.5 * sinTheta);
+                const float selExp = min(q2RoughnessSquareToSpecPower(effAlpha), 64.0);
+                const float selScale = min(phongScale, (selExp + 2.0) / (2.0 * M_PI));
+                specTerm = pow(max(dot(R, L_spec), 0.0), selExp) * selScale;
+            }
+            else
+            {
+                specTerm = 0.0;
+            }
+        }
+        const float brdfW = max(lerp(diffuseTerm, specTerm, phongWeight), diffuseTerm * 0.15);
+        if (!(brdfW > 0.0))
+        {
+            return 0.0;
+        }
+
+        const float areaReg = max(lightArea * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+        const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dClosest) : square(dClosest);
+        const float rawDw = safeSolidAngle(lightArea * cosRect * safePositiveRcp(distSq + areaReg));
+        const float mass = q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW;
+
+        return mass * brdfW * max(meanEmiss, 1e-4);
     }
     else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
         const DtalGroupLight l = decodeAsDtalGroupLight(encoded);
         const float radius = max(l.boundsRadius, 0.05);
-        const float brdfW = q2EvalBrdfSelectionWeightPrecomp(p, n, V, R, baseAlpha, l.center, radius, phongExp, phongScale, phongWeight);
+        const float normalSpread = saturate(encoded.data_7.w);
+        const float nLenSq = dot(l.normal, l.normal);
+        const bool hasGroupDir = (normalSpread < 0.999 && nLenSq > 1e-6);
+        const float3 unitN = hasGroupDir ? (l.normal * rsqrt(nLenSq)) : float3(0.0, 0.0, 1.0);
+
+        const float geomSin = hasGroupDir
+            ? saturate(sqrt(max(1.0 - square(dot(nGeom, unitN)), 0.0)) + normalSpread)
+            : 1.0;
+        if (!allowBackFace && dot(nGeom, l.center - p) + radius * geomSin <= 1e-4)
+        {
+            return 0.0;
+        }
+
+        const float shadSin = hasGroupDir
+            ? saturate(sqrt(max(1.0 - square(dot(n, unitN)), 0.0)) + normalSpread)
+            : 1.0;
+        const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+            p, n, V, R, baseAlpha, l.center, max(radius * shadSin, 0.01), phongExp, phongScale, phongWeight);
         if (brdfW <= 0.0)
         {
             return 0.0;
         }
 
-        const float normalSpread = saturate(encoded.data_7.w);
-        float mass = q2AreaDiskSelectionMass(l.center, l.normal, l.area, radius, normalSpread, p);
-        if (normalSpread < 0.05 && l.coneCosOuter > 0.0 && mass > 0.0)
+        float mass = q2CapAreaLightSolidAngle(
+            l.area, q2AreaDiskSelectionMass(l.center, l.normal, l.area, radius, normalSpread, p));
+        if (normalSpread < 0.05 && mass > 0.0)
         {
-            const DirectionAndLength centerToSurf = calcDirectionAndLength(l.center, p);
-            const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
-            mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
+            const float3 rel = p - l.center;
+            const float h = dot(unitN, rel);
+            if (!(h > 1e-4))
+            {
+                return 0.0;
+            }
+            const float rPerp = length(rel - unitN * h);
+            const float dRim = max(rPerp - radius, 0.0);
+            const float cosRim = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
+            if (l.coneCosOuter > 0.0)
+            {
+                mass *= getSpotFactor(cosRim, l.coneCosInner, l.coneCosOuter);
+            }
+            else
+            {
+                mass *= sqrt(max(cosRim, 0.0));
+            }
         }
 
         return mass * max(l.meanEmiss, 1e-4) * brdfW;
     }
     else
     {
-        const float radius = max(encoded.data_0.w, 0.02);
+        const float rawR = max(encoded.data_0.w, 0.0);
+        if (!allowBackFace && dot(nGeom, encoded.data_0.xyz - p) + rawR <= 1e-4)
+        {
+            return 0.0;
+        }
+
+        const float radius = max(rawR, 0.02);
         const float brdfW = q2EvalBrdfSelectionWeightPrecomp(p, n, V, R, baseAlpha, encoded.data_0.xyz, radius, phongExp, phongScale, phongWeight);
         if (brdfW <= 0.0)
         {
@@ -354,6 +545,14 @@ float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, 
     }
 }
 
+float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, const float3 n, const float3 V,
+                                  const float3 R, const float baseAlpha,
+                                  const float phongExp, const float phongScale, const float phongWeight)
+{
+    return q2LightSelectionMassGeomPrecomp(
+        encoded, p, n, n, false, V, R, baseAlpha, phongExp, phongScale, phongWeight);
+}
+
 float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const float3 n, const float3 V,
                            const float phongExp, const float phongScale, const float phongWeight)
 {
@@ -361,6 +560,48 @@ float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const f
     const float baseAlpha = sqrt(2.0 / (max(phongExp, 0.0) + 2.0));
     return q2LightSelectionMassPrecomp(
         encoded, p, n, V, R, baseAlpha, phongExp, phongScale, phongWeight);
+}
+
+void q2DecodeLightRepresentativeSphere(const ShLightEncoded encoded, out float3 outCenter, out float outRadius)
+{
+    if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
+    {
+        const float3 p0 = encoded.data_0.xyz;
+        const float3 p1 = encoded.data_1.xyz;
+        const float3 p2 = encoded.data_2.xyz;
+        outCenter = (p0 + p1 + p2) * (1.0 / 3.0);
+        outRadius = max(max(length(p0 - outCenter), length(p1 - outCenter)),
+                        max(length(p2 - outCenter), 0.02));
+    }
+    else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    {
+        float3 unitN;
+        float3 uAxis;
+        float3 vAxis;
+        float3 boxCenter;
+        float  halfU;
+        float  halfV;
+        if (q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
+        {
+            outCenter = boxCenter;
+            outRadius = max(sqrt(halfU * halfU + halfV * halfV), 0.03);
+        }
+        else
+        {
+            outCenter = encoded.data_2.xyz;
+            outRadius = max(sqrt(max(encoded.data_7.w, 0.0) / M_PI), 0.05);
+        }
+    }
+    else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        outCenter = encoded.data_2.xyz;
+        outRadius = max(encoded.data_1.w, 0.05);
+    }
+    else
+    {
+        outCenter = encoded.data_0.xyz;
+        outRadius = max(encoded.data_0.w, 0.02);
+    }
 }
 
 float q2FastMass(float m, float stratumMax)
@@ -373,9 +614,9 @@ float q2FastMass(float m, float stratumMax)
     return max(m, 0.001 * stratumMax);
 }
 
-void q2SampleGridLights(
-    const int gridCell, const float3 p, const float3 n, const float3 V,
-    const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
+void q2SampleGridLightsGeom(
+    const int gridCell, const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
+    const float3 V, const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
     out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
 {
     outLightIndex = LIGHT_INDEX_NONE;
@@ -472,7 +713,8 @@ void q2SampleGridLights(
         }
 
         const ShLightEncoded l = lightSources[li];
-        float m = q2LightSelectionMassPrecomp(l, p, n, V, R, baseAlpha, phongExp, phongScale, phongWeight);
+        float m = q2LightSelectionMassGeomPrecomp(
+            l, p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight);
         m *= abs(getLuminance(l.color));
         masses[i] = m;
         stratumMax = max(stratumMax, m);
@@ -553,12 +795,24 @@ void q2SampleGridLights(
     outMass = pdf;
 }
 
+void q2SampleGridLights(
+    const int gridCell, const float3 p, const float3 n, const float3 V,
+    const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
+    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
+{
+    q2SampleGridLightsGeom(
+        gridCell, p, n, n, false, V, phongExp, phongScale, phongWeight, rng,
+        outLightIndex, outSlot, outPdf, outMass);
+}
+
 struct Q2GridRestirCellInfo
 {
     uint  cell;
     uint  fastCount;
     uint  base;
     uint  totalCdf;
+    uint  cdfSkip;
+    uint  minSlot;
     uint  tailLight;
     float tailBeta;
     float tailInvProb;
@@ -575,6 +829,8 @@ Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
     info.fastCount = 0u;
     info.base = 0u;
     info.totalCdf = 0u;
+    info.cdfSkip = 0u;
+    info.minSlot = 0u;
     info.tailLight = uint(LIGHT_INDEX_NONE);
     info.tailBeta = 0.0;
     info.tailInvProb = 0.0;
@@ -680,10 +936,11 @@ void q2ProposeGridLightRestirPrepared(
     uint        slot = 0u;
     float       slotProb = 0.0;
 
-    if (totalCdf > 0u)
+    if (totalCdf > info.cdfSkip && info.minSlot < fastCount)
     {
-        const uint targetCdf = min(uint(u * float(totalCdf)) + 1u, totalCdf);
-        uint lo = 0u;
+        const uint remCdf = totalCdf - info.cdfSkip;
+        const uint targetCdf = info.cdfSkip + min(uint(u * float(remCdf)) + 1u, remCdf);
+        uint lo = info.minSlot;
         uint hi = fastCount - 1u;
 
         for (uint step = 0u; step < 7u; step++)
@@ -707,8 +964,9 @@ void q2ProposeGridLightRestirPrepared(
         slot = lo;
         const uint curCdf = (q2LightGridIds[base + slot] >> 16u) & 0x3FFFu;
         const uint prevCdf = (slot > 0u) ? ((q2LightGridIds[base + slot - 1u] >> 16u) & 0x3FFFu) : 0u;
-        const uint binWidth = (curCdf > prevCdf) ? (curCdf - prevCdf) : 1u;
-        slotProb = float(binWidth) / float(totalCdf);
+        const uint effPrev = max(prevCdf, info.cdfSkip);
+        const uint binWidth = (curCdf > effPrev) ? (curCdf - effPrev) : 1u;
+        slotProb = float(binWidth) / float(remCdf);
     }
     else
     {
