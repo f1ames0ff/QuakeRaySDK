@@ -200,3 +200,32 @@ int32_t EditorGuiDialogCentered(const char *id, const char *title, const char *m
 int32_t EditorGuiDialogVertical(const char *id, const char *title, const char *subtitle,
                                 const char *const *buttons, const char *const *descriptions,
                                 int32_t buttonCount);
+
+// Rolling-window FPS and frame-time tracker for the always-visible editor menu bar counter.
+struct EditorFpsCounter
+{
+    double accumSeconds = 0.0;
+    uint32_t accumFrames = 0;
+    float fps = 0.0f;
+    float frameTimeMs = 0.0f;
+    bool hasSample = false;
+
+    void Reset();
+    void Sample(double deltaSeconds);
+    std::string FormatMenuBarText() const;
+};
+
+// Resolved horizontal coordinates of the right-aligned menu-bar status and fixed FPS slot.
+struct EditorMenuBarStatusLayout
+{
+    float statusX = 0.0f;
+    float statusWidth = 0.0f;
+    float fpsX = 0.0f;
+    float fpsWidth = 0.0f;
+    bool drewStatus = false;
+};
+
+// Draws the right-aligned Mod/Level status and a fixed-width FPS slot inside an active ImGui
+// main menu bar so changing FPS digits never shift the status text horizontally.
+EditorMenuBarStatusLayout EditorGuiDrawMenuBarStatus(const char *statusText, bool dirty,
+                                                     const EditorFpsCounter &fpsCounter);

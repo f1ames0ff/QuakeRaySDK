@@ -273,6 +273,17 @@ float getTexturedAreaLightDw(float area, const float3 lightNormal, const float3 
     return (isnan(dw) || isinf(dw) || dw < 0.0) ? 0.0 : dw;
 }
 
+float q2CapAreaLightSolidAngle(const float lightArea, const float dw)
+{
+    const float dwCap = 0.5 * lerp(1.0, M_PI, saturate(lightArea * 2.0));
+    if (dw > dwCap)
+    {
+        const float excess = dw - dwCap;
+        return dwCap + excess / (1.0 + excess / dwCap);
+    }
+    return dw;
+}
+
 
 
 float getLightColorWeight(const float3 color)
@@ -930,6 +941,156 @@ LightSample sampleLightNee(const ShLightEncoded encoded, const float3 surfPositi
     }
 
     return sampleLightFullDomain(encoded, surfPosition, pointRnd);
+}
+
+LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 surfPosition,
+                                       const uint sampleSeed, const uint saltBase, const float capArea)
+{
+    if (l.projector > 0.5)
+    {
+        LightSample proj = sampleProjectedAreaLight(l, surfPosition, rnd16_2(sampleSeed, saltBase));
+        proj.dw = q2CapAreaLightSolidAngle(capArea, proj.dw);
+        return proj;
+    }
+
+    const uint textureIndex = asuint(l.textureIndex);
+    const float emiss = (textureIndex != 0u) ? 1.0 : l.meanEmiss;
+
+    float wSum = 0.0;
+    float chosenW = 0.0;
+    float chosenMaskSpot = 0.0;
+    float chosenDw = 0.0;
+    float3 chosenPos = surfPosition;
+    bool hasWinner = false;
+
+    [unroll]
+    for (uint k = 0u; k < 4u; k++)
+    {
+        const uint salt = saltBase + k * 4u;
+        const float2 pointRnd = rnd16_2(sampleSeed, salt);
+        const float2 uv = sampleConvexPolygon(l.uvVerts, l.numVerts, pointRnd.x, pointRnd.y);
+        const float mask = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv, 0.0).b : 1.0;
+        const float3 pos = texturedAreaLightWorldPos(l, uv);
+        const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, surfPosition);
+        const float cosNL = max(dot(l.normal, lightToSurf.dir), 0.0);
+        const float spotlight = (l.coneCosOuter > 0.0)
+            ? getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter)
+            : sqrt(cosNL);
+        const float rawDw = emiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf.dir, lightToSurf.len);
+        const float cappedDw = q2CapAreaLightSolidAngle(capArea, rawDw);
+        const float maskSpot = max(mask * spotlight, 0.0);
+        const float w = maskSpot * cappedDw;
+
+        wSum += w;
+        if (w > 0.0 && rnd16(sampleSeed, salt + 2u) * wSum < w)
+        {
+            chosenPos = pos;
+            chosenMaskSpot = maskSpot;
+            chosenDw = cappedDw;
+            chosenW = w;
+            hasWinner = true;
+        }
+    }
+
+    if (!hasWinner || !(chosenW > 0.0))
+    {
+        return emptyLightSample();
+    }
+
+    const float risWeight = (wSum * 0.25) / chosenW;
+    LightSample r;
+    r.position = chosenPos;
+    r.color = l.color * (chosenMaskSpot * risWeight) * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
+    r.dw = chosenDw;
+    return r;
+}
+
+LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPosition,
+                               const uint sampleSeed, const uint pointSaltBase,
+                               const uint memberSaltBase, out float outMemberPdf)
+{
+    const DtalGroupLight g = decodeAsDtalGroupLight(encoded);
+    outMemberPdf = 1.0;
+
+    if (g.memberCount == 0u)
+    {
+        return emptyLightSample();
+    }
+
+    const float        memberU = rnd24(sampleSeed, memberSaltBase);
+    const int          column = aliasColumn(memberU, (int)g.memberCount);
+    const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
+    const uint         chosen = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
+                                            columnMember.aliasIndex);
+
+    if (chosen >= g.memberCount)
+    {
+        return emptyLightSample();
+    }
+
+    const ShDtalMember m = dtalMembers[g.memberBase + chosen];
+    outMemberPdf = max(m.marginalProb, 0.0);
+
+    TexturedAreaLight tal;
+    tal.A = m.A;
+    tal.B = m.B;
+    tal.C = m.C;
+    tal.normal = m.normal;
+    tal.area = m.area;
+    tal.textureIndex = g.textureIndex;
+    tal.meanEmiss = g.meanEmiss;
+    tal.coneCosInner = g.coneCosInner;
+    tal.coneCosOuter = g.coneCosOuter;
+    tal.projector = g.projector;
+    tal.numVerts = clamp((int)m.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    tal.color = g.color;
+
+    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+    {
+        tal.uvVerts[i] = m.uv[i];
+    }
+
+    const LightSample memberSample = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, g.area);
+
+    if (!(g.reach > 0.0) || length(surfPosition - memberSample.position) > g.reach)
+    {
+        return emptyLightSample();
+    }
+
+    return memberSample;
+}
+
+LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surfPosition,
+                                 const uint sampleSeed, const uint sampleOrd, out float outMemberPdf)
+{
+    outMemberPdf = 1.0;
+
+    if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    {
+        const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
+        const uint pointSaltBase = 640u + sampleOrd * 32u;
+        return sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, tal.area);
+    }
+
+    if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        const uint pointSaltBase = 640u + sampleOrd * 32u;
+        const uint memberSaltBase = 632u + sampleOrd * 4u;
+        return sampleDtalGroupRis(encoded, surfPosition, sampleSeed, pointSaltBase, memberSaltBase, outMemberPdf);
+    }
+
+    const float2 pointRnd = rnd16_2(sampleSeed, 208u + sampleOrd * 2u);
+    LightSample r = sampleLightFullDomain(encoded, surfPosition, pointRnd);
+    if (encoded.lightType == LIGHT_TYPE_SPHERE || encoded.lightType == LIGHT_TYPE_SPOT)
+    {
+        r.dw = min(r.dw, 2.0 * M_PI);
+    }
+    else if (encoded.lightType == LIGHT_TYPE_TRIANGLE)
+    {
+        const float triArea = length(float3(encoded.data_0.w, encoded.data_1.w, encoded.data_2.w)) * 0.5;
+        r.dw = q2CapAreaLightSolidAngle(triArea, r.dw);
+    }
+    return r;
 }
 
 #endif
