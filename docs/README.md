@@ -9,7 +9,7 @@ ownership boundaries and renderer features.
 ### QuakeRaySDK Integration Guide for Agents (Runtime + Editor Adapter)
 
 1. [../AGENTS.md](../AGENTS.md) - repository rules, strict SDK vs. host boundaries, and mandatory quality checks.
-2. [agent-integration-guide.md](agent-integration-guide.md) - **QuakeRaySDK Integration Guide for Agents**: end-to-end runtime embedding, `EditorFormatAdapter` authoring, PVS clusters, multi-stage shaders, light extraction, and pitfalls to avoid.
+2. [agent-integration-guide.md](agent-integration-guide.md) - **QuakeRaySDK Integration Guide for Agents**: end-to-end runtime embedding, `EditorFormatAdapter` authoring, id Tech 8 GPU lighting, optional sky visibility, multi-stage shaders, light extraction, and pitfalls to avoid.
 3. [host-contract.md](host-contract.md) & [spatial-contract.md](spatial-contract.md) - normative host/SDK data contract and meter conversions.
 
 ### C host or scene-only host

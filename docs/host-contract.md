@@ -36,7 +36,7 @@ The adapter's required output is a stream of:
 
 - meter-valued triangle geometry with stable IDs and renderer-neutral material
   handles;
-- cluster bounds and optional visibility rows;
+- optional per-cluster sky-visibility bitset (`qrUploadClusterSkyVisibility`);
 - per-frame camera, light, raster, particle, decal and portal uploads;
 - screen-space UI geometry when the host draws a HUD, menu or console.
 
@@ -56,7 +56,7 @@ flatten view-dependent effects into the host's material and geometry data.
 | Map/scene | Triangles, 32-bit indices or non-indexed triangles, normals, up to three UV layers, cluster IDs | Parse BSP, UDMF, brushes, meshes, patches or entity definitions |
 | Materials | Three RGBA8 logical textures: albedo/alpha, RME and normal; sampler state; the documented blend subset | Execute legacy shader bytecode or an arbitrary multi-stage fixed-function pipeline |
 | Lighting | Meter-valued directional, spherical, spot, polygonal, textured-area or DTAL sources | Import entities, evaluate game light styles or infer light sources from textures |
-| Visibility | A cluster partition and optional PVS/topology arrays | Build engine-specific portals, cells or BSP leaves |
+| Visibility | Optional per-cluster sky-visibility bitset (`<= 8192` clusters); clusterless hosts pass `cluster = 0` and rely on GPU `LightGrid` | Build engine-specific portals, cells or BSP leaves |
 | Animation | Skin, morph, skeletal, material and texture-coordinate changes at the upload boundary | Decode MDL/MD2/MD3/MD5/skeletal assets or run game animation graphs |
 | Raster effects | Camera-facing vertices or particle points, material, pipeline state and explicit order | Parse `.spr`, Quake 3 shader stages, decals, trails or particle scripts |
 | UI | Pixel-space quads/triangles and an orthographic projection | Recreate a game's font rasterizer, menu atlas or 2D clipping policy |
@@ -196,7 +196,7 @@ evidence:
 | Geometry | Indexed and non-indexed triangles, arbitrary instance transforms, UV layers and stable IDs render without validation errors |
 | Opaque/cutout | Alpha-tested silhouettes and depth behavior match the host reference |
 | Transparency | Alpha-over, additive, premultiplied or modulate draws use the documented order and supported factors |
-| Lighting | Static and per-frame lights reach the expected clusters; omitted PVS uses the all-visible fallback only when intended |
+| Lighting | Static and per-frame metric lights with stable `uniqueID`s feed the GPU `LightGrid` and Direct ReSTIR; optional `skyVis` matches indoor sky culling |
 | Atmosphere | Sky, fog, water/glass and one local light source are exercised |
 | UI | HUD/menu text and clipping remain pixel-aligned at two window sizes |
 | Frame | `qrStartFrame` and `qrDrawFrame` are balanced; no host pointer outlives its documented lifetime |

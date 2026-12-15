@@ -123,7 +123,7 @@ qrCreateInstance
   -> qrBeginStaticGeometries
        qrUploadGeometry (static world)
      qrSubmitStaticGeometries
-  -> qrUploadWorldLights / qrUploadClusterLightSources
+  -> optional qrUploadClusterSkyVisibility / qrSetLightGridReachOverrides
   -> qrUploadDirectionalLight / point / spot / area / DTAL
   -> qrSetFogVolumes
 ```
