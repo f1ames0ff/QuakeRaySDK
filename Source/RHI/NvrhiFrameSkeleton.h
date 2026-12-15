@@ -391,14 +391,14 @@ public:
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
         float exposureBias = QR_DEFAULT_EXPOSURE_BIAS;
         float tonemapPower = QR_DEFAULT_TONEMAP_POWER;
-        uint32_t tonemapType = QR_TONEMAP_MODE_SDR;
+        uint32_t tonemapType = QR_DEFAULT_TONEMAP_MODE;
         QrDrawFrameTonemappingParams exposureParams = {
             -12.0f, 8.0f, QR_DEFAULT_TONEMAP_WHITE_POINT,
             QR_DEFAULT_EXPOSURE_BIAS, QR_DEFAULT_TONEMAP_POWER,
             QR_DEFAULT_TONEMAP_DESAT, QR_DEFAULT_TONEMAP_CHROMA,
             1.0f, 0.5f, QR_DEFAULT_EXPOSURE_LOW_PERCENTILE, QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE,
             QR_DEFAULT_EXPOSURE_MIN_LUMINANCE, QR_DEFAULT_EXPOSURE_MAX_LUMINANCE,
-            QR_TONEMAP_MODE_SDR
+            QR_DEFAULT_TONEMAP_MODE
         };
         bool disableEyeAdaptation = false;
         QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
