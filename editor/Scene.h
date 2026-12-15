@@ -308,9 +308,10 @@ struct EditorSpriteMarker
     float suggestRadius = 1.5f;
 };
 
-// Radiance per unit of a map light's `light` key, matching RT_FIXUP_LIGHT_INTENSITY: the game
-// divides by rt_elight_normaliz (100), then multiplies by rt_globallight_mult (10), the
-// Quake-to-meter area fix (1 / 0.025^2 = 1600) and rt_brightness (1.0).
+// Reference radiance per unit of a map light's `light` key at default settings
+// (`rt_globallight_mult = 10`, `rt_brightness = 1`): divides by `rt_elight_normaliz` (100),
+// then multiplies by 10, the Quake-to-meter area fix (`1 / 0.025^2 = 1600`). Live global
+// multipliers (`rt_globallight_mult`, `rt_brightness`) are applied uniformly at upload time.
 inline constexpr float kEditorLightIntensityScale =
     10.0f * (1.0f / (0.025f * 0.025f)) / 100.0f;
 
@@ -325,9 +326,35 @@ inline constexpr float kEditorUnitsPerMeter = 40.0f;
 // editor's own 300 default.
 inline constexpr float kEditorCustomLightIntensityUnits = 100.0f;
 
+// Canonical Light Power scale shared across all local light sources in the editor UI (map
+// entity dlights, custom lights, emitter overrides, and DTAL area-light materials).
+inline constexpr float kEditorLightPowerMin = 0.0f;
+inline constexpr float kEditorLightPowerMax = 100.0f;
+inline constexpr float kEditorLightPowerToLegacyUnits = kEditorCustomLightIntensityUnits;
+
+inline float EditorLightIntensityToPower(float legacyIntensity)
+{
+    return legacyIntensity / kEditorLightPowerToLegacyUnits;
+}
+
+inline float EditorLightPowerToIntensity(float power)
+{
+    return power * kEditorLightPowerToLegacyUnits;
+}
+
+inline float EditorLightPower(const EditorLight &light)
+{
+    return EditorLightIntensityToPower(light.intensity);
+}
+
 // Writes the radiance the uploaded light carries for this `light` key value. Authoring changes
 // light.intensity, so colours must be refreshed through here rather than scaled twice.
 void SetEditorLightIntensity(EditorLight &light, float intensity);
+
+inline void SetEditorLightPower(EditorLight &light, float power)
+{
+    SetEditorLightIntensity(light, EditorLightPowerToIntensity(power));
+}
 
 // Writes the hue multiplier and refreshes the radiance, so a colour edit does not have to know
 // the intensity scale.

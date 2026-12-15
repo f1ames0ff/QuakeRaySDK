@@ -96,6 +96,9 @@ std::vector<RecordedRasterUpload> g_recordedRasterUploads;
 std::vector<QrMaterial> g_destroyedTestMaterials;
 std::vector<QrMediumVolume> g_uploadedMediumVolumes;
 uint32_t g_mediumVolumeUploadCalls = 0u;
+std::vector<QrSphericalLightUploadInfo> g_uploadedSphericalLights;
+std::vector<QrSpotLightUploadInfo> g_uploadedSpotLights;
+std::vector<QrDistortionPrimitive> g_uploadedDistortions;
 
 void ResetRuntimeUploadLog(bool enableRecording)
 {
@@ -105,6 +108,9 @@ void ResetRuntimeUploadLog(bool enableRecording)
     g_destroyedTestMaterials.clear();
     g_uploadedMediumVolumes.clear();
     g_mediumVolumeUploadCalls = 0u;
+    g_uploadedSphericalLights.clear();
+    g_uploadedSpotLights.clear();
+    g_uploadedDistortions.clear();
 }
 
 } // namespace
@@ -188,14 +194,20 @@ QrResult QRCONV qrUploadSphericalLight(QrInstance qrInstance,
                                        const QrSphericalLightUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
-    (void)pUploadInfo;
+    if (g_recordRuntimeUploads && pUploadInfo != nullptr)
+    {
+        g_uploadedSphericalLights.push_back(*pUploadInfo);
+    }
     return QR_SUCCESS;
 }
 
 QrResult QRCONV qrUploadSpotLight(QrInstance qrInstance, const QrSpotLightUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
-    (void)pUploadInfo;
+    if (g_recordRuntimeUploads && pUploadInfo != nullptr)
+    {
+        g_uploadedSpotLights.push_back(*pUploadInfo);
+    }
     return QR_SUCCESS;
 }
 
@@ -203,8 +215,10 @@ QrResult QRCONV qrUploadDistortions(QrInstance qrInstance, uint32_t count,
                                     const QrDistortionPrimitive *pPrimitives)
 {
     (void)qrInstance;
-    (void)count;
-    (void)pPrimitives;
+    if (g_recordRuntimeUploads && pPrimitives != nullptr && count > 0u)
+    {
+        g_uploadedDistortions.insert(g_uploadedDistortions.end(), pPrimitives, pPrimitives + count);
+    }
     return QR_SUCCESS;
 }
 
@@ -13075,6 +13089,595 @@ bool TestUniformFullTextureEmissivePipeline()
            VerifyUniformEmissiveYamlRoundTrip();
 }
 
+bool VerifyUnifiedLightPowerConversionAndYaml()
+{
+    EditorLight mapLight;
+    SetEditorLightPower(mapLight, 3.0f);
+    if (!Check(Near(mapLight.intensity, 300.0f, 1e-4f) &&
+                   Near(EditorLightPower(mapLight), 3.0f, 1e-5f) &&
+                   Near(EditorLightIntensityToPower(EditorLightPowerToIntensity(12.5f)), 12.5f,
+                        1e-5f),
+               "EditorLightPower conversion round-trip mismatch"))
+    {
+        return false;
+    }
+
+    EditorLevelLight stdEntry;
+    stdEntry.className = "light";
+    stdEntry.intensity = 3.0f;
+    EditorLevelLight customEntry;
+    customEntry.className = "custom";
+    customEntry.intensity = 3.0f;
+
+    const std::string yaml = RenderEditorLevelSection(
+        "e1m1", EditorLevelSky{}, EditorLevelFog{}, { stdEntry, customEntry });
+    EditorLevelDocument doc;
+    if (!Check(doc.LoadFromText(yaml), "failed to parse rendered level lights YAML"))
+    {
+        return false;
+    }
+
+    EditorSceneRuntime rt;
+    const EditorLevelApplyResult applied = rt.ApplyLevelDocument(doc, "e1m1");
+    return Check(applied.hasLights && rt.scene.lights.size() == 1u && rt.customLights.size() == 1u,
+                 "expected 1 standard and 1 custom light after YAML reload") &&
+           Check(Near(EditorLightPower(rt.scene.lights[0]), 3.0f, 1e-4f) &&
+                     Near(EditorLightPower(rt.customLights[0]), 3.0f, 1e-4f),
+                 "map and custom light power must match YAML intensity 1:1");
+}
+
+bool CheckUploadedLightColorNear(const QrFloat3D &c, float r, float g, float b, const char *msg)
+{
+    return Check(Near(c.data[0], r, 1e-3f) && Near(c.data[1], g, 1e-3f) &&
+                     Near(c.data[2], b, 1e-3f),
+                 msg);
+}
+
+bool CheckUnifiedUploadedTriple(EditorSceneRuntime &rt, QrInstance instance,
+                                const float expected[3], const char *stage)
+{
+    g_uploadedSphericalLights.clear();
+    g_uploadedSpotLights.clear();
+    const std::string prefix = std::string(stage) + ": ";
+    if (!Check(rt.UploadLights(instance, 0.0, false) == QR_SUCCESS,
+               (prefix + "UploadLights failed").c_str()) ||
+        !Check(g_uploadedSphericalLights.size() == 2u && g_uploadedSpotLights.size() == 1u,
+               (prefix + "expected 2 spherical and 1 spot uploaded lights").c_str()))
+    {
+        return false;
+    }
+    const bool mapOk = CheckUploadedLightColorNear(
+        g_uploadedSphericalLights[0].color, expected[0], expected[1], expected[2],
+        (prefix + "map light mismatch").c_str());
+    const bool emitterOk = CheckUploadedLightColorNear(
+        g_uploadedSphericalLights[1].color, expected[0], expected[1], expected[2],
+        (prefix + "emitter light mismatch").c_str());
+    const bool customOk = CheckUploadedLightColorNear(
+        g_uploadedSpotLights[0].color, expected[0], expected[1], expected[2],
+        (prefix + "custom light mismatch").c_str());
+    return mapOk && emitterOk && customOk;
+}
+
+bool VerifyUnifiedRuntimeUploadAndGlobalScaling()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorSceneRuntime rt;
+    const float tint[3] = { 1.0f, 0.5f, 0.25f };
+
+    EditorLight mapLight;
+    mapLight.className = "light";
+    mapLight.enabled = true;
+    SetEditorLightTint(mapLight, tint);
+    SetEditorLightPower(mapLight, 3.0f);
+
+    EditorGeneratedLightBase genBase;
+    genBase.name = "progs/flame.mdl:frame0";
+    genBase.uniqueID = 999u;
+    genBase.baseGain = 1.0f;
+    std::copy_n(tint, 3, genBase.baseColor);
+    EditorEmitterLightOverride genOv;
+    genOv.hasIntensity = true;
+    genOv.intensity = 3.0f;
+    const EditorLight emitterLight =
+        ResolveEditorSingleGeneratedLight(genBase, &genOv, rt.settings, rt.scene);
+    rt.scene.lights = { mapLight, emitterLight };
+
+    EditorLight customLight;
+    customLight.className = "custom";
+    customLight.enabled = true;
+    customLight.spot = true;
+    customLight.direction[2] = -1.0f;
+    SetEditorLightTint(customLight, tint);
+    SetEditorLightPower(customLight, 3.0f);
+    rt.customLights = { customLight };
+
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    const float defaultColor[3] = { 30.0f, 15.0f, 7.5f };
+    if (!CheckUnifiedUploadedTriple(rt, dummyInstance, defaultColor, "default"))
+    {
+        return false;
+    }
+
+    rt.settings.globalLightMult = 20.0f;
+    rt.settings.brightness = 1.5f;
+    const float scaledColor[3] = { 90.0f, 45.0f, 22.5f };
+    if (!CheckUnifiedUploadedTriple(rt, dummyInstance, scaledColor, "scaled"))
+    {
+        return false;
+    }
+    const bool authoredPreserved =
+        Near(EditorLightPower(rt.scene.lights[0]), 3.0f, 1e-4f) &&
+        Near(EditorLightPower(rt.scene.lights[1]), 3.0f, 1e-4f) &&
+        Near(EditorLightPower(rt.customLights[0]), 3.0f, 1e-4f);
+    if (!Check(authoredPreserved, "global scaling must not mutate authored EditorLight::intensity"))
+    {
+        return false;
+    }
+
+    rt.settings.brightness = 0.0f;
+    const float zeroColor[3] = { 0.0f, 0.0f, 0.0f };
+    if (!CheckUnifiedUploadedTriple(rt, dummyInstance, zeroColor, "zero"))
+    {
+        return false;
+    }
+
+    rt.settings.brightness = 1.0f;
+    rt.settings.globalLightMult = 10.0f;
+    return CheckUnifiedUploadedTriple(rt, dummyInstance, defaultColor, "restored");
+}
+
+bool VerifyEmitterColorPreservesGainAndReverseFormula()
+{
+    EditorScene scene;
+    EditorGeneratedLightBase base;
+    base.uniqueID = 42u;
+    base.name = "progs/flame.mdl:frame0";
+    base.baseGain = 0.2f;
+
+    EditorEmitterLightOverride ov;
+    ov.hasColor = true;
+    ov.color[0] = 1.0f;
+    ov.color[1] = 0.8f;
+    ov.color[2] = 0.6f;
+    ov.hasIntensity = true;
+    ov.intensity = 2.0f;
+
+    EditorRenderSettings settings;
+    settings.globalLightMult = 25.0f;
+    settings.brightness = 2.0f;
+
+    const EditorLight resolved = ResolveEditorSingleGeneratedLight(base, &ov, settings, scene);
+    if (!Check(Near(EditorLightPower(resolved), 0.4f, 1e-4f),
+               "emitter color override must preserve material baseGain and omit global multipliers"))
+    {
+        return false;
+    }
+
+    base.baseGain = 0.25f;
+    settings.brightness = 0.0f;
+    const float targetPower = 5.0f;
+    ov.intensity = targetPower / base.baseGain;
+    const EditorLight batchResolved =
+        ResolveEditorSingleGeneratedLight(base, &ov, settings, scene);
+    return Check(Near(EditorLightPower(batchResolved), targetPower, 1e-4f),
+                 "multi-select inverse emitter formula must round-trip regardless of brightness");
+}
+
+bool VerifyDtalAreaLightGlobalScaling()
+{
+    const float normal[3] = { 0.0f, 0.0f, 1.0f };
+    const std::array<QrFloat2D, 4> uvs = {
+        QrFloat2D{ { 0.0f, 0.0f } }, QrFloat2D{ { 1.0f, 0.0f } },
+        QrFloat2D{ { 1.0f, 1.0f } }, QrFloat2D{ { 0.0f, 1.0f } },
+    };
+    const EditorSurfaceFace face = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 40.0f, 0.0f, 0.0f } },
+          QrFloat3D{ { 40.0f, 40.0f, 0.0f } }, QrFloat3D{ { 0.0f, 40.0f, 0.0f } } },
+        uvs, normal);
+
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorMaterialParams *params = nullptr;
+    BuildCompoundDtalScene({ face }, scene, mats, &params);
+    params->lightBrightness = 2.0f;
+
+    EditorRenderSettings settings;
+    settings.truelight = 1.0f;
+    settings.modelLights = true;
+    const EditorDtalMaterialLookup lookup;
+
+    EditorDtalBuildResult defOut;
+    BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, defOut);
+
+    std::vector<QrVertex> dynVerts(4);
+    for (size_t i = 0; i < 4; ++i)
+    {
+        std::copy_n(face.positions[i].data, 3, dynVerts[i].position);
+        std::copy_n(normal, 3, dynVerts[i].normal);
+        std::copy_n(uvs[i].data, 2, dynVerts[i].texCoord);
+    }
+    const std::vector<uint32_t> dynIndices = { 0u, 1u, 2u };
+    const EditorDynamicMeshDtalRequest dynReq{
+        &settings, params, QR_NO_MATERIAL, EditorMaterialEmission{},
+        &dynVerts, &dynIndices, 0u, nullptr, nullptr,
+    };
+    std::vector<EditorEmissiveLight> dynDef;
+    BuildEditorDynamicMeshAreaLights(dynReq, dynDef);
+
+    settings.globalLightMult = 20.0f;
+    settings.brightness = 1.5f;
+    EditorDtalBuildResult scaledOut;
+    BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, scaledOut);
+    std::vector<EditorEmissiveLight> dynScaled;
+    BuildEditorDynamicMeshAreaLights(dynReq, dynScaled);
+
+    return Check(defOut.emissiveLights.size() == 1u && scaledOut.emissiveLights.size() == 1u,
+                 "expected 1 static DTAL light in global scaling test") &&
+           Check(Near(scaledOut.emissiveLights[0].info.color.data[0],
+                      defOut.emissiveLights[0].info.color.data[0] * 3.0f, 1e-2f),
+                 "static DTAL color must scale linearly with ComputeEditorGlobalLightScale") &&
+           Check(dynDef.size() == 1u && dynScaled.size() == 1u,
+                 "expected 1 dynamic DTAL light in global scaling test") &&
+           Check(Near(dynScaled[0].info.color.data[0],
+                      dynDef[0].info.color.data[0] * 3.0f, 1e-2f),
+                 "dynamic DTAL color must scale linearly with ComputeEditorGlobalLightScale");
+}
+
+bool VerifyUnifiedLightPowerFieldCatalogAndWidget()
+{
+    const FieldLocaleResetGuard localeGuard("en");
+    static constexpr const char *kPowerIds[] = {
+        "material.light_brightness",
+        "light.power",
+        "light.intensity",
+        "emitter_light.light_intensity",
+    };
+    for (const char *id : kPowerIds)
+    {
+        if (!Check(std::string_view(EditorFieldDisplayName(id)) == "Light Power",
+                   (std::string("expected unified Light Power name for ") + id).c_str()))
+        {
+            return false;
+        }
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    static constexpr float kCases[][2] = {
+        { 1920.0f, 1080.0f },
+        { 3840.0f, 2160.0f },
+    };
+    for (const auto &dims : kCases)
+    {
+        io.DisplaySize = ImVec2(dims[0], dims[1]);
+        EditorGuiApplyStyle(dims[0], dims[1]);
+        ImGui::NewFrame();
+        EditorGuiBeginPanel("LIGHT EDITOR TEST", dims[0], dims[1]);
+        EditorGuiBeginScroll("##PowerWidgetScroll");
+        float p1 = -2.0f;
+        float p2 = 3.0f;
+        bool rst = false;
+        EditorGuiLightPowerSlider("light.power", &p1, { true, true, nullptr, nullptr, &rst });
+        EditorGuiLightPowerSlider("material.light_brightness", &p2,
+                                  { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                                    true });
+        EditorGuiEndScroll();
+        EditorGuiEndPanel();
+        ImGui::Render();
+    }
+    return true;
+}
+
+bool TestUnifiedLightPowerAndGlobalScaling()
+{
+    return VerifyUnifiedLightPowerConversionAndYaml() &&
+           VerifyUnifiedRuntimeUploadAndGlobalScaling() &&
+           VerifyEmitterColorPreservesGainAndReverseFormula() &&
+           VerifyDtalAreaLightGlobalScaling() &&
+           VerifyUnifiedLightPowerFieldCatalogAndWidget();
+}
+
+bool CheckParsedEmitterShafts(const EditorEmitterLightOverride &ov)
+{
+    return ov.hasLightShafts && ov.lightShafts && ov.hasLightShaftsPower &&
+           Near(ov.lightShaftsPower, 3.5f) && ov.hasLightShaftsDistance &&
+           Near(ov.lightShaftsDistance, 12.5f) && ov.hasLightShaftsFalloff &&
+           Near(ov.lightShaftsFalloff, 1.75f);
+}
+
+bool CheckParsedEmitterHeatHaze(const EditorEmitterLightOverride &ov)
+{
+    return ov.hasHeatHaze && ov.heatHaze && ov.hasHeatHazeStrength &&
+           Near(ov.heatHazeStrength, 2.25f) && ov.hasHeatHazeRadius &&
+           Near(ov.heatHazeRadius, 1.4f) && ov.hasHeatHazeHeight && Near(ov.heatHazeHeight, 2.8f);
+}
+
+bool VerifyEmitterOverrideEffectsYamlRoundTrip()
+{
+    EditorEmitterLightOverride ovOn;
+    ovOn.name = "progs/flame.mdl:frame0";
+    ovOn.hasLightShafts = true;
+    ovOn.lightShafts = true;
+    ovOn.hasLightShaftsPower = true;
+    ovOn.lightShaftsPower = 3.5f;
+    ovOn.hasLightShaftsDistance = true;
+    ovOn.lightShaftsDistance = 12.5f;
+    ovOn.hasLightShaftsFalloff = true;
+    ovOn.lightShaftsFalloff = 1.75f;
+    ovOn.hasHeatHaze = true;
+    ovOn.heatHaze = true;
+    ovOn.hasHeatHazeStrength = true;
+    ovOn.heatHazeStrength = 2.25f;
+    ovOn.hasHeatHazeRadius = true;
+    ovOn.heatHazeRadius = 1.4f;
+    ovOn.hasHeatHazeHeight = true;
+    ovOn.heatHazeHeight = 2.8f;
+
+    EditorEmitterLightOverride ovOff;
+    ovOff.name = "progs/torch.mdl:frame0";
+    ovOff.hasLightShafts = true;
+    ovOff.lightShafts = false;
+    ovOff.hasHeatHaze = true;
+    ovOff.heatHaze = false;
+    ovOff.hasHeatHazeStrength = true;
+    ovOff.heatHazeStrength = 1.0f;
+    ovOff.hasHeatHazeRadius = true;
+    ovOff.heatHazeRadius = 0.75f;
+    ovOff.hasHeatHazeHeight = true;
+    ovOff.heatHazeHeight = 1.5f;
+
+    const std::string yaml = RenderEmitterLightsBlock({ ovOn, ovOff });
+    const size_t offPos = yaml.find("progs/torch.mdl:frame0");
+    if (!Check(yaml.find("light_shafts: true") != std::string::npos &&
+                   yaml.find("heat_haze: true") != std::string::npos &&
+                   offPos != std::string::npos &&
+                   yaml.find("light_shafts: false", offPos) != std::string::npos &&
+                   yaml.find("heat_haze", offPos) == std::string::npos,
+               "emitter override effects YAML serialization mismatch"))
+    {
+        return false;
+    }
+
+    EditorLevelDocument doc;
+    doc.LoadFromText(yaml);
+    const std::vector<EditorEmitterLightOverride> parsed = doc.ReadEmitterLights();
+    if (!Check(parsed.size() == 2u, "expected 2 parsed emitter overrides"))
+    {
+        return false;
+    }
+
+    const bool onOk =
+        CheckParsedEmitterShafts(parsed[0]) && CheckParsedEmitterHeatHaze(parsed[0]);
+    const bool offOk =
+        parsed[1].hasLightShafts && !parsed[1].lightShafts && !parsed[1].hasHeatHaze;
+    return Check(onOk && offOk, "emitter override effects YAML round-trip mismatch");
+}
+
+bool VerifySphericalLevelLightShaftsYamlRoundTrip()
+{
+    EditorLevelLight sphereWithShafts;
+    sphereWithShafts.className = "light";
+    sphereWithShafts.spot = false;
+    sphereWithShafts.lightShafts = true;
+    sphereWithShafts.lightShaftsPower = 2.5f;
+    sphereWithShafts.lightShaftsDistance = 9.0f;
+    sphereWithShafts.lightShaftsFalloff = 1.5f;
+
+    EditorLevelLight plainSphere;
+    plainSphere.className = "custom";
+    plainSphere.origin[0] = 64.0f;
+    plainSphere.spot = false;
+    plainSphere.lightShafts = false;
+
+    const std::string text = RenderEditorLevelSection(
+        "e1m1", EditorLevelSky{}, EditorLevelFog{}, { sphereWithShafts, plainSphere });
+    const size_t secondPos = text.find("class: custom");
+    if (!Check(text.find("light_shafts: true") != std::string::npos &&
+                   secondPos != std::string::npos &&
+                   text.find("light_shafts", secondPos) == std::string::npos,
+               "spherical level light shafts serialization mismatch"))
+    {
+        return false;
+    }
+
+    EditorLevelDocument doc;
+    doc.LoadFromText(text);
+    const EditorLevelDocument::ReadResult read = doc.ReadLevel("e1m1");
+    if (!Check(read.hasLights && read.lights.size() == 2u, "expected 2 level lights"))
+    {
+        return false;
+    }
+    const EditorLevelLight &a = read.lights[0];
+    const EditorLevelLight &b = read.lights[1];
+    return Check(!a.spot && a.lightShafts && Near(a.lightShaftsPower, 2.5f) &&
+                     Near(a.lightShaftsDistance, 9.0f) && Near(a.lightShaftsFalloff, 1.5f) &&
+                     !b.spot && !b.lightShafts,
+                 "spherical level light shafts YAML round-trip mismatch");
+}
+
+bool AllSphericalLightsHaveShafts(size_t expectedCount)
+{
+    if (g_uploadedSphericalLights.size() != expectedCount)
+    {
+        return false;
+    }
+    for (const QrSphericalLightUploadInfo &info : g_uploadedSphericalLights)
+    {
+        if (info.lightShafts != 1)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AllDistortionsAreHeatHaze(size_t expectedCount)
+{
+    if (g_uploadedDistortions.size() != expectedCount)
+    {
+        return false;
+    }
+    for (const QrDistortionPrimitive &prim : g_uploadedDistortions)
+    {
+        if (prim.type != QR_DISTORTION_TYPE_HEAT_HAZE)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyDlightRuntimeEffectsParity()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorSceneRuntime rt;
+    EditorLight mapLight;
+    mapLight.className = "light";
+    mapLight.enabled = true;
+    mapLight.spot = false;
+    mapLight.lightShafts = true;
+    mapLight.lightShaftsPower = 2.5f;
+    mapLight.heatHaze = true;
+    mapLight.heatHazeStrength = 2.0f;
+    mapLight.heatHazeRadius = 0.8f;
+    mapLight.heatHazeHeight = 1.8f;
+
+    EditorGeneratedLightBase genBase;
+    genBase.name = "progs/flame.mdl:frame0";
+    genBase.uniqueID = 777u;
+    genBase.spot = false;
+    genBase.lightShafts = true;
+    genBase.lightShaftsPower = 4.0f;
+    EditorEmitterLightOverride genOv;
+    genOv.hasHeatHaze = true;
+    genOv.heatHaze = true;
+    genOv.hasHeatHazeStrength = true;
+    genOv.heatHazeStrength = 3.0f;
+    genOv.hasHeatHazeRadius = true;
+    genOv.heatHazeRadius = 0.9f;
+    genOv.hasHeatHazeHeight = true;
+    genOv.heatHazeHeight = 2.0f;
+    const EditorLight emitterLight =
+        ResolveEditorSingleGeneratedLight(genBase, &genOv, rt.settings, rt.scene);
+
+    EditorEmitterLightOverride ovDisableShafts;
+    ovDisableShafts.hasLightShafts = true;
+    ovDisableShafts.lightShafts = false;
+    const EditorLight disabledShaftEmitter =
+        ResolveEditorSingleGeneratedLight(genBase, &ovDisableShafts, rt.settings, rt.scene);
+    if (!Check(!disabledShaftEmitter.lightShafts,
+               "explicit light_shafts: false override must clear material-inherited shafts"))
+    {
+        return false;
+    }
+
+    EditorLight customLight;
+    customLight.className = "custom";
+    customLight.enabled = true;
+    customLight.spot = false;
+    customLight.position[0] = 100.0f;
+    customLight.lightShafts = true;
+    customLight.lightShaftsPower = 3.0f;
+    customLight.heatHaze = true;
+    customLight.heatHazeStrength = 1.5f;
+    customLight.forceRasterize = true;
+
+    EditorAliasInstance aliasInst;
+    aliasInst.aliasInstanceId = 55u;
+    aliasInst.origin[0] = 100.0f;
+    rt.scene.aliasInstances = { aliasInst };
+    rt.scene.lights = { mapLight, emitterLight };
+    rt.customLights = { customLight };
+
+    EditorSurface hazeSurf;
+    hazeSurf.textureName = "textures/lava1";
+    hazeSurf.kind = EditorSurfaceKind::Opaque;
+    EditorSurfaceFace hazeFace;
+    hazeFace.positions = { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 40.0f, 0.0f, 0.0f } },
+                           QrFloat3D{ { 40.0f, 40.0f, 0.0f } } };
+    hazeSurf.faces = { hazeFace };
+    rt.scene.surfaces = { hazeSurf };
+    const size_t matIdx = rt.materials.Ensure("textures/lava1");
+    rt.materials.At(matIdx).heatHaze = true;
+    rt.materials.At(matIdx).heatHazeStrength = 1.5f;
+
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    if (!Check(rt.UploadLights(dummyInstance, 0.0, false) == QR_SUCCESS &&
+                   AllSphericalLightsHaveShafts(3u),
+               "all three DLIGHT kinds must upload spherical lightShafts identically"))
+    {
+        return false;
+    }
+    if (!Check(rt.UploadDistortions(dummyInstance) == QR_SUCCESS && AllDistortionsAreHeatHaze(4u),
+               "expected 3 DLIGHT + 1 surface Heat Haze primitives (no surface double-emit)"))
+    {
+        return false;
+    }
+
+    return Check(rt.HasForceRasterizedSetChanged(),
+                 "custom light force_rasterize must participate in HasForceRasterizedSetChanged");
+}
+
+bool VerifyMultiEmitterEffectAggregation()
+{
+    EditorEmitterLightOverride a;
+    a.name = "flame_a";
+    a.hasOffset = false;
+    a.lightShafts = false;
+    a.lightShaftsPower = 1.0f;
+    a.heatHaze = false;
+    a.heatHazeStrength = 1.0f;
+
+    EditorEmitterLightOverride b = a;
+    b.name = "flame_b";
+    b.hasOffset = true;
+    b.lightShafts = true;
+    b.lightShaftsPower = 3.0f;
+    b.lightShaftsDistance = 8.0f;
+    b.lightShaftsFalloff = 2.0f;
+    b.heatHaze = true;
+    b.heatHazeStrength = 2.5f;
+    b.heatHazeRadius = 1.2f;
+    b.heatHazeHeight = 2.6f;
+
+    const MultiEmitterAggregate agg = AggregateMultiEmitterOverrides({ a, b });
+    const bool offsetAndShaftsOk =
+        agg.anyHasOffset && agg.mixedHasOffset && agg.anyLightShafts && agg.mixedLightShafts &&
+        agg.mixedLightShaftsPower && agg.mixedLightShaftsDistance && agg.mixedLightShaftsFalloff;
+    const bool heatHazeOk = agg.anyHeatHaze && agg.mixedHeatHaze && agg.mixedHeatHazeStrength &&
+                            agg.mixedHeatHazeRadius && agg.mixedHeatHazeHeight;
+    return Check(offsetAndShaftsOk && heatHazeOk,
+                 "MultiEmitterAggregate failed to track hasOffset/lightShafts/heatHaze diffs");
+}
+
+bool TestUnifiedDlightParity()
+{
+    return VerifyEmitterOverrideEffectsYamlRoundTrip() &&
+           VerifySphericalLevelLightShaftsYamlRoundTrip() &&
+           VerifyDlightRuntimeEffectsParity() &&
+           VerifyMultiEmitterEffectAggregation();
+}
+
 } // namespace
 
 int main()
@@ -13161,6 +13764,8 @@ int main()
         TestFormatEditorSwitchModLabels,
         TestLightEditorTabsAndScopedReset,
         TestUniformFullTextureEmissivePipeline,
+        TestUnifiedLightPowerAndGlobalScaling,
+        TestUnifiedDlightParity,
     };
 
     for (TestFn test : kTests)

@@ -18,6 +18,7 @@
 #include "EditorGui.h"
 
 #include "EditorFieldCatalog.h"
+#include "Scene.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -1112,7 +1113,9 @@ bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxV
         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ColorU8(96, 104, 116, 180));
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ColorU8(120, 130, 145, 220));
     }
-    const bool edited = ImGui::SliderFloat("##slf", &editVal, minVal, maxVal, fmt);
+    const ImGuiSliderFlags flags =
+        resolved.logarithmic ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None;
+    const bool edited = ImGui::SliderFloat("##slf", &editVal, minVal, maxVal, fmt, flags);
     if (resolved.mixed)
     {
         ImGui::PopStyleColor(3);
@@ -1124,6 +1127,24 @@ bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxV
     ImGui::EndDisabled();
     EndTwoColumnRow("##rst_slf", resolved, layout);
     ImGui::PopID();
+    return edited;
+}
+
+bool EditorGuiLightPowerSlider(const char *id, float *power, const EditorGuiRowOpts &opts)
+{
+    EditorGuiRowOpts powerOpts = opts;
+    if (powerOpts.format == nullptr)
+    {
+        powerOpts.format = "%.2f";
+    }
+    powerOpts.logarithmic = true;
+    float val = (power != nullptr && std::isfinite(*power)) ? std::max(*power, 0.0f) : 0.0f;
+    const bool edited =
+        EditorGuiSliderFloat(id, &val, kEditorLightPowerMin, kEditorLightPowerMax, powerOpts);
+    if (edited && power != nullptr)
+    {
+        *power = std::isfinite(val) ? std::max(val, 0.0f) : 0.0f;
+    }
     return edited;
 }
 

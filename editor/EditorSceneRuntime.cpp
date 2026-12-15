@@ -259,7 +259,7 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
 
     const float tint[3] = { entry.color[0], entry.color[1], entry.color[2] };
     SetEditorLightTint(light, tint);
-    SetEditorLightIntensity(light, entry.intensity * kEditorCustomLightIntensityUnits);
+    SetEditorLightPower(light, entry.intensity);
     ClampEditorLightCone(light);
     return light;
 }
@@ -1585,15 +1585,14 @@ EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterized
     return batch;
 }
 
-std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+namespace
 {
-    std::vector<uint32_t> ids;
-    if (scene.aliasInstances.empty())
-    {
-        return ids;
-    }
 
-    for (const EditorAliasInstance &inst : scene.aliasInstances)
+void AppendForceRasterizedAliasIdsFromMaterials(const std::vector<EditorAliasInstance> &aliasInstances,
+                                                const EditorMaterialTable &materials,
+                                                std::vector<uint32_t> &ids)
+{
+    for (const EditorAliasInstance &inst : aliasInstances)
     {
         if (inst.aliasInstanceId == 0u)
         {
@@ -1609,14 +1608,19 @@ std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances()
             ids.push_back(inst.aliasInstanceId);
         }
     }
+}
 
-    for (const EditorLight &light : scene.lights)
+void AppendForceRasterizedAliasIdsFromLights(const std::vector<EditorLight> &lights,
+                                             const std::vector<EditorAliasInstance> &aliasInstances,
+                                             std::vector<uint32_t> &ids)
+{
+    for (const EditorLight &light : lights)
     {
         if (!light.forceRasterize)
         {
             continue;
         }
-        for (const EditorAliasInstance &inst : scene.aliasInstances)
+        for (const EditorAliasInstance &inst : aliasInstances)
         {
             if (inst.aliasInstanceId == 0u)
             {
@@ -1631,6 +1635,21 @@ std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances()
             }
         }
     }
+}
+
+} // namespace
+
+std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+{
+    std::vector<uint32_t> ids;
+    if (scene.aliasInstances.empty())
+    {
+        return ids;
+    }
+
+    AppendForceRasterizedAliasIdsFromMaterials(scene.aliasInstances, materials, ids);
+    AppendForceRasterizedAliasIdsFromLights(scene.lights, scene.aliasInstances, ids);
+    AppendForceRasterizedAliasIdsFromLights(customLights, scene.aliasInstances, ids);
 
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -2222,6 +2241,7 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         return QR_SUCCESS;
     }
 
+    const float globalScale = ComputeEditorGlobalLightScale(settings);
     QrResult lastResult = QR_SUCCESS;
     for (size_t index = 0; index < scene.lights.size(); index++)
     {
@@ -2233,7 +2253,8 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         const float style = (animateLightStyles && light.hasStyle && light.style > 0)
                                 ? EvaluateEditorLightStyle(light.style, timeSeconds)
                                 : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorLightUniqueID(index), style);
+        lastResult = UploadSingleLight(instance, light, EditorLightUniqueID(index),
+                                       style * globalScale);
         if (lastResult != QR_SUCCESS)
         {
             EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));
@@ -2251,7 +2272,8 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         const float style = (animateLightStyles && light.hasStyle && light.style > 0)
                                 ? EvaluateEditorLightStyle(light.style, timeSeconds)
                                 : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorCustomLightUniqueID(index), style);
+        lastResult = UploadSingleLight(instance, light, EditorCustomLightUniqueID(index),
+                                       style * globalScale);
         if (lastResult != QR_SUCCESS)
         {
             EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));

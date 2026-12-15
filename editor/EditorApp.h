@@ -564,8 +564,6 @@ private:
         std::vector<const EditorLight *> constPtrs;
         std::vector<bool> isCustomFlags;
         std::vector<EditorLight *> directLightPtrs;
-        std::vector<EditorLight *> directSceneLightPtrs;
-        std::vector<EditorLight *> customLightPtrs;
         std::vector<int32_t> emitterIndices;
     };
 
@@ -595,12 +593,17 @@ private:
     bool DrawMultiEmitterSpotAndRasterFields(const std::vector<int32_t> &emitterIndices,
                                              std::vector<EditorEmitterLightOverride> &ovs,
                                              const MultiEmitterAggregate &agg);
+    bool DrawMultiEmitterEffectsAndRasterFields(const std::vector<int32_t> &emitterIndices,
+                                                std::vector<EditorEmitterLightOverride> &ovs,
+                                                const MultiEmitterAggregate &agg);
     bool DrawMultiLightBasicFields(const MultiLightAggregate &agg,
                                    const MultiLightEditTargets &targets);
     bool DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg,
                                            const MultiLightEditTargets &targets);
-    bool DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
-                                          const MultiLightEditTargets &targets);
+    bool DrawMultiLightSpotFields(const MultiLightAggregate &agg,
+                                  const MultiLightEditTargets &targets);
+    bool DrawMultiLightEffectsFields(const MultiLightAggregate &agg,
+                                     const MultiLightEditTargets &targets);
     void DrawMultiSelectedLightsInspector();
     void DrawMultiSelectedEmitterFields(const std::vector<int32_t> &emitterIndices);
     void DrawLightEditorCustomTab();

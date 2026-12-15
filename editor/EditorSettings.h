@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -353,6 +354,15 @@ struct EditorRenderSettings
 
     bool operator==(const EditorRenderSettings &) const = default;
 };
+
+// Unified global multiplier applied equally to all local light sources (map entity lights,
+// custom lights, emitter overrides, and DTAL area lights). Equals 1.0 at defaults
+// (rt_globallight_mult = 10, rt_brightness = 1).
+inline float ComputeEditorGlobalLightScale(const EditorRenderSettings &settings)
+{
+    return std::max(0.0f, settings.globalLightMult) * 0.1f *
+           std::max(0.0f, settings.brightness);
+}
 
 // The sun the editor draws: the directional light, the disc and the shafts are one
 // sun, and the level's `sky:` block owns two of its keys, so the state lives

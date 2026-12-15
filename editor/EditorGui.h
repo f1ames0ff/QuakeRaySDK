@@ -43,6 +43,7 @@ struct EditorGuiRowOpts
     bool mixed = false;
     uint8_t mixedAxisMask = 0;
     uint8_t *editedAxisMask = nullptr;
+    bool logarithmic = false;
 };
 
 // Action flags returned by EditorGuiBlockActions / EditorGuiHeaderActions.
@@ -128,6 +129,10 @@ bool EditorGuiCheckbox(const char *id, bool *value, const EditorGuiRowOpts &opts
 // Draws a two-column float slider row keyed by field catalog ID, with optional reset icon on the right.
 bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxVal,
                           const EditorGuiRowOpts &opts = {});
+
+// Draws the unified logarithmic Light Power slider (0..100, "%.2f") shared by all local
+// light sources (map entity dlights, custom lights, emitter overrides, and area-light materials).
+bool EditorGuiLightPowerSlider(const char *id, float *power, const EditorGuiRowOpts &opts = {});
 
 // Draws a two-column integer slider row keyed by field catalog ID, with optional reset icon on the right.
 bool EditorGuiSliderInt(const char *id, int32_t *value, int32_t minVal, int32_t maxVal,

@@ -1034,9 +1034,9 @@ bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &
         edited |= DrawMaterialLightColorControls(matName, params, base);
 
         bool lbReset = false;
-        edited |= EditorGuiSliderFloat(
-            "material.light_brightness", &params.lightBrightness, 0.0f, 32.0f,
-            { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, "%.2f",
+        edited |= EditorGuiLightPowerSlider(
+            "material.light_brightness", &params.lightBrightness,
+            { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, nullptr,
               &lbReset });
         edited |= ResetIfClicked(params.lightBrightness, base.lightBrightness, &lbReset);
 
@@ -1627,19 +1627,17 @@ bool DrawLightRadiusControl(EditorLight &light, const EditorLight *baseLight)
     return edited;
 }
 
-bool DrawLightRadiometry(EditorLight &light, const EditorLight *baseLight, bool isCustom)
+bool DrawLightRadiometry(EditorLight &light, const EditorLight *baseLight)
 {
     bool edited = DrawLightRadiusControl(light, baseLight);
-    const float scale = isCustom ? kEditorCustomLightIntensityUnits : 1.0f;
-    float intUi = light.intensity / scale;
+    float powerUi = EditorLightPower(light);
     const bool intDiff = baseLight != nullptr && !AlmostEq(light.intensity, baseLight->intensity);
     bool intReset = false;
-    const char *fieldId = isCustom ? "light.intensity" : "light.power";
-    const char *fmt = isCustom ? "%.2f" : "%.0f";
-    if (EditorGuiSliderFloat(fieldId, &intUi, 0.0f, isCustom ? 100.0f : 2000.0f,
-                             { intDiff, true, nullptr, fmt, baseLight ? &intReset : nullptr }))
+    if (EditorGuiLightPowerSlider("light.power", &powerUi,
+                                  { intDiff, true, nullptr, nullptr,
+                                    baseLight ? &intReset : nullptr }))
     {
-        SetEditorLightIntensity(light, intUi * scale);
+        SetEditorLightPower(light, powerUi);
         edited = true;
     }
     if (baseLight != nullptr && intReset)
@@ -1664,11 +1662,11 @@ bool DrawLightEnabledField(EditorLight &light, const EditorLight *baseLight)
     return edited;
 }
 
-bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight, bool isCustom)
+bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight)
 {
     bool edited = DrawLightEnabledField(light, baseLight);
     edited |= DrawLightOriginAndOffset(light, baseLight);
-    edited |= DrawLightRadiometry(light, baseLight, isCustom);
+    edited |= DrawLightRadiometry(light, baseLight);
 
     float tint[3] = { light.tint[0], light.tint[1], light.tint[2] };
     const bool clrDiff = baseLight != nullptr && !ColorEq(light.tint, baseLight->tint);
@@ -1703,47 +1701,176 @@ bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight, boo
     return edited;
 }
 
-void DrawCustomLightShaftFloatRow(const char *fieldId, float &value, float baseValue,
-                                   bool hasBase, float maxValue)
+struct LightSectionEditMask
 {
-    const bool diff = hasBase && !AlmostEq(value, baseValue);
+    uint32_t edited = 0;
+    uint32_t reset = 0;
+};
+
+struct LightShaftsUiState
+{
+    bool enabled = false;
+    float power = 1.0f;
+    float distance = 0.0f;
+    float falloff = 1.0f;
+
+    bool showChildren = false;
+    bool hasBase = false;
+    bool baseEnabled = false;
+    float basePower = 1.0f;
+    float baseDistance = 0.0f;
+    float baseFalloff = 1.0f;
+
+    bool mixedEnabled = false;
+    bool mixedPower = false;
+    bool mixedDistance = false;
+    bool mixedFalloff = false;
+};
+
+struct HeatHazeUiState
+{
+    bool enabled = false;
+    float strength = 1.0f;
+    float radius = 0.75f;
+    float height = 1.5f;
+
+    bool showChildren = false;
+    bool hasBase = false;
+    bool baseEnabled = false;
+    float baseStrength = 1.0f;
+    float baseRadius = 0.75f;
+    float baseHeight = 1.5f;
+
+    bool mixedEnabled = false;
+    bool mixedStrength = false;
+    bool mixedRadius = false;
+    bool mixedHeight = false;
+};
+
+void DrawSectionCheckbox(const char *fieldId, bool &val, bool baseVal, bool hasBase, bool mixed,
+                         uint32_t bit, LightSectionEditMask &mask)
+{
     bool reset = false;
-    EditorGuiSliderFloat(fieldId, &value, 0.0f, maxValue,
-                         { diff, true, nullptr, "%.2f", hasBase ? &reset : nullptr });
-    if (hasBase)
+    EditorGuiRowOpts opts;
+    opts.changed = hasBase && (val != baseVal);
+    opts.resetClicked = hasBase ? &reset : nullptr;
+    opts.mixed = mixed;
+    if (EditorGuiCheckbox(fieldId, &val, opts))
     {
-        ResetIfClicked(value, baseValue, &reset);
+        mask.edited |= bit;
+    }
+    if (hasBase && ResetIfClicked(val, baseVal, &reset))
+    {
+        mask.reset |= bit;
     }
 }
 
-void DrawCustomSpotShafts(EditorLight &light, const EditorLight *baseLight)
+struct LightSectionFloatDesc
 {
-    const bool hasBase = baseLight != nullptr;
-    const bool lsDiff = hasBase && light.lightShafts != baseLight->lightShafts;
-    bool lsReset = false;
-    EditorGuiCheckbox("light.shafts", &light.lightShafts,
-                      { lsDiff, true, nullptr, nullptr, hasBase ? &lsReset : nullptr });
-    if (hasBase)
-    {
-        ResetIfClicked(light.lightShafts, baseLight->lightShafts, &lsReset);
-    }
-    if (!light.lightShafts)
-    {
-        return;
-    }
+    const char *fieldId = nullptr;
+    float *val = nullptr;
+    float baseVal = 0.0f;
+    bool hasBase = false;
+    bool mixed = false;
+    float minVal = 0.0f;
+    float maxVal = 1.0f;
+    const char *fmt = "%.2f";
+    uint32_t bit = 0;
+};
 
-    const float basePower = hasBase ? baseLight->lightShaftsPower : 1.0f;
-    const float baseDist = hasBase ? baseLight->lightShaftsDistance : 0.0f;
-    const float baseFalloff = hasBase ? baseLight->lightShaftsFalloff : 1.0f;
-    DrawCustomLightShaftFloatRow("light.shafts_power", light.lightShaftsPower, basePower, hasBase,
-                                 16.0f);
-    DrawCustomLightShaftFloatRow("light.shafts_distance", light.lightShaftsDistance, baseDist,
-                                 hasBase, 25.0f);
-    DrawCustomLightShaftFloatRow("light.shafts_falloff", light.lightShaftsFalloff, baseFalloff,
-                                 hasBase, 4.0f);
+void DrawSectionFloatSlider(const LightSectionFloatDesc &d, LightSectionEditMask &mask)
+{
+    bool reset = false;
+    EditorGuiRowOpts opts;
+    opts.changed = d.hasBase && !AlmostEq(*d.val, d.baseVal);
+    opts.format = d.fmt;
+    opts.resetClicked = d.hasBase ? &reset : nullptr;
+    opts.mixed = d.mixed;
+    if (EditorGuiSliderFloat(d.fieldId, d.val, d.minVal, d.maxVal, opts))
+    {
+        mask.edited |= d.bit;
+    }
+    if (d.hasBase && ResetIfClicked(*d.val, d.baseVal, &reset))
+    {
+        mask.reset |= d.bit;
+    }
 }
 
-void DrawSpotConeAnglesAndShafts(EditorLight &light, const EditorLight *baseLight, bool isCustom)
+LightSectionEditMask DrawLightShaftsSection(LightShaftsUiState &s)
+{
+    LightSectionEditMask mask;
+    DrawSectionCheckbox("light.shafts", s.enabled, s.baseEnabled, s.hasBase, s.mixedEnabled, 1u,
+                        mask);
+    if (!s.showChildren)
+    {
+        return mask;
+    }
+    DrawSectionFloatSlider({ "light.shafts_power", &s.power, s.basePower, s.hasBase, s.mixedPower,
+                             0.0f, 16.0f, "%.2f", 2u },
+                           mask);
+    DrawSectionFloatSlider({ "light.shafts_distance", &s.distance, s.baseDistance, s.hasBase,
+                             s.mixedDistance, 0.0f, 25.0f, "%.2f", 4u },
+                           mask);
+    DrawSectionFloatSlider({ "light.shafts_falloff", &s.falloff, s.baseFalloff, s.hasBase,
+                             s.mixedFalloff, 0.0f, 4.0f, "%.2f", 8u },
+                           mask);
+    return mask;
+}
+
+LightSectionEditMask DrawHeatHazeSection(HeatHazeUiState &s)
+{
+    LightSectionEditMask mask;
+    DrawSectionCheckbox("light.heat_haze", s.enabled, s.baseEnabled, s.hasBase, s.mixedEnabled, 1u,
+                        mask);
+    if (!s.showChildren)
+    {
+        return mask;
+    }
+    DrawSectionFloatSlider({ "light.heat_haze_strength", &s.strength, s.baseStrength, s.hasBase,
+                             s.mixedStrength, 0.0f, 8.0f, "%.2f", 2u },
+                           mask);
+    DrawSectionFloatSlider({ "light.heat_haze_radius", &s.radius, s.baseRadius, s.hasBase,
+                             s.mixedRadius, 0.05f, 10.0f, "%.2f m", 4u },
+                           mask);
+    DrawSectionFloatSlider({ "light.heat_haze_height", &s.height, s.baseHeight, s.hasBase,
+                             s.mixedHeight, 0.1f, 10.0f, "%.2f m", 8u },
+                           mask);
+    return mask;
+}
+
+template <typename AggT>
+LightShaftsUiState MakeMultiShaftsUiState(const AggT &agg)
+{
+    LightShaftsUiState s;
+    s.enabled = agg.lightShafts;
+    s.power = agg.lightShaftsPower;
+    s.distance = agg.lightShaftsDistance;
+    s.falloff = agg.lightShaftsFalloff;
+    s.showChildren = agg.anyLightShafts;
+    s.mixedEnabled = agg.mixedLightShafts;
+    s.mixedPower = agg.mixedLightShaftsPower;
+    s.mixedDistance = agg.mixedLightShaftsDistance;
+    s.mixedFalloff = agg.mixedLightShaftsFalloff;
+    return s;
+}
+
+template <typename AggT>
+HeatHazeUiState MakeMultiHeatHazeUiState(const AggT &agg)
+{
+    HeatHazeUiState s;
+    s.enabled = agg.heatHaze;
+    s.strength = agg.heatHazeStrength;
+    s.radius = agg.heatHazeRadius;
+    s.height = agg.heatHazeHeight;
+    s.showChildren = agg.anyHeatHaze;
+    s.mixedEnabled = agg.mixedHeatHaze;
+    s.mixedStrength = agg.mixedHeatHazeStrength;
+    s.mixedRadius = agg.mixedHeatHazeRadius;
+    s.mixedHeight = agg.mixedHeatHazeHeight;
+    return s;
+}
+
+void DrawSpotConeAngles(EditorLight &light, const EditorLight *baseLight)
 {
     const bool inDiff = baseLight != nullptr && !AlmostEq(light.angleInner, baseLight->angleInner);
     bool inReset = false;
@@ -1768,15 +1895,10 @@ void DrawSpotConeAnglesAndShafts(EditorLight &light, const EditorLight *baseLigh
     {
         ResetIfClicked(light.angleOuter, baseLight->angleOuter, &outReset);
     }
-
-    if (isCustom)
-    {
-        DrawCustomSpotShafts(light, baseLight);
-    }
 }
 
-void DrawSpotLightFields(EditorLight &light, const EditorLight *baseLight, bool isCustom,
-                         const float camYaw, const float camPitch)
+void DrawSpotLightFields(EditorLight &light, const EditorLight *baseLight, const float camYaw,
+                         const float camPitch)
 {
     const bool spDiff = baseLight != nullptr && light.spot != baseLight->spot;
     bool spReset = false;
@@ -1816,57 +1938,7 @@ void DrawSpotLightFields(EditorLight &light, const EditorLight *baseLight, bool 
     }
     ImGui::Spacing();
 
-    DrawSpotConeAnglesAndShafts(light, baseLight, isCustom);
-}
-
-struct LightFloatRowSpec
-{
-    const char *fieldId = nullptr;
-    float *value = nullptr;
-    float baseValue = 0.0f;
-    bool hasBase = false;
-    float minValue = 0.0f;
-    float maxValue = 1.0f;
-    const char *fmt = "%.2f";
-};
-
-void DrawLightHeatHazeFloatRow(const LightFloatRowSpec &row)
-{
-    const bool diff = row.hasBase && !AlmostEq(*row.value, row.baseValue);
-    bool reset = false;
-    EditorGuiSliderFloat(row.fieldId, row.value, row.minValue, row.maxValue,
-                         { diff, true, nullptr, row.fmt, row.hasBase ? &reset : nullptr });
-    if (row.hasBase)
-    {
-        ResetIfClicked(*row.value, row.baseValue, &reset);
-    }
-}
-
-void DrawLightHeatHazeControls(EditorLight &light, const EditorLight *baseLight)
-{
-    const bool hasBase = baseLight != nullptr;
-    const bool hhDiff = hasBase && light.heatHaze != baseLight->heatHaze;
-    bool hhReset = false;
-    EditorGuiCheckbox("light.heat_haze", &light.heatHaze,
-                      { hhDiff, true, nullptr, nullptr, hasBase ? &hhReset : nullptr });
-    if (hasBase)
-    {
-        ResetIfClicked(light.heatHaze, baseLight->heatHaze, &hhReset);
-    }
-    if (!light.heatHaze)
-    {
-        return;
-    }
-
-    DrawLightHeatHazeFloatRow({ "light.heat_haze_strength", &light.heatHazeStrength,
-                                hasBase ? baseLight->heatHazeStrength : 1.0f, hasBase, 0.0f, 8.0f,
-                                "%.2f" });
-    DrawLightHeatHazeFloatRow({ "light.heat_haze_radius", &light.heatHazeRadius,
-                                hasBase ? baseLight->heatHazeRadius : 0.75f, hasBase, 0.05f, 10.0f,
-                                "%.2f m" });
-    DrawLightHeatHazeFloatRow({ "light.heat_haze_height", &light.heatHazeHeight,
-                                hasBase ? baseLight->heatHazeHeight : 1.5f, hasBase, 0.1f, 10.0f,
-                                "%.2f m" });
+    DrawSpotConeAngles(light, baseLight);
 }
 
 void DrawSystemDtalSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -6276,16 +6348,66 @@ bool DrawEntityLightCombo(const std::vector<EditorLight> &lights, int32_t &selec
     return picked;
 }
 
-void DrawEntityLightFields(EditorLight &light, const EditorLight *base, float camYaw, float camPitch,
-                           const EditorScene &scene)
+void DrawDirectLightShaftsControl(EditorLight &light, const EditorLight *baseLight)
 {
-    if (DrawLightCommonFields(light, base, false))
+    LightShaftsUiState s;
+    s.enabled = light.lightShafts;
+    s.power = light.lightShaftsPower;
+    s.distance = light.lightShaftsDistance;
+    s.falloff = light.lightShaftsFalloff;
+    s.showChildren = light.lightShafts;
+    if (baseLight != nullptr)
     {
-        ResolveLightClusterFromEffectivePos(scene, light);
+        s.hasBase = true;
+        s.baseEnabled = baseLight->lightShafts;
+        s.basePower = baseLight->lightShaftsPower;
+        s.baseDistance = baseLight->lightShaftsDistance;
+        s.baseFalloff = baseLight->lightShaftsFalloff;
     }
-    DrawSpotLightFields(light, base, false, camYaw, camPitch);
-    DrawLightHeatHazeControls(light, base);
 
+    const LightSectionEditMask mask = DrawLightShaftsSection(s);
+    if ((mask.edited | mask.reset) == 0u)
+    {
+        return;
+    }
+
+    light.lightShafts = s.enabled;
+    light.lightShaftsPower = s.power;
+    light.lightShaftsDistance = s.distance;
+    light.lightShaftsFalloff = s.falloff;
+}
+
+void DrawDirectLightHeatHazeControl(EditorLight &light, const EditorLight *baseLight)
+{
+    HeatHazeUiState s;
+    s.enabled = light.heatHaze;
+    s.strength = light.heatHazeStrength;
+    s.radius = light.heatHazeRadius;
+    s.height = light.heatHazeHeight;
+    s.showChildren = light.heatHaze;
+    if (baseLight != nullptr)
+    {
+        s.hasBase = true;
+        s.baseEnabled = baseLight->heatHaze;
+        s.baseStrength = baseLight->heatHazeStrength;
+        s.baseRadius = baseLight->heatHazeRadius;
+        s.baseHeight = baseLight->heatHazeHeight;
+    }
+
+    const LightSectionEditMask mask = DrawHeatHazeSection(s);
+    if ((mask.edited | mask.reset) == 0u)
+    {
+        return;
+    }
+
+    light.heatHaze = s.enabled;
+    light.heatHazeStrength = s.strength;
+    light.heatHazeRadius = s.radius;
+    light.heatHazeHeight = s.height;
+}
+
+void DrawDirectLightForceRasterizeControl(EditorLight &light, const EditorLight *base)
+{
     bool frReset = false;
     EditorGuiCheckbox("light.force_rasterize", &light.forceRasterize,
                       { base && light.forceRasterize != base->forceRasterize, true, nullptr,
@@ -6294,6 +6416,19 @@ void DrawEntityLightFields(EditorLight &light, const EditorLight *base, float ca
     {
         ResetIfClicked(light.forceRasterize, base->forceRasterize, &frReset);
     }
+}
+
+void DrawDirectLightInspectorFields(EditorLight &light, const EditorLight *base, float camYaw,
+                                    float camPitch, const EditorScene &scene)
+{
+    if (DrawLightCommonFields(light, base))
+    {
+        ResolveLightClusterFromEffectivePos(scene, light);
+    }
+    DrawSpotLightFields(light, base, camYaw, camPitch);
+    DrawDirectLightShaftsControl(light, base);
+    DrawDirectLightHeatHazeControl(light, base);
+    DrawDirectLightForceRasterizeControl(light, base);
 }
 
 void DrawEmitterRadiusField(const EditorLight &light, EditorEmitterLightOverride &ov,
@@ -6324,14 +6459,15 @@ void DrawEmitterRadiusField(const EditorLight &light, EditorEmitterLightOverride
     }
 }
 
-void DrawEmitterIntensityField(EditorEmitterLightOverride &ov,
+void DrawEmitterIntensityField(const EditorLight &light, EditorEmitterLightOverride &ov,
                                const EditorEmitterLightOverride *baseOv, bool &changed)
 {
     const float baseInt = (baseOv != nullptr && baseOv->hasIntensity) ? baseOv->intensity : 1.0f;
     const bool modified = baseOv != nullptr && !AlmostEq(ov.intensity, baseInt);
     bool intReset = false;
-    if (EditorGuiSliderFloat("emitter_light.light_intensity", &ov.intensity, 0.0f, 100.0f,
-                             { modified, true, nullptr, "%.2f", baseOv != nullptr ? &intReset : nullptr }))
+    if (EditorGuiLightPowerSlider("emitter_light.light_intensity", &ov.intensity,
+                                  { modified, true, nullptr, nullptr,
+                                    baseOv != nullptr ? &intReset : nullptr }))
     {
         ov.hasIntensity = true;
         changed = true;
@@ -6342,24 +6478,47 @@ void DrawEmitterIntensityField(EditorEmitterLightOverride &ov,
         ov.intensity = baseInt;
         changed = true;
     }
+
+    const float effectivePower = EditorLightPower(light);
+    if (!AlmostEq(effectivePower, ov.intensity))
+    {
+        ImGui::TextDisabled("effective %.2f (%.2f x material)", double(effectivePower),
+                            double(ov.intensity));
+    }
 }
 
 void DrawEmitterOffsetField(EditorEmitterLightOverride &ov,
                             const EditorEmitterLightOverride *baseOv, bool &changed)
 {
-    const bool modified =
-        baseOv != nullptr && (ov.hasOffset != baseOv->hasOffset || !Vec3Eq(ov.offset, baseOv->offset));
+    const bool baseHasOffset = baseOv != nullptr && baseOv->hasOffset;
+    const bool hoModified = baseOv != nullptr && ov.hasOffset != baseHasOffset;
+    bool hoReset = false;
+    if (EditorGuiCheckbox("light.has_offset", &ov.hasOffset,
+                          { hoModified, true, nullptr, nullptr,
+                            baseOv != nullptr ? &hoReset : nullptr }))
+    {
+        changed = true;
+    }
+    if (baseOv != nullptr && ResetIfClicked(ov.hasOffset, baseHasOffset, &hoReset))
+    {
+        changed = true;
+    }
+    if (!ov.hasOffset)
+    {
+        return;
+    }
+
+    const bool offModified = baseOv != nullptr && !Vec3Eq(ov.offset, baseOv->offset);
     bool offReset = false;
-    if (EditorGuiVec3Input("emitter_light.light_offset", ov.offset, 1.0f,
-                           { modified, true, nullptr, nullptr, baseOv != nullptr ? &offReset : nullptr }))
+    if (EditorGuiVec3Input("light.offset", ov.offset, 1.0f,
+                           { offModified, true, nullptr, nullptr,
+                             baseOv != nullptr ? &offReset : nullptr }))
     {
         ov.hasOffset = true;
         changed = true;
     }
-    if (baseOv != nullptr && offReset)
+    if (baseOv != nullptr && ResetVec3IfClicked(ov.offset, baseOv->offset, &offReset))
     {
-        ov.hasOffset = baseOv->hasOffset;
-        std::copy_n(baseOv->offset, 3, ov.offset);
         changed = true;
     }
 }
@@ -6444,8 +6603,117 @@ void DrawEmitterForceRasterizeRow(EditorEmitterLightOverride &ov,
     }
 }
 
-void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitterLightOverride *baseOv,
-                             float camYaw, float camPitch, bool &changed)
+template <typename T>
+void AssignEmitterField(const LightSectionEditMask &mask, uint32_t bit, T newValue, bool baseHas,
+                        bool &dstHas, T &dstValue)
+{
+    const bool wasEdited = (mask.edited & bit) != 0u;
+    const bool wasReset = (mask.reset & bit) != 0u;
+    if (!wasEdited && !wasReset)
+    {
+        return;
+    }
+    dstValue = newValue;
+    dstHas = wasEdited ? true : baseHas;
+}
+
+LightShaftsUiState MakeEmitterShaftsUiState(const EditorEmitterLightOverride &ov,
+                                           const EditorEmitterLightOverride *baseOv,
+                                           const EditorGeneratedLightBase *genBase)
+{
+    LightShaftsUiState s;
+    s.enabled = ov.lightShafts;
+    s.power = ov.lightShaftsPower;
+    s.distance = ov.lightShaftsDistance;
+    s.falloff = ov.lightShaftsFalloff;
+    s.showChildren = ov.lightShafts;
+    if (baseOv == nullptr)
+    {
+        return s;
+    }
+    s.hasBase = true;
+    const bool defOn = genBase != nullptr && genBase->lightShafts;
+    const float defPow = genBase != nullptr ? genBase->lightShaftsPower : 1.0f;
+    const float defDist = genBase != nullptr ? genBase->lightShaftsDistance : 0.0f;
+    const float defFall = genBase != nullptr ? genBase->lightShaftsFalloff : 1.0f;
+    s.baseEnabled = baseOv->hasLightShafts ? baseOv->lightShafts : defOn;
+    s.basePower = baseOv->hasLightShaftsPower ? baseOv->lightShaftsPower : defPow;
+    s.baseDistance = baseOv->hasLightShaftsDistance ? baseOv->lightShaftsDistance : defDist;
+    s.baseFalloff = baseOv->hasLightShaftsFalloff ? baseOv->lightShaftsFalloff : defFall;
+    return s;
+}
+
+void ApplyShaftsMaskToOverride(const LightSectionEditMask &mask, const LightShaftsUiState &s,
+                               const EditorEmitterLightOverride *baseOv,
+                               EditorEmitterLightOverride &ov, bool &changed)
+{
+    if ((mask.edited | mask.reset) == 0u)
+    {
+        return;
+    }
+    const bool bHas = baseOv != nullptr && baseOv->hasLightShafts;
+    const bool bHasPow = baseOv != nullptr && baseOv->hasLightShaftsPower;
+    const bool bHasDist = baseOv != nullptr && baseOv->hasLightShaftsDistance;
+    const bool bHasFall = baseOv != nullptr && baseOv->hasLightShaftsFalloff;
+    AssignEmitterField(mask, 1u, s.enabled, bHas, ov.hasLightShafts, ov.lightShafts);
+    AssignEmitterField(mask, 2u, s.power, bHasPow, ov.hasLightShaftsPower, ov.lightShaftsPower);
+    AssignEmitterField(mask, 4u, s.distance, bHasDist, ov.hasLightShaftsDistance,
+                       ov.lightShaftsDistance);
+    AssignEmitterField(mask, 8u, s.falloff, bHasFall, ov.hasLightShaftsFalloff,
+                       ov.lightShaftsFalloff);
+    changed = true;
+}
+
+HeatHazeUiState MakeEmitterHeatHazeUiState(const EditorEmitterLightOverride &ov,
+                                           const EditorEmitterLightOverride *baseOv)
+{
+    HeatHazeUiState s;
+    s.enabled = ov.heatHaze;
+    s.strength = ov.heatHazeStrength;
+    s.radius = ov.heatHazeRadius;
+    s.height = ov.heatHazeHeight;
+    s.showChildren = ov.heatHaze;
+    if (baseOv == nullptr)
+    {
+        return s;
+    }
+    s.hasBase = true;
+    s.baseEnabled = baseOv->hasHeatHaze && baseOv->heatHaze;
+    s.baseStrength = baseOv->hasHeatHazeStrength ? baseOv->heatHazeStrength : 1.0f;
+    s.baseRadius = baseOv->hasHeatHazeRadius ? baseOv->heatHazeRadius : 0.75f;
+    s.baseHeight = baseOv->hasHeatHazeHeight ? baseOv->heatHazeHeight : 1.5f;
+    return s;
+}
+
+void ApplyHeatHazeMaskToOverride(const LightSectionEditMask &mask, const HeatHazeUiState &s,
+                                 const EditorEmitterLightOverride *baseOv,
+                                 EditorEmitterLightOverride &ov, bool &changed)
+{
+    if ((mask.edited | mask.reset) == 0u)
+    {
+        return;
+    }
+    if ((mask.edited & 1u) != 0u)
+    {
+        ov.heatHaze = s.enabled;
+        ov.hasHeatHaze = s.enabled;
+    }
+    else if ((mask.reset & 1u) != 0u)
+    {
+        ov.heatHaze = s.enabled;
+        ov.hasHeatHaze = baseOv != nullptr && baseOv->hasHeatHaze;
+    }
+    const bool bHasStr = baseOv != nullptr && baseOv->hasHeatHazeStrength;
+    const bool bHasRad = baseOv != nullptr && baseOv->hasHeatHazeRadius;
+    const bool bHasHgt = baseOv != nullptr && baseOv->hasHeatHazeHeight;
+    AssignEmitterField(mask, 2u, s.strength, bHasStr, ov.hasHeatHazeStrength, ov.heatHazeStrength);
+    AssignEmitterField(mask, 4u, s.radius, bHasRad, ov.hasHeatHazeRadius, ov.heatHazeRadius);
+    AssignEmitterField(mask, 8u, s.height, bHasHgt, ov.hasHeatHazeHeight, ov.heatHazeHeight);
+    changed = true;
+}
+
+void DrawEmitterSpotFields(EditorEmitterLightOverride &ov, const EditorEmitterLightOverride *baseOv,
+                           float camYaw, float camPitch, bool &changed)
 {
     bool spReset = false;
     if (EditorGuiCheckbox("emitter_light.spot", &ov.spot,
@@ -6462,52 +6730,52 @@ void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitter
         changed = true;
     }
 
-    if (ov.spot)
+    if (!ov.spot)
     {
-        if (!ov.groupEdit)
-        {
-            if (EditorGuiVec3Input("emitter_light.dir", ov.dir, 0.05f, { false, true }))
-            {
-                NormalizeVec3(ov.dir);
-                ov.hasDir = true;
-                changed = true;
-            }
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                                 std::round(kEditorGuiLabelWidth * EditorGuiScale()));
-            if (ImGui::Button("Aim along camera view",
-                              ImVec2(EditorGuiFitButtonWidth("Aim along camera view"), 0.0f)))
-            {
-                const float cp = std::cos(camPitch);
-                ov.dir[0] = cp * std::cos(camYaw);
-                ov.dir[1] = cp * std::sin(camYaw);
-                ov.dir[2] = std::sin(camPitch);
-                ov.hasDir = true;
-                changed = true;
-            }
-            ImGui::Spacing();
-        }
-        else
-        {
-            ImGui::TextDisabled("direction: geometry faces it; group sets angles only");
-        }
-
-        if (EditorGuiSliderFloat("emitter_light.angle_inner", &ov.angleInner, 0.0f, 90.0f,
-                                 { false, true, nullptr, "%.1f" }))
-        {
-            ov.angleOuter = std::max(ov.angleOuter, ov.angleInner);
-            ov.hasAngles = true;
-            changed = true;
-        }
-        if (EditorGuiSliderFloat("emitter_light.angle_outer", &ov.angleOuter, 0.0f, 90.0f,
-                                 { false, true, nullptr, "%.1f" }))
-        {
-            ov.angleInner = std::min(ov.angleInner, ov.angleOuter);
-            ov.hasAngles = true;
-            changed = true;
-        }
+        return;
     }
 
-    DrawEmitterForceRasterizeRow(ov, baseOv, changed);
+    if (!ov.groupEdit)
+    {
+        if (EditorGuiVec3Input("emitter_light.dir", ov.dir, 0.05f, { false, true }))
+        {
+            NormalizeVec3(ov.dir);
+            ov.hasDir = true;
+            changed = true;
+        }
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                             std::round(kEditorGuiLabelWidth * EditorGuiScale()));
+        if (ImGui::Button("Aim along camera view",
+                          ImVec2(EditorGuiFitButtonWidth("Aim along camera view"), 0.0f)))
+        {
+            const float cp = std::cos(camPitch);
+            ov.dir[0] = cp * std::cos(camYaw);
+            ov.dir[1] = cp * std::sin(camYaw);
+            ov.dir[2] = std::sin(camPitch);
+            ov.hasDir = true;
+            changed = true;
+        }
+        ImGui::Spacing();
+    }
+    else
+    {
+        ImGui::TextDisabled("direction: geometry faces it; group sets angles only");
+    }
+
+    if (EditorGuiSliderFloat("emitter_light.angle_inner", &ov.angleInner, 0.0f, 90.0f,
+                             { false, true, nullptr, "%.1f" }))
+    {
+        ov.angleOuter = std::max(ov.angleOuter, ov.angleInner);
+        ov.hasAngles = true;
+        changed = true;
+    }
+    if (EditorGuiSliderFloat("emitter_light.angle_outer", &ov.angleOuter, 0.0f, 90.0f,
+                             { false, true, nullptr, "%.1f" }))
+    {
+        ov.angleInner = std::min(ov.angleInner, ov.angleOuter);
+        ov.hasAngles = true;
+        changed = true;
+    }
 }
 
 void DrawEmitterEnabledField(EditorEmitterLightOverride &ov,
@@ -6544,15 +6812,33 @@ void EditorApp::DrawEmitterControlsForSelected()
         groupEdit ? ov.name : (ov.name + "#" + std::to_string(light.emitterUniqueID));
     const EditorEmitterLightOverride *baseOv =
         FindBaselineOverrideForKey(m_baselineEmitterOverrides, baselineKey);
+    const EditorGeneratedLightBase *genBase = nullptr;
+    for (const EditorGeneratedLightBase &candidate : m_generatedLightBases)
+    {
+        if (candidate.uniqueID == light.emitterUniqueID && candidate.name == light.className)
+        {
+            genBase = &candidate;
+            break;
+        }
+    }
 
     bool changed = false;
     DrawEmitterEnabledField(ov, baseOv, changed);
-    DrawEmitterRadiusField(light, ov, baseOv, changed);
-    DrawEmitterIntensityField(ov, baseOv, changed);
     DrawEmitterOffsetField(ov, baseOv, changed);
+    DrawEmitterRadiusField(light, ov, baseOv, changed);
+    DrawEmitterIntensityField(light, ov, baseOv, changed);
     DrawEmitterColorField(ov, baseOv, changed);
     DrawEmitterStyleField(ov, baseOv, changed);
-    DrawEmitterSpotAndFlags(ov, baseOv, m_cameraYaw, m_cameraPitch, changed);
+    DrawEmitterSpotFields(ov, baseOv, m_cameraYaw, m_cameraPitch, changed);
+    {
+        LightShaftsUiState ls = MakeEmitterShaftsUiState(ov, baseOv, genBase);
+        ApplyShaftsMaskToOverride(DrawLightShaftsSection(ls), ls, baseOv, ov, changed);
+    }
+    {
+        HeatHazeUiState hh = MakeEmitterHeatHazeUiState(ov, baseOv);
+        ApplyHeatHazeMaskToOverride(DrawHeatHazeSection(hh), hh, baseOv, ov, changed);
+    }
+    DrawEmitterForceRasterizeRow(ov, baseOv, changed);
     if (changed)
     {
         ApplyEntityEmitterEdit(m_selectedLight, ov);
@@ -6595,6 +6881,40 @@ bool EditorApp::DrawMultiEmitterBasicFields(const std::vector<int32_t> &emitterI
         return true;
     }
 
+    bool hoVal = agg.hasOffset;
+    if (EditorGuiCheckbox("light.has_offset", &hoVal,
+                          { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                            agg.mixedHasOffset }))
+    {
+        ApplyMultiEmitterOverrideBatch(
+            emitterIndices, ovs, [hoVal](EditorEmitterLightOverride &ov) { ov.hasOffset = hoVal; });
+        return true;
+    }
+
+    if (agg.anyHasOffset)
+    {
+        float offVal[3] = { agg.offset[0], agg.offset[1], agg.offset[2] };
+        uint8_t editedOffsetAxes = 0;
+        if (EditorGuiVec3Input("light.offset", offVal, 1.0f,
+                               { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                                 agg.mixedOffsetAxes != 0, agg.mixedOffsetAxes, &editedOffsetAxes }) &&
+            editedOffsetAxes != 0)
+        {
+            ApplyMultiEmitterOverrideBatch(
+                emitterIndices, ovs, [editedOffsetAxes, &offVal](EditorEmitterLightOverride &ov) {
+                    ov.hasOffset = true;
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        if ((editedOffsetAxes & uint8_t(1u << axis)) != 0)
+                        {
+                            ov.offset[axis] = offVal[axis];
+                        }
+                    }
+                });
+            return true;
+        }
+    }
+
     float radiusVal = agg.radius;
     if (EditorGuiSliderFloat("emitter_light.light_radius", &radiusVal, 0.0f, 10.0f,
                              { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
@@ -6609,36 +6929,15 @@ bool EditorApp::DrawMultiEmitterBasicFields(const std::vector<int32_t> &emitterI
     }
 
     float intVal = agg.intensity;
-    if (EditorGuiSliderFloat("emitter_light.light_intensity", &intVal, 0.0f, 100.0f,
-                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
-                               agg.mixedIntensity }))
+    if (EditorGuiLightPowerSlider("emitter_light.light_intensity", &intVal,
+                                  { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                                    agg.mixedIntensity }))
     {
         ApplyMultiEmitterOverrideBatch(emitterIndices, ovs,
                                        [intVal](EditorEmitterLightOverride &ov) {
                                            ov.hasIntensity = true;
                                            ov.intensity = intVal;
                                        });
-        return true;
-    }
-
-    float offVal[3] = { agg.offset[0], agg.offset[1], agg.offset[2] };
-    uint8_t editedOffsetAxes = 0;
-    if (EditorGuiVec3Input("emitter_light.light_offset", offVal, 1.0f,
-                           { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                             agg.mixedOffsetAxes != 0, agg.mixedOffsetAxes, &editedOffsetAxes }) &&
-        editedOffsetAxes != 0)
-    {
-        ApplyMultiEmitterOverrideBatch(
-            emitterIndices, ovs, [editedOffsetAxes, &offVal](EditorEmitterLightOverride &ov) {
-                ov.hasOffset = true;
-                for (int axis = 0; axis < 3; ++axis)
-                {
-                    if ((editedOffsetAxes & uint8_t(1u << axis)) != 0)
-                    {
-                        ov.offset[axis] = offVal[axis];
-                    }
-                }
-            });
         return true;
     }
 
@@ -6742,6 +7041,37 @@ bool EditorApp::DrawMultiEmitterSpotAndRasterFields(const std::vector<int32_t> &
         }
     }
 
+    return DrawMultiEmitterEffectsAndRasterFields(emitterIndices, ovs, agg);
+}
+
+bool EditorApp::DrawMultiEmitterEffectsAndRasterFields(const std::vector<int32_t> &emitterIndices,
+                                                       std::vector<EditorEmitterLightOverride> &ovs,
+                                                       const MultiEmitterAggregate &agg)
+{
+    LightShaftsUiState lsState = MakeMultiShaftsUiState(agg);
+    const LightSectionEditMask lsMask = DrawLightShaftsSection(lsState);
+    if (lsMask.edited != 0u)
+    {
+        ApplyMultiEmitterOverrideBatch(
+            emitterIndices, ovs, [&lsMask, &lsState](EditorEmitterLightOverride &ov) {
+                bool dummy = false;
+                ApplyShaftsMaskToOverride(lsMask, lsState, nullptr, ov, dummy);
+            });
+        return true;
+    }
+
+    HeatHazeUiState hhState = MakeMultiHeatHazeUiState(agg);
+    const LightSectionEditMask hhMask = DrawHeatHazeSection(hhState);
+    if (hhMask.edited != 0u)
+    {
+        ApplyMultiEmitterOverrideBatch(
+            emitterIndices, ovs, [&hhMask, &hhState](EditorEmitterLightOverride &ov) {
+                bool dummy = false;
+                ApplyHeatHazeMaskToOverride(hhMask, hhState, nullptr, ov, dummy);
+            });
+        return true;
+    }
+
     bool frVal = agg.forceRasterize;
     if (EditorGuiCheckbox("emitter_light.force_rasterize", &frVal,
                           { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
@@ -6824,7 +7154,6 @@ void EditorApp::CollectMultiLightEditTargets(MultiLightEditTargets &outTargets)
         else
         {
             outTargets.directLightPtrs.push_back(&l);
-            outTargets.directSceneLightPtrs.push_back(&l);
         }
     }
 
@@ -6838,7 +7167,6 @@ void EditorApp::CollectMultiLightEditTargets(MultiLightEditTargets &outTargets)
         outTargets.constPtrs.push_back(&l);
         outTargets.isCustomFlags.push_back(true);
         outTargets.directLightPtrs.push_back(&l);
-        outTargets.customLightPtrs.push_back(&l);
     }
 }
 
@@ -6974,30 +7302,20 @@ bool EditorApp::DrawMultiLightBasicFields(const MultiLightAggregate &agg,
 bool EditorApp::DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg,
                                                   const MultiLightEditTargets &targets)
 {
-    const float intensityScale = agg.allCustom ? kEditorCustomLightIntensityUnits : 1.0f;
-    float intUi = agg.intensity / intensityScale;
-    const char *intLabel = agg.allCustom ? "light.intensity" : "light.power";
-    const char *intFmt = agg.allCustom ? "%.2f" : "%.0f";
-    if (EditorGuiSliderFloat(intLabel, &intUi, 0.0f, agg.allCustom ? 100.0f : 2000.0f,
-                             { false, true, nullptr, intFmt, nullptr, {}, nullptr, false,
-                               agg.mixedIntensity }))
+    float powerUi = EditorLightIntensityToPower(agg.intensity);
+    if (EditorGuiLightPowerSlider("light.power", &powerUi,
+                                  { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                                    agg.mixedIntensity }))
     {
-        const float newIntensity = intUi * intensityScale;
+        const float newIntensity = EditorLightPowerToIntensity(powerUi);
         ApplyBatchLightIntensity(targets.directLightPtrs, newIntensity);
         ApplyEmitterFieldBatch(
             targets.emitterIndices,
-            [this, newIntensity](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *b) {
-                if (b == nullptr)
-                {
-                    return;
-                }
-                const float gain = ov.hasColor ? 1.0f : b->baseGain;
-                const float denom = gain * std::max(0.0f, m_settings.globalLightMult) *
-                                    std::max(0.0f, m_settings.brightness) * 10.0f;
-                if (denom > 1e-6f)
+            [powerUi](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *b) {
+                if (b != nullptr && b->baseGain > 1e-6f)
                 {
                     ov.hasIntensity = true;
-                    ov.intensity = newIntensity / denom;
+                    ov.intensity = powerUi / b->baseGain;
                 }
             });
         return true;
@@ -7054,58 +7372,52 @@ bool EditorApp::DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg
 namespace
 {
 
-bool DrawCustomLightShaftFields(const MultiLightAggregate &agg,
-                                const std::vector<EditorLight *> &customLightPtrs)
+void ApplyShaftsMaskToDirectLights(const LightSectionEditMask &mask, const LightShaftsUiState &s,
+                                   const std::vector<EditorLight *> &lights)
 {
-    if (customLightPtrs.empty())
+    if ((mask.edited & 1u) != 0u)
     {
-        return false;
+        ApplyBatchLightShafts(lights, s.enabled);
     }
+    if ((mask.edited & 2u) != 0u)
+    {
+        ApplyBatchLightShaftsPower(lights, s.power);
+    }
+    if ((mask.edited & 4u) != 0u)
+    {
+        ApplyBatchLightShaftsDistance(lights, s.distance);
+    }
+    if ((mask.edited & 8u) != 0u)
+    {
+        ApplyBatchLightShaftsFalloff(lights, s.falloff);
+    }
+}
 
-    bool lsVal = agg.lightShafts;
-    if (EditorGuiCheckbox("light.shafts", &lsVal,
-                          { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                            agg.mixedLightShafts }))
+void ApplyHeatHazeMaskToDirectLights(const LightSectionEditMask &mask, const HeatHazeUiState &s,
+                                     const std::vector<EditorLight *> &lights)
+{
+    if ((mask.edited & 1u) != 0u)
     {
-        ApplyBatchLightShafts(customLightPtrs, lsVal);
-        return true;
+        ApplyBatchLightHeatHaze(lights, s.enabled);
     }
-    if (!agg.anyLightShafts)
+    if ((mask.edited & 2u) != 0u)
     {
-        return false;
+        ApplyBatchLightHeatHazeStrength(lights, s.strength);
     }
-
-    float pVal = agg.lightShaftsPower;
-    if (EditorGuiSliderFloat("light.shafts_power", &pVal, 0.0f, 16.0f,
-                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
-                               agg.mixedLightShaftsPower }))
+    if ((mask.edited & 4u) != 0u)
     {
-        ApplyBatchLightShaftsPower(customLightPtrs, pVal);
-        return true;
+        ApplyBatchLightHeatHazeRadius(lights, s.radius);
     }
-    float dVal = agg.lightShaftsDistance;
-    if (EditorGuiSliderFloat("light.shafts_distance", &dVal, 0.0f, 25.0f,
-                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
-                               agg.mixedLightShaftsDistance }))
+    if ((mask.edited & 8u) != 0u)
     {
-        ApplyBatchLightShaftsDistance(customLightPtrs, dVal);
-        return true;
+        ApplyBatchLightHeatHazeHeight(lights, s.height);
     }
-    float fVal = agg.lightShaftsFalloff;
-    if (EditorGuiSliderFloat("light.shafts_falloff", &fVal, 0.0f, 4.0f,
-                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
-                               agg.mixedLightShaftsFalloff }))
-    {
-        ApplyBatchLightShaftsFalloff(customLightPtrs, fVal);
-        return true;
-    }
-    return false;
 }
 
 } // namespace
 
-bool EditorApp::DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
-                                                 const MultiLightEditTargets &targets)
+bool EditorApp::DrawMultiLightSpotFields(const MultiLightAggregate &agg,
+                                         const MultiLightEditTargets &targets)
 {
     if (!agg.anySpot)
     {
@@ -7175,64 +7487,56 @@ bool EditorApp::DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
         return true;
     }
 
-    return DrawCustomLightShaftFields(agg, targets.customLightPtrs);
+    return false;
 }
 
-namespace
+bool EditorApp::DrawMultiLightEffectsFields(const MultiLightAggregate &agg,
+                                            const MultiLightEditTargets &targets)
 {
-
-bool DrawMultiLightHeatHazeFields(const MultiLightAggregate &agg,
-                                  const std::vector<EditorLight *> &directLightPtrs)
-{
-    if (directLightPtrs.empty())
+    LightShaftsUiState lsState = MakeMultiShaftsUiState(agg);
+    const LightSectionEditMask lsMask = DrawLightShaftsSection(lsState);
+    if (lsMask.edited != 0u)
     {
-        return false;
+        ApplyShaftsMaskToDirectLights(lsMask, lsState, targets.directLightPtrs);
+        ApplyEmitterFieldBatch(
+            targets.emitterIndices,
+            [&lsMask, &lsState](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *) {
+                bool dummy = false;
+                ApplyShaftsMaskToOverride(lsMask, lsState, nullptr, ov, dummy);
+            });
+        return true;
     }
 
-    bool hhVal = agg.heatHaze;
-    if (EditorGuiCheckbox("light.heat_haze", &hhVal,
+    HeatHazeUiState hhState = MakeMultiHeatHazeUiState(agg);
+    const LightSectionEditMask hhMask = DrawHeatHazeSection(hhState);
+    if (hhMask.edited != 0u)
+    {
+        ApplyHeatHazeMaskToDirectLights(hhMask, hhState, targets.directLightPtrs);
+        ApplyEmitterFieldBatch(
+            targets.emitterIndices,
+            [&hhMask, &hhState](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *) {
+                bool dummy = false;
+                ApplyHeatHazeMaskToOverride(hhMask, hhState, nullptr, ov, dummy);
+            });
+        return true;
+    }
+
+    bool frVal = agg.forceRasterize;
+    if (EditorGuiCheckbox("light.force_rasterize", &frVal,
                           { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                            agg.mixedHeatHaze }))
+                            agg.mixedForceRasterize }))
     {
-        ApplyBatchLightHeatHaze(directLightPtrs, hhVal);
-        return true;
-    }
-    if (!agg.anyHeatHaze)
-    {
-        return false;
-    }
-
-    float hsVal = agg.heatHazeStrength;
-    if (EditorGuiSliderFloat("light.heat_haze_strength", &hsVal, 0.0f, 8.0f,
-                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
-                               agg.mixedHeatHazeStrength }))
-    {
-        ApplyBatchLightHeatHazeStrength(directLightPtrs, hsVal);
-        return true;
-    }
-
-    float hrVal = agg.heatHazeRadius;
-    if (EditorGuiSliderFloat("light.heat_haze_radius", &hrVal, 0.05f, 10.0f,
-                             { false, true, nullptr, "%.2f m", nullptr, {}, nullptr, false,
-                               agg.mixedHeatHazeRadius }))
-    {
-        ApplyBatchLightHeatHazeRadius(directLightPtrs, hrVal);
-        return true;
-    }
-
-    float hhtVal = agg.heatHazeHeight;
-    if (EditorGuiSliderFloat("light.heat_haze_height", &hhtVal, 0.1f, 10.0f,
-                             { false, true, nullptr, "%.2f m", nullptr, {}, nullptr, false,
-                               agg.mixedHeatHazeHeight }))
-    {
-        ApplyBatchLightHeatHazeHeight(directLightPtrs, hhtVal);
+        ApplyBatchLightForceRasterize(targets.directLightPtrs, frVal);
+        ApplyEmitterFieldBatch(
+            targets.emitterIndices,
+            [frVal](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *) {
+                ov.forceRasterize = frVal;
+            });
         return true;
     }
 
     return false;
 }
-
-} // namespace
 
 void EditorApp::DrawMultiSelectedLightsInspector()
 {
@@ -7301,26 +7605,9 @@ void EditorApp::DrawMultiSelectedLightsInspector()
         return;
     }
 
-    if (DrawMultiLightSpotAndShaftFields(agg, targets) ||
-        DrawMultiLightHeatHazeFields(agg, targets.directLightPtrs))
+    if (DrawMultiLightSpotFields(agg, targets) || DrawMultiLightEffectsFields(agg, targets))
     {
         return;
-    }
-
-    if ((agg.mapEntityCount + agg.emitterCount) > 0)
-    {
-        bool frVal = agg.forceRasterize;
-        if (EditorGuiCheckbox("light.force_rasterize", &frVal,
-                              { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                                agg.mixedForceRasterize }))
-        {
-            ApplyBatchLightForceRasterize(targets.directSceneLightPtrs, frVal);
-            ApplyEmitterFieldBatch(
-                targets.emitterIndices,
-                [frVal](EditorEmitterLightOverride &ov, const EditorGeneratedLightBase *) {
-                    ov.forceRasterize = frVal;
-                });
-        }
     }
 }
 
@@ -7380,7 +7667,7 @@ void EditorApp::DrawSelectedMapEntityLightSection(EditorLight &light, const Edit
         }
     }
     const EditorLight before = light;
-    DrawEntityLightFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
+    DrawDirectLightInspectorFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
     if (m_mapLightGroupEdit && !light.className.empty() && !(light == before))
     {
         PropagateMapLightClassEdit(m_scene, m_scene.lights, size_t(m_selectedLight), before);
@@ -7534,12 +7821,7 @@ void EditorApp::DrawLightEditorCustomTab()
         BaselineCustomLightAt(m_selectedCustomLight, m_customLights, m_baselineCustomLights);
 
     ImGui::PushID(m_selectedCustomLight);
-    if (DrawLightCommonFields(light, base, true))
-    {
-        light.cluster = ResolveEditorLightCluster(m_scene, light.position);
-    }
-    DrawSpotLightFields(light, base, true, m_cameraYaw, m_cameraPitch);
-    DrawLightHeatHazeControls(light, base);
+    DrawDirectLightInspectorFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
     ImGui::PopID();
 }
 
