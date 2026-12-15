@@ -13089,6 +13089,87 @@ bool TestUniformFullTextureEmissivePipeline()
            VerifyUniformEmissiveYamlRoundTrip();
 }
 
+bool TestEditorEscapeDismissesActiveWindowWithoutExiting()
+{
+    EditorEscapeState stacked;
+    stacked.hasOpenPopup = true;
+    stacked.hasModalPrompt = true;
+    stacked.openLevelDialog = true;
+    stacked.openModDialog = true;
+    stacked.aiTextureDialog = true;
+    stacked.decorBrowseDialog = true;
+    stacked.textureBrowser = true;
+    stacked.sceneLoaded = true;
+    stacked.choosingMode = true;
+    stacked.activePlacement = true;
+    stacked.activeMarquee = true;
+    stacked.activeDrag = true;
+    stacked.wantsTextInput = true;
+    stacked.showPanel = true;
+
+    struct PeelStep
+    {
+        bool EditorEscapeState::*field;
+        EditorEscapeAction expected;
+        const char *label;
+    };
+    static constexpr PeelStep kPeelSteps[] = {
+        { &EditorEscapeState::hasOpenPopup, EditorEscapeAction::CloseTopPopup, "popup over all" },
+        { &EditorEscapeState::hasModalPrompt, EditorEscapeAction::DismissModalPrompt,
+          "modal prompt over dialogs" },
+        { &EditorEscapeState::openLevelDialog, EditorEscapeAction::CloseOpenLevelDialog,
+          "open level over open mod/chooser" },
+        { &EditorEscapeState::openModDialog, EditorEscapeAction::CloseOpenModDialog,
+          "open mod over ai/chooser" },
+        { &EditorEscapeState::aiTextureDialog, EditorEscapeAction::CloseAiTextureDialog,
+          "ai dialog over decor/chooser" },
+        { &EditorEscapeState::decorBrowseDialog, EditorEscapeAction::CloseDecorBrowseDialog,
+          "decor browse over tex browser" },
+        { &EditorEscapeState::textureBrowser, EditorEscapeAction::CloseTextureBrowser,
+          "texture browser over chooser" },
+        { &EditorEscapeState::choosingMode, EditorEscapeAction::DismissModeChooser,
+          "mode chooser dismissed instead of exiting" },
+        { &EditorEscapeState::activePlacement, EditorEscapeAction::CancelPlacement,
+          "placement cancelled before marquee/drag" },
+        { &EditorEscapeState::activeMarquee, EditorEscapeAction::CancelMarquee,
+          "marquee cancelled before drag/panel" },
+        { &EditorEscapeState::activeDrag, EditorEscapeAction::CancelActiveDrag,
+          "drag cancelled before text input/panel" },
+        { &EditorEscapeState::wantsTextInput, EditorEscapeAction::CancelActiveTextInput,
+          "text input cancelled before hiding panel" },
+        { &EditorEscapeState::showPanel, EditorEscapeAction::HideInspectorPanel,
+          "inspector panel hidden cleanly" },
+    };
+
+    for (const PeelStep &step : kPeelSteps)
+    {
+        if (!Check(ResolveEditorEscapeAction(stacked) == step.expected, step.label))
+        {
+            return false;
+        }
+        stacked.*(step.field) = false;
+    }
+
+    if (!Check(ResolveEditorEscapeAction(stacked) == EditorEscapeAction::None,
+               "fly mode with no active windows returns None"))
+    {
+        return false;
+    }
+
+    EditorEscapeState emptyScene;
+    emptyScene.sceneLoaded = false;
+    emptyScene.emptySceneChooserVisible = true;
+    if (!Check(ResolveEditorEscapeAction(emptyScene) ==
+                   EditorEscapeAction::DismissEmptySceneChooser,
+               "empty scene chooser hides on Escape instead of exiting"))
+    {
+        return false;
+    }
+    emptyScene.emptySceneChooserVisible = false;
+    return Check(ResolveEditorEscapeAction(emptyScene) == EditorEscapeAction::None,
+                 "hidden empty scene chooser returns None on further Escape");
+}
+
 bool VerifyUnifiedLightPowerConversionAndYaml()
 {
     EditorLight mapLight;
@@ -13757,6 +13838,7 @@ int main()
         TestRootBodyHangingArmCutKeepsLargerTorso,
         TestDismemberPresetAndCutClipboard,
         TestEditorFieldCatalogAndLocalization,
+        TestEditorEscapeDismissesActiveWindowWithoutExiting,
         TestCompoundDtalDirectionalMerge,
         TestCastAreaLightDisablesNestedDtalSettings,
         TestMapLightGroupEditAllProperties,

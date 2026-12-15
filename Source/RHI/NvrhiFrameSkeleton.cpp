@@ -31,6 +31,7 @@
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtIndirectPass.h"
 #include "RhiIdTech8GiPass.h"
+#include "RhiWaterCausticsPass.h"
 #include "RhiRtPrimaryPass.h"
 #include "RhiRtReflRefrPass.h"
 #include "RhiShadowMapPass.h"
@@ -2441,6 +2442,45 @@ void NvrhiFrameSkeleton::RecordSurfaceStainUpdate(nvrhi::ICommandList *commandLi
     surfaceStainPass->Update(commandList, upd);
 }
 
+void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
+                                             uint32_t frameIndex,
+                                             const SkyFrameInputs &sky,
+                                             const RhiRtPrimaryPass::VertexData &passVertexData)
+{
+    if (waterCausticsPass == nullptr || !waterCausticsPass->IsCreated())
+    {
+        return;
+    }
+
+    if (sky.disableRayTracedGeometry || accelStructs == nullptr || worldUniformBuffer == nullptr ||
+        sky.framebuffers == nullptr || sky.width == 0u || sky.height == 0u)
+    {
+        waterCausticsPass->SkipFrame(commandList, frameIndex);
+        return;
+    }
+
+    const ASManager *asMgr = accelStructs->GetASManager();
+    const LiquidWaveBuildResult *waveBuild = nullptr;
+    if (asMgr != nullptr && asMgr->GetStaticCollector() != nullptr)
+    {
+        waveBuild = &asMgr->GetStaticCollector()->GetLiquidWaveBuildResult();
+    }
+
+    RhiWaterCausticsPass::RenderInputs inputs;
+    inputs.topLevel = accelStructs->GetTopLevel(frameIndex);
+    inputs.uniformBuffer = worldUniformBuffer.Get();
+    inputs.vertexData = passVertexData;
+    inputs.framebuffers = sky.framebuffers;
+    inputs.pWaveBuild = waveBuild;
+    inputs.staticGeneration = accelStructs->GetStaticGeneration();
+    inputs.pLiquidWavePass = liquidWavePass;
+    inputs.settings = sky.waterCaustics;
+    inputs.width = sky.width;
+    inputs.height = sky.height;
+
+    waterCausticsPass->Render(commandList, frameIndex, inputs);
+}
+
 void NvrhiFrameSkeleton::RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList,
                                                          uint32_t frameIndex,
                                                          const SkyFrameInputs &sky,
@@ -3616,6 +3656,8 @@ bool NvrhiFrameSkeleton::RecordParallelTracedFrame(const Swapchain *pSwapchain,
         commandList, frameIndex, sky, state.godRaysParams,
         !state.wantAsyncSsdo && state.godRaysReflectionsPending);
 
+    RecordWaterCaustics(commandList, frameIndex, sky, state.passVertexData);
+
     if (rtComposePass != nullptr && sky.tonemapping != nullptr && sky.uniform != nullptr)
     {
         sky.tonemapping->PrepareExposureParams(frameIndex, sky.uniform, sky.exposureBias, sky.tonemapPower,
@@ -4245,6 +4287,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
 
         RecordGradientReprojectIfEnabled(commandList, frameIndex, sky, uniform, filterEnabled);
         RecordDirectAndIndirectPasses(commandList, frameIndex, sky, uniform, passVertexData, filterEnabled);
+
+        RecordWaterCaustics(commandList, frameIndex, sky, passVertexData);
 
         // The host-only exposure parameters of the traced frame: the compose chain's histogram and
         // average passes write the curve the prepare-final consumes in the same frame, and their
@@ -5068,6 +5112,11 @@ void NvrhiFrameSkeleton::ReleaseOptionalEffectTargets()
     if (idTech8GiPass != nullptr)
     {
         idTech8GiPass->ReleaseTargets();
+    }
+
+    if (waterCausticsPass != nullptr)
+    {
+        waterCausticsPass->ReleaseTargets();
     }
 }
 

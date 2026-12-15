@@ -582,6 +582,13 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.reflectRefract.glassShadows = 1;
     out.reflectRefract.glassParticles = 1;
     out.reflectRefract.portalNormalTwirl = 1;
+    out.reflectRefract.causticsConfigured = QR_TRUE;
+    out.reflectRefract.causticsEnabled = settings.causticsEnabled ? QR_TRUE : QR_FALSE;
+    out.reflectRefract.causticsIntensity = settings.causticsIntensity;
+    out.reflectRefract.causticsReflectedIntensity = settings.causticsReflectedIntensity;
+    out.reflectRefract.causticsScale = settings.causticsScale;
+    out.reflectRefract.causticsDispersion = settings.causticsDispersion;
+    out.reflectRefract.causticsMaxDistance = settings.causticsMaxDistance * kEditorUnitsPerMeter;
 
     // The texture block is handed over so a material can author its own emission blend,
     // and it repeats what the renderer falls back to when the block is absent, except for
@@ -1177,6 +1184,11 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_water_normstren", &EditorRenderSettings::waterNormalStrength },
         { "rt_water_normsharp", &EditorRenderSettings::waterNormalSharpness },
         { "rt_water_scale", &EditorRenderSettings::waterScale },
+        { "rt_caustics_intensity", &EditorRenderSettings::causticsIntensity },
+        { "rt_caustics_reflected", &EditorRenderSettings::causticsReflectedIntensity },
+        { "rt_caustics_scale", &EditorRenderSettings::causticsScale },
+        { "rt_caustics_dispersion", &EditorRenderSettings::causticsDispersion },
+        { "rt_caustics_max_distance", &EditorRenderSettings::causticsMaxDistance },
         { "m_yaw", &EditorRenderSettings::mouseYaw },
         { "m_pitch", &EditorRenderSettings::mousePitch },
         { "rt_light_shafts_intensity", &EditorRenderSettings::lightShaftsIntensity },
@@ -1259,6 +1271,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_async_compute", &EditorRenderSettings::asyncCompute },
         { "rt_framegen_async", &EditorRenderSettings::frameGenAsync },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
+        { "rt_caustics", &EditorRenderSettings::causticsEnabled },
     };
     for (const auto &entry : kBoolBindings)
     {

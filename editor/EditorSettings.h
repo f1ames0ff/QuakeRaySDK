@@ -169,6 +169,12 @@ struct EditorRenderSettings
     float waterScale = 1.0f;
     float waterColor[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
     float acidColor[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+    bool causticsEnabled = true;
+    float causticsIntensity = 1.0f;
+    float causticsReflectedIntensity = 1.0f;
+    float causticsScale = 1.0f;
+    float causticsDispersion = 1.0f;
+    float causticsMaxDistance = 12.0f;
 
     // Materials. gl_vidsdl.c fills QrDrawFrameTexturesParams from these cvars, and the panel
     // authors none of them, so the value is read from the game config and only falls back to

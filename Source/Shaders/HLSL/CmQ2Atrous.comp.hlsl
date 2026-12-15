@@ -71,12 +71,15 @@
 #define DESC_SET_FRAMEBUFFERS 0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_IDTECH8_GI 2
+#define DESC_SET_WATER_CAUSTICS 3
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "BRDF.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Subsurface.hlsli"
 #include "IdTech8GiCompose.hlsli"
 #include "SsdoMicroOcclusion.hlsli"
+
+[[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
 [[vk::constant_id(0)]] const uint q2AtrousIteration = 0;
 
@@ -932,7 +935,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             const float metallic = mrFb.x;
             const float roughness = mrFb.y;
 
-            const float3 diffuse = filtered_hf;
+            const float4 rawCaustics = g_waterCaustics.Load(int3(ipos, 0));
+            const float3 causticsAdd = all(isfinite(rawCaustics.rgb)) ? max(rawCaustics.rgb, (float3)0.0) : (float3)0.0;
+            const float causticsMod = isfinite(rawCaustics.a) ? clamp(rawCaustics.a, -0.45, 2.0) : 0.0;
+            const float3 diffuse = max(filtered_hf * (1.0 + causticsMod) + causticsAdd, (float3)0.0);
             float3 indirect = useFg
                 ? q2LoadGiUpscaledDiffuse(regPix)
                 : q2SHToIrradiance(filtered_lf, normal);

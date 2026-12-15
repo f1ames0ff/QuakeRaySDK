@@ -19,6 +19,7 @@
 
 #include "RhiBloomPass.h"
 #include "RhiIdTech8GiPass.h"
+#include "RhiWaterCausticsPass.h"
 #include "RhiDistortionPass.h"
 #include "RhiFrameContext.h"
 #include "RhiExposureHistory.h"
@@ -1522,6 +1523,11 @@ void RhiRtComposePass::SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi)
     idTech8GiPass = pIdTech8Gi;
 }
 
+void RhiRtComposePass::SetWaterCausticsPass(RhiWaterCausticsPass *pWaterCaustics)
+{
+    waterCausticsPass = pWaterCaustics;
+}
+
 void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
 {
     distortionPass = pDistortion;
@@ -1593,6 +1599,8 @@ RhiRtComposePass::~RhiRtComposePass()
     giDiffuseDummyCleared = false;
     fallbackGiComposeSet = nullptr;
     fallbackGiComposeLayout = nullptr;
+    fallbackWaterCausticsSet = nullptr;
+    fallbackWaterCausticsLayout = nullptr;
     reactiveDummyTexture = nullptr;
 
     for (nvrhi::ComputePipelineHandle &pipeline : atrousPipelines)
@@ -1662,6 +1670,117 @@ RhiRtComposePass::~RhiRtComposePass()
     gradientReprojectShader = nullptr;
 }
 
+bool RhiRtComposePass::CreateComposeBindingLayouts()
+{
+    gradientReprojectFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT);
+    adapterFramebufferLayout =
+        CreateFramebufferLayout(device, ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT);
+    gradientImgFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_IMG_BINDINGS, GRADIENT_IMG_BINDING_COUNT);
+    gradientAtrousFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_ATROUS_BINDINGS, GRADIENT_ATROUS_BINDING_COUNT);
+    temporalFramebufferLayout =
+        CreateFramebufferLayout(device, TEMPORAL_BINDINGS, TEMPORAL_BINDING_COUNT);
+    atrousLfFramebufferLayout =
+        CreateFramebufferLayout(device, ATROUS_LF_BINDINGS, ATROUS_LF_BINDING_COUNT);
+    atrousFramebufferLayout =
+        CreateFramebufferLayout(device, ATROUS_BINDINGS, ATROUS_BINDING_COUNT);
+    interleaveFramebufferLayout =
+        CreateFramebufferLayout(device, INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT);
+    histogramFramebufferLayout =
+        CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
+    checkerboardFramebufferLayout =
+        CreateFramebufferLayout(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT);
+    prepareHdrFramebufferLayout =
+        CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
+    glassBlurFramebufferLayout =
+        CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
+    prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
+    taauFramebufferLayout = CreateTaauLayout(device);
+
+    // Set 1 for all thirteen passes: the engine's global uniform at raw binding 0
+    // (ShaderCommonHLSL.hlsli:104 spells it with BINDING_GLOBAL_UNIFORM and DESC_SET_GLOBAL_UNIFORM).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
+
+        uniformLayout = device->createBindingLayout(desc);
+    }
+
+    // The two push-constant pipelines' last layout, and its only job is the 4-byte iteration index:
+    // the pinned backend skips the item when it builds the Vulkan descriptor set layout and takes
+    // the pipeline's single VkPushConstantRange from it (vulkan-resource-bindings.cpp:90-94,
+    // :1110-1140), so the layout creates an empty descriptor set layout and no set is bound for it.
+    // RhiSkyPass uses the same shape for its raster push constants (RhiSkyPass.cpp:408-421, :1516).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_ITERATION_PUSH_SIZE));
+
+        pushConstantLayout = device->createBindingLayout(desc);
+    }
+
+    if (!CreateFallbackGiComposeLayout())
+    {
+        return false;
+    }
+
+    if (!CreateFallbackWaterCausticsLayout())
+    {
+        return false;
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_OPTICAL_CONTROL_PUSH_SIZE));
+
+        prepareFinalControlLayout = device->createBindingLayout(desc);
+    }
+
+    // Set 2 of the histogram and the average: the engine's tonemapping buffer as
+    // `RWStructuredBuffer<ShTonemapping>` at raw binding 0 (measured: `OpDecorate %tonemapping
+    // DescriptorSet 2 / Binding 0`, `type_RWStructuredBuffer_ShTonemapping`, no NonWritable).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LUM_HISTOGRAM));
+
+        tonemappingUavLayout = device->createBindingLayout(desc);
+    }
+
+    // Set 2 of the final composition: the same buffer as a read-only
+    // `StructuredBuffer<ShTonemapping>` (measured: `OpDecorate %tonemapping DescriptorSet 2 /
+    // Binding 0`, `type_StructuredBuffer_ShTonemapping`, NonWritable on the member).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LUM_HISTOGRAM));
+
+        tonemappingSrvLayout = device->createBindingLayout(desc);
+    }
+
+    // The holes: the average declares no set 0 at all and the final composition's set 3 is the
+    // LPM block the shipped blob does not reference (measured: no `DescriptorSet 3` decoration).
+    // A real, zero-item layout keeps the positions of the uniform and tonemapping sets, and the
+    // empty set below fills each position because the automatic-barrier pass dereferences every
+    // entry (vulkan-state-tracking.cpp:105). Visibility still has to be set: the validation device
+    // rejects a layout with visibility = None (validation-device.cpp:1340-1344).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+
+        emptyLayout = device->createBindingLayout(desc);
+    }
+
+    return true;
+}
+
 bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                               rhi::RhiFrameContext *pFrameContext,
                               const Tonemapping *pTonemapping,
@@ -1728,105 +1847,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     // set would fail the exact-set rule (validation-device.cpp:1855-1871), and the primary pass's
     // AllRayTracing uniform layout would leave the compute stage undeclared, so each pass owns its
     // own layout handle here.
-    gradientReprojectFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT);
-    adapterFramebufferLayout =
-        CreateFramebufferLayout(device, ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT);
-    gradientImgFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_IMG_BINDINGS, GRADIENT_IMG_BINDING_COUNT);
-    gradientAtrousFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_ATROUS_BINDINGS, GRADIENT_ATROUS_BINDING_COUNT);
-    temporalFramebufferLayout =
-        CreateFramebufferLayout(device, TEMPORAL_BINDINGS, TEMPORAL_BINDING_COUNT);
-    atrousLfFramebufferLayout =
-        CreateFramebufferLayout(device, ATROUS_LF_BINDINGS, ATROUS_LF_BINDING_COUNT);
-    atrousFramebufferLayout =
-        CreateFramebufferLayout(device, ATROUS_BINDINGS, ATROUS_BINDING_COUNT);
-    interleaveFramebufferLayout =
-        CreateFramebufferLayout(device, INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT);
-    histogramFramebufferLayout =
-        CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
-    checkerboardFramebufferLayout =
-        CreateFramebufferLayout(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT);
-    prepareHdrFramebufferLayout =
-        CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
-    glassBlurFramebufferLayout =
-        CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
-    prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
-    taauFramebufferLayout = CreateTaauLayout(device);
-
-    // Set 1 for all thirteen passes: the engine's global uniform at raw binding 0
-    // (ShaderCommonHLSL.hlsli:104 spells it with BINDING_GLOBAL_UNIFORM and DESC_SET_GLOBAL_UNIFORM).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
-
-        uniformLayout = device->createBindingLayout(desc);
-    }
-
-    // The two push-constant pipelines' last layout, and its only job is the 4-byte iteration index:
-    // the pinned backend skips the item when it builds the Vulkan descriptor set layout and takes
-    // the pipeline's single VkPushConstantRange from it (vulkan-resource-bindings.cpp:90-94,
-    // :1110-1140), so the layout creates an empty descriptor set layout and no set is bound for it.
-    // RhiSkyPass uses the same shape for its raster push constants (RhiSkyPass.cpp:408-421, :1516).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_ITERATION_PUSH_SIZE));
-
-        pushConstantLayout = device->createBindingLayout(desc);
-    }
-
-    if (!CreateFallbackGiComposeLayout())
+    if (!CreateComposeBindingLayouts())
     {
         return false;
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_OPTICAL_CONTROL_PUSH_SIZE));
-
-        prepareFinalControlLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 2 of the histogram and the average: the engine's tonemapping buffer as
-    // `RWStructuredBuffer<ShTonemapping>` at raw binding 0 (measured: `OpDecorate %tonemapping
-    // DescriptorSet 2 / Binding 0`, `type_RWStructuredBuffer_ShTonemapping`, no NonWritable).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LUM_HISTOGRAM));
-
-        tonemappingUavLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 2 of the final composition: the same buffer as a read-only
-    // `StructuredBuffer<ShTonemapping>` (measured: `OpDecorate %tonemapping DescriptorSet 2 /
-    // Binding 0`, `type_StructuredBuffer_ShTonemapping`, NonWritable on the member).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LUM_HISTOGRAM));
-
-        tonemappingSrvLayout = device->createBindingLayout(desc);
-    }
-
-    // The holes: the average declares no set 0 at all and the final composition's set 3 is the
-    // LPM block the shipped blob does not reference (measured: no `DescriptorSet 3` decoration).
-    // A real, zero-item layout keeps the positions of the uniform and tonemapping sets, and the
-    // empty set below fills each position because the automatic-barrier pass dereferences every
-    // entry (vulkan-state-tracking.cpp:105). Visibility still has to be set: the validation device
-    // rejects a layout with visibility = None (validation-device.cpp:1340-1344).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-
-        emptyLayout = device->createBindingLayout(desc);
     }
 
     // Set 4: the sampled volumetric volume at raw binding 1 and its sampler at raw binding 2
@@ -1893,11 +1916,13 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     }
 
     nvrhi::IBindingLayout *const activeGiComposeLayout = GetActiveGiComposeLayout();
+    nvrhi::IBindingLayout *const activeWaterCausticsLayout = GetActiveWaterCausticsLayout();
 
     gradientReprojectPipeline = CreateComposePipeline(device, gradientReprojectShader,
                                                       { gradientReprojectFramebufferLayout, uniformLayout });
     adapterPipeline = CreateComposePipeline(device, adapterShader,
-                                            { adapterFramebufferLayout, uniformLayout, activeGiComposeLayout });
+                                            { adapterFramebufferLayout, uniformLayout,
+                                              activeGiComposeLayout, activeWaterCausticsLayout });
     gradientImgPipeline = CreateComposePipeline(device, gradientImgShader,
                                                 { gradientImgFramebufferLayout, uniformLayout });
     gradientAtrousPipeline = CreateComposePipeline(device, gradientAtrousShader,
@@ -1913,7 +1938,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     {
         atrousPipelines[i] = CreateComposePipeline(device, atrousIterationShaders[i],
                                                    { atrousFramebufferLayout, uniformLayout,
-                                                     activeGiComposeLayout });
+                                                     activeGiComposeLayout, activeWaterCausticsLayout });
     }
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
@@ -2068,6 +2093,11 @@ bool RhiRtComposePass::CreateDummyResources()
         {
             return false;
         }
+
+        if (!CreateFallbackWaterCausticsSet())
+        {
+            return false;
+        }
     }
 
     {
@@ -2125,6 +2155,34 @@ bool RhiRtComposePass::CreateFallbackGiComposeSet()
     if (fallbackGiComposeSet == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding set");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackWaterCausticsLayout()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+    fallbackWaterCausticsLayout = device->createBindingLayout(desc);
+    if (fallbackWaterCausticsLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback water caustics binding layout");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackWaterCausticsSet()
+{
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, opticalDummyTexture));
+    fallbackWaterCausticsSet = device->createBindingSet(desc, fallbackWaterCausticsLayout);
+    if (fallbackWaterCausticsSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback water caustics binding set");
         return false;
     }
     return true;
@@ -2221,6 +2279,28 @@ nvrhi::IBindingSet *RhiRtComposePass::GetGiComposeSetForFrame(uint32_t frameInde
         }
     }
     return fallbackGiComposeSet.Get();
+}
+
+nvrhi::IBindingLayout *RhiRtComposePass::GetActiveWaterCausticsLayout() const
+{
+    if (waterCausticsPass != nullptr && waterCausticsPass->GetComposeBindingLayout() != nullptr)
+    {
+        return waterCausticsPass->GetComposeBindingLayout().Get();
+    }
+    return fallbackWaterCausticsLayout.Get();
+}
+
+nvrhi::IBindingSet *RhiRtComposePass::GetWaterCausticsSetForFrame(uint32_t frameIndex) const
+{
+    if (waterCausticsPass != nullptr && waterCausticsPass->IsCreated())
+    {
+        nvrhi::BindingSetHandle set = waterCausticsPass->GetComposeBindingSet(frameIndex);
+        if (set != nullptr)
+        {
+            return set.Get();
+        }
+    }
+    return fallbackWaterCausticsSet.Get();
 }
 
 void RhiRtComposePass::CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
@@ -2699,14 +2779,16 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     // so it either composites the raw ReSTIR signal into Q2_COLOR or anti-fireflies it into the
     // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
     nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
+    nvrhi::IBindingSet *const waterCausticsSet = GetWaterCausticsSetForFrame(inputs.frameIndex);
 
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
-    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSet },
+    RecordDispatch(pCommandList, adapterPipeline,
+                   { target.adapterSet, target.uniformSet, giComposeSet, waterCausticsSet },
                    groupsX, groupsY, 1);
 
     if (inputs.filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, inputs.timerSink);
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, waterCausticsSet, inputs.timerSink);
     }
     else
     {
@@ -2861,12 +2943,13 @@ void RhiRtComposePass::RecordGradientDenoisePasses(nvrhi::ICommandList *pCommand
 void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                                             Target &target,
                                             const ComposeDispatchDims &dims,
-                                            nvrhi::IBindingSet *pGiComposeSet)
+                                            nvrhi::IBindingSet *pGiComposeSet,
+                                            nvrhi::IBindingSet *pWaterCausticsSet)
 {
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
         RecordDispatch(pCommandList, atrousPipelines[i],
-                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       { target.atrousSet, target.uniformSet, pGiComposeSet, pWaterCausticsSet },
                        dims.groupsX, dims.groupsY, 1);
 
         if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
@@ -2884,6 +2967,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                                            Target &target,
                                            const ComposeDispatchDims &dims,
                                            nvrhi::IBindingSet *pGiComposeSet,
+                                           nvrhi::IBindingSet *pWaterCausticsSet,
                                            const rhi::SubpassTimerSink &timerSink)
 {
     RecordGradientDenoisePasses(pCommandList, target, dims);
@@ -2912,7 +2996,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet);
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,

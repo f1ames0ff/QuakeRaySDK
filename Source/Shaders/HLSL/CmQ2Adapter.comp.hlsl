@@ -65,12 +65,15 @@
 #define DESC_SET_FRAMEBUFFERS 0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_IDTECH8_GI 2
+#define DESC_SET_WATER_CAUSTICS 3
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "BRDF.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Subsurface.hlsli"
 #include "IdTech8GiCompose.hlsli"
 #include "SsdoMicroOcclusion.hlsli"
+
+[[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
 #define Q2_FIREFLY_FACTOR 8.0
 #define Q2_FIREFLY_MIN_LUM 1.0
@@ -485,7 +488,10 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
 {
     const int2 regPix = getRegularPixFromCheckerboardPix(pix);
     const bool useFg = (globalUniform.finalGatherParams.x != 0u);
-    const float3 diffuse = texelFetchUnfilteredDirect(pix);
+    const float4 rawCaustics = g_waterCaustics.Load(int3(pix, 0));
+    const float3 causticsAdd = all(isfinite(rawCaustics.rgb)) ? max(rawCaustics.rgb, (float3)0.0) : (float3)0.0;
+    const float causticsMod = isfinite(rawCaustics.a) ? clamp(rawCaustics.a, -0.45, 2.0) : 0.0;
+    const float3 diffuse = max(texelFetchUnfilteredDirect(pix) * (1.0 + causticsMod) + causticsAdd, (float3)0.0);
     const float3 fgIndir = useFg ? q2LoadGiUpscaledDiffuse(regPix) : (float3)0.0;
     float3 directSpec = texelFetchUnfilteredSpecular(pix);
     float3 indirectSpec = useFg

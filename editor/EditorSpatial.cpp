@@ -273,6 +273,11 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
             EditorMetersLength(reflectRefract.waterTextureAreaScale);
         EditorMetersTransmittance(reflectRefract.waterColor);
         EditorMetersTransmittance(reflectRefract.acidColor);
+        if (reflectRefract.causticsConfigured != 0 && reflectRefract.causticsMaxDistance > 0.0f)
+        {
+            reflectRefract.causticsMaxDistance =
+                EditorMetersLength(reflectRefract.causticsMaxDistance);
+        }
         converted.pReflectRefractParams = &reflectRefract;
     }
 

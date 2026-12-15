@@ -577,6 +577,12 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
         storage.reflectRefract.acidColor.data[0] = frame.Transmittance(storage.reflectRefract.acidColor.data[0]);
         storage.reflectRefract.acidColor.data[1] = frame.Transmittance(storage.reflectRefract.acidColor.data[1]);
         storage.reflectRefract.acidColor.data[2] = frame.Transmittance(storage.reflectRefract.acidColor.data[2]);
+        if (storage.reflectRefract.causticsConfigured != 0 &&
+            storage.reflectRefract.causticsMaxDistance > 0.0f)
+        {
+            storage.reflectRefract.causticsMaxDistance =
+                frame.Length(storage.reflectRefract.causticsMaxDistance);
+        }
         storage.info.pReflectRefractParams = &storage.reflectRefract;
     }
 

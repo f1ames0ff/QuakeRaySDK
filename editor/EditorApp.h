@@ -744,6 +744,11 @@ private:
     void UploadTorchLight(QrResult &lastResult);
     void BuildPreviewLight(EditorLight &outLight) const;
     void UploadPreviewLight(QrResult &lastResult);
+    bool HasActiveViewportPlacement() const;
+    EditorEscapeState BuildEscapeState() const;
+    bool DismissModalOrDialogEscape(EditorEscapeAction action);
+    bool DismissViewportOrPanelEscape(EditorEscapeAction action);
+    bool DismissActiveEditorWindow(EditorEscapeAction action);
     bool CancelActivePlacementOrDialog();
     bool HandleEditorModeKeyDown(int key);
     void PlaceLightOrSunFromPick(const float direction[3], float surfaceDistance, bool hitSurface);
@@ -836,6 +841,8 @@ private:
     std::string m_defaultGameDir;
 
     bool m_choosingMode = true;
+    bool m_hideEmptySceneChooser = false;
+    bool m_escapeForwardedToUi = false;
     EditorMode m_editorMode = EditorMode::Material;
     int32_t m_materialTab = 0;
     int32_t m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);

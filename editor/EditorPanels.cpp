@@ -2962,6 +2962,7 @@ bool EditorApp::HasUnsavedEditorChanges() const
 void EditorApp::InitEditorSessionMode()
 {
     ApplyBaselineCapture();
+    m_hideEmptySceneChooser = false;
     if (m_initialTab.empty() && m_maxFrames <= 0)
     {
         m_choosingMode = true;
@@ -3041,6 +3042,7 @@ void EditorApp::StartEditorMode(EditorMode mode)
 
 void EditorApp::BackToChooser()
 {
+    m_hideEmptySceneChooser = false;
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
@@ -3055,93 +3057,129 @@ void EditorApp::BackToChooser()
     SetCursorMode(true);
 }
 
-bool EditorApp::CancelActivePlacementOrDialog()
+bool EditorApp::HasActiveViewportPlacement() const
 {
-    if (CancelAiTextureGeneratorDialog())
-    {
-        return true;
-    }
-    if (m_decorBrowseOpen)
-    {
-        m_decorBrowseOpen = false;
-        return true;
-    }
-    if (m_openLevelDialog)
-    {
-        m_openLevelDialog = false;
-        return true;
-    }
-    if (m_openModDialog)
-    {
-        m_openModDialog = false;
-        return true;
-    }
-    if (m_choosingMode)
-    {
-        RequestEditorExit();
-        return true;
-    }
-    if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing ||
-        m_physics.clickToCutMode || m_decorPlacing)
-    {
-        if (m_placingSun)
-        {
-            m_sun = m_placingSunBackup;
-        }
-        m_placingSun = false;
-        m_customPlacing = false;
-        m_customCloning = -1;
-        m_effectPlacing = false;
-        m_physics.clickToCutMode = false;
-        m_decorPlacing = false;
-        SetCursorMode(true);
-        return true;
-    }
-    if (m_marqueePending || m_marqueeDragging)
-    {
-        CancelMarqueeSelection();
-        return true;
-    }
-    return false;
+    return m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing ||
+           m_physics.clickToCutMode || m_decorPlacing;
 }
 
-bool EditorApp::HandleEditorModeKeyDown(int key)
+EditorEscapeState EditorApp::BuildEscapeState() const
 {
-    (void)key;
-    if (CancelActivePlacementOrDialog())
+    EditorEscapeState state;
+    state.hasOpenPopup = m_ui.HasOpenPopup();
+    state.hasModalPrompt = m_sessionPrompt != 0 || m_resetPrompt != 0 || m_regenPrompt != 0;
+    state.openLevelDialog = m_openLevelDialog;
+    state.openModDialog = m_openModDialog;
+    state.aiTextureDialog = IsAiTextureDialogOpen();
+    state.decorBrowseDialog = m_decorBrowseOpen;
+    state.textureBrowser = !m_textureBrowserMaterial.empty();
+    state.sceneLoaded = m_sceneLoaded;
+    state.choosingMode = m_choosingMode;
+    state.emptySceneChooserVisible = !m_sceneLoaded && !m_hideEmptySceneChooser &&
+                                     !state.openLevelDialog && !state.openModDialog &&
+                                     !state.hasModalPrompt;
+    state.activePlacement = HasActiveViewportPlacement();
+    state.activeMarquee = m_marqueePending || m_marqueeDragging;
+    state.activeDrag = HasActiveViewportDrag();
+    state.wantsTextInput = m_ui.WantsTextInput();
+    state.showPanel = m_showPanel;
+    return state;
+}
+
+bool EditorApp::DismissModalOrDialogEscape(EditorEscapeAction action)
+{
+    switch (action)
     {
-        return true;
-    }
-    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-        m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-        m_decorGizmoDragging || m_decorGrabDragging)
-    {
-        FinishGizmoDrag(false);
-        FinishLightGrab(false);
-        FinishEffectGizmoDrag(false);
-        FinishLocalVolumeGizmoDrag(false);
-        FinishParticleGizmoDrag(false);
-        FinishPhysicsGizmoDrag(false);
-        FinishDecorationGizmoDrag(false);
-        FinishDecorationGrab(false);
-    }
-    else if (!m_textureBrowserMaterial.empty())
-    {
-        m_textureBrowserMaterial.clear();
-    }
-    else if (m_sessionPrompt != 0 || m_resetPrompt != 0 || m_regenPrompt != 0)
-    {
+    case EditorEscapeAction::CloseTopPopup:
+        return m_ui.RequestCloseTopPopup();
+    case EditorEscapeAction::DismissModalPrompt:
         m_sessionPrompt = 0;
         m_pendingAction = PendingSessionAction::None;
         m_pendingActionPath.clear();
         m_pendingActionFlag = false;
         m_resetPrompt = 0;
         m_regenPrompt = 0;
-    }
-    else if (m_showPanel)
-    {
+        return true;
+    case EditorEscapeAction::CloseOpenLevelDialog:
+        m_openLevelDialog = false;
+        return true;
+    case EditorEscapeAction::CloseOpenModDialog:
+        m_openModDialog = false;
+        return true;
+    case EditorEscapeAction::CloseAiTextureDialog:
+        return CancelAiTextureGeneratorDialog();
+    case EditorEscapeAction::CloseDecorBrowseDialog:
+        m_decorBrowseOpen = false;
+        return true;
+    case EditorEscapeAction::CloseTextureBrowser:
+        m_textureBrowserMaterial.clear();
+        return true;
+    case EditorEscapeAction::DismissModeChooser:
+        m_choosingMode = false;
         SetCursorMode(false);
+        return true;
+    case EditorEscapeAction::DismissEmptySceneChooser:
+        m_hideEmptySceneChooser = true;
+        return true;
+    default:
+        return false;
     }
+}
+
+bool EditorApp::DismissViewportOrPanelEscape(EditorEscapeAction action)
+{
+    switch (action)
+    {
+    case EditorEscapeAction::CancelPlacement:
+        CancelActiveViewportDrags();
+        SetCursorMode(true);
+        return true;
+    case EditorEscapeAction::CancelMarquee:
+        CancelMarqueeSelection();
+        return true;
+    case EditorEscapeAction::CancelActiveDrag:
+        CancelActiveViewportDrags();
+        return true;
+    case EditorEscapeAction::CancelActiveTextInput:
+    {
+        EditorEvent escEvent;
+        escEvent.type = EditorEventType::Key;
+        escEvent.key = EditorKey::Escape;
+        escEvent.down = true;
+        escEvent.modifiers.shift = m_keys[size_t(EditorKey::Shift)];
+        escEvent.modifiers.ctrl = m_keys[size_t(EditorKey::Ctrl)];
+        escEvent.modifiers.alt = m_keys[size_t(EditorKey::Alt)];
+        m_ui.HandleEvent(escEvent);
+        m_escapeForwardedToUi = true;
+        return true;
+    }
+    case EditorEscapeAction::HideInspectorPanel:
+        SetCursorMode(false);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool EditorApp::DismissActiveEditorWindow(EditorEscapeAction action)
+{
+    return DismissModalOrDialogEscape(action) || DismissViewportOrPanelEscape(action);
+}
+
+bool EditorApp::CancelActivePlacementOrDialog()
+{
+    const EditorEscapeAction action = ResolveEditorEscapeAction(BuildEscapeState());
+    return action != EditorEscapeAction::None &&
+           action != EditorEscapeAction::CancelActiveDrag &&
+           action != EditorEscapeAction::CancelActiveTextInput &&
+           action != EditorEscapeAction::HideInspectorPanel &&
+           DismissActiveEditorWindow(action);
+}
+
+bool EditorApp::HandleEditorModeKeyDown(int key)
+{
+    (void)key;
+    DismissActiveEditorWindow(ResolveEditorEscapeAction(BuildEscapeState()));
     return true;
 }
 
@@ -4278,7 +4316,7 @@ void EditorApp::DrawOpenModDialog()
 
 void EditorApp::DrawEmptySceneOverlay()
 {
-    if (m_openLevelDialog || m_openModDialog || m_sessionPrompt != 0)
+    if (m_hideEmptySceneChooser || m_openLevelDialog || m_openModDialog || m_sessionPrompt != 0)
     {
         return;
     }
@@ -4390,7 +4428,7 @@ void EditorApp::DrawModeChooser()
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
-        "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
+        "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc hides window).",
         kButtons, kDescs, 6);
     if (choice == 0)
     {
