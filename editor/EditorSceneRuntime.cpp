@@ -50,9 +50,11 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
 
 void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
                                                 bool hasValidMaterialEmission,
+                                                bool uniformFullTextureEmissive,
                                                 QrGeometryUploadInfo &upload)
 {
-    if (suppressBaseSurfaceEmission || !hasValidMaterialEmission)
+    if (suppressBaseSurfaceEmission ||
+        (!hasValidMaterialEmission && !uniformFullTextureEmissive))
     {
         upload.defaultEmission = 0.0f;
     }
@@ -1451,6 +1453,50 @@ QrMaterial EditorSceneRuntime::SurfaceMaterialWithOverride(QrInstance instance,
     return SurfaceMaterial(surface, fallbackMaterial);
 }
 
+void EditorSceneRuntime::ResolveUnbakedDynamicMaterial(QrInstance instance,
+                                                       const EditorAssetSource &assets,
+                                                       const std::string &shaderName,
+                                                       EditorDynamicMaterialResult &result)
+{
+    int32_t albedoIdx = -1;
+    if (!result.params.baseTexture.empty())
+    {
+        albedoIdx = ResolveOrLoadTexture(instance, assets, result.params.baseTexture);
+        if (albedoIdx >= 0 && size_t(albedoIdx) < textureMaterials.size())
+        {
+            result.surfaceMaterial = textureMaterials[size_t(albedoIdx)];
+            result.lightMaterial = result.surfaceMaterial;
+            result.emission = textureEmissions[size_t(albedoIdx)];
+        }
+    }
+    else
+    {
+        albedoIdx = TextureIndexByName(shaderName);
+    }
+
+    const EditorTexture *albedoTex =
+        (albedoIdx >= 0 && size_t(albedoIdx) < scene.textures.size())
+            ? &scene.textures[size_t(albedoIdx)]
+            : nullptr;
+    if (!IsEditorUniformFullTextureEmissive(result.params, albedoTex))
+    {
+        return;
+    }
+
+    result.emission.valid = true;
+    result.emission.uniform = true;
+    result.emission.mean = 1.0f;
+    result.emission.meanBase = 1.0f;
+    result.emission.hasGlow = false;
+    if (!ComputeEditorTextureMeanAlbedoRgb(albedoTex, result.params.baseFactor,
+                                           result.emission.color))
+    {
+        result.emission.color[0] = 1.0f;
+        result.emission.color[1] = 1.0f;
+        result.emission.color[2] = 1.0f;
+    }
+}
+
 EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
     const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
@@ -1498,15 +1544,9 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
         result.lightMaterial = baked;
         result.emission = dynamicMaterialBakes.EmissionOf(baked);
     }
-    else if (!result.params.baseTexture.empty())
+    else
     {
-        const int32_t baseIdx = ResolveOrLoadTexture(instance, assets, result.params.baseTexture);
-        if (baseIdx >= 0 && size_t(baseIdx) < textureMaterials.size())
-        {
-            result.surfaceMaterial = textureMaterials[size_t(baseIdx)];
-            result.lightMaterial = result.surfaceMaterial;
-            result.emission = textureEmissions[size_t(baseIdx)];
-        }
+        ResolveUnbakedDynamicMaterial(instance, assets, shaderName, result);
     }
 
     m_dynamicMaterialCache.emplace(cacheKey, result);
@@ -1705,6 +1745,7 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     EditorMaterialParams effectiveParams = params;
     if (emissionMode.suppressBaseSurfaceEmission)
     {
+        effectiveParams.emissiveEnabled = false;
         effectiveParams.emissiveFactor = 0.0f;
         effectiveParams.emissiveTexture.clear();
     }
@@ -1746,8 +1787,9 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
             ? &scene.textures[size_t(surface.texture)]
             : nullptr;
     ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
-    ClearSurfaceEmissionIfSuppressedOrUnmasked(emissionMode.suppressBaseSurfaceEmission,
-                                               MaterialEmissionOf(material).valid, upload);
+    ClearSurfaceEmissionIfSuppressedOrUnmasked(
+        emissionMode.suppressBaseSurfaceEmission, MaterialEmissionOf(material).valid,
+        HasEditorUniformFullTextureEmissive(effectiveParams), upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -4673,6 +4715,7 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
     EditorMaterialParams effectiveParams = req.params;
     if (emissionMode.suppressBaseSurfaceEmission)
     {
+        effectiveParams.emissiveEnabled = false;
         effectiveParams.emissiveFactor = 0.0f;
         effectiveParams.emissiveTexture.clear();
     }

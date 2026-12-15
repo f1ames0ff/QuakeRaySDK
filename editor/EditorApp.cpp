@@ -1637,9 +1637,11 @@ bool HasPreviewMaterialEmission(const EditorMaterialBakes &previewBakes,
 
 void ClearPreviewEmissionIfUnmasked(const EditorMaterialBakes &previewBakes,
                                     const EditorSceneRuntime &runtime,
+                                    const EditorMaterialParams &params,
                                     QrGeometryUploadInfo &upload)
 {
-    if (!HasPreviewMaterialEmission(previewBakes, runtime,
+    if (!HasEditorUniformFullTextureEmissive(params) &&
+        !HasPreviewMaterialEmission(previewBakes, runtime,
                                     upload.geomMaterial.layerMaterials[0]))
     {
         upload.defaultEmission = 0.0f;
@@ -1671,7 +1673,8 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
                         sec.alphaTested ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
                         upload);
-    if (ctx.hasMaterialEmission != nullptr &&
+    if (!HasEditorUniformFullTextureEmissive(state.params) &&
+        ctx.hasMaterialEmission != nullptr &&
         !(*ctx.hasMaterialEmission)(upload.geomMaterial.layerMaterials[0]))
     {
         upload.defaultEmission = 0.0f;
@@ -2011,7 +2014,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         m_previewModel.holey ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                              : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
     ApplyEditorMaterial(params, passThrough, upload);
-    ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, upload);
+    ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, params, upload);
     ApplyPreviewPoseTransform(rotation, scale, worldCenter, upload);
 
     EditorMetersGeometry(upload, meterVertices);
@@ -10228,6 +10231,8 @@ bool EditorApp::SaveMaterialsSession()
             entry.params = params;
             entry.clearDefaultEmissive =
                 !sceneDefaults.emissiveTexture.empty() && params.emissiveTexture.empty();
+            entry.clearDefaultEmissiveEnabled =
+                sceneDefaults.emissiveEnabled && !params.emissiveEnabled;
             entry.clearDefaultMirror = sceneDefaults.mirror && !params.mirror;
             entries.push_back(std::move(entry));
         }

@@ -354,6 +354,9 @@ private:
                                            const EditorDecorationPoseRef &pose);
     void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
                                          const EditorModelDecoration &dec, size_t index);
+    void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
+                                       const std::string &shaderName,
+                                       EditorDynamicMaterialResult &result);
 
     struct DocumentNameIndex
     {

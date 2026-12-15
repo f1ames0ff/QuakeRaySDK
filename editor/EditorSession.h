@@ -239,6 +239,7 @@ struct EditorMaterialEntry
     std::string name;
     EditorMaterialParams params;
     bool clearDefaultEmissive = false;
+    bool clearDefaultEmissiveEnabled = false;
     bool clearDefaultMirror = false;
 };
 

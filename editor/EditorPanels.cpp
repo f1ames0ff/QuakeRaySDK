@@ -978,6 +978,45 @@ bool DrawMaterialHeatHazeControls(EditorMaterialParams &params, const EditorMate
     return edited;
 }
 
+bool DrawMaterialLightColorControls(const std::string &matName, EditorMaterialParams &params,
+                                    const EditorMaterialParams &base)
+{
+    bool edited = false;
+    bool ovReset = false;
+    const bool ovChanged =
+        params.hasLightColor != base.hasLightColor ||
+        (params.hasLightColor && !ColorEq(params.lightColor, base.lightColor));
+    edited |= EditorGuiCheckbox("material.light_color_override", &params.hasLightColor,
+                                { ovChanged, true, nullptr, nullptr, &ovReset });
+    if (ovReset)
+    {
+        params.hasLightColor = base.hasLightColor;
+        std::copy_n(base.lightColor, 3, params.lightColor);
+        edited = true;
+    }
+
+    if (params.hasLightColor)
+    {
+        bool lcReset = false;
+        const bool lcChanged = !ColorEq(params.lightColor, base.lightColor);
+        ImGui::PushID(matName.c_str());
+        const bool lcEdited = EditorGuiLightColor(
+            "material.light_color", params.lightColor, nullptr,
+            { lcChanged, true, nullptr, nullptr, &lcReset });
+        ImGui::PopID();
+        if (lcEdited)
+        {
+            edited = true;
+        }
+        if (lcReset)
+        {
+            std::copy_n(base.lightColor, 3, params.lightColor);
+            edited = true;
+        }
+    }
+    return edited;
+}
+
 bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &params,
                               const EditorMaterialParams &base, float globalMinArea,
                               bool autoEmissiveActive)
@@ -992,24 +1031,7 @@ bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &
 
     if (params.luma)
     {
-        bool lcReset = false;
-        const bool lcChanged =
-            params.hasLightColor != base.hasLightColor || !ColorEq(params.lightColor, base.lightColor);
-        ImGui::PushID(matName.c_str());
-        const bool lcEdited = EditorGuiLightColor("material.light_color", params.lightColor, nullptr,
-                                                  { lcChanged, true, nullptr, nullptr, &lcReset });
-        ImGui::PopID();
-        if (lcEdited)
-        {
-            params.hasLightColor = true;
-            edited = true;
-        }
-        if (lcReset)
-        {
-            params.hasLightColor = base.hasLightColor;
-            std::copy_n(base.lightColor, 3, params.lightColor);
-            edited = true;
-        }
+        edited |= DrawMaterialLightColorControls(matName, params, base);
 
         bool lbReset = false;
         edited |= EditorGuiSliderFloat(
@@ -4581,7 +4603,6 @@ bool DrawMaterialLumaToggleSection(EditorMaterialParams &params, const EditorMat
 {
     EditorGuiSectionHeader("Emissive", "Emissive texture, blend controls, and mask blocks.");
     const bool hasTexEmis = !params.emissiveTexture.empty();
-    const bool prevEnabled = params.emissiveEnabled;
     bool emisReset = false;
     bool edited = EditorGuiCheckbox(
         "material.emissive", &params.emissiveEnabled,
@@ -4603,7 +4624,9 @@ bool DrawMaterialLumaToggleSection(EditorMaterialParams &params, const EditorMat
         return edited;
     }
 
-    if (hasTexEmis)
+    const bool proceduralMaskActive =
+        !hasTexEmis && params.hasColorEmissive && !params.emissiveBlocks.empty();
+    if (!proceduralMaskActive)
     {
         bool efReset = false;
         edited |= EditorGuiSliderFloat(
@@ -4622,15 +4645,14 @@ bool DrawMaterialLumaToggleSection(EditorMaterialParams &params, const EditorMat
         }
 
         edited |= ResetIfClicked(params.lumaBlend, base.lumaBlend, &blReset);
-    }
-    else if (!prevEnabled)
-    {
-        params.hasColorEmissive = true;
-        if (params.emissiveBlocks.empty())
+
+        if (!hasTexEmis)
         {
-            AppendLumaBlock(params, MaskBlockKind::Color, selectedBlock);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.66f, 0.72f, 1.0f));
+            ImGui::TextWrapped(
+                "Full texture emissive. Add a color, mask, or brush below to restrict glow.");
+            ImGui::PopStyleColor();
         }
-        edited = true;
     }
 
     return edited;

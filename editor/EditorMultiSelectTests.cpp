@@ -7007,14 +7007,15 @@ bool TestLocalLightVolumesYamlAndAutoGen()
     return !autoVols.empty() && autoVols[0].halfExtents[0] > 0.0f;
 }
 
-bool VerifyApplyEditorMaterialEmissionScalars()
+float EvalDefaultMaterialEmission(const EditorMaterialParams &mat)
 {
-    auto evalEmission = [](const EditorMaterialParams &mat) {
-        QrGeometryUploadInfo upload = {};
-        ApplyEditorMaterial(mat, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
-        return upload.defaultEmission;
-    };
+    QrGeometryUploadInfo upload = {};
+    ApplyEditorMaterial(mat, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    return upload.defaultEmission;
+}
 
+bool VerifyUniformLightEmissionScalars()
+{
     EditorMaterialParams lightParams;
     lightParams.enabled = true;
     lightParams.emissiveEnabled = true;
@@ -7022,24 +7023,56 @@ bool VerifyApplyEditorMaterialEmissionScalars()
     lightParams.emissiveFactor = 1.0f;
 
     lightParams.lightBrightness = 0.0f;
-    const float offScale = evalEmission(lightParams);
+    const float offScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 0.61f;
-    const float dimScale = evalEmission(lightParams);
+    const float dimScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 1.0f;
-    const float unitScale = evalEmission(lightParams);
+    const float unitScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 50.0f;
-    const float brightScale = evalEmission(lightParams);
+    const float brightScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.emissiveEnabled = false;
-    const float disabledScale = evalEmission(lightParams);
+    const float disabledScale = EvalDefaultMaterialEmission(lightParams);
 
+    EditorMaterialParams lightHalfParams = lightParams;
+    lightHalfParams.emissiveEnabled = true;
+    lightHalfParams.lightBrightness = 1.0f;
+    lightHalfParams.emissiveFactor = 0.5f;
+    const float lightHalf = EvalDefaultMaterialEmission(lightHalfParams);
+
+    return Check(offScale > 0.0f && offScale < 1e-4f, "brightness 0 avoids legacy 1.0 fallback") &&
+           Check(std::fabs(dimScale - 0.2135f) < 1e-4f, "dim lamp defaultEmission") &&
+           Check(std::fabs(unitScale - 0.35f) < 1e-4f, "unit lamp defaultEmission") &&
+           Check(std::fabs(brightScale - 17.5f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
+           Check(std::fabs(lightHalf - 0.175f) < 1e-4f, "uniform luma factor=0.5 scales half") &&
+           Check(dimScale > offScale && unitScale > dimScale && brightScale > unitScale * 25.0f,
+                 "lamp defaultEmission scales monotonically") &&
+           Check(disabledScale == 0.0f, "emissiveEnabled=false zeros defaultEmission");
+}
+
+bool VerifyNonLightAndMaskedEmissionScalars()
+{
     EditorMaterialParams nonLightParams;
     nonLightParams.enabled = true;
     nonLightParams.emissiveEnabled = true;
     nonLightParams.luma = false;
     nonLightParams.emissiveFactor = 1.0f;
-    const float nonLightUnit = evalEmission(nonLightParams);
+    const float nonLightUnit = EvalDefaultMaterialEmission(nonLightParams);
+    nonLightParams.emissiveFactor = 0.5f;
+    const float nonLightHalf = EvalDefaultMaterialEmission(nonLightParams);
     nonLightParams.emissiveFactor = 3.0f;
-    const float nonLightHdr = evalEmission(nonLightParams);
+    const float nonLightHdr = EvalDefaultMaterialEmission(nonLightParams);
+    nonLightParams.emissiveFactor = 0.0f;
+    const float nonLightZero = EvalDefaultMaterialEmission(nonLightParams);
+
+    EditorMaterialParams maskedTexParams;
+    maskedTexParams.enabled = true;
+    maskedTexParams.emissiveEnabled = true;
+    maskedTexParams.luma = false;
+    maskedTexParams.emissiveTexture = "lamp_glow";
+    maskedTexParams.emissiveFactor = 1.0f;
+    const float maskedTexUnit = EvalDefaultMaterialEmission(maskedTexParams);
+    maskedTexParams.emissiveFactor = 3.0f;
+    const float maskedTexHdr = EvalDefaultMaterialEmission(maskedTexParams);
 
     EditorMaterialParams blockParams = nonLightParams;
     blockParams.emissiveFactor = 1.0f;
@@ -7047,18 +7080,22 @@ bool VerifyApplyEditorMaterialEmissionScalars()
     EditorEmissiveBlock block;
     block.factor = 2.5f;
     blockParams.emissiveBlocks.push_back(block);
-    const float blockHdr = evalEmission(blockParams);
+    const float blockHdr = EvalDefaultMaterialEmission(blockParams);
 
-    return Check(offScale > 0.0f && offScale < 1e-4f, "brightness 0 avoids legacy 1.0 fallback") &&
-           Check(std::fabs(dimScale - 0.2135f) < 1e-4f, "dim lamp defaultEmission") &&
-           Check(std::fabs(unitScale - 0.35f) < 1e-4f, "unit lamp defaultEmission") &&
-           Check(std::fabs(brightScale - 17.5f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
-           Check(dimScale > offScale && unitScale > dimScale && brightScale > unitScale * 25.0f,
-                 "lamp defaultEmission scales monotonically") &&
-           Check(disabledScale == 0.0f, "emissiveEnabled=false zeros defaultEmission") &&
-           Check(nonLightUnit == 0.0f, "non-light emissiveFactor=1 preserves 0.0 default") &&
+    return Check(std::fabs(nonLightUnit - 1.0f) < 1e-4f,
+                 "uniform non-light emissiveFactor=1 emits 1.0") &&
+           Check(std::fabs(nonLightHalf - 0.5f) < 1e-4f,
+                 "uniform non-light emissiveFactor=0.5 emits 0.5") &&
            Check(std::fabs(nonLightHdr - 3.0f) < 1e-4f, "non-light emissiveFactor>1 unlocks HDR") &&
+           Check(nonLightZero == 0.0f, "uniform non-light emissiveFactor=0 zeros defaultEmission") &&
+           Check(maskedTexUnit == 0.0f, "masked texture emissiveFactor=1 preserves 0.0 default") &&
+           Check(std::fabs(maskedTexHdr - 3.0f) < 1e-4f, "masked texture HDR unlocks >1") &&
            Check(std::fabs(blockHdr - 2.5f) < 1e-4f, "color block factor>1 unlocks HDR");
+}
+
+bool VerifyApplyEditorMaterialEmissionScalars()
+{
+    return VerifyUniformLightEmissionScalars() && VerifyNonLightAndMaskedEmissionScalars();
 }
 
 bool VerifyRuntimeEmissionUploadByLightBrightness()
@@ -7068,7 +7105,8 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
         ~LogGuard() { ResetRuntimeUploadLog(false); }
     } guard;
 
-    const auto runUpload = [](float lampBrightness, float &outWall, float &outLamp) {
+    const auto runUpload = [](float lampBrightness, bool wallEmissiveEnabled, float &outWall,
+                              float &outLamp, size_t &outBakes) {
         EditorSceneRuntime rt;
         BuildForceRasterTestRuntime(rt, true);
         const int32_t wallIdx = rt.materials.IndexOf("textures/wall");
@@ -7076,7 +7114,7 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
         if (wallIdx >= 0)
         {
             rt.materials.At(size_t(wallIdx)).luma = true;
-            rt.materials.At(size_t(wallIdx)).emissiveEnabled = true;
+            rt.materials.At(size_t(wallIdx)).emissiveEnabled = wallEmissiveEnabled;
             rt.materials.At(size_t(wallIdx)).lightBrightness = 50.0f;
         }
         if (flameIdx >= 0)
@@ -7095,18 +7133,29 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
                                                        : -1.0f;
         outLamp = g_recordedTracedUploads.size() >= 2u ? g_recordedTracedUploads[1].defaultEmission
                                                        : -1.0f;
+        outBakes = rt.materialBakes.Count();
         rt.DestroyGpuResources(dummyInstance);
         return ok && g_recordedTracedUploads.size() == 2u;
     };
 
     float wallDim = -1.0f;
     float lampDim = -1.0f;
+    size_t dimBakes = 999u;
     float wallBright = -1.0f;
     float lampBright = -1.0f;
-    return Check(runUpload(0.61f, wallDim, lampDim), "dim static upload succeeded") &&
-           Check(runUpload(50.0f, wallBright, lampBright), "bright static upload succeeded") &&
+    size_t brightBakes = 999u;
+    float wallUniform = -1.0f;
+    float lampUniform = -1.0f;
+    size_t uniformBakes = 999u;
+    return Check(runUpload(0.61f, false, wallDim, lampDim, dimBakes), "dim static upload succeeded") &&
+           Check(runUpload(50.0f, false, wallBright, lampBright, brightBakes),
+                 "bright static upload succeeded") &&
+           Check(runUpload(1.0f, true, wallUniform, lampUniform, uniformBakes),
+                 "uniform wall static upload succeeded") &&
            Check(wallDim == 0.0f && wallBright == 0.0f,
-                 "non-emissive wall without mask must keep defaultEmission == 0.0") &&
+                 "non-emissive wall must keep defaultEmission == 0.0") &&
+           Check(std::fabs(wallUniform - 17.5f) < 1e-3f && uniformBakes == 0u,
+                 "uniform emissive wall uploads 17.5 without GPU bake") &&
            Check(std::fabs(lampDim - 0.2135f) < 1e-4f, "dim lamp upload scale") &&
            Check(std::fabs(lampBright - 17.5f) < 1e-3f, "bright lamp upload scale");
 }
@@ -12612,6 +12661,420 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
+void BuildUniformEmissiveTestRuntime(EditorSceneRuntime &rt)
+{
+    rt.settings = EditorRenderSettings{};
+    rt.settings.truelight = 1.0f;
+    rt.settings.emissiveNee = true;
+    rt.settings.brightness = 1.0f;
+    rt.settings.globalLightMult = 1.0f;
+    rt.settings.emissionLightIntensity = 1.0f;
+    rt.settings.dtalMinArea = 16.0f;
+
+    EditorTexture brick;
+    brick.name = "textures/brick";
+    brick.width = 4;
+    brick.height = 4;
+    brick.rgba.resize(16u * 4u);
+    for (size_t i = 0; i < 16u; ++i)
+    {
+        brick.rgba[i * 4u + 0u] = 200u;
+        brick.rgba[i * 4u + 1u] = 100u;
+        brick.rgba[i * 4u + 2u] = 50u;
+        brick.rgba[i * 4u + 3u] = 255u;
+    }
+    rt.scene.textures.push_back(std::move(brick));
+
+    EditorTexture norm;
+    norm.name = "textures/brick_n";
+    norm.width = 4;
+    norm.height = 4;
+    norm.rgba.resize(16u * 4u);
+    for (size_t i = 0; i < 16u; ++i)
+    {
+        norm.rgba[i * 4u + 0u] = 128u;
+        norm.rgba[i * 4u + 1u] = 128u;
+        norm.rgba[i * 4u + 2u] = 255u;
+        norm.rgba[i * 4u + 3u] = 255u;
+    }
+    rt.scene.textures.push_back(std::move(norm));
+
+    EditorTexture pbr;
+    pbr.name = "textures/pbr_wall";
+    pbr.width = 4;
+    pbr.height = 4;
+    pbr.rgba.assign(16u * 4u, 220u);
+    pbr.roughnessMask.assign(16u, 80u);
+    rt.scene.textures.push_back(std::move(pbr));
+
+    EditorSurface surf;
+    surf.textureName = "textures/brick";
+    surf.texture = 0;
+    surf.hasAuthoredNormals = true;
+    const float coords[4][3] = {
+        { 0.0f, 0.0f, 0.0f },
+        { 128.0f, 0.0f, 0.0f },
+        { 128.0f, 0.0f, 128.0f },
+        { 0.0f, 0.0f, 128.0f },
+    };
+    surf.vertices.clear();
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    surf.faces.clear();
+    EditorSurfaceFace face;
+    face.normal[1] = 1.0f;
+    for (int i = 0; i < 4; ++i)
+    {
+        face.positions.push_back({ coords[i][0], coords[i][1], coords[i][2] });
+        face.texCoords.push_back({ (i == 1 || i == 2) ? 1.0f : 0.0f, i >= 2 ? 1.0f : 0.0f });
+        QrVertex v = {};
+        std::copy_n(coords[i], 3, v.position);
+        v.normal[1] = 1.0f;
+        v.texCoord[0] = face.texCoords.back().data[0];
+        v.texCoord[1] = face.texCoords.back().data[1];
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = 1u;
+        surf.vertices.push_back(v);
+    }
+    surf.faces.push_back(std::move(face));
+    rt.scene.surfaces.push_back(std::move(surf));
+    rt.materials.Rebuild(rt.scene);
+}
+
+bool CheckUniformUploadScale(EditorSceneRuntime &rt, QrInstance instance,
+                             const EditorAssetSource &assets, EditorMaterialParams &params,
+                             float factor, float expected)
+{
+    params.emissiveFactor = factor;
+    ResetRuntimeUploadLog(true);
+    const bool ok = rt.UploadStaticGeometry(instance, assets, QrMaterial(999u));
+    return ok && g_recordedTracedUploads.size() == 1u && rt.materialBakes.Count() == 0u &&
+           Near(g_recordedTracedUploads[0].defaultEmission, expected, 1e-4f);
+}
+
+bool CheckUniformDtalAutoAndCustomTint(EditorSceneRuntime &rt, const EditorDtalMaterialLookup &lookup,
+                                      EditorMaterialParams &params)
+{
+    EditorDtalBuildResult dtal;
+    params.emissiveFactor = 1.0f;
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, lookup, dtal);
+    if (!Check(dtal.emissiveLights.size() == 1u &&
+                   dtal.emissiveLights[0].info.material == QR_NO_MATERIAL &&
+                   Near(dtal.emissiveLights[0].info.meanEmiss, 1.0f, 1e-4f) &&
+                   dtal.emissiveLights[0].info.color.data[0] >
+                       dtal.emissiveLights[0].info.color.data[1] * 1.9f &&
+                   dtal.emissiveLights[0].info.color.data[1] >
+                       dtal.emissiveLights[0].info.color.data[2] * 1.9f,
+               "uniform auto DTAL must use unmasked mean albedo"))
+    {
+        return false;
+    }
+
+    params.luma = true;
+    params.lightBrightness = 2.0f;
+    params.hasLightColor = false;
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, lookup, dtal);
+    if (!Check(dtal.emissiveLights.size() == 1u &&
+                   dtal.emissiveLights[0].info.material == QR_NO_MATERIAL &&
+                   Near(dtal.emissiveLights[0].info.meanEmiss, 1.0f, 1e-4f) &&
+                   dtal.emissiveLights[0].info.color.data[0] >
+                       dtal.emissiveLights[0].info.color.data[1] * 1.9f,
+               "uniform explicit DTAL with default Light Color must use albedo"))
+    {
+        return false;
+    }
+
+    params.hasLightColor = true;
+    params.lightColor[0] = 0.0f;
+    params.lightColor[1] = 0.0f;
+    params.lightColor[2] = 1.0f;
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, lookup, dtal);
+    return Check(dtal.emissiveLights.size() == 1u &&
+                     dtal.emissiveLights[0].info.material == QR_NO_MATERIAL &&
+                     Near(dtal.emissiveLights[0].info.color.data[0], 0.0f, 1e-4f) &&
+                     Near(dtal.emissiveLights[0].info.color.data[1], 0.0f, 1e-4f) &&
+                     dtal.emissiveLights[0].info.color.data[2] > 0.01f,
+                 "uniform explicit DTAL with Light Color override must use manual tint");
+}
+
+bool VerifyUniformEmissiveFastUnbakedPath()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorSceneRuntime rt;
+    BuildUniformEmissiveTestRuntime(rt);
+    const int32_t brickIdx = rt.materials.IndexOf("textures/brick");
+    if (!Check(brickIdx >= 0, "brick material missing"))
+    {
+        return false;
+    }
+
+    EditorAssetSource assets;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    EditorMaterialParams &params = rt.materials.At(size_t(brickIdx));
+    params.emissiveEnabled = true;
+    params.luma = false;
+
+    const bool okUploads = CheckUniformUploadScale(rt, dummyInstance, assets, params, 1.0f, 1.0f) &&
+                           CheckUniformUploadScale(rt, dummyInstance, assets, params, 0.5f, 0.5f) &&
+                           CheckUniformUploadScale(rt, dummyInstance, assets, params, 2.5f, 2.5f);
+    if (!Check(okUploads, "uniform fast unbaked upload must keep 0 bakes and scale defaultEmission"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
+
+    const EditorDtalMaterialLookup lookup{
+        [&](const EditorSurface &s, const EditorMaterialParams &p) {
+            return rt.SurfaceMaterialWithOverride(dummyInstance, assets, s, p, QrMaterial(999u));
+        },
+        [&](QrMaterial m) { return rt.MaterialEmissionOf(m); },
+    };
+    const bool okDtal = CheckUniformDtalAutoAndCustomTint(rt, lookup, params);
+    rt.DestroyGpuResources(dummyInstance);
+    return okDtal;
+}
+
+int32_t ResolveUniformTestTexture(const std::string &n)
+{
+    if (n == "textures/brick")
+    {
+        return 0;
+    }
+    if (n == "textures/brick_n")
+    {
+        return 1;
+    }
+    return (n == "textures/pbr_wall") ? 2 : -1;
+}
+
+bool CheckUniformNormalCacheAndDtal(EditorSceneRuntime &rt, EditorMaterialBakes &bakes,
+                                    QrInstance instance, const std::vector<QrMaterial> &pool,
+                                    EditorMaterialParams &params)
+{
+    params.emissiveEnabled = true;
+    params.emissiveFactor = 1.0f;
+    params.normalTexture = "textures/brick_n";
+
+    g_lastBakedRme.clear();
+    bakes.BeginPass();
+    const QrMaterial normMat1 =
+        bakes.Get(instance, "textures/brick", params, rt.scene, pool, ResolveUniformTestTexture);
+    const EditorMaterialEmission normEm = bakes.EmissionOf(normMat1);
+    const bool okNormBake = normMat1 != QR_NO_MATERIAL && g_lastBakedRme.size() == 64u &&
+                            g_lastBakedRme[2] == 255u && normEm.valid && normEm.uniform &&
+                            !normEm.hasGlow && Near(normEm.mean, 1.0f, 1e-4f) &&
+                            Near(normEm.color[0], 200.0f / 255.0f, 1e-2f);
+
+    params.emissiveFactor = 2.5f;
+    const QrMaterial normMat2 =
+        bakes.Get(instance, "textures/brick", params, rt.scene, pool, ResolveUniformTestTexture);
+    const bool okCacheReuse = (normMat2 == normMat1 && bakes.Count() == 1u);
+
+    const EditorDtalMaterialLookup lookup{
+        [&](const EditorSurface &, const EditorMaterialParams &) { return normMat1; },
+        [&](QrMaterial m) { return bakes.EmissionOf(m); },
+    };
+    rt.materials.At(size_t(rt.materials.IndexOf("textures/brick"))) = params;
+    EditorDtalBuildResult dtal;
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, lookup, dtal);
+    return Check(okNormBake && okCacheReuse && dtal.emissiveLights.size() == 1u &&
+                     dtal.emissiveLights[0].info.material == QR_NO_MATERIAL,
+                 "uniform normal-baked material must cache across emissive_factor and use unmasked DTAL");
+}
+
+bool CheckUniformPbrAndRasterBakes(EditorSceneRuntime &rt, EditorMaterialBakes &bakes,
+                                   QrInstance instance, const std::vector<QrMaterial> &pool)
+{
+    EditorMaterialParams pbrParams;
+    pbrParams.emissiveEnabled = true;
+    g_lastBakedRme.clear();
+    const QrMaterial pbrMat = bakes.Get(instance, "textures/pbr_wall", pbrParams, rt.scene, pool,
+                                        ResolveUniformTestTexture);
+    const bool okPbr =
+        pbrMat != QR_NO_MATERIAL && g_lastBakedRme.size() == 64u && g_lastBakedRme[2] == 255u;
+
+    EditorMaterialParams rasterParams;
+    rasterParams.emissiveEnabled = true;
+    rasterParams.emissiveFactor = 0.5f;
+    rasterParams.forceRasterize = true;
+    g_lastBakedRme.clear();
+    const QrMaterial rasterMat = bakes.Get(instance, "textures/brick", rasterParams, rt.scene, pool,
+                                           ResolveUniformTestTexture);
+    const bool okRaster = rasterMat != QR_NO_MATERIAL && g_lastBakedRme.size() == 64u &&
+                          (g_lastBakedRme[2] == 127u || g_lastBakedRme[2] == 128u);
+    return Check(okPbr && okRaster,
+                 "uniform PBR and raster bakes must preserve full-texture emissive");
+}
+
+bool CheckUniformMaskTransition(EditorSceneRuntime &rt, EditorMaterialBakes &bakes,
+                                QrInstance instance, const std::vector<QrMaterial> &pool,
+                                EditorMaterialParams &params)
+{
+    const int32_t brickIdx = rt.materials.IndexOf("textures/brick");
+    EditorEmissiveBlock polyBlk;
+    polyBlk.polyUv = { 0.0f, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.0f, 0.5f };
+    params.hasColorEmissive = true;
+    params.emissiveBlocks.push_back(polyBlk);
+    const QrMaterial maskedMat =
+        bakes.Get(instance, "textures/brick", params, rt.scene, pool, ResolveUniformTestTexture);
+    const EditorMaterialEmission maskedEm = bakes.EmissionOf(maskedMat);
+    const EditorDtalMaterialLookup maskedLookup{
+        [&](const EditorSurface &, const EditorMaterialParams &) { return maskedMat; },
+        [&](QrMaterial m) { return bakes.EmissionOf(m); },
+    };
+    rt.materials.At(size_t(brickIdx)) = params;
+    EditorDtalBuildResult dtal;
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, maskedLookup, dtal);
+    if (!Check(maskedMat != QR_NO_MATERIAL && maskedEm.valid && !maskedEm.uniform &&
+                   !dtal.emissiveLights.empty() &&
+                   dtal.emissiveLights[0].info.material == maskedMat,
+               "adding a mask block must switch to masked material and masked DTAL"))
+    {
+        return false;
+    }
+
+    params.emissiveBlocks.clear();
+    params.hasColorEmissive = false;
+    params.normalTexture.clear();
+    const QrMaterial revertedMat =
+        bakes.Get(instance, "textures/brick", params, rt.scene, pool, ResolveUniformTestTexture);
+    rt.materials.At(size_t(brickIdx)) = params;
+    const EditorDtalMaterialLookup revertedLookup{
+        [&](const EditorSurface &, const EditorMaterialParams &) { return revertedMat; },
+        [&](QrMaterial m) { return bakes.EmissionOf(m); },
+    };
+    BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, revertedLookup, dtal);
+    return Check(revertedMat == QR_NO_MATERIAL && dtal.emissiveLights.size() == 1u &&
+                     dtal.emissiveLights[0].info.material == QR_NO_MATERIAL,
+                 "removing the last mask block must revert to unbaked uniform DTAL");
+}
+
+bool VerifyUniformEmissiveBakedAndTransitionPath()
+{
+    EditorSceneRuntime rt;
+    BuildUniformEmissiveTestRuntime(rt);
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const std::vector<QrMaterial> pool = { 10u, 11u, 12u };
+    EditorMaterialBakes bakes;
+    EditorMaterialParams params;
+    const bool ok =
+        CheckUniformNormalCacheAndDtal(rt, bakes, dummyInstance, pool, params) &&
+        CheckUniformPbrAndRasterBakes(rt, bakes, dummyInstance, pool) &&
+        CheckUniformMaskTransition(rt, bakes, dummyInstance, pool, params);
+    bakes.Destroy(dummyInstance);
+    return ok;
+}
+
+bool CheckUniformEnabledYamlRoundTrip()
+{
+    EditorMaterialParams uniform;
+    uniform.emissiveEnabled = true;
+    uniform.luma = true;
+    uniform.hasLightColor = false;
+
+    EditorMaterialEntry entry;
+    entry.name = "textures/brick";
+    entry.params = uniform;
+    EditorMaterialsDocument emptyDoc;
+    const std::string saved = emptyDoc.WriteMerged({ entry });
+    EditorMaterialsDocument reloaded;
+    EditorMaterialParams loaded;
+    return Check(saved.find("emissive_enabled: true") != std::string::npos &&
+                     saved.find("light_color") == std::string::npos &&
+                     saved.find("luma:") == std::string::npos &&
+                     reloaded.LoadFromText(saved) &&
+                     reloaded.ReadMaterial("textures/brick", loaded) &&
+                     loaded.emissiveEnabled && loaded.emissiveBlocks.empty() &&
+                     !loaded.hasLightColor,
+                 "uniform emissive YAML round-trip failed");
+}
+
+bool CheckClearedBlocksAndLegacyNoneYaml()
+{
+    const std::string blockYaml =
+        "qray_materials:\n"
+        "  - name: textures/brick\n"
+        "    luma:\n"
+        "      - color: ff0000\n"
+        "        threshold: 0.02\n";
+    EditorMaterialsDocument blockDoc;
+    EditorMaterialParams clearedBlocks;
+    if (!Check(blockDoc.LoadFromText(blockYaml) &&
+                   blockDoc.ReadMaterial("textures/brick", clearedBlocks),
+               "failed to load initial luma block YAML"))
+    {
+        return false;
+    }
+    clearedBlocks.emissiveBlocks.clear();
+    clearedBlocks.hasColorEmissive = false;
+    clearedBlocks.emissiveEnabled = true;
+    EditorMaterialEntry entry;
+    entry.name = "textures/brick";
+    entry.params = clearedBlocks;
+    const std::string mergedCleared = blockDoc.WriteMerged({ entry });
+    EditorMaterialsDocument clearedDoc;
+    EditorMaterialParams reloadedCleared;
+    if (!Check(mergedCleared.find("luma:") == std::string::npos &&
+                   mergedCleared.find("emissive_enabled: true") != std::string::npos &&
+                   clearedDoc.LoadFromText(mergedCleared) &&
+                   clearedDoc.ReadMaterial("textures/brick", reloadedCleared) &&
+                   reloadedCleared.emissiveEnabled && reloadedCleared.emissiveBlocks.empty(),
+               "clearing luma blocks must preserve uniform emissive_enabled in YAML"))
+    {
+        return false;
+    }
+
+    EditorMaterialsDocument legacyNoneDoc;
+    EditorMaterialParams legacyDefault;
+    legacyDefault.emissiveEnabled = true;
+    legacyDefault.emissiveTexture = "textures/brick_glow";
+    return Check(legacyNoneDoc.LoadFromText(
+                     "qray_materials:\n  - name: textures/brick\n    texture_emissive: NONE\n") &&
+                     legacyNoneDoc.ReadMaterial("textures/brick", legacyDefault) &&
+                     legacyDefault.emissiveTexture.empty() && !legacyDefault.emissiveEnabled,
+                 "legacy texture_emissive: NONE must disable default emissive");
+}
+
+bool CheckCustomLightColorYamlRoundTrip()
+{
+    EditorMaterialParams customTint;
+    customTint.luma = true;
+    customTint.hasLightColor = true;
+    customTint.lightColor[0] = 0.2f;
+    customTint.lightColor[1] = 0.4f;
+    customTint.lightColor[2] = 0.8f;
+    EditorMaterialEntry entry;
+    entry.name = "textures/brick";
+    entry.params = customTint;
+    EditorMaterialsDocument emptyDoc;
+    const std::string savedTint = emptyDoc.WriteMerged({ entry });
+    EditorMaterialsDocument tintDoc;
+    EditorMaterialParams reloadedTint;
+    return Check(savedTint.find("light_color:") != std::string::npos &&
+                     tintDoc.LoadFromText(savedTint) &&
+                     tintDoc.ReadMaterial("textures/brick", reloadedTint) &&
+                     reloadedTint.hasLightColor && Near(reloadedTint.lightColor[2], 0.8f, 0.02f),
+                 "custom light_color YAML round-trip failed");
+}
+
+bool VerifyUniformEmissiveYamlRoundTrip()
+{
+    return CheckUniformEnabledYamlRoundTrip() && CheckClearedBlocksAndLegacyNoneYaml() &&
+           CheckCustomLightColorYamlRoundTrip();
+}
+
+bool TestUniformFullTextureEmissivePipeline()
+{
+    return VerifyUniformEmissiveFastUnbakedPath() &&
+           VerifyUniformEmissiveBakedAndTransitionPath() &&
+           VerifyUniformEmissiveYamlRoundTrip();
+}
+
 } // namespace
 
 int main()
@@ -12697,6 +13160,7 @@ int main()
         TestSteamDiscoveryAndBrowserLabels,
         TestFormatEditorSwitchModLabels,
         TestLightEditorTabsAndScopedReset,
+        TestUniformFullTextureEmissivePipeline,
     };
 
     for (TestFn test : kTests)

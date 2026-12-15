@@ -1589,7 +1589,8 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
             continue;
         }
         if (!spec.allowModelDtal ||
-            (!spec.explicitDtal && (!spec.masked || !(spec.emission.meanBase > 0.0f))))
+            (!spec.explicitDtal &&
+             (!(spec.masked || spec.emission.uniform) || !(spec.emission.meanBase > 0.0f))))
         {
             continue;
         }
@@ -1785,6 +1786,56 @@ void ResolveAutoEmissiveFallback(const EditorScene &scene, const EditorSurface &
     emission.meanBase = std::max(emission.meanBase, 0.25f);
 }
 
+const EditorTexture *FindEffectiveSurfaceAlbedoTexture(const EditorScene &scene,
+                                                       const EditorSurface &surface,
+                                                       const EditorMaterialParams &params)
+{
+    if (!params.baseTexture.empty())
+    {
+        if (const EditorTexture *baseTex = FindEditorSceneTextureByName(scene, params.baseTexture))
+        {
+            return baseTex;
+        }
+    }
+    return FindEditorSurfaceTexture(scene, surface);
+}
+
+bool PopulateUniformEmissiveDtalInfo(const EditorScene &scene, const EditorSurface &surface,
+                                     const EditorMaterialParams &params,
+                                     EditorMaterialEmission &emission)
+{
+    const EditorTexture *albedoTex = FindEffectiveSurfaceAlbedoTexture(scene, surface, params);
+    if (!IsEditorUniformFullTextureEmissive(params, albedoTex))
+    {
+        return false;
+    }
+    if (emission.valid && emission.uniform && emission.meanBase > 1.0e-6f)
+    {
+        return true;
+    }
+
+    if (!ComputeEditorTextureMeanAlbedoRgb(albedoTex, params.baseFactor, emission.color))
+    {
+        if (albedoTex != nullptr && albedoTex->hasSurfaceLightColor)
+        {
+            std::copy_n(albedoTex->surfaceLightColor, 3, emission.color);
+        }
+        else
+        {
+            emission.color[0] = 1.0f;
+            emission.color[1] = 1.0f;
+            emission.color[2] = 1.0f;
+        }
+    }
+
+    emission.valid = true;
+    emission.uniform = true;
+    emission.mean = 1.0f;
+    emission.meanBase = 1.0f;
+    emission.hasGlow = false;
+    return true;
+}
+
 SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
                                                      const EditorSurface &surface,
                                                      const EditorMaterialParams &params,
@@ -1793,8 +1844,10 @@ SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
                                                      EditorMaterialEmission &emission)
 {
     SurfaceLightModeParams out;
-    out.masked = emission.valid && emission.meanBase > 1.0e-6f;
-    if (!explicitDtal)
+    out.masked = emission.valid && !emission.uniform && emission.meanBase > 1.0e-6f;
+    const bool uniformEmissive =
+        !out.masked && PopulateUniformEmissiveDtalInfo(scene, surface, params, emission);
+    if (!explicitDtal && !uniformEmissive)
     {
         ResolveAutoEmissiveFallback(scene, surface, emission);
     }
@@ -1803,7 +1856,9 @@ SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
     out.proxy = explicitDtal ? settings.dtalProxy : false;
     out.normalOffset = ComputeEditorSurfaceEmissiveNormalOffset(scene, surface, params);
     const float *baseColor =
-        explicitDtal ? ((params.hasLightColor || !out.masked) ? params.lightColor : emission.color)
+        explicitDtal ? ((params.hasLightColor || (!out.masked && !uniformEmissive))
+                            ? params.lightColor
+                            : emission.color)
                      : emission.color;
     std::copy_n(baseColor, 3, out.color);
     return out;
@@ -2522,13 +2577,15 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
 
     const EditorRenderSettings &settings = *request.settings;
     const EditorMaterialParams &params = *request.params;
-    const bool masked = request.emission.valid && request.emission.meanBase > 1.0e-6f;
+    const bool masked =
+        request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
     const float globalFactor =
         (std::max(0.0f, settings.globalLightMult) * 0.1f) * settings.emissionLightIntensity *
         settings.brightness;
     DynamicTriEmitParams emit{
         request,
-        (params.hasLightColor || !masked) ? params.lightColor : request.emission.color,
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
         params.lightBrightness * kEditorEmissionLightScale * globalFactor,
         masked,
         0.0f,
