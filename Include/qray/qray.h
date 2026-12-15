@@ -2370,6 +2370,16 @@ typedef struct QrDistortionPrimitive
 
 #define QR_MAX_DISTORTION_PRIMITIVES 64
 
+typedef struct QrPostEffectsUnderwaterParams
+{
+    QrBool32    isActive;           /* 0 disables underwater murk, particles, and blur */
+    float       murkIntensity;      /* [0..2], default 1.0 */
+    float       murkDensity;        /* [0..3], default 1.0 */
+    float       blurStrength;       /* [0..2], default 1.0 */
+    float       particleIntensity;  /* [0..2], default 1.0 */
+    float       particleDensity;    /* [0..2], default 1.0 */
+} QrPostEffectsUnderwaterParams;
+
 typedef struct QrDrawFramePostEffectsParams
 {
     const QrPostEffectWipe                  *pWipe;
@@ -2395,6 +2405,7 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsWaterDropsParams     *pAcidDrops;
     const QrPostEffectsScreenDropsParams    *pScreenDrops;
     const QrPostEffectsScreenLiquidsParams  *pScreenLiquids;
+    const QrPostEffectsUnderwaterParams     *pUnderwater;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType

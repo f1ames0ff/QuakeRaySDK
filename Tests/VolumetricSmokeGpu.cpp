@@ -2440,6 +2440,7 @@ void CreateHalfResUpscaleLayoutsAndPipelines(const SmokeTestEnv &baseEnv,
         nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL_PREV)),
         nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD_PREV)),
         nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_MOTION)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH)),
     }, &fbOffsets);
     rig.blurFbLayout = CreateTestComputeLayout(baseEnv.dev, {
         nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH)),
@@ -2603,7 +2604,8 @@ void BuildHalfResBindingSets(const SmokeTestEnv &baseEnv,
             .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL), rig.dummyFbTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL_PREV), rig.dummyFbTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD_PREV), rig.depthWorldTex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_MOTION), rig.dummyFbTex)),
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_MOTION), rig.dummyFbTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH), rig.q2DepthTex)),
         rig.accumFbLayout);
     rig.blurFbSet = baseEnv.dev->createBindingSet(
         nvrhi::BindingSetDesc()

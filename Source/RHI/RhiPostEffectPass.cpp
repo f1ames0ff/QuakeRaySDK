@@ -26,6 +26,7 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../Generated/ShaderCommonCFramebuf.h"
 #include "../Utils.h"
+#include <qray/effects_policy.h>
 
 #include <algorithm>
 #include <cassert>
@@ -49,8 +50,23 @@ const char *const HUE_SHIFT_SHADER_FILE_NAME = "EfHueShift.comp.spv";
 const char *const DISTORTED_SIDES_SHADER_FILE_NAME = "EfDistortedSides.comp.spv";
 const char *const RADIAL_BLUR_SHADER_FILE_NAME = "EfRadialBlur.comp.spv";
 const char *const POST_FINISH_SHADER_FILE_NAME = "CmPostFinish.comp.spv";
+const char *const UNDERWATER_SHADER_FILE_NAME = "EfUnderwater.comp.spv";
 const char *const WATER_DROPS_SHADER_FILE_NAME = "EfWaterDrops.comp.spv";
 const char *const WIPE_SHADER_FILE_NAME = "EfWipe.comp.spv";
+
+constexpr FramebufferImageIndex POST_EFFECT_FB_IMAGES[] =
+{
+    FB_IMAGE_INDEX_UPSCALED_PING,
+    FB_IMAGE_INDEX_UPSCALED_PONG,
+    FB_IMAGE_INDEX_ALBEDO,
+    FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
+    FB_IMAGE_INDEX_DEPTH_WORLD,
+    FB_IMAGE_INDEX_SURFACE_POSITION,
+    FB_IMAGE_INDEX_THROUGHPUT,
+    FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST,
+    FB_IMAGE_INDEX_Q2_VIEW_DEPTH,
+    FB_IMAGE_INDEX_GOD_RAYS_FILTERED,
+};
 
 static_assert(COMPUTE_EFFECT_GROUP_SIZE_X == 16 && COMPUTE_EFFECT_GROUP_SIZE_Y == 16,
               "the module's dispatch formula is written for the engine's 16 x 16 effect workgroup");
@@ -130,6 +146,13 @@ struct EffectWaterDropsUniform
     EffectScreenDropUniform drops[QR_MAX_SCREEN_LIQUID_DROPS];
 };
 static_assert(sizeof(EffectWaterDropsUniform) == 128u + QR_MAX_SCREEN_LIQUID_DROPS * 32u);
+
+struct EffectUnderwaterUniform
+{
+    float control[4]; // { blurStrength, particleIntensity, particleDensity, mediaKind (0=water, 1=acid) }
+    float tint[4];    // { tintR, tintG, tintB, time }
+};
+static_assert(sizeof(EffectUnderwaterUniform) == 32u);
 
 void LogMessage(const RhiPostEffectPass::PrintFunction &print, const std::string &message)
 {
@@ -326,6 +349,8 @@ RhiPostEffectPass::~RhiPostEffectPass()
         target.simpleSet = nullptr;
         target.bilinearPingSet = nullptr;
         target.bilinearPongSet = nullptr;
+        target.underwaterPingSet = nullptr;
+        target.underwaterPongSet = nullptr;
         target.albedoSet = nullptr;
         target.wipeSet = nullptr;
         target.uniformSet = nullptr;
@@ -336,6 +361,8 @@ RhiPostEffectPass::~RhiPostEffectPass()
     {
         postFinishSets[i] = nullptr;
         postFinishUniforms[i] = nullptr;
+        underwaterSets[i] = nullptr;
+        underwaterUniforms[i] = nullptr;
         waterDropsSets[i] = nullptr;
         waterDropsUniforms[i] = nullptr;
     }
@@ -346,6 +373,7 @@ RhiPostEffectPass::~RhiPostEffectPass()
 
     simpleFramebufferLayout = nullptr;
     bilinearFramebufferLayout = nullptr;
+    underwaterFramebufferLayout = nullptr;
     albedoFramebufferLayout = nullptr;
     wipeFramebufferLayout = nullptr;
     uniformLayout = nullptr;
@@ -379,6 +407,27 @@ bool RhiPostEffectPass::CreateBindingLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_UPSCALED_PONG));
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT));
         bilinearFramebufferLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET)
+                                   .setSamplerOffset(FRAMEBUFFER_SAMPLER_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT));
+        for (uint32_t i = 0; i < UNDERWATER_SRV_COUNT; i++)
+        {
+            const FramebufferImageIndex fbImg = POST_EFFECT_FB_IMAGES[UNDERWATER_SRV_SLOTS[i]];
+            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(
+                ShFramebuffers_Sampled_Bindings[fbImg] - FRAMEBUFFER_SRV_OFFSET));
+        }
+        underwaterFramebufferLayout = device->createBindingLayout(desc);
     }
 
     {
@@ -429,9 +478,9 @@ bool RhiPostEffectPass::CreateBindingLayouts()
     }
 
     if (simpleFramebufferLayout == nullptr || bilinearFramebufferLayout == nullptr ||
-        albedoFramebufferLayout == nullptr || wipeFramebufferLayout == nullptr ||
-        uniformLayout == nullptr || postFinishParamsLayout == nullptr ||
-        pushConstantLayout == nullptr)
+        underwaterFramebufferLayout == nullptr || albedoFramebufferLayout == nullptr ||
+        wipeFramebufferLayout == nullptr || uniformLayout == nullptr ||
+        postFinishParamsLayout == nullptr || pushConstantLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create a post-effect pass binding layout");
         return false;
@@ -556,6 +605,7 @@ bool RhiPostEffectPass::CreateEffectPipelines()
         FB_SIMPLE = 0,
         FB_BILINEAR = 1,
         FB_ALBEDO = 2,
+        FB_UNDERWATER = 3,
     };
 
     struct EffectDesc
@@ -574,6 +624,7 @@ bool RhiPostEffectPass::CreateEffectPipelines()
         { EFFECT_DISTORTED_SIDES, "distorted sides", DISTORTED_SIDES_SHADER_FILE_NAME, FB_BILINEAR },
         { EFFECT_RADIAL_BLUR, "radial blur", RADIAL_BLUR_SHADER_FILE_NAME, FB_BILINEAR },
         { EFFECT_POST_FINISH, "post finish", POST_FINISH_SHADER_FILE_NAME, FB_SIMPLE },
+        { EFFECT_UNDERWATER, "underwater", UNDERWATER_SHADER_FILE_NAME, FB_UNDERWATER },
         { EFFECT_WATER_DROPS, "water drops", WATER_DROPS_SHADER_FILE_NAME, FB_BILINEAR },
     };
 
@@ -597,9 +648,13 @@ bool RhiPostEffectPass::CreateEffectPipelines()
         {
             framebufferLayout = albedoFramebufferLayout.Get();
         }
+        else if (desc.framebufferKind == FB_UNDERWATER)
+        {
+            framebufferLayout = underwaterFramebufferLayout.Get();
+        }
 
         nvrhi::IBindingLayout *thirdLayout = pushConstantLayout.Get();
-        if (desc.id == EFFECT_POST_FINISH || desc.id == EFFECT_WATER_DROPS)
+        if (desc.id == EFFECT_POST_FINISH || desc.id == EFFECT_UNDERWATER || desc.id == EFFECT_WATER_DROPS)
         {
             thirdLayout = postFinishParamsLayout.Get();
         }
@@ -657,6 +712,8 @@ bool RhiPostEffectPass::Create(nvrhi::IDevice *pDevice,
     if (!CreateBindingLayouts() || !CreateBilinearResources() ||
         !CreatePerFrameUniformResources(sizeof(PostFinishParams), "RhiPostEffectPass postFinishUniforms",
                                         postFinishUniforms, postFinishSets) ||
+        !CreatePerFrameUniformResources(sizeof(EffectUnderwaterUniform), "RhiPostEffectPass underwaterUniforms",
+                                        underwaterUniforms, underwaterSets) ||
         !CreatePerFrameUniformResources(sizeof(EffectWaterDropsUniform), "RhiPostEffectPass waterDropsUniforms",
                                         waterDropsUniforms, waterDropsSets))
     {
@@ -936,6 +993,89 @@ static uint32_t PopulateScreenDropsUniform(
     return validDropCount;
 }
 
+static bool BuildUnderwaterUniform(const RhiPostEffectPass::RenderInputs &inputs,
+                                   EffectUnderwaterUniform &outUniform)
+{
+    outUniform = {};
+    const bool submerged =
+        inputs.cameraMediaType == MEDIA_TYPE_WATER || inputs.cameraMediaType == MEDIA_TYPE_ACID;
+    const bool ignoreCameraMedia =
+        inputs.params.pScreenLiquids != nullptr &&
+        (inputs.params.pScreenLiquids->flags & QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT) != 0u;
+    if (!submerged || ignoreCameraMedia)
+    {
+        return false;
+    }
+
+    float blurStrength = QR_DEFAULT_UNDERWATER_BLUR_STRENGTH;
+    float particleIntensity = QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY;
+    float particleDensity = QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY;
+    if (const auto *uw = inputs.params.pUnderwater)
+    {
+        if (uw->isActive == 0)
+        {
+            return false;
+        }
+        blurStrength = ClampFiniteOrDefault(uw->blurStrength, 0.0f, 2.0f, QR_DEFAULT_UNDERWATER_BLUR_STRENGTH);
+        particleIntensity =
+            ClampFiniteOrDefault(uw->particleIntensity, 0.0f, 2.0f, QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY);
+        particleDensity =
+            ClampFiniteOrDefault(uw->particleDensity, 0.0f, 2.0f, QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY);
+    }
+
+    if (blurStrength <= 1e-4f && (particleIntensity <= 1e-4f || particleDensity <= 1e-4f))
+    {
+        return false;
+    }
+
+    outUniform.control[0] = blurStrength;
+    outUniform.control[1] = particleIntensity;
+    outUniform.control[2] = particleDensity;
+    outUniform.control[3] = (inputs.cameraMediaType == MEDIA_TYPE_ACID) ? 1.0f : 0.0f;
+    outUniform.tint[0] = 1.0f;
+    outUniform.tint[1] = 1.0f;
+    outUniform.tint[2] = 1.0f;
+    outUniform.tint[3] = std::isfinite(inputs.currentTime) ? inputs.currentTime : 0.0f;
+    return true;
+}
+
+void RhiPostEffectPass::RecordUnderwater(RenderState &state)
+{
+    EffectUnderwaterUniform ubo{};
+    if (!BuildUnderwaterUniform(state.inputs, ubo))
+    {
+        return;
+    }
+
+    if (!EnsureTargetReady(state))
+    {
+        return;
+    }
+
+    nvrhi::IBuffer *const paramsBuffer =
+        (state.inputs.frameIndex < MAX_FRAMES_IN_FLIGHT) ? underwaterUniforms[state.inputs.frameIndex].Get() : nullptr;
+    if (paramsBuffer == nullptr)
+    {
+        return;
+    }
+
+    for (uint32_t i = 0; i < UNDERWATER_SRV_COUNT; i++)
+    {
+        state.inputs.pCommandList->beginTrackingTextureState(
+            state.pTarget->textures[UNDERWATER_SRV_SLOTS[i]], nvrhi::AllSubresources,
+            nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    rhi::writeBuffer(state.inputs.pCommandList, paramsBuffer, &ubo, sizeof(ubo));
+
+    if (DispatchReadyEffect(state, EFFECT_UNDERWATER, nullptr, 0))
+    {
+        state.sourceIsPing = !state.sourceIsPing;
+        state.bilinearSampled = true;
+        state.underwaterSampled = true;
+    }
+}
+
 void RhiPostEffectPass::RecordWaterDrops(RenderState &state)
 {
     EffectWaterDropsUniform ubo{};
@@ -984,6 +1124,16 @@ void RhiPostEffectPass::FinalizeRenderStates(const RenderState &state) const
                                                    nvrhi::ResourceStates::UnorderedAccess);
     }
 
+    if (state.underwaterSampled)
+    {
+        for (uint32_t i = 0; i < UNDERWATER_SRV_COUNT; i++)
+        {
+            state.inputs.pCommandList->setTextureState(
+                state.pTarget->textures[UNDERWATER_SRV_SLOTS[i]], nvrhi::AllSubresources,
+                nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+
     if (!state.sourceIsPing && !state.inputs.allowPongOutput)
     {
         state.inputs.timerSink.Begin(state.inputs.pCommandList, rhi::IDTECH8_TIMER_POST_COPY);
@@ -1017,6 +1167,7 @@ void RhiPostEffectPass::Render(const RenderInputs &inputs)
         true,
         false,
         false,
+        false,
         Utils::GetWorkGroupCount(inputs.upscaledWidth, EFFECT_GROUP_SIZE),
         Utils::GetWorkGroupCount(inputs.upscaledHeight, EFFECT_GROUP_SIZE),
     };
@@ -1025,6 +1176,7 @@ void RhiPostEffectPass::Render(const RenderInputs &inputs)
     RecordBaseTransition(state, EFFECT_INVERSE_BW, MakeTransitionInput(inputs.params.pInverseBlackAndWhite), true, false);
     RecordBaseTransition(state, EFFECT_HUE_SHIFT, MakeTransitionInput(inputs.params.pHueShift), true, false);
     RecordPostFinish(state);
+    RecordUnderwater(state);
     RecordBaseTransition(state, EFFECT_DISTORTED_SIDES, MakeTransitionInput(inputs.params.pDistortedSides), false, true);
     RecordBaseTransition(state, EFFECT_RADIAL_BLUR, MakeTransitionInput(inputs.params.pRadialBlur), false, true);
     RecordWaterDrops(state);
@@ -1161,20 +1313,18 @@ bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
         resolution.upscaledHeight,
     };
 
-    const FramebufferImageIndex images[IMAGE_COUNT] =
-    {
-        FB_IMAGE_INDEX_UPSCALED_PING,
-        FB_IMAGE_INDEX_UPSCALED_PONG,
-        FB_IMAGE_INDEX_ALBEDO,
-        FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
-    };
-
     const VkExtent2D expectedExtents[IMAGE_COUNT] =
     {
         { resolution.upscaledWidth, resolution.upscaledHeight },
         { resolution.upscaledWidth, resolution.upscaledHeight },
         { resolution.renderWidth, resolution.renderHeight },
         { resolution.upscaledWidth, resolution.upscaledHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.renderWidth, resolution.renderHeight },
     };
 
     for (uint32_t i = 0; i < IMAGE_COUNT; i++)
@@ -1185,7 +1335,7 @@ bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
         }
 
         const auto [image, view, format, extent] =
-            pFramebuffers->GetImageHandles(images[i], frameIndex, resolutionState);
+            pFramebuffers->GetImageHandles(POST_EFFECT_FB_IMAGES[i], frameIndex, resolutionState);
 
         outInfo.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
         outInfo.views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
@@ -1208,7 +1358,7 @@ bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
             {
                 warnedUnexpectedSize = true;
                 LogMessage(print, std::string("Warning: RHI: the post-effect pass got \"") +
-                                      ShFramebuffers_DebugNames[images[i]] +
+                                      ShFramebuffers_DebugNames[POST_EFFECT_FB_IMAGES[i]] +
                                       "\", which is not sized as the module expects; the chain is skipped");
             }
             return false;
@@ -1223,14 +1373,6 @@ bool RhiPostEffectPass::UpdateTargetImages(Target &target,
                                            const TargetResolution &resolution,
                                            const FrameImageInfo &info)
 {
-    const FramebufferImageIndex images[IMAGE_COUNT] =
-    {
-        FB_IMAGE_INDEX_UPSCALED_PING,
-        FB_IMAGE_INDEX_UPSCALED_PONG,
-        FB_IMAGE_INDEX_ALBEDO,
-        FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
-    };
-
     bool framebuffersChanged = target.renderWidth != resolution.renderWidth ||
                                target.renderHeight != resolution.renderHeight ||
                                target.upscaledWidth != resolution.upscaledWidth ||
@@ -1256,7 +1398,7 @@ bool RhiPostEffectPass::UpdateTargetImages(Target &target,
         }
 
         const std::string debugName = std::string("RhiPostEffectPass ") +
-                                      ShFramebuffers_DebugNames[images[i]] +
+                                      ShFramebuffers_DebugNames[POST_EFFECT_FB_IMAGES[i]] +
                                       " frame " + std::to_string(frameIndex);
 
         target.textures[i] = rhi::wrapEngineStorageImage(
@@ -1379,6 +1521,66 @@ bool RhiPostEffectPass::PrepareBilinearFramebufferSets(Target &target)
     return true;
 }
 
+void RhiPostEffectPass::AddUnderwaterFramebufferSrvs(nvrhi::BindingSetDesc &setDesc, const nvrhi::TextureHandle *textures)
+{
+    static_assert(std::size(POST_EFFECT_FB_IMAGES) == IMAGE_COUNT,
+                  "POST_EFFECT_FB_IMAGES must match RhiPostEffectPass::ImageSlot count");
+    for (uint32_t i = 0; i < UNDERWATER_SRV_COUNT; i++)
+    {
+        const uint32_t slot = UNDERWATER_SRV_SLOTS[i];
+        const FramebufferImageIndex fbImg = POST_EFFECT_FB_IMAGES[slot];
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            ShFramebuffers_Sampled_Bindings[fbImg] - FRAMEBUFFER_SRV_OFFSET, textures[slot]));
+    }
+}
+
+bool RhiPostEffectPass::PrepareUnderwaterFramebufferSets(Target &target)
+{
+    if (target.underwaterPingSet == nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), dummyUavTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), target.textures[IMAGE_PONG]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), target.textures[IMAGE_PING]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), dummySrvTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT, linearSampler));
+        AddUnderwaterFramebufferSrvs(setDesc, target.textures);
+        target.underwaterPingSet = device->createBindingSet(setDesc, underwaterFramebufferLayout);
+    }
+
+    if (target.underwaterPongSet == nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), target.textures[IMAGE_PING]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUavTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), dummySrvTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), target.textures[IMAGE_PONG]));
+        setDesc.addItem(nvrhi::BindingSetItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT, linearSampler));
+        AddUnderwaterFramebufferSrvs(setDesc, target.textures);
+        target.underwaterPongSet = device->createBindingSet(setDesc, underwaterFramebufferLayout);
+    }
+
+    if (target.underwaterPingSet == nullptr || target.underwaterPongSet == nullptr)
+    {
+        if (!warnedMissingUnderwater)
+        {
+            warnedMissingUnderwater = true;
+            LogMessage(print, "Warning: RHI: failed to create the post-effect underwater binding set, the pass is skipped");
+        }
+        return false;
+    }
+
+    return true;
+}
+
 bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
 {
     if (target.simpleSet == nullptr)
@@ -1402,7 +1604,7 @@ bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
         }
     }
 
-    if (!PrepareBilinearFramebufferSets(target))
+    if (!PrepareBilinearFramebufferSets(target) || !PrepareUnderwaterFramebufferSets(target))
     {
         return false;
     }
@@ -1543,6 +1745,10 @@ nvrhi::IBindingSet *RhiPostEffectPass::SelectFramebufferBindingSet(const Target 
     {
         return sourceIsPing ? target.bilinearPingSet.Get() : target.bilinearPongSet.Get();
     }
+    if (effect == EFFECT_UNDERWATER)
+    {
+        return sourceIsPing ? target.underwaterPingSet.Get() : target.underwaterPongSet.Get();
+    }
     if (effect == EFFECT_INVERSE_BW || effect == EFFECT_HUE_SHIFT)
     {
         return target.albedoSet;
@@ -1570,10 +1776,17 @@ bool RhiPostEffectPass::BindEffectResources(const DispatchArgs &args, nvrhi::Com
     computeState.addBindingSet(framebufferSet);
     computeState.addBindingSet(target.uniformSet);
 
-    if (args.effect == EFFECT_POST_FINISH || args.effect == EFFECT_WATER_DROPS)
+    if (args.effect == EFFECT_POST_FINISH || args.effect == EFFECT_UNDERWATER || args.effect == EFFECT_WATER_DROPS)
     {
-        const nvrhi::BindingSetHandle *sets =
-            (args.effect == EFFECT_POST_FINISH) ? postFinishSets : waterDropsSets;
+        const nvrhi::BindingSetHandle *sets = waterDropsSets;
+        if (args.effect == EFFECT_POST_FINISH)
+        {
+            sets = postFinishSets;
+        }
+        else if (args.effect == EFFECT_UNDERWATER)
+        {
+            sets = underwaterSets;
+        }
         nvrhi::IBindingSet *paramSet =
             (args.frameIndex < MAX_FRAMES_IN_FLIGHT) ? sets[args.frameIndex].Get() : nullptr;
         if (paramSet == nullptr)
@@ -1706,6 +1919,8 @@ void RhiPostEffectPass::ReleaseFramebufferSets(Target &target)
             std::addressof(target.simpleSet),
             std::addressof(target.bilinearPingSet),
             std::addressof(target.bilinearPongSet),
+            std::addressof(target.underwaterPingSet),
+            std::addressof(target.underwaterPongSet),
             std::addressof(target.albedoSet),
             std::addressof(target.wipeSet),
         };
@@ -1721,6 +1936,8 @@ void RhiPostEffectPass::ReleaseFramebufferSets(Target &target)
     target.simpleSet = nullptr;
     target.bilinearPingSet = nullptr;
     target.bilinearPongSet = nullptr;
+    target.underwaterPingSet = nullptr;
+    target.underwaterPongSet = nullptr;
     target.albedoSet = nullptr;
     target.wipeSet = nullptr;
 }

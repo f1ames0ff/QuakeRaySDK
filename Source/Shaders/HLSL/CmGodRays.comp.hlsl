@@ -72,6 +72,7 @@
 #include "CloudShadowWorld.hlsli"
 #include "Random.hlsli"
 #include "LightShafts.hlsli"
+#include "UnderwaterAtmosphere.hlsli"
 
 // The GLSL original declares the workgroup size here; in HLSL it is an attribute of the
 // entry point instead, so the shader itself carries [numthreads(16, 16, 1)].
@@ -243,7 +244,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const float3 surfacePos = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0)).xyz;
     const float3 direction  = framebufViewDirection_Sampled.Load(int3(cbPix, 0)).xyz;
-    const float3 throughput = framebufThroughput_Sampled.Load(int3(cbPix, 0)).xyz;
+    const float4 throughputSample = framebufThroughput_Sampled.Load(int3(cbPix, 0));
+    const float4 godRaysSegData = (push.passIndex != 0)
+        ? framebufQ2GodRaysThroughputDist_Sampled.Load(int3(cbPix, 0))
+        : (float4)0.0;
 
     // In the reflection pass the march follows the reflected segment only,
     // starting at the reflection point (surfacePos - direction * segmentLen);
@@ -251,7 +255,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float rayDistance;
     if (push.passIndex != 0)
     {
-        rayDistance = framebufQ2GodRaysThroughputDist_Sampled.Load(int3(cbPix, 0)).w;
+        rayDistance = godRaysSegData.w;
     }
     else
     {
@@ -282,7 +286,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 originalPos;
     if (isSky && push.passIndex != 0)
     {
-        originalPos = framebufQ2GodRaysThroughputDist_Sampled.Load(int3(cbPix, 0)).rgb;
+        originalPos = godRaysSegData.rgb;
     }
     else if (isSky)
     {
@@ -293,16 +297,24 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         originalPos = surfacePos - direction * rayDistance;
     }
 
-    // Medium the camera is in (Q2RTX reads the surface material's medium; for
-    // the primary segment the camera medium is the physically correct one).
-    // In media the phase becomes more isotropic and the light is extinguished.
-    const uint medium = globalUniform.cameraMediaType;
+    // Segment medium: primary pass uses cameraMediaType; reflection/refraction pass decodes the
+    // final segment medium encoded in framebufThroughput.a so underwater refracted segments get
+    // water/acid scattering while Snell's-window sky segments get vacuum scattering.
+    const uint medium = (push.passIndex != 0)
+        ? decodeThroughputSegmentMedia(throughputSample.a, globalUniform.cameraMediaType)
+        : globalUniform.cameraMediaType;
+
+    // Entry throughput before this segment's medium transmittance was applied (prevents double
+    // Beer-Lambert attenuation when RaygenPrimary/ReflectRefract already absorbed to the hit wall).
+    const float3 entryThroughput = (push.passIndex == 0)
+        ? (float3)1.0
+        : (isSky ? throughputSample.rgb : godRaysSegData.rgb);
 
     // godRaysParams.sunDirection points TOWARD the sun (Q2RTX convention)
     const float cosa = dot(direction, godRaysParams[0].sunDirection.xyz);
     const float eccentricity = (medium == MEDIA_TYPE_VACUUM)
         ? godRaysParams[0].godRaysEccentricity
-        : 0.5;
+        : 0.55;
     const float phase = ScatterPhase_HenyeyGreenstein(cosa, eccentricity);
 
     float offset = 0.0;
@@ -399,7 +411,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             scalarThrough *= max(1.0 - stepTau * 0.0001, 0.0);
         }
 
-        inscatter = throughput * (scalarInscatter * phase);
+        inscatter = entryThroughput * (scalarInscatter * phase);
     }
     else
     {
@@ -417,6 +429,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         float3 through = (float3)1.0;
         float3 mediumInscatter = (float3)0.0;
+        const float shimmerTime = globalUniform.time * max(globalUniform.waterWaveSpeed, 0.25);
 
         for (uint stepIdx = 0u; stepIdx < 1024u; stepIdx++)
         {
@@ -432,10 +445,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             const float3 uvz = smOrigin + smDir * offset;
             float shadow = texShadowMap.SampleLevel(texShadowMap_Sampler, uvz.xy, 0).x > uvz.z ? 1.0 : 0.0;
-            if (hasCloudShadow && shadow > 0.0)
+            if (shadow > 0.0)
             {
                 const float3 currentPos = originalPos + direction * offset;
-                shadow *= getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
+                if (hasCloudShadow)
+                {
+                    shadow *= getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
+                }
+                shadow *= underwaterSunCausticShimmer(
+                    currentPos, godRaysParams[0].sunDirection.xyz, globalUniform.worldUpVector.xyz, shimmerTime);
             }
 
             const float stepTau = stepLength * density;
@@ -443,15 +461,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             through *= exp(-stepTau * extinctionFactors);
         }
 
-        inscatter = (mediumInscatter * throughput) * phase;
+        inscatter = (mediumInscatter * entryThroughput) * phase;
     }
 
     float3 inscatterColor = inscatter * godRaysParams[0].sunColor.rgb * godRaysParams[0].godRaysIntensity * 0.0001;
 
-    // underwater the volumetric sunlight is much denser (Q2RTX pt_water_density)
+    // Underwater/slime volumetric sunlight scatters much more strongly than clean air.
     if (medium == MEDIA_TYPE_WATER)
     {
-        inscatterColor *= globalUniform.waterColorAndDensity.a * 30.0;
+        const float waterScatter = max(globalUniform.waterColorAndDensity.a, 1.0) * 3.5;
+        inscatterColor *= waterScatter;
+    }
+    else if (medium == MEDIA_TYPE_ACID)
+    {
+        const float acidDensity = max(globalUniform.acidColorAndDensity.a, 1.0);
+        const float acidScatter = clamp(5.0 * max(1.0, 0.5 * sqrt(acidDensity)), 5.0, 8.0);
+        inscatterColor *= acidScatter;
     }
 
     if (push.passIndex != 0)

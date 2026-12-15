@@ -80,6 +80,12 @@ void TestDefaultEffectsSettings()
     ExpectNear(d.filmGrain, 0.5f, 1e-5f, "default film grain is 50%");
     ExpectNear(d.localExposure, 0.0f, 1e-5f, "default local exposure is 0%");
     ExpectNear(d.waterDropsIntensity, 2.0f, 1e-5f, "default water drops intensity");
+    ExpectTrue(d.underwater == 1, "default underwater atmosphere enabled");
+    ExpectNear(d.underwaterMurkIntensity, 1.0f, 1e-5f, "default underwater murk intensity");
+    ExpectNear(d.underwaterMurkDensity, 1.0f, 1e-5f, "default underwater murk density");
+    ExpectNear(d.underwaterBlurStrength, 1.0f, 1e-5f, "default underwater blur strength");
+    ExpectNear(d.underwaterParticleIntensity, 1.0f, 1e-5f, "default underwater particle intensity");
+    ExpectNear(d.underwaterParticleDensity, 1.0f, 1e-5f, "default underwater particle density");
 }
 
 void TestTonemapMenuCatalogAndStepping()

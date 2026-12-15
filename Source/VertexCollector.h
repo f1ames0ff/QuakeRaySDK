@@ -150,6 +150,15 @@ public:
         uint32_t vertexCount;
         float model[16];
     };
+    static constexpr bool ShouldCastSunShadow(VertexCollectorFilterTypeFlags filter) noexcept
+    {
+        constexpr VertexCollectorFilterTypeFlags kShadowSkipMask =
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PV_WORLD_2) |
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PT_REFRACT) |
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON);
+        return (filter & kShadowSkipMask) == 0;
+    }
+
     std::vector<GeometryDrawInfo> GetGeometryDrawInfos() const;
     void GetDrawInfosByFilterMask(VertexCollectorFilterTypeFlags filterMask,
                                   std::vector<GeometryDrawInfo> &outResult) const;

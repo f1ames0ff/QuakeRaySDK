@@ -120,6 +120,24 @@ extern "C" {
 #define QR_DEFAULT_WATERDROPS_INTENSITY_STR "2.0"
 #define QR_SLIDER_MAX_WATERDROPS_INTENSITY 2.0f
 
+#define QR_DEFAULT_UNDERWATER 1.0f
+#define QR_DEFAULT_UNDERWATER_STR "1"
+#define QR_DEFAULT_UNDERWATER_MURK_INTENSITY 1.0f
+#define QR_DEFAULT_UNDERWATER_MURK_INTENSITY_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_MURK_INTENSITY 2.0f
+#define QR_DEFAULT_UNDERWATER_MURK_DENSITY 1.0f
+#define QR_DEFAULT_UNDERWATER_MURK_DENSITY_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_MURK_DENSITY 3.0f
+#define QR_DEFAULT_UNDERWATER_BLUR_STRENGTH 1.0f
+#define QR_DEFAULT_UNDERWATER_BLUR_STRENGTH_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_BLUR_STRENGTH 2.0f
+#define QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY 1.0f
+#define QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_PARTICLE_INTENSITY 2.0f
+#define QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY 1.0f
+#define QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_PARTICLE_DENSITY 2.0f
+
 typedef struct QrTonemapMenuEntry
 {
     int         value;
@@ -160,6 +178,12 @@ typedef struct QrEffectsDefaults
     float chromaticAberration;
     int   waterDrops;
     float waterDropsIntensity;
+    int   underwater;
+    float underwaterMurkIntensity;
+    float underwaterMurkDensity;
+    float underwaterBlurStrength;
+    float underwaterParticleIntensity;
+    float underwaterParticleDensity;
 } QrEffectsDefaults;
 
 /* Returns the full SDK default post-effects, tonemapping, and HDR display configuration. */
@@ -198,6 +222,12 @@ static inline QrEffectsDefaults qrGetDefaultEffectsSettings(void)
     d.chromaticAberration = QR_DEFAULT_CHROMATIC_ABERRATION;
     d.waterDrops = (int)QR_DEFAULT_WATERDROPS;
     d.waterDropsIntensity = QR_DEFAULT_WATERDROPS_INTENSITY;
+    d.underwater = (int)QR_DEFAULT_UNDERWATER;
+    d.underwaterMurkIntensity = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;
+    d.underwaterMurkDensity = QR_DEFAULT_UNDERWATER_MURK_DENSITY;
+    d.underwaterBlurStrength = QR_DEFAULT_UNDERWATER_BLUR_STRENGTH;
+    d.underwaterParticleIntensity = QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY;
+    d.underwaterParticleDensity = QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY;
     return d;
 }
 

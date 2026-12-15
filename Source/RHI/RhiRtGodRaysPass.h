@@ -487,6 +487,8 @@ private:
         // RenderReflections. The wraps and sets above stay valid across the reflect/refract block
         // in between; this flag is what keeps the second call safe against a missing input call.
         bool reflectionsPending = false;
+        bool sunReflectionsPending = false;
+        bool volumeShaftsPending = false;
         bool halfResLightShafts = false;
     };
 
@@ -566,6 +568,15 @@ private:
                                  Target &target,
                                  bool sunGodRaysActive,
                                  bool volumeShaftsActive);
+    bool ConsumePendingReflections(uint32_t frameIndex,
+                                   bool &outRunSunRefl,
+                                   bool &outRunVolumeShafts);
+    void RecordReflectionDispatches(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const Target &target,
+                                    bool runSunRefl,
+                                    bool runVolumeShafts,
+                                    uint32_t godRaysEnabled);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.

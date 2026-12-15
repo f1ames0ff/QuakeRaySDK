@@ -3436,6 +3436,7 @@ void NvrhiFrameSkeleton::SubmitParallelSceneMainGraphics(nvrhi::ICommandList *co
     if (state.godRaysReflectionsPending && godRaysPass != nullptr && godRaysPass->IsCreated())
     {
         BeginGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+        godRaysPass->SetOccluderDepthTexture(frameIndex, GetPrimaryOccluderDepth(frameIndex));
         godRaysPass->RenderReflections(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
                                        worldUniformBuffer.Get(), state.godRaysParams);
         EndGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
@@ -5038,6 +5039,7 @@ void NvrhiFrameSkeleton::RecordPostEffects(nvrhi::ICommandList *commandList,
         peInputs.sharpenTechnique = sky.renderResolution != nullptr
             ? sky.renderResolution->GetSharpeningTechnique()
             : QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        peInputs.cameraMediaType = uniform->cameraMediaType;
         peInputs.timerSink = MakeSubpassTimerSink(frameIndex, false);
         peInputs.allowPongOutput = (sky.postEffectParams.pWipe == nullptr);
         postEffectPass->Render(peInputs);
@@ -5969,7 +5971,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     {
         GodRaysFrameModes effectiveModes = modes;
         effectiveModes.sunShadowMapNeeded = shadow.rendered;
-        effectiveModes.traceReflections = modes.traceReflections && shadow.rendered;
+        effectiveModes.traceReflections = modes.traceReflections && (shadow.rendered || froxelVolumeNeeded);
         PopulateGodRaysParams(sky.godRays, shadow.viewProjection, shadow.depthScale, effectiveModes, godRaysParams);
         PopulateSmokeAccumParams(sky, effectiveModes.smokePuffCount, godRaysParams);
         const LightShaftPrepFlags prepFlags{

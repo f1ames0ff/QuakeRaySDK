@@ -31,6 +31,7 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../Tonemapping.h"
 #include "../Utils.h"
+#include <qray/effects_policy.h>
 
 #include <algorithm>
 #include <cstring>
@@ -559,7 +560,7 @@ constexpr ComposeBinding SSS_BLUR_BINDINGS[SSS_BLUR_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM,       false, false },
 };
 
-constexpr uint32_t PREPARE_FINAL_BINDING_COUNT = 21;
+constexpr uint32_t PREPARE_FINAL_BINDING_COUNT = 23;
 constexpr ComposeBinding PREPARE_FINAL_BINDINGS[PREPARE_FINAL_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_ALBEDO,               false, false }, // 124  framebufAlbedo_Sampled
@@ -575,6 +576,8 @@ constexpr ComposeBinding PREPARE_FINAL_BINDINGS[PREPARE_FINAL_BINDING_COUNT] =
     { FB_IMAGE_INDEX_ACID_FOG,             false, false }, // 184  framebufAcidFog_Sampled
     { FB_IMAGE_INDEX_SCREEN_EMISSION,      false, false }, // 186  framebufScreenEmission_Sampled
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED,    false, false }, // 188  framebufGodRaysFiltered_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,        false, false }, // 205  framebufQ2ViewDepth_Sampled
+    { FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST, false, false }, // 213 framebufQ2GodRaysThroughputDist_Sampled
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true, false }, //  16  framebufUnfilteredIndirectSH_R
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true, false }, //  17  framebufUnfilteredIndirectSH_G
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true, false }, //  18  framebufUnfilteredIndirectSH_B
@@ -1474,6 +1477,26 @@ OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs 
 
     push.data[12] = opticalCaStrength;
     push.data[13] = std::max(1.0f, SanitizeClamped(inputs.hdrDisplayPeakRatio, 1.0f, 128.0f));
+
+    const bool ignoreCameraMedia =
+        inputs.postEffectParams.pScreenLiquids != nullptr &&
+        (inputs.postEffectParams.pScreenLiquids->flags & QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT) != 0u;
+    if (!ignoreCameraMedia)
+    {
+        if (const auto *uw = inputs.postEffectParams.pUnderwater)
+        {
+            if (uw->isActive != 0)
+            {
+                push.data[14] = SanitizeClamped(uw->murkIntensity, 0.0f, 2.0f);
+                push.data[15] = SanitizeClamped(uw->murkDensity, 0.0f, 3.0f);
+            }
+        }
+        else
+        {
+            push.data[14] = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;
+            push.data[15] = QR_DEFAULT_UNDERWATER_MURK_DENSITY;
+        }
+    }
     return push;
 }
 

@@ -2014,7 +2014,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->indexOfRefractionWater = std::max( 0.0f, rr.indexOfRefractionWater );
 
         memcpy( gu->waterColorAndDensity, rr.waterColor.data, 3 * sizeof( float ) );
-        gu->waterColorAndDensity[ 3 ] = 0.0f;
+        gu->waterColorAndDensity[ 3 ] = 1.0f;
 
         memcpy( gu->acidColorAndDensity, rr.acidColor.data, 3 * sizeof( float ) );
         gu->acidColorAndDensity[ 3 ] = rr.acidDensity;
@@ -2058,7 +2058,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->indexOfRefractionWater = 1.33f;
 
         QR_SET_VEC3( gu->waterColorAndDensity, 0.3f, 0.73f, 0.63f );
-        gu->waterColorAndDensity[ 3 ] = 0.0f;
+        gu->waterColorAndDensity[ 3 ] = 1.0f;
 
         QR_SET_VEC3( gu->acidColorAndDensity, 0.0f, 0.66f, 0.55f );
         gu->acidColorAndDensity[ 3 ] = 10.0f;

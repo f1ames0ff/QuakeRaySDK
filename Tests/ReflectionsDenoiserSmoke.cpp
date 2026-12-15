@@ -284,7 +284,7 @@ constexpr std::array<FbEntry, 29> kAtrousBindings = {{
     { FB_IMAGE_INDEX_SCREEN_EMIS_R_T, false },
 }};
 
-constexpr std::array<FbEntry, 21> kPrepareFinalBindings = {{
+constexpr std::array<FbEntry, 23> kPrepareFinalBindings = {{
     { FB_IMAGE_INDEX_ALBEDO, false },
     { FB_IMAGE_INDEX_NORMAL, false },
     { FB_IMAGE_INDEX_DEPTH_WORLD, false },
@@ -298,6 +298,8 @@ constexpr std::array<FbEntry, 21> kPrepareFinalBindings = {{
     { FB_IMAGE_INDEX_ACID_FOG, false },
     { FB_IMAGE_INDEX_SCREEN_EMISSION, false },
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED, false },
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
+    { FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST, false },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true },
