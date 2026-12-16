@@ -492,7 +492,8 @@ void EditorUi::BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t cli
     m_pendingPopupCloseCount = 0;
 }
 
-bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight)
+bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight,
+                        bool submitToRenderer)
 {
     if (!m_ready || instance == nullptr || clientWidth == 0 || clientHeight == 0)
     {
@@ -500,6 +501,10 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
     }
 
     ImGui::Render();
+    if (!submitToRenderer)
+    {
+        return true;
+    }
 
     ImDrawData *drawData = ImGui::GetDrawData();
 

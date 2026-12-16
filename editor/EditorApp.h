@@ -445,6 +445,8 @@ private:
     void RenderSceneFrameContents(float deltaSeconds);
     void SubmitSceneFrame();
     void RequestInteractiveScreenshot();
+    bool ShouldSuppressUiForScreenshot() const;
+    void ClearInteractiveScreenshotState();
     void TryRequestScreenshot();
     void TryCompleteScreenshot();
     void AdvanceRenderedFrameCount();
@@ -1024,6 +1026,7 @@ private:
     std::string m_screenshotPath;
     bool m_noPanel = false;
     bool m_screenshotInteractive = false;
+    bool m_screenshotHideUi = false;
     bool m_screenshotRequested = false;
     bool m_screenshotWritten = false;
     uint64_t m_screenshotRequestId = 0;

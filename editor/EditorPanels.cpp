@@ -4512,9 +4512,10 @@ void EditorApp::DrawPanelActionBar(bool isLightEditor)
     EditorGuiCheckbox("editor.torch_mode", &m_torchMode, { m_torchMode, true });
     const float camBtnSize = EditorGuiIconButtonSize();
     ImGui::SameLine(torchRowStartX + torchRowAvailW - camBtnSize);
-    if (EditorGuiCameraButton("##editor_screenshot",
-                              "Save editor screenshot to screenshots/ folder (PNG)",
-                              m_instance != nullptr))
+    if (EditorGuiCameraButton(
+            "##editor_screenshot",
+            "Save clean 3D render screenshot without UI to screenshots/ folder (PNG)",
+            m_instance != nullptr && m_sceneLoaded))
     {
         RequestInteractiveScreenshot();
     }

@@ -13086,9 +13086,70 @@ bool VerifyScreenshotPathAndRightAlignedButton()
                  "Screenshot camera icon button must align flush-right on the Torch Mode row");
 }
 
+bool VerifyEditorUiEndFrameSuppressesSwapchainUploads()
+{
+    struct UiAndUploadResetGuard
+    {
+        EditorUi &ui;
+        ~UiAndUploadResetGuard()
+        {
+            ui.Shutdown();
+            ResetRuntimeUploadLog(false);
+        }
+    };
+
+    const auto dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    EditorUi ui;
+    UiAndUploadResetGuard guard{ ui };
+    std::string initError;
+    if (!Check(ui.Initialize(nullptr, dummyInstance, "", initError),
+               ("EditorUi::Initialize failed in test: " + initError).c_str()))
+    {
+        return false;
+    }
+
+    auto renderSampleUiFrame = [&](bool submitToRenderer) {
+        ui.BeginFrame(1.0f / 60.0f, 1280u, 720u);
+        EditorGuiApplyStyle(1280.0f, 720.0f);
+        EditorGuiBeginPanel("MATERIAL EDITOR", 1280.0f, 720.0f);
+        EditorGuiCameraButton("##editor_screenshot", "Save PNG screenshot", true);
+        EditorGuiEndPanel();
+        return ui.EndFrame(dummyInstance, 1280u, 720u, submitToRenderer);
+    };
+
+    ResetRuntimeUploadLog(true);
+    const bool okNormal = renderSampleUiFrame(true);
+    const bool hasNormalSwapchainDraws =
+        !g_recordedRasterUploads.empty() &&
+        std::all_of(g_recordedRasterUploads.begin(), g_recordedRasterUploads.end(),
+                    [](const RecordedRasterUpload &rec) {
+                        return rec.renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
+                    });
+    if (!Check(okNormal && hasNormalSwapchainDraws,
+               "EditorUi::EndFrame(submitToRenderer=true) must upload swapchain UI draws"))
+    {
+        return false;
+    }
+
+    g_recordedRasterUploads.clear();
+    const bool okSuppressed = renderSampleUiFrame(false);
+    if (!Check(okSuppressed && g_recordedRasterUploads.empty(),
+               "EditorUi::EndFrame(submitToRenderer=false) must emit zero swapchain UI draws"))
+    {
+        return false;
+    }
+
+    g_recordedRasterUploads.clear();
+    const bool okResumed = renderSampleUiFrame(true);
+    return Check(okResumed && !g_recordedRasterUploads.empty(),
+                 "EditorUi::EndFrame must resume swapchain UI draws on the next frame");
+}
+
 bool TestAdaptiveRestirSettingsAndScreenshotUi()
 {
-    return VerifyAdaptiveRestirSettingsAndCatalog() && VerifyScreenshotPathAndRightAlignedButton();
+    return VerifyAdaptiveRestirSettingsAndCatalog() &&
+           VerifyScreenshotPathAndRightAlignedButton() &&
+           VerifyEditorUiEndFrameSuppressesSwapchainUploads();
 }
 
 struct OverlayTestVertexDesc

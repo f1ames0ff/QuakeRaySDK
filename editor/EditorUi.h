@@ -66,7 +66,8 @@ public:
     void Shutdown();
 
     void BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t clientHeight);
-    bool EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight);
+    bool EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight,
+                  bool submitToRenderer = true);
 
     // Returns true when the event was consumed by the UI and must not reach
     // the editor's camera handling.

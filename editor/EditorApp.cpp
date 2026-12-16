@@ -2785,7 +2785,8 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         DrawViewportOverlay();
     }
 
-    m_ui.EndFrame(m_instance, m_clientWidth, m_clientHeight);
+    const bool submitUi = !ShouldSuppressUiForScreenshot();
+    m_ui.EndFrame(m_instance, m_clientWidth, m_clientHeight, submitUi);
 }
 
 namespace
@@ -13122,6 +13123,7 @@ struct EditorLaunchConfig
     bool hasShaders = false;
     bool hasBlueNoise = false;
     bool noPanel = false;
+    bool noUi = false;
     bool physicsGrey = false;
     bool noTextures = false;
     bool physicsCollisionBoxes = false;
@@ -13187,6 +13189,7 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
 {
     const BoolFlagBinding boolBindings[] = {
         { "--no-panel", &config.noPanel },
+        { "--no-ui", &config.noUi },
         { "--physics-grey", &config.physicsGrey },
         { "--no-textures", &config.noTextures },
         { "--physics-collision-boxes", &config.physicsCollisionBoxes },
@@ -13262,11 +13265,68 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
     }
 }
 
+QrResult RequestRgbaFrameReadback(QrInstance instance, uint32_t &outWidth, uint32_t &outHeight,
+                                  uint32_t &outRowPitch, std::vector<uint8_t> &pixels,
+                                  uint64_t &outRequestId)
+{
+    uint64_t bufferSize = 0;
+    const QrResult reqsResult = qrGetFrameReadbackRequirements(
+        instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &outWidth, &outHeight,
+        &outRowPitch, &bufferSize);
+    if (reqsResult != QR_SUCCESS)
+    {
+        return reqsResult;
+    }
+    if (bufferSize == 0u)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+    if (pixels.size() < size_t(bufferSize))
+    {
+        pixels.resize(size_t(bufferSize), 0u);
+    }
+
+    QrFrameReadbackInfo info = {};
+    info.width = outWidth;
+    info.height = outHeight;
+    info.rowPitch = outRowPitch;
+    info.bufferSize = bufferSize;
+    info.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+    info.includeUi = QR_TRUE;
+    info.pDst = pixels.data();
+    info.frameId = QR_FRAME_ID_LATEST;
+    return qrRequestFrameReadback(instance, &info, &outRequestId);
+}
+
 } // namespace
+
+void EditorApp::ClearInteractiveScreenshotState()
+{
+    m_screenshotRequested = false;
+    m_screenshotWritten = false;
+    m_screenshotInteractive = false;
+    m_screenshotHideUi = false;
+    m_screenshotPath.clear();
+}
+
+bool EditorApp::ShouldSuppressUiForScreenshot() const
+{
+    if (!m_screenshotHideUi || m_screenshotPath.empty() || m_screenshotRequested ||
+        !m_sceneLoaded || m_instance == nullptr)
+    {
+        return false;
+    }
+    if (!m_screenshotInteractive)
+    {
+        const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
+        return m_renderedFrames + 1u >= targetFrame;
+    }
+    return true;
+}
 
 void EditorApp::RequestInteractiveScreenshot()
 {
-    if (m_instance == nullptr)
+    if (m_instance == nullptr || !m_sceneLoaded)
     {
         return;
     }
@@ -13299,6 +13359,7 @@ void EditorApp::RequestInteractiveScreenshot()
 
     m_screenshotPath = path;
     m_screenshotInteractive = true;
+    m_screenshotHideUi = true;
     m_screenshotRequested = false;
     m_screenshotWritten = false;
 }
@@ -13319,38 +13380,20 @@ void EditorApp::TryRequestScreenshot()
         }
     }
 
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t rowPitch = 0;
-    uint64_t bufferSize = 0;
-    if (qrGetFrameReadbackRequirements(m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE,
-                                       &width, &height, &rowPitch, &bufferSize) != QR_SUCCESS ||
-        bufferSize == 0u)
+    const QrResult reqResult = RequestRgbaFrameReadback(
+        m_instance, m_screenshotWidth, m_screenshotHeight, m_screenshotRowPitch,
+        m_screenshotPixels, m_screenshotRequestId);
+    if (reqResult == QR_SUCCESS)
     {
+        m_screenshotRequested = true;
         return;
     }
 
-    m_screenshotWidth = width;
-    m_screenshotHeight = height;
-    m_screenshotRowPitch = rowPitch;
-    if (m_screenshotPixels.size() < size_t(bufferSize))
+    if (m_screenshotInteractive && reqResult != QR_READBACK_BUSY &&
+        reqResult != QR_FRAME_NOT_READY)
     {
-        m_screenshotPixels.resize(size_t(bufferSize), 0u);
-    }
-
-    QrFrameReadbackInfo info = {};
-    info.width = width;
-    info.height = height;
-    info.rowPitch = rowPitch;
-    info.bufferSize = bufferSize;
-    info.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-    info.includeUi = QR_TRUE;
-    info.pDst = m_screenshotPixels.data();
-    info.frameId = QR_FRAME_ID_LATEST;
-
-    if (qrRequestFrameReadback(m_instance, &info, &m_screenshotRequestId) == QR_SUCCESS)
-    {
-        m_screenshotRequested = true;
+        Notify("screenshot failed");
+        ClearInteractiveScreenshotState();
     }
 }
 
@@ -13362,9 +13405,23 @@ void EditorApp::TryCompleteScreenshot()
     }
 
     QrBool32 done = QR_FALSE;
-    if (qrGetFrameReadbackStatus(m_instance, m_screenshotRequestId, &done) != QR_SUCCESS ||
-        done != QR_TRUE)
+    const QrResult status = qrGetFrameReadbackStatus(m_instance, m_screenshotRequestId, &done);
+    if (status == QR_SUCCESS && done != QR_TRUE)
     {
+        return;
+    }
+    if (status != QR_SUCCESS)
+    {
+        PrintMessage("screenshot: frame readback failed", this);
+        if (m_screenshotInteractive)
+        {
+            Notify("screenshot failed");
+            ClearInteractiveScreenshotState();
+        }
+        else
+        {
+            m_screenshotWritten = true;
+        }
         return;
     }
 
@@ -13388,10 +13445,7 @@ void EditorApp::TryCompleteScreenshot()
 
     if (m_screenshotInteractive)
     {
-        m_screenshotRequested = false;
-        m_screenshotWritten = false;
-        m_screenshotInteractive = false;
-        m_screenshotPath.clear();
+        ClearInteractiveScreenshotState();
     }
     else
     {
@@ -13441,6 +13495,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_screenshotPath = config.screenshotPath;
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
+    m_screenshotHideUi = config.noUi;
     m_physics.greyLighting = config.physicsGrey;
     m_physics.showCollisionBoxes = config.physicsCollisionBoxes;
     m_physicsModelOverride = config.physicsModel;
