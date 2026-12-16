@@ -217,6 +217,9 @@ struct EditorOverlayUploadInput
     size_t overlaySurfaceIndex = (std::numeric_limits<size_t>::max)();
     std::string defaultEmissiveTexture;
     std::string emissiveTextureOverride;
+    std::string baseTextureOverride;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
     size_t baseStageIndex = (std::numeric_limits<size_t>::max)();
     size_t firstStage = 0u;
     size_t endStage = 0u;
@@ -224,6 +227,9 @@ struct EditorOverlayUploadInput
     const std::vector<QrVertex> *vertices = nullptr;
     const std::vector<uint32_t> *indices = nullptr;
     EditorOverlayBlendMode blendModeOverride = EditorOverlayBlendMode::Inherit;
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
     float normalOffsetUnits = 0.0f;
     bool skipAllRasterStages = false;
 };
@@ -236,6 +242,9 @@ struct EditorOverlayMaterialRequest
     bool addScreenEmission = false;
     const std::vector<const std::vector<EditorTexture> *> *extraTextureLists = nullptr;
     bool invertForDarken = false;
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 };
 
 struct EditorOverlaySceneUploadOptions
@@ -258,6 +267,7 @@ class EditorOverlayCache
 public:
     void Destroy(QrInstance instance);
     void ResetHandlesOnly();
+    bool InvalidateImage(QrInstance instance, const std::string &imageName);
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,
@@ -306,6 +316,11 @@ void UploadEditorOverlayStageSet(
     QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
     float timeSeconds,
     const std::function<QrMaterial(const std::string &, bool, bool, bool)> &resolveMat);
+
+void UploadEditorOverlayStageSet(
+    QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
+    float timeSeconds,
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> &resolveRequest);
 
 void UploadEditorOverlaySurfaces(QrInstance instance,
                                  const EditorOverlaySceneUploadOptions &options,

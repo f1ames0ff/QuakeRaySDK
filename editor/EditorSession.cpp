@@ -772,6 +772,24 @@ void AppendOwnedSectionToggleValues(
     }
 }
 
+void AppendOwnedAlphaMatteValues(const EditorMaterialParams &params,
+                                 std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.alphaMatteMode == EditorAlphaMatteMode::None)
+    {
+        return;
+    }
+    values.emplace_back("alpha_matte", EditorAlphaMatteModeKey(params.alphaMatteMode));
+    if (std::fabs(params.alphaMatteThreshold - kEditorDefaultAlphaMatteThreshold) >= 1.0e-4f)
+    {
+        values.emplace_back("alpha_matte_threshold", FormatFloat(params.alphaMatteThreshold));
+    }
+    if (std::fabs(params.alphaMatteSoftness - kEditorDefaultAlphaMatteSoftness) >= 1.0e-4f)
+    {
+        values.emplace_back("alpha_matte_softness", FormatFloat(params.alphaMatteSoftness));
+    }
+}
+
 void AppendOwnedTailValues(const EditorMaterialParams &params,
                            std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -781,6 +799,7 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
     }
     AppendOwnedLightAndShaftTailValues(params, values);
     AppendOwnedSectionToggleValues(params, values);
+    AppendOwnedAlphaMatteValues(params, values);
     if (params.hasColorEmissive && !params.emissiveBlocks.empty())
     {
         values.emplace_back("luma", std::string());
@@ -2083,6 +2102,29 @@ void ApplyParticleMediumScalarKey(std::string_view key, std::string_view value,
     }
 }
 
+void ApplyAlphaMatteScalarKey(std::string_view key, std::string_view value,
+                              EditorMaterialParams &params)
+{
+    if (key == "alpha_matte")
+    {
+        EditorAlphaMatteMode parsed = EditorAlphaMatteMode::None;
+        if (ParseEditorAlphaMatteMode(value, parsed))
+        {
+            params.alphaMatteMode = parsed;
+        }
+    }
+    else if (key == "alpha_matte_threshold")
+    {
+        params.alphaMatteThreshold =
+            std::clamp(FloatOf(value, params.alphaMatteThreshold), 0.0f, 0.95f);
+    }
+    else if (key == "alpha_matte_softness")
+    {
+        params.alphaMatteSoftness =
+            std::clamp(FloatOf(value, params.alphaMatteSoftness), 0.0f, 1.0f);
+    }
+}
+
 struct MaterialReadToggleFlags
 {
     bool hasSssStrength = false;
@@ -2156,6 +2198,7 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
         ApplyWaterOpticsScalarKey(key, value, params);
         ApplyWaterFlowFoamScalarKey(key, value, params);
         ApplyParticleMediumScalarKey(key, value, params);
+        ApplyAlphaMatteScalarKey(key, value, params);
     }
 }
 
@@ -3398,6 +3441,9 @@ bool IsEmittedMaterialKey(std::string_view key,
         "luma_blend",
         "emissive_blend",
         "transparency",
+        "alpha_matte",
+        "alpha_matte_threshold",
+        "alpha_matte_softness",
         "is_light",
         "exact_normals",
         "force_rasterize",

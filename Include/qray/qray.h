@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.92.0"
+#define QR_SDK_VERSION "0.93.0"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -2034,6 +2034,13 @@ typedef struct QrDrawFrameIlluminationParams
 
     // 1: overlap lighting prepass on Async Compute queue when safe. Default: 1
     uint32_t    asyncComputeEnabled;
+
+    // 1: when restirEnabled != 0 and lightGridEnabled != 0, pixels in sparse LightGrid
+    // cells (<= 4 local lights, no tail pool) automatically evaluate multi-sample NEE
+    // instead of 1-winner spatial/temporal ReSTIR (host cvar rt_restir_adaptive).
+    // Default: 1 when pIlluminationParams is null or idTech8Configured == QR_FALSE;
+    // pass 1 explicitly when idTech8Configured == QR_TRUE to enable adaptive switching.
+    uint32_t    restirAdaptive;
 } QrDrawFrameIlluminationParams;
 
 typedef struct QrDrawFrameVolumetricParams

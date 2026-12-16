@@ -115,7 +115,7 @@ ShPayload makePayloadFromCompactHit(
     return pl;
 }
 
-void getCompactHitSurfaceBasic(
+void getCompactHitSurfaceBasicEx(
     const uint instIdAndIndex,
     const uint geomAndPrimIndex,
     const float2 baryCoords,
@@ -124,7 +124,9 @@ void getCompactHitSurfaceBasic(
     out float3 normalGeom,
     out uint cluster,
     out bool isSky,
-    out bool isBackface)
+    out bool isBackface,
+    out uint geometryInstanceFlags,
+    out float geomEmission)
 {
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -137,6 +139,8 @@ void getCompactHitSurfaceBasic(
     const float3 bary = float3(1.0 - baryCoords.x - baryCoords.y, baryCoords.x, baryCoords.y);
     hitPos = mul(tr.positions, bary);
     cluster = tr.cluster;
+    geometryInstanceFlags = tr.geometryInstanceFlags;
+    geomEmission = tr.geomEmission;
 
     float3 faceN = safeNormalize(cross(
         getColumn(tr.positions, 1) - getColumn(tr.positions, 0),
@@ -161,6 +165,24 @@ void getCompactHitSurfaceBasic(
     {
         normalGeom *= -1.0;
     }
+}
+
+void getCompactHitSurfaceBasic(
+    const uint instIdAndIndex,
+    const uint geomAndPrimIndex,
+    const float2 baryCoords,
+    const float3 rayOrigin,
+    out float3 hitPos,
+    out float3 normalGeom,
+    out uint cluster,
+    out bool isSky,
+    out bool isBackface)
+{
+    uint unusedFlags = 0u;
+    float unusedEmission = 0.0;
+    getCompactHitSurfaceBasicEx(
+        instIdAndIndex, geomAndPrimIndex, baryCoords, rayOrigin,
+        hitPos, normalGeom, cluster, isSky, isBackface, unusedFlags, unusedEmission);
 }
 #endif
 

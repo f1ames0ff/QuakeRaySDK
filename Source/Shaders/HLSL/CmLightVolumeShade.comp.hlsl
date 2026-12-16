@@ -78,19 +78,23 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         hitRecord.word0, hitRecord.word1, q2UnpackLightVolumeHitBary(hitRecord.packedBaryAndFlags));
     const Surface hit = hitInfoToSurface_Indirect(
         getHitInfoBounce(payload, inv.probePosition, 1.0, 0.0), direction);
-    const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt + 1u);
-    const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
+    const float3 reflectedDirect = volumeHitDirectReflectedRadiance(hit, seed, salt + 1u);
+    const float3 reflectedRad = volumeHitMultiBounceRadiance(hit, reflectedDirect);
+    const float hitDist = length(hit.position - inv.probePosition);
+    const float3 rayOnlyEmis = volumeHitRayOnlyEmissionScaled(hit, hitDist, inv.cellSize);
 
-    uint packedRad = encodeE5B9G9R9(clamp(radiance, (float3)0.0, (float3)28.0));
+    float3 storedReflected = clamp(reflectedRad, (float3)0.0, (float3)28.0);
     if (cell.cacheSlot < Q2_RADIANCE_CACHE_SIZE && globalUniform.radianceCacheParams.x > 0.0)
     {
         uint dummyIdx = 0u;
         uint key = 0u;
         uint key2 = 0u;
         q2RadianceCacheLookup(hit.position, hit.normalGeom, hit.cluster, dummyIdx, key, key2);
-        q2RadianceCacheCommitClaimedEx(cell.cacheSlot, key, key2, radiance, q2LightVolumeIsPointDirty(hit.position, 0.25));
-        packedRad = radianceCache[cell.cacheSlot].packedRadiance;
+        q2RadianceCacheCommitClaimedEx(cell.cacheSlot, key, key2, reflectedRad, q2LightVolumeIsPointDirty(hit.position, 0.25));
+        storedReflected = decodeE5B9G9R9(radianceCache[cell.cacheSlot].packedRadiance);
     }
+
+    const uint packedRad = encodeE5B9G9R9(clamp(storedReflected + rayOnlyEmis, (float3)0.0, (float3)28.0));
 
     lightVolumeHits[cell.hitIndex].word0 = packedRad;
     lightVolumeHits[cell.hitIndex].packedBaryAndFlags =

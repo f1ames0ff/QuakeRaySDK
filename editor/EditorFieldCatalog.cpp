@@ -82,6 +82,15 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Virtual glass slab thickness for refraction and absorption." },
     { "material.glass_color", "Glass Tint",
       "Transmission tint color of the glass material." },
+    { "material.alpha_matte", "Background Matte",
+      "Subtractively cut out a solid black or white background into smooth alpha transparency "
+      "(for AI-upscaled decals and sprites)." },
+    { "material.alpha_matte_threshold", "Matte Cutoff",
+      "Background cutoff threshold below which near-black or near-white pixels become fully "
+      "transparent." },
+    { "material.alpha_matte_softness", "Matte Softness",
+      "Smooth edge transition width that un-premultiplies background color to prevent dark or "
+      "white fringes." },
     { "material.exact_normals", "Exact Normals",
       "Use geometric face normals instead of smoothed vertex normals on models." },
     { "material.force_rasterize", "Force Rasterize",
@@ -368,6 +377,9 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Cascaded GPU light grid for direct and indirect sampling." },
     { "rt_restir", "Direct ReSTIR",
       "Temporal and spatial direct-light ReSTIR resampling." },
+    { "rt_restir_adaptive", "Adaptive ReSTIR",
+      "Automatically use multi-sample NEE in simple areas (up to 4 local lights) for softer "
+      "penumbrae while keeping Direct ReSTIR in dense multi-light rooms." },
     { "rt_brightness", "Global Brightness",
       "Overall world illumination brightness multiplier." },
     { "rt_globallight_mult", "Global Light Mult",
@@ -1039,7 +1051,8 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "overlay.opacity", "Opacity",
       "Opacity or darken strength multiplier applied to this overlay instance." },
     { "overlay.blend_mode", "Blend Mode",
-      "Compositing blend mode override (Default, Alpha, Darken, Additive, Cutout)." },
+      "Compositing blend mode override (Default, Alpha, Darken, Additive, Cutout, Black Matte, "
+      "White Matte, Screen)." },
     { "overlay.normal_offset", "Normal Offset",
       "Surface-normal push in map units to eliminate Z-fighting." },
     { "overlay.promote_traced", "Traced PBR",

@@ -89,8 +89,12 @@ struct RecordedRasterUpload
 {
     QrRasterizedGeometryRenderType renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
     uint32_t pipelineState = 0;
+    QrBlendFactor blendFuncSrc = QR_BLEND_FACTOR_ONE;
+    QrBlendFactor blendFuncDst = QR_BLEND_FACTOR_ZERO;
     QrBlendFactor blendSrc = QR_BLEND_FACTOR_ONE;
     QrBlendFactor blendDst = QR_BLEND_FACTOR_ZERO;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
     QrFloat4D color = { 1.0f, 1.0f, 1.0f, 1.0f };
     QrMaterial material = QR_NO_MATERIAL;
     std::vector<QrVertex> vertices;
@@ -375,8 +379,14 @@ QrResult QRCONV qrUploadRasterizedGeometry(QrInstance qrInstance,
         RecordedRasterUpload rec;
         rec.renderType = pUploadInfo->renderType;
         rec.pipelineState = pUploadInfo->pipelineState;
+        rec.blendFuncSrc = pUploadInfo->blendFuncSrc;
+        rec.blendFuncDst = pUploadInfo->blendFuncDst;
         rec.blendSrc = pUploadInfo->blendFuncSrc;
         rec.blendDst = pUploadInfo->blendFuncDst;
+        rec.texCoordScale[0] = pUploadInfo->texCoordScale[0];
+        rec.texCoordScale[1] = pUploadInfo->texCoordScale[1];
+        rec.texCoordOffset[0] = pUploadInfo->texCoordOffset[0];
+        rec.texCoordOffset[1] = pUploadInfo->texCoordOffset[1];
         rec.color = pUploadInfo->color;
         rec.material = pUploadInfo->material;
         if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
@@ -7050,10 +7060,14 @@ bool VerifyUniformLightEmissionScalars()
 
     lightParams.lightBrightness = 0.0f;
     const float offScale = EvalDefaultMaterialEmission(lightParams);
+    lightParams.lightBrightness = 0.50f;
+    const float halfScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 0.61f;
     const float dimScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 1.0f;
     const float unitScale = EvalDefaultMaterialEmission(lightParams);
+    lightParams.lightBrightness = 5.0f;
+    const float mediumScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.lightBrightness = 50.0f;
     const float brightScale = EvalDefaultMaterialEmission(lightParams);
     lightParams.emissiveEnabled = false;
@@ -7065,12 +7079,17 @@ bool VerifyUniformLightEmissionScalars()
     lightHalfParams.emissiveFactor = 0.5f;
     const float lightHalf = EvalDefaultMaterialEmission(lightHalfParams);
 
+    const float expectedHalf = 0.85f * std::pow(0.50f, 0.45f);
+    const float expectedDim = 0.85f * std::pow(0.61f, 0.45f);
     return Check(offScale > 0.0f && offScale < 1e-4f, "brightness 0 avoids legacy 1.0 fallback") &&
-           Check(std::fabs(dimScale - 0.2135f) < 1e-4f, "dim lamp defaultEmission") &&
-           Check(std::fabs(unitScale - 0.35f) < 1e-4f, "unit lamp defaultEmission") &&
-           Check(std::fabs(brightScale - 17.5f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
-           Check(std::fabs(lightHalf - 0.175f) < 1e-4f, "uniform luma factor=0.5 scales half") &&
-           Check(dimScale > offScale && unitScale > dimScale && brightScale > unitScale * 25.0f,
+           Check(std::fabs(halfScale - expectedHalf) < 1e-4f, "half lamp defaultEmission") &&
+           Check(std::fabs(dimScale - expectedDim) < 1e-4f, "dim lamp defaultEmission") &&
+           Check(std::fabs(unitScale - 0.85f) < 1e-4f, "unit lamp defaultEmission") &&
+           Check(std::fabs(mediumScale - 2.21f) < 1e-4f, "5.0 lamp HDR defaultEmission") &&
+           Check(std::fabs(brightScale - 17.51f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
+           Check(std::fabs(lightHalf - 0.425f) < 1e-4f, "uniform luma factor=0.5 scales half") &&
+           Check(halfScale > offScale && dimScale > halfScale && unitScale > dimScale &&
+                     mediumScale > unitScale && brightScale > unitScale * 20.0f,
                  "lamp defaultEmission scales monotonically") &&
            Check(disabledScale == 0.0f, "emissiveEnabled=false zeros defaultEmission");
 }
@@ -7173,6 +7192,7 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
     float wallUniform = -1.0f;
     float lampUniform = -1.0f;
     size_t uniformBakes = 999u;
+    const float expectedDim = 0.85f * std::pow(0.61f, 0.45f);
     return Check(runUpload(0.61f, false, wallDim, lampDim, dimBakes), "dim static upload succeeded") &&
            Check(runUpload(50.0f, false, wallBright, lampBright, brightBakes),
                  "bright static upload succeeded") &&
@@ -7180,10 +7200,10 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
                  "uniform wall static upload succeeded") &&
            Check(wallDim == 0.0f && wallBright == 0.0f,
                  "non-emissive wall must keep defaultEmission == 0.0") &&
-           Check(std::fabs(wallUniform - 17.5f) < 1e-3f && uniformBakes == 0u,
-                 "uniform emissive wall uploads 17.5 without GPU bake") &&
-           Check(std::fabs(lampDim - 0.2135f) < 1e-4f, "dim lamp upload scale") &&
-           Check(std::fabs(lampBright - 17.5f) < 1e-3f, "bright lamp upload scale");
+           Check(std::fabs(wallUniform - 17.51f) < 1e-3f && uniformBakes == 0u,
+                 "uniform emissive wall uploads 17.51 without GPU bake") &&
+           Check(std::fabs(lampDim - expectedDim) < 1e-4f, "dim lamp upload scale") &&
+           Check(std::fabs(lampBright - 17.51f) < 1e-3f, "bright lamp upload scale");
 }
 
 bool TestMaterialEmissionScaleByLightBrightness()
@@ -12687,6 +12707,672 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
+void FillSolidRgbaTexture(EditorTexture &tex, uint32_t w, uint32_t h, const uint8_t rgba[4])
+{
+    tex.width = w;
+    tex.height = h;
+    tex.rgba.resize(size_t(w) * size_t(h) * 4u);
+    for (size_t i = 0; i < size_t(w) * size_t(h); i++)
+    {
+        tex.rgba[i * 4u + 0u] = rgba[0];
+        tex.rgba[i * 4u + 1u] = rgba[1];
+        tex.rgba[i * 4u + 2u] = rgba[2];
+        tex.rgba[i * 4u + 3u] = rgba[3];
+    }
+}
+
+bool TestCompositeOverlayBaseTextureAndUvOverride()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorOverlayStage stage;
+    stage.map = "textures/decals/scannersquare";
+    stage.blended = true;
+    stage.filter = true;
+    stage.blendSrc = QR_BLEND_FACTOR_DST_COLOR;
+    stage.blendDst = QR_BLEND_FACTOR_ZERO;
+
+    EditorTexture decalTex;
+    decalTex.name = "textures/decals/scannersquare";
+    decalTex.isNonTracedOverlay = true;
+    decalTex.baseStageIndex = 0u;
+    decalTex.shaderStages.push_back(stage);
+    const uint8_t lowColor[4] = { 200u, 10u, 10u, 255u };
+    FillSolidRgbaTexture(decalTex, 2u, 2u, lowColor);
+    scene.textures.push_back(std::move(decalTex));
+
+    EditorTexture upscaledTex;
+    upscaledTex.name = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    const uint8_t upColor[4] = { 10u, 220u, 30u, 255u };
+    FillSolidRgbaTexture(upscaledTex, 4u, 4u, upColor);
+    scene.textures.push_back(std::move(upscaledTex));
+
+    EditorOverlaySurface surf;
+    surf.shaderName = "textures/decals/scannersquare";
+    surf.baseStageIndex = 0u;
+    surf.firstOverlayStage = 0u;
+    surf.endOverlayStage = 1u;
+    surf.stages.push_back(stage);
+    surf.vertices.resize(4u);
+    for (size_t i = 0; i < 4u; i++)
+    {
+        surf.vertices[i].normal[2] = 1.0f;
+        surf.vertices[i].packedColor = 0xFFFFFFFFu;
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    scene.overlaySurfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t idx = mats.Ensure("textures/decals/scannersquare");
+    if (!Check(idx >= 0, "Ensure overlay decal material"))
+    {
+        return false;
+    }
+    EditorMaterialParams &params = mats.At(size_t(idx));
+    params.baseTexture = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    params.textureScaleU = 2.0f;
+    params.textureScaleV = 0.5f;
+    params.textureOffsetU = 0.25f;
+    params.textureOffsetV = -0.10f;
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+
+    EditorOverlaySceneUploadOptions opts;
+    opts.scene = &scene;
+    opts.materials = &mats;
+    opts.assets = &assets;
+    opts.camera = &cam;
+
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    g_lastBakedAlbedo.clear();
+    g_lastBakedWidth = 0u;
+    g_lastBakedHeight = 0u;
+
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    cache.Destroy(dummyInstance);
+
+    if (!Check(g_recordedRasterUploads.size() == 1u,
+               "composite overlay must upload overridden base stage once"))
+    {
+        return false;
+    }
+    const RecordedRasterUpload &rec = g_recordedRasterUploads[0];
+    return Check(rec.blendFuncSrc == QR_BLEND_FACTOR_DST_COLOR &&
+                     rec.blendFuncDst == QR_BLEND_FACTOR_ZERO,
+                 "overlay stage blend mode preserved when overriding Base Texture") &&
+           Check((rec.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM) != 0u,
+                 "overlay stage sets TEXCOORD_TRANSFORM for UV scale/offset") &&
+           Check(Near(rec.texCoordScale[0], 2.0f) && Near(rec.texCoordScale[1], 0.5f) &&
+                     Near(rec.texCoordOffset[0], 0.25f) && Near(rec.texCoordOffset[1], -0.10f),
+                 "overlay stage carries UV scale/offset from EditorMaterialParams") &&
+           Check(g_lastBakedWidth == 4u && g_lastBakedHeight == 4u &&
+                     g_lastBakedAlbedo.size() == 64u && g_lastBakedAlbedo[1] == 220u,
+                 "overlay base stage resolves overridden upscaled texture pixels");
+}
+
+bool TestOverlayCacheInvalidateImage()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorTexture upTex;
+    upTex.name = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    const uint8_t upColor[4] = { 30u, 180u, 90u, 255u };
+    FillSolidRgbaTexture(upTex, 4u, 4u, upColor);
+    scene.textures.push_back(std::move(upTex));
+
+    EditorTexture otherTex;
+    otherTex.name = "textures/other/panel.png";
+    const uint8_t otherColor[4] = { 100u, 110u, 120u, 255u };
+    FillSolidRgbaTexture(otherTex, 2u, 2u, otherColor);
+    scene.textures.push_back(std::move(otherTex));
+
+    EditorAssetSource assets;
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+
+    EditorOverlayMaterialRequest upReq;
+    upReq.imageName = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    EditorOverlayMaterialRequest otherReq;
+    otherReq.imageName = "textures/other/panel.png";
+
+    const QrMaterial matUp1 = cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const QrMaterial matOther1 =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, otherReq);
+    const uint32_t createsAfterWarm = g_testBakeCreateCount;
+    const QrMaterial matUpCached =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const uint32_t createsAfterCached = g_testBakeCreateCount;
+
+    const bool invalidated = cache.InvalidateImage(
+        dummyInstance, "/textures/upscaled/decals/scannersquare_upscaled.png");
+    const bool missInvalidated = cache.InvalidateImage(dummyInstance, "textures/missing/none.tga");
+
+    const QrMaterial matUp2 = cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const QrMaterial matOther2 =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, otherReq);
+
+    const bool destroyedUp =
+        std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), matUp1) !=
+        g_destroyedTestMaterials.end();
+    const bool destroyedOther =
+        std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), matOther1) !=
+        g_destroyedTestMaterials.end();
+
+    cache.Destroy(dummyInstance);
+
+    return Check(matUp1 != QR_NO_MATERIAL && matOther1 != QR_NO_MATERIAL,
+                 "overlay cache created initial stage materials") &&
+           Check(matUpCached == matUp1 && createsAfterCached == createsAfterWarm,
+                 "overlay cache reuses cached material handle") &&
+           Check(invalidated && !missInvalidated,
+                 "InvalidateImage matches normalized path stem and ignores missing key") &&
+           Check(destroyedUp && !destroyedOther,
+                 "InvalidateImage destroys only matching image handle") &&
+           Check(matUp2 != matUp1 && matOther2 == matOther1,
+                 "InvalidateImage rebuilds invalidated entry while keeping unrelated entry");
+}
+
+bool TestAutoExposureBoundsInBuildEditorFrameParams()
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+
+    EditorRenderSettings autoSettings;
+    autoSettings.autoExposure = true;
+    EditorFrameParams autoParams;
+    BuildEditorFrameParams(autoSettings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, autoParams);
+
+    EditorRenderSettings manualSettings;
+    manualSettings.autoExposure = false;
+    EditorFrameParams manualParams;
+    BuildEditorFrameParams(manualSettings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr,
+                           manualParams);
+
+    return Check(Near(autoParams.tonemap.minAdaptedLuminance, 0.08f, 1e-4f) &&
+                     Near(autoParams.tonemap.maxAdaptedLuminance, 0.85f, 1e-4f) &&
+                     Near(autoParams.tonemap.exposureLowPercentile, 25.0f, 1e-4f) &&
+                     Near(autoParams.tonemap.exposureHighPercentile, 70.0f, 1e-4f),
+                 "autoExposure bounds prevent bright lamps from crushing dimmer room lamps") &&
+           Check(Near(manualParams.tonemap.minAdaptedLuminance, 0.25f, 1e-4f) &&
+                     Near(manualParams.tonemap.maxAdaptedLuminance, 0.25f, 1e-4f),
+                 "manual exposure keeps adapted luminance pinned at 0.25");
+}
+
+QrDrawFrameIlluminationParams BuildTestGiLevelIllum(float giLevel)
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+
+    EditorRenderSettings settings;
+    settings.giLevel = giLevel;
+    settings.restirGi = true;
+    settings.lightVolume = true;
+    settings.radianceCache = true;
+    settings.finalGather = true;
+    settings.finalGatherQuality = 0;
+
+    EditorFrameParams frameParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, frameParams);
+    return frameParams.illumination;
+}
+
+struct GiQualityExpectation
+{
+    float level;
+    uint32_t fgEnabled;
+    uint32_t fgQuality;
+    uint32_t lvEnabled;
+    uint32_t wrcEnabled;
+    uint32_t restirGiEnabled;
+    uint32_t secondBounce;
+    const char *message;
+};
+
+bool VerifyGiQualityTier(const GiQualityExpectation &exp)
+{
+    const QrDrawFrameIlluminationParams illum = BuildTestGiLevelIllum(exp.level);
+    const bool ok = illum.idTech8Configured == QR_TRUE &&
+                    illum.lightGridEnabled == 1u &&
+                    illum.finalGatherEnabled == exp.fgEnabled &&
+                    illum.finalGatherQuality == exp.fgQuality &&
+                    illum.lightVolumeEnabled == exp.lvEnabled &&
+                    illum.radianceCacheEnabled == exp.wrcEnabled &&
+                    illum.restirGiEnabled == exp.restirGiEnabled &&
+                    illum.enableSecondBounceForIndirect == exp.secondBounce &&
+                    Near(illum.giBounceRays, exp.level, 1e-4f);
+    return Check(ok, exp.message);
+}
+
+bool TestGiQualityLevelsMapToWave3IllumParams()
+{
+    static constexpr GiQualityExpectation kCases[] = {
+        { 0.0f, 0u, 1u, 0u, 0u, 0u, 0u,
+          "GI Quality off disables Wave 3 FG/LightVolume/WRC/ReSTIR-GI while keeping LightGrid" },
+        { 0.5f, 1u, 1u, 1u, 0u, 1u, 0u,
+          "GI Quality low uses 1/4-res Final Gather + LightVolume without WRC" },
+        { 1.0f, 1u, 1u, 1u, 1u, 1u, 0u,
+          "GI Quality medium enables 1/4-res Final Gather + LightVolume + WRC" },
+        { 2.0f, 1u, 0u, 1u, 1u, 1u, 1u,
+          "GI Quality high enables full-tier 1/2-res Final Gather + WRC + second bounce" },
+    };
+    for (const GiQualityExpectation &c : kCases)
+    {
+        if (!VerifyGiQualityTier(c))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyAdaptiveRestirSettingsAndCatalog()
+{
+    const EditorRenderSettings defaults;
+    if (!Check(defaults.restirAdaptive, "Adaptive ReSTIR defaults to enabled"))
+    {
+        return false;
+    }
+
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+    EditorRenderSettings settings;
+    EditorSunState sun;
+    EditorFrameParams onParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, onParams);
+    if (!Check(onParams.illumination.restirAdaptive == 1u,
+               "BuildEditorFrameParams sets restirAdaptive = 1 when enabled"))
+    {
+        return false;
+    }
+
+    if (!Check(ApplyEditorConfigText("rt_restir_adaptive \"0\"\n", settings, sun) == 1 &&
+                   !settings.restirAdaptive,
+               "ApplyEditorConfigText disables restirAdaptive cleanly"))
+    {
+        return false;
+    }
+
+    EditorFrameParams offParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, offParams);
+    if (!Check(offParams.illumination.restirAdaptive == 0u,
+               "BuildEditorFrameParams sets restirAdaptive = 0 when disabled"))
+    {
+        return false;
+    }
+
+    ResetEditorGlobalLightingSettings(settings, defaults);
+    const char *label = EditorFieldDisplayName("rt_restir_adaptive");
+    const char *desc = EditorFieldDescription("rt_restir_adaptive");
+    return Check(settings.restirAdaptive, "ResetEditorGlobalLightingSettings restores restirAdaptive") &&
+           Check(label != nullptr && std::string(label) == "Adaptive ReSTIR",
+                 "EditorFieldCatalog exposes Adaptive ReSTIR display name") &&
+           Check(desc != nullptr && std::strlen(desc) > 20,
+                 "EditorFieldCatalog provides concise tooltip description for Adaptive ReSTIR");
+}
+
+bool VerifyScreenshotPathAndRightAlignedButton()
+{
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() / "qray_editor_screenshot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    const std::filesystem::path matYaml = tempRoot / "base" / "qray.materials.yaml";
+    const std::string p1 = BuildEditorScreenshotOutputPath(
+        matYaml.string(), "", "maps/mars_city1.map", "20261216_143000");
+    std::filesystem::create_directories(std::filesystem::path(p1).parent_path(), ec);
+    {
+        std::ofstream f(p1, std::ios::binary);
+        f << "png";
+    }
+    const std::string p2 = BuildEditorScreenshotOutputPath(
+        matYaml.string(), "", "maps/mars_city1.map", "20261216_143000");
+    std::filesystem::remove_all(tempRoot, ec);
+    if (!Check(p1.find("/screenshots/quakeray_mars_city1_20261216_143000.png") != std::string::npos &&
+                   p2.find("/screenshots/quakeray_mars_city1_20261216_143000_2.png") != std::string::npos,
+               "BuildEditorScreenshotOutputPath places non-colliding PNG paths in screenshots/"))
+    {
+        return false;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+    EditorGuiApplyStyle(1280.0f, 720.0f);
+
+    bool torchMode = false;
+    float expectedRightEdge = 0.0f;
+    float camSize = 0.0f;
+    ImVec2 camMin{};
+    ImVec2 camMax{};
+    ImVec2 saveMax{};
+
+    ImGui::NewFrame();
+    EditorGuiBeginPanel("MATERIAL EDITOR", 1280.0f, 720.0f);
+    const float rowStartX = ImGui::GetCursorPosX();
+    const float rowAvailW = EditorGuiRowAvailWidth();
+    expectedRightEdge = ImGui::GetWindowPos().x + rowStartX + rowAvailW;
+    EditorGuiCheckbox("editor.torch_mode", &torchMode, { torchMode, true });
+    camSize = EditorGuiIconButtonSize();
+    ImGui::SameLine(rowStartX + rowAvailW - camSize);
+    EditorGuiCameraButton("##editor_screenshot", "Save PNG screenshot", true);
+    camMin = ImGui::GetItemRectMin();
+    camMax = ImGui::GetItemRectMax();
+    ImGui::Button("Exit", ImVec2(rowAvailW, 0.0f));
+    saveMax = ImGui::GetItemRectMax();
+    EditorGuiEndPanel();
+    ImGui::Render();
+
+    const float camW = camMax.x - camMin.x;
+    const float camH = camMax.y - camMin.y;
+    return Check(Near(camW, camSize, 1.0f) && Near(camH, camSize, 1.0f) && Near(camW, camH, 1.0f),
+                 "Screenshot camera icon button must be square and DPI-scaled") &&
+           Check(Near(camMax.x, expectedRightEdge, 1.5f) && Near(camMax.x, saveMax.x, 1.5f),
+                 "Screenshot camera icon button must align flush-right on the Torch Mode row");
+}
+
+bool VerifyEditorUiEndFrameSuppressesSwapchainUploads()
+{
+    struct UiAndUploadResetGuard
+    {
+        EditorUi &ui;
+        ~UiAndUploadResetGuard()
+        {
+            ui.Shutdown();
+            ResetRuntimeUploadLog(false);
+        }
+    };
+
+    const auto dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    EditorUi ui;
+    UiAndUploadResetGuard guard{ ui };
+    std::string initError;
+    if (!Check(ui.Initialize(nullptr, dummyInstance, "", initError),
+               ("EditorUi::Initialize failed in test: " + initError).c_str()))
+    {
+        return false;
+    }
+
+    auto renderSampleUiFrame = [&](bool submitToRenderer) {
+        ui.BeginFrame(1.0f / 60.0f, 1280u, 720u);
+        EditorGuiApplyStyle(1280.0f, 720.0f);
+        EditorGuiBeginPanel("MATERIAL EDITOR", 1280.0f, 720.0f);
+        EditorGuiCameraButton("##editor_screenshot", "Save PNG screenshot", true);
+        EditorGuiEndPanel();
+        return ui.EndFrame(dummyInstance, 1280u, 720u, submitToRenderer);
+    };
+
+    ResetRuntimeUploadLog(true);
+    const bool okNormal = renderSampleUiFrame(true);
+    const bool hasNormalSwapchainDraws =
+        !g_recordedRasterUploads.empty() &&
+        std::all_of(g_recordedRasterUploads.begin(), g_recordedRasterUploads.end(),
+                    [](const RecordedRasterUpload &rec) {
+                        return rec.renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
+                    });
+    if (!Check(okNormal && hasNormalSwapchainDraws,
+               "EditorUi::EndFrame(submitToRenderer=true) must upload swapchain UI draws"))
+    {
+        return false;
+    }
+
+    g_recordedRasterUploads.clear();
+    const bool okSuppressed = renderSampleUiFrame(false);
+    if (!Check(okSuppressed && g_recordedRasterUploads.empty(),
+               "EditorUi::EndFrame(submitToRenderer=false) must emit zero swapchain UI draws"))
+    {
+        return false;
+    }
+
+    g_recordedRasterUploads.clear();
+    const bool okResumed = renderSampleUiFrame(true);
+    return Check(okResumed && !g_recordedRasterUploads.empty(),
+                 "EditorUi::EndFrame must resume swapchain UI draws on the next frame");
+}
+
+bool TestAdaptiveRestirSettingsAndScreenshotUi()
+{
+    return VerifyAdaptiveRestirSettingsAndCatalog() &&
+           VerifyScreenshotPathAndRightAlignedButton() &&
+           VerifyEditorUiEndFrameSuppressesSwapchainUploads();
+}
+
+bool VerifyBlackAlphaMatteAndBleed()
+{
+    std::vector<uint8_t> blackImg = {
+        4u,   4u,   4u,   255u, // near-black backdrop -> alpha 0 + bled from (160,150,140)
+        45u,  22u,  10u,  255u, // dark orange anti-aliased edge -> smooth alpha + un-premultiplied RGB
+        160u, 150u, 140u, 255u, // opaque UAC armor pixel -> preserved RGB, alpha 255
+        0u,   0u,   0u,   255u, // backdrop corner
+    };
+    ApplyEditorAlphaMatteRgba(blackImg, EditorAlphaMatteMode::Black, 0.04f, 0.30f);
+    BleedEditorTransparentCutoutRgb(blackImg, 2u, 2u);
+    return Check(blackImg[3] == 0u && blackImg[15] == 0u,
+                 "Black matte zeroes alpha on black background pixels") &&
+           Check(blackImg[7] > 20u && blackImg[7] < 230u && blackImg[4] > 45u &&
+                     blackImg[4] > blackImg[5] && blackImg[5] > blackImg[6],
+                 "Black matte produces smooth alpha and un-premultiplied RGB on edge pixels") &&
+           Check(blackImg[8] == 160u && blackImg[9] == 150u && blackImg[10] == 140u &&
+                     blackImg[11] == 255u,
+                 "Black matte keeps bright interior foreground pixels exact") &&
+           Check(blackImg[0] > 20u,
+                 "Neighbor RGB bleed fills transparent pixels to avoid dark bilinear halos");
+}
+
+bool VerifyWhiteAlphaMatte()
+{
+    std::vector<uint8_t> whiteImg = {
+        252u, 252u, 252u, 255u, // near-white backdrop
+        235u, 210u, 210u, 255u, // soft red transition edge
+        25u,  20u,  20u,  255u, // opaque dark emblem ink
+    };
+    ApplyEditorAlphaMatteRgba(whiteImg, EditorAlphaMatteMode::White, 0.04f, 0.30f);
+    return Check(whiteImg[3] == 0u, "White matte zeroes alpha on near-white background pixels") &&
+           Check(whiteImg[7] > 20u && whiteImg[7] < 230u && whiteImg[4] > whiteImg[5] &&
+                     whiteImg[5] <= 210u,
+                 "White matte un-premultiplies white edge tint smoothly") &&
+           Check(whiteImg[8] == 25u && whiteImg[9] == 20u && whiteImg[10] == 20u &&
+                     whiteImg[11] == 255u,
+                 "White matte keeps dark interior foreground pixels exact");
+}
+
+bool VerifyAlphaMattePixelMathAndBleed()
+{
+    return VerifyBlackAlphaMatteAndBleed() && VerifyWhiteAlphaMatte();
+}
+
+bool VerifyAlphaMatteMaterialsYamlRoundTrip()
+{
+    EditorMaterialsDocument doc;
+    EditorMaterialEntry entry;
+    entry.name = "textures/decals/uac_logo";
+    entry.params.baseTexture = "textures/upscaled/uac_logo.png";
+    entry.params.alphaMatteMode = EditorAlphaMatteMode::Black;
+    entry.params.alphaMatteThreshold = 0.08f;
+    entry.params.alphaMatteSoftness = 0.42f;
+    const std::string merged = doc.WriteMerged({entry});
+    doc.LoadFromText(merged);
+    EditorMaterialParams readBack;
+    if (!Check(doc.ReadMaterial(entry.name, readBack) &&
+                   readBack.alphaMatteMode == EditorAlphaMatteMode::Black &&
+                   Near(readBack.alphaMatteThreshold, 0.08f, 1.0e-3f) &&
+                   Near(readBack.alphaMatteSoftness, 0.42f, 1.0e-3f),
+               "qray.materials.yaml must round-trip alpha_matte keys"))
+    {
+        return false;
+    }
+
+    entry.params.alphaMatteMode = EditorAlphaMatteMode::None;
+    const std::string clearedText = doc.WriteMerged({entry});
+    doc.LoadFromText(clearedText);
+    EditorMaterialParams clearedBack;
+    return Check(clearedText.find("alpha_matte") == std::string::npos &&
+                     doc.ReadMaterial(entry.name, clearedBack) &&
+                     clearedBack.alphaMatteMode == EditorAlphaMatteMode::None,
+                 "Resetting alphaMatteMode to None must remove stale alpha_matte YAML lines");
+}
+
+bool VerifyAlphaMatteAndScreenOverlayUploads()
+{
+    struct LogResetGuard
+    {
+        ~LogResetGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorOverlayStage stage;
+    stage.map = "textures/decals/uac_logo";
+    stage.blended = true;
+    stage.blendSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+    stage.blendDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+
+    EditorTexture uacTex;
+    uacTex.name = "textures/decals/uac_logo";
+    uacTex.isNonTracedOverlay = true;
+    uacTex.baseStageIndex = 0u;
+    uacTex.shaderStages.push_back(stage);
+    uacTex.width = 2u;
+    uacTex.height = 1u;
+    uacTex.rgba = { 2u, 2u, 2u, 255u, 200u, 90u, 40u, 255u };
+    scene.textures.push_back(uacTex);
+
+    EditorOverlaySurface surf;
+    surf.shaderName = "textures/decals/uac_logo";
+    surf.instanceKey = "uac_0";
+    surf.baseStageIndex = 0u;
+    surf.firstOverlayStage = 0u;
+    surf.endOverlayStage = 1u;
+    surf.stages.push_back(stage);
+    surf.vertices.resize(4u);
+    for (QrVertex &v : surf.vertices)
+    {
+        v.normal[2] = 1.0f;
+        v.packedColor = 0xFFFFFFFFu;
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    scene.overlaySurfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t matIdx = mats.Ensure("textures/decals/uac_logo");
+    if (!Check(matIdx >= 0, "Ensure uac_logo material"))
+    {
+        return false;
+    }
+    mats.At(size_t(matIdx)).alphaMatteMode = EditorAlphaMatteMode::Black;
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+
+    EditorOverlaySceneUploadOptions opts;
+    opts.scene = &scene;
+    opts.materials = &mats;
+    opts.assets = &assets;
+    opts.camera = &cam;
+
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    g_lastBakedAlbedo.clear();
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    if (!Check(g_recordedRasterUploads.size() == 1u &&
+                   g_recordedRasterUploads[0].blendFuncSrc == QR_BLEND_FACTOR_SRC_ALPHA &&
+                   g_recordedRasterUploads[0].blendFuncDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+                   g_lastBakedAlbedo.size() == 8u && g_lastBakedAlbedo[3] == 0u &&
+                   g_lastBakedAlbedo[7] == 255u,
+               "Black matte overlay upload must unmatte backdrop alpha while keeping logo opaque"))
+    {
+        cache.Destroy(dummyInstance);
+        return false;
+    }
+
+    mats.At(size_t(matIdx)).alphaMatteMode = EditorAlphaMatteMode::None;
+    EditorOverlayLevelState ovState;
+    EditorOverlayInstanceOverride ov;
+    ov.key = "uac_0";
+    ov.blendMode = EditorOverlayBlendMode::Screen;
+    ovState.overrides.push_back(ov);
+    opts.overlayState = &ovState;
+    g_recordedRasterUploads.clear();
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    const bool screenOk =
+        Check(g_recordedRasterUploads.size() == 1u &&
+                  g_recordedRasterUploads[0].blendFuncSrc == QR_BLEND_FACTOR_ONE &&
+                  g_recordedRasterUploads[0].blendFuncDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+              "Screen overlay blend mode must use ONE / ONE_MINUS_SRC_COLOR");
+
+    cache.Destroy(dummyInstance);
+    return screenOk;
+}
+
+bool VerifyAlphaMatteTracedBakeAndPassThrough()
+{
+    EditorScene scene;
+    EditorTexture tex;
+    tex.name = "textures/decals/uac_traced";
+    tex.width = 2u;
+    tex.height = 1u;
+    tex.rgba = { 3u, 3u, 3u, 255u, 180u, 80u, 30u, 255u };
+    scene.textures.push_back(tex);
+
+    std::vector<QrMaterial> pool = { 10u };
+    EditorMaterialParams params;
+    params.alphaMatteMode = EditorAlphaMatteMode::Black;
+
+    EditorMaterialBakes bakes;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    g_lastBakedAlbedo.clear();
+    const QrMaterial baked =
+        bakes.Get(dummyInstance, tex.name, params, scene, pool,
+                  [](const std::string &n) {
+                      return (n == "textures/decals/uac_traced") ? 0 : -1;
+                  });
+    QrGeometryUploadInfo upload = {};
+    ApplyEditorMaterial(params, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    bakes.Destroy(dummyInstance);
+
+    return Check(baked != QR_NO_MATERIAL &&
+                     upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED,
+                 "Traced opaque surface with alphaMatteMode upgrades passThrough to ALPHA_TESTED") &&
+           Check(g_lastBakedAlbedo.size() == 8u && g_lastBakedAlbedo[3] == 0u &&
+                     g_lastBakedAlbedo[7] == 255u,
+                 "Traced material bake applies alphaMatteMode cleanly into albedo alpha");
+}
+
+bool TestSubtractiveAlphaMatteAndOverlayBlendModes()
+{
+    return VerifyAlphaMattePixelMathAndBleed() && VerifyAlphaMatteMaterialsYamlRoundTrip() &&
+           VerifyAlphaMatteAndScreenOverlayUploads() && VerifyAlphaMatteTracedBakeAndPassThrough();
+}
+
 struct OverlayTestVertexDesc
 {
     float x = 0.0f;
@@ -15896,118 +16582,124 @@ bool TestPhysicsCollisionHostAdapterAndFallbackProps()
                  "Host ownership skips base aliasInstances while keeping unowned decorations");
 }
 
+using TestFn = bool (*)();
+constexpr TestFn kTests[] = {
+    TestMarqueeVisibilityAndSelection,
+    TestMixedAggregationAndBatchOverwrite,
+    TestEmitterMixedAggregationAndEdgeCases,
+    TestGroupEditEmitterDirPreservation,
+    TestMixedStyleAggregationAndSteadyVsNone,
+    TestImGuiMixedQuestionRenderingAndEdit,
+    VerifyEmitterNameCandidatesAndReset,
+    VerifyAssetReadIgnoresDirectory,
+    TestLevelDocumentStandardAndCustomLightsRoundTrip,
+    TestBaselineCustomAndMapLightGuards,
+    TestColocatedExtraClaimPrefersClassName,
+    TestSmoothGlossFeathering,
+    TestStrictLumaFeatherRadius,
+    TestBrushStrokeEvaluation,
+    TestBrushMaskYamlRoundTrip,
+    TestGlossMultiBlockBlendAndBakeInvalidation,
+    TestComputeMaskEdgeCases,
+    TestEmissiveBrushBake,
+    TestEditorUiOverlayAndBrushCanvas,
+    TestAiTextureGenerationAndButton,
+    TestPickSceneFaceSkipsDisabledMaterials,
+    TestEmitClippedAabbOutlineProjects12Edges,
+    TestAliasModelWorldBounds,
+    TestHighResNormalBakePreservesDetail,
+    TestBakeNormalPreservesEmbeddedPbrMasks,
+    TestParallaxHeightBakeUploadAndYamlRoundTrip,
+    TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
+    TestMaterialYamlClearAndDefaultResetRoundTrip,
+    TestHeatHazeYamlRoundTrip,
+    TestLightClipboardCopy,
+    TestLightClipboardPaste,
+    TestAiLocalConfigAndUpscaleFit,
+    TestAiHeightToNormalAndInvertHeight,
+    TestAiGlossAndEmissiveAdjustments,
+    TestAiCppLotusPrepAndWorker,
+    TestAiWorkerProtocolAndVramBudget,
+    TestAiModelDownloadSpecsAndSha256,
+    TestLevelEffectsYamlAndLavaClustering,
+    TestSpriteEmitterLevelEffectsAndMarkers,
+    TestSpriteMarkerEmittersAutoInit,
+    TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
+    TestPbrFusionBilateralAndSyncedHeightNormal,
+    TestPbrFusionPrepDetrendAndLiveWorker,
+    TestEditorGuiSpacingAndButtonFitConsistency,
+    TestLazyBspLightExtraction,
+    TestAliasTorchDlightAndLevelLightsSwitch,
+    TestMapLightClassGroupEdit,
+    TestIsLightPreservesTextureAlbedo,
+    TestKelvinColorConversionAndWidget,
+    TestForceRasterizeAliasModels,
+    TestProtectedModelLightsAndRegeneration,
+    TestLocalLightVolumesYamlAndAutoGen,
+    TestMaterialEmissionScaleByLightBrightness,
+    TestMaterialParticleMediumYamlRoundTrip,
+    TestSceneMaterialMediumVolumesBspLeaves,
+    TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+    TestGlossMapMasksMetalnessBake,
+    TestAiGeminiCloudClientAndConfig,
+    TestUnifiedEffectsVfxModeTabsAndRouting,
+    TestEditorCosmicCirrusAndPlanetSettings,
+    TestDecorationsLayerEndToEnd,
+    TestUndoRedoHistory,
+    TestEditorLevelFogEnabledRoundTrip,
+    TestDismemberYamlRoundTrip,
+    TestBoundedPlaneSingleLimbAndCaps,
+    TestClickPickCutPlacement,
+    TestConnectedTwoLegsSingleLegCutAndFlipInvariance,
+    TestDismemberExplodedParentCutVisualOffset,
+    TestSharedEditorTransformGizmo,
+    TestCutPlaneEuler3AxisAndBackwardCompat,
+    TestRootBodyHangingArmCutKeepsLargerTorso,
+    TestDismemberPresetAndCutClipboard,
+    TestEditorFieldCatalogAndLocalization,
+    TestEditorEscapeDismissesActiveWindowWithoutExiting,
+    TestCompoundDtalDirectionalMerge,
+    TestCastAreaLightDisablesNestedDtalSettings,
+    TestMapLightGroupEditAllProperties,
+    TestSteamDiscoveryAndBrowserLabels,
+    TestFormatEditorSwitchModLabels,
+    TestLightEditorTabsAndScopedReset,
+    TestCompositeOverlayBaseTextureAndUvOverride,
+    TestOverlayCacheInvalidateImage,
+    TestAutoExposureBoundsInBuildEditorFrameParams,
+    TestGiQualityLevelsMapToWave3IllumParams,
+    TestAdaptiveRestirSettingsAndScreenshotUi,
+    TestSubtractiveAlphaMatteAndOverlayBlendModes,
+    TestOverlayCategoryContractAndDefaults,
+    TestOverlayInstanceSplittingAndKeys,
+    TestOverlayPickingAndMarqueeSelection,
+    TestOverlayRtCleanupPresetsAndPerInstanceRestore,
+    TestOverlayDisplayParamsAndTracedPbrPromotion,
+    TestAuthoredDecalProjectionAndUpload,
+    TestOverlayLevelYamlPersistenceAndRuntimeParity,
+    TestOverlayUndoRedoAndInitialTab,
+    TestSurfaceIslandSplittingAndFaceKeys,
+    TestPerSurfaceDisableExcludesRenderAndDtal,
+    TestSurfaceGroupsDisableAndYamlParity,
+    TestOverlayHostInstanceColorAndGroupColorOverrides,
+    TestEditorDisabledAndColorFilters,
+    TestSurfaceGroupMaterialOverridesAndPriority,
+    TestSurfaceGroupEmissiveTintPixelMath,
+    TestSurfaceGroupPerSlotDtalAndMaskSplit,
+    TestSurfaceGroupExtendedYamlAndUndoRoundTrip,
+    TestUniformFullTextureEmissivePipeline,
+    TestUnifiedLightPowerAndGlobalScaling,
+    TestUnifiedDlightParity,
+    TestEditorMenuBarFpsCounterAndFixedLayout,
+    TestPhysicsCollisionBoxesFieldAndHullBuilder,
+    TestPhysicsCollisionWireframeClippedDraw,
+    TestPhysicsCollisionHostAdapterAndFallbackProps,
+};
+
 } // namespace
 
 int main()
 {
-    using TestFn = bool (*)();
-    static constexpr TestFn kTests[] = {
-        TestMarqueeVisibilityAndSelection,
-        TestMixedAggregationAndBatchOverwrite,
-        TestEmitterMixedAggregationAndEdgeCases,
-        TestGroupEditEmitterDirPreservation,
-        TestMixedStyleAggregationAndSteadyVsNone,
-        TestImGuiMixedQuestionRenderingAndEdit,
-        VerifyEmitterNameCandidatesAndReset,
-        VerifyAssetReadIgnoresDirectory,
-        TestLevelDocumentStandardAndCustomLightsRoundTrip,
-        TestBaselineCustomAndMapLightGuards,
-        TestColocatedExtraClaimPrefersClassName,
-        TestSmoothGlossFeathering,
-        TestStrictLumaFeatherRadius,
-        TestBrushStrokeEvaluation,
-        TestBrushMaskYamlRoundTrip,
-        TestGlossMultiBlockBlendAndBakeInvalidation,
-        TestComputeMaskEdgeCases,
-        TestEmissiveBrushBake,
-        TestEditorUiOverlayAndBrushCanvas,
-        TestAiTextureGenerationAndButton,
-        TestPickSceneFaceSkipsDisabledMaterials,
-        TestEmitClippedAabbOutlineProjects12Edges,
-        TestAliasModelWorldBounds,
-        TestHighResNormalBakePreservesDetail,
-        TestBakeNormalPreservesEmbeddedPbrMasks,
-        TestParallaxHeightBakeUploadAndYamlRoundTrip,
-        TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
-        TestMaterialYamlClearAndDefaultResetRoundTrip,
-        TestHeatHazeYamlRoundTrip,
-        TestLightClipboardCopy,
-        TestLightClipboardPaste,
-        TestAiLocalConfigAndUpscaleFit,
-        TestAiHeightToNormalAndInvertHeight,
-        TestAiGlossAndEmissiveAdjustments,
-        TestAiCppLotusPrepAndWorker,
-        TestAiWorkerProtocolAndVramBudget,
-        TestAiModelDownloadSpecsAndSha256,
-        TestLevelEffectsYamlAndLavaClustering,
-        TestSpriteEmitterLevelEffectsAndMarkers,
-        TestSpriteMarkerEmittersAutoInit,
-        TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
-        TestPbrFusionBilateralAndSyncedHeightNormal,
-        TestPbrFusionPrepDetrendAndLiveWorker,
-        TestEditorGuiSpacingAndButtonFitConsistency,
-        TestLazyBspLightExtraction,
-        TestAliasTorchDlightAndLevelLightsSwitch,
-        TestMapLightClassGroupEdit,
-        TestIsLightPreservesTextureAlbedo,
-        TestKelvinColorConversionAndWidget,
-        TestForceRasterizeAliasModels,
-        TestProtectedModelLightsAndRegeneration,
-        TestLocalLightVolumesYamlAndAutoGen,
-        TestMaterialEmissionScaleByLightBrightness,
-        TestMaterialParticleMediumYamlRoundTrip,
-        TestSceneMaterialMediumVolumesBspLeaves,
-        TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
-        TestGlossMapMasksMetalnessBake,
-        TestAiGeminiCloudClientAndConfig,
-        TestUnifiedEffectsVfxModeTabsAndRouting,
-        TestEditorCosmicCirrusAndPlanetSettings,
-        TestDecorationsLayerEndToEnd,
-        TestUndoRedoHistory,
-        TestEditorLevelFogEnabledRoundTrip,
-        TestDismemberYamlRoundTrip,
-        TestBoundedPlaneSingleLimbAndCaps,
-        TestClickPickCutPlacement,
-        TestConnectedTwoLegsSingleLegCutAndFlipInvariance,
-        TestDismemberExplodedParentCutVisualOffset,
-        TestSharedEditorTransformGizmo,
-        TestCutPlaneEuler3AxisAndBackwardCompat,
-        TestRootBodyHangingArmCutKeepsLargerTorso,
-        TestDismemberPresetAndCutClipboard,
-        TestEditorFieldCatalogAndLocalization,
-        TestEditorEscapeDismissesActiveWindowWithoutExiting,
-        TestCompoundDtalDirectionalMerge,
-        TestCastAreaLightDisablesNestedDtalSettings,
-        TestMapLightGroupEditAllProperties,
-        TestSteamDiscoveryAndBrowserLabels,
-        TestFormatEditorSwitchModLabels,
-        TestLightEditorTabsAndScopedReset,
-        TestOverlayCategoryContractAndDefaults,
-        TestOverlayInstanceSplittingAndKeys,
-        TestOverlayPickingAndMarqueeSelection,
-        TestOverlayRtCleanupPresetsAndPerInstanceRestore,
-        TestOverlayDisplayParamsAndTracedPbrPromotion,
-        TestAuthoredDecalProjectionAndUpload,
-        TestOverlayLevelYamlPersistenceAndRuntimeParity,
-        TestOverlayUndoRedoAndInitialTab,
-        TestSurfaceIslandSplittingAndFaceKeys,
-        TestPerSurfaceDisableExcludesRenderAndDtal,
-        TestSurfaceGroupsDisableAndYamlParity,
-        TestOverlayHostInstanceColorAndGroupColorOverrides,
-        TestEditorDisabledAndColorFilters,
-        TestSurfaceGroupMaterialOverridesAndPriority,
-        TestSurfaceGroupEmissiveTintPixelMath,
-        TestSurfaceGroupPerSlotDtalAndMaskSplit,
-        TestSurfaceGroupExtendedYamlAndUndoRoundTrip,
-        TestUniformFullTextureEmissivePipeline,
-        TestUnifiedLightPowerAndGlobalScaling,
-        TestUnifiedDlightParity,
-        TestEditorMenuBarFpsCounterAndFixedLayout,
-        TestPhysicsCollisionBoxesFieldAndHullBuilder,
-        TestPhysicsCollisionWireframeClippedDraw,
-        TestPhysicsCollisionHostAdapterAndFallbackProps,
-    };
-
     for (TestFn test : kTests)
     {
         if (!test())

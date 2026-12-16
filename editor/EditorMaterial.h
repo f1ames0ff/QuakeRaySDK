@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <qray/qray.h>
@@ -45,6 +46,16 @@ enum class EditorWaterMode : uint8_t
     Volume = 1,
     Waterfall = 2,
 };
+
+enum class EditorAlphaMatteMode : uint8_t
+{
+    None = 0,
+    Black = 1,
+    White = 2,
+};
+
+inline constexpr float kEditorDefaultAlphaMatteThreshold = 0.04f;
+inline constexpr float kEditorDefaultAlphaMatteSoftness = 0.30f;
 
 enum class EditorParticleMediumType : uint8_t
 {
@@ -244,6 +255,12 @@ struct EditorMaterialParams
     // baked there and a non-glass material leaves that alpha at 1.
     float transparency = 1.0f;
 
+    // Subtractive solid background knockout -> smooth un-premultiplied RGBA alpha (for opaque
+    // AI-upscaled decals/sprites whose transparency was flattened onto a black or white backdrop).
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
+
     // Model
     bool exactNormals = false;
 
@@ -386,6 +403,15 @@ bool IsEditorUniformFullTextureEmissive(const EditorMaterialParams &material,
 bool ComputeEditorTextureMeanAlbedoRgb(const EditorTexture *texture, float baseFactor,
                                        float outRgb[3]);
 bool EditorMaterialPromotesOverlayToTraced(const EditorMaterialParams &material);
+
+const char *EditorAlphaMatteModeKey(EditorAlphaMatteMode mode);
+bool ParseEditorAlphaMatteMode(std::string_view text, EditorAlphaMatteMode &outMode);
+void ApplyEditorAlphaMattePixel(uint8_t ioRgba[4], EditorAlphaMatteMode mode,
+                                float threshold, float softness);
+void ApplyEditorAlphaMatteRgba(std::vector<uint8_t> &ioRgba, EditorAlphaMatteMode mode,
+                               float threshold, float softness);
+void BleedEditorTransparentCutoutRgb(std::vector<uint8_t> &ioRgba, uint32_t width,
+                                     uint32_t height);
 
 void ApplyEditorSubsurface(const EditorMaterialParams &material,
                            QrGeometryUploadInfo &upload);
@@ -536,6 +562,9 @@ private:
         uint32_t height = 0;
         float bumpScale = 1.0f;
         float transparency = 1.0f;
+        EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+        float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+        float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
         float roughness = 0.0f;
         float metallic = 0.0f;
         float emission = 0.0f;

@@ -112,9 +112,10 @@ void preloadGiFgTile(const uint3 groupID, const uint groupIndex, const int step,
         packedFlags |= 8u;
     }
 
+    const float tapPomDist = max(g_upMotion.Load(int3(tapCb, 0)).w, 0.0);
     const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
     const float3 tapPos = (tapDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
+        ? (globalUniform.cameraPosition.xyz + tapRayDir * max(tapDepth - tapPomDist, 1e-4))
         : tapPosEnc.xyz;
 
     s_fgDepth[ly][lx] = tapDepth;
@@ -159,9 +160,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 surfNorm = decodeNormal(g_upNormal.Load(int3(cbPix, 0)).r);
     const float3 surfGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(cbPix, 0)).r);
     const float4 surfPosEnc = g_upSurfacePosition.Load(int3(cbPix, 0));
+    const float4 motion = g_upMotion.Load(int3(cbPix, 0));
+    const float geomDepthCurr = max(depthCurr - max(motion.w, 0.0), 1e-4);
     const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
     const float3 surfPos = (depthCurr > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * geomDepthCurr)
         : surfPosEnc.xyz;
     const uint surfFlags = asuint(surfPosEnc.a);
     const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
@@ -306,11 +309,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         float3 fallbackIrr = (float3)0.0;
         if (isDynamic)
         {
-            q2EvaluateLightVolumeIrradiance(surfPos, evalN, fallbackIrr);
+            q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, fallbackIrr);
         }
         else
         {
-            q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
+            q2SampleLightVolumeOctahedralGeo(surfPos, evalN, surfGeoNorm, -viewDir, fallbackIrr);
         }
         currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
     }
@@ -318,7 +321,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     if (isDynamic && depthCurr > 0.0 && hasValidTaps)
     {
         float3 lvIrr = (float3)0.0;
-        if (q2EvaluateLightVolumeIrradiance(surfPos, evalN, lvIrr))
+        if (q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, lvIrr))
         {
             const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
             if (dirtyWeight < 0.999)
@@ -332,9 +335,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             float dynDistT = smoothstep(3.0, 8.0, depthCurr) * lerp(0.85, 0.35, dirtyWeight);
             const float currFgLum = getLuminance(currDiff);
             const float lvLum = getLuminance(lvDiff);
-            if (lvLum > currFgLum * 2.0 + 0.02)
+            if (lvLum > currFgLum * 2.0 + 0.002)
             {
-                dynDistT *= saturate((currFgLum * 2.0 + 0.02) / max(lvLum, 1e-4));
+                const float darkGate = smoothstep(0.0, 0.04, currFgLum / max(lvLum, 1e-4));
+                dynDistT *= saturate((currFgLum * 2.0 + 0.02 * darkGate) / max(lvLum, 1e-4));
             }
             currDiff = lerp(currDiff, lvDiff, dynDistT);
         }
@@ -346,7 +350,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     }
 
     // Temporal accumulation (Mattausch diffuse GI with trust-gated antilag and spike clamping)
-    const float4 motion = g_upMotion.Load(int3(cbPix, 0));
     const bool allowTemporal = (g_giUpscalePush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
     const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
 
@@ -385,9 +388,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         float3 momAcc = (float3)0.0;
         float wAcc = 0.0;
         const float motionZ = isSplitSurface ? -motion.z : motion.z;
-        const bool useMotionPosPrev = isMovingEntity && validPrimary && !isSplitSurface && (depthCurr + motionZ) > 1e-4;
+        const bool useMotionPosPrev = isMovingEntity && validPrimary && !isSplitSurface && (geomDepthCurr + motionZ) > 1e-4;
         const float3 expectedPosPrev = useMotionPosPrev
-            ? getPrevWorldPosFromMotion(getPixelUVWithJitter(regPix) + motion.xy, depthCurr + motionZ)
+            ? getPrevWorldPosFromMotion(getPixelUVWithJitter(regPix) + motion.xy, geomDepthCurr + motionZ)
             : surfPos;
         const float relTol = lerp(0.10, 0.35, grazing);
         const float minGeoDot = isMovingEntity ? 0.35 : (isSplitSurface ? 0.70 : 0.80);
@@ -499,14 +502,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 if (wAcc > 0.2 && histLenAcc >= minSpikeHist)
                 {
                     const float warmT = saturate((histLenAcc - 1.5) / 4.5);
-                    const float steadyMult = isSplitSurface ? (af ? 1.28 : 1.55) : (af ? 1.38 : (isMovingEntity ? 1.45 : 1.80));
-                    const float spikeMult = lerp(af ? 1.85 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
-                    const float spikeBias = max(histLum * 0.12, af ? 0.0012 : (isMovingEntity ? 0.003 : 0.025));
+                    const float steadyMult = isSplitSurface ? (af ? 1.24 : 1.55) : (af ? 1.28 : (isMovingEntity ? 1.45 : 1.80));
+                    const float spikeMult = lerp(af ? 1.80 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
+                    const float spikeBias = max(histLum * 0.10, af ? 0.0010 : (isMovingEntity ? 0.003 : 0.004));
                     const float spikeCap = histLum * spikeMult + spikeBias;
                     if (currLum > spikeCap && currLum > 1e-6)
                     {
                         const float excess = currLum - spikeCap;
-                        const float softLum = spikeCap + (excess * spikeCap * 0.45) / (excess + spikeCap * 1.5);
+                        const float kneeGain = af ? lerp(0.40, 0.25, warmT) : 0.45;
+                        const float softLum = spikeCap + (excess * spikeCap * kneeGain) / (excess + spikeCap * 1.5);
                         currDiff *= (softLum / currLum);
                         currLum = softLum;
                     }

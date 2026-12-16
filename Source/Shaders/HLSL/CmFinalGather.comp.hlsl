@@ -147,18 +147,39 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         return false;
     }
 
-    const float3 rawHist = g_fgScreenRadiancePrev.Load(int3(regPrev, 0)).rgb;
-    if (!all(isfinite(rawHist)))
+    const float4 rawHist4 = g_fgScreenRadiancePrev.Load(int3(regPrev, 0));
+    if (!all(isfinite(rawHist4)) || rawHist4.a < 0.0)
     {
         return false;
+    }
+
+    float3 rawHist = max(rawHist4.rgb, (float3)0.0);
+    const float rawLum = getLuminance(rawHist);
+    if (rawLum > rawHist4.a && rawLum > 1e-6)
+    {
+        rawHist *= (rawHist4.a / rawLum);
+    }
+
+    const float curLum = getLuminance(rawHist);
+    if (curLum > 0.04)
+    {
+        float3 lvIrr = (float3)0.0;
+        if (q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, hitNormalGeom, lvIrr))
+        {
+            const float lvCap = getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04;
+            if (curLum > lvCap && curLum > 1e-6)
+            {
+                rawHist *= (lvCap / curLum);
+            }
+        }
     }
 
     outRadiance = fgSoftClampRadiance(rawHist, fireflyShoulder);
     return true;
 }
 
-float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 rayDir,
-                            const float hitDistance, const uint originCluster,
+float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 originNormalGeom,
+                            const float3 rayDir, const float hitDistance, const uint originCluster,
                             const bool allowWrcWarmup)
 {
     const float skyShoulder = (globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0;
@@ -178,8 +199,11 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     uint hitCluster = 0u;
     bool hitIsSky = false;
     bool hitIsBackface = false;
-    getCompactHitSurfaceBasic(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
-                              origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface);
+    uint hitGeomFlags = 0u;
+    float hitGeomEmission = 0.0;
+    getCompactHitSurfaceBasicEx(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
+                                origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface,
+                                hitGeomFlags, hitGeomEmission);
 
     if (hitIsSky)
     {
@@ -197,9 +221,17 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         return (float3)0.0;
     }
 
+    const bool isRayOnlyEmis = (hitGeomFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u;
+    const bool skipTier1Surface = isRayOnlyEmis ||
+        (hitGeomEmission > 0.0) ||
+        ((hitGeomFlags & (GEOM_INST_FLAG_VERTEX_EMISSION |
+                          GEOM_INST_FLAG_REFLECT |
+                          GEOM_INST_FLAG_REFRACT |
+                          GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+                          GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u);
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? lerp(3.5, 8.0, saturate(hitDistance / 1.5))
-        : 16.0;
+        ? 6.0
+        : 10.0;
     const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
         (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
          DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
@@ -208,60 +240,92 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     uint dirtyMinFrame = 0u;
     const bool hitDirty = q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
-    // Tier 1: previous-frame screen-space radiance cache (disabled when light state changed nearby)
+    // Tier 1: previous-frame screen-space radiance cache (disabled on light changes or emissive/specular/glass hits)
     float3 rad = (float3)0.0;
-    if (!screenStale && fgTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
+    if (!screenStale && !skipTier1Surface &&
+        fgTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
     {
         return rad;
     }
 
     // Tier 2: persistent 16-byte World Radiance Cache (+ bounded camera-warmup queueing on miss/dirty)
-    if ((allowWrcWarmup || hitDirty) &&
-        globalUniform.radianceCacheParams.x > 0.0 &&
-        g_fgOutWrcWarmupArgs[3] < Q2_WRC_MAX_WARMUP_CELLS)
+    if (!isRayOnlyEmis && (globalUniform.radianceCacheParams.x > 0.0))
     {
-        uint claimSlot = 0xFFFFFFFFu;
-        uint claimKey = 0u;
-        uint claimKey2 = 0u;
-        const uint lookupStatus = q2RadianceCacheGetOrClaimSlot(
-            hitPos, hitNormalGeom, hitCluster, true, dirtyMinFrame, claimSlot, claimKey, claimKey2, rad);
-        if (lookupStatus == Q2_WRC_LOOKUP_HIT)
+        if ((allowWrcWarmup || hitDirty) && g_fgOutWrcWarmupArgs[3] < Q2_WRC_MAX_WARMUP_CELLS)
+        {
+            uint claimSlot = 0xFFFFFFFFu;
+            uint claimKey = 0u;
+            uint claimKey2 = 0u;
+            bool hasCachedRad = false;
+            const uint minSamplesToRead =
+                (hitDirty || g_fgOutWrcWarmupArgs[3] >= (Q2_WRC_MAX_WARMUP_CELLS >> 1u)) ? 1u : 2u;
+            const uint lookupStatus = q2RadianceCacheGetOrClaimSlotMinSamples(
+                hitPos, hitNormalGeom, hitCluster, true, dirtyMinFrame, minSamplesToRead,
+                claimSlot, claimKey, claimKey2, rad, hasCachedRad);
+            if (lookupStatus == Q2_WRC_LOOKUP_HIT)
+            {
+                return fgSoftClampRadiance(rad, fireflyShoulder);
+            }
+            if (lookupStatus == Q2_WRC_LOOKUP_CLAIMED_NEW && claimSlot < Q2_RADIANCE_CACHE_SIZE)
+            {
+                uint writeIdx = 0u;
+                InterlockedAdd(g_fgOutWrcWarmupArgs[3], 1u, writeIdx);
+                if (writeIdx < Q2_WRC_MAX_WARMUP_CELLS)
+                {
+                    ShWrcWarmupCell cell;
+                    cell.cacheSlot = claimSlot;
+                    cell.word0 = payload.instIdAndIndex;
+                    cell.word1 = payload.geomAndPrimIndex;
+                    cell.packedBary = q2PackWrcWarmupBary(payload.baryCoords);
+                    cell.rayOrigin = origin;
+                    cell.packedDir = encodeNormal(rayDir);
+                    g_fgOutWrcWarmupCells[writeIdx] = cell;
+                }
+            }
+            if (!hitDirty && hasCachedRad)
+            {
+                return fgSoftClampRadiance(rad, fireflyShoulder);
+            }
+        }
+        else if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
         {
             return fgSoftClampRadiance(rad, fireflyShoulder);
         }
-        if (lookupStatus == Q2_WRC_LOOKUP_CLAIMED_NEW && claimSlot < Q2_RADIANCE_CACHE_SIZE)
-        {
-            uint writeIdx = 0u;
-            InterlockedAdd(g_fgOutWrcWarmupArgs[3], 1u, writeIdx);
-            if (writeIdx < Q2_WRC_MAX_WARMUP_CELLS)
-            {
-                ShWrcWarmupCell cell;
-                cell.cacheSlot = claimSlot;
-                cell.word0 = payload.instIdAndIndex;
-                cell.word1 = payload.geomAndPrimIndex;
-                cell.packedBary = q2PackWrcWarmupBary(payload.baryCoords);
-                cell.rayOrigin = origin;
-                cell.packedDir = encodeNormal(rayDir);
-                g_fgOutWrcWarmupCells[writeIdx] = cell;
-            }
-        }
-    }
-    else if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
-    {
-        return fgSoftClampRadiance(rad, fireflyShoulder);
     }
 
-    // Tier 3 (misses only): octahedral LightVolume atlas * hit.albedo + emissive surface fallback
+    // Tier 3 (misses + RAY_ONLY emitters): WRC/LightVolume reflected base + exact-UV RAY_ONLY emission
     const ShHitInfo hit = getHitInfoBounce(payload, origin, 1.0, 32.0);
-    float3 irr = (float3)0.0;
-    q2SampleLightVolumeOctahedral(hit.hitPosition, hit.normal, -rayDir, irr);
-    float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
-    if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
+    float3 tier3 = (float3)0.0;
+    if (isRayOnlyEmis && !hitDirty &&
+        q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, tier3))
     {
-        const float emisCap = (globalUniform.antiFireflyEnabled != 0u)
-            ? 18.0
-            : lerp(4.5, 9.0, saturate(hitDistance / 1.5));
-        tier3 += min(hit.emission * hit.albedo, (float3)emisCap);
+        tier3 = max(tier3, (float3)0.0);
+    }
+    else
+    {
+        float3 irr = (float3)0.0;
+        q2SampleLightVolumeOctahedral(hit.hitPosition, hit.normalGeom, -rayDir, irr);
+        tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
+    }
+    if (isRayOnlyEmis)
+    {
+        float3 rawEmis = max(hit.emission * hit.albedo, (float3)0.0);
+        const float nearDist = max(hitDistance - 0.55, 0.0);
+        const float nearFalloff = 1.0 / (1.0 + nearDist * nearDist * 1.8);
+        float lvFloor = 0.0;
+        float3 originLvIrr = (float3)0.0;
+        if (q2SampleLightVolumeOctahedral(origin, originNormalGeom, originNormalGeom, originLvIrr))
+        {
+            lvFloor = getLuminance(max(originLvIrr * (1.0 / M_PI), (float3)0.0)) * 2.5;
+        }
+        const float baseEmisCap = (globalUniform.antiFireflyEnabled != 0u) ? 2.4 : 3.4;
+        const float emisCap = max(baseEmisCap * nearFalloff, min(baseEmisCap, lvFloor + 0.015));
+        const float emisLum = getLuminance(rawEmis);
+        if (emisLum > emisCap && emisLum > 1e-6)
+        {
+            rawEmis *= (emisCap / emisLum);
+        }
+        tier3 += rawEmis;
     }
     return fgSoftClampRadiance(tier3, fireflyShoulder);
 }
@@ -303,16 +367,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float4 surfPosEnc = g_fgSurfacePosition.Load(int3(cbPix, 0));
-    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
-    const float3 surfPos = (viewDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
-        : surfPosEnc.xyz;
+    const float3 surfPos = surfPosEnc.xyz;
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);
     const uint cluster = g_fgCluster.Load(int3(cbPix, 0)).r;
 
-    const float3 rayOrigin = surfPos + surfNormalGeom * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
+    const float3 toCam = safeNormalize(globalUniform.cameraPosition.xyz - surfPos);
+    const float3 viewPush = (dot(toCam, surfNormalGeom) > 0.0) ? toCam : (float3)0.0;
+    const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
     const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
     const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
     const uint rayFlags = getAdditionalRayFlags();
@@ -339,7 +402,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
         const float3 hitRad = fgResolveHitRadiance(
-            diffPayload, rayOrigin, diffDir, hitT, cluster, allowWrcWarmup);
+            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, cluster, allowWrcWarmup);
         diffContrib = boostChroma(hitRad);
         diffHitDist = doesPayloadContainHitInfo(diffPayload) ? hitT : min(globalUniform.rayLength, 64.0);
     }

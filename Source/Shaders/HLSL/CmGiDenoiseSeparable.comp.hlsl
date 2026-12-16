@@ -48,13 +48,14 @@ struct GiDenoisePush
 #define GI_DENOISE_RADIUS 3
 #define GI_DENOISE_TILE (GI_DENOISE_GROUP_THREADS + 2 * GI_DENOISE_RADIUS)
 
-// Total LDS per group: 70 * (4 * 8B + 2 * 4B) = 2800 bytes (< 3 KiB).
+// Total LDS per group: 70 * (4 * 8B + 2 * 4B + 12B) = 3640 bytes (< 4 KiB).
 groupshared uint2 s_shR[GI_DENOISE_TILE];
 groupshared uint2 s_shG[GI_DENOISE_TILE];
 groupshared uint2 s_shB[GI_DENOISE_TILE];
 groupshared uint  s_meta[GI_DENOISE_TILE];
 groupshared uint2 s_geoNorm[GI_DENOISE_TILE];
 groupshared float s_depth[GI_DENOISE_TILE];
+groupshared float3 s_pos[GI_DENOISE_TILE];
 
 float giDcLuma(const float4 shR, const float4 shG, const float4 shB)
 {
@@ -127,7 +128,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         float2 meta = g_inDiffuseMeta.Load(int3(fg, 0)).xy;
         const float3 geoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cbPix, 0)).r);
         const float depth = g_inViewDepth.Load(int3(cbPix, 0)).r;
-        const uint surfFlags = asuint(g_inSurfacePosition.Load(int3(cbPix, 0)).w);
+        const float4 surfPosEnc = g_inSurfacePosition.Load(int3(cbPix, 0));
+        const uint surfFlags = asuint(surfPosEnc.w);
         const float surfTag = ((surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
             ? 2.0
             : (((surfFlags & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) != 0u) ? 1.0 : 0.0);
@@ -151,6 +153,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         s_meta[slot] = packHalf2(meta);
         s_geoNorm[slot] = packHalf4(float4(geoNorm, surfTag));
         s_depth[slot] = depth;
+        s_pos[slot] = surfPosEnc.xyz;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -173,6 +176,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float3 cGeoNorm = safeNormalize(cGeoTag.xyz);
     const float cSurfTag = cGeoTag.w;
     const float cDepth = s_depth[cSlot];
+    const float3 cPos = s_pos[cSlot];
 
     if (cMeta.y < 0.5 || !(abs(cDepth) <= globalUniform.rayLength))
     {
@@ -193,6 +197,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         abs(cDepth) * lerp((stride > 1) ? 0.08 : 0.06, (stride > 1) ? 0.32 : 0.28, grazing),
         (stride > 1) ? 0.08 : 0.05);
     const float invDepthRelTol = 1.0 / depthRelTol;
+    const bool isStaticSurf = (cSurfTag < 0.5);
+    const float planeTol = max(
+        abs(cDepth) * lerp((stride > 1) ? 0.06 : 0.04, (stride > 1) ? 0.16 : 0.12, grazing),
+        (stride > 1) ? 0.05 : 0.035);
+    const float invPlaneTol = 1.0 / max(planeTol * 0.5, 1e-3);
 
     const float diffHitC = cMeta.x;
     const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
@@ -248,13 +257,25 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             continue;
         }
 
+        float planeArg = 0.0;
+        if (isStaticSurf)
+        {
+            const float3 deltaPos = s_pos[jSlot] - cPos;
+            const float planeErr = max(abs(dot(deltaPos, cGeoNorm)), abs(dot(deltaPos, jGeoNorm)));
+            if (planeErr > planeTol)
+            {
+                continue;
+            }
+            planeArg = square(planeErr * invPlaneTol);
+        }
+
         const float g2 = geoDot * geoDot;
         const float g4 = g2 * g2;
         const float wGeoNorm = g4 * g4;
         const float depthArg = square((jDepth - cDepth) * invDepthRelTol);
         const float fr = float(r);
         const float spatArg = (fr * fr) * (-negInv2Sigma2);
-        const float wBaseSpatial = wGeoNorm * exp(-(depthArg + spatArg));
+        const float wBaseSpatial = wGeoNorm * exp(-(depthArg + planeArg + spatArg));
         if (wBaseSpatial <= 1e-4)
         {
             continue;
@@ -271,12 +292,12 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         if (globalUniform.antiFireflyEnabled != 0u)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.0 - 0.12) * 1.5);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 2.8 - 0.04) * 2.2);
         }
         else if (cSurfTag >= 0.5)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.12) * 1.5);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.08) * 1.5);
         }
 
         neighShR += jShR * wDiff;
@@ -295,7 +316,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float neighMeanLuma = giDcLuma(neighShR * invNeighW, neighShG * invNeighW, neighShB * invNeighW);
         const float tW = saturate((neighW - 0.65) / 2.0);
         const float maxAllowed = (globalUniform.antiFireflyEnabled != 0u)
-            ? (neighMeanLuma * lerp(4.5, 3.2, tW) + 0.010)
+            ? (neighMeanLuma * lerp(3.8, 2.6, tW) + 0.008)
             : (neighMeanLuma * lerp(4.8, 3.5, tW) + 0.015);
         if (lumaC > maxAllowed)
         {

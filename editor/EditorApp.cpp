@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -621,6 +622,11 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
             m_materialBakes.InvalidateTexture(m_instance, existing);
             m_previewMaterialBakes.InvalidateTexture(m_instance, existing);
             m_runtime.dynamicMaterialBakes.InvalidateTexture(m_instance, existing);
+            m_runtime.overlayCache.InvalidateImage(m_instance, key);
+            if (tex.name != key)
+            {
+                m_runtime.overlayCache.InvalidateImage(m_instance, tex.name);
+            }
             m_materialsChanged = true;
         }
         return existing;
@@ -639,6 +645,7 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
     EditorMaterialEmission emission;
     if (m_instance != nullptr)
     {
+        m_runtime.overlayCache.InvalidateImage(m_instance, key);
         EditorSceneRuntime::CreatePoolMaterial(m_instance, m_scene.textures.back(), material,
                                                emission);
     }
@@ -1620,7 +1627,7 @@ struct PreviewSectionUploadContext
     QrMaterial cutoutBackingMaterial = QR_NO_MATERIAL;
     const std::function<QrMaterial(const std::string &, const EditorMaterialParams &, bool)>
         *resolveMat = nullptr;
-    const std::function<QrMaterial(const std::string &, bool, bool, bool)> *resolveOverlayMat =
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> *resolveOverlayMat =
         nullptr;
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
 };
@@ -1760,6 +1767,14 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.alphaScale =
         (state.params.type == EditorMaterialType::Glass) ? state.params.transparency : 1.0f;
     input.disabledStagesMask = state.params.disabledStagesMask;
+    input.baseTextureOverride = state.params.baseTexture;
+    input.alphaMatteMode = state.params.alphaMatteMode;
+    input.alphaMatteThreshold = state.params.alphaMatteThreshold;
+    input.alphaMatteSoftness = state.params.alphaMatteSoftness;
+    input.texCoordScale[0] = state.params.textureScaleU;
+    input.texCoordScale[1] = state.params.textureScaleV;
+    input.texCoordOffset[0] = state.params.textureOffsetU;
+    input.texCoordOffset[1] = state.params.textureOffsetV;
     input.baseStageIndex = sec.baseStageIndex;
     input.firstStage = slice.firstStage;
     input.endStage = slice.endStage;
@@ -1896,17 +1911,24 @@ QrMaterial EditorApp::GetCutoutBackingMaterial()
     return m_runtime.overlayCache.GetCutoutBackingMaterial(m_instance);
 }
 
-QrMaterial EditorApp::GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
-                                              bool cleanAdditiveBlack, bool addScreenEmission)
+QrMaterial EditorApp::GetOverlayStageMaterial(const EditorOverlayMaterialRequest &request)
 {
     const std::vector<const std::vector<EditorTexture> *> extraLists = {
         &m_previewModel.surfaceTextures,
         &m_previewModel.skins,
     };
+    EditorOverlayMaterialRequest resolved = request;
+    resolved.extraTextureLists = &extraLists;
+    return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene, resolved);
+}
+
+QrMaterial EditorApp::GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
+                                              bool cleanAdditiveBlack, bool addScreenEmission)
+{
     const EditorOverlayMaterialRequest request{
-        imageName, clampMap, cleanAdditiveBlack, addScreenEmission, &extraLists,
+        imageName, clampMap, cleanAdditiveBlack, addScreenEmission, nullptr,
     };
-    return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene, request);
+    return GetOverlayStageMaterial(request);
 }
 
 void EditorApp::DestroyOverlayMaterials()
@@ -1971,11 +1993,9 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
                                 bool forceEnvBase) {
                 return ResolvePreviewMaterial(name, p, forceEnvBase);
             };
-        const std::function<QrMaterial(const std::string &, bool, bool, bool)> resolveOverlayMat =
-            [this](const std::string &imageName, bool clampMap, bool cleanAdditiveBlack,
-                   bool addScreenEmission) {
-                return GetOverlayStageMaterial(imageName, clampMap, cleanAdditiveBlack,
-                                               addScreenEmission);
+        const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveOverlayMat =
+            [this](const EditorOverlayMaterialRequest &request) {
+                return GetOverlayStageMaterial(request);
             };
         const std::function<bool(QrMaterial)> hasMaterialEmission = [this](QrMaterial mat) {
             return HasPreviewMaterialEmission(m_previewMaterialBakes, m_runtime, mat);
@@ -2773,7 +2793,8 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         DrawViewportOverlay();
     }
 
-    m_ui.EndFrame(m_instance, m_clientWidth, m_clientHeight);
+    const bool submitUi = !ShouldSuppressUiForScreenshot();
+    m_ui.EndFrame(m_instance, m_clientWidth, m_clientHeight, submitUi);
 }
 
 namespace
@@ -10844,6 +10865,7 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     }
     out.emplace_back("rt_light_shafts", s.lightShafts ? "1" : "0");
     out.emplace_back("rt_emissive_nee", s.emissiveNee ? "1" : "0");
+    out.emplace_back("rt_restir_adaptive", s.restirAdaptive ? "1" : "0");
     out.emplace_back("rt_light_shafts_resolution", std::to_string(s.lightShaftsResolution));
     out.emplace_back("rt_upscale_fsr31", std::to_string(s.upscaleFsr31));
     out.emplace_back("rt_upscale_fsr4", std::to_string(s.upscaleFsr4));
@@ -13109,6 +13131,7 @@ struct EditorLaunchConfig
     bool hasShaders = false;
     bool hasBlueNoise = false;
     bool noPanel = false;
+    bool noUi = false;
     bool physicsGrey = false;
     bool noTextures = false;
     bool physicsCollisionBoxes = false;
@@ -13174,6 +13197,7 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
 {
     const BoolFlagBinding boolBindings[] = {
         { "--no-panel", &config.noPanel },
+        { "--no-ui", &config.noUi },
         { "--physics-grey", &config.physicsGrey },
         { "--no-textures", &config.noTextures },
         { "--physics-collision-boxes", &config.physicsCollisionBoxes },
@@ -13249,7 +13273,104 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
     }
 }
 
+QrResult RequestRgbaFrameReadback(QrInstance instance, uint32_t &outWidth, uint32_t &outHeight,
+                                  uint32_t &outRowPitch, std::vector<uint8_t> &pixels,
+                                  uint64_t &outRequestId)
+{
+    uint64_t bufferSize = 0;
+    const QrResult reqsResult = qrGetFrameReadbackRequirements(
+        instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &outWidth, &outHeight,
+        &outRowPitch, &bufferSize);
+    if (reqsResult != QR_SUCCESS)
+    {
+        return reqsResult;
+    }
+    if (bufferSize == 0u)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+    if (pixels.size() < size_t(bufferSize))
+    {
+        pixels.resize(size_t(bufferSize), 0u);
+    }
+
+    QrFrameReadbackInfo info = {};
+    info.width = outWidth;
+    info.height = outHeight;
+    info.rowPitch = outRowPitch;
+    info.bufferSize = bufferSize;
+    info.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+    info.includeUi = QR_TRUE;
+    info.pDst = pixels.data();
+    info.frameId = QR_FRAME_ID_LATEST;
+    return qrRequestFrameReadback(instance, &info, &outRequestId);
+}
+
 } // namespace
+
+void EditorApp::ClearInteractiveScreenshotState()
+{
+    m_screenshotRequested = false;
+    m_screenshotWritten = false;
+    m_screenshotInteractive = false;
+    m_screenshotHideUi = false;
+    m_screenshotPath.clear();
+}
+
+bool EditorApp::ShouldSuppressUiForScreenshot() const
+{
+    if (!m_screenshotHideUi || m_screenshotPath.empty() || m_screenshotRequested ||
+        !m_sceneLoaded || m_instance == nullptr)
+    {
+        return false;
+    }
+    if (!m_screenshotInteractive)
+    {
+        const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
+        return m_renderedFrames + 1u >= targetFrame;
+    }
+    return true;
+}
+
+void EditorApp::RequestInteractiveScreenshot()
+{
+    if (m_instance == nullptr || !m_sceneLoaded)
+    {
+        return;
+    }
+    if (m_screenshotRequested && !m_screenshotWritten)
+    {
+        Notify("screenshot already in progress");
+        return;
+    }
+
+    const std::time_t nowSec = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm localTm = {};
+#ifdef _WIN32
+    localtime_s(&localTm, &nowSec);
+#else
+    localtime_r(&nowSec, &localTm);
+#endif
+    char stamp[32] = {};
+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                  localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday,
+                  localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
+
+    const std::string path = BuildEditorScreenshotOutputPath(
+        m_sessionPaths.materials, m_gamePath, m_sessionPaths.level, stamp);
+    const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty())
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);
+    }
+
+    m_screenshotPath = path;
+    m_screenshotInteractive = true;
+    m_screenshotHideUi = true;
+    m_screenshotRequested = false;
+    m_screenshotWritten = false;
+}
 
 void EditorApp::TryRequestScreenshot()
 {
@@ -13258,41 +13379,29 @@ void EditorApp::TryRequestScreenshot()
         return;
     }
 
-    const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
-    if (m_renderedFrames + 1u < targetFrame)
+    if (!m_screenshotInteractive)
     {
-        return;
+        const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
+        if (m_renderedFrames + 1u < targetFrame)
+        {
+            return;
+        }
     }
 
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t rowPitch = 0;
-    uint64_t bufferSize = 0;
-    if (qrGetFrameReadbackRequirements(m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE,
-                                       &width, &height, &rowPitch, &bufferSize) != QR_SUCCESS ||
-        bufferSize == 0u)
-    {
-        return;
-    }
-
-    m_screenshotWidth = width;
-    m_screenshotHeight = height;
-    m_screenshotRowPitch = rowPitch;
-    m_screenshotPixels.assign(size_t(bufferSize), 0u);
-
-    QrFrameReadbackInfo info = {};
-    info.width = width;
-    info.height = height;
-    info.rowPitch = rowPitch;
-    info.bufferSize = bufferSize;
-    info.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-    info.includeUi = QR_TRUE;
-    info.pDst = m_screenshotPixels.data();
-    info.frameId = QR_FRAME_ID_LATEST;
-
-    if (qrRequestFrameReadback(m_instance, &info, &m_screenshotRequestId) == QR_SUCCESS)
+    const QrResult reqResult = RequestRgbaFrameReadback(
+        m_instance, m_screenshotWidth, m_screenshotHeight, m_screenshotRowPitch,
+        m_screenshotPixels, m_screenshotRequestId);
+    if (reqResult == QR_SUCCESS)
     {
         m_screenshotRequested = true;
+        return;
+    }
+
+    if (m_screenshotInteractive && reqResult != QR_READBACK_BUSY &&
+        reqResult != QR_FRAME_NOT_READY)
+    {
+        Notify("screenshot failed");
+        ClearInteractiveScreenshotState();
     }
 }
 
@@ -13304,9 +13413,23 @@ void EditorApp::TryCompleteScreenshot()
     }
 
     QrBool32 done = QR_FALSE;
-    if (qrGetFrameReadbackStatus(m_instance, m_screenshotRequestId, &done) != QR_SUCCESS ||
-        done != QR_TRUE)
+    const QrResult status = qrGetFrameReadbackStatus(m_instance, m_screenshotRequestId, &done);
+    if (status == QR_SUCCESS && done != QR_TRUE)
     {
+        return;
+    }
+    if (status != QR_SUCCESS)
+    {
+        PrintMessage("screenshot: frame readback failed", this);
+        if (m_screenshotInteractive)
+        {
+            Notify("screenshot failed");
+            ClearInteractiveScreenshotState();
+        }
+        else
+        {
+            m_screenshotWritten = true;
+        }
         return;
     }
 
@@ -13314,12 +13437,28 @@ void EditorApp::TryCompleteScreenshot()
                      m_screenshotRowPitch, m_screenshotPixels.data()))
     {
         PrintMessage(("screenshot: saved " + m_screenshotPath).c_str(), this);
+        if (m_screenshotInteractive)
+        {
+            Notify("saved " + m_screenshotPath);
+        }
     }
     else
     {
         PrintMessage(("screenshot: failed writing " + m_screenshotPath).c_str(), this);
+        if (m_screenshotInteractive)
+        {
+            Notify("failed writing " + m_screenshotPath);
+        }
     }
-    m_screenshotWritten = true;
+
+    if (m_screenshotInteractive)
+    {
+        ClearInteractiveScreenshotState();
+    }
+    else
+    {
+        m_screenshotWritten = true;
+    }
 }
 
 void EditorApp::AdvanceRenderedFrameCount()
@@ -13364,6 +13503,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_screenshotPath = config.screenshotPath;
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
+    m_screenshotHideUi = config.noUi;
     m_physics.greyLighting = config.physicsGrey;
     m_physics.showCollisionBoxes = config.physicsCollisionBoxes;
     m_physicsModelOverride = config.physicsModel;

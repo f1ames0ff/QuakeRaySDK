@@ -102,12 +102,15 @@ enum class EditorOverlayCategory : uint8_t
 
 enum class EditorOverlayBlendMode : uint8_t
 {
-    Inherit = 0,  // Keep original shader stage blend / alpha-test state
-    Alpha = 1,    // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
-    Darken = 2,   // ZERO / ONE_MINUS_SRC_COLOR (darken / multiply)
-    Additive = 3, // SRC_ALPHA / ONE
-    Cutout = 4,   // ALPHA_TEST without blend
-    Count = 5,
+    Inherit = 0,      // Keep original shader stage blend / alpha-test state
+    Alpha = 1,        // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Darken = 2,       // ZERO / ONE_MINUS_SRC_COLOR (darken / multiply)
+    Additive = 3,     // SRC_ALPHA / ONE
+    Cutout = 4,       // ALPHA_TEST without blend
+    UnmatteBlack = 5, // Knockout solid black background into smooth alpha + SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    UnmatteWhite = 6, // Knockout solid white background into smooth alpha + SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Screen = 7,       // Photoshop Screen: ONE / ONE_MINUS_SRC_COLOR
+    Count = 8,
 };
 
 struct EditorOverlayStage

@@ -288,6 +288,8 @@ private:
         QrFloat2D texCoordScale = { 1.0f, 1.0f };
         QrFloat2D texCoordOffset = { 0.0f, 0.0f };
         uint32_t pipelineState = 0;
+        QrBlendFactor blendFuncSrc = QR_BLEND_FACTOR_ONE;
+        QrBlendFactor blendFuncDst = QR_BLEND_FACTOR_ZERO;
     };
 
     struct TracedUploadSlice

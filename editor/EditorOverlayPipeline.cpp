@@ -192,13 +192,17 @@ bool LoadOverlayMaterialPixels(
 }
 
 void BuildOverlayScreenEmissionRme(const std::vector<uint8_t> &rgba, size_t pxCount,
-                                   std::vector<uint8_t> &rme)
+                                   bool maskByAlpha, std::vector<uint8_t> &rme)
 {
     rme.resize(pxCount * 4u, 0u);
     for (size_t p = 0; p < pxCount; p++)
     {
-        const uint8_t peak =
-            std::max({ rgba[p * 4u + 0u], rgba[p * 4u + 1u], rgba[p * 4u + 2u] });
+        uint8_t peak = std::max({ rgba[p * 4u + 0u], rgba[p * 4u + 1u], rgba[p * 4u + 2u] });
+        if (maskByAlpha)
+        {
+            const float a = float(rgba[p * 4u + 3u]) / 255.0f;
+            peak = uint8_t(std::clamp(std::lround(float(peak) * a), 0l, 255l));
+        }
         rme[p * 4u + 0u] = 255u;
         rme[p * 4u + 1u] = 0u;
         rme[p * 4u + 2u] = peak;
@@ -666,6 +670,9 @@ struct OverlayStageBlendState
     bool cleanAdditiveBlack = false;
     bool invertForDarken = false;
     bool useDarkenStrength = false;
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 };
 
 bool IsMultiplyBlendFactor(QrBlendFactor src, QrBlendFactor dst)
@@ -744,6 +751,32 @@ void ResolveStageBlendFromInherit(const EditorOverlayUploadInput &input,
     out.cleanAdditiveBlack = out.isAdditive && !stage.isEnvironment;
 }
 
+void ApplyMatteBlendToStageState(EditorAlphaMatteMode mode, float threshold, float softness,
+                                 bool keepAdditive, OverlayStageBlendState &out)
+{
+    out.alphaMatteMode = mode;
+    out.alphaMatteThreshold = threshold;
+    out.alphaMatteSoftness = softness;
+    out.pipelineState =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+    out.effectiveBlended = true;
+    out.invertForDarken = false;
+    out.useDarkenStrength = false;
+    out.source = QR_BLEND_FACTOR_SRC_ALPHA;
+    out.destination = keepAdditive ? QR_BLEND_FACTOR_ONE : QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+}
+
+void ResolveExplicitMatteStageBlend(const EditorOverlayUploadInput &input,
+                                    EditorAlphaMatteMode mode, OverlayStageBlendState &out)
+{
+    const bool useInputTunables = (input.alphaMatteMode == mode);
+    const float thresh =
+        useInputTunables ? input.alphaMatteThreshold : kEditorDefaultAlphaMatteThreshold;
+    const float soft =
+        useInputTunables ? input.alphaMatteSoftness : kEditorDefaultAlphaMatteSoftness;
+    ApplyMatteBlendToStageState(mode, thresh, soft, false, out);
+}
+
 OverlayStageBlendState ResolveOverlayStageBlendAndState(const EditorOverlayUploadInput &input,
                                                         const EditorOverlayStage &stage)
 {
@@ -787,9 +820,29 @@ OverlayStageBlendState ResolveOverlayStageBlendAndState(const EditorOverlayUploa
             out.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
         }
         return out;
+    case EditorOverlayBlendMode::UnmatteBlack:
+        ResolveExplicitMatteStageBlend(input, EditorAlphaMatteMode::Black, out);
+        return out;
+    case EditorOverlayBlendMode::UnmatteWhite:
+        ResolveExplicitMatteStageBlend(input, EditorAlphaMatteMode::White, out);
+        return out;
+    case EditorOverlayBlendMode::Screen:
+        out.source = QR_BLEND_FACTOR_ONE;
+        out.destination = QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.effectiveBlended = true;
+        out.cleanAdditiveBlack = !stage.isEnvironment;
+        return out;
     case EditorOverlayBlendMode::Inherit:
     default:
         ResolveStageBlendFromInherit(input, stage, out);
+        if (input.alphaMatteMode != EditorAlphaMatteMode::None && !stage.isEnvironment &&
+            !stage.isLightmap)
+        {
+            ApplyMatteBlendToStageState(input.alphaMatteMode, input.alphaMatteThreshold,
+                                        input.alphaMatteSoftness, out.isAdditive, out);
+        }
         return out;
     }
 }
@@ -835,8 +888,7 @@ void PrepareOverlayStageVertices(const EditorOverlayUploadInput &input,
     }
 }
 
-using OverlayResolveMat5Fn =
-    std::function<QrMaterial(const std::string &, bool, bool, bool, bool)>;
+using OverlayResolveReqFn = std::function<QrMaterial(const EditorOverlayMaterialRequest &)>;
 
 struct OverlayStageUploadState
 {
@@ -845,7 +897,7 @@ struct OverlayStageUploadState
     const EditorCameraBasis *cam = nullptr;
     float timeSeconds = 0.0f;
     const std::string *baseMap = nullptr;
-    const OverlayResolveMat5Fn *resolveMat = nullptr;
+    const OverlayResolveReqFn *resolveMat = nullptr;
     std::vector<QrVertex> *stageVertices = nullptr;
     std::vector<QrVertex> *modVertices = nullptr;
 };
@@ -904,18 +956,69 @@ const std::string &ResolveOverlayStageTextureName(const EditorOverlayUploadInput
                                                   const OverlayStageBlendState &blend,
                                                   const std::string &activeTexture)
 {
-    if (input.explicitEmissiveStage >= 0 || stage.animated ||
-        input.emissiveTextureOverride.empty() ||
-        !IsOverlayStageEmissive(input, stageIndex, stage, blend))
+    const bool isBaseOverride =
+        stageIndex == input.baseStageIndex && !input.baseTextureOverride.empty() &&
+        !stage.isLightmap && !stage.isWhite && !stage.isEnvironment;
+    if (input.explicitEmissiveStage < 0 && !stage.animated &&
+        !input.emissiveTextureOverride.empty() &&
+        IsOverlayStageEmissive(input, stageIndex, stage, blend))
     {
-        return activeTexture;
+        const std::string activeStem =
+            StripEditorImageExtension(NormalizeEditorAssetPath(activeTexture));
+        const std::string defaultStem =
+            StripEditorImageExtension(NormalizeEditorAssetPath(input.defaultEmissiveTexture));
+        if (!defaultStem.empty() && activeStem == defaultStem)
+        {
+            return input.emissiveTextureOverride;
+        }
     }
-    const std::string activeStem =
-        StripEditorImageExtension(NormalizeEditorAssetPath(activeTexture));
-    const std::string defaultStem =
-        StripEditorImageExtension(NormalizeEditorAssetPath(input.defaultEmissiveTexture));
-    return (!defaultStem.empty() && activeStem == defaultStem) ? input.emissiveTextureOverride
-                                                               : activeTexture;
+    return isBaseOverride ? input.baseTextureOverride : activeTexture;
+}
+
+bool HasNonIdentityOverlayTexTransform(const EditorOverlayUploadInput &input)
+{
+    return input.texCoordScale[0] != 1.0f || input.texCoordScale[1] != 1.0f ||
+           input.texCoordOffset[0] != 0.0f || input.texCoordOffset[1] != 0.0f;
+}
+
+void ApplyOverlayDynamicTexCoordTransform(const EditorOverlayUploadInput &input,
+                                          const EditorOverlayStage &stage,
+                                          QrGeometryUploadInfo &info)
+{
+    if (!stage.isEnvironment)
+    {
+        info.texCoordScale[0] = input.texCoordScale[0];
+        info.texCoordScale[1] = input.texCoordScale[1];
+        info.texCoordOffset[0] = input.texCoordOffset[0];
+        info.texCoordOffset[1] = input.texCoordOffset[1];
+        if (HasNonIdentityOverlayTexTransform(input))
+        {
+            info.flags |= QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT;
+        }
+        return;
+    }
+    info.texCoordScale[0] = 1.0f;
+    info.texCoordScale[1] = 1.0f;
+}
+
+void ApplyOverlayRasterTexCoordTransform(const EditorOverlayUploadInput &input,
+                                         const EditorOverlayStage &stage,
+                                         QrRasterizedGeometryUploadInfo &info)
+{
+    if (!stage.isEnvironment)
+    {
+        info.texCoordScale[0] = input.texCoordScale[0];
+        info.texCoordScale[1] = input.texCoordScale[1];
+        info.texCoordOffset[0] = input.texCoordOffset[0];
+        info.texCoordOffset[1] = input.texCoordOffset[1];
+        if (HasNonIdentityOverlayTexTransform(input))
+        {
+            info.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+        }
+        return;
+    }
+    info.texCoordScale[0] = 1.0f;
+    info.texCoordScale[1] = 1.0f;
 }
 
 bool ShouldUploadDynamicEmissiveStage(const EditorOverlayUploadInput &input, bool addScreenEmission,
@@ -959,7 +1062,8 @@ void AppendBackfacingOverlayTriangles(const std::vector<QrVertex> &srcVertices,
 
 void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_t stageIndex,
                                        const EditorOverlayStage &stage, QrMaterial material,
-                                       bool isAdditive, bool addScreenEmission, float rgbScale)
+                                       const OverlayStageBlendState &blend,
+                                       bool addScreenEmission, float rgbScale)
 {
     const EditorOverlayUploadInput &input = *ctx.input;
     if (!ShouldUploadDynamicEmissiveStage(input, addScreenEmission, rgbScale))
@@ -998,14 +1102,15 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
     }
 
     const float emissionScale = std::max(0.0f, rgbScale);
+    const bool useCutoutMask = blend.isAdditive || stage.alphaTested || stage.blended ||
+                               blend.alphaMatteMode != EditorAlphaMatteMode::None;
     QrGeometryUploadInfo info = {};
     info.uniqueID =
         0x50000000ull + (uint64_t(input.overlaySurfaceIndex) << 8u) + uint64_t(stageIndex & 0xFFu);
     info.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT | QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
     info.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-    info.passThroughType = (isAdditive || stage.alphaTested || stage.blended)
-                               ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
-                               : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    info.passThroughType = useCutoutMask ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
+                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
     info.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER;
     info.vertexCount = uint32_t(rayVerts.size());
     info.pVertices = rayVerts.data();
@@ -1013,8 +1118,7 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
     info.pIndices = rayIndices.data();
     info.layerColors[0] = { emissionScale * tr, emissionScale * tg, emissionScale * tb, 1.0f };
     info.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-    info.texCoordScale[0] = 1.0f;
-    info.texCoordScale[1] = 1.0f;
+    ApplyOverlayDynamicTexCoordTransform(input, stage, info);
     info.defaultRoughness = kEditorDefaultRoughness;
     info.defaultEmission = std::clamp(emissionScale * maxTint, 0.0f, 1.0f);
     info.geomMaterial.layerMaterials[0] = material;
@@ -1094,9 +1198,16 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
         ResolveOverlayStageTextureName(input, stageIndex, stage, blend, activeTexture);
     const bool addScreenEmission =
         ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, blend);
-    const QrMaterial material = (*ctx.resolveMat)(textureName, stage.clampMap,
-                                                  blend.cleanAdditiveBlack, addScreenEmission,
-                                                  blend.invertForDarken);
+    EditorOverlayMaterialRequest matReq;
+    matReq.imageName = textureName;
+    matReq.clampMap = stage.clampMap;
+    matReq.cleanAdditiveBlack = blend.cleanAdditiveBlack;
+    matReq.addScreenEmission = addScreenEmission;
+    matReq.invertForDarken = blend.invertForDarken;
+    matReq.alphaMatteMode = blend.alphaMatteMode;
+    matReq.alphaMatteThreshold = blend.alphaMatteThreshold;
+    matReq.alphaMatteSoftness = blend.alphaMatteSoftness;
+    const QrMaterial material = (*ctx.resolveMat)(matReq);
     if (material == QR_NO_MATERIAL)
     {
         return;
@@ -1109,7 +1220,9 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
                                                stage.alphaWaveAmplitude, stage.alphaWavePhase,
                                                stage.alphaWaveFrequency, ctx.timeSeconds);
     const float effectiveAlpha = std::clamp(alphaWave * input.alphaScale, 0.0f, 1.0f);
-    if (blend.source == QR_BLEND_FACTOR_ONE && blend.destination == QR_BLEND_FACTOR_ONE)
+    if (blend.source == QR_BLEND_FACTOR_ONE &&
+        (blend.destination == QR_BLEND_FACTOR_ONE ||
+         blend.destination == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR))
     {
         rgbScale *= effectiveAlpha;
     }
@@ -1124,17 +1237,16 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
     info.transform.matrix[1][1] = 1.0f;
     info.transform.matrix[2][2] = 1.0f;
     AssignOverlayStageInfoColor(input, blend, rgbScale, effectiveAlpha, info);
-    info.texCoordScale[0] = 1.0f;
-    info.texCoordScale[1] = 1.0f;
     info.material = material;
     info.pipelineState = blend.pipelineState;
+    ApplyOverlayRasterTexCoordTransform(input, stage, info);
     info.blendFuncSrc = blend.source;
     info.blendFuncDst = blend.destination;
     qrUploadRasterizedGeometry(ctx.instance, &info, nullptr, nullptr);
     const bool useScaledDynamic =
         blend.source == QR_BLEND_FACTOR_SRC_ALPHA && blend.destination == QR_BLEND_FACTOR_ONE;
     const float dynamicScale = useScaledDynamic ? (rgbScale * effectiveAlpha) : rgbScale;
-    UploadDynamicEmissiveOverlayStage(ctx, stageIndex, stage, material, blend.isAdditive,
+    UploadDynamicEmissiveOverlayStage(ctx, stageIndex, stage, material, blend,
                                       addScreenEmission, dynamicScale);
 }
 
@@ -1219,6 +1331,12 @@ struct OverlayMaterialScale
     bool baseStageDisabled = false;
     std::string defaultEmissiveTexture;
     std::string emissiveOverride;
+    std::string baseOverride;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 };
 
 int32_t ResolveExplicitOverlayEmissiveStage(const EditorTexture *tex,
@@ -1307,6 +1425,14 @@ bool ResolveOverlayMaterialScale(const EditorMaterialTable &materials, const Edi
     out.colorScale = matParams.baseFactor;
     out.alphaScale = (matParams.type == EditorMaterialType::Glass) ? matParams.transparency : 1.0f;
     out.disabledStagesMask = matParams.disabledStagesMask;
+    out.baseOverride = matParams.baseTexture;
+    out.texCoordScale[0] = matParams.textureScaleU;
+    out.texCoordScale[1] = matParams.textureScaleV;
+    out.texCoordOffset[0] = matParams.textureOffsetU;
+    out.texCoordOffset[1] = matParams.textureOffsetV;
+    out.alphaMatteMode = matParams.alphaMatteMode;
+    out.alphaMatteThreshold = matParams.alphaMatteThreshold;
+    out.alphaMatteSoftness = matParams.alphaMatteSoftness;
     out.suppressEnvironmentStages =
         matParams.mirror && matParams.type == EditorMaterialType::None;
     const bool keepWaterOverlays =
@@ -1358,6 +1484,19 @@ EditorOverlayUploadInput BuildOverlayUploadInput(const EditorOverlaySurface &sur
     return input;
 }
 
+std::string BuildOverlayMatteCacheSuffix(const EditorOverlayMaterialRequest &request)
+{
+    if (request.alphaMatteMode == EditorAlphaMatteMode::None)
+    {
+        return "|m0";
+    }
+    const int tQ = int(std::lround(std::clamp(request.alphaMatteThreshold, 0.0f, 0.95f) * 200.0f));
+    const int sQ = int(std::lround(std::clamp(request.alphaMatteSoftness, 0.0f, 1.0f) * 100.0f));
+    const char modeTag = (request.alphaMatteMode == EditorAlphaMatteMode::Black) ? 'b' : 'w';
+    return "|m" + std::string(1u, modeTag) + "_" + std::to_string(tQ) + "_" +
+           std::to_string(sQ);
+}
+
 } // namespace
 
 void EditorOverlayCache::Destroy(QrInstance instance)
@@ -1383,6 +1522,45 @@ void EditorOverlayCache::ResetHandlesOnly()
 {
     m_cutoutBackingMaterial = QR_NO_MATERIAL;
     m_overlayMaterials.clear();
+}
+
+bool EditorOverlayCache::InvalidateImage(QrInstance instance, const std::string &imageName)
+{
+    const std::string targetNorm = NormalizeEditorAssetPath(imageName);
+    const std::string targetStem = StripEditorImageExtension(targetNorm);
+    if (targetStem.empty())
+    {
+        return false;
+    }
+
+    const auto matchesTarget = [&](const std::string &cacheKey) {
+        const size_t sep = cacheKey.find('|');
+        const std::string keyPath = sep == std::string::npos ? cacheKey : cacheKey.substr(0, sep);
+        const std::string keyStem = StripEditorImageExtension(keyPath);
+        if (keyStem.empty())
+        {
+            return false;
+        }
+        return keyStem == targetStem || ("textures/" + keyStem) == targetStem ||
+               keyStem == ("textures/" + targetStem);
+    };
+
+    bool invalidated = false;
+    for (auto it = m_overlayMaterials.begin(); it != m_overlayMaterials.end();)
+    {
+        if (!matchesTarget(it->first))
+        {
+            ++it;
+            continue;
+        }
+        if (instance != nullptr && it->second != QR_NO_MATERIAL)
+        {
+            qrDestroyMaterial(instance, it->second);
+        }
+        it = m_overlayMaterials.erase(it);
+        invalidated = true;
+    }
+    return invalidated;
 }
 
 QrMaterial EditorOverlayCache::GetCutoutBackingMaterial(QrInstance instance)
@@ -1435,7 +1613,8 @@ QrMaterial EditorOverlayCache::GetOverlayStageMaterial(
                             (request.clampMap ? "|c" : "|r") +
                             (request.cleanAdditiveBlack ? "|a" : "|n") +
                             (request.addScreenEmission ? "|e" : "|0") +
-                            (request.invertForDarken ? "|d" : "|1");
+                            (request.invertForDarken ? "|d" : "|1") +
+                            BuildOverlayMatteCacheSuffix(request);
     const auto cached = m_overlayMaterials.find(key);
     if (cached != m_overlayMaterials.end())
     {
@@ -1450,6 +1629,12 @@ QrMaterial EditorOverlayCache::GetOverlayStageMaterial(
     if (LoadOverlayMaterialPixels(assets, scene, request.extraTextureLists, request.imageName, rgba,
                                   width, height))
     {
+        if (request.alphaMatteMode != EditorAlphaMatteMode::None)
+        {
+            ApplyEditorAlphaMatteRgba(rgba, request.alphaMatteMode, request.alphaMatteThreshold,
+                                      request.alphaMatteSoftness);
+            BleedEditorTransparentCutoutRgb(rgba, width, height);
+        }
         if (request.cleanAdditiveBlack)
         {
             CleanAdditiveBlackBackground(rgba);
@@ -1468,7 +1653,8 @@ QrMaterial EditorOverlayCache::GetOverlayStageMaterial(
         info.textures.pDataAlbedoAlpha = rgba.data();
         if (request.addScreenEmission)
         {
-            BuildOverlayScreenEmissionRme(rgba, size_t(width) * size_t(height), rme);
+            const bool maskByAlpha = request.alphaMatteMode != EditorAlphaMatteMode::None;
+            BuildOverlayScreenEmissionRme(rgba, size_t(width) * size_t(height), maskByAlpha, rme);
             info.textures.pDataRoughnessMetallicEmission = rme.data();
         }
         qrCreateMaterial(instance, &info, &mat);
@@ -1782,7 +1968,7 @@ namespace
 
 void UploadOverlayStageSetInternal(QrInstance instance, const EditorOverlayUploadInput &input,
                                    const EditorCameraBasis &cam, float timeSeconds,
-                                   const OverlayResolveMat5Fn &resolveMat)
+                                   const OverlayResolveReqFn &resolveMat)
 {
     if (instance == nullptr || input.stages == nullptr || input.vertices == nullptr ||
         input.indices == nullptr || input.vertices->empty() || input.indices->empty() ||
@@ -1820,11 +2006,14 @@ struct AuthoredDrawItem
 };
 
 void UploadSingleAuthoredDecal(QrInstance instance, const EditorOverlaySceneUploadOptions &options,
-                              const OverlayResolveMat5Fn &resolveMat, size_t decalIdx)
+                              const OverlayResolveReqFn &resolveMat, size_t decalIdx)
 {
     const EditorAuthoredDecal &decal = options.overlayState->authoredDecals[decalIdx];
     const EditorAuthoredDecalMesh &mesh = (*options.authoredMeshes)[decalIdx];
     float colorScale = 1.0f;
+    EditorAlphaMatteMode matAlphaMode = EditorAlphaMatteMode::None;
+    float matAlphaThreshold = kEditorDefaultAlphaMatteThreshold;
+    float matAlphaSoftness = kEditorDefaultAlphaMatteSoftness;
     if (options.materials != nullptr)
     {
         const int32_t matIdx = options.materials->IndexOf(decal.texture);
@@ -1836,6 +2025,9 @@ void UploadSingleAuthoredDecal(QrInstance instance, const EditorOverlaySceneUplo
                 return;
             }
             colorScale = mp.baseFactor;
+            matAlphaMode = mp.alphaMatteMode;
+            matAlphaThreshold = mp.alphaMatteThreshold;
+            matAlphaSoftness = mp.alphaMatteSoftness;
         }
     }
 
@@ -1862,6 +2054,9 @@ void UploadSingleAuthoredDecal(QrInstance instance, const EditorOverlaySceneUplo
     input.vertices = &mesh.vertices;
     input.indices = &mesh.indices;
     input.blendModeOverride = decal.blendMode;
+    input.alphaMatteMode = matAlphaMode;
+    input.alphaMatteThreshold = matAlphaThreshold;
+    input.alphaMatteSoftness = matAlphaSoftness;
     UploadOverlayStageSetInternal(instance, input, *options.camera, options.timeSeconds,
                                   resolveMat);
 }
@@ -1887,7 +2082,7 @@ bool CompareAuthoredDrawOrder(const AuthoredDrawItem &a, const AuthoredDrawItem 
 
 void UploadAuthoredDecalOverlays(QrInstance instance,
                                  const EditorOverlaySceneUploadOptions &options,
-                                 const OverlayResolveMat5Fn &resolveMat)
+                                 const OverlayResolveReqFn &resolveMat)
 {
     if (options.overlayState == nullptr || options.authoredMeshes == nullptr)
     {
@@ -1930,7 +2125,7 @@ struct MapOverlayUploadCtx
 {
     QrInstance instance = nullptr;
     const EditorOverlaySceneUploadOptions *options = nullptr;
-    const OverlayResolveMat5Fn *resolveMat = nullptr;
+    const OverlayResolveReqFn *resolveMat = nullptr;
     const std::vector<int32_t> *overrideMap = nullptr;
     size_t mapCount = 0;
     std::vector<QrVertex> *deformedVerts = nullptr;
@@ -1995,7 +2190,15 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
     input.overlaySurfaceIndex = surfaceIndex;
     input.defaultEmissiveTexture = std::move(scale.defaultEmissiveTexture);
     input.emissiveTextureOverride = std::move(scale.emissiveOverride);
+    input.baseTextureOverride = std::move(scale.baseOverride);
+    input.texCoordScale[0] = scale.texCoordScale[0];
+    input.texCoordScale[1] = scale.texCoordScale[1];
+    input.texCoordOffset[0] = scale.texCoordOffset[0];
+    input.texCoordOffset[1] = scale.texCoordOffset[1];
     input.blendModeOverride = resolved.blendMode;
+    input.alphaMatteMode = scale.alphaMatteMode;
+    input.alphaMatteThreshold = scale.alphaMatteThreshold;
+    input.alphaMatteSoftness = scale.alphaMatteSoftness;
     input.normalOffsetUnits = resolved.normalOffset;
     UploadOverlayStageSetInternal(ctx.instance, input, cam, options.timeSeconds, *ctx.resolveMat);
 }
@@ -2007,12 +2210,19 @@ void UploadEditorOverlayStageSet(
     float timeSeconds,
     const std::function<QrMaterial(const std::string &, bool, bool, bool)> &resolveMat)
 {
-    const OverlayResolveMat5Fn wrapped = [&](const std::string &imageName, bool clampMap,
-                                             bool cleanAdditiveBlack, bool addScreenEmission,
-                                             bool /*invertForDarken*/) {
-        return resolveMat(imageName, clampMap, cleanAdditiveBlack, addScreenEmission);
+    const OverlayResolveReqFn wrapped = [&](const EditorOverlayMaterialRequest &req) {
+        return resolveMat(req.imageName, req.clampMap, req.cleanAdditiveBlack,
+                          req.addScreenEmission);
     };
     UploadOverlayStageSetInternal(instance, input, cam, timeSeconds, wrapped);
+}
+
+void UploadEditorOverlayStageSet(
+    QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
+    float timeSeconds,
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> &resolveRequest)
+{
+    UploadOverlayStageSetInternal(instance, input, cam, timeSeconds, resolveRequest);
 }
 
 void UploadEditorOverlaySurfaces(QrInstance instance,
@@ -2035,14 +2245,9 @@ void UploadEditorOverlaySurfaces(QrInstance instance,
     }
 
     const EditorCameraBasis &cam = *options.camera;
-    const OverlayResolveMat5Fn resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
-                                                       bool cleanAdditiveBlack,
-                                                       bool addScreenEmission,
-                                                       bool invertForDarken) {
-        const EditorOverlayMaterialRequest req{
-            imageName, clampMap, cleanAdditiveBlack, addScreenEmission, options.extraTextureLists,
-            invertForDarken,
-        };
+    const OverlayResolveReqFn resolveOverlayMat = [&](const EditorOverlayMaterialRequest &baseReq) {
+        EditorOverlayMaterialRequest req = baseReq;
+        req.extraTextureLists = options.extraTextureLists;
         return cache.GetOverlayStageMaterial(instance, *options.assets, scene, req);
     };
 
@@ -3760,6 +3965,12 @@ const char *EditorOverlayBlendModeKey(EditorOverlayBlendMode mode)
         return "additive";
     case EditorOverlayBlendMode::Cutout:
         return "cutout";
+    case EditorOverlayBlendMode::UnmatteBlack:
+        return "unmatte_black";
+    case EditorOverlayBlendMode::UnmatteWhite:
+        return "unmatte_white";
+    case EditorOverlayBlendMode::Screen:
+        return "screen";
     case EditorOverlayBlendMode::Inherit:
     default:
         return "inherit";
@@ -3778,6 +3989,12 @@ const char *EditorOverlayBlendModeLabel(EditorOverlayBlendMode mode)
         return "Additive";
     case EditorOverlayBlendMode::Cutout:
         return "Cutout";
+    case EditorOverlayBlendMode::UnmatteBlack:
+        return "Black Matte (Alpha)";
+    case EditorOverlayBlendMode::UnmatteWhite:
+        return "White Matte (Alpha)";
+    case EditorOverlayBlendMode::Screen:
+        return "Screen";
     case EditorOverlayBlendMode::Inherit:
     default:
         return "Default";
@@ -3786,31 +4003,35 @@ const char *EditorOverlayBlendModeLabel(EditorOverlayBlendMode mode)
 
 bool ParseEditorOverlayBlendMode(std::string_view text, EditorOverlayBlendMode &outMode)
 {
+    struct Alias
+    {
+        const char *name;
+        EditorOverlayBlendMode mode;
+    };
+    static constexpr Alias kAliases[] = {
+        {"inherit", EditorOverlayBlendMode::Inherit},
+        {"default", EditorOverlayBlendMode::Inherit},
+        {"alpha", EditorOverlayBlendMode::Alpha},
+        {"darken", EditorOverlayBlendMode::Darken},
+        {"multiply", EditorOverlayBlendMode::Darken},
+        {"additive", EditorOverlayBlendMode::Additive},
+        {"add", EditorOverlayBlendMode::Additive},
+        {"cutout", EditorOverlayBlendMode::Cutout},
+        {"alphatest", EditorOverlayBlendMode::Cutout},
+        {"unmatte_black", EditorOverlayBlendMode::UnmatteBlack},
+        {"black_matte", EditorOverlayBlendMode::UnmatteBlack},
+        {"unmatte_white", EditorOverlayBlendMode::UnmatteWhite},
+        {"white_matte", EditorOverlayBlendMode::UnmatteWhite},
+        {"screen", EditorOverlayBlendMode::Screen},
+    };
     const std::string low = LowercaseAscii(TrimOverlayAscii(text));
-    if (low == "inherit" || low == "default")
+    for (const Alias &alias : kAliases)
     {
-        outMode = EditorOverlayBlendMode::Inherit;
-        return true;
-    }
-    if (low == "alpha")
-    {
-        outMode = EditorOverlayBlendMode::Alpha;
-        return true;
-    }
-    if (low == "darken" || low == "multiply")
-    {
-        outMode = EditorOverlayBlendMode::Darken;
-        return true;
-    }
-    if (low == "additive" || low == "add")
-    {
-        outMode = EditorOverlayBlendMode::Additive;
-        return true;
-    }
-    if (low == "cutout" || low == "alphatest")
-    {
-        outMode = EditorOverlayBlendMode::Cutout;
-        return true;
+        if (low == alias.name)
+        {
+            outMode = alias.mode;
+            return true;
+        }
     }
     return false;
 }

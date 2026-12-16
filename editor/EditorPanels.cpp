@@ -643,8 +643,64 @@ bool DrawMaterialWaterSection(EditorMaterialParams &params, const EditorMaterial
     return edited;
 }
 
+bool DrawMaterialAlphaMatteControls(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                    bool &outNeedOverlayInvalidate)
+{
+    bool edited = false;
+    static constexpr const char *kMatteModes[] = {
+        "none",
+        "black (unmatte)",
+        "white (unmatte)",
+    };
+    int32_t modeIdx = int32_t(params.alphaMatteMode);
+    bool modeReset = false;
+    if (EditorGuiCombo("material.alpha_matte", &modeIdx, kMatteModes, 3,
+                       { params.alphaMatteMode != base.alphaMatteMode, true, nullptr, nullptr,
+                         &modeReset }))
+    {
+        params.alphaMatteMode = EditorAlphaMatteMode(std::clamp(modeIdx, 0, 2));
+        edited = true;
+        outNeedOverlayInvalidate = true;
+    }
+    if (ResetIfClicked(params.alphaMatteMode, base.alphaMatteMode, &modeReset))
+    {
+        edited = true;
+        outNeedOverlayInvalidate = true;
+    }
+    if (params.alphaMatteMode == EditorAlphaMatteMode::None)
+    {
+        return edited;
+    }
+
+    bool threshReset = false;
+    edited |= EditorGuiSliderFloat(
+        "material.alpha_matte_threshold", &params.alphaMatteThreshold, 0.0f, 0.50f,
+        { !AlmostEq(params.alphaMatteThreshold, base.alphaMatteThreshold), true, nullptr, "%.2f",
+          &threshReset });
+    outNeedOverlayInvalidate |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ResetIfClicked(params.alphaMatteThreshold, base.alphaMatteThreshold, &threshReset))
+    {
+        edited = true;
+        outNeedOverlayInvalidate = true;
+    }
+
+    bool softReset = false;
+    edited |= EditorGuiSliderFloat(
+        "material.alpha_matte_softness", &params.alphaMatteSoftness, 0.0f, 1.00f,
+        { !AlmostEq(params.alphaMatteSoftness, base.alphaMatteSoftness), true, nullptr, "%.2f",
+          &softReset });
+    outNeedOverlayInvalidate |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ResetIfClicked(params.alphaMatteSoftness, base.alphaMatteSoftness, &softReset))
+    {
+        edited = true;
+        outNeedOverlayInvalidate = true;
+    }
+    return edited;
+}
+
 bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base,
-                                bool isDerivedWater, const EditorTexture *tex)
+                                bool isDerivedWater, const EditorTexture *tex,
+                                bool &outNeedOverlayInvalidate)
 {
     EditorGuiSectionHeader("Surface", "Base tint, reflections and transmissive material type.");
     bool edited = false;
@@ -705,6 +761,7 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
     {
         edited |= DrawMaterialWaterSection(params, base, tex);
     }
+    edited |= DrawMaterialAlphaMatteControls(params, base, outNeedOverlayInvalidate);
 
     EditorGuiSectionHeader("Model");
     bool exReset = false;
@@ -2090,6 +2147,12 @@ void DrawSystemIndirectGiSection(EditorRenderSettings &s, const EditorRenderSett
     }
     ResetIfClicked(s.restir, b.restir, &restirReset);
 
+    bool adaptReset = false;
+    EditorGuiCheckbox("rt_restir_adaptive", &s.restirAdaptive,
+                      { s.restirAdaptive != b.restirAdaptive, s.restir > 0.0f, nullptr, nullptr,
+                        &adaptReset });
+    ResetIfClicked(s.restirAdaptive, b.restirAdaptive, &adaptReset);
+
     int32_t cand = std::clamp(int32_t(std::lround(s.restirCandidates)), 1, 64);
     bool candReset = false;
     if (EditorGuiSliderInt("rt_restir_candidates", &cand, 1, 64,
@@ -2509,6 +2572,12 @@ void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettin
         s.restir = restirOn ? 1.0f : 0.0f;
     }
     ResetIfClicked(s.restir, b.restir, &restirReset);
+
+    bool adaptReset = false;
+    EditorGuiCheckbox("rt_restir_adaptive", &s.restirAdaptive,
+                      { s.restirAdaptive != b.restirAdaptive, s.restir > 0.0f, nullptr, nullptr,
+                        &adaptReset });
+    ResetIfClicked(s.restirAdaptive, b.restirAdaptive, &adaptReset);
 
     const FloatSettingRow rows[] = {
         { "rt_brightness", &s.brightness, b.brightness, 0.1f, 4.0f, "%.2f" },
@@ -3359,6 +3428,43 @@ void EditorApp::MarkMaterialEdited(int32_t materialIndex)
             m_materialsChanged = true;
             m_runtime.mediumVolumesDirty = true;
             return;
+        }
+    }
+    for (const EditorOverlaySurface &ov : m_scene.overlaySurfaces)
+    {
+        if (EqualsIgnoreCase(ov.shaderName, name.c_str()))
+        {
+            m_materialsChanged = true;
+            return;
+        }
+    }
+}
+
+void EditorApp::InvalidateMaterialOverlayCache(const std::string &matName,
+                                               const EditorMaterialParams &params,
+                                               const EditorTexture *matTex)
+{
+    if (m_instance == nullptr)
+    {
+        return;
+    }
+    m_runtime.overlayCache.InvalidateImage(m_instance, matName);
+    if (!params.baseTexture.empty())
+    {
+        m_runtime.overlayCache.InvalidateImage(m_instance, params.baseTexture);
+    }
+    if (!params.emissiveTexture.empty())
+    {
+        m_runtime.overlayCache.InvalidateImage(m_instance, params.emissiveTexture);
+    }
+    if (matTex != nullptr)
+    {
+        for (const EditorOverlayStage &st : matTex->shaderStages)
+        {
+            if (!st.map.empty())
+            {
+                m_runtime.overlayCache.InvalidateImage(m_instance, st.map);
+            }
         }
     }
 }
@@ -4495,7 +4601,18 @@ void EditorApp::DrawPanelActionBar(bool isLightEditor)
         m_sessionDirty = true;
     }
 
+    const float torchRowStartX = ImGui::GetCursorPosX();
+    const float torchRowAvailW = EditorGuiRowAvailWidth();
     EditorGuiCheckbox("editor.torch_mode", &m_torchMode, { m_torchMode, true });
+    const float camBtnSize = EditorGuiIconButtonSize();
+    ImGui::SameLine(torchRowStartX + torchRowAvailW - camBtnSize);
+    if (EditorGuiCameraButton(
+            "##editor_screenshot",
+            "Save clean 3D render screenshot without UI to screenshots/ folder (PNG)",
+            m_instance != nullptr && m_sceneLoaded))
+    {
+        RequestInteractiveScreenshot();
+    }
 
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float btnW = (ImGui::GetContentRegionAvail().x - spacing * 3.0f) * 0.25f;
@@ -5552,7 +5669,8 @@ std::string StageDisplayName(const EditorOverlayStage &stage)
     return StripEditorImageExtension(stage.map);
 }
 
-std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &stage, bool isBaseStage)
+std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &stage, bool isBaseStage,
+                                     const std::string &baseTextureOverride)
 {
     std::string text = "[" + std::to_string(index) + "] ";
     if (isBaseStage)
@@ -5562,6 +5680,12 @@ std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &sta
     text += ShaderStageBlendLabel(stage);
     text += "  ";
     text += StageDisplayName(stage);
+    if (isBaseStage && !baseTextureOverride.empty() && !stage.isLightmap && !stage.isWhite &&
+        !stage.isEnvironment)
+    {
+        text += " -> ";
+        text += StripEditorImageExtension(baseTextureOverride);
+    }
     if (stage.rgbWave != EditorWaveType::None)
     {
         text += "  [wave]";
@@ -5601,13 +5725,19 @@ void DrawShaderHeaderBadges(const EditorTexture &tex)
 }
 
 std::string StagePreviewTextureRef(const EditorTexture &tex, int32_t selectedStage,
-                                   int32_t &selectedAnimFrame)
+                                   int32_t &selectedAnimFrame,
+                                   const std::string &baseTextureOverride)
 {
     if (selectedStage < 0 || size_t(selectedStage) >= tex.shaderStages.size())
     {
-        return tex.name;
+        return !baseTextureOverride.empty() ? baseTextureOverride : tex.name;
     }
     const EditorOverlayStage &st = tex.shaderStages[size_t(selectedStage)];
+    if (size_t(selectedStage) == tex.baseStageIndex && !baseTextureOverride.empty() &&
+        !st.isLightmap && !st.isWhite && !st.isEnvironment)
+    {
+        return baseTextureOverride;
+    }
     if (!st.animationMaps.empty())
     {
         selectedAnimFrame =
@@ -5631,8 +5761,8 @@ bool BindSelectedStageToEmissive(const EditorTexture &tex, int32_t selectedStage
     {
         return false;
     }
-    const std::string ref =
-        StripEditorImageExtension(StagePreviewTextureRef(tex, selectedStage, selectedAnimFrame));
+    const std::string ref = StripEditorImageExtension(
+        StagePreviewTextureRef(tex, selectedStage, selectedAnimFrame, std::string()));
     if (ref.empty() || params.emissiveTexture == ref)
     {
         return false;
@@ -5678,7 +5808,7 @@ bool DrawShaderStageRows(const EditorTexture &tex, EditorMaterialParams &params,
             ImGui::SameLine();
         }
         const std::string label =
-            FormatShaderStageSummary(i, stage, i == tex.baseStageIndex);
+            FormatShaderStageSummary(i, stage, i == tex.baseStageIndex, params.baseTexture);
         if (ImGui::Selectable(label.c_str(), selectedStage == int32_t(i)))
         {
             selectedStage = int32_t(i);
@@ -5799,8 +5929,9 @@ bool EditorApp::DrawMaterialEditorShaderStages(const std::string &matName,
     bool edited =
         DrawShaderStageRows(*tex, params, m_selectedShaderStage, m_selectedStageAnimFrame);
 
-    const std::string previewRef =
-        StagePreviewTextureRef(*tex, m_selectedShaderStage, m_selectedStageAnimFrame);
+    const std::string previewRef = StagePreviewTextureRef(*tex, m_selectedShaderStage,
+                                                          m_selectedStageAnimFrame,
+                                                          params.baseTexture);
     if (m_selectedShaderStage >= 0 && size_t(m_selectedShaderStage) < tex->shaderStages.size())
     {
         const EditorOverlayStage &st = tex->shaderStages[size_t(m_selectedShaderStage)];
@@ -5919,7 +6050,13 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         return;
     }
     const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
-    edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
+    bool needOverlayInvalidate = false;
+    edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex,
+                                         needOverlayInvalidate);
+    if (needOverlayInvalidate)
+    {
+        InvalidateMaterialOverlayCache(matName, params, matTex);
+    }
     edited |= DrawMaterialParticleMediumSection(
         params, base, CountMaterialMediumVolumes(m_runtime.resolvedMediumVolumes, matName));
     const bool wasLight = params.luma;

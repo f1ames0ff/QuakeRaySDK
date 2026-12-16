@@ -292,6 +292,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         originalPos = globalUniform.cameraPosition.xyz;
     }
+    else if (push.passIndex == 0)
+    {
+        originalPos = globalUniform.cameraPosition.xyz;
+        rayDistance = length(surfacePos - originalPos);
+    }
     else
     {
         originalPos = surfacePos - direction * rayDistance;

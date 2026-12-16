@@ -492,7 +492,54 @@ void EditorUi::BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t cli
     m_pendingPopupCloseCount = 0;
 }
 
-bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight)
+namespace
+{
+
+void CopyImGuiDrawListVertices(const ImDrawList &drawList, std::vector<QrVertex> &vertices)
+{
+    vertices.resize(size_t(drawList.VtxBuffer.Size));
+    for (int i = 0; i < drawList.VtxBuffer.Size; i++)
+    {
+        const ImDrawVert &source = drawList.VtxBuffer[i];
+        QrVertex &vertex = vertices[size_t(i)];
+
+        vertex = QrVertex();
+        vertex.position[0] = source.pos.x;
+        vertex.position[1] = source.pos.y;
+        vertex.position[2] = 0.0f;
+        vertex.normal[2] = 1.0f;
+        vertex.texCoord[0] = source.uv.x;
+        vertex.texCoord[1] = source.uv.y;
+        vertex.packedColor = source.col;
+    }
+}
+
+bool ComputeImGuiCommandScissor(const ImVec4 &clipRect, float width, float height,
+                                QrRect2D &outScissor)
+{
+    const float clipLeft = std::clamp(float(clipRect.x), 0.0f, width);
+    const float clipTop = std::clamp(float(clipRect.y), 0.0f, height);
+    const float clipRight = std::clamp(float(clipRect.z), 0.0f, width);
+    const float clipBottom = std::clamp(float(clipRect.w), 0.0f, height);
+
+    const int32_t left = int32_t(std::floor(clipLeft));
+    const int32_t top = int32_t(std::floor(clipTop));
+    const uint32_t scissorWidth = uint32_t(std::max(0.0f, std::ceil(clipRight) - float(left)));
+    const uint32_t scissorHeight = uint32_t(std::max(0.0f, std::ceil(clipBottom) - float(top)));
+
+    if (scissorWidth == 0 || scissorHeight == 0)
+    {
+        return false;
+    }
+
+    outScissor = { left, top, scissorWidth, scissorHeight };
+    return true;
+}
+
+} // namespace
+
+bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight,
+                        bool submitToRenderer)
 {
     if (!m_ready || instance == nullptr || clientWidth == 0 || clientHeight == 0)
     {
@@ -500,6 +547,10 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
     }
 
     ImGui::Render();
+    if (!submitToRenderer)
+    {
+        return true;
+    }
 
     ImDrawData *drawData = ImGui::GetDrawData();
 
@@ -535,23 +586,7 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
     for (int listIndex = 0; listIndex < drawData->CmdListsCount; listIndex++)
     {
         const ImDrawList *drawList = drawData->CmdLists[listIndex];
-
-        m_vertices.resize(size_t(drawList->VtxBuffer.Size));
-
-        for (int i = 0; i < drawList->VtxBuffer.Size; i++)
-        {
-            const ImDrawVert &source = drawList->VtxBuffer[i];
-            QrVertex &vertex = m_vertices[size_t(i)];
-
-            vertex = QrVertex();
-            vertex.position[0] = source.pos.x;
-            vertex.position[1] = source.pos.y;
-            vertex.position[2] = 0.0f;
-            vertex.normal[2] = 1.0f;
-            vertex.texCoord[0] = source.uv.x;
-            vertex.texCoord[1] = source.uv.y;
-            vertex.packedColor = source.col;
-        }
+        CopyImGuiDrawListVertices(*drawList, m_vertices);
 
         for (const ImDrawCmd &command : drawList->CmdBuffer)
         {
@@ -560,17 +595,8 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
                 continue;
             }
 
-            const float clipLeft = std::clamp(float(command.ClipRect.x), 0.0f, width);
-            const float clipTop = std::clamp(float(command.ClipRect.y), 0.0f, height);
-            const float clipRight = std::clamp(float(command.ClipRect.z), 0.0f, width);
-            const float clipBottom = std::clamp(float(command.ClipRect.w), 0.0f, height);
-
-            const int32_t left = int32_t(std::floor(clipLeft));
-            const int32_t top = int32_t(std::floor(clipTop));
-            const uint32_t scissorWidth = uint32_t(std::max(0.0f, std::ceil(clipRight) - float(left)));
-            const uint32_t scissorHeight = uint32_t(std::max(0.0f, std::ceil(clipBottom) - float(top)));
-
-            if (scissorWidth == 0 || scissorHeight == 0)
+            QrRect2D scissor = {};
+            if (!ComputeImGuiCommandScissor(command.ClipRect, width, height, scissor))
             {
                 continue;
             }
@@ -600,7 +626,7 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
             upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
             upload.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
             upload.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-            upload.scissor = { left, top, scissorWidth, scissorHeight };
+            upload.scissor = scissor;
 
             qrUploadRasterizedGeometry(instance, &upload, projection, &viewport);
         }

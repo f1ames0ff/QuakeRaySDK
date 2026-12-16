@@ -18,9 +18,11 @@
 #include "EditorSettings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 #include "EditorSession.h"
 #include "Scene.h"
@@ -461,24 +463,35 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
-void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+void PopulateIdTech8GiParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
 {
-    illum.idTech8Configured = QR_TRUE;
-    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
-    illum.restirGiEnabled = settings.restirGi ? 1u : 0u;
-    illum.lightVolumeEnabled = settings.lightVolume ? 1u : 0u;
+    const float giLevel = Clamp(settings.giLevel, 0.0f, 2.0f);
+    const bool giEnabled = giLevel >= 0.25f;
+    const bool giCacheTier = giLevel >= 0.75f;
+    const bool giFullTier = giLevel >= 1.5f;
+
+    illum.restirGiEnabled = (giEnabled && settings.restirGi) ? 1u : 0u;
+    illum.lightVolumeEnabled = (giEnabled && settings.lightVolume) ? 1u : 0u;
     illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
     illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
-    illum.radianceCacheEnabled = settings.radianceCache ? 1u : 0u;
+    illum.radianceCacheEnabled = (giEnabled && giCacheTier && settings.radianceCache) ? 1u : 0u;
     illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
     illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
     illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
     illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
+    illum.finalGatherEnabled = (giEnabled && settings.finalGather) ? 1u : 0u;
+    illum.finalGatherQuality =
+        giFullTier ? uint32_t(std::clamp(settings.finalGatherQuality, 0, 1)) : 1u;
+}
+
+void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+{
+    illum.idTech8Configured = QR_TRUE;
+    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
+    PopulateIdTech8GiParams(settings, illum);
     illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
     illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
     illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
-    illum.finalGatherEnabled = settings.finalGather ? 1u : 0u;
-    illum.finalGatherQuality = uint32_t(std::clamp(settings.finalGatherQuality, 0, 1));
     illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
     illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
     illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);
@@ -502,6 +515,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;
+    out.illumination.restirAdaptive = settings.restirAdaptive ? 1u : 0u;
     out.illumination.restirCandidates = uint32_t(Clamp(settings.restirCandidates, 1.0f, 64.0f));
     out.illumination.giBounceRays = Clamp(settings.giLevel, 0.0f, 2.0f);
     out.illumination.denoiserEnabled = settings.denoiser > 0.0f;
@@ -535,10 +549,20 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.tonemap.chromaPreservation = settings.tonemapChroma;
     out.tonemap.exposureSpeedUp = 1.0f;
     out.tonemap.exposureSpeedDown = 0.5f;
-    out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
-    out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
-    out.tonemap.minAdaptedLuminance = QR_DEFAULT_EXPOSURE_MIN_LUMINANCE;
-    out.tonemap.maxAdaptedLuminance = QR_DEFAULT_EXPOSURE_MAX_LUMINANCE;
+    if (settings.autoExposure)
+    {
+        out.tonemap.exposureLowPercentile = 25.0f;
+        out.tonemap.exposureHighPercentile = 70.0f;
+        out.tonemap.minAdaptedLuminance = 0.08f;
+        out.tonemap.maxAdaptedLuminance = 0.85f;
+    }
+    else
+    {
+        out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
+        out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
+        out.tonemap.minAdaptedLuminance = 0.25f;
+        out.tonemap.maxAdaptedLuminance = 0.25f;
+    }
     out.tonemap.tonemapType = uint32_t(settings.tonemapType);
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);
@@ -1261,6 +1285,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
         { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_adaptive", &EditorRenderSettings::restirAdaptive },
         { "rt_restir_gi", &EditorRenderSettings::restirGi },
         { "rt_light_volume", &EditorRenderSettings::lightVolume },
         { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
@@ -1536,6 +1561,7 @@ void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRe
     dst.levelLights = src.levelLights;
     dst.lightGrid = src.lightGrid;
     dst.restir = src.restir;
+    dst.restirAdaptive = src.restirAdaptive;
     dst.brightness = src.brightness;
     dst.globalLightMult = src.globalLightMult;
     dst.emissionMapBoost = src.emissionMapBoost;
@@ -1660,4 +1686,72 @@ void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderS
     dst.fogEnabled = src.fogEnabled;
     std::copy_n(src.fogColor, 3, dst.fogColor);
     dst.fogDensity = src.fogDensity;
+}
+
+namespace
+{
+
+std::filesystem::path ResolveEditorScreenshotDirectory(const std::string &materialsPath,
+                                                     const std::string &gamePath)
+{
+    if (!materialsPath.empty())
+    {
+        const std::filesystem::path parent = std::filesystem::path(materialsPath).parent_path();
+        if (!parent.empty())
+        {
+            return parent / "screenshots";
+        }
+    }
+    else if (!gamePath.empty())
+    {
+        return std::filesystem::path(gamePath) / "screenshots";
+    }
+    return std::filesystem::path("screenshots");
+}
+
+std::string SanitizeEditorScreenshotStem(const std::string &levelName)
+{
+    std::string stem = levelName.empty() ? std::string("scene")
+                                         : std::filesystem::path(levelName).stem().string();
+    if (stem.empty())
+    {
+        return "scene";
+    }
+    for (char &ch : stem)
+    {
+        if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_' && ch != '-')
+        {
+            ch = '_';
+        }
+    }
+    return stem;
+}
+
+} // namespace
+
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag)
+{
+    const std::filesystem::path dir = ResolveEditorScreenshotDirectory(materialsPath, gamePath);
+    const std::string stem = SanitizeEditorScreenshotStem(levelName);
+    const std::string baseName =
+        "quakeray_" + stem + "_" + (timestampTag.empty() ? std::string("shot") : timestampTag);
+    std::error_code ec;
+    std::filesystem::path candidate = dir / (baseName + ".png");
+    if (!std::filesystem::exists(candidate, ec))
+    {
+        return candidate.lexically_normal().string();
+    }
+
+    for (uint32_t seq = 2u; seq <= 999u; ++seq)
+    {
+        candidate = dir / (baseName + "_" + std::to_string(seq) + ".png");
+        if (!std::filesystem::exists(candidate, ec))
+        {
+            return candidate.lexically_normal().string();
+        }
+    }
+    return (dir / (baseName + "_1000.png")).lexically_normal().string();
 }
