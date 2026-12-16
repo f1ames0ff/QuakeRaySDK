@@ -262,6 +262,7 @@ void EditorUi::Shutdown()
 
     ImGui::DestroyContext();
     EditorGuiSetIconFontLoaded(false);
+    m_pendingPopupCloseCount = 0;
     m_ready = false;
 }
 
@@ -296,6 +297,23 @@ bool EditorUi::WantsTextInput() const
 
     const ImGuiIO &io = ImGui::GetIO();
     return io.WantTextInput;
+}
+
+bool EditorUi::HasOpenPopup() const
+{
+    return m_ready && GImGui != nullptr &&
+           int(m_pendingPopupCloseCount) < GImGui->OpenPopupStack.Size;
+}
+
+bool EditorUi::RequestCloseTopPopup()
+{
+    if (!HasOpenPopup())
+    {
+        return false;
+    }
+
+    ++m_pendingPopupCloseCount;
+    return true;
 }
 
 void EditorUi::SetCursorVisible(bool visible)
@@ -465,6 +483,13 @@ void EditorUi::BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t cli
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     io.DeltaTime = deltaSeconds > 0.0f ? deltaSeconds : 1.0f / 60.0f;
     ImGui::NewFrame();
+
+    while (m_pendingPopupCloseCount > 0 && GImGui != nullptr && GImGui->OpenPopupStack.Size > 0)
+    {
+        ImGui::ClosePopupToLevel(GImGui->OpenPopupStack.Size - 1, true);
+        --m_pendingPopupCloseCount;
+    }
+    m_pendingPopupCloseCount = 0;
 }
 
 bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight)

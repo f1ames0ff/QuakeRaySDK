@@ -35,6 +35,7 @@ namespace qray
 class Framebuffers;
 class RhiBloomPass;
 class RhiIdTech8GiPass;
+class RhiWaterCausticsPass;
 class RhiDistortionPass;
 class Tonemapping;
 struct DistortionPrimitive;
@@ -244,6 +245,7 @@ public:
 
     void SetBloomPass(RhiBloomPass *pBloom);
     void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
+    void SetWaterCausticsPass(RhiWaterCausticsPass *pWaterCaustics);
     void SetFinalGatherActive(bool active) { finalGatherActive = active; }
     void SetVarianceAntilagActive(bool active) { varianceAntilagActive = active; }
     void SetDistortionPass(RhiDistortionPass *pDistortion);
@@ -570,6 +572,7 @@ private:
                              Target &target,
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet,
+                             nvrhi::IBindingSet *pWaterCausticsSet,
                              const rhi::SubpassTimerSink &timerSink);
     void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
                                      Target &target,
@@ -577,13 +580,19 @@ private:
     void RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                               Target &target,
                               const ComposeDispatchDims &dims,
-                              nvrhi::IBindingSet *pGiComposeSet);
+                              nvrhi::IBindingSet *pGiComposeSet,
+                              nvrhi::IBindingSet *pWaterCausticsSet);
     bool CreateAtrousSpecializations();
+    bool CreateComposeBindingLayouts();
     bool CreateFallbackGiComposeLayout();
     bool CreateFallbackGiComposeSet();
+    bool CreateFallbackWaterCausticsLayout();
+    bool CreateFallbackWaterCausticsSet();
     bool WrapTonemappingBuffers(const Tonemapping *pTonemapping);
     nvrhi::IBindingLayout *GetActiveGiComposeLayout() const;
     nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
+    nvrhi::IBindingLayout *GetActiveWaterCausticsLayout() const;
+    nvrhi::IBindingSet *GetWaterCausticsSetForFrame(uint32_t frameIndex) const;
     void CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
                                          const Target &target,
                                          uint32_t width,
@@ -618,6 +627,7 @@ private:
 
     RhiBloomPass *bloomPass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
+    RhiWaterCausticsPass *waterCausticsPass = nullptr;
     bool finalGatherActive = false;
     bool varianceAntilagActive = false;
     RhiDistortionPass *distortionPass = nullptr;
@@ -718,6 +728,8 @@ private:
     bool giDiffuseDummyCleared = false;
     nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
     nvrhi::BindingSetHandle fallbackGiComposeSet;
+    nvrhi::BindingLayoutHandle fallbackWaterCausticsLayout;
+    nvrhi::BindingSetHandle fallbackWaterCausticsSet;
     nvrhi::TextureHandle reactiveDummyTexture;
     bool reactiveDummyCleared = false;
     OpticalCaTransition opticalCaTransition;

@@ -215,12 +215,18 @@ void ApplyEmitterStyleIndex(EditorEmitterLightOverride &ov, int32_t styleIndex);
 struct MultiEmitterAggregate
 {
     size_t count = 0;
+    bool anyHasOffset = false;
     bool anySpot = false;
+    bool anyLightShafts = false;
+    bool anyHeatHaze = false;
     bool anyGroupEdit = false;
     bool anyInstanceEdit = false;
 
     bool enabled = false;
     bool mixedEnabled = false;
+
+    bool hasOffset = false;
+    bool mixedHasOffset = false;
 
     float radius = 0.5f;
     bool mixedRadius = false;
@@ -248,6 +254,30 @@ struct MultiEmitterAggregate
 
     float angleOuter = 30.0f;
     bool mixedAngleOuter = false;
+
+    bool lightShafts = false;
+    bool mixedLightShafts = false;
+
+    float lightShaftsPower = 1.0f;
+    bool mixedLightShaftsPower = false;
+
+    float lightShaftsDistance = 0.0f;
+    bool mixedLightShaftsDistance = false;
+
+    float lightShaftsFalloff = 1.0f;
+    bool mixedLightShaftsFalloff = false;
+
+    bool heatHaze = false;
+    bool mixedHeatHaze = false;
+
+    float heatHazeStrength = 1.0f;
+    bool mixedHeatHazeStrength = false;
+
+    float heatHazeRadius = 0.75f;
+    bool mixedHeatHazeRadius = false;
+
+    float heatHazeHeight = 1.5f;
+    bool mixedHeatHazeHeight = false;
 
     bool forceRasterize = false;
     bool mixedForceRasterize = false;

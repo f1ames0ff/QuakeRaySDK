@@ -363,7 +363,6 @@ struct EditorMaterialParams
     float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
     bool hasBaseTint = false;
     float baseTint[3] = { 1.0f, 1.0f, 1.0f };
-    bool forceUniformEmission = false;
 
     bool operator==(const EditorMaterialParams &) const = default;
 };
@@ -381,6 +380,11 @@ void ApplyEditorEmissiveTintToPixel(const float tint[3], float maskWeight,
                                     uint8_t ioAlbedoRgb[3], uint8_t ioEmissRgb[3]);
 
 bool HasEditorSubsurface(const EditorMaterialParams &material);
+bool HasEditorUniformFullTextureEmissive(const EditorMaterialParams &material);
+bool IsEditorUniformFullTextureEmissive(const EditorMaterialParams &material,
+                                        const EditorTexture *albedoTex);
+bool ComputeEditorTextureMeanAlbedoRgb(const EditorTexture *texture, float baseFactor,
+                                       float outRgb[3]);
 bool EditorMaterialPromotesOverlayToTraced(const EditorMaterialParams &material);
 
 void ApplyEditorSubsurface(const EditorMaterialParams &material,
@@ -462,6 +466,7 @@ inline constexpr float kEditorGlowThreshold = 0.02f;
 struct EditorMaterialEmission
 {
     bool valid = false;
+    bool uniform = false;
     float color[3] = { 1.0f, 1.0f, 1.0f };
     float mean = 0.0f;
     float meanBase = 0.0f;
@@ -543,7 +548,7 @@ private:
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
         bool emissiveEnabled = false;
-        bool forceUniformEmission = false;
+        bool uniformEmissive = false;
         bool hasEmissiveTint = false;
         float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
         bool sssEnabled = false;

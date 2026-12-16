@@ -743,15 +743,25 @@ void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
     AppendOwnedHeatHazeTailValues(params, values);
 }
 
+bool HasOwnedEmissivePayloadKeys(const EditorMaterialParams &params)
+{
+    return !params.emissiveTexture.empty() || params.hasColorEmissive ||
+           !params.emissiveBlocks.empty() || params.emissiveFactor != 1.0f ||
+           params.lumaBlend >= 0;
+}
+
 void AppendOwnedSectionToggleValues(
     const EditorMaterialParams &params,
     std::vector<std::pair<const char *, std::string>> &values)
 {
-    if (!params.emissiveEnabled &&
-        (!params.emissiveTexture.empty() || params.hasColorEmissive ||
-         !params.emissiveBlocks.empty() || params.emissiveFactor != 1.0f || params.lumaBlend >= 0))
+    const bool hasOtherEmissiveKeys = HasOwnedEmissivePayloadKeys(params);
+    if (!params.emissiveEnabled && hasOtherEmissiveKeys)
     {
         values.emplace_back("emissive_enabled", "false");
+    }
+    else if (params.emissiveEnabled && !hasOtherEmissiveKeys)
+    {
+        values.emplace_back("emissive_enabled", "true");
     }
     if (!params.glossEnabled &&
         (!params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
@@ -2077,6 +2087,7 @@ struct MaterialReadToggleFlags
 {
     bool hasSssStrength = false;
     bool hasEmissiveEnabled = false;
+    bool clearedEmissiveTexture = false;
     bool hasGlossEnabled = false;
     bool hasSssEnabled = false;
 };
@@ -2153,9 +2164,17 @@ void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
 {
     if (!flags.hasEmissiveEnabled)
     {
-        params.emissiveEnabled = params.emissiveEnabled || !params.emissiveTexture.empty() ||
-                                 params.hasColorEmissive || params.emissiveFactor != 1.0f ||
-                                 params.lumaBlend >= 0;
+        const bool hasEmissivePayload =
+            !params.emissiveTexture.empty() || params.hasColorEmissive ||
+            params.emissiveFactor != 1.0f || params.lumaBlend >= 0;
+        if (flags.clearedEmissiveTexture && !hasEmissivePayload)
+        {
+            params.emissiveEnabled = false;
+        }
+        else
+        {
+            params.emissiveEnabled = params.emissiveEnabled || hasEmissivePayload;
+        }
     }
     if (!flags.hasGlossEnabled)
     {
@@ -2975,9 +2994,9 @@ std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<st
         text += field + "dir: " + FormatVector(light.direction) + "\n";
         text += field + "angle_inner: " + FormatFloat(light.angleInner) + "\n";
         text += field + "angle_outer: " + FormatFloat(light.angleOuter) + "\n";
-        AppendLightEntryShafts(text, field, light);
     }
 
+    AppendLightEntryShafts(text, field, light);
     AppendLightEntryHeatHaze(text, field, light);
 
     if (light.forceRasterize)
@@ -3004,6 +3023,66 @@ std::string RenderEffectEntry(const EditorLevelEffect &effect,
                               const std::vector<std::string> &extra, size_t childIndent)
 {
     return qray::fx::RenderLevelEffectEntry(effect, extra, childIndent);
+}
+
+bool ApplyEmitterShaftsField(std::string_view key, std::string_view value,
+                             EditorEmitterLightOverride &out)
+{
+    if (key == "light_shafts")
+    {
+        out.lightShafts = BoolOf(value, out.lightShafts);
+        out.hasLightShafts = true;
+        return true;
+    }
+    if (key == "light_shafts_power")
+    {
+        out.lightShaftsPower = std::clamp(FloatOf(value, out.lightShaftsPower), 0.0f, 16.0f);
+        out.hasLightShaftsPower = true;
+        return true;
+    }
+    if (key == "light_shafts_distance")
+    {
+        out.lightShaftsDistance = std::clamp(FloatOf(value, out.lightShaftsDistance), 0.0f, 25.0f);
+        out.hasLightShaftsDistance = true;
+        return true;
+    }
+    if (key == "light_shafts_falloff")
+    {
+        out.lightShaftsFalloff = std::clamp(FloatOf(value, out.lightShaftsFalloff), 0.0f, 4.0f);
+        out.hasLightShaftsFalloff = true;
+        return true;
+    }
+    return false;
+}
+
+bool ApplyEmitterHeatHazeField(std::string_view key, std::string_view value,
+                               EditorEmitterLightOverride &out)
+{
+    if (key == "heat_haze")
+    {
+        out.heatHaze = BoolOf(value, out.heatHaze);
+        out.hasHeatHaze = out.heatHaze;
+        return true;
+    }
+    if (key == "heat_haze_strength")
+    {
+        out.heatHazeStrength = std::clamp(FloatOf(value, out.heatHazeStrength), 0.0f, 16.0f);
+        out.hasHeatHazeStrength = true;
+        return true;
+    }
+    if (key == "heat_haze_radius")
+    {
+        out.heatHazeRadius = std::clamp(FloatOf(value, out.heatHazeRadius), 0.05f, 25.0f);
+        out.hasHeatHazeRadius = true;
+        return true;
+    }
+    if (key == "heat_haze_height")
+    {
+        out.heatHazeHeight = std::clamp(FloatOf(value, out.heatHazeHeight), 0.05f, 25.0f);
+        out.hasHeatHazeHeight = true;
+        return true;
+    }
+    return false;
 }
 
 void ApplyEmitterConeField(std::string_view key, std::string_view value,
@@ -3080,17 +3159,66 @@ void ApplyEmitterLightField(std::string_view key, std::string_view value,
             out.hasStyle = true;
         }
     }
+    else if (ApplyEmitterShaftsField(key, value, out) || ApplyEmitterHeatHazeField(key, value, out))
+    {
+        return;
+    }
     else
     {
         ApplyEmitterConeField(key, value, out);
     }
 }
 
+bool HasEmitterEffectOverrideFields(const EditorEmitterLightOverride &ov)
+{
+    return ov.hasLightShafts || ov.hasLightShaftsPower || ov.hasLightShaftsDistance ||
+           ov.hasLightShaftsFalloff || (ov.hasHeatHaze && ov.heatHaze) ||
+           (ov.hasHeatHazeStrength && ov.heatHazeStrength != 1.0f) ||
+           (ov.hasHeatHazeRadius && ov.heatHazeRadius != 0.75f) ||
+           (ov.hasHeatHazeHeight && ov.heatHazeHeight != 1.5f);
+}
+
 bool HasEmitterOverrideFields(const EditorEmitterLightOverride &ov)
 {
     return ov.hasRadius || ov.hasIntensity || ov.hasOffset || ov.hasColor || ov.hasSpot ||
            ov.hasDir || ov.hasAngles || ov.forceRasterize || ov.hasStyle || !ov.groupEdit ||
-           !ov.enabled;
+           !ov.enabled || HasEmitterEffectOverrideFields(ov);
+}
+
+void AppendEmitterEffectFields(std::string &text, const EditorEmitterLightOverride &ov)
+{
+    if (ov.hasLightShafts)
+    {
+        text += "    light_shafts: " + FormatBool(ov.lightShafts) + "\n";
+    }
+    if (ov.hasLightShaftsPower)
+    {
+        text += "    light_shafts_power: " + FormatFloat(ov.lightShaftsPower) + "\n";
+    }
+    if (ov.hasLightShaftsDistance)
+    {
+        text += "    light_shafts_distance: " + FormatFloat(ov.lightShaftsDistance) + "\n";
+    }
+    if (ov.hasLightShaftsFalloff)
+    {
+        text += "    light_shafts_falloff: " + FormatFloat(ov.lightShaftsFalloff) + "\n";
+    }
+    if (ov.hasHeatHaze && ov.heatHaze)
+    {
+        text += "    heat_haze: true\n";
+    }
+    if (ov.hasHeatHazeStrength && ov.heatHazeStrength != 1.0f)
+    {
+        text += "    heat_haze_strength: " + FormatFloat(ov.heatHazeStrength) + "\n";
+    }
+    if (ov.hasHeatHazeRadius && ov.heatHazeRadius != 0.75f)
+    {
+        text += "    heat_haze_radius: " + FormatFloat(ov.heatHazeRadius) + "\n";
+    }
+    if (ov.hasHeatHazeHeight && ov.heatHazeHeight != 1.5f)
+    {
+        text += "    heat_haze_height: " + FormatFloat(ov.heatHazeHeight) + "\n";
+    }
 }
 
 std::string RenderEmitterLightEntry(const EditorEmitterLightOverride &ov)
@@ -3127,6 +3255,7 @@ std::string RenderEmitterLightEntry(const EditorEmitterLightOverride &ov)
         text += "    angle_inner: " + FormatFloat(ov.angleInner) + "\n";
         text += "    angle_outer: " + FormatFloat(ov.angleOuter) + "\n";
     }
+    AppendEmitterEffectFields(text, ov);
     if (ov.forceRasterize)
     {
         text += "    force_rasterize: true\n";
@@ -3670,6 +3799,21 @@ bool ApplyMaterialTextureAndBumpKey(std::string_view key, std::string_view value
     return false;
 }
 
+bool HandleMaterialTextureAndBumpKey(std::string_view key, std::string_view value,
+                                     EditorMaterialParams &params,
+                                     MaterialReadToggleFlags &toggleFlags)
+{
+    if (!ApplyMaterialTextureAndBumpKey(key, value, params))
+    {
+        return false;
+    }
+    if (key == "texture_emissive" && params.emissiveTexture.empty())
+    {
+        toggleFlags.clearedEmissiveTexture = true;
+    }
+    return true;
+}
+
 } // namespace
 
 bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMaterialParams &params) const
@@ -3709,7 +3853,7 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
 
         const std::string_view value = ValueOf(line);
 
-        if (ApplyMaterialTextureAndBumpKey(key, value, params))
+        if (HandleMaterialTextureAndBumpKey(key, value, params, toggleFlags))
         {
             continue;
         }
@@ -3839,6 +3983,22 @@ OwnedEntryValues(const EditorMaterialEntry &entry)
     if (entry.clearDefaultEmissive && entry.params.emissiveTexture.empty())
     {
         values.emplace_back("texture_emissive", "NONE");
+    }
+    if (entry.clearDefaultEmissiveEnabled && !entry.params.emissiveEnabled)
+    {
+        bool hasEmissiveEnabledKey = false;
+        for (const auto &kv : values)
+        {
+            if (std::string_view(kv.first) == "emissive_enabled")
+            {
+                hasEmissiveEnabledKey = true;
+                break;
+            }
+        }
+        if (!hasEmissiveEnabledKey)
+        {
+            values.emplace_back("emissive_enabled", "false");
+        }
     }
     if (entry.clearDefaultMirror && !entry.params.mirror)
     {

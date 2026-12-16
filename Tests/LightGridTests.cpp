@@ -526,6 +526,8 @@ void TestDefaultPolicyRules()
     CHECK(enabled == 1u && candidates == 64u, "configured host clamps maximum candidate count to 64");
 
     const EditorRenderSettings defaults{};
+    CHECK(defaults.tonemapType == int32_t(QR_TONEMAP_MODE_Q2RTX),
+          "editor default tonemap is Q2RTX (Filmic Reinhard)");
     CHECK(!defaults.emissiveNee, "editor default disables emissive NEE");
     CHECK(defaults.restir == 1.0f, "editor default enables ReSTIR");
     CHECK(defaults.lightGrid && defaults.lightVolume && defaults.radianceCache && defaults.radianceCacheSplit,

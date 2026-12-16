@@ -314,42 +314,32 @@ Light types use the color and area conventions in
 lights relevant to the current frame after `qrStartFrame`. Deferred batching is
 an optional optimization for hosts with parallel scene producers.
 
-### Clusters, world visibility and world-light faces
+### Sky visibility, LightGrid diagnostics, and local irradiance volumes
 
 | Function | Purpose |
 |---|---|
-| `qrUploadWorldLights` | Upload cluster bounds, flags, optional PVS tables, sky visibility and emissive world faces. |
-| `qrUploadClusterLightSources` | Convenience call: process the complete cluster light-source set synchronously. |
-| `qrBeginClusterLightSources` | Start the sliced cluster-light pipeline for a host-managed task graph. |
-| `qrRunClusterLightSourceSlice` | Process one source-top-up slice. |
-| `qrFinishClusterLightSources` | Merge source slices and prepare list publication. |
-| `qrRunClusterListPublishSlice` | Publish one slice of the cluster lists. |
-| `qrCommitClusterListPublication` | Commit the published cluster lists for rendering. |
-| `qrGetClusterLightStats` | Read cluster build/publication counters and timings. |
-| `qrGetClusterLightGrants` | Read how many clusters each frame light was granted or denied. |
-| `qrGetClusterLightList` | Inspect one cluster's fast light list. |
-| `qrGetClusterLightTail` | Inspect the statistical overflow tail of one cluster. |
+| `qrUploadClusterSkyVisibility` | Upload optional 1-shifted per-cluster sky-visibility bitset (`<= 8191` clusters; omitted/null defaults all clusters sky-visible). |
+| `qrSetLightGridReachOverrides` | Override auto-estimated GPU LightGrid culling reaches per light `uniqueID`. |
+| `qrGenerateLocalLightVolumes` | Auto-generate `QrLightVolumeLocal` room AABBs from cluster bounds (or scene bounds). |
 | `qrGetLightGridStats` | Inspect CPU light-grid oracle counts and cascade cell saturation statistics. |
 | `qrGetLightGridList` | Inspect the CPU light-grid light IDs resolved for a metric world position. |
+| `qrGetLightGridTail` | Inspect the CPU light-grid tail reservoir entries resolved for a metric world position. |
 
 Hierarchy:
 
 ```text
-qrUploadWorldLights
-  -> one cluster-light source update per frame/when lights change
-  -> qrDrawFrame
+per-frame lights (directional / spherical / spot / polygonal / DTAL)
+  -> optional qrUploadClusterSkyVisibility / qrSetLightGridReachOverrides
+  -> qrDrawFrame (GPU LightGrid + Direct ReSTIR + Wave 3 GI)
 ```
 
-`qrUploadClusterLightSources` is the simple path. Hosts that already run a
-task graph can use the begin/slice/finish/publish/commit sequence directly.
-Cluster IDs and PVS bytes are topology, not spatial units. Omitting both PVS
-tables requests the SDK's all-visible fallback.
-
-World-light vertices and cluster topology are persistent scene state. An
-ordinary host uploads the complete light set relevant to the current frame
-after `qrStartFrame`; stable light `uniqueID` values let diagnostics and
-cluster grant queries identify those submissions. The SDK does not parse the
-host's entity or map format.
+Lights are evaluated on the GPU by the host-independent cascaded LightGrid and
+Direct ReSTIR passes. Cluster sky-visibility bits are topology, not spatial
+units; omitting `qrUploadClusterSkyVisibility` requests the SDK's all-sky-visible
+fallback (`0xFF`). Stable light `uniqueID` values across frames preserve temporal
+ReSTIR remapping (`prevToCur`) and prevent `DirtyLightPolicy` cache thrashing,
+and allow `qrSetLightGridReachOverrides` and LightGrid diagnostics to identify
+lights. The SDK does not parse the host's entity or map format.
 
 ### Frame lifecycle, fog and global availability
 
@@ -422,7 +412,7 @@ owns all output images. Optional pointer blocks select rendering features:
 | `QrDrawFrameTexturesParams` | Normal strength, material sampling (`samplerMipmapMode`: trilinear linear / bilinear nearest; `samplerAnisotropy`: `0` = default 16x clamped to device limit, `1` = off, `2/4/8/16`), emission and light-style behavior. |
 | `QrDrawFrameLevelFogParams` | Global level fog color and density. |
 | `QrDrawFrameDebugParams` | Diagnostic visualization flags. |
-| `QrDrawFramePostEffectsParams` | Wipe, radial/motion blur, tint, bloom, HDR distortion, color grading, sharpen, DOF, vignette, film grain, local exposure and gameplay effects. |
+| `QrDrawFramePostEffectsParams` | Wipe, radial/motion blur, tint, bloom, HDR distortion, color grading, sharpen, DOF, vignette, film grain, local exposure, screen drops/liquids, underwater atmosphere (`pUnderwater`), and gameplay effects. |
 
 Pass `nullptr` for optional blocks to use renderer defaults. The SDK does not
 retain these pointers after `qrDrawFrame`.
@@ -446,6 +436,7 @@ retain these pointers after `qrDrawFrame`.
 | `QrPostEffectsDistortionParams` | HDR refraction post-pass (`pDistortion`): scales heat haze, shockwave, vortex, chromatic dispersion, max pixel offset and quality; emits a per-pixel reactive mask for upscalers. |
 | `QrPostEffectsColorGradingParams` | Scene color grading (`pColorGrading`): temperature, tint, log-pivot contrast, saturation, vibrance and lift/gamma/gain. |
 | `QrPostEffectsMotionBlurParams` | Per-object and optional camera-motion velocity blur (`pMotionBlur`) with sample count, max pixel radius and first-person weapon toggle. |
+| `QrPostEffectsUnderwaterParams` | Underwater atmosphere post-pass (`pUnderwater`): murk intensity/density, depth blur strength, and suspended particle intensity/density (paired with liquid-transmitting god rays). |
 
 `QrDistortionPrimitive` positions, radii and heights are in world-space meters;
 a `{0, 0, 0}` `axis` falls back to `worldUpVector`. Up to `QR_MAX_DISTORTION_PRIMITIVES`
@@ -542,7 +533,9 @@ host-independent CPU libraries for character dismemberment and physics simulatio
     shared directly by `quakerayeditor` via `QR_MeshCut_SliceByBoundedPlaneEx`.
 - **`qray::physics`** (`QR_BUILD_PHYSICS=ON`, requires Jolt Physics):
   - `qray/physics.h` — Jolt Physics simulation world, articulated ragdolls,
-    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`).
+    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`), plus
+    real-collider wireframe debug extraction (`QR_PhysicsCore_CollectDebugColliders`
+    and `QR_PhysicsCore_BuildChunkDebugCollider`).
   - Configure spatial scale and optional game-specific hit/sever/impulse policies
     at initialization via `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without
     coupling the SDK to host game rules.

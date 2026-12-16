@@ -1339,7 +1339,7 @@ void VertexCollector::GetDrawInfosByFilterMask( VertexCollectorFilterTypeFlags f
 
     for( const auto& [filter, f] : filters )
     {
-        if( filter & (VertexCollectorFilterTypeFlags)VertexCollectorFilterTypeFlagBits::PV_WORLD_2 )
+        if( !ShouldCastSunShadow( filter ) )
         {
             continue;
         }

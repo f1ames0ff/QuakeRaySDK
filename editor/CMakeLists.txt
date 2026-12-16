@@ -46,6 +46,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorEffectsPanel.cpp
     EditorPanels.cpp
     EditorParticlePanel.cpp
+    EditorPhysicsDebug.cpp
     EditorPhysicsPanel.cpp
     EditorParticles.cpp
     EditorMaterial.cpp
@@ -80,6 +81,10 @@ endif()
 
 if(QR_EDITOR_ADAPTER_SOURCES)
     target_sources(quakerayeditor PRIVATE ${QR_EDITOR_ADAPTER_SOURCES})
+endif()
+if(TARGET qray_physics)
+    target_link_libraries(quakerayeditor PRIVATE qray::physics)
+    target_compile_definitions(quakerayeditor PRIVATE QR_EDITOR_HAS_JOLT_PHYSICS=1)
 endif()
 
 target_compile_features(quakerayeditor PRIVATE cxx_std_20)
@@ -188,6 +193,7 @@ if(QR_BUILD_TESTS)
         EditorMaterial.cpp
         EditorOverlayPipeline.cpp
         EditorParticles.cpp
+        EditorPhysicsDebug.cpp
         EditorSceneRuntime.cpp
         EditorSession.cpp
         EditorSettings.cpp
@@ -212,6 +218,10 @@ if(QR_BUILD_TESTS)
         target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::dismember quakerayeditor_imgui advapi32 winhttp)
     else()
         target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::dismember quakerayeditor_imgui Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    if(TARGET qray_physics)
+        target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::physics)
+        target_compile_definitions(qray_editor_multiselect_tests PRIVATE QR_EDITOR_HAS_JOLT_PHYSICS=1)
     endif()
     if(TARGET quakeray_ai_worker)
         add_dependencies(qray_editor_multiselect_tests quakeray_ai_worker)

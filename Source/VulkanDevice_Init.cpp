@@ -80,6 +80,7 @@
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
 #include "RHI/RhiIdTech8GiPass.h"
+#include "RHI/RhiWaterCausticsPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
 #include "RHI/RhiRtReflRefrPass.h"
 #include "RHI/RhiShadowMapPass.h"
@@ -367,8 +368,27 @@ void VulkanDevice::InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *inf
         }
     }
 
+    if (rhiRtDirectPass != nullptr && rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
+    {
+        rhiWaterCausticsPass = std::make_shared<RhiWaterCausticsPass>();
+        RhiWaterCausticsPass::CreateDesc causticsDesc;
+        causticsDesc.device = nvrhi->GetDevice();
+        causticsDesc.frameContext = rhiFrameContext.get();
+        causticsDesc.textureTable = rhiTextureTable.get();
+        causticsDesc.primaryPass = rhiRtPrimaryPass.get();
+        causticsDesc.directPass = rhiRtDirectPass.get();
+        causticsDesc.shaderFolderPath = info->pShaderFolderPath;
+        causticsDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiWaterCausticsPass->Create(causticsDesc))
+        {
+            rhiWaterCausticsPass.reset();
+            Print("Warning: RHI: the water caustics pass is unavailable");
+        }
+    }
+
     rhiRtComposePass = std::make_shared<RhiRtComposePass>();
     rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+    rhiRtComposePass->SetWaterCausticsPass(rhiWaterCausticsPass.get());
     if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
                                   tonemapping.get(),
                                   info->pShaderFolderPath,
@@ -830,6 +850,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
             nvrhiFrameSkeleton->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+            nvrhiFrameSkeleton->SetWaterCausticsPass(rhiWaterCausticsPass.get());
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
@@ -931,6 +952,7 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiWaterCausticsPass.reset();
     rhiIdTech8GiPass.reset();
     rhiMotionBlurPass.reset();
     rhiDistortionPass.reset();

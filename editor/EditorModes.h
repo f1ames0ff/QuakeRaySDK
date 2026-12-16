@@ -206,3 +206,78 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
     }
     return EditorInitialTabResolution{};
 }
+
+// Single-step action taken when Escape is pressed inside the standalone editor.
+enum class EditorEscapeAction : uint8_t
+{
+    None = 0,
+    CloseTopPopup,
+    DismissModalPrompt,
+    CloseOpenLevelDialog,
+    CloseOpenModDialog,
+    CloseAiTextureDialog,
+    CloseDecorBrowseDialog,
+    CloseTextureBrowser,
+    DismissModeChooser,
+    DismissEmptySceneChooser,
+    CancelPlacement,
+    CancelMarquee,
+    CancelActiveDrag,
+    CancelActiveTextInput,
+    HideInspectorPanel,
+};
+
+// Snapshot of active editor UI layers consulted to dismiss the topmost window on Escape.
+struct EditorEscapeState
+{
+    bool hasOpenPopup = false;
+    bool hasModalPrompt = false;
+    bool openLevelDialog = false;
+    bool openModDialog = false;
+    bool aiTextureDialog = false;
+    bool decorBrowseDialog = false;
+    bool textureBrowser = false;
+    bool sceneLoaded = false;
+    bool choosingMode = false;
+    bool emptySceneChooserVisible = false;
+    bool activePlacement = false;
+    bool activeMarquee = false;
+    bool activeDrag = false;
+    bool wantsTextInput = false;
+    bool showPanel = false;
+};
+
+// Resolves the topmost active window, popup, or interaction to dismiss on Escape without exiting.
+constexpr EditorEscapeAction ResolveEditorEscapeAction(const EditorEscapeState &state)
+{
+    struct EscapeRule
+    {
+        bool active;
+        EditorEscapeAction action;
+    };
+    const EscapeRule rules[] = {
+        { state.hasOpenPopup, EditorEscapeAction::CloseTopPopup },
+        { state.hasModalPrompt, EditorEscapeAction::DismissModalPrompt },
+        { state.openLevelDialog, EditorEscapeAction::CloseOpenLevelDialog },
+        { state.openModDialog, EditorEscapeAction::CloseOpenModDialog },
+        { state.aiTextureDialog, EditorEscapeAction::CloseAiTextureDialog },
+        { state.decorBrowseDialog, EditorEscapeAction::CloseDecorBrowseDialog },
+        { state.textureBrowser, EditorEscapeAction::CloseTextureBrowser },
+        { state.sceneLoaded && state.choosingMode, EditorEscapeAction::DismissModeChooser },
+        { !state.sceneLoaded && state.emptySceneChooserVisible,
+          EditorEscapeAction::DismissEmptySceneChooser },
+        { state.activePlacement, EditorEscapeAction::CancelPlacement },
+        { state.activeMarquee, EditorEscapeAction::CancelMarquee },
+        { state.activeDrag, EditorEscapeAction::CancelActiveDrag },
+        { state.wantsTextInput, EditorEscapeAction::CancelActiveTextInput },
+        { state.showPanel, EditorEscapeAction::HideInspectorPanel },
+    };
+    for (const EscapeRule &rule : rules)
+    {
+        if (rule.active)
+        {
+            return rule.action;
+        }
+    }
+    return EditorEscapeAction::None;
+}

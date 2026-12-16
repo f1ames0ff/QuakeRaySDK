@@ -295,6 +295,10 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 2 binding 2: storage class
 UniformConstant
+=== descriptor set 3 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 3 binding 0: storage class
+UniformConstant
 === entry point
 GLCompute main
 === workgroup size

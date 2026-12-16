@@ -36,6 +36,7 @@
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
+#include "EditorPhysicsDebug.h"
 #include "EditorPlatform.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
@@ -573,8 +574,6 @@ private:
         std::vector<const EditorLight *> constPtrs;
         std::vector<bool> isCustomFlags;
         std::vector<EditorLight *> directLightPtrs;
-        std::vector<EditorLight *> directSceneLightPtrs;
-        std::vector<EditorLight *> customLightPtrs;
         std::vector<int32_t> emitterIndices;
     };
 
@@ -604,12 +603,17 @@ private:
     bool DrawMultiEmitterSpotAndRasterFields(const std::vector<int32_t> &emitterIndices,
                                              std::vector<EditorEmitterLightOverride> &ovs,
                                              const MultiEmitterAggregate &agg);
+    bool DrawMultiEmitterEffectsAndRasterFields(const std::vector<int32_t> &emitterIndices,
+                                                std::vector<EditorEmitterLightOverride> &ovs,
+                                                const MultiEmitterAggregate &agg);
     bool DrawMultiLightBasicFields(const MultiLightAggregate &agg,
                                    const MultiLightEditTargets &targets);
     bool DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg,
                                            const MultiLightEditTargets &targets);
-    bool DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
-                                          const MultiLightEditTargets &targets);
+    bool DrawMultiLightSpotFields(const MultiLightAggregate &agg,
+                                  const MultiLightEditTargets &targets);
+    bool DrawMultiLightEffectsFields(const MultiLightAggregate &agg,
+                                     const MultiLightEditTargets &targets);
     void DrawMultiSelectedLightsInspector();
     void DrawMultiSelectedEmitterFields(const std::vector<int32_t> &emitterIndices);
     void DrawLightEditorCustomTab();
@@ -666,13 +670,17 @@ private:
     void SyncPhysicsPresetForCurrentModel();
     void MarkPhysicsPresetEdited();
     void AdvancePhysicsPreview(float deltaSeconds);
+    void EnsurePhysicsJoltInitialized();
     void DrawPhysicsEditorPanel();
+    void DrawPhysicsGlobalSystemSection();
     void DrawPhysicsModelBrowserSection();
     void DrawPhysicsPresetPreviewSection();
     void DrawPhysicsCutListSection();
     void DrawSelectedPhysicsCutInspector();
     bool DrawSelectedCutClipboardActions(EditorCutPlaneDef &cut);
     bool DrawSelectedCutParentCombo(EditorCutPlaneDef &cut);
+    void DrawGlobalPhysicsCollisionOverlay(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void DrawMaterialPreviewCollisionBoxes(ImDrawList *drawList, const EditorCameraBasis &cam);
     void DrawPhysicsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
     bool HandlePhysicsViewportMouseButton(const EditorEvent &event);
     bool TryBeginPhysicsGizmoDrag(const EditorEvent &event);
@@ -750,6 +758,11 @@ private:
     void UploadTorchLight(QrResult &lastResult);
     void BuildPreviewLight(EditorLight &outLight) const;
     void UploadPreviewLight(QrResult &lastResult);
+    bool HasActiveViewportPlacement() const;
+    EditorEscapeState BuildEscapeState() const;
+    bool DismissModalOrDialogEscape(EditorEscapeAction action);
+    bool DismissViewportOrPanelEscape(EditorEscapeAction action);
+    bool DismissActiveEditorWindow(EditorEscapeAction action);
     bool CancelActivePlacementOrDialog();
     bool HandleEditorModeKeyDown(int key);
     void PlaceLightOrSunFromPick(const float direction[3], float surfaceDistance, bool hitSurface);
@@ -873,6 +886,8 @@ private:
     std::string m_defaultGameDir;
 
     bool m_choosingMode = true;
+    bool m_hideEmptySceneChooser = false;
+    bool m_escapeForwardedToUi = false;
     EditorMode m_editorMode = EditorMode::Material;
     int32_t m_materialTab = 0;
     int32_t m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
@@ -1105,6 +1120,7 @@ private:
     bool m_notifyActive = false;
 
     float m_frameTimeMs = 0.0f;
+    EditorFpsCounter m_fpsCounter;
     double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;
@@ -1275,6 +1291,17 @@ private:
         float simElapsed = 0.0f;
         float simFloorZ = -24.0f;
         std::vector<PhysicsSimPiece> simPieces;
+        bool showCollisionBoxes = false;
+        bool joltInitialized = false;
+        EditorPreviewModelColliderCache previewModelColliderCache;
+        std::string previewModelColliderKey;
+        struct CollisionStats
+        {
+            uint32_t previewPieceCount = 0;
+            uint32_t joltCount = 0;
+            uint32_t hostPropCount = 0;
+            uint32_t scenePropCount = 0;
+        } lastCollisionStats;
         uint64_t loggedPhysicsLayout = 0;
     };
     PhysicsEditorState m_physics;

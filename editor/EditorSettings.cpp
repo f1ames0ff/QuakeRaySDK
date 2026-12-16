@@ -396,6 +396,14 @@ void PopulateDistortionAndMotionBlurParams(const EditorRenderSettings &settings,
     out.waterDrops.flowSpeed =
         Clamp(4.5f / std::max(Clamp(settings.waterDropsDuration, 1.0f, 12.0f), 1.0f), 0.35f, 2.5f);
     out.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
+
+    out.underwater = {};
+    out.underwater.isActive = settings.underwaterEnabled ? 1 : 0;
+    out.underwater.murkIntensity = Clamp(settings.underwaterMurkIntensity, 0.0f, 2.0f);
+    out.underwater.murkDensity = Clamp(settings.underwaterMurkDensity, 0.0f, 3.0f);
+    out.underwater.blurStrength = Clamp(settings.underwaterBlurStrength, 0.0f, 2.0f);
+    out.underwater.particleIntensity = Clamp(settings.underwaterParticleIntensity, 0.0f, 2.0f);
+    out.underwater.particleDensity = Clamp(settings.underwaterParticleDensity, 0.0f, 2.0f);
 }
 
 void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameParams &out)
@@ -449,6 +457,7 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.pDistortion = &out.distortion;
     out.postEffects.pMotionBlur = &out.motionBlur;
     out.postEffects.pWaterDrops = &out.waterDrops;
+    out.postEffects.pUnderwater = &out.underwater;
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
@@ -573,6 +582,13 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.reflectRefract.glassShadows = 1;
     out.reflectRefract.glassParticles = 1;
     out.reflectRefract.portalNormalTwirl = 1;
+    out.reflectRefract.causticsConfigured = QR_TRUE;
+    out.reflectRefract.causticsEnabled = settings.causticsEnabled ? QR_TRUE : QR_FALSE;
+    out.reflectRefract.causticsIntensity = settings.causticsIntensity;
+    out.reflectRefract.causticsReflectedIntensity = settings.causticsReflectedIntensity;
+    out.reflectRefract.causticsScale = settings.causticsScale;
+    out.reflectRefract.causticsDispersion = settings.causticsDispersion;
+    out.reflectRefract.causticsMaxDistance = settings.causticsMaxDistance * kEditorUnitsPerMeter;
 
     // The texture block is handed over so a material can author its own emission blend,
     // and it repeats what the renderer falls back to when the block is absent, except for
@@ -1151,6 +1167,11 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_waterdrops_intensity", &EditorRenderSettings::waterDropsIntensity },
         { "rt_waterdrops_duration", &EditorRenderSettings::waterDropsDuration },
         { "rt_waterdrops_density", &EditorRenderSettings::waterDropsDensity },
+        { "rt_underwater_murk", &EditorRenderSettings::underwaterMurkIntensity },
+        { "rt_underwater_murk_density", &EditorRenderSettings::underwaterMurkDensity },
+        { "rt_underwater_blur", &EditorRenderSettings::underwaterBlurStrength },
+        { "rt_underwater_particles", &EditorRenderSettings::underwaterParticleIntensity },
+        { "rt_underwater_particles_density", &EditorRenderSettings::underwaterParticleDensity },
         { "rt_grade_temperature", &EditorRenderSettings::gradeTemperature },
         { "rt_grade_tint", &EditorRenderSettings::gradeTint },
         { "rt_grade_contrast", &EditorRenderSettings::gradeContrast },
@@ -1163,6 +1184,11 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_water_normstren", &EditorRenderSettings::waterNormalStrength },
         { "rt_water_normsharp", &EditorRenderSettings::waterNormalSharpness },
         { "rt_water_scale", &EditorRenderSettings::waterScale },
+        { "rt_caustics_intensity", &EditorRenderSettings::causticsIntensity },
+        { "rt_caustics_reflected", &EditorRenderSettings::causticsReflectedIntensity },
+        { "rt_caustics_scale", &EditorRenderSettings::causticsScale },
+        { "rt_caustics_dispersion", &EditorRenderSettings::causticsDispersion },
+        { "rt_caustics_max_distance", &EditorRenderSettings::causticsMaxDistance },
         { "m_yaw", &EditorRenderSettings::mouseYaw },
         { "m_pitch", &EditorRenderSettings::mousePitch },
         { "rt_light_shafts_intensity", &EditorRenderSettings::lightShaftsIntensity },
@@ -1229,6 +1255,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_motionblur", &EditorRenderSettings::motionBlurEnabled },
         { "rt_motionblur_weapon", &EditorRenderSettings::motionBlurWeapon },
         { "rt_waterdrops", &EditorRenderSettings::waterDropsEnabled },
+        { "rt_underwater", &EditorRenderSettings::underwaterEnabled },
         { "rt_color_grading", &EditorRenderSettings::colorGradingEnabled },
         { "fov_adapt", &EditorRenderSettings::fovAdapt },
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
@@ -1244,6 +1271,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_async_compute", &EditorRenderSettings::asyncCompute },
         { "rt_framegen_async", &EditorRenderSettings::frameGenAsync },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
+        { "rt_caustics", &EditorRenderSettings::causticsEnabled },
     };
     for (const auto &entry : kBoolBindings)
     {

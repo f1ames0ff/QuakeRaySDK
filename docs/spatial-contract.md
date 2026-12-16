@@ -220,11 +220,11 @@ from spherical, spot and polygonal light colors before upload. That factor
 belongs to Quake's unit-area calibration, not to the SDK contract. Other
 hosts pass relative power directly and must not apply the Quake 1600 factor.
 
-Cluster light source origins, reaches and radii are converted, as is
-`topUpReach` even when the dynamic source array is empty. `power` is a relative
-selection weight and is not converted. Cluster identifiers, PVS
-bytes, visibility offsets, sky visibility bits and `clusterGeneration` are
-topology and are not changed.
+Custom LightGrid reaches passed to `qrSetLightGridReachOverrides` and local
+irradiance volume bounds (`QrLightVolumeLocal` / `qrGenerateLocalLightVolumes`)
+are converted to meters at the spatial boundary. Sky visibility bits uploaded via
+`qrUploadClusterSkyVisibility` (`<= 8192` clusters) are topology and are not
+converted.
 
 DTAL group centers, bounds, reaches, radii and areas are spatial quantities in
 meters or square meters. DTAL member positions and areas use the same units;
@@ -272,21 +272,21 @@ Procedural cloud altitude and thickness are meters, carried in the existing
 a rotation and is composed with the frame rotation. Hosts must keep these
 uses separate.
 
-## Clusters and visibility
+## Clusters and sky visibility
 
-The host owns the cluster partition. Cluster indices, PVS rows and
-`clusterGeneration` are independent of the spatial convention. Cluster bounds
-are converted as AABBs, with the axis mapping applied per component. The
-renderer’s cluster constants (0.4 m per grid cell and source quantum; 0.8 m
-margin) remain fixed and therefore
-represent the same physical dimensions for every host.
+Light culling and sampling are handled on the GPU by the host-independent
+cascaded `LightGrid` and Direct ReSTIR passes. Non-BSP hosts do **not** need
+clusters at all (`QrVertex::cluster = 0`, omitting `qrUploadClusterSkyVisibility`):
+`LightManager` defaults `clusterSkyVis` to all `0xFF`, so all clusters keep sky
+visibility (`q2ClusterSeesSky(0) == true`; note volumetric smoke puffs should pass
+`QR_CLUSTER_NONE` `~0u` to receive direct sun on clusterless hosts).
 
-A non-BSP host still has to provide clusters, but it may omit both the PVS
-offset table and PVS bytes. In that case the renderer synthesizes all-visible
-PVS rows, so every cluster receives the lights its light sources reach and the
-existing top-up pass remains available. A host with a real visibility relation
-may supply the tables as before. The `Q2_MAX_CLUSTERS` limit is separate from
-units and orientation.
+BSP/portal hosts with precomputed indoor sky visibility may upload a 1-shifted
+bitset (`<= 8192` clusters, capped at `Q2_MAX_CLUSTERS`) via
+`qrUploadClusterSkyVisibility` to skip shadowed indoor sun checks. Cluster IDs
+and `skyVis` bits are topology, independent of units and axis orientation, while
+`qrGenerateLocalLightVolumes` converts cluster AABB bounds to meters using
+`unitsPerMeter`.
 
 ## QuakeRay adapter
 
@@ -325,8 +325,10 @@ public API itself never accepts Quake units.
    documented row-major 3x4 layout. Keep transform linear terms dimensionless.
 5. Upload light positions/directions/radii/areas using the units and per-type
    color convention above.
-6. Upload cluster bounds/reaches in meters and leave cluster IDs/PVS unchanged.
-   Omit both PVS tables for an all-visible non-BSP scene.
+6. Pass `QrVertex::cluster = 0` and omit `qrUploadClusterSkyVisibility` on
+   clusterless non-BSP scenes, or upload 1-shifted `skyVis` bits (`<= 8192`) on
+   BSP hosts; convert `qrSetLightGridReachOverrides` and `QrLightVolumeLocal`
+   bounds to meters.
 7. Pass the smoke wind direction with `qrSetSmokeWindDirection` in host scene
    space.
 8. Keep UI/SWAPCHAIN geometry in pixels.

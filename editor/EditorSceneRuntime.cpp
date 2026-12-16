@@ -50,9 +50,11 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
 
 void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
                                                 bool hasValidMaterialEmission,
+                                                bool uniformFullTextureEmissive,
                                                 QrGeometryUploadInfo &upload)
 {
-    if (suppressBaseSurfaceEmission || !hasValidMaterialEmission)
+    if (suppressBaseSurfaceEmission ||
+        (!hasValidMaterialEmission && !uniformFullTextureEmissive))
     {
         upload.defaultEmission = 0.0f;
     }
@@ -257,7 +259,7 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
 
     const float tint[3] = { entry.color[0], entry.color[1], entry.color[2] };
     SetEditorLightTint(light, tint);
-    SetEditorLightIntensity(light, entry.intensity * kEditorCustomLightIntensityUnits);
+    SetEditorLightPower(light, entry.intensity);
     ClampEditorLightCone(light);
     return light;
 }
@@ -1522,6 +1524,50 @@ QrMaterial EditorSceneRuntime::SurfaceMaterialWithOverride(QrInstance instance,
     return SurfaceMaterial(surface, fallbackMaterial);
 }
 
+void EditorSceneRuntime::ResolveUnbakedDynamicMaterial(QrInstance instance,
+                                                       const EditorAssetSource &assets,
+                                                       const std::string &shaderName,
+                                                       EditorDynamicMaterialResult &result)
+{
+    int32_t albedoIdx = -1;
+    if (!result.params.baseTexture.empty())
+    {
+        albedoIdx = ResolveOrLoadTexture(instance, assets, result.params.baseTexture);
+        if (albedoIdx >= 0 && size_t(albedoIdx) < textureMaterials.size())
+        {
+            result.surfaceMaterial = textureMaterials[size_t(albedoIdx)];
+            result.lightMaterial = result.surfaceMaterial;
+            result.emission = textureEmissions[size_t(albedoIdx)];
+        }
+    }
+    else
+    {
+        albedoIdx = TextureIndexByName(shaderName);
+    }
+
+    const EditorTexture *albedoTex =
+        (albedoIdx >= 0 && size_t(albedoIdx) < scene.textures.size())
+            ? &scene.textures[size_t(albedoIdx)]
+            : nullptr;
+    if (!IsEditorUniformFullTextureEmissive(result.params, albedoTex))
+    {
+        return;
+    }
+
+    result.emission.valid = true;
+    result.emission.uniform = true;
+    result.emission.mean = 1.0f;
+    result.emission.meanBase = 1.0f;
+    result.emission.hasGlow = false;
+    if (!ComputeEditorTextureMeanAlbedoRgb(albedoTex, result.params.baseFactor,
+                                           result.emission.color))
+    {
+        result.emission.color[0] = 1.0f;
+        result.emission.color[1] = 1.0f;
+        result.emission.color[2] = 1.0f;
+    }
+}
+
 EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
     const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
@@ -1569,15 +1615,9 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
         result.lightMaterial = baked;
         result.emission = dynamicMaterialBakes.EmissionOf(baked);
     }
-    else if (!result.params.baseTexture.empty())
+    else
     {
-        const int32_t baseIdx = ResolveOrLoadTexture(instance, assets, result.params.baseTexture);
-        if (baseIdx >= 0 && size_t(baseIdx) < textureMaterials.size())
-        {
-            result.surfaceMaterial = textureMaterials[size_t(baseIdx)];
-            result.lightMaterial = result.surfaceMaterial;
-            result.emission = textureEmissions[size_t(baseIdx)];
-        }
+        ResolveUnbakedDynamicMaterial(instance, assets, shaderName, result);
     }
 
     m_dynamicMaterialCache.emplace(cacheKey, result);
@@ -1619,15 +1659,14 @@ EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterized
     return batch;
 }
 
-std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+namespace
 {
-    std::vector<uint32_t> ids;
-    if (scene.aliasInstances.empty())
-    {
-        return ids;
-    }
 
-    for (const EditorAliasInstance &inst : scene.aliasInstances)
+void AppendForceRasterizedAliasIdsFromMaterials(const std::vector<EditorAliasInstance> &aliasInstances,
+                                                const EditorMaterialTable &materials,
+                                                std::vector<uint32_t> &ids)
+{
+    for (const EditorAliasInstance &inst : aliasInstances)
     {
         if (inst.aliasInstanceId == 0u)
         {
@@ -1643,14 +1682,19 @@ std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances()
             ids.push_back(inst.aliasInstanceId);
         }
     }
+}
 
-    for (const EditorLight &light : scene.lights)
+void AppendForceRasterizedAliasIdsFromLights(const std::vector<EditorLight> &lights,
+                                             const std::vector<EditorAliasInstance> &aliasInstances,
+                                             std::vector<uint32_t> &ids)
+{
+    for (const EditorLight &light : lights)
     {
         if (!light.forceRasterize)
         {
             continue;
         }
-        for (const EditorAliasInstance &inst : scene.aliasInstances)
+        for (const EditorAliasInstance &inst : aliasInstances)
         {
             if (inst.aliasInstanceId == 0u)
             {
@@ -1665,6 +1709,21 @@ std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances()
             }
         }
     }
+}
+
+} // namespace
+
+std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+{
+    std::vector<uint32_t> ids;
+    if (scene.aliasInstances.empty())
+    {
+        return ids;
+    }
+
+    AppendForceRasterizedAliasIdsFromMaterials(scene.aliasInstances, materials, ids);
+    AppendForceRasterizedAliasIdsFromLights(scene.lights, scene.aliasInstances, ids);
+    AppendForceRasterizedAliasIdsFromLights(customLights, scene.aliasInstances, ids);
 
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -2045,6 +2104,7 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
     EditorMaterialParams effectiveParams = slotParams;
     if (emissionMode.suppressBaseSurfaceEmission)
     {
+        effectiveParams.emissiveEnabled = false;
         effectiveParams.emissiveFactor = 0.0f;
         effectiveParams.emissiveTexture.clear();
     }
@@ -2103,8 +2163,9 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
             ? &scene.textures[size_t(ctx.surface.texture)]
             : nullptr;
     ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
-    ClearSurfaceEmissionIfSuppressedOrUnmasked(emissionMode.suppressBaseSurfaceEmission,
-                                               MaterialEmissionOf(material).valid, upload);
+    ClearSurfaceEmissionIfSuppressedOrUnmasked(
+        emissionMode.suppressBaseSurfaceEmission, MaterialEmissionOf(material).valid,
+        HasEditorUniformFullTextureEmissive(effectiveParams), upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -2618,6 +2679,7 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         return QR_SUCCESS;
     }
 
+    const float globalScale = ComputeEditorGlobalLightScale(settings);
     QrResult lastResult = QR_SUCCESS;
     for (size_t index = 0; index < scene.lights.size(); index++)
     {
@@ -2629,7 +2691,8 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         const float style = (animateLightStyles && light.hasStyle && light.style > 0)
                                 ? EvaluateEditorLightStyle(light.style, timeSeconds)
                                 : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorLightUniqueID(index), style);
+        lastResult = UploadSingleLight(instance, light, EditorLightUniqueID(index),
+                                       style * globalScale);
         if (lastResult != QR_SUCCESS)
         {
             EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));
@@ -2647,7 +2710,8 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         const float style = (animateLightStyles && light.hasStyle && light.style > 0)
                                 ? EvaluateEditorLightStyle(light.style, timeSeconds)
                                 : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorCustomLightUniqueID(index), style);
+        lastResult = UploadSingleLight(instance, light, EditorCustomLightUniqueID(index),
+                                       style * globalScale);
         if (lastResult != QR_SUCCESS)
         {
             EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));
@@ -2942,6 +3006,7 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     outFrameParams.postEffects.pDistortion = &outFrameParams.distortion;
     outFrameParams.postEffects.pMotionBlur = &outFrameParams.motionBlur;
     outFrameParams.postEffects.pWaterDrops = &outFrameParams.waterDrops;
+    outFrameParams.postEffects.pUnderwater = &outFrameParams.underwater;
 
     ioDraw.pSkyParams = &outFrameParams.sky;
     ioDraw.pTonemappingParams = &outFrameParams.tonemap;
@@ -5115,6 +5180,7 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
     EditorMaterialParams effectiveParams = req.params;
     if (emissionMode.suppressBaseSurfaceEmission)
     {
+        effectiveParams.emissiveEnabled = false;
         effectiveParams.emissiveFactor = 0.0f;
         effectiveParams.emissiveTexture.clear();
     }

@@ -4544,6 +4544,22 @@ void FinalizeAdapterBspLights(EditorScene &scene, const EditorSceneLoadOptions &
     scene.bspLightsMultiplayer = options.multiplayer;
 }
 
+void FinalizeAdapterSceneColliders(EditorScene &scene, const EditorSceneLoadOptions &options)
+{
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (adapter == nullptr || adapter->collectSceneColliders == nullptr)
+    {
+        return;
+    }
+
+    EditorAssetSource emptyAssets;
+    const EditorAssetSource &assets = (options.assets != nullptr) ? *options.assets : emptyAssets;
+    if (adapter->collectSceneColliders(scene, assets, scene.collisionColliders))
+    {
+        scene.hostOwnsMapPropColliders = true;
+    }
+}
+
 struct BspLightsExtractQuery
 {
     const std::vector<uint8_t> &bytes;
@@ -4628,6 +4644,7 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
             return false;
         }
         FinalizeAdapterBspLights(scene, options);
+        FinalizeAdapterSceneColliders(scene, options);
         return true;
     }
 
@@ -4679,6 +4696,7 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
     }
 
     UpdateSceneBounds(scene);
+    FinalizeAdapterSceneColliders(scene, options);
     return true;
 }
 
@@ -4702,7 +4720,12 @@ bool LoadEditorScene(const std::string &path, const uint8_t *palette768, EditorS
         return LoadEditorSceneBsp(path, palette768, scene, error, options);
     }
 
-    return LoadEditorSceneObj(path, scene, error);
+    if (!LoadEditorSceneObj(path, scene, error))
+    {
+        return false;
+    }
+    FinalizeAdapterSceneColliders(scene, options);
+    return true;
 }
 
 bool ExtractEditorSceneBspLightsMemory(const std::vector<uint8_t> &bytes,
