@@ -745,6 +745,48 @@ void shade(const Surface surf, const LightSample light, float oneOverPdf, out fl
     specular *= oneOverPdf;
 }
 
+void shadeAreaAware(const Surface surf, const LightSample light, float oneOverPdf,
+                    float areaSpecSolidAngle, out float3 diffuse, out float3 specular)
+{
+    float3 l = safeNormalize(light.position - surf.position);
+    float nl = dot(surf.normal, l);
+    float ngl = dot(surf.normalGeom, l);
+
+    if (nl <= 0 || ngl <= 0)
+    {
+        diffuse = specular = (float3)0;
+        return;
+    }
+
+    const float3 color = boostChroma(light.color);
+    float specRough = surf.roughness;
+    if (areaSpecSolidAngle > 0.0)
+    {
+        const float patchAlpha = saturate(sqrt(areaSpecSolidAngle * (1.0 / M_PI))) * 0.85;
+        const float baseAlpha = square(surf.roughness);
+        specRough = saturate(sqrt(sqrt(baseAlpha * baseAlpha + patchAlpha * patchAlpha)));
+    }
+
+    diffuse  = light.dw * nl * color * evalBRDFLambertian(1.0) * oneOverPdf;
+    specular = light.dw * nl * color * evalBRDFSmithGGX(surf.normal, surf.toViewerDir, l, specRough, surf.specularColor) * oneOverPdf;
+
+    if (areaSpecSolidAngle > 0.0 && surf.roughness >= 0.06)
+    {
+        const float diffLum = getLuminance(diffuse);
+        const float specLum = getLuminance(specular);
+        const float fMax = max(surf.specularColor.r, max(surf.specularColor.g, surf.specularColor.b));
+        const float fresnelScale = lerp(0.35, 1.35, saturate(fMax));
+        const float maxRatio = fresnelScale / max(square(specRough), 0.035);
+        const float maxSpecLum = (diffLum + 0.015) * maxRatio;
+        if (specLum > maxSpecLum && specLum > 1e-6)
+        {
+            const float excess = specLum - maxSpecLum;
+            const float softSpec = maxSpecLum + (excess * maxSpecLum * 0.25) / (excess + maxSpecLum * 1.5);
+            specular *= (softSpec / specLum);
+        }
+    }
+}
+
 void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf, out float3 diffuse)
 {
     float3 l = safeNormalize(light.position - surf.position);

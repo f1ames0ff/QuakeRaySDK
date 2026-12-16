@@ -193,7 +193,8 @@ void main(
         float distSqSum = 0.0;
         float sumRayLum = 0.0;
         float maxRayLum = 0.0;
-        uint maxRayIdx = Q2_LIGHT_VOLUME_MAX_RAYS;
+        float secondMaxRayLum = 0.0;
+        float thirdMaxRayLum = 0.0;
         for (uint r = 0u; r < rayCount; r++)
         {
             if (s_rayKind[r] == 0u)
@@ -208,25 +209,50 @@ void main(
                 distSum += d;
                 distSqSum += d * d;
                 sumRayLum += rLum;
-                if (s_rayKind[r] == 1u && rLum > maxRayLum)
+                if (s_rayKind[r] == 1u)
                 {
-                    maxRayLum = rLum;
-                    maxRayIdx = r;
+                    if (rLum > maxRayLum)
+                    {
+                        thirdMaxRayLum = secondMaxRayLum;
+                        secondMaxRayLum = maxRayLum;
+                        maxRayLum = rLum;
+                    }
+                    else if (rLum > secondMaxRayLum)
+                    {
+                        thirdMaxRayLum = secondMaxRayLum;
+                        secondMaxRayLum = rLum;
+                    }
+                    else if (rLum > thirdMaxRayLum)
+                    {
+                        thirdMaxRayLum = rLum;
+                    }
                 }
             }
         }
 
         const bool probeReject = (validRays == 0u || backHits * 10u > rayCount);
-        if (!probeReject && validRays >= 6u && maxRayIdx < rayCount)
+        if (!probeReject && validRays >= 6u && maxRayLum > 1e-6)
         {
-            const float trimmedRayLum = max(sumRayLum - maxRayLum, 0.0) / float(validRays - 1u);
+            const float trimmedDenom = float(max(int(validRays) - 2, 1));
+            const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
             const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
-            const float singleRayCap = trimmedRayLum * lerp(10.0, 6.0, af) + lerp(4.5, 2.5, af);
-            if (maxRayLum > singleRayCap && maxRayLum > 1e-6)
+            const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
+            const float outlierCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
+            if (maxRayLum > outlierCap)
             {
-                const float ex = maxRayLum - singleRayCap;
-                const float softL = singleRayCap + (ex * singleRayCap * 0.5) / (ex + singleRayCap * 1.5);
-                s_rayRad[maxRayIdx] *= (softL / maxRayLum);
+                for (uint r = 0u; r < rayCount; r++)
+                {
+                    if (s_rayKind[r] == 1u)
+                    {
+                        const float rLum = getLuminance(s_rayRad[r]);
+                        if (rLum > outlierCap && rLum > 1e-6)
+                        {
+                            const float ex = rLum - outlierCap;
+                            const float softL = outlierCap + (ex * outlierCap * 0.25) / (ex + outlierCap * 1.5);
+                            s_rayRad[r] *= (softL / rLum);
+                        }
+                    }
+                }
             }
         }
 

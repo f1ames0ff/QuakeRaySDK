@@ -5479,8 +5479,102 @@ bool CheckScenario21aBlotchPhase(SmokeHarness &h,
                    "Scenario 21a legitimate larger emissive panel still illuminates nearby floor");
 }
 
+double ComputeWorstFloorTileDrift(const std::array<Rgba16fImage, 12> &imgs)
+{
+    static constexpr uint32_t kCols = 4u;
+    static constexpr uint32_t kRows = 3u;
+    static constexpr uint32_t kX0 = 150u;
+    static constexpr uint32_t kY0 = 265u;
+    static constexpr uint32_t kTileW = 40u;
+    static constexpr uint32_t kTileH = 20u;
+
+    std::array<double, kCols * kRows> minLum;
+    std::array<double, kCols * kRows> maxLum;
+    minLum.fill(1e9);
+    maxLum.fill(-1e9);
+
+    for (const Rgba16fImage &img : imgs)
+    {
+        for (uint32_t r = 0u; r < kRows; r++)
+        {
+            for (uint32_t c = 0u; c < kCols; c++)
+            {
+                const size_t t = size_t(r) * kCols + c;
+                const RoiStats tile = AnalyzeRoi(img, kX0 + c * kTileW, kY0 + r * kTileH,
+                                                 kX0 + (c + 1u) * kTileW, kY0 + (r + 1u) * kTileH);
+                minLum[t] = std::min(minLum[t], tile.meanLum);
+                maxLum[t] = std::max(maxLum[t], tile.meanLum);
+            }
+        }
+    }
+
+    double worstDrift = 0.0;
+    for (size_t t = 0u; t < minLum.size(); t++)
+    {
+        worstDrift = std::max(worstDrift, maxLum[t] - minLum[t]);
+    }
+    return worstDrift;
+}
+
+bool FlushScenario21LightingCaches(SmokeHarness &h)
+{
+    const float farResetEye[3] = { 360.0f, 0.2f, 0.78f };
+    QrDrawFrameIlluminationParams illumReset = MakeW36FullStackIllum(h, 1u);
+    illumReset.radianceCacheCellSize = 0.26f;
+    auto uploadEmpty = [](uint32_t) -> bool { return true; };
+    Rgba16fImage resetImg;
+    return h.RunFramesAndCapture(2u, farResetEye, &illumReset, kWidth, kHeight, false, uploadEmpty, resetImg);
+}
+
+bool CheckScenario21aPatchDriftPhase(SmokeHarness &h,
+                                     QrDrawFrameIlluminationParams illum,
+                                     QrBool32 denoiserEnabled,
+                                     const char *label)
+{
+    if (!FlushScenario21LightingCaches(h))
+    {
+        return false;
+    }
+
+    const float eye[3] = { 0.0f, 0.4f, 1.85f };
+    illum.denoiserEnabled = denoiserEnabled;
+    h.SetForceAntiFirefly(true);
+    h.SetDebugDrawFlags(0u);
+
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario21aConsoleAndLights(h.Instance(), h.WhiteMat());
+    };
+
+    // 24-frame warmup + 11 * 6 = 66 frames (~3 LightVolume 4-cascade cycles + >2 WRC maxAge=30 cycles).
+    std::array<Rgba16fImage, 12> imgs;
+    for (size_t i = 0u; i < imgs.size(); i++)
+    {
+        const uint32_t step = (i == 0u) ? 24u : 6u;
+        if (!h.RunFramesAndCapture(step, eye, &illum, kWidth, kHeight, false, upload, imgs[i]))
+        {
+            return false;
+        }
+    }
+
+    const double worstDrift = ComputeWorstFloorTileDrift(imgs);
+    const RoiStats litRight = AnalyzeRoi(imgs.back(), 450u, 265u, 560u, 325u);
+    const double maxAllowedDrift = (denoiserEnabled != QR_FALSE) ? 0.0050 : 0.0065;
+    std::printf("Scenario 21a-drift (%s): worstTileDrift=%.4f (limit=%.4f) litRightLum=%.4f vuidErrs=%u\n",
+                label, worstDrift, maxAllowedDrift, litRight.meanLum, h.ValidationErrors());
+
+    return Require(worstDrift < maxAllowedDrift,
+                   "Scenario 21a dark floor sub-tiles free of slow-drifting non-NEE phantom lamp blobs") &&
+           Require(litRight.meanLum > 0.004,
+                   "Scenario 21a larger non-NEE emissive panel still illuminates nearby floor across 72 frames");
+}
+
 bool VerifyScenario21aDarkRoomBlotchStability(SmokeHarness &h)
 {
+    if (!FlushScenario21LightingCaches(h))
+    {
+        return false;
+    }
+
     QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
     QrDrawFrameIlluminationParams illumGrey = illum;
     illumGrey.fixedAlbedo = 1.0f;
@@ -5492,7 +5586,9 @@ bool VerifyScenario21aDarkRoomBlotchStability(SmokeHarness &h)
     const bool ok =
         CheckScenario21aBlotchPhase(h, illum, false, 0u, "comp_af0") &&
         CheckScenario21aBlotchPhase(h, illumGrey, false, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "grey_af0") &&
-        CheckScenario21aBlotchPhase(h, illumGrey, true, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "grey_af1");
+        CheckScenario21aBlotchPhase(h, illumGrey, true, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "grey_af1") &&
+        CheckScenario21aPatchDriftPhase(h, illum, QR_FALSE, "drift_raw_denoise_off") &&
+        CheckScenario21aPatchDriftPhase(h, illum, QR_TRUE, "drift_denoise_on");
 
     h.SetDebugDrawFlags(0u);
     h.SetEmissionParams(0.0f, 0.0f, 0.0f);
@@ -5596,13 +5692,7 @@ bool VerifyScenario21bPitchBlackCornerHeightmapMicroLeak(SmokeHarness &h)
                UploadDirectionalSun(h.Instance(), 21012ull, sunDir, sunCol, 0.5f);
     };
 
-    // Flush LightVolume cascades and WRC from Scenario 21a cleanly before the pitch-black corner check.
-    const float farResetEye[3] = { 360.0f, 0.2f, 0.78f };
-    QrDrawFrameIlluminationParams illumReset = MakeW36FullStackIllum(h, 1u);
-    illumReset.radianceCacheCellSize = 0.26f;
-    auto uploadEmpty = [](uint32_t) -> bool { return true; };
-    Rgba16fImage resetImg;
-    if (!h.RunFramesAndCapture(2u, farResetEye, &illumReset, kWidth, kHeight, false, uploadEmpty, resetImg))
+    if (!FlushScenario21LightingCaches(h))
     {
         qrDestroyMaterial(h.Instance(), steepPomMat);
         return false;
@@ -5643,10 +5733,153 @@ bool VerifyScenario21bPitchBlackCornerHeightmapMicroLeak(SmokeHarness &h)
                    "Scenario 21b zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario21cSemiGlossyBay(QrInstance instance, QrMaterial whiteMat, bool useAnalyticAreaLight)
+{
+    constexpr uint64_t kBase = 0x4000000000021300ull;
+    const QrGeometryUploadFlags stripFlags =
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT |
+        (useAnalyticAreaLight ? 0u : QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT);
+    const float stripEmission = useAnalyticAreaLight ? 4.0f : 12.0f;
+
+    const std::array<QuadSpec, 6> quads = { {
+        { whiteMat, QR_NO_MATERIAL, kBase + 0ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 68.0f, -0.5f, 0.0f }, { 78.0f, -0.5f, 0.0f }, { 78.0f, 8.2f, 0.0f }, { 68.0f, 8.2f, 0.0f } },
+          { 0.0f, 0.0f, 1.0f }, { 0.42f, 0.44f, 0.46f }, 0.24f, 0.35f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, kBase + 1ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 68.0f, 8.2f, 3.2f }, { 78.0f, 8.2f, 3.2f }, { 78.0f, -0.5f, 3.2f }, { 68.0f, -0.5f, 3.2f } },
+          { 0.0f, 0.0f, -1.0f }, { 0.22f, 0.23f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, kBase + 2ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 68.0f, 7.60f, 0.0f }, { 78.0f, 7.60f, 0.0f }, { 78.0f, 7.60f, 3.2f }, { 68.0f, 7.60f, 3.2f } },
+          { 0.0f, -1.0f, 0.0f }, { 0.24f, 0.24f, 0.26f }, 0.82f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, kBase + 3ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 68.0f, -0.5f, 0.0f }, { 68.0f, 8.2f, 0.0f }, { 68.0f, 8.2f, 3.2f }, { 68.0f, -0.5f, 3.2f } },
+          { 1.0f, 0.0f, 0.0f }, { 0.22f, 0.23f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, kBase + 4ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 78.0f, 8.2f, 0.0f }, { 78.0f, -0.5f, 0.0f }, { 78.0f, -0.5f, 3.2f }, { 78.0f, 8.2f, 3.2f } },
+          { -1.0f, 0.0f, 0.0f }, { 0.22f, 0.23f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, kBase + 5ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          stripFlags,
+          { { 71.4f, 7.56f, 1.35f }, { 74.6f, 7.56f, 1.35f }, { 74.6f, 7.56f, 1.75f }, { 71.4f, 7.56f, 1.75f } },
+          { 0.0f, -1.0f, 0.0f }, { 1.0f, 0.92f, 0.78f }, 0.65f, 0.0f, stripEmission, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+    } };
+    for (const QuadSpec &q : quads)
+    {
+        if (!UploadQuad(instance, q))
+        {
+            return false;
+        }
+    }
+    if (!useAnalyticAreaLight)
+    {
+        return true;
+    }
+
+    QrTexturedAreaLightUploadInfo stripLight = {};
+    stripLight.uniqueID = 21310ull;
+    stripLight.color = { { 10.0f, 9.2f, 7.8f } };
+    stripLight.A = { { 3.2f, 0.0f, 0.0f } };
+    stripLight.B = { { 0.0f, 0.0f, 0.40f } };
+    stripLight.C = { { 71.4f, 7.55f, 1.35f } };
+    stripLight.normal = { { 0.0f, -1.0f, 0.0f } };
+    stripLight.area = 1.28f;
+    stripLight.numVerts = 4;
+    stripLight.uvVerts[0] = { { 0.0f, 0.0f } };
+    stripLight.uvVerts[1] = { { 1.0f, 0.0f } };
+    stripLight.uvVerts[2] = { { 1.0f, 1.0f } };
+    stripLight.uvVerts[3] = { { 0.0f, 1.0f } };
+    stripLight.material = whiteMat;
+    stripLight.meanEmiss = 1.0f;
+    return CheckQr(qrUploadTexturedAreaLight(instance, &stripLight),
+                   "upload scenario 21c continuous emissive strip area light");
+}
+
+bool CheckScenario21cSemiGlossyCase(SmokeHarness &h,
+                                    const QrDrawFrameIlluminationParams &illum,
+                                    bool useAnalyticAreaLight,
+                                    const char *label)
+{
+    const float eye[3] = { 73.0f, 0.4f, 1.15f };
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario21cSemiGlossyBay(h.Instance(), h.WhiteMat(), useAnalyticAreaLight);
+    };
+
+    std::array<Rgba16fImage, 3> imgs;
+    const uint32_t steps[3] = { 18u, 1u, 1u };
+    for (size_t i = 0u; i < imgs.size(); i++)
+    {
+        if (!h.RunFramesAndCapture(steps[i], eye, &illum, kWidth, kHeight, false, upload, imgs[i]))
+        {
+            return false;
+        }
+    }
+
+    double worstImpulse = 0.0;
+    double worstMeanDt = 0.0;
+    double worstMaxDt = 0.0;
+    for (size_t i = 0u; i < imgs.size(); i++)
+    {
+        const RoiStats roi = AnalyzeRoi(imgs[i], 230u, 255u, 410u, 330u);
+        if (roi.nonFiniteCount != 0u)
+        {
+            return false;
+        }
+        worstImpulse = std::max(worstImpulse, roi.maxImpulseRatio);
+        if (i > 0u)
+        {
+            const TemporalDiffStats dt = AnalyzeTemporalDiffRoi(imgs[i - 1u], imgs[i], 230u, 255u, 410u, 330u);
+            worstMeanDt = std::max(worstMeanDt, dt.meanAbsLumDiff);
+            worstMaxDt = std::max(worstMaxDt, dt.maxAbsLumDiff);
+        }
+    }
+
+    const RoiStats reflRoi = AnalyzeRoi(imgs.back(), 230u, 255u, 410u, 330u);
+    const double minLum = useAnalyticAreaLight ? 0.015 : 0.008;
+    std::printf("Scenario 21c (%s): lum=%.4f salt=%.2f dt=(%.4f/%.4f) vuidErrs=%u\n",
+                label, reflRoi.meanLum, worstImpulse, worstMeanDt, worstMaxDt, h.ValidationErrors());
+
+    return Require(reflRoi.meanLum > minLum,
+                   "Scenario 21c semi-glossy floor visibly reflects continuous emissive strip") &&
+           Require(worstImpulse < 1.55,
+                   "Scenario 21c semi-glossy emissive reflection free of falling-sand salt noise") &&
+           Require(worstMeanDt < 0.010 && worstMaxDt < 0.080,
+                   "Scenario 21c semi-glossy emissive reflection temporally smooth without sand sparkle");
+}
+
+bool VerifyScenario21cSemiGlossyEmissiveAndDtalNoSand(SmokeHarness &h)
+{
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetAdaptedLuminance(0.10f);
+    h.SetEmissionParams(1.0f, 4.0f, 1.0f);
+    h.SetForceAntiFirefly(true);
+
+    const bool ok = CheckScenario21cSemiGlossyCase(h, illum, true, "dtal_area") &&
+                    CheckScenario21cSemiGlossyCase(h, illum, false, "ray_only_non_nee");
+
+    h.SetForceAntiFirefly(false);
+    h.SetEmissionParams(0.0f, 0.0f, 0.0f);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok && Require(h.ValidationErrors() == 0u,
+                         "Scenario 21c zero Vulkan/NVRHI validation errors");
+}
+
 bool RunScenario21DarkRoomBlotchesAndCornerMicroLeak(SmokeHarness &h)
 {
     return VerifyScenario21aDarkRoomBlotchStability(h) &&
-           VerifyScenario21bPitchBlackCornerHeightmapMicroLeak(h);
+           VerifyScenario21bPitchBlackCornerHeightmapMicroLeak(h) &&
+           VerifyScenario21cSemiGlossyEmissiveAndDtalNoSand(h);
 }
 
 bool CreateScenario19MaskedLampMaterial(QrInstance instance, QrMaterial &outMat)

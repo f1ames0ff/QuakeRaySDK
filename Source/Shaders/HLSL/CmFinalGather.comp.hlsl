@@ -161,12 +161,12 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
     }
 
     const float curLum = getLuminance(rawHist);
-    if (curLum > 0.18)
+    if (curLum > 0.04)
     {
         float3 lvIrr = (float3)0.0;
         if (q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, hitNormalGeom, lvIrr))
         {
-            const float lvCap = getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 6.0 + 0.18;
+            const float lvCap = getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04;
             if (curLum > lvCap && curLum > 1e-6)
             {
                 rawHist *= (lvCap / curLum);
@@ -178,8 +178,8 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
     return true;
 }
 
-float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 rayDir,
-                            const float hitDistance, const uint originCluster,
+float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 originNormalGeom,
+                            const float3 rayDir, const float hitDistance, const uint originCluster,
                             const bool allowWrcWarmup)
 {
     const float skyShoulder = (globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0;
@@ -229,7 +229,6 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
                           GEOM_INST_FLAG_REFRACT |
                           GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
                           GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u);
-    const float distT = saturate((hitDistance - 0.35) / 2.2);
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? 6.0
         : 10.0;
@@ -310,10 +309,23 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     }
     if (isRayOnlyEmis)
     {
-        const float emisCap = (globalUniform.antiFireflyEnabled != 0u)
-            ? lerp(4.0, 1.2, distT)
-            : lerp(5.5, 1.8, distT);
-        tier3 += min(max(hit.emission * hit.albedo, (float3)0.0), (float3)emisCap);
+        float3 rawEmis = max(hit.emission * hit.albedo, (float3)0.0);
+        const float nearDist = max(hitDistance - 0.55, 0.0);
+        const float nearFalloff = 1.0 / (1.0 + nearDist * nearDist * 1.8);
+        float lvFloor = 0.0;
+        float3 originLvIrr = (float3)0.0;
+        if (q2SampleLightVolumeOctahedral(origin, originNormalGeom, originNormalGeom, originLvIrr))
+        {
+            lvFloor = getLuminance(max(originLvIrr * (1.0 / M_PI), (float3)0.0)) * 2.5;
+        }
+        const float baseEmisCap = (globalUniform.antiFireflyEnabled != 0u) ? 2.4 : 3.4;
+        const float emisCap = max(baseEmisCap * nearFalloff, min(baseEmisCap, lvFloor + 0.015));
+        const float emisLum = getLuminance(rawEmis);
+        if (emisLum > emisCap && emisLum > 1e-6)
+        {
+            rawEmis *= (emisCap / emisLum);
+        }
+        tier3 += rawEmis;
     }
     return fgSoftClampRadiance(tier3, fireflyShoulder);
 }
@@ -390,7 +402,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
         const float3 hitRad = fgResolveHitRadiance(
-            diffPayload, rayOrigin, diffDir, hitT, cluster, allowWrcWarmup);
+            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, cluster, allowWrcWarmup);
         diffContrib = boostChroma(hitRad);
         diffHitDist = doesPayloadContainHitInfo(diffPayload) ? hitT : min(globalUniform.rayLength, 64.0);
     }

@@ -127,15 +127,24 @@ float3 volumeHitDirectReflectedRadiance(const Surface hit, const uint seed, cons
     return direct * hit.albedo;
 }
 
-float3 volumeHitRayOnlyEmission(const Surface hit)
+float3 volumeHitRayOnlyEmissionScaled(const Surface hit, const float hitDist, const float cellSize)
 {
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) == 0u)
     {
         return (float3)0.0;
     }
 
-    const float emisCap = (globalUniform.antiFireflyEnabled != 0u) ? 4.5 : 7.0;
-    return min(max(hit.emission * hit.albedo, (float3)0.0), (float3)emisCap);
+    const float baseCap = (globalUniform.antiFireflyEnabled != 0u) ? 3.2 : 4.8;
+    const float refRadius = max(0.5 * cellSize, 0.5);
+    const float excessDist = max(hitDist - 0.35, 0.0) / refRadius;
+    const float footprintScale = 1.0 / (1.0 + excessDist * excessDist);
+    const float emisCap = baseCap * footprintScale;
+    return min(max(hit.emission * hit.albedo, (float3)0.0) * footprintScale, (float3)emisCap);
+}
+
+float3 volumeHitRayOnlyEmission(const Surface hit)
+{
+    return volumeHitRayOnlyEmissionScaled(hit, 0.0, 4.0);
 }
 
 float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint salt)

@@ -80,7 +80,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         getHitInfoBounce(payload, inv.probePosition, 1.0, 0.0), direction);
     const float3 reflectedDirect = volumeHitDirectReflectedRadiance(hit, seed, salt + 1u);
     const float3 reflectedRad = volumeHitMultiBounceRadiance(hit, reflectedDirect);
-    const float3 rayOnlyEmis = volumeHitRayOnlyEmission(hit);
+    const float hitDist = length(hit.position - inv.probePosition);
+    const float3 rayOnlyEmis = volumeHitRayOnlyEmissionScaled(hit, hitDist, inv.cellSize);
 
     float3 storedReflected = clamp(reflectedRad, (float3)0.0, (float3)28.0);
     if (cell.cacheSlot < Q2_RADIANCE_CACHE_SIZE && globalUniform.radianceCacheParams.x > 0.0)

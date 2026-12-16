@@ -292,12 +292,12 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         if (globalUniform.antiFireflyEnabled != 0u)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.0 - 0.12) * 1.5);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 2.8 - 0.04) * 2.2);
         }
         else if (cSurfTag >= 0.5)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.12) * 1.5);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.08) * 1.5);
         }
 
         neighShR += jShR * wDiff;
@@ -316,7 +316,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float neighMeanLuma = giDcLuma(neighShR * invNeighW, neighShG * invNeighW, neighShB * invNeighW);
         const float tW = saturate((neighW - 0.65) / 2.0);
         const float maxAllowed = (globalUniform.antiFireflyEnabled != 0u)
-            ? (neighMeanLuma * lerp(4.5, 3.2, tW) + 0.010)
+            ? (neighMeanLuma * lerp(3.8, 2.6, tW) + 0.008)
             : (neighMeanLuma * lerp(4.8, 3.5, tW) + 0.015);
         if (lumaC > maxAllowed)
         {

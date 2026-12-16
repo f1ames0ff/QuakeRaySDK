@@ -12914,6 +12914,63 @@ bool TestAutoExposureBoundsInBuildEditorFrameParams()
                  "manual exposure keeps adapted luminance pinned at 0.25");
 }
 
+QrDrawFrameIlluminationParams BuildTestGiLevelIllum(float giLevel)
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+
+    EditorRenderSettings settings;
+    settings.giLevel = giLevel;
+    settings.restirGi = true;
+    settings.lightVolume = true;
+    settings.radianceCache = true;
+    settings.finalGather = true;
+    settings.finalGatherQuality = 0;
+
+    EditorFrameParams frameParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, frameParams);
+    return frameParams.illumination;
+}
+
+bool TestGiQualityLevelsMapToWave3IllumParams()
+{
+    const QrDrawFrameIlluminationParams offIllum = BuildTestGiLevelIllum(0.0f);
+    const QrDrawFrameIlluminationParams lowIllum = BuildTestGiLevelIllum(0.5f);
+    const QrDrawFrameIlluminationParams medIllum = BuildTestGiLevelIllum(1.0f);
+    const QrDrawFrameIlluminationParams highIllum = BuildTestGiLevelIllum(2.0f);
+
+    const bool offOk = offIllum.idTech8Configured == QR_TRUE &&
+                       offIllum.lightGridEnabled == 1u &&
+                       offIllum.finalGatherEnabled == 0u &&
+                       offIllum.lightVolumeEnabled == 0u &&
+                       offIllum.radianceCacheEnabled == 0u &&
+                       offIllum.restirGiEnabled == 0u &&
+                       Near(offIllum.giBounceRays, 0.0f, 1e-4f) &&
+                       offIllum.enableSecondBounceForIndirect == 0u;
+    const bool lowOk = lowIllum.finalGatherEnabled == 1u &&
+                       lowIllum.finalGatherQuality == 1u &&
+                       lowIllum.lightVolumeEnabled == 1u &&
+                       lowIllum.radianceCacheEnabled == 0u &&
+                       lowIllum.restirGiEnabled == 1u &&
+                       lowIllum.enableSecondBounceForIndirect == 0u;
+    const bool medOk = medIllum.finalGatherEnabled == 1u &&
+                       medIllum.finalGatherQuality == 1u &&
+                       medIllum.lightVolumeEnabled == 1u &&
+                       medIllum.radianceCacheEnabled == 1u &&
+                       medIllum.enableSecondBounceForIndirect == 0u;
+    const bool highOk = highIllum.finalGatherEnabled == 1u &&
+                        highIllum.finalGatherQuality == 0u &&
+                        highIllum.lightVolumeEnabled == 1u &&
+                        highIllum.radianceCacheEnabled == 1u &&
+                        highIllum.enableSecondBounceForIndirect == 1u;
+
+    return Check(offOk, "GI Quality off disables Wave 3 FG/LightVolume/WRC/ReSTIR-GI while keeping LightGrid") &&
+           Check(lowOk, "GI Quality low uses 1/4-res Final Gather + LightVolume without WRC") &&
+           Check(medOk, "GI Quality medium enables 1/4-res Final Gather + LightVolume + WRC") &&
+           Check(highOk, "GI Quality high enables full-tier 1/2-res Final Gather + WRC + second bounce");
+}
+
 struct OverlayTestVertexDesc
 {
     float x = 0.0f;
@@ -16212,6 +16269,7 @@ int main()
         TestCompositeOverlayBaseTextureAndUvOverride,
         TestOverlayCacheInvalidateImage,
         TestAutoExposureBoundsInBuildEditorFrameParams,
+        TestGiQualityLevelsMapToWave3IllumParams,
         TestOverlayCategoryContractAndDefaults,
         TestOverlayInstanceSplittingAndKeys,
         TestOverlayPickingAndMarqueeSelection,

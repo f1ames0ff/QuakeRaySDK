@@ -296,9 +296,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
         const bool afSpec = (globalUniform.antiFireflyEnabled != 0u);
         const float geoLum = (logW > 1e-5) ? max(exp(logLumSum / logW) - 0.05, 0.0) : 0.0;
+        const float tapFloorBias = lerp(afSpec ? 0.14 : 0.22, afSpec ? 0.015 : 0.030, smoothstep(0.06, 0.28, roughness));
         const float tapLumCap = (validTapCount >= 3)
-            ? max(geoLum * lerp(afSpec ? 4.5 : 6.0, afSpec ? 1.85 : 2.5, smoothstep(0.0, 0.25, roughness)),
-                  geoLum + (afSpec ? 0.15 : 0.25))
+            ? max(geoLum * lerp(afSpec ? 4.5 : 6.0, afSpec ? 1.55 : 2.1, smoothstep(0.0, 0.25, roughness)),
+                  geoLum + tapFloorBias)
             : 1e9;
 
         for (int dy = -tapRadius; dy <= tapRadius; dy++)
@@ -473,10 +474,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             const float riseSpec = (riseConfS > histSpecLum * 1.15 + 0.01)
                 ? saturate((riseConfS - histSpecLum) / max(riseConfS, 0.05))
                 : 0.0;
-            const float spikeMultS = lerp(afSpec ? 1.75 : 2.25, afSpec ? 1.55 : 2.0, roughBlend);
+            const float spikeMultS = lerp(afSpec ? 1.75 : 2.25, afSpec ? 1.32 : 1.65, roughBlend);
+            const float roughSpikeBias = lerp(afSpec ? 0.10 : 0.18, afSpec ? 0.012 : 0.025, smoothstep(0.06, 0.28, roughness));
+            const float roughGiBias = lerp(0.12, 0.015, smoothstep(0.06, 0.28, roughness));
             const float spikeCap = max(
-                histSpecLum * spikeMultS + (afSpec ? 0.10 : 0.18),
-                getLuminance(giDiffuse) * (afSpec ? 1.8 : 2.4) + 0.12);
+                histSpecLum * spikeMultS + roughSpikeBias,
+                getLuminance(giDiffuse) * (afSpec ? 1.6 : 2.1) + roughGiBias);
             const float fastSeedS = (riseSpec < 0.30 && motionAntilag * 0.5 < 0.28)
                 ? min(rawCurrSpecLum, max(spikeCap * 2.5, histSpecLum + 0.50))
                 : rawCurrSpecLum;
@@ -501,7 +504,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 if (currSpecLum > spikeCap && currSpecLum > 1e-6)
                 {
                     const float excess = currSpecLum - spikeCap;
-                    const float softLum = spikeCap + (excess * spikeCap * 0.5) / (excess + spikeCap * 1.5);
+                    const float kneeGainS = lerp(0.45, 0.12, smoothstep(0.08, 0.26, roughness));
+                    const float softLum = spikeCap + (excess * spikeCap * kneeGainS) / (excess + spikeCap * 1.5);
                     currSpec *= (softLum / currSpecLum);
                     currSpecLum = softLum;
                 }

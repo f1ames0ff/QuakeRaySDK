@@ -463,13 +463,18 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
 
 void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
 {
+    const float giLevel = Clamp(settings.giLevel, 0.0f, 2.0f);
+    const bool giEnabled = giLevel >= 0.25f;
+    const bool giCacheTier = giLevel >= 0.75f;
+    const bool giFullTier = giLevel >= 1.5f;
+
     illum.idTech8Configured = QR_TRUE;
     illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
-    illum.restirGiEnabled = settings.restirGi ? 1u : 0u;
-    illum.lightVolumeEnabled = settings.lightVolume ? 1u : 0u;
+    illum.restirGiEnabled = (giEnabled && settings.restirGi) ? 1u : 0u;
+    illum.lightVolumeEnabled = (giEnabled && settings.lightVolume) ? 1u : 0u;
     illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
     illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
-    illum.radianceCacheEnabled = settings.radianceCache ? 1u : 0u;
+    illum.radianceCacheEnabled = (giEnabled && giCacheTier && settings.radianceCache) ? 1u : 0u;
     illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
     illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
     illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
@@ -477,8 +482,9 @@ void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrD
     illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
     illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
     illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
-    illum.finalGatherEnabled = settings.finalGather ? 1u : 0u;
-    illum.finalGatherQuality = uint32_t(std::clamp(settings.finalGatherQuality, 0, 1));
+    illum.finalGatherEnabled = (giEnabled && settings.finalGather) ? 1u : 0u;
+    illum.finalGatherQuality =
+        giFullTier ? uint32_t(std::clamp(settings.finalGatherQuality, 0, 1)) : 1u;
     illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
     illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
     illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);

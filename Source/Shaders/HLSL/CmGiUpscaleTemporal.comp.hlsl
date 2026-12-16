@@ -502,14 +502,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 if (wAcc > 0.2 && histLenAcc >= minSpikeHist)
                 {
                     const float warmT = saturate((histLenAcc - 1.5) / 4.5);
-                    const float steadyMult = isSplitSurface ? (af ? 1.28 : 1.55) : (af ? 1.38 : (isMovingEntity ? 1.45 : 1.80));
-                    const float spikeMult = lerp(af ? 1.85 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
-                    const float spikeBias = max(histLum * 0.12, af ? 0.0012 : (isMovingEntity ? 0.003 : 0.004));
+                    const float steadyMult = isSplitSurface ? (af ? 1.24 : 1.55) : (af ? 1.28 : (isMovingEntity ? 1.45 : 1.80));
+                    const float spikeMult = lerp(af ? 1.80 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
+                    const float spikeBias = max(histLum * 0.10, af ? 0.0010 : (isMovingEntity ? 0.003 : 0.004));
                     const float spikeCap = histLum * spikeMult + spikeBias;
                     if (currLum > spikeCap && currLum > 1e-6)
                     {
                         const float excess = currLum - spikeCap;
-                        const float softLum = spikeCap + (excess * spikeCap * 0.45) / (excess + spikeCap * 1.5);
+                        const float kneeGain = af ? lerp(0.40, 0.25, warmT) : 0.45;
+                        const float softLum = spikeCap + (excess * spikeCap * kneeGain) / (excess + spikeCap * 1.5);
                         currDiff *= (softLum / currLum);
                         currLum = softLum;
                     }
