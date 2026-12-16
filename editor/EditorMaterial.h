@@ -28,6 +28,7 @@
 
 struct EditorScene;
 struct EditorSurface;
+struct EditorSurfaceGroup;
 
 // The `material` combo of the game editor (Quake/qr_editor.c qre_params): none keeps the
 // pass-through the BSP loader derived from the texture name, glass and water force theirs.
@@ -357,6 +358,12 @@ struct EditorMaterialParams
     float particleMediumDepth = 0.0f;               // m below surface (0 = auto BSP/floor raycast)
     int32_t particleMediumPassThrough = -1;         // -1 = auto, 0 = solid, 1 = pass-through
 
+    // Runtime-only per-group overrides (not serialized in global qray.materials.yaml).
+    bool hasEmissiveTint = false;
+    float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasBaseTint = false;
+    float baseTint[3] = { 1.0f, 1.0f, 1.0f };
+
     bool operator==(const EditorMaterialParams &) const = default;
 };
 
@@ -364,6 +371,13 @@ struct EditorTexture;
 
 // Default roughness matching the game's rt_brush_rough ("1.0") when a material has no override.
 inline constexpr float kEditorDefaultRoughness = 0.8f;
+
+EditorMaterialParams ApplyEditorSurfaceGroupMaterialOverrides(
+    const EditorMaterialParams &base, const EditorSurfaceGroup &group);
+
+void ApplyEditorEmissiveTintToPixel(const float tint[3], float maskWeight,
+                                    const uint8_t *emissRgb, bool hasEmissRgb,
+                                    uint8_t ioAlbedoRgb[3], uint8_t ioEmissRgb[3]);
 
 bool HasEditorSubsurface(const EditorMaterialParams &material);
 bool HasEditorUniformFullTextureEmissive(const EditorMaterialParams &material);
@@ -533,7 +547,10 @@ private:
         bool mirror = false;
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
+        bool emissiveEnabled = false;
         bool uniformEmissive = false;
+        bool hasEmissiveTint = false;
+        float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
         bool sssEnabled = false;
         // The colour blocks, serialized: two materials that differ in any block's colour,
         // threshold, feather, factor, blend or polygon are different bakes.

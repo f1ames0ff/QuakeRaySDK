@@ -57,6 +57,8 @@ struct EditorLevelApplyResult
     bool hasLights = false;
     bool hasEffects = false;
     bool hasLocalVolumes = false;
+    bool hasOverlays = false;
+    bool hasSurfaces = false;
     bool replacedStandardLights = false;
     // Sprite emitters created on load for map FX markers that had none in the file.
     size_t generatedMarkerEffects = 0;
@@ -108,6 +110,11 @@ public:
     bool levelEffectsCallbacksBound = false;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
+    EditorOverlayLevelState overlayState;
+    bool hasSavedOverlays = false;
+    std::vector<EditorAuthoredDecalMesh> authoredDecalMeshes;
+    EditorSurfaceLevelState surfaceState;
+    bool hasSavedSurfaces = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
@@ -225,6 +232,18 @@ public:
     void DestroyVectorFields(QrInstance instance);
 
     void CaptureBaseSceneCounts();
+    size_t BaseOverlaySurfaceCount() const;
+    void RebuildAuthoredDecalCache();
+    void ClearOverlayRuntimeState();
+    void RebuildSurfaceMask();
+    void ClearSurfaceRuntimeState();
+    bool IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsIslandRenderEnabled(size_t islandIndex) const;
+    bool IsIslandDtalEnabled(size_t islandIndex) const;
+    bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
+    int32_t FaceMaterialGroupIndex(size_t surfaceIndex, size_t faceIndex) const;
+    bool SurfaceHasMaterialGroups(size_t surfaceIndex) const;
     const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
                                                        const EditorAssetSource &assets,
                                                        const uint8_t *palette768 = nullptr,
@@ -281,20 +300,41 @@ private:
     };
 
     std::vector<uint32_t> CollectForceRasterizedAliasInstances() const;
-    TracedUploadSlice PartitionSurfaceForUpload(const EditorSurface &surface,
+    TracedUploadSlice PartitionSurfaceForUpload(size_t surfaceIndex, const EditorSurface &surface,
                                                 const EditorMaterialParams &params,
                                                 QrMaterial material,
                                                 std::vector<QrVertex> &tracedVertsScratch,
-                                                std::vector<uint32_t> &tracedIndicesScratch);
+                                                std::vector<uint32_t> &tracedIndicesScratch,
+                                                const std::vector<uint8_t> *overrideFaceMask = nullptr);
     static ForceRasterizedBatch MakeForceRasterizedBatch(const EditorSurface &surface,
                                                          const EditorMaterialParams &params,
                                                          QrMaterial material,
                                                          std::vector<QrVertex> &&verts,
                                                          std::vector<uint32_t> &&indices);
+    struct SurfaceSlotUploadContext;
+    bool UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
+                                   const EditorMaterialParams &slotParams,
+                                   const std::vector<uint8_t> *slotFaceMask);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
                                const EditorRuntimeLogFn &log);
+    bool ShouldSkipMergedOverlayProxySurface(const EditorSurface &surface) const;
+    QrMaterial ResolvePromotedTracedMaterial(QrInstance instance, const EditorAssetSource &assets,
+                                             const std::string &matName,
+                                             const std::string &fallbackImage,
+                                             const EditorMaterialParams &params,
+                                             int32_t &outTexIdx);
+    void UploadPromotedSingleMapOverlay(QrInstance instance, const EditorAssetSource &assets,
+                                        QrMaterial fallbackMaterial, size_t overlayIndex,
+                                        const EditorResolvedOverlayState &resolved,
+                                        std::vector<QrVertex> &meterVertices);
+    void UploadPromotedSingleAuthoredDecal(QrInstance instance, const EditorAssetSource &assets,
+                                            QrMaterial fallbackMaterial, size_t decalIndex,
+                                            std::vector<QrVertex> &meterVertices);
+    void UploadPromotedOverlayGeometries(QrInstance instance, const EditorAssetSource &assets,
+                                         QrMaterial fallbackMaterial,
+                                         std::vector<QrVertex> &meterVertices);
 
     struct StaticDecorationBatchContext;
     struct DynamicDecorationFrameContext;
@@ -369,6 +409,9 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    std::vector<std::vector<uint8_t>> m_faceRenderMask;
+    std::vector<std::vector<uint8_t>> m_faceDtalMask;
+    std::vector<std::vector<int32_t>> m_faceGroupIndex;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;
     size_t m_baseAliasInstanceCount = 0;

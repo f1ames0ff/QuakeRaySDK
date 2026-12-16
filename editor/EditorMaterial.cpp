@@ -1838,6 +1838,7 @@ struct BakeNeedFlags
     bool needsSss = false;
     bool neutralMirrorAlbedo = false;
     bool uniformEmissiveForRaster = false;
+    bool wantsEmissiveTint = false;
 };
 
 bool ShouldBakeSss(const EditorMaterialParams &params, int32_t normal, int32_t sssTex, bool glass)
@@ -1855,7 +1856,7 @@ bool NeedsMaterialBake(const BakeNeedFlags &f)
     return f.gloss >= 0 || f.wantsNormal || f.heightTex >= 0 || f.emissive >= 0 ||
            f.passesLight || f.blendsEmission || f.metalFromNormalAlpha || f.masksEmission ||
            f.masksGloss || f.paintsOverlay || f.fullbright || f.needsSss ||
-           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster;
+           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster || f.wantsEmissiveTint;
 }
 
 SourceImage SelectBakeFallbackImage(const SourceImage &albedo, const SourceImage &gloss,
@@ -2581,6 +2582,10 @@ BakeNeedFlags BuildNeedFlagsForContext(const EditorMaterialParams &params,
 {
     const bool uniformEmissiveForRaster =
         out.uniformEmissive && params.forceRasterize && params.emissiveFactor > 0.0f;
+    const bool wantsEmissiveTint =
+        params.enabled && params.emissiveEnabled && params.hasEmissiveTint &&
+        (out.emissive >= 0 || out.masksEmission || out.activeFullbright ||
+         (out.uniformEmissive && params.emissiveFactor > 0.0f));
     return BakeNeedFlags{ out.gloss,
                           out.normal >= 0,
                           out.heightTex,
@@ -2594,7 +2599,8 @@ BakeNeedFlags BuildNeedFlagsForContext(const EditorMaterialParams &params,
                           NeedsFullbrightBake(out.albedoTex, params),
                           out.needsSss,
                           out.neutralMirrorAlbedo,
-                          uniformEmissiveForRaster };
+                          uniformEmissiveForRaster,
+                          wantsEmissiveTint };
 }
 
 bool ResolveBakeContext(const std::string &name, const EditorMaterialParams &params,
@@ -2680,6 +2686,23 @@ void AccumulatePixelEmissionStats(const uint8_t *emissRgb, bool hasEmissRgb, flo
     AccumulateGlow(emission, x, y, emissAccum.glow);
 }
 
+void ApplyBakedEmissiveTintIfEnabled(const EditorMaterialParams &params,
+                                     const BakeResolvedContext &ctx, float emission,
+                                     uint8_t *albedoPixel, uint8_t emissRgb[3], bool &hasEmissRgb)
+{
+    if (!params.hasEmissiveTint || emission <= 0.0f)
+    {
+        return;
+    }
+    const bool useUnit = ctx.uniformEmissive || (ctx.activeFullbright && ctx.fullbrightUnscaled);
+    const float denom =
+        useUnit ? (ctx.uniformScaleByFactor ? std::min(1.0f, ctx.emission) : 1.0f) : ctx.emission;
+    const float maskW = (denom > 1.0e-6f) ? std::clamp(emission / denom, 0.0f, 1.0f)
+                                          : std::clamp(emission, 0.0f, 1.0f);
+    ApplyEditorEmissiveTintToPixel(params.emissiveTint, maskW, emissRgb, hasEmissRgb, albedoPixel,
+                                   emissRgb);
+}
+
 void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeResolvedContext &ctx,
                                  const BakeRasterOutputs &out)
 {
@@ -2755,8 +2778,13 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             uint8_t pixelBlend = blendCode;
             uint8_t emissRgb[3] = {};
             bool hasEmissRgb = false;
-            float emission = SampleBakedEmissionIfEnabled(
+            const float emission = SampleBakedEmissionIfEnabled(
                 emitEnabled, emissionInputs, x, y, pixelBlend, emissRgb, hasEmissRgb);
+            if (emitEnabled)
+            {
+                ApplyBakedEmissiveTintIfEnabled(params, ctx, emission, albedoData.data() + offset,
+                                                 emissRgb, hasEmissRgb);
+            }
             AccumulatePixelEmissionStats(emissRgb, hasEmissRgb, emission, albedoData.data() + offset,
                                          x, y, emissAccum);
 
@@ -2826,7 +2854,13 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
     key.lumaBlend = params.lumaBlend;
     key.metalnessFromNormalAlpha = params.glossEnabled && params.metalnessFromNormalAlpha;
     key.enabled = params.enabled;
+    key.emissiveEnabled = params.emissiveEnabled;
     key.uniformEmissive = ctx.uniformEmissive;
+    key.hasEmissiveTint = params.hasEmissiveTint && params.enabled && params.emissiveEnabled;
+    if (key.hasEmissiveTint)
+    {
+        std::copy_n(params.emissiveTint, 3, key.emissiveTint);
+    }
     key.sssEnabled = ctx.sssEnabled;
     key.emissiveMask = ctx.emissiveMask;
     key.glossMask = ctx.glossMask;
@@ -2902,6 +2936,169 @@ EditorMaterialEmission EditorMaterialBakes::EmissionOf(QrMaterial material) cons
     }
 
     return EditorMaterialEmission{};
+}
+
+namespace
+{
+
+void ApplyGroupEmissiveOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasEmissiveEnabled)
+    {
+        out.emissiveEnabled = group.emissiveEnabled;
+        if (!group.emissiveEnabled && !group.hasLuma)
+        {
+            out.luma = false;
+        }
+    }
+    if (group.hasEmissiveFactor)
+    {
+        out.emissiveFactor = std::max(0.0f, group.emissiveFactor);
+    }
+}
+
+void ApplyGroupLightSpotAndShaftOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLightFocus)
+    {
+        out.lightFocus = std::clamp(group.lightFocus, -1.0f, 90.0f);
+    }
+    if (group.hasLightFocusSoft)
+    {
+        out.lightFocusSoft = std::clamp(group.lightFocusSoft, -1.0f, 90.0f);
+    }
+    if (group.hasLightProjector)
+    {
+        out.lightProjector = group.lightProjector;
+    }
+    if (group.hasLightShafts)
+    {
+        out.lightShafts = group.lightShafts;
+    }
+    if (group.hasLightShaftsPower)
+    {
+        out.lightShaftsPower = std::max(0.0f, group.lightShaftsPower);
+    }
+    if (group.hasLightShaftsDistance)
+    {
+        out.lightShaftsDistance = std::max(0.0f, group.lightShaftsDistance);
+    }
+    if (group.hasLightShaftsFalloff)
+    {
+        out.lightShaftsFalloff = std::max(0.01f, group.lightShaftsFalloff);
+    }
+}
+
+void ApplyGroupLightOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLuma)
+    {
+        out.luma = group.luma && group.allowDtal;
+    }
+    if (group.hasLightBrightness)
+    {
+        out.lightBrightness = std::max(0.0f, group.lightBrightness);
+    }
+    if (group.hasLightMinArea)
+    {
+        out.lightMinArea = std::max(0.0f, group.lightMinArea);
+    }
+    ApplyGroupLightSpotAndShaftOverrides(group, out);
+}
+
+void ApplyGroupColorAndPbrOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLightColor)
+    {
+        out.hasLightColor = true;
+        std::copy_n(group.lightColor, 3, out.lightColor);
+    }
+    if (group.hasEmissiveColor)
+    {
+        out.hasEmissiveTint = true;
+        std::copy_n(group.emissiveColor, 3, out.emissiveTint);
+        if (!group.hasLightColor)
+        {
+            out.hasLightColor = true;
+            std::copy_n(group.emissiveColor, 3, out.lightColor);
+        }
+    }
+    else if (group.hasLightColor)
+    {
+        out.hasEmissiveTint = true;
+        std::copy_n(group.lightColor, 3, out.emissiveTint);
+    }
+
+    if (group.hasBaseTint)
+    {
+        out.hasBaseTint = true;
+        std::copy_n(group.baseTint, 3, out.baseTint);
+    }
+    if (group.hasBaseFactor)
+    {
+        out.baseFactor = std::clamp(group.baseFactor, 0.0f, 4.0f);
+    }
+    if (group.hasGlossEnabled)
+    {
+        out.glossEnabled = group.glossEnabled;
+    }
+    if (group.hasRoughnessOverride)
+    {
+        out.roughnessOverride = std::clamp(group.roughnessOverride, -1.0f, 1.0f);
+    }
+    if (group.hasMetalnessFactor)
+    {
+        out.metalnessFactor = std::clamp(group.metalnessFactor, 0.0f, 1.0f);
+    }
+}
+
+} // namespace
+
+EditorMaterialParams ApplyEditorSurfaceGroupMaterialOverrides(
+    const EditorMaterialParams &base, const EditorSurfaceGroup &group)
+{
+    EditorMaterialParams out = base;
+    if (!group.enabled)
+    {
+        out.enabled = false;
+    }
+    if (!group.allowDtal)
+    {
+        out.luma = false;
+    }
+    ApplyGroupEmissiveOverrides(group, out);
+    ApplyGroupLightOverrides(group, out);
+    ApplyGroupColorAndPbrOverrides(group, out);
+    return out;
+}
+
+void ApplyEditorEmissiveTintToPixel(const float tint[3], float maskWeight,
+                                    const uint8_t *emissRgb, bool hasEmissRgb,
+                                    uint8_t ioAlbedoRgb[3], uint8_t ioEmissRgb[3])
+{
+    const float w = std::clamp(maskWeight, 0.0f, 1.0f);
+    if (w <= 0.0f || ioAlbedoRgb == nullptr || tint == nullptr)
+    {
+        return;
+    }
+    const uint8_t maxAlbedo = std::max({ ioAlbedoRgb[0], ioAlbedoRgb[1], ioAlbedoRgb[2] });
+    const float albedoLevel = float(maxAlbedo) / 255.0f;
+    const float emissLevel =
+        (hasEmissRgb && emissRgb != nullptr)
+            ? (float(std::max({ emissRgb[0], emissRgb[1], emissRgb[2] })) / 255.0f)
+            : 0.0f;
+    const float srcLevel = std::max(albedoLevel, emissLevel);
+    for (int c = 0; c < 3; c++)
+    {
+        const float target =
+            std::clamp(srcLevel * std::clamp(tint[c], 0.0f, 4.0f) * 255.0f, 0.0f, 255.0f);
+        ioAlbedoRgb[c] = uint8_t(
+            std::clamp(std::lround(float(ioAlbedoRgb[c]) * (1.0f - w) + target * w), 0l, 255l));
+        if (hasEmissRgb && ioEmissRgb != nullptr)
+        {
+            ioEmissRgb[c] = uint8_t(std::clamp(std::lround(target), 0l, 255l));
+        }
+    }
 }
 
 namespace
