@@ -13490,7 +13490,11 @@ bool TestSurfaceGroupsDisableAndYamlParity()
     rt.materials.Ensure("textures/trim");
 
     EditorSurfaceLevelState state;
-    state.groups.push_back({ "hidden", false, false });
+    EditorSurfaceGroup hidGrp;
+    hidGrp.name = "hidden";
+    hidGrp.enabled = false;
+    hidGrp.allowDtal = false;
+    state.groups.push_back(hidGrp);
     for (int f = 0; f < 2; f++)
     {
         const int32_t islIdx = rt.scene.surfaceFaceToIsland[0][size_t(f)];
@@ -13661,7 +13665,11 @@ bool TestEditorDisabledAndColorFilters()
     history.Reset(mats, s0);
 
     EditorUndoSnapshot s1 = s0;
-    s1.state.surfaceState.groups.push_back({ "hidden", false, false });
+    EditorSurfaceGroup hiddenUndoGrp;
+    hiddenUndoGrp.name = "hidden";
+    hiddenUndoGrp.enabled = false;
+    hiddenUndoGrp.allowDtal = false;
+    s1.state.surfaceState.groups.push_back(hiddenUndoGrp);
     EditorSurfaceOverride sov;
     sov.key = "textures/wall#0@0_0_0";
     sov.group = "hidden";
@@ -13684,6 +13692,418 @@ bool TestEditorDisabledAndColorFilters()
            Check(lblOk, "Undo label Surfaces & Groups failed") &&
            Check(undoOk, "Undo surfaceState restore failed") &&
            Check(redoOk, "Redo surfaceState restore failed");
+}
+
+bool TestSurfaceGroupMaterialOverridesAndPriority()
+{
+    EditorMaterialParams globalStrip;
+    globalStrip.enabled = true;
+    globalStrip.emissiveEnabled = true;
+    globalStrip.emissiveFactor = 2.5f;
+    globalStrip.luma = true;
+    globalStrip.lightBrightness = 3.0f;
+    globalStrip.baseFactor = 1.0f;
+    globalStrip.glossEnabled = true;
+    globalStrip.roughnessOverride = 0.25f;
+
+    EditorSurfaceGroup empty;
+    empty.name = "empty";
+    const EditorMaterialParams inherited =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, empty);
+    const bool inheritOk = !empty.HasMaterialOverrides() && (inherited == globalStrip);
+
+    EditorSurfaceGroup green;
+    green.name = "green_lights";
+    green.hasLightColor = true;
+    green.lightColor[0] = 0.1f;
+    green.lightColor[1] = 1.0f;
+    green.lightColor[2] = 0.2f;
+    green.hasLightBrightness = true;
+    green.lightBrightness = 6.0f;
+    green.hasEmissiveFactor = true;
+    green.emissiveFactor = 4.0f;
+    const EditorMaterialParams resolvedGreen =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, green);
+    const bool greenOk =
+        green.HasMaterialOverrides() && resolvedGreen.enabled && resolvedGreen.emissiveEnabled &&
+        resolvedGreen.luma && Near(resolvedGreen.roughnessOverride, 0.25f) &&
+        resolvedGreen.hasLightColor && Near(resolvedGreen.lightColor[1], 1.0f) &&
+        resolvedGreen.hasEmissiveTint && Near(resolvedGreen.emissiveTint[0], 0.1f) &&
+        Near(resolvedGreen.emissiveTint[1], 1.0f) &&
+        Near(resolvedGreen.lightBrightness, 6.0f) && Near(resolvedGreen.emissiveFactor, 4.0f);
+
+    EditorSurfaceGroup offGrp;
+    offGrp.name = "off_lights";
+    offGrp.hasEmissiveEnabled = true;
+    offGrp.emissiveEnabled = false;
+    const EditorMaterialParams resolvedOff =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, offGrp);
+    const bool offOk = offGrp.HasMaterialOverrides() && !resolvedOff.emissiveEnabled &&
+                       !resolvedOff.luma && globalStrip.emissiveEnabled && globalStrip.luma;
+
+    EditorSurfaceGroup forcedLight = offGrp;
+    forcedLight.hasLuma = true;
+    forcedLight.luma = true;
+    const EditorMaterialParams resolvedForcedLight =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, forcedLight);
+    const bool forcedLightOk =
+        !resolvedForcedLight.emissiveEnabled && resolvedForcedLight.luma;
+
+    EditorSurfaceGroup pbr;
+    pbr.name = "pbr";
+    pbr.hasEmissiveColor = true;
+    pbr.emissiveColor[0] = 0.0f;
+    pbr.emissiveColor[1] = 0.9f;
+    pbr.emissiveColor[2] = 0.9f;
+    pbr.hasLightColor = true;
+    pbr.lightColor[0] = 0.0f;
+    pbr.lightColor[1] = 1.0f;
+    pbr.lightColor[2] = 0.1f;
+    pbr.hasBaseTint = true;
+    pbr.baseTint[0] = 0.5f;
+    pbr.baseTint[1] = 0.7f;
+    pbr.baseTint[2] = 0.9f;
+    pbr.hasBaseFactor = true;
+    pbr.baseFactor = 1.4f;
+    pbr.hasRoughnessOverride = true;
+    pbr.roughnessOverride = 0.05f;
+    pbr.hasMetalnessFactor = true;
+    pbr.metalnessFactor = 0.85f;
+    const EditorMaterialParams resolvedPbr =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, pbr);
+    const bool splitColOk =
+        resolvedPbr.hasEmissiveTint && Near(resolvedPbr.emissiveTint[2], 0.9f) &&
+        resolvedPbr.hasLightColor && Near(resolvedPbr.lightColor[1], 1.0f) &&
+        Near(resolvedPbr.lightColor[2], 0.1f) && resolvedPbr.hasBaseTint &&
+        Near(resolvedPbr.baseTint[0], 0.5f) && Near(resolvedPbr.baseFactor, 1.4f) &&
+        Near(resolvedPbr.roughnessOverride, 0.05f) && Near(resolvedPbr.metalnessFactor, 0.85f);
+
+    pbr.ClearMaterialOverrides();
+    const bool clearOk = !pbr.HasMaterialOverrides() && pbr.name == "pbr";
+    return Check(inheritOk, "Empty group should inherit global material 1:1") &&
+           Check(greenOk, "Group overrides should merge with inherited fields cleanly") &&
+           Check(offOk, "Group emissive=false should override global emissive and DTAL") &&
+           Check(forcedLightOk, "Explicit group is_light=true should win over emissive=false") &&
+           Check(splitColOk, "Independent emissive/light color and PBR overrides failed") &&
+           Check(clearOk, "ClearMaterialOverrides failed");
+}
+
+bool TestSurfaceGroupEmissiveTintPixelMath()
+{
+    static constexpr float kGreenTint[3] = { 0.1f, 1.0f, 0.1f };
+
+    uint8_t casing[3] = { 80u, 82u, 85u };
+    ApplyEditorEmissiveTintToPixel(kGreenTint, 0.0f, nullptr, false, casing, nullptr);
+    const bool casingUntouched = casing[0] == 80u && casing[1] == 82u && casing[2] == 85u;
+
+    uint8_t whiteBulb[3] = { 255u, 255u, 255u };
+    ApplyEditorEmissiveTintToPixel(kGreenTint, 1.0f, nullptr, false, whiteBulb, nullptr);
+    const bool whiteToGreen = whiteBulb[1] >= 250u && whiteBulb[0] <= 30u && whiteBulb[2] <= 30u;
+
+    uint8_t blueBulb[3] = { 0u, 0u, 255u };
+    ApplyEditorEmissiveTintToPixel(kGreenTint, 1.0f, nullptr, false, blueBulb, nullptr);
+    const bool blueToBrightGreen = blueBulb[1] >= 250u && blueBulb[0] <= 30u && blueBulb[2] <= 30u;
+
+    uint8_t darkBase[3] = { 10u, 10u, 10u };
+    uint8_t emissMap[3] = { 255u, 240u, 220u };
+    ApplyEditorEmissiveTintToPixel(kGreenTint, 1.0f, emissMap, true, darkBase, emissMap);
+    const bool darkAdditiveGreen =
+        darkBase[1] >= 250u && darkBase[0] <= 30u && darkBase[2] <= 30u &&
+        emissMap[1] >= 250u && emissMap[0] <= 30u && emissMap[2] <= 30u;
+
+    return Check(casingUntouched, "Non-emissive casing pixels must remain untouched") &&
+           Check(whiteToGreen, "White emissive strip should tint bright green") &&
+           Check(blueToBrightGreen, "Blue emissive strip should recolor without brightness crush") &&
+           Check(darkAdditiveGreen, "Dark diffuse with bright emissive map must tint green");
+}
+
+bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1237));
+    const QrMaterial fallbackMat = 1;
+
+    EditorSceneRuntime rt;
+    rt.settings.truelight = 1.0f;
+
+    // Texture 0: strip light diffuse (top row = white strip, bottom row = neutral grey casing)
+    EditorTexture stripTex;
+    stripTex.name = "textures/strip_light";
+    stripTex.width = 2;
+    stripTex.height = 2;
+    stripTex.rgba = {
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
+        90u,  90u,  90u,  255u,  90u,  90u,  90u,  255u,
+    };
+    stripTex.defaultEmissiveTexture = "textures/strip_light_glow";
+
+    // Texture 1: glow mask (top row white glowing, bottom row black casing)
+    EditorTexture glowTex;
+    glowTex.name = "textures/strip_light_glow";
+    glowTex.width = 2;
+    glowTex.height = 2;
+    glowTex.rgba = {
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
+        0u,   0u,   0u,   255u,  0u,   0u,   0u,   255u,
+    };
+
+    rt.scene.textures.push_back(stripTex);
+    rt.scene.textures.push_back(glowTex);
+
+    EditorSurface surf;
+    surf.textureName = "textures/strip_light";
+    surf.texture = 0;
+    surf.hasAuthoredNormals = true;
+    // Island 0 (ungrouped): x in [-40, -10]
+    AppendFaceToSurface(surf, MakeQuadFace(-40.0f, -10.0f, 0.0f, -10.0f, 10.0f));
+    // Island 1 (green_lights): x in [10, 40]
+    AppendFaceToSurface(surf, MakeQuadFace(10.0f, -10.0f, 0.0f, 40.0f, 10.0f));
+    // Island 2 (off_lights): x in [60, 90]
+    AppendFaceToSurface(surf, MakeQuadFace(60.0f, -10.0f, 0.0f, 90.0f, 10.0f));
+    rt.scene.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(rt.scene);
+
+    EditorMaterialParams &globalMat =
+        rt.materials.At(size_t(rt.materials.Ensure("textures/strip_light")));
+    globalMat.enabled = true;
+    globalMat.emissiveEnabled = true;
+    globalMat.emissiveTexture = "textures/strip_light_glow";
+    globalMat.emissiveFactor = 2.0f;
+    globalMat.luma = true;
+    globalMat.lightBrightness = 2.0f;
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    EditorSurfaceGroup greenGrp;
+    greenGrp.name = "green_lights";
+    greenGrp.hasLightColor = true;
+    greenGrp.lightColor[0] = 0.05f;
+    greenGrp.lightColor[1] = 1.0f;
+    greenGrp.lightColor[2] = 0.05f;
+    greenGrp.hasLightBrightness = true;
+    greenGrp.lightBrightness = 5.0f;
+
+    EditorSurfaceGroup offGrp;
+    offGrp.name = "off_lights";
+    offGrp.hasEmissiveEnabled = true;
+    offGrp.emissiveEnabled = false;
+
+    rt.surfaceState.groups = { greenGrp, offGrp };
+    const int32_t islGreen = rt.scene.surfaceFaceToIsland[0][1];
+    const int32_t islOff = rt.scene.surfaceFaceToIsland[0][2];
+    GetOrCreateEditorSurfaceOverride(rt.surfaceState,
+                                     rt.scene.surfaceIslands[size_t(islGreen)].islandKey,
+                                     EditorSurfaceTargetGranularity::Island)
+        .group = "green_lights";
+    GetOrCreateEditorSurfaceOverride(rt.surfaceState,
+                                     rt.scene.surfaceIslands[size_t(islOff)].islandKey,
+                                     EditorSurfaceTargetGranularity::Island)
+        .group = "off_lights";
+
+    ResetRuntimeUploadLog(true);
+    rt.materialBakes.Destroy(dummyInstance);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+
+    const bool maskOk = rt.SurfaceHasMaterialGroups(0u) &&
+                        rt.FaceMaterialGroupIndex(0u, 0u) == -1 &&
+                        rt.FaceMaterialGroupIndex(0u, 1u) == 0 &&
+                        rt.FaceMaterialGroupIndex(0u, 2u) == 1;
+    const bool threeBatchesOk =
+        g_recordedTracedUploads.size() == 3u &&
+        g_recordedTracedUploads[0].uniqueID != g_recordedTracedUploads[1].uniqueID &&
+        g_recordedTracedUploads[1].uniqueID != g_recordedTracedUploads[2].uniqueID;
+
+    bool foundWhiteDtal = false;
+    bool foundGreenDtal = false;
+    bool foundOffDtal = false;
+    for (const EditorEmissiveLight &dl : rt.emissiveLights)
+    {
+        if (dl.center[0] < 0.0f)
+        {
+            foundWhiteDtal = dl.info.color.data[0] > 0.1f && dl.info.color.data[1] > 0.1f &&
+                             dl.info.color.data[2] > 0.1f;
+        }
+        else if (dl.center[0] < 50.0f)
+        {
+            foundGreenDtal = dl.info.color.data[1] > dl.info.color.data[0] * 10.0f &&
+                             dl.info.color.data[1] > dl.info.color.data[2] * 10.0f;
+        }
+        else
+        {
+            foundOffDtal = true;
+        }
+    }
+
+    bool foundOffUploadZeroEmit = false;
+    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
+    {
+        if (!rec.vertices.empty() && rec.vertices[0].position[0] > 1.0f &&
+            rec.defaultEmission == 0.0f)
+        {
+            foundOffUploadZeroEmit = true;
+        }
+    }
+
+    // Verify green group's baked material kept casing grey at texel 1 center and tinted glowing texel 0 green.
+    ResetRuntimeUploadLog(true);
+    rt.materialBakes.Destroy(dummyInstance);
+    const EditorMaterialParams greenMatParams =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalMat, greenGrp);
+    const QrMaterial greenBaked = rt.SurfaceMaterialWithOverride(
+        dummyInstance, assets, rt.scene.surfaces[0], greenMatParams, fallbackMat);
+    const size_t stripRow = (size_t(g_lastBakedHeight) / 4u) * size_t(g_lastBakedWidth) * 4u;
+    const size_t casingRow =
+        ((size_t(g_lastBakedHeight) * 3u) / 4u) * size_t(g_lastBakedWidth) * 4u;
+    const bool greenBakeOk = greenBaked != QR_NO_MATERIAL && g_lastBakedWidth > 0u &&
+                             g_lastBakedAlbedo.size() >= stripRow + 4u &&
+                             g_lastBakedAlbedo[stripRow + 1u] >= 240u &&
+                             g_lastBakedAlbedo[stripRow + 0u] <= 20u &&
+                             g_lastBakedAlbedo[stripRow + 2u] <= 20u;
+    const bool casingBakeOk = greenBakeOk && g_lastBakedAlbedo.size() >= casingRow + 4u &&
+                              std::abs(int(g_lastBakedAlbedo[casingRow + 0u]) -
+                                       int(g_lastBakedAlbedo[casingRow + 1u])) <= 3 &&
+                              g_lastBakedAlbedo[casingRow + 1u] < 140u;
+
+    // Verify off_lights group suppresses emission completely on its material & sub-batch.
+    g_lastBakedRme.clear();
+    const EditorMaterialParams offMatParams =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalMat, offGrp);
+    const QrMaterial offMat = rt.SurfaceMaterialWithOverride(
+        dummyInstance, assets, rt.scene.surfaces[0], offMatParams, fallbackMat);
+    bool offBakeZeroEmission =
+        foundOffUploadZeroEmit && !rt.MaterialEmissionOf(offMat).valid;
+    for (size_t p = 0; p + 3u < g_lastBakedRme.size(); p += 4u)
+    {
+        if (g_lastBakedRme[p + 2u] != 0u)
+        {
+            offBakeZeroEmission = false;
+            break;
+        }
+    }
+
+    // Now test overriding global luma=false -> ON ONLY for a group.
+    globalMat.emissiveEnabled = false;
+    globalMat.luma = false;
+    rt.surfaceState.groups[1].name = "blue_only";
+    rt.surfaceState.groups[1].emissiveEnabled = true;
+    rt.surfaceState.groups[1].hasLuma = true;
+    rt.surfaceState.groups[1].luma = true;
+    rt.surfaceState.groups[1].hasLightColor = true;
+    rt.surfaceState.groups[1].lightColor[0] = 0.1f;
+    rt.surfaceState.groups[1].lightColor[1] = 0.2f;
+    rt.surfaceState.groups[1].lightColor[2] = 1.0f;
+    rt.surfaceState.overrides.erase(rt.surfaceState.overrides.begin()); // keep only island 2 override
+    rt.surfaceState.overrides[0].group = "blue_only";
+    // Re-add island 1 in green_lights so ungrouped=0, green=1(luma false via off/emissive? global is off)
+    rt.surfaceState.groups.erase(rt.surfaceState.groups.begin()); // blue_only is now index 0
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const bool onlyBlueDtal =
+        rt.emissiveLights.size() >= 1u &&
+        std::all_of(rt.emissiveLights.begin(), rt.emissiveLights.end(),
+                    [](const EditorEmissiveLight &dl) {
+                        return dl.center[0] > 50.0f &&
+                               dl.info.color.data[2] > dl.info.color.data[0] * 4.0f &&
+                               dl.info.color.data[2] > dl.info.color.data[1] * 2.5f;
+                    });
+
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(maskOk, "Per-face group index mask mismatch") &&
+           Check(threeBatchesOk, "Expected 3 static sub-batches for 3 group slots on 1 surface") &&
+           Check(foundWhiteDtal && foundGreenDtal && !foundOffDtal,
+                 "Per-group DTAL splitting failed (white ungrouped, green group, off excluded)") &&
+           Check(casingBakeOk, "Green group bake must tint glowing strip while keeping metal neutral") &&
+           Check(offBakeZeroEmission, "Off group bake must have zero emission in RME channel") &&
+           Check(onlyBlueDtal, "Group is_light=true should cast DTAL when global material luma=false");
+}
+
+bool TestSurfaceGroupExtendedYamlAndUndoRoundTrip()
+{
+    EditorSurfaceLevelState state;
+    EditorSurfaceGroup hidden;
+    hidden.name = "hidden";
+    hidden.enabled = false;
+    hidden.allowDtal = false;
+
+    EditorSurfaceGroup custom;
+    custom.name = "green_lights";
+    custom.enabled = true;
+    custom.allowDtal = true;
+    custom.hasEmissiveEnabled = true;
+    custom.emissiveEnabled = true;
+    custom.hasEmissiveFactor = true;
+    custom.emissiveFactor = 4.25f;
+    custom.hasEmissiveColor = true;
+    custom.emissiveColor[0] = 0.1f;
+    custom.emissiveColor[1] = 0.95f;
+    custom.emissiveColor[2] = 0.25f;
+    custom.hasLuma = true;
+    custom.luma = true;
+    custom.hasLightColor = true;
+    custom.lightColor[0] = 0.15f;
+    custom.lightColor[1] = 1.0f;
+    custom.lightColor[2] = 0.3f;
+    custom.hasLightBrightness = true;
+    custom.lightBrightness = 6.5f;
+    custom.hasLightMinArea = true;
+    custom.lightMinArea = 128.0f;
+    custom.hasLightFocus = true;
+    custom.lightFocus = 35.0f;
+    custom.hasLightFocusSoft = true;
+    custom.lightFocusSoft = 8.5f;
+    custom.hasLightProjector = true;
+    custom.lightProjector = true;
+    custom.hasLightShafts = true;
+    custom.lightShafts = true;
+    custom.hasLightShaftsPower = true;
+    custom.lightShaftsPower = 2.2f;
+    custom.hasLightShaftsDistance = true;
+    custom.lightShaftsDistance = 14.0f;
+    custom.hasLightShaftsFalloff = true;
+    custom.lightShaftsFalloff = 1.75f;
+    custom.hasBaseTint = true;
+    custom.baseTint[0] = 0.8f;
+    custom.baseTint[1] = 0.9f;
+    custom.baseTint[2] = 1.0f;
+    custom.hasBaseFactor = true;
+    custom.baseFactor = 1.25f;
+    custom.hasGlossEnabled = true;
+    custom.glossEnabled = true;
+    custom.hasRoughnessOverride = true;
+    custom.roughnessOverride = 0.12f;
+    custom.hasMetalnessFactor = true;
+    custom.metalnessFactor = 0.65f;
+    state.groups = { hidden, custom };
+
+    EditorSurfaceOverride ov;
+    ov.key = "textures/strip_light#0@25_0_0";
+    ov.group = "green_lights";
+    state.overrides.push_back(ov);
+
+    std::string yaml = "maps/test:\n  sky:\n    scale: 1\n";
+    MergeEditorLevelSurfacesYaml(yaml, "maps/test", state);
+
+    EditorSurfaceLevelState parsed;
+    bool hasBlock = false;
+    ReadEditorLevelSurfacesYaml(yaml, "maps/test", parsed, hasBlock);
+    const bool yamlOk = hasBlock && parsed.groups.size() == 2u &&
+                        !parsed.groups[0].HasMaterialOverrides() && !parsed.groups[0].enabled &&
+                        !parsed.groups[0].allowDtal && parsed.groups[1] == custom &&
+                        parsed.overrides == state.overrides;
+
+    EditorMaterialTable mats;
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    history.Reset(mats, s0);
+    EditorUndoSnapshot s1 = s0;
+    s1.state.surfaceState = state;
+    history.CommitIfChanged(s1);
+    const EditorUndoSnapshot *u = history.Undo();
+    const bool undoneEmpty = (u != nullptr && u->state.surfaceState.IsEmpty());
+    const EditorUndoSnapshot *r = history.Redo();
+    const bool undoOk = undoneEmpty && r != nullptr && r->state.surfaceState == state;
+    return Check(yamlOk, "Extended surface group YAML round-trip failed") &&
+           Check(undoOk, "Undo/Redo of extended surface group overrides failed");
 }
 
 } // namespace
@@ -13784,6 +14204,10 @@ int main()
         TestSurfaceGroupsDisableAndYamlParity,
         TestOverlayHostInstanceColorAndGroupColorOverrides,
         TestEditorDisabledAndColorFilters,
+        TestSurfaceGroupMaterialOverridesAndPriority,
+        TestSurfaceGroupEmissiveTintPixelMath,
+        TestSurfaceGroupPerSlotDtalAndMaskSplit,
+        TestSurfaceGroupExtendedYamlAndUndoRoundTrip,
     };
 
     for (TestFn test : kTests)

@@ -4913,6 +4913,57 @@ bool ParseSurfYamlBool(std::string_view raw, bool fallback)
     return fallback;
 }
 
+float ParseSurfYamlFloat(std::string_view raw, float fallback)
+{
+    const std::string s = StripSurfYamlComment(raw);
+    if (s.empty())
+    {
+        return fallback;
+    }
+    char *end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    return (end != s.c_str() && std::isfinite(v)) ? v : fallback;
+}
+
+bool ParseSurfYamlVec3(std::string_view raw, float out[3])
+{
+    std::string s = StripSurfYamlComment(raw);
+    for (char &c : s)
+    {
+        if (c == '[' || c == ']' || c == ',')
+        {
+            c = ' ';
+        }
+    }
+    float parsed[3] = {};
+    const char *p = s.c_str();
+    for (int i = 0; i < 3; i++)
+    {
+        char *end = nullptr;
+        parsed[i] = std::strtof(p, &end);
+        if (end == p || !std::isfinite(parsed[i]))
+        {
+            return false;
+        }
+        p = end;
+    }
+    std::copy_n(parsed, 3, out);
+    return true;
+}
+
+std::string FormatSurfYamlFloat(float v)
+{
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%.6g", double(v));
+    return buf;
+}
+
+std::string FormatSurfYamlVec3(const float v[3])
+{
+    return "[" + FormatSurfYamlFloat(v[0]) + ", " + FormatSurfYamlFloat(v[1]) + ", " +
+           FormatSurfYamlFloat(v[2]) + "]";
+}
+
 void AppendSurfaceFacePositions(const EditorSurface &surf, const EditorSurfaceFace &face,
                                 std::vector<QrFloat3D> &outPts)
 {
@@ -5260,20 +5311,115 @@ enum class SurfParseSection : uint8_t
     Overrides = 2,
 };
 
+bool TryApplyGroupBoolOverride(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        bool *val;
+    };
+    const Entry entries[] = {
+        { "emissive", &grp.hasEmissiveEnabled, &grp.emissiveEnabled },
+        { "is_light", &grp.hasLuma, &grp.luma },
+        { "light_projector", &grp.hasLightProjector, &grp.lightProjector },
+        { "light_shafts", &grp.hasLightShafts, &grp.lightShafts },
+        { "gloss", &grp.hasGlossEnabled, &grp.glossEnabled },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            *e.has = true;
+            *e.val = ParseSurfYamlBool(v, *e.val);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryApplyGroupFloatOverride(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        float *val;
+    };
+    const Entry entries[] = {
+        { "emissive_factor", &grp.hasEmissiveFactor, &grp.emissiveFactor },
+        { "light_brightness", &grp.hasLightBrightness, &grp.lightBrightness },
+        { "light_min_area", &grp.hasLightMinArea, &grp.lightMinArea },
+        { "light_focus", &grp.hasLightFocus, &grp.lightFocus },
+        { "light_focus_soft", &grp.hasLightFocusSoft, &grp.lightFocusSoft },
+        { "light_shafts_power", &grp.hasLightShaftsPower, &grp.lightShaftsPower },
+        { "light_shafts_distance", &grp.hasLightShaftsDistance, &grp.lightShaftsDistance },
+        { "light_shafts_falloff", &grp.hasLightShaftsFalloff, &grp.lightShaftsFalloff },
+        { "base_factor", &grp.hasBaseFactor, &grp.baseFactor },
+        { "roughness_override", &grp.hasRoughnessOverride, &grp.roughnessOverride },
+        { "metalness_factor", &grp.hasMetalnessFactor, &grp.metalnessFactor },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            *e.has = true;
+            *e.val = ParseSurfYamlFloat(v, *e.val);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryApplyGroupVec3Override(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        float *vec;
+    };
+    const Entry entries[] = {
+        { "emissive_color", &grp.hasEmissiveColor, grp.emissiveColor },
+        { "light_color", &grp.hasLightColor, grp.lightColor },
+        { "base_tint", &grp.hasBaseTint, grp.baseTint },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            if (ParseSurfYamlVec3(v, e.vec))
+            {
+                *e.has = true;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void ApplySurfaceGroupField(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
 {
     if (k == "name")
     {
         grp.name = StripSurfYamlComment(v);
+        return;
     }
-    else if (k == "enabled")
+    if (k == "enabled")
     {
         grp.enabled = ParseSurfYamlBool(v, grp.enabled);
+        return;
     }
-    else if (k == "dtal")
+    if (k == "dtal")
     {
         grp.allowDtal = ParseSurfYamlBool(v, grp.allowDtal);
+        return;
     }
+    if (TryApplyGroupBoolOverride(k, v, grp) || TryApplyGroupFloatOverride(k, v, grp))
+    {
+        return;
+    }
+    TryApplyGroupVec3Override(k, v, grp);
 }
 
 void ApplySurfaceOverrideField(std::string_view k, std::string_view v, EditorSurfaceOverride &ov)
@@ -5351,6 +5497,76 @@ void ParseSurfSubBlockLine(std::string_view raw, SurfParseSection &section,
     }
 }
 
+void RenderSingleSurfaceGroupOverridesYaml(const EditorSurfaceGroup &g, std::string &out)
+{
+    struct BoolEntry
+    {
+        const char *key;
+        bool has;
+        bool val;
+    };
+    const BoolEntry bools[] = {
+        { "emissive", g.hasEmissiveEnabled, g.emissiveEnabled },
+        { "is_light", g.hasLuma, g.luma },
+        { "light_projector", g.hasLightProjector, g.lightProjector },
+        { "light_shafts", g.hasLightShafts, g.lightShafts },
+        { "gloss", g.hasGlossEnabled, g.glossEnabled },
+    };
+    for (const BoolEntry &b : bools)
+    {
+        if (b.has)
+        {
+            out += std::string("        ") + b.key + ": " + (b.val ? "true" : "false") + "\n";
+        }
+    }
+
+    struct FloatEntry
+    {
+        const char *key;
+        bool has;
+        float val;
+    };
+    const FloatEntry floats[] = {
+        { "emissive_factor", g.hasEmissiveFactor, g.emissiveFactor },
+        { "light_brightness", g.hasLightBrightness, g.lightBrightness },
+        { "light_min_area", g.hasLightMinArea, g.lightMinArea },
+        { "light_focus", g.hasLightFocus, g.lightFocus },
+        { "light_focus_soft", g.hasLightFocusSoft, g.lightFocusSoft },
+        { "light_shafts_power", g.hasLightShaftsPower, g.lightShaftsPower },
+        { "light_shafts_distance", g.hasLightShaftsDistance, g.lightShaftsDistance },
+        { "light_shafts_falloff", g.hasLightShaftsFalloff, g.lightShaftsFalloff },
+        { "base_factor", g.hasBaseFactor, g.baseFactor },
+        { "roughness_override", g.hasRoughnessOverride, g.roughnessOverride },
+        { "metalness_factor", g.hasMetalnessFactor, g.metalnessFactor },
+    };
+    for (const FloatEntry &f : floats)
+    {
+        if (f.has)
+        {
+            out += std::string("        ") + f.key + ": " + FormatSurfYamlFloat(f.val) + "\n";
+        }
+    }
+
+    struct Vec3Entry
+    {
+        const char *key;
+        bool has;
+        const float *vec;
+    };
+    const Vec3Entry vecs[] = {
+        { "emissive_color", g.hasEmissiveColor, g.emissiveColor },
+        { "light_color", g.hasLightColor, g.lightColor },
+        { "base_tint", g.hasBaseTint, g.baseTint },
+    };
+    for (const Vec3Entry &v : vecs)
+    {
+        if (v.has)
+        {
+            out += std::string("        ") + v.key + ": " + FormatSurfYamlVec3(v.vec) + "\n";
+        }
+    }
+}
+
 void RenderSurfaceGroupsYaml(const EditorSurfaceLevelState &state, std::string &out)
 {
     if (state.groups.empty())
@@ -5369,6 +5585,7 @@ void RenderSurfaceGroupsYaml(const EditorSurfaceLevelState &state, std::string &
         {
             out += "        dtal: false\n";
         }
+        RenderSingleSurfaceGroupOverridesYaml(g, out);
     }
 }
 
@@ -5532,6 +5749,29 @@ EditorColorHueBucket ClassifyEditorColorHue(const float rgb[3])
         return EditorColorHueBucket::Cool;
     }
     return EditorColorHueBucket::Purple;
+}
+
+bool EditorSurfaceGroup::HasMaterialOverrides() const
+{
+    const bool flags[] = {
+        hasEmissiveEnabled,    hasEmissiveFactor,  hasEmissiveColor,    hasLuma,
+        hasLightColor,         hasLightBrightness, hasLightMinArea,     hasLightFocus,
+        hasLightFocusSoft,     hasLightProjector,  hasLightShafts,      hasLightShaftsPower,
+        hasLightShaftsDistance, hasLightShaftsFalloff, hasBaseTint,      hasBaseFactor,
+        hasGlossEnabled,       hasRoughnessOverride, hasMetalnessFactor,
+    };
+    return std::any_of(std::begin(flags), std::end(flags), [](bool v) { return v; });
+}
+
+void EditorSurfaceGroup::ClearMaterialOverrides()
+{
+    const std::string savedName = name;
+    const bool savedEnabled = enabled;
+    const bool savedDtal = allowDtal;
+    *this = EditorSurfaceGroup{};
+    name = savedName;
+    enabled = savedEnabled;
+    allowDtal = savedDtal;
 }
 
 bool EditorSurfaceOverride::IsIdentity() const

@@ -32,6 +32,7 @@
 #include "EditorDismember.h"
 #include "EditorDecorations.h"
 #include "EditorGizmo.h"
+#include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
@@ -1378,6 +1379,7 @@ private:
     char m_surfaceSearch[64] = {};
     char m_newSurfaceGroupName[64] = {};
     int32_t m_selectedSurfaceGroup = -1;
+    EditorLightColorMode m_surfaceGroupLightColorMode = EditorLightColorMode::Rgb;
 
     int32_t m_lightStatusFilter = 0;
     int32_t m_lightColorFilter = 0;

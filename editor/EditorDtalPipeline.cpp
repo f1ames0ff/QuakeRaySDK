@@ -2236,15 +2236,11 @@ SurfaceEmissiveSpec BuildSurfaceEmissiveSpec(const SurfaceBuildContext &ctx,
     };
 }
 
-void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex)
+void CollectSurfaceSlotForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex,
+                                             const EditorSurface &surface,
+                                             const EditorMaterialParams &params,
+                                             const std::function<bool(size_t, size_t)> &facePred)
 {
-    const EditorSurface &surface = ctx.scene.surfaces[surfaceIndex];
-    if (surface.faces.empty() || surface.kind == EditorSurfaceKind::Sky)
-    {
-        return;
-    }
-
-    const EditorMaterialParams &params = ctx.materials.For(surface);
     const bool explicitDtal = EditorSurfaceUsesDtalLighting(ctx.settings.truelight, params) &&
                               params.lightBrightness > 0.0f;
     const bool autoEmissive = !explicitDtal && ctx.settings.emissiveNee &&
@@ -2263,9 +2259,63 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
 
     DtalCollectState collectState{
         ctx.scene, ctx.out.emissiveLights, ctx.proxyBases, ctx.out.counts, ctx.aliasGroups,
-        ctx.aliasGroupIndex, &ctx.lookup.isFaceDtalEnabled,
+        ctx.aliasGroupIndex, &facePred,
     };
     AppendSurfaceEmissiveFaces(spec, surfaceIndex, surface, collectState);
+}
+
+void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex)
+{
+    const EditorSurface &surface = ctx.scene.surfaces[surfaceIndex];
+    if (surface.faces.empty() || surface.kind == EditorSurfaceKind::Sky)
+    {
+        return;
+    }
+
+    const EditorMaterialParams &baseParams = ctx.materials.For(surface);
+    if (!ctx.lookup.faceMaterialGroup || !ctx.lookup.resolveGroupMaterial)
+    {
+        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, baseParams,
+                                                 ctx.lookup.isFaceDtalEnabled);
+        return;
+    }
+
+    std::vector<int32_t> slots;
+    for (size_t f = 0; f < surface.faces.size(); f++)
+    {
+        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(surfaceIndex, f))
+        {
+            continue;
+        }
+        const int32_t slot = ctx.lookup.faceMaterialGroup(surfaceIndex, f);
+        if (std::find(slots.begin(), slots.end(), slot) == slots.end())
+        {
+            slots.push_back(slot);
+        }
+    }
+    if (slots.empty())
+    {
+        return;
+    }
+    if (slots.size() == 1u && slots.front() < 0)
+    {
+        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, baseParams,
+                                                 ctx.lookup.isFaceDtalEnabled);
+        return;
+    }
+
+    std::sort(slots.begin(), slots.end());
+    for (const int32_t slot : slots)
+    {
+        const EditorMaterialParams slotParams =
+            (slot < 0) ? baseParams : ctx.lookup.resolveGroupMaterial(baseParams, slot);
+        const std::function<bool(size_t, size_t)> slotPred = [&](size_t s, size_t f) {
+            const bool baseOk =
+                !ctx.lookup.isFaceDtalEnabled || ctx.lookup.isFaceDtalEnabled(s, f);
+            return baseOk && ctx.lookup.faceMaterialGroup(s, f) == slot;
+        };
+        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, slotParams, slotPred);
+    }
 }
 
 struct DynamicTriEmitParams

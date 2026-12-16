@@ -296,6 +296,51 @@ struct EditorSurfaceGroup
     bool enabled = true;
     bool allowDtal = true;
 
+    // Optional per-group material & lighting overrides (when `has*` is true, group overrides the
+    // global material for member surfaces; otherwise members inherit the global material setting).
+    bool hasEmissiveEnabled = false;
+    bool emissiveEnabled = true;
+    bool hasEmissiveFactor = false;
+    float emissiveFactor = 1.0f;
+    bool hasEmissiveColor = false;
+    float emissiveColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    bool hasLuma = false;
+    bool luma = false;
+    bool hasLightColor = false;
+    float lightColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasLightBrightness = false;
+    float lightBrightness = 1.0f;
+    bool hasLightMinArea = false;
+    float lightMinArea = 0.0f;
+    bool hasLightFocus = false;
+    float lightFocus = -1.0f;
+    bool hasLightFocusSoft = false;
+    float lightFocusSoft = -1.0f;
+    bool hasLightProjector = false;
+    bool lightProjector = false;
+    bool hasLightShafts = false;
+    bool lightShafts = false;
+    bool hasLightShaftsPower = false;
+    float lightShaftsPower = 1.0f;
+    bool hasLightShaftsDistance = false;
+    float lightShaftsDistance = 0.0f;
+    bool hasLightShaftsFalloff = false;
+    float lightShaftsFalloff = 1.0f;
+
+    bool hasBaseTint = false;
+    float baseTint[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasBaseFactor = false;
+    float baseFactor = 1.0f;
+    bool hasGlossEnabled = false;
+    bool glossEnabled = false;
+    bool hasRoughnessOverride = false;
+    float roughnessOverride = -1.0f;
+    bool hasMetalnessFactor = false;
+    float metalnessFactor = 0.0f;
+
+    bool HasMaterialOverrides() const;
+    void ClearMaterialOverrides();
     bool operator==(const EditorSurfaceGroup &) const = default;
 };
 

@@ -242,6 +242,8 @@ public:
     bool IsIslandRenderEnabled(size_t islandIndex) const;
     bool IsIslandDtalEnabled(size_t islandIndex) const;
     bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
+    int32_t FaceMaterialGroupIndex(size_t surfaceIndex, size_t faceIndex) const;
+    bool SurfaceHasMaterialGroups(size_t surfaceIndex) const;
     const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
                                                        const EditorAssetSource &assets,
                                                        const uint8_t *palette768 = nullptr,
@@ -302,12 +304,17 @@ private:
                                                 const EditorMaterialParams &params,
                                                 QrMaterial material,
                                                 std::vector<QrVertex> &tracedVertsScratch,
-                                                std::vector<uint32_t> &tracedIndicesScratch);
+                                                std::vector<uint32_t> &tracedIndicesScratch,
+                                                const std::vector<uint8_t> *overrideFaceMask = nullptr);
     static ForceRasterizedBatch MakeForceRasterizedBatch(const EditorSurface &surface,
                                                          const EditorMaterialParams &params,
                                                          QrMaterial material,
                                                          std::vector<QrVertex> &&verts,
                                                          std::vector<uint32_t> &&indices);
+    struct SurfaceSlotUploadContext;
+    bool UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
+                                   const EditorMaterialParams &slotParams,
+                                   const std::vector<uint8_t> *slotFaceMask);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
@@ -401,6 +408,7 @@ private:
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
     std::vector<std::vector<uint8_t>> m_faceRenderMask;
     std::vector<std::vector<uint8_t>> m_faceDtalMask;
+    std::vector<std::vector<int32_t>> m_faceGroupIndex;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;
     size_t m_baseAliasInstanceCount = 0;

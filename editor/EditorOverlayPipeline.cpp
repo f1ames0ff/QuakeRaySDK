@@ -1556,7 +1556,7 @@ bool EditorTextureHasAutoEmissiveSource(const EditorTexture *tex, const EditorMa
         return false;
     }
     if (!params.emissiveTexture.empty() ||
-        (params.hasColorEmissive && !params.emissiveBlocks.empty()))
+        (params.hasColorEmissive && !params.emissiveBlocks.empty()) || params.forceUniformEmission)
     {
         return true;
     }
