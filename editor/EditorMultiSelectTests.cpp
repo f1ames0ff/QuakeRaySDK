@@ -65,6 +65,7 @@
 namespace
 {
 QrMaterial g_nextTestMaterial = 1;
+QrVectorField g_nextTestVectorField = 1;
 std::vector<uint8_t> g_lastBakedAlbedo;
 std::vector<uint8_t> g_lastBakedRme;
 std::vector<uint8_t> g_lastBakedNormal;
@@ -105,6 +106,7 @@ bool g_recordRuntimeUploads = false;
 std::vector<RecordedTracedUpload> g_recordedTracedUploads;
 std::vector<RecordedRasterUpload> g_recordedRasterUploads;
 std::vector<QrMaterial> g_destroyedTestMaterials;
+std::vector<QrVectorField> g_destroyedTestVectorFields;
 std::vector<QrMediumVolume> g_uploadedMediumVolumes;
 uint32_t g_mediumVolumeUploadCalls = 0u;
 std::vector<QrSphericalLightUploadInfo> g_uploadedSphericalLights;
@@ -117,6 +119,7 @@ void ResetRuntimeUploadLog(bool enableRecording)
     g_recordedTracedUploads.clear();
     g_recordedRasterUploads.clear();
     g_destroyedTestMaterials.clear();
+    g_destroyedTestVectorFields.clear();
     g_uploadedMediumVolumes.clear();
     g_mediumVolumeUploadCalls = 0u;
     g_uploadedSphericalLights.clear();
@@ -263,7 +266,7 @@ QrResult QRCONV qrCreateVectorField(QrInstance qrInstance,
     (void)pCreateInfo;
     if (pResult != nullptr)
     {
-        *pResult = QR_EMPTY_VECTOR_FIELD;
+        *pResult = g_nextTestVectorField++;
     }
     return QR_SUCCESS;
 }
@@ -271,7 +274,10 @@ QrResult QRCONV qrCreateVectorField(QrInstance qrInstance,
 QrResult QRCONV qrDestroyVectorField(QrInstance qrInstance, QrVectorField vectorField)
 {
     (void)qrInstance;
-    (void)vectorField;
+    if (g_recordRuntimeUploads && vectorField != QR_EMPTY_VECTOR_FIELD)
+    {
+        g_destroyedTestVectorFields.push_back(vectorField);
+    }
     return QR_SUCCESS;
 }
 
@@ -16582,6 +16588,297 @@ bool TestPhysicsCollisionHostAdapterAndFallbackProps()
                  "Host ownership skips base aliasInstances while keeping unowned decorations");
 }
 
+struct SuspendResumeHandles
+{
+    int32_t extIdx = -1;
+    QrMaterial extMat = QR_NO_MATERIAL;
+    QrMaterial wallMat = QR_NO_MATERIAL;
+    QrMaterial flameMat = QR_NO_MATERIAL;
+    QrMaterial skySolid = QR_NO_MATERIAL;
+    QrMaterial skyAlpha = QR_NO_MATERIAL;
+    QrMaterial cutoutBacking = QR_NO_MATERIAL;
+    QrVectorField vectorField = QR_EMPTY_VECTOR_FIELD;
+};
+
+bool PopulateSuspendResumeTestRuntime(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                      QrInstance instance, SuspendResumeHandles &out)
+{
+    BuildForceRasterTestRuntime(rt, true);
+    if (const int32_t wallIdx = rt.materials.IndexOf("textures/wall"); wallIdx >= 0)
+    {
+        EditorMaterialParams &wallParams = rt.materials.At(size_t(wallIdx));
+        wallParams.luma = true;
+        wallParams.emissiveEnabled = true;
+        wallParams.hasColorEmissive = true;
+        wallParams.emissiveFactor = 2.0f;
+        EditorEmissiveBlock eb;
+        eb.brushWidth = 2u;
+        eb.brushHeight = 2u;
+        eb.brushMask.assign(4u, 255u);
+        wallParams.emissiveBlocks.push_back(eb);
+    }
+    rt.scene.hasScrollingSky = true;
+    rt.scene.skyLayerWidth = 2u;
+    rt.scene.skyLayerHeight = 2u;
+    rt.scene.skySolidRgba.assign(16u, 90u);
+    rt.scene.skyAlphaRgba.assign(16u, 45u);
+    rt.sun.pitch = 135.0f;
+
+    EditorLight customLight;
+    customLight.className = "light_custom";
+    customLight.position[0] = 64.0f;
+    rt.customLights.push_back(customLight);
+
+    EditorModelDecoration dec;
+    dec.model = "progs/flame2.mdl";
+    rt.decorations.push_back(dec);
+
+    EditorParticleEmitterDef em;
+    em.name = "spark_emitter";
+    rt.particleEmitters.push_back(em);
+
+    if (!Check(rt.CreateTextureMaterials(instance, assets), "initial pool material creation"))
+    {
+        return false;
+    }
+
+    EditorTexture extTex;
+    extTex.name = "procedural/test_clay";
+    extTex.width = 2u;
+    extTex.height = 2u;
+    extTex.rgba.assign(16u, 128u);
+    extTex.isExternal = true;
+    out.extIdx = int32_t(rt.scene.textures.size());
+    rt.scene.textures.push_back(extTex);
+    EditorMaterialEmission extEm;
+    EditorSceneRuntime::CreatePoolMaterial(instance, rt.scene.textures.back(), out.extMat, extEm);
+    rt.textureMaterials.push_back(out.extMat);
+    rt.textureEmissions.push_back(extEm);
+    rt.textureIndexByName.emplace("procedural/test_clay", out.extIdx);
+
+    out.cutoutBacking = rt.overlayCache.GetCutoutBackingMaterial(instance);
+    QrVectorFieldCreateInfo vfInfo = {};
+    qrCreateVectorField(instance, &vfInfo, &out.vectorField);
+    rt.vectorFieldCache.emplace("smoke_vf", out.vectorField);
+
+    if (!Check(rt.UploadStaticGeometry(instance, assets, QrMaterial(999u)) &&
+                   rt.UploadWorldClusters(instance),
+               "initial scene upload"))
+    {
+        rt.DestroyGpuResources(instance);
+        return false;
+    }
+
+    out.wallMat = rt.textureMaterials[0];
+    out.flameMat = rt.textureMaterials[1];
+    out.skySolid = rt.skySolidMaterial;
+    out.skyAlpha = rt.skyAlphaMaterial;
+    const bool valid = out.wallMat != QR_NO_MATERIAL && out.flameMat != QR_NO_MATERIAL &&
+                       out.extMat != QR_NO_MATERIAL && out.skySolid != QR_NO_MATERIAL &&
+                       out.skyAlpha != QR_NO_MATERIAL && out.cutoutBacking != QR_NO_MATERIAL &&
+                       out.vectorField != QR_EMPTY_VECTOR_FIELD && !rt.emissiveLights.empty();
+    if (!Check(valid, "expected live GPU handles before suspend"))
+    {
+        rt.DestroyGpuResources(instance);
+        return false;
+    }
+    return true;
+}
+
+bool AllMaterialsDestroyed(const std::vector<QrMaterial> &materials)
+{
+    for (const QrMaterial mat : materials)
+    {
+        if (std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), mat) ==
+            g_destroyedTestMaterials.end())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifySuspendReleasedGpuHandles(const EditorSceneRuntime &rt,
+                                     const SuspendResumeHandles &before)
+{
+    const std::vector<QrMaterial> expectedDestroyed = {
+        before.wallMat,  before.flameMat, before.extMat,
+        before.skySolid, before.skyAlpha, before.cutoutBacking,
+    };
+    if (!Check(AllMaterialsDestroyed(expectedDestroyed),
+               "all GPU materials were not destroyed on ReleaseGpuResources"))
+    {
+        return false;
+    }
+
+    const bool vfDestroyed =
+        std::find(g_destroyedTestVectorFields.begin(), g_destroyedTestVectorFields.end(),
+                  before.vectorField) != g_destroyedTestVectorFields.end();
+    if (!Check(vfDestroyed && rt.vectorFieldCache.empty(),
+               "vector field handle was not destroyed on ReleaseGpuResources"))
+    {
+        return false;
+    }
+
+    bool slotsCleared = (rt.textureMaterials.size() == 3u &&
+                         rt.skySolidMaterial == QR_NO_MATERIAL &&
+                         rt.skyAlphaMaterial == QR_NO_MATERIAL);
+    for (const QrMaterial mat : rt.textureMaterials)
+    {
+        slotsCleared = slotsCleared && (mat == QR_NO_MATERIAL);
+    }
+    return Check(slotsCleared,
+                 "GPU handle slots were not cleared to QR_NO_MATERIAL on ReleaseGpuResources");
+}
+
+bool VerifySuspendPreservedCpuState(const EditorSceneRuntime &rt,
+                                    const SuspendResumeHandles &before)
+{
+    const bool texturesOk =
+        rt.scene.textures.size() == 3u && rt.scene.textures[2].isExternal &&
+        rt.TextureIndexByName("procedural/test_clay") == before.extIdx;
+    if (!Check(texturesOk, "ReleaseGpuResources mutated CPU textures or external indices"))
+    {
+        return false;
+    }
+
+    const bool collectionsOk = rt.customLights.size() == 1u && rt.decorations.size() == 1u &&
+                               rt.particleEmitters.size() == 1u &&
+                               rt.materials.IndexOf("textures/wall") >= 0;
+    const bool flagsOk =
+        Near(rt.sun.pitch, 135.0f) && rt.particlesDirty && rt.mediumVolumesDirty;
+    return Check(collectionsOk && flagsOk,
+                 "ReleaseGpuResources lost CPU session state or dirty flags");
+}
+
+bool VerifyResumeRestoredGpuState(const EditorSceneRuntime &rt, const SuspendResumeHandles &before)
+{
+    bool poolValid =
+        (rt.textureMaterials.size() == 3u && rt.textureMaterials[2] != before.extMat);
+    for (const QrMaterial mat : rt.textureMaterials)
+    {
+        poolValid = poolValid && (mat != QR_NO_MATERIAL);
+    }
+    if (!Check(poolValid, "restored pool materials invalid or external index shifted"))
+    {
+        return false;
+    }
+
+    if (!Check(rt.skySolidMaterial != QR_NO_MATERIAL && rt.skyAlphaMaterial != QR_NO_MATERIAL,
+               "scrolling sky materials not restored"))
+    {
+        return false;
+    }
+
+    return Check(g_recordedTracedUploads.size() >= 2u && !rt.emissiveLights.empty(),
+                 "static geometry or DTAL emissive lights not rebuilt on resume");
+}
+
+bool TestSceneRuntimeSuspendResumeGpuResources()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorSceneRuntime rt;
+    EditorAssetSource assets;
+    const QrInstance instance1 = reinterpret_cast<QrInstance>(uintptr_t(1));
+    SuspendResumeHandles before;
+    if (!PopulateSuspendResumeTestRuntime(rt, assets, instance1, before))
+    {
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    rt.ReleaseGpuResources(instance1);
+
+    if (!VerifySuspendReleasedGpuHandles(rt, before) ||
+        !VerifySuspendPreservedCpuState(rt, before))
+    {
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    const QrInstance instance2 = reinterpret_cast<QrInstance>(uintptr_t(2));
+    const bool resumed =
+        rt.RecreatePoolAndSkyMaterials(instance2, assets) &&
+        rt.UploadStaticGeometry(instance2, assets, QrMaterial(999u)) &&
+        rt.UploadWorldClusters(instance2);
+
+    const bool restoredOk =
+        Check(resumed, "RecreatePoolAndSkyMaterials / UploadStaticGeometry failed") &&
+        VerifyResumeRestoredGpuState(rt, before);
+
+    rt.DestroyGpuResources(instance2);
+    return restoredOk;
+}
+
+bool TestEditorUiSuspendResumeGpuResources()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorUi ui;
+    const QrInstance instance1 = reinterpret_cast<QrInstance>(uintptr_t(1));
+    std::string error;
+    if (!Check(ui.Initialize(nullptr, instance1, "", error),
+               ("EditorUi::Initialize failed: " + error).c_str()))
+    {
+        return false;
+    }
+
+    ImGuiContext *ctxBefore = ImGui::GetCurrentContext();
+    const ImTextureID texBefore = ImGui::GetIO().Fonts->TexRef.GetTexID();
+    if (!Check(ctxBefore != nullptr && texBefore != ImTextureID(0),
+               "EditorUi initial font TexID invalid"))
+    {
+        ui.Shutdown();
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    ui.ReleaseGpuResources();
+
+    const bool releasedOk =
+        Check(g_destroyedTestMaterials.size() == 1u &&
+                  uintptr_t(g_destroyedTestMaterials[0]) == uintptr_t(texBefore),
+              "EditorUi::ReleaseGpuResources did not destroy font atlas material") &&
+        Check(ImGui::GetCurrentContext() == ctxBefore,
+              "EditorUi::ReleaseGpuResources destroyed ImGuiContext") &&
+        Check(ImGui::GetIO().Fonts->TexRef.GetTexID() == ImTextureID(0),
+              "EditorUi::ReleaseGpuResources did not clear font TexID");
+
+    if (!releasedOk)
+    {
+        ui.Shutdown();
+        return false;
+    }
+
+    const QrInstance instance2 = reinterpret_cast<QrInstance>(uintptr_t(2));
+    const bool recreated = ui.RecreateGpuResources(instance2, error);
+    const ImTextureID texAfter = ImGui::GetIO().Fonts->TexRef.GetTexID();
+
+    ui.BeginFrame(1.0f / 60.0f, 1280u, 720u);
+    ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f));
+    ImGui::SetNextWindowSize(ImVec2(320.0f, 120.0f));
+    ImGui::Begin("SuspendResumeCheck");
+    ImGui::TextUnformatted("Resumed UI");
+    ImGui::End();
+    const bool endOk = ui.EndFrame(instance2, 1280u, 720u);
+    const bool drewFont =
+        !g_recordedRasterUploads.empty() &&
+        g_recordedRasterUploads[0].material == QrMaterial(uintptr_t(texAfter));
+
+    ui.Shutdown();
+    return Check(recreated, ("EditorUi::RecreateGpuResources failed: " + error).c_str()) &&
+           Check(texAfter != ImTextureID(0) && texAfter != texBefore,
+                 "EditorUi::RecreateGpuResources did not allocate new font TexID") &&
+           Check(endOk && drewFont, "EditorUi failed to render after RecreateGpuResources");
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -16694,6 +16991,8 @@ constexpr TestFn kTests[] = {
     TestPhysicsCollisionBoxesFieldAndHullBuilder,
     TestPhysicsCollisionWireframeClippedDraw,
     TestPhysicsCollisionHostAdapterAndFallbackProps,
+    TestSceneRuntimeSuspendResumeGpuResources,
+    TestEditorUiSuspendResumeGpuResources,
 };
 
 } // namespace

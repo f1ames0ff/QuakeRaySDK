@@ -3865,7 +3865,7 @@ void EditorApp::DrawSwitchModSubmenu()
 
 void EditorApp::DrawFilePlayMenuItem()
 {
-    const bool running = m_playProcess.handle != 0;
+    const bool running = m_playProcess.IsActive() || m_rendererSuspended;
     const bool canPlay = CanPlayCurrentLevel() && !running;
     const char *label = running ? "Play Level (Running...)" : "Play Level";
     if (ImGui::MenuItem(label, "Ctrl+P", false, canPlay))

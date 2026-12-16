@@ -42,16 +42,22 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <clocale>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <poll.h>
 #include <string_view>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -253,6 +259,39 @@ int LookupKeyText(XIC xic, XKeyEvent &keyEvent, char *outText, size_t maxBytes)
     return length;
 }
 
+unsigned long AllocX11Color(Display *display, int screen, unsigned short r, unsigned short g,
+                            unsigned short b, unsigned long fallback)
+{
+    XColor color = {};
+    color.red = r;
+    color.green = g;
+    color.blue = b;
+    color.flags = DoRed | DoGreen | DoBlue;
+    if (XAllocColor(display, DefaultColormap(display, screen), &color) != 0)
+    {
+        return color.pixel;
+    }
+    return fallback;
+}
+
+std::vector<std::string_view> SplitOverlayLines(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos <= text.size())
+    {
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos)
+        {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos));
+        pos = nl + 1u;
+    }
+    return lines;
+}
+
 } // namespace
 
 struct EditorWindow::Impl
@@ -277,6 +316,63 @@ struct EditorWindow::Impl
     bool pendingRepeat = false;
     unsigned int repeatKeycode = 0;
     std::string ownedClipboardText;
+    std::string pausedOverlayText;
+
+    void PaintPausedOverlay() const
+    {
+        if (display == nullptr || window == kX11None || pausedOverlayText.empty() ||
+            width == 0 || height == 0)
+        {
+            return;
+        }
+
+        GC gc = XCreateGC(display, window, 0, nullptr);
+        if (gc == nullptr)
+        {
+            return;
+        }
+
+        const int screen = DefaultScreen(display);
+        const unsigned long bg = AllocX11Color(display, screen, 0x1616, 0x1919, 0x2020,
+                                               BlackPixel(display, screen));
+        const unsigned long fg = AllocX11Color(display, screen, 0xD8D8, 0xDEDE, 0xE9E9,
+                                               WhitePixel(display, screen));
+        XSetForeground(display, gc, bg);
+        XFillRectangle(display, window, gc, 0, 0, width, height);
+
+        XFontStruct *font = XLoadQueryFont(display, "fixed");
+        if (font != nullptr)
+        {
+            XSetFont(display, gc, font->fid);
+        }
+
+        const int ascent = (font != nullptr) ? font->ascent : 12;
+        const int lineHeight = (font != nullptr) ? (font->ascent + font->descent + 8) : 20;
+        const std::vector<std::string_view> lines = SplitOverlayLines(pausedOverlayText);
+        const int totalHeight = int(lines.size()) * lineHeight;
+        int y = std::max(ascent + 8, (int(height) - totalHeight) / 2 + ascent);
+
+        XSetForeground(display, gc, fg);
+        for (const std::string_view line : lines)
+        {
+            if (!line.empty())
+            {
+                const int textW = (font != nullptr)
+                                      ? XTextWidth(font, line.data(), int(line.size()))
+                                      : int(line.size()) * 7;
+                const int x = std::max(8, (int(width) - textW) / 2);
+                XDrawString(display, window, gc, x, y, line.data(), int(line.size()));
+            }
+            y += lineHeight;
+        }
+
+        if (font != nullptr)
+        {
+            XFreeFont(display, font);
+        }
+        XFreeGC(display, gc);
+        XFlush(display);
+    }
 
     void HandleSelectionRequest(const XSelectionRequestEvent &req) const
     {
@@ -507,6 +603,10 @@ struct EditorWindow::Impl
         event.width = newWidth;
         event.height = newHeight;
         handler(event);
+        if (!pausedOverlayText.empty())
+        {
+            PaintPausedOverlay();
+        }
     }
 
     void EmitFocusEvent(const XFocusChangeEvent &focus, bool focused,
@@ -537,6 +637,13 @@ struct EditorWindow::Impl
 
         case ConfigureNotify:
             EmitConfigureEvent(xevent.xconfigure, handler);
+            break;
+
+        case Expose:
+            if (xevent.xexpose.count == 0 && !pausedOverlayText.empty())
+            {
+                PaintPausedOverlay();
+            }
             break;
 
         case MotionNotify:
@@ -718,6 +825,7 @@ void EditorWindow::Destroy()
     m_impl->atomIncr = kX11None;
     m_impl->atomClipProp = kX11None;
     m_impl->ownedClipboardText.clear();
+    m_impl->pausedOverlayText.clear();
 }
 
 bool EditorWindow::IsValid() const
@@ -737,6 +845,70 @@ void EditorWindow::PollEvents(const EventHandler &handler)
         XEvent xevent = {};
         XNextEvent(m_impl->display, &xevent);
         m_impl->DispatchEvent(xevent, handler);
+    }
+}
+
+void EditorWindow::WaitEventsOrProcess(const EditorChildProcess &process, uint32_t timeoutMs)
+{
+    if (!IsValid())
+    {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(std::min<uint32_t>(timeoutMs, 150u)));
+        return;
+    }
+
+    if (XPending(m_impl->display) > 0)
+    {
+        return;
+    }
+
+    struct pollfd fds[2] = {};
+    fds[0].fd = ConnectionNumber(m_impl->display);
+    fds[0].events = POLLIN;
+    nfds_t nfds = 1;
+
+    int pidFd = -1;
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    if (!process.directExited && process.handle > 0)
+    {
+        pidFd = int(syscall(SYS_pidfd_open, pid_t(process.handle), 0u));
+        if (pidFd >= 0)
+        {
+            fds[1].fd = pidFd;
+            fds[1].events = POLLIN;
+            nfds = 2;
+        }
+    }
+#else
+    (void)process;
+#endif
+
+    const int effectiveMs = (pidFd >= 0) ? int(std::min<uint32_t>(timeoutMs, 1000u))
+                                         : int(std::min<uint32_t>(timeoutMs, 150u));
+    (void)poll(fds, nfds, effectiveMs);
+    if (pidFd >= 0)
+    {
+        close(pidFd);
+    }
+}
+
+void EditorWindow::SetTitle(const char *title)
+{
+    if (!IsValid())
+    {
+        return;
+    }
+
+    XStoreName(m_impl->display, m_impl->window, title != nullptr ? title : "QuakeRay Editor");
+    XFlush(m_impl->display);
+}
+
+void EditorWindow::SetPausedOverlay(const char *message)
+{
+    m_impl->pausedOverlayText = (message != nullptr) ? message : "";
+    if (IsValid() && !m_impl->pausedOverlayText.empty())
+    {
+        m_impl->PaintPausedOverlay();
     }
 }
 
@@ -1020,7 +1192,7 @@ bool ReadPipeErrno(int fd, int &outErr)
 bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &outProcess,
                         std::string &outError)
 {
-    outProcess.handle = 0;
+    outProcess = EditorChildProcess{};
     if (launch.executable.empty() || access(launch.executable.c_str(), X_OK) != 0)
     {
         outError = "game executable not found or not executable: " + launch.executable;
@@ -1072,6 +1244,7 @@ bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &o
     if (pid == 0)
     {
         close(errPipe[0]);
+        (void)setpgid(0, 0);
         if (!launch.workingDirectory.empty() && chdir(launch.workingDirectory.c_str()) != 0)
         {
             ChildExecFailure(errPipe[1], errno);
@@ -1088,55 +1261,76 @@ bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &o
     }
 
     close(errPipe[1]);
+    (void)setpgid(pid, pid);
     int childErr = 0;
     if (ReadPipeErrno(errPipe[0], childErr))
     {
         int status = 0;
-        waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        {
+        }
         outError = "failed to start " + launch.executable + ": " + std::strerror(childErr);
         return false;
     }
 
     outProcess.handle = intptr_t(pid);
+    outProcess.groupHandle = intptr_t(pid);
+    outProcess.exitCode = 0;
+    outProcess.directExited = false;
     return true;
 }
 
 bool EditorIsProcessRunning(EditorChildProcess &process, int *outExitCode)
 {
-    if (process.handle == 0)
+    if (!process.IsActive())
     {
         return false;
     }
 
-    const pid_t pid = pid_t(process.handle);
-    int status = 0;
-    const pid_t waited = waitpid(pid, &status, WNOHANG);
-    if (waited == 0)
+    if (!process.directExited && process.handle != 0)
     {
-        return true;
+        const pid_t pid = pid_t(process.handle);
+        int status = 0;
+        const pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == 0 || (waited < 0 && errno == EINTR))
+        {
+            return true;
+        }
+
+        if (waited > 0 && WIFEXITED(status))
+        {
+            process.exitCode = WEXITSTATUS(status);
+        }
+        else if (waited > 0 && WIFSIGNALED(status))
+        {
+            process.exitCode = 128 + WTERMSIG(status);
+        }
+        else
+        {
+            process.exitCode = -1;
+        }
+        process.directExited = true;
+        process.handle = 0;
+    }
+
+    if (process.groupHandle > 0)
+    {
+        if (kill(-pid_t(process.groupHandle), 0) == 0 || errno == EPERM)
+        {
+            return true;
+        }
     }
 
     if (outExitCode != nullptr)
     {
-        if (waited > 0 && WIFEXITED(status))
-        {
-            *outExitCode = WEXITSTATUS(status);
-        }
-        else if (waited > 0 && WIFSIGNALED(status))
-        {
-            *outExitCode = 128 + WTERMSIG(status);
-        }
-        else
-        {
-            *outExitCode = -1;
-        }
+        *outExitCode = process.exitCode;
     }
 
-    process.handle = 0;
+    process = EditorChildProcess{};
     return false;
 }
 
 void EditorDetachProcess(EditorChildProcess &process)
 {
-    process.handle = 0;
+    process = EditorChildProcess{};
 }

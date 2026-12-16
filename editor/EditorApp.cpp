@@ -22,6 +22,7 @@
 #include <qray/physics.h>
 #endif
 
+#include "EditorAiWorkerClient.h"
 #include "EditorGizmo.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
@@ -466,7 +467,8 @@ void EditorApp::CloseFile(void *fileHandle, void *)
 
 bool EditorApp::CreateWindowInstance(int showCommand)
 {
-    return m_window.Create("QuakeRay Editor " QR_SDK_VERSION, 1280, 720, m_nativeInstance, showCommand);
+    return m_window.Create("QuakeRay Editor " QR_SDK_VERSION, 1280, 720, m_nativeInstance,
+                           showCommand);
 }
 
 bool EditorApp::CreateRenderer()
@@ -3398,7 +3400,7 @@ void EditorApp::Frame()
 
     ProcessDeferredSessionAction();
 
-    if (!m_running || m_playProcess.handle != 0)
+    if (!m_running || m_playProcess.IsActive() || m_rendererSuspended)
     {
         return;
     }
@@ -4006,7 +4008,8 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
     {
         SaveSessionToDisk();
     }
-    else if (key == EditorKey::P && CanPlayCurrentLevel() && m_playProcess.handle == 0)
+    else if (key == EditorKey::P && CanPlayCurrentLevel() && !m_playProcess.IsActive() &&
+             !m_rendererSuspended)
     {
         RequestPlayLevel();
     }
@@ -4282,7 +4285,7 @@ void EditorApp::HandleFocusEvent(bool focused)
 
 bool EditorApp::HandlePlayProcessEvent(const EditorEvent &event)
 {
-    if (m_playProcess.handle == 0)
+    if (!m_playProcess.IsActive() && !m_rendererSuspended)
     {
         return false;
     }
@@ -4298,6 +4301,14 @@ bool EditorApp::HandlePlayProcessEvent(const EditorEvent &event)
         {
             HandleFocusLost();
         }
+    }
+    else if (m_playProcess.IsActive() && event.type == EditorEventType::Key && event.down &&
+             !event.repeat && event.key == EditorKey::R && event.modifiers.ctrl &&
+             event.modifiers.shift)
+    {
+        EditorDetachProcess(m_playProcess);
+        PrintMessage("play level: detached by user request (Ctrl+Shift+R)", this);
+        Notify("detached from game, resuming editor");
     }
     return true;
 }
@@ -4321,6 +4332,11 @@ void EditorApp::HandleEvent(const EditorEvent &event)
 {
     if (event.type == EditorEventType::Close)
     {
+        if (m_rendererSuspended)
+        {
+            m_running = false;
+            return;
+        }
         RequestExit();
         return;
     }
@@ -12012,6 +12028,34 @@ std::string FormatLaunchLogLine(const EditorLaunchCommand &cmd)
     return line;
 }
 
+std::string DefaultEditorWindowTitle()
+{
+    return "QuakeRay Editor " QR_SDK_VERSION;
+}
+
+std::string PausedEditorWindowTitle(const std::string &level)
+{
+    std::string title = DefaultEditorWindowTitle() + " - Paused";
+    if (!level.empty())
+    {
+        title += " (Playing " + level + ")";
+    }
+    return title;
+}
+
+std::string PausedOverlayMessage(const std::string &level)
+{
+    std::string msg = "Game is running";
+    if (!level.empty())
+    {
+        msg += " (" + level + ")";
+    }
+    msg += " - QuakeRay Editor paused\n"
+           "GPU and VRAM released (0% GPU / 0 MB VRAM)\n"
+           "Close the game to resume automatically (Ctrl+Shift+R to force resume)";
+    return msg;
+}
+
 } // namespace
 
 bool EditorApp::CanPlayCurrentLevel() const
@@ -12021,7 +12065,7 @@ bool EditorApp::CanPlayCurrentLevel() const
 
 void EditorApp::RequestPlayLevel()
 {
-    if (!CanPlayCurrentLevel() || m_playProcess.handle != 0)
+    if (!CanPlayCurrentLevel() || m_playProcess.IsActive() || m_rendererSuspended)
     {
         return;
     }
@@ -12030,9 +12074,155 @@ void EditorApp::RequestPlayLevel()
     m_deferredActionFlag = false;
 }
 
+void EditorApp::SuspendRendererForPlay()
+{
+    if (m_rendererSuspended)
+    {
+        return;
+    }
+
+    CancelActiveViewportDrags();
+    ShutdownAiTextureGeneratorDialog();
+    CancelActiveEditorAiWorker();
+    FlushDeferredDestroyMaterials();
+    m_screenshotRequested = false;
+
+    m_previewMaterialBakes.Destroy(m_instance);
+    m_runtime.ReleaseGpuResources(m_instance);
+    m_ui.ReleaseGpuResources();
+
+    if (m_material != QR_NO_MATERIAL && m_instance != nullptr)
+    {
+        qrDestroyMaterial(m_instance, m_material);
+        m_material = QR_NO_MATERIAL;
+    }
+
+    if (m_instance != nullptr)
+    {
+        qrDestroyInstance(m_instance);
+        m_instance = nullptr;
+    }
+
+    m_rendererSuspended = true;
+    m_window.SetTitle(PausedEditorWindowTitle(m_sessionPaths.level).c_str());
+    m_window.SetPausedOverlay(PausedOverlayMessage(m_sessionPaths.level).c_str());
+    PrintMessage("play level: renderer suspended (GPU & VRAM released)", this);
+}
+
+bool EditorApp::ResumeRendererFromPlay()
+{
+    if (!m_rendererSuspended)
+    {
+        return true;
+    }
+
+    m_window.SetPausedOverlay(nullptr);
+    m_window.SetTitle(DefaultEditorWindowTitle().c_str());
+
+    if (!CreateRenderer() || !CreateMaterial())
+    {
+        m_running = false;
+        return false;
+    }
+
+    std::string uiError;
+    if (!m_ui.RecreateGpuResources(m_instance, uiError))
+    {
+        PrintMessage(("play level: ui restore failed: " + uiError).c_str(), this);
+        EditorShowError(&m_window, "QuakeRay Editor", uiError.c_str());
+        m_running = false;
+        return false;
+    }
+
+    if (m_sceneLoaded)
+    {
+        auto logFn = [this](const char *msg) { PrintMessage(msg, this); };
+        if (!m_runtime.RecreatePoolAndSkyMaterials(m_instance, m_assets, logFn) ||
+            !UploadStaticGeometry() || !UploadWorldClusters())
+        {
+            const std::string err = "failed to restore scene GPU resources after game exit";
+            PrintMessage(("play level: " + err).c_str(), this);
+            EditorShowError(&m_window, "QuakeRay Editor", err.c_str());
+            m_running = false;
+            return false;
+        }
+    }
+
+    m_rendererSuspended = false;
+    std::fill(std::begin(m_keys), std::end(m_keys), false);
+    m_hasFocus = m_window.HasFocus();
+    EditorEvent focusEvent = {};
+    focusEvent.type = EditorEventType::Focus;
+    focusEvent.down = m_hasFocus;
+    m_ui.HandleEvent(focusEvent);
+    m_lastFrameTime = std::chrono::steady_clock::now();
+    PrintMessage("play level: renderer restored", this);
+    return true;
+}
+
+bool EditorApp::TryResumeRendererAfterPlay()
+{
+    if (!m_rendererSuspended)
+    {
+        return true;
+    }
+
+    uint32_t width = 0;
+    uint32_t height = 0;
+    m_window.GetClientSize(width, height);
+    if (width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    return ResumeRendererFromPlay();
+}
+
+bool EditorApp::PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::string &outLogLine,
+                                       std::string &outError) const
+{
+    EditorPlayLevelRequest req;
+    req.executableDir = EditorExecutableDirectory();
+    req.gameExecutable = ToAbsoluteNormalizedPath(m_gameExecutableOverride);
+    req.gameDir = ToAbsoluteNormalizedPath(m_gamePath);
+    req.scenePath = ToAbsoluteNormalizedPath(m_scenePath);
+    req.levelName = m_sessionPaths.level;
+    req.shaderFolder = ToAbsoluteNormalizedPath(m_shaderFolder);
+    req.blueNoisePath = ToAbsoluteNormalizedPath(m_blueNoisePath);
+    req.waterNormalPath = ToAbsoluteNormalizedPath(m_waterNormalPath);
+    req.materialsPath = ToAbsoluteNormalizedPath(m_sessionPaths.materials);
+    req.lightsPath = ToAbsoluteNormalizedPath(m_sessionPaths.lights);
+    req.modelsPath = ToAbsoluteNormalizedPath(m_sessionPaths.models);
+    req.configPath = ToAbsoluteNormalizedPath(ResolveSystemConfigPath());
+    req.multiplayer = m_multiplayerMode;
+
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    EditorLaunchCommand cmd;
+    const bool hasCustomBuilder = (adapter != nullptr && adapter->buildPlayLevelCommand != nullptr);
+    const bool built = hasCustomBuilder ? adapter->buildPlayLevelCommand(req, cmd, outError)
+                                        : BuildDefaultPlayLevelCommand(req, cmd, outError);
+    if (!built)
+    {
+        return false;
+    }
+    if (!IsPlayableExecutableFile(cmd.executable))
+    {
+        outError = "game executable not found or not executable: " + cmd.executable;
+        return false;
+    }
+
+    outLogLine = FormatLaunchLogLine(cmd);
+    outLaunch = {};
+    outLaunch.executable = std::move(cmd.executable);
+    outLaunch.workingDirectory = std::move(cmd.workingDirectory);
+    outLaunch.arguments = std::move(cmd.arguments);
+    outLaunch.envOverrides = std::move(cmd.envOverrides);
+    return true;
+}
+
 bool EditorApp::PlayLevelNow()
 {
-    if (!CanPlayCurrentLevel() || m_playProcess.handle != 0)
+    if (!CanPlayCurrentLevel() || m_playProcess.IsActive() || m_rendererSuspended)
     {
         return false;
     }
@@ -12051,29 +12241,10 @@ bool EditorApp::PlayLevelNow()
         return false;
     }
 
-    EditorPlayLevelRequest req;
-    req.executableDir = EditorExecutableDirectory();
-    req.gameExecutable = ToAbsoluteNormalizedPath(m_gameExecutableOverride);
-    req.gameDir = ToAbsoluteNormalizedPath(m_gamePath);
-    req.scenePath = ToAbsoluteNormalizedPath(m_scenePath);
-    req.levelName = m_sessionPaths.level;
-    req.shaderFolder = ToAbsoluteNormalizedPath(m_shaderFolder);
-    req.blueNoisePath = ToAbsoluteNormalizedPath(m_blueNoisePath);
-    req.waterNormalPath = ToAbsoluteNormalizedPath(m_waterNormalPath);
-    req.materialsPath = ToAbsoluteNormalizedPath(m_sessionPaths.materials);
-    req.lightsPath = ToAbsoluteNormalizedPath(m_sessionPaths.lights);
-    req.modelsPath = ToAbsoluteNormalizedPath(m_sessionPaths.models);
-    req.configPath = ToAbsoluteNormalizedPath(ResolveSystemConfigPath());
-    req.multiplayer = m_multiplayerMode;
-
-    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
-    EditorLaunchCommand cmd;
+    EditorProcessLaunch procLaunch;
+    std::string logLine;
     std::string error;
-    const bool built =
-        (adapter != nullptr && adapter->buildPlayLevelCommand != nullptr)
-            ? adapter->buildPlayLevelCommand(req, cmd, error)
-            : BuildDefaultPlayLevelCommand(req, cmd, error);
-    if (!built)
+    if (!PreparePlayLevelLaunch(procLaunch, logLine, error))
     {
         PrintMessage(("play level: " + error).c_str(), this);
         Notify(error);
@@ -12082,15 +12253,11 @@ bool EditorApp::PlayLevelNow()
 
     m_window.SetMouseCapture(false);
     SetCursorMode(true);
+    SuspendRendererForPlay();
 
-    const std::string logLine = FormatLaunchLogLine(cmd);
-    EditorProcessLaunch procLaunch;
-    procLaunch.executable = cmd.executable;
-    procLaunch.workingDirectory = cmd.workingDirectory;
-    procLaunch.arguments = std::move(cmd.arguments);
-    procLaunch.envOverrides = std::move(cmd.envOverrides);
     if (!EditorSpawnProcess(procLaunch, m_playProcess, error))
     {
+        TryResumeRendererAfterPlay();
         PrintMessage(("play level: " + error).c_str(), this);
         Notify(error);
         return false;
@@ -12103,7 +12270,7 @@ bool EditorApp::PlayLevelNow()
 
 bool EditorApp::PollPlayProcess()
 {
-    if (m_playProcess.handle == 0)
+    if (!m_playProcess.IsActive())
     {
         return false;
     }
@@ -13479,6 +13646,41 @@ void EditorApp::AdvanceRenderedFrameCount()
     }
 }
 
+bool EditorApp::StepMainLoopIteration()
+{
+    m_window.PollEvents([this](const EditorEvent &event) { HandleEvent(event); });
+
+    if (!m_running || m_window.QuitRequested())
+    {
+        return false;
+    }
+
+    if (PollPlayProcess())
+    {
+        m_window.WaitEventsOrProcess(m_playProcess, 500u);
+        m_lastFrameTime = std::chrono::steady_clock::now();
+        m_fpsCounter.Reset();
+        return true;
+    }
+
+    if (m_rendererSuspended)
+    {
+        if (!TryResumeRendererAfterPlay())
+        {
+            m_window.WaitEventsOrProcess(m_playProcess, 200u);
+            m_lastFrameTime = std::chrono::steady_clock::now();
+            return true;
+        }
+        if (!m_running)
+        {
+            return false;
+        }
+    }
+
+    Frame();
+    return true;
+}
+
 int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 {
     m_startTime = std::chrono::steady_clock::now();
@@ -13554,22 +13756,10 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 
     while (m_running && !m_window.QuitRequested())
     {
-        m_window.PollEvents([this](const EditorEvent &event) { HandleEvent(event); });
-
-        if (!m_running || m_window.QuitRequested())
+        if (!StepMainLoopIteration())
         {
             break;
         }
-
-        if (PollPlayProcess())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            m_lastFrameTime = std::chrono::steady_clock::now();
-            m_fpsCounter.Reset();
-            continue;
-        }
-
-        Frame();
     }
 
     Shutdown();
@@ -13579,6 +13769,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 
 void EditorApp::Shutdown()
 {
+    m_window.SetPausedOverlay(nullptr);
     ShutdownAiTextureGeneratorDialog();
     FlushDeferredDestroyMaterials();
     EditorDetachProcess(m_playProcess);

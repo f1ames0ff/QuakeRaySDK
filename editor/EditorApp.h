@@ -880,8 +880,14 @@ private:
     void DrawFilePlayMenuItem();
     bool CanPlayCurrentLevel() const;
     void RequestPlayLevel();
+    bool PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::string &outLogLine,
+                                std::string &outError) const;
     bool PlayLevelNow();
     bool PollPlayProcess();
+    void SuspendRendererForPlay();
+    bool TryResumeRendererAfterPlay();
+    bool ResumeRendererFromPlay();
+    bool StepMainLoopIteration();
     void ApplyBaselineCapture();
     bool HasUnsavedEditorChanges() const;
     bool IsUndoGestureInProgress() const;
@@ -1006,6 +1012,7 @@ private:
     std::string m_waterNormalPath;
     std::string m_fontPath;
     EditorChildProcess m_playProcess;
+    bool m_rendererSuspended = false;
     // --tab opens one panel tab on the first frame. A script cannot click a tab without knowing
     // where ImGui laid it out, so it names the tab it wants instead.
     std::string m_initialTab;

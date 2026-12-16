@@ -232,6 +232,25 @@ if(QR_BUILD_TESTS)
             VERBATIM)
     endif()
     add_test(NAME qray_editor_multiselect_tests COMMAND qray_editor_multiselect_tests)
+
+    if(WIN32)
+        add_executable(qray_editor_platform_tests
+            EditorPlatformTests.cpp
+            EditorPlatformWin32.cpp)
+        target_compile_definitions(qray_editor_platform_tests PRIVATE QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_editor_platform_tests PRIVATE user32 gdi32 shell32 advapi32)
+    else()
+        add_executable(qray_editor_platform_tests
+            EditorPlatformTests.cpp
+            EditorPlatformX11.cpp)
+        target_compile_definitions(qray_editor_platform_tests PRIVATE QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_editor_platform_tests PRIVATE X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    target_compile_features(qray_editor_platform_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_editor_platform_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Include")
+    add_test(NAME qray_editor_platform_tests COMMAND qray_editor_platform_tests)
 endif()
 
 set(QR_EDITOR_BLUE_NOISE_FILE "")

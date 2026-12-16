@@ -1355,6 +1355,23 @@ QrGeometryPassThroughType EditorSceneRuntime::PassThroughTypeForSurface(EditorSu
     }
 }
 
+uint32_t EditorSceneRuntime::PopulatePoolMaterials(QrInstance instance)
+{
+    textureMaterials.assign(scene.textures.size(), QR_NO_MATERIAL);
+    textureEmissions.assign(scene.textures.size(), EditorMaterialEmission{});
+
+    uint32_t created = 0;
+    for (size_t i = 0; i < scene.textures.size(); i++)
+    {
+        if (CreatePoolMaterial(instance, scene.textures[i], textureMaterials[i],
+                               textureEmissions[i]))
+        {
+            created++;
+        }
+    }
+    return created;
+}
+
 bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
                                                 const EditorAssetSource &assets,
                                                 const EditorRuntimeLogFn &log)
@@ -1368,9 +1385,6 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
     dynamicMaterialBakes.Destroy(instance);
     m_dynamicMaterialCache.clear();
     DestroyPoolMaterials(instance);
-
-    textureMaterials.assign(scene.textures.size(), QR_NO_MATERIAL);
-    textureEmissions.assign(scene.textures.size(), EditorMaterialEmission{});
 
     for (size_t i = 0; i < scene.textures.size(); i++)
     {
@@ -1389,18 +1403,39 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
         }
     }
 
-    uint32_t created = 0;
-    for (size_t i = 0; i < scene.textures.size(); i++)
+    const uint32_t created = PopulatePoolMaterials(instance);
+    CreateScrollingSkyMaterials(instance, assets, log);
+    EmitLog(log, "texture materials: " + std::to_string(created) + "/" +
+                     std::to_string(scene.textures.size()));
+    return true;
+}
+
+bool EditorSceneRuntime::RecreatePoolAndSkyMaterials(QrInstance instance,
+                                                     const EditorAssetSource &assets,
+                                                     const EditorRuntimeLogFn &log)
+{
+    if (instance == nullptr)
     {
-        if (CreatePoolMaterial(instance, scene.textures[i], textureMaterials[i],
-                               textureEmissions[i]))
+        return false;
+    }
+
+    materialBakes.Destroy(instance);
+    dynamicMaterialBakes.Destroy(instance);
+    m_dynamicMaterialCache.clear();
+    DestroyOverlayMaterials(instance);
+    DestroySkyMaterials(instance);
+    for (QrMaterial &material : textureMaterials)
+    {
+        if (material != QR_NO_MATERIAL)
         {
-            created++;
+            qrDestroyMaterial(instance, material);
+            material = QR_NO_MATERIAL;
         }
     }
 
+    const uint32_t created = PopulatePoolMaterials(instance);
     CreateScrollingSkyMaterials(instance, assets, log);
-    EmitLog(log, "texture materials: " + std::to_string(created) + "/" +
+    EmitLog(log, "texture materials restored: " + std::to_string(created) + "/" +
                      std::to_string(scene.textures.size()));
     return true;
 }
@@ -4443,6 +4478,66 @@ void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
     vectorFieldCache.clear();
 }
 
+void EditorSceneRuntime::ClearTransientGpuCaches()
+{
+    emissiveLights.clear();
+    m_dynamicMaterialCache.clear();
+    m_uploadedForceRasterizedAliasIds.clear();
+    m_forceRasterizedBatches.clear();
+    particlesDirty = true;
+    mediumVolumesDirty = true;
+}
+
+void EditorSceneRuntime::ResetDerivedGpuHandles()
+{
+    vectorFieldCache.clear();
+    materialBakes = EditorMaterialBakes{};
+    dynamicMaterialBakes = EditorMaterialBakes{};
+    overlayCache.ResetHandlesOnly();
+    skySolidMaterial = QR_NO_MATERIAL;
+    skyAlphaMaterial = QR_NO_MATERIAL;
+    hasSkybox = false;
+    for (int i = 0; i < 6; i++)
+    {
+        skyboxMaterials[i] = QR_NO_MATERIAL;
+        skyboxWidths[i] = 0u;
+        skyboxHeights[i] = 0u;
+    }
+    ClearTransientGpuCaches();
+}
+
+void EditorSceneRuntime::ReleaseGpuResources(QrInstance instance)
+{
+    DestroyVectorFields(instance);
+    if (instance != nullptr)
+    {
+        if (qrBeginStaticGeometries(instance) == QR_SUCCESS)
+        {
+            qrSubmitStaticGeometries(instance);
+        }
+        QrClusterSkyVisibilityUploadInfo emptySkyVis = {};
+        qrUploadClusterSkyVisibility(instance, &emptySkyVis);
+        materialBakes.Destroy(instance);
+        dynamicMaterialBakes.Destroy(instance);
+        for (QrMaterial &material : textureMaterials)
+        {
+            if (material != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(instance, material);
+                material = QR_NO_MATERIAL;
+            }
+        }
+        DestroySkyMaterials(instance);
+        DestroyOverlayMaterials(instance);
+        ClearTransientGpuCaches();
+    }
+    else
+    {
+        ResetDerivedGpuHandles();
+        std::fill(textureMaterials.begin(), textureMaterials.end(), QR_NO_MATERIAL);
+    }
+}
+
 void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
 {
     DestroyVectorFields(instance);
@@ -4465,7 +4560,7 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
         ResetGpuHandlesOnly();
     }
 
-    emissiveLights.clear();
+    ClearTransientGpuCaches();
     generatedLightBases.clear();
     emitterLightOverrides.clear();
     customLights.clear();
@@ -4478,12 +4573,7 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     levelEffectsRuntime.Reset();
     particleEmitters.clear();
     vectorFields.clear();
-    particlesDirty = true;
     resolvedMediumVolumes.clear();
-    mediumVolumesDirty = true;
-    m_dynamicMaterialCache.clear();
-    m_uploadedForceRasterizedAliasIds.clear();
-    m_forceRasterizedBatches.clear();
     m_activeDocIndex = {};
     m_baseDocIndex = {};
     decorations.clear();
@@ -4503,26 +4593,11 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
 
 void EditorSceneRuntime::ResetGpuHandlesOnly()
 {
-    vectorFieldCache.clear();
-    materialBakes = EditorMaterialBakes{};
-    dynamicMaterialBakes = EditorMaterialBakes{};
+    ResetDerivedGpuHandles();
     textureMaterials.clear();
     textureEmissions.clear();
     textureIndexByName.clear();
     missingExternalTextures.clear();
-    m_dynamicMaterialCache.clear();
-    m_uploadedForceRasterizedAliasIds.clear();
-    m_forceRasterizedBatches.clear();
-    overlayCache.ResetHandlesOnly();
-    skySolidMaterial = QR_NO_MATERIAL;
-    skyAlphaMaterial = QR_NO_MATERIAL;
-    hasSkybox = false;
-    for (int i = 0; i < 6; i++)
-    {
-        skyboxMaterials[i] = QR_NO_MATERIAL;
-        skyboxWidths[i] = 0u;
-        skyboxHeights[i] = 0u;
-    }
 }
 
 namespace

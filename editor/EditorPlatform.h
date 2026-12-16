@@ -108,6 +108,16 @@ struct EditorSurfaceStorage
 #endif
 };
 
+struct EditorChildProcess
+{
+    intptr_t handle = 0;       // Direct child PID (POSIX) or process HANDLE (Win32)
+    intptr_t groupHandle = 0;  // Process group PGID (POSIX) or Job Object HANDLE (Win32)
+    int32_t exitCode = 0;      // Exit code captured when direct child exits
+    bool directExited = false; // True once direct child exited while group is still active
+
+    bool IsActive() const { return handle != 0 || groupHandle != 0; }
+};
+
 class EditorWindow
 {
 public:
@@ -125,9 +135,12 @@ public:
     bool IsValid() const;
 
     void PollEvents(const EventHandler &handler);
+    void WaitEventsOrProcess(const EditorChildProcess &process, uint32_t timeoutMs);
     bool QuitRequested() const;
     int ExitCode() const;
 
+    void SetTitle(const char *title);
+    void SetPausedOverlay(const char *message);
     void GetClientSize(uint32_t &outWidth, uint32_t &outHeight) const;
     void GetCursorPosition(float &outX, float &outY) const;
     bool WarpCursorToCenter(int32_t &outX, int32_t &outY);
@@ -156,11 +169,6 @@ struct EditorProcessLaunch
     std::string workingDirectory;
     std::vector<std::string> arguments;
     std::vector<std::pair<std::string, std::string>> envOverrides;
-};
-
-struct EditorChildProcess
-{
-    intptr_t handle = 0;
 };
 
 bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &outProcess,
