@@ -2090,6 +2090,12 @@ void DrawSystemIndirectGiSection(EditorRenderSettings &s, const EditorRenderSett
     }
     ResetIfClicked(s.restir, b.restir, &restirReset);
 
+    bool adaptReset = false;
+    EditorGuiCheckbox("rt_restir_adaptive", &s.restirAdaptive,
+                      { s.restirAdaptive != b.restirAdaptive, s.restir > 0.0f, nullptr, nullptr,
+                        &adaptReset });
+    ResetIfClicked(s.restirAdaptive, b.restirAdaptive, &adaptReset);
+
     int32_t cand = std::clamp(int32_t(std::lround(s.restirCandidates)), 1, 64);
     bool candReset = false;
     if (EditorGuiSliderInt("rt_restir_candidates", &cand, 1, 64,
@@ -2509,6 +2515,12 @@ void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettin
         s.restir = restirOn ? 1.0f : 0.0f;
     }
     ResetIfClicked(s.restir, b.restir, &restirReset);
+
+    bool adaptReset = false;
+    EditorGuiCheckbox("rt_restir_adaptive", &s.restirAdaptive,
+                      { s.restirAdaptive != b.restirAdaptive, s.restir > 0.0f, nullptr, nullptr,
+                        &adaptReset });
+    ResetIfClicked(s.restirAdaptive, b.restirAdaptive, &adaptReset);
 
     const FloatSettingRow rows[] = {
         { "rt_brightness", &s.brightness, b.brightness, 0.1f, 4.0f, "%.2f" },
@@ -4495,7 +4507,17 @@ void EditorApp::DrawPanelActionBar(bool isLightEditor)
         m_sessionDirty = true;
     }
 
+    const float torchRowStartX = ImGui::GetCursorPosX();
+    const float torchRowAvailW = EditorGuiRowAvailWidth();
     EditorGuiCheckbox("editor.torch_mode", &m_torchMode, { m_torchMode, true });
+    const float camBtnSize = EditorGuiIconButtonSize();
+    ImGui::SameLine(torchRowStartX + torchRowAvailW - camBtnSize);
+    if (EditorGuiCameraButton("##editor_screenshot",
+                              "Save editor screenshot to screenshots/ folder (PNG)",
+                              m_instance != nullptr))
+    {
+        RequestInteractiveScreenshot();
+    }
 
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float btnW = (ImGui::GetContentRegionAvail().x - spacing * 3.0f) * 0.25f;

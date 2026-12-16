@@ -434,6 +434,23 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     return q2MakeRestirShadeParamsFull(surf, metallic, toViewerDir, cluster, false);
 }
 
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS 4u
+
+bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+{
+    if (globalUniform.restirParams.x < 2u ||
+        q2LightGridOffsets[0] == 0u ||
+        gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return false;
+    }
+    if (q2HasLightGridTail(uint(gridCell)))
+    {
+        return false;
+    }
+    return q2GetLightGridCount(gridCell) <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS;
+}
+
 bool q2RestirSunAvailable()
 {
     return globalUniform.directionalLightExists != 0u;

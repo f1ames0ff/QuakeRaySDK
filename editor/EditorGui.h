@@ -71,6 +71,9 @@ float EditorGuiScale();
 // Returns the DPI-scaled square size for icon action buttons matching widget frame height.
 float EditorGuiIconButtonSize();
 
+// Draws a DPI-scaled square icon button with a vector camera glyph (for viewport screenshots).
+bool EditorGuiCameraButton(const char *id, const char *tooltip = nullptr, bool enabled = true);
+
 // Computes a button width guaranteed to fit `label` with symmetric horizontal padding.
 float EditorGuiFitButtonWidth(const char *label, float minUnscaledWidth = 0.0f);
 

@@ -368,6 +368,9 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Cascaded GPU light grid for direct and indirect sampling." },
     { "rt_restir", "Direct ReSTIR",
       "Temporal and spatial direct-light ReSTIR resampling." },
+    { "rt_restir_adaptive", "Adaptive ReSTIR",
+      "Automatically use multi-sample NEE in simple areas (up to 4 local lights) for softer "
+      "penumbrae while keeping Direct ReSTIR in dense multi-light rooms." },
     { "rt_brightness", "Global Brightness",
       "Overall world illumination brightness multiplier." },
     { "rt_globallight_mult", "Global Light Mult",

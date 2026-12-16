@@ -4401,6 +4401,138 @@ bool CheckScenario16cIndoorCandidateScaling(SmokeHarness &h)
            h.RunFramesAndCapture(2u, indoorEye, &illumBase, kWidth, kHeight, false, uploadDenseIndoor, restoreImg);
 }
 
+bool CheckScenario16dSparseRoomCase(SmokeHarness &h, const QrDrawFrameIlluminationParams &illumBase)
+{
+    const float indoorEye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadSparseLights = [&](uint32_t) -> bool {
+        const float pos0[3] = { -1.2f, 3.2f, 2.5f };
+        const float pos1[3] = {  1.2f, 4.8f, 2.5f };
+        const float col0[3] = { 3.2f, 2.8f, 2.4f };
+        const float col1[3] = { 2.4f, 2.8f, 3.4f };
+        return UploadSpherical(h.Instance(), 9980ull, pos0, col0, 0.22f) &&
+               UploadSpherical(h.Instance(), 9981ull, pos1, col1, 0.22f);
+    };
+
+    QrDrawFrameIlluminationParams illumNee = illumBase;
+    illumNee.restirEnabled = QR_FALSE;
+    illumNee.restirAdaptive = 0u;
+    illumNee.neeLightSamples = 2u;
+
+    QrDrawFrameIlluminationParams illumForced = illumBase;
+    illumForced.restirEnabled = QR_TRUE;
+    illumForced.restirAdaptive = 0u;
+    illumForced.neeLightSamples = 2u;
+
+    QrDrawFrameIlluminationParams illumAdapt = illumBase;
+    illumAdapt.restirEnabled = QR_TRUE;
+    illumAdapt.restirAdaptive = 1u;
+    illumAdapt.neeLightSamples = 2u;
+
+    QrFrameStats stNee{}, stForced{}, stAdapt{};
+    Rgba16fImage imgNee, imgAdapt;
+    h.SetSuppressAutoEyeJitter(true);
+    const bool ok =
+        h.CollectRayStats(indoorEye, &illumNee, false, uploadSparseLights, stNee) &&
+        h.CollectRayStats(indoorEye, &illumForced, false, uploadSparseLights, stForced) &&
+        h.CollectRayStats(indoorEye, &illumAdapt, false, uploadSparseLights, stAdapt) &&
+        h.RunFramesAndCapture(10u, indoorEye, &illumNee, kWidth, kHeight, false, uploadSparseLights, imgNee) &&
+        h.RunFramesAndCapture(10u, indoorEye, &illumAdapt, kWidth, kHeight, false, uploadSparseLights, imgAdapt);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sNee = AnalyzeRoi(imgNee, 140u, 220u, 500u, 330u);
+    const RoiStats sAdapt = AnalyzeRoi(imgAdapt, 140u, 220u, 500u, 330u);
+    const double relErr = std::fabs(sAdapt.meanLum - sNee.meanLum) / std::max(sNee.meanLum, 1e-4);
+    const uint32_t dNee = stNee.raysPerCategory[3];
+    const uint32_t dForced = stForced.raysPerCategory[3];
+    const uint32_t dAdapt = stAdapt.raysPerCategory[3];
+    std::printf("Scenario 16d (Sparse 2-Light): shadowDirect nee=%u forcedRestir=%u adapt=%u | "
+                "lum nee=%.4f adapt=%.4f relErr=%.1f%%\n",
+                dNee, dForced, dAdapt, sNee.meanLum, sAdapt.meanLum, relErr * 100.0);
+
+    return Require(dNee > 0u && dForced > 0u && dAdapt > uint32_t(double(dForced) * 1.40),
+                   "Scenario 16d Adaptive ReSTIR switches sparse <=4-light cells to multi-sample NEE") &&
+           Require(sAdapt.nonFiniteCount == 0u && sNee.meanLum > 0.05 && relErr < 0.04,
+                   "Scenario 16d Adaptive ReSTIR sparse-room luminance matches NEE cleanly");
+}
+
+bool CheckScenario16dDenseRoomCase(SmokeHarness &h, const QrDrawFrameIlluminationParams &illumBase)
+{
+    const float indoorEye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadDenseLights12 = [&](uint32_t) -> bool {
+        const float col[3] = { 1.4f, 1.3f, 1.2f };
+        for (uint32_t i = 0u; i < 12u; i++)
+        {
+            const float x = -2.1f + 1.4f * float(i % 4u);
+            const float y = 2.4f + 1.4f * float(i / 4u);
+            const float pos[3] = { x, y, 2.5f };
+            if (!UploadSpherical(h.Instance(), 9985ull + i, pos, col, 0.18f))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    QrDrawFrameIlluminationParams illumNee = illumBase;
+    illumNee.restirEnabled = QR_FALSE;
+    illumNee.restirAdaptive = 0u;
+    illumNee.neeLightSamples = 2u;
+
+    QrDrawFrameIlluminationParams illumForced = illumBase;
+    illumForced.restirEnabled = QR_TRUE;
+    illumForced.restirAdaptive = 0u;
+    illumForced.neeLightSamples = 2u;
+
+    QrDrawFrameIlluminationParams illumAdapt = illumBase;
+    illumAdapt.restirEnabled = QR_TRUE;
+    illumAdapt.restirAdaptive = 1u;
+    illumAdapt.neeLightSamples = 2u;
+
+    QrFrameStats stNee{}, stForced{}, stAdapt{};
+    Rgba16fImage imgNee, imgAdapt;
+    h.SetSuppressAutoEyeJitter(true);
+    const bool ok =
+        h.CollectRayStats(indoorEye, &illumNee, false, uploadDenseLights12, stNee) &&
+        h.CollectRayStats(indoorEye, &illumForced, false, uploadDenseLights12, stForced) &&
+        h.CollectRayStats(indoorEye, &illumAdapt, false, uploadDenseLights12, stAdapt) &&
+        h.RunFramesAndCapture(10u, indoorEye, &illumNee, kWidth, kHeight, false, uploadDenseLights12, imgNee) &&
+        h.RunFramesAndCapture(12u, indoorEye, &illumAdapt, kWidth, kHeight, false, uploadDenseLights12, imgAdapt);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sNee = AnalyzeRoi(imgNee, 140u, 220u, 500u, 330u);
+    const RoiStats sAdapt = AnalyzeRoi(imgAdapt, 140u, 220u, 500u, 330u);
+    const double relErr = std::fabs(sAdapt.meanLum - sNee.meanLum) / std::max(sNee.meanLum, 1e-4);
+    const uint32_t dNee = stNee.raysPerCategory[3];
+    const uint32_t dForced = stForced.raysPerCategory[3];
+    const uint32_t dAdapt = stAdapt.raysPerCategory[3];
+    std::printf("Scenario 16d (Dense 12-Light): shadowDirect nee=%u forcedRestir=%u adapt=%u (%.1f%%) | "
+                "lum nee=%.4f adapt=%.4f relErr=%.1f%%\n",
+                dNee, dForced, dAdapt, 100.0 * double(dAdapt) / std::max(double(dNee), 1.0),
+                sNee.meanLum, sAdapt.meanLum, relErr * 100.0);
+
+    return Require(dNee > 0u && dForced > 0u && dAdapt < uint32_t(double(dNee) * 0.92),
+                   "Scenario 16d Adaptive ReSTIR cuts direct shadow rays vs 2-sample NEE in dense >4-light rooms") &&
+           Require(std::fabs(double(dAdapt) - double(dForced)) <= double(dForced) * 0.03,
+                   "Scenario 16d Adaptive ReSTIR matches forced Direct ReSTIR ray path in dense >4-light cells") &&
+           Require(sAdapt.nonFiniteCount == 0u && sNee.meanLum > 0.05 && relErr < 0.06,
+                   "Scenario 16d Adaptive ReSTIR dense-room luminance stays unbiased vs NEE");
+}
+
+bool CheckScenario16dAdaptiveRestirSparseVsDense(SmokeHarness &h)
+{
+    const QrDrawFrameIlluminationParams illumBase = MakeW36FullStackIllum(h, 1u);
+    return CheckScenario16dSparseRoomCase(h, illumBase) &&
+           CheckScenario16dDenseRoomCase(h, illumBase);
+}
+
 bool RunScenario16DirectRestirVisSpatialSun(SmokeHarness &h)
 {
     return CheckScenario16aCase(h, 0.0f, false) &&
@@ -4413,6 +4545,7 @@ bool RunScenario16DirectRestirVisSpatialSun(SmokeHarness &h)
            CheckScenario16bSunContactAndBudget(h) &&
            CheckScenario16cHighResDirectTiming(h) &&
            CheckScenario16cIndoorCandidateScaling(h) &&
+           CheckScenario16dAdaptiveRestirSparseVsDense(h) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 16 zero Vulkan/NVRHI validation errors");
 }

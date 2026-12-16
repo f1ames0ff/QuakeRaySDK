@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 #include "EditorSession.h"
 #include "Scene.h"
@@ -508,6 +509,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;
+    out.illumination.restirAdaptive = settings.restirAdaptive ? 1u : 0u;
     out.illumination.restirCandidates = uint32_t(Clamp(settings.restirCandidates, 1.0f, 64.0f));
     out.illumination.giBounceRays = Clamp(settings.giLevel, 0.0f, 2.0f);
     out.illumination.denoiserEnabled = settings.denoiser > 0.0f;
@@ -1277,6 +1279,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
         { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_adaptive", &EditorRenderSettings::restirAdaptive },
         { "rt_restir_gi", &EditorRenderSettings::restirGi },
         { "rt_light_volume", &EditorRenderSettings::lightVolume },
         { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
@@ -1552,6 +1555,7 @@ void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRe
     dst.levelLights = src.levelLights;
     dst.lightGrid = src.lightGrid;
     dst.restir = src.restir;
+    dst.restirAdaptive = src.restirAdaptive;
     dst.brightness = src.brightness;
     dst.globalLightMult = src.globalLightMult;
     dst.emissionMapBoost = src.emissionMapBoost;
@@ -1676,4 +1680,59 @@ void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderS
     dst.fogEnabled = src.fogEnabled;
     std::copy_n(src.fogColor, 3, dst.fogColor);
     dst.fogDensity = src.fogDensity;
+}
+
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag)
+{
+    std::filesystem::path dir("screenshots");
+    if (!materialsPath.empty())
+    {
+        const std::filesystem::path parent = std::filesystem::path(materialsPath).parent_path();
+        if (!parent.empty())
+        {
+            dir = parent / "screenshots";
+        }
+    }
+    else if (!gamePath.empty())
+    {
+        dir = std::filesystem::path(gamePath) / "screenshots";
+    }
+
+    std::string stem = levelName.empty() ? std::string("scene")
+                                         : std::filesystem::path(levelName).stem().string();
+    if (stem.empty())
+    {
+        stem = "scene";
+    }
+    for (char &ch : stem)
+    {
+        const bool isAlphaNum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                (ch >= '0' && ch <= '9');
+        if (!isAlphaNum && ch != '_' && ch != '-')
+        {
+            ch = '_';
+        }
+    }
+
+    const std::string baseName =
+        "quakeray_" + stem + "_" + (timestampTag.empty() ? std::string("shot") : timestampTag);
+    std::error_code ec;
+    std::filesystem::path candidate = dir / (baseName + ".png");
+    if (!std::filesystem::exists(candidate, ec))
+    {
+        return candidate.lexically_normal().string();
+    }
+
+    for (uint32_t seq = 2u; seq <= 999u; ++seq)
+    {
+        candidate = dir / (baseName + "_" + std::to_string(seq) + ".png");
+        if (!std::filesystem::exists(candidate, ec))
+        {
+            return candidate.lexically_normal().string();
+        }
+    }
+    return (dir / (baseName + "_1000.png")).lexically_normal().string();
 }

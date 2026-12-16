@@ -12971,6 +12971,126 @@ bool TestGiQualityLevelsMapToWave3IllumParams()
            Check(highOk, "GI Quality high enables full-tier 1/2-res Final Gather + WRC + second bounce");
 }
 
+bool VerifyAdaptiveRestirSettingsAndCatalog()
+{
+    const EditorRenderSettings defaults;
+    if (!Check(defaults.restirAdaptive, "Adaptive ReSTIR defaults to enabled"))
+    {
+        return false;
+    }
+
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+    EditorRenderSettings settings;
+    EditorSunState sun;
+    EditorFrameParams onParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, onParams);
+    if (!Check(onParams.illumination.restirAdaptive == 1u,
+               "BuildEditorFrameParams sets restirAdaptive = 1 when enabled"))
+    {
+        return false;
+    }
+
+    if (!Check(ApplyEditorConfigText("rt_restir_adaptive \"0\"\n", settings, sun) == 1 &&
+                   !settings.restirAdaptive,
+               "ApplyEditorConfigText disables restirAdaptive cleanly"))
+    {
+        return false;
+    }
+
+    EditorFrameParams offParams;
+    BuildEditorFrameParams(settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, offParams);
+    if (!Check(offParams.illumination.restirAdaptive == 0u,
+               "BuildEditorFrameParams sets restirAdaptive = 0 when disabled"))
+    {
+        return false;
+    }
+
+    ResetEditorGlobalLightingSettings(settings, defaults);
+    const char *label = EditorFieldDisplayName("rt_restir_adaptive");
+    const char *desc = EditorFieldDescription("rt_restir_adaptive");
+    return Check(settings.restirAdaptive, "ResetEditorGlobalLightingSettings restores restirAdaptive") &&
+           Check(label != nullptr && std::string(label) == "Adaptive ReSTIR",
+                 "EditorFieldCatalog exposes Adaptive ReSTIR display name") &&
+           Check(desc != nullptr && std::strlen(desc) > 20,
+                 "EditorFieldCatalog provides concise tooltip description for Adaptive ReSTIR");
+}
+
+bool VerifyScreenshotPathAndRightAlignedButton()
+{
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() / "qray_editor_screenshot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    const std::filesystem::path matYaml = tempRoot / "base" / "qray.materials.yaml";
+    const std::string p1 = BuildEditorScreenshotOutputPath(
+        matYaml.string(), "", "maps/mars_city1.map", "20261216_143000");
+    std::filesystem::create_directories(std::filesystem::path(p1).parent_path(), ec);
+    {
+        std::ofstream f(p1, std::ios::binary);
+        f << "png";
+    }
+    const std::string p2 = BuildEditorScreenshotOutputPath(
+        matYaml.string(), "", "maps/mars_city1.map", "20261216_143000");
+    std::filesystem::remove_all(tempRoot, ec);
+    if (!Check(p1.find("/screenshots/quakeray_mars_city1_20261216_143000.png") != std::string::npos &&
+                   p2.find("/screenshots/quakeray_mars_city1_20261216_143000_2.png") != std::string::npos,
+               "BuildEditorScreenshotOutputPath places non-colliding PNG paths in screenshots/"))
+    {
+        return false;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+    EditorGuiApplyStyle(1280.0f, 720.0f);
+
+    bool torchMode = false;
+    float expectedRightEdge = 0.0f;
+    float camSize = 0.0f;
+    ImVec2 camMin{};
+    ImVec2 camMax{};
+    ImVec2 saveMax{};
+
+    ImGui::NewFrame();
+    EditorGuiBeginPanel("MATERIAL EDITOR", 1280.0f, 720.0f);
+    const float rowStartX = ImGui::GetCursorPosX();
+    const float rowAvailW = EditorGuiRowAvailWidth();
+    expectedRightEdge = ImGui::GetWindowPos().x + rowStartX + rowAvailW;
+    EditorGuiCheckbox("editor.torch_mode", &torchMode, { torchMode, true });
+    camSize = EditorGuiIconButtonSize();
+    ImGui::SameLine(rowStartX + rowAvailW - camSize);
+    EditorGuiCameraButton("##editor_screenshot", "Save PNG screenshot", true);
+    camMin = ImGui::GetItemRectMin();
+    camMax = ImGui::GetItemRectMax();
+    ImGui::Button("Exit", ImVec2(rowAvailW, 0.0f));
+    saveMax = ImGui::GetItemRectMax();
+    EditorGuiEndPanel();
+    ImGui::Render();
+
+    const float camW = camMax.x - camMin.x;
+    const float camH = camMax.y - camMin.y;
+    return Check(Near(camW, camSize, 1.0f) && Near(camH, camSize, 1.0f) && Near(camW, camH, 1.0f),
+                 "Screenshot camera icon button must be square and DPI-scaled") &&
+           Check(Near(camMax.x, expectedRightEdge, 1.5f) && Near(camMax.x, saveMax.x, 1.5f),
+                 "Screenshot camera icon button must align flush-right on the Torch Mode row");
+}
+
+bool TestAdaptiveRestirSettingsAndScreenshotUi()
+{
+    return VerifyAdaptiveRestirSettingsAndCatalog() && VerifyScreenshotPathAndRightAlignedButton();
+}
+
 struct OverlayTestVertexDesc
 {
     float x = 0.0f;
@@ -16270,6 +16390,7 @@ int main()
         TestOverlayCacheInvalidateImage,
         TestAutoExposureBoundsInBuildEditorFrameParams,
         TestGiQualityLevelsMapToWave3IllumParams,
+        TestAdaptiveRestirSettingsAndScreenshotUi,
         TestOverlayCategoryContractAndDefaults,
         TestOverlayInstanceSplittingAndKeys,
         TestOverlayPickingAndMarqueeSelection,

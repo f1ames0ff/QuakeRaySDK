@@ -483,13 +483,18 @@ void main()
     acc.specHitLumSum = 0.0;
 
     const bool isMirrorSurface = (surf.roughness <= 0.025);
+    const bool useAdaptiveNee = useRestir && q2RestirShouldUseAdaptiveNee(gridCell);
 
-    if (useRestir)
+    if (useRestir && !useAdaptiveNee)
     {
         shadeDirectRestir(acc, pix, seed, surf, isGradient, gridCell, params, sssData, isMirrorSurface);
     }
     else
     {
+        if (useRestir)
+        {
+            q2RestirStoreEmpty(pix);
+        }
         shadeDirectNee(acc, pix, seed, surf, gridCell, params, sssData, isMirrorSurface);
     }
 

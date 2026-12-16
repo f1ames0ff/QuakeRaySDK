@@ -587,6 +587,50 @@ float EditorGuiIconButtonSize()
     return std::max(Scaled(kEditorGuiResetSize), ImGui::GetFrameHeight());
 }
 
+void DrawCameraIcon(ImDrawList *drawList, ImVec2 bMin, ImVec2 bMax, ImU32 color)
+{
+    const float w = bMax.x - bMin.x;
+    const float h = bMax.y - bMin.y;
+    const float s = std::min(w, h);
+    const float cx = 0.5f * (bMin.x + bMax.x);
+    const float cy = 0.5f * (bMin.y + bMax.y);
+    const float u = s * 0.042f;
+    const float t = std::max(1.2f, 1.35f * g_uiScale);
+
+    // Top viewfinder bump.
+    drawList->AddQuad(ImVec2(cx - 2.4f * u, cy - 6.2f * u),
+                      ImVec2(cx + 2.4f * u, cy - 6.2f * u),
+                      ImVec2(cx + 3.6f * u, cy - 3.8f * u),
+                      ImVec2(cx - 3.6f * u, cy - 3.8f * u), color, t);
+    // Camera body outline.
+    drawList->AddRect(ImVec2(cx - 7.2f * u, cy - 3.8f * u),
+                      ImVec2(cx + 7.2f * u, cy + 5.8f * u), color, 2.0f * u, 0, t);
+    // Center lens ring and top-right indicator dot.
+    drawList->AddCircle(ImVec2(cx, cy + 1.0f * u), std::max(2.0f, 3.0f * u), color, 16, t);
+    drawList->AddCircleFilled(ImVec2(cx + 4.7f * u, cy - 1.6f * u), std::max(1.0f, 0.9f * u), color, 8);
+}
+
+bool EditorGuiCameraButton(const char *id, const char *tooltip, bool enabled)
+{
+    const float sz = EditorGuiIconButtonSize();
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(40, 50, 64, 235));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(56, 76, 102, 245));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ColorU8(68, 98, 134, 255));
+    const bool clicked = ImGui::Button(id != nullptr ? id : "##camera", ImVec2(sz, sz));
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    DrawCameraIcon(ImGui::GetWindowDrawList(), bMin, bMax,
+                   enabled ? ColorImU32(220, 230, 242) : ColorImU32(112, 120, 132));
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    ImGui::EndDisabled();
+    ShowTooltip(tooltip, true);
+    return clicked;
+}
+
 float EditorGuiFitButtonWidth(const char *label, float minUnscaledWidth)
 {
     const float textW =

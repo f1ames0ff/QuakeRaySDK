@@ -444,6 +444,7 @@ private:
     void Frame();
     void RenderSceneFrameContents(float deltaSeconds);
     void SubmitSceneFrame();
+    void RequestInteractiveScreenshot();
     void TryRequestScreenshot();
     void TryCompleteScreenshot();
     void AdvanceRenderedFrameCount();
@@ -1022,6 +1023,7 @@ private:
     uint32_t m_renderedFrames = 0;
     std::string m_screenshotPath;
     bool m_noPanel = false;
+    bool m_screenshotInteractive = false;
     bool m_screenshotRequested = false;
     bool m_screenshotWritten = false;
     uint64_t m_screenshotRequestId = 0;

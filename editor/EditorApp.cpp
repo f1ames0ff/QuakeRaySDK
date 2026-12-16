@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -10855,6 +10856,7 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     }
     out.emplace_back("rt_light_shafts", s.lightShafts ? "1" : "0");
     out.emplace_back("rt_emissive_nee", s.emissiveNee ? "1" : "0");
+    out.emplace_back("rt_restir_adaptive", s.restirAdaptive ? "1" : "0");
     out.emplace_back("rt_light_shafts_resolution", std::to_string(s.lightShaftsResolution));
     out.emplace_back("rt_upscale_fsr31", std::to_string(s.upscaleFsr31));
     out.emplace_back("rt_upscale_fsr4", std::to_string(s.upscaleFsr4));
@@ -13262,6 +13264,45 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
 
 } // namespace
 
+void EditorApp::RequestInteractiveScreenshot()
+{
+    if (m_instance == nullptr)
+    {
+        return;
+    }
+    if (m_screenshotRequested && !m_screenshotWritten)
+    {
+        Notify("screenshot already in progress");
+        return;
+    }
+
+    const std::time_t nowSec = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm localTm = {};
+#ifdef _WIN32
+    localtime_s(&localTm, &nowSec);
+#else
+    localtime_r(&nowSec, &localTm);
+#endif
+    char stamp[32] = {};
+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
+                  localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday,
+                  localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
+
+    const std::string path = BuildEditorScreenshotOutputPath(
+        m_sessionPaths.materials, m_gamePath, m_sessionPaths.level, stamp);
+    const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty())
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);
+    }
+
+    m_screenshotPath = path;
+    m_screenshotInteractive = true;
+    m_screenshotRequested = false;
+    m_screenshotWritten = false;
+}
+
 void EditorApp::TryRequestScreenshot()
 {
     if (m_screenshotPath.empty() || m_screenshotRequested || m_instance == nullptr)
@@ -13269,10 +13310,13 @@ void EditorApp::TryRequestScreenshot()
         return;
     }
 
-    const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
-    if (m_renderedFrames + 1u < targetFrame)
+    if (!m_screenshotInteractive)
     {
-        return;
+        const uint32_t targetFrame = (m_maxFrames > 0u) ? m_maxFrames : 1u;
+        if (m_renderedFrames + 1u < targetFrame)
+        {
+            return;
+        }
     }
 
     uint32_t width = 0;
@@ -13289,7 +13333,10 @@ void EditorApp::TryRequestScreenshot()
     m_screenshotWidth = width;
     m_screenshotHeight = height;
     m_screenshotRowPitch = rowPitch;
-    m_screenshotPixels.assign(size_t(bufferSize), 0u);
+    if (m_screenshotPixels.size() < size_t(bufferSize))
+    {
+        m_screenshotPixels.resize(size_t(bufferSize), 0u);
+    }
 
     QrFrameReadbackInfo info = {};
     info.width = width;
@@ -13325,12 +13372,31 @@ void EditorApp::TryCompleteScreenshot()
                      m_screenshotRowPitch, m_screenshotPixels.data()))
     {
         PrintMessage(("screenshot: saved " + m_screenshotPath).c_str(), this);
+        if (m_screenshotInteractive)
+        {
+            Notify("saved " + m_screenshotPath);
+        }
     }
     else
     {
         PrintMessage(("screenshot: failed writing " + m_screenshotPath).c_str(), this);
+        if (m_screenshotInteractive)
+        {
+            Notify("failed writing " + m_screenshotPath);
+        }
     }
-    m_screenshotWritten = true;
+
+    if (m_screenshotInteractive)
+    {
+        m_screenshotRequested = false;
+        m_screenshotWritten = false;
+        m_screenshotInteractive = false;
+        m_screenshotPath.clear();
+    }
+    else
+    {
+        m_screenshotWritten = true;
+    }
 }
 
 void EditorApp::AdvanceRenderedFrameCount()
