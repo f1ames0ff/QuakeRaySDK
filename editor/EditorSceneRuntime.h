@@ -275,10 +275,16 @@ public:
     void DestroyPoolMaterials(QrInstance instance);
     void DestroySkyMaterials(QrInstance instance);
     void DestroyOverlayMaterials(QrInstance instance);
+    void ReleaseGpuResources(QrInstance instance);
+    bool RecreatePoolAndSkyMaterials(QrInstance instance, const EditorAssetSource &assets,
+                                     const EditorRuntimeLogFn &log = {});
     void DestroyGpuResources(QrInstance instance);
     void ResetGpuHandlesOnly();
 
 private:
+    uint32_t PopulatePoolMaterials(QrInstance instance);
+    void ClearTransientGpuCaches();
+    void ResetDerivedGpuHandles();
     struct ForceRasterizedBatch
     {
         std::vector<QrVertex> meterVertices;

@@ -208,6 +208,31 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
 
     EditorGuiSetIconFontLoaded(LoadEditorIconFont(io, fontPath, iconFontPath));
 
+    if (!UploadFontAtlasMaterial(instance, error))
+    {
+        ImGui::DestroyContext();
+        EditorGuiSetIconFontLoaded(false);
+        return false;
+    }
+
+    if (m_window != nullptr)
+    {
+        m_window->GetCursorPosition(m_mouseX, m_mouseY);
+    }
+
+    m_ready = true;
+    return true;
+}
+
+bool EditorUi::UploadFontAtlasMaterial(QrInstance instance, std::string &error)
+{
+    if (instance == nullptr)
+    {
+        error = "renderer instance is null";
+        return false;
+    }
+
+    ImGuiIO &io = ImGui::GetIO();
     unsigned char *pixels = nullptr;
     int width = 0;
     int height = 0;
@@ -216,7 +241,6 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
     if (pixels == nullptr || width <= 0 || height <= 0)
     {
         error = "ImGui font atlas is empty";
-        ImGui::DestroyContext();
         return false;
     }
 
@@ -227,24 +251,51 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
     info.addressModeU = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     info.addressModeV = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
-    const QrResult result = qrCreateMaterial(m_instance, &info, &m_fontMaterial);
-
+    const QrResult result = qrCreateMaterial(instance, &info, &m_fontMaterial);
     if (result != QR_SUCCESS)
     {
         error = std::string("font atlas material: ") + qrGetResultDescription(result);
-        ImGui::DestroyContext();
+        m_fontMaterial = QR_NO_MATERIAL;
         return false;
     }
 
+    m_instance = instance;
     io.Fonts->SetTexID(ImTextureID(uintptr_t(m_fontMaterial)));
+    return true;
+}
 
-    if (m_window != nullptr)
+void EditorUi::ReleaseGpuResources()
+{
+    if (!m_ready)
     {
-        m_window->GetCursorPosition(m_mouseX, m_mouseY);
+        return;
     }
 
-    m_ready = true;
-    return true;
+    if (m_fontMaterial != QR_NO_MATERIAL && m_instance != nullptr)
+    {
+        qrDestroyMaterial(m_instance, m_fontMaterial);
+    }
+
+    m_fontMaterial = QR_NO_MATERIAL;
+    m_instance = nullptr;
+    ImGui::GetIO().Fonts->SetTexID(ImTextureID(0));
+}
+
+bool EditorUi::RecreateGpuResources(QrInstance instance, std::string &error)
+{
+    if (!m_ready)
+    {
+        error = "editor UI is not initialized";
+        return false;
+    }
+
+    if (m_fontMaterial != QR_NO_MATERIAL && m_instance != nullptr)
+    {
+        qrDestroyMaterial(m_instance, m_fontMaterial);
+        m_fontMaterial = QR_NO_MATERIAL;
+    }
+
+    return UploadFontAtlasMaterial(instance, error);
 }
 
 void EditorUi::Shutdown()

@@ -63,6 +63,8 @@ class EditorUi
 public:
     bool Initialize(EditorWindow *window, QrInstance instance, const std::string &fontPath,
                     std::string &error, const std::string &iconFontPath = {});
+    void ReleaseGpuResources();
+    bool RecreateGpuResources(QrInstance instance, std::string &error);
     void Shutdown();
 
     void BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t clientHeight);
@@ -86,6 +88,7 @@ public:
     float DisplayScale() const { return m_scale; }
 
 private:
+    bool UploadFontAtlasMaterial(QrInstance instance, std::string &error);
     static const char *GetClipboardTextCallback(ImGuiContext *ctx);
     static void SetClipboardTextCallback(ImGuiContext *ctx, const char *text);
 
