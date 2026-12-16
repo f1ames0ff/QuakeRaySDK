@@ -633,6 +633,11 @@ bool IsSimpleAlphaBlendOverlay(const EditorOverlayStage &stage, float surfaceLig
     return normalAlpha || invAlpha;
 }
 
+bool HasEffectiveTracedBase(const EditorOverlayUploadInput &input)
+{
+    return input.tracedBase || input.promotedOverlayToTraced;
+}
+
 bool ShouldSkipTracedOverlayStage(const EditorOverlayUploadInput &input,
                                    const std::string &baseMap, size_t stageIndex,
                                    const EditorOverlayStage &stage, bool isAdditive)
@@ -645,7 +650,7 @@ bool ShouldSkipTracedOverlayStage(const EditorOverlayUploadInput &input,
     {
         return !isAdditive || stageIndex <= input.baseStageIndex;
     }
-    if (!input.tracedBase)
+    if (!HasEffectiveTracedBase(input))
     {
         return false;
     }
@@ -944,7 +949,7 @@ float ComputeOverlayStageRgbScale(const EditorOverlayUploadInput &input, size_t 
     if (IsOverlayStageEmissive(input, stageIndex, stage, blend))
     {
         const float baseFactor =
-            (input.tracedBase && !input.cutoutUnderlay) ? 1.0f : input.colorScale;
+            (HasEffectiveTracedBase(input) && !input.cutoutUnderlay) ? 1.0f : input.colorScale;
         return rgbWave * gain * baseFactor * input.emissiveScale;
     }
     return rgbWave * gain * input.colorScale;
@@ -1030,7 +1035,7 @@ bool ShouldUploadDynamicEmissiveStage(const EditorOverlayUploadInput &input, boo
     {
         return false;
     }
-    return !input.tracedBase || input.cutoutUnderlay || input.hasAnimatedEmissiveStage;
+    return !HasEffectiveTracedBase(input) || input.cutoutUnderlay || input.hasAnimatedEmissiveStage;
 }
 
 void AppendBackfacingOverlayTriangles(const std::vector<QrVertex> &srcVertices,
@@ -1073,7 +1078,7 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
 
     const float stageOffsetMeters = float(stageIndex) * 0.00125f;
     std::vector<QrVertex> rayVerts;
-    const bool duplicateBackfaces = input.twoSided || !input.tracedBase;
+    const bool duplicateBackfaces = input.twoSided || !HasEffectiveTracedBase(input);
     rayVerts.reserve(duplicateBackfaces ? ctx.stageVertices->size() * 2u
                                         : ctx.stageVertices->size());
     for (const QrVertex &src : *ctx.stageVertices)
@@ -1250,65 +1255,6 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
                                       addScreenEmission, dynamicScale);
 }
 
-struct OverlayOrderItem
-{
-    int group = 0;
-    float distSq = 0.0f;
-    size_t index = 0;
-};
-
-float ComputeOverlayCentroidDistSq(const std::vector<QrVertex> &vertices,
-                                     const EditorCameraBasis &cam)
-{
-    double cx = 0.0;
-    double cy = 0.0;
-    double cz = 0.0;
-    for (const QrVertex &v : vertices)
-    {
-        cx += v.position[0];
-        cy += v.position[1];
-        cz += v.position[2];
-    }
-    const float inv = 1.0f / float(vertices.size());
-    const float dx = float(cx) * inv - cam.origin[0];
-    const float dy = float(cy) * inv - cam.origin[1];
-    const float dz = float(cz) * inv - cam.origin[2];
-    return dx * dx + dy * dy + dz * dz;
-}
-
-std::vector<OverlayOrderItem> BuildOverlayOrder(const std::vector<EditorOverlaySurface> &surfaces,
-                                                const EditorCameraBasis &cam)
-{
-    std::vector<OverlayOrderItem> order;
-    order.reserve(surfaces.size());
-    for (size_t i = 0; i < surfaces.size(); i++)
-    {
-        const EditorOverlaySurface &surf = surfaces[i];
-        if (surf.vertices.empty() || surf.indices.empty() || surf.stages.empty())
-        {
-            continue;
-        }
-        const int group = surf.cutoutUnderlay ? 0 : (surf.tracedBase ? 1 : 2);
-        const float distSq =
-            (group == 2) ? ComputeOverlayCentroidDistSq(surf.vertices, cam) : 0.0f;
-        order.push_back({ group, distSq, i });
-    }
-
-    std::stable_sort(order.begin(), order.end(),
-                     [](const OverlayOrderItem &a, const OverlayOrderItem &b) {
-                         if (a.group != b.group)
-                         {
-                             return a.group < b.group;
-                         }
-                         if (a.group == 2)
-                         {
-                             return a.distSq > b.distSq;
-                         }
-                         return a.index < b.index;
-                     });
-    return order;
-}
-
 bool DefaultOverlayUsesAutoEmissive(const EditorTexture *tex, bool hasAnimatedEmissiveStage)
 {
     return tex != nullptr && !tex->isNonTracedOverlay &&
@@ -1433,8 +1379,7 @@ bool ResolveOverlayMaterialScale(const EditorMaterialTable &materials, const Edi
     out.alphaMatteMode = matParams.alphaMatteMode;
     out.alphaMatteThreshold = matParams.alphaMatteThreshold;
     out.alphaMatteSoftness = matParams.alphaMatteSoftness;
-    out.suppressEnvironmentStages =
-        matParams.mirror && matParams.type == EditorMaterialType::None;
+    out.suppressEnvironmentStages = EditorMaterialSuppressesEnvironmentStages(matParams);
     const bool keepWaterOverlays =
         matParams.type == EditorMaterialType::Water && matParams.waterKeepOverlays;
     out.promotedOverlayToTraced = (tex != nullptr && tex->isNonTracedOverlay) &&
@@ -1444,6 +1389,78 @@ bool ResolveOverlayMaterialScale(const EditorMaterialTable &materials, const Edi
     ApplyOverlayTextureMetadata(tex, matParams.disabledStagesMask, out);
     ResolveOverlayEmissive(matParams, tex, out);
     return true;
+}
+
+struct OverlayOrderItem
+{
+    int group = 0;
+    float distSq = 0.0f;
+    size_t index = 0;
+};
+
+float ComputeOverlayCentroidDistSq(const std::vector<QrVertex> &vertices,
+                                     const EditorCameraBasis &cam)
+{
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    for (const QrVertex &v : vertices)
+    {
+        cx += v.position[0];
+        cy += v.position[1];
+        cz += v.position[2];
+    }
+    const float inv = 1.0f / float(vertices.size());
+    const float dx = float(cx) * inv - cam.origin[0];
+    const float dy = float(cy) * inv - cam.origin[1];
+    const float dz = float(cz) * inv - cam.origin[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+bool CompareOverlayOrderItems(const OverlayOrderItem &a, const OverlayOrderItem &b)
+{
+    if (a.group != b.group)
+    {
+        return a.group < b.group;
+    }
+    if (a.group == 2)
+    {
+        return a.distSq > b.distSq;
+    }
+    return a.index < b.index;
+}
+
+std::vector<OverlayOrderItem> BuildOverlayOrder(const EditorOverlaySceneUploadOptions &options,
+                                                std::vector<OverlayMaterialScale> &outScales)
+{
+    const EditorScene &scene = *options.scene;
+    const EditorCameraBasis &cam = *options.camera;
+    const size_t surfaceCount = scene.overlaySurfaces.size();
+    outScales.assign(surfaceCount, {});
+
+    std::vector<OverlayOrderItem> order;
+    order.reserve(surfaceCount);
+    for (size_t i = 0; i < surfaceCount; i++)
+    {
+        const EditorOverlaySurface &surf = scene.overlaySurfaces[i];
+        if (surf.vertices.empty() || surf.indices.empty() || surf.stages.empty())
+        {
+            continue;
+        }
+        if (!ResolveOverlayMaterialScale(*options.materials, scene, options.truelightEnabled,
+                                         options.emissiveNee, surf.shaderName, outScales[i]))
+        {
+            continue;
+        }
+        const bool effectiveTraced = surf.tracedBase || outScales[i].promotedOverlayToTraced;
+        const int group = surf.cutoutUnderlay ? 0 : (effectiveTraced ? 1 : 2);
+        const float distSq =
+            (group == 2) ? ComputeOverlayCentroidDistSq(surf.vertices, cam) : 0.0f;
+        order.push_back({ group, distSq, i });
+    }
+
+    std::stable_sort(order.begin(), order.end(), CompareOverlayOrderItems);
+    return order;
 }
 
 EditorOverlayUploadInput BuildOverlayUploadInput(const EditorOverlaySurface &surf,
@@ -1715,7 +1732,7 @@ bool IsEditorTextureStageAnimated(const EditorOverlayStage &stage)
 
 bool EditorTextureHasAnimatedEmissiveStage(const EditorTexture &tex, uint32_t disabledStagesMask)
 {
-    if (tex.isNonTracedOverlay || tex.isCutoutUnderlay)
+    if (tex.isCutoutUnderlay)
     {
         return !tex.shaderStages.empty();
     }
@@ -1882,6 +1899,19 @@ float ComputeEditorSurfaceEmissiveNormalOffset(const EditorScene &scene,
 bool EditorSurfaceUsesDtalLighting(float truelight, const EditorMaterialParams &params)
 {
     return params.enabled && truelight > 0.0f && params.luma;
+}
+
+bool EditorMaterialSuppressesEnvironmentStages(const EditorMaterialParams &params)
+{
+    if (params.type == EditorMaterialType::Glass)
+    {
+        return true;
+    }
+    if (params.type == EditorMaterialType::Water)
+    {
+        return !params.waterKeepOverlays;
+    }
+    return params.mirror && params.type == EditorMaterialType::None;
 }
 
 EditorSurfaceEmissionUploadMode ResolveEditorSurfaceEmissionUploadMode(
@@ -2128,44 +2158,26 @@ struct MapOverlayUploadCtx
     const OverlayResolveReqFn *resolveMat = nullptr;
     const std::vector<int32_t> *overrideMap = nullptr;
     size_t mapCount = 0;
+    std::vector<OverlayMaterialScale> *scales = nullptr;
     std::vector<QrVertex> *deformedVerts = nullptr;
     std::vector<uint32_t> *deformedIndices = nullptr;
 };
 
-void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
+OverlayMaterialScale *FindMapOverlayScale(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
 {
-    const EditorOverlaySceneUploadOptions &options = *ctx.options;
-    const EditorScene &scene = *options.scene;
-    const EditorCameraBasis &cam = *options.camera;
-    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
-    OverlayMaterialScale scale;
-    if (!ResolveOverlayMaterialScale(*options.materials, scene, options.truelightEnabled,
-                                     options.emissiveNee, surf.shaderName, scale))
+    if (ctx.scales == nullptr || surfaceIndex >= ctx.scales->size())
     {
-        return;
+        return nullptr;
     }
+    return &(*ctx.scales)[surfaceIndex];
+}
 
-    EditorResolvedOverlayState resolved;
-    if (surf.hasInstanceColor)
-    {
-        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
-        resolved.hasEffectiveColor = true;
-    }
-    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
-    {
-        const int32_t matchedOv =
-            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
-        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
-                                                     matchedOv);
-        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
-        {
-            return;
-        }
-    }
-
-    EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
-                                                             *ctx.deformedVerts,
-                                                             *ctx.deformedIndices);
+void ApplyOverlayScaleAndResolvedState(OverlayMaterialScale &scale,
+                                       const EditorResolvedOverlayState &resolved,
+                                       const EditorOverlaySurface &surf,
+                                       size_t surfaceIndex,
+                                       EditorOverlayUploadInput &input)
+{
     input.colorScale = scale.colorScale;
     input.alphaScale = scale.alphaScale * resolved.opacity;
     input.emissiveScale = scale.emissiveScale * resolved.effectiveEmissiveScale;
@@ -2200,6 +2212,43 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
     input.alphaMatteThreshold = scale.alphaMatteThreshold;
     input.alphaMatteSoftness = scale.alphaMatteSoftness;
     input.normalOffsetUnits = resolved.normalOffset;
+}
+
+void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
+{
+    OverlayMaterialScale *scale = FindMapOverlayScale(ctx, surfaceIndex);
+    if (scale == nullptr)
+    {
+        return;
+    }
+
+    const EditorOverlaySceneUploadOptions &options = *ctx.options;
+    const EditorScene &scene = *options.scene;
+    const EditorCameraBasis &cam = *options.camera;
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
+
+    EditorResolvedOverlayState resolved;
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
+        resolved.hasEffectiveColor = true;
+    }
+    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
+    {
+        const int32_t matchedOv =
+            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
+        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
+                                                     matchedOv);
+        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
+        {
+            return;
+        }
+    }
+
+    EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
+                                                             *ctx.deformedVerts,
+                                                             *ctx.deformedIndices);
+    ApplyOverlayScaleAndResolvedState(*scale, resolved, surf, surfaceIndex, input);
     UploadOverlayStageSetInternal(ctx.instance, input, cam, options.timeSeconds, *ctx.resolveMat);
 }
 
@@ -2258,11 +2307,12 @@ void UploadEditorOverlaySurfaces(QrInstance instance,
         overrideMap = MatchEditorOverlayOverrides(scene, options.overlayState->overrides, mapCount);
     }
 
-    const std::vector<OverlayOrderItem> order = BuildOverlayOrder(scene.overlaySurfaces, cam);
+    std::vector<OverlayMaterialScale> scales;
+    const std::vector<OverlayOrderItem> order = BuildOverlayOrder(options, scales);
     std::vector<QrVertex> deformedVerts;
     std::vector<uint32_t> deformedIndices;
     const MapOverlayUploadCtx uploadCtx{
-        instance, &options, &resolveOverlayMat, &overrideMap, mapCount,
+        instance, &options, &resolveOverlayMat, &overrideMap, mapCount, &scales,
         &deformedVerts, &deformedIndices,
     };
     for (const OverlayOrderItem &item : order)

@@ -37,6 +37,13 @@ inline constexpr uint32_t kRestirMaxSamples = 128u;
 inline constexpr uint32_t kRestirCanonicalConfidence = 4u;
 inline constexpr uint32_t kRestirLightIdMask = 0xFFFFu;
 inline constexpr uint32_t kRestirSampleSeedShift = 16u;
+inline constexpr uint32_t kRestirCountMask = 0xFFu;
+inline constexpr uint32_t kRestirFlagCanonInRes = 1u << 12;
+inline constexpr uint32_t kRestirFlagAuxIsOccluded = 1u << 13;
+inline constexpr uint32_t kRestirFlagCanonTinted = 1u << 14;
+inline constexpr uint32_t kRestirFlagMask = 0xFF00u;
+inline constexpr uint32_t kRestirCanonShift = 16u;
+inline constexpr uint32_t kRestirCanonMask = 0x7FFFu;
 
 inline uint32_t RestirLightId(uint32_t packedLightIndex)
 {
@@ -337,6 +344,88 @@ inline void RestirClampHistoryPartitionDrop(RestirReservoir &history,
     }
     RestirClampHistoryPartitionDropWithMean(
         history, canonical, canonical.weightSum / float(canonical.sampleCount), targetAtCur);
+}
+
+inline uint16_t PackRestirCanonTint16(float r, float g, float b)
+{
+    auto quantize = [](float v, uint32_t maxCode) -> uint32_t {
+        if (!RestirIsFinite(v) || v <= 0.0f)
+        {
+            return 0u;
+        }
+        const float clamped = (v >= 1.0f) ? 1.0f : v;
+        const long rounded = std::lround(clamped * static_cast<float>(maxCode));
+        if (rounded <= 0)
+        {
+            return 0u;
+        }
+        const uint32_t u = static_cast<uint32_t>(rounded);
+        return (u > maxCode) ? maxCode : u;
+    };
+    const uint32_t r5 = quantize(r, 31u);
+    const uint32_t g6 = quantize(g, 63u);
+    const uint32_t b5 = quantize(b, 31u);
+    return static_cast<uint16_t>((r5 << 11u) | (g6 << 5u) | b5);
+}
+
+inline void UnpackRestirCanonTint16(uint16_t packed, float &outR, float &outG, float &outB)
+{
+    outR = static_cast<float>((packed >> 11u) & 0x1Fu) / 31.0f;
+    outG = static_cast<float>((packed >> 5u) & 0x3Fu) / 63.0f;
+    outB = static_cast<float>(packed & 0x1Fu) / 31.0f;
+}
+
+// CPU twin of RestirSampling.hlsli::q2RestirStoreIntermediate / q2RestirLoadIntermediate.
+// Packs R5G6B5 canonical transmittance in the upper 16 bits of lightIndex when
+// kRestirFlagCanonTinted is set, keeping the reservoir 16 bytes for spatial neighbor reads.
+inline RestirReservoir RestirPackIntermediate(RestirReservoir reservoir,
+                                              uint32_t flags,
+                                              uint32_t canonicalLight,
+                                              float tintR,
+                                              float tintG,
+                                              float tintB)
+{
+    const uint32_t clampedCount = (reservoir.sampleCount > kRestirMaxSamples)
+        ? kRestirMaxSamples
+        : reservoir.sampleCount;
+    const uint32_t safeCanon =
+        (canonicalLight > kRestirCanonMask) ? kRestirCanonMask : canonicalLight;
+    reservoir.sampleCount = (clampedCount & kRestirCountMask) |
+                            (flags & kRestirFlagMask) |
+                            (safeCanon << kRestirCanonShift);
+
+    if ((flags & kRestirFlagCanonTinted) != 0u)
+    {
+        const uint32_t safeLight = RestirLightId(reservoir.lightIndex);
+        const uint32_t tint16 = PackRestirCanonTint16(tintR, tintG, tintB);
+        reservoir.lightIndex = (tint16 << 16u) | safeLight;
+    }
+    return reservoir;
+}
+
+inline RestirReservoir RestirUnpackIntermediate(RestirReservoir packed,
+                                                uint32_t &outFlags,
+                                                uint32_t &outCanonicalLight,
+                                                float &outTintR,
+                                                float &outTintG,
+                                                float &outTintB)
+{
+    outFlags = packed.sampleCount & kRestirFlagMask;
+    outCanonicalLight = (packed.sampleCount >> kRestirCanonShift) & kRestirCanonMask;
+    packed.sampleCount &= kRestirCountMask;
+    if ((outFlags & kRestirFlagCanonTinted) != 0u)
+    {
+        UnpackRestirCanonTint16(static_cast<uint16_t>(packed.lightIndex >> 16u),
+                                outTintR, outTintG, outTintB);
+        packed.lightIndex = RestirLightId(packed.lightIndex);
+    }
+    else
+    {
+        outTintR = 0.0f;
+        outTintG = 0.0f;
+        outTintB = 0.0f;
+    }
+    return packed;
 }
 
 }

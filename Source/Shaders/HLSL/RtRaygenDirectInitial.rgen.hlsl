@@ -117,6 +117,8 @@ void main()
         : uint(LIGHT_INDEX_NONE);
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
+    float3 canonTint = (float3)0.0;
+    bool canonWasTinted = false;
     if (q2RestirIsUsable(reservoir))
     {
         canonicalLight = q2RestirLightId(reservoir.lightIndex);
@@ -151,6 +153,11 @@ void main()
                 {
                     flags |= Q2_RESTIR_FLAG_CANON_VISIBLE;
                 }
+                else
+                {
+                    canonWasTinted = true;
+                    canonTint = saturate(vis);
+                }
             }
         }
         else if (!(getLuminance(light.color) > 0.0) || isSun || sssMask <= 0.0)
@@ -180,7 +187,11 @@ void main()
         (!q2DirectUsesSampleSeed(canonicalLight) || q2RestirSampleSeed16(reservoir.lightIndex) == canonSeed16))
     {
         flags |= Q2_RESTIR_FLAG_CANON_IN_RES;
+        if (canonWasTinted && !q2DirectUsesSampleSeed(canonicalLight))
+        {
+            flags |= Q2_RESTIR_FLAG_CANON_TINTED;
+        }
     }
 
-    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occHintLight);
+    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occHintLight, canonTint);
 }

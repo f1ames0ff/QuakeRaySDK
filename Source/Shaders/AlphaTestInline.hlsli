@@ -22,6 +22,55 @@
 
 #define ALPHA_INLINE_THRESHOLD 0.5
 
+bool q2InlineCutoutPassesInst(const ShGeometryInstance inst, const uint instCustomIndex, const uint primIndex,
+                              const float2 texCoord)
+{
+    if (inst.materials0A == MATERIAL_NO_TEXTURE)
+    {
+        return true;
+    }
+
+    const float4 color =
+        getTextureSampleLod(inst.materials0A, texCoord, 0.0) *
+        inst.materialColors[0];
+
+    if ((inst.flags & GEOM_INST_FLAG_ALPHA_TRANSMISSION) != 0u)
+    {
+        uint h = instCustomIndex * 73856093u ^ primIndex * 19349663u ^ globalUniform.frameId * 83492791u;
+        h ^= h >> 13;
+        h *= 1274126177u;
+        h ^= h >> 16;
+        return float(h) * (1.0 / 4294967296.0) >= (1.0 - color.a);
+    }
+
+    return ((color.r + color.g + color.b) / 3.0 * color.a + color.a) >= ALPHA_INLINE_THRESHOLD;
+}
+
+float3 q2InlineGlassTransmissionInst(const ShGeometryInstance inst, const float2 texCoord, const float hitDistance)
+{
+    const float tintLod = clamp(log2(max(hitDistance, 0.025) / 3.2), 0.0, 4.0);
+    float3 tint = inst.materialColors[0].rgb;
+    if (inst.materials0A != MATERIAL_NO_TEXTURE)
+    {
+        tint *= getTextureSampleLod(inst.materials0A, texCoord, tintLod).rgb;
+    }
+
+    float transparency = 1.0;
+    if (inst.materials0B != MATERIAL_NO_TEXTURE)
+    {
+        transparency = getTextureSampleLod(inst.materials0B, texCoord, tintLod).a;
+    }
+
+    float overlayTransmission = 1.0;
+    if (inst.materials1A != MATERIAL_NO_TEXTURE)
+    {
+        overlayTransmission = 1.0 - saturate(getTextureSampleLod(
+            inst.materials1A, texCoord, tintLod).a);
+    }
+
+    return overlayTransmission * glassTransmissionFilter(tint, inst.materialColors[1].xyz, transparency);
+}
+
 bool q2InlineCutoutPasses(const ShTriangle tr, const uint instCustomIndex, const uint primIndex,
                           const float2 texCoord)
 {
@@ -104,20 +153,21 @@ ShPayload traceInlineRay(
         const int instCustom = (int)query.CandidateInstanceID();
         const int geomIdx = (int)query.CandidateGeometryIndex();
         const int primIdx = (int)query.CandidatePrimitiveIndex();
-        const ShTriangle tr = getTriangle(instId, instCustom, geomIdx, primIdx);
 
-        const bool isGlass = (tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
-        const bool glassCutout = (tr.geometryInstanceFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
-        if (isGlass && ((tr.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u || !glassCutout))
+        const uint geomFlags = getGeometryInstanceFlagsOnly(instId, instCustom, geomIdx);
+        const bool isGlass = (geomFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+        const bool glassCutout = (geomFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
+        if (isGlass && ((geomFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u || !glassCutout))
         {
             query.CommitNonOpaqueTriangleHit();
             continue;
         }
 
+        const ShGeometryInstance inst = geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 baryCoords = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        const float2 texCoord = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords));
-        if (q2InlineCutoutPasses(tr, uint(instCustom), uint(primIdx), texCoord))
+        const float2 texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustom, primIdx, baryCoords));
+        if (q2InlineCutoutPassesInst(inst, uint(instCustom), uint(primIdx), texCoord))
         {
             query.CommitNonOpaqueTriangleHit();
         }
@@ -173,24 +223,33 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
         const int instCustom = (int)query.CandidateInstanceID();
         const int geomIdx = (int)query.CandidateGeometryIndex();
         const int primIdx = (int)query.CandidatePrimitiveIndex();
-        const ShTriangle tr = getTriangle(instId, instCustom, geomIdx, primIdx);
+        const ShGeometryInstance inst = geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
 
-        const bool isGlass = (tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
-        const bool glassCutout = (tr.geometryInstanceFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
-        if (isGlass && (tr.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
+        const bool isGlass = (inst.flags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+        const bool glassCutout = (inst.flags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
+        if (isGlass && (inst.flags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
         {
             query.CommitNonOpaqueTriangleHit();
             query.Abort();
             break;
         }
 
-        const float2 bary = query.CandidateTriangleBarycentrics();
-        const float3 baryCoords = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        const float2 texCoord = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords));
+        const bool needsTexCoord =
+            (!isGlass || glassCutout ||
+             inst.materials0A != MATERIAL_NO_TEXTURE ||
+             inst.materials0B != MATERIAL_NO_TEXTURE ||
+             inst.materials1A != MATERIAL_NO_TEXTURE);
+        float2 texCoord = (float2)0.0;
+        if (needsTexCoord)
+        {
+            const float2 bary = query.CandidateTriangleBarycentrics();
+            const float3 baryCoords = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustom, primIdx, baryCoords));
+        }
 
         if (!isGlass || glassCutout)
         {
-            if (!q2InlineCutoutPasses(tr, uint(instCustom), uint(primIdx), texCoord))
+            if (!q2InlineCutoutPassesInst(inst, uint(instCustom), uint(primIdx), texCoord))
             {
                 continue;
             }
@@ -202,7 +261,7 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
             }
         }
 
-        transmittance *= q2InlineGlassTransmission(tr, texCoord, query.CandidateTriangleRayT());
+        transmittance *= q2InlineGlassTransmissionInst(inst, texCoord, query.CandidateTriangleRayT());
     }
 
     if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

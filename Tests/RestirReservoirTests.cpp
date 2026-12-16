@@ -1075,6 +1075,84 @@ void TestCanonicalConfidenceDecouplingUnbiasedAndMonotonicAcrossM()
           dec1.variance, dec4.variance, dec8.variance, dec64.variance, raw64.variance);
 }
 
+void TestCanonTintPackAndIntermediateRoundTrip()
+{
+    struct TintCase
+    {
+        float r;
+        float g;
+        float b;
+        float expR;
+        float expG;
+        float expB;
+        float tolRB;
+        float tolG;
+    };
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const TintCase cases[] = {
+        { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1e-6f, 1e-6f },
+        { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1e-6f, 1e-6f },
+        { 0.25f, 0.75f, 0.50f, 0.25f, 0.75f, 0.50f, 1.0f / 31.0f + 1e-5f, 1.0f / 63.0f + 1e-5f },
+        { -0.4f, 1.8f, nanVal, 0.0f, 1.0f, 0.0f, 1e-6f, 1e-6f },
+    };
+
+    for (const TintCase &tc : cases)
+    {
+        const uint16_t packed = qray::PackRestirCanonTint16(tc.r, tc.g, tc.b);
+        float outR = -1.0f;
+        float outG = -1.0f;
+        float outB = -1.0f;
+        qray::UnpackRestirCanonTint16(packed, outR, outG, outB);
+        CHECK(std::fabs(outR - tc.expR) <= tc.tolRB, "R5 unpack out of range (%.4f vs %.4f)",
+              outR, tc.expR);
+        CHECK(std::fabs(outG - tc.expG) <= tc.tolG, "G6 unpack out of range (%.4f vs %.4f)",
+              outG, tc.expG);
+        CHECK(std::fabs(outB - tc.expB) <= tc.tolRB, "B5 unpack out of range (%.4f vs %.4f)",
+              outB, tc.expB);
+    }
+
+    const uint32_t testLights[] = { 0u, 17u, 4095u, qray::kRestirLightIndexNone };
+    for (const uint32_t lightIdx : testLights)
+    {
+        const qray::RestirReservoir src = MakeReservoir(lightIdx, 19u, 12.5f, 0.8f);
+
+        uint32_t outFlags = 0u;
+        uint32_t outCanon = 0u;
+        float outR = 0.0f;
+        float outG = 0.0f;
+        float outB = 0.0f;
+        const qray::RestirReservoir packedTinted = qray::RestirPackIntermediate(
+            src, qray::kRestirFlagCanonTinted, 17u, 0.35f, 0.72f, 0.90f);
+        const qray::RestirReservoir unpackedTinted = qray::RestirUnpackIntermediate(
+            packedTinted, outFlags, outCanon, outR, outG, outB);
+        CHECK(unpackedTinted.lightIndex == lightIdx && unpackedTinted.sampleCount == 19u,
+              "tinted intermediate must preserve lightIndex %u and M", lightIdx);
+        CHECK((outFlags & qray::kRestirFlagCanonTinted) != 0u && outCanon == 17u,
+              "tinted intermediate must preserve canonical flag and light");
+        CHECK(std::fabs(outR - 0.35f) <= 1.0f / 31.0f + 1e-5f &&
+                  std::fabs(outG - 0.72f) <= 1.0f / 63.0f + 1e-5f &&
+                  std::fabs(outB - 0.90f) <= 1.0f / 31.0f + 1e-5f,
+              "tinted intermediate R5G6B5 error exceeded quantization step");
+        if (lightIdx < qray::kRestirLightIndexNone)
+        {
+            CHECK(qray::RestirIsUsable(unpackedTinted),
+                  "unpacked usable reservoir must remain usable for spatial reuse");
+        }
+
+        const qray::RestirReservoir seededSrc =
+            MakeReservoir(qray::RestirPackLightSample(lightIdx, 0xBEEFu), 19u, 12.5f, 0.8f);
+        const qray::RestirReservoir packedUntinted =
+            qray::RestirPackIntermediate(seededSrc, 0u, lightIdx, 0.35f, 0.72f, 0.90f);
+        const qray::RestirReservoir unpackedUntinted = qray::RestirUnpackIntermediate(
+            packedUntinted, outFlags, outCanon, outR, outG, outB);
+        CHECK(qray::RestirLightId(unpackedUntinted.lightIndex) == lightIdx &&
+                  qray::RestirSampleSeed16(unpackedUntinted.lightIndex) == 0xBEEFu &&
+                  outFlags == 0u && outCanon == lightIdx && NearlyEqual(outR, 0.0f) &&
+                  NearlyEqual(outG, 0.0f) && NearlyEqual(outB, 0.0f),
+              "untinted intermediate must preserve lightId, seed16, and clear tint");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1102,6 +1180,7 @@ int main()
     TestPackedSampleSeedAndMaskedAreaUnbiased();
     TestOccludedCandidateCullingUnbiasedAndMonotonicVariance();
     TestCanonicalConfidenceDecouplingUnbiasedAndMonotonicAcrossM();
+    TestCanonTintPackAndIntermediateRoundTrip();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

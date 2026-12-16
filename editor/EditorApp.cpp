@@ -1759,8 +1759,7 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.cutoutUnderlay = slice.cutoutUnderlay;
     input.tracedBase = sec.tracedBase;
     input.metallicEnvBase = sec.metallicEnvBase;
-    input.suppressEnvironmentStages =
-        state.params.mirror && state.params.type == EditorMaterialType::None;
+    input.suppressEnvironmentStages = EditorMaterialSuppressesEnvironmentStages(state.params);
     input.promotedOverlayToTraced =
         state.promoteOverlayToTraced &&
         !(state.params.type == EditorMaterialType::Water && state.params.waterKeepOverlays);

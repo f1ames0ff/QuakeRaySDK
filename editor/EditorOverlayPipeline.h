@@ -302,6 +302,7 @@ float ComputeEditorSurfaceEmissiveNormalOffset(const EditorScene &scene,
                                                const EditorSurface &surface,
                                                const EditorMaterialParams &params);
 bool EditorSurfaceUsesDtalLighting(float truelight, const EditorMaterialParams &params);
+bool EditorMaterialSuppressesEnvironmentStages(const EditorMaterialParams &params);
 EditorSurfaceEmissionUploadMode ResolveEditorSurfaceEmissionUploadMode(
     const EditorScene &scene, const EditorSurface &surface, const EditorMaterialParams &params,
     bool truelightEnabled, bool emissiveNee);

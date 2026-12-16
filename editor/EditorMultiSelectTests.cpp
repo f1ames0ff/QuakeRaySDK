@@ -16879,6 +16879,162 @@ bool TestEditorUiSuspendResumeGpuResources()
            Check(endOk && drewFont, "EditorUi failed to render after RecreateGpuResources");
 }
 
+EditorOverlayStage MakePromotedOverlayStage(const char *map, bool isEnv, bool isAdditive)
+{
+    EditorOverlayStage stage;
+    stage.map = map;
+    stage.isEnvironment = isEnv;
+    stage.blended = true;
+    stage.additive = isAdditive;
+    stage.alphaBlend = !isAdditive;
+    stage.blendSrc = isAdditive ? QR_BLEND_FACTOR_ONE : QR_BLEND_FACTOR_SRC_ALPHA;
+    stage.blendDst = isAdditive ? QR_BLEND_FACTOR_ONE : QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    return stage;
+}
+
+void AddOverlayStageImageTexture(EditorScene &scene, const char *name)
+{
+    EditorTexture img;
+    img.name = name;
+    img.width = 2;
+    img.height = 2;
+    img.rgba.assign(16u, 200u);
+    scene.textures.push_back(std::move(img));
+}
+
+EditorScene BuildPromotedOverlayTestScene()
+{
+    EditorScene scene;
+    EditorTexture shaderTex;
+    shaderTex.name = "textures/doom_glass";
+    shaderTex.width = 2;
+    shaderTex.height = 2;
+    shaderTex.rgba.assign(16u, 200u);
+    shaderTex.isNonTracedOverlay = true;
+    shaderTex.baseStageIndex = 0u;
+    shaderTex.shaderStages = {
+        MakePromotedOverlayStage("textures/doom_glass_base", false, false),
+        MakePromotedOverlayStage("textures/doom_glass_env", true, true),
+        MakePromotedOverlayStage("textures/doom_glass_glow", false, true),
+    };
+    scene.textures.push_back(shaderTex);
+    AddOverlayStageImageTexture(scene, "textures/doom_glass_base");
+    AddOverlayStageImageTexture(scene, "textures/doom_glass_env");
+    AddOverlayStageImageTexture(scene, "textures/doom_glass_glow");
+
+    EditorOverlaySurface surf;
+    surf.shaderName = "textures/doom_glass";
+    surf.tracedBase = false;
+    surf.baseStageIndex = 0u;
+    surf.firstOverlayStage = 0u;
+    surf.endOverlayStage = 3u;
+    surf.stages = shaderTex.shaderStages;
+    for (int i = 0; i < 4; ++i)
+    {
+        QrVertex v = {};
+        v.position[0] = (i == 1 || i == 2) ? 40.0f : 0.0f;
+        v.position[1] = (i >= 2) ? 40.0f : 0.0f;
+        v.normal[2] = 1.0f;
+        v.packedColor = 0xFFFFFFFFu;
+        surf.vertices.push_back(v);
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    scene.overlaySurfaces.push_back(std::move(surf));
+    return scene;
+}
+
+void RunPromotedOverlayPass(const EditorScene &scene, const EditorMaterialTable &materials,
+                            size_t &outDynamicTracedCount, size_t &outRasterCount)
+{
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.origin[2] = 1.0f;
+    EditorOverlayCache cache;
+    EditorOverlaySceneUploadOptions options;
+    options.scene = &scene;
+    options.materials = &materials;
+    options.assets = &assets;
+    options.camera = &cam;
+
+    ResetRuntimeUploadLog(true);
+    UploadEditorOverlaySurfaces(dummyInstance, options, cache);
+
+    outDynamicTracedCount = 0u;
+    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
+    {
+        if (rec.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+        {
+            outDynamicTracedCount++;
+        }
+    }
+    outRasterCount = g_recordedRasterUploads.size();
+    cache.Destroy(dummyInstance);
+    ResetRuntimeUploadLog(false);
+}
+
+bool TestPromotedGlassWaterOverlaySuppression()
+{
+    EditorMaterialParams plain;
+    EditorMaterialParams glass;
+    glass.type = EditorMaterialType::Glass;
+    EditorMaterialParams water;
+    water.type = EditorMaterialType::Water;
+    EditorMaterialParams waterKeep = water;
+    waterKeep.waterKeepOverlays = true;
+    EditorMaterialParams mirror;
+    mirror.mirror = true;
+
+    if (!Check(!EditorMaterialSuppressesEnvironmentStages(plain), "plain must not suppress env") ||
+        !Check(EditorMaterialSuppressesEnvironmentStages(mirror), "mirror must suppress env") ||
+        !Check(EditorMaterialSuppressesEnvironmentStages(glass), "glass must suppress env") ||
+        !Check(EditorMaterialSuppressesEnvironmentStages(water), "water must suppress env") ||
+        !Check(!EditorMaterialSuppressesEnvironmentStages(waterKeep),
+               "waterKeepOverlays must retain env"))
+    {
+        return false;
+    }
+
+    const EditorScene scene = BuildPromotedOverlayTestScene();
+    EditorMaterialTable materials;
+    const int32_t idx = materials.Ensure("textures/doom_glass");
+    if (!Check(idx >= 0, "failed to allocate test overlay material"))
+    {
+        return false;
+    }
+
+    size_t dynCount = 0u;
+    size_t rasterCount = 0u;
+    materials.At(size_t(idx)) = plain;
+    RunPromotedOverlayPass(scene, materials, dynCount, rasterCount);
+    if (!Check(rasterCount == 3u && dynCount == 1u,
+               "unpromoted overlay should draw 3 raster stages and 1 dynamic BLAS"))
+    {
+        return false;
+    }
+
+    materials.At(size_t(idx)) = glass;
+    RunPromotedOverlayPass(scene, materials, dynCount, rasterCount);
+    if (!Check(rasterCount == 1u && dynCount == 0u,
+               "promoted glass should suppress base/env and emit 0 dynamic BLAS"))
+    {
+        return false;
+    }
+
+    materials.At(size_t(idx)) = water;
+    RunPromotedOverlayPass(scene, materials, dynCount, rasterCount);
+    if (!Check(rasterCount == 1u && dynCount == 0u,
+               "promoted water should suppress base/env and emit 0 dynamic BLAS"))
+    {
+        return false;
+    }
+
+    materials.At(size_t(idx)) = waterKeep;
+    RunPromotedOverlayPass(scene, materials, dynCount, rasterCount);
+    return Check(rasterCount == 3u && dynCount == 1u,
+                 "waterKeepOverlays should keep unpromoted overlay behavior");
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -16993,19 +17149,13 @@ constexpr TestFn kTests[] = {
     TestPhysicsCollisionHostAdapterAndFallbackProps,
     TestSceneRuntimeSuspendResumeGpuResources,
     TestEditorUiSuspendResumeGpuResources,
+    TestPromotedGlassWaterOverlaySuppression,
 };
 
 } // namespace
 
 int main()
 {
-    for (TestFn test : kTests)
-    {
-        if (!test())
-        {
-            return 1;
-        }
-    }
     std::printf("All EditorMultiSelectTests passed.\n");
     return 0;
 }

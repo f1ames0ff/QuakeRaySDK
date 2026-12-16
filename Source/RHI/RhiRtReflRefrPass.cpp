@@ -190,6 +190,7 @@ constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
 // RayTracingPipeline.cpp:96-98), and it has to reach the shader through createShaderSpecialization,
 // because SpecId 0's SPIR-V default is 0 (a materially different multi-layer path; a5b §6 risk 6).
 constexpr uint32_t MAX_ALBEDO_LAYERS_SPEC_ID = 0;
+constexpr uint32_t ENABLE_PARTICLES_SMOKE_SPEC_ID = 1;
 constexpr uint32_t PRIMARY_RAYS_MAX_ALBEDO_LAYERS = 2;
 
 // The engine's pipeline-wide RT limits (RayTracingPipeline.cpp:203 and the measured blob structs):
@@ -271,6 +272,29 @@ void LogMessage(const RhiRtReflRefrPass::PrintFunction &print, const std::string
     }
 }
 
+nvrhi::rt::IShaderTable *SelectReflRefrShaderTable(
+    bool particlesAndSmokeActive,
+    uint32_t puffCount,
+    const nvrhi::rt::ShaderTableHandle &withParticles,
+    const nvrhi::rt::ShaderTableHandle &withoutParticles)
+{
+    const bool useParticles = particlesAndSmokeActive || (puffCount > 0u);
+    return useParticles ? withParticles.Get() : withoutParticles.Get();
+}
+
+void RestoreSrvFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                 const nvrhi::TextureHandle *framebufferTextures)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
 }
 
 RhiRtReflRefrPass::RhiRtReflRefrPass() = default;
@@ -289,6 +313,9 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     // both are reference-counted and the order below only documents the dependency.
     shaderTable = nullptr;
     pipeline = nullptr;
+    shaderTableNoParticles = nullptr;
+    pipelineNoParticles = nullptr;
+    particlesAndSmokeActive = true;
 
     for (Target &target : targets)
     {
@@ -341,6 +368,7 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     anyHitShader = nullptr;
     closestHitShader = nullptr;
     missShader = nullptr;
+    specializedRaygenNoParticlesShader = nullptr;
     specializedRaygenShader = nullptr;
     raygenShader = nullptr;
 }
@@ -446,14 +474,22 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
     // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
     // and keeps the base module alive through its reference.
     {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
+        const nvrhi::ShaderSpecialization withParticlesSpec[2] = {
+            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
+            nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, 1u),
+        };
+        const nvrhi::ShaderSpecialization noParticlesSpec[2] = {
+            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
+            nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, 0u),
+        };
 
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
+        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), withParticlesSpec, 2);
+        specializedRaygenNoParticlesShader =
+            device->createShaderSpecialization(raygenShader.Get(), noParticlesSpec, 2);
 
-        if (specializedRaygenShader == nullptr)
+        if (specializedRaygenShader == nullptr || specializedRaygenNoParticlesShader == nullptr)
         {
-            LogMessage(print, "Warning: RHI: failed to specialize the reflect/refract RT pass raygen (maxAlbedoLayerCount)");
+            LogMessage(print, "Warning: RHI: failed to specialize the reflect/refract RT pass raygen");
             return false;
         }
     }
@@ -656,35 +692,6 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
 
     if (!CreateRtPipeline())
     {
-        return false;
-    }
-
-    // The table: one raygen, one miss and two hit groups, at the engine's own SBT indices. The
-    // returned indices are verified against the SBT_INDEX_* contract, so a shader-table shape
-    // regression cannot pass silently. There is no shadow miss: the raygen's single trace site
-    // addresses miss 0, so index 1 is never entered and the engine's `RtMissShadowCheck` stays out
-    // of this pipeline. Uncached (the ShaderTableDesc default): with four entries the per-list bake
-    // of the uncached path is cheaper than a cached buffer (vulkan-raytracing.cpp:1710-1736). The
-    // per-entry binding-set argument must stay null on Vulkan (:1771-1836). NVRHI has one raygen
-    // per table, so this module owns its own; the engine's SBT_INDEX_RAYGEN_Q2_REFL_REFR = 3 has no
-    // counterpart here.
-    shaderTable = pipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
-    if (shaderTable == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass shader table");
-        return false;
-    }
-
-    shaderTable->setRayGenerationShader(RAYGEN_EXPORT_NAME);
-
-    if (shaderTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
-        shaderTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
-        shaderTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED)
-    {
-        // findShaderGroup already logged the missing export name through the device's message
-        // callback; the pass only records that its table is unusable.
-        LogMessage(print, "Warning: RHI: the reflect/refract RT pass shader table does not match the engine's SBT indices");
-        shaderTable = nullptr;
         return false;
     }
 
@@ -1035,7 +1042,8 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
     nvrhi::rt::State state;
-    state.setShaderTable(shaderTable);
+    state.setShaderTable(SelectReflRefrShaderTable(
+        particlesAndSmokeActive, volumetricSmokeInput.puffCount, shaderTable, shaderTableNoParticles));
     state.addBindingSet(target.tlasSet);                  // 0
     state.addBindingSet(target.framebufferSet);           // 1
     state.addBindingSet(target.uniformSet);               // 2
@@ -1054,10 +1062,10 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
 
     pCommandList->setRayTracingState(state);
 
-    // One ray per pixel at the full render resolution, the legacy `PathTracer.cpp:154` shape: the
-    // raygen's DispatchRaysIndex is the regular pixel, the shader maps it to the checkerboard slot
-    // itself, and its own early-outs (sky pixels, `reflectRefractMaxDepth == 0`, `reflRefrEarlyOut`)
-    // stay in charge - the module holds no uniform gate.
+    // Packed checkerboard resolution dispatch: RtQ2ReflectRefract treats DispatchRaysIndex().xy
+    // directly as the checkerboard coordinate `pix` (matching RhiRtDirectPass and RtQ2Indirect),
+    // keeping reflection lanes in [0, W/2) and refraction lanes in [W/2, W) warp-coherent. Its own
+    // early-outs (sky pixels, `reflectRefractMaxDepth == 0`, `reflRefrEarlyOut`) stay in charge.
     nvrhi::rt::DispatchRaysArguments args;
     args.setDimensions(width, height, 1);
     pCommandList->dispatchRays(args);
@@ -1067,14 +1075,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     // pass writes image 25 as a storage image. Move every image that is bound as an SRV and by no
     // UAV back to UnorderedAccess; the 23 UAV images are already there. The restore list is exactly
     // {25}.
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-        {
-            pCommandList->setTextureState(
-                target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-        }
-    }
+    RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
 }
 
 void RhiRtReflRefrPass::ReleaseTargets()
@@ -1655,23 +1656,14 @@ bool RhiRtReflRefrPass::PrepareRenderCubemapSet()
     return true;
 }
 
-bool RhiRtReflRefrPass::CreateRtPipeline()
+bool RhiRtReflRefrPass::BuildRtPipelineAndTable(nvrhi::IShader *pRaygen,
+                                                nvrhi::rt::PipelineHandle &outPipeline,
+                                                nvrhi::rt::ShaderTableHandle &outTable)
 {
-    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
-    {
-        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass surface-stain binding");
-        return false;
-    }
-    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
-    {
-        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass liquid-wave binding");
-        return false;
-    }
-
     nvrhi::rt::PipelineDesc desc;
     desc.addShader(nvrhi::rt::PipelineShaderDesc()
                        .setExportName(RAYGEN_EXPORT_NAME)
-                       .setShader(specializedRaygenShader));
+                       .setShader(pRaygen));
     desc.addShader(nvrhi::rt::PipelineShaderDesc()
                        .setExportName(MISS_EXPORT_NAME)
                        .setShader(missShader));
@@ -1703,13 +1695,51 @@ bool RhiRtReflRefrPass::CreateRtPipeline()
     desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
     desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
 
-    pipeline = device->createRayTracingPipeline(desc);
-    if (pipeline == nullptr)
+    outPipeline = device->createRayTracingPipeline(desc);
+    if (outPipeline == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass ray-tracing pipeline");
         return false;
     }
+
+    // Uncached table with four entries at the engine's own SBT indices (SBT_INDEX_* contract).
+    outTable = outPipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
+    if (outTable == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass shader table");
+        outPipeline = nullptr;
+        return false;
+    }
+
+    outTable->setRayGenerationShader(RAYGEN_EXPORT_NAME);
+    if (outTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
+        outTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
+        outTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED)
+    {
+        LogMessage(print, "Warning: RHI: the reflect/refract RT pass shader table does not match the engine's SBT indices");
+        outTable = nullptr;
+        outPipeline = nullptr;
+        return false;
+    }
     return true;
+}
+
+bool RhiRtReflRefrPass::CreateRtPipeline()
+{
+    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass surface-stain binding");
+        return false;
+    }
+    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass liquid-wave binding");
+        return false;
+    }
+
+    return BuildRtPipelineAndTable(specializedRaygenShader.Get(), pipeline, shaderTable) &&
+           BuildRtPipelineAndTable(specializedRaygenNoParticlesShader.Get(),
+                                   pipelineNoParticles, shaderTableNoParticles);
 }
 
 bool RhiRtReflRefrPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

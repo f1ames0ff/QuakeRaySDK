@@ -5521,8 +5521,10 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     ovInput.cutoutUnderlay = sec.cutoutFrameUnderlay;
     ovInput.tracedBase = sec.tracedBase;
     ovInput.metallicEnvBase = sec.metallicEnvBase;
-    ovInput.suppressEnvironmentStages = params.mirror && params.type == EditorMaterialType::None;
-    ovInput.promotedOverlayToTraced = promoteToTraced;
+    ovInput.suppressEnvironmentStages = EditorMaterialSuppressesEnvironmentStages(params);
+    ovInput.promotedOverlayToTraced =
+        promoteToTraced &&
+        !(params.type == EditorMaterialType::Water && params.waterKeepOverlays);
     ovInput.twoSided = sec.twoSided;
     ovInput.surfaceLight = sec.surfaceLight;
     ovInput.colorScale = params.baseFactor;
