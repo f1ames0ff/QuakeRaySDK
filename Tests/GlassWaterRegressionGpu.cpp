@@ -40,6 +40,7 @@
 #include "Tests/VulkanValidationConfig.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -805,10 +806,11 @@ public:
 
     bool UploadGlassBrushes(int paneCount)
     {
-        const float paneYs[3] = { -1.9f, -1.1f, -0.3f };
-        for (int p = 0; p < paneCount; p++)
+        constexpr std::array<float, 3> paneYs = { -1.9f, -1.1f, -0.3f };
+        const int clampedCount = std::clamp(paneCount, 0, int(paneYs.size()));
+        for (int p = 0; p < clampedCount; p++)
         {
-            const float yFront = paneYs[p];
+            const float yFront = paneYs[size_t(p)];
             const float yBack = yFront + 0.05f;
             std::vector<QrVertex> gv;
             std::vector<uint32_t> gi;
