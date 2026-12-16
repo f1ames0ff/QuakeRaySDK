@@ -12193,8 +12193,33 @@ bool ParseCameraOverride(const std::string &spec, float outPos[3], float &outYaw
     return true;
 }
 
+struct BoolFlagBinding
+{
+    const char *flag;
+    bool *target;
+};
+
+bool TryApplyBoolFlag(const std::string &argument, const BoolFlagBinding *bindings, size_t count)
+{
+    for (size_t b = 0; b < count; b++)
+    {
+        if (argument == bindings[b].flag)
+        {
+            *bindings[b].target = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig &config)
 {
+    const BoolFlagBinding boolBindings[] = {
+        { "--no-panel", &config.noPanel },
+        { "--physics-grey", &config.physicsGrey },
+        { "--no-textures", &config.noTextures },
+        { "--physics-collision-boxes", &config.physicsCollisionBoxes },
+    };
     const StringFlagBinding bindings[] = {
         { "--scene", &config.scenePath, &config.hasScene },
         { "--shaders", &config.shaderFolder, &config.hasShaders },
@@ -12214,24 +12239,8 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
     {
         const std::string &argument = args[i];
 
-        if (argument == "--no-panel")
+        if (TryApplyBoolFlag(argument, boolBindings, std::size(boolBindings)))
         {
-            config.noPanel = true;
-            continue;
-        }
-        if (argument == "--physics-grey")
-        {
-            config.physicsGrey = true;
-            continue;
-        }
-        if (argument == "--no-textures")
-        {
-            config.noTextures = true;
-            continue;
-        }
-        if (argument == "--physics-collision-boxes")
-        {
-            config.physicsCollisionBoxes = true;
             continue;
         }
 

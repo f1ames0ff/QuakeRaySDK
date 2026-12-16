@@ -13950,16 +13950,16 @@ bool TestEditorMenuBarFpsCounterAndFixedLayout()
         false);
 }
 
-bool TestPhysicsCollisionBoxesFieldAndHullBuilder()
+bool VerifyCollisionFieldCatalogEntry()
 {
     const EditorFieldSpec *spec = EditorFindFieldSpec("physics.collision_boxes");
-    if (!Check(spec != nullptr && std::string(spec->name) == "Collision Boxes" &&
-                   spec->description != nullptr && spec->description[0] != '\0',
-               "physics.collision_boxes catalog entry missing or malformed"))
-    {
-        return false;
-    }
+    return Check(spec != nullptr && std::string(spec->name) == "Collision Boxes" &&
+                     spec->description != nullptr && spec->description[0] != '\0',
+                 "physics.collision_boxes catalog entry missing or malformed");
+}
 
+bool VerifyConvexHullBuilderCases()
+{
     const std::vector<QrFloat3D> cubePts = {
         QrFloat3D{ { -8.0f, -8.0f, -8.0f } }, QrFloat3D{ { +8.0f, -8.0f, -8.0f } },
         QrFloat3D{ { +8.0f, +8.0f, -8.0f } }, QrFloat3D{ { -8.0f, +8.0f, -8.0f } },
@@ -14008,13 +14008,13 @@ bool TestPhysicsCollisionBoxesFieldAndHullBuilder()
 
     std::vector<std::array<float, 6>> activeHullEdges;
     bool activeBox = true;
-    if (!Check(BuildEditorConvexHullWireframe(cubePts, he, activeHullEdges, activeBox) &&
-                   !activeBox && activeHullEdges.size() >= 12u,
-               "BuildEditorConvexHullWireframe must build cube convex hull"))
-    {
-        return false;
-    }
+    return Check(BuildEditorConvexHullWireframe(cubePts, he, activeHullEdges, activeBox) &&
+                     !activeBox && activeHullEdges.size() >= 12u,
+                 "BuildEditorConvexHullWireframe must build cube convex hull");
+}
 
+bool VerifyDismemberAndPreviewHullCache()
+{
     const EditorPreviewModel model = MakeTestHumanMdl();
     EditorDismemberPreset preset;
     preset.modelName = "progs/soldier.mdl";
@@ -14053,6 +14053,12 @@ bool TestPhysicsCollisionBoxesFieldAndHullBuilder()
     BuildPreviewModelFrameCollider(model, 0, previewCache);
     return Check(previewCache.valid && !previewCache.hullEdgesLocal.empty(),
                  "BuildPreviewModelFrameCollider must populate valid preview hull cache");
+}
+
+bool TestPhysicsCollisionBoxesFieldAndHullBuilder()
+{
+    return VerifyCollisionFieldCatalogEntry() && VerifyConvexHullBuilderCases() &&
+           VerifyDismemberAndPreviewHullCache();
 }
 
 bool TestPhysicsCollisionWireframeClippedDraw()

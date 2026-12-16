@@ -149,15 +149,11 @@ void DeduplicateHullPoints(const std::vector<QrFloat3D> &inPts, std::vector<Vec3
     }
 }
 
-bool FindInitialHullTetrahedron(const std::vector<Vec3> &pts, size_t idx[4])
+bool FindFurthestPointPair(const std::vector<Vec3> &pts, size_t &outA, size_t &outB)
 {
-    if (pts.size() < 4u)
-    {
-        return false;
-    }
     float bestDistSq = 0.0f;
-    idx[0] = 0u;
-    idx[1] = 1u;
+    outA = 0u;
+    outB = 1u;
     for (size_t i = 0; i < pts.size(); i++)
     {
         for (size_t j = i + 1; j < pts.size(); j++)
@@ -166,52 +162,54 @@ bool FindInitialHullTetrahedron(const std::vector<Vec3> &pts, size_t idx[4])
             if (d2 > bestDistSq)
             {
                 bestDistSq = d2;
-                idx[0] = i;
-                idx[1] = j;
+                outA = i;
+                outB = j;
             }
         }
     }
-    if (bestDistSq <= 1e-4f)
-    {
-        return false;
-    }
+    return bestDistSq > 1e-4f;
+}
 
-    const Vec3 ab = Sub3(pts[idx[1]], pts[idx[0]]);
+bool FindTrianglePeakVertex(const std::vector<Vec3> &pts, size_t a, size_t b, size_t &outC)
+{
+    const Vec3 ab = Sub3(pts[b], pts[a]);
     float bestAreaSq = 0.0f;
     for (size_t i = 0; i < pts.size(); i++)
     {
-        if (i == idx[0] || i == idx[1])
-        {
-            continue;
-        }
-        const float areaSq = LenSq3(Cross3(ab, Sub3(pts[i], pts[idx[0]])));
+        const float areaSq = LenSq3(Cross3(ab, Sub3(pts[i], pts[a])));
         if (areaSq > bestAreaSq)
         {
             bestAreaSq = areaSq;
-            idx[2] = i;
+            outC = i;
         }
     }
-    if (bestAreaSq <= 1e-5f)
-    {
-        return false;
-    }
+    return bestAreaSq > 1e-5f;
+}
 
-    const Vec3 planeN = Norm3(Cross3(ab, Sub3(pts[idx[2]], pts[idx[0]])));
+bool FindTetrahedronApexVertex(const std::vector<Vec3> &pts, size_t a, size_t b, size_t c,
+                               size_t &outD)
+{
+    const Vec3 ab = Sub3(pts[b], pts[a]);
+    const Vec3 ac = Sub3(pts[c], pts[a]);
+    const Vec3 planeN = Norm3(Cross3(ab, ac));
     float bestHeight = 0.0f;
     for (size_t i = 0; i < pts.size(); i++)
     {
-        if (i == idx[0] || i == idx[1] || i == idx[2])
-        {
-            continue;
-        }
-        const float h = std::fabs(Dot3(planeN, Sub3(pts[i], pts[idx[0]])));
+        const float h = std::fabs(Dot3(planeN, Sub3(pts[i], pts[a])));
         if (h > bestHeight)
         {
             bestHeight = h;
-            idx[3] = i;
+            outD = i;
         }
     }
     return bestHeight > 1e-3f;
+}
+
+bool FindInitialHullTetrahedron(const std::vector<Vec3> &pts, size_t idx[4])
+{
+    return pts.size() >= 4u && FindFurthestPointPair(pts, idx[0], idx[1]) &&
+           FindTrianglePeakVertex(pts, idx[0], idx[1], idx[2]) &&
+           FindTetrahedronApexVertex(pts, idx[0], idx[1], idx[2], idx[3]);
 }
 
 struct HullFace
@@ -723,6 +721,38 @@ void DrawSimFloorGrid(ImDrawList *drawList, const EditorCameraBasis &cam,
     EmitClippedLine(drawList, cam, w[1], w[3], ScaleColorAlpha(col, 60u), 1.0f * lineScale);
 }
 
+const EditorAliasInstance *FindDecorationAliasMatch(const EditorScene &scene, size_t decIndex)
+{
+    for (const EditorAliasInstance &inst : scene.aliasInstances)
+    {
+        if (inst.isDecoration && inst.decorationIndex == int32_t(decIndex))
+        {
+            return &inst;
+        }
+    }
+    return nullptr;
+}
+
+bool ResolveDecorationFallbackBounds(
+    const EditorModelDecoration &dec, const EditorAliasInstance *aliasMatch,
+    const std::function<const EditorPreviewModel *(const std::string &)> &resolveDecorModel,
+    float outMin[3], float outMax[3])
+{
+    const EditorPreviewModel *model = resolveDecorModel ? resolveDecorModel(dec.model) : nullptr;
+    float sizeM = 0.0f;
+    if (model != nullptr && ComputeEditorDecorationBounds(dec, *model, outMin, outMax, sizeM))
+    {
+        return true;
+    }
+    if (aliasMatch != nullptr && aliasMatch->hasBounds)
+    {
+        std::copy_n(aliasMatch->boundsMin, 3, outMin);
+        std::copy_n(aliasMatch->boundsMax, 3, outMax);
+        return true;
+    }
+    return false;
+}
+
 void AppendDecorationFallbackColliders(
     const EditorScene &scene, const std::vector<EditorModelDecoration> &decorations,
     const std::function<const EditorPreviewModel *(const std::string &)> &resolveDecorModel,
@@ -736,35 +766,16 @@ void AppendDecorationFallbackColliders(
         {
             continue;
         }
-        const EditorAliasInstance *aliasMatch = nullptr;
-        for (const EditorAliasInstance &inst : scene.aliasInstances)
-        {
-            if (inst.isDecoration && inst.decorationIndex == int32_t(di))
-            {
-                aliasMatch = &inst;
-                break;
-            }
-        }
-        if (aliasMatch != nullptr && aliasMatch->uniqueID != 0u &&
-            coveredIds.count(aliasMatch->uniqueID) != 0u)
+        const EditorAliasInstance *aliasMatch = FindDecorationAliasMatch(scene, di);
+        const uint64_t ownerId = aliasMatch != nullptr ? aliasMatch->uniqueID : 0u;
+        if (ownerId != 0u && coveredIds.count(ownerId) != 0u)
         {
             continue;
         }
 
         float bmin[3] = {};
         float bmax[3] = {};
-        float sizeM = 0.0f;
-        const EditorPreviewModel *model =
-            resolveDecorModel ? resolveDecorModel(dec.model) : nullptr;
-        bool hasBox =
-            (model != nullptr && ComputeEditorDecorationBounds(dec, *model, bmin, bmax, sizeM));
-        if (!hasBox && aliasMatch != nullptr && aliasMatch->hasBounds)
-        {
-            std::copy_n(aliasMatch->boundsMin, 3, bmin);
-            std::copy_n(aliasMatch->boundsMax, 3, bmax);
-            hasBox = true;
-        }
-        if (!hasBox)
+        if (!ResolveDecorationFallbackBounds(dec, aliasMatch, resolveDecorModel, bmin, bmax))
         {
             continue;
         }
@@ -772,7 +783,7 @@ void AppendDecorationFallbackColliders(
         col.label = dec.name.empty() ? dec.model : dec.name;
         col.category = EditorCollisionCategory::MapProp;
         col.shape = EditorCollisionShapeKind::Aabb;
-        col.ownerUniqueId = aliasMatch != nullptr ? aliasMatch->uniqueID : 0u;
+        col.ownerUniqueId = ownerId;
         col.hasBounds = true;
         std::copy_n(bmin, 3, col.boundsMin);
         std::copy_n(bmax, 3, col.boundsMax);

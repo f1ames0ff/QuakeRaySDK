@@ -305,6 +305,51 @@ void TestDefaultNeutralPoliciesPostDeathHit (const TestMonsterFixture &fix)
 	QR_PhysicsCore_Shutdown ();
 }
 
+bool VerifyChunkEdgesInBounds (const qr_physics_debug_collider_t &c,
+                                 const std::vector<qr_physics_debug_segment_t> &edges)
+{
+	for (uint32_t e = c.first_hull_edge; e < c.first_hull_edge + c.num_hull_edges; e++)
+	{
+		if (edges[e].p0_qu[0] < c.bounds_min_qu[0] - 2.0f || edges[e].p0_qu[0] > c.bounds_max_qu[0] + 2.0f)
+			return false;
+	}
+	return true;
+}
+
+void VerifyCollectedRagdollAndChunkColliders (const std::vector<qr_physics_debug_collider_t> &cols,
+                                              const std::vector<qr_physics_debug_segment_t> &edges,
+                                              uint32_t filled, int min_rag_parts)
+{
+	uint32_t rag_parts = 0u, dyn_chunks = 0u, hull_chunks = 0u;
+	bool     bounds_ok = true;
+	for (uint32_t i = 0u; i < filled; i++)
+	{
+		const qr_physics_debug_collider_t &c = cols[i];
+		if (c.pos_qu[0] < c.bounds_min_qu[0] - 1.0f || c.pos_qu[0] > c.bounds_max_qu[0] + 1.0f)
+			bounds_ok = false;
+		if (c.category == QR_PHYS_DEBUG_CAT_RAGDOLL_PART)
+		{
+			rag_parts++;
+			const bool valid_shape = (c.shape_type == QR_PHYS_DEBUG_SHAPE_CAPSULE ||
+			                          c.shape_type == QR_PHYS_DEBUG_SHAPE_SPHERE);
+			if (!(c.radius_qu > 0.0f && valid_shape))
+				bounds_ok = false;
+		}
+		else if (c.category == QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC)
+		{
+			dyn_chunks++;
+			if (c.shape_type == QR_PHYS_DEBUG_SHAPE_CONVEX_HULL && c.num_hull_edges > 0u)
+			{
+				hull_chunks++;
+				bounds_ok = bounds_ok && VerifyChunkEdgesInBounds (c, edges);
+			}
+		}
+	}
+	Check (static_cast<int> (rag_parts) >= min_rag_parts, "Collected all ragdoll capsule/sphere part colliders");
+	Check (dyn_chunks > 0u && hull_chunks > 0u, "Collected dynamic chunk Jolt convex hull colliders");
+	Check (bounds_ok, "Ragdoll & chunk collider shapes and hull edges stay within world AABBs");
+}
+
 void TestCollectRagdollAndChunkDebugColliders (const TestMonsterFixture &fix)
 {
 	QR_PhysicsCore_Init ();
@@ -356,38 +401,7 @@ void TestCollectRagdollAndChunkDebugColliders (const TestMonsterFixture &fix)
 	fill_q.out_total_hull_edges = &total_edges;
 	const uint32_t filled = QR_PhysicsCore_CollectDebugColliders (&fill_q);
 
-	uint32_t rag_parts = 0u, dyn_chunks = 0u, hull_chunks = 0u;
-	bool     bounds_ok = true;
-	for (uint32_t i = 0u; i < filled; i++)
-	{
-		const qr_physics_debug_collider_t &c = cols[i];
-		if (c.pos_qu[0] < c.bounds_min_qu[0] - 1.0f || c.pos_qu[0] > c.bounds_max_qu[0] + 1.0f)
-			bounds_ok = false;
-		if (c.category == QR_PHYS_DEBUG_CAT_RAGDOLL_PART)
-		{
-			rag_parts++;
-			if (!(c.radius_qu > 0.0f &&
-			      (c.shape_type == QR_PHYS_DEBUG_SHAPE_CAPSULE || c.shape_type == QR_PHYS_DEBUG_SHAPE_SPHERE)))
-				bounds_ok = false;
-		}
-		else if (c.category == QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC)
-		{
-			dyn_chunks++;
-			if (c.shape_type == QR_PHYS_DEBUG_SHAPE_CONVEX_HULL && c.num_hull_edges > 0u)
-			{
-				hull_chunks++;
-				for (uint32_t e = c.first_hull_edge; e < c.first_hull_edge + c.num_hull_edges; e++)
-				{
-					if (edges[e].p0_qu[0] < c.bounds_min_qu[0] - 2.0f ||
-					    edges[e].p0_qu[0] > c.bounds_max_qu[0] + 2.0f)
-						bounds_ok = false;
-				}
-			}
-		}
-	}
-	Check (rag_parts >= fix.rig->num_parts, "Collected all ragdoll capsule/sphere part colliders");
-	Check (dyn_chunks > 0u && hull_chunks > 0u, "Collected dynamic chunk Jolt convex hull colliders");
-	Check (bounds_ok, "Ragdoll & chunk collider shapes and hull edges stay within world AABBs");
+	VerifyCollectedRagdollAndChunkColliders (cols, edges, filled, fix.rig->num_parts);
 
 	for (int f = 0; f < 180; f++)
 	{
