@@ -35,6 +35,7 @@
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
+#include "EditorPhysicsDebug.h"
 #include "EditorPlatform.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
@@ -661,13 +662,17 @@ private:
     void SyncPhysicsPresetForCurrentModel();
     void MarkPhysicsPresetEdited();
     void AdvancePhysicsPreview(float deltaSeconds);
+    void EnsurePhysicsJoltInitialized();
     void DrawPhysicsEditorPanel();
+    void DrawPhysicsGlobalSystemSection();
     void DrawPhysicsModelBrowserSection();
     void DrawPhysicsPresetPreviewSection();
     void DrawPhysicsCutListSection();
     void DrawSelectedPhysicsCutInspector();
     bool DrawSelectedCutClipboardActions(EditorCutPlaneDef &cut);
     bool DrawSelectedCutParentCombo(EditorCutPlaneDef &cut);
+    void DrawGlobalPhysicsCollisionOverlay(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void DrawMaterialPreviewCollisionBoxes(ImDrawList *drawList, const EditorCameraBasis &cam);
     void DrawPhysicsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
     bool HandlePhysicsViewportMouseButton(const EditorEvent &event);
     bool TryBeginPhysicsGizmoDrag(const EditorEvent &event);
@@ -1246,6 +1251,17 @@ private:
         float simElapsed = 0.0f;
         float simFloorZ = -24.0f;
         std::vector<PhysicsSimPiece> simPieces;
+        bool showCollisionBoxes = false;
+        bool joltInitialized = false;
+        EditorPreviewModelColliderCache previewModelColliderCache;
+        std::string previewModelColliderKey;
+        struct CollisionStats
+        {
+            uint32_t previewPieceCount = 0;
+            uint32_t joltCount = 0;
+            uint32_t hostPropCount = 0;
+            uint32_t scenePropCount = 0;
+        } lastCollisionStats;
         uint64_t loggedPhysicsLayout = 0;
     };
     PhysicsEditorState m_physics;

@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.90.1 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.91.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -1518,7 +1518,8 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsInternal.hpp
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
-            Source/Physics/Chunks.cpp)
+            Source/Physics/Chunks.cpp
+            Source/Physics/PhysicsDebug.cpp)
         add_library(qray_physics STATIC
             ${QRAY_PHYSICS_SOURCES}
             ${QRAY_PHYSICS_PUBLIC_HEADERS})
@@ -1561,7 +1562,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.90.1")
+set(QRAY_RENDERER_VERSION "0.91.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

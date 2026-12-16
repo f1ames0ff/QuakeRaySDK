@@ -30,6 +30,7 @@
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
+#include "EditorPhysicsDebug.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
@@ -13949,6 +13950,305 @@ bool TestEditorMenuBarFpsCounterAndFixedLayout()
         false);
 }
 
+bool VerifyCollisionFieldCatalogEntry()
+{
+    const EditorFieldSpec *spec = EditorFindFieldSpec("physics.collision_boxes");
+    return Check(spec != nullptr && std::string(spec->name) == "Collision Boxes" &&
+                     spec->description != nullptr && spec->description[0] != '\0',
+                 "physics.collision_boxes catalog entry missing or malformed");
+}
+
+bool VerifyConvexHullBuilderCases()
+{
+    const std::vector<QrFloat3D> cubePts = {
+        QrFloat3D{ { -8.0f, -8.0f, -8.0f } }, QrFloat3D{ { +8.0f, -8.0f, -8.0f } },
+        QrFloat3D{ { +8.0f, +8.0f, -8.0f } }, QrFloat3D{ { -8.0f, +8.0f, -8.0f } },
+        QrFloat3D{ { -8.0f, -8.0f, +8.0f } }, QrFloat3D{ { +8.0f, -8.0f, +8.0f } },
+        QrFloat3D{ { +8.0f, +8.0f, +8.0f } }, QrFloat3D{ { -8.0f, +8.0f, +8.0f } },
+    };
+    const float he[3] = { 8.0f, 8.0f, 8.0f };
+    std::vector<std::array<float, 6>> fallbackCubeEdges;
+    bool fbBox = true;
+    if (!Check(BuildEditorConvexHullWireframeFallback(cubePts, he, fallbackCubeEdges, fbBox) &&
+                   !fbBox && fallbackCubeEdges.size() == 12u,
+               "Fallback 3D convex hull on cube must suppress coplanar diagonals -> 12 edges"))
+    {
+        return false;
+    }
+
+    const std::vector<QrFloat3D> tetraPts = {
+        QrFloat3D{ { 0.0f, 0.0f, 0.0f } },
+        QrFloat3D{ { 10.0f, 0.0f, 0.0f } },
+        QrFloat3D{ { 0.0f, 10.0f, 0.0f } },
+        QrFloat3D{ { 0.0f, 0.0f, 10.0f } },
+    };
+    std::vector<std::array<float, 6>> tetraEdges;
+    bool tetraBox = true;
+    if (!Check(BuildEditorConvexHullWireframeFallback(tetraPts, he, tetraEdges, tetraBox) &&
+                   !tetraBox && tetraEdges.size() == 6u,
+               "Fallback 3D convex hull on tetrahedron must emit 6 edges"))
+    {
+        return false;
+    }
+
+    const std::vector<QrFloat3D> flatPts = {
+        QrFloat3D{ { -4.0f, -4.0f, 0.0f } },
+        QrFloat3D{ { +4.0f, -4.0f, 0.0f } },
+        QrFloat3D{ { +4.0f, +4.0f, 0.0f } },
+        QrFloat3D{ { -4.0f, +4.0f, 0.0f } },
+    };
+    std::vector<std::array<float, 6>> degEdges;
+    bool degBox = false;
+    if (!Check(BuildEditorConvexHullWireframeFallback(flatPts, he, degEdges, degBox) && degBox &&
+                   degEdges.size() == 12u,
+               "Coplanar point cloud must fall back to 12-edge box"))
+    {
+        return false;
+    }
+
+    std::vector<std::array<float, 6>> activeHullEdges;
+    bool activeBox = true;
+    return Check(BuildEditorConvexHullWireframe(cubePts, he, activeHullEdges, activeBox) &&
+                     !activeBox && activeHullEdges.size() >= 12u,
+                 "BuildEditorConvexHullWireframe must build cube convex hull");
+}
+
+bool VerifyDismemberAndPreviewHullCache()
+{
+    const EditorPreviewModel model = MakeTestHumanMdl();
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/soldier.mdl";
+    preset.refFrame = 0;
+    EditorCutPlaneDef cut;
+    cut.name = "arm_r";
+    cut.pos[1] = 12.0f;
+    cut.pos[2] = 15.0f;
+    cut.normal[1] = 1.0f;
+    cut.halfSize[0] = 8.0f;
+    cut.halfSize[1] = 8.0f;
+    cut.depth = 20.0f;
+    preset.cuts.push_back(cut);
+
+    EditorDismemberEvalResult eval;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval) &&
+                   eval.pieces.size() == 2u,
+               "EvaluateDismemberPreview failed in collision box test"))
+    {
+        return false;
+    }
+
+    for (EditorSlicedPiece &pc : eval.pieces)
+    {
+        EnsureSlicedPieceColliderWireframe(pc);
+        if (!Check(pc.hasColliderBounds && !pc.hullPointsLocal.empty() &&
+                       !pc.colliderWireEdgesLocal.empty(),
+                   "Sliced piece must carry collider bounds, hull points, and wire edges"))
+        {
+            return false;
+        }
+    }
+
+    EditorPreviewModelColliderCache previewCache;
+    BuildPreviewModelFrameCollider(model, 0, previewCache);
+    return Check(previewCache.valid && !previewCache.hullEdgesLocal.empty(),
+                 "BuildPreviewModelFrameCollider must populate valid preview hull cache");
+}
+
+bool TestPhysicsCollisionBoxesFieldAndHullBuilder()
+{
+    return VerifyCollisionFieldCatalogEntry() && VerifyConvexHullBuilderCases() &&
+           VerifyDismemberAndPreviewHullCache();
+}
+
+bool TestPhysicsCollisionWireframeClippedDraw()
+{
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char *pixels = nullptr;
+    int texW = 0, texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    const EditorCameraBasis cam = {
+        { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+        1.0f, 1.0f, 800.0f, 600.0f,
+    };
+
+    const std::array<EditorCollisionShapeKind, 6> shapes = {
+        EditorCollisionShapeKind::Aabb,   EditorCollisionShapeKind::Obb,
+        EditorCollisionShapeKind::Sphere, EditorCollisionShapeKind::Capsule,
+        EditorCollisionShapeKind::ConvexHull, EditorCollisionShapeKind::WireMesh,
+    };
+
+    ImGui::NewFrame();
+    ImDrawList *bg = ImGui::GetBackgroundDrawList();
+
+    for (EditorCollisionShapeKind kind : shapes)
+    {
+        EditorCollisionCollider col;
+        col.category = EditorCollisionCategory::DestructionChunk;
+        col.shape = kind;
+        col.hasBounds = true;
+        col.boundsMin[0] = 90.0f;
+        col.boundsMin[1] = -8.0f;
+        col.boundsMin[2] = -8.0f;
+        col.boundsMax[0] = 110.0f;
+        col.boundsMax[1] = 8.0f;
+        col.boundsMax[2] = 8.0f;
+        col.center[0] = 100.0f;
+        col.halfExtents[0] = 8.0f;
+        col.halfExtents[1] = 8.0f;
+        col.halfExtents[2] = 8.0f;
+        col.radius = 6.0f;
+        col.halfHeight = 10.0f;
+        col.vertices = {
+            QrFloat3D{ { 92.0f, -6.0f, -6.0f } }, QrFloat3D{ { 108.0f, -6.0f, -6.0f } },
+            QrFloat3D{ { 100.0f, 6.0f, -6.0f } }, QrFloat3D{ { 100.0f, 0.0f, 8.0f } },
+        };
+        if (kind == EditorCollisionShapeKind::WireMesh)
+        {
+            col.edges = { { 0, 1 }, { 1, 2 }, { 2, 0 }, { 0, 3 }, { 1, 3 }, { 2, 3 } };
+        }
+        EnsureColliderHullEdges(col);
+
+        const int before = bg->IdxBuffer.Size;
+        DrawEditorCollisionCollider(bg, cam, col, 1.0f);
+        if (!Check(bg->IdxBuffer.Size > before,
+                   "DrawEditorCollisionCollider must emit lines for visible collider"))
+        {
+            ImGui::Render();
+            return false;
+        }
+
+        col.boundsMin[0] = -110.0f;
+        col.boundsMax[0] = -90.0f;
+        col.center[0] = -100.0f;
+        for (QrFloat3D &v : col.vertices)
+        {
+            v.data[0] -= 200.0f;
+        }
+        const int behindBefore = bg->IdxBuffer.Size;
+        DrawEditorCollisionCollider(bg, cam, col, 1.0f);
+        if (!Check(bg->IdxBuffer.Size == behindBefore,
+                   "DrawEditorCollisionCollider must clip colliders strictly behind camera"))
+        {
+            ImGui::Render();
+            return false;
+        }
+    }
+
+    const EditorPreviewModel model = MakeTestHumanMdl();
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/soldier.mdl";
+    EditorDismemberEvalResult eval;
+    EvaluateDismemberPreview(model, preset, 0, 0.0f, EditorDismemberPreviewZone::AllCuts, eval);
+    for (EditorSlicedPiece &pc : eval.pieces)
+    {
+        EnsureSlicedPieceColliderWireframe(pc);
+    }
+    const float worldCenter[3] = { 120.0f, 0.0f, 0.0f };
+    const float rot[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+    std::vector<EditorPhysicsSimPoseRef> simPoses(eval.pieces.size());
+    simPoses[0].offset[2] = 4.0f;
+    simPoses[0].angles[1] = 0.4f;
+    EditorSlicedPieceOverlayPose piecePose{ worldCenter, rot, 1.0f, true, -20.0f, -1, true };
+    const int piecesBefore = bg->IdxBuffer.Size;
+    DrawEditorSlicedPieceColliders(bg, cam, eval.pieces, simPoses, preset.cuts, piecePose);
+    const int piecesAfter = bg->IdxBuffer.Size;
+
+    ImGui::Render();
+    return Check(piecesAfter > piecesBefore,
+                 "DrawEditorSlicedPieceColliders must draw simulated piece colliders and floor");
+}
+
+bool TestPhysicsCollisionHostAdapterAndFallbackProps()
+{
+    ScopedTempTestDir tmp("qray_test_host_colliders");
+    EditorAssetSource assets;
+    if (!PrepareMinimalLazyBspAssets(tmp.dir, assets))
+    {
+        return false;
+    }
+
+    const std::string entities =
+        "{\n\"classname\" \"worldspawn\"\n}\n"
+        "{\n\"classname\" \"misc_model\"\n\"model\" \"progs/test_box.mdl\"\n"
+        "\"origin\" \"10 20 30\"\n}\n";
+    const std::vector<uint8_t> bspBytes = BuildMinimalTestBsp29WithEntity(entities);
+
+    EditorSceneLoadOptions opts;
+    opts.assets = &assets;
+
+    // 1. Without host hook: fallback scene aliasInstances generate MapProp AABB colliders.
+    EditorScene fallbackScene;
+    std::string error;
+    if (!CheckOp(LoadEditorSceneBspMemory(bspBytes, "prop.bsp", nullptr, fallbackScene, error, opts),
+                 error, "fallback prop BSP load failed"))
+    {
+        return false;
+    }
+    std::vector<EditorCollisionCollider> fbCols;
+    CollectScenePropFallbackColliders(fallbackScene, {}, nullptr, fbCols);
+    if (!Check(!fallbackScene.hostOwnsMapPropColliders && fbCols.size() == 1u &&
+                   fbCols[0].category == EditorCollisionCategory::MapProp,
+               "Fallback scene prop collector must emit MapProp AABB for BSP alias instance"))
+    {
+        return false;
+    }
+
+    // 2. With host hook owning map props: host shell replaces aliasInstance fallback, while
+    // non-overridden decorations still contribute fallback bounds.
+    EditorFormatAdapter adapter;
+    adapter.collectSceneColliders = [](const EditorScene &scene, const EditorAssetSource &,
+                                       std::vector<EditorCollisionCollider> &outCols) {
+        EditorCollisionCollider c;
+        c.label = "host_barrel_shell";
+        c.category = EditorCollisionCategory::MapProp;
+        c.shape = EditorCollisionShapeKind::Obb;
+        c.ownerUniqueId = scene.aliasInstances.empty() ? 0u : scene.aliasInstances[0].uniqueID;
+        c.hasBounds = true;
+        c.boundsMin[0] = -8.0f;
+        c.boundsMax[0] = 8.0f;
+        outCols.push_back(std::move(c));
+        return true;
+    };
+    ScopedFormatAdapterGuard guard(adapter);
+
+    EditorScene hostScene;
+    if (!CheckOp(LoadEditorSceneBspMemory(bspBytes, "prop.bsp", nullptr, hostScene, error, opts),
+                 error, "host collider BSP load failed"))
+    {
+        return false;
+    }
+
+    std::vector<EditorModelDecoration> decors(1);
+    decors[0].name = "crate_dec";
+    decors[0].model = "progs/test_box.mdl";
+    decors[0].enabled = true;
+    EditorAliasInstance decAlias;
+    decAlias.isDecoration = true;
+    decAlias.decorationIndex = 0;
+    decAlias.uniqueID = 0x4000000000000123ull;
+    decAlias.hasBounds = true;
+    decAlias.boundsMin[0] = 50.0f;
+    decAlias.boundsMax[0] = 70.0f;
+    hostScene.aliasInstances.push_back(decAlias);
+
+    std::vector<EditorCollisionCollider> hostFallback;
+    CollectScenePropFallbackColliders(hostScene, decors, nullptr, hostFallback);
+    return Check(hostScene.hostOwnsMapPropColliders && hostScene.collisionColliders.size() == 1u &&
+                     hostScene.collisionColliders[0].label == "host_barrel_shell",
+                 "Adapter collectSceneColliders must populate host map prop colliders") &&
+           Check(hostFallback.size() == 1u && hostFallback[0].label == "crate_dec",
+                 "Host ownership skips base aliasInstances while keeping unowned decorations");
+}
+
 } // namespace
 
 int main()
@@ -14039,6 +14339,9 @@ int main()
         TestUnifiedLightPowerAndGlobalScaling,
         TestUnifiedDlightParity,
         TestEditorMenuBarFpsCounterAndFixedLayout,
+        TestPhysicsCollisionBoxesFieldAndHullBuilder,
+        TestPhysicsCollisionWireframeClippedDraw,
+        TestPhysicsCollisionHostAdapterAndFallbackProps,
     };
 
     for (TestFn test : kTests)

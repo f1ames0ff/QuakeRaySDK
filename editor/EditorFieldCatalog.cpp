@@ -1003,6 +1003,10 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     // -------------------------------------------------------------------------
     // Physics / Dismemberment Editor
     // -------------------------------------------------------------------------
+    { "physics.collision_boxes", "Collision Boxes",
+      "Draw semi-transparent colored wireframes of real physics colliders (AABBs, Jolt convex "
+      "hulls and destruction chunks, and host map prop collision shells) across the 3D scene and "
+      "model preview." },
     { "physics.gib_tier", "Gib Tier",
       "Dismemberment complexity tier for this character model." },
     { "physics.ref_frame", "Reference Frame",

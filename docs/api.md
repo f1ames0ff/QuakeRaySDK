@@ -533,7 +533,9 @@ host-independent CPU libraries for character dismemberment and physics simulatio
     shared directly by `quakerayeditor` via `QR_MeshCut_SliceByBoundedPlaneEx`.
 - **`qray::physics`** (`QR_BUILD_PHYSICS=ON`, requires Jolt Physics):
   - `qray/physics.h` — Jolt Physics simulation world, articulated ragdolls,
-    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`).
+    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`), plus
+    real-collider wireframe debug extraction (`QR_PhysicsCore_CollectDebugColliders`
+    and `QR_PhysicsCore_BuildChunkDebugCollider`).
   - Configure spatial scale and optional game-specific hit/sever/impulse policies
     at initialization via `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without
     coupling the SDK to host game rules.

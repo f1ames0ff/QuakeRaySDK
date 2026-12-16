@@ -19,7 +19,12 @@
 #include "EditorDismember.h"
 #include "EditorGizmo.h"
 #include "EditorGui.h"
+#include "EditorPhysicsDebug.h"
 #include "EditorSpatial.h"
+
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+#include <qray/physics.h>
+#endif
 
 #include <imgui.h>
 
@@ -430,7 +435,23 @@ void EditorApp::ResetPhysicsRuntimeResources()
     m_physics.simActive = false;
     m_physics.simElapsed = 0.0f;
     m_physics.simPieces.clear();
+    m_physics.previewModelColliderCache = {};
+    m_physics.previewModelColliderKey.clear();
+    m_physics.lastCollisionStats = {};
     m_physics.evalDirty = true;
+}
+
+void EditorApp::EnsurePhysicsJoltInitialized()
+{
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+    if (!m_physics.joltInitialized)
+    {
+        qr_physics_config_t cfg{};
+        cfg.meters_per_unit = 1.0f / kEditorUnitsPerMeter;
+        QR_PhysicsCore_InitEx(&cfg);
+        m_physics.joltInitialized = true;
+    }
+#endif
 }
 
 void EditorApp::LoadDismemberSession()
@@ -514,6 +535,8 @@ void EditorApp::SyncPhysicsPresetForCurrentModel()
 {
     m_physics.simActive = false;
     m_physics.simPieces.clear();
+    m_physics.previewModelColliderCache = {};
+    m_physics.previewModelColliderKey.clear();
     m_physics.evalDirty = true;
 
     const std::string norm = NormalizeDismemberModelName(m_previewModelPath);
@@ -1365,6 +1388,121 @@ void EditorApp::DrawPhysicsSelectedCutSeams(ImDrawList *drawList, const EditorCa
     }
 }
 
+void EditorApp::DrawMaterialPreviewCollisionBoxes(ImDrawList *drawList,
+                                                  const EditorCameraBasis &cam)
+{
+    if (m_previewModel.frames.empty())
+    {
+        return;
+    }
+    const std::string key = m_previewModelPath + ":" + std::to_string(m_previewModelFrame);
+    if (m_physics.previewModelColliderKey != key)
+    {
+        m_physics.previewModelColliderKey = key;
+        BuildPreviewModelFrameCollider(m_previewModel, m_previewModelFrame,
+                                       m_physics.previewModelColliderCache);
+    }
+    if (!m_physics.previewModelColliderCache.valid)
+    {
+        return;
+    }
+
+    float worldCenter[3] = {};
+    float scale = 1.0f;
+    float rotation[3][3] = {};
+    ComputePreviewPose(worldCenter, scale, rotation);
+    const EditorPreviewColliderPose pose{ worldCenter, rotation, scale };
+    DrawEditorPreviewModelCollider(drawList, cam, m_physics.previewModelColliderCache, pose);
+    m_physics.lastCollisionStats.previewPieceCount = 1u;
+}
+
+void EditorApp::DrawGlobalPhysicsCollisionOverlay(ImDrawList *drawList,
+                                                  const EditorCameraBasis &cam)
+{
+    if (!m_physics.showCollisionBoxes || m_choosingMode || drawList == nullptr || !m_sceneLoaded)
+    {
+        return;
+    }
+    EnsurePhysicsJoltInitialized();
+    m_physics.lastCollisionStats = {};
+    const float lineScale = EditorGuiScale();
+
+    std::vector<EditorCollisionCollider> joltColliders;
+    CollectLiveJoltSceneColliders(joltColliders);
+    for (const EditorCollisionCollider &col : joltColliders)
+    {
+        DrawEditorCollisionCollider(drawList, cam, col, lineScale);
+    }
+    m_physics.lastCollisionStats.joltCount = uint32_t(joltColliders.size());
+
+    for (EditorCollisionCollider &hostCol : m_scene.collisionColliders)
+    {
+        EnsureColliderHullEdges(hostCol);
+        DrawEditorCollisionCollider(drawList, cam, hostCol, lineScale);
+    }
+    m_physics.lastCollisionStats.hostPropCount = uint32_t(m_scene.collisionColliders.size());
+
+    const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
+    const auto resolveDecorModel = [this, pal](const std::string &path) -> const EditorPreviewModel * {
+        return m_runtime.GetOrLoadDecorationModel(path, m_assets, pal, nullptr);
+    };
+    std::vector<EditorCollisionCollider> fallbackProps;
+    CollectScenePropFallbackColliders(m_scene, m_runtime.decorations, resolveDecorModel,
+                                      fallbackProps);
+    for (const EditorCollisionCollider &propCol : fallbackProps)
+    {
+        DrawEditorCollisionCollider(drawList, cam, propCol, lineScale);
+    }
+    m_physics.lastCollisionStats.scenePropCount = uint32_t(fallbackProps.size());
+
+    if (!IsModelPreviewActive() || m_previewModel.frames.empty())
+    {
+        return;
+    }
+
+    if (m_editorMode == EditorMode::Physics)
+    {
+        EnsurePhysicsEvalFresh();
+        float worldCenter[3] = {};
+        float scale = 1.0f;
+        float rotation[3][3] = {};
+        ComputePreviewPose(worldCenter, scale, rotation);
+        std::vector<EditorPhysicsSimPoseRef> simRefs;
+        if (m_physics.simActive)
+        {
+            simRefs.reserve(m_physics.simPieces.size());
+            for (const PhysicsSimPiece &sp : m_physics.simPieces)
+            {
+                EditorPhysicsSimPoseRef ref;
+                std::copy_n(sp.offset, 3, ref.offset);
+                std::copy_n(sp.angles, 3, ref.angles);
+                simRefs.push_back(ref);
+            }
+        }
+        for (EditorSlicedPiece &pc : m_physics.cachedEval.pieces)
+        {
+            EnsureSlicedPieceColliderWireframe(pc);
+        }
+        const EditorSlicedPieceOverlayPose pose{
+            worldCenter,
+            rotation,
+            scale,
+            m_physics.simActive,
+            m_physics.simFloorZ,
+            m_physics.selectedCut,
+            m_physics.highlightSelected,
+        };
+        DrawEditorSlicedPieceColliders(drawList, cam, m_physics.cachedEval.pieces, simRefs,
+                                       m_physics.workingPreset.cuts, pose);
+        m_physics.lastCollisionStats.previewPieceCount =
+            uint32_t(m_physics.cachedEval.pieces.size());
+    }
+    else
+    {
+        DrawMaterialPreviewCollisionBoxes(drawList, cam);
+    }
+}
+
 void EditorApp::DrawPhysicsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam)
 {
     if (m_choosingMode || m_editorMode != EditorMode::Physics || drawList == nullptr || !m_showPanel)
@@ -1774,6 +1912,30 @@ void EditorApp::DrawSelectedPhysicsCutInspector()
     }
 }
 
+void EditorApp::DrawPhysicsGlobalSystemSection()
+{
+    EditorGuiSectionHeader(
+        "Global / System",
+        "Global physics debug overlays across the 3D scene and model preview.");
+    bool resetCollision = false;
+    EditorGuiRowOpts collisionOpts;
+    collisionOpts.changed = m_physics.showCollisionBoxes;
+    collisionOpts.resetClicked = &resetCollision;
+    EditorGuiCheckbox("physics.collision_boxes", &m_physics.showCollisionBoxes, collisionOpts);
+    if (resetCollision)
+    {
+        m_physics.showCollisionBoxes = false;
+    }
+    if (m_physics.showCollisionBoxes)
+    {
+        ImGui::TextDisabled("Active wireframes: %u preview | %u Jolt | %u host | %u map props",
+                            m_physics.lastCollisionStats.previewPieceCount,
+                            m_physics.lastCollisionStats.joltCount,
+                            m_physics.lastCollisionStats.hostPropCount,
+                            m_physics.lastCollisionStats.scenePropCount);
+    }
+}
+
 void EditorApp::DrawPhysicsEditorPanel()
 {
     if (!EditorGuiBeginPanel("PHYSICS EDITOR", float(m_clientWidth), float(m_clientHeight)))
@@ -1788,6 +1950,7 @@ void EditorApp::DrawPhysicsEditorPanel()
     DrawPanelActionBar(false);
     EditorGuiBeginScroll("##PhysicsScroll");
 
+    DrawPhysicsGlobalSystemSection();
     DrawPhysicsModelBrowserSection();
     if (!m_previewModelLoaded || m_previewModel.frames.empty())
     {
