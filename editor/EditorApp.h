@@ -454,6 +454,7 @@ private:
     QrMaterial GetCutoutBackingMaterial();
     QrMaterial GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
                                        bool cleanAdditiveBlack, bool addScreenEmission = false);
+    QrMaterial GetOverlayStageMaterial(const EditorOverlayMaterialRequest &request);
     void DestroyOverlayMaterials();
     void UploadOverlayGeometry(float timeSeconds);
 
@@ -853,6 +854,9 @@ private:
                                              uint32_t height, const std::vector<uint8_t> &rgba);
     void MarkMaterialsEdited();
     void MarkMaterialEdited(int32_t materialIndex);
+    void InvalidateMaterialOverlayCache(const std::string &matName,
+                                        const EditorMaterialParams &params,
+                                        const EditorTexture *matTex);
 
     bool IsModelPreviewActive() const;
     bool IsModelOrbitMode() const;

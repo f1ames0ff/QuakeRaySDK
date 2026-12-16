@@ -428,25 +428,28 @@ bool DrawOverlayBlendComboRow(EditorOverlayBlendMode &mode, bool includeInherit,
         "Darken / Multiply",
         "Additive Glow",
         "Alpha Cutout",
+        "Black Matte (Alpha)",
+        "White Matte (Alpha)",
+        "Screen",
     };
     if (includeInherit)
     {
         int32_t sel = int32_t(mode);
-        const bool changed = EditorGuiCombo("overlay.blend_mode", &sel, kAllModes, 5,
+        const bool changed = EditorGuiCombo("overlay.blend_mode", &sel, kAllModes, 8,
                                             { dirty, true, nullptr, nullptr, &resetOut });
         if (changed)
         {
-            mode = EditorOverlayBlendMode(std::clamp(sel, 0, 4));
+            mode = EditorOverlayBlendMode(std::clamp(sel, 0, 7));
         }
         return changed;
     }
 
     int32_t sel = std::max(0, int32_t(mode) - 1);
-    const bool changed = EditorGuiCombo("overlay.blend_mode", &sel, kAllModes + 1, 4,
+    const bool changed = EditorGuiCombo("overlay.blend_mode", &sel, kAllModes + 1, 7,
                                         { dirty, true, nullptr, nullptr, &resetOut });
     if (changed)
     {
-        mode = EditorOverlayBlendMode(std::clamp(sel + 1, 1, 4));
+        mode = EditorOverlayBlendMode(std::clamp(sel + 1, 1, 7));
     }
     return changed;
 }

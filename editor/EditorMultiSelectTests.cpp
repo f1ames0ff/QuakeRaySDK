@@ -13152,6 +13152,210 @@ bool TestAdaptiveRestirSettingsAndScreenshotUi()
            VerifyEditorUiEndFrameSuppressesSwapchainUploads();
 }
 
+bool VerifyAlphaMattePixelMathAndBleed()
+{
+    std::vector<uint8_t> blackImg = {
+        4u,   4u,   4u,   255u, // near-black backdrop -> alpha 0 + bled from (160,150,140)
+        45u,  22u,  10u,  255u, // dark orange anti-aliased edge -> smooth alpha + un-premultiplied RGB
+        160u, 150u, 140u, 255u, // opaque UAC armor pixel -> preserved RGB, alpha 255
+        0u,   0u,   0u,   255u, // backdrop corner
+    };
+    ApplyEditorAlphaMatteRgba(blackImg, EditorAlphaMatteMode::Black, 0.04f, 0.30f);
+    BleedEditorTransparentCutoutRgb(blackImg, 2u, 2u);
+    const bool blackOk =
+        Check(blackImg[3] == 0u && blackImg[15] == 0u,
+              "Black matte zeroes alpha on black background pixels") &&
+        Check(blackImg[7] > 20u && blackImg[7] < 230u && blackImg[4] > 45u &&
+                  blackImg[4] > blackImg[5] && blackImg[5] > blackImg[6],
+              "Black matte produces smooth alpha and un-premultiplied RGB on edge pixels") &&
+        Check(blackImg[8] == 160u && blackImg[9] == 150u && blackImg[10] == 140u &&
+                  blackImg[11] == 255u,
+              "Black matte keeps bright interior foreground pixels exact") &&
+        Check(blackImg[0] > 20u,
+              "Neighbor RGB bleed fills transparent pixels to avoid dark bilinear halos");
+
+    std::vector<uint8_t> whiteImg = {
+        252u, 252u, 252u, 255u, // near-white backdrop
+        235u, 210u, 210u, 255u, // soft red transition edge
+        25u,  20u,  20u,  255u, // opaque dark emblem ink
+    };
+    ApplyEditorAlphaMatteRgba(whiteImg, EditorAlphaMatteMode::White, 0.04f, 0.30f);
+    return blackOk &&
+           Check(whiteImg[3] == 0u, "White matte zeroes alpha on near-white background pixels") &&
+           Check(whiteImg[7] > 20u && whiteImg[7] < 230u && whiteImg[4] > whiteImg[5] &&
+                     whiteImg[5] <= 210u,
+                 "White matte un-premultiplies white edge tint smoothly") &&
+           Check(whiteImg[8] == 25u && whiteImg[9] == 20u && whiteImg[10] == 20u &&
+                     whiteImg[11] == 255u,
+                 "White matte keeps dark interior foreground pixels exact");
+}
+
+bool VerifyAlphaMatteMaterialsYamlRoundTrip()
+{
+    EditorMaterialsDocument doc;
+    EditorMaterialEntry entry;
+    entry.name = "textures/decals/uac_logo";
+    entry.params.baseTexture = "textures/upscaled/uac_logo.png";
+    entry.params.alphaMatteMode = EditorAlphaMatteMode::Black;
+    entry.params.alphaMatteThreshold = 0.08f;
+    entry.params.alphaMatteSoftness = 0.42f;
+    const std::string merged = doc.WriteMerged({entry});
+    doc.LoadFromText(merged);
+    EditorMaterialParams readBack;
+    if (!Check(doc.ReadMaterial(entry.name, readBack) &&
+                   readBack.alphaMatteMode == EditorAlphaMatteMode::Black &&
+                   Near(readBack.alphaMatteThreshold, 0.08f, 1.0e-3f) &&
+                   Near(readBack.alphaMatteSoftness, 0.42f, 1.0e-3f),
+               "qray.materials.yaml must round-trip alpha_matte keys"))
+    {
+        return false;
+    }
+
+    entry.params.alphaMatteMode = EditorAlphaMatteMode::None;
+    const std::string clearedText = doc.WriteMerged({entry});
+    doc.LoadFromText(clearedText);
+    EditorMaterialParams clearedBack;
+    return Check(clearedText.find("alpha_matte") == std::string::npos &&
+                     doc.ReadMaterial(entry.name, clearedBack) &&
+                     clearedBack.alphaMatteMode == EditorAlphaMatteMode::None,
+                 "Resetting alphaMatteMode to None must remove stale alpha_matte YAML lines");
+}
+
+bool VerifyAlphaMatteAndScreenOverlayUploads()
+{
+    struct LogResetGuard
+    {
+        ~LogResetGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorOverlayStage stage;
+    stage.map = "textures/decals/uac_logo";
+    stage.blended = true;
+    stage.blendSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+    stage.blendDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+
+    EditorTexture uacTex;
+    uacTex.name = "textures/decals/uac_logo";
+    uacTex.isNonTracedOverlay = true;
+    uacTex.baseStageIndex = 0u;
+    uacTex.shaderStages.push_back(stage);
+    uacTex.width = 2u;
+    uacTex.height = 1u;
+    uacTex.rgba = { 2u, 2u, 2u, 255u, 200u, 90u, 40u, 255u };
+    scene.textures.push_back(uacTex);
+
+    EditorOverlaySurface surf;
+    surf.shaderName = "textures/decals/uac_logo";
+    surf.instanceKey = "uac_0";
+    surf.baseStageIndex = 0u;
+    surf.firstOverlayStage = 0u;
+    surf.endOverlayStage = 1u;
+    surf.stages.push_back(stage);
+    surf.vertices.resize(4u);
+    for (QrVertex &v : surf.vertices)
+    {
+        v.normal[2] = 1.0f;
+        v.packedColor = 0xFFFFFFFFu;
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    scene.overlaySurfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t matIdx = mats.Ensure("textures/decals/uac_logo");
+    if (!Check(matIdx >= 0, "Ensure uac_logo material"))
+    {
+        return false;
+    }
+    mats.At(size_t(matIdx)).alphaMatteMode = EditorAlphaMatteMode::Black;
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+
+    EditorOverlaySceneUploadOptions opts;
+    opts.scene = &scene;
+    opts.materials = &mats;
+    opts.assets = &assets;
+    opts.camera = &cam;
+
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    g_lastBakedAlbedo.clear();
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    if (!Check(g_recordedRasterUploads.size() == 1u &&
+                   g_recordedRasterUploads[0].blendFuncSrc == QR_BLEND_FACTOR_SRC_ALPHA &&
+                   g_recordedRasterUploads[0].blendFuncDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+                   g_lastBakedAlbedo.size() == 8u && g_lastBakedAlbedo[3] == 0u &&
+                   g_lastBakedAlbedo[7] == 255u,
+               "Black matte overlay upload must unmatte backdrop alpha while keeping logo opaque"))
+    {
+        cache.Destroy(dummyInstance);
+        return false;
+    }
+
+    mats.At(size_t(matIdx)).alphaMatteMode = EditorAlphaMatteMode::None;
+    EditorOverlayLevelState ovState;
+    EditorOverlayInstanceOverride ov;
+    ov.key = "uac_0";
+    ov.blendMode = EditorOverlayBlendMode::Screen;
+    ovState.overrides.push_back(ov);
+    opts.overlayState = &ovState;
+    g_recordedRasterUploads.clear();
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    const bool screenOk =
+        Check(g_recordedRasterUploads.size() == 1u &&
+                  g_recordedRasterUploads[0].blendFuncSrc == QR_BLEND_FACTOR_ONE &&
+                  g_recordedRasterUploads[0].blendFuncDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+              "Screen overlay blend mode must use ONE / ONE_MINUS_SRC_COLOR");
+
+    cache.Destroy(dummyInstance);
+    return screenOk;
+}
+
+bool VerifyAlphaMatteTracedBakeAndPassThrough()
+{
+    EditorScene scene;
+    EditorTexture tex;
+    tex.name = "textures/decals/uac_traced";
+    tex.width = 2u;
+    tex.height = 1u;
+    tex.rgba = { 3u, 3u, 3u, 255u, 180u, 80u, 30u, 255u };
+    scene.textures.push_back(tex);
+
+    std::vector<QrMaterial> pool = { 10u };
+    EditorMaterialParams params;
+    params.alphaMatteMode = EditorAlphaMatteMode::Black;
+
+    EditorMaterialBakes bakes;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    g_lastBakedAlbedo.clear();
+    const QrMaterial baked =
+        bakes.Get(dummyInstance, tex.name, params, scene, pool,
+                  [](const std::string &n) {
+                      return (n == "textures/decals/uac_traced") ? 0 : -1;
+                  });
+    QrGeometryUploadInfo upload = {};
+    ApplyEditorMaterial(params, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    bakes.Destroy(dummyInstance);
+
+    return Check(baked != QR_NO_MATERIAL &&
+                     upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED,
+                 "Traced opaque surface with alphaMatteMode upgrades passThrough to ALPHA_TESTED") &&
+           Check(g_lastBakedAlbedo.size() == 8u && g_lastBakedAlbedo[3] == 0u &&
+                     g_lastBakedAlbedo[7] == 255u,
+                 "Traced material bake applies alphaMatteMode cleanly into albedo alpha");
+}
+
+bool TestSubtractiveAlphaMatteAndOverlayBlendModes()
+{
+    return VerifyAlphaMattePixelMathAndBleed() && VerifyAlphaMatteMaterialsYamlRoundTrip() &&
+           VerifyAlphaMatteAndScreenOverlayUploads() && VerifyAlphaMatteTracedBakeAndPassThrough();
+}
+
 struct OverlayTestVertexDesc
 {
     float x = 0.0f;
@@ -16452,6 +16656,7 @@ int main()
         TestAutoExposureBoundsInBuildEditorFrameParams,
         TestGiQualityLevelsMapToWave3IllumParams,
         TestAdaptiveRestirSettingsAndScreenshotUi,
+        TestSubtractiveAlphaMatteAndOverlayBlendModes,
         TestOverlayCategoryContractAndDefaults,
         TestOverlayInstanceSplittingAndKeys,
         TestOverlayPickingAndMarqueeSelection,

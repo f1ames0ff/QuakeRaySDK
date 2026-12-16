@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -1031,6 +1032,11 @@ void ApplyMaterialPassThroughAndRoughness(const EditorMaterialParams &material,
         passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
         break;
     case EditorMaterialType::None:
+        if (material.alphaMatteMode != EditorAlphaMatteMode::None &&
+            passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+        {
+            passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
+        }
         break;
     }
 
@@ -1357,6 +1363,224 @@ bool EditorMaterialPromotesOverlayToTraced(const EditorMaterialParams &material)
 {
     return material.mirror || material.type == EditorMaterialType::Glass ||
            material.type == EditorMaterialType::Water;
+}
+
+namespace
+{
+
+uint8_t ClampMatteByte(float v)
+{
+    return uint8_t(std::clamp(std::lround(v * 255.0f), 0l, 255l));
+}
+
+void ApplyBlackAlphaMattePixel(uint8_t ioRgba[4], float t0, float t1)
+{
+    const float r = float(ioRgba[0]) / 255.0f;
+    const float g = float(ioRgba[1]) / 255.0f;
+    const float b = float(ioRgba[2]) / 255.0f;
+    const float m = std::max({ r, g, b });
+    if (m <= t0)
+    {
+        ioRgba[0] = 0u;
+        ioRgba[1] = 0u;
+        ioRgba[2] = 0u;
+        ioRgba[3] = 0u;
+        return;
+    }
+    if (m >= t1)
+    {
+        return;
+    }
+
+    const float u = std::clamp((m - t0) / std::max(t1 - t0, 1.0e-4f), 0.0f, 1.0f);
+    const float alphaKey = u * u * (3.0f - 2.0f * u);
+    const float gain = t1 / std::max(m, 1.0e-4f);
+    ioRgba[0] = ClampMatteByte(std::min(r * gain, 1.0f));
+    ioRgba[1] = ClampMatteByte(std::min(g * gain, 1.0f));
+    ioRgba[2] = ClampMatteByte(std::min(b * gain, 1.0f));
+    ioRgba[3] = ClampMatteByte((float(ioRgba[3]) / 255.0f) * alphaKey);
+}
+
+void ApplyWhiteAlphaMattePixel(uint8_t ioRgba[4], float t0, float t1)
+{
+    const float r = float(ioRgba[0]) / 255.0f;
+    const float g = float(ioRgba[1]) / 255.0f;
+    const float b = float(ioRgba[2]) / 255.0f;
+    const float d = 1.0f - std::min({ r, g, b });
+    if (d <= t0)
+    {
+        ioRgba[0] = 255u;
+        ioRgba[1] = 255u;
+        ioRgba[2] = 255u;
+        ioRgba[3] = 0u;
+        return;
+    }
+    if (d >= t1)
+    {
+        return;
+    }
+
+    const float u = std::clamp((d - t0) / std::max(t1 - t0, 1.0e-4f), 0.0f, 1.0f);
+    const float alphaKey = u * u * (3.0f - 2.0f * u);
+    const float gain = t1 / std::max(d, 1.0e-4f);
+    ioRgba[0] = ClampMatteByte(1.0f - std::min((1.0f - r) * gain, 1.0f));
+    ioRgba[1] = ClampMatteByte(1.0f - std::min((1.0f - g) * gain, 1.0f));
+    ioRgba[2] = ClampMatteByte(1.0f - std::min((1.0f - b) * gain, 1.0f));
+    ioRgba[3] = ClampMatteByte((float(ioRgba[3]) / 255.0f) * alphaKey);
+}
+
+bool AccumulateOpaqueNeighborRgb(const std::vector<uint8_t> &src, uint32_t width, uint32_t height,
+                                 uint32_t x, uint32_t y, uint8_t outRgb[3])
+{
+    uint32_t sumR = 0;
+    uint32_t sumG = 0;
+    uint32_t sumB = 0;
+    uint32_t count = 0;
+    const int32_t x0 = (x > 0u) ? -1 : 0;
+    const int32_t x1 = (x + 1u < width) ? 1 : 0;
+    const int32_t y0 = (y > 0u) ? -1 : 0;
+    const int32_t y1 = (y + 1u < height) ? 1 : 0;
+
+    for (int32_t dy = y0; dy <= y1; dy++)
+    {
+        for (int32_t dx = x0; dx <= x1; dx++)
+        {
+            if (dx == 0 && dy == 0)
+            {
+                continue;
+            }
+            const size_t nIdx = (size_t(int32_t(y) + dy) * width + size_t(int32_t(x) + dx)) * 4u;
+            if (src[nIdx + 3u] == 0u)
+            {
+                continue;
+            }
+            sumR += src[nIdx + 0u];
+            sumG += src[nIdx + 1u];
+            sumB += src[nIdx + 2u];
+            count++;
+        }
+    }
+
+    if (count == 0u)
+    {
+        return false;
+    }
+    outRgb[0] = uint8_t(sumR / count);
+    outRgb[1] = uint8_t(sumG / count);
+    outRgb[2] = uint8_t(sumB / count);
+    return true;
+}
+
+void BleedCutoutPass(std::vector<uint8_t> &ioRgba, uint32_t width, uint32_t height)
+{
+    const std::vector<uint8_t> src = ioRgba;
+    for (uint32_t y = 0u; y < height; y++)
+    {
+        for (uint32_t x = 0u; x < width; x++)
+        {
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            if (src[idx + 3u] != 0u)
+            {
+                continue;
+            }
+            uint8_t rgb[3] = {};
+            if (AccumulateOpaqueNeighborRgb(src, width, height, x, y, rgb))
+            {
+                ioRgba[idx + 0u] = rgb[0];
+                ioRgba[idx + 1u] = rgb[1];
+                ioRgba[idx + 2u] = rgb[2];
+            }
+        }
+    }
+}
+
+} // namespace
+
+const char *EditorAlphaMatteModeKey(EditorAlphaMatteMode mode)
+{
+    switch (mode)
+    {
+    case EditorAlphaMatteMode::Black:
+        return "black";
+    case EditorAlphaMatteMode::White:
+        return "white";
+    case EditorAlphaMatteMode::None:
+    default:
+        return "none";
+    }
+}
+
+bool ParseEditorAlphaMatteMode(std::string_view text, EditorAlphaMatteMode &outMode)
+{
+    std::string low;
+    low.reserve(text.size());
+    for (unsigned char ch : text)
+    {
+        if (!std::isspace(ch))
+        {
+            low.push_back(char(std::tolower(ch)));
+        }
+    }
+    if (low == "none" || low == "off")
+    {
+        outMode = EditorAlphaMatteMode::None;
+        return true;
+    }
+    if (low == "black" || low == "unmatte_black" || low == "black_matte")
+    {
+        outMode = EditorAlphaMatteMode::Black;
+        return true;
+    }
+    if (low == "white" || low == "unmatte_white" || low == "white_matte")
+    {
+        outMode = EditorAlphaMatteMode::White;
+        return true;
+    }
+    return false;
+}
+
+void ApplyEditorAlphaMattePixel(uint8_t ioRgba[4], EditorAlphaMatteMode mode,
+                                float threshold, float softness)
+{
+    if (mode == EditorAlphaMatteMode::None || ioRgba == nullptr)
+    {
+        return;
+    }
+    const float t0 = std::clamp(std::isfinite(threshold) ? threshold : 0.04f, 0.0f, 0.95f);
+    const float span = std::max(std::clamp(std::isfinite(softness) ? softness : 0.30f, 0.0f, 1.0f),
+                                0.005f);
+    const float t1 = std::min(1.0f, t0 + span);
+    if (mode == EditorAlphaMatteMode::Black)
+    {
+        ApplyBlackAlphaMattePixel(ioRgba, t0, t1);
+    }
+    else if (mode == EditorAlphaMatteMode::White)
+    {
+        ApplyWhiteAlphaMattePixel(ioRgba, t0, t1);
+    }
+}
+
+void ApplyEditorAlphaMatteRgba(std::vector<uint8_t> &ioRgba, EditorAlphaMatteMode mode,
+                               float threshold, float softness)
+{
+    if (mode == EditorAlphaMatteMode::None)
+    {
+        return;
+    }
+    for (size_t i = 0; i + 3u < ioRgba.size(); i += 4u)
+    {
+        ApplyEditorAlphaMattePixel(&ioRgba[i], mode, threshold, softness);
+    }
+}
+
+void BleedEditorTransparentCutoutRgb(std::vector<uint8_t> &ioRgba, uint32_t width, uint32_t height)
+{
+    if (width == 0u || height == 0u || ioRgba.size() != size_t(width) * size_t(height) * 4u)
+    {
+        return;
+    }
+    BleedCutoutPass(ioRgba, width, height);
+    BleedCutoutPass(ioRgba, width, height);
 }
 
 void ApplyEditorSubsurface(const EditorMaterialParams &material, QrGeometryUploadInfo &upload)
@@ -1848,6 +2072,7 @@ struct BakeNeedFlags
     bool neutralMirrorAlbedo = false;
     bool uniformEmissiveForRaster = false;
     bool wantsEmissiveTint = false;
+    bool wantsAlphaMatte = false;
 };
 
 bool ShouldBakeSss(const EditorMaterialParams &params, int32_t normal, int32_t sssTex, bool glass)
@@ -1860,12 +2085,22 @@ bool ShouldBakeSss(const EditorMaterialParams &params, int32_t normal, int32_t s
     return sssTex >= 0 || !params.sssBlocks.empty() || normal >= 0;
 }
 
-bool NeedsMaterialBake(const BakeNeedFlags &f)
+bool NeedsMaterialSlotBake(const BakeNeedFlags &f)
 {
     return f.gloss >= 0 || f.wantsNormal || f.heightTex >= 0 || f.emissive >= 0 ||
-           f.passesLight || f.blendsEmission || f.metalFromNormalAlpha || f.masksEmission ||
-           f.masksGloss || f.paintsOverlay || f.fullbright || f.needsSss ||
-           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster || f.wantsEmissiveTint;
+           f.passesLight || f.metalFromNormalAlpha || f.paintsOverlay || f.needsSss;
+}
+
+bool NeedsMaterialFeatureBake(const BakeNeedFlags &f)
+{
+    return f.blendsEmission || f.masksEmission || f.masksGloss || f.fullbright ||
+           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster || f.wantsEmissiveTint ||
+           f.wantsAlphaMatte;
+}
+
+bool NeedsMaterialBake(const BakeNeedFlags &f)
+{
+    return NeedsMaterialSlotBake(f) || NeedsMaterialFeatureBake(f);
 }
 
 SourceImage SelectBakeFallbackImage(const SourceImage &albedo, const SourceImage &gloss,
@@ -2181,6 +2416,9 @@ struct BakeAlbedoTarget
     bool neutralMirrorAlbedo = false;
     uint32_t targetWidth = 0;
     uint32_t targetHeight = 0;
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 };
 
 void StampBakeAlbedoAndOverlay(const BakeAlbedoTarget &target, uint32_t x, uint32_t y,
@@ -2198,6 +2436,8 @@ void StampBakeAlbedoAndOverlay(const BakeAlbedoTarget &target, uint32_t x, uint3
         uint8_t base[4] = {};
         SampleSourceBilinear(target.albedoImage, x, y, target.targetWidth, target.targetHeight,
                              base);
+        ApplyEditorAlphaMattePixel(base, target.alphaMatteMode, target.alphaMatteThreshold,
+                                   target.alphaMatteSoftness);
 
         // gl_texmgr.c multiplies the albedo by base_factor and keeps the alpha only where the
         // texture is meant to carry one; a scene image's alpha is already what the map's
@@ -2609,7 +2849,8 @@ BakeNeedFlags BuildNeedFlagsForContext(const EditorMaterialParams &params,
                           out.needsSss,
                           out.neutralMirrorAlbedo,
                           uniformEmissiveForRaster,
-                          wantsEmissiveTint };
+                          wantsEmissiveTint,
+                          params.alphaMatteMode != EditorAlphaMatteMode::None };
 }
 
 bool ResolveBakeContext(const std::string &name, const EditorMaterialParams &params,
@@ -2766,6 +3007,8 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
         ctx.albedoImage,         ctx.overlayImage, params.baseFactor,
         ctx.compositeOverlay,    ctx.neutralMirrorAlbedo,
         ctx.targetWidth,         ctx.targetHeight,
+        params.alphaMatteMode,   params.alphaMatteThreshold,
+        params.alphaMatteSoftness,
     };
     const BakeNormalAlphaInputs normalAlphaInputs{
         ctx.heightImage, sssMaskBytes, ctx.targetWidth, ctx.targetHeight, ctx.glass,
@@ -2807,6 +3050,10 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             normalData[offset + 3] =
                 ResolveBakedNormalAlpha(normalAlphaInputs, x, y, maskPixelIndex);
         }
+    }
+    if (params.alphaMatteMode != EditorAlphaMatteMode::None)
+    {
+        BleedEditorTransparentCutoutRgb(albedoData, ctx.targetWidth, ctx.targetHeight);
     }
     emissAccum.mean *= double(ctx.underlayOpenFraction);
 }
@@ -2860,6 +3107,12 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
     key.height = ctx.targetHeight;
     key.bumpScale = params.bumpScale;
     key.transparency = ctx.transparency;
+    if (params.alphaMatteMode != EditorAlphaMatteMode::None)
+    {
+        key.alphaMatteMode = params.alphaMatteMode;
+        key.alphaMatteThreshold = params.alphaMatteThreshold;
+        key.alphaMatteSoftness = params.alphaMatteSoftness;
+    }
     key.lumaBlend = params.lumaBlend;
     key.metalnessFromNormalAlpha = params.glossEnabled && params.metalnessFromNormalAlpha;
     key.enabled = params.enabled;

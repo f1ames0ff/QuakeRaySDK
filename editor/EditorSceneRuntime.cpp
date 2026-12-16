@@ -1663,11 +1663,21 @@ EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterized
     batch.color = { base * tintR, base * tintG, base * tintB, 1.0f };
     batch.texCoordScale = { params.textureScaleU, params.textureScaleV };
     batch.texCoordOffset = { params.textureOffsetU, params.textureOffsetV };
-    batch.pipelineState =
-        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
-    if (surface.kind == EditorSurfaceKind::Fence)
+    if (params.alphaMatteMode != EditorAlphaMatteMode::None)
     {
-        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+        batch.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        batch.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+        batch.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    }
+    else
+    {
+        batch.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+        if (surface.kind == EditorSurfaceKind::Fence)
+        {
+            batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+        }
     }
     if (params.textureScaleU != 1.0f || params.textureScaleV != 1.0f ||
         params.textureOffsetU != 0.0f || params.textureOffsetV != 0.0f)
@@ -1787,6 +1797,8 @@ void EditorSceneRuntime::UploadForceRasterizedSurfaces(QrInstance instance) cons
         upload.texCoordOffset[1] = batch.texCoordOffset.data[1];
         upload.material = batch.material;
         upload.pipelineState = batch.pipelineState;
+        upload.blendFuncSrc = batch.blendFuncSrc;
+        upload.blendFuncDst = batch.blendFuncDst;
         qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
     }
 }
@@ -5293,6 +5305,8 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
         rUpload.texCoordOffset[1] = batch.texCoordOffset.data[1];
         rUpload.material = batch.material;
         rUpload.pipelineState = batch.pipelineState;
+        rUpload.blendFuncSrc = batch.blendFuncSrc;
+        rUpload.blendFuncDst = batch.blendFuncDst;
         qrUploadRasterizedGeometry(frame.instance, &rUpload, nullptr, nullptr);
         return;
     }
@@ -5411,17 +5425,17 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
         return;
     }
 
-    const auto resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
-                                       bool cleanAdditiveBlack, bool addScreenEmission) {
-        const std::vector<const std::vector<EditorTexture> *> extraLists = {
-            &model.surfaceTextures,
-            &model.skins,
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveOverlayMat =
+        [&](const EditorOverlayMaterialRequest &baseReq) {
+            const std::vector<const std::vector<EditorTexture> *> extraLists = {
+                &model.surfaceTextures,
+                &model.skins,
+            };
+            EditorOverlayMaterialRequest request = baseReq;
+            request.extraTextureLists = &extraLists;
+            return overlayCache.GetOverlayStageMaterial(frame.instance, *frame.assets, scene,
+                                                        request);
         };
-        const EditorOverlayMaterialRequest request{
-            imageName, clampMap, cleanAdditiveBlack, addScreenEmission, &extraLists,
-        };
-        return overlayCache.GetOverlayStageMaterial(frame.instance, *frame.assets, scene, request);
-    };
 
     std::vector<QrVertex> overlayVerts = frame.worldVerts;
     std::vector<uint32_t> overlayIndices = frame.worldIndices;
@@ -5440,6 +5454,9 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
     ovInput.disabledStagesMask = params.disabledStagesMask;
     ovInput.baseTextureOverride = params.baseTexture;
+    ovInput.alphaMatteMode = params.alphaMatteMode;
+    ovInput.alphaMatteThreshold = params.alphaMatteThreshold;
+    ovInput.alphaMatteSoftness = params.alphaMatteSoftness;
     ovInput.texCoordScale[0] = params.textureScaleU;
     ovInput.texCoordScale[1] = params.textureScaleV;
     ovInput.texCoordOffset[0] = params.textureOffsetU;
@@ -5803,14 +5820,29 @@ EditorMaterialParams BuildPromotedOverlayEffectiveParams(const EditorMaterialPar
     {
         effective.emissiveFactor *= std::max(0.0f, resolved.effectiveEmissiveScale);
     }
+    if (effective.alphaMatteMode == EditorAlphaMatteMode::None)
+    {
+        if (resolved.blendMode == EditorOverlayBlendMode::UnmatteBlack)
+        {
+            effective.alphaMatteMode = EditorAlphaMatteMode::Black;
+        }
+        else if (resolved.blendMode == EditorOverlayBlendMode::UnmatteWhite)
+        {
+            effective.alphaMatteMode = EditorAlphaMatteMode::White;
+        }
+    }
     return effective;
 }
 
 bool ShouldUsePromotedMapOverlayCutout(const EditorScene &scene, const EditorOverlaySurface &surf,
-                                       const EditorResolvedOverlayState &resolved, int32_t texIdx)
+                                       const EditorResolvedOverlayState &resolved,
+                                       const EditorMaterialParams &effectiveParams, int32_t texIdx)
 {
-    if (resolved.blendMode == EditorOverlayBlendMode::Alpha ||
-        resolved.blendMode == EditorOverlayBlendMode::Cutout)
+    if (effectiveParams.alphaMatteMode != EditorAlphaMatteMode::None ||
+        resolved.blendMode == EditorOverlayBlendMode::Alpha ||
+        resolved.blendMode == EditorOverlayBlendMode::Cutout ||
+        resolved.blendMode == EditorOverlayBlendMode::UnmatteBlack ||
+        resolved.blendMode == EditorOverlayBlendMode::UnmatteWhite)
     {
         return true;
     }
@@ -5916,7 +5948,8 @@ void EditorSceneRuntime::UploadPromotedSingleMapOverlay(QrInstance instance,
         AppendPromotedTwoSidedBackfaces(verts, indices);
     }
 
-    const bool useCutout = ShouldUsePromotedMapOverlayCutout(scene, surf, resolved, texIdx);
+    const bool useCutout =
+        ShouldUsePromotedMapOverlayCutout(scene, surf, resolved, effectiveParams, texIdx);
     const PromotedOverlaySubmitDesc desc{
         0x200000000ull + uint64_t(overlayIndex) + 1u, verts, indices, mat, effectiveParams,
         useCutout, resolved.effectiveColor,
@@ -5962,8 +5995,11 @@ void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
         mat = fallbackMaterial;
     }
 
-    const bool useCutout = decal.blendMode == EditorOverlayBlendMode::Alpha ||
+    const bool useCutout = effectiveParams.alphaMatteMode != EditorAlphaMatteMode::None ||
+                           decal.blendMode == EditorOverlayBlendMode::Alpha ||
                            decal.blendMode == EditorOverlayBlendMode::Cutout ||
+                           decal.blendMode == EditorOverlayBlendMode::UnmatteBlack ||
+                           decal.blendMode == EditorOverlayBlendMode::UnmatteWhite ||
                            OverlayTextureHasCutoutAlpha(scene, texIdx);
     const PromotedOverlaySubmitDesc desc{
         0x280000000ull + uint64_t(decalIndex) + 1u, mesh.vertices, mesh.indices, mat,

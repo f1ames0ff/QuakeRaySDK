@@ -1627,7 +1627,7 @@ struct PreviewSectionUploadContext
     QrMaterial cutoutBackingMaterial = QR_NO_MATERIAL;
     const std::function<QrMaterial(const std::string &, const EditorMaterialParams &, bool)>
         *resolveMat = nullptr;
-    const std::function<QrMaterial(const std::string &, bool, bool, bool)> *resolveOverlayMat =
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> *resolveOverlayMat =
         nullptr;
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
 };
@@ -1768,6 +1768,9 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
         (state.params.type == EditorMaterialType::Glass) ? state.params.transparency : 1.0f;
     input.disabledStagesMask = state.params.disabledStagesMask;
     input.baseTextureOverride = state.params.baseTexture;
+    input.alphaMatteMode = state.params.alphaMatteMode;
+    input.alphaMatteThreshold = state.params.alphaMatteThreshold;
+    input.alphaMatteSoftness = state.params.alphaMatteSoftness;
     input.texCoordScale[0] = state.params.textureScaleU;
     input.texCoordScale[1] = state.params.textureScaleV;
     input.texCoordOffset[0] = state.params.textureOffsetU;
@@ -1908,17 +1911,24 @@ QrMaterial EditorApp::GetCutoutBackingMaterial()
     return m_runtime.overlayCache.GetCutoutBackingMaterial(m_instance);
 }
 
-QrMaterial EditorApp::GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
-                                              bool cleanAdditiveBlack, bool addScreenEmission)
+QrMaterial EditorApp::GetOverlayStageMaterial(const EditorOverlayMaterialRequest &request)
 {
     const std::vector<const std::vector<EditorTexture> *> extraLists = {
         &m_previewModel.surfaceTextures,
         &m_previewModel.skins,
     };
+    EditorOverlayMaterialRequest resolved = request;
+    resolved.extraTextureLists = &extraLists;
+    return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene, resolved);
+}
+
+QrMaterial EditorApp::GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
+                                              bool cleanAdditiveBlack, bool addScreenEmission)
+{
     const EditorOverlayMaterialRequest request{
-        imageName, clampMap, cleanAdditiveBlack, addScreenEmission, &extraLists,
+        imageName, clampMap, cleanAdditiveBlack, addScreenEmission, nullptr,
     };
-    return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene, request);
+    return GetOverlayStageMaterial(request);
 }
 
 void EditorApp::DestroyOverlayMaterials()
@@ -1983,11 +1993,9 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
                                 bool forceEnvBase) {
                 return ResolvePreviewMaterial(name, p, forceEnvBase);
             };
-        const std::function<QrMaterial(const std::string &, bool, bool, bool)> resolveOverlayMat =
-            [this](const std::string &imageName, bool clampMap, bool cleanAdditiveBlack,
-                   bool addScreenEmission) {
-                return GetOverlayStageMaterial(imageName, clampMap, cleanAdditiveBlack,
-                                               addScreenEmission);
+        const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveOverlayMat =
+            [this](const EditorOverlayMaterialRequest &request) {
+                return GetOverlayStageMaterial(request);
             };
         const std::function<bool(QrMaterial)> hasMaterialEmission = [this](QrMaterial mat) {
             return HasPreviewMaterialEmission(m_previewMaterialBakes, m_runtime, mat);
