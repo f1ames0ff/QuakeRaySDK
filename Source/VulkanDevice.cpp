@@ -1735,6 +1735,34 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu,
     gu->lightVolumeAtlasParams[3] = 0u;
 }
 
+static void FillUnderwaterMurkUniforms(ShGlobalUniform *gu,
+                                       const QrDrawFramePostEffectsParams &postEffects)
+{
+    const bool ignoreCameraMedia =
+        postEffects.pScreenLiquids != nullptr &&
+        (postEffects.pScreenLiquids->flags & QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT) != 0u;
+
+    float murkIntensity = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;
+    float murkDensity = QR_DEFAULT_UNDERWATER_MURK_DENSITY;
+    if (const QrPostEffectsUnderwaterParams *uw = postEffects.pUnderwater)
+    {
+        if (uw->isActive == 0)
+        {
+            murkIntensity = 0.0f;
+            murkDensity = 0.0f;
+        }
+        else
+        {
+            murkIntensity = std::isfinite(uw->murkIntensity) ? std::clamp(uw->murkIntensity, 0.0f, 2.0f) : 0.0f;
+            murkDensity = std::isfinite(uw->murkDensity) ? std::clamp(uw->murkDensity, 0.0f, 3.0f) : 0.0f;
+        }
+    }
+
+    gu->transparencyFroxelBlendParams[1] = murkIntensity;
+    gu->transparencyFroxelBlendParams[2] = murkDensity;
+    gu->transparencyFroxelBlendParams[3] = ignoreCameraMedia ? 1.0f : 0.0f;
+}
+
 static void FillUniformBaseIllumination(ShGlobalUniform *gu,
                                         const QrDrawFrameIlluminationParams *pIllum,
                                         uint32_t lightIndexIgnoreFpv,
@@ -1973,6 +2001,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
+    FillUnderwaterMurkUniforms(gu, drawInfo.postEffectParams);
 
     if( drawInfo.pBloomParams != nullptr )
     {

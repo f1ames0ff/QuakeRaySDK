@@ -62,6 +62,9 @@
 #include "GlassPaint.hlsli"
 #include "SurfaceStains.hlsli"
 #include "LiquidWaves.hlsli"
+#if defined(Q2_REFL_REFR_SHADER)
+#include "UnderwaterAtmosphere.hlsli"
+#endif
 
 #if defined(DESC_SET_OCCLUDER_DEPTH)
 [[vk::binding(0, DESC_SET_OCCLUDER_DEPTH), vk::image_format("r32f")]] RWTexture2D<float> g_occluderDepth;
@@ -924,14 +927,33 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
     compositeGlassPaint(cbPix, surfaceOverlay);
 }
 
+float4 q2EvalPrimaryLiquidMurk(const int2 pix, const float3 cameraRayDir, const bool isSky)
+{
+    float segLen = min(globalUniform.rayLength, 32.0);
+    if (!isSky)
+    {
+        const uint surfFlags = asuint(framebufSurfacePosition.Load(pix).w);
+        if ((surfFlags & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON |
+                          INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u)
+        {
+            return (float4)0.0;
+        }
+        segLen = framebufDepthWorld.Load(pix).r;
+    }
+
+    return q2EvalLiquidMurkSegment(
+        globalUniform.cameraPosition.xyz,
+        cameraRayDir,
+        segLen,
+        globalUniform.cameraMediaType,
+        globalUniform.waterColorAndDensity.rgb,
+        1.0,
+        (float3)1.0);
+}
+
 RAYGEN_PRIMARY_ENTRY_ATTR
 void main()
 {
-    if (globalUniform.reflectRefractMaxDepth == 0)
-    {
-        return;
-    }
-
     const int2 regularPix = (int2)DispatchRaysIndex().xy;
     const int2 pix = getCheckerboardPix(regularPix);
     const float2 inUV = getPixelUVWithJitter(regularPix);
@@ -942,8 +964,42 @@ void main()
     framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
     const float3 cameraRayDir = getRayDir(inUV);
 
+    const bool murkEnabled =
+        (globalUniform.debugShowFlags == 0u) &&
+        isfinite(globalUniform.transparencyFroxelBlendParams.y) &&
+        (globalUniform.transparencyFroxelBlendParams.y > 1e-4) &&
+        isfinite(globalUniform.transparencyFroxelBlendParams.z) &&
+        (globalUniform.transparencyFroxelBlendParams.z > 1e-4);
+    const bool cameraInLiquid =
+        (globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
+         globalUniform.cameraMediaType == MEDIA_TYPE_ACID) &&
+        !(isfinite(globalUniform.transparencyFroxelBlendParams.w) &&
+          globalUniform.transparencyFroxelBlendParams.w > 0.5);
+
+    if (globalUniform.reflectRefractMaxDepth == 0)
+    {
+        if (cameraInLiquid && murkEnabled)
+        {
+            const bool primarySky = (framebufIsSky.Load(pix).r != 0);
+            const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, primarySky);
+            if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
+            {
+                framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
+            }
+        }
+        return;
+    }
+
     if (framebufIsSky.Load(pix).r != 0)
     {
+        if (cameraInLiquid && murkEnabled)
+        {
+            const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, true);
+            if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
+            {
+                framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
+            }
+        }
         return;
     }
 
@@ -963,6 +1019,14 @@ void main()
         }
         if (!primaryNeedsReflRefr)
         {
+            if (cameraInLiquid && murkEnabled)
+            {
+                const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, false);
+                if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
+                {
+                    framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
+                }
+            }
             return;
         }
     }
@@ -999,6 +1063,16 @@ void main()
     float4 q2Transparent                  = framebufQ2Transparent.Load(pix);
 
     float4 q2FogAccum                     = framebufQ2FogAccum.Load(pix);
+    bool   fogAccumModified               = false;
+    if (cameraInLiquid && murkEnabled)
+    {
+        const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, false);
+        if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
+        {
+            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, primaryMurk);
+            fogAccumModified = true;
+        }
+    }
 
     RayCone rayCone;
     rayCone.width = 0;
@@ -1696,6 +1770,19 @@ void main()
         q2FoldSegmentParticleSmokeLayer(segLayer, throughput, primaryRouteToParticleLayer,
                                         particleLayerAccum, q2Transparent);
 
+        if (murkEnabled &&
+            (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID) &&
+            segDist > 0.05)
+        {
+            const float4 segMurk = q2EvalLiquidMurkSegment(
+                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, throughput);
+            if (segMurk.a > 0.0 || max(segMurk.r, max(segMurk.g, segMurk.b)) > 0.0)
+            {
+                q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, segMurk);
+                fogAccumModified = true;
+            }
+        }
+
         if (!segHitSurface)
         {
             const float skyLod = primaryIsGlass && globalUniform.glassBlur == 0u ? 0.0 : h.roughness * (SKY_MIP_COUNT - 1.0);
@@ -1704,7 +1791,7 @@ void main()
 
             uint4 q2SegFog1, q2SegFog2;
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
-            q2FogAccum = q2AlphaBlendPremultiplied(q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0), q2FogAccum);
+            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
 
             if (correctMotionVector == 2 && isPixOdd)
             {
@@ -1736,7 +1823,7 @@ void main()
 
         uint4 q2SegFog1, q2SegFog2;
         q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
-        q2FogAccum = q2AlphaBlendPremultiplied(q2SegmentFog(q2SegFog1, q2SegFog2, rayLen), q2FogAccum);
+        q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, rayLen));
 
         hitInfoWasOverwritten = true;
         if (correctMotionVector == 2 && isPixOdd)
@@ -1767,6 +1854,10 @@ void main()
         pix, primaryRouteToParticleLayer, particleLayerAccum, splitBranchAlphaWeight, surfaceOverlay);
     if (!hitInfoWasOverwritten)
     {
+        if (fogAccumModified)
+        {
+            framebufQ2FogAccum[pix] = q2FogAccum;
+        }
         return;
     }
 

@@ -1478,26 +1478,8 @@ OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs 
 
     push.data[12] = opticalCaStrength;
     push.data[13] = std::max(1.0f, SanitizeClamped(inputs.hdrDisplayPeakRatio, 1.0f, 128.0f));
-
-    const bool ignoreCameraMedia =
-        inputs.postEffectParams.pScreenLiquids != nullptr &&
-        (inputs.postEffectParams.pScreenLiquids->flags & QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT) != 0u;
-    if (!ignoreCameraMedia)
-    {
-        if (const auto *uw = inputs.postEffectParams.pUnderwater)
-        {
-            if (uw->isActive != 0)
-            {
-                push.data[14] = SanitizeClamped(uw->murkIntensity, 0.0f, 2.0f);
-                push.data[15] = SanitizeClamped(uw->murkDensity, 0.0f, 3.0f);
-            }
-        }
-        else
-        {
-            push.data[14] = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;
-            push.data[15] = QR_DEFAULT_UNDERWATER_MURK_DENSITY;
-        }
-    }
+    push.data[14] = 0.0f;
+    push.data[15] = 0.0f;
     return push;
 }
 
