@@ -840,6 +840,7 @@ struct RenderConfig
     bool murkEnabled = true;
     float murkIntensity = 1.0f;
     float murkDensity = 1.0f;
+    float murkSoftness = 1.0f;
     bool disableLights = false;
     bool froxelsEnabled = false;
     bool spotConeOnly = false;
@@ -1307,6 +1308,8 @@ private:
         fxUnderwater.blurStrength = 0.0f;
         fxUnderwater.particleIntensity = 0.0f;
         fxUnderwater.particleDensity = 0.0f;
+        fxUnderwater.murkSoftnessConfigured = QR_TRUE;
+        fxUnderwater.murkSoftness = cfg.murkSoftness;
 
         QrDrawFramePostEffectsParams postFx = {};
         postFx.pBloom = &fxBloom;
@@ -2370,29 +2373,38 @@ bool VerifyAboveWaterSpotConeSmoothness(WaterCausticsSmokeApp &app)
     onCfg.murkEnabled = true;
     onCfg.murkIntensity = 1.25f;
     onCfg.murkDensity = 1.15f;
+    onCfg.murkSoftness = 1.0f;
+
+    RenderConfig crispCfg = onCfg;
+    crispCfg.murkSoftness = 0.0f;
 
     RenderConfig greyCfg = onCfg;
     greyCfg.fixedAlbedo = 0.45f;
 
-    FrameCapture offCap, onCap, greyCap;
-    const ShotCaptureSpec specs[3] = {
+    FrameCapture offCap, onCap, crispCap, greyCap;
+    const ShotCaptureSpec specs[4] = {
         { "murk_spot_cone_off", offCfg, &offCap },
         { "murk_spot_cone_on", onCfg, &onCap },
+        { "murk_spot_cone_crisp", crispCfg, &crispCap },
         { "murk_spot_cone_grey", greyCfg, &greyCap },
     };
-    if (!RenderShotBatch(app, specs, 3u))
+    if (!RenderShotBatch(app, specs, 4u))
     {
         return false;
     }
 
     const DiffMetrics centerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.28f, 0.68f, 0.62f);
     const DiffMetrics outerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.32f, 0.44f, 0.58f);
+    const DiffMetrics crispOuterDiff = MeasureDiff(crispCap, offCap, 0.35f, 0.32f, 0.44f, 0.58f);
     const RoiMetrics greyRoi = MeasureRoi(greyCap, 0.30f, 0.25f, 0.72f, 0.65f);
-    std::printf("Spot cone smoothness: center(meanAbs=%.4f dB=%.4f dR=%.4f) outer(dB=%.4f dR=%.4f) greyGrad=%.5f\n",
-                centerDiff.meanAbs, centerDiff.dB, centerDiff.dR, outerDiff.dB, outerDiff.dR, greyRoi.gradLum);
+    std::printf(
+        "Spot cone smoothness: center(meanAbs=%.4f dB=%.4f dR=%.4f) outer(dB=%.4f crispDB=%.4f dR=%.4f) greyGrad=%.5f\n",
+        centerDiff.meanAbs, centerDiff.dB, centerDiff.dR, outerDiff.dB, crispOuterDiff.dB,
+        outerDiff.dR, greyRoi.gradLum);
 
     const bool centerOk = centerDiff.meanAbs > 0.004f && centerDiff.dB > centerDiff.dR;
-    const bool haloOk = outerDiff.dB > 0.002f && outerDiff.dB > outerDiff.dR;
+    const bool haloOk = outerDiff.dB > 0.002f && outerDiff.dB > outerDiff.dR &&
+                        outerDiff.dB > crispOuterDiff.dB + 0.002f;
     const bool smoothOk = greyRoi.gradLum <= 0.030f;
     if (!centerOk || !haloOk || !smoothOk)
     {

@@ -9128,8 +9128,12 @@ bool VerifyInitialTabRoutingCases()
         { "Fog", int32_t(EditorLightTab::CloudsFog), EditorWorkspaceMode::Light, true },
         { "LocalGI", int32_t(EditorLightTab::LocalGi), EditorWorkspaceMode::Light, true },
         { "LightSystem", int32_t(EditorLightTab::System), EditorWorkspaceMode::Light, true },
-        { "Models", 1, EditorWorkspaceMode::Material, true },
-        { "System", 3, EditorWorkspaceMode::Material, true },
+        { "Models", int32_t(EditorMaterialTab::Models), EditorWorkspaceMode::Material, true },
+        { "Entities", int32_t(EditorMaterialTab::Entities), EditorWorkspaceMode::Material, true },
+        { "Liquids", int32_t(EditorMaterialTab::Liquids), EditorWorkspaceMode::Material, true },
+        { "Water", int32_t(EditorMaterialTab::Liquids), EditorWorkspaceMode::Material, true },
+        { "Acid", int32_t(EditorMaterialTab::Liquids), EditorWorkspaceMode::Material, true },
+        { "System", int32_t(EditorMaterialTab::System), EditorWorkspaceMode::Material, true },
         { "UnknownTab", 0, EditorWorkspaceMode::Material, false },
         { "", 0, EditorWorkspaceMode::Material, false },
     };
@@ -13949,6 +13953,92 @@ bool TestEditorMenuBarFpsCounterAndFixedLayout()
         false);
 }
 
+bool TestLiquidsSettingsAndCameraMedia()
+{
+    EditorRenderSettings s;
+    EditorSunState sun;
+    const char *cfgText =
+        "rt_water_color \"64 128 192\"\n"
+        "rt_water_acidcolor \"32 192 48\"\n"
+        "rt_underwater \"1\"\n"
+        "rt_underwater_murk \"1.4\"\n"
+        "rt_underwater_murk_density \"1.8\"\n"
+        "rt_underwater_murk_softness \"0.35\"\n"
+        "rt_underwater_particles_density \"1.5\"\n"
+        "rt_caustics_intensity \"2.1\"\n";
+    ApplyEditorConfigText(cfgText, s, sun);
+
+    EditorFrameParams fp;
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 1.0f, viewer, nullptr, fp);
+
+    if (!Check(fp.underwater.murkSoftnessConfigured == QR_TRUE &&
+                   Near(fp.underwater.murkSoftness, 0.35f, 1e-4f) &&
+                   Near(fp.underwater.murkIntensity, 1.4f, 1e-4f) &&
+                   Near(fp.underwater.murkDensity, 1.8f, 1e-4f) &&
+                   Near(fp.underwater.particleDensity, 1.5f, 1e-4f) &&
+                   Near(fp.reflectRefract.causticsIntensity, 2.1f, 1e-4f) &&
+                   Near(s.waterColor[0], 64.0f / 255.0f, 1e-4f) &&
+                   Near(s.acidColor[1], 192.0f / 255.0f, 1e-4f),
+               "liquid config parsing or frame params mismatch"))
+    {
+        return false;
+    }
+
+    const EditorRenderSettings baseline;
+    s.fogDensity = 0.25f;
+    s.bloomIntensity = 0.9f;
+    ResetEditorLiquidsSettings(s, baseline);
+    if (!Check(Near(s.underwaterMurkSoftness, baseline.underwaterMurkSoftness, 1e-4f) &&
+                   Near(s.underwaterMurkDensity, baseline.underwaterMurkDensity, 1e-4f) &&
+                   Near(s.waterColor[0], baseline.waterColor[0], 1e-4f) &&
+                   Near(s.acidColor[0], baseline.acidColor[0], 1e-4f) &&
+                   Near(s.fogDensity, 0.25f, 1e-4f) && Near(s.bloomIntensity, 0.9f, 1e-4f),
+               "ResetEditorLiquidsSettings must scope strictly to liquids settings"))
+    {
+        return false;
+    }
+
+    EditorSceneRuntime rt;
+    EditorResolvedMediumVolume waterVol;
+    waterVol.kind = EditorParticleMediumType::Water;
+    waterVol.boundsMinUnits[0] = -10.0f; waterVol.boundsMinUnits[1] = -10.0f; waterVol.boundsMinUnits[2] = -50.0f;
+    waterVol.boundsMaxUnits[0] = 10.0f;  waterVol.boundsMaxUnits[1] = 10.0f;  waterVol.boundsMaxUnits[2] = -5.0f;
+
+    EditorResolvedMediumVolume acidVol;
+    acidVol.kind = EditorParticleMediumType::Slime;
+    acidVol.boundsMinUnits[0] = 20.0f; acidVol.boundsMinUnits[1] = -10.0f; acidVol.boundsMinUnits[2] = -50.0f;
+    acidVol.boundsMaxUnits[0] = 40.0f; acidVol.boundsMaxUnits[1] = 10.0f;  acidVol.boundsMaxUnits[2] = -5.0f;
+
+    EditorResolvedMediumVolume lavaVol;
+    lavaVol.kind = EditorParticleMediumType::Lava;
+    lavaVol.boundsMinUnits[0] = 60.0f; lavaVol.boundsMinUnits[1] = -10.0f; lavaVol.boundsMinUnits[2] = -50.0f;
+    lavaVol.boundsMaxUnits[0] = 80.0f; lavaVol.boundsMaxUnits[1] = 10.0f;  lavaVol.boundsMaxUnits[2] = -5.0f;
+
+    rt.resolvedMediumVolumes = { waterVol, acidVol, lavaVol };
+
+    const float inWater[3] = { 0.0f, 0.0f, -20.0f };
+    const float inAcid[3] = { 30.0f, 0.0f, -20.0f };
+    const float aboveWater[3] = { 0.0f, 0.0f, 10.0f };
+    const float inLava[3] = { 70.0f, 0.0f, -20.0f };
+
+    QrDrawFrameInfo draw = {};
+    rt.PopulateDrawFrame(nullptr, inWater, 1280u, 720u, fp, draw);
+    const QrMediaType mWater = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, inAcid, 1280u, 720u, fp, draw);
+    const QrMediaType mAcid = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, aboveWater, 1280u, 720u, fp, draw);
+    const QrMediaType mAir = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, inLava, 1280u, 720u, fp, draw);
+    const QrMediaType mLava = fp.reflectRefract.typeOfMediaAroundCamera;
+
+    return Check(mWater == QR_MEDIA_TYPE_WATER && mAcid == QR_MEDIA_TYPE_ACID &&
+                     mAir == QR_MEDIA_TYPE_VACUUM && mLava == QR_MEDIA_TYPE_VACUUM,
+                 "PopulateDrawFrame viewer media detection mismatch");
+}
+
 } // namespace
 
 int main()
@@ -14039,6 +14129,7 @@ int main()
         TestUnifiedLightPowerAndGlobalScaling,
         TestUnifiedDlightParity,
         TestEditorMenuBarFpsCounterAndFixedLayout,
+        TestLiquidsSettingsAndCameraMedia,
     };
 
     for (TestFn test : kTests)

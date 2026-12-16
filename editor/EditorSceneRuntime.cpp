@@ -48,6 +48,34 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
     }
 }
 
+QrMediaType ResolveEditorViewerMedia(const std::vector<EditorResolvedMediumVolume> &volumes,
+                                     const float viewerPos[3])
+{
+    if (viewerPos == nullptr)
+    {
+        return QR_MEDIA_TYPE_VACUUM;
+    }
+
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        if (vol.kind != EditorParticleMediumType::Water &&
+            vol.kind != EditorParticleMediumType::Slime)
+        {
+            continue;
+        }
+        const bool inside =
+            viewerPos[0] >= vol.boundsMinUnits[0] && viewerPos[0] <= vol.boundsMaxUnits[0] &&
+            viewerPos[1] >= vol.boundsMinUnits[1] && viewerPos[1] <= vol.boundsMaxUnits[1] &&
+            viewerPos[2] >= vol.boundsMinUnits[2] && viewerPos[2] <= vol.boundsMaxUnits[2];
+        if (inside)
+        {
+            return vol.kind == EditorParticleMediumType::Slime ? QR_MEDIA_TYPE_ACID
+                                                               : QR_MEDIA_TYPE_WATER;
+        }
+    }
+    return QR_MEDIA_TYPE_VACUUM;
+}
+
 void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
                                                 bool hasValidMaterialEmission,
                                                 bool uniformFullTextureEmissive,
@@ -2539,6 +2567,8 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    outFrameParams.reflectRefract.typeOfMediaAroundCamera =
+        ResolveEditorViewerMedia(resolvedMediumVolumes, viewerPos);
     uint32_t lvCount = 0u;
     for (const EditorLocalLightVolume &lv : localLightVolumes)
     {

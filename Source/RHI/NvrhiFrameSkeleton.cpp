@@ -523,6 +523,7 @@ RhiLightShaftVolumePass::Params BuildLightShaftVolumeParams(
 
     CopyVec3ToVec4(volumeParams.worldCenter, godRays.worldCenter);
     CopyVec3ToVec4(volumeParams.worldHalfSizeInv, godRays.worldHalfSizeInv);
+    volumeParams.worldHalfSizeInv[3] = 1.0f + std::clamp(godRays.murkSoftness, 0.0f, 2.0f);
     memcpy(volumeParams.sunDirection, godRays.sunDirection, sizeof(volumeParams.sunDirection));
     ConfigureLightShaftVolumeSun(godRays, modes.lightShaftsActive, modes.froxelSunActive, volumeParams);
     CopyVec3ToVec4(volumeParams.mediumEmissive, godRays.lightShaftEmissive);
@@ -2679,6 +2680,7 @@ void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
     inputs.width = sky.width;
     inputs.height = sky.height;
     inputs.resetHistory = resetHistory;
+    inputs.murkSoftness = sky.godRays.murkSoftness;
 
     waterMurkPass->Render(commandList, frameIndex, inputs);
 }

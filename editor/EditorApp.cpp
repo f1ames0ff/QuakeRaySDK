@@ -9989,6 +9989,49 @@ void CollectPostEffectConfigEntries(const EditorRenderSettings &s, ConfigEntryLi
     out.emplace_back("rt_grade_gain", formatVec3(s.gradeGain));
 }
 
+void CollectLiquidConfigEntries(const EditorRenderSettings &s, ConfigEntryList &out)
+{
+    const auto formatByteColor = [](const float c[3]) {
+        const auto toByte = [](float v) {
+            return std::clamp(static_cast<int32_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)),
+                              0, 255);
+        };
+        return std::to_string(toByte(c[0])) + " " + std::to_string(toByte(c[1])) + " " +
+               std::to_string(toByte(c[2]));
+    };
+
+    out.emplace_back("rt_water_color", formatByteColor(s.waterColor));
+    out.emplace_back("rt_water_acidcolor", formatByteColor(s.acidColor));
+
+    const std::pair<const char *, float> floats[] = {
+        { "rt_water_speed", s.waterSpeed },
+        { "rt_water_normstren", s.waterNormalStrength },
+        { "rt_water_normsharp", s.waterNormalSharpness },
+        { "rt_water_scale", s.waterScale },
+        { "rt_underwater_murk", s.underwaterMurkIntensity },
+        { "rt_underwater_murk_density", s.underwaterMurkDensity },
+        { "rt_underwater_murk_softness", s.underwaterMurkSoftness },
+        { "rt_underwater_blur", s.underwaterBlurStrength },
+        { "rt_underwater_particles", s.underwaterParticleIntensity },
+        { "rt_underwater_particles_density", s.underwaterParticleDensity },
+        { "rt_caustics_intensity", s.causticsIntensity },
+        { "rt_caustics_reflected", s.causticsReflectedIntensity },
+        { "rt_caustics_scale", s.causticsScale },
+        { "rt_caustics_dispersion", s.causticsDispersion },
+        { "rt_caustics_max_distance", s.causticsMaxDistance },
+        { "rt_waterdrops_intensity", s.waterDropsIntensity },
+        { "rt_waterdrops_duration", s.waterDropsDuration },
+        { "rt_waterdrops_density", s.waterDropsDensity },
+    };
+    for (const auto &item : floats)
+    {
+        out.emplace_back(item.first, FormatConfigFloat(item.second));
+    }
+    out.emplace_back("rt_underwater", s.underwaterEnabled ? "1" : "0");
+    out.emplace_back("rt_caustics", s.causticsEnabled ? "1" : "0");
+    out.emplace_back("rt_waterdrops", s.waterDropsEnabled ? "1" : "0");
+}
+
 ConfigEntryList CollectSystemConfigEntries(const EditorRenderSettings &s,
                                            const EditorSunState &sun, bool includeSky)
 {
@@ -9996,6 +10039,7 @@ ConfigEntryList CollectSystemConfigEntries(const EditorRenderSettings &s,
     CollectDtalConfigEntries(s, out);
     CollectRenderAndGlobalConfigEntries(s, out);
     CollectPostEffectConfigEntries(s, out);
+    CollectLiquidConfigEntries(s, out);
     if (includeSky)
     {
         const EditorLevelSky sky = RenderedSky(s, sun);

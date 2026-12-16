@@ -79,11 +79,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const bool hasCenterOrigin = isfinite(centerGuide.w) && abs(centerGuide.w) > 0.05 &&
                                  ((centerGuide.w < 0.0) == isAcid) && all(isfinite(centerGuide.xyz));
 
+    const float rawSoft = asfloat(murkParams.meta.w);
+    const float murkSoftness = isfinite(rawSoft) ? clamp(rawSoft, 0.0, 2.0) : 1.0;
+    const float softScale = (murkSoftness <= 1.0)
+        ? lerp(0.45, 1.0, murkSoftness)
+        : lerp(1.0, 1.55, murkSoftness - 1.0);
     const float depthT = saturate((segLen - 0.5) / 3.5);
-    const float stride = lerp(1.0, 2.0, depthT);
-    const float depthSigma = lerp(0.22, 0.38, depthT);
+    const float stride = lerp(1.0, 2.0, depthT) * softScale;
+    const float depthSigma = lerp(0.22, 0.38, depthT) * lerp(0.75, 1.25, saturate(murkSoftness * 0.5));
     const float spatialSigma = 1.35 * stride;
-    const float maxWorldR = lerp(0.65, 1.80, depthT);
+    const float maxWorldR = lerp(0.65, 1.80, depthT) * max(softScale, 0.6);
 
     float4 accum = (float4)0.0;
     float weightSum = 0.0;

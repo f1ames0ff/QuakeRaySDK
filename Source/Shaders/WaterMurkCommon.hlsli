@@ -65,17 +65,23 @@ float3 waterMurkRecoverMediaExt(
 }
 
 #if defined(DESC_SET_LIGHT_SOURCES)
-void waterMurkSoftenCone(inout float cosInner, inout float cosOuter, const float depthFrac)
+void waterMurkSoftenCone(
+    inout float cosInner,
+    inout float cosOuter,
+    const float depthFrac,
+    const float murkSoftness)
 {
-    if (!(cosOuter > 0.08))
+    const float soft = clamp(murkSoftness, 0.0, 2.0);
+    if (!(soft > 1e-4) || !(cosOuter > 0.08))
     {
         return;
     }
 
     const float angOuter = acos(clamp(cosOuter, -1.0, 1.0));
     const float angInner = acos(clamp(cosInner, -1.0, 1.0));
-    const float softOuter = min(angOuter + lerp(0.28, 0.56, saturate(depthFrac)), 1.48);
-    const float softInner = min(min(angInner, softOuter * 0.30), max(softOuter - 0.05, 0.0));
+    const float softOuter = min(angOuter + lerp(0.28, 0.56, saturate(depthFrac)) * soft, 1.50);
+    const float targetInner = softOuter * lerp(0.30, 0.15, saturate(soft - 1.0));
+    const float softInner = min(lerp(angInner, min(angInner, targetInner), saturate(soft)), max(softOuter - 0.05, 0.0));
     cosInner = cos(softInner);
     cosOuter = cos(softOuter);
 }
@@ -86,42 +92,51 @@ LightSample waterMurkSampleSoftLight(
     const float2         pointRnd,
     const float2         memberRnd,
     const float          depthFrac,
+    const float          murkSoftness,
     out float            outMemberPdf)
 {
+    const float softAmount = clamp(murkSoftness, 0.0, 2.0);
+    const float reachScale = 1.0 + 0.15 * saturate(softAmount);
     ShLightEncoded soft = rawLight;
     float origReach = 0.0;
 
     if (soft.lightType == LIGHT_TYPE_SPOT)
     {
-        waterMurkSoftenCone(soft.data_2.x, soft.data_2.y, depthFrac);
+        waterMurkSoftenCone(soft.data_2.x, soft.data_2.y, depthFrac, softAmount);
     }
     else if (soft.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
-        soft.projector = 0.0;
+        if (softAmount > 0.05)
+        {
+            soft.projector = 0.0;
+        }
         if (soft.coneCosOuter > 0.08)
         {
-            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac);
+            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac, softAmount);
         }
     }
     else if (soft.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
-        soft.data_2.w = 0.0;
+        if (softAmount > 0.05)
+        {
+            soft.data_2.w = 0.0;
+        }
         if (soft.coneCosOuter > 0.08)
         {
-            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac);
+            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac, softAmount);
         }
         origReach = soft.data_0.z;
-        if (origReach > 0.0)
+        if (origReach > 0.0 && softAmount > 0.05)
         {
-            soft.data_0.z = origReach * 1.15;
+            soft.data_0.z = origReach * reachScale;
         }
     }
 
     LightSample s = sampleLightNee(soft, evalPos, pointRnd, memberRnd, outMemberPdf);
-    if (origReach > 0.0 && s.dw > 0.0)
+    if (origReach > 0.0 && softAmount > 0.05 && s.dw > 0.0)
     {
         const float d = length(evalPos - s.position);
-        s.color *= smoothstep(origReach * 1.15, origReach * 0.65, d);
+        s.color *= smoothstep(origReach * reachScale, origReach * (1.0 - 0.35 * saturate(softAmount)), d);
     }
     return s;
 }

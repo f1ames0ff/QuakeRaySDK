@@ -2387,12 +2387,14 @@ typedef struct QrDistortionPrimitive
 
 typedef struct QrPostEffectsUnderwaterParams
 {
-    QrBool32    isActive;           /* 0 disables underwater murk, particles, and blur */
-    float       murkIntensity;      /* [0..2], default 1.0 */
-    float       murkDensity;        /* [0..3], default 1.0 */
-    float       blurStrength;       /* [0..2], default 1.0 */
-    float       particleIntensity;  /* [0..2], default 1.0 */
-    float       particleDensity;    /* [0..2], default 1.0 */
+    QrBool32    isActive;              /* 0 disables underwater murk, particles, and blur */
+    float       murkIntensity;         /* [0..2], default 1.0 */
+    float       murkDensity;           /* [0..3], default 1.0 */
+    float       blurStrength;          /* [0..2], default 1.0 */
+    float       particleIntensity;     /* [0..2], default 1.0 */
+    float       particleDensity;       /* [0..2], default 1.0 */
+    QrBool32    murkSoftnessConfigured;/* QR_FALSE uses default 1.0; QR_TRUE uses murkSoftness below */
+    float       murkSoftness;          /* [0..2], default 1.0 (0 = crisp, 1 = smooth, 2 = ultra-soft) */
 } QrPostEffectsUnderwaterParams;
 
 typedef struct QrDrawFramePostEffectsParams

@@ -564,6 +564,14 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
     out.lightShaftCount = lightShaftCount;
 
     PopulateLightShaftSkySettings(drawInfo.pSkyParams, out);
+    out.murkSoftness = QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
+    if (const QrPostEffectsUnderwaterParams *uw = drawInfo.postEffectParams.pUnderwater;
+        uw != nullptr && uw->murkSoftnessConfigured != 0)
+    {
+        out.murkSoftness = std::isfinite(uw->murkSoftness)
+            ? std::clamp(uw->murkSoftness, 0.0f, 2.0f)
+            : QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
+    }
     PopulateGodRaysSunDirections(drawInfo.pSkyParams, sunShaftsOn, useSkyBrightest, sunDir, sunColor, out);
     if (!sunShaftsOn && lightShaftsOn)
     {

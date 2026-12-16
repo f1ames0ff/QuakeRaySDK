@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 namespace qray
@@ -789,10 +790,13 @@ void RhiWaterMurkPass::DispatchMurkPasses(nvrhi::ICommandList *pCommandList,
     params.dims[1] = grid.halfHeight;
     params.dims[2] = grid.oddWidth;
     params.dims[3] = grid.fullHeight;
+    const float softness = std::isfinite(inputs.murkSoftness)
+        ? std::clamp(inputs.murkSoftness, 0.0f, 2.0f)
+        : 1.0f;
     params.meta[0] = grid.sep;
     params.meta[1] = useHistory ? 1u : 0u;
     params.meta[2] = frameCounter;
-    params.meta[3] = 0u;
+    std::memcpy(&params.meta[3], &softness, sizeof(uint32_t));
     rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], &params, sizeof(params));
 
     {

@@ -306,6 +306,7 @@ public:
             float lightShaftEmissive[3] = {};
             float lightShaftHistoryWeight = 0.85f;
             bool lightShaftTemporal = true;
+            float murkSoftness = 1.0f;
             bool lightShaftSun = false;
             bool levelFogActive = false;
             float levelFogDensity = 0.0f;

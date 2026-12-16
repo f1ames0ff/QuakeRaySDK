@@ -158,11 +158,17 @@ float3 waterMurkDiffuseStepPos(
     const float3 worldUp,
     const float  tSample,
     const bool   isAcid,
+    const float  murkSoftness,
     inout uint   rng)
 {
-    const float diffR = isAcid
+    const float baseDiffR = isAcid
         ? clamp(0.14 + 0.24 * tSample, 0.14, 0.85)
         : clamp(0.18 + 0.34 * tSample, 0.18, 1.25);
+    const float diffR = baseDiffR * clamp(murkSoftness, 0.0, 2.0);
+    if (!(diffR > 1e-4))
+    {
+        return stepPos;
+    }
     const float z = 2.0 * waterMurkRand01(rng) - 1.0;
     const float phi = 6.2831853 * waterMurkRand01(rng);
     const float rxy = sqrt(max(1.0 - z * z, 0.0));
@@ -196,6 +202,7 @@ float3 waterMurkDiffuseStepPos(
 float3 waterMurkSampleStepLighting(
     const float3 litPos,
     const float  depthFrac,
+    const float  murkSoftness,
     const float  msGain,
     inout uint   rng)
 {
@@ -259,7 +266,7 @@ float3 waterMurkSampleStepLighting(
                 const float2 memberRnd = float2(waterMurkRand01(rng), waterMurkRand01(rng));
                 float memberPdf = 1.0;
                 const LightSample s = waterMurkSampleSoftLight(
-                    lightSources[li], litPos, pointRnd, memberRnd, depthFrac, memberPdf);
+                    lightSources[li], litPos, pointRnd, memberRnd, depthFrac, murkSoftness, memberPdf);
                 const float3 lDiff = s.position - litPos;
                 const float dist2 = dot(lDiff, lDiff);
                 const float softCoreReg = dist2 / (dist2 + 0.25);
@@ -538,6 +545,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float maxAlpha = isAcid ? 0.72 : 0.58;
 
     uint rng = waterMurkPcgHash((uint)tid.x ^ waterMurkPcgHash((uint)tid.y ^ waterMurkPcgHash(murkParams.meta.z * 747796405u + 1u)));
+    const float rawSoft = asfloat(murkParams.meta.w);
+    const float murkSoftness = isfinite(rawSoft) ? clamp(rawSoft, 0.0, 2.0) : 1.0;
     const float dt = (effEnd - tStart) / (float)stepCount;
     float3 accumRgb = (float3)0.0;
     float3 mediaTrans = exp(-tStart * mediaExt);
@@ -554,8 +563,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (sigma > 1e-5)
         {
             const float depthFrac = saturate(tSample / 3.0);
-            const float3 litPos = waterMurkDiffuseStepPos(stepPos, segOrigin, worldUp, tSample, isAcid, rng);
-            const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, msGain, rng);
+            const float3 litPos = waterMurkDiffuseStepPos(stepPos, segOrigin, worldUp, tSample, isAcid, murkSoftness, rng);
+            const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, murkSoftness, msGain, rng);
             const float3 totalExt = mediaExt + (float3)sigma;
             const float3 stepWeight = ((float3)sigma / max(totalExt, (float3)1e-4)) *
                 ((float3)1.0 - exp(-totalExt * dt));

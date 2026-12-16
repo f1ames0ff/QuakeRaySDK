@@ -88,6 +88,7 @@ public:
         uint32_t width = 0u;
         uint32_t height = 0u;
         bool resetHistory = false;
+        float murkSoftness = 1.0f;
     };
 
     RhiWaterMurkPass();
