@@ -1468,6 +1468,41 @@ void EditorApp::DrawDecorationCatalogSection()
                          { false, true, nullptr, "%.1f" });
 }
 
+namespace
+{
+
+bool PassesPlacedDecorStatusFilter(const EditorModelDecoration &d, int32_t statusFilter)
+{
+    if (statusFilter == 1 && !d.enabled)
+    {
+        return false;
+    }
+    if (statusFilter == 2 && d.enabled)
+    {
+        return false;
+    }
+    return true;
+}
+
+std::string FormatPlacedDecorationRowLabel(size_t index, const EditorModelDecoration &d)
+{
+    std::string label = std::to_string(index + 1);
+    label += ": ";
+    label += d.name.empty() ? DecBasename(d.model) : d.name;
+    label += " (";
+    label += DecBasename(d.model);
+    label += ')';
+    if (!d.enabled)
+    {
+        label += " [off]";
+    }
+    label += "##dec_";
+    label += std::to_string(index);
+    return label;
+}
+
+} // namespace
+
 void EditorApp::DrawPlacedDecorationsListSection()
 {
     ImGui::Spacing();
@@ -1514,26 +1549,11 @@ void EditorApp::DrawPlacedDecorationsListSection()
         for (size_t i = 0; i < m_runtime.decorations.size(); i++)
         {
             const EditorModelDecoration &d = m_runtime.decorations[i];
-            if (m_decorStatusFilter == 1 && !d.enabled)
+            if (!PassesPlacedDecorStatusFilter(d, m_decorStatusFilter))
             {
                 continue;
             }
-            if (m_decorStatusFilter == 2 && d.enabled)
-            {
-                continue;
-            }
-            std::string label = std::to_string(i + 1);
-            label += ": ";
-            label += d.name.empty() ? DecBasename(d.model) : d.name;
-            label += " (";
-            label += DecBasename(d.model);
-            label += ')';
-            if (!d.enabled)
-            {
-                label += " [off]";
-            }
-            label += "##dec_";
-            label += std::to_string(i);
+            const std::string label = FormatPlacedDecorationRowLabel(i, d);
             if (ImGui::Selectable(label.c_str(), m_selectedDecoration == int32_t(i)))
             {
                 m_selectedDecoration = int32_t(i);

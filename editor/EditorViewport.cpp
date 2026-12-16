@@ -424,6 +424,103 @@ EditorFacePick PickSceneFace(
     return best;
 }
 
+namespace
+{
+
+struct SurfaceMarqueePickContext
+{
+    const LightProjectionCamera &cam;
+    const EditorScene &scene;
+    const EditorMaterialTable *materials;
+    const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &isFaceEnabled;
+    const EditorSurfaceMarqueeQuery &query;
+    const MarqueeRect &rect;
+};
+
+bool IsSurfaceMaterialEligibleForMarquee(const EditorScene &scene, size_t surfaceIndex,
+                                         const EditorMaterialTable *materials)
+{
+    const EditorSurface &surf = scene.surfaces[surfaceIndex];
+    return surf.kind != EditorSurfaceKind::Sky &&
+           (materials == nullptr || materials->For(surf).enabled);
+}
+
+bool IsIslandAnyFaceEnabled(const EditorSurfaceIsland &island,
+                            const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &fn)
+{
+    if (!fn)
+    {
+        return true;
+    }
+    for (uint32_t fIdx : island.faceIndices)
+    {
+        if (fn(island.surfaceIndex, fIdx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CollectSingleFaceMarqueeHits(const SurfaceMarqueePickContext &ctx,
+                                  EditorSurfaceMarqueeResult &result)
+{
+    for (size_t s = 0; s < ctx.scene.surfaces.size(); s++)
+    {
+        if (!IsSurfaceMaterialEligibleForMarquee(ctx.scene, s, ctx.materials))
+        {
+            continue;
+        }
+        const EditorSurface &surf = ctx.scene.surfaces[s];
+        for (size_t f = 0; f < surf.faces.size(); f++)
+        {
+            const bool en = !ctx.isFaceEnabled || ctx.isFaceEnabled(s, f);
+            if ((!en && !ctx.query.includeDisabled) ||
+                !IsFaceHitByMarquee(ctx.cam, ctx.rect, surf.faces[f]))
+            {
+                continue;
+            }
+            const std::pair<int32_t, int32_t> ref{ int32_t(s), int32_t(f) };
+            if (std::find(result.faceRefs.begin(), result.faceRefs.end(), ref) ==
+                result.faceRefs.end())
+            {
+                result.faceRefs.push_back(ref);
+            }
+        }
+    }
+}
+
+void CollectIslandMarqueeHits(const SurfaceMarqueePickContext &ctx,
+                              EditorSurfaceMarqueeResult &result)
+{
+    for (size_t i = 0; i < ctx.scene.surfaceIslands.size(); i++)
+    {
+        const EditorSurfaceIsland &island = ctx.scene.surfaceIslands[i];
+        if (island.surfaceIndex >= ctx.scene.surfaces.size() || !island.hasBounds)
+        {
+            continue;
+        }
+        if (!IsSurfaceMaterialEligibleForMarquee(ctx.scene, island.surfaceIndex, ctx.materials))
+        {
+            continue;
+        }
+        const bool anyEnabled = IsIslandAnyFaceEnabled(island, ctx.isFaceEnabled);
+        if ((!anyEnabled && !ctx.query.includeDisabled) ||
+            !IsAabbHitByMarquee(ctx.cam, ctx.rect, island.boundsMin, island.boundsMax,
+                                island.center))
+        {
+            continue;
+        }
+        if (std::find(result.islandIndices.begin(), result.islandIndices.end(), int32_t(i)) ==
+            result.islandIndices.end())
+        {
+            result.islandIndices.push_back(int32_t(i));
+        }
+    }
+}
+
+} // namespace
+
 EditorSurfaceMarqueeResult SelectVisibleSurfacesInMarquee(
     const LightProjectionCamera &cam, const EditorScene &scene,
     const EditorMaterialTable *materials,
@@ -443,70 +540,14 @@ EditorSurfaceMarqueeResult SelectVisibleSurfacesInMarquee(
         result.faceRefs = *query.existingFaces;
     }
 
+    const SurfaceMarqueePickContext ctx{ cam, scene, materials, isFaceEnabled, query, rect };
     if (query.singleFaceMode)
     {
-        for (size_t s = 0; s < scene.surfaces.size(); s++)
-        {
-            const EditorSurface &surf = scene.surfaces[s];
-            if (surf.kind == EditorSurfaceKind::Sky ||
-                (materials != nullptr && !materials->For(surf).enabled))
-            {
-                continue;
-            }
-            for (size_t f = 0; f < surf.faces.size(); f++)
-            {
-                const bool en = !isFaceEnabled || isFaceEnabled(s, f);
-                if ((!en && !query.includeDisabled) ||
-                    !IsFaceHitByMarquee(cam, rect, surf.faces[f]))
-                {
-                    continue;
-                }
-                const std::pair<int32_t, int32_t> ref{ int32_t(s), int32_t(f) };
-                if (std::find(result.faceRefs.begin(), result.faceRefs.end(), ref) ==
-                    result.faceRefs.end())
-                {
-                    result.faceRefs.push_back(ref);
-                }
-            }
-        }
-        return result;
+        CollectSingleFaceMarqueeHits(ctx, result);
     }
-
-    for (size_t i = 0; i < scene.surfaceIslands.size(); i++)
+    else
     {
-        const EditorSurfaceIsland &island = scene.surfaceIslands[i];
-        if (island.surfaceIndex >= scene.surfaces.size() || !island.hasBounds)
-        {
-            continue;
-        }
-        const EditorSurface &surf = scene.surfaces[island.surfaceIndex];
-        if (surf.kind == EditorSurfaceKind::Sky ||
-            (materials != nullptr && !materials->For(surf).enabled))
-        {
-            continue;
-        }
-        bool anyEnabled = !isFaceEnabled;
-        if (isFaceEnabled)
-        {
-            for (uint32_t fIdx : island.faceIndices)
-            {
-                if (isFaceEnabled(island.surfaceIndex, fIdx))
-                {
-                    anyEnabled = true;
-                    break;
-                }
-            }
-        }
-        if ((!anyEnabled && !query.includeDisabled) ||
-            !IsAabbHitByMarquee(cam, rect, island.boundsMin, island.boundsMax, island.center))
-        {
-            continue;
-        }
-        if (std::find(result.islandIndices.begin(), result.islandIndices.end(), int32_t(i)) ==
-            result.islandIndices.end())
-        {
-            result.islandIndices.push_back(int32_t(i));
-        }
+        CollectIslandMarqueeHits(ctx, result);
     }
     return result;
 }

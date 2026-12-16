@@ -2686,6 +2686,23 @@ void AccumulatePixelEmissionStats(const uint8_t *emissRgb, bool hasEmissRgb, flo
     AccumulateGlow(emission, x, y, emissAccum.glow);
 }
 
+void ApplyBakedEmissiveTintIfEnabled(const EditorMaterialParams &params,
+                                     const BakeResolvedContext &ctx, float emission,
+                                     uint8_t *albedoPixel, uint8_t emissRgb[3], bool &hasEmissRgb)
+{
+    if (!params.hasEmissiveTint || emission <= 0.0f)
+    {
+        return;
+    }
+    const bool useUnit = ctx.uniformEmissive || (ctx.activeFullbright && ctx.fullbrightUnscaled);
+    const float denom =
+        useUnit ? (ctx.uniformScaleByFactor ? std::min(1.0f, ctx.emission) : 1.0f) : ctx.emission;
+    const float maskW = (denom > 1.0e-6f) ? std::clamp(emission / denom, 0.0f, 1.0f)
+                                          : std::clamp(emission, 0.0f, 1.0f);
+    ApplyEditorEmissiveTintToPixel(params.emissiveTint, maskW, emissRgb, hasEmissRgb, albedoPixel,
+                                   emissRgb);
+}
+
 void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeResolvedContext &ctx,
                                  const BakeRasterOutputs &out)
 {
@@ -2761,19 +2778,12 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             uint8_t pixelBlend = blendCode;
             uint8_t emissRgb[3] = {};
             bool hasEmissRgb = false;
-            float emission = SampleBakedEmissionIfEnabled(
+            const float emission = SampleBakedEmissionIfEnabled(
                 emitEnabled, emissionInputs, x, y, pixelBlend, emissRgb, hasEmissRgb);
-            if (params.hasEmissiveTint && emitEnabled && emission > 0.0f)
+            if (emitEnabled)
             {
-                const float denom =
-                    (ctx.uniformEmissive || (ctx.activeFullbright && ctx.fullbrightUnscaled))
-                        ? (ctx.uniformScaleByFactor ? std::min(1.0f, ctx.emission) : 1.0f)
-                        : ctx.emission;
-                const float maskW = (denom > 1.0e-6f)
-                                        ? std::clamp(emission / denom, 0.0f, 1.0f)
-                                        : std::clamp(emission, 0.0f, 1.0f);
-                ApplyEditorEmissiveTintToPixel(params.emissiveTint, maskW, emissRgb, hasEmissRgb,
-                                               albedoData.data() + offset, emissRgb);
+                ApplyBakedEmissiveTintIfEnabled(params, ctx, emission, albedoData.data() + offset,
+                                                 emissRgb, hasEmissRgb);
             }
             AccumulatePixelEmissionStats(emissRgb, hasEmissRgb, emission, albedoData.data() + offset,
                                          x, y, emissAccum);

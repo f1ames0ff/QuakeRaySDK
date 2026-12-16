@@ -5822,6 +5822,56 @@ bool EditorApp::DrawMaterialEditorShaderStages(const std::string &matName,
     return edited;
 }
 
+bool EditorApp::DrawMaterialOverlayCategoryShortcut(const std::string &matName,
+                                                      const EditorTexture *matTex)
+{
+    if (matTex == nullptr || !matTex->isNonTracedOverlay)
+    {
+        return false;
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Overlay Category: %s",
+                        EditorOverlayCategoryLabel(matTex->overlayCategory));
+    ImGui::SameLine();
+    if (!ImGui::SmallButton("Manage in Decals & Overlays"))
+    {
+        return false;
+    }
+    const size_t copyLen = std::min(matName.size(), sizeof(m_overlaySearch) - 1u);
+    std::memcpy(m_overlaySearch, matName.data(), copyLen);
+    m_overlaySearch[copyLen] = '\0';
+    m_overlayCategoryFilter = -1;
+    m_selectedOverlay = -1;
+    m_selectedOverlays.clear();
+    const size_t baseCount = m_runtime.BaseOverlaySurfaceCount();
+    for (size_t i = 0; i < baseCount; i++)
+    {
+        if (m_scene.overlaySurfaces[i].shaderName == matName)
+        {
+            m_selectedOverlay = int32_t(i);
+            m_selectedOverlays.push_back(int32_t(i));
+            break;
+        }
+    }
+    m_overlaysTab = 0;
+    StartEditorMode(EditorMode::Overlays);
+    return true;
+}
+
+void EditorApp::ResetMaterialInspectionIfChanged(int32_t materialIndex)
+{
+    if (materialIndex == m_lastInspectedMaterial)
+    {
+        return;
+    }
+    m_lastInspectedMaterial = materialIndex;
+    m_selectedLumaBlock = 0;
+    m_selectedGlossBlock = 0;
+    m_selectedShaderStage = -1;
+    m_selectedStageAnimFrame = 0;
+    m_selectedSssBlock = 0;
+}
+
 void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeader)
 {
     if (materialIndex < 0 || size_t(materialIndex) >= m_materials.Count())
@@ -5829,21 +5879,16 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         return;
     }
 
-    if (materialIndex != m_lastInspectedMaterial)
-    {
-        m_lastInspectedMaterial = materialIndex;
-        m_selectedLumaBlock = 0;
-        m_selectedGlossBlock = 0;
-        m_selectedShaderStage = -1;
-        m_selectedStageAnimFrame = 0;
-        m_selectedSssBlock = 0;
-    }
+    ResetMaterialInspectionIfChanged(materialIndex);
 
     const std::string &matName = m_materials.NameAt(size_t(materialIndex));
     EditorMaterialParams &params = m_materials.At(size_t(materialIndex));
     const int32_t baseIdx = m_baselineMaterials.IndexOf(matName);
-    const EditorMaterialParams base =
-        baseIdx >= 0 ? m_baselineMaterials.At(size_t(baseIdx)) : EditorMaterialParams{};
+    EditorMaterialParams base;
+    if (baseIdx >= 0)
+    {
+        base = m_baselineMaterials.At(size_t(baseIdx));
+    }
     EditorMaterialParams baseModParams;
     const bool hasBaseModEntry = m_baseMaterialsDocument.ReadMaterial(matName, baseModParams);
     const bool inheritedFromBaseMod = IsMaterialFromBaseMod(matName);
@@ -5869,34 +5914,9 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         params, base, hasBaseModEntry ? &baseModParams : nullptr, inheritedFromBaseMod);
     edited |= DrawMaterialEditorShaderStages(matName, params);
     const EditorTexture *matTex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
-    if (matTex != nullptr && matTex->isNonTracedOverlay)
+    if (DrawMaterialOverlayCategoryShortcut(matName, matTex))
     {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Overlay Category: %s",
-                            EditorOverlayCategoryLabel(matTex->overlayCategory));
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Manage in Decals & Overlays"))
-        {
-            const size_t copyLen = std::min(matName.size(), sizeof(m_overlaySearch) - 1u);
-            std::memcpy(m_overlaySearch, matName.data(), copyLen);
-            m_overlaySearch[copyLen] = '\0';
-            m_overlayCategoryFilter = -1;
-            m_selectedOverlay = -1;
-            m_selectedOverlays.clear();
-            const size_t baseCount = m_runtime.BaseOverlaySurfaceCount();
-            for (size_t i = 0; i < baseCount; i++)
-            {
-                if (m_scene.overlaySurfaces[i].shaderName == matName)
-                {
-                    m_selectedOverlay = int32_t(i);
-                    m_selectedOverlays.push_back(int32_t(i));
-                    break;
-                }
-            }
-            m_overlaysTab = 0;
-            StartEditorMode(EditorMode::Overlays);
-            return;
-        }
+        return;
     }
     const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
     edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
@@ -6127,7 +6147,7 @@ std::string SharedGroupNameForSurfaceRefs(const EditorSurfaceLevelState &state,
         }
         return {};
     };
-    const std::string first = findGrp(refs.front());
+    std::string first = findGrp(refs.front());
     for (size_t i = 1; i < refs.size(); i++)
     {
         if (findGrp(refs[i]) != first)
@@ -6555,14 +6575,10 @@ bool DrawSurfaceGroupOverridesEditor(EditorSurfaceGroup &grp,
     return edited;
 }
 
-bool DrawSurfaceCardGroupAndButtons(EditorSurfaceLevelState &state,
-                                    const std::vector<SelectedSurfaceRef> &refs,
-                                    const SurfaceCardAggregate &agg, char *newGroupBuf,
-                                    size_t newGroupBufSize, int32_t &selectedGroupIdx,
-                                    bool &outFocusRequested)
+bool DrawSurfaceCardGroupComboRow(EditorSurfaceLevelState &state,
+                                  const std::vector<SelectedSurfaceRef> &refs,
+                                  const std::string &curGroup, int32_t &selectedGroupIdx)
 {
-    bool edited = false;
-    const std::string curGroup = SharedGroupNameForSurfaceRefs(state, refs);
     std::vector<std::string> grpLabels = { "<None>" };
     int32_t grpSel = 0;
     for (size_t g = 0; g < state.groups.size(); g++)
@@ -6577,19 +6593,62 @@ bool DrawSurfaceCardGroupAndButtons(EditorSurfaceLevelState &state,
         int32_t(grpLabels.size()),
         [&grpLabels](int32_t i) { return grpLabels[size_t(i)].c_str(); },
     };
-    if (EditorGuiComboFiltered("surface.group", &grpSel, grpModel))
+    if (!EditorGuiComboFiltered("surface.group", &grpSel, grpModel))
     {
-        const std::string chosen =
-            (grpSel > 0 && size_t(grpSel - 1) < state.groups.size())
-                ? state.groups[size_t(grpSel - 1)].name
-                : std::string();
-        MoveSurfaceRefsToGroup(state, chosen, refs, true);
-        if (grpSel > 0)
-        {
-            selectedGroupIdx = grpSel - 1;
-        }
-        edited = true;
+        return false;
     }
+    const std::string chosen =
+        (grpSel > 0 && size_t(grpSel - 1) < state.groups.size())
+            ? state.groups[size_t(grpSel - 1)].name
+            : std::string();
+    MoveSurfaceRefsToGroup(state, chosen, refs, true);
+    if (grpSel > 0)
+    {
+        selectedGroupIdx = grpSel - 1;
+    }
+    return true;
+}
+
+bool HandleSurfaceCardQuickActionButton(EditorSurfaceLevelState &state,
+                                        const std::vector<SelectedSurfaceRef> &refs,
+                                        const SurfaceCardAggregate &agg, int32_t act,
+                                        int32_t &selectedGroupIdx, bool &outFocusRequested)
+{
+    if (act == 0)
+    {
+        int32_t hidIdx = FindEditorSurfaceGroupIndex(state, "hidden");
+        if (hidIdx < 0)
+        {
+            state.groups.push_back(MakeEditorSurfaceGroup("hidden", false, false));
+            hidIdx = int32_t(state.groups.size()) - 1;
+        }
+        MoveSurfaceRefsToGroup(state, state.groups[size_t(hidIdx)].name, refs, true);
+        selectedGroupIdx = hidIdx;
+        return true;
+    }
+    if (act == 1 && agg.anyModified)
+    {
+        for (const SelectedSurfaceRef &r : refs)
+        {
+            EraseSurfaceOverrideByKey(state, r.key, r.granularity);
+        }
+        return true;
+    }
+    if (act == 2)
+    {
+        outFocusRequested = true;
+    }
+    return false;
+}
+
+bool DrawSurfaceCardGroupAndButtons(EditorSurfaceLevelState &state,
+                                    const std::vector<SelectedSurfaceRef> &refs,
+                                    const SurfaceCardAggregate &agg, char *newGroupBuf,
+                                    size_t newGroupBufSize, int32_t &selectedGroupIdx,
+                                    bool &outFocusRequested)
+{
+    const std::string curGroup = SharedGroupNameForSurfaceRefs(state, refs);
+    bool edited = DrawSurfaceCardGroupComboRow(state, refs, curGroup, selectedGroupIdx);
 
     ImGui::SetNextItemWidth(std::max(100.0f * EditorGuiScale(),
                                      ImGui::GetContentRegionAvail().x - 115.0f * EditorGuiScale()));
@@ -6612,31 +6671,95 @@ bool DrawSurfaceCardGroupAndButtons(EditorSurfaceLevelState &state,
                           true };
     const char *actLabels[3] = { "Move to 'hidden'", "Restore", "Focus (F)" };
     const int32_t act = EditorGuiButtonRow(actLabels, actEn, 3);
-    if (act == 0)
+    edited |= HandleSurfaceCardQuickActionButton(state, refs, agg, act, selectedGroupIdx,
+                                                 outFocusRequested);
+    return edited;
+}
+
+void DrawSelectedSurfaceSelectionHeader(const EditorScene &scene,
+                                        const std::vector<SelectedSurfaceRef> &refs,
+                                        EditorSurfaceTargetGranularity granularity)
+{
+    if (refs.size() != 1u)
     {
-        int32_t hidIdx = FindEditorSurfaceGroupIndex(state, "hidden");
-        if (hidIdx < 0)
-        {
-            state.groups.push_back(MakeEditorSurfaceGroup("hidden", false, false));
-            hidIdx = int32_t(state.groups.size()) - 1;
-        }
-        MoveSurfaceRefsToGroup(state, state.groups[size_t(hidIdx)].name, refs, true);
-        selectedGroupIdx = hidIdx;
-        edited = true;
+        ImGui::TextDisabled("%zu surface %s selected", refs.size(),
+                            granularity == EditorSurfaceTargetGranularity::Face
+                                ? "faces"
+                                : "islands");
+        return;
     }
-    else if (act == 1 && agg.anyModified)
+    const SelectedSurfaceRef &r = refs.front();
+    const std::string texName =
+        (r.surfaceIndex >= 0 && size_t(r.surfaceIndex) < scene.surfaces.size())
+            ? scene.surfaces[size_t(r.surfaceIndex)].textureName
+            : std::string();
+    if (r.granularity == EditorSurfaceTargetGranularity::Island && r.islandIndex >= 0 &&
+        size_t(r.islandIndex) < scene.surfaceIslands.size())
+    {
+        ImGui::TextDisabled("Island #%d | %s (%u tris)", r.islandIndex, texName.c_str(),
+                            scene.surfaceIslands[size_t(r.islandIndex)].triangleCount);
+        return;
+    }
+    ImGui::TextDisabled("Surface #%d Face #%d | %s", r.surfaceIndex, r.faceIndex, texName.c_str());
+}
+
+bool DrawSelectedSurfaceToggleCheckboxes(EditorSurfaceLevelState &state,
+                                         const std::vector<SelectedSurfaceRef> &refs,
+                                         const SurfaceCardAggregate &agg)
+{
+    bool edited = false;
+    bool surfEnabled = agg.anyRenderEnabled;
+    if (EditorGuiCheckbox("surface.instance_enabled", &surfEnabled))
     {
         for (const SelectedSurfaceRef &r : refs)
         {
-            EraseSurfaceOverrideByKey(state, r.key, r.granularity);
+            EditorSurfaceOverride &ov =
+                GetOrCreateEditorSurfaceOverride(state, r.key, r.granularity);
+            ov.hasEnabled = true;
+            ov.enabled = surfEnabled;
         }
         edited = true;
     }
-    else if (act == 2)
+
+    bool surfDtal = agg.anyDtalEnabled;
+    if (EditorGuiCheckbox("surface.allow_dtal", &surfDtal))
     {
-        outFocusRequested = true;
+        for (const SelectedSurfaceRef &r : refs)
+        {
+            EditorSurfaceOverride &ov =
+                GetOrCreateEditorSurfaceOverride(state, r.key, r.granularity);
+            ov.hasAllowDtal = true;
+            ov.allowDtal = surfDtal;
+        }
+        edited = true;
     }
     return edited;
+}
+
+bool DrawSelectedSurfaceCardSharedGroup(const EditorScene &scene,
+                                        const EditorMaterialTable &materials,
+                                        EditorSurfaceLevelState &state,
+                                        const std::vector<SelectedSurfaceRef> &refs,
+                                        EditorLightColorMode &colorMode)
+{
+    const std::string sharedGrpName = SharedGroupNameForSurfaceRefs(state, refs);
+    const int32_t sharedGrpIdx = FindEditorSurfaceGroupIndex(state, sharedGrpName);
+    if (sharedGrpIdx < 0 || size_t(sharedGrpIdx) >= state.groups.size())
+    {
+        return false;
+    }
+    EditorSurfaceGroup &grp = state.groups[size_t(sharedGrpIdx)];
+    const EditorMaterialParams *inheritedBase =
+        (!refs.empty() && refs.front().surfaceIndex >= 0 &&
+         size_t(refs.front().surfaceIndex) < scene.surfaces.size())
+            ? &materials.For(scene.surfaces[size_t(refs.front().surfaceIndex)])
+            : nullptr;
+    const std::string hdr = "Group Overrides: " + grp.name + "##CardGrpOvr";
+    if (!ImGui::CollapsingHeader(hdr.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        return false;
+    }
+    return DrawSurfaceGroupOverridesEditor(grp, inheritedBase, colorMode);
 }
 
 } // namespace
@@ -6664,82 +6787,16 @@ void EditorApp::DrawMaterialSelectedSurfaceCard()
         return;
     }
 
-    if (refs.size() == 1u)
-    {
-        const SelectedSurfaceRef &r = refs.front();
-        const std::string &texName =
-            (r.surfaceIndex >= 0 && size_t(r.surfaceIndex) < m_scene.surfaces.size())
-                ? m_scene.surfaces[size_t(r.surfaceIndex)].textureName
-                : std::string();
-        if (r.granularity == EditorSurfaceTargetGranularity::Island && r.islandIndex >= 0 &&
-            size_t(r.islandIndex) < m_scene.surfaceIslands.size())
-        {
-            ImGui::TextDisabled("Island #%d | %s (%u tris)", r.islandIndex, texName.c_str(),
-                                m_scene.surfaceIslands[size_t(r.islandIndex)].triangleCount);
-        }
-        else
-        {
-            ImGui::TextDisabled("Surface #%d Face #%d | %s", r.surfaceIndex, r.faceIndex,
-                                texName.c_str());
-        }
-    }
-    else
-    {
-        ImGui::TextDisabled("%zu surface %s selected", refs.size(),
-                            m_surfacePickGranularity == EditorSurfaceTargetGranularity::Face
-                                ? "faces"
-                                : "islands");
-    }
-
+    DrawSelectedSurfaceSelectionHeader(m_scene, refs, m_surfacePickGranularity);
     const SurfaceCardAggregate agg = AggregateSelectedSurfaceState(m_runtime, refs);
-    bool edited = false;
-    bool surfEnabled = agg.anyRenderEnabled;
-    if (EditorGuiCheckbox("surface.instance_enabled", &surfEnabled))
-    {
-        for (const SelectedSurfaceRef &r : refs)
-        {
-            EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
-                m_runtime.surfaceState, r.key, r.granularity);
-            ov.hasEnabled = true;
-            ov.enabled = surfEnabled;
-        }
-        edited = true;
-    }
-
-    bool surfDtal = agg.anyDtalEnabled;
-    if (EditorGuiCheckbox("surface.allow_dtal", &surfDtal))
-    {
-        for (const SelectedSurfaceRef &r : refs)
-        {
-            EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
-                m_runtime.surfaceState, r.key, r.granularity);
-            ov.hasAllowDtal = true;
-            ov.allowDtal = surfDtal;
-        }
-        edited = true;
-    }
+    bool edited = DrawSelectedSurfaceToggleCheckboxes(m_runtime.surfaceState, refs, agg);
 
     bool focusReq = false;
     edited |= DrawSurfaceCardGroupAndButtons(m_runtime.surfaceState, refs, agg,
                                              m_newSurfaceGroupName, sizeof(m_newSurfaceGroupName),
                                              m_selectedSurfaceGroup, focusReq);
-    const std::string sharedGrpName = SharedGroupNameForSurfaceRefs(m_runtime.surfaceState, refs);
-    const int32_t sharedGrpIdx = FindEditorSurfaceGroupIndex(m_runtime.surfaceState, sharedGrpName);
-    if (sharedGrpIdx >= 0 && size_t(sharedGrpIdx) < m_runtime.surfaceState.groups.size())
-    {
-        EditorSurfaceGroup &grp = m_runtime.surfaceState.groups[size_t(sharedGrpIdx)];
-        const EditorMaterialParams *inheritedBase =
-            (!refs.empty() && refs.front().surfaceIndex >= 0 &&
-             size_t(refs.front().surfaceIndex) < m_scene.surfaces.size())
-                ? &m_materials.For(m_scene.surfaces[size_t(refs.front().surfaceIndex)])
-                : nullptr;
-        const std::string hdr = "Group Overrides: " + grp.name + "##CardGrpOvr";
-        if (ImGui::CollapsingHeader(hdr.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            edited |= DrawSurfaceGroupOverridesEditor(grp, inheritedBase,
-                                                      m_surfaceGroupLightColorMode);
-        }
-    }
+    edited |= DrawSelectedSurfaceCardSharedGroup(m_scene, m_materials, m_runtime.surfaceState, refs,
+                                                 m_surfaceGroupLightColorMode);
     if (edited)
     {
         PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
@@ -6752,19 +6809,8 @@ void EditorApp::DrawMaterialSelectedSurfaceCard()
     ImGui::Separator();
 }
 
-void EditorApp::DrawMaterialEditorMaterialsTab()
+bool EditorApp::DrawMaterialFilterControlsBar()
 {
-    if (m_materials.Count() == 0)
-    {
-        ImGui::TextDisabled("No scene materials loaded.");
-        return;
-    }
-
-    if (m_selectedMaterial < 0 || size_t(m_selectedMaterial) >= m_materials.Count())
-    {
-        m_selectedMaterial = 0;
-    }
-
     const float scale = EditorGuiScale();
     static constexpr const char *kMatStatus[4] = {
         "Status: All",
@@ -6794,47 +6840,74 @@ void EditorApp::DrawMaterialEditorMaterialsTab()
             m_matModifiedOnly = false;
         }
     }
+    return anyMatFilter;
+}
 
+bool EditorApp::MatchesMaterialStatusFilter(const std::string &matName,
+                                            const EditorMaterialParams &mp) const
+{
+    if (m_matStatusFilter == 1 && !mp.enabled)
+    {
+        return false;
+    }
+    if (m_matStatusFilter == 2 && mp.enabled)
+    {
+        return false;
+    }
+    if (m_matStatusFilter == 3 && !MaterialHasAnyDisabledSurface(m_scene, m_runtime, matName))
+    {
+        return false;
+    }
+    const EditorTexture *tex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
+    if (m_matEmissiveOnly && !MaterialIsEmissiveCandidate(m_scene, mp, tex))
+    {
+        return false;
+    }
+    if (m_matModifiedOnly && std::find(m_touchedMaterials.begin(), m_touchedMaterials.end(),
+                                     matName) == m_touchedMaterials.end())
+    {
+        return false;
+    }
+    return m_matColorFilter <= 0 ||
+           MaterialFilterHue(mp) == EditorColorHueBucket(m_matColorFilter);
+}
+
+std::vector<int32_t> EditorApp::CollectFilteredMaterialIndices(int32_t &outComboSel) const
+{
+    outComboSel = -1;
     std::vector<int32_t> filteredMats;
     filteredMats.reserve(m_materials.Count());
-    int32_t comboSel = -1;
     for (size_t i = 0; i < m_materials.Count(); i++)
     {
-        const std::string &matName = m_materials.NameAt(i);
-        const EditorMaterialParams &mp = m_materials.At(i);
-        if (m_matStatusFilter == 1 && !mp.enabled)
-        {
-            continue;
-        }
-        if (m_matStatusFilter == 2 && mp.enabled)
-        {
-            continue;
-        }
-        if (m_matStatusFilter == 3 && !MaterialHasAnyDisabledSurface(m_scene, m_runtime, matName))
-        {
-            continue;
-        }
-        const EditorTexture *tex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
-        if (m_matEmissiveOnly && !MaterialIsEmissiveCandidate(m_scene, mp, tex))
-        {
-            continue;
-        }
-        if (m_matModifiedOnly && std::find(m_touchedMaterials.begin(), m_touchedMaterials.end(),
-                                         matName) == m_touchedMaterials.end())
-        {
-            continue;
-        }
-        if (m_matColorFilter > 0 &&
-            MaterialFilterHue(mp) != EditorColorHueBucket(m_matColorFilter))
+        if (!MatchesMaterialStatusFilter(m_materials.NameAt(i), m_materials.At(i)))
         {
             continue;
         }
         if (int32_t(i) == m_selectedMaterial)
         {
-            comboSel = int32_t(filteredMats.size());
+            outComboSel = int32_t(filteredMats.size());
         }
         filteredMats.push_back(int32_t(i));
     }
+    return filteredMats;
+}
+
+void EditorApp::DrawMaterialEditorMaterialsTab()
+{
+    if (m_materials.Count() == 0)
+    {
+        ImGui::TextDisabled("No scene materials loaded.");
+        return;
+    }
+
+    if (m_selectedMaterial < 0 || size_t(m_selectedMaterial) >= m_materials.Count())
+    {
+        m_selectedMaterial = 0;
+    }
+
+    const bool anyMatFilter = DrawMaterialFilterControlsBar();
+    int32_t comboSel = -1;
+    const std::vector<int32_t> filteredMats = CollectFilteredMaterialIndices(comboSel);
 
     if (anyMatFilter)
     {
@@ -7091,14 +7164,20 @@ void EditorApp::DrawSelectedModelLightAction(const std::string *expectedMaterial
 namespace
 {
 
-void SelectSurfaceGroupMembersInApp(const EditorScene &scene, const EditorSurfaceLevelState &state,
-                                    const std::string &grpName,
-                                    std::vector<int32_t> &outIslands,
-                                    std::vector<std::pair<int32_t, int32_t>> &outFaces,
-                                    int32_t &outSurf, int32_t &outFace, bool &outHasPick)
+struct SurfaceGroupSelectionOut
 {
-    outIslands.clear();
-    outFaces.clear();
+    std::vector<int32_t> &islands;
+    std::vector<std::pair<int32_t, int32_t>> &faces;
+    int32_t &surface;
+    int32_t &face;
+    bool &hasPick;
+};
+
+void SelectSurfaceGroupMembersInApp(const EditorScene &scene, const EditorSurfaceLevelState &state,
+                                    const std::string &grpName, const SurfaceGroupSelectionOut &out)
+{
+    out.islands.clear();
+    out.faces.clear();
     for (size_t idx = 0; idx < scene.surfaceIslands.size(); idx++)
     {
         for (const EditorSurfaceOverride &ov : state.overrides)
@@ -7107,18 +7186,74 @@ void SelectSurfaceGroupMembersInApp(const EditorScene &scene, const EditorSurfac
                 ov.key == scene.surfaceIslands[idx].islandKey &&
                 PanelLowerAscii(ov.group) == PanelLowerAscii(grpName))
             {
-                outIslands.push_back(int32_t(idx));
+                out.islands.push_back(int32_t(idx));
                 break;
             }
         }
     }
-    if (!outIslands.empty())
+    if (!out.islands.empty())
     {
-        const EditorSurfaceIsland &first = scene.surfaceIslands[size_t(outIslands.front())];
-        outSurf = int32_t(first.surfaceIndex);
-        outFace = first.faceIndices.empty() ? 0 : int32_t(first.faceIndices.front());
-        outHasPick = true;
+        const EditorSurfaceIsland &first = scene.surfaceIslands[size_t(out.islands.front())];
+        out.surface = int32_t(first.surfaceIndex);
+        out.face = first.faceIndices.empty() ? 0 : int32_t(first.faceIndices.front());
+        out.hasPick = true;
     }
+}
+
+void RemoveSurfaceRefsFromGroupInState(EditorSurfaceLevelState &state,
+                                       const std::string &grpName,
+                                       const std::vector<SelectedSurfaceRef> &refs)
+{
+    const std::string grpLower = PanelLowerAscii(grpName);
+    for (const SelectedSurfaceRef &r : refs)
+    {
+        for (EditorSurfaceOverride &ov : state.overrides)
+        {
+            if (ov.key == r.key && ov.granularity == r.granularity &&
+                PanelLowerAscii(ov.group) == grpLower)
+            {
+                ov.group.clear();
+            }
+        }
+    }
+    PruneIdentitySurfaceOverrides(state);
+}
+
+void CollectSurfaceGroupCountsAndMap(const EditorSurfaceLevelState &state,
+                                     std::unordered_map<std::string, size_t> &memberCounts,
+                                     std::unordered_map<std::string, std::string> &islandGroupMap)
+{
+    for (const EditorSurfaceOverride &ov : state.overrides)
+    {
+        if (ov.group.empty())
+        {
+            continue;
+        }
+        memberCounts[PanelLowerAscii(ov.group)]++;
+        if (ov.granularity == EditorSurfaceTargetGranularity::Island)
+        {
+            islandGroupMap[ov.key] = ov.group;
+        }
+    }
+}
+
+std::string FormatSurfaceIslandRowLabel(const EditorScene &scene,
+                                        const EditorSceneRuntime &runtime,
+                                        const std::unordered_map<std::string, std::string> &grpMap,
+                                        int32_t idx)
+{
+    const EditorSurfaceIsland &isl = scene.surfaceIslands[size_t(idx)];
+    const bool rend = runtime.IsIslandRenderEnabled(size_t(idx));
+    const bool dtal = runtime.IsIslandDtalEnabled(size_t(idx));
+    std::string label = !rend ? "[Off] " : (!dtal ? "[NoDTAL] " : "");
+    const auto git = grpMap.find(isl.islandKey);
+    if (git != grpMap.end())
+    {
+        label += "[" + git->second + "] ";
+    }
+    label += "#" + std::to_string(idx) + " " + scene.surfaces[isl.surfaceIndex].textureName +
+             " (" + std::to_string(isl.triangleCount) + " tris)##isl_" + std::to_string(idx);
+    return label;
 }
 
 void DeleteSurfaceGroupInState(EditorSurfaceLevelState &state, int32_t &selectedGroup)
@@ -7179,11 +7314,9 @@ std::vector<int32_t> FilterSurfaceIslandsList(
 
 } // namespace
 
-void EditorApp::DrawMaterialSurfacesAndGroupsTab()
+void EditorApp::DrawSurfaceGroupCreateAndList(
+    const std::unordered_map<std::string, size_t> &memberCounts)
 {
-    EditorGuiSectionHeader("Surface Groups",
-                           "Group non-playable outer faces or emissives (e.g. 'hidden') and toggle render/DTAL together.");
-
     ImGui::SetNextItemWidth(std::max(120.0f * EditorGuiScale(),
                                      ImGui::GetContentRegionAvail().x - 95.0f * EditorGuiScale()));
     ImGui::InputTextWithHint("##NewSurfGroup", "Group name (e.g. hidden)", m_newSurfaceGroupName,
@@ -7204,67 +7337,54 @@ void EditorApp::DrawMaterialSurfacesAndGroupsTab()
         }
     }
 
-    std::unordered_map<std::string, size_t> memberCounts;
-    std::unordered_map<std::string, std::string> islandGroupMap;
-    for (const EditorSurfaceOverride &ov : m_runtime.surfaceState.overrides)
-    {
-        if (!ov.group.empty())
-        {
-            memberCounts[PanelLowerAscii(ov.group)]++;
-            if (ov.granularity == EditorSurfaceTargetGranularity::Island)
-            {
-                islandGroupMap[ov.key] = ov.group;
-            }
-        }
-    }
     if (m_selectedSurfaceGroup >= int32_t(m_runtime.surfaceState.groups.size()))
     {
         m_selectedSurfaceGroup = int32_t(m_runtime.surfaceState.groups.size()) - 1;
     }
-
     if (m_runtime.surfaceState.groups.empty())
     {
         ImGui::TextDisabled("No surface groups created for this level yet.");
-    }
-    else
-    {
-        const float grpH = std::min(140.0f * EditorGuiScale(),
-                                    std::max(44.0f * EditorGuiScale(),
-                                             float(m_runtime.surfaceState.groups.size()) *
-                                                 26.0f * EditorGuiScale()));
-        if (ImGui::BeginChild("##SurfaceGroupList", ImVec2(0.0f, grpH), ImGuiChildFlags_Borders))
-        {
-            for (size_t g = 0; g < m_runtime.surfaceState.groups.size(); g++)
-            {
-                EditorSurfaceGroup &grp = m_runtime.surfaceState.groups[g];
-                const size_t cnt = memberCounts[PanelLowerAscii(grp.name)];
-                ImGui::PushID(int(g));
-                if (ImGui::Checkbox("##en", &grp.enabled))
-                {
-                    MarkSurfacesEdited();
-                }
-                ImGui::SameLine();
-                if (ImGui::Checkbox("##dtal", &grp.allowDtal))
-                {
-                    MarkSurfacesEdited();
-                }
-                ImGui::SameLine();
-                std::string rowLbl = grp.name + " (" + std::to_string(cnt) + ")";
-                if (grp.HasMaterialOverrides())
-                {
-                    rowLbl += " [Ovr]";
-                }
-                rowLbl += "##grpRow";
-                if (ImGui::Selectable(rowLbl.c_str(), m_selectedSurfaceGroup == int32_t(g)))
-                {
-                    m_selectedSurfaceGroup = int32_t(g);
-                }
-                ImGui::PopID();
-            }
-        }
-        ImGui::EndChild();
+        return;
     }
 
+    const float grpH = std::min(140.0f * EditorGuiScale(),
+                                std::max(44.0f * EditorGuiScale(),
+                                         float(m_runtime.surfaceState.groups.size()) *
+                                             26.0f * EditorGuiScale()));
+    if (ImGui::BeginChild("##SurfaceGroupList", ImVec2(0.0f, grpH), ImGuiChildFlags_Borders))
+    {
+        for (size_t g = 0; g < m_runtime.surfaceState.groups.size(); g++)
+        {
+            EditorSurfaceGroup &grp = m_runtime.surfaceState.groups[g];
+            const auto cntIt = memberCounts.find(PanelLowerAscii(grp.name));
+            const size_t cnt = (cntIt != memberCounts.end()) ? cntIt->second : 0u;
+            ImGui::PushID(int(g));
+            bool rowChanged = ImGui::Checkbox("##en", &grp.enabled);
+            ImGui::SameLine();
+            rowChanged |= ImGui::Checkbox("##dtal", &grp.allowDtal);
+            if (rowChanged)
+            {
+                MarkSurfacesEdited();
+            }
+            ImGui::SameLine();
+            std::string rowLbl = grp.name + " (" + std::to_string(cnt) + ")";
+            if (grp.HasMaterialOverrides())
+            {
+                rowLbl += " [Ovr]";
+            }
+            rowLbl += "##grpRow";
+            if (ImGui::Selectable(rowLbl.c_str(), m_selectedSurfaceGroup == int32_t(g)))
+            {
+                m_selectedSurfaceGroup = int32_t(g);
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+}
+
+void EditorApp::HandleSurfaceGroupMembershipActions()
+{
     const std::vector<SelectedSurfaceRef> refs =
         CollectSelectedSurfaceRefs(m_scene, m_surfacePickGranularity, m_selectedSurfaceIslands,
                                    m_selectedSurfaceFaces, m_selectedSurface, m_selectedFace);
@@ -7275,58 +7395,94 @@ void EditorApp::DrawMaterialSurfacesAndGroupsTab()
     };
     const char *grpBtnLbls[4] = { "Add Selected", "Remove Sel", "Select Group", "Delete Group" };
     const int32_t gAct = EditorGuiButtonRow(grpBtnLbls, grpBtnsEn, 4);
-    if (validGrp && gAct >= 0)
+    if (!validGrp || gAct < 0)
     {
-        const std::string grpName = m_runtime.surfaceState.groups[size_t(m_selectedSurfaceGroup)].name;
-        if (gAct == 0)
+        return;
+    }
+    const std::string grpName =
+        m_runtime.surfaceState.groups[size_t(m_selectedSurfaceGroup)].name;
+    switch (gAct)
+    {
+    case 0:
+        MoveSurfaceRefsToGroup(m_runtime.surfaceState, grpName, refs, true);
+        MarkSurfacesEdited();
+        break;
+    case 1:
+        RemoveSurfaceRefsFromGroupInState(m_runtime.surfaceState, grpName, refs);
+        MarkSurfacesEdited();
+        break;
+    case 2:
+        SelectSurfaceGroupMembersInApp(
+            m_scene, m_runtime.surfaceState, grpName,
+            { m_selectedSurfaceIslands, m_selectedSurfaceFaces, m_selectedSurface, m_selectedFace,
+              m_hasPickPoint });
+        FocusSelectedSurface();
+        break;
+    case 3:
+        DeleteSurfaceGroupInState(m_runtime.surfaceState, m_selectedSurfaceGroup);
+        MarkSurfacesEdited();
+        break;
+    default:
+        break;
+    }
+}
+
+void EditorApp::DrawSelectedSurfaceGroupOverridesPanel()
+{
+    if (m_selectedSurfaceGroup < 0 ||
+        size_t(m_selectedSurfaceGroup) >= m_runtime.surfaceState.groups.size())
+    {
+        return;
+    }
+    EditorSurfaceGroup &selGrp = m_runtime.surfaceState.groups[size_t(m_selectedSurfaceGroup)];
+    const EditorMaterialParams *inheritedBase = ResolveGroupInheritedMaterial(
+        m_scene, m_materials, m_runtime.surfaceState, selGrp.name, m_selectedMaterial);
+    EditorGuiSectionHeader("Selected Group Overrides");
+    if (DrawSurfaceGroupOverridesEditor(selGrp, inheritedBase, m_surfaceGroupLightColorMode))
+    {
+        MarkSurfacesEdited();
+    }
+}
+
+void EditorApp::SelectSurfaceIslandRow(int32_t idx, bool additive)
+{
+    if (!additive)
+    {
+        m_selectedSurfaceIslands = { idx };
+    }
+    else
+    {
+        auto it = std::find(m_selectedSurfaceIslands.begin(), m_selectedSurfaceIslands.end(), idx);
+        if (it != m_selectedSurfaceIslands.end())
         {
-            MoveSurfaceRefsToGroup(m_runtime.surfaceState, grpName, refs, true);
-            MarkSurfacesEdited();
+            m_selectedSurfaceIslands.erase(it);
         }
-        else if (gAct == 1)
+        else
         {
-            for (const SelectedSurfaceRef &r : refs)
-            {
-                for (EditorSurfaceOverride &ov : m_runtime.surfaceState.overrides)
-                {
-                    if (ov.key == r.key && ov.granularity == r.granularity &&
-                        PanelLowerAscii(ov.group) == PanelLowerAscii(grpName))
-                    {
-                        ov.group.clear();
-                    }
-                }
-            }
-            PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
-            MarkSurfacesEdited();
-        }
-        else if (gAct == 2)
-        {
-            SelectSurfaceGroupMembersInApp(m_scene, m_runtime.surfaceState, grpName,
-                                           m_selectedSurfaceIslands, m_selectedSurfaceFaces,
-                                           m_selectedSurface, m_selectedFace, m_hasPickPoint);
-            FocusSelectedSurface();
-        }
-        else if (gAct == 3)
-        {
-            DeleteSurfaceGroupInState(m_runtime.surfaceState, m_selectedSurfaceGroup);
-            MarkSurfacesEdited();
+            m_selectedSurfaceIslands.push_back(idx);
         }
     }
-
-    if (m_selectedSurfaceGroup >= 0 &&
-        size_t(m_selectedSurfaceGroup) < m_runtime.surfaceState.groups.size())
+    m_selectedSurfaceFaces.clear();
+    if (m_selectedSurfaceIslands.empty())
     {
-        EditorSurfaceGroup &selGrp =
-            m_runtime.surfaceState.groups[size_t(m_selectedSurfaceGroup)];
-        const EditorMaterialParams *inheritedBase = ResolveGroupInheritedMaterial(
-            m_scene, m_materials, m_runtime.surfaceState, selGrp.name, m_selectedMaterial);
-        EditorGuiSectionHeader("Selected Group Overrides");
-        if (DrawSurfaceGroupOverridesEditor(selGrp, inheritedBase, m_surfaceGroupLightColorMode))
-        {
-            MarkSurfacesEdited();
-        }
+        return;
     }
+    const EditorSurfaceIsland &selIsl =
+        m_scene.surfaceIslands[size_t(m_selectedSurfaceIslands.back())];
+    m_selectedSurface = int32_t(selIsl.surfaceIndex);
+    m_selectedFace = selIsl.faceIndices.empty() ? 0 : int32_t(selIsl.faceIndices.front());
+    const int32_t matIdx = m_materials.IndexOf(m_scene.surfaces[selIsl.surfaceIndex].textureName);
+    if (matIdx >= 0)
+    {
+        m_selectedMaterial = matIdx;
+    }
+    std::copy_n(selIsl.center, 3, m_pickPoint);
+    m_hasPickPoint = true;
+}
 
+void EditorApp::DrawLevelSurfaceIslandListSection(
+    const std::unordered_map<std::string, std::string> &islandGroupMap)
+{
     EditorGuiSectionHeader("Level Surfaces (Islands)");
     static constexpr const char *kSurfStatus[3] = { "Status: All", "Enabled", "Disabled" };
     const float halfW =
@@ -7370,63 +7526,34 @@ void EditorApp::DrawMaterialSurfacesAndGroupsTab()
         const bool additive = ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift;
         for (int32_t idx : filteredIslands)
         {
-            const EditorSurfaceIsland &isl = m_scene.surfaceIslands[size_t(idx)];
-            const bool rend = m_runtime.IsIslandRenderEnabled(size_t(idx));
-            const bool dtal = m_runtime.IsIslandDtalEnabled(size_t(idx));
-            const auto git = islandGroupMap.find(isl.islandKey);
-            std::string label = !rend ? "[Off] " : (!dtal ? "[NoDTAL] " : "");
-            if (git != islandGroupMap.end())
-            {
-                label += "[" + git->second + "] ";
-            }
-            label += "#" + std::to_string(idx) + " " + m_scene.surfaces[isl.surfaceIndex].textureName +
-                     " (" + std::to_string(isl.triangleCount) + " tris)##isl_" +
-                     std::to_string(idx);
+            const std::string label =
+                FormatSurfaceIslandRowLabel(m_scene, m_runtime, islandGroupMap, idx);
             const bool isSel =
                 std::find(m_selectedSurfaceIslands.begin(), m_selectedSurfaceIslands.end(), idx) !=
                 m_selectedSurfaceIslands.end();
             if (ImGui::Selectable(label.c_str(), isSel))
             {
-                if (!additive)
-                {
-                    m_selectedSurfaceIslands = { idx };
-                }
-                else
-                {
-                    auto it = std::find(m_selectedSurfaceIslands.begin(),
-                                        m_selectedSurfaceIslands.end(), idx);
-                    if (it != m_selectedSurfaceIslands.end())
-                    {
-                        m_selectedSurfaceIslands.erase(it);
-                    }
-                    else
-                    {
-                        m_selectedSurfaceIslands.push_back(idx);
-                    }
-                }
-                m_selectedSurfaceFaces.clear();
-                if (!m_selectedSurfaceIslands.empty())
-                {
-                    const EditorSurfaceIsland &selIsl =
-                        m_scene.surfaceIslands[size_t(m_selectedSurfaceIslands.back())];
-                    m_selectedSurface = int32_t(selIsl.surfaceIndex);
-                    m_selectedFace =
-                        selIsl.faceIndices.empty() ? 0 : int32_t(selIsl.faceIndices.front());
-                    const int32_t matIdx =
-                        m_materials.IndexOf(m_scene.surfaces[selIsl.surfaceIndex].textureName);
-                    if (matIdx >= 0)
-                    {
-                        m_selectedMaterial = matIdx;
-                    }
-                    std::copy_n(selIsl.center, 3, m_pickPoint);
-                    m_hasPickPoint = true;
-                }
+                SelectSurfaceIslandRow(idx, additive);
             }
         }
     }
     ImGui::EndChild();
     ImGui::Spacing();
+}
 
+void EditorApp::DrawMaterialSurfacesAndGroupsTab()
+{
+    EditorGuiSectionHeader("Surface Groups",
+                           "Group non-playable outer faces or emissives (e.g. 'hidden') and toggle render/DTAL together.");
+
+    std::unordered_map<std::string, size_t> memberCounts;
+    std::unordered_map<std::string, std::string> islandGroupMap;
+    CollectSurfaceGroupCountsAndMap(m_runtime.surfaceState, memberCounts, islandGroupMap);
+
+    DrawSurfaceGroupCreateAndList(memberCounts);
+    HandleSurfaceGroupMembershipActions();
+    DrawSelectedSurfaceGroupOverridesPanel();
+    DrawLevelSurfaceIslandListSection(islandGroupMap);
     DrawMaterialEditorEntitiesTab();
 }
 
@@ -9109,6 +9236,34 @@ void EditorApp::DrawSelectedMapEntityLightSection(EditorLight &light, const Edit
     }
 }
 
+bool EditorApp::DrawEntityLightFilterAndSelector()
+{
+    DrawLightFilterBar(m_lightStatusFilter, m_lightColorFilter, &m_lightKindFilter, m_lightSearch,
+                       sizeof(m_lightSearch));
+    const std::vector<int32_t> filteredEntity = CollectFilteredLightIndices(
+        m_scene.lights, m_lightStatusFilter, m_lightColorFilter, m_lightKindFilter, m_lightSearch);
+    if (m_lightStatusFilter != 0 || m_lightColorFilter != 0 || m_lightKindFilter != 0 ||
+        m_lightSearch[0] != '\0')
+    {
+        ImGui::TextDisabled("Showing %zu of %zu lights", filteredEntity.size(),
+                            m_scene.lights.size());
+    }
+    if (DrawFilteredLightCombo("light.selector", m_scene.lights, filteredEntity, false,
+                               m_selectedLight))
+    {
+        SelectLight(m_selectedLight, false);
+    }
+
+    if (m_selectedLight >= 0 && size_t(m_selectedLight) < m_scene.lights.size())
+    {
+        return true;
+    }
+    ImGui::TextDisabled("%s", m_selectedCustomLight >= 0
+                                  ? "a custom light is selected (edit it in the Custom tab)"
+                                  : "nothing selected");
+    return false;
+}
+
 void EditorApp::DrawLightEditorEntityTab()
 {
     const bool hasEntityLights = !m_scene.lights.empty();
@@ -9139,27 +9294,8 @@ void EditorApp::DrawLightEditorEntityTab()
         return;
     }
 
-    DrawLightFilterBar(m_lightStatusFilter, m_lightColorFilter, &m_lightKindFilter,
-                       m_lightSearch, sizeof(m_lightSearch));
-    const std::vector<int32_t> filteredEntity = CollectFilteredLightIndices(
-        m_scene.lights, m_lightStatusFilter, m_lightColorFilter, m_lightKindFilter, m_lightSearch);
-    if (m_lightStatusFilter != 0 || m_lightColorFilter != 0 || m_lightKindFilter != 0 ||
-        m_lightSearch[0] != '\0')
+    if (!DrawEntityLightFilterAndSelector())
     {
-        ImGui::TextDisabled("Showing %zu of %zu lights", filteredEntity.size(),
-                            m_scene.lights.size());
-    }
-    if (DrawFilteredLightCombo("light.selector", m_scene.lights, filteredEntity, false,
-                               m_selectedLight))
-    {
-        SelectLight(m_selectedLight, false);
-    }
-
-    if (m_selectedLight < 0 || size_t(m_selectedLight) >= m_scene.lights.size())
-    {
-        ImGui::TextDisabled("%s", m_selectedCustomLight >= 0
-                                      ? "a custom light is selected (edit it in the Custom tab)"
-                                      : "nothing selected");
         return;
     }
 

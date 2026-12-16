@@ -12687,33 +12687,57 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
-QrVertex MakeOverlayTestVertex(float x, float y, float z, float u, float v, float nx = 0.0f,
-                               float ny = 0.0f, float nz = 1.0f)
+struct OverlayTestVertexDesc
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float nz = 1.0f;
+};
+
+struct OverlayTestQuadDesc
+{
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float z0 = 0.0f;
+    float sizeX = 0.0f;
+    float sizeY = 0.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float nz = 1.0f;
+    float zBias = 0.0f;
+};
+
+QrVertex MakeOverlayTestVertex(const OverlayTestVertexDesc &d)
 {
     QrVertex vert{};
-    vert.position[0] = x;
-    vert.position[1] = y;
-    vert.position[2] = z;
-    vert.normal[0] = nx;
-    vert.normal[1] = ny;
-    vert.normal[2] = nz;
-    vert.texCoord[0] = u;
-    vert.texCoord[1] = v;
+    vert.position[0] = d.x;
+    vert.position[1] = d.y;
+    vert.position[2] = d.z;
+    vert.normal[0] = d.nx;
+    vert.normal[1] = d.ny;
+    vert.normal[2] = d.nz;
+    vert.texCoord[0] = d.u;
+    vert.texCoord[1] = d.v;
     vert.cluster = 1u;
     return vert;
 }
 
-void AppendQuadToOverlaySurface(EditorOverlaySurface &surf, float x0, float y0, float z0,
-                                 float sizeX, float sizeY, float nx, float ny, float nz,
-                                 float zBias = 0.0f)
+void AppendQuadToOverlaySurface(EditorOverlaySurface &surf, const OverlayTestQuadDesc &q)
 {
     const uint32_t base = uint32_t(surf.vertices.size());
-    surf.vertices.push_back(MakeOverlayTestVertex(x0, y0, z0, 0.0f, 0.0f, nx, ny, nz));
     surf.vertices.push_back(
-        MakeOverlayTestVertex(x0 + sizeX, y0, z0 + zBias, 1.0f, 0.0f, nx, ny, nz));
+        MakeOverlayTestVertex({ q.x0, q.y0, q.z0, 0.0f, 0.0f, q.nx, q.ny, q.nz }));
+    surf.vertices.push_back(MakeOverlayTestVertex(
+        { q.x0 + q.sizeX, q.y0, q.z0 + q.zBias, 1.0f, 0.0f, q.nx, q.ny, q.nz }));
+    surf.vertices.push_back(MakeOverlayTestVertex(
+        { q.x0 + q.sizeX, q.y0 + q.sizeY, q.z0 + q.zBias, 1.0f, 1.0f, q.nx, q.ny, q.nz }));
     surf.vertices.push_back(
-        MakeOverlayTestVertex(x0 + sizeX, y0 + sizeY, z0 + zBias, 1.0f, 1.0f, nx, ny, nz));
-    surf.vertices.push_back(MakeOverlayTestVertex(x0, y0 + sizeY, z0, 0.0f, 1.0f, nx, ny, nz));
+        MakeOverlayTestVertex({ q.x0, q.y0 + q.sizeY, q.z0, 0.0f, 1.0f, q.nx, q.ny, q.nz }));
     surf.indices.push_back(base + 0u);
     surf.indices.push_back(base + 1u);
     surf.indices.push_back(base + 2u);
@@ -12726,61 +12750,30 @@ void AppendCrossedBillboardPair(EditorOverlaySurface &surf, float cx, float cy, 
                                 float halfExtent)
 {
     const uint32_t b0 = uint32_t(surf.vertices.size());
-    surf.vertices.push_back(MakeOverlayTestVertex(cx - halfExtent, cy, cz - halfExtent, 0.0f, 0.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx + halfExtent, cy, cz - halfExtent, 1.0f, 0.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx + halfExtent, cy, cz + halfExtent, 1.0f, 1.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx - halfExtent, cy, cz + halfExtent, 0.0f, 1.0f));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx - halfExtent, cy, cz - halfExtent, 0.0f, 0.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx + halfExtent, cy, cz - halfExtent, 1.0f, 0.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx + halfExtent, cy, cz + halfExtent, 1.0f, 1.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx - halfExtent, cy, cz + halfExtent, 0.0f, 1.0f }));
     surf.indices.insert(surf.indices.end(), { b0, b0 + 1u, b0 + 2u, b0, b0 + 2u, b0 + 3u });
 
     const uint32_t b1 = uint32_t(surf.vertices.size());
-    surf.vertices.push_back(MakeOverlayTestVertex(cx, cy - halfExtent, cz - halfExtent, 0.0f, 0.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx, cy + halfExtent, cz - halfExtent, 1.0f, 0.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx, cy + halfExtent, cz + halfExtent, 1.0f, 1.0f));
-    surf.vertices.push_back(MakeOverlayTestVertex(cx, cy - halfExtent, cz + halfExtent, 0.0f, 1.0f));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx, cy - halfExtent, cz - halfExtent, 0.0f, 0.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx, cy + halfExtent, cz - halfExtent, 1.0f, 0.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx, cy + halfExtent, cz + halfExtent, 1.0f, 1.0f }));
+    surf.vertices.push_back(
+        MakeOverlayTestVertex({ cx, cy - halfExtent, cz + halfExtent, 0.0f, 1.0f }));
     surf.indices.insert(surf.indices.end(), { b1, b1 + 1u, b1 + 2u, b1, b1 + 2u, b1 + 3u });
 }
 
-bool TestOverlayCategoryContractAndDefaults()
+bool VerifyOverlayCategoryEnumRoundTrips()
 {
-    const EditorTexture defaultTex;
-    const EditorOverlaySurface defaultSurf;
-    const EditorPreviewModelSection defaultSec;
-    if (!Check(defaultTex.overlayCategory == EditorOverlayCategory::Decal &&
-                   !defaultTex.hasOverlayCategory &&
-                   defaultSurf.category == EditorOverlayCategory::Decal &&
-                   !defaultSurf.hasExplicitCategory &&
-                   defaultSec.overlayCategory == EditorOverlayCategory::Decal &&
-                   !defaultSec.hasOverlayCategory,
-               "Default overlay categories must initialize to Decal with explicit flags false"))
-    {
-        return false;
-    }
-
-    EditorScene scene;
-    EditorTexture texSign;
-    texSign.name = "textures/sign01";
-    texSign.overlayCategory = EditorOverlayCategory::Signage;
-    texSign.hasOverlayCategory = true;
-    scene.textures.push_back(texSign);
-
-    EditorOverlaySurface sInherit;
-    sInherit.shaderName = "textures/sign01";
-    if (!Check(ResolveEditorOverlaySurfaceCategory(scene, sInherit) ==
-                   EditorOverlayCategory::Signage,
-               "Non-explicit surface must inherit texture overlayCategory"))
-    {
-        return false;
-    }
-
-    sInherit.hasExplicitCategory = true;
-    sInherit.category = EditorOverlayCategory::FakeShadow;
-    if (!Check(ResolveEditorOverlaySurfaceCategory(scene, sInherit) ==
-                   EditorOverlayCategory::FakeShadow,
-               "Explicit surface category must override texture overlayCategory"))
-    {
-        return false;
-    }
-
     for (size_t i = 0; i < size_t(EditorOverlayCategory::Count); i++)
     {
         const EditorOverlayCategory cat = EditorOverlayCategory(i);
@@ -12810,6 +12803,49 @@ bool TestOverlayCategoryContractAndDefaults()
                  "Overlay visibility key/parse round-trip failed");
 }
 
+bool TestOverlayCategoryContractAndDefaults()
+{
+    const EditorTexture defaultTex;
+    const EditorOverlaySurface defaultSurf;
+    const EditorPreviewModelSection defaultSec;
+    const bool defaultsMatch = !defaultTex.hasOverlayCategory && !defaultSurf.hasExplicitCategory &&
+                               !defaultSec.hasOverlayCategory &&
+                               defaultTex.overlayCategory == EditorOverlayCategory::Decal &&
+                               defaultSurf.category == EditorOverlayCategory::Decal &&
+                               defaultSec.overlayCategory == EditorOverlayCategory::Decal;
+    if (!Check(defaultsMatch,
+               "Default overlay categories must initialize to Decal with explicit flags false"))
+    {
+        return false;
+    }
+
+    EditorScene scene;
+    EditorTexture texSign;
+    texSign.name = "textures/sign01";
+    texSign.overlayCategory = EditorOverlayCategory::Signage;
+    texSign.hasOverlayCategory = true;
+    scene.textures.push_back(texSign);
+
+    EditorOverlaySurface sInherit;
+    sInherit.shaderName = "textures/sign01";
+    if (!Check(ResolveEditorOverlaySurfaceCategory(scene, sInherit) ==
+                   EditorOverlayCategory::Signage,
+               "Non-explicit surface must inherit texture overlayCategory"))
+    {
+        return false;
+    }
+
+    sInherit.hasExplicitCategory = true;
+    sInherit.category = EditorOverlayCategory::FakeShadow;
+    if (!Check(ResolveEditorOverlaySurfaceCategory(scene, sInherit) ==
+                   EditorOverlayCategory::FakeShadow,
+               "Explicit surface category must override texture overlayCategory"))
+    {
+        return false;
+    }
+    return VerifyOverlayCategoryEnumRoundTrips();
+}
+
 bool TestOverlayInstanceSplittingAndKeys()
 {
     EditorScene scene;
@@ -12817,8 +12853,8 @@ bool TestOverlayInstanceSplittingAndKeys()
     multiDecal.shaderName = "decals/splat";
     multiDecal.category = EditorOverlayCategory::Decal;
     multiDecal.hasExplicitCategory = true;
-    AppendQuadToOverlaySurface(multiDecal, 0.0f, 0.0f, 10.0f, 16.0f, 16.0f, 0.0f, 0.0f, 1.0f);
-    AppendQuadToOverlaySurface(multiDecal, 200.0f, 0.0f, 10.0f, 16.0f, 16.0f, 0.0f, 0.0f, 1.0f);
+    AppendQuadToOverlaySurface(multiDecal, { 0.0f, 0.0f, 10.0f, 16.0f, 16.0f });
+    AppendQuadToOverlaySurface(multiDecal, { 200.0f, 0.0f, 10.0f, 16.0f, 16.0f });
     scene.overlaySurfaces.push_back(std::move(multiDecal));
 
     EditorOverlaySurface billboards;
@@ -12863,11 +12899,11 @@ bool TestOverlayPickingAndMarqueeSelection()
     EditorScene scene;
     EditorOverlaySurface nearOv;
     nearOv.shaderName = "decals/a";
-    AppendQuadToOverlaySurface(nearOv, 99.0f, -10.0f, -10.0f, 2.0f, 20.0f, -1.0f, 0.0f, 0.0f);
-    nearOv.vertices[0] = MakeOverlayTestVertex(100.0f, -10.0f, -10.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f);
-    nearOv.vertices[1] = MakeOverlayTestVertex(100.0f, 10.0f, -10.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f);
-    nearOv.vertices[2] = MakeOverlayTestVertex(100.0f, 10.0f, 10.0f, 1.0f, 1.0f, -1.0f, 0.0f, 0.0f);
-    nearOv.vertices[3] = MakeOverlayTestVertex(100.0f, -10.0f, 10.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f);
+    AppendQuadToOverlaySurface(nearOv, { 99.0f, -10.0f, -10.0f, 2.0f, 20.0f, -1.0f, 0.0f, 0.0f });
+    nearOv.vertices[0] = MakeOverlayTestVertex({ 100.0f, -10.0f, -10.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f });
+    nearOv.vertices[1] = MakeOverlayTestVertex({ 100.0f, 10.0f, -10.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f });
+    nearOv.vertices[2] = MakeOverlayTestVertex({ 100.0f, 10.0f, 10.0f, 1.0f, 1.0f, -1.0f, 0.0f, 0.0f });
+    nearOv.vertices[3] = MakeOverlayTestVertex({ 100.0f, -10.0f, 10.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f });
 
     EditorOverlaySurface farOv;
     farOv.shaderName = "decals/b";
@@ -12956,7 +12992,7 @@ bool TestOverlayRtCleanupPresetsAndPerInstanceRestore()
         s.category = (i < 2) ? EditorOverlayCategory::FakeShadow
                              : (i == 2 ? EditorOverlayCategory::FakeFlare
                                        : EditorOverlayCategory::Decal);
-        AppendQuadToOverlaySurface(s, float(i) * 40.0f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f, 0.0f, 1.0f);
+        AppendQuadToOverlaySurface(s, { float(i) * 40.0f, 0.0f, 0.0f, 10.0f, 10.0f });
         scene.overlaySurfaces.push_back(std::move(s));
     }
     SplitEditorSceneOverlayInstances(scene);
@@ -12989,96 +13025,95 @@ bool TestOverlayRtCleanupPresetsAndPerInstanceRestore()
                  "PruneIdentityOverlayOverrides must drop identity entries and keep modified ones");
 }
 
-bool TestOverlayDisplayParamsAndTracedPbrPromotion()
+bool VerifyDarkenOpacityAndNormalOffset(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                        const EditorAssetSource &assets,
+                                        const EditorCameraBasis &cam,
+                                        EditorOverlayInstanceOverride &ov)
 {
-    const EditorAssetSource assets{};
-    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1234));
-    const QrMaterial fallbackMat = 1;
-    const EditorCameraBasis cam = {
-        { 0.0f, 0.0f, 50.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
-        1.0f, 1.0f, 800.0f, 600.0f,
-    };
+    ov.opacity = 0.5f;
+    ov.normalOffset = 1.5f;
 
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool darkenOk =
+        g_recordedRasterUploads.size() == 1u &&
+        g_recordedRasterUploads[0].blendSrc == QR_BLEND_FACTOR_ZERO &&
+        g_recordedRasterUploads[0].blendDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR &&
+        Near(g_recordedRasterUploads[0].color.data[0], 0.5f, 1.0e-3f) &&
+        !g_recordedRasterUploads[0].vertices.empty() &&
+        Near(g_recordedRasterUploads[0].vertices[0].position[2], EditorMetersLength(6.5f), 1.0e-4f);
+    return Check(darkenOk,
+                 "Darken opacity<1 must convert to ZERO/ONE_MINUS_SRC_COLOR + offset normals");
+}
+
+bool VerifySingleDarkenBlendAndPromotion(QrInstance dummyInstance, const EditorAssetSource &assets,
+                                         QrMaterial fallbackMat, const EditorCameraBasis &cam)
+{
+    EditorSceneRuntime rt;
+    EditorTexture tex;
+    tex.name = "decals/darken";
+    tex.width = 2;
+    tex.height = 2;
+    tex.rgba.assign(16u, 255u);
+    tex.isNonTracedOverlay = true;
+    rt.scene.textures.push_back(tex);
+
+    EditorOverlaySurface s;
+    s.shaderName = "decals/darken";
+    AppendQuadToOverlaySurface(s, { 10.0f, 0.0f, 5.0f, 16.0f, 16.0f });
+    EditorOverlayStage st;
+    st.map = "decals/darken";
+    st.blended = true;
+    st.darkenDecal = true;
+    st.blendSrc = QR_BLEND_FACTOR_DST_COLOR;
+    st.blendDst = QR_BLEND_FACTOR_ZERO;
+    s.stages.push_back(st);
+    s.firstOverlayStage = 0u;
+    s.endOverlayStage = 1u;
+    rt.scene.overlaySurfaces.push_back(std::move(s));
+    SplitEditorSceneOverlayInstances(rt.scene);
+    rt.CaptureBaseSceneCounts();
+    rt.materials.Ensure("decals/darken");
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    EditorOverlayInstanceOverride &ov =
+        GetOrCreateEditorOverlayOverride(rt.scene, rt.overlayState, 0u);
+    if (!VerifyDarkenOpacityAndNormalOffset(rt, dummyInstance, assets, cam, ov))
     {
-        EditorSceneRuntime rt;
-        EditorTexture tex;
-        tex.name = "decals/darken";
-        tex.width = 2;
-        tex.height = 2;
-        tex.rgba.assign(16u, 255u);
-        tex.isNonTracedOverlay = true;
-        rt.scene.textures.push_back(tex);
-
-        EditorOverlaySurface s;
-        s.shaderName = "decals/darken";
-        AppendQuadToOverlaySurface(s, 10.0f, 0.0f, 5.0f, 16.0f, 16.0f, 0.0f, 0.0f, 1.0f);
-        EditorOverlayStage st;
-        st.map = "decals/darken";
-        st.blended = true;
-        st.darkenDecal = true;
-        st.blendSrc = QR_BLEND_FACTOR_DST_COLOR;
-        st.blendDst = QR_BLEND_FACTOR_ZERO;
-        s.stages.push_back(st);
-        s.firstOverlayStage = 0u;
-        s.endOverlayStage = 1u;
-        rt.scene.overlaySurfaces.push_back(std::move(s));
-        SplitEditorSceneOverlayInstances(rt.scene);
-        rt.CaptureBaseSceneCounts();
-        rt.materials.Ensure("decals/darken");
-        rt.CreateTextureMaterials(dummyInstance, assets);
-
-        EditorOverlayInstanceOverride &ov =
-            GetOrCreateEditorOverlayOverride(rt.scene, rt.overlayState, 0u);
-        ov.opacity = 0.5f;
-        ov.normalOffset = 1.5f;
-
-        ResetRuntimeUploadLog(true);
-        rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-        if (!Check(g_recordedRasterUploads.size() == 1u &&
-                       g_recordedRasterUploads[0].blendSrc == QR_BLEND_FACTOR_ZERO &&
-                       g_recordedRasterUploads[0].blendDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR &&
-                       Near(g_recordedRasterUploads[0].color.data[0], 0.5f, 1.0e-3f) &&
-                       !g_recordedRasterUploads[0].vertices.empty() &&
-                       Near(g_recordedRasterUploads[0].vertices[0].position[2],
-                            EditorMetersLength(6.5f), 1.0e-4f),
-                   "Darken opacity<1 must convert to ZERO/ONE_MINUS_SRC_COLOR + offset normals"))
-        {
-            rt.DestroyGpuResources(dummyInstance);
-            return false;
-        }
-
-        ov.opacity = 0.8f;
-        ov.blendMode = EditorOverlayBlendMode::Additive;
-        ResetRuntimeUploadLog(true);
-        rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-        const bool additiveOk =
-            g_recordedRasterUploads.size() == 1u &&
-            g_recordedRasterUploads[0].blendSrc == QR_BLEND_FACTOR_SRC_ALPHA &&
-            g_recordedRasterUploads[0].blendDst == QR_BLEND_FACTOR_ONE;
-
-        ov.blendMode = EditorOverlayBlendMode::Cutout;
-        ResetRuntimeUploadLog(true);
-        rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-        const bool cutoutOk =
-            g_recordedRasterUploads.size() == 1u &&
-            (g_recordedRasterUploads[0].pipelineState &
-             QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST) != 0u;
-
-        ov.promoteToTraced = true;
-        ResetRuntimeUploadLog(true);
-        rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
-        rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-        const bool promotedOk = g_recordedTracedUploads.size() == 1u &&
-                                g_recordedTracedUploads[0].uniqueID == 0x200000001ull &&
-                                g_recordedRasterUploads.empty();
         rt.DestroyGpuResources(dummyInstance);
-        if (!Check(additiveOk && cutoutOk && promotedOk,
-                   "Blend overrides and per-instance Traced PBR promotion failed"))
-        {
-            return false;
-        }
+        return false;
     }
 
+    ov.opacity = 0.8f;
+    ov.blendMode = EditorOverlayBlendMode::Additive;
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool additiveOk = g_recordedRasterUploads.size() == 1u &&
+                            g_recordedRasterUploads[0].blendSrc == QR_BLEND_FACTOR_SRC_ALPHA &&
+                            g_recordedRasterUploads[0].blendDst == QR_BLEND_FACTOR_ONE;
+
+    ov.blendMode = EditorOverlayBlendMode::Cutout;
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool cutoutOk = g_recordedRasterUploads.size() == 1u &&
+                          (g_recordedRasterUploads[0].pipelineState &
+                           QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST) != 0u;
+
+    ov.promoteToTraced = true;
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool promotedOk = g_recordedTracedUploads.size() == 1u &&
+                            g_recordedTracedUploads[0].uniqueID == 0x200000001ull &&
+                            g_recordedRasterUploads.empty();
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(additiveOk && cutoutOk && promotedOk,
+                 "Blend overrides and per-instance Traced PBR promotion failed");
+}
+
+bool VerifySiblingOverlayPromotionAfterHide(QrInstance dummyInstance,
+                                            const EditorAssetSource &assets, QrMaterial fallbackMat)
+{
     EditorSceneRuntime rtProxy;
     EditorTexture matTex;
     matTex.name = "ov/metal";
@@ -13093,16 +13128,16 @@ bool TestOverlayDisplayParamsAndTracedPbrPromotion()
     mergedProxy.texture = 0;
     mergedProxy.isOverlayOnly = true;
     mergedProxy.hasAuthoredNormals = true;
-    mergedProxy.vertices.push_back(MakeOverlayTestVertex(0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
-    mergedProxy.vertices.push_back(MakeOverlayTestVertex(10.0f, 0.0f, 0.0f, 1.0f, 0.0f));
-    mergedProxy.vertices.push_back(MakeOverlayTestVertex(10.0f, 10.0f, 0.0f, 1.0f, 1.0f));
+    mergedProxy.vertices.push_back(MakeOverlayTestVertex({ 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }));
+    mergedProxy.vertices.push_back(MakeOverlayTestVertex({ 10.0f, 0.0f, 0.0f, 1.0f, 0.0f }));
+    mergedProxy.vertices.push_back(MakeOverlayTestVertex({ 10.0f, 10.0f, 0.0f, 1.0f, 1.0f }));
     mergedProxy.indices = { 0u, 1u, 2u };
     rtProxy.scene.surfaces.push_back(std::move(mergedProxy));
 
     EditorOverlaySurface ovPair;
     ovPair.shaderName = "ov/metal";
-    AppendQuadToOverlaySurface(ovPair, 0.0f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f, 0.0f, 1.0f);
-    AppendQuadToOverlaySurface(ovPair, 200.0f, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f, 0.0f, 1.0f);
+    AppendQuadToOverlaySurface(ovPair, { 0.0f, 0.0f, 0.0f, 10.0f, 10.0f });
+    AppendQuadToOverlaySurface(ovPair, { 200.0f, 0.0f, 0.0f, 10.0f, 10.0f });
     EditorOverlayStage stM;
     stM.map = "ov/metal";
     stM.blended = true;
@@ -13128,6 +13163,19 @@ bool TestOverlayDisplayParamsAndTracedPbrPromotion()
                  "Hiding one instance of material-promoted overlay must still upload visible siblings");
 }
 
+bool TestOverlayDisplayParamsAndTracedPbrPromotion()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1234));
+    const QrMaterial fallbackMat = 1;
+    const EditorCameraBasis cam = {
+        { 0.0f, 0.0f, 50.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+        1.0f, 1.0f, 800.0f, 600.0f,
+    };
+    return VerifySingleDarkenBlendAndPromotion(dummyInstance, assets, fallbackMat, cam) &&
+           VerifySiblingOverlayPromotionAfterHide(dummyInstance, assets, fallbackMat);
+}
+
 bool TestAuthoredDecalProjectionAndUpload()
 {
     const EditorAssetSource assets{};
@@ -13150,10 +13198,10 @@ bool TestAuthoredDecalProjectionAndUpload()
     wall.textureName = "walls/concrete";
     wall.hasAuthoredNormals = true;
     wall.vertices = {
-        MakeOverlayTestVertex(100.0f, -100.0f, -100.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f),
-        MakeOverlayTestVertex(100.0f, 20.0f, -100.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f),
-        MakeOverlayTestVertex(100.0f, 20.0f, 100.0f, 1.0f, 1.0f, -1.0f, 0.0f, 0.0f),
-        MakeOverlayTestVertex(100.0f, -100.0f, 100.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f),
+        MakeOverlayTestVertex({ 100.0f, -100.0f, -100.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f }),
+        MakeOverlayTestVertex({ 100.0f, 20.0f, -100.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f }),
+        MakeOverlayTestVertex({ 100.0f, 20.0f, 100.0f, 1.0f, 1.0f, -1.0f, 0.0f, 0.0f }),
+        MakeOverlayTestVertex({ 100.0f, -100.0f, 100.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f }),
     };
     wall.indices = { 0u, 2u, 1u, 0u, 3u, 2u };
     rt.scene.surfaces.push_back(wall);
@@ -13304,6 +13352,31 @@ bool TestOverlayLevelYamlPersistenceAndRuntimeParity()
                  "Merging empty overlay state must remove overlays: block");
 }
 
+bool VerifyOverlayInitialTabAliases()
+{
+    struct TabAliasExpect
+    {
+        const char *name;
+        int32_t tabIndex;
+    };
+    static constexpr TabAliasExpect kCases[4] = {
+        { "Decals", 0 },
+        { "Overlays", 0 },
+        { "DecalsAndOverlays", 0 },
+        { "AuthoredDecals", 1 },
+    };
+    for (const TabAliasExpect &c : kCases)
+    {
+        const EditorInitialTabResolution r = ResolveEditorInitialTab(c.name);
+        if (!Check(r.matched && r.mode == EditorWorkspaceMode::Overlays && r.tabIndex == c.tabIndex,
+                   "ResolveEditorInitialTab overlay aliases failed"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TestOverlayUndoRedoAndInitialTab()
 {
     EditorMaterialTable mats;
@@ -13337,16 +13410,7 @@ bool TestOverlayUndoRedoAndInitialTab()
     {
         return false;
     }
-
-    const EditorInitialTabResolution r0 = ResolveEditorInitialTab("Decals");
-    const EditorInitialTabResolution r1 = ResolveEditorInitialTab("Overlays");
-    const EditorInitialTabResolution r2 = ResolveEditorInitialTab("DecalsAndOverlays");
-    const EditorInitialTabResolution r3 = ResolveEditorInitialTab("AuthoredDecals");
-    return Check(r0.matched && r0.mode == EditorWorkspaceMode::Overlays && r0.tabIndex == 0 &&
-                     r1.matched && r1.mode == EditorWorkspaceMode::Overlays && r1.tabIndex == 0 &&
-                     r2.matched && r2.mode == EditorWorkspaceMode::Overlays && r2.tabIndex == 0 &&
-                     r3.matched && r3.mode == EditorWorkspaceMode::Overlays && r3.tabIndex == 1,
-                 "ResolveEditorInitialTab overlay aliases failed");
+    return VerifyOverlayInitialTabAliases();
 }
 
 namespace
@@ -13419,26 +13483,41 @@ EditorTexture MakeSolidTestTexture(const std::string &name, uint8_t r, uint8_t g
 
 } // namespace
 
+EditorScene BuildSurfaceIslandSplitTestScene()
+{
+    EditorScene s;
+    s.textures.push_back(MakeSolidTestTexture("textures/wall", 200, 200, 200));
+    EditorSurface surf;
+    surf.textureName = "textures/wall";
+    surf.texture = 0;
+    surf.hasAuthoredNormals = true;
+    AppendFaceToSurface(surf, MakeQuadFace(0.0f, 0.0f, 0.0f, 10.0f, 10.0f, "room_a"));
+    AppendFaceToSurface(surf, MakeQuadFace(10.0f, 0.0f, 0.0f, 20.0f, 10.0f, "room_a"));
+    AppendFaceToSurface(surf, MakeQuadFace(20.0f, 0.0f, 0.0f, 30.0f, 10.0f, "room_b"));
+    AppendFaceToSurface(surf, MakeQuadFace(100.0f, 0.0f, 0.0f, 110.0f, 10.0f, "room_a"));
+    s.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(s);
+    return s;
+}
+
+bool CheckSurfaceIslandGroupingDistinct(const EditorScene &a)
+{
+    const int32_t i0 = a.surfaceFaceToIsland[0][0];
+    const int32_t i1 = a.surfaceFaceToIsland[0][1];
+    const int32_t i2 = a.surfaceFaceToIsland[0][2];
+    const int32_t i3 = a.surfaceFaceToIsland[0][3];
+    if (i0 < 0 || i2 < 0 || i3 < 0)
+    {
+        return false;
+    }
+    return i0 == i1 && i2 != i0 && i3 != i0 && i3 != i2 &&
+           a.surfaceIslands[size_t(i2)].instanceTag == "room_b";
+}
+
 bool TestSurfaceIslandSplittingAndFaceKeys()
 {
-    auto buildTestScene = []() {
-        EditorScene s;
-        s.textures.push_back(MakeSolidTestTexture("textures/wall", 200, 200, 200));
-        EditorSurface surf;
-        surf.textureName = "textures/wall";
-        surf.texture = 0;
-        surf.hasAuthoredNormals = true;
-        AppendFaceToSurface(surf, MakeQuadFace(0.0f, 0.0f, 0.0f, 10.0f, 10.0f, "room_a"));
-        AppendFaceToSurface(surf, MakeQuadFace(10.0f, 0.0f, 0.0f, 20.0f, 10.0f, "room_a"));
-        AppendFaceToSurface(surf, MakeQuadFace(20.0f, 0.0f, 0.0f, 30.0f, 10.0f, "room_b"));
-        AppendFaceToSurface(surf, MakeQuadFace(100.0f, 0.0f, 0.0f, 110.0f, 10.0f, "room_a"));
-        s.surfaces.push_back(std::move(surf));
-        BuildEditorSceneSurfaceIslands(s);
-        return s;
-    };
-
-    const EditorScene a = buildTestScene();
-    const EditorScene b = buildTestScene();
+    const EditorScene a = BuildSurfaceIslandSplitTestScene();
+    const EditorScene b = BuildSurfaceIslandSplitTestScene();
     if (!Check(a.surfaceIslands.size() == 3u && a.surfaceFaceToIsland.size() == 1u &&
                    a.surfaceFaceToIsland[0].size() == 4u,
                "Expected 3 spatial/tag islands across 4 faces"))
@@ -13446,12 +13525,7 @@ bool TestSurfaceIslandSplittingAndFaceKeys()
         return false;
     }
 
-    const int32_t i0 = a.surfaceFaceToIsland[0][0];
-    const int32_t i1 = a.surfaceFaceToIsland[0][1];
-    const int32_t i2 = a.surfaceFaceToIsland[0][2];
-    const int32_t i3 = a.surfaceFaceToIsland[0][3];
-    const bool groupingOk = (i0 >= 0 && i0 == i1 && i2 >= 0 && i2 != i0 && i3 >= 0 && i3 != i0 &&
-                             i3 != i2 && a.surfaceIslands[size_t(i2)].instanceTag == "room_b");
+    const bool groupingOk = CheckSurfaceIslandGroupingDistinct(a);
     const bool deterministicOk =
         a.surfaceIslands[0].islandKey == b.surfaceIslands[0].islandKey &&
         a.surfaceIslands[1].islandKey == b.surfaceIslands[1].islandKey &&
@@ -13462,13 +13536,9 @@ bool TestSurfaceIslandSplittingAndFaceKeys()
                  "Surface island weld, instanceTag split, deterministic key, or face key mismatch");
 }
 
-bool TestPerSurfaceDisableExcludesRenderAndDtal()
+void BuildSingleLampPairTestRuntime(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                     const EditorAssetSource &assets)
 {
-    const EditorAssetSource assets{};
-    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1235));
-    const QrMaterial fallbackMat = 1;
-
-    EditorSceneRuntime rt;
     rt.settings.truelight = 1.0f;
     rt.scene.textures.push_back(MakeSolidTestTexture("textures/lamp_tile", 255, 180, 120));
     EditorSurface surf;
@@ -13485,6 +13555,39 @@ bool TestPerSurfaceDisableExcludesRenderAndDtal()
     mp.emissiveFactor = 2.0f;
     mp.lightBrightness = 4.0f;
     rt.CreateTextureMaterials(dummyInstance, assets);
+}
+
+bool VerifyDisabledIslandUploadAndRayPick(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                          const EditorAssetSource &assets, QrMaterial fallbackMat,
+                                          size_t baseDtalCount)
+{
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const bool uploadFiltered =
+        g_recordedTracedUploads.size() == 1u && g_recordedTracedUploads[0].vertices.size() == 4u &&
+        g_recordedTracedUploads[0].vertices[0].position[0] > 0.0f &&
+        rt.emissiveLights.size() >= 1u && rt.emissiveLights.size() < baseDtalCount &&
+        rt.emissiveLights[0].center[0] > 0.0f;
+
+    const float rayOrigin[3] = { -20.0f, 0.0f, 50.0f };
+    const float rayDir[3] = { 0.0f, 0.0f, -1.0f };
+    const auto skipDisabled = [&](size_t s, size_t f) { return rt.IsFaceRenderEnabled(s, f); };
+    const EditorFacePick pickHidden =
+        PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials, skipDisabled);
+    const EditorFacePick pickShown = PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials);
+    return Check(uploadFiltered, "Disabled island must be omitted from uploaded mesh and DTAL") &&
+           Check(pickHidden.surface < 0 && pickShown.surface == 0 && pickShown.face == 0,
+                 "Disabled island must be omitted from filtered ray picking");
+}
+
+bool TestPerSurfaceDisableExcludesRenderAndDtal()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1235));
+    const QrMaterial fallbackMat = 1;
+
+    EditorSceneRuntime rt;
+    BuildSingleLampPairTestRuntime(rt, dummyInstance, assets);
 
     ResetRuntimeUploadLog(true);
     rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
@@ -13510,25 +13613,10 @@ bool TestPerSurfaceDisableExcludesRenderAndDtal()
         !rt.IsIslandRenderEnabled(size_t(islLeft)) && !rt.IsIslandDtalEnabled(size_t(islLeft)) &&
         rt.IsIslandRenderEnabled(size_t(islRight)) && rt.IsIslandDtalEnabled(size_t(islRight)) &&
         rt.SurfaceHasAnyDisabledFace(0u);
-
-    ResetRuntimeUploadLog(true);
-    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
-    const bool uploadFiltered =
-        g_recordedTracedUploads.size() == 1u && g_recordedTracedUploads[0].vertices.size() == 4u &&
-        g_recordedTracedUploads[0].vertices[0].position[0] > 0.0f &&
-        rt.emissiveLights.size() >= 1u && rt.emissiveLights.size() < baseDtalCount &&
-        rt.emissiveLights[0].center[0] > 0.0f;
-
-    const float rayOrigin[3] = { -20.0f, 0.0f, 50.0f };
-    const float rayDir[3] = { 0.0f, 0.0f, -1.0f };
-    const auto skipDisabled = [&](size_t s, size_t f) { return rt.IsFaceRenderEnabled(s, f); };
-    const EditorFacePick pickHidden =
-        PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials, skipDisabled);
-    const EditorFacePick pickShown = PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials);
+    const bool uploadPickOk =
+        VerifyDisabledIslandUploadAndRayPick(rt, dummyInstance, assets, fallbackMat, baseDtalCount);
     rt.DestroyGpuResources(dummyInstance);
-    return Check(maskOk && uploadFiltered && pickHidden.surface < 0 && pickShown.surface == 0 &&
-                     pickShown.face == 0,
-                 "Disabled island must be omitted from BVH, DTAL, and default ray picking");
+    return Check(maskOk, "Surface render/DTAL mask mismatch") && uploadPickOk;
 }
 
 bool TestSurfaceGroupsDisableAndYamlParity()
@@ -13601,44 +13689,30 @@ bool TestSurfaceGroupsDisableAndYamlParity()
                  "ApplyLevelDocument surface groups parity or empty YAML cleanup failed");
 }
 
-bool TestOverlayHostInstanceColorAndGroupColorOverrides()
+EditorOverlaySurface MakeColoredNeonTestOverlay(float r, float g, float b)
 {
-    const EditorAssetSource assets{};
-    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1236));
-    const QrMaterial fallbackMat = 1;
-    const EditorCameraBasis cam = {
-        { 0.0f, 0.0f, 50.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
-        1.0f, 1.0f, 800.0f, 600.0f,
-    };
+    EditorOverlaySurface s;
+    s.shaderName = "decals/neon";
+    AppendQuadToOverlaySurface(s, { 10.0f, 0.0f, 5.0f, 16.0f, 16.0f });
+    EditorOverlayStage st;
+    st.map = "decals/neon";
+    st.blended = true;
+    st.additive = true;
+    st.blendSrc = QR_BLEND_FACTOR_ONE;
+    st.blendDst = QR_BLEND_FACTOR_ONE;
+    s.stages.push_back(st);
+    s.firstOverlayStage = 0u;
+    s.endOverlayStage = 1u;
+    s.hasInstanceColor = true;
+    s.instanceColor[0] = r;
+    s.instanceColor[1] = g;
+    s.instanceColor[2] = b;
+    return s;
+}
 
-    EditorSceneRuntime rt;
-    rt.scene.textures.push_back(MakeSolidTestTexture("decals/neon", 255, 255, 255, true));
-    auto makeColOverlay = [](float r, float g, float b) {
-        EditorOverlaySurface s;
-        s.shaderName = "decals/neon";
-        AppendQuadToOverlaySurface(s, 10.0f, 0.0f, 5.0f, 16.0f, 16.0f, 0.0f, 0.0f, 1.0f);
-        EditorOverlayStage st;
-        st.map = "decals/neon";
-        st.blended = true;
-        st.additive = true;
-        st.blendSrc = QR_BLEND_FACTOR_ONE;
-        st.blendDst = QR_BLEND_FACTOR_ONE;
-        s.stages.push_back(st);
-        s.firstOverlayStage = 0u;
-        s.endOverlayStage = 1u;
-        s.hasInstanceColor = true;
-        s.instanceColor[0] = r;
-        s.instanceColor[1] = g;
-        s.instanceColor[2] = b;
-        return s;
-    };
-    rt.scene.overlaySurfaces.push_back(makeColOverlay(1.0f, 0.0f, 0.0f));
-    rt.scene.overlaySurfaces.push_back(makeColOverlay(0.0f, 0.0f, 1.0f));
-    SplitEditorSceneOverlayInstances(rt.scene);
-    rt.CaptureBaseSceneCounts();
-    rt.materials.Ensure("decals/neon");
-    rt.CreateTextureMaterials(dummyInstance, assets);
-
+bool VerifyHostInstanceColorsAndKeys(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                      const EditorAssetSource &assets, const EditorCameraBasis &cam)
+{
     const bool keysOk = rt.scene.overlaySurfaces.size() == 2u &&
                         rt.scene.overlaySurfaces[0].instanceKey.find("@cff0000") !=
                             std::string::npos &&
@@ -13652,6 +13726,34 @@ bool TestOverlayHostInstanceColorAndGroupColorOverrides()
                            g_recordedRasterUploads[0].color.data[2] < 0.05f &&
                            g_recordedRasterUploads[1].color.data[2] > 1.4f &&
                            g_recordedRasterUploads[1].color.data[0] < 0.05f;
+    return Check(keysOk, "Host instanceColor keysOk failed") &&
+           Check(hostColOk, "Host instanceColor hostColOk failed");
+}
+
+bool TestOverlayHostInstanceColorAndGroupColorOverrides()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1236));
+    const QrMaterial fallbackMat = 1;
+    const EditorCameraBasis cam = {
+        { 0.0f, 0.0f, 50.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+        1.0f, 1.0f, 800.0f, 600.0f,
+    };
+
+    EditorSceneRuntime rt;
+    rt.scene.textures.push_back(MakeSolidTestTexture("decals/neon", 255, 255, 255, true));
+    rt.scene.overlaySurfaces.push_back(MakeColoredNeonTestOverlay(1.0f, 0.0f, 0.0f));
+    rt.scene.overlaySurfaces.push_back(MakeColoredNeonTestOverlay(0.0f, 0.0f, 1.0f));
+    SplitEditorSceneOverlayInstances(rt.scene);
+    rt.CaptureBaseSceneCounts();
+    rt.materials.Ensure("decals/neon");
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    if (!VerifyHostInstanceColorsAndKeys(rt, dummyInstance, assets, cam))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
 
     EditorOverlayGroup grp;
     grp.name = "green_grp";
@@ -13697,9 +13799,7 @@ bool TestOverlayHostInstanceColorAndGroupColorOverrides()
     ReadEditorLevelOverlaysYaml(yaml, "e1m1", roundTrip, hasOv);
     const bool yamlRoundTripOk = (roundTrip == rt.overlayState);
     rt.DestroyGpuResources(dummyInstance);
-    return Check(keysOk, "Host instanceColor keysOk failed") &&
-           Check(hostColOk, "Host instanceColor hostColOk failed") &&
-           Check(groupTintOk, "Host instanceColor groupTintOk failed") &&
+    return Check(groupTintOk, "Host instanceColor groupTintOk failed") &&
            Check(promotedTintOk, "Host instanceColor promotedTintOk failed") &&
            Check(groupDisableOk, "Host instanceColor groupDisableOk failed") &&
            Check(hasOv, "Host instanceColor hasOv failed") &&
@@ -13758,24 +13858,8 @@ bool TestEditorDisabledAndColorFilters()
            Check(redoOk, "Redo surfaceState restore failed");
 }
 
-bool TestSurfaceGroupMaterialOverridesAndPriority()
+bool VerifyGreenLightGroupResolution(const EditorMaterialParams &globalStrip)
 {
-    EditorMaterialParams globalStrip;
-    globalStrip.enabled = true;
-    globalStrip.emissiveEnabled = true;
-    globalStrip.emissiveFactor = 2.5f;
-    globalStrip.luma = true;
-    globalStrip.lightBrightness = 3.0f;
-    globalStrip.baseFactor = 1.0f;
-    globalStrip.glossEnabled = true;
-    globalStrip.roughnessOverride = 0.25f;
-
-    EditorSurfaceGroup empty;
-    empty.name = "empty";
-    const EditorMaterialParams inherited =
-        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, empty);
-    const bool inheritOk = !empty.HasMaterialOverrides() && (inherited == globalStrip);
-
     EditorSurfaceGroup green;
     green.name = "green_lights";
     green.hasLightColor = true;
@@ -13786,16 +13870,32 @@ bool TestSurfaceGroupMaterialOverridesAndPriority()
     green.lightBrightness = 6.0f;
     green.hasEmissiveFactor = true;
     green.emissiveFactor = 4.0f;
-    const EditorMaterialParams resolvedGreen =
-        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, green);
-    const bool greenOk =
-        green.HasMaterialOverrides() && resolvedGreen.enabled && resolvedGreen.emissiveEnabled &&
-        resolvedGreen.luma && Near(resolvedGreen.roughnessOverride, 0.25f) &&
-        resolvedGreen.hasLightColor && Near(resolvedGreen.lightColor[1], 1.0f) &&
-        resolvedGreen.hasEmissiveTint && Near(resolvedGreen.emissiveTint[0], 0.1f) &&
-        Near(resolvedGreen.emissiveTint[1], 1.0f) &&
-        Near(resolvedGreen.lightBrightness, 6.0f) && Near(resolvedGreen.emissiveFactor, 4.0f);
+    const EditorMaterialParams rg = ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, green);
+    const bool flagsOk = green.HasMaterialOverrides() && rg.enabled && rg.emissiveEnabled && rg.luma;
+    const bool colorsOk = rg.hasLightColor && Near(rg.lightColor[1], 1.0f) && rg.hasEmissiveTint &&
+                          Near(rg.emissiveTint[0], 0.1f) && Near(rg.emissiveTint[1], 1.0f);
+    const bool scalarsOk = Near(rg.roughnessOverride, 0.25f) && Near(rg.lightBrightness, 6.0f) &&
+                           Near(rg.emissiveFactor, 4.0f);
+    return Check(flagsOk && colorsOk && scalarsOk,
+                 "Group overrides should merge with inherited fields cleanly");
+}
 
+bool VerifySurfaceGroupInheritAndGreenLight(const EditorMaterialParams &globalStrip)
+{
+    EditorSurfaceGroup empty;
+    empty.name = "empty";
+    const EditorMaterialParams inherited =
+        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, empty);
+    if (!Check(!empty.HasMaterialOverrides() && (inherited == globalStrip),
+               "Empty group should inherit global material 1:1"))
+    {
+        return false;
+    }
+    return VerifyGreenLightGroupResolution(globalStrip);
+}
+
+bool VerifySurfaceGroupEmissivePriority(const EditorMaterialParams &globalStrip)
+{
     EditorSurfaceGroup offGrp;
     offGrp.name = "off_lights";
     offGrp.hasEmissiveEnabled = true;
@@ -13812,7 +13912,12 @@ bool TestSurfaceGroupMaterialOverridesAndPriority()
         ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, forcedLight);
     const bool forcedLightOk =
         !resolvedForcedLight.emissiveEnabled && resolvedForcedLight.luma;
+    return Check(offOk, "Group emissive=false should override global emissive and DTAL") &&
+           Check(forcedLightOk, "Explicit group is_light=true should win over emissive=false");
+}
 
+bool VerifySurfaceGroupPbrAndClear(const EditorMaterialParams &globalStrip)
+{
     EditorSurfaceGroup pbr;
     pbr.name = "pbr";
     pbr.hasEmissiveColor = true;
@@ -13833,23 +13938,33 @@ bool TestSurfaceGroupMaterialOverridesAndPriority()
     pbr.roughnessOverride = 0.05f;
     pbr.hasMetalnessFactor = true;
     pbr.metalnessFactor = 0.85f;
-    const EditorMaterialParams resolvedPbr =
-        ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, pbr);
-    const bool splitColOk =
-        resolvedPbr.hasEmissiveTint && Near(resolvedPbr.emissiveTint[2], 0.9f) &&
-        resolvedPbr.hasLightColor && Near(resolvedPbr.lightColor[1], 1.0f) &&
-        Near(resolvedPbr.lightColor[2], 0.1f) && resolvedPbr.hasBaseTint &&
-        Near(resolvedPbr.baseTint[0], 0.5f) && Near(resolvedPbr.baseFactor, 1.4f) &&
-        Near(resolvedPbr.roughnessOverride, 0.05f) && Near(resolvedPbr.metalnessFactor, 0.85f);
-
+    const EditorMaterialParams rp = ApplyEditorSurfaceGroupMaterialOverrides(globalStrip, pbr);
+    const bool colOk = rp.hasEmissiveTint && Near(rp.emissiveTint[2], 0.9f) &&
+                       rp.hasLightColor && Near(rp.lightColor[1], 1.0f) &&
+                       Near(rp.lightColor[2], 0.1f) && rp.hasBaseTint;
+    const bool scalarOk = Near(rp.baseTint[0], 0.5f) && Near(rp.baseFactor, 1.4f) &&
+                          Near(rp.roughnessOverride, 0.05f) && Near(rp.metalnessFactor, 0.85f);
     pbr.ClearMaterialOverrides();
     const bool clearOk = !pbr.HasMaterialOverrides() && pbr.name == "pbr";
-    return Check(inheritOk, "Empty group should inherit global material 1:1") &&
-           Check(greenOk, "Group overrides should merge with inherited fields cleanly") &&
-           Check(offOk, "Group emissive=false should override global emissive and DTAL") &&
-           Check(forcedLightOk, "Explicit group is_light=true should win over emissive=false") &&
-           Check(splitColOk, "Independent emissive/light color and PBR overrides failed") &&
+    return Check(colOk && scalarOk, "Independent emissive/light color and PBR overrides failed") &&
            Check(clearOk, "ClearMaterialOverrides failed");
+}
+
+bool TestSurfaceGroupMaterialOverridesAndPriority()
+{
+    EditorMaterialParams globalStrip;
+    globalStrip.enabled = true;
+    globalStrip.emissiveEnabled = true;
+    globalStrip.emissiveFactor = 2.5f;
+    globalStrip.luma = true;
+    globalStrip.lightBrightness = 3.0f;
+    globalStrip.baseFactor = 1.0f;
+    globalStrip.glossEnabled = true;
+    globalStrip.roughnessOverride = 0.25f;
+
+    return VerifySurfaceGroupInheritAndGreenLight(globalStrip) &&
+           VerifySurfaceGroupEmissivePriority(globalStrip) &&
+           VerifySurfaceGroupPbrAndClear(globalStrip);
 }
 
 bool TestSurfaceGroupEmissiveTintPixelMath()
@@ -13881,16 +13996,12 @@ bool TestSurfaceGroupEmissiveTintPixelMath()
            Check(darkAdditiveGreen, "Dark diffuse with bright emissive map must tint green");
 }
 
-bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
+void BuildStripLightMultiGroupRuntime(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                       const EditorAssetSource &assets,
+                                       EditorMaterialParams &globalMat)
 {
-    const EditorAssetSource assets{};
-    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1237));
-    const QrMaterial fallbackMat = 1;
-
-    EditorSceneRuntime rt;
     rt.settings.truelight = 1.0f;
 
-    // Texture 0: strip light diffuse (top row = white strip, bottom row = neutral grey casing)
     EditorTexture stripTex;
     stripTex.name = "textures/strip_light";
     stripTex.width = 2;
@@ -13901,7 +14012,6 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
     };
     stripTex.defaultEmissiveTexture = "textures/strip_light_glow";
 
-    // Texture 1: glow mask (top row white glowing, bottom row black casing)
     EditorTexture glowTex;
     glowTex.name = "textures/strip_light_glow";
     glowTex.width = 2;
@@ -13918,23 +14028,21 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
     surf.textureName = "textures/strip_light";
     surf.texture = 0;
     surf.hasAuthoredNormals = true;
-    // Island 0 (ungrouped): x in [-40, -10]
     AppendFaceToSurface(surf, MakeQuadFace(-40.0f, -10.0f, 0.0f, -10.0f, 10.0f));
-    // Island 1 (green_lights): x in [10, 40]
     AppendFaceToSurface(surf, MakeQuadFace(10.0f, -10.0f, 0.0f, 40.0f, 10.0f));
-    // Island 2 (off_lights): x in [60, 90]
     AppendFaceToSurface(surf, MakeQuadFace(60.0f, -10.0f, 0.0f, 90.0f, 10.0f));
     rt.scene.surfaces.push_back(std::move(surf));
     BuildEditorSceneSurfaceIslands(rt.scene);
 
-    EditorMaterialParams &globalMat =
+    EditorMaterialParams &m =
         rt.materials.At(size_t(rt.materials.Ensure("textures/strip_light")));
-    globalMat.enabled = true;
-    globalMat.emissiveEnabled = true;
-    globalMat.emissiveTexture = "textures/strip_light_glow";
-    globalMat.emissiveFactor = 2.0f;
-    globalMat.luma = true;
-    globalMat.lightBrightness = 2.0f;
+    m.enabled = true;
+    m.emissiveEnabled = true;
+    m.emissiveTexture = "textures/strip_light_glow";
+    m.emissiveFactor = 2.0f;
+    m.luma = true;
+    m.lightBrightness = 2.0f;
+    globalMat = m;
     rt.CreateTextureMaterials(dummyInstance, assets);
 
     EditorSurfaceGroup greenGrp;
@@ -13962,24 +14070,14 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
                                      rt.scene.surfaceIslands[size_t(islOff)].islandKey,
                                      EditorSurfaceTargetGranularity::Island)
         .group = "off_lights";
+}
 
-    ResetRuntimeUploadLog(true);
-    rt.materialBakes.Destroy(dummyInstance);
-    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
-
-    const bool maskOk = rt.SurfaceHasMaterialGroups(0u) &&
-                        rt.FaceMaterialGroupIndex(0u, 0u) == -1 &&
-                        rt.FaceMaterialGroupIndex(0u, 1u) == 0 &&
-                        rt.FaceMaterialGroupIndex(0u, 2u) == 1;
-    const bool threeBatchesOk =
-        g_recordedTracedUploads.size() == 3u &&
-        g_recordedTracedUploads[0].uniqueID != g_recordedTracedUploads[1].uniqueID &&
-        g_recordedTracedUploads[1].uniqueID != g_recordedTracedUploads[2].uniqueID;
-
+bool CheckStripLightDtalPartitions(const std::vector<EditorEmissiveLight> &lights)
+{
     bool foundWhiteDtal = false;
     bool foundGreenDtal = false;
     bool foundOffDtal = false;
-    for (const EditorEmissiveLight &dl : rt.emissiveLights)
+    for (const EditorEmissiveLight &dl : lights)
     {
         if (dl.center[0] < 0.0f)
         {
@@ -13996,18 +14094,44 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
             foundOffDtal = true;
         }
     }
+    return foundWhiteDtal && foundGreenDtal && !foundOffDtal;
+}
 
-    bool foundOffUploadZeroEmit = false;
-    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
+bool HasZeroEmissionTracedUploadPastX(const std::vector<RecordedTracedUpload> &uploads, float minX)
+{
+    for (const RecordedTracedUpload &rec : uploads)
     {
-        if (!rec.vertices.empty() && rec.vertices[0].position[0] > 1.0f &&
+        if (!rec.vertices.empty() && rec.vertices[0].position[0] > minX &&
             rec.defaultEmission == 0.0f)
         {
-            foundOffUploadZeroEmit = true;
+            return true;
         }
     }
+    return false;
+}
 
-    // Verify green group's baked material kept casing grey at texel 1 center and tinted glowing texel 0 green.
+bool VerifyStripMultiGroupSplitAndDtal(const EditorSceneRuntime &rt, bool &foundOffUploadZeroEmit)
+{
+    const bool maskOk = rt.SurfaceHasMaterialGroups(0u) &&
+                        rt.FaceMaterialGroupIndex(0u, 0u) == -1 &&
+                        rt.FaceMaterialGroupIndex(0u, 1u) == 0 &&
+                        rt.FaceMaterialGroupIndex(0u, 2u) == 1;
+    const bool threeBatchesOk =
+        g_recordedTracedUploads.size() == 3u &&
+        g_recordedTracedUploads[0].uniqueID != g_recordedTracedUploads[1].uniqueID &&
+        g_recordedTracedUploads[1].uniqueID != g_recordedTracedUploads[2].uniqueID;
+
+    foundOffUploadZeroEmit = HasZeroEmissionTracedUploadPastX(g_recordedTracedUploads, 1.0f);
+    return Check(maskOk, "Per-face group index mask mismatch") &&
+           Check(threeBatchesOk, "Expected 3 static sub-batches for 3 group slots on 1 surface") &&
+           Check(CheckStripLightDtalPartitions(rt.emissiveLights),
+                 "Per-group DTAL splitting failed (white ungrouped, green group, off excluded)");
+}
+
+bool VerifyStripGreenBakePixel(EditorSceneRuntime &rt, const EditorMaterialParams &globalMat,
+                               const EditorSurfaceGroup &greenGrp, QrInstance dummyInstance,
+                               const EditorAssetSource &assets, QrMaterial fallbackMat)
+{
     ResetRuntimeUploadLog(true);
     rt.materialBakes.Destroy(dummyInstance);
     const EditorMaterialParams greenMatParams =
@@ -14017,24 +14141,29 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
     const size_t stripRow = (size_t(g_lastBakedHeight) / 4u) * size_t(g_lastBakedWidth) * 4u;
     const size_t casingRow =
         ((size_t(g_lastBakedHeight) * 3u) / 4u) * size_t(g_lastBakedWidth) * 4u;
-    const bool greenBakeOk = greenBaked != QR_NO_MATERIAL && g_lastBakedWidth > 0u &&
-                             g_lastBakedAlbedo.size() >= stripRow + 4u &&
-                             g_lastBakedAlbedo[stripRow + 1u] >= 240u &&
-                             g_lastBakedAlbedo[stripRow + 0u] <= 20u &&
-                             g_lastBakedAlbedo[stripRow + 2u] <= 20u;
-    const bool casingBakeOk = greenBakeOk && g_lastBakedAlbedo.size() >= casingRow + 4u &&
-                              std::abs(int(g_lastBakedAlbedo[casingRow + 0u]) -
-                                       int(g_lastBakedAlbedo[casingRow + 1u])) <= 3 &&
-                              g_lastBakedAlbedo[casingRow + 1u] < 140u;
+    const bool greenOk = greenBaked != QR_NO_MATERIAL && g_lastBakedWidth > 0u &&
+                         g_lastBakedAlbedo.size() >= stripRow + 4u &&
+                         g_lastBakedAlbedo[stripRow + 1u] >= 240u &&
+                         g_lastBakedAlbedo[stripRow + 0u] <= 20u &&
+                         g_lastBakedAlbedo[stripRow + 2u] <= 20u;
+    const bool casingOk = g_lastBakedAlbedo.size() >= casingRow + 4u &&
+                          std::abs(int(g_lastBakedAlbedo[casingRow + 0u]) -
+                                   int(g_lastBakedAlbedo[casingRow + 1u])) <= 3 &&
+                          g_lastBakedAlbedo[casingRow + 1u] < 140u;
+    return Check(greenOk && casingOk,
+                 "Green group bake must tint glowing strip while keeping metal neutral");
+}
 
-    // Verify off_lights group suppresses emission completely on its material & sub-batch.
+bool VerifyStripOffBakeAndBlueLumaOnly(EditorSceneRuntime &rt, EditorMaterialParams &globalMat,
+                                        const EditorSurfaceGroup &offGrp, QrInstance dummyInstance,
+                                        const EditorAssetSource &assets, QrMaterial fallbackMat)
+{
     g_lastBakedRme.clear();
     const EditorMaterialParams offMatParams =
         ApplyEditorSurfaceGroupMaterialOverrides(globalMat, offGrp);
     const QrMaterial offMat = rt.SurfaceMaterialWithOverride(
         dummyInstance, assets, rt.scene.surfaces[0], offMatParams, fallbackMat);
-    bool offBakeZeroEmission =
-        foundOffUploadZeroEmit && !rt.MaterialEmissionOf(offMat).valid;
+    bool offBakeZeroEmission = !rt.MaterialEmissionOf(offMat).valid;
     for (size_t p = 0; p + 3u < g_lastBakedRme.size(); p += 4u)
     {
         if (g_lastBakedRme[p + 2u] != 0u)
@@ -14043,10 +14172,14 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
             break;
         }
     }
+    if (!Check(offBakeZeroEmission, "Off group bake must have zero emission in RME channel"))
+    {
+        return false;
+    }
 
-    // Now test overriding global luma=false -> ON ONLY for a group.
     globalMat.emissiveEnabled = false;
     globalMat.luma = false;
+    rt.materials.At(size_t(rt.materials.Ensure("textures/strip_light"))) = globalMat;
     rt.surfaceState.groups[1].name = "blue_only";
     rt.surfaceState.groups[1].emissiveEnabled = true;
     rt.surfaceState.groups[1].hasLuma = true;
@@ -14055,10 +14188,9 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
     rt.surfaceState.groups[1].lightColor[0] = 0.1f;
     rt.surfaceState.groups[1].lightColor[1] = 0.2f;
     rt.surfaceState.groups[1].lightColor[2] = 1.0f;
-    rt.surfaceState.overrides.erase(rt.surfaceState.overrides.begin()); // keep only island 2 override
+    rt.surfaceState.overrides.erase(rt.surfaceState.overrides.begin());
     rt.surfaceState.overrides[0].group = "blue_only";
-    // Re-add island 1 in green_lights so ungrouped=0, green=1(luma false via off/emissive? global is off)
-    rt.surfaceState.groups.erase(rt.surfaceState.groups.begin()); // blue_only is now index 0
+    rt.surfaceState.groups.erase(rt.surfaceState.groups.begin());
 
     ResetRuntimeUploadLog(true);
     rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
@@ -14070,15 +14202,36 @@ bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
                                dl.info.color.data[2] > dl.info.color.data[0] * 4.0f &&
                                dl.info.color.data[2] > dl.info.color.data[1] * 2.5f;
                     });
+    return Check(onlyBlueDtal,
+                 "Group is_light=true should cast DTAL when global material luma=false");
+}
+
+bool TestSurfaceGroupPerSlotDtalAndMaskSplit()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1237));
+    const QrMaterial fallbackMat = 1;
+
+    EditorSceneRuntime rt;
+    EditorMaterialParams globalMat;
+    BuildStripLightMultiGroupRuntime(rt, dummyInstance, assets, globalMat);
+    const EditorSurfaceGroup greenGrp = rt.surfaceState.groups[0];
+    const EditorSurfaceGroup offGrp = rt.surfaceState.groups[1];
+
+    ResetRuntimeUploadLog(true);
+    rt.materialBakes.Destroy(dummyInstance);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+
+    bool foundOffUploadZeroEmit = false;
+    const bool ok =
+        VerifyStripMultiGroupSplitAndDtal(rt, foundOffUploadZeroEmit) &&
+        Check(foundOffUploadZeroEmit, "Off group sub-batch upload should have zero emission") &&
+        VerifyStripGreenBakePixel(rt, globalMat, greenGrp, dummyInstance, assets, fallbackMat) &&
+        VerifyStripOffBakeAndBlueLumaOnly(rt, globalMat, offGrp, dummyInstance, assets,
+                                          fallbackMat);
 
     rt.DestroyGpuResources(dummyInstance);
-    return Check(maskOk, "Per-face group index mask mismatch") &&
-           Check(threeBatchesOk, "Expected 3 static sub-batches for 3 group slots on 1 surface") &&
-           Check(foundWhiteDtal && foundGreenDtal && !foundOffDtal,
-                 "Per-group DTAL splitting failed (white ungrouped, green group, off excluded)") &&
-           Check(casingBakeOk, "Green group bake must tint glowing strip while keeping metal neutral") &&
-           Check(offBakeZeroEmission, "Off group bake must have zero emission in RME channel") &&
-           Check(onlyBlueDtal, "Group is_light=true should cast DTAL when global material luma=false");
+    return ok;
 }
 
 bool TestSurfaceGroupExtendedYamlAndUndoRoundTrip()

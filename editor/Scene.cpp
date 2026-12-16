@@ -4872,7 +4872,7 @@ std::string SurfLowerAscii(std::string_view sv)
 
 std::string StripSurfYamlComment(std::string_view raw)
 {
-    const std::string trimmed = SurfTrimAscii(raw);
+    std::string trimmed = SurfTrimAscii(raw);
     if (trimmed.empty())
     {
         return {};
@@ -5142,6 +5142,56 @@ void FinalizeIslandMetrics(const EditorSurface &surf, EditorSurfaceIsland &islan
     }
 }
 
+bool CompareLocalSurfaceIslands(const EditorSurfaceIsland &a, const EditorSurfaceIsland &b)
+{
+    if (a.instanceTag != b.instanceTag)
+    {
+        return a.instanceTag < b.instanceTag;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const int64_t qa = int64_t(std::llround(a.center[axis]));
+        const int64_t qb = int64_t(std::llround(b.center[axis]));
+        if (qa != qb)
+        {
+            return qa < qb;
+        }
+    }
+    return a.faceIndices.front() < b.faceIndices.front();
+}
+
+void RegisterSurfaceIslands(EditorScene &scene, size_t surfIndex, const EditorSurface &surf,
+                            std::vector<EditorSurfaceIsland> &localIslands)
+{
+    std::string normTex = NormalizeEditorAssetPath(surf.textureName);
+    if (normTex.empty())
+    {
+        normTex = "surface_" + std::to_string(surfIndex);
+    }
+
+    for (size_t ord = 0; ord < localIslands.size(); ord++)
+    {
+        EditorSurfaceIsland &island = localIslands[ord];
+        std::string key = normTex;
+        if (!island.instanceTag.empty())
+        {
+            key += "#" + island.instanceTag;
+        }
+        key += "#" + std::to_string(ord) + "@" +
+               std::to_string(int64_t(std::llround(island.center[0]))) + "_" +
+               std::to_string(int64_t(std::llround(island.center[1]))) + "_" +
+               std::to_string(int64_t(std::llround(island.center[2])));
+        island.islandKey = std::move(key);
+
+        const int32_t globalIdx = int32_t(scene.surfaceIslands.size());
+        for (uint32_t fIdx : island.faceIndices)
+        {
+            scene.surfaceFaceToIsland[surfIndex][fIdx] = globalIdx;
+        }
+        scene.surfaceIslands.push_back(std::move(island));
+    }
+}
+
 void BuildSurfaceIslandsForSingleSurface(EditorScene &scene, size_t surfIndex)
 {
     const EditorSurface &surf = scene.surfaces[surfIndex];
@@ -5199,51 +5249,8 @@ void BuildSurfaceIslandsForSingleSurface(EditorScene &scene, size_t surfIndex)
         FinalizeIslandMetrics(surf, island);
     }
 
-    std::stable_sort(localIslands.begin(), localIslands.end(),
-                     [](const EditorSurfaceIsland &a, const EditorSurfaceIsland &b) {
-                         if (a.instanceTag != b.instanceTag)
-                         {
-                             return a.instanceTag < b.instanceTag;
-                         }
-                         for (int axis = 0; axis < 3; axis++)
-                         {
-                             const int64_t qa = int64_t(std::llround(a.center[axis]));
-                             const int64_t qb = int64_t(std::llround(b.center[axis]));
-                             if (qa != qb)
-                             {
-                                 return qa < qb;
-                             }
-                         }
-                         return a.faceIndices.front() < b.faceIndices.front();
-                     });
-
-    std::string normTex = NormalizeEditorAssetPath(surf.textureName);
-    if (normTex.empty())
-    {
-        normTex = "surface_" + std::to_string(surfIndex);
-    }
-
-    for (size_t ord = 0; ord < localIslands.size(); ord++)
-    {
-        EditorSurfaceIsland &island = localIslands[ord];
-        std::string key = normTex;
-        if (!island.instanceTag.empty())
-        {
-            key += "#" + island.instanceTag;
-        }
-        key += "#" + std::to_string(ord) + "@" +
-               std::to_string(int64_t(std::llround(island.center[0]))) + "_" +
-               std::to_string(int64_t(std::llround(island.center[1]))) + "_" +
-               std::to_string(int64_t(std::llround(island.center[2])));
-        island.islandKey = std::move(key);
-
-        const int32_t globalIdx = int32_t(scene.surfaceIslands.size());
-        for (uint32_t fIdx : island.faceIndices)
-        {
-            scene.surfaceFaceToIsland[surfIndex][fIdx] = globalIdx;
-        }
-        scene.surfaceIslands.push_back(std::move(island));
-    }
+    std::stable_sort(localIslands.begin(), localIslands.end(), CompareLocalSurfaceIslands);
+    RegisterSurfaceIslands(scene, surfIndex, surf, localIslands);
 }
 
 std::vector<std::string_view> SplitSurfLinesKeepEnd(std::string_view text)
@@ -5641,6 +5648,33 @@ void RenderSurfaceOverridesYaml(const EditorSurfaceLevelState &state, std::strin
     }
 }
 
+void AppendRenderedSurfBlock(std::string &merged, const std::string &rendered)
+{
+    if (rendered.empty())
+    {
+        return;
+    }
+    if (!merged.empty() && merged.back() != '\n')
+    {
+        merged += '\n';
+    }
+    merged += rendered;
+}
+
+bool TryExtractSurfSectionKey(std::string_view raw, std::string &outKey)
+{
+    if (!IsMeaningfulSurfLine(raw) || LeadingSurfSpaces(raw) > 2u)
+    {
+        return false;
+    }
+    const std::string trimmed = SurfTrimAscii(raw);
+    const size_t colon = trimmed.find(':');
+    outKey = (colon == std::string::npos)
+                 ? std::string()
+                 : SurfLowerAscii(SurfTrimAscii(std::string_view(trimmed).substr(0, colon)));
+    return true;
+}
+
 bool MergeSurfLinesInRange(const std::vector<std::string_view> &lines, size_t head, size_t end,
                            const std::string &rendered, std::string &merged)
 {
@@ -5653,24 +5687,14 @@ bool MergeSurfLinesInRange(const std::vector<std::string_view> &lines, size_t he
     bool wroteBlock = false;
     for (size_t i = head; i < end; i++)
     {
-        const std::string_view raw = StripSurfLineEnd(lines[i]);
-        if (IsMeaningfulSurfLine(raw) && LeadingSurfSpaces(raw) <= 2u)
+        std::string key;
+        if (TryExtractSurfSectionKey(StripSurfLineEnd(lines[i]), key))
         {
-            const std::string trimmed = SurfTrimAscii(raw);
-            const size_t colon = trimmed.find(':');
-            const std::string k =
-                (colon == std::string::npos)
-                    ? std::string()
-                    : SurfLowerAscii(SurfTrimAscii(std::string_view(trimmed).substr(0, colon)));
-            if (k == "surfaces")
+            if (key == "surfaces")
             {
-                if (!wroteBlock && !rendered.empty())
+                if (!wroteBlock)
                 {
-                    if (!merged.empty() && merged.back() != '\n')
-                    {
-                        merged += '\n';
-                    }
-                    merged += rendered;
+                    AppendRenderedSurfBlock(merged, rendered);
                 }
                 wroteBlock = true;
                 skipping = true;
@@ -5684,13 +5708,9 @@ bool MergeSurfLinesInRange(const std::vector<std::string_view> &lines, size_t he
         }
     }
 
-    if (!wroteBlock && !rendered.empty())
+    if (!wroteBlock)
     {
-        if (!merged.empty() && merged.back() != '\n')
-        {
-            merged += '\n';
-        }
-        merged += rendered;
+        AppendRenderedSurfBlock(merged, rendered);
     }
 
     for (size_t i = end; i < lines.size(); i++)

@@ -195,17 +195,10 @@ bool AnyPromotedMapOverlayInScene(const EditorScene &scene, const EditorOverlayL
     return false;
 }
 
-bool MatchesLevelOverlayFilter(const EditorScene &scene, const EditorOverlayLevelState &state,
-                               size_t index, int32_t matchedOv, const LevelOverlayFilter &filter)
+bool MatchesLevelOverlayStatusGroupFilter(const EditorOverlayLevelState &state,
+                                         const EditorResolvedOverlayState &resolved,
+                                         const LevelOverlayFilter &filter)
 {
-    const EditorOverlaySurface &surf = scene.overlaySurfaces[index];
-    const EditorResolvedOverlayState resolved =
-        ResolveEditorOverlayInstanceState(scene, state, index, matchedOv);
-
-    if (filter.categoryFilter >= 0 && int32_t(resolved.category) != filter.categoryFilter)
-    {
-        return false;
-    }
     if ((!filter.showHidden && !resolved.effectiveVisible) ||
         (filter.statusFilter == 1 && !resolved.effectiveVisible) ||
         (filter.statusFilter == 2 && resolved.effectiveVisible))
@@ -225,6 +218,13 @@ bool MatchesLevelOverlayFilter(const EditorScene &scene, const EditorOverlayLeve
             return false;
         }
     }
+    return true;
+}
+
+bool MatchesLevelOverlayColorAndSearch(const EditorOverlaySurface &surf,
+                                       const EditorResolvedOverlayState &resolved,
+                                       const LevelOverlayFilter &filter)
+{
     if (filter.colorFilter == 1 && !resolved.hasEffectiveColor)
     {
         return false;
@@ -232,10 +232,6 @@ bool MatchesLevelOverlayFilter(const EditorScene &scene, const EditorOverlayLeve
     if (filter.colorFilter >= 2 &&
         ClassifyEditorColorHue(resolved.effectiveColor) !=
             EditorColorHueBucket(filter.colorFilter - 1))
-    {
-        return false;
-    }
-    if (filter.modifiedOnly && matchedOv < 0)
     {
         return false;
     }
@@ -247,6 +243,28 @@ bool MatchesLevelOverlayFilter(const EditorScene &scene, const EditorOverlayLeve
                OvContainsIgnoreCase(resolved.groupName, filter.search);
     }
     return true;
+}
+
+bool MatchesLevelOverlayFilter(const EditorScene &scene, const EditorOverlayLevelState &state,
+                               size_t index, int32_t matchedOv, const LevelOverlayFilter &filter)
+{
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[index];
+    const EditorResolvedOverlayState resolved =
+        ResolveEditorOverlayInstanceState(scene, state, index, matchedOv);
+
+    if (filter.categoryFilter >= 0 && int32_t(resolved.category) != filter.categoryFilter)
+    {
+        return false;
+    }
+    if (!MatchesLevelOverlayStatusGroupFilter(state, resolved, filter))
+    {
+        return false;
+    }
+    if (filter.modifiedOnly && matchedOv < 0)
+    {
+        return false;
+    }
+    return MatchesLevelOverlayColorAndSearch(surf, resolved, filter);
 }
 
 std::array<size_t, size_t(EditorOverlayCategory::Count)> ComputeLevelCategoryCounts(
@@ -705,27 +723,11 @@ void DrawSingleOverlayIdentityControls(const EditorScene &scene, EditorOverlayLe
     }
 }
 
-void DrawSingleOverlayDisplayControls(const EditorScene &scene, EditorOverlayLevelState &state,
-                                      int32_t idx, const EditorResolvedOverlayState &resolved,
-                                      OverlayEditFlags &flags)
+void DrawSingleOverlayBlendAndOffsetControls(const EditorScene &scene,
+                                             EditorOverlayLevelState &state, int32_t idx,
+                                             const EditorResolvedOverlayState &resolved,
+                                             OverlayEditFlags &flags)
 {
-    const EditorOverlaySurface &surf = scene.overlaySurfaces[size_t(idx)];
-    const bool hasOv = resolved.overrideIndex >= 0;
-
-    float opacity = resolved.opacity;
-    bool resetOpacity = false;
-    if (EditorGuiSliderFloat("overlay.opacity", &opacity, 0.0f, 1.0f,
-                             { std::fabs(opacity - 1.0f) > 1.0e-4f, true, nullptr, "%.2f",
-                               &resetOpacity }) ||
-        resetOpacity)
-    {
-        EditorOverlayInstanceOverride &ov =
-            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-        ov.opacity = resetOpacity ? 1.0f : std::clamp(opacity, 0.0f, 1.0f);
-        flags.staticChanged |= ov.promoteToTraced;
-        flags.changed = true;
-    }
-
     EditorOverlayBlendMode blend = resolved.blendMode;
     bool resetBlend = false;
     if (DrawOverlayBlendComboRow(blend, true, blend != EditorOverlayBlendMode::Inherit,
@@ -752,6 +754,14 @@ void DrawSingleOverlayDisplayControls(const EditorScene &scene, EditorOverlayLev
         flags.staticChanged |= ov.promoteToTraced;
         flags.changed = true;
     }
+}
+
+void DrawSingleOverlayPromoteAndActions(const EditorScene &scene, EditorOverlayLevelState &state,
+                                        int32_t idx, const EditorResolvedOverlayState &resolved,
+                                        OverlayEditFlags &flags)
+{
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[size_t(idx)];
+    const bool hasOv = resolved.overrideIndex >= 0;
 
     bool promote = resolved.promoteToTraced;
     bool resetPromote = false;
@@ -781,36 +791,34 @@ void DrawSingleOverlayDisplayControls(const EditorScene &scene, EditorOverlayLev
     }
 }
 
-void DrawSingleOverlayColorAndGroupRows(const EditorScene &scene, EditorOverlayLevelState &state,
-                                         int32_t idx, const EditorResolvedOverlayState &resolved,
-                                         OverlayEditFlags &flags)
+void DrawSingleOverlayDisplayControls(const EditorScene &scene, EditorOverlayLevelState &state,
+                                      int32_t idx, const EditorResolvedOverlayState &resolved,
+                                      OverlayEditFlags &flags)
+{
+    float opacity = resolved.opacity;
+    bool resetOpacity = false;
+    if (EditorGuiSliderFloat("overlay.opacity", &opacity, 0.0f, 1.0f,
+                             { std::fabs(opacity - 1.0f) > 1.0e-4f, true, nullptr, "%.2f",
+                               &resetOpacity }) ||
+        resetOpacity)
+    {
+        EditorOverlayInstanceOverride &ov =
+            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+        ov.opacity = resetOpacity ? 1.0f : std::clamp(opacity, 0.0f, 1.0f);
+        flags.staticChanged |= ov.promoteToTraced;
+        flags.changed = true;
+    }
+
+    DrawSingleOverlayBlendAndOffsetControls(scene, state, idx, resolved, flags);
+    DrawSingleOverlayPromoteAndActions(scene, state, idx, resolved, flags);
+}
+
+void DrawSingleOverlayColorControl(const EditorScene &scene, EditorOverlayLevelState &state,
+                                   int32_t idx, const EditorResolvedOverlayState &resolved,
+                                   OverlayEditFlags &flags)
 {
     const EditorOverlaySurface &surf = scene.overlaySurfaces[size_t(idx)];
     const bool hasOv = resolved.overrideIndex >= 0;
-
-    bool instEnabled = resolved.enabled;
-    bool resetEn = false;
-    if (EditorGuiCheckbox("overlay.instance_enabled", &instEnabled,
-                          { !instEnabled, true, nullptr, nullptr, &resetEn }) ||
-        resetEn)
-    {
-        EditorOverlayInstanceOverride &ov =
-            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-        ov.enabled = resetEn ? true : instEnabled;
-        flags.staticChanged |= ov.promoteToTraced;
-        flags.changed = true;
-    }
-
-    std::string grp = resolved.groupName;
-    bool resetGrp = false;
-    if (DrawOverlayGroupComboRow(state, grp, !grp.empty(), resetGrp) || resetGrp)
-    {
-        EditorOverlayInstanceOverride &ov =
-            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-        ov.group = resetGrp ? std::string() : grp;
-        flags.staticChanged |= ov.promoteToTraced;
-        flags.changed = true;
-    }
 
     if (surf.hasInstanceColor)
     {
@@ -845,7 +853,13 @@ void DrawSingleOverlayColorAndGroupRows(const EditorScene &scene, EditorOverlayL
         flags.staticChanged |= ov.promoteToTraced;
         flags.changed = true;
     }
+}
 
+void DrawSingleOverlayEmissiveControls(const EditorScene &scene, EditorOverlayLevelState &state,
+                                       int32_t idx, const EditorResolvedOverlayState &resolved,
+                                       OverlayEditFlags &flags)
+{
+    const bool hasOv = resolved.overrideIndex >= 0;
     bool allowEmit =
         hasOv ? state.overrides[size_t(resolved.overrideIndex)].allowEmissive : true;
     bool resetAllowEmit = false;
@@ -874,6 +888,38 @@ void DrawSingleOverlayColorAndGroupRows(const EditorScene &scene, EditorOverlayL
         flags.staticChanged |= ov.promoteToTraced;
         flags.changed = true;
     }
+}
+
+void DrawSingleOverlayColorAndGroupRows(const EditorScene &scene, EditorOverlayLevelState &state,
+                                         int32_t idx, const EditorResolvedOverlayState &resolved,
+                                         OverlayEditFlags &flags)
+{
+    bool instEnabled = resolved.enabled;
+    bool resetEn = false;
+    if (EditorGuiCheckbox("overlay.instance_enabled", &instEnabled,
+                          { !instEnabled, true, nullptr, nullptr, &resetEn }) ||
+        resetEn)
+    {
+        EditorOverlayInstanceOverride &ov =
+            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+        ov.enabled = resetEn ? true : instEnabled;
+        flags.staticChanged |= ov.promoteToTraced;
+        flags.changed = true;
+    }
+
+    std::string grp = resolved.groupName;
+    bool resetGrp = false;
+    if (DrawOverlayGroupComboRow(state, grp, !grp.empty(), resetGrp) || resetGrp)
+    {
+        EditorOverlayInstanceOverride &ov =
+            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+        ov.group = resetGrp ? std::string() : grp;
+        flags.staticChanged |= ov.promoteToTraced;
+        flags.changed = true;
+    }
+
+    DrawSingleOverlayColorControl(scene, state, idx, resolved, flags);
+    DrawSingleOverlayEmissiveControls(scene, state, idx, resolved, flags);
 }
 
 void DrawSingleMapOverlayInspector(const EditorScene &scene, EditorOverlayLevelState &state,
@@ -986,11 +1032,11 @@ void DrawMultiOverlayActions(const EditorScene &scene, EditorOverlayLevelState &
     }
 }
 
-void DrawMultiOverlayGroupAndColorControls(const EditorScene &scene,
-                                            EditorOverlayLevelState &state,
-                                            const std::vector<int32_t> &targets,
-                                            const EditorResolvedOverlayState &firstRes,
-                                            OverlayEditFlags &flags)
+void DrawMultiOverlayGroupAndEnabledControls(const EditorScene &scene,
+                                              EditorOverlayLevelState &state,
+                                              const std::vector<int32_t> &targets,
+                                              const EditorResolvedOverlayState &firstRes,
+                                              OverlayEditFlags &flags)
 {
     bool instEn = firstRes.enabled;
     bool resetEn = false;
@@ -1023,33 +1069,13 @@ void DrawMultiOverlayGroupAndColorControls(const EditorScene &scene,
         }
         flags.changed = true;
     }
+}
 
-    float colBuf[3] = { firstRes.effectiveColor[0], firstRes.effectiveColor[1],
-                        firstRes.effectiveColor[2] };
-    bool resetCol = false;
-    if (EditorGuiColorRow("overlay.tint_color", colBuf,
-                          { false, true, nullptr, nullptr, &resetCol }) ||
-        resetCol)
-    {
-        for (int32_t idx : targets)
-        {
-            EditorOverlayInstanceOverride &ov =
-                GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-            if (resetCol)
-            {
-                ov.hasColor = false;
-                std::fill_n(ov.color, 3, 1.0f);
-            }
-            else
-            {
-                ov.hasColor = true;
-                std::copy_n(colBuf, 3, ov.color);
-            }
-            flags.staticChanged |= ov.promoteToTraced;
-        }
-        flags.changed = true;
-    }
-
+void DrawMultiOverlayEmissiveControls(const EditorScene &scene, EditorOverlayLevelState &state,
+                                      const std::vector<int32_t> &targets,
+                                      const EditorResolvedOverlayState &firstRes,
+                                      OverlayEditFlags &flags)
+{
     bool allowEmit = firstRes.effectiveAllowEmissive;
     bool resetEmit = false;
     if (EditorGuiCheckbox("overlay.allow_emissive", &allowEmit,
@@ -1083,6 +1109,43 @@ void DrawMultiOverlayGroupAndColorControls(const EditorScene &scene,
         }
         flags.changed = true;
     }
+}
+
+void DrawMultiOverlayGroupAndColorControls(const EditorScene &scene,
+                                            EditorOverlayLevelState &state,
+                                            const std::vector<int32_t> &targets,
+                                            const EditorResolvedOverlayState &firstRes,
+                                            OverlayEditFlags &flags)
+{
+    DrawMultiOverlayGroupAndEnabledControls(scene, state, targets, firstRes, flags);
+
+    float colBuf[3] = { firstRes.effectiveColor[0], firstRes.effectiveColor[1],
+                        firstRes.effectiveColor[2] };
+    bool resetCol = false;
+    if (EditorGuiColorRow("overlay.tint_color", colBuf,
+                          { false, true, nullptr, nullptr, &resetCol }) ||
+        resetCol)
+    {
+        for (int32_t idx : targets)
+        {
+            EditorOverlayInstanceOverride &ov =
+                GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+            if (resetCol)
+            {
+                ov.hasColor = false;
+                std::fill_n(ov.color, 3, 1.0f);
+            }
+            else
+            {
+                ov.hasColor = true;
+                std::copy_n(colBuf, 3, ov.color);
+            }
+            flags.staticChanged |= ov.promoteToTraced;
+        }
+        flags.changed = true;
+    }
+
+    DrawMultiOverlayEmissiveControls(scene, state, targets, firstRes, flags);
 }
 
 void DrawMultiMapOverlayInspector(const EditorScene &scene, EditorOverlayLevelState &state,
@@ -1187,35 +1250,8 @@ bool DrawAuthoredDecalGeometryFields(const EditorScene &scene, EditorAuthoredDec
     return changed;
 }
 
-void DrawSelectedAuthoredDecalInspector(const EditorScene &scene,
-                                        const EditorOverlayLevelState &state,
-                                        EditorAuthoredDecal &dec,
-                                        const EditorMaterialTable *materials,
-                                        bool &outTexChanged, bool &outBrowseTex,
-                                        OverlayEditFlags &flags)
+void DrawAuthoredDecalColorAndEmitControls(EditorAuthoredDecal &dec, OverlayEditFlags &flags)
 {
-    EditorGuiSectionHeader("Selected Authored Decal");
-    bool geomRebuilt = false;
-    bool resetIgnored = false;
-    flags.changed |= EditorGuiTextInput("overlay.decal_name", dec.name);
-    if (EditorGuiTexturePath("overlay.decal_texture", dec.texture, &outBrowseTex))
-    {
-        outTexChanged = true;
-        flags.changed = true;
-        flags.staticChanged |= dec.promoteToTraced;
-    }
-    flags.changed |= DrawOverlayCategoryComboRow("overlay.category", dec.category, false,
-                                                 resetIgnored);
-    if (EditorGuiCheckbox("overlay.decal_enabled", &dec.enabled))
-    {
-        flags.changed = true;
-        flags.staticChanged |= dec.promoteToTraced;
-    }
-    if (DrawOverlayGroupComboRow(state, dec.group, !dec.group.empty(), resetIgnored))
-    {
-        flags.changed = true;
-        flags.staticChanged |= dec.promoteToTraced;
-    }
     bool resetAuthCol = false;
     if (EditorGuiColorRow("overlay.tint_color", dec.color,
                           { dec.hasColor, true, nullptr, nullptr,
@@ -1247,8 +1283,12 @@ void DrawSelectedAuthoredDecalInspector(const EditorScene &scene,
         flags.changed = true;
         flags.staticChanged |= dec.promoteToTraced;
     }
-    flags.changed |= DrawAuthoredDecalGeometryFields(scene, dec, materials, geomRebuilt, flags);
+}
 
+void DrawAuthoredDecalSurfaceOptions(EditorAuthoredDecal &dec, bool &geomRebuilt,
+                                     OverlayEditFlags &flags)
+{
+    bool resetIgnored = false;
     if (EditorGuiSliderFloat("overlay.opacity", &dec.opacity, 0.0f, 1.0f,
                              { false, true, nullptr, "%.2f" }))
     {
@@ -1285,6 +1325,40 @@ void DrawSelectedAuthoredDecalInspector(const EditorScene &scene,
         flags.changed = true;
         flags.staticChanged = true;
     }
+}
+
+void DrawSelectedAuthoredDecalInspector(const EditorScene &scene,
+                                        const EditorOverlayLevelState &state,
+                                        EditorAuthoredDecal &dec,
+                                        const EditorMaterialTable *materials,
+                                        bool &outTexChanged, bool &outBrowseTex,
+                                        OverlayEditFlags &flags)
+{
+    EditorGuiSectionHeader("Selected Authored Decal");
+    bool geomRebuilt = false;
+    bool resetIgnored = false;
+    flags.changed |= EditorGuiTextInput("overlay.decal_name", dec.name);
+    if (EditorGuiTexturePath("overlay.decal_texture", dec.texture, &outBrowseTex))
+    {
+        outTexChanged = true;
+        flags.changed = true;
+        flags.staticChanged |= dec.promoteToTraced;
+    }
+    flags.changed |= DrawOverlayCategoryComboRow("overlay.category", dec.category, false,
+                                                 resetIgnored);
+    if (EditorGuiCheckbox("overlay.decal_enabled", &dec.enabled))
+    {
+        flags.changed = true;
+        flags.staticChanged |= dec.promoteToTraced;
+    }
+    if (DrawOverlayGroupComboRow(state, dec.group, !dec.group.empty(), resetIgnored))
+    {
+        flags.changed = true;
+        flags.staticChanged |= dec.promoteToTraced;
+    }
+    DrawAuthoredDecalColorAndEmitControls(dec, flags);
+    flags.changed |= DrawAuthoredDecalGeometryFields(scene, dec, materials, geomRebuilt, flags);
+    DrawAuthoredDecalSurfaceOptions(dec, geomRebuilt, flags);
     if (geomRebuilt)
     {
         outTexChanged = true;
@@ -1293,7 +1367,7 @@ void DrawSelectedAuthoredDecalInspector(const EditorScene &scene,
 
 void DrawMapOverlayBoundsExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                 const EditorScene &scene, const EditorOverlayLevelState &state,
-                                const LevelSelectionRefs sel, const OverlayViewportDrawOpts &opts)
+                                const LevelSelectionRefs &sel, const OverlayViewportDrawOpts &opts)
 {
     const std::vector<int32_t> overrideMap =
         MatchEditorOverlayOverrides(scene, state.overrides, opts.mapCount);
@@ -1326,7 +1400,7 @@ void DrawMapOverlayBoundsExtras(ImDrawList *drawList, const EditorCameraBasis &c
 void DrawAuthoredDecalViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                      const std::vector<EditorAuthoredDecal> &decals,
                                      const std::vector<EditorAuthoredDecalMesh> &meshes,
-                                     const LevelSelectionRefs sel, int32_t hoverAuthored)
+                                     const LevelSelectionRefs &sel, int32_t hoverAuthored)
 {
     const size_t meshCount = std::min(decals.size(), meshes.size());
     for (size_t i = 0; i < meshCount; i++)
@@ -1528,6 +1602,100 @@ size_t CountDecalGroupMembers(const EditorOverlayLevelState &state, const std::s
     return cnt;
 }
 
+void AssignTargetsToDecalGroup(const EditorScene &scene, EditorOverlayLevelState &state,
+                               const DecalGroupUiSelection &sel, const std::string &grpName,
+                               OverlayEditFlags &flags)
+{
+    for (int32_t idx : sel.mapTargets)
+    {
+        EditorOverlayInstanceOverride &ov =
+            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+        ov.group = grpName;
+        flags.staticChanged |= ov.promoteToTraced;
+    }
+    for (int32_t idx : sel.authoredTargets)
+    {
+        if (idx >= 0 && size_t(idx) < state.authoredDecals.size())
+        {
+            state.authoredDecals[size_t(idx)].group = grpName;
+            flags.staticChanged |= state.authoredDecals[size_t(idx)].promoteToTraced;
+        }
+    }
+    PruneIdentityOverlayOverrides(state);
+    flags.changed = true;
+}
+
+void RemoveTargetsFromDecalGroup(const EditorScene &scene, EditorOverlayLevelState &state,
+                                 const DecalGroupUiSelection &sel, const std::string &grpLower,
+                                 OverlayEditFlags &flags)
+{
+    for (int32_t idx : sel.mapTargets)
+    {
+        EditorOverlayInstanceOverride &ov =
+            GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
+        if (OvLower(ov.group) == grpLower)
+        {
+            ov.group.clear();
+            flags.staticChanged |= ov.promoteToTraced;
+        }
+    }
+    for (int32_t idx : sel.authoredTargets)
+    {
+        if (idx >= 0 && size_t(idx) < state.authoredDecals.size() &&
+            OvLower(state.authoredDecals[size_t(idx)].group) == grpLower)
+        {
+            state.authoredDecals[size_t(idx)].group.clear();
+            flags.staticChanged |= state.authoredDecals[size_t(idx)].promoteToTraced;
+        }
+    }
+    PruneIdentityOverlayOverrides(state);
+    flags.changed = true;
+}
+
+void SelectDecalGroupMembers(const EditorScene &scene, const EditorOverlayLevelState &state,
+                             DecalGroupUiSelection &sel, const std::string &grpLower)
+{
+    const std::vector<int32_t> ovMap =
+        MatchEditorOverlayOverrides(scene, state.overrides, scene.overlaySurfaces.size());
+    sel.multiMap.clear();
+    sel.multiAuth.clear();
+    for (size_t i = 0; i < ovMap.size(); i++)
+    {
+        const int32_t ovIdx = ovMap[i];
+        if (ovIdx >= 0 && OvLower(state.overrides[size_t(ovIdx)].group) == grpLower)
+        {
+            sel.multiMap.push_back(int32_t(i));
+        }
+    }
+    sel.primaryMap = sel.multiMap.empty() ? -1 : sel.multiMap.front();
+    sel.primaryAuth = -1;
+}
+
+void DeleteDecalGroupAndMembers(EditorOverlayLevelState &state, DecalGroupUiSelection &sel,
+                                 const std::string &grpLower, bool anyPromotedInScene,
+                                 OverlayEditFlags &flags)
+{
+    for (EditorOverlayInstanceOverride &ov : state.overrides)
+    {
+        if (OvLower(ov.group) == grpLower)
+        {
+            ov.group.clear();
+        }
+    }
+    for (EditorAuthoredDecal &dec : state.authoredDecals)
+    {
+        if (OvLower(dec.group) == grpLower)
+        {
+            dec.group.clear();
+        }
+    }
+    state.groups.erase(state.groups.begin() + sel.selectedGroup);
+    sel.selectedGroup = std::min(sel.selectedGroup, int32_t(state.groups.size()) - 1);
+    PruneIdentityOverlayOverrides(state);
+    flags.staticChanged |= anyPromotedInScene;
+    flags.changed = true;
+}
+
 void ApplyDecalGroupAction(const EditorScene &scene, EditorOverlayLevelState &state,
                            DecalGroupUiSelection &sel, int32_t gAct, bool anyPromotedInScene,
                            OverlayEditFlags &flags)
@@ -1538,88 +1706,22 @@ void ApplyDecalGroupAction(const EditorScene &scene, EditorOverlayLevelState &st
     }
     const std::string grpName = state.groups[size_t(sel.selectedGroup)].name;
     const std::string grpLower = OvLower(grpName);
-    if (gAct == 0)
+    switch (gAct)
     {
-        for (int32_t idx : sel.mapTargets)
-        {
-            EditorOverlayInstanceOverride &ov =
-                GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-            ov.group = grpName;
-            flags.staticChanged |= ov.promoteToTraced;
-        }
-        for (int32_t idx : sel.authoredTargets)
-        {
-            if (idx >= 0 && size_t(idx) < state.authoredDecals.size())
-            {
-                state.authoredDecals[size_t(idx)].group = grpName;
-                flags.staticChanged |= state.authoredDecals[size_t(idx)].promoteToTraced;
-            }
-        }
-        PruneIdentityOverlayOverrides(state);
-        flags.changed = true;
-    }
-    else if (gAct == 1)
-    {
-        for (int32_t idx : sel.mapTargets)
-        {
-            EditorOverlayInstanceOverride &ov =
-                GetOrCreateEditorOverlayOverride(scene, state, size_t(idx));
-            if (OvLower(ov.group) == grpLower)
-            {
-                ov.group.clear();
-                flags.staticChanged |= ov.promoteToTraced;
-            }
-        }
-        for (int32_t idx : sel.authoredTargets)
-        {
-            if (idx >= 0 && size_t(idx) < state.authoredDecals.size() &&
-                OvLower(state.authoredDecals[size_t(idx)].group) == grpLower)
-            {
-                state.authoredDecals[size_t(idx)].group.clear();
-                flags.staticChanged |= state.authoredDecals[size_t(idx)].promoteToTraced;
-            }
-        }
-        PruneIdentityOverlayOverrides(state);
-        flags.changed = true;
-    }
-    else if (gAct == 2)
-    {
-        const std::vector<int32_t> ovMap = MatchEditorOverlayOverrides(
-            scene, state.overrides, scene.overlaySurfaces.size());
-        sel.multiMap.clear();
-        sel.multiAuth.clear();
-        for (size_t i = 0; i < ovMap.size(); i++)
-        {
-            const int32_t ovIdx = ovMap[i];
-            if (ovIdx >= 0 && OvLower(state.overrides[size_t(ovIdx)].group) == grpLower)
-            {
-                sel.multiMap.push_back(int32_t(i));
-            }
-        }
-        sel.primaryMap = sel.multiMap.empty() ? -1 : sel.multiMap.front();
-        sel.primaryAuth = -1;
-    }
-    else if (gAct == 3)
-    {
-        for (EditorOverlayInstanceOverride &ov : state.overrides)
-        {
-            if (OvLower(ov.group) == grpLower)
-            {
-                ov.group.clear();
-            }
-        }
-        for (EditorAuthoredDecal &dec : state.authoredDecals)
-        {
-            if (OvLower(dec.group) == grpLower)
-            {
-                dec.group.clear();
-            }
-        }
-        state.groups.erase(state.groups.begin() + sel.selectedGroup);
-        sel.selectedGroup = std::min(sel.selectedGroup, int32_t(state.groups.size()) - 1);
-        PruneIdentityOverlayOverrides(state);
-        flags.staticChanged |= anyPromotedInScene;
-        flags.changed = true;
+    case 0:
+        AssignTargetsToDecalGroup(scene, state, sel, grpName, flags);
+        break;
+    case 1:
+        RemoveTargetsFromDecalGroup(scene, state, sel, grpLower, flags);
+        break;
+    case 2:
+        SelectDecalGroupMembers(scene, state, sel, grpLower);
+        break;
+    case 3:
+        DeleteDecalGroupAndMembers(state, sel, grpLower, anyPromotedInScene, flags);
+        break;
+    default:
+        break;
     }
 }
 
@@ -1664,55 +1766,51 @@ void DrawSelectedDecalGroupProperties(EditorOverlayGroup &grp, bool anyPromotedI
     }
 }
 
-void DrawDecalGroupsSection(const EditorScene &scene, EditorOverlayLevelState &state,
-                            DecalGroupUiSelection sel, bool anyPromotedInScene,
-                            OverlayEditFlags &flags)
+std::string TrimOverlayGroupInputName(const char *raw)
 {
-    EditorGuiSectionHeader("Decal Groups",
-                           "Group identically-named decals to share color tint, emission, or enable/disable.");
+    std::string name = raw != nullptr ? raw : "";
+    while (!name.empty() && name.front() == ' ')
+    {
+        name.erase(name.begin());
+    }
+    while (!name.empty() && name.back() == ' ')
+    {
+        name.pop_back();
+    }
+    return name;
+}
 
+void DrawCreateDecalGroupRow(EditorOverlayLevelState &state, DecalGroupUiSelection &sel,
+                             OverlayEditFlags &flags)
+{
     ImGui::SetNextItemWidth(std::max(120.0f * EditorGuiScale(),
                                      ImGui::GetContentRegionAvail().x - 95.0f * EditorGuiScale()));
     ImGui::InputTextWithHint("##NewDecalGroup", "Group (e.g. hidden, red_glow)",
                              sel.newGroupName, sel.newGroupCap);
     ImGui::SameLine();
-    if (ImGui::Button("Add Group##Decal"))
+    if (!ImGui::Button("Add Group##Decal"))
     {
-        std::string name = sel.newGroupName;
-        while (!name.empty() && name.front() == ' ')
-        {
-            name.erase(name.begin());
-        }
-        while (!name.empty() && name.back() == ' ')
-        {
-            name.pop_back();
-        }
-        if (name.empty())
-        {
-            name = "group_" + std::to_string(state.groups.size() + 1u);
-        }
-        if (FindEditorOverlayGroupIndex(state, name) < 0)
-        {
-            EditorOverlayGroup grp;
-            grp.name = name;
-            grp.enabled = (OvLower(name) != "hidden");
-            state.groups.push_back(grp);
-            sel.selectedGroup = int32_t(state.groups.size()) - 1;
-            sel.newGroupName[0] = '\0';
-            flags.changed = true;
-        }
-    }
-
-    if (sel.selectedGroup >= int32_t(state.groups.size()))
-    {
-        sel.selectedGroup = int32_t(state.groups.size()) - 1;
-    }
-    if (state.groups.empty())
-    {
-        ImGui::TextDisabled("No decal groups created for this level.");
         return;
     }
+    std::string name = TrimOverlayGroupInputName(sel.newGroupName);
+    if (name.empty())
+    {
+        name = "group_" + std::to_string(state.groups.size() + 1u);
+    }
+    if (FindEditorOverlayGroupIndex(state, name) < 0)
+    {
+        EditorOverlayGroup grp;
+        grp.name = name;
+        grp.enabled = (OvLower(name) != "hidden");
+        state.groups.push_back(grp);
+        sel.selectedGroup = int32_t(state.groups.size()) - 1;
+        sel.newGroupName[0] = '\0';
+        flags.changed = true;
+    }
+}
 
+void DrawDecalGroupListWidget(const EditorOverlayLevelState &state, DecalGroupUiSelection &sel)
+{
     const float grpH = std::min(120.0f * EditorGuiScale(),
                                 std::max(44.0f * EditorGuiScale(),
                                          float(state.groups.size()) * 24.0f * EditorGuiScale()));
@@ -1739,6 +1837,28 @@ void DrawDecalGroupsSection(const EditorScene &scene, EditorOverlayLevelState &s
         }
     }
     ImGui::EndChild();
+}
+
+void DrawDecalGroupsSection(const EditorScene &scene, EditorOverlayLevelState &state,
+                            DecalGroupUiSelection sel, bool anyPromotedInScene,
+                            OverlayEditFlags &flags)
+{
+    EditorGuiSectionHeader("Decal Groups",
+                           "Group identically-named decals to share color tint, emission, or enable/disable.");
+
+    DrawCreateDecalGroupRow(state, sel, flags);
+
+    if (sel.selectedGroup >= int32_t(state.groups.size()))
+    {
+        sel.selectedGroup = int32_t(state.groups.size()) - 1;
+    }
+    if (state.groups.empty())
+    {
+        ImGui::TextDisabled("No decal groups created for this level.");
+        return;
+    }
+
+    DrawDecalGroupListWidget(state, sel);
 
     const bool validGrp =
         sel.selectedGroup >= 0 && size_t(sel.selectedGroup) < state.groups.size();
@@ -1889,9 +2009,8 @@ void EditorApp::DrawOverlaysLevelTab()
     }
 }
 
-void EditorApp::DrawOverlaysAuthoredTab()
+void EditorApp::DrawOverlaysPlaceNewDecalSection()
 {
-    EditorOverlayLevelState &state = m_runtime.overlayState;
     EditorGuiSectionHeader("Place New Decal");
     bool browseNew = false;
     if (EditorGuiTexturePath("overlay.decal_texture", m_overlayPlaceTexture, &browseNew))
@@ -1921,7 +2040,27 @@ void EditorApp::DrawOverlaysAuthoredTab()
         m_overlayPlacing = !m_overlayPlacing;
         SetCursorMode(true);
     }
+}
 
+namespace
+{
+
+std::string FormatAuthoredDecalListRowLabel(size_t i, const EditorAuthoredDecal &dec)
+{
+    std::string label = dec.enabled ? "" : "[Off] ";
+    if (dec.promoteToTraced)
+    {
+        label += "[PBR] ";
+    }
+    label += (dec.name.empty() ? dec.texture : dec.name) + "##auth_" + std::to_string(i);
+    return label;
+}
+
+} // namespace
+
+void EditorApp::DrawOverlaysAuthoredDecalListSection()
+{
+    EditorOverlayLevelState &state = m_runtime.overlayState;
     EditorGuiSectionHeader("Authored Decals");
     auto &decals = state.authoredDecals;
     if (ImGui::BeginChild("##AuthoredDecalsList",
@@ -1930,10 +2069,7 @@ void EditorApp::DrawOverlaysAuthoredTab()
         const bool additive = ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift;
         for (size_t i = 0; i < decals.size(); i++)
         {
-            const EditorAuthoredDecal &dec = decals[i];
-            std::string label = dec.enabled ? "" : "[Off] ";
-            label += dec.promoteToTraced ? "[PBR] " : "";
-            label += (dec.name.empty() ? dec.texture : dec.name) + "##auth_" + std::to_string(i);
+            const std::string label = FormatAuthoredDecalListRowLabel(i, decals[i]);
             const bool isSel = (m_selectedAuthoredDecal == int32_t(i)) ||
                                ContainsIdx(m_selectedAuthoredDecals, int32_t(i));
             if (ImGui::Selectable(label.c_str(), isSel))
@@ -1964,7 +2100,15 @@ void EditorApp::DrawOverlaysAuthoredTab()
     {
         ResetActiveOverlaysTab();
     }
+}
 
+void EditorApp::DrawOverlaysAuthoredTab()
+{
+    DrawOverlaysPlaceNewDecalSection();
+    DrawOverlaysAuthoredDecalListSection();
+
+    EditorOverlayLevelState &state = m_runtime.overlayState;
+    auto &decals = state.authoredDecals;
     if (m_selectedAuthoredDecal < 0 || size_t(m_selectedAuthoredDecal) >= decals.size())
     {
         return;
@@ -2043,6 +2187,52 @@ void EditorApp::DrawOverlaysEditorViewportExtras(ImDrawList *drawList,
     }
 }
 
+void EditorApp::UpdateAuthoredDecalGizmoHover()
+{
+    const auto &decals = m_runtime.overlayState.authoredDecals;
+    if (!m_showPanel || m_overlayPlacing || m_selectedAuthoredDecal < 0 ||
+        size_t(m_selectedAuthoredDecal) >= decals.size() ||
+        m_selectedAuthoredDecals.size() > 1u)
+    {
+        return;
+    }
+    const EditorGizmoBasis basis =
+        BuildAuthoredDecalGizmoBasis(decals[size_t(m_selectedAuthoredDecal)]);
+    const EditorGizmoHit hit =
+        HitTestEditorGizmo(CameraBasis(), basis, 0u, m_ui.MouseX(), m_ui.MouseY());
+    m_hoverOverlayGizmoPart = hit.part;
+    m_hoverOverlayGizmoAxis = hit.axis;
+}
+
+void EditorApp::UpdateOverlaysViewportHoverPick()
+{
+    float dir[3] = {};
+    if (m_hoverOverlayGizmoPart != EditorGizmoPart::None || m_overlayPlacing ||
+        !CursorDirection(dir))
+    {
+        return;
+    }
+    const EditorOverlayPickOptions opts{
+        m_runtime.BaseOverlaySurfaceCount(),
+        m_overlayShowHidden,
+    };
+    const EditorOverlayPickResult pick =
+        PickEditorOverlayInstance(m_scene, m_runtime.overlayState,
+                                  m_runtime.authoredDecalMeshes, m_cameraPosition, dir, opts);
+    if (!pick.hit)
+    {
+        return;
+    }
+    if (pick.isAuthored)
+    {
+        m_hoverAuthoredDecal = pick.index;
+    }
+    else
+    {
+        m_hoverOverlay = pick.index;
+    }
+}
+
 void EditorApp::UpdateOverlaysHover()
 {
     m_hoverOverlay = -1;
@@ -2070,41 +2260,8 @@ void EditorApp::UpdateOverlaysHover()
         return;
     }
 
-    const auto &decals = m_runtime.overlayState.authoredDecals;
-    if (m_showPanel && !m_overlayPlacing && m_selectedAuthoredDecal >= 0 &&
-        size_t(m_selectedAuthoredDecal) < decals.size() && m_selectedAuthoredDecals.size() <= 1u)
-    {
-        const EditorGizmoBasis basis =
-            BuildAuthoredDecalGizmoBasis(decals[size_t(m_selectedAuthoredDecal)]);
-        const EditorGizmoHit hit =
-            HitTestEditorGizmo(CameraBasis(), basis, 0u, m_ui.MouseX(), m_ui.MouseY());
-        m_hoverOverlayGizmoPart = hit.part;
-        m_hoverOverlayGizmoAxis = hit.axis;
-    }
-
-    float dir[3] = {};
-    if (m_hoverOverlayGizmoPart == EditorGizmoPart::None && !m_overlayPlacing &&
-        CursorDirection(dir))
-    {
-        const EditorOverlayPickOptions opts{
-            m_runtime.BaseOverlaySurfaceCount(),
-            m_overlayShowHidden,
-        };
-        const EditorOverlayPickResult pick =
-            PickEditorOverlayInstance(m_scene, m_runtime.overlayState,
-                                      m_runtime.authoredDecalMeshes, m_cameraPosition, dir, opts);
-        if (pick.hit)
-        {
-            if (pick.isAuthored)
-            {
-                m_hoverAuthoredDecal = pick.index;
-            }
-            else
-            {
-                m_hoverOverlay = pick.index;
-            }
-        }
-    }
+    UpdateAuthoredDecalGizmoHover();
+    UpdateOverlaysViewportHoverPick();
 }
 
 void EditorApp::HandleOverlaysModePick(const EditorFacePick &facePick, const float direction[3])

@@ -1566,6 +1566,53 @@ void EmitSurfaceBrushDtalClusters(const SurfaceEmissiveSpec &spec, size_t surfac
     }
 }
 
+bool IsSurfaceFaceDtalEnabled(const DtalCollectState &state, size_t surfaceIndex, size_t faceIndex)
+{
+    if (state.isFaceDtalEnabled == nullptr || !(*state.isFaceDtalEnabled))
+    {
+        return true;
+    }
+    return (*state.isFaceDtalEnabled)(surfaceIndex, faceIndex);
+}
+
+bool AllowsAliasModelDtal(const SurfaceEmissiveSpec &spec)
+{
+    if (!spec.allowModelDtal)
+    {
+        return false;
+    }
+    if (spec.explicitDtal)
+    {
+        return true;
+    }
+    return (spec.masked || spec.emission.uniform) && spec.emission.meanBase > 0.0f;
+}
+
+void CollectBrushEmissiveFacePieces(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
+                                    const EditorSurfaceFace &face, size_t faceIndex,
+                                    std::vector<EditorEmissiveLight> &scratch,
+                                    std::vector<BrushDtalCluster> &brushClusters)
+{
+    scratch.clear();
+    EditorDtalBuildCounts faceCounts;
+    CollectFaceEmissiveLights(spec, surfaceIndex, face, scratch, faceCounts);
+    uint8_t kind = 0;
+    if (faceCounts.glowClipped > 0)
+    {
+        kind = 1;
+    }
+    else if (faceCounts.squared > 0)
+    {
+        kind = 2;
+    }
+    for (const EditorEmissiveLight &piece : scratch)
+    {
+        BrushDtalCluster cluster;
+        InitBrushDtalCluster(piece, kind, faceIndex, cluster);
+        brushClusters.push_back(std::move(cluster));
+    }
+}
+
 void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
                                 const EditorSurface &surface, DtalCollectState &state)
 {
@@ -1574,33 +1621,23 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
 
     for (size_t faceIndex = 0; faceIndex < surface.faces.size(); faceIndex++)
     {
-        if (state.isFaceDtalEnabled != nullptr && *state.isFaceDtalEnabled &&
-            !(*state.isFaceDtalEnabled)(surfaceIndex, faceIndex))
+        if (!IsSurfaceFaceDtalEnabled(state, surfaceIndex, faceIndex))
         {
             continue;
         }
         const EditorSurfaceFace &face = surface.faces[faceIndex];
         if (!IsDtalAliasModelFace(spec, face))
         {
-            scratch.clear();
-            EditorDtalBuildCounts faceCounts;
-            CollectFaceEmissiveLights(spec, surfaceIndex, face, scratch, faceCounts);
-            const uint8_t kind = faceCounts.glowClipped > 0 ? 1 : (faceCounts.squared > 0 ? 2 : 0);
-            for (const EditorEmissiveLight &piece : scratch)
-            {
-                BrushDtalCluster cluster;
-                InitBrushDtalCluster(piece, kind, faceIndex, cluster);
-                brushClusters.push_back(std::move(cluster));
-            }
+            CollectBrushEmissiveFacePieces(spec, surfaceIndex, face, faceIndex, scratch,
+                                           brushClusters);
             continue;
         }
-        if (!spec.allowModelDtal ||
-            (!spec.explicitDtal &&
-             (!(spec.masked || spec.emission.uniform) || !(spec.emission.meanBase > 0.0f))))
+        if (!AllowsAliasModelDtal(spec))
         {
             continue;
         }
-        auto [it, inserted] = state.aliasGroupIndex.emplace(face.aliasInstanceId, state.aliasGroups.size());
+        auto [it, inserted] =
+            state.aliasGroupIndex.emplace(face.aliasInstanceId, state.aliasGroups.size());
         if (inserted)
         {
             state.aliasGroups.push_back(
@@ -2354,6 +2391,39 @@ void CollectSurfaceSlotForSceneEmissiveLights(const SurfaceBuildContext &ctx, si
     AppendSurfaceEmissiveFaces(spec, surfaceIndex, surface, collectState);
 }
 
+std::vector<int32_t> CollectSortedSurfaceDtalSlots(const SurfaceBuildContext &ctx,
+                                                   size_t surfaceIndex,
+                                                   const EditorSurface &surface)
+{
+    std::vector<int32_t> slots;
+    for (size_t f = 0; f < surface.faces.size(); f++)
+    {
+        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(surfaceIndex, f))
+        {
+            continue;
+        }
+        const int32_t slot = ctx.lookup.faceMaterialGroup(surfaceIndex, f);
+        if (std::find(slots.begin(), slots.end(), slot) == slots.end())
+        {
+            slots.push_back(slot);
+        }
+    }
+    std::sort(slots.begin(), slots.end());
+    return slots;
+}
+
+std::function<bool(size_t, size_t)> MakeSurfaceSlotDtalPredicate(const SurfaceBuildContext &ctx,
+                                                                 int32_t slot)
+{
+    return [&ctx, slot](size_t s, size_t f) {
+        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(s, f))
+        {
+            return false;
+        }
+        return ctx.lookup.faceMaterialGroup(s, f) == slot;
+    };
+}
+
 void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex)
 {
     const EditorSurface &surface = ctx.scene.surfaces[surfaceIndex];
@@ -2370,19 +2440,8 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         return;
     }
 
-    std::vector<int32_t> slots;
-    for (size_t f = 0; f < surface.faces.size(); f++)
-    {
-        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(surfaceIndex, f))
-        {
-            continue;
-        }
-        const int32_t slot = ctx.lookup.faceMaterialGroup(surfaceIndex, f);
-        if (std::find(slots.begin(), slots.end(), slot) == slots.end())
-        {
-            slots.push_back(slot);
-        }
-    }
+    const std::vector<int32_t> slots =
+        CollectSortedSurfaceDtalSlots(ctx, surfaceIndex, surface);
     if (slots.empty())
     {
         return;
@@ -2394,17 +2453,12 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         return;
     }
 
-    std::sort(slots.begin(), slots.end());
     for (const int32_t slot : slots)
     {
         const EditorMaterialParams slotParams =
             (slot < 0) ? baseParams : ctx.lookup.resolveGroupMaterial(baseParams, slot);
-        const std::function<bool(size_t, size_t)> slotPred = [&](size_t s, size_t f) {
-            const bool baseOk =
-                !ctx.lookup.isFaceDtalEnabled || ctx.lookup.isFaceDtalEnabled(s, f);
-            return baseOk && ctx.lookup.faceMaterialGroup(s, f) == slot;
-        };
-        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, slotParams, slotPred);
+        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, slotParams,
+                                                 MakeSurfaceSlotDtalPredicate(ctx, slot));
     }
 }
 
