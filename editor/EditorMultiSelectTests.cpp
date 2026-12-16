@@ -16685,6 +16685,95 @@ bool PopulateSuspendResumeTestRuntime(EditorSceneRuntime &rt, const EditorAssetS
     return true;
 }
 
+bool AllMaterialsDestroyed(const std::vector<QrMaterial> &materials)
+{
+    for (const QrMaterial mat : materials)
+    {
+        if (std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), mat) ==
+            g_destroyedTestMaterials.end())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifySuspendReleasedGpuHandles(const EditorSceneRuntime &rt,
+                                     const SuspendResumeHandles &before)
+{
+    const std::vector<QrMaterial> expectedDestroyed = {
+        before.wallMat,  before.flameMat, before.extMat,
+        before.skySolid, before.skyAlpha, before.cutoutBacking,
+    };
+    if (!Check(AllMaterialsDestroyed(expectedDestroyed),
+               "all GPU materials were not destroyed on ReleaseGpuResources"))
+    {
+        return false;
+    }
+
+    const bool vfDestroyed =
+        std::find(g_destroyedTestVectorFields.begin(), g_destroyedTestVectorFields.end(),
+                  before.vectorField) != g_destroyedTestVectorFields.end();
+    if (!Check(vfDestroyed && rt.vectorFieldCache.empty(),
+               "vector field handle was not destroyed on ReleaseGpuResources"))
+    {
+        return false;
+    }
+
+    bool slotsCleared = (rt.textureMaterials.size() == 3u &&
+                         rt.skySolidMaterial == QR_NO_MATERIAL &&
+                         rt.skyAlphaMaterial == QR_NO_MATERIAL);
+    for (const QrMaterial mat : rt.textureMaterials)
+    {
+        slotsCleared = slotsCleared && (mat == QR_NO_MATERIAL);
+    }
+    return Check(slotsCleared,
+                 "GPU handle slots were not cleared to QR_NO_MATERIAL on ReleaseGpuResources");
+}
+
+bool VerifySuspendPreservedCpuState(const EditorSceneRuntime &rt,
+                                    const SuspendResumeHandles &before)
+{
+    const bool texturesOk =
+        rt.scene.textures.size() == 3u && rt.scene.textures[2].isExternal &&
+        rt.TextureIndexByName("procedural/test_clay") == before.extIdx;
+    if (!Check(texturesOk, "ReleaseGpuResources mutated CPU textures or external indices"))
+    {
+        return false;
+    }
+
+    const bool collectionsOk = rt.customLights.size() == 1u && rt.decorations.size() == 1u &&
+                               rt.particleEmitters.size() == 1u &&
+                               rt.materials.IndexOf("textures/wall") >= 0;
+    const bool flagsOk =
+        Near(rt.sun.pitch, 135.0f) && rt.particlesDirty && rt.mediumVolumesDirty;
+    return Check(collectionsOk && flagsOk,
+                 "ReleaseGpuResources lost CPU session state or dirty flags");
+}
+
+bool VerifyResumeRestoredGpuState(const EditorSceneRuntime &rt, const SuspendResumeHandles &before)
+{
+    bool poolValid =
+        (rt.textureMaterials.size() == 3u && rt.textureMaterials[2] != before.extMat);
+    for (const QrMaterial mat : rt.textureMaterials)
+    {
+        poolValid = poolValid && (mat != QR_NO_MATERIAL);
+    }
+    if (!Check(poolValid, "restored pool materials invalid or external index shifted"))
+    {
+        return false;
+    }
+
+    if (!Check(rt.skySolidMaterial != QR_NO_MATERIAL && rt.skyAlphaMaterial != QR_NO_MATERIAL,
+               "scrolling sky materials not restored"))
+    {
+        return false;
+    }
+
+    return Check(g_recordedTracedUploads.size() >= 2u && !rt.emissiveLights.empty(),
+                 "static geometry or DTAL emissive lights not rebuilt on resume");
+}
+
 bool TestSceneRuntimeSuspendResumeGpuResources()
 {
     struct LogGuard
@@ -16704,38 +16793,8 @@ bool TestSceneRuntimeSuspendResumeGpuResources()
     ResetRuntimeUploadLog(true);
     rt.ReleaseGpuResources(instance1);
 
-    const auto wasMaterialDestroyed = [](QrMaterial m) {
-        return std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), m) !=
-               g_destroyedTestMaterials.end();
-    };
-    const auto wasVfDestroyed = [](QrVectorField v) {
-        return std::find(g_destroyedTestVectorFields.begin(), g_destroyedTestVectorFields.end(),
-                         v) != g_destroyedTestVectorFields.end();
-    };
-
-    const bool releasedOk =
-        Check(wasMaterialDestroyed(before.wallMat) && wasMaterialDestroyed(before.flameMat) &&
-                  wasMaterialDestroyed(before.extMat) && wasMaterialDestroyed(before.skySolid) &&
-                  wasMaterialDestroyed(before.skyAlpha) &&
-                  wasMaterialDestroyed(before.cutoutBacking),
-              "all GPU materials were not destroyed on ReleaseGpuResources") &&
-        Check(wasVfDestroyed(before.vectorField) && rt.vectorFieldCache.empty(),
-              "vector field handle was not destroyed on ReleaseGpuResources") &&
-        Check(rt.textureMaterials.size() == 3u && rt.textureMaterials[0] == QR_NO_MATERIAL &&
-                  rt.textureMaterials[1] == QR_NO_MATERIAL &&
-                  rt.textureMaterials[2] == QR_NO_MATERIAL &&
-                  rt.skySolidMaterial == QR_NO_MATERIAL && rt.skyAlphaMaterial == QR_NO_MATERIAL,
-              "GPU handle slots were not cleared to QR_NO_MATERIAL on ReleaseGpuResources") &&
-        Check(rt.scene.textures.size() == 3u && rt.scene.textures[2].isExternal &&
-                  rt.TextureIndexByName("procedural/test_clay") == before.extIdx,
-              "ReleaseGpuResources mutated CPU textures or external indices") &&
-        Check(rt.customLights.size() == 1u && rt.decorations.size() == 1u &&
-                  rt.particleEmitters.size() == 1u && Near(rt.sun.pitch, 135.0f) &&
-                  rt.materials.IndexOf("textures/wall") >= 0 && rt.particlesDirty &&
-                  rt.mediumVolumesDirty,
-              "ReleaseGpuResources lost CPU session state or dirty flags");
-
-    if (!releasedOk)
+    if (!VerifySuspendReleasedGpuHandles(rt, before) ||
+        !VerifySuspendPreservedCpuState(rt, before))
     {
         return false;
     }
@@ -16749,15 +16808,7 @@ bool TestSceneRuntimeSuspendResumeGpuResources()
 
     const bool restoredOk =
         Check(resumed, "RecreatePoolAndSkyMaterials / UploadStaticGeometry failed") &&
-        Check(rt.textureMaterials.size() == 3u && rt.textureMaterials[0] != QR_NO_MATERIAL &&
-                  rt.textureMaterials[1] != QR_NO_MATERIAL &&
-                  rt.textureMaterials[2] != QR_NO_MATERIAL &&
-                  rt.textureMaterials[2] != before.extMat,
-              "restored pool materials invalid or external index shifted") &&
-        Check(rt.skySolidMaterial != QR_NO_MATERIAL && rt.skyAlphaMaterial != QR_NO_MATERIAL,
-              "scrolling sky materials not restored") &&
-        Check(g_recordedTracedUploads.size() >= 2u && !rt.emissiveLights.empty(),
-              "static geometry or DTAL emissive lights not rebuilt on resume");
+        VerifyResumeRestoredGpuState(rt, before);
 
     rt.DestroyGpuResources(instance2);
     return restoredOk;

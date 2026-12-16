@@ -12178,6 +12178,48 @@ bool EditorApp::TryResumeRendererAfterPlay()
     return ResumeRendererFromPlay();
 }
 
+bool EditorApp::PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::string &outLogLine,
+                                       std::string &outError) const
+{
+    EditorPlayLevelRequest req;
+    req.executableDir = EditorExecutableDirectory();
+    req.gameExecutable = ToAbsoluteNormalizedPath(m_gameExecutableOverride);
+    req.gameDir = ToAbsoluteNormalizedPath(m_gamePath);
+    req.scenePath = ToAbsoluteNormalizedPath(m_scenePath);
+    req.levelName = m_sessionPaths.level;
+    req.shaderFolder = ToAbsoluteNormalizedPath(m_shaderFolder);
+    req.blueNoisePath = ToAbsoluteNormalizedPath(m_blueNoisePath);
+    req.waterNormalPath = ToAbsoluteNormalizedPath(m_waterNormalPath);
+    req.materialsPath = ToAbsoluteNormalizedPath(m_sessionPaths.materials);
+    req.lightsPath = ToAbsoluteNormalizedPath(m_sessionPaths.lights);
+    req.modelsPath = ToAbsoluteNormalizedPath(m_sessionPaths.models);
+    req.configPath = ToAbsoluteNormalizedPath(ResolveSystemConfigPath());
+    req.multiplayer = m_multiplayerMode;
+
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    EditorLaunchCommand cmd;
+    const bool hasCustomBuilder = (adapter != nullptr && adapter->buildPlayLevelCommand != nullptr);
+    const bool built = hasCustomBuilder ? adapter->buildPlayLevelCommand(req, cmd, outError)
+                                        : BuildDefaultPlayLevelCommand(req, cmd, outError);
+    if (!built)
+    {
+        return false;
+    }
+    if (!IsPlayableExecutableFile(cmd.executable))
+    {
+        outError = "game executable not found or not executable: " + cmd.executable;
+        return false;
+    }
+
+    outLogLine = FormatLaunchLogLine(cmd);
+    outLaunch = {};
+    outLaunch.executable = std::move(cmd.executable);
+    outLaunch.workingDirectory = std::move(cmd.workingDirectory);
+    outLaunch.arguments = std::move(cmd.arguments);
+    outLaunch.envOverrides = std::move(cmd.envOverrides);
+    return true;
+}
+
 bool EditorApp::PlayLevelNow()
 {
     if (!CanPlayCurrentLevel() || m_playProcess.IsActive() || m_rendererSuspended)
@@ -12199,37 +12241,11 @@ bool EditorApp::PlayLevelNow()
         return false;
     }
 
-    EditorPlayLevelRequest req;
-    req.executableDir = EditorExecutableDirectory();
-    req.gameExecutable = ToAbsoluteNormalizedPath(m_gameExecutableOverride);
-    req.gameDir = ToAbsoluteNormalizedPath(m_gamePath);
-    req.scenePath = ToAbsoluteNormalizedPath(m_scenePath);
-    req.levelName = m_sessionPaths.level;
-    req.shaderFolder = ToAbsoluteNormalizedPath(m_shaderFolder);
-    req.blueNoisePath = ToAbsoluteNormalizedPath(m_blueNoisePath);
-    req.waterNormalPath = ToAbsoluteNormalizedPath(m_waterNormalPath);
-    req.materialsPath = ToAbsoluteNormalizedPath(m_sessionPaths.materials);
-    req.lightsPath = ToAbsoluteNormalizedPath(m_sessionPaths.lights);
-    req.modelsPath = ToAbsoluteNormalizedPath(m_sessionPaths.models);
-    req.configPath = ToAbsoluteNormalizedPath(ResolveSystemConfigPath());
-    req.multiplayer = m_multiplayerMode;
-
-    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
-    EditorLaunchCommand cmd;
+    EditorProcessLaunch procLaunch;
+    std::string logLine;
     std::string error;
-    const bool built =
-        (adapter != nullptr && adapter->buildPlayLevelCommand != nullptr)
-            ? adapter->buildPlayLevelCommand(req, cmd, error)
-            : BuildDefaultPlayLevelCommand(req, cmd, error);
-    if (!built)
+    if (!PreparePlayLevelLaunch(procLaunch, logLine, error))
     {
-        PrintMessage(("play level: " + error).c_str(), this);
-        Notify(error);
-        return false;
-    }
-    if (!IsPlayableExecutableFile(cmd.executable))
-    {
-        error = "game executable not found or not executable: " + cmd.executable;
         PrintMessage(("play level: " + error).c_str(), this);
         Notify(error);
         return false;
@@ -12239,12 +12255,6 @@ bool EditorApp::PlayLevelNow()
     SetCursorMode(true);
     SuspendRendererForPlay();
 
-    const std::string logLine = FormatLaunchLogLine(cmd);
-    EditorProcessLaunch procLaunch;
-    procLaunch.executable = cmd.executable;
-    procLaunch.workingDirectory = cmd.workingDirectory;
-    procLaunch.arguments = std::move(cmd.arguments);
-    procLaunch.envOverrides = std::move(cmd.envOverrides);
     if (!EditorSpawnProcess(procLaunch, m_playProcess, error))
     {
         TryResumeRendererAfterPlay();
@@ -13636,6 +13646,41 @@ void EditorApp::AdvanceRenderedFrameCount()
     }
 }
 
+bool EditorApp::StepMainLoopIteration()
+{
+    m_window.PollEvents([this](const EditorEvent &event) { HandleEvent(event); });
+
+    if (!m_running || m_window.QuitRequested())
+    {
+        return false;
+    }
+
+    if (PollPlayProcess())
+    {
+        m_window.WaitEventsOrProcess(m_playProcess, 500u);
+        m_lastFrameTime = std::chrono::steady_clock::now();
+        m_fpsCounter.Reset();
+        return true;
+    }
+
+    if (m_rendererSuspended)
+    {
+        if (!TryResumeRendererAfterPlay())
+        {
+            m_window.WaitEventsOrProcess(m_playProcess, 200u);
+            m_lastFrameTime = std::chrono::steady_clock::now();
+            return true;
+        }
+        if (!m_running)
+        {
+            return false;
+        }
+    }
+
+    Frame();
+    return true;
+}
+
 int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 {
     m_startTime = std::chrono::steady_clock::now();
@@ -13711,36 +13756,10 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 
     while (m_running && !m_window.QuitRequested())
     {
-        m_window.PollEvents([this](const EditorEvent &event) { HandleEvent(event); });
-
-        if (!m_running || m_window.QuitRequested())
+        if (!StepMainLoopIteration())
         {
             break;
         }
-
-        if (PollPlayProcess())
-        {
-            m_window.WaitEventsOrProcess(m_playProcess, 500u);
-            m_lastFrameTime = std::chrono::steady_clock::now();
-            m_fpsCounter.Reset();
-            continue;
-        }
-
-        if (m_rendererSuspended)
-        {
-            if (!TryResumeRendererAfterPlay())
-            {
-                m_window.WaitEventsOrProcess(m_playProcess, 200u);
-                m_lastFrameTime = std::chrono::steady_clock::now();
-                continue;
-            }
-            if (!m_running)
-            {
-                break;
-            }
-        }
-
-        Frame();
     }
 
     Shutdown();

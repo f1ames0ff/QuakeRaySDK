@@ -880,11 +880,14 @@ private:
     void DrawFilePlayMenuItem();
     bool CanPlayCurrentLevel() const;
     void RequestPlayLevel();
+    bool PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::string &outLogLine,
+                                std::string &outError) const;
     bool PlayLevelNow();
     bool PollPlayProcess();
     void SuspendRendererForPlay();
     bool TryResumeRendererAfterPlay();
     bool ResumeRendererFromPlay();
+    bool StepMainLoopIteration();
     void ApplyBaselineCapture();
     bool HasUnsavedEditorChanges() const;
     bool IsUndoGestureInProgress() const;
