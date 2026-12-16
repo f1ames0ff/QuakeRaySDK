@@ -17,10 +17,12 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +31,154 @@
 #include "Assets.h"
 #include "EditorMaterial.h"
 #include "Scene.h"
+
+struct LightProjectionCamera;
+
+enum class EditorOverlayVisibility : uint8_t
+{
+    Inherit = 0,
+    Visible = 1,
+    Hidden = 2,
+    Deleted = 3,
+};
+
+struct EditorOverlayGroup
+{
+    std::string name;
+    bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
+
+    bool operator==(const EditorOverlayGroup &) const = default;
+};
+
+struct EditorOverlayInstanceOverride
+{
+    std::string key;
+    std::string shaderName;
+    float origin[3] = {};
+    bool hasOrigin = false;
+    std::string group;
+    bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
+    EditorOverlayVisibility visibility = EditorOverlayVisibility::Inherit;
+    bool hasCategoryOverride = false;
+    EditorOverlayCategory categoryOverride = EditorOverlayCategory::Decal;
+    float opacity = 1.0f;
+    EditorOverlayBlendMode blendMode = EditorOverlayBlendMode::Inherit;
+    float normalOffset = 0.0f;
+    bool promoteToTraced = false;
+
+    bool IsIdentity() const;
+    bool operator==(const EditorOverlayInstanceOverride &) const = default;
+};
+
+struct EditorAuthoredDecal
+{
+    std::string name;
+    std::string texture;
+    std::string group;
+    EditorOverlayCategory category = EditorOverlayCategory::Decal;
+    float origin[3] = {};
+    float normal[3] = { 0.0f, 0.0f, 1.0f };
+    float tangent[3] = { 1.0f, 0.0f, 0.0f };
+    float width = 48.0f;
+    float height = 48.0f;
+    float depth = 16.0f;
+    float rotationDeg = 0.0f;
+    float opacity = 1.0f;
+    EditorOverlayBlendMode blendMode = EditorOverlayBlendMode::Alpha;
+    float normalOffset = 0.35f;
+    bool promoteToTraced = false;
+    bool clipToSurface = true;
+    bool twoSided = false;
+    bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
+
+    bool operator==(const EditorAuthoredDecal &) const = default;
+};
+
+struct EditorOverlayLevelState
+{
+    std::array<bool, size_t(EditorOverlayCategory::Count)> hiddenCategories = {};
+    std::vector<EditorOverlayGroup> groups;
+    std::vector<EditorOverlayInstanceOverride> overrides;
+    std::vector<EditorAuthoredDecal> authoredDecals;
+
+    bool IsEmpty() const;
+    bool operator==(const EditorOverlayLevelState &) const = default;
+};
+
+struct EditorResolvedOverlayState
+{
+    EditorOverlayCategory category = EditorOverlayCategory::Decal;
+    EditorOverlayVisibility visibility = EditorOverlayVisibility::Inherit;
+    bool effectiveVisible = true;
+    bool enabled = true;
+    bool effectiveAllowEmissive = true;
+    float effectiveColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasEffectiveColor = false;
+    float effectiveEmissiveScale = 1.0f;
+    std::string groupName;
+    float opacity = 1.0f;
+    EditorOverlayBlendMode blendMode = EditorOverlayBlendMode::Inherit;
+    float normalOffset = 0.0f;
+    bool promoteToTraced = false;
+    int32_t overrideIndex = -1;
+};
+
+struct EditorAuthoredDecalMesh
+{
+    std::vector<QrVertex> vertices;
+    std::vector<uint32_t> indices;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    bool valid = false;
+};
+
+struct EditorOverlayPickResult
+{
+    bool hit = false;
+    bool isAuthored = false;
+    int32_t index = -1;
+    float distance = 0.0f;
+    float point[3] = {};
+    float normal[3] = { 0.0f, 0.0f, 1.0f };
+};
+
+struct EditorOverlayPickOptions
+{
+    size_t mapOverlayCount = (std::numeric_limits<size_t>::max)();
+    bool includeHidden = false;
+};
+
+struct EditorOverlayMarqueeQuery
+{
+    float startX = 0.0f;
+    float startY = 0.0f;
+    float endX = 0.0f;
+    float endY = 0.0f;
+    bool additive = false;
+    bool includeHidden = false;
+    int32_t categoryFilter = -1;
+    size_t mapOverlayCount = (std::numeric_limits<size_t>::max)();
+    const std::vector<int32_t> *existingMap = nullptr;
+    const std::vector<int32_t> *existingAuthored = nullptr;
+};
+
+struct EditorOverlayMarqueeResult
+{
+    std::vector<int32_t> mapIndices;
+    std::vector<int32_t> authoredIndices;
+};
 
 struct EditorWaveDeformParams
 {
@@ -60,6 +210,8 @@ struct EditorOverlayUploadInput
     float colorScale = 1.0f;
     float alphaScale = 1.0f;
     float emissiveScale = 1.0f;
+    float tintColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool allowEmissive = true;
     int32_t explicitEmissiveStage = -1;
     uint32_t disabledStagesMask = 0;
     size_t overlaySurfaceIndex = (std::numeric_limits<size_t>::max)();
@@ -74,6 +226,9 @@ struct EditorOverlayUploadInput
     const std::vector<EditorOverlayStage> *stages = nullptr;
     const std::vector<QrVertex> *vertices = nullptr;
     const std::vector<uint32_t> *indices = nullptr;
+    EditorOverlayBlendMode blendModeOverride = EditorOverlayBlendMode::Inherit;
+    float normalOffsetUnits = 0.0f;
+    bool skipAllRasterStages = false;
 };
 
 struct EditorOverlayMaterialRequest
@@ -83,6 +238,7 @@ struct EditorOverlayMaterialRequest
     bool cleanAdditiveBlack = false;
     bool addScreenEmission = false;
     const std::vector<const std::vector<EditorTexture> *> *extraTextureLists = nullptr;
+    bool invertForDarken = false;
 };
 
 struct EditorOverlaySceneUploadOptions
@@ -95,6 +251,9 @@ struct EditorOverlaySceneUploadOptions
     bool emissiveNee = false;
     float timeSeconds = 0.0f;
     const std::vector<const std::vector<EditorTexture> *> *extraTextureLists = nullptr;
+    const EditorOverlayLevelState *overlayState = nullptr;
+    const std::vector<EditorAuthoredDecalMesh> *authoredMeshes = nullptr;
+    size_t mapOverlayCount = (std::numeric_limits<size_t>::max)();
 };
 
 class EditorOverlayCache
@@ -155,3 +314,62 @@ void UploadEditorOverlayStageSet(
 void UploadEditorOverlaySurfaces(QrInstance instance,
                                  const EditorOverlaySceneUploadOptions &options,
                                  EditorOverlayCache &cache);
+
+const char *EditorOverlayCategoryKey(EditorOverlayCategory category);
+const char *EditorOverlayCategoryLabel(EditorOverlayCategory category);
+bool ParseEditorOverlayCategory(std::string_view text, EditorOverlayCategory &outCategory);
+
+const char *EditorOverlayBlendModeKey(EditorOverlayBlendMode mode);
+const char *EditorOverlayBlendModeLabel(EditorOverlayBlendMode mode);
+bool ParseEditorOverlayBlendMode(std::string_view text, EditorOverlayBlendMode &outMode);
+
+const char *EditorOverlayVisibilityKey(EditorOverlayVisibility visibility);
+bool ParseEditorOverlayVisibility(std::string_view text, EditorOverlayVisibility &outVisibility);
+
+EditorOverlayCategory ResolveEditorOverlaySurfaceCategory(const EditorScene &scene,
+                                                          const EditorOverlaySurface &surface);
+
+void ComputeEditorOverlaySurfaceBounds(EditorOverlaySurface &surface);
+void SplitEditorSceneOverlayInstances(EditorScene &scene);
+
+std::vector<int32_t> MatchEditorOverlayOverrides(
+    const EditorScene &scene, const std::vector<EditorOverlayInstanceOverride> &overrides,
+    size_t maxOverlayCount = (std::numeric_limits<size_t>::max)());
+
+int32_t FindEditorOverlayGroupIndex(const EditorOverlayLevelState &state, std::string_view name);
+
+EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
+    const EditorScene &scene, const EditorOverlayLevelState &state, size_t instanceIndex,
+    int32_t matchedOverrideIndex = -2);
+
+EditorResolvedOverlayState ResolveEditorAuthoredDecalState(const EditorOverlayLevelState &state,
+                                                           size_t decalIndex);
+
+EditorOverlayInstanceOverride &GetOrCreateEditorOverlayOverride(const EditorScene &scene,
+                                                                EditorOverlayLevelState &state,
+                                                                size_t instanceIndex);
+void PruneIdentityOverlayOverrides(EditorOverlayLevelState &state);
+
+void ComputeDefaultDecalTangent(const float normal[3], const float cameraRight[3],
+                                float outTangent[3]);
+void BuildEditorAuthoredDecalBasis(const float normal[3], const float tangentHint[3],
+                                   float rotationDeg, float outU[3], float outV[3], float outN[3]);
+void BuildEditorAuthoredDecalMesh(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                                  EditorAuthoredDecalMesh &outMesh);
+
+EditorOverlayPickResult PickEditorOverlayInstance(
+    const EditorScene &scene, const EditorOverlayLevelState &state,
+    const std::vector<EditorAuthoredDecalMesh> &authoredMeshes, const float origin[3],
+    const float direction[3], const EditorOverlayPickOptions &options = {});
+
+EditorOverlayMarqueeResult SelectVisibleOverlaysInMarquee(
+    const LightProjectionCamera &cam, const EditorScene &scene,
+    const EditorOverlayLevelState &state,
+    const std::vector<EditorAuthoredDecalMesh> &authoredMeshes,
+    const EditorOverlayMarqueeQuery &query);
+
+void ReadEditorLevelOverlaysYaml(std::string_view yamlText, const std::string &levelKey,
+                                 EditorOverlayLevelState &outState, bool &outHasBlock);
+std::string RenderEditorLevelOverlaysYaml(const EditorOverlayLevelState &state);
+void MergeEditorLevelOverlaysYaml(std::string &ioYamlText, const std::string &levelKey,
+                                  const EditorOverlayLevelState &state);

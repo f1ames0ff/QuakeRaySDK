@@ -112,6 +112,10 @@ struct EditorDtalMaterialLookup
 {
     std::function<QrMaterial(const EditorSurface &, const EditorMaterialParams &)> surfaceMaterial;
     std::function<EditorMaterialEmission(QrMaterial)> materialEmission;
+    std::function<bool(size_t surfaceIndex, size_t faceIndex)> isFaceDtalEnabled;
+    std::function<int32_t(size_t surfaceIndex, size_t faceIndex)> faceMaterialGroup;
+    std::function<EditorMaterialParams(const EditorMaterialParams &, int32_t groupIndex)>
+        resolveGroupMaterial;
 };
 
 struct EditorDynamicMeshDtalRequest

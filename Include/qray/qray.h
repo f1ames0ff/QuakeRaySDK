@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.91.0"
+#define QR_SDK_VERSION "0.92.0"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 

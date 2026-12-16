@@ -90,6 +90,26 @@ enum class EditorAlphaGen : uint8_t
     LightingSpecular,
 };
 
+enum class EditorOverlayCategory : uint8_t
+{
+    Decal = 0,      // Regular decal (stains, dirt, cracks, wall wear) — default
+    Signage = 1,    // Signs, labels, posters, text decals, logos
+    FakeShadow = 2, // Fake baked/projected shadow or ambient darkening quad
+    FakeFlare = 3,  // Fake light flare, glow, corona, halo card
+    SpriteFx = 4,   // Sprite / animated effect / beam / volumetric card
+    Count = 5,
+};
+
+enum class EditorOverlayBlendMode : uint8_t
+{
+    Inherit = 0,  // Keep original shader stage blend / alpha-test state
+    Alpha = 1,    // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Darken = 2,   // ZERO / ONE_MINUS_SRC_COLOR (darken / multiply)
+    Additive = 3, // SRC_ALPHA / ONE
+    Cutout = 4,   // ALPHA_TEST without blend
+    Count = 5,
+};
+
 struct EditorOverlayStage
 {
     std::string map;
@@ -159,6 +179,8 @@ struct EditorTexture
     float deformFrequency = 0.0f;
     float deformAmplitude = 0.0f;
     std::vector<EditorOverlayStage> shaderStages;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorCameraBasis
@@ -186,6 +208,7 @@ struct EditorSurfaceFace
     uint32_t indexCount = 0;
     std::vector<QrFloat3D> positions;
     std::vector<QrFloat2D> texCoords;
+    std::string instanceTag;
 };
 
 // One texture's worth of faces: the editor uploads each group as its own
@@ -229,6 +252,125 @@ struct EditorOverlaySurface
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory category = EditorOverlayCategory::Decal;
+    bool hasExplicitCategory = false;
+    std::string instanceTag;
+    std::string instanceKey;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float center[3] = {};
+    float averageNormal[3] = { 0.0f, 0.0f, 1.0f };
+    bool hasBounds = false;
+    float instanceColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasInstanceColor = false;
+};
+
+struct EditorSurfaceIsland
+{
+    uint32_t surfaceIndex = 0;
+    std::vector<uint32_t> faceIndices;
+    std::string instanceTag;
+    std::string islandKey;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float center[3] = {};
+    float averageNormal[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t triangleCount = 0;
+    bool hasBounds = false;
+};
+
+enum class EditorColorHueBucket : uint8_t
+{
+    Any = 0,
+    Neutral = 1,
+    Warm = 2,
+    YellowGreen = 3,
+    Cool = 4,
+    Purple = 5,
+    Count = 6,
+};
+
+struct EditorSurfaceGroup
+{
+    std::string name;
+    bool enabled = true;
+    bool allowDtal = true;
+
+    // Optional per-group material & lighting overrides (when `has*` is true, group overrides the
+    // global material for member surfaces; otherwise members inherit the global material setting).
+    bool hasEmissiveEnabled = false;
+    bool emissiveEnabled = true;
+    bool hasEmissiveFactor = false;
+    float emissiveFactor = 1.0f;
+    bool hasEmissiveColor = false;
+    float emissiveColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    bool hasLuma = false;
+    bool luma = false;
+    bool hasLightColor = false;
+    float lightColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasLightBrightness = false;
+    float lightBrightness = 1.0f;
+    bool hasLightMinArea = false;
+    float lightMinArea = 0.0f;
+    bool hasLightFocus = false;
+    float lightFocus = -1.0f;
+    bool hasLightFocusSoft = false;
+    float lightFocusSoft = -1.0f;
+    bool hasLightProjector = false;
+    bool lightProjector = false;
+    bool hasLightShafts = false;
+    bool lightShafts = false;
+    bool hasLightShaftsPower = false;
+    float lightShaftsPower = 1.0f;
+    bool hasLightShaftsDistance = false;
+    float lightShaftsDistance = 0.0f;
+    bool hasLightShaftsFalloff = false;
+    float lightShaftsFalloff = 1.0f;
+
+    bool hasBaseTint = false;
+    float baseTint[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasBaseFactor = false;
+    float baseFactor = 1.0f;
+    bool hasGlossEnabled = false;
+    bool glossEnabled = false;
+    bool hasRoughnessOverride = false;
+    float roughnessOverride = -1.0f;
+    bool hasMetalnessFactor = false;
+    float metalnessFactor = 0.0f;
+
+    bool HasMaterialOverrides() const;
+    void ClearMaterialOverrides();
+    bool operator==(const EditorSurfaceGroup &) const = default;
+};
+
+enum class EditorSurfaceTargetGranularity : uint8_t
+{
+    Island = 0,
+    Face = 1,
+};
+
+struct EditorSurfaceOverride
+{
+    std::string key;
+    EditorSurfaceTargetGranularity granularity = EditorSurfaceTargetGranularity::Island;
+    std::string group;
+    bool hasEnabled = false;
+    bool enabled = true;
+    bool hasAllowDtal = false;
+    bool allowDtal = true;
+
+    bool IsIdentity() const;
+    bool operator==(const EditorSurfaceOverride &) const = default;
+};
+
+struct EditorSurfaceLevelState
+{
+    std::vector<EditorSurfaceGroup> groups;
+    std::vector<EditorSurfaceOverride> overrides;
+
+    bool IsEmpty() const;
+    bool operator==(const EditorSurfaceLevelState &) const = default;
 };
 
 struct EditorLight
@@ -480,6 +622,8 @@ struct EditorScene
     float sunIntensity = 0.0f;
     float sunDegrees = 0.0f;
     float sunElevation = 45.0f;
+    std::vector<EditorSurfaceIsland> surfaceIslands;
+    std::vector<std::vector<int32_t>> surfaceFaceToIsland;
 };
 
 struct EditorSceneLoadOptions
@@ -539,6 +683,8 @@ struct EditorPreviewModelSection
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorPreviewModelSkinPreset
@@ -677,3 +823,21 @@ bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource 
 bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
                             const uint8_t *palette768, EditorPreviewModel &outModel,
                             std::string &error);
+
+const char *EditorColorHueBucketLabel(EditorColorHueBucket bucket);
+EditorColorHueBucket ClassifyEditorColorHue(const float rgb[3]);
+
+void BuildEditorSceneSurfaceIslands(EditorScene &scene);
+std::string BuildEditorSurfaceFaceKey(const EditorScene &scene, size_t surfaceIndex,
+                                        size_t faceIndex);
+int32_t FindEditorSurfaceGroupIndex(const EditorSurfaceLevelState &state, std::string_view name);
+EditorSurfaceOverride &GetOrCreateEditorSurfaceOverride(
+    EditorSurfaceLevelState &state, const std::string &key,
+    EditorSurfaceTargetGranularity granularity);
+void PruneIdentitySurfaceOverrides(EditorSurfaceLevelState &state);
+
+void ReadEditorLevelSurfacesYaml(std::string_view yamlText, const std::string &levelKey,
+                                 EditorSurfaceLevelState &outState, bool &outHasBlock);
+std::string RenderEditorLevelSurfacesYaml(const EditorSurfaceLevelState &state);
+void MergeEditorLevelSurfacesYaml(std::string &ioYamlText, const std::string &levelKey,
+                                  const EditorSurfaceLevelState &state);

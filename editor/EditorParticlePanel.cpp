@@ -1218,10 +1218,25 @@ void DrawEmitterQuickBurstButton(const ParticleUiContext &ctx, const EditorParti
 
 void DrawEmitterList(const ParticleUiContext &ctx, int32_t &selectedIdx)
 {
+    static int s_emitterStatusFilter = 0;
+    static constexpr const char *kEmitStatus[3] = { "Status: All", "Enabled", "Disabled [off]" };
+    ImGui::SetNextItemWidth(150.0f * EditorGuiScale());
+    ImGui::Combo("##EmitterStatusFilter", &s_emitterStatusFilter, kEmitStatus, 3);
+
     for (size_t i = 0; i < ctx.runtime.particleEmitters.size(); i++)
     {
+        const EditorParticleEmitterDef &em = ctx.runtime.particleEmitters[i];
+        if (s_emitterStatusFilter == 1 && !em.enabled)
+        {
+            continue;
+        }
+        if (s_emitterStatusFilter == 2 && em.enabled)
+        {
+            continue;
+        }
         const std::string itemLabel =
-            std::to_string(i) + ": " + ctx.runtime.particleEmitters[i].name + "##Emitter" + std::to_string(i);
+            std::to_string(i) + ": " + em.name + (em.enabled ? "" : " [off]") + "##Emitter" +
+            std::to_string(i);
         if (ImGui::Selectable(itemLabel.c_str(), int32_t(i) == selectedIdx))
         {
             selectedIdx = static_cast<int32_t>(i);

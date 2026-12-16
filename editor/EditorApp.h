@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <qray/qray.h>
@@ -75,6 +76,13 @@ public:
         Overlay,
         Gloss,
         Subsurface,
+    };
+
+    enum class TextureBrowserTarget : uint8_t
+    {
+        MaterialSlot = 0,
+        AuthoredDecalNew = 1,
+        AuthoredDecalSelected = 2,
     };
 
     static void AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot);
@@ -230,6 +238,8 @@ private:
     // The game editor's texture browser: the scene's and game archives' images as a searchable,
     // folder-browsed grid of previews, opened from any texture_* row of a material.
     void RebuildTextureBrowserCatalog();
+    void SelectTextureBrowserCatalogTarget(const std::string &target);
+    void OpenAuthoredDecalTextureBrowser();
     void OpenTextureBrowserIfRequested();
     int32_t DrawTextureBrowserGrid(const std::vector<int32_t> &visible, float height);
     void DrawTextureBrowser();
@@ -316,6 +326,10 @@ private:
     // the nearest surface polygon along the ray wins, and a light in front of that surface wins.
     bool TryHandleModeSpecificPick(const EditorFacePick &facePick, const float direction[3]);
     void Pick();
+    void ApplyMaterialPickIslandSelection(int32_t islandIdx, const EditorFacePick &facePick);
+    void ApplyMaterialPickFaceSelection(const EditorFacePick &facePick);
+    void ApplyMaterialModePickTarget(const EditorFacePick &facePick);
+    void LogMaterialModePickResult();
     void ResolveMaterialModePick(const EditorFacePick &facePick);
     void UpdateHoverPick();
     void AdvancePreviewEffects(float deltaSeconds);
@@ -363,6 +377,9 @@ private:
     bool ResolveGrabTargetLight(int32_t &outIndex, bool &outCustom) const;
     void UpdateLightGrab();
     void FinishLightGrab(bool kept);
+    bool TryBeginEffectsViewportManipulator();
+    bool TryBeginLightViewportManipulator();
+    bool TryBeginOverlayViewportManipulator();
     bool TryBeginModeViewportManipulator(bool additive);
     void UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
     bool BeginParticleGizmoDrag(float cursorX, float cursorY);
@@ -418,8 +435,12 @@ private:
     void PasteCopiedLights();
     void RemoveSelectedLights();
     void RemoveSelectedCustomLight();
+    void HandleEffectsDeleteKey();
+    void HandleOverlaysUnmodifiedKey(EditorKey key);
+    void HandleMaterialUnmodifiedKey(EditorKey key);
     void HandleUnmodifiedEditorKey(EditorKey key);
 
+    void UpdatePendingUndoResetOrCommit();
     void Frame();
     void RenderSceneFrameContents(float deltaSeconds);
     void SubmitSceneFrame();
@@ -524,9 +545,16 @@ private:
     void DrawEditorOverlay(float deltaSeconds);
     void DrawModeChooser();
     void DrawMaterialEditorPanel();
+    bool DrawMaterialOverlayCategoryShortcut(const std::string &matName,
+                                             const EditorTexture *matTex);
+    void ResetMaterialInspectionIfChanged(int32_t materialIndex);
     void DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeader);
     void DrawMaterialPbrSectionsTail(const std::string &matName, EditorMaterialParams &params,
                                      const EditorMaterialParams &base, int32_t materialIndex);
+    bool DrawMaterialFilterControlsBar();
+    bool MatchesMaterialStatusFilter(const std::string &matName,
+                                     const EditorMaterialParams &mp) const;
+    std::vector<int32_t> CollectFilteredMaterialIndices(int32_t &outComboSel) const;
     void DrawMaterialEditorMaterialsTab();
     void DrawMaterialEditorModelsTab();
     void DrawModelTabSkinSelector();
@@ -570,6 +598,7 @@ private:
     };
 
     void DrawLightEditorPanel();
+    bool DrawEntityLightFilterAndSelector();
     void DrawLightEditorEntityTab();
     void DrawLightEditorLocalVolumesTab();
     void DrawLocalVolumesViewportExtras();
@@ -762,7 +791,50 @@ private:
     void SetSingleLightSelection(int32_t light, bool lightCustom);
     void HandleLightModePick(const float direction[3], float surfaceDistance, bool hitSurface);
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
+    void OpenTextureBrowserForAuthoredDecal(bool forSelectedDecal);
     void ApplyTextureBrowserSelection();
+    void ClearOverlayModeTransientState();
+    void DrawOverlaysEditorPanel();
+    void DrawOverlaysLevelTab();
+    void DrawOverlaysPlaceNewDecalSection();
+    void DrawOverlaysAuthoredDecalListSection();
+    void DrawOverlaysAuthoredTab();
+    void DrawOverlaysEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void UpdateAuthoredDecalGizmoHover();
+    void UpdateOverlaysViewportHoverPick();
+    void UpdateOverlaysHover();
+    void HandleOverlaysModePick(const EditorFacePick &facePick, const float direction[3]);
+    void CommitOverlayMarqueeSelection();
+    bool BeginOverlayGizmoDrag(float cursorX, float cursorY);
+    void UpdateOverlayGizmoDrag(float cursorX, float cursorY);
+    void FinishOverlayGizmoDrag(bool kept);
+    bool BeginOverlayGrab();
+    void UpdateOverlayGrab();
+    void FinishOverlayGrab(bool kept);
+    void CopySelectedAuthoredDecal();
+    void PasteCopiedAuthoredDecal();
+    void DuplicateSelectedAuthoredDecals();
+    void RemoveSelectedOverlaysOrDecals();
+    void ToggleHideSelectedOverlaysOrDecals();
+    void FocusSelectedOverlayOrDecal();
+    void ResetActiveOverlaysTab();
+    void MarkOverlaysEdited(bool needsStaticReupload = false);
+    void ClearSurfaceSelection();
+    void CommitSurfaceMarqueeSelection();
+    void MarkSurfacesEdited();
+    void ToggleHideSelectedSurfaceIslands();
+    void ToggleHideSelectedSurfaceFaces();
+    void ToggleHideSelectedSurfaces();
+    void DisableSelectedSurfaces();
+    void FocusSelectedSurface();
+    void DrawMaterialSelectedSurfaceCard();
+    void DrawSurfaceGroupCreateAndList(const std::unordered_map<std::string, size_t> &memberCounts);
+    void HandleSurfaceGroupMembershipActions();
+    void DrawSelectedSurfaceGroupOverridesPanel();
+    void SelectSurfaceIslandRow(int32_t idx, bool additive);
+    void DrawLevelSurfaceIslandListSection(
+        const std::unordered_map<std::string, std::string> &islandGroupMap);
+    void DrawMaterialSurfacesAndGroupsTab();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
     QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
@@ -811,7 +883,12 @@ private:
     void ResetUndoHistory();
     void ClearUndoHistory();
     void CommitPendingUndoSnapshotIfNeeded();
+    void RestoreUndoSurfaceSelection(const EditorUndoSelection &selection);
+    void ClearAllViewportHoverState();
     void RestoreUndoSelectionAndClearHover(const EditorUndoSelection &selection);
+    void ApplyUndoSnapshotStateFields(const EditorUndoSnapshot &snapshot);
+    void FinalizeUndoSnapshotSceneSync(bool materialsChanged, bool decorationsChanged,
+                                       bool overlayStaticChanged, bool surfacesChanged);
     void ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot);
     void RebuildDirtyFlagsAfterUndo();
     void FlushPendingSceneUpdatesIfDirty();
@@ -1011,6 +1088,7 @@ private:
     bool m_textureBrowserRequested = false;
     bool m_textureBrowserFocus = false;
     bool m_textureBrowserCatalogBuilt = false;
+    TextureBrowserTarget m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     std::string m_textureBrowserMaterial;
     int32_t m_textureBrowserSelection = -1;
     int32_t m_textureBrowserFolder = -1;
@@ -1302,6 +1380,85 @@ private:
     float m_decorGrabOriginStart[3] = {};
     int32_t m_decorGrabAttachedLightIndex = -1;
     float m_decorGrabLightStartPos[3] = {};
+
+    int32_t m_overlaysTab = 0;
+    int32_t m_overlayCategoryFilter = -1;
+    char m_overlaySearch[64] = {};
+    bool m_overlayShowHidden = true;
+    bool m_overlayModifiedOnly = false;
+    bool m_overlayShowBounds = true;
+    int32_t m_selectedOverlay = -1;
+    std::vector<int32_t> m_selectedOverlays;
+    int32_t m_hoverOverlay = -1;
+    int32_t m_selectedAuthoredDecal = -1;
+    std::vector<int32_t> m_selectedAuthoredDecals;
+    int32_t m_hoverAuthoredDecal = -1;
+
+    bool m_overlayPlacing = false;
+    std::string m_overlayPlaceTexture;
+    EditorOverlayCategory m_overlayPlaceCategory = EditorOverlayCategory::Decal;
+    EditorOverlayBlendMode m_overlayPlaceBlend = EditorOverlayBlendMode::Alpha;
+    float m_overlayPlaceWidth = 48.0f;
+    float m_overlayPlaceHeight = 48.0f;
+    float m_overlayPlaceNormalOffset = 0.35f;
+    bool m_overlayPlaceClip = true;
+    bool m_overlayPlacePromote = false;
+
+    EditorAuthoredDecal m_authoredDecalClipboard;
+    bool m_hasAuthoredDecalClipboard = false;
+
+    EditorGizmoPart m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    int32_t m_hoverOverlayGizmoAxis = -1;
+    bool m_overlayGizmoDragging = false;
+    int32_t m_overlayGizmoAxis = 0;
+    float m_overlayGizmoStart[2] = {};
+    float m_overlayGizmoDir[2] = {};
+    float m_overlayGizmoPixelsPerUnit = 0.0f;
+    float m_overlayGizmoOriginStart[3] = {};
+
+    bool m_overlayGrabDragging = false;
+    bool m_overlayGrabMoved = false;
+    float m_overlayGrabStart[2] = {};
+    float m_overlayGrabOriginStart[3] = {};
+    float m_overlayGrabNormalStart[3] = { 0.0f, 0.0f, 1.0f };
+    float m_overlayGrabTangentStart[3] = { 1.0f, 0.0f, 0.0f };
+
+    bool m_overlaysChanged = false;
+    bool m_overlaysNeedStaticReupload = false;
+    EditorOverlayLevelState m_baselineOverlayState;
+
+    EditorSurfaceTargetGranularity m_surfacePickGranularity =
+        EditorSurfaceTargetGranularity::Island;
+    bool m_surfaceShowDisabled = false;
+    std::vector<int32_t> m_selectedSurfaceIslands;
+    std::vector<std::pair<int32_t, int32_t>> m_selectedSurfaceFaces;
+    bool m_surfacesChanged = false;
+    EditorSurfaceLevelState m_baselineSurfaceState;
+
+    int32_t m_matStatusFilter = 0;
+    bool m_matEmissiveOnly = false;
+    bool m_matModifiedOnly = false;
+    int32_t m_matColorFilter = 0;
+    int32_t m_surfaceStatusFilter = 0;
+    int32_t m_surfaceGroupFilter = 0;
+    char m_surfaceSearch[64] = {};
+    char m_newSurfaceGroupName[64] = {};
+    int32_t m_selectedSurfaceGroup = -1;
+    EditorLightColorMode m_surfaceGroupLightColorMode = EditorLightColorMode::Rgb;
+
+    int32_t m_lightStatusFilter = 0;
+    int32_t m_lightColorFilter = 0;
+    int32_t m_lightKindFilter = 0;
+    char m_lightSearch[64] = {};
+
+    int32_t m_overlayStatusFilter = 0;
+    int32_t m_overlayGroupFilter = 0;
+    int32_t m_overlayColorFilter = 0;
+    char m_newOverlayGroupName[64] = {};
+    int32_t m_selectedOverlayGroup = -1;
+
+    int32_t m_effectsStatusFilter = 0;
+    int32_t m_decorStatusFilter = 0;
 
     EditorUndoHistory m_undoHistory;
     int32_t m_pendingUndoDelta = 0;
