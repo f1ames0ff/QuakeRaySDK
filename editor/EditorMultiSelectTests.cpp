@@ -17035,6 +17035,306 @@ bool TestPromotedGlassWaterOverlaySuppression()
                  "waterKeepOverlays should keep unpromoted overlay behavior");
 }
 
+bool TestMaterialDocumentIndexedLookup()
+{
+    EditorMaterialsDocument doc;
+    const std::string yaml =
+        "# header\n"
+        "qray_materials:\n"
+        "  - name: models/monsters/imp/skin0\n"
+        "    roughness_override: 0.4\n"
+        "  - name: models/weapons/shotgun/barrel\n"
+        "    metalness_factor: 0.9\n"
+        "  - name: textures/tech/wall1\n"
+        "    bump_scale: 1.5\n"
+        "  - name: textures/#slime0\n"
+        "    emissive_factor: 0.8\n";
+    if (!Check(doc.LoadFromText(yaml), "LoadFromText failed"))
+    {
+        return false;
+    }
+
+    const bool foundOk =
+        Check(doc.HasMaterial("models/monsters/imp/skin0"), "exact material lookup failed") &&
+        Check(doc.HasMaterial("TECH/WALL1"), "case-insensitive textures/ candidate lookup failed") &&
+        Check(doc.HasMaterial("*slime0"), "star-to-hash candidate lookup failed") &&
+        Check(!doc.HasMaterial("models/monsters/missing"), "unexpected missing material match") &&
+        Check(doc.HasMaterialWithPrefix("models/monsters/imp/"), "exact prefix lookup failed") &&
+        Check(doc.HasMaterialWithPrefix("MODELS/WEAPONS/"), "case-insensitive prefix lookup failed") &&
+        Check(!doc.HasMaterialWithPrefix("models/monsters/zombie/"), "unexpected missing prefix");
+    if (!foundOk)
+    {
+        return false;
+    }
+
+    std::string err;
+    const bool reloaded = doc.Load("/nonexistent_qray_materials_path.yaml", err);
+    return Check(reloaded && !doc.HasMaterial("models/monsters/imp/skin0") &&
+                     !doc.HasMaterialWithPrefix("models/"),
+                 "indexed lookup did not clear on reload of missing document");
+}
+
+struct ComboVirtTestState
+{
+    int32_t selected = 0;
+    int32_t labelCalls = 0;
+    ImVec2 comboClickPos{};
+};
+
+void RenderComboVirtFrame(ImGuiIO &io, ComboVirtTestState &state,
+                          const std::vector<std::string> &labels)
+{
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    EditorGuiApplyStyle(1920.0f, 1080.0f);
+    ImGui::NewFrame();
+    EditorGuiBeginPanel("COMBO VIRT TEST", 1920.0f, 1080.0f);
+    EditorGuiBeginScroll("##ComboVirtScroll");
+
+    const ImVec2 cur = ImGui::GetCursorScreenPos();
+    state.comboClickPos = ImVec2(cur.x + 240.0f, cur.y + ImGui::GetFrameHeight() * 0.5f);
+
+    EditorGuiComboModel model{
+        int32_t(labels.size()),
+        [&](int32_t idx) {
+            state.labelCalls++;
+            return labels[size_t(idx)].c_str();
+        },
+        [&](int32_t idx) { return labels[size_t(idx)].c_str(); },
+    };
+    EditorGuiComboFiltered("model_preview.model", &state.selected, model, { false, true });
+
+    EditorGuiEndScroll();
+    EditorGuiEndPanel();
+    ImGui::Render();
+}
+
+bool VerifyComboVirtualizationOverLargeCatalog(ImGuiIO &io)
+{
+    std::vector<std::string> labels;
+    labels.reserve(20000);
+    for (int i = 0; i < 20000; ++i)
+    {
+        labels.push_back("models/env/prop_" + std::to_string(i));
+    }
+
+    ComboVirtTestState state;
+    RenderComboVirtFrame(io, state, labels);
+
+    io.AddMousePosEvent(state.comboClickPos.x, state.comboClickPos.y);
+    RenderComboVirtFrame(io, state, labels);
+    io.AddMouseButtonEvent(0, true);
+    RenderComboVirtFrame(io, state, labels);
+    io.AddMouseButtonEvent(0, false);
+    RenderComboVirtFrame(io, state, labels);
+
+    state.labelCalls = 0;
+    RenderComboVirtFrame(io, state, labels);
+    const int32_t openLabelCalls = state.labelCalls;
+
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    RenderComboVirtFrame(io, state, labels);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    RenderComboVirtFrame(io, state, labels);
+
+    return Check(openLabelCalls > 0 && openLabelCalls < 64,
+                 "EditorGuiComboFiltered must virtualize large catalogs via ImGuiListClipper");
+}
+
+struct ListTestFrameOut
+{
+    bool edited = false;
+    ImVec2 boxMin{};
+    ImVec2 boxMax{};
+    ImVec2 filterPos{};
+    float rowHeight = 0.0f;
+    float padY = 0.0f;
+};
+
+ListTestFrameOut RenderListFilteredFrame(ImGuiIO &io, int32_t &selected,
+                                         const std::vector<std::string> &items)
+{
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    EditorGuiApplyStyle(1920.0f, 1080.0f);
+    ImGui::NewFrame();
+    EditorGuiBeginPanel("LIST FILTER TEST", 1920.0f, 1080.0f);
+    EditorGuiBeginScroll("##ListFilterScroll");
+
+    EditorGuiComboModel model{
+        int32_t(items.size()),
+        [&](int32_t idx) { return items[size_t(idx)].c_str(); },
+        [&](int32_t idx) { return items[size_t(idx)].c_str(); },
+    };
+    ListTestFrameOut out;
+    out.rowHeight = ImGui::GetTextLineHeightWithSpacing();
+    out.padY = ImGui::GetStyle().WindowPadding.y;
+    out.edited = EditorGuiListFiltered("model_preview.surface", &selected, model, 10, { false, true });
+    out.boxMin = ImGui::GetItemRectMin();
+    out.boxMax = ImGui::GetItemRectMax();
+    out.filterPos = ImVec2(out.boxMin.x + 40.0f,
+                           out.boxMin.y - ImGui::GetStyle().ItemSpacing.y -
+                               ImGui::GetFrameHeight() * 0.5f);
+
+    EditorGuiEndScroll();
+    EditorGuiEndPanel();
+    ImGui::Render();
+    return out;
+}
+
+bool VerifyListFilteredTenRowsSearchAndSelect(ImGuiIO &io)
+{
+    std::vector<std::string> items;
+    for (int i = 0; i < 25; ++i)
+    {
+        if (i == 14)
+        {
+            items.push_back("arm_left (models/player/arm_l)");
+        }
+        else
+        {
+            items.push_back("part_" + std::to_string(i) + " (models/player/part_" +
+                            std::to_string(i) + ")");
+        }
+    }
+
+    int32_t selected = 0;
+    const ListTestFrameOut initial = RenderListFilteredFrame(io, selected, items);
+    const float boxH = initial.boxMax.y - initial.boxMin.y;
+    if (!Check(boxH + 0.5f >= 10.0f * initial.rowHeight,
+               "EditorGuiListFiltered must fit at least 10 rows without clipping"))
+    {
+        return false;
+    }
+
+    const float row2Y = initial.boxMin.y + initial.padY + 2.5f * initial.rowHeight;
+    io.AddMousePosEvent(initial.boxMin.x + 40.0f, row2Y);
+    RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, true);
+    const ListTestFrameOut downRow2 = RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, false);
+    const ListTestFrameOut upRow2 = RenderListFilteredFrame(io, selected, items);
+    if (!Check((downRow2.edited || upRow2.edited) && selected == 2,
+               "clicking row 2 in EditorGuiListFiltered did not select index 2"))
+    {
+        return false;
+    }
+
+    io.AddMousePosEvent(initial.filterPos.x, initial.filterPos.y);
+    RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, true);
+    RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, false);
+    RenderListFilteredFrame(io, selected, items);
+    io.AddInputCharactersUTF8("arm_left");
+    RenderListFilteredFrame(io, selected, items);
+
+    const float row0Y = initial.boxMin.y + initial.padY + 0.5f * initial.rowHeight;
+    io.AddMousePosEvent(initial.boxMin.x + 40.0f, row0Y);
+    RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, true);
+    const ListTestFrameOut downFiltered = RenderListFilteredFrame(io, selected, items);
+    io.AddMouseButtonEvent(0, false);
+    const ListTestFrameOut upFiltered = RenderListFilteredFrame(io, selected, items);
+
+    return Check((downFiltered.edited || upFiltered.edited) && selected == 14,
+                 "searching and clicking filtered row in EditorGuiListFiltered did not select arm_left");
+}
+
+bool TestGuiComboFilteredVirtualizationAndListFilteredTenRows()
+{
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    return VerifyComboVirtualizationOverLargeCatalog(io) &&
+           VerifyListFilteredTenRowsSearchAndSelect(io);
+}
+
+bool MockCanLoadLongBeamModel(const std::string &modelPath, const EditorAssetSource &)
+{
+    return modelPath == "models/test/long_beam.lwo";
+}
+
+bool MockLoadLongBeamModel(const std::string &modelPath, const EditorAssetSource &,
+                           EditorPreviewModel &outModel, std::string &error)
+{
+    (void)error;
+    outModel = EditorPreviewModel{};
+    outModel.path = modelPath;
+    outModel.hasMultiSections = true;
+
+    EditorPreviewModelFrame frame;
+    frame.name = "pose0";
+    frame.radius = 16.0f; // intentionally too small & uncentered [200..1200]
+
+    EditorPreviewModelSection sec;
+    sec.surfaceName = "beam_main";
+    sec.materialName = "textures/test/beam";
+    const float xs[3] = { 200.0f, 1200.0f, 700.0f };
+    const float ys[3] = { -20.0f, 20.0f, 0.0f };
+    const float zs[3] = { 0.0f, 0.0f, 40.0f };
+    for (int i = 0; i < 3; ++i)
+    {
+        QrVertex v = {};
+        v.position[0] = xs[i];
+        v.position[1] = ys[i];
+        v.position[2] = zs[i];
+        v.normal[2] = 1.0f;
+        sec.vertices.push_back(v);
+        sec.indices.push_back(uint32_t(i));
+    }
+    frame.sections.push_back(std::move(sec));
+    outModel.frames.push_back(std::move(frame));
+    return true;
+}
+
+bool TestAdapterPreviewModelNormalizationInvariants()
+{
+    EditorFormatAdapter adapter;
+    adapter.canLoadPreviewModel = &MockCanLoadLongBeamModel;
+    adapter.loadPreviewModel = &MockLoadLongBeamModel;
+    const ScopedFormatAdapterGuard adapterGuard(adapter);
+
+    const EditorAssetSource emptyAssets;
+    EditorPreviewModel loaded;
+    std::string err;
+    if (!Check(LoadEditorPreviewModel("models/test/long_beam.lwo", emptyAssets, nullptr, loaded, err),
+               "LoadEditorPreviewModel failed for mock adapter model"))
+    {
+        return false;
+    }
+
+    if (!Check(loaded.frames.size() == 1u && loaded.frames[0].sections.size() == 1u,
+               "expected 1 frame and 1 section"))
+    {
+        return false;
+    }
+
+    const EditorPreviewModelFrame &f = loaded.frames[0];
+    const auto &verts = f.sections[0].vertices;
+    if (!Check(Near(f.center[0], 700.0f, 1e-3f) && Near(f.center[1], 0.0f, 1e-3f) &&
+                   Near(f.center[2], 20.0f, 1e-3f) && f.radius >= 500.0f,
+               "adapter preview frame center or bounding radius was not normalized"))
+    {
+        return false;
+    }
+
+    return Check(Near(verts[0].position[0] + f.center[0], 200.0f, 1e-3f) &&
+                     Near(verts[1].position[0] + f.center[0], 1200.0f, 1e-3f) &&
+                     Near(verts[2].position[2] + f.center[2], 40.0f, 1e-3f) &&
+                     Near(verts[0].position[0], -500.0f, 1e-3f) &&
+                     Near(verts[1].position[0], 500.0f, 1e-3f),
+                 "adapter normalization broke (v.position + frame.center) invariant");
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -17150,12 +17450,22 @@ constexpr TestFn kTests[] = {
     TestSceneRuntimeSuspendResumeGpuResources,
     TestEditorUiSuspendResumeGpuResources,
     TestPromotedGlassWaterOverlaySuppression,
+    TestMaterialDocumentIndexedLookup,
+    TestGuiComboFilteredVirtualizationAndListFilteredTenRows,
+    TestAdapterPreviewModelNormalizationInvariants,
 };
 
 } // namespace
 
 int main()
 {
+    for (TestFn test : kTests)
+    {
+        if (!test())
+        {
+            return 1;
+        }
+    }
     std::printf("All EditorMultiSelectTests passed.\n");
     return 0;
 }

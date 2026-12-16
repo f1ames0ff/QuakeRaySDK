@@ -1392,14 +1392,23 @@ void EditorApp::DrawDecorationCatalogList()
             ImGui::TextDisabled(
                 "No matching models found. Use Browse / Import... to add .mdl files.");
         }
-        for (int32_t idx : visibleCatalog)
+        else
         {
-            const EditorAssetCatalogEntry &entry = m_modelCatalog[size_t(idx)];
-            const std::string label = entry.path + "  [" + entry.source + "]";
-            if (ImGui::Selectable((label + "##cat_" + std::to_string(idx)).c_str(),
-                                  m_decorCatalogSelected == idx))
+            ImGuiListClipper clipper;
+            clipper.Begin(int(visibleCatalog.size()));
+            while (clipper.Step())
             {
-                m_decorCatalogSelected = idx;
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+                {
+                    const int32_t idx = visibleCatalog[size_t(row)];
+                    const EditorAssetCatalogEntry &entry = m_modelCatalog[size_t(idx)];
+                    const std::string label = entry.path + "  [" + entry.source + "]";
+                    if (ImGui::Selectable((label + "##cat_" + std::to_string(idx)).c_str(),
+                                          m_decorCatalogSelected == idx))
+                    {
+                        m_decorCatalogSelected = idx;
+                    }
+                }
             }
         }
     }

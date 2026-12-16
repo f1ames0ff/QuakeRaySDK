@@ -1219,6 +1219,13 @@ uint32_t ResolvePreviewModelCluster(const EditorScene &scene, const float worldC
     return cluster == QR_CLUSTER_NONE ? 0 : cluster;
 }
 
+float ComputePreviewDistance(const EditorCameraBasis &cam, float zoom)
+{
+    const float clampedZoom = std::clamp(zoom, 0.10f, 12.0f);
+    const float baseDist = kPreviewWorldRadius / (0.48f * std::max(cam.tanHalfFovY, 0.2f));
+    return std::max(0.8f, baseDist / clampedZoom);
+}
+
 } // namespace
 
 void EditorApp::RebuildModelCatalog()
@@ -1265,6 +1272,8 @@ void EditorApp::ResetPreviewView()
     m_previewYaw = -0.35f;
     m_previewPitch = 0.12f;
     m_previewZoom = 1.0f;
+    m_previewPan[0] = 0.0f;
+    m_previewPan[1] = 0.0f;
 }
 
 int32_t EditorApp::EnsurePreviewSkinTexture(const EditorTexture &skin)
@@ -1494,20 +1503,20 @@ void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
     const float clientW = cam.viewportWidth > 1.0f ? cam.viewportWidth : 1.0f;
     const float viewportW = (m_panelVisible && m_panelLeft > 64.0f) ? m_panelLeft : clientW;
     const float ndcX = ((0.5f * viewportW) / clientW) * 2.0f - 1.0f;
-    const float zoom = std::clamp(m_previewZoom, 0.35f, 2.5f);
-    const float baseDist = kPreviewWorldRadius / (0.48f * std::max(cam.tanHalfFovY, 0.2f));
-    const float dist = std::max(kPreviewWorldRadius + 4.5f, baseDist / zoom);
+    const float dist = ComputePreviewDistance(cam, m_previewZoom);
+    const float rightOffset = ndcX * dist * cam.tanHalfFovX + m_previewPan[0];
+    const float upOffset = m_previewPan[1];
 
     for (int axis = 0; axis < 3; axis++)
     {
         outCenter[axis] = cam.origin[axis] + cam.forward[axis] * dist +
-                          cam.right[axis] * (ndcX * dist * cam.tanHalfFovX);
+                          cam.right[axis] * rightOffset + cam.up[axis] * upOffset;
     }
 
     const size_t frameIdx =
         std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0,
                            m_previewModel.frames.size() - 1);
-    const float radius = std::max(m_previewModel.frames[frameIdx].radius, 1.0f);
+    const float radius = std::max(m_previewModel.frames[frameIdx].radius, 0.5f);
     outScale = kPreviewWorldRadius / radius;
     ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
 }
@@ -2247,6 +2256,7 @@ void EditorApp::UnloadSceneResources()
     FlushDeferredDestroyMaterials();
     m_materialsChanged = false;
     m_previewModelDragging = false;
+    m_previewPanDragging = false;
     m_previewModelLoaded = false;
     m_previewMaterialIndex = -1;
     m_previewModel = EditorPreviewModel{};
@@ -2750,7 +2760,8 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         AdvanceCelestialClock(deltaSeconds);
         AdvancePreviewEffects(deltaSeconds);
         AdvancePhysicsPreview(deltaSeconds);
-        if (IsModelPreviewActive() && m_previewAutoRotate && !m_previewModelDragging)
+        if (IsModelPreviewActive() && m_previewAutoRotate && !m_previewModelDragging &&
+            !m_previewPanDragging)
         {
             m_previewYaw += deltaSeconds * 0.65f;
         }
@@ -3496,16 +3507,21 @@ void EditorApp::SubmitSceneFrame()
         }
     }
 
+    const bool previewActive = IsModelPreviewActive();
+    const bool isolateModel = previewActive && m_previewIsolateModel;
+    const float worldNear = std::clamp(sceneExtent * 0.0005f, 1.0f, 2.5f);
+
     QrDrawFrameInfo draw = {};
     LookAt(eye, target, up, draw.view);
     draw.worldUpVector = { 0.0f, 0.0f, 1.0f };
     draw.fovYRadians = FovYRadians();
-    draw.cameraNear = std::max(0.1f, sceneExtent * 0.0005f);
+    draw.cameraNear = previewActive ? 0.2f : worldNear;
     draw.cameraFar = std::max(1000.0f, sceneExtent * 8.0f);
     draw.rayLength = draw.cameraFar;
-    draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
-                            QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
-                            QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+    draw.rayCullMaskWorld = isolateModel ? QR_DRAW_FRAME_RAY_CULL_SKY_BIT
+                                         : (QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
+                                            QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
+                                            QR_DRAW_FRAME_RAY_CULL_SKY_BIT);
     draw.currentTime = m_frameTimeSeconds;
     draw.renderUiOnly = m_sceneLoaded ? 0 : 1;
     draw.enableCpuProfiling = 0;
@@ -3530,12 +3546,18 @@ void EditorApp::SubmitSceneFrame()
     if (m_sceneLoaded)
     {
         UploadScrollingSky(draw.currentTime, draw.cameraFar);
-        UploadOverlayGeometry(float(draw.currentTime));
+        if (!isolateModel)
+        {
+            UploadOverlayGeometry(float(draw.currentTime));
+        }
         UploadPreviewModel(float(draw.currentTime));
-        m_runtime.UploadDynamicDecorations(
-            m_instance, m_assets, CameraBasis(), float(draw.currentTime), m_material,
-            [this](const char *msg) { PrintMessage(msg, this); },
-            m_palette.size() >= 768 ? m_palette.data() : nullptr);
+        if (!isolateModel)
+        {
+            m_runtime.UploadDynamicDecorations(
+                m_instance, m_assets, CameraBasis(), float(draw.currentTime), m_material,
+                [this](const char *msg) { PrintMessage(msg, this); },
+                m_palette.size() >= 768 ? m_palette.data() : nullptr);
+        }
         UploadDistortions();
     }
 
@@ -3580,6 +3602,7 @@ EditorCameraBasis EditorApp::CameraBasis() const
 void EditorApp::SetCursorMode(bool panelOpen)
 {
     m_previewModelDragging = false;
+    m_previewPanDragging = false;
     CancelMarqueeSelection();
 
     if (!m_sceneLoaded)
@@ -3678,6 +3701,12 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
         return;
     }
 
+    if (!m_looking && m_previewPanDragging)
+    {
+        UpdatePreviewPanDrag(x, y);
+        return;
+    }
+
     if (!m_looking && m_previewModelDragging)
     {
         UpdatePreviewOrbitDrag(x, y);
@@ -3718,6 +3747,21 @@ void EditorApp::UpdatePreviewOrbitDrag(int32_t x, int32_t y)
     m_previewPitch = std::clamp(m_previewPitch + dy * 0.008f, -1.45f, 1.45f);
 }
 
+void EditorApp::UpdatePreviewPanDrag(int32_t x, int32_t y)
+{
+    const float dx = float(x - m_lastMouseX);
+    const float dy = float(y - m_lastMouseY);
+    m_lastMouseX = x;
+    m_lastMouseY = y;
+
+    const EditorCameraBasis cam = CameraBasis();
+    const float dist = ComputePreviewDistance(cam, m_previewZoom);
+    const float unitsPerPx =
+        (2.0f * dist * cam.tanHalfFovY) / std::max(cam.viewportHeight, 1.0f);
+    m_previewPan[0] = std::clamp(m_previewPan[0] + dx * unitsPerPx, -40.0f, 40.0f);
+    m_previewPan[1] = std::clamp(m_previewPan[1] - dy * unitsPerPx, -40.0f, 40.0f);
+}
+
 void EditorApp::HandleFlyMouseButton(const EditorEvent &event)
 {
     if (!m_looking && event.down)
@@ -3753,6 +3797,21 @@ void EditorApp::HandleFlyMouseButton(const EditorEvent &event)
 
 void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
 {
+    if (event.button == 1 || event.button == 2)
+    {
+        if (event.down && !m_ui.WantsMouse())
+        {
+            m_previewPanDragging = true;
+            m_lastMouseX = int32_t(std::lround(event.x));
+            m_lastMouseY = int32_t(std::lround(event.y));
+        }
+        else if (!event.down)
+        {
+            m_previewPanDragging = false;
+        }
+        return;
+    }
+
     if (event.button != 0)
     {
         return;
@@ -3779,7 +3838,7 @@ void EditorApp::HandleMouseWheelEvent(const EditorEvent &event)
 {
     if (IsModelOrbitMode() && !m_ui.WantsMouse() && event.wheelY != 0.0f)
     {
-        m_previewZoom = std::clamp(m_previewZoom * std::pow(1.12f, event.wheelY), 0.35f, 2.5f);
+        m_previewZoom = std::clamp(m_previewZoom * std::pow(1.12f, event.wheelY), 0.10f, 12.0f);
     }
 }
 
@@ -4246,6 +4305,7 @@ void EditorApp::HandleFocusLost()
 
     m_looking = false;
     m_previewModelDragging = false;
+    m_previewPanDragging = false;
     m_window.SetMouseCapture(false);
     m_ui.SetCursorVisible(true);
 
@@ -6324,9 +6384,11 @@ const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool m
     }
     if (modelOrbitMode && physicsMode)
     {
-        return "LMB drag - orbit / gizmo   Shift+LMB - click cut on model   Wheel - zoom";
+        return "LMB drag - orbit / gizmo   RMB/MMB drag - move   Shift+LMB - click cut   Wheel - zoom";
     }
-    return modelOrbitMode ? "LMB drag - rotate model   Wheel - zoom" : nullptr;
+    return modelOrbitMode
+               ? "LMB drag - rotate model   RMB/MMB drag - move model   Wheel - zoom"
+               : nullptr;
 }
 } // namespace
 

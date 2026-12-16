@@ -7059,6 +7059,7 @@ void EditorApp::DrawMaterialEditorMaterialsTab()
             s_label = FormatMaterialListLabel(m_materials.NameAt(size_t(matIdx)));
             return s_label.c_str();
         },
+        [this](int32_t idx) { return m_materials.NameAt(size_t(idx)).c_str(); },
     };
     if (EditorGuiComboFiltered("material.selector", &comboSel, matModel, { false, true }) &&
         comboSel >= 0 && size_t(comboSel) < filteredMats.size())
@@ -7182,12 +7183,20 @@ void EditorApp::DrawModelTabSurfaceSelector()
             s_secLabel = sec.surfaceName + " (" + FormatMaterialListLabel(matName) + ")";
             return s_secLabel.c_str();
         },
+        [this, &sections](int32_t idx) {
+            static std::string s_secFilter;
+            const EditorPreviewModelSection &sec = sections[size_t(idx)];
+            const std::string matName = ActivePreviewSectionMaterialName(sec);
+            s_secFilter = sec.surfaceName + " " + matName;
+            return s_secFilter.c_str();
+        },
     };
-    if (EditorGuiComboFiltered("model_preview.surface", &chosenSec, secModel, { false, true }) &&
+    if (EditorGuiListFiltered("model_preview.surface", &chosenSec, secModel, 10, { false, true }) &&
         chosenSec != m_previewModelSection)
     {
         SelectPreviewModelSection(chosenSec);
     }
+    ImGui::Spacing();
 }
 
 void EditorApp::DrawMaterialEditorModelsTab()
@@ -7221,6 +7230,7 @@ void EditorApp::DrawMaterialEditorModelsTab()
                                                  IsModelCatalogEntryFromBaseMod(entry));
             return s_label.c_str();
         },
+        [this](int32_t idx) { return m_modelCatalog[size_t(idx)].path.c_str(); },
     };
     if (EditorGuiComboFiltered("model_preview.model", &chosenModel, mdlModel, { false, true }) &&
         chosenModel != m_selectedModelCatalog)
@@ -7238,8 +7248,31 @@ void EditorApp::DrawMaterialEditorModelsTab()
 
     DrawPreviewModelPoseControl(m_previewModel, m_previewModelFrame);
 
+    bool zoomReset = false;
+    EditorGuiSliderFloat("model_preview.zoom", &m_previewZoom, 0.10f, 12.0f,
+                         { m_previewZoom != 1.0f, true, nullptr, "%.2fx", &zoomReset });
+    if (zoomReset)
+    {
+        m_previewZoom = 1.0f;
+    }
+    bool panXReset = false;
+    EditorGuiSliderFloat("model_preview.pan_x", &m_previewPan[0], -40.0f, 40.0f,
+                         { m_previewPan[0] != 0.0f, true, nullptr, "%.1f", &panXReset });
+    if (panXReset)
+    {
+        m_previewPan[0] = 0.0f;
+    }
+    bool panYReset = false;
+    EditorGuiSliderFloat("model_preview.pan_y", &m_previewPan[1], -40.0f, 40.0f,
+                         { m_previewPan[1] != 0.0f, true, nullptr, "%.1f", &panYReset });
+    if (panYReset)
+    {
+        m_previewPan[1] = 0.0f;
+    }
+
     EditorGuiCheckbox("model_preview.light", &m_previewLight, { false, true });
     EditorGuiCheckbox("model_preview.auto_rotate", &m_previewAutoRotate, { false, true });
+    EditorGuiCheckbox("model_preview.isolate", &m_previewIsolateModel, { false, true });
     ImGui::Spacing();
     if (ImGui::Button("Reset view", ImVec2(EditorGuiFitButtonWidth("Reset view"), 0.0f)))
     {
@@ -7840,6 +7873,7 @@ void EditorApp::DrawMaterialEditorPanel()
     if (m_materialTab != 1)
     {
         m_previewModelDragging = false;
+        m_previewPanDragging = false;
     }
     if (resetClicked)
     {

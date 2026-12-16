@@ -1612,7 +1612,8 @@ void EditorApp::DrawPhysicsModelBrowserSection()
     ImGui::SameLine();
     ImGui::Checkbox("Unconfigured only", &m_physics.filterUnconfiguredOnly);
 
-    ImGui::BeginChild("##phys_models", ImVec2(-1.0f, 138.0f * EditorGuiScale()), true);
+    std::vector<int32_t> visibleModels;
+    visibleModels.reserve(m_modelCatalog.size());
     for (size_t i = 0; i < m_modelCatalog.size(); i++)
     {
         const std::string &path = m_modelCatalog[i].path;
@@ -1620,24 +1621,48 @@ void EditorApp::DrawPhysicsModelBrowserSection()
         {
             continue;
         }
-        const EditorDismemberPreset *found = FindActiveOrBaseDismemberPreset(path);
-        if (m_physics.filterUnconfiguredOnly && found != nullptr && !found->cuts.empty())
+        if (m_physics.filterUnconfiguredOnly)
         {
-            continue;
+            const EditorDismemberPreset *found = FindActiveOrBaseDismemberPreset(path);
+            if (found != nullptr && !found->cuts.empty())
+            {
+                continue;
+            }
         }
         if (!ContainsAsciiCI(path, m_physics.modelSearch))
         {
             continue;
         }
-        std::string label = path;
-        if (found != nullptr)
+        visibleModels.push_back(int32_t(i));
+    }
+
+    ImGui::BeginChild("##phys_models", ImVec2(-1.0f, 138.0f * EditorGuiScale()), true);
+    if (visibleModels.empty())
+    {
+        ImGui::TextDisabled("No matching models found.");
+    }
+    else
+    {
+        ImGuiListClipper clipper;
+        clipper.Begin(int(visibleModels.size()));
+        while (clipper.Step())
         {
-            label += "  [" + std::to_string(found->cuts.size()) + " cuts]";
-        }
-        const bool selected = int32_t(i) == m_selectedModelCatalog;
-        if (ImGui::Selectable((label + "##pm" + std::to_string(i)).c_str(), selected))
-        {
-            SelectPreviewModel(int32_t(i));
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+            {
+                const int32_t idx = visibleModels[size_t(row)];
+                const std::string &path = m_modelCatalog[size_t(idx)].path;
+                const EditorDismemberPreset *found = FindActiveOrBaseDismemberPreset(path);
+                std::string label = path;
+                if (found != nullptr)
+                {
+                    label += "  [" + std::to_string(found->cuts.size()) + " cuts]";
+                }
+                const bool selected = idx == m_selectedModelCatalog;
+                if (ImGui::Selectable((label + "##pm" + std::to_string(idx)).c_str(), selected))
+                {
+                    SelectPreviewModel(idx);
+                }
+            }
         }
     }
     ImGui::EndChild();

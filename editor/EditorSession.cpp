@@ -3642,10 +3642,34 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
     return paths;
 }
 
+void EditorMaterialsDocument::RebuildNameIndex()
+{
+    m_sortedNames.clear();
+    if (m_text.empty())
+    {
+        return;
+    }
+
+    const std::vector<TextLine> lines = SplitLines(m_text);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::string found;
+        if (NameOf(lines[i].View(m_text), found))
+        {
+            m_sortedNames.push_back(std::move(found));
+        }
+    }
+
+    std::sort(m_sortedNames.begin(), m_sortedNames.end());
+    m_sortedNames.erase(std::unique(m_sortedNames.begin(), m_sortedNames.end()),
+                        m_sortedNames.end());
+}
+
 bool EditorMaterialsDocument::Load(const std::string &path, std::string &error)
 {
     m_text.clear();
     m_exists = false;
+    RebuildNameIndex();
 
     FILE *probe = OpenFilePortable(path, "rb");
 
@@ -3663,6 +3687,7 @@ bool EditorMaterialsDocument::Load(const std::string &path, std::string &error)
     }
 
     m_exists = true;
+    RebuildNameIndex();
     return true;
 }
 
@@ -3670,6 +3695,7 @@ bool EditorMaterialsDocument::LoadFromText(std::string text)
 {
     m_text = std::move(text);
     m_exists = true;
+    RebuildNameIndex();
     return true;
 }
 
@@ -3712,28 +3738,33 @@ size_t EditorMaterialsDocument::FindEntry(const std::string &name) const
 
 bool EditorMaterialsDocument::HasMaterial(const std::string &name) const
 {
-    return FindEntry(name) != size_t(-1);
-}
-
-bool EditorMaterialsDocument::HasMaterialWithPrefix(const std::string &prefix) const
-{
-    const std::string lowerPrefix = Lowercase(prefix);
-    if (lowerPrefix.empty() || m_text.empty())
+    if (m_sortedNames.empty())
     {
         return false;
     }
 
-    const std::vector<TextLine> lines = SplitLines(m_text);
-    for (size_t i = 0; i < lines.size(); i++)
+    std::string candidates[8];
+    const size_t count = MaterialNameCandidates(name, candidates, 8);
+    for (size_t i = 0; i < count; i++)
     {
-        std::string found;
-        if (NameOf(lines[i].View(m_text), found) &&
-            found.compare(0, lowerPrefix.size(), lowerPrefix) == 0)
+        if (std::binary_search(m_sortedNames.begin(), m_sortedNames.end(), candidates[i]))
         {
             return true;
         }
     }
     return false;
+}
+
+bool EditorMaterialsDocument::HasMaterialWithPrefix(const std::string &prefix) const
+{
+    const std::string lowerPrefix = Lowercase(prefix);
+    if (lowerPrefix.empty() || m_sortedNames.empty())
+    {
+        return false;
+    }
+
+    const auto it = std::lower_bound(m_sortedNames.begin(), m_sortedNames.end(), lowerPrefix);
+    return it != m_sortedNames.end() && it->compare(0, lowerPrefix.size(), lowerPrefix) == 0;
 }
 
 namespace

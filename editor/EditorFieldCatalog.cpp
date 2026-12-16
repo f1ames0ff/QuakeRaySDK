@@ -273,10 +273,15 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "model_preview.skin", "Skin", "Select model skin preset or skin slot." },
     { "model_preview.surface", "Surface", "Select which surface material to edit." },
     { "model_preview.pose", "Pose", "Preview animation frame index." },
+    { "model_preview.zoom", "Zoom", "Scale camera distance to the previewed model." },
+    { "model_preview.pan_x", "Offset X", "Move previewed model horizontally relative to the camera." },
+    { "model_preview.pan_y", "Offset Y", "Move previewed model vertically relative to the camera." },
     { "model_preview.light", "Preview Light",
       "Illuminate the previewed model with a front key light." },
     { "model_preview.auto_rotate", "Auto Rotate",
       "Slowly spin the previewed model on the turntable." },
+    { "model_preview.isolate", "Isolate Model",
+      "Hide level walls and props around the previewed model." },
 
     // -------------------------------------------------------------------------
     // Light Editor: Map Entity & Custom Lights

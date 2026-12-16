@@ -284,9 +284,11 @@ public:
     std::string WriteMerged(const std::vector<EditorMaterialEntry> &entries) const;
 
 private:
+    void RebuildNameIndex();
     size_t FindEntry(const std::string &name) const;
 
     std::string m_text;
+    std::vector<std::string> m_sortedNames;
     bool m_exists = false;
 };
 
