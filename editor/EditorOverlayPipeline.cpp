@@ -2163,39 +2163,21 @@ struct MapOverlayUploadCtx
     std::vector<uint32_t> *deformedIndices = nullptr;
 };
 
-void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
+OverlayMaterialScale *FindMapOverlayScale(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
 {
-    const EditorOverlaySceneUploadOptions &options = *ctx.options;
-    const EditorScene &scene = *options.scene;
-    const EditorCameraBasis &cam = *options.camera;
-    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
     if (ctx.scales == nullptr || surfaceIndex >= ctx.scales->size())
     {
-        return;
+        return nullptr;
     }
-    OverlayMaterialScale &scale = (*ctx.scales)[surfaceIndex];
+    return &(*ctx.scales)[surfaceIndex];
+}
 
-    EditorResolvedOverlayState resolved;
-    if (surf.hasInstanceColor)
-    {
-        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
-        resolved.hasEffectiveColor = true;
-    }
-    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
-    {
-        const int32_t matchedOv =
-            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
-        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
-                                                     matchedOv);
-        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
-        {
-            return;
-        }
-    }
-
-    EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
-                                                             *ctx.deformedVerts,
-                                                             *ctx.deformedIndices);
+void ApplyOverlayScaleAndResolvedState(OverlayMaterialScale &scale,
+                                       const EditorResolvedOverlayState &resolved,
+                                       const EditorOverlaySurface &surf,
+                                       size_t surfaceIndex,
+                                       EditorOverlayUploadInput &input)
+{
     input.colorScale = scale.colorScale;
     input.alphaScale = scale.alphaScale * resolved.opacity;
     input.emissiveScale = scale.emissiveScale * resolved.effectiveEmissiveScale;
@@ -2230,6 +2212,43 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
     input.alphaMatteThreshold = scale.alphaMatteThreshold;
     input.alphaMatteSoftness = scale.alphaMatteSoftness;
     input.normalOffsetUnits = resolved.normalOffset;
+}
+
+void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
+{
+    OverlayMaterialScale *scale = FindMapOverlayScale(ctx, surfaceIndex);
+    if (scale == nullptr)
+    {
+        return;
+    }
+
+    const EditorOverlaySceneUploadOptions &options = *ctx.options;
+    const EditorScene &scene = *options.scene;
+    const EditorCameraBasis &cam = *options.camera;
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
+
+    EditorResolvedOverlayState resolved;
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
+        resolved.hasEffectiveColor = true;
+    }
+    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
+    {
+        const int32_t matchedOv =
+            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
+        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
+                                                     matchedOv);
+        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
+        {
+            return;
+        }
+    }
+
+    EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
+                                                             *ctx.deformedVerts,
+                                                             *ctx.deformedIndices);
+    ApplyOverlayScaleAndResolvedState(*scale, resolved, surf, surfaceIndex, input);
     UploadOverlayStageSetInternal(ctx.instance, input, cam, options.timeSeconds, *ctx.resolveMat);
 }
 

@@ -610,41 +610,114 @@ public:
         Water = 3,
     };
 
-    bool UploadScene(SceneMode mode)
+    struct BenchmarkFrameParams
     {
-        if (!CheckQr(qrBeginStaticGeometries(m_instance), "begin static"))
+        QrDrawFrameRenderResolutionParams res = {};
+        QrDrawFrameSkyParams sky = {};
+        QrDrawFrameTonemappingParams tm = {};
+        QrDrawFrameBloomParams bloom = {};
+        QrDrawFrameTexturesParams tex = {};
+        QrDrawFrameIlluminationParams illum = {};
+        QrDrawFrameReflectRefractParams rr = {};
+
+        void Init(uint32_t width, uint32_t height, float fixedAlbedo)
         {
-            return false;
+            res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+            res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+            res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+            res.customRenderSize = { width, height };
+
+            sky.skyType = QR_SKY_TYPE_COLOR;
+            sky.skyColorDefault = { 0.35f, 0.50f, 0.80f };
+            sky.skyColorMultiplier = 1.0f;
+            sky.skyColorSaturation = 1.0f;
+            sky.skyLightMultiplier = 1.0f;
+            sky.godRaysEnabled = QR_TRUE;
+            sky.godRaysIntensity = 0.25f;
+
+            tm.minLogLuminance = -8.0f;
+            tm.maxLogLuminance = 4.0f;
+            tm.luminanceWhitePoint = 4.0f;
+            tm.tonemapPower = 1.0f;
+            tm.chromaPreservation = 0.8f;
+            tm.exposureHighPercentile = 100.0f;
+            tm.minAdaptedLuminance = 0.18f;
+            tm.maxAdaptedLuminance = 0.18f;
+
+            tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
+            tex.normalMapStrength = 1.0f;
+            tex.emissionMapBoost = 1.0f;
+            tex.emissionMaxScreenColor = 4.0f;
+            tex.emissionSharpMask = 1.0f;
+            tex.minRoughness = 0.02f;
+            tex.emissionBlendStrength = 1.0f;
+            std::fill(std::begin(tex.lightStyleScales), std::end(tex.lightStyleScales), 1.0f);
+
+            illum.idTech8Configured = QR_TRUE;
+            illum.lightGridEnabled = 1u;
+            illum.cellWorldSize = 2.0f;
+            illum.restirEnabled = 1u;
+            illum.restirCandidates = 8u;
+            illum.giBounceRays = 1.0f;
+            illum.neeLightSamples = 1u;
+            illum.denoiserEnabled = QR_FALSE;
+            illum.finalGatherEnabled = 1u;
+            illum.ssdoEnabled = 1u;
+            illum.ssdoStrength = 1.0f;
+            illum.ssdoRadius = 0.45f;
+            illum.transparencyFroxelEnabled = 1u;
+            illum.q2DepthGradMode = 1u;
+            illum.reflRefrEarlyOut = 1u;
+            illum.fixedAlbedo = fixedAlbedo;
+
+            rr.maxReflectRefractDepth = 2u;
+            rr.typeOfMediaAroundCamera = QR_MEDIA_TYPE_VACUUM;
+            rr.indexOfRefractionGlass = 1.5f;
+            rr.indexOfRefractionWater = 1.333f;
+            rr.waterWaveSpeed = 1.0f;
+            rr.waterWaveNormalStrength = 1.0f;
+            rr.waterColor = { 0.15f, 0.55f, 0.65f };
+            rr.waterWaveTextureDerivativesMultiplier = 1.0f;
+            rr.waterTextureAreaScale = 1.0f;
         }
 
+        void BindTo(QrDrawFrameInfo &draw) const
+        {
+            draw.pRenderResolutionParams = &res;
+            draw.pSkyParams = &sky;
+            draw.pTonemappingParams = &tm;
+            draw.pBloomParams = &bloom;
+            draw.pTexturesParams = &tex;
+            draw.pIlluminationParams = &illum;
+            draw.pReflectRefractParams = &rr;
+        }
+    };
+
+    bool UploadRoomShell(QrGeometryUploadInfo &wallInfo)
+    {
         std::vector<QrVertex> wallVerts;
         std::vector<uint32_t> wallIdx;
         {
-            // Far wall (+Y = 6)
             const float p0[3] = { -4, 6, 0 }, p1[3] = { -4, 6, 4 }, p2[3] = { 4, 6, 4 }, p3[3] = { 4, 6, 0 };
             const float n[3] = { 0, -1, 0 };
             PushQuad(wallVerts, wallIdx, p0, p1, p2, p3, n);
         }
         {
-            // Back wall (-Y = -6) behind camera, visible in reflections
             const float p0[3] = { 4, -6, 0 }, p1[3] = { 4, -6, 4 }, p2[3] = { -4, -6, 4 }, p3[3] = { -4, -6, 0 };
             const float n[3] = { 0, 1, 0 };
             PushQuad(wallVerts, wallIdx, p0, p1, p2, p3, n);
         }
         {
-            // Left wall (-X = -4)
             const float p0[3] = { -4, -6, 0 }, p1[3] = { -4, -6, 4 }, p2[3] = { -4, 6, 4 }, p3[3] = { -4, 6, 0 };
             const float n[3] = { 1, 0, 0 };
             PushQuad(wallVerts, wallIdx, p0, p1, p2, p3, n);
         }
         {
-            // Right wall (+X = 4)
             const float p0[3] = { 4, 6, 0 }, p1[3] = { 4, 6, 4 }, p2[3] = { 4, -6, 4 }, p3[3] = { 4, -6, 0 };
             const float n[3] = { -1, 0, 0 };
             PushQuad(wallVerts, wallIdx, p0, p1, p2, p3, n);
         }
         {
-            // Ceiling with opening for sky light
             const float p0[3] = { -4, 6, 4 }, p1[3] = { -4, 2, 4 }, p2[3] = { 4, 2, 4 }, p3[3] = { 4, 6, 4 };
             const float n[3] = { 0, 0, -1 };
             PushQuad(wallVerts, wallIdx, p0, p1, p2, p3, n);
@@ -652,7 +725,6 @@ public:
             PushQuad(wallVerts, wallIdx, q0, q1, q2, q3, n);
         }
 
-        QrGeometryUploadInfo wallInfo = {};
         wallInfo.uniqueID = 100;
         wallInfo.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
         wallInfo.geomType = QR_GEOMETRY_TYPE_STATIC;
@@ -669,19 +741,18 @@ public:
         wallInfo.geomMaterial.layerMaterials[0] = m_wallMat;
         wallInfo.defaultRoughness = 0.7f;
         wallInfo.transform = MakeIdentityTransform();
-        if (!CheckQr(qrUploadGeometry(m_instance, &wallInfo), "upload walls"))
-        {
-            return false;
-        }
+        return CheckQr(qrUploadGeometry(m_instance, &wallInfo), "upload walls");
+    }
 
-        // Floor
+    bool UploadRoomFloorAccentsSky(const QrGeometryUploadInfo &wallTemplate)
+    {
         {
             std::vector<QrVertex> floorVerts;
             std::vector<uint32_t> floorIdx;
             const float p0[3] = { -4, -6, 0 }, p1[3] = { -4, 6, 0 }, p2[3] = { 4, 6, 0 }, p3[3] = { 4, -6, 0 };
             const float n[3] = { 0, 0, 1 };
             PushQuad(floorVerts, floorIdx, p0, p1, p2, p3, n, 4.0f);
-            QrGeometryUploadInfo fl = wallInfo;
+            QrGeometryUploadInfo fl = wallTemplate;
             fl.uniqueID = 101;
             fl.vertexCount = uint32_t(floorVerts.size());
             fl.pVertices = floorVerts.data();
@@ -693,8 +764,6 @@ public:
                 return false;
             }
         }
-
-        // Colored accent column behind the camera (-Y) + warm lit panel at +Y=5.8 for reflections/transmission
         {
             std::vector<QrVertex> accentVerts;
             std::vector<uint32_t> accentIdx;
@@ -706,7 +775,7 @@ public:
             const float q2[3] = { 2.0f, 5.85f, 3.5f }, q3[3] = { 2.0f, 5.85f, 0.5f };
             const float n1[3] = { 0, -1, 0 };
             PushQuad(accentVerts, accentIdx, q0, q1, q2, q3, n1, 1.0f);
-            QrGeometryUploadInfo ac = wallInfo;
+            QrGeometryUploadInfo ac = wallTemplate;
             ac.uniqueID = 102;
             ac.vertexCount = uint32_t(accentVerts.size());
             ac.pVertices = accentVerts.data();
@@ -719,125 +788,135 @@ public:
                 return false;
             }
         }
+        std::vector<QrVertex> skyVerts;
+        std::vector<uint32_t> skyIdx;
+        const float p0[3] = { -4, 2, 4 }, p1[3] = { -4, -2, 4 }, p2[3] = { 4, -2, 4 }, p3[3] = { 4, 2, 4 };
+        const float n[3] = { 0, 0, -1 };
+        PushQuad(skyVerts, skyIdx, p0, p1, p2, p3, n, 1.0f);
+        QrGeometryUploadInfo sk = wallTemplate;
+        sk.uniqueID = 103;
+        sk.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_SKY;
+        sk.vertexCount = uint32_t(skyVerts.size());
+        sk.pVertices = skyVerts.data();
+        sk.indexCount = uint32_t(skyIdx.size());
+        sk.pIndices = skyIdx.data();
+        return CheckQr(qrUploadGeometry(m_instance, &sk), "upload skylight");
+    }
 
-        // Sky ceiling opening so god rays & directional sky work cleanly
+    bool UploadGlassBrushes(int paneCount)
+    {
+        const float paneYs[3] = { -1.9f, -1.1f, -0.3f };
+        for (int p = 0; p < paneCount; p++)
         {
-            std::vector<QrVertex> skyVerts;
-            std::vector<uint32_t> skyIdx;
-            const float p0[3] = { -4, 2, 4 }, p1[3] = { -4, -2, 4 }, p2[3] = { 4, -2, 4 }, p3[3] = { 4, 2, 4 };
-            const float n[3] = { 0, 0, -1 };
-            PushQuad(skyVerts, skyIdx, p0, p1, p2, p3, n, 1.0f);
-            QrGeometryUploadInfo sk = wallInfo;
-            sk.uniqueID = 103;
-            sk.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_SKY;
-            sk.vertexCount = uint32_t(skyVerts.size());
-            sk.pVertices = skyVerts.data();
-            sk.indexCount = uint32_t(skyIdx.size());
-            sk.pIndices = skyIdx.data();
-            if (!CheckQr(qrUploadGeometry(m_instance, &sk), "upload skylight"))
+            const float yFront = paneYs[p];
+            const float yBack = yFront + 0.05f;
+            std::vector<QrVertex> gv;
+            std::vector<uint32_t> gi;
+            const float f0[3] = { -4, yFront, 0 }, f1[3] = { -4, yFront, 4 };
+            const float f2[3] = { 4, yFront, 4 }, f3[3] = { 4, yFront, 0 };
+            const float nf[3] = { 0, -1, 0 };
+            const float nfNeg[3] = { 0, 1, 0 };
+            PushQuad(gv, gi, f0, f1, f2, f3, nf, 1.0f);
+            PushQuad(gv, gi, f3, f2, f1, f0, nfNeg, 1.0f);
+            const float b0[3] = { 4, yBack, 0 }, b1[3] = { 4, yBack, 4 };
+            const float b2[3] = { -4, yBack, 4 }, b3[3] = { -4, yBack, 0 };
+            const float nb[3] = { 0, 1, 0 };
+            const float nbNeg[3] = { 0, -1, 0 };
+            PushQuad(gv, gi, b0, b1, b2, b3, nb, 1.0f);
+            PushQuad(gv, gi, b3, b2, b1, b0, nbNeg, 1.0f);
+
+            QrGeometryUploadInfo gl = {};
+            gl.uniqueID = 200ull + uint64_t(p);
+            gl.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+            gl.geomType = QR_GEOMETRY_TYPE_STATIC;
+            gl.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+            gl.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+            gl.vertexCount = uint32_t(gv.size());
+            gl.pVertices = gv.data();
+            gl.indexCount = uint32_t(gi.size());
+            gl.pIndices = gi.data();
+            gl.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            gl.layerColors[1] = { 0.75f, 0.90f, 1.0f, 0.0f };
+            gl.layerColors[2] = { 1.50f, 0.05f, 0.0f, 0.0f };
+            gl.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+            gl.texCoordScale[0] = 1.0f;
+            gl.texCoordScale[1] = 1.0f;
+            gl.geomMaterial.layerMaterials[0] = m_glassMat;
+            gl.defaultRoughness = 0.0f;
+            gl.transform = MakeIdentityTransform();
+            if (!CheckQr(qrUploadGeometry(m_instance, &gl), "upload glass brush"))
             {
                 return false;
             }
         }
+        return true;
+    }
 
-        if (mode == SceneMode::Glass1 || mode == SceneMode::Glass3)
+    bool UploadWaterSurface()
+    {
+        std::vector<QrVertex> wv;
+        std::vector<uint32_t> wi;
+        const float p0[3] = { -4, -6, 1.15f }, p1[3] = { -4, 6, 1.15f };
+        const float p2[3] = { 4, 6, 1.15f }, p3[3] = { 4, -6, 1.15f };
+        const float n[3] = { 0, 0, 1 };
+        PushQuad(wv, wi, p0, p1, p2, p3, n, 2.0f);
+
+        QrGeometryUploadInfo wt = {};
+        wt.uniqueID = 300ull;
+        wt.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT | QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT;
+        wt.geomType = QR_GEOMETRY_TYPE_STATIC;
+        wt.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+        wt.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        wt.vertexCount = uint32_t(wv.size());
+        wt.pVertices = wv.data();
+        wt.indexCount = uint32_t(wi.size());
+        wt.pIndices = wi.data();
+        wt.layerColors[0] = { 0.45f, 0.72f, 0.85f, 1.0f };
+        wt.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        wt.texCoordScale[0] = 1.0f;
+        wt.texCoordScale[1] = 1.0f;
+        wt.geomMaterial.layerMaterials[0] = m_waterMat;
+        wt.defaultRoughness = 0.05f;
+        wt.transform = MakeIdentityTransform();
+        wt.waterParams.mode = QR_WATER_MODE_VOLUME;
+        wt.waterParams.useCustomColor = QR_TRUE;
+        wt.waterParams.color = { 0.15f, 0.55f, 0.65f };
+        wt.waterParams.transparency = 0.85f;
+        wt.waterParams.ior = 1.333f;
+        wt.waterParams.thickness = 0.25f;
+        wt.waterParams.reflection = 1.0f;
+        wt.waterParams.waveSpeed = 1.0f;
+        wt.waterParams.waveStrength = 1.0f;
+        wt.waterParams.waveScale = 1.0f;
+        wt.waterParams.flowStretch = 3.0f;
+        wt.waterParams.foamIntensity = 0.85f;
+        wt.waterParams.foamWidth = 0.45f;
+        wt.waterParams.foamScale = 1.0f;
+        wt.waterParams.foamColor = { 0.92f, 0.96f, 1.0f };
+        return CheckQr(qrUploadGeometry(m_instance, &wt), "upload water");
+    }
+
+    bool UploadScene(SceneMode mode)
+    {
+        if (!CheckQr(qrBeginStaticGeometries(m_instance), "begin static"))
         {
-            const int paneCount = (mode == SceneMode::Glass3) ? 3 : 1;
-            const float paneYs[3] = { -1.9f, -1.1f, -0.3f };
-            for (int p = 0; p < paneCount; p++)
-            {
-                const float yFront = paneYs[p];
-                const float yBack = yFront + 0.05f;
-                std::vector<QrVertex> gv;
-                std::vector<uint32_t> gi;
-                // Double-sided front & back faces simulating DOOM brush + twoSided surface
-                const float f0[3] = { -4, yFront, 0 }, f1[3] = { -4, yFront, 4 };
-                const float f2[3] = { 4, yFront, 4 }, f3[3] = { 4, yFront, 0 };
-                const float nf[3] = { 0, -1, 0 };
-                const float nfNeg[3] = { 0, 1, 0 };
-                PushQuad(gv, gi, f0, f1, f2, f3, nf, 1.0f);
-                // Coplanar twoSided back duplicate (flipped winding + inverted normal)
-                PushQuad(gv, gi, f3, f2, f1, f0, nfNeg, 1.0f);
-                // Brush far face
-                const float b0[3] = { 4, yBack, 0 }, b1[3] = { 4, yBack, 4 };
-                const float b2[3] = { -4, yBack, 4 }, b3[3] = { -4, yBack, 0 };
-                const float nb[3] = { 0, 1, 0 };
-                const float nbNeg[3] = { 0, -1, 0 };
-                PushQuad(gv, gi, b0, b1, b2, b3, nb, 1.0f);
-                PushQuad(gv, gi, b3, b2, b1, b0, nbNeg, 1.0f);
-
-                QrGeometryUploadInfo gl = {};
-                gl.uniqueID = 200ull + uint64_t(p);
-                gl.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
-                gl.geomType = QR_GEOMETRY_TYPE_STATIC;
-                gl.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-                gl.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-                gl.vertexCount = uint32_t(gv.size());
-                gl.pVertices = gv.data();
-                gl.indexCount = uint32_t(gi.size());
-                gl.pIndices = gi.data();
-                gl.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                gl.layerColors[1] = { 0.75f, 0.90f, 1.0f, 0.0f };
-                gl.layerColors[2] = { 1.50f, 0.05f, 0.0f, 0.0f };
-                gl.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-                gl.texCoordScale[0] = 1.0f;
-                gl.texCoordScale[1] = 1.0f;
-                gl.geomMaterial.layerMaterials[0] = m_glassMat;
-                gl.defaultRoughness = 0.0f;
-                gl.transform = MakeIdentityTransform();
-                if (!CheckQr(qrUploadGeometry(m_instance, &gl), "upload glass brush"))
-                {
-                    return false;
-                }
-            }
-        }
-        else if (mode == SceneMode::Water)
-        {
-            std::vector<QrVertex> wv;
-            std::vector<uint32_t> wi;
-            const float p0[3] = { -4, -6, 1.15f }, p1[3] = { -4, 6, 1.15f };
-            const float p2[3] = { 4, 6, 1.15f }, p3[3] = { 4, -6, 1.15f };
-            const float n[3] = { 0, 0, 1 };
-            PushQuad(wv, wi, p0, p1, p2, p3, n, 2.0f);
-
-            QrGeometryUploadInfo wt = {};
-            wt.uniqueID = 300ull;
-            wt.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT | QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT;
-            wt.geomType = QR_GEOMETRY_TYPE_STATIC;
-            wt.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-            wt.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-            wt.vertexCount = uint32_t(wv.size());
-            wt.pVertices = wv.data();
-            wt.indexCount = uint32_t(wi.size());
-            wt.pIndices = wi.data();
-            wt.layerColors[0] = { 0.45f, 0.72f, 0.85f, 1.0f };
-            wt.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-            wt.texCoordScale[0] = 1.0f;
-            wt.texCoordScale[1] = 1.0f;
-            wt.geomMaterial.layerMaterials[0] = m_waterMat;
-            wt.defaultRoughness = 0.05f;
-            wt.transform = MakeIdentityTransform();
-            wt.waterParams.mode = QR_WATER_MODE_VOLUME;
-            wt.waterParams.useCustomColor = QR_TRUE;
-            wt.waterParams.color = { 0.15f, 0.55f, 0.65f };
-            wt.waterParams.transparency = 0.85f;
-            wt.waterParams.ior = 1.333f;
-            wt.waterParams.thickness = 0.25f;
-            wt.waterParams.reflection = 1.0f;
-            wt.waterParams.waveSpeed = 1.0f;
-            wt.waterParams.waveStrength = 1.0f;
-            wt.waterParams.waveScale = 1.0f;
-            wt.waterParams.flowStretch = 3.0f;
-            wt.waterParams.foamIntensity = 0.85f;
-            wt.waterParams.foamWidth = 0.45f;
-            wt.waterParams.foamScale = 1.0f;
-            wt.waterParams.foamColor = { 0.92f, 0.96f, 1.0f };
-            if (!CheckQr(qrUploadGeometry(m_instance, &wt), "upload water"))
-            {
-                return false;
-            }
+            return false;
         }
 
+        QrGeometryUploadInfo wallInfo = {};
+        if (!UploadRoomShell(wallInfo) || !UploadRoomFloorAccentsSky(wallInfo))
+        {
+            return false;
+        }
+        if ((mode == SceneMode::Glass1 || mode == SceneMode::Glass3) &&
+            !UploadGlassBrushes((mode == SceneMode::Glass3) ? 3 : 1))
+        {
+            return false;
+        }
+        if (mode == SceneMode::Water && !UploadWaterSurface())
+        {
+            return false;
+        }
         if (!CheckQr(qrSubmitStaticGeometries(m_instance), "submit static"))
         {
             return false;
@@ -848,6 +927,53 @@ public:
         vis.numClusters = 2;
         vis.pClusterSkyVisibility = skyVis;
         return CheckQr(qrUploadClusterSkyVisibility(m_instance, &vis), "upload cluster sky");
+    }
+
+    void AccumulateGpuFrameSample(bool collectSample, double &gpuFrameSum,
+                                  double gpuPassSum[QR_GPU_PASS_COUNT], uint32_t &gpuSamples) const
+    {
+        if (!collectSample)
+        {
+            return;
+        }
+        QrFrameStats stats = {};
+        if (qrGetFrameStatsEx(m_instance, &stats) != QR_SUCCESS || stats.gpuTimingValid != QR_TRUE)
+        {
+            return;
+        }
+        gpuFrameSum += double(stats.gpuFrameMs);
+        for (uint32_t p = 0; p < QR_GPU_PASS_COUNT; p++)
+        {
+            gpuPassSum[p] += double(stats.gpuPassMs[p]);
+        }
+        gpuSamples++;
+    }
+
+    static void FinalizeGpuBenchResult(bool benchMode, double gpuFrameSum,
+                                       const double gpuPassSum[QR_GPU_PASS_COUNT],
+                                       uint32_t gpuSamples, BenchResult &outResult)
+    {
+        if (!benchMode || gpuSamples == 0u)
+        {
+            return;
+        }
+        const double invSamples = 1.0 / double(gpuSamples);
+        outResult.avgGpuMs = gpuFrameSum * invSamples;
+        outResult.gpuFps = (outResult.avgGpuMs > 0.0) ? (1000.0 / outResult.avgGpuMs) : 0.0;
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "frame=%.3f", outResult.avgGpuMs);
+        outResult.gpuPassSummary = buf;
+        for (uint32_t p = 0; p < QR_GPU_PASS_COUNT; p++)
+        {
+            const double passMs = gpuPassSum[p] * invSamples;
+            if (passMs >= 0.05)
+            {
+                const char *pName = qrGetGpuPassName(p);
+                std::snprintf(buf, sizeof(buf), " %s=%.3f",
+                              (pName != nullptr && pName[0] != '\0') ? pName : "pass", passMs);
+                outResult.gpuPassSummary += buf;
+            }
+        }
     }
 
     bool MeasureCase(SceneMode mode, const char *name, bool benchMode,
@@ -861,11 +987,9 @@ public:
 
         const int warmupFrames = benchMode ? 10 : 4;
         const int timedFrames = benchMode ? 40 : 1;
-
         for (int f = 0; f < warmupFrames; f++)
         {
-            const float offset = float(f) * 0.03f;
-            if (!DrawOneFrame(mode, f, offset, fixedAlbedo, false))
+            if (!DrawOneFrame(mode, f, float(f) * 0.03f, fixedAlbedo, false))
             {
                 return false;
             }
@@ -883,19 +1007,7 @@ public:
             {
                 return false;
             }
-            if (benchMode && f >= 4)
-            {
-                QrFrameStats stats = {};
-                if (qrGetFrameStatsEx(m_instance, &stats) == QR_SUCCESS && stats.gpuTimingValid == QR_TRUE)
-                {
-                    gpuFrameSum += double(stats.gpuFrameMs);
-                    for (uint32_t p = 0; p < QR_GPU_PASS_COUNT; p++)
-                    {
-                        gpuPassSum[p] += double(stats.gpuPassMs[p]);
-                    }
-                    gpuSamples++;
-                }
-            }
+            AccumulateGpuFrameSample(benchMode && f >= 4, gpuFrameSum, gpuPassSum, gpuSamples);
         }
         m_gpuContext.pDevice->waitForIdle();
         const auto t1 = std::chrono::steady_clock::now();
@@ -904,34 +1016,9 @@ public:
         outResult.name = name;
         outResult.avgMs = totalMs / double(timedFrames);
         outResult.fps = (outResult.avgMs > 0.0) ? (1000.0 / outResult.avgMs) : 0.0;
-        if (benchMode && gpuSamples > 0u)
-        {
-            const double invSamples = 1.0 / double(gpuSamples);
-            outResult.avgGpuMs = gpuFrameSum * invSamples;
-            outResult.gpuFps = (outResult.avgGpuMs > 0.0) ? (1000.0 / outResult.avgGpuMs) : 0.0;
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "frame=%.3f", outResult.avgGpuMs);
-            outResult.gpuPassSummary = buf;
-            for (uint32_t p = 0; p < QR_GPU_PASS_COUNT; p++)
-            {
-                const double passMs = gpuPassSum[p] * invSamples;
-                if (passMs >= 0.05)
-                {
-                    const char *pName = qrGetGpuPassName(p);
-                    std::snprintf(buf, sizeof(buf), " %s=%.3f",
-                                  (pName != nullptr && pName[0] != '\0') ? pName : "pass",
-                                  passMs);
-                    outResult.gpuPassSummary += buf;
-                }
-            }
-        }
+        FinalizeGpuBenchResult(benchMode, gpuFrameSum, gpuPassSum, gpuSamples, outResult);
 
-        if (!CaptureFrameMetrics(mode, 0.0f, fixedAlbedo, dumpPath, outResult.metrics))
-        {
-            return false;
-        }
-
-        return true;
+        return CaptureFrameMetrics(mode, 0.0f, fixedAlbedo, dumpPath, outResult.metrics);
     }
 
     bool VerifyDynamicMotion(SceneMode mode, const char *label, float fixedAlbedo,
@@ -992,6 +1079,47 @@ public:
     }
 
 private:
+    bool IssueFrameReadbackRequest(uint64_t *outReqId, bool *outReqOk)
+    {
+        QrFrameReadbackInfo rb = {};
+        rb.width = m_renderWidth;
+        rb.height = m_renderHeight;
+        rb.rowPitch = m_rowPitch;
+        rb.bufferSize = m_bufferSize;
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = m_readbackBuffer.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+        const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
+        if (rbr == QR_SUCCESS)
+        {
+            *outReqOk = true;
+            return true;
+        }
+        return (rbr == QR_READBACK_BUSY) || CheckQr(rbr, "qrRequestFrameReadback");
+    }
+
+    static void ConfigureDrawPose(SceneMode mode, float panOffset, int frameIdx, QrDrawFrameInfo &draw)
+    {
+        const bool isWater = (mode == SceneMode::Water);
+        const float eye[3] = { panOffset, isWater ? -2.2f : -2.5f, isWater ? 1.55f : 1.7f };
+        const float target[3] = {
+            panOffset * (isWater ? 1.4f : 1.6f),
+            isWater ? 1.6f : 2.0f,
+            isWater ? 0.75f : 1.7f,
+        };
+        LookAtRhZUp(eye, target, draw.view);
+        draw.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
+        draw.fovYRadians = 1.0471975512f;
+        draw.cameraNear = 0.05f;
+        draw.cameraFar = 100.0f;
+        draw.rayLength = 100.0f;
+        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+        draw.currentTime = double(frameIdx) * 0.016 + 1.0;
+        draw.disableEyeAdaptation = QR_TRUE;
+        draw.forceAntiFirefly = QR_TRUE;
+    }
+
     bool DrawOneFrame(SceneMode mode, int frameIdx, float panOffset, float fixedAlbedo,
                       bool withReadbackReq, uint64_t *outReqId = nullptr, bool *outReqOk = nullptr)
     {
@@ -1007,139 +1135,26 @@ private:
             start.presentMode = m_presentMode;
             sr = qrStartFrame(m_instance, &start);
         }
-        if (!CheckQr(sr, "qrStartFrame") || !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame"))
+        if (!CheckQr(sr, "qrStartFrame") || !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame") ||
+            !EnsureReadbackSized())
         {
             return false;
         }
-
-        if (!EnsureReadbackSized())
+        if (withReadbackReq && outReqId != nullptr && outReqOk != nullptr &&
+            !IssueFrameReadbackRequest(outReqId, outReqOk))
         {
             return false;
         }
-
-        if (withReadbackReq && outReqId != nullptr && outReqOk != nullptr)
-        {
-            QrFrameReadbackInfo rb = {};
-            rb.width = m_renderWidth;
-            rb.height = m_renderHeight;
-            rb.rowPitch = m_rowPitch;
-            rb.bufferSize = m_bufferSize;
-            rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-            rb.includeUi = QR_TRUE;
-            rb.pDst = m_readbackBuffer.data();
-            rb.frameId = QR_FRAME_ID_LATEST;
-            const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
-            if (rbr == QR_SUCCESS)
-            {
-                *outReqOk = true;
-            }
-            else if (rbr != QR_READBACK_BUSY && !CheckQr(rbr, "qrRequestFrameReadback"))
-            {
-                return false;
-            }
-        }
-
         if (!UploadFrameLights())
         {
             return false;
         }
 
-        QrDrawFrameRenderResolutionParams res = {};
-        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
-        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
-        res.customRenderSize = { m_renderWidth, m_renderHeight };
-
-        QrDrawFrameSkyParams sky = {};
-        sky.skyType = QR_SKY_TYPE_COLOR;
-        sky.skyColorDefault = { 0.35f, 0.50f, 0.80f };
-        sky.skyColorMultiplier = 1.0f;
-        sky.skyColorSaturation = 1.0f;
-        sky.skyLightMultiplier = 1.0f;
-        sky.godRaysEnabled = QR_TRUE;
-        sky.godRaysIntensity = 0.25f;
-
-        QrDrawFrameTonemappingParams tm = {};
-        tm.minLogLuminance = -8.0f;
-        tm.maxLogLuminance = 4.0f;
-        tm.luminanceWhitePoint = 4.0f;
-        tm.tonemapPower = 1.0f;
-        tm.chromaPreservation = 0.8f;
-        tm.exposureHighPercentile = 100.0f;
-        tm.minAdaptedLuminance = 0.18f;
-        tm.maxAdaptedLuminance = 0.18f;
-
-        QrDrawFrameBloomParams bloom = {};
-        QrDrawFrameTexturesParams tex = {};
-        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
-        tex.normalMapStrength = 1.0f;
-        tex.emissionMapBoost = 1.0f;
-        tex.emissionMaxScreenColor = 4.0f;
-        tex.emissionSharpMask = 1.0f;
-        tex.minRoughness = 0.02f;
-        tex.emissionBlendStrength = 1.0f;
-        std::fill(std::begin(tex.lightStyleScales), std::end(tex.lightStyleScales), 1.0f);
-
-        QrDrawFrameIlluminationParams illum = {};
-        illum.idTech8Configured = QR_TRUE;
-        illum.lightGridEnabled = 1u;
-        illum.cellWorldSize = 2.0f;
-        illum.restirEnabled = 1u;
-        illum.restirCandidates = 8u;
-        illum.giBounceRays = 1.0f;
-        illum.neeLightSamples = 1u;
-        illum.denoiserEnabled = QR_FALSE;
-        illum.finalGatherEnabled = 1u;
-        illum.ssdoEnabled = 1u;
-        illum.ssdoStrength = 1.0f;
-        illum.ssdoRadius = 0.45f;
-        illum.transparencyFroxelEnabled = 1u;
-        illum.q2DepthGradMode = 1u;
-        illum.reflRefrEarlyOut = 1u;
-        illum.fixedAlbedo = fixedAlbedo;
-
-        QrDrawFrameReflectRefractParams rr = {};
-        rr.maxReflectRefractDepth = 2u;
-        rr.typeOfMediaAroundCamera = QR_MEDIA_TYPE_VACUUM;
-        rr.indexOfRefractionGlass = 1.5f;
-        rr.indexOfRefractionWater = 1.333f;
-        rr.waterWaveSpeed = 1.0f;
-        rr.waterWaveNormalStrength = 1.0f;
-        rr.waterColor = { 0.15f, 0.55f, 0.65f };
-        rr.waterWaveTextureDerivativesMultiplier = 1.0f;
-        rr.waterTextureAreaScale = 1.0f;
-
-        float eye[3] = { panOffset, -2.5f, 1.7f };
-        float target[3] = { panOffset * 1.6f, 2.0f, 1.7f };
-        if (mode == SceneMode::Water)
-        {
-            eye[0] = panOffset;
-            eye[1] = -2.2f;
-            eye[2] = 1.55f;
-            target[0] = panOffset * 1.4f;
-            target[1] = 1.6f;
-            target[2] = 0.75f;
-        }
-
+        BenchmarkFrameParams frameParams;
+        frameParams.Init(m_renderWidth, m_renderHeight, fixedAlbedo);
         QrDrawFrameInfo draw = {};
-        LookAtRhZUp(eye, target, draw.view);
-        draw.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
-        draw.fovYRadians = 1.0471975512f;
-        draw.cameraNear = 0.05f;
-        draw.cameraFar = 100.0f;
-        draw.rayLength = 100.0f;
-        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
-        draw.currentTime = double(frameIdx) * 0.016 + 1.0;
-        draw.disableEyeAdaptation = QR_TRUE;
-        draw.forceAntiFirefly = QR_TRUE;
-        draw.pRenderResolutionParams = &res;
-        draw.pSkyParams = &sky;
-        draw.pTonemappingParams = &tm;
-        draw.pBloomParams = &bloom;
-        draw.pTexturesParams = &tex;
-        draw.pIlluminationParams = &illum;
-        draw.pReflectRefractParams = &rr;
-
+        ConfigureDrawPose(mode, panOffset, frameIdx, draw);
+        frameParams.BindTo(draw);
         return CheckQr(qrDrawFrame(m_instance, &draw), "qrDrawFrame");
     }
 
@@ -1360,52 +1375,20 @@ bool VerifySceneVisuals(const std::vector<BenchResult> &results)
     return true;
 }
 
-bool RunRegressionPass(uint32_t width, uint32_t height, bool enableValidation,
-                       bool benchMode, const std::string &shaderDir,
-                       const std::string &blueNoisePath, const std::string &waterNormalPath,
-                       const std::filesystem::path &dumpDir)
+struct RegressionPassOptions
 {
-    TempConfigFile cfg;
-    if (!cfg.Create(enableValidation))
-    {
-        std::fprintf(stderr, "FAIL: temp config create\n");
-        return false;
-    }
+    uint32_t width = kDefaultWidth;
+    uint32_t height = kDefaultHeight;
+    bool enableValidation = true;
+    bool benchMode = false;
+    std::string shaderDir;
+    std::string blueNoisePath;
+    std::string waterNormalPath;
+    std::filesystem::path dumpDir;
+};
 
-    GlassWaterHarness harness(width, height, shaderDir, blueNoisePath, waterNormalPath,
-                              cfg.path.string());
-    if (!harness.Init())
-    {
-        return false;
-    }
-
-    struct CaseSpec
-    {
-        GlassWaterHarness::SceneMode mode;
-        const char *name;
-    };
-    const CaseSpec cases[] = {
-        { GlassWaterHarness::SceneMode::Corridor, "corridor_baseline" },
-        { GlassWaterHarness::SceneMode::Glass1, "glass_1_closeup" },
-        { GlassWaterHarness::SceneMode::Glass3, "glass_3_closeup" },
-        { GlassWaterHarness::SceneMode::Water, "water_closeup" },
-    };
-
-    std::vector<BenchResult> results(4);
-    for (size_t i = 0; i < 4; i++)
-    {
-        std::filesystem::path dumpPath;
-        if (!dumpDir.empty())
-        {
-            dumpPath = dumpDir / (std::string(cases[i].name) + ".ppm");
-        }
-        if (!harness.MeasureCase(cases[i].mode, cases[i].name, benchMode, 0.0f, dumpPath,
-                                 results[i]))
-        {
-            return false;
-        }
-    }
-
+void PrintCaseBenchResults(const std::vector<BenchResult> &results)
+{
     for (const BenchResult &r : results)
     {
         if (r.avgGpuMs > 0.0)
@@ -1428,24 +1411,76 @@ bool RunRegressionPass(uint32_t width, uint32_t height, bool enableValidation,
         }
     }
     std::fflush(stdout);
+}
 
-    if (!VerifySceneVisuals(results))
+bool RunStaticBenchCases(GlassWaterHarness &harness, const RegressionPassOptions &opts,
+                         std::vector<BenchResult> &outResults)
+{
+    struct CaseSpec
+    {
+        GlassWaterHarness::SceneMode mode;
+        const char *name;
+    };
+    const CaseSpec cases[] = {
+        { GlassWaterHarness::SceneMode::Corridor, "corridor_baseline" },
+        { GlassWaterHarness::SceneMode::Glass1, "glass_1_closeup" },
+        { GlassWaterHarness::SceneMode::Glass3, "glass_3_closeup" },
+        { GlassWaterHarness::SceneMode::Water, "water_closeup" },
+    };
+
+    outResults.resize(4);
+    for (size_t i = 0; i < 4; i++)
+    {
+        const std::filesystem::path dumpPath = opts.dumpDir.empty()
+            ? std::filesystem::path()
+            : (opts.dumpDir / (std::string(cases[i].name) + ".ppm"));
+        if (!harness.MeasureCase(cases[i].mode, cases[i].name, opts.benchMode, 0.0f, dumpPath,
+                                 outResults[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RunDynamicMotionChecks(GlassWaterHarness &harness, const std::filesystem::path &dumpDir)
+{
+    return harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Glass3, "glass_3_textured",
+                                       0.0f, dumpDir, "dyn_glass3_tex") &&
+           harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Glass3, "glass_3_grey",
+                                       0.5f, dumpDir, "dyn_glass3_grey") &&
+           harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Water, "water_grey",
+                                       0.5f, dumpDir, "dyn_water_grey");
+}
+
+bool RunRegressionPass(const RegressionPassOptions &opts)
+{
+    TempConfigFile cfg;
+    if (!cfg.Create(opts.enableValidation))
+    {
+        std::fprintf(stderr, "FAIL: temp config create\n");
+        return false;
+    }
+
+    GlassWaterHarness harness(opts.width, opts.height, opts.shaderDir, opts.blueNoisePath,
+                              opts.waterNormalPath, cfg.path.string());
+    if (!harness.Init())
     {
         return false;
     }
 
-    const std::filesystem::path dynGlass3 = dumpDir.empty() ? std::filesystem::path() : dumpDir;
-    if (!harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Glass3, "glass_3_textured",
-                                     0.0f, dynGlass3, "dyn_glass3_tex") ||
-        !harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Glass3, "glass_3_grey",
-                                     0.5f, dynGlass3, "dyn_glass3_grey") ||
-        !harness.VerifyDynamicMotion(GlassWaterHarness::SceneMode::Water, "water_grey",
-                                     0.5f, dynGlass3, "dyn_water_grey"))
+    std::vector<BenchResult> results;
+    if (!RunStaticBenchCases(harness, opts, results))
     {
         return false;
     }
+    PrintCaseBenchResults(results);
 
-    if (enableValidation && harness.ValidationErrors() != 0u)
+    if (!VerifySceneVisuals(results) || !RunDynamicMotionChecks(harness, opts.dumpDir))
+    {
+        return false;
+    }
+    if (opts.enableValidation && harness.ValidationErrors() != 0u)
     {
         std::fprintf(stderr, "FAIL: Vulkan validation reported %u error(s)\n",
                      harness.ValidationErrors());
@@ -1492,8 +1527,10 @@ int main(int argc, char **argv)
 
     if (benchMode)
     {
-        if (!RunRegressionPass(kBenchWidth, kBenchHeight, false, true, shaderDir,
-                               blueNoisePath, waterNormalPath, dumpDir))
+        const RegressionPassOptions benchOpts{
+            kBenchWidth, kBenchHeight, false, true, shaderDir, blueNoisePath, waterNormalPath, dumpDir,
+        };
+        if (!RunRegressionPass(benchOpts))
         {
             return 1;
         }
@@ -1505,8 +1542,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (!RunRegressionPass(kDefaultWidth, kDefaultHeight, true, false, shaderDir,
-                           blueNoisePath, waterNormalPath, benchMode ? std::filesystem::path() : dumpDir))
+    const RegressionPassOptions valOpts{
+        kDefaultWidth, kDefaultHeight, true, false, shaderDir, blueNoisePath, waterNormalPath,
+        benchMode ? std::filesystem::path() : dumpDir,
+    };
+    if (!RunRegressionPass(valOpts))
     {
         return 1;
     }

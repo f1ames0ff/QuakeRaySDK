@@ -272,6 +272,29 @@ void LogMessage(const RhiRtReflRefrPass::PrintFunction &print, const std::string
     }
 }
 
+nvrhi::rt::IShaderTable *SelectReflRefrShaderTable(
+    bool particlesAndSmokeActive,
+    uint32_t puffCount,
+    const nvrhi::rt::ShaderTableHandle &withParticles,
+    const nvrhi::rt::ShaderTableHandle &withoutParticles)
+{
+    const bool useParticles = particlesAndSmokeActive || (puffCount > 0u);
+    return useParticles ? withParticles.Get() : withoutParticles.Get();
+}
+
+void RestoreSrvFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                 const nvrhi::TextureHandle *framebufferTextures)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
 }
 
 RhiRtReflRefrPass::RhiRtReflRefrPass() = default;
@@ -1018,9 +1041,9 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
     liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
-    const bool useParticles = particlesAndSmokeActive || (volumetricSmokeInput.puffCount > 0u);
     nvrhi::rt::State state;
-    state.setShaderTable(useParticles ? shaderTable : shaderTableNoParticles);
+    state.setShaderTable(SelectReflRefrShaderTable(
+        particlesAndSmokeActive, volumetricSmokeInput.puffCount, shaderTable, shaderTableNoParticles));
     state.addBindingSet(target.tlasSet);                  // 0
     state.addBindingSet(target.framebufferSet);           // 1
     state.addBindingSet(target.uniformSet);               // 2
@@ -1052,14 +1075,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     // pass writes image 25 as a storage image. Move every image that is bound as an SRV and by no
     // UAV back to UnorderedAccess; the 23 UAV images are already there. The restore list is exactly
     // {25}.
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-        {
-            pCommandList->setTextureState(
-                target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-        }
-    }
+    RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
 }
 
 void RhiRtReflRefrPass::ReleaseTargets()
