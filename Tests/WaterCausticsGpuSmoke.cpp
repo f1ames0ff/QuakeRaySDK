@@ -2187,13 +2187,66 @@ bool VerifySubmergedCorridorSmoothnessAndVisibility(WaterCausticsSmokeApp &app,
     return true;
 }
 
+bool VerifyAboveWaterBridgeShadowSmoothness(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg;
+    offCfg.eye[0] = 92.0f; offCfg.eye[1] = -3.5f; offCfg.eye[2] = 1.05f;
+    offCfg.target[0] = 96.5f; offCfg.target[1] = 1.5f; offCfg.target[2] = -0.7f;
+    offCfg.currentTime = 1.0f;
+    offCfg.causticsEnabled = false;
+    offCfg.waterWaveStrength = 1.25f;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.warmupFrames = 6u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.0f;
+    onCfg.murkDensity = 1.0f;
+
+    RenderConfig greyCfg = onCfg;
+    greyCfg.fixedAlbedo = 0.45f;
+
+    FrameCapture offCap, onCap, greyCap;
+    const ShotCaptureSpec specs[3] = {
+        { "murk_bridge_pool_off", offCfg, &offCap },
+        { "murk_bridge_pool_on", onCfg, &onCap },
+        { "murk_bridge_pool_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 3u))
+    {
+        return false;
+    }
+
+    const DiffMetrics litDiff = MeasureDiff(onCap, offCap, 0.08f, 0.42f, 0.36f, 0.86f);
+    const RoiMetrics litOn = MeasureRoi(onCap, 0.08f, 0.42f, 0.36f, 0.86f);
+    const RoiMetrics shadowOff = MeasureRoi(offCap, 0.60f, 0.42f, 0.90f, 0.86f);
+    const RoiMetrics shadowOn = MeasureRoi(onCap, 0.60f, 0.42f, 0.90f, 0.86f);
+    const RoiMetrics greyTrans = MeasureRoi(greyCap, 0.20f, 0.42f, 0.80f, 0.84f);
+
+    std::printf(
+        "Above-water bridge pool: litOnLum=%.4f lit(dB=%.4f dR=%.4f) shadow=(off=%.4f on=%.4f) greyGrad=%.5f\n",
+        litOn.meanLum, litDiff.dB, litDiff.dR, shadowOff.meanLum, shadowOn.meanLum, greyTrans.gradLum);
+
+    const bool shadowOk = shadowOn.meanLum <= shadowOff.meanLum + 0.08f;
+    const bool litOk = litOn.meanLum < 0.85f && litDiff.dB >= litDiff.dR;
+    const bool smoothOk = greyTrans.gradLum <= 0.045f;
+    if (!shadowOk || !litOk || !smoothOk)
+    {
+        std::fprintf(stderr, "FAIL: above-water wavy bridge pool murk regression failed\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                                            const std::string &shaderDir,
                                            TestWindow &win,
                                            uint32_t &outValidationErrors)
 {
     if (!VerifyDarkNoGlowMurk(shaderDir, win, outValidationErrors) ||
-        !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors))
+        !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors) ||
+        !VerifyAboveWaterBridgeShadowSmoothness(app))
     {
         return false;
     }
