@@ -75,6 +75,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int halfH = max((int)murkParams.dims.y, 1);
     const float2 hPos = (float2(tid) + 0.5) * 0.5 - 0.5;
     const int2 hCenter = clamp(int2(round(hPos)), int2(0, 0), int2(halfW - 1, halfH - 1));
+    const float4 centerGuide = g_murkGuideHalf.Load(int3(hCenter, 0));
+    const bool hasCenterOrigin = isfinite(centerGuide.w) && abs(centerGuide.w) > 0.05 &&
+                                 ((centerGuide.w < 0.0) == isAcid) && all(isfinite(centerGuide.xyz));
+
+    const float depthT = saturate((segLen - 0.5) / 3.5);
+    const float stride = lerp(1.0, 2.0, depthT);
+    const float depthSigma = lerp(0.22, 0.38, depthT);
+    const float spatialSigma = 1.35 * stride;
+    const float maxWorldR = lerp(0.65, 1.80, depthT);
 
     float4 accum = (float4)0.0;
     float weightSum = 0.0;
@@ -82,12 +91,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float bestScore = 1e30;
 
     [unroll]
-    for (int dy = -1; dy <= 1; dy++)
+    for (int dy = -2; dy <= 2; dy++)
     {
         [unroll]
-        for (int dx = -1; dx <= 1; dx++)
+        for (int dx = -2; dx <= 2; dx++)
         {
-            const int2 tapH = clamp(hCenter + int2(dx, dy), int2(0, 0), int2(halfW - 1, halfH - 1));
+            const int2 tapH = clamp(int2(round(hPos + float2(dx, dy) * stride)), int2(0, 0), int2(halfW - 1, halfH - 1));
             const float4 tapGuide = g_murkGuideHalf.Load(int3(tapH, 0));
             const float tapLen = abs(tapGuide.w);
             if (!isfinite(tapGuide.w) || tapLen <= 0.05 || (tapGuide.w < 0.0) != isAcid)
@@ -101,17 +110,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
 
-            const float relLen = abs(tapLen - segLen) / max(segLen, 0.25);
-            const float depthW = exp(-0.5 * (relLen / 0.18) * (relLen / 0.18));
+            const float relLen = abs(tapLen - segLen) / max(segLen, 0.35);
+            const float depthW = exp(-0.5 * (relLen / depthSigma) * (relLen / depthSigma));
             const float2 diff = float2(tapH) - hPos;
             const float spatialDist2 = dot(diff, diff);
-            const float spatialW = exp(-0.5 * spatialDist2 / (0.85 * 0.85));
-            const float w = spatialW * depthW;
+            const float spatialW = exp(-0.5 * spatialDist2 / (spatialSigma * spatialSigma));
+            float originW = 1.0;
+            if (hasCenterOrigin && all(isfinite(tapGuide.xyz)))
+            {
+                const float3 originDiff = tapGuide.xyz - centerGuide.xyz;
+                originW = exp(-0.5 * dot(originDiff, originDiff) / (maxWorldR * maxWorldR));
+            }
+            const float w = spatialW * depthW * originW;
 
             accum += tapCol * w;
             weightSum += w;
 
-            const float err = relLen + 0.05 * spatialDist2;
+            const float err = relLen + 0.04 * spatialDist2;
             if (err < bestScore)
             {
                 bestScore = err;

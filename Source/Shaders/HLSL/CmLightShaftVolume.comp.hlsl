@@ -31,6 +31,7 @@
 #include "LightShafts.hlsli"
 #include "UnderwaterAtmosphere.hlsli"
 #include "Light.hlsli"
+#include "WaterMurkCommon.hlsli"
 #include "BRDF.hlsli"
 #include "CloudShadowWorld.hlsli"
 #include "Q2LightGrid.hlsli"
@@ -1199,6 +1200,7 @@ void accumulateFroxelSun(const float3 position, inout float sh[4][3], out float3
 // one stochastic pick proportional to luminance (weight sum / picked weight keeps the estimate
 // unbiased), which the fog's temporal accumulation integrates, so the fallback costs one ray.
 void accumulateFroxelGridLights(const float3 position, const bool singleSample, const uint rngSeed,
+                                const bool softenLiquidCones, const float liquidDepthFrac,
                                 inout float sh[4][3])
 {
     const int gridCell = q2GetLightGridCell(position);
@@ -1224,8 +1226,16 @@ void accumulateFroxelGridLights(const float3 position, const bool singleSample, 
         }
 
         float memberPdf = 1.0;
-        const LightSample s = sampleLightNee(lightSources[li], position,
-                                             float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        LightSample s;
+        if (softenLiquidCones)
+        {
+            s = waterMurkSampleSoftLight(lightSources[li], position, float2(0.5, 0.5), float2(0.5, 0.5),
+                                         liquidDepthFrac, memberPdf);
+        }
+        else
+        {
+            s = sampleLightNee(lightSources[li], position, float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        }
         const float3 lDiff = s.position - position;
         const float dist2 = dot(lDiff, lDiff);
         const float softCoreReg = dist2 / (dist2 + 0.25);
@@ -1329,7 +1339,7 @@ bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim,
 
     float3 sunE;
     accumulateFroxelSun(position, sh, sunE);
-    accumulateFroxelGridLights(position, false, 0u, sh);
+    accumulateFroxelGridLights(position, false, 0u, false, 0.0, sh);
 
     for (uint band = 0u; band < 4u; band++)
     {
@@ -1928,7 +1938,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const bool singleSample = params.temporalEnabled != 0u && params.historyValid != 0u;
                 const uint rngSeed = shaftPcgHash((uint)cell.x + 7919u * (uint)cell.y +
                                                   104729u * (uint)cell.z + 31337u * globalUniform.frameId);
-                accumulateFroxelGridLights(evalPos, singleSample, rngSeed, lvSh);
+                accumulateFroxelGridLights(evalPos, singleSample, rngSeed, false, 0.0, lvSh);
                 const float3 fogSh0 = max(float3(lvSh[0][0], lvSh[0][1], lvSh[0][2]), (float3)0.0);
                 froxelIndirect = fogSh0 * 0.282095 * froxelBlendBase;
             }
@@ -1999,9 +2009,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         const bool singleSample = params.temporalEnabled != 0u && params.historyValid != 0u;
+        const float murkEvalDist = length(murkEvalPos - camPos);
         const uint murkRngSeed = shaftPcgHash((uint)cell.x + 7919u * (uint)cell.y +
                                               104729u * (uint)cell.z + 31337u * globalUniform.frameId);
-        accumulateFroxelGridLights(murkEvalPos, singleSample, murkRngSeed, murkSh);
+        accumulateFroxelGridLights(murkEvalPos, singleSample, murkRngSeed, true,
+                                   saturate(murkEvalDist / 3.0), murkSh);
 
         const bool isAcid = (globalUniform.cameraMediaType == MEDIA_TYPE_ACID);
         float3 murkEnv = q2TransparencyFroxelInScatter(murkSh, -toViewer, 0.22) * (isAcid ? 1.15 : 1.25);
@@ -2013,7 +2025,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         const float3 scatterAlbedo = underwaterMurkScatterAlbedo(
             globalUniform.cameraMediaType, globalUniform.waterColorAndDensity.rgb, murkIntensity);
-        const float murkEvalDist = length(murkEvalPos - camPos);
         const float3 mediaTrans = underwaterMediaTransmittance(globalUniform.cameraMediaType, murkEvalDist);
         murkInScatter = scatterAlbedo * murkEnv * mediaTrans * murkExtinct;
     }

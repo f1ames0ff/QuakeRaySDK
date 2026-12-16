@@ -17,6 +17,8 @@
 #ifndef WATER_MURK_COMMON_HLSLI_
 #define WATER_MURK_COMMON_HLSLI_
 
+#include "Media.hlsli"
+
 struct WaterMurkParams_BT
 {
     uint4 dims; // x = halfOddW, y = halfH, z = oddW, w = fullH
@@ -61,5 +63,68 @@ float3 waterMurkRecoverMediaExt(
     outActiveWaterColor = globalUniform.waterColorAndDensity.rgb;
     return -log(max(outActiveWaterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
 }
+
+#if defined(DESC_SET_LIGHT_SOURCES)
+void waterMurkSoftenCone(inout float cosInner, inout float cosOuter, const float depthFrac)
+{
+    if (!(cosOuter > 0.08))
+    {
+        return;
+    }
+
+    const float angOuter = acos(clamp(cosOuter, -1.0, 1.0));
+    const float angInner = acos(clamp(cosInner, -1.0, 1.0));
+    const float softOuter = min(angOuter + lerp(0.28, 0.56, saturate(depthFrac)), 1.48);
+    const float softInner = min(min(angInner, softOuter * 0.30), max(softOuter - 0.05, 0.0));
+    cosInner = cos(softInner);
+    cosOuter = cos(softOuter);
+}
+
+LightSample waterMurkSampleSoftLight(
+    const ShLightEncoded rawLight,
+    const float3         evalPos,
+    const float2         pointRnd,
+    const float2         memberRnd,
+    const float          depthFrac,
+    out float            outMemberPdf)
+{
+    ShLightEncoded soft = rawLight;
+    float origReach = 0.0;
+
+    if (soft.lightType == LIGHT_TYPE_SPOT)
+    {
+        waterMurkSoftenCone(soft.data_2.x, soft.data_2.y, depthFrac);
+    }
+    else if (soft.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    {
+        soft.projector = 0.0;
+        if (soft.coneCosOuter > 0.08)
+        {
+            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac);
+        }
+    }
+    else if (soft.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        soft.data_2.w = 0.0;
+        if (soft.coneCosOuter > 0.08)
+        {
+            waterMurkSoftenCone(soft.coneCosInner, soft.coneCosOuter, depthFrac);
+        }
+        origReach = soft.data_0.z;
+        if (origReach > 0.0)
+        {
+            soft.data_0.z = origReach * 1.15;
+        }
+    }
+
+    LightSample s = sampleLightNee(soft, evalPos, pointRnd, memberRnd, outMemberPdf);
+    if (origReach > 0.0 && s.dw > 0.0)
+    {
+        const float d = length(evalPos - s.position);
+        s.color *= smoothstep(origReach * 1.15, origReach * 0.65, d);
+    }
+    return s;
+}
+#endif
 
 #endif

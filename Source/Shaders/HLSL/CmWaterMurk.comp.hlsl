@@ -130,8 +130,72 @@ bool waterMurkSunVisible(const float3 origin, const float3 toSun, const float ma
     return !usesSky;
 }
 
-float3 waterMurkSampleStepLighting(
+float waterMurkTraceOpaqueDist(const float3 origin, const float3 dir, const float maxDistance)
+{
+    if (!(maxDistance > 5e-4))
+    {
+        return maxDistance;
+    }
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayDesc rayDesc;
+    rayDesc.Origin = origin;
+    rayDesc.Direction = dir;
+    rayDesc.TMin = 2.5e-4;
+    rayDesc.TMax = maxDistance;
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, waterMurkShadowMask(), rayDesc);
+
+    while (query.Proceed())
+    {
+    }
+
+    return (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? query.CommittedRayT() : maxDistance;
+}
+
+float3 waterMurkDiffuseStepPos(
     const float3 stepPos,
+    const float3 segOrigin,
+    const float3 worldUp,
+    const float  tSample,
+    const bool   isAcid,
+    inout uint   rng)
+{
+    const float diffR = isAcid
+        ? clamp(0.14 + 0.24 * tSample, 0.14, 0.85)
+        : clamp(0.18 + 0.34 * tSample, 0.18, 1.25);
+    const float z = 2.0 * waterMurkRand01(rng) - 1.0;
+    const float phi = 6.2831853 * waterMurkRand01(rng);
+    const float rxy = sqrt(max(1.0 - z * z, 0.0));
+    const float3 jDir = float3(rxy * cos(phi), rxy * sin(phi), z);
+    const float r = diffR * 0.5 * (waterMurkRand01(rng) + waterMurkRand01(rng));
+    float3 offset = jDir * r;
+
+    const float upStep = dot(stepPos - segOrigin, worldUp);
+    if (upStep < -0.02)
+    {
+        const float maxUpDelta = max(-0.04 - upStep, 0.0);
+        const float upOff = dot(offset, worldUp);
+        if (upOff > maxUpDelta)
+        {
+            offset -= worldUp * (upOff - maxUpDelta);
+        }
+    }
+
+    const float offLen = length(offset);
+    if (!(offLen > 1e-4))
+    {
+        return stepPos;
+    }
+
+    const float3 offDir = offset / offLen;
+    const float hitDist = waterMurkTraceOpaqueDist(stepPos, offDir, offLen);
+    const float safeLen = (hitDist < offLen) ? max(hitDist - 0.06, 0.0) : offLen;
+    return stepPos + offDir * safeLen;
+}
+
+float3 waterMurkSampleStepLighting(
+    const float3 litPos,
+    const float  depthFrac,
     const float  msGain,
     inout uint   rng)
 {
@@ -141,7 +205,7 @@ float3 waterMurkSampleStepLighting(
     if (globalUniform.lightVolumeParams.x > 0.5)
     {
         float lvSh[4][3];
-        if (q2SampleLightVolumeShChebyshev(stepPos, lvSh))
+        if (q2SampleLightVolumeShChebyshev(litPos, lvSh))
         {
             lEnv += max(float3(lvSh[0][0], lvSh[0][1], lvSh[0][2]), (float3)0.0) * 0.282095;
         }
@@ -151,16 +215,16 @@ float3 waterMurkSampleStepLighting(
     {
         const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
         const float2 sunRnd = float2(waterMurkRand01(rng), waterMurkRand01(rng));
-        const LightSample sunSample = sampleDirectionalLight(sun, stepPos, sunRnd);
-        const float3 diff = sunSample.position - stepPos;
+        const LightSample sunSample = sampleDirectionalLight(sun, litPos, sunRnd);
+        const float3 diff = sunSample.position - litPos;
         const float dist = length(diff);
         if (dist > 1e-5 && sunSample.dw > 0.0 && (getLuminance(sunSample.color) * sunSample.dw) > 1e-6)
         {
             const float3 toSun = diff / dist;
-            if (waterMurkSunVisible(stepPos, toSun, dist))
+            if (waterMurkSunVisible(litPos, toSun, dist))
             {
 #ifdef DESC_SET_CLOUD_SHADOW
-                const float cloudTrans = getCloudSunTransmittance(stepPos, toSun, true);
+                const float cloudTrans = getCloudSunTransmittance(litPos, toSun, true);
 #else
                 const float cloudTrans = 1.0;
 #endif
@@ -171,14 +235,14 @@ float3 waterMurkSampleStepLighting(
 
     if (globalUniform.lightCount > 0u)
     {
-        const int gridCell = q2GetLightGridCell(stepPos);
+        const int gridCell = q2GetLightGridCell(litPos);
         const uint gridCount = q2GetLightGridCount(gridCell);
         if (gridCount > 0u)
         {
             const uint count = min(gridCount, 12u);
             float weightSum = 0.0;
             float selWeight = 0.0;
-            float3 selPos = stepPos;
+            float3 selPos = litPos;
             float3 selRad = (float3)0.0;
 
             for (uint i = 0u; i < count; i++)
@@ -194,8 +258,9 @@ float3 waterMurkSampleStepLighting(
                 const float2 pointRnd = float2(waterMurkRand01(rng), waterMurkRand01(rng));
                 const float2 memberRnd = float2(waterMurkRand01(rng), waterMurkRand01(rng));
                 float memberPdf = 1.0;
-                const LightSample s = sampleLightNee(lightSources[li], stepPos, pointRnd, memberRnd, memberPdf);
-                const float3 lDiff = s.position - stepPos;
+                const LightSample s = waterMurkSampleSoftLight(
+                    lightSources[li], litPos, pointRnd, memberRnd, depthFrac, memberPdf);
+                const float3 lDiff = s.position - litPos;
                 const float dist2 = dot(lDiff, lDiff);
                 const float softCoreReg = dist2 / (dist2 + 0.25);
                 const float dw = (memberPdf > 1e-6 ? (s.dw / memberPdf) : 0.0) * softCoreReg;
@@ -220,12 +285,12 @@ float3 waterMurkSampleStepLighting(
 
             if (selWeight > 1e-6 && weightSum > 1e-6)
             {
-                const float3 diff = selPos - stepPos;
+                const float3 diff = selPos - litPos;
                 const float dist = length(diff);
                 if (dist > 1e-5)
                 {
                     const float3 toLight = diff / dist;
-                    if (waterMurkShadowVisible(stepPos, toLight, dist))
+                    if (waterMurkShadowVisible(litPos, toLight, dist))
                     {
                         lEnv += selRad * ((weightSum / selWeight) * inv4Pi);
                     }
@@ -456,7 +521,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float4 prevColor = (float4)0.0;
     const bool hasHistory = waterMurkReprojectHistory(segOrigin, segLen, isAcid, prevColor);
-    const int stepCount = hasHistory ? 2 : 4;
+    const int stepCount = hasHistory ? 3 : 4;
 
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     const float3 mediaExt = waterMurkRecoverMediaExt(media, entryT, exitT, segLen, activeWaterColor);
@@ -472,7 +537,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float msGain = isAcid ? 1.55 : 1.30;
     const float maxAlpha = isAcid ? 0.72 : 0.58;
 
-    uint rng = waterMurkPcgHash((uint)tid.x + 1973u * (uint)tid.y + 9277u * murkParams.meta.z);
+    uint rng = waterMurkPcgHash((uint)tid.x ^ waterMurkPcgHash((uint)tid.y ^ waterMurkPcgHash(murkParams.meta.z * 747796405u + 1u)));
     const float dt = (effEnd - tStart) / (float)stepCount;
     float3 accumRgb = (float3)0.0;
     float3 mediaTrans = exp(-tStart * mediaExt);
@@ -488,7 +553,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float sigma = baseSigma * nearFade * lerp(0.86, 1.14, turb) * saturate(murkIntensity);
         if (sigma > 1e-5)
         {
-            const float3 lEnv = waterMurkSampleStepLighting(stepPos, msGain, rng);
+            const float depthFrac = saturate(tSample / 3.0);
+            const float3 litPos = waterMurkDiffuseStepPos(stepPos, segOrigin, worldUp, tSample, isAcid, rng);
+            const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, msGain, rng);
             const float3 totalExt = mediaExt + (float3)sigma;
             const float3 stepWeight = ((float3)sigma / max(totalExt, (float3)1e-4)) *
                 ((float3)1.0 - exp(-totalExt * dt));
@@ -516,7 +583,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float prevLum = getLuminance(prevColor.rgb);
         const bool flashDelta = abs(curLum - prevLum) > 0.08 &&
             (curLum > prevLum * 3.5 || prevLum > curLum * 3.5);
-        const float blendW = flashDelta ? 0.45 : 0.86;
+        const float blendW = flashDelta ? 0.45 : 0.90;
         result = lerp(curVal, prevColor, blendW);
     }
 

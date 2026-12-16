@@ -842,6 +842,7 @@ struct RenderConfig
     float murkDensity = 1.0f;
     bool disableLights = false;
     bool froxelsEnabled = false;
+    bool spotConeOnly = false;
 };
 
 class WaterCausticsSmokeApp
@@ -1207,6 +1208,20 @@ private:
                Check(qrUploadSphericalLight(m_instance, &corridorLamp), "upload corridor lamp");
     }
 
+    bool UploadSpotConeLight()
+    {
+        QrSpotLightUploadInfo spot = {};
+        spot.uniqueID = 111u;
+        spot.color = { 42.0f, 40.0f, 36.0f };
+        spot.position = { 32.0f, 0.0f, 2.2f };
+        spot.direction = { 0.0f, 0.0f, -1.0f };
+        spot.radius = 0.05f;
+        spot.angleInner = 0.22f;
+        spot.angleOuter = 0.28f;
+        spot.lightShafts = QR_FALSE;
+        return Check(qrUploadSpotLight(m_instance, &spot), "upload spot cone");
+    }
+
     bool PumpFrames(const RenderConfig &cfg, uint32_t count, const QrDrawFrameRenderResolutionParams *pOverrideRes)
     {
         for (uint32_t i = 0u; i < count; i++)
@@ -1248,7 +1263,7 @@ private:
             res.customRenderSize = { kWidth, kHeight };
         }
 
-        const float skyScale = cfg.disableLights ? 0.0f : 1.0f;
+        const float skyScale = (cfg.disableLights || cfg.spotConeOnly) ? 0.0f : 1.0f;
         QrDrawFrameSkyParams sky = {};
         sky.skyType = QR_SKY_TYPE_COLOR;
         sky.skyColorDefault = { 0.10f * skyScale, 0.14f * skyScale, 0.22f * skyScale };
@@ -1366,7 +1381,14 @@ private:
         draw.pIlluminationParams = &illum;
         draw.postEffectParams = postFx;
 
-        if (!cfg.disableLights && !UploadLights(cfg.radialTorchScale))
+        if (cfg.spotConeOnly)
+        {
+            if (!UploadSpotConeLight())
+            {
+                return false;
+            }
+        }
+        else if (!cfg.disableLights && !UploadLights(cfg.radialTorchScale))
         {
             return false;
         }
@@ -2335,6 +2357,51 @@ bool VerifyVerticalJumpStability(WaterCausticsSmokeApp &app)
     return true;
 }
 
+bool VerifyAboveWaterSpotConeSmoothness(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg = SunUnderwaterConfig(1.0f, false);
+    offCfg.causticsEnabled = false;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.spotConeOnly = true;
+    offCfg.warmupFrames = 10u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.25f;
+    onCfg.murkDensity = 1.15f;
+
+    RenderConfig greyCfg = onCfg;
+    greyCfg.fixedAlbedo = 0.45f;
+
+    FrameCapture offCap, onCap, greyCap;
+    const ShotCaptureSpec specs[3] = {
+        { "murk_spot_cone_off", offCfg, &offCap },
+        { "murk_spot_cone_on", onCfg, &onCap },
+        { "murk_spot_cone_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 3u))
+    {
+        return false;
+    }
+
+    const DiffMetrics centerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.28f, 0.68f, 0.62f);
+    const DiffMetrics outerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.32f, 0.44f, 0.58f);
+    const RoiMetrics greyRoi = MeasureRoi(greyCap, 0.30f, 0.25f, 0.72f, 0.65f);
+    std::printf("Spot cone smoothness: center(meanAbs=%.4f dB=%.4f dR=%.4f) outer(dB=%.4f dR=%.4f) greyGrad=%.5f\n",
+                centerDiff.meanAbs, centerDiff.dB, centerDiff.dR, outerDiff.dB, outerDiff.dR, greyRoi.gradLum);
+
+    const bool centerOk = centerDiff.meanAbs > 0.004f && centerDiff.dB > centerDiff.dR;
+    const bool haloOk = outerDiff.dB > 0.002f && outerDiff.dB > outerDiff.dR;
+    const bool smoothOk = greyRoi.gradLum <= 0.030f;
+    if (!centerOk || !haloOk || !smoothOk)
+    {
+        std::fprintf(stderr, "FAIL: spotlight cone transition in liquid murk is too sharp or missing halo\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                                            const std::string &shaderDir,
                                            TestWindow &win,
@@ -2344,7 +2411,8 @@ bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
         !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors) ||
         !VerifyAboveWaterBridgeShadowSmoothness(app) ||
         !VerifyParapetOcclusionInvariance(app) ||
-        !VerifyVerticalJumpStability(app))
+        !VerifyVerticalJumpStability(app) ||
+        !VerifyAboveWaterSpotConeSmoothness(app))
     {
         return false;
     }
