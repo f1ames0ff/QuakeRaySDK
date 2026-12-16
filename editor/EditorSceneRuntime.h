@@ -58,6 +58,7 @@ struct EditorLevelApplyResult
     bool hasEffects = false;
     bool hasLocalVolumes = false;
     bool hasOverlays = false;
+    bool hasSurfaces = false;
     bool replacedStandardLights = false;
     // Sprite emitters created on load for map FX markers that had none in the file.
     size_t generatedMarkerEffects = 0;
@@ -112,6 +113,8 @@ public:
     EditorOverlayLevelState overlayState;
     bool hasSavedOverlays = false;
     std::vector<EditorAuthoredDecalMesh> authoredDecalMeshes;
+    EditorSurfaceLevelState surfaceState;
+    bool hasSavedSurfaces = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
@@ -232,6 +235,13 @@ public:
     size_t BaseOverlaySurfaceCount() const;
     void RebuildAuthoredDecalCache();
     void ClearOverlayRuntimeState();
+    void RebuildSurfaceMask();
+    void ClearSurfaceRuntimeState();
+    bool IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsIslandRenderEnabled(size_t islandIndex) const;
+    bool IsIslandDtalEnabled(size_t islandIndex) const;
+    bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
     const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
                                                        const EditorAssetSource &assets,
                                                        const uint8_t *palette768 = nullptr,
@@ -288,7 +298,7 @@ private:
     };
 
     std::vector<uint32_t> CollectForceRasterizedAliasInstances() const;
-    TracedUploadSlice PartitionSurfaceForUpload(const EditorSurface &surface,
+    TracedUploadSlice PartitionSurfaceForUpload(size_t surfaceIndex, const EditorSurface &surface,
                                                 const EditorMaterialParams &params,
                                                 QrMaterial material,
                                                 std::vector<QrVertex> &tracedVertsScratch,
@@ -389,6 +399,8 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    std::vector<std::vector<uint8_t>> m_faceRenderMask;
+    std::vector<std::vector<uint8_t>> m_faceDtalMask;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;
     size_t m_baseAliasInstanceCount = 0;

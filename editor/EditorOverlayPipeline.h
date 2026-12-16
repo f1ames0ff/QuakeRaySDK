@@ -42,12 +42,30 @@ enum class EditorOverlayVisibility : uint8_t
     Deleted = 3,
 };
 
+struct EditorOverlayGroup
+{
+    std::string name;
+    bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
+
+    bool operator==(const EditorOverlayGroup &) const = default;
+};
+
 struct EditorOverlayInstanceOverride
 {
     std::string key;
     std::string shaderName;
     float origin[3] = {};
     bool hasOrigin = false;
+    std::string group;
+    bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
     EditorOverlayVisibility visibility = EditorOverlayVisibility::Inherit;
     bool hasCategoryOverride = false;
     EditorOverlayCategory categoryOverride = EditorOverlayCategory::Decal;
@@ -64,6 +82,7 @@ struct EditorAuthoredDecal
 {
     std::string name;
     std::string texture;
+    std::string group;
     EditorOverlayCategory category = EditorOverlayCategory::Decal;
     float origin[3] = {};
     float normal[3] = { 0.0f, 0.0f, 1.0f };
@@ -79,6 +98,10 @@ struct EditorAuthoredDecal
     bool clipToSurface = true;
     bool twoSided = false;
     bool enabled = true;
+    bool allowEmissive = true;
+    bool hasColor = false;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float emissiveScale = 1.0f;
 
     bool operator==(const EditorAuthoredDecal &) const = default;
 };
@@ -86,6 +109,7 @@ struct EditorAuthoredDecal
 struct EditorOverlayLevelState
 {
     std::array<bool, size_t(EditorOverlayCategory::Count)> hiddenCategories = {};
+    std::vector<EditorOverlayGroup> groups;
     std::vector<EditorOverlayInstanceOverride> overrides;
     std::vector<EditorAuthoredDecal> authoredDecals;
 
@@ -98,6 +122,12 @@ struct EditorResolvedOverlayState
     EditorOverlayCategory category = EditorOverlayCategory::Decal;
     EditorOverlayVisibility visibility = EditorOverlayVisibility::Inherit;
     bool effectiveVisible = true;
+    bool enabled = true;
+    bool effectiveAllowEmissive = true;
+    float effectiveColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasEffectiveColor = false;
+    float effectiveEmissiveScale = 1.0f;
+    std::string groupName;
     float opacity = 1.0f;
     EditorOverlayBlendMode blendMode = EditorOverlayBlendMode::Inherit;
     float normalOffset = 0.0f;
@@ -180,6 +210,8 @@ struct EditorOverlayUploadInput
     float colorScale = 1.0f;
     float alphaScale = 1.0f;
     float emissiveScale = 1.0f;
+    float tintColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool allowEmissive = true;
     int32_t explicitEmissiveStage = -1;
     uint32_t disabledStagesMask = 0;
     size_t overlaySurfaceIndex = (std::numeric_limits<size_t>::max)();
@@ -300,9 +332,14 @@ std::vector<int32_t> MatchEditorOverlayOverrides(
     const EditorScene &scene, const std::vector<EditorOverlayInstanceOverride> &overrides,
     size_t maxOverlayCount = (std::numeric_limits<size_t>::max)());
 
+int32_t FindEditorOverlayGroupIndex(const EditorOverlayLevelState &state, std::string_view name);
+
 EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
     const EditorScene &scene, const EditorOverlayLevelState &state, size_t instanceIndex,
     int32_t matchedOverrideIndex = -2);
+
+EditorResolvedOverlayState ResolveEditorAuthoredDecalState(const EditorOverlayLevelState &state,
+                                                           size_t decalIndex);
 
 EditorOverlayInstanceOverride &GetOrCreateEditorOverlayOverride(const EditorScene &scene,
                                                                 EditorOverlayLevelState &state,

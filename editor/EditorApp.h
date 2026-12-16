@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <qray/qray.h>
@@ -779,6 +780,14 @@ private:
     void FocusSelectedOverlayOrDecal();
     void ResetActiveOverlaysTab();
     void MarkOverlaysEdited(bool needsStaticReupload = false);
+    void ClearSurfaceSelection();
+    void CommitSurfaceMarqueeSelection();
+    void MarkSurfacesEdited();
+    void ToggleHideSelectedSurfaces();
+    void DisableSelectedSurfaces();
+    void FocusSelectedSurface();
+    void DrawMaterialSelectedSurfaceCard();
+    void DrawMaterialSurfacesAndGroupsTab();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
     QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
@@ -1351,6 +1360,38 @@ private:
     bool m_overlaysChanged = false;
     bool m_overlaysNeedStaticReupload = false;
     EditorOverlayLevelState m_baselineOverlayState;
+
+    EditorSurfaceTargetGranularity m_surfacePickGranularity =
+        EditorSurfaceTargetGranularity::Island;
+    bool m_surfaceShowDisabled = false;
+    std::vector<int32_t> m_selectedSurfaceIslands;
+    std::vector<std::pair<int32_t, int32_t>> m_selectedSurfaceFaces;
+    bool m_surfacesChanged = false;
+    EditorSurfaceLevelState m_baselineSurfaceState;
+
+    int32_t m_matStatusFilter = 0;
+    bool m_matEmissiveOnly = false;
+    bool m_matModifiedOnly = false;
+    int32_t m_matColorFilter = 0;
+    int32_t m_surfaceStatusFilter = 0;
+    int32_t m_surfaceGroupFilter = 0;
+    char m_surfaceSearch[64] = {};
+    char m_newSurfaceGroupName[64] = {};
+    int32_t m_selectedSurfaceGroup = -1;
+
+    int32_t m_lightStatusFilter = 0;
+    int32_t m_lightColorFilter = 0;
+    int32_t m_lightKindFilter = 0;
+    char m_lightSearch[64] = {};
+
+    int32_t m_overlayStatusFilter = 0;
+    int32_t m_overlayGroupFilter = 0;
+    int32_t m_overlayColorFilter = 0;
+    char m_newOverlayGroupName[64] = {};
+    int32_t m_selectedOverlayGroup = -1;
+
+    int32_t m_effectsStatusFilter = 0;
+    int32_t m_decorStatusFilter = 0;
 
     EditorUndoHistory m_undoHistory;
     int32_t m_pendingUndoDelta = 0;

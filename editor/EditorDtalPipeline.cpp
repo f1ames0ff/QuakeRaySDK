@@ -505,6 +505,7 @@ struct DtalCollectState
     EditorDtalBuildCounts &counts;
     std::vector<AliasInstanceGroup> &aliasGroups;
     std::unordered_map<uint32_t, size_t> &aliasGroupIndex;
+    const std::function<bool(size_t, size_t)> *isFaceDtalEnabled = nullptr;
 };
 
 bool IsLevelLightModelTexture(const std::string &textureName)
@@ -1573,6 +1574,11 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
 
     for (size_t faceIndex = 0; faceIndex < surface.faces.size(); faceIndex++)
     {
+        if (state.isFaceDtalEnabled != nullptr && *state.isFaceDtalEnabled &&
+            !(*state.isFaceDtalEnabled)(surfaceIndex, faceIndex))
+        {
+            continue;
+        }
         const EditorSurfaceFace &face = surface.faces[faceIndex];
         if (!IsDtalAliasModelFace(spec, face))
         {
@@ -2257,7 +2263,7 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
 
     DtalCollectState collectState{
         ctx.scene, ctx.out.emissiveLights, ctx.proxyBases, ctx.out.counts, ctx.aliasGroups,
-        ctx.aliasGroupIndex,
+        ctx.aliasGroupIndex, &ctx.lookup.isFaceDtalEnabled,
     };
     AppendSurfaceEmissiveFaces(spec, surfaceIndex, surface, collectState);
 }

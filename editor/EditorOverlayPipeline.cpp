@@ -829,6 +829,10 @@ bool ShouldAddScreenEmissionToOverlayStage(const EditorOverlayUploadInput &input
                                            const EditorOverlayStage &stage,
                                            const OverlayStageBlendState &blend)
 {
+    if (!input.allowEmissive)
+    {
+        return false;
+    }
     const bool waveNotDim = stage.rgbWave == EditorWaveType::None ||
                             (stage.rgbWaveBase + std::fabs(stage.rgbWaveAmplitude)) > 0.35f;
     if (input.explicitEmissiveStage >= 0)
@@ -892,7 +896,8 @@ const std::string &ResolveOverlayStageTextureName(const EditorOverlayUploadInput
 bool ShouldUploadDynamicEmissiveStage(const EditorOverlayUploadInput &input, bool addScreenEmission,
                                       float rgbScale)
 {
-    if (input.overlaySurfaceIndex == (std::numeric_limits<size_t>::max)() || input.isDtalLight ||
+    if (!input.allowEmissive ||
+        input.overlaySurfaceIndex == (std::numeric_limits<size_t>::max)() || input.isDtalLight ||
         !addScreenEmission || input.emissiveScale <= 1.0e-4f || rgbScale <= 1.0e-4f)
     {
         return false;
@@ -958,6 +963,15 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
                                          rayVerts, rayIndices);
     }
 
+    const float tr = std::max(0.0f, input.tintColor[0]);
+    const float tg = std::max(0.0f, input.tintColor[1]);
+    const float tb = std::max(0.0f, input.tintColor[2]);
+    const float maxTint = std::max({ tr, tg, tb });
+    if (maxTint <= 1.0e-4f)
+    {
+        return;
+    }
+
     const float emissionScale = std::max(0.0f, rgbScale);
     QrGeometryUploadInfo info = {};
     info.uniqueID =
@@ -972,12 +986,12 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
     info.pVertices = rayVerts.data();
     info.indexCount = uint32_t(rayIndices.size());
     info.pIndices = rayIndices.data();
-    info.layerColors[0] = { emissionScale, emissionScale, emissionScale, 1.0f };
+    info.layerColors[0] = { emissionScale * tr, emissionScale * tg, emissionScale * tb, 1.0f };
     info.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     info.texCoordScale[0] = 1.0f;
     info.texCoordScale[1] = 1.0f;
     info.defaultRoughness = kEditorDefaultRoughness;
-    info.defaultEmission = std::clamp(emissionScale, 0.0f, 1.0f);
+    info.defaultEmission = std::clamp(emissionScale * maxTint, 0.0f, 1.0f);
     info.geomMaterial.layerMaterials[0] = material;
     info.transform.matrix[0][0] = 1.0f;
     info.transform.matrix[1][1] = 1.0f;
@@ -1058,11 +1072,21 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
     info.transform.matrix[2][2] = 1.0f;
     if (blend.useDarkenStrength)
     {
-        info.color = { effectiveAlpha, effectiveAlpha, effectiveAlpha, 1.0f };
+        info.color = {
+            effectiveAlpha * std::max(0.0f, input.tintColor[0]),
+            effectiveAlpha * std::max(0.0f, input.tintColor[1]),
+            effectiveAlpha * std::max(0.0f, input.tintColor[2]),
+            1.0f,
+        };
     }
     else
     {
-        info.color = { rgbScale, rgbScale, rgbScale, effectiveAlpha };
+        info.color = {
+            rgbScale * std::max(0.0f, input.tintColor[0]),
+            rgbScale * std::max(0.0f, input.tintColor[1]),
+            rgbScale * std::max(0.0f, input.tintColor[2]),
+            effectiveAlpha,
+        };
     }
     info.texCoordScale[0] = 1.0f;
     info.texCoordScale[1] = 1.0f;
@@ -1782,10 +1806,15 @@ void UploadSingleAuthoredDecal(QrInstance instance, const EditorOverlaySceneUplo
     stage.additive = (decal.blendMode == EditorOverlayBlendMode::Additive);
     const std::vector<EditorOverlayStage> stages = { stage };
 
+    const EditorResolvedOverlayState resolved =
+        ResolveEditorAuthoredDecalState(*options.overlayState, decalIdx);
     EditorOverlayUploadInput input;
     input.twoSided = decal.twoSided;
     input.colorScale = colorScale;
     input.alphaScale = std::clamp(decal.opacity, 0.0f, 1.0f);
+    input.emissiveScale = resolved.effectiveEmissiveScale;
+    std::copy_n(resolved.effectiveColor, 3, input.tintColor);
+    input.allowEmissive = resolved.effectiveAllowEmissive;
     input.firstStage = 0u;
     input.endStage = 1u;
     input.stages = &stages;
@@ -1819,7 +1848,9 @@ void UploadAuthoredDecalOverlays(QrInstance instance,
     {
         const EditorAuthoredDecal &decal = decals[i];
         const EditorAuthoredDecalMesh &mesh = meshes[i];
-        if (!decal.enabled || decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
+        const EditorResolvedOverlayState resolved =
+            ResolveEditorAuthoredDecalState(*options.overlayState, i);
+        if (!resolved.effectiveVisible || decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
             decal.texture.empty() || !mesh.valid || mesh.vertices.empty() || mesh.indices.empty())
         {
             continue;
@@ -1871,6 +1902,11 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
     }
 
     EditorResolvedOverlayState resolved;
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
+        resolved.hasEffectiveColor = true;
+    }
     if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
     {
         const int32_t matchedOv =
@@ -1888,7 +1924,9 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
                                                              *ctx.deformedIndices);
     input.colorScale = scale.colorScale;
     input.alphaScale = scale.alphaScale * resolved.opacity;
-    input.emissiveScale = scale.emissiveScale;
+    input.emissiveScale = scale.emissiveScale * resolved.effectiveEmissiveScale;
+    std::copy_n(resolved.effectiveColor, 3, input.tintColor);
+    input.allowEmissive = resolved.effectiveAllowEmissive;
     input.explicitEmissiveStage = scale.explicitEmissiveStage;
     input.disabledStagesMask = scale.disabledStagesMask;
     input.suppressEnvironmentStages = scale.suppressEnvironmentStages;
@@ -2163,6 +2201,11 @@ void WeldVertexAgainstNeighbors(const EditorOverlaySurface &src, const SpatialVe
                 }
                 for (const SpatialGridVertEntry &entry : it->second)
                 {
+                    if ((src.vertices[vertIdx].packedColor & 0x00FFFFFFu) !=
+                        (src.vertices[entry.vertIdx].packedColor & 0x00FFFFFFu))
+                    {
+                        continue;
+                    }
                     const float *q = src.vertices[entry.vertIdx].position;
                     const float ddx = p[0] - q[0];
                     const float ddy = p[1] - q[1];
@@ -2387,6 +2430,8 @@ EditorOverlaySurface BuildSplitSurfaceComponent(const EditorOverlaySurface &src,
     dst.category = resolvedCat;
     dst.hasExplicitCategory = src.hasExplicitCategory;
     dst.instanceTag = src.instanceTag;
+    dst.hasInstanceColor = src.hasInstanceColor;
+    std::copy_n(src.instanceColor, 3, dst.instanceColor);
 
     std::unordered_map<uint32_t, uint32_t> remap;
     remap.reserve(triList.size() * 3u);
@@ -2428,6 +2473,18 @@ void AssignUniqueOverlayInstanceKeys(std::vector<EditorOverlaySurface> &surfaces
                           static_cast<long long>(std::llround(surf.center[1])),
                           static_cast<long long>(std::llround(surf.center[2])));
             baseKey = normShader + "@" + coordBuf;
+        }
+        if (surf.hasInstanceColor)
+        {
+            const uint32_t r =
+                uint32_t(std::clamp(std::lround(surf.instanceColor[0] * 255.0f), 0l, 255l));
+            const uint32_t g =
+                uint32_t(std::clamp(std::lround(surf.instanceColor[1] * 255.0f), 0l, 255l));
+            const uint32_t b =
+                uint32_t(std::clamp(std::lround(surf.instanceColor[2] * 255.0f), 0l, 255l));
+            char colBuf[16] = {};
+            std::snprintf(colBuf, sizeof(colBuf), "@c%02x%02x%02x", r, g, b);
+            baseKey += colBuf;
         }
         const uint32_t count = ++keyCounts[baseKey];
         surf.instanceKey =
@@ -3185,6 +3242,30 @@ void ParseHiddenCategoriesInline(std::string_view val, EditorOverlayLevelState &
     }
 }
 
+void ApplyOverlayGroupField(std::string_view key, std::string_view val, EditorOverlayGroup &grp)
+{
+    if (key == "name")
+    {
+        grp.name = StripYamlInlineComment(val);
+    }
+    else if (key == "enabled")
+    {
+        grp.enabled = ParseOverlayBool(val, grp.enabled);
+    }
+    else if (key == "emissive")
+    {
+        grp.allowEmissive = ParseOverlayBool(val, grp.allowEmissive);
+    }
+    else if (key == "color")
+    {
+        grp.hasColor = ParseOverlayVec3(val, grp.color);
+    }
+    else if (key == "emissive_scale")
+    {
+        grp.emissiveScale = std::clamp(ParseOverlayFloat(val, grp.emissiveScale), 0.0f, 32.0f);
+    }
+}
+
 void ApplyOverlayOverrideField(std::string_view key, std::string_view val,
                                EditorOverlayInstanceOverride &ov)
 {
@@ -3199,6 +3280,26 @@ void ApplyOverlayOverrideField(std::string_view key, std::string_view val,
     else if (key == "origin")
     {
         ov.hasOrigin = ParseOverlayVec3(val, ov.origin);
+    }
+    else if (key == "group")
+    {
+        ov.group = StripYamlInlineComment(val);
+    }
+    else if (key == "enabled")
+    {
+        ov.enabled = ParseOverlayBool(val, ov.enabled);
+    }
+    else if (key == "emissive")
+    {
+        ov.allowEmissive = ParseOverlayBool(val, ov.allowEmissive);
+    }
+    else if (key == "color")
+    {
+        ov.hasColor = ParseOverlayVec3(val, ov.color);
+    }
+    else if (key == "emissive_scale")
+    {
+        ov.emissiveScale = std::clamp(ParseOverlayFloat(val, ov.emissiveScale), 0.0f, 32.0f);
     }
     else if (key == "visibility")
     {
@@ -3307,6 +3408,22 @@ void ApplyAuthoredDecalStyleField(std::string_view key, std::string_view val,
     {
         dec.enabled = ParseOverlayBool(val, dec.enabled);
     }
+    else if (key == "group")
+    {
+        dec.group = StripYamlInlineComment(val);
+    }
+    else if (key == "emissive")
+    {
+        dec.allowEmissive = ParseOverlayBool(val, dec.allowEmissive);
+    }
+    else if (key == "color")
+    {
+        dec.hasColor = ParseOverlayVec3(val, dec.color);
+    }
+    else if (key == "emissive_scale")
+    {
+        dec.emissiveScale = std::clamp(ParseOverlayFloat(val, dec.emissiveScale), 0.0f, 32.0f);
+    }
 }
 
 void ApplyAuthoredDecalField(std::string_view key, std::string_view val, EditorAuthoredDecal &dec)
@@ -3319,6 +3436,7 @@ enum class OverlayParseSection : uint8_t
 {
     None = 0,
     HiddenCategories,
+    Groups,
     Overrides,
     Authored,
 };
@@ -3338,6 +3456,10 @@ bool TrySwitchOverlayParseSection(const std::string &trimmed, OverlayParseSectio
     {
         section = OverlayParseSection::HiddenCategories;
         ParseHiddenCategoriesInline(val, outState);
+    }
+    else if (key == "groups")
+    {
+        section = OverlayParseSection::Groups;
     }
     else if (key == "overrides")
     {
@@ -3371,7 +3493,11 @@ void ParseOverlaySectionItemLine(const std::string &trimmed, OverlayParseSection
     std::string body = trimmed;
     if (body.rfind("- ", 0u) == 0u)
     {
-        if (section == OverlayParseSection::Overrides)
+        if (section == OverlayParseSection::Groups)
+        {
+            outState.groups.emplace_back();
+        }
+        else if (section == OverlayParseSection::Overrides)
         {
             outState.overrides.emplace_back();
         }
@@ -3389,7 +3515,11 @@ void ParseOverlaySectionItemLine(const std::string &trimmed, OverlayParseSection
     }
     const std::string key = LowercaseAscii(TrimOverlayAscii(std::string_view(body).substr(0, colon)));
     const std::string_view val = std::string_view(body).substr(colon + 1u);
-    if (section == OverlayParseSection::Overrides && !outState.overrides.empty())
+    if (section == OverlayParseSection::Groups && !outState.groups.empty())
+    {
+        ApplyOverlayGroupField(key, val, outState.groups.back());
+    }
+    else if (section == OverlayParseSection::Overrides && !outState.overrides.empty())
     {
         ApplyOverlayOverrideField(key, val, outState.overrides.back());
     }
@@ -3661,7 +3791,9 @@ bool ParseEditorOverlayVisibility(std::string_view text, EditorOverlayVisibility
 
 bool EditorOverlayInstanceOverride::IsIdentity() const
 {
-    return visibility == EditorOverlayVisibility::Inherit && !hasCategoryOverride &&
+    return group.empty() && enabled && allowEmissive && !hasColor &&
+           std::fabs(emissiveScale - 1.0f) < 1.0e-4f &&
+           visibility == EditorOverlayVisibility::Inherit && !hasCategoryOverride &&
            std::fabs(opacity - 1.0f) < 1.0e-4f && blendMode == EditorOverlayBlendMode::Inherit &&
            std::fabs(normalOffset) < 1.0e-4f && !promoteToTraced;
 }
@@ -3675,7 +3807,7 @@ bool EditorOverlayLevelState::IsEmpty() const
             return false;
         }
     }
-    return overrides.empty() && authoredDecals.empty();
+    return groups.empty() && overrides.empty() && authoredDecals.empty();
 }
 
 EditorOverlayCategory ResolveEditorOverlaySurfaceCategory(const EditorScene &scene,
@@ -3857,6 +3989,23 @@ std::vector<int32_t> MatchEditorOverlayOverrides(
     return surfaceToOverride;
 }
 
+int32_t FindEditorOverlayGroupIndex(const EditorOverlayLevelState &state, std::string_view name)
+{
+    const std::string want = LowercaseAscii(TrimOverlayAscii(name));
+    if (want.empty())
+    {
+        return -1;
+    }
+    for (size_t i = 0; i < state.groups.size(); i++)
+    {
+        if (LowercaseAscii(TrimOverlayAscii(state.groups[i].name)) == want)
+        {
+            return int32_t(i);
+        }
+    }
+    return -1;
+}
+
 EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
     const EditorScene &scene, const EditorOverlayLevelState &state, size_t instanceIndex,
     int32_t matchedOverrideIndex)
@@ -3869,6 +4018,11 @@ EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
 
     const EditorOverlaySurface &surf = scene.overlaySurfaces[instanceIndex];
     out.category = ResolveEditorOverlaySurfaceCategory(scene, surf);
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, out.effectiveColor);
+        out.hasEffectiveColor = true;
+    }
 
     int32_t ovIdx = matchedOverrideIndex;
     if (ovIdx == -2)
@@ -3879,34 +4033,109 @@ EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
     }
     out.overrideIndex = ovIdx;
 
+    bool groupEnabled = true;
+    bool groupAllowEmissive = true;
+    float groupEmissiveScale = 1.0f;
+    const EditorOverlayGroup *grpPtr = nullptr;
+
     if (ovIdx >= 0 && size_t(ovIdx) < state.overrides.size())
     {
         const EditorOverlayInstanceOverride &ov = state.overrides[size_t(ovIdx)];
+        out.groupName = ov.group;
+        const int32_t grpIdx = FindEditorOverlayGroupIndex(state, ov.group);
+        if (grpIdx >= 0)
+        {
+            grpPtr = &state.groups[size_t(grpIdx)];
+            groupEnabled = grpPtr->enabled;
+            groupAllowEmissive = grpPtr->allowEmissive;
+            groupEmissiveScale = grpPtr->emissiveScale;
+            if (grpPtr->hasColor)
+            {
+                std::copy_n(grpPtr->color, 3, out.effectiveColor);
+                out.hasEffectiveColor = true;
+            }
+        }
+        if (ov.hasColor)
+        {
+            std::copy_n(ov.color, 3, out.effectiveColor);
+            out.hasEffectiveColor = true;
+        }
         if (ov.hasCategoryOverride)
         {
             out.category = ov.categoryOverride;
         }
         out.visibility = ov.visibility;
+        out.enabled = ov.enabled;
+        out.effectiveAllowEmissive = ov.allowEmissive && groupAllowEmissive;
+        out.effectiveEmissiveScale =
+            std::max(0.0f, ov.emissiveScale) * std::max(0.0f, groupEmissiveScale);
         out.opacity = std::clamp(ov.opacity, 0.0f, 1.0f);
         out.blendMode = ov.blendMode;
         out.normalOffset = ov.normalOffset;
         out.promoteToTraced = ov.promoteToTraced;
     }
 
+    bool baseVisible = false;
     switch (out.visibility)
     {
     case EditorOverlayVisibility::Visible:
-        out.effectiveVisible = true;
+        baseVisible = true;
         break;
     case EditorOverlayVisibility::Hidden:
     case EditorOverlayVisibility::Deleted:
-        out.effectiveVisible = false;
+        baseVisible = false;
         break;
     case EditorOverlayVisibility::Inherit:
     default:
-        out.effectiveVisible = !state.hiddenCategories[size_t(out.category)];
+        baseVisible = !state.hiddenCategories[size_t(out.category)];
         break;
     }
+    out.effectiveVisible = baseVisible && out.enabled && groupEnabled;
+    return out;
+}
+
+EditorResolvedOverlayState ResolveEditorAuthoredDecalState(const EditorOverlayLevelState &state,
+                                                           size_t decalIndex)
+{
+    EditorResolvedOverlayState out;
+    if (decalIndex >= state.authoredDecals.size())
+    {
+        return out;
+    }
+    const EditorAuthoredDecal &dec = state.authoredDecals[decalIndex];
+    out.category = dec.category;
+    out.groupName = dec.group;
+    out.enabled = dec.enabled;
+    out.opacity = std::clamp(dec.opacity, 0.0f, 1.0f);
+    out.blendMode = dec.blendMode;
+    out.normalOffset = dec.normalOffset;
+    out.promoteToTraced = dec.promoteToTraced;
+
+    bool groupEnabled = true;
+    bool groupAllowEmissive = true;
+    float groupEmissiveScale = 1.0f;
+    const int32_t grpIdx = FindEditorOverlayGroupIndex(state, dec.group);
+    if (grpIdx >= 0)
+    {
+        const EditorOverlayGroup &grp = state.groups[size_t(grpIdx)];
+        groupEnabled = grp.enabled;
+        groupAllowEmissive = grp.allowEmissive;
+        groupEmissiveScale = grp.emissiveScale;
+        if (grp.hasColor)
+        {
+            std::copy_n(grp.color, 3, out.effectiveColor);
+            out.hasEffectiveColor = true;
+        }
+    }
+    if (dec.hasColor)
+    {
+        std::copy_n(dec.color, 3, out.effectiveColor);
+        out.hasEffectiveColor = true;
+    }
+    out.effectiveVisible = dec.enabled && groupEnabled;
+    out.effectiveAllowEmissive = dec.allowEmissive && groupAllowEmissive;
+    out.effectiveEmissiveScale =
+        std::max(0.0f, dec.emissiveScale) * std::max(0.0f, groupEmissiveScale);
     return out;
 }
 
@@ -4135,7 +4364,8 @@ void PickAuthoredDecalInstances(const EditorScene &scene, const EditorOverlayLev
     for (size_t i = 0; i < state.authoredDecals.size(); i++)
     {
         const EditorAuthoredDecal &decal = state.authoredDecals[i];
-        if (!options.includeHidden && !decal.enabled)
+        const EditorResolvedOverlayState resolved = ResolveEditorAuthoredDecalState(state, i);
+        if (!options.includeHidden && !resolved.effectiveVisible)
         {
             continue;
         }
@@ -4209,7 +4439,8 @@ void CollectMarqueeAuthoredDecals(const LightProjectionCamera &cam, const Marque
     for (size_t i = 0; i < state.authoredDecals.size(); i++)
     {
         const EditorAuthoredDecal &decal = state.authoredDecals[i];
-        if (!query.includeHidden && !decal.enabled)
+        const EditorResolvedOverlayState resolved = ResolveEditorAuthoredDecalState(state, i);
+        if (!query.includeHidden && !resolved.effectiveVisible)
         {
             continue;
         }
@@ -4253,6 +4484,39 @@ void RenderHiddenCategoriesYaml(const EditorOverlayLevelState &state, std::strin
     }
 }
 
+void RenderOverlayGroupsYaml(const EditorOverlayLevelState &state, std::string &out)
+{
+    if (state.groups.empty())
+    {
+        return;
+    }
+    out += "    groups:\n";
+    for (const EditorOverlayGroup &grp : state.groups)
+    {
+        if (grp.name.empty())
+        {
+            continue;
+        }
+        out += "      - name: " + QuoteOverlayYamlString(grp.name) + "\n";
+        if (!grp.enabled)
+        {
+            out += "        enabled: false\n";
+        }
+        if (!grp.allowEmissive)
+        {
+            out += "        emissive: false\n";
+        }
+        if (grp.hasColor)
+        {
+            out += "        color: " + FormatOverlayVec3(grp.color) + "\n";
+        }
+        if (std::fabs(grp.emissiveScale - 1.0f) >= 1.0e-4f)
+        {
+            out += "        emissive_scale: " + FormatOverlayFloat(grp.emissiveScale) + "\n";
+        }
+    }
+}
+
 void RenderOverlayOverridesYaml(const EditorOverlayLevelState &state, std::string &out)
 {
     const bool anyOverride = std::any_of(state.overrides.begin(), state.overrides.end(),
@@ -4278,6 +4542,26 @@ void RenderOverlayOverridesYaml(const EditorOverlayLevelState &state, std::strin
         if (ov.hasOrigin)
         {
             out += "        origin: " + FormatOverlayVec3(ov.origin) + "\n";
+        }
+        if (!ov.group.empty())
+        {
+            out += "        group: " + QuoteOverlayYamlString(ov.group) + "\n";
+        }
+        if (!ov.enabled)
+        {
+            out += "        enabled: false\n";
+        }
+        if (!ov.allowEmissive)
+        {
+            out += "        emissive: false\n";
+        }
+        if (ov.hasColor)
+        {
+            out += "        color: " + FormatOverlayVec3(ov.color) + "\n";
+        }
+        if (std::fabs(ov.emissiveScale - 1.0f) >= 1.0e-4f)
+        {
+            out += "        emissive_scale: " + FormatOverlayFloat(ov.emissiveScale) + "\n";
         }
         if (ov.visibility != EditorOverlayVisibility::Inherit)
         {
@@ -4319,6 +4603,10 @@ void RenderAuthoredDecalsYaml(const EditorOverlayLevelState &state, std::string 
     {
         out += "      - name: " + QuoteOverlayYamlString(dec.name) + "\n";
         out += "        texture: " + QuoteOverlayYamlString(dec.texture) + "\n";
+        if (!dec.group.empty())
+        {
+            out += "        group: " + QuoteOverlayYamlString(dec.group) + "\n";
+        }
         out += "        category: " + std::string(EditorOverlayCategoryKey(dec.category)) + "\n";
         out += "        origin: " + FormatOverlayVec3(dec.origin) + "\n";
         out += "        normal: " + FormatOverlayVec3(dec.normal) + "\n";
@@ -4354,6 +4642,18 @@ void RenderAuthoredDecalsYaml(const EditorOverlayLevelState &state, std::string 
         if (!dec.enabled)
         {
             out += "        enabled: false\n";
+        }
+        if (!dec.allowEmissive)
+        {
+            out += "        emissive: false\n";
+        }
+        if (dec.hasColor)
+        {
+            out += "        color: " + FormatOverlayVec3(dec.color) + "\n";
+        }
+        if (std::fabs(dec.emissiveScale - 1.0f) >= 1.0e-4f)
+        {
+            out += "        emissive_scale: " + FormatOverlayFloat(dec.emissiveScale) + "\n";
         }
     }
 }
@@ -4482,6 +4782,7 @@ std::string RenderEditorLevelOverlaysYaml(const EditorOverlayLevelState &state)
 
     std::string out = "  overlays:\n";
     RenderHiddenCategoriesYaml(state, out);
+    RenderOverlayGroupsYaml(state, out);
     RenderOverlayOverridesYaml(state, out);
     RenderAuthoredDecalsYaml(state, out);
     return out;

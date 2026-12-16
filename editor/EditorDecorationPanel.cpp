@@ -1501,6 +1501,10 @@ void EditorApp::DrawPlacedDecorationsListSection()
         m_selectedDecoration = 0;
     }
 
+    static constexpr const char *kDecorStatus[3] = { "Status: All", "Enabled", "Disabled [off]" };
+    ImGui::SetNextItemWidth(160.0f * EditorGuiScale());
+    ImGui::Combo("##DecorStatusFilter", &m_decorStatusFilter, kDecorStatus, 3);
+
     const float scale = EditorGuiScale();
     const float listHeight = std::min(
         156.0f * scale,
@@ -1510,6 +1514,14 @@ void EditorApp::DrawPlacedDecorationsListSection()
         for (size_t i = 0; i < m_runtime.decorations.size(); i++)
         {
             const EditorModelDecoration &d = m_runtime.decorations[i];
+            if (m_decorStatusFilter == 1 && !d.enabled)
+            {
+                continue;
+            }
+            if (m_decorStatusFilter == 2 && d.enabled)
+            {
+                continue;
+            }
             std::string label = std::to_string(i + 1);
             label += ": ";
             label += d.name.empty() ? DecBasename(d.model) : d.name;

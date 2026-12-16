@@ -953,6 +953,7 @@ bool LoadNextEditorScene(const std::string &path, const EditorAssetSource &asset
     if (ok)
     {
         SplitEditorSceneOverlayInstances(outScene);
+        BuildEditorSceneSurfaceIslands(outScene);
     }
     return ok;
 }
@@ -2188,6 +2189,10 @@ void EditorApp::UnloadSceneResources()
     m_overlaysChanged = false;
     m_overlaysNeedStaticReupload = false;
     m_baselineOverlayState = EditorOverlayLevelState{};
+    m_runtime.ClearSurfaceRuntimeState();
+    ClearSurfaceSelection();
+    m_surfacesChanged = false;
+    m_baselineSurfaceState = EditorSurfaceLevelState{};
     m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
@@ -2898,6 +2903,8 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.state.hasSavedLocalVolumes = m_runtime.hasSavedLocalVolumes;
     snap.state.overlayState = m_runtime.overlayState;
     snap.state.hasSavedOverlays = m_runtime.hasSavedOverlays;
+    snap.state.surfaceState = m_runtime.surfaceState;
+    snap.state.hasSavedSurfaces = m_runtime.hasSavedSurfaces;
 
     snap.selection.selectedMaterial = m_selectedMaterial;
     snap.selection.selectedLight = m_selectedLight;
@@ -2913,6 +2920,8 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.selection.selectedOverlays = m_selectedOverlays;
     snap.selection.selectedAuthoredDecal = m_selectedAuthoredDecal;
     snap.selection.selectedAuthoredDecals = m_selectedAuthoredDecals;
+    snap.selection.selectedSurfaceIslands = m_selectedSurfaceIslands;
+    snap.selection.selectedSurfaceFaces = m_selectedSurfaceFaces;
     return snap;
 }
 
@@ -2940,7 +2949,7 @@ void EditorApp::ClearUndoHistory()
 void EditorApp::CommitPendingUndoSnapshotIfNeeded()
 {
     if (!m_sceneLoaded || !m_undoHistory.IsInitialized() || m_undoResetPending ||
-        m_materialsChanged || m_decorationsChanged || m_overlaysChanged ||
+        m_materialsChanged || m_decorationsChanged || m_overlaysChanged || m_surfacesChanged ||
         IsUndoGestureInProgress())
     {
         return;
@@ -3007,6 +3016,33 @@ void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &sel
         m_selectedSurface = -1;
         m_selectedFace = -1;
     }
+    m_selectedSurfaceIslands = FilterValidUndoIndices(selection.selectedSurfaceIslands,
+                                                     m_scene.surfaceIslands.size());
+    m_selectedSurfaceFaces.clear();
+    for (const auto &sf : selection.selectedSurfaceFaces)
+    {
+        if (sf.first >= 0 && size_t(sf.first) < m_scene.surfaces.size() && sf.second >= 0 &&
+            size_t(sf.second) < m_scene.surfaces[size_t(sf.first)].faces.size())
+        {
+            m_selectedSurfaceFaces.push_back(sf);
+        }
+    }
+    if (m_selectedSurface < 0)
+    {
+        if (!m_selectedSurfaceIslands.empty())
+        {
+            const EditorSurfaceIsland &island =
+                m_scene.surfaceIslands[size_t(m_selectedSurfaceIslands.front())];
+            m_selectedSurface = int32_t(island.surfaceIndex);
+            m_selectedFace =
+                island.faceIndices.empty() ? -1 : int32_t(island.faceIndices.front());
+        }
+        else if (!m_selectedSurfaceFaces.empty())
+        {
+            m_selectedSurface = m_selectedSurfaceFaces.front().first;
+            m_selectedFace = m_selectedSurfaceFaces.front().second;
+        }
+    }
 
     m_hoverSurface = -1;
     m_hoverFace = -1;
@@ -3041,6 +3077,9 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     const bool overlaysChanged =
         m_runtime.overlayState != snapshot.state.overlayState ||
         m_runtime.hasSavedOverlays != snapshot.state.hasSavedOverlays;
+    const bool surfacesChanged =
+        m_runtime.surfaceState != snapshot.state.surfaceState ||
+        m_runtime.hasSavedSurfaces != snapshot.state.hasSavedSurfaces;
     const bool overlayStaticChanged = OverlayLevelStateAffectsStaticGeometry(
         m_runtime.overlayState, snapshot.state.overlayState, m_scene, m_materials);
 
@@ -3076,10 +3115,16 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     m_runtime.hasSavedLocalVolumes = snapshot.state.hasSavedLocalVolumes;
     m_runtime.overlayState = snapshot.state.overlayState;
     m_runtime.hasSavedOverlays = snapshot.state.hasSavedOverlays;
+    m_runtime.surfaceState = snapshot.state.surfaceState;
+    m_runtime.hasSavedSurfaces = snapshot.state.hasSavedSurfaces;
 
     if (overlaysChanged)
     {
         m_runtime.RebuildAuthoredDecalCache();
+    }
+    if (surfacesChanged)
+    {
+        m_runtime.RebuildSurfaceMask();
     }
 
     if (particlesChanged)
@@ -3091,13 +3136,14 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
         m_runtime.mediumVolumesDirty = true;
     }
 
-    if (materialsChanged || decorationsChanged || overlayStaticChanged)
+    if (materialsChanged || decorationsChanged || overlayStaticChanged || surfacesChanged)
     {
         m_runtime.mediumVolumesDirty = true;
         m_materialsChanged = false;
         m_decorationsChanged = false;
         m_overlaysChanged = false;
         m_overlaysNeedStaticReupload = false;
+        m_surfacesChanged = false;
         if (m_instance != nullptr)
         {
             UploadStaticGeometry();
@@ -3245,6 +3291,13 @@ void EditorApp::FlushPendingSceneUpdates()
         }
     }
 
+    if (m_surfacesChanged)
+    {
+        m_surfacesChanged = false;
+        m_runtime.RebuildSurfaceMask();
+        m_materialsChanged = true;
+    }
+
     if (!m_materialsChanged)
     {
         RefreshGeneratedLightsIfSettingsChanged();
@@ -3306,7 +3359,7 @@ void EditorApp::Frame()
     ProcessPendingUndoRedo();
     FlushPendingSceneUpdates();
     if (m_undoResetPending && m_sceneLoaded && !m_materialsChanged && !m_decorationsChanged &&
-        !IsUndoGestureInProgress())
+        !m_overlaysChanged && !m_surfacesChanged && !IsUndoGestureInProgress())
     {
         m_undoResetPending = false;
         ResetUndoHistory();
@@ -3749,7 +3802,8 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
 
     if ((m_editorMode == EditorMode::Light && !m_placingSun && !m_customPlacing &&
          m_customCloning < 0) ||
-        (m_editorMode == EditorMode::Overlays && !m_overlayPlacing))
+        (m_editorMode == EditorMode::Overlays && !m_overlayPlacing) ||
+        (m_editorMode == EditorMode::Material && !IsModelPreviewActive()))
     {
         m_marqueePending = true;
         m_marqueeDragging = false;
@@ -4029,6 +4083,21 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
         else if (key == EditorKey::F)
         {
             FocusSelectedOverlayOrDecal();
+        }
+    }
+    else if (m_editorMode == EditorMode::Material)
+    {
+        if (key == EditorKey::Delete)
+        {
+            DisableSelectedSurfaces();
+        }
+        else if (key == EditorKey::H)
+        {
+            ToggleHideSelectedSurfaces();
+        }
+        else if (key == EditorKey::F)
+        {
+            FocusSelectedSurface();
         }
     }
 }
@@ -5055,12 +5124,29 @@ void EditorApp::ClearSelection()
 {
     m_selectedSurface = -1;
     m_selectedFace = -1;
+    m_selectedSurfaceIslands.clear();
+    m_selectedSurfaceFaces.clear();
     m_selectedLight = -1;
     m_selectedCustomLight = -1;
     m_selectedLights.clear();
     m_selectedCustomLights.clear();
     m_hasPickPoint = false;
     m_pickCluster = 0;
+}
+
+void EditorApp::ClearSurfaceSelection()
+{
+    m_selectedSurface = -1;
+    m_selectedFace = -1;
+    m_selectedSurfaceIslands.clear();
+    m_selectedSurfaceFaces.clear();
+}
+
+void EditorApp::MarkSurfacesEdited()
+{
+    m_surfacesChanged = true;
+    m_levelTouched = true;
+    m_sessionDirty = true;
 }
 
 void EditorApp::ClearLightSelection()
@@ -5603,11 +5689,282 @@ void EditorApp::CancelMarqueeSelection()
     }
 }
 
+void EditorApp::CommitSurfaceMarqueeSelection()
+{
+    const LightProjectionCamera cam = MarqueeCamera();
+    EditorSurfaceMarqueeQuery query;
+    query.startX = m_marqueeStart[0];
+    query.startY = m_marqueeStart[1];
+    query.endX = m_marqueeEnd[0];
+    query.endY = m_marqueeEnd[1];
+    query.additive = m_marqueeAdditive;
+    query.singleFaceMode = (m_surfacePickGranularity == EditorSurfaceTargetGranularity::Face);
+    query.includeDisabled = m_surfaceShowDisabled;
+    query.existingIslands = &m_selectedSurfaceIslands;
+    query.existingFaces = &m_selectedSurfaceFaces;
+
+    const auto faceEnabled = [this](size_t s, size_t f) {
+        return m_runtime.IsFaceRenderEnabled(s, f);
+    };
+    const EditorSurfaceMarqueeResult res =
+        SelectVisibleSurfacesInMarquee(cam, m_scene, &m_materials, faceEnabled, query);
+
+    m_selectedSurfaceIslands = res.islandIndices;
+    m_selectedSurfaceFaces = res.faceRefs;
+    m_selectedLight = -1;
+    m_selectedCustomLight = -1;
+    m_selectedLights.clear();
+    m_selectedCustomLights.clear();
+
+    if (!m_selectedSurfaceIslands.empty())
+    {
+        const EditorSurfaceIsland &first =
+            m_scene.surfaceIslands[size_t(m_selectedSurfaceIslands.front())];
+        m_selectedSurface = int32_t(first.surfaceIndex);
+        m_selectedFace = first.faceIndices.empty() ? 0 : int32_t(first.faceIndices.front());
+        const int32_t matIdx =
+            m_materials.IndexOf(m_scene.surfaces[first.surfaceIndex].textureName);
+        if (matIdx >= 0)
+        {
+            m_selectedMaterial = matIdx;
+        }
+        std::copy_n(first.center, 3, m_pickPoint);
+        m_hasPickPoint = true;
+    }
+    else if (!m_selectedSurfaceFaces.empty())
+    {
+        m_selectedSurface = m_selectedSurfaceFaces.front().first;
+        m_selectedFace = m_selectedSurfaceFaces.front().second;
+        const EditorSurface &surf = m_scene.surfaces[size_t(m_selectedSurface)];
+        const int32_t matIdx = m_materials.IndexOf(surf.textureName);
+        if (matIdx >= 0)
+        {
+            m_selectedMaterial = matIdx;
+        }
+        if (m_selectedFace >= 0 && size_t(m_selectedFace) < surf.faces.size())
+        {
+            const EditorSurfaceFace &face = surf.faces[size_t(m_selectedFace)];
+            if (!face.positions.empty())
+            {
+                std::copy_n(face.positions[0].data, 3, m_pickPoint);
+            }
+            m_pickCluster = face.cluster;
+        }
+        m_hasPickPoint = true;
+    }
+    else
+    {
+        ClearSelection();
+        PrintMessage("marquee: no visible surfaces in selection box", this);
+        return;
+    }
+
+    const size_t count = m_surfacePickGranularity == EditorSurfaceTargetGranularity::Face
+                             ? m_selectedSurfaceFaces.size()
+                             : m_selectedSurfaceIslands.size();
+    PrintMessage(("marquee: selected " + std::to_string(count) + " surface " +
+                  (m_surfacePickGranularity == EditorSurfaceTargetGranularity::Face ? "face"
+                                                                                    : "island") +
+                  (count == 1u ? "" : "s"))
+                     .c_str(),
+                 this);
+}
+
+void EditorApp::ToggleHideSelectedSurfaces()
+{
+    if (m_surfacePickGranularity == EditorSurfaceTargetGranularity::Island &&
+        !m_selectedSurfaceIslands.empty())
+    {
+        bool anyEnabled = false;
+        for (int32_t idx : m_selectedSurfaceIslands)
+        {
+            if (idx >= 0 && size_t(idx) < m_scene.surfaceIslands.size() &&
+                m_runtime.IsIslandRenderEnabled(size_t(idx)))
+            {
+                anyEnabled = true;
+                break;
+            }
+        }
+        const bool nextEnabled = !anyEnabled;
+        for (int32_t idx : m_selectedSurfaceIslands)
+        {
+            if (idx >= 0 && size_t(idx) < m_scene.surfaceIslands.size())
+            {
+                EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+                    m_runtime.surfaceState, m_scene.surfaceIslands[size_t(idx)].islandKey,
+                    EditorSurfaceTargetGranularity::Island);
+                ov.hasEnabled = true;
+                ov.enabled = nextEnabled;
+            }
+        }
+        PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
+        MarkSurfacesEdited();
+        Notify(nextEnabled ? "Enabled selected surface(s)" : "Disabled selected surface(s)");
+        return;
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> faces = m_selectedSurfaceFaces;
+    if (faces.empty() && m_selectedSurface >= 0 && m_selectedFace >= 0)
+    {
+        faces.emplace_back(m_selectedSurface, m_selectedFace);
+    }
+    if (faces.empty())
+    {
+        return;
+    }
+
+    bool anyEnabled = false;
+    for (const auto &sf : faces)
+    {
+        if (sf.first >= 0 && sf.second >= 0 &&
+            m_runtime.IsFaceRenderEnabled(size_t(sf.first), size_t(sf.second)))
+        {
+            anyEnabled = true;
+            break;
+        }
+    }
+    const bool nextEnabled = !anyEnabled;
+    for (const auto &sf : faces)
+    {
+        if (sf.first >= 0 && size_t(sf.first) < m_scene.surfaces.size() && sf.second >= 0 &&
+            size_t(sf.second) < m_scene.surfaces[size_t(sf.first)].faces.size())
+        {
+            const std::string fkey =
+                BuildEditorSurfaceFaceKey(m_scene, size_t(sf.first), size_t(sf.second));
+            EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+                m_runtime.surfaceState, fkey, EditorSurfaceTargetGranularity::Face);
+            ov.hasEnabled = true;
+            ov.enabled = nextEnabled;
+        }
+    }
+    PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
+    MarkSurfacesEdited();
+    Notify(nextEnabled ? "Enabled selected face(s)" : "Disabled selected face(s)");
+}
+
+void EditorApp::DisableSelectedSurfaces()
+{
+    if (m_surfacePickGranularity == EditorSurfaceTargetGranularity::Island &&
+        !m_selectedSurfaceIslands.empty())
+    {
+        for (int32_t idx : m_selectedSurfaceIslands)
+        {
+            if (idx >= 0 && size_t(idx) < m_scene.surfaceIslands.size())
+            {
+                EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+                    m_runtime.surfaceState, m_scene.surfaceIslands[size_t(idx)].islandKey,
+                    EditorSurfaceTargetGranularity::Island);
+                ov.hasEnabled = true;
+                ov.enabled = false;
+            }
+        }
+        PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
+        MarkSurfacesEdited();
+        Notify("Disabled selected surface(s)");
+        return;
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> faces = m_selectedSurfaceFaces;
+    if (faces.empty() && m_selectedSurface >= 0 && m_selectedFace >= 0)
+    {
+        faces.emplace_back(m_selectedSurface, m_selectedFace);
+    }
+    if (faces.empty())
+    {
+        return;
+    }
+
+    for (const auto &sf : faces)
+    {
+        if (sf.first >= 0 && size_t(sf.first) < m_scene.surfaces.size() && sf.second >= 0 &&
+            size_t(sf.second) < m_scene.surfaces[size_t(sf.first)].faces.size())
+        {
+            const std::string fkey =
+                BuildEditorSurfaceFaceKey(m_scene, size_t(sf.first), size_t(sf.second));
+            EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+                m_runtime.surfaceState, fkey, EditorSurfaceTargetGranularity::Face);
+            ov.hasEnabled = true;
+            ov.enabled = false;
+        }
+    }
+    PruneIdentitySurfaceOverrides(m_runtime.surfaceState);
+    MarkSurfacesEdited();
+    Notify("Disabled selected face(s)");
+}
+
+void EditorApp::FocusSelectedSurface()
+{
+    float target[3] = {};
+    float normal[3] = { -0.7f, -0.7f, 0.45f };
+    float dist = 96.0f;
+    bool haveTarget = false;
+
+    if (!m_selectedSurfaceIslands.empty() && m_selectedSurfaceIslands.front() >= 0 &&
+        size_t(m_selectedSurfaceIslands.front()) < m_scene.surfaceIslands.size())
+    {
+        const EditorSurfaceIsland &isl =
+            m_scene.surfaceIslands[size_t(m_selectedSurfaceIslands.front())];
+        std::copy_n(isl.center, 3, target);
+        if (isl.averageNormal[0] * isl.averageNormal[0] + isl.averageNormal[1] * isl.averageNormal[1] +
+                isl.averageNormal[2] * isl.averageNormal[2] >
+            0.01f)
+        {
+            std::copy_n(isl.averageNormal, 3, normal);
+        }
+        const float dx = isl.boundsMax[0] - isl.boundsMin[0];
+        const float dy = isl.boundsMax[1] - isl.boundsMin[1];
+        const float dz = isl.boundsMax[2] - isl.boundsMin[2];
+        dist = std::max(72.0f, std::sqrt(dx * dx + dy * dy + dz * dz) * 1.35f);
+        haveTarget = true;
+    }
+    else if (m_selectedSurface >= 0 && size_t(m_selectedSurface) < m_scene.surfaces.size() &&
+             m_selectedFace >= 0 &&
+             size_t(m_selectedFace) < m_scene.surfaces[size_t(m_selectedSurface)].faces.size())
+    {
+        const EditorSurfaceFace &face =
+            m_scene.surfaces[size_t(m_selectedSurface)].faces[size_t(m_selectedFace)];
+        if (!face.positions.empty())
+        {
+            for (const QrFloat3D &p : face.positions)
+            {
+                target[0] += p.data[0];
+                target[1] += p.data[1];
+                target[2] += p.data[2];
+            }
+            const float inv = 1.0f / float(face.positions.size());
+            target[0] *= inv;
+            target[1] *= inv;
+            target[2] *= inv;
+            std::copy_n(face.normal, 3, normal);
+            haveTarget = true;
+        }
+    }
+    if (!haveTarget)
+    {
+        return;
+    }
+
+    m_cameraPosition[0] = target[0] + normal[0] * dist;
+    m_cameraPosition[1] = target[1] + normal[1] * dist;
+    m_cameraPosition[2] = target[2] + normal[2] * dist + 12.0f;
+    const float dx = target[0] - m_cameraPosition[0];
+    const float dy = target[1] - m_cameraPosition[1];
+    const float dz = target[2] - m_cameraPosition[2];
+    const float horiz = std::hypot(dx, dy);
+    m_cameraYaw = std::atan2(dy, dx) * (180.0f / 3.14159265358979323846f);
+    m_cameraPitch = std::atan2(dz, std::max(1.0e-4f, horiz)) * (180.0f / 3.14159265358979323846f);
+}
+
 void EditorApp::CommitMarqueeSelection()
 {
     if (m_editorMode == EditorMode::Overlays)
     {
         CommitOverlayMarqueeSelection();
+        return;
+    }
+    if (m_editorMode == EditorMode::Material)
+    {
+        CommitSurfaceMarqueeSelection();
         return;
     }
     const LightProjectionCamera cam = MarqueeCamera();
@@ -5867,8 +6224,11 @@ void EditorApp::UpdateHoverPick()
 
     if (m_editorMode == EditorMode::Material)
     {
+        const auto selectable = [this](size_t s, size_t f) {
+            return m_surfaceShowDisabled || m_runtime.IsFaceRenderEnabled(s, f);
+        };
         const EditorFacePick facePick =
-            PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials);
+            PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials, selectable);
         if (facePick.surface >= 0)
         {
             m_hoverSurface = facePick.surface;
@@ -5929,31 +6289,109 @@ void EditorApp::ResolveMaterialModePick(const EditorFacePick &facePick)
     m_selectedCustomLight = -1;
     m_selectedLights.clear();
     m_selectedCustomLights.clear();
-    m_selectedSurface = facePick.surface >= 0 ? facePick.surface : -1;
-    m_selectedFace = facePick.surface >= 0 ? facePick.face : -1;
     m_pickCluster = 0;
 
-    if (m_selectedSurface >= 0)
+    if (!m_pendingAdditivePick)
     {
-        const EditorSurface &picked = m_scene.surfaces[size_t(m_selectedSurface)];
-        const int32_t pickedMaterial = m_materials.IndexOf(picked.textureName);
-        if (pickedMaterial >= 0)
+        m_selectedSurfaceIslands.clear();
+        m_selectedSurfaceFaces.clear();
+    }
+
+    if (facePick.surface >= 0 && facePick.face >= 0)
+    {
+        const size_t sIdx = size_t(facePick.surface);
+        const size_t fIdx = size_t(facePick.face);
+        const int32_t islandIdx =
+            (sIdx < m_scene.surfaceFaceToIsland.size() &&
+             fIdx < m_scene.surfaceFaceToIsland[sIdx].size())
+                ? m_scene.surfaceFaceToIsland[sIdx][fIdx]
+                : -1;
+
+        if (m_surfacePickGranularity == EditorSurfaceTargetGranularity::Island && islandIdx >= 0)
         {
-            m_selectedMaterial = pickedMaterial;
+            auto it = std::find(m_selectedSurfaceIslands.begin(), m_selectedSurfaceIslands.end(),
+                                islandIdx);
+            if (it != m_selectedSurfaceIslands.end())
+            {
+                if (m_pendingAdditivePick)
+                {
+                    m_selectedSurfaceIslands.erase(it);
+                }
+            }
+            else
+            {
+                m_selectedSurfaceIslands.push_back(islandIdx);
+            }
+            if (!m_selectedSurfaceIslands.empty())
+            {
+                m_selectedSurface = facePick.surface;
+                m_selectedFace = facePick.face;
+            }
+            else
+            {
+                m_selectedSurface = -1;
+                m_selectedFace = -1;
+            }
         }
-        m_hasPickPoint = true;
-        m_pickCluster = facePick.cluster;
-        std::copy_n(facePick.point, 3, m_pickPoint);
+        else
+        {
+            const std::pair<int32_t, int32_t> target(facePick.surface, facePick.face);
+            auto it =
+                std::find(m_selectedSurfaceFaces.begin(), m_selectedSurfaceFaces.end(), target);
+            if (it != m_selectedSurfaceFaces.end())
+            {
+                if (m_pendingAdditivePick)
+                {
+                    m_selectedSurfaceFaces.erase(it);
+                }
+            }
+            else
+            {
+                m_selectedSurfaceFaces.push_back(target);
+            }
+            if (!m_selectedSurfaceFaces.empty())
+            {
+                m_selectedSurface = m_selectedSurfaceFaces.back().first;
+                m_selectedFace = m_selectedSurfaceFaces.back().second;
+            }
+            else
+            {
+                m_selectedSurface = -1;
+                m_selectedFace = -1;
+            }
+        }
+
+        if (m_selectedSurface >= 0)
+        {
+            const EditorSurface &picked = m_scene.surfaces[size_t(m_selectedSurface)];
+            const int32_t pickedMaterial = m_materials.IndexOf(picked.textureName);
+            if (pickedMaterial >= 0)
+            {
+                m_selectedMaterial = pickedMaterial;
+            }
+            m_hasPickPoint = true;
+            m_pickCluster = facePick.cluster;
+            std::copy_n(facePick.point, 3, m_pickPoint);
+        }
+        else
+        {
+            m_hasPickPoint = false;
+        }
     }
-    else if (EditorLight *picked = SelectedLight())
+    else if (!m_pendingAdditivePick)
     {
-        m_hasPickPoint = true;
-        m_pickCluster = picked->cluster;
-        std::copy_n(picked->position, 3, m_pickPoint);
-    }
-    else
-    {
-        m_hasPickPoint = false;
+        m_selectedSurface = -1;
+        m_selectedFace = -1;
+        if (EditorLight *picked = SelectedLight())
+        {
+            m_hasPickPoint = true;
+            m_pickCluster = picked->cluster;
+            std::copy_n(picked->position, 3, m_pickPoint);
+        }
+        else
+        {
+            m_hasPickPoint = false;
+        }
     }
 
     if (m_selectedSurface < 0 && SelectedLight() == nullptr)
@@ -6016,6 +6454,8 @@ bool EditorApp::TryPickDecorationMaterial(const EditorFacePick &facePick, const 
 
     m_selectedSurface = -1;
     m_selectedFace = -1;
+    m_selectedSurfaceIslands.clear();
+    m_selectedSurfaceFaces.clear();
     m_selectedLight = -1;
     m_selectedCustomLight = -1;
     m_selectedLights.clear();
@@ -6044,8 +6484,12 @@ void EditorApp::Pick()
         return;
     }
 
+    const auto selectable = [this](size_t s, size_t f) {
+        return (m_editorMode == EditorMode::Material && m_surfaceShowDisabled) ||
+               m_runtime.IsFaceRenderEnabled(s, f);
+    };
     const EditorFacePick facePick =
-        PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials);
+        PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials, selectable);
     if (TryHandleModeSpecificPick(facePick, direction) ||
         TryPickDecorationMaterial(facePick, direction))
     {
@@ -6205,21 +6649,133 @@ struct MaterialPickOutlineState
     int32_t selectedFace = -1;
     int32_t hoverSurface = -1;
     int32_t hoverFace = -1;
+    EditorSurfaceTargetGranularity granularity = EditorSurfaceTargetGranularity::Island;
+    bool showDisabledSurfaces = false;
+    const std::vector<int32_t> *selectedIslands = nullptr;
+    const std::vector<std::pair<int32_t, int32_t>> *selectedFaces = nullptr;
 };
+
+void DrawSurfaceIslandOutline(ImDrawList *drawList, const EditorCameraBasis &cam,
+                              const EditorScene &scene, const EditorSurfaceIsland &island,
+                              uint32_t color, float thickness, int32_t &faceBudget)
+{
+    if (island.faceIndices.size() <= 32u && faceBudget > 0)
+    {
+        for (uint32_t f : island.faceIndices)
+        {
+            if (faceBudget <= 0)
+            {
+                break;
+            }
+            DrawSceneFaceOutline(drawList, cam, scene, int32_t(island.surfaceIndex), int32_t(f),
+                                 color, thickness);
+            faceBudget--;
+        }
+        return;
+    }
+    if (island.hasBounds)
+    {
+        EmitClippedAabbOutline(drawList, cam, island.boundsMin, island.boundsMax, color, thickness);
+    }
+}
+
+void DrawDisabledSurfacesOverlay(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                 const EditorScene &scene, const EditorMaterialTable &materials,
+                                 const EditorSceneRuntime &runtime)
+{
+    const float thickness = 1.6f * EditorGuiScale();
+    const uint32_t color = IM_COL32(255, 85, 45, 175);
+    int32_t budget = 512;
+    for (size_t s = 0; s < scene.surfaces.size() && budget > 0; s++)
+    {
+        if (!runtime.SurfaceHasAnyDisabledFace(s) || !materials.For(scene.surfaces[s]).enabled)
+        {
+            continue;
+        }
+        const size_t faceCount = scene.surfaces[s].faces.size();
+        for (size_t f = 0; f < faceCount && budget > 0; f++)
+        {
+            if (!runtime.IsFaceRenderEnabled(s, f))
+            {
+                DrawSceneFaceOutline(drawList, cam, scene, int32_t(s), int32_t(f), color,
+                                     thickness);
+                budget--;
+            }
+        }
+    }
+}
 
 void DrawMaterialPickOutlines(ImDrawList *drawList, const EditorCameraBasis &cam,
                               const EditorScene &scene, const EditorMaterialTable &materials,
+                              const EditorSceneRuntime &runtime,
                               const MaterialPickOutlineState &state)
 {
-    if (state.hasPickPoint && IsSurfaceOutlineVisible(scene, materials, state.selectedSurface))
+    const float scale = EditorGuiScale();
+    if (state.showDisabledSurfaces)
+    {
+        DrawDisabledSurfacesOverlay(drawList, cam, scene, materials, runtime);
+    }
+
+    int32_t budget = 256;
+    const uint32_t selColor = IM_COL32(255, 170, 40, 255);
+    bool drewMulti = false;
+    if (state.selectedIslands != nullptr && !state.selectedIslands->empty())
+    {
+        for (int32_t idx : *state.selectedIslands)
+        {
+            if (idx >= 0 && size_t(idx) < scene.surfaceIslands.size())
+            {
+                DrawSurfaceIslandOutline(drawList, cam, scene, scene.surfaceIslands[size_t(idx)],
+                                         selColor, 2.5f * scale, budget);
+                drewMulti = true;
+            }
+        }
+    }
+    if (state.selectedFaces != nullptr && !state.selectedFaces->empty())
+    {
+        for (const auto &sf : *state.selectedFaces)
+        {
+            if (budget <= 0)
+            {
+                break;
+            }
+            if (sf.first >= 0 && size_t(sf.first) < scene.surfaces.size())
+            {
+                DrawSceneFaceOutline(drawList, cam, scene, sf.first, sf.second, selColor,
+                                     2.5f * scale);
+                budget--;
+                drewMulti = true;
+            }
+        }
+    }
+    if (!drewMulti && state.hasPickPoint &&
+        IsSurfaceOutlineVisible(scene, materials, state.selectedSurface))
     {
         DrawSceneFaceOutline(drawList, cam, scene, state.selectedSurface, state.selectedFace,
-                             IM_COL32(255, 170, 40, 255), 2.5f);
+                             selColor, 2.5f * scale);
     }
+
     if (!state.showPanel && IsSurfaceOutlineVisible(scene, materials, state.hoverSurface))
     {
-        DrawSceneFaceOutline(drawList, cam, scene, state.hoverSurface, state.hoverFace,
-                             IM_COL32(255, 214, 64, 255), 2.0f);
+        const uint32_t hovColor = IM_COL32(255, 214, 64, 255);
+        int32_t hovBudget = 48;
+        int32_t hovIsland = -1;
+        if (state.granularity == EditorSurfaceTargetGranularity::Island && state.hoverSurface >= 0 &&
+            state.hoverFace >= 0 && size_t(state.hoverSurface) < scene.surfaceFaceToIsland.size() &&
+            size_t(state.hoverFace) < scene.surfaceFaceToIsland[size_t(state.hoverSurface)].size())
+        {
+            hovIsland = scene.surfaceFaceToIsland[size_t(state.hoverSurface)][size_t(state.hoverFace)];
+        }
+        if (hovIsland >= 0 && size_t(hovIsland) < scene.surfaceIslands.size())
+        {
+            DrawSurfaceIslandOutline(drawList, cam, scene, scene.surfaceIslands[size_t(hovIsland)],
+                                     hovColor, 2.0f * scale, hovBudget);
+        }
+        else
+        {
+            DrawSceneFaceOutline(drawList, cam, scene, state.hoverSurface, state.hoverFace,
+                                 hovColor, 2.0f * scale);
+        }
     }
 }
 
@@ -6397,10 +6953,18 @@ void EditorApp::DrawSelectionOverlay()
     if (showWorldExtras && m_editorMode == EditorMode::Material)
     {
         const MaterialPickOutlineState state{
-            m_hasPickPoint, m_showPanel, m_selectedSurface, m_selectedFace, m_hoverSurface,
+            m_hasPickPoint,
+            m_showPanel,
+            m_selectedSurface,
+            m_selectedFace,
+            m_hoverSurface,
             m_hoverFace,
+            m_surfacePickGranularity,
+            m_surfaceShowDisabled,
+            &m_selectedSurfaceIslands,
+            &m_selectedSurfaceFaces,
         };
-        DrawMaterialPickOutlines(drawList, cam, m_scene, m_materials, state);
+        DrawMaterialPickOutlines(drawList, cam, m_scene, m_materials, m_runtime, state);
         DrawMaterialMediumVolumeOutlines(drawList, cam, m_runtime.resolvedMediumVolumes,
                                          m_materials, m_selectedMaterial);
     }
@@ -9772,7 +10336,8 @@ std::string EditorApp::LevelFingerprint() const
            RenderEmitterLightsBlock(m_emitterLightOverrides) +
            RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields) +
            RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock()) +
-           RenderEditorLevelOverlaysYaml(m_runtime.overlayState);
+           RenderEditorLevelOverlaysYaml(m_runtime.overlayState) +
+           RenderEditorLevelSurfacesYaml(m_runtime.surfaceState);
 }
 
 void EditorApp::LoadLightsSession()
@@ -9823,6 +10388,9 @@ void EditorApp::LoadLightsSession()
     FinishOverlayGrab(false);
     ClearOverlayModeTransientState();
     m_baselineOverlayState = m_runtime.overlayState;
+    ClearSurfaceSelection();
+    m_surfacesChanged = false;
+    m_baselineSurfaceState = m_runtime.surfaceState;
 
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
@@ -10541,6 +11109,7 @@ bool EditorApp::SaveLevelLightsSession()
     MergeEditorLocalLightVolumesYaml(merged, m_sessionPaths.level,
                                      m_localLightVolumes, ShouldWriteLocalVolumesBlock());
     MergeEditorLevelOverlaysYaml(merged, m_sessionPaths.level, m_runtime.overlayState);
+    MergeEditorLevelSurfacesYaml(merged, m_sessionPaths.level, m_runtime.surfaceState);
 
     std::string error;
     if (m_levelDocument.Exists() &&
@@ -10584,6 +11153,12 @@ bool EditorApp::SaveLevelLightsSession()
                                 hasSavedOverlays);
     m_runtime.hasSavedOverlays = hasSavedOverlays;
     m_baselineOverlayState = m_runtime.overlayState;
+    EditorSurfaceLevelState savedSurfaces;
+    bool hasSavedSurfaces = false;
+    ReadEditorLevelSurfacesYaml(m_levelDocument.Text(), m_sessionPaths.level, savedSurfaces,
+                                hasSavedSurfaces);
+    m_runtime.hasSavedSurfaces = hasSavedSurfaces;
+    m_baselineSurfaceState = m_runtime.surfaceState;
 
     m_levelTouched = false;
     // The session now matches the file: the text it was written from is the baseline the next
@@ -10806,6 +11381,10 @@ void EditorApp::DiscardSession()
     FinishOverlayGizmoDrag(false);
     FinishOverlayGrab(false);
     ClearOverlayModeTransientState();
+    m_runtime.ClearSurfaceRuntimeState();
+    ClearSurfaceSelection();
+    m_surfacesChanged = false;
+    m_baselineSurfaceState = EditorSurfaceLevelState{};
     if (m_sceneLoaded)
     {
         m_scene.lights.clear();
@@ -10930,6 +11509,10 @@ void EditorApp::ResetSession()
     FinishOverlayGizmoDrag(false);
     FinishOverlayGrab(false);
     ClearOverlayModeTransientState();
+    m_runtime.ClearSurfaceRuntimeState();
+    ClearSurfaceSelection();
+    m_surfacesChanged = false;
+    m_baselineSurfaceState = EditorSurfaceLevelState{};
     m_scene.lights.clear();
 
     LoadMaterialsSession();

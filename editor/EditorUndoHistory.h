@@ -23,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "EditorDecorations.h"
@@ -51,6 +52,8 @@ struct EditorUndoSelection
     std::vector<int32_t> selectedOverlays;
     int32_t selectedAuthoredDecal = -1;
     std::vector<int32_t> selectedAuthoredDecals;
+    std::vector<int32_t> selectedSurfaceIslands;
+    std::vector<std::pair<int32_t, int32_t>> selectedSurfaceFaces;
 };
 
 struct EditorUndoState
@@ -75,6 +78,8 @@ struct EditorUndoState
     bool hasSavedLocalVolumes = false;
     EditorOverlayLevelState overlayState;
     bool hasSavedOverlays = false;
+    EditorSurfaceLevelState surfaceState;
+    bool hasSavedSurfaces = false;
 
     bool operator==(const EditorUndoState &) const = default;
 };

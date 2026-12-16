@@ -167,9 +167,10 @@ bool PickSurfaceTrianglesFallback(const float origin[3], const float direction[3
     return hit;
 }
 
-bool PickSingleSurface(const EditorSurface &surface, const float origin[3],
-                       const float direction[3], int32_t &outFace, float &outDist,
-                       uint32_t &outCluster)
+bool PickSingleSurface(size_t surfaceIndex, const EditorSurface &surface, const float origin[3],
+                       const float direction[3],
+                       const std::function<bool(size_t, size_t)> &isFaceSelectable,
+                       int32_t &outFace, float &outDist, uint32_t &outCluster)
 {
     if (surface.faces.empty())
     {
@@ -180,6 +181,10 @@ bool PickSingleSurface(const EditorSurface &surface, const float origin[3],
     bool hit = false;
     for (size_t f = 0; f < surface.faces.size(); f++)
     {
+        if (isFaceSelectable && !isFaceSelectable(surfaceIndex, f))
+        {
+            continue;
+        }
         float dist = 0.0f;
         if (PickFaceFan(origin, direction, surface.faces[f], dist) && (!hit || dist < outDist))
         {
@@ -190,6 +195,62 @@ bool PickSingleSurface(const EditorSurface &surface, const float origin[3],
         }
     }
     return hit;
+}
+
+bool PointInMarquee(const LightProjectionCamera &cam, const MarqueeRect &rect, const float pt[3])
+{
+    float sx = 0.0f;
+    float sy = 0.0f;
+    return ProjectLightWorldPoint(cam, pt, sx, sy) && IsProjectedPointVisible(cam, sx, sy) &&
+           sx >= rect.minX && sx <= rect.maxX && sy >= rect.minY && sy <= rect.maxY;
+}
+
+bool IsAabbHitByMarquee(const LightProjectionCamera &cam, const MarqueeRect &rect,
+                        const float bmin[3], const float bmax[3], const float center[3])
+{
+    if (PointInMarquee(cam, rect, center))
+    {
+        return true;
+    }
+    const float corners[8][3] = {
+        { bmin[0], bmin[1], bmin[2] }, { bmax[0], bmin[1], bmin[2] },
+        { bmax[0], bmax[1], bmin[2] }, { bmin[0], bmax[1], bmin[2] },
+        { bmin[0], bmin[1], bmax[2] }, { bmax[0], bmin[1], bmax[2] },
+        { bmax[0], bmax[1], bmax[2] }, { bmin[0], bmax[1], bmax[2] },
+    };
+    for (const auto &c : corners)
+    {
+        if (PointInMarquee(cam, rect, c))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsFaceHitByMarquee(const LightProjectionCamera &cam, const MarqueeRect &rect,
+                        const EditorSurfaceFace &face)
+{
+    if (face.positions.empty())
+    {
+        return false;
+    }
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    for (const QrFloat3D &p : face.positions)
+    {
+        if (PointInMarquee(cam, rect, p.data))
+        {
+            return true;
+        }
+        cx += p.data[0];
+        cy += p.data[1];
+        cz += p.data[2];
+    }
+    const float inv = 1.0f / float(face.positions.size());
+    const float center[3] = { float(cx) * inv, float(cy) * inv, float(cz) * inv };
+    return PointInMarquee(cam, rect, center);
 }
 
 } // namespace
@@ -326,8 +387,10 @@ void EmitClippedAabbOutline(ImDrawList *drawList, const EditorCameraBasis &cam,
     }
 }
 
-EditorFacePick PickSceneFace(const EditorScene &scene, const float origin[3],
-                             const float direction[3], const EditorMaterialTable *materials)
+EditorFacePick PickSceneFace(
+    const EditorScene &scene, const float origin[3], const float direction[3],
+    const EditorMaterialTable *materials,
+    const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &isFaceSelectable)
 {
     EditorFacePick best;
 
@@ -342,7 +405,8 @@ EditorFacePick PickSceneFace(const EditorScene &scene, const float origin[3],
         int32_t face = -1;
         float dist = 0.0f;
         uint32_t cluster = 0;
-        if (PickSingleSurface(surface, origin, direction, face, dist, cluster) &&
+        if (PickSingleSurface(s, surface, origin, direction, isFaceSelectable, face, dist,
+                              cluster) &&
             (best.surface < 0 || dist < best.distance))
         {
             best = { int32_t(s), face, dist, {}, cluster };
@@ -358,4 +422,91 @@ EditorFacePick PickSceneFace(const EditorScene &scene, const float origin[3],
     }
 
     return best;
+}
+
+EditorSurfaceMarqueeResult SelectVisibleSurfacesInMarquee(
+    const LightProjectionCamera &cam, const EditorScene &scene,
+    const EditorMaterialTable *materials,
+    const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &isFaceEnabled,
+    const EditorSurfaceMarqueeQuery &query)
+{
+    EditorSurfaceMarqueeResult result;
+    const MarqueeRect rect =
+        NormalizeMarqueeRect(query.startX, query.startY, query.endX, query.endY);
+
+    if (query.additive && query.existingIslands != nullptr)
+    {
+        result.islandIndices = *query.existingIslands;
+    }
+    if (query.additive && query.existingFaces != nullptr)
+    {
+        result.faceRefs = *query.existingFaces;
+    }
+
+    if (query.singleFaceMode)
+    {
+        for (size_t s = 0; s < scene.surfaces.size(); s++)
+        {
+            const EditorSurface &surf = scene.surfaces[s];
+            if (surf.kind == EditorSurfaceKind::Sky ||
+                (materials != nullptr && !materials->For(surf).enabled))
+            {
+                continue;
+            }
+            for (size_t f = 0; f < surf.faces.size(); f++)
+            {
+                const bool en = !isFaceEnabled || isFaceEnabled(s, f);
+                if ((!en && !query.includeDisabled) ||
+                    !IsFaceHitByMarquee(cam, rect, surf.faces[f]))
+                {
+                    continue;
+                }
+                const std::pair<int32_t, int32_t> ref{ int32_t(s), int32_t(f) };
+                if (std::find(result.faceRefs.begin(), result.faceRefs.end(), ref) ==
+                    result.faceRefs.end())
+                {
+                    result.faceRefs.push_back(ref);
+                }
+            }
+        }
+        return result;
+    }
+
+    for (size_t i = 0; i < scene.surfaceIslands.size(); i++)
+    {
+        const EditorSurfaceIsland &island = scene.surfaceIslands[i];
+        if (island.surfaceIndex >= scene.surfaces.size() || !island.hasBounds)
+        {
+            continue;
+        }
+        const EditorSurface &surf = scene.surfaces[island.surfaceIndex];
+        if (surf.kind == EditorSurfaceKind::Sky ||
+            (materials != nullptr && !materials->For(surf).enabled))
+        {
+            continue;
+        }
+        bool anyEnabled = !isFaceEnabled;
+        if (isFaceEnabled)
+        {
+            for (uint32_t fIdx : island.faceIndices)
+            {
+                if (isFaceEnabled(island.surfaceIndex, fIdx))
+                {
+                    anyEnabled = true;
+                    break;
+                }
+            }
+        }
+        if ((!anyEnabled && !query.includeDisabled) ||
+            !IsAabbHitByMarquee(cam, rect, island.boundsMin, island.boundsMax, island.center))
+        {
+            continue;
+        }
+        if (std::find(result.islandIndices.begin(), result.islandIndices.end(), int32_t(i)) ==
+            result.islandIndices.end())
+        {
+            result.islandIndices.push_back(int32_t(i));
+        }
+    }
+    return result;
 }

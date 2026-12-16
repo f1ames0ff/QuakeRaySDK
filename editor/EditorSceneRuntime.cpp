@@ -262,30 +262,41 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
     return light;
 }
 
-void UploadCutoutBackingGeometry(QrInstance instance, QrMaterial backingMaterial,
-                                 size_t surfaceIndex, const EditorSurface &surface)
+struct CutoutBackingMeshSpan
 {
-    if (backingMaterial == QR_NO_MATERIAL)
+    const QrVertex *verts = nullptr;
+    uint32_t vertCount = 0;
+    const uint32_t *indices = nullptr;
+    uint32_t indexCount = 0;
+};
+
+void UploadCutoutBackingGeometry(QrInstance instance, QrMaterial backingMaterial,
+                                 size_t surfaceIndex, bool hasAuthoredNormals,
+                                 const CutoutBackingMeshSpan &span)
+{
+    if (backingMaterial == QR_NO_MATERIAL || span.verts == nullptr || span.vertCount == 0u ||
+        span.indices == nullptr || span.indexCount == 0u)
     {
         return;
     }
 
-    std::vector<QrVertex> backingVertices = surface.vertices;
-    OffsetEditorVerticesAlongSmoothNormals(backingVertices, surface.indices, -1.6f);
+    std::vector<QrVertex> backingVertices(span.verts, span.verts + span.vertCount);
+    std::vector<uint32_t> backingIndices(span.indices, span.indices + span.indexCount);
+    OffsetEditorVerticesAlongSmoothNormals(backingVertices, backingIndices, -1.6f);
     std::vector<QrVertex> backingMeterVertices;
 
     QrGeometryUploadInfo backingUpload = {};
     backingUpload.uniqueID = 0x100000000ull + uint64_t(surfaceIndex) + 1u;
     backingUpload.flags =
-        (surface.hasAuthoredNormals ? 0u : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT)) |
+        (hasAuthoredNormals ? 0u : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT)) |
         uint32_t(QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT);
     backingUpload.geomType = QR_GEOMETRY_TYPE_STATIC;
     backingUpload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
     backingUpload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
     backingUpload.vertexCount = uint32_t(backingVertices.size());
     backingUpload.pVertices = backingVertices.data();
-    backingUpload.indexCount = uint32_t(surface.indices.size());
-    backingUpload.pIndices = surface.indices.data();
+    backingUpload.indexCount = uint32_t(backingIndices.size());
+    backingUpload.pIndices = backingIndices.data();
     backingUpload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     backingUpload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     backingUpload.texCoordScale[0] = 1.0f;
@@ -684,6 +695,7 @@ enum class ForceRasterSplitKind
     AllTraced,
     AllRasterized,
     Mixed,
+    AllSkipped,
 };
 
 struct ForceRasterSplitResult
@@ -789,22 +801,34 @@ void AppendFaceTriangleFan(const EditorSurfaceFace &face, std::vector<QrVertex> 
     }
 }
 
+bool FaceIsRenderEnabledAt(const std::vector<uint8_t> *faceEnabledMask, size_t faceIndex)
+{
+    return faceEnabledMask == nullptr || faceEnabledMask->empty() ||
+           faceIndex >= faceEnabledMask->size() || (*faceEnabledMask)[faceIndex] != 0u;
+}
+
 void CollectMixedIndexedSubsets(const EditorSurface &surface, bool explicitRanges,
                                 bool materialForceRasterize,
                                 const std::vector<uint32_t> &rasterizedAliasIds,
+                                const std::vector<uint8_t> *faceEnabledMask,
                                 ForceRasterSplitResult &out)
 {
     std::vector<uint32_t> rawTraced;
     std::vector<uint32_t> rawRaster;
     uint32_t cursor = 0u;
-    for (const EditorSurfaceFace &face : surface.faces)
+    for (size_t f = 0; f < surface.faces.size(); f++)
     {
+        const EditorSurfaceFace &face = surface.faces[f];
         const uint32_t count =
             explicitRanges
                 ? face.indexCount
                 : (face.positions.size() >= 3u ? uint32_t(face.positions.size() - 2u) * 3u : 0u);
         const uint32_t first = explicitRanges ? face.firstIndex : cursor;
         cursor += count;
+        if (!FaceIsRenderEnabledAt(faceEnabledMask, f))
+        {
+            continue;
+        }
         std::vector<uint32_t> &dst =
             FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds) ? rawRaster
                                                                                      : rawTraced;
@@ -815,35 +839,62 @@ void CollectMixedIndexedSubsets(const EditorSurface &surface, bool explicitRange
     CompactSurfaceSubset(surface, rawRaster, out.rasterVerts, out.rasterIndices);
 }
 
-ForceRasterSplitResult SplitSurfaceForceRasterized(
-    const EditorSurface &surface, bool materialForceRasterize,
-    const std::vector<uint32_t> &rasterizedAliasIds)
+struct SplitScanSummary
 {
-    ForceRasterSplitResult out;
-    if (surface.faces.empty() || (!materialForceRasterize && rasterizedAliasIds.empty()))
-    {
-        return out;
-    }
-
+    bool anyEnabled = false;
     bool anyTraced = false;
     bool anyRasterized = false;
-    for (const EditorSurfaceFace &face : surface.faces)
+};
+
+SplitScanSummary ScanSurfaceSplitFlags(const EditorSurface &surface, bool materialForceRasterize,
+                                         const std::vector<uint32_t> &rasterizedAliasIds,
+                                         const std::vector<uint8_t> *faceEnabledMask)
+{
+    SplitScanSummary sum;
+    for (size_t f = 0; f < surface.faces.size(); f++)
     {
-        if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
+        if (!FaceIsRenderEnabledAt(faceEnabledMask, f))
         {
-            anyRasterized = true;
+            continue;
+        }
+        sum.anyEnabled = true;
+        if (FaceIsForceRasterized(surface.faces[f], materialForceRasterize, rasterizedAliasIds))
+        {
+            sum.anyRasterized = true;
         }
         else
         {
-            anyTraced = true;
+            sum.anyTraced = true;
         }
     }
+    return sum;
+}
 
-    if (!anyRasterized)
+ForceRasterSplitResult SplitSurfaceForceRasterized(
+    const EditorSurface &surface, bool materialForceRasterize,
+    const std::vector<uint32_t> &rasterizedAliasIds,
+    const std::vector<uint8_t> *faceEnabledMask)
+{
+    ForceRasterSplitResult out;
+    const bool hasMask = faceEnabledMask != nullptr && !faceEnabledMask->empty();
+    if (surface.faces.empty() ||
+        (!materialForceRasterize && rasterizedAliasIds.empty() && !hasMask))
     {
         return out;
     }
-    if (!anyTraced)
+
+    const SplitScanSummary sum =
+        ScanSurfaceSplitFlags(surface, materialForceRasterize, rasterizedAliasIds, faceEnabledMask);
+    if (!sum.anyEnabled)
+    {
+        out.kind = ForceRasterSplitKind::AllSkipped;
+        return out;
+    }
+    if (!sum.anyRasterized && !hasMask)
+    {
+        return out;
+    }
+    if (!sum.anyTraced && !hasMask)
     {
         out.kind = ForceRasterSplitKind::AllRasterized;
         return out;
@@ -854,12 +905,17 @@ ForceRasterSplitResult SplitSurfaceForceRasterized(
     if (explicitRanges || HasSequentialFaceIndexCounts(surface))
     {
         CollectMixedIndexedSubsets(surface, explicitRanges, materialForceRasterize,
-                                   rasterizedAliasIds, out);
+                                   rasterizedAliasIds, faceEnabledMask, out);
         return out;
     }
 
-    for (const EditorSurfaceFace &face : surface.faces)
+    for (size_t f = 0; f < surface.faces.size(); f++)
     {
+        if (!FaceIsRenderEnabledAt(faceEnabledMask, f))
+        {
+            continue;
+        }
+        const EditorSurfaceFace &face = surface.faces[f];
         if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
         {
             AppendFaceTriangleFan(face, out.rasterVerts, out.rasterIndices);
@@ -958,11 +1014,13 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     decorationModelCache.clear();
     liveDynamicDecorationIndex = -1;
     ClearOverlayRuntimeState();
+    ClearSurfaceRuntimeState();
     if (!LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options))
     {
         return false;
     }
     SplitEditorSceneOverlayInstances(scene);
+    BuildEditorSceneSurfaceIslands(scene);
     CaptureBaseSceneCounts();
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
@@ -1181,9 +1239,16 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
         hasSavedLocalVolumes = false;
     }
 
+    if (scene.surfaceIslands.empty() && !scene.surfaces.empty())
+    {
+        BuildEditorSceneSurfaceIslands(scene);
+    }
     ReadEditorLevelOverlaysYaml(levelDoc.Text(), levelKey, overlayState, hasSavedOverlays);
     result.hasOverlays = hasSavedOverlays;
     RebuildAuthoredDecalCache();
+    ReadEditorLevelSurfacesYaml(levelDoc.Text(), levelKey, surfaceState, hasSavedSurfaces);
+    result.hasSurfaces = hasSavedSurfaces;
+    RebuildSurfaceMask();
 
     return result;
 }
@@ -1646,13 +1711,225 @@ void EditorSceneRuntime::UploadForceRasterizedSurfaces(QrInstance instance) cons
     }
 }
 
+namespace
+{
+struct SurfaceOverrideLookup
+{
+    std::unordered_map<std::string, const EditorSurfaceOverride *> island;
+    std::unordered_map<std::string, const EditorSurfaceOverride *> face;
+};
+
+SurfaceOverrideLookup BuildSurfaceOverrideLookup(const EditorSurfaceLevelState &state)
+{
+    SurfaceOverrideLookup lookup;
+    for (const EditorSurfaceOverride &ov : state.overrides)
+    {
+        if (ov.key.empty())
+        {
+            continue;
+        }
+        if (ov.granularity == EditorSurfaceTargetGranularity::Face)
+        {
+            lookup.face[ov.key] = &ov;
+        }
+        else
+        {
+            lookup.island[ov.key] = &ov;
+        }
+    }
+    return lookup;
+}
+
+void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
+                               const EditorSurfaceOverride *ov, bool &renderEnabled,
+                               bool &dtalEnabled)
+{
+    if (ov == nullptr)
+    {
+        return;
+    }
+    if (!ov->group.empty())
+    {
+        const int32_t grpIdx = FindEditorSurfaceGroupIndex(state, ov->group);
+        if (grpIdx >= 0)
+        {
+            const EditorSurfaceGroup &grp = state.groups[size_t(grpIdx)];
+            renderEnabled = grp.enabled;
+            dtalEnabled = grp.allowDtal;
+        }
+    }
+    if (ov->hasEnabled)
+    {
+        renderEnabled = ov->enabled;
+    }
+    if (ov->hasAllowDtal)
+    {
+        dtalEnabled = ov->allowDtal;
+    }
+}
+} // namespace
+
+void EditorSceneRuntime::ClearSurfaceRuntimeState()
+{
+    surfaceState = {};
+    hasSavedSurfaces = false;
+    m_faceRenderMask.clear();
+    m_faceDtalMask.clear();
+}
+
+void EditorSceneRuntime::RebuildSurfaceMask()
+{
+    if (scene.surfaceIslands.empty() && !scene.surfaces.empty())
+    {
+        BuildEditorSceneSurfaceIslands(scene);
+    }
+
+    m_faceRenderMask.assign(scene.surfaces.size(), {});
+    m_faceDtalMask.assign(scene.surfaces.size(), {});
+    if (surfaceState.overrides.empty())
+    {
+        return;
+    }
+
+    const SurfaceOverrideLookup lookup = BuildSurfaceOverrideLookup(surfaceState);
+    if (lookup.island.empty() && lookup.face.empty())
+    {
+        return;
+    }
+
+    for (size_t s = 0; s < scene.surfaces.size(); s++)
+    {
+        const size_t faceCount = scene.surfaces[s].faces.size();
+        if (faceCount == 0u)
+        {
+            continue;
+        }
+        std::vector<uint8_t> renderVec(faceCount, 1u);
+        std::vector<uint8_t> dtalVec(faceCount, 1u);
+        bool anyRenderDisabled = false;
+        bool anyDtalDisabled = false;
+        for (size_t f = 0; f < faceCount; f++)
+        {
+            bool renderEnabled = true;
+            bool dtalEnabled = true;
+            const int32_t islandIdx =
+                (s < scene.surfaceFaceToIsland.size() && f < scene.surfaceFaceToIsland[s].size())
+                    ? scene.surfaceFaceToIsland[s][f]
+                    : -1;
+            if (islandIdx >= 0 && size_t(islandIdx) < scene.surfaceIslands.size())
+            {
+                const auto it =
+                    lookup.island.find(scene.surfaceIslands[size_t(islandIdx)].islandKey);
+                ApplySurfaceOverrideFlags(surfaceState, it != lookup.island.end() ? it->second : nullptr,
+                                          renderEnabled, dtalEnabled);
+            }
+            if (!lookup.face.empty())
+            {
+                const auto fit = lookup.face.find(BuildEditorSurfaceFaceKey(scene, s, f));
+                ApplySurfaceOverrideFlags(surfaceState,
+                                          fit != lookup.face.end() ? fit->second : nullptr,
+                                          renderEnabled, dtalEnabled);
+            }
+            dtalEnabled = renderEnabled && dtalEnabled;
+            renderVec[f] = renderEnabled ? 1u : 0u;
+            dtalVec[f] = dtalEnabled ? 1u : 0u;
+            anyRenderDisabled = anyRenderDisabled || !renderEnabled;
+            anyDtalDisabled = anyDtalDisabled || !dtalEnabled;
+        }
+        if (anyRenderDisabled)
+        {
+            m_faceRenderMask[s] = std::move(renderVec);
+        }
+        if (anyDtalDisabled)
+        {
+            m_faceDtalMask[s] = std::move(dtalVec);
+        }
+    }
+}
+
+bool EditorSceneRuntime::IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceRenderMask.size() || m_faceRenderMask[surfaceIndex].empty() ||
+        faceIndex >= m_faceRenderMask[surfaceIndex].size())
+    {
+        return true;
+    }
+    return m_faceRenderMask[surfaceIndex][faceIndex] != 0u;
+}
+
+bool EditorSceneRuntime::IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceDtalMask.size() || m_faceDtalMask[surfaceIndex].empty() ||
+        faceIndex >= m_faceDtalMask[surfaceIndex].size())
+    {
+        return true;
+    }
+    return m_faceDtalMask[surfaceIndex][faceIndex] != 0u;
+}
+
+bool EditorSceneRuntime::IsIslandRenderEnabled(size_t islandIndex) const
+{
+    if (islandIndex >= scene.surfaceIslands.size())
+    {
+        return true;
+    }
+    const EditorSurfaceIsland &island = scene.surfaceIslands[islandIndex];
+    if (island.faceIndices.empty())
+    {
+        return true;
+    }
+    for (const uint32_t faceIdx : island.faceIndices)
+    {
+        if (IsFaceRenderEnabled(island.surfaceIndex, faceIdx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EditorSceneRuntime::IsIslandDtalEnabled(size_t islandIndex) const
+{
+    if (islandIndex >= scene.surfaceIslands.size())
+    {
+        return true;
+    }
+    const EditorSurfaceIsland &island = scene.surfaceIslands[islandIndex];
+    if (island.faceIndices.empty())
+    {
+        return true;
+    }
+    for (const uint32_t faceIdx : island.faceIndices)
+    {
+        if (IsFaceDtalEnabled(island.surfaceIndex, faceIdx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EditorSceneRuntime::SurfaceHasAnyDisabledFace(size_t surfaceIndex) const
+{
+    return surfaceIndex < m_faceRenderMask.size() && !m_faceRenderMask[surfaceIndex].empty();
+}
+
 EditorSceneRuntime::TracedUploadSlice EditorSceneRuntime::PartitionSurfaceForUpload(
-    const EditorSurface &surface, const EditorMaterialParams &params, QrMaterial material,
-    std::vector<QrVertex> &tracedVertsScratch, std::vector<uint32_t> &tracedIndicesScratch)
+    size_t surfaceIndex, const EditorSurface &surface, const EditorMaterialParams &params,
+    QrMaterial material, std::vector<QrVertex> &tracedVertsScratch,
+    std::vector<uint32_t> &tracedIndicesScratch)
 {
     TracedUploadSlice slice;
+    const std::vector<uint8_t> *faceMask =
+        (surfaceIndex < m_faceRenderMask.size() && !m_faceRenderMask[surfaceIndex].empty())
+            ? &m_faceRenderMask[surfaceIndex]
+            : nullptr;
     ForceRasterSplitResult split = SplitSurfaceForceRasterized(
-        surface, params.forceRasterize, m_uploadedForceRasterizedAliasIds);
+        surface, params.forceRasterize, m_uploadedForceRasterizedAliasIds, faceMask);
+    if (split.kind == ForceRasterSplitKind::AllSkipped)
+    {
+        return slice;
+    }
     if (split.kind == ForceRasterSplitKind::AllRasterized)
     {
         if (!surface.vertices.empty() && !surface.indices.empty())
@@ -1720,7 +1997,7 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     std::vector<QrVertex> tracedVertsScratch;
     std::vector<uint32_t> tracedIndicesScratch;
     const TracedUploadSlice slice = PartitionSurfaceForUpload(
-        surface, params, material, tracedVertsScratch, tracedIndicesScratch);
+        surfaceIndex, surface, params, material, tracedVertsScratch, tracedIndicesScratch);
     if (!slice.hasTraced)
     {
         return true;
@@ -1774,8 +2051,14 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     if (surface.isCutoutUnderlay && !isSkySurface &&
         HasEnabledSurfaceUnderlayStage(scene, surface, params))
     {
+        const CutoutBackingMeshSpan backingSpan{
+            slice.verts,
+            slice.vertCount,
+            slice.indices,
+            slice.indexCount,
+        };
         UploadCutoutBackingGeometry(instance, overlayCache.GetCutoutBackingMaterial(instance),
-                                    surfaceIndex, surface);
+                                    surfaceIndex, surface.hasAuthoredNormals, backingSpan);
     }
     return true;
 }
@@ -1789,6 +2072,9 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
             return SurfaceMaterialWithOverride(instance, assets, surf, params, fallbackMaterial);
         },
         [&](QrMaterial mat) { return MaterialEmissionOf(mat); },
+        [&](size_t surfaceIndex, size_t faceIndex) {
+            return IsFaceDtalEnabled(surfaceIndex, faceIndex);
+        },
     };
 
     EditorDtalBuildResult built;
@@ -1828,6 +2114,7 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
 
     materialBakes.BeginPass();
     m_forceRasterizedBatches.clear();
+    RebuildSurfaceMask();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
     m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
     uint32_t uploadedSurfaces = 0;
@@ -3920,6 +4207,7 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     m_baseMaxAliasInstanceId = 0;
     m_baseSceneCountsCaptured = false;
     ClearOverlayRuntimeState();
+    ClearSurfaceRuntimeState();
     scene = EditorScene{};
     materials = EditorMaterialTable{};
 }
@@ -5133,7 +5421,9 @@ bool HasOverlayShaderOverrideRequiringSplit(const EditorScene &scene,
         const EditorResolvedOverlayState resolved =
             ResolveEditorOverlayInstanceState(scene, overlayState, i, matchedOv);
         if (!resolved.effectiveVisible || resolved.promoteToTraced ||
-            std::fabs(resolved.normalOffset) > 1.0e-4f)
+            std::fabs(resolved.normalOffset) > 1.0e-4f || resolved.hasEffectiveColor ||
+            !resolved.effectiveAllowEmissive ||
+            std::fabs(resolved.effectiveEmissiveScale - 1.0f) > 1.0e-4f)
         {
             return true;
         }
@@ -5235,10 +5525,21 @@ void EditorSceneRuntime::UploadPromotedSingleMapOverlay(QrInstance instance,
         return;
     }
 
+    EditorMaterialParams effectiveParams = params;
+    if (!resolved.effectiveAllowEmissive)
+    {
+        effectiveParams.emissiveFactor = 0.0f;
+        effectiveParams.emissiveTexture.clear();
+    }
+    else
+    {
+        effectiveParams.emissiveFactor *= std::max(0.0f, resolved.effectiveEmissiveScale);
+    }
+
     const std::string fallbackImage = FindOverlayBaseImageName(surf);
     int32_t texIdx = -1;
     QrMaterial mat = ResolvePromotedTracedMaterial(instance, assets, surf.shaderName, fallbackImage,
-                                                   params, texIdx);
+                                                   effectiveParams, texIdx);
     if (mat == QR_NO_MATERIAL)
     {
         mat = fallbackMaterial;
@@ -5276,10 +5577,12 @@ void EditorSceneRuntime::UploadPromotedSingleMapOverlay(QrInstance instance,
     upload.pVertices = verts.data();
     upload.indexCount = uint32_t(indices.size());
     upload.pIndices = indices.data();
-    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = mat;
-    ApplyEditorMaterial(params, passThrough, upload);
+    ApplyEditorMaterial(effectiveParams, passThrough, upload);
+    upload.layerColors[0].data[0] *= std::max(0.0f, resolved.effectiveColor[0]);
+    upload.layerColors[0].data[1] *= std::max(0.0f, resolved.effectiveColor[1]);
+    upload.layerColors[0].data[2] *= std::max(0.0f, resolved.effectiveColor[2]);
     SetIdentityMatrix3x4(upload.transform);
     EditorMetersGeometry(upload, meterVertices);
     qrUploadGeometry(instance, &upload);
@@ -5298,7 +5601,9 @@ void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
     }
     const EditorAuthoredDecal &decal = overlayState.authoredDecals[decalIndex];
     const EditorAuthoredDecalMesh &mesh = authoredDecalMeshes[decalIndex];
-    if (!decal.enabled || !decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
+    const EditorResolvedOverlayState resolved =
+        ResolveEditorAuthoredDecalState(overlayState, decalIndex);
+    if (!resolved.effectiveVisible || !decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
         decal.texture.empty() || !mesh.valid || mesh.vertices.empty() || mesh.indices.empty())
     {
         return;
@@ -5312,9 +5617,20 @@ void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
         return;
     }
 
+    EditorMaterialParams effectiveParams = params;
+    if (!resolved.effectiveAllowEmissive)
+    {
+        effectiveParams.emissiveFactor = 0.0f;
+        effectiveParams.emissiveTexture.clear();
+    }
+    else
+    {
+        effectiveParams.emissiveFactor *= std::max(0.0f, resolved.effectiveEmissiveScale);
+    }
+
     int32_t texIdx = -1;
     QrMaterial mat = ResolvePromotedTracedMaterial(instance, assets, decal.texture, decal.texture,
-                                                   params, texIdx);
+                                                   effectiveParams, texIdx);
     if (mat == QR_NO_MATERIAL)
     {
         mat = fallbackMaterial;
@@ -5338,10 +5654,12 @@ void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
     upload.pVertices = mesh.vertices.data();
     upload.indexCount = uint32_t(mesh.indices.size());
     upload.pIndices = mesh.indices.data();
-    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = mat;
-    ApplyEditorMaterial(params, passThrough, upload);
+    ApplyEditorMaterial(effectiveParams, passThrough, upload);
+    upload.layerColors[0].data[0] *= std::max(0.0f, resolved.effectiveColor[0]);
+    upload.layerColors[0].data[1] *= std::max(0.0f, resolved.effectiveColor[1]);
+    upload.layerColors[0].data[2] *= std::max(0.0f, resolved.effectiveColor[2]);
     SetIdentityMatrix3x4(upload.transform);
     EditorMetersGeometry(upload, meterVertices);
     qrUploadGeometry(instance, &upload);

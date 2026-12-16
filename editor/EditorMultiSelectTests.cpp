@@ -79,6 +79,7 @@ struct RecordedTracedUpload
     uint32_t flags = 0;
     QrGeometryType geomType = QR_GEOMETRY_TYPE_STATIC;
     QrGeometryPassThroughType passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    QrFloat4D layerColor0 = { 1.0f, 1.0f, 1.0f, 1.0f };
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
 };
@@ -389,6 +390,7 @@ QrResult QRCONV qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadIn
         rec.flags = pUploadInfo->flags;
         rec.geomType = pUploadInfo->geomType;
         rec.passThroughType = pUploadInfo->passThroughType;
+        rec.layerColor0 = pUploadInfo->layerColors[0];
         if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
         {
             rec.vertices.assign(pUploadInfo->pVertices,
@@ -13283,6 +13285,407 @@ bool TestOverlayUndoRedoAndInitialTab()
                  "ResolveEditorInitialTab overlay aliases failed");
 }
 
+namespace
+{
+
+EditorSurfaceFace MakeQuadFace(float x0, float y0, float z0, float x1, float y1,
+                               const std::string &tag = {}, uint32_t aliasId = 0)
+{
+    EditorSurfaceFace f;
+    f.normal[2] = 1.0f;
+    f.cluster = 1;
+    f.instanceTag = tag;
+    f.aliasInstanceId = aliasId;
+    f.positions = {
+        QrFloat3D{ { x0, y0, z0 } },
+        QrFloat3D{ { x1, y0, z0 } },
+        QrFloat3D{ { x1, y1, z0 } },
+        QrFloat3D{ { x0, y1, z0 } },
+    };
+    f.texCoords = {
+        QrFloat2D{ { 0.0f, 0.0f } },
+        QrFloat2D{ { 1.0f, 0.0f } },
+        QrFloat2D{ { 1.0f, 1.0f } },
+        QrFloat2D{ { 0.0f, 1.0f } },
+    };
+    return f;
+}
+
+void AppendFaceToSurface(EditorSurface &surf, const EditorSurfaceFace &face)
+{
+    EditorSurfaceFace copy = face;
+    const uint32_t baseVert = uint32_t(surf.vertices.size());
+    copy.firstIndex = uint32_t(surf.indices.size());
+    copy.indexCount = 6u;
+    for (size_t i = 0; i < face.positions.size(); i++)
+    {
+        QrVertex v = {};
+        std::copy_n(face.positions[i].data, 3, v.position);
+        std::copy_n(face.normal, 3, v.normal);
+        std::copy_n(face.texCoords[i].data, 2, v.texCoord);
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = face.cluster;
+        surf.vertices.push_back(v);
+    }
+    const uint32_t idx[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+    for (uint32_t k : idx)
+    {
+        surf.indices.push_back(baseVert + k);
+    }
+    surf.faces.push_back(std::move(copy));
+}
+
+EditorTexture MakeSolidTestTexture(const std::string &name, uint8_t r, uint8_t g, uint8_t b,
+                                   bool overlay = false)
+{
+    EditorTexture t;
+    t.name = name;
+    t.width = 2;
+    t.height = 2;
+    t.isNonTracedOverlay = overlay;
+    for (int i = 0; i < 4; i++)
+    {
+        t.rgba.push_back(r);
+        t.rgba.push_back(g);
+        t.rgba.push_back(b);
+        t.rgba.push_back(255u);
+    }
+    return t;
+}
+
+} // namespace
+
+bool TestSurfaceIslandSplittingAndFaceKeys()
+{
+    auto buildTestScene = []() {
+        EditorScene s;
+        s.textures.push_back(MakeSolidTestTexture("textures/wall", 200, 200, 200));
+        EditorSurface surf;
+        surf.textureName = "textures/wall";
+        surf.texture = 0;
+        surf.hasAuthoredNormals = true;
+        AppendFaceToSurface(surf, MakeQuadFace(0.0f, 0.0f, 0.0f, 10.0f, 10.0f, "room_a"));
+        AppendFaceToSurface(surf, MakeQuadFace(10.0f, 0.0f, 0.0f, 20.0f, 10.0f, "room_a"));
+        AppendFaceToSurface(surf, MakeQuadFace(20.0f, 0.0f, 0.0f, 30.0f, 10.0f, "room_b"));
+        AppendFaceToSurface(surf, MakeQuadFace(100.0f, 0.0f, 0.0f, 110.0f, 10.0f, "room_a"));
+        s.surfaces.push_back(std::move(surf));
+        BuildEditorSceneSurfaceIslands(s);
+        return s;
+    };
+
+    const EditorScene a = buildTestScene();
+    const EditorScene b = buildTestScene();
+    if (!Check(a.surfaceIslands.size() == 3u && a.surfaceFaceToIsland.size() == 1u &&
+                   a.surfaceFaceToIsland[0].size() == 4u,
+               "Expected 3 spatial/tag islands across 4 faces"))
+    {
+        return false;
+    }
+
+    const int32_t i0 = a.surfaceFaceToIsland[0][0];
+    const int32_t i1 = a.surfaceFaceToIsland[0][1];
+    const int32_t i2 = a.surfaceFaceToIsland[0][2];
+    const int32_t i3 = a.surfaceFaceToIsland[0][3];
+    const bool groupingOk = (i0 >= 0 && i0 == i1 && i2 >= 0 && i2 != i0 && i3 >= 0 && i3 != i0 &&
+                             i3 != i2 && a.surfaceIslands[size_t(i2)].instanceTag == "room_b");
+    const bool deterministicOk =
+        a.surfaceIslands[0].islandKey == b.surfaceIslands[0].islandKey &&
+        a.surfaceIslands[1].islandKey == b.surfaceIslands[1].islandKey &&
+        a.surfaceIslands[2].islandKey == b.surfaceIslands[2].islandKey;
+    const std::string fk0 = BuildEditorSurfaceFaceKey(a, 0u, 0u);
+    const std::string fk1 = BuildEditorSurfaceFaceKey(a, 0u, 1u);
+    return Check(groupingOk && deterministicOk && !fk0.empty() && fk0 != fk1,
+                 "Surface island weld, instanceTag split, deterministic key, or face key mismatch");
+}
+
+bool TestPerSurfaceDisableExcludesRenderAndDtal()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1235));
+    const QrMaterial fallbackMat = 1;
+
+    EditorSceneRuntime rt;
+    rt.settings.truelight = 1.0f;
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/lamp_tile", 255, 180, 120));
+    EditorSurface surf;
+    surf.textureName = "textures/lamp_tile";
+    surf.texture = 0;
+    surf.hasAuthoredNormals = true;
+    AppendFaceToSurface(surf, MakeQuadFace(-30.0f, -10.0f, 0.0f, -10.0f, 10.0f));
+    AppendFaceToSurface(surf, MakeQuadFace(10.0f, -10.0f, 0.0f, 30.0f, 10.0f));
+    rt.scene.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(rt.scene);
+    EditorMaterialParams &mp =
+        rt.materials.At(size_t(rt.materials.Ensure("textures/lamp_tile")));
+    mp.luma = true;
+    mp.emissiveFactor = 2.0f;
+    mp.lightBrightness = 4.0f;
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const size_t baseTracedCount = g_recordedTracedUploads.size();
+    const size_t baseDtalCount = rt.emissiveLights.size();
+    if (!Check(baseTracedCount == 1u && baseDtalCount >= 2u,
+               "Expected baseline emissive surface upload and >= 2 DTAL lights"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
+
+    const int32_t islLeft = rt.scene.surfaceFaceToIsland[0][0];
+    const int32_t islRight = rt.scene.surfaceFaceToIsland[0][1];
+    EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+        rt.surfaceState, rt.scene.surfaceIslands[size_t(islLeft)].islandKey,
+        EditorSurfaceTargetGranularity::Island);
+    ov.hasEnabled = true;
+    ov.enabled = false;
+    rt.RebuildSurfaceMask();
+
+    const bool maskOk =
+        !rt.IsIslandRenderEnabled(size_t(islLeft)) && !rt.IsIslandDtalEnabled(size_t(islLeft)) &&
+        rt.IsIslandRenderEnabled(size_t(islRight)) && rt.IsIslandDtalEnabled(size_t(islRight)) &&
+        rt.SurfaceHasAnyDisabledFace(0u);
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const bool uploadFiltered =
+        g_recordedTracedUploads.size() == 1u && g_recordedTracedUploads[0].vertices.size() == 4u &&
+        g_recordedTracedUploads[0].vertices[0].position[0] > 0.0f &&
+        rt.emissiveLights.size() >= 1u && rt.emissiveLights.size() < baseDtalCount &&
+        rt.emissiveLights[0].center[0] > 0.0f;
+
+    const float rayOrigin[3] = { -20.0f, 0.0f, 50.0f };
+    const float rayDir[3] = { 0.0f, 0.0f, -1.0f };
+    const auto skipDisabled = [&](size_t s, size_t f) { return rt.IsFaceRenderEnabled(s, f); };
+    const EditorFacePick pickHidden =
+        PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials, skipDisabled);
+    const EditorFacePick pickShown = PickSceneFace(rt.scene, rayOrigin, rayDir, &rt.materials);
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(maskOk && uploadFiltered && pickHidden.surface < 0 && pickShown.surface == 0 &&
+                     pickShown.face == 0,
+                 "Disabled island must be omitted from BVH, DTAL, and default ray picking");
+}
+
+bool TestSurfaceGroupsDisableAndYamlParity()
+{
+    const std::string baseYaml =
+        "e1m1:\n"
+        "  sky:\n"
+        "    scale: 1.5\n"
+        "e1m2:\n"
+        "  fog:\n"
+        "    density: 0.02\n";
+
+    EditorSceneRuntime rt;
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/trim", 180, 180, 180));
+    EditorSurface surf;
+    surf.textureName = "textures/trim";
+    surf.texture = 0;
+    AppendFaceToSurface(surf, MakeQuadFace(0.0f, 0.0f, 0.0f, 10.0f, 10.0f));
+    AppendFaceToSurface(surf, MakeQuadFace(40.0f, 0.0f, 0.0f, 50.0f, 10.0f));
+    AppendFaceToSurface(surf, MakeQuadFace(80.0f, 0.0f, 0.0f, 90.0f, 10.0f));
+    rt.scene.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(rt.scene);
+    rt.materials.Ensure("textures/trim");
+
+    EditorSurfaceLevelState state;
+    state.groups.push_back({ "hidden", false, false });
+    for (int f = 0; f < 2; f++)
+    {
+        const int32_t islIdx = rt.scene.surfaceFaceToIsland[0][size_t(f)];
+        EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+            state, rt.scene.surfaceIslands[size_t(islIdx)].islandKey,
+            EditorSurfaceTargetGranularity::Island);
+        ov.group = "hidden";
+    }
+    EditorSurfaceOverride &faceOv = GetOrCreateEditorSurfaceOverride(
+        state, BuildEditorSurfaceFaceKey(rt.scene, 0u, 2u), EditorSurfaceTargetGranularity::Face);
+    faceOv.hasAllowDtal = true;
+    faceOv.allowDtal = false;
+
+    std::string yaml = baseYaml;
+    MergeEditorLevelSurfacesYaml(yaml, "e1m1", state);
+    EditorSurfaceLevelState readBack;
+    bool hasBlock = false;
+    ReadEditorLevelSurfacesYaml(yaml, "e1m1", readBack, hasBlock);
+    if (!Check(hasBlock && readBack == state &&
+                   yaml.find("e1m2:\n  fog:\n    density: 0.02\n") != std::string::npos,
+               "Surfaces YAML round-trip or sibling level preservation failed"))
+    {
+        return false;
+    }
+
+    EditorLevelDocument doc;
+    doc.LoadFromText(yaml);
+    const EditorLevelApplyResult applied = rt.ApplyLevelDocument(doc, "e1m1");
+    const bool parityOk =
+        applied.hasSurfaces && rt.hasSavedSurfaces && rt.surfaceState == state &&
+        !rt.IsFaceRenderEnabled(0u, 0u) && !rt.IsFaceDtalEnabled(0u, 0u) &&
+        !rt.IsFaceRenderEnabled(0u, 1u) && !rt.IsFaceDtalEnabled(0u, 1u) &&
+        rt.IsFaceRenderEnabled(0u, 2u) && !rt.IsFaceDtalEnabled(0u, 2u);
+
+    MergeEditorLevelSurfacesYaml(yaml, "e1m1", EditorSurfaceLevelState{});
+    EditorSurfaceLevelState cleared;
+    bool hasAfterClear = true;
+    ReadEditorLevelSurfacesYaml(yaml, "e1m1", cleared, hasAfterClear);
+    return Check(parityOk && !hasAfterClear && cleared.IsEmpty(),
+                 "ApplyLevelDocument surface groups parity or empty YAML cleanup failed");
+}
+
+bool TestOverlayHostInstanceColorAndGroupColorOverrides()
+{
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1236));
+    const QrMaterial fallbackMat = 1;
+    const EditorCameraBasis cam = {
+        { 0.0f, 0.0f, 50.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+        1.0f, 1.0f, 800.0f, 600.0f,
+    };
+
+    EditorSceneRuntime rt;
+    rt.scene.textures.push_back(MakeSolidTestTexture("decals/neon", 255, 255, 255, true));
+    auto makeColOverlay = [](float r, float g, float b) {
+        EditorOverlaySurface s;
+        s.shaderName = "decals/neon";
+        AppendQuadToOverlaySurface(s, 10.0f, 0.0f, 5.0f, 16.0f, 16.0f, 0.0f, 0.0f, 1.0f);
+        EditorOverlayStage st;
+        st.map = "decals/neon";
+        st.blended = true;
+        st.additive = true;
+        st.blendSrc = QR_BLEND_FACTOR_ONE;
+        st.blendDst = QR_BLEND_FACTOR_ONE;
+        s.stages.push_back(st);
+        s.firstOverlayStage = 0u;
+        s.endOverlayStage = 1u;
+        s.hasInstanceColor = true;
+        s.instanceColor[0] = r;
+        s.instanceColor[1] = g;
+        s.instanceColor[2] = b;
+        return s;
+    };
+    rt.scene.overlaySurfaces.push_back(makeColOverlay(1.0f, 0.0f, 0.0f));
+    rt.scene.overlaySurfaces.push_back(makeColOverlay(0.0f, 0.0f, 1.0f));
+    SplitEditorSceneOverlayInstances(rt.scene);
+    rt.CaptureBaseSceneCounts();
+    rt.materials.Ensure("decals/neon");
+    rt.CreateTextureMaterials(dummyInstance, assets);
+
+    const bool keysOk = rt.scene.overlaySurfaces.size() == 2u &&
+                        rt.scene.overlaySurfaces[0].instanceKey.find("@cff0000") !=
+                            std::string::npos &&
+                        rt.scene.overlaySurfaces[1].instanceKey.find("@c0000ff") !=
+                            std::string::npos;
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool hostColOk = g_recordedRasterUploads.size() == 2u &&
+                           Near(g_recordedRasterUploads[0].color.data[0], 1.5f, 0.05f) &&
+                           g_recordedRasterUploads[0].color.data[2] < 0.05f &&
+                           g_recordedRasterUploads[1].color.data[2] > 1.4f &&
+                           g_recordedRasterUploads[1].color.data[0] < 0.05f;
+
+    EditorOverlayGroup grp;
+    grp.name = "green_grp";
+    grp.hasColor = true;
+    grp.color[0] = 0.0f;
+    grp.color[1] = 1.0f;
+    grp.color[2] = 0.0f;
+    grp.emissiveScale = 2.0f;
+    rt.overlayState.groups.push_back(grp);
+    EditorOverlayInstanceOverride &ov0 =
+        GetOrCreateEditorOverlayOverride(rt.scene, rt.overlayState, 0u);
+    ov0.group = "green_grp";
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool groupTintOk = g_recordedRasterUploads.size() == 2u &&
+                             g_recordedRasterUploads[0].color.data[1] > 2.5f &&
+                             g_recordedRasterUploads[0].color.data[0] < 0.05f;
+
+    ov0.hasColor = true;
+    ov0.color[0] = 1.0f;
+    ov0.color[1] = 1.0f;
+    ov0.color[2] = 0.0f;
+    ov0.promoteToTraced = true;
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const bool promotedTintOk =
+        g_recordedTracedUploads.size() == 1u &&
+        Near(g_recordedTracedUploads[0].layerColor0.data[0], 1.0f, 1e-3f) &&
+        Near(g_recordedTracedUploads[0].layerColor0.data[1], 1.0f, 1e-3f) &&
+        g_recordedTracedUploads[0].layerColor0.data[2] < 0.05f;
+
+    rt.overlayState.groups[0].enabled = false;
+    rt.overlayState.overrides[0].promoteToTraced = false;
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool groupDisableOk = g_recordedRasterUploads.size() == 1u;
+
+    std::string yaml = "e1m1:\n  sky:\n    scale: 1.0\n";
+    MergeEditorLevelOverlaysYaml(yaml, "e1m1", rt.overlayState);
+    EditorOverlayLevelState roundTrip;
+    bool hasOv = false;
+    ReadEditorLevelOverlaysYaml(yaml, "e1m1", roundTrip, hasOv);
+    const bool yamlRoundTripOk = (roundTrip == rt.overlayState);
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(keysOk, "Host instanceColor keysOk failed") &&
+           Check(hostColOk, "Host instanceColor hostColOk failed") &&
+           Check(groupTintOk, "Host instanceColor groupTintOk failed") &&
+           Check(promotedTintOk, "Host instanceColor promotedTintOk failed") &&
+           Check(groupDisableOk, "Host instanceColor groupDisableOk failed") &&
+           Check(hasOv, "Host instanceColor hasOv failed") &&
+           Check(yamlRoundTripOk, "Host instanceColor roundTrip YAML failed");
+}
+
+bool TestEditorDisabledAndColorFilters()
+{
+    static constexpr float kWhite[3] = { 1.0f, 1.0f, 1.0f };
+    static constexpr float kGray[3] = { 0.45f, 0.46f, 0.45f };
+    static constexpr float kRed[3] = { 1.0f, 0.15f, 0.05f };
+    static constexpr float kGreen[3] = { 0.2f, 0.95f, 0.15f };
+    static constexpr float kBlue[3] = { 0.1f, 0.55f, 1.0f };
+    static constexpr float kPurple[3] = { 0.85f, 0.2f, 0.95f };
+
+    const bool hueOk =
+        ClassifyEditorColorHue(kWhite) == EditorColorHueBucket::Neutral &&
+        ClassifyEditorColorHue(kGray) == EditorColorHueBucket::Neutral &&
+        ClassifyEditorColorHue(kRed) == EditorColorHueBucket::Warm &&
+        ClassifyEditorColorHue(kGreen) == EditorColorHueBucket::YellowGreen &&
+        ClassifyEditorColorHue(kBlue) == EditorColorHueBucket::Cool &&
+        ClassifyEditorColorHue(kPurple) == EditorColorHueBucket::Purple;
+
+    EditorMaterialTable mats;
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    history.Reset(mats, s0);
+
+    EditorUndoSnapshot s1 = s0;
+    s1.state.surfaceState.groups.push_back({ "hidden", false, false });
+    EditorSurfaceOverride sov;
+    sov.key = "textures/wall#0@0_0_0";
+    sov.group = "hidden";
+    s1.state.surfaceState.overrides.push_back(sov);
+    s1.selection.selectedSurfaceIslands = { 0 };
+    history.CommitIfChanged(s1);
+    const std::string undoLbl = history.NextUndoLabel();
+    const bool lblOk = (undoLbl == "Surfaces & Groups");
+    if (!lblOk)
+    {
+        std::fprintf(stderr, "undoLbl='%s'\n", undoLbl.c_str());
+    }
+    const EditorUndoSnapshot *undone = history.Undo();
+    const bool undoOk = (undone != nullptr && undone->state.surfaceState.IsEmpty());
+    const EditorUndoSnapshot *redone = history.Redo();
+    const bool redoOk =
+        (redone != nullptr && redone->state.surfaceState.groups.size() == 1u &&
+         redone->selection.selectedSurfaceIslands == std::vector<int32_t>{ 0 });
+    return Check(hueOk, "Color hue classification failed") &&
+           Check(lblOk, "Undo label Surfaces & Groups failed") &&
+           Check(undoOk, "Undo surfaceState restore failed") &&
+           Check(redoOk, "Redo surfaceState restore failed");
+}
+
 } // namespace
 
 int main()
@@ -13376,6 +13779,11 @@ int main()
         TestAuthoredDecalProjectionAndUpload,
         TestOverlayLevelYamlPersistenceAndRuntimeParity,
         TestOverlayUndoRedoAndInitialTab,
+        TestSurfaceIslandSplittingAndFaceKeys,
+        TestPerSurfaceDisableExcludesRenderAndDtal,
+        TestSurfaceGroupsDisableAndYamlParity,
+        TestOverlayHostInstanceColorAndGroupColorOverrides,
+        TestEditorDisabledAndColorFilters,
     };
 
     for (TestFn test : kTests)
