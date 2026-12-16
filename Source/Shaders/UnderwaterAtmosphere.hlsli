@@ -157,7 +157,7 @@ float3 underwaterMurkScatterAlbedo(const uint media, const float3 activeWaterCol
         const float3 tint = lerp(slimeBase, scaled, 0.65);
         const float tintPeak = max(tint.r, max(tint.g, tint.b));
         const float3 normTint = (tintPeak > 1e-4) ? (tint / tintPeak) : float3(0.32, 1.0, 0.10);
-        return clamp(normTint * (0.44 * inten), (float3)0.0, (float3)0.68);
+        return clamp(normTint * (0.48 * inten), (float3)0.0, (float3)0.72);
     }
 
     const float3 rawWater = saturate(activeWaterColor);
@@ -168,11 +168,11 @@ float3 underwaterMurkScatterAlbedo(const uint media, const float3 activeWaterCol
     const float3 tint = lerp(oceanBase, scaled, 0.70);
     const float tintPeak = max(tint.r, max(tint.g, tint.b));
     const float3 normTint = (tintPeak > 1e-4) ? (tint / tintPeak) : float3(0.30, 0.85, 1.0);
-    return clamp(normTint * (0.48 * inten), (float3)0.0, (float3)0.74);
+    return clamp(normTint * (0.56 * inten), (float3)0.0, (float3)0.80);
 }
 #endif
 
-#if defined(DESC_SET_FRAMEBUFFERS) && defined(DESC_SET_GLOBAL_UNIFORM) && !defined(Q2_MURK_COMPOSE_HELPER)
+#if defined(DESC_SET_FRAMEBUFFERS) && defined(DESC_SET_GLOBAL_UNIFORM)
 void computeUnderwaterDistanceSample(
     int2 renderPix,
     out float outWaterDist,
@@ -259,67 +259,43 @@ void computeUnderwaterDistance(
 }
 #endif
 
-#if defined(DESC_SET_GLOBAL_UNIFORM) && defined(Q2_MURK_COMPOSE_HELPER)
-float4 underwaterMurkApplyEndpointDirect(
-    const float4 fogAccum,
-    const float3 endpointDirect,
-    const float4 throughputSample,
-    const bool isSky)
-{
-    if (isSky ||
-        !(fogAccum.a > 1e-4) ||
-        globalUniform.debugShowFlags != 0u ||
-        !isfinite(globalUniform.transparencyFroxelBlendParams.y) ||
-        !(globalUniform.transparencyFroxelBlendParams.y > 1e-4) ||
-        !isfinite(globalUniform.transparencyFroxelBlendParams.z) ||
-        !(globalUniform.transparencyFroxelBlendParams.z > 1e-4))
-    {
-        return fogAccum;
-    }
-
-    const bool ignoreCamMedia =
-        isfinite(globalUniform.transparencyFroxelBlendParams.w) &&
-        globalUniform.transparencyFroxelBlendParams.w > 0.5;
-    const uint fallbackMedia = ignoreCamMedia ? MEDIA_TYPE_VACUUM : globalUniform.cameraMediaType;
-    const uint segMedia = decodeThroughputSegmentMedia(throughputSample.a, fallbackMedia);
-    if (segMedia != MEDIA_TYPE_WATER && segMedia != MEDIA_TYPE_ACID)
-    {
-        return fogAccum;
-    }
-
-    const float murkIntensity = clamp(globalUniform.transparencyFroxelBlendParams.y, 0.0, 2.0);
-    const float3 scatterAlbedo = underwaterMurkScatterAlbedo(
-        segMedia, globalUniform.waterColorAndDensity.rgb, murkIntensity);
-    float3 directIrr = all(isfinite(endpointDirect)) ? max(endpointDirect, (float3)0.0) : (float3)0.0;
-    if (globalUniform.sdrLightingParams.x > 0.0)
-    {
-        directIrr = sdrBoundIrradiance(directIrr, 4.0);
-    }
-
-    const bool isAcid = (segMedia == MEDIA_TYPE_ACID);
-    const bool isSplit = (throughputSample.a > 0.5);
-    const float3 midMediaTrans = isSplit
-        ? max(throughputSample.rgb, (float3)0.0)
-        : sqrt(saturate(throughputSample.rgb));
-    const float directWeight = isSplit ? (isAcid ? 0.42 : 0.48) : (isAcid ? 0.22 : 0.24);
-    const float3 addRgb = scatterAlbedo * directIrr * midMediaTrans * (fogAccum.a * directWeight);
-    const float3 outRgb = all(isfinite(addRgb))
-        ? min(fogAccum.rgb + max(addRgb, (float3)0.0), (float3)60000.0)
-        : fogAccum.rgb;
-    return float4(outRgb, fogAccum.a);
-}
-#endif
-
 #if defined(Q2_REFL_REFR_SHADER)
-uint underwaterMurkSunMask()
+uint underwaterMurkShadowMask()
 {
-    const uint shadowMask = (globalUniform.rayCullMaskWorld_Shadow != 0u)
+    const uint baseMask = (globalUniform.rayCullMaskWorld_Shadow != 0u)
         ? globalUniform.rayCullMaskWorld_Shadow
         : globalUniform.rayCullMaskWorld;
+    return baseMask & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT);
+}
+
+uint underwaterMurkSunMask()
+{
     const uint baseMask = (globalUniform.rayCullMaskWorld != 0u)
         ? globalUniform.rayCullMaskWorld
-        : shadowMask;
+        : underwaterMurkShadowMask();
     return baseMask & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT);
+}
+
+bool underwaterMurkShadowVisible(const float3 origin, const float3 dir, const float maxDistance)
+{
+    if (!(maxDistance > 5e-4))
+    {
+        return true;
+    }
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayDesc rayDesc;
+    rayDesc.Origin = origin;
+    rayDesc.Direction = dir;
+    rayDesc.TMin = 2.5e-4;
+    rayDesc.TMax = max(2.5e-4, maxDistance - 2.5e-4);
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, underwaterMurkShadowMask(), rayDesc);
+
+    while (query.Proceed())
+    {
+    }
+
+    return query.CommittedStatus() == COMMITTED_NOTHING;
 }
 
 bool underwaterMurkSunVisible(const float3 origin, const float3 toSun, const float maxDistance)
@@ -352,20 +328,22 @@ bool underwaterMurkSunVisible(const float3 origin, const float3 toSun, const flo
     return !usesSky;
 }
 
-float3 underwaterMurkSampleVolumeLighting(
+float3 underwaterMurkSamplePoolLighting(
     const float3 pos,
     const float3 rayDir,
     const float gPhase,
     const float msGain)
 {
+    const float inv4Pi = 1.0 / (4.0 * 3.14159265358979323846);
+    const float gWindow = 3.0 * clamp(gPhase, -0.25, 0.25);
     float3 lEnv = (float3)0.0;
 
     if (globalUniform.lightVolumeParams.x > 0.5)
     {
         float lvSh[4][3];
-        if (q2SampleLightVolumeShChebyshev(pos, lvSh))
+        if (q2InterpolateLightVolumeSh(pos, lvSh))
         {
-            lEnv = q2TransparencyFroxelInScatter(lvSh, rayDir, gPhase);
+            lEnv += q2TransparencyFroxelInScatter(lvSh, rayDir, gPhase);
         }
     }
     else
@@ -377,26 +355,85 @@ float3 underwaterMurkSampleVolumeLighting(
         {
             lEnv += max(getSkyAmbientMultiplied(upVec, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0) * 0.35;
         }
-        if (globalUniform.directionalLightExists != 0u)
+    }
+
+    if (globalUniform.directionalLightExists != 0u)
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const LightSample sunSample = sampleDirectionalLight(sun, pos, float2(0.5, 0.5));
+        const float3 diff = sunSample.position - pos;
+        const float dist = length(diff);
+        if (dist > 1e-5 && sunSample.dw > 0.0 && (getLuminance(sunSample.color) * sunSample.dw) > 1e-6)
         {
-            const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
-            const LightSample sunSample = sampleDirectionalLight(sun, pos, float2(0.5, 0.5));
-            const float3 diff = sunSample.position - pos;
-            const float dist = length(diff);
-            if (dist > 1e-5 && sunSample.dw > 0.0 && (getLuminance(sunSample.color) * sunSample.dw) > 1e-6)
+            const float3 toSun = diff / dist;
+            if (underwaterMurkSunVisible(pos, toSun, dist))
             {
-                const float3 toSun = diff / dist;
-                if (underwaterMurkSunVisible(pos, toSun, dist))
-                {
 #ifdef DESC_SET_CLOUD_SHADOW
-                    const float cloudTrans = getCloudSunTransmittance(pos, toSun, true);
+                const float cloudTrans = getCloudSunTransmittance(pos, toSun, true);
 #else
-                    const float cloudTrans = 1.0;
+                const float cloudTrans = 1.0;
 #endif
-                    const float inv4Pi = 1.0 / (4.0 * 3.14159265358979323846);
-                    const float gWindow = 3.0 * clamp(gPhase, -0.25, 0.25);
-                    const float phase = inv4Pi * (1.0 + gWindow * dot(toSun, rayDir));
-                    lEnv += max(sunSample.color, (float3)0.0) * (sunSample.dw * cloudTrans * phase);
+                const float phase = inv4Pi * (1.0 + gWindow * dot(toSun, rayDir));
+                lEnv += max(sunSample.color, (float3)0.0) * (sunSample.dw * cloudTrans * phase);
+            }
+        }
+    }
+
+    if (globalUniform.lightCount > 0u)
+    {
+        const int gridCell = q2GetLightGridCell(pos);
+        const uint gridCount = q2GetLightGridCount(gridCell);
+        if (gridCount > 0u)
+        {
+            const uint count = min(gridCount, 8u);
+            float bestLum = 0.0;
+            float3 bestPos = (float3)0.0;
+            float3 bestRad = (float3)0.0;
+
+            for (uint i = 0u; i < count; i++)
+            {
+                const uint li = q2GetLightGridLight(gridCell, i);
+                if (li == uint(LIGHT_INDEX_NONE) ||
+                    li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+                    li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+                {
+                    continue;
+                }
+
+                float memberPdf = 1.0;
+                const LightSample s = sampleLightNee(lightSources[li], pos,
+                                                     float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+                const float3 lDiff = s.position - pos;
+                const float dist2 = dot(lDiff, lDiff);
+                const float softCoreReg = dist2 / (dist2 + 0.25);
+                const float dw = (memberPdf > 1e-6 ? (s.dw / memberPdf) : 0.0) * softCoreReg;
+                const float lum = getLuminance(s.color) * dw;
+                if (lum > bestLum)
+                {
+                    bestLum = lum;
+                    bestPos = s.position;
+                    bestRad = s.color * dw;
+                }
+            }
+
+            if (bestLum > 1e-6)
+            {
+                const float3 diff = bestPos - pos;
+                const float dist = length(diff);
+                if (dist > 1e-5)
+                {
+                    const float3 toLight = diff / dist;
+                    if (underwaterMurkShadowVisible(pos, toLight, dist))
+                    {
+                        float3 rad = max(bestRad, (float3)0.0);
+                        const float contribLum = getLuminance(rad);
+                        if (contribLum > 16.0)
+                        {
+                            rad *= 16.0 / contribLum;
+                        }
+                        const float phase = inv4Pi * (1.0 + gWindow * dot(toLight, rayDir));
+                        lEnv += rad * phase;
+                    }
                 }
             }
         }
@@ -406,7 +443,7 @@ float3 underwaterMurkSampleVolumeLighting(
     lEnv *= max(msGain, 0.0);
     if (isSdrLightingMode())
     {
-        lEnv = sdrBoundIrradiance(lEnv, 4.0);
+        lEnv = sdrBoundIrradiance(lEnv, 2.5);
     }
     return lEnv;
 }
@@ -418,12 +455,11 @@ float4 q2EvalLiquidMurkSegment(
     const uint   media,
     const float3 activeWaterColor,
     const float  activeWaterDensity,
-    const float3 entryThroughput,
-    const bool   isPrimarySubmerged)
+    const float3 entryThroughput)
 {
     if ((media != MEDIA_TYPE_WATER && media != MEDIA_TYPE_ACID) ||
         globalUniform.debugShowFlags != 0u ||
-        !isfinite(segLen) ||
+        !isfinite(segLen) || !(segLen > 0.05) ||
         !all(isfinite(segOrigin)) || !all(isfinite(segDir)) || !all(isfinite(entryThroughput)))
     {
         return (float4)0.0;
@@ -441,13 +477,6 @@ float4 q2EvalLiquidMurkSegment(
     }
 
     const bool isAcid = (media == MEDIA_TYPE_ACID);
-    const float clearStart = isPrimarySubmerged ? (isAcid ? 0.30 : 0.65) : 0.0;
-    const float clearRamp = isPrimarySubmerged ? (isAcid ? 0.90 : 1.60) : 0.0;
-    if (!(segLen > clearStart + 0.05))
-    {
-        return (float4)0.0;
-    }
-
     const float3 mediaExt = isAcid
         ? (-log(max(globalUniform.acidColorAndDensity.rgb, (float3)MEDIA_EXTINCTION_MIN_COLOR)) *
            max(1.0, sqrt(max(globalUniform.acidColorAndDensity.a, 0.0))))
@@ -461,50 +490,29 @@ float4 q2EvalLiquidMurkSegment(
     const float3 drift = isAcid
         ? (float3(0.08, -0.06, 0.0) + worldUp * 0.14)
         : float3(0.18, 0.11, 0.02);
-    const float noiseFreq = isAcid ? 0.65 : 0.38;
-    const float baseSigma = (isAcid ? 0.13 : 0.042) * murkDensity;
-    const float msGain = isAcid ? 1.15 : 1.20;
-    const float maxMarchedDist = isAcid ? 10.0 : 22.0;
-    const float effEnd = min(segLen, maxMarchedDist);
-    const float activeLen = max(effEnd - clearStart, 0.0);
-    const float edges[3] = { 0.0, 0.38, 1.0 };
+    const float noiseFreq = isAcid ? 0.55 : 0.35;
+    const float baseSigma = (isAcid ? 0.17 : 0.078) * murkDensity;
+    const float msGain = isAcid ? 2.4 : 2.1;
+    const float maxMarchedDist = isAcid ? 10.0 : 20.0;
+    const float maxAlpha = isAcid ? 0.80 : 0.72;
+    const float effLen = min(segLen, maxMarchedDist);
+    const float tSample = clamp(0.32 * effLen, 0.05, max(segLen - 0.08, 0.05));
+    const float3 samplePos = segOrigin + segDir * tSample;
 
-    float3 transMedia = exp(-clearStart * mediaExt);
-    float transMurk = 1.0;
-    float3 inScatter = (float3)0.0;
+    const float turb = underwaterValueNoise3D(samplePos * noiseFreq - drift * globalUniform.time);
+    const float sigmaMurk = baseSigma * lerp(0.86, 1.14, turb);
+    const float rawAlpha = saturate(1.0 - exp(-sigmaMurk * segLen));
+    const float murkAlpha = min(rawAlpha, maxAlpha) * saturate(murkIntensity);
+    const float3 lEnv = underwaterMurkSamplePoolLighting(samplePos, segDir, 0.0, msGain);
+    const float3 totalExt = mediaExt + (float3)sigmaMurk;
+    const float3 rawSlab = ((float3)sigmaMurk / max(totalExt, (float3)1e-4)) *
+        ((float3)1.0 - exp(-totalExt * segLen));
+    const float alphaScale = (rawAlpha > 1e-5) ? (murkAlpha / rawAlpha) : 0.0;
+    const float3 slabWeight = rawSlab * alphaScale;
+    const float3 outRgb = min(
+        max(slabWeight * (scatterAlbedo * lEnv) * max(entryThroughput, (float3)0.0), (float3)0.0),
+        (float3)60000.0);
 
-    [unroll]
-    for (int k = 0; k < 2; k++)
-    {
-        const float t0 = clearStart + edges[k] * activeLen;
-        const float t1 = clearStart + edges[k + 1] * activeLen;
-        const float ds = max(t1 - t0, 0.0);
-        const float tMid = 0.5 * (t0 + t1);
-        const float tSample = clamp(tMid, 0.05, max(segLen - 0.08, 0.05));
-        const float3 samplePos = segOrigin + segDir * tSample;
-        const float nearRamp = (clearRamp > 1e-4) ? smoothstep(clearStart, clearStart + clearRamp, tMid) : 1.0;
-        const float turbFbm = underwaterFbm2(samplePos * noiseFreq - drift * globalUniform.time);
-        const float sigmaMurk = baseSigma * nearRamp * lerp(0.85, 1.15, turbFbm);
-        const float3 lEnv = underwaterMurkSampleVolumeLighting(samplePos, segDir, 0.12, msGain);
-        const float3 stepMediaHalf = exp(-(0.5 * ds) * mediaExt);
-        const float stepMurkT = exp(-sigmaMurk * ds);
-
-        inScatter += transMedia * stepMediaHalf * transMurk * (scatterAlbedo * lEnv) * (1.0 - stepMurkT);
-        transMedia *= stepMediaHalf * stepMediaHalf;
-        transMurk *= stepMurkT;
-    }
-
-    if (segLen > effEnd)
-    {
-        transMurk *= exp(-baseSigma * (segLen - effEnd));
-    }
-
-    const float rawAlpha = saturate(1.0 - transMurk);
-    const float maxAlpha = isAcid ? 0.68 : 0.50;
-    const float cappedAlpha = min(rawAlpha, maxAlpha);
-    const float capScale = (rawAlpha > 1e-5) ? (cappedAlpha / rawAlpha) : 1.0;
-    const float murkAlpha = cappedAlpha * saturate(murkIntensity);
-    const float3 outRgb = min(max(inScatter * capScale * max(entryThroughput, (float3)0.0), (float3)0.0), (float3)60000.0);
     if (!all(isfinite(outRgb)) || !isfinite(murkAlpha))
     {
         return (float4)0.0;

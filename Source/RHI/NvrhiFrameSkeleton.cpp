@@ -220,12 +220,34 @@ constexpr uint32_t kLightShaftVolumeSizes[3][3] = {
 
 constexpr float kLightShaftTeleportDistMeters = 6.4f;
 
+bool IsSubmergedLiquidMurkActive(const ShGlobalUniform *pUniform)
+{
+    if (pUniform == nullptr || pUniform->debugShowFlags != 0u)
+    {
+        return false;
+    }
+    const bool submerged =
+        pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
+        pUniform->cameraMediaType == MEDIA_TYPE_ACID;
+    if (!submerged)
+    {
+        return false;
+    }
+    const float intensity = pUniform->transparencyFroxelBlendParams[1];
+    const float density = pUniform->transparencyFroxelBlendParams[2];
+    const float ignore = pUniform->transparencyFroxelBlendParams[3];
+    return std::isfinite(intensity) && intensity > 1e-4f &&
+           std::isfinite(density) && density > 1e-4f &&
+           !(std::isfinite(ignore) && ignore > 0.5f);
+}
+
 struct GodRaysFrameModes
 {
     bool froxelSunActive = false;
     bool sunShadowMapNeeded = false;
     bool lightShaftsActive = false;
     bool froxelSmokeActive = false;
+    bool submergedMurkActive = false;
     uint32_t smokePuffCount = 0;
     bool traceReflections = false;
 };
@@ -240,6 +262,7 @@ GodRaysFrameModes EvaluateGodRaysFrameModes(const NvrhiFrameSkeleton::SkyFrameIn
 
     GodRaysFrameModes modes;
     modes.froxelSmokeActive = activeSmokeCount > 0u;
+    modes.submergedMurkActive = IsSubmergedLiquidMurkActive(pUniform);
     modes.smokePuffCount = activeSmokeCount;
     if (!godRays.enabled)
     {
@@ -387,12 +410,15 @@ void PopulateGodRaysParams(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &sr
     dst.lightShaftSteps = src.lightShaftSteps;
 
     const uint32_t baseQuality = std::max(1u, std::min(src.lightShaftSamples, 3u)) - 1u;
-    const uint32_t quality = modes.froxelSmokeActive ? std::max(baseQuality, 1u) : baseQuality;
+    const uint32_t quality = modes.submergedMurkActive
+        ? 2u
+        : (modes.froxelSmokeActive ? std::max(baseQuality, 1u) : baseQuality);
     dst.accumVolumeSizeX = kLightShaftVolumeSizes[quality][0];
     dst.accumVolumeSizeY = kLightShaftVolumeSizes[quality][1];
     dst.accumVolumeSizeZ = kLightShaftVolumeSizes[quality][2];
     dst.accumDebugMode = src.lightShaftDebug;
-    dst.volumeActive = (modes.lightShaftsActive || modes.froxelSmokeActive) ? 1u : 0u;
+    dst.volumeActive =
+        (modes.lightShaftsActive || modes.froxelSmokeActive || modes.submergedMurkActive) ? 1u : 0u;
     dst.smokePuffCount = modes.smokePuffCount;
     dst.smokeCurlStrength = 0.0f;
     dst.smokeDetailScale = 0.0f;
@@ -405,13 +431,16 @@ void PopulateGodRaysParams(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &sr
 }
 
 void ConfigureLightShaftVolumeMedium(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &godRays,
-                                     bool lightShaftsActive,
-                                     bool smokeActive,
+                                     const GodRaysFrameModes &modes,
                                      RhiLightShaftVolumePass::Params &volumeParams)
 {
-    if (!lightShaftsActive)
+    if (modes.submergedMurkActive)
     {
-        if (smokeActive)
+        volumeParams.mediumHistoryWeight = std::max(volumeParams.mediumHistoryWeight, 0.80f);
+    }
+    if (!modes.lightShaftsActive)
+    {
+        if (modes.froxelSmokeActive && !modes.submergedMurkActive)
         {
             volumeParams.mediumHistoryWeight = 0.0f;
         }
@@ -459,14 +488,14 @@ void ConfigureLightShaftVolumeSun(const NvrhiFrameSkeleton::SkyFrameInputs::GodR
 RhiLightShaftVolumePass::Params BuildLightShaftVolumeParams(
     const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &godRays,
     const float prevCamera[4],
-    bool froxelSunActive,
-    bool lightShaftsActive,
-    bool smokeActive,
+    const GodRaysFrameModes &modes,
     bool temporalOn,
     bool historyValid)
 {
     const uint32_t baseQuality = std::max(1u, std::min(godRays.lightShaftSamples, 3u)) - 1u;
-    const uint32_t quality = smokeActive ? std::max(baseQuality, 1u) : baseQuality;
+    const uint32_t quality = modes.submergedMurkActive
+        ? 2u
+        : (modes.froxelSmokeActive ? std::max(baseQuality, 1u) : baseQuality);
 
     RhiLightShaftVolumePass::Params volumeParams = {};
     volumeParams.lightShaftSamples = godRays.lightShaftSamples;
@@ -489,14 +518,15 @@ RhiLightShaftVolumePass::Params BuildLightShaftVolumeParams(
     volumeParams.temporalEnabled = temporalOn ? 1u : 0u;
     volumeParams.historyValid = historyValid ? 1u : 0u;
 
-    ConfigureLightShaftVolumeMedium(godRays, lightShaftsActive, smokeActive, volumeParams);
+    ConfigureLightShaftVolumeMedium(godRays, modes, volumeParams);
 
     CopyVec3ToVec4(volumeParams.worldCenter, godRays.worldCenter);
     CopyVec3ToVec4(volumeParams.worldHalfSizeInv, godRays.worldHalfSizeInv);
     memcpy(volumeParams.sunDirection, godRays.sunDirection, sizeof(volumeParams.sunDirection));
-    ConfigureLightShaftVolumeSun(godRays, lightShaftsActive, froxelSunActive, volumeParams);
+    ConfigureLightShaftVolumeSun(godRays, modes.lightShaftsActive, modes.froxelSunActive, volumeParams);
     CopyVec3ToVec4(volumeParams.mediumEmissive, godRays.lightShaftEmissive);
-    volumeParams.mediumEmissive[3] = lightShaftsActive ? std::max(godRays.lightShaftDensity, 0.0f) : 0.0f;
+    volumeParams.mediumEmissive[3] =
+        modes.lightShaftsActive ? std::max(godRays.lightShaftDensity, 0.0f) : 0.0f;
     memcpy(volumeParams.prevCameraPosition, prevCamera, sizeof(volumeParams.prevCameraPosition));
     CopySkyLightShafts(godRays, volumeParams.lightShafts);
     return volumeParams;
@@ -3016,12 +3046,14 @@ bool AreLightShaftsReadyForParallel(const RhiLightShaftVolumePass *lightShaftVol
         EvaluateGodRaysFrameModes(sky.godRays, rawUniform, smokeActive ? sky.volumetricSmokePuffCount : 0u);
     const bool wetVolumeWanted =
         godRaysPass != nullptr && godRaysPass->IsCreated() &&
-        (sky.godRays.hasAabb || modes.froxelSmokeActive) &&
-        (modes.lightShaftsActive || modes.froxelSmokeActive);
+        (sky.godRays.hasAabb || modes.froxelSmokeActive || modes.submergedMurkActive) &&
+        (modes.lightShaftsActive || modes.froxelSmokeActive || modes.submergedMurkActive);
     if (wetVolumeWanted)
     {
         const uint32_t baseQuality = std::max(1u, std::min(sky.godRays.lightShaftSamples, 3u)) - 1u;
-        const uint32_t quality = smokeActive ? std::max(baseQuality, 1u) : baseQuality;
+        const uint32_t quality = modes.submergedMurkActive
+            ? 2u
+            : (smokeActive ? std::max(baseQuality, 1u) : baseQuality);
         const uint32_t (&dims)[3] = kLightShaftVolumeSizes[quality];
         return lightShaftVolumePass->IsReadyForParallel(
             frameIndex, dims[0], dims[1], dims[2], sky.width, sky.height);
@@ -3066,8 +3098,9 @@ bool NvrhiFrameSkeleton::AreGodRaysOptionalPassesReadyForParallel(uint32_t frame
                                                                   bool smokeActive) const
 {
     const uint32_t smokePuffs = smokeActive ? sky.volumetricSmokePuffCount : 0u;
+    const bool submergedMurk = IsSubmergedLiquidMurkActive(rawUniform);
     if (godRaysPass != nullptr && godRaysPass->IsCreated() &&
-        (sky.godRays.hasAabb || smokePuffs > 0u) &&
+        (sky.godRays.hasAabb || smokePuffs > 0u || submergedMurk) &&
         !godRaysPass->IsReadyForParallel(frameIndex, sky.width, sky.height))
     {
         return false;
@@ -5868,11 +5901,13 @@ bool NvrhiFrameSkeleton::UpdateLightShaftHistoryValid(const ShGlobalUniform *pUn
     const float dz = pUniform->cameraPosition[2] - lightShaftPrevCamera[2];
     const bool withinJumpLimit = (dx * dx + dy * dy + dz * dz) <
                                  (kLightShaftTeleportDistMeters * kLightShaftTeleportDistMeters);
+    const bool sameMedia = pUniform->cameraMediaType == lightShaftPrevMediaType;
     const bool valid =
-        temporalEnabled && lightShaftPrevCameraValid && !passReset && withinJumpLimit;
+        temporalEnabled && lightShaftPrevCameraValid && !passReset && withinJumpLimit && sameMedia;
 
     memcpy(lightShaftPrevCamera, pUniform->cameraPosition, sizeof(lightShaftPrevCamera));
     lightShaftPrevCameraValid = true;
+    lightShaftPrevMediaType = pUniform->cameraMediaType;
     return valid;
 }
 
@@ -5966,7 +6001,7 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     outFroxelsDispatched = false;
     const SkyFrameInputs::GodRays &godRays = sky.godRays;
     const bool smokeActive = godRaysParams.smokePuffCount > 0u;
-    if ((!flags.lightShaftsActive && !smokeActive) ||
+    if ((!flags.lightShaftsActive && !smokeActive && !flags.submergedMurkActive) ||
         lightShaftVolumePass == nullptr || !lightShaftVolumePass->IsCreated())
     {
         ResetIdleLightShaftVolume(godRaysParams);
@@ -5975,12 +6010,17 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
 
     ReleaseLightShaftTargetsIfIdle(true, false);
 
-    const bool temporalOn = flags.lightShaftsActive && godRays.lightShaftTemporal;
+    const bool temporalOn =
+        (flags.lightShaftsActive && godRays.lightShaftTemporal) || flags.submergedMurkActive;
     float prevCamera[4] = {};
     const bool historyValid = UpdateLightShaftHistoryValid(pUniform, temporalOn, prevCamera);
-    const RhiLightShaftVolumePass::Params volumeParams = BuildLightShaftVolumeParams(
-        godRays, prevCamera, flags.froxelSunActive, flags.lightShaftsActive,
-        smokeActive, temporalOn, historyValid);
+    GodRaysFrameModes volumeModes;
+    volumeModes.froxelSunActive = flags.froxelSunActive;
+    volumeModes.lightShaftsActive = flags.lightShaftsActive;
+    volumeModes.froxelSmokeActive = smokeActive;
+    volumeModes.submergedMurkActive = flags.submergedMurkActive;
+    const RhiLightShaftVolumePass::Params volumeParams =
+        BuildLightShaftVolumeParams(godRays, prevCamera, volumeModes, temporalOn, historyValid);
 
     nvrhi::BindingSetHandle volumeLightSet =
         rtDirectPass != nullptr
@@ -6113,7 +6153,9 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
         activeSmokeCount = volumetricSmokePass->GetActivePuffCount(frameIndex);
     }
     const bool froxelSmokeActive = activeSmokeCount > 0u;
-    if (godRaysPass == nullptr || !godRaysPass->IsCreated() || (!sky.godRays.hasAabb && !froxelSmokeActive))
+    const bool submergedMurkActive = IsSubmergedLiquidMurkActive(pUniform);
+    if (godRaysPass == nullptr || !godRaysPass->IsCreated() ||
+        (!sky.godRays.hasAabb && !froxelSmokeActive && !submergedMurkActive))
     {
         lightShaftPrevCameraValid = false;
         ReleaseLightShaftTargetsIfIdle(false, !sky.godRays.enabled);
@@ -6121,7 +6163,8 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     }
 
     const GodRaysFrameModes modes = EvaluateGodRaysFrameModes(sky.godRays, pUniform, activeSmokeCount);
-    const bool froxelVolumeNeeded = modes.lightShaftsActive || modes.froxelSmokeActive;
+    const bool froxelVolumeNeeded =
+        modes.lightShaftsActive || modes.froxelSmokeActive || modes.submergedMurkActive;
     const bool froxelsRequested = pUniform != nullptr && pUniform->transparencyFroxelParams[0] != 0u;
     EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform,
                                   worldUniformBuffer.Get(), froxelVolumeNeeded || froxelsRequested);
@@ -6164,6 +6207,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
         const LightShaftPrepFlags prepFlags{
             effectiveModes.froxelSunActive,
             effectiveModes.lightShaftsActive,
+            effectiveModes.submergedMurkActive,
         };
         PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky, pUniform,
                                           prepFlags, godRaysParams, outFroxelsDispatched);

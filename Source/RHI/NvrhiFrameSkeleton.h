@@ -668,6 +668,7 @@ private:
     {
         bool froxelSunActive = false;
         bool lightShaftsActive = false;
+        bool submergedMurkActive = false;
     };
 
     bool PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
@@ -1333,6 +1334,7 @@ private:
     bool lastFrameUsedAsyncCompute = false;
     float lightShaftPrevCamera[3] = {};
     bool lightShaftPrevCameraValid = false;
+    uint32_t lightShaftPrevMediaType = QR_MEDIA_TYPE_VACUUM;
     uint32_t lightShaftIdleFrames = 0;
 
     // Set after the one-time warning that there is no ALBEDO wrap to present.

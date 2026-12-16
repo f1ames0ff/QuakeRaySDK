@@ -2050,18 +2050,9 @@ bool VerifyDarkNoGlowMurk(const std::string &shaderDir, TestWindow &win, uint32_
     return ok;
 }
 
-bool CheckLitMurkDelta(WaterCausticsSmokeApp &app, const char *dumpOff, const char *dumpOn,
-                       const RenderConfig &cfgOff, const RenderConfig &cfgOn, bool expectAcid, const char *label)
+bool CheckLitMurkDeltaFromCaptures(const FrameCapture &capOff, const FrameCapture &capOn,
+                                    bool expectAcid, const char *label)
 {
-    FrameCapture capOff, capOn;
-    const ShotCaptureSpec specs[2] = {
-        { dumpOff, cfgOff, &capOff },
-        { dumpOn, cfgOn, &capOn },
-    };
-    if (!RenderShotBatch(app, specs, 2u))
-    {
-        return false;
-    }
     const DiffMetrics d = MeasureDiff(capOn, capOff, 0.25f, 0.35f, 0.75f, 0.85f);
     const RoiMetrics onRoi = MeasureRoi(capOn, 0.25f, 0.35f, 0.75f, 0.85f);
     std::printf("Lit murk (%s): meanAbs=%.4f dR=%.4f dG=%.4f dB=%.4f onRGB=(%.3f,%.3f,%.3f)\n",
@@ -2074,6 +2065,44 @@ bool CheckLitMurkDelta(WaterCausticsSmokeApp &app, const char *dumpOff, const ch
     if (!minDelta || !noBlowout || !hueOk)
     {
         std::fprintf(stderr, "FAIL: lit murk check failed (%s)\n", label);
+        return false;
+    }
+    return true;
+}
+
+bool CheckLitMurkDelta(WaterCausticsSmokeApp &app, const char *dumpOff, const char *dumpOn,
+                       const RenderConfig &cfgOff, const RenderConfig &cfgOn, bool expectAcid, const char *label)
+{
+    FrameCapture capOff, capOn;
+    const ShotCaptureSpec specs[2] = {
+        { dumpOff, cfgOff, &capOff },
+        { dumpOn, cfgOn, &capOn },
+    };
+    return RenderShotBatch(app, specs, 2u) &&
+           CheckLitMurkDeltaFromCaptures(capOff, capOn, expectAcid, label);
+}
+
+bool VerifySubmergedWaterAndCeilingDepth(WaterCausticsSmokeApp &app)
+{
+    const RenderConfig offCfg = MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, false, false);
+    const RenderConfig onCfg = MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, true, false);
+    FrameCapture capOff, capOn;
+    const ShotCaptureSpec specs[2] = {
+        { "murk_sub_water_off", offCfg, &capOff },
+        { "murk_sub_water_on", onCfg, &capOn },
+    };
+    if (!RenderShotBatch(app, specs, 2u) ||
+        !CheckLitMurkDeltaFromCaptures(capOff, capOn, false, "submerged water"))
+    {
+        return false;
+    }
+
+    const DiffMetrics ceilDiff = MeasureDiff(capOn, capOff, 0.15f, 0.05f, 0.85f, 0.28f);
+    std::printf("Submerged water ceiling fade: meanAbs=%.4f dR=%.4f dG=%.4f dB=%.4f\n",
+                ceilDiff.meanAbs, ceilDiff.dR, ceilDiff.dG, ceilDiff.dB);
+    if (ceilDiff.meanAbs <= 0.006f)
+    {
+        std::fprintf(stderr, "FAIL: underwater ceiling did not receive volumetric depth fade\n");
         return false;
     }
     return true;
@@ -2196,10 +2225,7 @@ bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                              aboveWaterOff, aboveWaterOn, false, "above water") &&
            CheckLitMurkDelta(app, "murk_above_acid_off", "murk_above_acid_on",
                              aboveAcidOff, aboveAcidOn, true, "above acid") &&
-           CheckLitMurkDelta(app, "murk_sub_water_off", "murk_sub_water_on",
-                             MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, false, false),
-                             MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, true, false),
-                             false, "submerged water") &&
+           VerifySubmergedWaterAndCeilingDepth(app) &&
            CheckLitMurkDelta(app, "murk_sub_acid_off", "murk_sub_acid_on",
                              MakeSubmergedMurkConfig(64.0f, QR_MEDIA_TYPE_ACID, true, false, false),
                              MakeSubmergedMurkConfig(64.0f, QR_MEDIA_TYPE_ACID, true, true, false),

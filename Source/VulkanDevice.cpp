@@ -322,7 +322,13 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
     const bool skyShaftsRequested = drawInfo.pSkyParams != nullptr &&
                                     (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
                                      drawInfo.pSkyParams->lightShaftsSun != 0);
-    const bool lightShaftsRequested = skyShaftsRequested || levelFogRequested;
+    const bool submergedMurkRequested =
+        (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID) &&
+        (gu->debugShowFlags == 0u) &&
+        std::isfinite(gu->transparencyFroxelBlendParams[1]) && (gu->transparencyFroxelBlendParams[1] > 1e-4f) &&
+        std::isfinite(gu->transparencyFroxelBlendParams[2]) && (gu->transparencyFroxelBlendParams[2] > 1e-4f) &&
+        !(std::isfinite(gu->transparencyFroxelBlendParams[3]) && gu->transparencyFroxelBlendParams[3] > 0.5f);
+    const bool lightShaftsRequested = skyShaftsRequested || levelFogRequested || submergedMurkRequested;
     gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
 
     ApplyVolumetricParams(gu, drawInfo.pVolumetricParams);

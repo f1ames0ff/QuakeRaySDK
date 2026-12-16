@@ -927,31 +927,6 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
     compositeGlassPaint(cbPix, surfaceOverlay);
 }
 
-float4 q2EvalPrimaryLiquidMurk(const int2 pix, const float3 cameraRayDir, const bool isSky)
-{
-    float segLen = min(globalUniform.rayLength, 32.0);
-    if (!isSky)
-    {
-        const uint surfFlags = asuint(framebufSurfacePosition.Load(pix).w);
-        if ((surfFlags & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON |
-                          INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u)
-        {
-            return (float4)0.0;
-        }
-        segLen = framebufDepthWorld.Load(pix).r;
-    }
-
-    return q2EvalLiquidMurkSegment(
-        globalUniform.cameraPosition.xyz,
-        cameraRayDir,
-        segLen,
-        globalUniform.cameraMediaType,
-        globalUniform.waterColorAndDensity.rgb,
-        1.0,
-        (float3)1.0,
-        true);
-}
-
 RAYGEN_PRIMARY_ENTRY_ATTR
 void main()
 {
@@ -971,36 +946,14 @@ void main()
         (globalUniform.transparencyFroxelBlendParams.y > 1e-4) &&
         isfinite(globalUniform.transparencyFroxelBlendParams.z) &&
         (globalUniform.transparencyFroxelBlendParams.z > 1e-4);
-    const bool cameraInLiquid =
-        (globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
-         globalUniform.cameraMediaType == MEDIA_TYPE_ACID) &&
-        !(isfinite(globalUniform.transparencyFroxelBlendParams.w) &&
-          globalUniform.transparencyFroxelBlendParams.w > 0.5);
 
     if (globalUniform.reflectRefractMaxDepth == 0)
     {
-        if (cameraInLiquid && murkEnabled)
-        {
-            const bool primarySky = (framebufIsSky.Load(pix).r != 0);
-            const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, primarySky);
-            if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
-            {
-                framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
-            }
-        }
         return;
     }
 
     if (framebufIsSky.Load(pix).r != 0)
     {
-        if (cameraInLiquid && murkEnabled)
-        {
-            const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, true);
-            if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
-            {
-                framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
-            }
-        }
         return;
     }
 
@@ -1020,14 +973,6 @@ void main()
         }
         if (!primaryNeedsReflRefr)
         {
-            if (cameraInLiquid && murkEnabled)
-            {
-                const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, false);
-                if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
-                {
-                    framebufQ2FogAccum[pix] = q2AlphaBlendPremultiplied(framebufQ2FogAccum.Load(pix), primaryMurk);
-                }
-            }
             return;
         }
     }
@@ -1065,15 +1010,6 @@ void main()
 
     float4 q2FogAccum                     = framebufQ2FogAccum.Load(pix);
     bool   fogAccumModified               = false;
-    if (cameraInLiquid && murkEnabled)
-    {
-        const float4 primaryMurk = q2EvalPrimaryLiquidMurk(pix, cameraRayDir, false);
-        if (primaryMurk.a > 0.0 || max(primaryMurk.r, max(primaryMurk.g, primaryMurk.b)) > 0.0)
-        {
-            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, primaryMurk);
-            fogAccumModified = true;
-        }
-    }
 
     RayCone rayCone;
     rayCone.width = 0;
@@ -1776,7 +1712,7 @@ void main()
             segDist > 0.05)
         {
             const float4 segMurk = q2EvalLiquidMurkSegment(
-                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, throughput, false);
+                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, throughput);
             if (segMurk.a > 0.0 || max(segMurk.r, max(segMurk.g, segMurk.b)) > 0.0)
             {
                 q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, segMurk);
