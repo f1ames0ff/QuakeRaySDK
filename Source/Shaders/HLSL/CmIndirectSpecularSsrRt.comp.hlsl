@@ -177,8 +177,11 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     uint hitCluster = 0u;
     bool hitIsSky = false;
     bool hitIsBackface = false;
-    getCompactHitSurfaceBasic(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
-                              origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface);
+    uint hitGeomFlags = 0u;
+    float hitGeomEmission = 0.0;
+    getCompactHitSurfaceBasicEx(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
+                                origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface,
+                                hitGeomFlags, hitGeomEmission);
 
     if (hitIsSky)
     {
@@ -194,6 +197,7 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
         return (float3)0.0;
     }
 
+    const bool isRayOnlyEmis = (hitGeomFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u;
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, originRoughness))
         : 50.0;
@@ -210,7 +214,7 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     {
         return rad;
     }
-    if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
+    if (!isRayOnlyEmis && q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
     {
         return specSoftClampRadiance(rad, fireflyShoulder);
     }
@@ -535,7 +539,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
             * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
@@ -564,7 +568,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
             * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
@@ -598,7 +602,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                           (((uint(specPix.x) ^ uint(specPix.y) ^ globalUniform.frameId) & 1u) == 0u);
         if (doRt)
         {
-            const float3 rayOrigin = surfPos + surfNormalGeom * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
+            const float3 viewPush = (dot(toViewerDir, surfNormalGeom) > 0.0) ? toViewerDir : (float3)0.0;
+            const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
             const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
             const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
             const uint rayFlags = getAdditionalRayFlags();
@@ -614,7 +619,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         else
         {
             fallbackRad = q2EvalRefitLightVolumeSpecular(
-                surfPos, specDir, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+                surfPos, specDir, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
             fallbackHitDist = 4.0;
         }
     }
@@ -660,7 +665,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
             * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         demodSpec = lerp(tracedDemod, lvDemod, lvBlend);
         specHitDist = lerp(specHitDist, 4.0, lvBlend);

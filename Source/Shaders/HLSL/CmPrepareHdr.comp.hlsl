@@ -73,12 +73,15 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
 
 #include "GlassLayers.hlsli"
 
-float3 sampleGlassBackground( const int2 pix )
+float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out float outPureSceneLum )
 {
     const float4 godRays = framebufGodRaysFiltered_Sampled.Load(int3(pix, 0));
     const float shaftTransmittance = saturate(1.0 - godRays.a);
-    float3 hdr = framebufFinal.Load( pix ).rgb * shaftTransmittance;
+    const float3 pureSceneHdr = max(framebufFinal.Load( pix ).rgb, (float3)0.0);
+    float3 hdr = pureSceneHdr * shaftTransmittance;
     const float3 screenEmis = framebufScreenEmission_Sampled.Load(int3( pix, 0 )).rgb;
+    outHasScreenEmis = any(screenEmis > (float3)1e-4);
+    outPureSceneLum = getLuminance(pureSceneHdr);
 
     const uint emisBlendMode = decodeEmissionBlendMode(
         framebufPrimaryToReflRefr_Sampled.Load(int3( getCheckerboardPix( pix ), 0 )).a );
@@ -111,10 +114,13 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     {
         return;
     }
-    float3 color = sampleGlassBackground( pix );
+    bool hasScreenEmis = false;
+    float pureSceneLum = 0.0;
+    float3 color = sampleGlassBackground( pix, hasScreenEmis, pureSceneLum );
     if( any( isnan( color ) ) || any( isinf( color ) ) )
     {
         color = (float3)0.0;
+        pureSceneLum = 0.0;
     }
-    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), 0.0 );
+    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), hasScreenEmis ? -1.0 : pureSceneLum );
 }

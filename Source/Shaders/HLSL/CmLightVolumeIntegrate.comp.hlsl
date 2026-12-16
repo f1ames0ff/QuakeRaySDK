@@ -142,6 +142,7 @@ void main(
             }
             else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_SKY) != 0u)
             {
+                kind = 2u;
                 rad = evalVolumeIntegrateSkyRadiance(dir);
             }
             else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_READ_WRC_SLOT) != 0u &&
@@ -190,6 +191,9 @@ void main(
         uint backHits = 0u;
         float distSum = 0.0;
         float distSqSum = 0.0;
+        float sumRayLum = 0.0;
+        float maxRayLum = 0.0;
+        uint maxRayIdx = Q2_LIGHT_VOLUME_MAX_RAYS;
         for (uint r = 0u; r < rayCount; r++)
         {
             if (s_rayKind[r] == 0u)
@@ -199,9 +203,30 @@ void main(
             else
             {
                 const float d = s_rayDirDist[r].w;
+                const float rLum = getLuminance(s_rayRad[r]);
                 validRays++;
                 distSum += d;
                 distSqSum += d * d;
+                sumRayLum += rLum;
+                if (s_rayKind[r] == 1u && rLum > maxRayLum)
+                {
+                    maxRayLum = rLum;
+                    maxRayIdx = r;
+                }
+            }
+        }
+
+        const bool probeReject = (validRays == 0u || backHits * 10u > rayCount);
+        if (!probeReject && validRays >= 6u && maxRayIdx < rayCount)
+        {
+            const float trimmedRayLum = max(sumRayLum - maxRayLum, 0.0) / float(validRays - 1u);
+            const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
+            const float singleRayCap = trimmedRayLum * lerp(10.0, 6.0, af) + lerp(4.5, 2.5, af);
+            if (maxRayLum > singleRayCap && maxRayLum > 1e-6)
+            {
+                const float ex = maxRayLum - singleRayCap;
+                const float softL = singleRayCap + (ex * singleRayCap * 0.5) / (ex + singleRayCap * 1.5);
+                s_rayRad[maxRayIdx] *= (softL / maxRayLum);
             }
         }
 
@@ -209,7 +234,7 @@ void main(
         s_probeBackHits = backHits;
         s_probeMeanDist = (validRays > 0u) ? (distSum / float(validRays)) : 0.0;
         s_probeMeanDistSq = (validRays > 0u) ? (distSqSum / float(validRays)) : 0.0;
-        s_probeReject = (validRays == 0u || backHits * 10u > rayCount);
+        s_probeReject = probeReject;
     }
 
     GroupMemoryBarrierWithGroupSync();

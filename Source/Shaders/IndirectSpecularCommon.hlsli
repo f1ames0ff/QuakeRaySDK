@@ -29,6 +29,7 @@ float3 q2EvalRefitLightVolumeSpecular(
     const float3 surfPos,
     const float3 reflDir,
     const float3 surfNormal,
+    const float3 surfGeoNormal,
     const float3 toViewerDir,
     const float3 giDiffuse,
     const float roughness,
@@ -36,15 +37,18 @@ float3 q2EvalRefitLightVolumeSpecular(
 {
     float3 lvReflIrr = (float3)0.0;
     float3 lvNormIrr = (float3)0.0;
-    q2SampleLightVolumeOctahedral(surfPos, reflDir, toViewerDir, lvReflIrr);
-    q2SampleLightVolumeOctahedral(surfPos, surfNormal, toViewerDir, lvNormIrr);
+    q2SampleLightVolumeOctahedralGeo(surfPos, reflDir, surfGeoNormal, toViewerDir, lvReflIrr);
+    q2SampleLightVolumeOctahedralGeo(surfPos, surfNormal, surfGeoNormal, toViewerDir, lvNormIrr);
 
     float3 fallbackRad = max(lvReflIrr * (1.0 / M_PI), (float3)0.0);
+    const float giLum = getLuminance(max(giDiffuse, (float3)0.0));
     const float baseLuma = getLuminance(max(lvNormIrr * (1.0 / M_PI), (float3)0.0));
     if (baseLuma > 1e-3)
     {
-        const float rawRatio = clamp(getLuminance(max(giDiffuse, (float3)0.0)) / baseLuma, 0.55, 1.35);
-        fallbackRad *= lerp(1.0, rawRatio, 0.50);
+        const float ratio = giLum / baseLuma;
+        const float rawRatio = clamp(ratio, 0.55, 1.35);
+        const float darkLeakGate = smoothstep(0.0, 0.16, ratio);
+        fallbackRad *= lerp(1.0, rawRatio, 0.50) * darkLeakGate;
     }
     else
     {

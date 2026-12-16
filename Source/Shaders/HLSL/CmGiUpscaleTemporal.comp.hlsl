@@ -309,11 +309,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         float3 fallbackIrr = (float3)0.0;
         if (isDynamic)
         {
-            q2EvaluateLightVolumeIrradiance(surfPos, evalN, fallbackIrr);
+            q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, fallbackIrr);
         }
         else
         {
-            q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
+            q2SampleLightVolumeOctahedralGeo(surfPos, evalN, surfGeoNorm, -viewDir, fallbackIrr);
         }
         currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
     }
@@ -321,7 +321,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     if (isDynamic && depthCurr > 0.0 && hasValidTaps)
     {
         float3 lvIrr = (float3)0.0;
-        if (q2EvaluateLightVolumeIrradiance(surfPos, evalN, lvIrr))
+        if (q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, lvIrr))
         {
             const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
             if (dirtyWeight < 0.999)
@@ -335,9 +335,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             float dynDistT = smoothstep(3.0, 8.0, depthCurr) * lerp(0.85, 0.35, dirtyWeight);
             const float currFgLum = getLuminance(currDiff);
             const float lvLum = getLuminance(lvDiff);
-            if (lvLum > currFgLum * 2.0 + 0.02)
+            if (lvLum > currFgLum * 2.0 + 0.002)
             {
-                dynDistT *= saturate((currFgLum * 2.0 + 0.02) / max(lvLum, 1e-4));
+                const float darkGate = smoothstep(0.0, 0.04, currFgLum / max(lvLum, 1e-4));
+                dynDistT *= saturate((currFgLum * 2.0 + 0.02 * darkGate) / max(lvLum, 1e-4));
             }
             currDiff = lerp(currDiff, lvDiff, dynDistT);
         }
@@ -503,7 +504,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     const float warmT = saturate((histLenAcc - 1.5) / 4.5);
                     const float steadyMult = isSplitSurface ? (af ? 1.28 : 1.55) : (af ? 1.38 : (isMovingEntity ? 1.45 : 1.80));
                     const float spikeMult = lerp(af ? 1.85 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
-                    const float spikeBias = max(histLum * 0.12, af ? 0.0012 : (isMovingEntity ? 0.003 : 0.025));
+                    const float spikeBias = max(histLum * 0.12, af ? 0.0012 : (isMovingEntity ? 0.003 : 0.004));
                     const float spikeCap = histLum * spikeMult + spikeBias;
                     if (currLum > spikeCap && currLum > 1e-6)
                     {

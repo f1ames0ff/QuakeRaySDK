@@ -5193,6 +5193,314 @@ bool RunScenario19PomCornerNoSunLeakAndMidRoughMetalStability(SmokeHarness &h)
            VerifyScenario19MidRoughMetalStability(h, illum);
 }
 
+bool UploadScenario20aConsoleAndLights(QrInstance instance, QrMaterial whiteMat)
+{
+    const QuadSpec consoleFace = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000020001ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+        { { -0.4f, 6.20f, 0.02f }, { 2.2f, 6.20f, 0.02f }, { 2.2f, 6.20f, 1.45f }, { -0.4f, 6.20f, 1.45f } },
+        { 0.0f, -1.0f, 0.0f }, { 0.05f, 0.05f, 0.05f }, 0.45f, 0.0f, 0.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec tinyLed0 = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000020002ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+        { { 0.10f, 6.19f, 1.00f }, { 0.14f, 6.19f, 1.00f }, { 0.14f, 6.19f, 1.04f }, { 0.10f, 6.19f, 1.04f } },
+        { 0.0f, -1.0f, 0.0f }, { 0.45f, 0.78f, 1.0f }, 0.85f, 0.0f, 28.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec tinyLed1 = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000020003ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+        { { 0.55f, 6.19f, 0.90f }, { 0.59f, 6.19f, 0.90f }, { 0.59f, 6.19f, 0.94f }, { 0.55f, 6.19f, 0.94f } },
+        { 0.0f, -1.0f, 0.0f }, { 0.45f, 0.78f, 1.0f }, 0.85f, 0.0f, 28.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec screenEmissive = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000020004ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+        { { 1.05f, 6.19f, 0.92f }, { 1.35f, 6.19f, 0.92f }, { 1.35f, 6.19f, 1.17f }, { 1.05f, 6.19f, 1.17f } },
+        { 0.0f, -1.0f, 0.0f }, { 0.60f, 0.85f, 1.0f }, 0.85f, 0.0f, 14.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec sidePanel = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000020005ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+        { { 3.19f, 5.20f, 1.35f }, { 3.19f, 5.75f, 1.35f }, { 3.19f, 5.75f, 1.85f }, { 3.19f, 5.20f, 1.85f } },
+        { -1.0f, 0.0f, 0.0f }, { 0.55f, 0.68f, 1.0f }, 0.85f, 0.0f, 6.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    if (!UploadQuad(instance, consoleFace) || !UploadQuad(instance, tinyLed0) ||
+        !UploadQuad(instance, tinyLed1) || !UploadQuad(instance, screenEmissive) ||
+        !UploadQuad(instance, sidePanel))
+    {
+        return false;
+    }
+
+    static constexpr uint32_t kIndices[6] = { 0, 1, 2, 0, 2, 3 };
+    const float ovCoords[4][3] = {
+        { -0.25f, 6.18f, 0.90f }, { 0.15f, 6.18f, 0.90f },
+        { 0.15f, 6.18f, 1.12f }, { -0.25f, 6.18f, 1.12f },
+    };
+    QrVertex ovVerts[4] = {};
+    const float kUvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(ovCoords[i], 3, ovVerts[i].position);
+        ovVerts[i].normal[1] = -1.0f;
+        std::copy_n(kUvs[i], 2, ovVerts[i].texCoord);
+        ovVerts[i].packedColor = 0xFFFFFFFFu;
+        ovVerts[i].cluster = 1u;
+    }
+    QrRasterizedGeometryUploadInfo ov = {};
+    ov.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    ov.vertexCount = 4u;
+    ov.pVertices = ovVerts;
+    ov.indexCount = 6u;
+    ov.pIndices = kIndices;
+    MakeIdentityTransform(ov.transform);
+    ov.color = { { 0.50f, 0.90f, 1.00f, 1.0f } };
+    ov.texCoordScale[0] = 1.0f;
+    ov.texCoordScale[1] = 1.0f;
+    ov.material = whiteMat;
+    ov.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                       QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+    ov.blendFuncSrc = QR_BLEND_FACTOR_ONE;
+    ov.blendFuncDst = QR_BLEND_FACTOR_ONE;
+    return CheckQr(qrUploadRasterizedGeometry(instance, &ov, nullptr, nullptr),
+                   "upload scenario 20a additive console overlay");
+}
+
+bool CheckScenario20aBlotchPhase(SmokeHarness &h,
+                                 const QrDrawFrameIlluminationParams &illum,
+                                 bool antiFirefly,
+                                 uint32_t debugFlags,
+                                 const char *label)
+{
+    const float eye[3] = { 0.0f, 0.4f, 1.85f };
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario20aConsoleAndLights(h.Instance(), h.WhiteMat());
+    };
+
+    h.SetForceAntiFirefly(antiFirefly);
+    h.SetDebugDrawFlags(debugFlags);
+
+    static constexpr uint32_t kCaptureSteps[6] = { 26u, 4u, 2u, 4u, 4u, 4u };
+    std::array<Rgba16fImage, 6> imgs;
+    for (size_t i = 0; i < imgs.size(); i++)
+    {
+        if (!h.RunFramesAndCapture(kCaptureSteps[i], eye, &illum, kWidth, kHeight, false, upload, imgs[i]))
+        {
+            return false;
+        }
+    }
+
+    double worstImpulse = 0.0;
+    double worstMaxDt = 0.0;
+    double worstMeanDt = 0.0;
+    for (size_t i = 0; i < imgs.size(); i++)
+    {
+        const RoiStats darkLeft = AnalyzeRoi(imgs[i], 150u, 265u, 310u, 325u);
+        if (darkLeft.nonFiniteCount != 0u)
+        {
+            return false;
+        }
+        worstImpulse = std::max(worstImpulse, darkLeft.maxImpulseRatio);
+        if (i > 0u)
+        {
+            const TemporalDiffStats dt = AnalyzeTemporalDiffRoi(imgs[i - 1u], imgs[i], 150u, 265u, 310u, 325u);
+            worstMaxDt = std::max(worstMaxDt, dt.maxAbsLumDiff);
+            worstMeanDt = std::max(worstMeanDt, dt.meanAbsLumDiff);
+        }
+    }
+
+    const RoiStats litRight = AnalyzeRoi(imgs.back(), 450u, 265u, 560u, 325u);
+    std::printf(
+        "Scenario 20a (%s): worstImp=%.2f worstDt=(%.4f/%.4f) litRightLum=%.4f vuidErrs=%u\n",
+        label, worstImpulse, worstMeanDt, worstMaxDt, litRight.meanLum, h.ValidationErrors());
+
+    return Require(worstImpulse < 1.95, "Scenario 20a dark floor free of random GI blotches") &&
+           Require(worstMeanDt < 0.012 && worstMaxDt < 0.06,
+                   "Scenario 20a dark floor stays stable across WRC maxAge=30 refresh") &&
+           Require(litRight.meanLum > 0.004,
+                   "Scenario 20a legitimate larger emissive panel still illuminates nearby floor");
+}
+
+bool VerifyScenario20aDarkRoomBlotchStability(SmokeHarness &h)
+{
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    QrDrawFrameIlluminationParams illumGrey = illum;
+    illumGrey.fixedAlbedo = 1.0f;
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetAdaptedLuminance(0.05f);
+    h.SetEmissionParams(1.0f, 4.0f, 1.0f);
+
+    const bool ok =
+        CheckScenario20aBlotchPhase(h, illum, false, 0u, "comp_af0") &&
+        CheckScenario20aBlotchPhase(h, illumGrey, false, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "grey_af0") &&
+        CheckScenario20aBlotchPhase(h, illumGrey, true, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "grey_af1");
+
+    h.SetDebugDrawFlags(0u);
+    h.SetEmissionParams(0.0f, 0.0f, 0.0f);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok && Require(h.ValidationErrors() == 0u, "Scenario 20a zero Vulkan/NVRHI validation errors");
+}
+
+QrMaterial CreateSteepCornerPomMaterial(QrInstance instance)
+{
+    std::vector<uint8_t> albedo(size_t(32u) * 32u * 4u, 220u);
+    std::vector<uint8_t> normal(size_t(32u) * 32u * 4u, 0u);
+    for (uint32_t y = 0; y < 32u; y++)
+    {
+        const uint8_t hByte = ((y / 4u) % 2u == 0u) ? 255u : 15u;
+        for (uint32_t x = 0; x < 32u; x++)
+        {
+            const size_t idx = (size_t(y) * 32u + x) * 4u;
+            albedo[idx + 3u] = 255u;
+            normal[idx + 0u] = 32u;
+            normal[idx + 1u] = 128u;
+            normal[idx + 2u] = 175u;
+            normal[idx + 3u] = hByte;
+        }
+    }
+    QrMaterialCreateInfo info = {};
+    info.size = { 32, 32 };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataNormal = normal.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    QrMaterial mat = QR_NO_MATERIAL;
+    return CheckQr(qrCreateMaterial(instance, &info, &mat), "create steep corner POM material") ? mat : QR_NO_MATERIAL;
+}
+
+bool UploadSteepCornerPanel(QrInstance instance, QrMaterial steepPomMat, uint64_t uniqueID,
+                            const float coords[4][3], const float normal[3])
+{
+    QrVertex verts[4] = {};
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 4.0f, 0.0f }, { 4.0f, 4.0f }, { 0.0f, 4.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        std::copy_n(normal, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.80f, 0.80f, 0.80f, 1.0f };
+    geom.layerColors[2] = { 1.0f, 1.0f, 0.18f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = steepPomMat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.geomMaterial.layerMaterials[2] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.65f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload pitch-black steep POM corner panel");
+}
+
+bool VerifyScenario20bPitchBlackCornerHeightmapMicroLeak(SmokeHarness &h)
+{
+    const QrMaterial steepPomMat = CreateSteepCornerPomMaterial(h.Instance());
+    if (steepPomMat == QR_NO_MATERIAL)
+    {
+        return false;
+    }
+
+    const float eye[3] = { -1.8f, 3.2f, 1.4f };
+    const float backCoords[4][3] = {
+        { -3.19f, 7.49f, 0.01f }, { -0.20f, 7.49f, 0.01f },
+        { -0.20f, 7.49f, 3.20f }, { -3.19f, 7.49f, 3.20f },
+    };
+    const float backNorm[3] = { 0.0f, -1.0f, 0.0f };
+    const float leftCoords[4][3] = {
+        { -3.19f, 4.50f, 0.01f }, { -3.19f, 7.49f, 0.01f },
+        { -3.19f, 7.49f, 3.20f }, { -3.19f, 4.50f, 3.20f },
+    };
+    const float leftNorm[3] = { 1.0f, 0.0f, 0.0f };
+    const float exteriorSky[3] = { 1.0f, 0.55f, 0.20f };
+    const float sunDir[3] = { 0.55f, -0.65f, -0.52f };
+    const float sunCol[3] = { 24.0f, 12.0f, 4.0f };
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    auto uploadDarkCorner = [&](uint32_t) -> bool {
+        return UploadSteepCornerPanel(h.Instance(), steepPomMat, 0x4000000000020010ull, backCoords, backNorm) &&
+               UploadSteepCornerPanel(h.Instance(), steepPomMat, 0x4000000000020011ull, leftCoords, leftNorm) &&
+               UploadDirectionalSun(h.Instance(), 20012ull, sunDir, sunCol, 0.5f);
+    };
+
+    // Flush LightVolume cascades and WRC from Scenario 20a cleanly before the pitch-black corner check.
+    const float farResetEye[3] = { 360.0f, 0.2f, 0.78f };
+    QrDrawFrameIlluminationParams illumReset = MakeW36FullStackIllum(h, 1u);
+    illumReset.radianceCacheCellSize = 0.26f;
+    auto uploadEmpty = [](uint32_t) -> bool { return true; };
+    Rgba16fImage resetImg;
+    if (!h.RunFramesAndCapture(2u, farResetEye, &illumReset, kWidth, kHeight, false, uploadEmpty, resetImg))
+    {
+        qrDestroyMaterial(h.Instance(), steepPomMat);
+        return false;
+    }
+
+    h.SetSkyAppearance(exteriorSky, 24.0f, 1.0f);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(false);
+    Rgba16fImage compImg;
+    Rgba16fImage indImg;
+    bool ok = h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadDarkCorner, compImg);
+    if (ok)
+    {
+        h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+        ok = h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadDarkCorner, indImg);
+        h.SetDebugDrawFlags(0u);
+    }
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    qrDestroyMaterial(h.Instance(), steepPomMat);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats compCorner = AnalyzeRoi(compImg, 120u, 90u, 340u, 290u);
+    const RoiStats indCorner = AnalyzeRoi(indImg, 120u, 90u, 340u, 290u);
+    std::printf(
+        "Scenario 20b (PitchBlack Steep-POM Corner): comp=(mean=%.4f max=%.4f) ind=(mean=%.4f max=%.4f) vuidErrs=%u\n",
+        compCorner.meanLum, compCorner.maxLum, indCorner.meanLum, indCorner.maxLum, h.ValidationErrors());
+
+    return Require(compCorner.nonFiniteCount == 0u && indCorner.nonFiniteCount == 0u,
+                   "Scenario 20b finite corner pixels") &&
+           Require(compCorner.meanLum < 0.003 && compCorner.maxLum < 0.015 &&
+                       indCorner.meanLum < 0.003 && indCorner.maxLum < 0.015,
+                   "Scenario 20b pitch-black steep-normal POM corner has zero exterior sun leak") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 20b zero Vulkan/NVRHI validation errors");
+}
+
+bool RunScenario20DarkRoomBlotchesAndCornerMicroLeak(SmokeHarness &h)
+{
+    return VerifyScenario20aDarkRoomBlotchStability(h) &&
+           VerifyScenario20bPitchBlackCornerHeightmapMicroLeak(h);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -5237,6 +5545,7 @@ int main(int argc, char **argv)
         RunScenario18dMovingMovableBrushCartStability,
         RunScenario18eBlinkingIndicatorAndActiveDirtyBoxStability,
         RunScenario19PomCornerNoSunLeakAndMidRoughMetalStability,
+        RunScenario20DarkRoomBlotchesAndCornerMicroLeak,
     };
 
     bool ok = true;

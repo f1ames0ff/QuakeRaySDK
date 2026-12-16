@@ -95,7 +95,7 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
     return min(diffuse * visibility, (float3)20.0);
 }
 
-float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint salt)
+float3 volumeHitDirectReflectedRadiance(const Surface hit, const uint seed, const uint salt)
 {
     float3 direct = (float3)0.0;
 
@@ -124,15 +124,23 @@ float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint sa
 
     direct += volumeHitLocalLights(hit, seed, salt + 1u);
     direct = clamp(direct, (float3)0.0, (float3)28.0);
-    float3 radiance = direct * hit.albedo;
+    return direct * hit.albedo;
+}
 
-    if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0)
+float3 volumeHitRayOnlyEmission(const Surface hit)
+{
+    if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) == 0u)
     {
-        const float emisCap = (globalUniform.antiFireflyEnabled != 0u) ? 18.0 : 6.0;
-        radiance += min(hit.emission * hit.albedo, (float3)emisCap);
+        return (float3)0.0;
     }
 
-    return radiance;
+    const float emisCap = (globalUniform.antiFireflyEnabled != 0u) ? 4.5 : 7.0;
+    return min(max(hit.emission * hit.albedo, (float3)0.0), (float3)emisCap);
+}
+
+float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint salt)
+{
+    return volumeHitDirectReflectedRadiance(hit, seed, salt) + volumeHitRayOnlyEmission(hit);
 }
 
 float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadiance)

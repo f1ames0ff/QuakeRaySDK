@@ -67,13 +67,19 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const uint seed = getRandomSeed(
         int2(int(cell.cacheSlot & 0xFFFFu), int(cell.cacheSlot >> 16u)), globalUniform.frameId);
     const float3 directRadiance = 0.5 * (
-        volumeHitDirectRadiance(hit, seed, 900u) +
-        volumeHitDirectRadiance(hit, seed, 917u));
+        volumeHitDirectReflectedRadiance(hit, seed, 900u) +
+        volumeHitDirectReflectedRadiance(hit, seed, 917u));
     const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
     const float3 cleanRad = max(radiance, (float3)0.0);
-    const float3 clampedRad = (globalUniform.antiFireflyEnabled != 0u)
-        ? (cleanRad / (1.0 + getLuminance(cleanRad) / 12.0))
-        : cleanRad;
+    const float wrcCap = (globalUniform.antiFireflyEnabled != 0u) ? 12.0 : 24.0;
+    const float cleanLum = getLuminance(cleanRad);
+    float3 clampedRad = cleanRad;
+    if (cleanLum > wrcCap && cleanLum > 1e-6)
+    {
+        const float excess = cleanLum - wrcCap;
+        const float softLum = wrcCap + (excess * wrcCap) / (excess + wrcCap * 2.0);
+        clampedRad *= (softLum / cleanLum);
+    }
 
     uint dummyIdx = 0u;
     uint key = 0u;

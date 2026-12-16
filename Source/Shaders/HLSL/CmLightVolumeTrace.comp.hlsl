@@ -141,9 +141,11 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     uint hitCluster = 0u;
     bool isSky = false;
     bool isBackface = false;
-    getCompactHitSurfaceBasic(
+    uint hitGeomFlags = 0u;
+    float hitGeomEmission = 0.0;
+    getCompactHitSurfaceBasicEx(
         payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords, inv.probePosition,
-        hitPos, hitNormalGeom, hitCluster, isSky, isBackface);
+        hitPos, hitNormalGeom, hitCluster, isSky, isBackface, hitGeomFlags, hitGeomEmission);
 
     if (isBackface)
     {
@@ -162,7 +164,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         return;
     }
 
-    if (!(globalUniform.radianceCacheParams.x > 0.0))
+    if (!(globalUniform.radianceCacheParams.x > 0.0) ||
+        (hitGeomFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {
         queueWrcActiveCell(
             0xFFFFFFFFu, hitIndex, payload.instIdAndIndex, payload.geomAndPrimIndex,

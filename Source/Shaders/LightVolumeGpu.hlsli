@@ -542,7 +542,7 @@ bool q2AccumulateLightVolumeBox(
         return false;
     }
 
-    const float invWeight = 1.0 / weightSum;
+    const float invWeight = 1.0 / max(weightSum, 0.08);
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
@@ -646,16 +646,23 @@ bool q2InterpolateLightVolumeSh(const float3 position, out float outIntegrated[4
     return q2InterpolateLightVolumeShOriented(position, float3(0.0, 0.0, 1.0), false, outIntegrated);
 }
 
-// Evaluates Ramamoorthi-Hanrahan irradiance matching LightVolume::EvaluateIrradiance on the CPU.
-bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal, out float3 outIrradiance)
+// Evaluates Ramamoorthi-Hanrahan irradiance matching LightVolume::EvaluateIrradiance on the CPU,
+// using macro geoNormal for half-space probe culling and shadingNormal for directional irradiance.
+bool q2EvaluateLightVolumeIrradianceGeo(
+    const float3 position, const float3 shadingNormal, const float3 geoNormal, out float3 outIrradiance)
 {
     outIrradiance = (float3)0.0;
 
-    const float lenSq = dot(normal, normal);
-    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+    const float lenSq = dot(shadingNormal, shadingNormal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12)
+        ? (shadingNormal * rsqrt(lenSq))
+        : float3(0.0, 0.0, 1.0);
+    const float geoLenSq = dot(geoNormal, geoNormal);
+    const bool hasGeo = isfinite(geoLenSq) && geoLenSq > 1e-12;
+    const float3 cullN = hasGeo ? (geoNormal * rsqrt(geoLenSq)) : n;
 
     float integrated[4][3];
-    if (!q2InterpolateLightVolumeShOriented(position, n, isfinite(lenSq) && lenSq > 1e-12, integrated))
+    if (!q2InterpolateLightVolumeShOriented(position, cullN, hasGeo || (isfinite(lenSq) && lenSq > 1e-12), integrated))
     {
         return false;
     }
@@ -679,6 +686,12 @@ bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal,
     }
 
     return true;
+}
+
+// Evaluates Ramamoorthi-Hanrahan irradiance matching LightVolume::EvaluateIrradiance on the CPU.
+bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal, out float3 outIrradiance)
+{
+    return q2EvaluateLightVolumeIrradianceGeo(position, normal, normal, outIrradiance);
 }
 
 float3 q2SampleVolumeRayDirection(const uint rayIndex, const uint rayCount, const float2 u)
@@ -1148,7 +1161,7 @@ bool q2AccumulateLightVolumeShChebyshevBox(
         return false;
     }
 
-    const float invWeight = 1.0 / weightSum;
+    const float invWeight = 1.0 / max(weightSum, 0.08);
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
@@ -1366,12 +1379,13 @@ bool q2AccumulateOctahedralBox(
         return false;
     }
 
-    outIrradiance = max(irrSum / weightSum, (float3)0.0);
+    outIrradiance = max(irrSum / max(weightSum, 0.08), (float3)0.0);
     return true;
 }
 
-bool q2SampleLightVolumeOctahedral(
-    const float3 position, const float3 normal, const float3 viewDir, out float3 outIrradiance)
+bool q2SampleLightVolumeOctahedralGeo(
+    const float3 position, const float3 shadingNormal, const float3 geoNormal,
+    const float3 viewDir, out float3 outIrradiance)
 {
     outIrradiance = (float3)0.0;
     if (!(globalUniform.lightVolumeParams.x > 0.0))
@@ -1379,8 +1393,12 @@ bool q2SampleLightVolumeOctahedral(
         return false;
     }
 
-    const float lenSq = dot(normal, normal);
-    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+    const float lenSq = dot(shadingNormal, shadingNormal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12)
+        ? (shadingNormal * rsqrt(lenSq))
+        : float3(0.0, 0.0, 1.0);
+    const float geoLenSq = dot(geoNormal, geoNormal);
+    const float3 cullN = (isfinite(geoLenSq) && geoLenSq > 1e-12) ? (geoNormal * rsqrt(geoLenSq)) : n;
     const float2 normalUv = q2OctaEncode(n);
 
     if (globalUniform.lightVolumeAtlasParams.x > 0u && globalUniform.lightVolumeAtlasParams.w > 0u)
@@ -1395,7 +1413,7 @@ bool q2SampleLightVolumeOctahedral(
             const float4 row0 = q2LightVolumeLocal[1u + slot * 2u];
             const float4 row1 = q2LightVolumeLocal[1u + slot * 2u + 1u];
             const uint tagId = q2LightVolumeLocalTagId(slot, row1.w);
-            if (q2AccumulateOctahedralBox(false, slot, tagId, row0.xyz, row1.xyz, position, n, normalUv, localIrr))
+            if (q2AccumulateOctahedralBox(false, slot, tagId, row0.xyz, row1.xyz, position, cullN, normalUv, localIrr))
             {
                 if (warmupWeight >= 0.999)
                 {
@@ -1414,7 +1432,7 @@ bool q2SampleLightVolumeOctahedral(
             {
                 const float half = q2LightVolumeBounds(cascade) * 0.5;
                 const float3 origin = q2LightVolumeCascadeOrigin(cascade);
-                if (q2AccumulateOctahedralBox(true, cascade, cascade, origin, (float3)half, position, n, normalUv, outIrradiance))
+                if (q2AccumulateOctahedralBox(true, cascade, cascade, origin, (float3)half, position, cullN, normalUv, outIrradiance))
                 {
                     if (hasLocal)
                     {
@@ -1432,7 +1450,13 @@ bool q2SampleLightVolumeOctahedral(
         }
     }
 
-    return q2EvaluateLightVolumeIrradiance(position, n, outIrradiance);
+    return q2EvaluateLightVolumeIrradianceGeo(position, n, cullN, outIrradiance);
+}
+
+bool q2SampleLightVolumeOctahedral(
+    const float3 position, const float3 normal, const float3 viewDir, out float3 outIrradiance)
+{
+    return q2SampleLightVolumeOctahedralGeo(position, normal, normal, viewDir, outIrradiance);
 }
 
 #endif

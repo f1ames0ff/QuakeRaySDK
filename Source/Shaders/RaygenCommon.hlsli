@@ -649,7 +649,8 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
 
 float3 traceVisibility(const Surface surf, const float3 lightPosition, uint lightIndex)
 {
-    const float3 start = surf.position + surf.toViewerDir * RAY_ORIGIN_LEAK_BIAS;
+    const float3 geomPush = (dot(surf.normalGeom, surf.normalGeom) > 0.5) ? surf.normalGeom : (float3)0.0;
+    const float3 start = surf.position + (geomPush + surf.toViewerDir) * RAY_ORIGIN_LEAK_BIAS;
     const float3 end = lightPosition;
 
     const bool ignoreFirstPersonViewer = (globalUniform.lightIndexIgnoreFPVShadows == lightIndex);
