@@ -448,6 +448,73 @@ bool CutActiveForPreviewZone(const EditorCutPlaneDef &cut, EditorDismemberPrevie
     return (pzone == EditorDismemberPreviewZone::Upper) ? isUpper : !isUpper;
 }
 
+void AccumulatePieceVertBounds(const std::vector<QrVertex> &verts, double sumP[3],
+                               float minP[3], float maxP[3], size_t &totalV)
+{
+    for (const QrVertex &qv : verts)
+    {
+        for (int a = 0; a < 3; a++)
+        {
+            sumP[a] += double(qv.position[a]);
+            minP[a] = std::min(minP[a], qv.position[a]);
+            maxP[a] = std::max(maxP[a], qv.position[a]);
+        }
+        totalV++;
+    }
+}
+
+void SamplePieceHullVerts(const std::vector<QrVertex> &verts, const float com[3], size_t step,
+                          size_t &cursor, std::vector<QrFloat3D> &outHull)
+{
+    for (const QrVertex &qv : verts)
+    {
+        if ((cursor % step) == 0u && outHull.size() < QR_CUT_MAX_HULL_POINTS)
+        {
+            outHull.push_back(QrFloat3D{ {
+                qv.position[0] - com[0],
+                qv.position[1] - com[1],
+                qv.position[2] - com[2],
+            } });
+        }
+        cursor++;
+    }
+}
+
+void PopulateSlicedPieceColliderStats(EditorSlicedPiece &out)
+{
+    double sumP[3] = {};
+    float minP[3] = { 1e30f, 1e30f, 1e30f };
+    float maxP[3] = { -1e30f, -1e30f, -1e30f };
+    size_t totalV = 0u;
+    for (const EditorSlicedSubMesh &sm : out.subMeshes)
+    {
+        AccumulatePieceVertBounds(sm.vertices, sumP, minP, maxP, totalV);
+    }
+    AccumulatePieceVertBounds(out.capVertices, sumP, minP, maxP, totalV);
+    if (totalV == 0u)
+    {
+        return;
+    }
+
+    out.hasColliderBounds = true;
+    for (int a = 0; a < 3; a++)
+    {
+        out.colliderComLocal[a] = float(sumP[a] / double(totalV));
+        out.boundsMinLocal[a] = minP[a];
+        out.boundsMaxLocal[a] = maxP[a];
+        out.colliderHalfExtents[a] = std::max(2.0f, 0.5f * (maxP[a] - minP[a]));
+    }
+
+    const size_t step = std::max<size_t>(1u, totalV / QR_CUT_MAX_HULL_POINTS);
+    size_t cursor = 0u;
+    out.hullPointsLocal.reserve(std::min<size_t>(totalV, QR_CUT_MAX_HULL_POINTS));
+    for (const EditorSlicedSubMesh &sm : out.subMeshes)
+    {
+        SamplePieceHullVerts(sm.vertices, out.colliderComLocal, step, cursor, out.hullPointsLocal);
+    }
+    SamplePieceHullVerts(out.capVertices, out.colliderComLocal, step, cursor, out.hullPointsLocal);
+}
+
 EditorSlicedPiece FinalizeSlicedPiece(const ScopedPiece &src, const std::vector<SubMeshMeta> &meta,
                                       const Vec3 &bodyCenter, const EditorCutPlaneDef *cut,
                                       const float parentExplode[3], float explodeUnits)
@@ -521,6 +588,7 @@ EditorSlicedPiece FinalizeSlicedPiece(const ScopedPiece &src, const std::vector<
         out.capIndices.assign(cap.indices, cap.indices + cap.num_indices);
     }
     out.capTriangleCount = uint32_t(out.capIndices.size() / 3);
+    PopulateSlicedPieceColliderStats(out);
     return out;
 }
 

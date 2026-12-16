@@ -424,6 +424,14 @@ implemented.
 - **Shared 3D translate/rotate gizmo (`EditorGizmo`)**: unified arrow-axis
   translation and arc-axis rotation gizmo shared between placed lights/entities
   and dismemberment cut planes.
+- **Global / System -> Collision Boxes (`EditorPhysicsDebug`)**: global debug
+  wireframe toggle (default OFF; also mirrored in **View -> Collision Boxes (Physics)**
+  and `--physics-collision-boxes`) drawing semi-transparent color-coded 3D
+  wireframes of real physics colliders across both the 3D scene and model
+  previews — Jolt ragdoll capsules/spheres, Jolt convex hulls and destruction
+  chunk AABBs/OBBs, kinematic brushes, fallback scene/decoration prop bounds,
+  and optional host-supplied map prop collision shells (`EditorScene::collisionColliders`
+  / `EditorFormatAdapter::collectSceneColliders`).
 
 The current loader uses Quake units and Z-up (`kEditorUnitsPerMeter = 40.0f`).
 `QR_API_VERSION 1.07.0000` accepts the Z-up orientation via

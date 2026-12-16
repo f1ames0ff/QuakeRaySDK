@@ -186,6 +186,93 @@ typedef struct qr_physics_stats_s
 	uint32_t sleeping_chunks;
 } qr_physics_stats_t;
 
+enum
+{
+	QR_PHYS_DEBUG_RAGDOLLS          = 1u << 0,
+	QR_PHYS_DEBUG_DYNAMIC_CHUNKS    = 1u << 1,
+	QR_PHYS_DEBUG_FROZEN_CHUNKS     = 1u << 2,
+	QR_PHYS_DEBUG_KINEMATIC_BRUSHES = 1u << 3,
+	QR_PHYS_DEBUG_GENERIC_BODIES    = 1u << 4,
+	QR_PHYS_DEBUG_ALL               = 0x1Fu
+};
+
+typedef enum qr_physics_debug_category_e
+{
+	QR_PHYS_DEBUG_CAT_RAGDOLL_PART    = 0,
+	QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC   = 1,
+	QR_PHYS_DEBUG_CAT_CHUNK_FROZEN    = 2,
+	QR_PHYS_DEBUG_CAT_KINEMATIC_BRUSH = 3,
+	QR_PHYS_DEBUG_CAT_GENERIC_BODY    = 4
+} qr_physics_debug_category_t;
+
+typedef enum qr_physics_debug_shape_e
+{
+	QR_PHYS_DEBUG_SHAPE_AABB        = 0,
+	QR_PHYS_DEBUG_SHAPE_BOX         = 1,
+	QR_PHYS_DEBUG_SHAPE_SPHERE      = 2,
+	QR_PHYS_DEBUG_SHAPE_CAPSULE     = 3,
+	QR_PHYS_DEBUG_SHAPE_CONVEX_HULL = 4
+} qr_physics_debug_shape_t;
+
+enum
+{
+	QR_PHYS_DEBUG_FLAG_SLEEPING        = 1u << 0,
+	QR_PHYS_DEBUG_FLAG_WALL_PINNED     = 1u << 1,
+	QR_PHYS_DEBUG_FLAG_WEAPON_PROP     = 1u << 2,
+	QR_PHYS_DEBUG_FLAG_HEAVY_REMNANT   = 1u << 3,
+	QR_PHYS_DEBUG_FLAG_PROMOTED_STATIC = 1u << 4
+};
+
+typedef struct qr_physics_debug_segment_s
+{
+	float p0_qu[3];
+	float p1_qu[3];
+} qr_physics_debug_segment_t;
+
+typedef struct qr_physics_debug_collider_s
+{
+	qr_physics_debug_category_t category;
+	qr_physics_debug_shape_t    shape_type;
+	uint32_t                    flags;
+	uint64_t                    source_id;
+	float                       bounds_min_qu[3];
+	float                       bounds_max_qu[3];
+	float                       pos_qu[3];
+	float                       rot_quat[4]; /* x, y, z, w */
+	float                       half_extents_qu[3];
+	float                       radius_qu;
+	float                       half_height_qu;
+	uint32_t                    first_hull_edge;
+	uint32_t                    num_hull_edges;
+} qr_physics_debug_collider_t;
+
+typedef struct qr_physics_debug_query_s
+{
+	uint32_t                     category_mask;
+	qr_physics_debug_collider_t *colliders;
+	uint32_t                     max_colliders;
+	qr_physics_debug_segment_t  *hull_edges;
+	uint32_t                     max_hull_edges;
+	uint32_t                    *out_total_colliders;
+	uint32_t                    *out_total_hull_edges;
+} qr_physics_debug_query_t;
+
+typedef struct qr_chunk_collider_debug_in_s
+{
+	const float *points_local_qu; /* packed xyz floats relative to piece COM in host units */
+	uint32_t     num_points;
+	float        half_extents_qu[3];
+	float        meters_per_unit; /* <= 0 -> QR_PHYSICS_DEFAULT_METERS_PER_UNIT */
+} qr_chunk_collider_debug_in_t;
+
+typedef struct qr_chunk_collider_debug_out_s
+{
+	qr_physics_debug_collider_t collider;
+	qr_physics_debug_segment_t *edges;
+	uint32_t                    max_edges;
+	uint32_t                   *out_total_edges;
+} qr_chunk_collider_debug_out_t;
+
 typedef struct qr_ragdoll_crush_s
 {
 	int   entnum;
@@ -303,6 +390,10 @@ int      QR_PhysicsCore_ApplyExplosionEx (const qr_physics_explosion_desc_t *des
 uint32_t QR_PhysicsCore_CreateTestBoxBody (const float center_qu[3], const float half_extents_qu[3], float mass_kg);
 int      QR_PhysicsCore_GetTestBodyState (uint32_t body_id, float out_pos_qu[3], int *out_is_active);
 void     QR_PhysicsCore_DestroyTestBody (uint32_t body_id);
+
+uint32_t QR_PhysicsCore_CollectDebugColliders (const qr_physics_debug_query_t *query);
+int      QR_PhysicsCore_BuildChunkDebugCollider (const qr_chunk_collider_debug_in_t *in,
+                                                 qr_chunk_collider_debug_out_t *out);
 
 #ifdef __cplusplus
 }

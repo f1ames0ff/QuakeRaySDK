@@ -308,6 +308,53 @@ struct EditorSpriteMarker
     float suggestRadius = 1.5f;
 };
 
+enum class EditorCollisionShapeKind : uint8_t
+{
+    Aabb = 0,
+    Obb = 1,
+    Sphere = 2,
+    Capsule = 3,
+    ConvexHull = 4,
+    WireMesh = 5,
+};
+
+enum class EditorCollisionCategory : uint8_t
+{
+    MapProp = 0,
+    DestructionChunk = 1,
+    RagdollPart = 2,
+    KinematicBrush = 3,
+    WorldClip = 4,
+    Custom = 5,
+};
+
+struct EditorCollisionCollider
+{
+    std::string label;
+    EditorCollisionCategory category = EditorCollisionCategory::MapProp;
+    EditorCollisionShapeKind shape = EditorCollisionShapeKind::Aabb;
+    uint64_t ownerUniqueId = 0;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    bool hasBounds = false;
+    float center[3] = {};
+    float halfExtents[3] = {};
+    float rotation[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+    float radius = 0.0f;
+    float halfHeight = 0.0f;
+    std::vector<QrFloat3D> vertices;
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    bool verticesInLocalSpace = false;
+    bool sleeping = false;
+    bool highlighted = false;
+    bool hasCustomColor = false;
+    uint8_t colorRgba[4] = { 0u, 0u, 0u, 0u };
+};
+
 // Reference radiance per unit of a map light's `light` key at default settings
 // (`rt_globallight_mult = 10`, `rt_brightness = 1`): divides by `rt_elight_normaliz` (100),
 // then multiplies by 10, the Quake-to-meter area fix (`1 / 0.025^2 = 1600`). Live global
@@ -399,6 +446,8 @@ struct EditorScene
     bool bspLightsMultiplayer = false;
     std::vector<EditorAliasInstance> aliasInstances;
     std::vector<EditorSpriteMarker> spriteMarkers;
+    std::vector<EditorCollisionCollider> collisionColliders;
+    bool hostOwnsMapPropColliders = false;
     std::vector<EditorBspNode> nodes;
     EditorWorldClusters worldClusters;
     // The skyflatcolor of gl_sky.c: the average of the sky texture's opaque front-layer
@@ -599,6 +648,9 @@ struct EditorFormatAdapter
                                    const std::string &sourceName, const EditorScene &scene,
                                    std::vector<EditorLight> &outLights, std::string &error,
                                    const EditorSceneLoadOptions &options) = nullptr;
+
+    bool (*collectSceneColliders)(const EditorScene &scene, const EditorAssetSource &assets,
+                                  std::vector<EditorCollisionCollider> &outColliders) = nullptr;
 
     std::string (*findDefaultGameDir)() = nullptr;
 };

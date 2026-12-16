@@ -3911,6 +3911,12 @@ void EditorApp::DrawViewMenu()
         m_torchMode = !m_torchMode;
     }
 
+    if (ImGui::MenuItem("Collision Boxes (Physics)", nullptr,
+                        m_sceneLoaded && m_physics.showCollisionBoxes, m_sceneLoaded))
+    {
+        m_physics.showCollisionBoxes = !m_physics.showCollisionBoxes;
+    }
+
     if (ImGui::MenuItem("Reset Camera to Spawn", "Home", false, m_sceneLoaded))
     {
         ResetCameraToScene();

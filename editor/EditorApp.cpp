@@ -18,6 +18,9 @@
 #include "EditorApp.h"
 
 #include <qray/effects_policy.h>
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+#include <qray/physics.h>
+#endif
 
 #include "EditorGizmo.h"
 #include "EditorGui.h"
@@ -1456,6 +1459,8 @@ bool EditorApp::SelectPreviewModel(int32_t catalogIndex)
     m_previewModelSection = 0;
     SelectPreviewModelSkin(0);
     ResetPreviewView();
+    m_physics.previewModelColliderCache = {};
+    m_physics.previewModelColliderKey.clear();
     m_physics.evalDirty = true;
     if (m_editorMode == EditorMode::Physics)
     {
@@ -6334,6 +6339,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawGlobalPhysicsCollisionOverlay(drawList, cam);
     DrawPhysicsEditorViewportExtras(drawList, cam);
     DrawLocalVolumesViewportExtras();
     DrawDecorationsEditorViewportExtras(drawList, cam);
@@ -12158,6 +12164,7 @@ struct EditorLaunchConfig
     bool noPanel = false;
     bool physicsGrey = false;
     bool noTextures = false;
+    bool physicsCollisionBoxes = false;
 };
 
 struct StringFlagBinding
@@ -12197,8 +12204,33 @@ bool ParseCameraOverride(const std::string &spec, float outPos[3], float &outYaw
     return true;
 }
 
+struct BoolFlagBinding
+{
+    const char *flag;
+    bool *target;
+};
+
+bool TryApplyBoolFlag(const std::string &argument, const BoolFlagBinding *bindings, size_t count)
+{
+    for (size_t b = 0; b < count; b++)
+    {
+        if (argument == bindings[b].flag)
+        {
+            *bindings[b].target = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig &config)
 {
+    const BoolFlagBinding boolBindings[] = {
+        { "--no-panel", &config.noPanel },
+        { "--physics-grey", &config.physicsGrey },
+        { "--no-textures", &config.noTextures },
+        { "--physics-collision-boxes", &config.physicsCollisionBoxes },
+    };
     const StringFlagBinding bindings[] = {
         { "--scene", &config.scenePath, &config.hasScene },
         { "--shaders", &config.shaderFolder, &config.hasShaders },
@@ -12218,19 +12250,8 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
     {
         const std::string &argument = args[i];
 
-        if (argument == "--no-panel")
+        if (TryApplyBoolFlag(argument, boolBindings, std::size(boolBindings)))
         {
-            config.noPanel = true;
-            continue;
-        }
-        if (argument == "--physics-grey")
-        {
-            config.physicsGrey = true;
-            continue;
-        }
-        if (argument == "--no-textures")
-        {
-            config.noTextures = true;
             continue;
         }
 
@@ -12397,6 +12418,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
     m_physics.greyLighting = config.physicsGrey;
+    m_physics.showCollisionBoxes = config.physicsCollisionBoxes;
     m_physicsModelOverride = config.physicsModel;
     m_physicsCutOverride = config.physicsCut;
 
@@ -12491,4 +12513,12 @@ void EditorApp::Shutdown()
         qrDestroyInstance(m_instance);
         m_instance = nullptr;
     }
+
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+    if (m_physics.joltInitialized)
+    {
+        QR_PhysicsCore_Shutdown();
+        m_physics.joltInitialized = false;
+    }
+#endif
 }
