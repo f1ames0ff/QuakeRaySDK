@@ -123,6 +123,14 @@ struct EditorSlicedPiece
     float explodeOffsetLocal[3] = {};
     float refCentroid[3] = {};
     float posedCentroidLocal[3] = {};
+    float colliderComLocal[3] = {};
+    float colliderHalfExtents[3] = {};
+    float boundsMinLocal[3] = {};
+    float boundsMaxLocal[3] = {};
+    bool hasColliderBounds = false;
+    std::vector<QrFloat3D> hullPointsLocal;
+    std::vector<std::array<float, 6>> colliderWireEdgesLocal;
+    bool colliderIsBoxFallback = false;
     uint32_t surfaceTriangleCount = 0;
     uint32_t capTriangleCount = 0;
 };

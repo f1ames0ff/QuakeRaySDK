@@ -1518,7 +1518,8 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsInternal.hpp
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
-            Source/Physics/Chunks.cpp)
+            Source/Physics/Chunks.cpp
+            Source/Physics/PhysicsDebug.cpp)
         add_library(qray_physics STATIC
             ${QRAY_PHYSICS_SOURCES}
             ${QRAY_PHYSICS_PUBLIC_HEADERS})

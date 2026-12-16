@@ -18,6 +18,9 @@
 #include "EditorApp.h"
 
 #include <qray/effects_policy.h>
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+#include <qray/physics.h>
+#endif
 
 #include "EditorGizmo.h"
 #include "EditorGui.h"
@@ -1450,6 +1453,8 @@ bool EditorApp::SelectPreviewModel(int32_t catalogIndex)
     m_previewModelSection = 0;
     SelectPreviewModelSkin(0);
     ResetPreviewView();
+    m_physics.previewModelColliderCache = {};
+    m_physics.previewModelColliderKey.clear();
     m_physics.evalDirty = true;
     if (m_editorMode == EditorMode::Physics)
     {
@@ -6323,6 +6328,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawGlobalPhysicsCollisionOverlay(drawList, cam);
     DrawPhysicsEditorViewportExtras(drawList, cam);
     DrawLocalVolumesViewportExtras();
     DrawDecorationsEditorViewportExtras(drawList, cam);
@@ -12147,6 +12153,7 @@ struct EditorLaunchConfig
     bool noPanel = false;
     bool physicsGrey = false;
     bool noTextures = false;
+    bool physicsCollisionBoxes = false;
 };
 
 struct StringFlagBinding
@@ -12220,6 +12227,11 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         if (argument == "--no-textures")
         {
             config.noTextures = true;
+            continue;
+        }
+        if (argument == "--physics-collision-boxes")
+        {
+            config.physicsCollisionBoxes = true;
             continue;
         }
 
@@ -12386,6 +12398,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
     m_physics.greyLighting = config.physicsGrey;
+    m_physics.showCollisionBoxes = config.physicsCollisionBoxes;
     m_physicsModelOverride = config.physicsModel;
     m_physicsCutOverride = config.physicsCut;
 
@@ -12480,4 +12493,12 @@ void EditorApp::Shutdown()
         qrDestroyInstance(m_instance);
         m_instance = nullptr;
     }
+
+#ifdef QR_EDITOR_HAS_JOLT_PHYSICS
+    if (m_physics.joltInitialized)
+    {
+        QR_PhysicsCore_Shutdown();
+        m_physics.joltInitialized = false;
+    }
+#endif
 }
