@@ -221,10 +221,14 @@ ShPayload tracePrimaryRay(float3 origin, float3 direction)
     return g_payload;
 }
 
-ShPayload traceReflectionRefractionRayWithMask(float3 origin, float3 direction, uint cullMask, float tMin)
+ShPayload traceReflectionRefractionRayWithMaskEx(float3 origin, float3 direction, uint cullMask, float tMin,
+                                             float4 glassFilter, float3 glassTint, float glassDistance)
 {
     ShPayload g_payload;
     resetPayload(g_payload);
+    g_payload.glassFilter = glassFilter;
+    g_payload.glassTint = glassTint;
+    g_payload.glassDistance = glassDistance;
 
     RayDesc rayDesc;
     rayDesc.Origin = origin;
@@ -242,6 +246,12 @@ ShPayload traceReflectionRefractionRayWithMask(float3 origin, float3 direction, 
         g_payload);
 
     return g_payload;
+}
+
+ShPayload traceReflectionRefractionRayWithMask(float3 origin, float3 direction, uint cullMask, float tMin)
+{
+    return traceReflectionRefractionRayWithMaskEx(
+        origin, direction, cullMask, tMin, (float4)0.0, (float3)0.0, 0.0);
 }
 
 ShPayload traceReflectionRefractionRay(float3 origin, float3 direction, uint surfInstCustomIndex, uint geometryInstanceFlags, bool isRefraction)
@@ -839,7 +849,10 @@ void rayStatsMark(const uint category)
     }
     else
     {
-        rtStats[0].counts[category] = 1;
+        if (rtStats[0].counts[category] == 0u)
+        {
+            rtStats[0].counts[category] = 1;
+        }
     }
 }
 

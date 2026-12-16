@@ -36,26 +36,42 @@ struct HitAttributes
 [shader("anyhit")]
 void main(inout ShPayloadShadow g_payloadShadow, in HitAttributes attribs)
 {
-	const ShTriangle tr = getTriangle((int)InstanceIndex(), (int)InstanceID(), (int)GeometryIndex(), (int)PrimitiveIndex());
+	const int instId = (int)InstanceIndex();
+	const int instCustomIndex = (int)InstanceID();
+	const int localGeomIdx = (int)GeometryIndex();
+	const int primIdx = (int)PrimitiveIndex();
 
-	const bool isGlass = (tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
-	const bool glassCutout = (tr.geometryInstanceFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0;
+	const ShGeometryInstance inst = geometryInstances[getGeometryIndex(instId, instCustomIndex, localGeomIdx)];
+
+	const bool isGlass = (inst.flags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+	const bool glassCutout = (inst.flags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
 
 	/* Invisible entities share the glass pass-through; they never cut out or
 	   tint. */
-	if (isGlass && (tr.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0)
+	if (isGlass && (inst.flags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
 	{
 		return;
 	}
 
-	const float3 baryCoords = float3(1.0f - attribs.inBaryCoords.x - attribs.inBaryCoords.y, attribs.inBaryCoords.x, attribs.inBaryCoords.y);
-    const float2 texCoord = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords));
+	const bool needsTexCoord =
+		(!isGlass || glassCutout ||
+		 inst.materials0A != MATERIAL_NO_TEXTURE ||
+		 inst.materials0B != MATERIAL_NO_TEXTURE ||
+		 inst.materials1A != MATERIAL_NO_TEXTURE);
+	float2 texCoord = (float2)0.0;
+	if (needsTexCoord)
+	{
+		const float3 baryCoords = float3(1.0f - attribs.inBaryCoords.x - attribs.inBaryCoords.y, attribs.inBaryCoords.x, attribs.inBaryCoords.y);
+		texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustomIndex, primIdx, baryCoords));
+	}
 
 	if (!isGlass || glassCutout)
 	{
-		const float4 color = getTextureSampleLod(tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord, 0.0) * tr.materialColors[0];
+		const float4 color = (inst.materials0A != MATERIAL_NO_TEXTURE)
+			? (getTextureSampleLod(inst.materials0A, texCoord, 0.0) * inst.materialColors[0])
+			: inst.materialColors[0];
 
-		if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_ALPHA_TRANSMISSION) != 0)
+		if ((inst.flags & GEOM_INST_FLAG_ALPHA_TRANSMISSION) != 0u)
 		{
 			uint h = (uint)InstanceID() * 73856093u ^ (uint)PrimitiveIndex() * 19349663u ^ globalUniform.frameId * 83492791u;
 			h ^= h >> 13;
@@ -85,18 +101,35 @@ void main(inout ShPayloadShadow g_payloadShadow, in HitAttributes attribs)
 		const float hitDistance = RayTCurrent();
 		const float tintLod = clamp(log2(max(hitDistance, 0.025) / 3.2), 0.0, 4.0);
 
-		const float3 tint = getTextureSampleLod(tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord, tintLod).rgb * tr.materialColors[0].rgb;
-		float transparency = 1.0;
-		if (tr.materials[0][MATERIAL_NORMAL_INDEX] != MATERIAL_NO_TEXTURE)
+		float3 tint = inst.materialColors[0].rgb;
+		if (inst.materials0A != MATERIAL_NO_TEXTURE)
 		{
-			transparency = getTextureSampleLod(tr.materials[0][MATERIAL_NORMAL_INDEX], texCoord, tintLod).a;
+			tint *= getTextureSampleLod(inst.materials0A, texCoord, tintLod).rgb;
 		}
-		const float3 glassColor = tr.materialColors[1].xyz;
+
+		const float thickness = max(inst.materialColors[2].y, 0.0);
+		float transparency = 1.0;
+		bool hasPerturbedNormal = false;
+		float4 nrmSample = float4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+		if (inst.materials0B != MATERIAL_NO_TEXTURE)
+		{
+			const float4 nrmTintSample = getTextureSampleLod(inst.materials0B, texCoord, tintLod);
+			transparency = nrmTintSample.a;
+			if (thickness > 0.0)
+			{
+				nrmSample = (tintLod > 0.0)
+					? getTextureSampleLod(inst.materials0B, texCoord, 0.0)
+					: nrmTintSample;
+				hasPerturbedNormal =
+					max(abs(nrmSample.x - (128.0 / 255.0)), abs(nrmSample.y - (128.0 / 255.0))) > 0.015;
+			}
+		}
+		const float3 glassColor = inst.materialColors[1].xyz;
 		float overlayTransmission = 1.0;
-		if (tr.materials[1][MATERIAL_ALBEDO_ALPHA_INDEX] != MATERIAL_NO_TEXTURE)
+		if (inst.materials1A != MATERIAL_NO_TEXTURE)
 		{
 			overlayTransmission = 1.0 - saturate(getTextureSampleLod(
-				tr.materials[1][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord, tintLod).a);
+				inst.materials1A, texCoord, tintLod).a);
 		}
 
 		/* The light crossing the pane is filtered exactly as the transmitted view is:
@@ -104,12 +137,11 @@ void main(inout ShPayloadShadow g_payloadShadow, in HitAttributes attribs)
 		   the tint it is absorbed into. */
 		g_payloadShadow.transmittance *= overlayTransmission * glassTransmissionFilter(tint, glassColor, transparency);
 
-		const float thickness = max(tr.materialColors[2].y, 0.0);
-
-		if (thickness > 0.0)
+		/* Only thick normal-mapped panes bend shadow rays across segments; flat glass
+		   (where refr2 == inDir) filters transmittance in place via IgnoreHit() in one TraceRay. */
+		if (thickness > 0.0 && hasPerturbedNormal)
 		{
-			/* A pane with depth stops the ray and leaves its plane behind: the
-			   caller starts the next segment past the far face it implies. */
+			const ShTriangle tr = getTriangle(instId, instCustomIndex, localGeomIdx, primIdx);
 			g_payloadShadow.isShadowed |= 2;
 			const float3 geomNormal = safeNormalize(cross(
 				getColumn(tr.positions, 1) - getColumn(tr.positions, 0),
@@ -118,16 +150,10 @@ void main(inout ShPayloadShadow g_payloadShadow, in HitAttributes attribs)
 			g_payloadShadow.glassDistance = hitDistance;
 			g_payloadShadow.glassParams = float4(tr.materialColors[2].x, thickness, 0.0, 0.0);
 			const float3 inDir = WorldRayDirection();
-			float3 microN = geomNormal;
-
-			if (tr.materials[0][MATERIAL_NORMAL_INDEX] != MATERIAL_NO_TEXTURE)
-			{
-				const float4 nrmSample = getTextureSampleLod(tr.materials[0][MATERIAL_NORMAL_INDEX], texCoord, 0.0);
-				float3 mapped = (nrmSample.xyz * 255.0 - 128.0) / 127.0;
-				mapped.z = max(mapped.z, 0.01);
-				const float3 bitangent = cross(geomNormal, tr.tangent.xyz) * tr.tangent.w;
-				microN = safeNormalize(tr.tangent.xyz * mapped.x + bitangent * mapped.y + geomNormal * mapped.z);
-			}
+			float3 mapped = (nrmSample.xyz * 255.0 - 128.0) / 127.0;
+			mapped.z = max(mapped.z, 0.01);
+			const float3 bitangent = cross(geomNormal, tr.tangent.xyz) * tr.tangent.w;
+			float3 microN = safeNormalize(tr.tangent.xyz * mapped.x + bitangent * mapped.y + geomNormal * mapped.z);
 
 			if (dot(microN, inDir) > 0.0)
 			{

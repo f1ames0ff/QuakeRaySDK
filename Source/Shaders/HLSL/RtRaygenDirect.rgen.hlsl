@@ -312,7 +312,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
 // winner is the canonical light (same sample point, same surface), otherwise one ray.
 float3 restirWinnerVisibility(const Surface surf, const LightSample light, const uint lightIndex,
                               const bool isSun, const uint flags, const uint canonicalLight,
-                              const bool isCanonSample)
+                              const bool isCanonSample, const float3 canonTint)
 {
     float3 vis;
     if (isCanonSample && (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u)
@@ -322,6 +322,10 @@ float3 restirWinnerVisibility(const Surface surf, const LightSample light, const
     else if (isCanonSample && (flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) != 0u)
     {
         vis = (float3)0.0;
+    }
+    else if (isCanonSample && (flags & Q2_RESTIR_FLAG_CANON_TINTED) != 0u)
+    {
+        vis = canonTint;
     }
     else
     {
@@ -346,7 +350,8 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     uint flags;
     uint canonicalLight;
     uint occHintLight;
-    ShRestirReservoir chosen = q2RestirLoadIntermediateEx(pix, flags, canonicalLight, occHintLight);
+    float3 canonTint;
+    ShRestirReservoir chosen = q2RestirLoadIntermediateEx(pix, flags, canonicalLight, occHintLight, canonTint);
 
     if ((flags & Q2_RESTIR_FLAG_NO_SPATIAL) == 0u)
     {
@@ -372,7 +377,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
             const bool facing = q2DirectLightFacing(surf, light, isSun);
             const float3 vis = facing
                 ? restirWinnerVisibility(surf, light, lightIndex, isSun, flags,
-                                         canonicalLight, isCanonSample)
+                                         canonicalLight, isCanonSample, canonTint)
                 : (float3)0.0;
 
             if (!facing || !(getLuminance(vis) > 0.0))
