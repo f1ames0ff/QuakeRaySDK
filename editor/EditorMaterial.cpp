@@ -1014,31 +1014,34 @@ bool HasIdentityTexCoordTransform(const EditorMaterialParams &material)
            material.textureOffsetU == 0.0f && material.textureOffsetV == 0.0f;
 }
 
+QrGeometryPassThroughType ResolveMaterialBasePassThrough(const EditorMaterialParams &material,
+                                                         QrGeometryPassThroughType derivedPassThrough)
+{
+    switch (material.type)
+    {
+    case EditorMaterialType::Glass:
+        return QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+    case EditorMaterialType::Water:
+        return QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    case EditorMaterialType::None:
+        if (material.alphaMatteMode != EditorAlphaMatteMode::None &&
+            derivedPassThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+        {
+            return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
+        }
+        return derivedPassThrough;
+    }
+    return derivedPassThrough;
+}
+
 void ApplyMaterialPassThroughAndRoughness(const EditorMaterialParams &material,
                                           QrGeometryPassThroughType derivedPassThrough,
                                           QrGeometryUploadInfo &upload)
 {
-    QrGeometryPassThroughType passThrough = derivedPassThrough;
+    QrGeometryPassThroughType passThrough = ResolveMaterialBasePassThrough(material, derivedPassThrough);
 
     const bool glass = material.type == EditorMaterialType::Glass;
     const bool water = material.type == EditorMaterialType::Water;
-
-    switch (material.type)
-    {
-    case EditorMaterialType::Glass:
-        passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-        break;
-    case EditorMaterialType::Water:
-        passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-        break;
-    case EditorMaterialType::None:
-        if (material.alphaMatteMode != EditorAlphaMatteMode::None &&
-            passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
-        {
-            passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
-        }
-        break;
-    }
 
     // The game's is_mirror: glass and water outrank a mirror, and only a surface neither of
     // them claimed keeps the mirror pass-through. A water or acid surface arrives here as a

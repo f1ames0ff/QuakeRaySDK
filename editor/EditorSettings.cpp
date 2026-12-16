@@ -18,6 +18,7 @@
 #include "EditorSettings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -462,15 +463,13 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
-void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+void PopulateIdTech8GiParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
 {
     const float giLevel = Clamp(settings.giLevel, 0.0f, 2.0f);
     const bool giEnabled = giLevel >= 0.25f;
     const bool giCacheTier = giLevel >= 0.75f;
     const bool giFullTier = giLevel >= 1.5f;
 
-    illum.idTech8Configured = QR_TRUE;
-    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
     illum.restirGiEnabled = (giEnabled && settings.restirGi) ? 1u : 0u;
     illum.lightVolumeEnabled = (giEnabled && settings.lightVolume) ? 1u : 0u;
     illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
@@ -480,12 +479,19 @@ void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrD
     illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
     illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
     illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
-    illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
-    illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
-    illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
     illum.finalGatherEnabled = (giEnabled && settings.finalGather) ? 1u : 0u;
     illum.finalGatherQuality =
         giFullTier ? uint32_t(std::clamp(settings.finalGatherQuality, 0, 1)) : 1u;
+}
+
+void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+{
+    illum.idTech8Configured = QR_TRUE;
+    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
+    PopulateIdTech8GiParams(settings, illum);
+    illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
+    illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
+    illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
     illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
     illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
     illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);
@@ -1682,41 +1688,54 @@ void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderS
     dst.fogDensity = src.fogDensity;
 }
 
-std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
-                                            const std::string &gamePath,
-                                            const std::string &levelName,
-                                            const std::string &timestampTag)
+namespace
 {
-    std::filesystem::path dir("screenshots");
+
+std::filesystem::path ResolveEditorScreenshotDirectory(const std::string &materialsPath,
+                                                     const std::string &gamePath)
+{
     if (!materialsPath.empty())
     {
         const std::filesystem::path parent = std::filesystem::path(materialsPath).parent_path();
         if (!parent.empty())
         {
-            dir = parent / "screenshots";
+            return parent / "screenshots";
         }
     }
     else if (!gamePath.empty())
     {
-        dir = std::filesystem::path(gamePath) / "screenshots";
+        return std::filesystem::path(gamePath) / "screenshots";
     }
+    return std::filesystem::path("screenshots");
+}
 
+std::string SanitizeEditorScreenshotStem(const std::string &levelName)
+{
     std::string stem = levelName.empty() ? std::string("scene")
                                          : std::filesystem::path(levelName).stem().string();
     if (stem.empty())
     {
-        stem = "scene";
+        return "scene";
     }
     for (char &ch : stem)
     {
-        const bool isAlphaNum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                                (ch >= '0' && ch <= '9');
-        if (!isAlphaNum && ch != '_' && ch != '-')
+        if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_' && ch != '-')
         {
             ch = '_';
         }
     }
+    return stem;
+}
 
+} // namespace
+
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag)
+{
+    const std::filesystem::path dir = ResolveEditorScreenshotDirectory(materialsPath, gamePath);
+    const std::string stem = SanitizeEditorScreenshotStem(levelName);
     const std::string baseName =
         "quakeray_" + stem + "_" + (timestampTag.empty() ? std::string("shot") : timestampTag);
     std::error_code ec;

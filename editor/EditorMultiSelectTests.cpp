@@ -12933,42 +12933,53 @@ QrDrawFrameIlluminationParams BuildTestGiLevelIllum(float giLevel)
     return frameParams.illumination;
 }
 
+struct GiQualityExpectation
+{
+    float level;
+    uint32_t fgEnabled;
+    uint32_t fgQuality;
+    uint32_t lvEnabled;
+    uint32_t wrcEnabled;
+    uint32_t restirGiEnabled;
+    uint32_t secondBounce;
+    const char *message;
+};
+
+bool VerifyGiQualityTier(const GiQualityExpectation &exp)
+{
+    const QrDrawFrameIlluminationParams illum = BuildTestGiLevelIllum(exp.level);
+    const bool ok = illum.idTech8Configured == QR_TRUE &&
+                    illum.lightGridEnabled == 1u &&
+                    illum.finalGatherEnabled == exp.fgEnabled &&
+                    illum.finalGatherQuality == exp.fgQuality &&
+                    illum.lightVolumeEnabled == exp.lvEnabled &&
+                    illum.radianceCacheEnabled == exp.wrcEnabled &&
+                    illum.restirGiEnabled == exp.restirGiEnabled &&
+                    illum.enableSecondBounceForIndirect == exp.secondBounce &&
+                    Near(illum.giBounceRays, exp.level, 1e-4f);
+    return Check(ok, exp.message);
+}
+
 bool TestGiQualityLevelsMapToWave3IllumParams()
 {
-    const QrDrawFrameIlluminationParams offIllum = BuildTestGiLevelIllum(0.0f);
-    const QrDrawFrameIlluminationParams lowIllum = BuildTestGiLevelIllum(0.5f);
-    const QrDrawFrameIlluminationParams medIllum = BuildTestGiLevelIllum(1.0f);
-    const QrDrawFrameIlluminationParams highIllum = BuildTestGiLevelIllum(2.0f);
-
-    const bool offOk = offIllum.idTech8Configured == QR_TRUE &&
-                       offIllum.lightGridEnabled == 1u &&
-                       offIllum.finalGatherEnabled == 0u &&
-                       offIllum.lightVolumeEnabled == 0u &&
-                       offIllum.radianceCacheEnabled == 0u &&
-                       offIllum.restirGiEnabled == 0u &&
-                       Near(offIllum.giBounceRays, 0.0f, 1e-4f) &&
-                       offIllum.enableSecondBounceForIndirect == 0u;
-    const bool lowOk = lowIllum.finalGatherEnabled == 1u &&
-                       lowIllum.finalGatherQuality == 1u &&
-                       lowIllum.lightVolumeEnabled == 1u &&
-                       lowIllum.radianceCacheEnabled == 0u &&
-                       lowIllum.restirGiEnabled == 1u &&
-                       lowIllum.enableSecondBounceForIndirect == 0u;
-    const bool medOk = medIllum.finalGatherEnabled == 1u &&
-                       medIllum.finalGatherQuality == 1u &&
-                       medIllum.lightVolumeEnabled == 1u &&
-                       medIllum.radianceCacheEnabled == 1u &&
-                       medIllum.enableSecondBounceForIndirect == 0u;
-    const bool highOk = highIllum.finalGatherEnabled == 1u &&
-                        highIllum.finalGatherQuality == 0u &&
-                        highIllum.lightVolumeEnabled == 1u &&
-                        highIllum.radianceCacheEnabled == 1u &&
-                        highIllum.enableSecondBounceForIndirect == 1u;
-
-    return Check(offOk, "GI Quality off disables Wave 3 FG/LightVolume/WRC/ReSTIR-GI while keeping LightGrid") &&
-           Check(lowOk, "GI Quality low uses 1/4-res Final Gather + LightVolume without WRC") &&
-           Check(medOk, "GI Quality medium enables 1/4-res Final Gather + LightVolume + WRC") &&
-           Check(highOk, "GI Quality high enables full-tier 1/2-res Final Gather + WRC + second bounce");
+    static constexpr GiQualityExpectation kCases[] = {
+        { 0.0f, 0u, 1u, 0u, 0u, 0u, 0u,
+          "GI Quality off disables Wave 3 FG/LightVolume/WRC/ReSTIR-GI while keeping LightGrid" },
+        { 0.5f, 1u, 1u, 1u, 0u, 1u, 0u,
+          "GI Quality low uses 1/4-res Final Gather + LightVolume without WRC" },
+        { 1.0f, 1u, 1u, 1u, 1u, 1u, 0u,
+          "GI Quality medium enables 1/4-res Final Gather + LightVolume + WRC" },
+        { 2.0f, 1u, 0u, 1u, 1u, 1u, 1u,
+          "GI Quality high enables full-tier 1/2-res Final Gather + WRC + second bounce" },
+    };
+    for (const GiQualityExpectation &c : kCases)
+    {
+        if (!VerifyGiQualityTier(c))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool VerifyAdaptiveRestirSettingsAndCatalog()
@@ -13152,7 +13163,7 @@ bool TestAdaptiveRestirSettingsAndScreenshotUi()
            VerifyEditorUiEndFrameSuppressesSwapchainUploads();
 }
 
-bool VerifyAlphaMattePixelMathAndBleed()
+bool VerifyBlackAlphaMatteAndBleed()
 {
     std::vector<uint8_t> blackImg = {
         4u,   4u,   4u,   255u, // near-black backdrop -> alpha 0 + bled from (160,150,140)
@@ -13162,32 +13173,38 @@ bool VerifyAlphaMattePixelMathAndBleed()
     };
     ApplyEditorAlphaMatteRgba(blackImg, EditorAlphaMatteMode::Black, 0.04f, 0.30f);
     BleedEditorTransparentCutoutRgb(blackImg, 2u, 2u);
-    const bool blackOk =
-        Check(blackImg[3] == 0u && blackImg[15] == 0u,
-              "Black matte zeroes alpha on black background pixels") &&
-        Check(blackImg[7] > 20u && blackImg[7] < 230u && blackImg[4] > 45u &&
-                  blackImg[4] > blackImg[5] && blackImg[5] > blackImg[6],
-              "Black matte produces smooth alpha and un-premultiplied RGB on edge pixels") &&
-        Check(blackImg[8] == 160u && blackImg[9] == 150u && blackImg[10] == 140u &&
-                  blackImg[11] == 255u,
-              "Black matte keeps bright interior foreground pixels exact") &&
-        Check(blackImg[0] > 20u,
-              "Neighbor RGB bleed fills transparent pixels to avoid dark bilinear halos");
+    return Check(blackImg[3] == 0u && blackImg[15] == 0u,
+                 "Black matte zeroes alpha on black background pixels") &&
+           Check(blackImg[7] > 20u && blackImg[7] < 230u && blackImg[4] > 45u &&
+                     blackImg[4] > blackImg[5] && blackImg[5] > blackImg[6],
+                 "Black matte produces smooth alpha and un-premultiplied RGB on edge pixels") &&
+           Check(blackImg[8] == 160u && blackImg[9] == 150u && blackImg[10] == 140u &&
+                     blackImg[11] == 255u,
+                 "Black matte keeps bright interior foreground pixels exact") &&
+           Check(blackImg[0] > 20u,
+                 "Neighbor RGB bleed fills transparent pixels to avoid dark bilinear halos");
+}
 
+bool VerifyWhiteAlphaMatte()
+{
     std::vector<uint8_t> whiteImg = {
         252u, 252u, 252u, 255u, // near-white backdrop
         235u, 210u, 210u, 255u, // soft red transition edge
         25u,  20u,  20u,  255u, // opaque dark emblem ink
     };
     ApplyEditorAlphaMatteRgba(whiteImg, EditorAlphaMatteMode::White, 0.04f, 0.30f);
-    return blackOk &&
-           Check(whiteImg[3] == 0u, "White matte zeroes alpha on near-white background pixels") &&
+    return Check(whiteImg[3] == 0u, "White matte zeroes alpha on near-white background pixels") &&
            Check(whiteImg[7] > 20u && whiteImg[7] < 230u && whiteImg[4] > whiteImg[5] &&
                      whiteImg[5] <= 210u,
                  "White matte un-premultiplies white edge tint smoothly") &&
            Check(whiteImg[8] == 25u && whiteImg[9] == 20u && whiteImg[10] == 20u &&
                      whiteImg[11] == 255u,
                  "White matte keeps dark interior foreground pixels exact");
+}
+
+bool VerifyAlphaMattePixelMathAndBleed()
+{
+    return VerifyBlackAlphaMatteAndBleed() && VerifyWhiteAlphaMatte();
 }
 
 bool VerifyAlphaMatteMaterialsYamlRoundTrip()
@@ -16565,124 +16582,124 @@ bool TestPhysicsCollisionHostAdapterAndFallbackProps()
                  "Host ownership skips base aliasInstances while keeping unowned decorations");
 }
 
+using TestFn = bool (*)();
+constexpr TestFn kTests[] = {
+    TestMarqueeVisibilityAndSelection,
+    TestMixedAggregationAndBatchOverwrite,
+    TestEmitterMixedAggregationAndEdgeCases,
+    TestGroupEditEmitterDirPreservation,
+    TestMixedStyleAggregationAndSteadyVsNone,
+    TestImGuiMixedQuestionRenderingAndEdit,
+    VerifyEmitterNameCandidatesAndReset,
+    VerifyAssetReadIgnoresDirectory,
+    TestLevelDocumentStandardAndCustomLightsRoundTrip,
+    TestBaselineCustomAndMapLightGuards,
+    TestColocatedExtraClaimPrefersClassName,
+    TestSmoothGlossFeathering,
+    TestStrictLumaFeatherRadius,
+    TestBrushStrokeEvaluation,
+    TestBrushMaskYamlRoundTrip,
+    TestGlossMultiBlockBlendAndBakeInvalidation,
+    TestComputeMaskEdgeCases,
+    TestEmissiveBrushBake,
+    TestEditorUiOverlayAndBrushCanvas,
+    TestAiTextureGenerationAndButton,
+    TestPickSceneFaceSkipsDisabledMaterials,
+    TestEmitClippedAabbOutlineProjects12Edges,
+    TestAliasModelWorldBounds,
+    TestHighResNormalBakePreservesDetail,
+    TestBakeNormalPreservesEmbeddedPbrMasks,
+    TestParallaxHeightBakeUploadAndYamlRoundTrip,
+    TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
+    TestMaterialYamlClearAndDefaultResetRoundTrip,
+    TestHeatHazeYamlRoundTrip,
+    TestLightClipboardCopy,
+    TestLightClipboardPaste,
+    TestAiLocalConfigAndUpscaleFit,
+    TestAiHeightToNormalAndInvertHeight,
+    TestAiGlossAndEmissiveAdjustments,
+    TestAiCppLotusPrepAndWorker,
+    TestAiWorkerProtocolAndVramBudget,
+    TestAiModelDownloadSpecsAndSha256,
+    TestLevelEffectsYamlAndLavaClustering,
+    TestSpriteEmitterLevelEffectsAndMarkers,
+    TestSpriteMarkerEmittersAutoInit,
+    TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
+    TestPbrFusionBilateralAndSyncedHeightNormal,
+    TestPbrFusionPrepDetrendAndLiveWorker,
+    TestEditorGuiSpacingAndButtonFitConsistency,
+    TestLazyBspLightExtraction,
+    TestAliasTorchDlightAndLevelLightsSwitch,
+    TestMapLightClassGroupEdit,
+    TestIsLightPreservesTextureAlbedo,
+    TestKelvinColorConversionAndWidget,
+    TestForceRasterizeAliasModels,
+    TestProtectedModelLightsAndRegeneration,
+    TestLocalLightVolumesYamlAndAutoGen,
+    TestMaterialEmissionScaleByLightBrightness,
+    TestMaterialParticleMediumYamlRoundTrip,
+    TestSceneMaterialMediumVolumesBspLeaves,
+    TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+    TestGlossMapMasksMetalnessBake,
+    TestAiGeminiCloudClientAndConfig,
+    TestUnifiedEffectsVfxModeTabsAndRouting,
+    TestEditorCosmicCirrusAndPlanetSettings,
+    TestDecorationsLayerEndToEnd,
+    TestUndoRedoHistory,
+    TestEditorLevelFogEnabledRoundTrip,
+    TestDismemberYamlRoundTrip,
+    TestBoundedPlaneSingleLimbAndCaps,
+    TestClickPickCutPlacement,
+    TestConnectedTwoLegsSingleLegCutAndFlipInvariance,
+    TestDismemberExplodedParentCutVisualOffset,
+    TestSharedEditorTransformGizmo,
+    TestCutPlaneEuler3AxisAndBackwardCompat,
+    TestRootBodyHangingArmCutKeepsLargerTorso,
+    TestDismemberPresetAndCutClipboard,
+    TestEditorFieldCatalogAndLocalization,
+    TestEditorEscapeDismissesActiveWindowWithoutExiting,
+    TestCompoundDtalDirectionalMerge,
+    TestCastAreaLightDisablesNestedDtalSettings,
+    TestMapLightGroupEditAllProperties,
+    TestSteamDiscoveryAndBrowserLabels,
+    TestFormatEditorSwitchModLabels,
+    TestLightEditorTabsAndScopedReset,
+    TestCompositeOverlayBaseTextureAndUvOverride,
+    TestOverlayCacheInvalidateImage,
+    TestAutoExposureBoundsInBuildEditorFrameParams,
+    TestGiQualityLevelsMapToWave3IllumParams,
+    TestAdaptiveRestirSettingsAndScreenshotUi,
+    TestSubtractiveAlphaMatteAndOverlayBlendModes,
+    TestOverlayCategoryContractAndDefaults,
+    TestOverlayInstanceSplittingAndKeys,
+    TestOverlayPickingAndMarqueeSelection,
+    TestOverlayRtCleanupPresetsAndPerInstanceRestore,
+    TestOverlayDisplayParamsAndTracedPbrPromotion,
+    TestAuthoredDecalProjectionAndUpload,
+    TestOverlayLevelYamlPersistenceAndRuntimeParity,
+    TestOverlayUndoRedoAndInitialTab,
+    TestSurfaceIslandSplittingAndFaceKeys,
+    TestPerSurfaceDisableExcludesRenderAndDtal,
+    TestSurfaceGroupsDisableAndYamlParity,
+    TestOverlayHostInstanceColorAndGroupColorOverrides,
+    TestEditorDisabledAndColorFilters,
+    TestSurfaceGroupMaterialOverridesAndPriority,
+    TestSurfaceGroupEmissiveTintPixelMath,
+    TestSurfaceGroupPerSlotDtalAndMaskSplit,
+    TestSurfaceGroupExtendedYamlAndUndoRoundTrip,
+    TestUniformFullTextureEmissivePipeline,
+    TestUnifiedLightPowerAndGlobalScaling,
+    TestUnifiedDlightParity,
+    TestEditorMenuBarFpsCounterAndFixedLayout,
+    TestPhysicsCollisionBoxesFieldAndHullBuilder,
+    TestPhysicsCollisionWireframeClippedDraw,
+    TestPhysicsCollisionHostAdapterAndFallbackProps,
+};
+
 } // namespace
 
 int main()
 {
-    using TestFn = bool (*)();
-    static constexpr TestFn kTests[] = {
-        TestMarqueeVisibilityAndSelection,
-        TestMixedAggregationAndBatchOverwrite,
-        TestEmitterMixedAggregationAndEdgeCases,
-        TestGroupEditEmitterDirPreservation,
-        TestMixedStyleAggregationAndSteadyVsNone,
-        TestImGuiMixedQuestionRenderingAndEdit,
-        VerifyEmitterNameCandidatesAndReset,
-        VerifyAssetReadIgnoresDirectory,
-        TestLevelDocumentStandardAndCustomLightsRoundTrip,
-        TestBaselineCustomAndMapLightGuards,
-        TestColocatedExtraClaimPrefersClassName,
-        TestSmoothGlossFeathering,
-        TestStrictLumaFeatherRadius,
-        TestBrushStrokeEvaluation,
-        TestBrushMaskYamlRoundTrip,
-        TestGlossMultiBlockBlendAndBakeInvalidation,
-        TestComputeMaskEdgeCases,
-        TestEmissiveBrushBake,
-        TestEditorUiOverlayAndBrushCanvas,
-        TestAiTextureGenerationAndButton,
-        TestPickSceneFaceSkipsDisabledMaterials,
-        TestEmitClippedAabbOutlineProjects12Edges,
-        TestAliasModelWorldBounds,
-        TestHighResNormalBakePreservesDetail,
-        TestBakeNormalPreservesEmbeddedPbrMasks,
-        TestParallaxHeightBakeUploadAndYamlRoundTrip,
-        TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
-        TestMaterialYamlClearAndDefaultResetRoundTrip,
-        TestHeatHazeYamlRoundTrip,
-        TestLightClipboardCopy,
-        TestLightClipboardPaste,
-        TestAiLocalConfigAndUpscaleFit,
-        TestAiHeightToNormalAndInvertHeight,
-        TestAiGlossAndEmissiveAdjustments,
-        TestAiCppLotusPrepAndWorker,
-        TestAiWorkerProtocolAndVramBudget,
-        TestAiModelDownloadSpecsAndSha256,
-        TestLevelEffectsYamlAndLavaClustering,
-        TestSpriteEmitterLevelEffectsAndMarkers,
-        TestSpriteMarkerEmittersAutoInit,
-        TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
-        TestPbrFusionBilateralAndSyncedHeightNormal,
-        TestPbrFusionPrepDetrendAndLiveWorker,
-        TestEditorGuiSpacingAndButtonFitConsistency,
-        TestLazyBspLightExtraction,
-        TestAliasTorchDlightAndLevelLightsSwitch,
-        TestMapLightClassGroupEdit,
-        TestIsLightPreservesTextureAlbedo,
-        TestKelvinColorConversionAndWidget,
-        TestForceRasterizeAliasModels,
-        TestProtectedModelLightsAndRegeneration,
-        TestLocalLightVolumesYamlAndAutoGen,
-        TestMaterialEmissionScaleByLightBrightness,
-        TestMaterialParticleMediumYamlRoundTrip,
-        TestSceneMaterialMediumVolumesBspLeaves,
-        TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
-        TestGlossMapMasksMetalnessBake,
-        TestAiGeminiCloudClientAndConfig,
-        TestUnifiedEffectsVfxModeTabsAndRouting,
-        TestEditorCosmicCirrusAndPlanetSettings,
-        TestDecorationsLayerEndToEnd,
-        TestUndoRedoHistory,
-        TestEditorLevelFogEnabledRoundTrip,
-        TestDismemberYamlRoundTrip,
-        TestBoundedPlaneSingleLimbAndCaps,
-        TestClickPickCutPlacement,
-        TestConnectedTwoLegsSingleLegCutAndFlipInvariance,
-        TestDismemberExplodedParentCutVisualOffset,
-        TestSharedEditorTransformGizmo,
-        TestCutPlaneEuler3AxisAndBackwardCompat,
-        TestRootBodyHangingArmCutKeepsLargerTorso,
-        TestDismemberPresetAndCutClipboard,
-        TestEditorFieldCatalogAndLocalization,
-        TestEditorEscapeDismissesActiveWindowWithoutExiting,
-        TestCompoundDtalDirectionalMerge,
-        TestCastAreaLightDisablesNestedDtalSettings,
-        TestMapLightGroupEditAllProperties,
-        TestSteamDiscoveryAndBrowserLabels,
-        TestFormatEditorSwitchModLabels,
-        TestLightEditorTabsAndScopedReset,
-        TestCompositeOverlayBaseTextureAndUvOverride,
-        TestOverlayCacheInvalidateImage,
-        TestAutoExposureBoundsInBuildEditorFrameParams,
-        TestGiQualityLevelsMapToWave3IllumParams,
-        TestAdaptiveRestirSettingsAndScreenshotUi,
-        TestSubtractiveAlphaMatteAndOverlayBlendModes,
-        TestOverlayCategoryContractAndDefaults,
-        TestOverlayInstanceSplittingAndKeys,
-        TestOverlayPickingAndMarqueeSelection,
-        TestOverlayRtCleanupPresetsAndPerInstanceRestore,
-        TestOverlayDisplayParamsAndTracedPbrPromotion,
-        TestAuthoredDecalProjectionAndUpload,
-        TestOverlayLevelYamlPersistenceAndRuntimeParity,
-        TestOverlayUndoRedoAndInitialTab,
-        TestSurfaceIslandSplittingAndFaceKeys,
-        TestPerSurfaceDisableExcludesRenderAndDtal,
-        TestSurfaceGroupsDisableAndYamlParity,
-        TestOverlayHostInstanceColorAndGroupColorOverrides,
-        TestEditorDisabledAndColorFilters,
-        TestSurfaceGroupMaterialOverridesAndPriority,
-        TestSurfaceGroupEmissiveTintPixelMath,
-        TestSurfaceGroupPerSlotDtalAndMaskSplit,
-        TestSurfaceGroupExtendedYamlAndUndoRoundTrip,
-        TestUniformFullTextureEmissivePipeline,
-        TestUnifiedLightPowerAndGlobalScaling,
-        TestUnifiedDlightParity,
-        TestEditorMenuBarFpsCounterAndFixedLayout,
-        TestPhysicsCollisionBoxesFieldAndHullBuilder,
-        TestPhysicsCollisionWireframeClippedDraw,
-        TestPhysicsCollisionHostAdapterAndFallbackProps,
-    };
-
     for (TestFn test : kTests)
     {
         if (!test())
