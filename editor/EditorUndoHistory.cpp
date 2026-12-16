@@ -65,10 +65,13 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
         { prev.localLightVolumes != next.localLightVolumes ||
               prev.hasSavedLocalVolumes != next.hasSavedLocalVolumes,
           "Local Volumes" },
+        { prev.overlayState != next.overlayState ||
+              prev.hasSavedOverlays != next.hasSavedOverlays,
+          "Overlays" },
         { SkyOrSettingsDiffer(prev, next), "Sky & Settings" },
     };
 
-    const char *matches[7] = {};
+    const char *matches[8] = {};
     size_t matchCount = 0;
 
     for (const CategoryCheck &check : checks)

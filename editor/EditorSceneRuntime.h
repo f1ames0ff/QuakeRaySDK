@@ -57,6 +57,7 @@ struct EditorLevelApplyResult
     bool hasLights = false;
     bool hasEffects = false;
     bool hasLocalVolumes = false;
+    bool hasOverlays = false;
     bool replacedStandardLights = false;
     // Sprite emitters created on load for map FX markers that had none in the file.
     size_t generatedMarkerEffects = 0;
@@ -108,6 +109,9 @@ public:
     bool levelEffectsCallbacksBound = false;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
+    EditorOverlayLevelState overlayState;
+    bool hasSavedOverlays = false;
+    std::vector<EditorAuthoredDecalMesh> authoredDecalMeshes;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
@@ -225,6 +229,9 @@ public:
     void DestroyVectorFields(QrInstance instance);
 
     void CaptureBaseSceneCounts();
+    size_t BaseOverlaySurfaceCount() const;
+    void RebuildAuthoredDecalCache();
+    void ClearOverlayRuntimeState();
     const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
                                                        const EditorAssetSource &assets,
                                                        const uint8_t *palette768 = nullptr,
@@ -295,6 +302,22 @@ private:
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
                                const EditorRuntimeLogFn &log);
+    bool ShouldSkipMergedOverlayProxySurface(const EditorSurface &surface) const;
+    QrMaterial ResolvePromotedTracedMaterial(QrInstance instance, const EditorAssetSource &assets,
+                                             const std::string &matName,
+                                             const std::string &fallbackImage,
+                                             const EditorMaterialParams &params,
+                                             int32_t &outTexIdx);
+    void UploadPromotedSingleMapOverlay(QrInstance instance, const EditorAssetSource &assets,
+                                        QrMaterial fallbackMaterial, size_t overlayIndex,
+                                        const EditorResolvedOverlayState &resolved,
+                                        std::vector<QrVertex> &meterVertices);
+    void UploadPromotedSingleAuthoredDecal(QrInstance instance, const EditorAssetSource &assets,
+                                            QrMaterial fallbackMaterial, size_t decalIndex,
+                                            std::vector<QrVertex> &meterVertices);
+    void UploadPromotedOverlayGeometries(QrInstance instance, const EditorAssetSource &assets,
+                                         QrMaterial fallbackMaterial,
+                                         std::vector<QrVertex> &meterVertices);
 
     struct StaticDecorationBatchContext;
     struct DynamicDecorationFrameContext;

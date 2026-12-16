@@ -957,10 +957,12 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     hasSavedDecorations = false;
     decorationModelCache.clear();
     liveDynamicDecorationIndex = -1;
+    ClearOverlayRuntimeState();
     if (!LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options))
     {
         return false;
     }
+    SplitEditorSceneOverlayInstances(scene);
     CaptureBaseSceneCounts();
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
@@ -1178,6 +1180,10 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
         localLightVolumes = GenerateEditorLocalLightVolumes(scene);
         hasSavedLocalVolumes = false;
     }
+
+    ReadEditorLevelOverlaysYaml(levelDoc.Text(), levelKey, overlayState, hasSavedOverlays);
+    result.hasOverlays = hasSavedOverlays;
+    RebuildAuthoredDecalCache();
 
     return result;
 }
@@ -1828,7 +1834,8 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     std::vector<QrVertex> meterVertices;
     for (size_t i = 0; i < scene.surfaces.size(); i++)
     {
-        if (!ShouldUploadStaticSurface(scene, scene.surfaces[i], materials.For(scene.surfaces[i])))
+        if (!ShouldUploadStaticSurface(scene, scene.surfaces[i], materials.For(scene.surfaces[i])) ||
+            ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]))
         {
             continue;
         }
@@ -1838,6 +1845,8 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
         }
         uploadedSurfaces++;
     }
+
+    UploadPromotedOverlayGeometries(instance, assets, fallbackMaterial, meterVertices);
 
     if (scene.surfaces.empty() && !scene.vertices.empty() && !scene.indices.empty())
     {
@@ -2085,11 +2094,17 @@ void EditorSceneRuntime::UploadWorldOverlays(
     QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
     float timeSeconds, const std::vector<const std::vector<EditorTexture> *> *extraTextureLists)
 {
-    if (!scene.overlaySurfaces.empty())
+    if (!scene.overlaySurfaces.empty() || !overlayState.authoredDecals.empty())
     {
+        if (authoredDecalMeshes.size() != overlayState.authoredDecals.size())
+        {
+            RebuildAuthoredDecalCache();
+        }
         const EditorOverlaySceneUploadOptions options{
-            &scene, &materials, &assets, &cam, settings.truelight > 0.0f, settings.emissiveNee,
-            timeSeconds, extraTextureLists,
+            &scene,      &materials,  &assets,
+            &cam,        settings.truelight > 0.0f, settings.emissiveNee,
+            timeSeconds, extraTextureLists, &overlayState,
+            &authoredDecalMeshes, BaseOverlaySurfaceCount(),
         };
         UploadEditorOverlaySurfaces(instance, options, overlayCache);
     }
@@ -3904,6 +3919,7 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     m_baseAliasInstanceCount = 0;
     m_baseMaxAliasInstanceId = 0;
     m_baseSceneCountsCaptured = false;
+    ClearOverlayRuntimeState();
     scene = EditorScene{};
     materials = EditorMaterialTable{};
 }
@@ -4171,6 +4187,8 @@ void AppendStaticDecorationOverlay(const EditorPreviewModelSection &sec, const s
     overlay.stages = sec.stages;
     overlay.vertices = worldVerts;
     overlay.indices = worldIndices;
+    overlay.category = sec.overlayCategory;
+    overlay.hasExplicitCategory = sec.hasOverlayCategory;
     outOverlays.push_back(std::move(overlay));
 }
 
@@ -4997,5 +5015,392 @@ void EditorSceneRuntime::UploadDynamicDecorations(QrInstance instance,
     for (size_t i = 0; i < decorations.size(); i++)
     {
         UploadDynamicDecorationInstance(frame, decorations[i], i);
+    }
+}
+
+
+namespace
+{
+
+bool HasNonZeroOverlayNormals(const std::vector<QrVertex> &verts)
+{
+    for (const QrVertex &v : verts)
+    {
+        const float n2 = v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] +
+                         v.normal[2] * v.normal[2];
+        if (n2 > 1.0e-6f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AppendPromotedTwoSidedBackfaces(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices)
+{
+    if (verts.empty() || indices.size() < 3u)
+    {
+        return;
+    }
+    const uint32_t base = uint32_t(verts.size());
+    const size_t srcVertCount = verts.size();
+    const size_t srcIdxCount = indices.size();
+    verts.reserve(srcVertCount * 2u);
+    for (size_t i = 0; i < srcVertCount; i++)
+    {
+        QrVertex back = verts[i];
+        back.normal[0] = -back.normal[0];
+        back.normal[1] = -back.normal[1];
+        back.normal[2] = -back.normal[2];
+        verts.push_back(back);
+    }
+    indices.reserve(srcIdxCount * 2u);
+    for (size_t i = 0; i + 2u < srcIdxCount; i += 3u)
+    {
+        indices.push_back(base + indices[i + 0u]);
+        indices.push_back(base + indices[i + 2u]);
+        indices.push_back(base + indices[i + 1u]);
+    }
+}
+
+bool OverlayTextureHasCutoutAlpha(const EditorScene &scene, int32_t texIdx)
+{
+    if (texIdx < 0 || size_t(texIdx) >= scene.textures.size())
+    {
+        return false;
+    }
+    const EditorTexture &tex = scene.textures[size_t(texIdx)];
+    for (size_t i = 3u; i < tex.rgba.size(); i += 4u)
+    {
+        if (tex.rgba[i] < 250u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string FindOverlayBaseImageName(const EditorOverlaySurface &surf)
+{
+    if (surf.baseStageIndex < surf.stages.size() && !surf.stages[surf.baseStageIndex].map.empty())
+    {
+        return surf.stages[surf.baseStageIndex].map;
+    }
+    if (surf.firstOverlayStage < surf.stages.size() &&
+        !surf.stages[surf.firstOverlayStage].map.empty())
+    {
+        return surf.stages[surf.firstOverlayStage].map;
+    }
+    for (const EditorOverlayStage &stage : surf.stages)
+    {
+        if (!stage.map.empty() && !stage.isLightmap)
+        {
+            return stage.map;
+        }
+    }
+    return {};
+}
+
+bool OverlayStageUsesCutoutOrBlend(const EditorOverlaySurface &surf)
+{
+    size_t idx = surf.baseStageIndex;
+    if (idx >= surf.stages.size())
+    {
+        idx = surf.firstOverlayStage;
+    }
+    if (idx >= surf.stages.size())
+    {
+        return false;
+    }
+    const EditorOverlayStage &stage = surf.stages[idx];
+    return stage.alphaTested || stage.blended;
+}
+
+bool HasOverlayShaderOverrideRequiringSplit(const EditorScene &scene,
+                                            const EditorOverlayLevelState &overlayState,
+                                            size_t mapCount,
+                                            const std::vector<int32_t> &overrideMap,
+                                            const std::string &wantLowerShader)
+{
+    for (size_t i = 0; i < mapCount; i++)
+    {
+        const EditorOverlaySurface &ovSurf = scene.overlaySurfaces[i];
+        if (LowerAsciiRuntime(NormalizeEditorAssetPath(ovSurf.shaderName)) != wantLowerShader)
+        {
+            continue;
+        }
+        const int32_t matchedOv = (i < overrideMap.size()) ? overrideMap[i] : -1;
+        const EditorResolvedOverlayState resolved =
+            ResolveEditorOverlayInstanceState(scene, overlayState, i, matchedOv);
+        if (!resolved.effectiveVisible || resolved.promoteToTraced ||
+            std::fabs(resolved.normalOffset) > 1.0e-4f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+size_t EditorSceneRuntime::BaseOverlaySurfaceCount() const
+{
+    return m_baseSceneCountsCaptured ? std::min(m_baseOverlaySurfaceCount, scene.overlaySurfaces.size())
+                                     : scene.overlaySurfaces.size();
+}
+
+void EditorSceneRuntime::RebuildAuthoredDecalCache()
+{
+    authoredDecalMeshes.resize(overlayState.authoredDecals.size());
+    for (size_t i = 0; i < overlayState.authoredDecals.size(); i++)
+    {
+        BuildEditorAuthoredDecalMesh(scene, overlayState.authoredDecals[i], authoredDecalMeshes[i]);
+    }
+}
+
+void EditorSceneRuntime::ClearOverlayRuntimeState()
+{
+    overlayState = {};
+    hasSavedOverlays = false;
+    authoredDecalMeshes.clear();
+}
+
+bool EditorSceneRuntime::ShouldSkipMergedOverlayProxySurface(const EditorSurface &surface) const
+{
+    if (!surface.isOverlayOnly || overlayState.IsEmpty())
+    {
+        return false;
+    }
+    const std::string wantShader = LowerAsciiRuntime(NormalizeEditorAssetPath(surface.textureName));
+    const size_t mapCount = BaseOverlaySurfaceCount();
+    const std::vector<int32_t> overrideMap =
+        MatchEditorOverlayOverrides(scene, overlayState.overrides, mapCount);
+    return HasOverlayShaderOverrideRequiringSplit(scene, overlayState, mapCount, overrideMap,
+                                                  wantShader);
+}
+
+QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
+    QrInstance instance, const EditorAssetSource &assets, const std::string &matName,
+    const std::string &fallbackImage, const EditorMaterialParams &params, int32_t &outTexIdx)
+{
+    const auto resolve = [&](const std::string &texName) {
+        return ResolveOrLoadTexture(instance, assets, texName);
+    };
+
+    outTexIdx = -1;
+    if (!params.baseTexture.empty())
+    {
+        outTexIdx = resolve(params.baseTexture);
+    }
+    if (outTexIdx < 0 && !matName.empty())
+    {
+        outTexIdx = resolve(matName);
+    }
+    if (outTexIdx < 0 && !fallbackImage.empty())
+    {
+        outTexIdx = resolve(fallbackImage);
+    }
+
+    QrMaterial mat =
+        materialBakes.Get(instance, matName, params, scene, textureMaterials, resolve);
+    if (mat == QR_NO_MATERIAL && !fallbackImage.empty() && fallbackImage != matName)
+    {
+        mat = materialBakes.Get(instance, fallbackImage, params, scene, textureMaterials, resolve);
+    }
+    if (mat == QR_NO_MATERIAL && outTexIdx >= 0 && size_t(outTexIdx) < textureMaterials.size())
+    {
+        mat = textureMaterials[size_t(outTexIdx)];
+    }
+    return mat;
+}
+
+void EditorSceneRuntime::UploadPromotedSingleMapOverlay(QrInstance instance,
+                                                        const EditorAssetSource &assets,
+                                                        QrMaterial fallbackMaterial,
+                                                        size_t overlayIndex,
+                                                        const EditorResolvedOverlayState &resolved,
+                                                        std::vector<QrVertex> &meterVertices)
+{
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[overlayIndex];
+    if (surf.vertices.empty() || surf.indices.empty())
+    {
+        return;
+    }
+
+    const int32_t matIdx = materials.IndexOf(surf.shaderName);
+    const EditorMaterialParams params =
+        (matIdx >= 0) ? materials.At(size_t(matIdx)) : DefaultMaterialParamsFor(surf.shaderName);
+    if (!params.enabled)
+    {
+        return;
+    }
+
+    const std::string fallbackImage = FindOverlayBaseImageName(surf);
+    int32_t texIdx = -1;
+    QrMaterial mat = ResolvePromotedTracedMaterial(instance, assets, surf.shaderName, fallbackImage,
+                                                   params, texIdx);
+    if (mat == QR_NO_MATERIAL)
+    {
+        mat = fallbackMaterial;
+    }
+
+    std::vector<QrVertex> verts = surf.vertices;
+    std::vector<uint32_t> indices = surf.indices;
+    if (std::fabs(resolved.normalOffset) > 1.0e-4f)
+    {
+        OffsetEditorVerticesAlongSmoothNormals(verts, indices, resolved.normalOffset);
+    }
+    const EditorTexture *tex = FindEditorSceneTextureByName(scene, surf.shaderName);
+    if (surf.twoSided || (tex != nullptr && tex->twoSided))
+    {
+        AppendPromotedTwoSidedBackfaces(verts, indices);
+    }
+
+    const bool useCutout = resolved.blendMode == EditorOverlayBlendMode::Alpha ||
+                           resolved.blendMode == EditorOverlayBlendMode::Cutout ||
+                           (resolved.blendMode == EditorOverlayBlendMode::Inherit &&
+                            OverlayStageUsesCutoutOrBlend(surf)) ||
+                           OverlayTextureHasCutoutAlpha(scene, texIdx);
+    const QrGeometryPassThroughType passThrough =
+        useCutout ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
+                  : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = 0x200000000ull + uint64_t(overlayIndex) + 1u;
+    upload.flags = HasNonZeroOverlayNormals(verts)
+                       ? 0u
+                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = uint32_t(verts.size());
+    upload.pVertices = verts.data();
+    upload.indexCount = uint32_t(indices.size());
+    upload.pIndices = indices.data();
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = mat;
+    ApplyEditorMaterial(params, passThrough, upload);
+    SetIdentityMatrix3x4(upload.transform);
+    EditorMetersGeometry(upload, meterVertices);
+    qrUploadGeometry(instance, &upload);
+}
+
+void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
+                                                           const EditorAssetSource &assets,
+                                                           QrMaterial fallbackMaterial,
+                                                           size_t decalIndex,
+                                                           std::vector<QrVertex> &meterVertices)
+{
+    if (decalIndex >= overlayState.authoredDecals.size() ||
+        decalIndex >= authoredDecalMeshes.size())
+    {
+        return;
+    }
+    const EditorAuthoredDecal &decal = overlayState.authoredDecals[decalIndex];
+    const EditorAuthoredDecalMesh &mesh = authoredDecalMeshes[decalIndex];
+    if (!decal.enabled || !decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
+        decal.texture.empty() || !mesh.valid || mesh.vertices.empty() || mesh.indices.empty())
+    {
+        return;
+    }
+
+    const int32_t matIdx = materials.IndexOf(decal.texture);
+    const EditorMaterialParams params =
+        (matIdx >= 0) ? materials.At(size_t(matIdx)) : DefaultMaterialParamsFor(decal.texture);
+    if (!params.enabled)
+    {
+        return;
+    }
+
+    int32_t texIdx = -1;
+    QrMaterial mat = ResolvePromotedTracedMaterial(instance, assets, decal.texture, decal.texture,
+                                                   params, texIdx);
+    if (mat == QR_NO_MATERIAL)
+    {
+        mat = fallbackMaterial;
+    }
+
+    const bool useCutout = decal.blendMode == EditorOverlayBlendMode::Alpha ||
+                           decal.blendMode == EditorOverlayBlendMode::Cutout ||
+                           OverlayTextureHasCutoutAlpha(scene, texIdx);
+    const QrGeometryPassThroughType passThrough =
+        useCutout ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
+                  : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = 0x280000000ull + uint64_t(decalIndex) + 1u;
+    upload.flags = HasNonZeroOverlayNormals(mesh.vertices)
+                       ? 0u
+                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = uint32_t(mesh.vertices.size());
+    upload.pVertices = mesh.vertices.data();
+    upload.indexCount = uint32_t(mesh.indices.size());
+    upload.pIndices = mesh.indices.data();
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = mat;
+    ApplyEditorMaterial(params, passThrough, upload);
+    SetIdentityMatrix3x4(upload.transform);
+    EditorMetersGeometry(upload, meterVertices);
+    qrUploadGeometry(instance, &upload);
+}
+
+void EditorSceneRuntime::UploadPromotedOverlayGeometries(QrInstance instance,
+                                                         const EditorAssetSource &assets,
+                                                         QrMaterial fallbackMaterial,
+                                                         std::vector<QrVertex> &meterVertices)
+{
+    const size_t mapCount = BaseOverlaySurfaceCount();
+    if (mapCount > 0u)
+    {
+        const std::vector<int32_t> overrideMap =
+            MatchEditorOverlayOverrides(scene, overlayState.overrides, mapCount);
+        for (size_t i = 0; i < mapCount; i++)
+        {
+            const EditorOverlaySurface &surf = scene.overlaySurfaces[i];
+            if (surf.tracedBase)
+            {
+                continue;
+            }
+            const int32_t matchedOv = (i < overrideMap.size()) ? overrideMap[i] : -1;
+            const EditorResolvedOverlayState resolved =
+                ResolveEditorOverlayInstanceState(scene, overlayState, i, matchedOv);
+            if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
+            {
+                continue;
+            }
+            bool shouldUpload = resolved.promoteToTraced;
+            if (!shouldUpload && !overlayState.IsEmpty())
+            {
+                const int32_t matIdx = materials.IndexOf(surf.shaderName);
+                const EditorMaterialParams matParams = (matIdx >= 0)
+                                                           ? materials.At(size_t(matIdx))
+                                                           : DefaultMaterialParamsFor(surf.shaderName);
+                const bool matPromotes = EditorMaterialPromotesOverlayToTraced(matParams);
+                if (matPromotes)
+                {
+                    const std::string wantShader =
+                        LowerAsciiRuntime(NormalizeEditorAssetPath(surf.shaderName));
+                    shouldUpload = HasOverlayShaderOverrideRequiringSplit(
+                        scene, overlayState, mapCount, overrideMap, wantShader);
+                }
+            }
+            if (shouldUpload)
+            {
+                UploadPromotedSingleMapOverlay(instance, assets, fallbackMaterial, i, resolved,
+                                               meterVertices);
+            }
+        }
+    }
+
+    if (authoredDecalMeshes.size() != overlayState.authoredDecals.size())
+    {
+        RebuildAuthoredDecalCache();
+    }
+    for (size_t i = 0; i < overlayState.authoredDecals.size(); i++)
+    {
+        UploadPromotedSingleAuthoredDecal(instance, assets, fallbackMaterial, i, meterVertices);
     }
 }

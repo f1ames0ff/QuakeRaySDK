@@ -75,6 +75,13 @@ public:
         Subsurface,
     };
 
+    enum class TextureBrowserTarget : uint8_t
+    {
+        MaterialSlot = 0,
+        AuthoredDecalNew = 1,
+        AuthoredDecalSelected = 2,
+    };
+
     static void AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot);
 
     enum class GizmoPart
@@ -748,7 +755,30 @@ private:
     void SetSingleLightSelection(int32_t light, bool lightCustom);
     void HandleLightModePick(const float direction[3], float surfaceDistance, bool hitSurface);
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
+    void OpenTextureBrowserForAuthoredDecal(bool forSelectedDecal);
     void ApplyTextureBrowserSelection();
+    void ClearOverlayModeTransientState();
+    void DrawOverlaysEditorPanel();
+    void DrawOverlaysLevelTab();
+    void DrawOverlaysAuthoredTab();
+    void DrawOverlaysEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void UpdateOverlaysHover();
+    void HandleOverlaysModePick(const EditorFacePick &facePick, const float direction[3]);
+    void CommitOverlayMarqueeSelection();
+    bool BeginOverlayGizmoDrag(float cursorX, float cursorY);
+    void UpdateOverlayGizmoDrag(float cursorX, float cursorY);
+    void FinishOverlayGizmoDrag(bool kept);
+    bool BeginOverlayGrab();
+    void UpdateOverlayGrab();
+    void FinishOverlayGrab(bool kept);
+    void CopySelectedAuthoredDecal();
+    void PasteCopiedAuthoredDecal();
+    void DuplicateSelectedAuthoredDecals();
+    void RemoveSelectedOverlaysOrDecals();
+    void ToggleHideSelectedOverlaysOrDecals();
+    void FocusSelectedOverlayOrDecal();
+    void ResetActiveOverlaysTab();
+    void MarkOverlaysEdited(bool needsStaticReupload = false);
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
     QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
@@ -995,6 +1025,7 @@ private:
     bool m_textureBrowserRequested = false;
     bool m_textureBrowserFocus = false;
     bool m_textureBrowserCatalogBuilt = false;
+    TextureBrowserTarget m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     std::string m_textureBrowserMaterial;
     int32_t m_textureBrowserSelection = -1;
     int32_t m_textureBrowserFolder = -1;
@@ -1274,6 +1305,52 @@ private:
     float m_decorGrabOriginStart[3] = {};
     int32_t m_decorGrabAttachedLightIndex = -1;
     float m_decorGrabLightStartPos[3] = {};
+
+    int32_t m_overlaysTab = 0;
+    int32_t m_overlayCategoryFilter = -1;
+    char m_overlaySearch[64] = {};
+    bool m_overlayShowHidden = true;
+    bool m_overlayModifiedOnly = false;
+    bool m_overlayShowBounds = true;
+    int32_t m_selectedOverlay = -1;
+    std::vector<int32_t> m_selectedOverlays;
+    int32_t m_hoverOverlay = -1;
+    int32_t m_selectedAuthoredDecal = -1;
+    std::vector<int32_t> m_selectedAuthoredDecals;
+    int32_t m_hoverAuthoredDecal = -1;
+
+    bool m_overlayPlacing = false;
+    std::string m_overlayPlaceTexture;
+    EditorOverlayCategory m_overlayPlaceCategory = EditorOverlayCategory::Decal;
+    EditorOverlayBlendMode m_overlayPlaceBlend = EditorOverlayBlendMode::Alpha;
+    float m_overlayPlaceWidth = 48.0f;
+    float m_overlayPlaceHeight = 48.0f;
+    float m_overlayPlaceNormalOffset = 0.35f;
+    bool m_overlayPlaceClip = true;
+    bool m_overlayPlacePromote = false;
+
+    EditorAuthoredDecal m_authoredDecalClipboard;
+    bool m_hasAuthoredDecalClipboard = false;
+
+    EditorGizmoPart m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    int32_t m_hoverOverlayGizmoAxis = -1;
+    bool m_overlayGizmoDragging = false;
+    int32_t m_overlayGizmoAxis = 0;
+    float m_overlayGizmoStart[2] = {};
+    float m_overlayGizmoDir[2] = {};
+    float m_overlayGizmoPixelsPerUnit = 0.0f;
+    float m_overlayGizmoOriginStart[3] = {};
+
+    bool m_overlayGrabDragging = false;
+    bool m_overlayGrabMoved = false;
+    float m_overlayGrabStart[2] = {};
+    float m_overlayGrabOriginStart[3] = {};
+    float m_overlayGrabNormalStart[3] = { 0.0f, 0.0f, 1.0f };
+    float m_overlayGrabTangentStart[3] = { 1.0f, 0.0f, 0.0f };
+
+    bool m_overlaysChanged = false;
+    bool m_overlaysNeedStaticReupload = false;
+    EditorOverlayLevelState m_baselineOverlayState;
 
     EditorUndoHistory m_undoHistory;
     int32_t m_pendingUndoDelta = 0;

@@ -583,6 +583,9 @@ Follow this decomposition pipeline:
    - **Non-Traced Dynamic Overlay (`isNonTracedOverlay = true`):** For pure additive sprites, volumetric flares, teleporter beams, flames, and forcefields (`autoSprite` / `autoSprite2` / additive-only stages):
      - Emit each non-traced overlay as its own `EditorOverlaySurface` (do not merge unrelated overlays across props so picking and animation stay exact).
      - Still emit an `isOverlayOnly = true` proxy `EditorSurface` with cross-quads for viewport picking: rotate `autoSprite2` cross-quads around the quad's **major axis**, and rotate flat-in-Z `autoSprite` cross-quads around X.
+   - **Universal Overlay Classification & Per-Instance Persistence (`EditorOverlayCategory`):**
+     - Do **not** embed game-specific shader name heuristics inside `QuakeRaySDK` — classify overlays in your host adapter via `EditorOverlayCategory` (`Decal` default, `Signage`, `FakeShadow`, `FakeFlare`, `SpriteFx`) using `EditorTexture::overlayCategory` + `hasOverlayCategory = true` or per-surface `EditorOverlaySurface::category` + `hasExplicitCategory = true` (plus optional `EditorOverlaySurface::instanceTag`).
+     - `SplitEditorSceneOverlayInstances` splits multi-island overlay surfaces into discrete selectable instances with deterministic `instanceKey`s and bounds, and `EditorSceneRuntime::ApplyLevelDocument` loads `<level>: overlays:` from `qray.lights.yaml` identically in `quakerayeditor` and game runtime renderers.
 2. **Handle Cutout Frames Over Dark/Additive Voids (`cutoutFrameUnderlay`):**
    - Shaders like floor jump-pads or monitors draw an emissive/animated texture *under* a grating/frame texture with binary alpha holes (`GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA` + `alphaFunc`).
    - If you trace only the alpha-tested frame, rays pass through its cutout holes into empty geometry or sky.

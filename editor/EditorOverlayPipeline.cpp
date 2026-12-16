@@ -17,12 +17,17 @@
 
 #include "EditorOverlayPipeline.h"
 
+#include "EditorLightSelection.h"
 #include "EditorSpatial.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
+#include <numeric>
 #include <unordered_set>
 
 namespace
@@ -98,6 +103,20 @@ void CleanAdditiveBlackBackground(std::vector<uint8_t> &pixels)
             }
             pixels[i + 3] = uint8_t(std::clamp(float(pixels[i + 3]) * scale, 0.0f, 255.0f));
         }
+    }
+}
+
+void ConvertPixelsToInverseDarkenMask(std::vector<uint8_t> &pixels)
+{
+    for (size_t i = 0; i + 3u < pixels.size(); i += 4u)
+    {
+        const float alpha = float(pixels[i + 3u]) / 255.0f;
+        for (int c = 0; c < 3; c++)
+        {
+            const float inv = (1.0f - float(pixels[i + c]) / 255.0f) * alpha;
+            pixels[i + c] = uint8_t(std::clamp(std::lround(inv * 255.0f), 0l, 255l));
+        }
+        pixels[i + 3u] = 255u;
     }
 }
 
@@ -637,33 +656,117 @@ bool ShouldSkipTracedOverlayStage(const EditorOverlayUploadInput &input,
     return IsSimpleAlphaBlendOverlay(stage, input.surfaceLight);
 }
 
-bool ComputeStageBlendAndState(const EditorOverlayUploadInput &input,
-                               const EditorOverlayStage &stage, QrBlendFactor &source,
-                               QrBlendFactor &destination, uint32_t &state)
+struct OverlayStageBlendState
 {
-    source = stage.blendSrc;
-    destination = stage.blendDst;
-    state = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+    QrBlendFactor source = QR_BLEND_FACTOR_ONE;
+    QrBlendFactor destination = QR_BLEND_FACTOR_ZERO;
+    uint32_t pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+    bool isAdditive = false;
+    bool effectiveBlended = false;
+    bool cleanAdditiveBlack = false;
+    bool invertForDarken = false;
+    bool useDarkenStrength = false;
+};
+
+void ResolveStageBlendFromInherit(const EditorOverlayUploadInput &input,
+                                  const EditorOverlayStage &stage, OverlayStageBlendState &out)
+{
+    out.source = stage.blendSrc;
+    out.destination = stage.blendDst;
+    out.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+    out.effectiveBlended = stage.blended;
     if (stage.blended)
     {
-        state |= QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
     }
     else
     {
         if (!input.cutoutUnderlay)
         {
-            state |= QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+            out.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
         }
-        source = QR_BLEND_FACTOR_ONE;
-        destination = QR_BLEND_FACTOR_ZERO;
+        out.source = QR_BLEND_FACTOR_ONE;
+        out.destination = QR_BLEND_FACTOR_ZERO;
     }
     if (stage.alphaTested)
     {
-        state |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+        out.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
     }
-    return stage.additive ||
-           (source == QR_BLEND_FACTOR_ONE && destination == QR_BLEND_FACTOR_ONE) ||
-           (source == QR_BLEND_FACTOR_SRC_ALPHA && destination == QR_BLEND_FACTOR_ONE);
+
+    const bool isMultiply = (out.source == QR_BLEND_FACTOR_DST_COLOR && out.destination == QR_BLEND_FACTOR_ZERO) ||
+                            (out.source == QR_BLEND_FACTOR_ZERO && out.destination == QR_BLEND_FACTOR_SRC_COLOR);
+    const bool isInverseDarken =
+        out.source == QR_BLEND_FACTOR_ZERO && out.destination == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    if (isMultiply && input.alphaScale < 0.999f)
+    {
+        out.source = QR_BLEND_FACTOR_ZERO;
+        out.destination = QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.effectiveBlended = true;
+        out.invertForDarken = true;
+        out.useDarkenStrength = true;
+    }
+    else if (isInverseDarken && input.alphaScale < 0.999f)
+    {
+        out.useDarkenStrength = true;
+    }
+
+    out.isAdditive =
+        stage.additive ||
+        (out.source == QR_BLEND_FACTOR_ONE && out.destination == QR_BLEND_FACTOR_ONE) ||
+        (out.source == QR_BLEND_FACTOR_SRC_ALPHA && out.destination == QR_BLEND_FACTOR_ONE);
+    out.cleanAdditiveBlack = out.isAdditive && !stage.isEnvironment;
+}
+
+OverlayStageBlendState ResolveOverlayStageBlendAndState(const EditorOverlayUploadInput &input,
+                                                        const EditorOverlayStage &stage)
+{
+    OverlayStageBlendState out;
+    switch (input.blendModeOverride)
+    {
+    case EditorOverlayBlendMode::Alpha:
+        out.source = QR_BLEND_FACTOR_SRC_ALPHA;
+        out.destination = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.effectiveBlended = true;
+        return out;
+    case EditorOverlayBlendMode::Darken:
+        out.source = QR_BLEND_FACTOR_ZERO;
+        out.destination = QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.effectiveBlended = true;
+        out.invertForDarken =
+            !(stage.darkenDecal || (stage.blendSrc == QR_BLEND_FACTOR_ZERO &&
+                                    stage.blendDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR));
+        out.useDarkenStrength = true;
+        return out;
+    case EditorOverlayBlendMode::Additive:
+        out.source = QR_BLEND_FACTOR_SRC_ALPHA;
+        out.destination = QR_BLEND_FACTOR_ONE;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+        out.effectiveBlended = true;
+        out.isAdditive = true;
+        out.cleanAdditiveBlack = !stage.isEnvironment;
+        return out;
+    case EditorOverlayBlendMode::Cutout:
+        out.source = QR_BLEND_FACTOR_ONE;
+        out.destination = QR_BLEND_FACTOR_ZERO;
+        out.pipelineState =
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+        if (!input.cutoutUnderlay)
+        {
+            out.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+        }
+        return out;
+    case EditorOverlayBlendMode::Inherit:
+    default:
+        ResolveStageBlendFromInherit(input, stage, out);
+        return out;
+    }
 }
 
 void PrepareOverlayStageVertices(const EditorOverlayUploadInput &input,
@@ -672,6 +775,11 @@ void PrepareOverlayStageVertices(const EditorOverlayUploadInput &input,
                                std::vector<QrVertex> &modVertices)
 {
     stageVertices = *input.vertices;
+    if (std::fabs(input.normalOffsetUnits) > 1.0e-4f && input.indices != nullptr)
+    {
+        OffsetEditorVerticesAlongSmoothNormals(stageVertices, *input.indices,
+                                               input.normalOffsetUnits);
+    }
     if (stage.isEnvironment)
     {
         for (QrVertex &v : stageVertices)
@@ -702,6 +810,9 @@ void PrepareOverlayStageVertices(const EditorOverlayUploadInput &input,
     }
 }
 
+using OverlayResolveMat5Fn =
+    std::function<QrMaterial(const std::string &, bool, bool, bool, bool)>;
+
 struct OverlayStageUploadState
 {
     QrInstance instance = nullptr;
@@ -709,13 +820,14 @@ struct OverlayStageUploadState
     const EditorCameraBasis *cam = nullptr;
     float timeSeconds = 0.0f;
     const std::string *baseMap = nullptr;
-    const std::function<QrMaterial(const std::string &, bool, bool, bool)> *resolveMat = nullptr;
+    const OverlayResolveMat5Fn *resolveMat = nullptr;
     std::vector<QrVertex> *stageVertices = nullptr;
     std::vector<QrVertex> *modVertices = nullptr;
 };
 
 bool ShouldAddScreenEmissionToOverlayStage(const EditorOverlayUploadInput &input, size_t stageIndex,
-                                           const EditorOverlayStage &stage, bool isAdditive)
+                                           const EditorOverlayStage &stage,
+                                           const OverlayStageBlendState &blend)
 {
     const bool waveNotDim = stage.rgbWave == EditorWaveType::None ||
                             (stage.rgbWaveBase + std::fabs(stage.rgbWaveAmplitude)) > 0.35f;
@@ -724,30 +836,31 @@ bool ShouldAddScreenEmissionToOverlayStage(const EditorOverlayUploadInput &input
         return int32_t(stageIndex) == input.explicitEmissiveStage && waveNotDim;
     }
     const bool isSelfLitOpaque =
-        !stage.blended && (input.surfaceLight > 0.0f || input.cutoutUnderlay);
-    return ((isAdditive && !stage.isEnvironment) || isSelfLitOpaque) && waveNotDim;
+        !blend.effectiveBlended && (input.surfaceLight > 0.0f || input.cutoutUnderlay);
+    return ((blend.isAdditive && !stage.isEnvironment) || isSelfLitOpaque) && waveNotDim;
 }
 
 bool IsOverlayStageEmissive(const EditorOverlayUploadInput &input, size_t stageIndex,
-                            const EditorOverlayStage &stage, bool isAdditive)
+                            const EditorOverlayStage &stage, const OverlayStageBlendState &blend)
 {
     if (input.explicitEmissiveStage >= 0)
     {
         return int32_t(stageIndex) == input.explicitEmissiveStage;
     }
-    return (isAdditive && !stage.isEnvironment) || input.cutoutUnderlay ||
-           (!stage.blended && input.surfaceLight > 0.0f);
+    return (blend.isAdditive && !stage.isEnvironment) || input.cutoutUnderlay ||
+           (!blend.effectiveBlended && input.surfaceLight > 0.0f);
 }
 
 float ComputeOverlayStageRgbScale(const EditorOverlayUploadInput &input, size_t stageIndex,
-                                  const EditorOverlayStage &stage, bool isAdditive,
-                                  float timeSeconds)
+                                  const EditorOverlayStage &stage,
+                                  const OverlayStageBlendState &blend, float timeSeconds)
 {
     const float rgbWave = EvaluateEditorWave(stage.rgbWave, stage.rgbWaveBase,
                                              stage.rgbWaveAmplitude, stage.rgbWavePhase,
                                              stage.rgbWaveFrequency, timeSeconds);
-    const float gain = (isAdditive || (!stage.blended && input.surfaceLight > 0.0f)) ? 1.5f : 1.0f;
-    if (IsOverlayStageEmissive(input, stageIndex, stage, isAdditive))
+    const float gain =
+        (blend.isAdditive || (!blend.effectiveBlended && input.surfaceLight > 0.0f)) ? 1.5f : 1.0f;
+    if (IsOverlayStageEmissive(input, stageIndex, stage, blend))
     {
         const float baseFactor =
             (input.tracedBase && !input.cutoutUnderlay) ? 1.0f : input.colorScale;
@@ -759,11 +872,12 @@ float ComputeOverlayStageRgbScale(const EditorOverlayUploadInput &input, size_t 
 const std::string &ResolveOverlayStageTextureName(const EditorOverlayUploadInput &input,
                                                   size_t stageIndex,
                                                   const EditorOverlayStage &stage,
-                                                  bool isAdditive, const std::string &activeTexture)
+                                                  const OverlayStageBlendState &blend,
+                                                  const std::string &activeTexture)
 {
     if (input.explicitEmissiveStage >= 0 || stage.animated ||
         input.emissiveTextureOverride.empty() ||
-        !IsOverlayStageEmissive(input, stageIndex, stage, isAdditive))
+        !IsOverlayStageEmissive(input, stageIndex, stage, blend))
     {
         return activeTexture;
     }
@@ -874,7 +988,8 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
 void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIndex)
 {
     const EditorOverlayUploadInput &input = *ctx.input;
-    if (stageIndex < 32u && ((input.disabledStagesMask >> stageIndex) & 1u) != 0u)
+    if (input.skipAllRasterStages ||
+        (stageIndex < 32u && ((input.disabledStagesMask >> stageIndex) & 1u) != 0u))
     {
         return;
     }
@@ -894,30 +1009,27 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
         return;
     }
 
-    QrBlendFactor source = QR_BLEND_FACTOR_ONE;
-    QrBlendFactor destination = QR_BLEND_FACTOR_ZERO;
-    uint32_t state = 0;
-    const bool isAdditive = ComputeStageBlendAndState(input, stage, source, destination, state);
-    if (!input.cutoutUnderlay &&
-        ShouldSkipTracedOverlayStage(input, *ctx.baseMap, stageIndex, stage, isAdditive))
+    const OverlayStageBlendState blend = ResolveOverlayStageBlendAndState(input, stage);
+    if (!input.cutoutUnderlay && input.blendModeOverride == EditorOverlayBlendMode::Inherit &&
+        ShouldSkipTracedOverlayStage(input, *ctx.baseMap, stageIndex, stage, blend.isAdditive))
     {
         return;
     }
 
-    const float rgbScale =
-        ComputeOverlayStageRgbScale(input, stageIndex, stage, isAdditive, ctx.timeSeconds);
+    float rgbScale =
+        ComputeOverlayStageRgbScale(input, stageIndex, stage, blend, ctx.timeSeconds);
     if (rgbScale <= 1.0e-4f)
     {
         return;
     }
 
     const std::string &textureName =
-        ResolveOverlayStageTextureName(input, stageIndex, stage, isAdditive, activeTexture);
+        ResolveOverlayStageTextureName(input, stageIndex, stage, blend, activeTexture);
     const bool addScreenEmission =
-        ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, isAdditive);
+        ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, blend);
     const QrMaterial material = (*ctx.resolveMat)(textureName, stage.clampMap,
-                                                  isAdditive && !stage.isEnvironment,
-                                                  addScreenEmission);
+                                                  blend.cleanAdditiveBlack, addScreenEmission,
+                                                  blend.invertForDarken);
     if (material == QR_NO_MATERIAL)
     {
         return;
@@ -929,6 +1041,11 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
     const float alphaWave = EvaluateEditorWave(stage.alphaWave, stage.alphaWaveBase,
                                                stage.alphaWaveAmplitude, stage.alphaWavePhase,
                                                stage.alphaWaveFrequency, ctx.timeSeconds);
+    const float effectiveAlpha = std::clamp(alphaWave * input.alphaScale, 0.0f, 1.0f);
+    if (blend.source == QR_BLEND_FACTOR_ONE && blend.destination == QR_BLEND_FACTOR_ONE)
+    {
+        rgbScale *= effectiveAlpha;
+    }
 
     QrRasterizedGeometryUploadInfo info = {};
     info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
@@ -939,16 +1056,27 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
     info.transform.matrix[0][0] = 1.0f;
     info.transform.matrix[1][1] = 1.0f;
     info.transform.matrix[2][2] = 1.0f;
-    info.color = { rgbScale, rgbScale, rgbScale, alphaWave * input.alphaScale };
+    if (blend.useDarkenStrength)
+    {
+        info.color = { effectiveAlpha, effectiveAlpha, effectiveAlpha, 1.0f };
+    }
+    else
+    {
+        info.color = { rgbScale, rgbScale, rgbScale, effectiveAlpha };
+    }
     info.texCoordScale[0] = 1.0f;
     info.texCoordScale[1] = 1.0f;
     info.material = material;
-    info.pipelineState = state;
-    info.blendFuncSrc = source;
-    info.blendFuncDst = destination;
+    info.pipelineState = blend.pipelineState;
+    info.blendFuncSrc = blend.source;
+    info.blendFuncDst = blend.destination;
     qrUploadRasterizedGeometry(ctx.instance, &info, nullptr, nullptr);
-    UploadDynamicEmissiveOverlayStage(ctx, stageIndex, stage, material, isAdditive,
-                                      addScreenEmission, rgbScale);
+    const float dynamicScale =
+        (blend.source == QR_BLEND_FACTOR_SRC_ALPHA && blend.destination == QR_BLEND_FACTOR_ONE)
+            ? (rgbScale * effectiveAlpha)
+            : rgbScale;
+    UploadDynamicEmissiveOverlayStage(ctx, stageIndex, stage, material, blend.isAdditive,
+                                      addScreenEmission, dynamicScale);
 }
 
 struct OverlayOrderItem
@@ -1247,7 +1375,8 @@ QrMaterial EditorOverlayCache::GetOverlayStageMaterial(
     const std::string key = NormalizeEditorAssetPath(request.imageName) +
                             (request.clampMap ? "|c" : "|r") +
                             (request.cleanAdditiveBlack ? "|a" : "|n") +
-                            (request.addScreenEmission ? "|e" : "|0");
+                            (request.addScreenEmission ? "|e" : "|0") +
+                            (request.invertForDarken ? "|d" : "|1");
     const auto cached = m_overlayMaterials.find(key);
     if (cached != m_overlayMaterials.end())
     {
@@ -1265,6 +1394,10 @@ QrMaterial EditorOverlayCache::GetOverlayStageMaterial(
         if (request.cleanAdditiveBlack)
         {
             CleanAdditiveBlackBackground(rgba);
+        }
+        if (request.invertForDarken)
+        {
+            ConvertPixelsToInverseDarkenMask(rgba);
         }
         QrMaterialCreateInfo info = {};
         info.size = { width, height };
@@ -1579,13 +1712,16 @@ void DeformEditorAutoSpriteVertices(std::vector<QrVertex> &verts, std::vector<ui
     }
 }
 
-void UploadEditorOverlayStageSet(
-    QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
-    float timeSeconds,
-    const std::function<QrMaterial(const std::string &, bool, bool, bool)> &resolveMat)
+namespace
+{
+
+void UploadOverlayStageSetInternal(QrInstance instance, const EditorOverlayUploadInput &input,
+                                   const EditorCameraBasis &cam, float timeSeconds,
+                                   const OverlayResolveMat5Fn &resolveMat)
 {
     if (instance == nullptr || input.stages == nullptr || input.vertices == nullptr ||
-        input.indices == nullptr || input.vertices->empty() || input.indices->empty())
+        input.indices == nullptr || input.vertices->empty() || input.indices->empty() ||
+        input.skipAllRasterStages)
     {
         return;
     }
@@ -1611,59 +1747,2767 @@ void UploadEditorOverlayStageSet(
     }
 }
 
+struct AuthoredDrawItem
+{
+    int group = 0;
+    float distSq = 0.0f;
+    size_t index = 0;
+};
+
+void UploadSingleAuthoredDecal(QrInstance instance, const EditorOverlaySceneUploadOptions &options,
+                              const OverlayResolveMat5Fn &resolveMat, size_t decalIdx)
+{
+    const EditorAuthoredDecal &decal = options.overlayState->authoredDecals[decalIdx];
+    const EditorAuthoredDecalMesh &mesh = (*options.authoredMeshes)[decalIdx];
+    float colorScale = 1.0f;
+    if (options.materials != nullptr)
+    {
+        const int32_t matIdx = options.materials->IndexOf(decal.texture);
+        if (matIdx >= 0)
+        {
+            const EditorMaterialParams &mp = options.materials->At(size_t(matIdx));
+            if (!mp.enabled)
+            {
+                return;
+            }
+            colorScale = mp.baseFactor;
+        }
+    }
+
+    EditorOverlayStage stage;
+    stage.map = decal.texture;
+    stage.clampMap = true;
+    stage.blended = (decal.blendMode != EditorOverlayBlendMode::Cutout);
+    stage.alphaTested = (decal.blendMode == EditorOverlayBlendMode::Cutout);
+    stage.additive = (decal.blendMode == EditorOverlayBlendMode::Additive);
+    const std::vector<EditorOverlayStage> stages = { stage };
+
+    EditorOverlayUploadInput input;
+    input.twoSided = decal.twoSided;
+    input.colorScale = colorScale;
+    input.alphaScale = std::clamp(decal.opacity, 0.0f, 1.0f);
+    input.firstStage = 0u;
+    input.endStage = 1u;
+    input.stages = &stages;
+    input.vertices = &mesh.vertices;
+    input.indices = &mesh.indices;
+    input.blendModeOverride = decal.blendMode;
+    UploadOverlayStageSetInternal(instance, input, *options.camera, options.timeSeconds,
+                                  resolveMat);
+}
+
+void UploadAuthoredDecalOverlays(QrInstance instance,
+                                 const EditorOverlaySceneUploadOptions &options,
+                                 const OverlayResolveMat5Fn &resolveMat)
+{
+    if (options.overlayState == nullptr || options.authoredMeshes == nullptr)
+    {
+        return;
+    }
+    const auto &decals = options.overlayState->authoredDecals;
+    const auto &meshes = *options.authoredMeshes;
+    const size_t count = std::min(decals.size(), meshes.size());
+    if (count == 0u)
+    {
+        return;
+    }
+
+    const EditorCameraBasis &cam = *options.camera;
+    std::vector<AuthoredDrawItem> order;
+    order.reserve(count);
+    for (size_t i = 0; i < count; i++)
+    {
+        const EditorAuthoredDecal &decal = decals[i];
+        const EditorAuthoredDecalMesh &mesh = meshes[i];
+        if (!decal.enabled || decal.promoteToTraced || decal.opacity <= 1.0e-4f ||
+            decal.texture.empty() || !mesh.valid || mesh.vertices.empty() || mesh.indices.empty())
+        {
+            continue;
+        }
+        const int group = (decal.blendMode == EditorOverlayBlendMode::Cutout) ? 0 : 1;
+        const float dx = decal.origin[0] - cam.origin[0];
+        const float dy = decal.origin[1] - cam.origin[1];
+        const float dz = decal.origin[2] - cam.origin[2];
+        order.push_back({ group, dx * dx + dy * dy + dz * dz, i });
+    }
+
+    std::stable_sort(order.begin(), order.end(),
+                     [](const AuthoredDrawItem &a, const AuthoredDrawItem &b) {
+                         if (a.group != b.group)
+                         {
+                             return a.group < b.group;
+                         }
+                         return (a.group == 1) ? (a.distSq > b.distSq) : (a.index < b.index);
+                     });
+
+    for (const AuthoredDrawItem &item : order)
+    {
+        UploadSingleAuthoredDecal(instance, options, resolveMat, item.index);
+    }
+}
+
+struct MapOverlayUploadCtx
+{
+    QrInstance instance = nullptr;
+    const EditorOverlaySceneUploadOptions *options = nullptr;
+    const OverlayResolveMat5Fn *resolveMat = nullptr;
+    const std::vector<int32_t> *overrideMap = nullptr;
+    size_t mapCount = 0;
+    std::vector<QrVertex> *deformedVerts = nullptr;
+    std::vector<uint32_t> *deformedIndices = nullptr;
+};
+
+void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfaceIndex)
+{
+    const EditorOverlaySceneUploadOptions &options = *ctx.options;
+    const EditorScene &scene = *options.scene;
+    const EditorCameraBasis &cam = *options.camera;
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
+    OverlayMaterialScale scale;
+    if (!ResolveOverlayMaterialScale(*options.materials, scene, options.truelightEnabled,
+                                     options.emissiveNee, surf.shaderName, scale))
+    {
+        return;
+    }
+
+    EditorResolvedOverlayState resolved;
+    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
+    {
+        const int32_t matchedOv =
+            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
+        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
+                                                     matchedOv);
+        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
+        {
+            return;
+        }
+    }
+
+    EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
+                                                             *ctx.deformedVerts,
+                                                             *ctx.deformedIndices);
+    input.colorScale = scale.colorScale;
+    input.alphaScale = scale.alphaScale * resolved.opacity;
+    input.emissiveScale = scale.emissiveScale;
+    input.explicitEmissiveStage = scale.explicitEmissiveStage;
+    input.disabledStagesMask = scale.disabledStagesMask;
+    input.suppressEnvironmentStages = scale.suppressEnvironmentStages;
+    input.promotedOverlayToTraced =
+        scale.promotedOverlayToTraced || (resolved.promoteToTraced && !surf.tracedBase);
+    if (resolved.promoteToTraced && !surf.tracedBase && input.baseStageIndex >= surf.stages.size())
+    {
+        input.baseStageIndex = input.firstStage;
+    }
+    if (scale.baseStageDisabled && input.cutoutUnderlay)
+    {
+        input.cutoutUnderlay = false;
+    }
+    input.isDtalLight = scale.isDtalLight;
+    input.hasAnimatedEmissiveStage = scale.hasAnimatedEmissiveStage;
+    input.twoSided = scale.twoSided;
+    input.overlaySurfaceIndex = surfaceIndex;
+    input.defaultEmissiveTexture = std::move(scale.defaultEmissiveTexture);
+    input.emissiveTextureOverride = std::move(scale.emissiveOverride);
+    input.blendModeOverride = resolved.blendMode;
+    input.normalOffsetUnits = resolved.normalOffset;
+    UploadOverlayStageSetInternal(ctx.instance, input, cam, options.timeSeconds, *ctx.resolveMat);
+}
+
+} // namespace
+
+void UploadEditorOverlayStageSet(
+    QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
+    float timeSeconds,
+    const std::function<QrMaterial(const std::string &, bool, bool, bool)> &resolveMat)
+{
+    const OverlayResolveMat5Fn wrapped = [&](const std::string &imageName, bool clampMap,
+                                             bool cleanAdditiveBlack, bool addScreenEmission,
+                                             bool /*invertForDarken*/) {
+        return resolveMat(imageName, clampMap, cleanAdditiveBlack, addScreenEmission);
+    };
+    UploadOverlayStageSetInternal(instance, input, cam, timeSeconds, wrapped);
+}
+
 void UploadEditorOverlaySurfaces(QrInstance instance,
                                  const EditorOverlaySceneUploadOptions &options,
                                  EditorOverlayCache &cache)
 {
     if (instance == nullptr || options.scene == nullptr || options.materials == nullptr ||
-        options.assets == nullptr || options.camera == nullptr ||
-        options.scene->overlaySurfaces.empty())
+        options.assets == nullptr || options.camera == nullptr)
     {
         return;
     }
 
     const EditorScene &scene = *options.scene;
+    const bool hasAuthored = options.overlayState != nullptr &&
+                             !options.overlayState->authoredDecals.empty() &&
+                             options.authoredMeshes != nullptr;
+    if (scene.overlaySurfaces.empty() && !hasAuthored)
+    {
+        return;
+    }
+
     const EditorCameraBasis &cam = *options.camera;
-    const std::vector<OverlayOrderItem> order = BuildOverlayOrder(scene.overlaySurfaces, cam);
-    const auto resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
-                                       bool cleanAdditiveBlack, bool addScreenEmission) {
+    const OverlayResolveMat5Fn resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
+                                                       bool cleanAdditiveBlack,
+                                                       bool addScreenEmission,
+                                                       bool invertForDarken) {
         const EditorOverlayMaterialRequest req{
             imageName, clampMap, cleanAdditiveBlack, addScreenEmission, options.extraTextureLists,
+            invertForDarken,
         };
         return cache.GetOverlayStageMaterial(instance, *options.assets, scene, req);
     };
 
+    const size_t mapCount = std::min(options.mapOverlayCount, scene.overlaySurfaces.size());
+    std::vector<int32_t> overrideMap;
+    if (options.overlayState != nullptr && !options.overlayState->overrides.empty())
+    {
+        overrideMap = MatchEditorOverlayOverrides(scene, options.overlayState->overrides, mapCount);
+    }
+
+    const std::vector<OverlayOrderItem> order = BuildOverlayOrder(scene.overlaySurfaces, cam);
     std::vector<QrVertex> deformedVerts;
     std::vector<uint32_t> deformedIndices;
+    const MapOverlayUploadCtx uploadCtx{
+        instance, &options, &resolveOverlayMat, &overrideMap, mapCount,
+        &deformedVerts, &deformedIndices,
+    };
     for (const OverlayOrderItem &item : order)
     {
-        const EditorOverlaySurface &surf = scene.overlaySurfaces[item.index];
-        OverlayMaterialScale scale;
-        if (!ResolveOverlayMaterialScale(*options.materials, scene, options.truelightEnabled,
-                                         options.emissiveNee, surf.shaderName, scale))
+        UploadSingleMapOverlaySurface(uploadCtx, item.index);
+    }
+
+    UploadAuthoredDecalOverlays(instance, options, resolveOverlayMat);
+}
+
+
+namespace
+{
+
+constexpr float kOverlaySplitPi = 3.14159265358979323846f;
+constexpr size_t kMaxSplitOverlayComponents = 512u;
+
+std::string TrimOverlayAscii(std::string_view sv)
+{
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r'))
+    {
+        start++;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r'))
+    {
+        end--;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+
+bool NormalizeVec3Safe(float v[3], const float fallback[3])
+{
+    const float lenSq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (!(lenSq > 1.0e-10f))
+    {
+        v[0] = fallback[0];
+        v[1] = fallback[1];
+        v[2] = fallback[2];
+        return false;
+    }
+    const float inv = 1.0f / std::sqrt(lenSq);
+    v[0] *= inv;
+    v[1] *= inv;
+    v[2] *= inv;
+    return true;
+}
+
+float DotVec3(const float a[3], const float b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+void CrossVec3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+struct SpatialGridKey
+{
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t z = 0;
+    bool operator==(const SpatialGridKey &o) const = default;
+};
+
+struct SpatialGridKeyHash
+{
+    size_t operator()(const SpatialGridKey &k) const noexcept
+    {
+        size_t h = size_t(uint32_t(k.x)) * 73856093u;
+        h ^= size_t(uint32_t(k.y)) * 19349663u;
+        h ^= size_t(uint32_t(k.z)) * 83492791u;
+        return h;
+    }
+};
+
+SpatialGridKey MakeSpatialGridKey(const float p[3], float cellSize)
+{
+    return SpatialGridKey{
+        int32_t(std::floor(p[0] / cellSize)),
+        int32_t(std::floor(p[1] / cellSize)),
+        int32_t(std::floor(p[2] / cellSize)),
+    };
+}
+
+class OverlayTriUnionFind
+{
+public:
+    explicit OverlayTriUnionFind(size_t count) : m_parent(count)
+    {
+        std::iota(m_parent.begin(), m_parent.end(), 0u);
+    }
+
+    size_t Find(size_t x)
+    {
+        while (m_parent[x] != x)
+        {
+            m_parent[x] = m_parent[m_parent[x]];
+            x = m_parent[x];
+        }
+        return x;
+    }
+
+    void Unite(size_t a, size_t b)
+    {
+        const size_t ra = Find(a);
+        const size_t rb = Find(b);
+        if (ra != rb)
+        {
+            m_parent[rb] = ra;
+        }
+    }
+
+private:
+    std::vector<size_t> m_parent;
+};
+
+bool IsValidSplitTriangle(const EditorOverlaySurface &src, size_t triIdx, uint32_t outIdx[3])
+{
+    const size_t base = triIdx * 3u;
+    if (base + 2u >= src.indices.size())
+    {
+        return false;
+    }
+    for (int k = 0; k < 3; k++)
+    {
+        outIdx[k] = src.indices[base + size_t(k)];
+        if (outIdx[k] >= src.vertices.size())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void UnionSharedVertexTriangles(const EditorOverlaySurface &src, size_t triCount,
+                                OverlayTriUnionFind &uf)
+{
+    std::vector<int32_t> vertOwner(src.vertices.size(), -1);
+    for (size_t t = 0; t < triCount; t++)
+    {
+        uint32_t tri[3] = {};
+        if (!IsValidSplitTriangle(src, t, tri))
         {
             continue;
         }
-
-        EditorOverlayUploadInput input = BuildOverlayUploadInput(surf, cam, options.timeSeconds,
-                                                                 deformedVerts, deformedIndices);
-        input.colorScale = scale.colorScale;
-        input.alphaScale = scale.alphaScale;
-        input.emissiveScale = scale.emissiveScale;
-        input.explicitEmissiveStage = scale.explicitEmissiveStage;
-        input.disabledStagesMask = scale.disabledStagesMask;
-        input.suppressEnvironmentStages = scale.suppressEnvironmentStages;
-        input.promotedOverlayToTraced = scale.promotedOverlayToTraced;
-        if (scale.baseStageDisabled && input.cutoutUnderlay)
+        for (uint32_t idx : tri)
         {
-            input.cutoutUnderlay = false;
+            if (vertOwner[idx] < 0)
+            {
+                vertOwner[idx] = int32_t(t);
+            }
+            else
+            {
+                uf.Unite(t, size_t(vertOwner[idx]));
+            }
         }
-        input.isDtalLight = scale.isDtalLight;
-        input.hasAnimatedEmissiveStage = scale.hasAnimatedEmissiveStage;
-        input.twoSided = scale.twoSided;
-        input.overlaySurfaceIndex = item.index;
-        input.defaultEmissiveTexture = std::move(scale.defaultEmissiveTexture);
-        input.emissiveTextureOverride = std::move(scale.emissiveOverride);
-        UploadEditorOverlayStageSet(instance, input, cam, options.timeSeconds, resolveOverlayMat);
+    }
+}
+
+struct SpatialGridVertEntry
+{
+    uint32_t vertIdx = 0;
+    size_t triIdx = 0;
+};
+
+using SpatialVertexGrid =
+    std::unordered_map<SpatialGridKey, std::vector<SpatialGridVertEntry>, SpatialGridKeyHash>;
+
+void WeldVertexAgainstNeighbors(const EditorOverlaySurface &src, const SpatialVertexGrid &grid,
+                                uint32_t vertIdx, size_t triIdx, const SpatialGridKey &base,
+                                OverlayTriUnionFind &uf)
+{
+    constexpr float kWeldDistSq = 0.25f * 0.25f;
+    const float *p = src.vertices[vertIdx].position;
+    for (int32_t dz = -1; dz <= 1; dz++)
+    {
+        for (int32_t dy = -1; dy <= 1; dy++)
+        {
+            for (int32_t dx = -1; dx <= 1; dx++)
+            {
+                const auto it = grid.find(SpatialGridKey{ base.x + dx, base.y + dy, base.z + dz });
+                if (it == grid.end())
+                {
+                    continue;
+                }
+                for (const SpatialGridVertEntry &entry : it->second)
+                {
+                    const float *q = src.vertices[entry.vertIdx].position;
+                    const float ddx = p[0] - q[0];
+                    const float ddy = p[1] - q[1];
+                    const float ddz = p[2] - q[2];
+                    if (ddx * ddx + ddy * ddy + ddz * ddz <= kWeldDistSq)
+                    {
+                        uf.Unite(triIdx, entry.triIdx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void UnionSpatialWeldedTriangles(const EditorOverlaySurface &src, size_t triCount,
+                                 OverlayTriUnionFind &uf)
+{
+    constexpr float kCellSize = 0.5f;
+    SpatialVertexGrid grid;
+    grid.reserve(src.vertices.size());
+
+    for (size_t t = 0; t < triCount; t++)
+    {
+        uint32_t tri[3] = {};
+        if (!IsValidSplitTriangle(src, t, tri))
+        {
+            continue;
+        }
+        for (uint32_t vi : tri)
+        {
+            const SpatialGridKey base = MakeSpatialGridKey(src.vertices[vi].position, kCellSize);
+            WeldVertexAgainstNeighbors(src, grid, vi, t, base, uf);
+            auto &bucket = grid[base];
+            if (bucket.size() < 8u)
+            {
+                bucket.push_back({ vi, t });
+            }
+        }
+    }
+}
+
+struct SplitComponentAabb
+{
+    size_t repTri = 0;
+    float bmin[3] = {};
+    float bmax[3] = {};
+    float center[3] = {};
+    bool valid = false;
+};
+
+bool PointInExpandedAabb(const float p[3], const float bmin[3], const float bmax[3], float pad)
+{
+    return p[0] >= bmin[0] - pad && p[0] <= bmax[0] + pad &&
+           p[1] >= bmin[1] - pad && p[1] <= bmax[1] + pad &&
+           p[2] >= bmin[2] - pad && p[2] <= bmax[2] + pad;
+}
+
+bool AabbsOverlapWithPad(const SplitComponentAabb &a, const SplitComponentAabb &b, float pad)
+{
+    return a.bmax[0] + pad >= b.bmin[0] && a.bmin[0] - pad <= b.bmax[0] &&
+           a.bmax[1] + pad >= b.bmin[1] && a.bmin[1] - pad <= b.bmax[1] &&
+           a.bmax[2] + pad >= b.bmin[2] && a.bmin[2] - pad <= b.bmax[2];
+}
+
+std::vector<SplitComponentAabb> CollectSplitComponentAabbs(const EditorOverlaySurface &src,
+                                                           size_t triCount,
+                                                           OverlayTriUnionFind &uf)
+{
+    std::unordered_map<size_t, size_t> rootToComp;
+    std::vector<SplitComponentAabb> comps;
+    for (size_t t = 0; t < triCount; t++)
+    {
+        uint32_t tri[3] = {};
+        if (!IsValidSplitTriangle(src, t, tri))
+        {
+            continue;
+        }
+        const size_t root = uf.Find(t);
+        auto [it, inserted] = rootToComp.emplace(root, comps.size());
+        if (inserted)
+        {
+            comps.emplace_back();
+            comps.back().repTri = root;
+        }
+        SplitComponentAabb &comp = comps[it->second];
+        for (uint32_t vi : tri)
+        {
+            const float *p = src.vertices[vi].position;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                comp.bmin[axis] = comp.valid ? std::min(comp.bmin[axis], p[axis]) : p[axis];
+                comp.bmax[axis] = comp.valid ? std::max(comp.bmax[axis], p[axis]) : p[axis];
+            }
+            comp.valid = true;
+        }
+    }
+    for (SplitComponentAabb &comp : comps)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            comp.center[axis] = 0.5f * (comp.bmin[axis] + comp.bmax[axis]);
+        }
+    }
+    return comps;
+}
+
+void AddComponentToCells(
+    const SplitComponentAabb &comp, size_t compIdx, float cellSize,
+    std::unordered_map<SpatialGridKey, std::vector<size_t>, SpatialGridKeyHash> &cells)
+{
+    if (!comp.valid)
+    {
+        return;
+    }
+    const SpatialGridKey mn = MakeSpatialGridKey(comp.bmin, cellSize);
+    const SpatialGridKey mx = MakeSpatialGridKey(comp.bmax, cellSize);
+    const int32_t span = (mx.x - mn.x + 1) * (mx.y - mn.y + 1) * (mx.z - mn.z + 1);
+    if (span > 64)
+    {
+        return;
+    }
+    for (int32_t z = mn.z; z <= mx.z; z++)
+    {
+        for (int32_t y = mn.y; y <= mx.y; y++)
+        {
+            for (int32_t x = mn.x; x <= mx.x; x++)
+            {
+                cells[SpatialGridKey{ x, y, z }].push_back(compIdx);
+            }
+        }
+    }
+}
+
+void UniteCrossingCellBucket(const std::vector<SplitComponentAabb> &comps,
+                             const std::vector<size_t> &bucket, OverlayTriUnionFind &uf)
+{
+    for (size_t a = 0; a < bucket.size(); a++)
+    {
+        const SplitComponentAabb &ca = comps[bucket[a]];
+        for (size_t b = a + 1u; b < bucket.size(); b++)
+        {
+            const SplitComponentAabb &cb = comps[bucket[b]];
+            if (!AabbsOverlapWithPad(ca, cb, 0.1f))
+            {
+                continue;
+            }
+            if (PointInExpandedAabb(ca.center, cb.bmin, cb.bmax, 0.25f) ||
+                PointInExpandedAabb(cb.center, ca.bmin, ca.bmax, 0.25f))
+            {
+                uf.Unite(ca.repTri, cb.repTri);
+            }
+        }
+    }
+}
+
+void UnionCrossedQuadComponents(const EditorOverlaySurface &src, size_t triCount,
+                                OverlayTriUnionFind &uf)
+{
+    const std::vector<SplitComponentAabb> comps = CollectSplitComponentAabbs(src, triCount, uf);
+    if (comps.size() < 2u)
+    {
+        return;
+    }
+
+    constexpr float kGridCell = 32.0f;
+    std::unordered_map<SpatialGridKey, std::vector<size_t>, SpatialGridKeyHash> cells;
+    for (size_t i = 0; i < comps.size(); i++)
+    {
+        AddComponentToCells(comps[i], i, kGridCell, cells);
+    }
+    for (const auto &kv : cells)
+    {
+        UniteCrossingCellBucket(comps, kv.second, uf);
+    }
+}
+
+void CapComponentCountWithSpatialGrid(const EditorOverlaySurface &src, size_t triCount,
+                                      OverlayTriUnionFind &uf)
+{
+    const std::vector<SplitComponentAabb> comps = CollectSplitComponentAabbs(src, triCount, uf);
+    if (comps.size() <= kMaxSplitOverlayComponents)
+    {
+        return;
+    }
+
+    constexpr float kBucketSize = 128.0f;
+    std::unordered_map<SpatialGridKey, size_t, SpatialGridKeyHash> cellOwner;
+    for (const SplitComponentAabb &comp : comps)
+    {
+        const SpatialGridKey key = MakeSpatialGridKey(comp.center, kBucketSize);
+        auto [it, inserted] = cellOwner.emplace(key, comp.repTri);
+        if (!inserted)
+        {
+            uf.Unite(it->second, comp.repTri);
+        }
+    }
+}
+
+EditorOverlaySurface BuildSplitSurfaceComponent(const EditorOverlaySurface &src,
+                                                EditorOverlayCategory resolvedCat,
+                                                const std::vector<size_t> &triList)
+{
+    EditorOverlaySurface dst;
+    dst.shaderName = src.shaderName;
+    dst.tracedBase = src.tracedBase;
+    dst.cutoutUnderlay = src.cutoutUnderlay;
+    dst.metallicEnvBase = src.metallicEnvBase;
+    dst.twoSided = src.twoSided;
+    dst.autoSprite = src.autoSprite;
+    dst.autoSprite2 = src.autoSprite2;
+    dst.deformWave = src.deformWave;
+    dst.deformSpread = src.deformSpread;
+    dst.deformBase = src.deformBase;
+    dst.deformAmplitude = src.deformAmplitude;
+    dst.deformPhase = src.deformPhase;
+    dst.deformFrequency = src.deformFrequency;
+    dst.surfaceLight = src.surfaceLight;
+    dst.baseStageIndex = src.baseStageIndex;
+    dst.firstOverlayStage = src.firstOverlayStage;
+    dst.endOverlayStage = src.endOverlayStage;
+    dst.stages = src.stages;
+    dst.category = resolvedCat;
+    dst.hasExplicitCategory = src.hasExplicitCategory;
+    dst.instanceTag = src.instanceTag;
+
+    std::unordered_map<uint32_t, uint32_t> remap;
+    remap.reserve(triList.size() * 3u);
+    dst.indices.reserve(triList.size() * 3u);
+    for (size_t t : triList)
+    {
+        for (size_t k = 0; k < 3u; k++)
+        {
+            const uint32_t oldIdx = src.indices[t * 3u + k];
+            auto [it, inserted] = remap.emplace(oldIdx, uint32_t(dst.vertices.size()));
+            if (inserted)
+            {
+                dst.vertices.push_back(src.vertices[oldIdx]);
+            }
+            dst.indices.push_back(it->second);
+        }
+    }
+    ComputeEditorOverlaySurfaceBounds(dst);
+    return dst;
+}
+
+void AssignUniqueOverlayInstanceKeys(std::vector<EditorOverlaySurface> &surfaces)
+{
+    std::unordered_map<std::string, uint32_t> keyCounts;
+    keyCounts.reserve(surfaces.size());
+    for (EditorOverlaySurface &surf : surfaces)
+    {
+        const std::string normShader = LowercaseAscii(NormalizeEditorAssetPath(surf.shaderName));
+        std::string baseKey;
+        if (!surf.instanceTag.empty())
+        {
+            baseKey = normShader + "#" + surf.instanceTag;
+        }
+        else
+        {
+            char coordBuf[96] = {};
+            std::snprintf(coordBuf, sizeof(coordBuf), "%lld,%lld,%lld",
+                          static_cast<long long>(std::llround(surf.center[0])),
+                          static_cast<long long>(std::llround(surf.center[1])),
+                          static_cast<long long>(std::llround(surf.center[2])));
+            baseKey = normShader + "@" + coordBuf;
+        }
+        const uint32_t count = ++keyCounts[baseKey];
+        surf.instanceKey =
+            (count == 1u) ? baseKey : (baseKey + "#" + std::to_string(count));
+    }
+}
+
+void SplitSingleOverlaySurface(const EditorScene &scene, const EditorOverlaySurface &src,
+                               std::vector<EditorOverlaySurface> &outSplit)
+{
+    const EditorOverlayCategory resolvedCat = ResolveEditorOverlaySurfaceCategory(scene, src);
+    const size_t triCount = src.indices.size() / 3u;
+    if (src.vertices.empty() || triCount == 0u)
+    {
+        EditorOverlaySurface copy = src;
+        copy.category = resolvedCat;
+        ComputeEditorOverlaySurfaceBounds(copy);
+        outSplit.push_back(std::move(copy));
+        return;
+    }
+
+    OverlayTriUnionFind uf(triCount);
+    UnionSharedVertexTriangles(src, triCount, uf);
+    UnionSpatialWeldedTriangles(src, triCount, uf);
+    UnionCrossedQuadComponents(src, triCount, uf);
+    CapComponentCountWithSpatialGrid(src, triCount, uf);
+
+    std::unordered_map<size_t, size_t> rootToGroup;
+    std::vector<std::vector<size_t>> groups;
+    for (size_t t = 0; t < triCount; t++)
+    {
+        uint32_t tri[3] = {};
+        if (!IsValidSplitTriangle(src, t, tri))
+        {
+            continue;
+        }
+        const size_t root = uf.Find(t);
+        auto [it, inserted] = rootToGroup.emplace(root, groups.size());
+        if (inserted)
+        {
+            groups.emplace_back();
+        }
+        groups[it->second].push_back(t);
+    }
+
+    std::vector<EditorOverlaySurface> comps;
+    comps.reserve(groups.size());
+    for (const std::vector<size_t> &triList : groups)
+    {
+        comps.push_back(BuildSplitSurfaceComponent(src, resolvedCat, triList));
+    }
+
+    std::sort(comps.begin(), comps.end(),
+              [](const EditorOverlaySurface &a, const EditorOverlaySurface &b) {
+                  const long long ax = std::llround(a.center[0]);
+                  const long long bx = std::llround(b.center[0]);
+                  if (ax != bx)
+                  {
+                      return ax < bx;
+                  }
+                  const long long ay = std::llround(a.center[1]);
+                  const long long by = std::llround(b.center[1]);
+                  if (ay != by)
+                  {
+                      return ay < by;
+                  }
+                  const long long az = std::llround(a.center[2]);
+                  const long long bz = std::llround(b.center[2]);
+                  if (az != bz)
+                  {
+                      return az < bz;
+                  }
+                  if (a.vertices.size() != b.vertices.size())
+                  {
+                      return a.vertices.size() < b.vertices.size();
+                  }
+                  return a.indices.size() < b.indices.size();
+              });
+
+    for (EditorOverlaySurface &comp : comps)
+    {
+        outSplit.push_back(std::move(comp));
+    }
+}
+
+bool RayIntersectsPaddedAabb(const float origin[3], const float dir[3], const float bmin[3],
+                             const float bmax[3], float pad)
+{
+    float tMin = 0.0f;
+    float tMax = 1.0e30f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float lo = bmin[axis] - pad;
+        const float hi = bmax[axis] + pad;
+        if (std::fabs(dir[axis]) < 1.0e-8f)
+        {
+            if (origin[axis] < lo || origin[axis] > hi)
+            {
+                return false;
+            }
+            continue;
+        }
+        const float inv = 1.0f / dir[axis];
+        float t1 = (lo - origin[axis]) * inv;
+        float t2 = (hi - origin[axis]) * inv;
+        if (t1 > t2)
+        {
+            std::swap(t1, t2);
+        }
+        tMin = std::max(tMin, t1);
+        tMax = std::min(tMax, t2);
+        if (tMin > tMax)
+        {
+            return false;
+        }
+    }
+    return tMax >= 0.0f;
+}
+
+bool RayIntersectsOverlayTri(const float origin[3], const float dir[3], const float a[3],
+                             const float b[3], const float c[3], float &outDist, float outNormal[3])
+{
+    const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const float e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+    float pvec[3] = {};
+    CrossVec3(dir, e2, pvec);
+    const float det = DotVec3(e1, pvec);
+    if (std::fabs(det) < 1.0e-9f)
+    {
+        return false;
+    }
+    const float inv = 1.0f / det;
+    const float tvec[3] = { origin[0] - a[0], origin[1] - a[1], origin[2] - a[2] };
+    const float u = DotVec3(tvec, pvec) * inv;
+    if (u < 0.0f || u > 1.0f)
+    {
+        return false;
+    }
+    float qvec[3] = {};
+    CrossVec3(tvec, e1, qvec);
+    const float v = DotVec3(dir, qvec) * inv;
+    if (v < 0.0f || u + v > 1.0f)
+    {
+        return false;
+    }
+    const float dist = DotVec3(e2, qvec) * inv;
+    if (dist <= 0.0f)
+    {
+        return false;
+    }
+    outDist = dist;
+    CrossVec3(e1, e2, outNormal);
+    static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    NormalizeVec3Safe(outNormal, kUp);
+    return true;
+}
+
+bool RayIntersectsSphere(const float origin[3], const float dir[3], const float center[3],
+                         float radius, float &outDist)
+{
+    const float oc[3] = { origin[0] - center[0], origin[1] - center[1], origin[2] - center[2] };
+    const float b = DotVec3(oc, dir);
+    const float c = DotVec3(oc, oc) - radius * radius;
+    const float disc = b * b - c;
+    if (disc < 0.0f)
+    {
+        return false;
+    }
+    const float sqrtD = std::sqrt(disc);
+    float t = -b - sqrtD;
+    if (t <= 0.0f)
+    {
+        t = -b + sqrtD;
+    }
+    if (t <= 0.0f)
+    {
+        return false;
+    }
+    outDist = t;
+    return true;
+}
+
+bool PickOverlayMesh(const std::vector<QrVertex> &verts, const std::vector<uint32_t> &indices,
+                     const float origin[3], const float dir[3], float &outDist, float outNormal[3])
+{
+    bool hit = false;
+    float best = 0.0f;
+    float bestN[3] = { 0.0f, 0.0f, 1.0f };
+    for (size_t i = 0; i + 2u < indices.size(); i += 3u)
+    {
+        const uint32_t ia = indices[i + 0u];
+        const uint32_t ib = indices[i + 1u];
+        const uint32_t ic = indices[i + 2u];
+        if (ia >= verts.size() || ib >= verts.size() || ic >= verts.size())
+        {
+            continue;
+        }
+        float d = 0.0f;
+        float n[3] = {};
+        if (RayIntersectsOverlayTri(origin, dir, verts[ia].position, verts[ib].position,
+                                    verts[ic].position, d, n) &&
+            (!hit || d < best))
+        {
+            hit = true;
+            best = d;
+            std::copy_n(n, 3, bestN);
+        }
+    }
+    if (hit)
+    {
+        outDist = best;
+        std::copy_n(bestN, 3, outNormal);
+    }
+    return hit;
+}
+
+struct ClipHalfSpace
+{
+    float axis[3] = {};
+    float origin[3] = {};
+    float sign = 1.0f;
+    float limit = 1.0f;
+};
+
+float EvalHalfSpace(const ClipHalfSpace &plane, const float p[3])
+{
+    const float d[3] = { p[0] - plane.origin[0], p[1] - plane.origin[1], p[2] - plane.origin[2] };
+    return plane.limit + plane.sign * DotVec3(d, plane.axis);
+}
+
+void ClipPolyAgainstPlane(const ClipHalfSpace &plane, std::vector<std::array<float, 3>> &poly)
+{
+    if (poly.empty())
+    {
+        return;
+    }
+    std::vector<std::array<float, 3>> out;
+    out.reserve(poly.size() + 2u);
+    std::array<float, 3> prev = poly.back();
+    float prevDist = EvalHalfSpace(plane, prev.data());
+
+    for (const std::array<float, 3> &cur : poly)
+    {
+        const float curDist = EvalHalfSpace(plane, cur.data());
+        const bool prevIn = prevDist >= -1.0e-5f;
+        const bool curIn = curDist >= -1.0e-5f;
+        if (prevIn != curIn)
+        {
+            const float denom = prevDist - curDist;
+            const float t = (std::fabs(denom) > 1.0e-7f) ? (prevDist / denom) : 0.0f;
+            std::array<float, 3> inter{};
+            for (int c = 0; c < 3; c++)
+            {
+                inter[c] = prev[c] + std::clamp(t, 0.0f, 1.0f) * (cur[c] - prev[c]);
+            }
+            out.push_back(inter);
+        }
+        if (curIn)
+        {
+            out.push_back(cur);
+        }
+        prev = cur;
+        prevDist = curDist;
+    }
+    poly.swap(out);
+}
+
+struct DecalBasisVectors
+{
+    float u[3] = {};
+    float v[3] = {};
+    float n[3] = {};
+    float halfW = 24.0f;
+    float halfH = 24.0f;
+    float depth = 16.0f;
+};
+
+void ClipWorldTriangleIntoDecal(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                                const DecalBasisVectors &basis, const QrVertex &va,
+                                const QrVertex &vb, const QrVertex &vc,
+                                EditorAuthoredDecalMesh &outMesh)
+{
+    const float e1[3] = {
+        vb.position[0] - va.position[0],
+        vb.position[1] - va.position[1],
+        vb.position[2] - va.position[2],
+    };
+    const float e2[3] = {
+        vc.position[0] - va.position[0],
+        vc.position[1] - va.position[1],
+        vc.position[2] - va.position[2],
+    };
+    float triN[3] = {};
+    CrossVec3(e1, e2, triN);
+    if (!NormalizeVec3Safe(triN, basis.n) || DotVec3(triN, basis.n) <= 0.25f)
+    {
+        return;
+    }
+
+    std::vector<std::array<float, 3>> poly = {
+        { va.position[0], va.position[1], va.position[2] },
+        { vb.position[0], vb.position[1], vb.position[2] },
+        { vc.position[0], vc.position[1], vc.position[2] },
+    };
+
+    const ClipHalfSpace planes[6] = {
+        { { basis.u[0], basis.u[1], basis.u[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, -1.0f, basis.halfW },
+        { { basis.u[0], basis.u[1], basis.u[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, 1.0f, basis.halfW },
+        { { basis.v[0], basis.v[1], basis.v[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, -1.0f, basis.halfH },
+        { { basis.v[0], basis.v[1], basis.v[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, 1.0f, basis.halfH },
+        { { basis.n[0], basis.n[1], basis.n[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, -1.0f, basis.depth },
+        { { basis.n[0], basis.n[1], basis.n[2] },
+          { decal.origin[0], decal.origin[1], decal.origin[2] }, 1.0f, basis.depth },
+    };
+
+    for (const ClipHalfSpace &pl : planes)
+    {
+        ClipPolyAgainstPlane(pl, poly);
+        if (poly.size() < 3u)
+        {
+            return;
+        }
+    }
+
+    const uint32_t baseIdx = uint32_t(outMesh.vertices.size());
+    const float invW = 1.0f / std::max(basis.halfW * 2.0f, 1.0e-3f);
+    const float invH = 1.0f / std::max(basis.halfH * 2.0f, 1.0e-3f);
+    uint32_t cluster = (va.cluster != 0u) ? va.cluster : ((vb.cluster != 0u) ? vb.cluster : vc.cluster);
+    if (cluster == 0u)
+    {
+        cluster = ResolveEditorLightCluster(scene, decal.origin);
+        if (cluster == QR_CLUSTER_NONE)
+        {
+            cluster = 0u;
+        }
+    }
+
+    for (const std::array<float, 3> &pt : poly)
+    {
+        const float rel[3] = {
+            pt[0] - decal.origin[0],
+            pt[1] - decal.origin[1],
+            pt[2] - decal.origin[2],
+        };
+        QrVertex v = {};
+        v.position[0] = pt[0] + triN[0] * decal.normalOffset;
+        v.position[1] = pt[1] + triN[1] * decal.normalOffset;
+        v.position[2] = pt[2] + triN[2] * decal.normalOffset;
+        v.normal[0] = triN[0];
+        v.normal[1] = triN[1];
+        v.normal[2] = triN[2];
+        v.texCoord[0] = 0.5f + DotVec3(rel, basis.u) * invW;
+        v.texCoord[1] = 0.5f - DotVec3(rel, basis.v) * invH;
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = cluster;
+        outMesh.vertices.push_back(v);
+    }
+
+    for (size_t k = 1u; k + 1u < poly.size(); k++)
+    {
+        outMesh.indices.push_back(baseIdx);
+        outMesh.indices.push_back(baseIdx + uint32_t(k));
+        outMesh.indices.push_back(baseIdx + uint32_t(k + 1u));
+    }
+}
+
+void AppendFallbackDecalQuad(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                             const DecalBasisVectors &basis, EditorAuthoredDecalMesh &outMesh)
+{
+    uint32_t cluster = ResolveEditorLightCluster(scene, decal.origin);
+    if (cluster == QR_CLUSTER_NONE)
+    {
+        cluster = 0u;
+    }
+
+    const float corners[4][2] = {
+        { -basis.halfW, basis.halfH },
+        { basis.halfW, basis.halfH },
+        { basis.halfW, -basis.halfH },
+        { -basis.halfW, -basis.halfH },
+    };
+    static constexpr float kUvs[4][2] = {
+        { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f },
+    };
+    static constexpr uint32_t kQuadIndices[6] = { 0u, 3u, 2u, 0u, 2u, 1u };
+
+    const uint32_t base = uint32_t(outMesh.vertices.size());
+    for (int i = 0; i < 4; i++)
+    {
+        QrVertex v = {};
+        for (int axis = 0; axis < 3; axis++)
+        {
+            v.position[axis] = decal.origin[axis] + basis.n[axis] * decal.normalOffset +
+                               basis.u[axis] * corners[i][0] + basis.v[axis] * corners[i][1];
+            v.normal[axis] = basis.n[axis];
+        }
+        v.texCoord[0] = kUvs[i][0];
+        v.texCoord[1] = kUvs[i][1];
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = cluster;
+        outMesh.vertices.push_back(v);
+    }
+    for (uint32_t idx : kQuadIndices)
+    {
+        outMesh.indices.push_back(base + idx);
+    }
+}
+
+void FinalizeDecalMeshBounds(EditorAuthoredDecalMesh &mesh, bool twoSided)
+{
+    if (twoSided && !mesh.vertices.empty() && !mesh.indices.empty())
+    {
+        const uint32_t base = uint32_t(mesh.vertices.size());
+        const size_t srcVertCount = mesh.vertices.size();
+        const size_t srcIdxCount = mesh.indices.size();
+        mesh.vertices.reserve(srcVertCount * 2u);
+        for (size_t i = 0; i < srcVertCount; i++)
+        {
+            QrVertex back = mesh.vertices[i];
+            back.normal[0] = -back.normal[0];
+            back.normal[1] = -back.normal[1];
+            back.normal[2] = -back.normal[2];
+            mesh.vertices.push_back(back);
+        }
+        mesh.indices.reserve(srcIdxCount * 2u);
+        for (size_t i = 0; i + 2u < srcIdxCount; i += 3u)
+        {
+            mesh.indices.push_back(base + mesh.indices[i + 0u]);
+            mesh.indices.push_back(base + mesh.indices[i + 2u]);
+            mesh.indices.push_back(base + mesh.indices[i + 1u]);
+        }
+    }
+
+    mesh.valid = !mesh.vertices.empty() && !mesh.indices.empty();
+    if (!mesh.valid)
+    {
+        return;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        mesh.boundsMin[axis] = mesh.vertices[0].position[axis];
+        mesh.boundsMax[axis] = mesh.vertices[0].position[axis];
+    }
+    for (const QrVertex &v : mesh.vertices)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            mesh.boundsMin[axis] = std::min(mesh.boundsMin[axis], v.position[axis]);
+            mesh.boundsMax[axis] = std::max(mesh.boundsMax[axis], v.position[axis]);
+        }
+    }
+}
+
+bool IsOverlayAabbVisibleInMarquee(const LightProjectionCamera &cam, const MarqueeRect &rect,
+                                   const float bmin[3], const float bmax[3])
+{
+    const float corners[8][3] = {
+        { bmin[0], bmin[1], bmin[2] }, { bmax[0], bmin[1], bmin[2] },
+        { bmax[0], bmax[1], bmin[2] }, { bmin[0], bmax[1], bmin[2] },
+        { bmin[0], bmin[1], bmax[2] }, { bmax[0], bmin[1], bmax[2] },
+        { bmax[0], bmax[1], bmax[2] }, { bmin[0], bmax[1], bmax[2] },
+    };
+    const float center[3] = {
+        0.5f * (bmin[0] + bmax[0]),
+        0.5f * (bmin[1] + bmax[1]),
+        0.5f * (bmin[2] + bmax[2]),
+    };
+
+    float sx = 0.0f;
+    float sy = 0.0f;
+    if (ProjectLightWorldPoint(cam, center, sx, sy) && IsProjectedPointVisible(cam, sx, sy) &&
+        sx >= rect.minX && sx <= rect.maxX && sy >= rect.minY && sy <= rect.maxY)
+    {
+        return true;
+    }
+
+    bool anyProjected = false;
+    float pMinX = 1.0e30f;
+    float pMinY = 1.0e30f;
+    float pMaxX = -1.0e30f;
+    float pMaxY = -1.0e30f;
+    for (int i = 0; i < 8; i++)
+    {
+        if (!ProjectLightWorldPoint(cam, corners[i], sx, sy))
+        {
+            continue;
+        }
+        anyProjected = true;
+        pMinX = std::min(pMinX, sx);
+        pMinY = std::min(pMinY, sy);
+        pMaxX = std::max(pMaxX, sx);
+        pMaxY = std::max(pMaxY, sy);
+        if (IsProjectedPointVisible(cam, sx, sy) && sx >= rect.minX && sx <= rect.maxX &&
+            sy >= rect.minY && sy <= rect.maxY)
+        {
+            return true;
+        }
+    }
+    if (!anyProjected)
+    {
+        return false;
+    }
+    const float visMaxX = (cam.visibleMaxX >= 0.0f) ? cam.visibleMaxX : cam.viewportWidth;
+    const float visMaxY = (cam.visibleMaxY >= 0.0f) ? cam.visibleMaxY : cam.viewportHeight;
+    const float clampMinX = std::max(rect.minX, cam.visibleMinX);
+    const float clampMinY = std::max(rect.minY, cam.visibleMinY);
+    const float clampMaxX = std::min(rect.maxX, visMaxX);
+    const float clampMaxY = std::min(rect.maxY, visMaxY);
+    return clampMinX <= clampMaxX && clampMinY <= clampMaxY &&
+           pMaxX >= clampMinX && pMinX <= clampMaxX && pMaxY >= clampMinY && pMinY <= clampMaxY;
+}
+
+std::vector<int32_t> MergeSortedUniqueIndices(const std::vector<int32_t> *existing,
+                                              std::vector<int32_t> &added)
+{
+    if (existing != nullptr)
+    {
+        added.insert(added.end(), existing->begin(), existing->end());
+    }
+    std::sort(added.begin(), added.end());
+    added.erase(std::unique(added.begin(), added.end()), added.end());
+    return added;
+}
+
+std::string QuoteOverlayYamlString(std::string_view text)
+{
+    std::string out = "\"";
+    out.reserve(text.size() + 4u);
+    for (char ch : text)
+    {
+        if (ch == '\\' || ch == '"')
+        {
+            out += '\\';
+        }
+        out += ch;
+    }
+    out += '"';
+    return out;
+}
+
+std::string StripYamlInlineComment(std::string_view val)
+{
+    std::string trimmed = TrimOverlayAscii(val);
+    if (trimmed.empty())
+    {
+        return trimmed;
+    }
+    if (trimmed.front() == '"' || trimmed.front() == '\'')
+    {
+        const char quote = trimmed.front();
+        std::string out;
+        for (size_t i = 1u; i < trimmed.size(); i++)
+        {
+            if (quote == '"' && trimmed[i] == '\\' && i + 1u < trimmed.size())
+            {
+                out += trimmed[++i];
+                continue;
+            }
+            if (trimmed[i] == quote)
+            {
+                return out;
+            }
+            out += trimmed[i];
+        }
+        return out;
+    }
+    for (size_t i = 0; i < trimmed.size(); i++)
+    {
+        if (trimmed[i] == '#' && (i == 0u || trimmed[i - 1u] == ' ' || trimmed[i - 1u] == '\t'))
+        {
+            return TrimOverlayAscii(std::string_view(trimmed).substr(0, i));
+        }
+    }
+    return trimmed;
+}
+
+std::string FormatOverlayFloat(float v)
+{
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%.6g", double(v));
+    return buf;
+}
+
+std::string FormatOverlayVec3(const float v[3])
+{
+    return "[" + FormatOverlayFloat(v[0]) + ", " + FormatOverlayFloat(v[1]) + ", " +
+           FormatOverlayFloat(v[2]) + "]";
+}
+
+bool ParseOverlayVec3(std::string_view raw, float out[3])
+{
+    std::string s = StripYamlInlineComment(raw);
+    for (char &c : s)
+    {
+        if (c == '[' || c == ']' || c == ',')
+        {
+            c = ' ';
+        }
+    }
+    float parsed[3] = {};
+    const char *p = s.c_str();
+    for (int i = 0; i < 3; i++)
+    {
+        char *end = nullptr;
+        parsed[i] = std::strtof(p, &end);
+        if (end == p || !std::isfinite(parsed[i]))
+        {
+            return false;
+        }
+        p = end;
+    }
+    std::copy_n(parsed, 3, out);
+    return true;
+}
+
+float ParseOverlayFloat(std::string_view raw, float fallback)
+{
+    const std::string s = StripYamlInlineComment(raw);
+    if (s.empty())
+    {
+        return fallback;
+    }
+    char *end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    return (end != s.c_str() && std::isfinite(v)) ? v : fallback;
+}
+
+bool ParseOverlayBool(std::string_view raw, bool fallback)
+{
+    const std::string low = LowercaseAscii(StripYamlInlineComment(raw));
+    if (low == "true" || low == "1" || low == "yes")
+    {
+        return true;
+    }
+    if (low == "false" || low == "0" || low == "no")
+    {
+        return false;
+    }
+    return fallback;
+}
+
+std::vector<std::string_view> SplitOverlayLinesKeepEnd(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos)
+        {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos + 1u));
+        pos = nl + 1u;
+    }
+    return lines;
+}
+
+std::string_view StripOverlayLineEnd(std::string_view line)
+{
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+    {
+        line.remove_suffix(1u);
+    }
+    return line;
+}
+
+size_t LeadingOverlaySpaces(std::string_view raw)
+{
+    size_t n = 0;
+    while (n < raw.size() && (raw[n] == ' ' || raw[n] == '\t'))
+    {
+        n++;
+    }
+    return n;
+}
+
+bool IsMeaningfulOverlayLine(std::string_view raw)
+{
+    const std::string t = TrimOverlayAscii(raw);
+    return !t.empty() && t.front() != '#';
+}
+
+bool FindOverlayLevelRange(const std::vector<std::string_view> &lines, const std::string &levelKey,
+                           size_t &outHead, size_t &outEnd)
+{
+    const std::string want = LowercaseAscii(levelKey);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        const std::string_view raw = StripOverlayLineEnd(lines[i]);
+        if (!IsMeaningfulOverlayLine(raw) || LeadingOverlaySpaces(raw) != 0u)
+        {
+            continue;
+        }
+        const std::string t = TrimOverlayAscii(raw);
+        const size_t colon = t.find(':');
+        if (colon == std::string::npos ||
+            LowercaseAscii(TrimOverlayAscii(std::string_view(t).substr(0, colon))) != want)
+        {
+            continue;
+        }
+        outHead = i + 1u;
+        outEnd = lines.size();
+        for (size_t j = outHead; j < lines.size(); j++)
+        {
+            const std::string_view nextRaw = StripOverlayLineEnd(lines[j]);
+            if (IsMeaningfulOverlayLine(nextRaw) && LeadingOverlaySpaces(nextRaw) == 0u)
+            {
+                outEnd = j;
+                break;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void ParseHiddenCategoriesInline(std::string_view val, EditorOverlayLevelState &outState)
+{
+    std::string s = StripYamlInlineComment(val);
+    for (char &c : s)
+    {
+        if (c == '[' || c == ']' || c == ',')
+        {
+            c = ' ';
+        }
+    }
+    size_t pos = 0;
+    while (pos < s.size())
+    {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t'))
+        {
+            pos++;
+        }
+        size_t end = pos;
+        while (end < s.size() && s[end] != ' ' && s[end] != '\t')
+        {
+            end++;
+        }
+        if (end > pos)
+        {
+            EditorOverlayCategory cat = EditorOverlayCategory::Decal;
+            if (ParseEditorOverlayCategory(std::string_view(s).substr(pos, end - pos), cat))
+            {
+                outState.hiddenCategories[size_t(cat)] = true;
+            }
+        }
+        pos = end;
+    }
+}
+
+void ApplyOverlayOverrideField(std::string_view key, std::string_view val,
+                               EditorOverlayInstanceOverride &ov)
+{
+    if (key == "key")
+    {
+        ov.key = StripYamlInlineComment(val);
+    }
+    else if (key == "shader")
+    {
+        ov.shaderName = StripYamlInlineComment(val);
+    }
+    else if (key == "origin")
+    {
+        ov.hasOrigin = ParseOverlayVec3(val, ov.origin);
+    }
+    else if (key == "visibility")
+    {
+        ParseEditorOverlayVisibility(StripYamlInlineComment(val), ov.visibility);
+    }
+    else if (key == "category")
+    {
+        EditorOverlayCategory cat = EditorOverlayCategory::Decal;
+        if (ParseEditorOverlayCategory(StripYamlInlineComment(val), cat))
+        {
+            ov.hasCategoryOverride = true;
+            ov.categoryOverride = cat;
+        }
+    }
+    else if (key == "opacity")
+    {
+        ov.opacity = std::clamp(ParseOverlayFloat(val, ov.opacity), 0.0f, 1.0f);
+    }
+    else if (key == "blend")
+    {
+        ParseEditorOverlayBlendMode(StripYamlInlineComment(val), ov.blendMode);
+    }
+    else if (key == "normal_offset")
+    {
+        ov.normalOffset = std::clamp(ParseOverlayFloat(val, ov.normalOffset), -16.0f, 16.0f);
+    }
+    else if (key == "traced_pbr")
+    {
+        ov.promoteToTraced = ParseOverlayBool(val, ov.promoteToTraced);
+    }
+}
+
+void ApplyAuthoredDecalGeometryField(std::string_view key, std::string_view val,
+                                     EditorAuthoredDecal &dec)
+{
+    if (key == "origin")
+    {
+        ParseOverlayVec3(val, dec.origin);
+    }
+    else if (key == "normal")
+    {
+        ParseOverlayVec3(val, dec.normal);
+    }
+    else if (key == "tangent")
+    {
+        ParseOverlayVec3(val, dec.tangent);
+    }
+    else if (key == "width")
+    {
+        dec.width = std::clamp(ParseOverlayFloat(val, dec.width), 1.0f, 4096.0f);
+    }
+    else if (key == "height")
+    {
+        dec.height = std::clamp(ParseOverlayFloat(val, dec.height), 1.0f, 4096.0f);
+    }
+    else if (key == "depth")
+    {
+        dec.depth = std::clamp(ParseOverlayFloat(val, dec.depth), 0.5f, 512.0f);
+    }
+    else if (key == "rotation")
+    {
+        dec.rotationDeg = ParseOverlayFloat(val, dec.rotationDeg);
+    }
+    else if (key == "normal_offset")
+    {
+        dec.normalOffset = std::clamp(ParseOverlayFloat(val, dec.normalOffset), -16.0f, 16.0f);
+    }
+}
+
+void ApplyAuthoredDecalStyleField(std::string_view key, std::string_view val,
+                                  EditorAuthoredDecal &dec)
+{
+    if (key == "name")
+    {
+        dec.name = StripYamlInlineComment(val);
+    }
+    else if (key == "texture")
+    {
+        dec.texture = StripYamlInlineComment(val);
+    }
+    else if (key == "category")
+    {
+        ParseEditorOverlayCategory(StripYamlInlineComment(val), dec.category);
+    }
+    else if (key == "opacity")
+    {
+        dec.opacity = std::clamp(ParseOverlayFloat(val, dec.opacity), 0.0f, 1.0f);
+    }
+    else if (key == "blend")
+    {
+        ParseEditorOverlayBlendMode(StripYamlInlineComment(val), dec.blendMode);
+    }
+    else if (key == "traced_pbr")
+    {
+        dec.promoteToTraced = ParseOverlayBool(val, dec.promoteToTraced);
+    }
+    else if (key == "clip_to_surface")
+    {
+        dec.clipToSurface = ParseOverlayBool(val, dec.clipToSurface);
+    }
+    else if (key == "two_sided")
+    {
+        dec.twoSided = ParseOverlayBool(val, dec.twoSided);
+    }
+    else if (key == "enabled")
+    {
+        dec.enabled = ParseOverlayBool(val, dec.enabled);
+    }
+}
+
+void ApplyAuthoredDecalField(std::string_view key, std::string_view val, EditorAuthoredDecal &dec)
+{
+    ApplyAuthoredDecalGeometryField(key, val, dec);
+    ApplyAuthoredDecalStyleField(key, val, dec);
+}
+
+enum class OverlayParseSection : uint8_t
+{
+    None = 0,
+    HiddenCategories,
+    Overrides,
+    Authored,
+};
+
+bool TrySwitchOverlayParseSection(const std::string &trimmed, OverlayParseSection &section,
+                                  EditorOverlayLevelState &outState)
+{
+    const size_t colon = trimmed.find(':');
+    if (colon == std::string::npos)
+    {
+        return false;
+    }
+    const std::string key =
+        LowercaseAscii(TrimOverlayAscii(std::string_view(trimmed).substr(0, colon)));
+    const std::string_view val = std::string_view(trimmed).substr(colon + 1u);
+    if (key == "hidden_categories")
+    {
+        section = OverlayParseSection::HiddenCategories;
+        ParseHiddenCategoriesInline(val, outState);
+    }
+    else if (key == "overrides")
+    {
+        section = OverlayParseSection::Overrides;
+    }
+    else if (key == "authored")
+    {
+        section = OverlayParseSection::Authored;
+    }
+    else
+    {
+        section = OverlayParseSection::None;
+    }
+    return true;
+}
+
+void ParseOverlaySectionItemLine(const std::string &trimmed, OverlayParseSection section,
+                                 EditorOverlayLevelState &outState)
+{
+    if (section == OverlayParseSection::HiddenCategories && trimmed.rfind("- ", 0u) == 0u)
+    {
+        EditorOverlayCategory cat = EditorOverlayCategory::Decal;
+        if (ParseEditorOverlayCategory(StripYamlInlineComment(std::string_view(trimmed).substr(2u)),
+                                       cat))
+        {
+            outState.hiddenCategories[size_t(cat)] = true;
+        }
+        return;
+    }
+
+    std::string body = trimmed;
+    if (body.rfind("- ", 0u) == 0u)
+    {
+        if (section == OverlayParseSection::Overrides)
+        {
+            outState.overrides.emplace_back();
+        }
+        else if (section == OverlayParseSection::Authored)
+        {
+            outState.authoredDecals.emplace_back();
+        }
+        body = TrimOverlayAscii(std::string_view(body).substr(2u));
+    }
+
+    const size_t colon = body.find(':');
+    if (colon == std::string::npos)
+    {
+        return;
+    }
+    const std::string key = LowercaseAscii(TrimOverlayAscii(std::string_view(body).substr(0, colon)));
+    const std::string_view val = std::string_view(body).substr(colon + 1u);
+    if (section == OverlayParseSection::Overrides && !outState.overrides.empty())
+    {
+        ApplyOverlayOverrideField(key, val, outState.overrides.back());
+    }
+    else if (section == OverlayParseSection::Authored && !outState.authoredDecals.empty())
+    {
+        ApplyAuthoredDecalField(key, val, outState.authoredDecals.back());
+    }
+}
+
+void ParseOverlaySubBlockLine(std::string_view raw, OverlayParseSection &section,
+                              EditorOverlayLevelState &outState)
+{
+    const size_t indent = LeadingOverlaySpaces(raw);
+    const std::string trimmed = TrimOverlayAscii(raw);
+    if (indent <= 4u && trimmed.rfind("- ", 0u) != 0u)
+    {
+        TrySwitchOverlayParseSection(trimmed, section, outState);
+        return;
+    }
+    ParseOverlaySectionItemLine(trimmed, section, outState);
+}
+
+void AppendOverlayTextWithNewline(std::string &dst, std::string_view suffix)
+{
+    if (suffix.empty())
+    {
+        return;
+    }
+    if (!dst.empty() && dst.back() != '\n')
+    {
+        dst += '\n';
+    }
+    dst.append(suffix);
+}
+
+bool TryExtractOverlaySubSectionKey(std::string_view lineKeepEnd, std::string &outKey)
+{
+    const std::string_view raw = StripOverlayLineEnd(lineKeepEnd);
+    if (!IsMeaningfulOverlayLine(raw) || LeadingOverlaySpaces(raw) > 2u)
+    {
+        return false;
+    }
+    const std::string t = TrimOverlayAscii(raw);
+    const size_t colon = t.find(':');
+    outKey = (colon == std::string::npos)
+                 ? std::string()
+                 : LowercaseAscii(TrimOverlayAscii(std::string_view(t).substr(0, colon)));
+    return true;
+}
+
+bool MergeOverlayLinesInRange(const std::vector<std::string_view> &lines, size_t head, size_t end,
+                              std::string_view rendered, std::string &outMerged)
+{
+    bool skipping = false;
+    bool hadBlock = false;
+    bool inserted = false;
+    std::string subKey;
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        if (i == end && !inserted)
+        {
+            AppendOverlayTextWithNewline(outMerged, rendered);
+            inserted = !rendered.empty();
+        }
+        const bool inRange = (i >= head && i < end);
+        if (inRange && TryExtractOverlaySubSectionKey(lines[i], subKey))
+        {
+            skipping = (subKey == "overlays");
+            hadBlock = hadBlock || skipping;
+            if (skipping && !inserted && !rendered.empty())
+            {
+                outMerged.append(rendered);
+                inserted = true;
+            }
+            if (skipping)
+            {
+                continue;
+            }
+        }
+        if (!(inRange && skipping))
+        {
+            outMerged.append(lines[i]);
+        }
+    }
+    if (!inserted)
+    {
+        AppendOverlayTextWithNewline(outMerged, rendered);
+    }
+    return hadBlock;
+}
+
+} // namespace
+
+const char *EditorOverlayCategoryKey(EditorOverlayCategory category)
+{
+    switch (category)
+    {
+    case EditorOverlayCategory::Signage:
+        return "signage";
+    case EditorOverlayCategory::FakeShadow:
+        return "fake_shadow";
+    case EditorOverlayCategory::FakeFlare:
+        return "fake_flare";
+    case EditorOverlayCategory::SpriteFx:
+        return "sprite_fx";
+    case EditorOverlayCategory::Decal:
+    default:
+        return "decal";
+    }
+}
+
+const char *EditorOverlayCategoryLabel(EditorOverlayCategory category)
+{
+    switch (category)
+    {
+    case EditorOverlayCategory::Signage:
+        return "Signage / Text";
+    case EditorOverlayCategory::FakeShadow:
+        return "Fake Shadow";
+    case EditorOverlayCategory::FakeFlare:
+        return "Fake Flare / Glow";
+    case EditorOverlayCategory::SpriteFx:
+        return "Sprite / FX";
+    case EditorOverlayCategory::Decal:
+    default:
+        return "Decal";
+    }
+}
+
+bool ParseEditorOverlayCategory(std::string_view text, EditorOverlayCategory &outCategory)
+{
+    const std::string low = LowercaseAscii(TrimOverlayAscii(text));
+    if (low == "decal")
+    {
+        outCategory = EditorOverlayCategory::Decal;
+        return true;
+    }
+    if (low == "signage" || low == "sign" || low == "label")
+    {
+        outCategory = EditorOverlayCategory::Signage;
+        return true;
+    }
+    if (low == "fake_shadow" || low == "shadow")
+    {
+        outCategory = EditorOverlayCategory::FakeShadow;
+        return true;
+    }
+    if (low == "fake_flare" || low == "flare")
+    {
+        outCategory = EditorOverlayCategory::FakeFlare;
+        return true;
+    }
+    if (low == "sprite_fx" || low == "sprite" || low == "fx")
+    {
+        outCategory = EditorOverlayCategory::SpriteFx;
+        return true;
+    }
+    return false;
+}
+
+const char *EditorOverlayBlendModeKey(EditorOverlayBlendMode mode)
+{
+    switch (mode)
+    {
+    case EditorOverlayBlendMode::Alpha:
+        return "alpha";
+    case EditorOverlayBlendMode::Darken:
+        return "darken";
+    case EditorOverlayBlendMode::Additive:
+        return "additive";
+    case EditorOverlayBlendMode::Cutout:
+        return "cutout";
+    case EditorOverlayBlendMode::Inherit:
+    default:
+        return "inherit";
+    }
+}
+
+const char *EditorOverlayBlendModeLabel(EditorOverlayBlendMode mode)
+{
+    switch (mode)
+    {
+    case EditorOverlayBlendMode::Alpha:
+        return "Alpha";
+    case EditorOverlayBlendMode::Darken:
+        return "Darken";
+    case EditorOverlayBlendMode::Additive:
+        return "Additive";
+    case EditorOverlayBlendMode::Cutout:
+        return "Cutout";
+    case EditorOverlayBlendMode::Inherit:
+    default:
+        return "Default";
+    }
+}
+
+bool ParseEditorOverlayBlendMode(std::string_view text, EditorOverlayBlendMode &outMode)
+{
+    const std::string low = LowercaseAscii(TrimOverlayAscii(text));
+    if (low == "inherit" || low == "default")
+    {
+        outMode = EditorOverlayBlendMode::Inherit;
+        return true;
+    }
+    if (low == "alpha")
+    {
+        outMode = EditorOverlayBlendMode::Alpha;
+        return true;
+    }
+    if (low == "darken" || low == "multiply")
+    {
+        outMode = EditorOverlayBlendMode::Darken;
+        return true;
+    }
+    if (low == "additive" || low == "add")
+    {
+        outMode = EditorOverlayBlendMode::Additive;
+        return true;
+    }
+    if (low == "cutout" || low == "alphatest")
+    {
+        outMode = EditorOverlayBlendMode::Cutout;
+        return true;
+    }
+    return false;
+}
+
+const char *EditorOverlayVisibilityKey(EditorOverlayVisibility visibility)
+{
+    switch (visibility)
+    {
+    case EditorOverlayVisibility::Visible:
+        return "visible";
+    case EditorOverlayVisibility::Hidden:
+        return "hidden";
+    case EditorOverlayVisibility::Deleted:
+        return "deleted";
+    case EditorOverlayVisibility::Inherit:
+    default:
+        return "inherit";
+    }
+}
+
+bool ParseEditorOverlayVisibility(std::string_view text, EditorOverlayVisibility &outVisibility)
+{
+    const std::string low = LowercaseAscii(TrimOverlayAscii(text));
+    if (low == "inherit")
+    {
+        outVisibility = EditorOverlayVisibility::Inherit;
+        return true;
+    }
+    if (low == "visible")
+    {
+        outVisibility = EditorOverlayVisibility::Visible;
+        return true;
+    }
+    if (low == "hidden")
+    {
+        outVisibility = EditorOverlayVisibility::Hidden;
+        return true;
+    }
+    if (low == "deleted")
+    {
+        outVisibility = EditorOverlayVisibility::Deleted;
+        return true;
+    }
+    return false;
+}
+
+bool EditorOverlayInstanceOverride::IsIdentity() const
+{
+    return visibility == EditorOverlayVisibility::Inherit && !hasCategoryOverride &&
+           std::fabs(opacity - 1.0f) < 1.0e-4f && blendMode == EditorOverlayBlendMode::Inherit &&
+           std::fabs(normalOffset) < 1.0e-4f && !promoteToTraced;
+}
+
+bool EditorOverlayLevelState::IsEmpty() const
+{
+    for (bool hidden : hiddenCategories)
+    {
+        if (hidden)
+        {
+            return false;
+        }
+    }
+    return overrides.empty() && authoredDecals.empty();
+}
+
+EditorOverlayCategory ResolveEditorOverlaySurfaceCategory(const EditorScene &scene,
+                                                          const EditorOverlaySurface &surface)
+{
+    if (surface.hasExplicitCategory || surface.category != EditorOverlayCategory::Decal)
+    {
+        return surface.category;
+    }
+    const EditorTexture *tex = FindEditorSceneTextureByName(scene, surface.shaderName);
+    if (tex != nullptr &&
+        (tex->hasOverlayCategory || tex->overlayCategory != EditorOverlayCategory::Decal))
+    {
+        return tex->overlayCategory;
+    }
+    return EditorOverlayCategory::Decal;
+}
+
+void ComputeEditorOverlaySurfaceBounds(EditorOverlaySurface &surface)
+{
+    surface.hasBounds = !surface.vertices.empty();
+    if (!surface.hasBounds)
+    {
+        std::fill_n(surface.boundsMin, 3, 0.0f);
+        std::fill_n(surface.boundsMax, 3, 0.0f);
+        std::fill_n(surface.center, 3, 0.0f);
+        surface.averageNormal[0] = 0.0f;
+        surface.averageNormal[1] = 0.0f;
+        surface.averageNormal[2] = 1.0f;
+        return;
+    }
+
+    for (int axis = 0; axis < 3; axis++)
+    {
+        surface.boundsMin[axis] = surface.vertices[0].position[axis];
+        surface.boundsMax[axis] = surface.vertices[0].position[axis];
+    }
+    for (const QrVertex &v : surface.vertices)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            surface.boundsMin[axis] = std::min(surface.boundsMin[axis], v.position[axis]);
+            surface.boundsMax[axis] = std::max(surface.boundsMax[axis], v.position[axis]);
+        }
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        surface.center[axis] = 0.5f * (surface.boundsMin[axis] + surface.boundsMax[axis]);
+    }
+
+    float nAccum[3] = {};
+    for (size_t i = 0; i + 2u < surface.indices.size(); i += 3u)
+    {
+        const uint32_t ia = surface.indices[i + 0u];
+        const uint32_t ib = surface.indices[i + 1u];
+        const uint32_t ic = surface.indices[i + 2u];
+        if (ia >= surface.vertices.size() || ib >= surface.vertices.size() ||
+            ic >= surface.vertices.size())
+        {
+            continue;
+        }
+        const float *pa = surface.vertices[ia].position;
+        const float *pb = surface.vertices[ib].position;
+        const float *pc = surface.vertices[ic].position;
+        const float e1[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
+        const float e2[3] = { pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2] };
+        float fn[3] = {};
+        CrossVec3(e1, e2, fn);
+        nAccum[0] += fn[0];
+        nAccum[1] += fn[1];
+        nAccum[2] += fn[2];
+    }
+    static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    if (!NormalizeVec3Safe(nAccum, kUp))
+    {
+        for (const QrVertex &v : surface.vertices)
+        {
+            nAccum[0] += v.normal[0];
+            nAccum[1] += v.normal[1];
+            nAccum[2] += v.normal[2];
+        }
+        NormalizeVec3Safe(nAccum, kUp);
+    }
+    std::copy_n(nAccum, 3, surface.averageNormal);
+}
+
+void SplitEditorSceneOverlayInstances(EditorScene &scene)
+{
+    if (scene.overlaySurfaces.empty())
+    {
+        return;
+    }
+
+    std::vector<EditorOverlaySurface> split;
+    split.reserve(scene.overlaySurfaces.size());
+    for (const EditorOverlaySurface &src : scene.overlaySurfaces)
+    {
+        SplitSingleOverlaySurface(scene, src, split);
+    }
+    AssignUniqueOverlayInstanceKeys(split);
+    scene.overlaySurfaces = std::move(split);
+}
+
+std::vector<int32_t> MatchEditorOverlayOverrides(
+    const EditorScene &scene, const std::vector<EditorOverlayInstanceOverride> &overrides,
+    size_t maxOverlayCount)
+{
+    const size_t count = std::min(maxOverlayCount, scene.overlaySurfaces.size());
+    std::vector<int32_t> surfaceToOverride(count, -1);
+    if (count == 0u || overrides.empty())
+    {
+        return surfaceToOverride;
+    }
+
+    std::vector<bool> overrideUsed(overrides.size(), false);
+    std::unordered_map<std::string, size_t> keyToSurface;
+    keyToSurface.reserve(count);
+    for (size_t s = 0; s < count; s++)
+    {
+        if (!scene.overlaySurfaces[s].instanceKey.empty())
+        {
+            keyToSurface.emplace(scene.overlaySurfaces[s].instanceKey, s);
+        }
+    }
+
+    for (size_t o = 0; o < overrides.size(); o++)
+    {
+        if (overrides[o].key.empty())
+        {
+            continue;
+        }
+        const auto found = keyToSurface.find(overrides[o].key);
+        if (found != keyToSurface.end() && surfaceToOverride[found->second] < 0)
+        {
+            surfaceToOverride[found->second] = int32_t(o);
+            overrideUsed[o] = true;
+        }
+    }
+
+    constexpr float kMaxFallbackDistSq = 8.0f * 8.0f;
+    for (size_t o = 0; o < overrides.size(); o++)
+    {
+        if (overrideUsed[o] || !overrides[o].hasOrigin || overrides[o].shaderName.empty())
+        {
+            continue;
+        }
+        const std::string wantShader =
+            LowercaseAscii(NormalizeEditorAssetPath(overrides[o].shaderName));
+        int32_t bestSurface = -1;
+        float bestDistSq = kMaxFallbackDistSq;
+        for (size_t s = 0; s < count; s++)
+        {
+            if (surfaceToOverride[s] >= 0)
+            {
+                continue;
+            }
+            const EditorOverlaySurface &surf = scene.overlaySurfaces[s];
+            if (LowercaseAscii(NormalizeEditorAssetPath(surf.shaderName)) != wantShader)
+            {
+                continue;
+            }
+            const float dx = surf.center[0] - overrides[o].origin[0];
+            const float dy = surf.center[1] - overrides[o].origin[1];
+            const float dz = surf.center[2] - overrides[o].origin[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= bestDistSq)
+            {
+                bestDistSq = d2;
+                bestSurface = int32_t(s);
+            }
+        }
+        if (bestSurface >= 0)
+        {
+            surfaceToOverride[size_t(bestSurface)] = int32_t(o);
+            overrideUsed[o] = true;
+        }
+    }
+
+    return surfaceToOverride;
+}
+
+EditorResolvedOverlayState ResolveEditorOverlayInstanceState(
+    const EditorScene &scene, const EditorOverlayLevelState &state, size_t instanceIndex,
+    int32_t matchedOverrideIndex)
+{
+    EditorResolvedOverlayState out;
+    if (instanceIndex >= scene.overlaySurfaces.size())
+    {
+        return out;
+    }
+
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[instanceIndex];
+    out.category = ResolveEditorOverlaySurfaceCategory(scene, surf);
+
+    int32_t ovIdx = matchedOverrideIndex;
+    if (ovIdx == -2)
+    {
+        const std::vector<int32_t> map =
+            MatchEditorOverlayOverrides(scene, state.overrides, scene.overlaySurfaces.size());
+        ovIdx = instanceIndex < map.size() ? map[instanceIndex] : -1;
+    }
+    out.overrideIndex = ovIdx;
+
+    if (ovIdx >= 0 && size_t(ovIdx) < state.overrides.size())
+    {
+        const EditorOverlayInstanceOverride &ov = state.overrides[size_t(ovIdx)];
+        if (ov.hasCategoryOverride)
+        {
+            out.category = ov.categoryOverride;
+        }
+        out.visibility = ov.visibility;
+        out.opacity = std::clamp(ov.opacity, 0.0f, 1.0f);
+        out.blendMode = ov.blendMode;
+        out.normalOffset = ov.normalOffset;
+        out.promoteToTraced = ov.promoteToTraced;
+    }
+
+    switch (out.visibility)
+    {
+    case EditorOverlayVisibility::Visible:
+        out.effectiveVisible = true;
+        break;
+    case EditorOverlayVisibility::Hidden:
+    case EditorOverlayVisibility::Deleted:
+        out.effectiveVisible = false;
+        break;
+    case EditorOverlayVisibility::Inherit:
+    default:
+        out.effectiveVisible = !state.hiddenCategories[size_t(out.category)];
+        break;
+    }
+    return out;
+}
+
+EditorOverlayInstanceOverride &GetOrCreateEditorOverlayOverride(const EditorScene &scene,
+                                                                EditorOverlayLevelState &state,
+                                                                size_t instanceIndex)
+{
+    const std::vector<int32_t> map =
+        MatchEditorOverlayOverrides(scene, state.overrides, scene.overlaySurfaces.size());
+    if (instanceIndex < map.size() && map[instanceIndex] >= 0 &&
+        size_t(map[instanceIndex]) < state.overrides.size())
+    {
+        return state.overrides[size_t(map[instanceIndex])];
+    }
+
+    state.overrides.emplace_back();
+    EditorOverlayInstanceOverride &ov = state.overrides.back();
+    if (instanceIndex < scene.overlaySurfaces.size())
+    {
+        const EditorOverlaySurface &surf = scene.overlaySurfaces[instanceIndex];
+        ov.key = surf.instanceKey;
+        ov.shaderName = surf.shaderName;
+        std::copy_n(surf.center, 3, ov.origin);
+        ov.hasOrigin = true;
+    }
+    return ov;
+}
+
+void PruneIdentityOverlayOverrides(EditorOverlayLevelState &state)
+{
+    state.overrides.erase(
+        std::remove_if(state.overrides.begin(), state.overrides.end(),
+                       [](const EditorOverlayInstanceOverride &ov) { return ov.IsIdentity(); }),
+        state.overrides.end());
+}
+
+void ComputeDefaultDecalTangent(const float normal[3], const float cameraRight[3],
+                                float outTangent[3])
+{
+    float n[3] = { normal[0], normal[1], normal[2] };
+    static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    NormalizeVec3Safe(n, kUp);
+
+    if (std::fabs(n[2]) < 0.9f)
+    {
+        CrossVec3(kUp, n, outTangent);
+        static constexpr float kX[3] = { 1.0f, 0.0f, 0.0f };
+        NormalizeVec3Safe(outTangent, kX);
+        return;
+    }
+
+    float hint[3] = { 1.0f, 0.0f, 0.0f };
+    if (cameraRight != nullptr)
+    {
+        std::copy_n(cameraRight, 3, hint);
+    }
+    const float proj = DotVec3(hint, n);
+    outTangent[0] = hint[0] - proj * n[0];
+    outTangent[1] = hint[1] - proj * n[1];
+    outTangent[2] = hint[2] - proj * n[2];
+    static constexpr float kFallback[3] = { 0.0f, 1.0f, 0.0f };
+    if (!NormalizeVec3Safe(outTangent, kFallback))
+    {
+        CrossVec3(kFallback, n, outTangent);
+        static constexpr float kX[3] = { 1.0f, 0.0f, 0.0f };
+        NormalizeVec3Safe(outTangent, kX);
+    }
+}
+
+void BuildEditorAuthoredDecalBasis(const float normal[3], const float tangentHint[3],
+                                   float rotationDeg, float outU[3], float outV[3], float outN[3])
+{
+    static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    std::copy_n(normal, 3, outN);
+    NormalizeVec3Safe(outN, kUp);
+
+    float u0[3] = {};
+    if (tangentHint != nullptr)
+    {
+        const float proj = DotVec3(tangentHint, outN);
+        u0[0] = tangentHint[0] - proj * outN[0];
+        u0[1] = tangentHint[1] - proj * outN[1];
+        u0[2] = tangentHint[2] - proj * outN[2];
+    }
+    if (DotVec3(u0, u0) <= 1.0e-6f)
+    {
+        ComputeDefaultDecalTangent(outN, nullptr, u0);
+    }
+    else
+    {
+        static constexpr float kX[3] = { 1.0f, 0.0f, 0.0f };
+        NormalizeVec3Safe(u0, kX);
+    }
+
+    float v0[3] = {};
+    CrossVec3(outN, u0, v0);
+    static constexpr float kY[3] = { 0.0f, 1.0f, 0.0f };
+    NormalizeVec3Safe(v0, kY);
+
+    const float rad = rotationDeg * (kOverlaySplitPi / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outU[axis] = c * u0[axis] + s * v0[axis];
+        outV[axis] = -s * u0[axis] + c * v0[axis];
+    }
+}
+
+namespace
+{
+
+void ClipSurfaceIntoDecal(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                          const DecalBasisVectors &basis, const EditorSurface &surf,
+                          const float prismMin[3], const float prismMax[3],
+                          EditorAuthoredDecalMesh &outMesh)
+{
+    if (surf.isOverlayOnly ||
+        (surf.kind != EditorSurfaceKind::Opaque && surf.kind != EditorSurfaceKind::Fence))
+    {
+        return;
+    }
+    for (size_t i = 0; i + 2u < surf.indices.size(); i += 3u)
+    {
+        const uint32_t ia = surf.indices[i + 0u];
+        const uint32_t ib = surf.indices[i + 1u];
+        const uint32_t ic = surf.indices[i + 2u];
+        if (ia >= surf.vertices.size() || ib >= surf.vertices.size() || ic >= surf.vertices.size())
+        {
+            continue;
+        }
+        const QrVertex &va = surf.vertices[ia];
+        const QrVertex &vb = surf.vertices[ib];
+        const QrVertex &vc = surf.vertices[ic];
+        bool outside = false;
+        for (int axis = 0; axis < 3 && !outside; axis++)
+        {
+            const float triMin =
+                std::min({ va.position[axis], vb.position[axis], vc.position[axis] });
+            const float triMax =
+                std::max({ va.position[axis], vb.position[axis], vc.position[axis] });
+            outside = triMax < prismMin[axis] || triMin > prismMax[axis];
+        }
+        if (!outside)
+        {
+            ClipWorldTriangleIntoDecal(scene, decal, basis, va, vb, vc, outMesh);
+        }
+    }
+}
+
+void ClipWorldSurfacesIntoDecal(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                                const DecalBasisVectors &basis, EditorAuthoredDecalMesh &outMesh)
+{
+    if (!decal.clipToSurface || scene.surfaces.empty())
+    {
+        return;
+    }
+    float prismMin[3] = {};
+    float prismMax[3] = {};
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float ext = std::fabs(basis.u[axis]) * basis.halfW +
+                          std::fabs(basis.v[axis]) * basis.halfH +
+                          std::fabs(basis.n[axis]) * basis.depth + 1.0f;
+        prismMin[axis] = decal.origin[axis] - ext;
+        prismMax[axis] = decal.origin[axis] + ext;
+    }
+    for (const EditorSurface &surf : scene.surfaces)
+    {
+        ClipSurfaceIntoDecal(scene, decal, basis, surf, prismMin, prismMax, outMesh);
+    }
+}
+
+void PickMapOverlayInstances(const EditorScene &scene, const EditorOverlayLevelState &state,
+                             const float origin[3], const float direction[3],
+                             const EditorOverlayPickOptions &options, EditorOverlayPickResult &best)
+{
+    const size_t mapCount = std::min(options.mapOverlayCount, scene.overlaySurfaces.size());
+    const std::vector<int32_t> overrideMap =
+        MatchEditorOverlayOverrides(scene, state.overrides, mapCount);
+    for (size_t i = 0; i < mapCount; i++)
+    {
+        const EditorOverlaySurface &surf = scene.overlaySurfaces[i];
+        const int32_t matchedOv = (i < overrideMap.size()) ? overrideMap[i] : -1;
+        const EditorResolvedOverlayState resolved =
+            ResolveEditorOverlayInstanceState(scene, state, i, matchedOv);
+        if (!options.includeHidden && !resolved.effectiveVisible)
+        {
+            continue;
+        }
+        if (surf.hasBounds && !RayIntersectsPaddedAabb(origin, direction, surf.boundsMin,
+                                                      surf.boundsMax, 1.5f))
+        {
+            continue;
+        }
+        float dist = 0.0f;
+        float normal[3] = { 0.0f, 0.0f, 1.0f };
+        bool hit = PickOverlayMesh(surf.vertices, surf.indices, origin, direction, dist, normal);
+        if (!hit && (surf.autoSprite || surf.autoSprite2) && surf.hasBounds)
+        {
+            const float radius = std::clamp(
+                0.5f * std::max({ surf.boundsMax[0] - surf.boundsMin[0],
+                                  surf.boundsMax[1] - surf.boundsMin[1],
+                                  surf.boundsMax[2] - surf.boundsMin[2] }),
+                4.0f, 24.0f);
+            hit = RayIntersectsSphere(origin, direction, surf.center, radius, dist);
+            std::copy_n(surf.averageNormal, 3, normal);
+        }
+        if (hit && (!best.hit || dist < best.distance))
+        {
+            best.hit = true;
+            best.isAuthored = false;
+            best.index = int32_t(i);
+            best.distance = dist;
+            std::copy_n(normal, 3, best.normal);
+        }
+    }
+}
+
+void PickAuthoredDecalInstances(const EditorScene &scene, const EditorOverlayLevelState &state,
+                                const std::vector<EditorAuthoredDecalMesh> &authoredMeshes,
+                                const float origin[3], const float direction[3],
+                                const EditorOverlayPickOptions &options,
+                                EditorOverlayPickResult &best)
+{
+    for (size_t i = 0; i < state.authoredDecals.size(); i++)
+    {
+        const EditorAuthoredDecal &decal = state.authoredDecals[i];
+        if (!options.includeHidden && !decal.enabled)
+        {
+            continue;
+        }
+        EditorAuthoredDecalMesh localMesh;
+        const EditorAuthoredDecalMesh *meshPtr =
+            (i < authoredMeshes.size() && authoredMeshes[i].valid) ? &authoredMeshes[i] : nullptr;
+        if (meshPtr == nullptr)
+        {
+            BuildEditorAuthoredDecalMesh(scene, decal, localMesh);
+            meshPtr = &localMesh;
+        }
+        if (!meshPtr->valid || !RayIntersectsPaddedAabb(origin, direction, meshPtr->boundsMin,
+                                                         meshPtr->boundsMax, 1.5f))
+        {
+            continue;
+        }
+        float dist = 0.0f;
+        float normal[3] = { 0.0f, 0.0f, 1.0f };
+        if (PickOverlayMesh(meshPtr->vertices, meshPtr->indices, origin, direction, dist,
+                            normal) &&
+            (!best.hit || dist < best.distance))
+        {
+            best.hit = true;
+            best.isAuthored = true;
+            best.index = int32_t(i);
+            best.distance = dist;
+            std::copy_n(normal, 3, best.normal);
+        }
+    }
+}
+
+void CollectMarqueeMapOverlays(const LightProjectionCamera &cam, const MarqueeRect &rect,
+                              const EditorScene &scene, const EditorOverlayLevelState &state,
+                              const EditorOverlayMarqueeQuery &query,
+                              std::vector<int32_t> &outIndices)
+{
+    const size_t mapCount = std::min(query.mapOverlayCount, scene.overlaySurfaces.size());
+    const std::vector<int32_t> overrideMap =
+        MatchEditorOverlayOverrides(scene, state.overrides, mapCount);
+    for (size_t i = 0; i < mapCount; i++)
+    {
+        const EditorOverlaySurface &surf = scene.overlaySurfaces[i];
+        if (!surf.hasBounds)
+        {
+            continue;
+        }
+        const int32_t matchedOv = (i < overrideMap.size()) ? overrideMap[i] : -1;
+        const EditorResolvedOverlayState resolved =
+            ResolveEditorOverlayInstanceState(scene, state, i, matchedOv);
+        if (!query.includeHidden && !resolved.effectiveVisible)
+        {
+            continue;
+        }
+        if (query.categoryFilter >= 0 && int32_t(resolved.category) != query.categoryFilter)
+        {
+            continue;
+        }
+        if (IsOverlayAabbVisibleInMarquee(cam, rect, surf.boundsMin, surf.boundsMax))
+        {
+            outIndices.push_back(int32_t(i));
+        }
+    }
+}
+
+void CollectMarqueeAuthoredDecals(const LightProjectionCamera &cam, const MarqueeRect &rect,
+                                  const EditorScene &scene, const EditorOverlayLevelState &state,
+                                  const std::vector<EditorAuthoredDecalMesh> &authoredMeshes,
+                                  const EditorOverlayMarqueeQuery &query,
+                                  std::vector<int32_t> &outIndices)
+{
+    for (size_t i = 0; i < state.authoredDecals.size(); i++)
+    {
+        const EditorAuthoredDecal &decal = state.authoredDecals[i];
+        if (!query.includeHidden && !decal.enabled)
+        {
+            continue;
+        }
+        if (query.categoryFilter >= 0 && int32_t(decal.category) != query.categoryFilter)
+        {
+            continue;
+        }
+        EditorAuthoredDecalMesh localMesh;
+        const EditorAuthoredDecalMesh *meshPtr =
+            (i < authoredMeshes.size() && authoredMeshes[i].valid) ? &authoredMeshes[i] : nullptr;
+        if (meshPtr == nullptr)
+        {
+            BuildEditorAuthoredDecalMesh(scene, decal, localMesh);
+            meshPtr = &localMesh;
+        }
+        if (meshPtr->valid &&
+            IsOverlayAabbVisibleInMarquee(cam, rect, meshPtr->boundsMin, meshPtr->boundsMax))
+        {
+            outIndices.push_back(int32_t(i));
+        }
+    }
+}
+
+void RenderHiddenCategoriesYaml(const EditorOverlayLevelState &state, std::string &out)
+{
+    std::string hiddenList;
+    for (size_t c = 0; c < size_t(EditorOverlayCategory::Count); c++)
+    {
+        if (state.hiddenCategories[c])
+        {
+            if (!hiddenList.empty())
+            {
+                hiddenList += ", ";
+            }
+            hiddenList += EditorOverlayCategoryKey(static_cast<EditorOverlayCategory>(c));
+        }
+    }
+    if (!hiddenList.empty())
+    {
+        out += "    hidden_categories: [" + hiddenList + "]\n";
+    }
+}
+
+void RenderOverlayOverridesYaml(const EditorOverlayLevelState &state, std::string &out)
+{
+    const bool anyOverride = std::any_of(state.overrides.begin(), state.overrides.end(),
+                                         [](const EditorOverlayInstanceOverride &ov) {
+                                             return !ov.IsIdentity();
+                                         });
+    if (!anyOverride)
+    {
+        return;
+    }
+    out += "    overrides:\n";
+    for (const EditorOverlayInstanceOverride &ov : state.overrides)
+    {
+        if (ov.IsIdentity())
+        {
+            continue;
+        }
+        out += "      - key: " + QuoteOverlayYamlString(ov.key) + "\n";
+        if (!ov.shaderName.empty())
+        {
+            out += "        shader: " + QuoteOverlayYamlString(ov.shaderName) + "\n";
+        }
+        if (ov.hasOrigin)
+        {
+            out += "        origin: " + FormatOverlayVec3(ov.origin) + "\n";
+        }
+        if (ov.visibility != EditorOverlayVisibility::Inherit)
+        {
+            out += "        visibility: " +
+                   std::string(EditorOverlayVisibilityKey(ov.visibility)) + "\n";
+        }
+        if (ov.hasCategoryOverride)
+        {
+            out += "        category: " +
+                   std::string(EditorOverlayCategoryKey(ov.categoryOverride)) + "\n";
+        }
+        if (std::fabs(ov.opacity - 1.0f) >= 1.0e-4f)
+        {
+            out += "        opacity: " + FormatOverlayFloat(ov.opacity) + "\n";
+        }
+        if (ov.blendMode != EditorOverlayBlendMode::Inherit)
+        {
+            out += "        blend: " + std::string(EditorOverlayBlendModeKey(ov.blendMode)) + "\n";
+        }
+        if (std::fabs(ov.normalOffset) >= 1.0e-4f)
+        {
+            out += "        normal_offset: " + FormatOverlayFloat(ov.normalOffset) + "\n";
+        }
+        if (ov.promoteToTraced)
+        {
+            out += "        traced_pbr: true\n";
+        }
+    }
+}
+
+void RenderAuthoredDecalsYaml(const EditorOverlayLevelState &state, std::string &out)
+{
+    if (state.authoredDecals.empty())
+    {
+        return;
+    }
+    out += "    authored:\n";
+    for (const EditorAuthoredDecal &dec : state.authoredDecals)
+    {
+        out += "      - name: " + QuoteOverlayYamlString(dec.name) + "\n";
+        out += "        texture: " + QuoteOverlayYamlString(dec.texture) + "\n";
+        out += "        category: " + std::string(EditorOverlayCategoryKey(dec.category)) + "\n";
+        out += "        origin: " + FormatOverlayVec3(dec.origin) + "\n";
+        out += "        normal: " + FormatOverlayVec3(dec.normal) + "\n";
+        out += "        tangent: " + FormatOverlayVec3(dec.tangent) + "\n";
+        out += "        width: " + FormatOverlayFloat(dec.width) + "\n";
+        out += "        height: " + FormatOverlayFloat(dec.height) + "\n";
+        out += "        depth: " + FormatOverlayFloat(dec.depth) + "\n";
+        if (std::fabs(dec.rotationDeg) >= 1.0e-4f)
+        {
+            out += "        rotation: " + FormatOverlayFloat(dec.rotationDeg) + "\n";
+        }
+        if (std::fabs(dec.opacity - 1.0f) >= 1.0e-4f)
+        {
+            out += "        opacity: " + FormatOverlayFloat(dec.opacity) + "\n";
+        }
+        out += "        blend: " + std::string(EditorOverlayBlendModeKey(dec.blendMode)) + "\n";
+        if (std::fabs(dec.normalOffset - 0.35f) >= 1.0e-4f)
+        {
+            out += "        normal_offset: " + FormatOverlayFloat(dec.normalOffset) + "\n";
+        }
+        if (dec.promoteToTraced)
+        {
+            out += "        traced_pbr: true\n";
+        }
+        if (!dec.clipToSurface)
+        {
+            out += "        clip_to_surface: false\n";
+        }
+        if (dec.twoSided)
+        {
+            out += "        two_sided: true\n";
+        }
+        if (!dec.enabled)
+        {
+            out += "        enabled: false\n";
+        }
+    }
+}
+
+} // namespace
+
+void BuildEditorAuthoredDecalMesh(const EditorScene &scene, const EditorAuthoredDecal &decal,
+                                  EditorAuthoredDecalMesh &outMesh)
+{
+    outMesh = {};
+    DecalBasisVectors basis;
+    BuildEditorAuthoredDecalBasis(decal.normal, decal.tangent, decal.rotationDeg, basis.u, basis.v,
+                                  basis.n);
+    basis.halfW = std::max(0.5f, decal.width * 0.5f);
+    basis.halfH = std::max(0.5f, decal.height * 0.5f);
+    basis.depth = std::max(0.5f, decal.depth);
+
+    ClipWorldSurfacesIntoDecal(scene, decal, basis, outMesh);
+
+    if (outMesh.vertices.empty() || outMesh.indices.empty())
+    {
+        outMesh.vertices.clear();
+        outMesh.indices.clear();
+        AppendFallbackDecalQuad(scene, decal, basis, outMesh);
+    }
+
+    FinalizeDecalMeshBounds(outMesh, decal.twoSided);
+}
+
+EditorOverlayPickResult PickEditorOverlayInstance(
+    const EditorScene &scene, const EditorOverlayLevelState &state,
+    const std::vector<EditorAuthoredDecalMesh> &authoredMeshes, const float origin[3],
+    const float direction[3], const EditorOverlayPickOptions &options)
+{
+    EditorOverlayPickResult best;
+    PickMapOverlayInstances(scene, state, origin, direction, options, best);
+    PickAuthoredDecalInstances(scene, state, authoredMeshes, origin, direction, options, best);
+    if (best.hit)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            best.point[axis] = origin[axis] + direction[axis] * best.distance;
+        }
+    }
+    return best;
+}
+
+EditorOverlayMarqueeResult SelectVisibleOverlaysInMarquee(
+    const LightProjectionCamera &cam, const EditorScene &scene,
+    const EditorOverlayLevelState &state,
+    const std::vector<EditorAuthoredDecalMesh> &authoredMeshes,
+    const EditorOverlayMarqueeQuery &query)
+{
+    EditorOverlayMarqueeResult result;
+    const MarqueeRect rect =
+        NormalizeMarqueeRect(query.startX, query.startY, query.endX, query.endY);
+    CollectMarqueeMapOverlays(cam, rect, scene, state, query, result.mapIndices);
+    CollectMarqueeAuthoredDecals(cam, rect, scene, state, authoredMeshes, query,
+                                 result.authoredIndices);
+    if (query.additive)
+    {
+        result.mapIndices = MergeSortedUniqueIndices(query.existingMap, result.mapIndices);
+        result.authoredIndices =
+            MergeSortedUniqueIndices(query.existingAuthored, result.authoredIndices);
+    }
+    return result;
+}
+
+void ReadEditorLevelOverlaysYaml(std::string_view yamlText, const std::string &levelKey,
+                                 EditorOverlayLevelState &outState, bool &outHasBlock)
+{
+    outState = {};
+    outHasBlock = false;
+    const std::vector<std::string_view> lines = SplitOverlayLinesKeepEnd(yamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindOverlayLevelRange(lines, levelKey, head, end))
+    {
+        return;
+    }
+
+    bool active = false;
+    OverlayParseSection section = OverlayParseSection::None;
+    for (size_t i = head; i < end; i++)
+    {
+        const std::string_view raw = StripOverlayLineEnd(lines[i]);
+        if (!IsMeaningfulOverlayLine(raw))
+        {
+            continue;
+        }
+        if (LeadingOverlaySpaces(raw) <= 2u)
+        {
+            const std::string trimmed = TrimOverlayAscii(raw);
+            const size_t colon = trimmed.find(':');
+            const std::string key =
+                (colon == std::string::npos)
+                    ? std::string()
+                    : LowercaseAscii(TrimOverlayAscii(std::string_view(trimmed).substr(0, colon)));
+            active = (key == "overlays");
+            section = OverlayParseSection::None;
+            if (active)
+            {
+                outHasBlock = true;
+                const std::string inlineVal =
+                    TrimOverlayAscii(std::string_view(trimmed).substr(colon + 1u));
+                if (inlineVal == "{}" || inlineVal == "[]")
+                {
+                    active = false;
+                }
+            }
+            continue;
+        }
+        if (active)
+        {
+            ParseOverlaySubBlockLine(raw, section, outState);
+        }
+    }
+}
+
+std::string RenderEditorLevelOverlaysYaml(const EditorOverlayLevelState &state)
+{
+    if (state.IsEmpty())
+    {
+        return {};
+    }
+
+    std::string out = "  overlays:\n";
+    RenderHiddenCategoriesYaml(state, out);
+    RenderOverlayOverridesYaml(state, out);
+    RenderAuthoredDecalsYaml(state, out);
+    return out;
+}
+
+void MergeEditorLevelOverlaysYaml(std::string &ioYamlText, const std::string &levelKey,
+                                  const EditorOverlayLevelState &state)
+{
+    const std::string rendered = RenderEditorLevelOverlaysYaml(state);
+    const std::vector<std::string_view> lines = SplitOverlayLinesKeepEnd(ioYamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindOverlayLevelRange(lines, levelKey, head, end))
+    {
+        if (!rendered.empty())
+        {
+            AppendOverlayTextWithNewline(ioYamlText, levelKey + ":\n" + rendered);
+        }
+        return;
+    }
+
+    std::string merged;
+    merged.reserve(ioYamlText.size() + rendered.size() + 32u);
+    const bool hadBlock = MergeOverlayLinesInRange(lines, head, end, rendered, merged);
+    if (hadBlock || !rendered.empty())
+    {
+        ioYamlText = std::move(merged);
     }
 }

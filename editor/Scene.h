@@ -90,6 +90,26 @@ enum class EditorAlphaGen : uint8_t
     LightingSpecular,
 };
 
+enum class EditorOverlayCategory : uint8_t
+{
+    Decal = 0,      // Regular decal (stains, dirt, cracks, wall wear) — default
+    Signage = 1,    // Signs, labels, posters, text decals, logos
+    FakeShadow = 2, // Fake baked/projected shadow or ambient darkening quad
+    FakeFlare = 3,  // Fake light flare, glow, corona, halo card
+    SpriteFx = 4,   // Sprite / animated effect / beam / volumetric card
+    Count = 5,
+};
+
+enum class EditorOverlayBlendMode : uint8_t
+{
+    Inherit = 0,  // Keep original shader stage blend / alpha-test state
+    Alpha = 1,    // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Darken = 2,   // ZERO / ONE_MINUS_SRC_COLOR (darken / multiply)
+    Additive = 3, // SRC_ALPHA / ONE
+    Cutout = 4,   // ALPHA_TEST without blend
+    Count = 5,
+};
+
 struct EditorOverlayStage
 {
     std::string map;
@@ -159,6 +179,8 @@ struct EditorTexture
     float deformFrequency = 0.0f;
     float deformAmplitude = 0.0f;
     std::vector<EditorOverlayStage> shaderStages;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorCameraBasis
@@ -229,6 +251,15 @@ struct EditorOverlaySurface
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory category = EditorOverlayCategory::Decal;
+    bool hasExplicitCategory = false;
+    std::string instanceTag;
+    std::string instanceKey;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float center[3] = {};
+    float averageNormal[3] = { 0.0f, 0.0f, 1.0f };
+    bool hasBounds = false;
 };
 
 struct EditorLight
@@ -463,6 +494,8 @@ struct EditorPreviewModelSection
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorPreviewModelSkinPreset

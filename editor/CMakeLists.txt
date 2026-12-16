@@ -41,6 +41,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorDismember.cpp
     EditorFieldCatalog.cpp
     EditorGui.cpp
+    EditorOverlayPanel.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
     EditorPanels.cpp

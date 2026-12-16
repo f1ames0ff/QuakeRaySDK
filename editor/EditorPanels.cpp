@@ -2854,6 +2854,7 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineVectorFields = m_runtime.vectorFields;
     m_physics.baselinePresets = m_physics.activePresets;
     m_baselineDecorations = m_runtime.decorations;
+    m_baselineOverlayState = m_runtime.overlayState;
 }
 
 bool EditorApp::HasUnsavedEditorChanges() const
@@ -2897,6 +2898,10 @@ void EditorApp::InitEditorSessionMode()
         {
             m_materialTab = resolved.tabIndex;
         }
+        else if (resolved.mode == EditorMode::Overlays)
+        {
+            m_overlaysTab = resolved.tabIndex;
+        }
     }
     SetCursorMode(true);
 }
@@ -2911,6 +2916,7 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_effectPlacing = false;
     m_physics.clickToCutMode = false;
     m_decorPlacing = false;
+    m_overlayPlacing = false;
     FinishEffectGizmoDrag(false);
     FinishParticleGizmoDrag(false);
     FinishPhysicsGizmoDrag(false);
@@ -2921,6 +2927,8 @@ void EditorApp::StartEditorMode(EditorMode mode)
     }
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
     if (m_sceneLoaded && m_decorationsChanged)
     {
         m_decorationsChanged = false;
@@ -2929,6 +2937,15 @@ void EditorApp::StartEditorMode(EditorMode mode)
                                                  &m_baseMaterialsDocument);
         SyncNewDecorationMaterialsToBaseline();
         m_materialsChanged = true;
+    }
+    if (m_sceneLoaded && m_overlaysChanged)
+    {
+        m_overlaysChanged = false;
+        if (m_overlaysNeedStaticReupload)
+        {
+            m_overlaysNeedStaticReupload = false;
+            m_materialsChanged = true;
+        }
     }
     if (m_sceneLoaded && m_materialsChanged)
     {
@@ -2952,11 +2969,14 @@ void EditorApp::BackToChooser()
     m_placingSun = false;
     m_effectPlacing = false;
     m_decorPlacing = false;
+    m_overlayPlacing = false;
     FinishEffectGizmoDrag(false);
     FinishParticleGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
     m_choosingMode = true;
     SetCursorMode(true);
 }
@@ -2988,7 +3008,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         return true;
     }
     if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing ||
-        m_physics.clickToCutMode || m_decorPlacing)
+        m_physics.clickToCutMode || m_decorPlacing || m_overlayPlacing)
     {
         if (m_placingSun)
         {
@@ -3000,6 +3020,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         m_effectPlacing = false;
         m_physics.clickToCutMode = false;
         m_decorPlacing = false;
+        m_overlayPlacing = false;
         SetCursorMode(true);
         return true;
     }
@@ -3020,7 +3041,8 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     }
     if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
         m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-        m_decorGizmoDragging || m_decorGrabDragging)
+        m_decorGizmoDragging || m_decorGrabDragging || m_overlayGizmoDragging ||
+        m_overlayGrabDragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
@@ -3030,10 +3052,13 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
         FinishPhysicsGizmoDrag(false);
         FinishDecorationGizmoDrag(false);
         FinishDecorationGrab(false);
+        FinishOverlayGizmoDrag(false);
+        FinishOverlayGrab(false);
     }
     else if (!m_textureBrowserMaterial.empty())
     {
         m_textureBrowserMaterial.clear();
+        m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     }
     else if (m_sessionPrompt != 0 || m_resetPrompt != 0 || m_regenPrompt != 0)
     {
@@ -3179,6 +3204,7 @@ void EditorApp::HandleLightModePick(const float direction[3], float surfaceDista
 
 void EditorApp::OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot)
 {
+    m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     m_textureBrowserSlot = slot;
     m_textureBrowserMaterial = materialName;
     m_textureBrowserRequested = true;
@@ -3734,6 +3760,7 @@ void EditorApp::DrawModeMenu()
         { "Effects & VFX", EditorMode::Effects },
         { "Physics Editor", EditorMode::Physics },
         { "Models Editor", EditorMode::Decorations },
+        { "Decals & Overlays", EditorMode::Overlays },
     };
     for (const ModeMenuEntry &entry : kEntries)
     {
@@ -4265,6 +4292,10 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawDecorationsEditorPanel();
         }
+        else if (m_editorMode == EditorMode::Overlays)
+        {
+            DrawOverlaysEditorPanel();
+        }
         else
         {
             DrawEffectsEditorPanel();
@@ -4284,8 +4315,8 @@ void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
     static constexpr const char *kButtons[] = {
-        "Material Editor", "Light Editor", "Effects & VFX",
-        "Physics Editor",  "Models Editor", "Exit",
+        "Material Editor",  "Light Editor", "Effects & VFX", "Physics Editor",
+        "Models Editor",    "Decals & Overlays", "Exit",
     };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
@@ -4293,11 +4324,12 @@ void EditorApp::DrawModeChooser()
         "Author 3D heat haze volumes, sprite/GPU particle emitters, vector fields, burst presets, and post-processing.",
         "Author bounded dismemberment cut planes and preview ragdoll piece separation.",
         "Place custom 3D models & props, animate natively, and link lights (qray.models.yaml).",
+        "Filter and hide/delete individual decals, signage, fake shadows/flares, adjust blending, or place new decals.",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 6);
+        kButtons, kDescs, 7);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -4319,6 +4351,10 @@ void EditorApp::DrawModeChooser()
         StartEditorMode(EditorMode::Decorations);
     }
     else if (choice == 5)
+    {
+        StartEditorMode(EditorMode::Overlays);
+    }
+    else if (choice == 6)
     {
         RequestEditorExit();
     }
@@ -5712,6 +5748,35 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         params, base, hasBaseModEntry ? &baseModParams : nullptr, inheritedFromBaseMod);
     edited |= DrawMaterialEditorShaderStages(matName, params);
     const EditorTexture *matTex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
+    if (matTex != nullptr && matTex->isNonTracedOverlay)
+    {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Overlay Category: %s",
+                            EditorOverlayCategoryLabel(matTex->overlayCategory));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Manage in Decals & Overlays"))
+        {
+            const size_t copyLen = std::min(matName.size(), sizeof(m_overlaySearch) - 1u);
+            std::memcpy(m_overlaySearch, matName.data(), copyLen);
+            m_overlaySearch[copyLen] = '\0';
+            m_overlayCategoryFilter = -1;
+            m_selectedOverlay = -1;
+            m_selectedOverlays.clear();
+            const size_t baseCount = m_runtime.BaseOverlaySurfaceCount();
+            for (size_t i = 0; i < baseCount; i++)
+            {
+                if (m_scene.overlaySurfaces[i].shaderName == matName)
+                {
+                    m_selectedOverlay = int32_t(i);
+                    m_selectedOverlays.push_back(int32_t(i));
+                    break;
+                }
+            }
+            m_overlaysTab = 0;
+            StartEditorMode(EditorMode::Overlays);
+            return;
+        }
+    }
     const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
     edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
     edited |= DrawMaterialParticleMediumSection(

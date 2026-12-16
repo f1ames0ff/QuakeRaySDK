@@ -927,13 +927,13 @@ bool LoadNextEditorScene(const std::string &path, const EditorAssetSource &asset
 {
     const EditorSceneLoadOptions options{ &assets, multiplayerMode };
     std::error_code ec;
+    bool ok = false;
 
     if (std::filesystem::is_regular_file(path, ec))
     {
-        return LoadEditorScene(path, palette, outScene, error, options);
+        ok = LoadEditorScene(path, palette, outScene, error, options);
     }
-
-    if (FileExtensionLower(path) == ".bsp")
+    else if (FileExtensionLower(path) == ".bsp")
     {
         std::vector<uint8_t> bytes;
 
@@ -943,10 +943,18 @@ bool LoadNextEditorScene(const std::string &path, const EditorAssetSource &asset
             return false;
         }
 
-        return LoadEditorSceneBspMemory(bytes, path, palette, outScene, error, options);
+        ok = LoadEditorSceneBspMemory(bytes, path, palette, outScene, error, options);
+    }
+    else
+    {
+        ok = LoadEditorScene(path, palette, outScene, error, options);
     }
 
-    return LoadEditorScene(path, palette, outScene, error, options);
+    if (ok)
+    {
+        SplitEditorSceneOverlayInstances(outScene);
+    }
+    return ok;
 }
 
 std::filesystem::path CanonicalOrLexicalPath(const std::filesystem::path &path)
@@ -1900,7 +1908,8 @@ void EditorApp::DestroyOverlayMaterials()
 void EditorApp::UploadOverlayGeometry(float timeSeconds)
 {
     if (m_instance == nullptr ||
-        (m_scene.overlaySurfaces.empty() && !m_runtime.HasForceRasterizedSurfaces()))
+        (m_scene.overlaySurfaces.empty() && !m_runtime.HasForceRasterizedSurfaces() &&
+         m_runtime.overlayState.authoredDecals.empty()))
     {
         return;
     }
@@ -2153,6 +2162,8 @@ void EditorApp::UnloadSceneResources()
     FinishLocalVolumeGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
     CancelMarqueeSelection();
     ClearSelection();
     m_hoverSurface = -1;
@@ -2172,6 +2183,12 @@ void EditorApp::UnloadSceneResources()
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
     m_decorationsChanged = false;
+    m_runtime.ClearOverlayRuntimeState();
+    ClearOverlayModeTransientState();
+    m_overlaysChanged = false;
+    m_overlaysNeedStaticReupload = false;
+    m_baselineOverlayState = EditorOverlayLevelState{};
+    m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
     m_selectedParticleEmitter = -1;
@@ -2244,6 +2261,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
 
     UnloadSceneResources();
     m_scene = std::move(nextScene);
+    m_runtime.CaptureBaseSceneCounts();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
                                                  m_modelsOverride, m_gamePath, m_scenePath);
 
@@ -2702,6 +2720,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         }
         UpdateLightGrab();
         UpdateDecorationGrab();
+        UpdateOverlayGrab();
         UploadSun();
         UploadLights();
         UploadEmissiveLights();
@@ -2772,13 +2791,56 @@ std::vector<int32_t> FilterValidUndoIndices(const std::vector<int32_t> &indices,
     return out;
 }
 
+bool OverlayStateUsesTracedPromotion(const EditorOverlayLevelState &state)
+{
+    for (const EditorOverlayInstanceOverride &ov : state.overrides)
+    {
+        if (ov.promoteToTraced)
+        {
+            return true;
+        }
+    }
+    for (const EditorAuthoredDecal &decal : state.authoredDecals)
+    {
+        if (decal.promoteToTraced)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AnyOverlaySurfaceMaterialPromotesToTraced(const EditorScene &scene,
+                                              const EditorMaterialTable &materials)
+{
+    for (const EditorOverlaySurface &surf : scene.overlaySurfaces)
+    {
+        const int32_t idx = materials.IndexOf(surf.shaderName);
+        if (idx >= 0 && EditorMaterialPromotesOverlayToTraced(materials.At(size_t(idx))))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool OverlayLevelStateAffectsStaticGeometry(const EditorOverlayLevelState &a,
+                                            const EditorOverlayLevelState &b,
+                                            const EditorScene &scene,
+                                            const EditorMaterialTable &materials)
+{
+    return a != b && (OverlayStateUsesTracedPromotion(a) || OverlayStateUsesTracedPromotion(b) ||
+                      AnyOverlaySurfaceMaterialPromotesToTraced(scene, materials));
+}
+
 } // namespace
 
 bool EditorApp::IsUndoGestureInProgress() const
 {
     return ImGui::IsAnyItemActive() || m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
            m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-           m_decorGizmoDragging || m_decorGrabDragging || m_placingSun;
+           m_decorGizmoDragging || m_decorGrabDragging || m_overlayGizmoDragging ||
+           m_overlayGrabDragging || m_placingSun;
 }
 
 void EditorApp::CancelActiveViewportDrags()
@@ -2791,6 +2853,8 @@ void EditorApp::CancelActiveViewportDrags()
     FinishParticleGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
     CancelMarqueeSelection();
 
     if (m_placingSun)
@@ -2808,6 +2872,7 @@ void EditorApp::CancelActiveViewportDrags()
     m_effectPlacing = false;
     m_physics.clickToCutMode = false;
     m_decorPlacing = false;
+    m_overlayPlacing = false;
 }
 
 EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
@@ -2831,6 +2896,8 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.state.hasSavedDecorations = m_runtime.hasSavedDecorations;
     snap.state.localLightVolumes = m_localLightVolumes;
     snap.state.hasSavedLocalVolumes = m_runtime.hasSavedLocalVolumes;
+    snap.state.overlayState = m_runtime.overlayState;
+    snap.state.hasSavedOverlays = m_runtime.hasSavedOverlays;
 
     snap.selection.selectedMaterial = m_selectedMaterial;
     snap.selection.selectedLight = m_selectedLight;
@@ -2842,6 +2909,10 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.selection.selectedVectorField = m_selectedVectorField;
     snap.selection.selectedDecoration = m_selectedDecoration;
     snap.selection.selectedLocalVolume = m_selectedLocalVolume;
+    snap.selection.selectedOverlay = m_selectedOverlay;
+    snap.selection.selectedOverlays = m_selectedOverlays;
+    snap.selection.selectedAuthoredDecal = m_selectedAuthoredDecal;
+    snap.selection.selectedAuthoredDecals = m_selectedAuthoredDecals;
     return snap;
 }
 
@@ -2869,7 +2940,8 @@ void EditorApp::ClearUndoHistory()
 void EditorApp::CommitPendingUndoSnapshotIfNeeded()
 {
     if (!m_sceneLoaded || !m_undoHistory.IsInitialized() || m_undoResetPending ||
-        m_materialsChanged || m_decorationsChanged || IsUndoGestureInProgress())
+        m_materialsChanged || m_decorationsChanged || m_overlaysChanged ||
+        IsUndoGestureInProgress())
     {
         return;
     }
@@ -2917,6 +2989,18 @@ void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &sel
         ClampUndoIndex(selection.selectedDecoration, m_runtime.decorations.size());
     m_selectedLocalVolume =
         ClampUndoIndex(selection.selectedLocalVolume, m_localLightVolumes.size());
+    const size_t baseOverlayCount = m_runtime.BaseOverlaySurfaceCount();
+    m_selectedOverlays = FilterValidUndoIndices(selection.selectedOverlays, baseOverlayCount);
+    const int32_t overlayFallback = m_selectedOverlays.empty() ? -1 : m_selectedOverlays.front();
+    m_selectedOverlay =
+        ClampUndoIndex(selection.selectedOverlay, baseOverlayCount, overlayFallback);
+    const size_t authoredCount = m_runtime.overlayState.authoredDecals.size();
+    m_selectedAuthoredDecals =
+        FilterValidUndoIndices(selection.selectedAuthoredDecals, authoredCount);
+    const int32_t authoredFallback =
+        m_selectedAuthoredDecals.empty() ? -1 : m_selectedAuthoredDecals.front();
+    m_selectedAuthoredDecal =
+        ClampUndoIndex(selection.selectedAuthoredDecal, authoredCount, authoredFallback);
 
     if (m_selectedSurface >= int32_t(m_scene.surfaces.size()))
     {
@@ -2935,6 +3019,10 @@ void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &sel
     m_hoverDecorGizmoAxis = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
+    m_hoverOverlay = -1;
+    m_hoverAuthoredDecal = -1;
+    m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    m_hoverOverlayGizmoAxis = -1;
 }
 
 void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
@@ -2950,6 +3038,11 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     const bool localVolumesChanged =
         m_localLightVolumes != snapshot.state.localLightVolumes ||
         m_runtime.hasSavedLocalVolumes != snapshot.state.hasSavedLocalVolumes;
+    const bool overlaysChanged =
+        m_runtime.overlayState != snapshot.state.overlayState ||
+        m_runtime.hasSavedOverlays != snapshot.state.hasSavedOverlays;
+    const bool overlayStaticChanged = OverlayLevelStateAffectsStaticGeometry(
+        m_runtime.overlayState, snapshot.state.overlayState, m_scene, m_materials);
 
     m_runtime.decorations = snapshot.state.decorations;
     m_runtime.hasSavedDecorations = snapshot.state.hasSavedDecorations;
@@ -2981,6 +3074,13 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     m_runtime.vectorFields = snapshot.state.vectorFields;
     m_localLightVolumes = snapshot.state.localLightVolumes;
     m_runtime.hasSavedLocalVolumes = snapshot.state.hasSavedLocalVolumes;
+    m_runtime.overlayState = snapshot.state.overlayState;
+    m_runtime.hasSavedOverlays = snapshot.state.hasSavedOverlays;
+
+    if (overlaysChanged)
+    {
+        m_runtime.RebuildAuthoredDecalCache();
+    }
 
     if (particlesChanged)
     {
@@ -2991,11 +3091,13 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
         m_runtime.mediumVolumesDirty = true;
     }
 
-    if (materialsChanged || decorationsChanged)
+    if (materialsChanged || decorationsChanged || overlayStaticChanged)
     {
         m_runtime.mediumVolumesDirty = true;
         m_materialsChanged = false;
         m_decorationsChanged = false;
+        m_overlaysChanged = false;
+        m_overlaysNeedStaticReupload = false;
         if (m_instance != nullptr)
         {
             UploadStaticGeometry();
@@ -3003,6 +3105,8 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     }
     else
     {
+        m_overlaysChanged = false;
+        m_overlaysNeedStaticReupload = false;
         RefreshGeneratedLightsIfSettingsChanged();
         if (m_materialsChanged && m_instance != nullptr)
         {
@@ -3129,6 +3233,16 @@ void EditorApp::FlushPendingSceneUpdates()
     {
         m_decorationsChanged = false;
         m_materialsChanged = true;
+    }
+
+    if (m_overlaysChanged)
+    {
+        m_overlaysChanged = false;
+        if (m_overlaysNeedStaticReupload)
+        {
+            m_overlaysNeedStaticReupload = false;
+            m_materialsChanged = true;
+        }
     }
 
     if (!m_materialsChanged)
@@ -3480,6 +3594,7 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
 
     UpdateGizmoDrag(event.x, event.y);
     UpdateDecorationGizmoDrag(event.x, event.y);
+    UpdateOverlayGizmoDrag(event.x, event.y);
     UpdateParticleGizmoDrag(event.x, event.y);
     UpdateEffectGizmoDrag(event.x, event.y);
     UpdateLocalVolumeGizmoDrag(float(event.x), float(event.y));
@@ -3518,6 +3633,11 @@ void EditorApp::HandleFlyMouseButton(const EditorEvent &event)
             SetCursorMode(true);
         }
         else if (m_editorMode == EditorMode::Decorations && m_selectedDecoration >= 0)
+        {
+            SetCursorMode(true);
+        }
+        else if (m_editorMode == EditorMode::Overlays && !m_overlayPlacing &&
+                 (m_selectedOverlay >= 0 || m_selectedAuthoredDecal >= 0))
         {
             SetCursorMode(true);
         }
@@ -3586,6 +3706,14 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
         }
         return BeginDecorationGrab();
     }
+    if (m_editorMode == EditorMode::Overlays)
+    {
+        if (!m_overlayPlacing && BeginOverlayGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+        {
+            return true;
+        }
+        return !m_overlayPlacing && BeginOverlayGrab();
+    }
     if (m_editorMode == EditorMode::Light)
     {
         if (IsEditorLightLocalGiTab(m_lightTab))
@@ -3619,8 +3747,9 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
         return;
     }
 
-    if (m_editorMode == EditorMode::Light && !m_placingSun && !m_customPlacing &&
-        m_customCloning < 0)
+    if ((m_editorMode == EditorMode::Light && !m_placingSun && !m_customPlacing &&
+         m_customCloning < 0) ||
+        (m_editorMode == EditorMode::Overlays && !m_overlayPlacing))
     {
         m_marqueePending = true;
         m_marqueeDragging = false;
@@ -3666,6 +3795,8 @@ void EditorApp::HandleViewportLeftRelease(const EditorEvent &event)
     FinishLocalVolumeGizmoDrag(true);
     FinishDecorationGizmoDrag(true);
     FinishDecorationGrab(true);
+    FinishOverlayGizmoDrag(true);
+    FinishOverlayGrab(true);
 }
 
 void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
@@ -3712,6 +3843,10 @@ void EditorApp::HandleModeCopyShortcut()
     {
         CopySelectedDecoration();
     }
+    else if (m_editorMode == EditorMode::Overlays)
+    {
+        CopySelectedAuthoredDecal();
+    }
     else if (m_editorMode == EditorMode::Physics)
     {
         CopyPhysicsPreset();
@@ -3731,6 +3866,10 @@ void EditorApp::HandleModePasteShortcut()
     else if (m_editorMode == EditorMode::Decorations)
     {
         PasteCopiedDecoration();
+    }
+    else if (m_editorMode == EditorMode::Overlays)
+    {
+        PasteCopiedAuthoredDecal();
     }
     else if (m_editorMode == EditorMode::Physics)
     {
@@ -3761,14 +3900,18 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
     {
         HandleModePasteShortcut();
     }
+    else if (key == EditorKey::D && m_editorMode == EditorMode::Overlays)
+    {
+        DuplicateSelectedAuthoredDecals();
+    }
 }
 
 bool EditorApp::HasActiveViewportDrag() const
 {
     return m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
            m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-           m_decorGizmoDragging || m_decorGrabDragging || m_placingSun || m_marqueePending ||
-           m_marqueeDragging;
+           m_decorGizmoDragging || m_decorGrabDragging || m_overlayGizmoDragging ||
+           m_overlayGrabDragging || m_placingSun || m_marqueePending || m_marqueeDragging;
 }
 
 void EditorApp::HandleUndoRedoShortcut(bool shift)
@@ -3872,6 +4015,21 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
     else if (key == EditorKey::Delete && m_editorMode == EditorMode::Decorations)
     {
         RemoveSelectedDecoration();
+    }
+    else if (m_editorMode == EditorMode::Overlays)
+    {
+        if (key == EditorKey::Delete)
+        {
+            RemoveSelectedOverlaysOrDecals();
+        }
+        else if (key == EditorKey::H)
+        {
+            ToggleHideSelectedOverlaysOrDecals();
+        }
+        else if (key == EditorKey::F)
+        {
+            FocusSelectedOverlayOrDecal();
+        }
     }
 }
 
@@ -5447,6 +5605,11 @@ void EditorApp::CancelMarqueeSelection()
 
 void EditorApp::CommitMarqueeSelection()
 {
+    if (m_editorMode == EditorMode::Overlays)
+    {
+        CommitOverlayMarqueeSelection();
+        return;
+    }
     const LightProjectionCamera cam = MarqueeCamera();
     const MarqueeSelectionQuery query{
         m_marqueeStart[0], m_marqueeStart[1], m_marqueeEnd[0], m_marqueeEnd[1],
@@ -5632,6 +5795,11 @@ bool EditorApp::DispatchModeSpecificHover()
         UpdateDecorationGizmoHover();
         return true;
     }
+    if (m_editorMode == EditorMode::Overlays)
+    {
+        UpdateOverlaysHover();
+        return true;
+    }
     if (m_placingSun)
     {
         float sunRay[3] = {};
@@ -5661,6 +5829,10 @@ void EditorApp::UpdateHoverPick()
     m_hoverDecoration = -1;
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
+    m_hoverOverlay = -1;
+    m_hoverAuthoredDecal = -1;
+    m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    m_hoverOverlayGizmoAxis = -1;
 
     UpdatePhysicsGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
 
@@ -5736,6 +5908,12 @@ bool EditorApp::TryHandleModeSpecificPick(const EditorFacePick &facePick, const 
         return true;
     }
 
+    if (m_editorMode == EditorMode::Overlays)
+    {
+        HandleOverlaysModePick(facePick, direction);
+        return true;
+    }
+
     if (m_editorMode == EditorMode::Light)
     {
         HandleLightModePick(direction, facePick.distance, facePick.surface >= 0);
@@ -5804,7 +5982,8 @@ bool EditorApp::HasPickableSceneContent() const
 {
     return !m_scene.surfaces.empty() || !m_scene.lights.empty() || !m_customLights.empty() ||
            !m_levelEffects.empty() || !m_runtime.particleEmitters.empty() ||
-           !m_runtime.decorations.empty();
+           !m_runtime.decorations.empty() || !m_scene.overlaySurfaces.empty() ||
+           !m_runtime.overlayState.authoredDecals.empty();
 }
 
 bool EditorApp::TryPickDecorationMaterial(const EditorFacePick &facePick, const float direction[3])
@@ -6237,6 +6416,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawPhysicsEditorViewportExtras(drawList, cam);
     DrawLocalVolumesViewportExtras();
     DrawDecorationsEditorViewportExtras(drawList, cam);
+    DrawOverlaysEditorViewportExtras(drawList, cam);
 
     if (m_choosingMode || m_editorMode != EditorMode::Light || HasMultiLightSelection() ||
         m_selectedCustomLight < 0 || size_t(m_selectedCustomLight) >= m_customLights.size())
@@ -6265,9 +6445,9 @@ void EditorApp::DrawViewportMarquee(ImDrawList *draw, float width, float height)
 const char *EditorApp::ResolveActiveViewportDragHint() const
 {
     return ActiveViewportDragHint(
-        m_grabDragging || m_decorGrabDragging,
+        m_grabDragging || m_decorGrabDragging || m_overlayGrabDragging,
         m_gizmoDragging || m_effectGizmoDragging || m_particleGizmo.dragging ||
-            m_physics.gizmo.IsDragging() || m_decorGizmoDragging,
+            m_physics.gizmo.IsDragging() || m_decorGizmoDragging || m_overlayGizmoDragging,
         IsModelOrbitMode(), m_editorMode == EditorMode::Physics);
 }
 
@@ -6307,7 +6487,9 @@ void EditorApp::DrawViewportOverlay()
         draw->AddText(position, IM_COL32(255, 230, 150, 235), dragLine);
     }
 
-    if (m_marqueeDragging && m_editorMode == EditorMode::Light && m_showPanel && !HasModalOpen())
+    if (m_marqueeDragging &&
+        (m_editorMode == EditorMode::Light || m_editorMode == EditorMode::Overlays) &&
+        m_showPanel && !HasModalOpen())
     {
         DrawViewportMarquee(draw, width, height);
     }
@@ -8703,11 +8885,52 @@ void EditorApp::RebuildTextureBrowserCatalog()
 
 void EditorApp::OpenTextureBrowserIfRequested()
 {
-    int32_t targetIdx = !m_textureBrowserMaterial.empty()
-                            ? m_materials.IndexOf(m_textureBrowserMaterial)
-                            : m_selectedMaterial;
+    if (!m_textureBrowserRequested)
+    {
+        return;
+    }
 
-    if (!m_textureBrowserRequested || targetIdx < 0)
+    if (m_textureBrowserTarget != TextureBrowserTarget::MaterialSlot)
+    {
+        m_textureBrowserRequested = false;
+        std::string target;
+        if (m_textureBrowserTarget == TextureBrowserTarget::AuthoredDecalSelected)
+        {
+            const auto &decals = m_runtime.overlayState.authoredDecals;
+            if (m_selectedAuthoredDecal < 0 || size_t(m_selectedAuthoredDecal) >= decals.size())
+            {
+                m_textureBrowserMaterial.clear();
+                m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+                return;
+            }
+            target = decals[size_t(m_selectedAuthoredDecal)].texture;
+        }
+        else
+        {
+            target = m_overlayPlaceTexture;
+        }
+
+        if (!m_textureBrowserCatalogBuilt)
+        {
+            RebuildTextureBrowserCatalog();
+        }
+        m_textureBrowserSelection = FindCatalogSelectionIndex(m_textureBrowserCatalog, target);
+        m_textureBrowserFolder =
+            (m_textureBrowserSelection >= 0 &&
+             size_t(m_textureBrowserSelection) < m_textureBrowserCatalog.size())
+                ? m_textureBrowserCatalog[size_t(m_textureBrowserSelection)].folderIndex
+                : -1;
+        m_textureBrowserSearch[0] = '\0';
+        m_textureBrowserFocus = true;
+        PrintMessage("texture browser: authored decal texture", this);
+        return;
+    }
+
+    const int32_t targetIdx = !m_textureBrowserMaterial.empty()
+                                  ? m_materials.IndexOf(m_textureBrowserMaterial)
+                                  : m_selectedMaterial;
+
+    if (targetIdx < 0)
     {
         m_textureBrowserRequested = false;
         return;
@@ -8990,6 +9213,7 @@ void EditorApp::DrawTextureBrowser()
 
     m_textureBrowserMaterial.clear();
     m_textureBrowserSelection = -1;
+    m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
 }
 
 void EditorApp::AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot)
@@ -9023,12 +9247,47 @@ void EditorApp::ApplyTextureBrowserSelection()
     {
         return;
     }
+    const std::string &chosen = m_textureBrowserCatalog[size_t(m_textureBrowserSelection)].name;
+    if (m_textureBrowserTarget == TextureBrowserTarget::AuthoredDecalNew)
+    {
+        ResolveOrLoadTexture(chosen);
+        m_overlayPlaceTexture = chosen;
+        PrintMessage(("texture browser: placement decal -> " + chosen).c_str(), this);
+        return;
+    }
+    if (m_textureBrowserTarget == TextureBrowserTarget::AuthoredDecalSelected)
+    {
+        ResolveOrLoadTexture(chosen);
+        auto &decals = m_runtime.overlayState.authoredDecals;
+        const std::vector<int32_t> fallback =
+            (m_selectedAuthoredDecal >= 0) ? std::vector<int32_t>{ m_selectedAuthoredDecal }
+                                           : std::vector<int32_t>{};
+        const std::vector<int32_t> &indices =
+            m_selectedAuthoredDecals.empty() ? fallback : m_selectedAuthoredDecals;
+        bool edited = false;
+        bool anyPromoted = false;
+        for (int32_t idx : indices)
+        {
+            if (idx >= 0 && size_t(idx) < decals.size())
+            {
+                decals[size_t(idx)].texture = chosen;
+                anyPromoted |= decals[size_t(idx)].promoteToTraced;
+                edited = true;
+            }
+        }
+        if (edited)
+        {
+            m_runtime.RebuildAuthoredDecalCache();
+            MarkOverlaysEdited(anyPromoted);
+            PrintMessage(("texture browser: authored decal -> " + chosen).c_str(), this);
+        }
+        return;
+    }
     const int32_t materialIndex = m_materials.IndexOf(m_textureBrowserMaterial);
     if (materialIndex < 0)
     {
         return;
     }
-    const std::string &chosen = m_textureBrowserCatalog[size_t(m_textureBrowserSelection)].name;
     EditorMaterialParams &params = m_materials.At(size_t(materialIndex));
     MaterialSlotRef(params, m_textureBrowserSlot) = chosen;
     if (!chosen.empty())
@@ -9512,7 +9771,8 @@ std::string EditorApp::LevelFingerprint() const
                                     ShouldWriteEmptyEffectsBlock()) +
            RenderEmitterLightsBlock(m_emitterLightOverrides) +
            RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields) +
-           RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock());
+           RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock()) +
+           RenderEditorLevelOverlaysYaml(m_runtime.overlayState);
 }
 
 void EditorApp::LoadLightsSession()
@@ -9559,6 +9819,10 @@ void EditorApp::LoadLightsSession()
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
     FinishLocalVolumeGizmoDrag(false);
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
+    ClearOverlayModeTransientState();
+    m_baselineOverlayState = m_runtime.overlayState;
 
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
@@ -10276,6 +10540,7 @@ bool EditorApp::SaveLevelLightsSession()
                                   m_runtime.particleEmitters, m_runtime.vectorFields);
     MergeEditorLocalLightVolumesYaml(merged, m_sessionPaths.level,
                                      m_localLightVolumes, ShouldWriteLocalVolumesBlock());
+    MergeEditorLevelOverlaysYaml(merged, m_sessionPaths.level, m_runtime.overlayState);
 
     std::string error;
     if (m_levelDocument.Exists() &&
@@ -10313,6 +10578,12 @@ bool EditorApp::SaveLevelLightsSession()
     ReadEditorLocalLightVolumesYaml(m_levelDocument.Text(), m_sessionPaths.level,
                                     savedLocalVols, hasSavedLocalBlock);
     m_runtime.hasSavedLocalVolumes = hasSavedLocalBlock;
+    EditorOverlayLevelState savedOverlays;
+    bool hasSavedOverlays = false;
+    ReadEditorLevelOverlaysYaml(m_levelDocument.Text(), m_sessionPaths.level, savedOverlays,
+                                hasSavedOverlays);
+    m_runtime.hasSavedOverlays = hasSavedOverlays;
+    m_baselineOverlayState = m_runtime.overlayState;
 
     m_levelTouched = false;
     // The session now matches the file: the text it was written from is the baseline the next
@@ -10524,9 +10795,17 @@ void EditorApp::DiscardSession()
     m_hoverDecoration = -1;
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
+    m_hoverOverlay = -1;
+    m_hoverAuthoredDecal = -1;
+    m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    m_hoverOverlayGizmoAxis = -1;
     m_decorPlacing = false;
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    m_runtime.ClearOverlayRuntimeState();
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
+    ClearOverlayModeTransientState();
     if (m_sceneLoaded)
     {
         m_scene.lights.clear();
@@ -10640,9 +10919,17 @@ void EditorApp::ResetSession()
     m_hoverDecoration = -1;
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
+    m_hoverOverlay = -1;
+    m_hoverAuthoredDecal = -1;
+    m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    m_hoverOverlayGizmoAxis = -1;
     m_decorPlacing = false;
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
+    m_runtime.ClearOverlayRuntimeState();
+    FinishOverlayGizmoDrag(false);
+    FinishOverlayGrab(false);
+    ClearOverlayModeTransientState();
     m_scene.lights.clear();
 
     LoadMaterialsSession();
