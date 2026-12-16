@@ -153,6 +153,7 @@ set(renderer_SOURCES
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiWaterCausticsPass.cpp
+    Source/RHI/RhiWaterMurkPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiIdTech8GiPass.cpp
     Source/RHI/RhiIdTech8Specular.cpp

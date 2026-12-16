@@ -90,6 +90,7 @@ class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiIdTech8GiPass;
 class RhiWaterCausticsPass;
+class RhiWaterMurkPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -436,6 +437,7 @@ private:
     std::shared_ptr<RhiRtIndirectPass>      rhiRtIndirectPass;
     std::shared_ptr<RhiIdTech8GiPass>       rhiIdTech8GiPass;
     std::shared_ptr<RhiWaterCausticsPass>   rhiWaterCausticsPass;
+    std::shared_ptr<RhiWaterMurkPass>       rhiWaterMurkPass;
     std::shared_ptr<RhiRtComposePass>       rhiRtComposePass;
     std::shared_ptr<RhiBloomPass>           rhiBloomPass;
     std::shared_ptr<RhiDistortionPass>      rhiDistortionPass;

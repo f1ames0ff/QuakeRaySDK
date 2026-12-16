@@ -47,6 +47,7 @@
 #include "RhiShadowMapPass.h"
 #include "RhiSubpassTimers.h"
 #include "RhiWaterCausticsPass.h"
+#include "RhiWaterMurkPass.h"
 
 namespace qray
 {
@@ -71,6 +72,7 @@ class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiIdTech8GiPass;
 class RhiWaterCausticsPass;
+class RhiWaterMurkPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -541,6 +543,7 @@ public:
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
     void SetIdTech8GiPass(RhiIdTech8GiPass *pPass) { idTech8GiPass = pPass; }
     void SetWaterCausticsPass(RhiWaterCausticsPass *pPass) { waterCausticsPass = pPass; }
+    void SetWaterMurkPass(RhiWaterMurkPass *pPass) { waterMurkPass = pPass; }
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
@@ -887,6 +890,7 @@ private:
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
     RhiWaterCausticsPass *waterCausticsPass = nullptr;
+    RhiWaterMurkPass *waterMurkPass = nullptr;
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
@@ -920,6 +924,8 @@ private:
                                   const SkyFrameInputs &sky, bool tracedFrame);
     void RecordWaterCaustics(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                              const SkyFrameInputs &sky, const RhiRtPrimaryPass::VertexData &passVertexData);
+    void RecordWaterMurk(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                         const SkyFrameInputs &sky, const ShGlobalUniform *pUniform, bool resetHistory);
     void RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                          const SkyFrameInputs &sky, bool tracedFrame);
     void RenderRasterSkyAndWorld(nvrhi::ICommandList *commandList, uint32_t frameIndex,

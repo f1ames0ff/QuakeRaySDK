@@ -2239,6 +2239,102 @@ bool VerifyAboveWaterBridgeShadowSmoothness(WaterCausticsSmokeApp &app)
     return true;
 }
 
+bool VerifyParapetOcclusionInvariance(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg;
+    offCfg.eye[0] = 24.8f; offCfg.eye[1] = 0.0f; offCfg.eye[2] = 0.95f;
+    offCfg.target[0] = 30.5f; offCfg.target[1] = 0.0f; offCfg.target[2] = -0.5f;
+    offCfg.currentTime = 1.0f;
+    offCfg.causticsEnabled = false;
+    offCfg.waterWaveStrength = 0.8f;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.warmupFrames = 8u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.0f;
+    onCfg.murkDensity = 1.0f;
+
+    FrameCapture offCap, onCap;
+    const ShotCaptureSpec specs[2] = {
+        { "murk_parapet_off", offCfg, &offCap },
+        { "murk_parapet_on", onCfg, &onCap },
+    };
+    if (!RenderShotBatch(app, specs, 2u))
+    {
+        return false;
+    }
+
+    const RoiMetrics rimOff = MeasureRoi(offCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const RoiMetrics rimOn = MeasureRoi(onCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const DiffMetrics rimDiff = MeasureDiff(onCap, offCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const DiffMetrics wallDiff = MeasureDiff(onCap, offCap, 0.25f, 0.58f, 0.75f, 0.76f);
+    std::printf("Parapet occlusion rim: offLum=%.4f onLum=%.4f meanAbs=%.4f dB=%.4f dR=%.4f wallLeak=%.5f\n",
+                rimOff.meanLum, rimOn.meanLum, rimDiff.meanAbs, rimDiff.dB, rimDiff.dR, wallDiff.meanAbs);
+    if (rimDiff.meanAbs <= 0.004f || rimOn.meanLum < rimOff.meanLum * 0.80f ||
+        rimDiff.dB < rimDiff.dR || wallDiff.meanAbs >= 0.002f)
+    {
+        std::fprintf(stderr, "FAIL: dark parapet occlusion band appeared in above-water murk\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyVerticalJumpStability(WaterCausticsSmokeApp &app)
+{
+    RenderConfig cfg = SunUnderwaterConfig(1.0f, false);
+    cfg.eye[0] = 28.5f; cfg.eye[1] = -2.0f; cfg.eye[2] = 0.95f;
+    cfg.target[0] = 33.0f; cfg.target[1] = 1.5f; cfg.target[2] = -0.8f;
+    cfg.causticsEnabled = false;
+    cfg.froxelsEnabled = true;
+    cfg.murkEnabled = true;
+    cfg.murkIntensity = 1.25f;
+    cfg.murkDensity = 1.15f;
+    cfg.fixedAlbedo = 0.45f;
+    cfg.warmupFrames = 6u;
+
+    FrameCapture prevCap;
+    if (!app.RenderShot(cfg, prevCap))
+    {
+        return false;
+    }
+    DumpPngIfRequested("murk_jump_grey_0", prevCap);
+
+    float prevLum = MeasureRoi(prevCap, 0.25f, 0.42f, 0.75f, 0.82f).meanLum;
+    float maxStepLumDelta = 0.0f;
+    float maxGreyGrad = MeasureRoi(prevCap, 0.25f, 0.42f, 0.75f, 0.82f).gradLum;
+
+    for (uint32_t step = 1u; step <= 4u; step++)
+    {
+        cfg.eye[2] += 0.15f;
+        cfg.currentTime += 0.05f;
+        cfg.warmupFrames = 1u;
+        FrameCapture curCap;
+        if (!app.RenderShot(cfg, curCap))
+        {
+            return false;
+        }
+        if (step == 4u)
+        {
+            DumpPngIfRequested("murk_jump_grey_4", curCap);
+        }
+        const RoiMetrics roi = MeasureRoi(curCap, 0.25f, 0.42f, 0.75f, 0.82f);
+        maxStepLumDelta = std::max(maxStepLumDelta, std::fabs(roi.meanLum - prevLum));
+        maxGreyGrad = std::max(maxGreyGrad, roi.gradLum);
+        prevLum = roi.meanLum;
+    }
+
+    std::printf("Vertical jump stability (grey): maxStepLumDelta=%.5f maxGrad=%.5f\n",
+                maxStepLumDelta, maxGreyGrad);
+    if (maxStepLumDelta > 0.035f || maxGreyGrad > 0.025f)
+    {
+        std::fprintf(stderr, "FAIL: vertical jump above water exhibited froxel layer flicker\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                                            const std::string &shaderDir,
                                            TestWindow &win,
@@ -2246,7 +2342,9 @@ bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
 {
     if (!VerifyDarkNoGlowMurk(shaderDir, win, outValidationErrors) ||
         !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors) ||
-        !VerifyAboveWaterBridgeShadowSmoothness(app))
+        !VerifyAboveWaterBridgeShadowSmoothness(app) ||
+        !VerifyParapetOcclusionInvariance(app) ||
+        !VerifyVerticalJumpStability(app))
     {
         return false;
     }

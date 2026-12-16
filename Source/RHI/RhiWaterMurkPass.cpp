@@ -1,0 +1,880 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#include "RhiWaterMurkPass.h"
+
+#include "RhiFrameContext.h"
+#include "RhiLightSetAccess.h"
+#include "RhiPipeline.h"
+#include "RhiResources.h"
+#include "RhiRtDirectPass.h"
+#include "RhiTextureSource.h"
+#include "RhiTextureTable.h"
+
+#include "../Framebuffers.h"
+#include "../Generated/ShaderCommonC.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace qray
+{
+
+namespace
+{
+
+constexpr const char *SHADER_FILE_NAME = "CmWaterMurk.comp.spv";
+constexpr const char *UPSAMPLE_SHADER_FILE_NAME = "CmWaterMurkUpsample.comp.spv";
+constexpr float kTeleportResetDistanceSq = 64.0f;
+
+constexpr FramebufferImageIndex MURK_FB_IMAGES[RhiWaterMurkPass::FB_INPUT_COUNT] = {
+    FB_IMAGE_INDEX_SURFACE_POSITION,
+    FB_IMAGE_INDEX_VIEW_DIRECTION,
+    FB_IMAGE_INDEX_THROUGHPUT,
+    FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST,
+    FB_IMAGE_INDEX_IS_SKY,
+    FB_IMAGE_INDEX_Q2_FOG_ACCUM,
+};
+
+constexpr const char *MURK_FB_NAMES[RhiWaterMurkPass::FB_INPUT_COUNT] = {
+    "RhiWaterMurkPass surface position",
+    "RhiWaterMurkPass view direction",
+    "RhiWaterMurkPass throughput",
+    "RhiWaterMurkPass godrays dist",
+    "RhiWaterMurkPass is sky",
+    "RhiWaterMurkPass fog accum",
+};
+
+void LogMessage(const RhiWaterMurkPass::PrintFunction &print, const std::string &msg)
+{
+    if (print)
+    {
+        print(msg.c_str());
+    }
+}
+
+nvrhi::VulkanBindingOffsets DirectRawOffsets()
+{
+    return nvrhi::VulkanBindingOffsets()
+        .setShaderResourceOffset(0u)
+        .setSamplerOffset(0u)
+        .setConstantBufferOffset(0u)
+        .setUnorderedAccessViewOffset(0u);
+}
+
+std::string BuildShaderPath(const char *folder, const char *fileName)
+{
+    std::string path = (folder != nullptr) ? std::string(folder) : std::string();
+    if (!path.empty() && path.back() != '/' && path.back() != '\\')
+    {
+        path.push_back('/');
+    }
+    path += fileName;
+    return path;
+}
+
+bool ValidateCreateInputs(const RhiWaterMurkPass::CreateDesc &desc)
+{
+    return desc.device != nullptr &&
+           desc.frameContext != nullptr &&
+           desc.textureTable != nullptr &&
+           desc.primaryPass != nullptr &&
+           desc.directPass != nullptr &&
+           desc.shaderFolderPath != nullptr &&
+           desc.shaderFolderPath[0] != '\0' &&
+           desc.primaryPass->GetTlasLayout() != nullptr &&
+           desc.primaryPass->GetUniformLayout() != nullptr &&
+           desc.textureTable->GetLayout() != nullptr &&
+           desc.directPass->GetLightLayout(rhi::LightSetConsumer::WaterMurk) != nullptr;
+}
+
+bool IsAboveWaterMurkActive(const ShGlobalUniform *uniform)
+{
+    if (uniform == nullptr || uniform->debugShowFlags != 0u || uniform->reflectRefractMaxDepth == 0u)
+    {
+        return false;
+    }
+
+    if (uniform->cameraMediaType == MEDIA_TYPE_WATER || uniform->cameraMediaType == MEDIA_TYPE_ACID)
+    {
+        return false;
+    }
+
+    const float intensity = uniform->transparencyFroxelBlendParams[1];
+    const float density = uniform->transparencyFroxelBlendParams[2];
+    return std::isfinite(intensity) && intensity > 1e-4f &&
+           std::isfinite(density) && density > 1e-4f;
+}
+
+bool CameraTeleported(const float curPos[4],
+                      const std::array<float, 3u> &prevPos,
+                      bool hasPrevPos)
+{
+    if (!hasPrevPos)
+    {
+        return true;
+    }
+
+    const float dx = curPos[0] - prevPos[0];
+    const float dy = curPos[1] - prevPos[1];
+    const float dz = curPos[2] - prevPos[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    return !std::isfinite(distSq) || distSq > kTeleportResetDistanceSq;
+}
+
+nvrhi::TextureHandle CreateHistoryTarget(nvrhi::IDevice *device,
+                                         nvrhi::Format format,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         const std::string &debugName)
+{
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::Texture2D;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = 1u;
+    desc.mipLevels = 1u;
+    desc.arraySize = 1u;
+    desc.format = format;
+    desc.isShaderResource = true;
+    desc.isUAV = true;
+    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    desc.keepInitialState = true;
+    desc.debugName = debugName;
+    return rhi::createTexture(device, desc, desc.debugName);
+}
+
+} // namespace
+
+WaterMurkGrid ComputeWaterMurkGrid(uint32_t fullWidth, uint32_t fullHeight)
+{
+    WaterMurkGrid grid;
+    if (fullWidth == 0u || fullHeight == 0u)
+    {
+        return grid;
+    }
+
+    grid.fullWidth = fullWidth;
+    grid.fullHeight = fullHeight;
+    grid.sep = fullWidth / 2u;
+    grid.oddWidth = (fullWidth > grid.sep) ? (fullWidth - grid.sep) : 0u;
+    grid.halfOddWidth = std::max(1u, (grid.oddWidth + 1u) / 2u);
+    grid.halfHeight = std::max(1u, (fullHeight + 1u) / 2u);
+    return grid;
+}
+
+RhiWaterMurkPass::RhiWaterMurkPass() = default;
+
+RhiWaterMurkPass::~RhiWaterMurkPass()
+{
+    Destroy();
+}
+
+bool RhiWaterMurkPass::CreateShadersAndLayouts(const char *shaderFolderPath)
+{
+    computeShader = rhi::loadShader(
+        device, BuildShaderPath(shaderFolderPath, SHADER_FILE_NAME),
+        nvrhi::ShaderType::Compute, "RhiWaterMurkPass shader");
+    upsampleShader = rhi::loadShader(
+        device, BuildShaderPath(shaderFolderPath, UPSAMPLE_SHADER_FILE_NAME),
+        nvrhi::ShaderType::Compute, "RhiWaterMurkPass upsample");
+    if (computeShader == nullptr || upsampleShader == nullptr)
+    {
+        return false;
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(DirectRawOffsets());
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(6u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(7u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(8u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(9u));
+        murkLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(DirectRawOffsets());
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(6u));
+        upsampleLayout = device->createBindingLayout(desc);
+    }
+
+    if (murkLayout == nullptr || upsampleLayout == nullptr ||
+        !cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
+    {
+        LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass binding layouts");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiWaterMurkPass::CreatePipelines()
+{
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = computeShader;
+        desc.bindingLayouts = {
+            primaryPass->GetTlasLayout(),
+            murkLayout,
+            primaryPass->GetUniformLayout(),
+            textureTable->GetLayout(),
+            directPass->GetLightLayout(rhi::LightSetConsumer::WaterMurk),
+            cloudShadowBinding.GetLayout(),
+        };
+        pipeline = rhi::createComputePipeline(device, desc, "RhiWaterMurkPass pipeline");
+        if (pipeline == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass compute pipeline");
+            return false;
+        }
+    }
+
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = upsampleShader;
+        desc.bindingLayouts = {
+            upsampleLayout,
+            primaryPass->GetUniformLayout(),
+        };
+        upsamplePipeline = rhi::createComputePipeline(device, desc, "RhiWaterMurkPass upsample pipeline");
+        if (upsamplePipeline == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass upsample pipeline");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool RhiWaterMurkPass::CreatePersistentResources()
+{
+    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+    {
+        nvrhi::BufferDesc cbDesc;
+        cbDesc.byteSize = sizeof(WaterMurkParams);
+        cbDesc.isConstantBuffer = true;
+        cbDesc.isVolatile = false;
+        cbDesc.keepInitialState = true;
+        cbDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        cbDesc.debugName = "RhiWaterMurkPass params " + std::to_string(f);
+        paramsBuffers[f] = rhi::createBuffer(device, cbDesc, cbDesc.debugName);
+        if (paramsBuffers[f] == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiWaterMurkPass::Create(const CreateDesc &desc)
+{
+    Destroy();
+
+    if (!ValidateCreateInputs(desc))
+    {
+        LogMessage(desc.print, "Warning: RHI: RhiWaterMurkPass missing required creation inputs");
+        return false;
+    }
+
+    device = desc.device;
+    frameContext = desc.frameContext;
+    textureTable = desc.textureTable;
+    primaryPass = desc.primaryPass;
+    directPass = desc.directPass;
+    print = desc.print;
+
+    if (!CreateShadersAndLayouts(desc.shaderFolderPath) ||
+        !CreatePipelines() ||
+        !CreatePersistentResources())
+    {
+        Destroy();
+        return false;
+    }
+
+    created = true;
+    return true;
+}
+
+void RhiWaterMurkPass::RetireFrameTargetSets(FrameTarget &target)
+{
+    if (frameContext != nullptr)
+    {
+        for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
+        {
+            if (target.fbTextures[i] != nullptr)
+            {
+                frameContext->Retire(target.fbTextures[i]);
+            }
+        }
+        for (uint32_t i = 0u; i < 2u; i++)
+        {
+            if (target.murkSets[i] != nullptr)
+            {
+                frameContext->Retire(target.murkSets[i]);
+            }
+            if (target.upsampleSets[i] != nullptr)
+            {
+                frameContext->Retire(target.upsampleSets[i]);
+            }
+        }
+        if (target.tlasSet != nullptr)
+        {
+            frameContext->Retire(target.tlasSet);
+        }
+        if (target.uniformSet != nullptr)
+        {
+            frameContext->Retire(target.uniformSet);
+        }
+    }
+    target = FrameTarget{};
+}
+
+void RhiWaterMurkPass::RetireHistoryTextures()
+{
+    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+    {
+        RetireFrameTargetSets(targets[f]);
+    }
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        if (frameContext != nullptr)
+        {
+            if (murkColorTextures[i] != nullptr)
+            {
+                frameContext->Retire(murkColorTextures[i]);
+            }
+            if (murkGuideTextures[i] != nullptr)
+            {
+                frameContext->Retire(murkGuideTextures[i]);
+            }
+        }
+        murkColorTextures[i] = nullptr;
+        murkGuideTextures[i] = nullptr;
+    }
+    targetWidth = 0u;
+    targetHeight = 0u;
+    historyClearPending = false;
+    historyValid = false;
+    hasPrevCameraPos = false;
+}
+
+void RhiWaterMurkPass::ReleaseTargets()
+{
+    RetireHistoryTextures();
+}
+
+void RhiWaterMurkPass::Destroy()
+{
+    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+    {
+        targets[f] = FrameTarget{};
+        paramsBuffers[f] = nullptr;
+    }
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        murkColorTextures[i] = nullptr;
+        murkGuideTextures[i] = nullptr;
+    }
+
+    cloudShadowBinding = rhi::RhiCloudShadowBinding{};
+    upsamplePipeline = nullptr;
+    pipeline = nullptr;
+    upsampleLayout = nullptr;
+    murkLayout = nullptr;
+    upsampleShader = nullptr;
+    computeShader = nullptr;
+
+    historyClearPending = false;
+    historyValid = false;
+    historyWriteIndex = 0u;
+    frameCounter = 0u;
+    targetWidth = 0u;
+    targetHeight = 0u;
+    prevCameraPos = {};
+    hasPrevCameraPos = false;
+    warnedMissingLightSet = false;
+
+    device = nullptr;
+    frameContext = nullptr;
+    textureTable = nullptr;
+    primaryPass = nullptr;
+    directPass = nullptr;
+    print = {};
+    created = false;
+}
+
+void RhiWaterMurkPass::SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
+{
+    if (created)
+    {
+        cloudShadowBinding.SetTexture(texture, sampler);
+    }
+}
+
+bool RhiWaterMurkPass::EnsureRenderTargets(uint32_t width, uint32_t height)
+{
+    const WaterMurkGrid grid = ComputeWaterMurkGrid(width, height);
+    if (grid.oddWidth == 0u || grid.halfOddWidth == 0u || grid.halfHeight == 0u)
+    {
+        return false;
+    }
+
+    if (targetWidth == width && targetHeight == height &&
+        murkColorTextures[0] != nullptr && murkColorTextures[1] != nullptr &&
+        murkGuideTextures[0] != nullptr && murkGuideTextures[1] != nullptr)
+    {
+        return true;
+    }
+
+    RetireHistoryTextures();
+
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        murkColorTextures[i] = CreateHistoryTarget(
+            device, nvrhi::Format::RGBA16_FLOAT, grid.halfOddWidth, grid.halfHeight,
+            "RhiWaterMurkPass color " + std::to_string(i));
+        murkGuideTextures[i] = CreateHistoryTarget(
+            device, nvrhi::Format::RGBA32_FLOAT, grid.halfOddWidth, grid.halfHeight,
+            "RhiWaterMurkPass guide " + std::to_string(i));
+        if (murkColorTextures[i] == nullptr || murkGuideTextures[i] == nullptr)
+        {
+            RetireHistoryTextures();
+            return false;
+        }
+    }
+
+    targetWidth = width;
+    targetHeight = height;
+    historyClearPending = true;
+    historyValid = false;
+    return true;
+}
+
+void RhiWaterMurkPass::ClearPendingResources(nvrhi::ICommandList *pCommandList)
+{
+    if (!historyClearPending || pCommandList == nullptr)
+    {
+        return;
+    }
+
+    const nvrhi::Color zero(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        if (murkColorTextures[i] != nullptr)
+        {
+            pCommandList->clearTextureFloat(murkColorTextures[i], nvrhi::AllSubresources, zero);
+        }
+        if (murkGuideTextures[i] != nullptr)
+        {
+            pCommandList->clearTextureFloat(murkGuideTextures[i], nvrhi::AllSubresources, zero);
+        }
+    }
+    historyClearPending = false;
+}
+
+bool RhiWaterMurkPass::CollectFramebufferChanges(const FrameTarget &target,
+                                                 uint32_t frameIndex,
+                                                 const RenderInputs &inputs,
+                                                 MurkFbCapture &outCapture) const
+{
+    const ResolutionState resState = { inputs.width, inputs.height, inputs.width, inputs.height };
+    outCapture.changed = (target.width != inputs.width || target.height != inputs.height);
+
+    for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
+    {
+        const auto [img, view, fmt, ext] =
+            inputs.framebuffers->GetImageHandles(MURK_FB_IMAGES[i], frameIndex, resState);
+        if (img == VK_NULL_HANDLE || view == VK_NULL_HANDLE || ext.width == 0u || ext.height == 0u)
+        {
+            return false;
+        }
+        outCapture.images[i] = img;
+        outCapture.views[i] = view;
+        outCapture.formats[i] = fmt;
+        outCapture.extent = ext;
+
+        const bool sameSize =
+            target.fbExtent.width == ext.width && target.fbExtent.height == ext.height;
+        const bool slotMatches = target.fbTextures[i] != nullptr &&
+                                 target.fbImages[i] == img &&
+                                 target.fbViews[i] == view && sameSize;
+        if (!slotMatches)
+        {
+            outCapture.changed = true;
+        }
+    }
+    return true;
+}
+
+void RhiWaterMurkPass::RetireFramebufferSets(FrameTarget &target)
+{
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        if (target.murkSets[i] != nullptr)
+        {
+            frameContext->Retire(target.murkSets[i]);
+            target.murkSets[i] = nullptr;
+        }
+        if (target.upsampleSets[i] != nullptr)
+        {
+            frameContext->Retire(target.upsampleSets[i]);
+            target.upsampleSets[i] = nullptr;
+        }
+        target.colorRefs[i] = nullptr;
+        target.guideRefs[i] = nullptr;
+    }
+}
+
+bool RhiWaterMurkPass::WrapFramebufferImages(FrameTarget &target, const MurkFbCapture &capture)
+{
+    for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
+    {
+        if (target.fbTextures[i] != nullptr)
+        {
+            frameContext->Retire(target.fbTextures[i]);
+            target.fbTextures[i] = nullptr;
+        }
+        target.fbTextures[i] = rhi::wrapEngineStorageImage(
+            device,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(capture.images[i])),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(capture.views[i])),
+            capture.formats[i],
+            capture.extent.width,
+            capture.extent.height,
+            MURK_FB_NAMES[i]);
+        if (target.fbTextures[i] == nullptr)
+        {
+            return false;
+        }
+        target.fbImages[i] = capture.images[i];
+        target.fbViews[i] = capture.views[i];
+    }
+    return true;
+}
+
+bool RhiWaterMurkPass::EnsureFramebufferWraps(FrameTarget &target,
+                                              uint32_t frameIndex,
+                                              const RenderInputs &inputs)
+{
+    MurkFbCapture capture = {};
+    if (!CollectFramebufferChanges(target, frameIndex, inputs, capture))
+    {
+        return false;
+    }
+    if (!capture.changed)
+    {
+        return true;
+    }
+
+    RetireFramebufferSets(target);
+    if (!WrapFramebufferImages(target, capture))
+    {
+        return false;
+    }
+
+    target.fbExtent = capture.extent;
+    target.width = inputs.width;
+    target.height = inputs.height;
+    return true;
+}
+
+bool RhiWaterMurkPass::EnsureTlasSet(FrameTarget &target, nvrhi::rt::IAccelStruct *topLevel)
+{
+    if (target.tlasSet != nullptr && target.topLevelRef == topLevel)
+    {
+        return true;
+    }
+    if (target.tlasSet != nullptr)
+    {
+        frameContext->Retire(target.tlasSet);
+    }
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(
+        BINDING_ACCELERATION_STRUCTURE_MAIN, topLevel));
+    target.tlasSet = device->createBindingSet(d, primaryPass->GetTlasLayout());
+    if (target.tlasSet == nullptr)
+    {
+        return false;
+    }
+    target.topLevelRef = topLevel;
+    return true;
+}
+
+bool RhiWaterMurkPass::EnsureUniformSet(FrameTarget &target, nvrhi::IBuffer *uniformBuffer)
+{
+    if (target.uniformSet != nullptr && target.uniformBufferRef == uniformBuffer)
+    {
+        return true;
+    }
+    if (target.uniformSet != nullptr)
+    {
+        frameContext->Retire(target.uniformSet);
+    }
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM, uniformBuffer));
+    target.uniformSet = device->createBindingSet(d, primaryPass->GetUniformLayout());
+    if (target.uniformSet == nullptr)
+    {
+        return false;
+    }
+    target.uniformBufferRef = uniformBuffer;
+    return true;
+}
+
+bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex, uint32_t writeIndex)
+{
+    nvrhi::IBuffer *const cb = paramsBuffers[frameIndex].Get();
+    nvrhi::ITexture *const colorCur = murkColorTextures[writeIndex].Get();
+    nvrhi::ITexture *const guideCur = murkGuideTextures[writeIndex].Get();
+    nvrhi::ITexture *const colorPrev = murkColorTextures[writeIndex ^ 1u].Get();
+    nvrhi::ITexture *const guidePrev = murkGuideTextures[writeIndex ^ 1u].Get();
+    if (cb == nullptr || colorCur == nullptr || guideCur == nullptr ||
+        colorPrev == nullptr || guidePrev == nullptr)
+    {
+        return false;
+    }
+
+    if (target.murkUniformRef == cb &&
+        target.murkSets[writeIndex] != nullptr &&
+        target.upsampleSets[writeIndex] != nullptr &&
+        target.colorRefs[writeIndex] == colorCur &&
+        target.guideRefs[writeIndex] == guideCur)
+    {
+        return true;
+    }
+
+    if (target.murkUniformRef != cb)
+    {
+        RetireFramebufferSets(target);
+    }
+    else
+    {
+        if (target.murkSets[writeIndex] != nullptr)
+        {
+            frameContext->Retire(target.murkSets[writeIndex]);
+            target.murkSets[writeIndex] = nullptr;
+        }
+        if (target.upsampleSets[writeIndex] != nullptr)
+        {
+            frameContext->Retire(target.upsampleSets[writeIndex]);
+            target.upsampleSets[writeIndex] = nullptr;
+        }
+    }
+
+    {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, target.fbTextures[0]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[1]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[2]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[4]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, colorPrev));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, guidePrev));
+        d.addItem(nvrhi::BindingSetItem::Texture_UAV(8u, colorCur));
+        d.addItem(nvrhi::BindingSetItem::Texture_UAV(9u, guideCur));
+        target.murkSets[writeIndex] = device->createBindingSet(d, murkLayout);
+    }
+
+    {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, colorCur));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, guideCur));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[2]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[4]));
+        d.addItem(nvrhi::BindingSetItem::Texture_UAV(6u, target.fbTextures[5]));
+        target.upsampleSets[writeIndex] = device->createBindingSet(d, upsampleLayout);
+    }
+
+    if (target.murkSets[writeIndex] == nullptr || target.upsampleSets[writeIndex] == nullptr)
+    {
+        return false;
+    }
+
+    target.murkUniformRef = cb;
+    target.colorRefs[writeIndex] = colorCur;
+    target.guideRefs[writeIndex] = guideCur;
+    return true;
+}
+
+bool RhiWaterMurkPass::PrepareBindings(nvrhi::ICommandList *pCommandList,
+                                       uint32_t frameIndex,
+                                       const RenderInputs &inputs,
+                                       uint32_t writeIndex,
+                                       nvrhi::BindingSetHandle &outLightSet)
+{
+    if (inputs.topLevel == nullptr || inputs.uniformBuffer == nullptr ||
+        !inputs.uniformBuffer->getDesc().isConstantBuffer ||
+        inputs.uniformBuffer->getDesc().isVolatile)
+    {
+        return false;
+    }
+
+    outLightSet = directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::WaterMurk);
+    if (outLightSet == nullptr)
+    {
+        if (!warnedMissingLightSet)
+        {
+            warnedMissingLightSet = true;
+            LogMessage(print, "Warning: RHI: RhiWaterMurkPass skipped due to missing light set");
+        }
+        return false;
+    }
+
+    if (!EnsureRenderTargets(inputs.width, inputs.height))
+    {
+        return false;
+    }
+
+    ClearPendingResources(pCommandList);
+
+    FrameTarget &target = targets[frameIndex];
+    return EnsureFramebufferWraps(target, frameIndex, inputs) &&
+           EnsureTlasSet(target, inputs.topLevel) &&
+           EnsureUniformSet(target, inputs.uniformBuffer) &&
+           PrepareMurkSets(target, frameIndex, writeIndex);
+}
+
+void RhiWaterMurkPass::DispatchMurkPasses(nvrhi::ICommandList *pCommandList,
+                                          uint32_t frameIndex,
+                                          const RenderInputs &inputs,
+                                          uint32_t writeIndex,
+                                          nvrhi::IBindingSet *lightSet,
+                                          bool useHistory)
+{
+    FrameTarget &target = targets[frameIndex];
+    for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->beginTrackingTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    textureTable->TrackPendingTextures(pCommandList);
+
+    const WaterMurkGrid grid = ComputeWaterMurkGrid(inputs.width, inputs.height);
+    WaterMurkParams params;
+    params.dims[0] = grid.halfOddWidth;
+    params.dims[1] = grid.halfHeight;
+    params.dims[2] = grid.oddWidth;
+    params.dims[3] = grid.fullHeight;
+    params.meta[0] = grid.sep;
+    params.meta[1] = useHistory ? 1u : 0u;
+    params.meta[2] = frameCounter;
+    params.meta[3] = 0u;
+    rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], &params, sizeof(params));
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(target.tlasSet);
+        state.addBindingSet(target.murkSets[writeIndex]);
+        state.addBindingSet(target.uniformSet);
+        state.addBindingSet(textureTable->GetTable());
+        state.addBindingSet(lightSet);
+        state.addBindingSet(cloudShadowBinding.GetSet());
+        pCommandList->setComputeState(state);
+        pCommandList->dispatch((grid.halfOddWidth + 7u) / 8u, (grid.halfHeight + 7u) / 8u, 1u);
+    }
+
+    {
+        nvrhi::ComputeState upState;
+        upState.pipeline = upsamplePipeline;
+        upState.addBindingSet(target.upsampleSets[writeIndex]);
+        upState.addBindingSet(target.uniformSet);
+        pCommandList->setComputeState(upState);
+        pCommandList->dispatch((grid.oddWidth + 7u) / 8u, (grid.fullHeight + 7u) / 8u, 1u);
+    }
+
+    for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->setTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
+void RhiWaterMurkPass::SkipFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    ClearPendingResources(pCommandList);
+    historyValid = false;
+    hasPrevCameraPos = false;
+}
+
+void RhiWaterMurkPass::Render(nvrhi::ICommandList *pCommandList,
+                              uint32_t frameIndex,
+                              const RenderInputs &inputs)
+{
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    if (inputs.framebuffers == nullptr || inputs.width == 0u || inputs.height == 0u ||
+        !IsAboveWaterMurkActive(inputs.uniform))
+    {
+        SkipFrame(pCommandList, frameIndex);
+        return;
+    }
+
+    const bool useHistory = historyValid && !inputs.resetHistory &&
+                            !CameraTeleported(inputs.uniform->cameraPosition, prevCameraPos, hasPrevCameraPos);
+    const uint32_t writeIndex = historyWriteIndex;
+    nvrhi::BindingSetHandle lightSet;
+    if (!PrepareBindings(pCommandList, frameIndex, inputs, writeIndex, lightSet))
+    {
+        historyValid = false;
+        hasPrevCameraPos = false;
+        return;
+    }
+
+    const bool effectiveUseHistory = useHistory && historyValid;
+    DispatchMurkPasses(pCommandList, frameIndex, inputs, writeIndex, lightSet.Get(), effectiveUseHistory);
+
+    historyWriteIndex = writeIndex ^ 1u;
+    prevCameraPos = {
+        inputs.uniform->cameraPosition[0],
+        inputs.uniform->cameraPosition[1],
+        inputs.uniform->cameraPosition[2],
+    };
+    hasPrevCameraPos = true;
+    historyValid = true;
+    frameCounter++;
+}
+
+} // namespace qray

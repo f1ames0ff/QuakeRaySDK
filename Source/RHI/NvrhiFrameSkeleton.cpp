@@ -33,6 +33,7 @@
 #include "RhiRtIndirectPass.h"
 #include "RhiIdTech8GiPass.h"
 #include "RhiWaterCausticsPass.h"
+#include "RhiWaterMurkPass.h"
 #include "RhiRtPrimaryPass.h"
 #include "RhiRtReflRefrPass.h"
 #include "RhiShadowMapPass.h"
@@ -574,6 +575,7 @@ struct CloudShadowTargets
     RhiRtIndirectPass *indirect = nullptr;
     RhiRtGodRaysPass *godRays = nullptr;
     RhiLightShaftVolumePass *lightShaftVolume = nullptr;
+    RhiWaterMurkPass *waterMurk = nullptr;
 };
 
 void BindCloudShadowTargets(const CloudShadowTargets &targets,
@@ -595,6 +597,10 @@ void BindCloudShadowTargets(const CloudShadowTargets &targets,
     if (targets.lightShaftVolume != nullptr)
     {
         targets.lightShaftVolume->SetCloudShadow(shadowTexture, shadowSampler);
+    }
+    if (targets.waterMurk != nullptr)
+    {
+        targets.waterMurk->SetCloudShadow(shadowTexture, shadowSampler);
     }
 }
 
@@ -2647,6 +2653,36 @@ void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
     waterCausticsPass->Render(commandList, frameIndex, inputs);
 }
 
+void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
+                                         uint32_t frameIndex,
+                                         const SkyFrameInputs &sky,
+                                         const ShGlobalUniform *pUniform,
+                                         bool resetHistory)
+{
+    if (waterMurkPass == nullptr || !waterMurkPass->IsCreated())
+    {
+        return;
+    }
+
+    if (sky.disableRayTracedGeometry || accelStructs == nullptr || worldUniformBuffer == nullptr ||
+        sky.framebuffers == nullptr || sky.width == 0u || sky.height == 0u || pUniform == nullptr)
+    {
+        waterMurkPass->SkipFrame(commandList, frameIndex);
+        return;
+    }
+
+    RhiWaterMurkPass::RenderInputs inputs;
+    inputs.topLevel = accelStructs->GetTopLevel(frameIndex);
+    inputs.uniformBuffer = worldUniformBuffer.Get();
+    inputs.framebuffers = sky.framebuffers;
+    inputs.uniform = pUniform;
+    inputs.width = sky.width;
+    inputs.height = sky.height;
+    inputs.resetHistory = resetHistory;
+
+    waterMurkPass->Render(commandList, frameIndex, inputs);
+}
+
 void NvrhiFrameSkeleton::RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList,
                                                          uint32_t frameIndex,
                                                          const SkyFrameInputs &sky,
@@ -3826,6 +3862,7 @@ bool NvrhiFrameSkeleton::RecordParallelTracedFrame(const Swapchain *pSwapchain,
         !state.wantAsyncSsdo && state.godRaysReflectionsPending);
 
     RecordWaterCaustics(commandList, frameIndex, sky, state.passVertexData);
+    RecordWaterMurk(commandList, frameIndex, sky, state.pUniform, presentCtx.resetHistory);
 
     if (rtComposePass != nullptr && sky.tonemapping != nullptr && sky.uniform != nullptr)
     {
@@ -4458,6 +4495,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         RecordDirectAndIndirectPasses(commandList, frameIndex, sky, uniform, passVertexData, filterEnabled);
 
         RecordWaterCaustics(commandList, frameIndex, sky, passVertexData);
+        RecordWaterMurk(commandList, frameIndex, sky, uniform, resetHistory);
 
         // The host-only exposure parameters of the traced frame: the compose chain's histogram and
         // average passes write the curve the prepare-final consumes in the same frame, and their
@@ -4887,13 +4925,14 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
         cloudFaceCount = cloudsPass->GetLastUpdatedFaceCount();
         proceduralSkyPass->SetCloudLayer(cloudsPass->GetLayerTexture(), cloudsPass->GetLayerSampler());
         BindCloudShadowTargets(
-            { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
+            { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass, waterMurkPass },
             cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
     }
     else
     {
-        BindCloudShadowTargets({ rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
-                               nullptr, nullptr);
+        BindCloudShadowTargets(
+            { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass, waterMurkPass },
+            nullptr, nullptr);
     }
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
@@ -5286,6 +5325,11 @@ void NvrhiFrameSkeleton::ReleaseOptionalEffectTargets()
     if (waterCausticsPass != nullptr)
     {
         waterCausticsPass->ReleaseTargets();
+    }
+
+    if (waterMurkPass != nullptr)
+    {
+        waterMurkPass->ReleaseTargets();
     }
 }
 
