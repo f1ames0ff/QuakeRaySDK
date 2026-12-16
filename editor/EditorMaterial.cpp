@@ -1468,11 +1468,21 @@ float ComputeEditorMaterialEmissionScale(const EditorMaterialParams &material)
 
     if (material.luma)
     {
-        constexpr float kLightBrightnessScreenEmissionScale = 0.35f;
+        constexpr float kUnitLampScreenEmissionScale = 0.85f;
+        constexpr float kAboveUnitLampSlope = 0.34f;
         const float safeBrightness =
             std::isfinite(material.lightBrightness) ? std::max(material.lightBrightness, 0.0f)
                                                     : 0.0f;
-        const float scale = safeBrightness * kLightBrightnessScreenEmissionScale * hdrEmissiveGain;
+        if (!(safeBrightness > 0.0f))
+        {
+            return 1e-6f;
+        }
+        const float lampCurve =
+            (safeBrightness <= 1.0f)
+                ? (kUnitLampScreenEmissionScale * std::pow(safeBrightness, 0.45f))
+                : (kUnitLampScreenEmissionScale +
+                   kAboveUnitLampSlope * (safeBrightness - 1.0f));
+        const float scale = lampCurve * hdrEmissiveGain;
         return std::clamp(scale > 0.0f ? scale : 1e-6f, 1e-6f, 1000.0f);
     }
 

@@ -95,9 +95,10 @@ void preloadSpecFgTile(const uint3 groupID, const uint3 groupThreadID, const int
         packedFlags |= 8u;
     }
 
+    const float tapPomDist = max(g_spMotion.Load(int3(tapCb, 0)).w, 0.0);
     const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
     const float3 tapPos = (tapDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
+        ? (globalUniform.cameraPosition.xyz + tapRayDir * max(tapDepth - tapPomDist, 1e-4))
         : tapPosEnc.xyz;
 
     s_spDepth[ly][lx] = tapDepth;
@@ -233,9 +234,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 surfNorm = decodeNormal(g_spNormal.Load(int3(cbPix, 0)).r);
     const float3 surfGeoNorm = decodeNormal(g_spNormalGeometry.Load(int3(cbPix, 0)).r);
     const float4 surfPosEnc = g_spSurfacePosition.Load(int3(cbPix, 0));
+    const float4 motion = g_spMotion.Load(int3(cbPix, 0));
+    const float geomDepthCurr = max(depthCurr - max(motion.w, 0.0), 1e-4);
     const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
     const float3 surfPos = (depthCurr > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * geomDepthCurr)
         : surfPosEnc.xyz;
     const uint instFlags = asuint(surfPosEnc.a);
     const bool isDynamic = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
@@ -340,7 +343,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 effMin = (sumSpecW > 1e-4) ? lerp(specMin, giDiffuse, roughSpecBlend) : giDiffuse;
     const float3 effMax = (sumSpecW > 1e-4) ? lerp(specMax, giDiffuse, roughSpecBlend) : giDiffuse;
 
-    const float4 motion = g_spMotion.Load(int3(cbPix, 0));
     const bool allowTemporal = (g_spPush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
     const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
 

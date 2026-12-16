@@ -361,8 +361,7 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     {
         return;
     }
-    const float3 hitPrimaryDir = safeNormalize(getRayDir(getPixelUVWithJitter(hitReg)));
-    const float3 hitSurfPos = camPos + hitPrimaryDir * hitSceneDepth;
+    const float3 hitSurfPos = g_specSurfacePosition.Load(int3(hitCb, 0)).xyz;
     const float3 hitRayPos = origin + rayDir * hitT;
     if (length(hitSurfPos - hitRayPos) > max(0.35, 0.12 * length(hitRayPos - camPos)))
     {
@@ -465,6 +464,14 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     outWeight = smoothstep(0.01, 0.08, min(edgeCur, edgePrev));
 }
 
+float3 specDemodEnvFresnelScale(const float3 specColor, const float ndotv, const float roughness)
+{
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.28, 0.55, roughness)), specColor);
+    const float3 F = specColor + (fresnelMax - specColor) * pow(1.0 - saturate(ndotv), 5.0);
+    const float envAtten = lerp(1.0, 0.78, smoothstep(0.15, 0.65, roughness));
+    return demodulateSpecular(F * envAtten, specColor);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -505,9 +512,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float4 surfPosEnc = g_specSurfacePosition.Load(int3(cbPix, 0));
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
-    const float3 surfPos = (viewDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
-        : surfPosEnc.xyz;
+    const float3 surfPos = surfPosEnc.xyz;
     const float3 surfNormal = decodeNormal(g_specNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_specNormalGeometry.Load(int3(cbPix, 0)).r);
     const float2 metalRough = g_specMetallicRoughness.Load(int3(cbPix, 0)).xy;
@@ -517,6 +522,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : safeNormalize(-g_specViewDirection.Load(int3(cbPix, 0)).xyz);
     const uint cluster = g_specCluster.Load(int3(cbPix, 0)).r;
     const float3 giDiffuse = decodeE5B9G9R9(g_specGiDiffuse.Load(int3(regPix, 0)).r);
+    const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
+    const float3 specColor = getSpecularColor(albedo, metalRough.x);
+    const float ndotv = saturate(dot(surfNormal, toViewerDir));
 
     if (surfRoughness >= Q2_SPEC_RT_ROUGHNESS_MAX)
     {
@@ -527,7 +535,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -555,7 +564,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -609,29 +619,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
-    float3 hitRad = boostChroma(lerp(fallbackRad, ssrRad, ssrWeight));
+    const float3 tracedRad = boostChroma(lerp(fallbackRad, ssrRad, ssrWeight));
     float specHitDist = lerp(fallbackHitDist, ssrHitDist, ssrWeight);
-    const float lvBlend = smoothstep(0.20, 0.48, surfRoughness);
-    if (lvBlend > 1e-3)
-    {
-        float3 evalR = reflect(-toViewerDir, surfNormal);
-        const float rDotG = dot(evalR, surfNormalGeom);
-        if (rDotG < 0.02)
-        {
-            evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
-        }
-        const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
-        hitRad = lerp(hitRad, lvSpec, lvBlend);
-        specHitDist = lerp(specHitDist, 4.0, lvBlend);
-    }
-
-    const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
-    const float3 specColor = getSpecularColor(albedo, metalRough.x);
     const float3 specWeight = clamp(
         nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, effRough, specColor) * oneOverPdfSpec,
         (float3)0.0, (float3)2.0);
-    float3 contrib = hitRad * specWeight;
+    float3 contrib = tracedRad * specWeight;
     if (globalUniform.antiFireflyEnabled != 0u)
     {
         const float metalBoost = lerp(1.0, 2.2, metalRough.x * saturate(getLuminance(albedo) * 2.5));
@@ -644,16 +637,33 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         contrib = specSoftClampRadiance(contrib, lerp(6.0, 0.55, smoothstep(0.0, 0.22, surfRoughness)));
     }
     const float3 rawDemod = demodulateSpecular(contrib, specColor);
-    float3 demodSpec = (globalUniform.antiFireflyEnabled != 0u)
+    float3 tracedDemod = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
         : min(max(rawDemod, (float3)0.0), (float3)32768.0);
     if (globalUniform.antiFireflyEnabled != 0u)
     {
-        demodSpec = specSoftClampRadiance(demodSpec, 28.0);
+        tracedDemod = specSoftClampRadiance(tracedDemod, 28.0);
     }
     else if (isMovableDielectric && surfRoughness > 0.10)
     {
-        demodSpec = specSoftClampRadiance(demodSpec, lerp(40.0, 10.0, smoothstep(0.10, 0.30, surfRoughness)));
+        tracedDemod = specSoftClampRadiance(tracedDemod, lerp(40.0, 10.0, smoothstep(0.10, 0.30, surfRoughness)));
+    }
+
+    float3 demodSpec = tracedDemod;
+    const float lvBlend = smoothstep(0.16, Q2_SPEC_RT_ROUGHNESS_MAX, surfRoughness);
+    if (lvBlend > 1e-3)
+    {
+        float3 evalR = reflect(-toViewerDir, surfNormal);
+        const float rDotG = dot(evalR, surfNormalGeom);
+        if (rDotG < 0.02)
+        {
+            evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
+        }
+        const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
+            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
+        demodSpec = lerp(tracedDemod, lvDemod, lvBlend);
+        specHitDist = lerp(specHitDist, 4.0, lvBlend);
     }
 
     g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);

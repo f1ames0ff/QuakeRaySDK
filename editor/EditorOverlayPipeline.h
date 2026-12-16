@@ -65,6 +65,9 @@ struct EditorOverlayUploadInput
     size_t overlaySurfaceIndex = (std::numeric_limits<size_t>::max)();
     std::string defaultEmissiveTexture;
     std::string emissiveTextureOverride;
+    std::string baseTextureOverride;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
     size_t baseStageIndex = (std::numeric_limits<size_t>::max)();
     size_t firstStage = 0u;
     size_t endStage = 0u;
@@ -99,6 +102,7 @@ class EditorOverlayCache
 public:
     void Destroy(QrInstance instance);
     void ResetHandlesOnly();
+    bool InvalidateImage(QrInstance instance, const std::string &imageName);
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,

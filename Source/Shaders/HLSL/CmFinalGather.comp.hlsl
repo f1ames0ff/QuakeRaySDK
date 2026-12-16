@@ -303,10 +303,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float4 surfPosEnc = g_fgSurfacePosition.Load(int3(cbPix, 0));
-    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
-    const float3 surfPos = (viewDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
-        : surfPosEnc.xyz;
+    const float3 surfPos = surfPosEnc.xyz;
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);

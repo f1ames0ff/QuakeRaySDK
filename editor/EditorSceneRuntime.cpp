@@ -4855,6 +4855,11 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     ovInput.colorScale = params.baseFactor;
     ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
     ovInput.disabledStagesMask = params.disabledStagesMask;
+    ovInput.baseTextureOverride = params.baseTexture;
+    ovInput.texCoordScale[0] = params.textureScaleU;
+    ovInput.texCoordScale[1] = params.textureScaleV;
+    ovInput.texCoordOffset[0] = params.textureOffsetU;
+    ovInput.texCoordOffset[1] = params.textureOffsetV;
     ovInput.baseStageIndex = sec.baseStageIndex;
     ovInput.firstStage =
         (sec.tracedBase && sec.baseStageIndex < sec.stages.size()) ? (sec.baseStageIndex + 1u) : 0u;

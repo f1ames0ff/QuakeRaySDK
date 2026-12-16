@@ -526,10 +526,20 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.tonemap.chromaPreservation = settings.tonemapChroma;
     out.tonemap.exposureSpeedUp = 1.0f;
     out.tonemap.exposureSpeedDown = 0.5f;
-    out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
-    out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
-    out.tonemap.minAdaptedLuminance = QR_DEFAULT_EXPOSURE_MIN_LUMINANCE;
-    out.tonemap.maxAdaptedLuminance = QR_DEFAULT_EXPOSURE_MAX_LUMINANCE;
+    if (settings.autoExposure)
+    {
+        out.tonemap.exposureLowPercentile = 25.0f;
+        out.tonemap.exposureHighPercentile = 70.0f;
+        out.tonemap.minAdaptedLuminance = 0.08f;
+        out.tonemap.maxAdaptedLuminance = 0.85f;
+    }
+    else
+    {
+        out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
+        out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
+        out.tonemap.minAdaptedLuminance = 0.25f;
+        out.tonemap.maxAdaptedLuminance = 0.25f;
+    }
     out.tonemap.tonemapType = uint32_t(settings.tonemapType);
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);

@@ -21,9 +21,9 @@
 #define INDIRECT_SPECULAR_COMMON_HLSLI_
 
 #define Q2_HIZ_MAX_MIPS 7u
-#define Q2_SPEC_SSR_ROUGHNESS_MAX 0.48
-#define Q2_SPEC_RT_ROUGHNESS_MAX 0.48
-#define Q2_SPEC_STOCHASTIC_RT_ROUGHNESS 0.30
+#define Q2_SPEC_SSR_ROUGHNESS_MAX 0.38
+#define Q2_SPEC_RT_ROUGHNESS_MAX 0.38
+#define Q2_SPEC_STOCHASTIC_RT_ROUGHNESS 0.24
 
 float3 q2EvalRefitLightVolumeSpecular(
     const float3 surfPos,
@@ -43,8 +43,8 @@ float3 q2EvalRefitLightVolumeSpecular(
     const float baseLuma = getLuminance(max(lvNormIrr * (1.0 / M_PI), (float3)0.0));
     if (baseLuma > 1e-3)
     {
-        const float ratio = clamp(getLuminance(max(giDiffuse, (float3)0.0)) / baseLuma, 0.25, 2.25);
-        fallbackRad *= ratio;
+        const float rawRatio = clamp(getLuminance(max(giDiffuse, (float3)0.0)) / baseLuma, 0.55, 1.35);
+        fallbackRad *= lerp(1.0, rawRatio, 0.50);
     }
     else
     {

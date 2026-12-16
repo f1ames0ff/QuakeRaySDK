@@ -5395,7 +5395,8 @@ std::string StageDisplayName(const EditorOverlayStage &stage)
     return StripEditorImageExtension(stage.map);
 }
 
-std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &stage, bool isBaseStage)
+std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &stage, bool isBaseStage,
+                                     const std::string &baseTextureOverride)
 {
     std::string text = "[" + std::to_string(index) + "] ";
     if (isBaseStage)
@@ -5405,6 +5406,12 @@ std::string FormatShaderStageSummary(size_t index, const EditorOverlayStage &sta
     text += ShaderStageBlendLabel(stage);
     text += "  ";
     text += StageDisplayName(stage);
+    if (isBaseStage && !baseTextureOverride.empty() && !stage.isLightmap && !stage.isWhite &&
+        !stage.isEnvironment)
+    {
+        text += " -> ";
+        text += StripEditorImageExtension(baseTextureOverride);
+    }
     if (stage.rgbWave != EditorWaveType::None)
     {
         text += "  [wave]";
@@ -5444,13 +5451,19 @@ void DrawShaderHeaderBadges(const EditorTexture &tex)
 }
 
 std::string StagePreviewTextureRef(const EditorTexture &tex, int32_t selectedStage,
-                                   int32_t &selectedAnimFrame)
+                                   int32_t &selectedAnimFrame,
+                                   const std::string &baseTextureOverride)
 {
     if (selectedStage < 0 || size_t(selectedStage) >= tex.shaderStages.size())
     {
-        return tex.name;
+        return !baseTextureOverride.empty() ? baseTextureOverride : tex.name;
     }
     const EditorOverlayStage &st = tex.shaderStages[size_t(selectedStage)];
+    if (size_t(selectedStage) == tex.baseStageIndex && !baseTextureOverride.empty() &&
+        !st.isLightmap && !st.isWhite && !st.isEnvironment)
+    {
+        return baseTextureOverride;
+    }
     if (!st.animationMaps.empty())
     {
         selectedAnimFrame =
@@ -5474,8 +5487,8 @@ bool BindSelectedStageToEmissive(const EditorTexture &tex, int32_t selectedStage
     {
         return false;
     }
-    const std::string ref =
-        StripEditorImageExtension(StagePreviewTextureRef(tex, selectedStage, selectedAnimFrame));
+    const std::string ref = StripEditorImageExtension(
+        StagePreviewTextureRef(tex, selectedStage, selectedAnimFrame, std::string()));
     if (ref.empty() || params.emissiveTexture == ref)
     {
         return false;
@@ -5521,7 +5534,7 @@ bool DrawShaderStageRows(const EditorTexture &tex, EditorMaterialParams &params,
             ImGui::SameLine();
         }
         const std::string label =
-            FormatShaderStageSummary(i, stage, i == tex.baseStageIndex);
+            FormatShaderStageSummary(i, stage, i == tex.baseStageIndex, params.baseTexture);
         if (ImGui::Selectable(label.c_str(), selectedStage == int32_t(i)))
         {
             selectedStage = int32_t(i);
@@ -5642,8 +5655,9 @@ bool EditorApp::DrawMaterialEditorShaderStages(const std::string &matName,
     bool edited =
         DrawShaderStageRows(*tex, params, m_selectedShaderStage, m_selectedStageAnimFrame);
 
-    const std::string previewRef =
-        StagePreviewTextureRef(*tex, m_selectedShaderStage, m_selectedStageAnimFrame);
+    const std::string previewRef = StagePreviewTextureRef(*tex, m_selectedShaderStage,
+                                                          m_selectedStageAnimFrame,
+                                                          params.baseTexture);
     if (m_selectedShaderStage >= 0 && size_t(m_selectedShaderStage) < tex->shaderStages.size())
     {
         const EditorOverlayStage &st = tex->shaderStages[size_t(m_selectedShaderStage)];

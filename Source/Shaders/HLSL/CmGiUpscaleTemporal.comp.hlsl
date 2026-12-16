@@ -112,9 +112,10 @@ void preloadGiFgTile(const uint3 groupID, const uint groupIndex, const int step,
         packedFlags |= 8u;
     }
 
+    const float tapPomDist = max(g_upMotion.Load(int3(tapCb, 0)).w, 0.0);
     const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
     const float3 tapPos = (tapDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
+        ? (globalUniform.cameraPosition.xyz + tapRayDir * max(tapDepth - tapPomDist, 1e-4))
         : tapPosEnc.xyz;
 
     s_fgDepth[ly][lx] = tapDepth;
@@ -159,9 +160,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 surfNorm = decodeNormal(g_upNormal.Load(int3(cbPix, 0)).r);
     const float3 surfGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(cbPix, 0)).r);
     const float4 surfPosEnc = g_upSurfacePosition.Load(int3(cbPix, 0));
+    const float4 motion = g_upMotion.Load(int3(cbPix, 0));
+    const float geomDepthCurr = max(depthCurr - max(motion.w, 0.0), 1e-4);
     const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
     const float3 surfPos = (depthCurr > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * geomDepthCurr)
         : surfPosEnc.xyz;
     const uint surfFlags = asuint(surfPosEnc.a);
     const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
@@ -346,7 +349,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     }
 
     // Temporal accumulation (Mattausch diffuse GI with trust-gated antilag and spike clamping)
-    const float4 motion = g_upMotion.Load(int3(cbPix, 0));
     const bool allowTemporal = (g_giUpscalePush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
     const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
 
@@ -385,9 +387,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         float3 momAcc = (float3)0.0;
         float wAcc = 0.0;
         const float motionZ = isSplitSurface ? -motion.z : motion.z;
-        const bool useMotionPosPrev = isMovingEntity && validPrimary && !isSplitSurface && (depthCurr + motionZ) > 1e-4;
+        const bool useMotionPosPrev = isMovingEntity && validPrimary && !isSplitSurface && (geomDepthCurr + motionZ) > 1e-4;
         const float3 expectedPosPrev = useMotionPosPrev
-            ? getPrevWorldPosFromMotion(getPixelUVWithJitter(regPix) + motion.xy, depthCurr + motionZ)
+            ? getPrevWorldPosFromMotion(getPixelUVWithJitter(regPix) + motion.xy, geomDepthCurr + motionZ)
             : surfPos;
         const float relTol = lerp(0.10, 0.35, grazing);
         const float minGeoDot = isMovingEntity ? 0.35 : (isSplitSurface ? 0.70 : 0.80);

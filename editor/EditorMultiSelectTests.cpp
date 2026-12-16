@@ -85,6 +85,10 @@ struct RecordedRasterUpload
 {
     QrRasterizedGeometryRenderType renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
     uint32_t pipelineState = 0;
+    QrBlendFactor blendFuncSrc = QR_BLEND_FACTOR_ONE;
+    QrBlendFactor blendFuncDst = QR_BLEND_FACTOR_ZERO;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
     QrMaterial material = QR_NO_MATERIAL;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
@@ -354,6 +358,12 @@ QrResult QRCONV qrUploadRasterizedGeometry(QrInstance qrInstance,
         RecordedRasterUpload rec;
         rec.renderType = pUploadInfo->renderType;
         rec.pipelineState = pUploadInfo->pipelineState;
+        rec.blendFuncSrc = pUploadInfo->blendFuncSrc;
+        rec.blendFuncDst = pUploadInfo->blendFuncDst;
+        rec.texCoordScale[0] = pUploadInfo->texCoordScale[0];
+        rec.texCoordScale[1] = pUploadInfo->texCoordScale[1];
+        rec.texCoordOffset[0] = pUploadInfo->texCoordOffset[0];
+        rec.texCoordOffset[1] = pUploadInfo->texCoordOffset[1];
         rec.material = pUploadInfo->material;
         if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
         {
@@ -7023,10 +7033,14 @@ bool VerifyApplyEditorMaterialEmissionScalars()
 
     lightParams.lightBrightness = 0.0f;
     const float offScale = evalEmission(lightParams);
+    lightParams.lightBrightness = 0.50f;
+    const float halfScale = evalEmission(lightParams);
     lightParams.lightBrightness = 0.61f;
     const float dimScale = evalEmission(lightParams);
     lightParams.lightBrightness = 1.0f;
     const float unitScale = evalEmission(lightParams);
+    lightParams.lightBrightness = 5.0f;
+    const float mediumScale = evalEmission(lightParams);
     lightParams.lightBrightness = 50.0f;
     const float brightScale = evalEmission(lightParams);
     lightParams.emissiveEnabled = false;
@@ -7049,11 +7063,16 @@ bool VerifyApplyEditorMaterialEmissionScalars()
     blockParams.emissiveBlocks.push_back(block);
     const float blockHdr = evalEmission(blockParams);
 
+    const float expectedHalf = 0.85f * std::pow(0.50f, 0.45f);
+    const float expectedDim = 0.85f * std::pow(0.61f, 0.45f);
     return Check(offScale > 0.0f && offScale < 1e-4f, "brightness 0 avoids legacy 1.0 fallback") &&
-           Check(std::fabs(dimScale - 0.2135f) < 1e-4f, "dim lamp defaultEmission") &&
-           Check(std::fabs(unitScale - 0.35f) < 1e-4f, "unit lamp defaultEmission") &&
-           Check(std::fabs(brightScale - 17.5f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
-           Check(dimScale > offScale && unitScale > dimScale && brightScale > unitScale * 25.0f,
+           Check(std::fabs(halfScale - expectedHalf) < 1e-4f, "half lamp defaultEmission") &&
+           Check(std::fabs(dimScale - expectedDim) < 1e-4f, "dim lamp defaultEmission") &&
+           Check(std::fabs(unitScale - 0.85f) < 1e-4f, "unit lamp defaultEmission") &&
+           Check(std::fabs(mediumScale - 2.21f) < 1e-4f, "5.0 lamp HDR defaultEmission") &&
+           Check(std::fabs(brightScale - 17.51f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
+           Check(halfScale > offScale && dimScale > halfScale && unitScale > dimScale &&
+                     mediumScale > unitScale && brightScale > unitScale * 20.0f,
                  "lamp defaultEmission scales monotonically") &&
            Check(disabledScale == 0.0f, "emissiveEnabled=false zeros defaultEmission") &&
            Check(nonLightUnit == 0.0f, "non-light emissiveFactor=1 preserves 0.0 default") &&
@@ -7103,12 +7122,13 @@ bool VerifyRuntimeEmissionUploadByLightBrightness()
     float lampDim = -1.0f;
     float wallBright = -1.0f;
     float lampBright = -1.0f;
+    const float expectedDim = 0.85f * std::pow(0.61f, 0.45f);
     return Check(runUpload(0.61f, wallDim, lampDim), "dim static upload succeeded") &&
            Check(runUpload(50.0f, wallBright, lampBright), "bright static upload succeeded") &&
            Check(wallDim == 0.0f && wallBright == 0.0f,
                  "non-emissive wall without mask must keep defaultEmission == 0.0") &&
-           Check(std::fabs(lampDim - 0.2135f) < 1e-4f, "dim lamp upload scale") &&
-           Check(std::fabs(lampBright - 17.5f) < 1e-3f, "bright lamp upload scale");
+           Check(std::fabs(lampDim - expectedDim) < 1e-4f, "dim lamp upload scale") &&
+           Check(std::fabs(lampBright - 17.51f) < 1e-3f, "bright lamp upload scale");
 }
 
 bool TestMaterialEmissionScaleByLightBrightness()
@@ -12612,6 +12632,213 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
+void FillSolidRgbaTexture(EditorTexture &tex, uint32_t w, uint32_t h, const uint8_t rgba[4])
+{
+    tex.width = w;
+    tex.height = h;
+    tex.rgba.resize(size_t(w) * size_t(h) * 4u);
+    for (size_t i = 0; i < size_t(w) * size_t(h); i++)
+    {
+        tex.rgba[i * 4u + 0u] = rgba[0];
+        tex.rgba[i * 4u + 1u] = rgba[1];
+        tex.rgba[i * 4u + 2u] = rgba[2];
+        tex.rgba[i * 4u + 3u] = rgba[3];
+    }
+}
+
+bool TestCompositeOverlayBaseTextureAndUvOverride()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorOverlayStage stage;
+    stage.map = "textures/decals/scannersquare";
+    stage.blended = true;
+    stage.filter = true;
+    stage.blendSrc = QR_BLEND_FACTOR_DST_COLOR;
+    stage.blendDst = QR_BLEND_FACTOR_ZERO;
+
+    EditorTexture decalTex;
+    decalTex.name = "textures/decals/scannersquare";
+    decalTex.isNonTracedOverlay = true;
+    decalTex.baseStageIndex = 0u;
+    decalTex.shaderStages.push_back(stage);
+    const uint8_t lowColor[4] = { 200u, 10u, 10u, 255u };
+    FillSolidRgbaTexture(decalTex, 2u, 2u, lowColor);
+    scene.textures.push_back(std::move(decalTex));
+
+    EditorTexture upscaledTex;
+    upscaledTex.name = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    const uint8_t upColor[4] = { 10u, 220u, 30u, 255u };
+    FillSolidRgbaTexture(upscaledTex, 4u, 4u, upColor);
+    scene.textures.push_back(std::move(upscaledTex));
+
+    EditorOverlaySurface surf;
+    surf.shaderName = "textures/decals/scannersquare";
+    surf.baseStageIndex = 0u;
+    surf.firstOverlayStage = 0u;
+    surf.endOverlayStage = 1u;
+    surf.stages.push_back(stage);
+    surf.vertices.resize(4u);
+    for (size_t i = 0; i < 4u; i++)
+    {
+        surf.vertices[i].normal[2] = 1.0f;
+        surf.vertices[i].packedColor = 0xFFFFFFFFu;
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    scene.overlaySurfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t idx = mats.Ensure("textures/decals/scannersquare");
+    if (!Check(idx >= 0, "Ensure overlay decal material"))
+    {
+        return false;
+    }
+    EditorMaterialParams &params = mats.At(size_t(idx));
+    params.baseTexture = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    params.textureScaleU = 2.0f;
+    params.textureScaleV = 0.5f;
+    params.textureOffsetU = 0.25f;
+    params.textureOffsetV = -0.10f;
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+
+    EditorOverlaySceneUploadOptions opts;
+    opts.scene = &scene;
+    opts.materials = &mats;
+    opts.assets = &assets;
+    opts.camera = &cam;
+
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+    g_lastBakedAlbedo.clear();
+    g_lastBakedWidth = 0u;
+    g_lastBakedHeight = 0u;
+
+    UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+    cache.Destroy(dummyInstance);
+
+    if (!Check(g_recordedRasterUploads.size() == 1u,
+               "composite overlay must upload overridden base stage once"))
+    {
+        return false;
+    }
+    const RecordedRasterUpload &rec = g_recordedRasterUploads[0];
+    return Check(rec.blendFuncSrc == QR_BLEND_FACTOR_DST_COLOR &&
+                     rec.blendFuncDst == QR_BLEND_FACTOR_ZERO,
+                 "overlay stage blend mode preserved when overriding Base Texture") &&
+           Check((rec.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM) != 0u,
+                 "overlay stage sets TEXCOORD_TRANSFORM for UV scale/offset") &&
+           Check(Near(rec.texCoordScale[0], 2.0f) && Near(rec.texCoordScale[1], 0.5f) &&
+                     Near(rec.texCoordOffset[0], 0.25f) && Near(rec.texCoordOffset[1], -0.10f),
+                 "overlay stage carries UV scale/offset from EditorMaterialParams") &&
+           Check(g_lastBakedWidth == 4u && g_lastBakedHeight == 4u &&
+                     g_lastBakedAlbedo.size() == 64u && g_lastBakedAlbedo[1] == 220u,
+                 "overlay base stage resolves overridden upscaled texture pixels");
+}
+
+bool TestOverlayCacheInvalidateImage()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorScene scene;
+    EditorTexture upTex;
+    upTex.name = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    const uint8_t upColor[4] = { 30u, 180u, 90u, 255u };
+    FillSolidRgbaTexture(upTex, 4u, 4u, upColor);
+    scene.textures.push_back(std::move(upTex));
+
+    EditorTexture otherTex;
+    otherTex.name = "textures/other/panel.png";
+    const uint8_t otherColor[4] = { 100u, 110u, 120u, 255u };
+    FillSolidRgbaTexture(otherTex, 2u, 2u, otherColor);
+    scene.textures.push_back(std::move(otherTex));
+
+    EditorAssetSource assets;
+    EditorOverlayCache cache;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    ResetRuntimeUploadLog(true);
+
+    EditorOverlayMaterialRequest upReq;
+    upReq.imageName = "textures/upscaled/decals/scannersquare_upscaled.tga";
+    EditorOverlayMaterialRequest otherReq;
+    otherReq.imageName = "textures/other/panel.png";
+
+    const QrMaterial matUp1 = cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const QrMaterial matOther1 =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, otherReq);
+    const uint32_t createsAfterWarm = g_testBakeCreateCount;
+    const QrMaterial matUpCached =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const uint32_t createsAfterCached = g_testBakeCreateCount;
+
+    const bool invalidated = cache.InvalidateImage(
+        dummyInstance, "/textures/upscaled/decals/scannersquare_upscaled.png");
+    const bool missInvalidated = cache.InvalidateImage(dummyInstance, "textures/missing/none.tga");
+
+    const QrMaterial matUp2 = cache.GetOverlayStageMaterial(dummyInstance, assets, scene, upReq);
+    const QrMaterial matOther2 =
+        cache.GetOverlayStageMaterial(dummyInstance, assets, scene, otherReq);
+
+    const bool destroyedUp =
+        std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), matUp1) !=
+        g_destroyedTestMaterials.end();
+    const bool destroyedOther =
+        std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(), matOther1) !=
+        g_destroyedTestMaterials.end();
+
+    cache.Destroy(dummyInstance);
+
+    return Check(matUp1 != QR_NO_MATERIAL && matOther1 != QR_NO_MATERIAL,
+                 "overlay cache created initial stage materials") &&
+           Check(matUpCached == matUp1 && createsAfterCached == createsAfterWarm,
+                 "overlay cache reuses cached material handle") &&
+           Check(invalidated && !missInvalidated,
+                 "InvalidateImage matches normalized path stem and ignores missing key") &&
+           Check(destroyedUp && !destroyedOther,
+                 "InvalidateImage destroys only matching image handle") &&
+           Check(matUp2 != matUp1 && matOther2 == matOther1,
+                 "InvalidateImage rebuilds invalidated entry while keeping unrelated entry");
+}
+
+bool TestAutoExposureBoundsInBuildEditorFrameParams()
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+
+    EditorRenderSettings autoSettings;
+    autoSettings.autoExposure = true;
+    EditorFrameParams autoParams;
+    BuildEditorFrameParams(autoSettings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, autoParams);
+
+    EditorRenderSettings manualSettings;
+    manualSettings.autoExposure = false;
+    EditorFrameParams manualParams;
+    BuildEditorFrameParams(manualSettings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr,
+                           manualParams);
+
+    return Check(Near(autoParams.tonemap.minAdaptedLuminance, 0.08f, 1e-4f) &&
+                     Near(autoParams.tonemap.maxAdaptedLuminance, 0.85f, 1e-4f) &&
+                     Near(autoParams.tonemap.exposureLowPercentile, 25.0f, 1e-4f) &&
+                     Near(autoParams.tonemap.exposureHighPercentile, 70.0f, 1e-4f),
+                 "autoExposure bounds prevent bright lamps from crushing dimmer room lamps") &&
+           Check(Near(manualParams.tonemap.minAdaptedLuminance, 0.25f, 1e-4f) &&
+                     Near(manualParams.tonemap.maxAdaptedLuminance, 0.25f, 1e-4f),
+                 "manual exposure keeps adapted luminance pinned at 0.25");
+}
+
 } // namespace
 
 int main()
@@ -12697,6 +12924,9 @@ int main()
         TestSteamDiscoveryAndBrowserLabels,
         TestFormatEditorSwitchModLabels,
         TestLightEditorTabsAndScopedReset,
+        TestCompositeOverlayBaseTextureAndUvOverride,
+        TestOverlayCacheInvalidateImage,
+        TestAutoExposureBoundsInBuildEditorFrameParams,
     };
 
     for (TestFn test : kTests)

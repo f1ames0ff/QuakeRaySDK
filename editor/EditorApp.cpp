@@ -618,6 +618,11 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
             m_materialBakes.InvalidateTexture(m_instance, existing);
             m_previewMaterialBakes.InvalidateTexture(m_instance, existing);
             m_runtime.dynamicMaterialBakes.InvalidateTexture(m_instance, existing);
+            m_runtime.overlayCache.InvalidateImage(m_instance, key);
+            if (tex.name != key)
+            {
+                m_runtime.overlayCache.InvalidateImage(m_instance, tex.name);
+            }
             m_materialsChanged = true;
         }
         return existing;
@@ -636,6 +641,7 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
     EditorMaterialEmission emission;
     if (m_instance != nullptr)
     {
+        m_runtime.overlayCache.InvalidateImage(m_instance, key);
         EditorSceneRuntime::CreatePoolMaterial(m_instance, m_scene.textures.back(), material,
                                                emission);
     }
@@ -1743,6 +1749,11 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.alphaScale =
         (state.params.type == EditorMaterialType::Glass) ? state.params.transparency : 1.0f;
     input.disabledStagesMask = state.params.disabledStagesMask;
+    input.baseTextureOverride = state.params.baseTexture;
+    input.texCoordScale[0] = state.params.textureScaleU;
+    input.texCoordScale[1] = state.params.textureScaleV;
+    input.texCoordOffset[0] = state.params.textureOffsetU;
+    input.texCoordOffset[1] = state.params.textureOffsetV;
     input.baseStageIndex = sec.baseStageIndex;
     input.firstStage = slice.firstStage;
     input.endStage = slice.endStage;

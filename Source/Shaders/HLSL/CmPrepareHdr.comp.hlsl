@@ -32,6 +32,11 @@ float3 blendEmissionLayer( const float3 hdr, const float3 layer, const uint mode
 
     const float3 base     = clamp( hdr, (float3)0.0, (float3)1.0 );
     const float3 emiss    = clamp( layer, (float3)0.0, (float3)1.0 );
+    if( mode == 1u )
+    {
+        return hdr + max( emiss * ( (float3)1.0 - base ), (float3)0.0 ) + max( layer - (float3)1.0, (float3)0.0 );
+    }
+
     const float  coverage = clamp( max( max( layer.x, layer.y ), layer.z ), 0.0, 1.0 );
 
     float3 blended = emiss;
@@ -47,6 +52,7 @@ float3 blendEmissionLayer( const float3 hdr, const float3 layer, const uint mode
     {
         blended = clamp( base / max( (float3)1.0 - emiss, (float3)1e-3 ), (float3)0.0, (float3)1.0 );
     }
+    blended = max( blended, base );
 
     return hdr + ( blended - base ) * coverage + max( layer - 1.0, 0.0 );
 }

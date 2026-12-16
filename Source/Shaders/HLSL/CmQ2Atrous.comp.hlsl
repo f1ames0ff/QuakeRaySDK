@@ -384,6 +384,7 @@ filter_image(
     float inv_lum_scale_spec = 0.0;
     float lum_mean_spec = 0.0;
     float active_noise_t = 0.0;
+    float steady_rough_t = 0.0;
     if (specActive)
     {
         const float sp_spec_mean = (sp_spec_w > 1e-6) ? (sp_spec_s1 / sp_spec_w) : center_l_spec;
@@ -408,8 +409,9 @@ filter_image(
         const float noise_t = smoothstep(0.03, 0.30, eff_rel_var_spec);
         const float short_hist_t = saturate((6.0 - hist_len_spec) / 5.0);
         active_noise_t = max(noise_t, short_hist_t);
+        steady_rough_t = max(active_noise_t, 0.50 * smoothstep(0.22, 0.52, roughness_center));
         const float base_lum_tol = (Q2_FLT_ATROUS_LUM_SPEC * 0.25) * sqrt(eff_var_spec) + 0.08;
-        const float rough_lum_tol = rough_relax_spec * active_noise_t * (0.15 + 0.45 * max(lum_mean_spec, 0.0));
+        const float rough_lum_tol = rough_relax_spec * steady_rough_t * (0.15 + 0.45 * max(lum_mean_spec, 0.0));
         inv_lum_scale_spec = (Q2_FLT_ATROUS_LUM_SPEC != 0.0)
             ? (1.0 / (base_lum_tol + rough_lum_tol))
             : 0.0;
@@ -490,8 +492,8 @@ filter_image(
             * (spec_eff_dist / max(abs(depth_center) + spec_eff_dist, 1e-3))
             * globalUniform.renderHeight * 0.5;
         const float hist_floor_radius = lerp(6.0, 0.0, saturate((hist_len_spec - 1.0) / 7.0));
-        const float noise_floor_radius = lerp(0.0, 6.0, smoothstep(0.04, 0.18, roughness_center)) * active_noise_t;
-        const float hist_taper = lerp(1.0, lerp(0.55, 1.0, active_noise_t), saturate((hist_len_spec - 8.0) / 32.0));
+        const float noise_floor_radius = lerp(0.0, 6.0, smoothstep(0.04, 0.18, roughness_center)) * steady_rough_t;
+        const float hist_taper = lerp(1.0, lerp(0.55, 1.0, steady_rough_t), saturate((hist_len_spec - 8.0) / 32.0));
         const float mirror_hist_blend = (globalUniform.giBounceRays.x < 0.75) ? saturate((hist_len_spec - 1.0) / 3.0) : 1.0;
         const float mirror_gate = lerp(1.0, smoothstep(0.02, 0.035, roughness_center), mirror_hist_blend);
         const float eff_spec_radius = max(spec_cone_radius * hist_taper, max(hist_floor_radius, noise_floor_radius)) * mirror_gate;
@@ -618,7 +620,7 @@ filter_image(
                 : ((q2AtrousIteration == 2u) ? (xx != 0 && yy != 0) : true);
             const float hf_kernel_w = (q2AtrousIteration == 2u) ? 0.5 : kernel_w;
 
-            const int2 p_spec = ipos + int2(xx, yy) * step_size;
+            const int2 p_spec = ipos + int2(xx * step_size, yy * step_size);
             const bool spec_in_bounds = all(p_spec >= int2(field_left, 0))
                 && all(p_spec < int2(field_right, height));
 
@@ -636,15 +638,21 @@ filter_image(
                 const float roughness = framebufMetallicRoughness_Sampled.Load(int3(p_spec, 0)).y;
 
                 const float dist_z = abs(depth_center - depth_spec) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
-                const float depthExpSpec = dist_z / float(step_size);
+                const float dot_geo_spec = max(0.0, dot(geo_normal_center, geo_normal_spec));
+                const float3 delta_pos_spec = pos_spec_enc.xyz - pos_center;
+                const float plane_dist_spec =
+                    max(abs(dot(delta_pos_spec, geo_normal_center)), abs(dot(delta_pos_spec, geo_normal_spec))) /
+                    max(min(abs(depth_center), abs(depth_spec)), 1e-3);
+                const float geomExpSpec = dist_z + plane_dist_spec * 35.0;
                 const bool spec_fp = ((asuint(pos_spec_enc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
                 const bool spec_valid = (abs(depth_spec) <= globalUniform.rayLength)
                     && ((depth_center * depth_spec) > 0.0)
                     && (spec_fp == is_first_person_center)
-                    && (depthExpSpec <= 9.0);
+                    && (dot_geo_spec >= 0.25)
+                    && (geomExpSpec <= 9.0);
 
                 float w_spec_geom = kernel_w * spec_filter_width_scale
-                    * q2Pow16(max(0.0, dot(geo_normal_center, geo_normal_spec)));
+                    * q2Pow16(dot_geo_spec);
                 const float NdotN_s = max(0.0, dot(normal_center, normal_spec));
                 if(normal_weight_spec > 0)
                 {
@@ -658,7 +666,7 @@ filter_image(
                     const float l_spec = getLuminance(c_spec.rgb);
                     const float dist_l_spec = abs(lum_mean_spec - l_spec);
                     const float specLumExp = (inv_lum_scale_spec > 0.0) ? (dist_l_spec * inv_lum_scale_spec) : 0.0;
-                    const float w_spec = w_spec_geom * exp(-(depthExpSpec + specLumExp + abs(roughness - roughness_center) * rough_sharpness));
+                    const float w_spec = w_spec_geom * exp(-(geomExpSpec + specLumExp + abs(roughness - roughness_center) * rough_sharpness));
 
                     sum_color_spec += c_spec.rgb * w_spec;
                     if (q2AtrousIteration != 3u)

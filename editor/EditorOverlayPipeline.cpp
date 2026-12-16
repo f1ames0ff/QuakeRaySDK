@@ -761,18 +761,29 @@ const std::string &ResolveOverlayStageTextureName(const EditorOverlayUploadInput
                                                   const EditorOverlayStage &stage,
                                                   bool isAdditive, const std::string &activeTexture)
 {
-    if (input.explicitEmissiveStage >= 0 || stage.animated ||
-        input.emissiveTextureOverride.empty() ||
-        !IsOverlayStageEmissive(input, stageIndex, stage, isAdditive))
+    const bool isBaseOverride =
+        stageIndex == input.baseStageIndex && !input.baseTextureOverride.empty() &&
+        !stage.isLightmap && !stage.isWhite && !stage.isEnvironment;
+    if (input.explicitEmissiveStage < 0 && !stage.animated &&
+        !input.emissiveTextureOverride.empty() &&
+        IsOverlayStageEmissive(input, stageIndex, stage, isAdditive))
     {
-        return activeTexture;
+        const std::string activeStem =
+            StripEditorImageExtension(NormalizeEditorAssetPath(activeTexture));
+        const std::string defaultStem =
+            StripEditorImageExtension(NormalizeEditorAssetPath(input.defaultEmissiveTexture));
+        if (!defaultStem.empty() && activeStem == defaultStem)
+        {
+            return input.emissiveTextureOverride;
+        }
     }
-    const std::string activeStem =
-        StripEditorImageExtension(NormalizeEditorAssetPath(activeTexture));
-    const std::string defaultStem =
-        StripEditorImageExtension(NormalizeEditorAssetPath(input.defaultEmissiveTexture));
-    return (!defaultStem.empty() && activeStem == defaultStem) ? input.emissiveTextureOverride
-                                                               : activeTexture;
+    return isBaseOverride ? input.baseTextureOverride : activeTexture;
+}
+
+bool HasNonIdentityOverlayTexTransform(const EditorOverlayUploadInput &input)
+{
+    return input.texCoordScale[0] != 1.0f || input.texCoordScale[1] != 1.0f ||
+           input.texCoordOffset[0] != 0.0f || input.texCoordOffset[1] != 0.0f;
 }
 
 bool ShouldUploadDynamicEmissiveStage(const EditorOverlayUploadInput &input, bool addScreenEmission,
@@ -860,8 +871,22 @@ void UploadDynamicEmissiveOverlayStage(const OverlayStageUploadState &ctx, size_
     info.pIndices = rayIndices.data();
     info.layerColors[0] = { emissionScale, emissionScale, emissionScale, 1.0f };
     info.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-    info.texCoordScale[0] = 1.0f;
-    info.texCoordScale[1] = 1.0f;
+    if (!stage.isEnvironment)
+    {
+        info.texCoordScale[0] = input.texCoordScale[0];
+        info.texCoordScale[1] = input.texCoordScale[1];
+        info.texCoordOffset[0] = input.texCoordOffset[0];
+        info.texCoordOffset[1] = input.texCoordOffset[1];
+        if (HasNonIdentityOverlayTexTransform(input))
+        {
+            info.flags |= QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT;
+        }
+    }
+    else
+    {
+        info.texCoordScale[0] = 1.0f;
+        info.texCoordScale[1] = 1.0f;
+    }
     info.defaultRoughness = kEditorDefaultRoughness;
     info.defaultEmission = std::clamp(emissionScale, 0.0f, 1.0f);
     info.geomMaterial.layerMaterials[0] = material;
@@ -940,8 +965,22 @@ void UploadSingleOverlayStage(const OverlayStageUploadState &ctx, size_t stageIn
     info.transform.matrix[1][1] = 1.0f;
     info.transform.matrix[2][2] = 1.0f;
     info.color = { rgbScale, rgbScale, rgbScale, alphaWave * input.alphaScale };
-    info.texCoordScale[0] = 1.0f;
-    info.texCoordScale[1] = 1.0f;
+    if (!stage.isEnvironment)
+    {
+        info.texCoordScale[0] = input.texCoordScale[0];
+        info.texCoordScale[1] = input.texCoordScale[1];
+        info.texCoordOffset[0] = input.texCoordOffset[0];
+        info.texCoordOffset[1] = input.texCoordOffset[1];
+        if (HasNonIdentityOverlayTexTransform(input))
+        {
+            state |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+        }
+    }
+    else
+    {
+        info.texCoordScale[0] = 1.0f;
+        info.texCoordScale[1] = 1.0f;
+    }
     info.material = material;
     info.pipelineState = state;
     info.blendFuncSrc = source;
@@ -1032,6 +1071,9 @@ struct OverlayMaterialScale
     bool baseStageDisabled = false;
     std::string defaultEmissiveTexture;
     std::string emissiveOverride;
+    std::string baseOverride;
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
 };
 
 int32_t ResolveExplicitOverlayEmissiveStage(const EditorTexture *tex,
@@ -1120,6 +1162,11 @@ bool ResolveOverlayMaterialScale(const EditorMaterialTable &materials, const Edi
     out.colorScale = matParams.baseFactor;
     out.alphaScale = (matParams.type == EditorMaterialType::Glass) ? matParams.transparency : 1.0f;
     out.disabledStagesMask = matParams.disabledStagesMask;
+    out.baseOverride = matParams.baseTexture;
+    out.texCoordScale[0] = matParams.textureScaleU;
+    out.texCoordScale[1] = matParams.textureScaleV;
+    out.texCoordOffset[0] = matParams.textureOffsetU;
+    out.texCoordOffset[1] = matParams.textureOffsetV;
     out.suppressEnvironmentStages =
         matParams.mirror && matParams.type == EditorMaterialType::None;
     const bool keepWaterOverlays =
@@ -1196,6 +1243,45 @@ void EditorOverlayCache::ResetHandlesOnly()
 {
     m_cutoutBackingMaterial = QR_NO_MATERIAL;
     m_overlayMaterials.clear();
+}
+
+bool EditorOverlayCache::InvalidateImage(QrInstance instance, const std::string &imageName)
+{
+    const std::string targetNorm = NormalizeEditorAssetPath(imageName);
+    const std::string targetStem = StripEditorImageExtension(targetNorm);
+    if (targetStem.empty())
+    {
+        return false;
+    }
+
+    const auto matchesTarget = [&](const std::string &cacheKey) {
+        const size_t sep = cacheKey.find('|');
+        const std::string keyPath = sep == std::string::npos ? cacheKey : cacheKey.substr(0, sep);
+        const std::string keyStem = StripEditorImageExtension(keyPath);
+        if (keyStem.empty())
+        {
+            return false;
+        }
+        return keyStem == targetStem || ("textures/" + keyStem) == targetStem ||
+               keyStem == ("textures/" + targetStem);
+    };
+
+    bool invalidated = false;
+    for (auto it = m_overlayMaterials.begin(); it != m_overlayMaterials.end();)
+    {
+        if (!matchesTarget(it->first))
+        {
+            ++it;
+            continue;
+        }
+        if (instance != nullptr && it->second != QR_NO_MATERIAL)
+        {
+            qrDestroyMaterial(instance, it->second);
+        }
+        it = m_overlayMaterials.erase(it);
+        invalidated = true;
+    }
+    return invalidated;
 }
 
 QrMaterial EditorOverlayCache::GetCutoutBackingMaterial(QrInstance instance)
@@ -1664,6 +1750,11 @@ void UploadEditorOverlaySurfaces(QrInstance instance,
         input.overlaySurfaceIndex = item.index;
         input.defaultEmissiveTexture = std::move(scale.defaultEmissiveTexture);
         input.emissiveTextureOverride = std::move(scale.emissiveOverride);
+        input.baseTextureOverride = std::move(scale.baseOverride);
+        input.texCoordScale[0] = scale.texCoordScale[0];
+        input.texCoordScale[1] = scale.texCoordScale[1];
+        input.texCoordOffset[0] = scale.texCoordOffset[0];
+        input.texCoordOffset[1] = scale.texCoordOffset[1];
         UploadEditorOverlayStageSet(instance, input, cam, options.timeSeconds, resolveOverlayMat);
     }
 }
