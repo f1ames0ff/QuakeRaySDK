@@ -167,6 +167,7 @@ constexpr LightSetAccess LightShaftVolume = LightSetAccess::FroxelFill;
 constexpr LightSetAccess RasterOverlay = LightSetAccess::ReadOnly;
 constexpr LightSetAccess VolumetricSmoke = LightSetAccess::ReadOnly;
 constexpr LightSetAccess GpuParticles = LightSetAccess::ReadOnly;
+constexpr LightSetAccess WaterCaustics = LightSetAccess::ReadOnly;
 } // namespace LightSetConsumer
 
 static_assert(LIGHT_SET_WRITABLE_BINDING_COUNT == 10u, "set 6 exposes ten writable bindings");

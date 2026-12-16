@@ -204,6 +204,7 @@ void InitEmitterAggregateFromFirst(const EditorEmitterLightOverride &first,
                                    MultiEmitterAggregate &agg)
 {
     agg.enabled = first.enabled;
+    agg.hasOffset = first.hasOffset;
     agg.radius = first.radius;
     agg.intensity = first.intensity;
     std::copy_n(first.offset, 3, agg.offset);
@@ -213,6 +214,14 @@ void InitEmitterAggregateFromFirst(const EditorEmitterLightOverride &first,
     std::copy_n(first.dir, 3, agg.dir);
     agg.angleInner = first.angleInner;
     agg.angleOuter = first.angleOuter;
+    agg.lightShafts = first.lightShafts;
+    agg.lightShaftsPower = first.lightShaftsPower;
+    agg.lightShaftsDistance = first.lightShaftsDistance;
+    agg.lightShaftsFalloff = first.lightShaftsFalloff;
+    agg.heatHaze = first.heatHaze;
+    agg.heatHazeStrength = first.heatHazeStrength;
+    agg.heatHazeRadius = first.heatHazeRadius;
+    agg.heatHazeHeight = first.heatHazeHeight;
     agg.forceRasterize = first.forceRasterize;
 }
 
@@ -239,11 +248,32 @@ void AccumulateEmitterDirection(const EditorEmitterLightOverride &ov,
     }
 }
 
+void AccumulateEmitterEffectDiffs(const EditorEmitterLightOverride &ov,
+                                  const EditorEmitterLightOverride &first,
+                                  MultiEmitterAggregate &agg)
+{
+    agg.mixedLightShafts = agg.mixedLightShafts || (ov.lightShafts != first.lightShafts);
+    agg.mixedLightShaftsPower =
+        agg.mixedLightShaftsPower || !FloatNear(ov.lightShaftsPower, first.lightShaftsPower);
+    agg.mixedLightShaftsDistance = agg.mixedLightShaftsDistance ||
+                                   !FloatNear(ov.lightShaftsDistance, first.lightShaftsDistance);
+    agg.mixedLightShaftsFalloff =
+        agg.mixedLightShaftsFalloff || !FloatNear(ov.lightShaftsFalloff, first.lightShaftsFalloff);
+    agg.mixedHeatHaze = agg.mixedHeatHaze || (ov.heatHaze != first.heatHaze);
+    agg.mixedHeatHazeStrength =
+        agg.mixedHeatHazeStrength || !FloatNear(ov.heatHazeStrength, first.heatHazeStrength);
+    agg.mixedHeatHazeRadius =
+        agg.mixedHeatHazeRadius || !FloatNear(ov.heatHazeRadius, first.heatHazeRadius);
+    agg.mixedHeatHazeHeight =
+        agg.mixedHeatHazeHeight || !FloatNear(ov.heatHazeHeight, first.heatHazeHeight);
+}
+
 void AccumulateEmitterFieldDiffs(const EditorEmitterLightOverride &ov,
                                  const EditorEmitterLightOverride &first,
                                  MultiEmitterAggregate &agg)
 {
     agg.mixedEnabled = agg.mixedEnabled || (ov.enabled != first.enabled);
+    agg.mixedHasOffset = agg.mixedHasOffset || (ov.hasOffset != first.hasOffset);
     agg.mixedRadius = agg.mixedRadius || !FloatNear(ov.radius, first.radius);
     agg.mixedIntensity = agg.mixedIntensity || !FloatNear(ov.intensity, first.intensity);
     for (int axis = 0; axis < 3; ++axis)
@@ -260,6 +290,7 @@ void AccumulateEmitterFieldDiffs(const EditorEmitterLightOverride &ov,
     agg.mixedAngleOuter = agg.mixedAngleOuter || !FloatNear(ov.angleOuter, first.angleOuter);
     agg.mixedForceRasterize =
         agg.mixedForceRasterize || (ov.forceRasterize != first.forceRasterize);
+    AccumulateEmitterEffectDiffs(ov, first, agg);
 }
 
 void ScanVisibleLightsInto(const LightProjectionCamera &cam, const std::vector<EditorLight> &list,
@@ -759,7 +790,10 @@ MultiEmitterAggregate AggregateMultiEmitterOverrides(
     const EditorEmitterLightOverride *firstInstance = nullptr;
     for (const EditorEmitterLightOverride &ov : overrides)
     {
+        agg.anyHasOffset = agg.anyHasOffset || ov.hasOffset;
         agg.anySpot = agg.anySpot || ov.spot;
+        agg.anyLightShafts = agg.anyLightShafts || ov.lightShafts;
+        agg.anyHeatHaze = agg.anyHeatHaze || ov.heatHaze;
         agg.anyGroupEdit = agg.anyGroupEdit || ov.groupEdit;
         agg.anyInstanceEdit = agg.anyInstanceEdit || !ov.groupEdit;
         AccumulateEmitterDirection(ov, firstInstance, agg);

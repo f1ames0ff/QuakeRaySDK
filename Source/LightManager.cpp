@@ -164,6 +164,142 @@ namespace
         return light;
     }
 
+    uint16_t FloatToHalfBitsLocal(float value)
+    {
+        if (!std::isfinite(value))
+        {
+            return 0u;
+        }
+        const float clamped = std::clamp(value, -65504.0f, 65504.0f);
+        const uint32_t bits = std::bit_cast<uint32_t>(clamped);
+        const uint32_t sign = (bits >> 16u) & 0x8000u;
+        const int32_t exp = int32_t((bits >> 23u) & 0xFFu) - 127 + 15;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+            {
+                return static_cast<uint16_t>(sign);
+            }
+            mant = (mant | 0x800000u) >> (14 - exp);
+            return static_cast<uint16_t>(sign | mant);
+        }
+        if (exp >= 31)
+        {
+            return static_cast<uint16_t>(sign | 0x7BFFu);
+        }
+        return static_cast<uint16_t>(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
+    }
+
+    uint32_t EncodeHalfExtentLog8(float halfExtent)
+    {
+        constexpr float kLogMin = 0.005f;
+        constexpr float kLogMax = 128.0f;
+        constexpr float kLogRange = 14.643856f;
+        const float clamped = std::clamp(halfExtent, kLogMin, kLogMax);
+        const float norm = std::log2(clamped / kLogMin) / kLogRange;
+        return static_cast<uint32_t>(std::clamp(std::lround(norm * 254.0f), 0l, 254l)) + 1u;
+    }
+
+    bool TryBuildLocalPlaneBasis(const float normal[3], const float axisHint[3],
+                                 float outN[3], float outU[3], float outV[3])
+    {
+        const float nLenSq = Utils::Dot(normal, normal);
+        if (!(nLenSq > 1e-12f))
+        {
+            return false;
+        }
+        const float invN = 1.0f / std::sqrt(nLenSq);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outN[axis] = normal[axis] * invN;
+        }
+        const float aDotN = Utils::Dot(axisHint, outN);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outU[axis] = axisHint[axis] - outN[axis] * aDotN;
+        }
+        const float uLenSq = Utils::Dot(outU, outU);
+        if (!(uLenSq > 1e-10f))
+        {
+            return false;
+        }
+        const float invU = 1.0f / std::sqrt(uLenSq);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outU[axis] *= invU;
+        }
+        outV[0] = outN[1] * outU[2] - outN[2] * outU[1];
+        outV[1] = outN[2] * outU[0] - outN[0] * outU[2];
+        outV[2] = outN[0] * outU[1] - outN[1] * outU[0];
+        const float vLenSq = Utils::Dot(outV, outV);
+        if (!(vLenSq > 1e-10f))
+        {
+            return false;
+        }
+        const float invV = 1.0f / std::sqrt(vLenSq);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outV[axis] *= invV;
+        }
+        return true;
+    }
+
+    void EncodeTexturedAreaLocalObb(const QrTexturedAreaLightUploadInfo &info, int numVerts,
+                                    ShLightEncoded &light)
+    {
+        float unitN[3] = {};
+        float uAxis[3] = {};
+        float vAxis[3] = {};
+        if (numVerts < 3 ||
+            !TryBuildLocalPlaneBasis(info.normal.data, info.A.data, unitN, uAxis, vAxis))
+        {
+            return;
+        }
+
+        float uMin = 1e30f;
+        float uMax = -1e30f;
+        float vMin = 1e30f;
+        float vMax = -1e30f;
+        float maxAbsN = 0.0f;
+        for (int i = 0; i < numVerts; i++)
+        {
+            const float u = info.uvVerts[i].data[0];
+            const float w = info.uvVerts[i].data[1];
+            const float d[3] = {
+                info.A.data[0] * u + info.B.data[0] * w,
+                info.A.data[1] * u + info.B.data[1] * w,
+                info.A.data[2] * u + info.B.data[2] * w,
+            };
+            maxAbsN = std::max(maxAbsN, std::fabs(Utils::Dot(d, unitN)));
+            const float ku = Utils::Dot(d, uAxis);
+            const float kv = Utils::Dot(d, vAxis);
+            uMin = std::min(uMin, ku);
+            uMax = std::max(uMax, ku);
+            vMin = std::min(vMin, kv);
+            vMax = std::max(vMax, kv);
+        }
+        if (!(maxAbsN <= 0.005f))
+        {
+            return;
+        }
+
+        const float midU = 0.5f * (uMin + uMax);
+        const float midV = 0.5f * (vMin + vMax);
+        const float halfU = std::max(0.5f * (uMax - uMin), 0.01f);
+        const float halfV = std::max(0.5f * (vMax - vMin), 0.01f);
+        if (!std::isfinite(midU) || !std::isfinite(midV) ||
+            std::fabs(midU) > 65000.0f || std::fabs(midV) > 65000.0f)
+        {
+            return;
+        }
+
+        const uint32_t packedExt16 = EncodeHalfExtentLog8(halfU) | (EncodeHalfExtentLog8(halfV) << 8u);
+        light.data_2[3] = static_cast<float>(numVerts) + static_cast<float>(packedExt16) * (1.0f / 131072.0f);
+        light.__pad0 = uint32_t(FloatToHalfBitsLocal(midU)) |
+                       (uint32_t(FloatToHalfBitsLocal(midV)) << 16u);
+    }
+
     ShLightEncoded EncodeAsTexturedAreaLight(const QrTexturedAreaLightUploadInfo &info, uint32_t textureIndex)
     {
         ShLightEncoded light = {};
@@ -198,6 +334,7 @@ namespace
 
         EncodeCone(light, info.angleInner, info.angleOuter, projector);
         light.projector = projector ? 1.0f : 0.0f;
+        EncodeTexturedAreaLocalObb(info, numVerts, light);
 
         return light;
     }
@@ -2058,7 +2195,7 @@ bool TryBuildTexturedAreaSourceObb(const ShLightEncoded &encoded, const LightGri
                                    LightGridObb &outObb)
 {
     float axisZ[3] = {};
-    const int vertCount = std::clamp(static_cast<int>(std::lround(encoded.data_2[3])), 0,
+    const int vertCount = std::clamp(static_cast<int>(std::floor(encoded.data_2[3])), 0,
                                      MAX_TEXTURED_AREA_LIGHT_VERTS);
     if (vertCount <= 0 || !TryNormalizeFloat3(encoded.data_7, axisZ))
     {

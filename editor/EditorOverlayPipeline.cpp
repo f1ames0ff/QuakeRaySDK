@@ -1473,6 +1473,13 @@ const EditorTexture *FindEditorSurfaceTexture(const EditorScene &scene,
     return FindEditorSceneTextureByName(scene, surface.textureName);
 }
 
+bool HasDirectEmissiveOverride(const EditorMaterialParams &params)
+{
+    return !params.emissiveTexture.empty() ||
+           (params.hasColorEmissive && !params.emissiveBlocks.empty()) ||
+           HasEditorUniformFullTextureEmissive(params);
+}
+
 bool EditorTextureHasAutoEmissiveSource(const EditorTexture *tex, const EditorMaterialParams &params)
 {
     if (!params.enabled || !params.emissiveEnabled || params.luma ||
@@ -1484,8 +1491,7 @@ bool EditorTextureHasAutoEmissiveSource(const EditorTexture *tex, const EditorMa
     {
         return false;
     }
-    if (!params.emissiveTexture.empty() ||
-        (params.hasColorEmissive && !params.emissiveBlocks.empty()))
+    if (HasDirectEmissiveOverride(params))
     {
         return true;
     }

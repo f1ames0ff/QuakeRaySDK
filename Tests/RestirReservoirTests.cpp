@@ -16,6 +16,8 @@
 
 #include "RestirReservoir.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -531,6 +533,548 @@ void TestUnoccludedMeanPartitionDropClamp()
           qray::RestirWeight(flashHistory));
 }
 
+float EvalMaskedAreaRisCpu(uint16_t seed16, float activeFraction, float activeRadiance)
+{
+    uint32_t state = uint32_t(seed16) * 747796405u + 2891336453u;
+    auto nextFloat = [&state]() -> float {
+        state = state * 1664525u + 1013904223u;
+        return float(state >> 8) * (1.0f / 16777216.0f);
+    };
+
+    float wSum = 0.0f;
+    float chosenW = 0.0f;
+    for (int k = 0; k < 4; k++)
+    {
+        const float w = (nextFloat() < activeFraction) ? activeRadiance : 0.0f;
+        wSum += w;
+        if (w > 0.0f && nextFloat() * wSum < w)
+        {
+            chosenW = w;
+        }
+    }
+    return (wSum > 0.0f && chosenW > 0.0f) ? (chosenW * (wSum * 0.25f) / chosenW) : 0.0f;
+}
+
+void TestPackedSampleSeedAndMaskedAreaUnbiased()
+{
+    static_assert(sizeof(qray::RestirReservoir) == 16u, "RestirReservoir must stay 16 bytes");
+
+    const uint32_t packed = qray::RestirPackLightSample(317u, 0xBEEFu);
+    CHECK(qray::RestirLightId(packed) == 317u && qray::RestirSampleSeed16(packed) == 0xBEEFu,
+          "RestirPackLightSample must round-trip light ID and 16-bit sample seed");
+
+    const qray::RestirReservoir seeded = MakeReservoir(packed, 1u, 2.5f, 1.0f);
+    CHECK(qray::RestirIsUsable(seeded), "packed sampleSeed16 must keep usable reservoir valid");
+
+    qray::RestirReservoir remapped = seeded;
+    uint32_t remapTable[400] = {};
+    remapTable[317u] = 12u;
+    CHECK(qray::RestirRemapHistory(remapped, remapTable, 400u) &&
+              qray::RestirLightId(remapped.lightIndex) == 12u &&
+              qray::RestirSampleSeed16(remapped.lightIndex) == 0xBEEFu,
+          "RestirRemapHistory must preserve packed sampleSeed16 across light ID remap");
+
+    qray::RestirReservoir clamped = MakeReservoir(qray::RestirPackLightSample(1u, 0xCAFEu), 16u,
+                                                  16.0f * 0.24f * 168.0f, 0.24f);
+    const qray::RestirReservoir emptyCanon = MakeReservoir(qray::kRestirLightIndexNone, 1u, 0.0f, 0.0f);
+    qray::RestirClampHistoryPartitionDropWithMean(clamped, emptyCanon, 0.24f, 0.24f);
+    CHECK(qray::RestirSampleSeed16(clamped.lightIndex) == 0xCAFEu &&
+              qray::RestirWeight(clamped) <= 6.01f,
+          "partition drop clamp must clamp weight while keeping sampleSeed16 intact");
+
+    // Monte Carlo unbiasedness for masked area light (alpha=0.20, rad=5.0 -> true mean=1.0)
+    // across 3 merged pixel reservoirs carrying their surviving seed16 vs re-rolling at dest.
+    constexpr float kAlpha = 0.20f;
+    constexpr float kRad = 5.0f;
+    constexpr int   kTrials = 20000;
+    uint32_t rng = 0x13572468u;
+    auto nextFloat = [&rng]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return float(rng >> 8) * (1.0f / 16777216.0f);
+    };
+    auto nextSeed16 = [&rng]() -> uint16_t {
+        rng = rng * 747796405u + 2891336453u;
+        return static_cast<uint16_t>((rng >> 16) | 1u);
+    };
+
+    double seededSum = 0.0;
+    double unseededSum = 0.0;
+    for (int t = 0; t < kTrials; t++)
+    {
+        qray::RestirReservoir dst;
+        const uint16_t dstSeed = nextSeed16();
+        for (int n = 0; n < 3; n++)
+        {
+            const uint16_t s16 = (n == 0) ? dstSeed : nextSeed16();
+            qray::RestirReservoir src;
+            src.sampleCount = 1u;
+            if (EvalMaskedAreaRisCpu(s16, kAlpha, kRad) > 0.0f)
+            {
+                src.lightIndex = qray::RestirPackLightSample(1u, s16);
+                src.weightSum = 1.0f;
+                src.selectedTarget = 1.0f;
+            }
+            if (n == 0)
+            {
+                dst = src;
+            }
+            else
+            {
+                qray::RestirMerge(dst, src, 1.0f, 1.0f, nextFloat());
+            }
+        }
+        if (qray::RestirIsUsable(dst))
+        {
+            const float w = qray::RestirWeight(dst);
+            seededSum += double(w) * double(EvalMaskedAreaRisCpu(
+                                         uint16_t(qray::RestirSampleSeed16(dst.lightIndex)), kAlpha, kRad));
+            unseededSum += double(w) * double(EvalMaskedAreaRisCpu(dstSeed, kAlpha, kRad));
+        }
+    }
+
+    const double seededMean = seededSum / double(kTrials);
+    const double unseededMean = unseededSum / double(kTrials);
+    CHECK(std::fabs(seededMean - 1.0) < 0.025 && unseededMean < 0.76,
+          "packed sampleSeed16 masked area RIS must stay unbiased (seeded=%.4f vs unseeded=%.4f)",
+          seededMean, unseededMean);
+}
+
+struct CornerRisStats
+{
+    double mean = 0.0;
+    double variance = 0.0;
+    double misMean = 0.0;
+};
+
+struct CornerLightSpec
+{
+    uint32_t lightId = 0u;
+    float    unoccTarget = 0.0f;
+    float    propPdf = 0.0f;
+    float    trueVis = 1.0f;
+};
+
+CornerLightSpec SampleCornerProposal(float u)
+{
+    // 2 visible room lights (pdf=0.10, target=1.0), 4 bright occluded traps (pdf=0.015,
+    // target=30.0, vis=0), and 24 dim lights (pdf=0.74/24, target=0.04, vis=1.0). Exact=2.96.
+    if (u < 0.20f)
+    {
+        const uint32_t idx = (u < 0.10f) ? 1u : 2u;
+        return { idx, 1.0f, 0.10f, 1.0f };
+    }
+    if (u < 0.26f)
+    {
+        const uint32_t idx = 3u + std::min(uint32_t((u - 0.20f) / 0.015f), 3u);
+        return { idx, 30.0f, 0.015f, 0.0f };
+    }
+    const float rem = (u - 0.26f) / 0.74f;
+    const uint32_t idx = 7u + std::min(uint32_t(rem * 24.0f), 23u);
+    return { idx, 0.04f, 0.74f / 24.0f, 1.0f };
+}
+
+float EvalCornerLightTrueTarget(uint32_t lightId)
+{
+    if (lightId >= 1u && lightId <= 2u)
+    {
+        return 1.0f;
+    }
+    if (lightId >= 7u && lightId <= 30u)
+    {
+        return 0.04f;
+    }
+    return 0.0f;
+}
+
+float EvalCornerLightUnoccTarget(uint32_t lightId)
+{
+    if (lightId >= 1u && lightId <= 2u)
+    {
+        return 1.0f;
+    }
+    if (lightId >= 3u && lightId <= 6u)
+    {
+        return 30.0f;
+    }
+    if (lightId >= 7u && lightId <= 30u)
+    {
+        return 0.04f;
+    }
+    return 0.0f;
+}
+
+template <typename RngFn>
+qray::RestirReservoir BuildCanonicalCornerReservoir(uint32_t candidates,
+                                                  uint32_t numStrata,
+                                                  bool useVisCulling,
+                                                  RngFn &&nextFloat)
+{
+    bool occKnown[32] = {};
+    qray::RestirReservoir finalRes;
+    for (uint32_t k = 0u; k < numStrata; k++)
+    {
+        const uint32_t start = (candidates * k) / numStrata;
+        const uint32_t end = (candidates * (k + 1u)) / numStrata;
+        qray::RestirReservoir sRes;
+        float chosenUnocc = 0.0f;
+        for (uint32_t j = start; j < end; j++)
+        {
+            const CornerLightSpec prop = SampleCornerProposal(nextFloat());
+            float visEst = 1.0f;
+            if (useVisCulling && prop.lightId >= 3u && prop.lightId <= 6u)
+            {
+                visEst = occKnown[prop.lightId] ? 0.008f : 0.04f;
+            }
+            const float visTarget = prop.unoccTarget * visEst;
+            const float visWeight = visTarget / prop.propPdf;
+            if (qray::RestirAddSample(sRes, prop.lightId, visWeight, visTarget, nextFloat()))
+            {
+                chosenUnocc = prop.unoccTarget;
+            }
+        }
+        if (qray::RestirIsUsable(sRes) && chosenUnocc > 0.0f)
+        {
+            const float unbiasedW = qray::RestirWeight(sRes);
+            sRes.selectedTarget = chosenUnocc;
+            sRes.weightSum = unbiasedW * float(sRes.sampleCount) * chosenUnocc;
+            if (sRes.lightIndex >= 3u && sRes.lightIndex <= 6u)
+            {
+                occKnown[sRes.lightIndex] = true;
+                sRes.lightIndex = qray::kRestirLightIndexNone;
+                sRes.weightSum = 0.0f;
+                sRes.selectedTarget = 0.0f;
+            }
+        }
+        const bool hadPrevWeight = finalRes.weightSum > 0.0f;
+        finalRes.sampleCount += sRes.sampleCount;
+        finalRes.weightSum += sRes.weightSum;
+        if (sRes.weightSum > 0.0f &&
+            (!hadPrevWeight || nextFloat() * finalRes.weightSum < sRes.weightSum))
+        {
+            finalRes.lightIndex = sRes.lightIndex;
+            finalRes.selectedTarget = sRes.selectedTarget;
+        }
+    }
+    return finalRes;
+}
+
+CornerRisStats RunCornerRisExperiment(uint32_t candidates,
+                                      uint32_t numStrata,
+                                      bool useVisCulling,
+                                      int trials)
+{
+    uint32_t rng = 0x51A9F301u ^ (candidates * 977u + (useVisCulling ? 131u : 0u));
+    auto nextFloat = [&rng]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return float(rng >> 8) * (1.0f / 16777216.0f);
+    };
+
+    double sum = 0.0;
+    double sumSq = 0.0;
+    double misSum = 0.0;
+    for (int t = 0; t < trials; t++)
+    {
+        qray::RestirReservoir cur = BuildCanonicalCornerReservoir(candidates, numStrata, useVisCulling, nextFloat);
+        const double val = qray::RestirIsUsable(cur)
+            ? double(qray::RestirWeight(cur)) * double(EvalCornerLightTrueTarget(cur.lightIndex))
+            : 0.0;
+        sum += val;
+        sumSq += val * val;
+
+        qray::RestirReservoir nbr = BuildCanonicalCornerReservoir(candidates, numStrata, useVisCulling, nextFloat);
+        const float srcAtDst = qray::RestirIsUsable(nbr) ? EvalCornerLightUnoccTarget(nbr.lightIndex) : 0.0f;
+        const float dstAtSrc = qray::RestirIsUsable(cur) ? EvalCornerLightUnoccTarget(cur.lightIndex) : 0.0f;
+        qray::RestirMerge(cur, nbr, srcAtDst, dstAtSrc, nextFloat());
+        const double misVal = qray::RestirIsUsable(cur)
+            ? double(qray::RestirWeight(cur)) * double(EvalCornerLightTrueTarget(cur.lightIndex))
+            : 0.0;
+        misSum += misVal;
+    }
+
+    const double mean = sum / double(trials);
+    return {
+        mean,
+        std::max(0.0, (sumSq / double(trials)) - mean * mean),
+        misSum / double(trials),
+    };
+}
+
+void TestOccludedCandidateCullingUnbiasedAndMonotonicVariance()
+{
+    constexpr int kTrials = 30000;
+    constexpr double kExactIntegral = 2.96;
+
+    const CornerRisStats blind4 = RunCornerRisExperiment(4u, 1u, false, kTrials);
+    const CornerRisStats blind64 = RunCornerRisExperiment(64u, 1u, false, kTrials);
+    CHECK(blind64.variance > blind4.variance * 1.5,
+          "blind unoccluded RIS baseline worsens variance from 4 (var=%.1f) to 64 (var=%.1f)",
+          blind4.variance, blind64.variance);
+
+    const CornerRisStats culled4 = RunCornerRisExperiment(4u, 1u, true, kTrials);
+    const CornerRisStats culled16 = RunCornerRisExperiment(16u, 2u, true, kTrials);
+    const CornerRisStats culled64 = RunCornerRisExperiment(64u, 4u, true, kTrials);
+
+    CHECK(std::fabs(culled4.mean - kExactIntegral) < 0.08 &&
+              std::fabs(culled16.mean - kExactIntegral) < 0.05 &&
+              std::fabs(culled64.mean - kExactIntegral) < 0.03,
+          "visibility-culled RIS + re-expression stays unbiased (m4=%.3f, m16=%.3f, m64=%.3f vs %.2f)",
+          culled4.mean, culled16.mean, culled64.mean, kExactIntegral);
+    CHECK(std::fabs(culled64.misMean - kExactIntegral) < 0.04,
+          "re-expressed Pairwise MIS after culling stays strictly unbiased (mis=%.3f vs %.2f)",
+          culled64.misMean, kExactIntegral);
+    CHECK(culled16.variance < culled4.variance * 0.65 &&
+              culled64.variance < culled4.variance * 0.25,
+          "variance decreases monotonically with M=4->16->64 (v4=%.2f -> v16=%.2f -> v64=%.2f)",
+          culled4.variance, culled16.variance, culled64.variance);
+}
+
+struct SimConfidenceStats
+{
+    double mean = 0.0;
+    double variance = 0.0;
+};
+
+float SimLightTarget(uint32_t lightId)
+{
+    return (lightId < 2u) ? 2.0f : 1.0f;
+}
+
+template <typename RngFn>
+uint32_t SampleSimProposalLight(RngFn &&nextFloat)
+{
+    const float u = nextFloat();
+    if (u < 0.45f)
+    {
+        return 0u;
+    }
+    if (u < 0.90f)
+    {
+        return 1u;
+    }
+    return (u < 0.95f) ? 2u : 3u;
+}
+
+float SimLightProposalPdf(uint32_t lightId)
+{
+    return (lightId < 2u) ? 0.45f : 0.05f;
+}
+
+template <typename RngFn>
+bool EvalSimVisibility(uint32_t packedLight, RngFn && /*nextFloat*/)
+{
+    const uint32_t lightId = qray::RestirLightId(packedLight);
+    const uint32_t seed16 = qray::RestirSampleSeed16(packedLight);
+    return (lightId >= 2u) || (seed16 >= 8u);
+}
+
+template <typename RngFn>
+qray::RestirReservoir BuildDecoupledCanonicalSim(uint32_t candidates,
+                                                 bool decoupleConfidence,
+                                                 RngFn &&nextFloat,
+                                                 bool &outCanonOccluded)
+{
+    const uint32_t canonSeed16 = std::min(uint32_t(nextFloat() * 16.0f), 15u);
+    qray::RestirReservoir res;
+    for (uint32_t i = 0u; i < candidates; i++)
+    {
+        const uint32_t li = SampleSimProposalLight(nextFloat);
+        const float target = SimLightTarget(li);
+        const float weight = target / SimLightProposalPdf(li);
+        qray::RestirAddSample(res, qray::RestirPackLightSample(li, canonSeed16),
+                              weight, target, nextFloat());
+    }
+    if (decoupleConfidence)
+    {
+        qray::RestirSetConfidence(res, qray::kRestirCanonicalConfidence);
+    }
+
+    outCanonOccluded = false;
+    if (qray::RestirIsUsable(res) && !EvalSimVisibility(res.lightIndex, nextFloat))
+    {
+        outCanonOccluded = true;
+        res.lightIndex = qray::kRestirLightIndexNone;
+        res.weightSum = 0.0f;
+        res.selectedTarget = 0.0f;
+    }
+    return res;
+}
+
+template <typename RngFn>
+void MergeSimNeighbor(qray::RestirReservoir &dst,
+                      qray::RestirReservoir src,
+                      uint32_t maxConfidence,
+                      RngFn &&nextFloat)
+{
+    if (!qray::RestirHasValidHistory(src))
+    {
+        return;
+    }
+
+    qray::RestirClampSamples(src, maxConfidence);
+    const float tgt = qray::RestirIsUsable(src)
+        ? SimLightTarget(qray::RestirLightId(src.lightIndex))
+        : 0.0f;
+    const float cAt = qray::RestirIsUsable(dst)
+        ? SimLightTarget(qray::RestirLightId(dst.lightIndex))
+        : 0.0f;
+    qray::RestirMerge(dst, src, tgt, cAt, nextFloat());
+}
+
+template <typename RngFn>
+double ShadeAndRecordSimPixel(qray::RestirReservoir &chosen,
+                              uint32_t canonLight,
+                              bool canonOccluded,
+                              RngFn &&nextFloat)
+{
+    if (!qray::RestirIsUsable(chosen))
+    {
+        return 0.0;
+    }
+
+    const bool isCanon = (chosen.lightIndex == canonLight) && !canonOccluded;
+    if (isCanon || EvalSimVisibility(chosen.lightIndex, nextFloat))
+    {
+        return double(qray::RestirWeight(chosen)) *
+               double(SimLightTarget(qray::RestirLightId(chosen.lightIndex)));
+    }
+
+    chosen.lightIndex = qray::kRestirLightIndexNone;
+    chosen.weightSum = 0.0f;
+    chosen.selectedTarget = 0.0f;
+    return 0.0;
+}
+
+template <typename RngFn>
+double StepSimFrame(std::array<qray::RestirReservoir, 3> &history,
+                    uint32_t candidates,
+                    bool decoupleConfidence,
+                    RngFn &&nextFloat)
+{
+    std::array<qray::RestirReservoir, 3> inter = {};
+    std::array<uint32_t, 3> canonLights = {};
+    std::array<bool, 3> canonOcc = {};
+    for (size_t p = 0u; p < 3u; p++)
+    {
+        inter[p] = BuildDecoupledCanonicalSim(candidates, decoupleConfidence, nextFloat, canonOcc[p]);
+        canonLights[p] = qray::RestirIsUsable(inter[p]) ? inter[p].lightIndex : qray::kRestirLightIndexNone;
+        const uint32_t histCap = qray::RestirIsValidZero(history[p]) ? 4u : 16u;
+        MergeSimNeighbor(inter[p], history[p], histCap, nextFloat);
+    }
+
+    double pixel0Shaded = 0.0;
+    for (size_t p = 0u; p < 3u; p++)
+    {
+        qray::RestirReservoir chosen = inter[p];
+        MergeSimNeighbor(chosen, inter[(p + 1u) % 3u], 4u, nextFloat);
+        MergeSimNeighbor(chosen, inter[(p + 2u) % 3u], 4u, nextFloat);
+        qray::RestirClampSamples(chosen, 20u);
+
+        const double shaded = ShadeAndRecordSimPixel(chosen, canonLights[p], canonOcc[p], nextFloat);
+        history[p] = chosen;
+        if (p == 0u)
+        {
+            pixel0Shaded = shaded;
+        }
+    }
+    return pixel0Shaded;
+}
+
+SimConfidenceStats RunTemporalSpatialConfidenceSim(uint32_t candidates,
+                                                 bool decoupleConfidence,
+                                                 int trials)
+{
+    constexpr int kFrames = 24;
+    uint32_t rng = 0x2F6E2B1u ^ (candidates * 4099u + (decoupleConfidence ? 17u : 0u));
+    auto nextFloat = [&rng]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return float(rng >> 8) * (1.0f / 16777216.0f);
+    };
+
+    double sum = 0.0;
+    double sumSq = 0.0;
+    uint64_t sampleCountTotal = 0u;
+    for (int t = 0; t < trials; t++)
+    {
+        std::array<qray::RestirReservoir, 3> history = {};
+        for (int f = 0; f < kFrames; f++)
+        {
+            const double shaded = StepSimFrame(history, candidates, decoupleConfidence, nextFloat);
+            if (f >= kFrames / 2)
+            {
+                sum += shaded;
+                sumSq += shaded * shaded;
+                sampleCountTotal++;
+            }
+        }
+    }
+
+    const double mean = sum / double(sampleCountTotal);
+    return { mean, std::max(0.0, (sumSq / double(sampleCountTotal)) - mean * mean) };
+}
+
+void TestCanonicalConfidenceHelperInvariants()
+{
+    qray::RestirReservoir emptyRes;
+    qray::RestirSetConfidence(emptyRes, qray::kRestirCanonicalConfidence);
+    CHECK(emptyRes.sampleCount == 0u && emptyRes.weightSum == 0.0f,
+          "RestirSetConfidence must remain a no-op on empty reservoirs");
+
+    const uint32_t sampleCounts[4] = { 1u, 4u, 8u, 64u };
+    for (uint32_t sc : sampleCounts)
+    {
+        qray::RestirReservoir r = MakeReservoir(2u, sc, float(sc) * 7.5f, 3.0f);
+        const float origW = qray::RestirWeight(r);
+        qray::RestirSetConfidence(r, 0u);
+        CHECK(r.sampleCount == sc, "RestirSetConfidence must ignore zero confidence");
+        qray::RestirSetConfidence(r, qray::kRestirCanonicalConfidence);
+        CHECK(r.sampleCount == qray::kRestirCanonicalConfidence &&
+                  NearlyEqual(qray::RestirWeight(r), origW),
+              "RestirSetConfidence(%u->4) must preserve W=%.4f", sc, origW);
+    }
+
+    qray::RestirReservoir zero64 = MakeReservoir(qray::kRestirLightIndexNone, 64u, 0.0f, 0.0f);
+    qray::RestirSetConfidence(zero64, qray::kRestirCanonicalConfidence);
+    CHECK(qray::RestirIsValidZero(zero64) && zero64.sampleCount == qray::kRestirCanonicalConfidence,
+          "RestirSetConfidence must preserve valid-zero occluded state at canonical confidence");
+}
+
+void TestCanonicalConfidenceDecouplingUnbiasedAndMonotonicAcrossM()
+{
+    TestCanonicalConfidenceHelperInvariants();
+
+    constexpr int kTrials = 2500;
+    constexpr double kExactVisible = 4.0;
+    const SimConfidenceStats raw4 = RunTemporalSpatialConfidenceSim(4u, false, kTrials);
+    const SimConfidenceStats raw64 = RunTemporalSpatialConfidenceSim(64u, false, kTrials);
+    CHECK(raw64.variance > raw4.variance * 1.8,
+          "uncapped confidence worsens steady-state variance from M=4 (%.3f) to M=64 (%.3f)",
+          raw4.variance, raw64.variance);
+
+    const SimConfidenceStats dec1 = RunTemporalSpatialConfidenceSim(1u, true, kTrials);
+    const SimConfidenceStats dec4 = RunTemporalSpatialConfidenceSim(4u, true, kTrials);
+    const SimConfidenceStats dec8 = RunTemporalSpatialConfidenceSim(8u, true, kTrials);
+    const SimConfidenceStats dec64 = RunTemporalSpatialConfidenceSim(64u, true, kTrials);
+
+    const bool allUnbiased =
+        std::fabs(dec1.mean - kExactVisible) < 0.08 &&
+        std::fabs(dec4.mean - kExactVisible) < 0.06 &&
+        std::fabs(dec8.mean - kExactVisible) < 0.06 &&
+        std::fabs(dec64.mean - kExactVisible) < 0.06;
+    CHECK(allUnbiased,
+          "canonical confidence decoupling must keep temporal+spatial ReSTIR unbiased across M=1..64 "
+          "(means: %.3f, %.3f, %.3f, %.3f vs %.2f)",
+          dec1.mean, dec4.mean, dec8.mean, dec64.mean, kExactVisible);
+    const bool monotonicVar =
+        dec4.variance < dec1.variance &&
+        dec8.variance <= dec4.variance * 1.05 &&
+        dec64.variance <= dec8.variance * 1.05 &&
+        dec64.variance < raw64.variance * 0.45;
+    CHECK(monotonicVar,
+          "canonical confidence decoupling cuts M=64 variance monotonically (v1=%.3f, v4=%.3f, "
+          "v8=%.3f, v64=%.3f vs raw64=%.3f)",
+          dec1.variance, dec4.variance, dec8.variance, dec64.variance, raw64.variance);
+}
+
 } // namespace
 
 int main()
@@ -555,6 +1099,9 @@ int main()
     TestPreReuseCanonicalOcclusionUnbiasedPairwiseMis();
     TestSunCandidateDefensiveMixUnbiased();
     TestUnoccludedMeanPartitionDropClamp();
+    TestPackedSampleSeedAndMaskedAreaUnbiased();
+    TestOccludedCandidateCullingUnbiasedAndMonotonicVariance();
+    TestCanonicalConfidenceDecouplingUnbiasedAndMonotonicAcrossM();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -86,10 +86,18 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     {
         float4 fallbackResult = (float4)0.0;
         float weightSum = 0.0;
+        float4 sameSum = (float4)0.0;
+        float sameW = 0.0;
+        float4 oppSum = (float4)0.0;
+        float oppW = 0.0;
 
         // Q2RTX uses TEX_PT_VIEW_DEPTH_A (positive primary view depth). The
         // reflection pass stores a negative view depth there, so take abs().
-        const float referenceViewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(iPosition), 0)).r);
+        const float referenceViewDepthSigned =
+            framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(iPosition), 0)).r;
+        const float referenceViewDepth = abs(referenceViewDepthSigned);
+        const bool refIsReflRefr = (referenceViewDepthSigned < 0.0);
+        const int refParity = iPosition.x & 1;
         const int2 lowResOrigin = iPosition >> 1;
 
         const int2 lowResSize = int2((globalUniform.renderWidth + 1) / 2, (globalUniform.renderHeight + 1) / 2);
@@ -107,19 +115,62 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
                     continue;
 
                 const float4 color = float4(texelFetchGodRays(lowResPos), 0.0);
-                const float viewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(highResPos), 0)).r);
+                const float viewDepthSigned =
+                    framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(highResPos), 0)).r;
+                const float viewDepth = abs(viewDepthSigned);
 
-                // depth-aware (bilateral) and spatial weights, exactly as Q2RTX
-                float weight = clamp(1.0 - 10.0 * abs(viewDepth - referenceViewDepth) / max(abs(referenceViewDepth), 1e-6), 0.0, 1.0);
-                weight *= clamp(5.0 - length((float2)(highResPos - iPosition)), 0.0, 1.0);
+                const float spatialWeight = clamp(5.0 - length((float2)(highResPos - iPosition)), 0.0, 1.0);
+                const float depthWeight = clamp(
+                    1.0 - 10.0 * abs(viewDepth - referenceViewDepth) / max(abs(referenceViewDepth), 1e-6),
+                    0.0, 1.0);
 
-                result.rgba += color.rgba * weight;
+                if (refIsReflRefr)
+                {
+                    if (viewDepthSigned < 0.0)
+                    {
+                        if ((highResPos.x & 1) == refParity)
+                        {
+                            const float w = depthWeight * spatialWeight;
+                            sameSum += color * w;
+                            sameW += w;
+                        }
+                        else
+                        {
+                            oppSum += color * spatialWeight;
+                            oppW += spatialWeight;
+                        }
+                    }
+                }
+                else
+                {
+                    const float weight = depthWeight * spatialWeight;
+                    result.rgba += color.rgba * weight;
+                    weightSum += weight;
+                }
                 fallbackResult.rgba += color.rgba;
-                weightSum += weight;
             }
         }
 
-        if (weightSum > 0.0)
+        if (refIsReflRefr)
+        {
+            if (sameW > 0.0 && oppW > 0.0)
+            {
+                result.rgba = 0.5 * (sameSum / sameW + oppSum / oppW);
+            }
+            else if (sameW > 0.0)
+            {
+                result.rgba = sameSum / sameW;
+            }
+            else if (oppW > 0.0)
+            {
+                result.rgba = oppSum / oppW;
+            }
+            else
+            {
+                result.rgba = fallbackResult.rgba / 16.0;
+            }
+        }
+        else if (weightSum > 0.0)
         {
             // some relevant low-res pixels found - bilateral average
             result.rgba = result.rgba / weightSum;

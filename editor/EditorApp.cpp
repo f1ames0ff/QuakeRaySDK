@@ -1643,9 +1643,11 @@ bool HasPreviewMaterialEmission(const EditorMaterialBakes &previewBakes,
 
 void ClearPreviewEmissionIfUnmasked(const EditorMaterialBakes &previewBakes,
                                     const EditorSceneRuntime &runtime,
+                                    const EditorMaterialParams &params,
                                     QrGeometryUploadInfo &upload)
 {
-    if (!HasPreviewMaterialEmission(previewBakes, runtime,
+    if (!HasEditorUniformFullTextureEmissive(params) &&
+        !HasPreviewMaterialEmission(previewBakes, runtime,
                                     upload.geomMaterial.layerMaterials[0]))
     {
         upload.defaultEmission = 0.0f;
@@ -1677,7 +1679,8 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
                         sec.alphaTested ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
                         upload);
-    if (ctx.hasMaterialEmission != nullptr &&
+    if (!HasEditorUniformFullTextureEmissive(state.params) &&
+        ctx.hasMaterialEmission != nullptr &&
         !(*ctx.hasMaterialEmission)(upload.geomMaterial.layerMaterials[0]))
     {
         upload.defaultEmission = 0.0f;
@@ -2022,7 +2025,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         m_previewModel.holey ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                              : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
     ApplyEditorMaterial(params, passThrough, upload);
-    ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, upload);
+    ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, params, upload);
     ApplyPreviewPoseTransform(rotation, scale, worldCenter, upload);
 
     EditorMetersGeometry(upload, meterVertices);
@@ -2299,6 +2302,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
     }
 
     m_sceneLoaded = true;
+    m_hideEmptySceneChooser = false;
     m_openLevelDialog = false;
     m_openModDialog = false;
     ResetCameraToScene();
@@ -2336,6 +2340,7 @@ void EditorApp::CloseSceneNow()
     m_modelsFingerprint.clear();
     m_modelsDocument = EditorDecorationsDocument{};
     m_choosingMode = false;
+    m_hideEmptySceneChooser = false;
     m_panelVisible = false;
     m_selectedCatalogMap = -1;
     SetCursorMode(false);
@@ -3188,7 +3193,8 @@ void EditorApp::Frame()
     }
 
     const auto now = std::chrono::steady_clock::now();
-    float deltaSeconds = std::chrono::duration<float>(now - m_lastFrameTime).count();
+    const double rawDeltaSeconds = std::chrono::duration<double>(now - m_lastFrameTime).count();
+    float deltaSeconds = float(rawDeltaSeconds);
     m_lastFrameTime = now;
     m_frameTimeSeconds = std::chrono::duration<double>(now - m_startTime).count();
 
@@ -3234,6 +3240,7 @@ void EditorApp::Frame()
         return;
     }
 
+    m_fpsCounter.Sample(rawDeltaSeconds);
     RenderSceneFrameContents(deltaSeconds);
     CommitPendingUndoSnapshotIfNeeded();
     SubmitSceneFrame();
@@ -3901,6 +3908,13 @@ void EditorApp::HandleKeyEvent(const EditorEvent &event)
         m_keys[keyIndex] = event.down;
     }
 
+    if (event.key == EditorKey::Escape && !event.down && m_escapeForwardedToUi)
+    {
+        m_escapeForwardedToUi = false;
+        m_ui.HandleEvent(event);
+        return;
+    }
+
     if (!event.down || event.repeat)
     {
         return;
@@ -3931,6 +3945,7 @@ void EditorApp::HandleKeyEvent(const EditorEvent &event)
 void EditorApp::HandleFocusLost()
 {
     m_hasFocus = false;
+    m_escapeForwardedToUi = false;
     std::fill(std::begin(m_keys), std::end(m_keys), false);
 
     m_looking = false;
@@ -4036,7 +4051,10 @@ void EditorApp::HandleEvent(const EditorEvent &event)
         return;
     }
 
-    if (m_showPanel || HasModalOpen())
+    const bool forwardToUi = m_showPanel || HasModalOpen();
+    const bool isEscapeKey =
+        event.type == EditorEventType::Key && event.key == EditorKey::Escape;
+    if (forwardToUi && !isEscapeKey)
     {
         m_ui.HandleEvent(event);
     }
@@ -4446,6 +4464,84 @@ void CopyEffectiveSpotAndFlags(const EditorLight &light, const EditorGeneratedLi
     }
 }
 
+void CopyEffectiveShafts(const EditorLight &light, const EditorGeneratedLightBase *basePtr,
+                         const EditorEmitterLightOverride *ov, EditorEmitterLightOverride &out)
+{
+    out.lightShafts = basePtr != nullptr ? basePtr->lightShafts : light.lightShafts;
+    out.lightShaftsPower = basePtr != nullptr ? basePtr->lightShaftsPower : light.lightShaftsPower;
+    out.lightShaftsDistance =
+        basePtr != nullptr ? basePtr->lightShaftsDistance : light.lightShaftsDistance;
+    out.lightShaftsFalloff =
+        basePtr != nullptr ? basePtr->lightShaftsFalloff : light.lightShaftsFalloff;
+
+    if (ov == nullptr)
+    {
+        return;
+    }
+
+    out.hasLightShafts = ov->hasLightShafts;
+    if (ov->hasLightShafts)
+    {
+        out.lightShafts = ov->lightShafts;
+    }
+    out.hasLightShaftsPower = ov->hasLightShaftsPower;
+    if (ov->hasLightShaftsPower)
+    {
+        out.lightShaftsPower = ov->lightShaftsPower;
+    }
+    out.hasLightShaftsDistance = ov->hasLightShaftsDistance;
+    if (ov->hasLightShaftsDistance)
+    {
+        out.lightShaftsDistance = ov->lightShaftsDistance;
+    }
+    out.hasLightShaftsFalloff = ov->hasLightShaftsFalloff;
+    if (ov->hasLightShaftsFalloff)
+    {
+        out.lightShaftsFalloff = ov->lightShaftsFalloff;
+    }
+}
+
+void CopyEffectiveHeatHaze(const EditorEmitterLightOverride *ov, EditorEmitterLightOverride &out)
+{
+    out.heatHaze = false;
+    out.heatHazeStrength = 1.0f;
+    out.heatHazeRadius = 0.75f;
+    out.heatHazeHeight = 1.5f;
+
+    if (ov == nullptr)
+    {
+        return;
+    }
+
+    out.hasHeatHaze = ov->hasHeatHaze;
+    if (ov->hasHeatHaze)
+    {
+        out.heatHaze = ov->heatHaze;
+    }
+    out.hasHeatHazeStrength = ov->hasHeatHazeStrength;
+    if (ov->hasHeatHazeStrength)
+    {
+        out.heatHazeStrength = ov->heatHazeStrength;
+    }
+    out.hasHeatHazeRadius = ov->hasHeatHazeRadius;
+    if (ov->hasHeatHazeRadius)
+    {
+        out.heatHazeRadius = ov->heatHazeRadius;
+    }
+    out.hasHeatHazeHeight = ov->hasHeatHazeHeight;
+    if (ov->hasHeatHazeHeight)
+    {
+        out.heatHazeHeight = ov->heatHazeHeight;
+    }
+}
+
+void CopyEffectiveEffects(const EditorLight &light, const EditorGeneratedLightBase *basePtr,
+                          const EditorEmitterLightOverride *ov, EditorEmitterLightOverride &out)
+{
+    CopyEffectiveShafts(light, basePtr, ov, out);
+    CopyEffectiveHeatHaze(ov, out);
+}
+
 void MaybeAppendEmitterLightsYaml(std::string &merged,
                                   const std::vector<EditorEmitterLightOverride> &current,
                                   const std::vector<EditorEmitterLightOverride> &baseline)
@@ -4533,6 +4629,7 @@ EditorEmitterLightOverride EditorApp::EffectiveEmitterOverride(int32_t lightInde
     out.name = NormalizeEmitterBase(light.className);
     CopyEffectiveRadiometry(light, basePtr, ov, out);
     CopyEffectiveSpotAndFlags(light, basePtr, ov, hasOwn, out);
+    CopyEffectiveEffects(light, basePtr, ov, out);
     return out;
 }
 
@@ -4718,7 +4815,8 @@ bool DidDtalCoreSettingsChange(const EditorRenderSettings &a, const EditorRender
            a.dtalMinArea != b.dtalMinArea || a.dtalProxyMinArea != b.dtalProxyMinArea ||
            a.dtalGroups != b.dtalGroups || a.dtalSpacing != b.dtalSpacing ||
            a.emissionLightIntensity != b.emissionLightIntensity ||
-           a.emissiveNee != b.emissiveNee;
+           a.emissiveNee != b.emissiveNee || a.brightness != b.brightness ||
+           a.globalLightMult != b.globalLightMult;
 }
 
 bool DidDtalLimitSettingsChange(const EditorRenderSettings &a, const EditorRenderSettings &b)
@@ -4745,10 +4843,6 @@ void EditorApp::RefreshGeneratedLightsIfSettingsChanged()
     const bool rebuildChanged =
         DidDtalCoreSettingsChange(m_settings, prev) || DidDtalLimitSettingsChange(m_settings, prev);
 
-    const bool radiometryChanged =
-        m_settings.brightness != prev.brightness ||
-        m_settings.globalLightMult != prev.globalLightMult;
-
     if (rebuildChanged)
     {
         if (m_settings.emissiveNee != prev.emissiveNee || m_settings.truelight != prev.truelight)
@@ -4756,11 +4850,6 @@ void EditorApp::RefreshGeneratedLightsIfSettingsChanged()
             m_materialsChanged = true;
         }
         BuildEmissiveLights();
-    }
-    else if (radiometryChanged)
-    {
-        m_lastLightBuildSettings = m_settings;
-        ReapplyGeneratedLights();
     }
 }
 
@@ -7010,6 +7099,11 @@ namespace
 
         return ImGuiTabItemFlags_None;
     }
+
+    float SanitizeLightPower(float value)
+    {
+        return std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
+    }
 }
 
 void EditorApp::DrawPanel(float deltaSeconds)
@@ -7193,17 +7287,19 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
                     appendRect("style");
 
-                    float intensity = light.intensity;
-                    bool intensityDrawn = ImGui::SliderFloat("Light key##light", &intensity, 0.0f, 800.0f,
-                                                             "%.0f");
+                    float power = EditorLightPower(light);
+                    bool intensityDrawn = ImGui::SliderFloat(
+                        "Light Power##light", &power, kEditorLightPowerMin, kEditorLightPowerMax,
+                        "%.2f", ImGuiSliderFlags_Logarithmic);
 
                     appendRect("lightkey");
 
                     if (intensityDrawn)
                     {
-                        SetEditorLightIntensity(light, intensity);
-                        PrintMessage((selectionLabel + ": light key " +
-                                      std::to_string(int32_t(intensity)))
+                        power = SanitizeLightPower(power);
+                        SetEditorLightPower(light, power);
+                        PrintMessage((selectionLabel + ": light power " +
+                                      std::to_string(double(power)))
                                          .c_str(),
                                      this);
                     }
@@ -7568,6 +7664,44 @@ void DrawLegacyCosmicAndPlanetsSection(EditorRenderSettings &settings, ImGuiTree
     }
 }
 
+void DrawWaterAndAcidSection(EditorRenderSettings &settings,
+                             ImGuiTreeNodeFlags openGroup,
+                             const std::function<void(const char *)> &logRect)
+{
+    if (!ImGui::CollapsingHeader("Water / Acid", openGroup))
+    {
+        return;
+    }
+
+    // The look every `water` and `acid` surface shares: which surface is one is a
+    // property of its material, the way the game splits the two.
+    ImGui::SliderFloat("Wave speed", &settings.waterSpeed, 0.0f, 2.0f, "%.2f");
+    logRect("water rt_water_speed");
+    ImGui::SliderFloat("Wave strength", &settings.waterNormalStrength, 0.0f, 4.0f, "%.2f");
+    logRect("water rt_water_normal_strength");
+    ImGui::SliderFloat("Wave sharpness", &settings.waterNormalSharpness, 0.0f, 16.0f, "%.2f");
+    logRect("water rt_water_normal_sharpness");
+    ImGui::SliderFloat("Wave scale", &settings.waterScale, 0.0f, 4.0f, "%.2f");
+    logRect("water rt_water_scale");
+    ImGui::ColorEdit3("Water colour", settings.waterColor);
+    logRect("water rt_water_color");
+    ImGui::ColorEdit3("Acid colour", settings.acidColor);
+    logRect("water rt_acid_color");
+    ImGui::Separator();
+    ImGui::Checkbox("Water caustics##enabled", &settings.causticsEnabled);
+    logRect("water rt_caustics");
+    ImGui::SliderFloat("Caustics intensity", &settings.causticsIntensity, 0.0f, 4.0f, "%.2f");
+    logRect("water rt_caustics_intensity");
+    ImGui::SliderFloat("Reflected caustics", &settings.causticsReflectedIntensity, 0.0f, 3.0f, "%.2f");
+    logRect("water rt_caustics_reflected");
+    ImGui::SliderFloat("Caustics scale", &settings.causticsScale, 0.25f, 4.0f, "%.2f");
+    logRect("water rt_caustics_scale");
+    ImGui::SliderFloat("Caustics dispersion", &settings.causticsDispersion, 0.0f, 2.0f, "%.2f");
+    logRect("water rt_caustics_dispersion");
+    ImGui::SliderFloat("Caustics max distance", &settings.causticsMaxDistance, 1.0f, 32.0f, "%.1f m");
+    logRect("water rt_caustics_max_distance");
+}
+
 bool DrawLevelFogSection(EditorRenderSettings &settings,
                          ImGuiTreeNodeFlags openGroup,
                          const std::function<void(const char *)> &logRect)
@@ -7731,23 +7865,7 @@ void EditorApp::DrawGlobalSettings()
 
     DrawLegacyTonemapAndHdrSection(settings, openGroup);
 
-    if (ImGui::CollapsingHeader("Water / Acid", openGroup))
-    {
-        // The look every `water` and `acid` surface shares: which surface is one is a
-        // property of its material, the way the game splits the two.
-        ImGui::SliderFloat("Wave speed", &settings.waterSpeed, 0.0f, 2.0f, "%.2f");
-        LogRect("water rt_water_speed");
-        ImGui::SliderFloat("Wave strength", &settings.waterNormalStrength, 0.0f, 4.0f, "%.2f");
-        LogRect("water rt_water_normal_strength");
-        ImGui::SliderFloat("Wave sharpness", &settings.waterNormalSharpness, 0.0f, 16.0f, "%.2f");
-        LogRect("water rt_water_normal_sharpness");
-        ImGui::SliderFloat("Wave scale", &settings.waterScale, 0.0f, 4.0f, "%.2f");
-        LogRect("water rt_water_scale");
-        ImGui::ColorEdit3("Water colour", settings.waterColor);
-        LogRect("water rt_water_color");
-        ImGui::ColorEdit3("Acid colour", settings.acidColor);
-        LogRect("water rt_acid_color");
-    }
+    DrawWaterAndAcidSection(settings, openGroup, [this](const char *name) { LogRect(name); });
 
     if (DrawLevelFogSection(settings, openGroup, [this](const char *name) { LogRect(name); }))
     {
@@ -8036,7 +8154,7 @@ void EditorApp::DrawMaterials()
 
                 if (material.hasLightColor)
                 {
-                    std::snprintf(cast, sizeof(cast), "casts a light: %d %d %d, brightness %.3g%s",
+                    std::snprintf(cast, sizeof(cast), "casts a light: %d %d %d, power %.3g%s",
                                   int(std::lround(material.lightColor[0] * 255.0f)),
                                   int(std::lround(material.lightColor[1] * 255.0f)),
                                   int(std::lround(material.lightColor[2] * 255.0f)),
@@ -9389,7 +9507,7 @@ EditorLevelLight EditorApp::LevelLight(const EditorLight &light, bool isCustom) 
 
     level.hasOffset = light.hasOffset;
     level.radius = light.radius / kEditorUnitsPerMeter;
-    level.intensity = light.intensity / kEditorCustomLightIntensityUnits;
+    level.intensity = EditorLightPower(light);
     level.spot = light.spot;
     level.angleInner = light.angleInner;
     level.angleOuter = light.angleOuter;
@@ -10239,6 +10357,8 @@ bool EditorApp::SaveMaterialsSession()
             entry.params = params;
             entry.clearDefaultEmissive =
                 !sceneDefaults.emissiveTexture.empty() && params.emissiveTexture.empty();
+            entry.clearDefaultEmissiveEnabled =
+                sceneDefaults.emissiveEnabled && !params.emissiveEnabled;
             entry.clearDefaultMirror = sceneDefaults.mirror && !params.mirror;
             entries.push_back(std::move(entry));
         }
@@ -10790,6 +10910,9 @@ void EditorApp::ProcessDeferredSessionAction()
     default:
         break;
     }
+
+    m_lastFrameTime = std::chrono::steady_clock::now();
+    m_fpsCounter.Reset();
 }
 
 namespace
@@ -12027,12 +12150,14 @@ struct EditorLaunchConfig
     int32_t physicsCut = -1;
     std::string modelsOverride;
     std::string screenshotPath;
+    std::string cameraOverride;
     uint32_t maxFrames = 0;
     bool hasScene = false;
     bool hasShaders = false;
     bool hasBlueNoise = false;
     bool noPanel = false;
     bool physicsGrey = false;
+    bool noTextures = false;
 };
 
 struct StringFlagBinding
@@ -12041,6 +12166,36 @@ struct StringFlagBinding
     std::string *target;
     bool *seenFlag;
 };
+
+bool ParseCameraOverride(const std::string &spec, float outPos[3], float &outYawRad,
+                         float &outPitchRad)
+{
+    if (spec.empty())
+    {
+        return false;
+    }
+
+    float values[5] = {};
+    const char *cursor = spec.c_str();
+    for (int idx = 0; idx < 5; idx++)
+    {
+        char *end = nullptr;
+        values[idx] = std::strtof(cursor, &end);
+        const char expectedSep = (idx < 4) ? ',' : '\0';
+        if (end == cursor || *end != expectedSep)
+        {
+            return false;
+        }
+        cursor = (idx < 4) ? (end + 1) : end;
+    }
+
+    outPos[0] = values[0];
+    outPos[1] = values[1];
+    outPos[2] = values[2];
+    outYawRad = values[3] * 0.01745329252f;
+    outPitchRad = values[4] * 0.01745329252f;
+    return true;
+}
 
 void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig &config)
 {
@@ -12056,6 +12211,7 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         { "--physics-model", &config.physicsModel, nullptr },
         { "--models", &config.modelsOverride, nullptr },
         { "--screenshot", &config.screenshotPath, nullptr },
+        { "--camera", &config.cameraOverride, nullptr },
     };
 
     for (size_t i = 1; i < args.size(); i++)
@@ -12070,6 +12226,11 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         if (argument == "--physics-grey")
         {
             config.physicsGrey = true;
+            continue;
+        }
+        if (argument == "--no-textures")
+        {
+            config.noTextures = true;
             continue;
         }
 
@@ -12266,6 +12427,11 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     CreateUi();
     m_window.GetClientSize(m_clientWidth, m_clientHeight);
     InitEditorSessionMode();
+    ParseCameraOverride(config.cameraOverride, m_cameraPosition, m_cameraYaw, m_cameraPitch);
+    if (config.noTextures)
+    {
+        m_settings.noTextures = 1.0f;
+    }
     if (!m_lightModelsInitialized)
     {
         ResetLightModelsToDefault();
@@ -12290,6 +12456,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             m_lastFrameTime = std::chrono::steady_clock::now();
+            m_fpsCounter.Reset();
             continue;
         }
 

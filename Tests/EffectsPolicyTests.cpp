@@ -64,7 +64,23 @@ void TestDefaultEffectsSettings()
     ExpectNear(d.bloomIntensity, 0.4f, 1e-5f, "default bloom intensity");
     ExpectTrue(d.bloomQuality == 2, "default bloom quality");
     ExpectNear(d.dofNear, 1.0f, 1e-5f, "default dof near");
-    ExpectTrue(d.tonemapType == int(QR_TONEMAP_MODE_SDR), "default tonemap is Classic SDR");
+    ExpectTrue(d.tonemapType == int(QR_TONEMAP_MODE_Q2RTX), "default tonemap is Q2RTX (Filmic Reinhard)");
+    ExpectTrue(d.tonemapType == int(QR_DEFAULT_TONEMAP_MODE), "default tonemap matches QR_DEFAULT_TONEMAP_MODE");
+    ExpectNear(QR_DEFAULT_TONEMAP, 1.0f, 1e-5f, "default tonemap float macro is 1.0");
+    ExpectStrEq(QR_DEFAULT_TONEMAP_STR, "1", "default tonemap string macro is 1");
+
+    ExpectTrue(qrResolveTonemapMode(nullptr) == uint32_t(QR_TONEMAP_MODE_Q2RTX),
+               "null tonemap params resolve to Q2RTX");
+    QrDrawFrameTonemappingParams explicitTm{};
+    explicitTm.tonemapType = uint32_t(QR_TONEMAP_MODE_SDR);
+    ExpectTrue(qrResolveTonemapMode(&explicitTm) == uint32_t(QR_TONEMAP_MODE_SDR),
+               "explicit SDR tonemap param resolves to SDR");
+    explicitTm.tonemapType = uint32_t(QR_TONEMAP_MODE_OFF);
+    ExpectTrue(qrResolveTonemapMode(&explicitTm) == uint32_t(QR_TONEMAP_MODE_OFF),
+               "explicit Off tonemap param resolves to Off");
+    explicitTm.tonemapType = 99u;
+    ExpectTrue(qrResolveTonemapMode(&explicitTm) == uint32_t(QR_TONEMAP_MODE_MAX),
+               "out-of-range tonemap param clamps to QR_TONEMAP_MODE_MAX");
     ExpectNear(d.tonemapPower, 1.0f, 1e-5f, "default tonemap power");
     ExpectNear(d.tonemapWhitePoint, 20.0f, 1e-5f, "default tonemap white point");
     ExpectNear(d.tonemapChroma, 0.8f, 1e-5f, "default tonemap chroma");
@@ -80,6 +96,12 @@ void TestDefaultEffectsSettings()
     ExpectNear(d.filmGrain, 0.5f, 1e-5f, "default film grain is 50%");
     ExpectNear(d.localExposure, 0.0f, 1e-5f, "default local exposure is 0%");
     ExpectNear(d.waterDropsIntensity, 2.0f, 1e-5f, "default water drops intensity");
+    ExpectTrue(d.underwater == 1, "default underwater atmosphere enabled");
+    ExpectNear(d.underwaterMurkIntensity, 1.0f, 1e-5f, "default underwater murk intensity");
+    ExpectNear(d.underwaterMurkDensity, 1.0f, 1e-5f, "default underwater murk density");
+    ExpectNear(d.underwaterBlurStrength, 1.0f, 1e-5f, "default underwater blur strength");
+    ExpectNear(d.underwaterParticleIntensity, 1.0f, 1e-5f, "default underwater particle intensity");
+    ExpectNear(d.underwaterParticleDensity, 1.0f, 1e-5f, "default underwater particle density");
 }
 
 void TestTonemapMenuCatalogAndStepping()
@@ -88,10 +110,12 @@ void TestTonemapMenuCatalogAndStepping()
 
     const QrTonemapMenuEntry *table = qrGetTonemapMenuTable();
     ExpectTrue(table != nullptr, "tonemap menu table non-null");
-    ExpectTrue(table[0].value == int(QR_TONEMAP_MODE_SDR), "SDR is first entry");
-    ExpectStrEq(table[0].label, "SDR", "SDR label");
-    ExpectTrue(table[1].value == int(QR_TONEMAP_MODE_Q2RTX), "Q2RTX is second entry");
-    ExpectStrEq(table[1].label, "Q2RTX (HDR)", "Q2RTX label");
+    ExpectTrue(table[0].value == int(QR_TONEMAP_MODE_Q2RTX), "Q2RTX is first entry");
+    ExpectStrEq(table[0].label, "Q2RTX (HDR)", "Q2RTX label");
+    ExpectTrue(table[1].value == int(QR_TONEMAP_MODE_REINHARD), "Reinhard is second entry");
+    ExpectStrEq(table[1].label, "Reinhard (HDR)", "Reinhard label");
+    ExpectTrue(table[4].value == int(QR_TONEMAP_MODE_SDR), "SDR is fifth entry");
+    ExpectStrEq(table[4].label, "SDR", "SDR label");
     ExpectTrue(table[5].value == int(QR_TONEMAP_MODE_OFF), "Off is last entry");
     ExpectStrEq(table[5].label, "Off (HDR)", "Off label");
 
@@ -105,21 +129,22 @@ void TestTonemapMenuCatalogAndStepping()
         ExpectTrue(qrGetTonemapMenuIndexFromValue(mode) == i, "menu index round-trips");
     }
 
-    ExpectTrue(qrGetTonemapMenuIndexFromValue(-1) == 0, "unknown negative maps to SDR");
-    ExpectTrue(qrGetTonemapMenuIndexFromValue(99) == 0, "unknown large maps to SDR");
-    ExpectStrEq(qrGetTonemapMenuLabel(99), "SDR", "unknown label falls back to SDR");
+    ExpectTrue(qrGetTonemapMenuIndexFromValue(-1) == 0, "unknown negative maps to Q2RTX");
+    ExpectTrue(qrGetTonemapMenuIndexFromValue(99) == 0, "unknown large maps to Q2RTX");
+    ExpectStrEq(qrGetTonemapMenuLabel(99), "Q2RTX (HDR)", "unknown label falls back to Q2RTX");
 
-    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_SDR), 1) == int(QR_TONEMAP_MODE_Q2RTX),
-               "step forward from SDR");
-    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_SDR), -1) == int(QR_TONEMAP_MODE_OFF),
-               "step backward wraps from SDR to Off");
-    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_OFF), 1) == int(QR_TONEMAP_MODE_SDR),
-               "step forward wraps from Off to SDR");
+    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_Q2RTX), 1) == int(QR_TONEMAP_MODE_REINHARD),
+               "step forward from Q2RTX");
+    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_Q2RTX), -1) == int(QR_TONEMAP_MODE_OFF),
+               "step backward wraps from Q2RTX to Off");
+    ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_OFF), 1) == int(QR_TONEMAP_MODE_Q2RTX),
+               "step forward wraps from Off to Q2RTX");
     ExpectTrue(qrStepTonemapMenuValue(int(QR_TONEMAP_MODE_ACES), 0) == int(QR_TONEMAP_MODE_ACES),
                "zero step keeps mode");
 
     const char *const *engineLabels = qrGetTonemapEngineLabels();
     ExpectStrEq(engineLabels[QR_TONEMAP_MODE_OFF], "Linear (Off)", "engine Off label");
+    ExpectStrEq(engineLabels[QR_TONEMAP_MODE_Q2RTX], "Filmic Reinhard", "engine Q2RTX label");
     ExpectStrEq(engineLabels[QR_TONEMAP_MODE_SDR], "Classic SDR", "engine SDR label");
 }
 

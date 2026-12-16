@@ -278,7 +278,8 @@ void storeSky(
     bool wasSplit,
 #endif
     const float4 fogAccum,
-    const bool writeQ2GBuffer = true )
+    const bool writeQ2GBuffer = true,
+    const uint segmentMedia = MEDIA_TYPE_VACUUM )
 {
     framebufIsSky[pix] = (uint4)1;
 
@@ -328,7 +329,7 @@ void storeSky(
     framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
     framebufThroughput[pix]                 = float4(throughput, 0.0);
 #else
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
+    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(segmentMedia)));
 #endif
 }
 
@@ -680,6 +681,7 @@ void main()
     float fullPathLength = firstHitDepthLinear;
     float q2LastSegmentLen = 0.0;
     float3 prevHitPosition = h.hitPosition;
+    float3 lastSegmentEntryThroughput = throughput;
     bool wasSplit = false;
     bool wasPortal = false;
     float3 virtualPos = h.hitPosition;
@@ -829,7 +831,7 @@ void main()
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
             q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
 
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum);
+            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, true, currentRayMedia);
             return;
         }
 
@@ -859,6 +861,7 @@ void main()
         q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, rayLen));
 
         hitInfoWasOverwritten = true;
+        lastSegmentEntryThroughput = throughput;
         throughput *= getMediaTransmittance(currentRayMedia, rayLen);
         propagateRayCone(rayCone, rayLen);
         fullPathLength += rayLen;
@@ -885,17 +888,17 @@ void main()
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
     framebufDepthWorld[pix]                 = (float4)fullPathLength;
-    framebufQ2GodRaysThroughputDist[pix]    = float4(rayOrigin, q2LastSegmentLen);
     framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0);
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
+    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     const float q2HalfConeAngle = framebufQ2BounceThroughput_Sampled.Load(int3(pix, 0)).w;
     storeQ2GBuffer(pix, h.albedo, 1.0, (float2)0.0, (float3)1.0, h.subsurface, h.metallic, h.roughness,
                    -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
                    (float3)0.0, 0.0, q2FogAccum, h.cluster);
+    framebufQ2GodRaysThroughputDist[pix]    = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
 }
 #endif
 
@@ -1001,6 +1004,7 @@ void main()
     float fullPathLength = firstHitDepthLinear;
     float q2LastSegmentLen = 0.0;
     float3 prevHitPosition = h.hitPosition;
+    float3 lastSegmentEntryThroughput = throughput;
     bool wasSplit = false;
     bool wasPortal = false;
     float3 virtualPos = h.hitPosition;
@@ -1711,7 +1715,7 @@ void main()
 #endif
             }
 
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, false);
+            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, false, currentRayMedia);
             storeQ2GBuffer(pix, (float3)0.0, 1.0, (float2)0.0, (float3)1.0, (float4)0.0, 0.0, 1.0, -globalUniform.rayLength * 2.0, q2HalfConeAngle, globalUniform.rayLength * 2.0,
                            q2Transparent.rgb, q2Transparent.a, q2FogAccum, ~0u);
 
@@ -1734,6 +1738,7 @@ void main()
             pathReachedRefraction = true;
             refrHitPosition = h.hitPosition;
         }
+        lastSegmentEntryThroughput = throughput;
         if (currentRayMedia == MEDIA_TYPE_WATER)
         {
             const float3 ext = -log(max(activeWaterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
@@ -1790,11 +1795,12 @@ void main()
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
+    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,
                    -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
                    q2Transparent.rgb, q2Transparent.a, q2FogAccum, h.cluster);
+    framebufQ2GodRaysThroughputDist[pix]    = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
 }
 #endif
 

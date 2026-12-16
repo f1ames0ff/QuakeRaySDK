@@ -1185,7 +1185,7 @@ void ASManager::AppendInstancedShadowDrawInfos(
 
     for (const InstancedFrameDraw &draw : instancedFrameDraws[frameIndex])
     {
-        if ((draw.filterFlags & (VertexCollectorFilterTypeFlags)VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0)
+        if (!VertexCollector::ShouldCastSunShadow(draw.filterFlags))
         {
             continue;
         }

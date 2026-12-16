@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.89.0"
+#define QR_SDK_VERSION "0.90.1"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -2370,6 +2370,16 @@ typedef struct QrDistortionPrimitive
 
 #define QR_MAX_DISTORTION_PRIMITIVES 64
 
+typedef struct QrPostEffectsUnderwaterParams
+{
+    QrBool32    isActive;           /* 0 disables underwater murk, particles, and blur */
+    float       murkIntensity;      /* [0..2], default 1.0 */
+    float       murkDensity;        /* [0..3], default 1.0 */
+    float       blurStrength;       /* [0..2], default 1.0 */
+    float       particleIntensity;  /* [0..2], default 1.0 */
+    float       particleDensity;    /* [0..2], default 1.0 */
+} QrPostEffectsUnderwaterParams;
+
 typedef struct QrDrawFramePostEffectsParams
 {
     const QrPostEffectWipe                  *pWipe;
@@ -2395,6 +2405,7 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsWaterDropsParams     *pAcidDrops;
     const QrPostEffectsScreenDropsParams    *pScreenDrops;
     const QrPostEffectsScreenLiquidsParams  *pScreenLiquids;
+    const QrPostEffectsUnderwaterParams     *pUnderwater;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType
@@ -2436,6 +2447,19 @@ typedef struct QrDrawFrameReflectRefractParams
     QrBool32    glassShadows;
     QrBool32    glassDenoise;
     QrBool32    glassParticles;
+
+    /* Hybrid stylized water & acid caustics (underwater refracted + above-water
+       reflected onto cave vaults/walls from sun and local lights). Active by
+       default when causticsConfigured == 0 using SDK defaults; set
+       causticsConfigured = QR_TRUE to override any field or disable via
+       causticsEnabled = QR_FALSE. */
+    QrBool32    causticsConfigured;
+    QrBool32    causticsEnabled;
+    float       causticsIntensity;            /* overall multiplier, default 1.0 */
+    float       causticsReflectedIntensity;   /* above-water ceiling/wall multiplier, default 1.0 */
+    float       causticsScale;                /* dimensionless pattern scale multiplier, default 1.0 */
+    float       causticsDispersion;           /* chromatic RGB dispersion [0..2], default 1.0 */
+    float       causticsMaxDistance;          /* max distance from water surface (meters), default 12.0 */
 } QrDrawFrameReflectRefractParams;
 
 typedef enum QrRenderUpscaleTechnique

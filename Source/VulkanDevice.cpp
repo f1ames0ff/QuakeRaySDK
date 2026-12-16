@@ -43,6 +43,7 @@
 #include "TransparencyFroxelVolume.h"
 #include "RHI/NvrhiContext.h"
 #include "RHI/NvrhiFrameSkeleton.h"
+#include "RHI/RhiWaterCausticsPass.h"
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiFrameContext.h"
 #include "RHI/RhiIdTech8GiPass.h"
@@ -68,10 +69,7 @@ constexpr float kSdrSunDiscIntensity = 3.0f;
 
 bool IsSdrLightingActive(const QrDrawFrameInfo &drawInfo)
 {
-    const uint32_t resolvedTonemapType = (drawInfo.pTonemappingParams != nullptr)
-        ? std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX))
-        : uint32_t(QR_TONEMAP_MODE_SDR);
-    return resolvedTonemapType == uint32_t(QR_TONEMAP_MODE_SDR);
+    return qrResolveTonemapMode(drawInfo.pTonemappingParams) == uint32_t(QR_TONEMAP_MODE_SDR);
 }
 
 void ApplySdrLightingUniforms(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
@@ -2014,7 +2012,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->indexOfRefractionWater = std::max( 0.0f, rr.indexOfRefractionWater );
 
         memcpy( gu->waterColorAndDensity, rr.waterColor.data, 3 * sizeof( float ) );
-        gu->waterColorAndDensity[ 3 ] = 0.0f;
+        gu->waterColorAndDensity[ 3 ] = 1.0f;
 
         memcpy( gu->acidColorAndDensity, rr.acidColor.data, 3 * sizeof( float ) );
         gu->acidColorAndDensity[ 3 ] = rr.acidDensity;
@@ -2058,7 +2056,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->indexOfRefractionWater = 1.33f;
 
         QR_SET_VEC3( gu->waterColorAndDensity, 0.3f, 0.73f, 0.63f );
-        gu->waterColorAndDensity[ 3 ] = 0.0f;
+        gu->waterColorAndDensity[ 3 ] = 1.0f;
 
         QR_SET_VEC3( gu->acidColorAndDensity, 0.0f, 0.66f, 0.55f );
         gu->acidColorAndDensity[ 3 ] = 10.0f;
@@ -2585,6 +2583,18 @@ void VulkanDevice::WaitForFrameGenerationSlotIfNeeded(uint32_t frameIndex,
     }
 }
 
+static void PopulateWaterCausticsFrameInputs(const QrDrawFrameInfo &drawInfo,
+                                             const ShGlobalUniform *globalUniform,
+                                             NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    const float currentTime = globalUniform != nullptr ? globalUniform->time : drawInfo.currentTime;
+    sky.waterCaustics = ResolveWaterCausticsSettings(
+        drawInfo.pReflectRefractParams,
+        currentTime,
+        sky.liquidWaves.sceneUp,
+        1.0f);
+}
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -2700,7 +2710,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     {
         sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
         sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX));
+        sky.tonemapType = qrResolveTonemapMode(drawInfo.pTonemappingParams);
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
     SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);
@@ -2733,6 +2743,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.surfaceStains = particleFrame.stains;
     sky.liquidWaves = particleFrame.liquidWaves;
     sky.gpuParticles = particleFrame.inputs;
+    PopulateWaterCausticsFrameInputs(drawInfo, globalUniform, sky);
 
     sky.renderResolution = &renderResolution;
     sky.cameraNear = drawInfo.cameraNear;

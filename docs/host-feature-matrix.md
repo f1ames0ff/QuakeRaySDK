@@ -17,7 +17,7 @@ by the SDK.
 | Spherical/spot lights | `qrUploadSphericalLight`, `qrUploadSpotLight` | `RT_UploadAllDlights`, custom lights; per-frame upload. |
 | Polygonal/textured area lights | `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight(s)` | Geometry and material are host-supplied. |
 | DTAL | `qrUploadDtalGroups` | Group/member arrays, per-frame; see [lights-and-sampling.md](lights-and-sampling.md). |
-| Cluster light lists | `qrUploadWorldLights`, `qrUploadClusterLightSources`, sliced API | Topology and PVS belong to host; IDs are not meters. |
+| Cluster sky visibility | `qrUploadClusterSkyVisibility` | Optional per-cluster sky-visibility bitset (`<= 8191` clusters; omitted/clusterless defaults all sky-visible). |
 | Cascaded light grid | `lightGridEnabled`, `qrSetLightGridReachOverrides` (`rt_light_grid`) | Host-independent GPU 8-cascade grid (`CmBuildLightGrid`, `ShLightGridObb` 15-axis SAT culling); optional BSP reach & overrides. |
 | NEE | `neeLightSamples` | `rt_nee_samples`, clamped to `1..2`. |
 | ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; grid/global RIS with `prevToCur` remap. |
@@ -43,7 +43,7 @@ by the SDK.
 | Distortion & reactive mask | `qrUploadDistortions`, `QrDistortionPrimitive`, `QrPostEffectsDistortionParams` (`pDistortion`) | Per-frame heat haze / shockwave / vortex emitters (`QR_MAX_DISTORTION_PRIMITIVES = 64`) and waves; reactive mask feeds FSR 3.1 and Q2 TAAU (`rt_distortion*`). |
 | Color grading | `QrPostEffectsColorGradingParams` (`pColorGrading`) | Temperature, tint, contrast/pivot, saturation, vibrance, lift/gamma/gain (`rt_color_grading`, `rt_grade_*`). |
 | Motion blur | `QrPostEffectsMotionBlurParams` (`pMotionBlur`) | Per-object and optional camera velocity blur, max radius, first-person weapon toggle (`rt_motionblur*`). |
-| Diagnostics | `qrGetFrameStats`, `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetClusterLightStats`, debug flags | Values are measurements; they are not quality/feature switches. |
+| Diagnostics | `qrGetFrameStats`, `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetLightGridStats`, `qrGetComposePostGpuTimings`, debug flags | Values are measurements; they are not quality/feature switches. |
 
 ## Lifecycle
 

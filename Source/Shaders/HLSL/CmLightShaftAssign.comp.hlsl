@@ -81,7 +81,7 @@ bool lightShaftTraceVisible(float3 origin, float3 target)
     ray.TMax = distance - 0.001;
 
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE,
-                         (globalUniform.rayCullMaskWorld_Shadow & ~(uint)INSTANCE_MASK_GLASS), ray);
+                         (globalUniform.rayCullMaskWorld_Shadow & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT)), ray);
 
     while (query.Proceed())
     {

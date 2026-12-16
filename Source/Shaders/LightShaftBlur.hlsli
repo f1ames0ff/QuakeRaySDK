@@ -30,8 +30,9 @@ float loadShaftBilateralDepth(Texture2D<float4> viewDepthTex,
                               int2 fullPos,
                               int2 renderSize)
 {
-    const float d = abs(viewDepthTex.Load(int3(getCheckerboardPix(fullPos), 0)).r);
-    if (!(d > 0.0) || d > globalUniform.rayLength)
+    const float signedD = viewDepthTex.Load(int3(getCheckerboardPix(fullPos), 0)).r;
+    const float d = abs(signedD);
+    if (signedD < 0.0 || !(d > 0.0) || d > globalUniform.rayLength)
     {
         uint occW = 0u;
         uint occH = 0u;
@@ -39,6 +40,10 @@ float loadShaftBilateralDepth(Texture2D<float4> viewDepthTex,
         if (occW == uint(renderSize.x) && occH == uint(renderSize.y))
         {
             const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
+            if (signedD < 0.0 && occDist > 0.0)
+            {
+                return occDist;
+            }
             if (occDist > 0.0 && occDist < globalUniform.rayLength)
             {
                 return occDist;

@@ -29,6 +29,7 @@
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "LightShafts.hlsli"
+#include "UnderwaterAtmosphere.hlsli"
 #include "Light.hlsli"
 #include "CloudShadowWorld.hlsli"
 #include "Q2LightGrid.hlsli"
@@ -237,7 +238,7 @@ float lightShaftVisibility(float3 origin, float3 target)
     ray.TMax = distance - 0.001;
 
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE,
-                         (globalUniform.rayCullMaskWorld_Shadow & ~(uint)INSTANCE_MASK_GLASS), ray);
+                         (globalUniform.rayCullMaskWorld_Shadow & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT)), ray);
 
     while (query.Proceed())
     {
@@ -1731,6 +1732,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
+    const bool cameraSubmerged =
+        (globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
+         globalUniform.cameraMediaType == MEDIA_TYPE_ACID);
+
     float3 autoSunInScatter = (float3)0;
     if (params.sunEnabled != 0u && dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001)
     {
@@ -1739,11 +1744,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (visibility > 0.0)
         {
             visibility *= getCloudSunTransmittance(evalPos, sunDirection, true);
+            if (cameraSubmerged)
+            {
+                const float shimmerTime = globalUniform.time * max(globalUniform.waterWaveSpeed, 0.25);
+                visibility *= underwaterSunCausticShimmer(
+                    evalPos, sunDirection, globalUniform.worldUpVector.xyz, shimmerTime);
+            }
         }
 
         if (params.sunEnabled == 2u)
         {
-            const float ecc = (params.sunColor.w > 0.0) ? clamp(params.sunColor.w, -0.95, 0.95) : 0.75;
+            const float ecc = cameraSubmerged
+                ? 0.55
+                : ((params.sunColor.w > 0.0) ? clamp(params.sunColor.w, -0.95, 0.95) : 0.75);
             const float cosa = -dot(toViewer, sunDirection);
             autoSunInScatter = params.sunColor.rgb *
                                (visibility * shaftWorldMask(evalPos) * godRaysPhaseHG(cosa, ecc));
@@ -1833,8 +1846,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : (float3)1.0;
     const float3 albedo = (float3)max(params.mediumAlbedo, 0.0) * fogTint;
     const float3 ambientFogScatter = (params.mediumEmissive.rgb + froxelIndirect) * (albedo * fogSigma);
-    const float3 directShaftScatter = (shaftOnlyRadiance + sunRadiance) *
-                                      (shaftIntensity * albedo * shaftScatterSigma);
+    float3 directShaftScatter = (shaftOnlyRadiance + sunRadiance) *
+                                (shaftIntensity * albedo * shaftScatterSigma);
+    if (cameraSubmerged)
+    {
+        const float evalDist = length(evalPos - camPos);
+        const float3 mediaTrans = underwaterMediaTransmittance(globalUniform.cameraMediaType, evalDist);
+        const float underwaterShaftBoost = (globalUniform.cameraMediaType == MEDIA_TYPE_ACID) ? 3.0 : 2.2;
+        autoSunInScatter *= mediaTrans * underwaterShaftBoost;
+        directShaftScatter *= mediaTrans * underwaterShaftBoost;
+    }
     const float smokeAlbedo = max(params.smokeScatterAlbedo, 0.05);
     float3 smokeInScatter = (float3)0.0;
     if (macroSmokeExtinct > 1e-6)

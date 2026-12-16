@@ -1057,6 +1057,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 }
             }
 
+            const bool restirActive = (globalUniform.restirParams.x != 0u);
+
             if (temporal_sample_valid_diff && temporal_moments_histlen_hf.b > 2.0)
             {
                 const float lum_hist_hf = getLuminance(temporal_color_hf.rgb);
@@ -1070,7 +1072,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float var_eff_hf = is_clear_drop_hf
                         ? max(var_hf5, min(var_temp_hf * 0.5, max(var_hf5 * 2.0, mu_hf5 * mu_hf5 * 0.5 + 1e-5 * square(Q2_STORAGE_SCALE_HF))))
                         : max(var_temp_hf, var_hf5);
-                    const float se_hf5 = sqrt(var_eff_hf) / sqrt(hf5_n);
+                    // Spatial/temporal ReSTIR correlates pixels across small neighborhoods, reducing
+                    // independent CLT samples inside noisy zones; dampen effective n only when ReSTIR
+                    // is active and within-patch noise is high so step/flash clears stay crisp.
+                    const float eff_hf5_n = (restirActive && var_hf5 > 0.20 * mu_hf5 * mu_hf5)
+                        ? (hf5_n / (1.0 + 0.18 * max(hf5_n - 1.0, 0.0)))
+                        : hf5_n;
+                    const float se_hf5 = sqrt(var_eff_hf) / sqrt(eff_hf5_n);
                     const float max_lum_hf = max(lum_hist_hf, mu_hf5);
                     const float k_hf = lerp(3.25, 2.50, saturate(globalUniform.gradientMultDiffuse));
                     const float tol_hf = max(k_hf * se_hf5, 0.12 * max_lum_hf) + 0.003 * Q2_STORAGE_SCALE_HF;
@@ -1102,7 +1110,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float var_eff_sp = is_clear_drop_sp
                         ? max(var_sp5, min(var_temp_sp * 0.5, max(var_sp5 * 2.0, mu_sp5 * mu_sp5 * 0.5 + 2e-5 * square(Q2_STORAGE_SCALE_SPEC))))
                         : max(var_temp_sp, var_sp5);
-                    const float se_sp5 = sqrt(var_eff_sp) / sqrt(sp5_n);
+                    const float eff_sp5_n = (restirActive && var_sp5 > 0.20 * mu_sp5 * mu_sp5)
+                        ? (sp5_n / (1.0 + 0.18 * max(sp5_n - 1.0, 0.0)))
+                        : sp5_n;
+                    const float se_sp5 = sqrt(var_eff_sp) / sqrt(eff_sp5_n);
                     const float max_lum_sp = max(lum_hist_spec, mu_sp5);
                     const float midRoughSteady = smoothstep(0.18, 0.45, metal_rough.y) * (1.0 - smoothstep(0.58, 0.75, metal_rough.y));
                     const float k_sp = lerp(4.25, 3.25, saturate(globalUniform.gradientMultSpecular))

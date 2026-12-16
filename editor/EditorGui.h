@@ -43,6 +43,7 @@ struct EditorGuiRowOpts
     bool mixed = false;
     uint8_t mixedAxisMask = 0;
     uint8_t *editedAxisMask = nullptr;
+    bool logarithmic = false;
 };
 
 // Action flags returned by EditorGuiBlockActions / EditorGuiHeaderActions.
@@ -129,6 +130,10 @@ bool EditorGuiCheckbox(const char *id, bool *value, const EditorGuiRowOpts &opts
 bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxVal,
                           const EditorGuiRowOpts &opts = {});
 
+// Draws the unified logarithmic Light Power slider (0..100, "%.2f") shared by all local
+// light sources (map entity dlights, custom lights, emitter overrides, and area-light materials).
+bool EditorGuiLightPowerSlider(const char *id, float *power, const EditorGuiRowOpts &opts = {});
+
 // Draws a two-column integer slider row keyed by field catalog ID, with optional reset icon on the right.
 bool EditorGuiSliderInt(const char *id, int32_t *value, int32_t minVal, int32_t maxVal,
                         const EditorGuiRowOpts &opts = {});
@@ -195,3 +200,32 @@ int32_t EditorGuiDialogCentered(const char *id, const char *title, const char *m
 int32_t EditorGuiDialogVertical(const char *id, const char *title, const char *subtitle,
                                 const char *const *buttons, const char *const *descriptions,
                                 int32_t buttonCount);
+
+// Rolling-window FPS and frame-time tracker for the always-visible editor menu bar counter.
+struct EditorFpsCounter
+{
+    double accumSeconds = 0.0;
+    uint32_t accumFrames = 0;
+    float fps = 0.0f;
+    float frameTimeMs = 0.0f;
+    bool hasSample = false;
+
+    void Reset();
+    void Sample(double deltaSeconds);
+    std::string FormatMenuBarText() const;
+};
+
+// Resolved horizontal coordinates of the right-aligned menu-bar status and fixed FPS slot.
+struct EditorMenuBarStatusLayout
+{
+    float statusX = 0.0f;
+    float statusWidth = 0.0f;
+    float fpsX = 0.0f;
+    float fpsWidth = 0.0f;
+    bool drewStatus = false;
+};
+
+// Draws the right-aligned Mod/Level status and a fixed-width FPS slot inside an active ImGui
+// main menu bar so changing FPS digits never shift the status text horizontally.
+EditorMenuBarStatusLayout EditorGuiDrawMenuBarStatus(const char *statusText, bool dirty,
+                                                     const EditorFpsCounter &fpsCounter);

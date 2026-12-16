@@ -230,6 +230,10 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 2 binding 154: storage class
 UniformConstant
+=== descriptor set 2 binding 216
+image:2D:0:0:0:1:Unknown
+=== descriptor set 2 binding 216: storage class
+UniformConstant
 === descriptor set 3 binding 0
 struct
 === descriptor set 3 binding 0: storage class

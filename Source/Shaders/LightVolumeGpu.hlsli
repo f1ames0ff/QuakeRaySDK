@@ -542,7 +542,7 @@ bool q2AccumulateLightVolumeBox(
         return false;
     }
 
-    const float invWeight = 1.0 / max(weightSum, 0.08);
+    const float invWeight = 1.0 / weightSum;
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
@@ -1161,7 +1161,7 @@ bool q2AccumulateLightVolumeShChebyshevBox(
         return false;
     }
 
-    const float invWeight = 1.0 / max(weightSum, 0.08);
+    const float invWeight = 1.0 / max(weightSum, 0.02);
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
@@ -1379,7 +1379,7 @@ bool q2AccumulateOctahedralBox(
         return false;
     }
 
-    outIrradiance = max(irrSum / max(weightSum, 0.08), (float3)0.0);
+    outIrradiance = max(irrSum / max(weightSum, 0.02), (float3)0.0);
     return true;
 }
 

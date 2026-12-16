@@ -258,7 +258,8 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
             uint claimKey = 0u;
             uint claimKey2 = 0u;
             bool hasCachedRad = false;
-            const uint minSamplesToRead = hitDirty ? 1u : 4u;
+            const uint minSamplesToRead =
+                (hitDirty || g_fgOutWrcWarmupArgs[3] >= (Q2_WRC_MAX_WARMUP_CELLS >> 1u)) ? 1u : 2u;
             const uint lookupStatus = q2RadianceCacheGetOrClaimSlotMinSamples(
                 hitPos, hitNormalGeom, hitCluster, true, dirtyMinFrame, minSamplesToRead,
                 claimSlot, claimKey, claimKey2, rad, hasCachedRad);

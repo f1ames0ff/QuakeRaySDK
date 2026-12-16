@@ -2839,6 +2839,19 @@ public:
         return finalTex.Get();
     }
 
+    struct UniformRunSpec
+    {
+        uint32_t tonemapType;
+        const std::vector<float> &bloomInputRgba;
+        const std::vector<float> &bloomResultRgba;
+        const PrepareFinalPush &push;
+        const ShTonemapping &tmOverride;
+        const ShGlobalUniform &guOverride;
+        const std::vector<float> &depths;
+        const std::vector<float> &surfPos;
+        const std::vector<float> &q2ViewDepths;
+    };
+
     std::vector<float> Run(uint32_t tonemapType,
                            const std::vector<float> &bloomInputRgba,
                            const std::vector<float> &bloomResultRgba,
@@ -2847,7 +2860,7 @@ public:
     {
         std::vector<float> depths(size_t(W) * H, 10.0f);
         std::vector<float> surfPos(size_t(W) * H * 4u, 1.0f);
-        const auto packedIn = PackRGBA16F(bloomInputRgba);
+        std::vector<float> q2ViewDepths(size_t(W) * H, 10.0f);
 
         ShGlobalUniform gu{};
         gu.renderWidth = W;
@@ -2857,16 +2870,25 @@ public:
         gu.rayLength = 100.0f;
         gu.volumeEnableType = 0;
 
-        ShTonemapping tm = tmOverride;
-        tm.tonemapType = tonemapType;
+        return RunWithUniform({
+            tonemapType, bloomInputRgba, bloomResultRgba, push, tmOverride, gu, depths, surfPos, q2ViewDepths});
+    }
+
+    std::vector<float> RunWithUniform(const UniformRunSpec &spec)
+    {
+        const auto packedIn = PackRGBA16F(spec.bloomInputRgba);
+
+        ShTonemapping tm = spec.tmOverride;
+        tm.tonemapType = spec.tonemapType;
 
         auto cmd = device->createCommandList();
         cmd->open();
         cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * 4u * sizeof(uint16_t));
-        cmd->writeTexture(bloomTex, 0, 0, bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
-        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(W) * sizeof(float));
-        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(W) * sizeof(float) * 4u);
-        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        cmd->writeTexture(bloomTex, 0, 0, spec.bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
+        cmd->writeTexture(depthWorldTex, 0, 0, spec.depths.data(), size_t(W) * sizeof(float));
+        cmd->writeTexture(surfPosTex, 0, 0, spec.surfPos.data(), size_t(W) * sizeof(float) * 4u);
+        cmd->writeTexture(q2ViewDepthTex, 0, 0, spec.q2ViewDepths.data(), size_t(W) * sizeof(float));
+        cmd->writeBuffer(guBuf, &spec.guOverride, sizeof(spec.guOverride));
         cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
 
         nvrhi::ComputeState state;
@@ -2874,7 +2896,7 @@ public:
         state.addBindingSet(fbSet).addBindingSet(guSet).addBindingSet(tmSet)
             .addBindingSet(emptySet).addBindingSet(volSet);
         cmd->setComputeState(state);
-        cmd->setPushConstants(&push, sizeof(push));
+        cmd->setPushConstants(&spec.push, sizeof(spec.push));
         cmd->dispatch(1, 1);
         cmd->close();
         device->executeCommandList(cmd);
@@ -2952,6 +2974,8 @@ private:
             { FB_IMAGE_INDEX_ACID_FOG, false },
             { FB_IMAGE_INDEX_SCREEN_EMISSION, false },
             { FB_IMAGE_INDEX_GOD_RAYS_FILTERED, false },
+            { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
+            { FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST, false },
             { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true },
             { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true },
             { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true },
@@ -2977,6 +3001,7 @@ private:
             if (e.idx == FB_IMAGE_INDEX_BLOOM_INPUT) bloomInputTex = tex;
             if (e.idx == FB_IMAGE_INDEX_DEPTH_WORLD) depthWorldTex = tex;
             if (e.idx == FB_IMAGE_INDEX_SURFACE_POSITION) surfPosTex = tex;
+            if (e.idx == FB_IMAGE_INDEX_Q2_VIEW_DEPTH) q2ViewDepthTex = tex;
             const uint32_t slot = e.uav ? UavBinding(e.idx) : SrvBinding(e.idx);
             ldesc.addItem(e.uav ? nvrhi::BindingLayoutItem::Texture_UAV(slot) : nvrhi::BindingLayoutItem::Texture_SRV(slot));
             sdesc.addItem(e.uav ? nvrhi::BindingSetItem::Texture_UAV(slot, tex) : nvrhi::BindingSetItem::Texture_SRV(slot, tex));
@@ -3030,7 +3055,7 @@ private:
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::BufferHandle guBuf, tmBuf;
     nvrhi::TextureHandle volDummyTex, bloomTex;
-    nvrhi::TextureHandle finalTex, bloomInputTex, depthWorldTex, surfPosTex;
+    nvrhi::TextureHandle finalTex, bloomInputTex, depthWorldTex, surfPosTex, q2ViewDepthTex;
     std::vector<nvrhi::TextureHandle> fbTextures;
     nvrhi::SamplerHandle clampSampler;
 };
@@ -3975,6 +4000,369 @@ void CheckHdrPresentOutput(nvrhi::IDevice *device, const std::string &shaders)
         "scRGB FP16 scales paper white by 200/80 and preserves HDR headroom");
 }
 
+ShGlobalUniform BuildUnderwaterTestGlobalUniform(uint32_t w, uint32_t h, uint32_t mediaType)
+{
+    ShGlobalUniform gu{};
+    gu.renderWidth = float(w);
+    gu.renderHeight = float(h);
+    gu.upscaledRenderWidth = float(w);
+    gu.upscaledRenderHeight = float(h);
+    gu.invView[0] = 1.0f;
+    gu.invView[5] = 1.0f;
+    gu.invView[10] = 1.0f;
+    gu.invView[15] = 1.0f;
+    gu.invProjection[0] = 1.0f;
+    gu.invProjection[5] = 1.0f;
+    gu.invProjection[10] = -1.0f;
+    gu.invProjection[15] = 1.0f;
+    gu.cameraPosition[2] = 2.0f;
+    gu.cameraPosition[3] = 1.0f;
+    gu.worldUpVector[2] = 1.0f;
+    gu.waterColorAndDensity[0] = 0.25f;
+    gu.waterColorAndDensity[1] = 0.72f;
+    gu.waterColorAndDensity[2] = 0.80f;
+    gu.waterColorAndDensity[3] = 1.0f;
+    gu.acidColorAndDensity[0] = 0.35f;
+    gu.acidColorAndDensity[1] = 0.78f;
+    gu.acidColorAndDensity[2] = 0.16f;
+    gu.acidColorAndDensity[3] = 1.0f;
+    gu.rayLength = 100.0f;
+    gu.cameraMediaType = mediaType;
+    gu.time = 0.5f;
+    return gu;
+}
+
+float MaxRgbDiff(const std::vector<float> &a, const std::vector<float> &b)
+{
+    float maxDiff = 0.0f;
+    for (size_t i = 0; i < a.size(); i += 4u)
+    {
+        for (size_t c = 0; c < 3u; ++c)
+        {
+            maxDiff = std::max(maxDiff, std::abs(a[i + c] - b[i + c]));
+        }
+    }
+    return maxDiff;
+}
+
+void CheckUnderwaterPrepareFinalMurk(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PrepareFinalProbe probe(device, shaders);
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    const size_t pxCount = size_t(W) * H;
+
+    const auto input = Image(W, H, 0.2f);
+    const auto darkInput = Image(W, H, 0.0f);
+    const auto zeroBloom = Image(W, H, 0.0f);
+    const std::vector<float> depths(pxCount, 12.0f);
+    const std::vector<float> q2ViewDepths(pxCount, 12.0f);
+    const std::vector<float> surfPosWorld(pxCount * 4u, 1.0f);
+
+    std::vector<float> surfPosFp = surfPosWorld;
+    const float fpFlagBits = std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON));
+    for (size_t i = 0; i < pxCount; ++i)
+    {
+        surfPosFp[i * 4u + 3u] = fpFlagBits;
+    }
+
+    const ShTonemapping tm = MakeLinearNeutralTonemapping();
+    PrepareFinalPush pushOff{};
+    pushOff.opticalCaControl[1] = 1.0f;
+    PrepareFinalPush pushOn = pushOff;
+    pushOn.opticalCaControl[2] = 1.0f;
+    pushOn.opticalCaControl[3] = 1.0f;
+
+    const auto waterGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_WATER);
+    const auto vacuumGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_VACUUM);
+    const auto glassGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_GLASS);
+
+    const auto offOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOff, tm, waterGu, depths, surfPosWorld, q2ViewDepths});
+    const auto waterOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOn, tm, waterGu, depths, surfPosWorld, q2ViewDepths});
+    const auto vacuumOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOn, tm, vacuumGu, depths, surfPosWorld, q2ViewDepths});
+    const auto glassOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOn, tm, glassGu, depths, surfPosWorld, q2ViewDepths});
+    const auto fpOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOn, tm, waterGu, depths, surfPosFp, q2ViewDepths});
+
+    Require(MaxRgbDiff(vacuumOut, offOut) < 1e-4f, "dry air camera receives zero underwater murk");
+    Require(MaxRgbDiff(glassOut, offOut) < 1e-4f, "non-water/non-acid media receives zero underwater murk");
+    Require(MaxRgbDiff(fpOut, offOut) < 1e-4f, "first-person weapon receives zero underwater murk");
+    Require(MaxRgbDiff(waterOut, offOut) > 0.02f, "submerged water shifts far scene toward underwater murk");
+    const size_t centerIdx = (size_t(H / 2u) * W + (W / 2u)) * 4u;
+    Require(waterOut[centerIdx + 2u] > waterOut[centerIdx + 0u] + 0.01f,
+        "submerged water murk shifts toward cool blue-teal");
+
+    ShTonemapping darkTm = tm;
+    darkTm.adaptedLuminance = 1e-4f;
+    darkTm.avgLuminance = 1e-4f;
+    const auto darkOut = probe.RunWithUniform({
+        0u, darkInput, zeroBloom, pushOn, darkTm, waterGu, depths, surfPosWorld, q2ViewDepths});
+    for (size_t i = 0; i < darkOut.size(); i += 4u)
+    {
+        Require(darkOut[i] < 0.03f && darkOut[i + 1] < 0.03f && darkOut[i + 2] < 0.03f,
+            "dark cave gating keeps submerged murk dark");
+    }
+}
+
+struct EffectUnderwaterUniform
+{
+    float control[4];
+    float tint[4];
+};
+
+size_t UnderwaterCbIndex(uint32_t x, uint32_t y, uint32_t w)
+{
+    const uint32_t isOdd = ((x + (y & 1u)) & 1u);
+    const uint32_t cbX = isOdd * (w / 2u) + (x / 2u);
+    return size_t(y) * w + cbX;
+}
+
+struct UnderwaterFbInputs
+{
+    std::vector<float> srcRgba;
+    std::vector<float> depthWorld;
+    std::vector<float> q2ViewDepth;
+    std::vector<float> surfPosRgba;
+    std::vector<float> throughputRgba;
+    std::vector<float> segDataRgba;
+    std::vector<float> godRaysRgba;
+};
+
+class UnderwaterEffectProbe
+{
+public:
+    static constexpr uint32_t W = 960u;
+    static constexpr uint32_t H = 540u;
+
+    UnderwaterEffectProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        nvrhi::BindingLayoutDesc ldesc;
+        ldesc.visibility = nvrhi::ShaderType::Compute;
+        ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+            .setShaderResourceOffset(0)
+            .setUnorderedAccessViewOffset(0)
+            .setConstantBufferOffset(0)
+            .setSamplerOffset(ShFramebuffers_Count * 2u));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PONG)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Sampler(BilinearEffectProbe::kLinearSamplerSlot));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_VIEW_DEPTH)));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_GOD_RAYS_FILTERED)));
+        fbLayout = device->createBindingLayout(ldesc);
+        uniformLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        uboLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        pipeline = Pipeline(device, shaders + "/EfUnderwater.comp.spv", {fbLayout, uniformLayout, uboLayout});
+
+        linearSampler = device->createSampler(nvrhi::SamplerDesc()
+            .setMinFilter(true).setMagFilter(true).setMipFilter(false)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+        dummyUav = CreateTexture2D(device, 1u, 1u, nvrhi::Format::RGBA16_FLOAT, true);
+        dummySrv = CreateTexture2D(device, 1u, 1u, nvrhi::Format::RGBA16_FLOAT, false);
+        pingTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
+        pongTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        depthWorldTex = CreateTexture2D(device, W, H, nvrhi::Format::R32_FLOAT, false);
+        surfPosTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        throughputTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        segDataTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        q2ViewDepthTex = CreateTexture2D(device, W, H, nvrhi::Format::R32_FLOAT, false);
+        godRaysTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+
+        fbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), pingTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUav))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING), dummySrv))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pongTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(BilinearEffectProbe::kLinearSamplerSlot, linearSampler))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthWorldTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfPosTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT), throughputTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST), segDataTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_VIEW_DEPTH), q2ViewDepthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_GOD_RAYS_FILTERED), godRaysTex)),
+            fbLayout);
+
+        nvrhi::BufferDesc gd;
+        gd.byteSize = sizeof(ShGlobalUniform);
+        gd.isConstantBuffer = true;
+        gd.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        gd.keepInitialState = true;
+        uniformBuf = device->createBuffer(gd);
+        uniformSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, uniformBuf)), uniformLayout);
+
+        nvrhi::BufferDesc ud;
+        ud.byteSize = sizeof(EffectUnderwaterUniform);
+        ud.isConstantBuffer = true;
+        ud.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        ud.keepInitialState = true;
+        uboBuf = device->createBuffer(ud);
+        uboSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, uboBuf)), uboLayout);
+
+        const uint64_t zeroPixel = 0u;
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(dummyUav, 0, 0, &zeroPixel, sizeof(zeroPixel));
+        cmd->writeTexture(dummySrv, 0, 0, &zeroPixel, sizeof(zeroPixel));
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(fbSet != nullptr && uniformSet != nullptr && uboSet != nullptr, "create underwater probe");
+    }
+
+    std::vector<float> Run(const ShGlobalUniform &gu,
+                           const EffectUnderwaterUniform &ubo,
+                           const UnderwaterFbInputs &in)
+    {
+        const auto packedSrc = PackRGBA16F(in.srcRgba);
+        const auto packedThroughput = PackRGBA16F(in.throughputRgba);
+        const auto packedSegData = PackRGBA16F(in.segDataRgba);
+        const auto packedGodRays = PackRGBA16F(in.godRaysRgba);
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(pongTex, 0, 0, packedSrc.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(depthWorldTex, 0, 0, in.depthWorld.data(), size_t(W) * sizeof(float));
+        cmd->writeTexture(surfPosTex, 0, 0, in.surfPosRgba.data(), size_t(W) * 4u * sizeof(float));
+        cmd->writeTexture(throughputTex, 0, 0, packedThroughput.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(segDataTex, 0, 0, packedSegData.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(q2ViewDepthTex, 0, 0, in.q2ViewDepth.data(), size_t(W) * sizeof(float));
+        cmd->writeTexture(godRaysTex, 0, 0, packedGodRays.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeBuffer(uniformBuf, &gu, sizeof(gu));
+        cmd->writeBuffer(uboBuf, &ubo, sizeof(ubo));
+
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(fbSet).addBindingSet(uniformSet).addBindingSet(uboSet);
+        cmd->setComputeState(state);
+        cmd->dispatch((W + 15u) / 16u, (H + 15u) / 16u);
+        cmd->close();
+        device->executeCommandList(cmd);
+
+        auto out = ReadTextureRGBA(device, pingTex);
+        for (float v : out)
+        {
+            Require(std::isfinite(v) && v >= 0.0f, "finite non-negative EfUnderwater output");
+        }
+        return out;
+    }
+
+private:
+    nvrhi::IDevice *device;
+    nvrhi::BindingLayoutHandle fbLayout, uniformLayout, uboLayout;
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::SamplerHandle linearSampler;
+    nvrhi::TextureHandle dummyUav, dummySrv, pingTex, pongTex;
+    nvrhi::TextureHandle depthWorldTex, surfPosTex, throughputTex, segDataTex, q2ViewDepthTex, godRaysTex;
+    nvrhi::BufferHandle uniformBuf, uboBuf;
+    nvrhi::BindingSetHandle fbSet, uniformSet, uboSet;
+};
+
+void CheckUnderwaterPostEffect(nvrhi::IDevice *device, const std::string &shaders)
+{
+    UnderwaterEffectProbe probe(device, shaders);
+    constexpr uint32_t W = UnderwaterEffectProbe::W;
+    constexpr uint32_t H = UnderwaterEffectProbe::H;
+    const size_t pxCount = size_t(W) * H;
+
+    auto edgeImg = Image(W, H, 0.05f);
+    FillRect(edgeImg, W, W / 2u, W, 0u, H, 0.85f);
+    const auto uniformGray = Image(W, H, 0.25f);
+
+    UnderwaterFbInputs baseIn{};
+    baseIn.srcRgba = edgeImg;
+    baseIn.depthWorld.assign(pxCount, 8.0f);
+    baseIn.q2ViewDepth.assign(pxCount, 8.0f);
+    baseIn.surfPosRgba.assign(pxCount * 4u, 1.0f);
+    baseIn.throughputRgba = Image(W, H, 1.0f);
+    baseIn.segDataRgba = Image(W, H, 0.0f);
+    baseIn.godRaysRgba = Image(W, H, 0.15f);
+
+    const auto waterGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_WATER);
+    const auto acidGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_ACID);
+
+    EffectUnderwaterUniform uboOff{{0.0f, 0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+    EffectUnderwaterUniform uboWaterBlur{{1.0f, 0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+    EffectUnderwaterUniform uboAcidBlur{{1.0f, 0.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+
+    const auto blurOffOut = probe.Run(waterGu, uboOff, baseIn);
+    const auto waterBlurOut = probe.Run(waterGu, uboWaterBlur, baseIn);
+    const auto acidBlurOut = probe.Run(acidGu, uboAcidBlur, baseIn);
+
+    const size_t edgeLeftIdx = (size_t(H / 2u) * W + (W / 2u - 1u)) * 4u;
+    Require(std::abs(blurOffOut[edgeLeftIdx] - 0.05f) < 1e-3f, "zero blur keeps crisp edge");
+    Require(waterBlurOut[edgeLeftIdx] > blurOffOut[edgeLeftIdx] + 0.01f,
+        "submerged water blurs distant high-contrast edges");
+    Require(acidBlurOut[edgeLeftIdx] > waterBlurOut[edgeLeftIdx] + 0.005f,
+        "acid/slime blur is stronger than clear water blur");
+
+    // 2. First-person weapon guard blocks both blur and particles on weapon pixels.
+    UnderwaterFbInputs fpIn = baseIn;
+    const float fpFlagBits = std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON));
+    for (uint32_t y = 0; y < H; ++y)
+    {
+        for (uint32_t x = W / 2u - 20u; x < W / 2u + 20u; ++x)
+        {
+            fpIn.surfPosRgba[UnderwaterCbIndex(x, y, W) * 4u + 3u] = fpFlagBits;
+        }
+    }
+    EffectUnderwaterUniform uboFull{{1.0f, 1.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+    const auto fpOut = probe.Run(waterGu, uboFull, fpIn);
+    Require(std::abs(fpOut[edgeLeftIdx] - 0.05f) < 1e-3f,
+        "first-person weapon edge stays unblurred and particle-free");
+
+    // 3. Suspended particles in water and acid.
+    UnderwaterFbInputs partIn = baseIn;
+    partIn.srcRgba = uniformGray;
+    EffectUnderwaterUniform uboWaterParts{{0.0f, 1.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+    EffectUnderwaterUniform uboAcidParts{{0.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 0.5f}};
+    const auto waterPartsOut = probe.Run(waterGu, uboWaterParts, partIn);
+    const auto acidPartsOut = probe.Run(acidGu, uboAcidParts, partIn);
+    uint32_t waterLitCount = 0u;
+    uint32_t acidLitCount = 0u;
+    for (size_t i = 0; i < pxCount * 4u; i += 4u)
+    {
+        if (waterPartsOut[i + 1u] > 0.26f || waterPartsOut[i + 2u] > 0.26f)
+        {
+            ++waterLitCount;
+        }
+        if (acidPartsOut[i + 1u] > 0.26f)
+        {
+            ++acidLitCount;
+        }
+    }
+    Require(waterLitCount > 50u && acidLitCount > 50u,
+        "3D underwater marine snow / flecks appear in water and acid");
+
+    // 4. Snell's window looking up into air with only 0.1m submerged segment suppresses blur & particles.
+    UnderwaterFbInputs snellIn = baseIn;
+    snellIn.depthWorld.assign(pxCount, 10.0f);
+    snellIn.q2ViewDepth.assign(pxCount, -10.0f);
+    for (size_t i = 0; i < pxCount; ++i)
+    {
+        snellIn.throughputRgba[i * 4u + 3u] = -1.0f; // segmentMedia = MEDIA_TYPE_VACUUM != cameraMediaType
+        snellIn.segDataRgba[i * 4u + 3u] = 9.9f;     // air segment length 9.9m -> waterDist = 0.1m
+    }
+    const auto snellOut = probe.Run(waterGu, uboFull, snellIn);
+    Require(MaxRgbDiff(snellOut, edgeImg) < 2e-3f,
+        "Snell's window with short submerged segment keeps air crisp and particle-free");
+
+    // 5. Non-finite UBO inputs sanitize cleanly.
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    EffectUnderwaterUniform nanUbo{{nanVal, infVal, nanVal, infVal}, {nanVal, infVal, nanVal, infVal}};
+    probe.Run(waterGu, nanUbo, partIn);
+}
+
 }
 
 int main(int argc, char **argv)
@@ -4041,6 +4429,8 @@ int main(int argc, char **argv)
             CheckGameplayColor(device, argv[1]);
             CheckBilinearEffects(device, argv[1]);
             CheckWaterDrops(device, argv[1]);
+            CheckUnderwaterPrepareFinalMurk(device, argv[1]);
+            CheckUnderwaterPostEffect(device, argv[1]);
             CheckNearDof(device, argv[2]);
             CheckLocalExposure(device, argv[2]);
             CheckBloom13TapKaris(device, argv[1]);

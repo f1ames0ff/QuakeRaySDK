@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.89.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.90.1 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -150,6 +150,7 @@ set(renderer_SOURCES
     Source/RHI/RhiLiquidWavePass.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
+    Source/RHI/RhiWaterCausticsPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiIdTech8GiPass.cpp
     Source/RHI/RhiIdTech8Specular.cpp
@@ -536,6 +537,34 @@ if(QR_BUILD_TESTS)
     endif()
     add_test(NAME qray_core_cleanroom_tests COMMAND qray_core_cleanroom_tests)
     set_tests_properties(qray_core_cleanroom_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_water_caustics_tests Tests/WaterCausticsTests.cpp)
+    target_compile_features(qray_water_caustics_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_water_caustics_tests PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_water_caustics_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_water_caustics_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_water_caustics_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_tests>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_water_caustics_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_water_caustics_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_water_caustics_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_tests>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_water_caustics_tests COMMAND qray_water_caustics_tests)
+    set_tests_properties(qray_water_caustics_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)
@@ -1124,6 +1153,36 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_liquid_wave_gpu_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_water_caustics_gpu_smoke Tests/WaterCausticsGpuSmoke.cpp)
+    target_compile_features(qray_water_caustics_gpu_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_water_caustics_gpu_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_water_caustics_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_water_caustics_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_water_caustics_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_gpu_smoke>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_water_caustics_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_water_caustics_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_water_caustics_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_gpu_smoke>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_water_caustics_gpu_smoke COMMAND qray_water_caustics_gpu_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_water_caustics_gpu_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     add_executable(qray_parallel_cmd_recording_gpu Tests/ParallelCommandRecordingGpu.cpp)
     target_compile_features(qray_parallel_cmd_recording_gpu PRIVATE cxx_std_20)
     target_include_directories(qray_parallel_cmd_recording_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} Include Source)
@@ -1502,7 +1561,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.89.0")
+set(QRAY_RENDERER_VERSION "0.90.1")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

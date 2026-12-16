@@ -1589,7 +1589,8 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
             continue;
         }
         if (!spec.allowModelDtal ||
-            (!spec.explicitDtal && (!spec.masked || !(spec.emission.meanBase > 0.0f))))
+            (!spec.explicitDtal &&
+             (!(spec.masked || spec.emission.uniform) || !(spec.emission.meanBase > 0.0f))))
         {
             continue;
         }
@@ -1785,6 +1786,56 @@ void ResolveAutoEmissiveFallback(const EditorScene &scene, const EditorSurface &
     emission.meanBase = std::max(emission.meanBase, 0.25f);
 }
 
+const EditorTexture *FindEffectiveSurfaceAlbedoTexture(const EditorScene &scene,
+                                                       const EditorSurface &surface,
+                                                       const EditorMaterialParams &params)
+{
+    if (!params.baseTexture.empty())
+    {
+        if (const EditorTexture *baseTex = FindEditorSceneTextureByName(scene, params.baseTexture))
+        {
+            return baseTex;
+        }
+    }
+    return FindEditorSurfaceTexture(scene, surface);
+}
+
+bool PopulateUniformEmissiveDtalInfo(const EditorScene &scene, const EditorSurface &surface,
+                                     const EditorMaterialParams &params,
+                                     EditorMaterialEmission &emission)
+{
+    const EditorTexture *albedoTex = FindEffectiveSurfaceAlbedoTexture(scene, surface, params);
+    if (!IsEditorUniformFullTextureEmissive(params, albedoTex))
+    {
+        return false;
+    }
+    if (emission.valid && emission.uniform && emission.meanBase > 1.0e-6f)
+    {
+        return true;
+    }
+
+    if (!ComputeEditorTextureMeanAlbedoRgb(albedoTex, params.baseFactor, emission.color))
+    {
+        if (albedoTex != nullptr && albedoTex->hasSurfaceLightColor)
+        {
+            std::copy_n(albedoTex->surfaceLightColor, 3, emission.color);
+        }
+        else
+        {
+            emission.color[0] = 1.0f;
+            emission.color[1] = 1.0f;
+            emission.color[2] = 1.0f;
+        }
+    }
+
+    emission.valid = true;
+    emission.uniform = true;
+    emission.mean = 1.0f;
+    emission.meanBase = 1.0f;
+    emission.hasGlow = false;
+    return true;
+}
+
 SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
                                                      const EditorSurface &surface,
                                                      const EditorMaterialParams &params,
@@ -1793,8 +1844,10 @@ SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
                                                      EditorMaterialEmission &emission)
 {
     SurfaceLightModeParams out;
-    out.masked = emission.valid && emission.meanBase > 1.0e-6f;
-    if (!explicitDtal)
+    out.masked = emission.valid && !emission.uniform && emission.meanBase > 1.0e-6f;
+    const bool uniformEmissive =
+        !out.masked && PopulateUniformEmissiveDtalInfo(scene, surface, params, emission);
+    if (!explicitDtal && !uniformEmissive)
     {
         ResolveAutoEmissiveFallback(scene, surface, emission);
     }
@@ -1803,7 +1856,9 @@ SurfaceLightModeParams ResolveSurfaceLightModeParams(const EditorScene &scene,
     out.proxy = explicitDtal ? settings.dtalProxy : false;
     out.normalOffset = ComputeEditorSurfaceEmissiveNormalOffset(scene, surface, params);
     const float *baseColor =
-        explicitDtal ? ((params.hasLightColor || !out.masked) ? params.lightColor : emission.color)
+        explicitDtal ? ((params.hasLightColor || (!out.masked && !uniformEmissive))
+                            ? params.lightColor
+                            : emission.color)
                      : emission.color;
     std::copy_n(baseColor, 3, out.color);
     return out;
@@ -2006,6 +2061,42 @@ std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex
     return ranked;
 }
 
+void ApplyGeneratedOverrideEffects(const EditorEmitterLightOverride &ov, EditorLight &light)
+{
+    if (ov.hasLightShafts)
+    {
+        light.lightShafts = ov.lightShafts;
+    }
+    if (ov.hasLightShaftsPower)
+    {
+        light.lightShaftsPower = std::clamp(ov.lightShaftsPower, 0.0f, 16.0f);
+    }
+    if (ov.hasLightShaftsDistance)
+    {
+        light.lightShaftsDistance = std::clamp(ov.lightShaftsDistance, 0.0f, 25.0f);
+    }
+    if (ov.hasLightShaftsFalloff)
+    {
+        light.lightShaftsFalloff = std::clamp(ov.lightShaftsFalloff, 0.0f, 4.0f);
+    }
+    if (ov.hasHeatHaze)
+    {
+        light.heatHaze = ov.heatHaze;
+    }
+    if (ov.hasHeatHazeStrength)
+    {
+        light.heatHazeStrength = std::clamp(ov.heatHazeStrength, 0.0f, 16.0f);
+    }
+    if (ov.hasHeatHazeRadius)
+    {
+        light.heatHazeRadius = std::clamp(ov.heatHazeRadius, 0.05f, 25.0f);
+    }
+    if (ov.hasHeatHazeHeight)
+    {
+        light.heatHazeHeight = std::clamp(ov.heatHazeHeight, 0.05f, 25.0f);
+    }
+}
+
 void ApplyGeneratedOverrideSpotAndOffset(const EditorGeneratedLightBase &base,
                                          const EditorEmitterLightOverride *ov, EditorLight &light)
 {
@@ -2048,6 +2139,7 @@ void ApplyGeneratedOverrideSpotAndOffset(const EditorGeneratedLightBase &base,
         light.forceRasterize = ov->forceRasterize;
         light.groupEdit = ov->groupEdit;
         light.enabled = ov->enabled;
+        ApplyGeneratedOverrideEffects(*ov, light);
     }
 
     ClampEditorLightCone(light);
@@ -2057,32 +2149,30 @@ void ApplyGeneratedOverrideRadiometry(const EditorGeneratedLightBase &base,
                                       const EditorEmitterLightOverride *ov,
                                       const EditorRenderSettings &settings, EditorLight &light)
 {
+    (void)settings;
     const float ovRadius = (ov != nullptr && ov->hasRadius) ? ov->radius : base.defaultRadiusMeters;
     const float radiusScale = base.modelSizeMeters > 0.0f ? base.modelSizeMeters : 1.0f;
     light.radius = std::max(ovRadius * radiusScale * kEditorUnitsPerMeter, 0.5f);
 
     const float *rgb = base.baseColor;
-    float baseGain = base.baseGain;
-    float ovIntensity = 1.0f;
+    float ovPower = 1.0f;
 
     if (ov != nullptr)
     {
         if (ov->hasColor)
         {
             rgb = ov->color;
-            baseGain = 1.0f;
             light.hasColor = true;
         }
         if (ov->hasIntensity)
         {
-            ovIntensity = ov->intensity;
+            ovPower = ov->intensity;
         }
     }
 
-    const float scaledIntensity = ovIntensity * baseGain * std::max(0.0f, settings.globalLightMult) *
-                                  std::max(0.0f, settings.brightness) * 10.0f;
+    const float power = std::max(0.0f, ovPower * base.baseGain);
     SetEditorLightTint(light, rgb);
-    SetEditorLightIntensity(light, scaledIntensity);
+    SetEditorLightPower(light, power);
 }
 
 } // namespace
@@ -2375,8 +2465,7 @@ void BuildEditorSceneEmissiveLights(const EditorScene &scene,
     if (settings.truelight > 0.0f)
     {
         const float globalFactor =
-            (std::max(0.0f, settings.globalLightMult) * 0.1f) * settings.emissionLightIntensity *
-            settings.brightness;
+            ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
         const float intensityScale = kEditorEmissionLightScale * globalFactor;
 
         std::vector<AliasInstanceGroup> aliasGroups;
@@ -2522,13 +2611,14 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
 
     const EditorRenderSettings &settings = *request.settings;
     const EditorMaterialParams &params = *request.params;
-    const bool masked = request.emission.valid && request.emission.meanBase > 1.0e-6f;
+    const bool masked =
+        request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
     const float globalFactor =
-        (std::max(0.0f, settings.globalLightMult) * 0.1f) * settings.emissionLightIntensity *
-        settings.brightness;
+        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
     DynamicTriEmitParams emit{
         request,
-        (params.hasLightColor || !masked) ? params.lightColor : request.emission.color,
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
         params.lightBrightness * kEditorEmissionLightScale * globalFactor,
         masked,
         0.0f,

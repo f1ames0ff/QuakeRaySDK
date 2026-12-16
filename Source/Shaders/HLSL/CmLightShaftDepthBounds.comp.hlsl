@@ -23,6 +23,7 @@
 [[vk::binding(0, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float4> depthWorldTex;
 [[vk::binding(1, DESC_SET_DEPTH_BOUNDS), vk::image_format("rg32f")]] RWTexture2D<float2> depthBoundsOut;
 [[vk::binding(2, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float> occluderDepthTex;
+[[vk::binding(3, DESC_SET_DEPTH_BOUNDS)]] Texture2D<uint4> primaryToReflRefrTex;
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -73,9 +74,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 }
             }
             const bool isSky = !(d > 0.0) || d > globalUniform.rayLength;
-            const float sampleDepth = isSky ? farPlane : clamp(d, nearPlane, farPlane);
-            minDepth = min(minDepth, sampleDepth);
-            maxDepth = max(maxDepth, sampleDepth);
+            const uint geomFlags = primaryToReflRefrTex.Load(int3(cbPix, 0)).x;
+            const bool isTransparentLiquid =
+                (geomFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u;
+            const float sampleMinDepth = isSky ? farPlane : clamp(d, nearPlane, farPlane);
+            const float sampleMaxDepth = (isSky || isTransparentLiquid) ? farPlane : sampleMinDepth;
+            minDepth = min(minDepth, sampleMinDepth);
+            maxDepth = max(maxDepth, sampleMaxDepth);
         }
     }
 

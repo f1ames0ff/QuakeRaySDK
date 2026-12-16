@@ -72,6 +72,7 @@ public:
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams params = {};
         QrRenderSharpenTechnique sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        uint32_t cameraMediaType = 0u;
         rhi::SubpassTimerSink timerSink = {};
         bool allowPongOutput = false;
     };
@@ -131,6 +132,7 @@ private:
         EFFECT_DISTORTED_SIDES,
         EFFECT_RADIAL_BLUR,
         EFFECT_POST_FINISH,
+        EFFECT_UNDERWATER,
         EFFECT_WATER_DROPS,
         EFFECT_WIPE,
         EFFECT_COUNT,
@@ -142,7 +144,24 @@ private:
         IMAGE_PONG,          // 30 UPSCALED_PONG  - the ping-pong partner and the FSR output
         IMAGE_ALBEDO,        // 0  ALBEDO         - the sampled read of inverseBW/hueShift
         IMAGE_WIPE_SOURCE,   // 72                - the wipe's capture source (only while wipeIsUsed)
+        IMAGE_DEPTH_WORLD,   // 9  DEPTH_WORLD    - underwater blur & particle occlusion
+        IMAGE_SURFACE_POSITION, // 19 SURFACE_POSITION - first-person weapon mask
+        IMAGE_THROUGHPUT,    // 26 THROUGHPUT     - refracted segment media decode
+        IMAGE_Q2_GOD_RAYS_THROUGHPUT_DIST, // 89      - refracted exit distance / segment length
+        IMAGE_Q2_VIEW_DEPTH, // 81 Q2_VIEW_DEPTH  - primary vs refracted path selection
+        IMAGE_GOD_RAYS_FILTERED, // 64 GOD_RAYS_FILTERED - local god-rays particle lighting
         IMAGE_COUNT,
+    };
+
+    static constexpr uint32_t UNDERWATER_SRV_COUNT = 6;
+    static constexpr uint32_t UNDERWATER_SRV_SLOTS[UNDERWATER_SRV_COUNT] =
+    {
+        IMAGE_DEPTH_WORLD,
+        IMAGE_SURFACE_POSITION,
+        IMAGE_THROUGHPUT,
+        IMAGE_Q2_GOD_RAYS_THROUGHPUT_DIST,
+        IMAGE_Q2_VIEW_DEPTH,
+        IMAGE_GOD_RAYS_FILTERED,
     };
 
     struct Transition
@@ -173,6 +192,8 @@ private:
         nvrhi::BindingSetHandle simpleSet;
         nvrhi::BindingSetHandle bilinearPingSet;
         nvrhi::BindingSetHandle bilinearPongSet;
+        nvrhi::BindingSetHandle underwaterPingSet;
+        nvrhi::BindingSetHandle underwaterPongSet;
         nvrhi::BindingSetHandle albedoSet;
         nvrhi::BindingSetHandle wipeSet;
 
@@ -243,6 +264,7 @@ private:
         bool sourceIsPing = true;
         bool albedoSampled = false;
         bool bilinearSampled = false;
+        bool underwaterSampled = false;
         uint32_t groupsX = 0;
         uint32_t groupsY = 0;
     };
@@ -311,6 +333,8 @@ private:
 
     bool PrepareFramebufferSets(Target &target);
     bool PrepareBilinearFramebufferSets(Target &target);
+    bool PrepareUnderwaterFramebufferSets(Target &target);
+    static void AddUnderwaterFramebufferSrvs(nvrhi::BindingSetDesc &setDesc, const nvrhi::TextureHandle *textures);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
 
     bool SetupSimple(EffectId effect, float currentTime, bool isActive,
@@ -323,6 +347,7 @@ private:
     void RecordBaseTransition(RenderState &state, EffectId effect, const TransitionInput &input,
                               bool marksAlbedo, bool marksBilinear);
     void RecordPostFinish(RenderState &state);
+    void RecordUnderwater(RenderState &state);
     void RecordWaterDrops(RenderState &state);
     void FinalizeRenderStates(const RenderState &state) const;
 
@@ -358,6 +383,7 @@ private:
 
     nvrhi::BindingLayoutHandle simpleFramebufferLayout;
     nvrhi::BindingLayoutHandle bilinearFramebufferLayout;
+    nvrhi::BindingLayoutHandle underwaterFramebufferLayout;
     nvrhi::BindingLayoutHandle albedoFramebufferLayout;
     nvrhi::BindingLayoutHandle wipeFramebufferLayout;
     nvrhi::BindingLayoutHandle uniformLayout;
@@ -370,6 +396,8 @@ private:
 
     nvrhi::BufferHandle postFinishUniforms[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle postFinishSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BufferHandle underwaterUniforms[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle underwaterSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle waterDropsUniforms[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle waterDropsSets[MAX_FRAMES_IN_FLIGHT];
 
@@ -394,6 +422,7 @@ private:
     bool warnedUnexpectedSize = false;
     bool warnedFailedSet = false;
     bool warnedMissingAlbedo = false;
+    bool warnedMissingUnderwater = false;
     bool warnedMissingWipe = false;
     bool warnedWipeCapture = false;
 
