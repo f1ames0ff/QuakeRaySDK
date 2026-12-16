@@ -788,6 +788,40 @@ void AppendRadialChamberGeometry(std::vector<QrVertex> &opaqueVerts, std::vector
     AppendSolidBox(opaqueVerts, opaqueIndices, c7RoofMin, c7RoofMax, 4.0f);
 }
 
+void AppendSubmergedCorridorChamberGeometry(std::vector<QrVertex> &opaqueVerts,
+                                            std::vector<uint32_t> &opaqueIndices)
+{
+    // Chamber 8 (cx = 200): 8x16x4 m enclosed underwater corridor with dark foreground archway
+    // pillars at y = -4.6..-3.6 m in front of a lit far chamber (reproduces doorway occlusion).
+    const float floorMin[3]  = { 195.5f, -8.5f, -3.0f };
+    const float floorMax[3]  = { 204.5f,  8.5f, -2.5f };
+    const float roofMin[3]   = { 195.5f, -8.5f,  1.5f };
+    const float roofMax[3]   = { 204.5f,  8.5f,  2.0f };
+    const float westMin[3]   = { 195.5f, -8.5f, -2.5f };
+    const float westMax[3]   = { 196.0f,  8.5f,  1.5f };
+    const float eastMin[3]   = { 204.0f, -8.5f, -2.5f };
+    const float eastMax[3]   = { 204.5f,  8.5f,  1.5f };
+    const float southMin[3]  = { 196.0f, -8.5f, -2.5f };
+    const float southMax[3]  = { 204.0f, -8.0f,  1.5f };
+    const float northMin[3]  = { 196.0f,  8.0f, -2.5f };
+    const float northMax[3]  = { 204.0f,  8.5f,  1.5f };
+    const float pilLMin[3]   = { 196.0f, -4.6f, -2.5f };
+    const float pilLMax[3]   = { 199.15f, -3.6f, 1.5f };
+    const float pilRMin[3]   = { 200.85f, -4.6f, -2.5f };
+    const float pilRMax[3]   = { 204.0f, -3.6f,  1.5f };
+    const float lintelMin[3] = { 199.15f, -4.6f, -0.15f };
+    const float lintelMax[3] = { 200.85f, -3.6f,  1.5f };
+    AppendSolidBox(opaqueVerts, opaqueIndices, floorMin, floorMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, roofMin, roofMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, westMin, westMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, eastMin, eastMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, southMin, southMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, northMin, northMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, pilLMin, pilLMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, pilRMin, pilRMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, lintelMin, lintelMax, 4.0f);
+}
+
 struct RenderConfig
 {
     float eye[3] = {};
@@ -936,6 +970,7 @@ public:
         AppendSolidBox(opaqueVerts, opaqueIndices, bridgeMin, bridgeMax, 4.0f);
         AppendCornerChamberGeometry(opaqueVerts, opaqueIndices);
         AppendRadialChamberGeometry(opaqueVerts, opaqueIndices);
+        AppendSubmergedCorridorChamberGeometry(opaqueVerts, opaqueIndices);
 
         if (!UploadMesh(1u, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, opaqueVerts, opaqueIndices, m_stoneMat))
         {
@@ -1153,6 +1188,12 @@ private:
         radialTorch.position = { 159.5f, 1.8f, 0.92f };
         radialTorch.radius = 0.08f;
 
+        QrSphericalLightUploadInfo corridorLamp = {};
+        corridorLamp.uniqueID = 110u;
+        corridorLamp.color = { { 30.0f, 34.0f, 38.0f } };
+        corridorLamp.position = { 200.0f, 4.2f, 0.2f };
+        corridorLamp.radius = 0.16f;
+
         return Check(qrUploadDirectionalLight(m_instance, &sun), "upload sun") &&
                Check(qrUploadSphericalLight(m_instance, &caveTorch), "upload cave torch") &&
                Check(qrUploadSphericalLight(m_instance, &acidLamp), "upload acid lamp") &&
@@ -1162,7 +1203,8 @@ private:
                Check(qrUploadSphericalLight(m_instance, &occCeil0), "upload occ ceil 0") &&
                Check(qrUploadSphericalLight(m_instance, &occCeil1), "upload occ ceil 1") &&
                Check(qrUploadSphericalLight(m_instance, &occCeil2), "upload occ ceil 2") &&
-               Check(qrUploadSphericalLight(m_instance, &radialTorch), "upload radial torch");
+               Check(qrUploadSphericalLight(m_instance, &radialTorch), "upload radial torch") &&
+               Check(qrUploadSphericalLight(m_instance, &corridorLamp), "upload corridor lamp");
     }
 
     bool PumpFrames(const RenderConfig &cfg, uint32_t count, const QrDrawFrameRenderResolutionParams *pOverrideRes)
@@ -2037,12 +2079,92 @@ bool CheckLitMurkDelta(WaterCausticsSmokeApp &app, const char *dumpOff, const ch
     return true;
 }
 
+RenderConfig MakeSubmergedCorridorConfig(bool murk, bool disableLights, float fixedAlbedo = 0.0f)
+{
+    RenderConfig c;
+    c.eye[0] = 200.0f;
+    c.eye[1] = -6.2f;
+    c.eye[2] = -0.5f;
+    c.target[0] = 200.0f;
+    c.target[1] = 8.0f;
+    c.target[2] = -0.5f;
+    c.causticsEnabled = false;
+    c.cameraMedia = QR_MEDIA_TYPE_WATER;
+    c.murkEnabled = murk;
+    c.murkIntensity = 1.0f;
+    c.murkDensity = 1.0f;
+    c.disableLights = disableLights;
+    c.froxelsEnabled = true;
+    c.fixedAlbedo = fixedAlbedo;
+    c.warmupFrames = 6u;
+    return c;
+}
+
+bool VerifySubmergedCorridorSmoothnessAndVisibility(WaterCausticsSmokeApp &app,
+                                                    const std::string &shaderDir,
+                                                    TestWindow &win,
+                                                    uint32_t &outValidationErrors)
+{
+    {
+        WaterCausticsSmokeApp darkApp(shaderDir, win);
+        if (!darkApp.Init() || !darkApp.UploadWorldScene())
+        {
+            return false;
+        }
+        const RenderConfig darkCorridor = MakeSubmergedCorridorConfig(true, true);
+        const bool darkOk = CheckDarkMurkCase(darkApp, "murk_corridor_dark", darkCorridor, "submerged corridor dark");
+        outValidationErrors += darkApp.ValidationErrors();
+        if (!darkOk)
+        {
+            return false;
+        }
+    }
+
+    const RenderConfig offCfg = MakeSubmergedCorridorConfig(false, false);
+    const RenderConfig onCfg = MakeSubmergedCorridorConfig(true, false);
+    const RenderConfig greyCfg = MakeSubmergedCorridorConfig(true, false, 0.45f);
+    FrameCapture offCap, onCap, greyCap;
+    const ShotCaptureSpec specs[3] = {
+        { "murk_corridor_off", offCfg, &offCap },
+        { "murk_corridor_on", onCfg, &onCap },
+        { "murk_corridor_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 3u))
+    {
+        return false;
+    }
+
+    const RoiMetrics pillarOff = MeasureRoi(offCap, 0.04f, 0.35f, 0.20f, 0.78f);
+    const RoiMetrics pillarOn = MeasureRoi(onCap, 0.04f, 0.35f, 0.20f, 0.78f);
+    const RoiMetrics doorOff = MeasureRoi(offCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const RoiMetrics doorOn = MeasureRoi(onCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const RoiMetrics doorGrey = MeasureRoi(greyCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const DiffMetrics doorDiff = MeasureDiff(onCap, offCap, 0.36f, 0.38f, 0.64f, 0.78f);
+
+    std::printf(
+        "Submerged corridor: pillar=(off=%.4f on=%.4f) door=(off=%.4f on=%.4f dB=%.4f dR=%.4f greyGrad=%.5f)\n",
+        pillarOff.meanLum, pillarOn.meanLum, doorOff.meanLum, doorOn.meanLum,
+        doorDiff.dB, doorDiff.dR, doorGrey.gradLum);
+
+    const bool pillarCrisp = pillarOn.meanLum <= pillarOff.meanLum + 0.015f;
+    const bool doorMurkVisible = doorDiff.meanAbs > 0.002f && doorDiff.dB >= doorDiff.dR && doorOn.meanB >= doorOn.meanR;
+    const bool doorReadable = doorOn.meanLum < 0.85f && doorOn.meanLum >= doorOff.meanLum * 0.45f;
+    const bool smoothGrey = doorGrey.gradLum <= 0.025f;
+    if (!pillarCrisp || !doorMurkVisible || !doorReadable || !smoothGrey)
+    {
+        std::fprintf(stderr, "FAIL: submerged corridor smoothness/visibility regression failed\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                                            const std::string &shaderDir,
                                            TestWindow &win,
                                            uint32_t &outValidationErrors)
 {
-    if (!VerifyDarkNoGlowMurk(shaderDir, win, outValidationErrors))
+    if (!VerifyDarkNoGlowMurk(shaderDir, win, outValidationErrors) ||
+        !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors))
     {
         return false;
     }

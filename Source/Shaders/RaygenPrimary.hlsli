@@ -948,7 +948,8 @@ float4 q2EvalPrimaryLiquidMurk(const int2 pix, const float3 cameraRayDir, const 
         globalUniform.cameraMediaType,
         globalUniform.waterColorAndDensity.rgb,
         1.0,
-        (float3)1.0);
+        (float3)1.0,
+        true);
 }
 
 RAYGEN_PRIMARY_ENTRY_ATTR
@@ -1775,7 +1776,7 @@ void main()
             segDist > 0.05)
         {
             const float4 segMurk = q2EvalLiquidMurkSegment(
-                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, throughput);
+                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, throughput, false);
             if (segMurk.a > 0.0 || max(segMurk.r, max(segMurk.g, segMurk.b)) > 0.0)
             {
                 q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, segMurk);

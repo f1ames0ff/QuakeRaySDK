@@ -78,6 +78,8 @@
 #include "Subsurface.hlsli"
 #include "IdTech8GiCompose.hlsli"
 #include "SsdoMicroOcclusion.hlsli"
+#define Q2_MURK_COMPOSE_HELPER
+#include "UnderwaterAtmosphere.hlsli"
 
 [[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
@@ -926,8 +928,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
         float3 illuminated;
         float3 sssDiffuse = (float3)0.0;
+        const bool isSky = isSkyPix(ipos);
+        float3 murkEndpointDirect = (float3)0.0;
 
-        if(!isSkyPix(ipos))
+        if(!isSky)
         {
             const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3( ipos, 0 )).xy;
             const float3 normal = texelFetchNormal(ipos);
@@ -938,6 +942,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             const float4 rawCaustics = g_waterCaustics.Load(int3(ipos, 0));
             const float3 causticsAdd = all(isfinite(rawCaustics.rgb)) ? max(rawCaustics.rgb, (float3)0.0) : (float3)0.0;
             const float causticsMod = isfinite(rawCaustics.a) ? clamp(rawCaustics.a, -0.45, 2.0) : 0.0;
+            murkEndpointDirect = max(filtered_hf, (float3)0.0);
             const float3 diffuse = max(filtered_hf * (1.0 + causticsMod) + causticsAdd, (float3)0.0);
             float3 indirect = useFg
                 ? q2LoadGiUpscaledDiffuse(regPix)
@@ -1016,7 +1021,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         // Blend the per-ray accumulated fog (Q2RTX approach: fog is traced in
         // the primary/refl passes and accumulated over each path segment), so
         // it is part of the denoised, temporally consistent signal.
-        const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3( ipos, 0 ));
+        const float4 fogAccum = underwaterMurkApplyEndpointDirect(
+            framebufQ2FogAccum_Sampled.Load(int3( ipos, 0 )),
+            murkEndpointDirect,
+            throughputSample,
+            isSky);
         illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
 
         framebufQ2Color[ipos] = float4(max((float3)0.0, illuminated), 0);

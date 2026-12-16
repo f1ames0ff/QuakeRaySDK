@@ -72,6 +72,8 @@
 #include "Subsurface.hlsli"
 #include "IdTech8GiCompose.hlsli"
 #include "SsdoMicroOcclusion.hlsli"
+#define Q2_MURK_COMPOSE_HELPER
+#include "UnderwaterAtmosphere.hlsli"
 
 [[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
@@ -491,7 +493,8 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     const float4 rawCaustics = g_waterCaustics.Load(int3(pix, 0));
     const float3 causticsAdd = all(isfinite(rawCaustics.rgb)) ? max(rawCaustics.rgb, (float3)0.0) : (float3)0.0;
     const float causticsMod = isfinite(rawCaustics.a) ? clamp(rawCaustics.a, -0.45, 2.0) : 0.0;
-    const float3 diffuse = max(texelFetchUnfilteredDirect(pix) * (1.0 + causticsMod) + causticsAdd, (float3)0.0);
+    const float3 rawDirect = max(texelFetchUnfilteredDirect(pix), (float3)0.0);
+    const float3 diffuse = max(rawDirect * (1.0 + causticsMod) + causticsAdd, (float3)0.0);
     const float3 fgIndir = useFg ? q2LoadGiUpscaledDiffuse(regPix) : (float3)0.0;
     float3 directSpec = texelFetchUnfilteredSpecular(pix);
     float3 indirectSpec = useFg
@@ -504,8 +507,10 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
 
     float3 illuminated;
     float3 sssDiffuse = (float3)0.0;
+    const bool isSky = isSkyPix(pix);
+    const float3 murkEndpointDirect = isSky ? (float3)0.0 : rawDirect;
 
-    if (!isSkyPix(pix))
+    if (!isSky)
     {
         const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).xy;
         const float3 normal = texelFetchNormal(pix);
@@ -564,7 +569,11 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
     illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
 
-    const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
+    const float4 fogAccum = underwaterMurkApplyEndpointDirect(
+        framebufQ2FogAccum_Sampled.Load(int3(pix, 0)),
+        murkEndpointDirect,
+        throughputSample,
+        isSky);
     illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
 
     framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
