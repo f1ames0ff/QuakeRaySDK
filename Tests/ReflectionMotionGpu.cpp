@@ -68,6 +68,9 @@ constexpr uint64_t kMovableMirrorId = 200;
 constexpr uint64_t kMovableBackWallId = 201;
 constexpr uint64_t kSplitGlassId = 300;
 constexpr uint64_t kSplitGlassBackWallId = 301;
+constexpr uint64_t kSplitGlassDId = 400;
+constexpr uint64_t kSplitGlassDBackWallId = 401;
+constexpr uint64_t kSplitGlassDRoomWallId = 402;
 
 constexpr uint64_t kPlayerViewerId = 0x4000000000000101ull;
 constexpr uint64_t kDynamicNpcId = 0x4000000000000102ull;
@@ -75,6 +78,7 @@ constexpr uint64_t kGlassTargetId = 0x4000000000000103ull;
 
 constexpr float kZoneBOffsetX = 30.0f;
 constexpr float kZoneCOffsetX = 60.0f;
+constexpr float kZoneDOffsetX = 90.0f;
 
 constexpr uint32_t kFrontIndices[6] = { 0, 1, 2, 0, 2, 3 };
 constexpr uint32_t kBackIndices[6] = { 0, 2, 1, 0, 3, 2 };
@@ -411,8 +415,16 @@ struct FrameStepSpec
     float lightX = 0.0f;
     float lightY = 1.5f;
     float lightZ = -2.5f;
+    QrFloat3D lightColor = { 45.0f, 45.0f, 45.0f };
+
+    bool hasRoomLight = false;
+    float roomLightX = kZoneDOffsetX;
+    float roomLightY = 1.0f;
+    float roomLightZ = -4.5f;
+    QrFloat3D roomLightColor = { 18.0f, 18.0f, 18.0f };
 
     bool denoiserEnabled = false;
+    bool motionBlurEnabled = false;
     QrRenderUpscaleTechnique upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
     QrDebugDrawFlags debugFlags = 0;
 };
@@ -733,6 +745,7 @@ private:
         QrDrawFrameTexturesParams textures = {};
         QrDrawFrameIlluminationParams illum = {};
         QrDrawFrameReflectRefractParams reflRefr = {};
+        QrPostEffectsMotionBlurParams motionBlur = {};
         QrDrawFrameDebugParams debug = {};
         QrDrawFrameInfo draw = {};
     };
@@ -791,6 +804,13 @@ private:
         bundle.reflRefr.acidColor = { 0.3f, 0.9f, 0.3f };
         bundle.reflRefr.waterTextureAreaScale = 1.0f;
 
+        bundle.motionBlur.isActive = spec.motionBlurEnabled ? QR_TRUE : QR_FALSE;
+        bundle.motionBlur.intensity = 1.0f;
+        bundle.motionBlur.cameraMotionScale = 0.6f;
+        bundle.motionBlur.maxBlurRadiusPx = 24.0f;
+        bundle.motionBlur.sampleCount = 8;
+        bundle.motionBlur.blurFirstPersonWeapon = QR_FALSE;
+
         bundle.debug.drawFlags = spec.debugFlags;
 
         const float viewMat[16] = {
@@ -815,6 +835,7 @@ private:
         bundle.draw.pTexturesParams = &bundle.textures;
         bundle.draw.pIlluminationParams = &bundle.illum;
         bundle.draw.pReflectRefractParams = &bundle.reflRefr;
+        bundle.draw.postEffectParams.pMotionBlur = &bundle.motionBlur;
         bundle.draw.pDebugParams = (spec.debugFlags != 0) ? &bundle.debug : nullptr;
     }
 
@@ -1038,6 +1059,35 @@ private:
             return false;
         }
 
+        // Zone D: reflective coated split glass (IOR 1.65) at x=90, z=-3 with dark wall behind camera and lit room behind glass.
+        const QrFloat4D coatedGlassParams = { 1.65f, 0.0f, 0.0f, 0.0f };
+        MakeRectQuadVertices({ kZoneDOffsetX - 8.0f, kZoneDOffsetX + 8.0f, -4.0f, +4.0f, -3.0f, 1.0f }, verts);
+        if (!UploadQuadGeometry({ kSplitGlassDId, QR_GEOMETRY_TYPE_STATIC,
+                                  QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT,
+                                  QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                  verts, kFrontIndices, m_whiteMat, 0.0f, 0.0f, &coatedGlassParams }))
+        {
+            return false;
+        }
+
+        MakeRectQuadVertices({ kZoneDOffsetX - 12.0f, kZoneDOffsetX + 12.0f, -6.0f, +6.0f, +4.0f, -1.0f }, verts);
+        if (!UploadQuadGeometry({ kSplitGlassDBackWallId, QR_GEOMETRY_TYPE_STATIC,
+                                  QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+                                  QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                  verts, kBackIndices, m_darkMat, 0.9f, 0.0f }))
+        {
+            return false;
+        }
+
+        MakeRectQuadVertices({ kZoneDOffsetX - 12.0f, kZoneDOffsetX + 12.0f, -6.0f, +6.0f, -8.0f, 1.0f }, verts);
+        if (!UploadQuadGeometry({ kSplitGlassDRoomWallId, QR_GEOMETRY_TYPE_STATIC,
+                                  QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+                                  QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                  verts, kFrontIndices, m_midMat, 0.9f, 0.0f }))
+        {
+            return false;
+        }
+
         if (!Check(qrSubmitStaticGeometries(m_instance), "submit static"))
         {
             return false;
@@ -1104,10 +1154,23 @@ private:
         {
             QrSphericalLightUploadInfo light = {};
             light.uniqueID = 0x5000000000000001ull;
-            light.color = { 45.0f, 45.0f, 45.0f };
+            light.color = spec.lightColor;
             light.position = { spec.lightX, spec.lightY, spec.lightZ };
             light.radius = 0.25f;
             if (!Check(qrUploadSphericalLight(m_instance, &light), "upload light"))
+            {
+                return false;
+            }
+        }
+
+        if (spec.hasRoomLight)
+        {
+            QrSphericalLightUploadInfo light = {};
+            light.uniqueID = 0x5000000000000002ull;
+            light.color = spec.roomLightColor;
+            light.position = { spec.roomLightX, spec.roomLightY, spec.roomLightZ };
+            light.radius = 0.25f;
+            if (!Check(qrUploadSphericalLight(m_instance, &light), "upload room light"))
             {
                 return false;
             }
@@ -1570,6 +1633,230 @@ bool VerifyTemporalStrafeMode(ReflectionMotionHarness &harness,
     return true;
 }
 
+FrameStepSpec MakeNearMirrorStepSpec(float camX, float camZ, QrRenderUpscaleTechnique upscale)
+{
+    FrameStepSpec spec;
+    spec.camX = camX;
+    spec.camZ = camZ;
+    spec.hasPlayer = true;
+    spec.playerX = camX;
+    spec.playerZ = camZ - 0.25f;
+    spec.playerHalfW = 0.50f;
+    spec.lightX = 0.6f;
+    spec.lightY = 1.5f;
+    spec.lightZ = -2.5f;
+    spec.denoiserEnabled = true;
+    spec.motionBlurEnabled = true;
+    spec.upscaleTechnique = upscale;
+    return spec;
+}
+
+bool RunNearMirrorSequence(ReflectionMotionHarness &harness,
+                           bool perpendicular,
+                           int targetFrame,
+                           CapturedFrame &outFrame)
+{
+    for (int f = 0; f <= targetFrame; f++)
+    {
+        const float camX = perpendicular ? 0.0f : (float(f) * 0.30f);
+        const float camZ = perpendicular ? (float(f) * -0.15f) : 0.0f;
+        FrameStepSpec spec = MakeNearMirrorStepSpec(camX, camZ, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3);
+        const bool isTarget = (f == targetFrame);
+        if (!harness.DrawStep(spec, false, isTarget, isTarget ? &outFrame : nullptr))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyNearCameraMirrorWithMotionBlur(ReflectionMotionHarness &harness)
+{
+    CapturedFrame statFrame;
+    if (!RunNearMirrorSequence(harness, false, 0, statFrame))
+    {
+        return false;
+    }
+
+    const uint32_t cx = statFrame.width / 2u;
+    const uint32_t cy = statFrame.height / 2u;
+    const float statPlayer = ComputeMeanLuma(statFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+
+    for (int mode = 0; mode < 2; mode++)
+    {
+        const bool perpendicular = (mode == 1);
+        const char *modeName = perpendicular ? "walk" : "strafe";
+        CapturedFrame evenFrame;
+        CapturedFrame oddFrame;
+        if (!RunNearMirrorSequence(harness, perpendicular, 4, evenFrame) ||
+            !RunNearMirrorSequence(harness, perpendicular, 5, oddFrame))
+        {
+            return false;
+        }
+
+        const float evenPlayer = ComputeMeanLuma(evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const float oddPlayer = ComputeMeanLuma(oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const uint32_t trailOff = perpendicular ? 56u : 46u;
+        const float evenTrail = ComputeMeanLuma(evenFrame, cx - trailOff - 16u, cx - trailOff, cy - 12u, cy + 12u);
+        const float oddTrail = ComputeMeanLuma(oddFrame, cx - trailOff - 16u, cx - trailOff, cy - 12u, cy + 12u);
+
+        if (statPlayer < 80.0f ||
+            evenPlayer < statPlayer * 0.70f || oddPlayer < statPlayer * 0.70f ||
+            evenTrail > evenPlayer * 0.45f || oddTrail > oddPlayer * 0.45f ||
+            std::abs(evenPlayer - oddPlayer) > 15.0f)
+        {
+            std::fprintf(stderr,
+                         "Case 6 (near-camera mirror + motion blur %s) failed: stat=%.1f player=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
+                         modeName, statPlayer, evenPlayer, oddPlayer, evenTrail, oddTrail);
+            return false;
+        }
+
+        std::printf("  Mirror+MB %s: stat=%.1f playerLuma=(%.1f, %.1f) trailLuma=(%.1f, %.1f)\n",
+                    modeName, statPlayer, evenPlayer, oddPlayer, evenTrail, oddTrail);
+    }
+    return true;
+}
+
+FrameStepSpec MakeSplitGlassStepSpec(float camX,
+                                     float camZ,
+                                     bool hasPlayer,
+                                     QrRenderUpscaleTechnique upscale,
+                                     QrDebugDrawFlags debugFlags)
+{
+    FrameStepSpec spec;
+    spec.camX = camX;
+    spec.camZ = camZ;
+    spec.hasPlayer = hasPlayer;
+    spec.playerX = camX;
+    spec.playerZ = camZ - 0.25f;
+    spec.playerHalfW = 0.50f;
+    spec.lightX = kZoneDOffsetX + 0.6f;
+    spec.lightY = 1.0f;
+    spec.lightZ = -1.6f;
+    spec.lightColor = { 24.0f, 24.0f, 24.0f };
+    spec.hasRoomLight = true;
+    spec.roomLightX = kZoneDOffsetX + 0.6f;
+    spec.roomLightY = 1.5f;
+    spec.roomLightZ = -5.5f;
+    spec.roomLightColor = { 6.0f, 6.0f, 6.0f };
+    spec.denoiserEnabled = true;
+    spec.motionBlurEnabled = true;
+    spec.upscaleTechnique = upscale;
+    spec.debugFlags = debugFlags;
+    return spec;
+}
+
+struct SplitGlassRenderMode
+{
+    QrRenderUpscaleTechnique upscale = QR_RENDER_UPSCALE_TECHNIQUE_LINEAR;
+    QrDebugDrawFlags debugFlags = 0;
+};
+
+bool RunSplitGlassSequence(ReflectionMotionHarness &harness,
+                           float stepX,
+                           float stepZ,
+                           bool hasPlayer,
+                           int targetFrame,
+                           const SplitGlassRenderMode &mode,
+                           CapturedFrame &outFrame)
+{
+    for (int f = 0; f <= targetFrame; f++)
+    {
+        const float camX = kZoneDOffsetX + float(f) * stepX;
+        const float camZ = float(f) * stepZ;
+        FrameStepSpec spec = MakeSplitGlassStepSpec(camX, camZ, hasPlayer, mode.upscale, mode.debugFlags);
+        const bool isTarget = (f == targetFrame);
+        if (!harness.DrawStep(spec, false, isTarget, isTarget ? &outFrame : nullptr))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifySplitGlassPlayerMotionMode(ReflectionMotionHarness &harness,
+                                     QrRenderUpscaleTechnique upscale,
+                                     QrDebugDrawFlags debugFlags,
+                                     const char *label)
+{
+    const SplitGlassRenderMode renderMode = { upscale, debugFlags };
+    CapturedFrame bgFrame;
+    CapturedFrame statFrame;
+    if (!RunSplitGlassSequence(harness, 0.0f, 0.0f, false, 2, renderMode, bgFrame) ||
+        !RunSplitGlassSequence(harness, 0.0f, 0.0f, true, 3, renderMode, statFrame))
+    {
+        return false;
+    }
+
+    const uint32_t cx = statFrame.width / 2u;
+    const uint32_t cy = statFrame.height / 2u;
+    const float bgCenter = ComputeMeanLuma(bgFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float statPlayer = ComputeMeanLuma(statFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float statContrast = statPlayer - bgCenter;
+    if (statContrast < 20.0f)
+    {
+        std::fprintf(stderr,
+                     "Case 7 (%s) static baseline contrast too low: bg=%.1f stat=%.1f\n",
+                     label, bgCenter, statPlayer);
+        return false;
+    }
+
+    for (int mode = 0; mode < 2; mode++)
+    {
+        const bool perpendicular = (mode == 1);
+        const char *modeName = perpendicular ? "walk" : "strafe";
+        const float stepX = perpendicular ? 0.0f : 0.28f;
+        const float stepZ = perpendicular ? -0.14f : 0.0f;
+        CapturedFrame bgEven;
+        CapturedFrame bgOdd;
+        CapturedFrame evenFrame;
+        CapturedFrame oddFrame;
+        if (!RunSplitGlassSequence(harness, stepX, stepZ, false, 4, renderMode, bgEven) ||
+            !RunSplitGlassSequence(harness, stepX, stepZ, false, 5, renderMode, bgOdd) ||
+            !RunSplitGlassSequence(harness, stepX, stepZ, true, 4, renderMode, evenFrame) ||
+            !RunSplitGlassSequence(harness, stepX, stepZ, true, 5, renderMode, oddFrame))
+        {
+            return false;
+        }
+
+        const float evenBgCenter = ComputeMeanLuma(bgEven, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const float oddBgCenter = ComputeMeanLuma(bgOdd, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const float evenBgTrail = ComputeMeanLuma(bgEven, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+        const float oddBgTrail = ComputeMeanLuma(bgOdd, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+        const float evenPlayer = ComputeMeanLuma(evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const float oddPlayer = ComputeMeanLuma(oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+        const float evenGain = evenPlayer - evenBgCenter;
+        const float oddGain = oddPlayer - oddBgCenter;
+        const float evenTrail = ComputeMeanLuma(evenFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+        const float oddTrail = ComputeMeanLuma(oddFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+
+        if (evenGain < statContrast * 0.50f ||
+            oddGain < statContrast * 0.50f ||
+            std::abs(evenPlayer - oddPlayer) > 12.0f ||
+            evenTrail > evenBgTrail + evenGain * 0.40f + 6.0f ||
+            oddTrail > oddBgTrail + oddGain * 0.40f + 6.0f)
+        {
+            std::fprintf(stderr,
+                         "Case 7 (%s %s) failed: bg=(%.1f, %.1f) stat=%.1f player=(%.1f, %.1f) bgTrail=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
+                         label, modeName, evenBgCenter, oddBgCenter, statPlayer, evenPlayer, oddPlayer,
+                         evenBgTrail, oddBgTrail, evenTrail, oddTrail);
+            return false;
+        }
+
+        std::printf("  SplitGlass %s %s: stat=%.1f bg=(%.1f, %.1f) player=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
+                    label, modeName, statPlayer, evenBgCenter, oddBgCenter, evenPlayer, oddPlayer, evenTrail, oddTrail);
+    }
+
+    return true;
+}
+
+bool VerifySplitGlassPlayerMotion(ReflectionMotionHarness &harness)
+{
+    return VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured") &&
+           VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, 0, "TAAU textured") &&
+           VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, QR_DEBUG_DRAW_LUMA_BIT, "TAAU luma");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1618,7 +1905,9 @@ int main(int argc, char **argv)
         !VerifySplitGlassMotion(harness) ||
         !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, 0, "TAAU textured") ||
         !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, QR_DEBUG_DRAW_LUMA_BIT, "TAAU luma") ||
-        !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured"))
+        !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured") ||
+        !VerifyNearCameraMirrorWithMotionBlur(harness) ||
+        !VerifySplitGlassPlayerMotion(harness))
     {
         return 1;
     }

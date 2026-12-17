@@ -48,13 +48,14 @@ constexpr uint32_t FRAMEBUFFER_UAV_OFFSET = 0;
 constexpr uint32_t FRAMEBUFFER_SRV_OFFSET = ShFramebuffers_Count;
 constexpr uint32_t PUSH_CONSTANT_SIZE = 16;
 
-constexpr FramebufferImageIndex ENGINE_IMAGES[7] =
+constexpr FramebufferImageIndex ENGINE_IMAGES[8] =
 {
     FB_IMAGE_INDEX_UPSCALED_PING,
     FB_IMAGE_INDEX_UPSCALED_PONG,
     FB_IMAGE_INDEX_DEPTH_WORLD,
     FB_IMAGE_INDEX_SURFACE_POSITION,
     FB_IMAGE_INDEX_MOTION_DLSS,
+    FB_IMAGE_INDEX_MOTION,
     FB_IMAGE_INDEX_THROUGHPUT,
     FB_IMAGE_INDEX_IS_SKY,
 };
@@ -330,6 +331,7 @@ bool RhiMotionBlurPass::CreateBindingLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_DEPTH_WORLD)));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_SURFACE_POSITION)));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_MOTION_DLSS)));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_MOTION)));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_THROUGHPUT)));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(GetFramebufferSrvSlot(FB_IMAGE_INDEX_IS_SKY)));
         velocityFramebufferLayout = device->createBindingLayout(desc);
@@ -553,6 +555,7 @@ bool RhiMotionBlurPass::ResolveEngineImages(const RenderInputs &inputs,
         { inputs.renderWidth, inputs.renderHeight },
         { inputs.renderWidth, inputs.renderHeight },
         { inputs.renderWidth, inputs.renderHeight },
+        { inputs.renderWidth, inputs.renderHeight },
     };
 
     for (uint32_t i = 0; i < IMAGE_COUNT; i++)
@@ -670,6 +673,8 @@ bool RhiMotionBlurPass::PrepareBindingSets(Target &target, nvrhi::IBuffer *pUnif
             GetFramebufferSrvSlot(FB_IMAGE_INDEX_SURFACE_POSITION), target.textures[IMAGE_SURFACE_POSITION]));
         setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
             GetFramebufferSrvSlot(FB_IMAGE_INDEX_MOTION_DLSS), target.textures[IMAGE_MOTION_DLSS]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            GetFramebufferSrvSlot(FB_IMAGE_INDEX_MOTION), target.textures[IMAGE_MOTION]));
         setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
             GetFramebufferSrvSlot(FB_IMAGE_INDEX_THROUGHPUT), target.textures[IMAGE_THROUGHPUT]));
         setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(

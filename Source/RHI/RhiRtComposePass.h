@@ -423,6 +423,7 @@ public:
     // returns, so the present's beginTrackingTextureState/ setTextureState pair is all the state
     // churn the image needs).
     nvrhi::ITexture *GetUpscaledTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetSplitReactiveMaskTexture(uint32_t frameIndex) const;
 
     // Drops every slot's image wraps and the twelve sets over them and the per-slot uniform sets on
     // the shared uniform layout, and retires them through the frame context's queue. The caller has
@@ -469,6 +470,7 @@ private:
 
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
         nvrhi::ITexture *taauReactiveTexture = nullptr;
+        nvrhi::TextureHandle splitReactiveTexture;
 
         // Set 1: the engine's global uniform never changes, but it is an argument here, so the
         // set follows the pointer the way the other passes' uniform sets do.

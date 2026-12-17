@@ -4979,8 +4979,12 @@ void NvrhiFrameSkeleton::RecordUpscale(nvrhi::ICommandList *commandList,
 
     BeginGpuPass(commandList, frameIndex, GPU_PASS_UPSCALE);
 
-    nvrhi::ITexture *const pReactiveMask =
+    nvrhi::ITexture *pReactiveMask =
         distortionPass != nullptr ? distortionPass->GetReactiveMaskTexture(frameIndex) : nullptr;
+    if (pReactiveMask == nullptr && rtComposePass != nullptr)
+    {
+        pReactiveMask = rtComposePass->GetSplitReactiveMaskTexture(frameIndex);
+    }
     bool upscaledByFsr = false;
 
     if (fsrPass != nullptr && fsrPass->IsCreated() && sky.renderResolution != nullptr &&

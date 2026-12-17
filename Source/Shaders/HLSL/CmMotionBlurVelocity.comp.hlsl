@@ -57,6 +57,40 @@ float2 computeSkyCameraMotion(const int2 pix, const float2 renderSizeF)
     return screenPrev - screenCur;
 }
 
+bool computeVirtualCameraMotion(const int2 pix, const float2 renderSizeF, const float virtualDepth, out float2 outCamMotion)
+{
+    const float2 uv = (float2(pix) + 0.5) / renderSizeF;
+    const float3 rayDir = getRayDir(uv);
+    const float3 virtualPos = globalUniform.cameraPosition.xyz + rayDir * virtualDepth;
+    const float4 viewCur = mul(globalUniform.view, float4(virtualPos, 1.0));
+    const float4 viewPrev = mul(globalUniform.viewPrev, float4(virtualPos, 1.0));
+    const float4 clipCur = mul(globalUniform.projection, viewCur);
+    const float4 clipPrev = mul(globalUniform.projectionPrev, viewPrev);
+
+    if (clipCur.w <= 1e-4 || clipPrev.w <= 1e-4)
+    {
+        outCamMotion = (float2)0.0;
+        return false;
+    }
+
+    const float2 curUV = (clipCur.xy / clipCur.w) * 0.5 + 0.5;
+    const float2 prevUV = (clipPrev.xy / clipPrev.w) * 0.5 + 0.5;
+    if (!all(isfinite(curUV)) || !all(isfinite(prevUV)))
+    {
+        outCamMotion = (float2)0.0;
+        return false;
+    }
+
+    outCamMotion = prevUV - curUV;
+    return true;
+}
+
+float2 loadSafeCbMotion(const int2 cbPix)
+{
+    const float2 m = framebufMotion_Sampled.Load(int3(cbPix, 0)).rg;
+    return all(isfinite(m)) ? m : (float2)0.0;
+}
+
 float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 displaySize)
 {
     if (globalUniform.restirParams.z != 0u || push.intensity <= 0.0 || push.maxBlurRadiusPx <= 0.0)
@@ -85,7 +119,63 @@ float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 
     float2 objMotion = (float2)0.0;
     float2 camMotion = (float2)0.0;
 
-    if (isSky)
+    if (isDeltaReflRefr)
+    {
+        if (throughputAlpha > 0.5)
+        {
+            const int2 pairPix = int2(pix.x ^ 1, pix.y);
+            if (pairPix.x < renderSize.x)
+            {
+                const int2 evenPix = (isRegularPixOdd(pix) == 0) ? pix : pairPix;
+                const int2 oddPix  = (isRegularPixOdd(pix) != 0) ? pix : pairPix;
+                const float2 evenMotion = loadSafeCbMotion(getCheckerboardPix(evenPix));
+                const float2 oddMotion  = loadSafeCbMotion(getCheckerboardPix(oddPix));
+                const float mvDiffPx = length((evenMotion - oddMotion) * renderSizeF);
+                const float layerAgreement = 1.0 - smoothstep(0.5, 3.0, mvDiffPx);
+                camMotion = totalMotion * layerAgreement;
+            }
+            else
+            {
+                camMotion = totalMotion;
+            }
+        }
+        else if (isSky)
+        {
+            if (push.cameraMotionScale > 0.0)
+            {
+                camMotion = computeSkyCameraMotion(pix, renderSizeF);
+            }
+        }
+        else
+        {
+            const uint instCustomIndex = asuint(surfacePos.w);
+            const bool isFirstPerson = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON) != 0u;
+            const bool isViewer = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER) != 0u;
+            if (isFirstPerson && push.blurFirstPersonWeapon == 0u)
+            {
+                return (float2)0.0;
+            }
+
+            if (isViewer)
+            {
+                camMotion = totalMotion;
+            }
+            else
+            {
+                float2 virtualCamMotion = (float2)0.0;
+                if (computeVirtualCameraMotion(pix, renderSizeF, depth, virtualCamMotion))
+                {
+                    camMotion = virtualCamMotion;
+                    objMotion = totalMotion - virtualCamMotion;
+                }
+                else
+                {
+                    camMotion = totalMotion;
+                }
+            }
+        }
+    }
+    else if (isSky)
     {
         if (push.cameraMotionScale > 0.0)
         {
@@ -102,7 +192,7 @@ float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 
             {
                 return (float2)0.0;
             }
-            objMotion = isDeltaReflRefr ? (float2)0.0 : totalMotion;
+            objMotion = totalMotion;
         }
         else
         {
@@ -124,7 +214,7 @@ float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 
             }
 
             camMotion = prevUV - curUV;
-            objMotion = isDeltaReflRefr ? (float2)0.0 : (totalMotion - camMotion);
+            objMotion = totalMotion - camMotion;
         }
     }
 
@@ -134,6 +224,16 @@ float2 computePixelVelocity(const int2 pix, const int2 renderSize, const float2 
     if (!all(isfinite(vel)))
     {
         return (float2)0.0;
+    }
+
+    if (isDeltaReflRefr)
+    {
+        const float maxTotalPx = length(totalMotion * displaySize) * max(1.0, push.cameraMotionScale) * (push.intensity * 0.5);
+        const float curVelPx = length(vel * displaySize);
+        if (curVelPx > maxTotalPx && curVelPx > 1e-6)
+        {
+            vel *= maxTotalPx / curVelPx;
+        }
     }
 
     const float2 velPx = vel * displaySize;

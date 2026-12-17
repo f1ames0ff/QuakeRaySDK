@@ -19,6 +19,13 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #include "ShaderCommonHLSLFunc.hlsli"
 
+[[vk::binding(504, DESC_SET_FRAMEBUFFERS), vk::image_format("r8")]] RWTexture2D<float> checkerboardReactiveMask;
+
+float checkerboardLum(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
 bool isLeftOutOfBounds(int checkerboardPix_X)
 {
     return
@@ -115,6 +122,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 hdr  = framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
     float3 emis = texelFetchScreenEmisRT(pix);
     float3 fog  = texelFetchAcidFogRT(pix);
+    float reactive = 0.0;
 
     const float glass = framebufQ2GlassFilter_Sampled.Load(int3(checkerboardPix, 0)).a;
     /* The traced particle stand-ins' layer, composited here on purpose: this pass runs right after
@@ -141,11 +149,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             framebufDepthNdc[pix] = (float4)(background.a > 0.0 ? background.a : 1.0);
         }
     }
-    else if( needResolveCheckerboard( checkerboardPix ) )
+    else if (needResolveCheckerboard(checkerboardPix))
     {
-        emis = resolveCheckerboard( framebufScreenEmisRT_Sampled, pix, checkerboardPix, emis );
-        fog  = resolveCheckerboard( framebufAcidFogRT_Sampled, pix, checkerboardPix, fog );
+        emis = resolveCheckerboard(framebufScreenEmisRT_Sampled, pix, checkerboardPix, emis);
+        fog  = resolveCheckerboard(framebufAcidFogRT_Sampled, pix, checkerboardPix, fog);
+    }
 
+    if (needResolveCheckerboard(checkerboardPix))
+    {
         const int2 pairPix = int2(pix.x ^ 1, pix.y);
         if (pairPix.x < (int)globalUniform.renderWidth)
         {
@@ -157,11 +168,54 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 const float3 evenTp = framebufThroughput_Sampled.Load(int3(evenCb, 0)).rgb;
                 const float3 oddTp  = framebufThroughput_Sampled.Load(int3(oddCb, 0)).rgb;
-                const float evenW = dot(evenTp, float3(0.2126, 0.7152, 0.0722));
-                const float oddW  = dot(oddTp,  float3(0.2126, 0.7152, 0.0722));
-                const int2 chosenCb = (evenW > oddW * 1.15) ? evenCb : oddCb;
-                const float2 resolvedMotion = framebufMotion_Sampled.Load(int3(chosenCb, 0)).rg;
+                const float evenW = checkerboardLum(evenTp);
+                const float oddW  = checkerboardLum(oddTp);
+
+                const float3 evenCol = max(framebufQ2Color_Sampled.Load(int3(evenCb, 0)).rgb, (float3)0.0);
+                const float3 oddCol  = max(framebufQ2Color_Sampled.Load(int3(oddCb, 0)).rgb, (float3)0.0);
+                const float emisScale = globalUniform.emissionMaxScreenColor * saturate(globalUniform.emissionBlendStrength);
+                const float evenLum = checkerboardLum(evenCol + max(texelFetchScreenEmisRT(evenPix), (float3)0.0) * emisScale);
+                const float oddLum  = checkerboardLum(oddCol  + max(texelFetchScreenEmisRT(oddPix),  (float3)0.0) * emisScale);
+
+                const float2 rawEvenMotion = framebufMotion_Sampled.Load(int3(evenCb, 0)).rg;
+                const float2 rawOddMotion  = framebufMotion_Sampled.Load(int3(oddCb, 0)).rg;
+                const float2 evenMotion = all(isfinite(rawEvenMotion)) ? rawEvenMotion : (float2)0.0;
+                const float2 oddMotion  = all(isfinite(rawOddMotion))  ? rawOddMotion  : (float2)0.0;
+
+                const float2 renderSizeF = float2(globalUniform.renderWidth, globalUniform.renderHeight);
+                const float mvDiffPx = (all(isfinite(rawEvenMotion)) && all(isfinite(rawOddMotion)))
+                    ? length((evenMotion - oddMotion) * renderSizeF)
+                    : 0.0;
+
+                const uint evenFlags = asuint(framebufSurfacePosition_Sampled.Load(int3(evenCb, 0)).w);
+                const uint oddFlags  = asuint(framebufSurfacePosition_Sampled.Load(int3(oddCb, 0)).w);
+                const uint movingMask = uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) |
+                                        uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER) |
+                                        uint(SURFACE_FLAG_MOVABLE);
+                const bool evenMoving = (evenFlags & movingMask) != 0u;
+                const bool oddMoving  = (oddFlags  & movingMask) != 0u;
+
+                bool preferEven = false;
+                if (evenLum + oddLum > 1e-4)
+                {
+                    preferEven = (evenMoving && !oddMoving) ? (evenLum > oddLum * 0.35) : (evenLum > oddLum * 1.05);
+                }
+                else
+                {
+                    preferEven = (evenW > oddW * 1.15);
+                }
+                const float2 resolvedMotion = preferEven ? evenMotion : oddMotion;
                 framebufMotionDlss[pix] = float4(resolvedMotion, 0.0, 0.0);
+
+                const float motionConflict = smoothstep(0.35, 2.5, mvDiffPx);
+                const float totalLum = evenLum + oddLum;
+                const float minorShare = (totalLum > 1e-4) ? (min(evenLum, oddLum) / totalLum) : 0.0;
+                const float layerMix = smoothstep(0.015, 0.12, minorShare);
+                reactive = motionConflict * layerMix * 0.90;
+                if (evenMoving || oddMoving)
+                {
+                    reactive = max(reactive, smoothstep(0.25, 1.5, mvDiffPx) * 0.95);
+                }
             }
         }
     }
@@ -169,4 +223,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     framebufFinal[pix] = float4( hdr, 0 );
     framebufScreenEmission[pix] = float4( emis, 0 );
     imageStoreAcidFog(pix, max(fog, (float3)0.0));
+    checkerboardReactiveMask[pix] = reactive;
 }

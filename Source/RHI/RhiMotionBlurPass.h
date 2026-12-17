@@ -107,6 +107,7 @@ private:
         IMAGE_DEPTH_WORLD,
         IMAGE_SURFACE_POSITION,
         IMAGE_MOTION_DLSS,
+        IMAGE_MOTION,
         IMAGE_THROUGHPUT,
         IMAGE_IS_SKY,
         IMAGE_COUNT,

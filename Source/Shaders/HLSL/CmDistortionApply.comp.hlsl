@@ -29,6 +29,19 @@
 [[vk::binding(4, DESC_SET_DISTORTION_PASS)]] RWTexture2D<float4> distortedHdrOut;
 [[vk::binding(5, DESC_SET_DISTORTION_PASS), vk::image_format("r8")]] RWTexture2D<float> reactiveMaskOut;
 [[vk::binding(6, DESC_SET_DISTORTION_PASS)]] Texture2D<float> occluderDepthTex;
+[[vk::binding(7, DESC_SET_DISTORTION_PASS)]] Texture2D<float> baseReactiveMask;
+
+float distReadBaseReactive(const int2 pix, const int2 renderSize)
+{
+    uint bw = 0u;
+    uint bh = 0u;
+    baseReactiveMask.GetDimensions(bw, bh);
+    if (bw != uint(renderSize.x) || bh != uint(renderSize.y))
+    {
+        return 0.0;
+    }
+    return saturate(baseReactiveMask.Load(int3(pix, 0)));
+}
 
 bool distReadDepthAndWeapon(const int2 pix, const int2 renderSize, out float outDepth, out bool outIsWeapon)
 {
@@ -239,7 +252,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         maxAbsTap.z <= 1e-4 && maxAbsTap.w <= 1e-4)
     {
         distortedHdrOut[pix] = float4(distSanitizeHdr(hdrSource.Load(int3(pix, 0)).rgb), 0.0);
-        reactiveMaskOut[pix] = 0.0;
+        reactiveMaskOut[pix] = distReadBaseReactive(pix, renderSize);
         return;
     }
 
@@ -254,7 +267,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (centerIsWeapon)
     {
         distortedHdrOut[pix] = float4(distSanitizeHdr(hdrSource.Load(int3(pix, 0)).rgb), 0.0);
-        reactiveMaskOut[pix] = 0.0;
+        reactiveMaskOut[pix] = distReadBaseReactive(pix, renderSize);
         return;
     }
 
@@ -267,7 +280,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (dot(offset, offset) <= 1e-12 && dispersion <= 1e-4 && rimHighlight <= 1e-4)
     {
         distortedHdrOut[pix] = float4(distSanitizeHdr(hdrSource.Load(int3(pix, 0)).rgb), 0.0);
-        reactiveMaskOut[pix] = 0.0;
+        reactiveMaskOut[pix] = distReadBaseReactive(pix, renderSize);
         return;
     }
 
@@ -343,5 +356,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : saturate(offsetPixels * 0.4 + dispersion * 0.6 + rimHighlight * 0.5);
 
     distortedHdrOut[pix] = float4(hdrColor, 0.0);
-    reactiveMaskOut[pix] = reactive;
+    reactiveMaskOut[pix] = max(reactive, distReadBaseReactive(pix, renderSize));
 }
