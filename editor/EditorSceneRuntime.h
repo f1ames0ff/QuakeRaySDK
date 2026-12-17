@@ -119,6 +119,7 @@ public:
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
     std::vector<EditorParticleEmitterDef> particleEmitters;
+    std::vector<EditorEffectBindingDef> levelEffectBindings;
     std::vector<EditorVectorFieldDef> vectorFields;
     std::unordered_map<std::string, QrVectorField> vectorFieldCache;
     bool particlesDirty = true;
