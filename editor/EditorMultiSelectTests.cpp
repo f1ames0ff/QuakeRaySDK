@@ -17335,21 +17335,33 @@ bool TestAdapterPreviewModelNormalizationInvariants()
                  "adapter normalization broke (v.position + frame.center) invariant");
 }
 
-void AppendGlowParityQuad(float x0, float y0, float x1, float y1, float z, float u0, float v0,
-                          float u1, float v1, std::vector<QrVertex> &verts,
+struct GlowParityQuadSpec
+{
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float z = 0.0f;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+};
+
+void AppendGlowParityQuad(const GlowParityQuadSpec &spec, std::vector<QrVertex> &verts,
                           std::vector<uint32_t> &indices, std::vector<EditorSurfaceFace> &faces)
 {
-    const float px[4] = { x0, x1, x1, x0 };
-    const float py[4] = { y0, y0, y1, y1 };
-    const float u[4] = { u0, u1, u1, u0 };
-    const float v[4] = { v0, v0, v1, v1 };
+    const float px[4] = { spec.x0, spec.x1, spec.x1, spec.x0 };
+    const float py[4] = { spec.y0, spec.y0, spec.y1, spec.y1 };
+    const float u[4] = { spec.u0, spec.u1, spec.u1, spec.u0 };
+    const float v[4] = { spec.v0, spec.v0, spec.v1, spec.v1 };
     const uint32_t base = uint32_t(verts.size());
     for (int k = 0; k < 4; k++)
     {
         QrVertex q = {};
         q.position[0] = px[k];
         q.position[1] = py[k];
-        q.position[2] = z;
+        q.position[2] = spec.z;
         q.normal[2] = 1.0f;
         q.texCoord[0] = u[k];
         q.texCoord[1] = v[k];
@@ -17494,10 +17506,10 @@ bool TestDynamicMeshDtalGlowClippingParity()
     std::vector<EditorSurfaceFace> faces;
     // Large dark housing quad (3600 sq units) in non-glow UV region [0, 0.5], degenerate black-UV
     // triangle, and small 4x1 emissive slit quad overlapping glow box [0.80, 0.90] x [0.82, 0.88].
-    AppendGlowParityQuad(0.0f, 0.0f, 60.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, verts, indices,
-                         faces);
+    AppendGlowParityQuad({ 0.0f, 0.0f, 60.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f }, verts,
+                         indices, faces);
     AppendGlowParityDegenerateDarkTri(verts, indices, faces);
-    AppendGlowParityQuad(28.0f, 28.0f, 32.0f, 29.0f, 0.1f, 0.75f, 0.80f, 0.95f, 0.90f, verts,
+    AppendGlowParityQuad({ 28.0f, 28.0f, 32.0f, 29.0f, 0.1f, 0.75f, 0.80f, 0.95f, 0.90f }, verts,
                          indices, faces);
 
     EditorMaterialEmission emission;

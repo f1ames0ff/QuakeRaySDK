@@ -3477,6 +3477,38 @@ void SyncHdrDisplayStatusToSettings(QrInstance instance, EditorRenderSettings &s
         settings.hdrDisplayActiveMode = int32_t(hdrStatus.activeMode);
     }
 }
+
+float ComputeSceneExtent(const EditorScene &scene)
+{
+    float extent = 10.0f;
+    if (!scene.hasBounds)
+    {
+        return extent;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        extent = std::max(extent, scene.boundsMax[axis] - scene.boundsMin[axis]);
+    }
+    return extent;
+}
+
+void UpdateTestWaterDropsEffect(bool active, const EditorRenderSettings &settings, double elapsed,
+                                EditorFrameParams &frameParams, QrDrawFrameInfo &draw)
+{
+    if (!active || !settings.waterDropsEnabled)
+    {
+        return;
+    }
+    const float duration = std::clamp(settings.waterDropsDuration, 1.0f, 12.0f);
+    const float t = std::clamp(float(elapsed) / duration, 0.0f, 1.0f);
+    const float u = std::clamp((t - 0.15f) / 0.85f, 0.0f, 1.0f);
+    const float wetness = 1.0f - (u * u * (3.0f - 2.0f * u));
+    frameParams.waterDrops.isActive = wetness > 0.001f ? 1 : 0;
+    frameParams.waterDrops.wetness = wetness;
+    frameParams.waterDrops.elapsed = elapsed;
+    frameParams.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
+    draw.postEffectParams.pWaterDrops = &frameParams.waterDrops;
+}
 } // namespace
 
 void EditorApp::SubmitSceneFrame()
@@ -3496,17 +3528,7 @@ void EditorApp::SubmitSceneFrame()
     };
 
     const float up[3] = { 0.0f, 0.0f, 1.0f };
-    float sceneExtent = 10.0f;
-
-    if (m_scene.hasBounds)
-    {
-        for (int axis = 0; axis < 3; axis++)
-        {
-            sceneExtent = std::max(sceneExtent,
-                                   m_scene.boundsMax[axis] - m_scene.boundsMin[axis]);
-        }
-    }
-
+    const float sceneExtent = ComputeSceneExtent(m_scene);
     const bool previewActive = IsModelPreviewActive();
     const bool isolateModel = previewActive && m_previewIsolateModel;
     const float worldNear = std::clamp(sceneExtent * 0.0005f, 1.0f, 2.5f);
@@ -3530,18 +3552,8 @@ void EditorApp::SubmitSceneFrame()
     SyncHdrDisplayStatusToSettings(m_instance, m_runtime.settings);
     SyncPreviewLightStyleScales(m_editorMode, m_previewLightStyles, m_runtime.particleEmitters,
                                 m_frameParams);
-    if (m_testWaterDropsActive && m_settings.waterDropsEnabled)
-    {
-        const float duration = std::clamp(m_settings.waterDropsDuration, 1.0f, 12.0f);
-        const float t = std::clamp(m_testWaterDropsElapsed / duration, 0.0f, 1.0f);
-        const float u = std::clamp((t - 0.15f) / 0.85f, 0.0f, 1.0f);
-        const float wetness = 1.0f - (u * u * (3.0f - 2.0f * u));
-        m_frameParams.waterDrops.isActive = wetness > 0.001f ? 1 : 0;
-        m_frameParams.waterDrops.wetness = wetness;
-        m_frameParams.waterDrops.elapsed = m_testWaterDropsElapsed;
-        m_frameParams.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
-        draw.postEffectParams.pWaterDrops = &m_frameParams.waterDrops;
-    }
+    UpdateTestWaterDropsEffect(m_testWaterDropsActive, m_settings, m_testWaterDropsElapsed,
+                               m_frameParams, draw);
 
     if (m_sceneLoaded)
     {
