@@ -693,6 +693,36 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_glass_emission_blend_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_reflection_motion_gpu Tests/ReflectionMotionGpu.cpp)
+    target_compile_features(qray_reflection_motion_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_reflection_motion_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_reflection_motion_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_reflection_motion_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_reflection_motion_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_reflection_motion_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_reflection_motion_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_reflection_motion_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_reflection_motion_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_reflection_motion_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_reflection_motion_gpu COMMAND qray_reflection_motion_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
+    set_tests_properties(qray_reflection_motion_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     add_executable(qray_emissive_denoiser_benchmark Tests/EmissiveDenoiserBenchmark.cpp)
     target_compile_features(qray_emissive_denoiser_benchmark PRIVATE cxx_std_20)
     target_include_directories(qray_emissive_denoiser_benchmark PRIVATE Include Source)

@@ -94,6 +94,10 @@ void preloadSpecFgTile(const uint3 groupID, const uint3 groupThreadID, const int
     {
         packedFlags |= 8u;
     }
+    if ((tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u)
+    {
+        packedFlags |= 16u;
+    }
 
     const float tapPomDist = max(g_spMotion.Load(int3(tapCb, 0)).w, 0.0);
     const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
@@ -129,6 +133,7 @@ bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
                const float3 surfPos, const float3 surfNorm, const float3 surfGeoNorm,
                const float depthCurr, const float roughness, const float planeTol,
                const bool isFirstPerson, const bool isDynamic, const bool isMovable,
+               const bool isViewer,
                out float4 outTapSpec, out float outW)
 {
     outTapSpec = (float4)0.0;
@@ -148,14 +153,15 @@ bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
     }
 
     const bool tapFirstPerson = ((packedFlags & 2u) != 0u);
-    if (tapFirstPerson != isFirstPerson)
+    const bool tapViewer = ((packedFlags & 16u) != 0u);
+    if (tapFirstPerson != isFirstPerson || tapViewer != isViewer)
     {
         return false;
     }
     const bool tapDynamic = ((packedFlags & 4u) != 0u);
     const bool tapMovable = ((packedFlags & 8u) != 0u);
-    if (depthCurr > 0.0 && tapDepth > 0.0 && (tapDynamic != isDynamic || tapMovable != isMovable) &&
-        abs(depthCurr - tapDepth) > max(0.04 * depthCurr, 0.015))
+    if ((tapDynamic != isDynamic || tapMovable != isMovable) &&
+        abs(depthCurr - tapDepth) > max(0.04 * abs(depthCurr), 0.015))
     {
         return false;
     }
@@ -244,6 +250,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const bool isDynamic = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
     const bool isMovable = (instFlags & SURFACE_FLAG_MOVABLE) != 0u;
     const bool isFirstPerson = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+    const bool isViewer = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
     const float roughness = g_spMetallicRoughness.Load(int3(cbPix, 0)).y;
     const float4 viewDirAndDist = g_spViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
@@ -262,6 +269,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
     float3 sumSpec = (float3)0.0;
     float sumSpecHit = 0.0;
+    float sumDynHitW = 0.0;
     float sumSpecW = 0.0;
     float sumSpecWSq = 0.0;
     float3 specMin = (float3)1e9;
@@ -284,7 +292,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 float4 tapSpec;
                 float w;
                 if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, tapSpec, w))
+                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
                 {
                     continue;
                 }
@@ -314,7 +322,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 float4 tapSpec;
                 float w;
                 if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, tapSpec, w))
+                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
                 {
                     continue;
                 }
@@ -323,7 +331,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     ? (tapSpec.rgb * (tapLumCap / tapLum))
                     : tapSpec.rgb;
                 sumSpec += clampedTapRgb * w;
-                sumSpecHit += tapSpec.w * w;
+                sumSpecHit += abs(tapSpec.w) * w;
+                sumDynHitW += (tapSpec.w < 0.0) ? w : 0.0;
                 sumSpecW += w;
                 sumSpecWSq += w * w;
                 specMin = min(specMin, clampedTapRgb);
@@ -335,6 +344,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float effTaps = (sumSpecWSq > 1e-10) ? ((sumSpecW * sumSpecW) / sumSpecWSq) : 0.0;
     float3 currSpec = (sumSpecW > 1e-4) ? (sumSpec / sumSpecW) : giDiffuse;
     const float currSpecHitDist = (sumSpecW > 1e-4) ? (sumSpecHit / sumSpecW) : max(viewDirAndDist.w, 0.0);
+    const float dynHitFrac = (sumSpecW > 1e-4) ? saturate(sumDynHitW / sumSpecW) : 0.0;
     currSpec = lerp(currSpec, giDiffuse, roughSpecBlend);
     if (!all(isfinite(currSpec)))
     {
@@ -375,8 +385,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             spProjectStaticMotion(surfPos + viewDir * currSpecHitDist, virtMotion))
         {
             const float surfBlend = max(roughBlend, dynBlend);
-            specVirtWeight = 1.0 - surfBlend;
-            motionSpec = lerp(virtMotion, motion.xy, surfBlend);
+            specVirtWeight = (1.0 - surfBlend) * (1.0 - dynHitFrac);
+            motionSpec = lerp(motion.xy, virtMotion, specVirtWeight);
         }
 
         const float2 posPrevSpec = (float2(regPix) + 0.5 + jitterDelta) + motionSpec * float2(float(width), float(height));
@@ -411,15 +421,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             }
             const uint prevTagFlags = asuint(g_spSurfacePositionPrev.Load(int3(pCb, 0)).a);
             const bool prevFirstPerson = ((prevTagFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
+            const bool prevViewer = ((prevTagFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u);
             const bool prevDynamic = ((prevTagFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
             const bool prevMovable = ((prevTagFlags & SURFACE_FLAG_MOVABLE) != 0u);
             if (prevFirstPerson != isFirstPerson ||
-                (depthCurr > 0.0 && (prevDynamic != isDynamic || prevMovable != isMovable)))
+                prevViewer != isViewer ||
+                prevDynamic != isDynamic ||
+                prevMovable != isMovable)
             {
                 continue;
             }
             const float3 gNormPrev = decodeNormal(g_spNormalGeometryPrev.Load(int3(pCb, 0)).r);
-            const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * ((depthCurr < 0.0) ? 0.25 : 1.0);
+            const float depthTolMult = (depthCurr < 0.0 && !isDynamic && !isMovable && !isViewer) ? 0.25 : 1.0;
+            const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * depthTolMult;
             if (distD < lerp(0.10, 0.30, grazing) && dot(surfGeoNorm, gNormPrev) > 0.70)
             {
                 const float w = bWeightsS[i];
@@ -467,7 +481,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             const float3 tightMargin = max(nbSpan * lerp(1.10, 0.90, roughBlend), (float3)0.06);
             const float3 specMargin = lerp(wideMargin, tightMargin, tapTrust);
             const float3 clampedSpec = clamp(histSpec, max(effMin - specMargin, (float3)0.0), effMax + specMargin);
-            const float clampBlend = lerp(0.25, 0.90, tapTrust) * (1.0 - 0.92 * stationaryRough);
+            const float clampBlend = lerp(lerp(0.25, 0.90, tapTrust) * (1.0 - 0.92 * stationaryRough), 0.95, dynHitFrac);
             histSpec = lerp(histSpec, clampedSpec, clampBlend);
 
             const float riseConfS = min(getLuminance(effMin), min(prevFastS, rawCurrSpecLum));
@@ -512,9 +526,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             }
             outFastSpecLum = lerp(prevFastS, (totalAntilag >= 0.28 ? currSpecLum : fastSeedS), lerp(0.55, 0.25, stationaryRough));
 
-            const float maxHistLen = isFirstPerson
+            const float baseMaxHistLen = isFirstPerson
                 ? lerp(18.0, 8.0, saturate(fpEnvShiftPx * 0.015))
                 : lerp(15.0, 32.0, smoothstep(0.04, 0.35, roughness));
+            const float maxHistLen = lerp(baseMaxHistLen, 4.0, dynHitFrac);
             outSpecHistLen = min(histLenS * pow(1.0 - totalAntilag, 4.0) + 1.0, maxHistLen);
             const float alphaSpec = lerp(max(1.0 / outSpecHistLen, 1.0 / maxHistLen), 1.0, totalAntilag);
             outSpec = lerp(histSpec, currSpec, alphaSpec);

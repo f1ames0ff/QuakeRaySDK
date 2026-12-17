@@ -566,7 +566,10 @@ ShHitInfo getHitInfoPrimaryRay(
 ShHitInfo getHitInfoWithRayCone_ReflectionRefraction(
     const ShPayload pl, const RayCone rayCone,
     const float3 rayOrigin, const float3 rayDir, const float3 viewDir,
+    const float3x3 virtualMotionBasis,
+    const float3 virtualPosOffsetCurToPrev,
     inout float3 virtualPosForMotion,
+    out float3 outHitDeltaCurToPrev,
     out float rayLen,
     out float2 motion, out float motionDepthLinear,
     out float screenEmission,
@@ -691,18 +694,22 @@ ShHitInfo getHitInfoBounce(
 
 #if defined(HITINFO_INL_RFL)
     rayLen = length(h.hitPosition - rayOrigin);
+    outHitDeltaCurToPrev = mul(tr.prevPositions, baryCoords) - h.hitPosition;
 #endif
 
 
 #if defined(HITINFO_INL_RFL)
     virtualPosForMotion += viewDir * rayLen;
+    const float3 virtualPosPrev = virtualPosForMotion + virtualPosOffsetCurToPrev + mul(virtualMotionBasis, outHitDeltaCurToPrev);
 
     const float4 viewSpacePosCur   = mul(globalUniform.view, float4(virtualPosForMotion, 1.0));
-    const float4 viewSpacePosPrev  = mul(globalUniform.viewPrev, float4(virtualPosForMotion, 1.0));
+    const float4 viewSpacePosPrev  = mul(globalUniform.viewPrev, float4(virtualPosPrev, 1.0));
     const float4 clipSpacePosCur   = mul(globalUniform.projection, viewSpacePosCur);
     const float4 clipSpacePosPrev  = mul(globalUniform.projectionPrev, viewSpacePosPrev);
     const float3 ndcCur            = clipSpacePosCur.xyz  / clipSpacePosCur.w;
-    const float3 ndcPrev           = clipSpacePosPrev.xyz / clipSpacePosPrev.w;
+    const float3 ndcPrev           = (clipSpacePosPrev.w > 1e-4)
+        ? (clipSpacePosPrev.xyz / clipSpacePosPrev.w)
+        : float3(-10.0, -10.0, 0.0);
     const float2 screenSpaceCur    = ndcCur.xy  * 0.5 + 0.5;
     const float2 screenSpacePrev   = ndcPrev.xy * 0.5 + 0.5;
 

@@ -145,6 +145,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         emis = resolveCheckerboard( framebufScreenEmisRT_Sampled, pix, checkerboardPix, emis );
         fog  = resolveCheckerboard( framebufAcidFogRT_Sampled, pix, checkerboardPix, fog );
+
+        const int2 pairPix = int2(pix.x ^ 1, pix.y);
+        if (pairPix.x < (int)globalUniform.renderWidth)
+        {
+            const int2 evenPix = (isRegularPixOdd(pix) == 0) ? pix : pairPix;
+            const int2 oddPix  = (isRegularPixOdd(pix) != 0) ? pix : pairPix;
+            const int2 evenCb = getCheckerboardPix(evenPix);
+            const int2 oddCb  = getCheckerboardPix(oddPix);
+            if (needResolveCheckerboard(evenCb) && needResolveCheckerboard(oddCb))
+            {
+                const float3 evenTp = framebufThroughput_Sampled.Load(int3(evenCb, 0)).rgb;
+                const float3 oddTp  = framebufThroughput_Sampled.Load(int3(oddCb, 0)).rgb;
+                const float evenW = dot(evenTp, float3(0.2126, 0.7152, 0.0722));
+                const float oddW  = dot(oddTp,  float3(0.2126, 0.7152, 0.0722));
+                const int2 chosenCb = (evenW > oddW * 1.15) ? evenCb : oddCb;
+                const float2 resolvedMotion = framebufMotion_Sampled.Load(int3(chosenCb, 0)).rg;
+                framebufMotionDlss[pix] = float4(resolvedMotion, 0.0, 0.0);
+            }
+        }
     }
 
     framebufFinal[pix] = float4( hdr, 0 );

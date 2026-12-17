@@ -503,8 +503,8 @@ constexpr ComposeBinding HISTOGRAM_BINDINGS[HISTOGRAM_BINDING_COUNT] =
     { FB_IMAGE_INDEX_PRE_FINAL, false, false }, // 151  framebufPreFinal_Sampled
 };
 
-// CmCheckerboard: 3 storage images and 4 sampled images.
-constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 10;
+// CmCheckerboard: 4 storage images and 8 sampled images.
+constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 12;
 constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_FINAL,            true, false }, //  28  framebufFinal
@@ -517,6 +517,8 @@ constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GLASS_FILTER, false, false },
     { FB_IMAGE_INDEX_Q2_PARTICLE_LAYER, false, false },
     { FB_IMAGE_INDEX_DEPTH_NDC, true, false },
+    { FB_IMAGE_INDEX_MOTION,           false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_MOTION_DLSS,      true, false },  //  31  framebufMotionDlss
 };
 
 constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 9;

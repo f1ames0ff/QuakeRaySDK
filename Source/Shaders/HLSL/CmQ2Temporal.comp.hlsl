@@ -335,12 +335,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         // Virtual-point parallax reprojection for SPEC: reflect hit distance into virtual
         // reflected world point, blending back to surface motion for rough, curved, or
         // dynamically moving reflectors (disabled on sky and secondary refl/refr surfaces).
-        const bool validPrimarySurface = (depth_curr > 1e-4) && (depth_curr <= globalUniform.rayLength) && (dot(geo_normal_curr, geo_normal_curr) > 0.5);
+        const bool validAnySurface = (abs(depth_curr) > 1e-4) && (abs(depth_curr) <= globalUniform.rayLength) && (dot(geo_normal_curr, geo_normal_curr) > 0.5);
+        const bool validPrimarySurface = validAnySurface && (depth_curr > 1e-4);
         const float4 surfPosEnc = framebufSurfacePosition_Sampled.Load(int3(ipos, 0));
         const float3 surfPos = surfPosEnc.xyz;
         const uint instCustomIndexCurr = asuint(surfPosEnc.w);
-        const bool isDynamicPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
-        const bool isMovablePrimary = validPrimarySurface && ((instCustomIndexCurr & SURFACE_FLAG_MOVABLE) != 0u);
+        const bool isDynamicSurf = validAnySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+        const bool isMovableSurf = validAnySurface && ((instCustomIndexCurr & SURFACE_FLAG_MOVABLE) != 0u);
+        const bool isViewerSurf = validAnySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u);
+        const bool isMovingSurf = isDynamicSurf || isMovableSurf;
+        const bool isDynamicPrimary = validPrimarySurface && isDynamicSurf;
+        const bool isMovablePrimary = validPrimarySurface && isMovableSurf;
         const bool isMovingPrimary = isDynamicPrimary || isMovablePrimary;
         const bool isFirstPersonPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
         const float4 viewDirAndDist = framebufViewDirection_Sampled.Load(int3(ipos, 0));
@@ -543,14 +548,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                 const uint prev_flags = asuint(surf_pos_prev_enc.w);
                 const bool is_first_person_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                const bool is_viewer_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
                 const bool is_dynamic_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
                 const bool is_movable_prev = (prev_flags & SURFACE_FLAG_MOVABLE) != 0u;
                 const bool prevValid =
                     (abs(depth_prev) <= globalUniform.rayLength) &&
                     ((depth_curr * depth_prev) > 0.0) &&
-                    (!validPrimarySurface || (is_first_person_prev == isFirstPersonPrimary &&
-                                              is_dynamic_prev == isDynamicPrimary &&
-                                              is_movable_prev == isMovablePrimary));
+                    (!validAnySurface || (is_dynamic_prev == isDynamicSurf &&
+                                          is_movable_prev == isMovableSurf &&
+                                          is_viewer_prev == isViewerSurf)) &&
+                    (!validPrimarySurface || (is_first_person_prev == isFirstPersonPrimary));
                 if (!prevValid)
                     continue;
 
@@ -558,10 +565,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 // stored motion depth delta (motion.z) is in the positive primary
                 // space - flip its sign so the motion-compensated match stays exact.
                 float dist_depth = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-4);
-                if(depth_curr < 0)
+                if (depth_curr < 0.0 && !isMovingSurf)
                 {
-                    // Reduce the filter sensitivity to depth for secondary surfaces,
-                    // because reflection/refraction motion vectors are often inaccurate.
+                    // Reduce the filter sensitivity to depth for secondary static surfaces,
+                    // because reflection/refraction motion vectors on curved/checkerboard surfaces can have small parallax error.
                     dist_depth *= 0.25;
                 }
 
@@ -574,14 +581,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const bool plane_ok = !validPrimarySurface || diff_plane_dist < (isMovingPrimary ? 0.08 : 0.035);
                 const bool depth_ok_diff = plane_ok && ((dist_depth < 0.1) ||
                     (validPrimarySurface && grazing_factor > 0.0 && dist_depth < grazing_depth_tol));
-                const bool acceptDiff = depth_ok_diff && (dot_geo_normals > (isMovingPrimary ? 0.55 : 0.80));
+                const bool acceptDiff = depth_ok_diff && (dot_geo_normals > (isMovingSurf ? 0.55 : 0.80));
 
                 bool acceptSpec = false;
                 float rough_prev_fused = 0.0;
                 if (fusedSpecReproj && !specDiscarded && dot_geo_normals > 0.75)
                 {
                     float surfDepthDist = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-3);
-                    if (depth_curr < 0.0)
+                    if (depth_curr < 0.0 && !isMovingSurf)
                     {
                         surfDepthDist *= 0.25;
                     }
@@ -660,11 +667,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float4 surfPosPrevEnc = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0));
                     const uint prevFlagsS = asuint(surfPosPrevEnc.w);
                     const bool isFirstPersonPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    const bool isViewerPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
                     const bool isDynamicPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
                     const bool isMovablePrevS = (prevFlagsS & SURFACE_FLAG_MOVABLE) != 0u;
-                    if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary ||
-                                                isDynamicPrevS != isDynamicPrimary ||
-                                                isMovablePrevS != isMovablePrimary))
+                    if ((validAnySurface && (isDynamicPrevS != isDynamicSurf ||
+                                             isMovablePrevS != isMovableSurf ||
+                                             isViewerPrevS != isViewerSurf)) ||
+                        (validPrimarySurface && isFirstPersonPrevS != isFirstPersonPrimary))
                         continue;
                     const float3 surfPosPrev = surfPosPrevEnc.xyz;
                     const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
@@ -672,7 +681,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                     const float planeDist = abs(dot(surfPosPrev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 1e-3);
                     float surfDepthDist = abs(depth_curr - depth_prev_s + motion_z) / max(abs(depth_curr), 1e-3);
-                    if(depth_curr < 0.0)
+                    if (depth_curr < 0.0 && !isMovingSurf)
                     {
                         surfDepthDist *= 0.25;
                     }
@@ -1086,7 +1095,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     grad_hf_spec.x = saturate(excess_hf / max(0.65 * max_lum_hf, 1e-4));
                 }
 
-                if ((hf5_n < 4.0 || (isDynamicPrimary && hf5_n < 8.0)) &&
+                if ((hf5_n < 4.0 || (isDynamicSurf && hf5_n < 8.0)) &&
                     lum_hist_hf > max(lum_curr_hf, obj_hf_max) * 2.5 + 0.006 * Q2_STORAGE_SCALE_HF)
                 {
                     const float thinDropHf = (obj_n >= 2.0)
@@ -1123,7 +1132,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     grad_hf_spec.y = saturate(excess_spec / max(0.75 * max_lum_sp, 1e-4));
                 }
 
-                if ((sp5_n < 6.0 || (isDynamicPrimary && sp5_n < 8.0)) &&
+                if ((sp5_n < 6.0 || (isDynamicSurf && sp5_n < 8.0)) &&
                     lum_hist_spec > max(lum_curr_spec, obj_sp_max) * 2.5 + 0.012 * Q2_STORAGE_SCALE_SPEC)
                 {
                     const float thinDropSp = (obj_n >= 2.0)

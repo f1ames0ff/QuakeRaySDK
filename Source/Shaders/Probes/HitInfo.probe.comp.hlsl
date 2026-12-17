@@ -125,16 +125,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // HITINFO_INL_RFL: the same hit through a cone, with the virtual position that keeps the motion
     // of a reflection stable
     float3 virtualPosForMotion = dir;
+    const float3x3 virtualMotionBasis = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    const float3 virtualPosOffsetCurToPrev = (float3)0.0;
+    float3 hitDeltaCurToPrev = (float3)0.0;
     float rayLen = 0.0;
 
     const ShHitInfo hRfl = getHitInfoWithRayCone_ReflectionRefraction(
-        pl, rayCone, dir, dir, dir, virtualPosForMotion, rayLen, motion, motionDepthLinear, screenEmission, emissionBlendCode, 0.0f);
+        pl, rayCone, dir, dir, dir,
+        virtualMotionBasis, virtualPosOffsetCurToPrev,
+        virtualPosForMotion, hitDeltaCurToPrev, rayLen,
+        motion, motionDepthLinear, screenEmission, emissionBlendCode, 0.0f);
 
     v += hRfl.albedo.y + hRfl.metallic + hRfl.normal.z + hRfl.roughness + hRfl.normalGeom.x +
          hRfl.emission + hRfl.hitPosition.y + float(hRfl.instCustomIndex) +
          float(hRfl.geometryInstanceFlags) + float(hRfl.portalIndex) + float(hRfl.cluster) +
          hRfl.transparency;
-    v += virtualPosForMotion.z + rayLen + motion.y + motionDepthLinear + screenEmission +
+    v += virtualPosForMotion.z + hitDeltaCurToPrev.x + rayLen + motion.y + motionDepthLinear + screenEmission +
          float(emissionBlendCode);
 
     // HITINFO_INL_INDIR: the albedo only shortcut, and the full hit under a bounce mip bias

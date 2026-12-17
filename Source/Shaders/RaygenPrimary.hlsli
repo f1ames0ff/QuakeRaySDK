@@ -270,12 +270,38 @@ void storeQ2GBuffer(
     framebufQ2Cluster[pix]                  = (uint4)cluster;
 }
 
+#if !defined(RAYGEN_PRIMARY_SHADER)
+float3x3 makeHouseholderReflection(const float3 n)
+{
+    return float3x3(
+        1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y,       -2.0 * n.x * n.z,
+        -2.0 * n.y * n.x,       1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z,
+        -2.0 * n.z * n.x,      -2.0 * n.z * n.y,        1.0 - 2.0 * n.z * n.z);
+}
+
+float3 getPrimaryHitDeltaCurToPrev(const int2 pix, const float3 hitPosition, const uint instCustomIndex)
+{
+    if ((instCustomIndex & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) == 0u)
+    {
+        return (float3)0.0;
+    }
+    int vInstId, vCustomIdx, vGeomIdx, vPrimIdx;
+    float2 vBary;
+    unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), vInstId, vCustomIdx, vGeomIdx, vPrimIdx, vBary);
+    const int vGlobalGeomIdx = getGeometryIndex(vInstId, vCustomIdx, vGeomIdx);
+    const float3x3 vPrevPos = getOnlyPrevPositions(vGlobalGeomIdx, vCustomIdx, vPrimIdx);
+    const float3 vBary3 = float3(1.0 - vBary.x - vBary.y, vBary.x, vBary.y);
+    return mul(vPrevPos, vBary3) - hitPosition;
+}
+#endif
+
 void storeSky(
     const int2 pix, const float3 rayDir, bool calculateSkyAndStoreToAlbedo, const float3 throughput,
 #if defined(RAYGEN_PRIMARY_SHADER)
     float firstHitDepthNDC,
 #else
     bool wasSplit,
+    const float3 motionRayDir,
 #endif
     const float4 fogAccum,
     const bool writeQ2GBuffer = true,
@@ -303,6 +329,7 @@ void storeSky(
         }
     }
 
+#if defined(RAYGEN_PRIMARY_SHADER)
     float2 m = getMotionForInfinitePoint(rayDir);
     if (globalUniform.skyType == SKY_TYPE_PROCEDURAL && globalUniform.cloudLayerMotion.w > 0.0)
     {
@@ -311,6 +338,9 @@ void storeSky(
         float discShare = renderCubemap.SampleLevel(renderCubemap_Sampler, rayDir, 0.0).a;
         m = lerp(m, getMotionForCloudLayer(rayDir, m), discShare * cloudCover);
     }
+#else
+    float2 m = getMotionForInfinitePoint(motionRayDir);
+#endif
 
     imageStoreNormal(                       pix, (float3)0.0);
     imageStoreNormalGeometry(               pix, (float3)0.0);
@@ -329,6 +359,9 @@ void storeSky(
     framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
     framebufThroughput[pix]                 = float4(throughput, 0.0);
 #else
+#if defined(Q2_REFL_REFR_SHADER)
+    framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
+#endif
     framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(segmentMedia)));
 #endif
 }
@@ -688,10 +721,19 @@ void main()
     bool wasSplit = false;
     bool wasPortal = false;
     float3 virtualPos = h.hitPosition;
+    float3x3 virtualMotionBasis = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    float3 virtualPosOffsetCurToPrev = (float3)0.0;
+    float3 surfDeltaCurToPrev = (float3)0.0;
     float3 rayDir = cameraRayDir;
     uint currentRayMedia = globalUniform.cameraMediaType;
     bool hitInfoWasOverwritten = false;
 
+    const uint rawCustomIdx = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+    const uint directDynamicFlag =
+        ((rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
+    const uint movableCustomFlag =
+        ((h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
+    h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | movableCustomFlag;
 
     propagateRayCone(rayCone, firstHitDepthLinear);
 
@@ -745,11 +787,15 @@ void main()
 
 
 
+        const float3 inDir = rayDir;
+        const float3 orientedGeomN = isBackface(h.normalGeom, inDir) ? -h.normalGeom : h.normalGeom;
         float3 rayOrigin = h.hitPosition;
         bool doSplit = !wasSplit;
         bool doRefraction;
         float3 refractionDir;
         float F;
+        float3x3 portalInLookAt = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        float3x3 portalOutLookAt = portalInLookAt;
 
         if (delaySplitOnNextTime)
         {
@@ -790,6 +836,9 @@ void main()
             const float3x3 outLookAt = lookAt(portal.outDirection.xyz,
                                               portal.outUp.xyz);
 
+            portalInLookAt = inLookAt;
+            portalOutLookAt = outLookAt;
+
             rayDir = mul(outLookAt, mul(transpose(inLookAt), rayDir));
 
             const float2 localOffset = float2(dot(inWorldOffset, getColumn(inLookAt, 0)),
@@ -803,6 +852,26 @@ void main()
         {
             rayDir = reflect(rayDir, normal);
             throughput *= F;
+        }
+
+        if (!doRefraction && !isPortal)
+        {
+            if (i == 0)
+            {
+                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex);
+            }
+            if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
+            {
+                const float3 planeShift = (2.0 * dot(surfDeltaCurToPrev, orientedGeomN)) * orientedGeomN;
+                virtualPosOffsetCurToPrev += mul(virtualMotionBasis, planeShift);
+            }
+            const float3 diffDir = inDir - rayDir;
+            const float3 reflectN = (dot(diffDir, diffDir) > 1e-6) ? normalize(diffDir) : orientedGeomN;
+            virtualMotionBasis = mul(virtualMotionBasis, makeHouseholderReflection(reflectN));
+        }
+        else if (isPortal)
+        {
+            virtualMotionBasis = mul(virtualMotionBasis, mul(portalInLookAt, transpose(portalOutLookAt)));
         }
 
         if (doSplit)
@@ -834,24 +903,29 @@ void main()
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
             q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
 
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, true, currentRayMedia);
+            storeSky(pix, rayDir, true, throughput, wasSplit, cameraRayDir, q2FogAccum, true, currentRayMedia);
             return;
         }
 
         float rayLen;
         float emis;
         uint emisBlendCode;
+        float3 hitDeltaCurToPrev = (float3)0.0;
 
         h = getHitInfoWithRayCone_ReflectionRefraction(
             currentPayload, rayCone,
             rayOrigin, rayDir, cameraRayDir,
+            virtualMotionBasis,
+            virtualPosOffsetCurToPrev,
             virtualPos,
+            hitDeltaCurToPrev,
             rayLen,
             motionCurToPrev, motionDepthLinearCurToPrev,
             emis,
             emisBlendCode,
             0.0f
         );
+        surfDeltaCurToPrev = hitDeltaCurToPrev;
         {
             const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
             float3 stainEmis;
@@ -1030,6 +1104,9 @@ void main()
     bool wasSplit = false;
     bool wasPortal = false;
     float3 virtualPos = h.hitPosition;
+    float3x3 virtualMotionBasis = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    float3 virtualPosOffsetCurToPrev = (float3)0.0;
+    float3 surfDeltaCurToPrev = (float3)0.0;
     float3 rayDir = cameraRayDir;
     uint currentRayMedia = globalUniform.cameraMediaType;
     bool hitInfoWasOverwritten = false;
@@ -1252,6 +1329,8 @@ void main()
         bool doRefraction = false;
         bool skipSeamSafeLaunch = false;
         int correctMotionVector = 0;
+        float3x3 portalInLookAt = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        float3x3 portalOutLookAt = portalInLookAt;
 
         if (isPortal)
         {
@@ -1265,6 +1344,9 @@ void main()
             const float3 outCenter = portal.outPosition.xyz;
             const float3x3 outLookAt = lookAt(portal.outDirection.xyz,
                                               portal.outUp.xyz);
+
+            portalInLookAt = inLookAt;
+            portalOutLookAt = outLookAt;
 
             rayDir = mul(outLookAt, mul(transpose(inLookAt), rayDir));
 
@@ -1655,6 +1737,26 @@ void main()
             correctMotionVector = 1;
         }
 
+        if (correctMotionVector == 1)
+        {
+            if (i == 0)
+            {
+                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex);
+            }
+            if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
+            {
+                const float3 planeShift = (2.0 * dot(surfDeltaCurToPrev, orientedGeomN)) * orientedGeomN;
+                virtualPosOffsetCurToPrev += mul(virtualMotionBasis, planeShift);
+            }
+            const float3 diffDir = inDir - rayDir;
+            const float3 reflectN = (dot(diffDir, diffDir) > 1e-6) ? normalize(diffDir) : orientedGeomN;
+            virtualMotionBasis = mul(virtualMotionBasis, makeHouseholderReflection(reflectN));
+        }
+        else if (isPortal)
+        {
+            virtualMotionBasis = mul(virtualMotionBasis, mul(portalInLookAt, transpose(portalOutLookAt)));
+        }
+
         if (doSplit)
         {
             wasSplit = true;
@@ -1841,16 +1943,21 @@ void main()
 
         if (segHitSurface && !handledLightGlass)
         {
+            float3 hitDeltaCurToPrev = (float3)0.0;
             h = getHitInfoWithRayCone_ReflectionRefraction(
                 currentPayload, rayCone,
                 rayOrigin, rayDir, cameraRayDir,
+                virtualMotionBasis,
+                virtualPosOffsetCurToPrev,
                 virtualPos,
+                hitDeltaCurToPrev,
                 rayLen,
                 motionCurToPrev, motionDepthLinearCurToPrev,
                 emis,
                 emisBlendCode,
                 traversalBlur
             );
+            surfDeltaCurToPrev = hitDeltaCurToPrev;
             {
                 const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
                 float3 stainEmis;
@@ -1895,7 +2002,7 @@ void main()
 #endif
             }
 
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, false, currentRayMedia);
+            storeSky(pix, rayDir, true, throughput, wasSplit, cameraRayDir, q2FogAccum, false, currentRayMedia);
             storeQ2GBuffer(pix, (float3)0.0, 1.0, (float2)0.0, (float3)1.0, (float4)0.0, 0.0, 1.0, -globalUniform.rayLength * 2.0, q2HalfConeAngle, globalUniform.rayLength * 2.0,
                            q2Transparent.rgb, q2Transparent.a, q2FogAccum, ~0u);
 
