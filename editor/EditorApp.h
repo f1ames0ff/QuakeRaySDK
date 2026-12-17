@@ -251,6 +251,7 @@ private:
     // written back only for the blocks the live state no longer matches.
     void LoadLightsSession();
     void LoadModelsSession();
+    void LoadEffectsSession();
     // The global set the panel starts from: the `name "value"` lines of the game's config.cfg,
     // which is where the cvars the Global tab drives are archived. Reads the file once, before
     // the first level scope, because after that the panel's own values are the live state.
@@ -290,6 +291,7 @@ private:
     bool SaveMaterialsSession();
     bool SaveLevelLightsSession();
     bool SaveModelsSession();
+    bool SaveEffectsSession();
     bool SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged, bool modelsChanged,
                                   bool systemChanged, bool dismemberChanged);
     bool ApplySession();
@@ -1001,6 +1003,10 @@ private:
     std::vector<EditorEmitterLightOverride> m_baselineEmitterOverrides;
     std::vector<EditorParticleEmitterDef> m_baselineParticleEmitters;
     std::vector<EditorVectorFieldDef> m_baselineVectorFields;
+    std::vector<EditorEffectPresetDef> m_effectPresets;
+    std::vector<EditorEffectBindingDef> m_globalEffectBindings;
+    std::string m_effectsFingerprint;
+    bool m_effectsTouched = false;
     std::vector<EditorModelDecoration> m_baselineDecorations;
     EditorRenderSettings m_lastLightBuildSettings;
     bool m_hasLightBuildSettings = false;

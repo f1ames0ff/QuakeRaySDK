@@ -1218,6 +1218,7 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     }
 
     ReadEditorLevelParticlesYaml(levelDoc.Text(), levelKey, particleEmitters, vectorFields);
+    ReadEditorLevelEffectBindingsYaml(levelDoc.Text(), levelKey, levelEffectBindings);
     for (EditorParticleEmitterDef &em : particleEmitters)
     {
         em.cluster = ResolveEditorLightCluster(scene, em.origin);

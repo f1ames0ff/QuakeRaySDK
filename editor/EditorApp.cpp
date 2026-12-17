@@ -2341,6 +2341,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
     LoadModelsSession();
     LoadGameConfigGlobals();
     LoadLightsSession();
+    LoadEffectsSession();
 
     if (m_instance != nullptr && (!UploadScene() || !UploadWorldClusters()))
     {
@@ -10657,6 +10658,7 @@ std::string EditorApp::LevelFingerprint() const
                                     ShouldWriteEmptyEffectsBlock()) +
            RenderEmitterLightsBlock(m_emitterLightOverrides) +
            RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields) +
+           RenderEditorLevelEffectBindingsYaml(m_runtime.levelEffectBindings) +
            RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock()) +
            RenderEditorLevelOverlaysYaml(m_runtime.overlayState) +
            RenderEditorLevelSurfacesYaml(m_runtime.surfaceState);
@@ -11431,6 +11433,8 @@ bool EditorApp::SaveLevelLightsSession()
     MaybeAppendEmitterLightsYaml(merged, m_emitterLightOverrides, m_baselineEmitterOverrides);
     MergeEditorLevelParticlesYaml(merged, m_sessionPaths.level,
                                   m_runtime.particleEmitters, m_runtime.vectorFields);
+    MergeEditorLevelEffectBindingsYaml(merged, m_sessionPaths.level,
+                                       m_runtime.levelEffectBindings);
     MergeEditorLocalLightVolumesYaml(merged, m_sessionPaths.level,
                                      m_localLightVolumes, ShouldWriteLocalVolumesBlock());
     MergeEditorLevelOverlaysYaml(merged, m_sessionPaths.level, m_runtime.overlayState);
@@ -11498,6 +11502,56 @@ bool EditorApp::SaveLevelLightsSession()
         ("session: level " + m_sessionPaths.level + " written to " + m_sessionPaths.lights).c_str(),
         this);
     Notify("saved " + m_sessionPaths.lights);
+    return true;
+}
+
+void EditorApp::LoadEffectsSession()
+{
+    m_effectPresets.clear();
+    m_globalEffectBindings.clear();
+    std::ifstream in(m_sessionPaths.effects, std::ios::binary);
+    if (in)
+    {
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        if (!text.empty())
+        {
+            ReadEditorGlobalEffectsYaml(text, m_effectPresets, m_globalEffectBindings);
+        }
+    }
+    m_effectsFingerprint = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
+    m_effectsTouched = false;
+    const std::string msg = "session: " + m_sessionPaths.effects + " read, " +
+                            std::to_string(m_effectPresets.size()) + " effect presets, " +
+                            std::to_string(m_globalEffectBindings.size()) + " event bindings";
+    PrintMessage(msg.c_str(), this);
+}
+
+bool EditorApp::SaveEffectsSession()
+{
+    const std::string rendered = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
+    if (m_effectsFingerprint == rendered && !m_effectsTouched)
+    {
+        return true;
+    }
+    std::string error;
+    if (std::filesystem::exists(m_sessionPaths.effects) &&
+        !CopyEditorFile(m_sessionPaths.effects, m_sessionPaths.effectsBackup, error))
+    {
+        PrintMessage(("session: " + error).c_str(), this);
+        Notify(error);
+        return false;
+    }
+    if (!WriteEditorFile(m_sessionPaths.effects, rendered, error))
+    {
+        PrintMessage(("session: " + error).c_str(), this);
+        Notify(error);
+        return false;
+    }
+    m_effectsFingerprint = rendered;
+    m_effectsTouched = false;
+    PrintMessage(("session: saved " + m_sessionPaths.effects).c_str(), this);
+    Notify("saved " + m_sessionPaths.effects);
     return true;
 }
 
@@ -11639,9 +11693,12 @@ bool EditorApp::ApplySession()
     const bool modelsChanged = ModelsFingerprint() != m_modelsFingerprint;
     const bool systemChanged = HasUnsavedSystemSettings();
     const bool dismemberChanged = HasUnsavedDismemberChanges();
+    const bool effectsChanged =
+        m_effectsTouched ||
+        RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings) != m_effectsFingerprint;
     const bool anyChanged =
         !m_touchedMaterials.empty() || levelChanged || modelsChanged || systemChanged ||
-        dismemberChanged;
+        dismemberChanged || effectsChanged;
 
     if (!anyChanged)
     {
@@ -11658,6 +11715,10 @@ bool EditorApp::ApplySession()
 
     if (!SaveModifiedSessionFiles(writeMaterials, levelChanged, modelsChanged, systemChanged,
                                   dismemberChanged))
+    {
+        return false;
+    }
+    if (effectsChanged && !SaveEffectsSession())
     {
         return false;
     }
@@ -11724,6 +11785,7 @@ void EditorApp::DiscardSession()
     LoadDismemberSession();
     LoadModelsSession();
     LoadLightsSession();
+    LoadEffectsSession();
     if (m_sceneLoaded)
     {
         RestoreSceneLightsAfterSessionReload();
@@ -11768,9 +11830,11 @@ void EditorApp::ResetSession()
     std::string failed;
 
     for (const std::string &path : { m_sessionPaths.materials, m_sessionPaths.lights,
-                                     m_sessionPaths.dismember, m_sessionPaths.models,
+                                     m_sessionPaths.effects, m_sessionPaths.dismember,
+                                     m_sessionPaths.models,
                                      m_sessionPaths.materialsBackup, m_sessionPaths.lightsBackup,
-                                     m_sessionPaths.dismemberBackup, m_sessionPaths.modelsBackup })
+                                     m_sessionPaths.effectsBackup, m_sessionPaths.dismemberBackup,
+                                     m_sessionPaths.modelsBackup })
     {
         if (!RemoveSessionFile(path, failed))
         {
@@ -11844,6 +11908,7 @@ void EditorApp::ResetSession()
     LoadDismemberSession();
     LoadModelsSession();
     LoadLightsSession();
+    LoadEffectsSession();
     if (m_sceneLoaded)
     {
         RestoreSceneLightsAfterSessionReload();
@@ -12540,6 +12605,11 @@ void EditorApp::DrawSessionPromptDirtyFiles()
     if (m_modelsTouched || ModelsFingerprint() != m_modelsFingerprint)
     {
         ImGui::TextWrapped("%s", m_sessionPaths.models.c_str());
+    }
+    if (m_effectsTouched ||
+        RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings) != m_effectsFingerprint)
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.effects.c_str());
     }
     if (HasUnsavedSystemSettings())
     {
