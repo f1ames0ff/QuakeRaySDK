@@ -4828,6 +4828,115 @@ bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource 
     return true;
 }
 
+namespace
+{
+
+void AccumulatePreviewVertexBounds(const std::vector<QrVertex> &verts, float minP[3], float maxP[3],
+                                   bool &hasVerts)
+{
+    for (const QrVertex &v : verts)
+    {
+        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+            !std::isfinite(v.position[2]))
+        {
+            continue;
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const float p = v.position[axis];
+            minP[axis] = hasVerts ? std::min(minP[axis], p) : p;
+            maxP[axis] = hasVerts ? std::max(maxP[axis], p) : p;
+        }
+        hasVerts = true;
+    }
+}
+
+void ShiftPreviewVerticesByOffset(std::vector<QrVertex> &verts, const float offset[3])
+{
+    for (QrVertex &v : verts)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            v.position[axis] -= offset[axis];
+        }
+    }
+}
+
+void NormalizePreviewPoseBounds(const std::unordered_set<std::string> &hiddenMaterials,
+                              std::vector<QrVertex> &vertices,
+                              std::vector<EditorPreviewModelSection> &sections, float center[3],
+                              float &radius)
+{
+    float minP[3] = {};
+    float maxP[3] = {};
+    bool hasVerts = false;
+    AccumulatePreviewVertexBounds(vertices, minP, maxP, hasVerts);
+
+    for (const EditorPreviewModelSection &sec : sections)
+    {
+        if (!sec.materialName.empty() &&
+            hiddenMaterials.count(Lowercase(sec.materialName)) != 0u)
+        {
+            continue;
+        }
+        AccumulatePreviewVertexBounds(sec.vertices, minP, maxP, hasVerts);
+    }
+
+    if (!hasVerts)
+    {
+        for (const EditorPreviewModelSection &sec : sections)
+        {
+            AccumulatePreviewVertexBounds(sec.vertices, minP, maxP, hasVerts);
+        }
+    }
+
+    if (!hasVerts)
+    {
+        return;
+    }
+
+    const float mid[3] = {
+        0.5f * (minP[0] + maxP[0]),
+        0.5f * (minP[1] + maxP[1]),
+        0.5f * (minP[2] + maxP[2]),
+    };
+    const float midSq = mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2];
+    if (midSq > 1.0e-6f)
+    {
+        ShiftPreviewVerticesByOffset(vertices, mid);
+        for (EditorPreviewModelSection &sec : sections)
+        {
+            ShiftPreviewVerticesByOffset(sec.vertices, mid);
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            center[axis] += mid[axis];
+        }
+    }
+
+    const float dx = maxP[0] - minP[0];
+    const float dy = maxP[1] - minP[1];
+    const float dz = maxP[2] - minP[2];
+    const float diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    radius = std::max(0.5f * diag, 0.5f);
+}
+
+void NormalizeAdapterPreviewModel(EditorPreviewModel &model)
+{
+    for (EditorPreviewModelFrame &frame : model.frames)
+    {
+        NormalizePreviewPoseBounds(model.hiddenMaterials, frame.vertices, frame.sections,
+                                   frame.center, frame.radius);
+        for (EditorPreviewModelGroupPose &gp : frame.groupPoses)
+        {
+            NormalizePreviewPoseBounds(model.hiddenMaterials, gp.vertices, gp.sections, gp.center,
+                                       gp.radius);
+        }
+    }
+}
+
+} // namespace
+
 bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
                             const uint8_t *palette768, EditorPreviewModel &outModel,
                             std::string &error)
@@ -4836,7 +4945,12 @@ bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSourc
         adapter != nullptr && adapter->canLoadPreviewModel != nullptr &&
         adapter->loadPreviewModel != nullptr && adapter->canLoadPreviewModel(modelPath, assets))
     {
-        return adapter->loadPreviewModel(modelPath, assets, outModel, error);
+        if (!adapter->loadPreviewModel(modelPath, assets, outModel, error))
+        {
+            return false;
+        }
+        NormalizeAdapterPreviewModel(outModel);
+        return true;
     }
 
     return LoadEditorAliasModel(modelPath, assets, palette768, outModel, error);

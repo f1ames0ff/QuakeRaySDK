@@ -203,6 +203,58 @@ void ComputeUvTileRange(const std::vector<QrFloat2D> &surfUv, int outMin[2], int
     }
 }
 
+bool DoesUvTileBoxOverlap(float tx, float ty, const float uvMin[2], const float uvMax[2],
+                          const EditorMaterialEmission &emission)
+{
+    return uvMax[0] >= tx + emission.glowUvMin[0] && uvMin[0] <= tx + emission.glowUvMax[0] &&
+           uvMax[1] >= ty + emission.glowUvMin[1] && uvMin[1] <= ty + emission.glowUvMax[1];
+}
+
+bool DoesUvRangeOverlapGlow(const QrFloat2D *uvs, size_t count,
+                            const EditorMaterialEmission &emission)
+{
+    if (!emission.hasGlow || count == 0u || uvs == nullptr)
+    {
+        return true;
+    }
+    float uvMin[2] = { uvs[0].data[0], uvs[0].data[1] };
+    float uvMax[2] = { uvs[0].data[0], uvs[0].data[1] };
+    for (size_t i = 0; i < count; i++)
+    {
+        const float u = uvs[i].data[0];
+        const float v = uvs[i].data[1];
+        if (!std::isfinite(u) || !std::isfinite(v))
+        {
+            return false;
+        }
+        uvMin[0] = std::min(uvMin[0], u);
+        uvMax[0] = std::max(uvMax[0], u);
+        uvMin[1] = std::min(uvMin[1], v);
+        uvMax[1] = std::max(uvMax[1], v);
+    }
+    const int tMinX = int(std::floor(uvMin[0]));
+    const int tMaxX = int(std::fmax(std::ceil(uvMax[0]) - 1.0, double(tMinX)));
+    const int tMinY = int(std::floor(uvMin[1]));
+    const int tMaxY = int(std::fmax(std::ceil(uvMax[1]) - 1.0, double(tMinY)));
+    const double span =
+        (double(tMaxX) - double(tMinX) + 1.0) * (double(tMaxY) - double(tMinY) + 1.0);
+    if (!(span > 0.0) || span > double(kMaxEmissivePolysPerFace))
+    {
+        return false;
+    }
+    for (int ty = tMinY; ty <= tMaxY; ty++)
+    {
+        for (int tx = tMinX; tx <= tMaxX; tx++)
+        {
+            if (DoesUvTileBoxOverlap(float(tx), float(ty), uvMin, uvMax, emission))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void MeasureFace(const std::vector<QrFloat3D> &corners, float &area, float center[3])
 {
     area = 0.0f;
@@ -550,6 +602,64 @@ bool IsDtalAliasModelFace(const SurfaceEmissiveSpec &spec, const EditorSurfaceFa
     return face.aliasInstanceId != 0 && !spec.isOverlayOnly;
 }
 
+bool AllowsDegenerateGlowFallback(bool masked, const EditorMaterialEmission &emission,
+                                  const QrFloat2D *texCoords, size_t count)
+{
+    return !(masked && emission.hasGlow && !DoesUvRangeOverlapGlow(texCoords, count, emission));
+}
+
+bool TryAssignFittedUvAreaLight(const std::vector<QrFloat3D> &positions,
+                                const std::vector<QrFloat2D> &texCoords, const float normal[3],
+                                float normalOffset, QrTexturedAreaLightUploadInfo &info)
+{
+    float fitA[3] = {};
+    float fitB[3] = {};
+    float fitC[3] = {};
+    if (positions.size() > MAX_TEXTURED_AREA_LIGHT_VERTS ||
+        !FitFaceUvToPosition(positions, texCoords, fitA, fitB, fitC))
+    {
+        return false;
+    }
+    info.numVerts = int(positions.size());
+    info.A = { fitA[0], fitA[1], fitA[2] };
+    info.B = { fitB[0], fitB[1], fitB[2] };
+    info.C = { fitC[0] + normal[0] * normalOffset, fitC[1] + normal[1] * normalOffset,
+               fitC[2] + normal[2] * normalOffset };
+    for (int corner = 0; corner < info.numVerts; corner++)
+    {
+        info.uvVerts[corner] = texCoords[size_t(corner)];
+    }
+    return true;
+}
+
+bool PopulateFaceAreaLightGeometry(const SurfaceEmissiveSpec &spec, const EditorSurfaceFace &face,
+                                   float area, EditorEmissiveLight &light,
+                                   std::vector<EditorEmissiveLight> &outLights,
+                                   EditorDtalBuildCounts &counts)
+{
+    if (TryAssignFittedUvAreaLight(face.positions, face.texCoords, face.normal, spec.normalOffset,
+                                   light.info))
+    {
+        if (spec.masked &&
+            EmitClippedGlowLights(spec.emission, light, face.texCoords, outLights,
+                                  counts.glowClipped))
+        {
+            return false;
+        }
+        counts.fitted++;
+        return true;
+    }
+
+    if (AllowsDegenerateGlowFallback(spec.masked, spec.emission, face.texCoords.data(),
+                                     face.texCoords.size()) &&
+        BuildSquaredAreaLight(light.center, area, light.info))
+    {
+        counts.squared++;
+        return true;
+    }
+    return false;
+}
+
 void CollectFaceEmissiveLights(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
                                const EditorSurfaceFace &face,
                                std::vector<EditorEmissiveLight> &outLights,
@@ -595,37 +705,7 @@ void CollectFaceEmissiveLights(const SurfaceEmissiveSpec &spec, size_t surfaceIn
     info.lightShaftsDistance = std::max(0.0f, spec.lightShaftsDistance);
     info.lightShaftsFalloff = std::max(0.01f, spec.lightShaftsFalloff);
 
-    float fitA[3] = {};
-    float fitB[3] = {};
-    float fitC[3] = {};
-    const bool fitted = FitFaceUvToPosition(face.positions, face.texCoords, fitA, fitB, fitC) &&
-                        face.positions.size() <= MAX_TEXTURED_AREA_LIGHT_VERTS;
-
-    if (fitted)
-    {
-        info.numVerts = int(face.positions.size());
-        info.A = { fitA[0], fitA[1], fitA[2] };
-        info.B = { fitB[0], fitB[1], fitB[2] };
-        info.C = { fitC[0] + face.normal[0] * spec.normalOffset,
-                   fitC[1] + face.normal[1] * spec.normalOffset,
-                   fitC[2] + face.normal[2] * spec.normalOffset };
-        for (int corner = 0; corner < info.numVerts; corner++)
-        {
-            info.uvVerts[corner] = face.texCoords[size_t(corner)];
-        }
-        if (spec.masked &&
-            EmitClippedGlowLights(spec.emission, light, face.texCoords, outLights,
-                                  counts.glowClipped))
-        {
-            return;
-        }
-        counts.fitted++;
-    }
-    else if (BuildSquaredAreaLight(center, area, info))
-    {
-        counts.squared++;
-    }
-    else
+    if (!PopulateFaceAreaLightGeometry(spec, face, area, light, outLights, counts))
     {
         return;
     }
@@ -2056,7 +2136,8 @@ struct ModelTriRank
 };
 
 std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex> &vertices,
-                                                      const std::vector<uint32_t> &indices)
+                                                      const std::vector<uint32_t> &indices,
+                                                      const EditorMaterialEmission *glowFilter)
 {
     std::vector<ModelTriRank> ranked;
     ranked.reserve(indices.size() / 3u);
@@ -2069,6 +2150,18 @@ std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex
         {
             continue;
         }
+        if (glowFilter != nullptr && glowFilter->hasGlow)
+        {
+            const QrFloat2D triUvs[3] = {
+                { vertices[i0].texCoord[0], vertices[i0].texCoord[1] },
+                { vertices[i1].texCoord[0], vertices[i1].texCoord[1] },
+                { vertices[i2].texCoord[0], vertices[i2].texCoord[1] },
+            };
+            if (!DoesUvRangeOverlapGlow(triUvs, 3u, *glowFilter))
+            {
+                continue;
+            }
+        }
         const float *p0 = vertices[i0].position;
         const float *p1 = vertices[i1].position;
         const float *p2 = vertices[i2].position;
@@ -2078,7 +2171,7 @@ std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex
         rank.triIndex = uint32_t(i);
         Cross3(e1, e2, rank.normal);
         rank.area = 0.5f * Length3(rank.normal);
-        if (!(rank.area > 0.5f) || !Normalize3(rank.normal))
+        if (!(rank.area > 1.0e-3f) || !Normalize3(rank.normal))
         {
             continue;
         }
@@ -2472,9 +2565,50 @@ struct DynamicTriEmitParams
     float outerRad = 0.0f;
 };
 
-bool AppendDynamicMeshTriangleLight(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
-                                    std::vector<QrFloat3D> &triPos, std::vector<QrFloat2D> &triUv,
-                                    std::vector<EditorEmissiveLight> &outLights)
+enum class DynamicTriGeomStatus
+{
+    Rejected,
+    GlowClipped,
+    SingleReady,
+};
+
+DynamicTriGeomStatus PopulateDynamicTriAreaLightGeometry(const DynamicTriEmitParams &emit,
+                                                         const ModelTriRank &tri,
+                                                         const std::vector<QrFloat3D> &triPos,
+                                                         const std::vector<QrFloat2D> &triUv,
+                                                         EditorEmissiveLight &light,
+                                                         std::vector<EditorEmissiveLight> &outLights)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    if (TryAssignFittedUvAreaLight(triPos, triUv, tri.normal, 0.0f, light.info))
+    {
+        light.info.fit = 1;
+        uint32_t glowCount = 0;
+        if (emit.masked &&
+            EmitClippedGlowLights(request.emission, light, triUv, outLights, glowCount))
+        {
+            return glowCount > 0 ? DynamicTriGeomStatus::GlowClipped
+                                 : DynamicTriGeomStatus::Rejected;
+        }
+        return DynamicTriGeomStatus::SingleReady;
+    }
+
+    if (AllowsDegenerateGlowFallback(emit.masked, request.emission, triUv.data(), 3u) &&
+        BuildSquaredAreaLight(tri.center, tri.area, light.info))
+    {
+        light.info.fit = 1;
+        if (emit.masked && request.emission.hasGlow)
+        {
+            light.info.meanEmiss = request.emission.glowMean;
+        }
+        return DynamicTriGeomStatus::SingleReady;
+    }
+    return DynamicTriGeomStatus::Rejected;
+}
+
+bool AppendDynamicMeshTriangleLights(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
+                                     std::vector<QrFloat3D> &triPos, std::vector<QrFloat2D> &triUv,
+                                     std::vector<EditorEmissiveLight> &outLights)
 {
     const EditorDynamicMeshDtalRequest &request = emit.request;
     const EditorMaterialParams &params = *request.params;
@@ -2490,8 +2624,7 @@ bool AppendDynamicMeshTriangleLight(const DynamicTriEmitParams &emit, const Mode
     light.isAliasModel = true;
     std::copy_n(tri.center, 3, light.center);
     QrTexturedAreaLightUploadInfo &info = light.info;
-    info.uniqueID = request.nextUniqueId != nullptr ? ((*request.nextUniqueId)++)
-                                                    : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+    info.uniqueID = 0;
     info.color = { emit.colorPtr[0] * emit.gain, emit.colorPtr[1] * emit.gain,
                    emit.colorPtr[2] * emit.gain };
     info.normal = { tri.normal[0], tri.normal[1], tri.normal[2] };
@@ -2507,34 +2640,17 @@ bool AppendDynamicMeshTriangleLight(const DynamicTriEmitParams &emit, const Mode
     info.lightShaftsDistance = std::max(0.0f, params.lightShaftsDistance);
     info.lightShaftsFalloff = std::max(0.01f, params.lightShaftsFalloff);
 
-    float fitA[3] = {};
-    float fitB[3] = {};
-    float fitC[3] = {};
-    if (FitFaceUvToPosition(triPos, triUv, fitA, fitB, fitC))
+    const DynamicTriGeomStatus status =
+        PopulateDynamicTriAreaLightGeometry(emit, tri, triPos, triUv, light, outLights);
+    if (status != DynamicTriGeomStatus::SingleReady)
     {
-        info.numVerts = 3;
-        info.A = { fitA[0], fitA[1], fitA[2] };
-        info.B = { fitB[0], fitB[1], fitB[2] };
-        info.C = { fitC[0], fitC[1], fitC[2] };
-        for (int corner = 0; corner < 3; corner++)
-        {
-            info.uvVerts[corner] = triUv[size_t(corner)];
-        }
-        info.fit = 1;
-    }
-    else if (BuildSquaredAreaLight(tri.center, tri.area, info))
-    {
-        info.fit = 1;
-    }
-    else
-    {
-        return false;
+        return status == DynamicTriGeomStatus::GlowClipped;
     }
 
     const float *c = info.color.data;
     light.power =
         info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
-    outLights.push_back(std::move(light));
+    outLights.push_back(light);
     return true;
 }
 
@@ -2643,57 +2759,87 @@ QrResult UploadEditorEmissiveLights(QrInstance instance, const EditorScene &scen
     return qrUploadTexturedAreaLights(instance, infos.data(), uint32_t(infos.size()));
 }
 
-void BuildMergedDirectionalDynamicLights(const DynamicTriEmitParams &emit,
-                                           const std::vector<ModelTriRank> &ranked,
-                                           int32_t maxPolys,
-                                           int32_t &budget,
-                                           std::vector<EditorEmissiveLight> &outLights)
+void MergeDynamicDirectionalCandidates(const EditorMaterialEmission &emission,
+                                      std::vector<EditorEmissiveLight> &candidates)
 {
-    const EditorDynamicMeshDtalRequest &request = emit.request;
-    const size_t scanCount = std::min<size_t>(ranked.size(), 128u);
-    std::vector<EditorEmissiveLight> rawTris;
-    rawTris.reserve(scanCount);
-    std::vector<QrFloat3D> triPos(3);
-    std::vector<QrFloat2D> triUv(3);
-
-    EditorDynamicMeshDtalRequest scratchReq = request;
-    scratchReq.nextUniqueId = nullptr;
-    for (size_t t = 0; t < scanCount; t++)
-    {
-        const DynamicTriEmitParams localEmit{
-            scratchReq, emit.colorPtr, emit.gain, emit.masked, emit.innerRad, emit.outerRad,
-        };
-        AppendDynamicMeshTriangleLight(localEmit, ranked[t], triPos, triUv, rawTris);
-    }
-
+    const uint8_t kind = emission.hasGlow ? 1 : 0;
     std::vector<BrushDtalCluster> clusters;
-    clusters.reserve(rawTris.size());
-    for (size_t i = 0; i < rawTris.size(); i++)
+    clusters.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); i++)
     {
         BrushDtalCluster c;
-        InitBrushDtalCluster(rawTris[i], 0, i, c);
+        InitBrushDtalCluster(candidates[i], kind, i, c);
         clusters.push_back(std::move(c));
     }
-    MergeDirectionalBrushClusters(request.emission, nullptr, nullptr, clusters);
+    MergeDirectionalBrushClusters(emission, nullptr, nullptr, clusters);
 
-    std::vector<EditorEmissiveLight> mergedLights;
+    candidates.clear();
     for (const BrushDtalCluster &c : clusters)
     {
         if (c.active)
         {
-            mergedLights.push_back(c.light);
+            candidates.push_back(c.light);
         }
     }
-    std::stable_sort(mergedLights.begin(), mergedLights.end(),
+}
+
+std::vector<EditorEmissiveLight> CollectDynamicMeshLightCandidates(
+    const EditorDynamicMeshDtalRequest &request, const std::vector<ModelTriRank> &ranked,
+    bool masked)
+{
+    const EditorRenderSettings &settings = *request.settings;
+    const EditorMaterialParams &params = *request.params;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
+    const float globalFactor =
+        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
+    DynamicTriEmitParams emit{
+        request,
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
+        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
+        masked,
+        0.0f,
+        0.0f,
+    };
+    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
+                 emit.outerRad);
+
+    const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
+    std::vector<EditorEmissiveLight> candidates;
+    candidates.reserve(scanCount);
+    std::vector<QrFloat3D> triPos(3);
+    std::vector<QrFloat2D> triUv(3);
+    for (size_t t = 0; t < scanCount; t++)
+    {
+        AppendDynamicMeshTriangleLights(emit, ranked[t], triPos, triUv, candidates);
+    }
+    if (candidates.empty())
+    {
+        return candidates;
+    }
+
+    const bool directionalMode =
+        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
+    if (directionalMode)
+    {
+        MergeDynamicDirectionalCandidates(request.emission, candidates);
+    }
+    std::stable_sort(candidates.begin(), candidates.end(),
                      [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
                          return a.info.area > b.info.area;
                      });
+    return candidates;
+}
 
+void AppendCappedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
+                                   const std::vector<EditorEmissiveLight> &candidates,
+                                   int32_t maxPolys, int32_t &budget,
+                                   std::vector<EditorEmissiveLight> &outLights)
+{
     const int32_t take =
-        std::min<int32_t>(int32_t(mergedLights.size()), std::min(maxPolys, budget));
+        std::min<int32_t>(int32_t(candidates.size()), std::min(maxPolys, budget));
     for (int32_t t = 0; t < take; t++)
     {
-        EditorEmissiveLight item = mergedLights[size_t(t)];
+        EditorEmissiveLight item = candidates[size_t(t)];
         item.info.uniqueID = request.nextUniqueId != nullptr
                                  ? ((*request.nextUniqueId)++)
                                  : (kEditorFirstEmissiveLightUniqueID + outLights.size());
@@ -2712,50 +2858,20 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
         return;
     }
 
+    const bool masked =
+        request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
+    const EditorMaterialEmission *glowFilter =
+        (masked && request.emission.hasGlow) ? &request.emission : nullptr;
     const std::vector<ModelTriRank> ranked =
-        CollectRankedModelTriangles(*request.vertices, *request.indices);
+        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter);
     if (ranked.empty())
     {
         return;
     }
 
-    const EditorRenderSettings &settings = *request.settings;
-    const EditorMaterialParams &params = *request.params;
-    const bool masked =
-        request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
-    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
-    const float globalFactor =
-        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
-    DynamicTriEmitParams emit{
-        request,
-        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
-        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
-        masked,
-        0.0f,
-        0.0f,
-    };
-    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
-                 emit.outerRad);
-
-    const bool directionalMode =
-        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
-    if (!directionalMode)
-    {
-        std::vector<QrFloat3D> triPos(3);
-        std::vector<QrFloat2D> triUv(3);
-        const int32_t take = std::min<int32_t>(int32_t(ranked.size()), std::min(maxPolys, budget));
-        for (int32_t t = 0; t < take; t++)
-        {
-            if (AppendDynamicMeshTriangleLight(emit, ranked[size_t(t)], triPos, triUv, outLights))
-            {
-                budget--;
-            }
-        }
-    }
-    else
-    {
-        BuildMergedDirectionalDynamicLights(emit, ranked, maxPolys, budget, outLights);
-    }
+    const std::vector<EditorEmissiveLight> candidates =
+        CollectDynamicMeshLightCandidates(request, ranked, masked);
+    AppendCappedDynamicMeshLights(request, candidates, maxPolys, budget, outLights);
 
     if (request.budgetRemaining != nullptr)
     {

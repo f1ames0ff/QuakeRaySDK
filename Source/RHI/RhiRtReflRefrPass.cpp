@@ -93,15 +93,9 @@ static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 
               SET_OCCLUDER_DEPTH == 14 && PIPELINE_SET_COUNT == 15,
               "the RT set order is frozen by the engine's RT shaders");
 
-// The 24 images `RtQ2ReflectRefract.rgen` references AFTER stream S1's fix: the 23 storage images
-// the raygen writes and reads (the UAVs) and the one image it only reads (image 25, the primary's
-// `framebufPrimaryToReflRefr` scratch, an SRV at raw 149). The pre-fix blob had 39 set-1 items -
-// the fifteen same-image SRV/UAV pairs (images 0, 2, 3, 5, 7, 9, 13, 19, 26, 59, 61, 83, 87, 88,
-// 90) are gone after S1's storage-image reads and DXC's dead-stripping; the one SRV that remains
-// has no UAV of the same image. The order is not a requirement of NVRHI - a binding set's items are
-// keyed by slot - it only groups the UAVs by engine image index and puts the SRV last so the
-// post-dispatch restore list is easy to read (the code does not depend on the position: it
-// restores every entry whose isUAV is false).
+// The images `RtQ2ReflectRefract.rgen` references: storage images (the UAVs, including image 25
+// `framebufPrimaryToReflRefr` read/written to propagate bounce emission blend codes) plus the two
+// 1/3-res LF ping SRVs.
 //
 // The engine binding numbers are the identity for the UAVs (`ShFramebuffers_Bindings[index]`) and
 // `124 + index` for the sampled views (`ShFramebuffers_Sampled_Bindings[index]`), so the table
@@ -147,7 +141,7 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM,                true  }, //  90  framebufQ2FogAccum
     { FB_IMAGE_INDEX_Q2_RNG_SEED,                 true  }, // 121  framebufQ2RngSeed
     { FB_IMAGE_INDEX_Q2_CLUSTER,                  true  }, // 123  framebufQ2Cluster
-    { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,        false }, // 149  framebufPrimaryToReflRefr_Sampled
+    { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,        true  }, //  25  framebufPrimaryToReflRefr
     { FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,            true }, // 130  framebufQ2ParticleLayer
     // The two LF pings are the one third-sized pair the raygen reads by explicit texel (the traced
     // particles' ambient term), so the render-sized guard has to let them through.
@@ -1070,11 +1064,8 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     args.setDimensions(width, height, 1);
     pCommandList->dispatchRays(args);
 
-    // The SRV-only image ends the list in the read-only layout (vulkan-resource-bindings.cpp:
-    // 398-435), but the engine's framebuffer images rest in GENERAL and the next frame's primary
-    // pass writes image 25 as a storage image. Move every image that is bound as an SRV and by no
-    // UAV back to UnorderedAccess; the 23 UAV images are already there. The restore list is exactly
-    // {25}.
+    // Move any SRV-only images (currently the two 1/3-res LF ping SRVs; image 25 is bound as a UAV)
+    // back to UnorderedAccess; all UAV images are already in GENERAL.
     RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
 }
 

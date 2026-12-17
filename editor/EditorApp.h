@@ -469,6 +469,7 @@ private:
     void HandleViewportLeftRelease(const EditorEvent &event);
     void HandleMouseWheelEvent(const EditorEvent &event);
     void UpdatePreviewOrbitDrag(int32_t x, int32_t y);
+    void UpdatePreviewPanDrag(int32_t x, int32_t y);
     void HandlePreviewOrbitMouseButton(const EditorEvent &event);
     void HandleKeyEvent(const EditorEvent &event);
     bool CanDispatchCtrlShortcut(bool ctrl, bool alt) const;
@@ -1093,9 +1094,12 @@ private:
     float m_previewYaw = -0.35f;
     float m_previewPitch = 0.12f;
     float m_previewZoom = 1.0f;
+    float m_previewPan[2] = {};
     bool m_previewModelDragging = false;
+    bool m_previewPanDragging = false;
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
+    bool m_previewIsolateModel = false;
     EditorMaterialBakes m_previewMaterialBakes;
 
     // The texture browser: the request the Browse button leaves for the window, which opens on
