@@ -17335,6 +17335,189 @@ bool TestAdapterPreviewModelNormalizationInvariants()
                  "adapter normalization broke (v.position + frame.center) invariant");
 }
 
+void AppendGlowParityQuad(float x0, float y0, float x1, float y1, float z, float u0, float v0,
+                          float u1, float v1, std::vector<QrVertex> &verts,
+                          std::vector<uint32_t> &indices, std::vector<EditorSurfaceFace> &faces)
+{
+    const float px[4] = { x0, x1, x1, x0 };
+    const float py[4] = { y0, y0, y1, y1 };
+    const float u[4] = { u0, u1, u1, u0 };
+    const float v[4] = { v0, v0, v1, v1 };
+    const uint32_t base = uint32_t(verts.size());
+    for (int k = 0; k < 4; k++)
+    {
+        QrVertex q = {};
+        q.position[0] = px[k];
+        q.position[1] = py[k];
+        q.position[2] = z;
+        q.normal[2] = 1.0f;
+        q.texCoord[0] = u[k];
+        q.texCoord[1] = v[k];
+        q.packedColor = 0xFFFFFFFFu;
+        verts.push_back(q);
+    }
+    static constexpr uint32_t kTriIdx[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+    for (const auto &tri : kTriIdx)
+    {
+        EditorSurfaceFace face;
+        face.normal[2] = 1.0f;
+        face.aliasInstanceId = 1u;
+        for (uint32_t corner : tri)
+        {
+            const QrVertex &src = verts[base + corner];
+            indices.push_back(base + corner);
+            face.positions.push_back({ { src.position[0], src.position[1], src.position[2] } });
+            face.texCoords.push_back({ { src.texCoord[0], src.texCoord[1] } });
+        }
+        faces.push_back(std::move(face));
+    }
+}
+
+void AppendGlowParityDegenerateDarkTri(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices,
+                                       std::vector<EditorSurfaceFace> &faces)
+{
+    static constexpr float kTriPos[3][3] = {
+        { 0.0f, 0.0f, 0.0f },
+        { 12.0f, 0.0f, 0.0f },
+        { 0.0f, 12.0f, 0.0f },
+    };
+    const uint32_t base = uint32_t(verts.size());
+    EditorSurfaceFace face;
+    face.normal[2] = 1.0f;
+    face.aliasInstanceId = 1u;
+    for (int k = 0; k < 3; k++)
+    {
+        QrVertex q = {};
+        q.position[0] = kTriPos[k][0];
+        q.position[1] = kTriPos[k][1];
+        q.position[2] = kTriPos[k][2];
+        q.normal[2] = 1.0f;
+        q.packedColor = 0xFFFFFFFFu;
+        verts.push_back(q);
+        indices.push_back(base + uint32_t(k));
+        face.positions.push_back({ { kTriPos[k][0], kTriPos[k][1], kTriPos[k][2] } });
+        face.texCoords.push_back({ { 0.0f, 0.0f } });
+    }
+    faces.push_back(std::move(face));
+}
+
+bool VerifyDynamicVsStaticGlowMode(const std::vector<QrVertex> &verts,
+                                   const std::vector<uint32_t> &indices,
+                                   const std::vector<EditorSurfaceFace> &faces,
+                                   const EditorMaterialEmission &emission, bool projector)
+{
+    EditorScene scene;
+    EditorSurface surf;
+    surf.textureName = "models/mapobjects/mcity/bioscanner/bioscanner";
+    surf.faces = faces;
+    scene.surfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t matIdx = mats.Ensure("models/mapobjects/mcity/bioscanner/bioscanner");
+    EditorMaterialParams &params = mats.At(size_t(matIdx));
+    params.enabled = true;
+    params.luma = true;
+    params.lightBrightness = 5.08f;
+    params.lightProjector = projector;
+    params.lightFocusSoft = 20.0f;
+
+    EditorRenderSettings settings;
+    settings.truelight = 1.0f;
+    settings.modelLights = true;
+    settings.dtalModelBudget = 64;
+    settings.dtalModelMaxPolys = 8;
+
+    const QrMaterial kFakeMat = QrMaterial(42);
+    EditorDtalMaterialLookup lookup;
+    lookup.surfaceMaterial = [kFakeMat](const EditorSurface &, const EditorMaterialParams &) {
+        return kFakeMat;
+    };
+    lookup.materialEmission = [emission](QrMaterial) { return emission; };
+
+    EditorDtalBuildResult staticOut;
+    BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, staticOut);
+
+    int32_t budget = settings.dtalModelBudget;
+    uint64_t nextId = kEditorFirstEmissiveLightUniqueID;
+    EditorDynamicMeshDtalRequest req;
+    req.settings = &settings;
+    req.params = &params;
+    req.lightMaterial = kFakeMat;
+    req.emission = emission;
+    req.vertices = &verts;
+    req.indices = &indices;
+    req.cluster = 1u;
+    req.budgetRemaining = &budget;
+    req.nextUniqueId = &nextId;
+
+    std::vector<EditorEmissiveLight> dynamicOut;
+    BuildEditorDynamicMeshAreaLights(req, dynamicOut);
+
+    if (!Check(!staticOut.emissiveLights.empty() &&
+                   dynamicOut.size() == staticOut.emissiveLights.size(),
+               projector ? "directional dynamic mesh DTAL count must match static glow-clipped count"
+                         : "non-directional dynamic mesh DTAL count must match static glow-clipped count"))
+    {
+        return false;
+    }
+    if (projector && !Check(dynamicOut.size() == 1u,
+                            "directional dynamic mesh slit must merge into 1 area light"))
+    {
+        return false;
+    }
+
+    float staticArea = 0.0f;
+    float dynamicArea = 0.0f;
+    float staticPower = 0.0f;
+    float dynamicPower = 0.0f;
+    for (size_t i = 0; i < dynamicOut.size(); i++)
+    {
+        staticArea += staticOut.emissiveLights[i].info.area;
+        dynamicArea += dynamicOut[i].info.area;
+        staticPower += staticOut.emissiveLights[i].power;
+        dynamicPower += dynamicOut[i].power;
+        if (!Check(Near(dynamicOut[i].info.meanEmiss, emission.glowMean, 1e-5f),
+                   "dynamic mesh DTAL must preserve emission.glowMean after glow clipping"))
+        {
+            return false;
+        }
+    }
+    return Check(Near(dynamicArea, 1.2f, 1e-3f) && Near(dynamicArea, staticArea, 1e-3f) &&
+                     Near(dynamicPower, staticPower, 1e-3f),
+                 "dynamic mesh DTAL area/power must match clipped static slit rather than dark housing");
+}
+
+bool TestDynamicMeshDtalGlowClippingParity()
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+    std::vector<EditorSurfaceFace> faces;
+    // Large dark housing quad (3600 sq units) in non-glow UV region [0, 0.5], degenerate black-UV
+    // triangle, and small 4x1 emissive slit quad overlapping glow box [0.80, 0.90] x [0.82, 0.88].
+    AppendGlowParityQuad(0.0f, 0.0f, 60.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, verts, indices,
+                         faces);
+    AppendGlowParityDegenerateDarkTri(verts, indices, faces);
+    AppendGlowParityQuad(28.0f, 28.0f, 32.0f, 29.0f, 0.1f, 0.75f, 0.80f, 0.95f, 0.90f, verts,
+                         indices, faces);
+
+    EditorMaterialEmission emission;
+    emission.valid = true;
+    emission.hasGlow = true;
+    emission.glowUvMin[0] = 0.80f;
+    emission.glowUvMin[1] = 0.82f;
+    emission.glowUvMax[0] = 0.90f;
+    emission.glowUvMax[1] = 0.88f;
+    emission.glowMean = 0.65f;
+    emission.mean = 0.01f;
+    emission.meanBase = 0.01f;
+    emission.color[0] = 1.0f;
+    emission.color[1] = 0.05f;
+    emission.color[2] = 0.05f;
+
+    return VerifyDynamicVsStaticGlowMode(verts, indices, faces, emission, true) &&
+           VerifyDynamicVsStaticGlowMode(verts, indices, faces, emission, false);
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -17453,6 +17636,7 @@ constexpr TestFn kTests[] = {
     TestMaterialDocumentIndexedLookup,
     TestGuiComboFilteredVirtualizationAndListFilteredTenRows,
     TestAdapterPreviewModelNormalizationInvariants,
+    TestDynamicMeshDtalGlowClippingParity,
 };
 
 } // namespace

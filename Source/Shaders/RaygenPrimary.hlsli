@@ -651,7 +651,8 @@ void main()
 
 
 
-    const uint3 primaryToReflRefrBuf        = framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).rgb;
+    const uint4 primaryToReflRefrRaw        = framebufPrimaryToReflRefr.Load(pix);
+    const uint3 primaryToReflRefrBuf        = primaryToReflRefrRaw.rgb;
     ShHitInfo h;
     h.albedo                                = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
     h.hitPosition                           = framebufSurfacePosition_Sampled.Load(int3(pix, 0)).xyz;
@@ -665,6 +666,8 @@ void main()
     float         motionDepthLinearCurToPrev = motionBuf.b;
     float         firstHitDepthLinear        = framebufDepthWorld_Sampled.Load(int3(pix, 0)).r;
     float3        screenEmission            = texelFetchScreenEmisRT(getRegularPixFromCheckerboardPix(pix));
+    uint          pathEmisBlendCode         = primaryToReflRefrRaw.a;
+    float         pathEmisBestLum           = getLuminance(screenEmission);
     float3        acidFog                   = texelFetchAcidFogRT(getRegularPixFromCheckerboardPix(pix));
     float3        throughput                = framebufThroughput_Sampled.Load(int3(pix, 0)).rgb;
     ShPayload currentPayload;
@@ -867,7 +870,14 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
+        const float3 segEmission = (h.albedo * emis + h.vertexEmission) * throughput;
+        screenEmission += segEmission;
+        const float segEmisLum = getLuminance(segEmission);
+        if (emisBlendCode != 0u && (pathEmisBlendCode == 0u || segEmisLum >= pathEmisBestLum))
+        {
+            pathEmisBlendCode = emisBlendCode;
+            pathEmisBestLum = max(pathEmisBestLum, segEmisLum);
+        }
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 
@@ -892,6 +902,7 @@ void main()
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
+    framebufPrimaryToReflRefr[pix]          = uint4(primaryToReflRefrBuf, pathEmisBlendCode);
     framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     const float q2HalfConeAngle = framebufQ2BounceThroughput_Sampled.Load(int3(pix, 0)).w;
@@ -952,7 +963,8 @@ void main()
         return;
     }
 
-    const uint3 primaryToReflRefrBuf = framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).rgb;
+    const uint4 primaryToReflRefrRaw = framebufPrimaryToReflRefr.Load(pix);
+    const uint3 primaryToReflRefrBuf = primaryToReflRefrRaw.rgb;
 
 
     if (globalUniform.reflRefrEarlyOut != 0u)
@@ -986,6 +998,8 @@ void main()
     float         motionDepthLinearCurToPrev = motionBuf.b;
     const float   firstHitDepthLinear     = framebufDepthWorld.Load(pix).r;
     float3        screenEmission          = decodeE5B9G9R9(framebufScreenEmisRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
+    uint          pathEmisBlendCode       = primaryToReflRefrRaw.a;
+    float         pathEmisBestLum         = getLuminance(screenEmission);
     float3        acidFog                 = decodeE5B9G9R9(framebufAcidFogRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
     float3        throughput              = framebufThroughput.Load(pix).rgb;
     ShPayload currentPayload;
@@ -1918,7 +1932,14 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
+        const float3 segEmission = (h.albedo * emis + h.vertexEmission) * throughput;
+        screenEmission += segEmission;
+        const float segEmisLum = getLuminance(segEmission);
+        if (emisBlendCode != 0u && (pathEmisBlendCode == 0u || segEmisLum >= pathEmisBestLum))
+        {
+            pathEmisBlendCode = emisBlendCode;
+            pathEmisBestLum = max(pathEmisBestLum, segEmisLum);
+        }
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 
@@ -1961,6 +1982,7 @@ void main()
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
+    framebufPrimaryToReflRefr[pix]          = uint4(primaryToReflRefrBuf, pathEmisBlendCode);
     framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,

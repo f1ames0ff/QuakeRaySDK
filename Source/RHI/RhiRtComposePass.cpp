@@ -519,7 +519,7 @@ constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
     { FB_IMAGE_INDEX_DEPTH_NDC, true, false },
 };
 
-constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 7;
+constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 9;
 constexpr ComposeBinding PREPARE_HDR_BINDINGS[PREPARE_HDR_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_FINAL,                 true, false },
@@ -529,6 +529,8 @@ constexpr ComposeBinding PREPARE_HDR_BINDINGS[PREPARE_HDR_BINDING_COUNT] =
     { FB_IMAGE_INDEX_SCREEN_EMISSION,       false, false },
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED,     false, false },
     { FB_IMAGE_INDEX_Q2_GLASS_FILTER,       false, false },
+    { FB_IMAGE_INDEX_Q2_COLOR,              false, false },
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,       false, false },
 };
 
 constexpr uint32_t GLASS_BLUR_BINDING_COUNT = 10;
