@@ -58,6 +58,15 @@ enum PbrFusionTarget
     kPbrTargetGloss = 2,
 };
 
+enum class PbrMapSource : uint8_t
+{
+    None = 0,
+    LocalGguf = 1,
+    DerivedFromHeight = 2,
+    SynthesizedLocal = 3,
+    CloudGemini = 4,
+};
+
 struct CachedBilateralField
 {
     std::vector<float> values;
@@ -82,9 +91,14 @@ struct AiTabData
     uint32_t resultWidth = 0;
     uint32_t resultHeight = 0;
     std::vector<float> rawHeight;
+    uint32_t rawHeightW = 0;
+    uint32_t rawHeightH = 0;
     CachedBilateralField heightSmoothCache;
     CachedBilateralField normalSmoothCache;
     std::vector<uint8_t> rawColorRgba;
+    std::vector<uint8_t> cloudNormalRgba;
+    uint32_t cloudNormalW = 0;
+    uint32_t cloudNormalH = 0;
     std::vector<uint8_t> cloudGlossRgba;
     uint32_t cloudGlossW = 0;
     uint32_t cloudGlossH = 0;
@@ -96,6 +110,10 @@ struct AiTabData
     uint32_t displayPreviewWidth = 0;
     uint32_t displayPreviewHeight = 0;
     QrMaterial resultPreviewMat = QR_NO_MATERIAL;
+
+    PbrMapSource heightSource = PbrMapSource::None;
+    PbrMapSource normalSource = PbrMapSource::None;
+    PbrMapSource glossSource = PbrMapSource::None;
 
     uint8_t generatedCardinalMask = 0;
     std::array<EditorAiStripOutput, 4> refStrips;
@@ -117,6 +135,9 @@ struct AiTabData
     bool pbrSeamless = true;
     bool useUpscaledDiffuse = true;
     bool useDelitDiffuse = true;
+    bool pbrGenerateHeight = true;
+    bool pbrGenerateNormals = true;
+    bool pbrGenerateGloss = true;
     bool generatedWithoutReference = false;
     int pbrTarget = kPbrTargetHeight;
 };
@@ -168,6 +189,9 @@ struct EditorAiDialogState
     EditorAiLocalConfig localConfig;
     std::string configStatus;
     char promptBuf[2048] = {};
+    char heightPromptBuf[2048] = {};
+    char normalPromptBuf[2048] = {};
+    char glossPromptBuf[2048] = {};
     int32_t selectedPreset = 0;
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
     bool useReference = true;
@@ -179,6 +203,7 @@ struct EditorAiDialogState
     std::array<AiTabData, kTabCount> tabs;
 
     int workerTargetTab = kTabPbrFusion;
+    EditorAiProvider workerProvider = EditorAiProvider::LocalGguf;
     bool workerUsedReference = true;
     bool generating = false;
     std::atomic<bool> cancelRequested{ false };
@@ -196,7 +221,7 @@ struct EditorAiDialogState
     EditorAiBackend downloadBackend = EditorAiBackend::PbrFusion4;
 
     std::mutex workerMutex;
-    EditorAiInferenceResult workerOutput;
+    EditorAiBatchResult workerOutput;
     mutable std::mutex progressMutex;
     int32_t progressPercent = 0;
     std::string progressStage;
@@ -1039,34 +1064,54 @@ void BuildPbrFusionHeightAndNormals(const EditorAiDialogState &state, uint32_t t
                                     const std::vector<uint8_t> &srcDiffuse, AiTabData &tab)
 {
     const size_t pixels = size_t(texW) * size_t(texH);
-    if (tab.rawHeight.size() != pixels)
-    {
-        tab.finalHeightRgba.clear();
-        tab.finalNormalRgba.clear();
-        return;
-    }
-
     bool wrapX = false;
     bool wrapY = false;
     ResolveEditorAiSeamlessAxesMask(tab.pbrSeamless, tab.generatedCardinalMask, wrapX, wrapY);
 
-    EnsureCachedBilateralSmooth(tab.rawHeight, texW, texH, tab.pbrHeight.smooth, wrapX, wrapY,
-                                tab.heightSmoothCache);
-    std::vector<float> adjHeight;
-    const PbrHeightBuildInput hIn{
-        texW,
-        texH,
-        wrapX,
-        wrapY,
-        tab.pbrHeight.intensityBlend,
-        tab.pbrHeight.invert,
-        tab.pbrHeight.tone,
-        tab.matchRefTone && tab.heightCalib.valid,
-        true,
-        tab.heightCalib,
-    };
-    BuildCalibratedPbrHeightField(tab.heightSmoothCache.values, srcDiffuse, hIn, adjHeight,
-                                  tab.finalHeightRgba);
+    const bool hasRawHeight = (tab.rawHeight.size() == pixels && pixels > 0u);
+    if (hasRawHeight)
+    {
+        EnsureCachedBilateralSmooth(tab.rawHeight, texW, texH, tab.pbrHeight.smooth, wrapX, wrapY,
+                                    tab.heightSmoothCache);
+        std::vector<float> adjHeight;
+        const PbrHeightBuildInput hIn{
+            texW,
+            texH,
+            wrapX,
+            wrapY,
+            tab.pbrHeight.intensityBlend,
+            tab.pbrHeight.invert,
+            tab.pbrHeight.tone,
+            tab.matchRefTone && tab.heightCalib.valid,
+            true,
+            tab.heightCalib,
+        };
+        BuildCalibratedPbrHeightField(tab.heightSmoothCache.values, srcDiffuse, hIn, adjHeight,
+                                      tab.finalHeightRgba);
+    }
+    else
+    {
+        tab.finalHeightRgba.clear();
+        tab.heightSource = PbrMapSource::None;
+    }
+
+    const bool hasCloudNormal = (tab.cloudNormalW == texW && tab.cloudNormalH == texH &&
+                                 tab.cloudNormalRgba.size() == pixels * 4u && pixels > 0u);
+    if (hasCloudNormal)
+    {
+        ApplyEditorNormalPostProcessAxes(
+            { tab.cloudNormalRgba, texW, texH, &srcDiffuse, wrapX, wrapY, tab.pbrNormal },
+            tab.finalNormalRgba);
+        tab.normalSource = PbrMapSource::CloudGemini;
+        return;
+    }
+
+    if (!hasRawHeight)
+    {
+        tab.finalNormalRgba.clear();
+        tab.normalSource = PbrMapSource::None;
+        return;
+    }
 
     EnsureCachedBilateralSmooth(tab.rawHeight, texW, texH, tab.pbrNormal.smooth, wrapX, wrapY,
                                 tab.normalSmoothCache);
@@ -1093,16 +1138,21 @@ void BuildPbrFusionHeightAndNormals(const EditorAiDialogState &state, uint32_t t
     PopulateSeamRefBordersForNormals(state, tab, texW, texH, normCfg.seamBorders);
     BuildEditorNormalMapFromHeight(normAdjHeight, texW, texH, &srcDiffuse, normCfg,
                                    tab.finalNormalRgba);
+    tab.normalSource = PbrMapSource::DerivedFromHeight;
 }
 
 void BuildPbrFusionGlossRgba(const EditorAiDialogState &state, uint32_t texW, uint32_t texH,
                              const std::vector<uint8_t> &srcDiffuse, AiTabData &tab)
 {
+    const size_t pixels = size_t(texW) * size_t(texH);
+    const bool hasCloudGloss = (tab.cloudGlossW == texW && tab.cloudGlossH == texH &&
+                                tab.cloudGlossRgba.size() == pixels * 4u && pixels > 0u);
     PbrGlossSourceBuffers sources;
     PopulatePbrGlossSourceBuffers(state, tab, srcDiffuse, sources);
     if (sources.target == nullptr)
     {
         tab.finalGlossRgba.clear();
+        tab.glossSource = PbrMapSource::None;
         return;
     }
 
@@ -1118,6 +1168,7 @@ void BuildPbrFusionGlossRgba(const EditorAiDialogState &state, uint32_t texW, ui
         ApplyEditorToneCalibrationToField(tab.glossCalib, glossField);
         BuildEditorHeightPreviewRgba(glossField, texW, texH, false, tab.finalGlossRgba);
     }
+    tab.glossSource = hasCloudGloss ? PbrMapSource::CloudGemini : PbrMapSource::SynthesizedLocal;
 }
 
 void FinalizeDisplayPreviewAndGpuMat(QrInstance instance, EditorAiDialogState &state, int tabIdx,
@@ -1404,6 +1455,9 @@ void CaptureDialogParamsFromState(const EditorAiDialogState &state, EditorAiDial
     const std::vector<EditorAiPromptPreset> &presets = GetEditorAiPromptPresets();
     const size_t presetIdx = size_t(std::clamp(state.selectedPreset, 0, int(presets.size()) - 1));
     outSaved.prompt = state.promptBuf;
+    outSaved.heightPrompt = state.heightPromptBuf;
+    outSaved.normalPrompt = state.normalPromptBuf;
+    outSaved.glossPrompt = state.glossPromptBuf;
     outSaved.presetId = presets[presetIdx].id;
     outSaved.textureStyle = state.textureStyle;
     outSaved.useReference = state.useReference;
@@ -1414,6 +1468,9 @@ void CaptureDialogParamsFromState(const EditorAiDialogState &state, EditorAiDial
     outSaved.pbrSeamless = pbr.pbrSeamless;
     outSaved.pbrUseUpscaled = pbr.useUpscaledDiffuse;
     outSaved.pbrUseDelit = pbr.useDelitDiffuse;
+    outSaved.pbrGenerateHeight = pbr.pbrGenerateHeight;
+    outSaved.pbrGenerateNormals = pbr.pbrGenerateNormals;
+    outSaved.pbrGenerateGloss = pbr.pbrGenerateGloss;
     outSaved.pbrHeight = pbr.pbrHeight;
     outSaved.pbrNormal = pbr.pbrNormal;
     outSaved.pbrGloss = pbr.pbrGloss;
@@ -1429,6 +1486,12 @@ void PersistDialogParamsQuietly(EditorAiDialogState &state)
 void ApplySavedDialogParamsToState(const EditorAiDialogSavedParams &saved, EditorAiDialogState &state)
 {
     std::snprintf(state.promptBuf, sizeof(state.promptBuf), "%s", saved.prompt.c_str());
+    std::snprintf(state.heightPromptBuf, sizeof(state.heightPromptBuf), "%s",
+                  saved.heightPrompt.c_str());
+    std::snprintf(state.normalPromptBuf, sizeof(state.normalPromptBuf), "%s",
+                  saved.normalPrompt.c_str());
+    std::snprintf(state.glossPromptBuf, sizeof(state.glossPromptBuf), "%s",
+                  saved.glossPrompt.c_str());
     state.selectedPreset = 0;
     const std::vector<EditorAiPromptPreset> &presets = GetEditorAiPromptPresets();
     for (size_t i = 0; i < presets.size(); i++)
@@ -1448,6 +1511,9 @@ void ApplySavedDialogParamsToState(const EditorAiDialogSavedParams &saved, Edito
     pbr.pbrSeamless = saved.pbrSeamless;
     pbr.useUpscaledDiffuse = saved.pbrUseUpscaled;
     pbr.useDelitDiffuse = saved.pbrUseDelit;
+    pbr.pbrGenerateHeight = saved.pbrGenerateHeight;
+    pbr.pbrGenerateNormals = saved.pbrGenerateNormals;
+    pbr.pbrGenerateGloss = saved.pbrGenerateGloss;
     pbr.pbrHeight = saved.pbrHeight;
     pbr.pbrNormal = saved.pbrNormal;
     pbr.pbrGloss = saved.pbrGloss;
@@ -1503,38 +1569,19 @@ bool CheckTabModelAndRuntimeReady(const EditorAiDialogState &state, int tabIdx,
     return true;
 }
 
-void LaunchGenerationWorker(EditorAiDialogState &state)
+EditorAiInferenceRequest BuildBaseInferenceRequestForTab(EditorAiDialogState &state, int tabIdx,
+                                                        EditorAiProvider provider,
+                                                        const std::string &effectiveKey)
 {
-    JoinAiWorkerIfRunning(state, true);
-    JoinAiDownloadIfRunning(state, true);
-    state.errorMessage.clear();
-
-    const int tabIdx = state.activeTab;
     const AiTabData &tab = state.tabs[size_t(tabIdx)];
-    const EditorAiProvider provider = EffectiveProviderForTab(state, tabIdx);
-    const std::string effectiveKey = ResolveEffectiveGeminiApiKey(state.localConfig);
-    if (provider == EditorAiProvider::GeminiApi && effectiveKey.empty())
-    {
-        state.errorMessage =
-            "Missing Gemini API key. Configure it in System -> AI Providers -> Google Gemini (or set GEMINI_API_KEY).";
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(state.progressMutex);
-        state.progressPercent = 0;
-        state.progressStage = (provider == EditorAiProvider::GeminiApi) ? "Preparing Gemini API..."
-                                                                        : "Starting AI worker...";
-    }
-
-    PersistDialogParamsQuietly(state);
-
     const bool effectiveUseRef = !IsTabGeneratingWithoutReference(state, tabIdx);
     SelectedSourceInfo srcInfo;
     EditorAiInferenceRequest req;
     req.provider = provider;
     req.backend = ActiveBackendForTab(state, tabIdx);
-    req.mapKind = TargetMapKindForTab(state, tabIdx);
+    req.mapKind = (tabIdx == kTabPbrFusion && provider == EditorAiProvider::LocalGguf)
+                      ? EditorAiMapKind::Height
+                      : TargetMapKindForTab(state, tabIdx);
     req.useReference = effectiveUseRef;
     state.workerUsedReference = effectiveUseRef;
     if (effectiveUseRef)
@@ -1581,26 +1628,98 @@ void LaunchGenerationWorker(EditorAiDialogState &state)
             (tabIdx == kTabUpscale && effectiveUseRef && state.bridgeCenterFromNeighbors &&
              HasAnyCardinalNeighborDiffuse(state));
     }
-    req.progressCb = [&state](int32_t pct, const std::string &stage) {
+    return req;
+}
+
+std::vector<EditorAiInferenceRequest> BuildPbrCloudBatchRequests(
+    const EditorAiDialogState &state, const EditorAiInferenceRequest &baseReq)
+{
+    const AiTabData &pbr = state.tabs[kTabPbrFusion];
+    std::vector<EditorAiInferenceRequest> out;
+    auto pushPass = [&](bool enabled, EditorAiMapKind kind, const char *promptBuf, float preSmooth) {
+        if (!enabled)
+        {
+            return;
+        }
+        EditorAiInferenceRequest pass = baseReq;
+        pass.mapKind = kind;
+        pass.mapPrompt = promptBuf;
+        pass.preSmooth = preSmooth;
+        out.push_back(std::move(pass));
+    };
+    pushPass(pbr.pbrGenerateHeight, EditorAiMapKind::Height, state.heightPromptBuf,
+             pbr.pbrHeight.preSmooth);
+    pushPass(pbr.pbrGenerateNormals, EditorAiMapKind::Normals, state.normalPromptBuf,
+             pbr.pbrNormal.preSmooth);
+    pushPass(pbr.pbrGenerateGloss, EditorAiMapKind::Gloss, state.glossPromptBuf,
+             pbr.pbrGloss.preSmooth);
+    return out;
+}
+
+void LaunchGenerationWorker(EditorAiDialogState &state)
+{
+    JoinAiWorkerIfRunning(state, true);
+    JoinAiDownloadIfRunning(state, true);
+    state.errorMessage.clear();
+
+    const int tabIdx = state.activeTab;
+    const EditorAiProvider provider = EffectiveProviderForTab(state, tabIdx);
+    const std::string effectiveKey = ResolveEffectiveGeminiApiKey(state.localConfig);
+    if (provider == EditorAiProvider::GeminiApi && effectiveKey.empty())
+    {
+        state.errorMessage =
+            "Missing Gemini API key. Configure it in System -> AI Providers -> Google Gemini (or set GEMINI_API_KEY).";
+        return;
+    }
+
+    PersistDialogParamsQuietly(state);
+    EditorAiInferenceRequest baseReq =
+        BuildBaseInferenceRequestForTab(state, tabIdx, provider, effectiveKey);
+    std::vector<EditorAiInferenceRequest> batchReqs;
+    if (tabIdx == kTabPbrFusion && provider == EditorAiProvider::GeminiApi)
+    {
+        batchReqs = BuildPbrCloudBatchRequests(state, baseReq);
+        if (batchReqs.empty())
+        {
+            state.errorMessage = "Select at least one map (Height, Normals, or Gloss) to generate.";
+            return;
+        }
+    }
+    else
+    {
+        batchReqs.push_back(std::move(baseReq));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state.progressMutex);
+        state.progressPercent = 0;
+        state.progressStage = (provider == EditorAiProvider::GeminiApi) ? "Preparing Gemini API..."
+                                                                        : "Starting AI worker...";
+    }
+
+    EditorAiProgressCallback progressCb = [&state](int32_t pct, const std::string &stage) {
         std::lock_guard<std::mutex> lock(state.progressMutex);
         state.progressPercent = std::clamp(pct, 0, 100);
         state.progressStage = stage;
     };
 
     state.workerTargetTab = tabIdx;
+    state.workerProvider = provider;
     state.generating = true;
     state.cancelRequested.store(false, std::memory_order_relaxed);
     state.workerDone.store(false, std::memory_order_relaxed);
     state.generateStart = std::chrono::steady_clock::now();
 
-    state.workerThread = std::thread([&state, req = std::move(req)]() {
-        EditorAiInferenceResult res = RunEditorAiTextureInference(req, &state.cancelRequested);
-        {
-            std::lock_guard<std::mutex> lock(state.workerMutex);
-            state.workerOutput = std::move(res);
-        }
-        state.workerDone.store(true, std::memory_order_release);
-    });
+    state.workerThread = std::thread(
+        [&state, batchReqs = std::move(batchReqs), progressCb = std::move(progressCb)]() {
+            EditorAiBatchResult res =
+                RunEditorAiInferenceBatch(batchReqs, progressCb, &state.cancelRequested);
+            {
+                std::lock_guard<std::mutex> lock(state.workerMutex);
+                state.workerOutput = std::move(res);
+            }
+            state.workerDone.store(true, std::memory_order_release);
+        });
 }
 
 void LaunchModelDownloadWorker(EditorAiDialogState &state)
@@ -1712,7 +1831,9 @@ AiFormGrid ComputeAiFormGrid()
     g.colGap = std::round(16.0f * scale);
     g.halfW = std::max(180.0f * scale, (g.availW - g.colGap) * 0.5f);
     const float minTextW = std::max({
-        ImGui::CalcTextSize("Material Prompt").x,
+        ImGui::CalcTextSize("Texture Prompt").x,
+        ImGui::CalcTextSize("Normals Prompt").x,
+        ImGui::CalcTextSize("Preview / Apply").x,
         ImGui::CalcTextSize("Bias / Threshold").x,
         ImGui::CalcTextSize("Delight Strength").x,
     });
@@ -2020,7 +2141,10 @@ void DrawPbrSourceAndTargetRows(QrInstance instance, EditorAiDialogState &state,
         }
     }
 
-    DrawFormFieldLabel(g, g.startX, "Apply to");
+    DrawFormFieldLabel(
+        g, g.startX, "Preview / Apply",
+        "Switches which map is previewed, adjusted by the sliders below, and written by the "
+        "single-slot Apply button. Does NOT change which maps Gemini generates.");
     static constexpr const char *kPbrTargetLabels[] = {
         "Height",
         "Normals",
@@ -2188,7 +2312,103 @@ void DrawGeminiPromptStatusHints(const EditorAiDialogState &state, const AiFormG
     }
 }
 
-void DrawGeminiPromptControls(EditorAiDialogState &state, const AiFormGrid &g)
+void ClearPixelArtPresetPromptsIfMatched(EditorAiDialogState &state,
+                                           const std::vector<EditorAiPromptPreset> &presets)
+{
+    const size_t selIdx = size_t(std::clamp(state.selectedPreset, 0, int(presets.size()) - 1));
+    bool clearPixelPrompt = presets[selIdx].preservePixelArt;
+    for (const EditorAiPromptPreset &p : presets)
+    {
+        if (p.preservePixelArt &&
+            (std::strcmp(state.promptBuf, p.prompt) == 0 ||
+             std::strcmp(state.heightPromptBuf, p.heightPrompt) == 0 ||
+             std::strcmp(state.normalPromptBuf, p.normalPrompt) == 0 ||
+             std::strcmp(state.glossPromptBuf, p.glossPrompt) == 0))
+        {
+            clearPixelPrompt = true;
+        }
+    }
+    if (!clearPixelPrompt)
+    {
+        return;
+    }
+    state.selectedPreset = 0;
+    state.promptBuf[0] = '\0';
+    state.heightPromptBuf[0] = '\0';
+    state.normalPromptBuf[0] = '\0';
+    state.glossPromptBuf[0] = '\0';
+}
+
+bool DrawGeminiPromptMultilineRow(const AiFormGrid &g, const char *label, const char *id,
+                                 const char *tooltip, char *buf, size_t bufSize, float height)
+{
+    DrawFormFieldLabel(g, g.startX, label, tooltip);
+    ImGui::InputTextMultiline(id, buf, bufSize, ImVec2(g.fullCtrlW, height));
+    return ImGui::IsItemDeactivatedAfterEdit();
+}
+
+void DrawGeminiPbrTargetsAndPrompts(EditorAiDialogState &state, const AiFormGrid &g)
+{
+    AiTabData &pbr = state.tabs[kTabPbrFusion];
+    DrawFormFieldLabel(
+        g, g.startX, "Generate",
+        "Choose which PBR maps Gemini generates when clicking Generate / Regenerate. Unchecked "
+        "maps keep prior Gemini output or fall back to local derivation.");
+    bool genChanged = false;
+    genChanged |= ImGui::Checkbox("Height##pbr_gen_h", &pbr.pbrGenerateHeight);
+    ImGui::SameLine();
+    genChanged |= ImGui::Checkbox("Normals##pbr_gen_n", &pbr.pbrGenerateNormals);
+    ImGui::SameLine();
+    genChanged |= ImGui::Checkbox("Gloss##pbr_gen_g", &pbr.pbrGenerateGloss);
+    if (genChanged)
+    {
+        PersistDialogParamsQuietly(state);
+    }
+
+    if (!pbr.pbrGenerateHeight && !pbr.pbrGenerateNormals && !pbr.pbrGenerateGloss)
+    {
+        ImGui::SetCursorPosX(g.startX + g.labelW);
+        ImGui::PushTextWrapPos(g.startX + g.availW);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.28f, 1.0f));
+        ImGui::TextUnformatted("Select at least one map to generate.");
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    const float mapPromptH = ImGui::GetFrameHeight() * 1.9f;
+    bool edited = false;
+    if (pbr.pbrGenerateHeight)
+    {
+        edited |= DrawGeminiPromptMultilineRow(
+            g, "Height Prompt", "##gemini_height_prompt",
+            "Extra height/displacement instructions (e.g., flat plates, deep seams, raised "
+            "bolts). Combined with Texture Prompt.",
+            state.heightPromptBuf, sizeof(state.heightPromptBuf), mapPromptH);
+    }
+    if (pbr.pbrGenerateNormals)
+    {
+        edited |= DrawGeminiPromptMultilineRow(
+            g, "Normals Prompt", "##gemini_normal_prompt",
+            "Extra tangent-space normal instructions (e.g., sharp 45-degree bevels, brushed "
+            "grain, neutral flat plates). Combined with Texture Prompt.",
+            state.normalPromptBuf, sizeof(state.normalPromptBuf), mapPromptH);
+    }
+    if (pbr.pbrGenerateGloss)
+    {
+        edited |= DrawGeminiPromptMultilineRow(
+            g, "Gloss Prompt", "##gemini_gloss_prompt",
+            "Extra gloss/smoothness instructions (e.g., matte rough rust and paint, bright "
+            "polished metal edges). Combined with Texture Prompt.",
+            state.glossPromptBuf, sizeof(state.glossPromptBuf), mapPromptH);
+    }
+    if (edited)
+    {
+        PersistDialogParamsQuietly(state);
+    }
+}
+
+void DrawGeminiPromptControls(EditorAiDialogState &state, int tabIdx, const AiFormGrid &g)
 {
     const std::vector<EditorAiPromptPreset> &presets = GetEditorAiPromptPresets();
     std::vector<const char *> labels;
@@ -2204,6 +2424,12 @@ void DrawGeminiPromptControls(EditorAiDialogState &state, const AiFormGrid &g)
     {
         const size_t idx = size_t(std::clamp(state.selectedPreset, 0, int(presets.size()) - 1));
         std::snprintf(state.promptBuf, sizeof(state.promptBuf), "%s", presets[idx].prompt);
+        std::snprintf(state.heightPromptBuf, sizeof(state.heightPromptBuf), "%s",
+                      presets[idx].heightPrompt);
+        std::snprintf(state.normalPromptBuf, sizeof(state.normalPromptBuf), "%s",
+                      presets[idx].normalPrompt);
+        std::snprintf(state.glossPromptBuf, sizeof(state.glossPromptBuf), "%s",
+                      presets[idx].glossPrompt);
         state.textureStyle = presets[idx].defaultStyle;
         PersistDialogParamsQuietly(state);
     }
@@ -2240,34 +2466,24 @@ void DrawGeminiPromptControls(EditorAiDialogState &state, const AiFormGrid &g)
         state.textureStyle = kStyles[size_t(std::clamp(styleIdx, 0, int(kStyles.size()) - 1))];
         if (state.textureStyle != EditorAiTextureStyle::PixelArt)
         {
-            const size_t selIdx =
-                size_t(std::clamp(state.selectedPreset, 0, int(presets.size()) - 1));
-            bool clearPixelPrompt = presets[selIdx].preservePixelArt;
-            for (const EditorAiPromptPreset &p : presets)
-            {
-                if (p.preservePixelArt && std::strcmp(state.promptBuf, p.prompt) == 0)
-                {
-                    clearPixelPrompt = true;
-                }
-            }
-            if (clearPixelPrompt)
-            {
-                state.selectedPreset = 0;
-                state.promptBuf[0] = '\0';
-            }
+            ClearPixelArtPresetPromptsIfMatched(state, presets);
         }
         PersistDialogParamsQuietly(state);
     }
 
-    DrawFormFieldLabel(
-        g, g.startX, "Material Prompt",
-        "Describe surface materials (e.g., flat plates, matte recessed rust, polished metal edges).");
-    const float promptH = ImGui::GetFrameHeight() * 2.5f;
-    ImGui::InputTextMultiline("##gemini_prompt", state.promptBuf, sizeof(state.promptBuf),
-                              ImVec2(g.fullCtrlW, promptH));
-    if (ImGui::IsItemDeactivatedAfterEdit())
+    const float promptH = ImGui::GetFrameHeight() * 2.2f;
+    if (DrawGeminiPromptMultilineRow(
+            g, "Texture Prompt", "##gemini_prompt",
+            "Shared description of what this texture depicts (material, structure, paint, wear). "
+            "Sent to Gemini for Upscale/Generate and all enabled PBR maps.",
+            state.promptBuf, sizeof(state.promptBuf), promptH))
     {
         PersistDialogParamsQuietly(state);
+    }
+
+    if (tabIdx == kTabPbrFusion)
+    {
+        DrawGeminiPbrTargetsAndPrompts(state, g);
     }
 
     DrawGeminiPromptStatusHints(state, g);
@@ -2945,7 +3161,7 @@ void DrawTabConfigBar(QrInstance instance, EditorAiDialogState &state, int tabId
     else
     {
         DrawGeminiModelAndSizeRow(state, g);
-        DrawGeminiPromptControls(state, g);
+        DrawGeminiPromptControls(state, tabIdx, g);
     }
     if (TabSupportsCloudProvider(tabIdx))
     {
@@ -3093,8 +3309,78 @@ void FormatLeftPreviewHeader(const EditorAiDialogState &state, int tabIdx, uint3
     std::snprintf(outBuf, outBufSize, "%s (%ux%u)", DescribeLeftPreviewHeader(state), leftW, leftH);
 }
 
-void FormatRightPreviewHeader(const AiTabData &tab, char *outBuf, size_t outBufSize)
+const char *PbrMapSourceLabel(PbrMapSource src)
 {
+    switch (src)
+    {
+    case PbrMapSource::LocalGguf:
+        return "Local GGUF";
+    case PbrMapSource::DerivedFromHeight:
+        return "Derived from Height";
+    case PbrMapSource::SynthesizedLocal:
+        return "Local fallback";
+    case PbrMapSource::CloudGemini:
+        return "Gemini";
+    case PbrMapSource::None:
+    default:
+        return "Not generated";
+    }
+}
+
+ImVec4 PbrMapSourceColor(PbrMapSource src)
+{
+    switch (src)
+    {
+    case PbrMapSource::CloudGemini:
+        return ImVec4(0.45f, 0.90f, 0.52f, 1.0f);
+    case PbrMapSource::LocalGguf:
+        return ImVec4(0.55f, 0.84f, 0.98f, 1.0f);
+    case PbrMapSource::DerivedFromHeight:
+    case PbrMapSource::SynthesizedLocal:
+        return ImVec4(0.96f, 0.74f, 0.30f, 1.0f);
+    case PbrMapSource::None:
+    default:
+        return ImVec4(0.60f, 0.63f, 0.70f, 1.0f);
+    }
+}
+
+const char *PbrTargetDisplayName(int pbrTarget)
+{
+    if (pbrTarget == kPbrTargetNormals)
+        return "Normals";
+    if (pbrTarget == kPbrTargetGloss)
+        return "Gloss";
+    return "Height";
+}
+
+PbrMapSource ActivePbrMapSource(const AiTabData &tab)
+{
+    if (tab.pbrTarget == kPbrTargetNormals)
+        return tab.normalSource;
+    if (tab.pbrTarget == kPbrTargetGloss)
+        return tab.glossSource;
+    return tab.heightSource;
+}
+
+void FormatRightPreviewHeader(const AiTabData &tab, int tabIdx, char *outBuf, size_t outBufSize)
+{
+    if (tabIdx == kTabPbrFusion && tab.hasResult)
+    {
+        const char *mapName = PbrTargetDisplayName(tab.pbrTarget);
+        const PbrMapSource src = ActivePbrMapSource(tab);
+        if (src != PbrMapSource::None && !tab.finalRgba.empty() && tab.resultWidth > 0u &&
+            tab.resultHeight > 0u)
+        {
+            std::snprintf(outBuf, outBufSize, "Generated %s (%ux%u) [%s]", mapName,
+                          tab.resultWidth, tab.resultHeight, PbrMapSourceLabel(src));
+        }
+        else
+        {
+            std::snprintf(outBuf, outBufSize, "Generated %s [%s]", mapName,
+                          PbrMapSourceLabel(src));
+        }
+        return;
+    }
     if (tab.hasResult && tab.resultWidth > 0u && tab.resultHeight > 0u)
     {
         std::snprintf(outBuf, outBufSize, "Generated Preview (%ux%u)", tab.resultWidth,
@@ -3106,6 +3392,88 @@ void FormatRightPreviewHeader(const AiTabData &tab, char *outBuf, size_t outBufS
     }
 }
 
+void DrawPbrMapProvenanceBanner(QrInstance instance, EditorAiDialogState &state)
+{
+    AiTabData &tab = state.tabs[kTabPbrFusion];
+    if (state.activeTab != kTabPbrFusion || !tab.hasResult)
+    {
+        return;
+    }
+
+    auto drawBadge = [](const char *mapLabel, PbrMapSource src) {
+        ImGui::TextDisabled("%s:", mapLabel);
+        ImGui::SameLine(0.0f, 4.0f * EditorGuiScale());
+        ImGui::TextColored(PbrMapSourceColor(src), "%s", PbrMapSourceLabel(src));
+    };
+
+    drawBadge("Height", tab.heightSource);
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    drawBadge("Normals", tab.normalSource);
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    drawBadge("Gloss", tab.glossSource);
+
+    const bool canUseDerivedNormals =
+        (tab.pbrTarget == kPbrTargetNormals && tab.normalSource == PbrMapSource::CloudGemini &&
+         !tab.rawHeight.empty() && tab.rawHeightW == tab.rawTexW && tab.rawHeightH == tab.rawTexH);
+    if (canUseDerivedNormals)
+    {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Use Height-derived"))
+        {
+            tab.cloudNormalRgba.clear();
+            tab.cloudNormalW = 0u;
+            tab.cloudNormalH = 0u;
+            for (EditorAiStripOutput &s : tab.refStrips)
+            {
+                s.normalRgba.clear();
+            }
+            RebuildTabResultAndPreview(instance, state, kTabPbrFusion);
+        }
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(
+                "Discard direct Gemini normals and derive normals locally from Height (useful for "
+                "strict Relief POM alignment).");
+        }
+    }
+
+    if (EffectiveProviderForTab(state, kTabPbrFusion) == EditorAiProvider::GeminiApi)
+    {
+        const PbrMapSource activeSrc = ActivePbrMapSource(tab);
+        if (tab.pbrTarget == kPbrTargetGloss && activeSrc == PbrMapSource::SynthesizedLocal)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, PbrMapSourceColor(activeSrc));
+            ImGui::TextWrapped(
+                "Gloss is a synthesized local fallback (not generated by Gemini). Check Gloss in "
+                "Generate above and click Regenerate to generate with Gemini.");
+            ImGui::PopStyleColor();
+        }
+        else if (tab.pbrTarget == kPbrTargetNormals &&
+                 activeSrc == PbrMapSource::DerivedFromHeight)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, PbrMapSourceColor(activeSrc));
+            ImGui::TextWrapped(
+                "Normals are derived locally from Height (not generated directly by Gemini). "
+                "Check Normals in Generate above and click Regenerate for direct Gemini normals.");
+            ImGui::PopStyleColor();
+        }
+        else if (activeSrc == PbrMapSource::None)
+        {
+            const char *name = PbrTargetDisplayName(tab.pbrTarget);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.28f, 1.0f));
+            ImGui::TextWrapped("%s has not been generated yet. Check %s in Generate above and "
+                               "click Generate.",
+                               name, name);
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::Spacing();
+}
+
 void DrawRightPreviewColumn(QrInstance instance, EditorAiDialogState &state, int tabIdx,
                             ImVec2 boxSize, uint32_t leftW, uint32_t leftH)
 {
@@ -3113,8 +3481,8 @@ void DrawRightPreviewColumn(QrInstance instance, EditorAiDialogState &state, int
     ImGui::BeginGroup();
     const bool activeGenerating = state.generating && state.workerTargetTab == tabIdx;
     const char *placeholder = activeGenerating ? "Generating..." : "Click Generate to preview";
-    char rightHeader[96] = {};
-    FormatRightPreviewHeader(tab, rightHeader, sizeof(rightHeader));
+    char rightHeader[128] = {};
+    FormatRightPreviewHeader(tab, tabIdx, rightHeader, sizeof(rightHeader));
     const uint32_t rightW = tab.displayPreviewWidth > 0u
                                 ? tab.displayPreviewWidth
                                 : (tab.resultWidth > 0u ? tab.resultWidth : leftW);
@@ -3163,6 +3531,46 @@ void DrawDualPreviewSection(QrInstance instance, EditorAiDialogState &state, int
     DrawRightPreviewColumn(instance, state, tabIdx, boxSize, leftW, leftH);
 }
 
+bool DrawPbrNormalAdjustmentControls(AiTabData &tab, const AiFormGrid &g)
+{
+    bool committed = false;
+    committed |=
+        DrawFormCheckboxCell(g, g.startX, false, { "Invert", "##pbr_n_invert", &tab.pbrNormal.invert });
+    committed |=
+        DrawFormCheckboxCell(g, g.rightColX, true, { "Invert Y", "##pbr_n_inverty", &tab.pbrNormal.invertY });
+
+    if (tab.normalSource == PbrMapSource::CloudGemini)
+    {
+        committed |= DrawFormSliderCell(
+            g, g.startX, false,
+            { "Smooth", "##pbr_n_dir_smooth", &tab.pbrNormal.directSmooth, 0.0f, 1.0f, "%.2f" });
+        committed |= DrawFormSliderPair(
+            g, { "Strength", "##pbr_n_strength", &tab.pbrNormal.strength, 0.2f, 3.0f, "%.2f" },
+            { "Micro-detail", "##pbr_n_dir_micro", &tab.pbrNormal.directMicroDetail, 0.0f, 0.5f,
+              "%.2f" });
+        return committed;
+    }
+
+    if (tab.normalCalib.valid)
+    {
+        committed |= DrawFormCheckboxCell(
+            g, g.startX, false,
+            { "Match Ref Tone", "##pbr_n_match_ref", &tab.matchRefTone,
+              "Calibrate normal slope height scale and seam level to the Reference map." });
+    }
+    committed |= DrawFormSliderPair(
+        g, { "Smooth", "##pbr_n_smooth", &tab.pbrNormal.smooth, 0.0f, 1.0f, "%.2f" },
+        { "Intensity Blend", "##pbr_n_blend", &tab.pbrNormal.intensityBlend, 0.0f, 0.6f, "%.2f" });
+    committed |= DrawFormSliderPair(
+        g, { "Contrast / Gain", "##pbr_n_gain", &tab.pbrNormal.tone.contrastGain, 0.2f, 3.0f, "%.2f" },
+        { "Bias / Threshold", "##pbr_n_bias", &tab.pbrNormal.tone.biasThreshold, -0.5f, 0.8f,
+          "%.2f" });
+    committed |= DrawFormSliderPair(
+        g, { "Strength", "##pbr_n_strength", &tab.pbrNormal.strength, 0.2f, 3.0f, "%.2f" },
+        { "Micro-detail", "##pbr_n_micro", &tab.pbrNormal.microDetail, 0.0f, 0.5f, "%.2f" });
+    return committed;
+}
+
 bool DrawPbrFusionAdjustmentControls(AiTabData &tab, const AiFormGrid &g)
 {
     bool committed = false;
@@ -3191,30 +3599,7 @@ bool DrawPbrFusionAdjustmentControls(AiTabData &tab, const AiFormGrid &g)
     }
     else if (tab.pbrTarget == kPbrTargetNormals)
     {
-        committed |= DrawFormCheckboxCell(g, g.startX, false,
-                                          { "Invert", "##pbr_n_invert", &tab.pbrNormal.invert });
-        committed |= DrawFormCheckboxCell(g, g.rightColX, true,
-                                          { "Invert Y", "##pbr_n_inverty", &tab.pbrNormal.invertY });
-        if (tab.normalCalib.valid)
-        {
-            committed |= DrawFormCheckboxCell(
-                g, g.startX, false,
-                { "Match Ref Tone", "##pbr_n_match_ref", &tab.matchRefTone,
-                  "Calibrate normal slope height scale and seam level to the Reference map." });
-        }
-        committed |= DrawFormSliderPair(
-            g, { "Smooth", "##pbr_n_smooth", &tab.pbrNormal.smooth, 0.0f, 1.0f, "%.2f" },
-            { "Intensity Blend", "##pbr_n_blend", &tab.pbrNormal.intensityBlend, 0.0f, 0.6f,
-              "%.2f" });
-        committed |= DrawFormSliderPair(
-            g,
-            { "Contrast / Gain", "##pbr_n_gain", &tab.pbrNormal.tone.contrastGain, 0.2f, 3.0f,
-              "%.2f" },
-            { "Bias / Threshold", "##pbr_n_bias", &tab.pbrNormal.tone.biasThreshold, -0.5f, 0.8f,
-              "%.2f" });
-        committed |= DrawFormSliderPair(
-            g, { "Strength", "##pbr_n_strength", &tab.pbrNormal.strength, 0.2f, 3.0f, "%.2f" },
-            { "Micro-detail", "##pbr_n_micro", &tab.pbrNormal.microDetail, 0.0f, 0.5f, "%.2f" });
+        committed = DrawPbrNormalAdjustmentControls(tab, g);
     }
     else
     {
@@ -3297,10 +3682,17 @@ void DrawInstantAdjustmentsSection(QrInstance instance, EditorAiDialogState &sta
     }
 }
 
-void ApplyPbrFusionHeightWorkerResult(AiTabData &tab, EditorAiInferenceResult &res,
-                                      uint8_t prevMask)
+void ClearPbrFusionRawState(AiTabData &tab)
 {
-    tab.rawHeight = std::move(res.rawHeight);
+    tab.rawHeight.clear();
+    tab.rawHeightW = 0u;
+    tab.rawHeightH = 0u;
+    tab.cloudNormalRgba.clear();
+    tab.cloudNormalW = 0u;
+    tab.cloudNormalH = 0u;
+    tab.cloudGlossRgba.clear();
+    tab.cloudGlossW = 0u;
+    tab.cloudGlossH = 0u;
     tab.heightSmoothCache.valid = false;
     tab.heightSmoothCache.values.clear();
     tab.normalSmoothCache.valid = false;
@@ -3308,24 +3700,80 @@ void ApplyPbrFusionHeightWorkerResult(AiTabData &tab, EditorAiInferenceResult &r
     tab.finalHeightRgba.clear();
     tab.finalNormalRgba.clear();
     tab.finalGlossRgba.clear();
-    for (size_t k = 0u; k < 4u; k++)
+    tab.heightSource = PbrMapSource::None;
+    tab.normalSource = PbrMapSource::None;
+    tab.glossSource = PbrMapSource::None;
+    tab.refStrips = {};
+}
+
+void CopyStripMeta(EditorAiStripOutput &dst, const EditorAiStripOutput &src)
+{
+    dst.present = true;
+    dst.edge = src.edge;
+    dst.gridCell = src.gridCell;
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.cropU0 = src.cropU0;
+    dst.cropV0 = src.cropV0;
+    dst.cropU1 = src.cropU1;
+    dst.cropV1 = src.cropV1;
+}
+
+void ApplyPbrFusionHeightWorkerResult(AiTabData &tab, EditorAiInferenceResult &res, bool isCloud)
+{
+    tab.rawHeight = std::move(res.rawHeight);
+    tab.rawHeightW = tab.rawTexW;
+    tab.rawHeightH = tab.rawTexH;
+    tab.heightSource = isCloud ? PbrMapSource::CloudGemini : PbrMapSource::LocalGguf;
+    tab.heightSmoothCache.valid = false;
+    tab.heightSmoothCache.values.clear();
+    tab.normalSmoothCache.valid = false;
+    tab.normalSmoothCache.values.clear();
+    tab.finalHeightRgba.clear();
+    tab.finalNormalRgba.clear();
+    tab.finalGlossRgba.clear();
+
+    if (!isCloud)
     {
-        std::vector<uint8_t> prevColor = std::move(tab.refStrips[k].colorRgba);
-        tab.refStrips[k] = std::move(res.refStrips[k]);
-        if (prevMask == tab.generatedCardinalMask && tab.refStrips[k].present)
-        {
-            tab.refStrips[k].colorRgba = std::move(prevColor);
-        }
-    }
-    if (tab.cloudGlossW != tab.rawTexW || tab.cloudGlossH != tab.rawTexH ||
-        prevMask != tab.generatedCardinalMask)
-    {
+        tab.cloudNormalRgba.clear();
+        tab.cloudNormalW = 0u;
+        tab.cloudNormalH = 0u;
         tab.cloudGlossRgba.clear();
         tab.cloudGlossW = 0u;
         tab.cloudGlossH = 0u;
-        for (EditorAiStripOutput &s : tab.refStrips)
+        tab.normalSource = PbrMapSource::DerivedFromHeight;
+        tab.glossSource = PbrMapSource::SynthesizedLocal;
+    }
+
+    for (size_t k = 0u; k < 4u; k++)
+    {
+        std::vector<uint8_t> prevColor = std::move(tab.refStrips[k].colorRgba);
+        std::vector<uint8_t> prevNormal = std::move(tab.refStrips[k].normalRgba);
+        tab.refStrips[k] = std::move(res.refStrips[k]);
+        if (isCloud && tab.refStrips[k].present)
         {
-            s.colorRgba.clear();
+            tab.refStrips[k].colorRgba = std::move(prevColor);
+            tab.refStrips[k].normalRgba = std::move(prevNormal);
+        }
+    }
+}
+
+void ApplyPbrFusionCloudNormalWorkerResult(AiTabData &tab, EditorAiInferenceResult &res)
+{
+    tab.cloudNormalRgba = std::move(res.rawColorRgba);
+    tab.cloudNormalW = tab.rawTexW;
+    tab.cloudNormalH = tab.rawTexH;
+    tab.normalSource = PbrMapSource::CloudGemini;
+    for (size_t k = 0u; k < 4u; k++)
+    {
+        if (res.refStrips[k].present)
+        {
+            CopyStripMeta(tab.refStrips[k], res.refStrips[k]);
+            tab.refStrips[k].normalRgba = std::move(res.refStrips[k].normalRgba);
+        }
+        else
+        {
+            tab.refStrips[k].normalRgba.clear();
         }
     }
 }
@@ -3335,44 +3783,42 @@ void ApplyPbrFusionCloudGlossWorkerResult(AiTabData &tab, EditorAiInferenceResul
     tab.cloudGlossRgba = std::move(res.rawColorRgba);
     tab.cloudGlossW = tab.rawTexW;
     tab.cloudGlossH = tab.rawTexH;
+    tab.glossSource = PbrMapSource::CloudGemini;
     for (size_t k = 0u; k < 4u; k++)
     {
         if (res.refStrips[k].present)
         {
-            EditorAiStripOutput &dst = tab.refStrips[k];
-            EditorAiStripOutput &src = res.refStrips[k];
-            dst.present = true;
-            dst.edge = src.edge;
-            dst.gridCell = src.gridCell;
-            dst.width = src.width;
-            dst.height = src.height;
-            dst.cropU0 = src.cropU0;
-            dst.cropV0 = src.cropV0;
-            dst.cropU1 = src.cropU1;
-            dst.cropV1 = src.cropV1;
-            dst.colorRgba = std::move(src.colorRgba);
+            CopyStripMeta(tab.refStrips[k], res.refStrips[k]);
+            tab.refStrips[k].colorRgba = std::move(res.refStrips[k].colorRgba);
         }
         else
         {
             tab.refStrips[k].colorRgba.clear();
         }
     }
-    if (tab.rawHeight.size() != size_t(tab.rawTexW) * size_t(tab.rawTexH))
-    {
-        for (EditorAiStripOutput &s : tab.refStrips)
-        {
-            s.heightField.clear();
-        }
-    }
+}
+
+int PbrTargetForMapKind(EditorAiMapKind kind)
+{
+    if (kind == EditorAiMapKind::Normals)
+        return kPbrTargetNormals;
+    if (kind == EditorAiMapKind::Gloss)
+        return kPbrTargetGloss;
+    return kPbrTargetHeight;
 }
 
 void ApplyCompletedWorkerResultToTab(QrInstance instance, EditorAiDialogState &state,
-                                     EditorAiInferenceResult &res)
+                                     EditorAiInferenceResult &res, bool rebuildNow = true)
 {
     const int tabIdx = std::clamp(state.workerTargetTab, 0, kTabCount - 1);
     AiTabData &tab = state.tabs[size_t(tabIdx)];
-    tab.rawTexW = res.outputWidth > 0u ? res.outputWidth : state.width;
-    tab.rawTexH = res.outputHeight > 0u ? res.outputHeight : state.height;
+    const uint32_t newW = res.outputWidth > 0u ? res.outputWidth : state.width;
+    const uint32_t newH = res.outputHeight > 0u ? res.outputHeight : state.height;
+    const bool layoutChanged = (tabIdx == kTabPbrFusion) &&
+                               (tab.rawTexW != newW || tab.rawTexH != newH ||
+                                tab.generatedCardinalMask != res.activeCardinalMask);
+    tab.rawTexW = newW;
+    tab.rawTexH = newH;
     tab.providerBadge = std::move(res.providerLabel);
     tab.generatedWithoutReference = (tabIdx == kTabUpscale) && !state.workerUsedReference;
     if (tab.generatedWithoutReference)
@@ -3385,25 +3831,38 @@ void ApplyCompletedWorkerResultToTab(QrInstance instance, EditorAiDialogState &s
 
     if (tabIdx == kTabPbrFusion)
     {
-        const bool glossOnly = res.rawHeight.empty() && !res.rawColorRgba.empty();
-        const uint8_t prevMask = tab.generatedCardinalMask;
-        tab.generatedCardinalMask = res.activeCardinalMask;
-        if (!res.rawHeight.empty())
+        if (layoutChanged)
         {
-            ApplyPbrFusionHeightWorkerResult(tab, res, prevMask);
+            ClearPbrFusionRawState(tab);
         }
-        else if (glossOnly)
+        tab.generatedCardinalMask = res.activeCardinalMask;
+        const bool isCloud = (state.workerProvider == EditorAiProvider::GeminiApi);
+        if (res.mapKind == EditorAiMapKind::Height && !res.rawHeight.empty())
+        {
+            ApplyPbrFusionHeightWorkerResult(tab, res, isCloud);
+        }
+        else if (res.mapKind == EditorAiMapKind::Normals && !res.rawColorRgba.empty())
+        {
+            ApplyPbrFusionCloudNormalWorkerResult(tab, res);
+        }
+        else if (res.mapKind == EditorAiMapKind::Gloss && !res.rawColorRgba.empty())
         {
             ApplyPbrFusionCloudGlossWorkerResult(tab, res);
         }
-        RecomputePbrReferenceCalibrationsForState(state, glossOnly);
+        if (rebuildNow)
+        {
+            RecomputePbrReferenceCalibrationsForState(state, res.mapKind != EditorAiMapKind::Height);
+            RebuildTabResultAndPreview(instance, state, tabIdx);
+        }
+        return;
     }
-    else
+
+    tab.rawHeight = std::move(res.rawHeight);
+    tab.rawColorRgba = std::move(res.rawColorRgba);
+    if (rebuildNow)
     {
-        tab.rawHeight = std::move(res.rawHeight);
-        tab.rawColorRgba = std::move(res.rawColorRgba);
+        RebuildTabResultAndPreview(instance, state, tabIdx);
     }
-    RebuildTabResultAndPreview(instance, state, tabIdx);
 }
 
 void PollGenerationWorkerCompletion(QrInstance instance, EditorAiDialogState &state)
@@ -3420,24 +3879,61 @@ void PollGenerationWorkerCompletion(QrInstance instance, EditorAiDialogState &st
     state.generating = false;
     state.workerDone.store(false, std::memory_order_relaxed);
 
-    EditorAiInferenceResult res;
+    EditorAiBatchResult batch;
     {
         std::lock_guard<std::mutex> lock(state.workerMutex);
-        res = std::move(state.workerOutput);
+        batch = std::move(state.workerOutput);
     }
 
-    if (res.cancelled)
+    std::vector<int> appliedPbrTargets;
+    bool sawHeight = false;
+    for (EditorAiInferenceResult &item : batch.items)
+    {
+        if (!item.ok)
+        {
+            continue;
+        }
+        if (state.workerTargetTab == kTabPbrFusion)
+        {
+            appliedPbrTargets.push_back(PbrTargetForMapKind(item.mapKind));
+            sawHeight |= (item.mapKind == EditorAiMapKind::Height);
+        }
+        ApplyCompletedWorkerResultToTab(instance, state, item, state.workerTargetTab != kTabPbrFusion);
+    }
+
+    if (state.workerTargetTab == kTabPbrFusion && !appliedPbrTargets.empty())
+    {
+        AiTabData &tab = state.tabs[kTabPbrFusion];
+        if (state.workerProvider == EditorAiProvider::GeminiApi)
+        {
+            const bool currentIncluded = std::find(appliedPbrTargets.begin(), appliedPbrTargets.end(),
+                                                   tab.pbrTarget) != appliedPbrTargets.end();
+            if (appliedPbrTargets.size() == 1u || !currentIncluded)
+            {
+                tab.pbrTarget = appliedPbrTargets[0];
+                tab.viewMode = tab.pbrTarget;
+                if (state.activeTab == kTabPbrFusion)
+                {
+                    RefreshLeftPreviewForActiveTab(instance, state);
+                }
+            }
+        }
+        RecomputePbrReferenceCalibrationsForState(state, !sawHeight);
+        RebuildTabResultAndPreview(instance, state, kTabPbrFusion);
+    }
+
+    if (batch.cancelled)
     {
         state.errorMessage.clear();
-        return;
     }
-    if (!res.ok)
+    else if (!batch.errorMessage.empty())
     {
-        state.errorMessage =
-            res.errorMessage.empty() ? "AI worker inference failed." : res.errorMessage;
-        return;
+        state.errorMessage = batch.errorMessage;
     }
-    ApplyCompletedWorkerResultToTab(instance, state, res);
+    else if (appliedPbrTargets.empty() && batch.items.empty())
+    {
+        state.errorMessage = "AI worker inference failed.";
+    }
 }
 
 void PollModelDownloadCompletion(EditorAiDialogState &state)
@@ -3543,6 +4039,65 @@ struct AiDialogFooterActions
     bool resetAll = false;
 };
 
+void BuildGenerateButtonInfo(const EditorAiDialogState &state, int tabIdx, std::string &outLabel,
+                             std::string &outTooltip, bool &outNoTargetSelected)
+{
+    const AiTabData &tab = state.tabs[size_t(tabIdx)];
+    const std::string verb = tab.hasGeneratedOnce ? "Regenerate" : "Generate";
+    outNoTargetSelected = false;
+    if (tabIdx != kTabPbrFusion || EffectiveProviderForTab(state, tabIdx) != EditorAiProvider::GeminiApi)
+    {
+        outLabel = verb;
+        outTooltip.clear();
+        return;
+    }
+
+    std::vector<const char *> shortTags;
+    std::vector<const char *> fullNames;
+    if (tab.pbrGenerateHeight)
+    {
+        shortTags.push_back("H");
+        fullNames.push_back("Height");
+    }
+    if (tab.pbrGenerateNormals)
+    {
+        shortTags.push_back("N");
+        fullNames.push_back("Normals");
+    }
+    if (tab.pbrGenerateGloss)
+    {
+        shortTags.push_back("G");
+        fullNames.push_back("Gloss");
+    }
+
+    if (fullNames.empty())
+    {
+        outNoTargetSelected = true;
+        outLabel = verb;
+        outTooltip = "Select at least one map (Height, Normals, or Gloss) to generate.";
+        return;
+    }
+    if (fullNames.size() == 1u)
+    {
+        outLabel = verb + " " + fullNames[0];
+        outTooltip = std::string("Run Gemini generation for ") + fullNames[0] + " (1 pass).";
+        return;
+    }
+    outLabel = verb + " (";
+    outTooltip = "Run Gemini generation in " + std::to_string(fullNames.size()) + " sequential passes: ";
+    for (size_t i = 0u; i < shortTags.size(); i++)
+    {
+        if (i > 0u)
+        {
+            outLabel += "+";
+            outTooltip += ", ";
+        }
+        outLabel += shortTags[i];
+        outTooltip += fullNames[i];
+    }
+    outLabel += ")";
+}
+
 void DrawFooterApplyAllButton(const AiTabData &tab, int tabIdx, bool busy, float btnH,
                               bool &outApplyAll)
 {
@@ -3550,17 +4105,32 @@ void DrawFooterApplyAllButton(const AiTabData &tab, int tabIdx, bool busy, float
     {
         return;
     }
-    const bool canApplyAll = !busy && tab.hasResult && !tab.finalHeightRgba.empty() &&
-                             !tab.finalNormalRgba.empty() && !tab.finalGlossRgba.empty();
+    const uint32_t outW = tab.resultWidth;
+    const uint32_t outH = tab.resultHeight;
+    const size_t expected = size_t(outW) * size_t(outH) * 4u;
+    const bool hasH = expected > 0u && tab.finalHeightRgba.size() == expected;
+    const bool hasN = expected > 0u && tab.finalNormalRgba.size() == expected;
+    const bool hasG = expected > 0u && tab.finalGlossRgba.size() == expected;
+    const int readyCount = (hasH ? 1 : 0) + (hasN ? 1 : 0) + (hasG ? 1 : 0);
+
+    const bool canApplyAll = !busy && tab.hasResult && readyCount >= 2;
+    const std::string visibleLbl =
+        (readyCount == 2) ? "Apply Ready (2)" : std::string("Apply All");
+    const std::string btnId = visibleLbl + "##ai_apply_all";
     ImGui::SameLine();
     ImGui::BeginDisabled(!canApplyAll);
-    if (ImGui::Button("Apply All", ImVec2(EditorGuiFitButtonWidth("Apply All", 112.0f), btnH)))
+    if (ImGui::Button(btnId.c_str(),
+                      ImVec2(EditorGuiFitButtonWidth(visibleLbl.c_str(), 112.0f), btnH)))
     {
         outApplyAll = true;
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
-        ImGui::SetTooltip("Apply Height, Normals, and Gloss maps to their material slots.");
+        ImGui::SetTooltip("Apply ready PBR maps to their material slots:\nHeight: %s\nNormals: %s\n"
+                          "Gloss: %s",
+                          hasH ? PbrMapSourceLabel(tab.heightSource) : "Not ready",
+                          hasN ? PbrMapSourceLabel(tab.normalSource) : "Not ready",
+                          hasG ? PbrMapSourceLabel(tab.glossSource) : "Not ready");
     }
     ImGui::EndDisabled();
 }
@@ -3603,23 +4173,46 @@ void DrawDialogFooterButtons(const EditorAiDialogState &state, int tabIdx,
     ImGui::Separator();
     ImGui::Spacing();
     const AiTabData &tab = state.tabs[size_t(tabIdx)];
-    const char *genLabel = tab.hasGeneratedOnce ? "Regenerate" : "Generate";
+    std::string genLabel;
+    std::string genTooltip;
+    bool noTargetSelected = false;
+    BuildGenerateButtonInfo(state, tabIdx, genLabel, genTooltip, noTargetSelected);
+
     const bool busy = state.generating || state.downloading;
     const float scale = EditorGuiScale();
     const float btnH = std::max(30.0f * scale, ImGui::GetFrameHeight() + 4.0f * scale);
 
-    ImGui::BeginDisabled(busy);
-    if (ImGui::Button(genLabel, ImVec2(EditorGuiFitButtonWidth(genLabel, 116.0f), btnH)))
+    const std::string genBtnId = genLabel + "##ai_gen_btn";
+    ImGui::BeginDisabled(busy || noTargetSelected);
+    if (ImGui::Button(genBtnId.c_str(),
+                      ImVec2(EditorGuiFitButtonWidth(genLabel.c_str(), 116.0f), btnH)))
     {
         out.generate = true;
     }
+    if (!genTooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::SetTooltip("%s", genTooltip.c_str());
+    }
     ImGui::EndDisabled();
 
+    const std::string applyLabel =
+        (tabIdx == kTabPbrFusion)
+            ? (std::string("Apply ") + PbrTargetDisplayName(tab.pbrTarget))
+            : std::string("Apply");
+    const std::string applyBtnId = applyLabel + "##ai_apply_btn";
     ImGui::SameLine();
     ImGui::BeginDisabled(busy || !tab.hasResult || tab.finalRgba.empty());
-    if (ImGui::Button("Apply", ImVec2(EditorGuiFitButtonWidth("Apply", 104.0f), btnH)))
+    if (ImGui::Button(applyBtnId.c_str(),
+                      ImVec2(EditorGuiFitButtonWidth(applyLabel.c_str(), 104.0f), btnH)))
     {
         out.apply = true;
+    }
+    if (tabIdx == kTabPbrFusion && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        const PbrMapSource src = ActivePbrMapSource(tab);
+        ImGui::SetTooltip("Write %s to %s (%s).", PbrTargetDisplayName(tab.pbrTarget),
+                          SlotLabelForAi(TargetSlotForTab(state, tabIdx)),
+                          PbrMapSourceLabel(src));
     }
     ImGui::EndDisabled();
 
@@ -4225,40 +4818,57 @@ void EditorApp::ApplyGeneratedAiAllPbrMapsToMaterial(EditorAiDialogState &state)
     const uint32_t outW = tab.resultWidth > 0u ? tab.resultWidth : state.width;
     const uint32_t outH = tab.resultHeight > 0u ? tab.resultHeight : state.height;
     const size_t expectedBytes = size_t(outW) * size_t(outH) * 4u;
-    if (tab.finalHeightRgba.size() != expectedBytes || tab.finalNormalRgba.size() != expectedBytes ||
-        tab.finalGlossRgba.size() != expectedBytes)
+
+    struct PbrApplyEntry
     {
-        state.errorMessage = "Height, Normals, and Gloss maps are not ready.";
+        EditorAiMapKind kind;
+        EditorTextureSlot slot;
+        const std::vector<uint8_t> *rgba;
+        std::string relPath;
+    };
+    std::array<PbrApplyEntry, 3> candidates = { {
+        { EditorAiMapKind::Height, EditorTextureSlot::Height, &tab.finalHeightRgba, {} },
+        { EditorAiMapKind::Normals, EditorTextureSlot::Normals, &tab.finalNormalRgba, {} },
+        { EditorAiMapKind::Gloss, EditorTextureSlot::Gloss, &tab.finalGlossRgba, {} },
+    } };
+    std::vector<PbrApplyEntry *> ready;
+    for (PbrApplyEntry &c : candidates)
+    {
+        if (expectedBytes > 0u && c.rgba->size() == expectedBytes)
+        {
+            c.relPath = BuildGeneratedTextureRelativePath(state.materialName, c.kind);
+            ready.push_back(&c);
+        }
+    }
+    if (ready.empty())
+    {
+        state.errorMessage = "No PBR maps are ready to apply.";
         return;
     }
 
     const std::string outRoot =
         ResolveAiOutputRootDir(m_gamePath, m_sessionPaths.materials, m_scenePath);
-    const std::string heightRel =
-        BuildGeneratedTextureRelativePath(state.materialName, EditorAiMapKind::Height);
-    const std::string normalRel =
-        BuildGeneratedTextureRelativePath(state.materialName, EditorAiMapKind::Normals);
-    const std::string glossRel =
-        BuildGeneratedTextureRelativePath(state.materialName, EditorAiMapKind::Gloss);
-
-    if (!WriteSingleAiTga(outRoot, heightRel, outW, outH, tab.finalHeightRgba, state.errorMessage) ||
-        !WriteSingleAiTga(outRoot, normalRel, outW, outH, tab.finalNormalRgba, state.errorMessage) ||
-        !WriteSingleAiTga(outRoot, glossRel, outW, outH, tab.finalGlossRgba, state.errorMessage))
+    for (const PbrApplyEntry *e : ready)
     {
-        return;
+        if (!WriteSingleAiTga(outRoot, e->relPath, outW, outH, *e->rgba, state.errorMessage))
+        {
+            return;
+        }
     }
 
     m_assets.AddDirectory(outRoot);
-    RegisterOrUpdateGeneratedTexture(heightRel, outW, outH, tab.finalHeightRgba);
-    RegisterOrUpdateGeneratedTexture(normalRel, outW, outH, tab.finalNormalRgba);
-    RegisterOrUpdateGeneratedTexture(glossRel, outW, outH, tab.finalGlossRgba);
+    for (const PbrApplyEntry *e : ready)
+    {
+        RegisterOrUpdateGeneratedTexture(e->relPath, outW, outH, *e->rgba);
+    }
 
     if (state.materialIndex >= 0 && size_t(state.materialIndex) < m_materials.Count())
     {
         EditorMaterialParams &matParams = m_materials.At(size_t(state.materialIndex));
-        AssignMaterialSlotTexture(matParams, EditorTextureSlot::Height, heightRel);
-        AssignMaterialSlotTexture(matParams, EditorTextureSlot::Normals, normalRel);
-        AssignMaterialSlotTexture(matParams, EditorTextureSlot::Gloss, glossRel);
+        for (const PbrApplyEntry *e : ready)
+        {
+            AssignMaterialSlotTexture(matParams, e->slot, e->relPath);
+        }
         MarkMaterialEdited(state.materialIndex);
     }
 
@@ -4273,7 +4883,16 @@ void EditorApp::ApplyGeneratedAiAllPbrMapsToMaterial(EditorAiDialogState &state)
             m_recentAiAppliedMaterials.resize(6u);
     };
     pushRecent(state.materialName);
-    const std::string combined = heightRel + " + " + normalRel + " + " + glossRel;
+
+    std::string combined;
+    for (size_t i = 0u; i < ready.size(); i++)
+    {
+        if (i > 0u)
+        {
+            combined += " + ";
+        }
+        combined += ready[i]->relPath;
+    }
     PrintMessage(("ai texture applied: " + state.materialName + " -> " + combined).c_str(), this);
     Notify("AI generated " + combined);
     tab.appliedRelPath = combined;
@@ -4423,7 +5042,8 @@ void EditorApp::DrawAiTextureGeneratorDialog()
     {
         const float dialogHeight = ImGui::GetWindowHeight();
         const EditorTextureSlot curSlot = TargetSlotForTab(state, state.activeTab);
-        ImGui::TextDisabled("Material: %s  |  Target: %s", state.materialName.c_str(),
+        const char *slotPrefix = (state.activeTab == kTabPbrFusion) ? "Active Slot" : "Target";
+        ImGui::TextDisabled("Material: %s  |  %s: %s", state.materialName.c_str(), slotPrefix,
                             SlotLabelForAi(curSlot));
         ImGui::Spacing();
         ImGui::Separator();
@@ -4447,6 +5067,7 @@ void EditorApp::DrawAiTextureGeneratorDialog()
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
+            DrawPbrMapProvenanceBanner(m_instance, state);
             DrawDualPreviewSection(m_instance, state, state.activeTab, dialogHeight);
             DrawInstantAdjustmentsSection(m_instance, state, state.activeTab);
         }

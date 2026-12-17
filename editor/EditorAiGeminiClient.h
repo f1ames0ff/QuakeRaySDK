@@ -33,6 +33,9 @@ struct EditorAiPromptPreset
     const char *prompt;
     bool preservePixelArt = false;
     EditorAiTextureStyle defaultStyle = EditorAiTextureStyle::Realism;
+    const char *heightPrompt = "";
+    const char *normalPrompt = "";
+    const char *glossPrompt = "";
 };
 
 struct EditorAiGeminiHttpResponse
@@ -103,9 +106,25 @@ bool PostGeminiGenerateContentHttps(const std::string &url, const std::string &a
                                     const std::atomic<bool> *cancelRequested,
                                     EditorAiGeminiHttpResponse &outResp);
 
+struct EditorAiBatchResult
+{
+    std::vector<EditorAiInferenceResult> items;
+    bool cancelled = false;
+    std::string errorMessage;
+};
+
 EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
     const EditorAiInferenceRequest &req, const EditorAiGeminiTransportFn &transport,
     const std::atomic<bool> *cancelRequested = nullptr);
 EditorAiInferenceResult RunEditorAiGeminiInference(
     const EditorAiInferenceRequest &req, const std::atomic<bool> *cancelRequested = nullptr);
+EditorAiBatchResult RunEditorAiGeminiBatchWithTransport(
+    const std::vector<EditorAiInferenceRequest> &requests,
+    const EditorAiGeminiTransportFn &transport,
+    const EditorAiProgressCallback &progressCb,
+    const std::atomic<bool> *cancelRequested = nullptr);
+EditorAiBatchResult RunEditorAiInferenceBatch(
+    const std::vector<EditorAiInferenceRequest> &requests,
+    const EditorAiProgressCallback &progressCb,
+    const std::atomic<bool> *cancelRequested = nullptr);
 void CancelActiveEditorAiGeminiRequest();
