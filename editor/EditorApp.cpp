@@ -4154,29 +4154,57 @@ void EditorApp::HandleUndoRedoShortcut(bool shift)
     }
 }
 
-void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
+bool EditorApp::HandlePerfOverlayShortcut(EditorKey key, bool shift)
 {
+    if (!shift)
+        return false;
     // Ctrl+Shift+P toggles the shared performance overlay; while it is shown Ctrl+Shift+Left/Right
     // and Ctrl+Shift+1..6 switch its tab (the same bindings as the runtime hosts).
-    if (shift && key == EditorKey::P)
+    if (key == EditorKey::P)
     {
         m_showPerfOverlay = !m_showPerfOverlay;
-        return;
+        return true;
     }
-    if (shift && m_showPerfOverlay)
+    if (!m_showPerfOverlay)
+        return false;
+    const int tabs = int(QR_PROFILER_TAB_COUNT);
+    if (key == EditorKey::Left || key == EditorKey::Right)
     {
-        const int tabs = int(QR_PROFILER_TAB_COUNT);
-        if (key == EditorKey::Left || key == EditorKey::Right)
-        {
-            m_perfOverlayTab = (m_perfOverlayTab + (key == EditorKey::Right ? 1 : tabs - 1)) % tabs;
-            return;
-        }
-        if (key >= EditorKey::Num1 && key <= EditorKey::Num6)
-        {
-            m_perfOverlayTab = int(key) - int(EditorKey::Num1);
-            return;
-        }
+        m_perfOverlayTab = (m_perfOverlayTab + (key == EditorKey::Right ? 1 : tabs - 1)) % tabs;
+        return true;
     }
+    if (key >= EditorKey::Num1 && key <= EditorKey::Num6)
+    {
+        m_perfOverlayTab = int(key) - int(EditorKey::Num1);
+        return true;
+    }
+    return false;
+}
+
+bool EditorApp::HandleEffectsCopyPasteShortcut(EditorKey key, bool shift)
+{
+    // Ctrl+Shift+C / Ctrl+Shift+V copy and paste the settings of an effect onto the
+    // selected one (Ctrl+C / Ctrl+V keep duplicating the whole effect).
+    if (!shift || !m_sceneLoaded || m_editorMode != EditorMode::Effects ||
+        !IsEditorEffectsVolumeTab(m_effectsTab))
+        return false;
+    if (key == EditorKey::C)
+    {
+        CopySelectedEffectSettings();
+        return true;
+    }
+    if (key == EditorKey::V)
+    {
+        PasteEffectSettingsToSelection();
+        return true;
+    }
+    return false;
+}
+
+void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
+{
+    if (HandlePerfOverlayShortcut(key, shift))
+        return;
 
     switch (key)
     {
@@ -4202,23 +4230,8 @@ void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
         }
         break;
     default:
-        // Ctrl+Shift+C / Ctrl+Shift+V copy and paste the settings of an effect onto the
-        // selected one (Ctrl+C / Ctrl+V keep duplicating the whole effect).
-        if (shift && m_sceneLoaded && m_editorMode == EditorMode::Effects &&
-            IsEditorEffectsVolumeTab(m_effectsTab) &&
-            (key == EditorKey::C || key == EditorKey::V))
-        {
-            if (key == EditorKey::C)
-            {
-                CopySelectedEffectSettings();
-            }
-            else
-            {
-                PasteEffectSettingsToSelection();
-            }
-            break;
-        }
-        HandleModeCtrlShortcut(key);
+        if (!HandleEffectsCopyPasteShortcut(key, shift))
+            HandleModeCtrlShortcut(key);
         break;
     }
 }

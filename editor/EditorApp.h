@@ -478,6 +478,8 @@ private:
     void HandleModeCtrlShortcut(EditorKey key);
     bool HasActiveViewportDrag() const;
     void HandleUndoRedoShortcut(bool shift);
+    bool HandlePerfOverlayShortcut(EditorKey key, bool shift);
+    bool HandleEffectsCopyPasteShortcut(EditorKey key, bool shift);
     void HandleCtrlShortcut(EditorKey key, bool shift);
     void HandleFocusLost();
     bool HasPickableSceneContent() const;

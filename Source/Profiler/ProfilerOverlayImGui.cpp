@@ -46,7 +46,7 @@ constexpr uint32_t kRed = 0xFF4D4DFFu;
 constexpr uint32_t kNeutral = 0xFFD3D3D3u;
 constexpr uint32_t kWhite = 0xFFFFFFFFu;
 
-struct DrawState
+struct OverlayDrawState
 {
     float   scale = 1.0f;
     ImFont *font = nullptr;
@@ -60,7 +60,7 @@ struct DrawState
     const QrProfilerSnapshot *snap = nullptr;
 };
 
-DrawState g;
+OverlayDrawState g;
 
 ImU32 ToU32(uint32_t abgr)
 {
@@ -619,6 +619,44 @@ void TabRaysWorld()
     CounterRows(QR_PROFILER_TAB_RAYS_WORLD);
 }
 
+void DrawOverlayHeaderAndTabs(const QrProfilerSnapshot &snap, const QrProfilerOverlayDrawInfo &info)
+{
+    char title[64] = {};
+    if (snap.haveRenderer)
+        std::snprintf(title, sizeof(title), "%.1f FPS", snap.renderer.fpsX10 / 10.0f);
+    else if (snap.haveReport)
+        std::snprintf(title, sizeof(title), "%.1f FPS", snap.report.fps);
+
+    if (title[0])
+        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "%s", title);
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImFont     *font = g.font ? g.font : ImGui::GetFont();
+    const float size = g.fontSize;
+    ImGui::Dummy(ImVec2(0.0f, 2.0f * g.scale));
+    for (uint32_t i = 0; i < QR_PROFILER_TAB_COUNT; i++)
+        TabPill(dl, font, size, qrProfilerTabLabel((QrProfilerTab)i), i == (uint32_t)info.tab,
+                i + 1 < QR_PROFILER_TAB_COUNT);
+    if (info.hint && info.hint[0])
+        ImGui::TextColored(ImVec4(0.62f, 0.62f, 0.62f, 1.0f), "%s", info.hint);
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * g.scale));
+}
+
+void DrawOverlayActiveTab(QrProfilerTab tab)
+{
+    switch (tab)
+    {
+    case QR_PROFILER_TAB_SUMMARY: TabSummary(); break;
+    case QR_PROFILER_TAB_CPU_TASKS: TabCpuTasks(); break;
+    case QR_PROFILER_TAB_CPU_RHI: TabCpuRhi(); break;
+    case QR_PROFILER_TAB_GPU_LIGHT: TabGpuLight(); break;
+    case QR_PROFILER_TAB_GPU_POST: TabGpuPost(); break;
+    case QR_PROFILER_TAB_RAYS_WORLD: TabRaysWorld(); break;
+    default: break;
+    }
+}
+
 } // namespace
 
 extern "C" void qrProfilerOverlayDraw(const QrProfilerOverlayDrawInfo *pInfo)
@@ -627,16 +665,10 @@ extern "C" void qrProfilerOverlayDraw(const QrProfilerOverlayDrawInfo *pInfo)
     if (!pInfo || !snap || ImGui::GetCurrentContext() == nullptr)
         return;
 
-    g = DrawState {};
+    g = OverlayDrawState {};
     g.snap = snap;
     qrProfilerGetConfig(&g.config);
     ChooseFonts(pInfo->fonts, 2);
-
-    char title[64] = {};
-    if (snap->haveRenderer)
-        std::snprintf(title, sizeof(title), "%.1f FPS", snap->renderer.fpsX10 / 10.0f);
-    else if (snap->haveReport)
-        std::snprintf(title, sizeof(title), "%.1f FPS", snap->report.fps);
 
     const float x = pInfo->x > 0.0f ? pInfo->x : 8.0f;
     const float y = pInfo->y > 0.0f ? pInfo->y : 8.0f;
@@ -652,37 +684,12 @@ extern "C" void qrProfilerOverlayDraw(const QrProfilerOverlayDrawInfo *pInfo)
     ImGui::PushFont(g.font, g.fontSize);
     ImGui::Begin("##qray_profiler", nullptr, flags);
 
-    if (title[0])
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "%s", title);
-
-    // Tab bar.
-    {
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        ImFont     *font = g.font ? g.font : ImGui::GetFont();
-        const float size = g.fontSize;
-        ImGui::Dummy(ImVec2(0.0f, 2.0f * g.scale));
-        for (uint32_t i = 0; i < QR_PROFILER_TAB_COUNT; i++)
-            TabPill(dl, font, size, qrProfilerTabLabel((QrProfilerTab)i), i == (uint32_t)pInfo->tab,
-                    i + 1 < QR_PROFILER_TAB_COUNT);
-        if (pInfo->hint && pInfo->hint[0])
-            ImGui::TextColored(ImVec4(0.62f, 0.62f, 0.62f, 1.0f), "%s", pInfo->hint);
-        ImGui::Separator();
-        ImGui::Dummy(ImVec2(0.0f, 3.0f * g.scale));
-    }
+    DrawOverlayHeaderAndTabs(*snap, *pInfo);
 
     g.group = true;
     g.first = true;
     ImGui::BeginGroup();
-    switch (pInfo->tab)
-    {
-    case QR_PROFILER_TAB_SUMMARY: TabSummary(); break;
-    case QR_PROFILER_TAB_CPU_TASKS: TabCpuTasks(); break;
-    case QR_PROFILER_TAB_CPU_RHI: TabCpuRhi(); break;
-    case QR_PROFILER_TAB_GPU_LIGHT: TabGpuLight(); break;
-    case QR_PROFILER_TAB_GPU_POST: TabGpuPost(); break;
-    case QR_PROFILER_TAB_RAYS_WORLD: TabRaysWorld(); break;
-    default: break;
-    }
+    DrawOverlayActiveTab(pInfo->tab);
     ImGui::EndGroup();
 
     ImGui::End();

@@ -57,26 +57,23 @@ struct BufferWriter
 
     void Printf(const char *fmt, ...)
     {
+        char    tmp[256];
         va_list args;
         va_start(args, fmt);
-        char    tmp[256];
-        va_list argsCopy;
-        va_copy(argsCopy, args);
         const int needed = std::vsnprintf(tmp, sizeof(tmp), fmt, args);
         va_end(args);
-        if (needed > 0 && (size_t)needed < sizeof(tmp))
+        if (needed <= 0)
+            return;
+        if ((size_t)needed < sizeof(tmp))
         {
             Append(tmp);
-            va_end(argsCopy);
             return;
         }
-        if (needed > 0)
-        {
-            std::string big((size_t)needed + 1u, '\0');
-            std::vsnprintf(big.data(), big.size(), fmt, argsCopy);
-            Append(big.c_str());
-        }
-        va_end(argsCopy);
+        std::string big((size_t)needed + 1u, '\0');
+        va_start(args, fmt);
+        std::vsnprintf(big.data(), big.size(), fmt, args);
+        va_end(args);
+        Append(big.c_str());
     }
 
     void Field()
@@ -139,6 +136,172 @@ RecordState &R()
 {
     static RecordState state;
     return state;
+}
+
+void EmptyFields(BufferWriter &w, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i)
+        w.Field();
+}
+
+void WriteStatsGpuSection(BufferWriter &w, const QrProfilerSnapshot *pSnap)
+{
+    const bool          haveR = pSnap && pSnap->haveRenderer;
+    const bool          haveRep = pSnap && pSnap->haveReport;
+    const QrFrameStats *gpu = haveR ? &pSnap->renderer : nullptr;
+
+    w.Field();
+    if (haveR)
+        w.Printf("%.1f", gpu->fpsX10 / 10.0f);
+    else if (haveRep)
+        w.Printf("%.1f", pSnap->report.fps);
+
+    if (!haveR || !gpu->gpuTimingValid)
+    {
+        EmptyFields(w, 1u + QR_GPU_PASS_COUNT);
+        return;
+    }
+    w.Field();
+    w.Printf("%.2f", gpu->gpuFrameMs);
+    for (uint32_t i = 0; i < QR_GPU_PASS_COUNT; ++i)
+    {
+        w.Field();
+        w.Printf("%.2f", gpu->gpuPassMs[i]);
+    }
+}
+
+void WriteStatsDrawPasses(BufferWriter &w, const QrProfilerReport *rep)
+{
+    w.Field();
+    if (rep) w.Printf("%.3f", rep->averageMs[QR_PROFILER_SCOPE_DRAWFRAME]);
+    const bool haveSamples = rep && rep->rendererSamples > 0;
+    for (uint32_t i = 0; i < QR_CPU_PASS_COUNT; ++i)
+    {
+        w.Field();
+        if (haveSamples) w.Printf("%.3f", rep->rendererAverageMs[i]);
+        w.Field();
+        if (haveSamples) w.Printf("%.3f", rep->rendererMaxMs[i]);
+    }
+}
+
+void WriteStatsCpuSection(BufferWriter &w, const QrProfilerSnapshot *pSnap)
+{
+    const bool              haveRep = pSnap && pSnap->haveReport;
+    const QrProfilerReport *rep = haveRep ? &pSnap->report : nullptr;
+
+    if (rep)
+    {
+        w.Field();
+        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_FRAME]);
+        w.Field();
+        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_FRAME] - rep->maxMs[QR_PROFILER_SCOPE_WAIT]);
+        w.Field();
+        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_WAIT]);
+    }
+    else
+    {
+        EmptyFields(w, 3u);
+    }
+
+    const uint32_t scopes = qrProfilerGetScopeCount();
+    for (uint32_t i = 0; i < scopes; ++i)
+    {
+        if (i == QR_PROFILER_SCOPE_FRAME || i == QR_PROFILER_SCOPE_WAIT || IsGaugeScope(i))
+            continue;
+        w.Field();
+        if (rep && i < rep->scopeCount)
+            w.Printf("%.2f", rep->maxMs[i]);
+    }
+
+    WriteStatsDrawPasses(w, rep);
+}
+
+void WriteStatsRayCounters(BufferWriter &w, const QrProfilerSnapshot *pSnap)
+{
+    if (!pSnap || !pSnap->haveRenderer)
+    {
+        EmptyFields(w, 14u);
+        return;
+    }
+    const QrFrameStats &gpu = pSnap->renderer;
+    const uint32_t      other = gpu.apiCalls - gpu.apiCallsGeometry - gpu.apiCallsRasterized - gpu.apiCallsLights;
+    w.Field();
+    w.Printf("%u", gpu.raysTotal);
+    for (uint32_t idx = 0; idx <= 4; ++idx)
+    {
+        w.Field();
+        w.Printf("%u", gpu.raysPerCategory[idx]);
+    }
+    w.Field();
+    w.Printf("%u", gpu.apiCalls);
+    w.Field();
+    w.Printf("%u", gpu.apiCallsGeometry);
+    w.Field();
+    w.Printf("%u", gpu.apiCallsRasterized);
+    w.Field();
+    w.Printf("%u", gpu.apiCallsLights);
+    w.Field();
+    w.Printf("%u", other);
+    w.Field();
+    w.Printf("%u", gpu.raysParticle);
+    w.Field();
+    w.Printf("%llu", (unsigned long long)gpu.rasterUploadBytes);
+    w.Field();
+    w.Printf("%u", gpu.rasterUploadDroppedBatches);
+}
+
+void WriteStatsWindowAndCache(BufferWriter &w, const QrProfilerSnapshot *pSnap)
+{
+    if (pSnap && pSnap->haveReport)
+    {
+        const QrProfilerReport &rep = pSnap->report;
+        w.Field();
+        w.Printf("%u", rep.windowId);
+        w.Field();
+        w.Printf("%u", rep.frames);
+        w.Field();
+        w.Printf("%u", rep.rendererSamples);
+    }
+    else
+    {
+        EmptyFields(w, 3u);
+    }
+
+    if (pSnap && pSnap->haveRenderer)
+    {
+        for (uint32_t idx = 6; idx <= 8; ++idx)
+        {
+            w.Field();
+            w.Printf("%u", pSnap->renderer.raysPerCategory[idx]);
+        }
+    }
+    else
+    {
+        EmptyFields(w, 3u);
+    }
+}
+
+void WriteBenchPassTimings(BufferWriter &w, const QrFrameStats *pRenderer,
+                           const QrComposePostGpuTimings *pComposePost)
+{
+    for (uint32_t i = 0; i < QR_CPU_PASS_COUNT; ++i)
+        w.Printf(",%.4f", pRenderer ? pRenderer->cpuPassMs[i] : 0.0f);
+    for (uint32_t i = 0; i < QR_GPU_PASS_COUNT; ++i)
+        w.Printf(",%.4f", pRenderer ? pRenderer->gpuPassMs[i] : 0.0f);
+
+    if (pComposePost && pComposePost->valid)
+    {
+        w.Printf(",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", pComposePost->composeTemporalMs, pComposePost->composeAtrousMs,
+                 pComposePost->composeOverlayMs, pComposePost->composeOpticalMs, pComposePost->postFinishMs,
+                 pComposePost->postCopyMs);
+    }
+    else
+    {
+        w.Append(",0.0000,0.0000,0.0000,0.0000,0.0000,0.0000");
+    }
+    const QrFrameStats empty {};
+    const QrFrameStats &r = pRenderer ? *pRenderer : empty;
+    w.Printf(",%u,%u,%u,%u", r.apiCallsGeometry, r.apiCallsRasterized, r.apiCallsLights, r.renderedUiOnly);
 }
 
 } // namespace
@@ -217,101 +380,13 @@ uint32_t qrProfilerFormatStatsCsvHeader(char *pOut, uint32_t capacity)
 
 uint32_t qrProfilerFormatStatsCsvRow(double timeSec, const QrProfilerSnapshot *pSnap, char *pOut, uint32_t capacity)
 {
-    BufferWriter     w { pOut, capacity };
-    const QrBool32   haveR = pSnap ? pSnap->haveRenderer : QR_FALSE;
-    const QrBool32   haveRep = pSnap ? pSnap->haveReport : QR_FALSE;
-    const QrFrameStats *gpu = pSnap ? &pSnap->renderer : nullptr;
-    const QrProfilerReport *rep = pSnap ? &pSnap->report : nullptr;
-
+    BufferWriter w { pOut, capacity };
     w.Field();
     w.Printf("%.3f", timeSec);
-
-    w.Field();
-    if (haveR)
-        w.Printf("%.1f", gpu->fpsX10 / 10.0f);
-    else if (haveRep)
-        w.Printf("%.1f", rep->fps);
-
-    w.Field();
-    if (haveR && gpu->gpuTimingValid)
-        w.Printf("%.2f", gpu->gpuFrameMs);
-
-    for (uint32_t i = 0; i < QR_GPU_PASS_COUNT; ++i)
-    {
-        w.Field();
-        if (haveR && gpu->gpuTimingValid)
-            w.Printf("%.2f", gpu->gpuPassMs[i]);
-    }
-
-    w.Field();
-    if (haveRep)
-        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_FRAME]);
-    w.Field();
-    if (haveRep)
-        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_FRAME] - rep->maxMs[QR_PROFILER_SCOPE_WAIT]);
-    w.Field();
-    if (haveRep)
-        w.Printf("%.2f", rep->maxMs[QR_PROFILER_SCOPE_WAIT]);
-
-    const uint32_t scopes = qrProfilerGetScopeCount();
-    for (uint32_t i = 0; i < scopes; ++i)
-    {
-        if (i == QR_PROFILER_SCOPE_FRAME || i == QR_PROFILER_SCOPE_WAIT || IsGaugeScope(i))
-            continue;
-        w.Field();
-        if (haveRep && i < rep->scopeCount)
-            w.Printf("%.2f", rep->maxMs[i]);
-    }
-
-    w.Field();
-    if (haveRep)
-        w.Printf("%.3f", rep->averageMs[QR_PROFILER_SCOPE_DRAWFRAME]);
-    for (uint32_t i = 0; i < QR_CPU_PASS_COUNT; ++i)
-    {
-        w.Field();
-        if (haveRep && rep->rendererSamples > 0)
-            w.Printf("%.3f", rep->rendererAverageMs[i]);
-        w.Field();
-        if (haveRep && rep->rendererSamples > 0)
-            w.Printf("%.3f", rep->rendererMaxMs[i]);
-    }
-
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->raysTotal);
-    for (uint32_t idx = 0; idx <= 4; ++idx)
-    {
-        w.Field();
-        if (haveR) w.Printf("%u", gpu->raysPerCategory[idx]);
-    }
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->apiCalls);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->apiCallsGeometry);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->apiCallsRasterized);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->apiCallsLights);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->apiCalls - gpu->apiCallsGeometry - gpu->apiCallsRasterized - gpu->apiCallsLights);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->raysParticle);
-    w.Field();
-    if (haveR) w.Printf("%llu", (unsigned long long)gpu->rasterUploadBytes);
-    w.Field();
-    if (haveR) w.Printf("%u", gpu->rasterUploadDroppedBatches);
-
-    w.Field();
-    if (haveRep) w.Printf("%u", rep->windowId);
-    w.Field();
-    if (haveRep) w.Printf("%u", rep->frames);
-    w.Field();
-    if (haveRep) w.Printf("%u", rep->rendererSamples);
-
-    for (uint32_t idx = 6; idx <= 8; ++idx)
-    {
-        w.Field();
-        if (haveR) w.Printf("%u", gpu->raysPerCategory[idx]);
-    }
+    WriteStatsGpuSection(w, pSnap);
+    WriteStatsCpuSection(w, pSnap);
+    WriteStatsRayCounters(w, pSnap);
+    WriteStatsWindowAndCache(w, pSnap);
     return w.Finish();
 }
 
@@ -346,44 +421,25 @@ uint32_t qrProfilerFormatBenchCsvHeader(char *pOut, uint32_t capacity)
     return w.Finish();
 }
 
-uint32_t qrProfilerFormatBenchCsvRow(uint32_t frameIndex, double timeMs, double intervalMs,
-                                     const double *pFrameScopeMs, uint32_t scopeCount,
-                                     const QrFrameStats *pRenderer,
-                                     const QrComposePostGpuTimings *pComposePost,
-                                     char *pOut, uint32_t capacity)
+uint32_t qrProfilerFormatBenchCsvRow(const QrProfilerBenchCsvRowInfo *pInfo, char *pOut, uint32_t capacity)
 {
     BufferWriter w { pOut, capacity };
-    const uint32_t gpuValid = pRenderer ? pRenderer->gpuTimingValid : 0u;
-    const float    gpuFrameMs = pRenderer ? pRenderer->gpuFrameMs : 0.0f;
+    if (!pInfo)
+        return w.Finish();
+    const uint32_t gpuValid = pInfo->pRenderer ? pInfo->pRenderer->gpuTimingValid : 0u;
+    const float    gpuFrameMs = pInfo->pRenderer ? pInfo->pRenderer->gpuFrameMs : 0.0f;
 
-    w.Printf("%u,%.4f,%.4f,%u,%.4f", frameIndex, timeMs, intervalMs, gpuValid, gpuFrameMs);
+    w.Printf("%u,%.4f,%.4f,%u,%.4f", pInfo->frameIndex, pInfo->timeMs, pInfo->intervalMs, gpuValid, gpuFrameMs);
 
     const uint32_t scopes = qrProfilerGetScopeCount();
     for (uint32_t i = 0; i < scopes; ++i)
     {
         if (IsGaugeScope(i))
             continue;
-        const double v = (pFrameScopeMs && i < scopeCount) ? pFrameScopeMs[i] : 0.0;
+        const double v = (pInfo->pFrameScopeMs && i < pInfo->scopeCount) ? pInfo->pFrameScopeMs[i] : 0.0;
         w.Printf(",%.4f", v);
     }
-    for (uint32_t i = 0; i < QR_CPU_PASS_COUNT; ++i)
-        w.Printf(",%.4f", pRenderer ? pRenderer->cpuPassMs[i] : 0.0f);
-    for (uint32_t i = 0; i < QR_GPU_PASS_COUNT; ++i)
-        w.Printf(",%.4f", pRenderer ? pRenderer->gpuPassMs[i] : 0.0f);
-
-    if (pComposePost && pComposePost->valid)
-    {
-        w.Printf(",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", pComposePost->composeTemporalMs, pComposePost->composeAtrousMs,
-                 pComposePost->composeOverlayMs, pComposePost->composeOpticalMs, pComposePost->postFinishMs,
-                 pComposePost->postCopyMs);
-    }
-    else
-    {
-        w.Append(",0.0000,0.0000,0.0000,0.0000,0.0000,0.0000");
-    }
-    w.Printf(",%u,%u,%u,%u", pRenderer ? pRenderer->apiCallsGeometry : 0u,
-             pRenderer ? pRenderer->apiCallsRasterized : 0u, pRenderer ? pRenderer->apiCallsLights : 0u,
-             pRenderer ? pRenderer->renderedUiOnly : 0u);
+    WriteBenchPassTimings(w, pInfo->pRenderer, pInfo->pComposePost);
     return w.Finish();
 }
 

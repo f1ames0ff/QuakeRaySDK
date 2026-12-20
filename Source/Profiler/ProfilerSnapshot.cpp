@@ -253,26 +253,45 @@ const QrProfilerSnapshot *qrProfilerOverlaySnapshot(void)
     return o.sampled ? &o.snapshot : nullptr;
 }
 
-uint32_t qrProfilerOverlaySeries(QrProfilerSeriesKind kind, uint32_t index, const float **ppOutSamples)
+namespace
 {
-    OverlayState &o = O();
-    const Series *s = nullptr;
+
+const Series *FindIndexedSeries(const OverlayState &o, QrProfilerSeriesKind kind, uint32_t index)
+{
     switch (kind)
     {
-    case QR_PROFILER_SERIES_GPU_FRAME: s = &o.gpuFrame; break;
-    case QR_PROFILER_SERIES_GPU_PASS: s = index < QR_GPU_PASS_COUNT ? &o.gpuPass[index] : nullptr; break;
-    case QR_PROFILER_SERIES_ID8: s = index < QR_PROFILER_ID8_COUNT ? &o.id8[index] : nullptr; break;
-    case QR_PROFILER_SERIES_COMPOSE_POST: s = index < QR_PROFILER_CP_COUNT ? &o.compose[index] : nullptr; break;
-    case QR_PROFILER_SERIES_CPU_FRAME: s = &o.cpuFrame; break;
-    case QR_PROFILER_SERIES_CPU_MAIN: s = &o.cpuMain; break;
-    case QR_PROFILER_SERIES_CPU_WAIT: s = &o.cpuWait; break;
-    case QR_PROFILER_SERIES_DRAW_MAX: s = &o.drawMax; break;
-    case QR_PROFILER_SERIES_DRAW_AVG: s = &o.drawAvg; break;
-    case QR_PROFILER_SERIES_RENDERER_CPU: s = index < QR_CPU_PASS_COUNT ? &o.rendererCpu[index] : nullptr; break;
-    case QR_PROFILER_SERIES_SCOPE: s = index < QR_PROFILER_MAX_SCOPES ? &o.scope[index] : nullptr; break;
-    case QR_PROFILER_SERIES_DYN_BLAS_MS: s = &o.dynBlasMs; break;
-    default: break;
+    case QR_PROFILER_SERIES_GPU_PASS: return index < QR_GPU_PASS_COUNT ? &o.gpuPass[index] : nullptr;
+    case QR_PROFILER_SERIES_ID8: return index < QR_PROFILER_ID8_COUNT ? &o.id8[index] : nullptr;
+    case QR_PROFILER_SERIES_COMPOSE_POST: return index < QR_PROFILER_CP_COUNT ? &o.compose[index] : nullptr;
+    case QR_PROFILER_SERIES_RENDERER_CPU: return index < QR_CPU_PASS_COUNT ? &o.rendererCpu[index] : nullptr;
+    case QR_PROFILER_SERIES_SCOPE: return index < QR_PROFILER_MAX_SCOPES ? &o.scope[index] : nullptr;
+    default: return nullptr;
     }
+}
+
+const Series *FindScalarSeries(const OverlayState &o, QrProfilerSeriesKind kind)
+{
+    switch (kind)
+    {
+    case QR_PROFILER_SERIES_GPU_FRAME: return &o.gpuFrame;
+    case QR_PROFILER_SERIES_CPU_FRAME: return &o.cpuFrame;
+    case QR_PROFILER_SERIES_CPU_MAIN: return &o.cpuMain;
+    case QR_PROFILER_SERIES_CPU_WAIT: return &o.cpuWait;
+    case QR_PROFILER_SERIES_DRAW_MAX: return &o.drawMax;
+    case QR_PROFILER_SERIES_DRAW_AVG: return &o.drawAvg;
+    case QR_PROFILER_SERIES_DYN_BLAS_MS: return &o.dynBlasMs;
+    default: return nullptr;
+    }
+}
+
+} // namespace
+
+uint32_t qrProfilerOverlaySeries(QrProfilerSeriesKind kind, uint32_t index, const float **ppOutSamples)
+{
+    const OverlayState &o = O();
+    const Series       *s = FindIndexedSeries(o, kind, index);
+    if (!s)
+        s = FindScalarSeries(o, kind);
     if (ppOutSamples)
         *ppOutSamples = s ? s->samples.data() : nullptr;
     return s ? s->count : 0u;

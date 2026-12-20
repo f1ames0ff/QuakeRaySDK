@@ -292,11 +292,18 @@ void     qrProfilerFormatColumnName(const char *name, char *pOut, uint32_t capac
 uint32_t qrProfilerFormatStatsCsvHeader(char *pOut, uint32_t capacity);
 uint32_t qrProfilerFormatStatsCsvRow(double timeSec, const QrProfilerSnapshot *pSnap, char *pOut, uint32_t capacity);
 uint32_t qrProfilerFormatBenchCsvHeader(char *pOut, uint32_t capacity);
-uint32_t qrProfilerFormatBenchCsvRow(uint32_t frameIndex, double timeMs, double intervalMs,
-                                     const double *pFrameScopeMs, uint32_t scopeCount,
-                                     const QrFrameStats *pRenderer,
-                                     const QrComposePostGpuTimings *pComposePost,
-                                     char *pOut, uint32_t capacity);
+typedef struct QrProfilerBenchCsvRowInfo
+{
+    uint32_t                       frameIndex;
+    double                         timeMs;
+    double                         intervalMs;
+    const double                  *pFrameScopeMs;
+    uint32_t                       scopeCount;
+    const QrFrameStats            *pRenderer;
+    const QrComposePostGpuTimings *pComposePost;
+} QrProfilerBenchCsvRowInfo;
+
+uint32_t qrProfilerFormatBenchCsvRow(const QrProfilerBenchCsvRowInfo *pInfo, char *pOut, uint32_t capacity);
 
 QrBool32 qrProfilerRecordStart(const char *filePath, float intervalSeconds);
 void     qrProfilerRecordSample(const QrProfilerSnapshot *pSnap, double timeSec);

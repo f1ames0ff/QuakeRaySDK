@@ -309,11 +309,10 @@ void TestCsvAndRecorder()
     QrComposePostGpuTimings cp {};
     cp.valid = 1;
     cp.composeTemporalMs = 0.5f;
-    const uint32_t brLen = qrProfilerFormatBenchCsvRow(0, 16.6, 16.6, frameMs, QR_PROFILER_MAX_SCOPES,
-                                                       &snap.renderer, &cp, nullptr, 0);
+    const QrProfilerBenchCsvRowInfo benchRow { 0, 16.6, 16.6, frameMs, QR_PROFILER_MAX_SCOPES, &snap.renderer, &cp };
+    const uint32_t brLen = qrProfilerFormatBenchCsvRow(&benchRow, nullptr, 0);
     std::vector<char> brBuf(brLen + 1u);
-    qrProfilerFormatBenchCsvRow(0, 16.6, 16.6, frameMs, QR_PROFILER_MAX_SCOPES, &snap.renderer, &cp,
-                                brBuf.data(), (uint32_t)brBuf.size());
+    qrProfilerFormatBenchCsvRow(&benchRow, brBuf.data(), (uint32_t)brBuf.size());
     Require(CountCsvColumns(bhBuf.data()) == CountCsvColumns(brBuf.data()), "bench header and row column counts match");
 
     const char *tmpPath = "/tmp/qray_profiler_csv_test.dump";
