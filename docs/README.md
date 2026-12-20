@@ -53,7 +53,7 @@ The C++ contracts lower to `qray.h`; they do not create a second scene path.
 |---|---|
 | [embedding.md](embedding.md) | First integration, build/package setup, instance creation and frame lifecycle. |
 | [agent-integration-guide.md](agent-integration-guide.md) | QuakeRaySDK Integration Guide for Agents: Master Feature Directory, SDK/adapter boundaries, runtime embedding, `EditorFormatAdapter` guide, and pitfalls. |
-| [features/](features/core-rendering-and-world.md) | Ten per-feature Host Implementation Checklists & Agent Audit Templates (`CORE`, `MAT`, `LGT`, `SKY`, `FX`, `LIQ`, `UPS`, `AUD`, `PHYS`, `ED`). |
+| [features/](features/core-rendering-and-world.md) | Eleven per-feature Host Implementation Checklists & Agent Audit Templates (`CORE`, `MAT`, `LGT`, `SKY`, `FX`, `LIQ`, `UPS`, `AUD`, `PHYS`, `ED`, `PROF`). |
 | [gpu-context.md](gpu-context.md) | SDK-owned shared NVRHI/Vulkan device, create-time requirements, resource ownership and frame hooks. |
 | [api.md](api.md) | Public function catalogue, state lifetime, synchronization and error rules. |
 | [spatial-contract.md](spatial-contract.md) | Meter-valued inputs, axes, handedness and conversion rules. |

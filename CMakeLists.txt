@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.93.3 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.94.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -57,12 +57,17 @@ set(QR_JOLT_SOURCE_DIR "" CACHE PATH "Optional path to JoltPhysics source tree (
 set(renderer_PUBLIC_HEADERS
     Include/qray/qray.h
     Include/qray/host_contract.h
-    Include/qray/gpu_context.h)
+    Include/qray/gpu_context.h
+    Include/qray/profiler.h
+    Include/qray/profiler_overlay.h)
 
 set(renderer_SOURCES
     Source/qray.cpp
     Source/HostContracts.cpp
     Source/GpuContext.cpp
+    Source/Profiler/Profiler.cpp
+    Source/Profiler/ProfilerCsv.cpp
+    Source/Profiler/ProfilerSnapshot.cpp
     Source/VulkanDevice.cpp
     Source/VulkanDevice_Init.cpp
     Source/Buffer.cpp
@@ -285,6 +290,15 @@ if(QR_RENDERER_STANDALONE)
 endif()
 
 if(QR_BUILD_TESTS)
+    add_executable(qray_profiler_tests Tests/ProfilerTests.cpp
+        Source/Profiler/Profiler.cpp Source/Profiler/ProfilerCsv.cpp Source/Profiler/ProfilerSnapshot.cpp)
+    target_include_directories(qray_profiler_tests PRIVATE Include Source/Profiler)
+    target_compile_features(qray_profiler_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_profiler_tests PRIVATE QR_STATIC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(qray_profiler_tests PRIVATE Threads::Threads)
+    add_test(NAME qray_profiler_tests COMMAND qray_profiler_tests)
+
     add_executable(qray_host_contract_tests Tests/HostContractTests.cpp Source/HostContracts.cpp)
     target_compile_features(qray_host_contract_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_host_contract_tests PRIVATE QR_STATIC)
@@ -1345,6 +1359,15 @@ add_library(renderer STATIC
 
 add_library(qray::renderer ALIAS renderer)
 
+# Shared six-tab performance overlay: compiled inside the consumer's target against the
+# consumer's Dear ImGui (the consumer provides <imgui.h>), so hosts and quakerayeditor draw the
+# same overlay without the SDK forcing its own ImGui copy on them.
+add_library(qray_profiler_overlay INTERFACE)
+add_library(qray::profiler_overlay ALIAS qray_profiler_overlay)
+target_sources(qray_profiler_overlay INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Source/Profiler/ProfilerOverlayImGui.cpp>)
+target_link_libraries(qray_profiler_overlay INTERFACE renderer)
+
 target_compile_features(renderer PRIVATE cxx_std_20)
 
 # Keep the vendored renderer warnings under control (the host build uses /WX).
@@ -1622,7 +1645,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.93.3")
+set(QRAY_RENDERER_VERSION "0.94.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember
@@ -1677,6 +1700,7 @@ if(WIN32)
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
@@ -1697,6 +1721,7 @@ else()
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_HEADERS_ROOT}/api/include")
         install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"

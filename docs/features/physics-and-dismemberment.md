@@ -1,6 +1,6 @@
 # Feature Checklist: Jolt Ragdoll Physics, Dismemberment & Wall-Pinning
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/physics.h`, `Include/qray/rig.h`, `Include/qray/rig_baker.h`, `Include/qray/dismember_preset.h`, `Include/qray/mesh_cut.h` | **SDK Scope:** `qray::dismember` + `qray::physics` (`QR_BUILD_DISMEMBER=ON`, `QR_BUILD_PHYSICS=ON`, JoltPhysics) | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/physics.h`, `Include/qray/rig.h`, `Include/qray/rig_baker.h`, `Include/qray/dismember_preset.h`, `Include/qray/mesh_cut.h` | **SDK Scope:** `qray::dismember` + `qray::physics` (`QR_BUILD_DISMEMBER=ON`, `QR_BUILD_PHYSICS=ON`, JoltPhysics) | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

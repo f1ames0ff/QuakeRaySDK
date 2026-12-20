@@ -1,6 +1,6 @@
 # Feature Checklist: Surface Stains, Liquid Waves, ScreenLiquids & Post-Effects
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `Include/qray/effects_policy.h` | **SDK Scope:** `qray::renderer` | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `Include/qray/effects_policy.h` | **SDK Scope:** `qray::renderer` | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

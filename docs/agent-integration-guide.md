@@ -22,6 +22,7 @@ Every major SDK subsystem has a dedicated, uniformly structured **Host Implement
 | 8 | **Spatial Audio, Neutral HRTF & EFX Acoustics** | [features/spatial-audio.md](features/spatial-audio.md) | `qray::audio` (`audio_device.h`, `audio_acoustics.h`, `audio_efx.h`) | `AUD-01`..`AUD-10` | `quakeray-neutral.mhr`, pre-device HRTF path, unit-scale align, `BSinc24`, 13-ray room probe, underwater reverb, occlusion, `across_water`, teardown |
 | 9 | **Jolt Ragdoll Physics, Dismemberment & Wall-Pinning** | [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) | `qray::dismember` + `qray::physics` (`physics.h`, `rig*.h`, `dismember_preset.h`, `mesh_cut.h`) | `PHYS-01`..`PHYS-13` | Callbacks, rigs/presets, water/glass world filtering, kinematic crush, 3-way kill planner, live pose & inertia, severed caps, post-death hits/blasts, wall-pins, liquids, debug wireframes, expansions |
 | 10 | **Shared Editor Runtime, Format Adapter & Authoring Parity** | [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) | `editor/` shared runtime + host adapter (`EditorSceneRuntime.h`, `Scene.h`, `Assets.h`, `Editor*.h`) | `ED-01`..`ED-10` | 12 shared modules, VFS callbacks, exact load/frame order, 5 YAML configs, surface islands, overlay classification/tints, `ResolveDynamicMaterial`, props, `Play Level`, parity tests |
+| 11 | **Diagnostics, Profiling & Performance Overlay** | [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) | `qray::renderer` + `qray::profiler_overlay` (`profiler.h`, `profiler_overlay.h`) | `PROF-01`..`PROF-10` | Canonical scopes, budgets, lock-free thread merge, async transactions, atomic snapshots, 6-tab ImGui overlay, CSV/benchmark recording |
 
 ---
 
@@ -603,7 +604,7 @@ Never allocate fresh sequential light IDs each frame! Three GPU subsystems key o
 - **Gameplay queries, cvar forwarding, & runtime diagnostics:**
   - Implement engine gameplay queries (`R_LightPoint`, `MarkFragments`) directly over `EditorSceneRuntime` (`scene.lights`, `scene.surfaces`) instead of keeping a separate CPU BSP copy.
   - Forward host `rt_*` console cvars into `EditorRenderSettings` via `ApplyEditorGlobalSettingText`.
-  - Use `qrGetFrameStatsEx`, `qrGetLightGridStats` / `qrGetLightGridList` / `qrGetLightGridTail`, and `qrGetIdTech8GpuTimings` / `qrGetComposePostGpuTimings` to verify LightGrid saturation, Wave 3 sub-pass timings, dynamic BLAS filter counters, and active light counts.
+  - Use `qrGetFrameStatsEx`, `qrGetLightGridStats` / `qrGetLightGridList` / `qrGetLightGridTail`, and `qrGetIdTech8GpuTimings` / `qrGetComposePostGpuTimings` to verify LightGrid saturation, Wave 3 sub-pass timings, dynamic BLAS filter counters, and active light counts. For the shared profiler, canonical scopes, CSV recording, and 6-tab ImGui overlay, follow [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) (`PROF-01`..`PROF-10`).
   - Note DTAL coplanar merging (`BrushDtalCluster` in `editor/EditorDtalPipeline.cpp`, configurable via `dtalGroups`/`dtalSpacing`/`dtalMaxGroups`) and default `rt_dtal_proxy = false` (`editor/EditorSettings.h`).
 
 ### 1.5 Runtime Decals, Sprites, Translucent FX, Particles, Smoke, Smooth Normals, & HDR Overlay Blending

@@ -1,6 +1,6 @@
 # Feature Checklist: Spatial Audio, Neutral HRTF & EFX Acoustics
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/audio_device.h`, `Include/qray/audio_acoustics.h`, `Include/qray/audio_efx.h` | **SDK Scope:** `qray::audio` (`QR_BUILD_AUDIO=ON`, OpenAL Soft) | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/audio_device.h`, `Include/qray/audio_acoustics.h`, `Include/qray/audio_efx.h` | **SDK Scope:** `qray::audio` (`QR_BUILD_AUDIO=ON`, OpenAL Soft) | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

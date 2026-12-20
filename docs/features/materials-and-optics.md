@@ -1,6 +1,6 @@
 # Feature Checklist: Materials, Transparency, Overlays & Liquid Optics
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `editor/EditorMaterial.h`, `editor/EditorOverlayPipeline.h` | **SDK Scope:** `qray::renderer` + optional `editor/` shared pipeline | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `editor/EditorMaterial.h`, `editor/EditorOverlayPipeline.h` | **SDK Scope:** `qray::renderer` + optional `editor/` shared pipeline | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

@@ -1,6 +1,6 @@
 # Feature Checklist: Particles, Volumetric Smoke, Vector Fields, Decals & Level FX
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `Include/qray/level_effects.h`, `Include/qray/sprite_effects.h`, `editor/EditorParticles.h` | **SDK Scope:** `qray::renderer` (+ optional `editor/` shared runtime) | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `Include/qray/level_effects.h`, `Include/qray/sprite_effects.h`, `editor/EditorParticles.h` | **SDK Scope:** `qray::renderer` (+ optional `editor/` shared runtime) | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

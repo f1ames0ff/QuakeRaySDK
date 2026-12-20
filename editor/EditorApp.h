@@ -954,6 +954,8 @@ private:
     bool m_previewLightStyles = true;
     float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };
     bool m_torchMode = false;
+    bool m_showPerfOverlay = false; // shared qray::profiler overlay (View > Performance Overlay)
+    int  m_perfOverlayTab = 0;
     bool m_customPlacing = false;
     int32_t m_customCloning = -1;
     bool m_placingSun = false;

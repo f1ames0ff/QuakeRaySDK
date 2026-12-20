@@ -67,13 +67,13 @@ set(QR_EDITOR_COMMON_SOURCES
 if(WIN32)
     add_executable(quakerayeditor WIN32 ${QR_EDITOR_COMMON_SOURCES} EditorPlatformWin32.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui user32 gdi32 shell32 advapi32 winhttp)
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember qray::profiler_overlay quakerayeditor_imgui user32 gdi32 shell32 advapi32 winhttp)
 else()
     find_package(X11 REQUIRED)
     find_package(Threads REQUIRED)
     add_executable(quakerayeditor ${QR_EDITOR_COMMON_SOURCES} EditorPlatformX11.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_XLIB)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember qray::profiler_overlay quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
     set_target_properties(quakerayeditor PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN")

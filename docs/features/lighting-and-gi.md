@@ -1,6 +1,6 @@
 # Feature Checklist: Wave 3 id Tech 8 GPU Lighting, GI & Light Management
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `editor/EditorDtalPipeline.h` | **SDK Scope:** `qray::renderer` (+ `editor/` DTAL pipeline when shared) | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `editor/EditorDtalPipeline.h` | **SDK Scope:** `qray::renderer` (+ `editor/` DTAL pipeline when shared) | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

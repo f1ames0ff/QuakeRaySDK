@@ -4047,6 +4047,11 @@ void EditorApp::DrawViewMenu()
         m_physics.showCollisionBoxes = !m_physics.showCollisionBoxes;
     }
 
+    if (ImGui::MenuItem("Performance Overlay", "Ctrl+Shift+P", m_showPerfOverlay))
+    {
+        m_showPerfOverlay = !m_showPerfOverlay;
+    }
+
     if (ImGui::MenuItem("Reset Camera to Spawn", "Home", false, m_sceneLoaded))
     {
         ResetCameraToScene();

@@ -17,6 +17,8 @@
 
 #include "EditorApp.h"
 
+#include <qray/profiler_overlay.h>
+
 #include <qray/effects_policy.h>
 #ifdef QR_EDITOR_HAS_JOLT_PHYSICS
 #include <qray/physics.h>
@@ -2805,6 +2807,15 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         DrawViewportOverlay();
     }
 
+    if (m_showPerfOverlay)
+    {
+        QrProfilerOverlayDrawInfo perf = {};
+        perf.tab = QrProfilerTab(std::clamp(m_perfOverlayTab, 0, int(QR_PROFILER_TAB_COUNT) - 1));
+        perf.y = 72.0f; // below the menu bar
+        perf.hint = "Ctrl+Shift+Left/Right or Ctrl+Shift+1..6: switch tab   View > Performance Overlay: hide";
+        qrProfilerOverlayDraw(&perf);
+    }
+
     const bool submitUi = !ShouldSuppressUiForScreenshot();
     m_ui.EndFrame(m_instance, m_clientWidth, m_clientHeight, submitUi);
 }
@@ -3455,9 +3466,15 @@ void EditorApp::Frame()
     }
 
     m_fpsCounter.Sample(rawDeltaSeconds);
+    // Same profiler contract as every runtime host: the frame scope brackets the whole frame,
+    // qrDrawFrame is timed in SubmitSceneFrame, and the overlay samples the published window.
+    qrProfilerFrameBegin(m_showPerfOverlay ? QR_TRUE : QR_FALSE);
     RenderSceneFrameContents(deltaSeconds);
     CommitPendingUndoSnapshotIfNeeded();
     SubmitSceneFrame();
+    qrProfilerFrameEnd(nullptr, 0);
+    qrProfilerTryPublish(QR_PROFILER_DEFAULT_WINDOW_SEC);
+    qrProfilerOverlayUpdate(m_instance, m_showPerfOverlay ? QR_TRUE : QR_FALSE, QR_PROFILER_DEFAULT_WINDOW_SEC);
 }
 
 namespace
@@ -3546,7 +3563,7 @@ void EditorApp::SubmitSceneFrame()
                                             QR_DRAW_FRAME_RAY_CULL_SKY_BIT);
     draw.currentTime = m_frameTimeSeconds;
     draw.renderUiOnly = m_sceneLoaded ? 0 : 1;
-    draw.enableCpuProfiling = 0;
+    draw.enableCpuProfiling = m_showPerfOverlay ? 1 : 0;
 
     m_runtime.PopulateDrawFrame(m_instance, eye, m_clientWidth, m_clientHeight, m_frameParams, draw);
     SyncHdrDisplayStatusToSettings(m_instance, m_runtime.settings);
@@ -3575,7 +3592,15 @@ void EditorApp::SubmitSceneFrame()
 
     TryRequestScreenshot();
 
+    const double   drawStart = qrProfilerBegin();
     const QrResult drawResult = EditorDrawFrame(m_instance, &draw);
+    qrProfilerEnd(QR_PROFILER_SCOPE_DRAWFRAME, drawStart);
+    if (m_showPerfOverlay)
+    {
+        QrFrameStats stats = {};
+        if (qrGetFrameStatsEx(m_instance, &stats) == QR_SUCCESS && stats.cpuTimingValid)
+            qrProfilerRecordRenderer(&stats);
+    }
 
     if (drawResult != QR_SUCCESS)
     {
@@ -4131,6 +4156,28 @@ void EditorApp::HandleUndoRedoShortcut(bool shift)
 
 void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
 {
+    // Ctrl+Shift+P toggles the shared performance overlay; while it is shown Ctrl+Shift+Left/Right
+    // and Ctrl+Shift+1..6 switch its tab (the same bindings as the runtime hosts).
+    if (shift && key == EditorKey::P)
+    {
+        m_showPerfOverlay = !m_showPerfOverlay;
+        return;
+    }
+    if (shift && m_showPerfOverlay)
+    {
+        const int tabs = int(QR_PROFILER_TAB_COUNT);
+        if (key == EditorKey::Left || key == EditorKey::Right)
+        {
+            m_perfOverlayTab = (m_perfOverlayTab + (key == EditorKey::Right ? 1 : tabs - 1)) % tabs;
+            return;
+        }
+        if (key >= EditorKey::Num1 && key <= EditorKey::Num6)
+        {
+            m_perfOverlayTab = int(key) - int(EditorKey::Num1);
+            return;
+        }
+    }
+
     switch (key)
     {
     case EditorKey::Z:
@@ -13872,4 +13919,5 @@ void EditorApp::Shutdown()
         m_physics.joltInitialized = false;
     }
 #endif
+    qrProfilerShutdown();
 }

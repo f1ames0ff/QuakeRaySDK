@@ -1,6 +1,6 @@
 # Feature Checklist: Upscaling (FSR 3 / FSR 4), Frame Generation, HDR & Async Readback
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h` | **SDK Scope:** `qray::renderer` + runtime FidelityFX providers | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h` | **SDK Scope:** `qray::renderer` + runtime FidelityFX providers | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 

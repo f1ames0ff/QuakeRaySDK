@@ -1,6 +1,6 @@
 # Feature Checklist: Shared Editor Runtime, Format Adapter & Authoring Parity
 
-> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `editor/EditorSceneRuntime.h`, `editor/Scene.h`, `editor/Assets.h`, `editor/EditorSession.h`, `editor/EditorMaterial.h`, `editor/EditorDtalPipeline.h`, `editor/EditorOverlayPipeline.h`, `editor/EditorDecorations.h`, `editor/EditorParticles.h`, `editor/EditorSettings.h`, `editor/EditorSpatial.h`, `editor/EditorLightSelection.h` | **SDK Scope:** `editor/` shared runtime (12 UI-free modules) + host `EditorFormatAdapter` | **SDK Version:** `0.93.0` (`QR_API_VERSION 1.12.0000`)
+> **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `editor/EditorSceneRuntime.h`, `editor/Scene.h`, `editor/Assets.h`, `editor/EditorSession.h`, `editor/EditorMaterial.h`, `editor/EditorDtalPipeline.h`, `editor/EditorOverlayPipeline.h`, `editor/EditorDecorations.h`, `editor/EditorParticles.h`, `editor/EditorSettings.h`, `editor/EditorSpatial.h`, `editor/EditorLightSelection.h` | **SDK Scope:** `editor/` shared runtime (12 UI-free modules) + host `EditorFormatAdapter` | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
 ## 1. Scope & Applicability
 
