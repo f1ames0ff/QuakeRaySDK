@@ -6,6 +6,26 @@ This document is the end-to-end engineering playbook distilled from integrating 
 
 ---
 
+## SDK Feature Directory & Host Implementation Checklists
+
+Every major SDK subsystem has a dedicated, uniformly structured **Host Implementation Contract & Audit Checklist** under [docs/features/](features/core-rendering-and-world.md). Before declaring any feature integrated in a host engine — or when auditing an existing host — open its checklist and evaluate **every row** (`PASS` / `PARTIAL` / `STUB` / `MISSING` / `N/A`) using its built-in **Section 6 Audit Template**. A feature is **not complete** if any `Required` row (or applicable `Conditional` row) leaves stubbed zero fields (`weapon_class = 0`, `allow_dismember = 0`, `prev == curr` transform), skips required drains (`PopCrushedRagdoll`, `PopWallPinEvent`, `PopChunkImpact`), omits liquid/glass collision filters, uses sequential per-frame light `uniqueID`s, hardcodes OS-specific availability stubs (`#ifndef _WIN32`), or leaves expansion/mission-pack game modules unwired.
+
+| # | Feature Area | Checklist File | SDK Target & Headers | ID Prefix | Scope |
+|---|---|---|---|---|---|
+| 1 | **Core Rendering, World, Dynamic Entities & Lifecycle** | [features/core-rendering-and-world.md](features/core-rendering-and-world.md) | `qray::renderer` (`qray.h`, `host_contract.h`, `gpu_context.h`) | `CORE-01`..`CORE-12` | Windowing, spatial boundary, static/mover `*1..*N` geometry, characters, `SWAPCHAIN` UI, portals, teardown |
+| 2 | **Materials, Transparency, Overlays & Liquid Optics** | [features/materials-and-optics.md](features/materials-and-optics.md) | `qray::renderer` + `editor/` (`qray.h`, `EditorMaterial.h`, `EditorOverlayPipeline.h`) | `MAT-01`..`MAT-10` | PBR textures, cutouts/RGB bleed, `animMap`/video, Relief POM, water/acid/caustics, glass, SSS, `force_rasterize`, overlay categories/tints |
+| 3 | **Wave 3 id Tech 8 GPU Lighting, GI & Light Management** | [features/lighting-and-gi.md](features/lighting-and-gi.md) | `qray::renderer` (+ `EditorDtalPipeline.h`) (`qray.h`) | `LGT-01`..`LGT-14` | Persistent `uniqueID`s, LightGrid, ReSTIR + Adaptive ReSTIR, WRC, LightVolume, FinalGather, Specular, SSDO, Froxels, Async, `skyVis`, lightstyles |
+| 4 | **Sky, Atmosphere, God Rays & Fog** | [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) | `qray::renderer` (`qray.h`) | `SKY-01`..`SKY-08` | `SKY` visibility tagging, cubemap/raster/procedural Sky Phase 1 & 2, planets, cloud shadows, god rays, level/local fog |
+| 5 | **Particles, Volumetric Smoke, Vector Fields, Decals & Level FX** | [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) | `qray::renderer` + `editor/` (`qray.h`, `level_effects.h`, `sprite_effects.h`, `EditorParticles.h`) | `FX-01`..`FX-10` | Traced vs raster routing, `qrUploadDecal`, clipped decal order, sprite/HDR hygiene, `PARTICLE` / `SMOKE`, GPU bursts/emitters, vector fields, medium volumes, `qray::fx::Runtime` |
+| 6 | **Surface Stains, Liquid Waves, `ScreenLiquids` & Post-Effects** | [features/liquids-stains-and-postfx.md](features/liquids-stains-and-postfx.md) | `qray::renderer` (`qray.h`, `effects_policy.h`) | `LIQ-01`..`LIQ-10` | Persistent stains (`stainObjectId`, wetness), liquid splashes & waves, underwater media/murk, `ScreenLiquids`, distortions, tonemapping, post-FX |
+| 7 | **Upscaling (FSR 3 / FSR 4), Frame Generation, HDR & Async Readback** | [features/upscaling-hdr-and-readback.md](features/upscaling-hdr-and-readback.md) | `qray::renderer` + FFX runtime (`qray.h`) | `UPS-01`..`UPS-06` | Runtime FSR3/FSR4/DLSS availability queries, FFX packaging, FG VSync pacing, HDR output, non-blocking async readback, path sanitization |
+| 8 | **Spatial Audio, Neutral HRTF & EFX Acoustics** | [features/spatial-audio.md](features/spatial-audio.md) | `qray::audio` (`audio_device.h`, `audio_acoustics.h`, `audio_efx.h`) | `AUD-01`..`AUD-10` | `quakeray-neutral.mhr`, pre-device HRTF path, unit-scale align, `BSinc24`, 13-ray room probe, underwater reverb, occlusion, `across_water`, teardown |
+| 9 | **Jolt Ragdoll Physics, Dismemberment & Wall-Pinning** | [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) | `qray::dismember` + `qray::physics` (`physics.h`, `rig*.h`, `dismember_preset.h`, `mesh_cut.h`) | `PHYS-01`..`PHYS-13` | Callbacks, rigs/presets, water/glass world filtering, kinematic crush, 3-way kill planner, live pose & inertia, severed caps, post-death hits/blasts, wall-pins, liquids, debug wireframes, expansions |
+| 10 | **Shared Editor Runtime, Format Adapter & Authoring Parity** | [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) | `editor/` shared runtime + host adapter (`EditorSceneRuntime.h`, `Scene.h`, `Assets.h`, `Editor*.h`) | `ED-01`..`ED-10` | 12 shared modules, VFS callbacks, exact load/frame order, 5 YAML configs, surface islands, overlay classification/tints, `ResolveDynamicMaterial`, props, `Play Level`, parity tests |
+| 11 | **Diagnostics, Profiling & Performance Overlay** | [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) | `qray::renderer` + `qray::profiler_overlay` (`profiler.h`, `profiler_overlay.h`) | `PROF-01`..`PROF-10` | Canonical scopes, budgets, lock-free thread merge, async transactions, atomic snapshots, 6-tab ImGui overlay, CSV/benchmark recording |
+
+---
+
 ## Architecture, Strict Responsibility Boundaries & Single Shared Scene Pipeline
 
 `QuakeRaySDK` is a source-level Vulkan/NVRHI ray-tracing renderer plus a reusable, engine-neutral scene runtime and authoring shell (`editor/`), alongside optional companion static libraries for spatial audio (`qray::audio`), rigging/mesh slicing (`qray::dismember`), and Jolt physics (`qray::physics`). It intentionally excludes game-specific map/model/shader parsers, engine VFS implementations, and gameplay simulation.
@@ -519,6 +539,8 @@ Zero-initializing structs vs passing `nullptr` triggers distinct SDK code paths 
 
 ### 1.3 id Tech 8 GPU Lighting Architecture, Light Uploads, Stable `uniqueID`s, & Optional Sky Visibility
 
+> **Host Implementation Checklist:** [features/lighting-and-gi.md](features/lighting-and-gi.md) (`LGT-01`..`LGT-14`)
+
 QuakeRaySDK's lighting pipeline (`Wave 3 id Tech 8`) is completely host-independent: every uploaded local light automatically feeds the GPU lighting structures without any host-side cluster light list construction.
 
 #### 1. All Light Upload APIs, Limits, & Radiometric Units
@@ -555,6 +577,8 @@ Never allocate fresh sequential light IDs each frame! Three GPU subsystems key o
 
 ### 1.4 Static World, Moving Brush Submodels, Overlays, Materials, Lightstyles, & Diagnostics
 
+> **Host Implementation Checklists:** [features/core-rendering-and-world.md](features/core-rendering-and-world.md) (`CORE-04`..`CORE-11`), [features/materials-and-optics.md](features/materials-and-optics.md) (`MAT-01`..`MAT-10`), [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) (`SKY-01`..`SKY-08`)
+
 | Scene Category | SDK Mechanism | Key Implementation Notes |
 |---|---|---|
 | **Static World Geometry** | `qrBeginStaticGeometries` -> `qrUploadGeometry` -> `qrSubmitStaticGeometries` | Group draws by material/pass-through type (`OPAQUE`, `ALPHA_TESTED`, `GLASS`, `WATER`, etc.). Guard `Begin`/`Submit` with RAII (`StaticGeometryGuard`) so early returns never leave static upload open. |
@@ -580,10 +604,12 @@ Never allocate fresh sequential light IDs each frame! Three GPU subsystems key o
 - **Gameplay queries, cvar forwarding, & runtime diagnostics:**
   - Implement engine gameplay queries (`R_LightPoint`, `MarkFragments`) directly over `EditorSceneRuntime` (`scene.lights`, `scene.surfaces`) instead of keeping a separate CPU BSP copy.
   - Forward host `rt_*` console cvars into `EditorRenderSettings` via `ApplyEditorGlobalSettingText`.
-  - Use `qrGetFrameStatsEx`, `qrGetLightGridStats` / `qrGetLightGridList` / `qrGetLightGridTail`, and `qrGetIdTech8GpuTimings` / `qrGetComposePostGpuTimings` to verify LightGrid saturation, Wave 3 sub-pass timings, dynamic BLAS filter counters, and active light counts.
+  - Use `qrGetFrameStatsEx`, `qrGetLightGridStats` / `qrGetLightGridList` / `qrGetLightGridTail`, and `qrGetIdTech8GpuTimings` / `qrGetComposePostGpuTimings` to verify LightGrid saturation, Wave 3 sub-pass timings, dynamic BLAS filter counters, and active light counts. For the shared profiler, canonical scopes, CSV recording, and 6-tab ImGui overlay, follow [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) (`PROF-01`..`PROF-10`).
   - Note DTAL coplanar merging (`BrushDtalCluster` in `editor/EditorDtalPipeline.cpp`, configurable via `dtalGroups`/`dtalSpacing`/`dtalMaxGroups`) and default `rt_dtal_proxy = false` (`editor/EditorSettings.h`).
 
 ### 1.5 Runtime Decals, Sprites, Translucent FX, Particles, Smoke, Smooth Normals, & HDR Overlay Blending
+
+> **Host Implementation Checklist:** [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) (`FX-01`..`FX-06`)
 
 Every classic engine hits the same visual traps when routing combat effects, decals, pickups, and dynamic entities through a physically based HDR path tracer. Follow these seven rules verbatim:
 
@@ -630,6 +656,8 @@ Every classic engine hits the same visual traps when routing combat effects, dec
 
 ### 1.6 Asynchronous Frame Readback & VM-Safe Screenshots
 
+> **Host Implementation Checklist:** [features/upscaling-hdr-and-readback.md](features/upscaling-hdr-and-readback.md) (`UPS-04`..`UPS-06`; see `UPS-01`..`UPS-03` for FSR 3/4, FG & HDR)
+
 Use `qrRequestFrameReadback` / `qrGetFrameReadbackStatus` (instead of blocking `qrRequestScreenshot`, which calls `waitForIdle` and stalls the GPU pipeline) for screenshots, capture harnesses, and streaming:
 
 1. **Never free `readbackBuffer` before `qrDestroyInstance`:** Frame readback writes asynchronously via GPU DMA; freeing or reallocating the destination buffer while a request may still be in flight causes write-after-free on exit or resize. Keep the buffer alive until after `qrDestroyInstance` (or until `qrGetFrameReadbackStatus` confirms completion and no new request is issued).
@@ -643,6 +671,8 @@ Use `qrRequestFrameReadback` / `qrGetFrameReadbackStatus` (instead of blocking `
 5. **Sanitize screenshot paths from game VMs:** Reject or strip `/`, `\`, `..`, and `:` from filenames supplied by console commands or untrusted game VMs before opening files on disk.
 
 ### 1.7 Authored Level Effects, GPU Particles & Fluids, Surface Stains, Liquid Waves, ScreenLiquids, Post-Effects, & Sky Phase 2
+
+> **Host Implementation Checklists:** [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) (`FX-07`..`FX-10`), [features/liquids-stains-and-postfx.md](features/liquids-stains-and-postfx.md) (`LIQ-01`..`LIQ-10`), [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) (`SKY-03`..`SKY-08`)
 
 1. **Authored Level Effects & Sprite Replacements (`Include/qray/level_effects.h`, `Include/qray/sprite_effects.h`, [docs/sprite-effects.md](sprite-effects.md)):**
    - Stored per level under `<level>: effects:` inside `qray.lights.yaml`, edited in `EditorEffectsPanel`, and matched automatically during BSP load against `EditorScene::spriteMarkers` (`className`, `spriteModel`, `groupTag`, `origin`, `direction`, `suggestRadius`).
@@ -663,6 +693,8 @@ Use `qrRequestFrameReadback` / `qrGetFrameReadbackStatus` (instead of blocking `
 
 ### 1.8 Companion SDK Subsystems (`qray::audio`, `qray::dismember`, `qray::physics`)
 
+> **Host Implementation Checklists:** [features/spatial-audio.md](features/spatial-audio.md) (`AUD-01`..`AUD-10`), [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) (`PHYS-01`..`PHYS-13`)
+
 1. **Spatial Audio, Neutral HRTF, & EFX Acoustics (`qray_audio` / `qray::audio`):**
    - **Build & assets (`CMakeLists.txt`):** Controlled by `QR_BUILD_AUDIO` (default `ON`, requires `OpenAL::OpenAL`, C11). Builds `qray_audio` (in-tree alias `qray::audio`; note installed `find_package(qray_renderer)` exports `qray::qray_audio` unless `EXPORT_NAME audio` is set). Deploy `Assets/audio/quakeray-neutral.mhr` (128-tap bass-flat neutral HRTF, verifiable via `tools/generate_neutral_hrtf.py`) to `<exe_dir>/hrtf/quakeray-neutral.mhr`. Headless test `qray_audio_tests` runs under `ALSOFT_DRIVERS=null`.
    - **Lifecycle (`Include/qray/audio_device.h`, `audio_acoustics.h`, `audio_efx.h`):**
@@ -677,11 +709,13 @@ Use `qrRequestFrameReadback` / `qrGetFrameReadbackStatus` (instead of blocking `
    - `Include/qray/rig.h` (`QRIG` v2 binary format, up to `128` bones / `48` parts / `4` weights, `QR_Rig_BuildFromMD5`, serialization with `topology_hash` + VBO count verification), `Include/qray/rig_baker.h` (`QR_RigBaker_Bake` generic vertex-animation SSDR rig baker across `BIPED`/`FLYER`/`ARACHNID`/`QUADRUPED`/`SERPENT` archetypes), `Include/qray/dismember_preset.h` (`qray.dismember.yaml` parser/formatter/snapshot store, `QR_CUT_MAX_PLANES = 16`), and `Include/qray/mesh_cut.h` (`QR_MeshCut_BuildInitialPiece`, `QR_MeshCut_SliceByBoundedPlaneEx`, `Sever*` / `ApplyPreset*` / `EvalSurface` -> `QrVertex`). Both `quakerayeditor` (`editor/EditorDismember.cpp`) and `qray::physics` call `qray::dismember` directly — never re-implement cut slicing or preset parsing in the host or editor.
 3. **Optional Jolt Physics, Ragdolls, Chunks, & Wall-Pinning (`qray::physics`):**
    - `QR_BUILD_PHYSICS` (default `ON`, requires `qray::dismember` and JoltPhysics via `QR_JOLT_SOURCE_DIR`, `../third_party/JoltPhysics`, or `find_package(Jolt CONFIG)`).
-   - Initialize with `QR_PhysicsCore_InitEx(&cfg)` (`Include/qray/physics.h`), injecting host unit scale (`meters_per_unit`, default `0.025f` = 40 u/m) and gameplay callbacks (`weapon_impulse_scale`, `compute_sever_count`, `classify_hit` returning `QR_PHYSICS_HIT_{HEAVY_SEVER,EXPLOSION,WALL_PIN}`), upload static world collision via `SetWorldMesh`, sync moving doors/lifts via `SyncKinematicBrushes` + `Step(dt)`, spawn/manage up to `64` ragdolls (with wall-pinning surviving blasts) and `96` dismembered chunks (including frozen-to-static world promotion), apply explosions via `ApplyExplosion`/`ApplyExplosionEx`, and render `QrVertex` buffers from `GetRagdollRender`/`GetChunkRender`.
+   - Initialize with `QR_PhysicsCore_InitEx(&cfg)` (`Include/qray/physics.h`), injecting host unit scale (`meters_per_unit`, default `0.025f` = 40 u/m) and real gameplay callbacks (`weapon_impulse_scale`, `compute_sever_count`, `classify_hit` returning `QR_PHYSICS_HIT_{HEAVY_SEVER,EXPLOSION,WALL_PIN}`). Filter sky, liquid, glass, and triggers out of `SetWorldMesh`; sync doors/lifts via `SyncKinematicBrushes` + `Step(dt)`; track last live pose + distinct `prev_entity_mat12`/`entity_dt` for `SpawnRagdoll` (`<= 64`, plus severed surface/meat-cap and `GetRagdollPartWorldPos` attachment sync); manage `<= 96` chunks (including frozen chunk rendering/static promotion); wire real post-death `ApplyHitRay` (`allow_dismember = 1`) and `ApplyExplosion`/`ApplyExplosionEx`; feed liquid contents (`SetRagdollLiquid` / `SetChunkEnv`); drain `PopCrushedRagdoll`, `PopWallPinEvent`, and `PopChunkImpact` every frame; and optionally expose debug wireframes via `QR_PhysicsCore_CollectDebugColliders` / `BuildChunkDebugCollider`. See [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) for the complete 13-point contract matrix.
 
 ---
 
 ## Part 2 — Writing a Game-Specific `EditorFormatAdapter` for `quakerayeditor`
+
+> **Host Implementation Checklist:** [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) (`ED-01`..`ED-10`)
 
 > **Note:** `quakerayeditor` loads game formats through `EditorFormatAdapter` (`editor/Scene.h` and `editor/CMakeLists.txt`) while keeping baseline OBJ/BSP29/MDL support built in.
 

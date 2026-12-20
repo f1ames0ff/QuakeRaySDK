@@ -478,6 +478,8 @@ private:
     void HandleModeCtrlShortcut(EditorKey key);
     bool HasActiveViewportDrag() const;
     void HandleUndoRedoShortcut(bool shift);
+    bool HandlePerfOverlayShortcut(EditorKey key, bool shift);
+    bool HandleEffectsCopyPasteShortcut(EditorKey key, bool shift);
     void HandleCtrlShortcut(EditorKey key, bool shift);
     void HandleFocusLost();
     bool HasPickableSceneContent() const;
@@ -954,6 +956,8 @@ private:
     bool m_previewLightStyles = true;
     float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };
     bool m_torchMode = false;
+    bool m_showPerfOverlay = false; // shared qray::profiler overlay (View > Performance Overlay)
+    int  m_perfOverlayTab = 0;
     bool m_customPlacing = false;
     int32_t m_customCloning = -1;
     bool m_placingSun = false;
