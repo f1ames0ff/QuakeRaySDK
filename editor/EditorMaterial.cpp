@@ -190,7 +190,7 @@ bool HasFullbright(const EditorTexture *texture)
 
 bool HasEmbeddedPbrMasks(const EditorTexture *texture)
 {
-    return texture != nullptr &&
+    return texture != nullptr && texture->defaultGlossTexture.empty() &&
            (!texture->roughnessMask.empty() || !texture->metallicMask.empty());
 }
 
@@ -995,11 +995,12 @@ bool IsChromeCapableMaterial(const EditorMaterialParams &material,
         return false;
     }
 
-    const bool hasExplicitGloss = !material.glossTexture.empty() ||
-                                  (material.hasColorGloss && !material.glossBlocks.empty());
     const bool hasMirrorRoughness =
         material.roughnessOverride >= 0.0f && material.roughnessOverride < 0.02f;
-    return hasExplicitGloss || hasMirrorRoughness;
+    const bool hasColorGloss = material.hasColorGloss && !material.glossBlocks.empty();
+    const bool hasMetallicGlossMap =
+        !material.glossTexture.empty() && material.metalnessFactor > 0.0f;
+    return hasMirrorRoughness || hasColorGloss || hasMetallicGlossMap;
 }
 
 bool IsWaterFamilyPassThrough(QrGeometryPassThroughType passThrough)
@@ -2262,7 +2263,8 @@ void SampleBakeRoughnessMetallic(const BakeRoughnessInputs &inputs, uint32_t x, 
         uint8_t glossPixel[4] = {};
         SampleSourceBilinear(inputs.gloss, x, y, inputs.targetWidth, inputs.targetHeight,
                              glossPixel);
-        const float glossVal = glossPixel[0] / 255.0f;
+        const float glossVal =
+            float(std::max({ glossPixel[0], glossPixel[1], glossPixel[2] })) / 255.0f;
         roughness = ComputeGlossMapRoughness(inputs, glossVal);
         if (!inputs.metalFromNormalAlpha)
         {

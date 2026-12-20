@@ -840,7 +840,23 @@ bool HasImageExtension(const std::string &path)
 bool HasMapExtension(const std::string &path)
 {
     const std::string ext = ExtensionOf(path);
-    return ext == ".bsp" || ext == ".obj";
+    if (ext == ".bsp" || ext == ".obj")
+    {
+        return true;
+    }
+
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter())
+    {
+        for (const std::string &extraExt : adapter->extraMapExtensions)
+        {
+            if (EqualsIgnoreCase(ext, extraExt))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 bool HasModelExtension(const std::string &path)

@@ -256,6 +256,10 @@ struct EditorMaterialEntry
     EditorMaterialParams params;
     bool clearDefaultEmissive = false;
     bool clearDefaultEmissiveEnabled = false;
+    bool clearDefaultNormals = false;
+    bool clearDefaultHeight = false;
+    bool clearDefaultGloss = false;
+    bool clearDefaultGlossEnabled = false;
     bool clearDefaultMirror = false;
 };
 

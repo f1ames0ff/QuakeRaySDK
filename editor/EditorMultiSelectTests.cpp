@@ -17530,6 +17530,674 @@ bool TestDynamicMeshDtalGlowClippingParity()
            VerifyDynamicVsStaticGlowMode(verts, indices, faces, emission, false);
 }
 
+struct MaterialDefaultsProbe
+{
+    int calls = 0;
+    std::string lastMaterial;
+    EditorTexture defaults;
+};
+
+MaterialDefaultsProbe g_materialDefaultsProbe;
+
+bool MockPopulateMaterialDefaults(const EditorAssetSource *assets, const std::string &materialName,
+                                  EditorTexture &outDefaults)
+{
+    (void)assets;
+    g_materialDefaultsProbe.calls++;
+    g_materialDefaultsProbe.lastMaterial = materialName;
+    if (materialName != "materials/doom3/adapter_only")
+    {
+        return false;
+    }
+    outDefaults = g_materialDefaultsProbe.defaults;
+    return true;
+}
+
+bool TestDefaultMaterialParamsDoom3Defaults()
+{
+    EditorSceneRuntime rt;
+    EditorTexture tex;
+    tex.name = "textures/doom3_wall";
+    tex.defaultNormalTexture = "textures/doom3_wall_local";
+    tex.defaultHeightTexture = "textures/doom3_wall_h";
+    tex.defaultGlossTexture = "textures/doom3_wall_s";
+    tex.defaultEmissiveTexture = "textures/doom3_wall_glow";
+    tex.isMirrorShader = true;
+    rt.scene.textures.push_back(tex);
+
+    const EditorMaterialParams defaults = rt.DefaultMaterialParamsFor("textures/doom3_wall");
+    bool ok = Check(defaults.mirror, "Doom3 mirror default lost") &&
+              Check(defaults.normalTexture == "textures/doom3_wall_local" &&
+                        Near(defaults.bumpScale, 1.0f),
+                    "Doom3 normal default lost") &&
+              Check(defaults.heightTexture == "textures/doom3_wall_h" &&
+                        Near(defaults.parallaxScale, 0.0f),
+                    "Doom3 height default lost") &&
+              Check(defaults.glossTexture == "textures/doom3_wall_s" && defaults.glossEnabled,
+                    "Doom3 gloss default lost") &&
+              Check(defaults.emissiveTexture == "textures/doom3_wall_glow" &&
+                        defaults.emissiveEnabled,
+                    "Doom3 emissive default lost");
+
+    EditorSceneRuntime gated;
+    EditorTexture emissiveTex;
+    emissiveTex.name = "textures/doom3_light";
+    emissiveTex.isEmissiveShader = true;
+    gated.scene.textures.push_back(emissiveTex);
+    EditorTexture fullbrightTex;
+    fullbrightTex.name = "textures/quake_fullbright";
+    fullbrightTex.fullbright.assign(4u, 255u);
+    gated.scene.textures.push_back(fullbrightTex);
+    const EditorMaterialParams q1Emissive = gated.DefaultMaterialParamsFor("textures/doom3_light");
+    const EditorMaterialParams q1Fullbright =
+        gated.DefaultMaterialParamsFor("textures/quake_fullbright");
+    gated.scene.usesExternalLightingModel = true;
+    const EditorMaterialParams extEmissive = gated.DefaultMaterialParamsFor("textures/doom3_light");
+    const EditorMaterialParams extFullbright =
+        gated.DefaultMaterialParamsFor("textures/quake_fullbright");
+    ok = ok && Check(!q1Emissive.emissiveEnabled && !q1Fullbright.emissiveEnabled &&
+                         extEmissive.emissiveEnabled && extFullbright.emissiveEnabled,
+                     "emissive/fullbright defaults must stay gated by external lighting model");
+
+    EditorFormatAdapter adapter;
+    adapter.populateMaterialDefaults = MockPopulateMaterialDefaults;
+    ScopedFormatAdapterGuard guard(adapter);
+    g_materialDefaultsProbe = {};
+    g_materialDefaultsProbe.defaults.defaultNormalTexture = "textures/adapter_n";
+    g_materialDefaultsProbe.defaults.defaultHeightTexture = "textures/adapter_h";
+    g_materialDefaultsProbe.defaults.defaultGlossTexture = "textures/adapter_s";
+    g_materialDefaultsProbe.defaults.defaultEmissiveTexture = "textures/adapter_glow";
+
+    EditorSceneRuntime adapterRuntime;
+    EditorAssetSource assets;
+    const EditorMaterialParams withoutAssets =
+        adapterRuntime.DefaultMaterialParamsFor("materials/doom3/adapter_only");
+    if (!Check(g_materialDefaultsProbe.calls == 0 && withoutAssets.normalTexture.empty(),
+               "populateMaterialDefaults must not run without assets"))
+    {
+        return false;
+    }
+
+    const EditorMaterialParams fromAdapter =
+        adapterRuntime.DefaultMaterialParamsFor("materials/doom3/adapter_only", &assets);
+    if (!Check(g_materialDefaultsProbe.calls == 1 &&
+                   g_materialDefaultsProbe.lastMaterial == "materials/doom3/adapter_only" &&
+                   fromAdapter.normalTexture == "textures/adapter_n" &&
+                   fromAdapter.heightTexture == "textures/adapter_h" &&
+                   fromAdapter.glossTexture == "textures/adapter_s" && fromAdapter.glossEnabled &&
+                   fromAdapter.emissiveTexture == "textures/adapter_glow" &&
+                   fromAdapter.emissiveEnabled,
+               "populateMaterialDefaults adapter defaults were not applied"))
+    {
+        return false;
+    }
+
+    adapterRuntime.scene.textures.push_back(tex);
+    g_materialDefaultsProbe.calls = 0;
+    const EditorMaterialParams fromScene =
+        adapterRuntime.DefaultMaterialParamsFor("textures/doom3_wall", &assets);
+    if (!Check(g_materialDefaultsProbe.calls == 0 && fromScene.mirror &&
+                   fromScene.normalTexture == "textures/doom3_wall_local",
+               "scene texture defaults must take precedence over adapter callback"))
+    {
+        return false;
+    }
+
+    const int32_t idx = adapterRuntime.materials.Ensure("materials/doom3/adapter_only");
+    EditorMaterialsDocument emptyDoc;
+    g_materialDefaultsProbe.calls = 0;
+    adapterRuntime.ApplyMaterialsDocuments(emptyDoc, nullptr, nullptr, nullptr, &assets);
+    const EditorMaterialParams applied = adapterRuntime.materials.At(size_t(idx));
+    return ok && Check(g_materialDefaultsProbe.calls == 1 &&
+                           applied.normalTexture == "textures/adapter_n" && applied.glossEnabled &&
+                           applied.glossTexture == "textures/adapter_s",
+                       "ApplyMaterialsDocuments must use adapter defaults when assets are given");
+}
+
+bool TestDefaultMaterialDefaultsYamlRoundTrip()
+{
+    EditorMaterialEntry clearedEntry;
+    clearedEntry.name = "textures/doom3_wall";
+    clearedEntry.clearDefaultNormals = true;
+    clearedEntry.clearDefaultHeight = true;
+    clearedEntry.clearDefaultGloss = true;
+    clearedEntry.clearDefaultGlossEnabled = true;
+    EditorMaterialsDocument emptyDoc;
+    const std::string saved = emptyDoc.WriteMerged({ clearedEntry });
+    bool ok = Check(saved.find("texture_normals: NONE") != std::string::npos &&
+                        saved.find("texture_height: NONE") != std::string::npos &&
+                        saved.find("texture_gloss: NONE") != std::string::npos &&
+                        saved.find("gloss_enabled: false") != std::string::npos,
+                    "cleared Doom3 defaults must emit NONE and gloss_enabled: false");
+
+    EditorMaterialsDocument reloaded;
+    EditorMaterialParams paramsWithDefaults;
+    paramsWithDefaults.normalTexture = "textures/default_n";
+    paramsWithDefaults.heightTexture = "textures/default_h";
+    paramsWithDefaults.glossTexture = "textures/default_s";
+    paramsWithDefaults.glossEnabled = true;
+    if (!Check(reloaded.LoadFromText(saved) &&
+                   reloaded.ReadMaterial("textures/doom3_wall", paramsWithDefaults),
+               "failed to reload cleared Doom3 defaults"))
+    {
+        return false;
+    }
+    ok = ok &&
+         Check(paramsWithDefaults.normalTexture.empty() &&
+                   paramsWithDefaults.heightTexture.empty() &&
+                   paramsWithDefaults.glossTexture.empty() && !paramsWithDefaults.glossEnabled,
+               "texture_*: NONE and gloss_enabled: false must clear inherited defaults");
+
+    EditorMaterialsDocument legacyNoneDoc;
+    EditorMaterialParams glossOnlyNone;
+    glossOnlyNone.glossTexture = "textures/default_s";
+    glossOnlyNone.glossEnabled = true;
+    ok = ok &&
+         Check(legacyNoneDoc.LoadFromText(
+                   "qray_materials:\n  - name: textures/doom3_wall\n    texture_gloss: NONE\n") &&
+                   legacyNoneDoc.ReadMaterial("textures/doom3_wall", glossOnlyNone) &&
+                   glossOnlyNone.glossTexture.empty() && !glossOnlyNone.glossEnabled,
+               "texture_gloss: NONE must disable default glossEnabled");
+
+    EditorMaterialsDocument explicitGlossDoc;
+    EditorMaterialParams explicitGloss;
+    explicitGloss.glossEnabled = true;
+    ok = ok &&
+         Check(explicitGlossDoc.LoadFromText(
+                   "qray_materials:\n"
+                   "  - name: textures/doom3_wall\n"
+                   "    texture_gloss: NONE\n"
+                   "    gloss_enabled: true\n") &&
+                   explicitGlossDoc.ReadMaterial("textures/doom3_wall", explicitGloss) &&
+                   explicitGloss.glossTexture.empty() && explicitGloss.glossEnabled,
+               "explicit gloss_enabled: true must win over texture_gloss: NONE");
+
+    EditorMaterialsDocument payloadDoc;
+    EditorMaterialParams payloadParams;
+    payloadParams.glossTexture = "textures/default_s";
+    payloadParams.glossEnabled = true;
+    ok = ok &&
+         Check(payloadDoc.LoadFromText(
+                   "qray_materials:\n"
+                   "  - name: textures/doom3_wall\n"
+                   "    texture_gloss: NONE\n"
+                   "    roughness_override: 0.4\n") &&
+                   payloadDoc.ReadMaterial("textures/doom3_wall", payloadParams) &&
+                   payloadParams.glossTexture.empty() && payloadParams.glossEnabled &&
+                   Near(payloadParams.roughnessOverride, 0.4f),
+               "gloss payload must keep glossEnabled active after texture_gloss: NONE");
+
+    EditorMaterialsDocument disableDoc;
+    EditorMaterialParams disabledDefaults;
+    disabledDefaults.glossEnabled = true;
+    disabledDefaults.glossTexture = "textures/default_s";
+    ok = ok &&
+         Check(disableDoc.LoadFromText(
+                   "qray_materials:\n  - name: textures/doom3_wall\n    gloss_enabled: false\n") &&
+                   disableDoc.ReadMaterial("textures/doom3_wall", disabledDefaults) &&
+                   !disabledDefaults.glossEnabled &&
+                   disabledDefaults.glossTexture == "textures/default_s",
+               "gloss_enabled: false must disable default glossEnabled");
+
+    EditorMaterialEntry dedupeEntry;
+    dedupeEntry.name = "textures/doom3_wall";
+    dedupeEntry.params.glossEnabled = false;
+    dedupeEntry.params.roughnessOverride = 0.5f;
+    dedupeEntry.clearDefaultGlossEnabled = true;
+    EditorMaterialsDocument dedupeDoc;
+    const std::string dedupeText = dedupeDoc.WriteMerged({ dedupeEntry });
+    const size_t firstPos = dedupeText.find("gloss_enabled: false");
+    const size_t secondPos =
+        firstPos == std::string::npos ? std::string::npos
+                                      : dedupeText.find("gloss_enabled: false", firstPos + 1);
+    ok = ok && Check(firstPos != std::string::npos && secondPos == std::string::npos,
+                     "gloss_enabled: false must not be duplicated");
+
+    EditorMaterialEntry explicitEntry;
+    explicitEntry.name = "textures/doom3_wall";
+    explicitEntry.params.normalTexture = "textures/custom_n";
+    explicitEntry.params.heightTexture = "textures/custom_h";
+    explicitEntry.params.glossTexture = "textures/custom_s";
+    explicitEntry.params.glossEnabled = true;
+    explicitEntry.clearDefaultNormals = true;
+    explicitEntry.clearDefaultHeight = true;
+    explicitEntry.clearDefaultGloss = true;
+    explicitEntry.clearDefaultGlossEnabled = true;
+    const std::string explicitText = emptyDoc.WriteMerged({ explicitEntry });
+    ok = ok &&
+         Check(explicitText.find("texture_normals: textures/custom_n") != std::string::npos &&
+                   explicitText.find("texture_height: textures/custom_h") != std::string::npos &&
+                   explicitText.find("texture_gloss: textures/custom_s") != std::string::npos &&
+                   explicitText.find("texture_normals: NONE") == std::string::npos &&
+                   explicitText.find("texture_height: NONE") == std::string::npos &&
+                   explicitText.find("texture_gloss: NONE") == std::string::npos &&
+                   explicitText.find("gloss_enabled: false") == std::string::npos,
+               "explicit textures must not emit NONE when default clear flags are set");
+
+    EditorSceneRuntime rt;
+    EditorTexture defaultTex;
+    defaultTex.name = "textures/doom3_wall";
+    defaultTex.defaultNormalTexture = "textures/default_n";
+    defaultTex.defaultHeightTexture = "textures/default_h";
+    defaultTex.defaultGlossTexture = "textures/default_s";
+    rt.scene.textures.push_back(defaultTex);
+    const EditorMaterialParams sceneDefaults = rt.DefaultMaterialParamsFor("textures/doom3_wall");
+    const EditorMaterialParams edited;
+    EditorMaterialEntry roundTripEntry;
+    roundTripEntry.name = "textures/doom3_wall";
+    roundTripEntry.params = edited;
+    roundTripEntry.clearDefaultNormals =
+        !sceneDefaults.normalTexture.empty() && edited.normalTexture.empty();
+    roundTripEntry.clearDefaultHeight =
+        !sceneDefaults.heightTexture.empty() && edited.heightTexture.empty();
+    roundTripEntry.clearDefaultGloss =
+        !sceneDefaults.glossTexture.empty() && edited.glossTexture.empty();
+    roundTripEntry.clearDefaultGlossEnabled = sceneDefaults.glossEnabled && !edited.glossEnabled;
+    const std::string roundTripText = emptyDoc.WriteMerged({ roundTripEntry });
+    EditorMaterialsDocument roundTripDoc;
+    EditorMaterialParams reloadedDefaults = sceneDefaults;
+    return ok && Check(roundTripDoc.LoadFromText(roundTripText) &&
+                           roundTripDoc.ReadMaterial("textures/doom3_wall", reloadedDefaults) &&
+                           reloadedDefaults.normalTexture.empty() &&
+                           reloadedDefaults.heightTexture.empty() &&
+                           reloadedDefaults.glossTexture.empty() &&
+                           !reloadedDefaults.glossEnabled,
+                       "Doom3 default clearing save/read round-trip failed");
+}
+
+bool TestColoredGlossTextureSamplesMaxRgb()
+{
+    EditorScene scene;
+    EditorTexture albedo;
+    albedo.name = "m_colored_albedo";
+    albedo.width = 4u;
+    albedo.height = 4u;
+    albedo.rgba.assign(16u * 4u, 200u);
+    scene.textures.push_back(std::move(albedo));
+
+    EditorTexture gloss;
+    gloss.name = "m_colored_gloss";
+    gloss.width = 4u;
+    gloss.height = 4u;
+    gloss.rgba.resize(16u * 4u);
+    for (uint32_t y = 0; y < 4u; ++y)
+    {
+        for (uint32_t x = 0; x < 4u; ++x)
+        {
+            const size_t px = (size_t(y) * 4u + x) * 4u;
+            gloss.rgba[px + 0u] = 0u;
+            gloss.rgba[px + 1u] = y < 2u ? 255u : 0u;
+            gloss.rgba[px + 2u] = y < 2u ? 0u : 255u;
+            gloss.rgba[px + 3u] = 255u;
+        }
+    }
+    scene.textures.push_back(std::move(gloss));
+
+    const auto resolve = [](const std::string &n) -> int32_t {
+        if (n == "m_colored_albedo")
+        {
+            return 0;
+        }
+        return (n == "m_colored_gloss") ? 1 : -1;
+    };
+
+    EditorMaterialParams params;
+    params.glossEnabled = true;
+    params.glossTexture = "m_colored_gloss";
+    params.metalnessFactor = 1.0f;
+
+    EditorMaterialBakes bakes;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const std::vector<QrMaterial> pool = { 10, 11 };
+    bakes.BeginPass();
+    g_lastBakedRme.clear();
+    const QrMaterial baked =
+        bakes.Get(dummyInstance, "m_colored_albedo", params, scene, pool, resolve);
+    bakes.EndPass(dummyInstance);
+    bakes.Destroy(dummyInstance);
+
+    bool pixelsOk = baked != QR_NO_MATERIAL && g_lastBakedRme.size() == 16u * 4u;
+    if (pixelsOk)
+    {
+        for (size_t p = 0; p < 16u; ++p)
+        {
+            pixelsOk = pixelsOk && g_lastBakedRme[p * 4u + 0u] <= 1u &&
+                       g_lastBakedRme[p * 4u + 1u] >= 254u;
+        }
+    }
+    return Check(pixelsOk, "colored texture_gloss must sample max(R,G,B) like Doom 3 specular maps");
+}
+
+bool TestDefaultGlossSuppressesEmbeddedPbrMasks()
+{
+    auto makeTex = [](const char *name) {
+        EditorTexture tex;
+        tex.name = name;
+        tex.width = 4u;
+        tex.height = 4u;
+        tex.rgba.assign(16u * 4u, 120u);
+        return tex;
+    };
+
+    EditorScene scene;
+    scene.textures.push_back(makeTex("m_orig"));
+    EditorTexture base = makeTex("m_base");
+    base.defaultGlossTexture = "m_default_gloss";
+    base.roughnessMask.assign(16u, 16u);
+    base.metallicMask.assign(16u, 32u);
+    scene.textures.push_back(std::move(base));
+    scene.textures.push_back(makeTex("m_default_gloss"));
+    EditorTexture normal = makeTex("m_norm");
+    for (size_t i = 0; i < 16u; ++i)
+    {
+        normal.rgba[i * 4u + 2u] = 255u;
+    }
+    scene.textures.push_back(std::move(normal));
+
+    const auto resolve = [](const std::string &n) -> int32_t {
+        if (n == "m_orig")
+        {
+            return 0;
+        }
+        if (n == "m_base")
+        {
+            return 1;
+        }
+        if (n == "m_default_gloss")
+        {
+            return 2;
+        }
+        return (n == "m_norm") ? 3 : -1;
+    };
+
+    EditorMaterialParams params;
+    params.baseTexture = "m_base";
+    params.normalTexture = "m_norm";
+    params.roughnessOverride = -1.0f;
+    params.metalnessFactor = 0.0f;
+    params.glossEnabled = false;
+
+    EditorMaterialBakes bakes;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const std::vector<QrMaterial> pool = { 10, 11, 12, 13 };
+    bakes.BeginPass();
+    g_lastBakedRme.clear();
+    const QrMaterial baked =
+        bakes.Get(dummyInstance, "m_orig", params, scene, pool, resolve);
+    bakes.EndPass(dummyInstance);
+    bakes.Destroy(dummyInstance);
+    const bool suppressed = baked != QR_NO_MATERIAL && g_lastBakedRme.size() == 16u * 4u &&
+                            g_lastBakedRme[0] >= 200u && g_lastBakedRme[1] == 0u;
+
+    EditorTexture poolTex;
+    poolTex.name = "pool_default_gloss";
+    poolTex.width = 2u;
+    poolTex.height = 2u;
+    poolTex.rgba.assign(16u, 200u);
+    poolTex.roughnessMask.assign(4u, 16u);
+    poolTex.metallicMask.assign(4u, 32u);
+    poolTex.fullbright.assign(4u, 255u);
+    poolTex.defaultGlossTexture = "textures/default_s";
+    QrMaterial outMat = QR_NO_MATERIAL;
+    EditorMaterialEmission outEm;
+    g_lastBakedRme.clear();
+    const bool poolCreated =
+        EditorSceneRuntime::CreatePoolMaterial(dummyInstance, poolTex, outMat, outEm);
+    const bool fullbrightKept = poolCreated && g_lastBakedRme.size() == 16u &&
+                                g_lastBakedRme[0] == 204u && g_lastBakedRme[1] == 0u &&
+                                g_lastBakedRme[2] == 255u;
+
+    poolTex.fullbright.clear();
+    g_lastBakedRme.clear();
+    const bool masksSkipped =
+        EditorSceneRuntime::CreatePoolMaterial(dummyInstance, poolTex, outMat, outEm) &&
+        g_lastBakedRme.empty();
+
+    return Check(suppressed,
+                 "defaultGlossTexture must suppress embedded PBR masks during material bake") &&
+           Check(fullbrightKept,
+                 "CreatePoolMaterial must keep fullbright while skipping embedded masks") &&
+           Check(masksSkipped,
+                 "CreatePoolMaterial must skip embedded masks when defaultGlossTexture is set");
+}
+
+struct ExternalImageProbe
+{
+    int calls = 0;
+};
+
+ExternalImageProbe g_externalImageProbe;
+
+bool MockLoadDoom3ExternalImage(const EditorAssetSource *assets, const std::string &requestedPath,
+                                std::vector<uint8_t> &outRgba, uint32_t &outWidth,
+                                uint32_t &outHeight, std::string &outResolvedPath)
+{
+    (void)assets;
+    g_externalImageProbe.calls++;
+    if (requestedPath != "textures/doom3_base" && requestedPath != "textures/doom3_gloss" &&
+        requestedPath != "textures/doom3_height")
+    {
+        return false;
+    }
+    outWidth = 2u;
+    outHeight = 2u;
+    outRgba.assign(16u, 180u);
+    outResolvedPath = requestedPath;
+    return true;
+}
+
+bool TestDeferredGpuPoolMaterialLifecycle()
+{
+    EditorFormatAdapter adapter;
+    adapter.loadExternalImageRgba = MockLoadDoom3ExternalImage;
+    ScopedFormatAdapterGuard guard(adapter);
+
+    EditorSceneRuntime rt;
+    EditorAssetSource assets;
+    const QrInstance instance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    g_externalImageProbe.calls = 0;
+    const uint32_t createsBefore = g_testBakeCreateCount;
+
+    const int32_t baseIdx = rt.ResolveOrLoadTexture(instance, assets, "textures/doom3_base", false);
+    if (!Check(baseIdx == 0 && rt.scene.textures.size() == 1u &&
+                   rt.scene.textures[0].gpuPoolDeferred &&
+                   rt.textureMaterials.size() == 1u &&
+                   rt.textureMaterials[0] == QR_NO_MATERIAL &&
+                   g_testBakeCreateCount == createsBefore && g_externalImageProbe.calls == 1,
+               "ResolveOrLoadTexture(false) must defer GPU pool material creation"))
+    {
+        return false;
+    }
+
+    if (!Check(rt.RecreatePoolAndSkyMaterials(instance, assets) &&
+                   rt.textureMaterials.size() == 1u &&
+                   rt.textureMaterials[0] == QR_NO_MATERIAL &&
+                   rt.scene.textures[0].gpuPoolDeferred &&
+                   g_testBakeCreateCount == createsBefore,
+               "RecreatePoolAndSkyMaterials must keep deferred pool textures unmaterialized"))
+    {
+        return false;
+    }
+
+    const uint32_t beforeLazy = g_testBakeCreateCount;
+    const int32_t existing = rt.ResolveOrLoadTexture(instance, assets, "textures/doom3_base", true);
+    if (!Check(existing == baseIdx && rt.scene.textures.size() == 1u &&
+                   !rt.scene.textures[0].gpuPoolDeferred &&
+                   rt.textureMaterials[0] != QR_NO_MATERIAL &&
+                   g_testBakeCreateCount == beforeLazy + 1u && g_externalImageProbe.calls == 1,
+               "ResolveOrLoadTexture(true) must lazily materialize existing deferred texture"))
+    {
+        return false;
+    }
+
+    const uint32_t beforeRepeat = g_testBakeCreateCount;
+    rt.ResolveOrLoadTexture(instance, assets, "textures/doom3_base", true);
+    if (!Check(g_testBakeCreateCount == beforeRepeat,
+               "materialized pool texture must not be recreated on repeated resolve"))
+    {
+        return false;
+    }
+
+    const int32_t glossIdx =
+        rt.ResolveOrLoadTexture(instance, assets, "textures/doom3_gloss", false);
+    if (!Check(glossIdx == 1 && rt.scene.textures[1].gpuPoolDeferred &&
+                   rt.textureMaterials[1] == QR_NO_MATERIAL,
+               "second deferred texture must remain pending"))
+    {
+        return false;
+    }
+
+    const uint32_t beforeGloss = g_testBakeCreateCount;
+    if (!Check(rt.ResolveOrLoadTexture(instance, assets, "textures/doom3_gloss") == glossIdx &&
+                   !rt.scene.textures[1].gpuPoolDeferred &&
+                   rt.textureMaterials[1] != QR_NO_MATERIAL &&
+                   g_testBakeCreateCount == beforeGloss + 1u,
+               "default ResolveOrLoadTexture must lazily materialize deferred texture"))
+    {
+        return false;
+    }
+
+    const QrInstance instance2 = reinterpret_cast<QrInstance>(uintptr_t(2));
+    const QrMaterial oldBase = rt.textureMaterials[0];
+    const QrMaterial oldGloss = rt.textureMaterials[1];
+    if (!Check(rt.RecreatePoolAndSkyMaterials(instance2, assets) &&
+                   rt.textureMaterials.size() == 2u &&
+                   rt.textureMaterials[0] != QR_NO_MATERIAL &&
+                   rt.textureMaterials[1] != QR_NO_MATERIAL &&
+                   rt.textureMaterials[0] != oldBase && rt.textureMaterials[1] != oldGloss,
+               "RecreatePoolAndSkyMaterials must recreate materialized pool materials"))
+    {
+        return false;
+    }
+
+    const int32_t extraIdx =
+        rt.ResolveOrLoadTexture(instance2, assets, "textures/doom3_height", false);
+    if (!Check(extraIdx == 2 && rt.scene.textures[2].gpuPoolDeferred &&
+                   rt.textureMaterials[2] == QR_NO_MATERIAL,
+               "deferred external texture must be added behind materialized ones"))
+    {
+        return false;
+    }
+
+    const uint32_t beforeSecondRecreate = g_testBakeCreateCount;
+    if (!Check(rt.RecreatePoolAndSkyMaterials(instance2, assets) &&
+                   rt.textureMaterials.size() == 3u &&
+                   rt.textureMaterials[0] != QR_NO_MATERIAL &&
+                   rt.textureMaterials[1] != QR_NO_MATERIAL &&
+                   rt.textureMaterials[2] == QR_NO_MATERIAL &&
+                   rt.scene.textures[2].gpuPoolDeferred &&
+                   g_testBakeCreateCount == beforeSecondRecreate + 2u,
+               "RecreatePoolAndSkyMaterials must keep deferred textures skipped after restore"))
+    {
+        return false;
+    }
+
+    const uint32_t beforeHeightLazy = g_testBakeCreateCount;
+    const bool lazyAfterRestore =
+        Check(rt.ResolveOrLoadTexture(instance2, assets, "textures/doom3_height", true) ==
+                      extraIdx &&
+                  !rt.scene.textures[2].gpuPoolDeferred &&
+                  rt.textureMaterials[2] != QR_NO_MATERIAL &&
+                  g_testBakeCreateCount == beforeHeightLazy + 1u,
+              "deferred texture must lazily materialize after pool restore");
+
+    EditorSceneRuntime surfaceRt;
+    const int32_t surfaceTexIdx =
+        surfaceRt.ResolveOrLoadTexture(instance, assets, "textures/doom3_base", false);
+    EditorSurface surface;
+    surface.textureName = "textures/doom3_base";
+    surface.texture = surfaceTexIdx;
+    const EditorMaterialParams surfaceParams;
+    const QrMaterial surfaceMat = surfaceRt.SurfaceMaterialWithOverride(
+        instance, assets, surface, surfaceParams, QrMaterial(999u));
+    const bool surfaceFallbackOk =
+        Check(surfaceTexIdx == 0 && surfaceMat != QR_NO_MATERIAL && surfaceMat != QrMaterial(999u) &&
+                  !surfaceRt.scene.textures[0].gpuPoolDeferred &&
+                  surfaceRt.MaterialEmissionOf(surfaceMat).valid ==
+                      surfaceRt.textureEmissions[0].valid,
+              "SurfaceMaterialWithOverride must materialize deferred surface fallback handle");
+
+    EditorSceneRuntime dynamicRt;
+    dynamicRt.ResolveDynamicMaterial(instance, assets, "textures/doom3_base", nullptr, nullptr);
+    const bool dynamicFallbackOk =
+        Check(!dynamicRt.scene.textures.empty() &&
+                  dynamicRt.scene.textures[0].name == "textures/doom3_base" &&
+                  !dynamicRt.scene.textures[0].gpuPoolDeferred &&
+                  dynamicRt.textureMaterials.size() == 1u &&
+                  dynamicRt.textureMaterials[0] != QR_NO_MATERIAL,
+              "ResolveDynamicMaterial must materialize deferred fallback texture handle");
+
+    EditorSceneRuntime decoRt;
+    QrMaterial decoMat = QR_NO_MATERIAL;
+    {
+        EditorMaterialParams decoParams;
+        decoMat = decoRt.ResolveDynamicDecorationMaterial(instance, assets, "textures/doom3_base",
+                                                          decoParams, QrMaterial(999u));
+    }
+    const bool decoFallbackOk =
+        Check(decoMat != QR_NO_MATERIAL && decoMat != QrMaterial(999u) &&
+                  !decoRt.scene.textures.empty() && !decoRt.scene.textures[0].gpuPoolDeferred,
+              "ResolveDynamicDecorationMaterial must materialize deferred fallback handle");
+
+    return lazyAfterRestore && surfaceFallbackOk && dynamicFallbackOk && decoFallbackOk;
+}
+
+bool TestChromePassThroughOnlyForAuthoredGlossSignals()
+{
+    const auto applyOpaque = [](const EditorMaterialParams &params) {
+        QrGeometryUploadInfo upload = {};
+        ApplyEditorMaterial(params, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+        return upload;
+    };
+    const auto isChrome = [](const QrGeometryUploadInfo &upload) {
+        return upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR &&
+               (upload.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) != 0u;
+    };
+
+    EditorMaterialParams dielectric;
+    dielectric.glossEnabled = true;
+    dielectric.glossTexture = "textures/base_wall/skpanelt_s";
+    dielectric.metalnessFactor = 0.0f;
+    dielectric.roughnessOverride = -1.0f;
+    const QrGeometryUploadInfo dielectricUpload = applyOpaque(dielectric);
+    bool ok = Check(dielectricUpload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE &&
+                        (dielectricUpload.flags &
+                         QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) == 0u,
+                    "default dielectric glossTexture must stay OPAQUE without chrome flags");
+
+    EditorMaterialParams mirror = dielectric;
+    mirror.mirror = true;
+    ok = ok && Check(isChrome(applyOpaque(mirror)),
+                     "mirror material must remain chrome-capable");
+
+    EditorMaterialParams mirrorRoughness = dielectric;
+    mirrorRoughness.roughnessOverride = 0.01f;
+    ok = ok && Check(isChrome(applyOpaque(mirrorRoughness)),
+                     "roughnessOverride < 0.02 must remain chrome-capable");
+
+    EditorMaterialParams colorGloss;
+    colorGloss.glossEnabled = true;
+    colorGloss.hasColorGloss = true;
+    colorGloss.glossBlocks.emplace_back();
+    ok = ok && Check(isChrome(applyOpaque(colorGloss)),
+                     "color-gloss blocks must remain chrome-capable");
+
+    EditorMaterialParams metallicGloss = dielectric;
+    metallicGloss.metalnessFactor = 0.5f;
+    ok = ok && Check(isChrome(applyOpaque(metallicGloss)),
+                     "glossTexture with metalnessFactor > 0 must remain chrome-capable");
+
+    EditorMaterialParams disabledMetallicGloss = metallicGloss;
+    disabledMetallicGloss.glossEnabled = false;
+    const QrGeometryUploadInfo disabledUpload = applyOpaque(disabledMetallicGloss);
+    ok = ok && Check(disabledUpload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE &&
+                         (disabledUpload.flags &
+                          QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) == 0u,
+                     "glossEnabled=false must disable chrome promotion");
+
+    return ok;
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -17649,6 +18317,12 @@ constexpr TestFn kTests[] = {
     TestGuiComboFilteredVirtualizationAndListFilteredTenRows,
     TestAdapterPreviewModelNormalizationInvariants,
     TestDynamicMeshDtalGlowClippingParity,
+    TestDefaultMaterialParamsDoom3Defaults,
+    TestDefaultMaterialDefaultsYamlRoundTrip,
+    TestColoredGlossTextureSamplesMaxRgb,
+    TestDefaultGlossSuppressesEmbeddedPbrMasks,
+    TestDeferredGpuPoolMaterialLifecycle,
+    TestChromePassThroughOnlyForAuthoredGlossSignals,
 };
 
 } // namespace

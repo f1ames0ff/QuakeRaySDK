@@ -2131,6 +2131,7 @@ struct MaterialReadToggleFlags
     bool hasEmissiveEnabled = false;
     bool clearedEmissiveTexture = false;
     bool hasGlossEnabled = false;
+    bool clearedGlossTexture = false;
     bool hasSssEnabled = false;
 };
 
@@ -2221,9 +2222,18 @@ void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
     }
     if (!flags.hasGlossEnabled)
     {
-        params.glossEnabled = params.glossEnabled || !params.glossTexture.empty() ||
-                              params.roughnessOverride >= 0.0f || params.metalnessFactor > 0.0f ||
-                              params.metalnessFromNormalAlpha || params.hasColorGloss;
+        const bool hasGlossPayload =
+            !params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
+            params.metalnessFactor > 0.0f || params.metalnessFromNormalAlpha ||
+            params.hasColorGloss || !params.glossBlocks.empty();
+        if (flags.clearedGlossTexture && !hasGlossPayload)
+        {
+            params.glossEnabled = false;
+        }
+        else
+        {
+            params.glossEnabled = params.glossEnabled || hasGlossPayload;
+        }
     }
 }
 
@@ -3888,6 +3898,10 @@ bool HandleMaterialTextureAndBumpKey(std::string_view key, std::string_view valu
     {
         toggleFlags.clearedEmissiveTexture = true;
     }
+    if (key == "texture_gloss" && params.glossTexture.empty())
+    {
+        toggleFlags.clearedGlossTexture = true;
+    }
     return true;
 }
 
@@ -4053,29 +4067,55 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
 namespace
 {
 
+bool ValuesContainKey(const std::vector<std::pair<const char *, std::string>> &values,
+                      std::string_view key)
+{
+    for (const auto &kv : values)
+    {
+        if (std::string_view(kv.first) == key)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AppendFalseIfAbsent(std::vector<std::pair<const char *, std::string>> &values,
+                         const char *key)
+{
+    if (!ValuesContainKey(values, key))
+    {
+        values.emplace_back(key, "false");
+    }
+}
+
 std::vector<std::pair<const char *, std::string>>
 OwnedEntryValues(const EditorMaterialEntry &entry)
 {
     std::vector<std::pair<const char *, std::string>> values = OwnedValues(entry.params);
+    if (entry.clearDefaultNormals && entry.params.normalTexture.empty())
+    {
+        values.emplace_back("texture_normals", "NONE");
+    }
+    if (entry.clearDefaultHeight && entry.params.heightTexture.empty())
+    {
+        values.emplace_back("texture_height", "NONE");
+    }
     if (entry.clearDefaultEmissive && entry.params.emissiveTexture.empty())
     {
         values.emplace_back("texture_emissive", "NONE");
     }
+    if (entry.clearDefaultGloss && entry.params.glossTexture.empty())
+    {
+        values.emplace_back("texture_gloss", "NONE");
+    }
     if (entry.clearDefaultEmissiveEnabled && !entry.params.emissiveEnabled)
     {
-        bool hasEmissiveEnabledKey = false;
-        for (const auto &kv : values)
-        {
-            if (std::string_view(kv.first) == "emissive_enabled")
-            {
-                hasEmissiveEnabledKey = true;
-                break;
-            }
-        }
-        if (!hasEmissiveEnabledKey)
-        {
-            values.emplace_back("emissive_enabled", "false");
-        }
+        AppendFalseIfAbsent(values, "emissive_enabled");
+    }
+    if (entry.clearDefaultGlossEnabled && !entry.params.glossEnabled)
+    {
+        AppendFalseIfAbsent(values, "gloss_enabled");
     }
     if (entry.clearDefaultMirror && !entry.params.mirror)
     {
