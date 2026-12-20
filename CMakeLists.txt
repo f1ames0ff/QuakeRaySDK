@@ -1698,7 +1698,8 @@ if(WIN32)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
-    install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+    install(FILES Include/qray/qray.h Include/qray/effects_policy.h
+        Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
         Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
@@ -1719,7 +1720,8 @@ else()
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
-    install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+    install(FILES Include/qray/qray.h Include/qray/effects_policy.h
+        Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
         Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
@@ -1755,6 +1757,11 @@ install(FILES
     docs/spatial-contract.md
     docs/embedding.md
     cmake/nvrhi-max-binding-layouts.patch
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
+install(DIRECTORY
+    docs/features
+    docs/media
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 

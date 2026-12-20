@@ -2,94 +2,161 @@
 
 > **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/audio_device.h`, `Include/qray/audio_acoustics.h`, `Include/qray/audio_efx.h` | **SDK Scope:** `qray::audio` (`QR_BUILD_AUDIO=ON`, OpenAL Soft) | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
-## 1. Scope & Applicability
+## 1. Scope, Applicability & Mode A vs Mode B Ownership
 
-- **What this feature provides:** Neutral 128-tap HRTF configuration (`quakeray-neutral.mhr`), OpenAL Soft context/resampler setup, 13-ray Z-up room geometry probing, smoothed EFX reverberation with underwater response, wall occlusion & cross-water filtering, and decoupled dry/wet acoustic mixing.
-- **Applies to:** Host engines using `qray::audio` over OpenAL Soft.
-- **Mandatory vs. optional rule:** Once `qray::audio` is enabled in a host, HRTF setup, unit-scale alignment, 13-ray room probing, source occlusion/classification, and clean teardown are `Required`; listener underwater filtering is `Conditional` on maps with liquids; headless testing/diagnostics are `Optional`.
+- **What this feature provides:** Bundled 128-tap neutral HRTF dataset (`quakeray-neutral.mhr`), OpenAL Soft context/limiter/resampler configuration, 13-ray Z-up room geometry probing, smoothed EFX reverberation with immediate underwater response, bidirectional wall-thickness occlusion, air-water boundary low-pass filtering (`across_water`), and class-weighted dry/wet gain mixing.
+- **Applies to:** Every host engine enabling `qray::audio` (`QR_BUILD_AUDIO=ON`) over OpenAL Soft.
+- **Mode A vs Mode B ownership:**
+  - **Identical in Mode A and Mode B:** `EditorSceneRuntime` does not drive game audio — the host engine's OpenAL sound backend is 100% responsible for wiring `AUD-01`..`AUD-10`.
 
-## 2. Lifecycle & Call Order
+## 2. Lifecycle & Exact Call Order
 
 ```text
-[Build & Packaging]
-  Build with QR_BUILD_AUDIO=ON -> deploy Assets/audio/quakeray-neutral.mhr to <exe_dir>/hrtf/quakeray-neutral.mhr
+[Build & Packaging (see BLD-05)]
+  Build with QR_BUILD_AUDIO=ON -> link qray::audio -> deploy Assets/audio/quakeray-neutral.mhr
+  to <exe_dir>/hrtf/quakeray-neutral.mhr
 
 [Audio Device Startup]
-  qrAudioConfigureLocalHrtfPath()            -- MUST precede alcOpenDevice!
-  -> alcOpenDevice(...)
-  -> qrAudioBuildContextAttrs(device, &cfg, attrs, ...)
-  -> alcCreateContext / alcMakeContextCurrent
-  -> qrAudioSelectBestResampler(...)        -- prefers BSinc24
-  -> qrAudioEfxInit(&efx, device, max_slots)
-  -> alListenerf(AL_METERS_PER_UNIT, ...)   -- IF host scale != 1/32 (QR_EFX_METERS_PER_UNIT)!
+  1. qrAudioConfigureLocalHrtfPath()         -- MUST run BEFORE alcOpenDevice()!
+  2. alcOpenDevice(...)
+  3. qrAudioBuildContextAttrs(device, &ctxCfg, attrs, maxAttrs, ...)
+       (or qrAudioSelectHrtfProfile + qrAudioHrtfStatusName)
+  4. alcCreateContext(device, attrs) -> alcMakeContextCurrent(ctx)
+  5. qrAudioSelectBestResampler(...)         -- selects BSinc24 when supported
+  6. qrAudioEfxInit(&efx, device, maxAuxSends)
+  7. alListenerf(AL_METERS_PER_UNIT, hostMetersPerUnit) -- REQUIRED if host != 1/32 m/u!
 
-[Source Spawn]
-  qrAudioEfxConfigureSourceDefaults(&efx, source)
-  -> AL_DIRECT_CHANNELS_SOFT on first-person stereo / UI sounds under HRTF
-  -> AL_ROLLOFF_FACTOR = 0.0f when driving attenuation via qrAudioDistanceAttenuation
+[Voice / Source Allocation]
+  qrAudioEfxConfigureSourceDefaults(&efx, alSource)
+  -> Enable AL_DIRECT_CHANNELS_SOFT on 2D UI & stereo first-person weapon sounds
+  -> Set AL_ROLLOFF_FACTOR = 0.0f on 3D voices driven by qrAudioDistanceAttenuation!
 
 [Per Frame]
-  Trace 13 rays via qrAudioGetProbeRayDir(0..12) in meters -> qrAudioCombineRoomHits
-  -> Set probe.underwater from listener liquid contents -> qrAudioEfxUpdateRoom(&efx, &probe, &efx_cfg, dt)
-  -> For each active voice:
-       trace listener-to-source occlusion & across_water -> fill QrAudioSourceAcoustic
-       -> qrAudioDistanceAttenuation + qrAudioClass{AttenuationScale, GainBoost, ReverbWeight}
-       -> qrAudioEfxComputeSourceGain -> alSourcef(AL_GAIN) -> qrAudioEfxApplySource
+  1. Trace 13 room rays via qrAudioGetProbeRayDir(0..12) in METERS (check sky via qrAudioGetProbeSkyWeight)
+     -> qrAudioCombineRoomHits(rayDistMeters, rayIsSky, 13, &roomProbe)
+  2. Update roomProbe.underwater EVERY frame from listener liquid contents
+     -> qrAudioEfxUpdateRoom(&efx, &roomProbe, &efxCfg, dtSeconds)
+  3. For each active 3D voice:
+       trace bidirectional wall occlusion & across_water -> fill QrAudioSourceAcoustic
+       -> qrAudioDistanceAttenuation
+       -> qrAudioClassAttenuationScale / qrAudioClassGainBoost / qrAudioClassReverbWeight
+       -> qrAudioEfxComputeSourceGain -> alSourcef(alSource, AL_GAIN, finalGain)
+       -> qrAudioEfxApplySource(&efx, alSource, &srcAcoustic, dryScale, wetScale)
 
-[Map Change / Teardown]
-  Map change / disconnect: qrAudioEfxReset(&efx) + reset host probe/channel caches
-  Voice free: qrAudioEfxDetachSource(&efx, source)
-  Shutdown: qrAudioEfxShutdown(&efx) -> alcDestroyContext -> alcCloseDevice
+[Voice Stop / Map Change / Teardown]
+  Voice stop/recycle : qrAudioEfxDetachSource(&efx, alSource)
+  Map change         : qrAudioEfxReset(&efx) + clear host probe/occlusion caches
+  Audio shutdown     : qrAudioEfxShutdown(&efx) -> alcMakeContextCurrent(NULL) -> alcDestroyContext -> alcCloseDevice
 ```
 
 ## 3. Host Implementation Contract Matrix
 
-| ID | Sub-Feature / Behavior | SDK Inputs (Calls & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
+| ID | Sub-Feature / Behavior | SDK Inputs (Exact Calls, Structs & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
 |---|---|---|---|---|---|---|
-| `AUD-01` | Build Target & Neutral HRTF Deployment | `QR_BUILD_AUDIO=ON`, link `qray::audio` (`qray::qray_audio` in installed exports), deploy `Assets/audio/quakeray-neutral.mhr` to `<exe_dir>/hrtf/quakeray-neutral.mhr` | Runtime HRTF availability | Failing to stage `quakeray-neutral.mhr` beside `<exe_dir>/hrtf/` silently falls back or disables neutral HRTF. | `Required` | Clean build links `qray_audio` and runtime log confirms `quakeray-neutral` HRTF loaded without fallback warning. |
-| `AUD-02` | Pre-Device HRTF Path & OpenAL Context | `qrAudioConfigureLocalHrtfPath()` **before** `alcOpenDevice`, `qrAudioBuildContextAttrs` (`hrtf_mode`, `hrtf_profile`, `request_efx = 1`, `max_aux_sends = 2`, `enable_limiter = 1`), `qrAudioSelectHrtfProfile` | `qrAudioHrtfStatusName`, `out_notice` / `out_fallback_msg` | Calling `qrAudioConfigureLocalHrtfPath()` *after* `alcOpenDevice` misses the bundled `.mhr` profile; verify `request_efx = 1` and `max_aux_sends >= 2` when building attrs. | `Required` | HRTF initializes cleanly on OpenAL Soft with limiter active and EFX auxiliary send slots available. |
-| `AUD-03` | Resampler, EFX Init & `AL_METERS_PER_UNIT` Scale | `qrAudioSelectBestResampler`, `qrAudioEfxInit(&efx, device, max_slots)`, `alListenerf(AL_METERS_PER_UNIT, ...)` | `efx.available`, best resampler name | **Unit mismatch trap:** `qrAudioEfxInit` sets `AL_METERS_PER_UNIT = 1/32` (`QR_EFX_METERS_PER_UNIT`). Hosts using `40 u/m` (`0.025f`) or meter-native audio MUST override `alListenerf(AL_METERS_PER_UNIT, ...)` after `qrAudioEfxInit`, and ALWAYS convert room probe distances to **meters** before `qrAudioCombineRoomHits`. | `Required` | Audio distances, Doppler, and EFX room sizes in `qrAudioEfxGetStatus` report physically accurate meters. |
-| `AUD-04` | Per-Source Defaults & Stereo/Rolloff Setup | `qrAudioEfxConfigureSourceDefaults(&efx, src)`, `AL_DIRECT_CHANNELS_SOFT` on first-person stereo / UI voices, `AL_ROLLOFF_FACTOR = 0.0f` when using `qrAudioDistanceAttenuation` | Clean filter/send attachment | Leaving OpenAL's default inverse-distance rolloff active alongside `qrAudioDistanceAttenuation` double-attenuates every distant sound; omitting `AL_DIRECT_CHANNELS_SOFT` smears 2D menu/viewweapon stereo sounds through HRTF. | `Required` | Distant sounds fall off naturally once without disappearing prematurely; UI and stereo weapon sounds stay punchy under HRTF. |
-| `AUD-05` | 13-Ray Z-Up Room Probing & Sky Weighting | Trace `QR_AUDIO_PROBE_RAYS` (`13`) rays via `qrAudioGetProbeRayDir(i, dir)` against solid + sky world brushes, detect sky hits / open sky weight (`qrAudioGetProbeSkyWeight(i)`), call `qrAudioCombineRoomHits(dist_m, is_sky, 13, &probe)` | `QrAudioRoomProbe` (`mean_dist_m`, `median_dist_m`, `sky_fraction`, `valid`) | Convert every traced distance to **meters** (`<= 24 m` clamp recommended); mark sky-brush hits AND open upper-hemisphere rays (`qrAudioGetProbeSkyWeight > 0`) as `ray_is_sky[i] = 1`; throttle/cache probes smoothly (e.g. `~12 Hz` or movement threshold) and reset cache on map load! | `Required` | Small stone corridors sound tight/reverberant, large halls have long decay, and open courtyards drop reverb cleanly via `sky_fraction`. |
-| `AUD-06` | Listener Underwater Filter & Room Update | Query host liquid contents at listener origin every frame -> `probe.underwater` (`0`/`1`), call `qrAudioEfxUpdateRoom(&efx, &probe, &efx_cfg, dt)` | Live smoothed EFX reverb (`0.25 s` struct rebuild cooldown) | Update `probe.underwater` every frame even if room raycasting is throttled (`12 Hz`) so diving/surfacing snaps immediately without waiting for the next ray probe tick! | `Conditional` | Diving into water/acid/lava immediately muffles/submerges room acoustics and surfacing restores crisp air reverb cleanly. |
-| `AUD-07` | Per-Source Occlusion & Cross-Water Transmission | Host line/hull trace between listener & source -> `occlusion`, wall-thickness scale, `across_water`, `is_first_person`, `is_ui`, `is_ambient`, `is_explosive` in `QrAudioSourceAcoustic` | Per-source low-pass / gain attenuation | Trace occluded wall thickness in both directions (`listener->src` & `src->listener`) instead of a binary `0/1` flag; set `across_water = 1` when one end is submerged and the other is in air; throttle/budget raycasts per frame cleanly (`16` rays/frame etc.). | `Required` | Footsteps/gunfire behind thick walls sound appropriately muffled while sounds across air->water surfaces attenuate high frequencies naturally. |
-| `AUD-08` | Source Classification & Decoupled Dry/Wet Gain | `QrAudioSourceClass` (`DEFAULT`, `HEAVY_WEAPON`, `EXPLOSION`) -> `qrAudioDistanceAttenuation` + `qrAudioClass{AttenuationScale, GainBoost, ReverbWeight}` -> `qrAudioEfxComputeSourceGain` -> `alSourcef(AL_GAIN)` -> `qrAudioEfxApplySource` | `out_dry_scale`, `out_wet_scale`, `efx` direct/send filters | Always feed decoupled `dry_scale`/`wet_scale` through `qrAudioEfxComputeSourceGain` and `qrAudioEfxApplySource` on active non-UI voices; never pass `is_first_person` or `is_ui` sounds into full room reverb sends blindly. | `Required` | Explosions carry farther with heavy tail reverb, weapons punch cleanly without clipping, and voice priorities stay balanced. |
-| `AUD-09` | Map Transitions, Detach & Shutdown Order | `qrAudioEfxReset(&efx)` on map reload/disconnect; `qrAudioEfxDetachSource` when recycling/stopping a voice; `qrAudioEfxShutdown(&efx)` BEFORE `alcDestroyContext`/`alcCloseDevice` | Zero OpenAL/EFX handle leaks | Never call `alcDestroyContext` while `QrAudioEfx` still owns live filters/effect slots (`qrAudioEfxShutdown` deletes them); flush host channel occlusion/probe caches alongside `qrAudioEfxReset`. | `Required` | `map`, `disconnect`, `snd_restart`, and app shutdown produce zero OpenAL errors or leaks. |
-| `AUD-10` | Status Diagnostics & Headless CI Support | `qrAudioEfxGetStatus(&efx, &status)`, OpenAL Soft `ALSOFT_DRIVERS=null` support | `QrAudioEfxStatus` (`room_size_m`, `decay_time`, `wet_gain`, `underwater`, `sky_fraction`) | Expose acoustic status cleanly in audio diagnostics/tests; confirm headless execution under `ALSOFT_DRIVERS=null` in CI. | `Optional` | Diagnostic cvar/HUD shows live room size/RT60/sky fraction; audio unit tests pass on headless CI runners. |
+| `AUD-01` | Target Linkage & Bundled `.mhr` Staging | `QR_BUILD_AUDIO=ON`, link `qray::audio` (`qray::qray_audio` in installed exports), stage `Assets/audio/quakeray-neutral.mhr` to `<exe_dir>/hrtf/quakeray-neutral.mhr` | Bundled neutral HRTF discoverable by OpenAL Soft | Resolve `<exe_dir>/hrtf/` relative to executable directory (never CWD); missing `.mhr` silently degrades to generic OS/OpenAL built-in HRTF. | `Required` | Clean build links `qray::audio` and OpenAL Soft selects `quakeray-neutral` HRTF without missing-profile warnings. |
+| `AUD-02` | Pre-Device HRTF Path & OpenAL Context Attributes | `qrAudioConfigureLocalHrtfPath` (**before** `alcOpenDevice`), `QrAudioContextConfig` (`hrtf_mode`, `hrtf_profile`, `request_efx = 1`, `max_aux_sends = 2`, `enable_limiter = 1`), `qrAudioBuildContextAttrs`, `qrAudioSelectHrtfProfile` | `qrAudioHrtfStatusName`, status/fallback notices | Calling `qrAudioConfigureLocalHrtfPath` *after* `alcOpenDevice` fails to register `<exe_dir>/hrtf/` for the opened device; keep `request_efx = 1` and `max_aux_sends >= 2`. | `Required` | HRTF, output limiter, and 2+ EFX auxiliary sends initialize cleanly on startup and `snd_restart`. |
+| `AUD-03` | Resampler Selection, EFX Init & `AL_METERS_PER_UNIT` Alignment | `qrAudioSelectBestResampler`, `qrAudioEfxInit` (`QrAudioEfx`), `alListenerf(AL_METERS_PER_UNIT, hostMetersPerUnit)` | `efx.available`, active BSinc24 resampler | **Unit-scale trap:** `qrAudioEfxInit` sets `AL_METERS_PER_UNIT` to `QR_EFX_METERS_PER_UNIT` (`1.0f / 32.0f`). Hosts using `40 u/m` (`0.025f`), Doom 3 inches, or meter-native coordinates MUST call `alListenerf(AL_METERS_PER_UNIT, ...)` right after `qrAudioEfxInit`, and MUST pass **meters** into `qrAudioCombineRoomHits` and `qrAudioDistanceAttenuation`! | `Required` | Doppler, air absorption, and `QrAudioEfxStatus::room_size_m` reflect accurate physical meters. |
+| `AUD-04` | Source Defaults, `AL_DIRECT_CHANNELS_SOFT` & Rolloff | `qrAudioEfxConfigureSourceDefaults`, `AL_DIRECT_CHANNELS_SOFT` on stereo UI / local viewweapon voices, `alSourcef(src, AL_ROLLOFF_FACTOR, 0.0f)` on custom-attenuated 3D voices | Clean direct/aux filter attachment | Leaving OpenAL's default `AL_ROLLOFF_FACTOR = 1.0f` active while also scaling `AL_GAIN` by `qrAudioDistanceAttenuation` **double-attenuates** all 3D sounds; omitting `AL_DIRECT_CHANNELS_SOFT` spatializes 2D menu clicks through HRTF. | `Required` | Distant sounds attenuate once at natural range; 2D UI and stereo weapon sounds stay centered and crisp. |
+| `AUD-05` | 13-Ray Z-Up Room Probing & Sky Weighting | Trace `QR_AUDIO_PROBE_RAYS` (`13`) rays via `qrAudioGetProbeRayDir(i, dir)` against world collision + sky surfaces, check `qrAudioGetProbeSkyWeight(i)`, call `qrAudioCombineRoomHits(distMeters, isSky, 13, &probe)` | `QrAudioRoomProbe` (`mean_dist_m`, `median_dist_m`, `sky_fraction`, `valid`, `underwater`) | Convert ray hit distances to **meters**; set `rayIsSky[i] = 1` when hitting sky brushes (`CONTENTS_SKY` / `SURF_SKY`) OR open sky in upper hemisphere (`qrAudioGetProbeSkyWeight(i) > 0.0f`); throttle raycasts (~`12 Hz`) and clear cached probe on map change. | `Required` | Tight corridors sound short/reflective, cathedrals have long decay, and outdoor courtyards drop reverb via `sky_fraction`. |
+| `AUD-06` | Every-Frame Listener Underwater Filter & Room Update | Set `QrAudioRoomProbe::underwater` (`0` or `1`) from listener eye liquid contents **every frame** -> `qrAudioEfxUpdateRoom(&efx, &probe, &efxCfg, dtSeconds)` (`QrAudioEfxConfig`) | Smoothed EFX late reverb + immediate submerged low-pass | Even when the 13-ray geometry probe is cached at `12 Hz`, update `probe.underwater` **every frame** before `qrAudioEfxUpdateRoom` so diving/surfacing never lags behind the camera! | `Conditional` | Crossing a water surface immediately muffles/clears room acoustics on the exact frame of immersion. |
+| `AUD-07` | Bidirectional Wall Occlusion & `across_water` Filtering | Trace `listener -> source` AND `source -> listener` to estimate wall thickness -> populate `QrAudioSourceAcoustic` (`occlusion` `0..1`, `across_water` `0/1`, `is_first_person`, `is_ui`, `is_ambient`, `is_explosive`) | Direct/wet low-pass muffling through walls and water planes | Measure real wall thickness (bidirectional trace gap) rather than a binary `0/1` toggle so thin grates barely muffle while thick concrete muffles heavily; set `across_water = 1` whenever listener and source have different submerged states. | `Required` | Monsters behind thick walls sound muffled; gunfire across an air-water surface filters high frequencies naturally. |
+| `AUD-08` | Source Classification & Decoupled Dry/Wet Mixing | `QrAudioSourceClass` (`QR_AUDIO_CLASS_DEFAULT`, `QR_AUDIO_CLASS_HEAVY_WEAPON`, `QR_AUDIO_CLASS_EXPLOSION`), `qrAudioDistanceAttenuation`, `qrAudioClassAttenuationScale`, `qrAudioClassGainBoost`, `qrAudioClassReverbWeight`, `qrAudioEfxComputeSourceGain`, `qrAudioEfxApplySource` | Decoupled `dry_scale` & `wet_scale`, per-voice EFX filter application | Multiply nominal distance scale by `qrAudioClassAttenuationScale(cls)`, apply `qrAudioClassGainBoost(cls)` and `qrAudioClassReverbWeight(cls)`, compute `dry_scale` / `wet_scale` via `qrAudioEfxComputeSourceGain`, set `AL_GAIN`, and call `qrAudioEfxApplySource`; exclude 2D UI sounds from room reverb sends. | `Required` | Explosions carry farther with rich wet reverb tails, heavy weapons punch cleanly, and UI clicks stay dry. |
+| `AUD-09` | Map Reset, Voice Detach & Shutdown Order | `qrAudioEfxDetachSource(&efx, src)` on voice stop/recycle; `qrAudioEfxReset(&efx)` on map change; `qrAudioEfxShutdown(&efx)` **before** `alcDestroyContext` / `alcCloseDevice` | Zero leaked OpenAL filters, effects, or auxiliary slots | Destroying the `ALCcontext` before `qrAudioEfxShutdown(&efx)` leaks EFX objects or triggers OpenAL errors on `snd_restart` / exit. | `Required` | Repeated `map`, `disconnect`, `snd_restart`, and quit cycles produce zero OpenAL errors or leaks. |
+| `AUD-10` | Acoustic Telemetry & Headless CI Driver Support | `qrAudioEfxGetStatus(&efx, &status)` (`QrAudioEfxStatus`), headless `ALSOFT_DRIVERS=null` execution | `QrAudioEfxStatus` (`room_size_m`, `decay_time`, `wet_gain`, `sky_fraction`, `underwater`) | Register or feed `QrAudioEfxStatus` into `qray::profiler` counters (`PROF-07`) or audio debug cvars; verify audio init/shutdown works headless under `ALSOFT_DRIVERS=null`. | `Optional` | Live room size/RT60/sky fraction is inspectable and audio tests pass on headless CI runners. |
 
-## 4. Common Partial / Stub Failure Modes
+## 4. Copy-Paste Minimal Wiring Snippets
 
-- **`AUD-03` (Wrong Distance Unit Scale):** Forgetting that `qrAudioEfxInit` assumes `1/32` units/meter (`QR_EFX_METERS_PER_UNIT`) and feeding `40 u/m` or raw world units skews room size, decay, and rolloff.
-- **`AUD-05` (`sky_fraction` Always `0`):** Tracing only against `CONTENTS_SOLID` and ignoring sky brushes (`CONTENTS_SKY` / open sky rays) traps outdoor maps in indoor canyon reverb forever.
-- **`AUD-07` (`occlusion` Always `0.0` or Binary Snap):** Skipping per-source line-of-sight traces leaves monsters sounding equally bright through thick concrete walls.
-- **`AUD-09` (EFX Leaks on Shutdown):** Calling `alcDestroyContext` before `qrAudioEfxShutdown(&efx)`.
+### Startup Init + Per-Frame Room Probe & Classified Voice Mixing
 
-## 5. Reference Host & Cross-Engine Notes
+```cpp
+// 1. Startup (STRICT ORDER: qrAudioConfigureLocalHrtfPath BEFORE alcOpenDevice!)
+qrAudioConfigureLocalHrtfPath();
+ALCdevice *dev = alcOpenDevice(nullptr);
 
-- **Reference host (Quake / id Tech 1):** See `Quake/snd_openal.c` and `Quake/snd_acoustics.c` for pre-device `qrAudioConfigureLocalHrtfPath`, 13-ray `SNDAC_TraceRoomProbe` (~12 Hz cached + immediate `underwater`), bidirectional wall-thickness occlusion (`SNDAC_ComputeWallOcclusion`), `across_water`, and `snd_restart` teardown.
-- **Cross-engine adaptations (id Tech 2 / GoldSrc / id Tech 3 / id Tech 4 / custom):**
-  - Replace BSP hull traces in `SNDAC_*` with the host's collision trace (`CM_BoxTrace` / `PM_Trace` / Doom 3 `idClip::Translation`) querying solid vs sky contents and liquid point contents, and map Doom 3 / Q3 sound shader classes cleanly into `QrAudioSourceClass`.
+QrAudioContextConfig ctxCfg = {};
+ctxCfg.hrtf_mode = 1;       // Auto/On
+ctxCfg.hrtf_profile = 0;    // Bundled quakeray-neutral
+ctxCfg.request_efx = 1;
+ctxCfg.max_aux_sends = 2;
+ctxCfg.enable_limiter = 1;
 
-## 6. Agent Audit Template
+ALCint attrs[16] = {};
+qrAudioBuildContextAttrs(dev, &ctxCfg, attrs, 16, nullptr, 0, nullptr, 0);
+ALCcontext *ctx = alcCreateContext(dev, attrs);
+alcMakeContextCurrent(ctx);
+qrAudioSelectBestResampler();
 
-Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID:
-- **`PASS`**: All SDK inputs are wired with real non-stub values, all SDK outputs/drains are consumed, and host responsibilities hold across all game modules/expansions.
-- **`PARTIAL`**: Core call exists, but one or more fields (`sky_fraction`, `across_water`, unit override, `snd_restart` cleanup) are missing.
-- **`STUB`**: API call is present only as a placeholder (e.g., constant fake `QrAudioRoomProbe`, `occlusion = 0`, missing `.mhr` deployment).
-- **`MISSING`**: Feature is not wired in the host at all.
-- **`N/A`**: Explicitly inapplicable to this engine/game (only valid for `Conditional` / `Optional` rows with justification).
+QrAudioEfx efx = {};
+qrAudioEfxInit(&efx, dev, 2);
+alListenerf(AL_METERS_PER_UNIT, kMetersPerUnit); // Override 1/32 default if host uses 0.025 (40 u/m)!
+
+// 2. Per-frame 13-ray room probe (distances in METERS!) + every-frame underwater flag
+float rayDistM[QR_AUDIO_PROBE_RAYS] = {};
+int   rayIsSky[QR_AUDIO_PROBE_RAYS] = {};
+for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
+{
+    float dir[3] = {};
+    qrAudioGetProbeRayDir(i, dir);
+    bool hitSky = false;
+    rayDistM[i] = TraceWorldAudioRayMeters(listenerEyeQu, dir, 24.0f, &hitSky);
+    rayIsSky[i] = (hitSky || (rayDistM[i] >= 23.9f && qrAudioGetProbeSkyWeight(i) > 0.0f)) ? 1 : 0;
+}
+QrAudioRoomProbe probe = {};
+qrAudioCombineRoomHits(rayDistM, rayIsSky, QR_AUDIO_PROBE_RAYS, &probe);
+probe.underwater = IsPointInLiquid(listenerEyeQu) ? 1 : 0;
+qrAudioEfxUpdateRoom(&efx, &probe, &efxConfig, frameDtSeconds);
+
+// 3. Per-voice classified attenuation + decoupled dry/wet EFX send
+const QrAudioSourceClass cls = ClassifyVoice(voice);
+const float atten = qrAudioDistanceAttenuation(distMeters, refDistM * qrAudioClassAttenuationScale(cls), maxDistM);
+const float baseGain = voice.masterVolume * atten * qrAudioClassGainBoost(cls);
+
+QrAudioSourceAcoustic ac = {};
+ac.occlusion = TraceBidirectionalWallOcclusion01(listenerEyeQu, voice.originQu);
+ac.across_water = (probe.underwater != (IsPointInLiquid(voice.originQu) ? 1 : 0)) ? 1 : 0;
+ac.reverb_weight = qrAudioClassReverbWeight(cls);
+ac.is_explosive = (cls == QR_AUDIO_CLASS_EXPLOSION) ? 1 : 0;
+
+float dryScale = 1.0f, wetScale = 1.0f;
+const float finalAlGain = qrAudioEfxComputeSourceGain(&efx, baseGain, &ac, &dryScale, &wetScale);
+alSourcef(voice.alSource, AL_GAIN, finalAlGain);
+qrAudioEfxApplySource(&efx, voice.alSource, &ac, dryScale, wetScale);
+```
+
+## 5. Critical Invariants, Forbidden Shortcuts & No-Op Fields
+
+- **FORBIDDEN:** Calling `qrAudioConfigureLocalHrtfPath()` *after* `alcOpenDevice()` (misses `<exe_dir>/hrtf/quakeray-neutral.mhr`).
+- **FORBIDDEN:** Leaving `AL_ROLLOFF_FACTOR` at `1.0f` on 3D voices whose `AL_GAIN` already includes `qrAudioDistanceAttenuation` (double-attenuates sound distance).
+- **FORBIDDEN:** Passing raw Quake/Doom world units instead of **meters** into `qrAudioCombineRoomHits` or `qrAudioDistanceAttenuation`, or forgetting `alListenerf(AL_METERS_PER_UNIT, ...)` when host scale differs from `1/32`.
+- **FORBIDDEN:** Hardcoding `occlusion = 0.0f` or `sky_fraction = 0.0f` (traps outdoor maps in cave reverb and lets sounds pass unmuffled through walls).
+- **FORBIDDEN:** Calling `alcDestroyContext` before `qrAudioEfxShutdown(&efx)`.
+
+## 6. Reference Host Files & Cross-Engine Notes
+
+- **Reference host (Quake / id Tech 1):** See `Quake/snd_openal.c` and `Quake/snd_acoustics.c` for pre-device HRTF setup, `SNDAC_TraceRoomProbe` (`12 Hz` geometry cache + every-frame `underwater`), bidirectional `SNDAC_ComputeWallOcclusion`, `across_water`, and clean `snd_restart` teardown.
+- **Cross-engine adaptations:**
+  - **id Tech 2 / GoldSrc / id Tech 3 / id Tech 4:** Implement the 13-ray probe and bidirectional wall-thickness trace over the engine's collision world (`CM_BoxTrace` / `PM_Trace` / Doom 3 `idClip::Translation`), checking `SURF_SKY` / portal-sky materials for `rayIsSky` and liquid contents for `probe.underwater` & `across_water`.
+
+## 7. Agent Audit Template
+
+Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID (every `PASS` MUST cite exact `file:line` evidence):
+- **`PASS`**: Bundled `.mhr` staging, pre-device HRTF path, unit scale, 13-ray probe + sky weight, every-frame underwater update, bidirectional occlusion, class gains, and teardown order are all wired.
+- **`PARTIAL`**: Core EFX runs, but `AL_METERS_PER_UNIT`, `sky_fraction`, `across_water`, `AL_DIRECT_CHANNELS_SOFT`, or `snd_restart` detach/shutdown is missing.
+- **`STUB`**: Constant fake `QrAudioRoomProbe`, hardcoded `occlusion = 0`, double rolloff, or unstaged `quakeray-neutral.mhr`.
+- **`MISSING`**: `qray::audio` is not wired in the host.
+- **`N/A`**: Explicitly inapplicable (`Conditional` / `Optional` rows, or host deliberately compiled with `QR_BUILD_AUDIO=OFF`).
 
 ```markdown
-| ID | Status | Host Files / Symbols | Gap / Evidence |
+| ID | Status | Host Files / Symbols (`file:line`) | Gap / Evidence |
 |---|---|---|---|
-| `AUD-01` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-02` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-03` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-04` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-05` | PASS / PARTIAL / STUB / MISSING | ... | ... |
+| `AUD-01` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-02` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-03` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-04` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-05` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
 | `AUD-06` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
-| `AUD-07` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-08` | PASS / PARTIAL / STUB / MISSING | ... | ... |
-| `AUD-09` | PASS / PARTIAL / STUB / MISSING | ... | ... |
+| `AUD-07` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-08` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
+| `AUD-09` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
 | `AUD-10` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
 ```
