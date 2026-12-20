@@ -512,6 +512,34 @@ bool ParsePbrHeightParamsObj(JsonCursor &c, EditorAiPbrHeightParams &out)
     });
 }
 
+bool ParsePbrNormalDirectField(const std::string &k, JsonCursor &c, EditorAiPbrNormalParams &out,
+                               bool &outHandled)
+{
+    outHandled = true;
+    if (k == "micro_detail" && ParseJsonFloat(c, out.microDetail))
+    {
+        out.microDetail = std::clamp(out.microDetail, 0.0f, 0.5f);
+        return true;
+    }
+    if (k == "strength" && ParseJsonFloat(c, out.strength))
+    {
+        out.strength = std::clamp(out.strength, 0.2f, 3.0f);
+        return true;
+    }
+    if (k == "direct_smooth" && ParseJsonFloat(c, out.directSmooth))
+    {
+        out.directSmooth = std::clamp(out.directSmooth, 0.0f, 1.0f);
+        return true;
+    }
+    if (k == "direct_micro_detail" && ParseJsonFloat(c, out.directMicroDetail))
+    {
+        out.directMicroDetail = std::clamp(out.directMicroDetail, 0.0f, 0.5f);
+        return true;
+    }
+    outHandled = false;
+    return true;
+}
+
 bool ParsePbrNormalParamsObj(JsonCursor &c, EditorAiPbrNormalParams &out)
 {
     return ParseJsonObjectFields(c, [&](const std::string &k) {
@@ -534,26 +562,10 @@ bool ParsePbrNormalParamsObj(JsonCursor &c, EditorAiPbrNormalParams &out)
             out.intensityBlend = std::clamp(out.intensityBlend, 0.0f, 0.6f);
             return true;
         }
-        if (k == "strength" && ParseJsonFloat(c, out.strength))
-        {
-            out.strength = std::clamp(out.strength, 0.2f, 3.0f);
-            return true;
-        }
-        if (k == "micro_detail" && ParseJsonFloat(c, out.microDetail))
-        {
-            out.microDetail = std::clamp(out.microDetail, 0.0f, 0.5f);
-            return true;
-        }
-        if (k == "direct_smooth" && ParseJsonFloat(c, out.directSmooth))
-        {
-            out.directSmooth = std::clamp(out.directSmooth, 0.0f, 1.0f);
-            return true;
-        }
-        if (k == "direct_micro_detail" && ParseJsonFloat(c, out.directMicroDetail))
-        {
-            out.directMicroDetail = std::clamp(out.directMicroDetail, 0.0f, 0.5f);
-            return true;
-        }
+        bool handled = false;
+        const bool ok = ParsePbrNormalDirectField(k, c, out, handled);
+        if (handled)
+            return ok;
         if (ParseToneParamsField(k, c, out.tone))
             return true;
         return SkipJsonValue(c);
