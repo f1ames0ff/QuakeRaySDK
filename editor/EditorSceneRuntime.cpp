@@ -1308,6 +1308,56 @@ void EditorSceneRuntime::ReapplyGeneratedLights()
     }
 }
 
+namespace
+{
+
+void PackEmbeddedRmaMasks(const EditorTexture &texture, size_t pixels, std::vector<uint8_t> &rme)
+{
+    for (size_t p = 0; p < pixels; p++)
+    {
+        if (texture.roughnessMask.size() == pixels)
+        {
+            rme[p * 4u + 0u] = texture.roughnessMask[p];
+        }
+        if (texture.metallicMask.size() == pixels)
+        {
+            rme[p * 4u + 1u] = texture.metallicMask[p];
+        }
+    }
+}
+
+void BuildPoolMaterialRme(const EditorTexture &texture, size_t pixels,
+                          EditorMaterialEmission &outEmission, std::vector<uint8_t> &rme,
+                          const void *&outRmePtr)
+{
+    const bool packEmbeddedMasks = texture.defaultGlossTexture.empty();
+    if (texture.fullbright.size() == pixels)
+    {
+        BuildFullbrightRmeAndEmission(texture, rme, outEmission);
+        if (packEmbeddedMasks)
+        {
+            PackEmbeddedRmaMasks(texture, pixels, rme);
+        }
+        outRmePtr = rme.data();
+        return;
+    }
+    if (!packEmbeddedMasks ||
+        (texture.roughnessMask.size() != pixels && texture.metallicMask.size() != pixels))
+    {
+        return;
+    }
+    const uint8_t defaultRough = uint8_t(kEditorDefaultRoughness * 255.0f);
+    rme.resize(pixels * 4u, 0u);
+    for (size_t p = 0; p < pixels; p++)
+    {
+        rme[p * 4u + 0u] = defaultRough;
+    }
+    PackEmbeddedRmaMasks(texture, pixels, rme);
+    outRmePtr = rme.data();
+}
+
+} // namespace
+
 bool EditorSceneRuntime::CreatePoolMaterial(QrInstance instance, const EditorTexture &texture,
                                             QrMaterial &outMaterial,
                                             EditorMaterialEmission &outEmission)
@@ -1328,42 +1378,9 @@ bool EditorSceneRuntime::CreatePoolMaterial(QrInstance instance, const EditorTex
     info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
     info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
 
-    const bool packEmbeddedMasks = texture.defaultGlossTexture.empty();
     std::vector<uint8_t> rme;
-    if (texture.fullbright.size() == pixels)
-    {
-        BuildFullbrightRmeAndEmission(texture, rme, outEmission);
-        if (packEmbeddedMasks)
-        {
-            for (size_t p = 0; p < pixels; p++)
-            {
-                if (texture.roughnessMask.size() == pixels)
-                {
-                    rme[p * 4u + 0u] = texture.roughnessMask[p];
-                }
-                if (texture.metallicMask.size() == pixels)
-                {
-                    rme[p * 4u + 1u] = texture.metallicMask[p];
-                }
-            }
-        }
-        info.textures.pDataRoughnessMetallicEmission = rme.data();
-    }
-    else if (packEmbeddedMasks &&
-             (texture.roughnessMask.size() == pixels || texture.metallicMask.size() == pixels))
-    {
-        const uint8_t defaultRough = uint8_t(kEditorDefaultRoughness * 255.0f);
-        rme.resize(pixels * 4u);
-        for (size_t p = 0; p < pixels; p++)
-        {
-            rme[p * 4u + 0u] =
-                texture.roughnessMask.size() == pixels ? texture.roughnessMask[p] : defaultRough;
-            rme[p * 4u + 1u] = texture.metallicMask.size() == pixels ? texture.metallicMask[p] : 0u;
-            rme[p * 4u + 2u] = 0u;
-            rme[p * 4u + 3u] = 0u;
-        }
-        info.textures.pDataRoughnessMetallicEmission = rme.data();
-    }
+    BuildPoolMaterialRme(texture, pixels, outEmission, rme,
+                         info.textures.pDataRoughnessMetallicEmission);
 
     return qrCreateMaterial(instance, &info, &outMaterial) == QR_SUCCESS;
 }
@@ -1482,6 +1499,50 @@ int32_t EditorSceneRuntime::TextureIndexByName(const std::string &name) const
     return FindTextureIndexByKey(textureIndexByName, key);
 }
 
+namespace
+{
+
+void MaterializeDeferredPoolSlot(QrInstance instance, size_t index, EditorScene &scene,
+                                 std::vector<QrMaterial> &textureMaterials,
+                                 std::vector<EditorMaterialEmission> &textureEmissions)
+{
+    if (instance == nullptr || index >= scene.textures.size() ||
+        index >= textureMaterials.size() || textureMaterials[index] != QR_NO_MATERIAL)
+    {
+        return;
+    }
+    EditorTexture &texture = scene.textures[index];
+    QrMaterial material = QR_NO_MATERIAL;
+    EditorMaterialEmission emission;
+    if (EditorSceneRuntime::CreatePoolMaterial(instance, texture, material, emission))
+    {
+        textureMaterials[index] = material;
+        if (index < textureEmissions.size())
+        {
+            textureEmissions[index] = emission;
+        }
+        texture.gpuPoolDeferred = false;
+    }
+}
+
+void RegisterExternalTextureAliases(const std::string &key, int32_t newIndex,
+                                    std::unordered_map<std::string, int32_t> &indexByName)
+{
+    indexByName.emplace(key, newIndex);
+    static constexpr const char kPrefix[] = "textures/";
+    if (key.rfind(kPrefix, 0) == 0)
+    {
+        indexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
+    }
+    const std::string stem = StripEditorImageExtension(key);
+    if (!stem.empty())
+    {
+        indexByName.emplace(stem, newIndex);
+    }
+}
+
+} // namespace
+
 int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
                                                  const EditorAssetSource &assets,
                                                  const std::string &name,
@@ -1494,23 +1555,10 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     }
     if (const int32_t existing = TextureIndexByName(key); existing >= 0)
     {
-        if (createGpuPoolMaterial && instance != nullptr &&
-            size_t(existing) < scene.textures.size() &&
-            size_t(existing) < textureMaterials.size() &&
-            textureMaterials[size_t(existing)] == QR_NO_MATERIAL)
+        if (createGpuPoolMaterial)
         {
-            EditorTexture &texture = scene.textures[size_t(existing)];
-            QrMaterial material = QR_NO_MATERIAL;
-            EditorMaterialEmission emission;
-            if (CreatePoolMaterial(instance, texture, material, emission))
-            {
-                textureMaterials[size_t(existing)] = material;
-                if (size_t(existing) < textureEmissions.size())
-                {
-                    textureEmissions[size_t(existing)] = emission;
-                }
-                texture.gpuPoolDeferred = false;
-            }
+            MaterializeDeferredPoolSlot(instance, size_t(existing), scene, textureMaterials,
+                                        textureEmissions);
         }
         return existing;
     }
@@ -1546,18 +1594,7 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     }
     textureMaterials.push_back(material);
     textureEmissions.push_back(emission);
-    textureIndexByName.emplace(key, newIndex);
-
-    static constexpr const char kPrefix[] = "textures/";
-    if (key.rfind(kPrefix, 0) == 0)
-    {
-        textureIndexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
-    }
-    const std::string stem = StripEditorImageExtension(key);
-    if (!stem.empty())
-    {
-        textureIndexByName.emplace(stem, newIndex);
-    }
+    RegisterExternalTextureAliases(key, newIndex, textureIndexByName);
     return newIndex;
 }
 
@@ -5912,6 +5949,33 @@ bool EditorSceneRuntime::ShouldSkipMergedOverlayProxySurface(const EditorSurface
                                                   wantShader);
 }
 
+namespace
+{
+
+int32_t ResolveFirstCandidateTexture(const std::function<int32_t(const std::string &)> &resolve,
+                                     const std::string &baseTexture, const std::string &matName,
+                                     const std::string &fallbackImage, std::string &outResolvedName)
+{
+    const std::string *candidates[3] = { &baseTexture, &matName, &fallbackImage };
+    for (const std::string *candidate : candidates)
+    {
+        if (candidate->empty())
+        {
+            continue;
+        }
+        const int32_t idx = resolve(*candidate);
+        if (idx >= 0)
+        {
+            outResolvedName = *candidate;
+            return idx;
+        }
+    }
+    outResolvedName.clear();
+    return -1;
+}
+
+} // namespace
+
 QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
     QrInstance instance, const EditorAssetSource &assets, const std::string &matName,
     const std::string &fallbackImage, const EditorMaterialParams &params, int32_t &outTexIdx)
@@ -5920,32 +5984,9 @@ QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
         return ResolveOrLoadTexture(instance, assets, texName, false);
     };
 
-    outTexIdx = -1;
     std::string resolvedName;
-    if (!params.baseTexture.empty())
-    {
-        outTexIdx = resolve(params.baseTexture);
-        if (outTexIdx >= 0)
-        {
-            resolvedName = params.baseTexture;
-        }
-    }
-    if (outTexIdx < 0 && !matName.empty())
-    {
-        outTexIdx = resolve(matName);
-        if (outTexIdx >= 0)
-        {
-            resolvedName = matName;
-        }
-    }
-    if (outTexIdx < 0 && !fallbackImage.empty())
-    {
-        outTexIdx = resolve(fallbackImage);
-        if (outTexIdx >= 0)
-        {
-            resolvedName = fallbackImage;
-        }
-    }
+    outTexIdx = ResolveFirstCandidateTexture(resolve, params.baseTexture, matName, fallbackImage,
+                                             resolvedName);
 
     QrMaterial mat =
         materialBakes.Get(instance, matName, params, scene, textureMaterials, resolve);
@@ -5953,15 +5994,16 @@ QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
     {
         mat = materialBakes.Get(instance, fallbackImage, params, scene, textureMaterials, resolve);
     }
-    if (mat == QR_NO_MATERIAL && outTexIdx >= 0 && !resolvedName.empty())
+    if (mat != QR_NO_MATERIAL || outTexIdx < 0)
+    {
+        return mat;
+    }
+    if (!resolvedName.empty())
     {
         ResolveOrLoadTexture(instance, assets, resolvedName, true);
     }
-    if (mat == QR_NO_MATERIAL && outTexIdx >= 0 && size_t(outTexIdx) < textureMaterials.size())
-    {
-        mat = textureMaterials[size_t(outTexIdx)];
-    }
-    return mat;
+    return size_t(outTexIdx) < textureMaterials.size() ? textureMaterials[size_t(outTexIdx)]
+                                                       : QR_NO_MATERIAL;
 }
 
 namespace

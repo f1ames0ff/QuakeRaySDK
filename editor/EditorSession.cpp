@@ -2203,37 +2203,35 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
     }
 }
 
+bool HasEmissivePayloadForToggle(const EditorMaterialParams &params)
+{
+    return !params.emissiveTexture.empty() || params.hasColorEmissive ||
+           params.emissiveFactor != 1.0f || params.lumaBlend >= 0;
+}
+
+bool HasGlossPayloadForToggle(const EditorMaterialParams &params)
+{
+    return !params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
+           params.metalnessFactor > 0.0f || params.metalnessFromNormalAlpha ||
+           params.hasColorGloss || !params.glossBlocks.empty();
+}
+
 void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
                                          const MaterialReadToggleFlags &flags)
 {
     if (!flags.hasEmissiveEnabled)
     {
-        const bool hasEmissivePayload =
-            !params.emissiveTexture.empty() || params.hasColorEmissive ||
-            params.emissiveFactor != 1.0f || params.lumaBlend >= 0;
-        if (flags.clearedEmissiveTexture && !hasEmissivePayload)
-        {
-            params.emissiveEnabled = false;
-        }
-        else
-        {
-            params.emissiveEnabled = params.emissiveEnabled || hasEmissivePayload;
-        }
+        const bool hasEmissivePayload = HasEmissivePayloadForToggle(params);
+        params.emissiveEnabled = (flags.clearedEmissiveTexture && !hasEmissivePayload)
+                                     ? false
+                                     : (params.emissiveEnabled || hasEmissivePayload);
     }
     if (!flags.hasGlossEnabled)
     {
-        const bool hasGlossPayload =
-            !params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
-            params.metalnessFactor > 0.0f || params.metalnessFromNormalAlpha ||
-            params.hasColorGloss || !params.glossBlocks.empty();
-        if (flags.clearedGlossTexture && !hasGlossPayload)
-        {
-            params.glossEnabled = false;
-        }
-        else
-        {
-            params.glossEnabled = params.glossEnabled || hasGlossPayload;
-        }
+        const bool hasGlossPayload = HasGlossPayloadForToggle(params);
+        params.glossEnabled = (flags.clearedGlossTexture && !hasGlossPayload)
+                                  ? false
+                                  : (params.glossEnabled || hasGlossPayload);
     }
 }
 
