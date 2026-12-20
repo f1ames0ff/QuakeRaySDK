@@ -21,7 +21,6 @@
 
 #include "ProfilerInternal.h"
 
-#include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -55,13 +54,11 @@ struct BufferWriter
             PutChar(*s);
     }
 
-    void Printf(const char *fmt, ...)
+    template <typename... Args>
+    void Printf(const char *fmt, Args... args)
     {
-        char    tmp[256];
-        va_list args;
-        va_start(args, fmt);
-        const int needed = std::vsnprintf(tmp, sizeof(tmp), fmt, args);
-        va_end(args);
+        char      tmp[256];
+        const int needed = std::snprintf(tmp, sizeof(tmp), fmt, args...);
         if (needed <= 0)
             return;
         if ((size_t)needed < sizeof(tmp))
@@ -70,9 +67,7 @@ struct BufferWriter
             return;
         }
         std::string big((size_t)needed + 1u, '\0');
-        va_start(args, fmt);
-        std::vsnprintf(big.data(), big.size(), fmt, args);
-        va_end(args);
+        std::snprintf(big.data(), big.size(), fmt, args...);
         Append(big.c_str());
     }
 
