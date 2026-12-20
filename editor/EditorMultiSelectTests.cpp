@@ -7504,6 +7504,9 @@ EditorAiLocalConfig MakePopulatedGeminiTestConfig(const EditorAiLocalConfig &bas
     cfg.geminiModel = "gemini-nano-banana-2.1";
     cfg.geminiImageSize = "2K";
     cfg.dialogParams.prompt = "металлические панели: ржавчина";
+    cfg.dialogParams.heightPrompt = "болты выпуклые, швы вогнутые";
+    cfg.dialogParams.normalPrompt = "четкие фаски, ровные пластины";
+    cfg.dialogParams.glossPrompt = "ржавчина матовая, кромки блестящие";
     cfg.dialogParams.presetId = "metal_rust";
     cfg.dialogParams.textureStyle = EditorAiTextureStyle::CartoonComic;
     cfg.dialogParams.useReference = false;
@@ -7513,8 +7516,13 @@ EditorAiLocalConfig MakePopulatedGeminiTestConfig(const EditorAiLocalConfig &bas
     cfg.dialogParams.pbrSeamless = false;
     cfg.dialogParams.pbrUseUpscaled = false;
     cfg.dialogParams.pbrUseDelit = false;
+    cfg.dialogParams.pbrGenerateHeight = false;
+    cfg.dialogParams.pbrGenerateNormals = true;
+    cfg.dialogParams.pbrGenerateGloss = false;
     cfg.dialogParams.pbrHeight = { true, 0.2f, 0.55f, 0.12f, { 1.45f, -0.15f } };
-    cfg.dialogParams.pbrNormal = { false, true, 0.1f, 0.25f, 0.30f, { 1.10f, 0.05f }, 2.1f, 0.35f };
+    cfg.dialogParams.pbrNormal = {
+        false, true, 0.1f, 0.25f, 0.30f, { 1.10f, 0.05f }, 2.1f, 0.35f, 0.42f, 0.15f
+    };
     cfg.dialogParams.pbrGloss = { true, 0.3f, 0.65f, { 1.80f, 0.22f } };
     cfg.dialogParams.emissiveTone = { 2.25f, 0.18f };
     return cfg;
@@ -7555,9 +7563,29 @@ bool VerifyGeminiReloadedConfigState(const EditorAiLocalConfig &cfg,
                                      const EditorAiLocalConfig &reloaded)
 {
     return reloaded == cfg && !reloaded.dialogParams.useReference &&
+           !reloaded.dialogParams.pbrGenerateHeight &&
+           reloaded.dialogParams.pbrGenerateNormals &&
+           !reloaded.dialogParams.pbrGenerateGloss &&
+           reloaded.dialogParams.heightPrompt == cfg.dialogParams.heightPrompt &&
+           reloaded.dialogParams.normalPrompt == cfg.dialogParams.normalPrompt &&
+           reloaded.dialogParams.glossPrompt == cfg.dialogParams.glossPrompt &&
+           std::abs(reloaded.dialogParams.pbrNormal.directSmooth - 0.42f) < 1e-3f &&
+           std::abs(reloaded.dialogParams.pbrNormal.directMicroDetail - 0.15f) < 1e-3f &&
            reloaded.dialogParams.pbrHeight != EditorAiPbrHeightParams{} &&
            reloaded.dialogParams.pbrNormal != EditorAiPbrNormalParams{} &&
            reloaded.dialogParams.pbrGloss != EditorAiPbrGlossParams{};
+}
+
+bool VerifyGeminiLegacyConfigDefaults(const EditorAiLocalConfig &cfg)
+{
+    return cfg.provider == EditorAiProvider::LocalGguf &&
+           cfg.geminiModel == "gemini-nano-banana-3" && cfg.geminiImageSize == "1K" &&
+           cfg.dialogParams.useReference && cfg.dialogParams.pbrGenerateHeight &&
+           cfg.dialogParams.pbrGenerateNormals && cfg.dialogParams.pbrGenerateGloss &&
+           cfg.dialogParams.heightPrompt.empty() && cfg.dialogParams.normalPrompt.empty() &&
+           cfg.dialogParams.glossPrompt.empty() &&
+           cfg.dialogParams.pbrNormal.directSmooth == 0.0f &&
+           cfg.dialogParams.pbrNormal.directMicroDetail == 0.0f;
 }
 
 bool VerifyGeminiConfigRoundTrip()
@@ -7571,11 +7599,8 @@ bool VerifyGeminiConfigRoundTrip()
         legacy << "{\"active_backend\":\"pbrfusion4\",\"processing_res\":768,\"models_dir\":\"\"}";
     }
     EditorAiLocalConfig baseCfg;
-    const bool legacyOk =
-        LoadEditorAiLocalConfig(cfgPath, baseCfg, err) &&
-        baseCfg.provider == EditorAiProvider::LocalGguf &&
-        baseCfg.geminiModel == "gemini-nano-banana-3" && baseCfg.geminiImageSize == "1K" &&
-        baseCfg.dialogParams.useReference;
+    const bool legacyOk = LoadEditorAiLocalConfig(cfgPath, baseCfg, err) &&
+                          VerifyGeminiLegacyConfigDefaults(baseCfg);
 
     const EditorAiLocalConfig cfg = MakePopulatedGeminiTestConfig(baseCfg);
     const bool savedOk = SaveEditorAiLocalConfig(cfgPath, cfg, err);
@@ -9112,6 +9137,470 @@ bool VerifyGeminiNoRefInferenceAndGuardrails()
            VerifyGeminiNoRefGuardrails(transport);
 }
 
+bool VerifyPromptPresetsSplit()
+{
+    const std::vector<EditorAiPromptPreset> &presets = GetEditorAiPromptPresets();
+    if (presets.size() < 5u || presets[0].id != std::string("auto"))
+    {
+        return false;
+    }
+    if (presets[0].prompt[0] != '\0' || presets[0].heightPrompt[0] != '\0' ||
+        presets[0].normalPrompt[0] != '\0' || presets[0].glossPrompt[0] != '\0')
+    {
+        return false;
+    }
+    for (size_t i = 1u; i < presets.size(); i++)
+    {
+        if (presets[i].prompt[0] == '\0' || presets[i].heightPrompt[0] == '\0' ||
+            presets[i].normalPrompt[0] == '\0' || presets[i].glossPrompt[0] == '\0')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyHeightMapPrompt(const std::string &hPrompt)
+{
+    return hPrompt.find("monochrome PBR displacement height map") != std::string::npos &&
+           hPrompt.find("User material instructions: painted bunker wall") != std::string::npos &&
+           hPrompt.find("Height map instructions: rivets raised") != std::string::npos;
+}
+
+bool VerifyNormalMapPrompt(const std::string &nPrompt)
+{
+    const bool hasNormalSpec = nPrompt.find("tangent-space RGB PBR normal map") != std::string::npos &&
+                               nPrompt.find("DirectX +Y down") != std::string::npos &&
+                               nPrompt.find("(128, 128, 255)") != std::string::npos &&
+                               nPrompt.find("tangent-space RGB normal map") != std::string::npos;
+    const bool noMono = nPrompt.find("monochrome map") == std::string::npos &&
+                        nPrompt.find("monochrome PBR displacement height map") == std::string::npos;
+    const bool hasUser =
+        nPrompt.find("User material instructions: painted bunker wall") != std::string::npos &&
+        nPrompt.find("Normal map instructions: sharp 45-degree bevels") != std::string::npos;
+    return hasNormalSpec && noMono && hasUser;
+}
+
+bool VerifyGlossMapPrompt(const std::string &gPrompt)
+{
+    return gPrompt.find("User material instructions: painted bunker wall") != std::string::npos &&
+           gPrompt.find("Gloss map instructions: matte olive paint") != std::string::npos;
+}
+
+bool VerifyGeminiSeparateMapPromptsAndPresets()
+{
+    EditorAiInferenceRequest hReq;
+    hReq.mapKind = EditorAiMapKind::Height;
+    hReq.userPrompt = "painted bunker wall with steel panels";
+    hReq.mapPrompt = "rivets raised, seams deep";
+    const std::string hPrompt = BuildGeminiPbrPrompt(hReq);
+
+    EditorAiInferenceRequest nReq = hReq;
+    nReq.mapKind = EditorAiMapKind::Normals;
+    nReq.mapPrompt = "sharp 45-degree bevels, neutral flat interiors";
+    nReq.neighborGrid[kEditorAiGridLeft].diffuseWidth = 64u;
+    nReq.neighborGrid[kEditorAiGridLeft].diffuseHeight = 64u;
+    nReq.neighborGrid[kEditorAiGridLeft].diffuseRgba.assign(64u * 64u * 4u, 128u);
+    const std::string nPrompt = BuildGeminiPbrPrompt(nReq);
+
+    EditorAiInferenceRequest gReq = hReq;
+    gReq.mapKind = EditorAiMapKind::Gloss;
+    gReq.mapPrompt = "matte olive paint, shiny bare edges";
+    const std::string gPrompt = BuildGeminiPbrPrompt(gReq);
+
+    const bool presetsOk = VerifyPromptPresetsSplit();
+    const bool promptsOk =
+        VerifyHeightMapPrompt(hPrompt) && VerifyNormalMapPrompt(nPrompt) &&
+        VerifyGlossMapPrompt(gPrompt);
+    return Check(presetsOk && promptsOk, "Separate map prompts and split presets check failed");
+}
+
+std::string MakeSyntheticRgbNormalJson(uint32_t w, uint32_t h)
+{
+    std::vector<uint8_t> rgba(size_t(w) * size_t(h) * 4u, 255u);
+    for (uint32_t y = 0u; y < h; y++)
+    {
+        for (uint32_t x = 0u; x < w; x++)
+        {
+            uint8_t r = 128u;
+            uint8_t g = 128u;
+            uint8_t b = 255u;
+            if (x >= w / 8u && x < (w * 3u) / 8u && y >= h / 4u && y < (h * 3u) / 4u)
+            {
+                r = 220u;
+                g = 128u;
+                b = 180u;
+            }
+            else if (x >= (w * 5u) / 8u && x < (w * 7u) / 8u && y >= h / 4u && y < (h * 3u) / 4u)
+            {
+                r = 128u;
+                g = 220u;
+                b = 180u;
+            }
+            const size_t i = (size_t(y) * w + x) * 4u;
+            rgba[i + 0u] = r;
+            rgba[i + 1u] = g;
+            rgba[i + 2u] = b;
+        }
+    }
+    std::vector<uint8_t> png;
+    EncodeEditorRgbPng(w, h, rgba, png);
+    return "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":"
+           "\"image/png\",\"data\":\"" +
+           EncodeBase64(png.data(), png.size()) + "\"}}]}}]}";
+}
+
+std::vector<uint8_t> MakeSyntheticDirectNormalBuffer(uint32_t w, uint32_t h)
+{
+    std::vector<uint8_t> baseNorm(size_t(w) * h * 4u, 255u);
+    for (uint32_t y = 0u; y < h; y++)
+    {
+        for (uint32_t x = 0u; x < w; x++)
+        {
+            const size_t i = (size_t(y) * w + x) * 4u;
+            const bool left = (x < 16u);
+            baseNorm[i + 0u] = left ? 190u : 128u;
+            baseNorm[i + 1u] = left ? 168u : 128u;
+            baseNorm[i + 2u] = left ? 210u : 255u;
+        }
+    }
+    return baseNorm;
+}
+
+bool VerifyDirectNormalIdAndInvertCases(const std::vector<uint8_t> &baseNorm, uint32_t kW,
+                                        uint32_t kH)
+{
+    const size_t slopedIdx = (size_t(16) * kW + 8u) * 4u;
+    const size_t flatIdx = (size_t(16) * kW + 24u) * 4u;
+    std::vector<uint8_t> outId;
+    EditorAiPbrNormalParams p;
+    ApplyEditorNormalPostProcessAxes({ baseNorm, kW, kH, nullptr, true, true, p }, outId);
+    const bool idOk = outId.size() == baseNorm.size() && outId[flatIdx + 0u] == 128u &&
+                      outId[flatIdx + 1u] == 128u && outId[flatIdx + 2u] == 255u;
+    const bool slopeIdOk = outId[slopedIdx + 0u] > 165u && outId[slopedIdx + 1u] > 145u;
+
+    std::vector<uint8_t> outInv;
+    p.invert = true;
+    ApplyEditorNormalPostProcessAxes({ baseNorm, kW, kH, nullptr, true, true, p }, outInv);
+    const bool invOk = outInv[slopedIdx + 0u] < 100u && outInv[slopedIdx + 1u] < 115u;
+
+    std::vector<uint8_t> outInvY;
+    p.invert = false;
+    p.invertY = true;
+    ApplyEditorNormalPostProcessAxes({ baseNorm, kW, kH, nullptr, true, true, p }, outInvY);
+    const bool invYOk = outInvY[slopedIdx + 0u] > 165u && outInvY[slopedIdx + 1u] < 115u;
+
+    return Check(idOk && slopeIdOk, "Direct normal post-process identity failed") &&
+           Check(invOk, "Direct normal post-process invert failed") &&
+           Check(invYOk, "Direct normal post-process invertY failed");
+}
+
+bool VerifyDirectNormalStrengthAndSmoothCases(const std::vector<uint8_t> &baseNorm, uint32_t kW,
+                                              uint32_t kH)
+{
+    const size_t slopedIdx = (size_t(16) * kW + 8u) * 4u;
+    const size_t flatIdx = (size_t(16) * kW + 24u) * 4u;
+    std::vector<uint8_t> outWeak;
+    std::vector<uint8_t> outStrong;
+    EditorAiPbrNormalParams p;
+    p.strength = 0.5f;
+    ApplyEditorNormalPostProcessAxes({ baseNorm, kW, kH, nullptr, true, true, p }, outWeak);
+    p.strength = 2.0f;
+    ApplyEditorNormalPostProcessAxes({ baseNorm, kW, kH, nullptr, true, true, p }, outStrong);
+    const bool strOk = outStrong[slopedIdx + 0u] > outWeak[slopedIdx + 0u] &&
+                       outStrong[flatIdx + 0u] == 128u && outStrong[flatIdx + 2u] == 255u;
+
+    std::vector<uint8_t> noisyNorm(size_t(kW) * kH * 4u, 255u);
+    for (uint32_t y = 0u; y < kH; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const size_t i = (size_t(y) * kW + x) * 4u;
+            noisyNorm[i + 0u] = (((x + y) & 1u) != 0u) ? 142u : 114u;
+            noisyNorm[i + 1u] = 128u;
+            noisyNorm[i + 2u] = 250u;
+        }
+    }
+    std::vector<uint8_t> outSmoothed;
+    p = EditorAiPbrNormalParams{};
+    p.directSmooth = 0.5f;
+    ApplyEditorNormalPostProcessAxes({ noisyNorm, kW, kH, nullptr, true, true, p }, outSmoothed);
+    const int deltaBefore = std::abs(int(noisyNorm[flatIdx + 0u]) - int(noisyNorm[flatIdx + 4u]));
+    const int deltaAfter =
+        std::abs(int(outSmoothed[flatIdx + 0u]) - int(outSmoothed[flatIdx + 4u]));
+    return Check(strOk, "Direct normal post-process strength failed") &&
+           Check(deltaAfter < deltaBefore, "Direct normal post-process smooth failed");
+}
+
+bool VerifyDirectNormalMicroDetailCase(uint32_t kW, uint32_t kH)
+{
+    std::vector<uint8_t> flatAll(size_t(kW) * kH * 4u, 255u);
+    std::vector<uint8_t> diffuse(size_t(kW) * kH * 4u, 255u);
+    for (uint32_t y = 0u; y < kH; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const size_t i = (size_t(y) * kW + x) * 4u;
+            flatAll[i + 0u] = 128u;
+            flatAll[i + 1u] = 128u;
+            flatAll[i + 2u] = 255u;
+            const uint8_t d = (x < 16u) ? 230u : 25u;
+            diffuse[i + 0u] = d;
+            diffuse[i + 1u] = d;
+            diffuse[i + 2u] = d;
+        }
+    }
+    std::vector<uint8_t> outMicro;
+    EditorAiPbrNormalParams p;
+    p.directMicroDetail = 0.35f;
+    ApplyEditorNormalPostProcessAxes({ flatAll, kW, kH, &diffuse, true, true, p }, outMicro);
+    const size_t edgeIdx = (size_t(16) * kW + 15u) * 4u;
+    return Check(outMicro[edgeIdx + 0u] != 128u, "Direct normal post-process micro-detail failed");
+}
+
+bool VerifyDirectNormalPostProcessCases()
+{
+    constexpr uint32_t kW = 32u;
+    constexpr uint32_t kH = 32u;
+    const std::vector<uint8_t> baseNorm = MakeSyntheticDirectNormalBuffer(kW, kH);
+    return VerifyDirectNormalIdAndInvertCases(baseNorm, kW, kH) &&
+           VerifyDirectNormalStrengthAndSmoothCases(baseNorm, kW, kH) &&
+           VerifyDirectNormalMicroDetailCase(kW, kH);
+}
+
+bool VerifyDirectNormalResultGeometry(const EditorAiInferenceResult &res)
+{
+    if (!res.ok || res.mapKind != EditorAiMapKind::Normals || !res.rawHeight.empty())
+    {
+        return false;
+    }
+    if (res.rawColorRgba.size() != 64u * 64u * 4u)
+    {
+        return false;
+    }
+    const size_t rightIdx = (size_t(32) * 64u + 16u) * 4u;
+    const size_t downIdx = (size_t(32) * 64u + 48u) * 4u;
+    const size_t flatIdx = (size_t(4) * 64u + 4u) * 4u;
+    const bool rightOk = res.rawColorRgba[rightIdx + 0u] > 170u;
+    const bool downOk = res.rawColorRgba[downIdx + 1u] > 170u;
+    const bool flatOk = std::abs(int(res.rawColorRgba[flatIdx + 0u]) - 128) <= 2 &&
+                        std::abs(int(res.rawColorRgba[flatIdx + 1u]) - 128) <= 2 &&
+                        res.rawColorRgba[flatIdx + 2u] >= 253u;
+    if (!rightOk || !downOk || !flatOk)
+    {
+        return false;
+    }
+    for (size_t i = 0u; i < 64u * 64u; i++)
+    {
+        const uint8_t *p = res.rawColorRgba.data() + i * 4u;
+        const float nx = (float(p[0]) - 128.0f) / 127.0f;
+        const float ny = (float(p[1]) - 128.0f) / 127.0f;
+        const float nz = (float(p[2]) - 128.0f) / 127.0f;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (p[2] <= 128u || p[3] != 255u || std::abs(len - 1.0f) >= 0.04f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyDirectNormalStitchedGridCase(const EditorAiInferenceRequest &req,
+                                        const EditorAiGeminiTransportFn &transport)
+{
+    EditorAiInferenceRequest gridReq = req;
+    gridReq.neighborGrid[kEditorAiGridLeft].diffuseWidth = 64u;
+    gridReq.neighborGrid[kEditorAiGridLeft].diffuseHeight = 64u;
+    gridReq.neighborGrid[kEditorAiGridLeft].diffuseRgba.assign(64u * 64u * 4u, 110u);
+    const EditorAiInferenceResult gridRes =
+        RunEditorAiGeminiInferenceWithTransport(gridReq, transport);
+    return gridRes.ok && gridRes.mapKind == EditorAiMapKind::Normals && gridRes.rawHeight.empty() &&
+           gridRes.rawColorRgba.size() == 64u * 64u * 4u && gridRes.refStrips[0].present &&
+           gridRes.refStrips[0].normalRgba.size() ==
+               size_t(gridRes.refStrips[0].width) * size_t(gridRes.refStrips[0].height) * 4u;
+}
+
+bool VerifyGeminiDirectNormalInferenceAndPostProcess()
+{
+    const std::string normalResp = MakeSyntheticRgbNormalJson(512u, 512u);
+    const EditorAiGeminiTransportFn mockTransport =
+        [&](const std::string &, const std::string &, const std::string &,
+            const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+            resp.statusCode = 200;
+            resp.body = normalResp;
+            return true;
+        };
+
+    EditorAiInferenceRequest req;
+    req.provider = EditorAiProvider::GeminiApi;
+    req.mapKind = EditorAiMapKind::Normals;
+    req.width = 64u;
+    req.height = 64u;
+    req.seamless = true;
+    req.geminiApiKey = "test-secret-key";
+    req.geminiModel = "gemini-nano-banana-3";
+    req.diffuseRgba.assign(64u * 64u * 4u, 96u);
+
+    const EditorAiInferenceResult res = RunEditorAiGeminiInferenceWithTransport(req, mockTransport);
+    EditorAiInferenceRequest noRefNormReq = req;
+    noRefNormReq.useReference = false;
+    const EditorAiInferenceResult noRefRes =
+        RunEditorAiGeminiInferenceWithTransport(noRefNormReq, mockTransport);
+
+    return Check(VerifyDirectNormalResultGeometry(res),
+                 "Gemini direct RGB Normal geometry/unit-length check failed") &&
+           Check(VerifyDirectNormalStitchedGridCase(req, mockTransport),
+                 "Gemini direct RGB Normal Seam Grid strip check failed") &&
+           Check(!noRefRes.ok, "Gemini Normals useReference=false guardrail failed") &&
+           VerifyDirectNormalPostProcessCases();
+}
+
+struct MockBatchTransportState
+{
+    std::vector<std::string> bodies;
+    int failOnCall = -1;
+    int cancelAfterCall = -1;
+    std::atomic<bool> cancelFlag{ false };
+    std::string heightJson;
+    std::string normalJson;
+};
+
+EditorAiGeminiTransportFn MakeMockBatchTransport(MockBatchTransportState &st)
+{
+    return [&st](const std::string &, const std::string &, const std::string &body,
+                 const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+        const int idx = int(st.bodies.size());
+        st.bodies.push_back(body);
+        if (idx == st.cancelAfterCall)
+        {
+            st.cancelFlag.store(true, std::memory_order_relaxed);
+        }
+        if (idx == st.failOnCall)
+        {
+            resp.statusCode = 500;
+            resp.body = "{\"error\":{\"message\":\"Simulated server error\"}}";
+            return true;
+        }
+        resp.statusCode = 200;
+        resp.body = (idx == 1) ? st.normalJson : st.heightJson;
+        return true;
+    };
+}
+
+std::vector<EditorAiInferenceRequest> MakeMockPbrBatch3()
+{
+    EditorAiInferenceRequest baseReq;
+    baseReq.provider = EditorAiProvider::GeminiApi;
+    baseReq.width = 64u;
+    baseReq.height = 64u;
+    baseReq.geminiApiKey = "test-secret-key";
+    baseReq.geminiModel = "gemini-nano-banana-3";
+    baseReq.userPrompt = "SHARED_METAL_DESC";
+    baseReq.diffuseRgba.assign(64u * 64u * 4u, 96u);
+
+    std::vector<EditorAiInferenceRequest> batch3(3u, baseReq);
+    batch3[0].mapKind = EditorAiMapKind::Height;
+    batch3[0].mapPrompt = "HEIGHT_ONLY_TAG";
+    batch3[1].mapKind = EditorAiMapKind::Normals;
+    batch3[1].mapPrompt = "NORMALS_ONLY_TAG";
+    batch3[2].mapKind = EditorAiMapKind::Gloss;
+    batch3[2].mapPrompt = "GLOSS_ONLY_TAG";
+    return batch3;
+}
+
+bool VerifyBatchProgressAndTags(const std::vector<int32_t> &pcts,
+                                const std::vector<std::string> &stages)
+{
+    if (pcts.empty() || pcts.back() != 100)
+    {
+        return false;
+    }
+    for (size_t i = 1u; i < pcts.size(); i++)
+    {
+        if (pcts[i] < pcts[i - 1u])
+        {
+            return false;
+        }
+    }
+    for (const std::string &s : stages)
+    {
+        if (s.find("Normals (2/3)") != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VerifyPromptIsolationBody(const std::string &body, const char *ownTag, const char *otherTag)
+{
+    return body.find("SHARED_METAL_DESC") != std::string::npos &&
+           body.find(ownTag) != std::string::npos && body.find(otherTag) == std::string::npos;
+}
+
+bool VerifyBatchPromptIsolation(const std::vector<std::string> &bodies,
+                                const EditorAiBatchResult &res3)
+{
+    if (bodies.size() != 3u || res3.items.size() != 3u || res3.cancelled ||
+        !res3.errorMessage.empty())
+    {
+        return false;
+    }
+    if (res3.items[0].mapKind != EditorAiMapKind::Height ||
+        res3.items[1].mapKind != EditorAiMapKind::Normals ||
+        res3.items[2].mapKind != EditorAiMapKind::Gloss)
+    {
+        return false;
+    }
+    const bool hOk = VerifyPromptIsolationBody(bodies[0], "HEIGHT_ONLY_TAG", "NORMALS_ONLY_TAG");
+    const bool nOk = VerifyPromptIsolationBody(bodies[1], "NORMALS_ONLY_TAG", "HEIGHT_ONLY_TAG");
+    const bool gOk = VerifyPromptIsolationBody(bodies[2], "GLOSS_ONLY_TAG", "HEIGHT_ONLY_TAG");
+    return hOk && nOk && gOk;
+}
+
+bool VerifyGeminiMultiPassPbrBatch()
+{
+    MockBatchTransportState st;
+    st.heightJson = MakeSyntheticGeminiImageJson(128u, 128u, true);
+    st.normalJson = MakeSyntheticRgbNormalJson(128u, 128u);
+    const EditorAiGeminiTransportFn mockTransport = MakeMockBatchTransport(st);
+    const std::vector<EditorAiInferenceRequest> batch3 = MakeMockPbrBatch3();
+
+    std::vector<int32_t> pcts;
+    std::vector<std::string> stages;
+    const EditorAiBatchResult res3 = RunEditorAiGeminiBatchWithTransport(
+        batch3, mockTransport,
+        [&](int32_t p, const std::string &s) {
+            pcts.push_back(p);
+            stages.push_back(s);
+        });
+
+    const bool monoOk = VerifyBatchProgressAndTags(pcts, stages);
+    const bool isoOk = VerifyBatchPromptIsolation(st.bodies, res3);
+
+    st.bodies.clear();
+    st.failOnCall = 1;
+    const EditorAiBatchResult partialRes =
+        RunEditorAiGeminiBatchWithTransport(batch3, mockTransport, nullptr);
+    const bool partialOk = !partialRes.cancelled && partialRes.items.size() == 1u &&
+                           partialRes.items[0].mapKind == EditorAiMapKind::Height &&
+                           partialRes.errorMessage.find("Normals") != std::string::npos;
+
+    st.bodies.clear();
+    st.failOnCall = -1;
+    st.cancelFlag.store(false, std::memory_order_relaxed);
+    st.cancelAfterCall = 0;
+    const EditorAiBatchResult cancelRes =
+        RunEditorAiGeminiBatchWithTransport(batch3, mockTransport, nullptr, &st.cancelFlag);
+    const bool cancelOk = cancelRes.cancelled && st.bodies.size() == 1u;
+
+    return Check(monoOk, "batch progress check failed") &&
+           Check(isoOk, "batch prompt isolation check failed") &&
+           Check(partialOk, "batch partial preservation check failed") &&
+           Check(cancelOk, "batch cancellation check failed");
+}
+
+
 bool TestAiGeminiCloudClientAndConfig()
 {
     return VerifyGeminiConfigRoundTrip() && VerifyGeminiPngBase64AndProtocol() &&
@@ -9122,7 +9611,9 @@ bool TestAiGeminiCloudClientAndConfig()
            VerifyGridStripAspectSolverAndCornerStitching() &&
            VerifyMultiNeighborGeminiUpscaleAndPbrMocks() &&
            VerifyMultiStripCalibrationAndFourCornerNormals() &&
-           VerifyGeminiTargetDimensionsAndPrompts() && VerifyGeminiNoRefInferenceAndGuardrails();
+           VerifyGeminiTargetDimensionsAndPrompts() && VerifyGeminiNoRefInferenceAndGuardrails() &&
+           VerifyGeminiSeparateMapPromptsAndPresets() &&
+           VerifyGeminiDirectNormalInferenceAndPostProcess() && VerifyGeminiMultiPassPbrBatch();
 }
 
 bool VerifyInitialTabRoutingCases()
