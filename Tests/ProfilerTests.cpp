@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -315,7 +317,8 @@ void TestCsvAndRecorder()
     qrProfilerFormatBenchCsvRow(&benchRow, brBuf.data(), (uint32_t)brBuf.size());
     Require(CountCsvColumns(bhBuf.data()) == CountCsvColumns(brBuf.data()), "bench header and row column counts match");
 
-    const char *tmpPath = "/tmp/qray_profiler_csv_test.dump";
+    const std::string tmpPathStr = (std::filesystem::temp_directory_path() / "qray_profiler_csv_test.dump").string();
+    const char       *tmpPath = tmpPathStr.c_str();
     std::remove(tmpPath);
     Require(qrProfilerRecordStart(tmpPath, 0.1f) == QR_TRUE && qrProfilerRecordActive() == QR_TRUE, "record start");
     qrProfilerRecordSample(&snap, 0.0);
