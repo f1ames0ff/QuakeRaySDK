@@ -2,80 +2,144 @@
 
 > **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/profiler.h`, `Include/qray/profiler_overlay.h`, `Include/qray/qray.h` | **SDK Scope:** `qray::renderer` + `qray::profiler_overlay` | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
-## 1. Scope & Applicability
+## 1. Scope, Applicability & Mode A vs Mode B Ownership
 
-- **What this feature provides:** Engine-neutral CPU/GPU frame profiler (`qray::profiler`), canonical scopes (`frame`, `wait`, `qrDrawFrame`), default budget thresholds (`12.5/16.67 ms` frame, `2.5/5.0 ms` pass), per-thread lock-free scope accumulation, reporting windows, atomic renderer snapshots, benchmark totals, canonical CSV formatters/recorder (`# rt_stats_dump_start ...`), and the shared 6-tab Dear ImGui performance overlay (`qray::profiler_overlay`).
-- **Applies to:** Every host engine integrating `QuakeRaySDK` (Mode A clusterless C ABI / C++20 and Mode B `EditorSceneRuntime` hosts) as well as standalone `quakerayeditor`.
-- **Mandatory vs. optional rule:** All `Required` rows ensure identical timing boundaries, budgets, overlay tabs, and CSV schemas across engines; `Conditional` rows apply to hosts using async end-of-frame rendering or companion subsystems (light grid, uploads, physics, audio, stains); `Optional` rows cover built-in SDK debug views.
+- **What this feature provides:** Engine-neutral CPU/GPU frame profiler (`qray::profiler`), canonical scopes (`frame`, `wait`, `qrDrawFrame`), unified frame/pass budgets (`12.5/16.67 ms` frame, `2.5/5.0 ms` pass), lock-free per-thread scope accumulation, reporting windows, atomic GPU/CPU snapshots, benchmark totals, canonical CSV formatters/recorder (`# rt_stats_dump_start ...`), and the shared 6-tab Dear ImGui performance overlay (`qray::profiler_overlay`).
+- **Applies to:** Every host engine integrating `QuakeRaySDK` (both `Mode A` and `Mode B`), as well as standalone `quakerayeditor`.
+- **Mode A vs Mode B ownership:**
+  - **Identical in Mode A and Mode B:** `quakerayeditor` already wires `qray::profiler` and `qray::profiler_overlay` (`Ctrl+Shift+P`), and **every game host executable MUST wire `PROF-01`..`PROF-10` in its own main/render loop** so performance measurements, ImGui tabs, budgets, and CSV dumps are 100% identical across all hosts!
 
-## 2. Lifecycle & Call Order
+## 2. Lifecycle & Exact Call Order
 
 ```text
-[Startup (Main Thread, Before Worker Threads Start)]
-  qrProfilerInit (NULL or custom QrProfilerConfig budgets)
-  -> qrProfilerRegisterScope (host SCENE / ENTITIES / UPLOAD / LOOP scopes)
-  -> qrProfilerRegisterCounter (host CPU_RHI / RAYS_WORLD counters)
+[Startup (Main Thread, BEFORE Spawning Worker Threads!)]
+  qrProfilerInit(nullptr) (or custom QrProfilerConfig)
+  -> qrProfilerRegisterScope(...)   (host CPU producer scopes: scene, entities, upload, audio, physics)
+  -> qrProfilerRegisterCounter(...) (host CPU_RHI / RAYS_WORLD telemetry counters)
 
-[Per Frame (Main Thread + Workers)]
-  qrProfilerFrameBegin (windowEnabled)
-  -> Set QrDrawFrameInfo::enableCpuProfiling = qrProfilerFrameCaptured()
-  -> Any thread: qrProfilerBegin / qrProfilerEnd / qrProfilerSample / qrProfilerSetGauge
-  -> Sync drawframe: qrProfilerRecordRenderer (&stats)
-     OR Async end task: qrProfilerSubmitAsync (before dispatch)
-                        -> worker: qrProfilerRecordAsync (QR_PROFILER_SCOPE_DRAWFRAME, ms, &stats)
-  -> qrProfilerFrameEnd (optional pOutFrameScopeMs, capacity)
-  -> qrProfilerTryPublish (intervalSeconds clamped to 0.05..0.20 s)
+[Per Frame (Main Thread + Worker Threads)]
+  1. qrProfilerFrameBegin(overlayEnabled || qrProfilerBenchActive() || qrProfilerRecordActive())
+  2. Set QrDrawFrameInfo::enableCpuProfiling = qrProfilerFrameCaptured()
+  3. On main or worker threads:
+       const double tStart = qrProfilerBegin(); ... qrProfilerEnd(scopeId, tStart);
+       (or qrProfilerSample(scopeId, elapsedMs) / qrProfilerSetGauge(scopeId, gaugeMs))
+  4. Record renderer stats:
+       - Synchronous draw thread: qrDrawFrame -> qrGetFrameStatsEx -> qrProfilerRecordRenderer(&stats)
+       - Async end-of-frame worker: qrProfilerSubmitAsync() BEFORE dispatch ->
+           worker calls qrProfilerRecordAsync(QR_PROFILER_SCOPE_DRAWFRAME, drawMs, &stats)
+  5. Update host counters: qrProfilerSetCounterValue / qrProfilerSetCounterText
+  6. qrProfilerFrameEnd(outFrameScopeMs, capacity)
+  7. qrProfilerTryPublish(0.10)
 
-[Overlay & Recording (Main Thread)]
-  qrProfilerOverlayUpdate (instance, enabled || recording, intervalSeconds)
-  -> If sampled && recording: qrProfilerRecordSample (or host recorder)
-  -> If enabled: qrProfilerOverlayDraw (&drawInfo with optional QrProfilerOverlayFonts)
+[Overlay & CSV Recording (Main Thread ImGui Pass)]
+  const QrBool32 sampled = qrProfilerOverlayUpdate(instance, overlayEnabled || qrProfilerRecordActive(), 0.10);
+  if (sampled && qrProfilerRecordActive()) qrProfilerRecordSample(simTimeSeconds);
+  if (overlayEnabled) qrProfilerOverlayDraw(&overlayDrawInfo);
 
 [Teardown (Main Thread)]
-  qrProfilerRecordStop (if active)
-  -> qrProfilerShutdown (BEFORE unloading DLLs or exiting)
+  if (qrProfilerRecordActive()) qrProfilerRecordStop();
+  qrProfilerShutdown();
 ```
 
 ## 3. Host Implementation Contract Matrix
 
-| ID | Sub-Feature / Behavior | SDK Inputs (Calls & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
+| ID | Sub-Feature / Behavior | SDK Inputs (Exact Calls, Structs & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
 |---|---|---|---|---|---|---|
-| `PROF-01` | Profiler Init, Canonical Scopes & Budgets | `qrProfilerInit` (`pConfig` or `NULL` for defaults `12.5/16.67 ms` frame, `2.5/5.0 ms` pass), `qrProfilerRegisterScope` | `qrProfilerFindScope`, `qrProfilerGetScopeCount`, `qrProfilerGetScopeInfo`, `qrProfilerGetConfig` | Keep canonical indices `QR_PROFILER_SCOPE_FRAME` (`0`), `QR_PROFILER_SCOPE_WAIT` (`1`), `QR_PROFILER_SCOPE_DRAWFRAME` (`2`); never duplicate budget thresholds in the host UI. | `Required` | `qrProfilerGetScopeCount() >= 3` after init and canonical indices match `0, 1, 2`. |
-| `PROF-02` | Frame Bracket & CPU Profiling Enable | `qrProfilerFrameBegin`, `qrProfilerFrameEnd`, `QrDrawFrameInfo::enableCpuProfiling = qrProfilerFrameCaptured()` | `qrProfilerFrameCaptured`, optional `pOutFrameScopeMs` | Call `FrameBegin` once per host frame after waiting on any previous frame fence; always pass `qrProfilerFrameCaptured()` into `enableCpuProfiling` so renderer pass timers stay synchronized with active windows and benchmarks. | `Required` | `FRAME` scope updates every captured frame and renderer CPU pass timings populate while overlay or bench is active. |
-| `PROF-03` | Canonical Host Scopes & Lock-Free Threading | `qrProfilerBegin`, `qrProfilerEnd`, `qrProfilerSample`, `qrProfilerSetGauge` | `qrProfilerGetGauge`, `qrProfilerNow` | Register all scopes and counters on the main thread **before** workers start; mark waits with `QR_PROFILER_SCOPE_NEUTRAL_BIT`, summary-excluded scopes with `QR_PROFILER_SCOPE_NO_HOTSPOT_BIT`, and loop gauges with `QR_PROFILER_SCOPE_GAUGE_BIT`. | `Required` | Multi-threaded workers accumulate without locks and merge accurately on `qrProfilerFrameEnd`. |
-| `PROF-04` | Async End-of-Frame Task Transaction | `qrProfilerSubmitAsync`, `qrProfilerRecordAsync` (or sync `qrProfilerRecordRenderer`) | Pending async blocks `qrProfilerTryPublish` until recorded | Call `qrProfilerSubmitAsync` before dispatching the end task and `qrProfilerRecordAsync` inside it (pass `ms < 0.0` when unmeasured); never publish windows with an unrecorded async frame. | `Conditional` | `qrProfilerTryPublish` returns `QR_FALSE` while async work is pending and resumes immediately after `qrProfilerRecordAsync`. |
-| `PROF-05` | Reporting Window & Atomic Snapshot | `qrProfilerTryPublish`, `qrProfilerCaptureSnapshot` (`instance` may be `NULL`) | `QrProfilerReport`, `QrProfilerSnapshot` (`qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetComposePostGpuTimings`) | Stop calling `qrGetFrameStatsEx` / `qrGetIdTech8GpuTimings` / `qrGetComposePostGpuTimings` separately for the overlay; read the single atomic `QrProfilerSnapshot` from the profiler. | `Required` | Published report `windowId` increments monotonically and snapshot captures GPU/CPU/IdTech8/ComposePost together. |
-| `PROF-06` | Shared 6-Tab ImGui Performance Overlay | Link `qray::profiler_overlay`; call `qrProfilerOverlayUpdate`, `qrProfilerOverlayDraw` (`QrProfilerOverlayDrawInfo`, optional `QrProfilerOverlayFonts`), `qrProfilerOverlayReset` | `qrProfilerTabLabel`, `qrProfilerOverlaySnapshot`, `qrProfilerOverlaySeries` | Compile `qray::profiler_overlay` against the host's own Dear ImGui (`1.92.9b`); wire `Ctrl+Shift+Left/Right` and `1..6` hotkeys to switch tabs; pass empty `fonts` for dynamic default font scaling or host DPI font arrays for crisp multi-DPI rendering. | `Required` | All 6 tabs (`Summary`, `CPU Tasks`, `CPU RHI`, `GPU Light`, `GPU Post`, `Rays/World`) render identically across game host and `quakerayeditor`. |
-| `PROF-07` | Host World, Particle & Companion Counters | `qrProfilerRegisterCounter`, `qrProfilerSetCounterValue`, `qrProfilerSetCounterText` | `qrProfilerGetCounterValue`, `qrProfilerGetCounterText`, `qrGetLightGridStats`, `qrGetUploadLockStats`, `QR_PhysicsCore_GetStats`, `qrAudioEfxGetStatus`, `qrGetSurfaceStainStats` | Attach host-specific telemetry (cluster counts, particles, lock contention, physics/audio/stain stats) to `QR_PROFILER_TAB_CPU_RHI` or `QR_PROFILER_TAB_RAYS_WORLD` without forking the overlay renderer. | `Conditional` | Host counters appear on the intended tab and flag non-zero warning counters in red when `QR_PROFILER_COUNTER_WARN_NONZERO_BIT` is set. |
-| `PROF-08` | Standardized CSV Recording & Benchmarks | `qrProfilerBenchBegin`, `qrProfilerBenchEnd`, `qrProfilerRecordStart`, `qrProfilerRecordSample`, `qrProfilerRecordStop` | `qrProfilerBenchActive`, `qrProfilerGetBench`, `qrProfilerRecordActive`, `qrProfilerFormatColumnName`, `qrProfilerFormatStatsCsvHeader`/`Row`, `qrProfilerFormatBenchCsvHeader`/`Row` | Preserve exact `# rt_stats_dump_start ...` header and column names (`gpu.<pass>_ms`, `cpu.<scope>_ms`, `cpu.draw.<pass>_avg_ms`, `rays_*`, `calls_*`) so `analyze_bench.py` and MCP parsers stay compatible across hosts. | `Required` | Recorded stats CSV header and row column counts match 1-to-1 and parse cleanly in QuakeRay MCP `read_stats` / `compare_runs`. |
-| `PROF-09` | Built-In SDK Debug Overlays | `QrDrawFrameDebugParams` (`QR_DEBUG_DRAW_STATS_BIT`, `QR_DEBUG_DRAW_PASS_STATS_BIT`) | `qrGetAdapterInfo`, `qrGetResultDescription` | Expose SDK debug views as optional developer toggles alongside `qray::profiler_overlay` without replacing the canonical 6-tab overlay. | `Optional` | Enabling SDK debug bits renders adapter and pass stats overlays with no validation errors. |
-| `PROF-10` | Read-Only Telemetry Invariant & Clean Shutdown | `qrProfilerShutdown` on process exit / teardown | Reset internal scopes, counters, history, and active recorder | Never gate gameplay logic, LODs, or quality settings on profiler counters; call `qrProfilerShutdown()` before exit (or after `qrProfilerRecordStop()` if recording was active). | `Required` | Repeated `Init`/`Shutdown` cycles leave zero stale samples, dangling pointers, or active recording files. |
+| `PROF-01` | Profiler Init, Canonical Scopes & Unified Budgets | `qrProfilerInit` (`QrProfilerConfig` or `nullptr` for canonical `12.5/16.67 ms` frame & `2.5/5.0 ms` pass budgets), `qrProfilerRegisterScope` (`QrProfilerScopeInfo`) | `qrProfilerFindScope`, `qrProfilerGetScopeCount`, `qrProfilerGetScopeInfo`, `qrProfilerGetConfig` | Preserve canonical indices `QR_PROFILER_SCOPE_FRAME` (`0`), `QR_PROFILER_SCOPE_WAIT` (`1`), and `QR_PROFILER_SCOPE_DRAWFRAME` (`2`); never hardcode competing ms budget constants in host UI code. | `Required` | `qrProfilerGetScopeCount() >= 3` after init and canonical scope IDs `0, 1, 2` match across all hosts. |
+| `PROF-02` | Frame Bracket & `enableCpuProfiling` Coupling | `qrProfilerFrameBegin`, `qrProfilerFrameEnd`, `QrDrawFrameInfo::enableCpuProfiling = qrProfilerFrameCaptured()` | `qrProfilerFrameCaptured`, per-frame scope totals | Call `qrProfilerFrameBegin` once per host frame after any previous-frame fence wait; **always** wire `drawInfo.enableCpuProfiling = qrProfilerFrameCaptured()` — leaving `enableCpuProfiling == 0` produces blank `0.00 ms` `CPU RHI` pass timings! | `Required` | `FRAME` time updates every captured frame and `CPU RHI` pass breakdown populates whenever overlay, recording, or bench is active. |
+| `PROF-03` | Lock-Free Multi-Threaded Host Scope Timing | `qrProfilerBegin`, `qrProfilerEnd`, `qrProfilerSample`, `qrProfilerSetGauge` | `qrProfilerGetGauge`, `qrProfilerNow` | Register all scopes and counters on the main thread **before** workers start; tag fence/sleep waits with `QR_PROFILER_SCOPE_NEUTRAL_BIT`, non-hotspot wrappers with `QR_PROFILER_SCOPE_NO_HOTSPOT_BIT`, and loop gauges with `QR_PROFILER_SCOPE_GAUGE_BIT`. | `Required` | Task workers record timings lock-free and merge into the frame report on `qrProfilerFrameEnd` with zero data races. |
+| `PROF-04` | Synchronous vs Async `qrDrawFrame` Recording | Sync: `qrProfilerRecordRenderer`; Async worker: `qrProfilerSubmitAsync` (before dispatch) + `qrProfilerRecordAsync` (on completion, even on skipped/error frames with `ms = -1.0`) | Pending async gate on `qrProfilerTryPublish` | Every `qrProfilerSubmitAsync` call **MUST** be paired with `qrProfilerRecordAsync` (even on early-exit frames!), otherwise `qrProfilerTryPublish` waits forever for the unrecorded async transaction! | `Conditional` | `qrDrawFrame` CPU/GPU stats land in the exact matching frame window on both sync and task-graph hosts. |
+| `PROF-05` | Window Publishing & Atomic Renderer Snapshot | `qrProfilerTryPublish`, `qrProfilerCaptureSnapshot` | `qrProfilerGetReport` (`QrProfilerReport`), `QrProfilerSnapshot` (bundles `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetComposePostGpuTimings`) | Read renderer timings through `QrProfilerSnapshot` / `qrProfilerOverlaySnapshot` instead of polling `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, and `qrGetComposePostGpuTimings` at mismatched points in the frame. | `Required` | `QrProfilerReport::windowId` advances smoothly (`50..200 ms` cadence) with coherent CPU+GPU snapshots. |
+| `PROF-06` | Shared 6-Tab Dear ImGui Overlay (`qray::profiler_overlay`) | Link `qray::profiler_overlay`; call `qrProfilerOverlayUpdate`, `qrProfilerOverlayDraw` (`QrProfilerOverlayDrawInfo`, `QrProfilerOverlayFonts`), `qrProfilerOverlayReset`, optional `qrProfilerOverlayPushSnapshot` | `qrProfilerTabLabel`, `qrProfilerOverlaySnapshot`, `qrProfilerOverlaySeries` | NEVER write a custom host ImGui FPS/pass table — link `qray::profiler_overlay` compiled against the host's Dear ImGui (`1.92.9b`); wire tab switching (`1..6` / `Ctrl+Shift+Left/Right`); pass zeroed `QrProfilerOverlayFonts` for automatic dynamic font scaling or DPI font arrays. | `Required` | All 6 tabs (`Summary`, `CPU Tasks`, `CPU RHI`, `GPU Light`, `GPU Post`, `Rays/World`) render identically in game and `quakerayeditor`. |
+| `PROF-07` | Host World, Lock, Physics, Audio & Stain Telemetry Counters | `qrProfilerRegisterCounter` (`QrProfilerCounterInfo`), `qrProfilerSetCounterValue`, `qrProfilerSetCounterText` | `qrProfilerGetCounterCount`, `qrProfilerGetCounterInfo`, `qrProfilerGetCounterValue`, `qrProfilerGetCounterText` | Feed `qrGetLightGridStats`, `qrGetUploadLockStats`, `QR_PhysicsCore_GetStats`, `qrAudioEfxGetStatus`, `qrGetSurfaceStainStats`, and entity/particle counts into registered counters on `QR_PROFILER_TAB_CPU_RHI` or `QR_PROFILER_TAB_RAYS_WORLD` (`QR_PROFILER_COUNTER_WARN_NONZERO_BIT` for drop/overflow counters). | `Conditional` | Subsystem telemetry appears cleanly in the shared overlay and highlights overflow/ contention warnings in red. |
+| `PROF-08` | Canonical CSV Stats Recorder & Benchmark Formatters | `qrProfilerBenchBegin`, `qrProfilerBenchEnd`, `qrProfilerRecordStart`, `qrProfilerRecordSample`, `qrProfilerRecordStop` | `qrProfilerBenchActive`, `qrProfilerGetBench` (`QrProfilerBench`), `qrProfilerRecordActive`, `qrProfilerFormatColumnName`, `qrProfilerFormatStatsCsvHeader`, `qrProfilerFormatStatsCsvRow`, `qrProfilerFormatBenchCsvHeader`, `qrProfilerFormatBenchCsvRow` (`QrProfilerBenchCsvRowInfo`) | Use the SDK's `# rt_stats_dump_start ...` CSV formatters/recorder so column names (`gpu.<pass>_ms`, `cpu.<scope>_ms`, `cpu.draw.<pass>_avg_ms`, `rays_*`, `calls_*`) parse without edits in `analyze_bench.py` and QuakeRay MCP `read_stats` / `read_benchmarks` / `compare_runs`. | `Required` | Stats dumps and benchmark CSVs have matching header/row column counts and load cleanly in analysis tools. |
+| `PROF-09` | Optional Built-In SDK Raster Debug Views | `QrDrawFrameDebugParams` (`QR_DEBUG_DRAW_STATS_BIT`, `QR_DEBUG_DRAW_PASS_STATS_BIT`) | `qrGetAdapterInfo`, `qrGetResultDescription` | Keep SDK raster debug flags available as optional low-level developer cvars without replacing `qray::profiler_overlay`. | `Optional` | Toggling SDK debug flags renders without Vulkan validation errors. |
+| `PROF-10` | Read-Only Telemetry Rule & Clean Teardown | `qrProfilerRecordStop` (if active) -> `qrProfilerShutdown` before process exit | Flushed CSV file & freed profiler state | Never branch gameplay physics, AI, or rendering quality automatically off profiler counters; call `qrProfilerShutdown` cleanly on exit. | `Required` | Clean exit flushes open CSV dumps and passes leak/sanitizer checks across repeated init/shutdown tests. |
 
-## 4. Common Partial / Stub Failure Modes
+## 4. Copy-Paste Minimal Wiring Snippets
 
-- **`PROF-02` (Missing `enableCpuProfiling`):** Framing `qrProfilerFrameBegin`/`End` without setting `QrDrawFrameInfo::enableCpuProfiling = qrProfilerFrameCaptured()` leaves `rendererSamples == 0` and blank `CPU RHI` pass timings.
-- **`PROF-04` (Stuck Reporting Window):** Calling `qrProfilerSubmitAsync` without a guaranteed matching `qrProfilerRecordAsync` (even on error or skipped frame with `ms = -1.0`) keeps `pending > 0` and freezes published reports forever.
-- **`PROF-06` (Duplicated Host Overlay):** Re-implementing a custom FPS/pass overlay instead of linking `qray::profiler_overlay` causes budget thresholds, column widths, and tab semantics to drift between engines and `quakerayeditor`.
-- **`PROF-08` (Broken CSV Parser Compatibility):** Renaming `cpu.draw.*` / `gpu.*` columns or skipping `qrProfilerFormatColumnName` sanitization (spaces and slashes -> `_`) breaks automated `analyze_bench.py` and MCP `compare_runs` tooling.
+### Complete Synchronous Host Frame + 6-Tab ImGui Overlay Wiring
 
-## 5. Reference Host & Cross-Engine Notes
+```cpp
+#include <qray/profiler.h>
+#include <qray/profiler_overlay.h>
 
-- **Reference host (Quake / id Tech 1):** See `Quake/gl_vidsdl.c` (`RT_Prof_EnsureScopes`, `RT_Prof_SyncHostOverlayData`, `RT_Prof_FrameStart`/`End`, `RT_Prof_EndTaskRecord`), `Quake/rt_stats_gui.c`, and `Quake/qr_gui.cpp` (`QR_GUI_GetOverlayFonts`), plus standalone `renderer/editor/EditorApp.cpp` (`m_showPerfOverlay`, `Ctrl+Shift+P`).
-- **Cross-engine adaptations (id Tech 2 / GoldSrc / id Tech 3 / id Tech 4 / custom):**
-  - **Doom 3 (id Tech 4) & synchronous hosts:** Skip `qrProfilerSubmitAsync` / `qrProfilerRecordAsync`, call `qrProfilerRecordRenderer` directly after `qrDrawFrame`, and use the built-in `qrProfilerRecordStart` / `Sample` / `Stop` recorder instead of writing a custom dump thread.
-  - **Multi-DPI hosts:** Pass pre-rasterized regular + monospace font arrays in `QrProfilerOverlayFonts`; hosts with a single dynamic font (`quakerayeditor`) leave `fonts` zeroed and rely on ImGui 1.92.9b dynamic font scaling.
+// 1. Startup (main thread, BEFORE worker threads launch):
+qrProfilerInit(nullptr);
+QrProfilerScopeInfo entScope = {};
+entScope.name = "entities";
+entScope.label = "Entities & Skinning";
+const QrProfilerScope gScopeEntities = qrProfilerRegisterScope(&entScope);
 
-## 6. Agent Audit Template
+QrProfilerCounterInfo ragCounter = {};
+ragCounter.name = "phys.ragdolls";
+ragCounter.label = "Active Ragdolls";
+ragCounter.tab = QR_PROFILER_TAB_RAYS_WORLD;
+const QrProfilerCounter gCntRagdolls = qrProfilerRegisterCounter(&ragCounter);
 
-Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID:
-- **`PASS`**: All SDK inputs are wired with real non-stub values, all SDK outputs/drains are consumed, and host responsibilities hold across all game modules/expansions.
-- **`PARTIAL`**: Core call exists, but one or more fields, scopes, async completions, or CSV compatibility guarantees are missing.
-- **`STUB`**: API call is present only as a placeholder (e.g., `enableCpuProfiling = 0`, dummy/unregistered scopes, or duplicated overlay).
-- **`MISSING`**: Feature is not wired in the host at all.
-- **`N/A`**: Explicitly inapplicable to this engine/game (only valid for `Conditional` / `Optional` rows with justification).
+// 2. Per-frame bracket (main thread):
+const QrBool32 captureActive = (showPerfOverlay || qrProfilerBenchActive() || qrProfilerRecordActive())
+                                   ? QR_TRUE : QR_FALSE;
+qrProfilerFrameBegin(captureActive);
+
+const double tEntities = qrProfilerBegin();
+UploadDynamicEntitiesAndRagdolls();
+qrProfilerEnd(gScopeEntities, tEntities);
+
+drawInfo.enableCpuProfiling = qrProfilerFrameCaptured(); // MANDATORY!
+const double tDraw = qrProfilerBegin();
+qrDrawFrame(instance, &drawInfo);
+qrProfilerEnd(QR_PROFILER_SCOPE_DRAWFRAME, tDraw);
+
+QrFrameStats stats = {};
+qrGetFrameStatsEx(instance, &stats);
+qrProfilerRecordRenderer(&stats);
+
+qrProfilerSetCounterValue(gCntRagdolls, static_cast<uint64_t>(activeRagdollCount));
+qrProfilerFrameEnd(nullptr, 0);
+qrProfilerTryPublish(0.10f);
+
+// 3. Inside Dear ImGui frame (between ImGui::NewFrame and ImGui::Render):
+if (qrProfilerOverlayUpdate(instance, captureActive, 0.10f) && qrProfilerRecordActive())
+{
+    qrProfilerRecordSample(simTimeSeconds);
+}
+if (showPerfOverlay)
+{
+    QrProfilerOverlayDrawInfo ov = {};
+    ov.tab = currentOverlayTab; // QR_PROFILER_TAB_SUMMARY .. QR_PROFILER_TAB_RAYS_WORLD
+    ov.hint = "Ctrl+Shift+Left/Right or 1..6: switch tab";
+    qrProfilerOverlayDraw(&ov);
+}
+```
+
+> **Units check on `qrProfilerNow` vs `qrProfilerSample`:** `qrProfilerNow()` returns **seconds**, whereas `qrProfilerSample(scope, ms)` and `qrProfilerSetGauge(scope, ms)` take **milliseconds** (`(qrProfilerNow() - t0) * 1000.0`). Prefer `const double t = qrProfilerBegin(); ... qrProfilerEnd(scope, t);`, which converts to milliseconds automatically and returns `0` with zero clock overhead on uncaptured frames!
+
+## 5. Critical Invariants, Forbidden Shortcuts & No-Op Fields
+
+- **FORBIDDEN:** Leaving `QrDrawFrameInfo::enableCpuProfiling = QR_FALSE` while `qrProfilerFrameCaptured()` is `QR_TRUE` (breaks all `CPU RHI` pass timings).
+- **FORBIDDEN:** Writing a custom host ImGui FPS/telemetry window instead of linking `qray::profiler_overlay` (`qrProfilerOverlayDraw`).
+- **FORBIDDEN:** Passing raw seconds from `qrProfilerNow()` into `qrProfilerSample` without multiplying by `1000.0` (prefer `qrProfilerBegin` / `qrProfilerEnd` to avoid unit mistakes!).
+- **FORBIDDEN:** Calling `qrProfilerRegisterScope` or `qrProfilerRegisterCounter` from worker threads while frames are in flight.
+- **FORBIDDEN:** Calling `qrProfilerSubmitAsync` without guaranteeing `qrProfilerRecordAsync` runs on every code path (including minimized/error frames).
+
+## 6. Reference Host Files & Cross-Engine Notes
+
+- **Reference host (Quake / id Tech 1) & Editor:** See `Quake/gl_vidsdl.c`, `Quake/rt_stats_gui.c`, `Quake/qr_gui.cpp`, `tests/gui_draw_tests.cpp`, `renderer/editor/EditorApp.cpp`, and `renderer/Tests/ProfilerTests.cpp`.
+- **Cross-engine adaptations:**
+  - **Synchronous hosts (Doom 3, Quake 2, GoldSrc, Q3):** Use `qrProfilerRecordRenderer(&stats)` right after `qrDrawFrame` + `qrGetFrameStatsEx`, and use the built-in `qrProfilerRecordStart` / `qrProfilerRecordSample` / `qrProfilerRecordStop` CSV recorder rather than duplicating file-writer threads.
+
+## 7. Agent Audit Template
+
+Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID (every `PASS` MUST cite exact `file:line` evidence):
+- **`PASS`**: `qray::profiler` + `qray::profiler_overlay` are linked, `enableCpuProfiling = qrProfilerFrameCaptured()`, all 6 tabs render, host subsystem counters populate, and CSV dumps match `# rt_stats_dump_start`.
+- **`PARTIAL`**: Overlay draws, but `enableCpuProfiling`, CSV recording, benchmark hooks, or subsystem counters (`PROF-07`) are missing.
+- **`STUB`**: Custom host FPS counter used instead of `qray::profiler_overlay`, or `enableCpuProfiling` hardcoded to `0`.
+- **`MISSING`**: `qray::profiler` / `qray::profiler_overlay` is not wired in the host.
+- **`N/A`**: Explicitly inapplicable (`Conditional` / `Optional` rows only, with justification).
 
 ```markdown
-| ID | Status | Host Files / Symbols | Gap / Evidence |
+| ID | Status | Host Files / Symbols (`file:line`) | Gap / Evidence |
 |---|---|---|---|
 | `PROF-01` | PASS / PARTIAL / STUB / MISSING | ... | ... |
 | `PROF-02` | PASS / PARTIAL / STUB / MISSING | ... | ... |

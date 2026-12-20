@@ -21,7 +21,7 @@
 // Header-only C++20 layer on top of the public qray.h API; it needs no GPU for
 // its CPU core (rules, sprite tracking, smoke simulation, emitter routing), so it
 // is testable without a device. Every spatial value is in meters, seconds and
-// m/s: a host converts at its own boundary (see docs/sprite-effects.md).
+// m/s: a host converts at its own boundary (see docs/features/particles-fx-and-decals.md).
 //
 // Host contract:
 //  * SetRules / SetCustomEmitters / Reset run on the main thread while no worker

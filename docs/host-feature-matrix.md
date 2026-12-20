@@ -1,95 +1,63 @@
-# Host feature matrix
+# Host Feature Matrix & Master Audit Scorecard
 
-> **Audit & Completeness Contracts:** For full per-feature host obligations, non-stub field requirements, output drains, and agent audit checklists, see the [SDK Feature Directory](agent-integration-guide.md#sdk-feature-directory--host-implementation-checklists) under [features/](features/core-rendering-and-world.md).
+> **Normative Per-Feature Checklists:** Every row below maps directly to one of the **12 Host Implementation Checklists** under [`docs/features/`](features/build-packaging-and-assets.md) and the execution protocol in [agent-integration-guide.md](agent-integration-guide.md).
 
-This index connects a host-visible feature to the public SDK interface. Quake
-cvar names are examples of one adapter's configuration; they are not exported
-by the SDK.
+Use this file in two ways:
+1. **Quick Feature -> SDK Header Lookup** (Section 1).
+2. **Master Host Audit Scorecard** (Section 2) when auditing or signing off a host engine port across all 12 SDK areas (`122` total check IDs).
 
-| Feature | Public interface | Quake-host controls / notes |
-|---|---|---|
-| Initialization | `qrCreateInstance` or `qray::qrCreateInstanceWithGpuRequirements`, `qrSetSpatialConvention`, `qrStartFrame` | Host owns the window and supplies spatial convention; the SDK owns device lifetime. |
-| Geometry | `qrUploadGeometry`, `qrUploadRasterizedGeometry`, `qrUploadParticles` | Current raster/dynamic uploads are frame-scoped. |
-| Static scene | `qrBeginStaticGeometries`, `qrSubmitStaticGeometries` | Map lifetime until invalidation. |
-| Sky | `QrDrawFrameSkyParams.skyType` | `rt_physical_sky`, `r_fastsky`; see [sky-and-atmosphere.md](sky-and-atmosphere.md). |
-| Clouds | Procedural cloud block | `rt_sky_clouds*`; values are packed into `skyCubemapRotationTransform`. |
-| Sun disc | `QrDrawFrameSkyParams.sunDisc*` | `rt_sky_sun_color`, `rt_sky_sun_disc`, `rt_sky_sun_size`; see [sun-and-god-rays.md](sun-and-god-rays.md). |
-| Sun lighting | `qrUploadDirectionalLight` | `rt_physical_sun`, `rt_sky_sun`, pitch/yaw; one directional light max. |
-| God rays | `QrDrawFrameSkyParams.godRays*` | `rt_sky_godrays*`; needs a directional light or raster-sky bright point. `godRaysQuality` (`0..4`) actively maps to `sunStepScale` (`{2.0, 1.5, 1.0, 0.75, 0.5}`). |
-| Spherical/spot lights | `qrUploadSphericalLight`, `qrUploadSpotLight` | `RT_UploadAllDlights`, custom lights; per-frame upload. |
-| Polygonal/textured area lights | `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight(s)` | Geometry and material are host-supplied. |
-| DTAL | `qrUploadDtalGroups` | Group/member arrays, per-frame; see [lights-and-sampling.md](lights-and-sampling.md). |
-| Cluster sky visibility | `qrUploadClusterSkyVisibility` | Optional per-cluster sky-visibility bitset (`<= 8191` clusters; omitted/clusterless defaults all sky-visible). |
-| Cascaded light grid | `lightGridEnabled`, `qrSetLightGridReachOverrides` (`rt_light_grid`) | Host-independent GPU 8-cascade grid (`CmBuildLightGrid`, `ShLightGridObb` 15-axis SAT culling); optional BSP reach & overrides. |
-| NEE | `neeLightSamples` | `rt_nee_samples`, clamped to `1..2`. |
-| ReSTIR & Adaptive ReSTIR | `restirEnabled`, `restirCandidates`, `restirAdaptive` | `rt_restir`, `rt_restir_candidates`, `rt_restir_adaptive`; grid/global RIS with `prevToCur` remap and multi-sample NEE in sparse LightGrid cells (`<= 4` lights, no tail). |
-| 0-shading Final Gather & Specular | `finalGatherEnabled`, `finalGatherQuality`, `giBounceRays` | `rt_final_gather*`; 3-tier `(1/2)x(1/2)` or `(1/4)x(1/4)` RGB 2-band SH + same-frame WRC warmup + `hitDistance` FP16 denoiser + standalone 3-tier `RhiIdTech8Specular` (`Hi-Z SSR -> RayQuery -> LightVolume`). |
-| ReSTIR GI | `restirGiEnabled` | `rt_restir_gi`; temporal/spatial bounce reuse on sets 9/10 with ASVGF when `finalGatherEnabled == 0`. |
-| Irradiance volumes | `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocal*`, `qrGenerateLocalLightVolumes` | `rt_light_volume*`; compute `RayQuery` 6 cascades + 32 active streaming `10^3` local slots (from up to `100` `halfExtents` volumes) + octahedral atlas + `kDirtyLightTtlFrames = 8` invalidation. |
-| World radiance cache | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | `rt_radiance_cache*`; 262k-entry 16 B GPU hash cache + compacted `DispatchIndirect` split & same-frame warmup shade. |
-| Transparency & light-shaft froxels | `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | `rt_transparency_froxel*`; merged single-pass Wronski exponential SH4 `CmLightShaftVolume` (`64x36x32` / `96x54x48` / `128x72x64`, `>= 64 m` far floor) for glass, volumetric fog, and GPU/raster particles. |
-| Micro-occlusion (SSDO) & Contact Shadows | `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | `rt_ssdo*`; Relief POM (`Q2ViewDepth` + `Motion.w`) horizon AO, attenuated baked cavity AO, cone specular occlusion, and post-ReSTIR contact shadows. |
-| Async Compute | `asyncComputeEnabled` | `rt_async_compute`; multi-window overlap `#1a` (LightGrid + sky-flag LightVolumeTrace + PrepareWrc), `#1b` (LightVolume Shade+Integrate), and `#2` (SSDO) with dedicated async `RayStats`. |
-| Denoiser | `denoiserEnabled` | `rt_denoiser`; no public history-reset function. |
-| Sun in GI | `sunBounceRange`, `sunBounceScale` | `rt_sky_sun_bounce_range/scale`; range is meters. |
-| Reflection/refraction | `QrDrawFrameReflectRefractParams`, `QrWaterMaterialParams` (`QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT`), `QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT` | `rt_reflrefr_depth`, IOR, water/acid, glass flags, per-material water/waterfall optics, and SSS. |
-| Water & acid caustics | `QrDrawFrameReflectRefractParams.caustics*` (`causticsConfigured`, `causticsEnabled`, `causticsMaxDistance`) | Hybrid underwater refracted & above-water reflected caustics (`rt_water_caustics*`); active by default unless `causticsConfigured = QR_TRUE` zeroes them. |
-| Fog | `QrDrawFrameLevelFogParams`, `qrSetFogVolumes` | Level fog in inverse meters; local volumes in meters. |
-| Volumetric fog | `QrDrawFrameVolumetricParams` | `rt_volume_*`; distinct from clouds. Only `volumetricFar` is active (controls volumetric / light-shaft far range via `ResolveVolumetricCameraFar`); remaining fields are bypassed while `coreQ2RTX = 1u` in `CmPrepareFinal.comp.hlsl`. |
-| Raster order | Upload order inside emitted categories | Transparent ordering is host-owned; see [api.md](api.md#rasterized-scene-overlays-particles-decals-and-portals). |
-| Screen effects | `QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN`, post-effect blocks | Host builds UI/HUD geometry; painter order is preserved. |
-| Particles/smoke | `qrUploadParticles`, `qrSetSmokeRenderMode`, `qrSetSmokeWindDirection`, raster geometry | `r_particles_points`, `rt_volumetric_smoke`; alpha, ordering, `smokeLook`, and emitter lights are host choices. |
-| GPU physics particles & vector fields | `qrSpawnParticleBurst`, `qrUploadParticleEmitters`, `qrResetGpuParticles`, `qrCreateVectorField`, `qrDestroyVectorField`, `qrSetVectorFieldVolumes`, `qrSetMediumVolumes` | Persistent GPU simulation with `RayQuery` world collision (`SPARK`, `BILLBOARD`, `RETRO_SQUARE`, `DEBRIS_3D`, `LIQUID`, `NAIL_3D`, `GLOW_ORB`), up to 16 3D vector fields, and 256 medium volumes. |
-| Authored level effects | `qray::fx::Runtime` (`Include/qray/level_effects.h`, `sprite_effects.h`) | Sprite replacement presets, heat boxes/cylinders, and merged smoke/GPU emitter lifetimes via `<level>: effects:`. |
-| Decals | `qrUploadDecal` (`QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT`), clipped raster decals | G-buffer decals (`stainObjectId` / `RECEIVE_DECALS_BIT`) and clipped world decals submitted before explosions/smoke. |
-| Surface stains | `qrStampSurfaceStain`, `qrClearSurfaceStains`, `qrGetSurfaceStainStats`, `surfaceStainWetReflections` | Persistent blood/acid/water/lava/scorch tiles (1024 sparse `64x64` tiles) with wetness decay. |
-| Liquid splashes & waves | `qrSpawnLiquidSplash`, `qrBuildLiquidSplashBursts`, `qrAddLiquidWaveImpulse` (`RING_BIT`, `WAKE_BIT`) | Event-driven splashes and 128-tile wave ripples across `WATER` / `SLIME` / `LAVA`. |
-| `ScreenLiquids` & underwater | `QrPostEffectsScreenLiquidsParams`, `qrAddScreenLiquidSplash`, `qrTriggerScreenLiquidEmerge`, `qrResetScreenLiquids`, `qrConsumeGpuParticleScreenHits`, `QrPostEffectsUnderwaterParams` | Managed water/acid emerge droplets, combat/GPU-particle screen drops, and submerged murk/blur. |
-| Resolution/upscaler & Frame Gen | `QrDrawFrameRenderResolutionParams`, `qrIsRenderUpscaleTechniqueAvailable`, `qrSetFrameGeneration`, `qrIsFrameGenerationAvailable`, `qrGetFrameGenerationStatus` | Dynamic runtime queries on both Windows & Linux (FSR 3 / FSR 4 / DLSS); strict VSync under Frame Generation. |
-| HDR display & async readback | `qrSetHdrDisplay`, `qrGetHdrDisplayStatus`, `qrGetFrameReadbackRequirements`, `qrRequestFrameReadback`, `qrGetFrameReadbackStatus` | HDR swapchain telemetry and non-blocking frame-pumped screenshot readback. |
-| Tone mapping/bloom/post | Corresponding `QrDrawFrame*Params` blocks, `Include/qray/effects_policy.h` (`qrGetDefaultEffectsSettings`) | All are per-frame pointers or embedded values (`QrPostEffectCRT` / `pCRT` removed in `1.08.0000`; `QrPostEffectsLensFlareParams` / `pLensFlare` and `composeFlareMs` removed in `1.12.0000`). |
-| Distortion & reactive mask | `qrUploadDistortions`, `QrDistortionPrimitive`, `QrPostEffectsDistortionParams` (`pDistortion`) | Per-frame heat haze / shockwave / vortex emitters (`QR_MAX_DISTORTION_PRIMITIVES = 64`) and waves; reactive mask feeds FSR 3.1 and Q2 TAAU (`rt_distortion*`). |
-| Color grading | `QrPostEffectsColorGradingParams` (`pColorGrading`) | Temperature, tint, contrast/pivot, saturation, vibrance, lift/gamma/gain (`rt_color_grading`, `rt_grade_*`). |
-| Motion blur | `QrPostEffectsMotionBlurParams` (`pMotionBlur`) | Per-object and optional camera velocity blur, max radius, first-person weapon toggle (`rt_motionblur*`). |
-| Spatial audio (`qray::audio`) | `Include/qray/audio_{device,acoustics,efx}.h`: `qrAudioConfigureLocalHrtfPath`, `qrAudioBuildContextAttrs`, `qrAudioSelectBestResampler`, `qrAudioGetProbeRayDir`, `qrAudioCombineRoomHits`, `qrAudioEfx*` | Neutral 128-tap HRTF (`quakeray-neutral.mhr`), 13-ray Z-up room probe, listener underwater EFX, bidirectional occlusion & `across_water`; see [features/spatial-audio.md](features/spatial-audio.md). |
-| Rigging & dismemberment (`qray::dismember`) | `Include/qray/{rig,rig_baker,dismember_preset,mesh_cut}.h`: `QR_Rig_BuildFromMD5`, `QR_Rig_Deserialize`, `QR_RigBaker_Bake`, `QR_DismemberPresets_*`, `QR_MeshCut_*` | MD5 skeletal or `.qrig` SSDR rigs, bounded-plane YAML presets (`qray.dismember.yaml`), and capped mesh slicing; see [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md). |
-| Jolt physics & debug colliders (`qray::physics`) | `Include/qray/physics.h`: `QR_PhysicsCore_InitEx`, `SetWorldMesh`, `SyncKinematicBrushes`, `SpawnRagdoll`, `SpawnDismemberedChunks`, `ApplyHitRay`, `ApplyExplosion*`, `Pop*`, `CollectDebugColliders` | Up to 64 ragdolls & 96 chunks, live-pose + velocity inertia, liquid/glass filtering, progressive corpse slicing, wall-pinning, liquids, and wireframe colliders; see [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md). |
-| Shared editor runtime (`EditorSceneRuntime`) | `editor/EditorSceneRuntime.h`, `Scene.h`, `Assets.h`, `EditorOverlayPipeline.h` | Single shared static BSP/material/DTAL/surface/overlay/YAML pipeline + VFS bridge & `Play Level`; see [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md). |
-| Profiler & shared overlay (`qray::profiler`) | `Include/qray/{profiler,profiler_overlay}.h`: `qrProfilerInit`, `FrameBegin`/`End`, `Begin`/`End`/`Sample`/`SetGauge`, `SubmitAsync`/`RecordAsync`, `TryPublish`, `CaptureSnapshot`, `OverlayUpdate`/`OverlayDraw`, `RecordStart`/`Sample`/`Stop`, `FormatStatsCsv*`/`BenchCsv*` | Shared budgets (`12.5/16.67 ms`, `2.5/5.0 ms`), 6-tab ImGui overlay (`qray::profiler_overlay`), and canonical CSV schema; see [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md). |
-| Diagnostics | `qrGetFrameStats`, `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetLightGridStats`, `qrGetComposePostGpuTimings`, debug flags | Values are measurements; they are not quality/feature switches. |
+---
 
-## Lifecycle
+## 1. Subsystem -> Public Interface Index
 
-```text
-qrCreateInstance
-  -> qrSetSpatialConvention
-  -> persistent materials/cubemaps/static scene
-  -> per frame: qrStartFrame
-       dynamic geometry, raster data, lights, particles, decals, distortions
-       fill QrDrawFrameInfo and pointer blocks
-       qrDrawFrame
+| # | Checklist | ID Range | Primary Headers & Build Files | Key Public Entry Points |
+|---|---|---|---|---|
+| 1 | [features/build-packaging-and-assets.md](features/build-packaging-and-assets.md) | `BLD-01`..`BLD-08` | `CMakeLists.txt`, `editor/CMakeLists.txt`, `cmake/nvrhi-max-binding-layouts.patch` | `QR_BUILD_AUDIO`, `QR_BUILD_DISMEMBER`, `QR_BUILD_PHYSICS`, `QR_BUILD_EDITOR`, `QR_STATIC`, `QR_USE_SURFACE_WIN32` / `QR_USE_SURFACE_XLIB`, runtime `.spv`/BlueNoise/WaterNormal/font/HRTF/FFX/`quakeray_ai_worker` staging |
+| 2 | [features/core-rendering-and-world.md](features/core-rendering-and-world.md) | `CORE-01`..`CORE-12` | `Include/qray/qray.h`, `Include/qray/host_contract.h`, `Include/qray/gpu_context.h` | `qrCreateInstance`, `qray::qrCreateInstanceWithGpuRequirements`, `qray::qrGetGpuContext`, `qray::qrSetGpuFrameHooks`, `qrSetSpatialConvention`, `qrStartFrame`, `qrIsSuspended`, `qrBeginStaticGeometries`, `qrUploadGeometry`, `qrSubmitStaticGeometries`, `qrUpdateGeometryTransform`, `qrUpdateGeometryTexCoords`, `qrUploadRasterizedGeometry`, `qrUploadPortal`, `qrUploadLanePush`/`qrUploadLanePop`, `qrDrawFrame`, `qrDestroyInstance` |
+| 3 | [features/materials-and-optics.md](features/materials-and-optics.md) | `MAT-01`..`MAT-10` | `Include/qray/qray.h`, `editor/EditorMaterial.h`, `editor/EditorOverlayPipeline.h` | `qrCreateMaterial`, `qrCreateAnimatedMaterial`, `qrChangeAnimatedMaterialFrame`, `qrCanUpdateMaterialContents`, `qrUpdateMaterialContents`, `qrDestroyMaterial`, `QrWaterMaterialParams`, `QrDrawFrameReflectRefractParams`, `QrDrawFrameTexturesParams`, `EditorOverlayBlendMode` |
+| 4 | [features/lighting-and-gi.md](features/lighting-and-gi.md) | `LGT-01`..`LGT-14` | `Include/qray/qray.h`, `editor/EditorDtalPipeline.h` | `QrDrawFrameIlluminationParams`, `qrUploadDirectionalLight`, `qrUploadSphericalLight`, `qrUploadSpotLight`, `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight`, `qrUploadTexturedAreaLights`, `qrUploadDtalGroups`, `qrSetLightGridReachOverrides`, `qrGenerateLocalLightVolumes`, `qrUploadClusterSkyVisibility`, `qrBeginDeferredLightUploads`/`qrEndDeferredLightUploads`/`qrFlushDeferredLightUploads` |
+| 5 | [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) | `SKY-01`..`SKY-08` | `Include/qray/qray.h` | `QR_GEOMETRY_VISIBILITY_TYPE_SKY`, `QrDrawFrameSkyParams`, `QrSkyPlanet`, `qrCreateCubemap`, `qrDestroyCubemap`, `QrDrawFrameLevelFogParams`, `qrSetFogVolumes`, `QrDrawFrameVolumetricParams` |
+| 6 | [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) | `FX-01`..`FX-10` | `Include/qray/qray.h`, `Include/qray/level_effects.h`, `Include/qray/sprite_effects.h` | `qrUploadDecal`, `qrUploadParticles`, `qrSetParticleProxyGate`, `qrSetSmokeRenderMode`, `qrSetSmokeWindDirection`, `qrSpawnParticleBurst`, `qrUploadParticleEmitters`, `qrResetGpuParticles`, `qrCreateVectorField`, `qrSetVectorFieldVolumes`, `qrSetMediumVolumes`, `qray::fx::ParseLevelEffectsYaml`, `qray::fx::Runtime` (`SubmitSmoke`, `CollectGpu`, `TakeBursts`) |
+| 7 | [features/liquids-stains-and-postfx.md](features/liquids-stains-and-postfx.md) | `LIQ-01`..`LIQ-10` | `Include/qray/qray.h`, `Include/qray/effects_policy.h` | `qrStampSurfaceStain`, `qrClearSurfaceStains`, `qrSpawnLiquidSplash`, `qrBuildLiquidSplashBursts`, `qrAddLiquidWaveImpulse`, `qrAddScreenLiquidSplash`, `qrTriggerScreenLiquidEmerge`, `qrResetScreenLiquids`, `qrConsumeGpuParticleScreenHits`, `qrUploadDistortions`, `qrGetDefaultEffectsSettings`, `qrIsLegacyExposureMeteringTuple`, `qrGetTonemapMenu*`, `qrStepTonemapMenuValue`, `qrGetEffectsSlider*`, `QrDrawFramePostEffectsParams` |
+| 8 | [features/upscaling-hdr-and-readback.md](features/upscaling-hdr-and-readback.md) | `UPS-01`..`UPS-06` | `Include/qray/qray.h`, `Include/qray/effects_policy.h` | `QrDrawFrameRenderResolutionParams`, `qrIsRenderUpscaleTechniqueAvailable`, `qrSetFrameGeneration`, `qrIsFrameGenerationAvailable`, `qrGetFrameGenerationStatus`, `qrSetHdrDisplay`, `qrGetHdrDisplayStatus`, `qrGetHdrDisplayMenuLabel`, `qrToggleHdrDisplayMenuMode`, `qrGetFrameReadbackRequirements`, `qrRequestFrameReadback`, `qrGetFrameReadbackStatus` |
+| 9 | [features/spatial-audio.md](features/spatial-audio.md) | `AUD-01`..`AUD-10` | `Include/qray/audio_device.h`, `Include/qray/audio_acoustics.h`, `Include/qray/audio_efx.h` | `qrAudioConfigureLocalHrtfPath`, `qrAudioBuildContextAttrs`, `qrAudioSelectBestResampler`, `qrAudioGetProbeRayDir`, `qrAudioGetProbeSkyWeight`, `qrAudioCombineRoomHits`, `qrAudioDistanceAttenuation`, `qrAudioClassAttenuationScale`, `qrAudioClassGainBoost`, `qrAudioClassReverbWeight`, `qrAudioEfxInit`, `qrAudioEfxUpdateRoom`, `qrAudioEfxComputeSourceGain`, `qrAudioEfxApplySource`, `qrAudioEfxShutdown` |
+| 10 | [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) | `PHYS-00`..`PHYS-13` | `Include/qray/physics.h`, `Include/qray/rig.h`, `Include/qray/rig_baker.h`, `Include/qray/dismember_preset.h`, `Include/qray/mesh_cut.h` | `QR_RigBaker_Bake`, `QR_Rig_BuildFromMD5`, `QR_Rig_Deserialize`, `QR_DismemberPresets_Init`/`LoadYamlBuffer`/`Find`, `QR_PhysicsCore_InitEx`, `QR_PhysicsCore_SetWorldMesh`, `QR_PhysicsCore_SyncKinematicBrushes`, `QR_PhysicsCore_SpawnRagdoll`, `QR_PhysicsCore_SpawnDismemberedChunks`, `QR_PhysicsCore_Step`, `QR_PhysicsCore_ApplyHitRay`, `QR_PhysicsCore_ApplyExplosionEx`, `QR_PhysicsCore_PopCrushedRagdoll`, `QR_PhysicsCore_PopWallPinEvent`, `QR_PhysicsCore_PopChunkImpact` |
+| 11 | [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) | `ED-01`..`ED-11` | `editor/EditorSceneRuntime.h`, `editor/Scene.h`, `editor/Assets.h`, `editor/EditorSession.h` | `RegisterEditorFormatAdapter`, `EditorFormatAdapter` (`extraMapExtensions`, `populateMaterialDefaults`, `buildPlayLevelCommand`, etc.), `EditorAssetSource::SetVfsCallbacks`, `EditorSceneRuntime` (`LoadBspSceneMemory`, `ApplyMaterialsDocuments`, `CreateTextureMaterials`, `UploadStaticGeometry`, `ReleaseGpuResources`, `RecreatePoolAndSkyMaterials`, `ResolveDynamicMaterial`), `EditorDrawFrame` |
+| 12 | [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) | `PROF-01`..`PROF-10` | `Include/qray/profiler.h`, `Include/qray/profiler_overlay.h` | `qrProfilerInit`, `qrProfilerRegisterScope`, `qrProfilerRegisterCounter`, `qrProfilerFrameBegin`, `qrProfilerFrameCaptured`, `qrProfilerBegin`, `qrProfilerEnd`, `qrProfilerRecordRenderer`, `qrProfilerSubmitAsync`, `qrProfilerRecordAsync`, `qrProfilerFrameEnd`, `qrProfilerTryPublish`, `qrProfilerOverlayUpdate`, `qrProfilerOverlayDraw`, `qrProfilerRecordStart`/`Sample`/`Stop`, `qrProfilerBenchBegin`/`End` |
+
+---
+
+## 2. Master Host Audit Scorecard Template
+
+Copy this table when auditing a host repository and link each area to its filled per-ID table from `docs/features/*.md`:
+
+```markdown
+| # | Subsystem Checklist | Total IDs | PASS | PARTIAL | STUB | MISSING | N/A | Blocking Gaps (`ID: file:line`) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `build-packaging-and-assets.md` (`BLD-01`..`BLD-08`) | 8 | 0 | 0 | 0 | 0 | 0 | |
+| 2 | `core-rendering-and-world.md` (`CORE-01`..`CORE-12`) | 12 | 0 | 0 | 0 | 0 | 0 | |
+| 3 | `materials-and-optics.md` (`MAT-01`..`MAT-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| 4 | `lighting-and-gi.md` (`LGT-01`..`LGT-14`) | 14 | 0 | 0 | 0 | 0 | 0 | |
+| 5 | `sky-fog-and-atmosphere.md` (`SKY-01`..`SKY-08`) | 8 | 0 | 0 | 0 | 0 | 0 | |
+| 6 | `particles-fx-and-decals.md` (`FX-01`..`FX-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| 7 | `liquids-stains-and-postfx.md` (`LIQ-01`..`LIQ-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| 8 | `upscaling-hdr-and-readback.md` (`UPS-01`..`UPS-06`) | 6 | 0 | 0 | 0 | 0 | 0 | |
+| 9 | `spatial-audio.md` (`AUD-01`..`AUD-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| 10 | `physics-and-dismemberment.md` (`PHYS-00`..`PHYS-13`) | 14 | 0 | 0 | 0 | 0 | 0 | |
+| 11 | `editor-runtime-and-adapter.md` (`ED-01`..`ED-11`) | 11 | 0 | 0 | 0 | 0 | 0 | |
+| 12 | `diagnostics-and-profiling.md` (`PROF-01`..`PROF-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| **Total** | **All 12 Checklists** | **123** | **0** | **0** | **0** | **0** | **0** | |
 ```
 
-Static resources live until replacement or teardown. Dynamic geometry, raster
-data, particles, decals, distortions, ordinary lights and frame parameter blocks
-are frame-scoped. Materials, cubemaps and fog volumes are persistent handles.
+---
 
-## Contract boundaries
+## 3. Global SDK Contract Boundaries
 
-- Cvars are Quake configuration, not public renderer API.
-- `rt_enable_pvs=0` is a locked Quake host policy; it is not an SDK capability.
-- `r_tasks` is retired; the engine render frame is task-based.
-- `QrDrawFrameIlluminationParams::maxBounceShadows` and
-  `QrInstanceCreateInfo::godRaysQuality` are currently present but not consumed
-  by the active RHI paths; per-frame `QrDrawFrameSkyParams::godRaysQuality`
-  (`0..4`) IS actively wired to `sunStepScale` (`{2.0, 1.5, 1.0, 0.75, 0.5}`).
-- In `QrDrawFrameVolumetricParams`, only `volumetricFar` is active under
-  `coreQ2RTX = 1u` (`VulkanDevice.cpp`); `enable`, `useSimpleDepthBased`,
-  `ambientColor`, `scaterring`, `sourceColor`, `sourceDirection`, and
-  `sourceAssymetry` are bypassed in `CmPrepareFinal.comp.hlsl`.
-- There is no public general-purpose temporal-history reset.
-- The SDK is source-level; there is no promised binary plugin ABI.
-- Binary host-specific formats and asset decoders stay in the adapter.
-
-For complete function and lifetime rules, use [api.md](api.md),
-[embedding.md](embedding.md), and [host-contract.md](host-contract.md).
+- Host cvar names (`rt_*`, `r_qray*`) are host configuration, not SDK symbols; canonical defaults and slider/menu helpers live in `Include/qray/effects_policy.h`.
+- Static resources (`QrMaterial`, `QrCubemap`, `QrVectorField`, static BVH, `QrFogVolume`, `QrMediumVolume`) persist until explicit replacement/destruction; dynamic geometry, raster draws, lights, bursts, decals, and distortions are frame-scoped.
+- Deprecated / inactive fields that hosts must leave zero/null:
+  - `QrInstanceCreateInfo::godRaysQuality` (use `QrDrawFrameSkyParams::godRaysQuality` `0..4`);
+  - `QrDrawFrameIlluminationParams::maxBounceShadows`;
+  - `QrDrawFrameVolumetricParams` fields other than `volumetricFar`;
+  - `QrDrawFramePostEffectsParams::pWaterDrops` and `pScreenDrops` (superseded by `pScreenLiquids`).
+- For deep architectural references on individual subsystems, see [api.md](api.md), [embedding.md](embedding.md), [spatial-contract.md](spatial-contract.md), [host-contract.md](host-contract.md), [host-driver-contract.md](host-driver-contract.md), [gpu-context.md](gpu-context.md), [idtech8-architecture.md](idtech8-architecture.md), [lights-and-sampling.md](lights-and-sampling.md), [gi-and-denoiser.md](gi-and-denoiser.md), [sky-and-atmosphere.md](sky-and-atmosphere.md), [sun-and-god-rays.md](sun-and-god-rays.md), and [editor-parity.md](editor-parity.md).

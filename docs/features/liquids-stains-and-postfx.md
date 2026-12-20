@@ -2,73 +2,143 @@
 
 > **Parent Guide:** [../agent-integration-guide.md](../agent-integration-guide.md) | **API Headers:** `Include/qray/qray.h`, `Include/qray/effects_policy.h` | **SDK Scope:** `qray::renderer` | **SDK Version:** `0.94.0` (`QR_API_VERSION 1.12.0000`)
 
-## 1. Scope & Applicability
+## 1. Scope, Applicability & Mode A vs Mode B Ownership
 
-- **What this feature provides:** Persistent PBR surface stains (blood, acid, water, lava, scorch), interactive liquid splashes & wave impulses (plunges and wakes), submerged underwater atmosphere & media refraction, automated/managed `ScreenLiquids` camera droplets, world-space distortion primitives (feeding reactive masks), canonical tonemapping/bloom policy, and gameplay/cinematic post-effects.
-- **Applies to:** Any host engine with combat impacts, water/acid/lava volumes, underwater camera immersion, heat haze/shockwaves, or HDR tonemapping/post-processing.
-- **Mandatory vs. optional rule:** Tonemapping/bloom configuration aligned with `effects_policy.h` (`LIQ-09`) is `Required`; stains, splashes, waves, submerged media, `ScreenLiquids`, distortions, and secondary post-effects are `Conditional` / `Optional` wherever the host engine has matching liquids/FX.
+- **What this feature provides:** Persistent PBR surface stains (blood, acid, water, lava, scorch), interactive liquid splashes and 128-tile wave ripples, camera submerged media refraction & underwater murk/particles, managed `ScreenLiquids` visor droplets, world-space refractive distortions (feeding FSR/TAAU reactive masks), full `effects_policy.h` tonemapping/slider/config-migration alignment, and gameplay/cinematic post-effects.
+- **Applies to:** Every host application (`LIQ-09` tonemapping/bloom policy is mandatory for all hosts; liquid/stain/combat rows apply wherever gameplay has matching liquids or impacts).
+- **Mode A vs Mode B ownership:**
+  - **Mode A (Pure C ABI host):** Host wires all applicable rows directly against `Include/qray/qray.h` and `Include/qray/effects_policy.h`.
+  - **Mode B (`EditorSceneRuntime` + `EditorFormatAdapter` host):** `EditorSceneRuntime::PopulateDrawFrame` and `UploadDistortions` populate authored tonemap/bloom/post-effects and level-FX heat distortions, while the **host runtime still owns** combat/movement events (`qrStampSurfaceStain`, `qrSpawnLiquidSplash`, `qrAddLiquidWaveImpulse`, `qrAddScreenLiquidSplash`, `qrClearSurfaceStains`, `qrResetScreenLiquids`), per-frame camera liquid detection (`typeOfMediaAroundCamera`), pause/lava `ScreenLiquids` flags, and host menu slider/tonemap helpers from `Include/qray/effects_policy.h`!
 
-## 2. Lifecycle & Call Order
+## 2. Lifecycle & Exact Call Order
 
 ```text
-[Map Load / Respawn]
-  qrClearSurfaceStains -> qrResetScreenLiquids -> qrUploadDistortions(instance, 0, nullptr)
-  -> Load canonical defaults from qrGetDefaultEffectsSettings() (Include/qray/effects_policy.h)
+[Startup / Config Load]
+  Seed host cvars/settings from qrGetDefaultEffectsSettings() (Include/qray/effects_policy.h)
+  -> Check saved user config with qrIsLegacyExposureMeteringTuple(lowPct, highPct, minLum, maxLum)
+       and auto-upgrade legacy (70, 90, 0.02, 1.0) configs to canonical (25, 85, 0.0035, 16.0)!
 
-[Gameplay Events (on hit / splash / wade / footstep)]
-  Blood/Acid/Scorch hit -> qrStampSurfaceStain (or GPU particle QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT)
-  Close-range blood/acid hit -> qrAddScreenLiquidSplash
-  Entity enters/wades liquid -> qrSpawnLiquidSplash + qrAddLiquidWaveImpulse (RING_BIT / WAKE_BIT)
+[Map Load / Player Respawn]
+  qrClearSurfaceStains(instance)
+  -> qrResetScreenLiquids(instance)
+  -> qrUploadDistortions(instance, 0, nullptr)
+
+[Gameplay Events (Hit / Plunge / Wade / Explosion)]
+  Surface blood/acid/scorch hit -> qrStampSurfaceStain (or GPU burst QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT)
+  Close-range gore/acid splash  -> qrAddScreenLiquidSplash
+  Entity crosses liquid plane   -> qrSpawnLiquidSplash + qrAddLiquidWaveImpulse (QR_LIQUID_WAVE_IMPULSE_RING_BIT)
+  Entity swims/wades in liquid  -> throttled qrAddLiquidWaveImpulse (QR_LIQUID_WAVE_IMPULSE_WAKE_BIT)
 
 [Per Frame (before qrDrawFrame)]
-  Query camera liquid contents -> QrDrawFrameReflectRefractParams::typeOfMediaAroundCamera (WATER / ACID / VACUUM)
-  -> Populate QrDrawFrameTexturesParams::surfaceStainWetReflections (QR_TRUE for PBR normal-mapped wet film)
+  Detect camera eye contents -> QrDrawFrameReflectRefractParams::typeOfMediaAroundCamera (WATER / ACID / VACUUM)
+  -> Set QrDrawFrameTexturesParams::surfaceStainWetReflections = QR_TRUE
+  -> Upload active shockwaves/heat-haze -> qrUploadDistortions(instance, count <= 64, pPrimsInMeters)
   -> Populate QrDrawFramePostEffectsParams:
-       pUnderwater, pScreenLiquids (FROZEN_BIT while paused/photocam, IGNORE_CAMERA_MEDIA_BIT on lava/preview),
-       pDistortion + qrUploadDistortions(count <= 64), pBloom, pColorGrading, pMotionBlur, pGameplayFeedback, etc.
+       pUnderwater, pScreenLiquids (FROZEN_BIT in pause/PhotoCam, IGNORE_CAMERA_MEDIA_BIT in lava/menus),
+       pDistortion, pBloom, pColorGrading, pMotionBlur, pGameplayFeedback, pNearDof, pSharpen, pVignette, etc.
+       (LEAVE legacy pWaterDrops = nullptr and pScreenDrops = nullptr!)
   -> (ONLY if QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT is set) qrConsumeGpuParticleScreenHits
   -> qrDrawFrame
 ```
 
 ## 3. Host Implementation Contract Matrix
 
-| ID | Sub-Feature / Behavior | SDK Inputs (Calls & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
+| ID | Sub-Feature / Behavior | SDK Inputs (Exact Calls, Structs & Non-Zero Fields) | SDK Outputs (Drains / Queries) | Host Responsibilities & Common Stub Traps | Tier | Verification Criterion |
 |---|---|---|---|---|---|---|
-| `LIQ-01` | Persistent Surface Stains (`RhiSurfaceStainPass`) | `qrStampSurfaceStain` (metric `position`/`radius`, unit `normal`, `velocity` m/s, linear `color`, `opacity`/`wetness`/`heat`, `QrSurfaceStainKind`, non-zero `seed`), `qrClearSurfaceStains`, `QrGeometryUploadInfo::stainObjectId`, `pTexturesParams->surfaceStainWetReflections`, `QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT` | `qrGetSurfaceStainStats` (`activeTiles`, `maxTiles = 1024`) | Clear stains on map reload/reset; populate stable non-zero `stainObjectId` on moving doors/monsters/entities that should retain local stains as they move; set `surfaceStainWetReflections = QR_TRUE` when PBR normal maps exist; leave non-zero `seed` on direct stamps. | `Conditional` | Blood, acid, water, lava, and scorch stains accumulate cleanly, gleam wetly under lights, move with dynamic `stainObjectId` objects, and reset cleanly between levels. |
-| `LIQ-02` | Interactive Liquid Splashes | `qrSpawnLiquidSplash` (`medium`: `WATER`/`SLIME`/`LAVA`, metric surface `origin`, unit `normal`, velocity m/s, `cluster`, `sizeScale`, `impactEnergy`, `QrLiquidSplashFlagBits`), or `qrBuildLiquidSplashBursts` | Burst particles + optional waves/stains | Detect liquid surface crossing (players, monsters, ragdolls, gib chunks, grenades/rockets) on host and pass exact surface hit origin in **meters** (not underwater belly position); respect `QR_LIQUID_SPLASH_DISABLE_*` flags as needed. | `Conditional` | Jumping into water/acid/lava or dropping corpses/projectiles triggers size-scaled misty/liquid splashes cleanly on the water plane. |
-| `LIQ-03` | Interactive Liquid Wave Impulses | `qrAddLiquidWaveImpulse` (metric `position`, `velocity` m/s, `radius > 0`, `strength`, `medium`, `RING_BIT` / `WAKE_BIT`) | Dynamic 128-tile normal/displacement liquid ripples | Emit `RING_BIT` on plunge/explosion impacts near water surfaces and throttled `WAKE_BIT` while entities wade/swim through liquid; convert `position`, `velocity`, and `radius` to **meters** (`radius > 0`). | `Conditional` | Water/slime surfaces ripple outward radially on plunges/explosions and trail V-wakes behind swimming entities/projectiles. |
-| `LIQ-04` | Camera Submerged Media State | `QrDrawFrameReflectRefractParams::typeOfMediaAroundCamera` (`QR_MEDIA_TYPE_WATER`, `QR_MEDIA_TYPE_ACID`, `QR_MEDIA_TYPE_VACUUM`) | Underwater refraction, absorption, automatic `ScreenLiquids` emerge detection | Update `typeOfMediaAroundCamera` every frame from camera origin/eye contents; never leave stuck on `WATER` after noclip/teleporting to dry ground; map non-water optical liquids safely. | `Conditional` | Submerging tints/refracts the world cleanly; surfacing transitions immediately and arms water condensation/droplets. |
-| `LIQ-05` | Underwater Atmosphere Post-Effect | `QrDrawFramePostEffectsParams::pUnderwater` (`QrPostEffectsUnderwaterParams`: `isActive`, `murkIntensity` `[0..2]`, `murkDensity` `[0..3]`, `blurStrength` `[0..2]`, `particleIntensity` `[0..2]`, `particleDensity` `[0..2]`) | Lit underwater murk, suspended particles & depth blur | Wire canonical defaults from `effects_policy.h` (`QR_DEFAULT_UNDERWATER_*`); guard against NaN/negative scales; only activate when submerged (or configured by host). | `Conditional` | Underwater view shows smooth depth murk, suspended flecks, and distance blur rather than crystal-clear air visibility. |
-| `LIQ-06` | Managed `ScreenLiquids` (Surface Drops & Combat Splashes) | `QrDrawFramePostEffectsParams::pScreenLiquids`, `qrAddScreenLiquidSplash`, `qrTriggerScreenLiquidEmerge`, `qrResetScreenLiquids`, `QR_SCREEN_LIQUIDS_FROZEN_BIT`, `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` | `qrGetScreenLiquidsStatus` (`waterEmergeActive`, `acidEmergeActive`, active drop counts) | Set `FROZEN_BIT` when paused / PhotoCam / Observer frozen so droplets don't evaporate while paused; set `IGNORE_CAMERA_MEDIA_BIT` inside lava/menus so lava doesn't trigger fake water emerge droplets; pass positive intensities (setting `water/blood/acidIntensity = 0` disables visible output!); call `qrResetScreenLiquids` on respawn/map change. | `Conditional` | Emerging from water/acid leaves trickling meniscus drops, nearby hits splatter blood/acid droplets synced to camera gravity, and respawning clears the visor. |
-| `LIQ-07` | Manual GPU Particle Screen-Hit Consumption | Set `QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT` **only if** host consumes hits itself -> call `qrConsumeGpuParticleScreenHits` every frame | `QrGpuParticleScreenHits` (`bloodHits`, `acidHits`) | Do **not** set `DISABLE_GPU_PARTICLE_HITS_BIT` unless host explicitly polls `qrConsumeGpuParticleScreenHits` and acts on it — otherwise GPU blood/acid drops hitting the camera are silently discarded! | `Optional` | Either `ScreenLiquids` spawns screen hits automatically or host polls non-zero counts cleanly without dropped hits. |
-| `LIQ-08` | World Distortions & Reactive Upscaler Mask | `qrUploadDistortions(instance, count, pPrimitives)` (`<= QR_MAX_DISTORTION_PRIMITIVES = 64`, `HEAT_HAZE`/`SHOCKWAVE`/`VORTEX`/`HEAT_BOX` in **meters**), `QrDrawFramePostEffectsParams::pDistortion` | Spatial refractive warps + FSR 3.1/TAAU reactive mask | Convert `position`, `axis` (box half-extents), `radius`, `height` to meters; re-upload per frame and pass `count = 0` explicitly when no distortions are active so old frames don't linger. | `Conditional` | Rockets, teleporters, lava/fire plumes, and shockwaves bend background pixels without FSR ghosting artifacts. |
-| `LIQ-09` | Canonical Tonemapping, Bloom & `effects_policy.h` Alignment | `QrDrawFrameInfo::pTonemappingParams` (`QR_TONEMAP_MODE_Q2RTX` default), `pBloomParams` / `postEffectParams.pBloom`, `qrGetDefaultEffectsSettings()` | HDR exposure, filmic curve & HDR bloom | Source slider defaults, min/max bounds, and canonical `Q2RTX` Filmic Reinhard curves from `Include/qray/effects_policy.h` rather than stale hardcoded engine defaults; preserve `disableEyeAdaptation` toggle if needed. | `Required` | Default exposure and bloom match SDK/editor calibration without crushed blacks or blown-out whites. |
-| `LIQ-10` | Gameplay Feedback & Cinematic Post-Effects | `pGameplayFeedback`, `pColorGrading`, `pMotionBlur`, `pNearDof`, `pSharpen`, `pVignette`, `pFilmGrain`, `localExposure` | `qrGetComposePostGpuTimings` | Wire desired post blocks cleanly with canonical ranges from `effects_policy.h`; remember `QrPostEffectCRT` (`pCRT`) and `QrPostEffectsLensFlareParams` (`pLensFlare`) were removed in `1.08.0000`/`1.12.0000`. | `Optional` | Damage/liquid feedback, color grading, motion blur, and near-DoF behave smoothly and report valid compose timings. |
+| `LIQ-01` | Persistent Surface Stains (`<= 1024` Sparse Tiles) | `qrStampSurfaceStain` (`QrSurfaceStainInfo`: metric `position` & `radius`, unit `normal`, `velocity` m/s, linear `color`, `opacity`, `wetness`, `heat`, `kind`, non-zero `seed`), `qrClearSurfaceStains`, `QrGeometryUploadInfo::stainObjectId`, `QrDrawFrameTexturesParams::surfaceStainWetReflections = QR_TRUE`, `QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT` | `qrGetSurfaceStainStats` (`QrSurfaceStainStats`: `activeTiles`, `maxTiles`) | Call `qrClearSurfaceStains` on map reload; assign a stable non-zero `stainObjectId` to moving doors, lifts, and monsters so stains ride moving geometry instead of smearing in air; pass non-zero `seed`. | `Conditional` | Blood, acid, water, lava, and scorch stains gleam wetly under lights, move with doors/monsters, and clear on map change. |
+| `LIQ-02` | Interactive Liquid Splashes | `qrSpawnLiquidSplash` (`QrLiquidSplashInfo`: `medium`, metric water-plane `origin`, unit `normal`, `velocity` m/s, `cluster`, `sizeScale`, `impactEnergy`, flags) or `qrBuildLiquidSplashBursts` | GPU liquid/mist bursts + optional wave/stain coupling | Detect water-plane crossings on players, monsters, ragdolls, chunks, and projectiles; pass the exact **liquid surface intersection point in meters** (never the deep submerged origin). | `Conditional` | Jumping or throwing grenades/corpses into water, acid, or lava spawns scale-appropriate surface splashes. |
+| `LIQ-03` | Interactive Liquid Wave Impulses (`128` Tiles) | `qrAddLiquidWaveImpulse` (`QrLiquidWaveImpulseInfo`: metric `position`, `velocity` m/s, metric `radius > 0.0f`, `strength`, `medium`, `QR_LIQUID_WAVE_IMPULSE_RING_BIT` / `QR_LIQUID_WAVE_IMPULSE_WAKE_BIT`) | Dynamic normal/displacement liquid ripples | Emit `RING_BIT` on plunge/blast impacts and throttled `WAKE_BIT` while entities wade or swim; convert `position`, `velocity`, and `radius` (`> 0`) to **meters**. | `Conditional` | Water/acid surfaces propagate radial plunge rings and trailing V-wakes behind wading players and monsters. |
+| `LIQ-04` | Camera Submerged Media State | `QrDrawFrameReflectRefractParams::typeOfMediaAroundCamera` (`QR_MEDIA_TYPE_VACUUM`, `QR_MEDIA_TYPE_WATER`, `QR_MEDIA_TYPE_ACID`) | Underwater Snell refraction, absorption & automatic `ScreenLiquids` emerge trigger | Query point contents at the active camera eye position every frame; reset to `QR_MEDIA_TYPE_VACUUM` immediately on dry respawn, teleport, or disconnect. | `Conditional` | Diving immediately activates underwater refraction and surfacing immediately arms visor emerge droplets. |
+| `LIQ-05` | Underwater Atmosphere Post-Effect | `QrDrawFramePostEffectsParams::pUnderwater` (`QrPostEffectsUnderwaterParams`: `isActive`, `murkIntensity`, `murkDensity`, `blurStrength`, `particleIntensity`, `particleDensity`) | Lit underwater depth murk, suspended flecks & distance blur | Initialize defaults from `Include/qray/effects_policy.h` (`QR_DEFAULT_UNDERWATER_*`); activate when camera is submerged. | `Conditional` | Underwater views render atmospheric murk, suspended particles, and distance blur matching SDK defaults. |
+| `LIQ-06` | Managed `ScreenLiquids` (Emerge & Combat Visor Drops) | `QrDrawFramePostEffectsParams::pScreenLiquids` (`QrPostEffectsScreenLiquidsParams`), `qrAddScreenLiquidSplash` (`QrScreenLiquidSplashInfo`), `qrTriggerScreenLiquidEmerge`, `qrResetScreenLiquids`, `QR_SCREEN_LIQUIDS_FROZEN_BIT`, `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` | `qrGetScreenLiquidsStatus` (`QrScreenLiquidsStatus`, `QrScreenLiquidDrop`) | Set `QR_SCREEN_LIQUIDS_FROZEN_BIT` while game/PhotoCam is paused so drops freeze in place; set `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` in lava or menu previews so lava does not trigger water drops; keep `waterIntensity` / `bloodIntensity` / `acidIntensity > 0` (`QR_DEFAULT_WATERDROPS_INTENSITY`); call `qrResetScreenLiquids` on respawn and map load. | `Conditional` | Surfacing from water/acid trails visor drops, close-range gore splatters blood drops, pause freezes drops, and respawn wipes the visor. |
+| `LIQ-07` | Manual GPU Particle Screen-Hit Polling | `QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT` + per-frame `qrConsumeGpuParticleScreenHits` | `QrGpuParticleScreenHits` (`bloodHits`, `acidHits`) | Leave `QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT` **cleared** (default automatic handling) unless the host explicitly calls `qrConsumeGpuParticleScreenHits` every frame! | `Optional` | GPU blood/acid particles hitting the camera lens produce visor drops without silently discarded hits. |
+| `LIQ-08` | World Distortions & Upscaler Reactive Mask (`<= 64`) | `qrUploadDistortions(instance, count, pPrimitives)` (`QrDistortionPrimitive`, `<= QR_MAX_DISTORTION_PRIMITIVES = 64` in **meters**), `QrDrawFramePostEffectsParams::pDistortion` (`QrPostEffectsDistortionParams`) | Refractive heat haze / shockwaves / vortices + FSR 3/4 reactive mask | Convert `position`, `axis` (box half-extents), `radius`, and `height` to **meters**; call `qrUploadDistortions(instance, 0, nullptr)` when none are active so previous-frame warps never stick. | `Conditional` | Rocket exhaust, teleporters, and fire heat haze warp backgrounds cleanly without upscaler ghosting. |
+| `LIQ-09` | Full `effects_policy.h` Tonemap, Slider & Migration Contract | `Include/qray/effects_policy.h`: `qrGetDefaultEffectsSettings` (`QrEffectsDefaults`), `qrIsLegacyExposureMeteringTuple`, `qrResolveTonemapMode`, `qrGetTonemapMenuTable` (`QrTonemapMenuEntry`), `qrGetTonemapMenuCount`, `qrGetTonemapMenuIndexFromValue`, `qrGetTonemapMenuValueAt`, `qrGetTonemapMenuLabel`, `qrStepTonemapMenuValue`, `qrGetTonemapEngineLabels`, `qrGetEffectsSliderFraction`, `qrGetEffectsSliderPercent`; `QrDrawFrameTonemappingParams` (`QR_TONEMAP_MODE_Q2RTX` default), `QrDrawFrameBloomParams` (`bloomIntensity = 0.0f`) + `QrPostEffectsBloomParams` (`postEffectParams.pBloom`) | Unified `Q2RTX` (`Filmic Reinhard`) default at menu index `0`, identical slider `0..100%` mapping & migrated exposure | Use `qrGetTonemapMenu*` / `qrStepTonemapMenuValue` in host Effects menus so index `0` is `Q2RTX` (`Filmic Reinhard`) rather than legacy `SDR`; normalize UI sliders via `qrGetEffectsSliderFraction` / `qrGetEffectsSliderPercent` (`QR_SLIDER_MAX_BLOOM_INTENSITY = 0.4f`, `QR_SLIDER_MAX_TONEMAP_POWER = 2.0f`, etc.); upgrade old `(70, 90, 0.02, 1.0)` exposure configs via `qrIsLegacyExposureMeteringTuple`. | `Required` | Host default exposure, bloom (`0.4`), menu labels, slider percentages, and migrated user configs match `quakerayeditor` 1-to-1. |
+| `LIQ-10` | Gameplay Feedback & Cinematic Post-Effect Blocks | `QrDrawFramePostEffectsParams`: `pGameplayFeedback` (`QrPostEffectsGameplayFeedback`), `pColorGrading` (`QrPostEffectsColorGradingParams`), `pMotionBlur` (`QrPostEffectsMotionBlurParams`), `pNearDof` (`QrPostEffectsNearDofParams`), `pSharpen` (`QrPostEffectsSharpenParams`), `pVignette` (`QrPostEffectsVignetteParams`), `pFilmGrain` (`QrPostEffectsFilmGrainParams`), `pChromaticAberration` (`QrPostEffectChromaticAberration`), `pWaves` (`QrPostEffectWaves`), `pWipe` (`QrPostEffectWipe` — requires `QrInstanceCreateInfo::effectWipeIsUsed = QR_TRUE`), `pRadialBlur` (`QrPostEffectRadialBlur`), `pHueShift` (`QrPostEffectHueShift`), `pInverseBlackAndWhite` (`QrPostEffectInverseBlackAndWhite`), `pDistortedSides` (`QrPostEffectDistortedSides`), `pColorTint` (`QrPostEffectColorTint`) | `qrGetComposePostGpuTimings` (`QrComposePostGpuTimings`) | Populate active post-effect blocks using `QR_DEFAULT_*` ranges from `Include/qray/effects_policy.h`; set `QrInstanceCreateInfo::effectWipeIsUsed = QR_TRUE` at startup if the host uses `pWipe` screen transitions; never copy self-referential `EditorFrameParams` by value. | `Optional` | Damage flashes, color grading, motion blur, near-DoF, screen wipes, and underwater waves run cleanly and report valid GPU post timings. |
 
-## 4. Common Partial / Stub Failure Modes
+## 4. Copy-Paste Minimal Wiring Snippets
 
-- **`LIQ-01` (Stuck/Stale Stains on Moving Doors or Matte Wetness):** Leaving `stainObjectId == 0` on moving brush submodels leaves decals smeared in world space; leaving `surfaceStainWetReflections == 0` keeps stains flat-matte even on PBR wet materials.
-- **`LIQ-06` (Fake Water Droplets on Lava or Frozen Drops Draining in Pause):** Omitting `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` in lava or omitting `QR_SCREEN_LIQUIDS_FROZEN_BIT` in pause/PhotoCam breaks immersion; omitting `qrResetScreenLiquids` leaves dead player blood on respawn.
-- **`LIQ-07` (Silently Dropped Screen Hits):** Setting `QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT` without actually polling `qrConsumeGpuParticleScreenHits` every frame loses particle-driven screen splatter.
-- **`LIQ-09` (Divergent Tonemapping Curve):** Hardcoding legacy Reinhard or stale exposure defaults instead of `QR_TONEMAP_MODE_Q2RTX` / `qrGetDefaultEffectsSettings()` skews host lighting vs `quakerayeditor`.
+### Canonical `effects_policy.h` Startup Defaults, Legacy Migration & Menu Helpers
 
-## 5. Reference Host & Cross-Engine Notes
+```cpp
+#include <qray/effects_policy.h>
 
-- **Reference host (Quake / id Tech 1):** See `Quake/view.c`, `Quake/r_fluid_fx.c`, `Quake/r_gpu_part.c`, `Quake/rt_distortions.c`, and `Quake/rt_effects.c` for submerged media detection, `ScreenLiquids` flags, stain wetting, liquid plunge/wake detection, and canonical `effects_policy.h` wiring.
-- **Cross-engine adaptations (id Tech 2 / GoldSrc / id Tech 3 / id Tech 4 / custom):**
-  - Check native engine liquid contents (`CONTENTS_WATER` / `SLIME` / `LAVA`) inside player physics/move code and entity water-transition hooks (`waterlevel` changes) so splashes, wakes, and emerge droplets fire reliably even in multiplayer/demos.
+// 1. Load canonical SDK defaults & migrate stale pre-v0.89 auto-exposure configs:
+const QrEffectsDefaults defs = qrGetDefaultEffectsSettings();
+if (qrIsLegacyExposureMeteringTuple(cfg.lowPct, cfg.highPct, cfg.minLum, cfg.maxLum))
+{
+    cfg.lowPct  = defs.autoExposureLowPercentile;  // 25.0f
+    cfg.highPct = defs.autoExposureHighPercentile; // 85.0f
+    cfg.minLum  = defs.autoExposureMinLuminance;   // 0.0035f
+    cfg.maxLum  = defs.autoExposureMaxLuminance;   // 16.0f
+}
 
-## 6. Agent Audit Template
+// 2. Host UI tonemap cycling & slider percent display (never hardcode enum 0..5 order!):
+const char *tonemapLabel = qrGetTonemapMenuLabel(cfg.tonemapMode);
+if (userPressedRight) cfg.tonemapMode = qrStepTonemapMenuValue(cfg.tonemapMode, +1);
+if (userPressedLeft)  cfg.tonemapMode = qrStepTonemapMenuValue(cfg.tonemapMode, -1);
+const int bloomPct = qrGetEffectsSliderPercent(cfg.bloomIntensity, QR_SLIDER_MAX_BLOOM_INTENSITY);
 
-Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID:
-- **`PASS`**: All SDK inputs are wired with real non-stub values, all SDK outputs/drains are consumed, and host responsibilities hold across all game modules/expansions.
-- **`PARTIAL`**: Core call exists, but one or more fields, pause/respawn flags, metric conversions, or surface filters are missing.
-- **`STUB`**: API call is present only as a placeholder (e.g., hardcoded `QR_MEDIA_TYPE_VACUUM`, zeroed intensity, missing `stainObjectId` / `ResetScreenLiquids`).
+// 3. Per-frame tonemapping + modern post-bloom + ScreenLiquids setup:
+QrDrawFrameTonemappingParams tm = {};
+tm.disableEyeAdaptation = QR_FALSE;
+tm.evMinValue = defs.evMin;
+tm.evMaxValue = defs.evMax;
+tm.enableColorTemp = QR_FALSE;
+tm.tonemapType = qrResolveTonemapMode(1, cfg.tonemapMode); // Default QR_TONEMAP_MODE_Q2RTX
+tm.tonemapPower = cfg.tonemapPower;
+tm.luminanceWhitePoint = defs.tonemapWhitePoint;           // 20.0f
+tm.chromaPreservation = defs.tonemapChromaPreservation;    // 0.8f
+
+QrDrawFrameBloomParams legacyBloomOff = {}; // MUST be non-null with bloomIntensity = 0.0f!
+QrPostEffectsBloomParams modernBloom = {};
+modernBloom.isActive = (cfg.bloomEnabled != 0) ? QR_TRUE : QR_FALSE;
+modernBloom.intensity = cfg.bloomIntensity;                // Default 0.4f (QR_DEFAULT_BLOOM_INTENSITY)
+modernBloom.quality = static_cast<uint32_t>(defs.bloomQuality);
+
+QrPostEffectsScreenLiquidsParams visor = {};
+visor.isActive = QR_TRUE;
+visor.waterIntensity = defs.waterdropsIntensity;
+visor.bloodIntensity = defs.waterdropsIntensity;
+visor.acidIntensity  = defs.waterdropsIntensity;
+visor.flags = (isPaused ? QR_SCREEN_LIQUIDS_FROZEN_BIT : 0u) |
+              (cameraInLavaOrMenu ? QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT : 0u);
+
+drawInfo.pTonemappingParams = &tm;
+drawInfo.pBloomParams = &legacyBloomOff;
+drawInfo.postEffectParams.pBloom = &modernBloom;
+drawInfo.postEffectParams.pScreenLiquids = &visor;
+drawInfo.postEffectParams.pWaterDrops = nullptr;  // Legacy: MUST stay nullptr!
+drawInfo.postEffectParams.pScreenDrops = nullptr; // Legacy: MUST stay nullptr!
+```
+
+## 5. Critical Invariants, Forbidden Shortcuts & No-Op Fields
+
+- **FORBIDDEN:** Populating legacy `QrDrawFramePostEffectsParams::pWaterDrops` (`QrPostEffectsWaterDropsParams`) or `pScreenDrops` (`QrPostEffectsScreenDropsParams`) when `pScreenLiquids` (`QrPostEffectsScreenLiquidsParams`) is active — leave both legacy pointers `nullptr`!
+- **FORBIDDEN:** Hardcoding `0..1` UI slider ranges or enum-0 (`OFF` / `SDR`) default tonemapping instead of using `Include/qray/effects_policy.h` (`QR_DEFAULT_TONEMAP_MODE = QR_TONEMAP_MODE_Q2RTX`, `QR_SLIDER_MAX_BLOOM_INTENSITY = 0.4f`, `qrStepTonemapMenuValue`).
+- **FORBIDDEN:** Setting `QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT` without calling `qrConsumeGpuParticleScreenHits` every frame.
+- **FORBIDDEN:** Using `QrPostEffectWipe` (`pWipe`) without setting `QrInstanceCreateInfo::effectWipeIsUsed = QR_TRUE` at instance creation.
+- **Deprecated / Legacy Fields (Leave `nullptr` — Do Not Wire):**
+  - `QrDrawFramePostEffectsParams::pWaterDrops` (`QrPostEffectsWaterDropsParams`) — superseded by `pScreenLiquids`.
+  - `QrDrawFramePostEffectsParams::pScreenDrops` (`QrPostEffectsScreenDropsParams`) — superseded by `pScreenLiquids`.
+
+## 6. Reference Host Files & Cross-Engine Notes
+
+- **Reference host (Quake / id Tech 1):** See `Quake/view.c`, `Quake/r_fluid_fx.c`, `Quake/r_gpu_part.c`, `Quake/rt_distortions.c`, `Quake/rt_effects.c`, and `Quake/menu.c`, plus `tests/rt_effects_defaults_tests.c` and `tests/rt_effects_config_tests.cpp`.
+- **Cross-engine adaptations:**
+  - Hook engine player/entity movement water-level transitions (`waterlevel` `0 <-> 1/2/3`, `CONTENTS_WATER` / `CONTENTS_SLIME` / `CONTENTS_LAVA`) so `qrSpawnLiquidSplash`, `qrAddLiquidWaveImpulse`, `typeOfMediaAroundCamera`, and `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` (for lava) stay consistent across single-player, multiplayer, and demos.
+
+## 7. Agent Audit Template
+
+Evaluate every row in Section 3 against the target host codebase and assign exactly one status per ID (every `PASS` MUST cite exact `file:line` evidence):
+- **`PASS`**: Full `effects_policy.h` defaults/sliders/menus/migration, stains, splashes, waves, submerged media, and `ScreenLiquids` lifecycle are wired with real non-stub values.
+- **`PARTIAL`**: Core calls exist, but `qrIsLegacyExposureMeteringTuple`, `qrStepTonemapMenuValue`, `stainObjectId`, `FROZEN_BIT`, or `IGNORE_CAMERA_MEDIA_BIT` is missing.
+- **`STUB`**: Hardcoded `QR_MEDIA_TYPE_VACUUM`, legacy `pWaterDrops`/`pScreenDrops` wired alongside `pScreenLiquids`, or hardcoded non-`Q2RTX` tonemap defaults.
 - **`MISSING`**: Feature is not wired in the host at all.
-- **`N/A`**: Explicitly inapplicable to this engine/game (only valid for `Conditional` / `Optional` rows with justification).
+- **`N/A`**: Explicitly inapplicable (`Conditional` / `Optional` rows only, with justification).
 
 ```markdown
-| ID | Status | Host Files / Symbols | Gap / Evidence |
+| ID | Status | Host Files / Symbols (`file:line`) | Gap / Evidence |
 |---|---|---|---|
 | `LIQ-01` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
 | `LIQ-02` | PASS / PARTIAL / STUB / MISSING / N/A | ... | ... |
