@@ -150,10 +150,12 @@ public:
                                 const EditorSceneLoadOptions &options, std::string &error);
 
     void ApplySceneRenderDefaults();
-    EditorMaterialParams DefaultMaterialParamsFor(const std::string &name) const;
+    EditorMaterialParams DefaultMaterialParamsFor(const std::string &name,
+                                                  const EditorAssetSource *assets = nullptr) const;
     void ApplyMaterialsDocuments(const EditorMaterialsDocument &activeDoc,
                                  const EditorMaterialsDocument *baseDoc,
-                                 size_t *outLoaded = nullptr, size_t *outInherited = nullptr);
+                                 size_t *outLoaded = nullptr, size_t *outInherited = nullptr,
+                                 const EditorAssetSource *assets = nullptr);
     int ApplyConfigText(const std::string &text);
     EditorLevelApplyResult ApplyLevelDocument(const EditorLevelDocument &levelDoc,
                                               const std::string &levelKey);
@@ -167,7 +169,7 @@ public:
                                 const EditorRuntimeLogFn &log = {});
     int32_t TextureIndexByName(const std::string &name) const;
     int32_t ResolveOrLoadTexture(QrInstance instance, const EditorAssetSource &assets,
-                                 const std::string &name);
+                                 const std::string &name, bool createGpuPoolMaterial = true);
     QrMaterial SurfaceMaterial(const EditorSurface &surface, QrMaterial fallbackMaterial) const;
     EditorMaterialEmission MaterialEmissionOf(QrMaterial material) const;
     QrMaterial SurfaceMaterialWithOverride(QrInstance instance, const EditorAssetSource &assets,
@@ -351,7 +353,8 @@ private:
     int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
     void EnsureDecorationMaterial(const std::string &matName,
                                   const EditorMaterialsDocument *activeMaterialsDoc,
-                                  const EditorMaterialsDocument *baseMaterialsDoc);
+                                  const EditorMaterialsDocument *baseMaterialsDoc,
+                                  const EditorAssetSource *assets = nullptr);
     void RegisterDecorationModelAssets(const EditorPreviewModel &model,
                                        const StaticDecorationBatchContext &ctx);
     void PopulateDecorationAliasTexture(const EditorModelDecoration &dec,

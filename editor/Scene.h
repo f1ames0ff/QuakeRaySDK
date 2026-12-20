@@ -171,8 +171,12 @@ struct EditorTexture
     float surfaceLightColor[3] = { 1.0f, 1.0f, 1.0f };
     // Universal shader-stage metadata populated by engine adapters (Q3/RTCW .shader, etc.).
     std::string defaultBaseTexture;
+    std::string defaultNormalTexture;
+    std::string defaultHeightTexture;
+    std::string defaultGlossTexture;
     std::string defaultEmissiveTexture;
     std::string defaultOverlayTexture;
+    bool gpuPoolDeferred = false;
     size_t baseStageIndex = (std::numeric_limits<size_t>::max)();
     bool isNonTracedOverlay = false;
     bool twoSided = false;
@@ -760,6 +764,7 @@ struct EditorLaunchCommand
 struct EditorFormatAdapter
 {
     std::vector<std::string> extraArchiveExtensions;
+    std::vector<std::string> extraMapExtensions;
     std::vector<std::string> extraModelExtensions;
     std::vector<std::string> extraBaseGameDirs;
     std::vector<std::string> extraModConfigFiles;
@@ -788,6 +793,9 @@ struct EditorFormatAdapter
     bool (*loadExternalImageRgba)(const EditorAssetSource *assets, const std::string &requestedPath,
                                   std::vector<uint8_t> &outRgba, uint32_t &outWidth,
                                   uint32_t &outHeight, std::string &outResolvedPath) = nullptr;
+    bool (*populateMaterialDefaults)(const EditorAssetSource *assets,
+                                     const std::string &materialName,
+                                     EditorTexture &outDefaults) = nullptr;
 
     bool (*buildPlayLevelCommand)(const EditorPlayLevelRequest &request,
                                   EditorLaunchCommand &outCommand,

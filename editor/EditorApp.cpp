@@ -947,7 +947,13 @@ bool LoadNextEditorScene(const std::string &path, const EditorAssetSource &asset
     {
         ok = LoadEditorScene(path, palette, outScene, error, options);
     }
-    else if (FileExtensionLower(path) == ".bsp")
+    else if (FileExtensionLower(path) == ".bsp" ||
+             (GetEditorFormatAdapter() != nullptr &&
+              std::any_of(GetEditorFormatAdapter()->extraMapExtensions.begin(),
+                          GetEditorFormatAdapter()->extraMapExtensions.end(),
+                          [&path](const std::string &extraExt) {
+                              return LowercaseName(extraExt) == FileExtensionLower(path);
+                          })))
     {
         std::vector<uint8_t> bytes;
 
@@ -1318,7 +1324,7 @@ int32_t EditorApp::EnsureModelSkinMaterial(const std::string &skinName)
     }
 
     const int32_t idx = m_materials.Ensure(skinName);
-    EditorMaterialParams params;
+    EditorMaterialParams params = m_runtime.DefaultMaterialParamsFor(skinName, &m_assets);
     if (!m_materialsDocument.ReadMaterial(skinName, params))
     {
         m_baseMaterialsDocument.ReadMaterial(skinName, params);
@@ -1527,7 +1533,9 @@ QrMaterial EditorApp::ResolvePreviewMaterial(const std::string &skinName,
                                              const EditorMaterialParams &params,
                                              bool forceEnvBase)
 {
-    const auto resolve = [this](const std::string &n) { return ResolveOrLoadTexture(n); };
+    const auto resolve = [this](const std::string &n) {
+        return m_runtime.ResolveOrLoadTexture(m_instance, m_assets, n, false);
+    };
 
     const QrMaterial baked = m_previewMaterialBakes.Get(m_instance, skinName, params, m_scene,
                                                         m_textureMaterials, resolve, forceEnvBase);
@@ -1540,7 +1548,7 @@ QrMaterial EditorApp::ResolvePreviewMaterial(const std::string &skinName,
     int32_t index = ResolveOrLoadTexture(params.baseTexture);
     if (index < 0)
     {
-        index = TextureIndexByName(skinName);
+        index = m_runtime.ResolveOrLoadTexture(m_instance, m_assets, skinName, true);
     }
 
     if (index >= 0 && size_t(index) < m_textureMaterials.size() &&
@@ -3015,7 +3023,9 @@ void EditorApp::RebuildDirtyFlagsAfterUndo()
 {
     m_touchedMaterials = CollectDirtyMaterialNames(
         m_materials, m_baselineMaterials,
-        [this](const std::string &name) { return m_runtime.DefaultMaterialParamsFor(name); });
+        [this](const std::string &name) {
+            return m_runtime.DefaultMaterialParamsFor(name, &m_assets);
+        });
     const bool levelDirty = !m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint;
     const bool modelsDirty = !m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint;
     const bool emitterOverridesDirty = m_emitterLightOverrides != m_baselineEmitterOverrides;
@@ -10343,7 +10353,7 @@ void EditorApp::LoadMaterialsSession()
     size_t inherited = 0;
     m_runtime.ApplyMaterialsDocuments(m_materialsDocument,
                                       m_baseMaterialsPath.empty() ? nullptr : &m_baseMaterialsDocument,
-                                      &loaded, &inherited);
+                                      &loaded, &inherited, &m_assets);
 
     const std::string message = "session: " + m_sessionPaths.materials +
                                 (m_materialsDocument.Exists() ? " read, " : " absent, new file on apply, ") +
@@ -11436,7 +11446,8 @@ bool EditorApp::SaveMaterialsSession()
         const int32_t index = m_materials.IndexOf(name);
         if (index >= 0)
         {
-            const EditorMaterialParams sceneDefaults = m_runtime.DefaultMaterialParamsFor(name);
+            const EditorMaterialParams sceneDefaults =
+                m_runtime.DefaultMaterialParamsFor(name, &m_assets);
             const EditorMaterialParams &params = m_materials.At(size_t(index));
             EditorMaterialEntry entry;
             entry.name = name;
@@ -11445,6 +11456,14 @@ bool EditorApp::SaveMaterialsSession()
                 !sceneDefaults.emissiveTexture.empty() && params.emissiveTexture.empty();
             entry.clearDefaultEmissiveEnabled =
                 sceneDefaults.emissiveEnabled && !params.emissiveEnabled;
+            entry.clearDefaultNormals =
+                !sceneDefaults.normalTexture.empty() && params.normalTexture.empty();
+            entry.clearDefaultHeight =
+                !sceneDefaults.heightTexture.empty() && params.heightTexture.empty();
+            entry.clearDefaultGloss =
+                !sceneDefaults.glossTexture.empty() && params.glossTexture.empty();
+            entry.clearDefaultGlossEnabled =
+                sceneDefaults.glossEnabled && !params.glossEnabled;
             entry.clearDefaultMirror = sceneDefaults.mirror && !params.mirror;
             entries.push_back(std::move(entry));
         }

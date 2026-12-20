@@ -1097,37 +1097,60 @@ void EditorSceneRuntime::ApplySceneRenderDefaults()
     settings.godRays = false;
 }
 
-EditorMaterialParams EditorSceneRuntime::DefaultMaterialParamsFor(const std::string &name) const
+EditorMaterialParams EditorSceneRuntime::DefaultMaterialParamsFor(
+    const std::string &name, const EditorAssetSource *assets) const
 {
     EditorMaterialParams params;
-    if (!scene.usesExternalLightingModel)
+    EditorTexture adapterDefaults;
+    const EditorTexture *tex = FindEditorSceneTextureByName(scene, name);
+    if (tex == nullptr && assets != nullptr)
+    {
+        if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+            adapter != nullptr && adapter->populateMaterialDefaults != nullptr &&
+            adapter->populateMaterialDefaults(assets, name, adapterDefaults))
+        {
+            tex = &adapterDefaults;
+        }
+    }
+    if (tex == nullptr)
     {
         return params;
     }
 
-    const EditorTexture *tex = FindEditorSceneTextureByName(scene, name);
-    if (tex != nullptr)
+    if (tex->isMirrorShader)
     {
-        if (tex->isMirrorShader)
-        {
-            params.mirror = true;
-        }
-        if (!tex->defaultEmissiveTexture.empty())
-        {
-            params.emissiveTexture = tex->defaultEmissiveTexture;
-            params.emissiveEnabled = true;
-        }
-        if (tex->isEmissiveShader || !tex->fullbright.empty())
-        {
-            params.emissiveEnabled = true;
-        }
+        params.mirror = true;
+    }
+    if (!tex->defaultNormalTexture.empty())
+    {
+        params.normalTexture = tex->defaultNormalTexture;
+        params.bumpScale = 1.0f;
+    }
+    if (!tex->defaultHeightTexture.empty())
+    {
+        params.heightTexture = tex->defaultHeightTexture;
+    }
+    if (!tex->defaultGlossTexture.empty())
+    {
+        params.glossTexture = tex->defaultGlossTexture;
+        params.glossEnabled = true;
+    }
+    if (!tex->defaultEmissiveTexture.empty())
+    {
+        params.emissiveTexture = tex->defaultEmissiveTexture;
+        params.emissiveEnabled = true;
+    }
+    if (scene.usesExternalLightingModel && (tex->isEmissiveShader || !tex->fullbright.empty()))
+    {
+        params.emissiveEnabled = true;
     }
     return params;
 }
 
 void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &activeDoc,
                                                  const EditorMaterialsDocument *baseDoc,
-                                                 size_t *outLoaded, size_t *outInherited)
+                                                 size_t *outLoaded, size_t *outInherited,
+                                                 const EditorAssetSource *assets)
 {
     m_dynamicMaterialCache.clear();
     BuildDocumentNameIndex(&activeDoc, m_activeDocIndex.exact, m_activeDocIndex.stem);
@@ -1138,7 +1161,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
     for (size_t i = 0; i < materials.Count(); i++)
     {
         const std::string &name = materials.NameAt(i);
-        EditorMaterialParams params = DefaultMaterialParamsFor(name);
+        EditorMaterialParams params = DefaultMaterialParamsFor(name, assets);
         if (activeDoc.ReadMaterial(name, params))
         {
             loaded++;
@@ -1285,6 +1308,56 @@ void EditorSceneRuntime::ReapplyGeneratedLights()
     }
 }
 
+namespace
+{
+
+void PackEmbeddedRmaMasks(const EditorTexture &texture, size_t pixels, std::vector<uint8_t> &rme)
+{
+    for (size_t p = 0; p < pixels; p++)
+    {
+        if (texture.roughnessMask.size() == pixels)
+        {
+            rme[p * 4u + 0u] = texture.roughnessMask[p];
+        }
+        if (texture.metallicMask.size() == pixels)
+        {
+            rme[p * 4u + 1u] = texture.metallicMask[p];
+        }
+    }
+}
+
+void BuildPoolMaterialRme(const EditorTexture &texture, size_t pixels,
+                          EditorMaterialEmission &outEmission, std::vector<uint8_t> &rme,
+                          const void *&outRmePtr)
+{
+    const bool packEmbeddedMasks = texture.defaultGlossTexture.empty();
+    if (texture.fullbright.size() == pixels)
+    {
+        BuildFullbrightRmeAndEmission(texture, rme, outEmission);
+        if (packEmbeddedMasks)
+        {
+            PackEmbeddedRmaMasks(texture, pixels, rme);
+        }
+        outRmePtr = rme.data();
+        return;
+    }
+    if (!packEmbeddedMasks ||
+        (texture.roughnessMask.size() != pixels && texture.metallicMask.size() != pixels))
+    {
+        return;
+    }
+    const uint8_t defaultRough = uint8_t(kEditorDefaultRoughness * 255.0f);
+    rme.resize(pixels * 4u, 0u);
+    for (size_t p = 0; p < pixels; p++)
+    {
+        rme[p * 4u + 0u] = defaultRough;
+    }
+    PackEmbeddedRmaMasks(texture, pixels, rme);
+    outRmePtr = rme.data();
+}
+
+} // namespace
+
 bool EditorSceneRuntime::CreatePoolMaterial(QrInstance instance, const EditorTexture &texture,
                                             QrMaterial &outMaterial,
                                             EditorMaterialEmission &outEmission)
@@ -1306,36 +1379,8 @@ bool EditorSceneRuntime::CreatePoolMaterial(QrInstance instance, const EditorTex
     info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
 
     std::vector<uint8_t> rme;
-    if (texture.fullbright.size() == pixels)
-    {
-        BuildFullbrightRmeAndEmission(texture, rme, outEmission);
-        for (size_t p = 0; p < pixels; p++)
-        {
-            if (texture.roughnessMask.size() == pixels)
-            {
-                rme[p * 4u + 0u] = texture.roughnessMask[p];
-            }
-            if (texture.metallicMask.size() == pixels)
-            {
-                rme[p * 4u + 1u] = texture.metallicMask[p];
-            }
-        }
-        info.textures.pDataRoughnessMetallicEmission = rme.data();
-    }
-    else if (texture.roughnessMask.size() == pixels || texture.metallicMask.size() == pixels)
-    {
-        const uint8_t defaultRough = uint8_t(kEditorDefaultRoughness * 255.0f);
-        rme.resize(pixels * 4u);
-        for (size_t p = 0; p < pixels; p++)
-        {
-            rme[p * 4u + 0u] =
-                texture.roughnessMask.size() == pixels ? texture.roughnessMask[p] : defaultRough;
-            rme[p * 4u + 1u] = texture.metallicMask.size() == pixels ? texture.metallicMask[p] : 0u;
-            rme[p * 4u + 2u] = 0u;
-            rme[p * 4u + 3u] = 0u;
-        }
-        info.textures.pDataRoughnessMetallicEmission = rme.data();
-    }
+    BuildPoolMaterialRme(texture, pixels, outEmission, rme,
+                         info.textures.pDataRoughnessMetallicEmission);
 
     return qrCreateMaterial(instance, &info, &outMaterial) == QR_SUCCESS;
 }
@@ -1363,6 +1408,10 @@ uint32_t EditorSceneRuntime::PopulatePoolMaterials(QrInstance instance)
     uint32_t created = 0;
     for (size_t i = 0; i < scene.textures.size(); i++)
     {
+        if (scene.textures[i].gpuPoolDeferred)
+        {
+            continue;
+        }
         if (CreatePoolMaterial(instance, scene.textures[i], textureMaterials[i],
                                textureEmissions[i]))
         {
@@ -1450,9 +1499,54 @@ int32_t EditorSceneRuntime::TextureIndexByName(const std::string &name) const
     return FindTextureIndexByKey(textureIndexByName, key);
 }
 
+namespace
+{
+
+void MaterializeDeferredPoolSlot(QrInstance instance, size_t index, EditorScene &scene,
+                                 std::vector<QrMaterial> &textureMaterials,
+                                 std::vector<EditorMaterialEmission> &textureEmissions)
+{
+    if (instance == nullptr || index >= scene.textures.size() ||
+        index >= textureMaterials.size() || textureMaterials[index] != QR_NO_MATERIAL)
+    {
+        return;
+    }
+    EditorTexture &texture = scene.textures[index];
+    QrMaterial material = QR_NO_MATERIAL;
+    EditorMaterialEmission emission;
+    if (EditorSceneRuntime::CreatePoolMaterial(instance, texture, material, emission))
+    {
+        textureMaterials[index] = material;
+        if (index < textureEmissions.size())
+        {
+            textureEmissions[index] = emission;
+        }
+        texture.gpuPoolDeferred = false;
+    }
+}
+
+void RegisterExternalTextureAliases(const std::string &key, int32_t newIndex,
+                                    std::unordered_map<std::string, int32_t> &indexByName)
+{
+    indexByName.emplace(key, newIndex);
+    static constexpr const char kPrefix[] = "textures/";
+    if (key.rfind(kPrefix, 0) == 0)
+    {
+        indexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
+    }
+    const std::string stem = StripEditorImageExtension(key);
+    if (!stem.empty())
+    {
+        indexByName.emplace(stem, newIndex);
+    }
+}
+
+} // namespace
+
 int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
                                                  const EditorAssetSource &assets,
-                                                 const std::string &name)
+                                                 const std::string &name,
+                                                 bool createGpuPoolMaterial)
 {
     const std::string key = NormalizeEditorAssetPath(name);
     if (key.empty() || key == "none")
@@ -1461,6 +1555,11 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     }
     if (const int32_t existing = TextureIndexByName(key); existing >= 0)
     {
+        if (createGpuPoolMaterial)
+        {
+            MaterializeDeferredPoolSlot(instance, size_t(existing), scene, textureMaterials,
+                                        textureEmissions);
+        }
         return existing;
     }
     if (missingExternalTextures.count(key) != 0u)
@@ -1484,28 +1583,18 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     texture.height = height;
     texture.rgba = std::move(rgba);
     texture.isExternal = true;
+    texture.gpuPoolDeferred = !createGpuPoolMaterial;
     scene.textures.push_back(std::move(texture));
 
     QrMaterial material = QR_NO_MATERIAL;
     EditorMaterialEmission emission;
-    if (instance != nullptr)
+    if (instance != nullptr && createGpuPoolMaterial)
     {
         CreatePoolMaterial(instance, scene.textures.back(), material, emission);
     }
     textureMaterials.push_back(material);
     textureEmissions.push_back(emission);
-    textureIndexByName.emplace(key, newIndex);
-
-    static constexpr const char kPrefix[] = "textures/";
-    if (key.rfind(kPrefix, 0) == 0)
-    {
-        textureIndexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
-    }
-    const std::string stem = StripEditorImageExtension(key);
-    if (!stem.empty())
-    {
-        textureIndexByName.emplace(stem, newIndex);
-    }
+    RegisterExternalTextureAliases(key, newIndex, textureIndexByName);
     return newIndex;
 }
 
@@ -1554,7 +1643,7 @@ QrMaterial EditorSceneRuntime::SurfaceMaterialWithOverride(QrInstance instance,
 {
     const std::string &effectiveName = materials.EffectiveNameFor(surface);
     const auto resolve = [&](const std::string &name) {
-        return ResolveOrLoadTexture(instance, assets, name);
+        return ResolveOrLoadTexture(instance, assets, name, false);
     };
 
     const QrMaterial baked =
@@ -1568,11 +1657,21 @@ QrMaterial EditorSceneRuntime::SurfaceMaterialWithOverride(QrInstance instance,
     if (index < 0 && !effectiveName.empty() && effectiveName != surface.textureName)
     {
         index = TextureIndexByName(effectiveName);
+        if (index >= 0 && size_t(index) < scene.textures.size() &&
+            scene.textures[size_t(index)].gpuPoolDeferred)
+        {
+            ResolveOrLoadTexture(instance, assets, effectiveName, true);
+        }
     }
     if (index >= 0 && size_t(index) < textureMaterials.size() &&
         textureMaterials[size_t(index)] != QR_NO_MATERIAL)
     {
         return textureMaterials[size_t(index)];
+    }
+    if (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size() &&
+        scene.textures[size_t(surface.texture)].gpuPoolDeferred)
+    {
+        ResolveOrLoadTexture(instance, assets, scene.textures[size_t(surface.texture)].name, true);
     }
     return SurfaceMaterial(surface, fallbackMaterial);
 }
@@ -1595,7 +1694,7 @@ void EditorSceneRuntime::ResolveUnbakedDynamicMaterial(QrInstance instance,
     }
     else
     {
-        albedoIdx = TextureIndexByName(shaderName);
+        albedoIdx = ResolveOrLoadTexture(instance, assets, shaderName, true);
     }
 
     const EditorTexture *albedoTex =
@@ -1643,7 +1742,7 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     }
     else
     {
-        result.params = DefaultMaterialParamsFor(shaderName);
+        result.params = DefaultMaterialParamsFor(shaderName, &assets);
         if (ReadDocumentMaterialNormalized(activeDoc, m_activeDocIndex.exact,
                                            m_activeDocIndex.stem, shaderName, result.params) ||
             ReadDocumentMaterialNormalized(baseDoc, m_baseDocIndex.exact, m_baseDocIndex.stem,
@@ -1658,7 +1757,7 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     result.emitRayOnly = !(settings.truelight > 0.0f && settings.modelLights && explicitDtal);
 
     const auto resolve = [&](const std::string &texName) {
-        return ResolveOrLoadTexture(instance, assets, texName);
+        return ResolveOrLoadTexture(instance, assets, texName, false);
     };
     const QrMaterial baked = dynamicMaterialBakes.Get(instance, shaderName, result.params, scene,
                                                       textureMaterials, resolve, forceEnvBase);
@@ -5022,7 +5121,7 @@ int32_t EditorSceneRuntime::EnsureDecorationTexture(QrInstance instance, const E
 
 void EditorSceneRuntime::EnsureDecorationMaterial(
     const std::string &matName, const EditorMaterialsDocument *activeMaterialsDoc,
-    const EditorMaterialsDocument *baseMaterialsDoc)
+    const EditorMaterialsDocument *baseMaterialsDoc, const EditorAssetSource *assets)
 {
     if (matName.empty() || materials.IndexOf(matName) >= 0)
     {
@@ -5030,7 +5129,7 @@ void EditorSceneRuntime::EnsureDecorationMaterial(
     }
 
     const int32_t idx = materials.Ensure(matName);
-    EditorMaterialParams params = DefaultMaterialParamsFor(matName);
+    EditorMaterialParams params = DefaultMaterialParamsFor(matName, assets);
     const bool foundActive =
         ReadDocumentMaterialNormalized(activeMaterialsDoc, m_activeDocIndex.exact,
                                        m_activeDocIndex.stem, matName, params) ||
@@ -5050,12 +5149,14 @@ void EditorSceneRuntime::RegisterDecorationModelAssets(const EditorPreviewModel 
     for (const EditorTexture &skin : model.skins)
     {
         EnsureDecorationTexture(ctx.instance, skin);
-        EnsureDecorationMaterial(skin.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+        EnsureDecorationMaterial(skin.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc,
+                                 ctx.assets);
     }
     for (const EditorTexture &tex : model.surfaceTextures)
     {
         EnsureDecorationTexture(ctx.instance, tex);
-        EnsureDecorationMaterial(tex.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+        EnsureDecorationMaterial(tex.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc,
+                                 ctx.assets);
     }
     for (const EditorPreviewModelSkinPreset &preset : model.skinPresets)
     {
@@ -5063,7 +5164,8 @@ void EditorSceneRuntime::RegisterDecorationModelAssets(const EditorPreviewModel 
         {
             if (!kv.second.empty())
             {
-                EnsureDecorationMaterial(kv.second, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+                EnsureDecorationMaterial(kv.second, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc,
+                                         ctx.assets);
             }
         }
     }
@@ -5084,7 +5186,8 @@ void EditorSceneRuntime::PopulateDecorationAliasTexture(const EditorModelDecorat
             {
                 continue;
             }
-            EnsureDecorationMaterial(secMat, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+            EnsureDecorationMaterial(secMat, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc,
+                                     ctx.assets);
             if (alias.textureName.empty() &&
                 model.hiddenMaterials.count(LowerAsciiRuntime(secMat)) == 0u)
             {
@@ -5301,7 +5404,7 @@ QrMaterial EditorSceneRuntime::ResolveDynamicDecorationMaterial(
     }
 
     const auto resolve = [&](const std::string &texName) {
-        return ResolveOrLoadTexture(instance, assets, texName);
+        return ResolveOrLoadTexture(instance, assets, texName, false);
     };
     const QrMaterial baked = dynamicMaterialBakes.Get(instance, matName, params, scene,
                                                       textureMaterials, resolve, forceEnvBase);
@@ -5313,7 +5416,7 @@ QrMaterial EditorSceneRuntime::ResolveDynamicDecorationMaterial(
     int32_t index = ResolveOrLoadTexture(instance, assets, params.baseTexture);
     if (index < 0 && !matName.empty())
     {
-        index = TextureIndexByName(matName);
+        index = ResolveOrLoadTexture(instance, assets, matName, true);
     }
     if (index >= 0 && size_t(index) < textureMaterials.size() &&
         textureMaterials[size_t(index)] != QR_NO_MATERIAL)
@@ -5846,27 +5949,44 @@ bool EditorSceneRuntime::ShouldSkipMergedOverlayProxySurface(const EditorSurface
                                                   wantShader);
 }
 
+namespace
+{
+
+int32_t ResolveFirstCandidateTexture(const std::function<int32_t(const std::string &)> &resolve,
+                                     const std::string &baseTexture, const std::string &matName,
+                                     const std::string &fallbackImage, std::string &outResolvedName)
+{
+    const std::string *candidates[3] = { &baseTexture, &matName, &fallbackImage };
+    for (const std::string *candidate : candidates)
+    {
+        if (candidate->empty())
+        {
+            continue;
+        }
+        const int32_t idx = resolve(*candidate);
+        if (idx >= 0)
+        {
+            outResolvedName = *candidate;
+            return idx;
+        }
+    }
+    outResolvedName.clear();
+    return -1;
+}
+
+} // namespace
+
 QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
     QrInstance instance, const EditorAssetSource &assets, const std::string &matName,
     const std::string &fallbackImage, const EditorMaterialParams &params, int32_t &outTexIdx)
 {
     const auto resolve = [&](const std::string &texName) {
-        return ResolveOrLoadTexture(instance, assets, texName);
+        return ResolveOrLoadTexture(instance, assets, texName, false);
     };
 
-    outTexIdx = -1;
-    if (!params.baseTexture.empty())
-    {
-        outTexIdx = resolve(params.baseTexture);
-    }
-    if (outTexIdx < 0 && !matName.empty())
-    {
-        outTexIdx = resolve(matName);
-    }
-    if (outTexIdx < 0 && !fallbackImage.empty())
-    {
-        outTexIdx = resolve(fallbackImage);
-    }
+    std::string resolvedName;
+    outTexIdx = ResolveFirstCandidateTexture(resolve, params.baseTexture, matName, fallbackImage,
+                                             resolvedName);
 
     QrMaterial mat =
         materialBakes.Get(instance, matName, params, scene, textureMaterials, resolve);
@@ -5874,11 +5994,16 @@ QrMaterial EditorSceneRuntime::ResolvePromotedTracedMaterial(
     {
         mat = materialBakes.Get(instance, fallbackImage, params, scene, textureMaterials, resolve);
     }
-    if (mat == QR_NO_MATERIAL && outTexIdx >= 0 && size_t(outTexIdx) < textureMaterials.size())
+    if (mat != QR_NO_MATERIAL || outTexIdx < 0)
     {
-        mat = textureMaterials[size_t(outTexIdx)];
+        return mat;
     }
-    return mat;
+    if (!resolvedName.empty())
+    {
+        ResolveOrLoadTexture(instance, assets, resolvedName, true);
+    }
+    return size_t(outTexIdx) < textureMaterials.size() ? textureMaterials[size_t(outTexIdx)]
+                                                       : QR_NO_MATERIAL;
 }
 
 namespace
@@ -5996,7 +6121,8 @@ void EditorSceneRuntime::UploadPromotedSingleMapOverlay(QrInstance instance,
 
     const int32_t matIdx = materials.IndexOf(surf.shaderName);
     const EditorMaterialParams params =
-        (matIdx >= 0) ? materials.At(size_t(matIdx)) : DefaultMaterialParamsFor(surf.shaderName);
+        (matIdx >= 0) ? materials.At(size_t(matIdx))
+                      : DefaultMaterialParamsFor(surf.shaderName, &assets);
     if (!params.enabled)
     {
         return;
@@ -6056,7 +6182,8 @@ void EditorSceneRuntime::UploadPromotedSingleAuthoredDecal(QrInstance instance,
 
     const int32_t matIdx = materials.IndexOf(decal.texture);
     const EditorMaterialParams params =
-        (matIdx >= 0) ? materials.At(size_t(matIdx)) : DefaultMaterialParamsFor(decal.texture);
+        (matIdx >= 0) ? materials.At(size_t(matIdx))
+                      : DefaultMaterialParamsFor(decal.texture, &assets);
     if (!params.enabled)
     {
         return;
@@ -6115,7 +6242,8 @@ void EditorSceneRuntime::UploadPromotedOverlayGeometries(QrInstance instance,
                 const int32_t matIdx = materials.IndexOf(surf.shaderName);
                 const EditorMaterialParams matParams = (matIdx >= 0)
                                                            ? materials.At(size_t(matIdx))
-                                                           : DefaultMaterialParamsFor(surf.shaderName);
+                                                           : DefaultMaterialParamsFor(
+                                                                 surf.shaderName, &assets);
                 const bool matPromotes = EditorMaterialPromotesOverlayToTraced(matParams);
                 if (matPromotes)
                 {
