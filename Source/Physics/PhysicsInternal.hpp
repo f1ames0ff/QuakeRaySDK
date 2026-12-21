@@ -199,6 +199,28 @@ uint32_t           ChunksInternal_CountActive (uint32_t *out_sleeping);
 void               ChunksInternal_ApplyBlast (const float pos_qu[3], float radius_qu, float damage);
 int                ChunksInternal_SpawnPiece (const ChunkSpawnReq &req);
 
+struct DebugColliderCollector
+{
+	qr_physics_debug_collider_t *colliders = nullptr;
+	uint32_t                     max_colliders = 0u;
+	uint32_t                     total_colliders = 0u;
+	qr_physics_debug_segment_t  *hull_edges = nullptr;
+	uint32_t                     max_hull_edges = 0u;
+	uint32_t                     total_hull_edges = 0u;
+};
+
+void DebugCollector_AddCollider (DebugColliderCollector &col, const qr_physics_debug_collider_t &desc);
+void DebugCollector_EmitSegment (DebugColliderCollector &col, const float p0_qu[3], const float p1_qu[3]);
+void DebugCollector_AddShapeHullEdges (DebugColliderCollector &col, qr_physics_debug_collider_t &desc,
+                                       const JPH::Shape *shape, const JPH::RMat44 &com_xf,
+                                       const JPH::Vec3 &local_shift_m, float units_per_meter);
+void DebugCollector_SetBoundsFromAABox (const JPH::AABox &box_m, float units_per_meter,
+                                        qr_physics_debug_collider_t &out);
+
+void WorldInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
+void RagdollInternal_CollectDebugColliders (DebugColliderCollector &out);
+void ChunksInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
+
 } // namespace qr_phys
 
 #endif // QR_PHYSICS_INTERNAL_HPP

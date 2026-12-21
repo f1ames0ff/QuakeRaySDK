@@ -55,11 +55,12 @@ enum EditorGuiBlockAction : uint32_t
     kEditorGuiActionRemove = 1 << 2,
 };
 
-// Callback interface for searchable filtered combos (label lookup + optional display badge).
+// Callback interface for searchable filtered combos and lists (label lookup + optional fast filter text).
 struct EditorGuiComboModel
 {
     int32_t count = 0;
     std::function<const char *(int32_t)> labelAt;
+    std::function<const char *(int32_t)> filterTextAt;
 };
 
 // Applies the dark translucent QuakeRay visual theme and scales metrics for HiDPI displays.
@@ -70,6 +71,9 @@ float EditorGuiScale();
 
 // Returns the DPI-scaled square size for icon action buttons matching widget frame height.
 float EditorGuiIconButtonSize();
+
+// Draws a DPI-scaled square icon button with a vector camera glyph (for viewport screenshots).
+bool EditorGuiCameraButton(const char *id, const char *tooltip = nullptr, bool enabled = true);
 
 // Computes a button width guaranteed to fit `label` with symmetric horizontal padding.
 float EditorGuiFitButtonWidth(const char *label, float minUnscaledWidth = 0.0f);
@@ -145,6 +149,11 @@ bool EditorGuiCombo(const char *id, int32_t *selected, const char *const *items,
 // Draws a two-column searchable combo popup row keyed by field catalog ID, backed by `model`.
 bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
                             const EditorGuiRowOpts &opts = {});
+
+// Draws a searchable, virtually-scrolled clickable list box keyed by field catalog ID,
+// sized vertically to fit at least `minVisibleItems` rows.
+bool EditorGuiListFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
+                           int32_t minVisibleItems = 10, const EditorGuiRowOpts &opts = {});
 
 // Draws a two-column single-line text input row keyed by field catalog ID, with optional reset icon.
 bool EditorGuiTextInput(const char *id, std::string &text, size_t maxLength = 256,

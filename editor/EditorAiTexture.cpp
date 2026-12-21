@@ -512,6 +512,34 @@ bool ParsePbrHeightParamsObj(JsonCursor &c, EditorAiPbrHeightParams &out)
     });
 }
 
+bool ParsePbrNormalDirectField(const std::string &k, JsonCursor &c, EditorAiPbrNormalParams &out,
+                               bool &outHandled)
+{
+    outHandled = true;
+    if (k == "micro_detail" && ParseJsonFloat(c, out.microDetail))
+    {
+        out.microDetail = std::clamp(out.microDetail, 0.0f, 0.5f);
+        return true;
+    }
+    if (k == "strength" && ParseJsonFloat(c, out.strength))
+    {
+        out.strength = std::clamp(out.strength, 0.2f, 3.0f);
+        return true;
+    }
+    if (k == "direct_smooth" && ParseJsonFloat(c, out.directSmooth))
+    {
+        out.directSmooth = std::clamp(out.directSmooth, 0.0f, 1.0f);
+        return true;
+    }
+    if (k == "direct_micro_detail" && ParseJsonFloat(c, out.directMicroDetail))
+    {
+        out.directMicroDetail = std::clamp(out.directMicroDetail, 0.0f, 0.5f);
+        return true;
+    }
+    outHandled = false;
+    return true;
+}
+
 bool ParsePbrNormalParamsObj(JsonCursor &c, EditorAiPbrNormalParams &out)
 {
     return ParseJsonObjectFields(c, [&](const std::string &k) {
@@ -534,16 +562,10 @@ bool ParsePbrNormalParamsObj(JsonCursor &c, EditorAiPbrNormalParams &out)
             out.intensityBlend = std::clamp(out.intensityBlend, 0.0f, 0.6f);
             return true;
         }
-        if (k == "strength" && ParseJsonFloat(c, out.strength))
-        {
-            out.strength = std::clamp(out.strength, 0.2f, 3.0f);
-            return true;
-        }
-        if (k == "micro_detail" && ParseJsonFloat(c, out.microDetail))
-        {
-            out.microDetail = std::clamp(out.microDetail, 0.0f, 0.5f);
-            return true;
-        }
+        bool handled = false;
+        const bool ok = ParsePbrNormalDirectField(k, c, out, handled);
+        if (handled)
+            return ok;
         if (ParseToneParamsField(k, c, out.tone))
             return true;
         return SkipJsonValue(c);
@@ -586,6 +608,12 @@ bool ParseDialogParamsScalarField(const std::string &k, JsonCursor &c,
     outHandled = true;
     if (k == "prompt")
         return ParseJsonString(c, out.prompt);
+    if (k == "height_prompt")
+        return ParseJsonString(c, out.heightPrompt);
+    if (k == "normal_prompt")
+        return ParseJsonString(c, out.normalPrompt);
+    if (k == "gloss_prompt")
+        return ParseJsonString(c, out.glossPrompt);
     if (k == "preset_id")
         return ParseJsonString(c, out.presetId);
     if (k == "texture_style")
@@ -616,6 +644,9 @@ bool ParseDialogParamsScalarField(const std::string &k, JsonCursor &c,
         { "pbr_seamless", &out.pbrSeamless },
         { "pbr_use_upscaled", &out.pbrUseUpscaled },
         { "pbr_use_delit", &out.pbrUseDelit },
+        { "pbr_generate_height", &out.pbrGenerateHeight },
+        { "pbr_generate_normals", &out.pbrGenerateNormals },
+        { "pbr_generate_gloss", &out.pbrGenerateGloss },
     };
     for (const BoolField &bf : kBoolFields)
     {
@@ -768,6 +799,12 @@ void AppendDialogParamsJson(std::string &json, const EditorAiDialogSavedParams &
     json += "  \"dialog_params\": {\n";
     json += "    \"prompt\": ";
     AppendEscapedEditorJsonString(json, dp.prompt);
+    json += ",\n    \"height_prompt\": ";
+    AppendEscapedEditorJsonString(json, dp.heightPrompt);
+    json += ",\n    \"normal_prompt\": ";
+    AppendEscapedEditorJsonString(json, dp.normalPrompt);
+    json += ",\n    \"gloss_prompt\": ";
+    AppendEscapedEditorJsonString(json, dp.glossPrompt);
     json += ",\n    \"preset_id\": ";
     AppendEscapedEditorJsonString(json, dp.presetId);
     json += ",\n    \"texture_style\": ";
@@ -782,6 +819,12 @@ void AppendDialogParamsJson(std::string &json, const EditorAiDialogSavedParams &
     AppendJsonBool(json, dp.pbrUseUpscaled);
     json += ",\n    \"pbr_use_delit\": ";
     AppendJsonBool(json, dp.pbrUseDelit);
+    json += ",\n    \"pbr_generate_height\": ";
+    AppendJsonBool(json, dp.pbrGenerateHeight);
+    json += ",\n    \"pbr_generate_normals\": ";
+    AppendJsonBool(json, dp.pbrGenerateNormals);
+    json += ",\n    \"pbr_generate_gloss\": ";
+    AppendJsonBool(json, dp.pbrGenerateGloss);
     json += ",\n    \"upscale\": { \"output_scale\": " + std::to_string(dp.upscale.outputScale) +
             ", \"strength\": ";
     AppendJsonFloat(json, dp.upscale.strength);
@@ -819,6 +862,10 @@ void AppendDialogParamsJson(std::string &json, const EditorAiDialogSavedParams &
     AppendJsonFloat(json, dp.pbrNormal.strength);
     json += ", \"micro_detail\": ";
     AppendJsonFloat(json, dp.pbrNormal.microDetail);
+    json += ", \"direct_smooth\": ";
+    AppendJsonFloat(json, dp.pbrNormal.directSmooth);
+    json += ", \"direct_micro_detail\": ";
+    AppendJsonFloat(json, dp.pbrNormal.directMicroDetail);
     json += ", ";
     AppendToneFields(json, dp.pbrNormal.tone);
     json += " },\n    \"pbr_gloss\": { \"invert\": ";
@@ -4174,6 +4221,7 @@ EditorAiInferenceResult RunLocalGgufInference(const EditorAiInferenceRequest &no
                                               const std::atomic<bool> *cancelRequested)
 {
     EditorAiInferenceResult res;
+    res.mapKind = normReq.mapKind;
     std::filesystem::path workerExe;
     std::filesystem::path modelPath;
     if (!ResolveAiWorkerAndModelPaths(normReq, workerExe, modelPath, res.errorMessage))
@@ -4212,6 +4260,7 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
                                                     const std::atomic<bool> *cancelRequested)
 {
     EditorAiInferenceResult res;
+    res.mapKind = req.mapKind;
     const bool allowEmptyDiffuse =
         (EditorAiProviderSupportsGenerationWithoutReference(req.provider) &&
          req.mapKind == EditorAiMapKind::Upscale && !req.useReference);
@@ -4414,6 +4463,171 @@ void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_
             ComputeScharrSlopeAt(fieldView, x, y, dhdx, dhdy);
             WriteNormalizedNormalPixel(-dhdx * scale, ySign * dhdy * scale, 1.0f,
                                        outNormalRgba.data() + (size_t(y) * width + size_t(x)) * 4u);
+        }
+    }
+}
+
+namespace
+{
+void UnpackTangentNormalXy01(const std::vector<uint8_t> &rgba, size_t pixels,
+                              std::vector<float> &outNx01, std::vector<float> &outNy01)
+{
+    outNx01.resize(pixels);
+    outNy01.resize(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        const uint8_t *p = rgba.data() + i * 4u;
+        const float nx = (float(p[0]) - 128.0f) / 127.0f;
+        const float ny = (float(p[1]) - 128.0f) / 127.0f;
+        const float nz = std::max(0.05f, (float(p[2]) - 128.0f) / 127.0f);
+        const float invLen = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+        outNx01[i] = std::clamp(0.5f * (nx * invLen) + 0.5f, 0.0f, 1.0f);
+        outNy01[i] = std::clamp(0.5f * (ny * invLen) + 0.5f, 0.0f, 1.0f);
+    }
+}
+
+void ReconstructUnitNormalFromXy01(float nx01, float ny01, float &outNx, float &outNy,
+                                   float &outNz)
+{
+    float nx = 2.0f * nx01 - 1.0f;
+    float ny = 2.0f * ny01 - 1.0f;
+    const float lenSq = nx * nx + ny * ny;
+    if (lenSq > 0.98f)
+    {
+        const float s = std::sqrt(0.98f / lenSq);
+        nx *= s;
+        ny *= s;
+    }
+    const float nz = std::sqrt(std::max(0.02f, 1.0f - std::min(nx * nx + ny * ny, 0.98f)));
+    const float invLen = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+    outNx = nx * invLen;
+    outNy = ny * invLen;
+    outNz = nz * invLen;
+}
+
+void BuildDiffuseHighPassField(const std::vector<uint8_t> *diffuseRgba, uint32_t width,
+                               uint32_t height, float microDetail, bool wrapX, bool wrapY,
+                               std::vector<float> &outField)
+{
+    outField.clear();
+    const size_t pixels = size_t(width) * size_t(height);
+    if (diffuseRgba == nullptr || diffuseRgba->size() != pixels * 4u || !(microDetail > 1e-4f))
+    {
+        return;
+    }
+    std::vector<float> luma(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        luma[i] = RgbLuminance01((*diffuseRgba)[i * 4u + 0u], (*diffuseRgba)[i * 4u + 1u],
+                                 (*diffuseRgba)[i * 4u + 2u]);
+    }
+    std::vector<float> blurred;
+    BoxBlurScalarPassAxes(luma, width, height, 2, wrapX, wrapY, blurred);
+    outField.resize(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        outField[i] = microDetail * (luma[i] - blurred[i]);
+    }
+}
+} // namespace
+
+void SanitizeEditorTangentNormalMapAxes(const EditorAiNormalSanitizeInput &in,
+                                        std::vector<uint8_t> &outNormalRgba)
+{
+    outNormalRgba.clear();
+    const size_t srcPixels = size_t(in.srcWidth) * size_t(in.srcHeight);
+    const size_t dstPixels = size_t(in.dstWidth) * size_t(in.dstHeight);
+    if (in.srcWidth == 0u || in.srcHeight == 0u || in.dstWidth == 0u || in.dstHeight == 0u ||
+        in.srcRgba.size() != srcPixels * 4u)
+    {
+        return;
+    }
+
+    std::vector<uint8_t> resized;
+    ResizeEditorRgbaBilinear(in.srcRgba, in.srcWidth, in.srcHeight, in.dstWidth, in.dstHeight,
+                             resized);
+    if (resized.size() != dstPixels * 4u)
+    {
+        return;
+    }
+
+    std::vector<float> nx01;
+    std::vector<float> ny01;
+    UnpackTangentNormalXy01(resized, dstPixels, nx01, ny01);
+    if (in.seamless && (in.wrapX || in.wrapY))
+    {
+        HealEditorHeightPeriodicSeamsAxes(nx01, in.dstWidth, in.dstHeight, in.wrapX, in.wrapY);
+        HealEditorHeightPeriodicSeamsAxes(ny01, in.dstWidth, in.dstHeight, in.wrapX, in.wrapY);
+    }
+
+    outNormalRgba.resize(dstPixels * 4u);
+    for (size_t i = 0; i < dstPixels; i++)
+    {
+        float nx = 0.0f;
+        float ny = 0.0f;
+        float nz = 1.0f;
+        ReconstructUnitNormalFromXy01(nx01[i], ny01[i], nx, ny, nz);
+        WriteNormalizedNormalPixel(nx, ny, nz, outNormalRgba.data() + i * 4u);
+    }
+}
+
+void ApplyEditorNormalPostProcessAxes(const EditorAiNormalPostProcessInput &in,
+                                      std::vector<uint8_t> &outNormalRgba)
+{
+    outNormalRgba.clear();
+    const size_t pixels = size_t(in.width) * size_t(in.height);
+    if (in.width == 0u || in.height == 0u || in.rawNormalRgba.size() != pixels * 4u)
+    {
+        return;
+    }
+
+    std::vector<float> nx01;
+    std::vector<float> ny01;
+    UnpackTangentNormalXy01(in.rawNormalRgba, pixels, nx01, ny01);
+    if (in.params.directSmooth > 1e-4f)
+    {
+        std::vector<float> smX;
+        std::vector<float> smY;
+        ApplyEditorHeightBilateralSmoothAxes(nx01, in.width, in.height, in.params.directSmooth,
+                                             in.wrapX, in.wrapY, smX);
+        ApplyEditorHeightBilateralSmoothAxes(ny01, in.width, in.height, in.params.directSmooth,
+                                             in.wrapX, in.wrapY, smY);
+        nx01 = std::move(smX);
+        ny01 = std::move(smY);
+    }
+
+    std::vector<float> microField;
+    BuildDiffuseHighPassField(in.diffuseRgba, in.width, in.height, in.params.directMicroDetail,
+                              in.wrapX, in.wrapY, microField);
+    const bool hasMicro = (microField.size() == pixels);
+    const ScalarFieldView microView{ microField, in.width, in.height, in.wrapX, in.wrapY, nullptr };
+
+    const float strength = std::clamp(in.params.strength, 0.05f, 6.0f);
+    const float microScale = 4.0f * strength;
+    const float microXSign = in.params.invert ? 1.0f : -1.0f;
+    const float microYSign = (in.params.invertY != in.params.invert) ? 1.0f : -1.0f;
+
+    outNormalRgba.resize(pixels * 4u);
+    for (uint32_t y = 0u; y < in.height; y++)
+    {
+        for (uint32_t x = 0u; x < in.width; x++)
+        {
+            const size_t i = size_t(y) * in.width + x;
+            float nx = 0.0f;
+            float ny = 0.0f;
+            float nz = 1.0f;
+            ReconstructUnitNormalFromXy01(nx01[i], ny01[i], nx, ny, nz);
+            float sx = (nx / nz) * strength * (in.params.invert ? -1.0f : 1.0f);
+            float sy = (ny / nz) * strength * ((in.params.invert != in.params.invertY) ? -1.0f : 1.0f);
+            if (hasMicro)
+            {
+                float dhdx = 0.0f;
+                float dhdy = 0.0f;
+                ComputeScharrSlopeAt(microView, int(x), int(y), dhdx, dhdy);
+                sx += microXSign * dhdx * microScale;
+                sy += microYSign * dhdy * microScale;
+            }
+            WriteNormalizedNormalPixel(sx, sy, 1.0f, outNormalRgba.data() + i * 4u);
         }
     }
 }

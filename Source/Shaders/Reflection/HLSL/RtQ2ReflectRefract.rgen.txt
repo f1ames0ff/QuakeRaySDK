@@ -432,6 +432,8 @@ declared
 declared
 === constant_id 0
 uint32 = 0
+=== constant_id 1
+uint32 = 1
 === descriptor set 0 binding 0
 accelerationstructure
 === descriptor set 0 binding 0: storage class
@@ -464,10 +466,6 @@ image:2D:0:0:0:2:Rgba16f
 UniformConstant
 === descriptor set 1 binding 13: storage class
 UniformConstant
-=== descriptor set 1 binding 160
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 160: storage class
-UniformConstant
 === descriptor set 1 binding 19
 image:2D:0:0:0:2:Rgba32f
 === descriptor set 1 binding 19: storage class
@@ -489,6 +487,10 @@ image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 238: storage class
 UniformConstant
 === descriptor set 1 binding 23: storage class
+UniformConstant
+=== descriptor set 1 binding 25
+image:2D:0:0:0:2:Rgba32ui
+=== descriptor set 1 binding 25: storage class
 UniformConstant
 === descriptor set 1 binding 26
 image:2D:0:0:0:2:Rgba16f

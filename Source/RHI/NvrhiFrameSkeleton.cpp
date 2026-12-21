@@ -3025,6 +3025,9 @@ void NvrhiFrameSkeleton::RecordReflRefrPass(nvrhi::ICommandList *pCommandList,
 
     EnsureWorldTonemappingBuffers(sky);
 
+    reflRefrPass->SetParticlesAndSmokeActive((pUniform->glassParticles != 0u) ||
+                                             (sky.volumetricSmokePuffCount > 0u));
+
     reflRefrPass->Render(pCommandList, frameIndex,
                          accelStructs != nullptr
                              ? accelStructs->GetParticleProxyBuffer(frameIndex)

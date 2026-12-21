@@ -2839,6 +2839,85 @@ void RagdollInternal_WakeInBox (const JPH::AABox &box)
 	}
 }
 
+void CollectSingleRagdollBodyCollider (const RagdollSlot &slot, size_t body_index, const JPH::BodyLockInterface &bli,
+                                       DebugColliderCollector &out)
+{
+	const JPH::BodyID bid = slot.ragdoll->GetBodyID (static_cast<int> (body_index));
+	if (bid.IsInvalid ())
+		return;
+	JPH::BodyLockRead lock (bli, bid);
+	if (!lock.Succeeded ())
+		return;
+
+	const JPH::Body  &body = lock.GetBody ();
+	const float       upm = UnitsPerMeter ();
+	JPH::RVec3        world_pos = body.GetPosition ();
+	JPH::Quat         world_rot = body.GetRotation ();
+	const JPH::Shape *leaf_shape = body.GetShape ();
+	if (leaf_shape && leaf_shape->GetSubType () == JPH::EShapeSubType::RotatedTranslated)
+	{
+		const auto *rt = static_cast<const JPH::RotatedTranslatedShape *> (leaf_shape);
+		world_pos = world_pos + world_rot * rt->GetPosition ();
+		world_rot = (world_rot * rt->GetRotation ()).Normalized ();
+		leaf_shape = rt->GetInnerShape ();
+	}
+
+	qr_physics_debug_collider_t desc {};
+	desc.category = QR_PHYS_DEBUG_CAT_RAGDOLL_PART;
+	if (slot.sleeping)
+		desc.flags |= QR_PHYS_DEBUG_FLAG_SLEEPING;
+	if (slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
+		desc.flags |= QR_PHYS_DEBUG_FLAG_WALL_PINNED;
+	desc.source_id = (static_cast<uint64_t> (static_cast<uint32_t> (slot.entnum)) << 16) |
+	                 static_cast<uint64_t> (body_index & 0xFFFFu);
+	DebugCollector_SetBoundsFromAABox (body.GetWorldSpaceBounds (), upm, desc);
+	desc.pos_qu[0] = static_cast<float> (world_pos.GetX ()) * upm;
+	desc.pos_qu[1] = static_cast<float> (world_pos.GetY ()) * upm;
+	desc.pos_qu[2] = static_cast<float> (world_pos.GetZ ()) * upm;
+	desc.rot_quat[0] = world_rot.GetX ();
+	desc.rot_quat[1] = world_rot.GetY ();
+	desc.rot_quat[2] = world_rot.GetZ ();
+	desc.rot_quat[3] = world_rot.GetW ();
+
+	if (leaf_shape && leaf_shape->GetSubType () == JPH::EShapeSubType::Capsule)
+	{
+		const auto *cap = static_cast<const JPH::CapsuleShape *> (leaf_shape);
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_CAPSULE;
+		desc.radius_qu = cap->GetRadius () * upm;
+		desc.half_height_qu = cap->GetHalfHeightOfCylinder () * upm;
+	}
+	else if (leaf_shape && leaf_shape->GetSubType () == JPH::EShapeSubType::Sphere)
+	{
+		const auto *sph = static_cast<const JPH::SphereShape *> (leaf_shape);
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_SPHERE;
+		desc.radius_qu = sph->GetRadius () * upm;
+	}
+	else
+	{
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_AABB;
+		for (int a = 0; a < 3; a++)
+			desc.half_extents_qu[a] = 0.5f * (desc.bounds_max_qu[a] - desc.bounds_min_qu[a]);
+	}
+	DebugCollector_AddCollider (out, desc);
+}
+
+void RagdollInternal_CollectDebugColliders (DebugColliderCollector &out)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+
+	const JPH::BodyLockInterface &bli = w.physics_system->GetBodyLockInterface ();
+	for (const auto &slot : g_slots)
+	{
+		if (!slot.active || !slot.ragdoll)
+			continue;
+		const size_t nb = slot.ragdoll->GetBodyCount ();
+		for (size_t i = 0u; i < nb; i++)
+			CollectSingleRagdollBodyCollider (slot, i, bli, out);
+	}
+}
+
 struct SpawnMeshBuildState
 {
 	qr_cut_piece_t body {};

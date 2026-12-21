@@ -4544,6 +4544,22 @@ void FinalizeAdapterBspLights(EditorScene &scene, const EditorSceneLoadOptions &
     scene.bspLightsMultiplayer = options.multiplayer;
 }
 
+void FinalizeAdapterSceneColliders(EditorScene &scene, const EditorSceneLoadOptions &options)
+{
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (adapter == nullptr || adapter->collectSceneColliders == nullptr)
+    {
+        return;
+    }
+
+    EditorAssetSource emptyAssets;
+    const EditorAssetSource &assets = (options.assets != nullptr) ? *options.assets : emptyAssets;
+    if (adapter->collectSceneColliders(scene, assets, scene.collisionColliders))
+    {
+        scene.hostOwnsMapPropColliders = true;
+    }
+}
+
 struct BspLightsExtractQuery
 {
     const std::vector<uint8_t> &bytes;
@@ -4628,6 +4644,7 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
             return false;
         }
         FinalizeAdapterBspLights(scene, options);
+        FinalizeAdapterSceneColliders(scene, options);
         return true;
     }
 
@@ -4679,6 +4696,7 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
     }
 
     UpdateSceneBounds(scene);
+    FinalizeAdapterSceneColliders(scene, options);
     return true;
 }
 
@@ -4702,7 +4720,12 @@ bool LoadEditorScene(const std::string &path, const uint8_t *palette768, EditorS
         return LoadEditorSceneBsp(path, palette768, scene, error, options);
     }
 
-    return LoadEditorSceneObj(path, scene, error);
+    if (!LoadEditorSceneObj(path, scene, error))
+    {
+        return false;
+    }
+    FinalizeAdapterSceneColliders(scene, options);
+    return true;
 }
 
 bool ExtractEditorSceneBspLightsMemory(const std::vector<uint8_t> &bytes,
@@ -4805,6 +4828,115 @@ bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource 
     return true;
 }
 
+namespace
+{
+
+void AccumulatePreviewVertexBounds(const std::vector<QrVertex> &verts, float minP[3], float maxP[3],
+                                   bool &hasVerts)
+{
+    for (const QrVertex &v : verts)
+    {
+        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+            !std::isfinite(v.position[2]))
+        {
+            continue;
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const float p = v.position[axis];
+            minP[axis] = hasVerts ? std::min(minP[axis], p) : p;
+            maxP[axis] = hasVerts ? std::max(maxP[axis], p) : p;
+        }
+        hasVerts = true;
+    }
+}
+
+void ShiftPreviewVerticesByOffset(std::vector<QrVertex> &verts, const float offset[3])
+{
+    for (QrVertex &v : verts)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            v.position[axis] -= offset[axis];
+        }
+    }
+}
+
+void NormalizePreviewPoseBounds(const std::unordered_set<std::string> &hiddenMaterials,
+                              std::vector<QrVertex> &vertices,
+                              std::vector<EditorPreviewModelSection> &sections, float center[3],
+                              float &radius)
+{
+    float minP[3] = {};
+    float maxP[3] = {};
+    bool hasVerts = false;
+    AccumulatePreviewVertexBounds(vertices, minP, maxP, hasVerts);
+
+    for (const EditorPreviewModelSection &sec : sections)
+    {
+        if (!sec.materialName.empty() &&
+            hiddenMaterials.count(Lowercase(sec.materialName)) != 0u)
+        {
+            continue;
+        }
+        AccumulatePreviewVertexBounds(sec.vertices, minP, maxP, hasVerts);
+    }
+
+    if (!hasVerts)
+    {
+        for (const EditorPreviewModelSection &sec : sections)
+        {
+            AccumulatePreviewVertexBounds(sec.vertices, minP, maxP, hasVerts);
+        }
+    }
+
+    if (!hasVerts)
+    {
+        return;
+    }
+
+    const float mid[3] = {
+        0.5f * (minP[0] + maxP[0]),
+        0.5f * (minP[1] + maxP[1]),
+        0.5f * (minP[2] + maxP[2]),
+    };
+    const float midSq = mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2];
+    if (midSq > 1.0e-6f)
+    {
+        ShiftPreviewVerticesByOffset(vertices, mid);
+        for (EditorPreviewModelSection &sec : sections)
+        {
+            ShiftPreviewVerticesByOffset(sec.vertices, mid);
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            center[axis] += mid[axis];
+        }
+    }
+
+    const float dx = maxP[0] - minP[0];
+    const float dy = maxP[1] - minP[1];
+    const float dz = maxP[2] - minP[2];
+    const float diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    radius = std::max(0.5f * diag, 0.5f);
+}
+
+void NormalizeAdapterPreviewModel(EditorPreviewModel &model)
+{
+    for (EditorPreviewModelFrame &frame : model.frames)
+    {
+        NormalizePreviewPoseBounds(model.hiddenMaterials, frame.vertices, frame.sections,
+                                   frame.center, frame.radius);
+        for (EditorPreviewModelGroupPose &gp : frame.groupPoses)
+        {
+            NormalizePreviewPoseBounds(model.hiddenMaterials, gp.vertices, gp.sections, gp.center,
+                                       gp.radius);
+        }
+    }
+}
+
+} // namespace
+
 bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
                             const uint8_t *palette768, EditorPreviewModel &outModel,
                             std::string &error)
@@ -4813,8 +4945,1199 @@ bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSourc
         adapter != nullptr && adapter->canLoadPreviewModel != nullptr &&
         adapter->loadPreviewModel != nullptr && adapter->canLoadPreviewModel(modelPath, assets))
     {
-        return adapter->loadPreviewModel(modelPath, assets, outModel, error);
+        if (!adapter->loadPreviewModel(modelPath, assets, outModel, error))
+        {
+            return false;
+        }
+        NormalizeAdapterPreviewModel(outModel);
+        return true;
     }
 
     return LoadEditorAliasModel(modelPath, assets, palette768, outModel, error);
+}
+
+namespace
+{
+
+std::string SurfTrimAscii(std::string_view sv)
+{
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r'))
+    {
+        start++;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1u] == ' ' || sv[end - 1u] == '\t' || sv[end - 1u] == '\r'))
+    {
+        end--;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+
+std::string SurfLowerAscii(std::string_view sv)
+{
+    std::string out(sv);
+    for (char &c : out)
+    {
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::string StripSurfYamlComment(std::string_view raw)
+{
+    std::string trimmed = SurfTrimAscii(raw);
+    if (trimmed.empty())
+    {
+        return {};
+    }
+    if (trimmed.front() == '"' || trimmed.front() == '\'')
+    {
+        const char quote = trimmed.front();
+        std::string out;
+        for (size_t i = 1u; i < trimmed.size(); i++)
+        {
+            if (quote == '"' && trimmed[i] == '\\' && i + 1u < trimmed.size())
+            {
+                out += trimmed[++i];
+                continue;
+            }
+            if (trimmed[i] == quote)
+            {
+                return out;
+            }
+            out += trimmed[i];
+        }
+        return out;
+    }
+    for (size_t i = 0; i < trimmed.size(); i++)
+    {
+        if (trimmed[i] == '#' && (i == 0u || trimmed[i - 1u] == ' ' || trimmed[i - 1u] == '\t'))
+        {
+            return SurfTrimAscii(std::string_view(trimmed).substr(0, i));
+        }
+    }
+    return trimmed;
+}
+
+std::string QuoteSurfYamlString(std::string_view s)
+{
+    std::string out = "\"";
+    out.reserve(s.size() + 4u);
+    for (char c : s)
+    {
+        if (c == '\\' || c == '"')
+        {
+            out += '\\';
+        }
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+
+bool ParseSurfYamlBool(std::string_view raw, bool fallback)
+{
+    const std::string low = SurfLowerAscii(StripSurfYamlComment(raw));
+    if (low == "true" || low == "1" || low == "yes")
+    {
+        return true;
+    }
+    if (low == "false" || low == "0" || low == "no")
+    {
+        return false;
+    }
+    return fallback;
+}
+
+float ParseSurfYamlFloat(std::string_view raw, float fallback)
+{
+    const std::string s = StripSurfYamlComment(raw);
+    if (s.empty())
+    {
+        return fallback;
+    }
+    char *end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    return (end != s.c_str() && std::isfinite(v)) ? v : fallback;
+}
+
+bool ParseSurfYamlVec3(std::string_view raw, float out[3])
+{
+    std::string s = StripSurfYamlComment(raw);
+    for (char &c : s)
+    {
+        if (c == '[' || c == ']' || c == ',')
+        {
+            c = ' ';
+        }
+    }
+    float parsed[3] = {};
+    const char *p = s.c_str();
+    for (int i = 0; i < 3; i++)
+    {
+        char *end = nullptr;
+        parsed[i] = std::strtof(p, &end);
+        if (end == p || !std::isfinite(parsed[i]))
+        {
+            return false;
+        }
+        p = end;
+    }
+    std::copy_n(parsed, 3, out);
+    return true;
+}
+
+std::string FormatSurfYamlFloat(float v)
+{
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%.6g", double(v));
+    return buf;
+}
+
+std::string FormatSurfYamlVec3(const float v[3])
+{
+    return "[" + FormatSurfYamlFloat(v[0]) + ", " + FormatSurfYamlFloat(v[1]) + ", " +
+           FormatSurfYamlFloat(v[2]) + "]";
+}
+
+void AppendSurfaceFacePositions(const EditorSurface &surf, const EditorSurfaceFace &face,
+                                std::vector<QrFloat3D> &outPts)
+{
+    outPts.clear();
+    if (!face.positions.empty())
+    {
+        outPts = face.positions;
+        return;
+    }
+    const size_t start = face.firstIndex;
+    const size_t end = std::min(surf.indices.size(), start + size_t(face.indexCount));
+    outPts.reserve(end > start ? (end - start) : 0u);
+    for (size_t i = start; i < end; i++)
+    {
+        const uint32_t vi = surf.indices[i];
+        if (vi < surf.vertices.size())
+        {
+            const float *p = surf.vertices[vi].position;
+            outPts.push_back({ p[0], p[1], p[2] });
+        }
+    }
+}
+
+uint32_t FaceTriangleCount(const EditorSurface &surf, const EditorSurfaceFace &face)
+{
+    if (face.indexCount >= 3u)
+    {
+        return face.indexCount / 3u;
+    }
+    (void)surf;
+    return face.positions.size() >= 3u ? uint32_t(face.positions.size() - 2u) : 0u;
+}
+
+struct SurfWeldVertexKey
+{
+    uint32_t aliasId = 0;
+    std::string tag;
+    int64_t qx = 0;
+    int64_t qy = 0;
+    int64_t qz = 0;
+    bool operator==(const SurfWeldVertexKey &) const = default;
+};
+
+struct SurfWeldVertexHash
+{
+    size_t operator()(const SurfWeldVertexKey &k) const noexcept
+    {
+        size_t h = std::hash<uint32_t>{}(k.aliasId);
+        h ^= std::hash<std::string>{}(k.tag) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        h ^= std::hash<int64_t>{}(k.qx) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        h ^= std::hash<int64_t>{}(k.qy) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        h ^= std::hash<int64_t>{}(k.qz) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        return h;
+    }
+};
+
+struct SurfDisjointSet
+{
+    std::vector<uint32_t> parent;
+
+    explicit SurfDisjointSet(size_t n) : parent(n)
+    {
+        for (size_t i = 0; i < n; i++)
+        {
+            parent[i] = uint32_t(i);
+        }
+    }
+
+    uint32_t Find(uint32_t x)
+    {
+        while (parent[x] != x)
+        {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    }
+
+    void Unite(uint32_t a, uint32_t b)
+    {
+        const uint32_t ra = Find(a);
+        const uint32_t rb = Find(b);
+        if (ra != rb)
+        {
+            parent[rb] = ra;
+        }
+    }
+};
+
+void FinalizeIslandMetrics(const EditorSurface &surf, EditorSurfaceIsland &island)
+{
+    bool firstPt = true;
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    size_t ptTotal = 0;
+    float nsum[3] = {};
+    uint32_t tris = 0;
+    std::vector<QrFloat3D> pts;
+
+    for (uint32_t fIdx : island.faceIndices)
+    {
+        const EditorSurfaceFace &face = surf.faces[fIdx];
+        tris += FaceTriangleCount(surf, face);
+        nsum[0] += face.normal[0];
+        nsum[1] += face.normal[1];
+        nsum[2] += face.normal[2];
+        AppendSurfaceFacePositions(surf, face, pts);
+        for (const QrFloat3D &p : pts)
+        {
+            if (firstPt)
+            {
+                std::copy_n(p.data, 3, island.boundsMin);
+                std::copy_n(p.data, 3, island.boundsMax);
+                firstPt = false;
+            }
+            else
+            {
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    island.boundsMin[axis] = std::min(island.boundsMin[axis], p.data[axis]);
+                    island.boundsMax[axis] = std::max(island.boundsMax[axis], p.data[axis]);
+                }
+            }
+            cx += p.data[0];
+            cy += p.data[1];
+            cz += p.data[2];
+            ptTotal++;
+        }
+    }
+
+    island.triangleCount = tris;
+    island.hasBounds = !firstPt;
+    if (ptTotal > 0u)
+    {
+        const double inv = 1.0 / double(ptTotal);
+        island.center[0] = float(cx * inv);
+        island.center[1] = float(cy * inv);
+        island.center[2] = float(cz * inv);
+    }
+    const float nLen = std::sqrt(nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2]);
+    if (nLen > 1.0e-5f)
+    {
+        island.averageNormal[0] = nsum[0] / nLen;
+        island.averageNormal[1] = nsum[1] / nLen;
+        island.averageNormal[2] = nsum[2] / nLen;
+    }
+    else
+    {
+        island.averageNormal[0] = 0.0f;
+        island.averageNormal[1] = 0.0f;
+        island.averageNormal[2] = 1.0f;
+    }
+}
+
+bool CompareLocalSurfaceIslands(const EditorSurfaceIsland &a, const EditorSurfaceIsland &b)
+{
+    if (a.instanceTag != b.instanceTag)
+    {
+        return a.instanceTag < b.instanceTag;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const int64_t qa = int64_t(std::llround(a.center[axis]));
+        const int64_t qb = int64_t(std::llround(b.center[axis]));
+        if (qa != qb)
+        {
+            return qa < qb;
+        }
+    }
+    return a.faceIndices.front() < b.faceIndices.front();
+}
+
+void RegisterSurfaceIslands(EditorScene &scene, size_t surfIndex, const EditorSurface &surf,
+                            std::vector<EditorSurfaceIsland> &localIslands)
+{
+    std::string normTex = NormalizeEditorAssetPath(surf.textureName);
+    if (normTex.empty())
+    {
+        normTex = "surface_" + std::to_string(surfIndex);
+    }
+
+    for (size_t ord = 0; ord < localIslands.size(); ord++)
+    {
+        EditorSurfaceIsland &island = localIslands[ord];
+        std::string key = normTex;
+        if (!island.instanceTag.empty())
+        {
+            key += "#" + island.instanceTag;
+        }
+        key += "#" + std::to_string(ord) + "@" +
+               std::to_string(int64_t(std::llround(island.center[0]))) + "_" +
+               std::to_string(int64_t(std::llround(island.center[1]))) + "_" +
+               std::to_string(int64_t(std::llround(island.center[2])));
+        island.islandKey = std::move(key);
+
+        const int32_t globalIdx = int32_t(scene.surfaceIslands.size());
+        for (uint32_t fIdx : island.faceIndices)
+        {
+            scene.surfaceFaceToIsland[surfIndex][fIdx] = globalIdx;
+        }
+        scene.surfaceIslands.push_back(std::move(island));
+    }
+}
+
+void BuildSurfaceIslandsForSingleSurface(EditorScene &scene, size_t surfIndex)
+{
+    const EditorSurface &surf = scene.surfaces[surfIndex];
+    if (surf.kind == EditorSurfaceKind::Sky || surf.faces.empty())
+    {
+        return;
+    }
+
+    const size_t faceCount = surf.faces.size();
+    scene.surfaceFaceToIsland[surfIndex].assign(faceCount, -1);
+    SurfDisjointSet dsu(faceCount);
+    std::unordered_map<SurfWeldVertexKey, uint32_t, SurfWeldVertexHash> firstTouch;
+    firstTouch.reserve(faceCount * 4u);
+    std::vector<QrFloat3D> pts;
+
+    for (size_t f = 0; f < faceCount; f++)
+    {
+        const EditorSurfaceFace &face = surf.faces[f];
+        AppendSurfaceFacePositions(surf, face, pts);
+        for (const QrFloat3D &p : pts)
+        {
+            const SurfWeldVertexKey key{
+                face.aliasInstanceId,
+                face.instanceTag,
+                int64_t(std::llround(p.data[0] * 2.0f)),
+                int64_t(std::llround(p.data[1] * 2.0f)),
+                int64_t(std::llround(p.data[2] * 2.0f)),
+            };
+            auto [it, inserted] = firstTouch.emplace(key, uint32_t(f));
+            if (!inserted)
+            {
+                dsu.Unite(it->second, uint32_t(f));
+            }
+        }
+    }
+
+    std::unordered_map<uint32_t, size_t> rootToGroup;
+    std::vector<EditorSurfaceIsland> localIslands;
+    for (size_t f = 0; f < faceCount; f++)
+    {
+        const uint32_t root = dsu.Find(uint32_t(f));
+        auto [it, inserted] = rootToGroup.emplace(root, localIslands.size());
+        if (inserted)
+        {
+            EditorSurfaceIsland island;
+            island.surfaceIndex = uint32_t(surfIndex);
+            island.instanceTag = surf.faces[f].instanceTag;
+            localIslands.push_back(std::move(island));
+        }
+        localIslands[it->second].faceIndices.push_back(uint32_t(f));
+    }
+
+    for (EditorSurfaceIsland &island : localIslands)
+    {
+        FinalizeIslandMetrics(surf, island);
+    }
+
+    std::stable_sort(localIslands.begin(), localIslands.end(), CompareLocalSurfaceIslands);
+    RegisterSurfaceIslands(scene, surfIndex, surf, localIslands);
+}
+
+std::vector<std::string_view> SplitSurfLinesKeepEnd(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos)
+        {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos + 1u));
+        pos = nl + 1u;
+    }
+    return lines;
+}
+
+std::string_view StripSurfLineEnd(std::string_view line)
+{
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+    {
+        line.remove_suffix(1u);
+    }
+    return line;
+}
+
+size_t LeadingSurfSpaces(std::string_view raw)
+{
+    size_t n = 0;
+    while (n < raw.size() && (raw[n] == ' ' || raw[n] == '\t'))
+    {
+        n++;
+    }
+    return n;
+}
+
+bool IsMeaningfulSurfLine(std::string_view raw)
+{
+    const std::string t = SurfTrimAscii(raw);
+    return !t.empty() && t.front() != '#';
+}
+
+bool FindSurfLevelRange(const std::vector<std::string_view> &lines, const std::string &levelKey,
+                        size_t &outHead, size_t &outEnd)
+{
+    const std::string want = SurfLowerAscii(levelKey);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        const std::string_view raw = StripSurfLineEnd(lines[i]);
+        if (!IsMeaningfulSurfLine(raw) || LeadingSurfSpaces(raw) != 0u)
+        {
+            continue;
+        }
+        const std::string trimmed = SurfTrimAscii(raw);
+        if (trimmed.back() != ':')
+        {
+            continue;
+        }
+        const std::string key =
+            SurfLowerAscii(StripSurfYamlComment(trimmed.substr(0, trimmed.size() - 1u)));
+        if (key != want)
+        {
+            continue;
+        }
+        outHead = i + 1u;
+        outEnd = lines.size();
+        for (size_t j = outHead; j < lines.size(); j++)
+        {
+            const std::string_view nextRaw = StripSurfLineEnd(lines[j]);
+            if (IsMeaningfulSurfLine(nextRaw) && LeadingSurfSpaces(nextRaw) == 0u)
+            {
+                outEnd = j;
+                break;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+enum class SurfParseSection : uint8_t
+{
+    None = 0,
+    Groups = 1,
+    Overrides = 2,
+};
+
+bool TryApplyGroupBoolOverride(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        bool *val;
+    };
+    const Entry entries[] = {
+        { "emissive", &grp.hasEmissiveEnabled, &grp.emissiveEnabled },
+        { "is_light", &grp.hasLuma, &grp.luma },
+        { "light_projector", &grp.hasLightProjector, &grp.lightProjector },
+        { "light_shafts", &grp.hasLightShafts, &grp.lightShafts },
+        { "gloss", &grp.hasGlossEnabled, &grp.glossEnabled },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            *e.has = true;
+            *e.val = ParseSurfYamlBool(v, *e.val);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryApplyGroupFloatOverride(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        float *val;
+    };
+    const Entry entries[] = {
+        { "emissive_factor", &grp.hasEmissiveFactor, &grp.emissiveFactor },
+        { "light_brightness", &grp.hasLightBrightness, &grp.lightBrightness },
+        { "light_min_area", &grp.hasLightMinArea, &grp.lightMinArea },
+        { "light_focus", &grp.hasLightFocus, &grp.lightFocus },
+        { "light_focus_soft", &grp.hasLightFocusSoft, &grp.lightFocusSoft },
+        { "light_shafts_power", &grp.hasLightShaftsPower, &grp.lightShaftsPower },
+        { "light_shafts_distance", &grp.hasLightShaftsDistance, &grp.lightShaftsDistance },
+        { "light_shafts_falloff", &grp.hasLightShaftsFalloff, &grp.lightShaftsFalloff },
+        { "base_factor", &grp.hasBaseFactor, &grp.baseFactor },
+        { "roughness_override", &grp.hasRoughnessOverride, &grp.roughnessOverride },
+        { "metalness_factor", &grp.hasMetalnessFactor, &grp.metalnessFactor },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            *e.has = true;
+            *e.val = ParseSurfYamlFloat(v, *e.val);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryApplyGroupVec3Override(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    struct Entry
+    {
+        const char *key;
+        bool *has;
+        float *vec;
+    };
+    const Entry entries[] = {
+        { "emissive_color", &grp.hasEmissiveColor, grp.emissiveColor },
+        { "light_color", &grp.hasLightColor, grp.lightColor },
+        { "base_tint", &grp.hasBaseTint, grp.baseTint },
+    };
+    for (const Entry &e : entries)
+    {
+        if (k == e.key)
+        {
+            if (ParseSurfYamlVec3(v, e.vec))
+            {
+                *e.has = true;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApplySurfaceGroupField(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
+{
+    if (k == "name")
+    {
+        grp.name = StripSurfYamlComment(v);
+        return;
+    }
+    if (k == "enabled")
+    {
+        grp.enabled = ParseSurfYamlBool(v, grp.enabled);
+        return;
+    }
+    if (k == "dtal")
+    {
+        grp.allowDtal = ParseSurfYamlBool(v, grp.allowDtal);
+        return;
+    }
+    if (TryApplyGroupBoolOverride(k, v, grp) || TryApplyGroupFloatOverride(k, v, grp))
+    {
+        return;
+    }
+    TryApplyGroupVec3Override(k, v, grp);
+}
+
+void ApplySurfaceOverrideField(std::string_view k, std::string_view v, EditorSurfaceOverride &ov)
+{
+    if (k == "key")
+    {
+        ov.key = StripSurfYamlComment(v);
+    }
+    else if (k == "granularity")
+    {
+        const std::string low = SurfLowerAscii(StripSurfYamlComment(v));
+        ov.granularity = (low == "face") ? EditorSurfaceTargetGranularity::Face
+                                         : EditorSurfaceTargetGranularity::Island;
+    }
+    else if (k == "group")
+    {
+        ov.group = StripSurfYamlComment(v);
+    }
+    else if (k == "enabled")
+    {
+        ov.hasEnabled = true;
+        ov.enabled = ParseSurfYamlBool(v, ov.enabled);
+    }
+    else if (k == "dtal")
+    {
+        ov.hasAllowDtal = true;
+        ov.allowDtal = ParseSurfYamlBool(v, ov.allowDtal);
+    }
+}
+
+void ParseSurfSubBlockLine(std::string_view raw, SurfParseSection &section,
+                           EditorSurfaceLevelState &state)
+{
+    const std::string trimmed = SurfTrimAscii(raw);
+    const bool isItem = trimmed.size() >= 2u && trimmed[0] == '-' && trimmed[1] == ' ';
+    const std::string_view body =
+        isItem ? std::string_view(trimmed).substr(2u) : std::string_view(trimmed);
+    const size_t colon = body.find(':');
+    if (colon == std::string_view::npos)
+    {
+        return;
+    }
+
+    const std::string k = SurfLowerAscii(SurfTrimAscii(body.substr(0, colon)));
+    const std::string_view v = body.substr(colon + 1u);
+    if (!isItem && LeadingSurfSpaces(raw) <= 4u)
+    {
+        if (k == "groups")
+        {
+            section = SurfParseSection::Groups;
+            return;
+        }
+        if (k == "overrides")
+        {
+            section = SurfParseSection::Overrides;
+            return;
+        }
+    }
+
+    if (section == SurfParseSection::Groups)
+    {
+        if (isItem || state.groups.empty())
+        {
+            state.groups.emplace_back();
+        }
+        ApplySurfaceGroupField(k, v, state.groups.back());
+    }
+    else if (section == SurfParseSection::Overrides)
+    {
+        if (isItem || state.overrides.empty())
+        {
+            state.overrides.emplace_back();
+        }
+        ApplySurfaceOverrideField(k, v, state.overrides.back());
+    }
+}
+
+void RenderSingleSurfaceGroupOverridesYaml(const EditorSurfaceGroup &g, std::string &out)
+{
+    struct BoolEntry
+    {
+        const char *key;
+        bool has;
+        bool val;
+    };
+    const BoolEntry bools[] = {
+        { "emissive", g.hasEmissiveEnabled, g.emissiveEnabled },
+        { "is_light", g.hasLuma, g.luma },
+        { "light_projector", g.hasLightProjector, g.lightProjector },
+        { "light_shafts", g.hasLightShafts, g.lightShafts },
+        { "gloss", g.hasGlossEnabled, g.glossEnabled },
+    };
+    for (const BoolEntry &b : bools)
+    {
+        if (b.has)
+        {
+            out += std::string("        ") + b.key + ": " + (b.val ? "true" : "false") + "\n";
+        }
+    }
+
+    struct FloatEntry
+    {
+        const char *key;
+        bool has;
+        float val;
+    };
+    const FloatEntry floats[] = {
+        { "emissive_factor", g.hasEmissiveFactor, g.emissiveFactor },
+        { "light_brightness", g.hasLightBrightness, g.lightBrightness },
+        { "light_min_area", g.hasLightMinArea, g.lightMinArea },
+        { "light_focus", g.hasLightFocus, g.lightFocus },
+        { "light_focus_soft", g.hasLightFocusSoft, g.lightFocusSoft },
+        { "light_shafts_power", g.hasLightShaftsPower, g.lightShaftsPower },
+        { "light_shafts_distance", g.hasLightShaftsDistance, g.lightShaftsDistance },
+        { "light_shafts_falloff", g.hasLightShaftsFalloff, g.lightShaftsFalloff },
+        { "base_factor", g.hasBaseFactor, g.baseFactor },
+        { "roughness_override", g.hasRoughnessOverride, g.roughnessOverride },
+        { "metalness_factor", g.hasMetalnessFactor, g.metalnessFactor },
+    };
+    for (const FloatEntry &f : floats)
+    {
+        if (f.has)
+        {
+            out += std::string("        ") + f.key + ": " + FormatSurfYamlFloat(f.val) + "\n";
+        }
+    }
+
+    struct Vec3Entry
+    {
+        const char *key;
+        bool has;
+        const float *vec;
+    };
+    const Vec3Entry vecs[] = {
+        { "emissive_color", g.hasEmissiveColor, g.emissiveColor },
+        { "light_color", g.hasLightColor, g.lightColor },
+        { "base_tint", g.hasBaseTint, g.baseTint },
+    };
+    for (const Vec3Entry &v : vecs)
+    {
+        if (v.has)
+        {
+            out += std::string("        ") + v.key + ": " + FormatSurfYamlVec3(v.vec) + "\n";
+        }
+    }
+}
+
+void RenderSurfaceGroupsYaml(const EditorSurfaceLevelState &state, std::string &out)
+{
+    if (state.groups.empty())
+    {
+        return;
+    }
+    out += "    groups:\n";
+    for (const EditorSurfaceGroup &g : state.groups)
+    {
+        out += "      - name: " + QuoteSurfYamlString(g.name) + "\n";
+        if (!g.enabled)
+        {
+            out += "        enabled: false\n";
+        }
+        if (!g.allowDtal)
+        {
+            out += "        dtal: false\n";
+        }
+        RenderSingleSurfaceGroupOverridesYaml(g, out);
+    }
+}
+
+void RenderSurfaceOverridesYaml(const EditorSurfaceLevelState &state, std::string &out)
+{
+    if (state.overrides.empty())
+    {
+        return;
+    }
+    out += "    overrides:\n";
+    for (const EditorSurfaceOverride &ov : state.overrides)
+    {
+        out += "      - key: " + QuoteSurfYamlString(ov.key) + "\n";
+        if (ov.granularity == EditorSurfaceTargetGranularity::Face)
+        {
+            out += "        granularity: face\n";
+        }
+        if (!ov.group.empty())
+        {
+            out += "        group: " + QuoteSurfYamlString(ov.group) + "\n";
+        }
+        if (ov.hasEnabled)
+        {
+            out += std::string("        enabled: ") + (ov.enabled ? "true" : "false") + "\n";
+        }
+        if (ov.hasAllowDtal)
+        {
+            out += std::string("        dtal: ") + (ov.allowDtal ? "true" : "false") + "\n";
+        }
+    }
+}
+
+void AppendRenderedSurfBlock(std::string &merged, const std::string &rendered)
+{
+    if (rendered.empty())
+    {
+        return;
+    }
+    if (!merged.empty() && merged.back() != '\n')
+    {
+        merged += '\n';
+    }
+    merged += rendered;
+}
+
+bool TryExtractSurfSectionKey(std::string_view raw, std::string &outKey)
+{
+    if (!IsMeaningfulSurfLine(raw) || LeadingSurfSpaces(raw) > 2u)
+    {
+        return false;
+    }
+    const std::string trimmed = SurfTrimAscii(raw);
+    const size_t colon = trimmed.find(':');
+    outKey = (colon == std::string::npos)
+                 ? std::string()
+                 : SurfLowerAscii(SurfTrimAscii(std::string_view(trimmed).substr(0, colon)));
+    return true;
+}
+
+bool MergeSurfLinesInRange(const std::vector<std::string_view> &lines, size_t head, size_t end,
+                           const std::string &rendered, std::string &merged)
+{
+    for (size_t i = 0; i < head; i++)
+    {
+        merged += lines[i];
+    }
+
+    bool skipping = false;
+    bool wroteBlock = false;
+    for (size_t i = head; i < end; i++)
+    {
+        std::string key;
+        if (TryExtractSurfSectionKey(StripSurfLineEnd(lines[i]), key))
+        {
+            if (key == "surfaces")
+            {
+                if (!wroteBlock)
+                {
+                    AppendRenderedSurfBlock(merged, rendered);
+                }
+                wroteBlock = true;
+                skipping = true;
+                continue;
+            }
+            skipping = false;
+        }
+        if (!skipping)
+        {
+            merged += lines[i];
+        }
+    }
+
+    if (!wroteBlock)
+    {
+        AppendRenderedSurfBlock(merged, rendered);
+    }
+
+    for (size_t i = end; i < lines.size(); i++)
+    {
+        merged += lines[i];
+    }
+    return wroteBlock;
+}
+
+} // namespace
+
+const char *EditorColorHueBucketLabel(EditorColorHueBucket bucket)
+{
+    switch (bucket)
+    {
+    case EditorColorHueBucket::Neutral:
+        return "Neutral / White";
+    case EditorColorHueBucket::Warm:
+        return "Warm (Red / Orange)";
+    case EditorColorHueBucket::YellowGreen:
+        return "Yellow / Green";
+    case EditorColorHueBucket::Cool:
+        return "Cool (Cyan / Blue)";
+    case EditorColorHueBucket::Purple:
+        return "Purple / Pink";
+    default:
+        return "Any Color";
+    }
+}
+
+EditorColorHueBucket ClassifyEditorColorHue(const float rgb[3])
+{
+    if (rgb == nullptr)
+    {
+        return EditorColorHueBucket::Neutral;
+    }
+    const float maxC = std::max({ rgb[0], rgb[1], rgb[2], 0.0f });
+    if (maxC <= 1.0e-5f)
+    {
+        return EditorColorHueBucket::Neutral;
+    }
+    const float r = std::clamp(rgb[0] / maxC, 0.0f, 1.0f);
+    const float g = std::clamp(rgb[1] / maxC, 0.0f, 1.0f);
+    const float b = std::clamp(rgb[2] / maxC, 0.0f, 1.0f);
+    const float minC = std::min({ r, g, b });
+    const float delta = 1.0f - minC;
+    if (delta < 0.18f)
+    {
+        return EditorColorHueBucket::Neutral;
+    }
+
+    float hue = 0.0f;
+    if (r >= g && r >= b)
+    {
+        hue = 60.0f * std::fmod(((g - b) / delta), 6.0f);
+    }
+    else if (g >= r && g >= b)
+    {
+        hue = 60.0f * (((b - r) / delta) + 2.0f);
+    }
+    else
+    {
+        hue = 60.0f * (((r - g) / delta) + 4.0f);
+    }
+    if (hue < 0.0f)
+    {
+        hue += 360.0f;
+    }
+    if (hue >= 330.0f || hue < 45.0f)
+    {
+        return EditorColorHueBucket::Warm;
+    }
+    if (hue < 165.0f)
+    {
+        return EditorColorHueBucket::YellowGreen;
+    }
+    if (hue < 260.0f)
+    {
+        return EditorColorHueBucket::Cool;
+    }
+    return EditorColorHueBucket::Purple;
+}
+
+bool EditorSurfaceGroup::HasMaterialOverrides() const
+{
+    const bool flags[] = {
+        hasEmissiveEnabled,    hasEmissiveFactor,  hasEmissiveColor,    hasLuma,
+        hasLightColor,         hasLightBrightness, hasLightMinArea,     hasLightFocus,
+        hasLightFocusSoft,     hasLightProjector,  hasLightShafts,      hasLightShaftsPower,
+        hasLightShaftsDistance, hasLightShaftsFalloff, hasBaseTint,      hasBaseFactor,
+        hasGlossEnabled,       hasRoughnessOverride, hasMetalnessFactor,
+    };
+    return std::any_of(std::begin(flags), std::end(flags), [](bool v) { return v; });
+}
+
+void EditorSurfaceGroup::ClearMaterialOverrides()
+{
+    const std::string savedName = name;
+    const bool savedEnabled = enabled;
+    const bool savedDtal = allowDtal;
+    *this = EditorSurfaceGroup{};
+    name = savedName;
+    enabled = savedEnabled;
+    allowDtal = savedDtal;
+}
+
+bool EditorSurfaceOverride::IsIdentity() const
+{
+    return group.empty() && (!hasEnabled || enabled) && (!hasAllowDtal || allowDtal);
+}
+
+bool EditorSurfaceLevelState::IsEmpty() const
+{
+    return groups.empty() && overrides.empty();
+}
+
+void BuildEditorSceneSurfaceIslands(EditorScene &scene)
+{
+    scene.surfaceIslands.clear();
+    scene.surfaceFaceToIsland.assign(scene.surfaces.size(), {});
+    for (size_t s = 0; s < scene.surfaces.size(); s++)
+    {
+        BuildSurfaceIslandsForSingleSurface(scene, s);
+    }
+}
+
+std::string BuildEditorSurfaceFaceKey(const EditorScene &scene, size_t surfaceIndex,
+                                        size_t faceIndex)
+{
+    if (surfaceIndex >= scene.surfaces.size() ||
+        faceIndex >= scene.surfaces[surfaceIndex].faces.size())
+    {
+        return {};
+    }
+    const EditorSurface &surf = scene.surfaces[surfaceIndex];
+    const EditorSurfaceFace &face = surf.faces[faceIndex];
+
+    std::string prefix = NormalizeEditorAssetPath(surf.textureName);
+    if (prefix.empty())
+    {
+        prefix = "surface_" + std::to_string(surfaceIndex);
+    }
+    size_t localOrd = faceIndex;
+    if (surfaceIndex < scene.surfaceFaceToIsland.size() &&
+        faceIndex < scene.surfaceFaceToIsland[surfaceIndex].size())
+    {
+        const int32_t islandIdx = scene.surfaceFaceToIsland[surfaceIndex][faceIndex];
+        if (islandIdx >= 0 && size_t(islandIdx) < scene.surfaceIslands.size())
+        {
+            const EditorSurfaceIsland &island = scene.surfaceIslands[size_t(islandIdx)];
+            prefix = island.islandKey;
+            for (size_t i = 0; i < island.faceIndices.size(); i++)
+            {
+                if (island.faceIndices[i] == uint32_t(faceIndex))
+                {
+                    localOrd = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<QrFloat3D> pts;
+    AppendSurfaceFacePositions(surf, face, pts);
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    for (const QrFloat3D &p : pts)
+    {
+        cx += p.data[0];
+        cy += p.data[1];
+        cz += p.data[2];
+    }
+    const double inv = pts.empty() ? 0.0 : (1.0 / double(pts.size()));
+    return prefix + ":f" + std::to_string(localOrd) + "@" +
+           std::to_string(int64_t(std::llround(cx * inv))) + "_" +
+           std::to_string(int64_t(std::llround(cy * inv))) + "_" +
+           std::to_string(int64_t(std::llround(cz * inv)));
+}
+
+int32_t FindEditorSurfaceGroupIndex(const EditorSurfaceLevelState &state, std::string_view name)
+{
+    if (name.empty())
+    {
+        return -1;
+    }
+    const std::string want = SurfLowerAscii(name);
+    for (size_t i = 0; i < state.groups.size(); i++)
+    {
+        if (SurfLowerAscii(state.groups[i].name) == want)
+        {
+            return int32_t(i);
+        }
+    }
+    return -1;
+}
+
+EditorSurfaceOverride &GetOrCreateEditorSurfaceOverride(EditorSurfaceLevelState &state,
+                                                        const std::string &key,
+                                                        EditorSurfaceTargetGranularity granularity)
+{
+    for (EditorSurfaceOverride &ov : state.overrides)
+    {
+        if (ov.key == key && ov.granularity == granularity)
+        {
+            return ov;
+        }
+    }
+    EditorSurfaceOverride created;
+    created.key = key;
+    created.granularity = granularity;
+    state.overrides.push_back(std::move(created));
+    return state.overrides.back();
+}
+
+void PruneIdentitySurfaceOverrides(EditorSurfaceLevelState &state)
+{
+    state.overrides.erase(
+        std::remove_if(state.overrides.begin(), state.overrides.end(),
+                       [](const EditorSurfaceOverride &ov) {
+                           return ov.key.empty() || ov.IsIdentity();
+                       }),
+        state.overrides.end());
+}
+
+void ReadEditorLevelSurfacesYaml(std::string_view yamlText, const std::string &levelKey,
+                                 EditorSurfaceLevelState &outState, bool &outHasBlock)
+{
+    outState = {};
+    outHasBlock = false;
+    const std::vector<std::string_view> lines = SplitSurfLinesKeepEnd(yamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindSurfLevelRange(lines, levelKey, head, end))
+    {
+        return;
+    }
+
+    bool active = false;
+    SurfParseSection section = SurfParseSection::None;
+    for (size_t i = head; i < end; i++)
+    {
+        const std::string_view raw = StripSurfLineEnd(lines[i]);
+        if (!IsMeaningfulSurfLine(raw))
+        {
+            continue;
+        }
+        if (LeadingSurfSpaces(raw) <= 2u)
+        {
+            const std::string trimmed = SurfTrimAscii(raw);
+            const size_t colon = trimmed.find(':');
+            const std::string key =
+                (colon == std::string::npos)
+                    ? std::string()
+                    : SurfLowerAscii(SurfTrimAscii(std::string_view(trimmed).substr(0, colon)));
+            active = (key == "surfaces");
+            section = SurfParseSection::None;
+            if (active)
+            {
+                outHasBlock = true;
+                const std::string inlineVal =
+                    SurfTrimAscii(std::string_view(trimmed).substr(colon + 1u));
+                if (inlineVal == "{}" || inlineVal == "[]")
+                {
+                    active = false;
+                }
+            }
+            continue;
+        }
+        if (active)
+        {
+            ParseSurfSubBlockLine(raw, section, outState);
+        }
+    }
+}
+
+std::string RenderEditorLevelSurfacesYaml(const EditorSurfaceLevelState &state)
+{
+    if (state.IsEmpty())
+    {
+        return {};
+    }
+    std::string out = "  surfaces:\n";
+    RenderSurfaceGroupsYaml(state, out);
+    RenderSurfaceOverridesYaml(state, out);
+    return out;
+}
+
+void MergeEditorLevelSurfacesYaml(std::string &ioYamlText, const std::string &levelKey,
+                                  const EditorSurfaceLevelState &state)
+{
+    const std::string rendered = RenderEditorLevelSurfacesYaml(state);
+    const std::vector<std::string_view> lines = SplitSurfLinesKeepEnd(ioYamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindSurfLevelRange(lines, levelKey, head, end))
+    {
+        if (!rendered.empty())
+        {
+            if (!ioYamlText.empty() && ioYamlText.back() != '\n')
+            {
+                ioYamlText += '\n';
+            }
+            ioYamlText += levelKey + ":\n" + rendered;
+        }
+        return;
+    }
+
+    std::string merged;
+    merged.reserve(ioYamlText.size() + rendered.size() + 32u);
+    const bool hadBlock = MergeSurfLinesInRange(lines, head, end, rendered, merged);
+    if (hadBlock || !rendered.empty())
+    {
+        ioYamlText = std::move(merged);
+    }
 }

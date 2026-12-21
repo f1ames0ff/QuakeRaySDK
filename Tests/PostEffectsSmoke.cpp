@@ -3625,6 +3625,168 @@ void BuildLampRoomImages(float wallScale, float lampScale, std::vector<float> &s
         {lampScale, lampScale * 0.96f, lampScale * 0.76f});
 }
 
+class PrepareHdrProbe
+{
+public:
+    static constexpr uint32_t W = 32;
+    static constexpr uint32_t H = 16;
+
+    PrepareHdrProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        InitResources();
+        InitPipeline(shaders);
+    }
+
+    std::vector<float> Run(const std::vector<float> &finalRgba,
+                           const std::vector<float> &screenEmisRgba,
+                           float maxScreenColor)
+    {
+        const auto packedFinal = PackRGBA16F(finalRgba);
+        const auto packedEmis = PackRGBA16F(screenEmisRgba);
+        const std::vector<uint32_t> zeroUint(size_t(W) * H * 4u, 0u);
+        const std::vector<uint16_t> zeroHalf(size_t(W) * H * 4u, 0u);
+
+        ShGlobalUniform gu{};
+        gu.renderWidth = W;
+        gu.renderHeight = H;
+        gu.upscaledRenderWidth = W;
+        gu.upscaledRenderHeight = H;
+        gu.emissionBlendMode = 1u;
+        gu.emissionBlendStrength = 1.0f;
+        gu.emissionMaxScreenColor = maxScreenColor;
+        gu.coreQ2RTX = 0u;
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(finalTex, 0, 0, packedFinal.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(emisTex, 0, 0, packedEmis.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 4u * sizeof(uint32_t));
+        cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(glassTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(fbSet).addBindingSet(guSet);
+        cmd->setComputeState(state);
+        cmd->dispatch(W / 16u, H / 16u);
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), "wait CmPrepareHdr");
+        return ReadTextureRGBA(device, bloomInputTex);
+    }
+
+private:
+    nvrhi::TextureHandle MakeTex(FramebufferImageIndex idx)
+    {
+        nvrhi::TextureDesc td;
+        td.width = W;
+        td.height = H;
+        td.format = MapFbVkFormat(ShFramebuffers_Formats[idx]);
+        td.isUAV = true;
+        td.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        td.keepInitialState = true;
+        auto tex = device->createTexture(td);
+        Require(tex != nullptr, "create PrepareHdr fb texture");
+        return tex;
+    }
+
+    void InitResources()
+    {
+        nvrhi::BufferDesc gd;
+        gd.byteSize = sizeof(ShGlobalUniform);
+        gd.isConstantBuffer = true;
+        gd.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        gd.keepInitialState = true;
+        guBuf = device->createBuffer(gd);
+        Require(guBuf != nullptr, "create PrepareHdr uniform buffer");
+
+        finalTex = MakeTex(FB_IMAGE_INDEX_FINAL);
+        bloomInputTex = MakeTex(FB_IMAGE_INDEX_BLOOM_INPUT);
+        reflRefrTex = MakeTex(FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR);
+        throughputTex = MakeTex(FB_IMAGE_INDEX_THROUGHPUT);
+        emisTex = MakeTex(FB_IMAGE_INDEX_SCREEN_EMISSION);
+        godRaysTex = MakeTex(FB_IMAGE_INDEX_GOD_RAYS_FILTERED);
+        glassTex = MakeTex(FB_IMAGE_INDEX_Q2_GLASS_FILTER);
+
+        nvrhi::BindingLayoutDesc ldesc;
+        ldesc.visibility = nvrhi::ShaderType::Compute;
+        ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+            .setShaderResourceOffset(0).setUnorderedAccessViewOffset(0)
+            .setConstantBufferOffset(0).setSamplerOffset(0));
+        nvrhi::BindingSetDesc sdesc;
+
+        const auto addUav = [&](FramebufferImageIndex idx, nvrhi::ITexture *tex) {
+            ldesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(idx)));
+            sdesc.addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(idx), tex));
+        };
+        const auto addSrv = [&](FramebufferImageIndex idx, nvrhi::ITexture *tex) {
+            ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(idx)));
+            sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(idx), tex));
+        };
+
+        addUav(FB_IMAGE_INDEX_FINAL, finalTex);
+        addUav(FB_IMAGE_INDEX_BLOOM_INPUT, bloomInputTex);
+        addSrv(FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR, reflRefrTex);
+        addSrv(FB_IMAGE_INDEX_THROUGHPUT, throughputTex);
+        addSrv(FB_IMAGE_INDEX_SCREEN_EMISSION, emisTex);
+        addSrv(FB_IMAGE_INDEX_GOD_RAYS_FILTERED, godRaysTex);
+        addSrv(FB_IMAGE_INDEX_Q2_GLASS_FILTER, glassTex);
+
+        fbLayout = device->createBindingLayout(ldesc);
+        fbSet = device->createBindingSet(sdesc, fbLayout);
+        Require(fbLayout != nullptr && fbSet != nullptr, "create PrepareHdr fb set");
+    }
+
+    void InitPipeline(const std::string &shaders)
+    {
+        guLayout = Layout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+        guSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
+        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout });
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::BindingLayoutHandle fbLayout, guLayout;
+    nvrhi::BindingSetHandle fbSet, guSet;
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::BufferHandle guBuf;
+    nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
+};
+
+void CheckMultiLampBrightRoomEmissionAndBloom(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PrepareHdrProbe hdrProbe(device, shaders);
+    BloomChainProbe bloomProbe(device, shaders);
+    const std::vector<float> roomFinal = Image(PrepareHdrProbe::W, PrepareHdrProbe::H, 0.75f);
+
+    const auto runLamp = [&](float rawEmisScale, float maxScreenColor, float &outBloom) {
+        std::vector<float> emis = Image(PrepareHdrProbe::W, PrepareHdrProbe::H, 0.0f);
+        const float screenEmis = rawEmisScale / (rawEmisScale + 1.0f);
+        FillColoredRect(emis, PrepareHdrProbe::W, 10u, 22u, 4u, 12u,
+            {screenEmis, screenEmis * 0.96f, screenEmis * 0.80f});
+        const std::vector<float> bloomInput = hdrProbe.Run(roomFinal, emis, maxScreenColor);
+        const std::vector<float> extracted = bloomProbe.Run(bloomInput, 0.25f, 0.0f, true);
+        outBloom = BloomLumaAt(extracted, BloomChainProbe::DST_W, 7u, 4u);
+        return BloomLumaAt(bloomInput, PrepareHdrProbe::W, 14u, 8u);
+    };
+
+    float b0 = 0.0f, b05 = 0.0f, b10 = 0.0f, b50 = 0.0f, bSubUnit = 0.0f;
+    const float luma0 = runLamp(1e-6f, 4.0f, b0);
+    const float luma05 = runLamp(0.6221f, 4.0f, b05);
+    const float luma10 = runLamp(0.85f, 4.0f, b10);
+    const float luma50 = runLamp(2.21f, 4.0f, b50);
+    const float lumaSubUnit = runLamp(0.45f, 1.5f, bSubUnit);
+
+    Require(luma0 >= 0.74f && lumaSubUnit > luma0 + 0.05f,
+        "sub-unit emission in bright room never darkens below wall hdr");
+    Require(luma05 > luma0 + 0.08f && luma10 > luma05 + 0.03f && luma50 > luma10 + 0.30f,
+        "dimmer and brighter lamps preserve visible monotonic surface emission in bright rooms");
+    Require(b05 > 0.03f && b10 > b05 && b50 > b10,
+        "dimmer 0.5/1.0 lamps keep visible monotonic bloom alongside 5.0 lamp");
+}
+
 void CheckBloomScalesWithLampBrightness(nvrhi::IDevice *device, const std::string &shaders)
 {
     BloomChainProbe bloomProbe(device, shaders);
@@ -4268,6 +4430,7 @@ int main(int argc, char **argv)
             CheckBloom13TapKaris(device, argv[1]);
             CheckBloomSubpixelStabilityAndBlue(device, argv[1]);
             CheckBloomScalesWithLampBrightness(device, argv[1]);
+            CheckMultiLampBrightRoomEmissionAndBloom(device, argv[1]);
             CheckTaauHistoryReset(device, argv[1]);
             CheckHdrDistortionAndReactiveMask(device, argv[1]);
             CheckPerObjectMotionBlur(device, argv[1]);

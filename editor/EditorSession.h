@@ -38,6 +38,8 @@ struct EditorSessionPaths
 {
     std::string materials;
     std::string materialsBackup;
+    std::string effects;
+    std::string effectsBackup;
     std::string lights;
     std::string lightsBackup;
     std::string dismember;
@@ -256,6 +258,10 @@ struct EditorMaterialEntry
     EditorMaterialParams params;
     bool clearDefaultEmissive = false;
     bool clearDefaultEmissiveEnabled = false;
+    bool clearDefaultNormals = false;
+    bool clearDefaultHeight = false;
+    bool clearDefaultGloss = false;
+    bool clearDefaultGlossEnabled = false;
     bool clearDefaultMirror = false;
 };
 
@@ -284,9 +290,11 @@ public:
     std::string WriteMerged(const std::vector<EditorMaterialEntry> &entries) const;
 
 private:
+    void RebuildNameIndex();
     size_t FindEntry(const std::string &name) const;
 
     std::string m_text;
+    std::vector<std::string> m_sortedNames;
     bool m_exists = false;
 };
 

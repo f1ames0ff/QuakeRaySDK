@@ -1601,6 +1601,10 @@ void EditorApp::DrawEffectsVolumeToolbar(bool hasSelection)
 
 void EditorApp::DrawEffectsVolumeList()
 {
+    static constexpr const char *kFxStatus[3] = { "Status: All", "Enabled", "Disabled [off]" };
+    ImGui::SetNextItemWidth(160.0f * EditorGuiScale());
+    ImGui::Combo("##EffectsStatusFilter", &m_effectsStatusFilter, kFxStatus, 3);
+
     const float listHeight = std::min(168.0f * EditorGuiScale(),
                                       std::max(72.0f * EditorGuiScale(),
                                                float(m_levelEffects.size()) * 24.0f * EditorGuiScale()));
@@ -1609,6 +1613,14 @@ void EditorApp::DrawEffectsVolumeList()
         for (size_t i = 0; i < m_levelEffects.size(); i++)
         {
             const EditorLevelEffect &fx = m_levelEffects[i];
+            if (m_effectsStatusFilter == 1 && !fx.enabled)
+            {
+                continue;
+            }
+            if (m_effectsStatusFilter == 2 && fx.enabled)
+            {
+                continue;
+            }
             const char *tag = "[Box]";
             if (fx.shape == EditorEffectShape::HeatCylinder)
             {
@@ -2184,7 +2196,9 @@ void EditorApp::DrawEffectsEditorViewportExtras()
 
     const EditorCameraBasis cam = CameraBasis();
     const bool activeVolumesTab = IsEditorEffectsVolumeTab(m_effectsTab);
-    if (activeVolumesTab && m_showMapFxMarkers)
+    const bool showMarkersTab =
+        activeVolumesTab || m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters);
+    if (showMarkersTab && m_showMapFxMarkers)
     {
         DrawMapSpriteMarkersViewport(draw, cam, m_scene.spriteMarkers, m_levelEffects);
     }

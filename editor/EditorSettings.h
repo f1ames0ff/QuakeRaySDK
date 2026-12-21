@@ -277,6 +277,7 @@ struct EditorRenderSettings
     // no config file is still the estimator the game would run on it.
     float denoiser = 1.0f;              // rt_denoiser
     float restir = 1.0f;                // rt_restir
+    bool restirAdaptive = true;         // rt_restir_adaptive
     float restirCandidates = 8.0f;      // rt_restir_candidates
     bool lightGrid = true;              // rt_light_grid
     bool restirGi = false;              // rt_restir_gi
@@ -509,3 +510,9 @@ void ResetEditorSkySunSettings(EditorRenderSettings &dst, const EditorRenderSett
                                EditorSunState &dstSun, const EditorSunState &srcSun);
 void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
 void ResetEditorLiquidsSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
+
+// Builds a non-colliding screenshot output PNG path under `<mod-or-session-dir>/screenshots/`.
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag);

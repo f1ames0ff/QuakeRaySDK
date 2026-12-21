@@ -292,6 +292,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         originalPos = globalUniform.cameraPosition.xyz;
     }
+    else if (push.passIndex == 0)
+    {
+        originalPos = globalUniform.cameraPosition.xyz;
+        rayDistance = length(surfacePos - originalPos);
+    }
     else
     {
         originalPos = surfacePos - direction * rayDistance;
@@ -309,6 +314,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 entryThroughput = (push.passIndex == 0)
         ? (float3)1.0
         : (isSky ? throughputSample.rgb : godRaysSegData.rgb);
+    if (push.passIndex != 0 &&
+        max(entryThroughput.r, max(entryThroughput.g, entryThroughput.b)) < 0.02)
+    {
+        return;
+    }
 
     // godRaysParams.sunDirection points TOWARD the sun (Q2RTX convention)
     const float cosa = dot(direction, godRaysParams[0].sunDirection.xyz);

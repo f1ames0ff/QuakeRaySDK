@@ -177,6 +177,8 @@ struct EditorAiPbrNormalParams
     EditorAiToneParams tone{ 1.0f, 0.0f };
     float strength = 1.0f;
     float microDetail = 0.20f;
+    float directSmooth = 0.0f;      // bilateral smooth for direct Cloud normal maps (0 = untouched)
+    float directMicroDetail = 0.0f; // optional diffuse micro-detail for direct Cloud normal maps
     bool operator==(const EditorAiPbrNormalParams &) const = default;
 };
 
@@ -192,6 +194,9 @@ struct EditorAiPbrGlossParams
 struct EditorAiDialogSavedParams
 {
     std::string prompt;
+    std::string heightPrompt;
+    std::string normalPrompt;
+    std::string glossPrompt;
     std::string presetId = "auto";
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
     bool useReference = true;
@@ -201,6 +206,9 @@ struct EditorAiDialogSavedParams
     bool pbrSeamless = true;
     bool pbrUseUpscaled = true;
     bool pbrUseDelit = true;
+    bool pbrGenerateHeight = true;
+    bool pbrGenerateNormals = true;
+    bool pbrGenerateGloss = true;
     EditorAiPbrHeightParams pbrHeight;
     EditorAiPbrNormalParams pbrNormal;
     EditorAiPbrGlossParams pbrGloss;
@@ -350,6 +358,7 @@ struct EditorAiStripOutput
     float cropV1 = 1.0f;
     std::vector<float> heightField;
     std::vector<uint8_t> colorRgba;
+    std::vector<uint8_t> normalRgba;
 };
 
 struct EditorAiCalibrationSamplePair
@@ -422,6 +431,7 @@ struct EditorAiInferenceRequest
     std::string geminiModel;
     std::string geminiImageSize = "1K";
     std::string userPrompt;
+    std::string mapPrompt; // optional map-specific additional prompt (Height / Normals / Gloss)
     EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
     bool preservePixelArt = false;
     bool useReference = true;
@@ -447,6 +457,7 @@ struct EditorAiInferenceResult
 {
     bool ok = false;
     bool cancelled = false;
+    EditorAiMapKind mapKind = EditorAiMapKind::Height;
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     std::string providerLabel;
@@ -611,6 +622,37 @@ void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_
                                     uint32_t height, const std::vector<uint8_t> *diffuseRgba,
                                     const EditorAiNormalParams &params,
                                     std::vector<uint8_t> &outNormalRgba);
+
+struct EditorAiNormalSanitizeInput
+{
+    const std::vector<uint8_t> &srcRgba;
+    uint32_t srcWidth = 0;
+    uint32_t srcHeight = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
+    bool seamless = true;
+    bool wrapX = true;
+    bool wrapY = true;
+};
+
+// Resizes, unit-normalizes (nz > 0, A = 255), and optionally heals periodic borders of a tangent-space normal map.
+void SanitizeEditorTangentNormalMapAxes(const EditorAiNormalSanitizeInput &in,
+                                        std::vector<uint8_t> &outNormalRgba);
+
+struct EditorAiNormalPostProcessInput
+{
+    const std::vector<uint8_t> &rawNormalRgba;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    const std::vector<uint8_t> *diffuseRgba = nullptr;
+    bool wrapX = true;
+    bool wrapY = true;
+    EditorAiPbrNormalParams params;
+};
+
+// Applies bilateral smooth, invert, invertY, strength, and optional diffuse micro-detail to a direct RGB normal map.
+void ApplyEditorNormalPostProcessAxes(const EditorAiNormalPostProcessInput &in,
+                                      std::vector<uint8_t> &outNormalRgba);
 
 // Renders grayscale height map visualization (respecting invertHeight) into RGBA8.
 void BuildEditorHeightPreviewRgba(const std::vector<float> &heightMap, uint32_t width,

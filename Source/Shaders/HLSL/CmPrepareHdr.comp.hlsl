@@ -19,20 +19,33 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #include "ShaderCommonHLSLFunc.hlsli"
 
-float3 blendEmissionLayer( const float3 hdr, const float3 layer, const uint mode )
+float3 blendEmissionDelta( const float3 baseColor, const float3 layer, const float3 scale, const uint mode )
 {
     if( mode == 0u )
     {
-        return hdr;
+        return (float3)0.0;
     }
     if( mode == 2u )
     {
-        return hdr + layer;
+        return layer;
     }
 
-    const float3 base     = clamp( hdr, (float3)0.0, (float3)1.0 );
-    const float3 emiss    = clamp( layer, (float3)0.0, (float3)1.0 );
-    const float  coverage = clamp( max( max( layer.x, layer.y ), layer.z ), 0.0, 1.0 );
+    const float3 invScale = 1.0 / max( scale, (float3)1e-5 );
+    const float3 bSurf    = baseColor * invScale;
+    const float3 eSurf    = layer * invScale;
+
+    const float3 base     = clamp( bSurf, (float3)0.0, (float3)1.0 );
+    const float3 emiss    = clamp( eSurf, (float3)0.0, (float3)1.0 );
+    const float3 validMask = float3(
+        scale.x > 1e-5 ? 1.0 : 0.0,
+        scale.y > 1e-5 ? 1.0 : 0.0,
+        scale.z > 1e-5 ? 1.0 : 0.0 );
+    if( mode == 1u )
+    {
+        return validMask * ( scale * max( emiss * ( (float3)1.0 - base ), (float3)0.0 ) + max( layer - scale, (float3)0.0 ) );
+    }
+
+    const float  coverage = clamp( max( max( eSurf.x, eSurf.y ), eSurf.z ), 0.0, 1.0 );
 
     float3 blended = emiss;
     if( mode == 3u )
@@ -47,8 +60,14 @@ float3 blendEmissionLayer( const float3 hdr, const float3 layer, const uint mode
     {
         blended = clamp( base / max( (float3)1.0 - emiss, (float3)1e-3 ), (float3)0.0, (float3)1.0 );
     }
+    blended = max( blended, base );
 
-    return hdr + ( blended - base ) * coverage + max( layer - 1.0, 0.0 );
+    return validMask * ( scale * ( blended - base ) * coverage + max( layer - scale, (float3)0.0 ) );
+}
+
+float3 blendEmissionLayer( const float3 hdr, const float3 layer, const uint mode )
+{
+    return hdr + blendEmissionDelta( max( hdr, (float3)0.0 ), max( layer, (float3)0.0 ), (float3)1.0, mode );
 }
 
 uint decodeEmissionBlendMode( const uint code )
@@ -60,6 +79,49 @@ uint decodeEmissionBlendMode( const uint code )
     return min( code - 1u, 5u );
 }
 
+bool isLeftOutOfBounds( int checkerboardPix_X )
+{
+    return
+        checkerboardPix_X == 0 ||
+        checkerboardPix_X == getCheckerboardSeparatorX();
+}
+
+bool isRightOutOfBounds( int checkerboardPix_X )
+{
+    return
+        checkerboardPix_X == getCheckerboardSeparatorX() - 1 ||
+        checkerboardPix_X == (int)globalUniform.renderWidth - 1;
+}
+
+float3 evalBounceSampleEmissionDelta( const int2 regSamplePix, const int2 cbSamplePix, const float emisScale, out float3 outRawEmis )
+{
+    outRawEmis = texelFetchScreenEmisRT( regSamplePix );
+    if( all( outRawEmis <= (float3)0.0 ) )
+    {
+        return (float3)0.0;
+    }
+
+    const uint mode = decodeEmissionBlendMode(
+        framebufPrimaryToReflRefr_Sampled.Load( int3( cbSamplePix, 0 ) ).a );
+    if( mode == 0u )
+    {
+        return (float3)0.0;
+    }
+
+    const float3 layer = outRawEmis * emisScale;
+    if( mode == 2u )
+    {
+        return layer;
+    }
+
+    const float3 tp = max( framebufThroughput_Sampled.Load( int3( cbSamplePix, 0 ) ).rgb, (float3)0.0 );
+    const float3 q2Col = globalUniform.coreQ2RTX != 0u
+        ? max( framebufQ2Color_Sampled.Load( int3( cbSamplePix, 0 ) ).rgb, (float3)0.0 )
+        : max( framebufFinal.Load( regSamplePix ).rgb, (float3)0.0 );
+
+    return blendEmissionDelta( q2Col, layer, tp, mode );
+}
+
 float4 sampleGlassLayer(int2 pix, bool reflection)
 {
     return framebufGodRaysFiltered_Sampled.Load(int3(pix, 0));
@@ -67,11 +129,12 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
 
 #include "GlassLayers.hlsli"
 
-float3 sampleGlassBackground( const int2 pix )
+float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out float outPureSceneLum )
 {
-    const float4 godRays = framebufGodRaysFiltered_Sampled.Load(int3(pix, 0));
-    const float shaftTransmittance = saturate(1.0 - godRays.a);
-    float3 transRgb = (float3)shaftTransmittance;
+    const int2   cbPix              = getCheckerboardPix( pix );
+    const float4 godRays            = framebufGodRaysFiltered_Sampled.Load( int3( pix, 0 ) );
+    const float  shaftTransmittance = saturate( 1.0 - godRays.a );
+    float3       transRgb           = (float3)shaftTransmittance;
     if (godRays.a > 1e-4)
     {
         const float peak = max(godRays.r, max(godRays.g, godRays.b));
@@ -87,30 +150,104 @@ float3 sampleGlassBackground( const int2 pix )
             }
         }
     }
-    float3 hdr = framebufFinal.Load( pix ).rgb * transRgb;
-    const float3 screenEmis = framebufScreenEmission_Sampled.Load(int3( pix, 0 )).rgb;
+    const float3 pureSceneHdr = max( framebufFinal.Load( pix ).rgb, (float3)0.0 );
+    float3       hdr          = pureSceneHdr * transRgb;
+    const float3 screenEmis   = framebufScreenEmission_Sampled.Load( int3( pix, 0 ) ).rgb;
+    outHasScreenEmis          = any( screenEmis > (float3)1e-4 );
+    outPureSceneLum           = getLuminance( pureSceneHdr );
 
-    const uint emisBlendMode = decodeEmissionBlendMode(
-        framebufPrimaryToReflRefr_Sampled.Load(int3( getCheckerboardPix( pix ), 0 )).a );
+    const float4 tpCenter = framebufThroughput_Sampled.Load( int3( cbPix, 0 ) );
+    const uint   ownCode  = framebufPrimaryToReflRefr_Sampled.Load( int3( cbPix, 0 ) ).a;
+    const uint   emisBlendMode = decodeEmissionBlendMode( ownCode );
+    const float  glass    = globalUniform.coreQ2RTX != 0
+        ? framebufQ2GlassFilter_Sampled.Load( int3( cbPix, 0 ) ).a
+        : 0.0;
 
-    if (globalUniform.coreQ2RTX != 0)
+    if( globalUniform.coreQ2RTX != 0 )
     {
-        const float glass = framebufQ2GlassFilter_Sampled.Load(int3(getCheckerboardPix(pix), 0)).a;
-        hdr += globalUniform.glassBlur != 0u && abs(glass) >= 1.0 ?
-            reconstructGlassLayer(pix, false).rgb : godRays.rgb;
+        hdr += globalUniform.glassBlur != 0u && abs( glass ) >= 1.0 ?
+            reconstructGlassLayer( pix, false ).rgb : godRays.rgb;
     }
-    else
+    else if( tpCenter.a == 0.0 )
     {
-        const float q2SplitFlag = framebufThroughput_Sampled.Load(int3( getCheckerboardPix(pix), 0 )).a;
-        if (q2SplitFlag == 0.0)
+        hdr += godRays.rgb;
+    }
+
+    const float strength  = clamp( globalUniform.emissionBlendStrength, 0.0, 1.0 );
+    const float emisScale = globalUniform.emissionMaxScreenColor * strength;
+    if( strength <= 0.0 )
+    {
+        return hdr;
+    }
+
+    if( tpCenter.a == 0.0 || ( globalUniform.glassBlur != 0u && abs( glass ) >= 1.0 ) )
+    {
+        if( all( screenEmis <= (float3)0.0 ) )
         {
-            hdr += godRays.rgb;
+            return hdr;
         }
+        return blendEmissionLayer( hdr, screenEmis * emisScale, emisBlendMode );
     }
 
-    const float strength = clamp( globalUniform.emissionBlendStrength, 0.0, 1.0 );
-    const float3 layer   = screenEmis * globalUniform.emissionMaxScreenColor * strength;
-    return blendEmissionLayer( hdr, layer, emisBlendMode );
+    float3 resolvedRtEmis = (float3)0.0;
+    float3 rtDelta        = evalBounceSampleEmissionDelta( pix, cbPix, emisScale, resolvedRtEmis );
+    if( needResolveCheckerboard( cbPix ) )
+    {
+        const int height    = (int)globalUniform.renderHeight;
+        float3    crossDelta = (float3)0.0;
+        float3    crossEmis  = (float3)0.0;
+        float     weightSum  = 0.0;
+
+        if( !isLeftOutOfBounds( cbPix.x ) )
+        {
+            const int2 nPix = pix + int2( -1, 0 );
+            float3     nEmis;
+            crossDelta += evalBounceSampleEmissionDelta( nPix, getCheckerboardPix( nPix ), emisScale, nEmis );
+            crossEmis  += nEmis;
+            weightSum  += 1.0;
+        }
+        if( !isRightOutOfBounds( cbPix.x ) )
+        {
+            const int2 nPix = pix + int2( 1, 0 );
+            float3     nEmis;
+            crossDelta += evalBounceSampleEmissionDelta( nPix, getCheckerboardPix( nPix ), emisScale, nEmis );
+            crossEmis  += nEmis;
+            weightSum  += 1.0;
+        }
+        if( pix.y + 1 < height )
+        {
+            const int2 nPix = pix + int2( 0, 1 );
+            float3     nEmis;
+            crossDelta += evalBounceSampleEmissionDelta( nPix, getCheckerboardPix( nPix ), emisScale, nEmis );
+            crossEmis  += nEmis;
+            weightSum  += 1.0;
+        }
+        if( pix.y - 1 >= 0 )
+        {
+            const int2 nPix = pix + int2( 0, -1 );
+            float3     nEmis;
+            crossDelta += evalBounceSampleEmissionDelta( nPix, getCheckerboardPix( nPix ), emisScale, nEmis );
+            crossEmis  += nEmis;
+            weightSum  += 1.0;
+        }
+
+        const float3 avgDelta = weightSum > 0.0 ? ( crossDelta / weightSum ) : rtDelta;
+        const float3 avgEmis  = weightSum > 0.0 ? ( crossEmis / weightSum ) : resolvedRtEmis;
+        rtDelta        = lerp( rtDelta, avgDelta, 0.5 );
+        resolvedRtEmis = lerp( resolvedRtEmis, avgEmis, 0.5 );
+    }
+
+    hdr += rtDelta * shaftTransmittance;
+
+    const float3 overlayEmis  = screenEmis - resolvedRtEmis;
+    const float  resolvedPeak = max( resolvedRtEmis.x, max( resolvedRtEmis.y, resolvedRtEmis.z ) );
+    const float  overlayEps   = 4e-3 * max( resolvedPeak, 1.0 );
+    if( any( overlayEmis > overlayEps ) )
+    {
+        hdr = blendEmissionLayer( hdr, max( overlayEmis, (float3)0.0 ) * emisScale, emisBlendMode );
+    }
+
+    return hdr;
 }
 
 [numthreads(COMPUTE_COMPOSE_GROUP_SIZE_X, COMPUTE_COMPOSE_GROUP_SIZE_Y, 1)]
@@ -121,10 +258,13 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     {
         return;
     }
-    float3 color = sampleGlassBackground( pix );
+    bool hasScreenEmis = false;
+    float pureSceneLum = 0.0;
+    float3 color = sampleGlassBackground( pix, hasScreenEmis, pureSceneLum );
     if( any( isnan( color ) ) || any( isinf( color ) ) )
     {
         color = (float3)0.0;
+        pureSceneLum = 0.0;
     }
-    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), 0.0 );
+    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), hasScreenEmis ? -1.0 : pureSceneLum );
 }

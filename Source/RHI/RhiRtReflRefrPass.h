@@ -377,6 +377,7 @@ public:
 
     void SetVolumetricSmoke(const VolumetricSmokeInput &input) { volumetricSmokeInput = input; }
     void SetGpuParticlePool(nvrhi::IBuffer *pBuffer);
+    void SetParticlesAndSmokeActive(bool active) { particlesAndSmokeActive = active; }
 
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
@@ -460,6 +461,9 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool BuildRtPipelineAndTable(nvrhi::IShader *pRaygen,
+                                 nvrhi::rt::PipelineHandle &outPipeline,
+                                 nvrhi::rt::ShaderTableHandle &outTable);
     bool CreateRtPipeline();
 
     bool ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
@@ -534,6 +538,7 @@ private:
     // raygen traces no shadow rays.
     nvrhi::ShaderHandle raygenShader;
     nvrhi::ShaderHandle specializedRaygenShader;
+    nvrhi::ShaderHandle specializedRaygenNoParticlesShader;
     nvrhi::ShaderHandle missShader;
     nvrhi::ShaderHandle closestHitShader;
     nvrhi::ShaderHandle anyHitShader;
@@ -603,6 +608,9 @@ private:
     // per list.
     nvrhi::rt::PipelineHandle pipeline;
     nvrhi::rt::ShaderTableHandle shaderTable;
+    nvrhi::rt::PipelineHandle pipelineNoParticles;
+    nvrhi::rt::ShaderTableHandle shaderTableNoParticles;
+    bool particlesAndSmokeActive = true;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

@@ -142,6 +142,7 @@ void main(
             }
             else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_SKY) != 0u)
             {
+                kind = 2u;
                 rad = evalVolumeIntegrateSkyRadiance(dir);
             }
             else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_READ_WRC_SLOT) != 0u &&
@@ -190,6 +191,10 @@ void main(
         uint backHits = 0u;
         float distSum = 0.0;
         float distSqSum = 0.0;
+        float sumRayLum = 0.0;
+        float maxRayLum = 0.0;
+        float secondMaxRayLum = 0.0;
+        float thirdMaxRayLum = 0.0;
         for (uint r = 0u; r < rayCount; r++)
         {
             if (s_rayKind[r] == 0u)
@@ -199,9 +204,55 @@ void main(
             else
             {
                 const float d = s_rayDirDist[r].w;
+                const float rLum = getLuminance(s_rayRad[r]);
                 validRays++;
                 distSum += d;
                 distSqSum += d * d;
+                sumRayLum += rLum;
+                if (s_rayKind[r] == 1u)
+                {
+                    if (rLum > maxRayLum)
+                    {
+                        thirdMaxRayLum = secondMaxRayLum;
+                        secondMaxRayLum = maxRayLum;
+                        maxRayLum = rLum;
+                    }
+                    else if (rLum > secondMaxRayLum)
+                    {
+                        thirdMaxRayLum = secondMaxRayLum;
+                        secondMaxRayLum = rLum;
+                    }
+                    else if (rLum > thirdMaxRayLum)
+                    {
+                        thirdMaxRayLum = rLum;
+                    }
+                }
+            }
+        }
+
+        const bool probeReject = (validRays == 0u || backHits * 10u > rayCount);
+        if (!probeReject && validRays >= 6u && maxRayLum > 1e-6)
+        {
+            const float trimmedDenom = float(max(int(validRays) - 2, 1));
+            const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
+            const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
+            const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
+            const float outlierCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
+            if (maxRayLum > outlierCap)
+            {
+                for (uint r = 0u; r < rayCount; r++)
+                {
+                    if (s_rayKind[r] == 1u)
+                    {
+                        const float rLum = getLuminance(s_rayRad[r]);
+                        if (rLum > outlierCap && rLum > 1e-6)
+                        {
+                            const float ex = rLum - outlierCap;
+                            const float softL = outlierCap + (ex * outlierCap * 0.25) / (ex + outlierCap * 1.5);
+                            s_rayRad[r] *= (softL / rLum);
+                        }
+                    }
+                }
             }
         }
 
@@ -209,7 +260,7 @@ void main(
         s_probeBackHits = backHits;
         s_probeMeanDist = (validRays > 0u) ? (distSum / float(validRays)) : 0.0;
         s_probeMeanDistSq = (validRays > 0u) ? (distSqSum / float(validRays)) : 0.0;
-        s_probeReject = (validRays == 0u || backHits * 10u > rayCount);
+        s_probeReject = probeReject;
     }
 
     GroupMemoryBarrierWithGroupSync();

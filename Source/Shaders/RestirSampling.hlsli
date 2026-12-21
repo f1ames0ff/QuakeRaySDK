@@ -67,6 +67,7 @@
 #define Q2_RESTIR_FLAG_STORE_EMPTY    (1u << 11)
 #define Q2_RESTIR_FLAG_CANON_IN_RES   (1u << 12)
 #define Q2_RESTIR_FLAG_AUX_IS_OCCLUDED (1u << 13)
+#define Q2_RESTIR_FLAG_CANON_TINTED   (1u << 14)
 #define Q2_RESTIR_FLAG_MASK           0xFF00u
 #define Q2_RESTIR_CANON_SHIFT         16u
 #define Q2_RESTIR_CANON_MASK          0x7FFFu
@@ -227,8 +228,26 @@ void q2RestirStoreEmpty(const int2 pix)
     q2RestirStoreSlot(Q2_RESTIR_SLOT_FINAL, pix, q2RestirMakeEmpty());
 }
 
+uint q2RestirPackCanonTint16(const float3 tint)
+{
+    const float3 c = saturate(tint);
+    const uint r5 = min(uint(round(c.r * 31.0)), 31u);
+    const uint g6 = min(uint(round(c.g * 63.0)), 63u);
+    const uint b5 = min(uint(round(c.b * 31.0)), 31u);
+    return (r5 << 11u) | (g6 << 5u) | b5;
+}
+
+float3 q2RestirUnpackCanonTint16(const uint packed16)
+{
+    return float3(
+        float((packed16 >> 11u) & 0x1Fu) / 31.0,
+        float((packed16 >> 5u) & 0x3Fu) / 63.0,
+        float(packed16 & 0x1Fu) / 31.0);
+}
+
 void q2RestirStoreIntermediateEx(const int2 pix, ShRestirReservoir reservoir, uint flags,
-                                 const uint canonicalLight, const uint occludedLight)
+                                 const uint canonicalLight, const uint occludedLight,
+                                 const float3 canonTint)
 {
     q2RestirClampSamples(reservoir, Q2_RESTIR_COUNT_MASK);
     uint auxLight = canonicalLight;
@@ -253,17 +272,29 @@ void q2RestirStoreIntermediateEx(const int2 pix, ShRestirReservoir reservoir, ui
     reservoir.sampleCount = (reservoir.sampleCount & Q2_RESTIR_COUNT_MASK) |
                             (flags & Q2_RESTIR_FLAG_MASK) |
                             (min(auxLight, Q2_RESTIR_CANON_MASK) << Q2_RESTIR_CANON_SHIFT);
+    if ((flags & Q2_RESTIR_FLAG_CANON_TINTED) != 0u)
+    {
+        const uint safeLight = q2RestirLightId(reservoir.lightIndex);
+        reservoir.lightIndex = (q2RestirPackCanonTint16(canonTint) << 16u) | safeLight;
+    }
     q2RestirStoreSlot(Q2_RESTIR_SLOT_INTERMEDIATE, pix, reservoir);
+}
+
+void q2RestirStoreIntermediateEx(const int2 pix, ShRestirReservoir reservoir, uint flags,
+                                 const uint canonicalLight, const uint occludedLight)
+{
+    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occludedLight, (float3)0.0);
 }
 
 void q2RestirStoreIntermediate(const int2 pix, ShRestirReservoir reservoir, const uint flags,
                                const uint canonicalLight)
 {
-    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, uint(LIGHT_INDEX_NONE));
+    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, uint(LIGHT_INDEX_NONE),
+                                (float3)0.0);
 }
 
 ShRestirReservoir q2RestirLoadIntermediateEx(const int2 pix, out uint flags, out uint canonicalLight,
-                                             out uint occludedLight)
+                                             out uint occludedLight, out float3 canonTint)
 {
     const uint2 resolution = q2RestirResolution();
     ShRestirReservoir reservoir = restirReservoirs[q2RestirSlotIndex(Q2_RESTIR_SLOT_INTERMEDIATE, pix, resolution)];
@@ -289,13 +320,30 @@ ShRestirReservoir q2RestirLoadIntermediateEx(const int2 pix, out uint flags, out
         canonicalLight = uint(LIGHT_INDEX_NONE);
     }
 
+    if ((flags & Q2_RESTIR_FLAG_CANON_TINTED) != 0u)
+    {
+        canonTint = q2RestirUnpackCanonTint16(reservoir.lightIndex >> 16u);
+        reservoir.lightIndex = q2RestirLightId(reservoir.lightIndex);
+    }
+    else
+    {
+        canonTint = (float3)0.0;
+    }
     return reservoir;
+}
+
+ShRestirReservoir q2RestirLoadIntermediateEx(const int2 pix, out uint flags, out uint canonicalLight,
+                                             out uint occludedLight)
+{
+    float3 unusedTint;
+    return q2RestirLoadIntermediateEx(pix, flags, canonicalLight, occludedLight, unusedTint);
 }
 
 ShRestirReservoir q2RestirLoadIntermediate(const int2 pix, out uint flags, out uint canonicalLight)
 {
     uint unusedOccluded;
-    return q2RestirLoadIntermediateEx(pix, flags, canonicalLight, unusedOccluded);
+    float3 unusedTint;
+    return q2RestirLoadIntermediateEx(pix, flags, canonicalLight, unusedOccluded, unusedTint);
 }
 
 bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const bool isSplitSurface)
@@ -432,6 +480,23 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
                                             const float3 toViewerDir, const uint cluster)
 {
     return q2MakeRestirShadeParamsFull(surf, metallic, toViewerDir, cluster, false);
+}
+
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS 4u
+
+bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+{
+    if (globalUniform.restirParams.x < 2u ||
+        q2LightGridOffsets[0] == 0u ||
+        gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return false;
+    }
+    if (q2HasLightGridTail(uint(gridCell)))
+    {
+        return false;
+    }
+    return q2GetLightGridCount(gridCell) <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS;
 }
 
 bool q2RestirSunAvailable()

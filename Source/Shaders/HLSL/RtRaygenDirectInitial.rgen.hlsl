@@ -58,6 +58,14 @@ void main()
     const uint canonSeed16 = q2RestirDeriveSeed16(seed);
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int gridCell = q2GetLightGridCell(surf.position);
+    if (q2RestirShouldUseAdaptiveNee(gridCell))
+    {
+        q2RestirStoreIntermediate(
+            pix, q2RestirMakeEmpty(),
+            Q2_RESTIR_FLAG_NO_SPATIAL | Q2_RESTIR_FLAG_STORE_EMPTY,
+            uint(LIGHT_INDEX_NONE));
+        return;
+    }
     const float sssMask = getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
     const Q2RestirShadeParams params = q2MakeRestirShadeParamsFull(
         surf, metallic, surf.toViewerDir, surf.cluster, sssMask > 0.0);
@@ -109,6 +117,8 @@ void main()
         : uint(LIGHT_INDEX_NONE);
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
+    float3 canonTint = (float3)0.0;
+    bool canonWasTinted = false;
     if (q2RestirIsUsable(reservoir))
     {
         canonicalLight = q2RestirLightId(reservoir.lightIndex);
@@ -143,6 +153,11 @@ void main()
                 {
                     flags |= Q2_RESTIR_FLAG_CANON_VISIBLE;
                 }
+                else
+                {
+                    canonWasTinted = true;
+                    canonTint = saturate(vis);
+                }
             }
         }
         else if (!(getLuminance(light.color) > 0.0) || isSun || sssMask <= 0.0)
@@ -172,7 +187,11 @@ void main()
         (!q2DirectUsesSampleSeed(canonicalLight) || q2RestirSampleSeed16(reservoir.lightIndex) == canonSeed16))
     {
         flags |= Q2_RESTIR_FLAG_CANON_IN_RES;
+        if (canonWasTinted && !q2DirectUsesSampleSeed(canonicalLight))
+        {
+            flags |= Q2_RESTIR_FLAG_CANON_TINTED;
+        }
     }
 
-    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occHintLight);
+    q2RestirStoreIntermediateEx(pix, reservoir, flags, canonicalLight, occHintLight, canonTint);
 }

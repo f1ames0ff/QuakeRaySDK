@@ -284,10 +284,16 @@ Inside **AI Texture Generator**, you can switch providers between **Local (GGUF)
 (fast offline `quakeray_ai_worker` on Vulkan Compute) and **Cloud (Gemini API)**
 (Nano Banana 3 / Gemini image models via `generativelanguage.googleapis.com` with
 a user-provided API key configured in **System -> AI Providers -> Google Gemini**
-and stored locally in `~/.config/quakeray/ai_local.json`, an optional shared material
-prompt, quick presets, and a **Style** selector supporting `Retro Game`, `Pixel Art`,
+and stored locally in `~/.config/quakeray/ai_local.json`, a shared **Texture Prompt**
+plus separate per-map prompts for **Height**, **Normals**, and **Gloss** when enabled,
+quick presets, and a **Style** selector supporting `Retro Game`, `Pixel Art`,
 `Cartoon / Comic`, and `Realism` on **Upscale or Generate** and **PBR Fusion**, while
-**De-lighting** runs strictly with local `StableDelight`). Controls follow an aligned
+**De-lighting** runs strictly with local `StableDelight`). Under **PBR Fusion**, **Generate**
+checkboxes (`Height`, `Normals`, `Gloss`) explicitly choose which maps Gemini generates in
+sequential passes independently of the **Preview / Apply** slot selector, while per-map
+provenance badges (`Gemini`, `Derived from Height`, `Local fallback`, `Local GGUF`) and
+amber fallback notices clarify whenever a previewed map came from local synthesis rather
+than Gemini. Controls follow an aligned
 two-column form grid with left-aligned labels, 50%/50% side-by-side preview panes,
 and commit-on-release sliders. All dialog generation and post-process parameters
 persist across consecutive textures and sessions (click red **Reset All** with
@@ -309,15 +315,18 @@ tabs follow the natural order for upgrading a legacy surface (with a separate si
    remove baked directional highlights and shadows from `texture_base` while keeping
    albedo detail intact, so relit materials do not double-shade under ray-traced
    lights, and feeds directly into **PBR Fusion** (*Use De-lit diffuse*).
-3. **PBR Fusion (`PBRFusion4`):** Runs single-pass diffusion on the full working
-   canvas (`512`/`768`/`1024 px` with `halo = 0`), applies periodic border seam
-   healing when `Seamless` is enabled, and maintains completely independent per-map
-   post-processing parameters for **Height**, **Normals** (`Strength` + `Micro-detail`
-   + `Invert Y`), and **Gloss** (`Pre-smooth`, `Invert`, `Smooth`, `Contrast / Gain`,
+3. **PBR Fusion (`PBRFusion4` / Cloud Gemini):** Under **Local (GGUF)** runs single-pass
+   diffusion on the full working canvas (`512`/`768`/`1024 px` with `halo = 0`), deriving
+   normals and gloss from height; under **Cloud (Gemini API)** runs sequential passes for any
+   checked combination of **Height**, direct RGB tangent-space **Normals**, and **Gloss**,
+   preserving unaffected maps on partial regeneration and applying periodic border seam
+   healing when `Seamless` is enabled. Independent per-map post-processing parameters cover
+   **Height**, **Normals** (`Invert`, `Invert Y`, `Smooth`, `Strength`, `Micro-detail`),
+   and **Gloss** (`Pre-smooth`, `Invert`, `Smooth`, `Contrast / Gain`,
    `Bias / Threshold`) with direct `Height` / `Normal` / `Gloss` previews. Click
-   **Apply** to write the active slot, or **Apply All** to write `_height.tga`,
-   `_normals.tga`, and `_gloss.tga` into their per-kind folders and bind all three
-   slots in one click.
+   **Apply <Map>** to write the active slot, or **Apply All** / **Apply Ready (2)** to write
+   ready `_height.tga`, `_normals.tga`, and `_gloss.tga` maps into their per-kind folders and
+   bind their slots in one click.
 
 Applied `texture_height` maps and the `parallax_scale` slider drive Relief Parallax
 Occlusion Mapping (linear ray march + binary search + cavity micro-AO) in primary
@@ -424,6 +433,14 @@ implemented.
 - **Shared 3D translate/rotate gizmo (`EditorGizmo`)**: unified arrow-axis
   translation and arc-axis rotation gizmo shared between placed lights/entities
   and dismemberment cut planes.
+- **Global / System -> Collision Boxes (`EditorPhysicsDebug`)**: global debug
+  wireframe toggle (default OFF; also mirrored in **View -> Collision Boxes (Physics)**
+  and `--physics-collision-boxes`) drawing semi-transparent color-coded 3D
+  wireframes of real physics colliders across both the 3D scene and model
+  previews — Jolt ragdoll capsules/spheres, Jolt convex hulls and destruction
+  chunk AABBs/OBBs, kinematic brushes, fallback scene/decoration prop bounds,
+  and optional host-supplied map prop collision shells (`EditorScene::collisionColliders`
+  / `EditorFormatAdapter::collectSceneColliders`).
 
 The current loader uses Quake units and Z-up (`kEditorUnitsPerMeter = 40.0f`).
 `QR_API_VERSION 1.07.0000` accepts the Z-up orientation via

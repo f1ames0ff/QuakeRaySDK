@@ -969,7 +969,7 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
         const uint salt = saltBase + k * 4u;
         const float2 pointRnd = rnd16_2(sampleSeed, salt);
         const float2 uv = sampleConvexPolygon(l.uvVerts, l.numVerts, pointRnd.x, pointRnd.y);
-        const float mask = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv, 0.0).b : 1.0;
+        const float mask = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv, 1.0).b : 1.0;
         const float3 pos = texturedAreaLightWorldPos(l, uv);
         const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, surfPosition);
         const float cosNL = max(dot(l.normal, lightToSurf.dir), 0.0);

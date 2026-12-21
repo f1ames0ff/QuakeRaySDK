@@ -772,6 +772,24 @@ void AppendOwnedSectionToggleValues(
     }
 }
 
+void AppendOwnedAlphaMatteValues(const EditorMaterialParams &params,
+                                 std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.alphaMatteMode == EditorAlphaMatteMode::None)
+    {
+        return;
+    }
+    values.emplace_back("alpha_matte", EditorAlphaMatteModeKey(params.alphaMatteMode));
+    if (std::fabs(params.alphaMatteThreshold - kEditorDefaultAlphaMatteThreshold) >= 1.0e-4f)
+    {
+        values.emplace_back("alpha_matte_threshold", FormatFloat(params.alphaMatteThreshold));
+    }
+    if (std::fabs(params.alphaMatteSoftness - kEditorDefaultAlphaMatteSoftness) >= 1.0e-4f)
+    {
+        values.emplace_back("alpha_matte_softness", FormatFloat(params.alphaMatteSoftness));
+    }
+}
+
 void AppendOwnedTailValues(const EditorMaterialParams &params,
                            std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -781,6 +799,7 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
     }
     AppendOwnedLightAndShaftTailValues(params, values);
     AppendOwnedSectionToggleValues(params, values);
+    AppendOwnedAlphaMatteValues(params, values);
     if (params.hasColorEmissive && !params.emissiveBlocks.empty())
     {
         values.emplace_back("luma", std::string());
@@ -2083,12 +2102,36 @@ void ApplyParticleMediumScalarKey(std::string_view key, std::string_view value,
     }
 }
 
+void ApplyAlphaMatteScalarKey(std::string_view key, std::string_view value,
+                              EditorMaterialParams &params)
+{
+    if (key == "alpha_matte")
+    {
+        EditorAlphaMatteMode parsed = EditorAlphaMatteMode::None;
+        if (ParseEditorAlphaMatteMode(value, parsed))
+        {
+            params.alphaMatteMode = parsed;
+        }
+    }
+    else if (key == "alpha_matte_threshold")
+    {
+        params.alphaMatteThreshold =
+            std::clamp(FloatOf(value, params.alphaMatteThreshold), 0.0f, 0.95f);
+    }
+    else if (key == "alpha_matte_softness")
+    {
+        params.alphaMatteSoftness =
+            std::clamp(FloatOf(value, params.alphaMatteSoftness), 0.0f, 1.0f);
+    }
+}
+
 struct MaterialReadToggleFlags
 {
     bool hasSssStrength = false;
     bool hasEmissiveEnabled = false;
     bool clearedEmissiveTexture = false;
     bool hasGlossEnabled = false;
+    bool clearedGlossTexture = false;
     bool hasSssEnabled = false;
 };
 
@@ -2156,7 +2199,21 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
         ApplyWaterOpticsScalarKey(key, value, params);
         ApplyWaterFlowFoamScalarKey(key, value, params);
         ApplyParticleMediumScalarKey(key, value, params);
+        ApplyAlphaMatteScalarKey(key, value, params);
     }
+}
+
+bool HasEmissivePayloadForToggle(const EditorMaterialParams &params)
+{
+    return !params.emissiveTexture.empty() || params.hasColorEmissive ||
+           params.emissiveFactor != 1.0f || params.lumaBlend >= 0;
+}
+
+bool HasGlossPayloadForToggle(const EditorMaterialParams &params)
+{
+    return !params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
+           params.metalnessFactor > 0.0f || params.metalnessFromNormalAlpha ||
+           params.hasColorGloss || !params.glossBlocks.empty();
 }
 
 void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
@@ -2164,23 +2221,17 @@ void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
 {
     if (!flags.hasEmissiveEnabled)
     {
-        const bool hasEmissivePayload =
-            !params.emissiveTexture.empty() || params.hasColorEmissive ||
-            params.emissiveFactor != 1.0f || params.lumaBlend >= 0;
-        if (flags.clearedEmissiveTexture && !hasEmissivePayload)
-        {
-            params.emissiveEnabled = false;
-        }
-        else
-        {
-            params.emissiveEnabled = params.emissiveEnabled || hasEmissivePayload;
-        }
+        const bool hasEmissivePayload = HasEmissivePayloadForToggle(params);
+        params.emissiveEnabled = (flags.clearedEmissiveTexture && !hasEmissivePayload)
+                                     ? false
+                                     : (params.emissiveEnabled || hasEmissivePayload);
     }
     if (!flags.hasGlossEnabled)
     {
-        params.glossEnabled = params.glossEnabled || !params.glossTexture.empty() ||
-                              params.roughnessOverride >= 0.0f || params.metalnessFactor > 0.0f ||
-                              params.metalnessFromNormalAlpha || params.hasColorGloss;
+        const bool hasGlossPayload = HasGlossPayloadForToggle(params);
+        params.glossEnabled = (flags.clearedGlossTexture && !hasGlossPayload)
+                                  ? false
+                                  : (params.glossEnabled || hasGlossPayload);
     }
 }
 
@@ -3398,6 +3449,9 @@ bool IsEmittedMaterialKey(std::string_view key,
         "luma_blend",
         "emissive_blend",
         "transparency",
+        "alpha_matte",
+        "alpha_matte_threshold",
+        "alpha_matte_softness",
         "is_light",
         "exact_normals",
         "force_rasterize",
@@ -3579,6 +3633,10 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
     const std::string materialsDirectory = EditorDirectoryOf(paths.materials);
     paths.materialsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                             "/qray.backup_materials.yaml";
+    paths.effects = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                    "/qray.effects.yaml";
+    paths.effectsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                          "/qray.backup_effects.yaml";
     paths.dismember = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                       "/qray.dismember.yaml";
     paths.dismemberBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
@@ -3596,10 +3654,34 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
     return paths;
 }
 
+void EditorMaterialsDocument::RebuildNameIndex()
+{
+    m_sortedNames.clear();
+    if (m_text.empty())
+    {
+        return;
+    }
+
+    const std::vector<TextLine> lines = SplitLines(m_text);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::string found;
+        if (NameOf(lines[i].View(m_text), found))
+        {
+            m_sortedNames.push_back(std::move(found));
+        }
+    }
+
+    std::sort(m_sortedNames.begin(), m_sortedNames.end());
+    m_sortedNames.erase(std::unique(m_sortedNames.begin(), m_sortedNames.end()),
+                        m_sortedNames.end());
+}
+
 bool EditorMaterialsDocument::Load(const std::string &path, std::string &error)
 {
     m_text.clear();
     m_exists = false;
+    RebuildNameIndex();
 
     FILE *probe = OpenFilePortable(path, "rb");
 
@@ -3617,6 +3699,7 @@ bool EditorMaterialsDocument::Load(const std::string &path, std::string &error)
     }
 
     m_exists = true;
+    RebuildNameIndex();
     return true;
 }
 
@@ -3624,6 +3707,7 @@ bool EditorMaterialsDocument::LoadFromText(std::string text)
 {
     m_text = std::move(text);
     m_exists = true;
+    RebuildNameIndex();
     return true;
 }
 
@@ -3666,28 +3750,33 @@ size_t EditorMaterialsDocument::FindEntry(const std::string &name) const
 
 bool EditorMaterialsDocument::HasMaterial(const std::string &name) const
 {
-    return FindEntry(name) != size_t(-1);
-}
-
-bool EditorMaterialsDocument::HasMaterialWithPrefix(const std::string &prefix) const
-{
-    const std::string lowerPrefix = Lowercase(prefix);
-    if (lowerPrefix.empty() || m_text.empty())
+    if (m_sortedNames.empty())
     {
         return false;
     }
 
-    const std::vector<TextLine> lines = SplitLines(m_text);
-    for (size_t i = 0; i < lines.size(); i++)
+    std::string candidates[8];
+    const size_t count = MaterialNameCandidates(name, candidates, 8);
+    for (size_t i = 0; i < count; i++)
     {
-        std::string found;
-        if (NameOf(lines[i].View(m_text), found) &&
-            found.compare(0, lowerPrefix.size(), lowerPrefix) == 0)
+        if (std::binary_search(m_sortedNames.begin(), m_sortedNames.end(), candidates[i]))
         {
             return true;
         }
     }
     return false;
+}
+
+bool EditorMaterialsDocument::HasMaterialWithPrefix(const std::string &prefix) const
+{
+    const std::string lowerPrefix = Lowercase(prefix);
+    if (lowerPrefix.empty() || m_sortedNames.empty())
+    {
+        return false;
+    }
+
+    const auto it = std::lower_bound(m_sortedNames.begin(), m_sortedNames.end(), lowerPrefix);
+    return it != m_sortedNames.end() && it->compare(0, lowerPrefix.size(), lowerPrefix) == 0;
 }
 
 namespace
@@ -3810,6 +3899,10 @@ bool HandleMaterialTextureAndBumpKey(std::string_view key, std::string_view valu
     if (key == "texture_emissive" && params.emissiveTexture.empty())
     {
         toggleFlags.clearedEmissiveTexture = true;
+    }
+    if (key == "texture_gloss" && params.glossTexture.empty())
+    {
+        toggleFlags.clearedGlossTexture = true;
     }
     return true;
 }
@@ -3976,29 +4069,55 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
 namespace
 {
 
+bool ValuesContainKey(const std::vector<std::pair<const char *, std::string>> &values,
+                      std::string_view key)
+{
+    for (const auto &kv : values)
+    {
+        if (std::string_view(kv.first) == key)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AppendFalseIfAbsent(std::vector<std::pair<const char *, std::string>> &values,
+                         const char *key)
+{
+    if (!ValuesContainKey(values, key))
+    {
+        values.emplace_back(key, "false");
+    }
+}
+
 std::vector<std::pair<const char *, std::string>>
 OwnedEntryValues(const EditorMaterialEntry &entry)
 {
     std::vector<std::pair<const char *, std::string>> values = OwnedValues(entry.params);
+    if (entry.clearDefaultNormals && entry.params.normalTexture.empty())
+    {
+        values.emplace_back("texture_normals", "NONE");
+    }
+    if (entry.clearDefaultHeight && entry.params.heightTexture.empty())
+    {
+        values.emplace_back("texture_height", "NONE");
+    }
     if (entry.clearDefaultEmissive && entry.params.emissiveTexture.empty())
     {
         values.emplace_back("texture_emissive", "NONE");
     }
+    if (entry.clearDefaultGloss && entry.params.glossTexture.empty())
+    {
+        values.emplace_back("texture_gloss", "NONE");
+    }
     if (entry.clearDefaultEmissiveEnabled && !entry.params.emissiveEnabled)
     {
-        bool hasEmissiveEnabledKey = false;
-        for (const auto &kv : values)
-        {
-            if (std::string_view(kv.first) == "emissive_enabled")
-            {
-                hasEmissiveEnabledKey = true;
-                break;
-            }
-        }
-        if (!hasEmissiveEnabledKey)
-        {
-            values.emplace_back("emissive_enabled", "false");
-        }
+        AppendFalseIfAbsent(values, "emissive_enabled");
+    }
+    if (entry.clearDefaultGlossEnabled && !entry.params.glossEnabled)
+    {
+        AppendFalseIfAbsent(values, "gloss_enabled");
     }
     if (entry.clearDefaultMirror && !entry.params.mirror)
     {

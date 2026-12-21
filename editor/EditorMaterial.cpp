@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -189,7 +190,7 @@ bool HasFullbright(const EditorTexture *texture)
 
 bool HasEmbeddedPbrMasks(const EditorTexture *texture)
 {
-    return texture != nullptr &&
+    return texture != nullptr && texture->defaultGlossTexture.empty() &&
            (!texture->roughnessMask.empty() || !texture->metallicMask.empty());
 }
 
@@ -994,11 +995,12 @@ bool IsChromeCapableMaterial(const EditorMaterialParams &material,
         return false;
     }
 
-    const bool hasExplicitGloss = !material.glossTexture.empty() ||
-                                  (material.hasColorGloss && !material.glossBlocks.empty());
     const bool hasMirrorRoughness =
         material.roughnessOverride >= 0.0f && material.roughnessOverride < 0.02f;
-    return hasExplicitGloss || hasMirrorRoughness;
+    const bool hasColorGloss = material.hasColorGloss && !material.glossBlocks.empty();
+    const bool hasMetallicGlossMap =
+        !material.glossTexture.empty() && material.metalnessFactor > 0.0f;
+    return hasMirrorRoughness || hasColorGloss || hasMetallicGlossMap;
 }
 
 bool IsWaterFamilyPassThrough(QrGeometryPassThroughType passThrough)
@@ -1013,26 +1015,34 @@ bool HasIdentityTexCoordTransform(const EditorMaterialParams &material)
            material.textureOffsetU == 0.0f && material.textureOffsetV == 0.0f;
 }
 
+QrGeometryPassThroughType ResolveMaterialBasePassThrough(const EditorMaterialParams &material,
+                                                         QrGeometryPassThroughType derivedPassThrough)
+{
+    switch (material.type)
+    {
+    case EditorMaterialType::Glass:
+        return QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+    case EditorMaterialType::Water:
+        return QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    case EditorMaterialType::None:
+        if (material.alphaMatteMode != EditorAlphaMatteMode::None &&
+            derivedPassThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+        {
+            return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
+        }
+        return derivedPassThrough;
+    }
+    return derivedPassThrough;
+}
+
 void ApplyMaterialPassThroughAndRoughness(const EditorMaterialParams &material,
                                           QrGeometryPassThroughType derivedPassThrough,
                                           QrGeometryUploadInfo &upload)
 {
-    QrGeometryPassThroughType passThrough = derivedPassThrough;
+    QrGeometryPassThroughType passThrough = ResolveMaterialBasePassThrough(material, derivedPassThrough);
 
     const bool glass = material.type == EditorMaterialType::Glass;
     const bool water = material.type == EditorMaterialType::Water;
-
-    switch (material.type)
-    {
-    case EditorMaterialType::Glass:
-        passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-        break;
-    case EditorMaterialType::Water:
-        passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-        break;
-    case EditorMaterialType::None:
-        break;
-    }
 
     // The game's is_mirror: glass and water outrank a mirror, and only a surface neither of
     // them claimed keeps the mirror pass-through. A water or acid surface arrives here as a
@@ -1359,6 +1369,224 @@ bool EditorMaterialPromotesOverlayToTraced(const EditorMaterialParams &material)
            material.type == EditorMaterialType::Water;
 }
 
+namespace
+{
+
+uint8_t ClampMatteByte(float v)
+{
+    return uint8_t(std::clamp(std::lround(v * 255.0f), 0l, 255l));
+}
+
+void ApplyBlackAlphaMattePixel(uint8_t ioRgba[4], float t0, float t1)
+{
+    const float r = float(ioRgba[0]) / 255.0f;
+    const float g = float(ioRgba[1]) / 255.0f;
+    const float b = float(ioRgba[2]) / 255.0f;
+    const float m = std::max({ r, g, b });
+    if (m <= t0)
+    {
+        ioRgba[0] = 0u;
+        ioRgba[1] = 0u;
+        ioRgba[2] = 0u;
+        ioRgba[3] = 0u;
+        return;
+    }
+    if (m >= t1)
+    {
+        return;
+    }
+
+    const float u = std::clamp((m - t0) / std::max(t1 - t0, 1.0e-4f), 0.0f, 1.0f);
+    const float alphaKey = u * u * (3.0f - 2.0f * u);
+    const float gain = t1 / std::max(m, 1.0e-4f);
+    ioRgba[0] = ClampMatteByte(std::min(r * gain, 1.0f));
+    ioRgba[1] = ClampMatteByte(std::min(g * gain, 1.0f));
+    ioRgba[2] = ClampMatteByte(std::min(b * gain, 1.0f));
+    ioRgba[3] = ClampMatteByte((float(ioRgba[3]) / 255.0f) * alphaKey);
+}
+
+void ApplyWhiteAlphaMattePixel(uint8_t ioRgba[4], float t0, float t1)
+{
+    const float r = float(ioRgba[0]) / 255.0f;
+    const float g = float(ioRgba[1]) / 255.0f;
+    const float b = float(ioRgba[2]) / 255.0f;
+    const float d = 1.0f - std::min({ r, g, b });
+    if (d <= t0)
+    {
+        ioRgba[0] = 255u;
+        ioRgba[1] = 255u;
+        ioRgba[2] = 255u;
+        ioRgba[3] = 0u;
+        return;
+    }
+    if (d >= t1)
+    {
+        return;
+    }
+
+    const float u = std::clamp((d - t0) / std::max(t1 - t0, 1.0e-4f), 0.0f, 1.0f);
+    const float alphaKey = u * u * (3.0f - 2.0f * u);
+    const float gain = t1 / std::max(d, 1.0e-4f);
+    ioRgba[0] = ClampMatteByte(1.0f - std::min((1.0f - r) * gain, 1.0f));
+    ioRgba[1] = ClampMatteByte(1.0f - std::min((1.0f - g) * gain, 1.0f));
+    ioRgba[2] = ClampMatteByte(1.0f - std::min((1.0f - b) * gain, 1.0f));
+    ioRgba[3] = ClampMatteByte((float(ioRgba[3]) / 255.0f) * alphaKey);
+}
+
+bool AccumulateOpaqueNeighborRgb(const std::vector<uint8_t> &src, uint32_t width, uint32_t height,
+                                 uint32_t x, uint32_t y, uint8_t outRgb[3])
+{
+    uint32_t sumR = 0;
+    uint32_t sumG = 0;
+    uint32_t sumB = 0;
+    uint32_t count = 0;
+    const int32_t x0 = (x > 0u) ? -1 : 0;
+    const int32_t x1 = (x + 1u < width) ? 1 : 0;
+    const int32_t y0 = (y > 0u) ? -1 : 0;
+    const int32_t y1 = (y + 1u < height) ? 1 : 0;
+
+    for (int32_t dy = y0; dy <= y1; dy++)
+    {
+        for (int32_t dx = x0; dx <= x1; dx++)
+        {
+            if (dx == 0 && dy == 0)
+            {
+                continue;
+            }
+            const size_t nIdx = (size_t(int32_t(y) + dy) * width + size_t(int32_t(x) + dx)) * 4u;
+            if (src[nIdx + 3u] == 0u)
+            {
+                continue;
+            }
+            sumR += src[nIdx + 0u];
+            sumG += src[nIdx + 1u];
+            sumB += src[nIdx + 2u];
+            count++;
+        }
+    }
+
+    if (count == 0u)
+    {
+        return false;
+    }
+    outRgb[0] = uint8_t(sumR / count);
+    outRgb[1] = uint8_t(sumG / count);
+    outRgb[2] = uint8_t(sumB / count);
+    return true;
+}
+
+void BleedCutoutPass(std::vector<uint8_t> &ioRgba, uint32_t width, uint32_t height)
+{
+    const std::vector<uint8_t> src = ioRgba;
+    for (uint32_t y = 0u; y < height; y++)
+    {
+        for (uint32_t x = 0u; x < width; x++)
+        {
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            if (src[idx + 3u] != 0u)
+            {
+                continue;
+            }
+            uint8_t rgb[3] = {};
+            if (AccumulateOpaqueNeighborRgb(src, width, height, x, y, rgb))
+            {
+                ioRgba[idx + 0u] = rgb[0];
+                ioRgba[idx + 1u] = rgb[1];
+                ioRgba[idx + 2u] = rgb[2];
+            }
+        }
+    }
+}
+
+} // namespace
+
+const char *EditorAlphaMatteModeKey(EditorAlphaMatteMode mode)
+{
+    switch (mode)
+    {
+    case EditorAlphaMatteMode::Black:
+        return "black";
+    case EditorAlphaMatteMode::White:
+        return "white";
+    case EditorAlphaMatteMode::None:
+    default:
+        return "none";
+    }
+}
+
+bool ParseEditorAlphaMatteMode(std::string_view text, EditorAlphaMatteMode &outMode)
+{
+    std::string low;
+    low.reserve(text.size());
+    for (unsigned char ch : text)
+    {
+        if (!std::isspace(ch))
+        {
+            low.push_back(char(std::tolower(ch)));
+        }
+    }
+    if (low == "none" || low == "off")
+    {
+        outMode = EditorAlphaMatteMode::None;
+        return true;
+    }
+    if (low == "black" || low == "unmatte_black" || low == "black_matte")
+    {
+        outMode = EditorAlphaMatteMode::Black;
+        return true;
+    }
+    if (low == "white" || low == "unmatte_white" || low == "white_matte")
+    {
+        outMode = EditorAlphaMatteMode::White;
+        return true;
+    }
+    return false;
+}
+
+void ApplyEditorAlphaMattePixel(uint8_t ioRgba[4], EditorAlphaMatteMode mode,
+                                float threshold, float softness)
+{
+    if (mode == EditorAlphaMatteMode::None || ioRgba == nullptr)
+    {
+        return;
+    }
+    const float t0 = std::clamp(std::isfinite(threshold) ? threshold : 0.04f, 0.0f, 0.95f);
+    const float span = std::max(std::clamp(std::isfinite(softness) ? softness : 0.30f, 0.0f, 1.0f),
+                                0.005f);
+    const float t1 = std::min(1.0f, t0 + span);
+    if (mode == EditorAlphaMatteMode::Black)
+    {
+        ApplyBlackAlphaMattePixel(ioRgba, t0, t1);
+    }
+    else if (mode == EditorAlphaMatteMode::White)
+    {
+        ApplyWhiteAlphaMattePixel(ioRgba, t0, t1);
+    }
+}
+
+void ApplyEditorAlphaMatteRgba(std::vector<uint8_t> &ioRgba, EditorAlphaMatteMode mode,
+                               float threshold, float softness)
+{
+    if (mode == EditorAlphaMatteMode::None)
+    {
+        return;
+    }
+    for (size_t i = 0; i + 3u < ioRgba.size(); i += 4u)
+    {
+        ApplyEditorAlphaMattePixel(&ioRgba[i], mode, threshold, softness);
+    }
+}
+
+void BleedEditorTransparentCutoutRgb(std::vector<uint8_t> &ioRgba, uint32_t width, uint32_t height)
+{
+    if (width == 0u || height == 0u || ioRgba.size() != size_t(width) * size_t(height) * 4u)
+    {
+        return;
+    }
+    BleedCutoutPass(ioRgba, width, height);
+    BleedCutoutPass(ioRgba, width, height);
+}
+
 void ApplyEditorSubsurface(const EditorMaterialParams &material, QrGeometryUploadInfo &upload)
 {
     const bool allowedPassThrough =
@@ -1542,10 +1770,19 @@ float ComputeHdrEmissiveGain(const EditorMaterialParams &material)
 
 float ScaleLumaScreenEmission(float lightBrightness, float gain)
 {
-    constexpr float kLightBrightnessScreenEmissionScale = 0.35f;
+    constexpr float kUnitLampScreenEmissionScale = 0.85f;
+    constexpr float kAboveUnitLampSlope = 0.34f;
     const float safeBrightness =
         std::isfinite(lightBrightness) ? std::max(lightBrightness, 0.0f) : 0.0f;
-    const float scale = safeBrightness * kLightBrightnessScreenEmissionScale * gain;
+    if (!(safeBrightness > 0.0f))
+    {
+        return 1e-6f;
+    }
+    const float lampCurve =
+        (safeBrightness <= 1.0f)
+            ? (kUnitLampScreenEmissionScale * std::pow(safeBrightness, 0.45f))
+            : (kUnitLampScreenEmissionScale + kAboveUnitLampSlope * (safeBrightness - 1.0f));
+    const float scale = lampCurve * gain;
     return std::clamp(scale > 0.0f ? scale : 1e-6f, 1e-6f, 1000.0f);
 }
 
@@ -1838,6 +2075,8 @@ struct BakeNeedFlags
     bool needsSss = false;
     bool neutralMirrorAlbedo = false;
     bool uniformEmissiveForRaster = false;
+    bool wantsEmissiveTint = false;
+    bool wantsAlphaMatte = false;
 };
 
 bool ShouldBakeSss(const EditorMaterialParams &params, int32_t normal, int32_t sssTex, bool glass)
@@ -1850,12 +2089,22 @@ bool ShouldBakeSss(const EditorMaterialParams &params, int32_t normal, int32_t s
     return sssTex >= 0 || !params.sssBlocks.empty() || normal >= 0;
 }
 
-bool NeedsMaterialBake(const BakeNeedFlags &f)
+bool NeedsMaterialSlotBake(const BakeNeedFlags &f)
 {
     return f.gloss >= 0 || f.wantsNormal || f.heightTex >= 0 || f.emissive >= 0 ||
-           f.passesLight || f.blendsEmission || f.metalFromNormalAlpha || f.masksEmission ||
-           f.masksGloss || f.paintsOverlay || f.fullbright || f.needsSss ||
-           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster;
+           f.passesLight || f.metalFromNormalAlpha || f.paintsOverlay || f.needsSss;
+}
+
+bool NeedsMaterialFeatureBake(const BakeNeedFlags &f)
+{
+    return f.blendsEmission || f.masksEmission || f.masksGloss || f.fullbright ||
+           f.neutralMirrorAlbedo || f.uniformEmissiveForRaster || f.wantsEmissiveTint ||
+           f.wantsAlphaMatte;
+}
+
+bool NeedsMaterialBake(const BakeNeedFlags &f)
+{
+    return NeedsMaterialSlotBake(f) || NeedsMaterialFeatureBake(f);
 }
 
 SourceImage SelectBakeFallbackImage(const SourceImage &albedo, const SourceImage &gloss,
@@ -2014,7 +2263,8 @@ void SampleBakeRoughnessMetallic(const BakeRoughnessInputs &inputs, uint32_t x, 
         uint8_t glossPixel[4] = {};
         SampleSourceBilinear(inputs.gloss, x, y, inputs.targetWidth, inputs.targetHeight,
                              glossPixel);
-        const float glossVal = glossPixel[0] / 255.0f;
+        const float glossVal =
+            float(std::max({ glossPixel[0], glossPixel[1], glossPixel[2] })) / 255.0f;
         roughness = ComputeGlossMapRoughness(inputs, glossVal);
         if (!inputs.metalFromNormalAlpha)
         {
@@ -2171,6 +2421,9 @@ struct BakeAlbedoTarget
     bool neutralMirrorAlbedo = false;
     uint32_t targetWidth = 0;
     uint32_t targetHeight = 0;
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 };
 
 void StampBakeAlbedoAndOverlay(const BakeAlbedoTarget &target, uint32_t x, uint32_t y,
@@ -2188,6 +2441,8 @@ void StampBakeAlbedoAndOverlay(const BakeAlbedoTarget &target, uint32_t x, uint3
         uint8_t base[4] = {};
         SampleSourceBilinear(target.albedoImage, x, y, target.targetWidth, target.targetHeight,
                              base);
+        ApplyEditorAlphaMattePixel(base, target.alphaMatteMode, target.alphaMatteThreshold,
+                                   target.alphaMatteSoftness);
 
         // gl_texmgr.c multiplies the albedo by base_factor and keeps the alpha only where the
         // texture is meant to carry one; a scene image's alpha is already what the map's
@@ -2581,6 +2836,10 @@ BakeNeedFlags BuildNeedFlagsForContext(const EditorMaterialParams &params,
 {
     const bool uniformEmissiveForRaster =
         out.uniformEmissive && params.forceRasterize && params.emissiveFactor > 0.0f;
+    const bool wantsEmissiveTint =
+        params.enabled && params.emissiveEnabled && params.hasEmissiveTint &&
+        (out.emissive >= 0 || out.masksEmission || out.activeFullbright ||
+         (out.uniformEmissive && params.emissiveFactor > 0.0f));
     return BakeNeedFlags{ out.gloss,
                           out.normal >= 0,
                           out.heightTex,
@@ -2594,7 +2853,9 @@ BakeNeedFlags BuildNeedFlagsForContext(const EditorMaterialParams &params,
                           NeedsFullbrightBake(out.albedoTex, params),
                           out.needsSss,
                           out.neutralMirrorAlbedo,
-                          uniformEmissiveForRaster };
+                          uniformEmissiveForRaster,
+                          wantsEmissiveTint,
+                          params.alphaMatteMode != EditorAlphaMatteMode::None };
 }
 
 bool ResolveBakeContext(const std::string &name, const EditorMaterialParams &params,
@@ -2680,6 +2941,23 @@ void AccumulatePixelEmissionStats(const uint8_t *emissRgb, bool hasEmissRgb, flo
     AccumulateGlow(emission, x, y, emissAccum.glow);
 }
 
+void ApplyBakedEmissiveTintIfEnabled(const EditorMaterialParams &params,
+                                     const BakeResolvedContext &ctx, float emission,
+                                     uint8_t *albedoPixel, uint8_t emissRgb[3], bool &hasEmissRgb)
+{
+    if (!params.hasEmissiveTint || emission <= 0.0f)
+    {
+        return;
+    }
+    const bool useUnit = ctx.uniformEmissive || (ctx.activeFullbright && ctx.fullbrightUnscaled);
+    const float denom =
+        useUnit ? (ctx.uniformScaleByFactor ? std::min(1.0f, ctx.emission) : 1.0f) : ctx.emission;
+    const float maskW = (denom > 1.0e-6f) ? std::clamp(emission / denom, 0.0f, 1.0f)
+                                          : std::clamp(emission, 0.0f, 1.0f);
+    ApplyEditorEmissiveTintToPixel(params.emissiveTint, maskW, emissRgb, hasEmissRgb, albedoPixel,
+                                   emissRgb);
+}
+
 void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeResolvedContext &ctx,
                                  const BakeRasterOutputs &out)
 {
@@ -2734,6 +3012,8 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
         ctx.albedoImage,         ctx.overlayImage, params.baseFactor,
         ctx.compositeOverlay,    ctx.neutralMirrorAlbedo,
         ctx.targetWidth,         ctx.targetHeight,
+        params.alphaMatteMode,   params.alphaMatteThreshold,
+        params.alphaMatteSoftness,
     };
     const BakeNormalAlphaInputs normalAlphaInputs{
         ctx.heightImage, sssMaskBytes, ctx.targetWidth, ctx.targetHeight, ctx.glass,
@@ -2755,8 +3035,13 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             uint8_t pixelBlend = blendCode;
             uint8_t emissRgb[3] = {};
             bool hasEmissRgb = false;
-            float emission = SampleBakedEmissionIfEnabled(
+            const float emission = SampleBakedEmissionIfEnabled(
                 emitEnabled, emissionInputs, x, y, pixelBlend, emissRgb, hasEmissRgb);
+            if (emitEnabled)
+            {
+                ApplyBakedEmissiveTintIfEnabled(params, ctx, emission, albedoData.data() + offset,
+                                                 emissRgb, hasEmissRgb);
+            }
             AccumulatePixelEmissionStats(emissRgb, hasEmissRgb, emission, albedoData.data() + offset,
                                          x, y, emissAccum);
 
@@ -2770,6 +3055,10 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             normalData[offset + 3] =
                 ResolveBakedNormalAlpha(normalAlphaInputs, x, y, maskPixelIndex);
         }
+    }
+    if (params.alphaMatteMode != EditorAlphaMatteMode::None)
+    {
+        BleedEditorTransparentCutoutRgb(albedoData, ctx.targetWidth, ctx.targetHeight);
     }
     emissAccum.mean *= double(ctx.underlayOpenFraction);
 }
@@ -2823,10 +3112,22 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
     key.height = ctx.targetHeight;
     key.bumpScale = params.bumpScale;
     key.transparency = ctx.transparency;
+    if (params.alphaMatteMode != EditorAlphaMatteMode::None)
+    {
+        key.alphaMatteMode = params.alphaMatteMode;
+        key.alphaMatteThreshold = params.alphaMatteThreshold;
+        key.alphaMatteSoftness = params.alphaMatteSoftness;
+    }
     key.lumaBlend = params.lumaBlend;
     key.metalnessFromNormalAlpha = params.glossEnabled && params.metalnessFromNormalAlpha;
     key.enabled = params.enabled;
+    key.emissiveEnabled = params.emissiveEnabled;
     key.uniformEmissive = ctx.uniformEmissive;
+    key.hasEmissiveTint = params.hasEmissiveTint && params.enabled && params.emissiveEnabled;
+    if (key.hasEmissiveTint)
+    {
+        std::copy_n(params.emissiveTint, 3, key.emissiveTint);
+    }
     key.sssEnabled = ctx.sssEnabled;
     key.emissiveMask = ctx.emissiveMask;
     key.glossMask = ctx.glossMask;
@@ -2902,6 +3203,169 @@ EditorMaterialEmission EditorMaterialBakes::EmissionOf(QrMaterial material) cons
     }
 
     return EditorMaterialEmission{};
+}
+
+namespace
+{
+
+void ApplyGroupEmissiveOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasEmissiveEnabled)
+    {
+        out.emissiveEnabled = group.emissiveEnabled;
+        if (!group.emissiveEnabled && !group.hasLuma)
+        {
+            out.luma = false;
+        }
+    }
+    if (group.hasEmissiveFactor)
+    {
+        out.emissiveFactor = std::max(0.0f, group.emissiveFactor);
+    }
+}
+
+void ApplyGroupLightSpotAndShaftOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLightFocus)
+    {
+        out.lightFocus = std::clamp(group.lightFocus, -1.0f, 90.0f);
+    }
+    if (group.hasLightFocusSoft)
+    {
+        out.lightFocusSoft = std::clamp(group.lightFocusSoft, -1.0f, 90.0f);
+    }
+    if (group.hasLightProjector)
+    {
+        out.lightProjector = group.lightProjector;
+    }
+    if (group.hasLightShafts)
+    {
+        out.lightShafts = group.lightShafts;
+    }
+    if (group.hasLightShaftsPower)
+    {
+        out.lightShaftsPower = std::max(0.0f, group.lightShaftsPower);
+    }
+    if (group.hasLightShaftsDistance)
+    {
+        out.lightShaftsDistance = std::max(0.0f, group.lightShaftsDistance);
+    }
+    if (group.hasLightShaftsFalloff)
+    {
+        out.lightShaftsFalloff = std::max(0.01f, group.lightShaftsFalloff);
+    }
+}
+
+void ApplyGroupLightOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLuma)
+    {
+        out.luma = group.luma && group.allowDtal;
+    }
+    if (group.hasLightBrightness)
+    {
+        out.lightBrightness = std::max(0.0f, group.lightBrightness);
+    }
+    if (group.hasLightMinArea)
+    {
+        out.lightMinArea = std::max(0.0f, group.lightMinArea);
+    }
+    ApplyGroupLightSpotAndShaftOverrides(group, out);
+}
+
+void ApplyGroupColorAndPbrOverrides(const EditorSurfaceGroup &group, EditorMaterialParams &out)
+{
+    if (group.hasLightColor)
+    {
+        out.hasLightColor = true;
+        std::copy_n(group.lightColor, 3, out.lightColor);
+    }
+    if (group.hasEmissiveColor)
+    {
+        out.hasEmissiveTint = true;
+        std::copy_n(group.emissiveColor, 3, out.emissiveTint);
+        if (!group.hasLightColor)
+        {
+            out.hasLightColor = true;
+            std::copy_n(group.emissiveColor, 3, out.lightColor);
+        }
+    }
+    else if (group.hasLightColor)
+    {
+        out.hasEmissiveTint = true;
+        std::copy_n(group.lightColor, 3, out.emissiveTint);
+    }
+
+    if (group.hasBaseTint)
+    {
+        out.hasBaseTint = true;
+        std::copy_n(group.baseTint, 3, out.baseTint);
+    }
+    if (group.hasBaseFactor)
+    {
+        out.baseFactor = std::clamp(group.baseFactor, 0.0f, 4.0f);
+    }
+    if (group.hasGlossEnabled)
+    {
+        out.glossEnabled = group.glossEnabled;
+    }
+    if (group.hasRoughnessOverride)
+    {
+        out.roughnessOverride = std::clamp(group.roughnessOverride, -1.0f, 1.0f);
+    }
+    if (group.hasMetalnessFactor)
+    {
+        out.metalnessFactor = std::clamp(group.metalnessFactor, 0.0f, 1.0f);
+    }
+}
+
+} // namespace
+
+EditorMaterialParams ApplyEditorSurfaceGroupMaterialOverrides(
+    const EditorMaterialParams &base, const EditorSurfaceGroup &group)
+{
+    EditorMaterialParams out = base;
+    if (!group.enabled)
+    {
+        out.enabled = false;
+    }
+    if (!group.allowDtal)
+    {
+        out.luma = false;
+    }
+    ApplyGroupEmissiveOverrides(group, out);
+    ApplyGroupLightOverrides(group, out);
+    ApplyGroupColorAndPbrOverrides(group, out);
+    return out;
+}
+
+void ApplyEditorEmissiveTintToPixel(const float tint[3], float maskWeight,
+                                    const uint8_t *emissRgb, bool hasEmissRgb,
+                                    uint8_t ioAlbedoRgb[3], uint8_t ioEmissRgb[3])
+{
+    const float w = std::clamp(maskWeight, 0.0f, 1.0f);
+    if (w <= 0.0f || ioAlbedoRgb == nullptr || tint == nullptr)
+    {
+        return;
+    }
+    const uint8_t maxAlbedo = std::max({ ioAlbedoRgb[0], ioAlbedoRgb[1], ioAlbedoRgb[2] });
+    const float albedoLevel = float(maxAlbedo) / 255.0f;
+    const float emissLevel =
+        (hasEmissRgb && emissRgb != nullptr)
+            ? (float(std::max({ emissRgb[0], emissRgb[1], emissRgb[2] })) / 255.0f)
+            : 0.0f;
+    const float srcLevel = std::max(albedoLevel, emissLevel);
+    for (int c = 0; c < 3; c++)
+    {
+        const float target =
+            std::clamp(srcLevel * std::clamp(tint[c], 0.0f, 4.0f) * 255.0f, 0.0f, 255.0f);
+        ioAlbedoRgb[c] = uint8_t(
+            std::clamp(std::lround(float(ioAlbedoRgb[c]) * (1.0f - w) + target * w), 0l, 255l));
+        if (hasEmissRgb && ioEmissRgb != nullptr)
+        {
+            ioEmissRgb[c] = uint8_t(std::clamp(std::lround(target), 0l, 255l));
+        }
+    }
 }
 
 namespace

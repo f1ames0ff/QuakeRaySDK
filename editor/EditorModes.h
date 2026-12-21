@@ -30,6 +30,7 @@ enum class EditorWorkspaceMode : uint8_t
     Effects = 2,
     Physics = 3,
     Decorations = 4,
+    Overlays = 5,
 };
 
 // Tab indices inside the Material Editor workspace mode.
@@ -46,7 +47,7 @@ enum class EditorMaterialTab : int32_t
 inline constexpr const char *kEditorMaterialTabLabels[static_cast<size_t>(EditorMaterialTab::Count)] = {
     "Materials",
     "Models",
-    "Entities",
+    "Surfaces & Groups",
     "Liquids",
     "System",
 };
@@ -120,6 +121,19 @@ constexpr bool HasEditorEffectsViewportOverlays(int32_t tab)
 {
     return IsEditorEffectsVolumeTab(tab) || IsEditorEffectsParticleTab(tab);
 }
+
+// Tab indices inside the Decals & Overlays workspace mode.
+enum class EditorOverlaysTab : int32_t
+{
+    Level = 0,
+    Authored = 1,
+    Count = 2,
+};
+
+inline constexpr const char *kEditorOverlaysTabLabels[static_cast<size_t>(EditorOverlaysTab::Count)] = {
+    "Level Overlays",
+    "Authored Decals",
+};
 
 // Target mode and tab resolved from the CLI `--tab` argument.
 struct EditorInitialTabResolution
@@ -197,6 +211,12 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "Decorations", EditorWorkspaceMode::Decorations, 0 },
         { "Props", EditorWorkspaceMode::Decorations, 0 },
         { "ModelsLayer", EditorWorkspaceMode::Decorations, 0 },
+        { "Decals", EditorWorkspaceMode::Overlays, static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "Overlays", EditorWorkspaceMode::Overlays, static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "DecalsAndOverlays", EditorWorkspaceMode::Overlays,
+          static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "AuthoredDecals", EditorWorkspaceMode::Overlays,
+          static_cast<int32_t>(EditorOverlaysTab::Authored) },
     };
 
     for (const InitialTabSpec &spec : kSpecs)

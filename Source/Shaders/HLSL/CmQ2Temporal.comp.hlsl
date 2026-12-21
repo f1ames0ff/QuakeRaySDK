@@ -936,7 +936,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 if (afEnabled && roughT > 0.0)
                 {
                     const float spStd = sqrt(spVar);
-                    const float momLimit = max(floorLumS * rankFactor * 0.5, spMean + lerp(6.0, 3.5, roughT) * max(spStd, 0.25 * spMean + 0.5 * Q2_STORAGE_SCALE_SPEC));
+                    const float kStd = lerp(6.0, 3.5, roughT);
+                    const float momLimit = max(floorLumS * rankFactor * 0.5, spMean + kStd * max(spStd, 0.25 * spMean + 0.5 * Q2_STORAGE_SCALE_SPEC));
                     specCap = min(nbClampMax, momLimit);
                 }
                 if (lum_curr_spec > specCap && lum_curr_spec > floorLumS)
@@ -953,8 +954,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float hist_prev_spec = temporal_sample_valid_spec ? temporal_color_histlen_spec.a : 1.0;
                 const float short_hist_t = saturate((8.0 - hist_prev_spec) / 7.0);
                 const float noise_prefilt_t = smoothstep(0.06, 0.50, sp_rel_var);
+                const float roughSteadyPrefilt = 0.55 * smoothstep(0.20, 0.50, metal_rough.y);
                 const float prefilt_blend = smoothstep(0.045, 0.20, metal_rough.y)
-                                          * lerp(0.30, 0.80, max(short_hist_t, noise_prefilt_t));
+                                          * lerp(0.30, 0.82, max(max(short_hist_t, noise_prefilt_t), roughSteadyPrefilt));
                 color_curr_spec = lerp(color_curr_spec, prefilt_color, prefilt_blend);
                 lum_curr_spec = getLuminance(color_curr_spec);
                 spatial_moments_spec = lerp(
@@ -1113,7 +1115,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         : sp5_n;
                     const float se_sp5 = sqrt(var_eff_sp) / sqrt(eff_sp5_n);
                     const float max_lum_sp = max(lum_hist_spec, mu_sp5);
-                    const float k_sp = lerp(4.25, 3.25, saturate(globalUniform.gradientMultSpecular));
+                    const float midRoughSteady = smoothstep(0.18, 0.45, metal_rough.y) * (1.0 - smoothstep(0.58, 0.75, metal_rough.y));
+                    const float k_sp = lerp(4.25, 3.25, saturate(globalUniform.gradientMultSpecular))
+                                     + (is_clear_drop_sp ? 0.0 : 1.15 * midRoughSteady);
                     const float tol_spec = max(k_sp * se_sp5, 0.25 * max_lum_sp) + 0.01 * Q2_STORAGE_SCALE_SPEC;
                     const float excess_spec = max(0.0, abs(lum_hist_spec - mu_sp5) - tol_spec);
                     grad_hf_spec.y = saturate(excess_spec / max(0.75 * max_lum_sp, 1e-4));
@@ -1193,7 +1197,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             const float antilag_spec_mult = (globalUniform.gradientMultSpecular > 1e-4)
                 ? (globalUniform.gradientMultSpecular * 4.0)
                 : Q2_FLT_ANTILAG_SPEC;
-            float antilag = grad_spec_clean * antilag_spec_mult + motion_length_spec * Q2_FLT_ANTILAG_SPEC_MOTION;
+            float antilag = grad_spec_clean * antilag_spec_mult
+                          + motion_length_spec * Q2_FLT_ANTILAG_SPEC_MOTION;
             float antilag_alpha_spec = clamp(lerp(1.0, antilag, Q2_FLT_TEMPORAL_SPEC), 0, 1);
             if (metal_rough.y <= 0.025 && motion_length > 0.25)
             {
