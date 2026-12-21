@@ -333,6 +333,18 @@ bool DrawMaterialUvAndParallaxSliders(EditorMaterialParams &params, const Editor
         edited |= EditorGuiSliderFloat(f.fieldId, f.val, f.lo, f.hi, opts);
         edited |= ResetIfClicked(*f.val, f.baseVal, &reset);
     }
+    static constexpr const char *kParallaxModes[] = { "emboss", "bevel" };
+    int32_t parallaxModeIdx = (params.parallaxMode == EditorParallaxMode::Bevel) ? 1 : 0;
+    bool parallaxModeReset = false;
+    if (EditorGuiCombo(
+            "material.parallax_mode", &parallaxModeIdx, kParallaxModes, 2,
+            { params.parallaxMode != base.parallaxMode, true, nullptr, nullptr, &parallaxModeReset }))
+    {
+        params.parallaxMode =
+            (parallaxModeIdx == 1) ? EditorParallaxMode::Bevel : EditorParallaxMode::Emboss;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.parallaxMode, base.parallaxMode, &parallaxModeReset);
     return edited;
 }
 

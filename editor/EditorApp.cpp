@@ -9116,6 +9116,14 @@ void EditorApp::DrawMaterials()
             LogRect("material bump scale");
             changed |= ImGui::SliderFloat("Parallax scale##surf", &material.parallaxScale, 0.0f,
                                           0.15f, "%.3f");
+            static constexpr const char *kParallaxModeItems[] = { "emboss", "bevel" };
+            int parallaxModeIdx = (material.parallaxMode == EditorParallaxMode::Bevel) ? 1 : 0;
+            if (ImGui::Combo("Parallax mode##surf", &parallaxModeIdx, kParallaxModeItems, 2))
+            {
+                material.parallaxMode = (parallaxModeIdx == 1) ? EditorParallaxMode::Bevel
+                                                               : EditorParallaxMode::Emboss;
+                changed = true;
+            }
             changed |= ImGui::Checkbox("Metalness from normal alpha##surf",
                                        &material.metalnessFromNormalAlpha);
 

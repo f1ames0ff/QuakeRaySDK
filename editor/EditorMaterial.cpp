@@ -1843,6 +1843,8 @@ void ApplyEditorMaterial(const EditorMaterialParams &material,
              material.parallaxScale > 0.0f)
     {
         upload.layerColors[2].data[2] = std::clamp(material.parallaxScale, 0.0f, 0.25f);
+        upload.layerColors[2].data[3] =
+            (material.parallaxMode == EditorParallaxMode::Bevel) ? 1.0f : 0.0f;
     }
 
     upload.texCoordScale[0] = material.textureScaleU;

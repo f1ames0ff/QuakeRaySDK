@@ -474,7 +474,9 @@ typedef struct QrGeometryUploadInfo
              glassThickness in meters.
            * For non-glass, non-water, non-subsurface geometry with a layer-0
              normal map bound and no layer-2 albedo texture: data[2] is the
-             Relief POM parallax_scale (clamped to [0.0, 0.25]). */
+             Relief POM parallax_scale (clamped to [0.0, 0.25]) and data[3]
+             selects the displacement mode (0.0 = emboss/outward default,
+             > 0.5 = bevel/inward). */
 
     float                           texCoordScale[2];
     float                           texCoordOffset[2];
