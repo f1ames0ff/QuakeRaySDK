@@ -1552,6 +1552,23 @@ void ApplyPresetToEmitterPreservingPlacement(const EditorEffectPresetDef &preset
     target.enabled = true;
 }
 
+void DrawGlobalPresetList(const std::vector<EditorEffectPresetDef> &presets,
+                          int32_t &selectedPreset)
+{
+    for (int32_t i = 0; i < int32_t(presets.size()); ++i)
+    {
+        std::string label = std::to_string(i);
+        label += ": ";
+        label += presets[size_t(i)].name;
+        label += "##preset";
+        label += std::to_string(i);
+        if (ImGui::Selectable(label.c_str(), i == selectedPreset))
+        {
+            selectedPreset = i;
+        }
+    }
+}
+
 void DrawGlobalPresetSection(const ParticleUiContext &ctx, EditorParticleEmitterDef *selectedEmitter, bool &dirty)
 {
     ImGui::SeparatorText("Global Effect Presets");
@@ -1583,20 +1600,8 @@ void DrawGlobalPresetSection(const ParticleUiContext &ctx, EditorParticleEmitter
         return;
     }
     selectedPreset = std::clamp(selectedPreset, 0, int32_t(ctx.effectPresets.size()) - 1);
+    DrawGlobalPresetList(ctx.effectPresets, selectedPreset);
     EditorEffectPresetDef &preset = ctx.effectPresets[size_t(selectedPreset)];
-    for (int32_t i = 0; i < int32_t(ctx.effectPresets.size()); ++i)
-    {
-        const EditorEffectPresetDef &p = ctx.effectPresets[size_t(i)];
-        std::string label = std::to_string(i);
-        label += ": ";
-        label += p.name;
-        label += "##preset";
-        label += std::to_string(i);
-        if (ImGui::Selectable(label.c_str(), i == selectedPreset))
-        {
-            selectedPreset = i;
-        }
-    }
     bool effectsDirty = false;
     std::string newPresetName = preset.name;
     if (EditorGuiTextInput("preset.name", newPresetName) && !newPresetName.empty() &&
