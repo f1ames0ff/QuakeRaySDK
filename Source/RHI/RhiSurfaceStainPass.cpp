@@ -21,6 +21,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "../DecalManager.h"
@@ -547,14 +548,27 @@ bool RhiSurfaceStainPass::CreateResources()
         return false;
     }
 
+    const nvrhi::IBuffer *const coreBuffers[] = {
+        countersBuffer.Get(),
+        hashTableBuffer.Get(),
+        gpuEventBuffer.Get(),
+        expandedStampsBuffer.Get(),
+        tileMetaBuffer.Get(),
+        tileHeadBuffer.Get(),
+        dirtyTileListBuffer.Get(),
+        pendingFreeListBuffer.Get(),
+        freeTileStackBuffer.Get(),
+        dispatchArgsBuffer.Get(),
+        waterWetVolumesBuffer.Get(),
+        tracedDecalsBuffer.Get(),
+    };
+    const bool allBuffersValid = std::all_of(
+        std::begin(coreBuffers), std::end(coreBuffers),
+        [](const nvrhi::IBuffer *b) { return b != nullptr; });
+
     return stainAlbedoTex != nullptr && stainSurfaceTex != nullptr &&
            stainBrushAtlasTex != nullptr && stainSampler != nullptr &&
-           countersBuffer != nullptr && hashTableBuffer != nullptr &&
-           gpuEventBuffer != nullptr && expandedStampsBuffer != nullptr &&
-           tileMetaBuffer != nullptr && tileHeadBuffer != nullptr &&
-           dirtyTileListBuffer != nullptr && pendingFreeListBuffer != nullptr &&
-           freeTileStackBuffer != nullptr && dispatchArgsBuffer != nullptr &&
-           waterWetVolumesBuffer != nullptr && tracedDecalsBuffer != nullptr;
+           allBuffersValid;
 }
 
 bool RhiSurfaceStainPass::CreateSlotResources()

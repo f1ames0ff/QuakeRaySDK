@@ -2321,6 +2321,98 @@ static void AppendAutoLiquidSplashSpawns(const std::vector<LiquidAutoSplashEvent
     }
 }
 
+static void GatherMoverBubbleBursts(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                                    const std::vector<LiquidWakeMoverBounds> &movers,
+                                    UnderwaterBubbleEmitter &emitter,
+                                    std::vector<QrParticleBurstInfo> &outBursts)
+{
+    outBursts.clear();
+    if (sky.gpuParticles.dt <= 0.0f ||
+        sky.gpuParticles.pMediumVolumes == nullptr ||
+        sky.gpuParticles.mediumVolumeCount == 0u ||
+        movers.empty())
+    {
+        return;
+    }
+
+    UnderwaterBubbleFrameContext bubbleCtx;
+    bubbleCtx.dt = sky.gpuParticles.dt;
+    bubbleCtx.simTime = sky.gpuParticles.time;
+    std::memcpy(bubbleCtx.worldUp, sky.gpuParticles.worldUp, sizeof(bubbleCtx.worldUp));
+    bubbleCtx.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
+    bubbleCtx.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
+    emitter.EmitFromSubmergedMovers(bubbleCtx, movers, outBursts);
+}
+
+static void BindParticleSimAuxBuffers(RhiSurfaceStainPass *stainPass,
+                                      RhiLiquidWavePass *wavePass,
+                                      RhiGpuParticlePass::SimInputs &sim)
+{
+    if (stainPass != nullptr && stainPass->IsCreated())
+    {
+        sim.pStainCountersBuffer = stainPass->GetCountersBuffer();
+        sim.pStainEventBuffer = stainPass->GetGpuEventBuffer();
+    }
+    if (wavePass != nullptr && wavePass->IsCreated())
+    {
+        sim.pWaveImpulseCounterBuffer = wavePass->GetGpuImpulseCounterBuffer();
+        sim.pWaveImpulseBuffer = wavePass->GetGpuImpulseBuffer();
+    }
+}
+
+static void MergeParticleSpawnsForSim(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                                      const std::vector<LiquidAutoSplashEvent> &autoSplashes,
+                                      const std::vector<QrParticleBurstInfo> &moverBubbles,
+                                      std::vector<RhiGpuParticlePass::SpawnSubmission> &scratch,
+                                      RhiGpuParticlePass::SimInputs &sim)
+{
+    if ((autoSplashes.empty() && moverBubbles.empty()) || sim.dt <= 0.0f)
+    {
+        return;
+    }
+
+    scratch.clear();
+    if (sky.gpuParticles.pSpawns != nullptr && sky.gpuParticles.spawnCount > 0u)
+    {
+        scratch.assign(
+            sky.gpuParticles.pSpawns,
+            sky.gpuParticles.pSpawns + sky.gpuParticles.spawnCount);
+    }
+    if (!autoSplashes.empty())
+    {
+        AppendAutoLiquidSplashSpawns(
+            autoSplashes,
+            sky.uniform != nullptr ? sky.uniform->GetData() : nullptr,
+            sim.worldUp,
+            scratch);
+    }
+    for (const QrParticleBurstInfo &b : moverBubbles)
+    {
+        scratch.push_back({ b, 0u });
+    }
+    sim.pSpawns = scratch.data();
+    sim.spawnCount = static_cast<uint32_t>(scratch.size());
+}
+
+static void ResetMoverBubbleEmitterIfRewound(float simTime,
+                                             float &prevSimTime,
+                                             UnderwaterBubbleEmitter &emitter)
+{
+    if (simTime < prevSimTime)
+    {
+        emitter.Clear();
+    }
+    prevSimTime = simTime;
+}
+
+static void CopySimCameraPos(const NvrhiFrameSkeleton::SkyFrameInputs &sky, float outCameraPos[3])
+{
+    if (sky.uniform != nullptr)
+    {
+        std::memcpy(outCameraPos, sky.uniform->GetData()->cameraPosition, sizeof(float) * 3u);
+    }
+}
+
 void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *commandList,
                                                      uint32_t frameIndex,
                                                      const SkyFrameInputs &sky,
@@ -2332,11 +2424,8 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
         return;
     }
 
-    if (sky.gpuParticles.time < prevMoverBubbleSimTime)
-    {
-        moverBubbleEmitter.Clear();
-    }
-    prevMoverBubbleSimTime = sky.gpuParticles.time;
+    ResetMoverBubbleEmitterIfRewound(
+        sky.gpuParticles.time, prevMoverBubbleSimTime, moverBubbleEmitter);
 
     autoSplashScratch.clear();
     if (liquidWavePass != nullptr && liquidWavePass->IsCreated())
@@ -2348,21 +2437,7 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
         accelStructs->CollectDynamicLiquidWakeMovers(frameIndex, wakeMoversScratch);
     }
 
-    moverBubbleBurstsScratch.clear();
-    if (sky.gpuParticles.dt > 0.0f &&
-        sky.gpuParticles.pMediumVolumes != nullptr &&
-        sky.gpuParticles.mediumVolumeCount > 0u &&
-        !wakeMoversScratch.empty())
-    {
-        UnderwaterBubbleFrameContext bubbleCtx;
-        bubbleCtx.dt = sky.gpuParticles.dt;
-        bubbleCtx.simTime = sky.gpuParticles.time;
-        std::memcpy(bubbleCtx.worldUp, sky.gpuParticles.worldUp, sizeof(bubbleCtx.worldUp));
-        bubbleCtx.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
-        bubbleCtx.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
-        moverBubbleEmitter.EmitFromSubmergedMovers(
-            bubbleCtx, wakeMoversScratch, moverBubbleBurstsScratch);
-    }
+    GatherMoverBubbleBursts(sky, wakeMoversScratch, moverBubbleEmitter, moverBubbleBurstsScratch);
 
     RhiGpuParticlePass::SimInputs sim = {};
     sim.frameIndex = frameIndex;
@@ -2375,49 +2450,15 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.volumeCount = sky.gpuParticles.volumeCount;
     sim.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
     sim.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
-    if (surfaceStainPass != nullptr && surfaceStainPass->IsCreated())
-    {
-        sim.pStainCountersBuffer = surfaceStainPass->GetCountersBuffer();
-        sim.pStainEventBuffer = surfaceStainPass->GetGpuEventBuffer();
-    }
-    if (liquidWavePass != nullptr && liquidWavePass->IsCreated())
-    {
-        sim.pWaveImpulseCounterBuffer = liquidWavePass->GetGpuImpulseCounterBuffer();
-        sim.pWaveImpulseBuffer = liquidWavePass->GetGpuImpulseBuffer();
-    }
+    BindParticleSimAuxBuffers(surfaceStainPass, liquidWavePass, sim);
     sim.dt = sky.gpuParticles.dt;
     sim.time = sky.gpuParticles.time;
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
     sim.worldUp[1] = sky.gpuParticles.worldUp[1];
     sim.worldUp[2] = sky.gpuParticles.worldUp[2];
-    if ((!autoSplashScratch.empty() || !moverBubbleBurstsScratch.empty()) && sim.dt > 0.0f)
-    {
-        combinedParticleSpawnsScratch.clear();
-        if (sky.gpuParticles.pSpawns != nullptr && sky.gpuParticles.spawnCount > 0u)
-        {
-            combinedParticleSpawnsScratch.assign(
-                sky.gpuParticles.pSpawns,
-                sky.gpuParticles.pSpawns + sky.gpuParticles.spawnCount);
-        }
-        if (!autoSplashScratch.empty())
-        {
-            AppendAutoLiquidSplashSpawns(
-                autoSplashScratch,
-                sky.uniform != nullptr ? sky.uniform->GetData() : nullptr,
-                sim.worldUp,
-                combinedParticleSpawnsScratch);
-        }
-        for (const QrParticleBurstInfo &b : moverBubbleBurstsScratch)
-        {
-            combinedParticleSpawnsScratch.push_back({ b, 0u });
-        }
-        sim.pSpawns = combinedParticleSpawnsScratch.data();
-        sim.spawnCount = static_cast<uint32_t>(combinedParticleSpawnsScratch.size());
-    }
-    if (sky.uniform != nullptr)
-    {
-        std::memcpy(sim.cameraPos, sky.uniform->GetData()->cameraPosition, sizeof(sim.cameraPos));
-    }
+    MergeParticleSpawnsForSim(
+        sky, autoSplashScratch, moverBubbleBurstsScratch, combinedParticleSpawnsScratch, sim);
+    CopySimCameraPos(sky, sim.cameraPos);
     sim.enableCollision = sky.gpuParticles.enableCollision;
     gpuParticlePass->Simulate(commandList, sim);
 }
@@ -6186,6 +6227,15 @@ NvrhiFrameSkeleton::ResolvedGodRaysShadow NvrhiFrameSkeleton::ResolveGodRaysShad
     return shadow;
 }
 
+static bool IsGodRaysPassIdle(const RhiRtGodRaysPass *pass,
+                              bool hasAabb,
+                              bool froxelSmokeActive,
+                              bool submergedMurkActive)
+{
+    return pass == nullptr || !pass->IsCreated() ||
+           (!hasAabb && !froxelSmokeActive && !submergedMurkActive);
+}
+
 bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     nvrhi::ICommandList *pCommandList,
     uint32_t frameIndex,
@@ -6203,8 +6253,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     }
     const bool froxelSmokeActive = activeSmokeCount > 0u;
     const bool submergedMurkActive = IsSubmergedLiquidMurkActive(pUniform);
-    if (godRaysPass == nullptr || !godRaysPass->IsCreated() ||
-        (!sky.godRays.hasAabb && !froxelSmokeActive && !submergedMurkActive))
+    if (IsGodRaysPassIdle(godRaysPass, sky.godRays.hasAabb, froxelSmokeActive, submergedMurkActive))
     {
         lightShaftPrevCameraValid = false;
         ReleaseLightShaftTargetsIfIdle(false, !sky.godRays.enabled);

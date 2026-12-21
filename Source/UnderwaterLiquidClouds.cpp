@@ -386,41 +386,15 @@ float Smoothstep(float edge0, float edge1, float x)
     return t * t * (3.0f - 2.0f * t);
 }
 
-} // namespace
-
-void UnderwaterLiquidClouds::Clear()
+template <typename CloudList>
+bool TryCoalesceCloud(CloudList &clouds,
+                      const LiquidCloudEvent &ev,
+                      const std::vector<WaterObb> &obbs,
+                      const float up[3],
+                      const float pos[3])
 {
-    clouds.clear();
-}
-
-void UnderwaterLiquidClouds::AddEvent(const LiquidCloudEvent &ev,
-                                      const std::vector<QrMediumVolume> &mediumVolumes,
-                                      const float worldUp[3])
-{
-    if (!std::isfinite(ev.position[0]) || !std::isfinite(ev.position[1]) || !std::isfinite(ev.position[2]))
-    {
-        return;
-    }
-
-    std::vector<WaterObb> obbs;
-    BuildWaterObbs(mediumVolumes, obbs);
-    if (obbs.empty())
-    {
-        return;
-    }
-
-    float up[3] = {};
-    NormalizeUp(worldUp, up);
-
-    float pos[3] = { ev.position[0], ev.position[1], ev.position[2] };
-    float maxSafeRadius = 0.0f;
-    if (!ConstrainCenterAndMaxRadius(obbs, up, pos, maxSafeRadius))
-    {
-        return;
-    }
-
     constexpr float kCoalesceRadiusSq = 0.42f * 0.42f;
-    for (Cloud &c : clouds)
+    for (auto &c : clouds)
     {
         if (c.kind != ev.kind || c.age > 0.95f)
         {
@@ -442,34 +416,87 @@ void UnderwaterLiquidClouds::AddEvent(const LiquidCloudEvent &ev,
             }
             c.baseDensity = std::min(c.baseDensity + 0.55f, 7.6f);
             c.age = std::min(c.age, 0.25f);
-            return;
+            return true;
         }
+    }
+    return false;
+}
+
+template <typename CloudList>
+void EvictOldestCloudIfFull(CloudList &clouds, size_t maxClouds)
+{
+    if (clouds.size() < maxClouds)
+    {
+        return;
+    }
+    auto oldest = std::max_element(clouds.begin(), clouds.end(),
+                                   [](const auto &a, const auto &b) {
+                                       return (a.age / std::max(a.lifetime, 0.01f)) <
+                                              (b.age / std::max(b.lifetime, 0.01f));
+                                   });
+    if (oldest != clouds.end())
+    {
+        clouds.erase(oldest);
+    }
+}
+
+bool IsFiniteVec3(const float v[3])
+{
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+} // namespace
+
+void UnderwaterLiquidClouds::Clear()
+{
+    clouds.clear();
+}
+
+void UnderwaterLiquidClouds::AddEvent(const LiquidCloudEvent &ev,
+                                      const std::vector<QrMediumVolume> &mediumVolumes,
+                                      const float worldUp[3])
+{
+    if (!IsFiniteVec3(ev.position))
+    {
+        return;
     }
 
-    if (clouds.size() >= MAX_CLOUDS)
+    std::vector<WaterObb> obbs;
+    BuildWaterObbs(mediumVolumes, obbs);
+    if (obbs.empty())
     {
-        auto oldest = std::max_element(clouds.begin(), clouds.end(),
-                                       [](const Cloud &a, const Cloud &b) {
-                                           return (a.age / std::max(a.lifetime, 0.01f)) <
-                                                  (b.age / std::max(b.lifetime, 0.01f));
-                                       });
-        if (oldest != clouds.end())
-        {
-            clouds.erase(oldest);
-        }
+        return;
     }
+
+    float up[3] = {};
+    NormalizeUp(worldUp, up);
+
+    float pos[3] = { ev.position[0], ev.position[1], ev.position[2] };
+    float maxSafeRadius = 0.0f;
+    if (!ConstrainCenterAndMaxRadius(obbs, up, pos, maxSafeRadius))
+    {
+        return;
+    }
+
+    if (TryCoalesceCloud(clouds, ev, obbs, up, pos))
+    {
+        return;
+    }
+
+    EvictOldestCloudIfFull(clouds, MAX_CLOUDS);
 
     Cloud nc;
+    const bool isAcid = (ev.kind == LiquidCloudKind::Acid);
     nc.kind = ev.kind;
     std::copy_n(pos, 3, nc.center);
     const float sizeFactor = std::clamp(ev.size / 0.03f, 0.65f, 1.85f);
-    const float targetMax = (ev.kind == LiquidCloudKind::Acid ? 0.50f : 0.56f) * std::sqrt(sizeFactor);
+    const float targetMax = (isAcid ? 0.50f : 0.56f) * std::sqrt(sizeFactor);
     nc.radiusMax = std::min(targetMax, maxSafeRadius);
-    const float baseStart = (ev.kind == LiquidCloudKind::Acid ? 0.16f : 0.18f) * std::sqrt(sizeFactor);
+    const float baseStart = (isAcid ? 0.16f : 0.18f) * std::sqrt(sizeFactor);
     nc.radiusStart = std::min(baseStart, nc.radiusMax * 0.65f);
-    nc.lifetime = ev.kind == LiquidCloudKind::Acid ? 4.8f : 5.5f;
-    nc.baseAlpha = ev.kind == LiquidCloudKind::Acid ? 0.92f : 0.95f;
-    nc.baseDensity = ev.kind == LiquidCloudKind::Acid ? 4.4f : 5.4f;
+    nc.lifetime = isAcid ? 4.8f : 5.5f;
+    nc.baseAlpha = isAcid ? 0.92f : 0.95f;
+    nc.baseDensity = isAcid ? 4.4f : 5.4f;
     ResolveCloudTint(ev, nc.tint);
     nc.seed = static_cast<float>(nextSeedCounter++) * 3.17f;
     nc.cluster = (ev.cluster != 0u && ev.cluster != UINT32_MAX) ? ev.cluster : 0xFFFFFFFFu;

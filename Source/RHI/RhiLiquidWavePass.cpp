@@ -634,6 +634,90 @@ bool RhiLiquidWavePass::EnsureDisplaceSet(uint32_t slot, uint32_t atlasIdx, nvrh
     return true;
 }
 
+static void PackGpuWaveImpulses(const std::vector<QrLiquidWaveImpulseInfo> &srcList,
+                                std::vector<RhiLiquidWavePass::ShLiquidWaveImpulse> &outImpulses)
+{
+    outImpulses.clear();
+    outImpulses.reserve(srcList.size());
+    for (const QrLiquidWaveImpulseInfo &src : srcList)
+    {
+        RhiLiquidWavePass::ShLiquidWaveImpulse dst = {};
+        dst.posAndRadius[0] = src.position.data[0];
+        dst.posAndRadius[1] = src.position.data[1];
+        dst.posAndRadius[2] = src.position.data[2];
+        dst.posAndRadius[3] = std::max(src.radius, 0.15f);
+        dst.velAndStrength[0] = src.velocity.data[0];
+        dst.velAndStrength[1] = src.velocity.data[1];
+        dst.velAndStrength[2] = src.velocity.data[2];
+        dst.velAndStrength[3] = std::clamp(src.strength, 0.0f, 3.0f);
+        dst.mediumFlagsAndPad[0] = static_cast<uint32_t>(src.medium);
+        dst.mediumFlagsAndPad[1] = src.flags;
+        outImpulses.push_back(dst);
+    }
+}
+
+static void EnqueueHostAutoSplashes(std::mutex &mutex,
+                                    const std::vector<LiquidAutoSplashEvent> &events,
+                                    std::vector<LiquidAutoSplashEvent> &hostQueue,
+                                    size_t maxHostSplashes)
+{
+    if (events.empty())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const LiquidAutoSplashEvent &ev : events)
+    {
+        if (hostQueue.size() >= maxHostSplashes)
+        {
+            hostQueue.erase(hostQueue.begin());
+        }
+        hostQueue.push_back(ev);
+    }
+}
+
+static void SortAutoSplashesBySize(std::vector<LiquidAutoSplashEvent> &splashes)
+{
+    std::stable_sort(splashes.begin(), splashes.end(),
+                     [](const LiquidAutoSplashEvent &a, const LiquidAutoSplashEvent &b)
+                     {
+                         return a.sizeScale > b.sizeScale;
+                     });
+}
+
+static void RunAutoWakeGeneration(const RhiLiquidWavePass::UpdateInputs &inputs,
+                                  const LiquidWaveBuildResult *pBuild,
+                                  LiquidWakeCameraState &cameraState,
+                                  std::vector<QrLiquidWaveImpulseInfo> &mergedImpulses,
+                                  std::vector<LiquidAutoSplashEvent> &rawAutoSplashes)
+{
+    if (pBuild == nullptr || pBuild->pools.empty() ||
+        mergedImpulses.size() >= RhiLiquidWavePass::MAX_CPU_IMPULSES)
+    {
+        return;
+    }
+    static const std::vector<LiquidWakeMoverBounds> kEmptyMovers;
+    const std::vector<LiquidWakeMoverBounds> &movers =
+        inputs.pMovers != nullptr ? *inputs.pMovers : kEmptyMovers;
+    const LiquidWakeGenerateInput wakeIn = {
+        &pBuild->pools, pBuild->sceneUp, inputs.cameraPos, inputs.hasCameraPos, &movers, inputs.dt,
+    };
+    LiquidWakeGenerateOutput wakeOut = {};
+    wakeOut.cameraState = &cameraState;
+    wakeOut.impulses = &mergedImpulses;
+    wakeOut.autoSplashes = &rawAutoSplashes;
+    wakeOut.maxImpulses = RhiLiquidWavePass::MAX_CPU_IMPULSES;
+    wakeOut.maxAutoSplashes = 32u;
+    GenerateAutomaticLiquidWake(wakeIn, wakeOut);
+}
+
+static float ComputeHostSplashSizeScale(const QrLiquidWaveImpulseInfo &imp)
+{
+    return (imp.medium == QR_PARTICLE_MEDIUM_LAVA)
+        ? (imp.radius / 0.65f)
+        : (imp.radius / 0.36f);
+}
+
 void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
                                             const LiquidWaveBuildResult *pBuild,
                                             std::vector<ShLiquidWaveImpulse> &outImpulses)
@@ -648,8 +732,10 @@ void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
     }
     lastSplashSimTime = inputs.simTime;
 
-    const uint32_t explicitCount = std::min(inputs.cpuImpulseCount, MAX_CPU_IMPULSES);
-    for (uint32_t i = 0u; i < explicitCount && inputs.pCpuImpulses != nullptr; i++)
+    const uint32_t explicitCount = inputs.pCpuImpulses != nullptr
+        ? std::min(inputs.cpuImpulseCount, MAX_CPU_IMPULSES)
+        : 0u;
+    for (uint32_t i = 0u; i < explicitCount; i++)
     {
         QrLiquidWaveImpulseInfo imp = inputs.pCpuImpulses[i];
         if (imp.medium == QR_PARTICLE_MEDIUM_AIR)
@@ -662,36 +748,15 @@ void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
         }
         if ((imp.flags & QR_LIQUID_WAVE_IMPULSE_RING_BIT) != 0u)
         {
-            const float hostSizeScale = (imp.medium == QR_PARTICLE_MEDIUM_LAVA)
-                ? (imp.radius / 0.65f)
-                : (imp.radius / 0.36f);
-            RecordRecentSplashSpot(imp.position.data, inputs.simTime, true, hostSizeScale);
+            RecordRecentSplashSpot(
+                imp.position.data, inputs.simTime, true, ComputeHostSplashSizeScale(imp));
         }
         mergedImpulsesScratch.push_back(imp);
     }
 
-    if (pBuild != nullptr && !pBuild->pools.empty() && mergedImpulsesScratch.size() < MAX_CPU_IMPULSES)
-    {
-        static const std::vector<LiquidWakeMoverBounds> kEmptyMovers;
-        const std::vector<LiquidWakeMoverBounds> &movers =
-            inputs.pMovers != nullptr ? *inputs.pMovers : kEmptyMovers;
-        const LiquidWakeGenerateInput wakeIn = {
-            &pBuild->pools, pBuild->sceneUp, inputs.cameraPos, inputs.hasCameraPos, &movers, inputs.dt,
-        };
-        LiquidWakeGenerateOutput wakeOut = {};
-        wakeOut.cameraState = &cameraState;
-        wakeOut.impulses = &mergedImpulsesScratch;
-        wakeOut.autoSplashes = &rawAutoSplashesScratch;
-        wakeOut.maxImpulses = MAX_CPU_IMPULSES;
-        wakeOut.maxAutoSplashes = 32u;
-        GenerateAutomaticLiquidWake(wakeIn, wakeOut);
-    }
+    RunAutoWakeGeneration(inputs, pBuild, cameraState, mergedImpulsesScratch, rawAutoSplashesScratch);
 
-    std::stable_sort(rawAutoSplashesScratch.begin(), rawAutoSplashesScratch.end(),
-                     [](const LiquidAutoSplashEvent &a, const LiquidAutoSplashEvent &b)
-                     {
-                         return a.sizeScale > b.sizeScale;
-                     });
+    SortAutoSplashesBySize(rawAutoSplashesScratch);
 
     for (const LiquidAutoSplashEvent &ev : rawAutoSplashesScratch)
     {
@@ -707,36 +772,10 @@ void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
         RecordRecentSplashSpot(ev.position, inputs.simTime, false, ev.sizeScale);
     }
 
-    if (!pendingAutoSplashEvents.empty())
-    {
-        std::lock_guard<std::mutex> lock(hostSplashMutex);
-        for (const LiquidAutoSplashEvent &ev : pendingAutoSplashEvents)
-        {
-            if (pendingHostAutoSplashes.size() >= MAX_HOST_AUTO_SPLASHES)
-            {
-                pendingHostAutoSplashes.erase(pendingHostAutoSplashes.begin());
-            }
-            pendingHostAutoSplashes.push_back(ev);
-        }
-    }
+    EnqueueHostAutoSplashes(
+        hostSplashMutex, pendingAutoSplashEvents, pendingHostAutoSplashes, MAX_HOST_AUTO_SPLASHES);
 
-    outImpulses.clear();
-    outImpulses.reserve(mergedImpulsesScratch.size());
-    for (const QrLiquidWaveImpulseInfo &src : mergedImpulsesScratch)
-    {
-        ShLiquidWaveImpulse dst = {};
-        dst.posAndRadius[0] = src.position.data[0];
-        dst.posAndRadius[1] = src.position.data[1];
-        dst.posAndRadius[2] = src.position.data[2];
-        dst.posAndRadius[3] = std::max(src.radius, 0.15f);
-        dst.velAndStrength[0] = src.velocity.data[0];
-        dst.velAndStrength[1] = src.velocity.data[1];
-        dst.velAndStrength[2] = src.velocity.data[2];
-        dst.velAndStrength[3] = std::clamp(src.strength, 0.0f, 3.0f);
-        dst.mediumFlagsAndPad[0] = static_cast<uint32_t>(src.medium);
-        dst.mediumFlagsAndPad[1] = src.flags;
-        outImpulses.push_back(dst);
-    }
+    PackGpuWaveImpulses(mergedImpulsesScratch, outImpulses);
 }
 
 void RhiLiquidWavePass::DispatchWaveSimulation(nvrhi::ICommandList *pCommandList,

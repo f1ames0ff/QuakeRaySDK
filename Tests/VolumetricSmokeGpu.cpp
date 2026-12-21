@@ -3199,6 +3199,74 @@ void VerifyLiquidCloudDarkRoomNoFloor(const SmokeTestEnv &waterEnv,
     Require(smokeAmbR >= 0.01f, "Regular volumetric smoke must retain ambient floor");
 }
 
+void VerifyRealisticUnderwaterLiquidClouds(
+    const SmokeTestEnv &waterEnv,
+    const qray::VolumetricSmokeParams &sp,
+    const qray::RhiLightShaftVolumePass::Params &fp,
+    const float worldUp[3],
+    float maxBloodRatio,
+    float maxAcidRatio)
+{
+    const std::vector<QrMediumVolume> waterPool = [] {
+        QrMediumVolume v{};
+        v.worldFromLocal.matrix[0][0] = 6.0f;
+        v.worldFromLocal.matrix[1][1] = 3.0f;
+        v.worldFromLocal.matrix[2][2] = 6.0f;
+        v.worldFromLocal.matrix[1][3] = 0.5f;
+        v.worldFromLocal.matrix[2][3] = -6.0f;
+        v.kind = QR_PARTICLE_MEDIUM_WATER;
+        return std::vector<QrMediumVolume>{ v };
+    }();
+    qray::UnderwaterLiquidClouds cloudMgr;
+    qray::LiquidCloudEvent bEv;
+    bEv.kind = qray::LiquidCloudKind::Blood;
+    bEv.position[0] = -1.2f;
+    bEv.position[1] = 0.2f;
+    bEv.position[2] = -4.5f;
+    bEv.size = 0.03f;
+    cloudMgr.AddEvent(bEv, waterPool, worldUp);
+    qray::LiquidCloudEvent aEv;
+    aEv.kind = qray::LiquidCloudKind::Acid;
+    aEv.position[0] = 1.2f;
+    aEv.position[1] = 0.2f;
+    aEv.position[2] = -4.5f;
+    aEv.size = 0.03f;
+    cloudMgr.AddEvent(aEv, waterPool, worldUp);
+    std::vector<qray::VolumetricSmokePuff> realPuffs;
+    for (int st = 0; st < 8; st++)
+    {
+        cloudMgr.Step(0.10f, waterPool, worldUp, realPuffs);
+    }
+    Require(realPuffs.size() == 2u, "Realistic underwater blood + acid clouds must both be active");
+    RunFroxelSmoke(waterEnv, realPuffs, sp, fp);
+    const auto realPx = ReadIntegratedSlice(waterEnv.dev, waterEnv.froxelPass->GetTexture(0u), fp.volumeSizeZ - 1u);
+    float minRealTrans = 1.0f;
+    float maxBloodR = 0.0f, maxAcidG = 0.0f;
+    for (uint32_t y = fp.volumeSizeY / 4u; y < (3u * fp.volumeSizeY) / 4u; y++)
+    {
+        for (uint32_t x = 0u; x < fp.volumeSizeX; x++)
+        {
+            const auto &c = realPx[size_t(y) * fp.volumeSizeX + x];
+            minRealTrans = std::min(minRealTrans, c[3]);
+            if (x < fp.volumeSizeX / 2u)
+            {
+                maxBloodR = std::max(maxBloodR, c[0]);
+            }
+            else
+            {
+                maxAcidG = std::max(maxAcidG, c[1]);
+            }
+        }
+    }
+    std::cout << "Underwater liquid clouds: ext=" << (1.0f - minRealTrans)
+              << " maxBloodR=" << maxBloodR << " maxAcidG=" << maxAcidG
+              << " maxBloodRatio=" << maxBloodRatio << " maxAcidRatio=" << maxAcidRatio << '\n';
+    Require((1.0f - minRealTrans) >= 0.25f &&
+                maxBloodR > 0.003f && maxBloodR <= 0.025f &&
+                maxAcidG > 0.006f && maxAcidG <= 0.055f,
+            "Realistic 0.35-0.45m blood and acid clouds must show strong extinction without washing out under bright sun");
+}
+
 void TestUnderwaterLiquidCloudsChromaAndWaterLighting(const SmokeTestEnv &baseEnv)
 {
     // Place an overhead water-surface plane tagged with INSTANCE_MASK_REFRACT above y = 0.6 puffs.
@@ -3300,65 +3368,7 @@ void TestUnderwaterLiquidCloudsChromaAndWaterLighting(const SmokeTestEnv &baseEn
     Require(maxBloodRatio > 10.0f && maxAcidRatio > 2.0f,
             "Underwater blood cloud must stay saturated crimson and acid cloud saturated green in froxels");
 
-    // Verify realistic small-radius UnderwaterLiquidClouds puffs (~0.35-0.45m) produce strong optical extinction.
-    const std::vector<QrMediumVolume> waterPool = [] {
-        QrMediumVolume v{};
-        v.worldFromLocal.matrix[0][0] = 6.0f;
-        v.worldFromLocal.matrix[1][1] = 3.0f;
-        v.worldFromLocal.matrix[2][2] = 6.0f;
-        v.worldFromLocal.matrix[1][3] = 0.5f;
-        v.worldFromLocal.matrix[2][3] = -6.0f;
-        v.kind = QR_PARTICLE_MEDIUM_WATER;
-        return std::vector<QrMediumVolume>{ v };
-    }();
-    qray::UnderwaterLiquidClouds cloudMgr;
-    qray::LiquidCloudEvent bEv;
-    bEv.kind = qray::LiquidCloudKind::Blood;
-    bEv.position[0] = -1.2f;
-    bEv.position[1] = 0.2f;
-    bEv.position[2] = -4.5f;
-    bEv.size = 0.03f;
-    cloudMgr.AddEvent(bEv, waterPool, worldUp);
-    qray::LiquidCloudEvent aEv;
-    aEv.kind = qray::LiquidCloudKind::Acid;
-    aEv.position[0] = 1.2f;
-    aEv.position[1] = 0.2f;
-    aEv.position[2] = -4.5f;
-    aEv.size = 0.03f;
-    cloudMgr.AddEvent(aEv, waterPool, worldUp);
-    std::vector<qray::VolumetricSmokePuff> realPuffs;
-    for (int st = 0; st < 8; st++)
-    {
-        cloudMgr.Step(0.10f, waterPool, worldUp, realPuffs);
-    }
-    Require(realPuffs.size() == 2u, "Realistic underwater blood + acid clouds must both be active");
-    RunFroxelSmoke(waterEnv, realPuffs, sp, fp);
-    const auto realPx = ReadIntegratedSlice(baseEnv.dev, waterEnv.froxelPass->GetTexture(0u), fp.volumeSizeZ - 1u);
-    float minRealTrans = 1.0f;
-    float maxBloodR = 0.0f, maxAcidG = 0.0f;
-    for (uint32_t y = fp.volumeSizeY / 4u; y < (3u * fp.volumeSizeY) / 4u; y++)
-    {
-        for (uint32_t x = 0u; x < fp.volumeSizeX; x++)
-        {
-            const auto &c = realPx[size_t(y) * fp.volumeSizeX + x];
-            minRealTrans = std::min(minRealTrans, c[3]);
-            if (x < fp.volumeSizeX / 2u)
-            {
-                maxBloodR = std::max(maxBloodR, c[0]);
-            }
-            else
-            {
-                maxAcidG = std::max(maxAcidG, c[1]);
-            }
-        }
-    }
-    std::cout << "Underwater liquid clouds: ext=" << (1.0f - minRealTrans)
-              << " maxBloodR=" << maxBloodR << " maxAcidG=" << maxAcidG
-              << " maxBloodRatio=" << maxBloodRatio << " maxAcidRatio=" << maxAcidRatio << '\n';
-    Require((1.0f - minRealTrans) >= 0.25f &&
-                maxBloodR > 0.003f && maxBloodR <= 0.025f &&
-                maxAcidG > 0.006f && maxAcidG <= 0.055f,
-            "Realistic 0.35-0.45m blood and acid clouds must show strong extinction without washing out under bright sun");
+    VerifyRealisticUnderwaterLiquidClouds(waterEnv, sp, fp, worldUp, maxBloodRatio, maxAcidRatio);
     VerifyLiquidCloudDarkRoomNoFloor(waterEnv, sp, fp, worldUp);
 }
 

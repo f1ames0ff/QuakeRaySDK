@@ -159,6 +159,20 @@ nvrhi::TextureHandle CreateHistoryTarget(nvrhi::IDevice *device,
     return rhi::createTexture(device, desc, desc.debugName);
 }
 
+template <typename Target>
+bool IsMurkSetCacheValid(const Target &target,
+                         uint32_t writeIndex,
+                         nvrhi::IBuffer *cb,
+                         nvrhi::ITexture *colorCur,
+                         nvrhi::ITexture *guideCur)
+{
+    return target.murkUniformRef == cb &&
+           target.murkSets[writeIndex] != nullptr &&
+           target.upsampleSets[writeIndex] != nullptr &&
+           target.colorRefs[writeIndex] == colorCur &&
+           target.guideRefs[writeIndex] == guideCur;
+}
+
 } // namespace
 
 WaterMurkGrid ComputeWaterMurkGrid(uint32_t fullWidth, uint32_t fullHeight)
@@ -666,11 +680,7 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
         return false;
     }
 
-    if (target.murkUniformRef == cb &&
-        target.murkSets[writeIndex] != nullptr &&
-        target.upsampleSets[writeIndex] != nullptr &&
-        target.colorRefs[writeIndex] == colorCur &&
-        target.guideRefs[writeIndex] == guideCur)
+    if (IsMurkSetCacheValid(target, writeIndex, cb, colorCur, guideCur))
     {
         return true;
     }

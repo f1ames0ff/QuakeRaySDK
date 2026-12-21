@@ -3511,6 +3511,75 @@ public:
                   "upload e2e compacted smoke batch");
     }
 
+    void UploadE2eWaterlineDecal(QrMaterial waterlineDecalMat)
+    {
+        QrSphericalLightUploadInfo wlLight = {};
+        wlLight.uniqueID = 9002ull;
+        wlLight.color = { { 4.0f, 4.0f, 4.0f } };
+        wlLight.position = { { -1.5f, 0.3f, -2.0f } };
+        wlLight.radius = 0.5f;
+        CheckQrOk(qrUploadSphericalLight(instance, &wlLight), "upload e2e waterline light");
+
+        QrDecalUploadInfo dec = {};
+        dec.transform.matrix[0][0] = 3.6f;
+        dec.transform.matrix[1][1] = 5.6f;
+        dec.transform.matrix[2][2] = 1.0f;
+        dec.transform.matrix[2][3] = -6.0f;
+        dec.material = waterlineDecalMat;
+        dec.opacity = 1.0f;
+        dec.emissiveHeat = 0.0f;
+        CheckQrOk(qrUploadDecal(instance, &dec), "upload e2e waterline decal");
+    }
+
+    void UploadE2eClassicProxy(const E2eViewSpec &viewSpec)
+    {
+        QrParticlePoint pt = {};
+        const float offset = 0.5f * viewSpec.classicSize;
+        pt.position[0] = viewSpec.classicPos[0] - offset;
+        pt.position[1] = viewSpec.classicPos[1] - offset;
+        pt.position[2] = viewSpec.classicPos[2];
+        pt.packedColor = viewSpec.classicPackedColor;
+        pt.size = viewSpec.classicSize;
+        pt.cluster = 0xFFFFFFFFu;
+
+        QrParticleUploadInfo pi = {};
+        pi.pPoints = &pt;
+        pi.count = 1u;
+        pi.material = redMat;
+        pi.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                           QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                           QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                           QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+        pi.smokeLook = { { 0.0f, 1.0f, 2.0f, 1.0f } };
+        pi.viewRight = { { 1.0f, 0.0f, 0.0f } };
+        pi.viewUp = { { 0.0f, 1.0f, 0.0f } };
+        CheckQrOk(qrUploadParticles(instance, &pi), "upload e2e classic proxy");
+    }
+
+    void UploadE2eViewExtras(const E2eViewSpec &viewSpec)
+    {
+        if (viewSpec.uploadPointLight)
+        {
+            UploadE2ePointLight();
+        }
+        if (viewSpec.uploadWaterlineDecal && viewSpec.waterlineDecalMat != QR_NO_MATERIAL)
+        {
+            UploadE2eWaterlineDecal(viewSpec.waterlineDecalMat);
+        }
+        if (viewSpec.uploadSmokeOverlay)
+        {
+            UploadE2eSmokeQuad(viewSpec);
+        }
+        if (viewSpec.uploadCompactedSmokeBehindGlass)
+        {
+            UploadE2eCompactedSmokeBatch();
+        }
+        if (viewSpec.uploadClassicProxy)
+        {
+            UploadE2eClassicProxy(viewSpec);
+        }
+    }
+
     void RunAndCapture(const E2eViewSpec &viewSpec)
     {
         uint64_t reqId = 0u;
@@ -3530,61 +3599,7 @@ public:
                     CheckQrOk(qrSpawnParticleBurst(instance, &b), "spawn e2e burst");
                 }
             }
-            if (viewSpec.uploadPointLight)
-            {
-                UploadE2ePointLight();
-            }
-            if (viewSpec.uploadWaterlineDecal && viewSpec.waterlineDecalMat != QR_NO_MATERIAL)
-            {
-                QrSphericalLightUploadInfo wlLight = {};
-                wlLight.uniqueID = 9002ull;
-                wlLight.color = { { 4.0f, 4.0f, 4.0f } };
-                wlLight.position = { { -1.5f, 0.3f, -2.0f } };
-                wlLight.radius = 0.5f;
-                CheckQrOk(qrUploadSphericalLight(instance, &wlLight), "upload e2e waterline light");
-
-                QrDecalUploadInfo dec = {};
-                dec.transform.matrix[0][0] = 3.6f;
-                dec.transform.matrix[1][1] = 5.6f;
-                dec.transform.matrix[2][2] = 1.0f;
-                dec.transform.matrix[2][3] = -6.0f;
-                dec.material = viewSpec.waterlineDecalMat;
-                dec.opacity = 1.0f;
-                dec.emissiveHeat = 0.0f;
-                CheckQrOk(qrUploadDecal(instance, &dec), "upload e2e waterline decal");
-            }
-            if (viewSpec.uploadSmokeOverlay)
-            {
-                UploadE2eSmokeQuad(viewSpec);
-            }
-            if (viewSpec.uploadCompactedSmokeBehindGlass)
-            {
-                UploadE2eCompactedSmokeBatch();
-            }
-            if (viewSpec.uploadClassicProxy)
-            {
-                QrParticlePoint pt = {};
-                const float offset = 0.5f * viewSpec.classicSize;
-                pt.position[0] = viewSpec.classicPos[0] - offset;
-                pt.position[1] = viewSpec.classicPos[1] - offset;
-                pt.position[2] = viewSpec.classicPos[2];
-                pt.packedColor = viewSpec.classicPackedColor;
-                pt.size = viewSpec.classicSize;
-                pt.cluster = 0xFFFFFFFFu;
-
-                QrParticleUploadInfo pi = {};
-                pi.pPoints = &pt;
-                pi.count = 1u;
-                pi.material = redMat;
-                pi.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
-                                   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
-                                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
-                                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
-                pi.smokeLook = { { 0.0f, 1.0f, 2.0f, 1.0f } };
-                pi.viewRight = { { 1.0f, 0.0f, 0.0f } };
-                pi.viewUp = { { 0.0f, 1.0f, 0.0f } };
-                CheckQrOk(qrUploadParticles(instance, &pi), "upload e2e classic proxy");
-            }
+            UploadE2eViewExtras(viewSpec);
 
             if (frame >= viewSpec.captureAfterFrame && !requested)
             {
@@ -3662,6 +3677,52 @@ public:
         return st;
     }
 
+    struct SilhouettePt
+    {
+        float x;
+        float y;
+    };
+
+    static float ComputeSilhouetteEndWidthRatio(
+        const std::vector<SilhouettePt> &pts,
+        float mx,
+        float my,
+        float e1x,
+        float e1y,
+        float sMin,
+        float sMax)
+    {
+        const float e2x = -e1y;
+        const float e2y = e1x;
+        const float sSpan = sMax - sMin;
+        const float sLowCut = sMin + 0.25f * sSpan;
+        const float sHighCut = sMax - 0.25f * sSpan;
+        float tLowMin = 1e9f;
+        float tLowMax = -1e9f;
+        float tHighMin = 1e9f;
+        float tHighMax = -1e9f;
+        for (const SilhouettePt &p : pts)
+        {
+            const float dx = p.x - mx;
+            const float dy = p.y - my;
+            const float s = dx * e1x + dy * e1y;
+            const float t = dx * e2x + dy * e2y;
+            if (s <= sLowCut)
+            {
+                tLowMin = std::min(tLowMin, t);
+                tLowMax = std::max(tLowMax, t);
+            }
+            if (s >= sHighCut)
+            {
+                tHighMin = std::min(tHighMin, t);
+                tHighMax = std::max(tHighMax, t);
+            }
+        }
+        const float lowW = tLowMax >= tLowMin ? (tLowMax - tLowMin + 1.0f) : 0.0f;
+        const float highW = tHighMax >= tHighMin ? (tHighMax - tHighMin + 1.0f) : 0.0f;
+        return std::min(lowW, highW) / std::max(std::max(lowW, highW), 1.0f);
+    }
+
     E2eNailSilhouetteStats AnalyzeNailSilhouette(uint32_t cx, uint32_t cy, uint32_t halfSize) const
     {
         E2eNailSilhouetteStats st = {};
@@ -3670,12 +3731,7 @@ public:
         const uint32_t y0 = cy > halfSize ? cy - halfSize : 0u;
         const uint32_t y1 = std::min(m_rh, cy + halfSize);
 
-        struct Pt
-        {
-            float x;
-            float y;
-        };
-        std::vector<Pt> pts;
+        std::vector<SilhouettePt> pts;
         double sumX = 0.0;
         double sumY = 0.0;
         for (uint32_t y = y0; y < y1; y++)
@@ -3708,7 +3764,7 @@ public:
         double cxx = 0.0;
         double cyy = 0.0;
         double cxy = 0.0;
-        for (const Pt &p : pts)
+        for (const SilhouettePt &p : pts)
         {
             const double dx = double(p.x - mx);
             const double dy = double(p.y - my);
@@ -3726,7 +3782,7 @@ public:
         float sMax = -1e9f;
         float tMin = 1e9f;
         float tMax = -1e9f;
-        for (const Pt &p : pts)
+        for (const SilhouettePt &p : pts)
         {
             const float dx = p.x - mx;
             const float dy = p.y - my;
@@ -3740,34 +3796,7 @@ public:
         st.majorSpan = (sMax - sMin) + 1.0f;
         st.minorSpan = (tMax - tMin) + 1.0f;
         st.fillRatio = float(st.greenPx) / std::max(st.majorSpan * st.minorSpan, 1.0f);
-
-        const float sSpan = sMax - sMin;
-        const float sLowCut = sMin + 0.25f * sSpan;
-        const float sHighCut = sMax - 0.25f * sSpan;
-        float tLowMin = 1e9f;
-        float tLowMax = -1e9f;
-        float tHighMin = 1e9f;
-        float tHighMax = -1e9f;
-        for (const Pt &p : pts)
-        {
-            const float dx = p.x - mx;
-            const float dy = p.y - my;
-            const float s = dx * e1x + dy * e1y;
-            const float t = dx * e2x + dy * e2y;
-            if (s <= sLowCut)
-            {
-                tLowMin = std::min(tLowMin, t);
-                tLowMax = std::max(tLowMax, t);
-            }
-            if (s >= sHighCut)
-            {
-                tHighMin = std::min(tHighMin, t);
-                tHighMax = std::max(tHighMax, t);
-            }
-        }
-        const float lowW = tLowMax >= tLowMin ? (tLowMax - tLowMin + 1.0f) : 0.0f;
-        const float highW = tHighMax >= tHighMin ? (tHighMax - tHighMin + 1.0f) : 0.0f;
-        st.endWidthRatio = std::min(lowW, highW) / std::max(std::max(lowW, highW), 1.0f);
+        st.endWidthRatio = ComputeSilhouetteEndWidthRatio(pts, mx, my, e1x, e1y, sMin, sMax);
         return st;
     }
 
@@ -4599,17 +4628,24 @@ std::vector<uint16_t> ReadColor0PixelsHalf(nvrhi::IDevice *dev, nvrhi::ITexture 
     return out;
 }
 
+struct SingleStepRenderContext
+{
+    nvrhi::IDevice *dev = nullptr;
+    qray::rhi::RhiFrameContext *frameCtx = nullptr;
+    qray::rhi::RhiTextureTable *texTable = nullptr;
+    qray::RhiGpuParticlePass *pass = nullptr;
+    const SmokeSceneResources *r = nullptr;
+    const SurfaceShadowTestResources *res = nullptr;
+    nvrhi::IBindingSet *lightSet = nullptr;
+};
+
 void RunSingleStepSimAndRender(
-    nvrhi::IDevice *dev,
-    qray::rhi::RhiFrameContext &frameCtx,
-    qray::rhi::RhiTextureTable &texTable,
-    qray::RhiGpuParticlePass &pass,
-    const SmokeSceneResources &r,
-    const SurfaceShadowTestResources &res,
-    nvrhi::IBindingSet *lightSet,
+    const SingleStepRenderContext &ctx,
     const qray::RhiGpuParticlePass::SpawnSubmission *pSpawns,
     uint32_t spawnCount)
 {
+    const SmokeSceneResources &r = *ctx.r;
+    const SurfaceShadowTestResources &res = *ctx.res;
     qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
     vb.staticVertices = r.staticVerts;
     vb.dynamicVertices = r.dynamicDummy;
@@ -4620,9 +4656,9 @@ void RunSingleStepSimAndRender(
     vb.previousDynamicVertices = r.dynamicDummy;
     vb.previousDynamicIndices = r.indexDummy;
 
-    frameCtx.BeginSlot(0u);
-    nvrhi::ICommandList *cmd = frameCtx.GetCommandList(0u);
-    texTable.TrackPendingTextures(cmd);
+    ctx.frameCtx->BeginSlot(0u);
+    nvrhi::ICommandList *cmd = ctx.frameCtx->GetCommandList(0u);
+    ctx.texTable->TrackPendingTextures(cmd);
     cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
     cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
     cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
@@ -4639,7 +4675,7 @@ void RunSingleStepSimAndRender(
     si.worldUp[0] = 0.0f;
     si.worldUp[1] = 1.0f;
     si.worldUp[2] = 0.0f;
-    Require(pass.Simulate(cmd, si), "single-step Simulate");
+    Require(ctx.pass->Simulate(cmd, si), "single-step Simulate");
 
     qray::RhiGpuParticlePass::RenderInputs ri = {};
     ri.frameIndex = 0u;
@@ -4654,34 +4690,22 @@ void RunSingleStepSimAndRender(
     ri.pSsdoTexture = res.ssdoTex;
     ri.pUniformBuffer = res.shadowUniform;
     ri.pTopLevel = r.tlas;
-    ri.pLightSet = lightSet;
+    ri.pLightSet = ctx.lightSet;
     ri.pRayStatsSet = r.rayStatsSet;
     ri.pViewProj = res.viewProj;
     ri.width = 64u;
     ri.height = 64u;
     ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
     ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
-    Require(pass.Render(cmd, ri), "single-step Render");
-    frameCtx.EndSlot(0u);
-    dev->waitForIdle();
+    Require(ctx.pass->Render(cmd, ri), "single-step Render");
+    ctx.frameCtx->EndSlot(0u);
+    ctx.dev->waitForIdle();
 }
 
-void RunBubbleRefractionGpuTest(
-    nvrhi::IDevice *dev,
-    qray::rhi::RhiFrameContext &frameCtx,
-    qray::rhi::RhiTextureTable &texTable,
-    const qray::RhiGpuParticlePass::CreateInfo &ci,
-    const SmokeSceneResources &r)
+void UploadStripedPreFinal(nvrhi::IDevice *dev, const SurfaceShadowTestResources &res, std::vector<float> &stripeLum)
 {
-    qray::RhiGpuParticlePass bubblePass;
-    Require(bubblePass.Create(ci), "Create bubble refraction pass");
-    bubblePass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
-
-    SurfaceShadowTestResources res;
-    CreateSurfaceShadowTestResources(dev, res);
-
     std::vector<uint16_t> stripePreFinal(64u * 64u * 4u, 0u);
-    std::vector<float> stripeLum(64u * 64u, 0.0f);
+    stripeLum.assign(64u * 64u, 0.0f);
     for (uint32_t y = 0u; y < 64u; y++)
     {
         for (uint32_t x = 0u; x < 64u; x++)
@@ -4703,6 +4727,23 @@ void RunBubbleRefractionGpuTest(
     upCmd->close();
     dev->executeCommandList(upCmd);
     dev->waitForIdle();
+}
+
+void RunBubbleRefractionGpuTest(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    const qray::RhiGpuParticlePass::CreateInfo &ci,
+    const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass bubblePass;
+    Require(bubblePass.Create(ci), "Create bubble refraction pass");
+    bubblePass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+    std::vector<float> stripeLum;
+    UploadStripedPreFinal(dev, res, stripeLum);
 
     qray::RhiGpuParticlePass::SpawnSubmission bubble = {};
     bubble.burst.origin = { { 0.0f, 1.0f, 1.5f } };
@@ -4717,7 +4758,8 @@ void RunBubbleRefractionGpuTest(
     bubble.burst.colorEnd = { { 0.85f, 0.94f, 1.0f, 0.95f } };
     bubble.burst.renderMode = QR_GPU_PARTICLE_RENDER_BUBBLE;
 
-    RunSingleStepSimAndRender(dev, frameCtx, texTable, bubblePass, r, res, r.lightSet, &bubble, 1u);
+    const SingleStepRenderContext sctx = { dev, &frameCtx, &texTable, &bubblePass, &r, &res, r.lightSet };
+    RunSingleStepSimAndRender(sctx, &bubble, 1u);
 
     size_t pitch = 0;
     const auto halfPx = ReadColor0PixelsHalf(dev, r.color0, pitch);
@@ -4857,20 +4899,8 @@ void RunBubblePopGpuTest(
     Require(horizDot < 0.0f, "Bubble pop 2 droplets must scatter in opposite horizontal directions");
 }
 
-void RunWaterCloudEventsAndDissolveGpuTest(
-    nvrhi::IDevice *dev,
-    qray::rhi::RhiFrameContext &frameCtx,
-    qray::rhi::RhiTextureTable &texTable,
-    qray::RhiGpuParticlePass &pass,
-    const SmokeSceneResources &r)
+std::array<qray::RhiGpuParticlePass::SpawnSubmission, 4> BuildWaterCloudDropSpawns()
 {
-    pass.RequestReset();
-    std::vector<qray::RhiGpuParticlePass::LiquidWaterEvent> trashEv;
-    pass.ConsumeLiquidWaterEvents(trashEv);
-
-    const auto media = BuildSmokeTestMediumVolumes();
-    const auto vb = MakeSmokeVertexData(r);
-
     std::array<qray::RhiGpuParticlePass::SpawnSubmission, 4> dropSpawns = {};
     dropSpawns[0].burst.origin = { { -2.0f, 3.12f, 0.0f } };
     dropSpawns[0].burst.direction = { { 0.0f, -1.0f, 0.0f } };
@@ -4913,6 +4943,23 @@ void RunWaterCloudEventsAndDissolveGpuTest(
     dropSpawns[3].burst.direction = { { 0.0f, 0.2f, 0.0f } };
     dropSpawns[3].burst.speedMin = 1.0f;
     dropSpawns[3].burst.speedMax = 1.0f;
+    return dropSpawns;
+}
+
+void RunWaterCloudEventsAndDissolveGpuTest(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r)
+{
+    pass.RequestReset();
+    std::vector<qray::RhiGpuParticlePass::LiquidWaterEvent> trashEv;
+    pass.ConsumeLiquidWaterEvents(trashEv);
+
+    const auto media = BuildSmokeTestMediumVolumes();
+    const auto vb = MakeSmokeVertexData(r);
+    const auto dropSpawns = BuildWaterCloudDropSpawns();
 
     uint32_t bloodEventCount = 0u;
     bool sawAcidEv = false;
@@ -4989,26 +5036,16 @@ void RunWaterCloudEventsAndDissolveGpuTest(
     dev->unmapBuffer(poolStage);
 }
 
-void VerifyWaterOrAcidCase(
+nvrhi::BindingSetHandle SetupFluidTestSunResources(
     nvrhi::IDevice *dev,
-    qray::rhi::RhiFrameContext &frameCtx,
-    qray::rhi::RhiTextureTable &texTable,
-    const qray::RhiGpuParticlePass::CreateInfo &ci,
     const SmokeSceneResources &r,
-    QrSurfaceStainKind kind,
-    const float rgba[4])
+    const SurfaceShadowTestResources &res,
+    nvrhi::BufferHandle &outSunLightBuf)
 {
-    qray::RhiGpuParticlePass fluidPass;
-    Require(fluidPass.Create(ci), "Create fluid translucency pass");
-    fluidPass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
-
-    SurfaceShadowTestResources res;
-    CreateSurfaceShadowTestResources(dev, res);
-
-    auto sunLightBuf = MakeStructBuf(dev, sizeof(qray::ShLightEncoded) * 4u, sizeof(qray::ShLightEncoded),
-                                     nvrhi::ResourceStates::ShaderResource, "sunFluidTestBuf");
+    outSunLightBuf = MakeStructBuf(dev, sizeof(qray::ShLightEncoded) * 4u, sizeof(qray::ShLightEncoded),
+                                   nvrhi::ResourceStates::ShaderResource, "sunFluidTestBuf");
     nvrhi::BindingSetDesc lsd;
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, sunLightBuf));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, outSunLightBuf));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, r.lightDummy));
@@ -5019,7 +5056,7 @@ void VerifyWaterOrAcidCase(
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, r.lightVolumeLocalDummy));
     lsd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, r.lightVolumeOctaColorDummy));
     lsd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, r.lightVolumeOctaVisDummy));
-    auto sunLightSet = dev->createBindingSet(lsd, r.lightLayout);
+    nvrhi::BindingSetHandle sunLightSet = dev->createBindingSet(lsd, r.lightLayout);
 
     std::vector<uint16_t> splitPreFinal(64u * 64u * 4u, 0u);
     for (uint32_t y = 0u; y < 64u; y++)
@@ -5071,11 +5108,31 @@ void VerifyWaterOrAcidCase(
     upCmd->writeTexture(res.preFinalTex, 0u, 0u, splitPreFinal.data(), 64u * 4u * sizeof(uint16_t));
     upCmd->writeTexture(res.depthWorldTex, 0u, 0u, farDepth.data(), 64u * sizeof(float));
     upCmd->writeBuffer(res.shadowUniform, &sgu, sizeof(sgu));
-    upCmd->clearBufferUInt(sunLightBuf, 0u);
-    upCmd->writeBuffer(sunLightBuf, &sun, sizeof(sun), LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET * sizeof(sun));
+    upCmd->clearBufferUInt(outSunLightBuf, 0u);
+    upCmd->writeBuffer(outSunLightBuf, &sun, sizeof(sun), LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET * sizeof(sun));
     upCmd->close();
     dev->executeCommandList(upCmd);
     dev->waitForIdle();
+    return sunLightSet;
+}
+
+void VerifyWaterOrAcidCase(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    const qray::RhiGpuParticlePass::CreateInfo &ci,
+    const SmokeSceneResources &r,
+    QrSurfaceStainKind kind,
+    const float rgba[4])
+{
+    qray::RhiGpuParticlePass fluidPass;
+    Require(fluidPass.Create(ci), "Create fluid translucency pass");
+    fluidPass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+    nvrhi::BufferHandle sunLightBuf;
+    const nvrhi::BindingSetHandle sunLightSet = SetupFluidTestSunResources(dev, r, res, sunLightBuf);
 
     std::array<qray::RhiGpuParticlePass::SpawnSubmission, 2> drops = {};
     for (int s = 0; s < 2; s++)
@@ -5094,7 +5151,8 @@ void VerifyWaterOrAcidCase(
         drops[s].burst.stain.kind = kind;
     }
 
-    RunSingleStepSimAndRender(dev, frameCtx, texTable, fluidPass, r, res, sunLightSet.Get(), drops.data(), 2u);
+    const SingleStepRenderContext sctx = { dev, &frameCtx, &texTable, &fluidPass, &r, &res, sunLightSet.Get() };
+    RunSingleStepSimAndRender(sctx, drops.data(), 2u);
 
     size_t pitch = 0;
     const auto halfPx = ReadColor0PixelsHalf(dev, r.color0, pitch);

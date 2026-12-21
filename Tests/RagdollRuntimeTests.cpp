@@ -356,6 +356,32 @@ void TestRagdollUnderwaterSlowSinking (const TestMonsterFixture &fix)
 	QR_PhysicsCore_Shutdown ();
 }
 
+struct ChunkSnap
+{
+	bool  valid = false;
+	float pos[3] {};
+	float mat[3][4] {};
+};
+
+void StepActiveChunksWet (int frames)
+{
+	auto markAllChunksWet = [] () {
+		for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+		{
+			qr_chunk_render_t cr {};
+			if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
+				QR_PhysicsCore_SetChunkEnv (s, 1, 0);
+		}
+	};
+	markAllChunksWet ();
+	for (int f = 0; f < frames; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
+		markAllChunksWet ();
+	}
+}
+
 void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix)
 {
 	QR_PhysicsCore_Init ();
@@ -384,30 +410,9 @@ void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix
 	Check (QR_PhysicsCore_SpawnDismemberedChunks (&d) >= 1, "Spawn dismembered chunks for water rotation test");
 	Check (QR_PhysicsCore_GetDynamicChunkCount () > 0u, "Dynamic chunks spawned");
 
-	auto markAllChunksWet = [] () {
-		for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
-		{
-			qr_chunk_render_t cr {};
-			if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
-				QR_PhysicsCore_SetChunkEnv (s, 1, 0);
-		}
-	};
+	StepActiveChunksWet (15);
 
-	markAllChunksWet ();
-	for (int f = 0; f < 15; f++)
-	{
-		QR_PhysicsCore_Step (1.0f / 60.0f);
-		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
-		markAllChunksWet ();
-	}
-
-	struct Snap
-	{
-		bool  valid = false;
-		float pos[3] {};
-		float mat[3][4] {};
-	};
-	Snap snaps[QR_MAX_ACTIVE_CHUNKS] {};
+	ChunkSnap snaps[QR_MAX_ACTIVE_CHUNKS] {};
 	for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
 	{
 		qr_chunk_render_t cr {};
@@ -419,12 +424,7 @@ void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix
 		}
 	}
 
-	for (int f = 0; f < 60; f++)
-	{
-		QR_PhysicsCore_Step (1.0f / 60.0f);
-		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
-		markAllChunksWet ();
-	}
+	StepActiveChunksWet (60);
 
 	float maxRotDiff = 0.0f;
 	float maxHorizDrift = 0.0f;
@@ -453,12 +453,7 @@ void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix
 	Check (maxHorizDrift > 2.0f, "Underwater chunks keep natural horizontal glide/sway");
 	Check (minZDrop > 5.0f, "Underwater chunks sink downward steadily");
 
-	for (int f = 0; f < 360; f++)
-	{
-		QR_PhysicsCore_Step (1.0f / 60.0f);
-		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
-		markAllChunksWet ();
-	}
+	StepActiveChunksWet (360);
 	Check (QR_PhysicsCore_GetFrozenChunkCount () > 0u,
 	       "Underwater chunks eventually settle onto the floor and freeze");
 

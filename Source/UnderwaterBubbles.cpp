@@ -431,15 +431,25 @@ struct MoverMotionInfo
     QrParticleMediumKind medium = QR_PARTICLE_MEDIUM_AIR;
 };
 
+bool IsValidMoverBounds(const LiquidWakeMoverBounds &mover)
+{
+    return mover.allowAutoSplash && mover.hasPrev &&
+           IsFinite3(mover.min) && IsFinite3(mover.max) &&
+           IsFinite3(mover.prevMin) && IsFinite3(mover.prevMax);
+}
+
+bool IsSubmergedBubbleMedium(QrParticleMediumKind medium)
+{
+    return medium == QR_PARTICLE_MEDIUM_WATER || medium == QR_PARTICLE_MEDIUM_SLIME;
+}
+
 bool ComputeSubmergedMoverMetrics(const LiquidWakeMoverBounds &mover,
                                   const std::vector<MediumObb> &obbs,
                                   const float worldUp[3],
                                   float dt,
                                   MoverMotionInfo &out)
 {
-    if (!mover.allowAutoSplash || !mover.hasPrev ||
-        !IsFinite3(mover.min) || !IsFinite3(mover.max) ||
-        !IsFinite3(mover.prevMin) || !IsFinite3(mover.prevMax))
+    if (!IsValidMoverBounds(mover))
     {
         return false;
     }
@@ -484,7 +494,7 @@ bool ComputeSubmergedMoverMetrics(const LiquidWakeMoverBounds &mover,
             out.center[2] - worldUp[2] * (upExtent * 0.45f),
         };
         out.medium = EvaluateMediumObbs(obbs, lowerProbe);
-        if (out.medium == QR_PARTICLE_MEDIUM_WATER || out.medium == QR_PARTICLE_MEDIUM_SLIME)
+        if (IsSubmergedBubbleMedium(out.medium))
         {
             std::memcpy(out.spawnOrigin, lowerProbe, sizeof(out.spawnOrigin));
             for (int k = 0; k < 3; k++)
@@ -493,7 +503,7 @@ bool ComputeSubmergedMoverMetrics(const LiquidWakeMoverBounds &mover,
             }
         }
     }
-    return out.medium == QR_PARTICLE_MEDIUM_WATER || out.medium == QR_PARTICLE_MEDIUM_SLIME;
+    return IsSubmergedBubbleMedium(out.medium);
 }
 
 uint32_t SelectSmokeBubbleCount(const UnderwaterSmokeEvent &ev, bool isFresh, float cooldown)

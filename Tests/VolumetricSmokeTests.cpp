@@ -348,123 +348,52 @@ QrMediumVolume MakeWaterBox(float cx, float cy, float cz, float hx, float hy, fl
     return vol;
 }
 
-void TestUnderwaterLiquidCloudsContainmentAndLifecycle()
+void VerifyLiquidCloudPuffBoundsAndTint(
+    const qray::VolumetricSmokePuff &p,
+    float &prevAcidR,
+    bool &acidExpanded)
 {
-    const float up[3] = { 0.0f, 1.0f, 0.0f };
-    // Water pool: x in [-2, 2], y in [0, 3], z in [-2, 2].
-    const std::vector<QrMediumVolume> waterPool = { MakeWaterBox(0.0f, 1.5f, 0.0f, 2.0f, 1.5f, 2.0f) };
+    const float cx = p.centerRadius[0];
+    const float cy = p.centerRadius[1];
+    const float cz = p.centerRadius[2];
+    const float r = p.centerRadius[3];
+    CHECK((p.flags & qray::SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u,
+          "Liquid cloud puff must carry SMOKE_PUFF_FLAG_LIQUID_CLOUD");
+    // Strict top surface and wall/floor clearance margins.
+    CHECK(cy + r <= 3.0f - qray::UnderwaterLiquidClouds::kTopSurfaceMarginMeters + 1e-4f,
+          "Underwater cloud sphere must keep top surface margin");
+    CHECK(cy - r >= 0.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f,
+          "Underwater cloud sphere must keep floor margin");
+    CHECK(cx - r >= -2.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f &&
+              cx + r <= 2.0f - qray::UnderwaterLiquidClouds::kWallMarginMeters + 1e-4f,
+          "Underwater cloud sphere must keep X wall margins");
+    CHECK(cz - r >= -2.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f &&
+              cz + r <= 2.0f - qray::UnderwaterLiquidClouds::kWallMarginMeters + 1e-4f,
+          "Underwater cloud sphere must keep Z wall margins");
 
-    qray::UnderwaterLiquidClouds mgr;
-    qray::LiquidCloudEvent nearSurface;
-    nearSurface.kind = qray::LiquidCloudKind::Blood;
-    nearSurface.position[0] = 1.98f;
-    nearSurface.position[1] = 2.98f; // right under top water surface!
-    nearSurface.position[2] = -1.97f;
-    nearSurface.size = 0.04f;
-    mgr.AddEvent(nearSurface, waterPool, up);
-
-    qray::LiquidCloudEvent acidWall;
-    acidWall.kind = qray::LiquidCloudKind::Acid;
-    acidWall.position[0] = 0.0f;
-    acidWall.position[1] = 1.5f;
-    acidWall.position[2] = 0.0f;
-    acidWall.size = 0.03f;
-    mgr.AddEvent(acidWall, waterPool, up);
-
-    // Same-position blood + acid must remain 2 distinct clouds (never merge blood with acid).
-    CHECK(mgr.GetActiveCount() == 2u, "Distinct Blood and Acid clouds must not merge");
-
-    // Adding another nearby Blood event merges with existing Blood cloud.
-    qray::LiquidCloudEvent bloodNear = nearSurface;
-    bloodNear.position[1] = 2.85f;
-    mgr.AddEvent(bloodNear, waterPool, up);
-    CHECK(mgr.GetActiveCount() == 2u, "Nearby Blood event coalesces into existing Blood cloud");
-
-    std::vector<qray::VolumetricSmokePuff> puffs;
-    float prevAcidR = 0.0f;
-    bool acidExpanded = false;
-    for (int step = 0; step < 60; step++)
+    const uint32_t cr = p.packedColor & 0xFFu;
+    const uint32_t cg = (p.packedColor >> 8u) & 0xFFu;
+    const uint32_t cb = (p.packedColor >> 16u) & 0xFFu;
+    if (cg > cr * 2u)
     {
-        mgr.Step(0.10f, waterPool, up, puffs);
-        for (const auto &p : puffs)
+        if (prevAcidR > 0.0f && r > prevAcidR + 0.01f)
         {
-            const float cx = p.centerRadius[0];
-            const float cy = p.centerRadius[1];
-            const float cz = p.centerRadius[2];
-            const float r = p.centerRadius[3];
-            CHECK((p.flags & qray::SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u,
-                  "Liquid cloud puff must carry SMOKE_PUFF_FLAG_LIQUID_CLOUD");
-            // Strict top surface and wall/floor clearance margins.
-            CHECK(cy + r <= 3.0f - qray::UnderwaterLiquidClouds::kTopSurfaceMarginMeters + 1e-4f,
-                  "Underwater cloud sphere must keep top surface margin");
-            CHECK(cy - r >= 0.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f,
-                  "Underwater cloud sphere must keep floor margin");
-            CHECK(cx - r >= -2.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f &&
-                      cx + r <= 2.0f - qray::UnderwaterLiquidClouds::kWallMarginMeters + 1e-4f,
-                  "Underwater cloud sphere must keep X wall margins");
-            CHECK(cz - r >= -2.0f + qray::UnderwaterLiquidClouds::kWallMarginMeters - 1e-4f &&
-                      cz + r <= 2.0f - qray::UnderwaterLiquidClouds::kWallMarginMeters + 1e-4f,
-                  "Underwater cloud sphere must keep Z wall margins");
-
-            const uint32_t cr = p.packedColor & 0xFFu;
-            const uint32_t cg = (p.packedColor >> 8u) & 0xFFu;
-            const uint32_t cb = (p.packedColor >> 16u) & 0xFFu;
-            if (cg > cr * 2u)
-            {
-                if (prevAcidR > 0.0f && r > prevAcidR + 0.01f)
-                {
-                    acidExpanded = true;
-                }
-                prevAcidR = std::max(prevAcidR, r);
-                CHECK(cg >= 28u && cg <= 44u && cg > cr * 2u && cg > cb * 8u,
-                      "Acid cloud tint must stay dark translucent vivid green");
-            }
-            else
-            {
-                CHECK(cr >= 10u && cr <= 20u && cg == 0u && cb == 0u,
-                      "Blood cloud tint must stay pure deep dark crimson");
-            }
+            acidExpanded = true;
         }
+        prevAcidR = std::max(prevAcidR, r);
+        CHECK(cg >= 28u && cg <= 44u && cg > cr * 2u && cg > cb * 8u,
+              "Acid cloud tint must stay dark translucent vivid green");
     }
-    CHECK(acidExpanded, "Underwater cloud radius must expand over time");
-    CHECK(puffs.empty() && mgr.GetActiveCount() == 0u,
-          "Underwater clouds must expire cleanly after ~6 seconds");
-
-    // Shallow puddle (< 42cm deep total required for margin+radius) must reject cloud spawn so mist never pokes into air.
-    const std::vector<QrMediumVolume> shallow = { MakeWaterBox(0.0f, 0.05f, 0.0f, 2.0f, 0.05f, 2.0f) };
-    qray::LiquidCloudEvent puddleDrop;
-    puddleDrop.kind = qray::LiquidCloudKind::Blood;
-    puddleDrop.position[1] = 0.05f;
-    mgr.AddEvent(puddleDrop, shallow, up);
-    CHECK(!mgr.HasActiveClouds() && mgr.GetActiveCount() == 0u,
-          "Shallow puddle < 0.16m must reject underwater cloud spawn");
-
-    const std::vector<QrMediumVolume> shallow25cm = { MakeWaterBox(0.0f, 0.125f, 0.0f, 2.0f, 0.125f, 2.0f) };
-    puddleDrop.position[1] = 0.125f;
-    mgr.AddEvent(puddleDrop, shallow25cm, up);
-    CHECK(!mgr.HasActiveClouds() && mgr.GetActiveCount() == 0u,
-          "Shallow puddle 0.25m deep must reject underwater cloud spawn");
-
-    // Adjacent water boxes must allow growth across internal shared boundary while keeping outer margins.
-    const std::vector<QrMediumVolume> splitPool = {
-        MakeWaterBox(-1.0f, 1.5f, 0.0f, 1.0f, 1.5f, 2.0f),
-        MakeWaterBox( 1.0f, 1.5f, 0.0f, 1.0f, 1.5f, 2.0f),
-    };
-    qray::LiquidCloudEvent seamDrop;
-    seamDrop.kind = qray::LiquidCloudKind::Acid;
-    seamDrop.position[0] = -0.02f;
-    seamDrop.position[1] = 1.5f;
-    seamDrop.position[2] = 0.0f;
-    mgr.AddEvent(seamDrop, splitPool, up);
-    CHECK(mgr.HasActiveClouds(), "HasActiveClouds must report true when clouds are active");
-    for (int step = 0; step < 10; step++)
+    else
     {
-        mgr.Step(0.10f, splitPool, up, puffs);
+        CHECK(cr >= 10u && cr <= 20u && cg == 0u && cb == 0u,
+              "Blood cloud tint must stay pure deep dark crimson");
     }
-    CHECK(puffs.size() == 1u && puffs[0].centerRadius[3] > 0.20f,
-          "Adjacent water volumes must allow expansion across shared interior seam");
-    mgr.Clear();
+}
 
+void VerifyBspSubdividedAndLShapedLiquidPools(qray::UnderwaterLiquidClouds &mgr, const float up[3])
+{
+    std::vector<qray::VolumetricSmokePuff> puffs;
     // BSP-subdivided pool: thin 0.16m wall-adjacent and top-adjacent leaf boxes joined to 1.6m main leaf.
     const std::vector<QrMediumVolume> bspSubdividedPool = {
         MakeWaterBox(-1.92f, 1.42f, 0.0f, 0.08f, 1.42f, 2.0f), // thin 0.16m X slice next to wall x = -2.0
@@ -534,6 +463,91 @@ void TestUnderwaterLiquidCloudsContainmentAndLifecycle()
                   "L-shaped water cloud diagonal bound must never protrude into solid reflex corner");
         }
     }
+}
+
+void TestUnderwaterLiquidCloudsContainmentAndLifecycle()
+{
+    const float up[3] = { 0.0f, 1.0f, 0.0f };
+    // Water pool: x in [-2, 2], y in [0, 3], z in [-2, 2].
+    const std::vector<QrMediumVolume> waterPool = { MakeWaterBox(0.0f, 1.5f, 0.0f, 2.0f, 1.5f, 2.0f) };
+
+    qray::UnderwaterLiquidClouds mgr;
+    qray::LiquidCloudEvent nearSurface;
+    nearSurface.kind = qray::LiquidCloudKind::Blood;
+    nearSurface.position[0] = 1.98f;
+    nearSurface.position[1] = 2.98f; // right under top water surface!
+    nearSurface.position[2] = -1.97f;
+    nearSurface.size = 0.04f;
+    mgr.AddEvent(nearSurface, waterPool, up);
+
+    qray::LiquidCloudEvent acidWall;
+    acidWall.kind = qray::LiquidCloudKind::Acid;
+    acidWall.position[0] = 0.0f;
+    acidWall.position[1] = 1.5f;
+    acidWall.position[2] = 0.0f;
+    acidWall.size = 0.03f;
+    mgr.AddEvent(acidWall, waterPool, up);
+
+    // Same-position blood + acid must remain 2 distinct clouds (never merge blood with acid).
+    CHECK(mgr.GetActiveCount() == 2u, "Distinct Blood and Acid clouds must not merge");
+
+    // Adding another nearby Blood event merges with existing Blood cloud.
+    qray::LiquidCloudEvent bloodNear = nearSurface;
+    bloodNear.position[1] = 2.85f;
+    mgr.AddEvent(bloodNear, waterPool, up);
+    CHECK(mgr.GetActiveCount() == 2u, "Nearby Blood event coalesces into existing Blood cloud");
+
+    std::vector<qray::VolumetricSmokePuff> puffs;
+    float prevAcidR = 0.0f;
+    bool acidExpanded = false;
+    for (int step = 0; step < 60; step++)
+    {
+        mgr.Step(0.10f, waterPool, up, puffs);
+        for (const auto &p : puffs)
+        {
+            VerifyLiquidCloudPuffBoundsAndTint(p, prevAcidR, acidExpanded);
+        }
+    }
+    CHECK(acidExpanded, "Underwater cloud radius must expand over time");
+    CHECK(puffs.empty() && mgr.GetActiveCount() == 0u,
+          "Underwater clouds must expire cleanly after ~6 seconds");
+
+    // Shallow puddle (< 42cm deep total required for margin+radius) must reject cloud spawn so mist never pokes into air.
+    const std::vector<QrMediumVolume> shallow = { MakeWaterBox(0.0f, 0.05f, 0.0f, 2.0f, 0.05f, 2.0f) };
+    qray::LiquidCloudEvent puddleDrop;
+    puddleDrop.kind = qray::LiquidCloudKind::Blood;
+    puddleDrop.position[1] = 0.05f;
+    mgr.AddEvent(puddleDrop, shallow, up);
+    CHECK(!mgr.HasActiveClouds() && mgr.GetActiveCount() == 0u,
+          "Shallow puddle < 0.16m must reject underwater cloud spawn");
+
+    const std::vector<QrMediumVolume> shallow25cm = { MakeWaterBox(0.0f, 0.125f, 0.0f, 2.0f, 0.125f, 2.0f) };
+    puddleDrop.position[1] = 0.125f;
+    mgr.AddEvent(puddleDrop, shallow25cm, up);
+    CHECK(!mgr.HasActiveClouds() && mgr.GetActiveCount() == 0u,
+          "Shallow puddle 0.25m deep must reject underwater cloud spawn");
+
+    // Adjacent water boxes must allow growth across internal shared boundary while keeping outer margins.
+    const std::vector<QrMediumVolume> splitPool = {
+        MakeWaterBox(-1.0f, 1.5f, 0.0f, 1.0f, 1.5f, 2.0f),
+        MakeWaterBox( 1.0f, 1.5f, 0.0f, 1.0f, 1.5f, 2.0f),
+    };
+    qray::LiquidCloudEvent seamDrop;
+    seamDrop.kind = qray::LiquidCloudKind::Acid;
+    seamDrop.position[0] = -0.02f;
+    seamDrop.position[1] = 1.5f;
+    seamDrop.position[2] = 0.0f;
+    mgr.AddEvent(seamDrop, splitPool, up);
+    CHECK(mgr.HasActiveClouds(), "HasActiveClouds must report true when clouds are active");
+    for (int step = 0; step < 10; step++)
+    {
+        mgr.Step(0.10f, splitPool, up, puffs);
+    }
+    CHECK(puffs.size() == 1u && puffs[0].centerRadius[3] > 0.20f,
+          "Adjacent water volumes must allow expansion across shared interior seam");
+    mgr.Clear();
+
+    VerifyBspSubdividedAndLShapedLiquidPools(mgr, up);
 }
 
 }

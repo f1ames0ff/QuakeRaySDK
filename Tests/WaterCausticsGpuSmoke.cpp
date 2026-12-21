@@ -1249,6 +1249,78 @@ private:
         return SubmitDrawFrame(cfg, pOverrideRes);
     }
 
+    static void FillReflectRefractAndUnderwaterParams(
+        const RenderConfig &cfg,
+        QrDrawFrameReflectRefractParams &rr,
+        QrPostEffectsUnderwaterParams &fxUnderwater)
+    {
+        rr.maxReflectRefractDepth = 2u;
+        rr.typeOfMediaAroundCamera = cfg.cameraMedia;
+        rr.indexOfRefractionGlass = 1.52f;
+        rr.indexOfRefractionWater = 1.33f;
+        rr.waterWaveNormalStrength = cfg.waterWaveStrength;
+        rr.waterWaveTextureDerivativesMultiplier = 5.0f;
+        rr.waterWaveSpeed = 0.4f;
+        rr.waterTextureAreaScale = 1.0f;
+        rr.waterColor = { { 0.84f, 0.93f, 0.98f } };
+        rr.acidColor = { { 0.48f, 0.86f, 0.14f } };
+        rr.glassShadows = QR_TRUE;
+        rr.causticsConfigured = QR_TRUE;
+        rr.causticsEnabled = cfg.causticsEnabled ? QR_TRUE : QR_FALSE;
+        rr.causticsIntensity = cfg.causticsIntensity;
+        rr.causticsReflectedIntensity = cfg.causticsReflected;
+        rr.causticsScale = 1.0f;
+        rr.causticsDispersion = cfg.causticsDispersion;
+        rr.causticsMaxDistance = 12.0f;
+
+        fxUnderwater.isActive = cfg.murkEnabled ? QR_TRUE : QR_FALSE;
+        fxUnderwater.murkIntensity = cfg.murkIntensity;
+        fxUnderwater.murkDensity = cfg.murkDensity;
+        fxUnderwater.blurStrength = 0.0f;
+        fxUnderwater.particleIntensity = 0.0f;
+        fxUnderwater.particleDensity = 0.0f;
+        fxUnderwater.murkSoftnessConfigured = QR_TRUE;
+        fxUnderwater.murkSoftness = cfg.murkSoftness;
+    }
+
+    static void FillIlluminationAndTexturesParams(
+        const RenderConfig &cfg,
+        QrDrawFrameTexturesParams &tex,
+        QrDrawFrameIlluminationParams &illum)
+    {
+        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
+        tex.normalMapStrength = 1.0f;
+        tex.emissionMapBoost = 1.0f;
+        tex.emissionMaxScreenColor = 4.0f;
+        for (float &s : tex.lightStyleScales)
+        {
+            s = 1.0f;
+        }
+
+        illum.idTech8Configured = QR_TRUE;
+        illum.cellWorldSize = 2.0f;
+        illum.lightGridEnabled = 1u;
+        illum.restirEnabled = 0u;
+        illum.neeLightSamples = 1u;
+        illum.giBounceRays = 0.0f;
+        illum.denoiserEnabled = cfg.denoiserEnabled ? QR_TRUE : QR_FALSE;
+        illum.fixedAlbedo = cfg.fixedAlbedo;
+        if (cfg.froxelsEnabled)
+        {
+            illum.lightVolumeEnabled = 1u;
+            illum.lightVolumeWeight = 0.25f;
+            illum.lightVolumeRays = 16u;
+            illum.radianceCacheEnabled = 1u;
+            illum.radianceCacheCellSize = 0.25f;
+            illum.radianceCacheLodDistance = 25.6f;
+            illum.radianceCacheAge = 30.0f;
+            illum.radianceCacheSplitEnabled = 1u;
+            illum.transparencyFroxelEnabled = 1u;
+            illum.transparencyFroxelQuality = 1u;
+            illum.transparencyFroxelBlend = 1.0f;
+        }
+    }
+
     bool SubmitDrawFrame(const RenderConfig &cfg, const QrDrawFrameRenderResolutionParams *pOverrideRes)
     {
         QrDrawFrameRenderResolutionParams res = {};
@@ -1276,41 +1348,13 @@ private:
         sky.skyNee = cfg.disableLights ? QR_FALSE : QR_TRUE;
 
         QrDrawFrameReflectRefractParams rr = {};
-        rr.maxReflectRefractDepth = 2u;
-        rr.typeOfMediaAroundCamera = cfg.cameraMedia;
-        rr.indexOfRefractionGlass = 1.52f;
-        rr.indexOfRefractionWater = 1.33f;
-        rr.waterWaveNormalStrength = cfg.waterWaveStrength;
-        rr.waterWaveTextureDerivativesMultiplier = 5.0f;
-        rr.waterWaveSpeed = 0.4f;
-        rr.waterTextureAreaScale = 1.0f;
-        rr.waterColor = { { 0.84f, 0.93f, 0.98f } };
-        rr.acidColor = { { 0.48f, 0.86f, 0.14f } };
-        rr.glassShadows = QR_TRUE;
-        rr.causticsConfigured = QR_TRUE;
-        rr.causticsEnabled = cfg.causticsEnabled ? QR_TRUE : QR_FALSE;
-        rr.causticsIntensity = cfg.causticsIntensity;
-        rr.causticsReflectedIntensity = cfg.causticsReflected;
-        rr.causticsScale = 1.0f;
-        rr.causticsDispersion = cfg.causticsDispersion;
-        rr.causticsMaxDistance = 12.0f;
+        QrPostEffectsUnderwaterParams fxUnderwater = {};
+        FillReflectRefractAndUnderwaterParams(cfg, rr, fxUnderwater);
 
         QrDrawFrameBloomParams legacyBloom = {};
         legacyBloom.bloomIntensity = 0.0f;
-
         QrPostEffectsBloomParams fxBloom = {};
         fxBloom.isActive = QR_FALSE;
-
-        QrPostEffectsUnderwaterParams fxUnderwater = {};
-        fxUnderwater.isActive = cfg.murkEnabled ? QR_TRUE : QR_FALSE;
-        fxUnderwater.murkIntensity = cfg.murkIntensity;
-        fxUnderwater.murkDensity = cfg.murkDensity;
-        fxUnderwater.blurStrength = 0.0f;
-        fxUnderwater.particleIntensity = 0.0f;
-        fxUnderwater.particleDensity = 0.0f;
-        fxUnderwater.murkSoftnessConfigured = QR_TRUE;
-        fxUnderwater.murkSoftness = cfg.murkSoftness;
-
         QrDrawFramePostEffectsParams postFx = {};
         postFx.pBloom = &fxBloom;
         postFx.pUnderwater = &fxUnderwater;
@@ -1329,38 +1373,8 @@ private:
         tm.maxAdaptedLuminance = 0.18f;
 
         QrDrawFrameTexturesParams tex = {};
-        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
-        tex.normalMapStrength = 1.0f;
-        tex.emissionMapBoost = 1.0f;
-        tex.emissionMaxScreenColor = 4.0f;
-        for (float &s : tex.lightStyleScales)
-        {
-            s = 1.0f;
-        }
-
         QrDrawFrameIlluminationParams illum = {};
-        illum.idTech8Configured = QR_TRUE;
-        illum.cellWorldSize = 2.0f;
-        illum.lightGridEnabled = 1u;
-        illum.restirEnabled = 0u;
-        illum.neeLightSamples = 1u;
-        illum.giBounceRays = 0.0f;
-        illum.denoiserEnabled = cfg.denoiserEnabled ? QR_TRUE : QR_FALSE;
-        illum.fixedAlbedo = cfg.fixedAlbedo;
-        if (cfg.froxelsEnabled)
-        {
-            illum.lightVolumeEnabled = 1u;
-            illum.lightVolumeWeight = 0.25f;
-            illum.lightVolumeRays = 16u;
-            illum.radianceCacheEnabled = 1u;
-            illum.radianceCacheCellSize = 0.25f;
-            illum.radianceCacheLodDistance = 25.6f;
-            illum.radianceCacheAge = 30.0f;
-            illum.radianceCacheSplitEnabled = 1u;
-            illum.transparencyFroxelEnabled = 1u;
-            illum.transparencyFroxelQuality = 1u;
-            illum.transparencyFroxelBlend = 1.0f;
-        }
+        FillIlluminationAndTexturesParams(cfg, tex, illum);
 
         QrDrawFrameInfo draw = {};
         LookAtRhZUp(cfg.eye, cfg.target, draw.view);

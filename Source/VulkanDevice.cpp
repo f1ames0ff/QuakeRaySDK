@@ -313,6 +313,22 @@ void ApplyVolumetricParams(ShGlobalUniform *gu, const QrDrawFrameVolumetricParam
     Utils::Normalize(gu->volumeDirToSource);
 }
 
+bool IsSubmergedMurkActive(const ShGlobalUniform *gu)
+{
+    return (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID) &&
+           (gu->debugShowFlags == 0u) &&
+           std::isfinite(gu->transparencyFroxelBlendParams[1]) && (gu->transparencyFroxelBlendParams[1] > 1e-4f) &&
+           std::isfinite(gu->transparencyFroxelBlendParams[2]) && (gu->transparencyFroxelBlendParams[2] > 1e-4f) &&
+           !(std::isfinite(gu->transparencyFroxelBlendParams[3]) && gu->transparencyFroxelBlendParams[3] > 0.5f);
+}
+
+bool IsFroxelsRequested(const QrDrawFrameIlluminationParams *pIlluminationParams)
+{
+    return pIlluminationParams == nullptr ||
+           pIlluminationParams->idTech8Configured == QR_FALSE ||
+           pIlluminationParams->transparencyFroxelEnabled != 0u;
+}
+
 void FillVolumetricCameraUniform(ShGlobalUniform *gu,
                                  const QrDrawFrameInfo &drawInfo,
                                  float aspect,
@@ -322,21 +338,13 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
     const bool skyShaftsRequested = drawInfo.pSkyParams != nullptr &&
                                     (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
                                      drawInfo.pSkyParams->lightShaftsSun != 0);
-    const bool submergedMurkRequested =
-        (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID) &&
-        (gu->debugShowFlags == 0u) &&
-        std::isfinite(gu->transparencyFroxelBlendParams[1]) && (gu->transparencyFroxelBlendParams[1] > 1e-4f) &&
-        std::isfinite(gu->transparencyFroxelBlendParams[2]) && (gu->transparencyFroxelBlendParams[2] > 1e-4f) &&
-        !(std::isfinite(gu->transparencyFroxelBlendParams[3]) && gu->transparencyFroxelBlendParams[3] > 0.5f);
+    const bool submergedMurkRequested = IsSubmergedMurkActive(gu);
     const bool lightShaftsRequested = skyShaftsRequested || levelFogRequested || submergedMurkRequested;
     gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
 
     ApplyVolumetricParams(gu, drawInfo.pVolumetricParams);
 
-    const bool froxelsRequested =
-        drawInfo.pIlluminationParams == nullptr ||
-        drawInfo.pIlluminationParams->idTech8Configured == QR_FALSE ||
-        drawInfo.pIlluminationParams->transparencyFroxelEnabled != 0u;
+    const bool froxelsRequested = IsFroxelsRequested(drawInfo.pIlluminationParams);
 
     const float volumetricFar =
         drawInfo.pVolumetricParams != nullptr ? drawInfo.pVolumetricParams->volumetricFar : 0.0f;
@@ -524,6 +532,17 @@ void FillLevelFogUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
     gu->levelFogSkyBlend[3] = 0.0f;
 }
 
+float ResolveUnderwaterMurkSoftness(const QrPostEffectsUnderwaterParams *uw)
+{
+    if (uw != nullptr && uw->murkSoftnessConfigured != 0)
+    {
+        return std::isfinite(uw->murkSoftness)
+            ? std::clamp(uw->murkSoftness, 0.0f, 2.0f)
+            : QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
+    }
+    return QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
+}
+
 void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
                            uint32_t frameIndex,
                            const ShGlobalUniform *globalUniform,
@@ -564,14 +583,7 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
     out.lightShaftCount = lightShaftCount;
 
     PopulateLightShaftSkySettings(drawInfo.pSkyParams, out);
-    out.murkSoftness = QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
-    if (const QrPostEffectsUnderwaterParams *uw = drawInfo.postEffectParams.pUnderwater;
-        uw != nullptr && uw->murkSoftnessConfigured != 0)
-    {
-        out.murkSoftness = std::isfinite(uw->murkSoftness)
-            ? std::clamp(uw->murkSoftness, 0.0f, 2.0f)
-            : QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
-    }
+    out.murkSoftness = ResolveUnderwaterMurkSoftness(drawInfo.postEffectParams.pUnderwater);
     PopulateGodRaysSunDirections(drawInfo.pSkyParams, sunShaftsOn, useSkyBrightest, sunDir, sunColor, out);
     if (!sunShaftsOn && lightShaftsOn)
     {
@@ -1873,6 +1885,50 @@ static void FillUniformTextures(ShGlobalUniform *gu, const QrDrawFrameTexturesPa
     }
 }
 
+static void FillUniformBloom(ShGlobalUniform *gu, const QrDrawFrameBloomParams *bloomParams)
+{
+    if (bloomParams != nullptr)
+    {
+        gu->bloomThreshold          = std::max(bloomParams->inputThreshold, 0.0f);
+        gu->bloomIntensity          = std::max(bloomParams->bloomIntensity, 0.0f);
+        gu->bloomEmissionMultiplier = std::max(bloomParams->bloomEmissionMultiplier, 0.0f);
+    }
+    else
+    {
+        gu->bloomThreshold          = 15.0f;
+        gu->bloomIntensity          = 1.0f;
+        gu->bloomEmissionMultiplier = 64.0f;
+    }
+}
+
+static void FillUniformWorldUpVector(ShGlobalUniform *gu, const QrFloat3D &worldUpVector)
+{
+    if (Utils::IsAlmostZero(worldUpVector))
+    {
+        gu->worldUpVector[0] = 0.0f;
+        gu->worldUpVector[1] = 1.0f;
+        gu->worldUpVector[2] = 0.0f;
+    }
+    else
+    {
+        gu->worldUpVector[0] = worldUpVector.data[0];
+        gu->worldUpVector[1] = worldUpVector.data[1];
+        gu->worldUpVector[2] = worldUpVector.data[2];
+    }
+}
+
+static bool HasWaterMediumVolume(const std::vector<QrMediumVolume> &volumes)
+{
+    for (const QrMediumVolume &v : volumes)
+    {
+        if (v.kind == QR_PARTICLE_MEDIUM_WATER)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -2021,18 +2077,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
     FillUnderwaterMurkUniforms(gu, drawInfo.postEffectParams);
 
-    if( drawInfo.pBloomParams != nullptr )
-    {
-        gu->bloomThreshold              = std::max( drawInfo.pBloomParams->inputThreshold, 0.0f );
-        gu->bloomIntensity              = std::max( drawInfo.pBloomParams->bloomIntensity, 0.0f );
-        gu->bloomEmissionMultiplier     = std::max( drawInfo.pBloomParams->bloomEmissionMultiplier, 0.0f );
-    }
-    else
-    {
-        gu->bloomThreshold              = 15.0f;
-        gu->bloomIntensity              = 1.0f;
-        gu->bloomEmissionMultiplier     = 64.0f;
-    }
+    FillUniformBloom(gu, drawInfo.pBloomParams);
 
     static_assert(
         QR_MEDIA_TYPE_VACUUM == MEDIA_TYPE_VACUUM &&
@@ -2209,34 +2254,13 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     gu->cameraRayConeSpreadAngle = atanf( ( 2.0f * tanf( drawInfo.fovYRadians * 0.5f ) ) / ( float )renderResolution.Height() );
 
-    if( Utils::IsAlmostZero( drawInfo.worldUpVector ) )
-    {
-        gu->worldUpVector[ 0 ] = 0.0f;
-        gu->worldUpVector[ 1 ] = 1.0f;
-        gu->worldUpVector[ 2 ] = 0.0f;
-    }
-    else
-    {
-        gu->worldUpVector[ 0 ] = drawInfo.worldUpVector.data[ 0 ];
-        gu->worldUpVector[ 1 ] = drawInfo.worldUpVector.data[ 1 ];
-        gu->worldUpVector[ 2 ] = drawInfo.worldUpVector.data[ 2 ];
-    }
+    FillUniformWorldUpVector(gu, drawInfo.worldUpVector);
 
     bool hasWaterMediaOrClouds = false;
     {
         std::lock_guard<std::mutex> lock(gpuParticleMutex);
-        hasWaterMediaOrClouds = underwaterLiquidClouds.HasActiveClouds();
-        if (!hasWaterMediaOrClouds)
-        {
-            for (const QrMediumVolume &v : activeMediumVolumes)
-            {
-                if (v.kind == QR_PARTICLE_MEDIUM_WATER)
-                {
-                    hasWaterMediaOrClouds = true;
-                    break;
-                }
-            }
-        }
+        hasWaterMediaOrClouds = underwaterLiquidClouds.HasActiveClouds() ||
+                                HasWaterMediumVolume(activeMediumVolumes);
     }
 
     FillVolumetricCameraUniform(
@@ -2489,6 +2513,85 @@ struct GpuParticleFrameBuilder
         clouds.AddEvent(ev, media, worldUp);
     }
 
+    static void PopulateSurfaceStainsAndWaves(VulkanDevice &dev,
+                                              const ShGlobalUniform *globalUniform,
+                                              const float sceneUp[3],
+                                              float dt,
+                                              Outputs &out)
+    {
+        out.cpuStains.swap(dev.pendingSurfaceStains);
+        out.stains.pCpuStains = out.cpuStains.empty() ? nullptr : out.cpuStains.data();
+        out.stains.cpuStainCount = static_cast<uint32_t>(out.cpuStains.size());
+        out.stains.dt = dt;
+        out.stains.mediumVolumesVersion = dev.mediumVolumesVersion;
+
+        out.cpuWaveImpulses.swap(dev.pendingLiquidWaveImpulses);
+        out.liquidWaves.pCpuImpulses = out.cpuWaveImpulses.empty() ? nullptr : out.cpuWaveImpulses.data();
+        out.liquidWaves.cpuImpulseCount = static_cast<uint32_t>(out.cpuWaveImpulses.size());
+        std::memcpy(out.liquidWaves.sceneUp, sceneUp, sizeof(out.liquidWaves.sceneUp));
+        if (globalUniform != nullptr)
+        {
+            out.liquidWaves.cameraPos[0] = globalUniform->cameraPosition[0];
+            out.liquidWaves.cameraPos[1] = globalUniform->cameraPosition[1];
+            out.liquidWaves.cameraPos[2] = globalUniform->cameraPosition[2];
+            out.liquidWaves.hasCameraPos = true;
+        }
+        out.liquidWaves.dt = dt;
+        out.liquidWaves.simTime = dev.gpuParticleSimTime;
+    }
+
+    static void StepLiquidClouds(VulkanDevice &dev, float dt, Outputs &out)
+    {
+        out.mediumVolumes = dev.activeMediumVolumes;
+        if (!out.mediumVolumes.empty())
+        {
+            if (dev.rhiGpuParticlePass != nullptr)
+            {
+                std::vector<RhiGpuParticlePass::LiquidWaterEvent> gpuEvents;
+                dev.rhiGpuParticlePass->ConsumeLiquidWaterEvents(gpuEvents);
+                for (const RhiGpuParticlePass::LiquidWaterEvent &ge : gpuEvents)
+                {
+                    LiquidCloudEvent ev;
+                    ev.kind = (ge.kind == static_cast<uint32_t>(LiquidCloudKind::Acid))
+                        ? LiquidCloudKind::Acid
+                        : LiquidCloudKind::Blood;
+                    std::copy_n(ge.position, 3, ev.position);
+                    ev.size = ge.size;
+                    std::copy_n(ge.tint, 3, ev.tint);
+                    dev.underwaterLiquidClouds.AddEvent(ev, out.mediumVolumes, out.inputs.worldUp);
+                }
+            }
+            for (const RhiGpuParticlePass::SpawnSubmission &sub : out.spawns)
+            {
+                EnqueueSpawnLiquidClouds(sub.burst, out.mediumVolumes, out.inputs.worldUp,
+                                         dev.underwaterLiquidClouds);
+            }
+        }
+        dev.underwaterLiquidClouds.Step(dt, out.mediumVolumes, out.inputs.worldUp,
+                                        out.underwaterCloudPuffs);
+    }
+
+    static void EmitUnderwaterSmokeBubbles(VulkanDevice &dev, float dt, Outputs &out)
+    {
+        std::vector<UnderwaterSmokeEvent> smokeEvents;
+        smokeEvents.swap(dev.pendingUnderwaterSmokeEvents);
+        if (!smokeEvents.empty() && dt > 0.0f)
+        {
+            UnderwaterBubbleFrameContext bubbleCtx;
+            bubbleCtx.dt = dt;
+            bubbleCtx.simTime = dev.gpuParticleSimTime;
+            std::memcpy(bubbleCtx.worldUp, out.inputs.worldUp, sizeof(bubbleCtx.worldUp));
+            bubbleCtx.pMediumVolumes = out.mediumVolumes.empty() ? nullptr : out.mediumVolumes.data();
+            bubbleCtx.mediumVolumeCount = static_cast<uint32_t>(out.mediumVolumes.size());
+            std::vector<QrParticleBurstInfo> smokeBursts;
+            dev.underwaterSmokeBubbleEmitter.EmitFromSmokeEvents(bubbleCtx, smokeEvents, smokeBursts);
+            for (const QrParticleBurstInfo &b : smokeBursts)
+            {
+                out.spawns.push_back({ b, 0u });
+            }
+        }
+    }
+
     static void Build(VulkanDevice &dev,
                       const ShGlobalUniform *globalUniform,
                       bool renderUiOnly,
@@ -2532,25 +2635,7 @@ struct GpuParticleFrameBuilder
         dev.pendingParticleBursts.clear();
         dev.pendingParticleBurstTextureIndices.clear();
 
-        out.cpuStains.swap(dev.pendingSurfaceStains);
-        out.stains.pCpuStains = out.cpuStains.empty() ? nullptr : out.cpuStains.data();
-        out.stains.cpuStainCount = static_cast<uint32_t>(out.cpuStains.size());
-        out.stains.dt = dt;
-        out.stains.mediumVolumesVersion = dev.mediumVolumesVersion;
-
-        out.cpuWaveImpulses.swap(dev.pendingLiquidWaveImpulses);
-        out.liquidWaves.pCpuImpulses = out.cpuWaveImpulses.empty() ? nullptr : out.cpuWaveImpulses.data();
-        out.liquidWaves.cpuImpulseCount = static_cast<uint32_t>(out.cpuWaveImpulses.size());
-        std::memcpy(out.liquidWaves.sceneUp, sceneUp, sizeof(out.liquidWaves.sceneUp));
-        if (globalUniform != nullptr)
-        {
-            out.liquidWaves.cameraPos[0] = globalUniform->cameraPosition[0];
-            out.liquidWaves.cameraPos[1] = globalUniform->cameraPosition[1];
-            out.liquidWaves.cameraPos[2] = globalUniform->cameraPosition[2];
-            out.liquidWaves.hasCameraPos = true;
-        }
-        out.liquidWaves.dt = dt;
-        out.liquidWaves.simTime = dev.gpuParticleSimTime;
+        PopulateSurfaceStainsAndWaves(dev, globalUniform, sceneUp, dt, out);
 
         if (dt > 0.0f)
         {
@@ -2576,51 +2661,8 @@ struct GpuParticleFrameBuilder
                 { dev.activeVectorFieldVolumes[i], dev.activeVectorFieldAtlasSlots[i] });
         }
 
-        out.mediumVolumes = dev.activeMediumVolumes;
-        if (!out.mediumVolumes.empty())
-        {
-            if (dev.rhiGpuParticlePass != nullptr)
-            {
-                std::vector<RhiGpuParticlePass::LiquidWaterEvent> gpuEvents;
-                dev.rhiGpuParticlePass->ConsumeLiquidWaterEvents(gpuEvents);
-                for (const RhiGpuParticlePass::LiquidWaterEvent &ge : gpuEvents)
-                {
-                    LiquidCloudEvent ev;
-                    ev.kind = (ge.kind == static_cast<uint32_t>(LiquidCloudKind::Acid))
-                        ? LiquidCloudKind::Acid
-                        : LiquidCloudKind::Blood;
-                    std::copy_n(ge.position, 3, ev.position);
-                    ev.size = ge.size;
-                    std::copy_n(ge.tint, 3, ev.tint);
-                    dev.underwaterLiquidClouds.AddEvent(ev, out.mediumVolumes, out.inputs.worldUp);
-                }
-            }
-            for (const RhiGpuParticlePass::SpawnSubmission &sub : out.spawns)
-            {
-                EnqueueSpawnLiquidClouds(sub.burst, out.mediumVolumes, out.inputs.worldUp,
-                                         dev.underwaterLiquidClouds);
-            }
-        }
-        dev.underwaterLiquidClouds.Step(dt, out.mediumVolumes, out.inputs.worldUp,
-                                        out.underwaterCloudPuffs);
-
-        std::vector<UnderwaterSmokeEvent> smokeEvents;
-        smokeEvents.swap(dev.pendingUnderwaterSmokeEvents);
-        if (!smokeEvents.empty() && dt > 0.0f)
-        {
-            UnderwaterBubbleFrameContext bubbleCtx;
-            bubbleCtx.dt = dt;
-            bubbleCtx.simTime = dev.gpuParticleSimTime;
-            std::memcpy(bubbleCtx.worldUp, out.inputs.worldUp, sizeof(bubbleCtx.worldUp));
-            bubbleCtx.pMediumVolumes = out.mediumVolumes.empty() ? nullptr : out.mediumVolumes.data();
-            bubbleCtx.mediumVolumeCount = static_cast<uint32_t>(out.mediumVolumes.size());
-            std::vector<QrParticleBurstInfo> smokeBursts;
-            dev.underwaterSmokeBubbleEmitter.EmitFromSmokeEvents(bubbleCtx, smokeEvents, smokeBursts);
-            for (const QrParticleBurstInfo &b : smokeBursts)
-            {
-                out.spawns.push_back({ b, 0u });
-            }
-        }
+        StepLiquidClouds(dev, dt, out);
+        EmitUnderwaterSmokeBubbles(dev, dt, out);
 
         out.inputs.pSpawns = out.spawns.empty() ? nullptr : out.spawns.data();
         out.inputs.spawnCount = static_cast<uint32_t>(out.spawns.size());
@@ -2744,6 +2786,52 @@ static void PopulateWaterCausticsFrameInputs(const QrDrawFrameInfo &drawInfo,
         1.0f);
 }
 
+static void PartitionWorldDraws(const std::vector<RasterizedDataCollector::DrawInfo> &worldDraws,
+                                std::vector<RasterizedDataCollector::DrawInfo> &smokeDraws,
+                                std::vector<RasterizedDataCollector::DrawInfo> &particleDraws)
+{
+    smokeDraws.clear();
+    particleDraws.clear();
+    for (const RasterizedDataCollector::DrawInfo &info : worldDraws)
+    {
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
+        {
+            smokeDraws.push_back(info);
+        }
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) != 0)
+        {
+            particleDraws.push_back(info);
+        }
+    }
+}
+
+static void MergeVolumetricSmokePuffs(const std::vector<VolumetricSmokePuff> &underwaterPuffs,
+                                      std::vector<VolumetricSmokePuff> &combined,
+                                      NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    combined.clear();
+    if (sky.hostVolumetricSmokeEnabled && sky.volumetricSmokePuffs != nullptr &&
+        sky.volumetricSmokePuffCount > 0u)
+    {
+        combined.insert(
+            combined.end(),
+            sky.volumetricSmokePuffs,
+            sky.volumetricSmokePuffs + sky.volumetricSmokePuffCount);
+    }
+    const size_t remainingCap = combined.size() < MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS
+        ? (MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS - combined.size())
+        : 0u;
+    const size_t copyCount = std::min(remainingCap, underwaterPuffs.size());
+    combined.insert(
+        combined.end(),
+        underwaterPuffs.begin(),
+        underwaterPuffs.begin() + static_cast<ptrdiff_t>(copyCount));
+    sky.volumetricSmokePuffs = combined.empty() ? nullptr : combined.data();
+    sky.volumetricSmokePuffCount = static_cast<uint32_t>(combined.size());
+    sky.volumetricSmokeEnabled = !combined.empty();
+    sky.volumetricSmokeCompacted = true;
+}
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -2768,19 +2856,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     const std::vector<RasterizedDataCollector::DrawInfo> &worldDraws =
         rasterizedDataCollector->GetRasterDrawInfos();
 
-    smokeDraws.clear();
-    particleDraws.clear();
-    for (const RasterizedDataCollector::DrawInfo &info : worldDraws)
-    {
-        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
-        {
-            smokeDraws.push_back(info);
-        }
-        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) != 0)
-        {
-            particleDraws.push_back(info);
-        }
-    }
+    PartitionWorldDraws(worldDraws, smokeDraws, particleDraws);
 
     const std::vector<RasterizedDataCollector::ParticlePointDrawInfo> &particlePointDraws =
         rasterizedDataCollector->GetParticlePointDrawInfos();
@@ -2897,27 +2973,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     PopulateWaterCausticsFrameInputs(drawInfo, globalUniform, sky);
     if (!particleFrame.underwaterCloudPuffs.empty())
     {
-        combinedVolumetricSmokePuffs.clear();
-        if (sky.hostVolumetricSmokeEnabled && sky.volumetricSmokePuffs != nullptr &&
-            sky.volumetricSmokePuffCount > 0u)
-        {
-            combinedVolumetricSmokePuffs.insert(
-                combinedVolumetricSmokePuffs.end(),
-                sky.volumetricSmokePuffs,
-                sky.volumetricSmokePuffs + sky.volumetricSmokePuffCount);
-        }
-        const size_t remainingCap = combinedVolumetricSmokePuffs.size() < MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS
-            ? (MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS - combinedVolumetricSmokePuffs.size())
-            : 0u;
-        const size_t copyCount = std::min(remainingCap, particleFrame.underwaterCloudPuffs.size());
-        combinedVolumetricSmokePuffs.insert(
-            combinedVolumetricSmokePuffs.end(),
-            particleFrame.underwaterCloudPuffs.begin(),
-            particleFrame.underwaterCloudPuffs.begin() + static_cast<ptrdiff_t>(copyCount));
-        sky.volumetricSmokePuffs = combinedVolumetricSmokePuffs.empty() ? nullptr : combinedVolumetricSmokePuffs.data();
-        sky.volumetricSmokePuffCount = static_cast<uint32_t>(combinedVolumetricSmokePuffs.size());
-        sky.volumetricSmokeEnabled = !combinedVolumetricSmokePuffs.empty();
-        sky.volumetricSmokeCompacted = true;
+        MergeVolumetricSmokePuffs(particleFrame.underwaterCloudPuffs,
+                                  combinedVolumetricSmokePuffs, sky);
     }
 
     sky.renderResolution = &renderResolution;
@@ -4274,6 +4331,103 @@ void VulkanDevice::UpdateGeometryTexCoords(const QrUpdateTexCoordsInfo *updateIn
     scene->UpdateTexCoords(*updateInfo);
 }
 
+static void ReverseRasterizedWinding(const QrRasterizedGeometryUploadInfo &uploadInfo,
+                                     std::vector<QrVertex> &convertedVertices,
+                                     std::vector<uint32_t> &convertedIndices,
+                                     QrRasterizedGeometryUploadInfo &converted)
+{
+    if (uploadInfo.pIndices != nullptr && uploadInfo.indexCount >= 3)
+    {
+        const uint32_t *sourceIndices = static_cast<const uint32_t *>(uploadInfo.pIndices);
+        convertedIndices.assign(sourceIndices, sourceIndices + uploadInfo.indexCount);
+
+        for (uint32_t index = 0; index + 2 < uploadInfo.indexCount; index += 3)
+        {
+            std::swap(convertedIndices[index + 1], convertedIndices[index + 2]);
+        }
+
+        converted.pIndices = convertedIndices.data();
+    }
+    else if (uploadInfo.pIndices == nullptr && uploadInfo.vertexCount >= 3)
+    {
+        convertedVertices.assign(uploadInfo.pVertices, uploadInfo.pVertices + uploadInfo.vertexCount);
+
+        for (uint32_t vertex = 0; vertex + 2 < uploadInfo.vertexCount; vertex += 3)
+        {
+            std::swap(convertedVertices[vertex + 1], convertedVertices[vertex + 2]);
+        }
+    }
+}
+
+static void ScaleSmokeGeometryForSpatialFrame(const QrRasterizedGeometryUploadInfo &uploadInfo,
+                                              const SpatialFrame &spatialFrame,
+                                              std::vector<QrVertex> &convertedVertices,
+                                              QrRasterizedGeometryUploadInfo &converted)
+{
+    if (convertedVertices.empty())
+    {
+        convertedVertices.assign(uploadInfo.pVertices, uploadInfo.pVertices + uploadInfo.vertexCount);
+    }
+
+    for (QrVertex &vertex : convertedVertices)
+    {
+        vertex.normal[1] = spatialFrame.Length(vertex.normal[1]);
+    }
+
+    converted.smokeNoise.data[0] *= spatialFrame.InvScale();
+    converted.smokeNoise.data[1] *= spatialFrame.InvScale();
+    converted.smokeNoise.data[2] *= spatialFrame.InvScale();
+    converted.smokeNoise.data[3] *= spatialFrame.Scale();
+}
+
+static const QrRasterizedGeometryUploadInfo *ApplyRasterizedSpatialConversion(
+    const SpatialFrame &spatialFrame,
+    const QrRasterizedGeometryUploadInfo *pUploadInfo,
+    QrRasterizedGeometryUploadInfo &converted,
+    const float *&pViewProjection,
+    float convertedViewProjection[16],
+    std::vector<QrVertex> &convertedVertices,
+    std::vector<uint32_t> &convertedIndices)
+{
+    const bool spatialRenderType =
+        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
+    const bool spatialConversion = !spatialFrame.IsIdentity() && spatialRenderType;
+    const bool reversesWinding = spatialRenderType &&
+        ShouldReverseRasterizedWinding(
+            spatialFrame.ReversesWinding(pUploadInfo->transform), pUploadInfo->pipelineState);
+
+    if (spatialConversion)
+    {
+        converted.transform = SpatialTransform(spatialFrame, pUploadInfo->transform);
+    }
+
+    if (reversesWinding)
+    {
+        ReverseRasterizedWinding(*pUploadInfo, convertedVertices, convertedIndices, converted);
+    }
+
+    if (spatialConversion)
+    {
+        if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
+        {
+            ScaleSmokeGeometryForSpatialFrame(*pUploadInfo, spatialFrame, convertedVertices, converted);
+        }
+
+        if (pViewProjection != nullptr)
+        {
+            spatialFrame.ViewProjection(pViewProjection, convertedViewProjection);
+            pViewProjection = convertedViewProjection;
+        }
+    }
+
+    if (!convertedVertices.empty())
+    {
+        converted.pVertices = convertedVertices.data();
+    }
+
+    return (spatialConversion || reversesWinding) ? &converted : pUploadInfo;
+}
+
 void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                                 const float *pViewProjection, const QrViewport *pViewport)
 {
@@ -4310,79 +4464,9 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     convertedVertices.clear();
     convertedIndices.clear();
 
-    const bool spatialRenderType =
-        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
-    const bool spatialConversion = !spatialFrame.IsIdentity() && spatialRenderType;
-    const bool reversesWinding = spatialRenderType &&
-        ShouldReverseRasterizedWinding(
-            spatialFrame.ReversesWinding(pUploadInfo->transform), pUploadInfo->pipelineState);
-
-    if (spatialConversion)
-    {
-        converted.transform = SpatialTransform(spatialFrame, pUploadInfo->transform);
-    }
-
-    if (reversesWinding)
-    {
-        if (pUploadInfo->pIndices != nullptr && pUploadInfo->indexCount >= 3)
-        {
-            const uint32_t *sourceIndices = static_cast<const uint32_t *>(pUploadInfo->pIndices);
-            convertedIndices.assign(sourceIndices, sourceIndices + pUploadInfo->indexCount);
-
-            for (uint32_t index = 0; index + 2 < pUploadInfo->indexCount; index += 3)
-            {
-                std::swap(convertedIndices[index + 1], convertedIndices[index + 2]);
-            }
-
-            converted.pIndices = convertedIndices.data();
-        }
-        else if (pUploadInfo->pIndices == nullptr && pUploadInfo->vertexCount >= 3)
-        {
-            convertedVertices.assign(pUploadInfo->pVertices, pUploadInfo->pVertices + pUploadInfo->vertexCount);
-
-            for (uint32_t vertex = 0; vertex + 2 < pUploadInfo->vertexCount; vertex += 3)
-            {
-                std::swap(convertedVertices[vertex + 1], convertedVertices[vertex + 2]);
-            }
-        }
-    }
-
-    if (spatialConversion)
-    {
-        if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
-        {
-            if (convertedVertices.empty())
-            {
-                convertedVertices.assign(pUploadInfo->pVertices, pUploadInfo->pVertices + pUploadInfo->vertexCount);
-            }
-
-            for (QrVertex &vertex : convertedVertices)
-            {
-                vertex.normal[1] = spatialFrame.Length(vertex.normal[1]);
-            }
-
-            converted.smokeNoise.data[0] *= spatialFrame.InvScale();
-            converted.smokeNoise.data[1] *= spatialFrame.InvScale();
-            converted.smokeNoise.data[2] *= spatialFrame.InvScale();
-            converted.smokeNoise.data[3] *= spatialFrame.Scale();
-        }
-
-        if (pViewProjection != nullptr)
-        {
-            spatialFrame.ViewProjection(pViewProjection, convertedViewProjection);
-            pViewProjection = convertedViewProjection;
-        }
-    }
-
-    if (!convertedVertices.empty())
-    {
-        converted.pVertices = convertedVertices.data();
-    }
-
-    if (spatialConversion || reversesWinding)
-    {
-        pUploadInfo = &converted;
-    }
+    pUploadInfo = ApplyRasterizedSpatialConversion(
+        spatialFrame, pUploadInfo, converted, pViewProjection,
+        convertedViewProjection, convertedVertices, convertedIndices);
 
     thread_local std::vector<QrVertex> filteredSmokeVertices;
     thread_local std::vector<uint32_t> filteredSmokeIndices;

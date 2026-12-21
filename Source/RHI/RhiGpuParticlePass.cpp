@@ -587,6 +587,89 @@ void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
     outConfig[2] = std::bit_cast<float>(c2);
     outConfig[3] = std::bit_cast<float>(c3);
 }
+void ApplyBubbleMediumDefaults(const QrParticleBurstInfo &b,
+                               QrParticleMediumResponse &medResp,
+                               float &gravityScale)
+{
+    if (b.renderMode != QR_GPU_PARTICLE_RENDER_BUBBLE)
+    {
+        return;
+    }
+    if (medResp.buoyancy == 0.0f)
+    {
+        medResp.buoyancy = 0.85f;
+        if (medResp.dragScale == 0.0f)
+        {
+            medResp.dragScale = 1.2f;
+        }
+    }
+    if (b.gravityScale == 0.0f)
+    {
+        gravityScale = -0.16f;
+    }
+}
+
+void PackScreenAndCoreFlags(const QrParticleBurstInfo &b, float stainConfig[4])
+{
+    uint32_t sc2 = std::bit_cast<uint32_t>(stainConfig[2]);
+    if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT) != 0u)
+    {
+        sc2 |= (1u << 24u);
+    }
+    if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT) != 0u)
+    {
+        sc2 |= (1u << 25u);
+    }
+    const uint32_t corePreserveQuant =
+        static_cast<uint32_t>(std::lround(std::clamp(b.coreColorPreserve, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+    sc2 = (sc2 & ~(0x1Fu << 26u)) | (corePreserveQuant << 26u);
+    stainConfig[2] = std::bit_cast<float>(sc2);
+}
+
+void UpdateBurstRemainingLifetimes(const QrParticleBurstInfo &b,
+                                   float lifeMax,
+                                   float &remainingMax,
+                                   float &remainingLiquid,
+                                   float &remainingStain,
+                                   float &remainingShatter)
+{
+    const float baseEnd = lifeMax + 0.1f;
+    const bool isLiquid = (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID);
+    const bool leavesStain = (b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u;
+
+    remainingMax = std::max(remainingMax, baseEnd);
+    if (isLiquid)
+    {
+        remainingLiquid = std::max(remainingLiquid, baseEnd);
+    }
+    if (leavesStain)
+    {
+        remainingStain = std::max(remainingStain, baseEnd);
+    }
+    if ((b.flags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) != 0u)
+    {
+        const float shatterEnd = lifeMax + 0.35f;
+        remainingMax = std::max(remainingMax, shatterEnd);
+        remainingShatter = std::max(remainingShatter, shatterEnd);
+        if (isLiquid)
+        {
+            remainingLiquid = std::max(remainingLiquid, shatterEnd);
+        }
+        if (leavesStain)
+        {
+            remainingStain = std::max(remainingStain, shatterEnd);
+        }
+    }
+    if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+        (b.flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u)
+    {
+        const float popEnd = lifeMax + 0.75f;
+        remainingMax = std::max(remainingMax, popEnd);
+        remainingShatter = std::max(remainingShatter, popEnd);
+        remainingLiquid = std::max(remainingLiquid, popEnd);
+    }
+}
+
 } // namespace
 
 RhiGpuParticlePass::RhiGpuParticlePass() = default;
@@ -1513,72 +1596,19 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         cmd.emissionSpinClusterSeed[2] = std::bit_cast<float>(b.cluster);
         cmd.emissionSpinClusterSeed[3] = std::bit_cast<float>(frameSeedCounter++);
         QrParticleMediumResponse medResp = b.mediumResponse;
-        if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE)
-        {
-            if (medResp.buoyancy == 0.0f)
-            {
-                medResp.buoyancy = 0.85f;
-                if (medResp.dragScale == 0.0f)
-                {
-                    medResp.dragScale = 1.2f;
-                }
-            }
-            if (b.gravityScale == 0.0f)
-            {
-                cmd.physics[0] = -0.16f;
-            }
-        }
+        ApplyBubbleMediumDefaults(b, medResp, cmd.physics[0]);
         PackMediumResponse(medResp, cmd.mediumResponse);
         cmd.spawnBoxAndPad[0] = std::max(b.spawnBoxHalfExtents.data[0], 0.0f);
         cmd.spawnBoxAndPad[1] = std::max(b.spawnBoxHalfExtents.data[1], 0.0f);
         cmd.spawnBoxAndPad[2] = std::max(b.spawnBoxHalfExtents.data[2], 0.0f);
         cmd.spawnBoxAndPad[3] = 0.0f;
         PackParticleStainConfig(b, cmd.stainConfig);
-        uint32_t sc2 = std::bit_cast<uint32_t>(cmd.stainConfig[2]);
-        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT) != 0u)
-        {
-            sc2 |= (1u << 24u);
-        }
-        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT) != 0u)
-        {
-            sc2 |= (1u << 25u);
-        }
-        const uint32_t corePreserveQuant =
-            static_cast<uint32_t>(std::lround(std::clamp(b.coreColorPreserve, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
-        sc2 = (sc2 & ~(0x1Fu << 26u)) | (corePreserveQuant << 26u);
-        cmd.stainConfig[2] = std::bit_cast<float>(sc2);
+        PackScreenAndCoreFlags(b, cmd.stainConfig);
         outTotalSpawn += count;
-        remainingMaxLifetime = std::max(remainingMaxLifetime, cmd.lifeAndScale[1] + 0.1f);
-        if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
-        {
-            remainingLiquidLifetime = std::max(remainingLiquidLifetime, cmd.lifeAndScale[1] + 0.1f);
-        }
-        if ((b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u)
-        {
-            remainingStainLifetime = std::max(remainingStainLifetime, cmd.lifeAndScale[1] + 0.1f);
-        }
-        if ((b.flags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) != 0u)
-        {
-            const float shatterEnd = cmd.lifeAndScale[1] + 0.35f;
-            remainingMaxLifetime = std::max(remainingMaxLifetime, shatterEnd);
-            remainingShatterLifetime = std::max(remainingShatterLifetime, shatterEnd);
-            if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
-            {
-                remainingLiquidLifetime = std::max(remainingLiquidLifetime, shatterEnd);
-            }
-            if ((b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u)
-            {
-                remainingStainLifetime = std::max(remainingStainLifetime, shatterEnd);
-            }
-        }
-        if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
-            (b.flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u)
-        {
-            const float popEnd = cmd.lifeAndScale[1] + 0.75f;
-            remainingMaxLifetime = std::max(remainingMaxLifetime, popEnd);
-            remainingShatterLifetime = std::max(remainingShatterLifetime, popEnd);
-            remainingLiquidLifetime = std::max(remainingLiquidLifetime, popEnd);
-        }
+        UpdateBurstRemainingLifetimes(
+            b, cmd.lifeAndScale[1],
+            remainingMaxLifetime, remainingLiquidLifetime,
+            remainingStainLifetime, remainingShatterLifetime);
         outCmds.push_back(cmd);
     }
 }

@@ -1276,7 +1276,7 @@ void TestLiquidSplashVolumeDominantScaling()
           "qrConsumeAutoLiquidSplashes must safely return 0 on null instance");
 }
 
-void TestUnderwaterSmokeAndMoverBubbleEmitter()
+std::vector<QrMediumVolume> BuildBubbleEmitterTestMedia()
 {
     QrMediumVolume water = {};
     water.kind = QR_PARTICLE_MEDIUM_WATER;
@@ -1309,7 +1309,65 @@ void TestUnderwaterSmokeAndMoverBubbleEmitter()
     airPocket.worldFromLocal.matrix[2][2] = 1.0f;
     airPocket.worldFromLocal.matrix[0][3] = 2.0f;
 
-    const std::vector<QrMediumVolume> media = { water, slime, lava, airPocket };
+    return { water, slime, lava, airPocket };
+}
+
+void VerifySubmergedMoverBubbles(qray::UnderwaterBubbleEmitter &emitter, qray::UnderwaterBubbleFrameContext &fctx)
+{
+    qray::LiquidWakeMoverBounds sinkingCorpse = {};
+    sinkingCorpse.allowAutoSplash = true;
+    sinkingCorpse.hasPrev = true;
+    sinkingCorpse.prevMin[0] = -0.3f; sinkingCorpse.prevMin[1] = -0.3f; sinkingCorpse.prevMin[2] = 0.2f;
+    sinkingCorpse.prevMax[0] =  0.3f; sinkingCorpse.prevMax[1] =  0.3f; sinkingCorpse.prevMax[2] = 1.0f;
+    sinkingCorpse.min[0]     = -0.3f; sinkingCorpse.min[1]     = -0.3f; sinkingCorpse.min[2] = 0.14f;
+    sinkingCorpse.max[0]     =  0.3f; sinkingCorpse.max[1]     =  0.3f; sinkingCorpse.max[2] = 0.94f;
+
+    qray::LiquidWakeMoverBounds idleCorpse = sinkingCorpse;
+    idleCorpse.min[0] = 1.0f; idleCorpse.max[0] = 1.6f;
+    idleCorpse.prevMin[0] = 1.0f; idleCorpse.prevMax[0] = 1.6f;
+    idleCorpse.min[2] = idleCorpse.prevMin[2] = -2.0f;
+    idleCorpse.max[2] = idleCorpse.prevMax[2] = -1.2f;
+
+    qray::LiquidWakeMoverBounds doorMover = sinkingCorpse;
+    doorMover.allowAutoSplash = false;
+
+    qray::LiquidWakeMoverBounds airMover = sinkingCorpse;
+    airMover.prevMin[2] = 8.2f; airMover.prevMax[2] = 9.0f;
+    airMover.min[2] = 8.0f; airMover.max[2] = 8.8f;
+
+    std::vector<qray::LiquidWakeMoverBounds> movers = { idleCorpse, doorMover, airMover };
+    std::vector<QrParticleBurstInfo> bursts;
+    emitter.Clear();
+    fctx.dt = 0.05f;
+    fctx.simTime = 0.05f;
+    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
+    Check(bursts.empty(), "Stationary, air, and door movers must not emit corpse bubbles");
+
+    movers.push_back(sinkingCorpse);
+    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
+    Check(bursts.size() == 1u && bursts[0].count >= 1u &&
+              bursts[0].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE,
+          "Sinking submerged corpse (Z-up) must emit rising air bubbles");
+
+    // Verify Y-up coordinate convention too
+    emitter.Clear();
+    fctx.worldUp[0] = 0.0f; fctx.worldUp[1] = 1.0f; fctx.worldUp[2] = 0.0f;
+    qray::LiquidWakeMoverBounds yUpMover = {};
+    yUpMover.allowAutoSplash = true;
+    yUpMover.hasPrev = true;
+    yUpMover.prevMin[0] = -0.3f; yUpMover.prevMin[1] = 0.2f;  yUpMover.prevMin[2] = -0.3f;
+    yUpMover.prevMax[0] =  0.3f; yUpMover.prevMax[1] = 1.0f;  yUpMover.prevMax[2] =  0.3f;
+    yUpMover.min[0]     = -0.3f; yUpMover.min[1]     = 0.14f; yUpMover.min[2]     = -0.3f;
+    yUpMover.max[0]     =  0.3f; yUpMover.max[1]     = 0.94f; yUpMover.max[2]     =  0.3f;
+    bursts.clear();
+    emitter.EmitFromSubmergedMovers(fctx, { yUpMover }, bursts);
+    Check(bursts.size() == 1u && Near(bursts[0].direction.data[1], 1.0f, 0.35f),
+          "Sinking submerged corpse (Y-up) must emit bubbles aligned with worldUp");
+}
+
+void TestUnderwaterSmokeAndMoverBubbleEmitter()
+{
+    const std::vector<QrMediumVolume> media = BuildBubbleEmitterTestMedia();
     const float ptWater[3] = { 0.0f, 0.0f, 0.0f };
     const float ptSlime[3] = { 10.0f, 0.0f, 0.0f };
     const float ptLava[3] = { -10.0f, 0.0f, 0.0f };
@@ -1422,55 +1480,7 @@ void TestUnderwaterSmokeAndMoverBubbleEmitter()
     Check(bursts.size() == 1u && bursts[0].count <= 2u,
           "Cooldown expiration for lingering puff must emit gentle trailing bubbles");
 
-    qray::LiquidWakeMoverBounds sinkingCorpse = {};
-    sinkingCorpse.allowAutoSplash = true;
-    sinkingCorpse.hasPrev = true;
-    sinkingCorpse.prevMin[0] = -0.3f; sinkingCorpse.prevMin[1] = -0.3f; sinkingCorpse.prevMin[2] = 0.2f;
-    sinkingCorpse.prevMax[0] =  0.3f; sinkingCorpse.prevMax[1] =  0.3f; sinkingCorpse.prevMax[2] = 1.0f;
-    sinkingCorpse.min[0]     = -0.3f; sinkingCorpse.min[1]     = -0.3f; sinkingCorpse.min[2]     = 0.14f;
-    sinkingCorpse.max[0]     =  0.3f; sinkingCorpse.max[1]     =  0.3f; sinkingCorpse.max[2]     = 0.94f;
-
-    qray::LiquidWakeMoverBounds idleCorpse = sinkingCorpse;
-    idleCorpse.min[0] = 1.0f; idleCorpse.max[0] = 1.6f;
-    idleCorpse.prevMin[0] = 1.0f; idleCorpse.prevMax[0] = 1.6f;
-    idleCorpse.min[2] = idleCorpse.prevMin[2] = -2.0f;
-    idleCorpse.max[2] = idleCorpse.prevMax[2] = -1.2f;
-
-    qray::LiquidWakeMoverBounds doorMover = sinkingCorpse;
-    doorMover.allowAutoSplash = false;
-
-    qray::LiquidWakeMoverBounds airMover = sinkingCorpse;
-    airMover.prevMin[2] = 8.2f; airMover.prevMax[2] = 9.0f;
-    airMover.min[2] = 8.0f; airMover.max[2] = 8.8f;
-
-    std::vector<qray::LiquidWakeMoverBounds> movers = { idleCorpse, doorMover, airMover };
-    emitter.Clear();
-    fctx.dt = 0.05f;
-    fctx.simTime = 0.05f;
-    bursts.clear();
-    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
-    Check(bursts.empty(), "Stationary, air, and door movers must not emit corpse bubbles");
-
-    movers.push_back(sinkingCorpse);
-    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
-    Check(bursts.size() == 1u && bursts[0].count >= 1u &&
-              bursts[0].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE,
-          "Sinking submerged corpse (Z-up) must emit rising air bubbles");
-
-    // Verify Y-up coordinate convention too
-    emitter.Clear();
-    fctx.worldUp[0] = 0.0f; fctx.worldUp[1] = 1.0f; fctx.worldUp[2] = 0.0f;
-    qray::LiquidWakeMoverBounds yUpMover = {};
-    yUpMover.allowAutoSplash = true;
-    yUpMover.hasPrev = true;
-    yUpMover.prevMin[0] = -0.3f; yUpMover.prevMin[1] = 0.2f;  yUpMover.prevMin[2] = -0.3f;
-    yUpMover.prevMax[0] =  0.3f; yUpMover.prevMax[1] = 1.0f;  yUpMover.prevMax[2] =  0.3f;
-    yUpMover.min[0]     = -0.3f; yUpMover.min[1]     = 0.14f; yUpMover.min[2]     = -0.3f;
-    yUpMover.max[0]     =  0.3f; yUpMover.max[1]     = 0.94f; yUpMover.max[2]     =  0.3f;
-    bursts.clear();
-    emitter.EmitFromSubmergedMovers(fctx, { yUpMover }, bursts);
-    Check(bursts.size() == 1u && Near(bursts[0].direction.data[1], 1.0f, 0.35f),
-          "Sinking submerged corpse (Y-up) must emit bubbles aligned with worldUp");
+    VerifySubmergedMoverBubbles(emitter, fctx);
 }
 
 } // namespace

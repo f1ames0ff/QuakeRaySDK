@@ -16784,6 +16784,46 @@ bool TestEditorMenuBarFpsCounterAndFixedLayout()
         false);
 }
 
+bool VerifyLiquidsCameraMediaDetection(EditorFrameParams &fp)
+{
+    EditorSceneRuntime rt;
+    EditorResolvedMediumVolume waterVol;
+    waterVol.kind = EditorParticleMediumType::Water;
+    waterVol.boundsMinUnits[0] = -10.0f; waterVol.boundsMinUnits[1] = -10.0f; waterVol.boundsMinUnits[2] = -50.0f;
+    waterVol.boundsMaxUnits[0] = 10.0f;  waterVol.boundsMaxUnits[1] = 10.0f;  waterVol.boundsMaxUnits[2] = -5.0f;
+
+    EditorResolvedMediumVolume acidVol;
+    acidVol.kind = EditorParticleMediumType::Slime;
+    acidVol.boundsMinUnits[0] = 20.0f; acidVol.boundsMinUnits[1] = -10.0f; acidVol.boundsMinUnits[2] = -50.0f;
+    acidVol.boundsMaxUnits[0] = 40.0f; acidVol.boundsMaxUnits[1] = 10.0f;  acidVol.boundsMaxUnits[2] = -5.0f;
+
+    EditorResolvedMediumVolume lavaVol;
+    lavaVol.kind = EditorParticleMediumType::Lava;
+    lavaVol.boundsMinUnits[0] = 60.0f; lavaVol.boundsMinUnits[1] = -10.0f; lavaVol.boundsMinUnits[2] = -50.0f;
+    lavaVol.boundsMaxUnits[0] = 80.0f; lavaVol.boundsMaxUnits[1] = 10.0f;  lavaVol.boundsMaxUnits[2] = -5.0f;
+
+    rt.resolvedMediumVolumes = { waterVol, acidVol, lavaVol };
+
+    const float inWater[3] = { 0.0f, 0.0f, -20.0f };
+    const float inAcid[3] = { 30.0f, 0.0f, -20.0f };
+    const float aboveWater[3] = { 0.0f, 0.0f, 10.0f };
+    const float inLava[3] = { 70.0f, 0.0f, -20.0f };
+
+    QrDrawFrameInfo draw = {};
+    rt.PopulateDrawFrame(nullptr, inWater, 1280u, 720u, fp, draw);
+    const QrMediaType mWater = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, inAcid, 1280u, 720u, fp, draw);
+    const QrMediaType mAcid = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, aboveWater, 1280u, 720u, fp, draw);
+    const QrMediaType mAir = fp.reflectRefract.typeOfMediaAroundCamera;
+    rt.PopulateDrawFrame(nullptr, inLava, 1280u, 720u, fp, draw);
+    const QrMediaType mLava = fp.reflectRefract.typeOfMediaAroundCamera;
+
+    return Check(mWater == QR_MEDIA_TYPE_WATER && mAcid == QR_MEDIA_TYPE_ACID &&
+                     mAir == QR_MEDIA_TYPE_VACUUM && mLava == QR_MEDIA_TYPE_VACUUM,
+                 "PopulateDrawFrame viewer media detection mismatch");
+}
+
 bool TestLiquidsSettingsAndCameraMedia()
 {
     EditorRenderSettings s;
@@ -16832,42 +16872,7 @@ bool TestLiquidsSettingsAndCameraMedia()
         return false;
     }
 
-    EditorSceneRuntime rt;
-    EditorResolvedMediumVolume waterVol;
-    waterVol.kind = EditorParticleMediumType::Water;
-    waterVol.boundsMinUnits[0] = -10.0f; waterVol.boundsMinUnits[1] = -10.0f; waterVol.boundsMinUnits[2] = -50.0f;
-    waterVol.boundsMaxUnits[0] = 10.0f;  waterVol.boundsMaxUnits[1] = 10.0f;  waterVol.boundsMaxUnits[2] = -5.0f;
-
-    EditorResolvedMediumVolume acidVol;
-    acidVol.kind = EditorParticleMediumType::Slime;
-    acidVol.boundsMinUnits[0] = 20.0f; acidVol.boundsMinUnits[1] = -10.0f; acidVol.boundsMinUnits[2] = -50.0f;
-    acidVol.boundsMaxUnits[0] = 40.0f; acidVol.boundsMaxUnits[1] = 10.0f;  acidVol.boundsMaxUnits[2] = -5.0f;
-
-    EditorResolvedMediumVolume lavaVol;
-    lavaVol.kind = EditorParticleMediumType::Lava;
-    lavaVol.boundsMinUnits[0] = 60.0f; lavaVol.boundsMinUnits[1] = -10.0f; lavaVol.boundsMinUnits[2] = -50.0f;
-    lavaVol.boundsMaxUnits[0] = 80.0f; lavaVol.boundsMaxUnits[1] = 10.0f;  lavaVol.boundsMaxUnits[2] = -5.0f;
-
-    rt.resolvedMediumVolumes = { waterVol, acidVol, lavaVol };
-
-    const float inWater[3] = { 0.0f, 0.0f, -20.0f };
-    const float inAcid[3] = { 30.0f, 0.0f, -20.0f };
-    const float aboveWater[3] = { 0.0f, 0.0f, 10.0f };
-    const float inLava[3] = { 70.0f, 0.0f, -20.0f };
-
-    QrDrawFrameInfo draw = {};
-    rt.PopulateDrawFrame(nullptr, inWater, 1280u, 720u, fp, draw);
-    const QrMediaType mWater = fp.reflectRefract.typeOfMediaAroundCamera;
-    rt.PopulateDrawFrame(nullptr, inAcid, 1280u, 720u, fp, draw);
-    const QrMediaType mAcid = fp.reflectRefract.typeOfMediaAroundCamera;
-    rt.PopulateDrawFrame(nullptr, aboveWater, 1280u, 720u, fp, draw);
-    const QrMediaType mAir = fp.reflectRefract.typeOfMediaAroundCamera;
-    rt.PopulateDrawFrame(nullptr, inLava, 1280u, 720u, fp, draw);
-    const QrMediaType mLava = fp.reflectRefract.typeOfMediaAroundCamera;
-
-    return Check(mWater == QR_MEDIA_TYPE_WATER && mAcid == QR_MEDIA_TYPE_ACID &&
-                     mAir == QR_MEDIA_TYPE_VACUUM && mLava == QR_MEDIA_TYPE_VACUUM,
-                 "PopulateDrawFrame viewer media detection mismatch");
+    return VerifyLiquidsCameraMediaDetection(fp);
 }
 
 bool VerifyCollisionFieldCatalogEntry()
