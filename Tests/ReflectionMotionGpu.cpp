@@ -1801,27 +1801,32 @@ bool RunSplitGlassSequence(ReflectionMotionHarness &harness,
     return true;
 }
 
-bool CheckSplitGlassMotionPair(const CapturedFrame &bgEven,
-                               const CapturedFrame &bgOdd,
-                               const CapturedFrame &evenFrame,
-                               const CapturedFrame &oddFrame,
+struct SplitGlassMotionFrames
+{
+    const CapturedFrame &bgEven;
+    const CapturedFrame &bgOdd;
+    const CapturedFrame &evenFrame;
+    const CapturedFrame &oddFrame;
+};
+
+bool CheckSplitGlassMotionPair(const SplitGlassMotionFrames &frames,
                                float statPlayer,
                                float statContrast,
                                const char *label,
                                const char *modeName)
 {
-    const uint32_t cx = evenFrame.width / 2u;
-    const uint32_t cy = evenFrame.height / 2u;
-    const float evenBgCenter = ComputeMeanLuma(bgEven, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-    const float oddBgCenter = ComputeMeanLuma(bgOdd, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-    const float evenBgTrail = ComputeMeanLuma(bgEven, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-    const float oddBgTrail = ComputeMeanLuma(bgOdd, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-    const float evenPlayer = ComputeMeanLuma(evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-    const float oddPlayer = ComputeMeanLuma(oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const uint32_t cx = frames.evenFrame.width / 2u;
+    const uint32_t cy = frames.evenFrame.height / 2u;
+    const float evenBgCenter = ComputeMeanLuma(frames.bgEven, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float oddBgCenter = ComputeMeanLuma(frames.bgOdd, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float evenBgTrail = ComputeMeanLuma(frames.bgEven, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float oddBgTrail = ComputeMeanLuma(frames.bgOdd, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float evenPlayer = ComputeMeanLuma(frames.evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float oddPlayer = ComputeMeanLuma(frames.oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
     const float evenGain = evenPlayer - evenBgCenter;
     const float oddGain = oddPlayer - oddBgCenter;
-    const float evenTrail = ComputeMeanLuma(evenFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-    const float oddTrail = ComputeMeanLuma(oddFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float evenTrail = ComputeMeanLuma(frames.evenFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float oddTrail = ComputeMeanLuma(frames.oddFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
 
     const bool gainOk = (evenGain >= statContrast * 0.50f) && (oddGain >= statContrast * 0.50f);
     const bool parityOk = std::abs(evenPlayer - oddPlayer) <= 12.0f;
@@ -1885,8 +1890,8 @@ bool VerifySplitGlassPlayerMotionMode(ReflectionMotionHarness &harness,
         {
             return false;
         }
-        if (!CheckSplitGlassMotionPair(bgEven, bgOdd, evenFrame, oddFrame,
-                                       statPlayer, statContrast, label, modeName))
+        const SplitGlassMotionFrames frames = { bgEven, bgOdd, evenFrame, oddFrame };
+        if (!CheckSplitGlassMotionPair(frames, statPlayer, statContrast, label, modeName))
         {
             return false;
         }
