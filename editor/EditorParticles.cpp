@@ -864,6 +864,34 @@ void AppendEmitterFlagsYaml(std::string &out, const EditorParticleEmitterDef &e)
     }
 }
 
+void AppendEmitterEventBindingYaml(std::string &out, const EditorParticleEmitterDef &e)
+{
+    if (!e.presetRef.empty())
+    {
+        out += "      preset_ref: \"" + e.presetRef + "\"\n";
+    }
+    if (!e.eventName.empty())
+    {
+        out += "      event: \"" + e.eventName + "\"\n";
+    }
+    if (!e.targetEntity.empty())
+    {
+        out += "      target_entity: \"" + e.targetEntity + "\"\n";
+    }
+    if (!e.targetClass.empty())
+    {
+        out += "      target_class: \"" + e.targetClass + "\"\n";
+    }
+    if (e.triggerMode != 0)
+    {
+        out += "      trigger: on_event\n";
+    }
+    if (e.replaceGlobal)
+    {
+        out += "      replace_global: 1\n";
+    }
+}
+
 void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
 {
     out += "    - name: " + (e.name.empty() ? std::string("emitter") : e.name) + "\n";
@@ -922,30 +950,7 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
         out += "      stain_heat: " + FormatFloatCompact(e.stainHeat) + "\n";
         out += "      stain_color: " + FormatVec(e.stainColor, 3) + "\n";
     }
-    if (!e.presetRef.empty())
-    {
-        out += "      preset_ref: \"" + e.presetRef + "\"\n";
-    }
-    if (!e.eventName.empty())
-    {
-        out += "      event: \"" + e.eventName + "\"\n";
-    }
-    if (!e.targetEntity.empty())
-    {
-        out += "      target_entity: \"" + e.targetEntity + "\"\n";
-    }
-    if (!e.targetClass.empty())
-    {
-        out += "      target_class: \"" + e.targetClass + "\"\n";
-    }
-    if (e.triggerMode != 0)
-    {
-        out += "      trigger: on_event\n";
-    }
-    if (e.replaceGlobal)
-    {
-        out += "      replace_global: 1\n";
-    }
+    AppendEmitterEventBindingYaml(out, e);
 }
 
 void AppendVectorFieldYaml(std::string &out, const EditorVectorFieldDef &f)
@@ -2010,6 +2015,21 @@ void ReadEditorLevelEffectBindingsYaml(std::string_view yamlText, const std::str
     ParseBindingsRange(lines, head, end, outBindings);
 }
 
+bool SkipEffectBindingsBlock(const std::string_view line, bool &skipping)
+{
+    const std::string_view clean = StripLineEnd(line);
+    if (IsMeaningfulYamlLine(clean) && LeadingSpaces(clean) <= 2)
+    {
+        if (IsSubBlockHeader(clean, "effect_bindings"))
+        {
+            skipping = true;
+            return true;
+        }
+        skipping = false;
+    }
+    return skipping;
+}
+
 void MergeEditorLevelEffectBindingsYaml(std::string &ioYamlText, const std::string &levelKey,
                                         const std::vector<EditorEffectBindingDef> &bindings)
 {
@@ -2038,27 +2058,9 @@ void MergeEditorLevelEffectBindingsYaml(std::string &ioYamlText, const std::stri
     bool skipping = false;
     for (size_t i = head; i < end; ++i)
     {
-        const std::string_view line = lines[i];
-        const std::string_view clean = StripLineEnd(line);
-        if (IsMeaningfulYamlLine(clean))
+        if (!SkipEffectBindingsBlock(lines[i], skipping))
         {
-            const size_t indent = LeadingSpaces(clean);
-            if (indent <= 2)
-            {
-                if (IsSubBlockHeader(clean, "effect_bindings"))
-                {
-                    skipping = true;
-                    continue;
-                }
-                if (skipping)
-                {
-                    skipping = false;
-                }
-            }
-        }
-        if (!skipping)
-        {
-            merged.append(line);
+            merged.append(lines[i]);
         }
     }
     if (!rendered.empty())
@@ -2076,6 +2078,97 @@ void MergeEditorLevelEffectBindingsYaml(std::string &ioYamlText, const std::stri
     ioYamlText = std::move(merged);
 }
 
+int ParseGlobalEffectsHeaderSection(std::string_view trimmed)
+{
+    std::string_view k, v;
+    if (!SplitKeyVal(trimmed, k, v))
+    {
+        return -1;
+    }
+    const std::string_view key = UnquoteSv(k);
+    if (key == "effect_presets")
+    {
+        return 1;
+    }
+    if (key == "event_bindings")
+    {
+        return 2;
+    }
+    return 0;
+}
+
+void ParseGlobalPresetLine(std::string_view trimmed, size_t indent,
+                           std::vector<EditorEffectPresetDef> &outPresets,
+                           bool &inPresetEmitter)
+{
+    if (indent == 2 && trimmed[0] == '-')
+    {
+        outPresets.emplace_back();
+        inPresetEmitter = false;
+        std::string_view k, v;
+        if (SplitKeyVal(TrimSv(trimmed.substr(1)), k, v) && UnquoteSv(k) == "name")
+        {
+            outPresets.back().name = std::string(UnquoteSv(v));
+        }
+        return;
+    }
+    if (outPresets.empty())
+    {
+        return;
+    }
+    EditorEffectPresetDef &preset = outPresets.back();
+    std::string_view k, v;
+    if (!SplitKeyVal(trimmed, k, v))
+    {
+        return;
+    }
+    if (indent == 4)
+    {
+        const std::string_view key = UnquoteSv(k);
+        if (key == "name")
+        {
+            preset.name = std::string(UnquoteSv(v));
+            inPresetEmitter = false;
+        }
+        else if (key == "enabled")
+        {
+            preset.enabled = ParseBoolValue(v, preset.enabled);
+            inPresetEmitter = false;
+        }
+        else if (key == "emitter")
+        {
+            inPresetEmitter = true;
+        }
+    }
+    else if (inPresetEmitter && indent >= 6)
+    {
+        ApplyEmitterField(k, v, preset.emitter);
+    }
+}
+
+void ParseGlobalBindingLine(std::string_view trimmed, size_t indent,
+                            std::vector<EditorEffectBindingDef> &outBindings)
+{
+    if (indent == 2 && trimmed[0] == '-')
+    {
+        outBindings.emplace_back();
+    }
+    if (outBindings.empty())
+    {
+        return;
+    }
+    std::string_view logical = trimmed;
+    if (!logical.empty() && logical[0] == '-')
+    {
+        logical = TrimSv(logical.substr(1));
+    }
+    std::string_view k, v;
+    if (SplitKeyVal(logical, k, v))
+    {
+        ApplyEffectBindingField(k, v, outBindings.back());
+    }
+}
+
 void ReadEditorGlobalEffectsYaml(std::string_view yamlText,
                                  std::vector<EditorEffectPresetDef> &outPresets,
                                  std::vector<EditorEffectBindingDef> &outBindings)
@@ -2085,9 +2178,9 @@ void ReadEditorGlobalEffectsYaml(std::string_view yamlText,
     const std::vector<std::string_view> lines = SplitLinesKeepEnd(yamlText);
     int section = 0; // 1 = effect_presets, 2 = event_bindings
     bool inPresetEmitter = false;
-    for (size_t i = 0; i < lines.size(); ++i)
+    for (std::string_view rawLine : lines)
     {
-        const std::string_view clean = StripLineEnd(lines[i]);
+        const std::string_view clean = StripLineEnd(rawLine);
         if (!IsMeaningfulYamlLine(clean))
         {
             continue;
@@ -2096,96 +2189,21 @@ void ReadEditorGlobalEffectsYaml(std::string_view yamlText,
         const std::string_view trimmed = TrimSv(clean);
         if (indent == 0)
         {
-            std::string_view k, v;
-            if (SplitKeyVal(trimmed, k, v))
+            const int next = ParseGlobalEffectsHeaderSection(trimmed);
+            if (next >= 0)
             {
-                if (UnquoteSv(k) == "effect_presets")
-                {
-                    section = 1;
-                }
-                else if (UnquoteSv(k) == "event_bindings")
-                {
-                    section = 2;
-                }
-                else
-                {
-                    section = 0;
-                }
+                section = next;
                 inPresetEmitter = false;
             }
             continue;
         }
         if (section == 1)
         {
-            if (indent == 2 && trimmed[0] == '-')
-            {
-                outPresets.emplace_back();
-                inPresetEmitter = false;
-                std::string_view rest = TrimSv(trimmed.substr(1));
-                std::string_view k, v;
-                if (SplitKeyVal(rest, k, v) && UnquoteSv(k) == "name")
-                {
-                    outPresets.back().name = std::string(UnquoteSv(v));
-                }
-                continue;
-            }
-            if (outPresets.empty())
-            {
-                continue;
-            }
-            EditorEffectPresetDef &preset = outPresets.back();
-            if (indent == 4)
-            {
-                std::string_view k, v;
-                if (SplitKeyVal(trimmed, k, v))
-                {
-                    if (UnquoteSv(k) == "name")
-                    {
-                        preset.name = std::string(UnquoteSv(v));
-                        inPresetEmitter = false;
-                    }
-                    else if (UnquoteSv(k) == "enabled")
-                    {
-                        preset.enabled = ParseBoolValue(v, preset.enabled);
-                        inPresetEmitter = false;
-                    }
-                    else if (UnquoteSv(k) == "emitter")
-                    {
-                        inPresetEmitter = true;
-                    }
-                }
-                continue;
-            }
-            if (inPresetEmitter && indent >= 6)
-            {
-                std::string_view k, v;
-                if (SplitKeyVal(trimmed, k, v))
-                {
-                    ApplyEmitterField(k, v, preset.emitter);
-                }
-                continue;
-            }
+            ParseGlobalPresetLine(trimmed, indent, outPresets, inPresetEmitter);
         }
         else if (section == 2)
         {
-            if (indent == 2 && trimmed[0] == '-')
-            {
-                outBindings.emplace_back();
-            }
-            if (outBindings.empty())
-            {
-                continue;
-            }
-            std::string_view logical = trimmed;
-            if (!logical.empty() && logical[0] == '-')
-            {
-                logical = TrimSv(logical.substr(1));
-            }
-            std::string_view k, v;
-            if (SplitKeyVal(logical, k, v))
-            {
-                ApplyEffectBindingField(k, v, outBindings.back());
-            }
+            ParseGlobalBindingLine(trimmed, indent, outBindings);
         }
     }
 }
