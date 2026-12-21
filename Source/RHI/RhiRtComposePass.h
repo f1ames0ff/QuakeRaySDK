@@ -423,6 +423,7 @@ public:
     // returns, so the present's beginTrackingTextureState/ setTextureState pair is all the state
     // churn the image needs).
     nvrhi::ITexture *GetUpscaledTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetSplitReactiveMaskTexture(uint32_t frameIndex) const;
 
     // Drops every slot's image wraps and the twelve sets over them and the per-slot uniform sets on
     // the shared uniform layout, and retires them through the frame context's queue. The caller has
@@ -469,6 +470,7 @@ private:
 
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
         nvrhi::ITexture *taauReactiveTexture = nullptr;
+        nvrhi::TextureHandle splitReactiveTexture;
 
         // Set 1: the engine's global uniform never changes, but it is an argument here, so the
         // set follows the pointer the way the other passes' uniform sets do.
@@ -513,6 +515,19 @@ private:
     // first frame of a slot or after a framebuffer re-create). Returns false when a binding cannot
     // be filled - a table/image mismatch, which the module's static assertions make unreachable.
     bool PrepareFramebufferSets(Target &target);
+    struct ComposeTargetFrameData
+    {
+        const uint64_t *imageHandles = nullptr;
+        const uint64_t *imageViews = nullptr;
+        const VkFormat *imageFormats = nullptr;
+        const VkExtent2D *imageExtents = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+    };
+    bool RebuildTargetImages(Target &target, uint32_t frameIndex, const ComposeTargetFrameData &data);
+    bool CreateSplitReactiveTexture(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
 
     struct OpticalCaTransition
     {

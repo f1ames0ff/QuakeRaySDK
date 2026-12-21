@@ -243,6 +243,9 @@ public:
     QrResult SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks);
     bool GetDepthNdcImageHandles(uint32_t frameIndex,
                                  gpu::DepthNdcImageInfo &outInfo) const;
+    bool GetMotionImageHandles(uint32_t frameIndex,
+                               gpu::DepthNdcImageInfo &outMotion,
+                               gpu::DepthNdcImageInfo &outMotionDlss) const;
 
     void RequestScreenshot(const char *pFilePath);
 

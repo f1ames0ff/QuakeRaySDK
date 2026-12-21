@@ -2195,6 +2195,7 @@ public:
             nvrhi::BindingLayoutItem::Texture_UAV(4),
             nvrhi::BindingLayoutItem::Texture_UAV(5),
             nvrhi::BindingLayoutItem::Texture_SRV(6),
+            nvrhi::BindingLayoutItem::Texture_SRV(7),
         });
         accumPipe = Pipeline(device, shaders + "/CmDistortionAccum.comp.spv",
             {accumFbLayout, guLayout, accumPassLayout});
@@ -2205,6 +2206,7 @@ public:
         surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         hdrSrcTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         occTex = CreateTexture2D(device, 1, 1, nvrhi::Format::R32_FLOAT, false);
+        baseReactiveTex = CreateTexture2D(device, 1, 1, nvrhi::Format::R8_UNORM, false);
         fieldTex = CreateTexture2D(device, FW, FH, nvrhi::Format::RGBA16_FLOAT, true);
         outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
         reactiveTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UNORM, true);
@@ -2247,7 +2249,8 @@ public:
             .addItem(nvrhi::BindingSetItem::Sampler(3, sampler))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(4, outHdrTex))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(5, reactiveTex))
-            .addItem(nvrhi::BindingSetItem::Texture_SRV(6, occTex)), applyPassLayout);
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(6, occTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(7, baseReactiveTex)), applyPassLayout);
         Require(accumFbSet && applyFbSet && guSet && accumPassSet && applyPassSet,
             "create distortion probe binding sets");
     }
@@ -2268,6 +2271,9 @@ public:
         const float zeroOcc = 0.0f;
         cmd->writeTexture(occTex, 0, 0, &zeroOcc, sizeof(zeroOcc));
         cmd->setTextureState(occTex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        const uint8_t zeroReactive = 0u;
+        cmd->writeTexture(baseReactiveTex, 0, 0, &zeroReactive, sizeof(zeroReactive));
+        cmd->setTextureState(baseReactiveTex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
 
         nvrhi::ComputeState s0;
         s0.pipeline = accumPipe;
@@ -2287,7 +2293,7 @@ public:
 
     nvrhi::IDevice *device;
     nvrhi::ComputePipelineHandle accumPipe, applyPipe;
-    nvrhi::TextureHandle depthTex, surfTex, hdrSrcTex, occTex, fieldTex, outHdrTex, reactiveTex;
+    nvrhi::TextureHandle depthTex, surfTex, hdrSrcTex, occTex, baseReactiveTex, fieldTex, outHdrTex, reactiveTex;
     nvrhi::BufferHandle guBuf, paramsBuf, primBuf;
     nvrhi::BindingSetHandle accumFbSet, applyFbSet, guSet, accumPassSet, applyPassSet;
 };
@@ -2489,6 +2495,7 @@ public:
     {
         auto velFbLayout = Layout(device, {
             nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION)),
             nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)),
             nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)),
             nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT)),
@@ -2524,6 +2531,7 @@ public:
             {applyFbLayout, guLayout, applyInLayout, pushLayout});
 
         motionTex = CreateTexture2D(device, W, H, nvrhi::Format::RG32_FLOAT, false);
+        cbMotionTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
         surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         depthTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         throughputTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
@@ -2545,6 +2553,7 @@ public:
 
         velFbSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS), motionTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION), cbMotionTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT), throughputTex))
@@ -2577,6 +2586,7 @@ public:
     {
         const std::vector<uint16_t> zeroThroughput(size_t(W) * H * 4u, 0u);
         const std::vector<uint8_t> zeroSky(size_t(W) * H, 0u);
+        const std::vector<uint16_t> zeroCbMotion(size_t(W) * H * 4u, 0u);
         const auto &throughputData = extra.throughputHalf != nullptr ? *extra.throughputHalf : zeroThroughput;
         const auto &skyData = extra.isSky != nullptr ? *extra.isSky : zeroSky;
 
@@ -2584,6 +2594,7 @@ public:
         cmd->open();
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
         cmd->writeTexture(motionTex, 0, 0, motions.data(), size_t(W) * sizeof(float) * 2);
+        cmd->writeTexture(cbMotionTex, 0, 0, zeroCbMotion.data(), size_t(W) * sizeof(uint16_t) * 4u);
         cmd->writeTexture(surfTex, 0, 0, surfaces.data(), size_t(W) * sizeof(float) * 4);
         cmd->writeTexture(depthTex, 0, 0, depths.data(), size_t(W) * sizeof(float) * 4);
         cmd->writeTexture(throughputTex, 0, 0, throughputData.data(), size_t(W) * sizeof(uint16_t) * 4u);
@@ -2623,7 +2634,7 @@ public:
 
     nvrhi::IDevice *device;
     nvrhi::ComputePipelineHandle velPipe, nbPipe, applyPipe;
-    nvrhi::TextureHandle motionTex, surfTex, depthTex, throughputTex, isSkyTex;
+    nvrhi::TextureHandle motionTex, cbMotionTex, surfTex, depthTex, throughputTex, isSkyTex;
     nvrhi::TextureHandle pingTex, pongTex, objVelTex, tileMaxTex, nbMaxTex;
     nvrhi::BufferHandle guBuf;
     nvrhi::BindingSetHandle velFbSet, guSet, velOutSet, nbSet, applyFbSet, applyInSet;
@@ -3664,6 +3675,8 @@ public:
         cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(glassTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(q2ColorTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(screenEmisRtTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
 
         nvrhi::ComputeState state;
@@ -3709,6 +3722,8 @@ private:
         emisTex = MakeTex(FB_IMAGE_INDEX_SCREEN_EMISSION);
         godRaysTex = MakeTex(FB_IMAGE_INDEX_GOD_RAYS_FILTERED);
         glassTex = MakeTex(FB_IMAGE_INDEX_Q2_GLASS_FILTER);
+        q2ColorTex = MakeTex(FB_IMAGE_INDEX_Q2_COLOR);
+        screenEmisRtTex = MakeTex(FB_IMAGE_INDEX_SCREEN_EMIS_R_T);
 
         nvrhi::BindingLayoutDesc ldesc;
         ldesc.visibility = nvrhi::ShaderType::Compute;
@@ -3733,6 +3748,8 @@ private:
         addSrv(FB_IMAGE_INDEX_SCREEN_EMISSION, emisTex);
         addSrv(FB_IMAGE_INDEX_GOD_RAYS_FILTERED, godRaysTex);
         addSrv(FB_IMAGE_INDEX_Q2_GLASS_FILTER, glassTex);
+        addSrv(FB_IMAGE_INDEX_Q2_COLOR, q2ColorTex);
+        addSrv(FB_IMAGE_INDEX_SCREEN_EMIS_R_T, screenEmisRtTex);
 
         fbLayout = device->createBindingLayout(ldesc);
         fbSet = device->createBindingSet(sdesc, fbLayout);
@@ -3753,6 +3770,7 @@ private:
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::BufferHandle guBuf;
     nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
+    nvrhi::TextureHandle q2ColorTex, screenEmisRtTex;
 };
 
 void CheckMultiLampBrightRoomEmissionAndBloom(nvrhi::IDevice *device, const std::string &shaders)

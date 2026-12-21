@@ -172,6 +172,27 @@ bool qray::gpu::GetInstanceDepthNdcImage(
     }
 }
 
+bool qray::gpu::GetInstanceMotionImages(
+    QrInstance qrInstance,
+    uint32_t frameIndex,
+    DepthNdcImageInfo &outMotion,
+    DepthNdcImageInfo &outMotionDlss)
+{
+    outMotion = {};
+    outMotionDlss = {};
+
+    try
+    {
+        return GetDevice(qrInstance).GetMotionImageHandles(frameIndex, outMotion, outMotionDlss);
+    }
+    catch (...)
+    {
+        outMotion = {};
+        outMotionDlss = {};
+        return false;
+    }
+}
+
 QrResult qrDestroyInstance(QrInstance qrInstance)
 {
     if (G_DEVICES.find(qrInstance) == G_DEVICES.end())

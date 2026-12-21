@@ -3537,25 +3537,65 @@ QrResult VulkanDevice::SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks)
     return QR_SUCCESS;
 }
 
-bool VulkanDevice::GetDepthNdcImageHandles(uint32_t frameIndex,
-                                           gpu::DepthNdcImageInfo &outInfo) const
+static bool FillFramebufferImageInfo(const Framebuffers *pFramebuffers,
+                                     FramebufferImageIndex imageIndex,
+                                     uint32_t frameIndex,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     gpu::DepthNdcImageInfo &outInfo)
 {
     outInfo = {};
 
-    if (framebuffers == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (pFramebuffers == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return false;
     }
 
     const std::tuple<VkImage, VkImageView, VkFormat> handles =
-        framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_NDC, frameIndex);
+        pFramebuffers->GetImageHandles(imageIndex, frameIndex);
     outInfo.image = std::get<0>(handles);
     outInfo.view = std::get<1>(handles);
     outInfo.format = std::get<2>(handles);
-    outInfo.width = renderResolution.Width();
-    outInfo.height = renderResolution.Height();
+    outInfo.width = width;
+    outInfo.height = height;
     return outInfo.image != VK_NULL_HANDLE && outInfo.view != VK_NULL_HANDLE &&
            outInfo.format != VK_FORMAT_UNDEFINED && outInfo.width > 0 && outInfo.height > 0;
+}
+
+bool VulkanDevice::GetDepthNdcImageHandles(uint32_t frameIndex,
+                                           gpu::DepthNdcImageInfo &outInfo) const
+{
+    return FillFramebufferImageInfo(framebuffers.get(),
+                                    FB_IMAGE_INDEX_DEPTH_NDC,
+                                    frameIndex,
+                                    renderResolution.Width(),
+                                    renderResolution.Height(),
+                                    outInfo);
+}
+
+bool VulkanDevice::GetMotionImageHandles(uint32_t frameIndex,
+                                         gpu::DepthNdcImageInfo &outMotion,
+                                         gpu::DepthNdcImageInfo &outMotionDlss) const
+{
+    const bool okMotion = FillFramebufferImageInfo(framebuffers.get(),
+                                                   FB_IMAGE_INDEX_MOTION,
+                                                   frameIndex,
+                                                   renderResolution.Width(),
+                                                   renderResolution.Height(),
+                                                   outMotion);
+    const bool okMotionDlss = FillFramebufferImageInfo(framebuffers.get(),
+                                                       FB_IMAGE_INDEX_MOTION_DLSS,
+                                                       frameIndex,
+                                                       renderResolution.Width(),
+                                                       renderResolution.Height(),
+                                                       outMotionDlss);
+    if (!okMotion || !okMotionDlss)
+    {
+        outMotion = {};
+        outMotionDlss = {};
+        return false;
+    }
+    return true;
 }
 
 static uint64_t UploadNowNs()

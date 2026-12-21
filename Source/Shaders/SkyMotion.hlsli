@@ -22,6 +22,10 @@ float2 getMotionForInfinitePoint(const float3 rayDir)
 {
     float4 cur = mul(globalUniform.projection, mul(globalUniform.view, float4(rayDir, 0.0)));
     float4 prev = mul(globalUniform.projectionPrev, mul(globalUniform.viewPrev, float4(rayDir, 0.0)));
+    if (cur.w <= 1e-4 || prev.w <= 1e-4)
+    {
+        return (float2)0.0;
+    }
     return (prev.xy / prev.w - cur.xy / cur.w) * 0.5;
 }
 
@@ -39,6 +43,10 @@ float2 getMotionForCloudLayer(const float3 rayDir, const float2 motionInfinite)
     float3 dirPrev = normalize(rayDir * distance + float3(wind, 0.0) + eyeDelta);
     float4 cur = mul(globalUniform.projection, mul(globalUniform.view, float4(rayDir, 0.0)));
     float4 prev = mul(globalUniform.projectionPrev, mul(globalUniform.viewPrev, float4(dirPrev, 0.0)));
+    if (cur.w <= 1e-4 || prev.w <= 1e-4)
+    {
+        return motionInfinite;
+    }
     return (prev.xy / prev.w - cur.xy / cur.w) * 0.5;
 }
 

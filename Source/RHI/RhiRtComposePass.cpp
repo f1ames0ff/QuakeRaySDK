@@ -99,10 +99,13 @@ constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 64;
 constexpr uint32_t COMPOSE_BLOOM_RESULT_BINDING = 500;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_BINDING = 502;
 constexpr uint32_t TAAU_REACTIVE_MASK_BINDING = 503;
+constexpr uint32_t CHECKERBOARD_REACTIVE_MASK_BINDING = 504;
 static_assert(COMPOSE_BLOOM_RESULT_BINDING >= ShFramebuffers_Count * 3,
               "COMPOSE_BLOOM_RESULT_BINDING must stay above the generated framebuffer bindings");
 static_assert(TAAU_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
               "TAAU_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
+static_assert(CHECKERBOARD_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
+              "CHECKERBOARD_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
 
 // The iteration counts: 7 for the gradient filter (LF in all, HF/SPEC in the first 3, normalized in
 // the last one, Q2Denoiser.h:88-91) and the engine's 4 for both LF and HF/SPEC a-trous
@@ -125,6 +128,7 @@ constexpr uint32_t FRAMEBUFFER_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
 constexpr uint32_t COMPOSE_BLOOM_RESULT_SLOT = COMPOSE_BLOOM_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_SLOT = COMPOSE_OPTICAL_SAMPLER_BINDING - FRAMEBUFFER_SAMPLER_OFFSET;
 constexpr uint32_t TAAU_REACTIVE_MASK_SLOT = TAAU_REACTIVE_MASK_BINDING - FRAMEBUFFER_SRV_OFFSET;
+constexpr uint32_t CHECKERBOARD_REACTIVE_MASK_SLOT = CHECKERBOARD_REACTIVE_MASK_BINDING - FRAMEBUFFER_UAV_OFFSET;
 
 // The size class of one union image: the engine's `GetFramebufSize` maps the generated flags onto
 // the render size, the `(render + 1) / 2` half (FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_FORCE_SIZE_1_2: the
@@ -503,8 +507,8 @@ constexpr ComposeBinding HISTOGRAM_BINDINGS[HISTOGRAM_BINDING_COUNT] =
     { FB_IMAGE_INDEX_PRE_FINAL, false, false }, // 151  framebufPreFinal_Sampled
 };
 
-// CmCheckerboard: 3 storage images and 4 sampled images.
-constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 10;
+// CmCheckerboard: 5 storage images (including checkerboardReactiveMask) and 10 sampled images.
+constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 14;
 constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_FINAL,            true, false }, //  28  framebufFinal
@@ -517,6 +521,10 @@ constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GLASS_FILTER, false, false },
     { FB_IMAGE_INDEX_Q2_PARTICLE_LAYER, false, false },
     { FB_IMAGE_INDEX_DEPTH_NDC, true, false },
+    { FB_IMAGE_INDEX_MOTION,           false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_MOTION_DLSS,      true, false },  //  31  framebufMotionDlss
+    { FB_IMAGE_INDEX_Q2_COLOR,         false, false }, // 204  framebufQ2Color_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION, false, false }, // 143  framebufSurfacePosition_Sampled
 };
 
 constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 9;
@@ -1166,6 +1174,31 @@ nvrhi::BindingLayoutHandle CreateFramebufferLayout(nvrhi::IDevice *device,
     return device->createBindingLayout(desc);
 }
 
+nvrhi::BindingLayoutHandle CreateCheckerboardLayout(nvrhi::IDevice *device)
+{
+    if (device == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                               .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET)
+                               .setSamplerOffset(FRAMEBUFFER_SAMPLER_OFFSET));
+
+    for (uint32_t i = 0; i < CHECKERBOARD_BINDING_COUNT; i++)
+    {
+        desc.addItem(CHECKERBOARD_BINDINGS[i].isUAV
+                         ? nvrhi::BindingLayoutItem::Texture_UAV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]))
+                         : nvrhi::BindingLayoutItem::Texture_SRV(GetComposeSlot(CHECKERBOARD_BINDINGS[i])));
+    }
+
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(CHECKERBOARD_REACTIVE_MASK_SLOT));
+    return device->createBindingLayout(desc);
+}
+
 nvrhi::BindingLayoutHandle CreatePrepareFinalLayout(nvrhi::IDevice *device)
 {
     if (device == nullptr)
@@ -1308,6 +1341,38 @@ nvrhi::BindingSetHandle CreateFramebufferSet(nvrhi::IDevice *device,
                             : nvrhi::BindingSetItem::Texture_SRV(GetComposeSlot(pBindings[i]), texture));
     }
 
+    return device->createBindingSet(setDesc, pLayout);
+}
+
+nvrhi::BindingSetHandle CreateCheckerboardSet(nvrhi::IDevice *device,
+                                              const nvrhi::TextureHandle *pEngineTextures,
+                                              nvrhi::ITexture *pSplitReactiveTexture,
+                                              nvrhi::IBindingLayout *pLayout)
+{
+    if (device == nullptr || pLayout == nullptr || pSplitReactiveTexture == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+
+    for (uint32_t i = 0; i < CHECKERBOARD_BINDING_COUNT; i++)
+    {
+        const uint32_t imageSlot = FindComposeImage(CHECKERBOARD_BINDINGS[i].image);
+        nvrhi::ITexture *texture =
+            imageSlot != COMPOSE_IMAGE_NONE ? pEngineTextures[imageSlot].Get() : nullptr;
+
+        if (texture == nullptr)
+        {
+            return nullptr;
+        }
+
+        setDesc.addItem(CHECKERBOARD_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]), texture)
+                            : nvrhi::BindingSetItem::Texture_SRV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]), texture));
+    }
+
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(CHECKERBOARD_REACTIVE_MASK_SLOT, pSplitReactiveTexture));
     return device->createBindingSet(setDesc, pLayout);
 }
 
@@ -1564,6 +1629,7 @@ RhiRtComposePass::~RhiRtComposePass()
         target.taauSet = nullptr;
         target.prepareFinalBloomTexture = nullptr;
         target.taauReactiveTexture = nullptr;
+        target.splitReactiveTexture = nullptr;
 
         for (nvrhi::TextureHandle &texture : target.engineTextures)
         {
@@ -1692,8 +1758,7 @@ bool RhiRtComposePass::CreateComposeBindingLayouts()
         CreateFramebufferLayout(device, INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT);
     histogramFramebufferLayout =
         CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
-    checkerboardFramebufferLayout =
-        CreateFramebufferLayout(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT);
+    checkerboardFramebufferLayout = CreateCheckerboardLayout(device);
     prepareHdrFramebufferLayout =
         CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
     glassBlurFramebufferLayout =
@@ -2344,6 +2409,72 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
     previousExposureSlot = frameIndex;
 }
 
+bool RhiRtComposePass::CreateSplitReactiveTexture(Target &target,
+                                                  uint32_t frameIndex,
+                                                  uint32_t width,
+                                                  uint32_t height)
+{
+    nvrhi::TextureDesc reactiveDesc;
+    reactiveDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    reactiveDesc.width = width;
+    reactiveDesc.height = height;
+    reactiveDesc.depth = 1;
+    reactiveDesc.mipLevels = 1;
+    reactiveDesc.arraySize = 1;
+    reactiveDesc.format = nvrhi::Format::R8_UNORM;
+    reactiveDesc.isShaderResource = true;
+    reactiveDesc.isUAV = true;
+    reactiveDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    reactiveDesc.keepInitialState = true;
+    reactiveDesc.debugName = "RhiRtComposePass splitReactive frame " + std::to_string(frameIndex);
+
+    target.splitReactiveTexture = rhi::createTexture(device, reactiveDesc, reactiveDesc.debugName);
+    if (target.splitReactiveTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose pass split reactive mask");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::RebuildTargetImages(Target &target,
+                                           uint32_t frameIndex,
+                                           const ComposeTargetFrameData &data)
+{
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtComposePass ") +
+                                      ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.engineTextures[i] = rhi::wrapEngineStorageImage(
+            device, data.imageHandles[i], data.imageViews[i], data.imageFormats[i],
+            data.imageExtents[i].width, data.imageExtents[i].height, debugName);
+
+        if (target.engineTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
+        }
+    }
+
+    if (!CreateSplitReactiveTexture(target, frameIndex, data.width, data.height))
+    {
+        ReleaseFramebufferTarget(target);
+        return false;
+    }
+
+    std::memcpy(target.imageHandles, data.imageHandles, sizeof(target.imageHandles));
+    target.width = data.width;
+    target.height = data.height;
+    target.upscaledWidth = data.upscaledWidth;
+    target.upscaledHeight = data.upscaledHeight;
+    return true;
+}
+
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
                                                          uint32_t frameIndex,
                                                          const Framebuffers *pFramebuffers,
@@ -2437,44 +2568,21 @@ RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pC
 
     bool framebuffersChanged = target.width != width || target.height != height ||
                                target.upscaledWidth != upscaledWidth ||
-                               target.upscaledHeight != upscaledHeight;
+                               target.upscaledHeight != upscaledHeight ||
+                               target.splitReactiveTexture == nullptr;
 
     for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
     {
         framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
     }
 
-    if (framebuffersChanged)
+    const ComposeTargetFrameData targetData = {
+        imageHandles, imageViews, imageFormats, imageExtents,
+        width, height, upscaledWidth, upscaledHeight
+    };
+    if (framebuffersChanged && !RebuildTargetImages(target, frameIndex, targetData))
     {
-        // The engine re-created its framebuffers (a resize or an image-format change) or the
-        // resolution changed: the wraps and the sets over them are retired and rebuilt. Retiring
-        // first is safe even if the rebuild below fails - the next frame retries, and the compose is
-        // skipped until it succeeds.
-        ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
-        {
-            const std::string debugName = std::string("RhiRtComposePass ") +
-                                          ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.engineTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.engineTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return nullptr;
-            }
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
-        target.upscaledWidth = upscaledWidth;
-        target.upscaledHeight = upscaledHeight;
+        return nullptr;
     }
 
     if (!PrepareFramebufferSets(target) || !PrepareUniformSet(target, pUniformBuffer))
@@ -2571,6 +2679,7 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     dInputs.pFramebuffers = inputs.pFramebuffers;
     dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
     dInputs.pOccluderDepth = inputs.pOccluderDepth;
+    dInputs.pBaseReactiveMask = target.splitReactiveTexture.Get();
     dInputs.width = inputs.width;
     dInputs.height = inputs.height;
     dInputs.pUniformBuffer = inputs.pUniformBuffer;
@@ -2608,6 +2717,11 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_BLOOM_INPUT);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_DEPTH_WORLD);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_SURFACE_POSITION);
+    if (target.splitReactiveTexture != nullptr)
+    {
+        inputs.pCommandList->setTextureState(
+            target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
     inputs.pCommandList->commitBarriers();
     distortionPass->Render(dInputs);
 }
@@ -3137,6 +3251,16 @@ nvrhi::ITexture *RhiRtComposePass::GetUpscaledTexture(uint32_t frameIndex) const
     return targets[frameIndex].engineTextures[UPSCALED_IMAGE_SLOT].Get();
 }
 
+nvrhi::ITexture *RhiRtComposePass::GetSplitReactiveMaskTexture(uint32_t frameIndex) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+
+    return targets[frameIndex].splitReactiveTexture.Get();
+}
+
 void RhiRtComposePass::ReleaseTargets()
 {
     previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
@@ -3252,12 +3376,17 @@ void RhiRtComposePass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.splitReactiveTexture != nullptr)
+        {
+            frameContext->Retire(target.splitReactiveTexture);
+        }
     }
 
     for (nvrhi::TextureHandle &texture : target.engineTextures)
     {
         texture = nullptr;
     }
+    target.splitReactiveTexture = nullptr;
 
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
@@ -3436,9 +3565,8 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
 
     if (target.checkerboardSet == nullptr)
     {
-        target.checkerboardSet = CreateFramebufferSet(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT,
-                                                      target.engineTextures, nullptr,
-                                                      checkerboardFramebufferLayout);
+        target.checkerboardSet = CreateCheckerboardSet(
+            device, target.engineTextures, target.splitReactiveTexture.Get(), checkerboardFramebufferLayout);
 
         if (target.checkerboardSet == nullptr)
         {

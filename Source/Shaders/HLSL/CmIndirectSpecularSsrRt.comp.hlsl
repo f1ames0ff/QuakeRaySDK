@@ -396,6 +396,13 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
 
     const int2 hitReg = clamp(int2(hitUv * float2(float(width), float(height))), int2(0, 0), int2(width - 1, height - 1));
     const int2 hitCb = getCheckerboardPix(hitReg);
+    const uint hitInstFlags = asuint(g_specSurfacePosition.Load(int3(hitCb, 0)).a);
+    if ((hitInstFlags & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) |
+                         SURFACE_FLAG_MOVABLE |
+                         uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER))) != 0u)
+    {
+        return;
+    }
     const float3 hitGeoNormCur = decodeNormal(g_specNormalGeometry.Load(int3(hitCb, 0)).r);
     if (dot(hitGeoNormCur, -rayDir) <= 0.05)
     {
@@ -518,6 +525,35 @@ float3 specDemodEnvFresnelScale(const float3 specColor, const float ndotv, const
     const float3 F = specColor + (fresnelMax - specColor) * pow(1.0 - saturate(ndotv), 5.0);
     const float envAtten = lerp(1.0, 0.78, smoothstep(0.15, 0.65, roughness));
     return demodulateSpecular(F * envAtten, specColor);
+}
+
+bool specPayloadHitMoved(const ShPayload pl)
+{
+    if (!doesPayloadContainHitInfo(pl))
+    {
+        return false;
+    }
+
+    int instanceID, instCustomIndex;
+    int localGeomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceID, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, localGeomIndex, primIndex);
+
+    const int globalGeomIndex = getGeometryIndex(instanceID, instCustomIndex, localGeomIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeomIndex];
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0;
+    const bool isMovable = (inst.flags & GEOM_INST_FLAG_IS_MOVABLE) != 0;
+    const bool isViewer = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER) != 0;
+    if (!isDynamic && !isMovable && !isViewer)
+    {
+        return false;
+    }
+
+    const float3 bary = float3(1.0 - pl.baryCoords.x - pl.baryCoords.y, pl.baryCoords.x, pl.baryCoords.y);
+    const float3 curPos = mul(getOnlyCurPositions(globalGeomIndex, instCustomIndex, primIndex), bary);
+    const float3 prevPos = mul(getOnlyPrevPositions(globalGeomIndex, instCustomIndex, primIndex), bary);
+    const float3 delta = prevPos - curPos;
+    return dot(delta, delta) > 1e-6;
 }
 
 [numthreads(8, 8, 1)]
@@ -644,6 +680,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 fallbackRad = ssrRad;
     float fallbackHitDist = ssrHitDist;
+    bool rtHitMoved = false;
     if (ssrWeight < 0.98)
     {
         const bool doRt = (surfRoughness < Q2_SPEC_STOCHASTIC_RT_ROUGHNESS) ||
@@ -663,6 +700,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             fallbackRad = specResolveRtHit(specPayload, rayOrigin, specDir, surfRoughness, cluster);
             fallbackHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
+            rtHitMoved = specPayloadHitMoved(specPayload);
         }
         else
         {
@@ -722,5 +760,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         specHitDist = lerp(specHitDist, 4.0, lvBlend);
     }
 
-    g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);
+    const float encodedHitDist = (rtHitMoved && ssrWeight < 0.5) ? -max(specHitDist, 0.05) : specHitDist;
+    g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, encodedHitDist);
 }
