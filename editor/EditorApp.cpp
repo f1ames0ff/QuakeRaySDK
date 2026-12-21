@@ -1170,29 +1170,7 @@ constexpr float kPreviewWorldRadius = 6.5f;
 void ComputePreviewOrbitRotation(const EditorCameraBasis &cam, float yaw, float pitch,
                                  float outRotation[3][3])
 {
-    const float col0[3] = { -cam.forward[0], -cam.forward[1], -cam.forward[2] };
-    const float col1[3] = { cam.right[0], cam.right[1], cam.right[2] };
-    const float col2[3] = { cam.up[0], cam.up[1], cam.up[2] };
-
-    const float cy = std::cos(yaw);
-    const float sy = std::sin(yaw);
-    const float cp = std::cos(pitch);
-    const float sp = std::sin(pitch);
-
-    const float r[3][3] = {
-        { cp * cy, -cp * sy, sp },
-        { sy, cy, 0.0f },
-        { -sp * cy, sp * sy, cp },
-    };
-
-    for (int row = 0; row < 3; row++)
-    {
-        for (int col = 0; col < 3; col++)
-        {
-            outRotation[row][col] =
-                col0[row] * r[0][col] + col1[row] * r[1][col] + col2[row] * r[2][col];
-        }
-    }
+    ComputeEntityFxOrbitRotation(cam, yaw, pitch, outRotation);
 }
 
 uint32_t ResolvePreviewModelCluster(const EditorScene &scene, const float worldCenter[3],
@@ -1507,6 +1485,36 @@ void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
             : std::max(m_previewModel.frames[frameIdx].radius, 1.0f);
     outScale = kPreviewWorldRadius / radius;
     ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
+}
+
+EntityFxPreviewFrame EditorApp::ComputeEntityFxPreviewFrame() const
+{
+    float centerUnits[3] = {};
+    float modelScale = 1.0f;
+    float rotation[3][3] = {};
+    float frameCenterRaw[3] = {};
+    const bool hasModel = IsModelPreviewActive();
+    if (hasModel)
+    {
+        ComputePreviewPose(centerUnits, modelScale, rotation);
+        if (!m_previewModel.frames.empty())
+        {
+            const size_t frameIdx = std::clamp<size_t>(
+                size_t(std::max(0, m_previewModelFrame)), 0u, m_previewModel.frames.size() - 1u);
+            std::copy_n(m_previewModel.frames[frameIdx].center, 3, frameCenterRaw);
+        }
+    }
+    else
+    {
+        const EditorCameraBasis cam = CameraBasis();
+        for (int a = 0; a < 3; ++a)
+        {
+            centerUnits[a] = cam.origin[a] + cam.forward[a] * 96.0f;
+        }
+        ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, rotation);
+    }
+    return BuildEntityFxPreviewFrame(centerUnits, modelScale, rotation, frameCenterRaw,
+                                     m_entityFx.previewMotionOffsetUnits, hasModel);
 }
 
 QrMaterial EditorApp::ResolvePreviewMaterial(const std::string &skinName,
@@ -1948,7 +1956,17 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     float worldCenter[3] = {};
     float scale = 1.0f;
     float rotation[3][3] = {};
-    ComputePreviewPose(worldCenter, scale, rotation);
+    if (IsEntityFxPreviewActive())
+    {
+        const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+        std::copy_n(frame.worldCenter, 3, worldCenter);
+        scale = frame.visualScale;
+        std::memcpy(rotation, frame.rotation, sizeof(rotation));
+    }
+    else
+    {
+        ComputePreviewPose(worldCenter, scale, rotation);
+    }
     const uint32_t cluster = ResolvePreviewModelCluster(m_scene, worldCenter, m_cameraPosition);
 
     m_previewMaterialBakes.BeginPass();
@@ -2723,12 +2741,12 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
     {
         AdvanceCelestialClock(deltaSeconds);
         AdvancePreviewEffects(deltaSeconds);
-        AdvancePhysicsPreview(deltaSeconds);
-        AdvanceEntityFxPreview(deltaSeconds);
         if (IsModelPreviewActive() && IsPreviewAutoRotateEnabled() && !m_previewModelDragging)
         {
             m_previewYaw += deltaSeconds * 0.65f;
         }
+        AdvancePhysicsPreview(deltaSeconds);
+        AdvanceEntityFxPreview(deltaSeconds);
         UpdateLightGrab();
         UpdateDecorationGrab();
         UploadSun();
@@ -4401,7 +4419,7 @@ void EditorApp::UploadLights()
     {
         UploadPreviewLight(lastResult);
     }
-    if (IsEntityFxPreviewActive() && m_entityFx.previewLight && m_instance != nullptr)
+    if (IsEntityFxPreviewActive() && m_instance != nullptr)
     {
         m_entityFx.previewRuntime.SubmitLights(m_instance);
     }

@@ -2193,6 +2193,7 @@ struct EntityObservation
     float       surfaceNormal[3] = { 0.0f, 0.0f, 1.0f };
     float       radius = 0.25f;
     float       prevDt = 0.0f;
+    float       simulatedTravelMeters = -1.0f; // <0: derive from origin delta; >=0: explicit distance
     uint32_t    cluster = 0;
     bool        hasPrevOrigin = false;
     bool        transformValid = false;
@@ -2257,6 +2258,8 @@ public:
     const EntityEffectsDocument &Document() const { return doc_; }
     void SetHostCallbacks(const EntityEffectHostCallbacks &cb) { host_ = cb; }
     void SeedRandom(uint32_t seed) { rng_ = seed ? seed : 1u; }
+    void SetVisualScale(float scale) { visualScale_ = std::clamp(scale, 0.01f, 100.0f); }
+    float VisualScale() const { return visualScale_; }
 
     void SetWatchPaths(std::vector<std::string> baseToOverridePaths)
     {
@@ -2535,6 +2538,7 @@ public:
         frameSmokeEmitters_.clear();
         frameDistortions_.clear();
         frameLights_.clear();
+        pendingBursts_.clear();
 
         ObserveEntities(simTime, dtc, obs, obsCount);
         AdvanceTimedEffects(dtc);
@@ -3223,13 +3227,16 @@ private:
                                     { 0.0f, 0.0f, 1.0f });
         const Vec3 nrm = Normalized({ frame.normal[0], frame.normal[1], frame.normal[2] },
                                     { 0.0f, 0.0f, 1.0f });
-        const Vec3 vel = { frame.velocity[0], frame.velocity[1], frame.velocity[2] };
+        const Vec3 vel = frame.velocity
+                             ? Vec3{ frame.velocity[0], frame.velocity[1], frame.velocity[2] }
+                             : Vec3{};
 
         const Vec3 base = { frame.origin[0], frame.origin[1], frame.origin[2] };
+        const float totalScale = bindingScale * visualScale_;
         const Vec3 off = {
-            (slot.offset[0] + (attachOffset ? attachOffset[0] : 0.0f)) * bindingScale,
-            (slot.offset[1] + (attachOffset ? attachOffset[1] : 0.0f)) * bindingScale,
-            (slot.offset[2] + (attachOffset ? attachOffset[2] : 0.0f)) * bindingScale,
+            (slot.offset[0] + (attachOffset ? attachOffset[0] : 0.0f)) * totalScale,
+            (slot.offset[1] + (attachOffset ? attachOffset[1] : 0.0f)) * totalScale,
+            (slot.offset[2] + (attachOffset ? attachOffset[2] : 0.0f)) * totalScale,
         };
         if (slot.offsetSpace == EffectOffsetSpace::World)
         {
@@ -3267,7 +3274,7 @@ private:
         pose.left = lft;
         pose.up = upv;
         pose.normal = nrm;
-        pose.scale = std::max(0.01f, bindingScale * slot.scale);
+        pose.scale = std::max(0.01f, totalScale * slot.scale);
         pose.cluster = frame.cluster;
         return pose;
     }
@@ -3474,7 +3481,11 @@ private:
             else if (slot.trigger == EffectSlotTrigger::TrailDistance)
             {
                 const Vec3 cur = FromArray(o.origin);
-                const float moved = firstSeen ? 0.0f : Length(cur - prevOrigin);
+                const float moved =
+                    firstSeen ? 0.0f
+                              : (o.simulatedTravelMeters >= 0.0f
+                                     ? o.simulatedTravelMeters
+                                     : Length(cur - prevOrigin) / visualScale_);
                 EmitTrailSlot(o, state, ruleIdx, sIdx, slot, pose, moved);
             }
         }
@@ -3576,6 +3587,14 @@ private:
         info.burst.sizeStartMin *= pose.scale;
         info.burst.sizeStartMax *= pose.scale;
         info.burst.originJitterRadius *= pose.scale;
+        info.burst.speedMin *= visualScale_;
+        info.burst.speedMax *= visualScale_;
+        info.burst.gravityScale *= visualScale_;
+        for (int a = 0; a < 3; ++a)
+        {
+            info.burst.spawnBoxHalfExtents.data[a] *= visualScale_;
+        }
+        info.burst.stain.radius *= visualScale_;
         info.burst.spinSpeed = gpu.spinSpeed;
         if (gpu.inheritVelocity > 1e-4f)
         {
@@ -3585,11 +3604,11 @@ private:
         return info;
     }
 
-    static QrVectorFieldVolume BuildCurlField(const GpuEmitterSpec &emitter, const SlotPose &pose)
+    QrVectorFieldVolume BuildCurlField(const GpuEmitterSpec &emitter, const SlotPose &pose) const
     {
         QrVectorFieldVolume v = {};
         v.kind = QR_VECTOR_FIELD_KIND_CURL_NOISE;
-        const float r = std::max(0.2f, emitter.curlRadius * pose.scale);
+        const float r = std::max(0.02f, emitter.curlRadius * pose.scale);
         const Vec3 centre = pose.origin;
         v.worldFromLocal.matrix[0][0] = r;
         v.worldFromLocal.matrix[1][1] = r;
@@ -3597,25 +3616,24 @@ private:
         v.worldFromLocal.matrix[0][3] = centre.x;
         v.worldFromLocal.matrix[1][3] = centre.y;
         v.worldFromLocal.matrix[2][3] = centre.z;
-        v.intensity = emitter.curlIntensity;
-        v.maxSpeed = emitter.curlMaxSpeed;
+        v.intensity = emitter.curlIntensity * visualScale_;
+        v.maxSpeed = emitter.curlMaxSpeed * visualScale_;
         v.tightness = 0.0f;
         v.edgeFalloff = 0.4f;
-        v.curlFrequency = emitter.curlFrequency;
-        v.curlScrollSpeed = emitter.curlScrollSpeed;
+        v.curlFrequency = emitter.curlFrequency / visualScale_;
+        v.curlScrollSpeed = emitter.curlScrollSpeed * visualScale_;
         return v;
     }
 
-    static QrDistortionPrimitive BuildDistortionPrimitive(const EffectSlot &slot,
-                                                          const SlotPose &pose, float t01, float fadeMul,
-                                                          uint64_t seed)
+    QrDistortionPrimitive BuildDistortionPrimitive(const EffectSlot &slot, const SlotPose &pose,
+                                                   float t01, float fadeMul, uint64_t seed) const
     {
         const DistortionSlotSpec &d = slot.distortion;
         QrDistortionPrimitive p = {};
         p.type = ToQrDistortionType(d.type);
         p.strength = std::max(0.0f, d.strength * fadeMul);
-        p.frequency = std::max(0.05f, d.frequency);
-        p.speed = std::max(0.0f, d.speed);
+        p.frequency = std::max(0.05f, d.frequency / visualScale_);
+        p.speed = std::max(0.0f, d.speed * visualScale_);
         p.dispersion = std::max(0.0f, d.dispersion);
         p.rimHighlight = std::max(0.0f, d.rimHighlight);
         p.fade = std::clamp(d.fade * fadeMul, 0.0f, 1.0f);
@@ -3624,28 +3642,29 @@ private:
         if (d.type == EffectDistortionType::HeatBox)
         {
             p.position = { { pose.origin.x, pose.origin.y, pose.origin.z } };
-            p.axis = { { std::max(0.05f, d.boxSize[0] * 0.5f * pose.scale),
-                         std::max(0.05f, d.boxSize[1] * 0.5f * pose.scale),
-                         std::max(0.05f, d.boxSize[2] * 0.5f * pose.scale) } };
+            p.axis = { { std::max(0.005f, d.boxSize[0] * 0.5f * pose.scale),
+                         std::max(0.005f, d.boxSize[1] * 0.5f * pose.scale),
+                         std::max(0.005f, d.boxSize[2] * 0.5f * pose.scale) } };
             p.radius = 0.0f;
-            p.height = std::max(0.05f, d.boxSize[2] * pose.scale);
+            p.height = std::max(0.005f, d.boxSize[2] * pose.scale);
             return p;
         }
-        const float r = std::max(0.02f, (d.radius + (d.radiusEnd - d.radius) * t01) * pose.scale);
+        const float r =
+            std::max(0.005f, (d.radius + (d.radiusEnd - d.radius) * t01) * pose.scale);
         p.position = { { pose.origin.x, pose.origin.y, pose.origin.z } };
         p.axis = { { pose.direction.x, pose.direction.y, pose.direction.z } };
         p.radius = r;
-        p.height = std::max(0.02f, d.height * pose.scale);
+        p.height = std::max(0.005f, d.height * pose.scale);
         return p;
     }
 
-    static EntityEffectLightOutput BuildLightOutput(const LightFlashSlotSpec &light,
-                                                    const SlotPose &pose, float intensityMul,
-                                                    float flicker, uint64_t uid)
+    EntityEffectLightOutput BuildLightOutput(const LightFlashSlotSpec &light, const SlotPose &pose,
+                                             float intensityMul, float flicker, uint64_t uid) const
     {
         EntityEffectLightOutput out;
         out.uniqueID = uid;
-        const float k = light.intensity * intensityMul * flicker;
+        const float k =
+            light.intensity * intensityMul * flicker * visualScale_ * visualScale_;
         out.position[0] = pose.origin.x;
         out.position[1] = pose.origin.y;
         out.position[2] = pose.origin.z;
@@ -3655,13 +3674,13 @@ private:
         out.color[0] = light.color[0] * k;
         out.color[1] = light.color[1] * k;
         out.color[2] = light.color[2] * k;
-        out.radius = std::max(0.02f, light.radius * pose.scale);
+        out.radius = std::max(0.005f, light.radius * pose.scale);
         out.spot = light.spot;
         out.angleInner = light.angleInnerDeg * (3.14159265f / 180.0f);
         out.angleOuter = std::max(out.angleInner, light.angleOuterDeg * (3.14159265f / 180.0f));
         out.lightShafts = light.lightShafts;
         out.lightShaftsPower = std::max(0.0f, light.lightShaftsPower);
-        out.lightShaftsDistance = std::max(0.0f, light.lightShaftsDistance);
+        out.lightShaftsDistance = std::max(0.0f, light.lightShaftsDistance * visualScale_);
         out.lightShaftsFalloff = std::max(0.01f, light.lightShaftsFalloff);
         return out;
     }
@@ -3691,6 +3710,14 @@ private:
             b.sizeStartMin *= pose.scale;
             b.sizeStartMax *= pose.scale;
             b.originJitterRadius *= pose.scale;
+            b.speedMin *= visualScale_;
+            b.speedMax *= visualScale_;
+            b.gravityScale *= visualScale_;
+            for (int a = 0; a < 3; ++a)
+            {
+                b.spawnBoxHalfExtents.data[a] *= visualScale_;
+            }
+            b.stain.radius *= visualScale_;
             b.spinSpeed = slot.gpu.spinSpeed;
             pendingBursts_.push_back(b);
         }
@@ -3820,21 +3847,25 @@ private:
         Puff p;
         p.pos = pose.origin;
         const float speed = sm.speedMin + (sm.speedMax - sm.speedMin) * Rand01();
-        p.vel = pose.direction * speed + Vec3{
-            (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
-            (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
-            (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
-        };
+        p.vel = pose.direction * (speed * visualScale_) +
+                Vec3{
+                    (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
+                    (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
+                    (Rand01() - 0.5f) * sm.originJitter * 3.0f * pose.scale,
+                };
         p.life = std::max(0.05f, sm.lifetimeMin + (sm.lifetimeMax - sm.lifetimeMin) * Rand01());
-        p.sizeStart = std::max(0.02f, sm.sizeStart * pose.scale);
-        p.sizeEnd = std::max(0.02f, sm.sizeEnd * pose.scale);
+        p.sizeStart = std::max(0.005f, sm.sizeStart * pose.scale);
+        p.sizeEnd = std::max(0.005f, sm.sizeEnd * pose.scale);
         p.alpha = std::clamp(sm.alpha * alphaMul, 0.0f, 4.0f);
         p.density = std::max(0.0f, sm.density);
         p.seed = Rand01();
         p.drag = std::max(0.0f, sm.drag);
-        p.buoyancy = sm.buoyancy;
+        p.buoyancy = sm.buoyancy * visualScale_;
         std::memcpy(p.color, sm.color, sizeof(p.color));
-        std::memcpy(p.noise, sm.noise, sizeof(p.noise));
+        p.noise[0] = sm.noise[0] / visualScale_;
+        p.noise[1] = sm.noise[1] / visualScale_;
+        p.noise[2] = sm.noise[2] / visualScale_;
+        p.noise[3] = sm.noise[3] * visualScale_;
         std::memcpy(p.look, sm.look, sizeof(p.look));
         p.cluster = pose.cluster;
         if (host_.clusterAt)
@@ -3932,6 +3963,7 @@ private:
     uint64_t timedCounter_ = 1;
     uint64_t dropped_ = 0;
     uint32_t rng_ = 0x9E3779B9u;
+    float visualScale_ = 1.0f;
 
     std::unordered_map<uint64_t, EntityState> entities_;
     std::vector<ActiveTimedEffect> timedEffects_;

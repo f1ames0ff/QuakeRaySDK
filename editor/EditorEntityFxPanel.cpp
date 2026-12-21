@@ -257,58 +257,56 @@ const char *SlotTypeDisplayLabel(qray::fx::EffectSlotType type)
 
 struct EntityFxPreviewMotion
 {
-    float origin[3] = {};
     float velocity[3] = {};
-    float forward[3] = { 1.0f, 0.0f, 0.0f };
-    float left[3] = { 0.0f, 1.0f, 0.0f };
-    float up[3] = { 0.0f, 0.0f, 1.0f };
+    float simulatedTravelMeters = -1.0f;
 };
 
-EntityFxPreviewMotion ComputeEntityFxPreviewMotion(int32_t motionMode, double simTime,
-                                                   float speed, const EditorCameraBasis &cam,
-                                                   const float centerM[3])
+EntityFxPreviewMotion ComputeEntityFxPreviewMotion(int32_t motionMode, double simTime, float speed,
+                                                   float dt, const EditorCameraBasis &cam,
+                                                   const EntityFxPreviewFrame &frame,
+                                                   float outOffsetUnits[3])
 {
     EntityFxPreviewMotion out;
-    out.origin[0] = centerM[0];
-    out.origin[1] = centerM[1];
-    out.origin[2] = centerM[2];
-    // Local preview axes: +X right, +Y forward (into screen), +Z up in world-meters.
-    const float fwd[3] = { -cam.forward[0], -cam.forward[1], -cam.forward[2] };
+    outOffsetUnits[0] = outOffsetUnits[1] = outOffsetUnits[2] = 0.0f;
+    const float s = frame.visualScale;
     const float rgt[3] = { cam.right[0], cam.right[1], cam.right[2] };
     const float up[3] = { cam.up[0], cam.up[1], cam.up[2] };
-    std::copy_n(rgt, 3, out.forward);
-    std::copy_n(fwd, 3, out.left);
-    std::copy_n(up, 3, out.up);
-
-    if (motionMode == 1) // Wind Tunnel
+    if (motionMode == 1) // Wind Tunnel: model stays steady, wind/trail streams along -modelForward.
     {
-        const float phase = float(simTime) * speed * 2.2f;
-        const float amp = 0.14f * std::sin(phase);
         for (int a = 0; a < 3; ++a)
         {
-            out.origin[a] += fwd[a] * amp;
-            out.velocity[a] = fwd[a] * speed;
+            out.velocity[a] = frame.forward[a] * speed * s;
         }
+        out.simulatedTravelMeters = speed * dt;
     }
-    else if (motionMode == 2) // Orbit Flight
+    else if (motionMode == 2) // Orbit Flight: model and effect move together.
     {
         const float ang = float(simTime) * speed * 1.6f;
         const float rad = 0.18f;
+        const float u = rad * std::cos(ang);
+        const float v = rad * std::sin(ang) * 0.7f;
+        const float radUnits = s * kEditorUnitsPerMeter;
         for (int a = 0; a < 3; ++a)
         {
-            out.origin[a] += rgt[a] * (rad * std::cos(ang)) + up[a] * (rad * std::sin(ang) * 0.7f);
-            out.velocity[a] =
-                (rgt[a] * (-std::sin(ang)) + up[a] * (std::cos(ang) * 0.7f)) * speed;
+            outOffsetUnits[a] = (rgt[a] * u + up[a] * v) * radUnits;
+            out.velocity[a] = (rgt[a] * (-std::sin(ang)) + up[a] * (std::cos(ang) * 0.7f)) *
+                              (rad * speed * 1.6f * s);
         }
     }
-    else if (motionMode == 3) // Oscillate
+    else if (motionMode == 3) // Oscillate: model and effect oscillate together.
     {
         const float ang = float(simTime) * speed * 1.8f;
+        const float amp = 0.15f;
+        const float radUnits = s * kEditorUnitsPerMeter;
         for (int a = 0; a < 3; ++a)
         {
-            out.origin[a] += up[a] * (0.15f * std::sin(ang));
-            out.velocity[a] = up[a] * (0.15f * speed * 1.8f * std::cos(ang));
+            outOffsetUnits[a] = up[a] * (amp * std::sin(ang) * radUnits);
+            out.velocity[a] = up[a] * (amp * speed * 1.8f * std::cos(ang) * s);
         }
+    }
+    else // Stationary
+    {
+        out.simulatedTravelMeters = 0.0f;
     }
     return out;
 }
@@ -959,15 +957,17 @@ void EditorApp::TriggerEntityFxPreviewEvent()
         trig.classname = matchStr.c_str();
         trig.eventName = b.eventFilter.empty() ? "impact" : b.eventFilter.c_str();
     }
-    std::copy_n(m_entityFx.previewOrigin, 3, trig.origin);
-    std::copy_n(m_entityFx.previewForward, 3, trig.direction);
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+    m_entityFx.previewRuntime.SetVisualScale(frame.visualScale);
     for (int a = 0; a < 3; ++a)
     {
-        trig.normal[a] = -m_entityFx.previewLeft[a];
+        trig.origin[a] = frame.entityOriginUnits[a] / kEditorUnitsPerMeter;
+        trig.direction[a] = frame.forward[a];
+        trig.normal[a] = frame.forward[a];
+        trig.forward[a] = frame.forward[a];
+        trig.left[a] = frame.left[a];
+        trig.up[a] = frame.up[a];
     }
-    std::copy_n(m_entityFx.previewForward, 3, trig.forward);
-    std::copy_n(m_entityFx.previewLeft, 3, trig.left);
-    std::copy_n(m_entityFx.previewUp, 3, trig.up);
     trig.cluster = m_entityFx.previewCluster;
     m_entityFx.previewRuntime.TriggerEvent(m_entityFx.previewSimTime, trig);
 }
@@ -1040,6 +1040,7 @@ void EditorApp::ResetActiveEntityFx()
 
 void EditorApp::StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &cam)
 {
+    m_entityFx.previewRuntime.SetVisualScale(m_entityFx.previewVisualScale);
     const float camMeters[3] = {
         cam.origin[0] / kEditorUnitsPerMeter,
         cam.origin[1] / kEditorUnitsPerMeter,
@@ -1068,14 +1069,12 @@ void EditorApp::StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &ca
     std::copy_n(m_entityFx.previewForward, 3, obs.forward);
     std::copy_n(m_entityFx.previewLeft, 3, obs.left);
     std::copy_n(m_entityFx.previewUp, 3, obs.up);
-    for (int a = 0; a < 3; ++a)
-    {
-        obs.surfaceNormal[a] = -m_entityFx.previewLeft[a];
-    }
+    std::copy_n(m_entityFx.previewForward, 3, obs.surfaceNormal);
     obs.radius = 0.25f;
     obs.prevDt = dt;
     obs.cluster = m_entityFx.previewCluster;
     obs.hasPrevOrigin = m_entityFx.previewHasPrevOrigin;
+    obs.simulatedTravelMeters = m_entityFx.previewSimulatedTravelMeters;
     obs.transformValid = true;
 
     m_entityFx.previewRuntime.Step(m_entityFx.previewSimTime, dt, false, camMeters, &obs, 1);
@@ -1125,32 +1124,6 @@ void EditorApp::AdvanceEntityFxPreview(float deltaSeconds)
     const float dt = std::clamp(deltaSeconds, 0.0f, 0.1f);
     m_entityFx.previewSimTime += double(dt);
 
-    float centerUnits[3] = {};
-    float rot[3][3] = {};
-    float modelScale = 1.0f;
-    if (IsModelPreviewActive())
-    {
-        ComputePreviewPose(centerUnits, modelScale, rot);
-    }
-    else
-    {
-        const EditorCameraBasis camFallback = CameraBasis();
-        for (int a = 0; a < 3; ++a)
-        {
-            centerUnits[a] = camFallback.origin[a] + camFallback.forward[a] * 96.0f;
-        }
-        rot[0][0] = rot[1][1] = rot[2][2] = 1.0f;
-    }
-    std::copy_n(centerUnits, 3, m_entityFx.previewWorldCenter);
-    std::copy_n(&rot[0][0], 9, &m_entityFx.previewRotation[0][0]);
-    m_entityFx.previewScale = modelScale;
-    uint32_t previewCluster = ResolveEditorLightCluster(m_scene, centerUnits);
-    if (previewCluster == 0u || previewCluster == QR_CLUSTER_NONE)
-    {
-        previewCluster = ResolveEditorLightCluster(m_scene, m_cameraPosition);
-    }
-    m_entityFx.previewCluster = previewCluster == QR_CLUSTER_NONE ? 0u : previewCluster;
-
     if (IsModelPreviewActive() && m_entityFx.previewPlayAnim && m_previewModel.frames.size() > 1)
     {
         m_entityFx.animAccumulator += dt;
@@ -1163,25 +1136,72 @@ void EditorApp::AdvanceEntityFxPreview(float deltaSeconds)
         }
     }
 
-    const float centerM[3] = {
-        centerUnits[0] / kEditorUnitsPerMeter,
-        centerUnits[1] / kEditorUnitsPerMeter,
-        centerUnits[2] / kEditorUnitsPerMeter,
+    const bool hasModel = IsModelPreviewActive();
+    float centerUnits[3] = {};
+    float rot[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
     };
+    float modelScale = 1.0f;
+    float frameCenterRaw[3] = {};
     const EditorCameraBasis cam = CameraBasis();
+    if (hasModel)
+    {
+        ComputePreviewPose(centerUnits, modelScale, rot);
+        if (!m_previewModel.frames.empty())
+        {
+            const size_t frameIdx = std::clamp<size_t>(
+                size_t(std::max(0, m_previewModelFrame)), 0u, m_previewModel.frames.size() - 1u);
+            std::copy_n(m_previewModel.frames[frameIdx].center, 3, frameCenterRaw);
+        }
+    }
+    else
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            centerUnits[a] = cam.origin[a] + cam.forward[a] * 96.0f;
+        }
+        ComputeEntityFxOrbitRotation(cam, m_previewYaw, m_previewPitch, rot);
+    }
+
+    const float zeroOffset[3] = {};
+    const EntityFxPreviewFrame baseFrame =
+        BuildEntityFxPreviewFrame(centerUnits, modelScale, rot, frameCenterRaw, zeroOffset, hasModel);
+    float motionOffset[3] = {};
     const EntityFxPreviewMotion motion = ComputeEntityFxPreviewMotion(
-        m_entityFx.motionMode, m_entityFx.previewSimTime, std::max(0.5f, m_entityFx.flightSpeed),
-        cam, centerM);
-    std::copy_n(motion.origin, 3, m_entityFx.previewOrigin);
-    std::copy_n(motion.velocity, 3, m_entityFx.previewVelocity);
-    std::copy_n(motion.forward, 3, m_entityFx.previewForward);
-    std::copy_n(motion.left, 3, m_entityFx.previewLeft);
-    std::copy_n(motion.up, 3, m_entityFx.previewUp);
+        m_entityFx.motionMode, m_entityFx.previewSimTime,
+        std::max(0.5f, m_entityFx.flightSpeed), dt, cam, baseFrame, motionOffset);
+    std::copy_n(motionOffset, 3, m_entityFx.previewMotionOffsetUnits);
+    const EntityFxPreviewFrame frame =
+        BuildEntityFxPreviewFrame(centerUnits, modelScale, rot, frameCenterRaw, motionOffset,
+                                  hasModel);
+
+    std::copy_n(frame.worldCenter, 3, m_entityFx.previewWorldCenter);
+    std::copy_n(frame.entityOriginUnits, 3, m_entityFx.previewEntityOriginUnits);
+    std::copy_n(&frame.rotation[0][0], 9, &m_entityFx.previewRotation[0][0]);
+    m_entityFx.previewScale = modelScale;
+    m_entityFx.previewVisualScale = frame.visualScale;
+
+    uint32_t previewCluster = ResolveEditorLightCluster(m_scene, frame.entityOriginUnits);
+    if (previewCluster == 0u || previewCluster == QR_CLUSTER_NONE)
+    {
+        previewCluster = ResolveEditorLightCluster(m_scene, m_cameraPosition);
+    }
+    m_entityFx.previewCluster = previewCluster == QR_CLUSTER_NONE ? 0u : previewCluster;
+
     for (int a = 0; a < 3; ++a)
     {
-        m_entityFx.previewPrevOrigin[a] = motion.origin[a] - motion.velocity[a] * dt;
+        m_entityFx.previewOrigin[a] = frame.entityOriginUnits[a] / kEditorUnitsPerMeter;
+        m_entityFx.previewVelocity[a] = motion.velocity[a];
+        m_entityFx.previewForward[a] = frame.forward[a];
+        m_entityFx.previewLeft[a] = frame.left[a];
+        m_entityFx.previewUp[a] = frame.up[a];
+        m_entityFx.previewPrevOrigin[a] =
+            m_entityFx.previewOrigin[a] - motion.velocity[a] * dt;
     }
     m_entityFx.previewHasPrevOrigin = dt > 1e-4f;
+    m_entityFx.previewSimulatedTravelMeters = motion.simulatedTravelMeters;
 
     StepEntityFxPreviewRuntime(dt, cam);
     if (m_instance != nullptr)
@@ -2248,6 +2268,157 @@ void EditorApp::DrawEntityFxRecipesSection()
 
 // ---- viewport overlays & 3D gizmo ----
 
+namespace
+{
+
+void BuildEntityFxGizmoConfig(const EditorCameraBasis &cam, const float originUnits[3],
+                              const qray::fx::EffectSlot &slot, EditorGizmoConfig &outCfg)
+{
+    outCfg = EditorGizmoConfig{};
+    outCfg.arrowLength = ComputeEntityFxGizmoArrowLength(cam, originUnits);
+    outCfg.arcRadiusScale = 1.15f;
+    outCfg.axisGrabPixels = 11.0f;
+    outCfg.centerGrabPixels = 0.0f;
+    outCfg.arcGrabPixels = 11.0f;
+    outCfg.strokeThickness = 4.2f;
+    outCfg.snapTranslationToInt = false;
+    outCfg.rotationArcMask =
+        (slot.directionMode == qray::fx::EffectDirectionMode::Local ||
+         slot.directionMode == qray::fx::EffectDirectionMode::World)
+            ? 0x7u
+            : 0u;
+}
+
+void BuildPerpendicularBasisFx(const float axis[3], float outU[3], float outV[3])
+{
+    float a[3] = { axis[0], axis[1], axis[2] };
+    const float len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if (len > 1e-5f)
+    {
+        a[0] /= len;
+        a[1] /= len;
+        a[2] /= len;
+    }
+    else
+    {
+        a[0] = 0.0f;
+        a[1] = 0.0f;
+        a[2] = 1.0f;
+    }
+    const bool useZ = std::fabs(a[2]) < 0.9f;
+    const float ref[3] = { useZ ? 0.0f : 1.0f, 0.0f, useZ ? 1.0f : 0.0f };
+    outU[0] = a[1] * ref[2] - a[2] * ref[1];
+    outU[1] = a[2] * ref[0] - a[0] * ref[2];
+    outU[2] = a[0] * ref[1] - a[1] * ref[0];
+    const float uLen = std::sqrt(outU[0] * outU[0] + outU[1] * outU[1] + outU[2] * outU[2]);
+    if (uLen > 1e-5f)
+    {
+        outU[0] /= uLen;
+        outU[1] /= uLen;
+        outU[2] /= uLen;
+    }
+    else
+    {
+        outU[0] = 1.0f;
+        outU[1] = 0.0f;
+        outU[2] = 0.0f;
+    }
+    outV[0] = a[1] * outU[2] - a[2] * outU[1];
+    outV[1] = a[2] * outU[0] - a[0] * outU[2];
+    outV[2] = a[0] * outU[1] - a[1] * outU[0];
+}
+
+void DrawOrientedCylinderFx(ImDrawList *draw, const EditorCameraBasis &cam, const float base[3],
+                            const float axis[3], float radiusUnits, float heightUnits,
+                            const Circle3DStyle &style)
+{
+    float u[3] = {};
+    float v[3] = {};
+    BuildPerpendicularBasisFx(axis, u, v);
+    DrawCircle3DFx(draw, cam, base, u, v, radiusUnits, style);
+    const float top[3] = {
+        base[0] + axis[0] * heightUnits,
+        base[1] + axis[1] * heightUnits,
+        base[2] + axis[2] * heightUnits,
+    };
+    DrawCircle3DFx(draw, cam, top, u, v, radiusUnits, style);
+    for (int i = 0; i < 4; ++i)
+    {
+        const float ang = 6.2831853f * 0.25f * float(i);
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        float bpt[3] = {};
+        float tpt[3] = {};
+        for (int k = 0; k < 3; ++k)
+        {
+            const float rk = radiusUnits * (ca * u[k] + sa * v[k]);
+            bpt[k] = base[k] + rk;
+            tpt[k] = top[k] + rk;
+        }
+        DrawClippedSegFx(draw, cam, bpt, tpt, style.color, style.thickness * 0.8f);
+    }
+}
+
+void DrawAxisAlignedBoxFx(ImDrawList *draw, const EditorCameraBasis &cam, const float center[3],
+                          const float half[3], const Circle3DStyle &style)
+{
+    float corners[8][3] = {};
+    for (int i = 0; i < 8; ++i)
+    {
+        corners[i][0] = center[0] + ((i & 1) ? half[0] : -half[0]);
+        corners[i][1] = center[1] + ((i & 2) ? half[1] : -half[1]);
+        corners[i][2] = center[2] + ((i & 4) ? half[2] : -half[2]);
+    }
+    static constexpr int kEdges[12][2] = {
+        { 0, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 },
+        { 0, 2 }, { 1, 3 }, { 4, 6 }, { 5, 7 },
+        { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+    };
+    for (const auto &e : kEdges)
+    {
+        DrawClippedSegFx(draw, cam, corners[e[0]], corners[e[1]], style.color, style.thickness);
+    }
+}
+
+void DrawLightFlashWireframeFx(ImDrawList *draw, const EditorCameraBasis &cam, const float origin[3],
+                               const float dirWorld[3], const qray::fx::LightFlashSlotSpec &light,
+                               float radiusUnits, const Circle3DStyle &style)
+{
+    float u[3] = {};
+    float v[3] = {};
+    BuildPerpendicularBasisFx(dirWorld, u, v);
+    DrawCircle3DFx(draw, cam, origin, u, v, radiusUnits, style);
+    DrawCircle3DFx(draw, cam, origin, u, dirWorld, radiusUnits, style);
+    if (!light.spot)
+    {
+        return;
+    }
+    const float halfDeg =
+        std::clamp(light.angleOuterDeg > 0.1f ? light.angleOuterDeg : 45.0f, 5.0f, 85.0f);
+    const float coneLen = std::max(radiusUnits * 1.6f, 0.35f);
+    const float coneR = coneLen * std::tan(halfDeg * (3.14159265f / 180.0f));
+    const float center[3] = {
+        origin[0] + dirWorld[0] * coneLen,
+        origin[1] + dirWorld[1] * coneLen,
+        origin[2] + dirWorld[2] * coneLen,
+    };
+    DrawCircle3DFx(draw, cam, center, u, v, coneR, style);
+    for (int i = 0; i < 4; ++i)
+    {
+        const float ang = 6.2831853f * 0.25f * float(i);
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        float rim[3] = {};
+        for (int k = 0; k < 3; ++k)
+        {
+            rim[k] = center[k] + coneR * (ca * u[k] + sa * v[k]);
+        }
+        DrawClippedSegFx(draw, cam, origin, rim, style.color, style.thickness * 0.75f);
+    }
+}
+
+} // namespace
+
 void EditorApp::UpdateEntityFxGizmoHover(float cursorX, float cursorY, bool uiWantsMouse)
 {
     if (!IsEntityFxPreviewActive() || uiWantsMouse || m_entityFx.selectedBinding < 0 ||
@@ -2267,22 +2438,16 @@ void EditorApp::UpdateEntityFxGizmoHover(float cursorX, float cursorY, bool uiWa
         return;
     }
     const auto &slot = b.slots[size_t(m_entityFx.selectedSlot)];
-    const float scale = std::max(0.05f, b.scale);
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+    const EntityFxSlotWorldPose slotPose =
+        ComputeEntityFxSlotWorldPose(frame, b, slot, m_entityFx.previewVelocity);
     EditorGizmoPose pose;
-    for (int a = 0; a < 3; ++a)
-    {
-        pose.origin[a] = m_entityFx.previewWorldCenter[a] +
-                         slot.offset[a] * scale * kEditorUnitsPerMeter;
-    }
-    EditorTransformGizmo::BuildSpotBasis(true, slot.direction, pose.axes);
+    std::copy_n(slotPose.originUnits, 3, pose.origin);
+    std::memcpy(pose.axes, slotPose.axesWorld, sizeof(pose.axes));
+    const EditorCameraBasis cam = CameraBasis();
     EditorGizmoConfig cfg;
-    cfg.arrowLength = 28.0f;
-    cfg.arcRadiusScale = 1.1f;
-    cfg.axisGrabPixels = 11.0f;
-    cfg.centerGrabPixels = 0.0f;
-    cfg.arcGrabPixels = 11.0f;
-    cfg.strokeThickness = 4.5f;
-    m_entityFx.gizmo.UpdateHover(CameraBasis(), pose, cfg, cursorX, cursorY, false);
+    BuildEntityFxGizmoConfig(cam, pose.origin, slot, cfg);
+    m_entityFx.gizmo.UpdateHover(cam, pose, cfg, cursorX, cursorY, false);
 }
 
 bool EditorApp::BeginEntityFxGizmoDrag(const EditorEvent &event)
@@ -2298,27 +2463,24 @@ bool EditorApp::BeginEntityFxGizmoDrag(const EditorEvent &event)
         return false;
     }
     auto &slot = b.slots[size_t(m_entityFx.selectedSlot)];
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
     std::copy_n(slot.offset, 3, m_entityFx.gizmoStartOffset);
     std::copy_n(slot.direction, 3, m_entityFx.gizmoStartDirection);
     NormalizeDirEff(m_entityFx.gizmoStartDirection);
+    std::memcpy(m_entityFx.gizmoStartRot, frame.rotation, sizeof(m_entityFx.gizmoStartRot));
+    m_entityFx.gizmoStartScale = std::max(frame.visualScale, 1e-4f);
+    m_entityFx.gizmoStartOffsetSpace = slot.offsetSpace;
+    m_entityFx.gizmoStartDirMode = slot.directionMode;
 
-    const float scale = std::max(0.05f, b.scale);
+    const EntityFxSlotWorldPose slotPose =
+        ComputeEntityFxSlotWorldPose(frame, b, slot, m_entityFx.previewVelocity);
     EditorGizmoPose pose;
-    for (int a = 0; a < 3; ++a)
-    {
-        pose.origin[a] = m_entityFx.previewWorldCenter[a] +
-                         slot.offset[a] * scale * kEditorUnitsPerMeter;
-    }
-    EditorTransformGizmo::BuildSpotBasis(true, slot.direction, pose.axes);
+    std::copy_n(slotPose.originUnits, 3, pose.origin);
+    std::memcpy(pose.axes, slotPose.axesWorld, sizeof(pose.axes));
+    const EditorCameraBasis cam = CameraBasis();
     EditorGizmoConfig cfg;
-    cfg.arrowLength = 28.0f;
-    cfg.arcRadiusScale = 1.1f;
-    cfg.axisGrabPixels = 11.0f;
-    cfg.centerGrabPixels = 0.0f;
-    cfg.arcGrabPixels = 11.0f;
-    cfg.strokeThickness = 4.5f;
-    return m_entityFx.gizmo.BeginDrag(CameraBasis(), pose, cfg, event.x, event.y,
-                                      m_entityFx.gizmoStartDirection);
+    BuildEntityFxGizmoConfig(cam, pose.origin, slot, cfg);
+    return m_entityFx.gizmo.BeginDrag(cam, pose, cfg, event.x, event.y, slotPose.dirWorld);
 }
 
 bool EditorApp::UpdateEntityFxGizmoDrag(float cursorX, float cursorY)
@@ -2336,30 +2498,58 @@ bool EditorApp::UpdateEntityFxGizmoDrag(float cursorX, float cursorY)
     auto &slot = b.slots[size_t(m_entityFx.selectedSlot)];
     if (m_entityFx.gizmo.IsDraggingRotation())
     {
+        if (m_entityFx.gizmoStartDirMode != qray::fx::EffectDirectionMode::Local &&
+            m_entityFx.gizmoStartDirMode != qray::fx::EffectDirectionMode::World)
+        {
+            return false;
+        }
         float newDir[3] = {};
-        if (m_entityFx.gizmo.ComputeDragDirectionWorld(CameraBasis().forward, cursorX, cursorY,
-                                                       newDir))
+        if (!m_entityFx.gizmo.ComputeDragDirectionWorld(CameraBasis().forward, cursorX, cursorY,
+                                                        newDir))
+        {
+            return false;
+        }
+        if (m_entityFx.gizmoStartDirMode == qray::fx::EffectDirectionMode::Local)
+        {
+            RotateEntityFxWorldToLocal(m_entityFx.gizmoStartRot, newDir, slot.direction);
+        }
+        else
         {
             std::copy_n(newDir, 3, slot.direction);
-            MarkEntityFxEdited(true);
-            return true;
         }
+        NormalizeDirEff(slot.direction);
+        MarkEntityFxEdited(true);
+        return true;
+    }
+
+    float deltaUnits[3] = {};
+    if (!m_entityFx.gizmo.ComputeDragTranslationWorld(cursorX, cursorY, deltaUnits))
+    {
+        return false;
+    }
+    const float scalePart = (std::fabs(b.scale) > 1e-4f) ? b.scale : 1.0f;
+    const float invDenom =
+        1.0f / (scalePart * m_entityFx.gizmoStartScale * kEditorUnitsPerMeter);
+    float deltaLocal[3] = {};
+    if (m_entityFx.gizmoStartOffsetSpace == qray::fx::EffectOffsetSpace::Local)
+    {
+        RotateEntityFxWorldToLocal(m_entityFx.gizmoStartRot, deltaUnits, deltaLocal);
+        deltaLocal[0] *= invDenom;
+        deltaLocal[1] *= invDenom;
+        deltaLocal[2] *= invDenom;
     }
     else
     {
-        float deltaUnits[3] = {};
-        if (m_entityFx.gizmo.ComputeDragTranslationWorld(cursorX, cursorY, deltaUnits))
-        {
-            const float scaleM = std::max(0.05f, b.scale) * kEditorUnitsPerMeter;
-            for (int a = 0; a < 3; ++a)
-            {
-                slot.offset[a] = m_entityFx.gizmoStartOffset[a] + deltaUnits[a] / scaleM;
-            }
-            MarkEntityFxEdited(true);
-            return true;
-        }
+        deltaLocal[0] = deltaUnits[0] * invDenom;
+        deltaLocal[1] = deltaUnits[1] * invDenom;
+        deltaLocal[2] = deltaUnits[2] * invDenom;
     }
-    return false;
+    for (int a = 0; a < 3; ++a)
+    {
+        slot.offset[a] = m_entityFx.gizmoStartOffset[a] + deltaLocal[a];
+    }
+    MarkEntityFxEdited(true);
+    return true;
 }
 
 bool EditorApp::UpdateEntityFxGizmoDragFromEvent(const EditorEvent &event)
@@ -2394,12 +2584,16 @@ void EditorApp::FinishEntityFxGizmoDrag(bool kept)
 
 void EditorApp::HandleEntityFxViewportMouseButton(const EditorEvent &event)
 {
-    if (!IsEntityFxPreviewActive() || m_ui.WantsMouse())
+    if (!IsEntityFxPreviewActive())
     {
         return;
     }
     if (event.button == 0 && event.down)
     {
+        if (m_ui.WantsMouse())
+        {
+            return;
+        }
         if (BeginEntityFxGizmoDrag(event))
         {
             m_entityFx.orbitPressWasClick = false;
@@ -2421,7 +2615,8 @@ void EditorApp::HandleEntityFxViewportMouseButton(const EditorEvent &event)
         else if (m_entityFx.orbitPressWasClick)
         {
             m_entityFx.orbitPressWasClick = false;
-            if (std::fabs(event.x - m_entityFx.orbitPressCursor[0]) < 3.0f &&
+            if (!m_ui.WantsMouse() &&
+                std::fabs(event.x - m_entityFx.orbitPressCursor[0]) < 3.0f &&
                 std::fabs(event.y - m_entityFx.orbitPressCursor[1]) < 3.0f)
             {
                 // Short click in viewport triggers preview event for quick inspection.
@@ -2448,9 +2643,17 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
         return;
     }
     const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
-    const float scaleUnits = std::max(0.05f, b.scale) * kEditorUnitsPerMeter;
-    const float basePos[3] = { m_entityFx.previewWorldCenter[0], m_entityFx.previewWorldCenter[1],
-                               m_entityFx.previewWorldCenter[2] };
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+    const float triadLen = ComputeScreenRelativeWorldUnits(cam, frame.entityOriginUnits, 18.0f);
+    const float tx[3] = { frame.entityOriginUnits[0] + triadLen, frame.entityOriginUnits[1],
+                          frame.entityOriginUnits[2] };
+    const float ty[3] = { frame.entityOriginUnits[0], frame.entityOriginUnits[1] + triadLen,
+                          frame.entityOriginUnits[2] };
+    const float tz[3] = { frame.entityOriginUnits[0], frame.entityOriginUnits[1],
+                          frame.entityOriginUnits[2] + triadLen };
+    DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, tx, IM_COL32(235, 84, 84, 210), 1.6f);
+    DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, ty, IM_COL32(84, 224, 96, 210), 1.6f);
+    DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, tz, IM_COL32(92, 152, 255, 210), 1.6f);
 
     for (size_t si = 0; si < b.slots.size(); ++si)
     {
@@ -2459,62 +2662,62 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
         {
             continue;
         }
-        const float origin[3] = {
-            basePos[0] + slot.offset[0] * scaleUnits,
-            basePos[1] + slot.offset[1] * scaleUnits,
-            basePos[2] + slot.offset[2] * scaleUnits,
-        };
+        const EntityFxSlotWorldPose slotPose =
+            ComputeEntityFxSlotWorldPose(frame, b, slot, m_entityFx.previewVelocity);
+        const float *origin = slotPose.originUnits;
         const bool sel = int32_t(si) == m_entityFx.selectedSlot;
         const ImU32 col = SlotTypeAccent(slot.type, true);
         const float thick = sel ? 2.4f : 1.4f;
-        DrawClippedSegFx(drawList, cam, basePos, origin, IM_COL32(190, 200, 220, 140), 1.2f);
-        const float dirLen = 22.0f;
+        DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, origin,
+                         IM_COL32(190, 200, 220, 140), 1.2f);
+        const float dirLen = ComputeScreenRelativeWorldUnits(cam, origin, 28.0f);
         const float tip[3] = {
-            origin[0] + slot.direction[0] * dirLen,
-            origin[1] + slot.direction[1] * dirLen,
-            origin[2] + slot.direction[2] * dirLen,
+            origin[0] + slotPose.dirWorld[0] * dirLen,
+            origin[1] + slotPose.dirWorld[1] * dirLen,
+            origin[2] + slotPose.dirWorld[2] * dirLen,
         };
         DrawClippedSegFx(drawList, cam, origin, tip, col, thick);
 
+        const float scaleUnits =
+            std::max(0.01f, b.scale * frame.visualScale * slot.scale) * kEditorUnitsPerMeter;
+        const Circle3DStyle style{ col, thick, 20 };
         if (slot.type == qray::fx::EffectSlotType::Distortion)
         {
-            const float rUnits = std::max(0.05f, slot.distortion.radius) * slot.scale * scaleUnits;
-            const float u[3] = { 1.0f, 0.0f, 0.0f };
-            const float v[3] = { 0.0f, 1.0f, 0.0f };
-            const Circle3DStyle style{ col, thick, 20 };
-            DrawCircle3DFx(drawList, cam, origin, u, v, rUnits, style);
-            const float top[3] = { origin[0], origin[1],
-                                   origin[2] +
-                                       slot.distortion.height * slot.scale * scaleUnits };
-            DrawCircle3DFx(drawList, cam, top, u, v, rUnits, style);
-            DrawClippedSegFx(drawList, cam, origin, top, col, thick);
+            if (slot.distortion.type == qray::fx::EffectDistortionType::HeatBox)
+            {
+                const float half[3] = {
+                    std::max(0.005f, slot.distortion.boxSize[0] * 0.5f) * scaleUnits,
+                    std::max(0.005f, slot.distortion.boxSize[1] * 0.5f) * scaleUnits,
+                    std::max(0.005f, slot.distortion.boxSize[2] * 0.5f) * scaleUnits,
+                };
+                DrawAxisAlignedBoxFx(drawList, cam, origin, half, style);
+            }
+            else
+            {
+                const float rUnits = std::max(0.005f, slot.distortion.radius) * scaleUnits;
+                const float hUnits = std::max(0.005f, slot.distortion.height) * scaleUnits;
+                DrawOrientedCylinderFx(drawList, cam, origin, slotPose.dirWorld, rUnits, hUnits,
+                                       style);
+            }
         }
         else if (slot.type == qray::fx::EffectSlotType::LightFlash)
         {
-            const float rUnits = std::max(0.03f, slot.light.radius) * slot.scale * scaleUnits;
-            const float u[3] = { 1.0f, 0.0f, 0.0f };
-            const float v[3] = { 0.0f, 1.0f, 0.0f };
-            const Circle3DStyle style{ col, thick, 14 };
-            DrawCircle3DFx(drawList, cam, origin, u, v, rUnits, style);
+            const float rUnits = std::max(0.005f, slot.light.radius) * scaleUnits;
+            DrawLightFlashWireframeFx(drawList, cam, origin, slotPose.dirWorld, slot.light, rUnits,
+                                      style);
         }
     }
 
     if (m_entityFx.selectedSlot >= 0 && size_t(m_entityFx.selectedSlot) < b.slots.size())
     {
         const qray::fx::EffectSlot &slot = b.slots[size_t(m_entityFx.selectedSlot)];
+        const EntityFxSlotWorldPose slotPose =
+            ComputeEntityFxSlotWorldPose(frame, b, slot, m_entityFx.previewVelocity);
         EditorGizmoPose pose;
-        for (int a = 0; a < 3; ++a)
-        {
-            pose.origin[a] = basePos[a] + slot.offset[a] * scaleUnits;
-        }
-        EditorTransformGizmo::BuildSpotBasis(true, slot.direction, pose.axes);
+        std::copy_n(slotPose.originUnits, 3, pose.origin);
+        std::memcpy(pose.axes, slotPose.axesWorld, sizeof(pose.axes));
         EditorGizmoConfig cfg;
-        cfg.arrowLength = 28.0f;
-        cfg.arcRadiusScale = 1.1f;
-        cfg.axisGrabPixels = 11.0f;
-        cfg.centerGrabPixels = 0.0f;
-        cfg.arcGrabPixels = 11.0f;
-        cfg.strokeThickness = 4.5f;
+        BuildEntityFxGizmoConfig(cam, pose.origin, slot, cfg);
         m_entityFx.gizmo.Draw(drawList, cam, pose, cfg);
     }
 }

@@ -24,6 +24,7 @@
 #include "EditorDecorations.h"
 #include "EditorDismember.h"
 #include "EditorDtalPipeline.h"
+#include "EditorEntityFxMath.h"
 #include "EditorFieldCatalog.h"
 #include "EditorGizmo.h"
 #include "EditorGui.h"
@@ -10930,6 +10931,194 @@ bool VerifyGizmoArcAndRingRotation(const EditorCameraBasis &cam, EditorTransform
     return true;
 }
 
+EditorCameraBasis MakeEntityFxTestCamera()
+{
+    EditorCameraBasis cam;
+    cam.origin[0] = 5.0f;
+    cam.origin[1] = -25.0f;
+    cam.origin[2] = 8.0f;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+    cam.tanHalfFovX = 1.0f;
+    cam.tanHalfFovY = 0.5625f;
+    cam.viewportWidth = 1280.0f;
+    cam.viewportHeight = 720.0f;
+    return cam;
+}
+
+bool VerifyEntityFxGizmoScreenRelative(const EditorCameraBasis &cam)
+{
+    const float viewHeights[3] = { 720.0f, 1080.0f, 2160.0f };
+    const float depths[3] = { 11.0f, 25.0f, 80.0f };
+    for (float vh : viewHeights)
+    {
+        EditorCameraBasis c = cam;
+        c.viewportHeight = vh;
+        c.viewportWidth = vh * (16.0f / 9.0f);
+        c.tanHalfFovX = c.tanHalfFovY * (c.viewportWidth / c.viewportHeight);
+        const float expectedPx = std::clamp(vh * 0.07f, 48.0f, 140.0f);
+        for (float depth : depths)
+        {
+            const float pt[3] = {
+                c.origin[0] + c.forward[0] * depth,
+                c.origin[1] + c.forward[1] * depth,
+                c.origin[2] + c.forward[2] * depth,
+            };
+            const float arrowLen = ComputeEntityFxGizmoArrowLength(c, pt);
+            const float tip[3] = {
+                pt[0] + c.right[0] * arrowLen,
+                pt[1] + c.right[1] * arrowLen,
+                pt[2] + c.right[2] * arrowLen,
+            };
+            float x0 = 0.0f;
+            float y0 = 0.0f;
+            float x1 = 0.0f;
+            float y1 = 0.0f;
+            if (!Check(EditorTransformGizmo::ProjectWorldPoint(c, pt, x0, y0) &&
+                           EditorTransformGizmo::ProjectWorldPoint(c, tip, x1, y1),
+                       "gizmo screen-relative points project"))
+            {
+                return false;
+            }
+            const float px = std::hypot(x1 - x0, y1 - y0);
+            if (!Check(Near(px, expectedPx, 0.5f),
+                       "gizmo arrow projects to viewport-relative pixel length"))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool VerifyEntityFxRuntimeMatchesPose(const EntityFxPreviewFrame &frame,
+                                      const qray::fx::EffectBinding &binding,
+                                      const qray::fx::EffectSlot &slot,
+                                      const EntityFxSlotWorldPose &slotPose)
+{
+    qray::fx::EntityEffectsDocument doc;
+    doc.bindings.push_back(binding);
+    doc.bindings[0].slots = { slot };
+    qray::fx::EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    rt.SetVisualScale(frame.visualScale);
+    rt.SeedRandom(11u);
+    qray::fx::EntityObservation obs = {};
+    obs.instanceId = 1;
+    obs.classname = "rocket";
+    for (int a = 0; a < 3; ++a)
+    {
+        obs.origin[a] = frame.entityOriginUnits[a] / kEditorUnitsPerMeter;
+        obs.forward[a] = frame.forward[a];
+        obs.left[a] = frame.left[a];
+        obs.up[a] = frame.up[a];
+        obs.surfaceNormal[a] = frame.forward[a];
+    }
+    obs.simulatedTravelMeters = 0.0f;
+    const float camMeters[3] = { 0, 0, 0 };
+    rt.Step(0.0, 0.016f, false, camMeters, &obs, 1);
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.CollectGpuEmitters(emitters, fields);
+    if (!Check(emitters.size() == 1u, "runtime emitted one preview GPU emitter"))
+    {
+        return false;
+    }
+    const QrParticleEmitterInfo &em = emitters[0];
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!Check(Near(em.burst.origin.data[a] * kEditorUnitsPerMeter, slotPose.originUnits[a],
+                        1e-2f),
+                   "runtime emitter origin matches gizmo/overlay slot pose") ||
+            !Check(Near(em.burst.direction.data[a], slotPose.dirWorld[a], 1e-3f),
+                   "runtime emitter direction matches gizmo/overlay slot dir"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyEntityFxPreviewCoordinateRoundTrip(const EditorCameraBasis &cam)
+{
+    float rot[3][3] = {};
+    ComputeEntityFxOrbitRotation(cam, 0.65f, 0.25f, rot);
+    const float frameCenter[3] = { 0.2f, -0.1f, 0.35f };
+    const float worldCenter[3] = { 8.0f, 2.0f, 10.0f };
+    const float motionOffset[3] = { 0.5f, 0.0f, -0.25f };
+    const float modelScale = 0.25f;
+    const EntityFxPreviewFrame frame =
+        BuildEntityFxPreviewFrame(worldCenter, modelScale, rot, frameCenter, motionOffset, true);
+    for (int a = 0; a < 3; ++a)
+    {
+        const float rotatedCenter = rot[a][0] * frameCenter[0] + rot[a][1] * frameCenter[1] +
+                                    rot[a][2] * frameCenter[2];
+        const float expected = worldCenter[a] + motionOffset[a] - modelScale * rotatedCenter;
+        if (!Check(Near(frame.entityOriginUnits[a], expected, 1e-4f),
+                   "entity origin removes rotated frame.center at visualScale"))
+        {
+            return false;
+        }
+    }
+
+    qray::fx::EffectBinding binding;
+    binding.name = "rocket_fx";
+    binding.matchType = qray::fx::EffectMatchType::Classname;
+    binding.match = "rocket";
+    binding.scale = 1.5f;
+    qray::fx::EffectSlot slot =
+        qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
+    slot.offset[0] = 0.4f;
+    slot.offset[1] = -0.3f;
+    slot.offset[2] = 0.2f;
+    slot.offsetSpace = qray::fx::EffectOffsetSpace::Local;
+    slot.direction[0] = 0.2f;
+    slot.direction[1] = 0.9f;
+    slot.direction[2] = -0.3f;
+    slot.directionMode = qray::fx::EffectDirectionMode::Local;
+
+    const EntityFxSlotWorldPose slotPose =
+        ComputeEntityFxSlotWorldPose(frame, binding, slot, nullptr);
+    if (!VerifyEntityFxRuntimeMatchesPose(frame, binding, slot, slotPose))
+    {
+        return false;
+    }
+
+    const float deltaWorld[3] = {
+        frame.forward[0] * 100.0f,
+        frame.forward[1] * 100.0f,
+        frame.forward[2] * 100.0f,
+    };
+    float deltaLocal[3] = {};
+    RotateEntityFxWorldToLocal(frame.rotation, deltaWorld, deltaLocal);
+    const float invDenom = 1.0f / (binding.scale * frame.visualScale * kEditorUnitsPerMeter);
+    qray::fx::EffectSlot moved = slot;
+    for (int a = 0; a < 3; ++a)
+    {
+        moved.offset[a] += deltaLocal[a] * invDenom;
+    }
+    const EntityFxSlotWorldPose movedPose =
+        ComputeEntityFxSlotWorldPose(frame, binding, moved, nullptr);
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!Check(Near(movedPose.originUnits[a],
+                        slotPose.originUnits[a] + 100.0f * frame.forward[a], 1e-3f),
+                   "local-space gizmo drag maps back to exact real-meter offset"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestEntityFxPreviewCoordinateBinding()
+{
+    const EditorCameraBasis cam = MakeEntityFxTestCamera();
+    return VerifyEntityFxGizmoScreenRelative(cam) &&
+           VerifyEntityFxPreviewCoordinateRoundTrip(cam);
+}
+
 bool TestSharedEditorTransformGizmo()
 {
     if (!VerifyGizmoBases())
@@ -12694,6 +12883,7 @@ int main()
         TestGlossMapMasksMetalnessBake,
         TestAiGeminiCloudClientAndConfig,
         TestUnifiedEffectsVfxModeTabsAndRouting,
+        TestEntityFxPreviewCoordinateBinding,
         TestEditorCosmicCirrusAndPlanetSettings,
         TestDecorationsLayerEndToEnd,
         TestUndoRedoHistory,

@@ -30,6 +30,7 @@
 #include "Assets.h"
 #include "EditorDismember.h"
 #include "EditorDecorations.h"
+#include "EditorEntityFxMath.h"
 #include "EditorGizmo.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
@@ -679,6 +680,7 @@ private:
     bool IsPreviewAutoRotateEnabled() const;
     bool IsLiveSyncPlayProcess() const;
     void AdvanceEntityFxPreview(float deltaSeconds);
+    EntityFxPreviewFrame ComputeEntityFxPreviewFrame() const;
     void StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &cam);
     void RefreshEntityFxPreviewEmitters();
     void TriggerEntityFxPreviewEvent();
@@ -1419,21 +1421,31 @@ private:
         bool previewCallbacksBound = false;
         float previewPrevOrigin[3] = {};
         bool previewHasPrevOrigin = false;
+        float previewSimulatedTravelMeters = -1.0f;
         float previewOrigin[3] = {};
         float previewVelocity[3] = {};
         float previewForward[3] = { 1.0f, 0.0f, 0.0f };
         float previewLeft[3] = { 0.0f, 1.0f, 0.0f };
         float previewUp[3] = { 0.0f, 0.0f, 1.0f };
         float previewWorldCenter[3] = {};
+        float previewEntityOriginUnits[3] = {};
+        float previewMotionOffsetUnits[3] = {};
         float previewScale = 1.0f;
+        float previewVisualScale = 1.0f;
         float previewRotation[3][3] = {};
         uint32_t previewCluster = 0;
 
         EditorTransformGizmo gizmo;
         float gizmoStartOffset[3] = {};
         float gizmoStartDirection[3] = { 1.0f, 0.0f, 0.0f };
-        float gizmoStartPos[3] = {};
-        float gizmoStartRot[3][3] = {};
+        float gizmoStartScale = 1.0f;
+        qray::fx::EffectOffsetSpace gizmoStartOffsetSpace = qray::fx::EffectOffsetSpace::Local;
+        qray::fx::EffectDirectionMode gizmoStartDirMode = qray::fx::EffectDirectionMode::Local;
+        float gizmoStartRot[3][3] = {
+            { 1.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+        };
         bool orbitPressWasClick = false;
         float orbitPressCursor[2] = {};
         uint64_t loggedLayout = 0;
