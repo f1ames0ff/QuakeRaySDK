@@ -70,16 +70,18 @@ constexpr bool IsEditorLightLocalGiTab(int32_t tab)
 enum class EditorEffectsTab : int32_t
 {
     Volumes = 0,
-    Emitters = 1,
-    Fields = 2,
-    Bursts = 3,
-    PostFx = 4,
-    Count = 5,
+    Entities = 1,
+    Emitters = 2,
+    Fields = 3,
+    Bursts = 4,
+    PostFx = 5,
+    Count = 6,
 };
 
 inline constexpr const char *kEditorEffectsTabLabels[static_cast<size_t>(EditorEffectsTab::Count)] = {
     "Volumes",
-    "Emitters",
+    "Entity",
+    "Emitter",
     "Fields",
     "Bursts",
     "Post-FX",
@@ -88,6 +90,11 @@ inline constexpr const char *kEditorEffectsTabLabels[static_cast<size_t>(EditorE
 constexpr bool IsEditorEffectsVolumeTab(int32_t tab)
 {
     return tab == static_cast<int32_t>(EditorEffectsTab::Volumes);
+}
+
+constexpr bool IsEditorEffectsEntityTab(int32_t tab)
+{
+    return tab == static_cast<int32_t>(EditorEffectsTab::Entities);
 }
 
 constexpr bool IsEditorEffectsParticleTab(int32_t tab)
@@ -99,7 +106,8 @@ constexpr bool IsEditorEffectsParticleTab(int32_t tab)
 
 constexpr bool HasEditorEffectsViewportOverlays(int32_t tab)
 {
-    return IsEditorEffectsVolumeTab(tab) || IsEditorEffectsParticleTab(tab);
+    return IsEditorEffectsVolumeTab(tab) || IsEditorEffectsEntityTab(tab) ||
+           IsEditorEffectsParticleTab(tab);
 }
 
 // Target mode and tab resolved from the CLI `--tab` argument.
@@ -160,6 +168,11 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "Render", EditorWorkspaceMode::Material, 3 },
         { "Effects", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
         { "Volumes", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
+        { "EffectsEntities", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
+        { "EntityFx", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
+        { "EntityEffects", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
+        { "Projectiles", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
+        { "EventBindings", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
         { "Emitters", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Emitters) },
         { "Fields", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Fields) },
         { "VectorFields", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Fields) },

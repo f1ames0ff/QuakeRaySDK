@@ -60,7 +60,8 @@ stays the only place the two spaces meet.
 The panel exposes tabs for `Scene` (frame stats, the selection, and the light
 authoring above), `Entities` (the map and custom light lists), `Render` (the
 global settings above plus cosmic/cirrus/planet sky controls), `Materials`,
-`Effects & VFX` (unified level effects and particle emitter authoring),
+`Effects & VFX` (unified level effects, entity/event FX bindings, particle emitter authoring,
+and user-editable effect templates in `qray.fx_recipes.yaml`),
 `Decorations` (`qray.models.yaml` prop placement), and `Physics` (dismemberment
 cut-plane authoring via `qray::dismember` and `qray.dismember.yaml`), backed by
 centralized localized inspector field names and tooltips (`EditorFieldCatalog`). The
@@ -359,6 +360,7 @@ layout:
     --materials C:\path\to\qray.materials.yaml `
     --lights C:\path\to\qray.lights.yaml `
     --models C:\path\to\qray.models.yaml `
+    --effects C:\path\to\qray.effects.yaml `
     --tab Entities `
     --max-frames 10
 ```
@@ -369,13 +371,15 @@ scene. `--lights` names the level document the same way, defaulting to
 `qray.lights.yaml` next to the scene, and its previous generation is copied to
 `qray.backup_lights.yaml` before a write. `--models` overrides the placed
 decorative models document (`qray.models.yaml` / `qray.backup_models.yaml` with
-`models:` per level). Both paths are logged on startup -
+`models:` per level), and `--effects` overrides the entity/event FX document
+(`qray.effects.yaml`, with built-in and user-editable recipes in
+`qray.fx_recipes.yaml` and Live Sync auto-save during Play Level). Both paths are logged on startup -
 `session: <path> read, <n> entries` and
 `session: <path> read, <n> lights for <level>` - which is also how a scripted
 session tells what the files already carried.
 
 `--tab` opens that tab on the first frame, so a scripted session does not have to
-click the tab bar. It takes the tab label, not a pixel position, because the tab
+click the tab bar (`--tab EntityFx` opens the Effects & VFX entity FX tab). It takes the tab label, not a pixel position, because the tab
 rectangles move with the panel; the panel logs them as `panel tabs:` on the
 first frame, next to the `light list rect:`, `panel rect:` and `style items:`
 lines that let a script find the widgets without reading pixels.

@@ -520,8 +520,21 @@ struct EditorPlayLevelRequest
     std::string materialsPath;
     std::string lightsPath;
     std::string modelsPath;
+    std::string effectsPath;
     std::string configPath;
     bool multiplayer = false;
+};
+
+struct EditorEffectCatalogEntry
+{
+    std::string displayName;
+    std::string category;
+    std::string matchKey;
+    uint8_t matchType = 0;
+    uint8_t section = 0;
+    std::string defaultEvent;
+    std::string previewModel;
+    std::string source;
 };
 
 struct EditorLaunchCommand
@@ -574,6 +587,8 @@ struct EditorFormatAdapter
                                    const EditorSceneLoadOptions &options) = nullptr;
 
     std::string (*findDefaultGameDir)() = nullptr;
+    void (*populateEffectCatalog)(const EditorAssetSource &assets, const EditorScene &scene,
+                                  std::vector<EditorEffectCatalogEntry> &outEntries) = nullptr;
 };
 
 void RegisterEditorFormatAdapter(const EditorFormatAdapter &adapter);

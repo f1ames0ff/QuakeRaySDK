@@ -2860,7 +2860,8 @@ bool EditorApp::HasUnsavedEditorChanges() const
 {
     return m_sceneLoaded &&
            (m_sessionDirty || !m_touchedMaterials.empty() || m_levelTouched ||
-            m_modelsTouched || HasUnsavedSystemSettings() || HasUnsavedDismemberChanges() ||
+            m_modelsTouched || HasUnsavedEffectsChanges() || HasUnsavedSystemSettings() ||
+            HasUnsavedDismemberChanges() ||
             (!m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint) ||
             (!m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint));
 }
@@ -2888,6 +2889,10 @@ void EditorApp::InitEditorSessionMode()
         else if (resolved.mode == EditorMode::Effects)
         {
             m_effectsTab = resolved.tabIndex;
+            if (IsEditorEffectsEntityTab(m_effectsTab))
+            {
+                EnsureEntityFxPreviewModel(m_previewModelPath);
+            }
         }
         else if (resolved.mode == EditorMode::Physics)
         {
@@ -2915,9 +2920,14 @@ void EditorApp::StartEditorMode(EditorMode mode)
     FinishParticleGizmoDrag(false);
     FinishPhysicsGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
+    FinishEntityFxGizmoDrag(false);
     if (mode == EditorMode::Physics)
     {
         EnsurePhysicsPreviewReady();
+    }
+    else if (mode == EditorMode::Effects && IsEditorEffectsEntityTab(m_effectsTab))
+    {
+        EnsureEntityFxPreviewModel(m_previewModelPath);
     }
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
@@ -3018,9 +3028,7 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     {
         return true;
     }
-    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-        m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-        m_decorGizmoDragging || m_decorGrabDragging)
+    if (HasActiveGizmoDrag())
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
@@ -3028,6 +3036,7 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
         FinishLocalVolumeGizmoDrag(false);
         FinishParticleGizmoDrag(false);
         FinishPhysicsGizmoDrag(false);
+        FinishEntityFxGizmoDrag(false);
         FinishDecorationGizmoDrag(false);
         FinishDecorationGrab(false);
     }

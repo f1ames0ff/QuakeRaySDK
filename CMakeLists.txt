@@ -378,6 +378,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_sprite_effects_tests COMMAND qray_sprite_effects_tests)
     set_tests_properties(qray_sprite_effects_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_entity_effects_tests Tests/EntityEffectsTests.cpp)
+    target_compile_features(qray_entity_effects_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_entity_effects_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_entity_effects_tests PRIVATE Include)
+    add_test(NAME qray_entity_effects_tests COMMAND qray_entity_effects_tests)
+    set_tests_properties(qray_entity_effects_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
     target_compile_features(qray_subsurface_tests PRIVATE cxx_std_20)
@@ -1556,7 +1563,7 @@ if(WIN32)
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
-        Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h Include/qray/entity_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
@@ -1576,7 +1583,7 @@ else()
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
-        Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h Include/qray/entity_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_HEADERS_ROOT}/api/include")
         install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"

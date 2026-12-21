@@ -60,6 +60,7 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
         { prev.levelEffects != next.levelEffects ||
               prev.hasSavedEffects != next.hasSavedEffects,
           "Effects" },
+        { prev.entityEffects != next.entityEffects, "Entity FX" },
         { prev.particleEmitters != next.particleEmitters || prev.vectorFields != next.vectorFields,
           "Particles" },
         { prev.localLightVolumes != next.localLightVolumes ||
@@ -68,7 +69,7 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
         { SkyOrSettingsDiffer(prev, next), "Sky & Settings" },
     };
 
-    const char *matches[7] = {};
+    const char *matches[8] = {};
     size_t matchCount = 0;
 
     for (const CategoryCheck &check : checks)

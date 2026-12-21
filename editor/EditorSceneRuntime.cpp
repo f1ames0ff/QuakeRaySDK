@@ -2216,6 +2216,13 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
             return lastResult;
         }
     }
+
+    const QrResult fxLightResult = entityEffectsRuntime.SubmitLights(instance);
+    if (fxLightResult != QR_SUCCESS)
+    {
+        EmitLog(log, "entity fx lights: " + std::string(qrGetResultDescription(fxLightResult)));
+        return fxLightResult;
+    }
     return lastResult;
 }
 
@@ -2445,6 +2452,7 @@ QrResult EditorSceneRuntime::UploadDistortions(
     {
         primitives.insert(primitives.end(), extraPrimitives->begin(), extraPrimitives->end());
     }
+    entityEffectsRuntime.CollectDistortions(primitives);
     if (primitives.empty())
     {
         return QR_SUCCESS;
@@ -3677,6 +3685,117 @@ void EditorSceneRuntime::StepAndUploadLevelEffects(QrInstance instance, const fl
     }
 }
 
+void EditorSceneRuntime::SyncEntityEffectsCallbacks()
+{
+    if (entityEffectsCallbacksBound)
+    {
+        return;
+    }
+    qray::fx::EntityEffectHostCallbacks cb;
+    cb.pointInSolid = EditorPointInSolidMeters;
+    cb.clusterAt = EditorClusterAtMeters;
+    cb.user = this;
+    entityEffectsRuntime.SetHostCallbacks(cb);
+    entityEffectsCallbacksBound = true;
+}
+
+void EditorSceneRuntime::ConfigureEntityEffectsWatchPaths(const std::string &activePath,
+                                                          const std::string &basePath)
+{
+    SyncEntityEffectsCallbacks();
+    std::vector<std::string> paths;
+    if (!basePath.empty())
+    {
+        paths.push_back(basePath);
+    }
+    if (!activePath.empty() && activePath != basePath)
+    {
+        paths.push_back(activePath);
+    }
+    entityEffectsRuntime.SetWatchPaths(std::move(paths));
+    if (!paths.empty())
+    {
+        entityEffectsRuntime.ReloadNow(nullptr);
+    }
+    else
+    {
+        entityEffectsRuntime.SetDocument({});
+    }
+}
+
+bool EditorSceneRuntime::PollEntityEffectsHotReload(double nowSeconds, float intervalSeconds,
+                                                    std::string *outSummary)
+{
+    SyncEntityEffectsCallbacks();
+    return entityEffectsRuntime.PollHotReload(nowSeconds, intervalSeconds, outSummary);
+}
+
+bool EditorSceneRuntime::ReloadEntityEffectsNow(std::string *outSummary)
+{
+    SyncEntityEffectsCallbacks();
+    return entityEffectsRuntime.ReloadNow(outSummary);
+}
+
+void EditorSceneRuntime::StepEntityEffects(QrInstance instance, const float cameraUnits[3],
+                                           float deltaSeconds,
+                                           const qray::fx::EntityObservation *entities,
+                                           size_t entityCount)
+{
+    SyncEntityEffectsCallbacks();
+    const float dt = std::clamp(deltaSeconds, 0.0f, 0.1f);
+    entityEffectsSimTime += double(dt);
+    const float camMeters[3] = {
+        cameraUnits ? cameraUnits[0] / kEditorUnitsPerMeter : 0.0f,
+        cameraUnits ? cameraUnits[1] / kEditorUnitsPerMeter : 0.0f,
+        cameraUnits ? cameraUnits[2] / kEditorUnitsPerMeter : 0.0f,
+    };
+    entityEffectsRuntime.Step(entityEffectsSimTime, dt, false, camMeters, entities, entityCount);
+    if (instance != nullptr)
+    {
+        entityEffectsRuntime.SubmitSmoke(instance);
+        entityEffectsRuntime.SubmitBursts(instance);
+    }
+}
+
+bool EditorSceneRuntime::HasActiveEntityEffectsForUpload() const
+{
+    return entityEffectsRuntime.HasActiveBindings() || entityEffectsRuntime.ActiveEmitters() > 0u ||
+           !extraPreviewEmitters.empty() || !extraPreviewVectorFields.empty();
+}
+
+void EditorSceneRuntime::AppendEntityEffectEmitters(
+    std::vector<QrParticleEmitterInfo> &gpuEmitters,
+    std::vector<QrVectorFieldVolume> &fxVolumes) const
+{
+    std::vector<QrParticleEmitterInfo> fxEmitters;
+    levelEffectsRuntime.CollectGpu(fxEmitters, fxVolumes);
+    for (const QrParticleEmitterInfo &e : fxEmitters)
+    {
+        if (gpuEmitters.size() >= qray::fx::kMaxGpuEmitters)
+        {
+            break;
+        }
+        gpuEmitters.push_back(e);
+    }
+    entityEffectsRuntime.CollectGpuEmitters(gpuEmitters, fxVolumes, qray::fx::kMaxGpuEmitters);
+    for (const QrParticleEmitterInfo &e : extraPreviewEmitters)
+    {
+        if (gpuEmitters.size() >= qray::fx::kMaxGpuEmitters)
+        {
+            break;
+        }
+        gpuEmitters.push_back(e);
+    }
+    for (const QrVectorFieldVolume &vf : extraPreviewVectorFields)
+    {
+        if (fxVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+        {
+            break;
+        }
+        fxVolumes.push_back(vf);
+    }
+}
+
 void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                                bool force, const EditorRuntimeLogFn &log)
 {
@@ -3692,7 +3811,7 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
         UploadMediumVolumes(instance, nullptr, log);
     }
 
-    if (!force && !particlesDirty)
+    if (!force && !particlesDirty && !HasActiveEntityEffectsForUpload())
     {
         return;
     }
@@ -3708,20 +3827,12 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
         }
     }
 
-    std::vector<QrParticleEmitterInfo> fxEmitters;
     std::vector<QrVectorFieldVolume> fxVolumes;
-    levelEffectsRuntime.CollectGpu(fxEmitters, fxVolumes);
-    for (const QrParticleEmitterInfo &e : fxEmitters)
-    {
-        if (gpuEmitters.size() >= qray::fx::kMaxGpuEmitters)
-        {
-            break;
-        }
-        gpuEmitters.push_back(e);
-    }
+    AppendEntityEffectEmitters(gpuEmitters, fxVolumes);
 
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
                              gpuEmitters.empty() ? nullptr : gpuEmitters.data());
+    entityEffectsRuntime.SubmitBursts(instance);
 
     UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, &fxVolumes,
                                   log);
@@ -3885,6 +3996,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     levelEffectsRuntime.SetCustomEmitters({});
     levelEffectsRuntime.SetTables({}, {}, {});
     levelEffectsRuntime.Reset();
+    entityEffectsRuntime.Reset();
+    entityEffectsSimTime = 0.0;
     particleEmitters.clear();
     vectorFields.clear();
     particlesDirty = true;

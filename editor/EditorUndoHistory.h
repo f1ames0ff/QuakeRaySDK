@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include <qray/entity_effects.h>
+
 #include "EditorDecorations.h"
 #include "EditorMaterial.h"
 #include "EditorParticles.h"
@@ -42,6 +44,8 @@ struct EditorUndoSelection
     int32_t selectedCustomLight = -1;
     std::vector<int32_t> selectedCustomLights;
     int32_t selectedEffect = -1;
+    int32_t selectedEntityFxBinding = -1;
+    int32_t selectedEntityFxSlot = -1;
     int32_t selectedParticleEmitter = -1;
     int32_t selectedVectorField = -1;
     int32_t selectedDecoration = -1;
@@ -62,6 +66,7 @@ struct EditorUndoState
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
     std::vector<EditorLevelEffect> levelEffects;
     bool hasSavedEffects = false;
+    std::vector<qray::fx::EffectBinding> entityEffects;
     std::vector<EditorParticleEmitterDef> particleEmitters;
     std::vector<EditorVectorFieldDef> vectorFields;
     std::vector<EditorModelDecoration> decorations;

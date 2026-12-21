@@ -800,7 +800,7 @@ std::vector<float> ComputeTabMinWidths(const char *const *labels, int32_t count)
         const float textW =
             (labels != nullptr && labels[i] != nullptr) ? ImGui::CalcTextSize(labels[i], nullptr, true).x : 0.0f;
         widths[static_cast<size_t>(i)] =
-            std::max(minW, textW + style.FramePadding.x * 2.0f + Scaled(4.0f));
+            std::max(minW, textW + style.FramePadding.x * 2.0f);
     }
     return widths;
 }

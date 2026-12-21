@@ -9036,6 +9036,13 @@ bool VerifyInitialTabRoutingCases()
     static constexpr RoutingExpectation kCases[] = {
         { "Effects", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
         { "volumes", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "EffectsEntities", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EntityFx", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "entityfx", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EntityEffects", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "Projectiles", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EventBindings", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "Entities", 2, EditorWorkspaceMode::Material, true },
         { "Emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
         { "emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
         { "Fields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
@@ -9089,19 +9096,24 @@ bool VerifyEffectsTabPredicates()
     for (int32_t tab = 0; tab < int32_t(EditorEffectsTab::Count); ++tab)
     {
         const bool isVol = IsEditorEffectsVolumeTab(tab);
+        const bool isEnt = IsEditorEffectsEntityTab(tab);
         const bool isPart = IsEditorEffectsParticleTab(tab);
         const bool hasOverlay = HasEditorEffectsViewportOverlays(tab);
-        if (!Check(!(isVol && isPart), "effects tab cannot be both volume and particle"))
+        if (!Check(!(isVol && isPart), "effects tab cannot be both volume and particle") ||
+            !Check(!(isEnt && isVol) && !(isEnt && isPart),
+                   "effects entity tab cannot also be volume or particle"))
         {
             return false;
         }
         const auto tabEnum = static_cast<EditorEffectsTab>(tab);
         const bool expectVol = (tabEnum == EditorEffectsTab::Volumes);
+        const bool expectEnt = (tabEnum == EditorEffectsTab::Entities);
         const bool expectPart = (tabEnum == EditorEffectsTab::Emitters ||
                                  tabEnum == EditorEffectsTab::Fields ||
                                  tabEnum == EditorEffectsTab::Bursts);
         const bool expectOverlay = (tabEnum != EditorEffectsTab::PostFx);
-        if (!Check(isVol == expectVol && isPart == expectPart && hasOverlay == expectOverlay,
+        if (!Check(isVol == expectVol && isEnt == expectEnt && isPart == expectPart &&
+                       hasOverlay == expectOverlay,
                    "unified Effects & VFX tab predicate mismatch"))
         {
             return false;
@@ -10299,7 +10311,12 @@ bool TestDismemberYamlRoundTrip()
     const EditorSessionPaths sp = BuildEditorSessionPaths("", "", "/tmp/quake/id1/maps/e1m1.bsp");
     if (!Check(sp.dismember == "/tmp/quake/id1/maps/qray.dismember.yaml", "dismember session path") ||
         !Check(sp.dismemberBackup == "/tmp/quake/id1/maps/qray.backup_dismember.yaml",
-               "dismember backup path"))
+               "dismember backup path") ||
+        !Check(sp.effects == "/tmp/quake/id1/maps/qray.effects.yaml", "entity effects session path") ||
+        !Check(sp.effectsBackup == "/tmp/quake/id1/maps/qray.backup_effects.yaml",
+               "entity effects backup path") ||
+        !Check(sp.fxRecipes == "/tmp/quake/id1/maps/qray.fx_recipes.yaml",
+               "fx recipes session path"))
     {
         return false;
     }

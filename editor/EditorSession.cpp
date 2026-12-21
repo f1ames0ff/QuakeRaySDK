@@ -3409,59 +3409,59 @@ bool ReadFileText(const std::string &path, std::string &text)
 
 } // namespace
 
+namespace
+{
+
+std::string SessionPathInDir(const std::string &dir, const char *fileName)
+{
+    return dir.empty() ? std::string(fileName) : dir + "/" + fileName;
+}
+
+std::string SessionDirOrDot(const std::string &dir)
+{
+    return dir.empty() ? std::string(".") : dir;
+}
+
+std::string SessionPathOverrideOrDir(const std::string &overridePath, const std::string &dir,
+                                     const char *fileName)
+{
+    return overridePath.empty() ? SessionPathInDir(dir, fileName) : overridePath;
+}
+
+} // namespace
+
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
                                            const std::string &scenePath,
-                                           const std::string &modelsOverride)
+                                           const std::string &modelsOverride,
+                                           const std::string &effectsOverride)
 {
     EditorSessionPaths paths;
     const std::string sceneDirectory = EditorDirectoryOf(scenePath);
 
-    if (!materialsOverride.empty())
-    {
-        paths.materials = materialsOverride;
-    }
-    else
-    {
-        paths.materials = sceneDirectory.empty() ? "qray.materials.yaml"
-                                                 : sceneDirectory + "/qray.materials.yaml";
-    }
-
-    if (!lightsOverride.empty())
-    {
-        paths.lights = lightsOverride;
-    }
-    else
-    {
-        paths.lights = sceneDirectory.empty() ? "qray.lights.yaml"
-                                              : sceneDirectory + "/qray.lights.yaml";
-    }
-
-    if (!modelsOverride.empty())
-    {
-        paths.models = modelsOverride;
-    }
-    else
-    {
-        paths.models = sceneDirectory.empty() ? "qray.models.yaml"
-                                              : sceneDirectory + "/qray.models.yaml";
-    }
+    paths.materials =
+        SessionPathOverrideOrDir(materialsOverride, sceneDirectory, "qray.materials.yaml");
+    paths.lights = SessionPathOverrideOrDir(lightsOverride, sceneDirectory, "qray.lights.yaml");
+    paths.models = SessionPathOverrideOrDir(modelsOverride, sceneDirectory, "qray.models.yaml");
 
     const std::string materialsDirectory = EditorDirectoryOf(paths.materials);
-    paths.materialsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
-                            "/qray.backup_materials.yaml";
-    paths.dismember = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
-                      "/qray.dismember.yaml";
-    paths.dismemberBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
-                            "/qray.backup_dismember.yaml";
+    const std::string materialsDirDot = SessionDirOrDot(materialsDirectory);
+    paths.materialsBackup = materialsDirDot + "/qray.backup_materials.yaml";
+    paths.dismember = materialsDirDot + "/qray.dismember.yaml";
+    paths.dismemberBackup = materialsDirDot + "/qray.backup_dismember.yaml";
 
-    const std::string lightsDirectory = EditorDirectoryOf(paths.lights);
-    paths.lightsBackup = (lightsDirectory.empty() ? std::string(".") : lightsDirectory) +
-                         "/qray.backup_lights.yaml";
+    paths.effects =
+        SessionPathOverrideOrDir(effectsOverride, materialsDirectory, "qray.effects.yaml");
+    const std::string effectsDirectory = SessionDirOrDot(EditorDirectoryOf(paths.effects));
+    paths.effectsBackup = effectsDirectory + "/qray.backup_effects.yaml";
+    paths.fxRecipes = effectsDirectory + "/qray.fx_recipes.yaml";
+    paths.fxRecipesBackup = effectsDirectory + "/qray.backup_fx_recipes.yaml";
 
-    const std::string modelsDirectory = EditorDirectoryOf(paths.models);
-    paths.modelsBackup = (modelsDirectory.empty() ? std::string(".") : modelsDirectory) +
-                         "/qray.backup_models.yaml";
+    const std::string lightsDirectory = SessionDirOrDot(EditorDirectoryOf(paths.lights));
+    paths.lightsBackup = lightsDirectory + "/qray.backup_lights.yaml";
+
+    const std::string modelsDirectory = SessionDirOrDot(EditorDirectoryOf(paths.models));
+    paths.modelsBackup = modelsDirectory + "/qray.backup_models.yaml";
 
     paths.level = LevelKeyOf(scenePath);
     return paths;
