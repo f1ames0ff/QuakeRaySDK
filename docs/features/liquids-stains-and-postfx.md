@@ -125,6 +125,7 @@ drawInfo.postEffectParams.pScreenDrops = nullptr; // Legacy: MUST stay nullptr!
 ## 6. Reference Host Files & Cross-Engine Notes
 
 - **Reference host (Quake / id Tech 1):** See `Quake/view.c`, `Quake/r_fluid_fx.c`, `Quake/r_gpu_part.c`, `Quake/rt_distortions.c`, `Quake/rt_effects.c`, and `Quake/menu.c`, plus `tests/rt_effects_defaults_tests.c` and `tests/rt_effects_config_tests.cpp`.
+- **Tuned adaptation examples:** [../examples/blood-and-surface-stains.md](../examples/blood-and-surface-stains.md) (liquid blood, shatter droplets, underwater blood clouds, sparse-tile surface stains) and [../examples/combat-vfx-smoke-and-distortions.md](../examples/combat-vfx-smoke-and-distortions.md) (distortions and interactive liquid splashes).
 - **Cross-engine adaptations:**
   - Hook engine player/entity movement water-level transitions (`waterlevel` `0 <-> 1/2/3`, `CONTENTS_WATER` / `CONTENTS_SLIME` / `CONTENTS_LAVA`) so `qrSpawnLiquidSplash`, `qrAddLiquidWaveImpulse`, `typeOfMediaAroundCamera`, and `QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT` (for lava) stay consistent across single-player, multiplayer, and demos.
 

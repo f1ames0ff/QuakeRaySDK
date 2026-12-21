@@ -44,6 +44,11 @@ subsystem.
 | [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) | Checklist 10 (`PHYS-00`..`PHYS-13`): `.qrig`/MD5 rigs, Jolt ragdolls, water/glass world filtering, kinematic crushing, 3-way kill planner, severed caps, corpse hits/blasts, wall-pins. |
 | [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) | Checklist 11 (`ED-01`..`ED-11`): Shared `EditorSceneRuntime` (12 modules), `EditorFormatAdapter` (`extraMapExtensions`, `populateMaterialDefaults`), 5 YAML files, `Play Level` VRAM release, AI worker. |
 | [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) | Checklist 12 (`PROF-01`..`PROF-10`): `qray::profiler`, 6-tab `qray::profiler_overlay`, lock-free worker timings, async transactions, canonical CSV/benchmark dumps. |
+| [examples/README.md](examples/README.md) | Reference Host Adaptation Examples (QuakeRay / id Tech 1): concrete metric sizing, upload order, and porting pitfalls. |
+| [examples/ragdoll-and-dismemberment.md](examples/ragdoll-and-dismemberment.md) | Example tuning and wiring for Jolt ragdolls, dismemberment, wall-pinning, corpse hits, and blasts. |
+| [examples/weapon-impacts-and-decals.md](examples/weapon-impacts-and-decals.md) | Example G-Buffer decal matrices, procedural palettes, explosion blasts, lightning sweeps, pinned 3D nails, and impact bursts. |
+| [examples/blood-and-surface-stains.md](examples/blood-and-surface-stains.md) | Example dual-layer liquid blood, shatter droplets, underwater blood clouds, and sparse-tile GPU surface stains. |
+| [examples/combat-vfx-smoke-and-distortions.md](examples/combat-vfx-smoke-and-distortions.md) | Example explosions, volumetric smoke, barrel heat, world distortions, liquid splashes, and combat event matrix. |
 | [host-feature-matrix.md](host-feature-matrix.md) | Master Host Audit Scorecard & fast feature-to-header index. |
 | [embedding.md](embedding.md) | First C/C++ integration walkthrough and lifecycle overview. |
 | [api.md](api.md) | Public function catalogue, state lifetime, synchronization and error rules. |

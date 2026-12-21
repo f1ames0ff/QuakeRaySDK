@@ -1794,6 +1794,7 @@ install(FILES
 )
 install(DIRECTORY
     docs/features
+    docs/examples
     docs/media
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )

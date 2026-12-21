@@ -1,6 +1,6 @@
 # QuakeRaySDK Integration Guide for Agents
 
-> **See also:** [AGENTS.md](../AGENTS.md) | [docs/README.md](README.md) | [host-feature-matrix.md](host-feature-matrix.md) | [embedding.md](embedding.md) | [api.md](api.md) | [spatial-contract.md](spatial-contract.md) | [host-contract.md](host-contract.md) | [gpu-context.md](gpu-context.md)
+> **See also:** [AGENTS.md](../AGENTS.md) | [docs/README.md](README.md) | [examples/README.md](examples/README.md) | [host-feature-matrix.md](host-feature-matrix.md) | [embedding.md](embedding.md) | [api.md](api.md) | [spatial-contract.md](spatial-contract.md) | [host-contract.md](host-contract.md) | [gpu-context.md](gpu-context.md)
 
 This playbook is the master router and execution protocol for integrating or auditing `QuakeRaySDK` (`0.94.0`, `QR_API_VERSION 1.12.0000`) in any host engine (Quake / id Tech 1, Quake II / id Tech 2, Half-Life / GoldSrc, Quake III / id Tech 3, RtCW / Jedi Knight, Doom 3 / id Tech 4, or custom C/C++20 engines).
 

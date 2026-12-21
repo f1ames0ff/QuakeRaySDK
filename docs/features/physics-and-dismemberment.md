@@ -165,6 +165,7 @@ if (IsQrayPhysicsEnabled() && frameDt > 0.0f && !isGamePaused)
 ## 6. Reference Host Files & Cross-Engine Notes
 
 - **Reference host (Quake / id Tech 1):** See `Quake/sv_gibs.c`, `Quake/qr_physics_host.c`, `Quake/qr_monster_rules.c`, `Quake/r_alias.c`, `Quake/r_pinned_nails.c`, `tests/physics_world_tests.cpp`, and `tests/rig_loader_tests.cpp`.
+- **Tuned adaptation example:** [../examples/ragdoll-and-dismemberment.md](../examples/ragdoll-and-dismemberment.md) (exact callbacks, Jolt constants, mass tiers, queue drains, and corpse interaction).
 - **Cross-engine adaptations:**
   - **id Tech 4 (Doom 3 + Resurrection of Evil):** Wire **both** `neo/game` and `neo/d3xp`; exclude `CONTENTS_WATER` / translucent glass / shadow hulls from `QR_PhysicsCore_SetWorldMesh`; sync `idDoor` / `idPlat` / `idMover` brushes via `QR_PhysicsCore_SyncKinematicBrushes`; capture pre-death live MD5 pose + previous frame entity matrix + accumulated shotgun pellet impulse + Berserk flag (`has_quad`); replace zero-stub `idAF::ApplyImpulse` with full `QR_PhysicsCore_ApplyHitRay` (`allow_dismember = 1`) and hook `RadiusDamage` to `QR_PhysicsCore_ApplyExplosionEx`; guard `QR_PhysicsCore_GetRagdollPartWorldPos` head attachment under `r_qrayPhysics`.
 

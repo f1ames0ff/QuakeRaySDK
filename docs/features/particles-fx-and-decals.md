@@ -154,6 +154,7 @@ qrUploadRasterizedGeometry(instance, &litPart, nullptr, nullptr);
 ## 6. Reference Host Files & Cross-Engine Notes
 
 - **Reference host (Quake / id Tech 1):** See `Quake/r_gpu_part.c`, `Quake/r_smoke.c`, `Quake/r_part.c`, `Quake/rt_distortions.c`, `Quake/cl_tent.c`, and `Quake/rt_effects_bridge.cpp`.
+- **Tuned adaptation examples:** [../examples/weapon-impacts-and-decals.md](../examples/weapon-impacts-and-decals.md) (decals, pinned 3D nails, impact bursts) and [../examples/combat-vfx-smoke-and-distortions.md](../examples/combat-vfx-smoke-and-distortions.md) (explosions, volumetric smoke, barrel heat, distortions, combat matrix).
 - **Cross-engine adaptations:**
   - **id Tech 3 / RtCW / id Tech 4:** Route `RT_SPRITE`, `RT_RAIL_CORE`, `RT_LIGHTNING`, and particle stages exclusively through `qrUploadRasterizedGeometry` / `qrSpawnParticleBurst`; strip `markShadow` blob decals; extract liquid brush/area volumes into `qrSetMediumVolumes` so underwater gunfire and sparks behave and refract physically.
 
