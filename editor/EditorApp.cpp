@@ -8896,6 +8896,19 @@ static bool EditorMaterialHasAuthoredLightSettings(const EditorMaterialParams &m
             material.lightStyles || material.lightFocus > 0.0f || material.lightProjector);
 }
 
+static bool DrawParallaxModeCombo(EditorMaterialParams &material)
+{
+    static constexpr const char *kParallaxModeItems[] = { "emboss", "bevel" };
+    int parallaxModeIdx = (material.parallaxMode == EditorParallaxMode::Bevel) ? 1 : 0;
+    if (!ImGui::Combo("Parallax mode##surf", &parallaxModeIdx, kParallaxModeItems, 2))
+    {
+        return false;
+    }
+    material.parallaxMode =
+        (parallaxModeIdx == 1) ? EditorParallaxMode::Bevel : EditorParallaxMode::Emboss;
+    return true;
+}
+
 void EditorApp::DrawMaterials()
 {
     ImGui::Separator();
@@ -9116,6 +9129,7 @@ void EditorApp::DrawMaterials()
             LogRect("material bump scale");
             changed |= ImGui::SliderFloat("Parallax scale##surf", &material.parallaxScale, 0.0f,
                                           0.15f, "%.3f");
+            changed |= DrawParallaxModeCombo(material);
             changed |= ImGui::Checkbox("Metalness from normal alpha##surf",
                                        &material.metalnessFromNormalAlpha);
 

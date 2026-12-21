@@ -884,6 +884,10 @@ void AppendOwnedTextureAndBumpValues(
     {
         append("parallax_scale", FormatFloat(params.parallaxScale));
     }
+    if (params.parallaxMode == EditorParallaxMode::Bevel)
+    {
+        append("parallax_mode", "bevel");
+    }
 }
 
 void AppendOwnedMaterialLightValues(const EditorMaterialParams &params,
@@ -3441,6 +3445,7 @@ bool IsEmittedMaterialKey(std::string_view key,
         "texture_offset_v",
         "bump_scale",
         "parallax_scale",
+        "parallax_mode",
         "roughness_override",
         "metalness_factor",
         "metalness_from_normal_alpha",
@@ -3822,6 +3827,19 @@ size_t InferMaterialKeyIndent(const std::vector<TextLine> &lines, const std::str
     return keyIndent;
 }
 
+void ApplyMaterialParallaxModeKey(std::string_view value, EditorMaterialParams &params)
+{
+    const std::string mode = Lowercase(TextOf(value));
+    if (mode == "bevel" || mode == "inward")
+    {
+        params.parallaxMode = EditorParallaxMode::Bevel;
+    }
+    else if (mode == "emboss" || mode == "outward")
+    {
+        params.parallaxMode = EditorParallaxMode::Emboss;
+    }
+}
+
 bool ApplyMaterialTextureAndBumpKey(std::string_view key, std::string_view value,
                                     EditorMaterialParams &params)
 {
@@ -3883,6 +3901,11 @@ bool ApplyMaterialTextureAndBumpKey(std::string_view key, std::string_view value
     if (key == "parallax_scale")
     {
         params.parallaxScale = FloatOf(value, params.parallaxScale);
+        return true;
+    }
+    if (key == "parallax_mode")
+    {
+        ApplyMaterialParallaxModeKey(value, params);
         return true;
     }
     return false;

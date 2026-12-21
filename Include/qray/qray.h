@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.94.1"
+#define QR_SDK_VERSION "0.94.2"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -474,7 +474,9 @@ typedef struct QrGeometryUploadInfo
              glassThickness in meters.
            * For non-glass, non-water, non-subsurface geometry with a layer-0
              normal map bound and no layer-2 albedo texture: data[2] is the
-             Relief POM parallax_scale (clamped to [0.0, 0.25]). */
+             Relief POM parallax_scale (clamped to [0.0, 0.25]) and data[3]
+             selects the displacement mode (0.0 = emboss/outward default,
+             > 0.5 = bevel/inward). */
 
     float                           texCoordScale[2];
     float                           texCoordOffset[2];

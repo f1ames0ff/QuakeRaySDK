@@ -63,6 +63,8 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "material.bump_scale", "Bump Scale", "Normal map strength multiplier." },
     { "material.parallax_scale", "Parallax Scale",
       "Parallax occlusion depth scale (requires a Height Map)." },
+    { "material.parallax_mode", "Parallax Mode",
+      "Emboss protrudes relief outward (default); Bevel recesses relief inward." },
     { "material.stage_frame", "Stage Frame",
       "Inspect individual animation frames of the selected shader stage." },
 

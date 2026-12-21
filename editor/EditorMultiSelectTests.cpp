@@ -4832,7 +4832,15 @@ bool VerifyParallaxUploadAndYaml(const EditorMaterialParams &withNormals)
 {
     QrGeometryUploadInfo upOpaque = {};
     ApplyEditorMaterial(withNormals, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upOpaque);
-    const bool okUpOpaque = Near(upOpaque.layerColors[2].data[2], 0.05f, 1e-5f);
+    const bool okUpOpaque = Near(upOpaque.layerColors[2].data[2], 0.05f, 1e-5f) &&
+                            Near(upOpaque.layerColors[2].data[3], 0.0f, 1e-5f);
+
+    EditorMaterialParams bevelMat = withNormals;
+    bevelMat.parallaxMode = EditorParallaxMode::Bevel;
+    QrGeometryUploadInfo upBevel = {};
+    ApplyEditorMaterial(bevelMat, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upBevel);
+    const bool okUpBevel = Near(upBevel.layerColors[2].data[2], 0.05f, 1e-5f) &&
+                           Near(upBevel.layerColors[2].data[3], 1.0f, 1e-5f);
 
     EditorMaterialParams glassMat = withNormals;
     glassMat.type = EditorMaterialType::Glass;
@@ -4855,15 +4863,22 @@ bool VerifyParallaxUploadAndYaml(const EditorMaterialParams &withNormals)
     EditorMaterialEntry entry;
     entry.name = "textures/base_wall/test_pom";
     entry.params = withNormals;
+    EditorMaterialEntry bevelEntry;
+    bevelEntry.name = "textures/base_wall/test_pom_bevel";
+    bevelEntry.params = bevelMat;
     std::string err;
     EditorMaterialsDocument reloaded;
     EditorMaterialParams readBack;
-    const bool yamlOk = WriteEditorFile(yamlPath.string(), doc.WriteMerged({ entry }), err) &&
+    EditorMaterialParams readBackBevel;
+    const bool yamlOk = WriteEditorFile(yamlPath.string(), doc.WriteMerged({ entry, bevelEntry }), err) &&
                         reloaded.Load(yamlPath.string(), err) &&
                         reloaded.ReadMaterial(entry.name, readBack) &&
+                        reloaded.ReadMaterial(bevelEntry.name, readBackBevel) &&
                         readBack.heightTexture == "wall_height" &&
-                        Near(readBack.parallaxScale, 0.05f, 1e-4f);
-    return okUpOpaque && okUpGlass && okUpSss && yamlOk;
+                        Near(readBack.parallaxScale, 0.05f, 1e-4f) &&
+                        readBack.parallaxMode == EditorParallaxMode::Emboss &&
+                        readBackBevel.parallaxMode == EditorParallaxMode::Bevel;
+    return okUpOpaque && okUpBevel && okUpGlass && okUpSss && yamlOk;
 }
 
 template <typename Resolver>

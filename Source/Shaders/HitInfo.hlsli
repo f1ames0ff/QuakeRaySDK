@@ -243,6 +243,7 @@ bool setupParallaxGeometry(
     const float3 rayOrigin,
     out uint outNrmTex,
     out float outEffScale,
+    out float outOutwardBias,
     out float3 outToCam,
     out float3 outViewTS,
     out float outMaxWorldDepth,
@@ -250,6 +251,7 @@ bool setupParallaxGeometry(
 {
     outNrmTex = tr.materials[0][MATERIAL_NORMAL_INDEX];
     outEffScale = 0.0;
+    outOutwardBias = 0.0;
     outToCam = (float3)0.0;
     outViewTS = float3(0.0, 0.0, 1.0);
     outMaxWorldDepth = 0.0;
@@ -267,6 +269,9 @@ bool setupParallaxGeometry(
     {
         return false;
     }
+
+    // layerColors[2].w: 0 = emboss (outward, default), > 0.5 = bevel (inward)
+    outOutwardBias = (tr.materialColors[2].w > 0.5) ? 0.0 : 1.0;
 
     outToCam = safeNormalize(rayOrigin - hitPosition);
     const float3 bitangent = cross(normalGeom, tr.tangent.xyz) * tr.tangent.w;
@@ -332,10 +337,11 @@ void computeParallaxOcclusionPrimary(
     outHitHeight = 1.0;
 
     uint nrmTex = MATERIAL_NO_TEXTURE;
+    float outwardBias = 0.0;
     float3 viewTS = float3(0.0, 0.0, 1.0);
     float maxWorldDepth = 0.0;
     float2 maxDeltaUV = (float2)0.0;
-    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, outEffScale, outToCam, viewTS, maxWorldDepth, maxDeltaUV))
+    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, outEffScale, outwardBias, outToCam, viewTS, maxWorldDepth, maxDeltaUV))
     {
         return;
     }
@@ -355,11 +361,11 @@ void computeParallaxOcclusionPrimary(
     const float2 pomDx = dTdx0 * pomGradScale;
     const float2 pomDy = dTdy0 * pomGradScale;
 
-    float2 prevUV = baseUV;
+    float2 prevUV = baseUV - maxDeltaUV * outwardBias;
     float prevDepth = 0.0;
-    float2 curUV = baseUV;
+    float2 curUV = prevUV;
     float curDepth = 0.0;
-    float hVal = getTextureSampleGrad(nrmTex, baseUV, pomDx, pomDy).a;
+    float hVal = getTextureSampleGrad(nrmTex, prevUV, pomDx, pomDy).a;
     float prevSurfDepth = 1.0 - hVal;
     float curSurfDepth = prevSurfDepth;
     int hitStep = -1;
@@ -367,7 +373,7 @@ void computeParallaxOcclusionPrimary(
     for (int i = 0; i <= numLayers; i++)
     {
         curDepth = (i == numLayers) ? 1.0 : ((float)i / (float)numLayers);
-        curUV = baseUV + maxDeltaUV * curDepth;
+        curUV = baseUV + maxDeltaUV * (curDepth - outwardBias);
         hVal = getTextureSampleGrad(nrmTex, curUV, pomDx, pomDy).a;
         curSurfDepth = 1.0 - hVal;
         if (curDepth >= curSurfDepth)
@@ -418,19 +424,21 @@ void computeParallaxOcclusionPrimary(
     }
     else if (hitStep == 0)
     {
-        uv = baseUV;
+        uv = baseUV - maxDeltaUV * outwardBias;
         hitDepth = 0.0;
         outHitHeight = hVal;
     }
     else
     {
-        uv = baseUV + maxDeltaUV;
+        uv = baseUV + maxDeltaUV * (1.0 - outwardBias);
         hitDepth = 1.0;
         outHitHeight = hVal;
     }
 
-    const float pomWorldDepth = maxWorldDepth * hitDepth;
+    const float signedDepth = hitDepth - outwardBias;
+    const float pomWorldDepth = maxWorldDepth * signedDepth;
     outPomRayDist = pomWorldDepth / max(viewTS.z, 0.25);
+    outPomRayDist = max(outPomRayDist, -max(hitDist - 0.02, 0.0));
 }
 
 float computeParallaxCavityAO(
@@ -482,27 +490,28 @@ void computeParallaxOcclusionRefl(
 {
     uint nrmTex = MATERIAL_NO_TEXTURE;
     float effScale = 0.0;
+    float outwardBias = 0.0;
     float3 toCam = (float3)0.0;
     float3 viewTS = float3(0.0, 0.0, 1.0);
     float maxWorldDepth = 0.0;
     float2 maxDeltaUV = (float2)0.0;
-    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, effScale, toCam, viewTS, maxWorldDepth, maxDeltaUV))
+    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, effScale, outwardBias, toCam, viewTS, maxWorldDepth, maxDeltaUV))
     {
         return;
     }
 
     const float2 baseUV = uv;
     const int numLayers = 8;
-    float2 prevUV = baseUV;
+    float2 prevUV = baseUV - maxDeltaUV * outwardBias;
     float prevDepth = 0.0;
-    float2 curUV = baseUV;
+    float2 curUV = prevUV;
     float curDepth = 0.0;
     int hitStep = -1;
 
     for (int i = 0; i <= numLayers; i++)
     {
         curDepth = (i == numLayers) ? 1.0 : ((float)i / (float)numLayers);
-        curUV = baseUV + maxDeltaUV * curDepth;
+        curUV = baseUV + maxDeltaUV * (curDepth - outwardBias);
         const float hVal = getTextureSampleDerivSet(nrmTex, curUV, derivSet, 0).a;
         if (curDepth >= (1.0 - hVal))
         {
@@ -540,11 +549,11 @@ void computeParallaxOcclusionRefl(
     }
     else if (hitStep == 0)
     {
-        uv = baseUV;
+        uv = baseUV - maxDeltaUV * outwardBias;
     }
     else
     {
-        uv = baseUV + maxDeltaUV;
+        uv = baseUV + maxDeltaUV * (1.0 - outwardBias);
     }
 }
 #endif

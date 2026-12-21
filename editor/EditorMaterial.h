@@ -184,6 +184,12 @@ struct EditorSssBlock
 
 inline constexpr size_t kEditorSssBlockMax = 10;
 
+enum class EditorParallaxMode : uint8_t
+{
+    Emboss = 0, // Outward displacement (default): height 0 sits flush, height > 0 protrudes toward camera.
+    Bevel = 1,  // Inward displacement: height 1 sits flush, height < 1 recesses into the surface.
+};
+
 // The subset of the game's rt_material_t the editor expresses. The keys whose only consumer is
 // a packed material texture -- the extra images, bump_scale, transparency, luma_blend -- are
 // baked into the albedo / normal / roughness-metallic-emission set by EditorMaterialBakes, the
@@ -224,8 +230,10 @@ struct EditorMaterialParams
     // it alone. Needs a normal image to act on, which is what the game's key does too.
     float bumpScale = 1.0f;
 
-    // Textures, parallax_scale: POM relief depth fraction relative to UV tile size (0 disables).
+        // Textures, parallax_scale: POM relief depth fraction relative to UV tile size (0 disables).
     float parallaxScale = 0.0f;
+    // Textures, parallax_mode: Emboss (outward, default) or Bevel (inward).
+    EditorParallaxMode parallaxMode = EditorParallaxMode::Emboss;
 
     // Surface. roughnessOverride < 0 leaves the shading default (kEditorDefaultRoughness)
     // in charge, which is how the game's roughness_override slider at 0 behaves.
