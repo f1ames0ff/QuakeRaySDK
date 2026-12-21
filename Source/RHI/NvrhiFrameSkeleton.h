@@ -1137,6 +1137,7 @@ private:
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
     nvrhi::ITexture *GetPrimaryOccluderDepth(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetReactiveMaskForUpscale(uint32_t frameIndex) const;
     void RecordGodRaysReflectionsIfPending(nvrhi::ICommandList *pCommandList,
                                            uint32_t frameIndex,
                                            const SkyFrameInputs &sky,

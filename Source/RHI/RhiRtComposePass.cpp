@@ -2409,6 +2409,72 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
     previousExposureSlot = frameIndex;
 }
 
+bool RhiRtComposePass::CreateSplitReactiveTexture(Target &target,
+                                                  uint32_t frameIndex,
+                                                  uint32_t width,
+                                                  uint32_t height)
+{
+    nvrhi::TextureDesc reactiveDesc;
+    reactiveDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    reactiveDesc.width = width;
+    reactiveDesc.height = height;
+    reactiveDesc.depth = 1;
+    reactiveDesc.mipLevels = 1;
+    reactiveDesc.arraySize = 1;
+    reactiveDesc.format = nvrhi::Format::R8_UNORM;
+    reactiveDesc.isShaderResource = true;
+    reactiveDesc.isUAV = true;
+    reactiveDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    reactiveDesc.keepInitialState = true;
+    reactiveDesc.debugName = "RhiRtComposePass splitReactive frame " + std::to_string(frameIndex);
+
+    target.splitReactiveTexture = rhi::createTexture(device, reactiveDesc, reactiveDesc.debugName);
+    if (target.splitReactiveTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose pass split reactive mask");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::RebuildTargetImages(Target &target,
+                                           uint32_t frameIndex,
+                                           const ComposeTargetFrameData &data)
+{
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtComposePass ") +
+                                      ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.engineTextures[i] = rhi::wrapEngineStorageImage(
+            device, data.imageHandles[i], data.imageViews[i], data.imageFormats[i],
+            data.imageExtents[i].width, data.imageExtents[i].height, debugName);
+
+        if (target.engineTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
+        }
+    }
+
+    if (!CreateSplitReactiveTexture(target, frameIndex, data.width, data.height))
+    {
+        ReleaseFramebufferTarget(target);
+        return false;
+    }
+
+    std::memcpy(target.imageHandles, data.imageHandles, sizeof(target.imageHandles));
+    target.width = data.width;
+    target.height = data.height;
+    target.upscaledWidth = data.upscaledWidth;
+    target.upscaledHeight = data.upscaledHeight;
+    return true;
+}
+
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
                                                          uint32_t frameIndex,
                                                          const Framebuffers *pFramebuffers,
@@ -2510,59 +2576,13 @@ RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pC
         framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
     }
 
-    if (framebuffersChanged)
+    const ComposeTargetFrameData targetData = {
+        imageHandles, imageViews, imageFormats, imageExtents,
+        width, height, upscaledWidth, upscaledHeight
+    };
+    if (framebuffersChanged && !RebuildTargetImages(target, frameIndex, targetData))
     {
-        // The engine re-created its framebuffers (a resize or an image-format change) or the
-        // resolution changed: the wraps and the sets over them are retired and rebuilt. Retiring
-        // first is safe even if the rebuild below fails - the next frame retries, and the compose is
-        // skipped until it succeeds.
-        ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
-        {
-            const std::string debugName = std::string("RhiRtComposePass ") +
-                                          ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.engineTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.engineTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return nullptr;
-            }
-        }
-
-        nvrhi::TextureDesc reactiveDesc;
-        reactiveDesc.dimension = nvrhi::TextureDimension::Texture2D;
-        reactiveDesc.width = width;
-        reactiveDesc.height = height;
-        reactiveDesc.depth = 1;
-        reactiveDesc.mipLevels = 1;
-        reactiveDesc.arraySize = 1;
-        reactiveDesc.format = nvrhi::Format::R8_UNORM;
-        reactiveDesc.isShaderResource = true;
-        reactiveDesc.isUAV = true;
-        reactiveDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-        reactiveDesc.keepInitialState = true;
-        reactiveDesc.debugName = "RhiRtComposePass splitReactive frame " + std::to_string(frameIndex);
-
-        target.splitReactiveTexture = rhi::createTexture(device, reactiveDesc, reactiveDesc.debugName);
-        if (target.splitReactiveTexture == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the compose pass split reactive mask");
-            ReleaseFramebufferTarget(target);
-            return nullptr;
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
-        target.upscaledWidth = upscaledWidth;
-        target.upscaledHeight = upscaledHeight;
+        return nullptr;
     }
 
     if (!PrepareFramebufferSets(target) || !PrepareUniformSet(target, pUniformBuffer))

@@ -515,6 +515,19 @@ private:
     // first frame of a slot or after a framebuffer re-create). Returns false when a binding cannot
     // be filled - a table/image mismatch, which the module's static assertions make unreachable.
     bool PrepareFramebufferSets(Target &target);
+    struct ComposeTargetFrameData
+    {
+        const uint64_t *imageHandles = nullptr;
+        const uint64_t *imageViews = nullptr;
+        const VkFormat *imageFormats = nullptr;
+        const VkExtent2D *imageExtents = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+    };
+    bool RebuildTargetImages(Target &target, uint32_t frameIndex, const ComposeTargetFrameData &data);
+    bool CreateSplitReactiveTexture(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
 
     struct OpticalCaTransition
     {

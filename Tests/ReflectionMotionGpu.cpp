@@ -454,6 +454,49 @@ struct CapturedFrame
     std::vector<uint8_t> rgba;
 };
 
+bool IsFinitePair(const std::array<float, 2> &v)
+{
+    return std::isfinite(v[0]) && std::isfinite(v[1]);
+}
+
+bool IsFiniteMotion(const std::array<float, 4> &m)
+{
+    return std::isfinite(m[0]) && std::isfinite(m[1]) && std::isfinite(m[2]);
+}
+
+void AccumulateMotionSample(const std::array<float, 4> &m,
+                            const std::array<float, 2> &d,
+                            double (&sumM)[3],
+                            double (&sumD)[2],
+                            MotionRoiStats &stats)
+{
+    sumM[0] += m[0];
+    sumM[1] += m[1];
+    sumM[2] += m[2];
+    sumD[0] += d[0];
+    sumD[1] += d[1];
+    stats.maxAbsMx = std::max(stats.maxAbsMx, std::abs(m[0]));
+    stats.maxAbsMy = std::max(stats.maxAbsMy, std::abs(m[1]));
+    stats.maxAbsDlssX = std::max(stats.maxAbsDlssX, std::abs(d[0]));
+    stats.maxAbsDlssY = std::max(stats.maxAbsDlssY, std::abs(d[1]));
+}
+
+void UpdateRowPairDiff(const CapturedFrame &frame, uint32_t y, uint32_t x0, uint32_t x1,
+                       MotionRoiStats &stats)
+{
+    const uint32_t start = ((x0 & ~1u) < x0) ? ((x0 & ~1u) + 2u) : x0;
+    for (uint32_t x = start; x + 1u < x1; x += 2u)
+    {
+        const auto &d0 = frame.motionDlss[size_t(y) * frame.width + x];
+        const auto &d1 = frame.motionDlss[size_t(y) * frame.width + x + 1u];
+        if (IsFinitePair(d0) && IsFinitePair(d1))
+        {
+            stats.maxPairDiffDlss = std::max(stats.maxPairDiffDlss,
+                                             std::hypot(d0[0] - d1[0], d0[1] - d1[1]));
+        }
+    }
+}
+
 MotionRoiStats ComputeMotionRoi(const CapturedFrame &frame, uint32_t cx, uint32_t cy,
                                 uint32_t halfW, uint32_t halfH)
 {
@@ -474,39 +517,15 @@ MotionRoiStats ComputeMotionRoi(const CapturedFrame &frame, uint32_t cx, uint32_
             const size_t idx = size_t(y) * frame.width + x;
             const auto &m = frame.motion[idx];
             const auto &d = frame.motionDlss[idx];
-            if (!std::isfinite(m[0]) || !std::isfinite(m[1]) || !std::isfinite(m[2]) ||
-                !std::isfinite(d[0]) || !std::isfinite(d[1]))
+            if (!IsFiniteMotion(m) || !IsFinitePair(d))
             {
                 stats.allFinite = false;
                 continue;
             }
-            sumM[0] += m[0];
-            sumM[1] += m[1];
-            sumM[2] += m[2];
-            sumD[0] += d[0];
-            sumD[1] += d[1];
-            stats.maxAbsMx = std::max(stats.maxAbsMx, std::abs(m[0]));
-            stats.maxAbsMy = std::max(stats.maxAbsMy, std::abs(m[1]));
-            stats.maxAbsDlssX = std::max(stats.maxAbsDlssX, std::abs(d[0]));
-            stats.maxAbsDlssY = std::max(stats.maxAbsDlssY, std::abs(d[1]));
+            AccumulateMotionSample(m, d, sumM, sumD, stats);
             count++;
         }
-
-        for (uint32_t x = (x0 & ~1u); x + 1u < x1; x += 2u)
-        {
-            if (x < x0)
-            {
-                continue;
-            }
-            const auto &d0 = frame.motionDlss[size_t(y) * frame.width + x];
-            const auto &d1 = frame.motionDlss[size_t(y) * frame.width + x + 1u];
-            if (std::isfinite(d0[0]) && std::isfinite(d0[1]) &&
-                std::isfinite(d1[0]) && std::isfinite(d1[1]))
-            {
-                const float diff = std::hypot(d0[0] - d1[0], d0[1] - d1[1]);
-                stats.maxPairDiffDlss = std::max(stats.maxPairDiffDlss, diff);
-            }
-        }
+        UpdateRowPairDiff(frame, y, x0, x1, stats);
     }
 
     if (count > 0)
@@ -1371,6 +1390,50 @@ private:
     std::atomic<uint32_t> m_validationErrors{ 0 };
 };
 
+bool CheckPlayerMirrorStrafeFrame(const CapturedFrame &cap, int frameIndex, float expectedWallMx)
+{
+    const MotionRoiStats playerStats = ComputeMotionRoi(cap, cap.width / 2u, cap.height / 2u, 10, 10);
+    const MotionRoiStats wallStats = ComputeMotionRoi(cap, cap.width / 4u, cap.height / 2u, 10, 10);
+    const MotionRoiStats skyStats = ComputeMotionRoi(cap, cap.width / 2u, cap.height / 6u, 10, 8);
+
+    const bool playerOk = playerStats.allFinite &&
+                          playerStats.maxAbsMx < 0.004f && playerStats.maxAbsMy < 0.004f &&
+                          std::abs(playerStats.meanMz) < 0.03f &&
+                          playerStats.maxAbsDlssX < 0.004f && playerStats.maxAbsDlssY < 0.004f;
+    if (!playerOk)
+    {
+        std::fprintf(stderr,
+                     "Case 1 (player mirror strafe frame %d) failed: motion=(%.5f,%.5f,%.4f) "
+                     "maxAbs=(%.5f,%.5f) dlssMax=(%.5f,%.5f)\n",
+                     frameIndex, playerStats.meanMx, playerStats.meanMy, playerStats.meanMz,
+                     playerStats.maxAbsMx, playerStats.maxAbsMy,
+                     playerStats.maxAbsDlssX, playerStats.maxAbsDlssY);
+        return false;
+    }
+
+    const bool wallOk = wallStats.allFinite &&
+                        std::abs(wallStats.meanMx - expectedWallMx) <= 0.003f &&
+                        std::abs(wallStats.meanDlssX - expectedWallMx) <= 0.003f;
+    if (!wallOk)
+    {
+        std::fprintf(stderr,
+                     "Case 1 (static wall parallax frame %d) failed: wallMx=%.5f dlssX=%.5f expected=%.5f\n",
+                     frameIndex, wallStats.meanMx, wallStats.meanDlssX, expectedWallMx);
+        return false;
+    }
+
+    const bool skyOk = skyStats.allFinite && skyStats.maxAbsDlssX < 0.004f && skyStats.maxAbsDlssY < 0.004f;
+    if (!skyOk)
+    {
+        std::fprintf(stderr,
+                     "Case 4b (mirror sky frame %d) failed: finite=%d dlssMax=(%.5f,%.5f)\n",
+                     frameIndex, int(skyStats.allFinite), skyStats.maxAbsDlssX, skyStats.maxAbsDlssY);
+        return false;
+    }
+
+    return true;
+}
+
 bool VerifyPlayerMirrorStrafe(ReflectionMotionHarness &harness)
 {
     const float stepX = 0.4f;
@@ -1392,44 +1455,8 @@ bool VerifyPlayerMirrorStrafe(ReflectionMotionHarness &harness)
         {
             return false;
         }
-        if (!check)
+        if (check && !CheckPlayerMirrorStrafeFrame(cap, f, expectedWallMx))
         {
-            continue;
-        }
-
-        const MotionRoiStats playerStats = ComputeMotionRoi(cap, cap.width / 2u, cap.height / 2u, 10, 10);
-        const MotionRoiStats wallStats = ComputeMotionRoi(cap, cap.width / 4u, cap.height / 2u, 10, 10);
-        const MotionRoiStats skyStats = ComputeMotionRoi(cap, cap.width / 2u, cap.height / 6u, 10, 8);
-
-        if (!playerStats.allFinite ||
-            playerStats.maxAbsMx >= 0.004f || playerStats.maxAbsMy >= 0.004f ||
-            std::abs(playerStats.meanMz) >= 0.03f ||
-            playerStats.maxAbsDlssX >= 0.004f || playerStats.maxAbsDlssY >= 0.004f)
-        {
-            std::fprintf(stderr,
-                         "Case 1 (player mirror strafe frame %d) failed: motion=(%.5f,%.5f,%.4f) "
-                         "maxAbs=(%.5f,%.5f) dlssMax=(%.5f,%.5f)\n",
-                         f, playerStats.meanMx, playerStats.meanMy, playerStats.meanMz,
-                         playerStats.maxAbsMx, playerStats.maxAbsMy,
-                         playerStats.maxAbsDlssX, playerStats.maxAbsDlssY);
-            return false;
-        }
-
-        if (!wallStats.allFinite ||
-            std::abs(wallStats.meanMx - expectedWallMx) > 0.003f ||
-            std::abs(wallStats.meanDlssX - expectedWallMx) > 0.003f)
-        {
-            std::fprintf(stderr,
-                         "Case 1 (static wall parallax frame %d) failed: wallMx=%.5f dlssX=%.5f expected=%.5f\n",
-                         f, wallStats.meanMx, wallStats.meanDlssX, expectedWallMx);
-            return false;
-        }
-
-        if (!skyStats.allFinite || skyStats.maxAbsDlssX >= 0.004f || skyStats.maxAbsDlssY >= 0.004f)
-        {
-            std::fprintf(stderr,
-                         "Case 4b (mirror sky frame %d) failed: finite=%d dlssMax=(%.5f,%.5f)\n",
-                         f, int(skyStats.allFinite), skyStats.maxAbsDlssX, skyStats.maxAbsDlssY);
             return false;
         }
     }
@@ -1774,6 +1801,46 @@ bool RunSplitGlassSequence(ReflectionMotionHarness &harness,
     return true;
 }
 
+bool CheckSplitGlassMotionPair(const CapturedFrame &bgEven,
+                               const CapturedFrame &bgOdd,
+                               const CapturedFrame &evenFrame,
+                               const CapturedFrame &oddFrame,
+                               float statPlayer,
+                               float statContrast,
+                               const char *label,
+                               const char *modeName)
+{
+    const uint32_t cx = evenFrame.width / 2u;
+    const uint32_t cy = evenFrame.height / 2u;
+    const float evenBgCenter = ComputeMeanLuma(bgEven, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float oddBgCenter = ComputeMeanLuma(bgOdd, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float evenBgTrail = ComputeMeanLuma(bgEven, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float oddBgTrail = ComputeMeanLuma(bgOdd, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float evenPlayer = ComputeMeanLuma(evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float oddPlayer = ComputeMeanLuma(oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
+    const float evenGain = evenPlayer - evenBgCenter;
+    const float oddGain = oddPlayer - oddBgCenter;
+    const float evenTrail = ComputeMeanLuma(evenFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+    const float oddTrail = ComputeMeanLuma(oddFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
+
+    const bool gainOk = (evenGain >= statContrast * 0.50f) && (oddGain >= statContrast * 0.50f);
+    const bool parityOk = std::abs(evenPlayer - oddPlayer) <= 12.0f;
+    const bool trailOk = (evenTrail <= evenBgTrail + evenGain * 0.40f + 6.0f) &&
+                         (oddTrail <= oddBgTrail + oddGain * 0.40f + 6.0f);
+    if (!gainOk || !parityOk || !trailOk)
+    {
+        std::fprintf(stderr,
+                     "Case 7 (%s %s) failed: bg=(%.1f, %.1f) stat=%.1f player=(%.1f, %.1f) bgTrail=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
+                     label, modeName, evenBgCenter, oddBgCenter, statPlayer, evenPlayer, oddPlayer,
+                     evenBgTrail, oddBgTrail, evenTrail, oddTrail);
+        return false;
+    }
+
+    std::printf("  SplitGlass %s %s: stat=%.1f bg=(%.1f, %.1f) player=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
+                label, modeName, statPlayer, evenBgCenter, oddBgCenter, evenPlayer, oddPlayer, evenTrail, oddTrail);
+    return true;
+}
+
 bool VerifySplitGlassPlayerMotionMode(ReflectionMotionHarness &harness,
                                      QrRenderUpscaleTechnique upscale,
                                      QrDebugDrawFlags debugFlags,
@@ -1818,33 +1885,11 @@ bool VerifySplitGlassPlayerMotionMode(ReflectionMotionHarness &harness,
         {
             return false;
         }
-
-        const float evenBgCenter = ComputeMeanLuma(bgEven, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-        const float oddBgCenter = ComputeMeanLuma(bgOdd, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-        const float evenBgTrail = ComputeMeanLuma(bgEven, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-        const float oddBgTrail = ComputeMeanLuma(bgOdd, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-        const float evenPlayer = ComputeMeanLuma(evenFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-        const float oddPlayer = ComputeMeanLuma(oddFrame, cx - 10u, cx + 10u, cy - 12u, cy + 12u);
-        const float evenGain = evenPlayer - evenBgCenter;
-        const float oddGain = oddPlayer - oddBgCenter;
-        const float evenTrail = ComputeMeanLuma(evenFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-        const float oddTrail = ComputeMeanLuma(oddFrame, cx - 54u, cx - 38u, cy - 12u, cy + 12u);
-
-        if (evenGain < statContrast * 0.50f ||
-            oddGain < statContrast * 0.50f ||
-            std::abs(evenPlayer - oddPlayer) > 12.0f ||
-            evenTrail > evenBgTrail + evenGain * 0.40f + 6.0f ||
-            oddTrail > oddBgTrail + oddGain * 0.40f + 6.0f)
+        if (!CheckSplitGlassMotionPair(bgEven, bgOdd, evenFrame, oddFrame,
+                                       statPlayer, statContrast, label, modeName))
         {
-            std::fprintf(stderr,
-                         "Case 7 (%s %s) failed: bg=(%.1f, %.1f) stat=%.1f player=(%.1f, %.1f) bgTrail=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
-                         label, modeName, evenBgCenter, oddBgCenter, statPlayer, evenPlayer, oddPlayer,
-                         evenBgTrail, oddBgTrail, evenTrail, oddTrail);
             return false;
         }
-
-        std::printf("  SplitGlass %s %s: stat=%.1f bg=(%.1f, %.1f) player=(%.1f, %.1f) trail=(%.1f, %.1f)\n",
-                    label, modeName, statPlayer, evenBgCenter, oddBgCenter, evenPlayer, oddPlayer, evenTrail, oddTrail);
     }
 
     return true;
@@ -1855,6 +1900,19 @@ bool VerifySplitGlassPlayerMotion(ReflectionMotionHarness &harness)
     return VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured") &&
            VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, 0, "TAAU textured") &&
            VerifySplitGlassPlayerMotionMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, QR_DEBUG_DRAW_LUMA_BIT, "TAAU luma");
+}
+
+bool RunAllReflectionMotionChecks(ReflectionMotionHarness &harness)
+{
+    return VerifyPlayerMirrorStrafe(harness) &&
+           VerifyDynamicNpcInMirror(harness) &&
+           VerifyMovingMirror(harness) &&
+           VerifySplitGlassMotion(harness) &&
+           VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, 0, "TAAU textured") &&
+           VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, QR_DEBUG_DRAW_LUMA_BIT, "TAAU luma") &&
+           VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured") &&
+           VerifyNearCameraMirrorWithMotionBlur(harness) &&
+           VerifySplitGlassPlayerMotion(harness);
 }
 
 } // namespace
@@ -1894,20 +1952,7 @@ int main(int argc, char **argv)
     }
 
     ReflectionMotionHarness harness(window, shaderFolder, blueNoisePath, configFile.path.string());
-    if (!harness.Init())
-    {
-        return 1;
-    }
-
-    if (!VerifyPlayerMirrorStrafe(harness) ||
-        !VerifyDynamicNpcInMirror(harness) ||
-        !VerifyMovingMirror(harness) ||
-        !VerifySplitGlassMotion(harness) ||
-        !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, 0, "TAAU textured") ||
-        !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_LINEAR, QR_DEBUG_DRAW_LUMA_BIT, "TAAU luma") ||
-        !VerifyTemporalStrafeMode(harness, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3, 0, "FSR3 textured") ||
-        !VerifyNearCameraMirrorWithMotionBlur(harness) ||
-        !VerifySplitGlassPlayerMotion(harness))
+    if (!harness.Init() || !RunAllReflectionMotionChecks(harness))
     {
         return 1;
     }
