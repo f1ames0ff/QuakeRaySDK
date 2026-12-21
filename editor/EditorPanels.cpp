@@ -3015,6 +3015,8 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     m_baselineParticleEmitters = m_runtime.particleEmitters;
     m_baselineVectorFields = m_runtime.vectorFields;
+    m_effectsFingerprint = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
+    m_effectsTouched = false;
     m_physics.baselinePresets = m_physics.activePresets;
     m_baselineDecorations = m_runtime.decorations;
     m_baselineOverlayState = m_runtime.overlayState;
@@ -3027,7 +3029,9 @@ bool EditorApp::HasUnsavedEditorChanges() const
            (m_sessionDirty || !m_touchedMaterials.empty() || m_levelTouched ||
             m_modelsTouched || HasUnsavedSystemSettings() || HasUnsavedDismemberChanges() ||
             (!m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint) ||
-            (!m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint));
+            (!m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint) ||
+            m_effectsTouched ||
+            RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings) != m_effectsFingerprint);
 }
 
 void EditorApp::InitEditorSessionMode()

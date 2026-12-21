@@ -2194,7 +2194,9 @@ void EditorApp::DrawEffectsEditorViewportExtras()
 
     const EditorCameraBasis cam = CameraBasis();
     const bool activeVolumesTab = IsEditorEffectsVolumeTab(m_effectsTab);
-    if (activeVolumesTab && m_showMapFxMarkers)
+    const bool showMarkersTab =
+        activeVolumesTab || m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters);
+    if (showMarkersTab && m_showMapFxMarkers)
     {
         DrawMapSpriteMarkersViewport(draw, cam, m_scene.spriteMarkers, m_levelEffects);
     }

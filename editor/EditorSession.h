@@ -38,6 +38,8 @@ struct EditorSessionPaths
 {
     std::string materials;
     std::string materialsBackup;
+    std::string effects;
+    std::string effectsBackup;
     std::string lights;
     std::string lightsBackup;
     std::string dismember;

@@ -3633,6 +3633,10 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
     const std::string materialsDirectory = EditorDirectoryOf(paths.materials);
     paths.materialsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                             "/qray.backup_materials.yaml";
+    paths.effects = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                    "/qray.effects.yaml";
+    paths.effectsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                          "/qray.backup_effects.yaml";
     paths.dismember = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                       "/qray.dismember.yaml";
     paths.dismemberBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
