@@ -21,8 +21,10 @@
 #define MAX_VOLUMETRIC_SMOKE_PUFFS      2048u
 #define SMOKE_FROXEL_CLUSTER_MAX_PUFFS  256u
 #define SMOKE_NOISE_3D_SIZE             128u
-#define SMOKE_TLAS_INSTANCE_ID          1u
-#define SMOKE_VOL_PI                    3.1415926535
+#define SMOKE_TLAS_INSTANCE_ID             1u
+#define SMOKE_VOL_PI                       3.1415926535
+#define SMOKE_PUFF_FLAG_LIQUID_CLOUD       1u
+#define VOL_SMOKE_LIQUID_CLOUD_SCATTER_SCALE 0.38
 
 struct ShVolumetricSmokePuff
 {
@@ -82,7 +84,7 @@ float3 smokeUnpackColor(const uint packed)
         float((packed >> 16u) & 0xFFu)) * (1.0 / 255.0);
 }
 
-float3 smokeCompressSourceRadiance(const float3 srcRad, const float3 smokeTint)
+float3 smokeCompressSourceRadianceChroma(const float3 srcRad, const float3 smokeTint, const bool preserveChroma)
 {
     const float peak = max(srcRad.r, max(srcRad.g, srcRad.b));
     if (peak <= 1e-6)
@@ -92,9 +94,29 @@ float3 smokeCompressSourceRadiance(const float3 srcRad, const float3 smokeTint)
 
     const float lum = dot(srcRad, float3(0.2126, 0.7152, 0.0722));
     const float satCompress = 1.0 / (1.0 + peak * 0.25);
-    const float3 balanced = lerp((float3)lum, srcRad, lerp(0.62, 0.88, satCompress));
+    const float3 balanced = preserveChroma
+        ? srcRad
+        : lerp((float3)lum, srcRad, lerp(0.62, 0.88, satCompress));
 
     const float balancedPeak = max(balanced.r, max(balanced.g, balanced.b));
+    if (preserveChroma)
+    {
+        const float effTintPeak =
+            clamp(max(smokeTint.r, max(smokeTint.g, smokeTint.b)), 0.01, 1.0) *
+            VOL_SMOKE_LIQUID_CLOUD_SCATTER_SCALE;
+        const float cloudKnee = max(effTintPeak * 0.42, 0.006);
+        const float cloudCeiling = max(effTintPeak * 0.85, 0.015);
+        if (balancedPeak <= cloudKnee)
+        {
+            return balanced;
+        }
+        const float cloudExcess = balancedPeak - cloudKnee;
+        const float cloudHeadroom = max(cloudCeiling - cloudKnee, 0.003);
+        const float cloudCompressedPeak =
+            cloudKnee + (cloudExcess * cloudHeadroom) / (cloudExcess + cloudHeadroom);
+        return balanced * (cloudCompressedPeak / balancedPeak);
+    }
+
     const float tintPeak = clamp(max(smokeTint.r, max(smokeTint.g, smokeTint.b)), 0.05, 1.0);
     const float knee = lerp(0.32, 0.75, tintPeak);
     const float ceiling = lerp(0.60, 1.42, tintPeak);
@@ -108,6 +130,11 @@ float3 smokeCompressSourceRadiance(const float3 srcRad, const float3 smokeTint)
     const float headroom = max(ceiling - knee, 0.05);
     const float compressedPeak = knee + (excess * headroom) / (excess + headroom);
     return balanced * (compressedPeak / balancedPeak);
+}
+
+float3 smokeCompressSourceRadiance(const float3 srcRad, const float3 smokeTint)
+{
+    return smokeCompressSourceRadianceChroma(srcRad, smokeTint, false);
 }
 
 float smokeHenyeyGreenstein(const float cosTheta, const float g)
@@ -510,11 +537,12 @@ float3 smokeShadePuffPoint(
     const float                 detailValue,
     const float                 anisotropyG,
     const float                 multiScatterAtten,
-    const float                 scatterAlbedo)
+    const float                 scatterAlbedo,
+    const float3                extraIndirect = (float3)0.0)
 {
     const float3 tint = smokeUnpackColor(puff.packedColor);
     const float3 indirectLift = lit.ambientIrradiance.rgb * lerp(0.55, 1.15, detailValue);
-    float3 irradiance = indirectLift;
+    float3 irradiance = indirectLift + extraIndirect;
 
     const float sunCos = -dot(sunDir, toViewer);
     irradiance += smokeMultiScatter(lit.sunAndSky.rgb, selfShadowTau, sunCos, anisotropyG, multiScatterAtten);
@@ -531,7 +559,10 @@ float3 smokeShadePuffPoint(
         }
     }
 
-    return smokeCompressSourceRadiance(max(irradiance * tint * max(scatterAlbedo, 0.05), (float3)0.0), tint);
+    const bool preserveChroma = (puff.flags & SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u;
+    const float liquidScale = preserveChroma ? VOL_SMOKE_LIQUID_CLOUD_SCATTER_SCALE : 1.0;
+    return smokeCompressSourceRadianceChroma(
+        max(irradiance * tint * (max(scatterAlbedo, 0.05) * liquidScale), (float3)0.0), tint, preserveChroma);
 }
 
 #endif // VOLUMETRIC_SMOKE_COMMON_HLSLI_

@@ -33,6 +33,25 @@ enum class EditorWorkspaceMode : uint8_t
     Overlays = 5,
 };
 
+// Tab indices inside the Material Editor workspace mode.
+enum class EditorMaterialTab : int32_t
+{
+    Materials = 0,
+    Models = 1,
+    Entities = 2,
+    Liquids = 3,
+    System = 4,
+    Count = 5,
+};
+
+inline constexpr const char *kEditorMaterialTabLabels[static_cast<size_t>(EditorMaterialTab::Count)] = {
+    "Materials",
+    "Models",
+    "Surfaces & Groups",
+    "Liquids",
+    "System",
+};
+
 // Tab indices inside the Light Editor workspace mode.
 enum class EditorLightTab : int32_t
 {
@@ -167,11 +186,14 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "LocalGI", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
         { "LocalVolumes", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
         { "LightSystem", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::System) },
-        { "Models", EditorWorkspaceMode::Material, 1 },
-        { "MDL", EditorWorkspaceMode::Material, 1 },
-        { "Entities", EditorWorkspaceMode::Material, 2 },
-        { "System", EditorWorkspaceMode::Material, 3 },
-        { "Render", EditorWorkspaceMode::Material, 3 },
+        { "Models", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Models) },
+        { "MDL", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Models) },
+        { "Entities", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Entities) },
+        { "Liquids", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "Water", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "Acid", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "System", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::System) },
+        { "Render", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::System) },
         { "Effects", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
         { "Volumes", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
         { "Emitters", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Emitters) },

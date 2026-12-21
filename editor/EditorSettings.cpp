@@ -406,6 +406,8 @@ void PopulateDistortionAndMotionBlurParams(const EditorRenderSettings &settings,
     out.underwater.blurStrength = Clamp(settings.underwaterBlurStrength, 0.0f, 2.0f);
     out.underwater.particleIntensity = Clamp(settings.underwaterParticleIntensity, 0.0f, 2.0f);
     out.underwater.particleDensity = Clamp(settings.underwaterParticleDensity, 0.0f, 2.0f);
+    out.underwater.murkSoftnessConfigured = QR_TRUE;
+    out.underwater.murkSoftness = Clamp(settings.underwaterMurkSoftness, 0.0f, 2.0f);
 }
 
 void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameParams &out)
@@ -1193,6 +1195,7 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_waterdrops_density", &EditorRenderSettings::waterDropsDensity },
         { "rt_underwater_murk", &EditorRenderSettings::underwaterMurkIntensity },
         { "rt_underwater_murk_density", &EditorRenderSettings::underwaterMurkDensity },
+        { "rt_underwater_murk_softness", &EditorRenderSettings::underwaterMurkSoftness },
         { "rt_underwater_blur", &EditorRenderSettings::underwaterBlurStrength },
         { "rt_underwater_particles", &EditorRenderSettings::underwaterParticleIntensity },
         { "rt_underwater_particles_density", &EditorRenderSettings::underwaterParticleDensity },
@@ -1686,6 +1689,31 @@ void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderS
     dst.fogEnabled = src.fogEnabled;
     std::copy_n(src.fogColor, 3, dst.fogColor);
     dst.fogDensity = src.fogDensity;
+}
+
+void ResetEditorLiquidsSettings(EditorRenderSettings &dst, const EditorRenderSettings &src)
+{
+    std::copy_n(src.waterColor, 3, dst.waterColor);
+    std::copy_n(src.acidColor, 3, dst.acidColor);
+    dst.waterSpeed = src.waterSpeed;
+    dst.waterNormalStrength = src.waterNormalStrength;
+    dst.waterNormalSharpness = src.waterNormalSharpness;
+    dst.waterScale = src.waterScale;
+
+    dst.underwaterEnabled = src.underwaterEnabled;
+    dst.underwaterMurkIntensity = src.underwaterMurkIntensity;
+    dst.underwaterMurkDensity = src.underwaterMurkDensity;
+    dst.underwaterMurkSoftness = src.underwaterMurkSoftness;
+    dst.underwaterBlurStrength = src.underwaterBlurStrength;
+    dst.underwaterParticleIntensity = src.underwaterParticleIntensity;
+    dst.underwaterParticleDensity = src.underwaterParticleDensity;
+
+    dst.causticsEnabled = src.causticsEnabled;
+    dst.causticsIntensity = src.causticsIntensity;
+    dst.causticsReflectedIntensity = src.causticsReflectedIntensity;
+    dst.causticsScale = src.causticsScale;
+    dst.causticsDispersion = src.causticsDispersion;
+    dst.causticsMaxDistance = src.causticsMaxDistance;
 }
 
 namespace

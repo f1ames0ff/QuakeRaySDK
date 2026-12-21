@@ -44,6 +44,8 @@
 #include "Framebuffers.h"
 #include "MemoryAllocator.h"
 #include "TextureManager.h"
+#include "UnderwaterLiquidClouds.h"
+#include "UnderwaterBubbles.h"
 #include "BlueNoise.h"
 #include "Tonemapping.h"
 #include "CubemapManager.h"
@@ -88,6 +90,7 @@ class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiIdTech8GiPass;
 class RhiWaterCausticsPass;
+class RhiWaterMurkPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -170,6 +173,7 @@ public:
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
     QrResult SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo);
     QrResult AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo);
+    uint32_t ConsumeAutoLiquidSplashes(uint32_t maxEvents, QrAutoLiquidSplashEvent *pOutEvents);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
     QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
@@ -436,6 +440,7 @@ private:
     std::shared_ptr<RhiRtIndirectPass>      rhiRtIndirectPass;
     std::shared_ptr<RhiIdTech8GiPass>       rhiIdTech8GiPass;
     std::shared_ptr<RhiWaterCausticsPass>   rhiWaterCausticsPass;
+    std::shared_ptr<RhiWaterMurkPass>       rhiWaterMurkPass;
     std::shared_ptr<RhiRtComposePass>       rhiRtComposePass;
     std::shared_ptr<RhiBloomPass>           rhiBloomPass;
     std::shared_ptr<RhiDistortionPass>      rhiDistortionPass;
@@ -454,12 +459,13 @@ private:
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
 
     uint32_t                                maxGpuParticleCount = 0u;
-    std::mutex                              gpuParticleMutex;
+    mutable std::mutex                      gpuParticleMutex;
     uint32_t                                nextVectorFieldHandle = 1u;
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
     std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
     std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
     std::vector<QrMediumVolume>                           activeMediumVolumes;
+    uint64_t                                              mediumVolumesVersion = 0u;
     std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
     std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
     std::vector<uint32_t>                                 activeEmitterTextureIndices;
@@ -470,6 +476,11 @@ private:
     float                                   lastHostWorldUp[3] = { 0.0f, 1.0f, 0.0f };
     bool                                    hasHostWorldUp = false;
     float                                   gpuParticleSimTime = 0.0f;
+    UnderwaterLiquidClouds                  underwaterLiquidClouds;
+    std::atomic<uint32_t>                   waterSlimeMediumVolumeCount{ 0u };
+    std::vector<UnderwaterSmokeEvent>       pendingUnderwaterSmokeEvents;
+    UnderwaterBubbleEmitter                 underwaterSmokeBubbleEmitter;
+    std::vector<VolumetricSmokePuff>        combinedVolumetricSmokePuffs;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;
 

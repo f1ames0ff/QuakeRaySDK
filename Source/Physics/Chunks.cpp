@@ -881,8 +881,9 @@ void ChunksInternal_ApplyLiquidForces (float dt)
 	if (!w.initialized || !w.physics_system)
 		return;
 	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
-	const float         damp = std::exp (-3.8f * dt);
-	const JPH::Vec3     buoyancy (0.0f, 0.0f, 12.0f * dt);
+	const float         dampVert = std::exp (-4.2f * dt);
+	const float         dampHoriz = std::exp (-1.8f * dt);
+	const float         buoyancyStep = 16.4f * dt;
 
 	for (const auto &s : g_chunks)
 	{
@@ -890,8 +891,35 @@ void ChunksInternal_ApplyLiquidForces (float dt)
 			continue;
 		if (!bi.IsActive (s.body_id))
 			continue;
-		bi.SetLinearAndAngularVelocity (s.body_id, bi.GetLinearVelocity (s.body_id) * damp + buoyancy,
-		                                bi.GetAngularVelocity (s.body_id) * damp);
+		const JPH::Vec3 v = bi.GetLinearVelocity (s.body_id);
+		const JPH::Vec3 wvel = bi.GetAngularVelocity (s.body_id);
+		const float     vz = v.GetZ ();
+		const float     quadVert = 1.0f / (1.0f + 0.50f * std::fabs (vz) * dt);
+		const float     horizSpeed = std::hypot (v.GetX (), v.GetY ());
+		const float     quadHoriz = 1.0f / (1.0f + 0.25f * horizSpeed * dt);
+		float           nextVx = v.GetX () * (dampHoriz * quadHoriz);
+		float           nextVy = v.GetY () * (dampHoriz * quadHoriz);
+		const float     nextVz = vz * (dampVert * quadVert) + buoyancyStep;
+
+		const float     angRate = s.is_heavy_remnant ? 0.70f : 1.00f;
+		const float     angSpeed = wvel.Length ();
+		const float     dampAng = std::exp (-angRate * dt) / (1.0f + 0.10f * angSpeed * dt);
+		JPH::Vec3       nextW = wvel * dampAng;
+
+		const float sinkFactor = std::clamp ((-vz - 0.18f) / 0.65f, 0.0f, 1.0f);
+		if (sinkFactor > 0.0f)
+		{
+			const float phase =
+			    static_cast<float> (s.age_sec) * 2.1f + static_cast<float> (s.spawn_seq & 1023u) * 1.6180339f;
+			const float swayScale = s.is_heavy_remnant ? 0.30f : 0.48f;
+			const float tumbleScale = s.is_heavy_remnant ? 0.85f : 1.35f;
+			nextVx += std::cos (phase * 0.85f) * (swayScale * sinkFactor * dt);
+			nextVy += std::sin (phase * 0.73f) * (swayScale * sinkFactor * dt);
+			nextW += JPH::Vec3 (std::sin (phase), std::cos (phase * 0.77f), std::sin (phase * 0.53f + 1.1f)) *
+			         (tumbleScale * sinkFactor * dt);
+		}
+
+		bi.SetLinearAndAngularVelocity (s.body_id, JPH::Vec3 (nextVx, nextVy, nextVz), nextW);
 	}
 }
 

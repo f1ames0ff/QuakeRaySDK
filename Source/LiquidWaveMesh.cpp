@@ -1552,6 +1552,8 @@ struct WakeProbeEnv
     const std::vector<LiquidPoolSurface> *pools = nullptr;
     WakeAxisFrame frame;
     size_t maxImpulses = 0u;
+    std::vector<LiquidAutoSplashEvent> *autoSplashes = nullptr;
+    size_t maxAutoSplashes = 0u;
 };
 
 struct WakeProbeMotion
@@ -1561,8 +1563,13 @@ struct WakeProbeMotion
     float zMin = 0.0f;
     float zMax = 0.0f;
     float prevZMin = 0.0f;
+    float curCenterH = 0.0f;
+    float prevCenterH = 0.0f;
+    float equivSize = 0.0f;
     Vec3 vel;
     bool hasPrev = false;
+    bool isCamera = false;
+    bool allowAutoSplash = false;
 };
 
 struct MoverExtent
@@ -1571,15 +1578,18 @@ struct MoverExtent
     float radius = 0.0f;
     float zMin = 0.0f;
     float zMax = 0.0f;
+    float volume = 0.0f;
 };
 
 QrLiquidWaveImpulseInfo BuildPlungeRingImpulse(const Vec3 &surfacePos,
                                                const Vec3 &vel,
                                                float vz,
                                                float radiusFootprint,
+                                               float equivSize,
                                                QrParticleMediumKind medium)
 {
     const bool isLava = (medium == QR_PARTICLE_MEDIUM_LAVA);
+    const float sizeBoost = std::clamp(equivSize / 0.72f, 0.45f, 2.00f);
     QrLiquidWaveImpulseInfo ring = {};
     ring.position = { { surfacePos.x, surfacePos.y, surfacePos.z } };
     ring.velocity = { { vel.x, vel.y, vel.z } };
@@ -1587,8 +1597,8 @@ QrLiquidWaveImpulseInfo BuildPlungeRingImpulse(const Vec3 &surfacePos,
         ? std::clamp(radiusFootprint * 1.45f, 0.52f, 1.65f)
         : std::clamp(radiusFootprint * 1.15f, 0.25f, 1.30f);
     ring.strength = isLava
-        ? std::clamp(1.10f + 0.42f * std::min(-vz, 8.0f), 0.95f, 3.40f)
-        : std::clamp(0.45f + 0.22f * std::min(-vz, 8.0f), 0.35f, 2.20f);
+        ? std::clamp((1.10f + 0.42f * std::min(-vz, 8.0f)) * sizeBoost, 0.95f, 3.40f)
+        : std::clamp((0.45f + 0.22f * std::min(-vz, 8.0f)) * sizeBoost, 0.35f, 2.50f);
     ring.medium = medium;
     ring.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
     return ring;
@@ -1636,9 +1646,66 @@ bool IsProbeTouchingPool(const LiquidPoolSurface &pool,
     {
         return false;
     }
-    outSpansSurface = (probe.zMin <= pool.planeHeight - 0.02f) && (probe.zMax >= pool.planeHeight + 0.02f);
-    outCrossedDown = probe.hasPrev && (probe.prevZMin > pool.planeHeight) && (probe.zMin <= pool.planeHeight - 0.02f);
+    const float plane = pool.planeHeight;
+    outSpansSurface = (probe.zMin <= plane - 0.02f) && (probe.zMax >= plane + 0.02f);
+    const bool zMinCrossed = (probe.prevZMin > plane) && (probe.zMin <= plane);
+    const bool centerCrossed = !probe.isCamera && (probe.prevCenterH > plane) && (probe.curCenterH <= plane);
+    outCrossedDown = probe.hasPrev && (zMinCrossed || centerCrossed);
     return outSpansSurface || outCrossedDown;
+}
+
+LiquidAutoSplashEvent BuildAutoSplashEvent(const Vec3 &surfacePos,
+                                           const Vec3 &up,
+                                           const WakeProbeMotion &probe,
+                                           const WakeKinematics &kin,
+                                           QrParticleMediumKind medium)
+{
+    constexpr float kRefLinearSizeMeters = 0.48f;
+    const float equiv = std::max(probe.equivSize, 0.05f);
+    const float impactSpeed = std::max(-kin.vz, Length(probe.vel) * 0.65f);
+
+    LiquidAutoSplashEvent ev = {};
+    ev.position[0] = surfacePos.x;
+    ev.position[1] = surfacePos.y;
+    ev.position[2] = surfacePos.z;
+    ev.normal[0] = up.x;
+    ev.normal[1] = up.y;
+    ev.normal[2] = up.z;
+    ev.velocity[0] = probe.vel.x;
+    ev.velocity[1] = probe.vel.y;
+    ev.velocity[2] = probe.vel.z;
+    ev.sizeScale = std::clamp(equiv / kRefLinearSizeMeters, 0.25f, 3.60f);
+    ev.impactEnergy = std::clamp(impactSpeed / 4.2f, 0.50f, 2.20f);
+    ev.medium = medium;
+    return ev;
+}
+
+bool IsSplashableMedium(QrParticleMediumKind medium)
+{
+    return medium == QR_PARTICLE_MEDIUM_WATER ||
+           medium == QR_PARTICLE_MEDIUM_SLIME ||
+           medium == QR_PARTICLE_MEDIUM_LAVA;
+}
+
+bool ShouldEmitAutoSplash(const LiquidPoolSurface &pool,
+                          const WakeProbeEnv &env,
+                          const WakeProbeMotion &probe,
+                          const WakeKinematics &kin,
+                          bool crossedDown)
+{
+    return crossedDown && kin.vz < -0.45f && !probe.isCamera && probe.allowAutoSplash &&
+           env.autoSplashes != nullptr && env.autoSplashes->size() < env.maxAutoSplashes &&
+           IsSplashableMedium(pool.medium);
+}
+
+bool ShouldEmitPlungeRing(bool crossedDown, float vz, size_t impulseCount, size_t maxImpulses)
+{
+    return crossedDown && vz < -0.5f && impulseCount < maxImpulses;
+}
+
+bool ShouldEmitWadeWake(bool spansSurface, float horizSpeed, size_t impulseCount, size_t maxImpulses)
+{
+    return spansSurface && horizSpeed > 0.25f && impulseCount < maxImpulses;
 }
 
 void TryEmitPoolProbeImpulses(const LiquidPoolSurface &pool,
@@ -1657,13 +1724,19 @@ void TryEmitPoolProbeImpulses(const LiquidPoolSurface &pool,
     const float planeDelta = pool.planeHeight - Dot(probe.curCenter, env.frame.up);
     const Vec3 surfacePos = probe.curCenter + env.frame.up * planeDelta;
 
-    if (crossedDown && kin.vz < -0.5f)
+    if (ShouldEmitPlungeRing(crossedDown, kin.vz, outImpulses.size(), env.maxImpulses))
     {
         outImpulses.push_back(BuildPlungeRingImpulse(
-            surfacePos, probe.vel, kin.vz, probe.radiusFootprint, pool.medium));
+            surfacePos, probe.vel, kin.vz, probe.radiusFootprint, probe.equivSize, pool.medium));
     }
 
-    if (spansSurface && kin.horizSpeed > 0.25f && outImpulses.size() < env.maxImpulses)
+    if (ShouldEmitAutoSplash(pool, env, probe, kin, crossedDown))
+    {
+        env.autoSplashes->push_back(BuildAutoSplashEvent(
+            surfacePos, env.frame.up, probe, kin, pool.medium));
+    }
+
+    if (ShouldEmitWadeWake(spansSurface, kin.horizSpeed, outImpulses.size(), env.maxImpulses))
     {
         outImpulses.push_back(BuildWadeWakeImpulse(
             surfacePos, kin.horizVel, kin.horizSpeed, probe.radiusFootprint, pool.medium));
@@ -1674,7 +1747,14 @@ void EmitProbeImpulsesForPools(const WakeProbeEnv &env,
                                const WakeProbeMotion &probe,
                                std::vector<QrLiquidWaveImpulseInfo> &outImpulses)
 {
-    if (env.pools == nullptr || outImpulses.size() >= env.maxImpulses)
+    if (env.pools == nullptr)
+    {
+        return;
+    }
+
+    const bool impulseRoom = outImpulses.size() < env.maxImpulses;
+    const bool splashRoom = env.autoSplashes != nullptr && env.autoSplashes->size() < env.maxAutoSplashes;
+    if (!impulseRoom && !splashRoom)
     {
         return;
     }
@@ -1691,7 +1771,10 @@ void EmitProbeImpulsesForPools(const WakeProbeEnv &env,
 
     for (const LiquidPoolSurface &pool : *env.pools)
     {
-        if (outImpulses.size() >= env.maxImpulses)
+        const bool stillNeedsImpulse = outImpulses.size() < env.maxImpulses;
+        const bool stillNeedsSplash =
+            env.autoSplashes != nullptr && env.autoSplashes->size() < env.maxAutoSplashes;
+        if (!stillNeedsImpulse && !stillNeedsSplash)
         {
             break;
         }
@@ -1713,10 +1796,169 @@ MoverExtent ComputeMoverHorizontalExtent(const WakeAxisFrame &frame,
     const float ch = Dot(ext.center, frame.up);
     ext.zMin = ch - hz;
     ext.zMax = ch + hz;
+    const float sx = std::max(pmax[0] - pmin[0], 0.02f);
+    const float sy = std::max(pmax[1] - pmin[1], 0.02f);
+    const float sz = std::max(pmax[2] - pmin[2], 0.02f);
+    ext.volume = sx * sy * sz;
     return ext;
 }
 
+void RecordCameraPrevPos(const LiquidWakeGenerateInput &in, LiquidWakeGenerateOutput &out)
+{
+    if (in.hasCameraPos && in.cameraPos != nullptr && out.cameraState != nullptr)
+    {
+        out.cameraState->prevPos[0] = in.cameraPos[0];
+        out.cameraState->prevPos[1] = in.cameraPos[1];
+        out.cameraState->prevPos[2] = in.cameraPos[2];
+        out.cameraState->hasPrev = true;
+    }
+}
+
+void EmitCameraWakeProbe(const WakeProbeEnv &probeEnv,
+                         const LiquidWakeGenerateInput &in,
+                         LiquidWakeGenerateOutput &out)
+{
+    if (!in.hasCameraPos || in.cameraPos == nullptr || out.cameraState == nullptr)
+    {
+        return;
+    }
+
+    const Vec3 cam = { in.cameraPos[0], in.cameraPos[1], in.cameraPos[2] };
+    const float ch = Dot(cam, probeEnv.frame.up);
+
+    if (out.cameraState->hasPrev)
+    {
+        const Vec3 prev = {
+            out.cameraState->prevPos[0],
+            out.cameraState->prevPos[1],
+            out.cameraState->prevPos[2],
+        };
+        const Vec3 delta = cam - prev;
+        if (Length(delta) <= 4.0f)
+        {
+            const float prevH = Dot(prev, probeEnv.frame.up);
+            const WakeProbeMotion camProbe = {
+                cam,
+                0.42f,
+                ch - 1.10f,
+                ch + 0.15f,
+                prevH - 1.10f,
+                ch,
+                prevH,
+                0.85f,
+                delta * (1.0f / in.dt),
+                true,
+                true,
+                false,
+            };
+            EmitProbeImpulsesForPools(probeEnv, camProbe, *out.impulses);
+        }
+    }
+
+    out.cameraState->prevPos[0] = cam.x;
+    out.cameraState->prevPos[1] = cam.y;
+    out.cameraState->prevPos[2] = cam.z;
+    out.cameraState->hasPrev = true;
+}
+
+bool BuildMoverWakeProbe(const WakeAxisFrame &frame,
+                         const LiquidWakeMoverBounds &m,
+                         float invDt,
+                         WakeProbeMotion &outProbe)
+{
+    if (!m.hasPrev)
+    {
+        return false;
+    }
+
+    const MoverExtent curExt = ComputeMoverHorizontalExtent(frame, m.min, m.max);
+    if (curExt.radius <= 0.01f || curExt.radius > 8.0f || (curExt.zMax - curExt.zMin) > 8.0f)
+    {
+        return false;
+    }
+
+    const MoverExtent prevExt = ComputeMoverHorizontalExtent(frame, m.prevMin, m.prevMax);
+    const Vec3 delta = curExt.center - prevExt.center;
+    if (Length(delta) > 4.0f)
+    {
+        return false;
+    }
+
+    outProbe = {
+        curExt.center,
+        std::clamp(curExt.radius * 0.7f, 0.22f, 1.15f),
+        curExt.zMin,
+        curExt.zMax,
+        prevExt.zMin,
+        Dot(curExt.center, frame.up),
+        Dot(prevExt.center, frame.up),
+        std::cbrt(curExt.volume),
+        delta * invDt,
+        true,
+        false,
+        m.allowAutoSplash,
+    };
+    return true;
+}
+
+bool HasWakeOutputCapacity(const LiquidWakeGenerateOutput &out)
+{
+    return out.impulses->size() < out.maxImpulses ||
+           (out.autoSplashes != nullptr && out.autoSplashes->size() < out.maxAutoSplashes);
+}
+
 } // namespace
+
+void GenerateAutomaticLiquidWake(const LiquidWakeGenerateInput &in,
+                                 LiquidWakeGenerateOutput &out)
+{
+    if (in.pools == nullptr || in.pools->empty() || out.impulses == nullptr)
+    {
+        return;
+    }
+
+    if (in.dt <= 1e-5f)
+    {
+        RecordCameraPrevPos(in, out);
+        return;
+    }
+
+    const float defaultUp[3] = { 0.0f, 0.0f, 1.0f };
+    const float *upSrc = (in.sceneUp != nullptr) ? in.sceneUp : defaultUp;
+    const Vec3 up = SafeNormalize({ upSrc[0], upSrc[1], upSrc[2] }, { 0.0f, 0.0f, 1.0f });
+    float rawAx[3] = {};
+    float rawAy[3] = {};
+    BuildLiquidWaveBasis(upSrc, rawAx, rawAy);
+    const WakeAxisFrame frame = {
+        up,
+        { rawAx[0], rawAx[1], rawAx[2] },
+        { rawAy[0], rawAy[1], rawAy[2] },
+    };
+    const WakeProbeEnv probeEnv = {
+        in.pools, frame, out.maxImpulses, out.autoSplashes, out.maxAutoSplashes,
+    };
+
+    EmitCameraWakeProbe(probeEnv, in, out);
+
+    if (in.movers == nullptr)
+    {
+        return;
+    }
+
+    const float invDt = 1.0f / in.dt;
+    for (const LiquidWakeMoverBounds &m : *in.movers)
+    {
+        if (!HasWakeOutputCapacity(out))
+        {
+            break;
+        }
+        WakeProbeMotion moverProbe = {};
+        if (BuildMoverWakeProbe(frame, m, invDt, moverProbe))
+        {
+            EmitProbeImpulsesForPools(probeEnv, moverProbe, *out.impulses);
+        }
+    }
+}
 
 void GenerateAutomaticLiquidWakeImpulses(const std::vector<LiquidPoolSurface> &pools,
                                          const float sceneUp[3],
@@ -1728,88 +1970,14 @@ void GenerateAutomaticLiquidWakeImpulses(const std::vector<LiquidPoolSurface> &p
                                          std::vector<QrLiquidWaveImpulseInfo> &outImpulses,
                                          size_t maxImpulses)
 {
-    if (pools.empty() || dt <= 1e-5f)
-    {
-        if (hasCameraPos)
-        {
-            ioCameraState.prevPos[0] = cameraPos[0];
-            ioCameraState.prevPos[1] = cameraPos[1];
-            ioCameraState.prevPos[2] = cameraPos[2];
-            ioCameraState.hasPrev = true;
-        }
-        return;
-    }
-
-    const Vec3 up = SafeNormalize({ sceneUp[0], sceneUp[1], sceneUp[2] }, { 0.0f, 0.0f, 1.0f });
-    float rawAx[3] = {};
-    float rawAy[3] = {};
-    BuildLiquidWaveBasis(sceneUp, rawAx, rawAy);
-    const WakeAxisFrame frame = {
-        up,
-        { rawAx[0], rawAx[1], rawAx[2] },
-        { rawAy[0], rawAy[1], rawAy[2] },
+    const LiquidWakeGenerateInput in = {
+        &pools, sceneUp, cameraPos, hasCameraPos, &movers, dt,
     };
-    const WakeProbeEnv probeEnv = { &pools, frame, maxImpulses };
-
-    if (hasCameraPos)
-    {
-        const Vec3 cam = { cameraPos[0], cameraPos[1], cameraPos[2] };
-        const float ch = Dot(cam, up);
-
-        if (ioCameraState.hasPrev)
-        {
-            const Vec3 prev = { ioCameraState.prevPos[0], ioCameraState.prevPos[1], ioCameraState.prevPos[2] };
-            const Vec3 delta = cam - prev;
-            if (Length(delta) <= 4.0f)
-            {
-                const WakeProbeMotion camProbe = {
-                    cam, 0.42f, ch - 1.10f, ch + 0.15f, Dot(prev, up) - 1.10f, delta * (1.0f / dt), true
-                };
-                EmitProbeImpulsesForPools(probeEnv, camProbe, outImpulses);
-            }
-        }
-
-        ioCameraState.prevPos[0] = cam.x;
-        ioCameraState.prevPos[1] = cam.y;
-        ioCameraState.prevPos[2] = cam.z;
-        ioCameraState.hasPrev = true;
-    }
-
-    for (const LiquidWakeMoverBounds &m : movers)
-    {
-        if (outImpulses.size() >= maxImpulses)
-        {
-            break;
-        }
-        if (!m.hasPrev)
-        {
-            continue;
-        }
-
-        const MoverExtent curExt = ComputeMoverHorizontalExtent(frame, m.min, m.max);
-        if (curExt.radius <= 0.01f || curExt.radius > 8.0f || (curExt.zMax - curExt.zMin) > 8.0f)
-        {
-            continue;
-        }
-
-        const MoverExtent prevExt = ComputeMoverHorizontalExtent(frame, m.prevMin, m.prevMax);
-        const Vec3 delta = curExt.center - prevExt.center;
-        if (Length(delta) > 4.0f)
-        {
-            continue;
-        }
-
-        const WakeProbeMotion moverProbe = {
-            curExt.center,
-            std::clamp(curExt.radius * 0.7f, 0.22f, 1.15f),
-            curExt.zMin,
-            curExt.zMax,
-            prevExt.zMin,
-            delta * (1.0f / dt),
-            true,
-        };
-        EmitProbeImpulsesForPools(probeEnv, moverProbe, outImpulses);
-    }
+    LiquidWakeGenerateOutput out = {};
+    out.cameraState = &ioCameraState;
+    out.impulses = &outImpulses;
+    out.maxImpulses = maxImpulses;
+    GenerateAutomaticLiquidWake(in, out);
 }
 
 } // namespace qray

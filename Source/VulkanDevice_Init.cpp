@@ -81,6 +81,7 @@
 #include "RHI/RhiRtIndirectPass.h"
 #include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiWaterCausticsPass.h"
+#include "RHI/RhiWaterMurkPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
 #include "RHI/RhiRtReflRefrPass.h"
 #include "RHI/RhiShadowMapPass.h"
@@ -214,17 +215,19 @@ void VulkanDevice::WireSurfaceStainPassToRtPasses()
     nvrhi::ITexture *pAlbedo = rhiSurfaceStainPass->GetAlbedoTexture();
     nvrhi::ITexture *pSurface = rhiSurfaceStainPass->GetSurfaceTexture();
     nvrhi::ISampler *pSampler = rhiSurfaceStainPass->GetSampler();
+    nvrhi::IBuffer *pWaterWet = rhiSurfaceStainPass->GetWaterWetVolumesBuffer();
+    nvrhi::IBuffer *pTracedDecals = rhiSurfaceStainPass->GetTracedDecalsBuffer();
     if (rhiRtPrimaryPass != nullptr)
     {
-        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtIndirectPass != nullptr)
     {
-        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtReflRefrPass != nullptr)
     {
-        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
 }
 
@@ -383,6 +386,21 @@ void VulkanDevice::InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *inf
         {
             rhiWaterCausticsPass.reset();
             Print("Warning: RHI: the water caustics pass is unavailable");
+        }
+
+        rhiWaterMurkPass = std::make_shared<RhiWaterMurkPass>();
+        RhiWaterMurkPass::CreateDesc murkDesc;
+        murkDesc.device = nvrhi->GetDevice();
+        murkDesc.frameContext = rhiFrameContext.get();
+        murkDesc.textureTable = rhiTextureTable.get();
+        murkDesc.primaryPass = rhiRtPrimaryPass.get();
+        murkDesc.directPass = rhiRtDirectPass.get();
+        murkDesc.shaderFolderPath = info->pShaderFolderPath;
+        murkDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiWaterMurkPass->Create(murkDesc))
+        {
+            rhiWaterMurkPass.reset();
+            Print("Warning: RHI: the water murk pass is unavailable");
         }
     }
 
@@ -851,6 +869,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
             nvrhiFrameSkeleton->SetIdTech8GiPass(rhiIdTech8GiPass.get());
             nvrhiFrameSkeleton->SetWaterCausticsPass(rhiWaterCausticsPass.get());
+            nvrhiFrameSkeleton->SetWaterMurkPass(rhiWaterMurkPass.get());
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
@@ -952,6 +971,7 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiWaterMurkPass.reset();
     rhiWaterCausticsPass.reset();
     rhiIdTech8GiPass.reset();
     rhiMotionBlurPass.reset();

@@ -245,16 +245,22 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         }
         else
         {
-            float froxelPxY = clamp(
-                (float)renderSize.y / max((float)lightShaftParams[0].accumVolumeSizeY, 1.0), 1.0, 12.0);
-            if (lightShaftParams[0].smokePuffCount > 0u)
+            const int2 cbPix = getCheckerboardPix(iPosition);
+            const uint surfaceFlags = asuint(framebufSurfacePosition_Sampled.Load(int3(cbPix, 0)).w);
+            if ((surfaceFlags & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON |
+                                 INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) == 0u)
             {
-                const float centerT = saturate(lightShaftScatter.Load(int3(iPosition, 0)).a);
-                froxelPxY *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
+                float froxelPxY = clamp(
+                    (float)renderSize.y / max((float)lightShaftParams[0].accumVolumeSizeY, 1.0), 1.0, 12.0);
+                if (lightShaftParams[0].smokePuffCount > 0u)
+                {
+                    const float centerT = saturate(lightShaftScatter.Load(int3(iPosition, 0)).a);
+                    froxelPxY *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
+                }
+                filteredShaft = filterLightShaft1D(
+                    lightShaftScatter, framebufQ2ViewDepth_Sampled, occluderDepthTex, iPosition, renderSize,
+                    int2(0, 1), froxelPxY);
             }
-            filteredShaft = filterLightShaft1D(
-                lightShaftScatter, framebufQ2ViewDepth_Sampled, occluderDepthTex, iPosition, renderSize,
-                int2(0, 1), froxelPxY);
         }
 
         lightShafts = filteredShaft.rgb;

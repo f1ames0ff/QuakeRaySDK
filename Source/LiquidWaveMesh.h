@@ -88,12 +88,42 @@ struct LiquidWakeMoverBounds
     float prevMin[3] = {};
     float prevMax[3] = {};
     bool hasPrev = false;
+    bool allowAutoSplash = true;
+};
+
+struct LiquidAutoSplashEvent
+{
+    float position[3] = {};
+    float normal[3] = {};
+    float velocity[3] = {};
+    float sizeScale = 0.5f;
+    float impactEnergy = 1.0f;
+    QrParticleMediumKind medium = QR_PARTICLE_MEDIUM_AIR;
 };
 
 struct LiquidWakeCameraState
 {
     bool hasPrev = false;
     float prevPos[3] = {};
+};
+
+struct LiquidWakeGenerateInput
+{
+    const std::vector<LiquidPoolSurface> *pools = nullptr;
+    const float *sceneUp = nullptr;
+    const float *cameraPos = nullptr;
+    bool hasCameraPos = false;
+    const std::vector<LiquidWakeMoverBounds> *movers = nullptr;
+    float dt = 0.0f;
+};
+
+struct LiquidWakeGenerateOutput
+{
+    LiquidWakeCameraState *cameraState = nullptr;
+    std::vector<QrLiquidWaveImpulseInfo> *impulses = nullptr;
+    std::vector<LiquidAutoSplashEvent> *autoSplashes = nullptr;
+    size_t maxImpulses = 0u;
+    size_t maxAutoSplashes = 16u;
 };
 
 struct alignas(16) ShLiquidWaveGeomTransform
@@ -153,6 +183,9 @@ uint32_t PackLiquidPoolAndMedium(int32_t zBucket, QrParticleMediumKind medium);
 
 LiquidWaveBuildResult BuildSubdividedLiquidStaticMeshes(const std::vector<QueuedStaticLiquidUpload> &inputs,
                                                         const float sceneUp[3]);
+
+void GenerateAutomaticLiquidWake(const LiquidWakeGenerateInput &in,
+                                 LiquidWakeGenerateOutput &out);
 
 void GenerateAutomaticLiquidWakeImpulses(const std::vector<LiquidPoolSurface> &pools,
                                          const float sceneUp[3],

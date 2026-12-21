@@ -244,6 +244,7 @@ struct EditorRenderSettings
     bool underwaterEnabled = QR_DEFAULT_UNDERWATER != 0.0f;                        // rt_underwater
     float underwaterMurkIntensity = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;        // rt_underwater_murk
     float underwaterMurkDensity = QR_DEFAULT_UNDERWATER_MURK_DENSITY;            // rt_underwater_murk_density
+    float underwaterMurkSoftness = QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;          // rt_underwater_murk_softness
     float underwaterBlurStrength = QR_DEFAULT_UNDERWATER_BLUR_STRENGTH;          // rt_underwater_blur
     float underwaterParticleIntensity = QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY; // rt_underwater_particles
     float underwaterParticleDensity = QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY;    // rt_underwater_particles_density
@@ -508,6 +509,7 @@ void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRe
 void ResetEditorSkySunSettings(EditorRenderSettings &dst, const EditorRenderSettings &src,
                                EditorSunState &dstSun, const EditorSunState &srcSun);
 void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
+void ResetEditorLiquidsSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
 
 // Builds a non-colliding screenshot output PNG path under `<mod-or-session-dir>/screenshots/`.
 std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,

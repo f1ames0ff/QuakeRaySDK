@@ -138,7 +138,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             particleLayer = resolveParticleLayer(pix, particleLayer);
         }
-        hdr = particleLayer.rgb + hdr * (1.0 - saturate(particleLayer.a));
+        const float layerAlpha = saturate(particleLayer.a);
+        const float scalarTrans = 1.0 - layerAlpha;
+        float3 transRgb = (float3)scalarTrans;
+        if (layerAlpha > 0.01 && layerAlpha < 0.99)
+        {
+            const float peak = max(particleLayer.r, max(particleLayer.g, particleLayer.b));
+            if (peak > 1e-5)
+            {
+                const float3 normRgb = max(particleLayer.rgb, (float3)0.0) / peak;
+                const float minNorm = min(normRgb.r, min(normRgb.g, normRgb.b));
+                const float purity = smoothstep(0.65, 0.96, 1.0 - minNorm);
+                if (purity > 1e-4)
+                {
+                    const float safeT = max(scalarTrans, 1e-4);
+                    transRgb = pow((float3)safeT, (float3)1.0 + ((float3)1.0 - normRgb) * (2.2 * purity));
+                }
+            }
+        }
+        hdr = particleLayer.rgb + hdr * transRgb;
     }
     if (globalUniform.glassBlur != 0u && abs(glass) >= 1.0)
     {

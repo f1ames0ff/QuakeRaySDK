@@ -7830,6 +7830,94 @@ void EditorApp::ResetSystemTab()
     ClearDirtyFlagIfClean();
 }
 
+namespace
+{
+
+bool DrawLiquidsColorsAndSurfaceSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    EditorGuiSectionHeader(
+        "Water & Acid / Slime",
+        "Global absorption tint and wave motion shared by water and acid liquids (lava uses Lava & Heat).");
+
+    float prevWater[3] = { s.waterColor[0], s.waterColor[1], s.waterColor[2] };
+    float prevAcid[3] = { s.acidColor[0], s.acidColor[1], s.acidColor[2] };
+    DrawColorSettingRow("rt_water_color", s.waterColor, b.waterColor);
+    DrawColorSettingRow("rt_water_acidcolor", s.acidColor, b.acidColor);
+    const bool colorsChanged = !ColorEq(prevWater, s.waterColor) || !ColorEq(prevAcid, s.acidColor);
+
+    ImGui::TextDisabled("Per-surface water color overrides remain available under Materials.");
+    const FloatSettingRow waveRows[] = {
+        { "rt_water_speed", &s.waterSpeed, b.waterSpeed, 0.0f, 2.0f, "%.2f m/s" },
+        { "rt_water_normstren", &s.waterNormalStrength, b.waterNormalStrength, 0.0f, 4.0f, "%.2f" },
+        { "rt_water_normsharp", &s.waterNormalSharpness, b.waterNormalSharpness, 0.0f, 16.0f, "%.2f" },
+        { "rt_water_scale", &s.waterScale, b.waterScale, 0.1f, 4.0f, "%.2f m" },
+    };
+    DrawFloatSettingRows(waveRows, std::size(waveRows));
+    return colorsChanged;
+}
+
+void DrawLiquidsUnderwaterSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    EditorGuiSectionHeader(
+        "Underwater & Liquid Murk",
+        "Volumetric scattering, transition smoothness, depth blur, and suspended particles.");
+    DrawBoolSettingRow("rt_underwater", &s.underwaterEnabled, b.underwaterEnabled);
+    if (!s.underwaterEnabled)
+    {
+        return;
+    }
+
+    const FloatSettingRow murkRows[] = {
+        { "rt_underwater_murk", &s.underwaterMurkIntensity, b.underwaterMurkIntensity, 0.0f, 2.0f, "%.2f" },
+        { "rt_underwater_murk_density", &s.underwaterMurkDensity, b.underwaterMurkDensity, 0.0f, 3.0f, "%.2f" },
+        { "rt_underwater_murk_softness", &s.underwaterMurkSoftness, b.underwaterMurkSoftness, 0.0f, 2.0f, "%.2f" },
+        { "rt_underwater_blur", &s.underwaterBlurStrength, b.underwaterBlurStrength, 0.0f, 2.0f, "%.2f" },
+        { "rt_underwater_particles", &s.underwaterParticleIntensity, b.underwaterParticleIntensity, 0.0f, 2.0f, "%.2f" },
+        { "rt_underwater_particles_density", &s.underwaterParticleDensity, b.underwaterParticleDensity, 0.0f, 2.0f, "%.2f" },
+    };
+    DrawFloatSettingRows(murkRows, std::size(murkRows));
+}
+
+void DrawLiquidsCausticsSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    EditorGuiSectionHeader(
+        "Caustics",
+        "Underwater refracted and above-water reflected caustic patterns from light sources.");
+    DrawBoolSettingRow("rt_caustics", &s.causticsEnabled, b.causticsEnabled);
+    if (!s.causticsEnabled)
+    {
+        return;
+    }
+
+    const FloatSettingRow causticRows[] = {
+        { "rt_caustics_intensity", &s.causticsIntensity, b.causticsIntensity, 0.0f, 4.0f, "%.2f" },
+        { "rt_caustics_reflected", &s.causticsReflectedIntensity, b.causticsReflectedIntensity, 0.0f, 3.0f, "%.2f" },
+        { "rt_caustics_scale", &s.causticsScale, b.causticsScale, 0.25f, 4.0f, "%.2f" },
+        { "rt_caustics_dispersion", &s.causticsDispersion, b.causticsDispersion, 0.0f, 2.0f, "%.2f" },
+        { "rt_caustics_max_distance", &s.causticsMaxDistance, b.causticsMaxDistance, 1.0f, 32.0f, "%.1f m" },
+    };
+    DrawFloatSettingRows(causticRows, std::size(causticRows));
+}
+
+} // namespace
+
+void EditorApp::ResetLiquidsTab()
+{
+    ResetEditorLiquidsSettings(m_settings, m_baselineSettings);
+    m_runtime.particlesDirty = true;
+    ClearDirtyFlagIfClean();
+}
+
+void EditorApp::DrawMaterialEditorLiquidsTab()
+{
+    if (DrawLiquidsColorsAndSurfaceSection(m_settings, m_baselineSettings))
+    {
+        m_runtime.particlesDirty = true;
+    }
+    DrawLiquidsUnderwaterSection(m_settings, m_baselineSettings);
+    DrawLiquidsCausticsSection(m_settings, m_baselineSettings);
+}
+
 void EditorApp::DrawMaterialEditorSystemTab()
 {
     DrawSystemTab();
@@ -7837,7 +7925,8 @@ void EditorApp::DrawMaterialEditorSystemTab()
 
 void EditorApp::ResetActiveMaterialTab()
 {
-    if (m_materialTab == 0 && m_selectedMaterial >= 0)
+    if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Materials) &&
+        m_selectedMaterial >= 0)
     {
         const std::string &name = m_materials.NameAt(size_t(m_selectedMaterial));
         const int32_t b = m_baselineMaterials.IndexOf(name);
@@ -7845,7 +7934,8 @@ void EditorApp::ResetActiveMaterialTab()
             b >= 0 ? m_baselineMaterials.At(size_t(b)) : EditorMaterialParams{};
         MarkMaterialEdited(m_selectedMaterial);
     }
-    else if (m_materialTab == 1 && m_previewMaterialIndex >= 0)
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Models) &&
+             m_previewMaterialIndex >= 0)
     {
         const std::string &name = m_materials.NameAt(size_t(m_previewMaterialIndex));
         const int32_t b = m_baselineMaterials.IndexOf(name);
@@ -7853,12 +7943,16 @@ void EditorApp::ResetActiveMaterialTab()
             b >= 0 ? m_baselineMaterials.At(size_t(b)) : EditorMaterialParams{};
         MarkMaterialEdited(m_previewMaterialIndex);
     }
-    else if (m_materialTab == 2)
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Entities))
     {
         m_runtime.ClearSurfaceRuntimeState();
         MarkSurfacesEdited();
     }
-    else if (m_materialTab == 3)
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Liquids))
+    {
+        ResetLiquidsTab();
+    }
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::System))
     {
         ResetSystemTab();
     }
@@ -7875,11 +7969,11 @@ void EditorApp::DrawMaterialEditorPanel()
     m_panelLeft = ImGui::GetWindowPos().x;
 
     DrawPanelActionBar(false);
-    static constexpr const char *kTabs[] = { "Materials", "Models", "Surfaces & Groups", "System" };
     bool resetClicked = false;
-    EditorGuiTabs(kTabs, 4, &m_materialTab, true, &resetClicked,
+    EditorGuiTabs(kEditorMaterialTabLabels, static_cast<int32_t>(EditorMaterialTab::Count),
+                  &m_materialTab, true, &resetClicked,
                   "Reset current tab parameters to baseline");
-    if (m_materialTab != 1)
+    if (m_materialTab != static_cast<int32_t>(EditorMaterialTab::Models))
     {
         m_previewModelDragging = false;
         m_previewPanDragging = false;
@@ -7890,17 +7984,21 @@ void EditorApp::DrawMaterialEditorPanel()
     }
 
     EditorGuiBeginScroll("##MaterialScroll");
-    if (m_materialTab == 0)
+    if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Materials))
     {
         DrawMaterialEditorMaterialsTab();
     }
-    else if (m_materialTab == 1)
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Models))
     {
         DrawMaterialEditorModelsTab();
     }
-    else if (m_materialTab == 2)
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Entities))
     {
         DrawMaterialSurfacesAndGroupsTab();
+    }
+    else if (m_materialTab == static_cast<int32_t>(EditorMaterialTab::Liquids))
+    {
+        DrawMaterialEditorLiquidsTab();
     }
     else
     {

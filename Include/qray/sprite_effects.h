@@ -245,6 +245,45 @@ inline std::string Normalize(const char *name)
     return s;
 }
 
+inline void SetPresetColor(QrFloat4D &c, float r, float g, float bl, float a)
+{
+    c.data[0] = r;
+    c.data[1] = g;
+    c.data[2] = bl;
+    c.data[3] = a;
+}
+
+inline void InitWaterBubblesPreset(EffectPreset &p, QrParticleBurstInfo &b)
+{
+    p.gpu.enabled = true;
+    p.gpu.spawnRate = 8.0f;
+    p.gpu.curl = true;
+    p.gpu.curlIntensity = 0.85f;
+    p.gpu.curlMaxSpeed = 0.9f;
+    b.coneHalfAngleRadians = 0.35f;
+    b.originJitterRadius = 0.08f;
+    b.speedMin = 0.25f;
+    b.speedMax = 0.70f;
+    b.sizeStartMin = 0.016f;
+    b.sizeStartMax = 0.036f;
+    b.sizeEndScale = 1.15f;
+    b.lifetimeMin = 1.8f;
+    b.lifetimeMax = 3.6f;
+    b.gravityScale = -0.18f;
+    b.drag = 1.6f;
+    b.renderMode = QR_GPU_PARTICLE_RENDER_BUBBLE;
+    b.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT |
+              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+              QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT;
+    b.mediumResponse.buoyancy = 0.85f;
+    b.mediumResponse.dragScale = 1.2f;
+    b.mediumResponse.entrySpeedRetention = 0.5f;
+    b.mediumResponse.turbulenceScale = 0.9f;
+    SetPresetColor(b.colorStart, 0.85f, 0.94f, 1.0f, 0.78f);
+    SetPresetColor(b.colorEnd, 0.85f, 0.94f, 1.0f, 0.38f);
+}
+
 inline EffectPreset BuiltInPreset(PresetId id)
 {
     EffectPreset p;
@@ -252,8 +291,6 @@ inline EffectPreset BuiltInPreset(PresetId id)
     b.count = 1u;
     b.sizeEndScale = 1.0f;
     b.material = QR_NO_MATERIAL;
-
-    auto setColor = [](QrFloat4D &c, float r, float g, float bl, float a) { c.data[0] = r; c.data[1] = g; c.data[2] = bl; c.data[3] = a; };
 
     switch (id)
     {
@@ -283,8 +320,8 @@ inline EffectPreset BuiltInPreset(PresetId id)
         b.renderMode = QR_GPU_PARTICLE_RENDER_SPARK;
         b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT |
                   QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT;
-        setColor(b.colorStart, 1.0f, 0.55f, 0.15f, 1.0f);
-        setColor(b.colorEnd, 0.9f, 0.1f, 0.02f, 0.0f);
+        SetPresetColor(b.colorStart, 1.0f, 0.55f, 0.15f, 1.0f);
+        SetPresetColor(b.colorEnd, 0.9f, 0.1f, 0.02f, 0.0f);
         break;
     case PresetId::SparksShower:
         p.gpu.enabled = true;
@@ -296,21 +333,11 @@ inline EffectPreset BuiltInPreset(PresetId id)
         b.renderMode = QR_GPU_PARTICLE_RENDER_SPARK;
         b.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT |
                   QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT;
-        setColor(b.colorStart, 1.0f, 0.78f, 0.30f, 1.0f);
-        setColor(b.colorEnd, 1.0f, 0.14f, 0.02f, 0.0f);
+        SetPresetColor(b.colorStart, 1.0f, 0.78f, 0.30f, 1.0f);
+        SetPresetColor(b.colorEnd, 1.0f, 0.14f, 0.02f, 0.0f);
         break;
     case PresetId::WaterBubbles:
-        p.gpu.enabled = true;
-        p.gpu.spawnRate = 8.0f;
-        p.gpu.curl = true;
-        p.gpu.curlIntensity = 1.0f; p.gpu.curlMaxSpeed = 1.0f;
-        b.coneHalfAngleRadians = 0.3f; b.originJitterRadius = 0.08f;
-        b.speedMin = 0.3f; b.speedMax = 0.8f; b.sizeStartMin = 0.02f; b.sizeStartMax = 0.05f;
-        b.lifetimeMin = 2.0f; b.lifetimeMax = 4.0f; b.gravityScale = -0.1f; b.drag = 1.5f;
-        b.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
-        b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT;
-        setColor(b.colorStart, 0.7f, 0.85f, 1.0f, 0.8f);
-        setColor(b.colorEnd, 0.7f, 0.85f, 1.0f, 0.0f);
+        InitWaterBubblesPreset(p, b);
         break;
     case PresetId::MagicMist:
         p.smoke.enabled = true;
@@ -327,8 +354,8 @@ inline EffectPreset BuiltInPreset(PresetId id)
         b.renderMode = QR_GPU_PARTICLE_RENDER_SPARK;
         b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT |
                   QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT;
-        setColor(b.colorStart, 0.8f, 0.55f, 1.0f, 1.0f);
-        setColor(b.colorEnd, 0.4f, 0.2f, 0.9f, 0.0f);
+        SetPresetColor(b.colorStart, 0.8f, 0.55f, 1.0f, 1.0f);
+        SetPresetColor(b.colorEnd, 0.4f, 0.2f, 0.9f, 0.0f);
         break;
     case PresetId::SteamDroplets:
         p.smoke.enabled = true;
@@ -340,8 +367,8 @@ inline EffectPreset BuiltInPreset(PresetId id)
         b.restitution = 0.1f; b.friction = 0.9f;
         b.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
         b.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT;
-        setColor(b.colorStart, 0.75f, 0.85f, 0.95f, 0.9f);
-        setColor(b.colorEnd, 0.75f, 0.85f, 0.95f, 0.5f);
+        SetPresetColor(b.colorStart, 0.75f, 0.85f, 0.95f, 0.9f);
+        SetPresetColor(b.colorEnd, 0.75f, 0.85f, 0.95f, 0.5f);
         break;
     case PresetId::MagicOrbs:
         p.gpu.enabled = true;
@@ -353,8 +380,8 @@ inline EffectPreset BuiltInPreset(PresetId id)
         b.renderMode = QR_GPU_PARTICLE_RENDER_GLOW_ORB;
         b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
         b.coreColorPreserve = 1.0f;
-        setColor(b.colorStart, 1.0f, 0.08f, 0.06f, 0.95f);
-        setColor(b.colorEnd, 0.75f, 0.02f, 0.02f, 0.0f);
+        SetPresetColor(b.colorStart, 1.0f, 0.08f, 0.06f, 0.95f);
+        SetPresetColor(b.colorEnd, 0.75f, 0.02f, 0.02f, 0.0f);
         break;
     default:
         break;

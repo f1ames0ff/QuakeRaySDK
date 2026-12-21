@@ -4077,13 +4077,6 @@ void CheckUnderwaterPrepareFinalMurk(nvrhi::IDevice *device, const std::string &
     const std::vector<float> q2ViewDepths(pxCount, 12.0f);
     const std::vector<float> surfPosWorld(pxCount * 4u, 1.0f);
 
-    std::vector<float> surfPosFp = surfPosWorld;
-    const float fpFlagBits = std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON));
-    for (size_t i = 0; i < pxCount; ++i)
-    {
-        surfPosFp[i * 4u + 3u] = fpFlagBits;
-    }
-
     const ShTonemapping tm = MakeLinearNeutralTonemapping();
     PrepareFinalPush pushOff{};
     pushOff.opticalCaControl[1] = 1.0f;
@@ -4092,37 +4085,38 @@ void CheckUnderwaterPrepareFinalMurk(nvrhi::IDevice *device, const std::string &
     pushOn.opticalCaControl[3] = 1.0f;
 
     const auto waterGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_WATER);
+    const auto acidGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_ACID);
     const auto vacuumGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_VACUUM);
-    const auto glassGu = BuildUnderwaterTestGlobalUniform(W, H, MEDIA_TYPE_GLASS);
 
     const auto offOut = probe.RunWithUniform({
         0u, input, zeroBloom, pushOff, tm, waterGu, depths, surfPosWorld, q2ViewDepths});
     const auto waterOut = probe.RunWithUniform({
         0u, input, zeroBloom, pushOn, tm, waterGu, depths, surfPosWorld, q2ViewDepths});
+    const auto acidOut = probe.RunWithUniform({
+        0u, input, zeroBloom, pushOn, tm, acidGu, depths, surfPosWorld, q2ViewDepths});
     const auto vacuumOut = probe.RunWithUniform({
         0u, input, zeroBloom, pushOn, tm, vacuumGu, depths, surfPosWorld, q2ViewDepths});
-    const auto glassOut = probe.RunWithUniform({
-        0u, input, zeroBloom, pushOn, tm, glassGu, depths, surfPosWorld, q2ViewDepths});
-    const auto fpOut = probe.RunWithUniform({
-        0u, input, zeroBloom, pushOn, tm, waterGu, depths, surfPosFp, q2ViewDepths});
 
-    Require(MaxRgbDiff(vacuumOut, offOut) < 1e-4f, "dry air camera receives zero underwater murk");
-    Require(MaxRgbDiff(glassOut, offOut) < 1e-4f, "non-water/non-acid media receives zero underwater murk");
-    Require(MaxRgbDiff(fpOut, offOut) < 1e-4f, "first-person weapon receives zero underwater murk");
-    Require(MaxRgbDiff(waterOut, offOut) > 0.02f, "submerged water shifts far scene toward underwater murk");
-    const size_t centerIdx = (size_t(H / 2u) * W + (W / 2u)) * 4u;
-    Require(waterOut[centerIdx + 2u] > waterOut[centerIdx + 0u] + 0.01f,
-        "submerged water murk shifts toward cool blue-teal");
+    Require(MaxRgbDiff(waterOut, offOut) < 1e-4f,
+        "CmPrepareFinal does not inject screen-space murk glow in water");
+    Require(MaxRgbDiff(acidOut, offOut) < 1e-4f,
+        "CmPrepareFinal does not inject screen-space murk glow in acid");
+    Require(MaxRgbDiff(vacuumOut, offOut) < 1e-4f,
+        "CmPrepareFinal stays unchanged in dry air");
 
-    ShTonemapping darkTm = tm;
-    darkTm.adaptedLuminance = 1e-4f;
-    darkTm.avgLuminance = 1e-4f;
-    const auto darkOut = probe.RunWithUniform({
-        0u, darkInput, zeroBloom, pushOn, darkTm, waterGu, depths, surfPosWorld, q2ViewDepths});
-    for (size_t i = 0; i < darkOut.size(); i += 4u)
+    ShTonemapping brightScreenTm = tm;
+    brightScreenTm.adaptedLuminance = 0.25f;
+    brightScreenTm.avgLuminance = 0.25f;
+    const auto darkWaterOut = probe.RunWithUniform({
+        0u, darkInput, zeroBloom, pushOn, brightScreenTm, waterGu, depths, surfPosWorld, q2ViewDepths});
+    const auto darkAcidOut = probe.RunWithUniform({
+        0u, darkInput, zeroBloom, pushOn, brightScreenTm, acidGu, depths, surfPosWorld, q2ViewDepths});
+    for (size_t i = 0; i < pxCount * 4u; i += 4u)
     {
-        Require(darkOut[i] < 0.03f && darkOut[i + 1] < 0.03f && darkOut[i + 2] < 0.03f,
-            "dark cave gating keeps submerged murk dark");
+        Require(darkWaterOut[i] < 1e-4f && darkWaterOut[i + 1] < 1e-4f && darkWaterOut[i + 2] < 1e-4f,
+            "dark underwater water stays strictly zero even under bright screen-wide adaptation");
+        Require(darkAcidOut[i] < 1e-4f && darkAcidOut[i + 1] < 1e-4f && darkAcidOut[i + 2] < 1e-4f,
+            "dark underwater acid stays strictly zero even under bright screen-wide adaptation");
     }
 }
 

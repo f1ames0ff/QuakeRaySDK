@@ -262,10 +262,18 @@ void main(
         }
         else if (renderMode == GPU_PARTICLE_MODE_BILLBOARD)
         {
-            const float c = cos(p.spinData.x);
-            const float s = sin(p.spinData.x);
-            const float2 rCorner = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
-            worldPos += (camRight * rCorner.x + camUp * rCorner.y) * (0.5 * curSize);
+            const bool isBubbleQuad = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_BUBBLE;
+            if (isBubbleQuad)
+            {
+                worldPos += (camRight * (corner.x * 1.03) + camUp * (corner.y * 0.92)) * (0.5 * curSize);
+            }
+            else
+            {
+                const float c = cos(p.spinData.x);
+                const float s = sin(p.spinData.x);
+                const float2 rCorner = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+                worldPos += (camRight * rCorner.x + camUp * rCorner.y) * (0.5 * curSize);
+            }
         }
         else
         {
@@ -334,6 +342,8 @@ void main(
     const uint corePreserveBits = (asuint(p.stainConfig.z) >> 26u) & 0x1Fu;
     const float coreWhiteness = 1.0 - float(corePreserveBits) / 31.0;
     const bool isGlowOrb = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_GLOW_ORB;
+    const bool isBubble  = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_BUBBLE;
+    const float modeOffset = isBubble ? 4.0 : (isGlowOrb ? 2.0 : 0.0);
 
     outColor      = col;
     outUv         = uv;
@@ -342,7 +352,7 @@ void main(
     outMeta       = float4(float(liquidKind), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
     outWorldPos   = worldPos;
     outSoftDepth  = float2(camDist, softRange);
-    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + (isGlowOrb ? 2.0 : 0.0));
+    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + modeOffset);
     outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
     outViewDepth  = outPosition.w;
 }

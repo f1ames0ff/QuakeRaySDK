@@ -48,6 +48,34 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
     }
 }
 
+QrMediaType ResolveEditorViewerMedia(const std::vector<EditorResolvedMediumVolume> &volumes,
+                                     const float viewerPos[3])
+{
+    if (viewerPos == nullptr)
+    {
+        return QR_MEDIA_TYPE_VACUUM;
+    }
+
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        if (vol.kind != EditorParticleMediumType::Water &&
+            vol.kind != EditorParticleMediumType::Slime)
+        {
+            continue;
+        }
+        const bool inside =
+            viewerPos[0] >= vol.boundsMinUnits[0] && viewerPos[0] <= vol.boundsMaxUnits[0] &&
+            viewerPos[1] >= vol.boundsMinUnits[1] && viewerPos[1] <= vol.boundsMaxUnits[1] &&
+            viewerPos[2] >= vol.boundsMinUnits[2] && viewerPos[2] <= vol.boundsMaxUnits[2];
+        if (inside)
+        {
+            return vol.kind == EditorParticleMediumType::Slime ? QR_MEDIA_TYPE_ACID
+                                                               : QR_MEDIA_TYPE_WATER;
+        }
+    }
+    return QR_MEDIA_TYPE_VACUUM;
+}
+
 void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
                                                 bool hasValidMaterialEmission,
                                                 bool uniformFullTextureEmissive,
@@ -3200,6 +3228,8 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    outFrameParams.reflectRefract.typeOfMediaAroundCamera =
+        ResolveEditorViewerMedia(resolvedMediumVolumes, viewerPos);
     uint32_t lvCount = 0u;
     for (const EditorLocalLightVolume &lv : localLightVolumes)
     {
@@ -4271,15 +4301,18 @@ bool ShouldEmitParticleEntry(const EditorParticleEmitterDef &def)
 void ApplyAcidSettingsTint(const EditorRenderSettings &settings, QrParticleBurstInfo &burst)
 {
     auto linearizeSrgb = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
-    burst.colorStart.data[0] = settings.acidColor[0];
-    burst.colorStart.data[1] = settings.acidColor[1];
-    burst.colorStart.data[2] = settings.acidColor[2];
-    burst.colorEnd.data[0] = settings.acidColor[0] * 0.65f;
-    burst.colorEnd.data[1] = settings.acidColor[1] * 0.65f;
-    burst.colorEnd.data[2] = settings.acidColor[2] * 0.65f;
-    burst.stain.color.data[0] = linearizeSrgb(settings.acidColor[0]) * 0.14f;
-    burst.stain.color.data[1] = linearizeSrgb(settings.acidColor[1]) * 0.28f;
-    burst.stain.color.data[2] = linearizeSrgb(settings.acidColor[2]) * 0.18f;
+    const float linR = linearizeSrgb(settings.acidColor[0]);
+    const float linG = linearizeSrgb(settings.acidColor[1]);
+    const float linB = linearizeSrgb(settings.acidColor[2]);
+    burst.colorStart.data[0] = linR;
+    burst.colorStart.data[1] = linG;
+    burst.colorStart.data[2] = linB;
+    burst.colorEnd.data[0] = linR * 0.65f;
+    burst.colorEnd.data[1] = linG * 0.65f;
+    burst.colorEnd.data[2] = linB * 0.65f;
+    burst.stain.color.data[0] = linR * 0.14f;
+    burst.stain.color.data[1] = linG * 0.28f;
+    burst.stain.color.data[2] = linB * 0.18f;
 }
 
 bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,

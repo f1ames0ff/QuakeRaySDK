@@ -143,6 +143,33 @@ float3 underwaterMediumTint(uint media)
     const float3 scaled = float3(0.16, 0.38, 0.44) * lerp(float3(0.65, 0.95, 1.0), normWater, 0.70);
     return lerp(oceanBase, scaled, 0.70);
 }
+
+float3 underwaterMurkScatterAlbedo(const uint media, const float3 activeWaterColor, const float murkIntensity)
+{
+    const float inten = clamp(murkIntensity, 0.0, 2.0);
+    if (media == MEDIA_TYPE_ACID)
+    {
+        const float3 rawAcid = saturate(globalUniform.acidColorAndDensity.rgb);
+        const float maxCh = max(rawAcid.r, max(rawAcid.g, rawAcid.b));
+        const float3 normAcid = (maxCh > 1e-4) ? (rawAcid / maxCh) : float3(0.45, 0.85, 0.25);
+        const float3 slimeBase = float3(0.24, 0.78, 0.08);
+        const float3 scaled = float3(0.28, 0.82, 0.10) * lerp(float3(0.60, 1.0, 0.45), normAcid, 0.65);
+        const float3 tint = lerp(slimeBase, scaled, 0.65);
+        const float tintPeak = max(tint.r, max(tint.g, tint.b));
+        const float3 normTint = (tintPeak > 1e-4) ? (tint / tintPeak) : float3(0.32, 1.0, 0.10);
+        return clamp(normTint * (0.48 * inten), (float3)0.0, (float3)0.72);
+    }
+
+    const float3 rawWater = saturate(activeWaterColor);
+    const float maxCh = max(rawWater.r, max(rawWater.g, rawWater.b));
+    const float3 normWater = (maxCh > 1e-4) ? (rawWater / maxCh) : float3(0.30, 0.78, 0.85);
+    const float3 oceanBase = float3(0.08, 0.30, 0.36);
+    const float3 scaled = float3(0.16, 0.38, 0.44) * lerp(float3(0.65, 0.95, 1.0), normWater, 0.70);
+    const float3 tint = lerp(oceanBase, scaled, 0.70);
+    const float tintPeak = max(tint.r, max(tint.g, tint.b));
+    const float3 normTint = (tintPeak > 1e-4) ? (tint / tintPeak) : float3(0.30, 0.85, 1.0);
+    return clamp(normTint * (0.56 * inten), (float3)0.0, (float3)0.80);
+}
 #endif
 
 #if defined(DESC_SET_FRAMEBUFFERS) && defined(DESC_SET_GLOBAL_UNIFORM)

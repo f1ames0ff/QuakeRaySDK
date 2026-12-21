@@ -788,6 +788,40 @@ void AppendRadialChamberGeometry(std::vector<QrVertex> &opaqueVerts, std::vector
     AppendSolidBox(opaqueVerts, opaqueIndices, c7RoofMin, c7RoofMax, 4.0f);
 }
 
+void AppendSubmergedCorridorChamberGeometry(std::vector<QrVertex> &opaqueVerts,
+                                            std::vector<uint32_t> &opaqueIndices)
+{
+    // Chamber 8 (cx = 200): 8x16x4 m enclosed underwater corridor with dark foreground archway
+    // pillars at y = -4.6..-3.6 m in front of a lit far chamber (reproduces doorway occlusion).
+    const float floorMin[3]  = { 195.5f, -8.5f, -3.0f };
+    const float floorMax[3]  = { 204.5f,  8.5f, -2.5f };
+    const float roofMin[3]   = { 195.5f, -8.5f,  1.5f };
+    const float roofMax[3]   = { 204.5f,  8.5f,  2.0f };
+    const float westMin[3]   = { 195.5f, -8.5f, -2.5f };
+    const float westMax[3]   = { 196.0f,  8.5f,  1.5f };
+    const float eastMin[3]   = { 204.0f, -8.5f, -2.5f };
+    const float eastMax[3]   = { 204.5f,  8.5f,  1.5f };
+    const float southMin[3]  = { 196.0f, -8.5f, -2.5f };
+    const float southMax[3]  = { 204.0f, -8.0f,  1.5f };
+    const float northMin[3]  = { 196.0f,  8.0f, -2.5f };
+    const float northMax[3]  = { 204.0f,  8.5f,  1.5f };
+    const float pilLMin[3]   = { 196.0f, -4.6f, -2.5f };
+    const float pilLMax[3]   = { 199.15f, -3.6f, 1.5f };
+    const float pilRMin[3]   = { 200.85f, -4.6f, -2.5f };
+    const float pilRMax[3]   = { 204.0f, -3.6f,  1.5f };
+    const float lintelMin[3] = { 199.15f, -4.6f, -0.15f };
+    const float lintelMax[3] = { 200.85f, -3.6f,  1.5f };
+    AppendSolidBox(opaqueVerts, opaqueIndices, floorMin, floorMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, roofMin, roofMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, westMin, westMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, eastMin, eastMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, southMin, southMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, northMin, northMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, pilLMin, pilLMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, pilRMin, pilRMax, 4.0f);
+    AppendSolidBox(opaqueVerts, opaqueIndices, lintelMin, lintelMax, 4.0f);
+}
+
 struct RenderConfig
 {
     float eye[3] = {};
@@ -802,6 +836,14 @@ struct RenderConfig
     bool denoiserEnabled = true;
     float fixedAlbedo = 0.0f;
     uint32_t warmupFrames = 2u;
+    QrMediaType cameraMedia = QR_MEDIA_TYPE_VACUUM;
+    bool murkEnabled = true;
+    float murkIntensity = 1.0f;
+    float murkDensity = 1.0f;
+    float murkSoftness = 1.0f;
+    bool disableLights = false;
+    bool froxelsEnabled = false;
+    bool spotConeOnly = false;
 };
 
 class WaterCausticsSmokeApp
@@ -930,6 +972,7 @@ public:
         AppendSolidBox(opaqueVerts, opaqueIndices, bridgeMin, bridgeMax, 4.0f);
         AppendCornerChamberGeometry(opaqueVerts, opaqueIndices);
         AppendRadialChamberGeometry(opaqueVerts, opaqueIndices);
+        AppendSubmergedCorridorChamberGeometry(opaqueVerts, opaqueIndices);
 
         if (!UploadMesh(1u, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, opaqueVerts, opaqueIndices, m_stoneMat))
         {
@@ -1147,6 +1190,12 @@ private:
         radialTorch.position = { 159.5f, 1.8f, 0.92f };
         radialTorch.radius = 0.08f;
 
+        QrSphericalLightUploadInfo corridorLamp = {};
+        corridorLamp.uniqueID = 110u;
+        corridorLamp.color = { { 30.0f, 34.0f, 38.0f } };
+        corridorLamp.position = { 200.0f, 4.2f, 0.2f };
+        corridorLamp.radius = 0.16f;
+
         return Check(qrUploadDirectionalLight(m_instance, &sun), "upload sun") &&
                Check(qrUploadSphericalLight(m_instance, &caveTorch), "upload cave torch") &&
                Check(qrUploadSphericalLight(m_instance, &acidLamp), "upload acid lamp") &&
@@ -1156,7 +1205,22 @@ private:
                Check(qrUploadSphericalLight(m_instance, &occCeil0), "upload occ ceil 0") &&
                Check(qrUploadSphericalLight(m_instance, &occCeil1), "upload occ ceil 1") &&
                Check(qrUploadSphericalLight(m_instance, &occCeil2), "upload occ ceil 2") &&
-               Check(qrUploadSphericalLight(m_instance, &radialTorch), "upload radial torch");
+               Check(qrUploadSphericalLight(m_instance, &radialTorch), "upload radial torch") &&
+               Check(qrUploadSphericalLight(m_instance, &corridorLamp), "upload corridor lamp");
+    }
+
+    bool UploadSpotConeLight()
+    {
+        QrSpotLightUploadInfo spot = {};
+        spot.uniqueID = 111u;
+        spot.color = { 42.0f, 40.0f, 36.0f };
+        spot.position = { 32.0f, 0.0f, 2.2f };
+        spot.direction = { 0.0f, 0.0f, -1.0f };
+        spot.radius = 0.05f;
+        spot.angleInner = 0.22f;
+        spot.angleOuter = 0.28f;
+        spot.lightShafts = QR_FALSE;
+        return Check(qrUploadSpotLight(m_instance, &spot), "upload spot cone");
     }
 
     bool PumpFrames(const RenderConfig &cfg, uint32_t count, const QrDrawFrameRenderResolutionParams *pOverrideRes)
@@ -1185,33 +1249,13 @@ private:
         return SubmitDrawFrame(cfg, pOverrideRes);
     }
 
-    bool SubmitDrawFrame(const RenderConfig &cfg, const QrDrawFrameRenderResolutionParams *pOverrideRes)
+    static void FillReflectRefractAndUnderwaterParams(
+        const RenderConfig &cfg,
+        QrDrawFrameReflectRefractParams &rr,
+        QrPostEffectsUnderwaterParams &fxUnderwater)
     {
-        QrDrawFrameRenderResolutionParams res = {};
-        if (pOverrideRes != nullptr)
-        {
-            res = *pOverrideRes;
-        }
-        else
-        {
-            res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
-            res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-            res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
-            res.customRenderSize = { kWidth, kHeight };
-        }
-
-        QrDrawFrameSkyParams sky = {};
-        sky.skyType = QR_SKY_TYPE_COLOR;
-        sky.skyColorDefault = { 0.10f, 0.14f, 0.22f };
-        sky.skyColorMultiplier = 1.0f;
-        sky.skyColorSaturation = 1.0f;
-        sky.sunDiscColor = { 1.0f, 0.95f, 0.85f };
-        sky.sunDiscSize = 0.5f;
-        sky.skyLightMultiplier = 1.0f;
-        sky.skyNee = QR_TRUE;
-
-        QrDrawFrameReflectRefractParams rr = {};
         rr.maxReflectRefractDepth = 2u;
+        rr.typeOfMediaAroundCamera = cfg.cameraMedia;
         rr.indexOfRefractionGlass = 1.52f;
         rr.indexOfRefractionWater = 1.33f;
         rr.waterWaveNormalStrength = cfg.waterWaveStrength;
@@ -1229,14 +1273,91 @@ private:
         rr.causticsDispersion = cfg.causticsDispersion;
         rr.causticsMaxDistance = 12.0f;
 
+        fxUnderwater.isActive = cfg.murkEnabled ? QR_TRUE : QR_FALSE;
+        fxUnderwater.murkIntensity = cfg.murkIntensity;
+        fxUnderwater.murkDensity = cfg.murkDensity;
+        fxUnderwater.blurStrength = 0.0f;
+        fxUnderwater.particleIntensity = 0.0f;
+        fxUnderwater.particleDensity = 0.0f;
+        fxUnderwater.murkSoftnessConfigured = QR_TRUE;
+        fxUnderwater.murkSoftness = cfg.murkSoftness;
+    }
+
+    static void FillIlluminationAndTexturesParams(
+        const RenderConfig &cfg,
+        QrDrawFrameTexturesParams &tex,
+        QrDrawFrameIlluminationParams &illum)
+    {
+        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
+        tex.normalMapStrength = 1.0f;
+        tex.emissionMapBoost = 1.0f;
+        tex.emissionMaxScreenColor = 4.0f;
+        for (float &s : tex.lightStyleScales)
+        {
+            s = 1.0f;
+        }
+
+        illum.idTech8Configured = QR_TRUE;
+        illum.cellWorldSize = 2.0f;
+        illum.lightGridEnabled = 1u;
+        illum.restirEnabled = 0u;
+        illum.neeLightSamples = 1u;
+        illum.giBounceRays = 0.0f;
+        illum.denoiserEnabled = cfg.denoiserEnabled ? QR_TRUE : QR_FALSE;
+        illum.fixedAlbedo = cfg.fixedAlbedo;
+        if (cfg.froxelsEnabled)
+        {
+            illum.lightVolumeEnabled = 1u;
+            illum.lightVolumeWeight = 0.25f;
+            illum.lightVolumeRays = 16u;
+            illum.radianceCacheEnabled = 1u;
+            illum.radianceCacheCellSize = 0.25f;
+            illum.radianceCacheLodDistance = 25.6f;
+            illum.radianceCacheAge = 30.0f;
+            illum.radianceCacheSplitEnabled = 1u;
+            illum.transparencyFroxelEnabled = 1u;
+            illum.transparencyFroxelQuality = 1u;
+            illum.transparencyFroxelBlend = 1.0f;
+        }
+    }
+
+    bool SubmitDrawFrame(const RenderConfig &cfg, const QrDrawFrameRenderResolutionParams *pOverrideRes)
+    {
+        QrDrawFrameRenderResolutionParams res = {};
+        if (pOverrideRes != nullptr)
+        {
+            res = *pOverrideRes;
+        }
+        else
+        {
+            res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+            res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+            res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+            res.customRenderSize = { kWidth, kHeight };
+        }
+
+        const float skyScale = (cfg.disableLights || cfg.spotConeOnly) ? 0.0f : 1.0f;
+        QrDrawFrameSkyParams sky = {};
+        sky.skyType = QR_SKY_TYPE_COLOR;
+        sky.skyColorDefault = { 0.10f * skyScale, 0.14f * skyScale, 0.22f * skyScale };
+        sky.skyColorMultiplier = skyScale;
+        sky.skyColorSaturation = 1.0f;
+        sky.sunDiscColor = { skyScale, 0.95f * skyScale, 0.85f * skyScale };
+        sky.sunDiscSize = 0.5f;
+        sky.skyLightMultiplier = skyScale;
+        sky.skyNee = cfg.disableLights ? QR_FALSE : QR_TRUE;
+
+        QrDrawFrameReflectRefractParams rr = {};
+        QrPostEffectsUnderwaterParams fxUnderwater = {};
+        FillReflectRefractAndUnderwaterParams(cfg, rr, fxUnderwater);
+
         QrDrawFrameBloomParams legacyBloom = {};
         legacyBloom.bloomIntensity = 0.0f;
-
         QrPostEffectsBloomParams fxBloom = {};
         fxBloom.isActive = QR_FALSE;
-
         QrDrawFramePostEffectsParams postFx = {};
         postFx.pBloom = &fxBloom;
+        postFx.pUnderwater = &fxUnderwater;
 
         QrDrawFrameTonemappingParams tm = {};
         tm.minLogLuminance = -8.0f;
@@ -1252,24 +1373,8 @@ private:
         tm.maxAdaptedLuminance = 0.18f;
 
         QrDrawFrameTexturesParams tex = {};
-        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
-        tex.normalMapStrength = 1.0f;
-        tex.emissionMapBoost = 1.0f;
-        tex.emissionMaxScreenColor = 4.0f;
-        for (float &s : tex.lightStyleScales)
-        {
-            s = 1.0f;
-        }
-
         QrDrawFrameIlluminationParams illum = {};
-        illum.idTech8Configured = QR_TRUE;
-        illum.cellWorldSize = 2.0f;
-        illum.lightGridEnabled = 1u;
-        illum.restirEnabled = 0u;
-        illum.neeLightSamples = 1u;
-        illum.giBounceRays = 0.0f;
-        illum.denoiserEnabled = cfg.denoiserEnabled ? QR_TRUE : QR_FALSE;
-        illum.fixedAlbedo = cfg.fixedAlbedo;
+        FillIlluminationAndTexturesParams(cfg, tex, illum);
 
         QrDrawFrameInfo draw = {};
         LookAtRhZUp(cfg.eye, cfg.target, draw.view);
@@ -1278,7 +1383,9 @@ private:
         draw.cameraNear = 0.1f;
         draw.cameraFar = 200.0f;
         draw.rayLength = 200.0f;
-        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+        draw.rayCullMaskWorld = cfg.froxelsEnabled
+            ? QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT
+            : (QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT);
         draw.currentTime = cfg.currentTime;
         draw.disableEyeAdaptation = QR_TRUE;
         draw.forceAntiFirefly = QR_TRUE;
@@ -1291,7 +1398,14 @@ private:
         draw.pIlluminationParams = &illum;
         draw.postEffectParams = postFx;
 
-        if (!UploadLights(cfg.radialTorchScale))
+        if (cfg.spotConeOnly)
+        {
+            if (!UploadSpotConeLight())
+            {
+                return false;
+            }
+        }
+        else if (!cfg.disableLights && !UploadLights(cfg.radialTorchScale))
         {
             return false;
         }
@@ -1904,6 +2018,467 @@ bool VerifyRadialPowerFalloffAndOcclusion(WaterCausticsSmokeApp &app)
     return CheckRadialPowerProfiles(low, mid, high);
 }
 
+RenderConfig MakeSubmergedMurkConfig(float cx, QrMediaType media, bool froxels, bool murk, bool disableLights)
+{
+    RenderConfig c;
+    c.eye[0] = cx - 3.0f;
+    c.eye[1] = -3.4f;
+    c.eye[2] = -0.75f;
+    c.target[0] = cx + 2.5f;
+    c.target[1] = 2.5f;
+    c.target[2] = -0.75f;
+    c.causticsEnabled = false;
+    c.cameraMedia = media;
+    c.murkEnabled = murk;
+    c.murkIntensity = 1.35f;
+    c.murkDensity = 1.25f;
+    c.disableLights = disableLights;
+    c.froxelsEnabled = froxels;
+    c.warmupFrames = froxels ? 6u : 2u;
+    return c;
+}
+
+bool CheckDarkMurkCase(WaterCausticsSmokeApp &app, const char *dumpName, const RenderConfig &cfg, const char *label)
+{
+    FrameCapture cap;
+    const ShotCaptureSpec spec = { dumpName, cfg, &cap };
+    if (!RenderShotBatch(app, &spec, 1u))
+    {
+        return false;
+    }
+    const RoiMetrics roi = MeasureRoi(cap, 0.05f, 0.05f, 0.95f, 0.95f);
+    std::printf("Dark murk (%s): meanLum=%.5f\n", label, roi.meanLum);
+    if (roi.meanLum >= 0.005f)
+    {
+        std::fprintf(stderr, "FAIL: dark murk glowed (%s, meanLum=%.5f)\n", label, roi.meanLum);
+        return false;
+    }
+    return true;
+}
+
+bool VerifyDarkNoGlowMurk(const std::string &shaderDir, TestWindow &win, uint32_t &outValidationErrors)
+{
+    WaterCausticsSmokeApp darkApp(shaderDir, win);
+    if (!darkApp.Init() || !darkApp.UploadWorldScene())
+    {
+        return false;
+    }
+
+    RenderConfig darkWater = MakeSubmergedMurkConfig(0.0f, QR_MEDIA_TYPE_WATER, true, true, true);
+    darkWater.murkIntensity = 1.5f;
+    RenderConfig darkAcid = MakeSubmergedMurkConfig(64.0f, QR_MEDIA_TYPE_ACID, true, true, true);
+    darkAcid.murkIntensity = 1.5f;
+    RenderConfig darkGrey = darkWater;
+    darkGrey.fixedAlbedo = 0.45f;
+    RenderConfig darkAboveW = SunUnderwaterConfig(1.0f, false);
+    darkAboveW.disableLights = true;
+    darkAboveW.froxelsEnabled = true;
+    darkAboveW.murkIntensity = 1.5f;
+    RenderConfig darkAboveA = AcidConfig(1.0f, false);
+    darkAboveA.disableLights = true;
+    darkAboveA.froxelsEnabled = true;
+    darkAboveA.murkIntensity = 1.5f;
+
+    const bool ok =
+        CheckDarkMurkCase(darkApp, "murk_dark_water_submerged", darkWater, "submerged water") &&
+        CheckDarkMurkCase(darkApp, "murk_dark_acid_submerged", darkAcid, "submerged acid") &&
+        CheckDarkMurkCase(darkApp, "murk_dark_water_grey", darkGrey, "submerged grey") &&
+        CheckDarkMurkCase(darkApp, "murk_dark_water_above", darkAboveW, "above water") &&
+        CheckDarkMurkCase(darkApp, "murk_dark_acid_above", darkAboveA, "above acid");
+    outValidationErrors += darkApp.ValidationErrors();
+    return ok;
+}
+
+bool CheckLitMurkDeltaFromCaptures(const FrameCapture &capOff, const FrameCapture &capOn,
+                                    bool expectAcid, const char *label)
+{
+    const DiffMetrics d = MeasureDiff(capOn, capOff, 0.25f, 0.35f, 0.75f, 0.85f);
+    const RoiMetrics onRoi = MeasureRoi(capOn, 0.25f, 0.35f, 0.75f, 0.85f);
+    std::printf("Lit murk (%s): meanAbs=%.4f dR=%.4f dG=%.4f dB=%.4f onRGB=(%.3f,%.3f,%.3f)\n",
+                label, d.meanAbs, d.dR, d.dG, d.dB, onRoi.meanR, onRoi.meanG, onRoi.meanB);
+    const bool minDelta = d.meanAbs > 0.0035f;
+    const bool noBlowout = onRoi.meanLum < 0.85f;
+    const bool hueOk = expectAcid
+        ? (d.dG > d.dR && onRoi.meanG > onRoi.meanR * 1.4f && onRoi.meanG > onRoi.meanB * 2.0f)
+        : (d.dB > d.dR && onRoi.meanB >= onRoi.meanR);
+    if (!minDelta || !noBlowout || !hueOk)
+    {
+        std::fprintf(stderr, "FAIL: lit murk check failed (%s)\n", label);
+        return false;
+    }
+    return true;
+}
+
+bool CheckLitMurkDelta(WaterCausticsSmokeApp &app, const char *dumpOff, const char *dumpOn,
+                       const RenderConfig &cfgOff, const RenderConfig &cfgOn, bool expectAcid, const char *label)
+{
+    FrameCapture capOff, capOn;
+    const ShotCaptureSpec specs[2] = {
+        { dumpOff, cfgOff, &capOff },
+        { dumpOn, cfgOn, &capOn },
+    };
+    return RenderShotBatch(app, specs, 2u) &&
+           CheckLitMurkDeltaFromCaptures(capOff, capOn, expectAcid, label);
+}
+
+bool VerifySubmergedWaterAndCeilingDepth(WaterCausticsSmokeApp &app)
+{
+    const RenderConfig offCfg = MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, false, false);
+    const RenderConfig onCfg = MakeSubmergedMurkConfig(32.0f, QR_MEDIA_TYPE_WATER, true, true, false);
+    FrameCapture capOff, capOn;
+    const ShotCaptureSpec specs[2] = {
+        { "murk_sub_water_off", offCfg, &capOff },
+        { "murk_sub_water_on", onCfg, &capOn },
+    };
+    if (!RenderShotBatch(app, specs, 2u) ||
+        !CheckLitMurkDeltaFromCaptures(capOff, capOn, false, "submerged water"))
+    {
+        return false;
+    }
+
+    const DiffMetrics ceilDiff = MeasureDiff(capOn, capOff, 0.15f, 0.05f, 0.85f, 0.28f);
+    std::printf("Submerged water ceiling fade: meanAbs=%.4f dR=%.4f dG=%.4f dB=%.4f\n",
+                ceilDiff.meanAbs, ceilDiff.dR, ceilDiff.dG, ceilDiff.dB);
+    if (ceilDiff.meanAbs <= 0.006f)
+    {
+        std::fprintf(stderr, "FAIL: underwater ceiling did not receive volumetric depth fade\n");
+        return false;
+    }
+    return true;
+}
+
+RenderConfig MakeSubmergedCorridorConfig(bool murk, bool disableLights, float fixedAlbedo = 0.0f)
+{
+    RenderConfig c;
+    c.eye[0] = 200.0f;
+    c.eye[1] = -6.2f;
+    c.eye[2] = -0.5f;
+    c.target[0] = 200.0f;
+    c.target[1] = 8.0f;
+    c.target[2] = -0.5f;
+    c.causticsEnabled = false;
+    c.cameraMedia = QR_MEDIA_TYPE_WATER;
+    c.murkEnabled = murk;
+    c.murkIntensity = 1.0f;
+    c.murkDensity = 1.0f;
+    c.disableLights = disableLights;
+    c.froxelsEnabled = true;
+    c.fixedAlbedo = fixedAlbedo;
+    c.warmupFrames = 6u;
+    return c;
+}
+
+bool VerifySubmergedCorridorSmoothnessAndVisibility(WaterCausticsSmokeApp &app,
+                                                    const std::string &shaderDir,
+                                                    TestWindow &win,
+                                                    uint32_t &outValidationErrors)
+{
+    {
+        WaterCausticsSmokeApp darkApp(shaderDir, win);
+        if (!darkApp.Init() || !darkApp.UploadWorldScene())
+        {
+            return false;
+        }
+        const RenderConfig darkCorridor = MakeSubmergedCorridorConfig(true, true);
+        const bool darkOk = CheckDarkMurkCase(darkApp, "murk_corridor_dark", darkCorridor, "submerged corridor dark");
+        outValidationErrors += darkApp.ValidationErrors();
+        if (!darkOk)
+        {
+            return false;
+        }
+    }
+
+    const RenderConfig offCfg = MakeSubmergedCorridorConfig(false, false);
+    const RenderConfig onCfg = MakeSubmergedCorridorConfig(true, false);
+    const RenderConfig greyCfg = MakeSubmergedCorridorConfig(true, false, 0.45f);
+    FrameCapture offCap, onCap, greyCap;
+    const ShotCaptureSpec specs[3] = {
+        { "murk_corridor_off", offCfg, &offCap },
+        { "murk_corridor_on", onCfg, &onCap },
+        { "murk_corridor_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 3u))
+    {
+        return false;
+    }
+
+    const RoiMetrics pillarOff = MeasureRoi(offCap, 0.04f, 0.35f, 0.20f, 0.78f);
+    const RoiMetrics pillarOn = MeasureRoi(onCap, 0.04f, 0.35f, 0.20f, 0.78f);
+    const RoiMetrics doorOff = MeasureRoi(offCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const RoiMetrics doorOn = MeasureRoi(onCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const RoiMetrics doorGrey = MeasureRoi(greyCap, 0.36f, 0.38f, 0.64f, 0.78f);
+    const DiffMetrics doorDiff = MeasureDiff(onCap, offCap, 0.36f, 0.38f, 0.64f, 0.78f);
+
+    std::printf(
+        "Submerged corridor: pillar=(off=%.4f on=%.4f) door=(off=%.4f on=%.4f dB=%.4f dR=%.4f greyGrad=%.5f)\n",
+        pillarOff.meanLum, pillarOn.meanLum, doorOff.meanLum, doorOn.meanLum,
+        doorDiff.dB, doorDiff.dR, doorGrey.gradLum);
+
+    const bool pillarCrisp = pillarOn.meanLum <= pillarOff.meanLum + 0.015f;
+    const bool doorMurkVisible = doorDiff.meanAbs > 0.002f && doorDiff.dB >= doorDiff.dR && doorOn.meanB >= doorOn.meanR;
+    const bool doorReadable = doorOn.meanLum < 0.85f && doorOn.meanLum >= doorOff.meanLum * 0.45f;
+    const bool smoothGrey = doorGrey.gradLum <= 0.025f;
+    if (!pillarCrisp || !doorMurkVisible || !doorReadable || !smoothGrey)
+    {
+        std::fprintf(stderr, "FAIL: submerged corridor smoothness/visibility regression failed\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyAboveWaterBridgeShadowSmoothness(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg;
+    offCfg.eye[0] = 92.0f; offCfg.eye[1] = -3.5f; offCfg.eye[2] = 1.05f;
+    offCfg.target[0] = 96.5f; offCfg.target[1] = 1.5f; offCfg.target[2] = -0.7f;
+    offCfg.currentTime = 1.0f;
+    offCfg.causticsEnabled = false;
+    offCfg.waterWaveStrength = 1.25f;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.warmupFrames = 6u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.0f;
+    onCfg.murkDensity = 1.0f;
+
+    RenderConfig greyCfg = onCfg;
+    greyCfg.fixedAlbedo = 0.45f;
+
+    FrameCapture offCap, onCap, greyCap;
+    const ShotCaptureSpec specs[3] = {
+        { "murk_bridge_pool_off", offCfg, &offCap },
+        { "murk_bridge_pool_on", onCfg, &onCap },
+        { "murk_bridge_pool_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 3u))
+    {
+        return false;
+    }
+
+    const DiffMetrics litDiff = MeasureDiff(onCap, offCap, 0.08f, 0.42f, 0.36f, 0.86f);
+    const RoiMetrics litOn = MeasureRoi(onCap, 0.08f, 0.42f, 0.36f, 0.86f);
+    const RoiMetrics shadowOff = MeasureRoi(offCap, 0.60f, 0.42f, 0.90f, 0.86f);
+    const RoiMetrics shadowOn = MeasureRoi(onCap, 0.60f, 0.42f, 0.90f, 0.86f);
+    const RoiMetrics greyTrans = MeasureRoi(greyCap, 0.20f, 0.42f, 0.80f, 0.84f);
+
+    std::printf(
+        "Above-water bridge pool: litOnLum=%.4f lit(dB=%.4f dR=%.4f) shadow=(off=%.4f on=%.4f) greyGrad=%.5f\n",
+        litOn.meanLum, litDiff.dB, litDiff.dR, shadowOff.meanLum, shadowOn.meanLum, greyTrans.gradLum);
+
+    const bool shadowOk = shadowOn.meanLum <= shadowOff.meanLum + 0.08f;
+    const bool litOk = litOn.meanLum < 0.85f && litDiff.dB >= litDiff.dR;
+    const bool smoothOk = greyTrans.gradLum <= 0.045f;
+    if (!shadowOk || !litOk || !smoothOk)
+    {
+        std::fprintf(stderr, "FAIL: above-water wavy bridge pool murk regression failed\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyParapetOcclusionInvariance(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg;
+    offCfg.eye[0] = 24.8f; offCfg.eye[1] = 0.0f; offCfg.eye[2] = 0.95f;
+    offCfg.target[0] = 30.5f; offCfg.target[1] = 0.0f; offCfg.target[2] = -0.5f;
+    offCfg.currentTime = 1.0f;
+    offCfg.causticsEnabled = false;
+    offCfg.waterWaveStrength = 0.8f;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.warmupFrames = 8u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.0f;
+    onCfg.murkDensity = 1.0f;
+
+    FrameCapture offCap, onCap;
+    const ShotCaptureSpec specs[2] = {
+        { "murk_parapet_off", offCfg, &offCap },
+        { "murk_parapet_on", onCfg, &onCap },
+    };
+    if (!RenderShotBatch(app, specs, 2u))
+    {
+        return false;
+    }
+
+    const RoiMetrics rimOff = MeasureRoi(offCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const RoiMetrics rimOn = MeasureRoi(onCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const DiffMetrics rimDiff = MeasureDiff(onCap, offCap, 0.25f, 0.46f, 0.75f, 0.54f);
+    const DiffMetrics wallDiff = MeasureDiff(onCap, offCap, 0.25f, 0.58f, 0.75f, 0.76f);
+    std::printf("Parapet occlusion rim: offLum=%.4f onLum=%.4f meanAbs=%.4f dB=%.4f dR=%.4f wallLeak=%.5f\n",
+                rimOff.meanLum, rimOn.meanLum, rimDiff.meanAbs, rimDiff.dB, rimDiff.dR, wallDiff.meanAbs);
+    if (rimDiff.meanAbs <= 0.004f || rimOn.meanLum < rimOff.meanLum * 0.80f ||
+        rimDiff.dB < rimDiff.dR || wallDiff.meanAbs >= 0.002f)
+    {
+        std::fprintf(stderr, "FAIL: dark parapet occlusion band appeared in above-water murk\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyVerticalJumpStability(WaterCausticsSmokeApp &app)
+{
+    RenderConfig cfg = SunUnderwaterConfig(1.0f, false);
+    cfg.eye[0] = 28.5f; cfg.eye[1] = -2.0f; cfg.eye[2] = 0.95f;
+    cfg.target[0] = 33.0f; cfg.target[1] = 1.5f; cfg.target[2] = -0.8f;
+    cfg.causticsEnabled = false;
+    cfg.froxelsEnabled = true;
+    cfg.murkEnabled = true;
+    cfg.murkIntensity = 1.25f;
+    cfg.murkDensity = 1.15f;
+    cfg.fixedAlbedo = 0.45f;
+    cfg.warmupFrames = 6u;
+
+    FrameCapture prevCap;
+    if (!app.RenderShot(cfg, prevCap))
+    {
+        return false;
+    }
+    DumpPngIfRequested("murk_jump_grey_0", prevCap);
+
+    float prevLum = MeasureRoi(prevCap, 0.25f, 0.42f, 0.75f, 0.82f).meanLum;
+    float maxStepLumDelta = 0.0f;
+    float maxGreyGrad = MeasureRoi(prevCap, 0.25f, 0.42f, 0.75f, 0.82f).gradLum;
+
+    for (uint32_t step = 1u; step <= 4u; step++)
+    {
+        cfg.eye[2] += 0.15f;
+        cfg.currentTime += 0.05f;
+        cfg.warmupFrames = 1u;
+        FrameCapture curCap;
+        if (!app.RenderShot(cfg, curCap))
+        {
+            return false;
+        }
+        if (step == 4u)
+        {
+            DumpPngIfRequested("murk_jump_grey_4", curCap);
+        }
+        const RoiMetrics roi = MeasureRoi(curCap, 0.25f, 0.42f, 0.75f, 0.82f);
+        maxStepLumDelta = std::max(maxStepLumDelta, std::fabs(roi.meanLum - prevLum));
+        maxGreyGrad = std::max(maxGreyGrad, roi.gradLum);
+        prevLum = roi.meanLum;
+    }
+
+    std::printf("Vertical jump stability (grey): maxStepLumDelta=%.5f maxGrad=%.5f\n",
+                maxStepLumDelta, maxGreyGrad);
+    if (maxStepLumDelta > 0.035f || maxGreyGrad > 0.025f)
+    {
+        std::fprintf(stderr, "FAIL: vertical jump above water exhibited froxel layer flicker\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyAboveWaterSpotConeSmoothness(WaterCausticsSmokeApp &app)
+{
+    RenderConfig offCfg = SunUnderwaterConfig(1.0f, false);
+    offCfg.causticsEnabled = false;
+    offCfg.froxelsEnabled = true;
+    offCfg.murkEnabled = false;
+    offCfg.spotConeOnly = true;
+    offCfg.warmupFrames = 10u;
+
+    RenderConfig onCfg = offCfg;
+    onCfg.murkEnabled = true;
+    onCfg.murkIntensity = 1.25f;
+    onCfg.murkDensity = 1.15f;
+    onCfg.murkSoftness = 1.0f;
+
+    RenderConfig crispCfg = onCfg;
+    crispCfg.murkSoftness = 0.0f;
+
+    RenderConfig greyCfg = onCfg;
+    greyCfg.fixedAlbedo = 0.45f;
+
+    FrameCapture offCap, onCap, crispCap, greyCap;
+    const ShotCaptureSpec specs[4] = {
+        { "murk_spot_cone_off", offCfg, &offCap },
+        { "murk_spot_cone_on", onCfg, &onCap },
+        { "murk_spot_cone_crisp", crispCfg, &crispCap },
+        { "murk_spot_cone_grey", greyCfg, &greyCap },
+    };
+    if (!RenderShotBatch(app, specs, 4u))
+    {
+        return false;
+    }
+
+    const DiffMetrics centerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.28f, 0.68f, 0.62f);
+    const DiffMetrics outerDiff = MeasureDiff(onCap, offCap, 0.35f, 0.32f, 0.44f, 0.58f);
+    const DiffMetrics crispOuterDiff = MeasureDiff(crispCap, offCap, 0.35f, 0.32f, 0.44f, 0.58f);
+    const RoiMetrics greyRoi = MeasureRoi(greyCap, 0.30f, 0.25f, 0.72f, 0.65f);
+    std::printf(
+        "Spot cone smoothness: center(meanAbs=%.4f dB=%.4f dR=%.4f) outer(dB=%.4f crispDB=%.4f dR=%.4f) greyGrad=%.5f\n",
+        centerDiff.meanAbs, centerDiff.dB, centerDiff.dR, outerDiff.dB, crispOuterDiff.dB,
+        outerDiff.dR, greyRoi.gradLum);
+
+    const bool centerOk = centerDiff.meanAbs > 0.004f && centerDiff.dB > centerDiff.dR;
+    const bool haloOk = outerDiff.dB > 0.002f && outerDiff.dB > outerDiff.dR &&
+                        outerDiff.dB > crispOuterDiff.dB + 0.002f;
+    const bool smoothOk = greyRoi.gradLum <= 0.030f;
+    if (!centerOk || !haloOk || !smoothOk)
+    {
+        std::fprintf(stderr, "FAIL: spotlight cone transition in liquid murk is too sharp or missing halo\n");
+        return false;
+    }
+    return true;
+}
+
+bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
+                                           const std::string &shaderDir,
+                                           TestWindow &win,
+                                           uint32_t &outValidationErrors)
+{
+    if (!VerifyDarkNoGlowMurk(shaderDir, win, outValidationErrors) ||
+        !VerifySubmergedCorridorSmoothnessAndVisibility(app, shaderDir, win, outValidationErrors) ||
+        !VerifyAboveWaterBridgeShadowSmoothness(app) ||
+        !VerifyParapetOcclusionInvariance(app) ||
+        !VerifyVerticalJumpStability(app) ||
+        !VerifyAboveWaterSpotConeSmoothness(app))
+    {
+        return false;
+    }
+
+    RenderConfig aboveWaterOff = SunUnderwaterConfig(1.0f, false);
+    aboveWaterOff.murkEnabled = false;
+    aboveWaterOff.froxelsEnabled = true;
+    aboveWaterOff.warmupFrames = 6u;
+    RenderConfig aboveWaterOn = aboveWaterOff;
+    aboveWaterOn.murkEnabled = true;
+    aboveWaterOn.murkIntensity = 1.35f;
+    aboveWaterOn.murkDensity = 1.25f;
+
+    RenderConfig aboveAcidOff = AcidConfig(1.0f, false);
+    aboveAcidOff.murkEnabled = false;
+    aboveAcidOff.froxelsEnabled = true;
+    aboveAcidOff.warmupFrames = 6u;
+    RenderConfig aboveAcidOn = aboveAcidOff;
+    aboveAcidOn.murkEnabled = true;
+    aboveAcidOn.murkIntensity = 1.35f;
+    aboveAcidOn.murkDensity = 1.25f;
+
+    RenderConfig greyAboveOff = aboveWaterOff;
+    greyAboveOff.fixedAlbedo = 0.45f;
+    RenderConfig greyAboveOn = aboveWaterOn;
+    greyAboveOn.fixedAlbedo = 0.45f;
+
+    return CheckLitMurkDelta(app, "murk_above_water_off", "murk_above_water_on",
+                             aboveWaterOff, aboveWaterOn, false, "above water") &&
+           CheckLitMurkDelta(app, "murk_above_acid_off", "murk_above_acid_on",
+                             aboveAcidOff, aboveAcidOn, true, "above acid") &&
+           VerifySubmergedWaterAndCeilingDepth(app) &&
+           CheckLitMurkDelta(app, "murk_sub_acid_off", "murk_sub_acid_on",
+                             MakeSubmergedMurkConfig(64.0f, QR_MEDIA_TYPE_ACID, true, false, false),
+                             MakeSubmergedMurkConfig(64.0f, QR_MEDIA_TYPE_ACID, true, true, false),
+                             true, "submerged acid") &&
+           CheckLitMurkDelta(app, "murk_above_water_grey_off", "murk_above_water_grey",
+                             greyAboveOff, greyAboveOn, false, "above water grey");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1927,7 +2502,8 @@ int main(int argc, char **argv)
         if (!VerifyCaveAndGrey(app) ||
             !VerifySunlitAcidAndDry(app) ||
             !VerifyWaterlineBridgeAndWaveSync(app) ||
-            !VerifyRadialPowerFalloffAndOcclusion(app))
+            !VerifyRadialPowerFalloffAndOcclusion(app) ||
+            !VerifyLiquidMurkLightingAndAboveWater(app, shaderDir, window, validationErrors))
         {
             return 1;
         }

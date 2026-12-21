@@ -29,7 +29,6 @@
 #include "ColorCompositing.hlsli"
 #include "NearDof.hlsli"
 #include "Q2Asvgf.hlsli"
-#include "UnderwaterAtmosphere.hlsli"
 
 
 struct PostEffectsControl_BT
@@ -590,59 +589,6 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     if( needFog )
     {
         hdr = applyLevelFog( pix, hdr, invExposure, virtualdepth, isSky );
-    }
-
-    if( ( globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
-          globalUniform.cameraMediaType == MEDIA_TYPE_ACID ) &&
-        isfinite( postEffectsControl.opticalCaControl.z ) &&
-        postEffectsControl.opticalCaControl.z > 1e-4 &&
-        globalUniform.debugShowFlags == 0u )
-    {
-        float waterDist = 0.0;
-        float sceneDist = 0.0;
-        bool isFirstPerson = false;
-        bool exitedLiquid = false;
-        computeUnderwaterDistance( pix, waterDist, sceneDist, isFirstPerson, exitedLiquid );
-
-        if( !isFirstPerson && waterDist > 0.35 )
-        {
-            const bool isAcid = ( globalUniform.cameraMediaType == MEDIA_TYPE_ACID );
-            const float effDist = max( waterDist - 0.45, 0.0 );
-            const float3 rayDir = normalize( getRayDir( screenUV ) );
-            const float3 worldUp = ( dot( globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz ) > 1e-4 )
-                ? normalize( globalUniform.worldUpVector.xyz )
-                : float3( 0.0, 0.0, 1.0 );
-
-            const float3 midPos = globalUniform.cameraPosition.xyz + rayDir * min( waterDist * 0.5, 7.0 );
-            const float3 drift = isAcid
-                ? ( float3( 0.08, -0.06, 0.0 ) + worldUp * 0.14 )
-                : float3( 0.18, 0.11, 0.02 );
-            const float noiseFreq = isAcid ? 0.85 : 0.48;
-            const float turbFbm = underwaterFbm2( midPos * noiseFreq - drift * globalUniform.time );
-            const float turbVar = lerp( 0.78, 1.22, turbFbm );
-
-            const float murkIntensity = clamp( postEffectsControl.opticalCaControl.z, 0.0, 2.0 );
-            const float murkDensity = isfinite( postEffectsControl.opticalCaControl.w )
-                ? max( postEffectsControl.opticalCaControl.w, 0.0 )
-                : 1.0;
-
-            const float rawExt = 1.0 - exp( -effDist * ( isAcid ? 0.24 : 0.085 ) * murkDensity * turbVar );
-            const float murkAlpha = min( rawExt, isAcid ? 0.86 : 0.78 ) * saturate( murkIntensity * ( isAcid ? 0.90 : 0.85 ) );
-
-            const float safeAdapt = isfinite( tonemapping[0].adaptedLuminance )
-                ? max( tonemapping[0].adaptedLuminance, 1e-4 )
-                : 0.1;
-            const float darkCaveGate = safeAdapt / ( safeAdapt + 0.025 );
-            const float murkDisplayBase = ( isAcid ? 0.38 : 0.24 ) * darkCaveGate;
-            const float upGrad = lerp( 0.70, 1.25, saturate( dot( rayDir, worldUp ) * 0.5 + 0.5 ) );
-            const float3 localShafts = max( framebufGodRaysFiltered_Sampled.Load( int3( pix, 0 ) ).rgb, (float3)0.0 );
-            const float3 murkTint = underwaterMediumTint( globalUniform.cameraMediaType );
-            const float3 murkColor =
-                murkTint * ( murkDisplayBase * upGrad * invExposure ) +
-                localShafts * lerp( (float3)1.0, murkTint * 2.4, 0.45 ) * ( isAcid ? 0.40 : 0.32 );
-
-            hdr = lerp( hdr, murkColor, saturate( murkAlpha ) );
-        }
     }
 
     if( postEffectsControl.opticalControl.z != 0.0 )

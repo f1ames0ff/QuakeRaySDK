@@ -30,6 +30,8 @@
 namespace qray
 {
 
+struct ShTracedDecal;
+
 namespace rhi
 {
 class RhiFrameContext;
@@ -52,6 +54,17 @@ public:
     static constexpr uint32_t COUNTER_UINTS = 16u;
     static constexpr uint32_t BRUSH_ATLAS_RES = 256u;
     static constexpr uint32_t DECAY_TILES_PER_FRAME = 256u;
+    static constexpr uint32_t MAX_WATER_WET_VOLUMES = QR_MAX_MEDIUM_VOLUMES;
+    static constexpr uint32_t MAX_TRACED_DECALS = 1024u;
+
+    struct alignas(16) ShWaterWetVolume
+    {
+        float invRow0[4];
+        float invRow1[4];
+        float invRow2[4];
+        float aabbMin[4];
+        float aabbMax[4];
+    };
 
     struct alignas(16) ShStainHashEntry
     {
@@ -143,12 +156,22 @@ public:
 
     void PrepareForFrame(nvrhi::ICommandList *pCommandList);
     bool Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
+    void UpdateWaterWetVolumes(nvrhi::ICommandList *pCommandList,
+                               const QrMediumVolume *pVolumes,
+                               uint32_t count,
+                               const float worldUp[3],
+                               uint64_t version);
+    void UpdateTracedDecals(nvrhi::ICommandList *pCommandList,
+                            const ShTracedDecal *pDecals,
+                            uint32_t count);
     void ReleaseTargets();
 
     nvrhi::IBuffer *GetCountersBuffer() const { return countersBuffer.Get(); }
     nvrhi::IBuffer *GetHashTableBuffer() const { return hashTableBuffer.Get(); }
     nvrhi::IBuffer *GetGpuEventBuffer() const { return gpuEventBuffer.Get(); }
     nvrhi::IBuffer *GetTileMetaBuffer() const { return tileMetaBuffer.Get(); }
+    nvrhi::IBuffer *GetWaterWetVolumesBuffer() const { return waterWetVolumesBuffer.Get(); }
+    nvrhi::IBuffer *GetTracedDecalsBuffer() const { return tracedDecalsBuffer.Get(); }
     nvrhi::ITexture *GetAlbedoTexture() const { return stainAlbedoTex.Get(); }
     nvrhi::ITexture *GetSurfaceTexture() const { return stainSurfaceTex.Get(); }
     nvrhi::ISampler *GetSampler() const { return stainSampler.Get(); }
@@ -223,6 +246,13 @@ private:
     nvrhi::BufferHandle pendingFreeListBuffer;
     nvrhi::BufferHandle freeTileStackBuffer;
     nvrhi::BufferHandle dispatchArgsBuffer;
+    nvrhi::BufferHandle waterWetVolumesBuffer;
+    nvrhi::BufferHandle tracedDecalsBuffer;
+
+    bool hasUploadedWaterWet = false;
+    uint64_t uploadedWaterWetVersion = 0u;
+    float uploadedWaterWetWorldUp[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t lastUploadedTracedDecalCount = 0u;
 
     nvrhi::BufferHandle updateParamsBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle cpuEventBuffers[MAX_FRAMES_IN_FLIGHT];
@@ -241,5 +271,6 @@ static_assert(sizeof(RhiSurfaceStainPass::ShSurfaceStainEvent) == 80, "ShSurface
 static_assert(sizeof(RhiSurfaceStainPass::ShExpandedTileStamp) == 64, "ShExpandedTileStamp must be 64 bytes");
 static_assert(sizeof(RhiSurfaceStainPass::ShStainTileMeta) == 32, "ShStainTileMeta must be 32 bytes");
 static_assert(sizeof(RhiSurfaceStainPass::UpdateParams) == 32, "UpdateParams must be 32 bytes");
+static_assert(sizeof(RhiSurfaceStainPass::ShWaterWetVolume) == 80, "ShWaterWetVolume must be 80 bytes");
 
 } // namespace qray

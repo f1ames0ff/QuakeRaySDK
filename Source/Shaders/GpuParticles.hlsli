@@ -25,7 +25,8 @@
 #define GPU_PARTICLE_MODE_LIQUID        4u
 #define GPU_PARTICLE_MODE_NAIL_3D       5u
 #define GPU_PARTICLE_MODE_GLOW_ORB      6u
-#define GPU_PARTICLE_MODE_COUNT         7u
+#define GPU_PARTICLE_MODE_BUBBLE        7u
+#define GPU_PARTICLE_MODE_COUNT         8u
 
 #define GPU_PARTICLE_TLAS_INSTANCE_ID   2u
 
@@ -90,8 +91,13 @@ bool gpuParticleBucketIsAdditive(uint bucket)
 #define GPU_PARTICLE_FLAG_LEAVE_STAIN              (1u << 19)
 #define GPU_PARTICLE_PUBLIC_FLAGS_MASK             0xFFFFFu
 #define GPU_PARTICLE_STAIN_EMITTED_BIT             (1u << 31)
+#define GPU_PARTICLE_SHATTER_BUBBLE_POP_BIT        (1u << 31)
 #define GPU_PARTICLE_SCREEN_BLOOD_BIT              (1u << 24)
 #define GPU_PARTICLE_SCREEN_ACID_BIT               (1u << 25)
+#define GPU_PARTICLE_LIQUID_CLOUD_BLOOD            1u
+#define GPU_PARTICLE_LIQUID_CLOUD_ACID             2u
+#define GPU_PARTICLE_MAX_LIQUID_WATER_EVENTS       16u
+#define GPU_PARTICLE_SCREEN_HIT_UINT_COUNT         68u
 
 #define GPU_PARTICLE_SIM_FLAG_ENABLE_COLLISION         (1u << 0)
 #define GPU_PARTICLE_SIM_FLAG_INVALIDATE_STATIC_ATTACH (1u << 1)
@@ -362,7 +368,9 @@ uint gpuParticleSelectBucket(uint mode, uint flags)
     {
         return GPU_PARTICLE_BUCKET_SPARK;
     }
-    if (mode == GPU_PARTICLE_MODE_BILLBOARD || mode == GPU_PARTICLE_MODE_GLOW_ORB)
+    if (mode == GPU_PARTICLE_MODE_BILLBOARD ||
+        mode == GPU_PARTICLE_MODE_GLOW_ORB ||
+        mode == GPU_PARTICLE_MODE_BUBBLE)
     {
         return (flags & GPU_PARTICLE_FLAG_ADDITIVE) != 0u
             ? GPU_PARTICLE_BUCKET_BILLBOARD_ADD

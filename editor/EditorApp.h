@@ -576,6 +576,7 @@ private:
     void DrawMaterialEditorSssBlocks(const std::string &name, EditorMaterialParams &params,
                                      int32_t materialIndex);
     void DrawMaterialEditorEntitiesTab();
+    void DrawMaterialEditorLiquidsTab();
     void DrawMaterialEditorSystemTab();
     void DrawSystemTab();
     void DrawSystemAiProvidersSection();
@@ -583,6 +584,7 @@ private:
     void TriggerTestShockwave();
     void TriggerTestWaterDrops();
     void UploadDistortions();
+    void ResetLiquidsTab();
     void ResetSystemTab();
     void ResetActiveLightEditorTab();
     void DrawSelectedLocalVolumeGizmo(ImDrawList *draw, const EditorLocalLightVolume &sel);

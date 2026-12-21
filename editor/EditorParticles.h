@@ -47,6 +47,7 @@ enum class EditorParticlePreset : uint32_t
     WeatherRain,
     WaterDrip,
     VolumetricSmoke,
+    UnderwaterBubbles,
     Count,
 };
 

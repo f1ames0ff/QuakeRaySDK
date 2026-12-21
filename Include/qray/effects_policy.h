@@ -129,6 +129,9 @@ extern "C" {
 #define QR_DEFAULT_UNDERWATER_MURK_DENSITY 1.0f
 #define QR_DEFAULT_UNDERWATER_MURK_DENSITY_STR "1.0"
 #define QR_SLIDER_MAX_UNDERWATER_MURK_DENSITY 3.0f
+#define QR_DEFAULT_UNDERWATER_MURK_SOFTNESS 1.0f
+#define QR_DEFAULT_UNDERWATER_MURK_SOFTNESS_STR "1.0"
+#define QR_SLIDER_MAX_UNDERWATER_MURK_SOFTNESS 2.0f
 #define QR_DEFAULT_UNDERWATER_BLUR_STRENGTH 1.0f
 #define QR_DEFAULT_UNDERWATER_BLUR_STRENGTH_STR "1.0"
 #define QR_SLIDER_MAX_UNDERWATER_BLUR_STRENGTH 2.0f
@@ -182,6 +185,7 @@ typedef struct QrEffectsDefaults
     int   underwater;
     float underwaterMurkIntensity;
     float underwaterMurkDensity;
+    float underwaterMurkSoftness;
     float underwaterBlurStrength;
     float underwaterParticleIntensity;
     float underwaterParticleDensity;
@@ -226,6 +230,7 @@ static inline QrEffectsDefaults qrGetDefaultEffectsSettings(void)
     d.underwater = (int)QR_DEFAULT_UNDERWATER;
     d.underwaterMurkIntensity = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;
     d.underwaterMurkDensity = QR_DEFAULT_UNDERWATER_MURK_DENSITY;
+    d.underwaterMurkSoftness = QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;
     d.underwaterBlurStrength = QR_DEFAULT_UNDERWATER_BLUR_STRENGTH;
     d.underwaterParticleIntensity = QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY;
     d.underwaterParticleDensity = QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY;
