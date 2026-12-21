@@ -61,6 +61,9 @@ struct EditorParticleBridge
         std::function<void()> saveLevel;
         std::function<void()> markLevelDirty;
         std::function<void()> markEffectsDirty;
+        const std::vector<EditorSpriteMarker> &spriteMarkers;
+        bool &showMapFxMarkers;
+        std::function<void(const float[3])> focusPoint;
     };
 
     static GizmoContext MakeGizmoContext(EditorApp &app)
@@ -89,6 +92,22 @@ struct EditorParticleBridge
             [&app]() { app.SaveLevelLightsSession(); },
             [&app]() { app.m_levelTouched = true; app.m_sessionDirty = true; },
             [&app]() { app.m_effectsTouched = true; app.m_sessionDirty = true; },
+            app.m_scene.spriteMarkers,
+            app.m_showMapFxMarkers,
+            [&app](const float pt[3]) {
+                app.m_cameraPosition[0] = pt[0] - 128.0f;
+                app.m_cameraPosition[1] = pt[1] - 128.0f;
+                app.m_cameraPosition[2] = pt[2] + 96.0f;
+                const float dx = pt[0] - app.m_cameraPosition[0];
+                const float dy = pt[1] - app.m_cameraPosition[1];
+                const float dz = pt[2] - app.m_cameraPosition[2];
+                const float horiz = std::hypot(dx, dy);
+                if (horiz > 1e-4f || std::fabs(dz) > 1e-4f)
+                {
+                    app.m_cameraYaw = std::atan2(dy, dx);
+                    app.m_cameraPitch = std::clamp(std::atan2(dz, std::max(horiz, 1e-4f)), -1.45f, 1.45f);
+                }
+            },
         };
         std::copy_n(fwd, 3, ctx.viewForward);
         return ctx;
@@ -1355,10 +1374,30 @@ void DrawEffectBindingsList(const ParticleUiContext &ctx, std::vector<EditorEffe
     {
         saveFn();
     }
-    if (selected < 0 || size_t(selected) >= bindings.size())
+    if (bindings.empty())
     {
         ImGui::PopID();
         return;
+    }
+    if (selected < 0 || size_t(selected) >= bindings.size())
+    {
+        selected = 0;
+    }
+    for (int32_t i = 0; i < int32_t(bindings.size()); ++i)
+    {
+        const EditorEffectBindingDef &item = bindings[size_t(i)];
+        std::string evLabel = item.event.empty() ? "*" : item.event;
+        if (!item.asset.empty())
+        {
+            evLabel += " [" + item.asset + "]";
+        }
+        const std::string presetLabel = item.preset.empty() ? "(disabled)" : item.preset;
+        const std::string row = std::to_string(i) + ": " + evLabel + " -> " + presetLabel +
+                                "##bind" + std::to_string(i);
+        if (ImGui::Selectable(row.c_str(), i == selected))
+        {
+            selected = i;
+        }
     }
     EditorEffectBindingDef &b = bindings[size_t(selected)];
     bool dirty = false;
@@ -1590,6 +1629,146 @@ void ResetParticleGizmoDragState(EditorApp::ParticleGizmoState &gizmo)
     gizmo.hoverAxis = -1;
 }
 
+void DrawMapFxPointsForParticles(const ParticleUiContext &ctx, int32_t &selectedIdx,
+                                 uint32_t pickCluster)
+{
+    if (ctx.spriteMarkers.empty())
+    {
+        return;
+    }
+    const std::string header =
+        "Map FX Points (" + std::to_string(ctx.spriteMarkers.size()) + ")";
+    if (!ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        return;
+    }
+
+    ImGui::Checkbox("Show Map FX Markers in Viewport", &ctx.showMapFxMarkers);
+
+    static int32_t assignPresetIdx = 0;
+    if (!ctx.effectPresets.empty())
+    {
+        assignPresetIdx =
+            std::clamp(assignPresetIdx, 0, int32_t(ctx.effectPresets.size()) - 1);
+        std::vector<const char *> presetNames;
+        presetNames.reserve(ctx.effectPresets.size());
+        for (const EditorEffectPresetDef &p : ctx.effectPresets)
+        {
+            presetNames.push_back(p.name.c_str());
+        }
+        ImGui::SetNextItemWidth(180.0f * EditorGuiScale());
+        ImGui::Combo("Preset to Assign##mapfx", &assignPresetIdx, presetNames.data(),
+                     int32_t(presetNames.size()));
+    }
+
+    auto findNearbyEmitter = [&](const float origin[3]) -> int32_t {
+        constexpr float kRadiusSq = 16.0f * 16.0f;
+        for (size_t i = 0; i < ctx.runtime.particleEmitters.size(); ++i)
+        {
+            const float *eo = ctx.runtime.particleEmitters[i].origin;
+            const float dx = eo[0] - origin[0];
+            const float dy = eo[1] - origin[1];
+            const float dz = eo[2] - origin[2];
+            if (dx * dx + dy * dy + dz * dz <= kRadiusSq)
+            {
+                return int32_t(i);
+            }
+        }
+        return -1;
+    };
+
+    const float listH = std::min(
+        196.0f * EditorGuiScale(),
+        std::max(64.0f * EditorGuiScale(),
+                 float(ctx.spriteMarkers.size()) * 26.0f * EditorGuiScale()));
+    if (ImGui::BeginChild("##ParticleMapFxPoints", ImVec2(0.0f, listH), ImGuiChildFlags_Borders))
+    {
+        for (size_t i = 0; i < ctx.spriteMarkers.size(); ++i)
+        {
+            const EditorSpriteMarker &m = ctx.spriteMarkers[i];
+            const int32_t existingIdx = findNearbyEmitter(m.origin);
+            std::string asset = m.spriteModel;
+            const size_t slash = asset.find_last_of("/\\");
+            if (slash != std::string::npos)
+            {
+                asset = asset.substr(slash + 1);
+            }
+            if (asset.empty())
+            {
+                asset = m.className;
+            }
+
+            std::string status = "[Map]";
+            if (existingIdx >= 0)
+            {
+                const EditorParticleEmitterDef &ex =
+                    ctx.runtime.particleEmitters[size_t(existingIdx)];
+                status = ex.presetRef.empty() ? "[Inline]" : "[" + ex.presetRef + "]";
+            }
+
+            ImGui::PushID(int(i));
+            ImGui::AlignTextToFramePadding();
+            if (ImGui::SmallButton("Focus"))
+            {
+                if (ctx.focusPoint)
+                {
+                    ctx.focusPoint(m.origin);
+                }
+            }
+            ImGui::SameLine();
+            const char *actionLabel =
+                !ctx.effectPresets.empty()
+                    ? (existingIdx >= 0 ? "Assign" : "Place+Assign")
+                    : (existingIdx >= 0 ? "Select" : "Emitter");
+            if (ImGui::SmallButton(actionLabel))
+            {
+                int32_t targetIdx = existingIdx;
+                if (targetIdx < 0)
+                {
+                    EditorParticleEmitterDef em;
+                    ApplyEditorParticlePreset(EditorParticlePreset::ElectricShortCircuit, em);
+                    em.name = asset;
+                    std::copy_n(m.origin, 3, em.origin);
+                    std::copy_n(m.direction, 3, em.direction);
+                    em.cluster = pickCluster;
+                    em.triggerMode = 0;
+                    em.enabled = true;
+                    ctx.runtime.particleEmitters.push_back(std::move(em));
+                    targetIdx = int32_t(ctx.runtime.particleEmitters.size()) - 1;
+                }
+                if (!ctx.effectPresets.empty() && assignPresetIdx >= 0 &&
+                    size_t(assignPresetIdx) < ctx.effectPresets.size())
+                {
+                    const EditorEffectPresetDef &preset =
+                        ctx.effectPresets[size_t(assignPresetIdx)];
+                    EditorParticleEmitterDef &em =
+                        ctx.runtime.particleEmitters[size_t(targetIdx)];
+                    const std::string keepName = em.name;
+                    const float keepOrigin[3] = { em.origin[0], em.origin[1], em.origin[2] };
+                    const float keepDir[3] = { em.direction[0], em.direction[1], em.direction[2] };
+                    const uint32_t keepCluster = em.cluster;
+                    em = preset.emitter;
+                    em.name = keepName;
+                    std::copy_n(keepOrigin, 3, em.origin);
+                    std::copy_n(keepDir, 3, em.direction);
+                    em.cluster = keepCluster;
+                    em.triggerMode = 0;
+                    em.enabled = true;
+                    em.presetRef = preset.name;
+                }
+                selectedIdx = targetIdx;
+                ctx.gizmo.activeTarget = EditorApp::ParticleGizmoTarget::Emitter;
+                ctx.runtime.particlesDirty = true;
+                ctx.markLevelDirty();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted((status + " " + asset + " (" + m.className + ")").c_str());
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+}
+
 void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_t pickCluster)
 {
     const float placePos[3] = {
@@ -1615,6 +1794,7 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     ImGui::EndDisabled();
 
     DrawEmitterList(ctx, selectedIdx);
+    DrawMapFxPointsForParticles(ctx, selectedIdx, pickCluster);
 
     EditorParticleEmitterDef *selectedEmitter =
         (selectedIdx >= 0 && size_t(selectedIdx) < ctx.runtime.particleEmitters.size())
