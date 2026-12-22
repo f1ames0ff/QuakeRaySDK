@@ -1,8 +1,8 @@
 # Reference Host Adaptation Examples (QuakeRay / id Tech 1)
 
-> **Normative contracts:** [../agent-integration-guide.md](../agent-integration-guide.md) | [../README.md](../README.md) | [../features/physics-and-dismemberment.md](../features/physics-and-dismemberment.md) | [../features/particles-fx-and-decals.md](../features/particles-fx-and-decals.md) | [../features/liquids-stains-and-postfx.md](../features/liquids-stains-and-postfx.md)
+> **Normative contracts:** [../agent-integration-guide.md](../agent-integration-guide.md) | [../README.md](../README.md) | [../features/physics-and-dismemberment.md](../features/physics-and-dismemberment.md) | [../features/particles-fx-and-decals.md](../features/particles-fx-and-decals.md) | [../features/liquids-stains-and-postfx.md](../features/liquids-stains-and-postfx.md) | [../features/spatial-audio.md](../features/spatial-audio.md)
 
-These documents capture the exact, production-tuned implementation of physics, weapon impacts, liquid blood, surface stains, explosions, volumetric smoke, and refractive distortions from the **QuakeRay** reference host (id Tech 1). Use them alongside the normative checklists under [`../features/`](../features/build-packaging-and-assets.md) when porting `QuakeRaySDK` to another host engine (Quake II, Half-Life / GoldSrc, Quake III, RtCW, Doom 3, or a custom C/C++20 engine) so you can reproduce the exact same look, sizing, lighting response, and combat feel.
+These documents capture the exact, production-tuned implementation of physics, weapon impacts, liquid blood, surface stains, explosions, volumetric smoke, refractive distortions, spatial audio, ambient sound routing, and EFX reverberation from the **QuakeRay** reference host (id Tech 1). Use them alongside the normative checklists under [`../features/`](../features/build-packaging-and-assets.md) when porting `QuakeRaySDK` to another host engine (Quake II, Half-Life / GoldSrc, Quake III, RtCW, Doom 3, or a custom C/C++20 engine) so you can reproduce the exact same look, sizing, lighting response, acoustics, and combat feel.
 
 > **Version note:** Host parameter values were verified against the QuakeRay reference host (`Quake/*.c`, `Quake/*.cpp`) and `QuakeRaySDK` `0.94.1` (`Include/qray/`, `Source/`). Host file paths are shown as inline code spans because they live outside this SDK repository.
 
@@ -16,6 +16,7 @@ These documents capture the exact, production-tuned implementation of physics, w
 | [weapon-impacts-and-decals.md](weapon-impacts-and-decals.md) | G-Buffer PBR decals (`qrUploadDecal`), procedural pixel-art scorch/wound textures, moving-brush anchoring, explosion multi-plane blasts, continuous lightning sweep burns, pinned 3D nails, and GPU impact bursts | [../features/particles-fx-and-decals.md](../features/particles-fx-and-decals.md) |
 | [blood-and-surface-stains.md](blood-and-surface-stains.md) | Dual-layer liquid blood (`QR_GPU_PARTICLE_RENDER_LIQUID`), shatter-on-collision droplets, blood streams, gib trails, visor screen hits, underwater blood clouds, and sparse-tile GPU surface stains | [../features/liquids-stains-and-postfx.md](../features/liquids-stains-and-postfx.md) |
 | [combat-vfx-smoke-and-distortions.md](combat-vfx-smoke-and-distortions.md) | Multi-layer explosions, volumetric/legacy smoke, barrel heat wisps and glow, shockwaves, vortices, rocket wake heat haze, interactive liquid splashes, and the unified combat event matrix | [../features/particles-fx-and-decals.md](../features/particles-fx-and-decals.md), [../features/liquids-stains-and-postfx.md](../features/liquids-stains-and-postfx.md) |
+| [spatial-audio-and-reverb.md](spatial-audio-and-reverb.md) | Neutral HRTF staging, OpenAL Soft setup, ambient channel bypass vs. positional static loops, 13-ray room probe EFX reverberation, bidirectional wall occlusion, underwater filtering, and runtime controls | [../features/spatial-audio.md](../features/spatial-audio.md) |
 
 ---
 
@@ -34,6 +35,7 @@ Isolate unit conversion inside a single boundary adapter (`Quake/qr_spatial_adap
 | `qrSetMediumVolumes` (`QrMediumVolume`): `worldFromLocal` (rows 0..2, cols 0..3), `flowVelocity`, `turbulenceStrength` | **Yes (`* metersPerUnit`)** | `turbulenceFrequency` is **inverse meters (`* unitsPerMeter`)**. |
 | `qrUploadRasterizedGeometry` with `QR_RASTERIZED_GEOMETRY_STATE_SMOKE`: vertex `position`, `normal[1]` (size), `smokeNoise.data[3]` (wind speed) | **Yes (`* metersPerUnit`)** | `smokeNoise.data[0..2]` (noise frequencies) are **inverse meters (`* unitsPerMeter`)**. |
 | `QR_PhysicsCore_*` | **No (host units)** | Supply `meters_per_unit` once in `QR_PhysicsCore_InitEx`; then pass positions, velocities, hit rays, and world mesh in native host units. |
+| `qrAudioCombineRoomHits` / `AL_METERS_PER_UNIT` | **Mixed (`1/32 m/QU` default)** | `qrAudioEfxInit` sets `AL_METERS_PER_UNIT = 1.0f / 32.0f` (override after init if host differs); pass 13-ray probe hit distances in **meters** to `qrAudioCombineRoomHits` and dimensionless `dist_norm` to `qrAudioDistanceAttenuation`. |
 
 ---
 

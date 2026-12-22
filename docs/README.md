@@ -49,6 +49,7 @@ subsystem.
 | [examples/weapon-impacts-and-decals.md](examples/weapon-impacts-and-decals.md) | Example G-Buffer decal matrices, procedural palettes, explosion blasts, lightning sweeps, pinned 3D nails, and impact bursts. |
 | [examples/blood-and-surface-stains.md](examples/blood-and-surface-stains.md) | Example dual-layer liquid blood, shatter droplets, underwater blood clouds, and sparse-tile GPU surface stains. |
 | [examples/combat-vfx-smoke-and-distortions.md](examples/combat-vfx-smoke-and-distortions.md) | Example explosions, volumetric smoke, barrel heat, world distortions, liquid splashes, and combat event matrix. |
+| [examples/spatial-audio-and-reverb.md](examples/spatial-audio-and-reverb.md) | Example neutral HRTF staging, ambient sound routing, 13-ray room-probe EFX reverb, bidirectional occlusion, underwater filter, and host controls. |
 | [host-feature-matrix.md](host-feature-matrix.md) | Master Host Audit Scorecard & fast feature-to-header index. |
 | [embedding.md](embedding.md) | First C/C++ integration walkthrough and lifecycle overview. |
 | [api.md](api.md) | Public function catalogue, state lifetime, synchronization and error rules. |

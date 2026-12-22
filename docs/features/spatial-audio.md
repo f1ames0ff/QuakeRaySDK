@@ -23,7 +23,7 @@
        (or qrAudioSelectHrtfProfile + qrAudioHrtfStatusName)
   4. alcCreateContext(device, attrs) -> alcMakeContextCurrent(ctx)
   5. qrAudioSelectBestResampler(...)         -- selects BSinc24 when supported
-  6. qrAudioEfxInit(&efx, device, maxAuxSends)
+  6. qrAudioEfxInit(&efx, device, maxSourceSlots)
   7. alListenerf(AL_METERS_PER_UNIT, hostMetersPerUnit) -- REQUIRED if host != 1/32 m/u!
 
 [Voice / Source Allocation]
@@ -41,7 +41,7 @@
        -> qrAudioDistanceAttenuation
        -> qrAudioClassAttenuationScale / qrAudioClassGainBoost / qrAudioClassReverbWeight
        -> qrAudioEfxComputeSourceGain -> alSourcef(alSource, AL_GAIN, finalGain)
-       -> qrAudioEfxApplySource(&efx, alSource, &srcAcoustic, dryScale, wetScale)
+       -> qrAudioEfxApplySource(&efx, slot, alSource, &srcAcoustic, &efxCfg)
 
 [Voice Stop / Map Change / Teardown]
   Voice stop/recycle : qrAudioEfxDetachSource(&efx, alSource)
@@ -74,20 +74,22 @@ qrAudioConfigureLocalHrtfPath();
 ALCdevice *dev = alcOpenDevice(nullptr);
 
 QrAudioContextConfig ctxCfg = {};
-ctxCfg.hrtf_mode = 1;       // Auto/On
-ctxCfg.hrtf_profile = 0;    // Bundled quakeray-neutral
+ctxCfg.hrtf_mode = 1;           // Auto/On
+ctxCfg.hrtf_profile = "neutral"; // Bundled quakeray-neutral
 ctxCfg.request_efx = 1;
 ctxCfg.max_aux_sends = 2;
 ctxCfg.enable_limiter = 1;
 
-ALCint attrs[16] = {};
-qrAudioBuildContextAttrs(dev, &ctxCfg, attrs, 16, nullptr, 0, nullptr, 0);
+ALCint attrs[20] = {};
+qrAudioBuildContextAttrs(dev, &ctxCfg, attrs, 20, nullptr, 0);
 ALCcontext *ctx = alcCreateContext(dev, attrs);
 alcMakeContextCurrent(ctx);
-qrAudioSelectBestResampler();
+char resamplerName[64] = {};
+int resamplerIdx = qrAudioSelectBestResampler(resamplerName, (int)sizeof(resamplerName));
+// Apply AL_SOURCE_RESAMPLER_SOFT = resamplerIdx (when >= 0) to each voice source.
 
 QrAudioEfx efx = {};
-qrAudioEfxInit(&efx, dev, 2);
+qrAudioEfxInit(&efx, dev, kMaxSourceSlots); // 3rd arg is OpenAL source pool size, NOT max_aux_sends!
 alListenerf(AL_METERS_PER_UNIT, kMetersPerUnit); // Override 1/32 default if host uses 0.025 (40 u/m)!
 
 // 2. Per-frame 13-ray room probe (distances in METERS!) + every-frame underwater flag
@@ -98,8 +100,8 @@ for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
     float dir[3] = {};
     qrAudioGetProbeRayDir(i, dir);
     bool hitSky = false;
-    rayDistM[i] = TraceWorldAudioRayMeters(listenerEyeQu, dir, 24.0f, &hitSky);
-    rayIsSky[i] = (hitSky || (rayDistM[i] >= 23.9f && qrAudioGetProbeSkyWeight(i) > 0.0f)) ? 1 : 0;
+    rayDistM[i] = TraceWorldAudioRayMeters(listenerEyeQu, dir, 48.0f, &hitSky);
+    rayIsSky[i] = (hitSky || (rayDistM[i] >= 24.0f && qrAudioGetProbeSkyWeight(i) > 0.0f)) ? 1 : 0;
 }
 QrAudioRoomProbe probe = {};
 qrAudioCombineRoomHits(rayDistM, rayIsSky, QR_AUDIO_PROBE_RAYS, &probe);
@@ -108,32 +110,40 @@ qrAudioEfxUpdateRoom(&efx, &probe, &efxConfig, frameDtSeconds);
 
 // 3. Per-voice classified attenuation + decoupled dry/wet EFX send
 const QrAudioSourceClass cls = ClassifyVoice(voice);
-const float atten = qrAudioDistanceAttenuation(distMeters, refDistM * qrAudioClassAttenuationScale(cls), maxDistM);
-const float baseGain = voice.masterVolume * atten * qrAudioClassGainBoost(cls);
+const float distNorm = distUnits * (attenuation * qrAudioClassAttenuationScale(cls)) / nominalClipDist;
+const float atten = qrAudioDistanceAttenuation(distNorm);
+const float baseGain = voice.masterVolume * sfxVolume * qrAudioClassGainBoost(cls);
 
 QrAudioSourceAcoustic ac = {};
-ac.occlusion = TraceBidirectionalWallOcclusion01(listenerEyeQu, voice.originQu);
-ac.across_water = (probe.underwater != (IsPointInLiquid(voice.originQu) ? 1 : 0)) ? 1 : 0;
-ac.reverb_weight = qrAudioClassReverbWeight(cls);
-ac.is_explosive = (cls == QR_AUDIO_CLASS_EXPLOSION) ? 1 : 0;
+ac.dry_atten = atten;
+ac.is_ambient = voice.isAmbient ? 1 : 0;
+ac.is_ui = voice.isUi ? 1 : 0;
+ac.is_first_person = (!ac.is_ambient && !ac.is_ui && voice.isLocalPlayer) ? 1 : 0;
+if (!ac.is_ambient && !ac.is_ui && !ac.is_first_person)
+{
+    ac.occlusion = TraceBidirectionalWallOcclusion01(listenerEyeQu, voice.originQu);
+    ac.across_water = (probe.underwater != (IsPointInLiquid(voice.originQu) ? 1 : 0)) ? 1 : 0;
+    ac.reverb_weight = qrAudioClassReverbWeight(cls);
+    ac.is_explosive = (cls == QR_AUDIO_CLASS_EXPLOSION) ? 1 : 0;
+}
 
-float dryScale = 1.0f, wetScale = 1.0f;
-const float finalAlGain = qrAudioEfxComputeSourceGain(&efx, baseGain, &ac, &dryScale, &wetScale);
+const float finalAlGain = qrAudioEfxComputeSourceGain(&efx, &ac, &efxConfig, baseGain, &ac.dry_scale, &ac.wet_scale);
 alSourcef(voice.alSource, AL_GAIN, finalAlGain);
-qrAudioEfxApplySource(&efx, voice.alSource, &ac, dryScale, wetScale);
+qrAudioEfxApplySource(&efx, slot, voice.alSource, &ac, &efxConfig);
 ```
 
 ## 5. Critical Invariants, Forbidden Shortcuts & No-Op Fields
 
 - **FORBIDDEN:** Calling `qrAudioConfigureLocalHrtfPath()` *after* `alcOpenDevice()` (misses `<exe_dir>/hrtf/quakeray-neutral.mhr`).
 - **FORBIDDEN:** Leaving `AL_ROLLOFF_FACTOR` at `1.0f` on 3D voices whose `AL_GAIN` already includes `qrAudioDistanceAttenuation` (double-attenuates sound distance).
-- **FORBIDDEN:** Passing raw Quake/Doom world units instead of **meters** into `qrAudioCombineRoomHits` or `qrAudioDistanceAttenuation`, or forgetting `alListenerf(AL_METERS_PER_UNIT, ...)` when host scale differs from `1/32`.
+- **FORBIDDEN:** Passing raw Quake/Doom world units instead of **meters** into `qrAudioCombineRoomHits`, passing unnormalized distances into `qrAudioDistanceAttenuation` (it expects dimensionless `distUnits * distMult`), or forgetting `alListenerf(AL_METERS_PER_UNIT, ...)` after `qrAudioEfxInit` when host scale differs from `1/32`.
 - **FORBIDDEN:** Hardcoding `occlusion = 0.0f` or `sky_fraction = 0.0f` (traps outdoor maps in cave reverb and lets sounds pass unmuffled through walls).
 - **FORBIDDEN:** Calling `alcDestroyContext` before `qrAudioEfxShutdown(&efx)`.
 
 ## 6. Reference Host Files & Cross-Engine Notes
 
 - **Reference host (Quake / id Tech 1):** See `Quake/snd_openal.c` and `Quake/snd_acoustics.c` for pre-device HRTF setup, `SNDAC_TraceRoomProbe` (`12 Hz` geometry cache + every-frame `underwater`), bidirectional `SNDAC_ComputeWallOcclusion`, `across_water`, and clean `snd_restart` teardown.
+- **Detailed adaptation example:** See [../examples/spatial-audio-and-reverb.md](../examples/spatial-audio-and-reverb.md) for the complete QuakeRay neutral HRTF, ambient channel routing, 13-ray EFX reverberation, bidirectional occlusion, underwater filter, and host tuning walkthrough.
 - **Cross-engine adaptations:**
   - **id Tech 2 / GoldSrc / id Tech 3 / id Tech 4:** Implement the 13-ray probe and bidirectional wall-thickness trace over the engine's collision world (`CM_BoxTrace` / `PM_Trace` / Doom 3 `idClip::Translation`), checking `SURF_SKY` / portal-sky materials for `rayIsSky` and liquid contents for `probe.underwater` & `across_water`.
 
