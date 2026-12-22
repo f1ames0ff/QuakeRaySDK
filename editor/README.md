@@ -177,15 +177,21 @@ colour starts white, which is what the engine shows for a level whose section
 has no `color:` key. `enabled:` follows the density, because the panel has one
 slider and no second switch.
 
-Maps start with zero predefined map dlights by default (`options.parseBspLights == false`)
-so lighting can be authored from scratch in the editor. Clicking
-`Generate lights from map` parses the map's predefined light entities/surfaces on
-demand into `m_scene.lights` and saves them to `qray.lights.yaml`. When a level
-already had a `lights:` block and every light is removed, the writer emits an
-explicit `lights: []` entry alongside its `fog:` and `sky:` blocks
-(`ShouldWriteEmptyLightsBlock` in `EditorApp.cpp` / `EditorLevelDocument::WriteMerged`
-in `EditorSession.cpp`) so reloading the map preserves the empty light set. A level
-section with no `lights:` block leaves standard map dlights empty on load.
+In the standalone `quakerayeditor`, maps automatically extract their predefined non-DTAL
+map lights on load (`LoadNextEditorScene` passes `options.parseBspLights = true`, including
+adapter map extensions such as `.proc`), so every map light entity is available immediately as
+an editable dlight. Runtime hosts keep `options.parseBspLights == false` by default so their
+live engine lighting is not duplicated before a level authors `qray.lights.yaml`. Clicking
+`Generate lights from map` restores or regenerates the map's predefined light entities on
+demand into `m_scene.lights` and saves them to `qray.lights.yaml`; the red trash button
+`Remove all map lights` clears all map entity dlights in one click. When a level already had a
+`lights:` block - or had auto-extracted map lights (`!m_scene.bspLights.empty()`) - and every
+light is removed, the writer emits an explicit `lights: []` entry alongside its `fog:` and
+`sky:` blocks (`ShouldWriteEmptyLightsBlock` in `EditorApp.cpp` /
+`EditorLevelDocument::WriteMerged` in `EditorSession.cpp`) so reloading the map preserves the
+empty light set. A level section with no `lights:` block keeps the auto-extracted map lights
+on load, while legacy custom-only blocks (without `class:`) keep the map lights and add the
+custom entries.
 
 `Entities` holds the two light tables the game builds. The `Map` table lists the
 lights the BSP spawned, the `Custom` table the ones added in the session; both

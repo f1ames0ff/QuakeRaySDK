@@ -436,6 +436,7 @@ private:
     void CopySelectedLights();
     void PasteCopiedLights();
     void RemoveSelectedLights();
+    void RemoveAllMapLights();
     void RemoveSelectedCustomLight();
     void HandleEffectsDeleteKey();
     void HandleOverlaysUnmodifiedKey(EditorKey key);

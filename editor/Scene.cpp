@@ -4480,7 +4480,36 @@ std::string LowercaseFileExtension(const std::string &path)
     return extension;
 }
 
-bool ReadRegularBspBytes(const std::string &path, std::vector<uint8_t> &bytes, std::string &error)
+bool IsExtraAdapterMapExtension(const std::string &path)
+{
+    const std::string ext = LowercaseFileExtension(path);
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (adapter == nullptr || ext.empty())
+    {
+        return false;
+    }
+    return std::any_of(adapter->extraMapExtensions.begin(), adapter->extraMapExtensions.end(),
+                       [&ext](const std::string &extraExt) {
+                           if (extraExt.empty())
+                           {
+                               return false;
+                           }
+                           std::string lower(extraExt);
+                           for (char &ch : lower)
+                           {
+                               ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                           }
+                           return lower == ext;
+                       });
+}
+
+bool IsSupportedMapPathExtension(const std::string &path)
+{
+    return LowercaseFileExtension(path) == ".bsp" || IsExtraAdapterMapExtension(path);
+}
+
+bool ReadRegularBspBytes(const std::string &path, std::vector<uint8_t> &bytes, std::string &error,
+                         bool requireBspHeaderSize = true)
 {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec))
@@ -4497,9 +4526,10 @@ bool ReadRegularBspBytes(const std::string &path, std::vector<uint8_t> &bytes, s
     }
 
     const std::streamsize length = file.tellg();
-    if (length < 124)
+    if (requireBspHeaderSize ? (length < 124) : (length <= 0))
     {
-        error = "invalid BSP header in " + path;
+        error = requireBspHeaderSize ? ("invalid BSP header in " + path)
+                                     : ("empty map file " + path);
         return false;
     }
 
@@ -4643,6 +4673,20 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
         {
             return false;
         }
+        if (options.parseBspLights && scene.lights.empty() && scene.bspLights.empty() &&
+            !scene.bspLightsExtracted && adapter->extractBspLightsMemory != nullptr)
+        {
+            std::vector<EditorLight> extracted;
+            std::string extractError;
+            if (adapter->extractBspLightsMemory(bytes, sourceName, scene, extracted, extractError,
+                                                options))
+            {
+                scene.bspLights = std::move(extracted);
+                scene.lights = scene.bspLights;
+                scene.bspLightsExtracted = true;
+                scene.bspLightsMultiplayer = options.multiplayer;
+            }
+        }
         FinalizeAdapterBspLights(scene, options);
         FinalizeAdapterSceneColliders(scene, options);
         return true;
@@ -4704,7 +4748,7 @@ bool LoadEditorSceneBsp(const std::string &path, const uint8_t *palette768, Edit
                         std::string &error, const EditorSceneLoadOptions &options)
 {
     std::vector<uint8_t> bytes;
-    if (!ReadRegularBspBytes(path, bytes, error))
+    if (!ReadRegularBspBytes(path, bytes, error, LowercaseFileExtension(path) == ".bsp"))
     {
         return false;
     }
@@ -4715,7 +4759,7 @@ bool LoadEditorSceneBsp(const std::string &path, const uint8_t *palette768, Edit
 bool LoadEditorScene(const std::string &path, const uint8_t *palette768, EditorScene &scene,
                      std::string &error, const EditorSceneLoadOptions &options)
 {
-    if (LowercaseFileExtension(path) == ".bsp")
+    if (IsSupportedMapPathExtension(path))
     {
         return LoadEditorSceneBsp(path, palette768, scene, error, options);
     }
@@ -4755,25 +4799,31 @@ bool ExtractEditorSceneBspLights(const std::string &path, const EditorScene &sce
     outLights.clear();
     error.clear();
 
-    if (LowercaseFileExtension(path) != ".bsp")
+    if (!IsSupportedMapPathExtension(path))
     {
         return true;
     }
 
+    const bool isBuiltInBsp = LowercaseFileExtension(path) == ".bsp";
     std::vector<uint8_t> bytes;
     std::error_code ec;
     if (std::filesystem::is_regular_file(path, ec))
     {
-        if (!ReadRegularBspBytes(path, bytes, error))
+        if (!ReadRegularBspBytes(path, bytes, error, isBuiltInBsp))
         {
             return false;
         }
     }
     else if (options.assets != nullptr && options.assets->ReadFile(path, bytes))
     {
-        if (bytes.size() < 124)
+        if (isBuiltInBsp && bytes.size() < 124)
         {
             error = "invalid BSP header in " + path;
+            return false;
+        }
+        if (bytes.empty())
+        {
+            error = "empty map file in " + path;
             return false;
         }
     }

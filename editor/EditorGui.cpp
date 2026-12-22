@@ -1072,6 +1072,36 @@ uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool
     return actions;
 }
 
+bool EditorGuiDangerTrashButton(const char *label, const char *id, const char *tooltip,
+                                bool enabled)
+{
+    const std::string icon = MakeIconButtonLabel(kFaTrash, "X", "");
+    std::string display = icon;
+    if (label != nullptr && label[0] != '\0')
+    {
+        display += " ";
+        display += label;
+    }
+    std::string buttonLabel = display;
+    if (id != nullptr && id[0] != '\0')
+    {
+        buttonLabel += "##";
+        buttonLabel += id;
+    }
+
+    const float width = EditorGuiFitButtonWidth(display.c_str());
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(160, 40, 40, 238));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(200, 54, 54, 250));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ColorU8(128, 28, 28, 255));
+    ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(255, 238, 238, 255));
+    const bool clicked = ImGui::Button(buttonLabel.c_str(), ImVec2(width, 0.0f));
+    ImGui::PopStyleColor(4);
+    ImGui::EndDisabled();
+    ShowTooltip(tooltip, true);
+    return enabled && clicked;
+}
+
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd)
 {
     int32_t clicked = -1;
