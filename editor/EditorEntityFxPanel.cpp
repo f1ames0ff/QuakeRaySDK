@@ -1404,7 +1404,10 @@ void EditorApp::DrawEntityFxCatalogList(const std::string &needle)
         std::string label = "[" + item.category + "] " + item.displayName;
         if (boundCount > 0)
         {
-            label += "  [bound: " + std::to_string(boundCount) + "]";
+            label += EditorGuiHasIconFont()
+                         ? ("  [" + std::string(EditorGuiIconGlyph(EditorGuiIcon::Plug)) + " " +
+                            std::to_string(boundCount) + "]")
+                         : ("  [bound: " + std::to_string(boundCount) + "]");
         }
         if (ImGui::Selectable((label + "###efcat" + std::to_string(ci)).c_str(), false))
         {

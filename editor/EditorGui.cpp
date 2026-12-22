@@ -52,6 +52,7 @@ constexpr const char *kFaArrowDown = "\xEF\x81\xA3";
 constexpr const char *kFaFolderOpen = "\xEF\x81\xBC";
 constexpr const char *kFaFloppyDisk = "\xEF\x83\x87";
 constexpr const char *kFaBolt = "\xEF\x83\xA7";
+constexpr const char *kFaPlug = "\xEF\x87\xA6";
 
 float Scaled(float px)
 {
@@ -1034,14 +1035,17 @@ uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool
     return actions;
 }
 
-bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor,
-                         const char *tooltip, bool allowWhenDisabled)
+namespace
 {
-    struct IconGlyphPair
-    {
-        const char *glyph;
-        const char *fallback;
-    };
+
+struct IconGlyphPair
+{
+    const char *glyph;
+    const char *fallback;
+};
+
+IconGlyphPair ResolveIconGlyphPair(EditorGuiIcon icon)
+{
     static constexpr IconGlyphPair kGlyphs[] = {
         { kFaWandSparkles, "G" }, // GpuParticles
         { kFaSmog, "S" },         // VolumetricSmoke
@@ -1056,10 +1060,30 @@ bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor,
         { kFaFloppyDisk, "W" },   // Save
         { kFaBolt, "!" },         // TriggerEvent
         { kFaRotateLeft, "R" },   // Clear
+        { kFaPlug, "B" },         // Plug
     };
     const size_t idx = size_t(icon);
-    const IconGlyphPair pair =
-        idx < (sizeof(kGlyphs) / sizeof(kGlyphs[0])) ? kGlyphs[idx] : IconGlyphPair{ "?", "?" };
+    return idx < (sizeof(kGlyphs) / sizeof(kGlyphs[0])) ? kGlyphs[idx]
+                                                         : IconGlyphPair{ "?", "?" };
+}
+
+} // namespace
+
+bool EditorGuiHasIconFont()
+{
+    return g_iconFontLoaded;
+}
+
+const char *EditorGuiIconGlyph(EditorGuiIcon icon)
+{
+    const IconGlyphPair pair = ResolveIconGlyphPair(icon);
+    return g_iconFontLoaded ? pair.glyph : pair.fallback;
+}
+
+bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor,
+                         const char *tooltip, bool allowWhenDisabled)
+{
+    const IconGlyphPair pair = ResolveIconGlyphPair(icon);
     const float s = EditorGuiIconButtonSize();
     const ImVec4 col = textColor != 0u ? ImGui::ColorConvertU32ToFloat4(textColor)
                                        : ColorU8(215, 224, 236);

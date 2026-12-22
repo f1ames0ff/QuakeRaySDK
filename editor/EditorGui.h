@@ -134,7 +134,14 @@ enum class EditorGuiIcon : uint8_t
     Save,
     TriggerEvent,
     Clear,
+    Plug,
 };
+
+// Returns true when the FontAwesome icon font is loaded in the active ImGui atlas.
+bool EditorGuiHasIconFont();
+
+// Returns the UTF-8 FontAwesome glyph for `icon` (or ASCII fallback when no icon font is loaded).
+const char *EditorGuiIconGlyph(EditorGuiIcon icon);
 
 // Draws a square FontAwesome icon button using EditorGuiIconButtonSize() and an ASCII fallback.
 // Pass textColor = 0 to use the default active icon color.
