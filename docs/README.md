@@ -19,8 +19,9 @@ subsystem.
 
 1. [features/build-packaging-and-assets.md](features/build-packaging-and-assets.md) & [embedding.md](embedding.md) - build setup, runtime assets, instance creation and frame lifecycle.
 2. [features/core-rendering-and-world.md](features/core-rendering-and-world.md) & [api.md](api.md) - mandatory `QrInstanceCreateInfo` / `QrDrawFrameInfo` fields, function groups, and state lifetime.
-3. [spatial-contract.md](spatial-contract.md) - meters, axes and handedness.
-4. [host-contract.md](host-contract.md) - adapter boundary and legacy renderer mapping.
+3. [concurrency.md](concurrency.md) - thread affinity, worker upload lanes, deferred light slots, and blend-order determinism for multithreaded hosts.
+4. [spatial-contract.md](spatial-contract.md) - meters, axes and handedness.
+5. [host-contract.md](host-contract.md) - adapter boundary and legacy renderer mapping.
 
 ### C++ NVRHI host with shared GPU access
 
@@ -53,6 +54,7 @@ subsystem.
 | [host-feature-matrix.md](host-feature-matrix.md) | Master Host Audit Scorecard & fast feature-to-header index. |
 | [embedding.md](embedding.md) | First C/C++ integration walkthrough and lifecycle overview. |
 | [api.md](api.md) | Public function catalogue, state lifetime, synchronization and error rules. |
+| [concurrency.md](concurrency.md) | Host threading contract, worker upload lanes, deferred light slots, and blend-order determinism. |
 | [spatial-contract.md](spatial-contract.md) | Meter-valued inputs, axes, handedness and conversion rules. |
 | [host-contract.md](host-contract.md) | Host/data boundary, material mapping and classic engine profiles. |
 | [host-driver-contract.md](host-driver-contract.md) | `QraySceneAsset`, frame views/updates, `IQrayHost`, `QraySidecar` and `QraySceneBinding`. |
