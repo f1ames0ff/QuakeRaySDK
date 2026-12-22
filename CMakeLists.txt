@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.95.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.96.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -395,6 +395,13 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_sprite_effects_tests PRIVATE Include)
     add_test(NAME qray_sprite_effects_tests COMMAND qray_sprite_effects_tests)
     set_tests_properties(qray_sprite_effects_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_entity_effects_tests Tests/EntityEffectsTests.cpp)
+    target_compile_features(qray_entity_effects_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_entity_effects_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_entity_effects_tests PRIVATE Include)
+    add_test(NAME qray_entity_effects_tests COMMAND qray_entity_effects_tests)
+    set_tests_properties(qray_entity_effects_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
@@ -1678,7 +1685,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.95.0")
+set(QRAY_RENDERER_VERSION "0.96.0")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember
@@ -1734,6 +1741,7 @@ if(WIN32)
     install(FILES Include/qray/qray.h Include/qray/effects_policy.h
         Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/entity_effects.h
         Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
@@ -1756,6 +1764,7 @@ else()
     install(FILES Include/qray/qray.h Include/qray/effects_policy.h
         Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/entity_effects.h
         Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_HEADERS_ROOT}/api/include")

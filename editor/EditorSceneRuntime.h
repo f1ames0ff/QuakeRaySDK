@@ -26,6 +26,7 @@
 
 #include <qray/qray.h>
 #include <qray/sprite_effects.h>
+#include <qray/entity_effects.h>
 
 #include "Assets.h"
 #include "EditorDecorations.h"
@@ -108,6 +109,12 @@ public:
     double levelEffectsSimTime = 0.0;
     std::vector<EditorLevelEffect> syncedLevelEffects;
     bool levelEffectsCallbacksBound = false;
+    qray::fx::EntityEffectsRuntime entityEffectsRuntime;
+    double entityEffectsSimTime = 0.0;
+    bool entityEffectsCallbacksBound = false;
+    std::vector<qray::fx::EntityEffectLightOutput> entityEffectLightsScratch;
+    std::vector<QrParticleEmitterInfo> extraPreviewEmitters;
+    std::vector<QrVectorFieldVolume> extraPreviewVectorFields;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
     EditorOverlayLevelState overlayState;
@@ -220,6 +227,15 @@ public:
     void SyncLevelEffectsRuntime();
     void StepAndUploadLevelEffects(QrInstance instance, const float cameraUnits[3],
                                      float deltaSeconds);
+    void SyncEntityEffectsCallbacks();
+    void ConfigureEntityEffectsWatchPaths(const std::string &activePath,
+                                          const std::string &basePath = {});
+    bool PollEntityEffectsHotReload(double nowSeconds, float intervalSeconds = 0.25f,
+                                    std::string *outSummary = nullptr);
+    bool ReloadEntityEffectsNow(std::string *outSummary = nullptr);
+    void StepEntityEffects(QrInstance instance, const float cameraUnits[3], float deltaSeconds,
+                           const qray::fx::EntityObservation *entities = nullptr,
+                           size_t entityCount = 0);
     void UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                bool force = false, const EditorRuntimeLogFn &log = {});
     void UploadMediumVolumes(QrInstance instance,
@@ -311,6 +327,9 @@ private:
     };
 
     std::vector<uint32_t> CollectForceRasterizedAliasInstances() const;
+    bool HasActiveEntityEffectsForUpload() const;
+    void AppendEntityEffectEmitters(std::vector<QrParticleEmitterInfo> &gpuEmitters,
+                                    std::vector<QrVectorFieldVolume> &fxVolumes) const;
     TracedUploadSlice PartitionSurfaceForUpload(size_t surfaceIndex, const EditorSurface &surface,
                                                 const EditorMaterialParams &params,
                                                 QrMaterial material,

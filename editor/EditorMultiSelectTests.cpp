@@ -24,6 +24,7 @@
 #include "EditorDecorations.h"
 #include "EditorDismember.h"
 #include "EditorDtalPipeline.h"
+#include "EditorEntityFxMath.h"
 #include "EditorFieldCatalog.h"
 #include "EditorGizmo.h"
 #include "EditorGui.h"
@@ -9850,6 +9851,13 @@ bool VerifyInitialTabRoutingCases()
     static constexpr RoutingExpectation kCases[] = {
         { "Effects", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
         { "volumes", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "EffectsEntities", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EntityFx", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "entityfx", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EntityEffects", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "Projectiles", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "EventBindings", int32_t(EditorEffectsTab::Entities), EditorWorkspaceMode::Effects, true },
+        { "Entities", 2, EditorWorkspaceMode::Material, true },
         { "Emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
         { "emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
         { "Fields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
@@ -9907,19 +9915,24 @@ bool VerifyEffectsTabPredicates()
     for (int32_t tab = 0; tab < int32_t(EditorEffectsTab::Count); ++tab)
     {
         const bool isVol = IsEditorEffectsVolumeTab(tab);
+        const bool isEnt = IsEditorEffectsEntityTab(tab);
         const bool isPart = IsEditorEffectsParticleTab(tab);
         const bool hasOverlay = HasEditorEffectsViewportOverlays(tab);
-        if (!Check(!(isVol && isPart), "effects tab cannot be both volume and particle"))
+        if (!Check(!(isVol && isPart), "effects tab cannot be both volume and particle") ||
+            !Check(!(isEnt && isVol) && !(isEnt && isPart),
+                   "effects entity tab cannot also be volume or particle"))
         {
             return false;
         }
         const auto tabEnum = static_cast<EditorEffectsTab>(tab);
         const bool expectVol = (tabEnum == EditorEffectsTab::Volumes);
+        const bool expectEnt = (tabEnum == EditorEffectsTab::Entities);
         const bool expectPart = (tabEnum == EditorEffectsTab::Emitters ||
                                  tabEnum == EditorEffectsTab::Fields ||
                                  tabEnum == EditorEffectsTab::Bursts);
         const bool expectOverlay = (tabEnum != EditorEffectsTab::PostFx);
-        if (!Check(isVol == expectVol && isPart == expectPart && hasOverlay == expectOverlay,
+        if (!Check(isVol == expectVol && isEnt == expectEnt && isPart == expectPart &&
+                       hasOverlay == expectOverlay,
                    "unified Effects & VFX tab predicate mismatch"))
         {
             return false;
@@ -11117,7 +11130,12 @@ bool TestDismemberYamlRoundTrip()
     const EditorSessionPaths sp = BuildEditorSessionPaths("", "", "/tmp/quake/id1/maps/e1m1.bsp");
     if (!Check(sp.dismember == "/tmp/quake/id1/maps/qray.dismember.yaml", "dismember session path") ||
         !Check(sp.dismemberBackup == "/tmp/quake/id1/maps/qray.backup_dismember.yaml",
-               "dismember backup path"))
+               "dismember backup path") ||
+        !Check(sp.effects == "/tmp/quake/id1/maps/qray.effects.yaml", "entity effects session path") ||
+        !Check(sp.effectsBackup == "/tmp/quake/id1/maps/qray.backup_effects.yaml",
+               "entity effects backup path") ||
+        !Check(sp.fxRecipes == "/tmp/quake/id1/maps/qray.fx_recipes.yaml",
+               "fx recipes session path"))
     {
         return false;
     }
@@ -11729,6 +11747,225 @@ bool VerifyGizmoArcAndRingRotation(const EditorCameraBasis &cam, EditorTransform
     }
     gizmo.EndDrag();
     return true;
+}
+
+EditorCameraBasis MakeEntityFxTestCamera()
+{
+    EditorCameraBasis cam;
+    cam.origin[0] = 5.0f;
+    cam.origin[1] = -25.0f;
+    cam.origin[2] = 8.0f;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+    cam.tanHalfFovX = 1.0f;
+    cam.tanHalfFovY = 0.5625f;
+    cam.viewportWidth = 1280.0f;
+    cam.viewportHeight = 720.0f;
+    return cam;
+}
+
+bool VerifyEntityFxGizmoScreenRelative(const EditorCameraBasis &cam)
+{
+    const float viewHeights[3] = { 720.0f, 1080.0f, 2160.0f };
+    const float depths[3] = { 11.0f, 25.0f, 80.0f };
+    for (float vh : viewHeights)
+    {
+        EditorCameraBasis c = cam;
+        c.viewportHeight = vh;
+        c.viewportWidth = vh * (16.0f / 9.0f);
+        c.tanHalfFovX = c.tanHalfFovY * (c.viewportWidth / c.viewportHeight);
+        const float expectedPx = (0.5f * 200.0f) / 1.15f;
+        for (float depth : depths)
+        {
+            const float pt[3] = {
+                c.origin[0] + c.forward[0] * depth,
+                c.origin[1] + c.forward[1] * depth,
+                c.origin[2] + c.forward[2] * depth,
+            };
+            const float arrowLen = ComputeEntityFxGizmoArrowLength(c, pt);
+            const float tip[3] = {
+                pt[0] + c.right[0] * arrowLen,
+                pt[1] + c.right[1] * arrowLen,
+                pt[2] + c.right[2] * arrowLen,
+            };
+            float x0 = 0.0f;
+            float y0 = 0.0f;
+            float x1 = 0.0f;
+            float y1 = 0.0f;
+            if (!Check(EditorTransformGizmo::ProjectWorldPoint(c, pt, x0, y0) &&
+                           EditorTransformGizmo::ProjectWorldPoint(c, tip, x1, y1),
+                       "gizmo screen-relative points project"))
+            {
+                return false;
+            }
+            const float px = std::hypot(x1 - x0, y1 - y0);
+            if (!Check(Near(px, expectedPx, 0.5f),
+                       "gizmo arrow projects to viewport-relative pixel length"))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool VerifyEntityFxRuntimeMatchesPose(const EntityFxPreviewFrame &frame,
+                                      const qray::fx::EffectBinding &binding,
+                                      const qray::fx::EffectSlot &slot,
+                                      const EntityFxSlotWorldPose &slotPose)
+{
+    qray::fx::EntityEffectsDocument doc;
+    doc.bindings.push_back(binding);
+    doc.bindings[0].slots = { slot };
+    qray::fx::EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    rt.SetVisualScale(frame.visualScale);
+    rt.SeedRandom(11u);
+    qray::fx::EntityObservation obs = {};
+    obs.instanceId = 1;
+    obs.classname = "rocket";
+    for (int a = 0; a < 3; ++a)
+    {
+        obs.origin[a] = frame.entityOriginUnits[a] / kEditorUnitsPerMeter;
+        obs.forward[a] = frame.forward[a];
+        obs.left[a] = frame.left[a];
+        obs.up[a] = frame.up[a];
+        obs.surfaceNormal[a] = frame.forward[a];
+    }
+    obs.simulatedTravelMeters = 0.0f;
+    const float camMeters[3] = { 0, 0, 0 };
+    rt.Step(0.0, 0.016f, false, camMeters, &obs, 1);
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.CollectGpuEmitters(emitters, fields);
+    if (!Check(emitters.size() == 1u, "runtime emitted one preview GPU emitter"))
+    {
+        return false;
+    }
+    const QrParticleEmitterInfo &em = emitters[0];
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!Check(Near(em.burst.origin.data[a] * kEditorUnitsPerMeter, slotPose.originUnits[a],
+                        1e-2f),
+                   "runtime emitter origin matches gizmo/overlay slot pose") ||
+            !Check(Near(em.burst.direction.data[a], slotPose.dirWorld[a], 1e-3f),
+                   "runtime emitter direction matches gizmo/overlay slot dir"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyEntityFxPreviewCoordinateRoundTrip(const EditorCameraBasis &cam)
+{
+    float rot[3][3] = {};
+    ComputeEntityFxOrbitRotation(cam, 0.65f, 0.25f, rot);
+    const float frameCenter[3] = { 0.2f, -0.1f, 0.35f };
+    const float worldCenter[3] = { 8.0f, 2.0f, 10.0f };
+    const float motionOffset[3] = { 0.5f, 0.0f, -0.25f };
+    const float modelScale = 0.25f;
+    const EntityFxPreviewFrame frame =
+        BuildEntityFxPreviewFrame(worldCenter, modelScale, rot, frameCenter, motionOffset, true);
+    for (int a = 0; a < 3; ++a)
+    {
+        const float rotatedCenter = rot[a][0] * frameCenter[0] + rot[a][1] * frameCenter[1] +
+                                    rot[a][2] * frameCenter[2];
+        const float expected = worldCenter[a] + motionOffset[a] - modelScale * rotatedCenter;
+        if (!Check(Near(frame.entityOriginUnits[a], expected, 1e-4f),
+                   "entity origin removes rotated frame.center at visualScale"))
+        {
+            return false;
+        }
+    }
+
+    qray::fx::EffectBinding binding;
+    binding.name = "rocket_fx";
+    binding.matchType = qray::fx::EffectMatchType::Classname;
+    binding.match = "rocket";
+    binding.scale = 1.5f;
+    qray::fx::EffectSlot slot =
+        qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
+    slot.offset[0] = 0.4f;
+    slot.offset[1] = -0.3f;
+    slot.offset[2] = 0.2f;
+    slot.offsetSpace = qray::fx::EffectOffsetSpace::Local;
+    slot.direction[0] = 0.2f;
+    slot.direction[1] = 0.9f;
+    slot.direction[2] = -0.3f;
+    slot.directionMode = qray::fx::EffectDirectionMode::Local;
+
+    const EntityFxSlotWorldPose slotPose =
+        ComputeEntityFxSlotWorldPose(frame, binding, slot, nullptr);
+    if (!VerifyEntityFxRuntimeMatchesPose(frame, binding, slot, slotPose))
+    {
+        return false;
+    }
+
+    const float deltaWorld[3] = {
+        frame.forward[0] * 100.0f,
+        frame.forward[1] * 100.0f,
+        frame.forward[2] * 100.0f,
+    };
+    float deltaLocal[3] = {};
+    RotateEntityFxWorldToLocal(frame.rotation, deltaWorld, deltaLocal);
+    const float invDenom = 1.0f / (binding.scale * frame.visualScale * kEditorUnitsPerMeter);
+    qray::fx::EffectSlot moved = slot;
+    for (int a = 0; a < 3; ++a)
+    {
+        moved.offset[a] += deltaLocal[a] * invDenom;
+    }
+    const EntityFxSlotWorldPose movedPose =
+        ComputeEntityFxSlotWorldPose(frame, binding, moved, nullptr);
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!Check(Near(movedPose.originUnits[a],
+                        slotPose.originUnits[a] + 100.0f * frame.forward[a], 1e-3f),
+                   "local-space gizmo drag maps back to exact real-meter offset"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyMultiFramePreviewScaleStability(const EditorCameraBasis &cam)
+{
+    EditorPreviewModel model;
+    model.frames.resize(2);
+    model.frames[0].radius = 10.0f;
+    model.frames[0].center[0] = 1.0f;
+    model.frames[1].radius = 22.0f;
+    model.frames[1].center[0] = 2.5f;
+
+    const float stableRadius = ComputeStablePreviewModelRadius(model);
+    if (!Check(Near(stableRadius, 22.0f, 1e-4f),
+               "multi-frame preview uses max radius across all frames"))
+    {
+        return false;
+    }
+
+    float rot[3][3] = {};
+    ComputeEntityFxOrbitRotation(cam, 0.4f, 0.1f, rot);
+    const float worldCenter[3] = { 8.0f, 2.0f, 10.0f };
+    const float zeroOffset[3] = {};
+    const float scale = 6.5f / stableRadius;
+    const EntityFxPreviewFrame f0 =
+        BuildEntityFxPreviewFrame(worldCenter, scale, rot, model.frames[0].center, zeroOffset, true);
+    const EntityFxPreviewFrame f1 =
+        BuildEntityFxPreviewFrame(worldCenter, scale, rot, model.frames[1].center, zeroOffset, true);
+
+    return Check(Near(f0.visualScale, f1.visualScale, 1e-6f),
+                 "multi-frame animation keeps visualScale constant across frames");
+}
+
+bool TestEntityFxPreviewCoordinateBinding()
+{
+    const EditorCameraBasis cam = MakeEntityFxTestCamera();
+    return VerifyEntityFxGizmoScreenRelative(cam) &&
+           VerifyEntityFxPreviewCoordinateRoundTrip(cam) &&
+           VerifyMultiFramePreviewScaleStability(cam);
 }
 
 bool TestSharedEditorTransformGizmo()
@@ -19162,6 +19399,8 @@ constexpr TestFn kTests[] = {
     TestDeferredGpuPoolMaterialLifecycle,
     TestChromePassThroughOnlyForAuthoredGlossSignals,
     TestLiquidsSettingsAndCameraMedia,
+    TestUnifiedEffectsVfxModeTabsAndRouting,
+    TestEntityFxPreviewCoordinateBinding,
 };
 
 } // namespace

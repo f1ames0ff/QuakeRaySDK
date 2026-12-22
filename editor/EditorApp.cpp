@@ -818,12 +818,14 @@ bool IsSceneUnderModMapsDir(const std::string &scenePath, const std::string &gam
 EditorSessionPaths BuildEffectiveSessionPaths(const std::string &materialsOverride,
                                               const std::string &lightsOverride,
                                               const std::string &modelsOverride,
+                                              const std::string &effectsOverride,
                                               const std::string &gamePath,
                                               const std::string &scenePath)
 {
     std::string matTarget = materialsOverride;
     std::string lightTarget = lightsOverride;
     std::string modelsTarget = modelsOverride;
+    std::string effectsTarget = effectsOverride;
 
     std::error_code ec;
     const std::string sceneDir = EditorDirectoryOf(scenePath);
@@ -847,7 +849,13 @@ EditorSessionPaths BuildEffectiveSessionPaths(const std::string &materialsOverri
         modelsTarget = (std::filesystem::path(gamePath) / "qray.models.yaml").string();
     }
 
-    return BuildEditorSessionPaths(matTarget, lightTarget, scenePath, modelsTarget);
+    if (effectsTarget.empty() && useGameDir)
+    {
+        effectsTarget = (std::filesystem::path(gamePath) / "qray.effects.yaml").string();
+    }
+
+    return BuildEditorSessionPaths(matTarget, lightTarget, scenePath, modelsTarget,
+                                   effectsTarget);
 }
 
 void MountAdapterAncestorBaseDirs(EditorAssetSource &assets, const std::string &directory)
@@ -1194,29 +1202,7 @@ constexpr float kPreviewWorldRadius = 6.5f;
 void ComputePreviewOrbitRotation(const EditorCameraBasis &cam, float yaw, float pitch,
                                  float outRotation[3][3])
 {
-    const float col0[3] = { -cam.forward[0], -cam.forward[1], -cam.forward[2] };
-    const float col1[3] = { cam.right[0], cam.right[1], cam.right[2] };
-    const float col2[3] = { cam.up[0], cam.up[1], cam.up[2] };
-
-    const float cy = std::cos(yaw);
-    const float sy = std::sin(yaw);
-    const float cp = std::cos(pitch);
-    const float sp = std::sin(pitch);
-
-    const float r[3][3] = {
-        { cp * cy, -cp * sy, sp },
-        { sy, cy, 0.0f },
-        { -sp * cy, sp * sy, cp },
-    };
-
-    for (int row = 0; row < 3; row++)
-    {
-        for (int col = 0; col < 3; col++)
-        {
-            outRotation[row][col] =
-                col0[row] * r[0][col] + col1[row] * r[1][col] + col2[row] * r[2][col];
-        }
-    }
+    ComputeEntityFxOrbitRotation(cam, yaw, pitch, outRotation);
 }
 
 uint32_t ResolvePreviewModelCluster(const EditorScene &scene, const float worldCenter[3],
@@ -1265,12 +1251,19 @@ void EditorApp::RebuildModelCatalog()
 
 bool EditorApp::IsModelPreviewActive() const
 {
+    const bool effectsEntityTab =
+        m_editorMode == EditorMode::Effects && IsEditorEffectsEntityTab(m_effectsTab);
     const bool modeWantsModel =
         (m_editorMode == EditorMode::Material && m_materialTab == 1) ||
-        m_editorMode == EditorMode::Physics;
+        m_editorMode == EditorMode::Physics || effectsEntityTab;
     return m_sceneLoaded && modeWantsModel && m_previewModelLoaded &&
            !m_previewModel.frames.empty() &&
            (!m_previewModel.skins.empty() || m_previewModel.hasMultiSections) && !m_choosingMode;
+}
+
+bool EditorApp::IsPreviewAutoRotateEnabled() const
+{
+    return m_editorMode == EditorMode::Effects ? m_entityFx.previewAutoRotate : m_previewAutoRotate;
 }
 
 bool EditorApp::IsModelOrbitMode() const
@@ -1524,12 +1517,39 @@ void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
                           cam.right[axis] * rightOffset + cam.up[axis] * upOffset;
     }
 
-    const size_t frameIdx =
-        std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0,
-                           m_previewModel.frames.size() - 1);
-    const float radius = std::max(m_previewModel.frames[frameIdx].radius, 0.5f);
+    const float radius = ComputeStablePreviewModelRadius(m_previewModel);
     outScale = kPreviewWorldRadius / radius;
     ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
+}
+
+EntityFxPreviewFrame EditorApp::ComputeEntityFxPreviewFrame() const
+{
+    float centerUnits[3] = {};
+    float modelScale = 1.0f;
+    float rotation[3][3] = {};
+    float frameCenterRaw[3] = {};
+    const bool hasModel = IsModelPreviewActive();
+    if (hasModel)
+    {
+        ComputePreviewPose(centerUnits, modelScale, rotation);
+        if (!m_previewModel.frames.empty())
+        {
+            const size_t frameIdx = std::clamp<size_t>(
+                size_t(std::max(0, m_previewModelFrame)), 0u, m_previewModel.frames.size() - 1u);
+            std::copy_n(m_previewModel.frames[frameIdx].center, 3, frameCenterRaw);
+        }
+    }
+    else
+    {
+        const EditorCameraBasis cam = CameraBasis();
+        for (int a = 0; a < 3; ++a)
+        {
+            centerUnits[a] = cam.origin[a] + cam.forward[a] * 96.0f;
+        }
+        ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, rotation);
+    }
+    return BuildEntityFxPreviewFrame(centerUnits, modelScale, rotation, frameCenterRaw,
+                                     m_entityFx.previewMotionOffsetUnits, hasModel);
 }
 
 QrMaterial EditorApp::ResolvePreviewMaterial(const std::string &skinName,
@@ -1991,7 +2011,17 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     float worldCenter[3] = {};
     float scale = 1.0f;
     float rotation[3][3] = {};
-    ComputePreviewPose(worldCenter, scale, rotation);
+    if (IsEntityFxPreviewActive())
+    {
+        const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+        std::copy_n(frame.worldCenter, 3, worldCenter);
+        scale = frame.visualScale;
+        std::memcpy(rotation, frame.rotation, sizeof(rotation));
+    }
+    else
+    {
+        ComputePreviewPose(worldCenter, scale, rotation);
+    }
     const uint32_t cluster = ResolvePreviewModelCluster(m_scene, worldCenter, m_cameraPosition);
 
     m_previewMaterialBakes.BeginPass();
@@ -2137,7 +2167,8 @@ void EditorApp::UploadPreviewLight(QrResult &lastResult)
 void EditorApp::RefreshMapCatalogSavedFlags()
 {
     const EditorSessionPaths paths = BuildEffectiveSessionPaths(
-        m_materialsOverride, m_lightsOverride, m_modelsOverride, m_gamePath, m_scenePath);
+        m_materialsOverride, m_lightsOverride, m_modelsOverride, m_effectsOverride, m_gamePath,
+        m_scenePath);
 
     EditorLevelDocument tempDoc;
     const EditorLevelDocument *doc = &m_levelDocument;
@@ -2320,7 +2351,8 @@ bool EditorApp::OpenSceneNow(const std::string &path)
     m_scene = std::move(nextScene);
     m_runtime.CaptureBaseSceneCounts();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
-                                                 m_modelsOverride, m_gamePath, m_scenePath);
+                                                 m_modelsOverride, m_effectsOverride, m_gamePath,
+                                                 m_scenePath);
 
     PrintMessage(("scene loaded: " + m_scenePath + " (" + std::to_string(m_scene.lights.size()) +
                   " lights)")
@@ -2352,6 +2384,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
     LoadMaterialsSession();
     LoadDismemberSession();
     LoadModelsSession();
+    LoadEffectsSession();
     LoadGameConfigGlobals();
     LoadLightsSession();
     LoadEffectsSession();
@@ -2393,7 +2426,8 @@ void EditorApp::CloseSceneNow()
     m_sceneLoaded = false;
     m_scenePath.clear();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
-                                                 m_modelsOverride, m_gamePath, m_scenePath);
+                                                 m_modelsOverride, m_effectsOverride, m_gamePath,
+                                                 m_scenePath);
     m_touchedMaterials.clear();
     m_levelTouched = false;
     m_modelsTouched = false;
@@ -2474,6 +2508,7 @@ bool EditorApp::OpenModNow(const std::string &modPath, bool useModYamlPaths)
         m_materialsOverride = (std::filesystem::path(m_gamePath) / "qray.materials.yaml").string();
         m_lightsOverride = (std::filesystem::path(m_gamePath) / "qray.lights.yaml").string();
         m_modelsOverride = (std::filesystem::path(m_gamePath) / "qray.models.yaml").string();
+        m_effectsOverride = (std::filesystem::path(m_gamePath) / "qray.effects.yaml").string();
     }
 
     m_gameConfigApplied = false;
@@ -2493,7 +2528,8 @@ bool EditorApp::OpenModNow(const std::string &modPath, bool useModYamlPaths)
     RebuildAssetMounts();
     LoadGameConfigGlobals();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
-                                                 m_modelsOverride, m_gamePath, m_scenePath);
+                                                 m_modelsOverride, m_effectsOverride, m_gamePath,
+                                                 m_scenePath);
     ApplyBaselineCapture();
 
     const std::string modName = std::filesystem::path(m_gamePath).filename().string();
@@ -2534,7 +2570,8 @@ void EditorApp::UnloadModNow()
     m_sun = EditorSunState{};
     RebuildAssetMounts();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
-                                                 m_modelsOverride, m_gamePath, m_scenePath);
+                                                 m_modelsOverride, m_effectsOverride, m_gamePath,
+                                                 m_scenePath);
     ApplyBaselineCapture();
     PrintMessage("mod unloaded", this);
     Notify("mod unloaded");
@@ -2769,16 +2806,18 @@ void EditorApp::AdvancePreviewEffects(float deltaSeconds)
 }
 void EditorApp::RenderSceneFrameContents(float deltaSeconds)
 {
-    if (m_sceneLoaded)
+    const bool drawInteractive = m_sceneLoaded && !IsLiveSyncPlayProcess();
+    if (drawInteractive)
     {
         AdvanceCelestialClock(deltaSeconds);
         AdvancePreviewEffects(deltaSeconds);
-        AdvancePhysicsPreview(deltaSeconds);
-        if (IsModelPreviewActive() && m_previewAutoRotate && !m_previewModelDragging &&
+        if (IsModelPreviewActive() && IsPreviewAutoRotateEnabled() && !m_previewModelDragging &&
             !m_previewPanDragging)
         {
             m_previewYaw += deltaSeconds * 0.65f;
         }
+        AdvancePhysicsPreview(deltaSeconds);
+        AdvanceEntityFxPreview(deltaSeconds);
         UpdateLightGrab();
         UpdateDecorationGrab();
         UpdateOverlayGrab();
@@ -2786,6 +2825,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UploadLights();
         UploadEmissiveLights();
         m_runtime.StepAndUploadLevelEffects(m_instance, m_cameraPosition, deltaSeconds);
+        RefreshEntityFxPreviewEmitters();
         m_runtime.UploadParticleSystems(
             m_instance, m_assets, false,
             [this](const char *msg) { PrintMessage(msg, this); });
@@ -2796,13 +2836,13 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
     const bool wasModalOpen = HasModalOpen();
     DrawEditorOverlay(deltaSeconds);
 
-    if (m_sceneLoaded && m_maxFrames == 0 && !HasModalOpen() && !m_showPanel &&
+    if (drawInteractive && m_maxFrames == 0 && !HasModalOpen() && !m_showPanel &&
         (wasPanelOpen || wasModalOpen))
     {
         SetCursorMode(false);
     }
 
-    if (m_sceneLoaded)
+    if (drawInteractive)
     {
         UpdateHoverPick();
         DrawSelectionOverlay();
@@ -2814,7 +2854,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
     DrawRegenPrompt();
     DrawNotification();
 
-    if (m_sceneLoaded)
+    if (drawInteractive)
     {
         DrawViewportOverlay();
     }
@@ -2910,8 +2950,8 @@ bool EditorApp::IsUndoGestureInProgress() const
 {
     return ImGui::IsAnyItemActive() || m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
            m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-           m_decorGizmoDragging || m_decorGrabDragging || m_overlayGizmoDragging ||
-           m_overlayGrabDragging || m_placingSun;
+           m_entityFx.gizmo.IsDragging() || m_decorGizmoDragging || m_decorGrabDragging ||
+           m_overlayGizmoDragging || m_overlayGrabDragging || m_placingSun;
 }
 
 void EditorApp::CancelActiveViewportDrags()
@@ -2920,6 +2960,7 @@ void EditorApp::CancelActiveViewportDrags()
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
     FinishPhysicsGizmoDrag(false);
+    FinishEntityFxGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
     FinishParticleGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
@@ -2961,6 +3002,7 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.state.emitterLightOverrides = m_emitterLightOverrides;
     snap.state.levelEffects = m_levelEffects;
     snap.state.hasSavedEffects = m_runtime.hasSavedEffects;
+    snap.state.entityEffects = m_entityFx.bindings;
     snap.state.particleEmitters = m_runtime.particleEmitters;
     snap.state.vectorFields = m_runtime.vectorFields;
     snap.state.decorations = m_runtime.decorations;
@@ -2978,6 +3020,8 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.selection.selectedCustomLight = m_selectedCustomLight;
     snap.selection.selectedCustomLights = m_selectedCustomLights;
     snap.selection.selectedEffect = m_selectedEffect;
+    snap.selection.selectedEntityFxBinding = m_entityFx.selectedBinding;
+    snap.selection.selectedEntityFxSlot = m_entityFx.selectedSlot;
     snap.selection.selectedParticleEmitter = m_selectedParticleEmitter;
     snap.selection.selectedVectorField = m_selectedVectorField;
     snap.selection.selectedDecoration = m_selectedDecoration;
@@ -3037,7 +3081,8 @@ void EditorApp::RebuildDirtyFlagsAfterUndo()
 
     m_levelTouched = levelDirty || emitterOverridesDirty;
     m_modelsTouched = modelsDirty;
-    m_sessionDirty = !m_touchedMaterials.empty() || m_levelTouched || m_modelsTouched || systemDirty;
+    m_sessionDirty = !m_touchedMaterials.empty() || m_levelTouched || m_modelsTouched ||
+                     systemDirty || HasUnsavedEffectsChanges();
 }
 
 void EditorApp::RestoreUndoSurfaceSelection(const EditorUndoSelection &selection)
@@ -3113,6 +3158,17 @@ void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &sel
     SyncPrimaryLightSelection();
 
     m_selectedEffect = ClampUndoIndex(selection.selectedEffect, m_levelEffects.size());
+    m_entityFx.selectedBinding =
+        ClampUndoIndex(selection.selectedEntityFxBinding, m_entityFx.bindings.size());
+    m_entityFx.selectedSlot =
+        (m_entityFx.selectedBinding >= 0 &&
+         size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+            ? ClampUndoIndex(
+                  selection.selectedEntityFxSlot,
+                  m_entityFx.bindings[size_t(m_entityFx.selectedBinding)].slots.size())
+            : -1;
+    m_entityFx.previewDocDirty = true;
+    m_entityFx.catalogDirty = true;
     m_selectedParticleEmitter =
         ClampUndoIndex(selection.selectedParticleEmitter, m_runtime.particleEmitters.size());
     m_selectedVectorField =
@@ -3151,6 +3207,9 @@ void EditorApp::ApplyUndoSnapshotStateFields(const EditorUndoSnapshot &snapshot)
     m_emitterLightOverrides = snapshot.state.emitterLightOverrides;
     m_levelEffects = snapshot.state.levelEffects;
     m_runtime.hasSavedEffects = snapshot.state.hasSavedEffects;
+    m_entityFx.bindings = snapshot.state.entityEffects;
+    m_entityFx.previewDocDirty = true;
+    m_entityFx.catalogDirty = true;
     m_runtime.particleEmitters = snapshot.state.particleEmitters;
     m_runtime.vectorFields = snapshot.state.vectorFields;
     m_localLightVolumes = snapshot.state.localLightVolumes;
@@ -3435,7 +3494,8 @@ void EditorApp::Frame()
 
     ProcessDeferredSessionAction();
 
-    if (!m_running || m_playProcess.IsActive() || m_rendererSuspended)
+    if (!m_running || (m_playProcess.IsActive() && !m_entityFx.liveSyncPlayLevel) ||
+        m_rendererSuspended)
     {
         return;
     }
@@ -3575,8 +3635,9 @@ void EditorApp::SubmitSceneFrame()
                                          : (QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                                             QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                                             QR_DRAW_FRAME_RAY_CULL_SKY_BIT);
+    const bool liveSyncUiOnly = IsLiveSyncPlayProcess();
     draw.currentTime = m_frameTimeSeconds;
-    draw.renderUiOnly = m_sceneLoaded ? 0 : 1;
+    draw.renderUiOnly = (m_sceneLoaded && !liveSyncUiOnly) ? 0 : 1;
     draw.enableCpuProfiling = m_showPerfOverlay ? 1 : 0;
 
     m_runtime.PopulateDrawFrame(m_instance, eye, m_clientWidth, m_clientHeight, m_frameParams, draw);
@@ -3586,7 +3647,7 @@ void EditorApp::SubmitSceneFrame()
     UpdateTestWaterDropsEffect(m_testWaterDropsActive, m_settings, m_testWaterDropsElapsed,
                                m_frameParams, draw);
 
-    if (m_sceneLoaded)
+    if (m_sceneLoaded && !liveSyncUiOnly)
     {
         UploadScrollingSky(draw.currentTime, draw.cameraFar);
         if (!isolateModel)
@@ -3677,6 +3738,7 @@ void EditorApp::SetCursorMode(bool panelOpen)
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
         FinishPhysicsGizmoDrag(false);
+        FinishEntityFxGizmoDrag(false);
         FinishLocalVolumeGizmoDrag(false);
         FinishDecorationGizmoDrag(false);
         FinishDecorationGrab(false);
@@ -3748,6 +3810,11 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
 
     if (!m_looking && m_editorMode == EditorMode::Physics &&
         UpdatePhysicsGizmoDrag(event.x, event.y))
+    {
+        return;
+    }
+
+    if (!m_looking && UpdateEntityFxGizmoDragFromEvent(event))
     {
         return;
     }
@@ -3868,6 +3935,12 @@ void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
         return;
     }
 
+    if (IsEntityFxPreviewActive())
+    {
+        HandleEntityFxViewportMouseButton(event);
+        return;
+    }
+
     if (m_editorMode == EditorMode::Physics && HandlePhysicsViewportMouseButton(event))
     {
         return;
@@ -3887,7 +3960,8 @@ void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
 
 void EditorApp::HandleMouseWheelEvent(const EditorEvent &event)
 {
-    if (IsModelOrbitMode() && !m_ui.WantsMouse() && event.wheelY != 0.0f)
+    if ((IsModelOrbitMode() || IsEntityFxPreviewActive()) && !m_ui.WantsMouse() &&
+        event.wheelY != 0.0f)
     {
         m_previewZoom = std::clamp(m_previewZoom * std::pow(1.12f, event.wheelY), 0.10f, 12.0f);
     }
@@ -3963,6 +4037,11 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
 
 void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
 {
+    if (IsEntityFxPreviewActive())
+    {
+        HandleEntityFxViewportMouseButton(event);
+        return;
+    }
     const bool additive = event.modifiers.ctrl || event.modifiers.shift ||
                           m_keys[size_t(EditorKey::Ctrl)] || m_keys[size_t(EditorKey::Shift)];
     if (TryBeginModeViewportManipulator(additive))
@@ -3998,6 +4077,11 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
 
 void EditorApp::HandleViewportLeftRelease(const EditorEvent &event)
 {
+    if (IsEntityFxPreviewActive())
+    {
+        HandleEntityFxViewportMouseButton(event);
+        return;
+    }
     if (m_marqueePending)
     {
         m_marqueeEnd[0] = event.x;
@@ -4138,10 +4222,16 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
 
 bool EditorApp::HasActiveViewportDrag() const
 {
+    return HasActiveGizmoDrag() || m_placingSun || m_marqueePending || m_marqueeDragging;
+}
+
+bool EditorApp::HasActiveGizmoDrag() const
+{
     return m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
            m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
-           m_decorGizmoDragging || m_decorGrabDragging || m_overlayGizmoDragging ||
-           m_overlayGrabDragging || m_placingSun || m_marqueePending || m_marqueeDragging;
+           m_entityFx.gizmo.IsDragging() || m_decorGizmoDragging || m_decorGrabDragging ||
+           m_overlayGizmoDragging || m_overlayGrabDragging || m_placingSun || m_marqueePending ||
+           m_marqueeDragging;
 }
 
 void EditorApp::HandleUndoRedoShortcut(bool shift)
@@ -4305,6 +4395,11 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
         ResetCameraToScene();
         return;
     }
+    if (key == EditorKey::Space && IsEntityFxPreviewActive())
+    {
+        TriggerEntityFxPreviewEvent();
+        return;
+    }
 
     if (m_editorMode == EditorMode::Overlays)
     {
@@ -4398,6 +4493,7 @@ void EditorApp::HandleFocusLost()
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
+    FinishEntityFxGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
     CancelMarqueeSelection();
@@ -4430,7 +4526,7 @@ void EditorApp::HandleFocusEvent(bool focused)
 
 bool EditorApp::HandlePlayProcessEvent(const EditorEvent &event)
 {
-    if (!m_playProcess.IsActive() && !m_rendererSuspended)
+    if ((!m_playProcess.IsActive() && !m_rendererSuspended) || m_entityFx.liveSyncPlayLevel)
     {
         return false;
     }
@@ -4758,6 +4854,10 @@ void EditorApp::UploadDistortions()
         extras.push_back(MakeTestShockwavePrimitive(m_testShockwaveOriginMeters,
                                                     m_testShockwaveElapsed));
     }
+    if (IsEntityFxPreviewActive())
+    {
+        m_entityFx.previewRuntime.CollectDistortions(extras);
+    }
 
     const QrResult result =
         m_runtime.UploadDistortions(m_instance, extras.empty() ? nullptr : &extras);
@@ -4790,9 +4890,16 @@ void EditorApp::UploadLights()
         UploadTorchLight(lastResult);
     }
 
-    if (IsModelPreviewActive() && m_previewLight && lastResult == QR_SUCCESS)
+    const bool previewFillLight = (m_editorMode == EditorMode::Effects)
+                                      ? m_entityFx.previewLight
+                                      : m_previewLight;
+    if (IsModelPreviewActive() && previewFillLight && lastResult == QR_SUCCESS)
     {
         UploadPreviewLight(lastResult);
+    }
+    if (IsEntityFxPreviewActive() && m_instance != nullptr)
+    {
+        m_entityFx.previewRuntime.SubmitLights(m_instance);
     }
 
     if (lastResult != QR_SUCCESS)
@@ -5252,7 +5359,8 @@ void EditorApp::RestoreSceneLightsAfterSessionReload()
 void EditorApp::ClearDirtyFlagIfClean()
 {
     if (m_sceneLoaded && m_touchedMaterials.empty() && LevelFingerprint() == m_levelFingerprint &&
-        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings())
+        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings() &&
+        !HasUnsavedEffectsChanges())
     {
         m_levelTouched = false;
         m_modelsTouched = false;
@@ -7376,6 +7484,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawEntityFxViewportExtras(drawList, cam);
     DrawGlobalPhysicsCollisionOverlay(drawList, cam);
     DrawPhysicsEditorViewportExtras(drawList, cam);
     DrawLocalVolumesViewportExtras();
@@ -11665,56 +11774,6 @@ bool EditorApp::SaveLevelLightsSession()
     return true;
 }
 
-void EditorApp::LoadEffectsSession()
-{
-    m_effectPresets.clear();
-    m_globalEffectBindings.clear();
-    std::ifstream in(m_sessionPaths.effects, std::ios::binary);
-    if (in)
-    {
-        const std::string text((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-        if (!text.empty())
-        {
-            ReadEditorGlobalEffectsYaml(text, m_effectPresets, m_globalEffectBindings);
-        }
-    }
-    m_effectsFingerprint = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
-    m_effectsTouched = false;
-    const std::string msg = "session: " + m_sessionPaths.effects + " read, " +
-                            std::to_string(m_effectPresets.size()) + " effect presets, " +
-                            std::to_string(m_globalEffectBindings.size()) + " event bindings";
-    PrintMessage(msg.c_str(), this);
-}
-
-bool EditorApp::SaveEffectsSession()
-{
-    const std::string rendered = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
-    if (m_effectsFingerprint == rendered && !m_effectsTouched)
-    {
-        return true;
-    }
-    std::string error;
-    if (std::filesystem::exists(m_sessionPaths.effects) &&
-        !CopyEditorFile(m_sessionPaths.effects, m_sessionPaths.effectsBackup, error))
-    {
-        PrintMessage(("session: " + error).c_str(), this);
-        Notify(error);
-        return false;
-    }
-    if (!WriteEditorFile(m_sessionPaths.effects, rendered, error))
-    {
-        PrintMessage(("session: " + error).c_str(), this);
-        Notify(error);
-        return false;
-    }
-    m_effectsFingerprint = rendered;
-    m_effectsTouched = false;
-    PrintMessage(("session: saved " + m_sessionPaths.effects).c_str(), this);
-    Notify("saved " + m_sessionPaths.effects);
-    return true;
-}
-
 bool EditorApp::SaveModelsSession()
 {
     const std::string merged = m_modelsDocument.WriteMerged(
@@ -11820,7 +11879,7 @@ bool EditorApp::SaveSystemConfigSession()
 
 bool EditorApp::SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged,
                                          bool modelsChanged, bool systemChanged,
-                                         bool dismemberChanged)
+                                         bool dismemberChanged, bool effectsChanged)
 {
     if (writeMaterials && !SaveMaterialsSession())
     {
@@ -11842,6 +11901,10 @@ bool EditorApp::SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged,
     {
         return false;
     }
+    if (effectsChanged && !SaveEffectsSession())
+    {
+        return false;
+    }
     return true;
 }
 
@@ -11854,8 +11917,9 @@ bool EditorApp::ApplySession()
     const bool systemChanged = HasUnsavedSystemSettings();
     const bool dismemberChanged = HasUnsavedDismemberChanges();
     const bool effectsChanged =
-        m_effectsTouched ||
-        RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings) != m_effectsFingerprint;
+        HasUnsavedEffectsChanges() || m_effectsTouched ||
+        RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings) !=
+            m_effectsFingerprint;
     const bool anyChanged =
         !m_touchedMaterials.empty() || levelChanged || modelsChanged || systemChanged ||
         dismemberChanged || effectsChanged;
@@ -11863,7 +11927,7 @@ bool EditorApp::ApplySession()
     if (!anyChanged)
     {
         PrintMessage("session: apply with nothing touched", this);
-        Notify("nothing to save: no material, level, models, or dismember preset was edited");
+        Notify("nothing to save: no material, level, models, dismember, or entity effect was edited");
         return false;
     }
 
@@ -11874,7 +11938,7 @@ bool EditorApp::ApplySession()
         (!m_materialsDocument.Exists() && (levelChanged || systemChanged));
 
     if (!SaveModifiedSessionFiles(writeMaterials, levelChanged, modelsChanged, systemChanged,
-                                  dismemberChanged))
+                                  dismemberChanged, effectsChanged))
     {
         return false;
     }
@@ -11945,6 +12009,10 @@ void EditorApp::DiscardSession()
     LoadMaterialsSession();
     LoadDismemberSession();
     LoadModelsSession();
+    LoadEffectsSession();
+    m_entityFx.selectedSlot = -1;
+    m_entityFx.previewDocDirty = true;
+    m_entityFx.catalogDirty = true;
     LoadLightsSession();
     LoadEffectsSession();
     if (m_sceneLoaded)
@@ -11953,6 +12021,7 @@ void EditorApp::DiscardSession()
     }
     ApplyBaselineCapture();
     m_materialsChanged = true;
+    m_sessionDirty = false;
     PrintMessage("session: changes discarded", this);
     Notify("changes discarded");
 }
@@ -11991,11 +12060,10 @@ void EditorApp::ResetSession()
     std::string failed;
 
     for (const std::string &path : { m_sessionPaths.materials, m_sessionPaths.lights,
-                                     m_sessionPaths.effects, m_sessionPaths.dismember,
-                                     m_sessionPaths.models,
-                                     m_sessionPaths.materialsBackup, m_sessionPaths.lightsBackup,
-                                     m_sessionPaths.effectsBackup, m_sessionPaths.dismemberBackup,
-                                     m_sessionPaths.modelsBackup })
+                                     m_sessionPaths.dismember, m_sessionPaths.models,
+                                     m_sessionPaths.effects, m_sessionPaths.materialsBackup,
+                                     m_sessionPaths.lightsBackup, m_sessionPaths.dismemberBackup,
+                                     m_sessionPaths.modelsBackup, m_sessionPaths.effectsBackup })
     {
         if (!RemoveSessionFile(path, failed))
         {
@@ -12076,6 +12144,10 @@ void EditorApp::ResetSession()
     LoadMaterialsSession();
     LoadDismemberSession();
     LoadModelsSession();
+    LoadEffectsSession();
+    m_entityFx.selectedSlot = -1;
+    m_entityFx.previewDocDirty = true;
+    m_entityFx.catalogDirty = true;
     LoadLightsSession();
     LoadEffectsSession();
     if (m_sceneLoaded)
@@ -12084,11 +12156,12 @@ void EditorApp::ResetSession()
     }
     ApplyBaselineCapture();
     m_materialsChanged = true;
+    m_sessionDirty = false;
     m_undoResetPending = true;
 
     const std::string message = "session: reset, removed " + m_sessionPaths.materials + ", " +
-                                m_sessionPaths.lights + ", " + m_sessionPaths.dismember +
-                                " and " + m_sessionPaths.models;
+                                m_sessionPaths.lights + ", " + m_sessionPaths.dismember + ", " +
+                                m_sessionPaths.models + " and " + m_sessionPaths.effects;
 
     PrintMessage(message.c_str(), this);
     Notify("session reset, defaults restored");
@@ -12536,7 +12609,7 @@ bool EditorApp::PlayLevelNow()
 
     if (m_touchedMaterials.empty() && LevelFingerprint() == m_levelFingerprint &&
         ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings() &&
-        !HasUnsavedDismemberChanges())
+        !HasUnsavedDismemberChanges() && !HasUnsavedEffectsChanges())
     {
         m_levelTouched = false;
         m_modelsTouched = false;
@@ -12788,6 +12861,10 @@ void EditorApp::DrawSessionPromptDirtyFiles()
     {
         ImGui::TextWrapped("%s", m_sessionPaths.dismember.c_str());
     }
+    if (HasUnsavedEffectsChanges())
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.effects.c_str());
+    }
 }
 
 void EditorApp::DrawSessionPrompt()
@@ -12914,6 +12991,7 @@ void EditorApp::DrawResetPrompt()
         ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
         ImGui::TextWrapped("%s", m_sessionPaths.dismember.c_str());
         ImGui::TextWrapped("%s", m_sessionPaths.models.c_str());
+        ImGui::TextWrapped("%s", m_sessionPaths.effects.c_str());
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -13603,6 +13681,7 @@ struct EditorLaunchConfig
     std::string physicsModel;
     int32_t physicsCut = -1;
     std::string modelsOverride;
+    std::string effectsOverride;
     std::string screenshotPath;
     std::string cameraOverride;
     uint32_t maxFrames = 0;
@@ -13692,6 +13771,7 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         { "--lights", &config.lightsOverride, nullptr },
         { "--physics-model", &config.physicsModel, nullptr },
         { "--models", &config.modelsOverride, nullptr },
+        { "--effects", &config.effectsOverride, nullptr },
         { "--screenshot", &config.screenshotPath, nullptr },
         { "--camera", &config.cameraOverride, nullptr },
     };
@@ -14014,6 +14094,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_materialsOverride = config.materialsOverride;
     m_lightsOverride = config.lightsOverride;
     m_modelsOverride = config.modelsOverride;
+    m_effectsOverride = config.effectsOverride;
     m_screenshotPath = config.screenshotPath;
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
@@ -14025,7 +14106,8 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 
     NormalizeFolder(m_shaderFolder);
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
-                                                 m_modelsOverride, m_gamePath, m_scenePath);
+                                                 m_modelsOverride, m_effectsOverride, m_gamePath,
+                                                 m_scenePath);
 
     if (!CreateWindowInstance(showCommand))
     {
@@ -14077,6 +14159,19 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     Shutdown();
     m_window.Destroy();
     return m_window.ExitCode();
+}
+
+bool EditorApp::ShouldTickLiveSyncFrame() const
+{
+    return m_entityFx.liveSyncPlayLevel && m_hasFocus;
+}
+
+void EditorApp::TickLiveSyncPlayFrame()
+{
+    m_frameTimeSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - m_startTime).count();
+    ProcessPendingEntityFxAutoSave();
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
 }
 
 void EditorApp::Shutdown()

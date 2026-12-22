@@ -60,6 +60,7 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
         { prev.levelEffects != next.levelEffects ||
               prev.hasSavedEffects != next.hasSavedEffects,
           "Effects" },
+        { prev.entityEffects != next.entityEffects, "Entity FX" },
         { prev.particleEmitters != next.particleEmitters || prev.vectorFields != next.vectorFields,
           "Particles" },
         { prev.localLightVolumes != next.localLightVolumes ||

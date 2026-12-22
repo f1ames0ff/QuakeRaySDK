@@ -31,6 +31,7 @@
 #include "Assets.h"
 #include "EditorDismember.h"
 #include "EditorDecorations.h"
+#include "EditorEntityFxMath.h"
 #include "EditorGizmo.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
@@ -172,6 +173,19 @@ public:
 private:
     friend struct EditorParticleBridge;
 
+    struct EntityFxCatalogItem
+    {
+        std::string displayName;
+        std::string category;
+        std::string matchKey;
+        qray::fx::EffectMatchType matchType = qray::fx::EffectMatchType::Classname;
+        qray::fx::EffectBindingSection section = qray::fx::EffectBindingSection::EntityFx;
+        std::string defaultEvent;
+        std::string previewModel;
+        std::string source;
+    };
+
+
     static void PrintMessage(const char *message, void *userData);
     // Logs the last ImGui item's screen rectangle as "panel rect: <name> x0,y0 x1,y1" whenever it
     // moves, which is how the scripted GUI checks find a control.
@@ -292,8 +306,11 @@ private:
     bool SaveLevelLightsSession();
     bool SaveModelsSession();
     bool SaveEffectsSession();
+    bool HasUnsavedEffectsChanges() const;
+    std::string EffectsFingerprint() const;
     bool SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged, bool modelsChanged,
-                                  bool systemChanged, bool dismemberChanged);
+                                  bool systemChanged, bool dismemberChanged,
+                                  bool effectsChanged = false);
     bool ApplySession();
     void DiscardSession();
     void RequestExit();
@@ -480,6 +497,7 @@ private:
     void HandleModePasteShortcut();
     void HandleModeCtrlShortcut(EditorKey key);
     bool HasActiveViewportDrag() const;
+    bool HasActiveGizmoDrag() const;
     void HandleUndoRedoShortcut(bool shift);
     bool HandlePerfOverlayShortcut(EditorKey key, bool shift);
     bool HandleEffectsCopyPasteShortcut(EditorKey key, bool shift);
@@ -655,6 +673,71 @@ private:
     void DrawLightEditorSkySunTab();
     void DrawLightEditorCloudsFogTab();
     void DrawEffectsEditorPanel();
+    void DrawEffectsEntityFxTab();
+    void DrawEntityFxCatalogSection();
+    void DrawEntityFxCatalogToolbar();
+    void DrawEntityFxCatalogList(const std::string &needle);
+    bool EntityFxCatalogMatchesCategory(const EntityFxCatalogItem &item, int32_t filter) const;
+    bool EntityFxCatalogMatchesFilter(const EntityFxCatalogItem &item, int32_t filter,
+                                      const std::string &needle) const;
+    int32_t SelectOrCreateEntityFxCatalogBinding(const EntityFxCatalogItem &item);
+    void AddEntityFxCatalogItem(const EntityFxCatalogItem &item);
+    void AppendEntityFxBuiltInCatalog();
+    void AppendEntityFxSceneCatalog();
+    void DrawEntityFxPreviewSection();
+    void DrawEntityFxBindingInspector();
+    void DrawEntityFxBindingMatchFields(qray::fx::EffectBinding &b, bool &edited);
+    void DrawEntityFxSlotsSection();
+    void DrawEntityFxSlotList(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                              qray::fx::EffectBindingSection section,
+                              const std::vector<qray::fx::EffectSlot> *baseSlots,
+                              bool allowRecipePopup, bool &ioEdited);
+    void DrawEntityFxSlotToolbar(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                                 bool &ioEdited);
+    void DrawEntityFxRecipePopupMenu(bool &ioEdited);
+    void DrawEntityFxSlotActions(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                                 size_t slotIndex, int32_t &deleteSlot, bool &ioEdited);
+    bool DrawEntityFxSlotBody(qray::fx::EffectSlot &slot, const qray::fx::EffectSlot *baseSlot,
+                              qray::fx::EffectBindingSection section);
+    void DrawEntityFxRecipesSection();
+    void DrawEntityFxRecipeCreateButtons();
+    void DrawEntityFxRecipeSelector();
+    void DrawEntityFxRecipeApplyButtons();
+    void DrawEntityFxRecipeEditorFields();
+    void DrawEntityFxRecipeEditorActions();
+    void SaveWorkingEntityFxRecipe();
+    void RevertEntityFxWorkingRecipe(int32_t savedIdx);
+    void DeleteEntityFxWorkingRecipeOverride();
+    int32_t FindEntityFxRecipeIndex(const std::string &name, bool userOnly) const;
+    void ReloadEntityFxMergedRecipes();
+    void RebuildEntityFxCatalog();
+    void SyncEntityFxRuntime();
+    void MarkEntityFxEdited(bool rebuildPreview = true);
+    void ResetActiveEntityFx();
+    void SelectEntityFxBinding(int32_t idx, bool updatePreviewModel);
+    void EnsureEntityFxPreviewModel(const std::string &modelPath);
+    std::string ResolveEntityFxWantedModelPath(const std::string &modelPath) const;
+    bool TrySelectEntityFxPreviewModel(const std::string &wanted);
+    int32_t FindModelCatalogIndexForPath(const std::string &modelPath) const;
+    void LoadFallbackEntityFxPreviewModel();
+    bool IsEntityFxPreviewActive() const;
+    bool IsPreviewAutoRotateEnabled() const;
+    bool IsLiveSyncPlayProcess() const;
+    void AdvanceEntityFxPreview(float deltaSeconds);
+    EntityFxPreviewFrame ComputeEntityFxPreviewFrame() const;
+    void StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &cam);
+    void RefreshEntityFxPreviewEmitters();
+    void TriggerEntityFxPreviewEvent();
+    void ApplyEntityFxRecipeToBinding(int32_t recipeIndex, bool replaceSlots);
+    void SaveEntityFxRecipesToDisk();
+    void ProcessPendingEntityFxAutoSave();
+    void DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void HandleEntityFxViewportMouseButton(const EditorEvent &event);
+    bool BeginEntityFxGizmoDrag(const EditorEvent &event);
+    bool UpdateEntityFxGizmoDrag(float cursorX, float cursorY);
+    bool UpdateEntityFxGizmoDragFromEvent(const EditorEvent &event);
+    void FinishEntityFxGizmoDrag(bool kept);
+    void UpdateEntityFxGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
     void ResetActiveEffectsTab();
     void DrawEffectsVolumesTab();
     void DrawEffectsVolumeToolbar(bool hasSelection);
@@ -892,6 +975,8 @@ private:
                                 std::string &outError) const;
     bool PlayLevelNow();
     bool PollPlayProcess();
+    bool ShouldTickLiveSyncFrame() const;
+    void TickLiveSyncPlayFrame();
     void SuspendRendererForPlay();
     bool TryResumeRendererAfterPlay();
     bool ResumeRendererFromPlay();
@@ -1152,6 +1237,7 @@ private:
     std::string m_physicsModelOverride;
     int32_t m_physicsCutOverride = -1;
     std::string m_modelsOverride;
+    std::string m_effectsOverride;
     EditorSessionPaths m_sessionPaths;
     EditorMaterialsDocument m_materialsDocument;
     EditorMaterialsDocument m_baseMaterialsDocument;
@@ -1413,6 +1499,95 @@ private:
     float m_decorGrabOriginStart[3] = {};
     int32_t m_decorGrabAttachedLightIndex = -1;
     float m_decorGrabLightStartPos[3] = {};
+
+    struct EntityFxEditorState
+    {
+        qray::fx::EntityEffectsDocument baseDoc;
+        qray::fx::EntityEffectsDocument activeDoc;
+        std::string baseEffectsPath;
+        std::vector<qray::fx::EffectBinding> bindings;
+        std::vector<qray::fx::EffectBinding> baselineBindings;
+        bool hasLoadedSession = false;
+
+        std::vector<qray::fx::EffectRecipe> builtInRecipes;
+        qray::fx::EffectRecipeDocument userRecipesDoc;
+        std::vector<qray::fx::EffectRecipe> recipes;
+        int32_t selectedRecipe = -1;
+        qray::fx::EffectRecipe workingRecipe;
+        std::string recipeOriginalName;
+        bool recipeEditing = false;
+        bool recipeModified = false;
+        bool hasRecipeClipboard = false;
+        qray::fx::EffectRecipe recipeClipboard;
+        std::string recipeMessage;
+
+        std::vector<EntityFxCatalogItem> catalog;
+        char searchBuf[64] = {};
+        int32_t categoryFilter = 0;
+        bool catalogDirty = true;
+
+        int32_t selectedBinding = -1;
+        int32_t selectedSlot = -1;
+        qray::fx::EffectBinding bindingClipboard;
+        bool hasBindingClipboard = false;
+        qray::fx::EffectSlot slotClipboard;
+        bool hasSlotClipboard = false;
+
+        bool liveSyncPlayLevel = false;
+        bool autoSaveLive = true;
+        bool pendingAutoSave = false;
+        double pendingAutoSaveTime = 0.0;
+        std::string statusNotice;
+        double statusNoticeTime = 0.0;
+
+        int32_t motionMode = 0; // 0 Stationary, 1 WindTunnel, 2 OrbitFlight, 3 Oscillate
+        float flightSpeed = 6.0f;
+        bool applyHideInPreview = true;
+        bool previewLight = true;
+        bool previewAutoRotate = false;
+        bool previewPlayAnim = true;
+        float animAccumulator = 0.0f;
+        float autoPulseInterval = 0.0f;
+        double autoPulseTimer = 0.0;
+        double previewSimTime = 0.0;
+        float previewOrbitPhase = 0.0f;
+        qray::fx::EntityEffectsRuntime previewRuntime;
+        qray::fx::EntityEffectsDocument syncedPreviewDoc;
+        std::string previewFailedModel;
+        bool previewDocDirty = true;
+        bool previewCallbacksBound = false;
+        float previewPrevOrigin[3] = {};
+        bool previewHasPrevOrigin = false;
+        float previewSimulatedTravelMeters = -1.0f;
+        float previewOrigin[3] = {};
+        float previewVelocity[3] = {};
+        float previewForward[3] = { 1.0f, 0.0f, 0.0f };
+        float previewLeft[3] = { 0.0f, 1.0f, 0.0f };
+        float previewUp[3] = { 0.0f, 0.0f, 1.0f };
+        float previewWorldCenter[3] = {};
+        float previewEntityOriginUnits[3] = {};
+        float previewMotionOffsetUnits[3] = {};
+        float previewScale = 1.0f;
+        float previewVisualScale = 1.0f;
+        float previewRotation[3][3] = {};
+        uint32_t previewCluster = 0;
+
+        EditorTransformGizmo gizmo;
+        float gizmoStartOffset[3] = {};
+        float gizmoStartDirection[3] = { 1.0f, 0.0f, 0.0f };
+        float gizmoStartScale = 1.0f;
+        qray::fx::EffectOffsetSpace gizmoStartOffsetSpace = qray::fx::EffectOffsetSpace::Local;
+        qray::fx::EffectDirectionMode gizmoStartDirMode = qray::fx::EffectDirectionMode::Local;
+        float gizmoStartRot[3][3] = {
+            { 1.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+        };
+        bool orbitPressWasClick = false;
+        float orbitPressCursor[2] = {};
+        uint64_t loggedLayout = 0;
+    };
+    EntityFxEditorState m_entityFx;
 
     int32_t m_overlaysTab = 0;
     int32_t m_overlayCategoryFilter = -1;

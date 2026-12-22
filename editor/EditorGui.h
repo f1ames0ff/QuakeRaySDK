@@ -123,6 +123,36 @@ bool EditorGuiResetButton(const char *id, bool changed, const char *tooltip = nu
 // Draws Copy / Paste / Remove FontAwesome icon buttons right-aligned on the current line.
 uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool canRemove);
 
+// Semantic icon kinds backed by FontAwesome Solid (with ASCII fallbacks for headless tests).
+enum class EditorGuiIcon : uint8_t
+{
+    GpuParticles = 0,
+    VolumetricSmoke,
+    Distortion,
+    LightFlash,
+    MoveUp,
+    MoveDown,
+    Copy,
+    Paste,
+    Delete,
+    Reload,
+    Save,
+    TriggerEvent,
+    Clear,
+    Plug,
+};
+
+// Returns true when the FontAwesome icon font is loaded in the active ImGui atlas.
+bool EditorGuiHasIconFont();
+
+// Returns the UTF-8 FontAwesome glyph for `icon` (or ASCII fallback when no icon font is loaded).
+const char *EditorGuiIconGlyph(EditorGuiIcon icon);
+
+// Draws a square FontAwesome icon button using EditorGuiIconButtonSize() and an ASCII fallback.
+// Pass textColor = 0 to use the default active icon color.
+bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor = 0u,
+                         const char *tooltip = nullptr, bool allowWhenDisabled = false);
+
 // Draws a red danger action button with a FontAwesome trash icon and text label.
 bool EditorGuiDangerTrashButton(const char *label, const char *id, const char *tooltip = nullptr,
                                 bool enabled = true);

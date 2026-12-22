@@ -1327,6 +1327,8 @@ const char *EffectsTabResetTooltip(int32_t tab)
     {
     case EditorEffectsTab::Volumes:
         return "Reset selected or all heat-haze volumes to baseline";
+    case EditorEffectsTab::Entities:
+        return "Reset entity/event effect bindings to session baseline";
     case EditorEffectsTab::Emitters:
         return "Restore particle emitters to session baseline";
     case EditorEffectsTab::Fields:
@@ -2038,6 +2040,10 @@ void EditorApp::ResetActiveEffectsTab()
         m_runtime.particlesDirty = true;
         ClearDirtyFlagIfClean();
         break;
+    case EditorEffectsTab::Entities:
+        FinishEntityFxGizmoDrag(false);
+        ResetActiveEntityFx();
+        break;
     case EditorEffectsTab::Emitters:
         FinishParticleGizmoDrag(false);
         m_runtime.particleEmitters = m_baselineParticleEmitters;
@@ -2095,6 +2101,7 @@ void EditorApp::DrawEffectsEditorPanel()
         m_effectPlacing = false;
         FinishEffectGizmoDrag(false);
         FinishParticleGizmoDrag(false);
+        FinishEntityFxGizmoDrag(false);
     }
     if (resetClicked)
     {
@@ -2111,6 +2118,9 @@ void EditorApp::DrawEffectsEditorPanel()
     {
     case EditorEffectsTab::Volumes:
         DrawEffectsVolumesTab();
+        break;
+    case EditorEffectsTab::Entities:
+        DrawEffectsEntityFxTab();
         break;
     case EditorEffectsTab::Emitters:
         DrawParticleEmittersTab();
