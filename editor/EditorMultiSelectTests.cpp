@@ -6120,6 +6120,41 @@ bool MockLoadBspSceneNoLights(const std::vector<uint8_t> &bytes, const std::stri
     return true;
 }
 
+bool CheckProcLightExtraction(const std::string &path, const EditorScene &scene,
+                              const EditorSceneLoadOptions &opts, const char *label)
+{
+    MockAdapterState &st = GetMockAdapterState();
+    st = MockAdapterState{};
+    std::vector<EditorLight> extracted;
+    std::string error;
+    if (!CheckOp(ExtractEditorSceneBspLights(path, scene, extracted, error, opts), error, label))
+    {
+        return false;
+    }
+    return Check(extracted.size() == 2u, label) && Check(st.extractCalls == 1, label);
+}
+
+bool CheckProcVfsMemoryLoad(EditorAssetSource &assets, const EditorSceneLoadOptions &opts)
+{
+    std::vector<uint8_t> procBytes;
+    if (!Check(assets.ReadFile("maps/test_ext.proc", procBytes),
+               "failed to read test_ext.proc via VFS"))
+    {
+        return false;
+    }
+    EditorScene vfsScene;
+    std::string error;
+    if (!CheckOp(LoadEditorSceneBspMemory(procBytes, "maps/test_ext.proc", nullptr, vfsScene, error,
+                                          opts),
+                 error, "LoadEditorSceneBspMemory(.proc vfs) failed"))
+    {
+        return false;
+    }
+    return Check(vfsScene.lights.size() == 2u, "LoadEditorSceneBspMemory(.proc vfs) lights") &&
+           Check(vfsScene.bspLights.size() == 2u, "LoadEditorSceneBspMemory(.proc vfs) bspLights") &&
+           Check(vfsScene.bspLightsExtracted, "LoadEditorSceneBspMemory(.proc vfs) extracted");
+}
+
 bool TestAutoMapLightExtensionAndExtraction()
 {
     ScopedTempTestDir tmp("qray_test_auto_maplights");
@@ -6127,7 +6162,8 @@ bool TestAutoMapLightExtensionAndExtraction()
     std::filesystem::create_directories(tmp.dir / "maps", ec);
     const std::filesystem::path procPath = tmp.dir / "maps" / "test_ext.proc";
     const std::string procText = "MOCK0123";
-    if (!Check(!ec && WriteBinaryFile(procPath, std::vector<uint8_t>(procText.begin(), procText.end())),
+    if (!Check(!ec, "create_directories failed for .proc test") ||
+        !Check(WriteBinaryFile(procPath, std::vector<uint8_t>(procText.begin(), procText.end())),
                "failed to write test_ext.proc"))
     {
         return false;
@@ -6153,55 +6189,111 @@ bool TestAutoMapLightExtensionAndExtraction()
     opts.assets = &assets;
     opts.parseBspLights = true;
 
-    // Disk .proc: LoadEditorScene must route through adapter and fallback to extractBspLightsMemory.
     EditorScene scene;
     std::string error;
-    const bool loadOk = LoadEditorScene(procPath.string(), nullptr, scene, error, opts);
-    if (!CheckOp(loadOk, error, "LoadEditorScene(.proc) failed") ||
-        !Check(scene.lights.size() == 2u && scene.bspLights.size() == 2u &&
-                   scene.bspLightsExtracted && st.loadCalls == 1 && st.extractCalls == 1,
-               "LoadEditorScene(.proc) must use extraMapExtensions and fallback extractor"))
+    if (!CheckOp(LoadEditorScene(procPath.string(), nullptr, scene, error, opts), error,
+                 "LoadEditorScene(.proc) failed"))
+    {
+        return false;
+    }
+    const bool loadedOk = Check(scene.lights.size() == 2u, "LoadEditorScene(.proc) lights count") &&
+                          Check(scene.bspLights.size() == 2u, "LoadEditorScene(.proc) bspLights") &&
+                          Check(scene.bspLightsExtracted, "LoadEditorScene(.proc) extracted") &&
+                          Check(st.loadCalls == 1, "LoadEditorScene(.proc) loadCalls") &&
+                          Check(st.extractCalls == 1, "LoadEditorScene(.proc) extractCalls");
+    return loadedOk &&
+           CheckProcLightExtraction(procPath.string(), scene, opts,
+                                    "ExtractEditorSceneBspLights(.proc disk)") &&
+           CheckProcLightExtraction("maps/test_ext.proc", scene, opts,
+                                    "ExtractEditorSceneBspLights(.proc vfs)") &&
+           CheckProcVfsMemoryLoad(assets, opts);
+}
+
+bool CheckNewAndSkyOnlyLevelSession(EditorSceneRuntime &rt)
+{
+    EditorLevelDocument newDoc;
+    const EditorLevelApplyResult newRes = rt.ApplyLevelDocument(newDoc, "newmap");
+    if (!Check(!newRes.hasLights, "new map must have hasLights=false") ||
+        !Check(rt.scene.lights.size() == 2u, "new map must keep auto-extracted map lights"))
     {
         return false;
     }
 
-    // Disk .proc: ExtractEditorSceneBspLights must not silently return 0 for non-.bsp adapter maps.
-    st = MockAdapterState{};
-    std::vector<EditorLight> extracted;
-    const bool extDiskOk =
-        ExtractEditorSceneBspLights(procPath.string(), scene, extracted, error, opts);
-    if (!CheckOp(extDiskOk, error, "ExtractEditorSceneBspLights(.proc disk) failed") ||
-        !Check(extracted.size() == 2u && st.extractCalls == 1,
-               "ExtractEditorSceneBspLights(.proc disk) expected 2 lights"))
+    EditorLevelDocument skyOnlyDoc;
+    skyOnlyDoc.LoadFromText(
+        RenderEditorLevelSection("oldsky", EditorLevelSky{}, EditorLevelFog{}, {}, false));
+    rt.scene.lights = rt.scene.bspLights;
+    const EditorLevelApplyResult skyRes = rt.ApplyLevelDocument(skyOnlyDoc, "oldsky");
+    return Check(!skyRes.hasLights, "sky-only map must have hasLights=false") &&
+           Check(rt.scene.lights.size() == 2u, "sky-only map must keep auto-extracted map lights") &&
+           Check(rt.customLights.empty(), "sky-only map must have no customLights");
+}
+
+bool CheckLegacyAndSavedLevelSession(EditorSceneRuntime &rt)
+{
+    EditorLevelDocument legacyDoc;
+    legacyDoc.LoadFromText(
+        "oldlegacy:\n"
+        "  lights:\n"
+        "    - origin: 1 2 3\n"
+        "      intensity: 1.5\n"
+        "      color: ffffff\n"
+        "      enabled: true\n");
+    rt.scene.lights = rt.scene.bspLights;
+    const EditorLevelApplyResult legacyRes = rt.ApplyLevelDocument(legacyDoc, "oldlegacy");
+    const bool legacyOk =
+        Check(legacyRes.hasLights, "legacy map must have hasLights=true") &&
+        Check(!legacyRes.replacedStandardLights, "legacy map must not replace standard lights") &&
+        Check(rt.scene.lights.size() == 2u, "legacy map must keep auto-extracted map lights") &&
+        Check(rt.customLights.size() == 1u, "legacy map must load custom entry");
+    if (!legacyOk)
     {
         return false;
     }
 
-    // VFS .proc: same extraction through EditorAssetSource.
-    st = MockAdapterState{};
-    extracted.clear();
-    const bool extVfsOk =
-        ExtractEditorSceneBspLights("maps/test_ext.proc", scene, extracted, error, opts);
-    if (!CheckOp(extVfsOk, error, "ExtractEditorSceneBspLights(.proc vfs) failed") ||
-        !Check(extracted.size() == 2u && st.extractCalls == 1,
-               "ExtractEditorSceneBspLights(.proc vfs) expected 2 lights"))
+    const EditorLevelLight savedStd = MakeSampleLevelLight("light", 120.0f, true, false, false);
+    EditorLevelDocument stdDoc;
+    stdDoc.LoadFromText(
+        RenderEditorLevelSection("oldstd", EditorLevelSky{}, EditorLevelFog{}, { savedStd }, true));
+    rt.scene.lights = rt.scene.bspLights;
+    const EditorLevelApplyResult stdRes = rt.ApplyLevelDocument(stdDoc, "oldstd");
+    return Check(stdRes.hasLights, "saved standard lights must have hasLights=true") &&
+           Check(stdRes.replacedStandardLights, "saved standard lights must replace map lights") &&
+           Check(rt.scene.lights.size() == 1u, "saved standard lights count") &&
+           Check(rt.customLights.empty(), "saved standard lights must have no customLights") &&
+           Check(rt.scene.bspLights.size() == 2u, "saved standard lights must preserve bspLights");
+}
+
+bool CheckEmptyLightsPersistence(EditorSceneRuntime &rt)
+{
+    EditorLevelDocument emptyDoc;
+    emptyDoc.LoadFromText(
+        RenderEditorLevelSection("oldempty", EditorLevelSky{}, EditorLevelFog{}, {}, true));
+    rt.scene.lights = rt.scene.bspLights;
+    const EditorLevelApplyResult emptyRes = rt.ApplyLevelDocument(emptyDoc, "oldempty");
+    const bool emptyOk =
+        Check(emptyRes.hasLights, "explicit lights: [] must have hasLights=true") &&
+        Check(emptyRes.replacedStandardLights, "explicit lights: [] must replace map lights") &&
+        Check(rt.scene.lights.empty(), "explicit lights: [] must clear map lights") &&
+        Check(rt.scene.bspLights.size() == 2u, "explicit lights: [] must preserve bspLights");
+    if (!emptyOk)
     {
         return false;
     }
 
-    std::vector<uint8_t> procBytes;
-    if (!Check(assets.ReadFile("maps/test_ext.proc", procBytes),
-               "failed to read test_ext.proc via VFS"))
-    {
-        return false;
-    }
-    EditorScene vfsScene;
-    const bool vfsLoadOk =
-        LoadEditorSceneBspMemory(procBytes, "maps/test_ext.proc", nullptr, vfsScene, error, opts);
-    return CheckOp(vfsLoadOk, error, "LoadEditorSceneBspMemory(.proc vfs) failed") &&
-           Check(vfsScene.lights.size() == 2u && vfsScene.bspLights.size() == 2u &&
-                     vfsScene.bspLightsExtracted,
-                 "LoadEditorSceneBspMemory(.proc vfs) must populate lights via fallback extractor");
+    const std::string emptyYaml =
+        RenderEditorLevelSection("newmap", EditorLevelSky{}, EditorLevelFog{}, {},
+                                 !rt.scene.bspLights.empty());
+    EditorLevelDocument roundTrip;
+    roundTrip.LoadFromText(emptyYaml);
+    rt.scene.lights = rt.scene.bspLights;
+    const EditorLevelApplyResult clearRes = rt.ApplyLevelDocument(roundTrip, "newmap");
+    return Check(emptyYaml.find("lights: []") != std::string::npos,
+                 "new map with bspLights must serialize lights: [] after deleting all") &&
+           Check(clearRes.hasLights, "reloaded lights: [] must have hasLights=true") &&
+           Check(clearRes.replacedStandardLights,
+                 "reloaded lights: [] must set replacedStandardLights") &&
+           Check(rt.scene.lights.empty(), "reloaded lights: [] must stay empty");
 }
 
 bool TestAutoMapLightsNewAndOldLevelSession()
@@ -6215,87 +6307,8 @@ bool TestAutoMapLightsNewAndOldLevelSession()
     rt.scene.lights = rt.scene.bspLights;
     rt.scene.bspLightsExtracted = true;
 
-    // New map: no YAML section -> auto-extracted map lights must remain in scene.lights.
-    EditorLevelDocument newDoc;
-    EditorLevelApplyResult newRes = rt.ApplyLevelDocument(newDoc, "newmap");
-    if (!Check(!newRes.hasLights && rt.scene.lights.size() == 2u,
-               "new map load must keep auto-extracted map lights"))
-    {
-        return false;
-    }
-
-    // Old map with sky/fog but no lights: block -> auto-extracted map lights must remain.
-    EditorLevelDocument skyOnlyDoc;
-    skyOnlyDoc.LoadFromText(
-        RenderEditorLevelSection("oldsky", EditorLevelSky{}, EditorLevelFog{}, {}, false));
-    rt.scene.lights = rt.scene.bspLights;
-    EditorLevelApplyResult skyRes = rt.ApplyLevelDocument(skyOnlyDoc, "oldsky");
-    if (!Check(!skyRes.hasLights && rt.scene.lights.size() == 2u && rt.customLights.empty(),
-               "old map without lights block must keep auto-extracted map lights"))
-    {
-        return false;
-    }
-
-    // Old map with legacy custom-only lights (no class:) -> keep map lights + load custom lights.
-    EditorLevelDocument legacyDoc;
-    legacyDoc.LoadFromText(
-        "oldlegacy:\n"
-        "  lights:\n"
-        "    - origin: 1 2 3\n"
-        "      intensity: 1.5\n"
-        "      color: ffffff\n"
-        "      enabled: true\n");
-    rt.scene.lights = rt.scene.bspLights;
-    EditorLevelApplyResult legacyRes = rt.ApplyLevelDocument(legacyDoc, "oldlegacy");
-    if (!Check(legacyRes.hasLights && !legacyRes.replacedStandardLights &&
-                   rt.scene.lights.size() == 2u && rt.customLights.size() == 1u,
-               "legacy lights block must keep auto-extracted map lights and load custom entry"))
-    {
-        return false;
-    }
-
-    // Old map with saved standard class: light -> replace with saved set, keep bspLights for restore.
-    EditorLevelLight savedStd = MakeSampleLevelLight("light", 120.0f, true, false, false);
-    EditorLevelDocument stdDoc;
-    stdDoc.LoadFromText(
-        RenderEditorLevelSection("oldstd", EditorLevelSky{}, EditorLevelFog{}, { savedStd }, true));
-    rt.scene.lights = rt.scene.bspLights;
-    EditorLevelApplyResult stdRes = rt.ApplyLevelDocument(stdDoc, "oldstd");
-    if (!Check(stdRes.hasLights && stdRes.replacedStandardLights &&
-                   rt.scene.lights.size() == 1u && rt.customLights.empty() &&
-                   rt.scene.bspLights.size() == 2u,
-               "saved standard lights block must replace map lights and preserve bspLights"))
-    {
-        return false;
-    }
-
-    // Old map with lights: [] -> 0 entity lights, bspLights retained for restore.
-    EditorLevelDocument emptyDoc;
-    emptyDoc.LoadFromText(
-        RenderEditorLevelSection("oldempty", EditorLevelSky{}, EditorLevelFog{}, {}, true));
-    rt.scene.lights = rt.scene.bspLights;
-    EditorLevelApplyResult emptyRes = rt.ApplyLevelDocument(emptyDoc, "oldempty");
-    if (!Check(emptyRes.hasLights && emptyRes.replacedStandardLights && rt.scene.lights.empty() &&
-                   rt.scene.bspLights.size() == 2u,
-               "explicit lights: [] must clear map lights while preserving bspLights"))
-    {
-        return false;
-    }
-
-    // Deleting all map lights on a new map must serialize lights: [] because bspLights is non-empty.
-    EditorLevelDocument roundTrip;
-    const bool writeEmptyBlock = newRes.read.hasLights || !rt.scene.bspLights.empty();
-    const std::string emptyYaml = RenderEditorLevelSection(
-        "newmap", EditorLevelSky{}, EditorLevelFog{}, {}, writeEmptyBlock);
-    roundTrip.LoadFromText(emptyYaml);
-    rt.scene.lights = rt.scene.bspLights;
-    EditorLevelApplyResult clearRes = rt.ApplyLevelDocument(roundTrip, "newmap");
-    return Check(emptyYaml.find("lights: []") != std::string::npos,
-                 "new map with bspLights must serialize lights: [] after deleting all")
-               ? Check(clearRes.hasLights && clearRes.replacedStandardLights &&
-                           rt.scene.lights.empty(),
-                       "reloaded lights: [] must stay empty")
-               : false;
+    return CheckNewAndSkyOnlyLevelSession(rt) && CheckLegacyAndSavedLevelSession(rt) &&
+           CheckEmptyLightsPersistence(rt);
 }
 
 EditorScene BuildTorchDtalTestScene()

@@ -4657,6 +4657,42 @@ bool ExtractBuiltInBspLightsMemory(const BspLightsExtractQuery &query,
     return true;
 }
 
+bool TryLoadAdapterBspMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                             EditorScene &scene, std::string &error,
+                             const EditorSceneLoadOptions &options, bool &handled)
+{
+    handled = false;
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (adapter == nullptr || adapter->canLoadBspMemory == nullptr ||
+        adapter->loadBspSceneMemory == nullptr || !adapter->canLoadBspMemory(bytes))
+    {
+        return true;
+    }
+
+    handled = true;
+    if (!adapter->loadBspSceneMemory(bytes, sourceName, scene, error, options))
+    {
+        return false;
+    }
+    if (options.parseBspLights && scene.lights.empty() && scene.bspLights.empty() &&
+        !scene.bspLightsExtracted && adapter->extractBspLightsMemory != nullptr)
+    {
+        std::vector<EditorLight> extracted;
+        std::string extractError;
+        if (adapter->extractBspLightsMemory(bytes, sourceName, scene, extracted, extractError,
+                                            options))
+        {
+            scene.bspLights = std::move(extracted);
+            scene.lights = scene.bspLights;
+            scene.bspLightsExtracted = true;
+            scene.bspLightsMultiplayer = options.multiplayer;
+        }
+    }
+    FinalizeAdapterBspLights(scene, options);
+    FinalizeAdapterSceneColliders(scene, options);
+    return true;
+}
+
 } // namespace
 
 bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
@@ -4665,30 +4701,13 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
 {
     scene = EditorScene{};
 
-    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
-        adapter != nullptr && adapter->canLoadBspMemory != nullptr &&
-        adapter->loadBspSceneMemory != nullptr && adapter->canLoadBspMemory(bytes))
+    bool handledByAdapter = false;
+    if (!TryLoadAdapterBspMemory(bytes, sourceName, scene, error, options, handledByAdapter))
     {
-        if (!adapter->loadBspSceneMemory(bytes, sourceName, scene, error, options))
-        {
-            return false;
-        }
-        if (options.parseBspLights && scene.lights.empty() && scene.bspLights.empty() &&
-            !scene.bspLightsExtracted && adapter->extractBspLightsMemory != nullptr)
-        {
-            std::vector<EditorLight> extracted;
-            std::string extractError;
-            if (adapter->extractBspLightsMemory(bytes, sourceName, scene, extracted, extractError,
-                                                options))
-            {
-                scene.bspLights = std::move(extracted);
-                scene.lights = scene.bspLights;
-                scene.bspLightsExtracted = true;
-                scene.bspLightsMultiplayer = options.multiplayer;
-            }
-        }
-        FinalizeAdapterBspLights(scene, options);
-        FinalizeAdapterSceneColliders(scene, options);
+        return false;
+    }
+    if (handledByAdapter)
+    {
         return true;
     }
 
