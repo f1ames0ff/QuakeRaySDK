@@ -17,9 +17,14 @@
 
 #include <qray/physics.h>
 
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace
@@ -297,6 +302,162 @@ void TestCollectDebugCollidersBrushesAndTestBoxes ()
 	QR_PhysicsCore_Shutdown ();
 }
 
+struct ExternalQueuePool
+{
+	struct WorkItem
+	{
+		qr_physics_job_fn fn = nullptr;
+		void             *ctx = nullptr;
+	};
+
+	std::mutex              mutex;
+	std::condition_variable cv;
+	std::deque<WorkItem>    queue;
+	bool                    stop = false;
+	std::vector<std::thread> workers;
+	std::atomic<uint32_t>   submittedCount {0u};
+
+	explicit ExternalQueuePool (size_t workerCount)
+	{
+		for (size_t i = 0; i < workerCount; ++i)
+		{
+			workers.emplace_back ([this] () { WorkerMain (); });
+		}
+	}
+
+	~ExternalQueuePool ()
+	{
+		{
+			std::lock_guard<std::mutex> lock (mutex);
+			stop = true;
+		}
+		cv.notify_all ();
+		for (std::thread &worker : workers)
+		{
+			if (worker.joinable ())
+				worker.join ();
+		}
+	}
+
+	void WorkerMain ()
+	{
+		for (;;)
+		{
+			WorkItem item;
+			{
+				std::unique_lock<std::mutex> lock (mutex);
+				cv.wait (lock, [this] () { return stop || !queue.empty (); });
+				if (stop && queue.empty ())
+					return;
+				item = queue.front ();
+				queue.pop_front ();
+			}
+			if (item.fn != nullptr)
+				item.fn (item.ctx);
+		}
+	}
+
+	static int Submit (qr_physics_job_fn fn, void *jobCtx, void *userData)
+	{
+		auto *self = static_cast<ExternalQueuePool *> (userData);
+		if (self == nullptr || fn == nullptr)
+			return 0;
+		{
+			std::lock_guard<std::mutex> lock (self->mutex);
+			if (self->stop)
+				return 0;
+			self->queue.push_back ({fn, jobCtx});
+		}
+		self->submittedCount.fetch_add (1u, std::memory_order_relaxed);
+		self->cv.notify_one ();
+		return 1;
+	}
+
+	static int GetConcurrency (void *userData)
+	{
+		auto *self = static_cast<const ExternalQueuePool *> (userData);
+		return self ? static_cast<int> (self->workers.size ()) : 1;
+	}
+};
+
+void TestExternalJobSystemWorkers ()
+{
+	ExternalQueuePool pool (4u);
+	qr_physics_config_t cfg {};
+	cfg.submit_job = &ExternalQueuePool::Submit;
+	cfg.get_max_concurrency = &ExternalQueuePool::GetConcurrency;
+	cfg.job_user_data = &pool;
+	QR_PhysicsCore_InitEx (&cfg);
+	BuildTestWorldFloor ();
+
+	const float           half[3] = {8.0f, 8.0f, 8.0f};
+	std::vector<uint32_t> bodies;
+	for (int i = 0; i < 6; ++i)
+	{
+		const float start[3] = {-160.0f + float (i) * 48.0f, 32.0f, 48.0f + float (i) * 8.0f};
+		const uint32_t body = QR_PhysicsCore_CreateTestBoxBody (start, half, 35.0f);
+		Check (body != 0u, "External job system creates falling body");
+		bodies.push_back (body);
+	}
+
+	for (int f = 0; f < 180; ++f)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	Check (pool.submittedCount.load (std::memory_order_relaxed) > 0u,
+	       "External job system dispatches Jolt jobs to host workers");
+	for (uint32_t body : bodies)
+	{
+		float pos[3] {};
+		int   active = 1;
+		Check (QR_PhysicsCore_GetTestBodyState (body, pos, &active) != 0, "External job body valid");
+		Check (pos[2] >= 7.0f && pos[2] <= 9.0f, "External job body settles on z=0 floor");
+		Check (active == 0, "External job body sleeps after settling");
+		QR_PhysicsCore_DestroyTestBody (body);
+	}
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+int RejectAllExternalJobs (qr_physics_job_fn fn, void *jobCtx, void *userData)
+{
+	(void)fn;
+	(void)jobCtx;
+	auto *attempts = static_cast<std::atomic<uint32_t> *> (userData);
+	if (attempts != nullptr)
+		attempts->fetch_add (1u, std::memory_order_relaxed);
+	return 0;
+}
+
+void TestExternalJobSystemInlineFallback ()
+{
+	std::atomic<uint32_t> attempts {0u};
+	qr_physics_config_t   cfg {};
+	cfg.submit_job = &RejectAllExternalJobs;
+	cfg.job_user_data = &attempts;
+	QR_PhysicsCore_InitEx (&cfg);
+	BuildTestWorldFloor ();
+
+	const float    start[3] = {64.0f, -64.0f, 64.0f};
+	const float    half[3] = {8.0f, 8.0f, 8.0f};
+	const uint32_t body = QR_PhysicsCore_CreateTestBoxBody (start, half, 40.0f);
+	Check (body != 0u, "Inline fallback creates test body");
+
+	for (int f = 0; f < 180; ++f)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	float pos[3] {};
+	int   active = 1;
+	Check (attempts.load (std::memory_order_relaxed) > 0u, "Saturated queue triggers inline fallback path");
+	Check (QR_PhysicsCore_GetTestBodyState (body, pos, &active) != 0, "Inline fallback body state valid");
+	Check (pos[2] >= 7.0f && pos[2] <= 9.0f, "Inline fallback body settles on floor");
+	Check (active == 0, "Inline fallback body sleeps cleanly");
+	QR_PhysicsCore_DestroyTestBody (body);
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
 } // namespace
 
 int main ()
@@ -312,6 +473,8 @@ int main ()
 
 	TestCustomScaleUnitConfig ();
 	TestCollectDebugCollidersBrushesAndTestBoxes ();
+	TestExternalJobSystemWorkers ();
+	TestExternalJobSystemInlineFallback ();
 
 	if (g_failures > 0)
 	{

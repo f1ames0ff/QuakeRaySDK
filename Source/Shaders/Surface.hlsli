@@ -41,9 +41,10 @@ struct Surface
 #if !defined(FRAMEBUF_IGNORE_ATTACHMENTS)
 #if defined(CHECKERBOARD_FULL_WIDTH) && defined(CHECKERBOARD_FULL_HEIGHT)
 
-Surface fetchGbufferSurface(const int2 pix)
+Surface fetchGbufferSurfaceWithMetallic(const int2 pix, out float outMetallic)
 {
     Surface s = (Surface)0;
+    outMetallic = 0.0;
     s.isSky = isSkyPix(pix);
 
     if (s.isSky)
@@ -61,7 +62,8 @@ Surface fetchGbufferSurface(const int2 pix)
     }
     {
         float2 metallicRoughness  = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).xy;
-        s.specularColor           = getSpecularColor(s.albedo, metallicRoughness[0]);
+        outMetallic               = metallicRoughness[0];
+        s.specularColor           = getSpecularColor(s.albedo, outMetallic);
         s.roughness               = metallicRoughness[1];
     }
     s.normalGeom                = texelFetchNormalGeometry(pix);
@@ -70,6 +72,12 @@ Surface fetchGbufferSurface(const int2 pix)
     s.cluster                   = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
     s.geometryInstanceFlags     = 0u;
     return s;
+}
+
+Surface fetchGbufferSurface(const int2 pix)
+{
+    float metallic;
+    return fetchGbufferSurfaceWithMetallic(pix, metallic);
 }
 
 Surface fetchGbufferSurface_NoAlbedoViewDir_Prev(const int2 pix)

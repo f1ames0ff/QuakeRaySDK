@@ -4404,6 +4404,35 @@ void RhiAccelStructs::SetDynamicHeadroom(uint32_t percent)
     dynamicHeadroomPercent = percent;
 }
 
+bool RhiAccelStructs::HasSubsurfaceInstances(uint32_t frameIndex) const
+{
+    if (asManager == nullptr)
+    {
+        return false;
+    }
+
+    const auto &staticCollector = asManager->GetStaticCollector();
+    if (staticCollector != nullptr && staticCollector->HasSubsurfaceGeometries())
+    {
+        return true;
+    }
+
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        const auto &dynCollector = asManager->GetDynamicCollector(frameIndex);
+        if (dynCollector != nullptr && dynCollector->HasSubsurfaceGeometries())
+        {
+            return true;
+        }
+        if (asManager->HasInstancedSubsurfaceGeometries(frameIndex))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 RhiAccelStructs::DynamicFilterCounters &RhiAccelStructs::FilterCountersFor(uint32_t filter)
 {
     for (uint32_t i = 0; i < dynamicFrameFilterCount; i++)

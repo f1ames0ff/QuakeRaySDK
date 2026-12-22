@@ -24,6 +24,8 @@
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -603,6 +605,90 @@ void AdvanceBrushesSubstep (JPH::BodyInterface &bi, float alpha, float fixed_ste
 	}
 }
 
+class QrExternalJobSystem final : public JPH::JobSystemWithBarrier
+{
+public:
+	QrExternalJobSystem (JPH::uint inMaxJobs, JPH::uint inMaxBarriers, qr_physics_submit_job_fn submitJob,
+	                     qr_physics_get_max_concurrency_fn getMaxConcurrency, void *jobUserData)
+	    : JPH::JobSystemWithBarrier (inMaxBarriers), mSubmitJob (submitJob),
+	      mGetMaxConcurrency (getMaxConcurrency), mJobUserData (jobUserData)
+	{
+		mJobs.Init (inMaxJobs, inMaxJobs);
+	}
+
+	~QrExternalJobSystem () override
+	{
+		while (mInFlightExternalJobs.load (std::memory_order_acquire) != 0u)
+			std::this_thread::yield ();
+	}
+
+	int GetMaxConcurrency () const override
+	{
+		const int requested = mGetMaxConcurrency ? mGetMaxConcurrency (mJobUserData) : 1;
+		return std::clamp (requested, 1, 8);
+	}
+
+	JobHandle CreateJob (const char *inJobName, JPH::ColorArg inColor, const JobFunction &inJobFunction,
+	                     JPH::uint32 inNumDependencies = 0u) override
+	{
+		JPH::uint32 index = AvailableJobs::cInvalidObjectIndex;
+		for (;;)
+		{
+			index = mJobs.ConstructObject (inJobName, inColor, this, inJobFunction, inNumDependencies);
+			if (index != AvailableJobs::cInvalidObjectIndex)
+				break;
+			std::this_thread::sleep_for (std::chrono::microseconds (100));
+		}
+		Job      *job = &mJobs.Get (index);
+		JobHandle handle (job);
+		if (inNumDependencies == 0u)
+			QueueJob (job);
+		return handle;
+	}
+
+protected:
+	void FreeJob (Job *inJob) override
+	{
+		mJobs.DestructObject (inJob);
+	}
+
+	void QueueJob (Job *inJob) override
+	{
+		inJob->AddRef ();
+		mInFlightExternalJobs.fetch_add (1u, std::memory_order_acq_rel);
+		if (mSubmitJob (&ExecuteExternalJob, inJob, mJobUserData) == 0)
+		{
+			inJob->Execute ();
+			inJob->Release ();
+			mInFlightExternalJobs.fetch_sub (1u, std::memory_order_release);
+		}
+	}
+
+	void QueueJobs (Job **inJobs, JPH::uint inNumJobs) override
+	{
+		for (JPH::uint i = 0u; i < inNumJobs; ++i)
+			QueueJob (inJobs[i]);
+	}
+
+private:
+	static void ExecuteExternalJob (void *ctx)
+	{
+		auto *job = static_cast<Job *> (ctx);
+		auto *self = static_cast<QrExternalJobSystem *> (job->GetJobSystem ());
+		job->Execute ();
+		job->Release ();
+		self->mInFlightExternalJobs.fetch_sub (1u, std::memory_order_release);
+	}
+
+	using AvailableJobs = JPH::FixedSizeFreeList<Job>;
+
+	qr_physics_submit_job_fn          mSubmitJob = nullptr;
+	qr_physics_get_max_concurrency_fn mGetMaxConcurrency = nullptr;
+	void                             *mJobUserData = nullptr;
+	AvailableJobs                     mJobs;
+	std::atomic<uint32_t>             mInFlightExternalJobs {0u};
+};
+
 } // namespace
 
 PhysicsWorldState &GetWorldState ()
@@ -746,8 +832,17 @@ void QR_PhysicsCore_InitEx (const qr_physics_config_t *config)
 	const unsigned int worker_threads = std::clamp (hw > 1u ? hw - 1u : 1u, 1u, 4u);
 
 	g_world.temp_allocator = std::make_unique<JPH::TempAllocatorImpl> (16u * 1024u * 1024u);
-	g_world.job_system = std::make_unique<JPH::JobSystemThreadPool> (
-		JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int> (worker_threads));
+	if (g_world.config.submit_job != nullptr)
+	{
+		g_world.job_system = std::make_unique<QrExternalJobSystem> (
+			JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, g_world.config.submit_job,
+			g_world.config.get_max_concurrency, g_world.config.job_user_data);
+	}
+	else
+	{
+		g_world.job_system = std::make_unique<JPH::JobSystemThreadPool> (
+			JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int> (worker_threads));
+	}
 	g_world.physics_system = std::make_unique<JPH::PhysicsSystem> ();
 
 	g_world.physics_system->Init (4096, 0, 4096, 4096,

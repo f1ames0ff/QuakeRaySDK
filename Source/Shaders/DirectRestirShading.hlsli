@@ -143,24 +143,13 @@ float3 q2DirectTraceLight(const Surface surf, const LightSample light, const uin
 float traceScreenContactShadow(
     const int2 cbPix,
     const uint instCustomIndex,
+    const float3 currGeoNorm,
     const float3 lightDir,
     const float lightDist)
 {
     if (globalUniform.ssdoParams.x <= 0.5 ||
-        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
-    {
-        return 1.0;
-    }
-
-    const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
-    const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
-    if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
-    {
-        return 1.0;
-    }
-
-    const float3 currGeoNorm = texelFetchNormalGeometry(cbPix);
-    if (dot(currGeoNorm, lightDir) <= 0.02)
+        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u ||
+        dot(currGeoNorm, lightDir) <= 0.02)
     {
         return 1.0;
     }
@@ -168,6 +157,13 @@ float traceScreenContactShadow(
     const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.30, 0.03, 0.16);
     const float marchLen = min(maxContactLen, lightDist * 0.85);
     if (marchLen <= 0.004)
+    {
+        return 1.0;
+    }
+
+    const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
+    const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
+    if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
     {
         return 1.0;
     }

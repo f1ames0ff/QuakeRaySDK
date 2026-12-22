@@ -29,6 +29,7 @@ namespace qray
 {
 
 uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId);
+uint32_t QuantizePowerForGridHash(float power);
 bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash);
 bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed);
 
@@ -547,6 +548,19 @@ void TestDefaultPolicyRules()
     CHECK(!defaults.restirGi, "editor default keeps legacy ReSTIR GI fallback off");
 }
 
+void TestPowerQuantizedHashStability()
+{
+    CHECK(qray::QuantizePowerForGridHash(0.0f) == 0u, "zero power maps to zero hash bucket");
+    CHECK(qray::QuantizePowerForGridHash(-3.5f) == 0u, "negative power maps to zero hash bucket");
+    CHECK(qray::QuantizePowerForGridHash(1.0e-4f) != 0u, "small positive power maps to non-zero bucket");
+
+    const uint32_t b100 = qray::QuantizePowerForGridHash(1.00f);
+    const uint32_t b105 = qray::QuantizePowerForGridHash(1.05f);
+    const uint32_t b200 = qray::QuantizePowerForGridHash(2.00f);
+    CHECK(b100 == b105, "minor animated power flicker stays in the same quantized bucket");
+    CHECK(b100 != b200, "2x power change moves to a different quantized bucket");
+}
+
 } // namespace
 
 int main()
@@ -563,6 +577,7 @@ int main()
     TestTailPoolPackingAndPerFrameDecorrelation();
     TestObbOrientedSatCulling();
     TestDefaultPolicyRules();
+    TestPowerQuantizedHashStability();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 

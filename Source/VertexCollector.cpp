@@ -693,6 +693,11 @@ void VertexCollector::PopulateDynamicGeometry(
         reservation.vertexCount,
         reservation.indexCount );
 
+    if( ( geomInfo.flags & GEOM_INST_FLAG_SUBSURFACE ) != 0u )
+    {
+        hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
+    }
+
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
 }
 
@@ -772,6 +777,11 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
         res.baseIndexIndex,
         res.vertexCount,
         res.indexCount );
+
+    if( ( geomInfo.flags & GEOM_INST_FLAG_SUBSURFACE ) != 0u )
+    {
+        hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
+    }
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
 
@@ -921,6 +931,7 @@ void VertexCollector::Reset()
     curIndexCount     = 0;
     curPrimitiveCount = 0;
     curTransformCount = 0;
+    hasSubsurfaceGeometries.store( false, std::memory_order_relaxed );
 
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();

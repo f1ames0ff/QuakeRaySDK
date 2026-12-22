@@ -62,7 +62,7 @@ float4 accumulateGlass(int2 pix, float4 mask)
             }
             const float4 previousMask = framebufQ2GlassFilter_Prev_Sampled.Load(int3(getCheckerboardPix(tap), 0));
             const float4 previousGuide = framebufQ2GlassReflection_Prev_Sampled.Load(int3(tap, 0));
-            if (!isRtGlass(previousMask) || abs(abs(mask.a) - abs(previousMask.a)) > 0.03 ||
+            if (!isRtGlass(previousMask) || abs(previousMask.a) - 4.0 < 0.02 || abs(abs(mask.a) - abs(previousMask.a)) > 0.03 ||
                 mask.b != previousMask.b || dot(paneNormal, rtGlassNormal(previousMask)) < 0.95 ||
                 abs(predictedDepth - previousGuide.z) > max(0.0125, predictedDepth * 0.02))
             {
@@ -139,7 +139,7 @@ float3 spatialGlass(int2 pix, float4 mask)
             }
             const int2 tpos = getCheckerboardPix(tap);
             const float4 tapMask = framebufQ2GlassFilter_Sampled.Load(int3(tpos, 0));
-            if (!isRtGlass(tapMask) || mask.b != tapMask.b || dot(paneNormal, rtGlassNormal(tapMask)) < 0.95 ||
+            if (!isRtGlass(tapMask) || abs(tapMask.a) - 4.0 < 0.02 || mask.b != tapMask.b || dot(paneNormal, rtGlassNormal(tapMask)) < 0.95 ||
                 abs(abs(mask.a) - abs(tapMask.a)) > 0.03)
             {
                 continue;

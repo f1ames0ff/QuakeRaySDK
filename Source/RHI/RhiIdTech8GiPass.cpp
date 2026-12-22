@@ -256,13 +256,28 @@ static nvrhi::BindingLayoutHandle CreateFinalGatherLayout(nvrhi::IDevice *device
     return device->createBindingLayout(desc);
 }
 
+static nvrhi::BindingLayoutHandle CreateSsdoDenoiseLayout(nvrhi::IDevice *device)
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(DirectRawOffsets());
+    for (uint32_t b = 0; b < 12u; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+    }
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(16u));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(17u));
+    desc.addItem(nvrhi::BindingLayoutItem::Sampler(18u));
+    return device->createBindingLayout(desc);
+}
+
 bool RhiIdTech8GiPass::CreateLayouts()
 {
     finalGatherLayout = CreateFinalGatherLayout(device);
     denoiseLayout = CreateSrvUavLayout(8u, 16u, 4u);
     upscaleLayout = CreateSrvUavLayout(17u, 20u, 2u);
     ssdoTraceLayout = CreateSrvUavLayout(7u, 16u, 1u);
-    ssdoDenoiseLayout = CreateSrvUavLayout(12u, 16u, 2u);
+    ssdoDenoiseLayout = CreateSsdoDenoiseLayout(device);
     composeBindingLayout = CreateSrvUavLayout(3u, 0u, 0u);
 
     {
@@ -312,6 +327,17 @@ bool RhiIdTech8GiPass::CreateFallbackTextures()
         fallbackHiZTex == nullptr || fallbackSsdoTex == nullptr || fallbackZeroRgTex == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create idTech8 GI fallback textures");
+        return false;
+    }
+    const nvrhi::SamplerDesc ssdoSamplerDesc = nvrhi::SamplerDesc()
+        .setMinFilter(true)
+        .setMagFilter(true)
+        .setMipFilter(false)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::ClampToEdge);
+    ssdoLinearSampler = rhi::createSampler(device, ssdoSamplerDesc, "IdTech8 SSDO linear sampler");
+    if (ssdoLinearSampler == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create idTech8 SSDO linear sampler");
         return false;
     }
     fallbackClearPending = true;
@@ -676,6 +702,7 @@ void RhiIdTech8GiPass::Destroy()
     RetireTexture(fallbackHiZTex);
     RetireTexture(fallbackSsdoTex);
     RetireTexture(fallbackZeroRgTex);
+    ssdoLinearSampler = nullptr;
 
     finalGatherPipeline = nullptr;
     wrcWarmupPrepPipeline = nullptr;
@@ -1443,6 +1470,7 @@ bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &ta
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(11, ssdoMeta[prevSlot]));
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, ssdoHistory[curSlot]));
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17, ssdoMeta[curSlot]));
+        desc.addItem(nvrhi::BindingSetItem::Sampler(18, ssdoLinearSampler));
         ssdoDenoiseSet[frameIndex][curSlot] = device->createBindingSet(desc, ssdoDenoiseLayout);
     }
 

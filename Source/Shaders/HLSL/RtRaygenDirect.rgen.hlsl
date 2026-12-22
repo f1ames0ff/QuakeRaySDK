@@ -77,7 +77,7 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
                             const bool isMirrorSurface, const float areaSpecSolidAngle)
 {
     const float contactVis = (getLuminance(vis) > 0.0 && contactDist > 1e-4)
-        ? traceScreenContactShadow(pix, surf.instCustomIndex,
+        ? traceScreenContactShadow(pix, surf.instCustomIndex, surf.normalGeom,
                                    safeNormalize(light.position - surf.position), contactDist)
         : 1.0;
     if (isMirrorSurface)
@@ -222,27 +222,38 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
                     const float4 sssData, const bool isMirrorSurface)
 {
     const int numNeeSamples = clamp((int)globalUniform.neeLightSamples, 1, 2);
+    const bool allowBackFace = (getSubsurfaceMask(sssData) > 0.0);
+
+    uint lightIndices[2] = { LIGHT_INDEX_NONE, LIGHT_INDEX_NONE };
+    float lightPdfs[2] = { 0.0, 0.0 };
+    const float3 rng0 = float3(
+        rnd24(seed, (uint)Q2_RNG_CELL_SELECT),
+        rnd24(seed, (uint)Q2_RNG_CELL_SELECT + 1u),
+        rnd24(seed, (uint)Q2_RNG_CELL_SELECT + 2u));
+    if (numNeeSamples == 2)
+    {
+        const float3 rng1 = float3(
+            rnd24(seed, (uint)Q2_RNG_CELL_SELECT + 4u),
+            rnd24(seed, (uint)Q2_RNG_CELL_SELECT + 5u),
+            rnd24(seed, (uint)Q2_RNG_CELL_SELECT + 6u));
+        q2SampleGridLightsGeom2(gridCell, surf.position, surf.normal, surf.normalGeom, allowBackFace,
+                                surf.toViewerDir, params.phongExp, params.phongScale, params.phongWeight,
+                                rng0, rng1,
+                                lightIndices[0], lightPdfs[0], lightIndices[1], lightPdfs[1]);
+    }
+    else
+    {
+        uint lightSlot = 0u;
+        float lightMass = 0.0;
+        q2SampleGridLightsGeom(gridCell, surf.position, surf.normal, surf.normalGeom, allowBackFace,
+                               surf.toViewerDir, params.phongExp, params.phongScale, params.phongWeight, rng0,
+                               lightIndices[0], lightSlot, lightPdfs[0], lightMass);
+    }
 
     for (int s = 0; s < numNeeSamples; s++)
     {
-        uint lightIndex = LIGHT_INDEX_NONE;
-        uint lightSlot = 0u;
-        float lightPdf = 0.0;
-
-        const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
-        const float3 rng = float3(
-            rnd24(seed, saltBase),
-            rnd24(seed, saltBase + 1u),
-            rnd24(seed, saltBase + 2u));
-
-        if (q2IsLightGridCellPopulated(gridCell))
-        {
-            float lightMass = 0.0;
-            q2SampleGridLightsGeom(gridCell, surf.position, surf.normal, surf.normalGeom,
-                                   getSubsurfaceMask(sssData) > 0.0, surf.toViewerDir,
-                                   params.phongExp, params.phongScale, params.phongWeight, rng,
-                                   lightIndex, lightSlot, lightPdf, lightMass);
-        }
+        const uint lightIndex = lightIndices[s];
+        const float lightPdf = lightPdfs[s];
 
         if (lightIndex == LIGHT_INDEX_NONE || !(lightPdf > 0.0))
         {
@@ -460,7 +471,8 @@ void main()
 
     const bool useRestir = globalUniform.restirParams.x != 0u;
 
-    Surface surf = fetchGbufferSurface(pix);
+    float surfMetallic = 0.0;
+    Surface surf = fetchGbufferSurfaceWithMetallic(pix, surfMetallic);
 
     if (surf.isSky)
     {

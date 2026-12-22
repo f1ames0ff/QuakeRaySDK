@@ -327,15 +327,31 @@ float3 texturedAreaLightWorldPos(const TexturedAreaLight l, const float2 uv)
     return l.C + l.A * uv.x + l.B * uv.y;
 }
 
-float3 getTexturedAreaLightCenter(const TexturedAreaLight l)
+float2 getTexturedAreaLightCenterUv(const TexturedAreaLight l)
 {
     float2 uvCenter = (float2)0.0;
     for (int i = 0; i < l.numVerts; i++)
     {
         uvCenter += l.uvVerts[i];
     }
-    uvCenter /= max((float)l.numVerts, 1.0);
-    return texturedAreaLightWorldPos(l, uvCenter);
+    return uvCenter / max((float)l.numVerts, 1.0);
+}
+
+float3 getTexturedAreaLightCenter(const TexturedAreaLight l)
+{
+    return texturedAreaLightWorldPos(l, getTexturedAreaLightCenterUv(l));
+}
+
+float getTexturedAreaLightMaxRadiusSq(const TexturedAreaLight l, const float2 uvCenter)
+{
+    float maxDistSq = 0.0;
+    for (int i = 0; i < l.numVerts; i++)
+    {
+        const float2 duv = l.uvVerts[i] - uvCenter;
+        const float3 d = l.A * duv.x + l.B * duv.y;
+        maxDistSq = max(maxDistSq, dot(d, d));
+    }
+    return maxDistSq;
 }
 
 float2 sampleConvexPolygon(const float2 verts[MAX_TEXTURED_AREA_LIGHT_VERTS], int numVerts, float u1, float u2)
@@ -381,18 +397,19 @@ float2 sampleConvexPolygon(const float2 verts[MAX_TEXTURED_AREA_LIGHT_VERTS], in
 
 float getTexturedAreaLightWeight(const TexturedAreaLight l, const float3 cellCenter, float cellRadius)
 {
-    const float3 center = getTexturedAreaLightCenter(l);
+    const float2 uvCenter = getTexturedAreaLightCenterUv(l);
+    const float3 center = texturedAreaLightWorldPos(l, uvCenter);
 
-    float aprxRadius = 0.0;
-    for (int i = 0; i < l.numVerts; i++)
+    if (!(dot(l.normal, cellCenter - center) > -cellRadius))
     {
-        aprxRadius = max(aprxRadius, length(texturedAreaLightWorldPos(l, l.uvVerts[i]) - center));
+        return 0.0;
     }
+
+    const float aprxRadius = sqrt(getTexturedAreaLightMaxRadiusSq(l, uvCenter));
 
     return
         getLightColorWeight(l.color) * l.meanEmiss *
-        calcSolidAngleForSphere(aprxRadius, max(length(center - cellCenter), cellRadius)) *
-        isSphereInFront(l.normal, center, cellCenter, cellRadius);
+        calcSolidAngleForSphere(aprxRadius, max(length(center - cellCenter), cellRadius));
 }
 
 float getSpotLightWeight(const SpotLight l, const float3 cellCenter, float cellRadius)
