@@ -44,15 +44,21 @@ typedef float    (*qr_weapon_impulse_scale_fn) (int weapon_class, void *user_dat
 typedef int      (*qr_compute_sever_count_fn) (int weapon_class, float damage, uint32_t cut_seed, int is_large,
                                                int has_quad, int remaining_parts, void *user_data);
 typedef uint32_t (*qr_classify_hit_fn) (int weapon_class, float damage, int has_quad, void *user_data);
+typedef void     (*qr_physics_job_fn) (void *job_ctx);
+typedef int      (*qr_physics_submit_job_fn) (qr_physics_job_fn fn, void *job_ctx, void *user_data);
+typedef int      (*qr_physics_get_max_concurrency_fn) (void *user_data);
 
 typedef struct qr_physics_config_s
 {
-	float                      meters_per_unit; /* <= 0 -> QR_PHYSICS_DEFAULT_METERS_PER_UNIT */
-	int                        default_explosion_weapon_class;
-	qr_weapon_impulse_scale_fn weapon_impulse_scale; /* NULL -> 1.0f */
-	qr_compute_sever_count_fn  compute_sever_count;  /* NULL -> generic damage default */
-	qr_classify_hit_fn         classify_hit;         /* NULL -> generic damage/flag default */
-	void                      *user_data;
+	float                             meters_per_unit; /* <= 0 -> QR_PHYSICS_DEFAULT_METERS_PER_UNIT */
+	int                               default_explosion_weapon_class;
+	qr_weapon_impulse_scale_fn        weapon_impulse_scale; /* NULL -> 1.0f */
+	qr_compute_sever_count_fn         compute_sever_count;  /* NULL -> generic damage default */
+	qr_classify_hit_fn                classify_hit;         /* NULL -> generic damage/flag default */
+	void                             *user_data;
+	qr_physics_submit_job_fn          submit_job;          /* NULL -> internal Jolt thread pool */
+	qr_physics_get_max_concurrency_fn get_max_concurrency; /* NULL -> 1 when submit_job is set */
+	void                             *job_user_data;       /* opaque pointer passed to job callbacks */
 } qr_physics_config_t;
 
 typedef struct qr_mesh_desc_s

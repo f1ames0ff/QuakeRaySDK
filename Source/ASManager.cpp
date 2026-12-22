@@ -518,6 +518,7 @@ void ASManager::BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex)
     collectorDynamic[frameIndex]->Reset();
     collectorDynamic[frameIndex]->BeginCollecting(false);
     instancedFrameDraws[frameIndex].clear();
+    instancedFrameHasSubsurface[frameIndex].store(false, std::memory_order_relaxed);
 }
 
 void ASManager::UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo)
@@ -974,6 +975,7 @@ void ASManager::ResetInstancedMeshes()
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         instancedFrameDraws[i].clear();
+        instancedFrameHasSubsurface[i].store(false, std::memory_order_relaxed);
     }
     instancedVertexFloor = MAX_STATIC_VERTEX_COUNT;
     instancedIndexFloor = MAX_INDEXED_PRIMITIVE_COUNT * 3;
@@ -1133,8 +1135,19 @@ void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryU
     geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
     geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
 
+    if ((geomInfo.flags & GEOM_INST_FLAG_SUBSURFACE) != 0u)
+    {
+        instancedFrameHasSubsurface[frameIndex].store(true, std::memory_order_relaxed);
+    }
+
     geomInfoMgr->PopulateInstancedGeomInfo(
         frameIndex, info.uniqueID, reservation.instancedSlotIndex, geomInfo);
+}
+
+bool ASManager::HasInstancedSubsurfaceGeometries(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           instancedFrameHasSubsurface[frameIndex].load(std::memory_order_relaxed);
 }
 
 bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,

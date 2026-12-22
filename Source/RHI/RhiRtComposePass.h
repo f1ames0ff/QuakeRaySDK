@@ -338,6 +338,7 @@ public:
         uint32_t upscaledWidth = 0;
         uint32_t upscaledHeight = 0;
         bool filterEnabled = false;
+        bool sssBlurEnabled = true;
         bool glassBlurEnabled = false;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams postEffectParams = {};
@@ -555,6 +556,9 @@ private:
 
     bool CreateDummyResources();
     bool CreateSssBlurResources();
+    bool CreatePrepareHdrIndirectLayout();
+    bool CreatePrepareHdrIndirectResources();
+    void ReleaseIndirectResources();
     bool PrepareBlurSets(Target &target);
     bool PrepareSssBlurSet(Target &target);
     void RecordSssBlur(nvrhi::ICommandList *pCommandList,
@@ -626,6 +630,13 @@ private:
                         uint32_t groupsZ,
                         const uint32_t *pPushConstant = nullptr,
                         uint32_t pushConstantSize = sizeof(uint32_t));
+    void RecordDispatchIndirect(nvrhi::ICommandList *pCommandList,
+                                nvrhi::IComputePipeline *pPipeline,
+                                std::initializer_list<nvrhi::IBindingSet *> sets,
+                                nvrhi::IBuffer *pIndirectBuffer,
+                                uint64_t offsetBytes,
+                                const uint32_t *pPushConstant = nullptr,
+                                uint32_t pushConstantSize = sizeof(uint32_t));
 
     // Retires the slot's twelve framebuffer sets. Used by the framebuffer re-create path and by
     // ReleaseTargets.
@@ -683,6 +694,7 @@ private:
     nvrhi::BindingLayoutHandle histogramFramebufferLayout;
     nvrhi::BindingLayoutHandle checkerboardFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareHdrFramebufferLayout;
+    nvrhi::BindingLayoutHandle prepareHdrIndirectLayout;
     nvrhi::BindingLayoutHandle glassBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle sssBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareFinalFramebufferLayout;
@@ -723,6 +735,8 @@ private:
     nvrhi::BufferHandle tonemappingBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle tonemappingUavSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle tonemappingSrvSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BufferHandle glassBlurIndirectBuffers[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle prepareHdrIndirectSets[MAX_FRAMES_IN_FLIGHT];
     uint32_t previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
 
     // The module-owned stand-ins: the real empty set, the 1x1x1 RGBA16F volumetric dummy with its

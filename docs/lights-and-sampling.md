@@ -32,13 +32,17 @@ stable while the light changes color, intensity, radius, or position. Use a new
 ID only when a different light replaces it.
 
 All ordinary light uploads are frame-scoped. A host with persistent game lights
-still re-uploads them each frame. Deferred uploads only change when they are
-committed:
+still re-uploads them each frame. Parallel host producers can record lights into
+up to `QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS` (`64`) isolated `thread_local`
+slots (`0 .. 63`, e.g., slot `0` on the owner/world thread and `1u + workerIdx`
+on worker threads) without mutex contention, then flush once before
+`qrDrawFrame`:
 
 ```c
-qrBeginDeferredLightUploads(instance, slot);
-/* worker producers call the ordinary qrUpload...Light functions */
+qrBeginDeferredLightUploads(instance, slot); /* slot in 0..63 */
+/* producer on that slot calls ordinary qrUpload...Light functions */
 qrEndDeferredLightUploads(instance);
+/* after joining workers: */
 qrFlushDeferredLightUploads(instance);
 ```
 

@@ -368,6 +368,7 @@ public:
     bool IsStaticBuiltAndGenerationCurrent() const;
 
     bool HasGlassInstances() const { return hasGlassInstances; }
+    bool HasSubsurfaceInstances(uint32_t frameIndex) const;
 
     struct DirtyDynamicAabb
     {

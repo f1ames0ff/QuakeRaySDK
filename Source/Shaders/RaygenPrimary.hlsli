@@ -1028,11 +1028,6 @@ void main()
         return;
     }
     const float2 inUV = getPixelUVWithJitter(regularPix);
-    /* This pass owns the traced particle stand-ins' layer, and this zero is its per-frame clear:
-       it runs before every early-out, so every regular pixel the composite can read is reset,
-       and the writes of q2BlendParticleProxies below accumulate on top. A pixel that leaves the
-       loop early keeps the zero, which is the composite's identity. */
-    framebufQ2ParticleLayer[regularPix] = (float4)0.0;
     const float3 cameraRayDir = getRayDir(inUV);
 
     if (framebufIsSky.Load(pix).r != 0)
@@ -1060,6 +1055,12 @@ void main()
             return;
         }
     }
+
+    /* This pass owns the traced particle stand-ins' layer, and this zero is its per-frame clear:
+       it runs after the sky/non-refl-refr early-outs (CmCheckerboard only reads it where abs(glass)
+       >= 4.0, which passes primaryNeedsReflRefr above), so every pixel the composite can read is
+       reset, and the writes of q2BlendParticleProxies below accumulate on top. */
+    framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
 
     ShHitInfo h;
     h.albedo                            = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix)).rgb;

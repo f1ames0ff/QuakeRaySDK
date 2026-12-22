@@ -3183,7 +3183,8 @@ bool NvrhiFrameSkeleton::AreGodRaysOptionalPassesReadyForParallel(uint32_t frame
     const bool submergedMurk = IsSubmergedLiquidMurkActive(rawUniform);
     if (godRaysPass != nullptr && godRaysPass->IsCreated() &&
         (sky.godRays.hasAabb || smokePuffs > 0u || submergedMurk) &&
-        !godRaysPass->IsReadyForParallel(frameIndex, sky.width, sky.height))
+        !godRaysPass->IsReadyForParallel(frameIndex, sky.width, sky.height,
+                                         GetPrimaryOccluderDepth(frameIndex)))
     {
         return false;
     }
@@ -5185,6 +5186,7 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.upscaledWidth = sky.upscaledWidth;
     composeInputs.upscaledHeight = sky.upscaledHeight;
     composeInputs.filterEnabled = filterEnabled;
+    composeInputs.sssBlurEnabled = (accelStructs == nullptr) || accelStructs->HasSubsurfaceInstances(frameIndex);
     composeInputs.glassBlurEnabled = ComputeGlassBlurEnabled(uniform, filterEnabled, accelStructs);
     composeInputs.pUniformBuffer = worldUniformBuffer.Get();
     composeInputs.postEffectParams = sky.postEffectParams;

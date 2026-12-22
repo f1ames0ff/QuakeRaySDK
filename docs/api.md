@@ -537,6 +537,9 @@ host-independent CPU libraries for character dismemberment and physics simulatio
     dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`), plus
     real-collider wireframe debug extraction (`QR_PhysicsCore_CollectDebugColliders`
     and `QR_PhysicsCore_BuildChunkDebugCollider`).
-  - Configure spatial scale and optional game-specific hit/sever/impulse policies
-    at initialization via `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without
-    coupling the SDK to host game rules.
+  - Configure spatial scale, optional game-specific hit/sever/impulse policies,
+    and optional external worker-pool hooks (`submit_job`, `get_max_concurrency`,
+    `job_user_data` — avoiding a duplicate Jolt thread pool when sharing the
+    host's task system) at initialization via
+    `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without coupling the SDK to
+    host game rules.

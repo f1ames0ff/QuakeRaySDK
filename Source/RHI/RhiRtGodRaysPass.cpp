@@ -1264,6 +1264,10 @@ bool RhiRtGodRaysPass::CreateBlurTargets(uint32_t width, uint32_t height)
     desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     desc.keepInitialState = true;
 
+    nvrhi::ITexture *pFallbackOccluder = occluderDepthFallback.Get();
+    const uint64_t fallbackHandle =
+        pFallbackOccluder != nullptr ? pFallbackOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer : 0u;
+
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         lightShaftBlurTextures[i] = rhi::createTexture(
@@ -1273,10 +1277,7 @@ bool RhiRtGodRaysPass::CreateBlurTargets(uint32_t width, uint32_t height)
             return false;
         }
 
-        nvrhi::ITexture *pOccluderDepth = occluderDepthFallback.Get();
-        const uint64_t occluderHandle =
-            pOccluderDepth != nullptr ? pOccluderDepth->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer : 0;
-        if (!RebuildBlurFilterSlotSets(i, pOccluderDepth, occluderHandle))
+        if (!RebuildBlurFilterSlotSets(i, pFallbackOccluder, fallbackHandle))
         {
             return false;
         }
@@ -2054,31 +2055,73 @@ void RhiRtGodRaysPass::ReleaseTargets()
 
     ReleaseLightShaftHistory();
 
+    for (nvrhi::ITexture *&texture : occluderDepthTextures)
+    {
+        texture = nullptr;
+    }
+    lightShaftVolumeTexture = nullptr;
+    lightShaftInjectionTexture = nullptr;
+    lightShaftVolumeSampler = nullptr;
+    lightShaftDepthBoundsTexture = nullptr;
+
     for (Target &target : targets)
     {
         ReleaseTarget(target);
     }
 }
 
-bool RhiRtGodRaysPass::IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const
+bool RhiRtGodRaysPass::AreTargetSetsReady(const Target &target, uint32_t width, uint32_t height)
 {
-    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || width == 0u || height == 0u)
-    {
-        return false;
-    }
-
-    const Target &target = targets[frameIndex];
     return target.width == width &&
            target.height == height &&
            target.traceFramebufferSet != nullptr &&
            target.filterFramebufferSet != nullptr &&
            target.accumFramebufferSet != nullptr &&
            target.blurFramebufferSet != nullptr &&
-           target.uniformSet != nullptr &&
+           target.uniformSet != nullptr;
+}
+
+bool RhiRtGodRaysPass::AreBlurSetsReadyForOccluder(uint32_t frameIndex,
+                                                   nvrhi::ITexture *pExpectedOccluder) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    nvrhi::ITexture *pOccluder =
+        pExpectedOccluder != nullptr ? pExpectedOccluder : occluderDepthFallback.Get();
+    if (pOccluder == nullptr)
+    {
+        return false;
+    }
+
+    const uint64_t occluderHandle =
+        pOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    return lightShaftBlurSets[frameIndex] != nullptr &&
+           lightShaftBlurVSets[frameIndex] != nullptr &&
+           lightShaftFilterSets[frameIndex] != nullptr &&
+           lightShaftFilterHalfSets[frameIndex] != nullptr &&
+           lightShaftBlurFilterOccluderTextures[frameIndex] == pOccluder &&
+           lightShaftBlurFilterOccluderHandles[frameIndex] == occluderHandle;
+}
+
+bool RhiRtGodRaysPass::IsReadyForParallel(uint32_t frameIndex,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          nvrhi::ITexture *pExpectedOccluder) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || width == 0u || height == 0u)
+    {
+        return false;
+    }
+
+    return AreTargetSetsReady(targets[frameIndex], width, height) &&
            lightShaftHistoryTextures[frameIndex] != nullptr &&
            lightShaftHistoryWidth == width &&
            lightShaftHistoryHeight == height &&
-           lightShaftHistoryCleared;
+           lightShaftHistoryCleared &&
+           AreBlurSetsReadyForOccluder(frameIndex, pExpectedOccluder);
 }
 
 void RhiRtGodRaysPass::ReleaseFramebufferSets(Target &target)

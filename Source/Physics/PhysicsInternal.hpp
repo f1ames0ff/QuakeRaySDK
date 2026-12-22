@@ -22,7 +22,9 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Core/FixedSizeFreeList.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/JobSystemWithBarrier.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Geometry/AABox.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
@@ -73,8 +75,8 @@ struct PhysicsWorldState
 	float                              meters_per_unit = QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
 	float                              units_per_meter = 1.0f / QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
 	std::unique_ptr<JPH::TempAllocatorImpl> temp_allocator;
-	std::unique_ptr<JPH::JobSystemThreadPool> job_system;
-	std::unique_ptr<JPH::PhysicsSystem> physics_system;
+	std::unique_ptr<JPH::JobSystem>         job_system;
+	std::unique_ptr<JPH::PhysicsSystem>     physics_system;
 	JPH::BodyID                        world_body_id;
 	double                             time_accum = 0.0;
 };

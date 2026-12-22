@@ -287,6 +287,7 @@ private:
     nvrhi::TextureHandle fallbackHiZTex;
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
+    nvrhi::SamplerHandle ssdoLinearSampler;
 
     nvrhi::TextureHandle screenRadianceHistory[2];
     nvrhi::TextureHandle hiZDepth;

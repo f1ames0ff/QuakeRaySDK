@@ -19,6 +19,8 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #include "ShaderCommonHLSLFunc.hlsli"
 
+[[vk::binding(0, 2)]] RWStructuredBuffer<uint> glassBlurDispatchArgs;
+
 float3 blendEmissionDelta( const float3 baseColor, const float3 layer, const float3 scale, const uint mode )
 {
     if( mode == 0u )
@@ -129,7 +131,7 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
 
 #include "GlassLayers.hlsli"
 
-float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out float outPureSceneLum )
+float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out float outPureSceneLum, out float outGlassAlpha )
 {
     const int2   cbPix              = getCheckerboardPix( pix );
     const float4 godRays            = framebufGodRaysFiltered_Sampled.Load( int3( pix, 0 ) );
@@ -162,6 +164,7 @@ float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out flo
     const float  glass    = globalUniform.coreQ2RTX != 0
         ? framebufQ2GlassFilter_Sampled.Load( int3( cbPix, 0 ) ).a
         : 0.0;
+    outGlassAlpha         = glass;
 
     if( globalUniform.coreQ2RTX != 0 )
     {
@@ -260,11 +263,24 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     }
     bool hasScreenEmis = false;
     float pureSceneLum = 0.0;
-    float3 color = sampleGlassBackground( pix, hasScreenEmis, pureSceneLum );
+    float glassAlpha = 0.0;
+    float3 color = sampleGlassBackground( pix, hasScreenEmis, pureSceneLum, glassAlpha );
     if( any( isnan( color ) ) || any( isinf( color ) ) )
     {
         color = (float3)0.0;
         pureSceneLum = 0.0;
     }
     framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), hasScreenEmis ? -1.0 : pureSceneLum );
+
+    const bool needsGlassBlur =
+        (globalUniform.coreQ2RTX != 0) &&
+        ((globalUniform.glassBlur != 0u)
+             ? (abs(glassAlpha) >= 1.0)
+             : (abs(glassAlpha) >= 4.02 && abs(glassAlpha) <= 5.01));
+    if( needsGlassBlur && glassBlurDispatchArgs[0] == 0u )
+    {
+        const uint gx =
+            (uint(globalUniform.renderWidth) + COMPUTE_COMPOSE_GROUP_SIZE_X - 1u) / COMPUTE_COMPOSE_GROUP_SIZE_X;
+        InterlockedMax(glassBlurDispatchArgs[0], gx);
+    }
 }

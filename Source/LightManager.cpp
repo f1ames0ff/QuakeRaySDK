@@ -1813,6 +1813,7 @@ void qray::LightManager::SetGridReachOverrides(const uint64_t *pUids, const floa
 }
 
 uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId);
+uint32_t QuantizePowerForGridHash(float power);
 bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash);
 bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed);
 
@@ -2425,7 +2426,7 @@ uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
     {
         hash = Fnv1aMixBytes(hash, pSources[i].originReach, sizeof(pSources[i].originReach));
         hash = Fnv1aMixPod(hash, pSources[i].radius);
-        hash = Fnv1aMixPod(hash, pSources[i].power);
+        hash = Fnv1aMixPod(hash, qray::QuantizePowerForGridHash(pSources[i].power));
         hash = Fnv1aMixPod(hash, pSources[i].lightIndex);
         hash = Fnv1aMixPod(hash, pSources[i].pad);
         if (pObbs != nullptr)

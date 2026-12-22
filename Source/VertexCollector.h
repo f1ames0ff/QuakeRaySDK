@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -174,6 +175,10 @@ public:
 
     bool AreGeometriesEmpty(VertexCollectorFilterTypeFlags flags) const;
     bool AreGeometriesEmpty(VertexCollectorFilterTypeFlagBits type) const;
+    bool HasSubsurfaceGeometries() const
+    {
+        return hasSubsurfaceGeometries.load(std::memory_order_relaxed);
+    }
 
 
     void InsertVertexPreprocessBeginBarrier(VkCommandBuffer cmd);
@@ -303,6 +308,7 @@ private:
     rgl::unordered_map<uint64_t, LiquidWaveGeomSlotMeta> liquidWaveGeomSlots;
     rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;
     uint64_t nonMovableGeneration = 0;
+    std::atomic<bool> hasSubsurfaceGeometries{ false };
 };
 
 }

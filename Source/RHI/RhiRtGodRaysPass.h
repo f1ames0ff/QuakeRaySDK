@@ -357,7 +357,10 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
-    bool IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const;
+    bool IsReadyForParallel(uint32_t frameIndex,
+                            uint32_t width,
+                            uint32_t height,
+                            nvrhi::ITexture *pExpectedOccluder = nullptr) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {
@@ -535,6 +538,8 @@ private:
     bool CreateBlurTargets(uint32_t width, uint32_t height);
     bool RebuildBlurFilterSlotSets(uint32_t slot, nvrhi::ITexture *pOccluderDepth, uint64_t occluderHandle);
     bool EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
+    bool AreBlurSetsReadyForOccluder(uint32_t frameIndex, nvrhi::ITexture *pExpectedOccluder) const;
+    static bool AreTargetSetsReady(const Target &target, uint32_t width, uint32_t height);
     void EnsureOccluderDepthFallbackCleared(nvrhi::ICommandList *pCommandList);
     void ReleaseLightShaftHistory();
     bool CreateLightShaftFallbackTextures();
