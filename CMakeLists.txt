@@ -1777,6 +1777,7 @@ install(FILES
     docs/README.md
     docs/agent-integration-guide.md
     docs/api.md
+    docs/concurrency.md
     docs/editor-parity.md
     docs/gpu-context.md
     docs/host-driver-contract.md

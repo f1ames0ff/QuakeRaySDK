@@ -126,7 +126,8 @@ owner for the explicit acquire. Join every producer before `qrDrawFrame`; the
 acquire may still be running and is joined inside `qrDrawFrame` at the present
 boundary. Keep the instance and window alive for the worker call.
 Upload-lane and dynamic-shape calls are diagnostics or tuning, not a general
-thread-safety promise.
+thread-safety promise. See [concurrency.md](concurrency.md) for the consolidated
+host threading, deferred-light, and upload-order determinism contract.
 
 ### State lifetime
 

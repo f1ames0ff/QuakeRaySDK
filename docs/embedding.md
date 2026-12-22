@@ -164,6 +164,8 @@ follow each producer call's ordering and synchronization rules. The SDK owns
 the swapchain and acquired image, while the host owns the task graph, producer
 lifetimes and the producer join. Use one explicit-acquire caller per frame; the
 SDK's acquire gate makes a later `qrDrawFrame` join idempotently at present.
+See [concurrency.md](concurrency.md) for the full host threading, deferred-light,
+and upload-ordering matrix.
 
 The original single-threaded sequence remains compatible:
 
