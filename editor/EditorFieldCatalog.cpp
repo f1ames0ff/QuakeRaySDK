@@ -820,7 +820,6 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "entity_fx.enabled", "Enabled", "Enable or disable this entity/event binding." },
     { "entity_fx.live_sync", "Live Sync (PlayLevel)", "Keep the editor connected to Play Level and live-save qray.effects.yaml." },
     { "entity_fx.auto_save", "Auto-Save Live", "Automatically write qray.effects.yaml 150ms after an edit during Play Level." },
-    { "entity_fx.preview_model", "Preview Model", "Model asset displayed in the 3D viewport preview." },
     { "entity_fx.preview_light", "Preview Light", "Show the viewport preview fill light." },
     { "entity_fx.preview_autorotate", "Auto-Rotate", "Slowly rotate the preview model." },
     { "entity_fx.name", "Binding Name", "Display name of this entity effect binding." },

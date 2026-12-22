@@ -1432,30 +1432,8 @@ void EditorApp::DrawEntityFxCatalogSection()
 void EditorApp::DrawEntityFxPreviewSection()
 {
     EditorGuiSectionHeader("Model & Motion Preview",
-                           "Display the bound model in the 3D viewport and preview trails, "
-                           "smoke, distortion and light flashes live.");
-    int32_t chosenModel = m_selectedModelCatalog;
-    EditorGuiComboModel mdlModel{
-        int32_t(m_modelCatalog.size()),
-        [this](int32_t idx) {
-            static std::string s;
-            s = m_modelCatalog[size_t(idx)].path;
-            return s.c_str();
-        },
-    };
-    if (EditorGuiComboFiltered("entity_fx.preview_model", &chosenModel, mdlModel, { false, true }) &&
-        chosenModel != m_selectedModelCatalog)
-    {
-        SelectPreviewModel(chosenModel);
-        if (m_entityFx.selectedBinding >= 0 &&
-            size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
-        {
-            m_entityFx.bindings[size_t(m_entityFx.selectedBinding)].previewModel =
-                m_previewModelPath;
-            MarkEntityFxEdited(true);
-        }
-    }
-
+                           "Preview trails, smoke, distortion and light flashes live on the "
+                           "bound model in the 3D viewport.");
     if (IsModelPreviewActive())
     {
         if (m_previewModel.frames.size() > 1)
@@ -1527,7 +1505,6 @@ void EditorApp::DrawEntityFxBindingMatchFields(qray::fx::EffectBinding &b, bool 
     {
         edited |= EditorGuiTextInput("entity_fx.event_filter", b.eventFilter, 64u);
     }
-    edited |= EditorGuiTextInput("entity_fx.preview_model", b.previewModel, 128u);
     edited |= EditorGuiCheckbox("entity_fx.hide_original", &b.hideOriginal);
     if (b.hideOriginal)
     {
@@ -1564,18 +1541,20 @@ void EditorApp::DrawEntityFxBindingInspector()
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Focus Model") && !b.previewModel.empty())
+    const std::string focusModel = ResolveEntityFxWantedModelPath({});
+    if (ImGui::Button("Focus Model") && !focusModel.empty())
     {
-        EnsureEntityFxPreviewModel(b.previewModel);
+        EnsureEntityFxPreviewModel(focusModel);
         ResetPreviewView();
     }
 
     if (edited)
     {
         MarkEntityFxEdited(true);
-        if (!b.previewModel.empty())
+        const std::string wantedModel = ResolveEntityFxWantedModelPath({});
+        if (!wantedModel.empty())
         {
-            EnsureEntityFxPreviewModel(b.previewModel);
+            EnsureEntityFxPreviewModel(wantedModel);
         }
     }
 }
