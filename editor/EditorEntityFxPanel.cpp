@@ -1201,13 +1201,14 @@ void EditorApp::DrawEffectsEntityFxTab()
         ImGui::SameLine();
         EditorGuiCheckbox("entity_fx.auto_save", &m_entityFx.autoSaveLive);
     }
-    if (ImGui::Button("Reload YAML"))
+    if (EditorGuiIconButton("fx_reload", EditorGuiIcon::Reload, 0u, "Reload qray.effects.yaml"))
     {
         LoadEffectsSession();
         Notify("reloaded qray.effects.yaml");
     }
     ImGui::SameLine();
-    if (ImGui::Button("Save Now"))
+    if (EditorGuiIconButton("fx_save", EditorGuiIcon::Save, IM_COL32(130, 224, 155, 255),
+                            "Save qray.effects.yaml"))
     {
         if (SaveEffectsSession())
         {
@@ -1326,7 +1327,9 @@ void EditorApp::DrawEntityFxCatalogToolbar()
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(m_entityFx.selectedBinding < 0);
-    if (ImGui::Button("Copy Binding"))
+    if (EditorGuiIconButton("fx_copy_binding", EditorGuiIcon::Copy,
+                            m_entityFx.selectedBinding >= 0 ? 0u : IM_COL32(110, 118, 128, 255),
+                            "Copy Binding", true))
     {
         m_entityFx.bindingClipboard = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
         m_entityFx.hasBindingClipboard = true;
@@ -1334,7 +1337,9 @@ void EditorApp::DrawEntityFxCatalogToolbar()
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!m_entityFx.hasBindingClipboard);
-    if (ImGui::Button("Paste Binding"))
+    if (EditorGuiIconButton("fx_paste_binding", EditorGuiIcon::Paste,
+                            m_entityFx.hasBindingClipboard ? 0u : IM_COL32(110, 118, 128, 255),
+                            "Paste Binding", true))
     {
         qray::fx::EffectBinding pasted = m_entityFx.bindingClipboard;
         pasted.name = UniqueBindingName(m_entityFx.bindings, pasted.name + "_copy");
@@ -1463,12 +1468,14 @@ void EditorApp::DrawEntityFxPreviewSection()
     ImGui::SliderFloat("Auto-Pulse (s)", &m_entityFx.autoPulseInterval, 0.0f, 4.0f,
                        "%.2f s (0=off)");
 
-    if (ImGui::Button("Trigger Event / Impact (Space)"))
+    if (EditorGuiIconButton("fx_trigger_event", EditorGuiIcon::TriggerEvent,
+                            IM_COL32(255, 206, 92, 255), "Trigger Event / Impact (Space)"))
     {
         TriggerEntityFxPreviewEvent();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Clear Particles"))
+    if (EditorGuiIconButton("fx_clear_particles", EditorGuiIcon::Clear,
+                            IM_COL32(215, 224, 236, 255), "Clear Particles"))
     {
         m_entityFx.previewRuntime.Reset();
         m_entityFx.previewHasPrevOrigin = false;
@@ -1682,14 +1689,20 @@ void EditorApp::DrawEntityFxSlotToolbar(std::vector<qray::fx::EffectSlot> &slots
 {
     struct AddBtn
     {
-        const char *label;
+        const char *id;
+        const char *tooltip;
+        EditorGuiIcon icon;
         qray::fx::EffectSlotType type;
     };
     static constexpr AddBtn kAdds[] = {
-        { "+ GPU", qray::fx::EffectSlotType::GpuParticles },
-        { "+ Smoke", qray::fx::EffectSlotType::VolumetricSmoke },
-        { "+ Distortion", qray::fx::EffectSlotType::Distortion },
-        { "+ Light", qray::fx::EffectSlotType::LightFlash },
+        { "add_gpu", "Add GPU Particles", EditorGuiIcon::GpuParticles,
+          qray::fx::EffectSlotType::GpuParticles },
+        { "add_smoke", "Add Volumetric Smoke", EditorGuiIcon::VolumetricSmoke,
+          qray::fx::EffectSlotType::VolumetricSmoke },
+        { "add_distortion", "Add Distortion", EditorGuiIcon::Distortion,
+          qray::fx::EffectSlotType::Distortion },
+        { "add_light", "Add Light Flash", EditorGuiIcon::LightFlash,
+          qray::fx::EffectSlotType::LightFlash },
     };
     for (size_t i = 0; i < 4; ++i)
     {
@@ -1697,7 +1710,8 @@ void EditorApp::DrawEntityFxSlotToolbar(std::vector<qray::fx::EffectSlot> &slots
         {
             ImGui::SameLine();
         }
-        if (ImGui::Button(kAdds[i].label))
+        if (EditorGuiIconButton(kAdds[i].id, kAdds[i].icon,
+                                SlotTypeAccent(kAdds[i].type, true), kAdds[i].tooltip))
         {
             slots.push_back(qray::fx::MakeDefaultEffectSlot(kAdds[i].type));
             selectedSlot = int32_t(slots.size()) - 1;
@@ -1750,36 +1764,58 @@ void EditorApp::DrawEntityFxSlotActions(std::vector<qray::fx::EffectSlot> &slots
                                         int32_t &selectedSlot, size_t slotIndex,
                                         int32_t &deleteSlot, bool &ioEdited)
 {
-    if (ImGui::SmallButton("Up") && slotIndex > 0)
+    const uint32_t activeCol = IM_COL32(215, 224, 236, 255);
+    const uint32_t disabledCol = IM_COL32(110, 118, 128, 255);
+
+    const bool canUp = slotIndex > 0;
+    ImGui::BeginDisabled(!canUp);
+    if (EditorGuiIconButton("slot_up", EditorGuiIcon::MoveUp, canUp ? activeCol : disabledCol,
+                            "Move slot up", true))
     {
         std::swap(slots[slotIndex], slots[slotIndex - 1]);
         selectedSlot = int32_t(slotIndex - 1);
         ioEdited = true;
     }
+    ImGui::EndDisabled();
+
     ImGui::SameLine();
-    if (ImGui::SmallButton("Down") && slotIndex + 1 < slots.size())
+    const bool canDown = slotIndex + 1 < slots.size();
+    ImGui::BeginDisabled(!canDown);
+    if (EditorGuiIconButton("slot_down", EditorGuiIcon::MoveDown,
+                            canDown ? activeCol : disabledCol, "Move slot down", true))
     {
         std::swap(slots[slotIndex], slots[slotIndex + 1]);
         selectedSlot = int32_t(slotIndex + 1);
         ioEdited = true;
     }
+    ImGui::EndDisabled();
+
     ImGui::SameLine();
-    if (ImGui::SmallButton("Copy") && slots.size() < 32u)
+    const bool canCopy = slots.size() < 32u;
+    ImGui::BeginDisabled(!canCopy);
+    if (EditorGuiIconButton("slot_copy", EditorGuiIcon::Copy, canCopy ? activeCol : disabledCol,
+                            "Copy slot", true))
     {
         m_entityFx.slotClipboard = slots[slotIndex];
         m_entityFx.hasSlotClipboard = true;
     }
+    ImGui::EndDisabled();
+
     ImGui::SameLine();
-    ImGui::BeginDisabled(!m_entityFx.hasSlotClipboard || slots.size() >= 32u);
-    if (ImGui::SmallButton("Paste"))
+    const bool canPaste = m_entityFx.hasSlotClipboard && slots.size() < 32u;
+    ImGui::BeginDisabled(!canPaste);
+    if (EditorGuiIconButton("slot_paste", EditorGuiIcon::Paste,
+                            canPaste ? activeCol : disabledCol, "Paste slot", true))
     {
         slots.push_back(m_entityFx.slotClipboard);
         selectedSlot = int32_t(slots.size()) - 1;
         ioEdited = true;
     }
     ImGui::EndDisabled();
+
     ImGui::SameLine();
-    if (ImGui::SmallButton("Delete"))
+    if (EditorGuiIconButton("slot_delete", EditorGuiIcon::Delete,
+                            IM_COL32(238, 118, 118, 255), "Delete slot"))
     {
         deleteSlot = int32_t(slotIndex);
     }

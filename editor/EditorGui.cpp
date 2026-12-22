@@ -43,6 +43,15 @@ constexpr const char *kFaTrash = "\xEF\x87\xB8";
 constexpr const char *kFaEyedropper = "\xEF\x87\xBB";
 constexpr const char *kFaDrawPolygon = "\xEF\x97\xAE";
 constexpr const char *kFaPaintbrush = "\xEF\x87\xBC";
+constexpr const char *kFaWandSparkles = "\xEF\x9C\xAB";
+constexpr const char *kFaSmog = "\xEF\x9D\x9F";
+constexpr const char *kFaWaveSquare = "\xEF\xA0\xBE";
+constexpr const char *kFaLightbulb = "\xEF\x83\xAB";
+constexpr const char *kFaArrowUp = "\xEF\x81\xA2";
+constexpr const char *kFaArrowDown = "\xEF\x81\xA3";
+constexpr const char *kFaFolderOpen = "\xEF\x81\xBC";
+constexpr const char *kFaFloppyDisk = "\xEF\x83\x87";
+constexpr const char *kFaBolt = "\xEF\x83\xA7";
 
 float Scaled(float px)
 {
@@ -1023,6 +1032,40 @@ uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool
 
     ImGui::PopID();
     return actions;
+}
+
+bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor,
+                         const char *tooltip, bool allowWhenDisabled)
+{
+    struct IconGlyphPair
+    {
+        const char *glyph;
+        const char *fallback;
+    };
+    static constexpr IconGlyphPair kGlyphs[] = {
+        { kFaWandSparkles, "G" }, // GpuParticles
+        { kFaSmog, "S" },         // VolumetricSmoke
+        { kFaWaveSquare, "D" },   // Distortion
+        { kFaLightbulb, "L" },    // LightFlash
+        { kFaArrowUp, "^" },      // MoveUp
+        { kFaArrowDown, "v" },    // MoveDown
+        { kFaCopy, "C" },         // Copy
+        { kFaPaste, "V" },        // Paste
+        { kFaTrash, "X" },        // Delete
+        { kFaFolderOpen, "O" },   // Reload
+        { kFaFloppyDisk, "W" },   // Save
+        { kFaBolt, "!" },         // TriggerEvent
+        { kFaRotateLeft, "R" },   // Clear
+    };
+    const size_t idx = size_t(icon);
+    const IconGlyphPair pair =
+        idx < (sizeof(kGlyphs) / sizeof(kGlyphs[0])) ? kGlyphs[idx] : IconGlyphPair{ "?", "?" };
+    const float s = EditorGuiIconButtonSize();
+    const ImVec4 col = textColor != 0u ? ImGui::ColorConvertU32ToFloat4(textColor)
+                                       : ColorU8(215, 224, 236);
+    const std::string suffix = std::string("##") + (id != nullptr ? id : "icon");
+    return IconButton(pair.glyph, pair.fallback, suffix.c_str(), ImVec2(s, s), col, tooltip,
+                      allowWhenDisabled);
 }
 
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd)

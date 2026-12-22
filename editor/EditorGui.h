@@ -118,6 +118,29 @@ bool EditorGuiResetButton(const char *id, bool changed, const char *tooltip = nu
 // Draws Copy / Paste / Remove FontAwesome icon buttons right-aligned on the current line.
 uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool canRemove);
 
+// Semantic icon kinds backed by FontAwesome Solid (with ASCII fallbacks for headless tests).
+enum class EditorGuiIcon : uint8_t
+{
+    GpuParticles = 0,
+    VolumetricSmoke,
+    Distortion,
+    LightFlash,
+    MoveUp,
+    MoveDown,
+    Copy,
+    Paste,
+    Delete,
+    Reload,
+    Save,
+    TriggerEvent,
+    Clear,
+};
+
+// Draws a square FontAwesome icon button using EditorGuiIconButtonSize() and an ASCII fallback.
+// Pass textColor = 0 to use the default active icon color.
+bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor = 0u,
+                         const char *tooltip = nullptr, bool allowWhenDisabled = false);
+
 // Draws Add Color (eyedropper), Add Mask (polygon), and Add Brush (paintbrush) FontAwesome icon
 // buttons on the current line. Returns 0 (Color), 1 (Polygon), 2 (Brush), or -1 if none clicked.
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd);
