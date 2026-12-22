@@ -123,6 +123,10 @@ bool EditorGuiResetButton(const char *id, bool changed, const char *tooltip = nu
 // Draws Copy / Paste / Remove FontAwesome icon buttons right-aligned on the current line.
 uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool canRemove);
 
+// Draws a red danger action button with a FontAwesome trash icon and text label.
+bool EditorGuiDangerTrashButton(const char *label, const char *id, const char *tooltip = nullptr,
+                                bool enabled = true);
+
 // Draws Add Color (eyedropper), Add Mask (polygon), and Add Brush (paintbrush) FontAwesome icon
 // buttons on the current line. Returns 0 (Color), 1 (Polygon), 2 (Brush), or -1 if none clicked.
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd);

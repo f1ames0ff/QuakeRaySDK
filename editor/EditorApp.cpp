@@ -939,7 +939,10 @@ bool LoadNextEditorScene(const std::string &path, const EditorAssetSource &asset
                          bool multiplayerMode, const uint8_t *palette, EditorScene &outScene,
                          std::string &error)
 {
-    const EditorSceneLoadOptions options{ &assets, multiplayerMode };
+    EditorSceneLoadOptions options;
+    options.assets = &assets;
+    options.multiplayer = multiplayerMode;
+    options.parseBspLights = true;
     std::error_code ec;
     bool ok = false;
 
@@ -5841,6 +5844,35 @@ void EditorApp::RemoveSelectedLights()
     PrintMessage(msg.c_str(), this);
 }
 
+void EditorApp::RemoveAllMapLights()
+{
+    const size_t beforeCount = m_scene.lights.size();
+    m_scene.lights.erase(
+        std::remove_if(m_scene.lights.begin(), m_scene.lights.end(),
+                       [](const EditorLight &light) { return light.emitterUniqueID == 0; }),
+        m_scene.lights.end());
+    const size_t removedMapLights = beforeCount - m_scene.lights.size();
+    if (removedMapLights == 0)
+    {
+        PrintMessage("remove all: no map entity lights to remove", this);
+        return;
+    }
+
+    FinishGizmoDrag(false);
+    FinishLightGrab(false);
+    ClearLightSelection();
+    ReapplyGeneratedLights();
+    m_customPlacing = false;
+    m_customCloning = -1;
+    m_hoverLight = -1;
+    m_hoverCustomLight = -1;
+
+    const std::string msg = "removed " + std::to_string(removedMapLights) + " map light" +
+                            (removedMapLights == 1 ? "" : "s");
+    PrintMessage(msg.c_str(), this);
+    Notify(msg);
+}
+
 void EditorApp::RemoveSelectedCustomLight()
 {
     if (m_selectedCustomLights.size() > 1)
@@ -10649,7 +10681,8 @@ std::vector<EditorLevelLight> EditorApp::LevelLights() const
 
 bool EditorApp::ShouldWriteEmptyLightsBlock() const
 {
-    return m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
+    return m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights ||
+           !m_scene.bspLights.empty();
 }
 
 EditorLevelSky EditorApp::LevelSky() const
@@ -11295,16 +11328,6 @@ void EditorApp::LoadGameConfigGlobals()
     char message[128];
     std::snprintf(message, sizeof(message), "config: %d global values applied", applied);
     PrintMessage(message, this);
-
-    // The lighting model decides whether a light entity is a light source at all, so say which one
-    // the file asked for: a viewport that ignores it looks lit when the game's frame is not.
-    if (!m_scene.lights.empty() && m_settings.truelight > 0.0f && !m_scene.usesExternalLightingModel)
-    {
-        std::snprintf(message, sizeof(message),
-                      "lights: materials lighting (rt_truelight %.1f), %d map lights not uploaded",
-                      double(m_settings.truelight), int(m_scene.lights.size()));
-        PrintMessage(message, this);
-    }
 }
 
 void EditorApp::AdoptSkyScope(const EditorLevelDocument::ReadResult &read)
@@ -11910,7 +11933,8 @@ void EditorApp::DiscardSession()
     m_baselineSurfaceState = EditorSurfaceLevelState{};
     if (m_sceneLoaded)
     {
-        m_scene.lights.clear();
+        EnsureBspLightsExtracted();
+        m_scene.lights = m_scene.bspLights;
     }
     m_settings = m_baselineSettings;
     m_sun = m_baselineSun;
@@ -12039,7 +12063,15 @@ void EditorApp::ResetSession()
     ClearSurfaceSelection();
     m_surfacesChanged = false;
     m_baselineSurfaceState = EditorSurfaceLevelState{};
-    m_scene.lights.clear();
+    if (m_sceneLoaded)
+    {
+        EnsureBspLightsExtracted();
+        m_scene.lights = m_scene.bspLights;
+    }
+    else
+    {
+        m_scene.lights.clear();
+    }
 
     LoadMaterialsSession();
     LoadDismemberSession();

@@ -3013,6 +3013,18 @@ void DrawGenerateLightsFromMapButton(int32_t &regenPrompt, uint64_t &loggedRegen
     }
 }
 
+size_t CountMapEntityLights(const std::vector<EditorLight> &lights)
+{
+    return size_t(std::count_if(lights.begin(), lights.end(),
+                                [](const EditorLight &light) { return light.emitterUniqueID == 0; }));
+}
+
+bool DrawRemoveAllMapLightsButton(bool enabled)
+{
+    return EditorGuiDangerTrashButton("Remove all map lights", "remove_all_map_lights",
+                                      "Remove all map dlight sources from this level.", enabled);
+}
+
 } // namespace
 
 void EditorApp::ApplyBaselineCapture()
@@ -8049,8 +8061,8 @@ void DrawEntityLightSummary(const std::vector<EditorLight> &lights, int32_t sele
     }
     else
     {
-        ImGui::TextWrapped("No map lights generated. Click 'Generate lights from map' to parse "
-                           "BSP light sources, or add lights in the Custom tab.");
+        ImGui::TextWrapped("No map lights active. Click 'Generate lights from map' to restore "
+                           "map light sources, or add lights in the Custom tab.");
     }
     ImGui::Spacing();
     const int32_t liveCount = hasEntityLights ? int32_t(lights.size()) : 0;
@@ -9584,6 +9596,13 @@ void EditorApp::DrawLightEditorEntityTab()
         return;
     }
 
+    if (DrawRemoveAllMapLightsButton(CountMapEntityLights(m_scene.lights) > 0u))
+    {
+        RemoveAllMapLights();
+        return;
+    }
+    ImGui::Spacing();
+
     if (!DrawEntityLightFilterAndSelector())
     {
         return;
@@ -9714,6 +9733,11 @@ void EditorApp::DrawLightEditorGlobalTab()
     ImGui::Separator();
     ImGui::Spacing();
     DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
+    ImGui::Spacing();
+    if (DrawRemoveAllMapLightsButton(CountMapEntityLights(m_scene.lights) > 0u))
+    {
+        RemoveAllMapLights();
+    }
     ImGui::Spacing();
 }
 
