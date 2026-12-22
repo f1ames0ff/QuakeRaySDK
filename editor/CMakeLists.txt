@@ -43,10 +43,12 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorFieldCatalog.cpp
     EditorFxWidgets.cpp
     EditorGui.cpp
+    EditorOverlayPanel.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
     EditorPanels.cpp
     EditorParticlePanel.cpp
+    EditorPhysicsDebug.cpp
     EditorPhysicsPanel.cpp
     EditorParticles.cpp
     EditorMaterial.cpp
@@ -67,13 +69,13 @@ set(QR_EDITOR_COMMON_SOURCES
 if(WIN32)
     add_executable(quakerayeditor WIN32 ${QR_EDITOR_COMMON_SOURCES} EditorPlatformWin32.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui user32 gdi32 shell32 advapi32 winhttp)
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember qray::profiler_overlay quakerayeditor_imgui user32 gdi32 shell32 advapi32 winhttp)
 else()
     find_package(X11 REQUIRED)
     find_package(Threads REQUIRED)
     add_executable(quakerayeditor ${QR_EDITOR_COMMON_SOURCES} EditorPlatformX11.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_XLIB)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember qray::profiler_overlay quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
     set_target_properties(quakerayeditor PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN")
@@ -81,6 +83,10 @@ endif()
 
 if(QR_EDITOR_ADAPTER_SOURCES)
     target_sources(quakerayeditor PRIVATE ${QR_EDITOR_ADAPTER_SOURCES})
+endif()
+if(TARGET qray_physics)
+    target_link_libraries(quakerayeditor PRIVATE qray::physics)
+    target_compile_definitions(quakerayeditor PRIVATE QR_EDITOR_HAS_JOLT_PHYSICS=1)
 endif()
 
 target_compile_features(quakerayeditor PRIVATE cxx_std_20)
@@ -190,6 +196,7 @@ if(QR_BUILD_TESTS)
         EditorMaterial.cpp
         EditorOverlayPipeline.cpp
         EditorParticles.cpp
+        EditorPhysicsDebug.cpp
         EditorSceneRuntime.cpp
         EditorSession.cpp
         EditorSettings.cpp
@@ -215,6 +222,10 @@ if(QR_BUILD_TESTS)
     else()
         target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::dismember quakerayeditor_imgui Threads::Threads ${CMAKE_DL_LIBS})
     endif()
+    if(TARGET qray_physics)
+        target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::physics)
+        target_compile_definitions(qray_editor_multiselect_tests PRIVATE QR_EDITOR_HAS_JOLT_PHYSICS=1)
+    endif()
     if(TARGET quakeray_ai_worker)
         add_dependencies(qray_editor_multiselect_tests quakeray_ai_worker)
         add_custom_command(TARGET qray_editor_multiselect_tests POST_BUILD
@@ -224,6 +235,25 @@ if(QR_BUILD_TESTS)
             VERBATIM)
     endif()
     add_test(NAME qray_editor_multiselect_tests COMMAND qray_editor_multiselect_tests)
+
+    if(WIN32)
+        add_executable(qray_editor_platform_tests
+            EditorPlatformTests.cpp
+            EditorPlatformWin32.cpp)
+        target_compile_definitions(qray_editor_platform_tests PRIVATE QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_editor_platform_tests PRIVATE user32 gdi32 shell32 advapi32)
+    else()
+        add_executable(qray_editor_platform_tests
+            EditorPlatformTests.cpp
+            EditorPlatformX11.cpp)
+        target_compile_definitions(qray_editor_platform_tests PRIVATE QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_editor_platform_tests PRIVATE X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    target_compile_features(qray_editor_platform_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_editor_platform_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Include")
+    add_test(NAME qray_editor_platform_tests COMMAND qray_editor_platform_tests)
 endif()
 
 set(QR_EDITOR_BLUE_NOISE_FILE "")

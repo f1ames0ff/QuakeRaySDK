@@ -256,21 +256,27 @@ float3 getWaterNormalEnhanced(
     }
 
     const bool sideFlowsDown = isWaterfall || (verticality > 0.35);
+    const float3 activeW = float3(
+        tw.x > 0.02 ? tw.x : 0.0,
+        tw.y > 0.02 ? tw.y : 0.0,
+        tw.z > 0.02 ? tw.z : 0.0);
+    const float activeSum = activeW.x + activeW.y + activeW.z;
+    const float3 nw = (activeSum > 1e-5) ? (activeW / activeSum) : tw;
     float3 worldPerturb = (float3)0.0;
-    if (tw.x > 0.005)
+    if (nw.x > 0.0)
     {
         const float2 pX = sampleWaterWavePlane(float2(py, -pz), uvScale, baseSpeed, stretch, derivU, sideFlowsDown);
-        worldPerturb += tw.x * (axisY * pX.x - worldUp * pX.y);
+        worldPerturb += nw.x * (axisY * pX.x - worldUp * pX.y);
     }
-    if (tw.y > 0.005)
+    if (nw.y > 0.0)
     {
         const float2 pY = sampleWaterWavePlane(float2(px, -pz), uvScale, baseSpeed, stretch, derivU, sideFlowsDown);
-        worldPerturb += tw.y * (axisX * pY.x - worldUp * pY.y);
+        worldPerturb += nw.y * (axisX * pY.x - worldUp * pY.y);
     }
-    if (tw.z > 0.005)
+    if (nw.z > 0.0)
     {
         const float2 pZ = sampleWaterWavePlane(float2(px, py), uvScale, baseSpeed, 1.0, derivU, false);
-        worldPerturb += tw.z * (axisX * pZ.x + axisY * pZ.y);
+        worldPerturb += nw.z * (axisX * pZ.x + axisY * pZ.y);
     }
 
     worldPerturb -= orientedGeomN * dot(worldPerturb, orientedGeomN);
@@ -389,22 +395,26 @@ float computeWaterEdgeProximity(
     const float depthMax = isWaterfall ? (maxD * 0.55) : (maxD * 0.85);
     const float dBack = max(traceClearance(probeOrigin, -trueTriN, depthMax + lift, solidMask) - lift, 0.0);
     float normDist = saturate(dBack / max(depthMax, 1e-3));
+    if (normDist <= 0.08)
+    {
+        return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
+    }
 
     const float flowDownMax = isWaterfall ? (maxD * 1.45) : maxD;
-    const float3 dirDown = isWaterfall ? flowDir : safeNormalize(flowDir - orientedGeomN * 0.12);
-    const float3 dirUp = isWaterfall ? -flowDir : safeNormalize(-flowDir - orientedGeomN * 0.12);
-    const float3 dirRight = isWaterfall ? flowRight : safeNormalize(flowRight - orientedGeomN * 0.12);
-    const float3 dirLeft = isWaterfall ? -flowRight : safeNormalize(-flowRight - orientedGeomN * 0.12);
+    const float3 probeDirs[4] = {
+        isWaterfall ? flowDir : safeNormalize(flowDir - orientedGeomN * 0.12),
+        isWaterfall ? -flowDir : safeNormalize(-flowDir - orientedGeomN * 0.12),
+        isWaterfall ? flowRight : safeNormalize(flowRight - orientedGeomN * 0.12),
+        isWaterfall ? -flowRight : safeNormalize(-flowRight - orientedGeomN * 0.12),
+    };
+    const float probeMaxDs[4] = { flowDownMax, maxD, maxD, maxD };
 
-    const float dDown = traceClearance(probeOrigin, dirDown, flowDownMax, solidMask);
-    const float dUp = traceClearance(probeOrigin, dirUp, maxD, solidMask);
-    const float dRight = traceClearance(probeOrigin, dirRight, maxD, solidMask);
-    const float dLeft = traceClearance(probeOrigin, dirLeft, maxD, solidMask);
-
-    normDist = min(normDist, saturate(dDown / max(flowDownMax, 1e-3)));
-    normDist = min(normDist, saturate(dUp / maxD));
-    normDist = min(normDist, saturate(dRight / maxD));
-    normDist = min(normDist, saturate(dLeft / maxD));
+    [loop]
+    for (int p = 0; p < 4; p++)
+    {
+        const float dProbe = traceClearance(probeOrigin, probeDirs[p], probeMaxDs[p], solidMask);
+        normDist = min(normDist, saturate(dProbe / max(probeMaxDs[p], 1e-3)));
+    }
 
     return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
 }

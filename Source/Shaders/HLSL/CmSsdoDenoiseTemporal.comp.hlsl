@@ -42,6 +42,7 @@ struct SsdoDenoisePush
 
 [[vk::binding(16, DESC_SET_SSDO_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outSsdoHistory;
 [[vk::binding(17, DESC_SET_SSDO_DENOISE), vk::image_format("rg16f")]]   RWTexture2D<float2> g_outSsdoMeta;
+[[vk::binding(18, DESC_SET_SSDO_DENOISE)]] SamplerState g_ssdoLinearSampler;
 
 groupshared uint2 s_raw[10][10];
 groupshared float s_depth[10][10];
@@ -77,27 +78,62 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
 
     const int2 tileOrigin = int2(groupID.xy) * 8 - int2(1, 1);
     const int2 maxReg = max(int2(width - 1, height - 1), int2(0, 0));
+    const uint cLx = groupThreadID.x + 1u;
+    const uint cLy = groupThreadID.y + 1u;
+    float4 surfPosEnc = (float4)0.0;
+    float4 centerMotion = (float4)0.0;
     if (width > 0 && height > 0)
     {
-        for (uint idx = groupIndex; idx < 100u; idx += 64u)
+        const int2 cReg = clamp(int2(dispatchThreadID.xy), int2(0, 0), maxReg);
+        const int2 cCb = getCheckerboardPix(cReg);
+        const bool cTraced = (isRegularPixOdd(cReg) == activeField);
+        const float cDepth = g_ssdoViewDepth.Load(int3(cCb, 0)).r;
+        const uint cNorm = g_ssdoNormal.Load(int3(cCb, 0)).r;
+        centerMotion = g_ssdoMotion.Load(int3(cCb, 0));
+        surfPosEnc = g_ssdoSurfacePosition.Load(int3(cCb, 0));
+        const float cPom = max(centerMotion.w, 0.0);
+        const bool cFp = (asuint(surfPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+        s_raw[cLy][cLx] = cTraced
+            ? ssdoPackHalf4(g_ssdoRaw.Load(int3(cReg.x >> 1, cReg.y, 0)))
+            : uint2(0u, 0u);
+        s_depth[cLy][cLx] = cDepth;
+        s_norm[cLy][cLx] = cNorm;
+        s_pom_fp[cLy][cLx] = cFp ? -(cPom + 1.0) : cPom;
+
+        if (groupIndex < 36u)
         {
-            const uint lx = idx % 10u;
-            const uint ly = idx / 10u;
+            uint lx;
+            uint ly;
+            if (groupIndex < 10u)
+            {
+                lx = groupIndex;
+                ly = 0u;
+            }
+            else if (groupIndex < 20u)
+            {
+                lx = groupIndex - 10u;
+                ly = 9u;
+            }
+            else if (groupIndex < 28u)
+            {
+                lx = 0u;
+                ly = groupIndex - 19u;
+            }
+            else
+            {
+                lx = 9u;
+                ly = groupIndex - 27u;
+            }
             const int2 lReg = clamp(tileOrigin + int2(int(lx), int(ly)), int2(0, 0), maxReg);
-            const bool isHalo = (lx == 0u || lx == 9u || ly == 0u || ly == 9u);
-            const bool lTraced = (isRegularPixOdd(lReg) == activeField);
-            if (!isHalo || lTraced)
+            if (isRegularPixOdd(lReg) == activeField)
             {
                 const int2 lCb = getCheckerboardPix(lReg);
                 const float lDepth = g_ssdoViewDepth.Load(int3(lCb, 0)).r;
                 const uint lNorm = g_ssdoNormal.Load(int3(lCb, 0)).r;
                 const float lPom = max(g_ssdoMotion.Load(int3(lCb, 0)).w, 0.0);
                 const float lSurfW = g_ssdoSurfacePosition.Load(int3(lCb, 0)).w;
-                const uint2 lRaw = lTraced
-                    ? ssdoPackHalf4(g_ssdoRaw.Load(int3(lReg.x >> 1, lReg.y, 0)))
-                    : uint2(0u, 0u);
                 const bool lFp = (asuint(lSurfW) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-                s_raw[ly][lx] = lRaw;
+                s_raw[ly][lx] = ssdoPackHalf4(g_ssdoRaw.Load(int3(lReg.x >> 1, lReg.y, 0)));
                 s_depth[ly][lx] = lDepth;
                 s_norm[ly][lx] = lNorm;
                 s_pom_fp[ly][lx] = lFp ? -(lPom + 1.0) : lPom;
@@ -113,8 +149,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     }
 
     const int2 cbPix = getCheckerboardPix(regPix);
-    const uint cLx = groupThreadID.x + 1u;
-    const uint cLy = groupThreadID.y + 1u;
     const float depthCurr = s_depth[cLy][cLx];
     const float3 surfNorm = decodeNormal(s_norm[cLy][cLx]);
     const bool skipSsdo = (g_ssdoIsSky.Load(int3(cbPix, 0)).r != 0u) ||
@@ -127,14 +161,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         return;
     }
 
-    const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
     const uint surfFlags = asuint(surfPosEnc.w);
     const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
     const bool isMovable = (surfFlags & SURFACE_FLAG_MOVABLE) != 0u;
     const bool isMovingEntity = isDynamic || isMovable;
     const float centerPomEnc = s_pom_fp[cLy][cLx];
     const bool isFirstPerson = (centerPomEnc < 0.0);
-    const float4 centerMotion = g_ssdoMotion.Load(int3(cbPix, 0));
     const float centerPomDist = isFirstPerson ? (-centerPomEnc - 1.0) : centerPomEnc;
 
     const bool centerTraced = (isRegularPixOdd(regPix) == activeField);
@@ -267,6 +299,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
             (nearPrevIsFirstPerson == isFirstPerson) &&
             (nearPDist < maxPDist);
 
+        const bool allInBounds =
+            (posLd.x >= 0.0 && posLd.y >= 0.0 && int(posLd.x) + 1 < width && int(posLd.y) + 1 < height);
+        uint validMask = 0u;
         [unroll]
         for (int i = 0; i < 4; i++)
         {
@@ -286,30 +321,51 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
                 (dPrev > 0.0 && dPrev <= globalUniform.rayLength) &&
                 (distD < maxDistD) &&
                 (dot(surfGeoNorm, gNormP) > minGeoDot);
-            if (!depthAndNormOk)
+            if (depthAndNormOk)
             {
-                continue;
+                validMask |= (1u << uint(i));
             }
+        }
 
-            bool valid = nearPlaneAndFlagsOk;
-            if (!valid)
+        if (allInBounds && nearPlaneAndFlagsOk && validMask == 0xFu)
+        {
+            const float2 prevUv = posPrev / float2(float(width), float(height));
+            histAccum = g_ssdoPrevHistory.SampleLevel(g_ssdoLinearSampler, prevUv, 0.0);
+            histLenAccum = g_ssdoPrevMeta.SampleLevel(g_ssdoLinearSampler, prevUv, 0.0).x;
+            wAccum = 1.0;
+        }
+        else
+        {
+            [unroll]
+            for (int i = 0; i < 4; i++)
             {
-                const float4 posPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0));
-                const uint prevFlags = asuint(posPrevEnc.w);
-                const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-                const bool prevIsMovable = (prevFlags & SURFACE_FLAG_MOVABLE) != 0u;
-                const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-                const float pDist = abs(dot(expectedPosPrev - posPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
-                valid = (prevIsDynamic == isDynamic) &&
-                        (prevIsMovable == isMovable) &&
-                        (prevIsFirstPerson == isFirstPerson) &&
-                        (pDist < maxPDist);
-            }
-            if (valid)
-            {
-                histAccum += g_ssdoPrevHistory.Load(int3(p, 0)) * w;
-                histLenAccum += g_ssdoPrevMeta.Load(int3(p, 0)).x * w;
-                wAccum += w;
+                if ((validMask & (1u << uint(i))) == 0u)
+                {
+                    continue;
+                }
+                const float w = bWeights[i];
+                const int2 p = int2(posLd) + off[i];
+                bool valid = nearPlaneAndFlagsOk;
+                if (!valid)
+                {
+                    const int2 pCb = getCheckerboardPix(p);
+                    const float4 posPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0));
+                    const uint prevFlags = asuint(posPrevEnc.w);
+                    const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                    const bool prevIsMovable = (prevFlags & SURFACE_FLAG_MOVABLE) != 0u;
+                    const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    const float pDist = abs(dot(expectedPosPrev - posPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
+                    valid = (prevIsDynamic == isDynamic) &&
+                            (prevIsMovable == isMovable) &&
+                            (prevIsFirstPerson == isFirstPerson) &&
+                            (pDist < maxPDist);
+                }
+                if (valid)
+                {
+                    histAccum += g_ssdoPrevHistory.Load(int3(p, 0)) * w;
+                    histLenAccum += g_ssdoPrevMeta.Load(int3(p, 0)).x * w;
+                    wAccum += w;
+                }
             }
         }
 

@@ -79,33 +79,45 @@ Surface q2DirectFetchMinimalSurface(const int2 pix, out float outMetallic)
     return s;
 }
 
-Q2RestirShadeParams q2DirectPixelShadeParams(const int2 pix, const Surface surf)
+Q2RestirShadeParams q2DirectPixelShadeParams(const int2 pix, const Surface surf,
+                                            const bool allowBackFace)
 {
     const float metallic = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x;
-    return q2MakeRestirShadeParams(surf, metallic, surf.toViewerDir, surf.cluster);
+    return q2MakeRestirShadeParamsFull(surf, metallic, surf.toViewerDir, surf.cluster,
+                                       allowBackFace);
+}
+
+bool q2DirectUsesSampleSeed(const uint lightIndex)
+{
+    if (q2RestirIsSun(lightIndex))
+    {
+        return false;
+    }
+
+    const uint lightType = lightSources[lightIndex].lightType;
+    return lightType == LIGHT_TYPE_TEXTURED_AREA || lightType == LIGHT_TYPE_DTAL_GROUP;
 }
 
 // The light sample this pixel shades for 'lightIndex' (the sun's disk point for the directional
 // slot). Deterministic per pixel and frame: both dispatches draw the same point.
-LightSample q2DirectLightSample(const uint lightIndex, const Surface surf, const uint seed,
-                                out float memberPdf)
+LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, const Surface surf,
+                                const uint pixelSeed, out float memberPdf)
 {
     memberPdf = 1.0;
 
     if (q2RestirIsSun(lightIndex))
     {
         const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
-        const float2 sunRnd = rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99;
+        const float2 sunRnd = rnd16_2(pixelSeed, Q2_RNG_SUN_DISK) * 0.99;
         return sampleDirectionalLight(sun, surf.position, sunRnd);
     }
 
-    const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT);
-    const float2 memberRnd = float2(
-        rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER),
-        rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + 1u));
-    LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
-    q2ApplyDirectLightSolidAngleCap(lightIndex, light);
-    return light;
+    const ShLightEncoded encoded = lightSources[lightIndex];
+    const uint effectiveSeed =
+        (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA || encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+            ? q2RestirExpandSeed16(sampleSeed16)
+            : pixelSeed;
+    return sampleLightDirectRis(encoded, surf.position, effectiveSeed, 0u, memberPdf);
 }
 
 // Whether a shadow ray toward the sample is needed at all: the same front-face test
@@ -131,24 +143,13 @@ float3 q2DirectTraceLight(const Surface surf, const LightSample light, const uin
 float traceScreenContactShadow(
     const int2 cbPix,
     const uint instCustomIndex,
+    const float3 currGeoNorm,
     const float3 lightDir,
     const float lightDist)
 {
     if (globalUniform.ssdoParams.x <= 0.5 ||
-        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
-    {
-        return 1.0;
-    }
-
-    const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
-    const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
-    if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
-    {
-        return 1.0;
-    }
-
-    const float3 currGeoNorm = texelFetchNormalGeometry(cbPix);
-    if (dot(currGeoNorm, lightDir) <= 0.02)
+        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u ||
+        dot(currGeoNorm, lightDir) <= 0.02)
     {
         return 1.0;
     }
@@ -156,6 +157,13 @@ float traceScreenContactShadow(
     const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.30, 0.03, 0.16);
     const float marchLen = min(maxContactLen, lightDist * 0.85);
     if (marchLen <= 0.004)
+    {
+        return 1.0;
+    }
+
+    const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
+    const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
+    if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
     {
         return 1.0;
     }

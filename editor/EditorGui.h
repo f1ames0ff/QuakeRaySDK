@@ -43,6 +43,7 @@ struct EditorGuiRowOpts
     bool mixed = false;
     uint8_t mixedAxisMask = 0;
     uint8_t *editedAxisMask = nullptr;
+    bool logarithmic = false;
 };
 
 // Action flags returned by EditorGuiBlockActions / EditorGuiHeaderActions.
@@ -54,11 +55,12 @@ enum EditorGuiBlockAction : uint32_t
     kEditorGuiActionRemove = 1 << 2,
 };
 
-// Callback interface for searchable filtered combos (label lookup + optional display badge).
+// Callback interface for searchable filtered combos and lists (label lookup + optional fast filter text).
 struct EditorGuiComboModel
 {
     int32_t count = 0;
     std::function<const char *(int32_t)> labelAt;
+    std::function<const char *(int32_t)> filterTextAt;
 };
 
 // Applies the dark translucent QuakeRay visual theme and scales metrics for HiDPI displays.
@@ -69,6 +71,9 @@ float EditorGuiScale();
 
 // Returns the DPI-scaled square size for icon action buttons matching widget frame height.
 float EditorGuiIconButtonSize();
+
+// Draws a DPI-scaled square icon button with a vector camera glyph (for viewport screenshots).
+bool EditorGuiCameraButton(const char *id, const char *tooltip = nullptr, bool enabled = true);
 
 // Computes a button width guaranteed to fit `label` with symmetric horizontal padding.
 float EditorGuiFitButtonWidth(const char *label, float minUnscaledWidth = 0.0f);
@@ -148,6 +153,10 @@ const char *EditorGuiIconGlyph(EditorGuiIcon icon);
 bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor = 0u,
                          const char *tooltip = nullptr, bool allowWhenDisabled = false);
 
+// Draws a red danger action button with a FontAwesome trash icon and text label.
+bool EditorGuiDangerTrashButton(const char *label, const char *id, const char *tooltip = nullptr,
+                                bool enabled = true);
+
 // Draws Add Color (eyedropper), Add Mask (polygon), and Add Brush (paintbrush) FontAwesome icon
 // buttons on the current line. Returns 0 (Color), 1 (Polygon), 2 (Brush), or -1 if none clicked.
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd);
@@ -158,6 +167,10 @@ bool EditorGuiCheckbox(const char *id, bool *value, const EditorGuiRowOpts &opts
 // Draws a two-column float slider row keyed by field catalog ID, with optional reset icon on the right.
 bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxVal,
                           const EditorGuiRowOpts &opts = {});
+
+// Draws the unified logarithmic Light Power slider (0..100, "%.2f") shared by all local
+// light sources (map entity dlights, custom lights, emitter overrides, and area-light materials).
+bool EditorGuiLightPowerSlider(const char *id, float *power, const EditorGuiRowOpts &opts = {});
 
 // Draws a two-column integer slider row keyed by field catalog ID, with optional reset icon on the right.
 bool EditorGuiSliderInt(const char *id, int32_t *value, int32_t minVal, int32_t maxVal,
@@ -170,6 +183,11 @@ bool EditorGuiCombo(const char *id, int32_t *selected, const char *const *items,
 // Draws a two-column searchable combo popup row keyed by field catalog ID, backed by `model`.
 bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
                             const EditorGuiRowOpts &opts = {});
+
+// Draws a searchable, virtually-scrolled clickable list box keyed by field catalog ID,
+// sized vertically to fit at least `minVisibleItems` rows.
+bool EditorGuiListFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
+                           int32_t minVisibleItems = 10, const EditorGuiRowOpts &opts = {});
 
 // Draws a two-column single-line text input row keyed by field catalog ID, with optional reset icon.
 bool EditorGuiTextInput(const char *id, std::string &text, size_t maxLength = 256,
@@ -225,3 +243,32 @@ int32_t EditorGuiDialogCentered(const char *id, const char *title, const char *m
 int32_t EditorGuiDialogVertical(const char *id, const char *title, const char *subtitle,
                                 const char *const *buttons, const char *const *descriptions,
                                 int32_t buttonCount);
+
+// Rolling-window FPS and frame-time tracker for the always-visible editor menu bar counter.
+struct EditorFpsCounter
+{
+    double accumSeconds = 0.0;
+    uint32_t accumFrames = 0;
+    float fps = 0.0f;
+    float frameTimeMs = 0.0f;
+    bool hasSample = false;
+
+    void Reset();
+    void Sample(double deltaSeconds);
+    std::string FormatMenuBarText() const;
+};
+
+// Resolved horizontal coordinates of the right-aligned menu-bar status and fixed FPS slot.
+struct EditorMenuBarStatusLayout
+{
+    float statusX = 0.0f;
+    float statusWidth = 0.0f;
+    float fpsX = 0.0f;
+    float fpsWidth = 0.0f;
+    bool drewStatus = false;
+};
+
+// Draws the right-aligned Mod/Level status and a fixed-width FPS slot inside an active ImGui
+// main menu bar so changing FPS digits never shift the status text horizontally.
+EditorMenuBarStatusLayout EditorGuiDrawMenuBarStatus(const char *statusText, bool dirty,
+                                                     const EditorFpsCounter &fpsCounter);

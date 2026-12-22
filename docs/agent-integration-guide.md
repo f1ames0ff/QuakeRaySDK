@@ -1,317 +1,126 @@
 # QuakeRaySDK Integration Guide for Agents
 
-> **See also:** [AGENTS.md](../AGENTS.md) | [docs/README.md](README.md) | [embedding.md](embedding.md) | [host-contract.md](host-contract.md) | [host-driver-contract.md](host-driver-contract.md) | [gpu-context.md](gpu-context.md) | [spatial-contract.md](spatial-contract.md)
+> **See also:** [AGENTS.md](../AGENTS.md) | [docs/README.md](README.md) | [examples/README.md](examples/README.md) | [host-feature-matrix.md](host-feature-matrix.md) | [embedding.md](embedding.md) | [api.md](api.md) | [spatial-contract.md](spatial-contract.md) | [host-contract.md](host-contract.md) | [gpu-context.md](gpu-context.md)
 
-This document is the end-to-end engineering playbook distilled from integrating `QuakeRaySDK` across classic and modern id Tech / GoldSrc engine families (id Tech 1 / Quake, id Tech 2 / Quake II, GoldSrc / Half-Life, id Tech 3 / Quake III Arena, Return to Castle Wolfenstein, Jedi Knight, id Tech 4 / Doom 3, and custom hosts), together with standalone `quakerayeditor` format adapters. Read it completely before modifying `QuakeRaySDK` or wiring a host engine.
+This playbook is the master router and execution protocol for integrating or auditing `QuakeRaySDK` (`0.94.0`, `QR_API_VERSION 1.12.0000`) in any host engine (Quake / id Tech 1, Quake II / id Tech 2, Half-Life / GoldSrc, Quake III / id Tech 3, RtCW / Jedi Knight, Doom 3 / id Tech 4, or custom C/C++20 engines).
+
+**Single Source of Truth Rule:** Every concrete API signature, struct field requirement, copy-paste code snippet, forbidden shortcut, and audit table lives in the **12 feature checklists under [`docs/features/`](features/build-packaging-and-assets.md)**. Do not rely on memory or guess partial integrations — execute strictly checklist by checklist.
 
 ---
 
-## Architecture, Strict Responsibility Boundaries & Single Shared Scene Pipeline
+## 1. Mandatory Agent Execution Protocol (Read First!)
 
-`QuakeRaySDK` is a source-level Vulkan/NVRHI ray-tracing renderer plus a reusable, engine-neutral scene runtime and authoring shell (`editor/`). It intentionally excludes game-specific map/model/shader parsers, engine VFS implementations, and gameplay simulation.
+Whether you are integrating `QuakeRaySDK` from scratch, adding a subsystem, or auditing an existing host port, follow these 5 steps without skipping any row:
 
-Crucially, **both `quakerayeditor` and the host game runtime renderer (`renderer_qray`) MUST run through one single shared static scene pipeline (`EditorSceneRuntime`) and one single host format adapter (`EditorFormatAdapter`)**. Never implement parallel BSP loaders, material bakers, DTAL builders, light-cluster uploaders, YAML session readers, or sky/overlay pipelines separately for the editor and the game!
+1. **Identify the Integration Mode (`Mode A` vs `Mode B`):**
+   - **Mode A (Pure C ABI / C++20 Scene Host):** Host calls `Include/qray/qray.h` (and optionally `host_contract.h` / `gpu_context.h`) directly without `quakerayeditor`. `ED-01`..`ED-11` and `BLD-07` are `N/A`.
+   - **Mode B (Shared `EditorSceneRuntime` + `EditorFormatAdapter` Host):** Both standalone `quakerayeditor` and the game runtime compile the **exact same 12 UI-free `editor/*.cpp` modules** and **one single host `EditorFormatAdapter`**. Never build parallel BSP, YAML, PBR-bake, DTAL, or sky loaders in the host!
+2. **Walk All 12 Checklists in Bring-Up Order:**
+   - Open each file in Section 2 below and inspect **Section 3 (Implementation Matrix)**, **Section 4 (Copy-Paste Minimal Wiring Snippets)**, and **Section 5 (Forbidden Shortcuts & No-Op Fields)**.
+3. **Inspect Every Game & Expansion Module in the Repository:**
+   - If the target repository contains expansion or multiplayer modules alongside the base game (for example Doom 3 `neo/game` **and** `neo/d3xp`, RtCW SP **and** MP, Quake `id1` + `hipnotic` / `rogue`), every gameplay hook (`PHYS-*`, `LIQ-*`, `FX-*`, `LGT-*`) **must** be wired across **all** modules. Wiring only `neo/game` while leaving `neo/d3xp` untouched is an automatic `PARTIAL` (never `PASS`).
+4. **Zero-Tolerance Rule Against Stubs:**
+   - Never mark a row `PASS` if a function call exists with placeholder zeros (`weapon_class = 0`, `allow_dismember = 0`, `prev_entity_mat12 == curr_entity_mat12`, `occlusion = 0.0f`, sequential `0..N` per-frame light `uniqueID`s, zero-initialized `smokeLook`, `#ifndef _WIN32` around `AMD_FSR4`, or undrained `QR_PhysicsCore_Pop*` queues). Mark it `STUB` or `PARTIAL` and fix it.
+5. **Cite Exact `file:line` Evidence:**
+   - Fill out **Section 7 (Agent Audit Template)** of each implicated checklist (or the master scorecard in [host-feature-matrix.md](host-feature-matrix.md)) with exact `path/to/file.cpp:123` citations for every `PASS`.
+
+---
+
+## 2. Master SDK Feature Directory (12 Checklists in Bring-Up Order)
+
+| Order | Checklist File | IDs | SDK Targets & Headers | What It Covers |
+|---|---|---|---|---|
+| **1** | [features/build-packaging-and-assets.md](features/build-packaging-and-assets.md) | `BLD-01`..`BLD-08` | `CMakeLists.txt`, `editor/CMakeLists.txt`, NVRHI patch | Patched NVRHI (`c_MaxBindingLayouts = 16`), CMake ordering, `QR_STATIC`, `.spv`/BlueNoise/WaterNormal/font/HRTF/FFX/`quakeray_ai_worker`/`.qrig` staging |
+| **2** | [features/core-rendering-and-world.md](features/core-rendering-and-world.md) | `CORE-01`..`CORE-12` | `qray::renderer` (`qray.h`, `host_contract.h`, `gpu_context.h`) | Non-GL window, mandatory `QrInstanceCreateInfo` fields, `QrSpatialConvention`, `QrStartFrameInfo` fallback/suspend, static world, `*1..*N` movers & `qrUpdateGeometryTexCoords`, viewmodels, `SWAPCHAIN` UI, portals, upload lanes, `qrSetGpuFrameHooks`, teardown |
+| **3** | [features/materials-and-optics.md](features/materials-and-optics.md) | `MAT-01`..`MAT-10` | `qray::renderer` + `editor/` (`qray.h`, `EditorMaterial.h`, `EditorOverlayPipeline.h`) | sRGB albedo vs linear RME/normal, `layerBlendingTypes`, dielectric gloss vs mirror, cutout RGB dilation, `animMap`/video, Relief POM `Normal.a`, water/caustics, glass, SSS, `force_rasterize`, `Unmatte`/`Screen` overlays |
+| **4** | [features/lighting-and-gi.md](features/lighting-and-gi.md) | `LGT-01`..`LGT-14` | `qray::renderer` (+ `EditorDtalPipeline.h`) (`qray.h`) | `QrDrawFrameIlluminationParams` null-vs-zero contract, frame-stable light `uniqueID`s, sun, spherical/spot lights (radian half-angles), DTAL, LightGrid, ReSTIR + Adaptive ReSTIR, WRC, LightVolume, FinalGather, SSDO, Froxels, `skyVis` (`<= 8191`), lightstyles |
+| **5** | [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) | `SKY-01`..`SKY-08` | `qray::renderer` (`qray.h`) | `allowGeometryWithSkyFlag`, `QR_GEOMETRY_VISIBILITY_TYPE_SKY` (incl. `SURF_NODRAW` sky portals), cubemap/raster/procedural Sky Phase 1 & 2, seamless cosmic backdrop, planets, 3D cloud shadows, god rays (`0..4`), metric fog (`1/m` & `m`) |
+| **6** | [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) | `FX-01`..`FX-10` | `qray::renderer` (`qray.h`, `level_effects.h`, `sprite_effects.h`) | Traced vs raster routing, `qrUploadDecal`, decals-before-explosions order, HDR sprite hygiene, WRC-lit particles (`smokeLook`), volumetric `SMOKE`, GPU bursts/emitters, vector fields, `qrSetMediumVolumes`, `qray::fx::Runtime` (`SubmitSmoke` + `CollectGpu`) |
+| **7** | [features/liquids-stains-and-postfx.md](features/liquids-stains-and-postfx.md) | `LIQ-01`..`LIQ-10` | `qray::renderer` (`qray.h`, `effects_policy.h`) | Persistent surface stains (`stainObjectId`, wet reflections), liquid splashes & 128-tile wave ripples, submerged camera media & underwater murk, `ScreenLiquids`, world distortions, full `effects_policy.h` (`Q2RTX` default, sliders, legacy exposure migration), post-FX |
+| **8** | [features/upscaling-hdr-and-readback.md](features/upscaling-hdr-and-readback.md) | `UPS-01`..`UPS-06` | `qray::renderer` (`qray.h`, `effects_policy.h`) | Dynamic Win+Linux `qrIsRenderUpscaleTechniqueAvailable` (FSR 3 / FSR 4 / DLSS), Frame Generation VSync pacing, HDR swapchain & menu helpers, UAF-safe non-blocking async screenshot readback, path-traversal sanitization |
+| **9** | [features/spatial-audio.md](features/spatial-audio.md) | `AUD-01`..`AUD-10` | `qray::audio` (`audio_device.h`, `audio_acoustics.h`, `audio_efx.h`) | Pre-device `qrAudioConfigureLocalHrtfPath`, `quakeray-neutral.mhr`, `BSinc24`, `AL_METERS_PER_UNIT` override, 13-ray Z-up room probe + `sky_fraction`, every-frame `underwater`, bidirectional wall occlusion, `across_water`, class dry/wet mixing |
+| **10** | [features/physics-and-dismemberment.md](features/physics-and-dismemberment.md) | `PHYS-00`..`PHYS-13` | `qray::dismember` + `qray::physics` (`physics.h`, `rig*.h`, `dismember_preset.h`, `mesh_cut.h`) | Offline `qrig_baker` / MD5 rigs, `QR_PhysicsCore_InitEx` callbacks, water/glass world mesh exclusion, kinematic door crushing, 3-way kill planner, pre-death live pose + inertia, severed meat caps, frozen chunks, post-death `ApplyHitRay`/`ApplyExplosionEx`, wall-pinning, liquids, expansions |
+| **11** | [features/editor-runtime-and-adapter.md](features/editor-runtime-and-adapter.md) | `ED-01`..`ED-11` | `editor/` 12 shared modules + host `EditorFormatAdapter` (`EditorSceneRuntime.h`, `Scene.h`) | Zero-duplication shared compilation, live VFS callbacks, `extraMapExtensions`, `populateMaterialDefaults` & deferred GPU pool (`PR #7`), all 5 YAML session files (`NONE` clear round-trips), surface/overlay groups, `Play Level` VRAM release, per-map AI worker |
+| **12** | [features/diagnostics-and-profiling.md](features/diagnostics-and-profiling.md) | `PROF-01`..`PROF-10` | `qray::renderer` + `qray::profiler_overlay` (`profiler.h`, `profiler_overlay.h`) | Canonical scopes (`frame`, `wait`, `qrDrawFrame`), unified ms budgets, `enableCpuProfiling = qrProfilerFrameCaptured()`, lock-free worker merge, async transactions, 6-tab Dear ImGui overlay, subsystem counters, `# rt_stats_dump_start` CSV/benchmark recorder |
+
+---
+
+## 3. Architecture Boundaries: `Mode A` vs `Mode B` & Where Changes Belong
 
 ```text
-+-------------------------------------------------------------------------+
-| Host Engine Repository (e.g. id Tech 2 / GoldSrc / id Tech 3 / Tech 4)  |
-|                                                                         |
-|  1. Single Game Format Adapter (host renderer/editor/ folder)           |
-|     - <Game>EditorAdapter.*, <Game>Bsp.*, <Game>Shader.*, <Game>Model.* |
-|     - Compiled into quakerayeditor (QR_EDITOR_ADAPTER_SOURCES)          |
-|       AND compiled into renderer_qray (identical static parsing)        |
-|                                                                         |
-|  2. Thin Runtime Dynamics Layer (host qray_host.cpp)                    |
-|     - Hooks live engine VFS via EditorAssetSource::SetVfsCallbacks      |
-|     - Calls EditorSceneRuntime for ALL static world / authored state    |
-|     - Layers ONLY runtime dynamics on top:                              |
-|       * Dynamic models / characters + ResolveDynamicMaterial            |
-|       * Moving inline brush submodels (*1..*N as dynamic world-space    |
-|         geometry with per-vertex nudged clusters, or STATIC_MOVABLE)    |
-|       * Dynamic mesh DTAL via BuildEditorDynamicMeshAreaLights          |
-|       * Sprites, beams, decals, smoke, dlights                          |
-|         (EditorClusterLightUploadExtras)                                |
-|       * 2D HUD / console / menu quads (SWAPCHAIN)                       |
-+------------------------------------+------------------------------------+
-                                     |  Calls EditorSceneRuntime & links qray::renderer
-                                     v
-+-------------------------------------------------------------------------+
-| QuakeRaySDK (submodule at e.g. code/quakeraysdk)                        |
-|                                                                         |
-|  - editor/ Shared Scene Pipeline Layer (NO UI dependencies):            |
-|      EditorSceneRuntime.{h,cpp}  | EditorDtalPipeline.{h,cpp}           |
-|      EditorOverlayPipeline.{h,cpp} | EditorSession.{h,cpp}              |
-|      EditorMaterial.{h,cpp}      | EditorSettings.{h,cpp}               |
-|      EditorDecorations.{h,cpp}   | EditorParticles.{h,cpp}              |
-|      EditorSpatial.{h,cpp}       | EditorLightSelection.{h,cpp}         |
-|      Scene.{h,cpp}               | Assets.{h,cpp} (+ EditorAssetVfsCallbacks)|
-|  - editor/ UI Shell: EditorApp, EditorPanels, EditorGui, EditorViewport |
-|      (uses the exact same EditorSceneRuntime via m_runtime)             |
-|  - Include/qray/{qray.h,host_contract.h,gpu_context.h} + Source/ RT core|
-+-------------------------------------------------------------------------+
++--------------------------------------------------------------------------------+
+| Host Engine Repository (Quake / Q2 / GoldSrc / Q3 / RtCW / Doom 3 / Custom)    |
+|                                                                                |
+|  [Mode B Only] Single Game Format Adapter (<Game>EditorAdapter.*)              |
+|    - Compiled into BOTH quakerayeditor AND host runtime renderer               |
+|    - Decodes native maps (.bsp / .proc), shaders (.shader / .mtr), archives    |
+|      (.pak / .pk3 / .pk4 / .wad), models (.mdl / .md2 / .md3 / .md5mesh),      |
+|      and populates defaultNormal/Height/GlossTexture + extraMapExtensions      |
+|                                                                                |
+|  [Mode A & Mode B] Host Runtime Layer                                          |
+|    - Window/QrInstance, VFS bridge (SetVfsCallbacks in Mode B)                 |
+|    - Moving *1..*N brushes, CPU-skinned/morph dynamic models, viewmodels       |
+|    - Gameplay dlights (stable uniqueID >= 0x4000000000000000ull), combat FX    |
+|    - 2D SWAPCHAIN UI, async screenshots, qray::audio, qray::physics,           |
+|      and qray::profiler + qray::profiler_overlay                               |
++---------------------------------------+----------------------------------------+
+                                        |
+                                        v
++--------------------------------------------------------------------------------+
+| QuakeRaySDK Submodule (Zero Game-Specific Hacks!)                              |
+|  - Source/ & Include/qray/*.h : Vulkan/NVRHI RT renderer, id Tech 8 GPU GI,    |
+|    effects_policy.h, level_effects.h, sprite_effects.h, profiler, audio, Jolt  |
+|  - editor/ (12 UI-free shared runtime modules + EditorApp UI shell)            |
++--------------------------------------------------------------------------------+
 ```
 
-### Decision Matrix: Where Does a Change Belong?
-
-| Change Description | Target Repository | Why |
+| Change Type | Target Location | Hard Rule |
 |---|---|---|
-| Ray-tracing pipeline, denoiser, NVRHI pass, public `qray.h` C ABI | **QuakeRaySDK** (`Source/`, `Include/`) | Core SDK responsibility. |
-| Static world upload, material overrides/bakes, DTAL clipping/building, light cluster uploads, world overlays, sky/sun upload, `qray.materials.yaml`/`qray.lights.yaml`/`qray.models.yaml` semantics, meter conversion (`EditorDrawFrame`), generic `quakerayeditor` UI/gizmos | **QuakeRaySDK** (`editor/` shared runtime or UI shell) | Shared once by BOTH `quakerayeditor` and the runtime host renderer so visual output is 1-to-1 by construction. |
-| Game-specific BSP/portal/shader/material/model/archive parsing (`IBSP` v38/v46/v47, `BSP30`, `.proc`, `.shader`, `.wal`, `.wad`, `.md2`/`.md3`/`.mdl`/`.mdc`/`.mds`/`.md5mesh`, `.skin`, `.pk3`/`.kpf`), plus `EditorFormatAdapter` registration | **Host Engine Repo** (single adapter) | Game format knowledge never leaks into `QuakeRaySDK`, and sharing one adapter prevents editor/runtime drift. |
-| Host VFS callbacks (`SetVfsCallbacks`), live entity/model transforms, moving brush submodels (`*1..*N`), weapon/explosion `dlights`, particles, decals, 2D HUD | **Host Engine Repo** (`qray_host.cpp`) | Specific to runtime game simulation and client frames. |
-| Parallel host-side static BSP/material/DTAL/light/sky pipeline duplicating `EditorSceneRuntime`, or hardcoded game filters (`flame.mdl flame2.mdl`) in `QuakeRaySDK/editor/` | **Rejected everywhere** | Causes silent visual divergence between editor and game and doubles maintenance cost. |
+| RT passes, HLSL shaders, GI/ReSTIR/denoiser, `Include/qray/*.h`, `qray::profiler*`, `qray::audio`, `qray::dismember`, `qray::physics` | **`QuakeRaySDK`** (`Source/`, `Include/`) | Commit and test in `QuakeRaySDK` first, then update host submodule pointer. |
+| Static scene upload, PBR baking, DTAL polygon clipping, surface/overlay groups, YAML schemas (`qray.*.yaml`), `EditorSceneRuntime`, `quakerayeditor` UI | **`QuakeRaySDK`** (`editor/`) | Shared once so `quakerayeditor` and all Mode B hosts stay 1-to-1 by construction. |
+| Game-specific `.bsp`/`.proc`/`.shader`/`.mtr`/`.md3`/`.md5mesh`/`.wad` parsers & `EditorFormatAdapter` callbacks | **Host Repo** (single adapter) | Never leak game-specific regexes or format parsers into `QuakeRaySDK`. |
+| Live gameplay entities, `*1..*N` doors/lifts, weapon/explosion dlights, decals/stains/splashes, audio raycasts, Jolt combat/death hooks, 2D HUD | **Host Repo** (runtime + **all** expansion DLLs) | Never duplicate static world/YAML loading in runtime when using Mode B. |
 
 ---
 
-## Single Shared Static Scene Pipeline (Mandatory Zero-Duplication Pattern)
+## 4. Unified Spatial, Radiometric & `uniqueID` Boundary Cheat-Sheet
 
-Before writing host runtime code, understand the exact split introduced to keep `quakerayeditor` and the game renderer **100% identical on every static map element, material, light, DTAL emitter, overlay, and sky**:
+Apply coordinate and unit scaling **once** at the SDK boundary (default Quake scale: `unitsPerMeter = 40.0f`, `metersPerUnit = 0.025f`; Doom 3 inch scale: `metersPerUnit = 0.0254f`; OpenAL Soft default in `qrAudioEfxInit`: `1/32` unless overridden via `alListenerf(AL_METERS_PER_UNIT, ...)`!):
 
-### 1. Compile the Exact Same Shared Core into Both Targets
-In the host CMake, compile the UI-free shared modules from `QuakeRaySDK/editor/` **and** your host format adapter sources into BOTH:
-1. `quakerayeditor` (via `QR_EDITOR_ADAPTER_SOURCES` / `QR_EDITOR_ADAPTER_INCLUDE_DIRS` — `QuakeRaySDK/editor/CMakeLists.txt` already includes all shared modules), AND
-2. Your runtime renderer target (`renderer_qray`) and parity test target (`qray_authored_tests`):
-   - `<Game>EditorAdapter.cpp`, `<Game>Bsp.cpp`, `<Game>Model.cpp`, `<Game>Shader.cpp` (host adapter)
-   - `EditorSession.cpp`, `EditorMaterial.cpp`, `EditorSettings.cpp`, `EditorSpatial.cpp`
-   - `EditorDecorations.cpp`, `EditorParticles.cpp`
-   - `EditorOverlayPipeline.cpp`, `EditorDtalPipeline.cpp`, `EditorSceneRuntime.cpp`
-   - `EditorLightSelection.cpp`, `Scene.cpp`, `Assets.cpp`
+| Quantity | SDK Expected Unit | Conversion From Host Units (`U = unitsPerMeter`) |
+|---|---|---|
+| 3D positions, radii, thicknesses, `cameraNear` (`0.025..0.075 m`), `cameraFar`, `rayLength`, `volumetricFar`, `ssdoRadius`, `radianceCacheCellSize`, `QrFogVolume`, `QrLightVolumeLocal`, `QrDistortionPrimitive`, `QrParticleBurstInfo` sizes/speeds | **Meters (`m`)** / **`m/s`** | `value_host / U` |
+| Area-light surface area (`QrPolygonalLightUploadInfo`, `QrTexturedAreaLightUploadInfo`, DTAL) | **Square meters (`m²`)** | `area_host / (U * U)` |
+| Level distance fog `QrDrawFrameLevelFogParams::density` | **Inverse meters (`1 / m`)** | `density_per_host_unit * U` (**MULTIPLY** by `U`!) |
+| Spotlight `angleInner` / `angleOuter` & `fovYRadians` | **Radians** (`spot` = half-angle!) | `degrees * (pi / 180.0f)` |
+| 2D `QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN` UI quads | **Swapchain pixels** (Y-down NDC) | No meter scaling (`proj[0]=2/W`, `proj[5]=+2/H`, `proj[12]=-1`, `proj[13]=-1`) |
+| `QR_PhysicsCore_*` positions, velocities, hit rays & world mesh | **Host world units** (`_qu`) | Pass host units directly; supply `meters_per_unit = 1.0f / U` once in `QR_PhysicsCore_InitEx`! |
+| `qray::audio` room probe rays & `qrAudioDistanceAttenuation` | **Meters (`m`)** | `dist_host / U` + set `alListenerf(AL_METERS_PER_UNIT, 1.0f / U)` after `qrAudioEfxInit`! |
+| `qray::profiler` `qrProfilerSample` / `qrProfilerSetGauge` | **Milliseconds (`ms`)** | Prefer `t = qrProfilerBegin(); ... qrProfilerEnd(scope, t);` (`qrProfilerNow()` is in **seconds**!) |
 
-None of those shared runtime files include Dear ImGui, X11, or Win32 windowing — only `EditorApp` / `EditorPanels` / `EditorGui` / `EditorUi` / `EditorPlatform*` depend on GUI libraries.
+### Reserved `uniqueID` Namespace Rule
 
-### 2. Hook Live Engine VFS Instead of Writing a Second Asset Loader
-At map init, mount game/mod directories into `EditorAssetSource` **and** bind the host engine's VFS via `EditorAssetSource::SetVfsCallbacks(EditorAssetVfsCallbacks)` (`exists`, `readFile`, `listFiles`):
-- `quakerayeditor` resolves assets from loose directories + engine archives (`.pak`, `.pk3`, `.kpf`, `.wad`, etc.).
-- The game runtime (`renderer_qray`) automatically falls back to the active engine VFS (pack order / pure checks) through the exact same `EditorAssetSource` API without duplicating any loader logic.
-
-### 3. Call Sequence Shared by Editor & Runtime (`EditorSceneRuntime`)
-
-Both `EditorApp` (`m_runtime`) and a runtime host (`sceneRuntime`) drive map loading and per-frame scene uploads through the same methods on `EditorSceneRuntime`:
-
-```cpp
-// --- Map Load (Identical sequence in EditorApp and runtime host) ---
-sceneRuntime.DestroyGpuResources(qrayInstance);
-
-EditorSceneLoadOptions loadOpts;
-loadOpts.assets = &gameAssets;
-// Editor uses default (true) to bake doors/platforms statically;
-// Runtime sets false because gameplay updates *1..*N brush submodels dynamically.
-loadOpts.includeInlineSubmodels = false;
-sceneRuntime.LoadBspSceneMemory(bspBytes, mapName, nullptr, loadOpts, error);
-
-sceneRuntime.materials.Rebuild(sceneRuntime.scene);
-sceneRuntime.settings = EditorRenderSettings{};
-sceneRuntime.sun = EditorSunState{};
-sceneRuntime.ApplySceneRenderDefaults();
-
-// Authored qray.materials.yaml / qray.models.yaml / *.cfg / qray.lights.yaml overrides:
-sceneRuntime.ApplyMaterialsDocuments(activeMaterialsDoc, &baseMaterialsDoc);
-sceneRuntime.ApplyDecorationsDocument(modelsDoc, levelKey, gameAssets, palette768,
-                                      &activeMaterialsDoc, &baseMaterialsDoc, nullptr, logFn);
-sceneRuntime.ApplyConfigText(cfgText);
-sceneRuntime.ApplyLevelDocument(activeLevelDoc, levelKey);
-
-// CreateTextureMaterials() ALREADY invokes CreateScrollingSkyMaterials(), which calls
-// DestroySkyMaterials() + CreateSkyboxMaterials(). Do NOT call CreateSkyboxMaterials()
-// or CreateScrollingSkyMaterials() again here: a direct CreateSkyboxMaterials() call
-// overwrites skyboxMaterials[0..5] without destroying existing handles (leaking 6 GPU
-// materials) and decodes skyboxes 3x.
-sceneRuntime.CreateTextureMaterials(qrayInstance, gameAssets, logFn);
-sceneRuntime.UploadStaticGeometry(qrayInstance, gameAssets, fallbackMaterial, logFn);
-// Note: UploadStaticGeometry triggers BuildEmissiveLights(...) cleanly inside EditorSceneRuntime.
-sceneRuntime.UploadWorldClusters(qrayInstance, logFn);
-```
-
-```cpp
-// --- Per-Frame (Static + Sky/Overlays shared; Runtime layers dynamics on top) ---
-sceneRuntime.AdvanceCelestialClock(deltaSeconds);
-sceneRuntime.UploadSun(qrayInstance, logFn);
-sceneRuntime.UploadLights(qrayInstance, timeSeconds, /*animateLightStyles=*/true, logFn);
-sceneRuntime.UploadEmissiveLights(qrayInstance, timeSecondsF, &frameDynamicEmissiveLights, logFn);
-sceneRuntime.UploadDynamicDecorations(qrayInstance, gameAssets, cameraBasis, timeSecondsF,
-                                      fallbackMaterial, logFn, palette768);
-
-EditorClusterLightUploadExtras extras;
-extras.extraQuakeUnitSources = &dynamicDlightClusterSources;
-extras.extraDynamicEmissiveLights = &frameDynamicEmissiveLights;
-sceneRuntime.UploadClusterLightSources(qrayInstance, &extras, logFn);
-
-sceneRuntime.UploadWorldOverlays(qrayInstance, gameAssets, camBasis, timeSecondsF);
-// ... host uploads moving *1..*N submodels, dynamic models, sprites, beams, decals, smoke ...
-sceneRuntime.UploadSky(qrayInstance, viewerPos, timeSeconds, skyDistance);
-
-sceneRuntime.PopulateDrawFrame(qrayInstance, viewerPos, width, height, frameParams, drawInfo);
-EditorDrawFrame(qrayInstance, &drawInfo); // One unified Quake-unit -> meters boundary
-```
-
-### 4. What Stays Exclusive to the Game Runtime Layer
-The host runtime renderer must **only** own runtime-specific dynamics that do not exist in a static map preview:
-- **Moving inline brush submodels (`*1..*N`):** With `includeInlineSubmodels = false`, the proven pattern across id Tech / GoldSrc runtimes is to upload moving doors, platforms, trains, and rotators each frame as `QR_GEOMETRY_TYPE_DYNAMIC` transformed into world space with per-vertex nudged PVS clusters (critical because brush entity origins often sit at `(0, 0, 0)` inside solid brushwork) and without applying alias-model (MD3/MD2) winding reversal. Use `QR_GEOMETRY_TYPE_STATIC_MOVABLE` + `qrUpdateGeometryTransform` only when a submodel is pre-uploaded in local space, its lighting cluster stays valid across motion, and its transform determinant sign never flips.
-- **Live animated entities (`.md3` / `.md2` / `.mdl` / `.mdc` / `.mds` / `.md5mesh`):** Resolve authored material overrides through `sceneRuntime.ResolveDynamicMaterial(...)` so dynamic models honor `qray.materials.yaml` identically to static brushes:
-  - **NEVER call `sceneRuntime.dynamicMaterialBakes.BeginPass()` / `EndPass()` per frame in a runtime host!** `ResolveDynamicMaterial` (`editor/EditorSceneRuntime.cpp`) returns cached `QrMaterial` handles from `m_dynamicMaterialCache` without marking `entry.used = true` in `dynamicMaterialBakes`; calling `EndPass(instance)` destroys every cached dynamic material on frame 2, causing dangling GPU handles. Let `DestroyGpuResources` release dynamic bakes cleanly on map unload/teardown.
-  - Check `dynMat.emitRayOnly`: set `QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT` when true (and clear it when DTAL handles emission).
-  - For dynamic meshes that emit authored DTAL area lights, populate `EditorDynamicMeshDtalRequest` with **world-space Quake-unit** vertices/indices, a resolved `cluster`, a per-frame `budgetRemaining` counter, and a disjoint `nextUniqueId` counter, then call `BuildEditorDynamicMeshAreaLights(req, frameDynamicEmissiveLights)` and pass the result via `EditorClusterLightUploadExtras::extraDynamicEmissiveLights`.
-  - When dynamic models use authored glass (`EditorMaterialType::Glass`), convert glass thickness (`layerColors[2].data[1]`) to meters at the spatial boundary, and pass `QrGeometryUploadInfo::clusterOverride` when entity vertices need a single explicit nudged cluster.
-- **Entities without static presence:** Sprites, beams/trails, bullet marks/decals, lit particles, volumetric smoke, dynamic weapon/explosion `dlights` (passed via `EditorClusterLightUploadExtras`), and 2D `SWAPCHAIN` HUD/console/menus.
-- **Disjoint `uniqueID` allocation:** Allocate all host dynamic geometry and light IDs outside `EditorSceneRuntime`'s reserved ranges (see §1.2).
-
-> **Hard Rule for Future Agents:** If you fix a bug or add a feature in BSP loading, material baking (`EditorMaterial`), DTAL generation (`EditorDtalPipeline`), shader overlays (`EditorOverlayPipeline`), light persistence (`EditorSession`), sky/sun, or render settings (`EditorSettings`), **put it in the shared layer in `QuakeRaySDK/editor/` or the single host adapter**. Never patch it only in `EditorApp` or only in the runtime host.
+- `EditorSceneRuntime`, `EditorDtalPipeline`, `EditorOverlayPipeline`, and `LiquidWaveMesh` reserve lower and `(1..3) << 60` ID ranges (plus internal steep-wave XOR mask `0x517CC1B727220A95ull`).
+- **Host Rule:** Allocate all host dynamic geometry, `*1..*N` brush movers, gameplay dynamic lights, and dynamic mesh DTAL IDs in disjoint upper ranges **`>= 0x4000000000000000ull`** (`0x4100...` entities, `0x4200...` dlights, `0x4300...` dynamic DTAL), keeping each logical light's `uniqueID` **constant across frames**!
 
 ---
 
-## Part 1 — Connecting & Embedding QuakeRaySDK in a Host Engine (Runtime)
+## 5. Cross-Engine Adaptation Matrix
 
-### Minimal Bring-Up Checklist (Recommended Order)
+| Engine Family | Map & Visibility | Materials & Cutouts | Models & Rigs | Key Host Obligations |
+|---|---|---|---|---|
+| **Quake 1 (id Tech 1)** | `BSP29` / `BSP2` / `2PSB` (native in `editor/Scene.cpp`); fold `> 8191` leaves for `skyVis` | Embedded miptex + `palette.lmp`; `{` cutouts | `.mdl` (`qrig_baker` `.qrig`), `.spr` | Reference implementation of all 12 checklists (`Quake/`). |
+| **Quake II (id Tech 2)** | `IBSP` v38 native clusters (`<= 8191`) | `.wal` + `pics/colormap.pcx` (768 B); dilate alpha-0 RGB; `SURF_WARP` (`TURB_WARP_BIT`) | `.md2` (`.qrig`), `.sp2` | Register `.pak`/`.pkz`/`.kpf`; walk `mtexinfo_t::next` brush anim chains; CMake sidecar if Meson. |
+| **Half-Life (GoldSrc)** | `BSP30` (fold `> 8191` leaves spatially for `skyVis`) | `WAD3` per-miptex palettes; `{` cutout RGB dilation; `~` lights; `+0..9` anims | `StudioMDL` `.mdl` (128-bone CPU skinning; `*t.mdl`; hide `*01.mdl`) | `REF_SOFTWARE` non-GL window; map all 6 `kRender*` modes; extract `light_environment` as sun; CMake sidecar if Waf. |
+| **Quake III (id Tech 3)** | `IBSP` v46 + `MST_PATCH` (per-quad winding check!) | Multi-stage `.shader` -> traced base + `EditorOverlaySurface` (`category`, `instanceColor`) | `.md3` (`.qrig` + multi-part `tag_*`) | C99 host + C++20 `dlopen` `.so`; `.pk3`/`.pk3dir` archives; strip `markShadow` blob decals. |
+| **RtCW / JK (id Tech 3 forks)** | `IBSP` v47 + runtime `fogvars` (`* unitsPerMeter`!) | `.shader` + case-sensitive Linux `Main/` normalization | `MDC` / `MDS` / Ghoul2 + `.md3` | **Build 2 separate renderer `.so`/`.dll` targets** (incompatible SP vs MP ABIs!). |
+| **Doom 3 (id Tech 4)** | ASCII `.proc` (`extraMapExtensions = {".proc"}`); clusterless (`~0u` on smoke) or area clusters | `.mtr` (`populateMaterialDefaults` -> `defaultNormal/Height/GlossTexture`; deferred GPU pool!) | `.md5mesh` / `.md5anim` (`QR_Rig_BuildFromMD5`, `flags = 0`) | Strip `SDL_WINDOW_OPENGL` & `ParseShadowModel` hulls; persistent `renderLight_t` `uniqueID`s; wire **BOTH `neo/game` AND `neo/d3xp`**! |
 
-Bring up a new engine integration in six incremental gates so failures stay isolated:
+---
 
-| Step | Milestone | Exit Criterion |
-|---|---|---|
-| **Step 0** | Non-GL window + `qrCreateInstance` + `qrSetSpatialConvention` + 2D `SWAPCHAIN` UI (`renderUiOnly = QR_TRUE`) | Menu/console renders right-side-up in Vulkan Y-down NDC with `0` validation errors and clean exit/resize. |
-| **Step 1** | Single `EditorFormatAdapter` + `EditorSceneRuntime` static world & materials (hook live VFS via `SetVfsCallbacks`) | Static map geometry, textures, skybox/procedural sky, and `quakerayeditor` view match 1-to-1. |
-| **Step 2** | PVS cluster table (`visOffsets` 1-shifted, `visData` 0-based, `<= 8192` clusters) + solid-leaf nudging | `qrGetClusterLightStats` reports `unresolved == 0` and realistic cluster grants across corridors and doors. |
-| **Step 3** | Dynamic entities, moving `*1..*N` brush submodels, first-person viewmodel (`FIRST_PERSON`) + shadow body (`FIRST_PERSON_VIEWER`), dynamic DTAL | Doors/platforms light cleanly, characters have smooth normals (`flags = 0`), and frame 2+ keeps dynamic materials intact. |
-| **Step 4** | Runtime FX: decals before explosions, sprites/beams, lit `PARTICLE` / volumetric `SMOKE`, `lightStyleScales`, underwater `QR_MEDIA_TYPE_WATER`, async readback | Decals, explosions, smoke, animated lightstyles, underwater refraction, and screenshots work without stalls or UAF. |
-| **Step 5** | Parity & hardening: headless `QR_STATIC` parity test, paired `quakerayeditor` vs runtime smoke test, `VK_LAYER_KHRONOS_validation` (`0` VUIDs), `Play Level` | 1-to-1 static counts, clean `vid_restart`, zero validation/ASan findings, `Play Level` round-trips cleanly. |
+## 6. Fast Symptom -> Feature Checklist Router
 
-### 1.1 Submodule, CMake, Compiler, Linker, & `dlopen` Packaging
-
-Mount `QuakeRaySDK` inside the host repository (for example as a submodule at `code/quakeraysdk`) and configure it cleanly:
-
-1. **Patch NVRHI:** Stock NVRHI limits `c_MaxBindingLayouts` to 8; QuakeRay's RT pipelines require at least 13. Apply `cmake/nvrhi-max-binding-layouts.patch` (which raises `c_MaxBindingLayouts` to 16) before building `nvrhi` and `nvrhi_vk`, and **re-check/re-apply after any `git submodule update`** (resetting `third_party/nvrhi` to upstream `c_MaxBindingLayouts = 8` silently compiles out the primary RT pass via `if constexpr` and fails at runtime with `frame skeleton is unavailable`):
-   ```bash
-   git -C /path/to/nvrhi apply /path/to/QuakeRaySDK/cmake/nvrhi-max-binding-layouts.patch
-   ```
-   Configure NVRHI explicitly before adding it: `NVRHI_BUILD_SHARED OFF`, `NVRHI_WITH_VULKAN ON`, `NVRHI_WITH_DX11 OFF`, `NVRHI_WITH_DX12 OFF`, `NVRHI_FETCH_VULKAN_HEADERS OFF`.
-2. **Vulkan Headers `>= 1.4.318`:** Older distro Vulkan headers fail NVRHI compilation. Supply modern Vulkan-Headers `>= 1.4.318` ahead of system include directories using `BEFORE PUBLIC` (and override `Vulkan_INCLUDE_DIR` / `Vulkan::Headers` before `add_subdirectory`).
-3. **Build FidelityFX Provider & Optional FSR 4 / FG 4 Add-on:** `QuakeRaySDK` compiles against the MIT-licensed `Source/FidelityFX_SDK_2.4/Kits/FidelityFX` headers with **zero** link-time FidelityFX library dependency. At runtime, `FfxApiLoader` dynamically loads binaries in priority order (`$QRAY_FFX_DIR` -> `<exe>/` & `<exe>/ffx/` -> module directory -> system search):
-   - **Cross-platform baseline (Windows & Linux):** Install `glslangValidator`, build the open-source FSR 3.1 provider (`libamd_fidelityfx_vk.so` via `Source/FidelityFX_SDK_1.1.4/linux/build_provider.sh` or `amd_fidelityfx_vk.dll` via `Source/FidelityFX_SDK_1.1.4/windows/build_provider.ps1`), and pass `-DQR_FFX_VK_SO=...` / `-DQR_FFX_VK_RUNTIME_DLL=...`. Rebuild and redeploy whenever headers under `Source/FidelityFX_SDK_1.1.4/` change.
-   - **Optional FSR 4.1.2 + Frame Generation 4.0.2/3.1.6 add-on / Linux ML upscaling:** On Windows/Proton, placing the signed Windows AMD FidelityFX DLLs (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`, packageable with `tools/package_fsr_addon.py`) in `<exe>/ffx/` or beside the executable enables ML FSR 4 upscaling and FG 4/3 without recompiling. On native Linux, `FfxApiLoader` discovers compatible ML upscaler `.so` providers (`libamd_fidelityfx_loader_vk.so`, `libamd_fidelityfx_upscaler_vk.so`, `amd_fidelityfx_upscaler_vk.so`) alongside the source-built `libamd_fidelityfx_vk.so` fallback; hosts must query `qrIsRenderUpscaleTechniqueAvailable(..., QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)` dynamically on Linux (no `#ifndef _WIN32` stub; report `"Not available"` when absent), while keeping native Linux ML Frame Generation 4.x (`QR_FRAME_GENERATION_MODE_FSR4`) disabled (`"Not supported on Linux"`).
-4. **C89/C99 Host Projects & C++20 Interop:** Classic C engines (`project(... LANGUAGES C)`) must enable `CXX` (`cxx_std_20`) and gate C-only compiler flags (`-Wstrict-prototypes`, `-Wimplicit-function-declaration`, `-Wold-style-definition`, etc.) with `$<$<COMPILE_LANGUAGE:C>:...>`. When a C++20 translation unit includes legacy C99 engine headers, wrap the `#include` block with `#define restrict __restrict__` (where needed) and `#undef min`, `#undef max`, `#undef random`, `#undef crandom` immediately afterwards so `<algorithm>` / `<random>` stay intact.
-5. **PIC, IPO, & `dlopen` Renderer Module Packaging (`.so` / `.dll`):**
-   - Enable `CMAKE_POSITION_INDEPENDENT_CODE ON` and temporarily set `CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF` around `nvrhi` and `QuakeRaySDK`.
-   - For dynamically loaded renderer modules (`renderer_qray.so`), set `PREFIX ""`, `C_VISIBILITY_PRESET hidden`, `CXX_VISIBILITY_PRESET hidden`, `VISIBILITY_INLINES_HIDDEN ON`, `LINKER:--exclude-libs,ALL`, `LINKER:--no-undefined`, and `BUILD_RPATH "$ORIGIN"` / `INSTALL_RPATH "$ORIGIN"`.
-   - Stage `libamd_fidelityfx_vk.so` directly in the binary/module directory (or link with a bare soname) so `DT_NEEDED` contains no `/` directory prefix.
-   - Locate `shaders/` and `textures/` relative to the shared module's directory using `dladdr()` on POSIX (or `GetModuleFileNameW` on Windows) rather than relying on the current working directory.
-   - Keep a clean OpenGL renderer fallback if `dlopen` / `LoadLibrary` fails on machines without Vulkan RT support.
-   - On minimal Linux build environments lacking `libxi-dev`, either install `libxi-dev` or supply a minimal `XInput2.h` stub if only the editor/headless build references it.
-   - **Non-CMake hosts (Meson, Waf, Autotools, Make):** Build `QuakeRaySDK` + `nvrhi` + the shared UI-free `editor/` sources as a CMake sidecar producing static libraries (`QR_STATIC`) and link them into the host build system.
-6. **Configure Editor Adapter & AI Worker (when `QR_BUILD_EDITOR=ON`):** Set `QR_EDITOR_ADAPTER_SOURCES`, `QR_EDITOR_ADAPTER_INCLUDE_DIRS`, and `QR_EDITOR_SHADER_DIR` (and optionally `-DQR_GGML_SOURCE_DIR=/path/to/ggml` to build the isolated `quakeray_ai_worker` executable linked statically against `ggml-vulkan` + `ggml-cpu`) before `add_subdirectory("${QUAKERAY_SDK_DIR}" ...)` so `quakerayeditor` compiles cleanly without placing game-specific files inside `QuakeRaySDK`.
-7. **Deploy Bundled Runtime Assets Next to Binaries:** `BlueNoise_LDR_RGBA_128.png` and `WaterNormal_n.png` are bundled under `QuakeRaySDK/Assets/textures/`, with automatic per-file fallback in `CMakeLists.txt` (`QR_TEST_TEXTURE_DIR`) and `editor/CMakeLists.txt` (alongside `fonts/Roboto-Regular.ttf` and `fonts/fa-solid-900.ttf`). Ensure `shaders/`, `textures/`, `fonts/`, `libamd_fidelityfx_vk.so` / `amd_fidelityfx_vk.dll`, and (if enabled) `quakeray_ai_worker` sit beside your executables. When distributing game data packs, use the host engine's **native** mounted archive format (`.pk3`/`.pk3dir` for id Tech 3 / RtCW, `.pkz`/`.pak`/`.kpf` for Quake 1 / Quake II, loose mounted data / `.wad` for GoldSrc — id Tech 3 engines ignore `.pkz`).
-8. **Shader Rebuilds:** Whenever modifying HLSL shaders under `Source/Shaders/`, rebuild strictly from inside `Source/Shaders/` (`python3 -B CheckMatrixReads.py && python3 -B GenerateShaders.py -rebuild`) and verify deployed `.spv` copies match `Build/*.spv` (see Part 4 §1).
-
-#### Copy-Pasteable CMake & Linker Template (Runtime `.so` + Editor Adapter)
-
-```cmake
-# 1. Enable C++20 alongside C and gate C-only flags
-enable_language(CXX)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-# 2. Override Vulkan headers (>= 1.4.318) before NVRHI/SDK if distro headers are older
-set(Vulkan_INCLUDE_DIR "${VULKAN_HEADERS_DIR}/include" CACHE PATH "" FORCE)
-
-# 3. Configure NVRHI & QuakeRaySDK with IPO temporarily off
-set(_saved_ipo "${CMAKE_INTERPROCEDURAL_OPTIMIZATION}")
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
-
-set(NVRHI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(NVRHI_WITH_VULKAN ON CACHE BOOL "" FORCE)
-set(NVRHI_WITH_DX11 OFF CACHE BOOL "" FORCE)
-set(NVRHI_WITH_DX12 OFF CACHE BOOL "" FORCE)
-set(NVRHI_FETCH_VULKAN_HEADERS OFF CACHE BOOL "" FORCE)
-
-set(QR_NVRHI_SOURCE_DIR "${NVRHI_DIR}" CACHE PATH "" FORCE)
-set(QR_FFX_VK_SO "${FFX_DIR}/libamd_fidelityfx_vk.so" CACHE FILEPATH "" FORCE)
-set(QR_BUILD_EDITOR ON CACHE BOOL "" FORCE)
-set(QR_EDITOR_ADAPTER_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/qray/editor/MyGameAdapter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/qray/editor/MyGameBsp.cpp"
-    CACHE STRING "" FORCE)
-set(QR_EDITOR_ADAPTER_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src/qray/editor" CACHE STRING "" FORCE)
-add_subdirectory("${QUAKERAY_SDK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/quakeraysdk")
-
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION "${_saved_ipo}")
-
-# 4. Runtime renderer module (dlopen .so) sharing exact adapter + UI-free SDK editor core
-add_library(renderer_qray MODULE
-    src/qray/qray_host.cpp
-    ${QR_EDITOR_ADAPTER_SOURCES}
-    "${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/Scene.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorSession.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorMaterial.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorSettings.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorSpatial.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorLightSelection.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorOverlayPipeline.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorDtalPipeline.cpp"
-    "${QUAKERAY_SDK_DIR}/editor/EditorSceneRuntime.cpp")
-target_compile_features(renderer_qray PRIVATE cxx_std_20)
-target_include_directories(renderer_qray BEFORE PUBLIC "${VULKAN_HEADERS_DIR}/include")
-target_include_directories(renderer_qray PRIVATE "${QUAKERAY_SDK_DIR}/editor")
-target_compile_definitions(renderer_qray PRIVATE
-    QR_STATIC
-    $<IF:$<BOOL:${WIN32}>,QR_USE_SURFACE_WIN32,QR_USE_SURFACE_XLIB>)
-target_link_libraries(renderer_qray PRIVATE qray::renderer)
-set_target_properties(renderer_qray PROPERTIES
-    PREFIX ""
-    C_VISIBILITY_PRESET hidden
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON
-    BUILD_RPATH "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN")
-if(UNIX AND NOT APPLE)
-    target_link_options(renderer_qray PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")
-    # Copy libamd_fidelityfx_vk.so beside the module so DT_NEEDED resolves via $ORIGIN
-    add_custom_command(TARGET renderer_qray POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${QR_FFX_VK_SO}" "$<TARGET_FILE_DIR:renderer_qray>/libamd_fidelityfx_vk.so")
-endif()
-```
-
-### 1.2 Windowing, Instance Ownership, Frame Lifecycle, Parameter Contracts, & Spatial Boundary
-
-#### Windowing, GL Suppression, Wayland, X11 Macro Isolation, & Present Mode
-- **Supported window surfaces:** The SDK currently supports Win32 (`QR_USE_SURFACE_WIN32`) and Xlib (`QR_USE_SURFACE_XLIB`) only — **there is no native Wayland surface**. On Wayland Linux desktops, force XWayland with `SDL_VIDEODRIVER=x11` (including in `EditorLaunchCommand::envOverrides` returned by `buildPlayLevelCommand`).
-- **Suppress OpenGL / GLX / WGL contexts:** Never attach an OpenGL context (`SDL_WINDOW_OPENGL`, legacy `REF_GL`) to the window handed to `qrCreateInstance`, or Vulkan swapchain creation fails. Create a Vulkan/plain window (`SDL_WINDOW_VULKAN`, or a software-window init path on engines whose video subsystem otherwise creates GL) and skip all GLX/WGL/`SwapBuffers` calls while the QuakeRay renderer is active.
-- **Isolate X11 headers:** `<X11/Xlib.h>` and `<SDL_syswm.h>` define unprefixed macros that break C++ enums and NVRHI headers. Include them in a single dedicated translation unit and immediately `#undef None Bool True False Status Success Always Convex Complex TileShape`.
-- **`QR_PRESENT_MODE_IMMEDIATE` fallback:** On Linux drivers/compositors that do not expose `VK_PRESENT_MODE_IMMEDIATE_KHR`, `qrStartFrame` returns `QR_FEATURE_UNAVAILABLE` (producing black frames and log spam if unhandled). Catch `QR_FEATURE_UNAVAILABLE` on `QR_PRESENT_MODE_IMMEDIATE` and retry with `QR_PRESENT_MODE_VSYNC` and `maxFrameLatency = 1`.
-
-#### Instance Ownership, Shared GPU Context, & Spatial Boundary
-- Create **one** `QrInstance` per window (`qrCreateInstance` or `qray::qrCreateInstanceWithGpuRequirements`). Never create a secondary Vulkan/NVRHI device or swapchain for the same target.
-- **Shared/external `VkDevice` rules (see [gpu-context.md](gpu-context.md) & [host-driver-contract.md](host-driver-contract.md)):** The SDK always creates and owns the single Vulkan/NVRHI device. C++20 hosts needing custom device extensions, features, queues, or formats must negotiate them upfront via `qray::qrCreateInstanceWithGpuRequirements`, obtain borrowed NVRHI/Vulkan handles via `qrGetGpuContext`, and synchronize host queue work cleanly around SDK frame boundaries.
-- Immediately after instance creation — **before any spatial upload or frame draw** — declare your host axis convention via `qrSetSpatialConvention`:
-  ```cpp
-  QrSpatialConvention spatial{};
-  spatial.size = sizeof(QrSpatialConvention);
-  spatial.version = QR_SPATIAL_CONVENTION_VERSION;
-  spatial.sceneXAxis = QR_AXIS_POSITIVE_X;
-  spatial.sceneYAxis = QR_AXIS_POSITIVE_Y;
-  spatial.sceneZAxis = QR_AXIS_POSITIVE_Z;
-  spatial.hostIsRightHanded = QR_TRUE;
-  spatial.reserved0 = 0;
-  qrSetSpatialConvention(qrayInstance, &spatial);
-  ```
-- **Mirrored spatial frames (`det < 0`):** If `spatialFrame.IsMirrored()` (for example a left-handed host mapped onto right-handed scene space), `qrUploadWorldLights` requires **both** `pFaces` and `pFaceVertices` (`Source/VulkanDevice.cpp`) so the SDK can reverse face vertex winding; passing only one throws `QR_WRONG_ARGUMENT`.
-- **Keep unit conversion at one strict boundary:** QuakeRay's canonical editor/host convention is `40 Quake units = 1 meter` (`kEditorUnitsPerMeter = 40.0f`, `0.025f` m/unit). Convert **all** world positions, bounding boxes, light radii, reach, area-light corners/areas, camera position, near/far planes, `rayLength`, glass thickness, and fog distances to meters in a single spatial conversion layer. Never convert coordinates twice, and keep `QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN` UI draws in **pixels**.
-- **Exact Quake-axis -> `QrDrawFrameInfo::view` formula (column-major):** For a Quake camera at `origin` (converted to meters) with orthonormal basis `axis[0] = forward`, `axis[1] = left`, `axis[2] = up`, derive OpenGL/Vulkan view axes `right = -axis[1]`, `up = axis[2]`, `back = -axis[0]`:
-  ```cpp
-  // Column-major 4x4: view[col * 4 + row]
-  const float r[3] = { -axis[1][0], -axis[1][1], -axis[1][2] }; // +X right
-  const float u[3] = {  axis[2][0],  axis[2][1],  axis[2][2] }; // +Y up
-  const float b[3] = { -axis[0][0], -axis[0][1], -axis[0][2] }; // +Z backward (-forward)
-  view[0]  = r[0]; view[4]  = r[1]; view[8]  = r[2]; view[12] = -(r[0]*pos[0] + r[1]*pos[1] + r[2]*pos[2]);
-  view[1]  = u[0]; view[5]  = u[1]; view[9]  = u[2]; view[13] = -(u[0]*pos[0] + u[1]*pos[1] + u[2]*pos[2]);
-  view[2]  = b[0]; view[6]  = b[1]; view[10] = b[2]; view[14] = -(b[0]*pos[0] + b[1]*pos[1] + b[2]*pos[2]);
-  view[3]  = 0.0f; view[7]  = 0.0f; view[11] = 0.0f; view[15] = 1.0f;
-  ```
-- **Core SDK numerical & ABI invariants:** Shaders normalize metric vectors via `safeNormalize`, square perceptual roughness (`alpha = roughness^2`) inside GGX, enforce fixed-width `uint32_t` enums via `QR_ENUM_UINT32` (safe under Clang `-fsanitize=enum`), and enforce a `25 µm` (`2.5e-5 m`) ray clearance / `TMin` floor (`Source/Shaders/RayClearance.hlsli`).
-
-#### Mandatory `QrInstanceCreateInfo` & `QrDrawFrameInfo` Contracts & Radiometric Calibration
-
-Zero-initializing structs or passing `nullptr` for optional sub-parameter blocks triggers subtle defaults that produce black screens, blown-out highlights, flat normals, or broken lighting:
-
-| Scope & Field | Required Value / Contract | What Breaks If Wrong |
+| Symptom | Root Trap | Checklist Row to Fix |
 |---|---|---|
 | `createInfo.allowGeometryWithSkyFlag` | `QR_TRUE` when using `QR_GEOMETRY_VISIBILITY_TYPE_SKY` | Sky surfaces fail or throw `QR_WRONG_ARGUMENT` (mutually exclusive with `WORLD_2` / `RAY_CULL_WORLD_2_BIT`). |
 | `createInfo.pShaderFolderPath` | Path **ending with trailing `/`** | Shader path concatenation fails to find `.spv` binaries. |
@@ -951,10 +760,10 @@ Every item below happened in real integration and debugging sessions. Treat each
   4. Frame counter shows 2× FPS while motion still looks like 1× base FPS, or swapchain stalls/tears without VSync.
   5. After `git submodule update`, Windows/Linux builds launch to a frozen black screen throwing `RHI: the frame skeleton is unavailable`.
 - **Root Causes & Non-Negotiable Fixes:**
-  1. **Runtime-loaded FFX 2.4 with explicit no-fallback availability:** `QuakeRaySDK` compiles against `Source/FidelityFX_SDK_2.4` headers only and loads DLLs/SOs dynamically via `FfxApiLoader` (on Linux, supporting dual-provider loading of `libamd_fidelityfx_loader_vk.so` / `libamd_fidelityfx_upscaler_vk.so` / `amd_fidelityfx_upscaler_vk.so` alongside `libamd_fidelityfx_vk.so` fallback, each provider bound by `FfxApiFunctions *`). Neither `QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4` nor `QR_FRAME_GENERATION_MODE_FSR4` silently falls back to analytical 3.x; hosts must query `qrIsRenderUpscaleTechniqueAvailable` dynamically on both Windows and Linux (no `#ifndef _WIN32` upscaler stub; show `"Not available"` when no ML provider is loaded) while keeping `QR_FRAME_GENERATION_MODE_FSR4` disabled on native Linux (`"Not supported on Linux"`). Ship optional signed Windows DLLs in `ffx/` (or beside the executable) using `tools/package_fsr_addon.py`, keeping the source-built `FidelityFX_SDK_1.1.4` provider as the baseline.
+  1. **Runtime-loaded FFX 2.4 with explicit no-fallback availability:** `QuakeRaySDK` compiles against `Source/FidelityFX_SDK_2.4` headers only and loads DLLs/SOs dynamically via `FfxApiLoader`. Neither `QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4` nor `QR_FRAME_GENERATION_MODE_FSR4` silently falls back to analytical 3.x; hosts must query `qrIsRenderUpscaleTechniqueAvailable` / `qrIsFrameGenerationAvailable` and present explicit unavailable labels (`"Not available"` or `"Not supported on Linux"` when native Linux signed binaries are absent). Ship optional signed Windows DLLs in `ffx/` (or beside the executable) using `tools/package_fsr_addon.py`, keeping the source-built `FidelityFX_SDK_1.1.4` provider as the baseline.
   2. **Recreate contexts on ML <-> analytical switches:** Always destroy and recreate FFX upscaler / FG contexts when switching between ML (FSR 4 / FG 4) and analytical (FSR 3 / FG 3) providers or changing swapchain formats/resizes (`FfxProviderSelection.h`, `FrameGeneration.cpp`).
   3. **Strict VSync enforcement, pacing, & presented FPS telemetry:** FidelityFX Frame Generation requires FIFO VSync for clean optical-flow pacing. `ResolveEffectivePresentMode` in `SwapchainPolicy.h` forces `QR_PRESENT_MODE_VSYNC` while FG is active (and restores the caller's requested present mode once FG turns off); hosts must lock VSync changes in UI/console while FG is active (`RT_CanChangeVsyncMode`). Disable `present_wait2` on the FG proxy swapchain (`WantsPresentWait2`), call `rhiFrameContext->WaitForSlot(frameIndex, cpuProfiler)` after `FinishFrameGenerationAfterPresent()` when `maxFrameLatency == 1`, poll `fgFunctions.getLastPresentCount` via `PresentFpsTracker` for `QrFrameGenerationStatus::presentedFpsX10`, and on Linux X11 desktops (e.g. Cinnamon/Muffin) verify fullscreen unredirect is enabled (`unredirect-fullscreen-windows`) so compositor throttling does not mask generated frames.
-  4. **UNORM/sRGB FG swapchain, HUD-less slots, & RADV ML features:** Keep the FG SDR swapchain `UNORM` with explicit linear-to-sRGB encoding in `RhiPresent.frag.hlsl` (`PRESENT_PARAMS_VERSIONS = 8` for 4 in-flight frames + swapchain), capture HUD-less buffers across 4 rotating slots, enable MLFI Vulkan device features (`MlDeviceFeatures.{h,cpp}`), and route both `FSR.cpp` and `FrameGeneration.cpp` through `SelectFfxDeviceProcAddr(m_physDevice)` (`FfxSpirvLegalize.{h,cpp}`) for Mesa RADV SPIR-V compatibility (`FfxLoaderAndQueuesTests.cpp`, `SwapchainPolicyTests.cpp`).
+  4. **UNORM/sRGB FG swapchain, HUD-less slots, & RADV ML features:** Keep the FG SDR swapchain `UNORM` with explicit linear-to-sRGB encoding in `RhiPresent.frag.hlsl` (`PRESENT_PARAMS_VERSIONS = 8` for 4 in-flight frames + swapchain), capture HUD-less buffers across 4 rotating slots, enable MLFI Vulkan device features (`MlDeviceFeatures.{h,cpp}`), and keep `FfxSpirvLegalize.{h,cpp}` int64 sampled-image legalization active for RADV compatibility (`FfxLoaderAndQueuesTests.cpp`, `SwapchainPolicyTests.cpp`).
   5. **Watch `NVRHI` submodule resets:** Running `git submodule update` resets `third_party/nvrhi` to upstream `c_MaxBindingLayouts = 8`, which silently compiles out primary RT passes via `if constexpr` (`RHI: the frame skeleton is unavailable` at runtime). Always re-apply `cmake/nvrhi-max-binding-layouts.patch` (`c_MaxBindingLayouts = 16`) before rebuilding.
 
 ### Pitfall 37: Volumetric Fog Wall Leaks, Discrete Froxel Dots, Unisolated Light Shafts, & Harsh DTAL Spotlight Corners
@@ -985,7 +794,7 @@ Every item below happened in real integration and debugging sessions. Treat each
 ### Host-Independent Rigging, Dismemberment & Jolt Physics (`qray::dismember` / `qray::physics`)
 - Character rig loading (`qray/rig.h`), generic vertex-animation SSDR rig baking (`qray/rig_baker.h`), authored cut-preset YAML parsing/formatting (`qray/dismember_preset.h`), and bounded-plane capped mesh slicing (`qray/mesh_cut.h`) live in `qray::dismember` (`Source/Physics/{Rig.c,DismemberPreset.cpp,MeshCut.cpp,RigBaker.cpp}`) with **zero** third-party dependencies.
 - Both `quakerayeditor` (`editor/EditorDismember.cpp`) and `qray::physics` call `qray::dismember` directly — do not re-implement cut slicing or YAML preset parsers in the editor or host.
-- Optional Jolt rigid-body, ragdoll, chunk, and wall-pinning runtime simulation lives in `qray::physics` (`qray/physics.h`, `Source/Physics/{PhysicsWorld.cpp,Ragdoll.cpp,Chunks.cpp}`). Hosts provide unit scale (`meters_per_unit`) and game-specific weapon/sever/hit rules exclusively through `qr_physics_config_t` callbacks in `QR_PhysicsCore_InitEx`, and handle host-only entity sync, asset loaders, and format-specific offline bakers in host code.
+- Optional Jolt rigid-body, ragdoll, chunk, and wall-pinning runtime simulation lives in `qray::physics` (`qray/physics.h`, `Source/Physics/{PhysicsWorld.cpp,Ragdoll.cpp,Chunks.cpp}`). Hosts provide unit scale (`meters_per_unit`), game-specific weapon/sever/hit rules, and optional external worker-pool hooks (`submit_job`, `get_max_concurrency`, `job_user_data` — recommended for hosts that already run a task pool so Jolt shares host workers instead of spawning a second OS thread pool) through `qr_physics_config_t` in `QR_PhysicsCore_InitEx`, and handle host-only entity sync, asset loaders, and format-specific offline bakers in host code.
 
 ---
 

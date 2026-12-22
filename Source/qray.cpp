@@ -172,6 +172,27 @@ bool qray::gpu::GetInstanceDepthNdcImage(
     }
 }
 
+bool qray::gpu::GetInstanceMotionImages(
+    QrInstance qrInstance,
+    uint32_t frameIndex,
+    DepthNdcImageInfo &outMotion,
+    DepthNdcImageInfo &outMotionDlss)
+{
+    outMotion = {};
+    outMotionDlss = {};
+
+    try
+    {
+        return GetDevice(qrInstance).GetMotionImageHandles(frameIndex, outMotion, outMotionDlss);
+    }
+    catch (...)
+    {
+        outMotion = {};
+        outMotionDlss = {};
+        return false;
+    }
+}
+
 QrResult qrDestroyInstance(QrInstance qrInstance)
 {
     if (G_DEVICES.find(qrInstance) == G_DEVICES.end())
@@ -692,6 +713,27 @@ QrResult qrSpawnLiquidSplash(QrInstance qrInstance, const QrLiquidSplashInfo *pS
 QrResult qrAddLiquidWaveImpulse(QrInstance qrInstance, const QrLiquidWaveImpulseInfo *pImpulseInfo)
 {
     return CallParticleApi(qrInstance, &VulkanDevice::AddLiquidWaveImpulse, pImpulseInfo);
+}
+
+uint32_t qrConsumeAutoLiquidSplashes(QrInstance qrInstance,
+                                     uint32_t maxEvents,
+                                     QrAutoLiquidSplashEvent *pOutEvents)
+{
+    if (pOutEvents == nullptr || maxEvents == 0u)
+    {
+        return 0u;
+    }
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return dev.ConsumeAutoLiquidSplashes(maxEvents, pOutEvents);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return 0u;
+    }
 }
 
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)

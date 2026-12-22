@@ -259,6 +259,28 @@ int getGeometryIndex(int instanceID, int instanceCustomIndex, int localGeometryI
     return getGeometryIndex(instanceID, localGeometryIndex);
 }
 
+uint getGeometryInstanceFlagsOnly(int instanceID, int instanceCustomIndex, int localGeometryIndex)
+{
+    return geometryInstances[getGeometryIndex(instanceID, instanceCustomIndex, localGeometryIndex)].flags;
+}
+
+bool hasGeometryLayer1Albedo(int instanceID, int instanceCustomIndex, int localGeometryIndex)
+{
+    return geometryInstances[getGeometryIndex(instanceID, instanceCustomIndex, localGeometryIndex)].materials1A != MATERIAL_NO_TEXTURE;
+}
+
+float2 getTriangleLayer0TexCoord(const ShGeometryInstance inst, int instanceCustomIndex, int primitiveId, float3 baryCoords)
+{
+    const bool isDynamic = (instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    const uint3 vertIndices = isDynamic
+        ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId)
+        : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId);
+    const float2 tc0 = isDynamic ? g_dynamicVertices[vertIndices[0]].texCoord : g_staticVertices[vertIndices[0]].texCoord;
+    const float2 tc1 = isDynamic ? g_dynamicVertices[vertIndices[1]].texCoord : g_staticVertices[vertIndices[1]].texCoord;
+    const float2 tc2 = isDynamic ? g_dynamicVertices[vertIndices[2]].texCoord : g_staticVertices[vertIndices[2]].texCoord;
+    return tc0 * baryCoords.x + tc1 * baryCoords.y + tc2 * baryCoords.z;
+}
+
 bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevLocalGeometryIndex, out int curFrameGlobalGeomIndex)
 {
     const int prevFrameGeomIndex = globalUniform.instanceGeomInfoOffsetPrev[prevInstanceID / 4][prevInstanceID % 4] + prevLocalGeometryIndex;

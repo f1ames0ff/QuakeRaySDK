@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -150,6 +151,15 @@ public:
         uint32_t vertexCount;
         float model[16];
     };
+    static constexpr bool ShouldCastSunShadow(VertexCollectorFilterTypeFlags filter) noexcept
+    {
+        constexpr VertexCollectorFilterTypeFlags kShadowSkipMask =
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PV_WORLD_2) |
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PT_REFRACT) |
+            static_cast<VertexCollectorFilterTypeFlags>(VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON);
+        return (filter & kShadowSkipMask) == 0;
+    }
+
     std::vector<GeometryDrawInfo> GetGeometryDrawInfos() const;
     void GetDrawInfosByFilterMask(VertexCollectorFilterTypeFlags filterMask,
                                   std::vector<GeometryDrawInfo> &outResult) const;
@@ -165,6 +175,10 @@ public:
 
     bool AreGeometriesEmpty(VertexCollectorFilterTypeFlags flags) const;
     bool AreGeometriesEmpty(VertexCollectorFilterTypeFlagBits type) const;
+    bool HasSubsurfaceGeometries() const
+    {
+        return hasSubsurfaceGeometries.load(std::memory_order_relaxed);
+    }
 
 
     void InsertVertexPreprocessBeginBarrier(VkCommandBuffer cmd);
@@ -294,6 +308,7 @@ private:
     rgl::unordered_map<uint64_t, LiquidWaveGeomSlotMeta> liquidWaveGeomSlots;
     rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;
     uint64_t nonMovableGeneration = 0;
+    std::atomic<bool> hasSubsurfaceGeometries{ false };
 };
 
 }

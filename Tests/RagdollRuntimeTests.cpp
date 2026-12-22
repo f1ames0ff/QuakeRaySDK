@@ -305,6 +305,277 @@ void TestDefaultNeutralPoliciesPostDeathHit (const TestMonsterFixture &fix)
 	QR_PhysicsCore_Shutdown ();
 }
 
+void TestRagdollUnderwaterSlowSinking (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	qr_ragdoll_spawn_desc_t air_d = MakeSpawnDesc (20, fix, -120.0f, 160.0f);
+	qr_ragdoll_spawn_desc_t water_d = MakeSpawnDesc (21, fix, 160.0f, 160.0f);
+	Check (QR_PhysicsCore_SpawnRagdoll (&air_d) == 1, "Spawn air ragdoll for sinking comparison");
+	Check (QR_PhysicsCore_SpawnRagdoll (&water_d) == 1, "Spawn water ragdoll for sinking comparison");
+	QR_PhysicsCore_SetRagdollLiquid (21, 1);
+
+	for (int f = 0; f < 30; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t air30 {};
+	qr_ragdoll_render_t water30 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &air30) == 1, "Air ragdoll render at 0.5s");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water30) == 1, "Water ragdoll render at 0.5s");
+	Check (air30.pelvis_world_qu[2] + 35.0f < water30.pelvis_world_qu[2],
+	       "Water ragdoll must sink markedly slower than air ragdoll at 0.5s");
+	Check (water30.pelvis_world_qu[2] < 178.0f && water30.pelvis_world_qu[2] > 120.0f,
+	       "Water ragdoll must begin gentle downward sink at 0.5s");
+
+	for (int f = 0; f < 60; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t air90 {};
+	qr_ragdoll_render_t water90 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &air90) == 1, "Air ragdoll render at 1.5s");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water90) == 1, "Water ragdoll render at 1.5s");
+	Check (air90.pelvis_world_qu[2] < 45.0f, "Air ragdoll should reach floor by 1.5s");
+	Check (water90.pelvis_world_qu[2] < water30.pelvis_world_qu[2] - 5.0f &&
+	           water90.pelvis_world_qu[2] > 60.0f,
+	       "Water ragdoll should still be gently sinking above floor at 1.5s");
+
+	for (int f = 0; f < 360; f++)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	qr_ragdoll_render_t water450 {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &water450) == 1, "Water ragdoll render at 7.5s");
+	Check (water450.pelvis_world_qu[2] < 50.0f,
+	       "Water ragdoll must eventually settle onto floor instead of hanging mid-water");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+struct ChunkSnap
+{
+	bool  valid = false;
+	float pos[3] {};
+	float mat[3][4] {};
+};
+
+void StepActiveChunksWet (int frames)
+{
+	auto markAllChunksWet = [] () {
+		for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+		{
+			qr_chunk_render_t cr {};
+			if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
+				QR_PhysicsCore_SetChunkEnv (s, 1, 0);
+		}
+	};
+	markAllChunksWet ();
+	for (int f = 0; f < frames; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 64);
+		markAllChunksWet ();
+	}
+}
+
+void TestUnderwaterChunksPreserveRotationAndDrift (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
+	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+	qr_ragdoll_spawn_desc_t d = MakeSpawnDesc (30, fix, -120.0f, 160.0f);
+	d.prev_entity_mat12[3] = -134.0f;
+	d.prev_entity_mat12[11] = 160.0f;
+	d.surfaces = &surf_in;
+	d.num_surfaces = 1u;
+	d.meat_uv_box[2] = 1.0f;
+	d.meat_uv_box[3] = 1.0f;
+	d.impulse.has_impulse = 1;
+	d.impulse.is_explosion = 1;
+	d.impulse.damage = 140.0f;
+	d.impulse.allow_gib = 1;
+	d.impulse.hit_pos_qu[0] = -120.0f;
+	d.impulse.hit_pos_qu[1] = 0.0f;
+	d.impulse.hit_pos_qu[2] = 175.0f;
+	d.impulse.hit_dir[0] = 1.0f;
+	d.impulse.hit_dir[1] = 0.25f;
+	d.impulse.hit_dir[2] = -0.15f;
+	Check (QR_PhysicsCore_SpawnDismemberedChunks (&d) >= 1, "Spawn dismembered chunks for water rotation test");
+	Check (QR_PhysicsCore_GetDynamicChunkCount () > 0u, "Dynamic chunks spawned");
+
+	StepActiveChunksWet (15);
+
+	ChunkSnap snaps[QR_MAX_ACTIVE_CHUNKS] {};
+	for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+	{
+		qr_chunk_render_t cr {};
+		if (QR_PhysicsCore_GetChunkRender (s, &cr) && cr.active)
+		{
+			snaps[s].valid = true;
+			std::memcpy (snaps[s].pos, cr.curr_pos_qu, sizeof (snaps[s].pos));
+			std::memcpy (snaps[s].mat, cr.transform.matrix, sizeof (snaps[s].mat));
+		}
+	}
+
+	StepActiveChunksWet (60);
+
+	float maxRotDiff = 0.0f;
+	float maxHorizDrift = 0.0f;
+	float minZDrop = 1e9f;
+	int   compared = 0;
+	for (uint32_t s = 0u; s < QR_MAX_ACTIVE_CHUNKS; s++)
+	{
+		if (!snaps[s].valid)
+			continue;
+		qr_chunk_render_t cr {};
+		if (!QR_PhysicsCore_GetChunkRender (s, &cr) || !cr.active)
+			continue;
+		compared++;
+		float rotDiff = 0.0f;
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 3; c++)
+				rotDiff += std::fabs (cr.transform.matrix[r][c] - snaps[s].mat[r][c]);
+		maxRotDiff = std::max (maxRotDiff, rotDiff);
+		const float dx = cr.curr_pos_qu[0] - snaps[s].pos[0];
+		const float dy = cr.curr_pos_qu[1] - snaps[s].pos[1];
+		maxHorizDrift = std::max (maxHorizDrift, std::hypot (dx, dy));
+		minZDrop = std::min (minZDrop, snaps[s].pos[2] - cr.curr_pos_qu[2]);
+	}
+	Check (compared > 0, "Chunks remain active mid-sink at 0.9s");
+	Check (maxRotDiff > 0.12f, "Underwater chunks preserve gentle rotation instead of dropping rigid");
+	Check (maxHorizDrift > 2.0f, "Underwater chunks keep natural horizontal glide/sway");
+	Check (minZDrop > 5.0f, "Underwater chunks sink downward steadily");
+
+	StepActiveChunksWet (360);
+	Check (QR_PhysicsCore_GetFrozenChunkCount () > 0u,
+	       "Underwater chunks eventually settle onto the floor and freeze");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+bool VerifyChunkEdgesInBounds (const qr_physics_debug_collider_t &c,
+                                 const std::vector<qr_physics_debug_segment_t> &edges)
+{
+	for (uint32_t e = c.first_hull_edge; e < c.first_hull_edge + c.num_hull_edges; e++)
+	{
+		if (edges[e].p0_qu[0] < c.bounds_min_qu[0] - 2.0f || edges[e].p0_qu[0] > c.bounds_max_qu[0] + 2.0f)
+			return false;
+	}
+	return true;
+}
+
+void VerifyCollectedRagdollAndChunkColliders (const std::vector<qr_physics_debug_collider_t> &cols,
+                                              const std::vector<qr_physics_debug_segment_t> &edges,
+                                              uint32_t filled, int min_rag_parts)
+{
+	uint32_t rag_parts = 0u, dyn_chunks = 0u, hull_chunks = 0u;
+	bool     bounds_ok = true;
+	for (uint32_t i = 0u; i < filled; i++)
+	{
+		const qr_physics_debug_collider_t &c = cols[i];
+		if (c.pos_qu[0] < c.bounds_min_qu[0] - 1.0f || c.pos_qu[0] > c.bounds_max_qu[0] + 1.0f)
+			bounds_ok = false;
+		if (c.category == QR_PHYS_DEBUG_CAT_RAGDOLL_PART)
+		{
+			rag_parts++;
+			const bool valid_shape = (c.shape_type == QR_PHYS_DEBUG_SHAPE_CAPSULE ||
+			                          c.shape_type == QR_PHYS_DEBUG_SHAPE_SPHERE);
+			if (!(c.radius_qu > 0.0f && valid_shape))
+				bounds_ok = false;
+		}
+		else if (c.category == QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC)
+		{
+			dyn_chunks++;
+			if (c.shape_type == QR_PHYS_DEBUG_SHAPE_CONVEX_HULL && c.num_hull_edges > 0u)
+			{
+				hull_chunks++;
+				bounds_ok = bounds_ok && VerifyChunkEdgesInBounds (c, edges);
+			}
+		}
+	}
+	Check (static_cast<int> (rag_parts) >= min_rag_parts, "Collected all ragdoll capsule/sphere part colliders");
+	Check (dyn_chunks > 0u && hull_chunks > 0u, "Collected dynamic chunk Jolt convex hull colliders");
+	Check (bounds_ok, "Ragdoll & chunk collider shapes and hull edges stay within world AABBs");
+}
+
+void TestCollectRagdollAndChunkDebugColliders (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
+	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+
+	qr_ragdoll_spawn_desc_t rag = MakeSpawnDesc (20, fix, -64.0f, 36.0f);
+	rag.surfaces = &surf_in;
+	rag.num_surfaces = 1u;
+	Check (QR_PhysicsCore_SpawnRagdoll (&rag) == 1, "Spawn ragdoll for debug collider test");
+
+	qr_ragdoll_spawn_desc_t chunk_desc = MakeSpawnDesc (21, fix, -128.0f, 36.0f);
+	chunk_desc.surfaces = &surf_in;
+	chunk_desc.num_surfaces = 1u;
+	chunk_desc.impulse.has_impulse = 1;
+	chunk_desc.impulse.damage = 60.0f;
+	chunk_desc.impulse.dismember_zone = QR_DISMEMBER_FULL;
+	chunk_desc.impulse.hit_pos_qu[0] = -128.0f;
+	chunk_desc.impulse.hit_pos_qu[2] = 56.0f;
+	const int spawned_chunks = QR_PhysicsCore_SpawnDismemberedChunks (&chunk_desc);
+	Check (spawned_chunks > 0, "Spawned dismembered chunks for debug collider test");
+
+	for (int f = 0; f < 5; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 96);
+	}
+
+	uint32_t                 total_cols = 0u, total_edges = 0u;
+	qr_physics_debug_query_t count_q {};
+	count_q.category_mask = QR_PHYS_DEBUG_ALL;
+	count_q.out_total_colliders = &total_cols;
+	count_q.out_total_hull_edges = &total_edges;
+	QR_PhysicsCore_CollectDebugColliders (&count_q);
+	Check (total_cols > 0u && total_edges > 0u, "Debug query counts ragdoll parts + convex hull chunk edges");
+
+	std::vector<qr_physics_debug_collider_t> cols (total_cols);
+	std::vector<qr_physics_debug_segment_t>  edges (std::max<uint32_t> (total_edges, 1u));
+	qr_physics_debug_query_t                 fill_q {};
+	fill_q.category_mask = QR_PHYS_DEBUG_ALL;
+	fill_q.colliders = cols.data ();
+	fill_q.max_colliders = total_cols;
+	fill_q.hull_edges = edges.data ();
+	fill_q.max_hull_edges = static_cast<uint32_t> (edges.size ());
+	fill_q.out_total_colliders = &total_cols;
+	fill_q.out_total_hull_edges = &total_edges;
+	const uint32_t filled = QR_PhysicsCore_CollectDebugColliders (&fill_q);
+
+	VerifyCollectedRagdollAndChunkColliders (cols, edges, filled, fix.rig->num_parts);
+
+	for (int f = 0; f < 180; f++)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 96);
+	}
+	uint32_t                 frozen_total = 0u, frozen_edges = 0u;
+	qr_physics_debug_query_t frozen_q {};
+	frozen_q.category_mask = QR_PHYS_DEBUG_FROZEN_CHUNKS;
+	frozen_q.out_total_colliders = &frozen_total;
+	frozen_q.out_total_hull_edges = &frozen_edges;
+	QR_PhysicsCore_CollectDebugColliders (&frozen_q);
+	Check (frozen_total > 0u, "Frozen chunk colliders remain inspectable after settling");
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
 } // namespace
 
 int main ()
@@ -315,6 +586,9 @@ int main ()
 	{
 		TestPolicyCallbacksAndWallPin (fix);
 		TestDefaultNeutralPoliciesPostDeathHit (fix);
+		TestRagdollUnderwaterSlowSinking (fix);
+		TestUnderwaterChunksPreserveRotationAndDrift (fix);
+		TestCollectRagdollAndChunkDebugColliders (fix);
 		QR_Rig_Free (fix.rig);
 	}
 	if (g_failures > 0)

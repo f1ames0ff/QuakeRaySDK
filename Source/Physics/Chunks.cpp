@@ -881,8 +881,9 @@ void ChunksInternal_ApplyLiquidForces (float dt)
 	if (!w.initialized || !w.physics_system)
 		return;
 	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
-	const float         damp = std::exp (-3.8f * dt);
-	const JPH::Vec3     buoyancy (0.0f, 0.0f, 12.0f * dt);
+	const float         dampVert = std::exp (-4.2f * dt);
+	const float         dampHoriz = std::exp (-1.8f * dt);
+	const float         buoyancyStep = 16.4f * dt;
 
 	for (const auto &s : g_chunks)
 	{
@@ -890,8 +891,35 @@ void ChunksInternal_ApplyLiquidForces (float dt)
 			continue;
 		if (!bi.IsActive (s.body_id))
 			continue;
-		bi.SetLinearAndAngularVelocity (s.body_id, bi.GetLinearVelocity (s.body_id) * damp + buoyancy,
-		                                bi.GetAngularVelocity (s.body_id) * damp);
+		const JPH::Vec3 v = bi.GetLinearVelocity (s.body_id);
+		const JPH::Vec3 wvel = bi.GetAngularVelocity (s.body_id);
+		const float     vz = v.GetZ ();
+		const float     quadVert = 1.0f / (1.0f + 0.50f * std::fabs (vz) * dt);
+		const float     horizSpeed = std::hypot (v.GetX (), v.GetY ());
+		const float     quadHoriz = 1.0f / (1.0f + 0.25f * horizSpeed * dt);
+		float           nextVx = v.GetX () * (dampHoriz * quadHoriz);
+		float           nextVy = v.GetY () * (dampHoriz * quadHoriz);
+		const float     nextVz = vz * (dampVert * quadVert) + buoyancyStep;
+
+		const float     angRate = s.is_heavy_remnant ? 0.70f : 1.00f;
+		const float     angSpeed = wvel.Length ();
+		const float     dampAng = std::exp (-angRate * dt) / (1.0f + 0.10f * angSpeed * dt);
+		JPH::Vec3       nextW = wvel * dampAng;
+
+		const float sinkFactor = std::clamp ((-vz - 0.18f) / 0.65f, 0.0f, 1.0f);
+		if (sinkFactor > 0.0f)
+		{
+			const float phase =
+			    static_cast<float> (s.age_sec) * 2.1f + static_cast<float> (s.spawn_seq & 1023u) * 1.6180339f;
+			const float swayScale = s.is_heavy_remnant ? 0.30f : 0.48f;
+			const float tumbleScale = s.is_heavy_remnant ? 0.85f : 1.35f;
+			nextVx += std::cos (phase * 0.85f) * (swayScale * sinkFactor * dt);
+			nextVy += std::sin (phase * 0.73f) * (swayScale * sinkFactor * dt);
+			nextW += JPH::Vec3 (std::sin (phase), std::cos (phase * 0.77f), std::sin (phase * 0.53f + 1.1f)) *
+			         (tumbleScale * sinkFactor * dt);
+		}
+
+		bi.SetLinearAndAngularVelocity (s.body_id, JPH::Vec3 (nextVx, nextVy, nextVz), nextW);
 	}
 }
 
@@ -1025,6 +1053,125 @@ int ChunksInternal_SpawnPiece (const ChunkSpawnReq &req)
 	slot->prev_pos_qu[1] = slot->curr_pos_qu[1];
 	slot->prev_pos_qu[2] = slot->curr_pos_qu[2];
 	return 1;
+}
+
+void FillChunkShapeDebugInfo (const JPH::Shape *shape, const JPH::RMat44 &com_xf, float upm,
+                              DebugColliderCollector &out, qr_physics_debug_collider_t &desc)
+{
+	if (!shape)
+	{
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_AABB;
+		for (int a = 0; a < 3; a++)
+			desc.half_extents_qu[a] = 0.5f * (desc.bounds_max_qu[a] - desc.bounds_min_qu[a]);
+		return;
+	}
+	if (shape->GetSubType () == JPH::EShapeSubType::ConvexHull)
+	{
+		DebugCollector_AddShapeHullEdges (out, desc, shape, com_xf, JPH::Vec3::sZero (), upm);
+		const JPH::Vec3 he = shape->GetLocalBounds ().GetExtent ();
+		desc.half_extents_qu[0] = he.GetX () * upm;
+		desc.half_extents_qu[1] = he.GetY () * upm;
+		desc.half_extents_qu[2] = he.GetZ () * upm;
+		return;
+	}
+	if (shape->GetSubType () == JPH::EShapeSubType::Box)
+	{
+		const JPH::Vec3 he = static_cast<const JPH::BoxShape *> (shape)->GetHalfExtent ();
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_BOX;
+		desc.half_extents_qu[0] = he.GetX () * upm;
+		desc.half_extents_qu[1] = he.GetY () * upm;
+		desc.half_extents_qu[2] = he.GetZ () * upm;
+		return;
+	}
+	desc.shape_type = QR_PHYS_DEBUG_SHAPE_AABB;
+	for (int a = 0; a < 3; a++)
+		desc.half_extents_qu[a] = 0.5f * (desc.bounds_max_qu[a] - desc.bounds_min_qu[a]);
+}
+
+uint32_t BuildChunkCommonFlags (bool sleeping, bool wall_pinned, bool is_weapon, bool is_heavy, bool promoted)
+{
+	uint32_t flags = 0u;
+	if (sleeping)
+		flags |= QR_PHYS_DEBUG_FLAG_SLEEPING;
+	if (wall_pinned)
+		flags |= QR_PHYS_DEBUG_FLAG_WALL_PINNED;
+	if (is_weapon)
+		flags |= QR_PHYS_DEBUG_FLAG_WEAPON_PROP;
+	if (is_heavy)
+		flags |= QR_PHYS_DEBUG_FLAG_HEAVY_REMNANT;
+	if (promoted)
+		flags |= QR_PHYS_DEBUG_FLAG_PROMOTED_STATIC;
+	return flags;
+}
+
+void CollectSingleDynamicChunkCollider (const ChunkSlot &slot, const JPH::BodyLockInterface &bli,
+                                        DebugColliderCollector &out)
+{
+	if (!slot.active || slot.body_id.IsInvalid ())
+		return;
+	JPH::BodyLockRead lock (bli, slot.body_id);
+	if (!lock.Succeeded ())
+		return;
+
+	const JPH::Body &body = lock.GetBody ();
+	const float      upm = UnitsPerMeter ();
+	const JPH::RVec3 p = body.GetPosition ();
+	const JPH::Quat  q = body.GetRotation ();
+
+	qr_physics_debug_collider_t desc {};
+	desc.category = QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC;
+	desc.flags = BuildChunkCommonFlags (!body.IsActive (), false, slot.is_weapon_prop, slot.is_heavy_remnant, false);
+	desc.source_id = slot.spawn_seq;
+	DebugCollector_SetBoundsFromAABox (body.GetWorldSpaceBounds (), upm, desc);
+	desc.pos_qu[0] = static_cast<float> (p.GetX ()) * upm;
+	desc.pos_qu[1] = static_cast<float> (p.GetY ()) * upm;
+	desc.pos_qu[2] = static_cast<float> (p.GetZ ()) * upm;
+	desc.rot_quat[0] = q.GetX ();
+	desc.rot_quat[1] = q.GetY ();
+	desc.rot_quat[2] = q.GetZ ();
+	desc.rot_quat[3] = q.GetW ();
+	FillChunkShapeDebugInfo (body.GetShape (), body.GetCenterOfMassTransform (), upm, out, desc);
+	DebugCollector_AddCollider (out, desc);
+}
+
+void CollectSingleFrozenChunkCollider (const FrozenChunk &fc, DebugColliderCollector &out)
+{
+	const float upm = UnitsPerMeter ();
+
+	qr_physics_debug_collider_t desc {};
+	desc.category = QR_PHYS_DEBUG_CAT_CHUNK_FROZEN;
+	desc.flags = BuildChunkCommonFlags (true, fc.wall_pinned, fc.is_weapon_prop, fc.is_heavy_remnant,
+	                                    fc.promoted_to_static);
+	desc.source_id = fc.unique_slot_id;
+	DebugCollector_SetBoundsFromAABox (fc.world_bounds_m, upm, desc);
+	desc.pos_qu[0] = static_cast<float> (fc.pos_m.GetX ()) * upm;
+	desc.pos_qu[1] = static_cast<float> (fc.pos_m.GetY ()) * upm;
+	desc.pos_qu[2] = static_cast<float> (fc.pos_m.GetZ ()) * upm;
+	desc.rot_quat[0] = fc.rot.GetX ();
+	desc.rot_quat[1] = fc.rot.GetY ();
+	desc.rot_quat[2] = fc.rot.GetZ ();
+	desc.rot_quat[3] = fc.rot.GetW ();
+
+	const JPH::Vec3   com_off = fc.shape ? (fc.rot * fc.shape->GetCenterOfMass ()) : JPH::Vec3::sZero ();
+	const JPH::RMat44 com_xf = JPH::RMat44::sRotationTranslation (fc.rot, fc.pos_m + com_off);
+	FillChunkShapeDebugInfo (fc.shape.GetPtr (), com_xf, upm, out, desc);
+	DebugCollector_AddCollider (out, desc);
+}
+
+void ChunksInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if ((mask & QR_PHYS_DEBUG_DYNAMIC_CHUNKS) != 0u && w.initialized && w.physics_system)
+	{
+		const JPH::BodyLockInterface &bli = w.physics_system->GetBodyLockInterface ();
+		for (const ChunkSlot &slot : g_chunks)
+			CollectSingleDynamicChunkCollider (slot, bli, out);
+	}
+	if ((mask & QR_PHYS_DEBUG_FROZEN_CHUNKS) != 0u)
+	{
+		for (const FrozenChunk &fc : g_frozen_chunks)
+			CollectSingleFrozenChunkCollider (fc, out);
+	}
 }
 
 struct DismemberSpawnPrep

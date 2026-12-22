@@ -23,6 +23,7 @@
 #include "RHI/RhiSurfaceStainPass.h"
 #include "Scene.h"
 #include "SpatialFrame.h"
+#include "UnderwaterBubbles.h"
 
 #include <bit>
 #include <cmath>
@@ -1196,6 +1197,292 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     TestLiquidSplashFlagsAndMedia(worldUpY);
 }
 
+void TestUnderwaterBubblesPresetAndModeYaml()
+{
+    Check(std::string_view(EditorParticleRenderModeLabel(QR_GPU_PARTICLE_RENDER_BUBBLE)) == "bubble",
+          "QR_GPU_PARTICLE_RENDER_BUBBLE label must be 'bubble'");
+
+    EditorParticleEmitterDef bub;
+    bub.name = "air_bubbles";
+    ApplyEditorParticlePreset(EditorParticlePreset::UnderwaterBubbles, bub);
+    Check(bub.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+              bub.popOnLiquidExit && bub.affectedByMedia && bub.buoyancy > 0.0f,
+          "UnderwaterBubbles preset must enable bubble render mode, buoyancy, and popOnLiquidExit");
+
+    const QrParticleBurstInfo burst = BuildEditorBurstQuakeUnits(bub);
+    Check(burst.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+              (burst.flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u,
+          "UnderwaterBubbles burst builder must preserve bubble render mode and pop flag");
+
+    std::string yaml;
+    MergeEditorLevelParticlesYaml(yaml, "q1dm4", { bub }, {});
+    std::vector<EditorParticleEmitterDef> em;
+    std::vector<EditorVectorFieldDef> vf;
+    ReadEditorLevelParticlesYaml(yaml, "q1dm4", em, vf);
+    Check(em.size() == 1u && em[0].preset == EditorParticlePreset::UnderwaterBubbles &&
+              em[0].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE && em[0].popOnLiquidExit,
+          "UnderwaterBubbles YAML round-trip must preserve preset, renderMode, and popOnLiquidExit");
+
+    QrParticleBurstInfo splashBursts[4] = {};
+    QrLiquidSplashInfo water = {};
+    water.medium = QR_PARTICLE_MEDIUM_WATER;
+    const QrFloat3D up = { { 0.0f, 0.0f, 1.0f } };
+    Check(qrBuildLiquidSplashBursts(&water, &up, 4u, splashBursts) == 2u &&
+              splashBursts[1].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE,
+          "Water splash bubbles burst must use QR_GPU_PARTICLE_RENDER_BUBBLE");
+}
+
+void TestLiquidSplashVolumeDominantScaling()
+{
+    const QrFloat3D up = { { 0.0f, 0.0f, 1.0f } };
+    auto makeWater = [&](float sizeScale, float energy)
+    {
+        QrLiquidSplashInfo s = {};
+        s.medium = QR_PARTICLE_MEDIUM_WATER;
+        s.normal = up;
+        s.sizeScale = sizeScale;
+        s.impactEnergy = energy;
+        QrParticleBurstInfo out[4] = {};
+        const uint32_t n = qrBuildLiquidSplashBursts(&s, &up, 4u, out);
+        Check(n == 2u, "Expected water drops + bubbles bursts");
+        return std::pair<QrParticleBurstInfo, QrParticleBurstInfo>{ out[0], out[1] };
+    };
+
+    const auto bullet = makeWater(0.36f, 1.0f);
+    const auto human = makeWater(1.60f, 1.0f);
+    const auto monster = makeWater(2.50f, 1.0f);
+    Check(bullet.first.count <= 6u && bullet.second.count <= 3u,
+          "Small fast projectile must emit minimal water splash drops/bubbles");
+    Check(human.first.count >= bullet.first.count * 10u &&
+              human.first.speedMax > bullet.first.speedMax &&
+              human.first.originJitterRadius > bullet.first.originJitterRadius &&
+              human.first.lifetimeMax > bullet.first.lifetimeMax,
+          "Humanoid splash must heavily exceed small bullet splash at equal impact speed");
+    Check(monster.first.count > human.first.count && monster.first.count >= 150u,
+          "Large monster splash must scale above humanoid splash");
+
+    const auto slowHuman = makeWater(1.60f, 0.50f);
+    const auto fastHuman = makeWater(1.60f, 2.00f);
+    Check(fastHuman.first.count > slowHuman.first.count &&
+              fastHuman.first.speedMax > slowHuman.first.speedMax,
+          "Impact speed must remain a monotonic secondary modifier");
+    const float volRatio = float(human.first.count) / float(std::max(bullet.first.count, 1u));
+    const float speedRatio = float(fastHuman.first.count) / float(std::max(slowHuman.first.count, 1u));
+    Check(volRatio > speedRatio * 10.0f,
+          "Object volume must strongly dominate splash count over impact speed");
+
+    QrAutoLiquidSplashEvent evBuf[4] = {};
+    Check(qrConsumeAutoLiquidSplashes(nullptr, 4u, evBuf) == 0u,
+          "qrConsumeAutoLiquidSplashes must safely return 0 on null instance");
+}
+
+std::vector<QrMediumVolume> BuildBubbleEmitterTestMedia()
+{
+    QrMediumVolume water = {};
+    water.kind = QR_PARTICLE_MEDIUM_WATER;
+    water.priority = 1;
+    water.worldFromLocal.matrix[0][0] = 4.0f;
+    water.worldFromLocal.matrix[1][1] = 4.0f;
+    water.worldFromLocal.matrix[2][2] = 4.0f;
+
+    QrMediumVolume slime = {};
+    slime.kind = QR_PARTICLE_MEDIUM_SLIME;
+    slime.priority = 1;
+    slime.worldFromLocal.matrix[0][0] = 2.0f;
+    slime.worldFromLocal.matrix[1][1] = 2.0f;
+    slime.worldFromLocal.matrix[2][2] = 2.0f;
+    slime.worldFromLocal.matrix[0][3] = 10.0f;
+
+    QrMediumVolume lava = {};
+    lava.kind = QR_PARTICLE_MEDIUM_LAVA;
+    lava.priority = 1;
+    lava.worldFromLocal.matrix[0][0] = 2.0f;
+    lava.worldFromLocal.matrix[1][1] = 2.0f;
+    lava.worldFromLocal.matrix[2][2] = 2.0f;
+    lava.worldFromLocal.matrix[0][3] = -10.0f;
+
+    QrMediumVolume airPocket = {};
+    airPocket.kind = QR_PARTICLE_MEDIUM_AIR;
+    airPocket.priority = 5;
+    airPocket.worldFromLocal.matrix[0][0] = 1.0f;
+    airPocket.worldFromLocal.matrix[1][1] = 1.0f;
+    airPocket.worldFromLocal.matrix[2][2] = 1.0f;
+    airPocket.worldFromLocal.matrix[0][3] = 2.0f;
+
+    return { water, slime, lava, airPocket };
+}
+
+void VerifySubmergedMoverBubbles(qray::UnderwaterBubbleEmitter &emitter, qray::UnderwaterBubbleFrameContext &fctx)
+{
+    qray::LiquidWakeMoverBounds sinkingCorpse = {};
+    sinkingCorpse.allowAutoSplash = true;
+    sinkingCorpse.hasPrev = true;
+    sinkingCorpse.prevMin[0] = -0.3f; sinkingCorpse.prevMin[1] = -0.3f; sinkingCorpse.prevMin[2] = 0.2f;
+    sinkingCorpse.prevMax[0] =  0.3f; sinkingCorpse.prevMax[1] =  0.3f; sinkingCorpse.prevMax[2] = 1.0f;
+    sinkingCorpse.min[0]     = -0.3f; sinkingCorpse.min[1]     = -0.3f; sinkingCorpse.min[2] = 0.14f;
+    sinkingCorpse.max[0]     =  0.3f; sinkingCorpse.max[1]     =  0.3f; sinkingCorpse.max[2] = 0.94f;
+
+    qray::LiquidWakeMoverBounds idleCorpse = sinkingCorpse;
+    idleCorpse.min[0] = 1.0f; idleCorpse.max[0] = 1.6f;
+    idleCorpse.prevMin[0] = 1.0f; idleCorpse.prevMax[0] = 1.6f;
+    idleCorpse.min[2] = idleCorpse.prevMin[2] = -2.0f;
+    idleCorpse.max[2] = idleCorpse.prevMax[2] = -1.2f;
+
+    qray::LiquidWakeMoverBounds doorMover = sinkingCorpse;
+    doorMover.allowAutoSplash = false;
+
+    qray::LiquidWakeMoverBounds airMover = sinkingCorpse;
+    airMover.prevMin[2] = 8.2f; airMover.prevMax[2] = 9.0f;
+    airMover.min[2] = 8.0f; airMover.max[2] = 8.8f;
+
+    std::vector<qray::LiquidWakeMoverBounds> movers = { idleCorpse, doorMover, airMover };
+    std::vector<QrParticleBurstInfo> bursts;
+    emitter.Clear();
+    fctx.dt = 0.05f;
+    fctx.simTime = 0.05f;
+    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
+    Check(bursts.empty(), "Stationary, air, and door movers must not emit corpse bubbles");
+
+    movers.push_back(sinkingCorpse);
+    emitter.EmitFromSubmergedMovers(fctx, movers, bursts);
+    Check(bursts.size() == 1u && bursts[0].count >= 1u &&
+              bursts[0].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE,
+          "Sinking submerged corpse (Z-up) must emit rising air bubbles");
+
+    // Verify Y-up coordinate convention too
+    emitter.Clear();
+    fctx.worldUp[0] = 0.0f; fctx.worldUp[1] = 1.0f; fctx.worldUp[2] = 0.0f;
+    qray::LiquidWakeMoverBounds yUpMover = {};
+    yUpMover.allowAutoSplash = true;
+    yUpMover.hasPrev = true;
+    yUpMover.prevMin[0] = -0.3f; yUpMover.prevMin[1] = 0.2f;  yUpMover.prevMin[2] = -0.3f;
+    yUpMover.prevMax[0] =  0.3f; yUpMover.prevMax[1] = 1.0f;  yUpMover.prevMax[2] =  0.3f;
+    yUpMover.min[0]     = -0.3f; yUpMover.min[1]     = 0.14f; yUpMover.min[2]     = -0.3f;
+    yUpMover.max[0]     =  0.3f; yUpMover.max[1]     = 0.94f; yUpMover.max[2]     =  0.3f;
+    bursts.clear();
+    emitter.EmitFromSubmergedMovers(fctx, { yUpMover }, bursts);
+    Check(bursts.size() == 1u && Near(bursts[0].direction.data[1], 1.0f, 0.35f),
+          "Sinking submerged corpse (Y-up) must emit bubbles aligned with worldUp");
+}
+
+void TestUnderwaterSmokeAndMoverBubbleEmitter()
+{
+    const std::vector<QrMediumVolume> media = BuildBubbleEmitterTestMedia();
+    const float ptWater[3] = { 0.0f, 0.0f, 0.0f };
+    const float ptSlime[3] = { 10.0f, 0.0f, 0.0f };
+    const float ptLava[3] = { -10.0f, 0.0f, 0.0f };
+    const float ptPocket[3] = { 2.0f, 0.0f, 0.0f };
+    const float ptAir[3] = { 0.0f, 0.0f, 8.0f };
+    Check(qray::FindWaterOrSlimeMediumAt(media, ptWater) == QR_PARTICLE_MEDIUM_WATER, "Point inside water");
+    Check(qray::FindWaterOrSlimeMediumAt(media, ptSlime) == QR_PARTICLE_MEDIUM_SLIME, "Point inside slime");
+    Check(qray::FindWaterOrSlimeMediumAt(media, ptLava) == QR_PARTICLE_MEDIUM_AIR, "Lava excluded from bubble media");
+    Check(qray::FindWaterOrSlimeMediumAt(media, ptPocket) == QR_PARTICLE_MEDIUM_AIR, "High-priority air pocket wins");
+    Check(qray::FindWaterOrSlimeMediumAt(media, ptAir) == QR_PARTICLE_MEDIUM_AIR, "Outside volume is air");
+
+    auto makeSmokeVert = [](float x, float y, float z, float age01, float radius, float seed)
+    {
+        QrVertex v{};
+        v.position[0] = x;
+        v.position[1] = y;
+        v.position[2] = z;
+        v.normal[0] = age01;
+        v.normal[1] = radius;
+        v.normal[2] = seed;
+        v.texCoordLayer1[0] = 0.8f;
+        v.texCoordLayer1[1] = 1.0f;
+        return v;
+    };
+
+    const std::vector<QrVertex> mixedVerts = {
+        makeSmokeVert(0.0f, 0.0f, 1.0f, 0.1f, 0.25f, 12.0f),
+        makeSmokeVert(0.0f, 0.0f, 1.0f, 0.1f, 0.25f, 12.0f),
+        makeSmokeVert(0.0f, 0.0f, 1.0f, 0.1f, 0.25f, 12.0f),
+        makeSmokeVert(0.0f, 0.0f, 1.0f, 0.1f, 0.25f, 12.0f),
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 99.0f),
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 99.0f),
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 99.0f),
+    };
+    const std::vector<uint32_t> mixedIdx = { 0u, 1u, 2u, 0u, 2u, 3u, 4u, 5u, 6u };
+    QrRasterizedGeometryUploadInfo smokeInfo = {};
+    smokeInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    smokeInfo.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_SMOKE | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+    smokeInfo.transform.matrix[0][0] = 1.0f;
+    smokeInfo.transform.matrix[1][1] = 1.0f;
+    smokeInfo.transform.matrix[2][2] = 1.0f;
+    smokeInfo.pVertices = mixedVerts.data();
+    smokeInfo.vertexCount = static_cast<uint32_t>(mixedVerts.size());
+    smokeInfo.pIndices = mixedIdx.data();
+    smokeInfo.indexCount = static_cast<uint32_t>(mixedIdx.size());
+
+    std::vector<QrVertex> filteredVerts;
+    std::vector<uint32_t> filteredIdx;
+    std::vector<qray::UnderwaterSmokeEvent> smokeEvents;
+    Check(qray::FilterUnderwaterSmokeUpload(smokeInfo, media, filteredVerts, filteredIdx, smokeEvents),
+          "Mixed batch must strip underwater smoke");
+    Check(filteredVerts.size() == 3u && filteredIdx.empty() && filteredVerts[0].position[2] == 8.0f,
+          "Only air smoke triangle should survive filtering");
+    Check(smokeEvents.size() == 1u && smokeEvents[0].medium == QR_PARTICLE_MEDIUM_WATER,
+          "2 triangles of one underwater puff quad must deduplicate into 1 smoke event");
+
+    const std::vector<QrVertex> airVerts = {
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 77.0f),
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 77.0f),
+        makeSmokeVert(0.0f, 0.0f, 8.0f, 0.2f, 0.30f, 77.0f),
+    };
+    smokeInfo.pVertices = airVerts.data();
+    smokeInfo.vertexCount = 3u;
+    smokeInfo.pIndices = nullptr;
+    smokeInfo.indexCount = 0u;
+    filteredVerts.clear();
+    smokeEvents.clear();
+    Check(!qray::FilterUnderwaterSmokeUpload(smokeInfo, media, filteredVerts, filteredIdx, smokeEvents),
+          "All-air smoke batch must return false without rewriting");
+
+    const std::vector<QrVertex> allWaterVerts = {
+        makeSmokeVert(0.0f, 0.0f, 0.0f, 0.05f, 0.30f, 55.0f),
+        makeSmokeVert(0.0f, 0.0f, 0.0f, 0.05f, 0.30f, 55.0f),
+        makeSmokeVert(0.0f, 0.0f, 0.0f, 0.05f, 0.30f, 55.0f),
+    };
+    smokeInfo.pVertices = allWaterVerts.data();
+    smokeInfo.vertexCount = 3u;
+    Check(qray::FilterUnderwaterSmokeUpload(smokeInfo, media, filteredVerts, filteredIdx, smokeEvents) &&
+              filteredVerts.empty() && smokeEvents.size() == 1u,
+          "All-underwater smoke batch must strip cleanly to zero surviving vertices");
+
+    qray::UnderwaterBubbleEmitter emitter;
+    qray::UnderwaterBubbleFrameContext fctx = {};
+    fctx.dt = 0.016f;
+    fctx.simTime = 0.016f;
+    fctx.worldUp[0] = 0.0f;
+    fctx.worldUp[1] = 0.0f;
+    fctx.worldUp[2] = 1.0f;
+    fctx.pMediumVolumes = media.data();
+    fctx.mediumVolumeCount = static_cast<uint32_t>(media.size());
+
+    std::vector<QrParticleBurstInfo> bursts;
+    emitter.EmitFromSmokeEvents(fctx, smokeEvents, bursts);
+    Check(bursts.size() == 1u && bursts[0].count >= 3u &&
+              bursts[0].renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE &&
+              (bursts[0].flags & QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT) != 0u &&
+              (bursts[0].flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u,
+          "Fresh underwater smoke must immediately emit bubble burst");
+
+    bursts.clear();
+    fctx.simTime += 0.016f;
+    emitter.EmitFromSmokeEvents(fctx, smokeEvents, bursts);
+    Check(bursts.empty(), "Immediate repeated frame for tracked puff must respect cooldown");
+
+    fctx.dt = 0.08f;
+    fctx.simTime += 0.08f;
+    emitter.EmitFromSmokeEvents(fctx, smokeEvents, bursts);
+    fctx.simTime += 0.08f;
+    emitter.EmitFromSmokeEvents(fctx, smokeEvents, bursts);
+    Check(bursts.size() == 1u && bursts[0].count <= 2u,
+          "Cooldown expiration for lingering puff must emit gentle trailing bubbles");
+
+    VerifySubmergedMoverBubbles(emitter, fctx);
+}
+
 } // namespace
 
 int main()
@@ -1216,6 +1503,9 @@ int main()
         TestMediumPresetsAndYamlRoundTrip();
         TestLiquidSplashesRainShatterAndModPresets();
         TestQrSpawnLiquidSplashApiAndBuilder();
+        TestUnderwaterBubblesPresetAndModeYaml();
+        TestLiquidSplashVolumeDominantScaling();
+        TestUnderwaterSmokeAndMoverBubbleEmitter();
         std::cout << "qray_gpu_particles_tests: all checks passed\n";
         return 0;
     }

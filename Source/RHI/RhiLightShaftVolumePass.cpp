@@ -174,6 +174,7 @@ bool RhiLightShaftVolumePass::CreateBindingLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
         depthBoundsLayout = device->createBindingLayout(desc);
     }
 
@@ -335,6 +336,7 @@ void RhiLightShaftVolumePass::RetireTarget(Target &target)
         frameContext->Retire(std::move(target.integratedTexture));
         frameContext->Retire(std::move(target.depthBoundsTexture));
         frameContext->Retire(std::move(target.depthWorldTexture));
+        frameContext->Retire(std::move(target.primaryToReflRefrTexture));
         frameContext->Retire(std::move(target.paramsBuffer));
         frameContext->Retire(std::move(target.lightListBuffer));
         frameContext->Retire(std::move(target.smokeListBuffer));
@@ -438,7 +440,9 @@ bool RhiLightShaftVolumePass::CreateTargetBindingSets(uint32_t slotIndex)
 
     target.depthBoundsSet = nullptr;
     target.depthWorldTexture = nullptr;
+    target.primaryToReflRefrTexture = nullptr;
     target.depthWorldHandle = 0;
+    target.primaryToReflRefrHandle = 0;
     target.depthWorldWidth = 0;
     target.depthWorldHeight = 0;
     target.occluderDepthTexture = nullptr;
@@ -609,14 +613,35 @@ void RhiLightShaftVolumePass::RetireDepthBoundsResources(Target &target)
     {
         frameContext->Retire(std::move(target.depthBoundsSet));
         frameContext->Retire(std::move(target.depthWorldTexture));
+        frameContext->Retire(std::move(target.primaryToReflRefrTexture));
     }
     target.depthBoundsSet = nullptr;
     target.depthWorldTexture = nullptr;
+    target.primaryToReflRefrTexture = nullptr;
     target.depthWorldHandle = 0;
+    target.primaryToReflRefrHandle = 0;
     target.depthWorldWidth = 0;
     target.depthWorldHeight = 0;
     target.occluderDepthTexture = nullptr;
     target.occluderDepthHandle = 0;
+}
+
+static bool FetchDepthBoundsEngineImage(const RhiLightShaftVolumePass::DepthBoundsInput &depthBounds,
+                                        FramebufferImageIndex imageIndex,
+                                        uint32_t frameIndex,
+                                        uint64_t &outHandle,
+                                        uint64_t &outView,
+                                        VkFormat &outFormat,
+                                        VkExtent2D &outExtent)
+{
+    const ResolutionState resolutionState = { depthBounds.renderWidth, depthBounds.renderHeight, 0, 0 };
+    const auto [image, view, format, extent] =
+        depthBounds.framebuffers->GetImageHandles(imageIndex, frameIndex, resolutionState);
+    outHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    outView = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+    outFormat = format;
+    outExtent = extent;
+    return outHandle != 0 && extent.width == depthBounds.renderWidth && extent.height == depthBounds.renderHeight;
 }
 
 bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
@@ -624,20 +649,27 @@ bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
                                                    const DepthBoundsInput &depthBounds,
                                                    nvrhi::ITexture *pEffectiveOccluder)
 {
-    const ResolutionState resolutionState = { depthBounds.renderWidth, depthBounds.renderHeight, 0, 0 };
-    const auto [image, view, format, extent] =
-        depthBounds.framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_WORLD, frameIndex, resolutionState);
-    const uint64_t imageHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-    const uint64_t imageView = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-    if (imageHandle == 0 || extent.width != depthBounds.renderWidth || extent.height != depthBounds.renderHeight)
+    uint64_t depthHandle = 0;
+    uint64_t depthView = 0;
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    VkExtent2D depthExtent = {};
+    uint64_t primaryHandle = 0;
+    uint64_t primaryView = 0;
+    VkFormat primaryFormat = VK_FORMAT_UNDEFINED;
+    VkExtent2D primaryExtent = {};
+    if (!FetchDepthBoundsEngineImage(depthBounds, FB_IMAGE_INDEX_DEPTH_WORLD, frameIndex,
+                                     depthHandle, depthView, depthFormat, depthExtent) ||
+        !FetchDepthBoundsEngineImage(depthBounds, FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR, frameIndex,
+                                     primaryHandle, primaryView, primaryFormat, primaryExtent))
     {
         return false;
     }
 
     const uint64_t occluderHandle =
         pEffectiveOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
-    if (target.depthWorldHandle == imageHandle && target.depthWorldWidth == extent.width &&
-        target.depthWorldHeight == extent.height && target.depthWorldTexture != nullptr &&
+    if (target.depthWorldHandle == depthHandle && target.depthWorldWidth == depthExtent.width &&
+        target.depthWorldHeight == depthExtent.height && target.depthWorldTexture != nullptr &&
+        target.primaryToReflRefrHandle == primaryHandle && target.primaryToReflRefrTexture != nullptr &&
         target.occluderDepthTexture == pEffectiveOccluder && target.occluderDepthHandle == occluderHandle &&
         target.depthBoundsSet != nullptr)
     {
@@ -645,11 +677,16 @@ bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
     }
 
     RetireDepthBoundsResources(target);
-    const std::string debugName = "RhiLightShaftVolumePass depthWorld frame " + std::to_string(frameIndex);
+    const std::string slotSuffix = " frame " + std::to_string(frameIndex);
     target.depthWorldTexture = rhi::wrapEngineStorageImage(
-        device, imageHandle, imageView, format, extent.width, extent.height, debugName);
-    if (target.depthWorldTexture == nullptr)
+        device, depthHandle, depthView, depthFormat, depthExtent.width, depthExtent.height,
+        "RhiLightShaftVolumePass depthWorld" + slotSuffix);
+    target.primaryToReflRefrTexture = rhi::wrapEngineStorageImage(
+        device, primaryHandle, primaryView, primaryFormat, primaryExtent.width, primaryExtent.height,
+        "RhiLightShaftVolumePass primaryToReflRefr" + slotSuffix);
+    if (target.depthWorldTexture == nullptr || target.primaryToReflRefrTexture == nullptr)
     {
+        RetireDepthBoundsResources(target);
         return false;
     }
 
@@ -659,6 +696,7 @@ bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
         1, target.depthBoundsTexture, nvrhi::Format::RG32_FLOAT, nvrhi::TextureSubresourceSet(),
         nvrhi::TextureDimension::Texture2D));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, pEffectiveOccluder));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.primaryToReflRefrTexture));
     target.depthBoundsSet = device->createBindingSet(setDesc, depthBoundsLayout);
     if (target.depthBoundsSet == nullptr)
     {
@@ -666,9 +704,10 @@ bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
         return false;
     }
 
-    target.depthWorldHandle = imageHandle;
-    target.depthWorldWidth = extent.width;
-    target.depthWorldHeight = extent.height;
+    target.depthWorldHandle = depthHandle;
+    target.primaryToReflRefrHandle = primaryHandle;
+    target.depthWorldWidth = depthExtent.width;
+    target.depthWorldHeight = depthExtent.height;
     target.occluderDepthTexture = pEffectiveOccluder;
     target.occluderDepthHandle = occluderHandle;
     return true;
@@ -918,6 +957,8 @@ void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandL
 {
     pCommandList->beginTrackingTextureState(target.depthWorldTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->beginTrackingTextureState(target.primaryToReflRefrTexture, nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->setTextureState(target.depthBoundsTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
 
@@ -931,6 +972,8 @@ void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandL
     pCommandList->setTextureState(target.depthBoundsTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->setTextureState(target.depthWorldTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.primaryToReflRefrTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->commitBarriers();
 }

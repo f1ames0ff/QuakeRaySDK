@@ -18,6 +18,7 @@
 #include "EditorGui.h"
 
 #include "EditorFieldCatalog.h"
+#include "Scene.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -28,6 +29,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -596,6 +599,50 @@ float EditorGuiIconButtonSize()
     return std::max(Scaled(kEditorGuiResetSize), ImGui::GetFrameHeight());
 }
 
+void DrawCameraIcon(ImDrawList *drawList, ImVec2 bMin, ImVec2 bMax, ImU32 color)
+{
+    const float w = bMax.x - bMin.x;
+    const float h = bMax.y - bMin.y;
+    const float s = std::min(w, h);
+    const float cx = 0.5f * (bMin.x + bMax.x);
+    const float cy = 0.5f * (bMin.y + bMax.y);
+    const float u = s * 0.042f;
+    const float t = std::max(1.2f, 1.35f * g_uiScale);
+
+    // Top viewfinder bump.
+    drawList->AddQuad(ImVec2(cx - 2.4f * u, cy - 6.2f * u),
+                      ImVec2(cx + 2.4f * u, cy - 6.2f * u),
+                      ImVec2(cx + 3.6f * u, cy - 3.8f * u),
+                      ImVec2(cx - 3.6f * u, cy - 3.8f * u), color, t);
+    // Camera body outline.
+    drawList->AddRect(ImVec2(cx - 7.2f * u, cy - 3.8f * u),
+                      ImVec2(cx + 7.2f * u, cy + 5.8f * u), color, 2.0f * u, 0, t);
+    // Center lens ring and top-right indicator dot.
+    drawList->AddCircle(ImVec2(cx, cy + 1.0f * u), std::max(2.0f, 3.0f * u), color, 16, t);
+    drawList->AddCircleFilled(ImVec2(cx + 4.7f * u, cy - 1.6f * u), std::max(1.0f, 0.9f * u), color, 8);
+}
+
+bool EditorGuiCameraButton(const char *id, const char *tooltip, bool enabled)
+{
+    const float sz = EditorGuiIconButtonSize();
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(40, 50, 64, 235));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(56, 76, 102, 245));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ColorU8(68, 98, 134, 255));
+    const bool clicked = ImGui::Button(id != nullptr ? id : "##camera", ImVec2(sz, sz));
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    DrawCameraIcon(ImGui::GetWindowDrawList(), bMin, bMax,
+                   enabled ? ColorImU32(220, 230, 242) : ColorImU32(112, 120, 132));
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    ImGui::EndDisabled();
+    ShowTooltip(tooltip, true);
+    return clicked;
+}
+
 float EditorGuiFitButtonWidth(const char *label, float minUnscaledWidth)
 {
     const float textW =
@@ -1092,6 +1139,36 @@ bool EditorGuiIconButton(const char *id, EditorGuiIcon icon, uint32_t textColor,
                       allowWhenDisabled);
 }
 
+bool EditorGuiDangerTrashButton(const char *label, const char *id, const char *tooltip,
+                                bool enabled)
+{
+    const std::string icon = MakeIconButtonLabel(kFaTrash, "X", "");
+    std::string display = icon;
+    if (label != nullptr && label[0] != '\0')
+    {
+        display += " ";
+        display += label;
+    }
+    std::string buttonLabel = display;
+    if (id != nullptr && id[0] != '\0')
+    {
+        buttonLabel += "##";
+        buttonLabel += id;
+    }
+
+    const float width = EditorGuiFitButtonWidth(display.c_str());
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleColor(ImGuiCol_Button, ColorU8(160, 40, 40, 238));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ColorU8(200, 54, 54, 250));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ColorU8(128, 28, 28, 255));
+    ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(255, 238, 238, 255));
+    const bool clicked = ImGui::Button(buttonLabel.c_str(), ImVec2(width, 0.0f));
+    ImGui::PopStyleColor(4);
+    ImGui::EndDisabled();
+    ShowTooltip(tooltip, true);
+    return enabled && clicked;
+}
+
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd)
 {
     int32_t clicked = -1;
@@ -1179,7 +1256,9 @@ bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxV
         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ColorU8(96, 104, 116, 180));
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ColorU8(120, 130, 145, 220));
     }
-    const bool edited = ImGui::SliderFloat("##slf", &editVal, minVal, maxVal, fmt);
+    const ImGuiSliderFlags flags =
+        resolved.logarithmic ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None;
+    const bool edited = ImGui::SliderFloat("##slf", &editVal, minVal, maxVal, fmt, flags);
     if (resolved.mixed)
     {
         ImGui::PopStyleColor(3);
@@ -1191,6 +1270,24 @@ bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxV
     ImGui::EndDisabled();
     EndTwoColumnRow("##rst_slf", resolved, layout);
     ImGui::PopID();
+    return edited;
+}
+
+bool EditorGuiLightPowerSlider(const char *id, float *power, const EditorGuiRowOpts &opts)
+{
+    EditorGuiRowOpts powerOpts = opts;
+    if (powerOpts.format == nullptr)
+    {
+        powerOpts.format = "%.2f";
+    }
+    powerOpts.logarithmic = true;
+    float val = (power != nullptr && std::isfinite(*power)) ? std::max(*power, 0.0f) : 0.0f;
+    const bool edited =
+        EditorGuiSliderFloat(id, &val, kEditorLightPowerMin, kEditorLightPowerMax, powerOpts);
+    if (edited && power != nullptr)
+    {
+        *power = std::isfinite(val) ? std::max(val, 0.0f) : 0.0f;
+    }
     return edited;
 }
 
@@ -1271,6 +1368,146 @@ bool EditorGuiCombo(const char *id, int32_t *selected, const char *const *items,
     return edited;
 }
 
+namespace
+{
+
+struct FilteredComboCache
+{
+    ImGuiID popupId = 0;
+    int32_t sourceCount = -1;
+    std::string filter;
+    std::vector<int32_t> visibleIndices;
+};
+
+void BuildFilteredModelIndices(const EditorGuiComboModel &model, const char *filter,
+                               std::vector<int32_t> &outIndices)
+{
+    outIndices.clear();
+    if (model.count <= 0)
+    {
+        return;
+    }
+
+    if (filter == nullptr || filter[0] == '\0')
+    {
+        outIndices.resize(size_t(model.count));
+        std::iota(outIndices.begin(), outIndices.end(), 0);
+        return;
+    }
+
+    const auto &textFn = model.filterTextAt ? model.filterTextAt : model.labelAt;
+    for (int32_t i = 0; i < model.count; ++i)
+    {
+        const char *text = textFn ? textFn(i) : "";
+        if (ContainsCaseInsensitive(text, filter))
+        {
+            outIndices.push_back(i);
+        }
+    }
+}
+
+void RefreshComboCacheIfNeeded(const EditorGuiComboModel &model, const char *filter, bool appearing,
+                               ImGuiID popupId, FilteredComboCache &cache)
+{
+    if (!appearing && cache.popupId == popupId && cache.sourceCount == model.count &&
+        cache.filter == filter)
+    {
+        return;
+    }
+
+    cache.popupId = popupId;
+    cache.sourceCount = model.count;
+    cache.filter = filter;
+    BuildFilteredModelIndices(model, filter, cache.visibleIndices);
+}
+
+float ComputeComboScrollTargetY(int32_t selected, const std::vector<int32_t> &visibleIndices)
+{
+    if (selected < 0 || visibleIndices.empty())
+    {
+        return -1.0f;
+    }
+
+    const auto it = std::lower_bound(visibleIndices.begin(), visibleIndices.end(), selected);
+    if (it == visibleIndices.end() || *it != selected)
+    {
+        return -1.0f;
+    }
+
+    const ptrdiff_t row = std::distance(visibleIndices.begin(), it);
+    const float rowH = ImGui::GetTextLineHeightWithSpacing();
+    return std::max(0.0f, float(row - 4) * rowH);
+}
+
+bool DrawClippedSelectableList(const std::vector<int32_t> &visibleIndices,
+                               const EditorGuiComboModel &model, int32_t *selected,
+                               bool closeOnSelect)
+{
+    if (visibleIndices.empty())
+    {
+        ImGui::TextDisabled("No matching items.");
+        return false;
+    }
+
+    bool edited = false;
+    ImGuiListClipper clipper;
+    clipper.Begin(int(visibleIndices.size()));
+    while (clipper.Step())
+    {
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+        {
+            const int32_t itemIdx = visibleIndices[size_t(row)];
+            const char *rawLabel = model.labelAt ? model.labelAt(itemIdx) : "";
+            const char *entryLabel = (rawLabel != nullptr && rawLabel[0] != '\0') ? rawLabel : " ";
+            const bool isSelected = (*selected == itemIdx);
+            ImGui::PushID(itemIdx);
+            if (ImGui::Selectable(entryLabel, isSelected))
+            {
+                *selected = itemIdx;
+                edited = true;
+                if (closeOnSelect)
+                {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            if (isSelected)
+            {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::PopID();
+        }
+    }
+    return edited;
+}
+
+void DrawListFilterBar(float availW, std::string &filterStr)
+{
+    char buffer[128] = {};
+    std::snprintf(buffer, sizeof(buffer), "%s", filterStr.c_str());
+
+    const float clearSize = ImGui::GetFrameHeight();
+    const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+    const float inputW =
+        filterStr.empty() ? availW : std::max(Scaled(48.0f), availW - clearSize - spacingX);
+
+    ImGui::SetNextItemWidth(inputW);
+    if (ImGui::InputTextWithHint("##filter", "Search...", buffer, sizeof(buffer)))
+    {
+        filterStr = buffer;
+    }
+
+    if (!filterStr.empty())
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("X##clr", ImVec2(clearSize, clearSize)))
+        {
+            filterStr.clear();
+        }
+    }
+}
+
+} // namespace
+
 bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
                             const EditorGuiRowOpts &opts)
 {
@@ -1284,9 +1521,11 @@ bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiCo
     bool edited = false;
 
     static char s_filter[128] = {};
+    static FilteredComboCache s_cache;
     if (ImGui::BeginCombo("##fcmb", preview, ImGuiComboFlags_HeightLarge))
     {
-        if (ImGui::IsWindowAppearing())
+        const bool appearing = ImGui::IsWindowAppearing();
+        if (appearing)
         {
             s_filter[0] = '\0';
             ImGui::SetKeyboardFocusHere();
@@ -1295,25 +1534,21 @@ bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiCo
         ImGui::InputTextWithHint("##filter", "Filter...", s_filter, sizeof(s_filter));
         ImGui::Separator();
 
-        ImGui::BeginChild("##flist", ImVec2(0.0f, Scaled(220.0f)));
-        for (int32_t i = 0; i < model.count; ++i)
+        const ImGuiID popupId = ImGui::GetCurrentWindow()->ID;
+        RefreshComboCacheIfNeeded(model, s_filter, appearing, popupId, s_cache);
+        if (appearing)
         {
-            const char *entryLabel = model.labelAt ? model.labelAt(i) : "";
-            if (!ContainsCaseInsensitive(entryLabel, s_filter))
+            const float scrollY = ComputeComboScrollTargetY(*selected, s_cache.visibleIndices);
+            if (scrollY >= 0.0f)
             {
-                continue;
+                ImGui::SetNextWindowScroll(ImVec2(0.0f, scrollY));
             }
-            const bool isSelected = (*selected == i);
-            if (ImGui::Selectable(entryLabel, isSelected))
-            {
-                *selected = i;
-                edited = true;
-                ImGui::CloseCurrentPopup();
-            }
-            if (isSelected)
-            {
-                ImGui::SetItemDefaultFocus();
-            }
+        }
+
+        ImGui::BeginChild("##flist", ImVec2(0.0f, Scaled(240.0f)));
+        if (DrawClippedSelectableList(s_cache.visibleIndices, model, selected, true))
+        {
+            edited = true;
         }
         ImGui::EndChild();
         ImGui::EndCombo();
@@ -1321,6 +1556,62 @@ bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiCo
 
     ImGui::EndDisabled();
     EndTwoColumnRow("##rst_fcmb", resolved, layout);
+    ImGui::PopID();
+    return edited;
+}
+
+bool EditorGuiListFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
+                           int32_t minVisibleItems, const EditorGuiRowOpts &opts)
+{
+    static std::unordered_map<ImGuiID, std::string> s_listFilters;
+
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const float availW = EditorGuiRowAvailWidth();
+    std::string &filterStr = s_listFilters[ImGui::GetID("##list_state")];
+
+    std::vector<int32_t> visibleIndices;
+    BuildFilteredModelIndices(model, filterStr.c_str(), visibleIndices);
+
+    ImGui::BeginDisabled(!resolved.enabled);
+    const float startX = ImGui::GetCursorPosX();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(EditorFieldDisplayName(id));
+    ShowTooltip(resolved.tooltip, true);
+
+    char countBuf[48] = {};
+    if (filterStr.empty())
+    {
+        std::snprintf(countBuf, sizeof(countBuf), "%d", model.count);
+    }
+    else
+    {
+        std::snprintf(countBuf, sizeof(countBuf), "%zu / %d", visibleIndices.size(), model.count);
+    }
+    const float countW = ImGui::CalcTextSize(countBuf).x;
+    if (availW > countW + Scaled(24.0f))
+    {
+        ImGui::SameLine(startX + availW - countW);
+    }
+    else
+    {
+        ImGui::SameLine();
+    }
+    ImGui::TextDisabled("%s", countBuf);
+
+    DrawListFilterBar(availW, filterStr);
+
+    const int32_t minRows = std::max<int32_t>(1, minVisibleItems);
+    const float rowH = ImGui::GetTextLineHeightWithSpacing();
+    const float boxH = float(minRows) * rowH + ImGui::GetStyle().WindowPadding.y * 2.0f;
+
+    bool edited = false;
+    ImGui::BeginChild("##box", ImVec2(availW, boxH), ImGuiChildFlags_Borders);
+    edited = DrawClippedSelectableList(visibleIndices, model, selected, false);
+    ImGui::EndChild();
+
+    ReportItemRect(resolved);
+    ImGui::EndDisabled();
     ImGui::PopID();
     return edited;
 }
@@ -1845,4 +2136,124 @@ int32_t EditorGuiDialogVertical(const char *id, const char *title, const char *s
     }
     ImGui::End();
     return clicked;
+}
+
+void EditorFpsCounter::Reset()
+{
+    accumSeconds = 0.0;
+    accumFrames = 0;
+    fps = 0.0f;
+    frameTimeMs = 0.0f;
+    hasSample = false;
+}
+
+void EditorFpsCounter::Sample(double deltaSeconds)
+{
+    static constexpr double kUpdateWindowSeconds = 0.25;
+    static constexpr double kMaxSampleSeconds = 1.5;
+
+    if (!std::isfinite(deltaSeconds) || deltaSeconds <= 0.0 || deltaSeconds > kMaxSampleSeconds)
+    {
+        return;
+    }
+
+    accumSeconds += deltaSeconds;
+    ++accumFrames;
+
+    if (!hasSample)
+    {
+        fps = float(1.0 / deltaSeconds);
+        frameTimeMs = float(deltaSeconds * 1000.0);
+        hasSample = true;
+    }
+
+    if (accumSeconds >= kUpdateWindowSeconds)
+    {
+        fps = float(double(accumFrames) / accumSeconds);
+        frameTimeMs = float((accumSeconds / double(accumFrames)) * 1000.0);
+        hasSample = true;
+        accumSeconds = 0.0;
+        accumFrames = 0;
+    }
+}
+
+std::string EditorFpsCounter::FormatMenuBarText() const
+{
+    if (!hasSample || !(fps > 0.0f) || !std::isfinite(fps))
+    {
+        return "FPS: -- (--.- ms)";
+    }
+
+    const int roundedFps = std::clamp(int(std::lround(fps)), 0, 99999);
+    const float clampedMs = std::clamp(frameTimeMs, 0.0f, 9999.9f);
+    char buf[48] = {};
+    std::snprintf(buf, sizeof(buf), "FPS: %d (%.1f ms)", roundedFps, clampedMs);
+    return std::string(buf);
+}
+
+namespace
+{
+ImVec4 MenuBarFpsColor(const EditorFpsCounter &fpsCounter)
+{
+    if (!fpsCounter.hasSample || !(fpsCounter.fps > 0.0f))
+    {
+        return ImVec4(0.66f, 0.72f, 0.80f, 1.0f);
+    }
+    if (fpsCounter.fps >= 55.0f)
+    {
+        return ImVec4(0.55f, 0.88f, 0.62f, 1.0f);
+    }
+    if (fpsCounter.fps >= 30.0f)
+    {
+        return ImVec4(0.95f, 0.78f, 0.38f, 1.0f);
+    }
+    return ImVec4(0.94f, 0.45f, 0.42f, 1.0f);
+}
+} // namespace
+
+EditorMenuBarStatusLayout EditorGuiDrawMenuBarStatus(const char *statusText, bool dirty,
+                                                     const EditorFpsCounter &fpsCounter)
+{
+    const float pad = 12.0f * EditorGuiScale();
+    const float minX = ImGui::GetCursorPosX() + pad;
+    const float rightEdge = ImGui::GetWindowWidth() - pad;
+    const std::string fpsText = fpsCounter.FormatMenuBarText();
+    const float fpsSlotW =
+        std::max(ImGui::CalcTextSize("FPS: 999 (99.9 ms)").x, ImGui::CalcTextSize(fpsText.c_str()).x);
+    const float fpsX = std::max(minX, rightEdge - fpsSlotW);
+    const float sepW = ImGui::CalcTextSize("  |  ").x;
+
+    EditorMenuBarStatusLayout layout;
+    layout.fpsX = fpsX;
+    layout.fpsWidth = fpsSlotW;
+
+    const float maxStatusW = fpsX - sepW - minX;
+    if (statusText != nullptr && statusText[0] != '\0' && maxStatusW > 24.0f * EditorGuiScale())
+    {
+        const std::string fitted = EditorGuiEllipsize(statusText, maxStatusW);
+        const float statusW = ImGui::CalcTextSize(fitted.c_str()).x;
+        const float statusX = std::max(minX, fpsX - sepW - statusW);
+        layout.statusX = statusX;
+        layout.statusWidth = statusW;
+        layout.drewStatus = true;
+
+        ImGui::SetCursorPosX(statusX);
+        ImGui::PushStyleColor(ImGuiCol_Text,
+                              dirty ? ImVec4(0.95f, 0.78f, 0.38f, 1.0f)
+                                    : ImVec4(0.66f, 0.72f, 0.80f, 1.0f));
+        ImGui::TextUnformatted(fitted.c_str());
+        ImGui::PopStyleColor();
+
+        ImGui::SetCursorPosX(statusX + statusW);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.54f, 0.62f, 1.0f));
+        ImGui::TextUnformatted("  |  ");
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::SetCursorPosX(fpsX);
+    ImGui::PushStyleColor(ImGuiCol_Text, MenuBarFpsColor(fpsCounter));
+    ImGui::TextUnformatted(fpsText.c_str());
+    ImGui::PopStyleColor();
+    ShowTooltip("Editor viewport frame rate (averaged over 0.25 s)");
+    return layout;
 }

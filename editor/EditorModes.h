@@ -30,6 +30,26 @@ enum class EditorWorkspaceMode : uint8_t
     Effects = 2,
     Physics = 3,
     Decorations = 4,
+    Overlays = 5,
+};
+
+// Tab indices inside the Material Editor workspace mode.
+enum class EditorMaterialTab : int32_t
+{
+    Materials = 0,
+    Models = 1,
+    Entities = 2,
+    Liquids = 3,
+    System = 4,
+    Count = 5,
+};
+
+inline constexpr const char *kEditorMaterialTabLabels[static_cast<size_t>(EditorMaterialTab::Count)] = {
+    "Materials",
+    "Models",
+    "Surfaces & Groups",
+    "Liquids",
+    "System",
 };
 
 // Tab indices inside the Light Editor workspace mode.
@@ -110,6 +130,19 @@ constexpr bool HasEditorEffectsViewportOverlays(int32_t tab)
            IsEditorEffectsParticleTab(tab);
 }
 
+// Tab indices inside the Decals & Overlays workspace mode.
+enum class EditorOverlaysTab : int32_t
+{
+    Level = 0,
+    Authored = 1,
+    Count = 2,
+};
+
+inline constexpr const char *kEditorOverlaysTabLabels[static_cast<size_t>(EditorOverlaysTab::Count)] = {
+    "Level Overlays",
+    "Authored Decals",
+};
+
 // Target mode and tab resolved from the CLI `--tab` argument.
 struct EditorInitialTabResolution
 {
@@ -161,11 +194,14 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "LocalGI", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
         { "LocalVolumes", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::LocalGi) },
         { "LightSystem", EditorWorkspaceMode::Light, static_cast<int32_t>(EditorLightTab::System) },
-        { "Models", EditorWorkspaceMode::Material, 1 },
-        { "MDL", EditorWorkspaceMode::Material, 1 },
-        { "Entities", EditorWorkspaceMode::Material, 2 },
-        { "System", EditorWorkspaceMode::Material, 3 },
-        { "Render", EditorWorkspaceMode::Material, 3 },
+        { "Models", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Models) },
+        { "MDL", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Models) },
+        { "Entities", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Entities) },
+        { "Liquids", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "Water", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "Acid", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::Liquids) },
+        { "System", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::System) },
+        { "Render", EditorWorkspaceMode::Material, static_cast<int32_t>(EditorMaterialTab::System) },
         { "Effects", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
         { "Volumes", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
         { "EffectsEntities", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Entities) },
@@ -188,6 +224,12 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "Decorations", EditorWorkspaceMode::Decorations, 0 },
         { "Props", EditorWorkspaceMode::Decorations, 0 },
         { "ModelsLayer", EditorWorkspaceMode::Decorations, 0 },
+        { "Decals", EditorWorkspaceMode::Overlays, static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "Overlays", EditorWorkspaceMode::Overlays, static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "DecalsAndOverlays", EditorWorkspaceMode::Overlays,
+          static_cast<int32_t>(EditorOverlaysTab::Level) },
+        { "AuthoredDecals", EditorWorkspaceMode::Overlays,
+          static_cast<int32_t>(EditorOverlaysTab::Authored) },
     };
 
     for (const InitialTabSpec &spec : kSpecs)
@@ -198,4 +240,79 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         }
     }
     return EditorInitialTabResolution{};
+}
+
+// Single-step action taken when Escape is pressed inside the standalone editor.
+enum class EditorEscapeAction : uint8_t
+{
+    None = 0,
+    CloseTopPopup,
+    DismissModalPrompt,
+    CloseOpenLevelDialog,
+    CloseOpenModDialog,
+    CloseAiTextureDialog,
+    CloseDecorBrowseDialog,
+    CloseTextureBrowser,
+    DismissModeChooser,
+    DismissEmptySceneChooser,
+    CancelPlacement,
+    CancelMarquee,
+    CancelActiveDrag,
+    CancelActiveTextInput,
+    HideInspectorPanel,
+};
+
+// Snapshot of active editor UI layers consulted to dismiss the topmost window on Escape.
+struct EditorEscapeState
+{
+    bool hasOpenPopup = false;
+    bool hasModalPrompt = false;
+    bool openLevelDialog = false;
+    bool openModDialog = false;
+    bool aiTextureDialog = false;
+    bool decorBrowseDialog = false;
+    bool textureBrowser = false;
+    bool sceneLoaded = false;
+    bool choosingMode = false;
+    bool emptySceneChooserVisible = false;
+    bool activePlacement = false;
+    bool activeMarquee = false;
+    bool activeDrag = false;
+    bool wantsTextInput = false;
+    bool showPanel = false;
+};
+
+// Resolves the topmost active window, popup, or interaction to dismiss on Escape without exiting.
+constexpr EditorEscapeAction ResolveEditorEscapeAction(const EditorEscapeState &state)
+{
+    struct EscapeRule
+    {
+        bool active;
+        EditorEscapeAction action;
+    };
+    const EscapeRule rules[] = {
+        { state.hasOpenPopup, EditorEscapeAction::CloseTopPopup },
+        { state.hasModalPrompt, EditorEscapeAction::DismissModalPrompt },
+        { state.openLevelDialog, EditorEscapeAction::CloseOpenLevelDialog },
+        { state.openModDialog, EditorEscapeAction::CloseOpenModDialog },
+        { state.aiTextureDialog, EditorEscapeAction::CloseAiTextureDialog },
+        { state.decorBrowseDialog, EditorEscapeAction::CloseDecorBrowseDialog },
+        { state.textureBrowser, EditorEscapeAction::CloseTextureBrowser },
+        { state.sceneLoaded && state.choosingMode, EditorEscapeAction::DismissModeChooser },
+        { !state.sceneLoaded && state.emptySceneChooserVisible,
+          EditorEscapeAction::DismissEmptySceneChooser },
+        { state.activePlacement, EditorEscapeAction::CancelPlacement },
+        { state.activeMarquee, EditorEscapeAction::CancelMarquee },
+        { state.activeDrag, EditorEscapeAction::CancelActiveDrag },
+        { state.wantsTextInput, EditorEscapeAction::CancelActiveTextInput },
+        { state.showPanel, EditorEscapeAction::HideInspectorPanel },
+    };
+    for (const EscapeRule &rule : rules)
+    {
+        if (rule.active)
+        {
+            return rule.action;
+        }
+    }
+    return EditorEscapeAction::None;
 }

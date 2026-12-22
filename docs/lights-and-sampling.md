@@ -32,13 +32,17 @@ stable while the light changes color, intensity, radius, or position. Use a new
 ID only when a different light replaces it.
 
 All ordinary light uploads are frame-scoped. A host with persistent game lights
-still re-uploads them each frame. Deferred uploads only change when they are
-committed:
+still re-uploads them each frame. Parallel host producers can record lights into
+up to `QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS` (`64`) isolated `thread_local`
+slots (`0 .. 63`, e.g., slot `0` on the owner/world thread and `1u + workerIdx`
+on worker threads) without mutex contention, then flush once before
+`qrDrawFrame`:
 
 ```c
-qrBeginDeferredLightUploads(instance, slot);
-/* worker producers call the ordinary qrUpload...Light functions */
+qrBeginDeferredLightUploads(instance, slot); /* slot in 0..63 */
+/* producer on that slot calls ordinary qrUpload...Light functions */
 qrEndDeferredLightUploads(instance);
+/* after joining workers: */
 qrFlushDeferredLightUploads(instance);
 ```
 
@@ -72,7 +76,7 @@ qrUploadDtalGroups(instance, &batch);
 ```
 
 Each group selects its member slice with `memberBase` and `memberCount`.
-`QR_DTAL_MAX_UPLOAD_MEMBERS` is `131072`; `QR_CLUSTER_MAX_REGISTERED_LIGHTS` is
+`QR_DTAL_MAX_UPLOAD_MEMBERS` is `131072`; `QR_MAX_REGISTERED_LIGHTS` is
 `4095`. The group's `center`, bounds, `reach`, `boundsRadius` and member
 positions/areas are metric. Normals, UVs, probabilities and `estimatedPower`
 are not converted.
@@ -80,20 +84,20 @@ are not converted.
 The SDK computes DTAL and cluster LOD internally. Host code chooses the source,
 identity and budget, not the internal distance group.
 
-## Clusters and NEE
+## LightGrid, ReSTIR, and NEE
 
-The simple cluster-light route is:
+Local lighting uses a host-independent GPU pipeline:
 
 ```text
-qrUploadWorldLights
-  -> qrUploadClusterLightSources
-     or begin/slice/finish/publish/commit
+per-frame local lights (spherical / spot / polygonal / DTAL)
+  -> optional qrUploadClusterSkyVisibility / qrSetLightGridReachOverrides
   -> qrDrawFrame
 ```
 
-Cluster IDs, PVS bytes, sky-visibility bits and IDs are topology, not spatial
-units. Omitting both PVS arrays requests the SDK's all-visible fallback.
-`rt_enable_pvs=0` is a locked Quake host policy, not a public SDK switch.
+Cluster IDs and `skyVis` bits (`<= 8192` clusters) are topology, not spatial
+units. Omitting `qrUploadClusterSkyVisibility` requests the SDK's all-sky-visible
+fallback (`0xFF`, suitable for clusterless hosts passing `QrVertex::cluster = 0`).
+`rt_enable_pvs=0` is a legacy host policy, not a public SDK switch.
 
 NEE evaluates explicit light samples in the direct pass:
 
@@ -101,8 +105,8 @@ NEE evaluates explicit light samples in the direct pass:
 - `lightGridEnabled` builds a host-independent 8-cascade world-space light grid
   on the GPU (`CmBuildLightGrid`, 128 IDs per cell plus per-cell streaming tail
   reservoir) directly from the frame's uploaded metric lights; when the host
-  also calls `qrUploadClusterLightSources`, cluster reach bounds refine the
-  sources without blocking clusterless hosts.
+  also calls `qrSetLightGridReachOverrides`, per-light reach overrides refine
+  culling bounds without blocking clusterless hosts.
 - `restirEnabled` enables temporal + spatial Direct ReSTIR resampling over the
   light grid (or global light list when grid cells are uncovered), remapping
   previous-frame light indices through `BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR`.
@@ -116,9 +120,9 @@ to those fields. They are host controls, not renderer cvars. See
 
 ## Validation
 
-1. Move each light across cluster boundaries without changing `uniqueID`.
+1. Move each light across cascades without changing `uniqueID`.
 2. Verify spherical, spot, polygonal, textured-area and DTAL paths separately.
 3. Toggle each light and confirm the changed contribution disappears.
 4. Test the 4095 registered-light and 131072 DTAL-member limits.
-5. Exercise no-PVS fallback and map teardown.
-6. Compare cluster lists with `qrGetClusterLightStats` and grants.
+5. Exercise omitted-`skyVis` fallback and map teardown.
+6. Inspect light-grid saturation and per-cell lists via `qrGetLightGridStats` / `qrGetLightGridList`.

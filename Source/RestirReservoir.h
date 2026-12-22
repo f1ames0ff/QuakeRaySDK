@@ -34,6 +34,31 @@ namespace qray
 
 inline constexpr uint32_t kRestirLightIndexNone = 32767u; // LIGHT_INDEX_NONE
 inline constexpr uint32_t kRestirMaxSamples = 128u;
+inline constexpr uint32_t kRestirCanonicalConfidence = 4u;
+inline constexpr uint32_t kRestirLightIdMask = 0xFFFFu;
+inline constexpr uint32_t kRestirSampleSeedShift = 16u;
+inline constexpr uint32_t kRestirCountMask = 0xFFu;
+inline constexpr uint32_t kRestirFlagCanonInRes = 1u << 12;
+inline constexpr uint32_t kRestirFlagAuxIsOccluded = 1u << 13;
+inline constexpr uint32_t kRestirFlagCanonTinted = 1u << 14;
+inline constexpr uint32_t kRestirFlagMask = 0xFF00u;
+inline constexpr uint32_t kRestirCanonShift = 16u;
+inline constexpr uint32_t kRestirCanonMask = 0x7FFFu;
+
+inline uint32_t RestirLightId(uint32_t packedLightIndex)
+{
+    return packedLightIndex & kRestirLightIdMask;
+}
+
+inline uint32_t RestirSampleSeed16(uint32_t packedLightIndex)
+{
+    return (packedLightIndex >> kRestirSampleSeedShift) & 0xFFFFu;
+}
+
+inline uint32_t RestirPackLightSample(uint32_t lightId, uint32_t seed16)
+{
+    return (lightId & kRestirLightIdMask) | ((seed16 & 0xFFFFu) << kRestirSampleSeedShift);
+}
 
 struct RestirReservoir
 {
@@ -57,7 +82,7 @@ inline bool RestirIsNonNegativeFinite(float value)
 
 inline bool RestirIsUsable(const RestirReservoir &reservoir)
 {
-    return reservoir.lightIndex < kRestirLightIndexNone &&
+    return RestirLightId(reservoir.lightIndex) < kRestirLightIndexNone &&
            reservoir.sampleCount > 0u &&
            reservoir.sampleCount <= kRestirMaxSamples &&
            RestirIsFinite(reservoir.weightSum) &&
@@ -94,7 +119,7 @@ inline float RestirWeight(const RestirReservoir &reservoir)
 
 // Adds one source sample. `weight` is target(x) / p(x) and `target` is target(x). The random
 // number `u` in [0, 1) picks the new representative with probability weight / weightSum.
-inline void RestirAddSample(RestirReservoir &reservoir,
+inline bool RestirAddSample(RestirReservoir &reservoir,
                             uint32_t lightIndex,
                             float weight,
                             float target,
@@ -116,7 +141,10 @@ inline void RestirAddSample(RestirReservoir &reservoir,
     {
         reservoir.lightIndex = lightIndex;
         reservoir.selectedTarget = target;
+        return true;
     }
+
+    return false;
 }
 
 // Remaps the previous-frame light index into the current frame's light array via prevToCur.
@@ -132,20 +160,22 @@ inline bool RestirRemapHistory(RestirReservoir &reservoir,
         return true;
     }
 
-    if (!RestirIsUsable(reservoir) || prevToCur == nullptr || reservoir.lightIndex >= prevCapacity)
+    const uint32_t lightId = RestirLightId(reservoir.lightIndex);
+    const uint32_t seed16 = RestirSampleSeed16(reservoir.lightIndex);
+    if (!RestirIsUsable(reservoir) || prevToCur == nullptr || lightId >= prevCapacity)
     {
         reservoir = RestirReservoir{};
         return false;
     }
 
-    const uint32_t mapped = prevToCur[reservoir.lightIndex];
+    const uint32_t mapped = prevToCur[lightId];
     if (mapped >= kRestirLightIndexNone)
     {
         reservoir = RestirReservoir{};
         return false;
     }
 
-    reservoir.lightIndex = mapped;
+    reservoir.lightIndex = RestirPackLightSample(mapped, seed16);
     return true;
 }
 
@@ -224,6 +254,20 @@ inline void RestirClampSamples(RestirReservoir &reservoir, uint32_t maxSamples)
     reservoir.sampleCount = maxSamples;
 }
 
+// Re-expresses a non-empty reservoir at a deterministic confidence weight without changing
+// W = weightSum / (sampleCount * target). Mirrors Restir.hlsli::q2RestirSetConfidence.
+inline void RestirSetConfidence(RestirReservoir &reservoir, uint32_t confidence)
+{
+    if (confidence == 0u || reservoir.sampleCount == 0u || reservoir.sampleCount == confidence)
+    {
+        return;
+    }
+
+    const float scale = float(confidence) / float(reservoir.sampleCount);
+    reservoir.weightSum *= scale;
+    reservoir.sampleCount = confidence;
+}
+
 // Combines a local-light canonical reservoir with a deterministic directional sun candidate using
 // mixture probability `sunProb` in (0, 1). Mirrors Restir.hlsli::q2RestirMixSunCandidate.
 inline void RestirMixSunCandidate(RestirReservoir &reservoir,
@@ -282,7 +326,8 @@ inline void RestirClampHistoryPartitionDropWithMean(RestirReservoir &history,
     }
 
     const float safeMeanW = (RestirIsFinite(unoccludedMeanW) && unoccludedMeanW > 0.0f) ? unoccludedMeanW : 0.0f;
-    const bool sameLight = RestirIsUsable(canonical) && (canonical.lightIndex == history.lightIndex);
+    const bool sameLight = RestirIsUsable(canonical) &&
+                           (RestirLightId(canonical.lightIndex) == RestirLightId(history.lightIndex));
     const float maxMeanW = std::fmax(safeMeanW, targetAtCur) * (sameLight ? 2.5f : 6.0f);
     history.weightSum = std::fmin(history.weightSum, maxMeanW * float(history.sampleCount));
 }
@@ -299,6 +344,88 @@ inline void RestirClampHistoryPartitionDrop(RestirReservoir &history,
     }
     RestirClampHistoryPartitionDropWithMean(
         history, canonical, canonical.weightSum / float(canonical.sampleCount), targetAtCur);
+}
+
+inline uint16_t PackRestirCanonTint16(float r, float g, float b)
+{
+    auto quantize = [](float v, uint32_t maxCode) -> uint32_t {
+        if (!RestirIsFinite(v) || v <= 0.0f)
+        {
+            return 0u;
+        }
+        const float clamped = (v >= 1.0f) ? 1.0f : v;
+        const long rounded = std::lround(clamped * static_cast<float>(maxCode));
+        if (rounded <= 0)
+        {
+            return 0u;
+        }
+        const uint32_t u = static_cast<uint32_t>(rounded);
+        return (u > maxCode) ? maxCode : u;
+    };
+    const uint32_t r5 = quantize(r, 31u);
+    const uint32_t g6 = quantize(g, 63u);
+    const uint32_t b5 = quantize(b, 31u);
+    return static_cast<uint16_t>((r5 << 11u) | (g6 << 5u) | b5);
+}
+
+inline void UnpackRestirCanonTint16(uint16_t packed, float &outR, float &outG, float &outB)
+{
+    outR = static_cast<float>((packed >> 11u) & 0x1Fu) / 31.0f;
+    outG = static_cast<float>((packed >> 5u) & 0x3Fu) / 63.0f;
+    outB = static_cast<float>(packed & 0x1Fu) / 31.0f;
+}
+
+// CPU twin of RestirSampling.hlsli::q2RestirStoreIntermediate / q2RestirLoadIntermediate.
+// Packs R5G6B5 canonical transmittance in the upper 16 bits of lightIndex when
+// kRestirFlagCanonTinted is set, keeping the reservoir 16 bytes for spatial neighbor reads.
+inline RestirReservoir RestirPackIntermediate(RestirReservoir reservoir,
+                                              uint32_t flags,
+                                              uint32_t canonicalLight,
+                                              float tintR,
+                                              float tintG,
+                                              float tintB)
+{
+    const uint32_t clampedCount = (reservoir.sampleCount > kRestirMaxSamples)
+        ? kRestirMaxSamples
+        : reservoir.sampleCount;
+    const uint32_t safeCanon =
+        (canonicalLight > kRestirCanonMask) ? kRestirCanonMask : canonicalLight;
+    reservoir.sampleCount = (clampedCount & kRestirCountMask) |
+                            (flags & kRestirFlagMask) |
+                            (safeCanon << kRestirCanonShift);
+
+    if ((flags & kRestirFlagCanonTinted) != 0u)
+    {
+        const uint32_t safeLight = RestirLightId(reservoir.lightIndex);
+        const uint32_t tint16 = PackRestirCanonTint16(tintR, tintG, tintB);
+        reservoir.lightIndex = (tint16 << 16u) | safeLight;
+    }
+    return reservoir;
+}
+
+inline RestirReservoir RestirUnpackIntermediate(RestirReservoir packed,
+                                                uint32_t &outFlags,
+                                                uint32_t &outCanonicalLight,
+                                                float &outTintR,
+                                                float &outTintG,
+                                                float &outTintB)
+{
+    outFlags = packed.sampleCount & kRestirFlagMask;
+    outCanonicalLight = (packed.sampleCount >> kRestirCanonShift) & kRestirCanonMask;
+    packed.sampleCount &= kRestirCountMask;
+    if ((outFlags & kRestirFlagCanonTinted) != 0u)
+    {
+        UnpackRestirCanonTint16(static_cast<uint16_t>(packed.lightIndex >> 16u),
+                                outTintR, outTintG, outTintB);
+        packed.lightIndex = RestirLightId(packed.lightIndex);
+    }
+    else
+    {
+        outTintR = 0.0f;
+        outTintG = 0.0f;
+        outTintB = 0.0f;
+    }
+    return packed;
 }
 
 }

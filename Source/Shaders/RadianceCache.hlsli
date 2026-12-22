@@ -258,15 +258,17 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
 #define Q2_WRC_LOOKUP_CLAIMED_NEW 2u
 
 #if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
-uint q2RadianceCacheGetOrClaimSlot(
+uint q2RadianceCacheGetOrClaimSlotMinSamples(
     const float3 position, const float3 normal, const uint cluster,
-    const bool allowRead, const uint minValidFrame,
-    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
+    const bool allowRead, const uint minValidFrame, const uint minSamplesToRead,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance,
+    out bool outHasRadiance)
 {
     outSlot = 0xFFFFFFFFu;
     outKey = 0u;
     outKey2 = 0u;
     outRadiance = (float3)0.0;
+    outHasRadiance = false;
 
     if (!(globalUniform.radianceCacheParams.x > 0.0))
     {
@@ -280,6 +282,7 @@ uint q2RadianceCacheGetOrClaimSlot(
     const uint expectedKey2 = q2RadianceUnpackKey2(outKey2);
     const uint frameTag = globalUniform.frameId + 1u;
     uint freeMask = 0u;
+    uint staleSameKeySlot = 0xFFFFFFFFu;
     uint slotFrames[Q2_RADIANCE_CACHE_PROBE_STEPS];
 
     for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
@@ -290,27 +293,56 @@ uint q2RadianceCacheGetOrClaimSlot(
 
         const bool empty = (candidate.frame == 0u);
         const uint storedFrame = candidate.frame - 1u;
+        const bool sameKey = !empty && candidate.key == outKey &&
+                             q2RadianceUnpackKey2(candidate.key2AndSamples) == expectedKey2;
         const bool live = !empty && (globalUniform.frameId >= storedFrame) &&
                           (globalUniform.frameId - storedFrame <= maxAge);
 
-        if (live && candidate.key == outKey && q2RadianceUnpackKey2(candidate.key2AndSamples) == expectedKey2)
+        if (live && sameKey)
         {
-            if ((allowRead || storedFrame == globalUniform.frameId) && storedFrame >= minValidFrame)
+            const uint entrySamples = q2RadianceUnpackSamples(candidate.key2AndSamples);
+            const float3 rad = decodeE5B9G9R9(candidate.packedRadiance);
+            const bool radValid = all(isfinite(rad)) && (storedFrame >= minValidFrame);
+            if (radValid)
             {
-                const float3 rad = decodeE5B9G9R9(candidate.packedRadiance);
-                if (all(isfinite(rad)))
-                {
-                    outSlot = slot;
-                    outRadiance = rad;
-                    q2WrcRayStatsHit();
-                    return Q2_WRC_LOOKUP_HIT;
-                }
+                outRadiance = rad;
+                outHasRadiance = true;
+            }
+            if (radValid && (storedFrame == globalUniform.frameId || (allowRead && entrySamples >= minSamplesToRead)))
+            {
+                outSlot = slot;
+                q2WrcRayStatsHit();
+                return Q2_WRC_LOOKUP_HIT;
             }
             uint previousTag = 0u;
             InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
             outSlot = slot;
-            q2WrcRayStatsMiss();
+            if (radValid && allowRead)
+            {
+                q2WrcRayStatsHit();
+            }
+            else
+            {
+                q2WrcRayStatsMiss();
+            }
             return (previousTag != frameTag) ? Q2_WRC_LOOKUP_CLAIMED_NEW : Q2_WRC_LOOKUP_DUP_CLAIMED;
+        }
+
+        if (sameKey && !empty && maxAge > 0u &&
+            globalUniform.frameId >= storedFrame &&
+            (globalUniform.frameId - storedFrame) <= maxAge * 4u &&
+            storedFrame >= minValidFrame)
+        {
+            const float3 staleRad = decodeE5B9G9R9(candidate.packedRadiance);
+            if (all(isfinite(staleRad)))
+            {
+                staleSameKeySlot = slot;
+                if (allowRead)
+                {
+                    outRadiance = staleRad;
+                    outHasRadiance = true;
+                }
+            }
         }
 
         if (empty || !live)
@@ -319,7 +351,23 @@ uint q2RadianceCacheGetOrClaimSlot(
         }
     }
 
-    q2WrcRayStatsMiss();
+    if (outHasRadiance)
+    {
+        q2WrcRayStatsHit();
+    }
+    else
+    {
+        q2WrcRayStatsMiss();
+    }
+
+    if (staleSameKeySlot < Q2_RADIANCE_CACHE_SIZE)
+    {
+        uint previousTag = 0u;
+        InterlockedExchange(radianceCacheActiveTags[staleSameKeySlot], frameTag, previousTag);
+        outSlot = staleSameKeySlot;
+        return (previousTag != frameTag) ? Q2_WRC_LOOKUP_CLAIMED_NEW : Q2_WRC_LOOKUP_DUP_CLAIMED;
+    }
+
     for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
     {
         if ((freeMask & (1u << step)) == 0u)
@@ -371,6 +419,17 @@ uint q2RadianceCacheGetOrClaimSlot(
     return Q2_WRC_LOOKUP_DUP_CLAIMED;
 }
 
+uint q2RadianceCacheGetOrClaimSlot(
+    const float3 position, const float3 normal, const uint cluster,
+    const bool allowRead, const uint minValidFrame,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
+{
+    bool unusedHasRadiance = false;
+    return q2RadianceCacheGetOrClaimSlotMinSamples(
+        position, normal, cluster, allowRead, minValidFrame, 1u,
+        outSlot, outKey, outKey2, outRadiance, unusedHasRadiance);
+}
+
 bool q2RadianceCacheTryClaimSlot(const uint slot)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || slot >= Q2_RADIANCE_CACHE_SIZE)
@@ -412,50 +471,59 @@ void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const
         previous.frame != 0u && prevSamples > 0u)
     {
         const uint storedFrame = previous.frame - 1u;
-        if (globalUniform.frameId >= storedFrame &&
-            globalUniform.frameId - storedFrame <= maxAge)
+        const bool frameOrdered = (globalUniform.frameId >= storedFrame);
+        const uint age = frameOrdered ? (globalUniform.frameId - storedFrame) : (maxAge * 4u + 1u);
+        const bool inMaxAge = frameOrdered && (age <= maxAge);
+        const bool softRefresh = (!allowFastReset) && (maxAge > 0u) && frameOrdered && (age <= maxAge * 4u);
+        if (inMaxAge || softRefresh)
         {
             const float3 prevRad = decodeE5B9G9R9(previous.packedRadiance);
             if (all(isfinite(prevRad)))
             {
-                sameLiveKey = true;
-                samples = min(prevSamples + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
-                float3 clampedSample = cleanRad;
-                float blend = 1.0 / float(samples);
-                if (prevSamples >= 2u)
+                const float prevLum = getLuminance(prevRad);
+                const float sampleLum = getLuminance(cleanRad);
+                const bool staleLightingJump = (!inMaxAge) &&
+                    (sampleLum > max(prevLum, 0.15) * 2.5 || (prevLum > 0.03 && sampleLum < prevLum * 0.25));
+                if (!staleLightingJump)
                 {
-                    const float prevLum = getLuminance(prevRad);
-                    const float sampleLum = getLuminance(cleanRad);
-                    const float maxAllowed = max(prevLum, 0.5) * 6.0;
-                    if (sampleLum > maxAllowed)
+                    sameLiveKey = true;
+                    const uint baseSamples = inMaxAge ? prevSamples : min(max(prevSamples, 2u), 4u);
+                    samples = min(baseSamples + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
+                    float3 clampedSample = cleanRad;
+                    float blend = 1.0 / float(samples);
+                    if (prevSamples >= 2u)
                     {
-                        clampedSample *= maxAllowed / sampleLum;
+                        const float maxAllowed = max(prevLum, 0.5) * 6.0;
+                        if (sampleLum > maxAllowed)
+                        {
+                            clampedSample *= maxAllowed / sampleLum;
+                        }
+                        if (allowFastReset)
+                        {
+                            if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
+                            {
+                                samples = 1u;
+                                blend = 1.0;
+                            }
+                            else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
+                            {
+                                samples = max(prevSamples / 2u, 2u);
+                                blend = max(1.0 / float(samples), 0.25);
+                            }
+                            else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
+                            {
+                                samples = 2u;
+                                blend = 0.75;
+                            }
+                            else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
+                            {
+                                samples = max(prevSamples / 2u, 2u);
+                                blend = 1.0 / float(samples);
+                            }
+                        }
                     }
-                    if (allowFastReset)
-                    {
-                        if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
-                        {
-                            samples = 1u;
-                            blend = 1.0;
-                        }
-                        else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
-                        {
-                            samples = max(prevSamples / 2u, 2u);
-                            blend = max(1.0 / float(samples), 0.25);
-                        }
-                        else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
-                        {
-                            samples = 2u;
-                            blend = 0.75;
-                        }
-                        else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
-                        {
-                            samples = max(prevSamples / 2u, 2u);
-                            blend = 1.0 / float(samples);
-                        }
-                    }
+                    value = lerp(prevRad, clampedSample, blend);
                 }
-                value = lerp(prevRad, clampedSample, blend);
             }
         }
     }

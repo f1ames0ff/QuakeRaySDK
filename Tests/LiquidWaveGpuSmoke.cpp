@@ -17,6 +17,9 @@
 
 #include <qray/qray.h>
 
+#include "RHI/RhiFrameContext.h"
+#include "RHI/RhiLiquidWavePass.h"
+#include "VulkanTestContext.h"
 #include "VulkanValidationConfig.h"
 
 #ifdef _WIN32
@@ -70,7 +73,7 @@ void PrintMessage(const char *message, void *)
     std::fprintf(stderr, "%s\n", message);
 }
 
-bool Require(bool cond, const char *what)
+bool CheckCond(bool cond, const char *what)
 {
     if (!cond)
     {
@@ -690,7 +693,8 @@ public:
             }
 
             if (!StepFrame(simTime, eye, [&]() {
-                    return UploadDynamicBox(501ull, -1.0f + 0.4f * float(f), 0.0f, 0.05f);
+                    const float boxZ = (f < 2u) ? 0.55f : -0.08f;
+                    return UploadDynamicBox(501ull, -1.0f + 0.4f * float(f), 0.0f, boxZ);
                 }))
             {
                 return false;
@@ -723,8 +727,8 @@ public:
             }
         }
 
-        return Require(g_validationErrors.load(std::memory_order_relaxed) == 0u,
-                       "Expected 0 Vulkan validation errors");
+        return CheckCond(g_validationErrors.load(std::memory_order_relaxed) == 0u,
+                         "Expected 0 Vulkan validation errors");
     }
 
 private:
@@ -734,14 +738,189 @@ private:
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
 };
 
+qray::LiquidWakeMoverBounds MakeBoxPlungeMover(
+    float cx, float cy, float halfXY, float height, float prevZMin, float curZMin)
+{
+    qray::LiquidWakeMoverBounds m = {};
+    m.prevMin[0] = cx - halfXY; m.prevMin[1] = cy - halfXY; m.prevMin[2] = prevZMin;
+    m.prevMax[0] = cx + halfXY; m.prevMax[1] = cy + halfXY; m.prevMax[2] = prevZMin + height;
+    m.min[0] = cx - halfXY;     m.min[1] = cy - halfXY;     m.min[2] = curZMin;
+    m.max[0] = cx + halfXY;     m.max[1] = cy + halfXY;     m.max[2] = curZMin + height;
+    m.hasPrev = true;
+    m.allowAutoSplash = true;
+    return m;
+}
+
+qray::LiquidWakeMoverBounds MakePlungeMover(float cx, float cy, float radius, float prevZMin, float curZMin)
+{
+    return MakeBoxPlungeMover(cx, cy, radius, 0.6f, prevZMin, curZMin);
+}
+
+qray::LiquidWaveBuildResult BuildDedupTestPool()
+{
+    qray::LiquidWaveBuildResult build;
+    build.sceneUp[0] = 0.0f;
+    build.sceneUp[1] = 0.0f;
+    build.sceneUp[2] = 1.0f;
+    qray::LiquidPoolSurface pool = {};
+    pool.minXY[0] = -4.0f; pool.maxXY[0] = 4.0f;
+    pool.minXY[1] = -4.0f; pool.maxXY[1] = 4.0f;
+    pool.planeHeight = 0.0f;
+    pool.medium = QR_PARTICLE_MEDIUM_WATER;
+    build.pools.push_back(pool);
+    return build;
+}
+
+QrLiquidWaveImpulseInfo MakeHostRingImpulse(float x, float y, float radius)
+{
+    QrLiquidWaveImpulseInfo ring = {};
+    ring.position = { { x, y, 0.0f } };
+    ring.velocity = { { 0.0f, 0.0f, -5.0f } };
+    ring.radius = radius;
+    ring.strength = 1.0f;
+    ring.medium = QR_PARTICLE_MEDIUM_WATER;
+    ring.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
+    return ring;
+}
+
+struct DedupStepArgs
+{
+    uint32_t fi = 0u;
+    float simTime = 0.0f;
+    const QrLiquidWaveImpulseInfo *cpuImp = nullptr;
+    uint32_t cpuCount = 0u;
+    std::vector<qray::LiquidWakeMoverBounds> movers;
+};
+
+void ExecuteDedupStep(
+    qray::rhi::RhiFrameContext &frameCtx,
+    nvrhi::IDevice *dev,
+    qray::RhiLiquidWavePass &wavePass,
+    const qray::LiquidWaveBuildResult &build,
+    const DedupStepArgs &args,
+    std::vector<qray::LiquidAutoSplashEvent> &outEvents)
+{
+    frameCtx.BeginSlot(args.fi % qray::MAX_FRAMES_IN_FLIGHT);
+    nvrhi::ICommandList *cmd = frameCtx.GetCommandList(args.fi % qray::MAX_FRAMES_IN_FLIGHT);
+    qray::RhiLiquidWavePass::UpdateInputs in = {};
+    in.frameIndex = args.fi % qray::MAX_FRAMES_IN_FLIGHT;
+    in.staticGeneration = 1u;
+    in.pWaveBuild = &build;
+    in.pMovers = &args.movers;
+    in.pCpuImpulses = args.cpuImp;
+    in.cpuImpulseCount = args.cpuCount;
+    in.dt = 0.016f;
+    in.simTime = args.simTime;
+    wavePass.Update(cmd, in);
+    wavePass.ConsumeAutoSplashEvents(outEvents);
+    frameCtx.EndSlot(args.fi % qray::MAX_FRAMES_IN_FLIGHT);
+    dev->waitForIdle();
+}
+
+bool VerifyAutoSplashDedupWithRhiPass(std::string shaderDir)
+{
+    if (!shaderDir.empty() && shaderDir.back() != '/' && shaderDir.back() != '\\')
+    {
+        shaderDir.push_back('/');
+    }
+
+    VulkanTestContext ctx;
+    nvrhi::IDevice *dev = ctx.context.GetDevice();
+    qray::rhi::RhiFrameContext frameCtx;
+    if (!CheckCond(frameCtx.Create(dev, qray::MAX_FRAMES_IN_FLIGHT), "Create RhiFrameContext for dedup check"))
+    {
+        return false;
+    }
+
+    qray::RhiLiquidWavePass wavePass;
+    qray::RhiLiquidWavePass::CreateInfo ci = {};
+    ci.pDevice = dev;
+    ci.pFrameContext = &frameCtx;
+    ci.pShaderFolderPath = shaderDir.c_str();
+    if (!CheckCond(wavePass.Create(ci), "Create RhiLiquidWavePass for dedup check"))
+    {
+        return false;
+    }
+
+    const qray::LiquidWaveBuildResult build = BuildDedupTestPool();
+    bool ok = true;
+    std::vector<qray::LiquidAutoSplashEvent> events;
+    std::vector<qray::LiquidAutoSplashEvent> hostEvents;
+    std::vector<qray::LiquidAutoSplashEvent> secondHostRead;
+
+    // 1. Explicit host RING suppresses auto-splash near same point; distant mover still splashes; queue drains.
+    const QrLiquidWaveImpulseInfo hostRing = MakeHostRingImpulse(1.0f, 1.0f, 0.5f);
+    ExecuteDedupStep(frameCtx, dev, wavePass, build,
+                     { 0u, 1.0f, &hostRing, 1u, { MakePlungeMover(1.1f, 1.0f, 0.25f, 0.05f, -0.05f) } }, events);
+    ok &= CheckCond(events.empty(), "Explicit host ring impulse must suppress nearby auto-splash");
+
+    // 2. Overlapping ragdoll sub-meshes dedup to 1; separate chunks >= 0.55m apart each splash.
+    ExecuteDedupStep(frameCtx, dev, wavePass, build,
+                     { 1u, 1.5f, nullptr, 0u, {
+                           MakePlungeMover(0.0f, 0.0f, 0.35f, 0.05f, -0.05f),
+                           MakePlungeMover(0.15f, 0.10f, 0.30f, 0.05f, -0.05f),
+                           MakePlungeMover(-1.2f, 0.0f, 0.15f, 0.05f, -0.05f),
+                       } },
+                     events);
+    ok &= CheckCond(events.size() == 2u, "Expected 1 merged ragdoll splash + 1 separate chunk splash");
+
+    wavePass.ConsumeAutoSplashEvents(events);
+    ok &= CheckCond(events.empty(), "ConsumeAutoSplashEvents must drain queue to 0");
+    wavePass.ConsumeHostAutoSplashEvents(hostEvents);
+    ok &= CheckCond(hostEvents.size() == 2u, "Expected 2 host auto-splash events queued so far");
+
+    // 3. Same-frame priority: small meat cap before large ragdoll -> large ragdoll wins dedup.
+    ExecuteDedupStep(frameCtx, dev, wavePass, build,
+                     { 2u, 2.0f, nullptr, 0u, {
+                           MakeBoxPlungeMover(0.0f, 0.0f, 0.12f, 0.24f, 0.05f, -0.05f),
+                           MakeBoxPlungeMover(0.10f, 0.05f, 0.55f, 1.30f, 0.05f, -0.05f),
+                       } },
+                     events);
+    ok &= CheckCond(events.size() == 1u && events[0].sizeScale > 1.5f,
+                    "Large ragdoll must take priority over small meat cap on same frame");
+
+    // 4. Small explicit host bullet ring (0.24m) must NOT suppress large falling ragdoll (1.1x1.1x1.3m).
+    const QrLiquidWaveImpulseInfo bulletRing = MakeHostRingImpulse(1.5f, 1.5f, 0.24f);
+    ExecuteDedupStep(frameCtx, dev, wavePass, build,
+                     { 3u, 2.5f, &bulletRing, 1u, {
+                           MakeBoxPlungeMover(1.6f, 1.5f, 0.55f, 1.30f, 0.05f, -0.05f),
+                       } },
+                     events);
+    ok &= CheckCond(events.size() == 1u && events[0].sizeScale > 1.5f,
+                    "Small explicit bullet ring must not suppress large falling ragdoll");
+
+    // 5. Comparable explicit host ring (0.55m) still suppresses nearby ragdoll auto-splash.
+    const QrLiquidWaveImpulseInfo bigRing = MakeHostRingImpulse(-1.5f, 1.5f, 0.55f);
+    ExecuteDedupStep(frameCtx, dev, wavePass, build,
+                     { 4u, 3.0f, &bigRing, 1u, {
+                           MakeBoxPlungeMover(-1.4f, 1.5f, 0.55f, 1.30f, 0.05f, -0.05f),
+                       } },
+                     events);
+    wavePass.ConsumeHostAutoSplashEvents(hostEvents);
+    wavePass.ConsumeHostAutoSplashEvents(secondHostRead);
+    ok &= CheckCond(events.empty(), "Comparable explicit host ring must suppress duplicate auto-splash");
+    ok &= CheckCond(hostEvents.size() == 2u && secondHostRead.empty(),
+                    "ConsumeHostAutoSplashEvents must return queued events and drain cleanly");
+
+    wavePass.ReleaseTargets();
+    frameCtx.WaitForIdle();
+    return ok && CheckCond(ctx.errors.load() == 0u, "Expected 0 Vulkan validation errors in dedup check");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     qray::test::ScopedVulkanValidationConfig validationCfg("liquid_wave_gpu_smoke");
     const std::string shaderDir = (argc > 1 && argv[1] != nullptr) ? std::string(argv[1]) : std::string("Build");
-    LiquidWaveGpuHarness harness(shaderDir);
-    if (!harness.Init() || !harness.RunAll())
+    {
+        LiquidWaveGpuHarness harness(shaderDir);
+        if (!harness.Init() || !harness.RunAll())
+        {
+            return 1;
+        }
+    }
+    if (!VerifyAutoSplashDedupWithRhiPass(shaderDir))
     {
         return 1;
     }

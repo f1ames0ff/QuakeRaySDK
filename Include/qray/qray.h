@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.90.0"
+#define QR_SDK_VERSION "0.96.0"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -474,7 +474,9 @@ typedef struct QrGeometryUploadInfo
              glassThickness in meters.
            * For non-glass, non-water, non-subsurface geometry with a layer-0
              normal map bound and no layer-2 albedo texture: data[2] is the
-             Relief POM parallax_scale (clamped to [0.0, 0.25]). */
+             Relief POM parallax_scale (clamped to [0.0, 0.25]) and data[3]
+             selects the displacement mode (0.0 = emboss/outward default,
+             > 0.5 = bevel/inward). */
 
     float                           texCoordScale[2];
     float                           texCoordOffset[2];
@@ -827,6 +829,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
     QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
     QR_GPU_PARTICLE_RENDER_GLOW_ORB = 6,
+    QR_GPU_PARTICLE_RENDER_BUBBLE = 7,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -1118,6 +1121,20 @@ QRAPI uint32_t QRCONV qrBuildLiquidSplashBursts(
     const QrFloat3D                         *pWorldUp,
     uint32_t                                maxBursts,
     QrParticleBurstInfo                     *pOutBursts);
+
+typedef struct QrAutoLiquidSplashEvent
+{
+    QrFloat3D               position;       /* host spatial coordinates on liquid surface */
+    QrFloat3D               velocity;       /* host spatial velocity */
+    float                   sizeScale;      /* linear volume-equivalent scale relative to humanoid (1.0) */
+    float                   impactEnergy;   /* speed-derived energy scalar */
+    QrParticleMediumKind    medium;
+} QrAutoLiquidSplashEvent;
+
+QRAPI uint32_t QRCONV qrConsumeAutoLiquidSplashes(
+    QrInstance                              qrInstance,
+    uint32_t                                maxEvents,
+    QrAutoLiquidSplashEvent                 *pOutEvents);
 
 typedef enum QrDecalUploadFlagBits
 {
@@ -2034,6 +2051,13 @@ typedef struct QrDrawFrameIlluminationParams
 
     // 1: overlap lighting prepass on Async Compute queue when safe. Default: 1
     uint32_t    asyncComputeEnabled;
+
+    // 1: when restirEnabled != 0 and lightGridEnabled != 0, pixels in sparse LightGrid
+    // cells (<= 4 local lights, no tail pool) automatically evaluate multi-sample NEE
+    // instead of 1-winner spatial/temporal ReSTIR (host cvar rt_restir_adaptive).
+    // Default: 1 when pIlluminationParams is null or idTech8Configured == QR_FALSE;
+    // pass 1 explicitly when idTech8Configured == QR_TRUE to enable adaptive switching.
+    uint32_t    restirAdaptive;
 } QrDrawFrameIlluminationParams;
 
 typedef struct QrDrawFrameVolumetricParams
@@ -2370,6 +2394,18 @@ typedef struct QrDistortionPrimitive
 
 #define QR_MAX_DISTORTION_PRIMITIVES 64
 
+typedef struct QrPostEffectsUnderwaterParams
+{
+    QrBool32    isActive;              /* 0 disables underwater murk, particles, and blur */
+    float       murkIntensity;         /* [0..2], default 1.0 */
+    float       murkDensity;           /* [0..3], default 1.0 */
+    float       blurStrength;          /* [0..2], default 1.0 */
+    float       particleIntensity;     /* [0..2], default 1.0 */
+    float       particleDensity;       /* [0..2], default 1.0 */
+    QrBool32    murkSoftnessConfigured;/* QR_FALSE uses default 1.0; QR_TRUE uses murkSoftness below */
+    float       murkSoftness;          /* [0..2], default 1.0 (0 = crisp, 1 = smooth, 2 = ultra-soft) */
+} QrPostEffectsUnderwaterParams;
+
 typedef struct QrDrawFramePostEffectsParams
 {
     const QrPostEffectWipe                  *pWipe;
@@ -2395,6 +2431,7 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsWaterDropsParams     *pAcidDrops;
     const QrPostEffectsScreenDropsParams    *pScreenDrops;
     const QrPostEffectsScreenLiquidsParams  *pScreenLiquids;
+    const QrPostEffectsUnderwaterParams     *pUnderwater;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType
@@ -2436,6 +2473,19 @@ typedef struct QrDrawFrameReflectRefractParams
     QrBool32    glassShadows;
     QrBool32    glassDenoise;
     QrBool32    glassParticles;
+
+    /* Hybrid stylized water & acid caustics (underwater refracted + above-water
+       reflected onto cave vaults/walls from sun and local lights). Active by
+       default when causticsConfigured == 0 using SDK defaults; set
+       causticsConfigured = QR_TRUE to override any field or disable via
+       causticsEnabled = QR_FALSE. */
+    QrBool32    causticsConfigured;
+    QrBool32    causticsEnabled;
+    float       causticsIntensity;            /* overall multiplier, default 1.0 */
+    float       causticsReflectedIntensity;   /* above-water ceiling/wall multiplier, default 1.0 */
+    float       causticsScale;                /* dimensionless pattern scale multiplier, default 1.0 */
+    float       causticsDispersion;           /* chromatic RGB dispersion [0..2], default 1.0 */
+    float       causticsMaxDistance;          /* max distance from water surface (meters), default 12.0 */
 } QrDrawFrameReflectRefractParams;
 
 typedef enum QrRenderUpscaleTechnique

@@ -4097,6 +4097,7 @@ uint32_t RhiAccelStructs::GetDirtyDynamicAabbs(DirtyDynamicAabb *outAabbs, uint3
 static void AppendWakeMoverFromBounds(const ShGeometryInstance &rec,
                                       const DynamicDirtyLocalBounds *curBounds,
                                       const DynamicDirtyLocalBounds *prevBounds,
+                                      bool allowAutoSplash,
                                       std::vector<RhiAccelStructs::DynamicLiquidWakeMover> &outMovers)
 {
     if (curBounds == nullptr)
@@ -4115,6 +4116,7 @@ static void AppendWakeMoverFromBounds(const ShGeometryInstance &rec,
     {
         mover.hasPrev = true;
     }
+    mover.allowAutoSplash = allowAutoSplash;
 
     outMovers.push_back(mover);
 }
@@ -4155,7 +4157,7 @@ void RhiAccelStructs::CollectDynamicCollectorWakeMovers(uint32_t frameIndex,
                      rec.prevBaseVertexIndex != UINT32_MAX)
                         ? prevDynCollector->FindLocalBounds(rec.prevBaseVertexIndex, rec.vertexCount)
                         : nullptr;
-                AppendWakeMoverFromBounds(rec, curB, prevB, outMovers);
+                AppendWakeMoverFromBounds(rec, curB, prevB, true, outMovers);
             }
         });
 }
@@ -4188,7 +4190,7 @@ void RhiAccelStructs::CollectStaticMovableWakeMovers(const ShGeometryInstance *s
             const ShGeometryInstance &rec = stagingRecords[offset + g];
             const DynamicDirtyLocalBounds *curB =
                 staticCollector->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount);
-            AppendWakeMoverFromBounds(rec, curB, curB, outMovers);
+            AppendWakeMoverFromBounds(rec, curB, curB, false, outMovers);
         }
     }
 }
@@ -4214,7 +4216,7 @@ void RhiAccelStructs::CollectInstancedWakeMovers(uint32_t frameIndex,
         localBounds.valid = true;
         const DynamicDirtyLocalBounds *prevB =
             (rec.prevBaseVertexIndex != UINT32_MAX) ? &localBounds : nullptr;
-        AppendWakeMoverFromBounds(rec, &localBounds, prevB, outMovers);
+        AppendWakeMoverFromBounds(rec, &localBounds, prevB, true, outMovers);
     }
 }
 
@@ -4400,6 +4402,35 @@ void RhiAccelStructs::SetDynamicHeadroom(uint32_t percent)
     }
 
     dynamicHeadroomPercent = percent;
+}
+
+bool RhiAccelStructs::HasSubsurfaceInstances(uint32_t frameIndex) const
+{
+    if (asManager == nullptr)
+    {
+        return false;
+    }
+
+    const auto &staticCollector = asManager->GetStaticCollector();
+    if (staticCollector != nullptr && staticCollector->HasSubsurfaceGeometries())
+    {
+        return true;
+    }
+
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        const auto &dynCollector = asManager->GetDynamicCollector(frameIndex);
+        if (dynCollector != nullptr && dynCollector->HasSubsurfaceGeometries())
+        {
+            return true;
+        }
+        if (asManager->HasInstancedSubsurfaceGeometries(frameIndex))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 RhiAccelStructs::DynamicFilterCounters &RhiAccelStructs::FilterCountersFor(uint32_t filter)

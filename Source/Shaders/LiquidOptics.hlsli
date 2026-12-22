@@ -42,13 +42,14 @@ uint liquidResolveKind(uint kind, float3 tint)
     const float minC = min(c.r, min(c.g, c.b));
     const float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
 
-    // Water-tinted presets are bright and desaturated; acid and lava have a strong
+    // Water-tinted presets are bright or blue-cyan; acid and lava have a strong
     // channel split, blood is dark red.
-    if ((maxC - minC) < 0.34 && luma > 0.42)
+    if (((maxC - minC) < 0.42 && luma > 0.35) ||
+        (c.b >= c.r * 1.05 && c.b >= c.g * 0.95 && luma > 0.18))
     {
         return LIQUID_KIND_WATER;
     }
-    if (c.g > c.r * 1.35 && c.g > c.b * 1.35)
+    if (c.g > c.r * 1.25 && c.g > c.b * 1.25)
     {
         return LIQUID_KIND_ACID;
     }

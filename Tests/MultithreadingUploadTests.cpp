@@ -839,6 +839,41 @@ void TestMultithreadedDynamicAndInstancedUploads()
     }
 }
 
+void TestShadowFilterMaskExcludesRefractAndFirstPerson()
+{
+    VertexCollectorFilterTypeFlags_Init();
+
+    const auto makeFilter = [](QrGeometryPassThroughType passThrough, QrGeometryPrimaryVisibilityType vis) {
+        QrGeometryUploadInfo info = {};
+        info.geomType = QR_GEOMETRY_TYPE_STATIC;
+        info.passThroughType = passThrough;
+        info.visibilityType = vis;
+        return VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    };
+
+    // Opaque walls, lava (OPAQUE), cutouts, WORLD_1, and viewer-shadow first-person meshes cast sun shadows.
+    QR_REQUIRE(VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)));
+    QR_REQUIRE(VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)));
+    QR_REQUIRE(VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_1)));
+    QR_REQUIRE(VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER)));
+
+    // Water, acid/slime, glass, WORLD_2 (sky), and first-person weapons must not occlude underwater sun rays.
+    QR_REQUIRE(!VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)));
+    QR_REQUIRE(!VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)));
+    QR_REQUIRE(!VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)));
+    QR_REQUIRE(!VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_2)));
+    QR_REQUIRE(!VertexCollector::ShouldCastSunShadow(
+        makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON)));
+}
+
 } // namespace
 
 int main()
@@ -846,6 +881,7 @@ int main()
     TestFlatUidTable();
     TestDeferredLightUploadQueue();
     TestMultithreadedDynamicAndInstancedUploads();
+    TestShadowFilterMaskExcludesRefractAndFirstPerson();
     std::printf("MultithreadingUploadTests PASSED\n");
     return 0;
 }

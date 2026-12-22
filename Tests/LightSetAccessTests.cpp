@@ -93,6 +93,8 @@ void TestProfileMasksAndCounts()
     Check(C::RasterOverlay == LightSetAccess::ReadOnly, "RasterOverlay is ReadOnly");
     Check(C::VolumetricSmoke == LightSetAccess::ReadOnly, "VolumetricSmoke is ReadOnly");
     Check(C::GpuParticles == LightSetAccess::ReadOnly, "GpuParticles is ReadOnly");
+    Check(C::WaterCaustics == LightSetAccess::ReadOnly, "WaterCaustics is ReadOnly");
+    Check(C::WaterMurk == LightSetAccess::ReadOnly, "WaterMurk is ReadOnly");
     Check(C::DirectTrace == LightSetAccess::DirectRestir, "DirectTrace is DirectRestir");
     Check(C::IndirectTrace == LightSetAccess::IndirectWrc, "IndirectTrace is IndirectWrc");
     Check(C::FinalGather == LightSetAccess::FinalGatherClaim, "FinalGather is FinalGatherClaim");
@@ -241,6 +243,8 @@ void TestReflectionParity(const std::string &reflectionDir)
         { "CmPrepareWrcIndirect.comp.txt",     6u, C::LightVolume },
         { "CmLightVolumeShade.comp.txt",       6u, C::LightVolume },
         { "CmLightVolumeIntegrate.comp.txt",   6u, C::LightVolume },
+        { "CmWaterCaustics.comp.txt",          5u, C::WaterCaustics },
+        { "CmWaterMurk.comp.txt",              4u, C::WaterMurk },
     };
 
     for (const ShaderProfileExpectation &spec : kSpecs)

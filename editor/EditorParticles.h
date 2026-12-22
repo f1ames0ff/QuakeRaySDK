@@ -47,6 +47,7 @@ enum class EditorParticlePreset : uint32_t
     WeatherRain,
     WaterDrip,
     VolumetricSmoke,
+    UnderwaterBubbles,
     Count,
 };
 
@@ -114,7 +115,42 @@ struct EditorParticleEmitterDef
     float stainHeat = 0.0f;
     float stainColor[3] = { 0.0f, 0.0f, 0.0f };
 
+    // Global preset reference and map marker/event binding fields.
+    std::string presetRef;
+    std::string eventName;
+    std::string targetEntity;
+    std::string targetClass;
+    int32_t triggerMode = 0; // 0 = continuous, 1 = on event
+    bool replaceGlobal = false;
+
     bool operator==(const EditorParticleEmitterDef &) const = default;
+};
+
+// A globally named effect preset saved in qray.effects.yaml. The editor authors it
+// from any emitter, and gameplay events / level markers reference it by name.
+struct EditorEffectPresetDef
+{
+    std::string name = "preset";
+    bool enabled = true;
+    EditorParticleEmitterDef emitter;
+
+    bool operator==(const EditorEffectPresetDef &) const = default;
+};
+
+// Event -> preset binding, used both globally (qray.effects.yaml event_bindings)
+// and per level (qray.lights.yaml <level>: effect_bindings).
+struct EditorEffectBindingDef
+{
+    std::string event;          // empty or "*" matches any event
+    std::string asset;          // optional asset / decl / material filter
+    std::string targetEntity;   // optional entity name filter
+    std::string targetClass;    // optional entity/weapon class filter
+    std::string preset;
+    float scale = 1.0f;
+    float offset[3] = { 0.0f, 0.0f, 0.0f };
+    bool replaceGlobal = false;
+
+    bool operator==(const EditorEffectBindingDef &) const = default;
 };
 
 struct EditorVectorFieldDef
@@ -211,3 +247,15 @@ std::string RenderEditorLevelParticlesYaml(const std::vector<EditorParticleEmitt
 void MergeEditorLevelParticlesYaml(std::string &ioYamlText, const std::string &levelKey,
                                    const std::vector<EditorParticleEmitterDef> &emitters,
                                    const std::vector<EditorVectorFieldDef> &fields);
+
+void ReadEditorLevelEffectBindingsYaml(std::string_view yamlText, const std::string &levelKey,
+                                       std::vector<EditorEffectBindingDef> &outBindings);
+std::string RenderEditorLevelEffectBindingsYaml(const std::vector<EditorEffectBindingDef> &bindings);
+void MergeEditorLevelEffectBindingsYaml(std::string &ioYamlText, const std::string &levelKey,
+                                        const std::vector<EditorEffectBindingDef> &bindings);
+
+void ReadEditorGlobalEffectsYaml(std::string_view yamlText,
+                                 std::vector<EditorEffectPresetDef> &outPresets,
+                                 std::vector<EditorEffectBindingDef> &outBindings);
+std::string RenderEditorGlobalEffectsYaml(const std::vector<EditorEffectPresetDef> &presets,
+                                          const std::vector<EditorEffectBindingDef> &bindings);

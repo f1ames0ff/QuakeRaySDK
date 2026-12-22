@@ -98,8 +98,30 @@ bool specProjectClipRayToUv(const float4 clipOrigin, const float4 clipDir, const
     return all(outUv > 0.001) && all(outUv < 0.999);
 }
 
+float3 specFilterScreenEmissionForRoughness(const float4 histSample, const float surfRoughness)
+{
+    float3 rgb = max(histSample.rgb, (float3)0.0);
+    const float lum = getLuminance(rgb);
+    if (histSample.a < 0.0)
+    {
+        const float emisDamp = smoothstep(0.06, 0.18, surfRoughness);
+        const float targetCap = lerp(max(lum, 12.0), 0.28, emisDamp);
+        if (lum > targetCap && lum > 1e-6)
+        {
+            rgb *= (targetCap / lum);
+        }
+    }
+    else if (lum > histSample.a && lum > 1e-6)
+    {
+        const float shaftDamp = smoothstep(0.08, 0.22, surfRoughness);
+        rgb *= (lerp(lum, histSample.a, shaftDamp) / lum);
+    }
+    return rgb;
+}
+
 bool specTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
-                             const float fireflyShoulder, out float3 outRadiance)
+                             const float originRoughness, const float fireflyShoulder,
+                             out float3 outRadiance)
 {
     outRadiance = (float3)0.0;
     uint histW = 0u;
@@ -149,12 +171,13 @@ bool specTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         return false;
     }
 
-    const float3 rawHist = g_specScreenRadiancePrev.Load(int3(regPrev, 0)).rgb;
-    if (!all(isfinite(rawHist)))
+    const float4 rawHist4 = g_specScreenRadiancePrev.Load(int3(regPrev, 0));
+    if (!all(isfinite(rawHist4)))
     {
         return false;
     }
 
+    const float3 rawHist = specFilterScreenEmissionForRoughness(rawHist4, originRoughness);
     outRadiance = specSoftClampRadiance(rawHist, fireflyShoulder);
     return true;
 }
@@ -177,8 +200,11 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     uint hitCluster = 0u;
     bool hitIsSky = false;
     bool hitIsBackface = false;
-    getCompactHitSurfaceBasic(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
-                              origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface);
+    uint hitGeomFlags = 0u;
+    float hitGeomEmission = 0.0;
+    getCompactHitSurfaceBasicEx(payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords,
+                                origin, hitPos, hitNormalGeom, hitCluster, hitIsSky, hitIsBackface,
+                                hitGeomFlags, hitGeomEmission);
 
     if (hitIsSky)
     {
@@ -194,9 +220,11 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
         return (float3)0.0;
     }
 
+    const bool isRayOnlyEmis = (hitGeomFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u;
+    const float roughT = smoothstep(0.08, 0.32, originRoughness);
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, originRoughness))
-        : 50.0;
+        ? lerp(12.0, 1.15, smoothstep(0.02, 0.22, originRoughness))
+        : lerp(50.0, 2.2, roughT);
     const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
         (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
          DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
@@ -206,11 +234,27 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
     float3 rad = (float3)0.0;
-    if (!screenStale && specTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
+    const bool skipRayOnlyTier1 = isRayOnlyEmis && (roughT > 0.0);
+    if (!screenStale && !skipRayOnlyTier1 &&
+        specTryTier1ScreenCache(hitPos, hitNormalGeom, originRoughness, fireflyShoulder, rad))
     {
+        if (roughT > 0.0)
+        {
+            const float radLum = getLuminance(rad);
+            float3 lvCheck = (float3)0.0;
+            if (radLum > 0.08 && q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, -rayDir, lvCheck))
+            {
+                const float lvCap = getLuminance(max(lvCheck * (1.0 / M_PI), (float3)0.0)) * lerp(10.0, 3.0, roughT)
+                    + lerp(6.0, 0.45, roughT);
+                if (radLum > lvCap && radLum > 1e-6)
+                {
+                    rad *= (lvCap / radLum);
+                }
+            }
+        }
         return rad;
     }
-    if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
+    if (!isRayOnlyEmis && q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
     {
         return specSoftClampRadiance(rad, fireflyShoulder);
     }
@@ -221,8 +265,10 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {
-        const float emisCap = lerp(9.0, 1.5, smoothstep(0.02, 0.16, originRoughness));
-        tier3 += min(hit.emission * hit.albedo, (float3)emisCap);
+        const float hitDist = max(length(hit.hitPosition - origin), 0.0);
+        const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
+        const float emisCap = lerp(9.0, 0.70, smoothstep(0.02, 0.24, originRoughness)) * distFalloff;
+        tier3 += min(hit.emission * hit.albedo * lerp(1.0, distFalloff, roughT), (float3)emisCap);
     }
     return specSoftClampRadiance(tier3, fireflyShoulder);
 }
@@ -350,6 +396,13 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
 
     const int2 hitReg = clamp(int2(hitUv * float2(float(width), float(height))), int2(0, 0), int2(width - 1, height - 1));
     const int2 hitCb = getCheckerboardPix(hitReg);
+    const uint hitInstFlags = asuint(g_specSurfacePosition.Load(int3(hitCb, 0)).a);
+    if ((hitInstFlags & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) |
+                         SURFACE_FLAG_MOVABLE |
+                         uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER))) != 0u)
+    {
+        return;
+    }
     const float3 hitGeoNormCur = decodeNormal(g_specNormalGeometry.Load(int3(hitCb, 0)).r);
     if (dot(hitGeoNormCur, -rayDir) <= 0.05)
     {
@@ -361,8 +414,7 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     {
         return;
     }
-    const float3 hitPrimaryDir = safeNormalize(getRayDir(getPixelUVWithJitter(hitReg)));
-    const float3 hitSurfPos = camPos + hitPrimaryDir * hitSceneDepth;
+    const float3 hitSurfPos = g_specSurfacePosition.Load(int3(hitCb, 0)).xyz;
     const float3 hitRayPos = origin + rayDir * hitT;
     if (length(hitSurfPos - hitRayPos) > max(0.35, 0.12 * length(hitRayPos - camPos)))
     {
@@ -410,12 +462,13 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
         return;
     }
 
-    const float3 rawHist = g_specScreenRadiancePrev.Load(int3(regPrev, 0)).rgb;
-    if (!all(isfinite(rawHist)))
+    const float4 rawHist4 = g_specScreenRadiancePrev.Load(int3(regPrev, 0));
+    if (!all(isfinite(rawHist4)))
     {
         return;
     }
 
+    const float3 rawHist = specFilterScreenEmissionForRoughness(rawHist4, surfRoughness);
     float3 sumHist = specSoftClampRadiance(rawHist, fireflyShoulder);
     float sumHistW = 1.0;
     const float conePx = clamp(lerp(0.0, 3.0, smoothstep(0.04, 0.30, surfRoughness)) * saturate(hitT / 0.8), 0.0, 3.0);
@@ -449,9 +502,10 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
             {
                 continue;
             }
-            const float3 tapHist = g_specScreenRadiancePrev.Load(int3(tapReg, 0)).rgb;
-            if (all(isfinite(tapHist)))
+            const float4 tapHist4 = g_specScreenRadiancePrev.Load(int3(tapReg, 0));
+            if (all(isfinite(tapHist4)))
             {
+                const float3 tapHist = specFilterScreenEmissionForRoughness(tapHist4, surfRoughness);
                 sumHist += specSoftClampRadiance(tapHist, fireflyShoulder) * 0.5;
                 sumHistW += 0.5;
             }
@@ -463,6 +517,43 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     outRad = sumHist / sumHistW;
     outHitDist = clamp(hitT, 0.0, 64.0);
     outWeight = smoothstep(0.01, 0.08, min(edgeCur, edgePrev));
+}
+
+float3 specDemodEnvFresnelScale(const float3 specColor, const float ndotv, const float roughness)
+{
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.28, 0.55, roughness)), specColor);
+    const float3 F = specColor + (fresnelMax - specColor) * pow(1.0 - saturate(ndotv), 5.0);
+    const float envAtten = lerp(1.0, 0.78, smoothstep(0.15, 0.65, roughness));
+    return demodulateSpecular(F * envAtten, specColor);
+}
+
+bool specPayloadHitMoved(const ShPayload pl)
+{
+    if (!doesPayloadContainHitInfo(pl))
+    {
+        return false;
+    }
+
+    int instanceID, instCustomIndex;
+    int localGeomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceID, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, localGeomIndex, primIndex);
+
+    const int globalGeomIndex = getGeometryIndex(instanceID, instCustomIndex, localGeomIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeomIndex];
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0;
+    const bool isMovable = (inst.flags & GEOM_INST_FLAG_IS_MOVABLE) != 0;
+    const bool isViewer = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER) != 0;
+    if (!isDynamic && !isMovable && !isViewer)
+    {
+        return false;
+    }
+
+    const float3 bary = float3(1.0 - pl.baryCoords.x - pl.baryCoords.y, pl.baryCoords.x, pl.baryCoords.y);
+    const float3 curPos = mul(getOnlyCurPositions(globalGeomIndex, instCustomIndex, primIndex), bary);
+    const float3 prevPos = mul(getOnlyPrevPositions(globalGeomIndex, instCustomIndex, primIndex), bary);
+    const float3 delta = prevPos - curPos;
+    return dot(delta, delta) > 1e-6;
 }
 
 [numthreads(8, 8, 1)]
@@ -505,9 +596,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float4 surfPosEnc = g_specSurfacePosition.Load(int3(cbPix, 0));
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
-    const float3 surfPos = (viewDepth > 0.0)
-        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
-        : surfPosEnc.xyz;
+    const float3 surfPos = surfPosEnc.xyz;
     const float3 surfNormal = decodeNormal(g_specNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_specNormalGeometry.Load(int3(cbPix, 0)).r);
     const float2 metalRough = g_specMetallicRoughness.Load(int3(cbPix, 0)).xy;
@@ -517,6 +606,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : safeNormalize(-g_specViewDirection.Load(int3(cbPix, 0)).xyz);
     const uint cluster = g_specCluster.Load(int3(cbPix, 0)).r;
     const float3 giDiffuse = decodeE5B9G9R9(g_specGiDiffuse.Load(int3(regPix, 0)).r);
+    const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
+    const float3 specColor = getSpecularColor(albedo, metalRough.x);
+    const float ndotv = saturate(dot(surfNormal, toViewerDir));
 
     if (surfRoughness >= Q2_SPEC_RT_ROUGHNESS_MAX)
     {
@@ -527,7 +619,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -539,9 +632,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float oneOverPdfSpec = 1.0;
     const float effRough = max(surfRoughness, 0.02);
     const float mirrorTighten = smoothstep(0.005, 0.03, surfRoughness);
-    const float uLobeX = (globalUniform.antiFireflyEnabled != 0u)
-        ? (uSpec.x * mirrorTighten * lerp(0.96, 0.45, smoothstep(0.025, 0.32, surfRoughness)))
-        : (uSpec.x * mirrorTighten);
+    const float roughTailTighten = lerp(
+        0.96,
+        (globalUniform.antiFireflyEnabled != 0u) ? 0.26 : 0.42,
+        smoothstep(0.025, 0.34, surfRoughness));
+    const float uLobeX = uSpec.x * mirrorTighten * roughTailTighten;
     const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
     const float nl = dot(surfNormal, specDir);
     const float ngl = dot(surfNormalGeom, specDir);
@@ -555,7 +650,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -565,8 +661,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const bool isOriginFirstPerson = (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const bool isMovableDielectric = ((instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u) && (metalRough.x < 0.5);
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, surfRoughness))
-        : (isMovableDielectric ? lerp(18.0, 3.5, smoothstep(0.05, 0.25, surfRoughness)) : 50.0);
+        ? lerp(12.0, 1.15, smoothstep(0.02, 0.22, surfRoughness))
+        : (isMovableDielectric
+            ? lerp(18.0, 2.2, smoothstep(0.05, 0.25, surfRoughness))
+            : lerp(50.0, 2.2, smoothstep(0.08, 0.32, surfRoughness)));
 
     float3 ssrRad = (float3)0.0;
     float ssrHitDist = 0.0;
@@ -582,13 +680,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 fallbackRad = ssrRad;
     float fallbackHitDist = ssrHitDist;
+    bool rtHitMoved = false;
     if (ssrWeight < 0.98)
     {
         const bool doRt = (surfRoughness < Q2_SPEC_STOCHASTIC_RT_ROUGHNESS) ||
                           (((uint(specPix.x) ^ uint(specPix.y) ^ globalUniform.frameId) & 1u) == 0u);
         if (doRt)
         {
-            const float3 rayOrigin = surfPos + surfNormalGeom * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
+            const float3 viewPush = (dot(toViewerDir, surfNormalGeom) > 0.0) ? toViewerDir : (float3)0.0;
+            const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
             const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
             const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
             const uint rayFlags = getAdditionalRayFlags();
@@ -600,18 +700,51 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             fallbackRad = specResolveRtHit(specPayload, rayOrigin, specDir, surfRoughness, cluster);
             fallbackHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
+            rtHitMoved = specPayloadHitMoved(specPayload);
         }
         else
         {
             fallbackRad = q2EvalRefitLightVolumeSpecular(
-                surfPos, specDir, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
+                surfPos, specDir, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
             fallbackHitDist = 4.0;
         }
     }
 
-    float3 hitRad = boostChroma(lerp(fallbackRad, ssrRad, ssrWeight));
+    const float3 tracedRad = boostChroma(lerp(fallbackRad, ssrRad, ssrWeight));
     float specHitDist = lerp(fallbackHitDist, ssrHitDist, ssrWeight);
-    const float lvBlend = smoothstep(0.20, 0.48, surfRoughness);
+    const float3 specWeight = clamp(
+        nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, effRough, specColor) * oneOverPdfSpec,
+        (float3)0.0, (float3)2.0);
+    float3 contrib = tracedRad * specWeight;
+    const float metalBoost = lerp(1.0, 2.2, metalRough.x * saturate(getLuminance(albedo) * 2.5));
+    if (globalUniform.antiFireflyEnabled != 0u)
+    {
+        const float screenSpecShoulder =
+            lerp(4.0, 0.24, smoothstep(0.0, 0.25, surfRoughness)) * metalBoost;
+        contrib = specSoftClampRadiance(contrib, screenSpecShoulder);
+    }
+    else if (isMovableDielectric || surfRoughness > 0.08)
+    {
+        const float roughShoulder = isMovableDielectric
+            ? lerp(6.0, 0.40, smoothstep(0.0, 0.24, surfRoughness))
+            : (lerp(12.0, 0.42, smoothstep(0.08, 0.30, surfRoughness)) * metalBoost);
+        contrib = specSoftClampRadiance(contrib, roughShoulder);
+    }
+    const float3 rawDemod = demodulateSpecular(contrib, specColor);
+    float3 tracedDemod = (globalUniform.antiFireflyEnabled != 0u || surfRoughness > 0.10)
+        ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
+        : min(max(rawDemod, (float3)0.0), (float3)32768.0);
+    if (globalUniform.antiFireflyEnabled != 0u)
+    {
+        tracedDemod = specSoftClampRadiance(tracedDemod, lerp(28.0, 9.0, smoothstep(0.08, 0.30, surfRoughness)));
+    }
+    else if ((isMovableDielectric || surfRoughness > 0.10) && surfRoughness > 0.10)
+    {
+        tracedDemod = specSoftClampRadiance(tracedDemod, lerp(40.0, 10.0, smoothstep(0.10, 0.30, surfRoughness)));
+    }
+
+    float3 demodSpec = tracedDemod;
+    const float lvBlend = smoothstep(0.13, Q2_SPEC_RT_ROUGHNESS_MAX, surfRoughness);
     if (lvBlend > 1e-3)
     {
         float3 evalR = reflect(-toViewerDir, surfNormal);
@@ -620,41 +753,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
         }
-        const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, toViewerDir, giDiffuse, surfRoughness, cluster);
-        hitRad = lerp(hitRad, lvSpec, lvBlend);
+        const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
+        demodSpec = lerp(tracedDemod, lvDemod, lvBlend);
         specHitDist = lerp(specHitDist, 4.0, lvBlend);
     }
 
-    const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
-    const float3 specColor = getSpecularColor(albedo, metalRough.x);
-    const float3 specWeight = clamp(
-        nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, effRough, specColor) * oneOverPdfSpec,
-        (float3)0.0, (float3)2.0);
-    float3 contrib = hitRad * specWeight;
-    if (globalUniform.antiFireflyEnabled != 0u)
-    {
-        const float metalBoost = lerp(1.0, 2.2, metalRough.x * saturate(getLuminance(albedo) * 2.5));
-        const float screenSpecShoulder =
-            lerp(4.0, 0.35, smoothstep(0.0, 0.22, surfRoughness)) * metalBoost;
-        contrib = specSoftClampRadiance(contrib, screenSpecShoulder);
-    }
-    else if (isMovableDielectric)
-    {
-        contrib = specSoftClampRadiance(contrib, lerp(6.0, 0.55, smoothstep(0.0, 0.22, surfRoughness)));
-    }
-    const float3 rawDemod = demodulateSpecular(contrib, specColor);
-    float3 demodSpec = (globalUniform.antiFireflyEnabled != 0u)
-        ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
-        : min(max(rawDemod, (float3)0.0), (float3)32768.0);
-    if (globalUniform.antiFireflyEnabled != 0u)
-    {
-        demodSpec = specSoftClampRadiance(demodSpec, 28.0);
-    }
-    else if (isMovableDielectric && surfRoughness > 0.10)
-    {
-        demodSpec = specSoftClampRadiance(demodSpec, lerp(40.0, 10.0, smoothstep(0.10, 0.30, surfRoughness)));
-    }
-
-    g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);
+    const float encodedHitDist = (rtHitMoved && ssrWeight < 0.5) ? -max(specHitDist, 0.05) : specHitDist;
+    g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, encodedHitDist);
 }

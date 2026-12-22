@@ -58,6 +58,8 @@ struct EditorLevelApplyResult
     bool hasLights = false;
     bool hasEffects = false;
     bool hasLocalVolumes = false;
+    bool hasOverlays = false;
+    bool hasSurfaces = false;
     bool replacedStandardLights = false;
     // Sprite emitters created on load for map FX markers that had none in the file.
     size_t generatedMarkerEffects = 0;
@@ -115,10 +117,16 @@ public:
     std::vector<QrVectorFieldVolume> extraPreviewVectorFields;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
+    EditorOverlayLevelState overlayState;
+    bool hasSavedOverlays = false;
+    std::vector<EditorAuthoredDecalMesh> authoredDecalMeshes;
+    EditorSurfaceLevelState surfaceState;
+    bool hasSavedSurfaces = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
     std::vector<EditorParticleEmitterDef> particleEmitters;
+    std::vector<EditorEffectBindingDef> levelEffectBindings;
     std::vector<EditorVectorFieldDef> vectorFields;
     std::unordered_map<std::string, QrVectorField> vectorFieldCache;
     bool particlesDirty = true;
@@ -150,10 +158,12 @@ public:
                                 const EditorSceneLoadOptions &options, std::string &error);
 
     void ApplySceneRenderDefaults();
-    EditorMaterialParams DefaultMaterialParamsFor(const std::string &name) const;
+    EditorMaterialParams DefaultMaterialParamsFor(const std::string &name,
+                                                  const EditorAssetSource *assets = nullptr) const;
     void ApplyMaterialsDocuments(const EditorMaterialsDocument &activeDoc,
                                  const EditorMaterialsDocument *baseDoc,
-                                 size_t *outLoaded = nullptr, size_t *outInherited = nullptr);
+                                 size_t *outLoaded = nullptr, size_t *outInherited = nullptr,
+                                 const EditorAssetSource *assets = nullptr);
     int ApplyConfigText(const std::string &text);
     EditorLevelApplyResult ApplyLevelDocument(const EditorLevelDocument &levelDoc,
                                               const std::string &levelKey);
@@ -167,7 +177,7 @@ public:
                                 const EditorRuntimeLogFn &log = {});
     int32_t TextureIndexByName(const std::string &name) const;
     int32_t ResolveOrLoadTexture(QrInstance instance, const EditorAssetSource &assets,
-                                 const std::string &name);
+                                 const std::string &name, bool createGpuPoolMaterial = true);
     QrMaterial SurfaceMaterial(const EditorSurface &surface, QrMaterial fallbackMaterial) const;
     EditorMaterialEmission MaterialEmissionOf(QrMaterial material) const;
     QrMaterial SurfaceMaterialWithOverride(QrInstance instance, const EditorAssetSource &assets,
@@ -241,6 +251,18 @@ public:
     void DestroyVectorFields(QrInstance instance);
 
     void CaptureBaseSceneCounts();
+    size_t BaseOverlaySurfaceCount() const;
+    void RebuildAuthoredDecalCache();
+    void ClearOverlayRuntimeState();
+    void RebuildSurfaceMask();
+    void ClearSurfaceRuntimeState();
+    bool IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsIslandRenderEnabled(size_t islandIndex) const;
+    bool IsIslandDtalEnabled(size_t islandIndex) const;
+    bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
+    int32_t FaceMaterialGroupIndex(size_t surfaceIndex, size_t faceIndex) const;
+    bool SurfaceHasMaterialGroups(size_t surfaceIndex) const;
     const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
                                                        const EditorAssetSource &assets,
                                                        const uint8_t *palette768 = nullptr,
@@ -272,10 +294,16 @@ public:
     void DestroyPoolMaterials(QrInstance instance);
     void DestroySkyMaterials(QrInstance instance);
     void DestroyOverlayMaterials(QrInstance instance);
+    void ReleaseGpuResources(QrInstance instance);
+    bool RecreatePoolAndSkyMaterials(QrInstance instance, const EditorAssetSource &assets,
+                                     const EditorRuntimeLogFn &log = {});
     void DestroyGpuResources(QrInstance instance);
     void ResetGpuHandlesOnly();
 
 private:
+    uint32_t PopulatePoolMaterials(QrInstance instance);
+    void ClearTransientGpuCaches();
+    void ResetDerivedGpuHandles();
     struct ForceRasterizedBatch
     {
         std::vector<QrVertex> meterVertices;
@@ -285,6 +313,8 @@ private:
         QrFloat2D texCoordScale = { 1.0f, 1.0f };
         QrFloat2D texCoordOffset = { 0.0f, 0.0f };
         uint32_t pipelineState = 0;
+        QrBlendFactor blendFuncSrc = QR_BLEND_FACTOR_ONE;
+        QrBlendFactor blendFuncDst = QR_BLEND_FACTOR_ZERO;
     };
 
     struct TracedUploadSlice
@@ -300,20 +330,41 @@ private:
     bool HasActiveEntityEffectsForUpload() const;
     void AppendEntityEffectEmitters(std::vector<QrParticleEmitterInfo> &gpuEmitters,
                                     std::vector<QrVectorFieldVolume> &fxVolumes) const;
-    TracedUploadSlice PartitionSurfaceForUpload(const EditorSurface &surface,
+    TracedUploadSlice PartitionSurfaceForUpload(size_t surfaceIndex, const EditorSurface &surface,
                                                 const EditorMaterialParams &params,
                                                 QrMaterial material,
                                                 std::vector<QrVertex> &tracedVertsScratch,
-                                                std::vector<uint32_t> &tracedIndicesScratch);
+                                                std::vector<uint32_t> &tracedIndicesScratch,
+                                                const std::vector<uint8_t> *overrideFaceMask = nullptr);
     static ForceRasterizedBatch MakeForceRasterizedBatch(const EditorSurface &surface,
                                                          const EditorMaterialParams &params,
                                                          QrMaterial material,
                                                          std::vector<QrVertex> &&verts,
                                                          std::vector<uint32_t> &&indices);
+    struct SurfaceSlotUploadContext;
+    bool UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
+                                   const EditorMaterialParams &slotParams,
+                                   const std::vector<uint8_t> *slotFaceMask);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
                                const EditorRuntimeLogFn &log);
+    bool ShouldSkipMergedOverlayProxySurface(const EditorSurface &surface) const;
+    QrMaterial ResolvePromotedTracedMaterial(QrInstance instance, const EditorAssetSource &assets,
+                                             const std::string &matName,
+                                             const std::string &fallbackImage,
+                                             const EditorMaterialParams &params,
+                                             int32_t &outTexIdx);
+    void UploadPromotedSingleMapOverlay(QrInstance instance, const EditorAssetSource &assets,
+                                        QrMaterial fallbackMaterial, size_t overlayIndex,
+                                        const EditorResolvedOverlayState &resolved,
+                                        std::vector<QrVertex> &meterVertices);
+    void UploadPromotedSingleAuthoredDecal(QrInstance instance, const EditorAssetSource &assets,
+                                            QrMaterial fallbackMaterial, size_t decalIndex,
+                                            std::vector<QrVertex> &meterVertices);
+    void UploadPromotedOverlayGeometries(QrInstance instance, const EditorAssetSource &assets,
+                                         QrMaterial fallbackMaterial,
+                                         std::vector<QrVertex> &meterVertices);
 
     struct StaticDecorationBatchContext;
     struct DynamicDecorationFrameContext;
@@ -322,7 +373,8 @@ private:
     int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
     void EnsureDecorationMaterial(const std::string &matName,
                                   const EditorMaterialsDocument *activeMaterialsDoc,
-                                  const EditorMaterialsDocument *baseMaterialsDoc);
+                                  const EditorMaterialsDocument *baseMaterialsDoc,
+                                  const EditorAssetSource *assets = nullptr);
     void RegisterDecorationModelAssets(const EditorPreviewModel &model,
                                        const StaticDecorationBatchContext &ctx);
     void PopulateDecorationAliasTexture(const EditorModelDecoration &dec,
@@ -373,6 +425,9 @@ private:
                                            const EditorDecorationPoseRef &pose);
     void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
                                          const EditorModelDecoration &dec, size_t index);
+    void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
+                                       const std::string &shaderName,
+                                       EditorDynamicMaterialResult &result);
 
     struct DocumentNameIndex
     {
@@ -385,6 +440,9 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    std::vector<std::vector<uint8_t>> m_faceRenderMask;
+    std::vector<std::vector<uint8_t>> m_faceDtalMask;
+    std::vector<std::vector<int32_t>> m_faceGroupIndex;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;
     size_t m_baseAliasInstanceCount = 0;

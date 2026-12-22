@@ -24,10 +24,13 @@
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace qr_phys
 {
@@ -226,6 +229,7 @@ QrObjectLayerPairFilter        g_obj_pair_filter;
 QrContactListener              g_contact_listener;
 PhysicsWorldState              g_world;
 std::unordered_map<uint64_t, KinematicBrushEntry> g_brushes;
+std::vector<JPH::BodyID>       g_test_bodies;
 uint64_t                       g_brush_sync_gen = 0u;
 
 bool IsFloatTriangleValid (const JPH::VertexList &verts, const JPH::IndexedTriangle &tri)
@@ -387,6 +391,24 @@ void DestroyAllKinematicBrushes ()
 	}
 	g_brushes.clear ();
 	g_brush_sync_gen = 0u;
+}
+
+void DestroyAllTestBodies ()
+{
+	if (g_world.physics_system)
+	{
+		JPH::BodyInterface &bi = g_world.physics_system->GetBodyInterface ();
+		for (const JPH::BodyID id : g_test_bodies)
+		{
+			if (!id.IsInvalid ())
+			{
+				if (bi.IsAdded (id))
+					bi.RemoveBody (id);
+				bi.DestroyBody (id);
+			}
+		}
+	}
+	g_test_bodies.clear ();
 }
 
 JPH::AABox ComputeShapeWorldBox (const JPH::Shape *shape, const JPH::RVec3 &pos, const JPH::Quat &rot)
@@ -583,6 +605,90 @@ void AdvanceBrushesSubstep (JPH::BodyInterface &bi, float alpha, float fixed_ste
 	}
 }
 
+class QrExternalJobSystem final : public JPH::JobSystemWithBarrier
+{
+public:
+	QrExternalJobSystem (JPH::uint inMaxJobs, JPH::uint inMaxBarriers, qr_physics_submit_job_fn submitJob,
+	                     qr_physics_get_max_concurrency_fn getMaxConcurrency, void *jobUserData)
+	    : JPH::JobSystemWithBarrier (inMaxBarriers), mSubmitJob (submitJob),
+	      mGetMaxConcurrency (getMaxConcurrency), mJobUserData (jobUserData)
+	{
+		mJobs.Init (inMaxJobs, inMaxJobs);
+	}
+
+	~QrExternalJobSystem () override
+	{
+		while (mInFlightExternalJobs.load (std::memory_order_acquire) != 0u)
+			std::this_thread::yield ();
+	}
+
+	int GetMaxConcurrency () const override
+	{
+		const int requested = mGetMaxConcurrency ? mGetMaxConcurrency (mJobUserData) : 1;
+		return std::clamp (requested, 1, 8);
+	}
+
+	JobHandle CreateJob (const char *inJobName, JPH::ColorArg inColor, const JobFunction &inJobFunction,
+	                     JPH::uint32 inNumDependencies = 0u) override
+	{
+		JPH::uint32 index = AvailableJobs::cInvalidObjectIndex;
+		for (;;)
+		{
+			index = mJobs.ConstructObject (inJobName, inColor, this, inJobFunction, inNumDependencies);
+			if (index != AvailableJobs::cInvalidObjectIndex)
+				break;
+			std::this_thread::sleep_for (std::chrono::microseconds (100));
+		}
+		Job      *job = &mJobs.Get (index);
+		JobHandle handle (job);
+		if (inNumDependencies == 0u)
+			QueueJob (job);
+		return handle;
+	}
+
+protected:
+	void FreeJob (Job *inJob) override
+	{
+		mJobs.DestructObject (inJob);
+	}
+
+	void QueueJob (Job *inJob) override
+	{
+		inJob->AddRef ();
+		mInFlightExternalJobs.fetch_add (1u, std::memory_order_acq_rel);
+		if (mSubmitJob (&ExecuteExternalJob, inJob, mJobUserData) == 0)
+		{
+			inJob->Execute ();
+			inJob->Release ();
+			mInFlightExternalJobs.fetch_sub (1u, std::memory_order_release);
+		}
+	}
+
+	void QueueJobs (Job **inJobs, JPH::uint inNumJobs) override
+	{
+		for (JPH::uint i = 0u; i < inNumJobs; ++i)
+			QueueJob (inJobs[i]);
+	}
+
+private:
+	static void ExecuteExternalJob (void *ctx)
+	{
+		auto *job = static_cast<Job *> (ctx);
+		auto *self = static_cast<QrExternalJobSystem *> (job->GetJobSystem ());
+		job->Execute ();
+		job->Release ();
+		self->mInFlightExternalJobs.fetch_sub (1u, std::memory_order_release);
+	}
+
+	using AvailableJobs = JPH::FixedSizeFreeList<Job>;
+
+	qr_physics_submit_job_fn          mSubmitJob = nullptr;
+	qr_physics_get_max_concurrency_fn mGetMaxConcurrency = nullptr;
+	void                             *mJobUserData = nullptr;
+	AvailableJobs                     mJobs;
+	std::atomic<uint32_t>             mInFlightExternalJobs {0u};
+};
+
 } // namespace
 
 PhysicsWorldState &GetWorldState ()
@@ -609,6 +715,97 @@ bool WorldInternal_BoxTouchesKinematicBrush (const JPH::AABox &box)
 	return false;
 }
 
+void CollectSingleKinematicBrushCollider (uint64_t brush_key, const KinematicBrushEntry &entry,
+                                          const JPH::BodyInterface &bi, const JPH::BodyLockInterface &bli,
+                                          DebugColliderCollector &out)
+{
+	if (!entry.placed || entry.body_id.IsInvalid () || !bi.IsAdded (entry.body_id))
+		return;
+	JPH::BodyLockRead lock (bli, entry.body_id);
+	if (!lock.Succeeded ())
+		return;
+
+	const JPH::Body &body = lock.GetBody ();
+	const float      upm = UnitsPerMeter ();
+
+	qr_physics_debug_collider_t desc {};
+	desc.category = QR_PHYS_DEBUG_CAT_KINEMATIC_BRUSH;
+	desc.shape_type = QR_PHYS_DEBUG_SHAPE_AABB;
+	desc.flags = body.IsActive () ? 0u : static_cast<uint32_t> (QR_PHYS_DEBUG_FLAG_SLEEPING);
+	desc.source_id = brush_key;
+	DebugCollector_SetBoundsFromAABox (body.GetWorldSpaceBounds (), upm, desc);
+	for (int a = 0; a < 3; a++)
+	{
+		desc.pos_qu[a] = 0.5f * (desc.bounds_min_qu[a] + desc.bounds_max_qu[a]);
+		desc.half_extents_qu[a] = std::max (0.5f, 0.5f * (desc.bounds_max_qu[a] - desc.bounds_min_qu[a]));
+	}
+	desc.rot_quat[3] = 1.0f;
+	DebugCollector_AddCollider (out, desc);
+}
+
+void CollectSingleTestBodyCollider (const JPH::BodyID &id, const JPH::BodyInterface &bi,
+                                    const JPH::BodyLockInterface &bli, DebugColliderCollector &out)
+{
+	if (id.IsInvalid () || !bi.IsAdded (id))
+		return;
+	JPH::BodyLockRead lock (bli, id);
+	if (!lock.Succeeded ())
+		return;
+
+	const JPH::Body &body = lock.GetBody ();
+	const float      upm = UnitsPerMeter ();
+	const JPH::RVec3 p = body.GetPosition ();
+	const JPH::Quat  q = body.GetRotation ();
+
+	qr_physics_debug_collider_t desc {};
+	desc.category = QR_PHYS_DEBUG_CAT_GENERIC_BODY;
+	desc.flags = body.IsActive () ? 0u : static_cast<uint32_t> (QR_PHYS_DEBUG_FLAG_SLEEPING);
+	desc.source_id = id.GetIndexAndSequenceNumber ();
+	DebugCollector_SetBoundsFromAABox (body.GetWorldSpaceBounds (), upm, desc);
+	desc.pos_qu[0] = static_cast<float> (p.GetX ()) * upm;
+	desc.pos_qu[1] = static_cast<float> (p.GetY ()) * upm;
+	desc.pos_qu[2] = static_cast<float> (p.GetZ ()) * upm;
+	desc.rot_quat[0] = q.GetX ();
+	desc.rot_quat[1] = q.GetY ();
+	desc.rot_quat[2] = q.GetZ ();
+	desc.rot_quat[3] = q.GetW ();
+
+	const JPH::Shape *shape = body.GetShape ();
+	if (shape && shape->GetSubType () == JPH::EShapeSubType::Box)
+	{
+		const JPH::Vec3 he = static_cast<const JPH::BoxShape *> (shape)->GetHalfExtent ();
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_BOX;
+		desc.half_extents_qu[0] = he.GetX () * upm;
+		desc.half_extents_qu[1] = he.GetY () * upm;
+		desc.half_extents_qu[2] = he.GetZ () * upm;
+	}
+	else
+	{
+		desc.shape_type = QR_PHYS_DEBUG_SHAPE_AABB;
+		for (int a = 0; a < 3; a++)
+			desc.half_extents_qu[a] = 0.5f * (desc.bounds_max_qu[a] - desc.bounds_min_qu[a]);
+	}
+	DebugCollector_AddCollider (out, desc);
+}
+
+void WorldInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out)
+{
+	if (!g_world.initialized || !g_world.physics_system)
+		return;
+	const JPH::BodyInterface     &bi = g_world.physics_system->GetBodyInterface ();
+	const JPH::BodyLockInterface &bli = g_world.physics_system->GetBodyLockInterface ();
+	if ((mask & QR_PHYS_DEBUG_KINEMATIC_BRUSHES) != 0u)
+	{
+		for (const auto &kv : g_brushes)
+			CollectSingleKinematicBrushCollider (kv.first, kv.second, bi, bli, out);
+	}
+	if ((mask & QR_PHYS_DEBUG_GENERIC_BODIES) != 0u)
+	{
+		for (const JPH::BodyID id : g_test_bodies)
+			CollectSingleTestBodyCollider (id, bi, bli, out);
+	}
+}
+
 } // namespace qr_phys
 
 extern "C" {
@@ -625,15 +822,27 @@ void QR_PhysicsCore_InitEx (const qr_physics_config_t *config)
 		return;
 
 	JPH::RegisterDefaultAllocator ();
-	JPH::Factory::sInstance = new JPH::Factory ();
-	JPH::RegisterTypes ();
+	if (!JPH::Factory::sInstance)
+	{
+		JPH::Factory::sInstance = new JPH::Factory ();
+		JPH::RegisterTypes ();
+	}
 
 	const unsigned int hw = std::thread::hardware_concurrency ();
 	const unsigned int worker_threads = std::clamp (hw > 1u ? hw - 1u : 1u, 1u, 4u);
 
 	g_world.temp_allocator = std::make_unique<JPH::TempAllocatorImpl> (16u * 1024u * 1024u);
-	g_world.job_system = std::make_unique<JPH::JobSystemThreadPool> (
-		JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int> (worker_threads));
+	if (g_world.config.submit_job != nullptr)
+	{
+		g_world.job_system = std::make_unique<QrExternalJobSystem> (
+			JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, g_world.config.submit_job,
+			g_world.config.get_max_concurrency, g_world.config.job_user_data);
+	}
+	else
+	{
+		g_world.job_system = std::make_unique<JPH::JobSystemThreadPool> (
+			JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, static_cast<int> (worker_threads));
+	}
 	g_world.physics_system = std::make_unique<JPH::PhysicsSystem> ();
 
 	g_world.physics_system->Init (4096, 0, 4096, 4096,
@@ -668,6 +877,7 @@ void QR_PhysicsCore_Shutdown (void)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	DestroyWorldBody ();
 
@@ -677,9 +887,12 @@ void QR_PhysicsCore_Shutdown (void)
 	g_world.job_system.reset ();
 	g_world.temp_allocator.reset ();
 
-	JPH::UnregisterTypes ();
-	delete JPH::Factory::sInstance;
-	JPH::Factory::sInstance = nullptr;
+	if (JPH::Factory::sInstance)
+	{
+		JPH::UnregisterTypes ();
+		delete JPH::Factory::sInstance;
+		JPH::Factory::sInstance = nullptr;
+	}
 	g_world.initialized = false;
 	g_world.config = {};
 	g_world.meters_per_unit = QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
@@ -694,6 +907,7 @@ void QR_PhysicsCore_ClearDynamic (void)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	g_world.time_accum = 0.0;
 }
@@ -715,6 +929,7 @@ void QR_PhysicsCore_SetWorldMesh (const qr_mesh_desc_t *world_mesh)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	DestroyWorldBody ();
 	g_world.time_accum = 0.0;
@@ -846,6 +1061,8 @@ uint32_t QR_PhysicsCore_CreateTestBoxBody (const float center_qu[3], const float
 	bcs.mAllowSleeping = true;
 
 	JPH::BodyID id = g_world.physics_system->GetBodyInterface ().CreateAndAddBody (bcs, JPH::EActivation::Activate);
+	if (!id.IsInvalid ())
+		g_test_bodies.push_back (id);
 	return id.GetIndexAndSequenceNumber ();
 }
 
@@ -883,6 +1100,7 @@ void QR_PhysicsCore_DestroyTestBody (uint32_t body_id)
 	if (bi.IsAdded (id))
 		bi.RemoveBody (id);
 	bi.DestroyBody (id);
+	g_test_bodies.erase (std::remove (g_test_bodies.begin (), g_test_bodies.end (), id), g_test_bodies.end ());
 }
 
 } // extern "C"

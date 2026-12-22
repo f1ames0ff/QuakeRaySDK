@@ -66,10 +66,16 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
         { prev.localLightVolumes != next.localLightVolumes ||
               prev.hasSavedLocalVolumes != next.hasSavedLocalVolumes,
           "Local Volumes" },
+        { prev.overlayState != next.overlayState ||
+              prev.hasSavedOverlays != next.hasSavedOverlays,
+          "Overlays" },
+        { prev.surfaceState != next.surfaceState ||
+              prev.hasSavedSurfaces != next.hasSavedSurfaces,
+          "Surfaces & Groups" },
         { SkyOrSettingsDiffer(prev, next), "Sky & Settings" },
     };
 
-    const char *matches[8] = {};
+    const char *matches[9] = {};
     size_t matchCount = 0;
 
     for (const CategoryCheck &check : checks)

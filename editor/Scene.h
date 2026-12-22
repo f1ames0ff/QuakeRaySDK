@@ -90,6 +90,29 @@ enum class EditorAlphaGen : uint8_t
     LightingSpecular,
 };
 
+enum class EditorOverlayCategory : uint8_t
+{
+    Decal = 0,      // Regular decal (stains, dirt, cracks, wall wear) — default
+    Signage = 1,    // Signs, labels, posters, text decals, logos
+    FakeShadow = 2, // Fake baked/projected shadow or ambient darkening quad
+    FakeFlare = 3,  // Fake light flare, glow, corona, halo card
+    SpriteFx = 4,   // Sprite / animated effect / beam / volumetric card
+    Count = 5,
+};
+
+enum class EditorOverlayBlendMode : uint8_t
+{
+    Inherit = 0,      // Keep original shader stage blend / alpha-test state
+    Alpha = 1,        // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Darken = 2,       // ZERO / ONE_MINUS_SRC_COLOR (darken / multiply)
+    Additive = 3,     // SRC_ALPHA / ONE
+    Cutout = 4,       // ALPHA_TEST without blend
+    UnmatteBlack = 5, // Knockout solid black background into smooth alpha + SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    UnmatteWhite = 6, // Knockout solid white background into smooth alpha + SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    Screen = 7,       // Photoshop Screen: ONE / ONE_MINUS_SRC_COLOR
+    Count = 8,
+};
+
 struct EditorOverlayStage
 {
     std::string map;
@@ -148,8 +171,12 @@ struct EditorTexture
     float surfaceLightColor[3] = { 1.0f, 1.0f, 1.0f };
     // Universal shader-stage metadata populated by engine adapters (Q3/RTCW .shader, etc.).
     std::string defaultBaseTexture;
+    std::string defaultNormalTexture;
+    std::string defaultHeightTexture;
+    std::string defaultGlossTexture;
     std::string defaultEmissiveTexture;
     std::string defaultOverlayTexture;
+    bool gpuPoolDeferred = false;
     size_t baseStageIndex = (std::numeric_limits<size_t>::max)();
     bool isNonTracedOverlay = false;
     bool twoSided = false;
@@ -159,6 +186,8 @@ struct EditorTexture
     float deformFrequency = 0.0f;
     float deformAmplitude = 0.0f;
     std::vector<EditorOverlayStage> shaderStages;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorCameraBasis
@@ -186,6 +215,7 @@ struct EditorSurfaceFace
     uint32_t indexCount = 0;
     std::vector<QrFloat3D> positions;
     std::vector<QrFloat2D> texCoords;
+    std::string instanceTag;
 };
 
 // One texture's worth of faces: the editor uploads each group as its own
@@ -229,6 +259,125 @@ struct EditorOverlaySurface
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory category = EditorOverlayCategory::Decal;
+    bool hasExplicitCategory = false;
+    std::string instanceTag;
+    std::string instanceKey;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float center[3] = {};
+    float averageNormal[3] = { 0.0f, 0.0f, 1.0f };
+    bool hasBounds = false;
+    float instanceColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasInstanceColor = false;
+};
+
+struct EditorSurfaceIsland
+{
+    uint32_t surfaceIndex = 0;
+    std::vector<uint32_t> faceIndices;
+    std::string instanceTag;
+    std::string islandKey;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float center[3] = {};
+    float averageNormal[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t triangleCount = 0;
+    bool hasBounds = false;
+};
+
+enum class EditorColorHueBucket : uint8_t
+{
+    Any = 0,
+    Neutral = 1,
+    Warm = 2,
+    YellowGreen = 3,
+    Cool = 4,
+    Purple = 5,
+    Count = 6,
+};
+
+struct EditorSurfaceGroup
+{
+    std::string name;
+    bool enabled = true;
+    bool allowDtal = true;
+
+    // Optional per-group material & lighting overrides (when `has*` is true, group overrides the
+    // global material for member surfaces; otherwise members inherit the global material setting).
+    bool hasEmissiveEnabled = false;
+    bool emissiveEnabled = true;
+    bool hasEmissiveFactor = false;
+    float emissiveFactor = 1.0f;
+    bool hasEmissiveColor = false;
+    float emissiveColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    bool hasLuma = false;
+    bool luma = false;
+    bool hasLightColor = false;
+    float lightColor[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasLightBrightness = false;
+    float lightBrightness = 1.0f;
+    bool hasLightMinArea = false;
+    float lightMinArea = 0.0f;
+    bool hasLightFocus = false;
+    float lightFocus = -1.0f;
+    bool hasLightFocusSoft = false;
+    float lightFocusSoft = -1.0f;
+    bool hasLightProjector = false;
+    bool lightProjector = false;
+    bool hasLightShafts = false;
+    bool lightShafts = false;
+    bool hasLightShaftsPower = false;
+    float lightShaftsPower = 1.0f;
+    bool hasLightShaftsDistance = false;
+    float lightShaftsDistance = 0.0f;
+    bool hasLightShaftsFalloff = false;
+    float lightShaftsFalloff = 1.0f;
+
+    bool hasBaseTint = false;
+    float baseTint[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasBaseFactor = false;
+    float baseFactor = 1.0f;
+    bool hasGlossEnabled = false;
+    bool glossEnabled = false;
+    bool hasRoughnessOverride = false;
+    float roughnessOverride = -1.0f;
+    bool hasMetalnessFactor = false;
+    float metalnessFactor = 0.0f;
+
+    bool HasMaterialOverrides() const;
+    void ClearMaterialOverrides();
+    bool operator==(const EditorSurfaceGroup &) const = default;
+};
+
+enum class EditorSurfaceTargetGranularity : uint8_t
+{
+    Island = 0,
+    Face = 1,
+};
+
+struct EditorSurfaceOverride
+{
+    std::string key;
+    EditorSurfaceTargetGranularity granularity = EditorSurfaceTargetGranularity::Island;
+    std::string group;
+    bool hasEnabled = false;
+    bool enabled = true;
+    bool hasAllowDtal = false;
+    bool allowDtal = true;
+
+    bool IsIdentity() const;
+    bool operator==(const EditorSurfaceOverride &) const = default;
+};
+
+struct EditorSurfaceLevelState
+{
+    std::vector<EditorSurfaceGroup> groups;
+    std::vector<EditorSurfaceOverride> overrides;
+
+    bool IsEmpty() const;
+    bool operator==(const EditorSurfaceLevelState &) const = default;
 };
 
 struct EditorLight
@@ -308,9 +457,57 @@ struct EditorSpriteMarker
     float suggestRadius = 1.5f;
 };
 
-// Radiance per unit of a map light's `light` key, matching RT_FIXUP_LIGHT_INTENSITY: the game
-// divides by rt_elight_normaliz (100), then multiplies by rt_globallight_mult (10), the
-// Quake-to-meter area fix (1 / 0.025^2 = 1600) and rt_brightness (1.0).
+enum class EditorCollisionShapeKind : uint8_t
+{
+    Aabb = 0,
+    Obb = 1,
+    Sphere = 2,
+    Capsule = 3,
+    ConvexHull = 4,
+    WireMesh = 5,
+};
+
+enum class EditorCollisionCategory : uint8_t
+{
+    MapProp = 0,
+    DestructionChunk = 1,
+    RagdollPart = 2,
+    KinematicBrush = 3,
+    WorldClip = 4,
+    Custom = 5,
+};
+
+struct EditorCollisionCollider
+{
+    std::string label;
+    EditorCollisionCategory category = EditorCollisionCategory::MapProp;
+    EditorCollisionShapeKind shape = EditorCollisionShapeKind::Aabb;
+    uint64_t ownerUniqueId = 0;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    bool hasBounds = false;
+    float center[3] = {};
+    float halfExtents[3] = {};
+    float rotation[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+    float radius = 0.0f;
+    float halfHeight = 0.0f;
+    std::vector<QrFloat3D> vertices;
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    bool verticesInLocalSpace = false;
+    bool sleeping = false;
+    bool highlighted = false;
+    bool hasCustomColor = false;
+    uint8_t colorRgba[4] = { 0u, 0u, 0u, 0u };
+};
+
+// Reference radiance per unit of a map light's `light` key at default settings
+// (`rt_globallight_mult = 10`, `rt_brightness = 1`): divides by `rt_elight_normaliz` (100),
+// then multiplies by 10, the Quake-to-meter area fix (`1 / 0.025^2 = 1600`). Live global
+// multipliers (`rt_globallight_mult`, `rt_brightness`) are applied uniformly at upload time.
 inline constexpr float kEditorLightIntensityScale =
     10.0f * (1.0f / (0.025f * 0.025f)) / 100.0f;
 
@@ -325,9 +522,35 @@ inline constexpr float kEditorUnitsPerMeter = 40.0f;
 // editor's own 300 default.
 inline constexpr float kEditorCustomLightIntensityUnits = 100.0f;
 
+// Canonical Light Power scale shared across all local light sources in the editor UI (map
+// entity dlights, custom lights, emitter overrides, and DTAL area-light materials).
+inline constexpr float kEditorLightPowerMin = 0.0f;
+inline constexpr float kEditorLightPowerMax = 100.0f;
+inline constexpr float kEditorLightPowerToLegacyUnits = kEditorCustomLightIntensityUnits;
+
+inline float EditorLightIntensityToPower(float legacyIntensity)
+{
+    return legacyIntensity / kEditorLightPowerToLegacyUnits;
+}
+
+inline float EditorLightPowerToIntensity(float power)
+{
+    return power * kEditorLightPowerToLegacyUnits;
+}
+
+inline float EditorLightPower(const EditorLight &light)
+{
+    return EditorLightIntensityToPower(light.intensity);
+}
+
 // Writes the radiance the uploaded light carries for this `light` key value. Authoring changes
 // light.intensity, so colours must be refreshed through here rather than scaled twice.
 void SetEditorLightIntensity(EditorLight &light, float intensity);
+
+inline void SetEditorLightPower(EditorLight &light, float power)
+{
+    SetEditorLightIntensity(light, EditorLightPowerToIntensity(power));
+}
 
 // Writes the hue multiplier and refreshes the radiance, so a colour edit does not have to know
 // the intensity scale.
@@ -372,6 +595,8 @@ struct EditorScene
     bool bspLightsMultiplayer = false;
     std::vector<EditorAliasInstance> aliasInstances;
     std::vector<EditorSpriteMarker> spriteMarkers;
+    std::vector<EditorCollisionCollider> collisionColliders;
+    bool hostOwnsMapPropColliders = false;
     std::vector<EditorBspNode> nodes;
     EditorWorldClusters worldClusters;
     // The skyflatcolor of gl_sky.c: the average of the sky texture's opaque front-layer
@@ -404,6 +629,8 @@ struct EditorScene
     float sunIntensity = 0.0f;
     float sunDegrees = 0.0f;
     float sunElevation = 45.0f;
+    std::vector<EditorSurfaceIsland> surfaceIslands;
+    std::vector<std::vector<int32_t>> surfaceFaceToIsland;
 };
 
 struct EditorSceneLoadOptions
@@ -463,6 +690,8 @@ struct EditorPreviewModelSection
     std::vector<EditorOverlayStage> stages;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
+    EditorOverlayCategory overlayCategory = EditorOverlayCategory::Decal;
+    bool hasOverlayCategory = false;
 };
 
 struct EditorPreviewModelSkinPreset
@@ -548,6 +777,7 @@ struct EditorLaunchCommand
 struct EditorFormatAdapter
 {
     std::vector<std::string> extraArchiveExtensions;
+    std::vector<std::string> extraMapExtensions;
     std::vector<std::string> extraModelExtensions;
     std::vector<std::string> extraBaseGameDirs;
     std::vector<std::string> extraModConfigFiles;
@@ -576,6 +806,9 @@ struct EditorFormatAdapter
     bool (*loadExternalImageRgba)(const EditorAssetSource *assets, const std::string &requestedPath,
                                   std::vector<uint8_t> &outRgba, uint32_t &outWidth,
                                   uint32_t &outHeight, std::string &outResolvedPath) = nullptr;
+    bool (*populateMaterialDefaults)(const EditorAssetSource *assets,
+                                     const std::string &materialName,
+                                     EditorTexture &outDefaults) = nullptr;
 
     bool (*buildPlayLevelCommand)(const EditorPlayLevelRequest &request,
                                   EditorLaunchCommand &outCommand,
@@ -585,6 +818,9 @@ struct EditorFormatAdapter
                                    const std::string &sourceName, const EditorScene &scene,
                                    std::vector<EditorLight> &outLights, std::string &error,
                                    const EditorSceneLoadOptions &options) = nullptr;
+
+    bool (*collectSceneColliders)(const EditorScene &scene, const EditorAssetSource &assets,
+                                  std::vector<EditorCollisionCollider> &outColliders) = nullptr;
 
     std::string (*findDefaultGameDir)() = nullptr;
     void (*populateEffectCatalog)(const EditorAssetSource &assets, const EditorScene &scene,
@@ -613,3 +849,21 @@ bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource 
 bool LoadEditorPreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
                             const uint8_t *palette768, EditorPreviewModel &outModel,
                             std::string &error);
+
+const char *EditorColorHueBucketLabel(EditorColorHueBucket bucket);
+EditorColorHueBucket ClassifyEditorColorHue(const float rgb[3]);
+
+void BuildEditorSceneSurfaceIslands(EditorScene &scene);
+std::string BuildEditorSurfaceFaceKey(const EditorScene &scene, size_t surfaceIndex,
+                                        size_t faceIndex);
+int32_t FindEditorSurfaceGroupIndex(const EditorSurfaceLevelState &state, std::string_view name);
+EditorSurfaceOverride &GetOrCreateEditorSurfaceOverride(
+    EditorSurfaceLevelState &state, const std::string &key,
+    EditorSurfaceTargetGranularity granularity);
+void PruneIdentitySurfaceOverrides(EditorSurfaceLevelState &state);
+
+void ReadEditorLevelSurfacesYaml(std::string_view yamlText, const std::string &levelKey,
+                                 EditorSurfaceLevelState &outState, bool &outHasBlock);
+std::string RenderEditorLevelSurfacesYaml(const EditorSurfaceLevelState &state);
+void MergeEditorLevelSurfacesYaml(std::string &ioYamlText, const std::string &levelKey,
+                                  const EditorSurfaceLevelState &state);

@@ -654,6 +654,30 @@ ShGpuGeomHit q2IntersectGpuDebris3D(const ShGpuParticle p, const ShGpuVisualStat
     return q2IntersectObb(rf.origin, rf.d, box, rf.rangeT);
 }
 
+static const float3 kProxyNailVerts[4] =
+{
+    float3(-0.5000, -0.1037, -0.0925),
+    float3( 0.5000, -0.0006,  0.0051),
+    float3(-0.5000,  0.1002, -0.0903),
+    float3(-0.5000, -0.0006,  0.0974),
+};
+
+static const uint3 kProxyNailFaces[4] =
+{
+    uint3(2u, 1u, 0u),
+    uint3(1u, 3u, 0u),
+    uint3(3u, 1u, 2u),
+    uint3(0u, 3u, 2u),
+};
+
+static const float2 kProxyNailUvs[12] =
+{
+    float2(0.3681, 0.8750), float2(0.2569, 0.5250), float2(0.1458, 0.9250),
+    float2(0.2569, 0.5250), float2(0.2569, 0.1250), float2(0.1458, 0.9250),
+    float2(0.2569, 0.1250), float2(0.2569, 0.5250), float2(0.3681, 0.8750),
+    float2(0.6458, 0.9250), float2(0.7569, 0.1250), float2(0.8681, 0.8750),
+};
+
 ShGpuGeomHit q2IntersectGpuNail3D(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
 {
     float3 axisX, axisY, axisZ;
@@ -685,13 +709,74 @@ ShGpuGeomHit q2IntersectGpuNail3D(const ShGpuParticle p, const ShGpuVisualState 
         axisZ = cross(axisX, axisY);
     }
 
-    ShGpuObbDesc box;
-    box.center = p.posAndAge.xyz;
-    box.axisX = axisX;
-    box.axisY = axisY;
-    box.axisZ = axisZ;
-    box.halfExtents = float3(0.50, 0.11, 0.10) * v.curSize;
-    return q2IntersectObb(rf.origin, rf.d, box, rf.rangeT);
+    const float invScale = 1.0 / max(v.curSize, 1e-4);
+    const float3 relO = (rf.origin - p.posAndAge.xyz) * invScale;
+    const float3 localO = float3(dot(relO, axisX), dot(relO, axisY), dot(relO, axisZ));
+    const float3 localD = float3(dot(rf.d, axisX), dot(rf.d, axisY), dot(rf.d, axisZ)) * invScale;
+
+    ShGpuGeomHit res = q2MakeMissGpuHit();
+    float bestT = rf.rangeT.y;
+    int hitFace = -1;
+    float hitU = 0.0;
+    float hitV = 0.0;
+
+    [unroll]
+    for (uint f = 0u; f < 4u; f++)
+    {
+        const uint3 fv = kProxyNailFaces[f];
+        const float3 v0 = kProxyNailVerts[fv.x];
+        const float3 e1 = kProxyNailVerts[fv.y] - v0;
+        const float3 e2 = kProxyNailVerts[fv.z] - v0;
+        const float3 pvec = cross(localD, e2);
+        const float det = dot(e1, pvec);
+        if (abs(det) < 1e-7)
+        {
+            continue;
+        }
+        const float invDet = 1.0 / det;
+        const float3 tvec = localO - v0;
+        const float u = dot(tvec, pvec) * invDet;
+        if (u < 0.0 || u > 1.0)
+        {
+            continue;
+        }
+        const float3 qvec = cross(tvec, e1);
+        const float vBary = dot(localD, qvec) * invDet;
+        if (vBary < 0.0 || u + vBary > 1.0)
+        {
+            continue;
+        }
+        const float hitT = dot(e2, qvec) * invDet;
+        if (hitT >= rf.rangeT.x && hitT <= bestT)
+        {
+            bestT = hitT;
+            hitFace = int(f);
+            hitU = u;
+            hitV = vBary;
+        }
+    }
+
+    if (hitFace >= 0)
+    {
+        const uint baseUv = uint(hitFace) * 3u;
+        const float w = 1.0 - hitU - hitV;
+        const uint3 fv = kProxyNailFaces[uint(hitFace)];
+        const float3 e1 = kProxyNailVerts[fv.y] - kProxyNailVerts[fv.x];
+        const float3 e2 = kProxyNailVerts[fv.z] - kProxyNailVerts[fv.x];
+        const float3 localN = cross(e1, e2);
+        float3 worldN = safeNormalize(axisX * localN.x + axisY * localN.y + axisZ * localN.z);
+        if (dot(worldN, rf.d) > 0.0)
+        {
+            worldN = -worldN;
+        }
+        res.hit = true;
+        res.t = bestT;
+        res.uv = kProxyNailUvs[baseUv + 0u] * w +
+                 kProxyNailUvs[baseUv + 1u] * hitU +
+                 kProxyNailUvs[baseUv + 2u] * hitV;
+        res.normal = worldN;
+    }
+    return res;
 }
 
 ShGpuGeomHit q2IntersectGpuLiquid(const ShGpuParticle p, const ShGpuVisualState v, const ShRayFrame rf)
@@ -739,7 +824,9 @@ ShGpuGeomHit q2IntersectGpuParticle(const ShGpuParticle p,
     {
         return q2IntersectGpuSpark(p, v, rf);
     }
-    if (v.mode == GPU_PARTICLE_MODE_BILLBOARD || v.mode == GPU_PARTICLE_MODE_GLOW_ORB)
+    if (v.mode == GPU_PARTICLE_MODE_BILLBOARD ||
+        v.mode == GPU_PARTICLE_MODE_GLOW_ORB ||
+        v.mode == GPU_PARTICLE_MODE_BUBBLE)
     {
         return q2IntersectGpuBillboard(p, v, rf);
     }
@@ -989,6 +1076,47 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
     const bool selfLit = (renderMode == GPU_PARTICLE_MODE_SPARK) || ((v.flags & GPU_PARTICLE_FLAG_SELF_LIT) != 0u);
     const float coreWhiteness = 1.0 - float((asuint(p.stainConfig.z) >> 26u) & 0x1Fu) / 31.0;
     const float2 hitUv = q2UnpackUnorm2x16(hit.packedUv);
+    if (v.mode == GPU_PARTICLE_MODE_BUBBLE)
+    {
+        const float2 q = hitUv * 2.0 - 1.0;
+        const float r2 = dot(q, q);
+        if (r2 >= 1.0)
+        {
+            return false;
+        }
+        const float r = sqrt(r2);
+        const float circleMask = 1.0 - smoothstep(0.92, 1.0, r);
+        const float hitAlpha = saturate(v.col.a) * circleMask;
+        if (hitAlpha <= 1e-4)
+        {
+            return false;
+        }
+
+        const float domeZ = sqrt(max(1.0 - r2, 0.0));
+        const float3 hitPos = rayOrigin + normDir * hit.t;
+        const float3 hitNormal = q2UnpackOctNormal(hit.packedNormal);
+        const float3 lightFactor = q2EvalGpuParticleLightFactor(
+            p, v, GPU_PARTICLE_MODE_BILLBOARD, hitPos, hitNormal, -normDir, cbPix);
+        const float3 envCol = lightFactor / (1.0 + lightFactor * 0.25);
+
+        const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+            ? safeNormalize(globalUniform.worldUpVector.xyz)
+            : float3(0.0, 0.0, 1.0);
+        const float3 refHint = abs(dot(normDir, worldUp)) < 0.99 ? worldUp : float3(1.0, 0.0, 0.0);
+        const float3 basisR = safeNormalize(cross(normDir, refHint));
+        const float3 basisU = cross(basisR, normDir);
+        const float3 nWorld = safeNormalize(-normDir * domeZ + basisR * q.x + basisU * q.y);
+        const float3 lGlint = safeNormalize(worldUp * 0.80 - basisR * 0.35 - normDir * 0.55);
+        const float glint = pow(saturate(dot(nWorld, lGlint)), 42.0);
+        const float fresnelRim = pow(1.0 - domeZ, 3.0);
+        const float innerCaustic = exp(-28.0 * (r - 0.80) * (r - 0.80));
+
+        const float3 bubbleTint = lerp((float3)1.0, clamp(v.col.rgb, (float3)0.55, (float3)1.0), 0.12);
+        const float3 rimLight = envCol * bubbleTint;
+        outPremulRgb = min(rimLight * (fresnelRim * 0.65 + glint * 0.70 + innerCaustic * 0.08), (float3)32000.0) * hitAlpha;
+        outCoverage = hitAlpha * saturate(0.06 + fresnelRim * 0.55);
+        return true;
+    }
 
     float hitAlphaScale = 1.0;
     if (v.mode == GPU_PARTICLE_MODE_SPARK)
@@ -1045,7 +1173,7 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
     const float3 hitNormal = q2UnpackOctNormal(hit.packedNormal);
     const float3 lightFactor = q2EvalGpuParticleLightFactor(p, v, renderMode, hitPos, hitNormal, -normDir, cbPix);
 
-    const uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
+    const uint liquidKind = liquidResolveKind((asuint(p.stainConfig.z) >> 16u) & 0xFFu, v.col.rgb);
     const bool isLiquidBlood =
         p.meta.y == MATERIAL_NO_TEXTURE &&
         liquidKind == LIQUID_KIND_BLOOD &&
@@ -1063,6 +1191,35 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
         const float avgTrans = dot(bloodTrans, float3(0.2126, 0.7152, 0.0722));
         outPremulRgb = min(scatterRgb, (float3)32000.0) * alpha;
         outCoverage = alpha * saturate(1.0 - avgTrans);
+        return true;
+    }
+
+    const bool isClearLiquid =
+        p.meta.y == MATERIAL_NO_TEXTURE &&
+        renderMode == GPU_PARTICLE_MODE_LIQUID &&
+        (liquidKind == LIQUID_KIND_WATER || liquidKind == LIQUID_KIND_ACID);
+    if (isClearLiquid)
+    {
+        const float2 q = hitUv * 2.0 - 1.0;
+        const float domeR2 = saturate(dot(q, q));
+        const float domeHeight = 1.0 - domeR2;
+        const float domeZ = sqrt(max(domeHeight, 0.0));
+        const float opticalDepth = (liquidKind == LIQUID_KIND_ACID)
+            ? (0.14 + domeHeight * 0.42)
+            : (0.08 + domeHeight * 0.24);
+        const float3 sigma = liquidSigmaForKind(liquidKind);
+        const float3 liqTrans = exp(-sigma * opticalDepth);
+        const float fresnelRim = pow(1.0 - domeZ, 4.0);
+        const float litLum = getLuminance(lightFactor);
+        const float compLum = litLum / (1.0 + litLum * 0.50);
+        const float3 compLit = lightFactor * (compLum / max(litLum, 1e-5));
+        const float opticsScatter = (liquidKind == LIQUID_KIND_ACID) ? 0.015 : 0.004;
+        const float scatterVis = 1.0 - dot(liqTrans, float3(0.3333333, 0.3333333, 0.3333333));
+        const float3 scatterRgb = baseRgb * compLit * (opticsScatter * scatterVis) +
+                                  compLit * (fresnelRim * 0.14);
+        const float avgTrans = dot(liqTrans, float3(0.2126, 0.7152, 0.0722));
+        outPremulRgb = min(scatterRgb, (float3)32000.0) * alpha;
+        outCoverage = alpha * saturate((1.0 - avgTrans) + fresnelRim * 0.28);
         return true;
     }
 
@@ -1256,11 +1413,10 @@ void q2ApplyOneSmokeStep(const ShRayFrame              rf,
         const float3 sunDir = dot(rawSun, rawSun) > 1e-6 ? normalize(rawSun) : float3(0.0, 0.0, 1.0);
         const float scatterAlbedo = max(smokeReflParams.scatterAlbedo, 0.05);
         const float legacyGiShare = 1.0 - saturate(lit.ambientIrradiance.w);
-        const float3 stepGi = reflGi * smokeUnpackColor(puff.packedColor) *
-                              (lerp(0.55, 1.15, detailValue) * scatterAlbedo * legacyGiShare);
-        const float3 stepRadiance = stepGi + smokeShadePuffPoint(
+        const float3 extraIndirect = reflGi * (lerp(0.55, 1.15, detailValue) * legacyGiShare);
+        const float3 stepRadiance = smokeShadePuffPoint(
             puff, lit, toViewer, sunDir, sigmaT * smokeList.minRad * 0.35, detailValue,
-            smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, smokeReflParams.scatterAlbedo);
+            smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, scatterAlbedo, extraIndirect);
         totalSigmaT += sigmaT;
         weightedLight += stepRadiance * sigmaT;
     }

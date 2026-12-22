@@ -50,7 +50,7 @@ float smokeVolHash(const float3 p)
     return frac((q.x + q.y + d) * q.z);
 }
 
-bool smokeVolVisible(const float3 start, const float3 dir, const float maxDistance)
+bool smokeVolVisible(const float3 start, const float3 dir, const float maxDistance, const uint traceMask)
 {
     if (maxDistance <= VOL_SMOKE_SHADOW_EPS)
     {
@@ -67,7 +67,7 @@ bool smokeVolVisible(const float3 start, const float3 dir, const float maxDistan
 
     query.TraceRayInline(topLevelAS,
                          RAY_FLAG_NONE,
-                         globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT,
+                         traceMask,
                          rayDesc);
 
     while (query.Proceed())
@@ -77,7 +77,7 @@ bool smokeVolVisible(const float3 start, const float3 dir, const float maxDistan
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }
 
-bool smokeSkyRayVisible(const float3 start, const float3 dir, const float maxDistance)
+bool smokeSkyRayVisible(const float3 start, const float3 dir, const float maxDistance, const uint traceMask)
 {
     if (maxDistance <= VOL_SMOKE_SHADOW_EPS)
     {
@@ -94,7 +94,7 @@ bool smokeSkyRayVisible(const float3 start, const float3 dir, const float maxDis
 
     query.TraceRayInline(topLevelAS,
                          RAY_FLAG_NONE,
-                         globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT,
+                         traceMask,
                          rayDesc);
 
     while (query.Proceed())
@@ -109,7 +109,7 @@ bool smokeSkyRayVisible(const float3 start, const float3 dir, const float maxDis
     return (globalUniform.rayCullMaskWorld & uint(INSTANCE_MASK_WORLD_2)) == 0u;
 }
 
-float3 smokeSafeTapOrigin(const float3 center, const float3 offset)
+float3 smokeSafeTapOrigin(const float3 center, const float3 offset, const uint traceMask)
 {
     const float offLen = length(offset);
     if (offLen <= VOL_SMOKE_SHADOW_EPS * 2.0)
@@ -117,7 +117,7 @@ float3 smokeSafeTapOrigin(const float3 center, const float3 offset)
         return center;
     }
 
-    return smokeVolVisible(center, offset / offLen, offLen + VOL_SMOKE_SHADOW_EPS * 2.0)
+    return smokeVolVisible(center, offset / offLen, offLen + VOL_SMOKE_SHADOW_EPS * 2.0, traceMask)
         ? (center + offset)
         : center;
 }
@@ -129,6 +129,7 @@ bool smokeSampleLightVolumeShVisibilityAwareBox(
     const float3 boxOrigin,
     const float3 halfExtents,
     const float3 position,
+    const uint traceMask,
     out float outSh[4][3])
 {
     for (uint band = 0u; band < 4u; band++)
@@ -225,7 +226,7 @@ bool smokeSampleLightVolumeShVisibilityAwareBox(
                 }
 
                 if (dist > VOL_SMOKE_SHADOW_EPS * 2.0 &&
-                    !smokeVolVisible(position, toProbe / dist, dist))
+                    !smokeVolVisible(position, toProbe / dist, dist, traceMask))
                 {
                     continue;
                 }
@@ -259,7 +260,7 @@ bool smokeSampleLightVolumeShVisibilityAwareBox(
     return true;
 }
 
-bool smokeSampleLightVolumeShVisibilityAware(const float3 position, out float outSh[4][3])
+bool smokeSampleLightVolumeShVisibilityAware(const float3 position, const uint traceMask, out float outSh[4][3])
 {
     for (uint band = 0u; band < 4u; band++)
     {
@@ -285,7 +286,7 @@ bool smokeSampleLightVolumeShVisibilityAware(const float3 position, out float ou
         const float4 row1 = q2LightVolumeLocal[1u + slot * 2u + 1u];
         const uint tagId = q2LightVolumeLocalTagId(slot, row1.w);
         if (smokeSampleLightVolumeShVisibilityAwareBox(false, slot, tagId, row0.xyz, row1.xyz,
-                                                        position, localSh))
+                                                        position, traceMask, localSh))
         {
             if (warmupWeight >= 0.999)
             {
@@ -304,7 +305,7 @@ bool smokeSampleLightVolumeShVisibilityAware(const float3 position, out float ou
             const float half = q2LightVolumeBounds(cascade) * 0.5;
             const float3 origin = q2LightVolumeCascadeOrigin(cascade);
             if (smokeSampleLightVolumeShVisibilityAwareBox(true, cascade, cascade, origin, (float3)half,
-                                                            position, outSh))
+                                                            position, traceMask, outSh))
             {
                 if (hasLocal)
                 {
@@ -403,7 +404,8 @@ float smokeVolLightWeight(const ShLightEncoded e, const float3 p)
     return intensity * radius2 / (dist2 + radius2 + 6.25e-4);
 }
 
-float smokeVolSoftShadow(const float3 center, const float radius, const float3 toLight, const float distance, const uint tapCount)
+float smokeVolSoftShadow(const float3 center, const float radius, const float3 toLight,
+                           const float distance, const uint tapCount, const uint traceMask)
 {
     if (distance <= 1e-4)
     {
@@ -415,34 +417,35 @@ float smokeVolSoftShadow(const float3 center, const float radius, const float3 t
     const float3 t0 = getColumn(onb, 0) * tapExtent;
     const float3 t1 = getColumn(onb, 1) * tapExtent;
 
-    float vis = smokeVolVisible(center, toLight, distance) ? 1.0 : 0.0;
+    float vis = smokeVolVisible(center, toLight, distance, traceMask) ? 1.0 : 0.0;
     if (tapCount >= 2u)
     {
-        const float3 o1 = smokeSafeTapOrigin(center, t0);
-        vis += smokeVolVisible(o1, toLight, distance) ? 1.0 : 0.0;
+        const float3 o1 = smokeSafeTapOrigin(center, t0, traceMask);
+        vis += smokeVolVisible(o1, toLight, distance, traceMask) ? 1.0 : 0.0;
     }
     if (tapCount >= 3u)
     {
-        const float3 o2 = smokeSafeTapOrigin(center, -t0 * 0.5 + t1 * 0.866);
-        vis += smokeVolVisible(o2, toLight, distance) ? 1.0 : 0.0;
+        const float3 o2 = smokeSafeTapOrigin(center, -t0 * 0.5 + t1 * 0.866, traceMask);
+        vis += smokeVolVisible(o2, toLight, distance, traceMask) ? 1.0 : 0.0;
     }
 
     return vis / float(max(tapCount, 1u));
 }
 
-float smokeSunSoftShadow(const float3 center, const float radius, const float3 toSun, const float maxDistance)
+float smokeSunSoftShadow(const float3 center, const float radius, const float3 toSun,
+                           const float maxDistance, const uint traceMask)
 {
     const float tapExtent = min(radius * 0.35, 0.35);
     const float3x3 onb = getONB(toSun);
     const float3 t0 = getColumn(onb, 0) * tapExtent;
     const float3 t1 = getColumn(onb, 1) * tapExtent;
 
-    const float3 o1 = smokeSafeTapOrigin(center, t0);
-    const float3 o2 = smokeSafeTapOrigin(center, -t0 * 0.5 + t1 * 0.866);
+    const float3 o1 = smokeSafeTapOrigin(center, t0, traceMask);
+    const float3 o2 = smokeSafeTapOrigin(center, -t0 * 0.5 + t1 * 0.866, traceMask);
 
-    float vis = smokeSkyRayVisible(center, toSun, maxDistance) ? 1.0 : 0.0;
-    vis += smokeSkyRayVisible(o1, toSun, maxDistance) ? 1.0 : 0.0;
-    vis += smokeSkyRayVisible(o2, toSun, maxDistance) ? 1.0 : 0.0;
+    float vis = smokeSkyRayVisible(center, toSun, maxDistance, traceMask) ? 1.0 : 0.0;
+    vis += smokeSkyRayVisible(o1, toSun, maxDistance, traceMask) ? 1.0 : 0.0;
+    vis += smokeSkyRayVisible(o2, toSun, maxDistance, traceMask) ? 1.0 : 0.0;
     return vis * (1.0 / 3.0);
 }
 
@@ -477,6 +480,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 center = puff.centerRadius.xyz;
     const float radius = max(puff.centerRadius.w, 0.05);
     const float seed = puff.ageSeedAlphaDens.y;
+    const bool isLiquidCloud = (puff.flags & SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u;
+    const uint traceMask = isLiquidCloud
+        ? (globalUniform.rayCullMaskWorld & ~uint(INSTANCE_MASK_REFRACT))
+        : (globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT);
+    const float directStrength = isLiquidCloud ? 1.0 : VOL_SMOKE_DIRECT_STRENGTH;
 
     const float2 rnd = float2(
         smokeVolHash(float3(seed, 1.7, 3.1)),
@@ -505,8 +513,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float3 toSun = diff / distance;
             packedSunDir = toSun;
             const float skyRange = max(globalUniform.rayLength, distance);
-            const float shadow = smokeSunSoftShadow(center, radius, toSun, skyRange);
-            result.sunAndSky.rgb = sunSample.color * (sunSample.dw * shadow * VOL_SMOKE_DIRECT_STRENGTH);
+            const float shadow = smokeSunSoftShadow(center, radius, toSun, skyRange, traceMask);
+            result.sunAndSky.rgb = sunSample.color * (sunSample.dw * shadow * directStrength);
         }
     }
 
@@ -596,13 +604,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 {
                     const float3 toLight = diff / distance;
                     const uint taps = rank == 0 ? 2u : 1u;
-                    const float vis = smokeVolSoftShadow(center, radius, toLight, distance, taps);
+                    const float vis = smokeVolSoftShadow(center, radius, toLight, distance, taps, traceMask);
                     const float dist2 = dot(diff, diff);
                     const float puffReg = dist2 / max(dist2 + (0.65 * radius) * (0.65 * radius), 1e-4);
                     const float effDw = min(dw * puffReg, 1.25);
                     result.localDirAndDist[rank] = float4(toLight, distance);
                     result.localColorAndParam[rank].rgb =
-                        lightSample.color * (effDw * vis * VOL_SMOKE_DIRECT_STRENGTH);
+                        lightSample.color * (effDw * vis * directStrength);
                     roomBounce += max(lightSample.color, (float3)0.0) * (effDw * vis * 0.045);
                 }
             }
@@ -630,7 +638,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (globalUniform.transparencyFroxelParams.x != 0u && globalUniform.lightVolumeParams.x > 0.5)
     {
         float lvSh[4][3];
-        if (smokeSampleLightVolumeShVisibilityAware(center, lvSh) && isfinite(lvSh[0][0]) && lvSh[0][0] >= 0.0)
+        if (smokeSampleLightVolumeShVisibilityAware(center, traceMask, lvSh) && isfinite(lvSh[0][0]) && lvSh[0][0] >= 0.0)
         {
             if (globalUniform.transparencyFroxelParams.x == 2u)
             {
@@ -662,7 +670,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float probeDist = max(globalUniform.rayLength, 1.0);
 
         float3 skyRadSum = (float3)0.0;
-        if (smokeSkyRayVisible(center, upVec, probeDist))
+        if (smokeSkyRayVisible(center, upVec, probeDist, traceMask))
         {
             upwardSkyVis += 0.20;
             float3 tap = max(smokeEnvCubemap.SampleLevel(smokeEnvSampler, upVec, 4.0).rgb, (float3)0.0);
@@ -675,7 +683,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             const float3 off = kSkyProbeOffsets[p];
             const float3 probeDir = normalize(upT0 * off.x + upT1 * off.y + upVec * off.z);
-            if (smokeSkyRayVisible(center, probeDir, probeDist))
+            if (smokeSkyRayVisible(center, probeDir, probeDist, traceMask))
             {
                 const float w = kSkyProbeWeights[p];
                 upwardSkyVis += w;
@@ -702,7 +710,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         finalAmbient += float3(0.0, 10.0, 0.0);
     }
-    result.ambientIrradiance.rgb = max(finalAmbient, (float3)VOL_SMOKE_MIN_LIGHT);
+    const float minAmbientLight = isLiquidCloud ? 0.0 : VOL_SMOKE_MIN_LIGHT;
+    result.ambientIrradiance.rgb = max(finalAmbient, (float3)minAmbientLight);
     result.ambientIrradiance.w = froxelWeight;
 
     smokeLit[idx] = result;

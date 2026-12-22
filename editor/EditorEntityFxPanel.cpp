@@ -397,17 +397,25 @@ void EditorApp::LoadEffectsSession()
             qray::fx::ParseEntityEffectsYaml(baseText, m_entityFx.baseDoc, &baseErr);
         }
     }
+    m_effectPresets.clear();
+    m_globalEffectBindings.clear();
     {
         std::ifstream f(m_sessionPaths.effects, std::ios::binary);
         if (f.good())
         {
             std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            if (!text.empty() && !qray::fx::ParseEntityEffectsYaml(text, m_entityFx.activeDoc, &error))
+            if (!text.empty())
             {
-                PrintMessage(("entity fx: " + error).c_str(), this);
+                if (!qray::fx::ParseEntityEffectsYaml(text, m_entityFx.activeDoc, &error))
+                {
+                    PrintMessage(("entity fx: " + error).c_str(), this);
+                }
+                ReadEditorGlobalEffectsYaml(text, m_effectPresets, m_globalEffectBindings);
             }
         }
     }
+    m_effectsFingerprint = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
+    m_effectsTouched = false;
     const qray::fx::EntityEffectsDocument merged =
         qray::fx::MergeEntityEffectsDocuments(m_entityFx.baseDoc, m_entityFx.activeDoc);
     m_entityFx.bindings = merged.bindings;
@@ -494,6 +502,8 @@ bool EditorApp::SaveEffectsSession()
     }
     m_entityFx.activeDoc = doc;
     m_entityFx.baselineBindings = m_entityFx.bindings;
+    m_effectsFingerprint = RenderEditorGlobalEffectsYaml(m_effectPresets, m_globalEffectBindings);
+    m_effectsTouched = false;
     m_runtime.ConfigureEntityEffectsWatchPaths(m_sessionPaths.effects,
                                                m_entityFx.baseEffectsPath);
     PrintMessage(("entity fx: saved " + m_sessionPaths.effects).c_str(), this);

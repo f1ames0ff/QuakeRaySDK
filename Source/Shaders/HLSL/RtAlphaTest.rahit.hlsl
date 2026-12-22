@@ -36,21 +36,35 @@ struct HitAttributes
 [shader("anyhit")]
 void main(inout ShPayload g_payload, in HitAttributes attribs)
 {
-	const ShTriangle tr = getTriangle((int)InstanceIndex(), (int)InstanceID(), (int)GeometryIndex(), (int)PrimitiveIndex());
+	const int instId = (int)InstanceIndex();
+	const int instCustomIndex = (int)InstanceID();
+	const int localGeomIdx = (int)GeometryIndex();
+	const int primIdx = (int)PrimitiveIndex();
 
-	const bool isGlass = (tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
-	const bool glassCutout = (tr.geometryInstanceFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0;
+	const uint geomFlags = getGeometryInstanceFlagsOnly(instId, instCustomIndex, localGeomIdx);
+	const bool isGlass = (geomFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+	const bool glassCutout = (geomFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
 	const bool shaderGlass = isGlass && globalUniform.glassBlur != 0u;
-	const bool shaderReflection = shaderGlass && g_payload.glassFilter.y == 1.0 &&
-		globalUniform.reflectRefractMaxDepth > 0u && isRegularPixOdd(int2(DispatchRaysIndex().xy)) == 0;
 
 	/* Invisible entities share the glass pass-through; they never cut out or
-	   tint. A plain pane accepts at once, without a fetch. */
+	   tint. A plain pane accepts at once, without a triangle fetch. */
 	if (isGlass)
 	{
-		if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0)
+		if ((geomFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
 		{
 			return;
+		}
+		if (g_payload.glassFilter.y == 2.0 && RayTCurrent() <= g_payload.glassDistance)
+		{
+			const ShGeometryInstance skipInst =
+				geometryInstances[getGeometryIndex(instId, instCustomIndex, localGeomIdx)];
+			if (skipInst.materials1A == MATERIAL_NO_TEXTURE &&
+				skipInst.materials0A == asuint(g_payload.glassFilter.x) &&
+				all(abs(skipInst.materialColors[1].xyz - g_payload.glassTint) < (float3)0.01))
+			{
+				IgnoreHit();
+				return;
+			}
 		}
 		if (!glassCutout && !shaderGlass)
 		{
@@ -58,14 +72,18 @@ void main(inout ShPayload g_payload, in HitAttributes attribs)
 		}
 	}
 
+	const int globalGeomIdx = getGeometryIndex(instId, instCustomIndex, localGeomIdx);
+	const ShGeometryInstance inst = geometryInstances[globalGeomIdx];
 	const float3 baryCoords = float3(1.0f - attribs.inBaryCoords.x - attribs.inBaryCoords.y, attribs.inBaryCoords.x, attribs.inBaryCoords.y);
-    const float2 texCoord = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords));
+	const float2 texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustomIndex, primIdx, baryCoords));
 
 	if (!isGlass || glassCutout)
 	{
-		const float4 color = getTextureSampleLod(tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord, 0.0) * tr.materialColors[0];
+		const float4 color = (inst.materials0A != MATERIAL_NO_TEXTURE)
+			? (getTextureSampleLod(inst.materials0A, texCoord, 0.0) * inst.materialColors[0])
+			: inst.materialColors[0];
 
-		if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_ALPHA_TRANSMISSION) != 0)
+		if ((inst.flags & GEOM_INST_FLAG_ALPHA_TRANSMISSION) != 0u)
 		{
 			uint h = (uint)InstanceID() * 73856093u ^ (uint)PrimitiveIndex() * 19349663u ^ globalUniform.frameId * 83492791u;
 			h ^= h >> 13;
@@ -87,8 +105,11 @@ void main(inout ShPayload g_payload, in HitAttributes attribs)
 
 	if (shaderGlass)
 	{
+		const bool shaderReflection = g_payload.glassFilter.y == 1.0 &&
+			globalUniform.reflectRefractMaxDepth > 0u && isRegularPixOdd(int2(DispatchRaysIndex().xy)) == 0;
 		if (g_payload.glassFilter.y == 1.0 && RayTCurrent() < g_payload.glassDistance)
 		{
+			const ShTriangle tr = getTriangle(instId, instCustomIndex, localGeomIdx, primIdx);
 			const float3 tint = getTextureSampleLod(tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord, 0.0).rgb * tr.materialColors[0].rgb;
 			float transparency = 1.0;
 			if (tr.materials[0][MATERIAL_NORMAL_INDEX] != MATERIAL_NO_TEXTURE)

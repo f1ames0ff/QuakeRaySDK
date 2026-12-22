@@ -18,17 +18,33 @@
 #pragma once
 
 #include "AutoBuffer.h"
+#include "Common.h"
 #include "Framebuffers.h"
 #include "GlobalUniform.h"
 #include "ShaderManager.h"
 #include "TextureManager.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace qray
 {
+
+struct alignas(16) ShTracedDecal
+{
+    float invRow0[4];
+    float invRow1[4];
+    float invRow2[4];
+    float aabbMin[4];
+    float aabbMax[4];
+};
+static_assert(sizeof(ShTracedDecal) == 80, "ShTracedDecal must be 80 bytes");
 
 class DecalManager : public IShaderDependency, public IFramebuffersDependency
 {
 public:
+    static constexpr uint32_t MAX_TRACED_DECALS = 1024u;
+
     DecalManager(VkDevice device,
                  std::shared_ptr<MemoryAllocator> &allocator,
                  const std::shared_ptr<ShaderManager> &shaderManager,
@@ -42,6 +58,11 @@ public:
     DecalManager &operator=(const DecalManager &other) = delete;
     DecalManager &operator=(DecalManager &&other) noexcept = delete;
 
+    static bool InvertAffineRows(const QrTransform &m,
+                                 float outRow0[4],
+                                 float outRow1[4],
+                                 float outRow2[4]);
+
     void PrepareForFrame(uint32_t frameIndex);
     void Upload(uint32_t frameIndex, const QrDecalUploadInfo &uploadInfo,
                 const std::shared_ptr<TextureManager> &textureManager);
@@ -51,6 +72,8 @@ public:
     VkDeviceSize GetBufferSize() const;
     VkDeviceSize GetCopySize() const;
     uint32_t GetDecalCount() const;
+    const ShTracedDecal *GetTracedDecals(uint32_t frameIndex) const;
+    uint32_t GetTracedDecalCount(uint32_t frameIndex) const;
 
     void ResetUploads();
 
@@ -59,6 +82,7 @@ public:
 
 private:
     std::unique_ptr<AutoBuffer> instanceBuffer;
+    std::vector<ShTracedDecal> tracedDecals[MAX_FRAMES_IN_FLIGHT];
     uint32_t decalCount;
 };
 

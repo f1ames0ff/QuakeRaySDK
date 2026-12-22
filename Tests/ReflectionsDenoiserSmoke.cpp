@@ -284,7 +284,7 @@ constexpr std::array<FbEntry, 29> kAtrousBindings = {{
     { FB_IMAGE_INDEX_SCREEN_EMIS_R_T, false },
 }};
 
-constexpr std::array<FbEntry, 21> kPrepareFinalBindings = {{
+constexpr std::array<FbEntry, 23> kPrepareFinalBindings = {{
     { FB_IMAGE_INDEX_ALBEDO, false },
     { FB_IMAGE_INDEX_NORMAL, false },
     { FB_IMAGE_INDEX_DEPTH_WORLD, false },
@@ -298,6 +298,8 @@ constexpr std::array<FbEntry, 21> kPrepareFinalBindings = {{
     { FB_IMAGE_INDEX_ACID_FOG, false },
     { FB_IMAGE_INDEX_SCREEN_EMISSION, false },
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED, false },
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
+    { FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST, false },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true },
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true },
@@ -716,6 +718,8 @@ struct SynthHarness
     nvrhi::BindingSetHandle volSet;
     nvrhi::BindingLayoutHandle giDummyLayout;
     nvrhi::BindingSetHandle giDummySet;
+    nvrhi::BindingLayoutHandle waterCausticsDummyLayout;
+    nvrhi::BindingSetHandle waterCausticsDummySet;
 
     PassBundle synthGbuffer;
     PassBundle synthShade;
@@ -731,11 +735,13 @@ struct SynthHarness
     void ClearAndPoisonResources();
     void InitResources(nvrhi::IDevice *dev);
     PassBundle BuildPass(const std::string &spvPath, std::span<const FbEntry> entries,
-                         bool withPush, nvrhi::IBindingLayout *extraSet2, const uint32_t *specIter);
+                         bool withPush, nvrhi::IBindingLayout *extraSet2, const uint32_t *specIter,
+                         nvrhi::IBindingLayout *extraSet3 = nullptr);
     PassBundle BuildPrepareFinalPass(const std::string &spvPath);
     void InitPipelines(const std::filesystem::path &probeDir);
     void DispatchBundle(nvrhi::ICommandList *cmd, const PassBundle &pass, nvrhi::IBindingSet *extraSet2,
-                        uint32_t gx, uint32_t gy, const uint32_t *pushVal) const;
+                        uint32_t gx, uint32_t gy, const uint32_t *pushVal,
+                        nvrhi::IBindingSet *extraSet3 = nullptr) const;
     void DispatchPrepareFinal(nvrhi::ICommandList *cmd, uint32_t gx, uint32_t gy) const;
     void RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGroups,
                              uint32_t gradGroups, uint32_t atrousLfGroups,
@@ -873,7 +879,8 @@ nvrhi::BindingLayoutHandle MakeZeroOffsetLayout(nvrhi::IDevice *device, std::ini
 }
 
 PassBundle SynthHarness::BuildPass(const std::string &spvPath, std::span<const FbEntry> entries,
-                                     bool withPush, nvrhi::IBindingLayout *extraSet2, const uint32_t *specIter)
+                                     bool withPush, nvrhi::IBindingLayout *extraSet2, const uint32_t *specIter,
+                                     nvrhi::IBindingLayout *extraSet3)
 {
     nvrhi::BindingLayoutDesc ldesc;
     ldesc.visibility = nvrhi::ShaderType::Compute;
@@ -918,6 +925,7 @@ PassBundle SynthHarness::BuildPass(const std::string &spvPath, std::span<const F
     pdesc.addBindingLayout(guLayout);
     if (withPush) pdesc.addBindingLayout(pushLayout);
     if (extraSet2 != nullptr) pdesc.addBindingLayout(extraSet2);
+    if (extraSet3 != nullptr) pdesc.addBindingLayout(extraSet3);
     out.pipeline = device->createComputePipeline(pdesc);
     Require(out.pipeline != nullptr, "create pipeline " + spvPath);
     return out;
@@ -1013,6 +1021,11 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, ssdoDummyTex));
     giDummySet = device->createBindingSet(giDesc, giDummyLayout);
 
+    waterCausticsDummyLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::Texture_SRV(0) });
+    nvrhi::BindingSetDesc wcDesc;
+    wcDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, bloomDummyTex));
+    waterCausticsDummySet = device->createBindingSet(wcDesc, waterCausticsDummyLayout);
+
     ShTonemapping tm{};
     tm.tmExposureBias = 2.0f;
     tm.tmKneeStart = 1.0f;
@@ -1034,26 +1047,28 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     synthGbuffer = BuildPass(spv("SynthGbuffer.comp.spv"), kGbufferBindings, false, testGbufLayout, nullptr);
     synthShade = BuildPass(spv("SynthShade.comp.spv"), kShadeBindings, false, testShadeLayout, nullptr);
     gradReproj = BuildPass(spv("CmQ2GradientReproject.comp.spv"), kReprojectBindings, false, nullptr, nullptr);
-    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, giDummyLayout, nullptr);
+    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, giDummyLayout, nullptr, waterCausticsDummyLayout);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
     temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
-        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, giDummyLayout, &i);
+        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, giDummyLayout, &i, waterCausticsDummyLayout);
     }
     prepareFinal = BuildPrepareFinalPass(spv("CmPrepareFinal.comp.spv"));
 }
 
 void SynthHarness::DispatchBundle(nvrhi::ICommandList *cmd, const PassBundle &pass, nvrhi::IBindingSet *extraSet2,
-                                  uint32_t gx, uint32_t gy, const uint32_t *pushVal) const
+                                  uint32_t gx, uint32_t gy, const uint32_t *pushVal,
+                                  nvrhi::IBindingSet *extraSet3) const
 {
     nvrhi::ComputeState state;
     state.setPipeline(pass.pipeline);
     state.addBindingSet(pass.fbSet);
     state.addBindingSet(guSet);
     if (extraSet2 != nullptr) state.addBindingSet(extraSet2);
+    if (extraSet3 != nullptr) state.addBindingSet(extraSet3);
     cmd->setComputeState(state);
     if (pushVal != nullptr) cmd->setPushConstants(pushVal, sizeof(uint32_t));
     cmd->dispatch(gx, gy, 1);
@@ -1107,7 +1122,7 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
     };
     for (uint32_t iter = 0; iter < 4; iter++)
     {
-        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, nullptr);
+        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
         if (iter < 3u)
         {
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
@@ -1166,7 +1181,7 @@ void SynthHarness::RunFrame(const FrameConfig &cfg) const
         DispatchBundle(cmd, gradReproj, nullptr, gradGroups, gradGroups, nullptr);
     }
     DispatchBundle(cmd, synthShade, testShadeSet, fullGroups, fullGroups, nullptr);
-    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, nullptr);
+    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
 
     if (cfg.fltEnable >= 0.5f)
     {
@@ -1824,12 +1839,14 @@ void VerifyHighResAtrousNoRinging(const SynthHarness &h, const std::filesystem::
         pdesc.addBindingLayout(fbLayout);
         pdesc.addBindingLayout(guLayout);
         pdesc.addBindingLayout(h.giDummyLayout);
+        pdesc.addBindingLayout(h.waterCausticsDummyLayout);
         auto pipe = device->createComputePipeline(pdesc);
         nvrhi::ComputeState state;
         state.setPipeline(pipe);
         state.addBindingSet(fbSet);
         state.addBindingSet(guSet);
         state.addBindingSet(h.giDummySet);
+        state.addBindingSet(h.waterCausticsDummySet);
         cmd->setComputeState(state);
         cmd->dispatch(gx, gy, 1);
         if (iter < 3u)

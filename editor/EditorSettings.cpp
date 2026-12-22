@@ -18,9 +18,11 @@
 #include "EditorSettings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 #include "EditorSession.h"
 #include "Scene.h"
@@ -396,6 +398,16 @@ void PopulateDistortionAndMotionBlurParams(const EditorRenderSettings &settings,
     out.waterDrops.flowSpeed =
         Clamp(4.5f / std::max(Clamp(settings.waterDropsDuration, 1.0f, 12.0f), 1.0f), 0.35f, 2.5f);
     out.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
+
+    out.underwater = {};
+    out.underwater.isActive = settings.underwaterEnabled ? 1 : 0;
+    out.underwater.murkIntensity = Clamp(settings.underwaterMurkIntensity, 0.0f, 2.0f);
+    out.underwater.murkDensity = Clamp(settings.underwaterMurkDensity, 0.0f, 3.0f);
+    out.underwater.blurStrength = Clamp(settings.underwaterBlurStrength, 0.0f, 2.0f);
+    out.underwater.particleIntensity = Clamp(settings.underwaterParticleIntensity, 0.0f, 2.0f);
+    out.underwater.particleDensity = Clamp(settings.underwaterParticleDensity, 0.0f, 2.0f);
+    out.underwater.murkSoftnessConfigured = QR_TRUE;
+    out.underwater.murkSoftness = Clamp(settings.underwaterMurkSoftness, 0.0f, 2.0f);
 }
 
 void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameParams &out)
@@ -449,27 +461,39 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.pDistortion = &out.distortion;
     out.postEffects.pMotionBlur = &out.motionBlur;
     out.postEffects.pWaterDrops = &out.waterDrops;
+    out.postEffects.pUnderwater = &out.underwater;
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
+}
+
+void PopulateIdTech8GiParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+{
+    const float giLevel = Clamp(settings.giLevel, 0.0f, 2.0f);
+    const bool giEnabled = giLevel >= 0.25f;
+    const bool giCacheTier = giLevel >= 0.75f;
+    const bool giFullTier = giLevel >= 1.5f;
+
+    illum.restirGiEnabled = (giEnabled && settings.restirGi) ? 1u : 0u;
+    illum.lightVolumeEnabled = (giEnabled && settings.lightVolume) ? 1u : 0u;
+    illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
+    illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
+    illum.radianceCacheEnabled = (giEnabled && giCacheTier && settings.radianceCache) ? 1u : 0u;
+    illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
+    illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
+    illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
+    illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
+    illum.finalGatherEnabled = (giEnabled && settings.finalGather) ? 1u : 0u;
+    illum.finalGatherQuality =
+        giFullTier ? uint32_t(std::clamp(settings.finalGatherQuality, 0, 1)) : 1u;
 }
 
 void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
 {
     illum.idTech8Configured = QR_TRUE;
     illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
-    illum.restirGiEnabled = settings.restirGi ? 1u : 0u;
-    illum.lightVolumeEnabled = settings.lightVolume ? 1u : 0u;
-    illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
-    illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
-    illum.radianceCacheEnabled = settings.radianceCache ? 1u : 0u;
-    illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
-    illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
-    illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
-    illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
+    PopulateIdTech8GiParams(settings, illum);
     illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
     illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
     illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
-    illum.finalGatherEnabled = settings.finalGather ? 1u : 0u;
-    illum.finalGatherQuality = uint32_t(std::clamp(settings.finalGatherQuality, 0, 1));
     illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
     illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
     illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);
@@ -493,6 +517,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;
+    out.illumination.restirAdaptive = settings.restirAdaptive ? 1u : 0u;
     out.illumination.restirCandidates = uint32_t(Clamp(settings.restirCandidates, 1.0f, 64.0f));
     out.illumination.giBounceRays = Clamp(settings.giLevel, 0.0f, 2.0f);
     out.illumination.denoiserEnabled = settings.denoiser > 0.0f;
@@ -526,10 +551,20 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.tonemap.chromaPreservation = settings.tonemapChroma;
     out.tonemap.exposureSpeedUp = 1.0f;
     out.tonemap.exposureSpeedDown = 0.5f;
-    out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
-    out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
-    out.tonemap.minAdaptedLuminance = QR_DEFAULT_EXPOSURE_MIN_LUMINANCE;
-    out.tonemap.maxAdaptedLuminance = QR_DEFAULT_EXPOSURE_MAX_LUMINANCE;
+    if (settings.autoExposure)
+    {
+        out.tonemap.exposureLowPercentile = 25.0f;
+        out.tonemap.exposureHighPercentile = 70.0f;
+        out.tonemap.minAdaptedLuminance = 0.08f;
+        out.tonemap.maxAdaptedLuminance = 0.85f;
+    }
+    else
+    {
+        out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
+        out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
+        out.tonemap.minAdaptedLuminance = 0.25f;
+        out.tonemap.maxAdaptedLuminance = 0.25f;
+    }
     out.tonemap.tonemapType = uint32_t(settings.tonemapType);
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);
@@ -573,6 +608,13 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.reflectRefract.glassShadows = 1;
     out.reflectRefract.glassParticles = 1;
     out.reflectRefract.portalNormalTwirl = 1;
+    out.reflectRefract.causticsConfigured = QR_TRUE;
+    out.reflectRefract.causticsEnabled = settings.causticsEnabled ? QR_TRUE : QR_FALSE;
+    out.reflectRefract.causticsIntensity = settings.causticsIntensity;
+    out.reflectRefract.causticsReflectedIntensity = settings.causticsReflectedIntensity;
+    out.reflectRefract.causticsScale = settings.causticsScale;
+    out.reflectRefract.causticsDispersion = settings.causticsDispersion;
+    out.reflectRefract.causticsMaxDistance = settings.causticsMaxDistance * kEditorUnitsPerMeter;
 
     // The texture block is handed over so a material can author its own emission blend,
     // and it repeats what the renderer falls back to when the block is absent, except for
@@ -1151,6 +1193,12 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_waterdrops_intensity", &EditorRenderSettings::waterDropsIntensity },
         { "rt_waterdrops_duration", &EditorRenderSettings::waterDropsDuration },
         { "rt_waterdrops_density", &EditorRenderSettings::waterDropsDensity },
+        { "rt_underwater_murk", &EditorRenderSettings::underwaterMurkIntensity },
+        { "rt_underwater_murk_density", &EditorRenderSettings::underwaterMurkDensity },
+        { "rt_underwater_murk_softness", &EditorRenderSettings::underwaterMurkSoftness },
+        { "rt_underwater_blur", &EditorRenderSettings::underwaterBlurStrength },
+        { "rt_underwater_particles", &EditorRenderSettings::underwaterParticleIntensity },
+        { "rt_underwater_particles_density", &EditorRenderSettings::underwaterParticleDensity },
         { "rt_grade_temperature", &EditorRenderSettings::gradeTemperature },
         { "rt_grade_tint", &EditorRenderSettings::gradeTint },
         { "rt_grade_contrast", &EditorRenderSettings::gradeContrast },
@@ -1163,6 +1211,11 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_water_normstren", &EditorRenderSettings::waterNormalStrength },
         { "rt_water_normsharp", &EditorRenderSettings::waterNormalSharpness },
         { "rt_water_scale", &EditorRenderSettings::waterScale },
+        { "rt_caustics_intensity", &EditorRenderSettings::causticsIntensity },
+        { "rt_caustics_reflected", &EditorRenderSettings::causticsReflectedIntensity },
+        { "rt_caustics_scale", &EditorRenderSettings::causticsScale },
+        { "rt_caustics_dispersion", &EditorRenderSettings::causticsDispersion },
+        { "rt_caustics_max_distance", &EditorRenderSettings::causticsMaxDistance },
         { "m_yaw", &EditorRenderSettings::mouseYaw },
         { "m_pitch", &EditorRenderSettings::mousePitch },
         { "rt_light_shafts_intensity", &EditorRenderSettings::lightShaftsIntensity },
@@ -1229,11 +1282,13 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_motionblur", &EditorRenderSettings::motionBlurEnabled },
         { "rt_motionblur_weapon", &EditorRenderSettings::motionBlurWeapon },
         { "rt_waterdrops", &EditorRenderSettings::waterDropsEnabled },
+        { "rt_underwater", &EditorRenderSettings::underwaterEnabled },
         { "rt_color_grading", &EditorRenderSettings::colorGradingEnabled },
         { "fov_adapt", &EditorRenderSettings::fovAdapt },
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
         { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_adaptive", &EditorRenderSettings::restirAdaptive },
         { "rt_restir_gi", &EditorRenderSettings::restirGi },
         { "rt_light_volume", &EditorRenderSettings::lightVolume },
         { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
@@ -1244,6 +1299,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_async_compute", &EditorRenderSettings::asyncCompute },
         { "rt_framegen_async", &EditorRenderSettings::frameGenAsync },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
+        { "rt_caustics", &EditorRenderSettings::causticsEnabled },
     };
     for (const auto &entry : kBoolBindings)
     {
@@ -1508,6 +1564,7 @@ void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRe
     dst.levelLights = src.levelLights;
     dst.lightGrid = src.lightGrid;
     dst.restir = src.restir;
+    dst.restirAdaptive = src.restirAdaptive;
     dst.brightness = src.brightness;
     dst.globalLightMult = src.globalLightMult;
     dst.emissionMapBoost = src.emissionMapBoost;
@@ -1632,4 +1689,97 @@ void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderS
     dst.fogEnabled = src.fogEnabled;
     std::copy_n(src.fogColor, 3, dst.fogColor);
     dst.fogDensity = src.fogDensity;
+}
+
+void ResetEditorLiquidsSettings(EditorRenderSettings &dst, const EditorRenderSettings &src)
+{
+    std::copy_n(src.waterColor, 3, dst.waterColor);
+    std::copy_n(src.acidColor, 3, dst.acidColor);
+    dst.waterSpeed = src.waterSpeed;
+    dst.waterNormalStrength = src.waterNormalStrength;
+    dst.waterNormalSharpness = src.waterNormalSharpness;
+    dst.waterScale = src.waterScale;
+
+    dst.underwaterEnabled = src.underwaterEnabled;
+    dst.underwaterMurkIntensity = src.underwaterMurkIntensity;
+    dst.underwaterMurkDensity = src.underwaterMurkDensity;
+    dst.underwaterMurkSoftness = src.underwaterMurkSoftness;
+    dst.underwaterBlurStrength = src.underwaterBlurStrength;
+    dst.underwaterParticleIntensity = src.underwaterParticleIntensity;
+    dst.underwaterParticleDensity = src.underwaterParticleDensity;
+
+    dst.causticsEnabled = src.causticsEnabled;
+    dst.causticsIntensity = src.causticsIntensity;
+    dst.causticsReflectedIntensity = src.causticsReflectedIntensity;
+    dst.causticsScale = src.causticsScale;
+    dst.causticsDispersion = src.causticsDispersion;
+    dst.causticsMaxDistance = src.causticsMaxDistance;
+}
+
+namespace
+{
+
+std::filesystem::path ResolveEditorScreenshotDirectory(const std::string &materialsPath,
+                                                     const std::string &gamePath)
+{
+    if (!materialsPath.empty())
+    {
+        const std::filesystem::path parent = std::filesystem::path(materialsPath).parent_path();
+        if (!parent.empty())
+        {
+            return parent / "screenshots";
+        }
+    }
+    else if (!gamePath.empty())
+    {
+        return std::filesystem::path(gamePath) / "screenshots";
+    }
+    return std::filesystem::path("screenshots");
+}
+
+std::string SanitizeEditorScreenshotStem(const std::string &levelName)
+{
+    std::string stem = levelName.empty() ? std::string("scene")
+                                         : std::filesystem::path(levelName).stem().string();
+    if (stem.empty())
+    {
+        return "scene";
+    }
+    for (char &ch : stem)
+    {
+        if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_' && ch != '-')
+        {
+            ch = '_';
+        }
+    }
+    return stem;
+}
+
+} // namespace
+
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag)
+{
+    const std::filesystem::path dir = ResolveEditorScreenshotDirectory(materialsPath, gamePath);
+    const std::string stem = SanitizeEditorScreenshotStem(levelName);
+    const std::string baseName =
+        "quakeray_" + stem + "_" + (timestampTag.empty() ? std::string("shot") : timestampTag);
+    std::error_code ec;
+    std::filesystem::path candidate = dir / (baseName + ".png");
+    if (!std::filesystem::exists(candidate, ec))
+    {
+        return candidate.lexically_normal().string();
+    }
+
+    for (uint32_t seq = 2u; seq <= 999u; ++seq)
+    {
+        candidate = dir / (baseName + "_" + std::to_string(seq) + ".png");
+        if (!std::filesystem::exists(candidate, ec))
+        {
+            return candidate.lexically_normal().string();
+        }
+    }
+    return (dir / (baseName + "_1000.png")).lexically_normal().string();
 }

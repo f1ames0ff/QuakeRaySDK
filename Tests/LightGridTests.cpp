@@ -29,6 +29,7 @@ namespace qray
 {
 
 uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId);
+uint32_t QuantizePowerForGridHash(float power);
 bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash);
 bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed);
 
@@ -525,14 +526,39 @@ void TestDefaultPolicyRules()
     qray::ResolveEffectiveRestirParams(true, 1u, 99u, enabled, candidates);
     CHECK(enabled == 1u && candidates == 64u, "configured host clamps maximum candidate count to 64");
 
+    CHECK(qray::ResolveEffectiveRestirMode(false, 1u, 0u) == 2u,
+          "unconfigured host defaults to Adaptive ReSTIR mode (2)");
+    CHECK(qray::ResolveEffectiveRestirMode(true, 1u, 1u) == 2u,
+          "configured host enables Adaptive ReSTIR mode (2) when requested");
+    CHECK(qray::ResolveEffectiveRestirMode(true, 1u, 0u) == 1u,
+          "configured host forces ReSTIR everywhere (1) when adaptive is disabled");
+    CHECK(qray::ResolveEffectiveRestirMode(true, 0u, 1u) == 0u,
+          "configured host disables ReSTIR (0) when restirEnabled is 0 even if adaptive is 1");
+
     const EditorRenderSettings defaults{};
+    CHECK(defaults.tonemapType == int32_t(QR_TONEMAP_MODE_Q2RTX),
+          "editor default tonemap is Q2RTX (Filmic Reinhard)");
     CHECK(!defaults.emissiveNee, "editor default disables emissive NEE");
     CHECK(defaults.restir == 1.0f, "editor default enables ReSTIR");
+    CHECK(defaults.restirAdaptive, "editor default enables Adaptive ReSTIR");
     CHECK(defaults.lightGrid && defaults.lightVolume && defaults.radianceCache && defaults.radianceCacheSplit,
           "editor default enables id Tech 8 grid, light volume, and radiance cache");
     CHECK(defaults.finalGather && defaults.ssdo && defaults.asyncCompute && defaults.transparencyFroxel,
           "editor default enables final gather, SSDO, async compute, and transparency froxels");
     CHECK(!defaults.restirGi, "editor default keeps legacy ReSTIR GI fallback off");
+}
+
+void TestPowerQuantizedHashStability()
+{
+    CHECK(qray::QuantizePowerForGridHash(0.0f) == 0u, "zero power maps to zero hash bucket");
+    CHECK(qray::QuantizePowerForGridHash(-3.5f) == 0u, "negative power maps to zero hash bucket");
+    CHECK(qray::QuantizePowerForGridHash(1.0e-4f) != 0u, "small positive power maps to non-zero bucket");
+
+    const uint32_t b100 = qray::QuantizePowerForGridHash(1.00f);
+    const uint32_t b105 = qray::QuantizePowerForGridHash(1.05f);
+    const uint32_t b200 = qray::QuantizePowerForGridHash(2.00f);
+    CHECK(b100 == b105, "minor animated power flicker stays in the same quantized bucket");
+    CHECK(b100 != b200, "2x power change moves to a different quantized bucket");
 }
 
 } // namespace
@@ -551,6 +577,7 @@ int main()
     TestTailPoolPackingAndPerFrameDecorrelation();
     TestObbOrientedSatCulling();
     TestDefaultPolicyRules();
+    TestPowerQuantizedHashStability();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 

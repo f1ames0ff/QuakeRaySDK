@@ -175,6 +175,7 @@ public:
         }
         const Target &slot = targets[frameIndex];
         return IsTargetReady(slot) && slot.depthBoundsSet != nullptr &&
+               slot.primaryToReflRefrTexture != nullptr && slot.primaryToReflRefrHandle != 0 &&
                slot.depthWorldWidth == renderWidth && slot.depthWorldHeight == renderHeight;
     }
     bool IsDryReadyForParallel() const
@@ -229,6 +230,7 @@ private:
         nvrhi::TextureHandle integratedTexture;
         nvrhi::TextureHandle depthBoundsTexture;
         nvrhi::TextureHandle depthWorldTexture;
+        nvrhi::TextureHandle primaryToReflRefrTexture;
         nvrhi::BindingSetHandle uavSet;
         nvrhi::BindingSetHandle integratedUavSet;
         nvrhi::BindingSetHandle prefixSet;
@@ -251,6 +253,7 @@ private:
         nvrhi::ITexture *boundSmokeNoise3D = nullptr;
         nvrhi::ISampler *boundSmokeSampler = nullptr;
         uint64_t depthWorldHandle = 0;
+        uint64_t primaryToReflRefrHandle = 0;
         uint32_t depthWorldWidth = 0;
         uint32_t depthWorldHeight = 0;
         nvrhi::ITexture *occluderDepthTexture = nullptr;

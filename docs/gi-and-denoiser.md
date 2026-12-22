@@ -12,7 +12,7 @@ There are no separate "enable GI" or "run denoiser" calls.
 | `enableSecondBounceForIndirect` | Enables the second indirect bounce | Boolean |
 | `maxBounceShadows` | Public legacy field; current passes do not read it | No effect |
 | `neeLightSamples` | Direct NEE samples | Clamped `1..2` |
-| `restirEnabled` | Use global-light RIS instead of per-cluster lists | Default ON (`1`) |
+| `restirEnabled` | Temporal + spatial Wyman 2023 Pairwise MIS Direct ReSTIR over LightGrid/global lights (with `prevToCur` `uniqueID` remap) | Default ON (`1`) |
 | `restirCandidates` | Candidates per RIS sample | Clamped `1..64`, default `8` |
 | `denoiserEnabled` | Enable ASVGF/denoiser path | Renderer fallback `1` |
 | `cellWorldSize` | ReSTIR/grid cell size in meters | Minimum `2.5e-5` |

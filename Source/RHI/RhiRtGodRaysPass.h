@@ -357,7 +357,10 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
-    bool IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const;
+    bool IsReadyForParallel(uint32_t frameIndex,
+                            uint32_t width,
+                            uint32_t height,
+                            nvrhi::ITexture *pExpectedOccluder = nullptr) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {
@@ -487,6 +490,8 @@ private:
         // RenderReflections. The wraps and sets above stay valid across the reflect/refract block
         // in between; this flag is what keeps the second call safe against a missing input call.
         bool reflectionsPending = false;
+        bool sunReflectionsPending = false;
+        bool volumeShaftsPending = false;
         bool halfResLightShafts = false;
     };
 
@@ -533,6 +538,8 @@ private:
     bool CreateBlurTargets(uint32_t width, uint32_t height);
     bool RebuildBlurFilterSlotSets(uint32_t slot, nvrhi::ITexture *pOccluderDepth, uint64_t occluderHandle);
     bool EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
+    bool AreBlurSetsReadyForOccluder(uint32_t frameIndex, nvrhi::ITexture *pExpectedOccluder) const;
+    static bool AreTargetSetsReady(const Target &target, uint32_t width, uint32_t height);
     void EnsureOccluderDepthFallbackCleared(nvrhi::ICommandList *pCommandList);
     void ReleaseLightShaftHistory();
     bool CreateLightShaftFallbackTextures();
@@ -566,6 +573,15 @@ private:
                                  Target &target,
                                  bool sunGodRaysActive,
                                  bool volumeShaftsActive);
+    bool ConsumePendingReflections(uint32_t frameIndex,
+                                   bool &outRunSunRefl,
+                                   bool &outRunVolumeShafts);
+    void RecordReflectionDispatches(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const Target &target,
+                                    bool runSunRefl,
+                                    bool runVolumeShafts,
+                                    uint32_t godRaysEnabled);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.

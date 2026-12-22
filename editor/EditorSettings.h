@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -147,7 +148,7 @@ struct EditorRenderSettings
     float tonemapDesat = QR_DEFAULT_TONEMAP_DESAT;
     float tonemapMaxLog = 0.0f;
     float tonemapMinLog = -8.0f;
-    int32_t tonemapType = int32_t(QR_TONEMAP_MODE_SDR);
+    int32_t tonemapType = int32_t(QR_DEFAULT_TONEMAP_MODE);
     bool autoExposure = true;               // rt_auto_exposure
     float exposureBias = QR_DEFAULT_EXPOSURE_BIAS; // rt_exposure_bias
     int32_t hdrDisplayMode = int32_t(QR_HDR_DISPLAY_MODE_OFF); // rt_hdr_mode (0=Off, 1=HDR10 PQ, 2=scRGB, 3=Auto)
@@ -168,6 +169,12 @@ struct EditorRenderSettings
     float waterScale = 1.0f;
     float waterColor[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
     float acidColor[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+    bool causticsEnabled = true;
+    float causticsIntensity = 1.0f;
+    float causticsReflectedIntensity = 1.0f;
+    float causticsScale = 1.0f;
+    float causticsDispersion = 1.0f;
+    float causticsMaxDistance = 12.0f;
 
     // Materials. gl_vidsdl.c fills QrDrawFrameTexturesParams from these cvars, and the panel
     // authors none of them, so the value is read from the game config and only falls back to
@@ -233,6 +240,15 @@ struct EditorRenderSettings
     float waterDropsDuration = 4.5f;        // rt_waterdrops_duration
     float waterDropsDensity = 1.0f;         // rt_waterdrops_density
 
+    // Underwater Atmosphere (murk, suspended particles, depth blur)
+    bool underwaterEnabled = QR_DEFAULT_UNDERWATER != 0.0f;                        // rt_underwater
+    float underwaterMurkIntensity = QR_DEFAULT_UNDERWATER_MURK_INTENSITY;        // rt_underwater_murk
+    float underwaterMurkDensity = QR_DEFAULT_UNDERWATER_MURK_DENSITY;            // rt_underwater_murk_density
+    float underwaterMurkSoftness = QR_DEFAULT_UNDERWATER_MURK_SOFTNESS;          // rt_underwater_murk_softness
+    float underwaterBlurStrength = QR_DEFAULT_UNDERWATER_BLUR_STRENGTH;          // rt_underwater_blur
+    float underwaterParticleIntensity = QR_DEFAULT_UNDERWATER_PARTICLE_INTENSITY; // rt_underwater_particles
+    float underwaterParticleDensity = QR_DEFAULT_UNDERWATER_PARTICLE_DENSITY;    // rt_underwater_particles_density
+
     // Filmic Color Grading
     bool colorGradingEnabled = false;           // rt_color_grading
     float gradeTemperature = 0.0f;              // rt_grade_temperature
@@ -261,6 +277,7 @@ struct EditorRenderSettings
     // no config file is still the estimator the game would run on it.
     float denoiser = 1.0f;              // rt_denoiser
     float restir = 1.0f;                // rt_restir
+    bool restirAdaptive = true;         // rt_restir_adaptive
     float restirCandidates = 8.0f;      // rt_restir_candidates
     bool lightGrid = true;              // rt_light_grid
     bool restirGi = false;              // rt_restir_gi
@@ -354,6 +371,15 @@ struct EditorRenderSettings
     bool operator==(const EditorRenderSettings &) const = default;
 };
 
+// Unified global multiplier applied equally to all local light sources (map entity lights,
+// custom lights, emitter overrides, and DTAL area lights). Equals 1.0 at defaults
+// (rt_globallight_mult = 10, rt_brightness = 1).
+inline float ComputeEditorGlobalLightScale(const EditorRenderSettings &settings)
+{
+    return std::max(0.0f, settings.globalLightMult) * 0.1f *
+           std::max(0.0f, settings.brightness);
+}
+
 // The sun the editor draws: the directional light, the disc and the shafts are one
 // sun, and the level's `sky:` block owns two of its keys, so the state lives
 // beside the settings rather than inside them.
@@ -416,6 +442,7 @@ struct EditorFrameParams
     QrPostEffectsDistortionParams distortion = {};
     QrPostEffectsMotionBlurParams motionBlur = {};
     QrPostEffectsWaterDropsParams waterDrops = {};
+    QrPostEffectsUnderwaterParams underwater = {};
     // Points at the blocks above, so they stay inside this record: the pointers are
     // re-established by the caller right before the draw, because a copy of this struct
     // would otherwise leave them pointing at the copy's source.
@@ -482,3 +509,10 @@ void ResetEditorGlobalLightingSettings(EditorRenderSettings &dst, const EditorRe
 void ResetEditorSkySunSettings(EditorRenderSettings &dst, const EditorRenderSettings &src,
                                EditorSunState &dstSun, const EditorSunState &srcSun);
 void ResetEditorCloudsFogSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
+void ResetEditorLiquidsSettings(EditorRenderSettings &dst, const EditorRenderSettings &src);
+
+// Builds a non-colliding screenshot output PNG path under `<mod-or-session-dir>/screenshots/`.
+std::string BuildEditorScreenshotOutputPath(const std::string &materialsPath,
+                                            const std::string &gamePath,
+                                            const std::string &levelName,
+                                            const std::string &timestampTag);

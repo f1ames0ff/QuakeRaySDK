@@ -23,12 +23,14 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <qray/entity_effects.h>
 
 #include "EditorDecorations.h"
 #include "EditorMaterial.h"
+#include "EditorOverlayPipeline.h"
 #include "EditorParticles.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
@@ -50,6 +52,12 @@ struct EditorUndoSelection
     int32_t selectedVectorField = -1;
     int32_t selectedDecoration = -1;
     int32_t selectedLocalVolume = -1;
+    int32_t selectedOverlay = -1;
+    std::vector<int32_t> selectedOverlays;
+    int32_t selectedAuthoredDecal = -1;
+    std::vector<int32_t> selectedAuthoredDecals;
+    std::vector<int32_t> selectedSurfaceIslands;
+    std::vector<std::pair<int32_t, int32_t>> selectedSurfaceFaces;
 };
 
 struct EditorUndoState
@@ -73,6 +81,10 @@ struct EditorUndoState
     bool hasSavedDecorations = false;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
+    EditorOverlayLevelState overlayState;
+    bool hasSavedOverlays = false;
+    EditorSurfaceLevelState surfaceState;
+    bool hasSavedSurfaces = false;
 
     bool operator==(const EditorUndoState &) const = default;
 };

@@ -19,6 +19,7 @@
 
 #include "RhiBloomPass.h"
 #include "RhiIdTech8GiPass.h"
+#include "RhiWaterCausticsPass.h"
 #include "RhiDistortionPass.h"
 #include "RhiFrameContext.h"
 #include "RhiExposureHistory.h"
@@ -31,6 +32,7 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../Tonemapping.h"
 #include "../Utils.h"
+#include <qray/effects_policy.h>
 
 #include <algorithm>
 #include <cstring>
@@ -97,10 +99,13 @@ constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 64;
 constexpr uint32_t COMPOSE_BLOOM_RESULT_BINDING = 500;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_BINDING = 502;
 constexpr uint32_t TAAU_REACTIVE_MASK_BINDING = 503;
+constexpr uint32_t CHECKERBOARD_REACTIVE_MASK_BINDING = 504;
 static_assert(COMPOSE_BLOOM_RESULT_BINDING >= ShFramebuffers_Count * 3,
               "COMPOSE_BLOOM_RESULT_BINDING must stay above the generated framebuffer bindings");
 static_assert(TAAU_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
               "TAAU_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
+static_assert(CHECKERBOARD_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
+              "CHECKERBOARD_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
 
 // The iteration counts: 7 for the gradient filter (LF in all, HF/SPEC in the first 3, normalized in
 // the last one, Q2Denoiser.h:88-91) and the engine's 4 for both LF and HF/SPEC a-trous
@@ -123,6 +128,7 @@ constexpr uint32_t FRAMEBUFFER_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
 constexpr uint32_t COMPOSE_BLOOM_RESULT_SLOT = COMPOSE_BLOOM_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_SLOT = COMPOSE_OPTICAL_SAMPLER_BINDING - FRAMEBUFFER_SAMPLER_OFFSET;
 constexpr uint32_t TAAU_REACTIVE_MASK_SLOT = TAAU_REACTIVE_MASK_BINDING - FRAMEBUFFER_SRV_OFFSET;
+constexpr uint32_t CHECKERBOARD_REACTIVE_MASK_SLOT = CHECKERBOARD_REACTIVE_MASK_BINDING - FRAMEBUFFER_UAV_OFFSET;
 
 // The size class of one union image: the engine's `GetFramebufSize` maps the generated flags onto
 // the render size, the `(render + 1) / 2` half (FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_FORCE_SIZE_1_2: the
@@ -501,8 +507,8 @@ constexpr ComposeBinding HISTOGRAM_BINDINGS[HISTOGRAM_BINDING_COUNT] =
     { FB_IMAGE_INDEX_PRE_FINAL, false, false }, // 151  framebufPreFinal_Sampled
 };
 
-// CmCheckerboard: 3 storage images and 4 sampled images.
-constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 10;
+// CmCheckerboard: 5 storage images (including checkerboardReactiveMask) and 10 sampled images.
+constexpr uint32_t CHECKERBOARD_BINDING_COUNT = 14;
 constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_FINAL,            true, false }, //  28  framebufFinal
@@ -515,9 +521,13 @@ constexpr ComposeBinding CHECKERBOARD_BINDINGS[CHECKERBOARD_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GLASS_FILTER, false, false },
     { FB_IMAGE_INDEX_Q2_PARTICLE_LAYER, false, false },
     { FB_IMAGE_INDEX_DEPTH_NDC, true, false },
+    { FB_IMAGE_INDEX_MOTION,           false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_MOTION_DLSS,      true, false },  //  31  framebufMotionDlss
+    { FB_IMAGE_INDEX_Q2_COLOR,         false, false }, // 204  framebufQ2Color_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION, false, false }, // 143  framebufSurfacePosition_Sampled
 };
 
-constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 7;
+constexpr uint32_t PREPARE_HDR_BINDING_COUNT = 9;
 constexpr ComposeBinding PREPARE_HDR_BINDINGS[PREPARE_HDR_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_FINAL,                 true, false },
@@ -527,6 +537,8 @@ constexpr ComposeBinding PREPARE_HDR_BINDINGS[PREPARE_HDR_BINDING_COUNT] =
     { FB_IMAGE_INDEX_SCREEN_EMISSION,       false, false },
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED,     false, false },
     { FB_IMAGE_INDEX_Q2_GLASS_FILTER,       false, false },
+    { FB_IMAGE_INDEX_Q2_COLOR,              false, false },
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,       false, false },
 };
 
 constexpr uint32_t GLASS_BLUR_BINDING_COUNT = 10;
@@ -559,7 +571,7 @@ constexpr ComposeBinding SSS_BLUR_BINDINGS[SSS_BLUR_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM,       false, false },
 };
 
-constexpr uint32_t PREPARE_FINAL_BINDING_COUNT = 21;
+constexpr uint32_t PREPARE_FINAL_BINDING_COUNT = 23;
 constexpr ComposeBinding PREPARE_FINAL_BINDINGS[PREPARE_FINAL_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_ALBEDO,               false, false }, // 124  framebufAlbedo_Sampled
@@ -575,6 +587,8 @@ constexpr ComposeBinding PREPARE_FINAL_BINDINGS[PREPARE_FINAL_BINDING_COUNT] =
     { FB_IMAGE_INDEX_ACID_FOG,             false, false }, // 184  framebufAcidFog_Sampled
     { FB_IMAGE_INDEX_SCREEN_EMISSION,      false, false }, // 186  framebufScreenEmission_Sampled
     { FB_IMAGE_INDEX_GOD_RAYS_FILTERED,    false, false }, // 188  framebufGodRaysFiltered_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,        false, false }, // 205  framebufQ2ViewDepth_Sampled
+    { FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST, false, false }, // 213 framebufQ2GodRaysThroughputDist_Sampled
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true, false }, //  16  framebufUnfilteredIndirectSH_R
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true, false }, //  17  framebufUnfilteredIndirectSH_G
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true, false }, //  18  framebufUnfilteredIndirectSH_B
@@ -1065,7 +1079,7 @@ constexpr bool AllReadOnlyStatesRestored(const int8_t (&state)[COMPOSE_IMAGE_COU
     return true;
 }
 
-constexpr bool SequenceRestoredBy(bool filtered, bool glassBlur,
+constexpr bool SequenceRestoredBy(bool filtered, bool sssBlur, bool glassBlur,
                                   const FramebufferImageIndex *restore, uint32_t restoreCount)
 {
     int8_t state[COMPOSE_IMAGE_COUNT] = {};
@@ -1079,7 +1093,10 @@ constexpr bool SequenceRestoredBy(bool filtered, bool glassBlur,
         ApplyPassStates(ATROUS_BINDINGS, ATROUS_BINDING_COUNT, state);
     }
     ApplyPassStates(INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT, state);
-    ApplyPassStates(SSS_BLUR_BINDINGS, SSS_BLUR_BINDING_COUNT, state);
+    if (sssBlur)
+    {
+        ApplyPassStates(SSS_BLUR_BINDINGS, SSS_BLUR_BINDING_COUNT, state);
+    }
     ApplyPassStates(HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT, state);
     ApplyPassStates(CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT, state);
     ApplyOverlayHandoffStates(state);
@@ -1102,10 +1119,14 @@ constexpr bool BindingReadOnlyCoveredBy(const ComposeBinding *bindings, uint32_t
 
 constexpr bool RestoreListsCoverSampledReads()
 {
-    return SequenceRestoredBy(false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(false, true, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
-           SequenceRestoredBy(true, true, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+    return SequenceRestoredBy(false, false, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, false, true, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, true, false, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(false, true, true, COMPOSE_RESTORE_IMAGES, COMPOSE_RESTORE_COUNT) &&
+           SequenceRestoredBy(true, false, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true, false, true, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true, true, false, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
+           SequenceRestoredBy(true, true, true, CHAIN_RESTORE_IMAGES, CHAIN_RESTORE_COUNT) &&
            BindingReadOnlyCoveredBy(GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT,
                                     GRADIENT_REPROJECT_RESTORE_IMAGES, GRADIENT_REPROJECT_RESTORE_COUNT) &&
            BindingReadOnlyCoveredBy(TAAU_BINDINGS, TAAU_BINDING_COUNT,
@@ -1157,6 +1178,31 @@ nvrhi::BindingLayoutHandle CreateFramebufferLayout(nvrhi::IDevice *device,
         }
     }
 
+    return device->createBindingLayout(desc);
+}
+
+nvrhi::BindingLayoutHandle CreateCheckerboardLayout(nvrhi::IDevice *device)
+{
+    if (device == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                               .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET)
+                               .setSamplerOffset(FRAMEBUFFER_SAMPLER_OFFSET));
+
+    for (uint32_t i = 0; i < CHECKERBOARD_BINDING_COUNT; i++)
+    {
+        desc.addItem(CHECKERBOARD_BINDINGS[i].isUAV
+                         ? nvrhi::BindingLayoutItem::Texture_UAV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]))
+                         : nvrhi::BindingLayoutItem::Texture_SRV(GetComposeSlot(CHECKERBOARD_BINDINGS[i])));
+    }
+
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(CHECKERBOARD_REACTIVE_MASK_SLOT));
     return device->createBindingLayout(desc);
 }
 
@@ -1302,6 +1348,38 @@ nvrhi::BindingSetHandle CreateFramebufferSet(nvrhi::IDevice *device,
                             : nvrhi::BindingSetItem::Texture_SRV(GetComposeSlot(pBindings[i]), texture));
     }
 
+    return device->createBindingSet(setDesc, pLayout);
+}
+
+nvrhi::BindingSetHandle CreateCheckerboardSet(nvrhi::IDevice *device,
+                                              const nvrhi::TextureHandle *pEngineTextures,
+                                              nvrhi::ITexture *pSplitReactiveTexture,
+                                              nvrhi::IBindingLayout *pLayout)
+{
+    if (device == nullptr || pLayout == nullptr || pSplitReactiveTexture == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+
+    for (uint32_t i = 0; i < CHECKERBOARD_BINDING_COUNT; i++)
+    {
+        const uint32_t imageSlot = FindComposeImage(CHECKERBOARD_BINDINGS[i].image);
+        nvrhi::ITexture *texture =
+            imageSlot != COMPOSE_IMAGE_NONE ? pEngineTextures[imageSlot].Get() : nullptr;
+
+        if (texture == nullptr)
+        {
+            return nullptr;
+        }
+
+        setDesc.addItem(CHECKERBOARD_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]), texture)
+                            : nvrhi::BindingSetItem::Texture_SRV(GetComposeSlot(CHECKERBOARD_BINDINGS[i]), texture));
+    }
+
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(CHECKERBOARD_REACTIVE_MASK_SLOT, pSplitReactiveTexture));
     return device->createBindingSet(setDesc, pLayout);
 }
 
@@ -1474,6 +1552,8 @@ OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs 
 
     push.data[12] = opticalCaStrength;
     push.data[13] = std::max(1.0f, SanitizeClamped(inputs.hdrDisplayPeakRatio, 1.0f, 128.0f));
+    push.data[14] = 0.0f;
+    push.data[15] = 0.0f;
     return push;
 }
 
@@ -1497,6 +1577,11 @@ void RhiRtComposePass::SetBloomPass(RhiBloomPass *pBloom)
 void RhiRtComposePass::SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi)
 {
     idTech8GiPass = pIdTech8Gi;
+}
+
+void RhiRtComposePass::SetWaterCausticsPass(RhiWaterCausticsPass *pWaterCaustics)
+{
+    waterCausticsPass = pWaterCaustics;
 }
 
 void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
@@ -1533,6 +1618,7 @@ RhiRtComposePass::~RhiRtComposePass()
         target.taauSet = nullptr;
         target.prepareFinalBloomTexture = nullptr;
         target.taauReactiveTexture = nullptr;
+        target.splitReactiveTexture = nullptr;
 
         for (nvrhi::TextureHandle &texture : target.engineTextures)
         {
@@ -1556,6 +1642,7 @@ RhiRtComposePass::~RhiRtComposePass()
         tonemappingSrvSets[i] = nullptr;
         tonemappingBuffers[i] = nullptr;
     }
+    ReleaseIndirectResources();
 
     volumetricSet = nullptr;
     emptySet = nullptr;
@@ -1570,6 +1657,8 @@ RhiRtComposePass::~RhiRtComposePass()
     giDiffuseDummyCleared = false;
     fallbackGiComposeSet = nullptr;
     fallbackGiComposeLayout = nullptr;
+    fallbackWaterCausticsSet = nullptr;
+    fallbackWaterCausticsLayout = nullptr;
     reactiveDummyTexture = nullptr;
 
     for (nvrhi::ComputePipelineHandle &pipeline : atrousPipelines)
@@ -1639,6 +1728,129 @@ RhiRtComposePass::~RhiRtComposePass()
     gradientReprojectShader = nullptr;
 }
 
+bool RhiRtComposePass::CreateComposeBindingLayouts()
+{
+    gradientReprojectFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT);
+    adapterFramebufferLayout =
+        CreateFramebufferLayout(device, ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT);
+    gradientImgFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_IMG_BINDINGS, GRADIENT_IMG_BINDING_COUNT);
+    gradientAtrousFramebufferLayout =
+        CreateFramebufferLayout(device, GRADIENT_ATROUS_BINDINGS, GRADIENT_ATROUS_BINDING_COUNT);
+    temporalFramebufferLayout =
+        CreateFramebufferLayout(device, TEMPORAL_BINDINGS, TEMPORAL_BINDING_COUNT);
+    atrousLfFramebufferLayout =
+        CreateFramebufferLayout(device, ATROUS_LF_BINDINGS, ATROUS_LF_BINDING_COUNT);
+    atrousFramebufferLayout =
+        CreateFramebufferLayout(device, ATROUS_BINDINGS, ATROUS_BINDING_COUNT);
+    interleaveFramebufferLayout =
+        CreateFramebufferLayout(device, INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT);
+    histogramFramebufferLayout =
+        CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
+    checkerboardFramebufferLayout = CreateCheckerboardLayout(device);
+    prepareHdrFramebufferLayout =
+        CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
+    glassBlurFramebufferLayout =
+        CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
+    prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
+    taauFramebufferLayout = CreateTaauLayout(device);
+
+    // Set 1 for all thirteen passes: the engine's global uniform at raw binding 0
+    // (ShaderCommonHLSL.hlsli:104 spells it with BINDING_GLOBAL_UNIFORM and DESC_SET_GLOBAL_UNIFORM).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
+
+        uniformLayout = device->createBindingLayout(desc);
+    }
+
+    // The two push-constant pipelines' last layout, and its only job is the 4-byte iteration index:
+    // the pinned backend skips the item when it builds the Vulkan descriptor set layout and takes
+    // the pipeline's single VkPushConstantRange from it (vulkan-resource-bindings.cpp:90-94,
+    // :1110-1140), so the layout creates an empty descriptor set layout and no set is bound for it.
+    // RhiSkyPass uses the same shape for its raster push constants (RhiSkyPass.cpp:408-421, :1516).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_ITERATION_PUSH_SIZE));
+
+        pushConstantLayout = device->createBindingLayout(desc);
+    }
+
+    if (!CreateFallbackGiComposeLayout())
+    {
+        return false;
+    }
+
+    if (!CreateFallbackWaterCausticsLayout())
+    {
+        return false;
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_OPTICAL_CONTROL_PUSH_SIZE));
+
+        prepareFinalControlLayout = device->createBindingLayout(desc);
+    }
+
+    // Set 2 of the histogram and the average: the engine's tonemapping buffer as
+    // `RWStructuredBuffer<ShTonemapping>` at raw binding 0 (measured: `OpDecorate %tonemapping
+    // DescriptorSet 2 / Binding 0`, `type_RWStructuredBuffer_ShTonemapping`, no NonWritable).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LUM_HISTOGRAM));
+
+        tonemappingUavLayout = device->createBindingLayout(desc);
+    }
+
+    // Set 2 of the final composition: the same buffer as a read-only
+    // `StructuredBuffer<ShTonemapping>` (measured: `OpDecorate %tonemapping DescriptorSet 2 /
+    // Binding 0`, `type_StructuredBuffer_ShTonemapping`, NonWritable on the member).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LUM_HISTOGRAM));
+
+        tonemappingSrvLayout = device->createBindingLayout(desc);
+    }
+
+    // The holes: the average declares no set 0 at all and the final composition's set 3 is the
+    // LPM block the shipped blob does not reference (measured: no `DescriptorSet 3` decoration).
+    // A real, zero-item layout keeps the positions of the uniform and tonemapping sets, and the
+    // empty set below fills each position because the automatic-barrier pass dereferences every
+    // entry (vulkan-state-tracking.cpp:105). Visibility still has to be set: the validation device
+    // rejects a layout with visibility = None (validation-device.cpp:1340-1344).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+
+        emptyLayout = device->createBindingLayout(desc);
+    }
+
+    // The two push-constant pipelines' last layout, and its only job is the 4-byte iteration index:
+    // the pinned backend skips the item when it builds the Vulkan descriptor set layout and takes
+    // the pipeline's single VkPushConstantRange from it (vulkan-resource-bindings.cpp:90-94,
+    // :1110-1140), so the layout creates an empty descriptor set layout and no set is bound for it.
+    // RhiSkyPass uses the same shape for its raster push constants (RhiSkyPass.cpp:408-421, :1516).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_ITERATION_PUSH_SIZE));
+
+        pushConstantLayout = device->createBindingLayout(desc);
+    }
+
+    return CreateFallbackGiComposeLayout() && CreatePrepareHdrIndirectLayout();
+}
+
 bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                               rhi::RhiFrameContext *pFrameContext,
                               const Tonemapping *pTonemapping,
@@ -1705,105 +1917,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     // set would fail the exact-set rule (validation-device.cpp:1855-1871), and the primary pass's
     // AllRayTracing uniform layout would leave the compute stage undeclared, so each pass owns its
     // own layout handle here.
-    gradientReprojectFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_REPROJECT_BINDINGS, GRADIENT_REPROJECT_BINDING_COUNT);
-    adapterFramebufferLayout =
-        CreateFramebufferLayout(device, ADAPTER_BINDINGS, ADAPTER_BINDING_COUNT);
-    gradientImgFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_IMG_BINDINGS, GRADIENT_IMG_BINDING_COUNT);
-    gradientAtrousFramebufferLayout =
-        CreateFramebufferLayout(device, GRADIENT_ATROUS_BINDINGS, GRADIENT_ATROUS_BINDING_COUNT);
-    temporalFramebufferLayout =
-        CreateFramebufferLayout(device, TEMPORAL_BINDINGS, TEMPORAL_BINDING_COUNT);
-    atrousLfFramebufferLayout =
-        CreateFramebufferLayout(device, ATROUS_LF_BINDINGS, ATROUS_LF_BINDING_COUNT);
-    atrousFramebufferLayout =
-        CreateFramebufferLayout(device, ATROUS_BINDINGS, ATROUS_BINDING_COUNT);
-    interleaveFramebufferLayout =
-        CreateFramebufferLayout(device, INTERLEAVE_BINDINGS, INTERLEAVE_BINDING_COUNT);
-    histogramFramebufferLayout =
-        CreateFramebufferLayout(device, HISTOGRAM_BINDINGS, HISTOGRAM_BINDING_COUNT);
-    checkerboardFramebufferLayout =
-        CreateFramebufferLayout(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT);
-    prepareHdrFramebufferLayout =
-        CreateFramebufferLayout(device, PREPARE_HDR_BINDINGS, PREPARE_HDR_BINDING_COUNT);
-    glassBlurFramebufferLayout =
-        CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
-    prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
-    taauFramebufferLayout = CreateTaauLayout(device);
-
-    // Set 1 for all thirteen passes: the engine's global uniform at raw binding 0
-    // (ShaderCommonHLSL.hlsli:104 spells it with BINDING_GLOBAL_UNIFORM and DESC_SET_GLOBAL_UNIFORM).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
-
-        uniformLayout = device->createBindingLayout(desc);
-    }
-
-    // The two push-constant pipelines' last layout, and its only job is the 4-byte iteration index:
-    // the pinned backend skips the item when it builds the Vulkan descriptor set layout and takes
-    // the pipeline's single VkPushConstantRange from it (vulkan-resource-bindings.cpp:90-94,
-    // :1110-1140), so the layout creates an empty descriptor set layout and no set is bound for it.
-    // RhiSkyPass uses the same shape for its raster push constants (RhiSkyPass.cpp:408-421, :1516).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_ITERATION_PUSH_SIZE));
-
-        pushConstantLayout = device->createBindingLayout(desc);
-    }
-
-    if (!CreateFallbackGiComposeLayout())
+    if (!CreateComposeBindingLayouts())
     {
         return false;
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, COMPOSE_OPTICAL_CONTROL_PUSH_SIZE));
-
-        prepareFinalControlLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 2 of the histogram and the average: the engine's tonemapping buffer as
-    // `RWStructuredBuffer<ShTonemapping>` at raw binding 0 (measured: `OpDecorate %tonemapping
-    // DescriptorSet 2 / Binding 0`, `type_RWStructuredBuffer_ShTonemapping`, no NonWritable).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LUM_HISTOGRAM));
-
-        tonemappingUavLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 2 of the final composition: the same buffer as a read-only
-    // `StructuredBuffer<ShTonemapping>` (measured: `OpDecorate %tonemapping DescriptorSet 2 /
-    // Binding 0`, `type_StructuredBuffer_ShTonemapping`, NonWritable on the member).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LUM_HISTOGRAM));
-
-        tonemappingSrvLayout = device->createBindingLayout(desc);
-    }
-
-    // The holes: the average declares no set 0 at all and the final composition's set 3 is the
-    // LPM block the shipped blob does not reference (measured: no `DescriptorSet 3` decoration).
-    // A real, zero-item layout keeps the positions of the uniform and tonemapping sets, and the
-    // empty set below fills each position because the automatic-barrier pass dereferences every
-    // entry (vulkan-state-tracking.cpp:105). Visibility still has to be set: the validation device
-    // rejects a layout with visibility = None (validation-device.cpp:1340-1344).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-
-        emptyLayout = device->createBindingLayout(desc);
     }
 
     // Set 4: the sampled volumetric volume at raw binding 1 and its sampler at raw binding 2
@@ -1870,11 +1986,13 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     }
 
     nvrhi::IBindingLayout *const activeGiComposeLayout = GetActiveGiComposeLayout();
+    nvrhi::IBindingLayout *const activeWaterCausticsLayout = GetActiveWaterCausticsLayout();
 
     gradientReprojectPipeline = CreateComposePipeline(device, gradientReprojectShader,
                                                       { gradientReprojectFramebufferLayout, uniformLayout });
     adapterPipeline = CreateComposePipeline(device, adapterShader,
-                                            { adapterFramebufferLayout, uniformLayout, activeGiComposeLayout });
+                                            { adapterFramebufferLayout, uniformLayout,
+                                              activeGiComposeLayout, activeWaterCausticsLayout });
     gradientImgPipeline = CreateComposePipeline(device, gradientImgShader,
                                                 { gradientImgFramebufferLayout, uniformLayout });
     gradientAtrousPipeline = CreateComposePipeline(device, gradientAtrousShader,
@@ -1890,7 +2008,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     {
         atrousPipelines[i] = CreateComposePipeline(device, atrousIterationShaders[i],
                                                    { atrousFramebufferLayout, uniformLayout,
-                                                     activeGiComposeLayout });
+                                                     activeGiComposeLayout, activeWaterCausticsLayout });
     }
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
@@ -1903,7 +2021,8 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     checkerboardPipeline = CreateComposePipeline(device, checkerboardShader,
                                                  { checkerboardFramebufferLayout, uniformLayout });
     prepareHdrPipeline = CreateComposePipeline(device, prepareHdrShader,
-                                                { prepareHdrFramebufferLayout, uniformLayout });
+                                               { prepareHdrFramebufferLayout, uniformLayout,
+                                                 prepareHdrIndirectLayout });
     glassBlurPipeline = CreateComposePipeline(device, glassBlurShader,
                                                { glassBlurFramebufferLayout, uniformLayout, pushConstantLayout });
     prepareFinalPipeline = CreateComposePipeline(device, prepareFinalShader,
@@ -2045,6 +2164,11 @@ bool RhiRtComposePass::CreateDummyResources()
         {
             return false;
         }
+
+        if (!CreateFallbackWaterCausticsSet())
+        {
+            return false;
+        }
     }
 
     {
@@ -2102,6 +2226,34 @@ bool RhiRtComposePass::CreateFallbackGiComposeSet()
     if (fallbackGiComposeSet == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding set");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackWaterCausticsLayout()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+    fallbackWaterCausticsLayout = device->createBindingLayout(desc);
+    if (fallbackWaterCausticsLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback water caustics binding layout");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackWaterCausticsSet()
+{
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, opticalDummyTexture));
+    fallbackWaterCausticsSet = device->createBindingSet(desc, fallbackWaterCausticsLayout);
+    if (fallbackWaterCausticsSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback water caustics binding set");
         return false;
     }
     return true;
@@ -2200,6 +2352,28 @@ nvrhi::IBindingSet *RhiRtComposePass::GetGiComposeSetForFrame(uint32_t frameInde
     return fallbackGiComposeSet.Get();
 }
 
+nvrhi::IBindingLayout *RhiRtComposePass::GetActiveWaterCausticsLayout() const
+{
+    if (waterCausticsPass != nullptr && waterCausticsPass->GetComposeBindingLayout() != nullptr)
+    {
+        return waterCausticsPass->GetComposeBindingLayout().Get();
+    }
+    return fallbackWaterCausticsLayout.Get();
+}
+
+nvrhi::IBindingSet *RhiRtComposePass::GetWaterCausticsSetForFrame(uint32_t frameIndex) const
+{
+    if (waterCausticsPass != nullptr && waterCausticsPass->IsCreated())
+    {
+        nvrhi::BindingSetHandle set = waterCausticsPass->GetComposeBindingSet(frameIndex);
+        if (set != nullptr)
+        {
+            return set.Get();
+        }
+    }
+    return fallbackWaterCausticsSet.Get();
+}
+
 void RhiRtComposePass::CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
                                                      const Target &target,
                                                      uint32_t width,
@@ -2237,6 +2411,72 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
                    1, 1, 1);
 
     previousExposureSlot = frameIndex;
+}
+
+bool RhiRtComposePass::CreateSplitReactiveTexture(Target &target,
+                                                  uint32_t frameIndex,
+                                                  uint32_t width,
+                                                  uint32_t height)
+{
+    nvrhi::TextureDesc reactiveDesc;
+    reactiveDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    reactiveDesc.width = width;
+    reactiveDesc.height = height;
+    reactiveDesc.depth = 1;
+    reactiveDesc.mipLevels = 1;
+    reactiveDesc.arraySize = 1;
+    reactiveDesc.format = nvrhi::Format::R8_UNORM;
+    reactiveDesc.isShaderResource = true;
+    reactiveDesc.isUAV = true;
+    reactiveDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    reactiveDesc.keepInitialState = true;
+    reactiveDesc.debugName = "RhiRtComposePass splitReactive frame " + std::to_string(frameIndex);
+
+    target.splitReactiveTexture = rhi::createTexture(device, reactiveDesc, reactiveDesc.debugName);
+    if (target.splitReactiveTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose pass split reactive mask");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::RebuildTargetImages(Target &target,
+                                           uint32_t frameIndex,
+                                           const ComposeTargetFrameData &data)
+{
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtComposePass ") +
+                                      ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.engineTextures[i] = rhi::wrapEngineStorageImage(
+            device, data.imageHandles[i], data.imageViews[i], data.imageFormats[i],
+            data.imageExtents[i].width, data.imageExtents[i].height, debugName);
+
+        if (target.engineTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
+        }
+    }
+
+    if (!CreateSplitReactiveTexture(target, frameIndex, data.width, data.height))
+    {
+        ReleaseFramebufferTarget(target);
+        return false;
+    }
+
+    std::memcpy(target.imageHandles, data.imageHandles, sizeof(target.imageHandles));
+    target.width = data.width;
+    target.height = data.height;
+    target.upscaledWidth = data.upscaledWidth;
+    target.upscaledHeight = data.upscaledHeight;
+    return true;
 }
 
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
@@ -2332,44 +2572,21 @@ RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pC
 
     bool framebuffersChanged = target.width != width || target.height != height ||
                                target.upscaledWidth != upscaledWidth ||
-                               target.upscaledHeight != upscaledHeight;
+                               target.upscaledHeight != upscaledHeight ||
+                               target.splitReactiveTexture == nullptr;
 
     for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
     {
         framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
     }
 
-    if (framebuffersChanged)
+    const ComposeTargetFrameData targetData = {
+        imageHandles, imageViews, imageFormats, imageExtents,
+        width, height, upscaledWidth, upscaledHeight
+    };
+    if (framebuffersChanged && !RebuildTargetImages(target, frameIndex, targetData))
     {
-        // The engine re-created its framebuffers (a resize or an image-format change) or the
-        // resolution changed: the wraps and the sets over them are retired and rebuilt. Retiring
-        // first is safe even if the rebuild below fails - the next frame retries, and the compose is
-        // skipped until it succeeds.
-        ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
-        {
-            const std::string debugName = std::string("RhiRtComposePass ") +
-                                          ShFramebuffers_DebugNames[COMPOSE_IMAGES[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.engineTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.engineTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a compose pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return nullptr;
-            }
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
-        target.upscaledWidth = upscaledWidth;
-        target.upscaledHeight = upscaledHeight;
+        return nullptr;
     }
 
     if (!PrepareFramebufferSets(target) || !PrepareUniformSet(target, pUniformBuffer))
@@ -2466,6 +2683,7 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     dInputs.pFramebuffers = inputs.pFramebuffers;
     dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
     dInputs.pOccluderDepth = inputs.pOccluderDepth;
+    dInputs.pBaseReactiveMask = target.splitReactiveTexture.Get();
     dInputs.width = inputs.width;
     dInputs.height = inputs.height;
     dInputs.pUniformBuffer = inputs.pUniformBuffer;
@@ -2503,6 +2721,11 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_BLOOM_INPUT);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_DEPTH_WORLD);
     RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_SURFACE_POSITION);
+    if (target.splitReactiveTexture != nullptr)
+    {
+        inputs.pCommandList->setTextureState(
+            target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
     inputs.pCommandList->commitBarriers();
     distortionPass->Render(dInputs);
 }
@@ -2676,14 +2899,16 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     // so it either composites the raw ReSTIR signal into Q2_COLOR or anti-fireflies it into the
     // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
     nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
+    nvrhi::IBindingSet *const waterCausticsSet = GetWaterCausticsSetForFrame(inputs.frameIndex);
 
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
-    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSet },
+    RecordDispatch(pCommandList, adapterPipeline,
+                   { target.adapterSet, target.uniformSet, giComposeSet, waterCausticsSet },
                    groupsX, groupsY, 1);
 
     if (inputs.filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, inputs.timerSink);
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, waterCausticsSet, inputs.timerSink);
     }
     else
     {
@@ -2694,7 +2919,10 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
                    groupsX, groupsY, 1);
 
-    RecordSssBlur(pCommandList, target, groupsX, groupsY);
+    if (inputs.sssBlurEnabled)
+    {
+        RecordSssBlur(pCommandList, target, groupsX, groupsY);
+    }
 
     RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY);
 
@@ -2715,7 +2943,15 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     }
 
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OPTICAL);
-    RecordDispatch(pCommandList, prepareHdrPipeline, { target.prepareHdrSet, target.uniformSet },
+    if (inputs.glassBlurEnabled)
+    {
+        const uint32_t zeroIndirectArgs[4] = { 0u, groupsY, 1u, 0u };
+        pCommandList->writeBuffer(glassBlurIndirectBuffers[inputs.frameIndex],
+                                  zeroIndirectArgs, sizeof(zeroIndirectArgs), 0u);
+    }
+    RecordDispatch(pCommandList, prepareHdrPipeline,
+                   { target.prepareHdrSet, target.uniformSet,
+                     prepareHdrIndirectSets[inputs.frameIndex] },
                    groupsX, groupsY, 1);
 
     CaptureGiScreenRadianceIfActive(pCommandList, target, inputs.width, inputs.height);
@@ -2730,8 +2966,8 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
                                           nvrhi::AllSubresources,
                                           nvrhi::ResourceStates::UnorderedAccess);
             pCommandList->commitBarriers();
-            RecordDispatch(pCommandList, glassBlurPipeline, { target.glassBlurSet, target.uniformSet },
-                           groupsX, groupsY, 1, &axis, sizeof(axis));
+            RecordDispatchIndirect(pCommandList, glassBlurPipeline, { target.glassBlurSet, target.uniformSet },
+                                   glassBlurIndirectBuffers[inputs.frameIndex], 0u, &axis, sizeof(axis));
         }
     }
 
@@ -2838,12 +3074,13 @@ void RhiRtComposePass::RecordGradientDenoisePasses(nvrhi::ICommandList *pCommand
 void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                                             Target &target,
                                             const ComposeDispatchDims &dims,
-                                            nvrhi::IBindingSet *pGiComposeSet)
+                                            nvrhi::IBindingSet *pGiComposeSet,
+                                            nvrhi::IBindingSet *pWaterCausticsSet)
 {
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
         RecordDispatch(pCommandList, atrousPipelines[i],
-                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       { target.atrousSet, target.uniformSet, pGiComposeSet, pWaterCausticsSet },
                        dims.groupsX, dims.groupsY, 1);
 
         if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
@@ -2861,6 +3098,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                                            Target &target,
                                            const ComposeDispatchDims &dims,
                                            nvrhi::IBindingSet *pGiComposeSet,
+                                           nvrhi::IBindingSet *pWaterCausticsSet,
                                            const rhi::SubpassTimerSink &timerSink)
 {
     RecordGradientDenoisePasses(pCommandList, target, dims);
@@ -2889,7 +3127,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet);
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,
@@ -3028,6 +3266,16 @@ nvrhi::ITexture *RhiRtComposePass::GetUpscaledTexture(uint32_t frameIndex) const
     return targets[frameIndex].engineTextures[UPSCALED_IMAGE_SLOT].Get();
 }
 
+nvrhi::ITexture *RhiRtComposePass::GetSplitReactiveMaskTexture(uint32_t frameIndex) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+
+    return targets[frameIndex].splitReactiveTexture.Get();
+}
+
 void RhiRtComposePass::ReleaseTargets()
 {
     previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
@@ -3143,12 +3391,17 @@ void RhiRtComposePass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.splitReactiveTexture != nullptr)
+        {
+            frameContext->Retire(target.splitReactiveTexture);
+        }
     }
 
     for (nvrhi::TextureHandle &texture : target.engineTextures)
     {
         texture = nullptr;
     }
+    target.splitReactiveTexture = nullptr;
 
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
@@ -3327,9 +3580,8 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
 
     if (target.checkerboardSet == nullptr)
     {
-        target.checkerboardSet = CreateFramebufferSet(device, CHECKERBOARD_BINDINGS, CHECKERBOARD_BINDING_COUNT,
-                                                      target.engineTextures, nullptr,
-                                                      checkerboardFramebufferLayout);
+        target.checkerboardSet = CreateCheckerboardSet(
+            device, target.engineTextures, target.splitReactiveTexture.Get(), checkerboardFramebufferLayout);
 
         if (target.checkerboardSet == nullptr)
         {
@@ -3494,7 +3746,67 @@ bool RhiRtComposePass::CreateSssBlurResources()
         return false;
     }
 
+    return CreatePrepareHdrIndirectResources();
+}
+
+bool RhiRtComposePass::CreatePrepareHdrIndirectLayout()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
+
+    prepareHdrIndirectLayout = device->createBindingLayout(desc);
+    if (prepareHdrIndirectLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the prepare-HDR indirect binding layout");
+        return false;
+    }
+
     return true;
+}
+
+bool RhiRtComposePass::CreatePrepareHdrIndirectResources()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        nvrhi::BufferDesc bufDesc;
+        bufDesc.byteSize = 16u;
+        bufDesc.structStride = 4u;
+        bufDesc.canHaveUAVs = true;
+        bufDesc.isDrawIndirectArgs = true;
+        bufDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        bufDesc.keepInitialState = true;
+        bufDesc.debugName = "RhiRtComposePass glass blur indirect args " + std::to_string(i);
+
+        glassBlurIndirectBuffers[i] = rhi::createBuffer(device, bufDesc, bufDesc.debugName);
+        if (glassBlurIndirectBuffers[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the glass blur indirect args buffer");
+            return false;
+        }
+
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, glassBlurIndirectBuffers[i]));
+        prepareHdrIndirectSets[i] = device->createBindingSet(setDesc, prepareHdrIndirectLayout);
+        if (prepareHdrIndirectSets[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the prepare-HDR indirect binding set");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void RhiRtComposePass::ReleaseIndirectResources()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        prepareHdrIndirectSets[i] = nullptr;
+        glassBlurIndirectBuffers[i] = nullptr;
+    }
+    prepareHdrIndirectLayout = nullptr;
 }
 
 bool RhiRtComposePass::PrepareBlurSets(Target &target)
@@ -3587,6 +3899,33 @@ void RhiRtComposePass::RecordDispatch(nvrhi::ICommandList *pCommandList,
     }
 
     pCommandList->dispatch(groupsX, groupsY, groupsZ);
+}
+
+void RhiRtComposePass::RecordDispatchIndirect(nvrhi::ICommandList *pCommandList,
+                                              nvrhi::IComputePipeline *pPipeline,
+                                              std::initializer_list<nvrhi::IBindingSet *> sets,
+                                              nvrhi::IBuffer *pIndirectBuffer,
+                                              uint64_t offsetBytes,
+                                              const uint32_t *pPushConstant,
+                                              uint32_t pushConstantSize)
+{
+    nvrhi::ComputeState state;
+    state.setPipeline(pPipeline);
+    state.setIndirectParams(pIndirectBuffer);
+
+    for (nvrhi::IBindingSet *pSet : sets)
+    {
+        state.addBindingSet(pSet);
+    }
+
+    pCommandList->setComputeState(state);
+
+    if (pPushConstant != nullptr)
+    {
+        pCommandList->setPushConstants(pPushConstant, pushConstantSize);
+    }
+
+    pCommandList->dispatchIndirect(static_cast<uint32_t>(offsetBytes));
 }
 
 bool RhiRtComposePass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

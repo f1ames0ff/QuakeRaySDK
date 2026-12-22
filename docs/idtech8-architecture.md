@@ -10,7 +10,7 @@ Quake BSP hosts.
 1. **Cascaded GPU Light Grid (`LightGrid.{h,cpp}`, `CmBuildLightGrid.comp.hlsl`, `Q2LightGrid.hlsli`)**
    - 8 nested spatial cascades (base span 32 m, cell size 2 m, camera snap 16 m, `16x16x16` per cascade = 32,768 cells).
    - Stores up to **128 light IDs per cell** (16 MiB) using `4x4x4` groupshared culling with exact **15-axis SAT oriented bounding box culling (`ShLightGridObb`)** and directional masks, plus a **streaming per-cell tail reservoir** (`{tailLightIndex, tailWeightSum}` at Set 6 binding 23, 256 KiB) for candidates beyond the top-128 heap.
-   - `LightManager` populates `ShLightGridSource` directly from frame-uploaded local lights in metric coordinates whenever `lightGridEnabled != 0` — clusterless hosts receive the full GPU grid automatically, while hosts uploading `qrUploadClusterLightSources` or `qrSetLightGridReachOverrides` apply custom reach refinement on top.
+   - `LightManager` populates `ShLightGridSource` directly from frame-uploaded local lights in metric coordinates whenever `lightGridEnabled != 0` — clusterless hosts receive the full GPU grid automatically, while hosts calling `qrSetLightGridReachOverrides` apply custom reach refinement on top.
    - CPU oracle `LightGrid::Build` is evaluated lazily only when `qrGetLightGridStats` or `qrGetLightGridList` is called.
 
 2. **Direct ReSTIR (`RestirReservoir.h`, `Restir.hlsli`, `RestirSampling.hlsli`)**

@@ -197,9 +197,11 @@ float q2SunBounceAttenuation(float hitDistance, float sunBounceRange)
 #define SECOND_BOUNCE_MIP_BIAS 32.0
 
 Surface traceBounce(const float3 originPosition, float originRoughness, uint originInstCustomIndex,
-                    const float3 bounceDir, float bounceMipBias, out float3 outStainEmis)
+                    const float3 bounceDir, float bounceMipBias, out float3 outStainEmis,
+                    out bool outHitMoved)
 {
     outStainEmis = (float3)0.0;
+    outHitMoved = false;
     const ShPayload p = traceIndirectRay( originInstCustomIndex, originPosition, bounceDir );
     rayStatsAdd( RAY_STATS_CATEGORY_INDIRECT, 1 );
 
@@ -212,6 +214,20 @@ Surface traceBounce(const float3 originPosition, float originRoughness, uint ori
     }
 
     ShHitInfo h = getHitInfoBounce( p, originPosition, originRoughness, bounceMipBias );
+    int instanceId, instCustomIndex, localGeomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex( p.instIdAndIndex, instanceId, instCustomIndex );
+    unpackGeometryAndPrimitiveIndex( p.geomAndPrimIndex, localGeomIndex, primIndex );
+    const bool isMovingHit =
+        ( ( instCustomIndex & ( INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC | INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER ) ) != 0 ) ||
+        ( ( h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE ) != 0u );
+    if ( isMovingHit )
+    {
+        const int globalGeomIndex = getGeometryIndex( instanceId, instCustomIndex, localGeomIndex );
+        const float3 baryCoords = float3( 1.0 - p.baryCoords.x - p.baryCoords.y, p.baryCoords.x, p.baryCoords.y );
+        const float3 prevPos = mul( getOnlyPrevPositions( globalGeomIndex, instCustomIndex, primIndex ), baryCoords );
+        const float3 hitDelta = prevPos - h.hitPosition;
+        outHitMoved = dot( hitDelta, hitDelta ) > 1e-6;
+    }
     applySurfaceStainForPayload( p, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags,
                                  float(SURFACE_STAIN_MIP_COUNT - 1u), (globalUniform.surfaceStainWetReflections != 0u),
                                  h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, outStainEmis );
@@ -246,9 +262,10 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
                                   float oneOverPdf)
 {
     float3 secondStainEmis;
+    bool secondHitMoved = false;
     const Surface hitSurf = traceBounce(
         surf.position + surf.normalGeom * 2.5e-4,
-        surf.roughness, surf.instCustomIndex, bounceDir, SECOND_BOUNCE_MIP_BIAS, secondStainEmis );
+        surf.roughness, surf.instCustomIndex, bounceDir, SECOND_BOUNCE_MIP_BIAS, secondStainEmis, secondHitMoved );
 
     const float bounceBrdf = evalBRDFLambertian( 1.0 ) * max( dot( surf.normal, bounceDir ), 0.0 );
 
@@ -532,9 +549,10 @@ void main()
     }
 
     float3 firstStainEmis;
+    bool firstHitMoved = false;
     const Surface hitSurf = traceBounce(
         surf.position + surf.normalGeom * 2.5e-4,
-        surf.roughness, surf.instCustomIndex, bounceDir, FIRST_BOUNCE_MIP_BIAS, firstStainEmis );
+        surf.roughness, surf.instCustomIndex, bounceDir, FIRST_BOUNCE_MIP_BIAS, firstStainEmis, firstHitMoved );
 
     float3 hitPos;
     float3 hitRadiance;
@@ -1023,7 +1041,7 @@ void main()
         if ( ( indirLum > 1e-5 && ( prevViewDir.w < 0.0 || getLuminance( direct ) < indirLum ) ) ||
              ( surf.roughness <= 0.025 && prevViewDir.w < 0.0 ) )
         {
-            const float hitDist = clamp( length( hitPos - surf.position ), 0.0, Q2_MAX_VIEW_DIR_HIT_DIST );
+            const float hitDist = firstHitMoved ? 0.0 : clamp( length( hitPos - surf.position ), 0.0, Q2_MAX_VIEW_DIR_HIT_DIST );
             framebufViewDirection[pix] = float4( -surf.toViewerDir, hitDist );
         }
 

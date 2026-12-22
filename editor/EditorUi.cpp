@@ -208,6 +208,31 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
 
     EditorGuiSetIconFontLoaded(LoadEditorIconFont(io, fontPath, iconFontPath));
 
+    if (!UploadFontAtlasMaterial(instance, error))
+    {
+        ImGui::DestroyContext();
+        EditorGuiSetIconFontLoaded(false);
+        return false;
+    }
+
+    if (m_window != nullptr)
+    {
+        m_window->GetCursorPosition(m_mouseX, m_mouseY);
+    }
+
+    m_ready = true;
+    return true;
+}
+
+bool EditorUi::UploadFontAtlasMaterial(QrInstance instance, std::string &error)
+{
+    if (instance == nullptr)
+    {
+        error = "renderer instance is null";
+        return false;
+    }
+
+    ImGuiIO &io = ImGui::GetIO();
     unsigned char *pixels = nullptr;
     int width = 0;
     int height = 0;
@@ -216,7 +241,6 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
     if (pixels == nullptr || width <= 0 || height <= 0)
     {
         error = "ImGui font atlas is empty";
-        ImGui::DestroyContext();
         return false;
     }
 
@@ -227,24 +251,51 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
     info.addressModeU = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     info.addressModeV = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
-    const QrResult result = qrCreateMaterial(m_instance, &info, &m_fontMaterial);
-
+    const QrResult result = qrCreateMaterial(instance, &info, &m_fontMaterial);
     if (result != QR_SUCCESS)
     {
         error = std::string("font atlas material: ") + qrGetResultDescription(result);
-        ImGui::DestroyContext();
+        m_fontMaterial = QR_NO_MATERIAL;
         return false;
     }
 
+    m_instance = instance;
     io.Fonts->SetTexID(ImTextureID(uintptr_t(m_fontMaterial)));
+    return true;
+}
 
-    if (m_window != nullptr)
+void EditorUi::ReleaseGpuResources()
+{
+    if (!m_ready)
     {
-        m_window->GetCursorPosition(m_mouseX, m_mouseY);
+        return;
     }
 
-    m_ready = true;
-    return true;
+    if (m_fontMaterial != QR_NO_MATERIAL && m_instance != nullptr)
+    {
+        qrDestroyMaterial(m_instance, m_fontMaterial);
+    }
+
+    m_fontMaterial = QR_NO_MATERIAL;
+    m_instance = nullptr;
+    ImGui::GetIO().Fonts->SetTexID(ImTextureID(0));
+}
+
+bool EditorUi::RecreateGpuResources(QrInstance instance, std::string &error)
+{
+    if (!m_ready)
+    {
+        error = "editor UI is not initialized";
+        return false;
+    }
+
+    if (m_fontMaterial != QR_NO_MATERIAL && m_instance != nullptr)
+    {
+        qrDestroyMaterial(m_instance, m_fontMaterial);
+        m_fontMaterial = QR_NO_MATERIAL;
+    }
+
+    return UploadFontAtlasMaterial(instance, error);
 }
 
 void EditorUi::Shutdown()
@@ -262,6 +313,7 @@ void EditorUi::Shutdown()
 
     ImGui::DestroyContext();
     EditorGuiSetIconFontLoaded(false);
+    m_pendingPopupCloseCount = 0;
     m_ready = false;
 }
 
@@ -296,6 +348,23 @@ bool EditorUi::WantsTextInput() const
 
     const ImGuiIO &io = ImGui::GetIO();
     return io.WantTextInput;
+}
+
+bool EditorUi::HasOpenPopup() const
+{
+    return m_ready && GImGui != nullptr &&
+           int(m_pendingPopupCloseCount) < GImGui->OpenPopupStack.Size;
+}
+
+bool EditorUi::RequestCloseTopPopup()
+{
+    if (!HasOpenPopup())
+    {
+        return false;
+    }
+
+    ++m_pendingPopupCloseCount;
+    return true;
 }
 
 void EditorUi::SetCursorVisible(bool visible)
@@ -465,9 +534,63 @@ void EditorUi::BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t cli
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     io.DeltaTime = deltaSeconds > 0.0f ? deltaSeconds : 1.0f / 60.0f;
     ImGui::NewFrame();
+
+    while (m_pendingPopupCloseCount > 0 && GImGui != nullptr && GImGui->OpenPopupStack.Size > 0)
+    {
+        ImGui::ClosePopupToLevel(GImGui->OpenPopupStack.Size - 1, true);
+        --m_pendingPopupCloseCount;
+    }
+    m_pendingPopupCloseCount = 0;
 }
 
-bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight)
+namespace
+{
+
+void CopyImGuiDrawListVertices(const ImDrawList &drawList, std::vector<QrVertex> &vertices)
+{
+    vertices.resize(size_t(drawList.VtxBuffer.Size));
+    for (int i = 0; i < drawList.VtxBuffer.Size; i++)
+    {
+        const ImDrawVert &source = drawList.VtxBuffer[i];
+        QrVertex &vertex = vertices[size_t(i)];
+
+        vertex = QrVertex();
+        vertex.position[0] = source.pos.x;
+        vertex.position[1] = source.pos.y;
+        vertex.position[2] = 0.0f;
+        vertex.normal[2] = 1.0f;
+        vertex.texCoord[0] = source.uv.x;
+        vertex.texCoord[1] = source.uv.y;
+        vertex.packedColor = source.col;
+    }
+}
+
+bool ComputeImGuiCommandScissor(const ImVec4 &clipRect, float width, float height,
+                                QrRect2D &outScissor)
+{
+    const float clipLeft = std::clamp(float(clipRect.x), 0.0f, width);
+    const float clipTop = std::clamp(float(clipRect.y), 0.0f, height);
+    const float clipRight = std::clamp(float(clipRect.z), 0.0f, width);
+    const float clipBottom = std::clamp(float(clipRect.w), 0.0f, height);
+
+    const int32_t left = int32_t(std::floor(clipLeft));
+    const int32_t top = int32_t(std::floor(clipTop));
+    const uint32_t scissorWidth = uint32_t(std::max(0.0f, std::ceil(clipRight) - float(left)));
+    const uint32_t scissorHeight = uint32_t(std::max(0.0f, std::ceil(clipBottom) - float(top)));
+
+    if (scissorWidth == 0 || scissorHeight == 0)
+    {
+        return false;
+    }
+
+    outScissor = { left, top, scissorWidth, scissorHeight };
+    return true;
+}
+
+} // namespace
+
+bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight,
+                        bool submitToRenderer)
 {
     if (!m_ready || instance == nullptr || clientWidth == 0 || clientHeight == 0)
     {
@@ -475,6 +598,10 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
     }
 
     ImGui::Render();
+    if (!submitToRenderer)
+    {
+        return true;
+    }
 
     ImDrawData *drawData = ImGui::GetDrawData();
 
@@ -510,23 +637,7 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
     for (int listIndex = 0; listIndex < drawData->CmdListsCount; listIndex++)
     {
         const ImDrawList *drawList = drawData->CmdLists[listIndex];
-
-        m_vertices.resize(size_t(drawList->VtxBuffer.Size));
-
-        for (int i = 0; i < drawList->VtxBuffer.Size; i++)
-        {
-            const ImDrawVert &source = drawList->VtxBuffer[i];
-            QrVertex &vertex = m_vertices[size_t(i)];
-
-            vertex = QrVertex();
-            vertex.position[0] = source.pos.x;
-            vertex.position[1] = source.pos.y;
-            vertex.position[2] = 0.0f;
-            vertex.normal[2] = 1.0f;
-            vertex.texCoord[0] = source.uv.x;
-            vertex.texCoord[1] = source.uv.y;
-            vertex.packedColor = source.col;
-        }
+        CopyImGuiDrawListVertices(*drawList, m_vertices);
 
         for (const ImDrawCmd &command : drawList->CmdBuffer)
         {
@@ -535,17 +646,8 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
                 continue;
             }
 
-            const float clipLeft = std::clamp(float(command.ClipRect.x), 0.0f, width);
-            const float clipTop = std::clamp(float(command.ClipRect.y), 0.0f, height);
-            const float clipRight = std::clamp(float(command.ClipRect.z), 0.0f, width);
-            const float clipBottom = std::clamp(float(command.ClipRect.w), 0.0f, height);
-
-            const int32_t left = int32_t(std::floor(clipLeft));
-            const int32_t top = int32_t(std::floor(clipTop));
-            const uint32_t scissorWidth = uint32_t(std::max(0.0f, std::ceil(clipRight) - float(left)));
-            const uint32_t scissorHeight = uint32_t(std::max(0.0f, std::ceil(clipBottom) - float(top)));
-
-            if (scissorWidth == 0 || scissorHeight == 0)
+            QrRect2D scissor = {};
+            if (!ComputeImGuiCommandScissor(command.ClipRect, width, height, scissor))
             {
                 continue;
             }
@@ -575,7 +677,7 @@ bool EditorUi::EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clie
             upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
             upload.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
             upload.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-            upload.scissor = { left, top, scissorWidth, scissorHeight };
+            upload.scissor = scissor;
 
             qrUploadRasterizedGeometry(instance, &upload, projection, &viewport);
         }

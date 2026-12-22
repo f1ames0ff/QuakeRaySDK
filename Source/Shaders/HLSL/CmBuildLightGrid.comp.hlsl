@@ -27,7 +27,11 @@
 #define LIGHT_GRID_BIT_WORDS (Q2_LIGHT_GRID_SOURCE_CAPACITY / 32)
 #define LIGHT_GRID_ACTIVE_MASK_WORDS ((LIGHT_GRID_BIT_WORDS + 31) / 32)
 
+// 17,936 B LDS for 32 threads (1 Wave32): transposed per-cell heap avoids 512 B private array spills.
+groupshared uint s_heap[Q2_LIGHT_GRID_MAX_IDS_PER_CELL][32];
 groupshared uint s_lightBits[LIGHT_GRID_BIT_WORDS];
+groupshared uint s_needsObbBits[LIGHT_GRID_BIT_WORDS];
+groupshared uint s_needsDirBits[LIGHT_GRID_BIT_WORDS];
 groupshared uint s_activeWordMask[LIGHT_GRID_ACTIVE_MASK_WORDS];
 
 float3 q2DecodeGridDir(const uint pad)
@@ -162,6 +166,7 @@ float q2UnpackGridScore(const uint packed)
 // The per-cell candidate test and score shared by the fast-list pass and the tail-pool pass, so
 // both see exactly the same candidate set and the same packed entries.
 bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float halfCell, const float cellScale,
+                         const bool checkDir, const bool checkObb,
                          out uint outEntry, out float outScore, out uint outCandId)
 {
     outEntry = 0u;
@@ -178,8 +183,11 @@ bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float hal
     }
 
     const float3 cellHalfVec = (float3)halfCell;
-    if (q2GridDirectionalCull(source, center, cellHalfVec, influence) ||
-        q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
+    if (checkDir && q2GridDirectionalCull(source, center, cellHalfVec, influence))
+    {
+        return false;
+    }
+    if (checkObb && q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
     {
         return false;
     }
@@ -208,7 +216,8 @@ uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapM
 {
     outPoolBase = 0u;
     outTotal = 0.0;
-    if (tailCount == 0u || tailCount > 3968u)
+    if (tailCount == 0u || tailCount > 3968u ||
+        gridIds[uint(Q2_LIGHT_GRID_TAIL_POOL_BASE)] >= uint(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY))
     {
         return 0u;
     }
@@ -221,6 +230,7 @@ uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapM
     }
 
     const uint first = uint(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4u + 2u * poolBase;
+    const float3 cellHalfVec = (float3)halfCell;
     uint written = 0u;
     float prefix = 0.0;
     for (uint maskIdx = 0u; maskIdx < uint(LIGHT_GRID_ACTIVE_MASK_WORDS); maskIdx++)
@@ -232,16 +242,44 @@ uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapM
             activeMask &= activeMask - 1u;
             const uint wordIdx = (maskIdx << 5u) | wordBit;
             uint bits = s_lightBits[wordIdx];
+            const uint dirBits = s_needsDirBits[wordIdx];
+            const uint obbBits = s_needsObbBits[wordIdx];
             while (bits != 0u)
             {
                 const uint bit = firstbitlow(bits);
+                const uint bitMask = 1u << bit;
                 bits &= bits - 1u;
-                uint entry;
-                float score;
-                uint candId;
-                // Kept fast entries are exactly the heapCount largest packed entries.
-                if (!q2EvalGridCandidate((wordIdx << 5u) | bit, center, halfCell, cellScale, entry, score, candId) ||
-                    entry >= heapMin || written >= tailCount)
+                const uint srcIdx = (wordIdx << 5u) | bit;
+
+                const ShLightGridSource source = gridSources[srcIdx];
+                const float influence = source.originReach.w + source.radius + 0.8;
+                const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
+                const float dist2 = dot(delta, delta);
+                if (dist2 > influence * influence)
+                {
+                    continue;
+                }
+
+                const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
+                const float weight = source.power > 0.0 ? source.power : 1.0;
+                const float score = weight / (dist2 + scale);
+                if (!(score > 0.0) || !isfinite(score))
+                {
+                    continue;
+                }
+
+                const uint candId = source.lightIndex & 0xFFFFu;
+                const uint entry = q2PackGridEntry(score, candId);
+                // Fast-reject top-K kept entries (and excess entries) before OBB/directional tests.
+                if (entry >= heapMin || written >= tailCount)
+                {
+                    continue;
+                }
+                if ((dirBits & bitMask) != 0u && q2GridDirectionalCull(source, center, cellHalfVec, influence))
+                {
+                    continue;
+                }
+                if ((obbBits & bitMask) != 0u && q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
                 {
                     continue;
                 }
@@ -290,19 +328,19 @@ void q2StreamTailCandidate(const uint candIndex, const float candScore, const ui
     }
 }
 
-// Dispatched as (4, 4, 32): 4x4x4 compact 3D cell cubes per workgroup across 8 cascades
-// (cascade = groupId.z / 4, tileZ = groupId.z % 4, tileX = groupId.x, tileY = groupId.y).
-[numthreads(4, 4, 4)]
+// Dispatched as (4, 4, 64): 4x4x2 compact 3D cell bricks (32 threads = 1 Wave32) across 8 cascades
+// (cascade = groupId.z / 8, tileZ = groupId.z % 8, tileX = groupId.x, tileY = groupId.y).
+[numthreads(4, 4, 2)]
 void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
-    const uint cascade = groupId.z >> 2u;
-    const uint tileZ   = groupId.z & 3u;
+    const uint cascade = groupId.z >> 3u;
+    const uint tileZ   = groupId.z & 7u;
     const uint tileX   = groupId.x;
     const uint tileY   = groupId.y;
 
     const uint x = (tileX << 2u) + groupThreadId.x;
     const uint y = (tileY << 2u) + groupThreadId.y;
-    const uint z = (tileZ << 2u) + groupThreadId.z;
+    const uint z = (tileZ << 1u) + groupThreadId.z;
 
     const uint cellsPerCascade = uint(Q2_LIGHT_GRID_CELLS) / uint(Q2_LIGHT_GRID_CASCADES);
     const uint cell = cascade * cellsPerCascade +
@@ -312,6 +350,11 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         groupIndex < uint(Q2_LIGHT_GRID_HEADER_WORDS))
     {
         gridOffsets[groupIndex] = gridHeader[groupIndex];
+    }
+    if (groupId.x == 0u && groupId.y == 0u && groupId.z == 0u &&
+        groupIndex + 32u < uint(Q2_LIGHT_GRID_HEADER_WORDS))
+    {
+        gridOffsets[groupIndex + 32u] = gridHeader[groupIndex + 32u];
     }
 
     if (cell >= uint(Q2_LIGHT_GRID_CELLS))
@@ -356,18 +399,16 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     const float3 center = origin + (float3(x, y, z) + 0.5) * cellSize;
     const float halfCell = cellSize * 0.5;
 
-    // All 64 threads of a workgroup form one compact 4 x 4 x 4 cell cube within one cascade.
-    const float3 brickCenter = origin + (float3(tileX * 4u, tileY * 4u, tileZ * 4u) + 2.0) * cellSize;
-    const float3 brickHalf = (float3)(2.0 * cellSize);
+    // All 32 threads of a workgroup form one compact 4 x 4 x 2 cell brick within one cascade.
+    const float3 brickCenter = origin + (float3(tileX * 4u, tileY * 4u, tileZ * 2u) + float3(2.0, 2.0, 1.0)) * cellSize;
+    const float3 brickHalf = float3(2.0, 2.0, 1.0) * cellSize;
 
     const uint activeWords = (sourceCount + 31u) >> 5u;
-    if (groupIndex < activeWords)
+    for (uint w = groupIndex; w < activeWords; w += 32u)
     {
-        s_lightBits[groupIndex] = 0u;
-    }
-    if (groupIndex + 64u < activeWords)
-    {
-        s_lightBits[groupIndex + 64u] = 0u;
+        s_lightBits[w] = 0u;
+        s_needsObbBits[w] = 0u;
+        s_needsDirBits[w] = 0u;
     }
     if (groupIndex < uint(LIGHT_GRID_ACTIVE_MASK_WORDS))
     {
@@ -376,7 +417,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     GroupMemoryBarrierWithGroupSync();
 
     const uint cascadeBit = 1u << cascade;
-    for (uint srcIdx = groupIndex; srcIdx < sourceCount; srcIdx += 64u)
+    for (uint srcIdx = groupIndex; srcIdx < sourceCount; srcIdx += 32u)
     {
         const ShLightGridSource source = gridSources[srcIdx];
         if ((source.pad & cascadeBit) == 0u || source.lightIndex >= uint(LIGHT_INDEX_NONE))
@@ -391,20 +432,64 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
             continue;
         }
 
-        if (q2GridDirectionalCull(source, brickCenter, brickHalf, influence) ||
-            q2GridObbCull(gridObbs[srcIdx], brickCenter, brickHalf))
+        bool needsDir = false;
+        const uint coneByte = source.pad >> 24u;
+        if (coneByte != 0u)
         {
-            continue;
+            if (q2GridDirectionalCull(source, brickCenter, brickHalf, influence))
+            {
+                continue;
+            }
+            if (coneByte > 1u)
+            {
+                needsDir = true;
+            }
+            else
+            {
+                const float3 dir = q2DecodeGridDir(source.pad);
+                const float3 toBrick = brickCenter - source.originReach.xyz;
+                const float minForward = dot(toBrick, dir) - dot(abs(dir), brickHalf);
+                const float planeSlack = 0.06 + 0.02 * influence;
+                needsDir = (minForward < -planeSlack);
+            }
+        }
+
+        bool needsObb = false;
+        const ShLightGridObb obb = gridObbs[srcIdx];
+        if (obb.centerFlags.w > 0.5)
+        {
+            if (q2GridObbCull(obb, brickCenter, brickHalf))
+            {
+                continue;
+            }
+            const float3 dBrick = brickCenter - obb.centerFlags.xyz;
+            const float3 u0 = obb.axisXExtent.xyz;
+            const float3 u1 = obb.axisYExtent.xyz;
+            const float3 u2 = obb.axisZExtent.xyz;
+            const bool insideBrickObb =
+                (abs(dot(dBrick, u0)) + dot(brickHalf, abs(u0)) + 1.0e-3 <= obb.axisXExtent.w) &&
+                (abs(dot(dBrick, u1)) + dot(brickHalf, abs(u1)) + 1.0e-3 <= obb.axisYExtent.w) &&
+                (abs(dot(dBrick, u2)) + dot(brickHalf, abs(u2)) + 1.0e-3 <= obb.axisZExtent.w);
+            needsObb = !insideBrickObb;
         }
 
         const uint wordIdx = srcIdx >> 5u;
-        InterlockedOr(s_lightBits[wordIdx], 1u << (srcIdx & 31u));
+        const uint bitMask = 1u << (srcIdx & 31u);
+        InterlockedOr(s_lightBits[wordIdx], bitMask);
         InterlockedOr(s_activeWordMask[wordIdx >> 5u], 1u << (wordIdx & 31u));
+        if (needsDir)
+        {
+            InterlockedOr(s_needsDirBits[wordIdx], bitMask);
+        }
+        if (needsObb)
+        {
+            InterlockedOr(s_needsObbBits[wordIdx], bitMask);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint bestPacked[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
     uint heapCount = 0u;
+    uint heapMin = 0u;
 
     uint  tailCount = 0u;
     float tailWeightSum = 0.0;
@@ -422,50 +507,60 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
             activeMask &= activeMask - 1u;
             const uint wordIdx = (maskIdx << 5u) | wordBit;
             uint bits = s_lightBits[wordIdx];
+            const uint dirBits = s_needsDirBits[wordIdx];
+            const uint obbBits = s_needsObbBits[wordIdx];
 
             while (bits != 0u)
             {
                 const uint bit = firstbitlow(bits);
+                const uint bitMask = 1u << bit;
                 bits &= bits - 1u;
                 const uint srcIdx = (wordIdx << 5u) | bit;
                 uint entry;
                 float score;
                 uint candId;
-                if (!q2EvalGridCandidate(srcIdx, center, halfCell, cellScale, entry, score, candId))
+                if (!q2EvalGridCandidate(srcIdx, center, halfCell, cellScale,
+                                         (dirBits & bitMask) != 0u, (obbBits & bitMask) != 0u,
+                                         entry, score, candId))
                 {
                     continue;
                 }
 
                 if (heapCount < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                 {
-                    bestPacked[heapCount] = entry;
+                    s_heap[heapCount][groupIndex] = entry;
                     uint idx = heapCount;
                     heapCount++;
 
                     while (idx > 0u)
                     {
                         const uint parent = (idx - 1u) >> 1u;
-                        if (bestPacked[parent] <= bestPacked[idx])
+                        const uint parentVal = s_heap[parent][groupIndex];
+                        const uint curVal = s_heap[idx][groupIndex];
+                        if (parentVal <= curVal)
                         {
                             break;
                         }
-                        const uint swapVal = bestPacked[parent];
-                        bestPacked[parent] = bestPacked[idx];
-                        bestPacked[idx] = swapVal;
+                        s_heap[parent][groupIndex] = curVal;
+                        s_heap[idx][groupIndex] = parentVal;
                         idx = parent;
                     }
+                    if (heapCount == uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
+                    {
+                        heapMin = s_heap[0][groupIndex];
+                    }
                 }
-                else if (entry <= bestPacked[0])
+                else if (entry <= heapMin)
                 {
                     q2StreamTailCandidate(candId, score, cell, frameSeed, tailCount, tailWeightSum,
                                           tailSelectedIndex, tailSelectedScore);
                 }
                 else
                 {
-                    const uint evicted = bestPacked[0];
+                    const uint evicted = heapMin;
                     q2StreamTailCandidate(evicted & 0xFFFFu, q2UnpackGridScore(evicted), cell, frameSeed,
                                           tailCount, tailWeightSum, tailSelectedIndex, tailSelectedScore);
-                    bestPacked[0] = entry;
+                    s_heap[0][groupIndex] = entry;
 
                     uint root = 0u;
                     for (;;)
@@ -476,21 +571,28 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                             break;
                         }
 
-                        if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL) && bestPacked[child + 1u] < bestPacked[child])
+                        uint childVal = s_heap[child][groupIndex];
+                        if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                         {
-                            child++;
+                            const uint rightVal = s_heap[child + 1u][groupIndex];
+                            if (rightVal < childVal)
+                            {
+                                child++;
+                                childVal = rightVal;
+                            }
                         }
 
-                        if (bestPacked[child] >= bestPacked[root])
+                        const uint rootVal = s_heap[root][groupIndex];
+                        if (childVal >= rootVal)
                         {
                             break;
                         }
 
-                        const uint swapVal = bestPacked[root];
-                        bestPacked[root] = bestPacked[child];
-                        bestPacked[child] = swapVal;
+                        s_heap[root][groupIndex] = childVal;
+                        s_heap[child][groupIndex] = rootVal;
                         root = child;
                     }
+                    heapMin = s_heap[0][groupIndex];
                 }
             }
         }
@@ -507,11 +609,11 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     // smoke, and top-K importance sampling) see the strongest cell lights in slots 0..K-1.
     for (uint sortEnd = heapCount; sortEnd > 1u; sortEnd--)
     {
-        const uint minVal = bestPacked[0];
-        bestPacked[0] = bestPacked[sortEnd - 1u];
-        bestPacked[sortEnd - 1u] = minVal;
-
         const uint heapLimit = sortEnd - 1u;
+        const uint minVal = s_heap[0][groupIndex];
+        s_heap[0][groupIndex] = s_heap[heapLimit][groupIndex];
+        s_heap[heapLimit][groupIndex] = minVal;
+
         uint root = 0u;
         for (;;)
         {
@@ -520,17 +622,23 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
             {
                 break;
             }
-            if (child + 1u < heapLimit && bestPacked[child + 1u] < bestPacked[child])
+            uint childVal = s_heap[child][groupIndex];
+            if (child + 1u < heapLimit)
             {
-                child++;
+                const uint rightVal = s_heap[child + 1u][groupIndex];
+                if (rightVal < childVal)
+                {
+                    child++;
+                    childVal = rightVal;
+                }
             }
-            if (bestPacked[child] >= bestPacked[root])
+            const uint rootVal = s_heap[root][groupIndex];
+            if (childVal >= rootVal)
             {
                 break;
             }
-            const uint swapVal = bestPacked[root];
-            bestPacked[root] = bestPacked[child];
-            bestPacked[child] = swapVal;
+            s_heap[root][groupIndex] = childVal;
+            s_heap[child][groupIndex] = rootVal;
             root = child;
         }
     }
@@ -538,7 +646,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     float fastMassSum = 0.0;
     for (uint i = 0u; i < heapCount; i++)
     {
-        fastMassSum += q2UnpackGridScore(bestPacked[i]);
+        fastMassSum += q2UnpackGridScore(s_heap[i][groupIndex]);
     }
 
     const uint cdfBudget = (heapCount > 0u && heapCount <= 16383u) ? (16383u - heapCount) : 0u;
@@ -549,7 +657,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
     for (uint i = 0u; i < heapCount; i++)
     {
-        const uint packed = bestPacked[i];
+        const uint packed = s_heap[i][groupIndex];
         const float score = q2UnpackGridScore(packed);
         accumScore += score;
 
@@ -578,10 +686,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         tail.packedIndexAndBeta = (tailSelectedIndex & 0xFFFFu) | (qBeta << 16u);
         tail.tailInvProb = tailWeightSum / tailSelectedScore;
 
-        // bestPacked is sorted descending: its last kept entry is the smallest one.
+        // s_heap is sorted descending: its last kept entry is the smallest one.
         uint poolBase;
         float poolTotal;
-        const uint poolCount = q2WriteGridTailPool(cell, tailCount, bestPacked[heapCount - 1u], center,
+        const uint poolCount = q2WriteGridTailPool(cell, tailCount, s_heap[heapCount - 1u][groupIndex], center,
                                                    halfCell, cellScale, poolBase, poolTotal);
         if (poolCount > 0u)
         {

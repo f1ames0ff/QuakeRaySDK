@@ -151,6 +151,8 @@ RhiDistortionPass::~RhiDistortionPass()
     linearSampler = nullptr;
     dummyOccluderDepthTexture = nullptr;
     dummyOccluderDepthInitialized = false;
+    dummyBaseReactiveTexture = nullptr;
+    dummyBaseReactiveInitialized = false;
     applyPipeline = nullptr;
     accumPipeline = nullptr;
     applyPassLayout = nullptr;
@@ -234,6 +236,24 @@ bool RhiDistortionPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
+    {
+        nvrhi::TextureDesc reactiveDesc;
+        reactiveDesc.dimension = nvrhi::TextureDimension::Texture2D;
+        reactiveDesc.format = nvrhi::Format::R8_UNORM;
+        reactiveDesc.width = 1;
+        reactiveDesc.height = 1;
+        reactiveDesc.mipLevels = 1;
+        reactiveDesc.isShaderResource = true;
+        reactiveDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        reactiveDesc.keepInitialState = true;
+        dummyBaseReactiveTexture = rhi::createTexture(device, reactiveDesc, "RhiDistortionPass dummy baseReactive");
+        if (dummyBaseReactiveTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create distortion pass dummy base reactive texture");
+            return false;
+        }
+    }
+
     created = true;
     return true;
 }
@@ -288,6 +308,7 @@ bool RhiDistortionPass::CreateLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(4));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(5));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(6));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(7));
         applyPassLayout = device->createBindingLayout(desc);
     }
 
@@ -534,6 +555,10 @@ bool RhiDistortionPass::EnsureTargetSizes(Target &target,
     target.hdrSourceNative = 0;
     target.occluderDepthPtr = nullptr;
     target.occluderDepthNative = 0;
+    target.baseReactivePtr = nullptr;
+    target.baseReactiveNative = 0;
+    target.baseReactivePtr = nullptr;
+    target.baseReactiveNative = 0;
 
     const std::string suffix = " frame " + std::to_string(frameIndex);
     target.distortionFieldTexture = CreateOwnedTexture2D(
@@ -672,6 +697,28 @@ nvrhi::ITexture *RhiDistortionPass::ResolveOccluderDepth(nvrhi::ICommandList *pC
     return dummyOccluderDepthTexture.Get();
 }
 
+nvrhi::ITexture *RhiDistortionPass::ResolveBaseReactive(nvrhi::ICommandList *pCommandList,
+                                                        nvrhi::ITexture *pRequested)
+{
+    if (pRequested != nullptr)
+    {
+        return pRequested;
+    }
+    if (dummyBaseReactiveTexture == nullptr)
+    {
+        return nullptr;
+    }
+    if (!dummyBaseReactiveInitialized && pCommandList != nullptr)
+    {
+        const uint8_t zero = 0u;
+        pCommandList->writeTexture(dummyBaseReactiveTexture, 0, 0, &zero, sizeof(zero));
+        pCommandList->setTextureState(dummyBaseReactiveTexture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        dummyBaseReactiveInitialized = true;
+    }
+    return dummyBaseReactiveTexture.Get();
+}
+
 bool RhiDistortionPass::EnsureAccumPassSet(Target &target,
                                              nvrhi::ITexture *pOccluderDepth,
                                              bool occluderChanged)
@@ -698,7 +745,8 @@ bool RhiDistortionPass::EnsureAccumPassSet(Target &target,
 bool RhiDistortionPass::EnsureApplyPassSet(Target &target,
                                              nvrhi::ITexture *pHdrSource,
                                              uint64_t hdrNative,
-                                             nvrhi::ITexture *pOccluderDepth)
+                                             nvrhi::ITexture *pOccluderDepth,
+                                             nvrhi::ITexture *pBaseReactive)
 {
     if (target.applyPassSet != nullptr && frameContext != nullptr)
     {
@@ -714,6 +762,7 @@ bool RhiDistortionPass::EnsureApplyPassSet(Target &target,
     desc.addItem(nvrhi::BindingSetItem::Texture_UAV(4, target.distortedHdrTexture));
     desc.addItem(nvrhi::BindingSetItem::Texture_UAV(5, target.reactiveMaskTexture));
     desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, pOccluderDepth));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, pBaseReactive));
     target.applyPassSet = device->createBindingSet(desc, applyPassLayout);
     if (target.applyPassSet == nullptr)
     {
@@ -729,7 +778,8 @@ bool RhiDistortionPass::PreparePassSets(Target &target, const RenderInputs &inpu
 {
     nvrhi::ITexture *const pHdrSource = inputs.pHdrSource;
     nvrhi::ITexture *const pOccluderDepth = ResolveOccluderDepth(inputs.pCommandList, inputs.pOccluderDepth);
-    if (pHdrSource == nullptr || pOccluderDepth == nullptr)
+    nvrhi::ITexture *const pBaseReactive = ResolveBaseReactive(inputs.pCommandList, inputs.pBaseReactiveMask);
+    if (pHdrSource == nullptr || pOccluderDepth == nullptr || pBaseReactive == nullptr)
     {
         return false;
     }
@@ -744,18 +794,26 @@ bool RhiDistortionPass::PreparePassSets(Target &target, const RenderInputs &inpu
         return false;
     }
 
+    const uint64_t baseReactiveNative =
+        pBaseReactive->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    const bool baseReactiveChanged =
+        target.baseReactivePtr != pBaseReactive || target.baseReactiveNative != baseReactiveNative;
+
     const uint64_t nativeHandle = pHdrSource->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
     const bool applyValid = target.applyPassSet != nullptr &&
                             target.hdrSourcePtr == pHdrSource &&
                             target.hdrSourceNative == nativeHandle &&
-                            !occluderChanged;
-    if (!applyValid && !EnsureApplyPassSet(target, pHdrSource, nativeHandle, pOccluderDepth))
+                            !occluderChanged &&
+                            !baseReactiveChanged;
+    if (!applyValid && !EnsureApplyPassSet(target, pHdrSource, nativeHandle, pOccluderDepth, pBaseReactive))
     {
         return false;
     }
 
     target.occluderDepthPtr = pOccluderDepth;
     target.occluderDepthNative = occluderNative;
+    target.baseReactivePtr = pBaseReactive;
+    target.baseReactiveNative = baseReactiveNative;
     return true;
 }
 
@@ -794,6 +852,11 @@ void RhiDistortionPass::RecordDispatches(const RenderInputs &inputs, Target &tar
                                     nvrhi::ResourceStates::UnorderedAccess);
     pCmd->beginTrackingTextureState(target.surfacePositionTexture, nvrhi::AllSubresources,
                                     nvrhi::ResourceStates::UnorderedAccess);
+    if (inputs.pBaseReactiveMask != nullptr && !inputs.pBaseReactiveMask->getDesc().keepInitialState)
+    {
+        pCmd->beginTrackingTextureState(inputs.pBaseReactiveMask, nvrhi::AllSubresources,
+                                        nvrhi::ResourceStates::UnorderedAccess);
+    }
 
     pCmd->setTextureState(target.distortionFieldTexture, nvrhi::AllSubresources,
                           nvrhi::ResourceStates::UnorderedAccess);
@@ -836,6 +899,11 @@ void RhiDistortionPass::RecordDispatches(const RenderInputs &inputs, Target &tar
                           nvrhi::ResourceStates::UnorderedAccess);
     pCmd->setTextureState(target.reactiveMaskTexture, nvrhi::AllSubresources,
                           nvrhi::ResourceStates::UnorderedAccess);
+    if (inputs.pBaseReactiveMask != nullptr)
+    {
+        pCmd->setTextureState(inputs.pBaseReactiveMask, nvrhi::AllSubresources,
+                              nvrhi::ResourceStates::UnorderedAccess);
+    }
     pCmd->commitBarriers();
 }
 
@@ -971,6 +1039,10 @@ void RhiDistortionPass::ClearTarget(Target &target)
     target.hdrSourceNative = 0;
     target.occluderDepthPtr = nullptr;
     target.occluderDepthNative = 0;
+    target.baseReactivePtr = nullptr;
+    target.baseReactiveNative = 0;
+    target.baseReactivePtr = nullptr;
+    target.baseReactiveNative = 0;
     target.depthWorldHandle = 0;
     target.surfacePositionHandle = 0;
     target.width = 0;

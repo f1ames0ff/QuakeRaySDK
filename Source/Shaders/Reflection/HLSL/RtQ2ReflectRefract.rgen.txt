@@ -41,6 +41,20 @@
 [1] offset 4 uint32
 [2] offset 8 uint32
 [3] offset 12 uint32
+=== block set 12 binding 5
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
+=== block set 12 binding 6
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
 === block set 13 binding 0
 
 [0] offset 0 array[](uint32) stride 4
@@ -270,6 +284,22 @@
 [20] offset 244 float32
 [21] offset 248 float32
 [22] offset 252 uint32
+=== block set 3 binding 6
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v2(float32)
+[3] offset 40 v2(float32)
+[4] offset 48 v2(float32)
+[5] offset 56 uint32
+[6] offset 60 uint32
+[7] offset 64 uint32
+[8] offset 68 uint32
+[9] offset 72 uint32
+[10] offset 76 uint32
+=== block set 3 binding 7
+
+[0] offset 0 array[](uint32) stride 4
 === block set 5 binding 0
 
 [0] offset 0 v3(float32)
@@ -418,6 +448,8 @@ declared
 declared
 === constant_id 0
 uint32 = 0
+=== constant_id 1
+uint32 = 1
 === descriptor set 0 binding 0
 accelerationstructure
 === descriptor set 0 binding 0: storage class
@@ -450,10 +482,6 @@ image:2D:0:0:0:2:Rgba16f
 UniformConstant
 === descriptor set 1 binding 13: storage class
 UniformConstant
-=== descriptor set 1 binding 160
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 160: storage class
-UniformConstant
 === descriptor set 1 binding 19
 image:2D:0:0:0:2:Rgba32f
 === descriptor set 1 binding 19: storage class
@@ -475,6 +503,10 @@ image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 238: storage class
 UniformConstant
 === descriptor set 1 binding 23: storage class
+UniformConstant
+=== descriptor set 1 binding 25
+image:2D:0:0:0:2:Rgba32ui
+=== descriptor set 1 binding 25: storage class
 UniformConstant
 === descriptor set 1 binding 26
 image:2D:0:0:0:2:Rgba16f
@@ -566,6 +598,14 @@ UniformConstant
 sampler
 === descriptor set 12 binding 4: storage class
 UniformConstant
+=== descriptor set 12 binding 5
+struct nonwritable
+=== descriptor set 12 binding 5: storage class
+StorageBuffer
+=== descriptor set 12 binding 6
+struct nonwritable
+=== descriptor set 12 binding 6: storage class
+StorageBuffer
 === descriptor set 13 binding 0
 struct nonwritable
 === descriptor set 13 binding 0: storage class
@@ -613,6 +653,14 @@ StorageBuffer
 === descriptor set 3 binding 4
 struct nonwritable
 === descriptor set 3 binding 4: storage class
+StorageBuffer
+=== descriptor set 3 binding 6
+struct nonwritable
+=== descriptor set 3 binding 6: storage class
+StorageBuffer
+=== descriptor set 3 binding 7
+struct nonwritable
+=== descriptor set 3 binding 7: storage class
 StorageBuffer
 === descriptor set 4 binding 0
 image:2D:0:0:0:1:Unknown

@@ -29,7 +29,10 @@
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "LightShafts.hlsli"
+#include "UnderwaterAtmosphere.hlsli"
 #include "Light.hlsli"
+#include "WaterMurkCommon.hlsli"
+#include "BRDF.hlsli"
 #include "CloudShadowWorld.hlsli"
 #include "Q2LightGrid.hlsli"
 #include "LightVolumeGpu.hlsli"
@@ -186,9 +189,9 @@ float3 volumeRayDirection(float2 cellUv)
     return normalize(farPoint.xyz - globalUniform.cameraPosition.xyz);
 }
 
-float3 volumeFroxelJitter(int3 cell)
+float3 volumeFroxelJitter(int3 cell, bool submergedMurkActive)
 {
-    if ((params.lightShaftCount == 0u && params.sunEnabled == 0u) ||
+    if ((params.lightShaftCount == 0u && params.sunEnabled == 0u && !submergedMurkActive) ||
         params.temporalEnabled == 0u || params.historyValid == 0u)
     {
         return float3(0.5, 0.5, 0.5);
@@ -237,7 +240,7 @@ float lightShaftVisibility(float3 origin, float3 target)
     ray.TMax = distance - 0.001;
 
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE,
-                         (globalUniform.rayCullMaskWorld_Shadow & ~(uint)INSTANCE_MASK_GLASS), ray);
+                         (globalUniform.rayCullMaskWorld_Shadow & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT)), ray);
 
     while (query.Proceed())
     {
@@ -287,6 +290,35 @@ float traceOpaqueWallDist(const float3 origin, const float3 dir, const float max
     rayDesc.TMax = maxDistance;
 
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, froxelShadowMask(), rayDesc);
+
+    while (query.Proceed())
+    {
+    }
+
+    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        return query.CommittedRayT();
+    }
+
+    return maxDistance + 1.0;
+}
+
+float traceLiquidExitDist(const float3 origin, const float3 dir, const float maxDistance)
+{
+    if (!(maxDistance > 0.01))
+    {
+        return maxDistance + 1.0;
+    }
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+
+    RayDesc rayDesc;
+    rayDesc.Origin = origin;
+    rayDesc.Direction = dir;
+    rayDesc.TMin = 0.01;
+    rayDesc.TMax = maxDistance;
+
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, uint(INSTANCE_MASK_REFRACT), rayDesc);
 
     while (query.Proceed())
     {
@@ -1168,6 +1200,8 @@ void accumulateFroxelSun(const float3 position, inout float sh[4][3], out float3
 // one stochastic pick proportional to luminance (weight sum / picked weight keeps the estimate
 // unbiased), which the fog's temporal accumulation integrates, so the fallback costs one ray.
 void accumulateFroxelGridLights(const float3 position, const bool singleSample, const uint rngSeed,
+                                const bool softenLiquidCones, const float liquidDepthFrac,
+                                const float liquidMurkSoftness,
                                 inout float sh[4][3])
 {
     const int gridCell = q2GetLightGridCell(position);
@@ -1193,8 +1227,16 @@ void accumulateFroxelGridLights(const float3 position, const bool singleSample, 
         }
 
         float memberPdf = 1.0;
-        const LightSample s = sampleLightNee(lightSources[li], position,
-                                             float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        LightSample s;
+        if (softenLiquidCones)
+        {
+            s = waterMurkSampleSoftLight(lightSources[li], position, float2(0.5, 0.5), float2(0.5, 0.5),
+                                         liquidDepthFrac, liquidMurkSoftness, memberPdf);
+        }
+        else
+        {
+            s = sampleLightNee(lightSources[li], position, float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        }
         const float3 lDiff = s.position - position;
         const float dist2 = dot(lDiff, lDiff);
         const float softCoreReg = dist2 / (dist2 + 0.25);
@@ -1298,7 +1340,7 @@ bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim,
 
     float3 sunE;
     accumulateFroxelSun(position, sh, sunE);
-    accumulateFroxelGridLights(position, false, 0u, sh);
+    accumulateFroxelGridLights(position, false, 0u, false, 0.0, 1.0, sh);
 
     for (uint band = 0u; band < 4u; band++)
     {
@@ -1356,6 +1398,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    const bool cameraSubmerged =
+        (globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
+         globalUniform.cameraMediaType == MEDIA_TYPE_ACID);
+    const float murkIntensity = isfinite(globalUniform.transparencyFroxelBlendParams.y)
+        ? clamp(globalUniform.transparencyFroxelBlendParams.y, 0.0, 2.0)
+        : 0.0;
+    const float murkDensity = isfinite(globalUniform.transparencyFroxelBlendParams.z)
+        ? clamp(globalUniform.transparencyFroxelBlendParams.z, 0.0, 3.0)
+        : 0.0;
+    const bool murkIgnoreCamera =
+        isfinite(globalUniform.transparencyFroxelBlendParams.w) &&
+        globalUniform.transparencyFroxelBlendParams.w > 0.5;
+    const bool submergedMurkActive =
+        cameraSubmerged && !murkIgnoreCamera &&
+        (globalUniform.debugShowFlags == 0u) &&
+        (murkIntensity > 1e-4) && (murkDensity > 1e-4);
+
     const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
     const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     float colMinDepth = farPlane;
@@ -1391,7 +1450,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : shaftCount;
     const uint activeShaftLoopCount = (shaftCount > 0u) ? loopCount : 0u;
 
-    const float3 jitter = volumeFroxelJitter(cell);
+    const float3 jitter = volumeFroxelJitter(cell, submergedMurkActive);
     const float2 volSize = float2((float)params.volumeSizeX, (float)params.volumeSizeY);
     const float2 centerUv = ((float2)cell.xy + 0.5) / volSize;
     const float2 jitterUv = ((float2)cell.xy + jitter.xy) / volSize;
@@ -1403,12 +1462,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const bool maybeNonEmpty =
         (params.debugMode != 0u) || (params.mediumSigma > 1e-6) || (params.mediumLocalScale > 1e-6) ||
-        (params.smokePuffCount > 0u) || (activeShaftLoopCount > 0u) || (params.sunEnabled != 0u);
+        (params.smokePuffCount > 0u) || (activeShaftLoopCount > 0u) || (params.sunEnabled != 0u) ||
+        submergedMurkActive;
     const bool inBoundaryBand =
         (params.debugMode == 0u) && maybeNonEmpty &&
         (params.depthBoundsEnabled == 0u || colMinDepth <= 0.0 || d1Raw > colMinDepth - 0.05);
 
     float rayWallDist = farPlane + 1.0;
+    float rayLiquidExitDist = farPlane + 1.0;
     if (inBoundaryBand)
     {
         rayWallDist = traceOpaqueWallDist(camPos, rayDir, d1Raw);
@@ -1416,6 +1477,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             lightShaftVolume[cell] = (float4)0;
             return;
+        }
+        if (submergedMurkActive)
+        {
+            rayLiquidExitDist = traceLiquidExitDist(camPos, rayDir, min(d1Raw, rayWallDist));
         }
     }
 
@@ -1436,14 +1501,50 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         dm = min(dm, d1);
     }
 
+    float murkSliceOcc = 1.0;
+    float d1Murk = d1;
+    if (submergedMurkActive && rayLiquidExitDist < d1)
+    {
+        murkSliceOcc = saturate((rayLiquidExitDist - d0) / max(d1Raw - d0, 1e-4));
+        const float liqMargin = min(0.05, 0.25 * max(rayLiquidExitDist - d0, 0.0));
+        d1Murk = max(d0, rayLiquidExitDist - liqMargin);
+    }
+    const float murkOcc = submergedMurkActive ? min(sliceOcc, murkSliceOcc) : 0.0;
+
     const float3 segStart = camPos + rayDir * d0;
     const float3 segEnd = camPos + rayDir * d1;
     const float3 evalPos = lerp(segStart, segEnd, jitter.z);
+    const float3 murkSegEnd = camPos + rayDir * d1Murk;
+    const float3 murkEvalPos = lerp(segStart, murkSegEnd, jitter.z);
     const float3 center = camPos + centerDir * dm;
     const float3 toViewer = normalize(camPos - center);
     float fogSigma = 0.0;
     float shaftScatterSigma = 0.0;
     shaftMediumSigma(center, fogSigma, shaftScatterSigma);
+
+    float murkSigma = 0.0;
+    if (submergedMurkActive && murkOcc > 1e-4)
+    {
+        const bool isAcid = (globalUniform.cameraMediaType == MEDIA_TYPE_ACID);
+        const float clearStart = isAcid ? 0.35 : 0.70;
+        const float clearRamp = isAcid ? 0.85 : 1.40;
+        const float murkEvalDist = length(murkEvalPos - camPos);
+        const float nearFade = smoothstep(clearStart, clearStart + clearRamp, murkEvalDist);
+        if (nearFade > 1e-4)
+        {
+            const float3 worldUp = (dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 1e-4)
+                ? normalize(globalUniform.worldUpVector.xyz)
+                : float3(0.0, 0.0, 1.0);
+            const float3 drift = isAcid
+                ? (float3(0.08, -0.06, 0.0) + worldUp * 0.14)
+                : float3(0.18, 0.11, 0.02);
+            const float noiseFreq = isAcid ? 0.55 : 0.35;
+            const float turb = underwaterValueNoise3D(murkEvalPos * noiseFreq - drift * globalUniform.time);
+            const float baseSigma = (isAcid ? 0.17 : 0.078) * murkDensity;
+            murkSigma = baseSigma * nearFade * lerp(0.86, 1.14, turb) * saturate(murkIntensity);
+        }
+    }
+    const float murkExtinct = murkSigma * murkOcc;
 
     float macroSmokeDensity = 0.0;
     float3 smokeTintResolved = (float3)1.0;
@@ -1451,6 +1552,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float smokeShaftVis = 1.0;
     float avgSmokeAge = 0.5;
     float avgSmokeWindSpeed = 0.0;
+    bool smokePreserveChroma = false;
     const float3 windDir = float3(globalUniform.smokeWindX, globalUniform.smokeWindY, globalUniform.smokeWindZ);
 
     if (params.smokePuffCount > 0u)
@@ -1478,6 +1580,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float3 sumSunLight = (float3)0.0;
         float3 sumSunDir = (float3)0.0;
         float sumSunWeight = 0.0;
+        float liquidCloudMass = 0.0;
         float3 sumLocalDir = (float3)0.0;
         float sumLocalWeight = 0.0;
         float3 sumAmbient = (float3)0.0;
@@ -1530,6 +1633,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             sumLook += puff.lookParams * massW;
             sumSamplePos += samplePt * massW;
             sumTint += smokeUnpackColor(puff.packedColor) * massW;
+            if ((puff.flags & SMOKE_PUFF_FLAG_LIQUID_CLOUD) != 0u)
+            {
+                liquidCloudMass += massW;
+            }
 
             const ShVolumetricSmokeLit lit = smokeLit[pIdx];
             sumAmbient += lit.ambientIrradiance.rgb * massW;
@@ -1576,6 +1683,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             avgSmokeWindSpeed = clamp(avgNoise.w, -25.0, 25.0);
             const float3 avgSamplePos = sumSamplePos * invMass;
             smokeTintResolved = sumTint * invMass;
+            smokePreserveChroma = (liquidCloudMass > envMassSum * 0.5);
 
             const ShSmokeTurbulence turb = smokeEvalWorldTurbulence(
                 center, avgNoise, avgLook, windDir,
@@ -1602,7 +1710,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const float localCoreTau =
                     macroSmokeDensity * max(params.smokeMacroExtinctionScale, 0.0) * min(avgRadius * 0.25, 0.35);
                 const float tintPeak = clamp(
-                    max(smokeTintResolved.r, max(smokeTintResolved.g, smokeTintResolved.b)), 0.05, 1.0);
+                    max(smokeTintResolved.r, max(smokeTintResolved.g, smokeTintResolved.b)),
+                    smokePreserveChroma ? 0.01 : 0.05, 1.0);
                 const float effAlbedo = saturate(tintPeak * max(params.smokeScatterAlbedo, 0.05));
                 const float effAlbedo2 = effAlbedo * effAlbedo;
                 const float shadowPenetration = 1.0 - 0.62 * effAlbedo2;
@@ -1611,7 +1720,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const float msA = clamp(params.smokeMultiScatterAtten, 0.2, 0.85);
                 const float singleSunVis = exp(-totalSelfTau);
                 const float singleLocVis = exp(-totalSelfTau * 0.75);
-                const float msOrderGain = lerp(0.18, 1.15, effAlbedo2);
+                const float msOrderGain = smokePreserveChroma ? 0.0 : lerp(0.18, 1.15, effAlbedo2);
                 const float msFillVis = msA * msOrderGain * exp(-totalSelfTau * 0.35) * (1.0 - exp(-totalSelfTau));
                 const float isoPhase = 1.0 / (4.0 * SMOKE_VOL_PI);
                 smokeShaftVis = singleSunVis;
@@ -1623,7 +1732,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
                 const float3 msRaw = avgSun * (isoPhase * msFillVis);
                 const float msLum = dot(msRaw, float3(0.2126, 0.7152, 0.0722));
-                const float3 multiScatterFill = lerp((float3)msLum, msRaw, 0.65) * smokeTintResolved;
+                const float3 multiScatterFill =
+                    lerp((float3)msLum, msRaw, smokePreserveChroma ? 1.0 : 0.65) * smokeTintResolved;
 
                 const float3 ambientIrr = (sumAmbient * invMass) * lerp(0.65, 1.12, turb.wisp);
 
@@ -1634,7 +1744,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const float macroSmokeScatter = macroSmokeDensity * max(params.smokeMacroScatteringScale, 0.0);
     const float macroSmokeExtinct = macroSmokeDensity * max(params.smokeMacroExtinctionScale, 0.0);
-    const float extinctionSigma = fogSigma * sliceOcc + macroSmokeExtinct;
+    const float extinctionSigma = fogSigma * sliceOcc + macroSmokeExtinct + murkExtinct;
 
     if (params.debugMode == 1u)
     {
@@ -1644,7 +1754,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     if (params.debugMode == 0u && fogSigma <= 1e-6 && macroSmokeScatter <= 1e-6 &&
-        macroSmokeExtinct <= 1e-6 && activeShaftLoopCount == 0u && params.sunEnabled == 0u)
+        macroSmokeExtinct <= 1e-6 && murkExtinct <= 1e-6 &&
+        activeShaftLoopCount == 0u && params.sunEnabled == 0u)
     {
         lightShaftVolume[cell] = (float4)0;
         return;
@@ -1739,11 +1850,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (visibility > 0.0)
         {
             visibility *= getCloudSunTransmittance(evalPos, sunDirection, true);
+            if (cameraSubmerged)
+            {
+                const float shimmerTime = globalUniform.time * max(globalUniform.waterWaveSpeed, 0.25);
+                visibility *= underwaterSunCausticShimmer(
+                    evalPos, sunDirection, globalUniform.worldUpVector.xyz, shimmerTime);
+            }
         }
 
         if (params.sunEnabled == 2u)
         {
-            const float ecc = (params.sunColor.w > 0.0) ? clamp(params.sunColor.w, -0.95, 0.95) : 0.75;
+            const float ecc = cameraSubmerged
+                ? 0.55
+                : ((params.sunColor.w > 0.0) ? clamp(params.sunColor.w, -0.95, 0.95) : 0.75);
             const float cosa = -dot(toViewer, sunDirection);
             autoSunInScatter = params.sunColor.rgb *
                                (visibility * shaftWorldMask(evalPos) * godRaysPhaseHG(cosa, ecc));
@@ -1820,7 +1939,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const bool singleSample = params.temporalEnabled != 0u && params.historyValid != 0u;
                 const uint rngSeed = shaftPcgHash((uint)cell.x + 7919u * (uint)cell.y +
                                                   104729u * (uint)cell.z + 31337u * globalUniform.frameId);
-                accumulateFroxelGridLights(evalPos, singleSample, rngSeed, lvSh);
+                accumulateFroxelGridLights(evalPos, singleSample, rngSeed, false, 0.0, 1.0, lvSh);
                 const float3 fogSh0 = max(float3(lvSh[0][0], lvSh[0][1], lvSh[0][2]), (float3)0.0);
                 froxelIndirect = fogSh0 * 0.282095 * froxelBlendBase;
             }
@@ -1833,8 +1952,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : (float3)1.0;
     const float3 albedo = (float3)max(params.mediumAlbedo, 0.0) * fogTint;
     const float3 ambientFogScatter = (params.mediumEmissive.rgb + froxelIndirect) * (albedo * fogSigma);
-    const float3 directShaftScatter = (shaftOnlyRadiance + sunRadiance) *
-                                      (shaftIntensity * albedo * shaftScatterSigma);
+    float3 directShaftScatter = (shaftOnlyRadiance + sunRadiance) *
+                                (shaftIntensity * albedo * shaftScatterSigma);
+    if (cameraSubmerged)
+    {
+        const float evalDist = length(evalPos - camPos);
+        const float3 mediaTrans = underwaterMediaTransmittance(globalUniform.cameraMediaType, evalDist);
+        const float underwaterShaftBoost = (globalUniform.cameraMediaType == MEDIA_TYPE_ACID) ? 3.0 : 2.2;
+        autoSunInScatter *= mediaTrans * underwaterShaftBoost;
+        directShaftScatter *= mediaTrans * underwaterShaftBoost;
+    }
     const float smokeAlbedo = max(params.smokeScatterAlbedo, 0.05);
     float3 smokeInScatter = (float3)0.0;
     if (macroSmokeExtinct > 1e-6)
@@ -1842,13 +1969,73 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float3 shaftCoupled =
             min(shaftOnlyRadiance * (shaftIntensity * 0.10), (float3)0.50) * smokeShaftVis * smokeTintResolved;
         const float scatterRatio = macroSmokeScatter / macroSmokeExtinct;
-        const float3 rawSourceRad = (smokeColoredScatter + shaftCoupled) * (smokeAlbedo * scatterRatio);
-        const float3 compressedSourceRad = smokeCompressSourceRadiance(rawSourceRad, smokeTintResolved);
+        const float liquidScale = smokePreserveChroma ? VOL_SMOKE_LIQUID_CLOUD_SCATTER_SCALE : 1.0;
+        const float3 rawSourceRad =
+            (smokeColoredScatter + shaftCoupled) * (smokeAlbedo * scatterRatio * liquidScale);
+        const float3 compressedSourceRad =
+            smokeCompressSourceRadianceChroma(rawSourceRad, smokeTintResolved, smokePreserveChroma);
         smokeInScatter = compressedSourceRad * macroSmokeExtinct;
     }
 
+    float3 murkInScatter = (float3)0.0;
+    if (murkExtinct > 1e-6)
+    {
+        float murkSh[4][3];
+        for (uint band = 0u; band < 4u; band++)
+        {
+            for (uint ch = 0u; ch < 3u; ch++)
+            {
+                murkSh[band][ch] = 0.0;
+            }
+        }
+
+        if (globalUniform.lightVolumeParams.x > 0.5)
+        {
+            float lvMurkSh[4][3];
+            if (sampleLightVolumeShVisibilityAware(murkEvalPos, lvMurkSh) && isfinite(lvMurkSh[0][0]))
+            {
+                for (uint band = 0u; band < 4u; band++)
+                {
+                    for (uint ch = 0u; ch < 3u; ch++)
+                    {
+                        murkSh[band][ch] = isfinite(lvMurkSh[band][ch]) ? lvMurkSh[band][ch] : 0.0;
+                    }
+                }
+            }
+        }
+
+        {
+            float3 sunE;
+            accumulateFroxelSun(murkEvalPos, murkSh, sunE);
+        }
+
+        const bool singleSample = params.temporalEnabled != 0u && params.historyValid != 0u;
+        const float murkEvalDist = length(murkEvalPos - camPos);
+        const uint murkRngSeed = shaftPcgHash((uint)cell.x + 7919u * (uint)cell.y +
+                                              104729u * (uint)cell.z + 31337u * globalUniform.frameId);
+        const float liquidSoftness =
+            (isfinite(params.worldHalfSizeInv.w) && params.worldHalfSizeInv.w >= 1.0)
+                ? clamp(params.worldHalfSizeInv.w - 1.0, 0.0, 2.0)
+                : 1.0;
+        accumulateFroxelGridLights(murkEvalPos, singleSample, murkRngSeed, true,
+                                   saturate(murkEvalDist / 3.0), liquidSoftness, murkSh);
+
+        const bool isAcid = (globalUniform.cameraMediaType == MEDIA_TYPE_ACID);
+        float3 murkEnv = q2TransparencyFroxelInScatter(murkSh, -toViewer, 0.22) * (isAcid ? 1.15 : 1.25);
+        murkEnv = all(isfinite(murkEnv)) ? max(murkEnv, (float3)0.0) : (float3)0.0;
+        if (isSdrLightingMode())
+        {
+            murkEnv = sdrBoundIrradiance(murkEnv, 2.5);
+        }
+
+        const float3 scatterAlbedo = underwaterMurkScatterAlbedo(
+            globalUniform.cameraMediaType, globalUniform.waterColorAndDensity.rgb, murkIntensity);
+        const float3 mediaTrans = underwaterMediaTransmittance(globalUniform.cameraMediaType, murkEvalDist);
+        murkInScatter = scatterAlbedo * murkEnv * mediaTrans * murkExtinct;
+    }
+
     const float3 fogShaftScatter = (ambientFogScatter + directShaftScatter + autoSunInScatter) * sliceOcc;
-    float4 current = float4(fogShaftScatter + smokeInScatter, extinctionSigma);
+    float4 current = float4(fogShaftScatter + smokeInScatter + murkInScatter, extinctionSigma);
 
     if (params.debugMode == 2u)
     {
@@ -1874,14 +2061,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (sampleVolumeHistory(cell, historyPos, history, edgeFade))
         {
             float fogWeight = saturate(params.mediumHistoryWeight);
-            if (inBoundaryBand || sliceOcc < 0.999)
+            const bool isBoundarySlice = inBoundaryBand || sliceOcc < 0.999 || murkSliceOcc < 0.999;
+            if (isBoundarySlice)
             {
                 fogWeight = min(fogWeight, 0.35);
             }
             const float smokeWeight = min(fogWeight, 0.15);
             const float weight = lerp(fogWeight, smokeWeight, smokeFraction) * edgeFade;
             float3 histRgb = max(history.rgb, (float3)0.0);
-            if (sliceOcc < 0.999)
+            if (sliceOcc < 0.999 || murkSliceOcc < 0.999)
             {
                 const float histLum = getLuminance(histRgb);
                 const float maxHistLum = max(getLuminance(current.rgb) * 3.0, 0.02 * extinctionSigma);

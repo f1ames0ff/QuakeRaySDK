@@ -22,12 +22,14 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <qray/qray.h>
 
 struct EditorScene;
 struct EditorSurface;
+struct EditorSurfaceGroup;
 
 // The `material` combo of the game editor (Quake/qr_editor.c qre_params): none keeps the
 // pass-through the BSP loader derived from the texture name, glass and water force theirs.
@@ -44,6 +46,16 @@ enum class EditorWaterMode : uint8_t
     Volume = 1,
     Waterfall = 2,
 };
+
+enum class EditorAlphaMatteMode : uint8_t
+{
+    None = 0,
+    Black = 1,
+    White = 2,
+};
+
+inline constexpr float kEditorDefaultAlphaMatteThreshold = 0.04f;
+inline constexpr float kEditorDefaultAlphaMatteSoftness = 0.30f;
 
 enum class EditorParticleMediumType : uint8_t
 {
@@ -172,6 +184,12 @@ struct EditorSssBlock
 
 inline constexpr size_t kEditorSssBlockMax = 10;
 
+enum class EditorParallaxMode : uint8_t
+{
+    Emboss = 0, // Outward displacement (default): height 0 sits flush, height > 0 protrudes toward camera.
+    Bevel = 1,  // Inward displacement: height 1 sits flush, height < 1 recesses into the surface.
+};
+
 // The subset of the game's rt_material_t the editor expresses. The keys whose only consumer is
 // a packed material texture -- the extra images, bump_scale, transparency, luma_blend -- are
 // baked into the albedo / normal / roughness-metallic-emission set by EditorMaterialBakes, the
@@ -212,8 +230,10 @@ struct EditorMaterialParams
     // it alone. Needs a normal image to act on, which is what the game's key does too.
     float bumpScale = 1.0f;
 
-    // Textures, parallax_scale: POM relief depth fraction relative to UV tile size (0 disables).
+        // Textures, parallax_scale: POM relief depth fraction relative to UV tile size (0 disables).
     float parallaxScale = 0.0f;
+    // Textures, parallax_mode: Emboss (outward, default) or Bevel (inward).
+    EditorParallaxMode parallaxMode = EditorParallaxMode::Emboss;
 
     // Surface. roughnessOverride < 0 leaves the shading default (kEditorDefaultRoughness)
     // in charge, which is how the game's roughness_override slider at 0 behaves.
@@ -242,6 +262,12 @@ struct EditorMaterialParams
     // passes everything. The traced path takes it out of the alpha of the normal slot, so it is
     // baked there and a non-glass material leaves that alpha at 1.
     float transparency = 1.0f;
+
+    // Subtractive solid background knockout -> smooth un-premultiplied RGBA alpha (for opaque
+    // AI-upscaled decals/sprites whose transparency was flattened onto a black or white backdrop).
+    EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+    float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+    float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
 
     // Model
     bool exactNormals = false;
@@ -357,6 +383,12 @@ struct EditorMaterialParams
     float particleMediumDepth = 0.0f;               // m below surface (0 = auto BSP/floor raycast)
     int32_t particleMediumPassThrough = -1;         // -1 = auto, 0 = solid, 1 = pass-through
 
+    // Runtime-only per-group overrides (not serialized in global qray.materials.yaml).
+    bool hasEmissiveTint = false;
+    float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
+    bool hasBaseTint = false;
+    float baseTint[3] = { 1.0f, 1.0f, 1.0f };
+
     bool operator==(const EditorMaterialParams &) const = default;
 };
 
@@ -365,8 +397,29 @@ struct EditorTexture;
 // Default roughness matching the game's rt_brush_rough ("1.0") when a material has no override.
 inline constexpr float kEditorDefaultRoughness = 0.8f;
 
+EditorMaterialParams ApplyEditorSurfaceGroupMaterialOverrides(
+    const EditorMaterialParams &base, const EditorSurfaceGroup &group);
+
+void ApplyEditorEmissiveTintToPixel(const float tint[3], float maskWeight,
+                                    const uint8_t *emissRgb, bool hasEmissRgb,
+                                    uint8_t ioAlbedoRgb[3], uint8_t ioEmissRgb[3]);
+
 bool HasEditorSubsurface(const EditorMaterialParams &material);
+bool HasEditorUniformFullTextureEmissive(const EditorMaterialParams &material);
+bool IsEditorUniformFullTextureEmissive(const EditorMaterialParams &material,
+                                        const EditorTexture *albedoTex);
+bool ComputeEditorTextureMeanAlbedoRgb(const EditorTexture *texture, float baseFactor,
+                                       float outRgb[3]);
 bool EditorMaterialPromotesOverlayToTraced(const EditorMaterialParams &material);
+
+const char *EditorAlphaMatteModeKey(EditorAlphaMatteMode mode);
+bool ParseEditorAlphaMatteMode(std::string_view text, EditorAlphaMatteMode &outMode);
+void ApplyEditorAlphaMattePixel(uint8_t ioRgba[4], EditorAlphaMatteMode mode,
+                                float threshold, float softness);
+void ApplyEditorAlphaMatteRgba(std::vector<uint8_t> &ioRgba, EditorAlphaMatteMode mode,
+                               float threshold, float softness);
+void BleedEditorTransparentCutoutRgb(std::vector<uint8_t> &ioRgba, uint32_t width,
+                                     uint32_t height);
 
 void ApplyEditorSubsurface(const EditorMaterialParams &material,
                            QrGeometryUploadInfo &upload);
@@ -447,6 +500,7 @@ inline constexpr float kEditorGlowThreshold = 0.02f;
 struct EditorMaterialEmission
 {
     bool valid = false;
+    bool uniform = false;
     float color[3] = { 1.0f, 1.0f, 1.0f };
     float mean = 0.0f;
     float meanBase = 0.0f;
@@ -516,6 +570,9 @@ private:
         uint32_t height = 0;
         float bumpScale = 1.0f;
         float transparency = 1.0f;
+        EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
+        float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
+        float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
         float roughness = 0.0f;
         float metallic = 0.0f;
         float emission = 0.0f;
@@ -527,6 +584,10 @@ private:
         bool mirror = false;
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
+        bool emissiveEnabled = false;
+        bool uniformEmissive = false;
+        bool hasEmissiveTint = false;
+        float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
         bool sssEnabled = false;
         // The colour blocks, serialized: two materials that differ in any block's colour,
         // threshold, feather, factor, blend or polygon are different bakes.
