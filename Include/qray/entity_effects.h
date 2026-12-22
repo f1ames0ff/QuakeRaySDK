@@ -2830,6 +2830,7 @@ private:
         std::string particleDecl;
         std::string eventTag;
         std::unordered_map<uint32_t, float> trailAccums;
+        std::unordered_map<uint32_t, float> smokeAccums;
     };
 
     struct SlotPose
@@ -3476,7 +3477,8 @@ private:
             }
             if (slot.trigger == EffectSlotTrigger::Continuous)
             {
-                AddContinuousSlotSlot(ruleIdx, sIdx, slot, pose, state.velocity, o.origin);
+                AddContinuousSlotSlot(ruleIdx, sIdx, slot, pose, state.velocity, o.origin,
+                                      o.instanceId);
             }
             else if (slot.trigger == EffectSlotTrigger::TrailDistance)
             {
@@ -3496,7 +3498,8 @@ private:
     {
         if (slot.type == EffectSlotType::Distortion || slot.type == EffectSlotType::LightFlash)
         {
-            AddContinuousSlotSlot(ruleIdx, sIdx, slot, pose, state.velocity, o.origin);
+            AddContinuousSlotSlot(ruleIdx, sIdx, slot, pose, state.velocity, o.origin,
+                                  o.instanceId);
             return;
         }
         if (moved <= 1e-4f)
@@ -3521,7 +3524,7 @@ private:
 
     void AddContinuousSlotSlot(size_t ruleIdx, size_t sIdx, const EffectSlot &slot,
                                const SlotPose &pose, const float velocity[3],
-                               const float origin[3])
+                               const float origin[3], uint64_t instanceId)
     {
         const uint64_t uid = kEntityFxEmitterBaseUniqueId +
                              ((uint64_t(ruleIdx) * 257u + uint64_t(sIdx) * 31u) << 16u);
@@ -3540,11 +3543,13 @@ private:
         }
         else if (slot.type == EffectSlotType::VolumetricSmoke && slot.smoke.emitter.enabled)
         {
-            // Continuous smoke is accumulated in AdvanceSmokePuffs via frameSmokeEmitters_.
+            // Continuous smoke persists its fractional spawn accumulator in EntityState::smokeAccums.
             FrameSmokeEmitter fe;
             fe.slot = slot;
             fe.pose = pose;
             fe.velocity = { velocity[0], velocity[1], velocity[2] };
+            fe.instanceId = instanceId;
+            fe.accumKey = (uint32_t(ruleIdx) << 16u) ^ uint32_t(sIdx);
             frameSmokeEmitters_.push_back(fe);
         }
         else if (slot.type == EffectSlotType::Distortion)
@@ -3885,13 +3890,29 @@ private:
         // Spawn continuous smoke from active entity slots.
         if (dt > 0.0f && !frameSmokeEmitters_.empty())
         {
-            for (FrameSmokeEmitter &fe : frameSmokeEmitters_)
+            for (const FrameSmokeEmitter &fe : frameSmokeEmitters_)
             {
-                fe.accum += fe.slot.smoke.emitter.spawnRate * dt;
-                while (fe.accum >= 1.0f)
+                const float rate = fe.slot.smoke.emitter.spawnRate;
+                if (rate <= 0.0f)
                 {
-                    fe.accum -= 1.0f;
+                    continue;
+                }
+                auto entIt = entities_.find(fe.instanceId);
+                if (entIt == entities_.end())
+                {
+                    continue;
+                }
+                auto [accIt, inserted] = entIt->second.smokeAccums.emplace(fe.accumKey, 1.0f);
+                if (!inserted)
+                {
+                    accIt->second += rate * dt;
+                }
+                int spawned = 0;
+                while (accIt->second >= 1.0f && spawned < 16)
+                {
+                    accIt->second -= 1.0f;
                     SpawnPuff(fe.slot.smoke, fe.pose, 1.0f);
+                    ++spawned;
                 }
             }
         }
@@ -3945,7 +3966,8 @@ private:
         EffectSlot slot;
         SlotPose   pose;
         Vec3       velocity;
-        float      accum = 0.0f;
+        uint64_t   instanceId = 0;
+        uint32_t   accumKey = 0;
     };
 
     std::atomic<const CompiledTable *> table_{ nullptr };

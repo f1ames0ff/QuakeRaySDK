@@ -114,9 +114,11 @@ inline float ComputeScreenRelativeWorldUnits(const EditorCameraBasis &cam,
 inline float ComputeEntityFxGizmoArrowLength(const EditorCameraBasis &cam,
                                              const float originUnits[3])
 {
-    const float viewH = std::max(cam.viewportHeight, 1.0f);
-    const float desiredPixels = std::clamp(viewH * 0.07f, 48.0f, 140.0f);
-    return ComputeScreenRelativeWorldUnits(cam, originUnits, desiredPixels);
+    (void)cam.viewportHeight;
+    constexpr float kDesiredRingDiameterPx = 200.0f;
+    constexpr float kArcRadiusScale = 1.15f;
+    constexpr float kDesiredArrowPixels = (0.5f * kDesiredRingDiameterPx) / kArcRadiusScale;
+    return ComputeScreenRelativeWorldUnits(cam, originUnits, kDesiredArrowPixels);
 }
 
 inline EntityFxPreviewFrame BuildEntityFxPreviewFrame(const float centerUnits[3], float modelScale,

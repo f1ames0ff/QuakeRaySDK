@@ -10957,7 +10957,7 @@ bool VerifyEntityFxGizmoScreenRelative(const EditorCameraBasis &cam)
         c.viewportHeight = vh;
         c.viewportWidth = vh * (16.0f / 9.0f);
         c.tanHalfFovX = c.tanHalfFovY * (c.viewportWidth / c.viewportHeight);
-        const float expectedPx = std::clamp(vh * 0.07f, 48.0f, 140.0f);
+        const float expectedPx = (0.5f * 200.0f) / 1.15f;
         for (float depth : depths)
         {
             const float pt[3] = {

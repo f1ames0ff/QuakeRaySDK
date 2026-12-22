@@ -922,6 +922,46 @@ void TestSimulatedTravelAndBurstClearing()
           "fresh triggered burst delivered once");
 }
 
+void TestContinuousSmokeAcrossHighFpsFrames()
+{
+    EntityEffectsDocument doc;
+    EffectBinding b;
+    b.name = "continuous_smoke";
+    b.matchType = EffectMatchType::Classname;
+    b.match = "torch";
+    EffectSlot smoke = MakeDefaultEffectSlot(EffectSlotType::VolumetricSmoke);
+    smoke.trigger = EffectSlotTrigger::Continuous;
+    smoke.smoke.emitter.enabled = true;
+    smoke.smoke.emitter.spawnRate = 18.0f;
+    b.slots = { smoke };
+    doc.bindings.push_back(b);
+
+    EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    rt.SeedRandom(42u);
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    EntityObservation obs = {};
+    obs.instanceId = 1u;
+    obs.classname = "torch";
+    obs.origin[0] = 2.0f;
+    obs.forward[0] = 1.0f;
+    obs.left[1] = 1.0f;
+    obs.up[2] = 1.0f;
+
+    constexpr float kDt60 = 1.0f / 60.0f;
+    for (int f = 0; f < 30; ++f)
+    {
+        rt.Step(double(f) * double(kDt60), kDt60, false, cam, &obs, 1);
+    }
+    Check(rt.LivePuffs() >= 5u,
+          "continuous volumetric smoke accumulates across 60fps frames where spawnRate*dt < 1");
+
+    std::vector<Runtime::SmokeBatch> batches;
+    rt.BuildSmokeBatches(batches);
+    Check(!batches.empty() && !batches[0].vertices.empty(),
+          "continuous volumetric smoke builds non-empty smoke batches");
+}
+
 } // namespace
 
 int main()
@@ -935,6 +975,7 @@ int main()
     TestRotatedBasisLocalVsWorld();
     TestVisualScaleProportions();
     TestSimulatedTravelAndBurstClearing();
+    TestContinuousSmokeAcrossHighFpsFrames();
     TestHotReload();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

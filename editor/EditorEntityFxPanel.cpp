@@ -2592,7 +2592,7 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
     }
     const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
     const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
-    const float triadLen = ComputeScreenRelativeWorldUnits(cam, frame.entityOriginUnits, 18.0f);
+    const float triadLen = ComputeScreenRelativeWorldUnits(cam, frame.entityOriginUnits, 40.0f);
     const float tx[3] = { frame.entityOriginUnits[0] + triadLen, frame.entityOriginUnits[1],
                           frame.entityOriginUnits[2] };
     const float ty[3] = { frame.entityOriginUnits[0], frame.entityOriginUnits[1] + triadLen,
@@ -2618,7 +2618,7 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
         const float thick = sel ? 2.4f : 1.4f;
         DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, origin,
                          IM_COL32(190, 200, 220, 140), 1.2f);
-        const float dirLen = ComputeScreenRelativeWorldUnits(cam, origin, 28.0f);
+        const float dirLen = ComputeScreenRelativeWorldUnits(cam, origin, 56.0f);
         const float tip[3] = {
             origin[0] + slotPose.dirWorld[0] * dirLen,
             origin[1] + slotPose.dirWorld[1] * dirLen,
