@@ -1474,15 +1474,7 @@ void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
                           cam.right[axis] * (ndcX * dist * cam.tanHalfFovX);
     }
 
-    const size_t frameIdx =
-        m_previewModel.frames.empty()
-            ? 0u
-            : std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0,
-                                 m_previewModel.frames.size() - 1);
-    const float radius =
-        m_previewModel.frames.empty()
-            ? 1.0f
-            : std::max(m_previewModel.frames[frameIdx].radius, 1.0f);
+    const float radius = ComputeStablePreviewModelRadius(m_previewModel);
     outScale = kPreviewWorldRadius / radius;
     ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
 }

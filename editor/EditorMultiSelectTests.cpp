@@ -11112,11 +11112,42 @@ bool VerifyEntityFxPreviewCoordinateRoundTrip(const EditorCameraBasis &cam)
     return true;
 }
 
+bool VerifyMultiFramePreviewScaleStability(const EditorCameraBasis &cam)
+{
+    EditorPreviewModel model;
+    model.frames.resize(2);
+    model.frames[0].radius = 10.0f;
+    model.frames[0].center[0] = 1.0f;
+    model.frames[1].radius = 22.0f;
+    model.frames[1].center[0] = 2.5f;
+
+    const float stableRadius = ComputeStablePreviewModelRadius(model);
+    if (!Check(Near(stableRadius, 22.0f, 1e-4f),
+               "multi-frame preview uses max radius across all frames"))
+    {
+        return false;
+    }
+
+    float rot[3][3] = {};
+    ComputeEntityFxOrbitRotation(cam, 0.4f, 0.1f, rot);
+    const float worldCenter[3] = { 8.0f, 2.0f, 10.0f };
+    const float zeroOffset[3] = {};
+    const float scale = 6.5f / stableRadius;
+    const EntityFxPreviewFrame f0 =
+        BuildEntityFxPreviewFrame(worldCenter, scale, rot, model.frames[0].center, zeroOffset, true);
+    const EntityFxPreviewFrame f1 =
+        BuildEntityFxPreviewFrame(worldCenter, scale, rot, model.frames[1].center, zeroOffset, true);
+
+    return Check(Near(f0.visualScale, f1.visualScale, 1e-6f),
+                 "multi-frame animation keeps visualScale constant across frames");
+}
+
 bool TestEntityFxPreviewCoordinateBinding()
 {
     const EditorCameraBasis cam = MakeEntityFxTestCamera();
     return VerifyEntityFxGizmoScreenRelative(cam) &&
-           VerifyEntityFxPreviewCoordinateRoundTrip(cam);
+           VerifyEntityFxPreviewCoordinateRoundTrip(cam) &&
+           VerifyMultiFramePreviewScaleStability(cam);
 }
 
 bool TestSharedEditorTransformGizmo()

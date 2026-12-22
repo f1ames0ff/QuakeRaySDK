@@ -28,6 +28,16 @@
 // Shared coordinate-frame math between the Entity FX preview runtime, the preview model upload,
 // the viewport wireframe overlays, and the 3D transform gizmo.
 
+inline float ComputeStablePreviewModelRadius(const EditorPreviewModel &model)
+{
+    float maxRadius = 1.0f;
+    for (const EditorPreviewModelFrame &f : model.frames)
+    {
+        maxRadius = std::max(maxRadius, f.radius);
+    }
+    return maxRadius;
+}
+
 struct EntityFxPreviewFrame
 {
     bool valid = false;

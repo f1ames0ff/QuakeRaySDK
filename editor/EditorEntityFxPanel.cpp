@@ -1136,51 +1136,20 @@ void EditorApp::AdvanceEntityFxPreview(float deltaSeconds)
         }
     }
 
-    const bool hasModel = IsModelPreviewActive();
-    float centerUnits[3] = {};
-    float rot[3][3] = {
-        { 1.0f, 0.0f, 0.0f },
-        { 0.0f, 1.0f, 0.0f },
-        { 0.0f, 0.0f, 1.0f },
-    };
-    float modelScale = 1.0f;
-    float frameCenterRaw[3] = {};
     const EditorCameraBasis cam = CameraBasis();
-    if (hasModel)
-    {
-        ComputePreviewPose(centerUnits, modelScale, rot);
-        if (!m_previewModel.frames.empty())
-        {
-            const size_t frameIdx = std::clamp<size_t>(
-                size_t(std::max(0, m_previewModelFrame)), 0u, m_previewModel.frames.size() - 1u);
-            std::copy_n(m_previewModel.frames[frameIdx].center, 3, frameCenterRaw);
-        }
-    }
-    else
-    {
-        for (int a = 0; a < 3; ++a)
-        {
-            centerUnits[a] = cam.origin[a] + cam.forward[a] * 96.0f;
-        }
-        ComputeEntityFxOrbitRotation(cam, m_previewYaw, m_previewPitch, rot);
-    }
-
-    const float zeroOffset[3] = {};
-    const EntityFxPreviewFrame baseFrame =
-        BuildEntityFxPreviewFrame(centerUnits, modelScale, rot, frameCenterRaw, zeroOffset, hasModel);
+    std::fill_n(m_entityFx.previewMotionOffsetUnits, 3, 0.0f);
+    const EntityFxPreviewFrame baseFrame = ComputeEntityFxPreviewFrame();
     float motionOffset[3] = {};
     const EntityFxPreviewMotion motion = ComputeEntityFxPreviewMotion(
         m_entityFx.motionMode, m_entityFx.previewSimTime,
         std::max(0.5f, m_entityFx.flightSpeed), dt, cam, baseFrame, motionOffset);
     std::copy_n(motionOffset, 3, m_entityFx.previewMotionOffsetUnits);
-    const EntityFxPreviewFrame frame =
-        BuildEntityFxPreviewFrame(centerUnits, modelScale, rot, frameCenterRaw, motionOffset,
-                                  hasModel);
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
 
     std::copy_n(frame.worldCenter, 3, m_entityFx.previewWorldCenter);
     std::copy_n(frame.entityOriginUnits, 3, m_entityFx.previewEntityOriginUnits);
     std::copy_n(&frame.rotation[0][0], 9, &m_entityFx.previewRotation[0][0]);
-    m_entityFx.previewScale = modelScale;
+    m_entityFx.previewScale = frame.visualScale;
     m_entityFx.previewVisualScale = frame.visualScale;
 
     uint32_t previewCluster = ResolveEditorLightCluster(m_scene, frame.entityOriginUnits);
