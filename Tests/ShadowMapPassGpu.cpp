@@ -105,6 +105,134 @@ float ReadDepthTexel(const uint8_t *mapped, size_t rowPitch, uint32_t x, uint32_
     return depth;
 }
 
+void VerifyStaticCacheInstancedOverlay(qray::RhiShadowMapPass &pass,
+                                       nvrhi::IDevice *device,
+                                       nvrhi::ICommandList *cmd,
+                                       nvrhi::IStagingTexture *staging,
+                                       const qray::RhiShadowMapPass::GeometryBuffers &geomBufs,
+                                       const qray::RhiShadowMapPass::DrawBatch &staticBatch)
+{
+    const float sunDown[3] = {0.0f, 0.0f, -1.0f};
+    const float aabbMin[3] = {-10.0f, -10.0f, -10.0f};
+    const float aabbMax[3] = {10.0f, 10.0f, 10.0f};
+
+    qray::RhiShadowMapPass::DrawBatch instancedA = {};
+    MakeTranslationMatrix(-7.0f, 0.0f, 5.0f, instancedA.model);
+    instancedA.indexCount = 3u;
+    instancedA.vertexCount = 3u;
+
+    qray::RhiShadowMapPass::DrawBatch instancedB = {};
+    MakeTranslationMatrix(0.0f, -7.0f, 4.0f, instancedB.model);
+    instancedB.indexCount = 3u;
+    instancedB.vertexCount = 3u;
+
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> staticBatches = {staticBatch};
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> instBatchesA = {instancedA};
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> instBatchesB = {instancedB};
+
+    auto renderAndSample = [&](const qray::RhiShadowMapPass::BatchRenderInputs &inputs,
+                               float &outStatic, float &outPosA, float &outPosB) {
+        float vp[16] = {};
+        float depthScale = 0.0f;
+        cmd->open();
+        Require(pass.RenderBatches(cmd, inputs, vp, &depthScale), "Cached RenderBatches failed");
+        cmd->copyTexture(staging, nvrhi::TextureSlice(), pass.GetTexture(), nvrhi::TextureSlice());
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), "waitForIdle failed in static cache regression");
+
+        size_t rowPitch = 0;
+        const auto *mapped = static_cast<const uint8_t *>(
+            device->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &rowPitch));
+        Require(mapped != nullptr, "mapStagingTexture failed in static cache regression");
+        outStatic = ReadDepthTexel(mapped, rowPitch, 2457u, 1638u);
+        outPosA = ReadDepthTexel(mapped, rowPitch, 2457u, 3072u);
+        outPosB = ReadDepthTexel(mapped, rowPitch, 1024u, 1638u);
+        device->unmapStagingTexture(staging);
+    };
+
+    qray::RhiShadowMapPass::BatchRenderInputs inputs = {};
+    inputs.sunDirection = sunDown;
+    inputs.aabbMin = aabbMin;
+    inputs.aabbMax = aabbMax;
+    inputs.staticBatches = staticBatches;
+    inputs.instancedBatches = instBatchesA;
+    inputs.geometryBuffers = geomBufs;
+    inputs.useStaticCache = true;
+    inputs.staticGeneration = 1u;
+
+    const uint64_t buildsBefore = pass.GetStaticCacheBuildCount();
+    float s = 0.0f, a = 0.0f, b = 0.0f;
+
+    // Frame 1: builds static cache once (static triangle only) and overlays instanced A.
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Frame 1 must build the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 1 static depth expected ~0.5");
+    Require(std::fabs(a - 0.25f) < 1e-3f, "Cache frame 1 instanced A depth expected ~0.25");
+    Require(std::fabs(b - 1.0f) < 1e-5f, "Cache frame 1 pos B expected clear 1.0");
+
+    // Frame 2: moving instanced caster to B must reuse static cache without rebuilding it.
+    inputs.instancedBatches = instBatchesB;
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Moving instancedDraws must NOT rebuild the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 2 static depth expected ~0.5");
+    Require(std::fabs(a - 1.0f) < 1e-5f,
+            "Cache frame 2 old instanced A position must be cleared (not baked into static cache), got " +
+                std::to_string(a));
+    Require(std::fabs(b - 0.30f) < 1e-3f,
+            "Cache frame 2 moved instanced B depth expected ~0.30, got " + std::to_string(b));
+
+    // Frame 3: removing instanced caster must restore static-only depth via early-out without rebuild.
+    inputs.instancedBatches = {};
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Clearing instancedDraws must NOT rebuild the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 3 static depth expected ~0.5");
+    Require(std::fabs(b - 1.0f) < 1e-5f, "Cache frame 3 cleared pos B expected 1.0");
+
+    // Frame 4: bumping staticGeneration must rebuild the static cache.
+    inputs.staticGeneration = 2u;
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 2u,
+            "Changing staticGeneration must rebuild the static shadow map cache");
+
+    // Frame 5: Render() with no non-movable draws and only instancedDraws must take uncached path.
+    qray::VertexCollector::GeometryDrawInfo instDraw = {};
+    MakeTranslationMatrix(0.0f, -7.0f, 4.0f, instDraw.model);
+    instDraw.indexCount = 3u;
+    instDraw.vertexCount = 3u;
+    std::vector<qray::VertexCollector::GeometryDrawInfo> instVec = {instDraw};
+
+    qray::RhiShadowMapPass::RenderInputs renderInputs = {};
+    renderInputs.sunDirection = sunDown;
+    renderInputs.aabbMin = aabbMin;
+    renderInputs.aabbMax = aabbMax;
+    renderInputs.geometryBuffers = geomBufs;
+    renderInputs.instancedDraws = &instVec;
+
+    float vp[16] = {};
+    float depthScale = 0.0f;
+    cmd->open();
+    Require(pass.Render(cmd, renderInputs, vp, &depthScale), "Instanced-only Render failed");
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), pass.GetTexture(), nvrhi::TextureSlice());
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "waitForIdle failed in instanced-only Render");
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 2u,
+            "Instanced-only Render must NOT build the static shadow map cache");
+
+    size_t rowPitch = 0;
+    const auto *mapped = static_cast<const uint8_t *>(
+        device->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &rowPitch));
+    Require(mapped != nullptr, "mapStagingTexture failed in instanced-only Render");
+    const float directB = ReadDepthTexel(mapped, rowPitch, 1024u, 1638u);
+    device->unmapStagingTexture(staging);
+    Require(std::fabs(directB - 0.30f) < 1e-3f,
+            "Instanced-only Render pos B depth expected ~0.30, got " + std::to_string(directB));
+}
+
 void RunShadowMapGpuVerification(const char *shaderFolder)
 {
     VulkanTestContext gpu;
@@ -232,6 +360,8 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
     cmd->close();
     device->executeCommandList(cmd);
     Require(device->waitForIdle(), "waitForIdle failed after second pass");
+
+    VerifyStaticCacheInstancedOverlay(pass, device, cmd, staging, batchInputs.geometryBuffers, staticBatch);
 
     Require(gpu.errors.load() == 0u,
             "Vulkan validation reported " + std::to_string(gpu.errors.load()) + " error(s)");

@@ -246,28 +246,6 @@ bool AreMatricesEqual(const float a[16], const float b[16])
     return true;
 }
 
-bool AreDrawBatchesEqual(const std::vector<RhiShadowMapPass::DrawBatch> &a,
-                         const std::vector<RhiShadowMapPass::DrawBatch> &b)
-{
-    if (a.size() != b.size())
-    {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i)
-    {
-        const bool indicesMatch =
-            a[i].baseVertex == b[i].baseVertex &&
-            a[i].firstIndex == b[i].firstIndex &&
-            a[i].indexCount == b[i].indexCount &&
-            a[i].vertexCount == b[i].vertexCount;
-        if (!indicesMatch || !AreMatricesEqual(a[i].model, b[i].model))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool HasRequiredRenderPointers(const float *sunDirection,
                                const float *aabbMin,
                                const float *aabbMax,
@@ -317,8 +295,14 @@ void RhiShadowMapPass::ReleaseResources()
     pushConstantLayout = nullptr;
     inputLayout = nullptr;
     vertexShader = nullptr;
+    cachedStaticCollector = nullptr;
+    cachedNonMovableGen = UINT64_MAX;
+    cachedStaticVertices = nullptr;
+    cachedStaticIndices = nullptr;
+    cachedFromBatches = false;
     staticDepthValid = false;
     depthMatchesStaticOnly = false;
+    staticCacheBuildCount = 0u;
     created = false;
 }
 
@@ -536,7 +520,7 @@ void RhiShadowMapPass::UpdateDrawLists(
 {
     const uint64_t currentGen =
         (pStaticCollector != nullptr) ? pStaticCollector->GetNonMovableGeneration() : UINT64_MAX;
-    if ((pStaticCollector != cachedStaticCollector) || (currentGen != cachedNonMovableGen))
+    if (cachedFromBatches || (pStaticCollector != cachedStaticCollector) || (currentGen != cachedNonMovableGen))
     {
         nonMovableDraws.clear();
         if (pStaticCollector != nullptr)
@@ -549,6 +533,7 @@ void RhiShadowMapPass::UpdateDrawLists(
         }
         cachedStaticCollector = pStaticCollector;
         cachedNonMovableGen = currentGen;
+        cachedFromBatches = false;
         staticDepthValid = false;
     }
 
@@ -575,6 +560,22 @@ void RhiShadowMapPass::UpdateDrawLists(
             ~static_cast<VertexCollectorFilterTypeFlags>(0), scratchDrawInfos);
         AppendDrawInfos(scratchDrawInfos, dynamicDraws);
     }
+}
+
+void RhiShadowMapPass::UpdateDrawListsFromBatches(const BatchRenderInputs &inputs)
+{
+    if (!cachedFromBatches || (inputs.staticGeneration != cachedNonMovableGen))
+    {
+        nonMovableDraws.assign(inputs.staticBatches.begin(), inputs.staticBatches.end());
+        cachedStaticCollector = nullptr;
+        cachedNonMovableGen = inputs.staticGeneration;
+        cachedFromBatches = true;
+        staticDepthValid = false;
+    }
+
+    movableStaticDraws.clear();
+    instancedDraws.assign(inputs.instancedBatches.begin(), inputs.instancedBatches.end());
+    dynamicDraws.assign(inputs.dynamicBatches.begin(), inputs.dynamicBatches.end());
 }
 
 bool RhiShadowMapPass::ValidateGeometryBuffers(std::span<const DrawBatch> staticBatches,
@@ -644,21 +645,17 @@ void RhiShadowMapPass::RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
                                               const GeometryBuffers &geometryBuffers,
                                               const float viewProjection[16])
 {
-    const bool instancedSame = AreDrawBatchesEqual(instancedDraws, cachedInstancedDraws);
     const bool staticCacheHit =
         staticDepthValid &&
         AreMatricesEqual(cachedStaticVP.data(), viewProjection) &&
         cachedStaticVertices == geometryBuffers.staticVertices &&
-        cachedStaticIndices == geometryBuffers.staticIndices &&
-        instancedSame;
+        cachedStaticIndices == geometryBuffers.staticIndices;
 
     if (!staticCacheHit)
     {
         pCommandList->clearDepthStencilTexture(
             staticDepthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
         RecordBatchList(pCommandList, staticFramebuffer, nonMovableDraws,
-                        geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-        RecordBatchList(pCommandList, staticFramebuffer, instancedDraws,
                         geometryBuffers.staticVertices, geometryBuffers.staticIndices);
         pCommandList->setTextureState(
             staticDepthTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::CopySource);
@@ -667,12 +664,12 @@ void RhiShadowMapPass::RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
         std::memcpy(cachedStaticVP.data(), viewProjection, sizeof(cachedStaticVP));
         cachedStaticVertices = geometryBuffers.staticVertices;
         cachedStaticIndices = geometryBuffers.staticIndices;
-        cachedInstancedDraws = instancedDraws;
         staticDepthValid = true;
         depthMatchesStaticOnly = false;
+        ++staticCacheBuildCount;
     }
 
-    if (movableStaticDraws.empty() && dynamicDraws.empty())
+    if (instancedDraws.empty() && movableStaticDraws.empty() && dynamicDraws.empty())
     {
         if (!depthMatchesStaticOnly)
         {
@@ -685,6 +682,8 @@ void RhiShadowMapPass::RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
 
     pCommandList->copyTexture(depthTexture, nvrhi::TextureSlice(),
                               staticDepthTexture, nvrhi::TextureSlice());
+    RecordBatchList(pCommandList, framebuffer, instancedDraws,
+                    geometryBuffers.staticVertices, geometryBuffers.staticIndices);
     RecordBatchList(pCommandList, framebuffer, movableStaticDraws,
                     geometryBuffers.staticVertices, geometryBuffers.staticIndices);
     RecordBatchList(pCommandList, framebuffer, dynamicDraws,
@@ -731,7 +730,7 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
 
     WarnMissingBufferUsageFlags(inputs.geometryBuffers);
 
-    if ((nonMovableDraws.empty() && instancedDraws.empty()) || !EnsureStaticCacheResources())
+    if (nonMovableDraws.empty() || !EnsureStaticCacheResources())
     {
         RenderDirectUncached(pCommandList, inputs.geometryBuffers);
     }
@@ -768,8 +767,8 @@ bool RhiShadowMapPass::RenderBatches(nvrhi::ICommandList *pCommandList,
                                      float outViewProjection[16],
                                      float *outDepthScale)
 {
-    if (inputs.sunDirection == nullptr || inputs.aabbMin == nullptr || inputs.aabbMax == nullptr ||
-        outViewProjection == nullptr || outDepthScale == nullptr)
+    if (!HasRequiredRenderPointers(inputs.sunDirection, inputs.aabbMin, inputs.aabbMax,
+                                   outViewProjection, outDepthScale))
     {
         assert(0);
         return false;
@@ -780,7 +779,9 @@ bool RhiShadowMapPass::RenderBatches(nvrhi::ICommandList *pCommandList,
     std::memcpy(lastViewProjection.data(), outViewProjection, sizeof(lastViewProjection));
     lastDepthScale = *outDepthScale;
 
-    if (inputs.staticBatches.empty() && inputs.dynamicBatches.empty())
+    const std::span<const DrawBatch> staticCheckSpan =
+        FirstNonEmptySpan(inputs.staticBatches, inputs.instancedBatches, {});
+    if (staticCheckSpan.empty() && inputs.dynamicBatches.empty())
     {
         return false;
     }
@@ -791,21 +792,31 @@ bool RhiShadowMapPass::RenderBatches(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    if (!ValidateGeometryBuffers(inputs.staticBatches, inputs.dynamicBatches, inputs.geometryBuffers))
+    if (!ValidateGeometryBuffers(staticCheckSpan, inputs.dynamicBatches, inputs.geometryBuffers))
     {
         return false;
     }
 
     WarnMissingBufferUsageFlags(inputs.geometryBuffers);
 
-    pCommandList->clearDepthStencilTexture(
-        depthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
+    if (inputs.useStaticCache && !inputs.staticBatches.empty() && EnsureStaticCacheResources())
+    {
+        UpdateDrawListsFromBatches(inputs);
+        RenderUsingStaticCache(pCommandList, inputs.geometryBuffers, outViewProjection);
+    }
+    else
+    {
+        pCommandList->clearDepthStencilTexture(
+            depthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
 
-    RecordBatchList(pCommandList, framebuffer, inputs.staticBatches,
-                    inputs.geometryBuffers.staticVertices, inputs.geometryBuffers.staticIndices);
-    RecordBatchList(pCommandList, framebuffer, inputs.dynamicBatches,
-                    inputs.geometryBuffers.dynamicVertices, inputs.geometryBuffers.dynamicIndices);
-    depthMatchesStaticOnly = false;
+        RecordBatchList(pCommandList, framebuffer, inputs.staticBatches,
+                        inputs.geometryBuffers.staticVertices, inputs.geometryBuffers.staticIndices);
+        RecordBatchList(pCommandList, framebuffer, inputs.instancedBatches,
+                        inputs.geometryBuffers.staticVertices, inputs.geometryBuffers.staticIndices);
+        RecordBatchList(pCommandList, framebuffer, inputs.dynamicBatches,
+                        inputs.geometryBuffers.dynamicVertices, inputs.geometryBuffers.dynamicIndices);
+        depthMatchesStaticOnly = false;
+    }
 
     pCommandList->setTextureState(
         depthTexture, nvrhi::AllSubresources,

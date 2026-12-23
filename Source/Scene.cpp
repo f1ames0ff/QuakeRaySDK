@@ -532,6 +532,10 @@ void qray::Scene::StartNewStatic()
     asManager->BeginStaticGeometry();
     lightManager->Reset();
 
+    aabbInitialized = false;
+    aabbMin[0] = aabbMin[1] = aabbMin[2] = 0.0f;
+    aabbMax[0] = aabbMax[1] = aabbMax[2] = 0.0f;
+
     staticUniqueIDToSimpleIndex.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
