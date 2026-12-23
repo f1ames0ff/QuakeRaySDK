@@ -142,6 +142,7 @@ public:
         uint64_t staticGeneration = 0u;
         RhiLiquidWavePass *pLiquidWavePass = nullptr;
         WaterCausticsSettings settings;
+        const float *viewProj = nullptr;
         uint32_t width = 0u;
         uint32_t height = 0u;
     };
@@ -283,6 +284,7 @@ private:
     uint64_t uploadedStaticGeneration = 0u;
     uint32_t uploadedPoolCount = 0u;
     bool poolsUploaded = false;
+    std::vector<ShWaterCausticsPool> cachedAllPools;
 };
 
 } // namespace qray

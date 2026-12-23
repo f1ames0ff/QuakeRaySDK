@@ -105,8 +105,9 @@ void main()
         pix, regularPix, surf, params, history, prevParams, sunHint, visCtx);
 
     float unoccludedMeanW = 0.0;
-    ShRestirReservoir reservoir = q2RestirSampleCanonicalFiltered(
-        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW);
+    uint screenOccHintLight = uint(LIGHT_INDEX_NONE);
+    ShRestirReservoir reservoir = q2RestirSampleCanonicalFilteredEx(
+        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW, screenOccHintLight);
 
     const uint tileSlot = (uint(max(regularPix.x, 0)) + uint(max(regularPix.y, 0)) * 2u) % 5u;
     uint occHintLight = (visCtx.occCount > 0u)
@@ -115,6 +116,11 @@ void main()
     const uint altOccHintLight = (visCtx.occCount > 1u)
         ? visCtx.occLights[(tileSlot + 1u) % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
+    if (screenOccHintLight != uint(LIGHT_INDEX_NONE) &&
+        (occHintLight == uint(LIGHT_INDEX_NONE) || tileSlot == 0u))
+    {
+        occHintLight = screenOccHintLight;
+    }
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
     float3 canonTint = (float3)0.0;

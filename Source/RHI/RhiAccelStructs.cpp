@@ -1051,6 +1051,10 @@ void RhiAccelStructs::RetireStaticSet()
 
     staticBlas.clear();
     liquidWaveBlas.clear();
+    staticLiquidAabbs.clear();
+    staticRefractAabbs.clear();
+    hasStaticMovableLiquid = false;
+    hasStaticMovableRefract = false;
     activeLiquidWaveRing = 0u;
     prevLiquidWaveRing = 0u;
     hasPrevLiquidWaveRing = false;
@@ -1758,6 +1762,7 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
 
     if (!rebuildMovable)
     {
+        CollectStaticRefractAabbs(*collector, staticMem);
         staticGeometryCount = geometryCount;
         staticVertexCount = vertexCount;
         staticPrimitiveCount = primitiveCount;
@@ -2492,6 +2497,8 @@ void RhiAccelStructs::AppendPreparedDynamicInstances(uint32_t frameIndex,
             const bool isRefractMask = (record.mask & INSTANCE_MASK_REFRACT) != 0u;
             hasRefractInstances |= isRefractMask;
             hasLiquidInstances |= isRefractMask && ((record.mask & INSTANCE_MASK_GLASS) == 0u);
+            hasDynamicRefractInstances |= isRefractMask;
+            hasDynamicLiquidInstances |= isRefractMask && ((record.mask & INSTANCE_MASK_GLASS) == 0u);
         });
 }
 
@@ -3375,6 +3382,8 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
         const bool isRefractMask = (inst.instanceMask & INSTANCE_MASK_REFRACT) != 0u;
         hasRefractInstances |= isRefractMask;
         hasLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
+        hasDynamicRefractInstances |= isRefractMask;
+        hasDynamicLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
     }
 }
 
@@ -3577,6 +3586,8 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
     hasGlassInstances = false;
     hasRefractInstances = false;
     hasLiquidInstances = false;
+    hasDynamicRefractInstances = false;
+    hasDynamicLiquidInstances = false;
     particleProxyActive[frameIndex] = false;
     smokeProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
@@ -3654,6 +3665,8 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     hasGlassInstances = false;
     hasRefractInstances = false;
     hasLiquidInstances = false;
+    hasDynamicRefractInstances = false;
+    hasDynamicLiquidInstances = false;
     particleProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
     lastTlasInstances[frameIndex].clear();
@@ -4446,6 +4459,206 @@ bool RhiAccelStructs::HasSubsurfaceInstances(uint32_t frameIndex) const
         }
     }
 
+    return false;
+}
+
+bool RhiAccelStructs::IsWorldAabbInFrustum(const float viewProj[16],
+                                           const float aabbMin[3],
+                                           const float aabbMax[3])
+{
+    if (viewProj == nullptr)
+    {
+        return true;
+    }
+
+    uint32_t outMask = 0x3Fu;
+    bool anyPositiveW = false;
+    for (uint32_t c = 0u; c < 8u; c++)
+    {
+        const float x = (c & 1u) ? aabbMax[0] : aabbMin[0];
+        const float y = (c & 2u) ? aabbMax[1] : aabbMin[1];
+        const float z = (c & 4u) ? aabbMax[2] : aabbMin[2];
+
+        const float cx = viewProj[0] * x + viewProj[4] * y + viewProj[8] * z + viewProj[12];
+        const float cy = viewProj[1] * x + viewProj[5] * y + viewProj[9] * z + viewProj[13];
+        const float cz = viewProj[2] * x + viewProj[6] * y + viewProj[10] * z + viewProj[14];
+        const float cw = viewProj[3] * x + viewProj[7] * y + viewProj[11] * z + viewProj[15];
+
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw))
+        {
+            return true;
+        }
+
+        if (cw > 0.0f)
+        {
+            anyPositiveW = true;
+        }
+
+        uint32_t cornerOut = 0u;
+        if (cx < -cw) cornerOut |= 1u;
+        if (cx >  cw) cornerOut |= 2u;
+        if (cy < -cw) cornerOut |= 4u;
+        if (cy >  cw) cornerOut |= 8u;
+        if (cz < 0.0f) cornerOut |= 16u;
+        if (cz >  cw) cornerOut |= 32u;
+        outMask &= cornerOut;
+    }
+
+    return anyPositiveW && (outMask == 0u);
+}
+
+void RhiAccelStructs::CollectStaticRefractAabbs(const VertexCollector &collector,
+                                                const StaticCollectorMemory &mem)
+{
+    staticLiquidAabbs.clear();
+    staticRefractAabbs.clear();
+    hasStaticMovableLiquid = false;
+    hasStaticMovableRefract = false;
+
+    const ShVertex *verts = collector.GetStagingVertexData();
+    if (asManager == nullptr)
+    {
+        return;
+    }
+
+    for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
+    {
+        if (component == nullptr)
+        {
+            continue;
+        }
+
+        const VertexCollectorFilterTypeFlags filter = component->GetFilter();
+        if ((filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) != 0 ||
+            (filter & VertexCollectorFilterTypeFlagBits::PT_REFRACT) == 0)
+        {
+            continue;
+        }
+
+        const bool isGlass =
+            (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
+            uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+        const bool isLiquid = !isGlass;
+
+        if ((filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0)
+        {
+            hasStaticMovableRefract = true;
+            if (isLiquid)
+            {
+                hasStaticMovableLiquid = true;
+            }
+            continue;
+        }
+
+        const auto &geoms = collector.GetASGeometries(filter);
+        const auto &ranges = collector.GetASBuildRangeInfos(filter);
+        if (verts == nullptr || geoms.size() != ranges.size())
+        {
+            hasStaticMovableRefract = true;
+            if (isLiquid)
+            {
+                hasStaticMovableLiquid = true;
+            }
+            continue;
+        }
+
+        for (size_t i = 0; i < geoms.size(); i++)
+        {
+            const auto &tri = geoms[i].geometry.triangles;
+            const uint32_t vCount = tri.maxVertex;
+            if (vCount == 0u || tri.vertexData.deviceAddress < mem.vertexBufferAddress)
+            {
+                continue;
+            }
+            const uint32_t baseVert =
+                uint32_t((tri.vertexData.deviceAddress - mem.vertexBufferAddress) / sizeof(ShVertex)) +
+                ranges[i].firstVertex;
+
+            const VkTransformMatrixKHR *xform = nullptr;
+            if (tri.transformData.deviceAddress >= mem.transformsBufferAddress && mem.transforms != nullptr)
+            {
+                const uint32_t xformIdx = uint32_t(
+                    (tri.transformData.deviceAddress - mem.transformsBufferAddress) /
+                    sizeof(VkTransformMatrixKHR));
+                xform = &mem.transforms[xformIdx];
+            }
+
+            WorldAabb aabb;
+            aabb.min[0] = aabb.min[1] = aabb.min[2] = std::numeric_limits<float>::max();
+            aabb.max[0] = aabb.max[1] = aabb.max[2] = -std::numeric_limits<float>::max();
+
+            for (uint32_t v = 0; v < vCount; v++)
+            {
+                const float *p = verts[baseVert + v].position;
+                float wx = p[0];
+                float wy = p[1];
+                float wz = p[2];
+                if (xform != nullptr)
+                {
+                    wx = xform->matrix[0][0] * p[0] + xform->matrix[0][1] * p[1] + xform->matrix[0][2] * p[2] + xform->matrix[0][3];
+                    wy = xform->matrix[1][0] * p[0] + xform->matrix[1][1] * p[1] + xform->matrix[1][2] * p[2] + xform->matrix[1][3];
+                    wz = xform->matrix[2][0] * p[0] + xform->matrix[2][1] * p[1] + xform->matrix[2][2] * p[2] + xform->matrix[2][3];
+                }
+                aabb.min[0] = std::min(aabb.min[0], wx);
+                aabb.min[1] = std::min(aabb.min[1], wy);
+                aabb.min[2] = std::min(aabb.min[2], wz);
+                aabb.max[0] = std::max(aabb.max[0], wx);
+                aabb.max[1] = std::max(aabb.max[1], wy);
+                aabb.max[2] = std::max(aabb.max[2], wz);
+            }
+
+            constexpr float kMargin = 0.25f;
+            for (int k = 0; k < 3; k++)
+            {
+                aabb.min[k] -= kMargin;
+                aabb.max[k] += kMargin;
+            }
+            staticRefractAabbs.push_back(aabb);
+            if (isLiquid)
+            {
+                staticLiquidAabbs.push_back(aabb);
+            }
+        }
+    }
+}
+
+bool RhiAccelStructs::HasVisibleLiquidInFrustum(const float viewProj[16]) const
+{
+    if (!hasLiquidInstances)
+    {
+        return false;
+    }
+    if (hasDynamicLiquidInstances || hasStaticMovableLiquid || viewProj == nullptr)
+    {
+        return true;
+    }
+    for (const WorldAabb &aabb : staticLiquidAabbs)
+    {
+        if (IsWorldAabbInFrustum(viewProj, aabb.min, aabb.max))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RhiAccelStructs::HasVisibleRefractInFrustum(const float viewProj[16]) const
+{
+    if (!hasRefractInstances)
+    {
+        return false;
+    }
+    if (hasDynamicRefractInstances || hasStaticMovableRefract || viewProj == nullptr)
+    {
+        return true;
+    }
+    for (const WorldAabb &aabb : staticRefractAabbs)
+    {
+        if (IsWorldAabbInFrustum(viewProj, aabb.min, aabb.max))
+        {
+            return true;
+        }
+    }
     return false;
 }
 

@@ -3034,6 +3034,10 @@ std::array<float, 4> RenderAndProbeCloudShadowCase(nvrhi::IDevice *device,
     Require(placement[0] > 0.5f, "active celestial caster must enable cloud shadow placement");
     Require(clouds.ResolveShadowPlacement(cfg.layer, cfg.shadow, cfg.quality)[0] > 0.5f,
             "ResolveShadowPlacement must enable active celestial caster");
+    qray::RhiCloudsPass::ShadowParams disabledShadow = cfg.shadow;
+    disabledShadow.cloudMarch[2] = -1.0f;
+    Require(qray::RhiCloudsPass::MakeShadowPlacement(cfg.layer, disabledShadow)[0] < 0.5f,
+            "disabled celestial caster must turn off cloud shadow placement");
     const auto uniform = BuildCloudShadowProbeUniform(cfg.layer, placement, cfg.customDir, cfg.camPos);
     const auto probe = Probe(device, frames, clouds, sky, uniform, probePath, false);
     return { probe[36], probe[37], probe[38], probe[39] };

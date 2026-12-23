@@ -16,6 +16,7 @@
 
 #include "RhiWaterCausticsPass.h"
 
+#include "RhiAccelStructs.h"
 #include "RhiFrameContext.h"
 #include "RhiLightSetAccess.h"
 #include "RhiLiquidWavePass.h"
@@ -30,6 +31,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1087,15 +1089,15 @@ bool RhiWaterCausticsPass::UploadPoolsIfNeeded(nvrhi::ICommandList *pCommandList
 {
     if (!poolsUploaded || uploadedStaticGeneration != staticGeneration)
     {
-        const std::vector<ShWaterCausticsPool> pools = BuildWaterCausticsPools(pWaveBuild, WATER_CAUSTICS_MAX_POOLS);
-        uploadedPoolCount = static_cast<uint32_t>(pools.size());
+        cachedAllPools = BuildWaterCausticsPools(pWaveBuild, WATER_CAUSTICS_MAX_POOLS);
+        uploadedPoolCount = static_cast<uint32_t>(cachedAllPools.size());
         uploadedStaticGeneration = staticGeneration;
         poolsUploaded = true;
 
-        if (!pools.empty())
+        if (!cachedAllPools.empty())
         {
-            rhi::writeBuffer(pCommandList, poolBuffer, pools.data(),
-                             pools.size() * sizeof(ShWaterCausticsPool));
+            rhi::writeBuffer(pCommandList, poolBuffer, cachedAllPools.data(),
+                             cachedAllPools.size() * sizeof(ShWaterCausticsPool));
             pCommandList->setBufferState(poolBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
             pCommandList->commitBarriers();
             poolBufferCleared = true;
@@ -1111,6 +1113,87 @@ bool RhiWaterCausticsPass::UploadPoolsIfNeeded(nvrhi::ICommandList *pCommandList
     }
 
     return uploadedPoolCount > 0u;
+}
+
+static bool IsAnyPoolReachableInFrustum(const std::vector<ShWaterCausticsPool> &pools,
+                                        const RhiWaterCausticsPass::RenderInputs &inputs)
+{
+    if (inputs.viewProj == nullptr)
+    {
+        return !pools.empty();
+    }
+
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildLiquidWaveBasis(inputs.settings.sceneUp, axisX, axisY);
+    float up[3] = { inputs.settings.sceneUp[0], inputs.settings.sceneUp[1], inputs.settings.sceneUp[2] };
+    const float upLenSq = up[0] * up[0] + up[1] * up[1] + up[2] * up[2];
+    if (!std::isfinite(upLenSq) || upLenSq <= 1e-8f)
+    {
+        up[0] = 0.0f;
+        up[1] = 0.0f;
+        up[2] = 1.0f;
+    }
+    else
+    {
+        const float inv = 1.0f / std::sqrt(upLenSq);
+        up[0] *= inv;
+        up[1] *= inv;
+        up[2] *= inv;
+    }
+
+    const float unitScale = std::max(inputs.settings.unitScale, 1e-4f);
+    const float maxDist = std::max(inputs.settings.maxDistance, 0.0f) * unitScale;
+    const float horizReach = std::min(maxDist, 7.5f * unitScale) + 0.5f * unitScale;
+
+    for (const ShWaterCausticsPool &pool : pools)
+    {
+        const float xs[2] = { pool.minMaxXY[0], pool.minMaxXY[2] };
+        const float ys[2] = { pool.minMaxXY[1], pool.minMaxXY[3] };
+        const float zs[2] = { pool.planeAndMeta[0] - maxDist, pool.planeAndMeta[0] + horizReach };
+
+        float aabbMin[3] = {
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+        };
+        float aabbMax[3] = {
+            -std::numeric_limits<float>::max(),
+            -std::numeric_limits<float>::max(),
+            -std::numeric_limits<float>::max(),
+        };
+
+        for (int ix = 0; ix < 2; ix++)
+        {
+            for (int iy = 0; iy < 2; iy++)
+            {
+                for (int iz = 0; iz < 2; iz++)
+                {
+                    const float px = axisX[0] * xs[ix] + axisY[0] * ys[iy] + up[0] * zs[iz];
+                    const float py = axisX[1] * xs[ix] + axisY[1] * ys[iy] + up[1] * zs[iz];
+                    const float pz = axisX[2] * xs[ix] + axisY[2] * ys[iy] + up[2] * zs[iz];
+                    aabbMin[0] = std::min(aabbMin[0], px);
+                    aabbMin[1] = std::min(aabbMin[1], py);
+                    aabbMin[2] = std::min(aabbMin[2], pz);
+                    aabbMax[0] = std::max(aabbMax[0], px);
+                    aabbMax[1] = std::max(aabbMax[1], py);
+                    aabbMax[2] = std::max(aabbMax[2], pz);
+                }
+            }
+        }
+
+        for (int k = 0; k < 3; k++)
+        {
+            aabbMin[k] -= horizReach;
+            aabbMax[k] += horizReach;
+        }
+
+        if (rhi::RhiAccelStructs::IsWorldAabbInFrustum(inputs.viewProj, aabbMin, aabbMax))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool RhiWaterCausticsPass::UpdateLiquidWaveBinding(nvrhi::ICommandList *pCommandList,
@@ -1185,7 +1268,8 @@ bool RhiWaterCausticsPass::PrepareRenderBindings(nvrhi::ICommandList *pCommandLi
                                                  nvrhi::BindingSetHandle &outLightSet,
                                                  uint32_t &outActiveAtlas)
 {
-    if (!UploadPoolsIfNeeded(pCommandList, inputs.pWaveBuild, inputs.staticGeneration))
+    if (!UploadPoolsIfNeeded(pCommandList, inputs.pWaveBuild, inputs.staticGeneration) ||
+        !IsAnyPoolReachableInFrustum(cachedAllPools, inputs))
     {
         return false;
     }

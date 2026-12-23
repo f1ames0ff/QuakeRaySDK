@@ -18,6 +18,7 @@
 #include "NvrhiFrameSkeleton.h"
 
 #include "../LiquidSplash.h"
+#include "../Matrix.h"
 #include "RhiAccelStructs.h"
 #include "RhiBloomPass.h"
 #include "RhiDecalPass.h"
@@ -2680,6 +2681,9 @@ void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
         waveBuild = &asMgr->GetStaticCollector()->GetLiquidWaveBuildResult();
     }
 
+    float viewProj[16] = {};
+    Matrix::Multiply(viewProj, sky.view, sky.projection);
+
     RhiWaterCausticsPass::RenderInputs inputs;
     inputs.topLevel = accelStructs->GetTopLevel(frameIndex);
     inputs.uniformBuffer = worldUniformBuffer.Get();
@@ -2689,6 +2693,7 @@ void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
     inputs.staticGeneration = accelStructs->GetStaticGeneration();
     inputs.pLiquidWavePass = liquidWavePass;
     inputs.settings = sky.waterCaustics;
+    inputs.viewProj = viewProj;
     inputs.width = sky.width;
     inputs.height = sky.height;
 
@@ -2722,7 +2727,14 @@ void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
     inputs.height = sky.height;
     inputs.resetHistory = resetHistory;
     inputs.murkSoftness = sky.godRays.murkSoftness;
-    inputs.hasLiquidGeometry = (accelStructs == nullptr) || accelStructs->HasLiquidInstances();
+    const bool cameraSubmerged =
+        pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
+        pUniform->cameraMediaType == MEDIA_TYPE_ACID;
+    float viewProj[16] = {};
+    Matrix::Multiply(viewProj, pUniform->view, pUniform->projection);
+    inputs.hasLiquidGeometry =
+        cameraSubmerged || (accelStructs == nullptr) ||
+        accelStructs->HasVisibleLiquidInFrustum(viewProj);
 
     waterMurkPass->Render(commandList, frameIndex, inputs);
 }
@@ -6147,8 +6159,14 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
         pUniform != nullptr &&
         (pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
          pUniform->cameraMediaType == MEDIA_TYPE_ACID);
+    float viewProj[16] = {};
+    if (pUniform != nullptr)
+    {
+        Matrix::Multiply(viewProj, pUniform->view, pUniform->projection);
+    }
     const bool hasLiquidOrSubmerged =
-        accelStructs == nullptr || accelStructs->HasLiquidInstances() || cameraSubmerged;
+        cameraSubmerged || accelStructs == nullptr ||
+        accelStructs->HasVisibleLiquidInFrustum(pUniform != nullptr ? viewProj : nullptr);
     volumeInputs.depthBounds = {
         sky.framebuffers,
         GetPrimaryOccluderDepth(frameIndex),
@@ -6323,8 +6341,14 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
             pUniform != nullptr &&
             (pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
              pUniform->cameraMediaType == MEDIA_TYPE_ACID);
+        float viewProj[16] = {};
+        if (pUniform != nullptr)
+        {
+            Matrix::Multiply(viewProj, pUniform->view, pUniform->projection);
+        }
         const bool hasRefractOrSubmerged =
-            accelStructs == nullptr || accelStructs->HasRefractInstances() || cameraSubmerged;
+            cameraSubmerged || accelStructs == nullptr ||
+            accelStructs->HasVisibleRefractInFrustum(pUniform != nullptr ? viewProj : nullptr);
         GodRaysFrameModes effectiveModes = modes;
         effectiveModes.sunShadowMapNeeded = shadow.rendered;
         effectiveModes.traceReflections =
