@@ -682,6 +682,7 @@ private:
                                       const std::string &needle) const;
     int32_t FindEntityFxCatalogBinding(const EntityFxCatalogItem &item) const;
     int32_t CreateEntityFxBindingFromCatalog(const EntityFxCatalogItem &item);
+    void SelectEntityFxCatalogItem(const EntityFxCatalogItem &item);
     void AddEntityFxCatalogItem(const EntityFxCatalogItem &item);
     void AppendEntityFxBuiltInCatalog();
     void AppendEntityFxSceneCatalog();

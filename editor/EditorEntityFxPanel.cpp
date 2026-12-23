@@ -1505,6 +1505,70 @@ int32_t EditorApp::CreateEntityFxBindingFromCatalog(const EntityFxCatalogItem &i
     return int32_t(m_entityFx.bindings.size() - 1);
 }
 
+void EditorApp::SelectEntityFxCatalogItem(const EntityFxCatalogItem &item)
+{
+    m_entityFx.selectedCatalogItem = item;
+    m_entityFx.hasSelectedCatalogItem = true;
+    const int32_t found = FindEntityFxCatalogBinding(item);
+    if (found >= 0)
+    {
+        SelectEntityFxBinding(found, true);
+        return;
+    }
+    SelectEntityFxBinding(-1, false);
+    if (!item.previewModel.empty())
+    {
+        EnsureEntityFxPreviewModel(item.previewModel);
+    }
+    else if (item.matchType == qray::fx::EffectMatchType::Model)
+    {
+        EnsureEntityFxPreviewModel(item.matchKey);
+    }
+}
+
+namespace
+{
+
+int CountCatalogItemBindings(const std::vector<qray::fx::EffectBinding> &bindings,
+                             const EditorApp::EntityFxCatalogItem &item)
+{
+    int count = 0;
+    const std::string key = NormalizeMatchKeyEff(item.matchKey);
+    for (const qray::fx::EffectBinding &b : bindings)
+    {
+        if (b.section == item.section && b.matchType == item.matchType &&
+            NormalizeMatchKeyEff(b.match) == key)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool IsCatalogItemSelected(bool hasSelected, const EditorApp::EntityFxCatalogItem &selected,
+                           const EditorApp::EntityFxCatalogItem &item)
+{
+    return hasSelected && selected.section == item.section &&
+           selected.matchType == item.matchType &&
+           NormalizeMatchKeyEff(selected.matchKey) == NormalizeMatchKeyEff(item.matchKey);
+}
+
+std::string FormatCatalogItemLabel(const EditorApp::EntityFxCatalogItem &item, int boundCount)
+{
+    std::string label = "[" + item.category + "] " + item.displayName;
+    if (boundCount <= 0)
+    {
+        return label;
+    }
+    label += EditorGuiHasIconFont()
+                 ? ("  [" + std::string(EditorGuiIconGlyph(EditorGuiIcon::Plug)) + " " +
+                    std::to_string(boundCount) + "]")
+                 : ("  [bound: " + std::to_string(boundCount) + "]");
+    return label;
+}
+
+} // namespace
+
 void EditorApp::DrawEntityFxCatalogList(const std::string &needle)
 {
     ImGui::BeginChild("##entity_fx_catalog", ImVec2(-1.0f, 150.0f * EditorGuiScale()), true);
@@ -1517,50 +1581,13 @@ void EditorApp::DrawEntityFxCatalogList(const std::string &needle)
             continue;
         }
         ++visibleCount;
-        int boundCount = 0;
-        for (const qray::fx::EffectBinding &b : m_entityFx.bindings)
-        {
-            if (b.section == item.section && b.matchType == item.matchType &&
-                NormalizeMatchKeyEff(b.match) == NormalizeMatchKeyEff(item.matchKey))
-            {
-                ++boundCount;
-            }
-        }
-        const bool isSelected =
-            m_entityFx.hasSelectedCatalogItem &&
-            m_entityFx.selectedCatalogItem.section == item.section &&
-            m_entityFx.selectedCatalogItem.matchType == item.matchType &&
-            NormalizeMatchKeyEff(m_entityFx.selectedCatalogItem.matchKey) ==
-                NormalizeMatchKeyEff(item.matchKey);
-        std::string label = "[" + item.category + "] " + item.displayName;
-        if (boundCount > 0)
-        {
-            label += EditorGuiHasIconFont()
-                         ? ("  [" + std::string(EditorGuiIconGlyph(EditorGuiIcon::Plug)) + " " +
-                            std::to_string(boundCount) + "]")
-                         : ("  [bound: " + std::to_string(boundCount) + "]");
-        }
+        const int boundCount = CountCatalogItemBindings(m_entityFx.bindings, item);
+        const bool isSelected = IsCatalogItemSelected(m_entityFx.hasSelectedCatalogItem,
+                                                      m_entityFx.selectedCatalogItem, item);
+        const std::string label = FormatCatalogItemLabel(item, boundCount);
         if (ImGui::Selectable((label + "###efcat" + std::to_string(ci)).c_str(), isSelected))
         {
-            m_entityFx.selectedCatalogItem = item;
-            m_entityFx.hasSelectedCatalogItem = true;
-            const int32_t found = FindEntityFxCatalogBinding(item);
-            if (found >= 0)
-            {
-                SelectEntityFxBinding(found, true);
-            }
-            else
-            {
-                SelectEntityFxBinding(-1, false);
-                if (!item.previewModel.empty())
-                {
-                    EnsureEntityFxPreviewModel(item.previewModel);
-                }
-                else if (item.matchType == qray::fx::EffectMatchType::Model)
-                {
-                    EnsureEntityFxPreviewModel(item.matchKey);
-                }
-            }
+            SelectEntityFxCatalogItem(item);
         }
         if (ImGui::IsItemHovered() && !item.source.empty())
         {

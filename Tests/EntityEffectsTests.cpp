@@ -1009,7 +1009,7 @@ void TestMultiInstanceUniqueIds()
     EntityObservation obs[3] = {};
     for (int i = 0; i < 3; ++i)
     {
-        obs[i].instanceId = uint64_t(100 + i);
+        obs[i].instanceId = uint64_t(100) + uint64_t(i);
         obs[i].classname = "light_torch_small_walltorch";
         obs[i].model = "progs/flame.mdl";
         obs[i].origin[0] = float(i + 1) * 5.0f;
@@ -1077,7 +1077,7 @@ void TestNearestCameraSorting()
     EntityObservation obs[10] = {};
     for (int i = 0; i < 10; ++i)
     {
-        obs[i].instanceId = uint64_t(10 + i);
+        obs[i].instanceId = uint64_t(10) + uint64_t(i);
         obs[i].model = "progs/flame.mdl";
         obs[i].origin[0] = xs[i];
         obs[i].forward[0] = 1.0f;
