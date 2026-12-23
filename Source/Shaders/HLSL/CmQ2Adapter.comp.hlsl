@@ -514,6 +514,8 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const float roughness = mrFb.y;
 
         float3 indirect = useFg ? fgIndir : SHToIrradiance(q2FetchReconstructedIndirectSH(pix, width, height), normal);
+        const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
+        const float NdotV = saturate(dot(normal, toViewerDir));
         float3 sdrAmbientAo = (float3)1.0;
         if (globalUniform.ssdoParams.x > 0.5 &&
             !wasSplit(throughputSample.a) &&
@@ -523,8 +525,6 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
             const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
             sdrAmbientAo = q2MultiBounceAO(effVis, albedo);
             indirect *= sdrAmbientAo;
-            const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
-            const float NdotV = saturate(dot(normal, toViewerDir));
             const float3 R = reflect(-toViewerDir, normal);
             const float specOcc = q2SpecularOcclusion(
                 NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
@@ -533,8 +533,8 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         }
         const float3 specular = directSpec + indirectSpec;
 
-        const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
-        const float3 ro_d = albedo * (1.0 - metallic);
+        const float3 ro_s = getSpecularColor(albedo, metallic);
+        const float3 ro_d = albedo * (1.0 - metallic) * saturate((float3)1.0 - q2EvalEnvBrdf(ro_s, roughness, NdotV));
 
         const bool onlyDirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0;
         const bool onlySpecular = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0;

@@ -263,7 +263,7 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     float3 irr = (float3)0.0;
     q2SampleLightVolumeOctahedral(hit.hitPosition, hit.normal, -rayDir, irr);
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
-    if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
+    if (hit.emission > 0.0 && isfinite(hit.emission))
     {
         const float hitDist = max(length(hit.hitPosition - origin), 0.0);
         const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
@@ -519,14 +519,6 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     outWeight = smoothstep(0.01, 0.08, min(edgeCur, edgePrev));
 }
 
-float3 specDemodEnvFresnelScale(const float3 specColor, const float ndotv, const float roughness)
-{
-    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.28, 0.55, roughness)), specColor);
-    const float3 F = specColor + (fresnelMax - specColor) * pow(1.0 - saturate(ndotv), 5.0);
-    const float envAtten = lerp(1.0, 0.78, smoothstep(0.15, 0.65, roughness));
-    return demodulateSpecular(F * envAtten, specColor);
-}
-
 bool specPayloadHitMoved(const ShPayload pl)
 {
     if (!doesPayloadContainHitInfo(pl))
@@ -620,7 +612,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
             surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
-            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
+            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -651,7 +643,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
             surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
-            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
+            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
         g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
         return;
     }
@@ -691,16 +683,29 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
             const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
             const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
-            const uint rayFlags = getAdditionalRayFlags();
+            const uint rayFlags = getAdditionalRayFlags() | ((surfRoughness > 0.25) ? RAY_FLAG_FORCE_OPAQUE : 0u);
+            const float specTMax = lerp(
+                min(globalUniform.rayLength, 48.0),
+                min(globalUniform.rayLength, 16.0),
+                smoothstep(0.15, 0.45, surfRoughness));
 
-            float hitT = globalUniform.rayLength;
+            float hitT = specTMax;
             const ShPayload specPayload = traceInlineRay(
-                rayOrigin, specDir, rayFlags, cullMask, rayTMin, globalUniform.rayLength, hitT);
+                rayOrigin, specDir, rayFlags, cullMask, rayTMin, specTMax, hitT);
             rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
-            fallbackRad = specResolveRtHit(specPayload, rayOrigin, specDir, surfRoughness, cluster);
-            fallbackHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
-            rtHitMoved = specPayloadHitMoved(specPayload);
+            if (!doesPayloadContainHitInfo(specPayload) && specTMax < globalUniform.rayLength)
+            {
+                fallbackRad = q2EvalRefitLightVolumeSpecular(
+                    surfPos, specDir, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
+                fallbackHitDist = clamp(specTMax, 0.0, 64.0);
+            }
+            else
+            {
+                fallbackRad = specResolveRtHit(specPayload, rayOrigin, specDir, surfRoughness, cluster);
+                fallbackHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
+                rtHitMoved = specPayloadHitMoved(specPayload);
+            }
         }
         else
         {
@@ -755,7 +760,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
             surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
-            * specDemodEnvFresnelScale(specColor, ndotv, surfRoughness);
+            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
         demodSpec = lerp(tracedDemod, lvDemod, lvBlend);
         specHitDist = lerp(specHitDist, 4.0, lvBlend);
     }

@@ -20,6 +20,7 @@
 #define DESC_SET_SPEC_UPSCALE 0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #include "ShaderCommonHLSLFunc.hlsli"
+#include "BRDF.hlsli"
 #include "FinalGatherCommon.hlsli"
 
 struct SpecUpscalePush
@@ -251,7 +252,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const bool isMovable = (instFlags & SURFACE_FLAG_MOVABLE) != 0u;
     const bool isFirstPerson = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const bool isViewer = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
-    const float roughness = g_spMetallicRoughness.Load(int3(cbPix, 0)).y;
+    const float2 metalRough = g_spMetallicRoughness.Load(int3(cbPix, 0)).xy;
+    const float roughness = metalRough.y;
     const float4 viewDirAndDist = g_spViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
 
@@ -260,7 +262,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float planeTol = max(abs(depthCurr) * (isDynamic ? 0.06 : lerp(0.035, 0.10, grazing)), 0.03);
 
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
-    const float roughSpecBlend = q2FgRoughSpecToDiffBlend(roughness);
+    const float NdotV = saturate(dot(surfNorm, -viewDir));
+    const float3 specColorFallback = getSpecularColor(float3(0.5, 0.5, 0.5), metalRough.x);
+    const float3 giSpecFallback = giDiffuse * q2EvalEnvBrdfDemod(specColorFallback, roughness, NdotV);
 
     const int2 minFg = (int2(groupID.xy) * 8) / step - int2(2, 2);
     const float2 fgCont = (float2(regPix) + 0.5) / float(step) - 0.5;
@@ -276,83 +280,124 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     float3 specMax = (float3)0.0;
     int validTapCount = 0;
 
-    if (roughSpecBlend < 0.999)
+    // Single-pass 5x5 gather with deferred top-2 outlier clamping (halves spEvalTap calls).
+    float3 peak1Rgb = (float3)0.0;
+    float peak1Hit = 0.0;
+    float peak1W = 0.0;
+    float peak1Lum = -1.0;
+    float3 peak2Rgb = (float3)0.0;
+    float peak2Hit = 0.0;
+    float peak2W = 0.0;
+    float peak2Lum = -1.0;
+    float logLumSum = 0.0;
+    float logW = 0.0;
+
+    for (int dy = -tapRadius; dy <= tapRadius; dy++)
     {
-        float logLumSum = 0.0;
-        float logW = 0.0;
-        for (int dy = -tapRadius; dy <= tapRadius; dy++)
+        for (int dx = -tapRadius; dx <= tapRadius; dx++)
         {
-            for (int dx = -tapRadius; dx <= tapRadius; dx++)
+            const int2 tapFg = baseFg + int2(dx, dy);
+            if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
             {
-                const int2 tapFg = baseFg + int2(dx, dy);
-                if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
-                {
-                    continue;
-                }
-                float4 tapSpec;
-                float w;
-                if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
-                {
-                    continue;
-                }
-                validTapCount++;
-                logLumSum += w * log(0.05 + max(getLuminance(tapSpec.rgb), 0.0));
-                logW += w;
+                continue;
             }
-        }
-
-        const bool afSpec = (globalUniform.antiFireflyEnabled != 0u);
-        const float geoLum = (logW > 1e-5) ? max(exp(logLumSum / logW) - 0.05, 0.0) : 0.0;
-        const float tapFloorBias = lerp(afSpec ? 0.14 : 0.22, afSpec ? 0.015 : 0.030, smoothstep(0.06, 0.28, roughness));
-        const float tapLumCap = (validTapCount >= 3)
-            ? max(geoLum * lerp(afSpec ? 4.5 : 6.0, afSpec ? 1.55 : 2.1, smoothstep(0.0, 0.25, roughness)),
-                  geoLum + tapFloorBias)
-            : 1e9;
-
-        for (int dy = -tapRadius; dy <= tapRadius; dy++)
-        {
-            for (int dx = -tapRadius; dx <= tapRadius; dx++)
+            float4 tapSpec;
+            float w;
+            if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
+                           depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
             {
-                const int2 tapFg = baseFg + int2(dx, dy);
-                if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
-                {
-                    continue;
-                }
-                float4 tapSpec;
-                float w;
-                if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
-                {
-                    continue;
-                }
-                const float tapLum = getLuminance(tapSpec.rgb);
-                const float3 clampedTapRgb = (tapLum > tapLumCap && tapLum > 1e-6)
-                    ? (tapSpec.rgb * (tapLumCap / tapLum))
-                    : tapSpec.rgb;
-                sumSpec += clampedTapRgb * w;
-                sumSpecHit += abs(tapSpec.w) * w;
-                sumDynHitW += (tapSpec.w < 0.0) ? w : 0.0;
-                sumSpecW += w;
-                sumSpecWSq += w * w;
-                specMin = min(specMin, clampedTapRgb);
-                specMax = max(specMax, clampedTapRgb);
+                continue;
+            }
+            validTapCount++;
+            const float tapLum = max(getLuminance(tapSpec.rgb), 0.0);
+            const float tapAbsHit = abs(tapSpec.w);
+            logLumSum += w * log(0.05 + tapLum);
+            logW += w;
+            sumSpecW += w;
+            sumSpecWSq += w * w;
+            sumDynHitW += (tapSpec.w < 0.0) ? w : 0.0;
+
+            float3 flushRgb = tapSpec.rgb;
+            float flushHit = tapAbsHit;
+            float flushW = w;
+            if (tapLum > peak1Lum)
+            {
+                flushRgb = peak2Rgb;
+                flushHit = peak2Hit;
+                flushW = peak2W;
+                peak2Rgb = peak1Rgb;
+                peak2Hit = peak1Hit;
+                peak2W = peak1W;
+                peak2Lum = peak1Lum;
+                peak1Rgb = tapSpec.rgb;
+                peak1Hit = tapAbsHit;
+                peak1W = w;
+                peak1Lum = tapLum;
+            }
+            else if (tapLum > peak2Lum)
+            {
+                flushRgb = peak2Rgb;
+                flushHit = peak2Hit;
+                flushW = peak2W;
+                peak2Rgb = tapSpec.rgb;
+                peak2Hit = tapAbsHit;
+                peak2W = w;
+                peak2Lum = tapLum;
+            }
+            if (flushW > 0.0)
+            {
+                sumSpec += flushRgb * flushW;
+                sumSpecHit += flushHit * flushW;
+                specMin = min(specMin, flushRgb);
+                specMax = max(specMax, flushRgb);
             }
         }
     }
 
+    const bool afSpec = (globalUniform.antiFireflyEnabled != 0u);
+    const float geoLum = (logW > 1e-5) ? max(exp(logLumSum / logW) - 0.05, 0.0) : 0.0;
+    const float tapFloorBias = lerp(afSpec ? 0.14 : 0.22, afSpec ? 0.015 : 0.030, smoothstep(0.06, 0.28, roughness));
+    const float tapLumCap = (validTapCount >= 3)
+        ? max(geoLum * lerp(afSpec ? 4.5 : 6.0, afSpec ? 1.55 : 2.1, smoothstep(0.0, 0.25, roughness)),
+              geoLum + tapFloorBias)
+        : 1e9;
+    const float baseMaxLum = getLuminance(specMax);
+    if (baseMaxLum > tapLumCap && baseMaxLum > 1e-6)
+    {
+        specMax *= (tapLumCap / baseMaxLum);
+    }
+    if (peak1W > 0.0)
+    {
+        const float3 c1 = (peak1Lum > tapLumCap && peak1Lum > 1e-6)
+            ? (peak1Rgb * (tapLumCap / peak1Lum))
+            : peak1Rgb;
+        sumSpec += c1 * peak1W;
+        sumSpecHit += peak1Hit * peak1W;
+        specMin = min(specMin, c1);
+        specMax = max(specMax, c1);
+    }
+    if (peak2W > 0.0)
+    {
+        const float3 c2 = (peak2Lum > tapLumCap && peak2Lum > 1e-6)
+            ? (peak2Rgb * (tapLumCap / peak2Lum))
+            : peak2Rgb;
+        sumSpec += c2 * peak2W;
+        sumSpecHit += peak2Hit * peak2W;
+        specMin = min(specMin, c2);
+        specMax = max(specMax, c2);
+    }
+
     const float effTaps = (sumSpecWSq > 1e-10) ? ((sumSpecW * sumSpecW) / sumSpecWSq) : 0.0;
-    float3 currSpec = (sumSpecW > 1e-4) ? (sumSpec / sumSpecW) : giDiffuse;
+    float3 currSpec = (sumSpecW > 1e-4) ? (sumSpec / sumSpecW) : giSpecFallback;
     const float currSpecHitDist = (sumSpecW > 1e-4) ? (sumSpecHit / sumSpecW) : max(viewDirAndDist.w, 0.0);
     const float dynHitFrac = (sumSpecW > 1e-4) ? saturate(sumDynHitW / sumSpecW) : 0.0;
-    currSpec = lerp(currSpec, giDiffuse, roughSpecBlend);
     if (!all(isfinite(currSpec)))
     {
         currSpec = (float3)0.0;
     }
 
-    const float3 effMin = (sumSpecW > 1e-4) ? lerp(specMin, giDiffuse, roughSpecBlend) : giDiffuse;
-    const float3 effMax = (sumSpecW > 1e-4) ? lerp(specMax, giDiffuse, roughSpecBlend) : giDiffuse;
+    const float3 effMin = (sumSpecW > 1e-4) ? specMin : giSpecFallback;
+    const float3 effMax = (sumSpecW > 1e-4) ? specMax : giSpecFallback;
 
     const bool allowTemporal = (g_spPush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
     const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
@@ -468,7 +513,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
             const float rawCurrSpecLum = currSpecLum;
             const float refSpecHi = max(rawCurrSpecLum, getLuminance(effMax));
-            const float tracedRough = roughBlend * (1.0 - roughSpecBlend);
+            // Deterministic LightVolume refit takes over at r >= Q2_SPEC_RT_ROUGHNESS_MAX (0.38 in v0.96.0);
+            // keep responsive decay there instead of locking history.
+            const float tracedRough = roughBlend * (1.0 - smoothstep(0.28, 0.38, roughness));
             const float flashFloor = max(getLuminance(giDiffuse) * 8.0 + 0.35, refSpecHi * 6.0 + 0.35);
             const float hugeFlashDrop = saturate((histSpecLum - flashFloor) / max(histSpecLum, 0.5));
             const float stationaryRough = isFirstPerson

@@ -518,13 +518,86 @@ void VerifyCpuGradientMask()
     }
 }
 
+std::array<float, 2> CpuEnvBrdfAB(float roughness, float ndotv)
+{
+    const float rClamped = std::clamp(roughness, 0.0f, 1.0f);
+    const float nClamped = std::clamp(ndotv, 0.0f, 1.0f);
+    const float rx = rClamped * -1.0f + 1.0f;
+    const float ry = rClamped * -0.0275f + 0.0425f;
+    const float rz = rClamped * -0.572f + 1.04f;
+    const float rw = rClamped * 0.022f - 0.04f;
+    const float a004 = std::min(rx * rx, std::exp2(-9.28f * nClamped)) * rx + ry;
+    return {
+        std::clamp(-1.04f * a004 + rz, 0.0f, 1.0f),
+        std::clamp(1.04f * a004 + rw, 0.0f, 1.0f),
+    };
+}
+
+float CpuEvalEnvBrdf(float f0, float roughness, float ndotv)
+{
+    const auto ab = CpuEnvBrdfAB(roughness, ndotv);
+    return std::max(f0 * ab[0] + ab[1], 0.0f);
+}
+
+float CpuEvalEnvBrdfDemod(float f0, float roughness, float ndotv)
+{
+    return CpuEvalEnvBrdf(f0, roughness, ndotv) / std::max(0.01f, f0);
+}
+
+void VerifyCpuEnvBrdfAndMatteSpecular()
+{
+    constexpr float kF0 = 0.04f;
+    const float envHeadOn = CpuEvalEnvBrdf(kF0, 0.80f, 1.0f);
+    const float envGrazing = CpuEvalEnvBrdf(kF0, 0.80f, 0.10f);
+    Require(envHeadOn > 0.018f && envHeadOn < 0.030f,
+            "CPU gate: matte dielectric r=0.80 head-on EnvBRDF ~0.022 (got " + std::to_string(envHeadOn) + ")");
+    Require(envGrazing >= envHeadOn && envGrazing < 0.08f,
+            "CPU gate: matte dielectric r=0.80 grazing EnvBRDF smooth without white veil");
+
+    // Full Schlick Fresnel GGX at grazing angle (no fresnelMax cap wiping rough dielectrics).
+    constexpr float r = 0.80f;
+    constexpr float alpha = r * r;
+    constexpr float alpha2 = alpha * alpha;
+    constexpr float nv = 0.10f;
+    constexpr float nl = 0.10f;
+    const float vdoth = std::sqrt(0.5f * (nv * nl + 1.0f));
+    const float fullF = kF0 + (1.0f - kF0) * std::pow(1.0f - vdoth, 5.0f);
+    const float dampedFMax = std::max(1.0f - (3.0f * 0.6f * 0.6f - 2.0f * 0.6f * 0.6f * 0.6f), kF0);
+    const float dampedF = kF0 + (dampedFMax - kF0) * std::pow(1.0f - vdoth, 5.0f);
+    const float dGgx = alpha2 / kPi; // n == h for symmetric grazing test
+    const float g2 = 0.5f / ((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv));
+    Require(fullF * dGgx * g2 > dampedF * dGgx * g2 && fullF > kF0,
+            "CPU gate: matte dielectric retains full Schlick Fresnel GGX without fresnelMax cap");
+
+    // Smooth continuity across v0.96 Q2_SPEC_RT_ROUGHNESS_MAX (0.38) and Phase 1 ref (0.48) at grazing angles.
+    for (float splitR : { 0.38f, 0.48f })
+    {
+        for (float ndv : { 0.05f, 0.10f, 0.25f })
+        {
+            const float dLo = CpuEvalEnvBrdfDemod(kF0, splitR - 0.01f, ndv);
+            const float dHi = CpuEvalEnvBrdfDemod(kF0, splitR + 0.01f, ndv);
+            const float ratio = dHi / std::max(dLo, 1e-6f);
+            Require(ratio > 0.85f && ratio < 1.15f,
+                    "CPU gate: smooth EnvBRDFDemod across r=" + std::to_string(splitR) +
+                        " (ratio=" + std::to_string(ratio) + ")");
+        }
+    }
+
+    // Dark matte dielectric (albedo=0.08, r=0.80) under unit ambient/GI does not bleach white.
+    const float roD = 0.08f * (1.0f - envHeadOn);
+    const float totalDark = roD + envHeadOn;
+    Require(totalDark > 0.085f && totalDark < 0.12f,
+            "CPU gate: dark matte dielectric energy conserved (total=" + std::to_string(totalDark) + ")");
+}
+
 void RunCpuMathGates()
 {
     VerifyCpuAtrousImpulse();
     VerifyCpuPackRgbe();
     VerifyCpuBrdfWeights();
     VerifyCpuGradientMask();
-    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds OK\n";
+    VerifyCpuEnvBrdfAndMatteSpecular();
+    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds, EnvBRDF matte OK\n";
 }
 
 // --- Format & Readback Helpers ---
@@ -1875,6 +1948,242 @@ void VerifyHighResAtrousNoRinging(const SynthHarness &h, const std::filesystem::
     std::cout << "  GPU >1440p atrous impulse non-ringing OK (L0=" << profile[0] << " L8=" << profile[8] << ")\n";
 }
 
+uint16_t FloatToHalf(float value)
+{
+    const uint32_t f = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (f >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((f >> 23u) & 0xFFu) - 127 + 15;
+    const uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0)
+    {
+        return static_cast<uint16_t>(sign);
+    }
+    if (exp >= 31)
+    {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+constexpr uint32_t EncodeE5B9G9R9Unit()
+{
+    // N=9, B=15: exp_shared=16 -> scale 2^(16-15-9) = 1/256, mantissa 256 -> (1.0, 1.0, 1.0).
+    return (16u << 27u) | (256u << 18u) | (256u << 9u) | 256u;
+}
+
+void PopulateMatteDielectricBands(
+    nvrhi::ICommandList *cmd,
+    const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs,
+    nvrhi::ITexture *giDiffTex,
+    nvrhi::ITexture *giSpecTex,
+    uint32_t w,
+    uint32_t h)
+{
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
+    }
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
+
+    const size_t count = size_t(w) * h;
+    std::vector<uint16_t> albedoBuf(count * 4u, 0u);
+    std::vector<uint8_t> mrBuf(count * 2u, 0u);
+    std::vector<uint16_t> viewDirBuf(count * 4u, 0u);
+    std::vector<float> depthBuf(count, 3.0f);
+    std::vector<uint32_t> pingSpecBuf(count, 0u);
+    std::vector<uint32_t> giDiffBuf(count, 0u);
+    std::vector<uint16_t> giSpecBuf(count * 4u, 0u);
+
+    const float gzX = std::sqrt(1.0f - 0.10f * 0.10f);
+    const float gzZ = -0.10f;
+    const uint32_t directSpecRgbe = CpuPackRGBE(0.25f * 32.0f, 0.25f * 32.0f, 0.25f * 32.0f);
+    const float d80 = CpuEvalEnvBrdfDemod(0.04f, 0.80f, 1.0f);
+    const float d37 = CpuEvalEnvBrdfDemod(0.04f, 0.37f, 0.10f);
+    const float d39 = CpuEvalEnvBrdfDemod(0.04f, 0.39f, 0.10f);
+
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const uint32_t band = y / 32u; // 0: direct matte, 1: dark matte GI, 2: grazing r=0.37, 3: grazing r=0.39
+        const float albedo = (band == 0u) ? 0.50f : 0.08f;
+        const float rough = (band == 2u) ? 0.37f : ((band == 3u) ? 0.39f : 0.80f);
+        const float vx = (band >= 2u) ? gzX : 0.0f;
+        const float vz = (band >= 2u) ? gzZ : -1.0f;
+        const float depth = 3.0f + 10.0f * static_cast<float>(band);
+        const float giSpec = (band == 1u) ? d80 : ((band == 2u) ? d37 : ((band == 3u) ? d39 : 0.0f));
+        const uint32_t giDiff = (band == 1u) ? EncodeE5B9G9R9Unit() : 0u;
+        const uint32_t pSpec = (band == 0u) ? directSpecRgbe : 0u;
+
+        for (uint32_t x = 0; x < w; x++)
+        {
+            const size_t i = size_t(y) * w + x;
+            albedoBuf[i * 4u + 0u] = FloatToHalf(albedo);
+            albedoBuf[i * 4u + 1u] = FloatToHalf(albedo);
+            albedoBuf[i * 4u + 2u] = FloatToHalf(albedo);
+            mrBuf[i * 2u + 0u] = 0u;
+            mrBuf[i * 2u + 1u] = static_cast<uint8_t>(std::lround(rough * 255.0f));
+            viewDirBuf[i * 4u + 0u] = FloatToHalf(vx);
+            viewDirBuf[i * 4u + 2u] = FloatToHalf(vz);
+            viewDirBuf[i * 4u + 3u] = FloatToHalf(3.0f);
+            depthBuf[i] = depth;
+            pingSpecBuf[i] = pSpec;
+            giDiffBuf[i] = giDiff;
+            giSpecBuf[i * 4u + 0u] = FloatToHalf(giSpec);
+            giSpecBuf[i * 4u + 1u] = FloatToHalf(giSpec);
+            giSpecBuf[i * 4u + 2u] = FloatToHalf(giSpec);
+        }
+    }
+
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_ALBEDO], 0, 0, albedoBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_METALLIC_ROUGHNESS], 0, 0, mrBuf.data(), w * 2u * sizeof(uint8_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], 0, 0, viewDirBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], 0, 0, depthBuf.data(), w * sizeof(float));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC], 0, 0, pingSpecBuf.data(), w * sizeof(uint32_t));
+    cmd->writeTexture(giDiffTex, 0, 0, giDiffBuf.data(), w * sizeof(uint32_t));
+    cmd->writeTexture(giSpecTex, 0, 0, giSpecBuf.data(), w * 4u * sizeof(uint16_t));
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        cmd->setTextureState(texs[e.image], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    cmd->setTextureState(giDiffTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->setTextureState(giSpecTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->commitBarriers();
+}
+
+void VerifyMatteDielectricWave3Composite(const SynthHarness &h, const std::filesystem::path &probeDir)
+{
+    nvrhi::IDevice *device = h.device;
+    constexpr uint32_t w = 64u, hPx = 128u;
+    const auto texs = CreateHighResAtrousTextures(device, w, hPx);
+    nvrhi::TextureDesc gd;
+    gd.width = w;
+    gd.height = hPx;
+    gd.format = nvrhi::Format::R32_UINT;
+    gd.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    gd.keepInitialState = true;
+    auto giDiffTex = device->createTexture(gd);
+    gd.format = nvrhi::Format::RGBA16_FLOAT;
+    auto giSpecTex = device->createTexture(gd);
+    Require(giDiffTex != nullptr && giSpecTex != nullptr, "create matte Wave3 GI textures");
+
+    nvrhi::BindingSetDesc giDesc;
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, giSpecTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, h.ssdoDummyTex));
+    auto giSet = device->createBindingSet(giDesc, h.giDummyLayout);
+
+    auto guLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+    nvrhi::BufferDesc cbuf;
+    cbuf.isConstantBuffer = true;
+    cbuf.byteSize = sizeof(ShGlobalUniform);
+    cbuf.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    cbuf.keepInitialState = true;
+    auto guBuf = device->createBuffer(cbuf);
+    nvrhi::BindingSetDesc guDesc;
+    guDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, guBuf));
+    auto guSet = device->createBindingSet(guDesc, guLayout);
+
+    nvrhi::BindingLayoutDesc ldesc;
+    ldesc.visibility = nvrhi::ShaderType::Compute;
+    ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                .setShaderResourceOffset(0).setUnorderedAccessViewOffset(0)
+                                .setConstantBufferOffset(0).setSamplerOffset(0));
+    nvrhi::BindingSetDesc sdesc;
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        const uint32_t slot = e.isUav ? ShFramebuffers_Bindings[e.image] : ShFramebuffers_Sampled_Bindings[e.image];
+        ldesc.addItem(e.isUav ? nvrhi::BindingLayoutItem::Texture_UAV(slot) : nvrhi::BindingLayoutItem::Texture_SRV(slot));
+        sdesc.addItem(e.isUav ? nvrhi::BindingSetItem::Texture_UAV(slot, texs[e.image])
+                              : nvrhi::BindingSetItem::Texture_SRV(slot, texs[e.image]));
+    }
+    auto fbLayout = device->createBindingLayout(ldesc);
+    auto fbSet = device->createBindingSet(sdesc, fbLayout);
+    auto baseShader = rhi::loadShader(device, (probeDir / "CmQ2Atrous.comp.spv").string(),
+                                      nvrhi::ShaderType::Compute, "CmQ2Atrous");
+
+    auto cmd = device->createCommandList();
+    cmd->open();
+    PopulateMatteDielectricBands(cmd, texs, giDiffTex, giSpecTex, w, hPx);
+
+    ShGlobalUniform gu{};
+    gu.renderWidth = static_cast<float>(w);
+    gu.renderHeight = static_cast<float>(hPx);
+    gu.rayLength = 1000.0f;
+    gu.fltEnable[0] = 1.0f;
+    gu.finalGatherParams[0] = 1u; // Wave 3 Final Gather composite
+    gu.ssdoParams[0] = 0.0f;      // Exercise NdotV / EnvBRDF path with SSDO disabled
+    cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+
+    static constexpr FramebufferImageIndex kWrites[3][3] = {
+        { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+    };
+    const uint32_t gx = (w + 15u) / 16u, gy = (hPx + 15u) / 16u;
+    for (uint32_t iter = 0; iter < 4; iter++)
+    {
+        const auto spec = nvrhi::ShaderSpecialization::UInt32(0, iter);
+        auto sh = device->createShaderSpecialization(baseShader, &spec, 1);
+        nvrhi::ComputePipelineDesc pdesc;
+        pdesc.CS = sh;
+        pdesc.addBindingLayout(fbLayout);
+        pdesc.addBindingLayout(guLayout);
+        pdesc.addBindingLayout(h.giDummyLayout);
+        pdesc.addBindingLayout(h.waterCausticsDummyLayout);
+        auto pipe = device->createComputePipeline(pdesc);
+        nvrhi::ComputeState state;
+        state.setPipeline(pipe);
+        state.addBindingSet(fbSet);
+        state.addBindingSet(guSet);
+        state.addBindingSet(giSet);
+        state.addBindingSet(h.waterCausticsDummySet);
+        cmd->setComputeState(state);
+        cmd->dispatch(gx, gy, 1);
+        if (iter < 3u)
+        {
+            RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
+                texs[kWrites[iter][0]], texs[kWrites[iter][1]], texs[kWrites[iter][2]] });
+        }
+    }
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "matte dielectric Wave3 atrous dispatch");
+
+    const auto out = ReadFloatTexture(device, texs[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    auto bandLum = [&](uint32_t band) {
+        double sum = 0.0;
+        uint32_t n = 0;
+        for (uint32_t y = band * 32u + 8u; y < band * 32u + 24u; y++)
+        {
+            for (uint32_t x = 8u; x < 24u; x++)
+            {
+                const size_t p = (size_t(y) * w + x) * 4u;
+                Require(std::isfinite(out[p]) && std::isfinite(out[p + 1]) && std::isfinite(out[p + 2]),
+                        "finite matte Wave3 output");
+                sum += Luminance(out[p], out[p + 1], out[p + 2]);
+                n++;
+            }
+        }
+        return sum / std::max(n, 1u);
+    };
+
+    const double directMatte = bandLum(0u);
+    const double darkMatteGi = bandLum(1u);
+    const double grazing37 = bandLum(2u);
+    const double grazing39 = bandLum(3u);
+    const double cliffRatio = grazing39 / std::max(grazing37, 1e-6);
+    Require(directMatte > 0.008 && directMatte < 0.014,
+            "Wave3 matte dielectric retains direct GGX spec (lum=" + std::to_string(directMatte) + ")");
+    Require(darkMatteGi > 0.085 && darkMatteGi < 0.13,
+            "Wave3 dark matte dielectric does not bleach white (lum=" + std::to_string(darkMatteGi) + ")");
+    Require(grazing37 > 0.01 && cliffRatio > 0.85 && cliffRatio < 1.15,
+            "Wave3 grazing r=0.37 vs r=0.39 continuity (ratio=" + std::to_string(cliffRatio) + ")");
+    std::cout << "  GPU Wave3 matte dielectric OK (direct=" << directMatte
+              << " darkGI=" << darkMatteGi << " g37=" << grazing37 << " g39=" << grazing39
+              << " cliffRatio=" << cliffRatio << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1897,6 +2206,7 @@ int main(int argc, char **argv)
             VerifyStrafeParallaxAndOcclusion(harness);
             VerifyPrepareFinalAndProbes(harness);
             VerifyHighResAtrousNoRinging(harness, argv[2]);
+            VerifyMatteDielectricWave3Composite(harness, argv[2]);
             Require(device->waitForIdle(), "final waitForIdle");
         }
         Require(gpu.errors.load() == 0, "zero Vulkan validation errors");

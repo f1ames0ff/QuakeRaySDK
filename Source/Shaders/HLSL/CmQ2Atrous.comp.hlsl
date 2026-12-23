@@ -186,7 +186,6 @@ filter_image(
     out float4 filtered_moments)
 {
     const int2 centerLds = int2(groupThreadID.xy) + int2(1, 1);
-    const bool useFgGlobal = (globalUniform.finalGatherParams.x != 0u);
 
     float3 color_center_hf;
     float3 color_center_spec = (float3)0.0;
@@ -229,9 +228,7 @@ filter_image(
         }
         color_center_hf = q2UnpackRGBE(img_hf.Load( ipos ).r);
         roughness_center = framebufMetallicRoughness_Sampled.Load(int3( ipos, 0 )).y;
-        const bool skipCenterSpecRead = (q2AtrousIteration == 3u) && useFgGlobal
-            && (roughness_center >= (FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH));
-        color_center_spec = skipCenterSpecRead ? (float3)0.0 : q2UnpackRGBE(img_spec.Load( ipos ).r);
+        color_center_spec = q2UnpackRGBE(img_spec.Load( ipos ).r);
         moments_center = img_moments.Load( ipos );
         normal_center = texelFetchNormal(ipos);
         const float4 pos_center_enc = framebufSurfacePosition_Sampled.Load(int3( ipos, 0 ));
@@ -249,9 +246,7 @@ filter_image(
         return;
     }
 
-    const bool specDiscarded = useFgGlobal
-        && (roughness_center >= (FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH));
-    const bool specActive = (Q2_ATROUS_ITERATIONS_SPEC > q2AtrousIteration) && !specDiscarded;
+    const bool specActive = (Q2_ATROUS_ITERATIONS_SPEC > q2AtrousIteration);
 
     float fwidth_depth = framebufDepthGrad_Sampled.Load(int3( ipos, 0 )).r;
 
@@ -446,7 +441,7 @@ filter_image(
     {
         float normal_weight_scale_spec = clamp(hist_len_spec / 8.0, 0.0, 1.0);
         const float bump_amt = smoothstep(0.002, 0.04, 1.0 - saturate(dot(normal_center, geo_normal_center)));
-        float base_n_spec = clamp(roughnessSquaredToSpecPower(roughness_center), 4.0, 64.0) * Q2_FLT_ATROUS_NORMAL_SPEC;
+        float base_n_spec = clamp(roughnessSquaredToSpecPower(square(roughness_center)), 4.0, 64.0) * Q2_FLT_ATROUS_NORMAL_SPEC;
         normal_weight_spec = lerp(base_n_spec, min(base_n_spec, 28.0), bump_amt * active_noise_t) * normal_weight_scale_spec;
 
         if (spec_hit_dist < 0.0 && depth_center > 1e-4 && !isSkyPix(ipos) && dot(normal_center, normal_center) > 0.5)
@@ -951,16 +946,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 ? q2LoadGiUpscaledDiffuse(regPix)
                 : q2SHToIrradiance(filtered_lf, normal);
 
-            // Blend ultra-rough specular into total irradiance (direct + indirect) near 1.0
-            // for metals so rough metals retain direct light, while rough dielectrics fall
-            // back to indirect only and attenuate their achromatic F0 coat via ro_s so dark
-            // matte walls never pick up a flat +0.04 white veil.
+            const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
+            const float NdotV = saturate(dot(normal, toViewerDir));
+            const float3 ro_s = getSpecularColor(albedo, metallic);
+            const float3 ro_d = albedo * (1.0 - metallic) * saturate((float3)1.0 - q2EvalEnvBrdf(ro_s, roughness, NdotV));
+
+            // Keep direct GGX specular intact for all roughnesses in Wave 3; in Wave 1 legacy GI,
+            // scale dielectric rough fallback by EnvBRDFDemod so dark matte stone does not bleach white.
             const float roughBlend = smoothstep(
                 FAKE_ROUGH_SPECULAR_THRESHOLD,
                 FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH,
                 roughness);
-            const float3 roughSpecFallback = lerp(indirect, diffuse + indirect, saturate(metallic));
-            float3 directSpecOut = lerp(filtered_spec, diffuse * saturate(metallic), roughBlend);
+            const float3 roughSpecFallback = lerp(
+                indirect * q2EvalEnvBrdfDemod(ro_s, roughness, NdotV),
+                diffuse + indirect,
+                saturate(metallic));
+            float3 directSpecOut = filtered_spec;
             float3 indirectSpec = useFg ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb : (float3)0.0;
             float3 combinedWave1Spec = useFg ? (float3)0.0 : lerp(filtered_spec, roughSpecFallback, roughBlend);
 
@@ -973,8 +974,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
                 sdrAmbientAo = q2MultiBounceAO(effVis, albedo);
                 indirect *= sdrAmbientAo;
-                const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
-                const float NdotV = saturate(dot(normal, toViewerDir));
                 const float3 R = reflect(-toViewerDir, normal);
                 const float specOcc = q2SpecularOcclusion(
                     NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
@@ -989,9 +988,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 }
             }
             const float3 specular = useFg ? (directSpecOut + indirectSpec) : combinedWave1Spec;
-
-            const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
-            const float3 ro_d = albedo * (1.0 - metallic);
 
             const bool onlyDirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0;
             const bool onlySpecular = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0;
