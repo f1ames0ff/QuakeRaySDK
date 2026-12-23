@@ -860,7 +860,7 @@ void RhiWaterMurkPass::Render(nvrhi::ICommandList *pCommandList,
     }
 
     if (inputs.framebuffers == nullptr || inputs.width == 0u || inputs.height == 0u ||
-        !IsAboveWaterMurkActive(inputs.uniform))
+        !inputs.hasLiquidGeometry || !IsAboveWaterMurkActive(inputs.uniform))
     {
         SkipFrame(pCommandList, frameIndex);
         return;

@@ -890,13 +890,15 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
     const uint surfFlagMask = uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON) | SURFACE_FLAG_MOVABLE;
     const uint curMask = matchSurf.instCustomIndex & surfFlagMask;
 
-    static const int2 kCardinalOffsets[4] =
+    const uint parity = globalUniform.frameId & 1u;
+    const int2 kCardinalOffsets[2] =
     {
-        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
+        (parity == 0u) ? int2(-1, 0) : int2(1, 0),
+        (parity == 0u) ? int2(0, -1) : int2(0, 1)
     };
 
     [unroll]
-    for (uint ni = 0u; ni < 4u; ni++)
+    for (uint ni = 0u; ni < 2u; ni++)
     {
         const int2 off = kCardinalOffsets[ni];
         const int2 nPix = isSplitSurface
@@ -934,7 +936,7 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
 }
 
 // 6-tap phase-stratified screen-space depth check, invoked ONLY outside the M-candidate loop on at
-// most 6 unhinted Top-8 lights that compete with the brightest known visible light.
+// most 4 unhinted Top-8 lights that compete with the brightest known visible light.
 float q2RestirScreenMarchVis(const uint lightIndex, const Q2RestirCandidateVisContext ctx)
 {
     if (!ctx.screenMarchValid || !q2RestirIsRegularLight(lightIndex))
@@ -1299,10 +1301,15 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
             {
                 if ((needsScreenCheckMask & (1u << b2)) != 0u &&
                     visCtx.screenMarchValid &&
-                    marchesUsed < 6u &&
+                    marchesUsed < 4u &&
                     unocc[b2] > bestKnownVisTarget * 0.35)
                 {
-                    vis[b2] = unocc[b2] * q2RestirScreenMarchVis(ids[b2], visCtx);
+                    const float marchVis = q2RestirScreenMarchVis(ids[b2], visCtx);
+                    vis[b2] = unocc[b2] * marchVis;
+                    if (marchVis > 0.5)
+                    {
+                        bestKnownVisTarget = max(bestKnownVisTarget, vis[b2]);
+                    }
                     marchesUsed++;
                 }
                 prep.topVisSum += vis[b2];

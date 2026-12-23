@@ -48,6 +48,10 @@ RaytracingAccelerationStructure topLevelAS;
 [[vk::binding(5, DESC_SET_CAUSTICS)]] Texture2D<uint4>                       g_causticsIsSky;
 [[vk::binding(6, DESC_SET_CAUSTICS), vk::image_format("rgba16f")]]
 RWTexture2D<float4> g_outWaterCaustics;
+[[vk::binding(7, DESC_SET_CAUSTICS), vk::image_format("r8ui")]]
+RWTexture2D<uint> g_outCausticsTileMask;
+
+groupshared uint s_tileNonZero;
 
 struct CausticsPreCandList
 {
@@ -171,11 +175,13 @@ float causticsTraceToWater(const float3 origin,
                            out float3 outHitPos,
                            out bool outIsAcid,
                            out uint outWaterCluster,
-                           out ShWaterParams outWp)
+                           out ShWaterParams outWp,
+                           out bool outHitOpaqueEarly)
 {
     outHitPos = (float3)0.0;
     outIsAcid = false;
     outWaterCluster = 0u;
+    outHitOpaqueEarly = false;
     outWp = (ShWaterParams)0;
     outWp.color = globalUniform.waterColorAndDensity.rgb;
     outWp.transparency = 1.0;
@@ -249,6 +255,10 @@ float causticsTraceToWater(const float3 origin,
     const bool isAcid = (committed.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_ACID) != 0u;
     if (!isWater && !isAcid)
     {
+        if (query.CommittedRayT() < expectedDist * 0.75)
+        {
+            outHitOpaqueEarly = true;
+        }
         return 0.0;
     }
 
@@ -337,7 +347,8 @@ float causticsEvalLightVisibility(const CausticsPoolHitInput hit,
                                   const float3 lwAx,
                                   const float3 lwAy,
                                   const float2 landedXY,
-                                  const float filterEps)
+                                  const float filterEps,
+                                  const uint tapCount)
 {
     const float2 hitXY = float2(dot(hit.shadowWaterBasePos, lwAx), dot(hit.shadowWaterBasePos, lwAy));
     float2 shift = landedXY - hitXY;
@@ -364,21 +375,23 @@ float causticsEvalLightVisibility(const CausticsPoolHitInput hit,
     const float ign = frac(52.9829189 * frac(0.06711056 * float(hit.halfPix.x) +
                                               0.00583715 * float(hit.halfPix.y)));
     const float phi = 6.2831853 * ign;
-    const float tapRadii[4] = { 0.42, 0.72, 0.88, 1.00 };
 
+    const uint count = (tapCount <= 1u) ? 1u : 2u;
+    const float invCount = (count == 1u) ? 1.0 : 0.5;
     float visSum = 0.0;
-    [unroll]
-    for (uint k = 0u; k < 4u; k++)
+    [loop]
+    for (uint k = 0u; k < count; k++)
     {
-        const float angle = phi + float(k) * 1.5707963;
-        const float2 disk = float2(cos(angle), sin(angle)) * tapRadii[k];
+        const float radius = (count == 1u) ? 0.65 : ((k == 0u) ? 0.55 : 0.90);
+        const float angle = phi + float(k) * 3.14159265;
+        const float2 disk = float2(cos(angle), sin(angle)) * radius;
         const float3 tapWater = shiftedBase + (lwAx * disk.x + lwAy * disk.y) * waterSpread;
         const float3 tapTarget = hit.isSun
             ? (tapWater + hit.toLight * max(globalUniform.rayLength, 100.0))
             : (hit.lightTarget + (tX * disk.x + tY * disk.y) * targetSpread);
         if (causticsTraceLightVisible(tapWater, worldUp, tapTarget, hit.isSun, hit.lightRadius, hit.unitScale))
         {
-            visSum += 0.25;
+            visSum += invCount;
         }
     }
     return visSum;
@@ -426,7 +439,7 @@ void causticsAccumulatePoolHit(const CausticsPoolHitInput hit,
     float visFactor = 1.0;
     if (hit.traceLightShadow)
     {
-        visFactor = causticsEvalLightVisibility(hit, worldUp, lwAx, lwAy, opt.landedXY, opt.filterEps);
+        visFactor = causticsEvalLightVisibility(hit, worldUp, lwAx, lwAy, opt.landedXY, opt.filterEps, 2u);
         if (visFactor <= 1e-4)
         {
             return;
@@ -530,9 +543,10 @@ void causticsEvalPoolSun(const ShWaterCausticsPool pool,
     bool hitAcid;
     uint waterCluster;
     ShWaterParams wp;
+    bool hitOpaqueEarly;
     const float waterVis = causticsTraceToWater(
         originP, rayVec / expectedDist, expectedDist, maxDist,
-        unitScale, waterHitPos, hitAcid, waterCluster, wp);
+        unitScale, waterHitPos, hitAcid, waterCluster, wp, hitOpaqueEarly);
     if (waterVis <= 1e-4)
     {
         return;
@@ -809,6 +823,9 @@ void causticsResolveLocalCandidates(const CausticsPreCandList preList,
     }
     uint visCount = 0u;
     float cutoffScore = 0.0;
+    const float reflMaxDist = min(maxDist, 7.5 * unitScale);
+    uint occKeys[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    uint occCounts[4] = { 0u, 0u, 0u, 0u };
 
     const uint preCount = min(preList.count, WATER_CAUSTICS_PRE_CAND_COUNT);
     for (uint slot = 0u; slot < preCount; slot++)
@@ -823,7 +840,28 @@ void causticsResolveLocalCandidates(const CausticsPreCandList preList,
         const uint lightIndex = key & 0xFFFFu;
         const uint poolIdx = (key >> 16u) & 0xFFu;
         const bool isReflected = ((key >> 24u) & 1u) != 0u;
+        const uint poolSideKey = (poolIdx << 1u) | (isReflected ? 1u : 0u);
+        uint occSlot = 4u;
+        bool poolOccluded = false;
+        [unroll]
+        for (uint os = 0u; os < 4u; os++)
+        {
+            if (occKeys[os] == poolSideKey)
+            {
+                occSlot = os;
+                poolOccluded = (occCounts[os] >= 2u);
+            }
+            else if (occSlot == 4u && occKeys[os] == 0xFFFFFFFFu)
+            {
+                occSlot = os;
+            }
+        }
+        if (poolOccluded)
+        {
+            continue;
+        }
 
+        const float candMaxDist = isReflected ? reflMaxDist : maxDist;
         float3 wPlane;
         float distPW;
         float distWL;
@@ -832,7 +870,7 @@ void causticsResolveLocalCandidates(const CausticsPreCandList preList,
         float candScore;
         if (!causticsEvalLocalLightGeom(
                 lightIndex, causticsPools[poolIdx], isReflected,
-                surfPos, pXY, pZ, normalGeom, normalShading, maxDist, unitScale,
+                surfPos, pXY, pZ, normalGeom, normalShading, candMaxDist, unitScale,
                 wPlane, distPW, distWL, lInfo, envelopeWeight, candScore))
         {
             continue;
@@ -851,11 +889,17 @@ void causticsResolveLocalCandidates(const CausticsPreCandList preList,
         bool hitAcid;
         uint waterCluster;
         ShWaterParams wp;
+        bool hitOpaqueEarly;
         const float waterVis = causticsTraceToWater(
-            originP, rayVec / expectedDist, expectedDist, maxDist,
-            unitScale, waterHitPos, hitAcid, waterCluster, wp);
+            originP, rayVec / expectedDist, expectedDist, candMaxDist,
+            unitScale, waterHitPos, hitAcid, waterCluster, wp, hitOpaqueEarly);
         if (waterVis <= 1e-4)
         {
+            if (hitOpaqueEarly && occSlot < 4u)
+            {
+                occKeys[occSlot] = poolSideKey;
+                occCounts[occSlot]++;
+            }
             continue;
         }
 
@@ -888,12 +932,12 @@ void causticsResolveLocalCandidates(const CausticsPreCandList preList,
         hit.wp = wp;
         hit.waterVis = waterVis;
         hit.powerWeight = 1.0;
-        hit.maxDist = maxDist;
+        hit.maxDist = candMaxDist;
         hit.unitScale = unitScale;
 
         const float2 waterXY = float2(dot(waterHitPos, lwAx), dot(waterHitPos, lwAy));
         const float visFactor = causticsEvalLightVisibility(
-            hit, worldUp, lwAx, lwAy, waterXY, 0.08 * unitScale);
+            hit, worldUp, lwAx, lwAy, waterXY, 0.08 * unitScale, 1u);
         if (visFactor <= 1e-4)
         {
             continue;
@@ -1050,9 +1094,10 @@ void causticsEvalCachedWaterField(const ShWaterCausticsPool pool,
     bool hitAcid;
     uint waterCluster;
     ShWaterParams wp;
+    bool hitOpaqueEarly;
     const float waterVis = causticsTraceToWater(
         originP, rayVec / expectedDist, expectedDist, cacheMaxDist,
-        unitScale, waterHitPos, hitAcid, waterCluster, wp);
+        unitScale, waterHitPos, hitAcid, waterCluster, wp, hitOpaqueEarly);
     if (waterVis <= 1e-4)
     {
         return;
@@ -1245,32 +1290,20 @@ void causticsConsiderPoolLocalLights(const uint poolIdx,
     }
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+float4 evalWaterCausticsHalfPixel(const uint2 halfPix, const WaterCausticsParams_BT params)
 {
-    const uint2 halfPix = dispatchThreadID.xy;
-    const WaterCausticsParams_BT params = causticsParams;
-    const uint halfW = params.halfAndSepSize.x;
-    const uint halfH = params.halfAndSepSize.y;
     const uint halfSep = params.halfAndSepSize.z;
     const uint sep = params.halfAndSepSize.w;
     const uint fullW = params.countsAndSize.y;
     const uint fullH = params.countsAndSize.z;
 
-    if (halfPix.x >= halfW || halfPix.y >= halfH)
-    {
-        return;
-    }
-
-    const int2 outHalfPos = int2(halfPix);
     const bool isOddField = (halfPix.x >= halfSep);
     const uint fieldHx = isOddField ? (halfPix.x - halfSep) : halfPix.x;
     const uint fieldStart = isOddField ? sep : 0u;
     const uint fieldEnd = isOddField ? fullW : sep;
     if (fieldEnd <= fieldStart || fullH == 0u)
     {
-        g_outWaterCaustics[outHalfPos] = (float4)0.0;
-        return;
+        return (float4)0.0;
     }
 
     const int2 ipos = int2(
@@ -1279,8 +1312,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (g_causticsIsSky.Load(int3(ipos, 0)).r != 0u)
     {
-        g_outWaterCaustics[outHalfPos] = (float4)0.0;
-        return;
+        return (float4)0.0;
     }
 
     const float4 surfPosEnc = g_causticsSurfacePosition.Load(int3(ipos, 0));
@@ -1288,25 +1320,30 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (!all(isfinite(surfPos)) ||
         max(abs(surfPos.x), max(abs(surfPos.y), abs(surfPos.z))) >= (SURFACE_POSITION_INCORRECT - 1.0))
     {
-        g_outWaterCaustics[outHalfPos] = (float4)0.0;
-        return;
+        return (float4)0.0;
     }
 
     const uint poolCount = min(params.countsAndSize.x, WATER_CAUSTICS_MAX_POOLS);
     if (poolCount == 0u || params.axisXAndIntensity.w <= 1e-4)
     {
-        g_outWaterCaustics[outHalfPos] = (float4)0.0;
-        return;
+        return (float4)0.0;
     }
 
+    const float3 normalGeom = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
     const float3 worldUp = params.worldUpAndTime.xyz;
     const float3 axisX = params.axisXAndIntensity.xyz;
     const float3 axisY = params.axisYAndReflected.xyz;
     const float maxDist = max(params.tuning.z, 0.5);
     const float unitScale = max(params.tuning.w, 1e-3);
+    const float reflMaxDist = min(maxDist, 7.5 * unitScale);
+    const float cullReachSq = (maxDist * 1.15) * (maxDist * 1.15);
+    const float reflCullReachSq = (reflMaxDist * 1.15) * (reflMaxDist * 1.15);
+    const float poolMargin = 1.65 * unitScale;
+    const bool evalReflected = params.axisYAndReflected.w > 1e-4;
     const float2 pXY = float2(dot(surfPos, axisX), dot(surfPos, axisY));
     const float pZ = dot(surfPos, worldUp);
-    const float cullReachSq = (maxDist * 1.15) * (maxDist * 1.15);
+    const float2 nXY = float2(dot(normalGeom, axisX), dot(normalGeom, axisY));
+    const float nZ = dot(normalGeom, worldUp);
 
     uint underPool0 = 0xFFFFFFFFu;
     float underScore0 = 1e30;
@@ -1323,16 +1360,41 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const ShWaterCausticsPool pool = causticsPools[pi];
         const float dz = pZ - pool.planeAndMeta.x;
         const float absDz = abs(dz);
-        if (absDz > maxDist || absDz < 0.02 * unitScale)
+        const float sideMaxDist = (dz > 0.0) ? reflMaxDist : maxDist;
+        if ((dz > 0.0 && !evalReflected) || absDz > sideMaxDist || absDz < 0.02 * unitScale)
         {
             continue;
         }
         const float2 dEdge = max(max(pool.minMaxXY.xy - pXY, pXY - pool.minMaxXY.zw), (float2)0.0);
         const float horizDist2 = dot(dEdge, dEdge);
-        if (horizDist2 > cullReachSq)
+        const float sideCullReachSq = (dz > 0.0) ? reflCullReachSq : cullReachSq;
+        if (horizDist2 > sideCullReachSq)
         {
             continue;
         }
+
+        const float minX = pool.minMaxXY.x - poolMargin;
+        const float maxX = pool.minMaxXY.z + poolMargin;
+        const float minY = pool.minMaxXY.y - poolMargin;
+        const float maxY = pool.minMaxXY.w + poolMargin;
+        const float maxDot =
+            max(nXY.x * (minX - pXY.x), nXY.x * (maxX - pXY.x)) +
+            max(nXY.y * (minY - pXY.y), nXY.y * (maxY - pXY.y)) +
+            nZ * (pool.planeAndMeta.x - pZ);
+        if (dz < 0.0)
+        {
+            const float2 dEdgePad = max(max(float2(minX, minY) - pXY, pXY - float2(maxX, maxY)), (float2)0.0);
+            const float minDistPad = sqrt(dot(dEdgePad, dEdgePad) + absDz * absDz);
+            if (maxDot <= 0.005 * minDistPad)
+            {
+                continue;
+            }
+        }
+        else if (maxDot <= -0.35 * reflMaxDist)
+        {
+            continue;
+        }
+
         const float score = absDz + sqrt(horizDist2);
         if (dz < 0.0)
         {
@@ -1368,12 +1430,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (underPool0 == 0xFFFFFFFFu && abovePool0 == 0xFFFFFFFFu)
     {
-        g_outWaterCaustics[outHalfPos] = (float4)0.0;
-        return;
+        return (float4)0.0;
     }
 
     const float3 normalShading = safeNormalize(decodeNormal(g_causticsNormal.Load(int3(ipos, 0)).r));
-    const float3 normalGeom = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
     float3 accumAdd = (float3)0.0;
     float accumUnderMod = 0.0;
 
@@ -1397,19 +1457,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                                     surfPos, normalGeom, normalShading, toSun, sunColor,
                                     maxDist, unitScale, accumAdd, accumUnderMod);
             }
-            if (params.axisYAndReflected.w > 1e-4)
+            if (evalReflected)
             {
                 if (abovePool0 != 0xFFFFFFFFu)
                 {
                     causticsEvalPoolSun(causticsPools[abovePool0], true, halfPix,
                                         surfPos, normalGeom, normalShading, toSun, sunColor,
-                                        maxDist, unitScale, accumAdd, accumUnderMod);
+                                        reflMaxDist, unitScale, accumAdd, accumUnderMod);
                 }
                 if (abovePool1 != 0xFFFFFFFFu)
                 {
                     causticsEvalPoolSun(causticsPools[abovePool1], true, halfPix,
                                         surfPos, normalGeom, normalShading, toSun, sunColor,
-                                        maxDist, unitScale, accumAdd, accumUnderMod);
+                                        reflMaxDist, unitScale, accumAdd, accumUnderMod);
                 }
             }
         }
@@ -1429,19 +1489,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             underPool1, causticsPools[underPool1], false,
             surfPos, pXY, pZ, normalGeom, normalShading, maxDist, unitScale, preList);
     }
-    if (params.axisYAndReflected.w > 1e-4)
+    if (evalReflected)
     {
         if (abovePool0 != 0xFFFFFFFFu)
         {
             causticsConsiderPoolLocalLights(
                 abovePool0, causticsPools[abovePool0], true,
-                surfPos, pXY, pZ, normalGeom, normalShading, maxDist, unitScale, preList);
+                surfPos, pXY, pZ, normalGeom, normalShading, reflMaxDist, unitScale, preList);
         }
         if (abovePool1 != 0xFFFFFFFFu)
         {
             causticsConsiderPoolLocalLights(
                 abovePool1, causticsPools[abovePool1], true,
-                surfPos, pXY, pZ, normalGeom, normalShading, maxDist, unitScale, preList);
+                surfPos, pXY, pZ, normalGeom, normalShading, reflMaxDist, unitScale, preList);
         }
     }
 
@@ -1455,11 +1515,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             causticsPools[underPool0], false, halfPix, surfPos, pXY, pZ, normalGeom, normalShading,
             maxDist, unitScale, accumAdd, accumUnderMod);
     }
-    if (abovePool0 != 0xFFFFFFFFu && params.axisYAndReflected.w > 1e-4)
+    if (abovePool0 != 0xFFFFFFFFu && evalReflected)
     {
         causticsEvalCachedWaterField(
             causticsPools[abovePool0], true, halfPix, surfPos, pXY, pZ, normalGeom, normalShading,
-            maxDist, unitScale, accumAdd, accumUnderMod);
+            reflMaxDist, unitScale, accumAdd, accumUnderMod);
     }
 
     const float3 cleanAdd = all(isfinite(accumAdd)) ? max(accumAdd, (float3)0.0) : (float3)0.0;
@@ -1470,5 +1530,37 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : cleanAdd;
     const float outMod = isfinite(accumUnderMod) ? clamp(accumUnderMod, -0.40, 1.45) : 0.0;
 
-    g_outWaterCaustics[outHalfPos] = float4(outAdd, outMod);
+    return float4(outAdd, outMod);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+          uint3 groupID : SV_GroupID,
+          uint groupIndex : SV_GroupIndex)
+{
+    if (groupIndex == 0u)
+    {
+        s_tileNonZero = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint2 halfPix = dispatchThreadID.xy;
+    const WaterCausticsParams_BT params = causticsParams;
+    const bool inBounds = (halfPix.x < params.halfAndSepSize.x) && (halfPix.y < params.halfAndSepSize.y);
+
+    if (inBounds)
+    {
+        const float4 outVal = evalWaterCausticsHalfPixel(halfPix, params);
+        g_outWaterCaustics[int2(halfPix)] = outVal;
+        if (any(outVal.rgb > 1e-5) || abs(outVal.a) > 1e-5)
+        {
+            InterlockedOr(s_tileNonZero, 1u);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u)
+    {
+        g_outCausticsTileMask[int2(groupID.xy)] = s_tileNonZero;
+    }
 }

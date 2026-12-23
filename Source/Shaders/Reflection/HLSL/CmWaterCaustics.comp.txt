@@ -278,6 +278,10 @@
 [11] offset 44 uint32
 === builtin GlobalInvocationId
 v3(int32)
+=== builtin LocalInvocationIndex
+int32
+=== builtin WorkgroupId
+v3(int32)
 === capability RayQueryKHR
 declared
 === capability RuntimeDescriptorArray
@@ -287,6 +291,8 @@ declared
 === capability Shader
 declared
 === capability ShaderNonUniform
+declared
+=== capability StorageImageExtendedFormats
 declared
 === descriptor set 0 binding 0
 accelerationstructure
@@ -319,6 +325,10 @@ UniformConstant
 === descriptor set 1 binding 6
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 6: storage class
+UniformConstant
+=== descriptor set 1 binding 7
+image:2D:0:0:0:2:R8ui
+=== descriptor set 1 binding 7: storage class
 UniformConstant
 === descriptor set 2 binding 0
 struct

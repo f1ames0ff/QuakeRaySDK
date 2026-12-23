@@ -27,6 +27,7 @@
 [[vk::binding(4, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint4>                       g_causticsIsSky;
 [[vk::binding(5, DESC_SET_CAUSTICS_UPSAMPLE), vk::image_format("rgba16f")]]
 RWTexture2D<float4> g_outWaterCaustics;
+[[vk::binding(6, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint> g_causticsTileMask;
 
 void causticsAccumBilateralTap(const int hx,
                                const int hy,
@@ -112,14 +113,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const float3 centerPos = g_causticsSurfacePosition.Load(int3(ipos, 0)).xyz;
-    if (!all(isfinite(centerPos)) ||
-        max(abs(centerPos.x), max(abs(centerPos.y), abs(centerPos.z))) >= (SURFACE_POSITION_INCORRECT - 1.0))
-    {
-        g_outWaterCaustics[ipos] = (float4)0.0;
-        return;
-    }
-
     const bool isOddField = (fullPix.x >= sep);
     const uint fieldStart = isOddField ? sep : 0u;
     const uint fieldEnd = isOddField ? fullW : sep;
@@ -135,17 +128,46 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
     const int maxHy = int(halfH) - 1;
 
-    const float3 centerNormal = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
-    const float unitScale = max(params.tuning.w, 1e-3);
-    const float eyeDist = length(centerPos - globalUniform.cameraPosition.xyz);
-    const float sigmaPlane = max(0.08 * unitScale, 0.032 * eyeDist);
-    const float invSigmaPlane = 1.0 / max(sigmaPlane, 1e-4);
-
     const float u = float(fieldFx) * 0.5;
     const float v = float(fullPix.y) * 0.5;
     const int cx = clamp(int(round(u)), 0, maxHx);
     const int cy = clamp(int(round(v)), 0, maxHy);
     const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
+
+    const int radius = 2 * tapStep;
+    const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
+    const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
+    const int tx0 = clamp((int(halfFieldOrigin) + max(0, cx - radius)) >> 3, 0, tileMaxX);
+    const int tx1 = clamp((int(halfFieldOrigin) + min(maxHx, cx + radius)) >> 3, 0, tileMaxX);
+    const int ty0 = clamp(max(0, cy - radius) >> 3, 0, tileMaxY);
+    const int ty1 = clamp(min(maxHy, cy + radius) >> 3, 0, tileMaxY);
+    uint tileActive = 0u;
+    for (int ty = ty0; ty <= ty1; ty++)
+    {
+        for (int tx = tx0; tx <= tx1; tx++)
+        {
+            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
+        }
+    }
+    if (tileActive == 0u)
+    {
+        g_outWaterCaustics[ipos] = (float4)0.0;
+        return;
+    }
+
+    const float3 centerPos = g_causticsSurfacePosition.Load(int3(ipos, 0)).xyz;
+    if (!all(isfinite(centerPos)) ||
+        max(abs(centerPos.x), max(abs(centerPos.y), abs(centerPos.z))) >= (SURFACE_POSITION_INCORRECT - 1.0))
+    {
+        g_outWaterCaustics[ipos] = (float4)0.0;
+        return;
+    }
+
+    const float3 centerNormal = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
+    const float unitScale = max(params.tuning.w, 1e-3);
+    const float eyeDist = length(centerPos - globalUniform.cameraPosition.xyz);
+    const float sigmaPlane = max(0.08 * unitScale, 0.032 * eyeDist);
+    const float invSigmaPlane = 1.0 / max(sigmaPlane, 1e-4);
     const float invStep = 1.0 / float(tapStep);
 
     float4 accumVal = (float4)0.0;

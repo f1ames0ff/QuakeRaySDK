@@ -1815,8 +1815,8 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
     pCommandList->setComputeState(state);
 
     static_assert(Q2_LIGHT_GRID_CASCADES == 8u && Q2_LIGHT_GRID_CELLS == 8u * 16u * 16u * 16u,
-                  "CmBuildLightGrid [numthreads(4,4,2)] expects 4x4x64 workgroups");
-    pCommandList->dispatch(4u, 4u, 64u);
+                  "CmBuildLightGrid [numthreads(4,4,4)] expects 4x4x32 workgroups");
+    pCommandList->dispatch(4u, 4u, 32u);
     gridBuildDispatchCount++;
 }
 

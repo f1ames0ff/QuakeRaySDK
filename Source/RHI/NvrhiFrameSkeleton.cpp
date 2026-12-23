@@ -2722,6 +2722,7 @@ void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
     inputs.height = sky.height;
     inputs.resetHistory = resetHistory;
     inputs.murkSoftness = sky.godRays.murkSoftness;
+    inputs.hasLiquidGeometry = (accelStructs == nullptr) || accelStructs->HasLiquidInstances();
 
     waterMurkPass->Render(commandList, frameIndex, inputs);
 }

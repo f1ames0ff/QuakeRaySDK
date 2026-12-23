@@ -179,6 +179,7 @@ private:
         nvrhi::IBuffer *causticsPoolRef = nullptr;
         nvrhi::ITexture *causticsHalfRef = nullptr;
         nvrhi::ITexture *causticsOutRef = nullptr;
+        nvrhi::ITexture *causticsTileMaskRef = nullptr;
         nvrhi::BindingSetHandle causticsSet;
         nvrhi::BindingSetHandle upsampleSet;
 
@@ -271,6 +272,7 @@ private:
 
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> halfCausticsTextures = {};
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> causticsTextures = {};
+    std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> tileMaskTextures = {};
     std::array<nvrhi::BindingSetHandle, MAX_FRAMES_IN_FLIGHT> composeBindingSets = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> textureClearPending = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> frameActive = {};

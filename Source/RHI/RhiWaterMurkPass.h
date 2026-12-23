@@ -89,6 +89,7 @@ public:
         uint32_t height = 0u;
         bool resetHistory = false;
         float murkSoftness = 1.0f;
+        bool hasLiquidGeometry = true;
     };
 
     RhiWaterMurkPass();
