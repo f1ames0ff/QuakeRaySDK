@@ -756,7 +756,7 @@ void main()
         const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
 
 
-        bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
+        bool isPixOdd = ((regularPix.x + regularPix.y) & 1) != 0;
 
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
@@ -1174,7 +1174,7 @@ void main()
     int maxIters = globalUniform.reflectRefractMaxDepth;
     if (maxIters > 0 && globalUniform.glassBlur == 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
-        isCheckerboardPixOdd(pix) != 0)
+        ((regularPix.x + regularPix.y) & 1) != 0)
     {
         maxIters = max(maxIters, 8);
     }
@@ -1183,7 +1183,7 @@ void main()
     for (int i = 0; i < maxIters; i++)
     {
         const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
-        const bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
+        const bool isPixOdd = ((regularPix.x + regularPix.y) & 1) != 0;
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
         bool isPortal = isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;

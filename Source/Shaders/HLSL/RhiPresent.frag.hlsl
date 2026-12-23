@@ -147,11 +147,8 @@ float4 main( [[vk::location(0)]] float2 vUV : TEXCOORD0 ) : SV_Target0
         albedoTexture.GetDimensions( width, height );
 
         const int2 p = clamp( int2( uv * float2( width, height ) ), int2( 0, 0 ), int2( width - 1, height - 1 ) );
-        const int sep = (int)width / 2;
-        const int odd = ( p.x + p.y % 2 ) % 2;
-        const int2 cb = int2( odd * sep + p.x / 2, p.y );
 
-        direct = decodeE5B9G9R9( directTexture.Load( cb ).r );
+        direct = decodeE5B9G9R9( directTexture.Load( p ).r );
     }
 
     // The diagnostic compose: the exposure scales the linear HDR value, then the monotone

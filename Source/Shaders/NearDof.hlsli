@@ -22,7 +22,7 @@
 
 int2 nearDofCheckerboardPix(int2 pix, int width)
 {
-    return int2(((pix.x + pix.y % 2) % 2) * (width / 2) + pix.x / 2, pix.y);
+    return pix;
 }
 
 bool nearDofIsWeapon(Texture2D<float4> surface, int2 pix, int width)

@@ -192,7 +192,7 @@ SamplerState g_illuminationVolume_Sampler;
 
 
 
-#define CHECKERBOARD_SEPARATOR_DIVISOR 2
+#define CHECKERBOARD_SEPARATOR_DIVISOR 1
 
 float3 glassTransmissionFilter(const float3 tint, const float3 glassColor, const float transparency)
 {
@@ -204,7 +204,7 @@ float3 glassTransmissionFilter(const float3 tint, const float3 glassColor, const
 #ifdef DESC_SET_FRAMEBUFFERS
 float2 getPrevScreenPos(const float2 motionCurToPrev, const int2 pix)
 {
-    const float2 screenSize = float2(globalUniform.renderWidth / float(CHECKERBOARD_SEPARATOR_DIVISOR), globalUniform.renderHeight);
+    const float2 screenSize = float2(globalUniform.renderWidth, globalUniform.renderHeight);
     const float2 invScreenSize = float2(1.0 / screenSize.x, 1.0 / screenSize.y);
 
     return ((float2(pix) + (float2)0.5) * invScreenSize + motionCurToPrev) * screenSize;
@@ -227,52 +227,32 @@ float2 getPrevScreenPos(Texture2D<float4> motionTexture, const int2 pix)
 #ifdef CHECKERBOARD_FULL_HEIGHT
 int getCheckerboardSeparatorX()
 {
-    return int(CHECKERBOARD_FULL_WIDTH) / CHECKERBOARD_SEPARATOR_DIVISOR;
+    return int(CHECKERBOARD_FULL_WIDTH);
 }
 
 int isRegularPixOdd(const int2 pix)
 {
-    return (pix.x + pix.y % 2) % 2;
+    return (pix.x + pix.y) & 1;
 }
 
 int isCheckerboardPixOdd(const int2 checkerboardPix)
 {
-    return int(checkerboardPix.x >= getCheckerboardSeparatorX());
+    return (checkerboardPix.x + checkerboardPix.y) & 1;
 }
 
 int2 getCheckerboardPix(const int2 pix)
 {
-    const int isOdd = isRegularPixOdd(pix);
-
-    return int2(
-        isOdd * getCheckerboardSeparatorX() + pix.x / 2,
-        pix.y
-    );
+    return pix;
 }
 
 int2 getRegularPixFromCheckerboardPix(const int2 checkerboardPix)
 {
-    const int sep = getCheckerboardSeparatorX();
-    const int isOdd = int(checkerboardPix.x >= sep);
-
-    int x = checkerboardPix.x - isOdd * sep;
-
-    return int2(
-        x * 2 + (isOdd + checkerboardPix.y) % 2,
-        checkerboardPix.y
-    );
+    return checkerboardPix;
 }
 
 int3 getCheckerboardedRenderArea(const int2 checkerboardPix)
 {
-    const int sep = getCheckerboardSeparatorX();
-    const int isOdd = isCheckerboardPixOdd(checkerboardPix);
-
-    return int3(
-        (isOdd + 0) * sep,
-        (isOdd + 1) * sep,
-        CHECKERBOARD_FULL_HEIGHT
-    );
+    return int3(0, int(CHECKERBOARD_FULL_WIDTH), int(CHECKERBOARD_FULL_HEIGHT));
 }
 #endif
 #endif

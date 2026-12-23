@@ -65,10 +65,27 @@ namespace
                (i >= FB_IMAGE_INDEX_Q2_GRAD_L_F_PING && i <= FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS_PREV);
     }
 
-    bool ShouldGrowLegacyImage(uint32_t i, bool growGi, bool growGrad)
+    bool IsGlassBlurFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_Q2_GLASS_FILTER_PREV ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION_PREV ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_HISTORY ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_HISTORY_PREV;
+    }
+
+    bool IsTaauFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_Q2_TAA_HISTORY ||
+               i == FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV;
+    }
+
+    bool ShouldGrowLegacyImage(uint32_t i, bool growGi, bool growGrad, bool growGlassBlur, bool growTaau)
     {
         return (growGi && IsLegacyGiFramebufferIndex(i)) ||
-               (growGrad && IsGradientFramebufferIndex(i));
+               (growGrad && IsGradientFramebufferIndex(i)) ||
+               (growGlassBlur && IsGlassBlurFramebufferIndex(i)) ||
+               (growTaau && IsTaauFramebufferIndex(i));
     }
 
     void SubmitInitBarriersAndZeroClears(CommandBufferManager *cmdManager,
@@ -154,6 +171,24 @@ FramebufferImageIndex Framebuffers::FrameIndexToFBIndex(FramebufferImageIndex fr
         return framebufferImageIndex;
     }
 
+    if (!glassBlurAllocated &&
+        (framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_FILTER ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_FILTER_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_HISTORY ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_GLASS_HISTORY_PREV))
+    {
+        return framebufferImageIndex;
+    }
+
+    if (!taauAllocated &&
+        (framebufferImageIndex == FB_IMAGE_INDEX_Q2_TAA_HISTORY ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV))
+    {
+        return framebufferImageIndex;
+    }
+
     const bool isSwapped =
         ShFramebuffers_Bindings[framebufferImageIndex] != ShFramebuffers_BindingsSwapped[framebufferImageIndex];
 
@@ -221,25 +256,37 @@ bool Framebuffers::IsLazyStubImage(FramebufferImageIndex fbImageIndex) const
 {
     const uint32_t idx = static_cast<uint32_t>(fbImageIndex);
     return (!legacyGiAllocated && IsLegacyGiFramebufferIndex(idx)) ||
-           (!gradientAllocated && IsGradientFramebufferIndex(idx));
+           (!gradientAllocated && IsGradientFramebufferIndex(idx)) ||
+           (!glassBlurAllocated && IsGlassBlurFramebufferIndex(idx)) ||
+           (!taauAllocated && IsTaauFramebufferIndex(idx));
 }
 
-bool Framebuffers::NeedsLegacyAllocation(bool needLegacyGi, bool needGradient) const
+bool Framebuffers::NeedsLegacyAllocation(bool needLegacyGi, bool needGradient,
+                                         bool needGlassBlur, bool needTaau) const
 {
-    return (needLegacyGi && !legacyGiAllocated) || (needGradient && !gradientAllocated);
+    return (needLegacyGi && !legacyGiAllocated) ||
+           (needGradient && !gradientAllocated) ||
+           (needGlassBlur && !glassBlurAllocated) ||
+           (needTaau && !taauAllocated);
 }
 
-bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, bool waitIdle)
+bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient,
+                                         bool needGlassBlur, bool needTaau,
+                                         bool waitIdle)
 {
     const bool growGi = needLegacyGi && !legacyGiAllocated;
     const bool growGrad = needGradient && !gradientAllocated;
-    if (!growGi && !growGrad)
+    const bool growGlassBlur = needGlassBlur && !glassBlurAllocated;
+    const bool growTaau = needTaau && !taauAllocated;
+    if (!growGi && !growGrad && !growGlassBlur && !growTaau)
     {
         return false;
     }
 
     legacyGiAllocated = legacyGiAllocated || growGi;
     gradientAllocated = gradientAllocated || growGrad;
+    glassBlurAllocated = glassBlurAllocated || growGlassBlur;
+    taauAllocated = taauAllocated || growTaau;
     if (currentResolution.renderWidth == 0 || currentResolution.renderHeight == 0)
     {
         return false;
@@ -256,7 +303,7 @@ bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, b
 
     for (uint32_t i = 0; i < ShFramebuffers_Count; i++)
     {
-        if (ShouldGrowLegacyImage(i, growGi, growGrad))
+        if (ShouldGrowLegacyImage(i, growGi, growGrad, growGlassBlur, growTaau))
         {
             DestroySingleImage(i);
             CreateSingleImage(i, currentResolution, barriers, zeroClearImages);
@@ -355,7 +402,8 @@ void Framebuffers::CreateSingleImage(uint32_t i,
     const VkFormat format = ShFramebuffers_Formats[i];
     const FramebufferImageFlags flags = ShFramebuffers_Flags[i];
     const VkExtent2D extent = GetFramebufSize(resolutionState, fbIndex);
-    const bool isLazyOrHistory = IsLegacyGiFramebufferIndex(i) || IsGradientFramebufferIndex(i);
+    const bool isLazyOrHistory = IsLegacyGiFramebufferIndex(i) || IsGradientFramebufferIndex(i) ||
+                                 IsGlassBlurFramebufferIndex(i) || IsTaauFramebufferIndex(i);
 
     VkImageCreateInfo imageInfo = {};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;

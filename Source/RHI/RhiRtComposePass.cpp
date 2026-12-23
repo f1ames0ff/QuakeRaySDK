@@ -1610,6 +1610,7 @@ RhiRtComposePass::~RhiRtComposePass()
         target.atrousSet = nullptr;
         target.interleaveSet = nullptr;
         target.histogramSet = nullptr;
+        target.histogramFusedSet = nullptr;
         target.checkerboardSet = nullptr;
         target.prepareHdrSet = nullptr;
         target.glassBlurSet = nullptr;
@@ -2019,7 +2020,8 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     averagePipeline = CreateComposePipeline(device, averageShader,
                                             { emptyLayout, uniformLayout, tonemappingUavLayout });
     checkerboardPipeline = CreateComposePipeline(device, checkerboardShader,
-                                                 { checkerboardFramebufferLayout, uniformLayout });
+                                                 { checkerboardFramebufferLayout, uniformLayout,
+                                                   pushConstantLayout });
     prepareHdrPipeline = CreateComposePipeline(device, prepareHdrShader,
                                                { prepareHdrFramebufferLayout, uniformLayout,
                                                  prepareHdrIndirectLayout });
@@ -2390,7 +2392,8 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
                                             uint32_t frameIndex,
                                             const Target &target,
                                             uint32_t groupsX,
-                                            uint32_t groupsY)
+                                            uint32_t groupsY,
+                                            bool fuseInterleave)
 {
     if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
     {
@@ -2403,8 +2406,10 @@ void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
         pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
     }
 
+    nvrhi::IBindingSet *const activeHistogramSet =
+        fuseInterleave ? target.histogramFusedSet.Get() : target.histogramSet.Get();
     RecordDispatch(pCommandList, histogramPipeline,
-                   { target.histogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   { activeHistogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
                    groupsX, groupsY, 1);
     RecordDispatch(pCommandList, averagePipeline,
                    { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
@@ -2916,18 +2921,23 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
         inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
     }
 
-    RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
-                   groupsX, groupsY, 1);
-
-    if (inputs.sssBlurEnabled)
+    const bool fuseInterleave = !inputs.sssBlurEnabled && !inputs.glassBlurEnabled;
+    if (!fuseInterleave)
     {
-        RecordSssBlur(pCommandList, target, groupsX, groupsY);
+        RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
+                       groupsX, groupsY, 1);
+
+        if (inputs.sssBlurEnabled)
+        {
+            RecordSssBlur(pCommandList, target, groupsX, groupsY);
+        }
     }
 
-    RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY);
+    RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY, fuseInterleave);
 
+    const uint32_t checkerboardPush = fuseInterleave ? 1u : 0u;
     RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
-                   groupsX, groupsY, 1);
+                   groupsX, groupsY, 1, &checkerboardPush);
     inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
 
     if (inputs.pfnRasterOverlay)
@@ -3340,6 +3350,10 @@ void RhiRtComposePass::ReleaseFramebufferSets(Target &target)
         {
             frameContext->Retire(target.histogramSet);
         }
+        if (target.histogramFusedSet != nullptr)
+        {
+            frameContext->Retire(target.histogramFusedSet);
+        }
         if (target.checkerboardSet != nullptr)
         {
             frameContext->Retire(target.checkerboardSet);
@@ -3370,6 +3384,7 @@ void RhiRtComposePass::ReleaseFramebufferSets(Target &target)
     target.atrousSet = nullptr;
     target.interleaveSet = nullptr;
     target.histogramSet = nullptr;
+    target.histogramFusedSet = nullptr;
     target.checkerboardSet = nullptr;
     target.prepareHdrSet = nullptr;
     target.prepareFinalSet = nullptr;
@@ -3573,6 +3588,30 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
             {
                 warnedBadTable = true;
                 LogMessage(print, "Warning: RHI: failed to create the compose pass histogram binding set");
+            }
+            return false;
+        }
+    }
+
+    if (target.histogramFusedSet == nullptr)
+    {
+        const uint32_t q2ColorSlot = FindComposeImage(FB_IMAGE_INDEX_Q2_COLOR);
+        nvrhi::ITexture *const q2ColorTex =
+            q2ColorSlot != COMPOSE_IMAGE_NONE ? target.engineTextures[q2ColorSlot].Get() : nullptr;
+        if (q2ColorTex != nullptr)
+        {
+            nvrhi::BindingSetDesc fusedDesc;
+            fusedDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+                GetComposeSlot(HISTOGRAM_BINDINGS[0]), q2ColorTex));
+            target.histogramFusedSet = device->createBindingSet(fusedDesc, histogramFramebufferLayout);
+        }
+
+        if (target.histogramFusedSet == nullptr)
+        {
+            if (!warnedBadTable)
+            {
+                warnedBadTable = true;
+                LogMessage(print, "Warning: RHI: failed to create the compose pass fused histogram binding set");
             }
             return false;
         }

@@ -894,15 +894,16 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
     {
         int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)
     };
+    static const int2 kDiagonalOffsets[4] =
+    {
+        int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+    };
 
     [unroll]
     for (uint ni = 0u; ni < 4u; ni++)
     {
-        const int2 off = kCardinalOffsets[ni];
-        const int2 nPix = isSplitSurface
-            ? clamp(historyPacked + off,
-                    int2(fieldBoundsX.x, 0), int2(fieldBoundsX.y - 1, maxPixel.y))
-            : getCheckerboardPix(clamp(baseReg + off, int2(0, 0), maxPixel));
+        const int2 off = isSplitSurface ? kDiagonalOffsets[ni] : kCardinalOffsets[ni];
+        const int2 nPix = clamp(baseReg + off, int2(0, 0), maxPixel);
         if (all(nPix == historyPacked))
         {
             continue;
@@ -1032,45 +1033,36 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
     const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
     const int2 maxPixel = int2(resolution) - int2(1, 1);
 
-    const int halfWidth = int(resolution.x) / 2;
-    const int fieldLeft = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (pix.x >= halfWidth) ? int(resolution.x) : halfWidth;
-
-    bool reprojectionValid = false;
-    int2 historyPacked = pix;
-
-    if (!isSplitSurface)
+    const float2 safeMotion = all(isfinite(motion)) ? motion : (float2)0.0;
+    const float2 currentUV = (float2(regularPix) + 0.5 + jitterDelta) / resolutionF;
+    float2 previousUV = currentUV + safeMotion;
+    if (!all(isfinite(previousUV)))
     {
-        const float2 currentUV = (float2(regularPix) + 0.5 + jitterDelta) / resolutionF;
-        float2 previousUV = currentUV + motion;
-
-        if (!all(isfinite(previousUV)))
-        {
-            previousUV = currentUV;
-        }
-
-        reprojectionValid =
-            all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
-        if (reprojectionValid)
-        {
-            const int2 historyRegular = clamp(int2(floor(previousUV * resolutionF)), int2(0, 0), maxPixel);
-            historyPacked = getCheckerboardPix(historyRegular);
-        }
+        previousUV = currentUV;
     }
-    else if (halfWidth > 0)
-    {
-        const float2 safeMotion = all(isfinite(motion)) ? motion : (float2)0.0;
-        const float2 prevChecker =
-            float2(pix) + 0.5 + float2(0.5 * jitterDelta.x, jitterDelta.y) +
-            safeMotion * float2(float(halfWidth), resolutionF.y);
 
-        reprojectionValid =
-            prevChecker.x >= float(fieldLeft) && prevChecker.x < float(fieldRight) &&
-            prevChecker.y >= 0.0 && prevChecker.y < resolutionF.y;
-        if (reprojectionValid)
+    const int2 fieldBoundsX = int2(0, int(resolution.x));
+    bool reprojectionValid = all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
+    int2 historyPacked = pix;
+    if (reprojectionValid)
+    {
+        const float2 prevCoord = previousUV * resolutionF;
+        historyPacked = clamp(int2(floor(prevCoord)), int2(0, 0), maxPixel);
+        if (isSplitSurface && (((historyPacked.x + historyPacked.y) & 1) != ((pix.x + pix.y) & 1)))
         {
-            historyPacked = clamp(int2(floor(prevChecker)),
-                                  int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
+            const int dx = (frac(prevCoord.x) >= 0.5) ? 1 : -1;
+            if (historyPacked.x + dx >= 0 && historyPacked.x + dx <= maxPixel.x)
+            {
+                historyPacked.x += dx;
+            }
+            else if (historyPacked.x - dx >= 0 && historyPacked.x - dx <= maxPixel.x)
+            {
+                historyPacked.x -= dx;
+            }
+            else
+            {
+                reprojectionValid = false;
+            }
         }
     }
 
@@ -1093,7 +1085,7 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
     }
 
     q2RestirGatherCardinalVisHints(
-        historyPacked, int2(fieldLeft, fieldRight), isSplitSurface, matchSurf, inoutVisCtx);
+        historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx);
 
     uint centerOccPrev = uint(LIGHT_INDEX_NONE);
     ShRestirReservoir history = q2RestirLoadFinal(historyPacked, resolution, centerOccPrev);
@@ -1787,27 +1779,11 @@ void q2RestirSpatialReuse(inout ShRestirReservoir reservoir, const uint seed, co
 
     const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
     const int2 maxPixel = int2(resolution) - int2(1, 1);
-    const int halfWidth = int(resolution.x) / 2;
-    if (isSplitSurface && halfWidth <= 0)
-    {
-        return;
-    }
-    const int fieldLeft = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (pix.x >= halfWidth) ? int(resolution.x) : halfWidth;
 
     for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
     {
-        int2 offset = q2RestirSpatialOffset(tap);
-        int2 tapPacked;
-        if (isSplitSurface)
-        {
-            offset.x >>= 1;
-            tapPacked = clamp(pix + offset, int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
-        }
-        else
-        {
-            tapPacked = getCheckerboardPix(clamp(regularPix + offset, int2(0, 0), maxPixel));
-        }
+        const int2 offset = q2RestirSpatialOffset(tap);
+        const int2 tapPacked = clamp(regularPix + offset, int2(0, 0), maxPixel);
 
         if (all(tapPacked == pix) || isSkyPix(tapPacked))
         {

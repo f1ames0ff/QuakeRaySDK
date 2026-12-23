@@ -698,10 +698,8 @@ float3 q2PrepareUnfilteredIndirectSpec(const int2 pix, const int2 cbPix)
 
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    const int halfWidth = width / 2;
-    const int fieldLeft = (cbPix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (cbPix.x >= halfWidth) ? width : halfWidth;
     const bool canCrossFields = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a <= 0.5;
+    const int centerParity = (cbPix.x + cbPix.y) & 1;
     const float3 normal_c = texelFetchNormal(cbPix);
 
     float3 sumSpec = (float3)0.0;
@@ -721,7 +719,7 @@ float3 q2PrepareUnfilteredIndirectSpec(const int2 pix, const int2 cbPix)
             {
                 continue;
             }
-            const int2 nCb = q2FlatToChecker(int2(pix.x, fy), width);
+            const int2 nCb = int2(pix.x, fy);
             const float4 s = framebufUnfilteredIndirectSpecular_Sampled.Load(int3(nCb, 0));
             float wDepth, wBi;
             if (abs(s.a - expectedTag) <= 0.25
@@ -745,11 +743,11 @@ float3 q2PrepareUnfilteredIndirectSpec(const int2 pix, const int2 cbPix)
         for (int xx = -1; xx <= 1; xx++)
         {
             const int2 nCb = cbPix + int2(xx, yy);
-            if (nCb.x < fieldLeft || nCb.x >= fieldRight || nCb.y < 0 || nCb.y >= height)
+            if (nCb.x < 0 || nCb.x >= width || nCb.y < 0 || nCb.y >= height)
             {
                 continue;
             }
-            if (abs(q2CheckerToFlat(nCb, width).x - pix.x) > 1)
+            if (!canCrossFields && (((nCb.x + nCb.y) & 1) != centerParity))
             {
                 continue;
             }
@@ -807,10 +805,8 @@ SH q2PrepareUnfilteredIndirectSH(const int2 pix, const int2 cbPix)
 
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    const int halfWidth = width / 2;
-    const int fieldLeft = (cbPix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (cbPix.x >= halfWidth) ? width : halfWidth;
     const bool canCrossFields = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a <= 0.5;
+    const int centerParity = (cbPix.x + cbPix.y) & 1;
     const float3 normal_c = texelFetchNormal(cbPix);
 
     SH sumSh = newSH();
@@ -830,7 +826,7 @@ SH q2PrepareUnfilteredIndirectSH(const int2 pix, const int2 cbPix)
             {
                 continue;
             }
-            const int2 nCb = q2FlatToChecker(int2(pix.x, fy), width);
+            const int2 nCb = int2(pix.x, fy);
             float wDepth, wBi;
             if (q2PrepareEvalNeighborWeight(nCb, depth_c, normal_c, width, height, wDepth, wBi))
             {
@@ -853,11 +849,11 @@ SH q2PrepareUnfilteredIndirectSH(const int2 pix, const int2 cbPix)
         for (int xx = -1; xx <= 1; xx++)
         {
             const int2 nCb = cbPix + int2(xx, yy);
-            if (nCb.x < fieldLeft || nCb.x >= fieldRight || nCb.y < 0 || nCb.y >= height)
+            if (nCb.x < 0 || nCb.x >= width || nCb.y < 0 || nCb.y >= height)
             {
                 continue;
             }
-            if (abs(q2CheckerToFlat(nCb, width).x - pix.x) > 1)
+            if (!canCrossFields && (((nCb.x + nCb.y) & 1) != centerParity))
             {
                 continue;
             }

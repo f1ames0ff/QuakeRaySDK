@@ -79,34 +79,25 @@ float2 q2GetLFGradient(int2 ipos, int width, int height, float inv_width, float 
         globalUniform.jitterY - globalUniform.jitterPrevY);
     const bool is_checkerboarded_surface = framebufThroughput_Sampled.Load(int3(ipos, 0)).a > 0.5;
 
-    int2 pp;
-    if (!is_checkerboarded_surface)
+    const float2 pos_prev_uv = (float2(ipos) + (float2)0.5 + jitter_delta) * float2(inv_width, inv_height) + motion.xy;
+    const float2 pos_prev_px = pos_prev_uv * float2(width, height);
+    int2 pp = int2(floor(pos_prev_px));
+    if (pp.x < 0 || pp.x >= width || pp.y < 0 || pp.y >= height)
     {
-        int2 ipos_flat = q2CheckerToFlat(ipos, width);
-        float2 pos_prev_flat = (float2(ipos_flat) + (float2)0.5 + jitter_delta) * float2(inv_width, inv_height) + motion.xy;
-        int2 pp_flat = int2(floor(pos_prev_flat * float2(width, height)));
-
-        if (pp_flat.x < 0 || pp_flat.x >= width || pp_flat.y < 0 || pp_flat.y >= height)
-        {
-            return (float2)0;
-        }
-
-        pp = q2FlatToChecker(pp_flat, width);
+        return (float2)0;
     }
-    else
+    if (is_checkerboarded_surface && (((pp.x + pp.y) & 1) != ((ipos.x + ipos.y) & 1)))
     {
-        int field_left = 0;
-        int field_right = width / 2;
-        if (ipos.x >= field_right)
+        const int dx = (frac(pos_prev_px.x) >= 0.5) ? 1 : -1;
+        if (pp.x + dx >= 0 && pp.x + dx < width)
         {
-            field_left = field_right;
-            field_right = width;
+            pp.x += dx;
         }
-
-        float2 pos_prev = (float2(ipos) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion.xy * float2(width / 2, height);
-        pp = int2(floor(pos_prev));
-
-        if (pp.x < field_left || pp.x >= field_right || pp.y < 0 || pp.y >= height)
+        else if (pp.x - dx >= 0 && pp.x - dx < width)
+        {
+            pp.x -= dx;
+        }
+        else
         {
             return (float2)0;
         }

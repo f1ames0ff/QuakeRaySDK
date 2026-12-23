@@ -364,25 +364,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
     if (allowTemporal)
     {
-        const int cbHalf = getCheckerboardSeparatorX();
-        const int2 histFieldMin = isSplitSurface
-            ? int2((cbPix.x < cbHalf) ? 0 : cbHalf, 0)
-            : int2(0, 0);
-        const int2 histFieldMax = isSplitSurface
-            ? int2((cbPix.x < cbHalf) ? cbHalf : width, height)
-            : int2(width, height);
-        const float2 posPrevDiff = isSplitSurface
-            ? ((float2(cbPix) + 0.5 + float2(0.5 * jitterDelta.x, jitterDelta.y)) + motion.xy * float2(float(cbHalf), float(height)))
-            : ((float2(regPix) + 0.5 + jitterDelta) + motion.xy * float2(float(width), float(height)));
+        const int2 histFieldMin = int2(0, 0);
+        const int2 histFieldMax = int2(width, height);
+        const int centerParity = (regPix.x + regPix.y) & 1;
+        const float2 posPrevDiff =
+            (float2(regPix) + 0.5 + jitterDelta) + motion.xy * float2(float(width), float(height));
         const float2 posLd = floor(posPrevDiff - 0.5);
         const float2 subpix = frac(posPrevDiff - 0.5 - posLd);
-        const int2 off[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
         const float bWeights[4] = {
             (1.0 - subpix.x) * (1.0 - subpix.y),
             subpix.x * (1.0 - subpix.y),
             (1.0 - subpix.x) * subpix.y,
             subpix.x * subpix.y
         };
+        const int2 basePrev = isSplitSurface ? (int2(floor(posPrevDiff)) - int2(1, 1)) : int2(posLd);
+        const int tapSide = isSplitSurface ? 3 : 2;
+        const int tapCount = tapSide * tapSide;
 
         float3 histDiff = (float3)0.0;
         float3 momAcc = (float3)0.0;
@@ -395,16 +392,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         const float relTol = lerp(0.10, 0.35, grazing);
         const float minGeoDot = isMovingEntity ? 0.35 : (isSplitSurface ? 0.70 : 0.80);
 
-        [unroll]
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < tapCount; i++)
         {
-            const int2 p = int2(posLd) + off[i];
+            const int2 p = basePrev + int2(i % tapSide, i / tapSide);
             if (p.x < histFieldMin.x || p.y < histFieldMin.y || p.x >= histFieldMax.x || p.y >= histFieldMax.y)
             {
                 continue;
             }
-            const int2 pCb = isSplitSurface ? p : getCheckerboardPix(p);
-            const int2 pReg = isSplitSurface ? getRegularPixFromCheckerboardPix(p) : p;
+            if (isSplitSurface && (((p.x + p.y) & 1) != centerParity))
+            {
+                continue;
+            }
+            const int2 pCb = p;
+            const int2 pReg = p;
             const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
             if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
             {
@@ -432,10 +432,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 distD < maxDistD &&
                 dot(surfGeoNorm, gNormPrev) > minGeoDot)
             {
-                const float w = bWeights[i];
-                histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r) * w;
-                momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz * w;
-                wAcc += w;
+                float w;
+                if (isSplitSurface)
+                {
+                    const float2 d = (float2(p) + 0.5) - posPrevDiff;
+                    w = max(0.0, 1.0 - 0.5 * abs(d.x)) * max(0.0, 1.0 - 0.5 * abs(d.y));
+                }
+                else
+                {
+                    w = bWeights[i];
+                }
+                if (w > 1e-4)
+                {
+                    histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r) * w;
+                    momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz * w;
+                    wAcc += w;
+                }
             }
         }
 
@@ -451,8 +463,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 {
                     continue;
                 }
-                const int2 pCb = isSplitSurface ? p : getCheckerboardPix(p);
-                const int2 pReg = isSplitSurface ? getRegularPixFromCheckerboardPix(p) : p;
+                if (isSplitSurface && (((p.x + p.y) & 1) != centerParity))
+                {
+                    continue;
+                }
+                const int2 pCb = p;
+                const int2 pReg = p;
                 const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
                 if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
                 {

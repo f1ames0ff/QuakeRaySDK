@@ -1466,6 +1466,7 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
                                              qray::NvrhiFrameSkeleton *nvrhiFrameSkeleton,
                                              const ShGlobalUniform *globalUniform,
                                              const qray::RhiIdTech8GiPass *idTech8GiPass,
+                                             const FidelityFX::FSR *pFsr,
                                              bool renderUiOnly)
 {
     PrepareFramebuffersForResolution(renderResolution, framebuffers, nvrhiFrameSkeleton);
@@ -1481,8 +1482,14 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
         !finalGatherActive || (globalUniform->debugShowFlags & (1u << 19)) != 0u;
     const bool needGradient =
         globalUniform->fltEnable[0] >= 0.5f && globalUniform->fltEnable[1] < 0.5f;
+    const bool needGlassBlur =
+        globalUniform->glassBlur != 0u || globalUniform->glassDenoise != 0u;
+    const bool needTaau =
+        !renderResolution.IsAmdFsrEnabled() ||
+        pFsr == nullptr ||
+        !pFsr->IsUpscaleVersionAvailable(renderResolution.GetUpscaleTechnique());
 
-    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient))
+    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient, needGlassBlur, needTaau))
     {
         return;
     }
@@ -1491,7 +1498,7 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
     {
         nvrhiFrameSkeleton->ReleaseFramebufferTargets();
     }
-    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, true);
+    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, needGlassBlur, needTaau, true);
 }
 
 static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
@@ -2848,7 +2855,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     CpuProfileScope prepareInputs(cpuProfiler, QR_CPU_PASS_PREPARE);
     const ShGlobalUniform *globalUniform = uniform->GetData();
     EnsureLegacyFramebuffersForFrame(renderResolution, framebuffers.get(), nvrhiFrameSkeleton.get(),
-                                     globalUniform, rhiIdTech8GiPass.get(), drawInfo.renderUiOnly != 0);
+                                     globalUniform, rhiIdTech8GiPass.get(), amdFsr.get(),
+                                     drawInfo.renderUiOnly != 0);
     const QrFloat3D skyViewerPosition =
         drawInfo.pSkyParams ? drawInfo.pSkyParams->skyViewerPosition : QrFloat3D{ 0, 0, 0 };
 

@@ -462,6 +462,7 @@ private:
         nvrhi::BindingSetHandle atrousSet;
         nvrhi::BindingSetHandle interleaveSet;
         nvrhi::BindingSetHandle histogramSet;
+        nvrhi::BindingSetHandle histogramFusedSet;
         nvrhi::BindingSetHandle checkerboardSet;
         nvrhi::BindingSetHandle prepareHdrSet;
         nvrhi::BindingSetHandle glassBlurSet;
@@ -620,7 +621,8 @@ private:
                               uint32_t frameIndex,
                               const Target &target,
                               uint32_t groupsX,
-                              uint32_t groupsY);
+                              uint32_t groupsY,
+                              bool fuseInterleave);
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,

@@ -21,23 +21,53 @@
 
 [[vk::binding(504, DESC_SET_FRAMEBUFFERS), vk::image_format("r8")]] RWTexture2D<float> checkerboardReactiveMask;
 
+struct CheckerboardPush_BT
+{
+    uint fusedInterleave;
+};
+
+[[vk::push_constant]] ConstantBuffer<CheckerboardPush_BT> push;
+
 float checkerboardLum(float3 c)
 {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-bool isLeftOutOfBounds(int checkerboardPix_X)
+bool isLeftOutOfBounds(int x)
 {
-    return
-        checkerboardPix_X == 0 ||
-        checkerboardPix_X == getCheckerboardSeparatorX();
+    return x == 0;
 }
 
-bool isRightOutOfBounds(int checkerboardPix_X)
+bool isRightOutOfBounds(int x)
 {
-    return
-        checkerboardPix_X == getCheckerboardSeparatorX() - 1 ||
-        checkerboardPix_X == (int)globalUniform.renderWidth - 1;
+    return x == (int)globalUniform.renderWidth - 1;
+}
+
+float3 resolveFusedQ2Color(const int2 pix)
+{
+    const float3 center = framebufQ2Color_Sampled.Load(int3(pix, 0)).rgb;
+    if (!wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a))
+    {
+        return max((float3)0.0, center);
+    }
+
+    const int width = (int)globalUniform.renderWidth;
+    const int height = (int)globalUniform.renderHeight;
+    const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    float3 accum = (float3)0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const int2 tap = pix + offsets[k];
+        if (tap.x >= 0 && tap.x < width && tap.y >= 0 && tap.y < height)
+        {
+            accum += framebufQ2Color_Sampled.Load(int3(tap, 0)).rgb;
+            weightSum += 1.0;
+        }
+    }
+    const float3 neighbors = (weightSum > 0.0) ? (accum / weightSum) : center;
+    return max((float3)0.0, lerp(center, neighbors, 0.5));
 }
 
 float3 resolveCheckerboard( Texture2D<uint4> src, const int2 regularPix, const int2 checkerboardPix, const float3 center )
@@ -88,9 +118,8 @@ float4 resolveParticleLayer(const int2 regularPix, const float4 center)
             continue;
         }
 
-        const int2 tapCbPix = getCheckerboardPix(tapPix);
-        const float tapGlass = framebufQ2GlassFilter_Sampled.Load(int3(tapCbPix, 0)).a;
-        if (abs(tapGlass) >= 4.0 && needResolveCheckerboard(tapCbPix))
+        const float tapGlass = framebufQ2GlassFilter_Sampled.Load(int3(tapPix, 0)).a;
+        if (abs(tapGlass) >= 4.0 && needResolveCheckerboard(tapPix))
         {
             accum += framebufQ2ParticleLayer_Sampled.Load(int3(tapPix, 0));
             weightSum += 1.0;
@@ -112,14 +141,16 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int2 pix             = int2( dispatchThreadID.x, dispatchThreadID.y );
-    const int2 checkerboardPix = getCheckerboardPix( pix );
+    const int2 checkerboardPix = pix;
 
     if( (uint)pix.x >= (uint)globalUniform.renderWidth || (uint)pix.y >= (uint)globalUniform.renderHeight )
     {
         return;
     }
 
-    float3 hdr  = framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
+    float3 hdr  = (push.fusedInterleave != 0u)
+        ? resolveFusedQ2Color(pix)
+        : framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
     float3 emis = texelFetchScreenEmisRT(pix);
     float3 fog  = texelFetchAcidFogRT(pix);
     float reactive = 0.0;

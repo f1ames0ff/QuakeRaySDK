@@ -255,18 +255,13 @@ filter_image(
 
     float hist_len_hf = framebufQ2HistMomentsHF_Sampled.Load(int3( ipos, 0 )).b;
     float hist_len_spec = specActive ? max(framebufQ2FilteredSpec_Sampled.Load(int3( ipos, 0 )).a, 1.0) : 1.0;
-    float spec_hit_dist = specActive ? framebufViewDirection_Sampled.Load(int3( ipos, 0 )).w : 0.0;
+    const float4 view_dir_center_enc = specActive ? framebufViewDirection_Sampled.Load(int3( ipos, 0 )) : (float4)0.0;
+    float spec_hit_dist = view_dir_center_enc.w;
 
-    // Boundaries for the checkerboard field, either left or right half of the screen
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    int field_left = 0;
-    int field_right = width / 2;
-    if(ipos.x >= field_right)
-    {
-        field_left = field_right;
-        field_right = width;
-    }
+    const bool is_split_center = wasSplit(framebufThroughput_Sampled.Load(int3( ipos, 0 )).a);
+    const int center_parity = (ipos.x + ipos.y) & 1;
 
     // Pre-filter per-pixel temporal HF and SPEC variance over a bilateral 3x3 checkerboard
     // neighbourhood on iteration 0 (iterations 1..3 reuse already-filtered ping/pong moments).
@@ -299,7 +294,9 @@ filter_image(
                 if(dx == 0 && dy == 0)
                     continue;
                 const int2 np = ipos + int2(dx, dy);
-                if(any(np < int2(field_left, 0)) || any(np >= int2(field_right, height)))
+                if(any(np < int2(0, 0)) || any(np >= int2(width, height)))
+                    continue;
+                if (is_split_center && (((np.x + np.y) & 1) != center_parity))
                     continue;
 
                 const int2 nLds = centerLds + int2(dx, dy);
@@ -437,8 +434,35 @@ filter_image(
     float sum_w_hf = 1.0;
     float sum_w_spec = 1.0;
 
+    float spec_aniso_k = 0.0;
+    float2 spec_aniso_axis = float2(0.0, 1.0);
     if (specActive)
     {
+        const float3 to_view = safeNormalize(-view_dir_center_enc.xyz);
+        const float ndotv_spec = saturate(abs(dot(normal_center, to_view)));
+        if (depth_center > 0.0 && ndotv_spec < 0.5 && dot(normal_center, normal_center) > 0.5)
+        {
+            const float spec_grazing = smoothstep(0.5, 0.12, ndotv_spec);
+            const float aniso_ratio = lerp(1.0, 3.0, spec_grazing);
+            spec_aniso_k = (aniso_ratio * aniso_ratio - 1.0) * 0.35;
+            const float3 refl_dir = reflect(-to_view, normal_center);
+            const float3 hit_v = mul(globalUniform.view, float4(pos_center, 1.0)).xyz;
+            const float3 refl_v = mul(globalUniform.view, float4(refl_dir, 0.0)).xyz;
+            const float2 proj_scale = float2(getColumn(globalUniform.projection, 0).x,
+                                             getColumn(globalUniform.projection, 1).y);
+            const float inv_hz = (abs(hit_v.z) > 1e-4) ? (1.0 / hit_v.z) : 0.0;
+            const float2 axis_raw = (refl_v.xy - hit_v.xy * (refl_v.z * inv_hz)) * proj_scale;
+            const float axis_len_sq = dot(axis_raw, axis_raw);
+            if (axis_len_sq > 1e-8)
+            {
+                spec_aniso_axis = axis_raw * rsqrt(axis_len_sq);
+            }
+            else
+            {
+                spec_aniso_k = 0.0;
+            }
+        }
+
         float normal_weight_scale_spec = clamp(hist_len_spec / 8.0, 0.0, 1.0);
         const float bump_amt = smoothstep(0.002, 0.04, 1.0 - saturate(dot(normal_center, geo_normal_center)));
         float base_n_spec = clamp(roughnessSquaredToSpecPower(square(roughness_center)), 4.0, 64.0) * Q2_FLT_ATROUS_NORMAL_SPEC;
@@ -504,8 +528,8 @@ filter_image(
     // Zero-mean centrosymmetric 2x2 Bayer tap rotation for HF on coarser iterations
     // breaks dyadic square grid ringing without adding temporal jitter; SPEC stays exact
     // to preserve specular impulse monotonicity across atrous iterations.
-    const int hf_rot_hi = (q2AtrousIteration >= 1u) ? max(1, step_size / 2) : 0;
-    const int hf_rot_lo = (q2AtrousIteration >= 2u) ? max(1, step_size / 4) : 0;
+    const int hf_rot_hi = (!is_split_center && q2AtrousIteration >= 1u) ? max(1, step_size / 2) : 0;
+    const int hf_rot_lo = (!is_split_center && q2AtrousIteration >= 2u) ? max(1, step_size / 4) : 0;
     const uint hf_tile_hash = (((uint(ipos.x) & 1u) | ((uint(ipos.y) & 1u) << 1u)) + q2AtrousIteration) & 3u;
     int hf_rot = 0;
     if (hf_rot_hi > 0)
@@ -529,10 +553,19 @@ filter_image(
                 continue;
 
             const float kernel_w = Q2_WAVELET_KERNEL[abs(xx)][abs(yy)];
+            float spec_aniso_w = 1.0;
+            if (spec_aniso_k > 0.0)
+            {
+                const float2 tap_dir = normalize(float2((float)xx, (float)yy));
+                const float perp = abs(tap_dir.x * spec_aniso_axis.y - tap_dir.y * spec_aniso_axis.x);
+                spec_aniso_w = exp(-(perp * perp) * spec_aniso_k);
+            }
             if (q2AtrousIteration == 0u)
             {
+                if (is_split_center && (((xx + yy) & 1) != 0))
+                    continue;
                 const int2 p = ipos + int2(xx, yy);
-                if (any(p < int2(field_left, 0)) || any(p >= int2(field_right, height)))
+                if (any(p < int2(0, 0)) || any(p >= int2(width, height)))
                     continue;
 
                 const int2 pLds = centerLds + int2(xx, yy);
@@ -554,7 +587,7 @@ filter_image(
 
                 if (specActive && (spec_filter_width_scale > 0.0))
                 {
-                    float w_spec_geom = kernel_w * spec_filter_width_scale
+                    float w_spec_geom = kernel_w * spec_aniso_w * spec_filter_width_scale
                         * q2Pow16(max(0.0, dot(geo_normal_center, geo_normal_tap)));
 
                     const float NdotN_s = max(0.0, dot(normal_center, normal_tap));
@@ -619,8 +652,8 @@ filter_image(
             const float hf_kernel_w = (q2AtrousIteration == 2u) ? 0.5 : kernel_w;
 
             const int2 p_spec = ipos + int2(xx * step_size, yy * step_size);
-            const bool spec_in_bounds = all(p_spec >= int2(field_left, 0))
-                && all(p_spec < int2(field_right, height));
+            const bool spec_in_bounds = all(p_spec >= int2(0, 0))
+                && all(p_spec < int2(width, height));
 
             float3 normal_spec = normal_center;
             float3 geo_normal_spec = geo_normal_center;
@@ -649,7 +682,7 @@ filter_image(
                     && (dot_geo_spec >= 0.25)
                     && (geomExpSpec <= 9.0);
 
-                float w_spec_geom = kernel_w * spec_filter_width_scale
+                float w_spec_geom = kernel_w * spec_aniso_w * spec_filter_width_scale
                     * q2Pow16(dot_geo_spec);
                 const float NdotN_s = max(0.0, dot(normal_center, normal_spec));
                 if(normal_weight_spec > 0)
@@ -680,8 +713,8 @@ filter_image(
             if (Q2_ATROUS_ITERATIONS_HF > q2AtrousIteration && hfTapEnabled)
             {
                 const int2 p_hf = ipos + int2(xx * step_size + yy * hf_rot, yy * step_size - xx * hf_rot);
-                const bool hf_in_bounds = all(p_hf >= int2(field_left, 0))
-                    && all(p_hf < int2(field_right, height));
+                const bool hf_in_bounds = all(p_hf >= int2(0, 0))
+                    && all(p_hf < int2(width, height));
                 if (hf_in_bounds)
                 {
                     const bool same_tap_as_spec = (hf_rot == 0) && do_spec;
@@ -788,9 +821,6 @@ Q2SH interpolate_lf(Texture2D<float4> img_lf_shY, Texture2D<float4> img_lf_CoCg,
 
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    const int half_width = width / 2;
-    const int field_left = (ipos.x < half_width) ? 0 : half_width;
-    const int field_right = (ipos.x < half_width) ? half_width : width;
 
     // 4 bilinear taps
     const int2 off[4] = { int2( 0, 0 ), int2( 1, 0 ), int2( 0, 1 ), int2( 1, 1 ) };
@@ -808,9 +838,9 @@ Q2SH interpolate_lf(Texture2D<float4> img_lf_shY, Texture2D<float4> img_lf_CoCg,
         // Out-of-range taps are skipped rather than fetched with a zero weight: an
         // out-of-range texelFetch is undefined, and a NaN would survive the weights.
         // It also rejects the low-res texels that main() never writes when the render
-        // size is not a multiple of Q2_GRAD_DWN, as well as taps across the checkerboard separator.
-        if(any(p_hires < int2(field_left, 0))
-                || any(p_hires >= int2(field_right, height)))
+        // size is not a multiple of Q2_GRAD_DWN.
+        if(any(p_hires < int2(0, 0))
+                || any(p_hires >= int2(width, height)))
             continue;
 
         float p_depth = framebufQ2ViewDepth_Sampled.Load(int3( p_hires, 0 )).r;

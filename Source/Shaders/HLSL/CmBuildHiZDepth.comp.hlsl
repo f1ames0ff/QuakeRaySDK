@@ -49,9 +49,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (g_hiZPush.mipLevel == 0u)
     {
-        const int2 cbPix = getCheckerboardPix(dstPix);
-        const float d = g_inViewDepth.Load(int3(cbPix, 0)).r;
-        const bool isSky = g_inIsSky.Load(int3(cbPix, 0)).r != 0u;
+        const float d = g_inViewDepth.Load(int3(dstPix, 0)).r;
+        const bool isSky = g_inIsSky.Load(int3(dstPix, 0)).r != 0u;
         const bool validOpaque = !isSky && (d > 0.0) && (d <= globalUniform.rayLength);
         g_outHiZMip[dstPix] = validOpaque ? float2(d, d) : float2(1e30, 0.0);
         return;

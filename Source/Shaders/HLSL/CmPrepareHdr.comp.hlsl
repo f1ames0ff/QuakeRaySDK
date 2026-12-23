@@ -81,18 +81,14 @@ uint decodeEmissionBlendMode( const uint code )
     return min( code - 1u, 5u );
 }
 
-bool isLeftOutOfBounds( int checkerboardPix_X )
+bool isLeftOutOfBounds( int x )
 {
-    return
-        checkerboardPix_X == 0 ||
-        checkerboardPix_X == getCheckerboardSeparatorX();
+    return x == 0;
 }
 
-bool isRightOutOfBounds( int checkerboardPix_X )
+bool isRightOutOfBounds( int x )
 {
-    return
-        checkerboardPix_X == getCheckerboardSeparatorX() - 1 ||
-        checkerboardPix_X == (int)globalUniform.renderWidth - 1;
+    return x == (int)globalUniform.renderWidth - 1;
 }
 
 float3 evalBounceSampleEmissionDelta( const int2 regSamplePix, const int2 cbSamplePix, const float emisScale, out float3 outRawEmis )

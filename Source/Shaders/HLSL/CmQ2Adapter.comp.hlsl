@@ -92,9 +92,8 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
         return center;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
+    const bool centerSplit = wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a);
+    const int centerParity = (pix.x + pix.y) & 1;
 
     float max1 = 1.0f;
     float max2 = 1.0f;
@@ -108,7 +107,11 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
             }
 
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (centerSplit && (((p.x + p.y) & 1) != centerParity))
             {
                 continue;
             }
@@ -185,10 +188,6 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
         return (float3)0.0;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
-
     const float4 raw = framebufUnfilteredIndirectSpecular_Sampled.Load(int3(pix, 0));
     const bool halfRes = globalUniform.giBounceRays.x < 0.75;
     const float expectedTag = float(globalUniform.frameId & 1u) + 1.0;
@@ -198,8 +197,8 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
     {
         const float depth_c = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
         const float3 normal_c = texelFetchNormal(pix);
-        const int2 flat_c = q2CheckerToFlat(pix, width);
         const bool canCrossFields = framebufThroughput_Sampled.Load(int3(pix, 0)).a <= 0.5;
+        const int centerParity = (pix.x + pix.y) & 1;
 
         float3 sumBilateral = (float3)0.0;
         float sumW = 0.0;
@@ -212,13 +211,13 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
         {
             for (int yy = -1; yy <= 1; yy += 2)
             {
-                const int fy = flat_c.y + yy;
+                const int fy = pix.y + yy;
                 if (fy < 0 || fy >= height)
                 {
                     continue;
                 }
 
-                const int2 p = q2FlatToChecker(int2(flat_c.x, fy), width);
+                const int2 p = int2(pix.x, fy);
                 const float4 s = framebufUnfilteredIndirectSpecular_Sampled.Load(int3(p, 0));
                 if (abs(s.a - expectedTag) > 0.25)
                 {
@@ -246,13 +245,11 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
             for (int xx = -1; xx <= 1; xx++)
             {
                 const int2 p = pix + int2(xx, yy);
-                if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+                if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
                 {
                     continue;
                 }
-
-                const int2 p_flat = q2CheckerToFlat(p, width);
-                if (abs(p_flat.x - flat_c.x) > 1)
+                if (!canCrossFields && (((p.x + p.y) & 1) != centerParity))
                 {
                     continue;
                 }
@@ -316,13 +313,10 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
         return texelFetchUnfilteredIndirectSH(pix);
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
     const float depth_c = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
     const float3 normal_c = texelFetchNormal(pix);
-    const int2 flat_c = q2CheckerToFlat(pix, width);
     const bool canCrossFields = framebufThroughput_Sampled.Load(int3(pix, 0)).a <= 0.5;
+    const int centerParity = (pix.x + pix.y) & 1;
 
     SH sumBilateral = newSH();
     float sumW = 0.0;
@@ -335,13 +329,13 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
     {
         for (int yy = -1; yy <= 1; yy += 2)
         {
-            const int fy = flat_c.y + yy;
+            const int fy = pix.y + yy;
             if (fy < 0 || fy >= height)
             {
                 continue;
             }
 
-            const int2 p = q2FlatToChecker(int2(flat_c.x, fy), width);
+            const int2 p = int2(pix.x, fy);
             float wDepth, wBi;
             if (!q2EvalHalfResNeighborWeight(p, depth_c, normal_c, width, height, wDepth, wBi))
             {
@@ -364,13 +358,11 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
         for (int xx = -1; xx <= 1; xx++)
         {
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
             {
                 continue;
             }
-
-            const int2 p_flat = q2CheckerToFlat(p, width);
-            if (abs(p_flat.x - flat_c.x) > 1)
+            if (!canCrossFields && (((p.x + p.y) & 1) != centerParity))
             {
                 continue;
             }
@@ -423,9 +415,6 @@ SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int h
         return center;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
     const bool halfRes = globalUniform.giBounceRays.x < 0.75;
     const int currParity = (int)(globalUniform.frameId & 1u);
     const int rY = halfRes ? 2 : 1;
@@ -442,7 +431,7 @@ SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int h
             }
 
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
             {
                 continue;
             }
