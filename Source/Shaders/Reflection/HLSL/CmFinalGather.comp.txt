@@ -250,6 +250,10 @@
 [0] offset 0 array[](uint32) stride 4
 === builtin GlobalInvocationId
 v3(int32)
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformBallot
+declared
 === capability ImageQuery
 declared
 === capability RayQueryKHR

@@ -219,11 +219,13 @@ bool q2RadianceCacheGetMinFrame(
             continue;
         }
 
+#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE) || defined(QR_RADIANCE_CACHE_WRITEABLE)
         // Seqlock read side, pairing with the two DeviceMemoryBarrier()s of the writer
         // (frame = 0 -> payload -> frame = tag): the barrier after the first tag load keeps the
         // payload loads from being hoisted above it, the one before the second tag load keeps them
         // from sinking below it. Only slots that passed the cheap tag test pay for them.
         DeviceMemoryBarrier();
+#endif
         const uint entryKey = radianceCache[slot].key;
         const uint entryKey2Samples = radianceCache[slot].key2AndSamples;
         if (entryKey != key || q2RadianceUnpackKey2(entryKey2Samples) != expectedKey2)
@@ -232,9 +234,13 @@ bool q2RadianceCacheGetMinFrame(
         }
 
         const float3 entryRad = decodeE5B9G9R9(radianceCache[slot].packedRadiance);
+#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE) || defined(QR_RADIANCE_CACHE_WRITEABLE)
         DeviceMemoryBarrier();
         const uint frameAfter = radianceCache[slot].frame;
         if (frameAfter != frameBefore || !all(isfinite(entryRad)))
+#else
+        if (!all(isfinite(entryRad)))
+#endif
         {
             continue;
         }

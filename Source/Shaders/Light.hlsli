@@ -460,7 +460,8 @@ LightSample sampleDirectionalLight(const DirectionalLight l, const float3 surfPo
     }
 
     LightSample r;
-    r.position = surfPosition - lightNormal * MAX_RAY_LENGTH;
+    const float sunDist = max(globalUniform.rayLength, 16.0);
+    r.position = surfPosition - lightNormal * sunDist;
     r.color = isSdrLightingMode() ? (l.color * 0.42) : l.color;
     r.dw = 1.0;
 

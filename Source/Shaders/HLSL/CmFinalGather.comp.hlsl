@@ -179,12 +179,23 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
 }
 
 float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 originNormalGeom,
-                            const float3 rayDir, const float hitDistance, const uint originCluster,
-                            const bool allowWrcWarmup)
+                            const float3 rayDir, const float hitDistance, const float fgTMax,
+                            const uint originCluster, const bool allowWrcWarmup)
 {
     const float skyShoulder = (globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0;
+    const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
+        ? 6.0
+        : 10.0;
     if (!doesPayloadContainHitInfo(payload))
     {
+        if (fgTMax < globalUniform.rayLength)
+        {
+            float3 irr = (float3)0.0;
+            if (q2SampleLightVolumeOctahedral(origin, rayDir, -rayDir, irr))
+            {
+                return fgSoftClampRadiance(max(irr * (1.0 / M_PI), (float3)0.0), fireflyShoulder);
+            }
+        }
         if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
         {
             return (float3)0.0;
@@ -229,9 +240,6 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
                           GEOM_INST_FLAG_REFRACT |
                           GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
                           GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u);
-    const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? 6.0
-        : 10.0;
     const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
         (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
          DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
@@ -268,8 +276,14 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
             }
             if (lookupStatus == Q2_WRC_LOOKUP_CLAIMED_NEW && claimSlot < Q2_RADIANCE_CACHE_SIZE)
             {
-                uint writeIdx = 0u;
-                InterlockedAdd(g_fgOutWrcWarmupArgs[3], 1u, writeIdx);
+                const uint laneCount = WaveActiveCountBits(true);
+                const uint laneOffset = WavePrefixCountBits(true);
+                uint waveBase = 0u;
+                if (WaveIsFirstLane())
+                {
+                    InterlockedAdd(g_fgOutWrcWarmupArgs[3], laneCount, waveBase);
+                }
+                const uint writeIdx = WaveReadLaneFirst(waveBase) + laneOffset;
                 if (writeIdx < Q2_WRC_MAX_WARMUP_CELLS)
                 {
                     ShWrcWarmupCell cell;
@@ -396,13 +410,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (dot(surfNormal, diffDir) > 0.0 && dot(surfNormalGeom, diffDir) > 0.0)
     {
-        float hitT = globalUniform.rayLength;
+        const float fgTMax = (globalUniform.lightVolumeParams.x > 0.0)
+            ? min(globalUniform.rayLength, 24.0)
+            : globalUniform.rayLength;
+        float hitT = fgTMax;
         const ShPayload diffPayload = traceInlineRay(
-            rayOrigin, diffDir, rayFlags, cullMask, rayTMin, globalUniform.rayLength, hitT);
+            rayOrigin, diffDir, rayFlags | RAY_FLAG_FORCE_OPAQUE, cullMask, rayTMin, fgTMax, hitT);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
         const float3 hitRad = fgResolveHitRadiance(
-            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, cluster, allowWrcWarmup);
+            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, fgTMax, cluster, allowWrcWarmup);
         diffContrib = boostChroma(hitRad);
         diffHitDist = doesPayloadContainHitInfo(diffPayload) ? hitT : min(globalUniform.rayLength, 64.0);
     }

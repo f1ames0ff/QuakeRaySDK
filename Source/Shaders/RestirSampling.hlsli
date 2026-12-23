@@ -1517,14 +1517,16 @@ ShRestirReservoir q2RestirSampleCanonicalFiltered(const uint seed, const uint ca
     float totalUnoccW = 0.0;
     float chosenUnoccTarget = 0.0;
 
-    if (prep.candidates > 0u)
+    const bool isEmptyValidCell =
+        (prep.gridCell >= 0) && (prep.gridInfo.fastCount == 0u) && !prep.gridInfo.hasTail;
+    if (prep.candidates > 0u && !isEmptyValidCell)
     {
         const Q2GridRestirCellInfo info = prep.gridInfo;
         const bool validGridFast = (prep.gridCell >= 0 && info.totalCdf > 0u && info.fastCount > 0u);
         const bool hasTop = validGridFast && (prep.topVisSum > 0.0) && (prep.topCount > 0u);
         const bool hasSuffix = validGridFast && (prep.suffixCount > 0u);
         const bool hasTail = (prep.gridCell >= 0) && info.hasTail;
-        const bool isUniformFallback = !hasSuffix && !hasTail;
+        const bool isUniformFallback = (prep.gridCell < 0) || (!validGridFast && !hasTail);
 
         const float effectiveBeta = hasTail
             ? ((info.fastCount == 0u || !validGridFast)
@@ -1555,8 +1557,14 @@ ShRestirReservoir q2RestirSampleCanonicalFiltered(const uint seed, const uint ca
 
         const float pTopIdeal = hasTop ? ((1.0 - effectiveBeta) * pTopInsideFast) : 0.0;
         const float pRemIdeal = clamp(1.0 - pTopIdeal, 0.0, 1.0);
-        const bool hasRem = hasSuffix || hasTail || !hasTop;
+        const bool hasRem = hasSuffix || hasTail || isUniformFallback;
 
+        if (!hasTop && !hasRem)
+        {
+            reservoir.sampleCount = prep.candidates;
+        }
+        else
+        {
         uint qRem256 = 0u;
         if (!hasTop || pTopIdeal <= 0.0)
         {
@@ -1666,7 +1674,12 @@ ShRestirReservoir q2RestirSampleCanonicalFiltered(const uint seed, const uint ca
                     }
                     else
                     {
-                        subUnoccTarget = q2RestirTargetPrecomp(lightSources[subLi], params);
+                        const ShLightEncoded candEncoded = lightSources[subLi];
+                        if (prep.gridCell >= 0 || candEncoded.lightType != LIGHT_TYPE_DTAL_GROUP ||
+                            length(params.position - candEncoded.data_2.xyz) <= candEncoded.data_0.z + candEncoded.data_1.w)
+                        {
+                            subUnoccTarget = q2RestirTargetPrecomp(candEncoded, params);
+                        }
                     }
 
                     subVisTarget = subUnoccTarget * subHintVis;
@@ -1685,6 +1698,7 @@ ShRestirReservoir q2RestirSampleCanonicalFiltered(const uint seed, const uint ca
                     chosenUnoccTarget = subUnoccTarget;
                 }
             }
+        }
         }
     }
 

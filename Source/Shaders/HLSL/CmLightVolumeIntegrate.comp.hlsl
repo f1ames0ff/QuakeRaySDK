@@ -74,15 +74,45 @@ float3 evalVolumeIntegrateSkyRadiance(float3 direction)
 groupshared float4 s_rayDirDist[Q2_LIGHT_VOLUME_MAX_RAYS];
 groupshared float3 s_rayRad[Q2_LIGHT_VOLUME_MAX_RAYS];
 groupshared uint   s_rayKind[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared uint   s_redValid[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared uint   s_redBack[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared float  s_redDist[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared float  s_redDistSq[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared float  s_redLumSum[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared float3 s_redTop3[Q2_LIGHT_VOLUME_MAX_RAYS];
+groupshared float3 s_shPartial[Q2_LIGHT_VOLUME_MAX_RAYS][4];
 groupshared uint   s_tileColor[Q2_LIGHT_VOLUME_OCTA_INNER][Q2_LIGHT_VOLUME_OCTA_INNER];
 groupshared float2 s_tileVis[Q2_LIGHT_VOLUME_OCTA_INNER][Q2_LIGHT_VOLUME_OCTA_INNER];
 groupshared uint   s_probeValidRays;
 groupshared uint   s_probeBackHits;
 groupshared float  s_probeMeanDist;
 groupshared float  s_probeMeanDistSq;
+groupshared float  s_probeOutlierCap;
 groupshared float  s_probeBlendAlpha;
 groupshared bool   s_probeHasValidHistory;
 groupshared bool   s_probeReject;
+
+float3 insertTop3(float3 res, const float v)
+{
+    if (v > res.x)
+    {
+        return float3(v, res.x, res.y);
+    }
+    if (v > res.y)
+    {
+        return float3(res.x, v, res.y);
+    }
+    if (v > res.z)
+    {
+        res.z = v;
+    }
+    return res;
+}
+
+float3 mergeTop3(const float3 a, const float3 b)
+{
+    return insertTop3(insertTop3(insertTop3(a, b.x), b.y), b.z);
+}
 
 int2 getPerimeterCoord(const uint idx)
 {
@@ -156,9 +186,27 @@ void main(
             }
         }
 
-        s_rayDirDist[groupIndex] = float4(dir, isfinite(dist) ? dist : 0.0);
-        s_rayRad[groupIndex] = max(rad, (float3)0.0);
+        const float safeDist = isfinite(dist) ? dist : 0.0;
+        const float3 safeRad = max(rad, (float3)0.0);
+        const float rLum = (kind != 0u) ? getLuminance(safeRad) : 0.0;
+        s_rayDirDist[groupIndex] = float4(dir, safeDist);
+        s_rayRad[groupIndex] = safeRad;
         s_rayKind[groupIndex] = kind;
+        s_redValid[groupIndex] = (kind != 0u) ? 1u : 0u;
+        s_redBack[groupIndex] = (kind == 0u) ? 1u : 0u;
+        s_redDist[groupIndex] = (kind != 0u) ? safeDist : 0.0;
+        s_redDistSq[groupIndex] = (kind != 0u) ? (safeDist * safeDist) : 0.0;
+        s_redLumSum[groupIndex] = rLum;
+        s_redTop3[groupIndex] = (kind == 1u) ? float3(rLum, 0.0, 0.0) : (float3)0.0;
+    }
+    else
+    {
+        s_redValid[groupIndex] = 0u;
+        s_redBack[groupIndex] = 0u;
+        s_redDist[groupIndex] = 0.0;
+        s_redDistSq[groupIndex] = 0.0;
+        s_redLumSum[groupIndex] = 0.0;
+        s_redTop3[groupIndex] = (float3)0.0;
     }
 
     if (groupIndex == 0u)
@@ -185,82 +233,64 @@ void main(
 
     GroupMemoryBarrierWithGroupSync();
 
+    [unroll]
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (groupIndex < stride)
+        {
+            s_redValid[groupIndex] += s_redValid[groupIndex + stride];
+            s_redBack[groupIndex] += s_redBack[groupIndex + stride];
+            s_redDist[groupIndex] += s_redDist[groupIndex + stride];
+            s_redDistSq[groupIndex] += s_redDistSq[groupIndex + stride];
+            s_redLumSum[groupIndex] += s_redLumSum[groupIndex + stride];
+            s_redTop3[groupIndex] = mergeTop3(s_redTop3[groupIndex], s_redTop3[groupIndex + stride]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
     if (groupIndex == 0u)
     {
-        uint validRays = 0u;
-        uint backHits = 0u;
-        float distSum = 0.0;
-        float distSqSum = 0.0;
-        float sumRayLum = 0.0;
-        float maxRayLum = 0.0;
-        float secondMaxRayLum = 0.0;
-        float thirdMaxRayLum = 0.0;
-        for (uint r = 0u; r < rayCount; r++)
-        {
-            if (s_rayKind[r] == 0u)
-            {
-                backHits++;
-            }
-            else
-            {
-                const float d = s_rayDirDist[r].w;
-                const float rLum = getLuminance(s_rayRad[r]);
-                validRays++;
-                distSum += d;
-                distSqSum += d * d;
-                sumRayLum += rLum;
-                if (s_rayKind[r] == 1u)
-                {
-                    if (rLum > maxRayLum)
-                    {
-                        thirdMaxRayLum = secondMaxRayLum;
-                        secondMaxRayLum = maxRayLum;
-                        maxRayLum = rLum;
-                    }
-                    else if (rLum > secondMaxRayLum)
-                    {
-                        thirdMaxRayLum = secondMaxRayLum;
-                        secondMaxRayLum = rLum;
-                    }
-                    else if (rLum > thirdMaxRayLum)
-                    {
-                        thirdMaxRayLum = rLum;
-                    }
-                }
-            }
-        }
+        const uint validRays = s_redValid[0];
+        const uint backHits = s_redBack[0];
+        const float sumRayLum = s_redLumSum[0];
+        const float maxRayLum = s_redTop3[0].x;
+        const float secondMaxRayLum = s_redTop3[0].y;
+        const float thirdMaxRayLum = s_redTop3[0].z;
 
         const bool probeReject = (validRays == 0u || backHits * 10u > rayCount);
+        float outlierCap = 0.0;
         if (!probeReject && validRays >= 6u && maxRayLum > 1e-6)
         {
             const float trimmedDenom = float(max(int(validRays) - 2, 1));
             const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
             const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
             const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
-            const float outlierCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
-            if (maxRayLum > outlierCap)
+            const float cap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
+            if (maxRayLum > cap)
             {
-                for (uint r = 0u; r < rayCount; r++)
-                {
-                    if (s_rayKind[r] == 1u)
-                    {
-                        const float rLum = getLuminance(s_rayRad[r]);
-                        if (rLum > outlierCap && rLum > 1e-6)
-                        {
-                            const float ex = rLum - outlierCap;
-                            const float softL = outlierCap + (ex * outlierCap * 0.25) / (ex + outlierCap * 1.5);
-                            s_rayRad[r] *= (softL / rLum);
-                        }
-                    }
-                }
+                outlierCap = cap;
             }
         }
 
         s_probeValidRays = validRays;
         s_probeBackHits = backHits;
-        s_probeMeanDist = (validRays > 0u) ? (distSum / float(validRays)) : 0.0;
-        s_probeMeanDistSq = (validRays > 0u) ? (distSqSum / float(validRays)) : 0.0;
+        s_probeMeanDist = (validRays > 0u) ? (s_redDist[0] / float(validRays)) : 0.0;
+        s_probeMeanDistSq = (validRays > 0u) ? (s_redDistSq[0] / float(validRays)) : 0.0;
         s_probeReject = probeReject;
+        s_probeOutlierCap = outlierCap;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (s_probeOutlierCap > 0.0 && groupIndex < rayCount && s_rayKind[groupIndex] == 1u)
+    {
+        const float rLum = getLuminance(s_rayRad[groupIndex]);
+        if (rLum > s_probeOutlierCap && rLum > 1e-6)
+        {
+            const float ex = rLum - s_probeOutlierCap;
+            const float softL = s_probeOutlierCap + (ex * s_probeOutlierCap * 0.25) / (ex + s_probeOutlierCap * 1.5);
+            s_rayRad[groupIndex] *= (softL / rLum);
+        }
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -363,6 +393,26 @@ void main(
         }
     }
 
+    if (!s_probeReject)
+    {
+        if (groupIndex < rayCount && s_rayKind[groupIndex] != 0u)
+        {
+            const float3 dir = s_rayDirDist[groupIndex].xyz;
+            const float3 rad = s_rayRad[groupIndex];
+            s_shPartial[groupIndex][0] = rad * 0.282095;
+            s_shPartial[groupIndex][1] = rad * (0.488603 * dir.x);
+            s_shPartial[groupIndex][2] = rad * (0.488603 * dir.y);
+            s_shPartial[groupIndex][3] = rad * (0.488603 * dir.z);
+        }
+        else
+        {
+            s_shPartial[groupIndex][0] = (float3)0.0;
+            s_shPartial[groupIndex][1] = (float3)0.0;
+            s_shPartial[groupIndex][2] = (float3)0.0;
+            s_shPartial[groupIndex][3] = (float3)0.0;
+        }
+    }
+
     GroupMemoryBarrierWithGroupSync();
 
     if (writeAtlas && groupIndex < 36u)
@@ -375,25 +425,33 @@ void main(
         q2LightVolumeOctaVis[tileOrigin + borderCoord] = float4(vis.x, vis.y, 0.0, 0.0);
     }
 
+    if (!s_probeReject)
+    {
+        [unroll]
+        for (uint shStride = 32u; shStride > 0u; shStride >>= 1u)
+        {
+            if (groupIndex < shStride)
+            {
+                s_shPartial[groupIndex][0] += s_shPartial[groupIndex + shStride][0];
+                s_shPartial[groupIndex][1] += s_shPartial[groupIndex + shStride][1];
+                s_shPartial[groupIndex][2] += s_shPartial[groupIndex + shStride][2];
+                s_shPartial[groupIndex][3] += s_shPartial[groupIndex + shStride][3];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
     if (groupIndex == 0u)
     {
         float sh[4][3];
-        for (uint band = 0u; band < 4u; band++)
-        {
-            for (uint ch = 0u; ch < 3u; ch++)
-            {
-                sh[band][ch] = 0.0;
-            }
-        }
-
         if (!s_probeReject)
         {
-            for (uint r = 0u; r < rayCount; r++)
+            [unroll]
+            for (uint band = 0u; band < 4u; band++)
             {
-                if (s_rayKind[r] != 0u)
-                {
-                    q2LightVolumeAccumulate(s_rayDirDist[r].xyz, s_rayRad[r], sh);
-                }
+                sh[band][0] = s_shPartial[0][band].x;
+                sh[band][1] = s_shPartial[0][band].y;
+                sh[band][2] = s_shPartial[0][band].z;
             }
             q2LightVolumeNormalize(sh, rayCount);
             const float validity = saturate(1.0 - float(s_probeBackHits) / float(max(rayCount, 1u)));
@@ -403,6 +461,13 @@ void main(
         }
         else
         {
+            for (uint band = 0u; band < 4u; band++)
+            {
+                for (uint ch = 0u; ch < 3u; ch++)
+                {
+                    sh[band][ch] = 0.0;
+                }
+            }
             const float rejectDecay = (s_probeValidRays == 0u || s_probeBackHits * 2u >= rayCount)
                 ? max(blendAlpha, 0.5)
                 : blendAlpha;

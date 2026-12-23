@@ -206,10 +206,10 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
     ray.Origin = start;
     ray.Direction = delta / maxDistance;
     ray.TMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    ray.TMax = maxDistance - eps;
+    ray.TMax = min(maxDistance - eps, max(globalUniform.rayLength, 16.0));
 
     float3 transmittance = (float3)1.0;
-    RayQuery<RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
     query.TraceRayInline(topLevelAS, getAdditionalRayFlags(), cullMask, ray);
 
     while (query.Proceed())
