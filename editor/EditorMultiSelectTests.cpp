@@ -13829,7 +13829,7 @@ bool VerifyDynamicOpposingAndCylinder()
                  "smooth 5-deg cylinder segments must not collapse into one plane");
 }
 
-bool VerifyDynamicMaskedUvAtlasAndRotated()
+bool VerifyDynamicMaskedUvAtlas()
 {
     DynamicDtalTestContext maskedCtx(true);
     DynamicTestRect rect;
@@ -13842,18 +13842,21 @@ bool VerifyDynamicMaskedUvAtlasAndRotated()
     AppendDynamicTestRect(maskedCtx.mesh, rect);
     std::vector<EditorEmissiveLight> lights;
     maskedCtx.Build(lights);
-    const DynamicTestUvBounds bounds =
-        lights.size() == 1u ? ComputeDynamicUvBounds(lights[0].info) : DynamicTestUvBounds{};
     if (!Check(lights.size() == 1u && lights[0].info.numVerts == 4 &&
-                   lights[0].info.material == 77u && Near(bounds.uMin, 10.0f, 1e-3f) &&
-                   Near(bounds.uMax, 11.0f, 1e-3f) && Near(bounds.vMin, 20.0f, 1e-3f) &&
-                   Near(bounds.vMax, 21.0f, 1e-3f) &&
-                   Near(MergedLightWorldArea(lights[0].info), 128.0f, 1e-2f),
-               "masked atlas UV rectangle must merge into 1 rectangle preserving UV affine map"))
+                   lights[0].info.material == 77u,
+               "masked atlas UV rectangle must merge into 1 textured quad"))
     {
         return false;
     }
+    const DynamicTestUvBounds bounds = ComputeDynamicUvBounds(lights[0].info);
+    return Check(Near(bounds.uMin, 10.0f, 1e-3f) && Near(bounds.uMax, 11.0f, 1e-3f) &&
+                     Near(bounds.vMin, 20.0f, 1e-3f) && Near(bounds.vMax, 21.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(lights[0].info), 128.0f, 1e-2f),
+                 "masked atlas UV rectangle must preserve UV affine map");
+}
 
+bool VerifyDynamicMaskedUvRotated()
+{
     DynamicDtalTestContext rotMasked(true);
     const float invSqrt2 = 1.0f / std::sqrt(2.0f);
     DynamicTestRect rotRect;
@@ -13873,10 +13876,13 @@ bool VerifyDynamicMaskedUvAtlasAndRotated()
     AppendDynamicTestRect(rotMasked.mesh, rotRect);
     std::vector<EditorEmissiveLight> rotLights;
     rotMasked.Build(rotLights);
-    const DynamicTestUvBounds rotBounds =
-        rotLights.size() == 1u ? ComputeDynamicUvBounds(rotLights[0].info) : DynamicTestUvBounds{};
-    return Check(rotLights.size() == 1u && rotLights[0].info.numVerts == 4 &&
-                     Near(rotBounds.uMin, 2.0f, 1e-3f) && Near(rotBounds.uMax, 6.0f, 1e-3f) &&
+    if (!Check(rotLights.size() == 1u && rotLights[0].info.numVerts == 4,
+               "rotated 45-deg masked rectangle must merge into 1 quad"))
+    {
+        return false;
+    }
+    const DynamicTestUvBounds rotBounds = ComputeDynamicUvBounds(rotLights[0].info);
+    return Check(Near(rotBounds.uMin, 2.0f, 1e-3f) && Near(rotBounds.uMax, 6.0f, 1e-3f) &&
                      Near(rotBounds.vMin, 5.0f, 1e-3f) && Near(rotBounds.vMax, 6.0f, 1e-3f) &&
                      Near(MergedLightWorldArea(rotLights[0].info), 256.0f, 1e-1f),
                  "rotated 45-deg masked rectangle must preserve non-axis-aligned UV affine map");
@@ -13884,7 +13890,7 @@ bool VerifyDynamicMaskedUvAtlasAndRotated()
 
 bool VerifyDynamicMaskedUvAtlasAndRepeat()
 {
-    if (!VerifyDynamicMaskedUvAtlasAndRotated())
+    if (!VerifyDynamicMaskedUvAtlas() || !VerifyDynamicMaskedUvRotated())
     {
         return false;
     }
