@@ -170,9 +170,6 @@ public:
         std::vector<int32_t> children;
     };
 
-private:
-    friend struct EditorParticleBridge;
-
     struct EntityFxCatalogItem
     {
         std::string displayName;
@@ -184,6 +181,9 @@ private:
         std::string previewModel;
         std::string source;
     };
+
+private:
+    friend struct EditorParticleBridge;
 
 
     static void PrintMessage(const char *message, void *userData);
