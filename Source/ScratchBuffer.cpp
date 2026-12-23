@@ -30,7 +30,6 @@ ScratchBuffer::ScratchBuffer(std::shared_ptr<MemoryAllocator> _allocator, uint32
     allocator(_allocator),
     alignment(_alignment)
 {
-    AddChunk(SCRATCH_CHUNK_BUFFER_SIZE);
 }
 
 VkDeviceAddress ScratchBuffer::GetScratchAddress(VkDeviceSize scratchSize)

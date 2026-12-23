@@ -39,7 +39,27 @@ namespace
 
     bool IsDeadFramebufferIndex(uint32_t i)
     {
-        return (i >= 32u && i <= 36u) || (i >= 42u && i <= 58u) || (i >= 66u && i <= 71u) || i == 118u;
+        return (i >= 32u && i <= 36u) || (i >= 42u && i <= 58u) || (i >= 66u && i <= 71u) ||
+               i == 118u || i == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV;
+    }
+
+    bool IsAsyncSsdoFramebufferIndex(uint32_t i)
+    {
+        // RhiIdTech8GiPass::DispatchSsdoAsync reads kSsdoSrvSlots on the compute queue
+        // without queue family ownership transfer barriers; keep those 12 images (including
+        // swapped *_PREV partners) CONCURRENT until QFOT barriers are added.
+        return i == FB_IMAGE_INDEX_IS_SKY ||
+               i == FB_IMAGE_INDEX_NORMAL ||
+               i == FB_IMAGE_INDEX_NORMAL_PREV ||
+               i == FB_IMAGE_INDEX_NORMAL_GEOMETRY ||
+               i == FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV ||
+               i == FB_IMAGE_INDEX_MOTION ||
+               i == FB_IMAGE_INDEX_SURFACE_POSITION ||
+               i == FB_IMAGE_INDEX_SURFACE_POSITION_PREV ||
+               i == FB_IMAGE_INDEX_THROUGHPUT ||
+               i == FB_IMAGE_INDEX_SCREEN_EMIS_R_T ||
+               i == FB_IMAGE_INDEX_Q2_VIEW_DEPTH ||
+               i == FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV;
     }
 
     bool IsLegacyGiFramebufferIndex(uint32_t i)
@@ -54,6 +74,11 @@ namespace
     bool IsGradientFramebufferIndex(uint32_t i)
     {
         return i == FB_IMAGE_INDEX_ALBEDO_PREV ||
+               i == FB_IMAGE_INDEX_Q2_COLOR_H_F_PREV ||
+               i == FB_IMAGE_INDEX_Q2_COLOR_SPEC_PREV ||
+               i == FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV ||
+               i == FB_IMAGE_INDEX_Q2_METALLIC_PREV ||
+               i == FB_IMAGE_INDEX_Q2_RNG_SEED_PREV ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR ||
                (i >= FB_IMAGE_INDEX_Q2_GRAD_L_F_PING && i <= FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS_PREV);
@@ -125,8 +150,25 @@ FramebufferImageIndex Framebuffers::FrameIndexToFBIndex(FramebufferImageIndex fr
     assert(frameIndex < FRAMEBUFFERS_HISTORY_LENGTH);
     assert(framebufferImageIndex >= 0 && framebufferImageIndex < ShFramebuffers_Count);
 
+    if (framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER ||
+        framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV)
+    {
+        return framebufferImageIndex;
+    }
+
     if (!gradientAllocated &&
-        (framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO || framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO_PREV))
+        (framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO ||
+         framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_COLOR_H_F ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_COLOR_H_F_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_COLOR_SPEC ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_COLOR_SPEC_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_BASE_COLOR ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_METALLIC ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_METALLIC_PREV ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_RNG_SEED ||
+         framebufferImageIndex == FB_IMAGE_INDEX_Q2_RNG_SEED_PREV))
     {
         return framebufferImageIndex;
     }
@@ -359,13 +401,21 @@ void Framebuffers::CreateSingleImage(uint32_t i,
         imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
+    // Exclusive queue ownership restores AMD RDNA hardware DCC on all images not read by
+    // Async Compute Window #2 (DispatchSsdoAsync). Async Compute Window #1 (CmBuildLightGrid /
+    // CmLightVolume*) accesses zero Framebuffers images.
     uint32_t sharedQueueFamilies[2] = {};
     if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) == 0 &&
+        IsAsyncSsdoFramebufferIndex(i) &&
         allocator->GetSharedQueueFamilies(sharedQueueFamilies))
     {
         imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
         imageInfo.queueFamilyIndexCount = 2u;
         imageInfo.pQueueFamilyIndices = sharedQueueFamilies;
+    }
+    else
+    {
+        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     }
 
     images[i] = allocator->CreateFramebufferImage(&imageInfo, ShFramebuffers_DebugNames[i]);

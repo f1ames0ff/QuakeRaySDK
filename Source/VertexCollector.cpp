@@ -280,39 +280,43 @@ VertexCollector::VertexCollector( VkDevice                                  _dev
 {
     assert( filtersFlags != 0 );
 
-    const bool isDynamic = filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC;
+    const bool isDynamic = ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) != 0;
 
-    vertBuffer       = std::make_shared< Buffer >();
-    indexBuffer      = std::make_shared< Buffer >();
-    transformsBuffer = std::make_shared< Buffer >();
+    vertexBufferByteSize = _bufferSize;
+    indexBufferByteSize  = INDEX_BUFFER_SIZE;
 
-    const VkBufferUsageFlags transferUsage =
-        isDynamic ? VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                  : VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    // NVRHI copies dynamic geometry from staging into its own per-slot buffers, so dynamic
+    // collectors skip device-local vertex/index/transform allocations (~172 MiB).
+    if( !isDynamic )
+    {
+        vertBuffer       = std::make_shared< Buffer >();
+        indexBuffer      = std::make_shared< Buffer >();
+        transformsBuffer = std::make_shared< Buffer >();
 
-    vertBuffer->Init(
-        _allocator, _bufferSize,
-        transferUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic Vertices data buffer" : "Static Vertices data buffer");
+        const VkBufferUsageFlags transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    indexBuffer->Init(
-        _allocator, INDEX_BUFFER_SIZE,
-        transferUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic Index data buffer" : "Static Index data buffer");
+        vertBuffer->Init(
+            _allocator, _bufferSize,
+            transferUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static Vertices data buffer");
 
-    transformsBuffer->Init(
-        _allocator, TRANSFORM_BUFFER_SIZE,
-        transferUsage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic BLAS transforms buffer" : "Static BLAS transforms buffer");
+        indexBuffer->Init(
+            _allocator, INDEX_BUFFER_SIZE,
+            transferUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static Index data buffer");
 
-    vertexBufferByteSize        = vertBuffer->GetSize();
-    indexBufferByteSize         = indexBuffer->GetSize();
-    vertexBufferBaseAddress     = vertBuffer->GetAddress();
-    indexBufferBaseAddress      = indexBuffer->GetAddress();
-    transformsBufferBaseAddress = transformsBuffer->GetAddress();
+        transformsBuffer->Init(
+            _allocator, TRANSFORM_BUFFER_SIZE,
+            transferUsage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static BLAS transforms buffer");
+
+        vertexBufferBaseAddress     = vertBuffer->GetAddress();
+        indexBufferBaseAddress      = indexBuffer->GetAddress();
+        transformsBufferBaseAddress = transformsBuffer->GetAddress();
+    }
 
     InitStagingBuffers( _allocator );
     InitFilters( filtersFlags );
@@ -381,38 +385,49 @@ VertexCollector::VertexCollector( HostMemoryTestTag,
 
 void VertexCollector::InitStagingBuffers( const std::shared_ptr< MemoryAllocator >& allocator )
 {
-    assert( vertBuffer && vertBuffer->GetSize() > 0 );
-    assert( indexBuffer && indexBuffer->GetSize() > 0 );
-    assert( transformsBuffer && transformsBuffer->GetSize() > 0 );
+    const bool isDynamic = ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) != 0;
+
+    assert( vertexBufferByteSize > 0 );
+    assert( indexBufferByteSize > 0 );
+    assert( isDynamic || ( vertBuffer && vertBuffer->GetSize() == vertexBufferByteSize ) );
+    assert( isDynamic || ( indexBuffer && indexBuffer->GetSize() == indexBufferByteSize ) );
+    assert( isDynamic || ( transformsBuffer && transformsBuffer->GetSize() == TRANSFORM_BUFFER_SIZE ) );
     assert( geomInfoMgr );
 
     const VkMemoryPropertyFlags vertPreferred =
-        ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) ? 0u : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        isDynamic ? 0u : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
     stagingVertBuffer.Init( allocator,
-                            vertBuffer->GetSize(),
+                            vertexBufferByteSize,
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                            isDynamic
                                 ? "Dynamic Vertices data staging buffer"
                                 : "Static Vertices data staging buffer",
                             vertPreferred );
 
     stagingIndexBuffer.Init( allocator,
-                             indexBuffer->GetSize(),
+                             indexBufferByteSize,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                             isDynamic
                                  ? "Dynamic Index data staging buffer"
                                  : "Static Index data staging buffer" );
 
     stagingTransformsBuffer.Init( allocator,
-                                  transformsBuffer->GetSize(),
+                                  TRANSFORM_BUFFER_SIZE,
                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                                  isDynamic
                                       ? "Dynamic BLAS transforms staging buffer"
                                       : "Static BLAS transforms staging buffer" );
+
+    if( isDynamic )
+    {
+        vertexBufferBaseAddress     = stagingVertBuffer.GetAddress();
+        indexBufferBaseAddress      = stagingIndexBuffer.GetAddress();
+        transformsBufferBaseAddress = stagingTransformsBuffer.GetAddress();
+    }
 
     mappedVertexData    = static_cast< ShVertex* >( stagingVertBuffer.Map() );
     mappedIndexData     = static_cast< uint32_t* >( stagingIndexBuffer.Map() );
@@ -955,7 +970,7 @@ void VertexCollector::Reset()
 
 bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )
 {
-    if( curVertexCount == 0 )
+    if( vertBuffer == nullptr || curVertexCount == 0 )
     {
         return false;
     }
@@ -976,7 +991,7 @@ bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )
 
 bool VertexCollector::CopyIndexDataFromStaging( VkCommandBuffer cmd )
 {
-    if( curIndexCount == 0 )
+    if( indexBuffer == nullptr || curIndexCount == 0 )
     {
         return false;
     }
@@ -995,7 +1010,7 @@ bool VertexCollector::CopyIndexDataFromStaging( VkCommandBuffer cmd )
 
 bool VertexCollector::CopyTransformsFromStaging( VkCommandBuffer cmd )
 {
-    if( curTransformCount == 0 )
+    if( transformsBuffer == nullptr || curTransformCount == 0 )
     {
         return false;
     }
@@ -1286,12 +1301,12 @@ void VertexCollector::OnMaterialChange( uint32_t materialIndex, const MaterialTe
 
 VkBuffer VertexCollector::GetVertexBuffer() const
 {
-    return vertBuffer->GetBuffer();
+    return vertBuffer != nullptr ? vertBuffer->GetBuffer() : VK_NULL_HANDLE;
 }
 
 VkBuffer VertexCollector::GetIndexBuffer() const
 {
-    return indexBuffer->GetBuffer();
+    return indexBuffer != nullptr ? indexBuffer->GetBuffer() : VK_NULL_HANDLE;
 }
 
 VkDeviceAddress VertexCollector::GetVertexBufferAddress() const
@@ -1454,7 +1469,7 @@ void VertexCollector::InsertVertexPreprocessFinishBarrier( VkCommandBuffer cmd )
     std::array< VkBufferMemoryBarrier, 2 > barriers     = {};
     uint32_t                               barrierCount = 0;
 
-    if( curVertexCount > 0 )
+    if( curVertexCount > 0 && vertBuffer != nullptr )
     {
         VkBufferMemoryBarrier& barrier = barriers[ barrierCount ];
         barrierCount++;
@@ -1471,7 +1486,7 @@ void VertexCollector::InsertVertexPreprocessFinishBarrier( VkCommandBuffer cmd )
         barrier.size   = curVertexCount * sizeof( ShVertex );
     }
 
-    if( curIndexCount > 0 )
+    if( curIndexCount > 0 && indexBuffer != nullptr )
     {
         VkBufferMemoryBarrier& barrier = barriers[ barrierCount ];
         barrierCount++;

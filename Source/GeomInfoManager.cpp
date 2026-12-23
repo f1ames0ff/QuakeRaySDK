@@ -23,7 +23,6 @@
 #include "Matrix.h"
 #include "VertexCollectorFilterType.h"
 #include "Generated/ShaderCommonC.h"
-#include "CmdLabel.h"
 
 static_assert(sizeof(qray::ShGeometryInstance) % 16 == 0, "Std430 structs must be aligned by 16 bytes");
 
@@ -47,31 +46,27 @@ qray::GeomInfoManager::GeomInfoManager(VkDevice _device, std::shared_ptr<MemoryA
     staticGeomCount(0),
     dynamicGeomCount(0)
 {
-    buffer = std::make_shared<AutoBuffer>(device, _allocator);
-    matchPrev = std::make_shared<AutoBuffer>(device, _allocator);
-
     const uint32_t allBottomLevelGeomsCount = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
     const uint32_t totalGeomsCount = allBottomLevelGeomsCount + MAX_INSTANCED_GEOMETRIES_COUNT;
 
-    buffer->Create(
-        totalGeomsCount * sizeof(qray::ShGeometryInstance),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        "Geometry info buffer",
-        MAX_FRAMES_IN_FLIGHT,
-        true);
+    geomBufferByteSize = VkDeviceSize(totalGeomsCount) * sizeof(qray::ShGeometryInstance);
+    matchPrevByteSize = VkDeviceSize(totalGeomsCount) * sizeof(int32_t);
 
-    matchPrev->Create(
-        totalGeomsCount * sizeof(int32_t),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        "Match previous Geometry infos buffer");
+    // NVRHI reads host staging directly and owns the GPU copies; skip dead device-local
+    // geometry/matchPrev buffers and dead matchPrev staging buffers.
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        geomStaging[i].Init(
+            _allocator, geomBufferByteSize,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            "Geometry info buffer - staging",
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        mappedGeomStaging[i] = static_cast<ShGeometryInstance *>(geomStaging[i].Map());
+    }
 
     matchPrevShadow = std::make_unique<int32_t[]>(totalGeomsCount);
     memset(matchPrevShadow.get() + allBottomLevelGeomsCount, 0xFF, MAX_INSTANCED_GEOMETRIES_COUNT * sizeof(int32_t));
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        mappedGeomStaging[i] = static_cast<ShGeometryInstance *>(buffer->GetMapped(i));
-    }
 
     InitFrameTables();
 }
@@ -83,6 +78,9 @@ qray::GeomInfoManager::GeomInfoManager(HostMemoryTestTag) :
 {
     const uint32_t allBottomLevelGeomsCount = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
     const uint32_t totalGeomsCount = allBottomLevelGeomsCount + MAX_INSTANCED_GEOMETRIES_COUNT;
+
+    geomBufferByteSize = VkDeviceSize(totalGeomsCount) * sizeof(qray::ShGeometryInstance);
+    matchPrevByteSize = VkDeviceSize(totalGeomsCount) * sizeof(int32_t);
 
     matchPrevShadow = std::make_unique<int32_t[]>(totalGeomsCount);
     std::memset(matchPrevShadow.get() + allBottomLevelGeomsCount, 0xFF, MAX_INSTANCED_GEOMETRIES_COUNT * sizeof(int32_t));
@@ -98,147 +96,23 @@ qray::GeomInfoManager::GeomInfoManager(HostMemoryTestTag) :
 
 qray::GeomInfoManager::~GeomInfoManager()
 {
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        if (geomStaging[i].IsInitted())
+        {
+            geomStaging[i].TryUnmap();
+            geomStaging[i].Destroy();
+        }
+        mappedGeomStaging[i] = nullptr;
+    }
 }
 
 bool qray::GeomInfoManager::CopyFromStaging(VkCommandBuffer cmd, uint32_t frameIndex, bool insertBarrier)
 {
-    CmdLabel label(cmd, "Copying geom infos");
-
-    const auto appendCopyRegion =
-        [](VkBufferCopy *pCopyInfos, VkBufferMemoryBarrier *pBarriers, uint32_t &infoCount,
-           VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size)
-    {
-        VkBufferCopy &copy = pCopyInfos[infoCount];
-        copy = {};
-        copy.srcOffset = offset;
-        copy.dstOffset = offset;
-        copy.size = size;
-
-        VkBufferMemoryBarrier &barrier = pBarriers[infoCount];
-        barrier = {};
-        barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        barrier.buffer = buffer;
-        barrier.offset = offset;
-        barrier.size = size;
-
-        infoCount++;
-    };
-
-    {
-        VkBufferCopy copyInfos[MAX_TOP_LEVEL_INSTANCE_COUNT];
-        VkBufferMemoryBarrier barriers[MAX_TOP_LEVEL_INSTANCE_COUNT];
-
-        uint32_t infoCount = 0;
-
-        for (auto cf : VertexCollectorFilterGroup_ChangeFrequency)
-        {
-            const uint64_t upperBoundSize = cf & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ?
-                matchPrevCopyInfo.maxDynamicGeomCount * sizeof(int32_t) :
-                matchPrevCopyInfo.maxStaticGeomCount * sizeof(int32_t);
-
-            if (upperBoundSize == 0)
-            {
-                continue;
-            }
-
-            for (auto pt : VertexCollectorFilterGroup_PassThrough)
-            {
-                for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
-                {
-                    const uint64_t offset =
-                        VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(cf | pt | pm) * sizeof(int32_t);
-
-                    const uint64_t size = std::min(
-                        upperBoundSize,
-                        VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(cf | pt | pm) * sizeof(int32_t));
-
-                    uint8_t *pDst = (uint8_t *)matchPrev->GetMapped(frameIndex);
-                    const uint8_t *pSrc = (const uint8_t *)matchPrevShadow.get();
-
-                    memcpy(pDst + offset, pSrc + offset, size);
-
-                    appendCopyRegion(copyInfos, barriers, infoCount, matchPrev->GetDeviceLocal(), offset, size);
-                }
-            }
-        }
-
-        if (infoCount > 0)
-        {
-            matchPrev->CopyFromStaging(cmd, frameIndex, copyInfos, infoCount);
-
-            if (insertBarrier)
-            {
-                vkCmdPipelineBarrier(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                    0,
-                    0, nullptr,
-                    infoCount, barriers,
-                    0, nullptr);
-            }
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(staticMaterialMutex);
-
-        VkBufferCopy copyInfos[MAX_TOP_LEVEL_INSTANCE_COUNT];
-        VkBufferMemoryBarrier barriers[MAX_TOP_LEVEL_INSTANCE_COUNT];
-
-        uint32_t infoCount = 0;
-
-        for (auto cf : VertexCollectorFilterGroup_ChangeFrequency)
-        {
-            for (auto pt : VertexCollectorFilterGroup_PassThrough)
-            {
-                for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
-                {
-                    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(cf | pt | pm);
-
-                    const uint32_t lower = copyRegionLowerBounds[frameIndex][flagsId];
-                    const uint32_t upper = copyRegionUpperBounds[frameIndex][flagsId];
-
-                    if (lower >= upper)
-                    {
-                        continue;
-                    }
-
-                    const uint64_t offset = sizeof(ShGeometryInstance) *
-                        (uint64_t)(VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(cf | pt | pm) + lower);
-
-                    const uint64_t size = sizeof(ShGeometryInstance) * (upper - lower);
-
-                    appendCopyRegion(copyInfos, barriers, infoCount, buffer->GetDeviceLocal(), offset, size);
-                }
-            }
-        }
-
-        if (infoCount == 0)
-        {
-            return false;
-        }
-
-        buffer->CopyFromStaging(cmd, frameIndex, copyInfos, infoCount);
-
-        if (insertBarrier)
-        {
-            vkCmdPipelineBarrier(
-                cmd,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                0,
-                0, nullptr,
-                infoCount, barriers,
-                0, nullptr);
-        }
-    }
-
-    return true;
+    (void)cmd;
+    (void)frameIndex;
+    (void)insertBarrier;
+    return false;
 }
 
 void qray::GeomInfoManager::ResetMatchPrevForGroup(uint32_t frameIndex, VertexCollectorFilterTypeFlags groupFlags)
@@ -810,17 +684,18 @@ void qray::GeomInfoManager::WriteInstancedGeomInfo(
 
 VkBuffer qray::GeomInfoManager::GetBuffer() const
 {
-    return buffer->GetDeviceLocal();
+    return VK_NULL_HANDLE;
 }
 
 VkBuffer qray::GeomInfoManager::GetMatchPrevBuffer() const
 {
-    return matchPrev->GetDeviceLocal();
+    return VK_NULL_HANDLE;
 }
 
 VkBuffer qray::GeomInfoManager::GetStagingBuffer(uint32_t frameIndex)
 {
-    return buffer->GetStaging(frameIndex);
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    return geomStaging[frameIndex].IsInitted() ? geomStaging[frameIndex].GetBuffer() : VK_NULL_HANDLE;
 }
 
 const qray::ShGeometryInstance *qray::GeomInfoManager::GetStagingData(uint32_t frameIndex)
@@ -831,12 +706,12 @@ const qray::ShGeometryInstance *qray::GeomInfoManager::GetStagingData(uint32_t f
 
 VkDeviceSize qray::GeomInfoManager::GetBufferSize() const
 {
-    return buffer->GetSize();
+    return geomBufferByteSize;
 }
 
 VkDeviceSize qray::GeomInfoManager::GetMatchPrevSize() const
 {
-    return matchPrev->GetSize();
+    return matchPrevByteSize;
 }
 
 const int32_t *qray::GeomInfoManager::GetMatchPrevData() const

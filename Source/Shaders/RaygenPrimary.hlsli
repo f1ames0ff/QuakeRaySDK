@@ -534,7 +534,10 @@ void main()
     const ShPayload primaryPayload = tracePrimaryRay(cameraOrigin, cameraRayDir);
     rayStatsAdd(RAY_STATS_CATEGORY_PRIMARY, 1);
     framebufQ2GlassFilter[pix] = (float4)0.0;
-    framebufQ2GlassReflection[regularPix] = (float4)0.0;
+    if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+    {
+        framebufQ2GlassReflection[regularPix] = (float4)0.0;
+    }
 
 
     const uint currentRayMedia = globalUniform.cameraMediaType;
@@ -562,7 +565,10 @@ void main()
         if (primaryPayload.glassFilter.z != 0.0)
         {
             framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, 1.0 + primaryPayload.glassFilter.x);
-            framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+            if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+            {
+                framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+            }
         }
         return;
     }
@@ -604,14 +610,20 @@ void main()
         const float paneViewDepth = -mul(globalUniform.view, float4(h.hitPosition, 1.0)).z;
         framebufQ2GlassFilter[pix] = float4(rtGlassPaneNormalOct(h.normalGeom), paneViewDepth,
                                           field * (4.0 + h.roughness));
-        framebufQ2GlassReflection[regularPix] = float4(motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+        if (globalUniform.glassDenoise != 0u)
+        {
+            framebufQ2GlassReflection[regularPix] = float4(motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+        }
     }
     if (primaryPayload.glassFilter.z != 0.0 && (primaryPayload.glassDistance < length(h.hitPosition - cameraOrigin) ||
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u))
     {
         const float field = globalUniform.reflectRefractMaxDepth > 0u && isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
         framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, field * (1.0 + primaryPayload.glassFilter.x));
-        framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+        if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+        {
+            framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+        }
     }
 
 

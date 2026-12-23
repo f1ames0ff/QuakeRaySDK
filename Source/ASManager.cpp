@@ -212,8 +212,8 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
         collectorDynamic[frameIndex]->GetIndexBuffer(),
         geomInfoMgr->GetBuffer(),
         geomInfoMgr->GetMatchPrevBuffer(),
-        previousDynamicPositions.GetBuffer(),
-        previousDynamicIndices.GetBuffer(),
+        previousDynamicPositions.IsInitted() ? previousDynamicPositions.GetBuffer() : VK_NULL_HANDLE,
+        previousDynamicIndices.IsInitted() ? previousDynamicIndices.GetBuffer() : VK_NULL_HANDLE,
     };
 
     const uint32_t bindings[] =
@@ -234,24 +234,34 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
 
     std::array<VkDescriptorBufferInfo, bindingCount> bufferInfos{};
     std::array<VkWriteDescriptorSet, bindingCount> writes{};
+    uint32_t writeCount = 0;
 
     for (uint32_t i = 0; i < bindingCount; i++)
     {
-        bufferInfos[i].buffer = buffers[i];
-        bufferInfos[i].offset = 0;
-        bufferInfos[i].range = VK_WHOLE_SIZE;
+        if (buffers[i] == VK_NULL_HANDLE)
+        {
+            continue;
+        }
 
-        writes[i] = {};
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = buffersDescSets[frameIndex];
-        writes[i].dstBinding = bindings[i];
-        writes[i].dstArrayElement = 0;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].descriptorCount = 1;
-        writes[i].pBufferInfo = &bufferInfos[i];
+        bufferInfos[writeCount].buffer = buffers[i];
+        bufferInfos[writeCount].offset = 0;
+        bufferInfos[writeCount].range = VK_WHOLE_SIZE;
+
+        writes[writeCount] = {};
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = buffersDescSets[frameIndex];
+        writes[writeCount].dstBinding = bindings[i];
+        writes[writeCount].dstArrayElement = 0;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].pBufferInfo = &bufferInfos[writeCount];
+        writeCount++;
     }
 
-    vkUpdateDescriptorSets(device, bindingCount, writes.data(), 0, nullptr);
+    if (writeCount > 0)
+    {
+        vkUpdateDescriptorSets(device, writeCount, writes.data(), 0, nullptr);
+    }
 }
 
 void ASManager::UpdateASDescriptors(uint32_t frameIndex)
@@ -313,38 +323,6 @@ ASManager::~ASManager()
         vkDestroyDescriptorSetLayout(device, asDescSetLayout, nullptr);
     }
     vkDestroyFence(device, staticCopyFence, nullptr);
-}
-
-bool ASManager::SetupBLAS(BLASComponent &blas, const std::shared_ptr<VertexCollector> &vertCollector)
-{
-    const VertexCollectorFilterTypeFlags filter = blas.GetFilter();
-    const std::vector<VkAccelerationStructureGeometryKHR> &geoms = vertCollector->GetASGeometries(filter);
-
-    blas.SetGeometryCount((uint32_t)geoms.size());
-
-    if (blas.IsEmpty())
-    {
-        return false;
-    }
-
-    const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges = vertCollector->GetASBuildRangeInfos(filter);
-    const std::vector<uint32_t> &primCounts = vertCollector->GetPrimitiveCounts(filter);
-
-    const bool fastTrace = !IsFastBuild(filter);
-    const bool update = false;
-
-    const auto buildSizes = asBuilder->GetBottomBuildSizes(geoms.size(), geoms.data(), primCounts.data(), fastTrace);
-
-    blas.RecreateIfNotValid(buildSizes, allocator);
-
-    assert(blas.GetAS() != VK_NULL_HANDLE);
-
-    asBuilder->AddBLAS(blas.GetAS(), (uint32_t)geoms.size(),
-                       geoms.data(), ranges.data(),
-                       buildSizes,
-                       fastTrace, update);
-
-    return true;
 }
 
 std::array<MaterialTextures, 3> ASManager::ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const
@@ -488,21 +466,11 @@ void ASManager::SubmitStaticGeometry()
         return;
     }
 
+    // NVRHI builds all static BLASes and owns the GPU geometry/matchPrev copies;
+    // only upload the static device-local vertex/index buffers wrapped by NVRHI.
     VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
 
     collectorStatic->CopyFromStaging(cmd);
-
-    for (auto &staticBlas : allStaticBlas)
-    {
-        if (staticBlas->GetFilter() & staticFlags)
-        {
-            SetupBLAS(*staticBlas, collectorStatic);
-        }
-    }
-
-    asBuilder->BuildBottomLevel(cmd);
-
-    geomInfoMgr->CopyFromStaging(cmd, 0, false);
 
     cmdManager->SubmitMaintenance(cmd, staticCopyFence);
     Utils::WaitAndResetFence(device, staticCopyFence);
@@ -792,10 +760,12 @@ void ASManager::BuildTLAS(VkCommandBuffer cmd, uint32_t frameIndex, const TLASPr
 
 void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frameIndex)
 {
+    const VkBuffer dynVert = collectorDynamic[frameIndex]->GetVertexBuffer();
+    const VkBuffer dynIdx = collectorDynamic[frameIndex]->GetIndexBuffer();
     const uint32_t vertCount = collectorDynamic[frameIndex]->GetCurrentVertexCount();
     const uint32_t indexCount = collectorDynamic[frameIndex]->GetCurrentIndexCount();
 
-    if (vertCount > 0)
+    if (vertCount > 0 && dynVert != VK_NULL_HANDLE && previousDynamicPositions.IsInitted())
     {
         VkBufferCopy vertRegion = {};
         vertRegion.srcOffset = 0;
@@ -804,12 +774,12 @@ void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frame
 
         vkCmdCopyBuffer(
             cmd,
-            collectorDynamic[frameIndex]->GetVertexBuffer(),
+            dynVert,
             previousDynamicPositions.GetBuffer(),
             1, &vertRegion);
     }
 
-    if (indexCount > 0)
+    if (indexCount > 0 && dynIdx != VK_NULL_HANDLE && previousDynamicIndices.IsInitted())
     {
         VkBufferCopy indexRegion = {};
         indexRegion.srcOffset = 0;
@@ -818,7 +788,7 @@ void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frame
 
         vkCmdCopyBuffer(
             cmd,
-            collectorDynamic[frameIndex]->GetIndexBuffer(),
+            dynIdx,
             previousDynamicIndices.GetBuffer(),
             1, &indexRegion);
     }
@@ -842,13 +812,6 @@ void ASManager::OnVertexPreprocessingFinish(VkCommandBuffer cmd, uint32_t frameI
     }
 
     collectorDynamic[frameIndex]->InsertVertexPreprocessFinishBarrier(cmd);
-}
-
-bool ASManager::IsFastBuild(VertexCollectorFilterTypeFlags filter)
-{
-    typedef VertexCollectorFilterTypeFlagBits FT;
-
-    return (filter & FT::CF_DYNAMIC) != 0;
 }
 
 VkDescriptorSet ASManager::GetBuffersDescSet(uint32_t frameIndex) const

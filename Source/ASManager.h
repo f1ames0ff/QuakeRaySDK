@@ -21,6 +21,7 @@
 #include <atomic>
 
 #include "ASBuilder.h"
+#include "AutoBuffer.h"
 #include "CommandBufferManager.h"
 #include "GlobalUniform.h"
 #include "ScratchBuffer.h"
@@ -207,17 +208,11 @@ private:
     void UpdateBufferDescriptors(uint32_t frameIndex);
     void UpdateASDescriptors(uint32_t frameIndex);
 
-    bool SetupBLAS(
-        BLASComponent &as,
-        const std::shared_ptr<VertexCollector> &vertCollector);
-
     static bool SetupTLASInstanceFromBLAS(
         const BLASComponent &as,
         uint32_t rayCullMaskWorld,
         bool allowGeometryWithSkyFlag,
         VkAccelerationStructureInstanceKHR &instance);
-
-    static bool IsFastBuild(VertexCollectorFilterTypeFlags filter);
 
     bool CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const InstancedMeshRecord **outRecord);
 
