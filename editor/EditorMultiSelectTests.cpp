@@ -13620,43 +13620,45 @@ bool VerifyDynamicFanAndOctagon()
     return true;
 }
 
+bool VerifyDynamicLShapeSplit()
+{
+    DynamicDtalTestContext lCtx(false);
+    for (int y = 0; y < 4; y++)
+    {
+        DynamicTestRect sq;
+        sq.origin[1] = float(y) * 4.0f;
+        sq.lenU = 4.0f;
+        sq.lenV = 4.0f;
+        AppendDynamicTestRect(lCtx.mesh, sq);
+    }
+    for (int x = 1; x < 4; x++)
+    {
+        DynamicTestRect sq;
+        sq.origin[0] = float(x) * 4.0f;
+        sq.lenU = 4.0f;
+        sq.lenV = 4.0f;
+        AppendDynamicTestRect(lCtx.mesh, sq);
+    }
+    std::vector<EditorEmissiveLight> lLights;
+    lCtx.Build(lLights);
+    float worldAreaSum = 0.0f;
+    bool allQuads = true;
+    for (const EditorEmissiveLight &light : lLights)
+    {
+        allQuads = allQuads && light.info.numVerts == 4 &&
+                   Near(MergedLightWorldArea(light.info), light.info.area, 1e-2f);
+        worldAreaSum += MergedLightWorldArea(light.info);
+    }
+    return Check(lLights.size() == 2u && allQuads && Near(SumDtalAreas(lLights), 112.0f, 1e-2f) &&
+                     Near(worldAreaSum, 112.0f, 1e-1f),
+                 "L-shaped lamp must split into 2 dense rectangles without phantom center");
+}
+
 bool VerifyDynamicNonConvexShapes()
 {
-    // L-shape (7 squares of 4x4, area 112, bbox fill 0.4375) must split into 2 rectangles.
+    if (!VerifyDynamicLShapeSplit())
     {
-        DynamicDtalTestContext lCtx(false);
-        for (int y = 0; y < 4; y++)
-        {
-            DynamicTestRect sq;
-            sq.origin[1] = float(y) * 4.0f;
-            sq.lenU = 4.0f;
-            sq.lenV = 4.0f;
-            AppendDynamicTestRect(lCtx.mesh, sq);
-        }
-        for (int x = 1; x < 4; x++)
-        {
-            DynamicTestRect sq;
-            sq.origin[0] = float(x) * 4.0f;
-            sq.lenU = 4.0f;
-            sq.lenV = 4.0f;
-            AppendDynamicTestRect(lCtx.mesh, sq);
-        }
-        std::vector<EditorEmissiveLight> lLights;
-        lCtx.Build(lLights);
-        float worldAreaSum = 0.0f;
-        bool allQuads = true;
-        for (const EditorEmissiveLight &light : lLights)
-        {
-            allQuads = allQuads && light.info.numVerts == 4 &&
-                       Near(MergedLightWorldArea(light.info), light.info.area, 1e-2f);
-            worldAreaSum += MergedLightWorldArea(light.info);
-        }
-        if (!Check(lLights.size() == 2u && allQuads && Near(SumDtalAreas(lLights), 112.0f, 1e-2f) &&
-                       Near(worldAreaSum, 112.0f, 1e-1f),
-                   "L-shaped lamp must split into 2 dense rectangles without phantom center"))
-        {
-            return false;
-        }
+        return false;
     }
 
     // Two parallel strips separated by 4 units and corner-touching squares must stay separate.
@@ -13827,7 +13829,7 @@ bool VerifyDynamicOpposingAndCylinder()
                  "smooth 5-deg cylinder segments must not collapse into one plane");
 }
 
-bool VerifyDynamicMaskedUvAtlasAndRepeat()
+bool VerifyDynamicMaskedUvAtlasAndRotated()
 {
     DynamicDtalTestContext maskedCtx(true);
     DynamicTestRect rect;
@@ -13848,29 +13850,6 @@ bool VerifyDynamicMaskedUvAtlasAndRepeat()
                    Near(bounds.vMax, 21.0f, 1e-3f) &&
                    Near(MergedLightWorldArea(lights[0].info), 128.0f, 1e-2f),
                "masked atlas UV rectangle must merge into 1 rectangle preserving UV affine map"))
-    {
-        return false;
-    }
-
-    DynamicDtalTestContext repeatCtx(true);
-    DynamicTestRect left;
-    left.lenU = 16.0f;
-    left.lenV = 8.0f;
-    AppendDynamicTestRect(repeatCtx.mesh, left);
-    DynamicTestRect right;
-    right.origin[0] = 16.0f;
-    right.lenU = 16.0f;
-    right.lenV = 8.0f;
-    AppendDynamicTestRect(repeatCtx.mesh, right);
-    std::vector<EditorEmissiveLight> repeatLights;
-    repeatCtx.Build(repeatLights);
-    const DynamicTestUvBounds repeatBounds =
-        repeatLights.size() == 1u ? ComputeDynamicUvBounds(repeatLights[0].info)
-                                  : DynamicTestUvBounds{};
-    if (!Check(repeatLights.size() == 1u && repeatLights[0].info.numVerts == 4 &&
-                   Near(repeatBounds.uMin, 0.0f, 1e-3f) && Near(repeatBounds.uMax, 2.0f, 1e-3f) &&
-                   Near(MergedLightWorldArea(repeatLights[0].info), 256.0f, 1e-2f),
-               "repeating 2-tile masked strip must merge into 1 rectangle spanning [0..2] UV"))
     {
         return false;
     }
@@ -13901,6 +13880,34 @@ bool VerifyDynamicMaskedUvAtlasAndRepeat()
                      Near(rotBounds.vMin, 5.0f, 1e-3f) && Near(rotBounds.vMax, 6.0f, 1e-3f) &&
                      Near(MergedLightWorldArea(rotLights[0].info), 256.0f, 1e-1f),
                  "rotated 45-deg masked rectangle must preserve non-axis-aligned UV affine map");
+}
+
+bool VerifyDynamicMaskedUvAtlasAndRepeat()
+{
+    if (!VerifyDynamicMaskedUvAtlasAndRotated())
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext repeatCtx(true);
+    DynamicTestRect left;
+    left.lenU = 16.0f;
+    left.lenV = 8.0f;
+    AppendDynamicTestRect(repeatCtx.mesh, left);
+    DynamicTestRect right;
+    right.origin[0] = 16.0f;
+    right.lenU = 16.0f;
+    right.lenV = 8.0f;
+    AppendDynamicTestRect(repeatCtx.mesh, right);
+    std::vector<EditorEmissiveLight> repeatLights;
+    repeatCtx.Build(repeatLights);
+    const DynamicTestUvBounds repeatBounds =
+        repeatLights.size() == 1u ? ComputeDynamicUvBounds(repeatLights[0].info)
+                                  : DynamicTestUvBounds{};
+    return Check(repeatLights.size() == 1u && repeatLights[0].info.numVerts == 4 &&
+                     Near(repeatBounds.uMin, 0.0f, 1e-3f) && Near(repeatBounds.uMax, 2.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(repeatLights[0].info), 256.0f, 1e-2f),
+                 "repeating 2-tile masked strip must merge into 1 rectangle spanning [0..2] UV");
 }
 
 bool VerifyDynamicMaskedMirroredUv()

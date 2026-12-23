@@ -2014,7 +2014,7 @@ bool BuildMergedCoplanarLight(const std::vector<CoplanarPiece> &pieces,
     {
         light.cluster = fallbackCluster;
     }
-    outLight = std::move(light);
+    outLight = light;
     return true;
 }
 
@@ -2109,7 +2109,7 @@ void SplitAndEmitCoplanarComponent(const std::vector<CoplanarPiece> &pieces,
             {
                 if (!(minArea > 0.0f) || merged.info.area > minArea)
                 {
-                    outOutputs.push_back({ std::move(merged), pieces[sub.members[0]].kind });
+                    outOutputs.push_back({ merged, pieces[sub.members[0]].kind });
                 }
                 continue;
             }
@@ -2154,7 +2154,7 @@ void BuildMergedCoplanarPieces(const std::vector<CoplanarPiece> &pieces, float m
         {
             if (!(minArea > 0.0f) || merged.info.area > minArea)
             {
-                outOutputs.push_back({ std::move(merged), pieces[comp.members[0]].kind });
+                outOutputs.push_back({ merged, pieces[comp.members[0]].kind });
             }
             continue;
         }
@@ -2701,9 +2701,9 @@ void MergeAliasCoplanarBucket(std::vector<AliasPieceCandidate> &bucket)
     BuildMergedCoplanarPieces(pieces, 0.0f, outputs);
     bucket.clear();
     bucket.reserve(outputs.size());
-    for (CoplanarMergedOutput &out : outputs)
+    for (const CoplanarMergedOutput &out : outputs)
     {
-        bucket.push_back({ std::move(out.light), out.kind, bucketEmission });
+        bucket.push_back({ out.light, out.kind, bucketEmission });
     }
 }
 
@@ -2731,9 +2731,9 @@ void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
                 }
             }
             MergeAliasCoplanarBucket(bucket);
-            for (AliasPieceCandidate &cand : bucket)
+            for (const AliasPieceCandidate &cand : bucket)
             {
-                merged.push_back(std::move(cand));
+                merged.push_back(cand);
             }
             continue;
         }
@@ -3675,7 +3675,7 @@ bool AddClippedDynamicGlowPieces(const DynamicTriEmitParams &emit, const ModelTr
                       (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
 
         CoplanarPiece piece;
-        piece.light = std::move(light);
+        piece.light = light;
         piece.kind = kCoplanarKindGlowClipped;
         std::copy_n(tri.normal, 3, piece.normal);
         piece.area = poly.area;
@@ -3727,7 +3727,7 @@ void AddUnclippedDynamicPiece(const DynamicTriEmitParams &emit, const ModelTriRa
         info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
 
     CoplanarPiece piece;
-    piece.light = std::move(light);
+    piece.light = light;
     piece.kind = fitted ? kCoplanarKindFitted : kCoplanarKindSquared;
     std::copy_n(tri.normal, 3, piece.normal);
     piece.area = tri.area;
@@ -3804,11 +3804,11 @@ void BuildMergedCoplanarDynamicLights(const DynamicTriEmitParams &emit,
         std::min<int32_t>(int32_t(outputs.size()), std::min(maxPolys, budget));
     for (int32_t t = 0; t < take; t++)
     {
-        EditorEmissiveLight item = std::move(outputs[size_t(t)].light);
+        EditorEmissiveLight item = outputs[size_t(t)].light;
         item.info.uniqueID = request.nextUniqueId != nullptr
                                  ? ((*request.nextUniqueId)++)
                                  : (kEditorFirstEmissiveLightUniqueID + outLights.size());
-        outLights.push_back(std::move(item));
+        outLights.push_back(item);
         budget--;
     }
 }
@@ -4007,6 +4007,31 @@ void AppendCappedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
     }
 }
 
+void BuildDirectionalDynamicMeshLights(const DynamicTriEmitParams &emit,
+                                     const std::vector<ModelTriRank> &ranked, int32_t maxPolys,
+                                     int32_t &budget, std::vector<EditorEmissiveLight> &outLights)
+{
+    const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
+    std::vector<EditorEmissiveLight> candidates;
+    candidates.reserve(scanCount);
+    std::vector<QrFloat3D> triPos(3);
+    std::vector<QrFloat2D> triUv(3);
+    for (size_t t = 0; t < scanCount; t++)
+    {
+        AppendDynamicMeshTriangleLights(emit, ranked[t], triPos, triUv, candidates);
+    }
+    if (candidates.empty())
+    {
+        return;
+    }
+    MergeDynamicDirectionalCandidates(emit.request.emission, candidates);
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
+                         return a.info.area > b.info.area;
+                     });
+    AppendCappedDynamicMeshLights(emit.request, candidates, maxPolys, budget, outLights);
+}
+
 void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request,
                                       std::vector<EditorEmissiveLight> &outLights)
 {
@@ -4053,25 +4078,7 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
     }
     else
     {
-        std::vector<EditorEmissiveLight> candidates;
-        candidates.reserve(std::min<size_t>(ranked.size(), 512u));
-        std::vector<QrFloat3D> triPos(3);
-        std::vector<QrFloat2D> triUv(3);
-        const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
-        for (size_t t = 0; t < scanCount; t++)
-        {
-            AppendDynamicMeshTriangleLights(emit, ranked[t], triPos, triUv, candidates);
-        }
-        if (candidates.empty())
-        {
-            return;
-        }
-        MergeDynamicDirectionalCandidates(request.emission, candidates);
-        std::stable_sort(candidates.begin(), candidates.end(),
-                         [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
-                             return a.info.area > b.info.area;
-                         });
-        AppendCappedDynamicMeshLights(request, candidates, maxPolys, budget, outLights);
+        BuildDirectionalDynamicMeshLights(emit, ranked, maxPolys, budget, outLights);
     }
 
     if (request.budgetRemaining != nullptr)
