@@ -126,6 +126,24 @@ void EditorMetersGeometry(QrGeometryUploadInfo &upload, std::vector<QrVertex> &s
     upload.pVertices = scratch.data();
 }
 
+void EditorMetersGeometryTransformOnly(QrGeometryUploadInfo &upload)
+{
+    const float invScale = 1.0f / kEditorUnitsPerMeter;
+    for (int row = 0; row < 3; row++)
+    {
+        for (int col = 0; col < 3; col++)
+        {
+            upload.transform.matrix[row][col] *= invScale;
+        }
+        upload.transform.matrix[row][3] = EditorMetersLength(upload.transform.matrix[row][3]);
+    }
+
+    if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
+    {
+        upload.layerColors[2].data[1] = EditorMetersLength(upload.layerColors[2].data[1]);
+    }
+}
+
 void EditorMetersSphericalLight(QrSphericalLightUploadInfo &upload)
 {
     EditorMetersPoint(upload.position);

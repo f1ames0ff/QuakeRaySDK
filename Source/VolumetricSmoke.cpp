@@ -104,6 +104,178 @@ namespace
         float absorbedWeight;
     };
 
+    struct SmokeCellKey
+    {
+        int32_t cx = 0;
+        int32_t cy = 0;
+        int32_t cz = 0;
+        uint32_t packedColor = 0u;
+
+        bool operator==(const SmokeCellKey &other) const = default;
+    };
+
+    inline uint64_t HashSmokeCellKey(const SmokeCellKey &k) noexcept
+    {
+        uint64_t h = uint64_t(uint32_t(k.cx)) * 73856093ull;
+        h ^= uint64_t(uint32_t(k.cy)) * 19349663ull;
+        h ^= uint64_t(uint32_t(k.cz)) * 83492791ull;
+        h ^= uint64_t(k.packedColor) * 2654435761ull;
+        h ^= h >> 33u;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33u;
+        return h;
+    }
+
+    struct CompactionScratch
+    {
+        std::vector<CompactionCandidate> candidates;
+        std::vector<AcceptedEntry> accepted;
+        std::vector<float> inhibRadii;
+        std::vector<uint32_t> overflowIndices;
+        std::vector<int32_t> entryNext;
+        std::vector<int32_t> bucketHead;
+        std::vector<SmokeCellKey> bucketKey;
+        std::vector<uint32_t> touchedBuckets;
+        float cellSize = 1.0f;
+        float invCellSize = 1.0f;
+
+        void ResetGrid(size_t expectedCount)
+        {
+            for (uint32_t slot : touchedBuckets)
+            {
+                bucketHead[slot] = -1;
+            }
+            touchedBuckets.clear();
+            overflowIndices.clear();
+            entryNext.clear();
+            entryNext.reserve(expectedCount);
+
+            size_t needed = std::max<size_t>(64u, expectedCount * 4u);
+            if (bucketHead.size() < needed)
+            {
+                size_t cap = std::max<size_t>(64u, bucketHead.size());
+                while (cap < needed)
+                {
+                    cap <<= 1u;
+                }
+                bucketHead.assign(cap, -1);
+                bucketKey.resize(cap);
+            }
+        }
+
+        uint32_t FindBucket(const SmokeCellKey &key, bool insert)
+        {
+            const size_t mask = bucketHead.size() - 1u;
+            size_t slot = static_cast<size_t>(HashSmokeCellKey(key)) & mask;
+            while (bucketHead[slot] != -1 && !(bucketKey[slot] == key))
+            {
+                slot = (slot + 1u) & mask;
+            }
+            if (bucketHead[slot] == -1)
+            {
+                if (!insert)
+                {
+                    return UINT32_MAX;
+                }
+                bucketKey[slot] = key;
+                touchedBuckets.push_back(static_cast<uint32_t>(slot));
+            }
+            return static_cast<uint32_t>(slot);
+        }
+    };
+
+    inline float PuffInhibitionRadius(float radius)
+    {
+        return std::max(0.30f * radius, 1e-4f);
+    }
+
+    bool TryComputeSmokeCellKey(const VolumetricSmokePuff &p, float invCellSize, SmokeCellKey &outKey)
+    {
+        const float sx = p.centerRadius[0] * invCellSize;
+        const float sy = p.centerRadius[1] * invCellSize;
+        const float sz = p.centerRadius[2] * invCellSize;
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+            std::fabs(sx) > 1.0e7f || std::fabs(sy) > 1.0e7f || std::fabs(sz) > 1.0e7f)
+        {
+            return false;
+        }
+        outKey = {
+            static_cast<int32_t>(std::floor(sx)),
+            static_cast<int32_t>(std::floor(sy)),
+            static_cast<int32_t>(std::floor(sz)),
+            p.packedColor,
+        };
+        return true;
+    }
+
+    float ChooseSmokeGridCellSize(const std::vector<CompactionCandidate> &candidates,
+                                  std::vector<float> &inhibScratch)
+    {
+        if (candidates.empty())
+        {
+            return 1.0f;
+        }
+        inhibScratch.clear();
+        inhibScratch.reserve(candidates.size());
+        float maxInhib = 1e-4f;
+        for (const CompactionCandidate &c : candidates)
+        {
+            const float r = PuffInhibitionRadius(c.puff.centerRadius[3]);
+            inhibScratch.push_back(r);
+            maxInhib = std::max(maxInhib, r);
+        }
+        const size_t p95Idx = (inhibScratch.size() - 1u) * 95u / 100u;
+        std::nth_element(inhibScratch.begin(), inhibScratch.begin() + static_cast<ptrdiff_t>(p95Idx),
+                         inhibScratch.end());
+        const float p95 = std::max(inhibScratch[p95Idx], 1e-4f);
+        const float chosen = (maxInhib <= 2.0f * p95) ? maxInhib : p95;
+        return std::max(chosen * 1.01f, 1e-4f);
+    }
+
+    void EvaluateAcceptedCandidate(const VolumetricSmokePuff &p, uint32_t j,
+                                   const std::vector<AcceptedEntry> &accepted,
+                                   float &ioMinU, int &ioBestIdx)
+    {
+        const VolumetricSmokePuff &a = accepted[j].puff;
+        if (p.packedColor != a.packedColor ||
+            std::fabs(p.ageSeedAlphaDens[0] - a.ageSeedAlphaDens[0]) >= 0.18f)
+        {
+            return;
+        }
+        const float dx = p.centerRadius[0] - a.centerRadius[0];
+        const float dy = p.centerRadius[1] - a.centerRadius[1];
+        const float dz = p.centerRadius[2] - a.centerRadius[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float inhibRad = PuffInhibitionRadius(std::min(p.centerRadius[3], a.centerRadius[3]));
+        const float limitU = std::min(ioMinU, 1.0f);
+        const float maxDist = limitU * inhibRad;
+        if (distSq > maxDist * maxDist * (1.0f + 1e-5f))
+        {
+            return;
+        }
+        const float u = std::sqrt(distSq) / inhibRad;
+        if (u < ioMinU || (u == ioMinU && (ioBestIdx < 0 || static_cast<int>(j) < ioBestIdx)))
+        {
+            ioMinU = u;
+            ioBestIdx = static_cast<int>(j);
+        }
+    }
+
+    void InsertAcceptedIntoGrid(CompactionScratch &scratch, uint32_t entryIdx, const VolumetricSmokePuff &p)
+    {
+        SmokeCellKey key{};
+        if (PuffInhibitionRadius(p.centerRadius[3]) > scratch.cellSize ||
+            !TryComputeSmokeCellKey(p, scratch.invCellSize, key))
+        {
+            scratch.entryNext.push_back(-1);
+            scratch.overflowIndices.push_back(entryIdx);
+            return;
+        }
+        const uint32_t slot = scratch.FindBucket(key, true);
+        scratch.entryNext.push_back(scratch.bucketHead[slot]);
+        scratch.bucketHead[slot] = static_cast<int32_t>(entryIdx);
+    }
+
     bool IsValidCompactionPuff(const VolumetricSmokePuff &p)
     {
         const float age01 = p.ageSeedAlphaDens[0];
@@ -126,30 +298,48 @@ namespace
     }
 
     float FindClosestCompatibleAccepted(const VolumetricSmokePuff &p,
-                                        const std::vector<AcceptedEntry> &accepted,
+                                        CompactionScratch &scratch,
                                         int &outBestIdx)
     {
         outBestIdx = -1;
         float minU = 1e9f;
-        for (size_t j = 0; j < accepted.size(); j++)
+        const std::vector<AcceptedEntry> &accepted = scratch.accepted;
+
+        SmokeCellKey baseKey{};
+        if (TryComputeSmokeCellKey(p, scratch.invCellSize, baseKey))
         {
-            const VolumetricSmokePuff &a = accepted[j].puff;
-            if (p.packedColor != a.packedColor ||
-                std::fabs(p.ageSeedAlphaDens[0] - a.ageSeedAlphaDens[0]) >= 0.18f)
+            for (int32_t dz = -1; dz <= 1; dz++)
             {
-                continue;
+                for (int32_t dy = -1; dy <= 1; dy++)
+                {
+                    for (int32_t dx = -1; dx <= 1; dx++)
+                    {
+                        const SmokeCellKey nkey{ baseKey.cx + dx, baseKey.cy + dy, baseKey.cz + dz, baseKey.packedColor };
+                        const uint32_t slot = scratch.FindBucket(nkey, false);
+                        if (slot == UINT32_MAX)
+                        {
+                            continue;
+                        }
+                        for (int32_t j = scratch.bucketHead[slot]; j >= 0; j = scratch.entryNext[static_cast<size_t>(j)])
+                        {
+                            EvaluateAcceptedCandidate(p, static_cast<uint32_t>(j), accepted, minU, outBestIdx);
+                        }
+                    }
+                }
             }
-            const float dx = p.centerRadius[0] - a.centerRadius[0];
-            const float dy = p.centerRadius[1] - a.centerRadius[1];
-            const float dz = p.centerRadius[2] - a.centerRadius[2];
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const float inhibRad = 0.30f * std::min(p.centerRadius[3], a.centerRadius[3]);
-            const float u = dist / std::max(inhibRad, 1e-4f);
-            if (u < minU)
+        }
+        else
+        {
+            for (uint32_t j = 0u; j < static_cast<uint32_t>(accepted.size()); j++)
             {
-                minU = u;
-                outBestIdx = static_cast<int>(j);
+                EvaluateAcceptedCandidate(p, j, accepted, minU, outBestIdx);
             }
+            return minU;
+        }
+
+        for (uint32_t j : scratch.overflowIndices)
+        {
+            EvaluateAcceptedCandidate(p, j, accepted, minU, outBestIdx);
         }
         return minU;
     }
@@ -163,16 +353,21 @@ namespace
         return 1.0f;
     }
 
-    void SelectCompactedEntries(const std::vector<CompactionCandidate> &candidates,
-                                uint32_t maxActivePuffs,
-                                std::vector<AcceptedEntry> &outAccepted)
+    void SelectCompactedEntries(CompactionScratch &scratch, uint32_t maxActivePuffs)
     {
+        const std::vector<CompactionCandidate> &candidates = scratch.candidates;
+        std::vector<AcceptedEntry> &outAccepted = scratch.accepted;
+        const size_t reserveCount = std::min<size_t>(candidates.size(), maxActivePuffs);
         outAccepted.clear();
-        outAccepted.reserve(std::min<size_t>(candidates.size(), maxActivePuffs));
+        outAccepted.reserve(reserveCount);
+        scratch.cellSize = ChooseSmokeGridCellSize(candidates, scratch.inhibRadii);
+        scratch.invCellSize = 1.0f / scratch.cellSize;
+        scratch.ResetGrid(reserveCount);
+
         for (const CompactionCandidate &cand : candidates)
         {
             int bestIdx = -1;
-            const float minU = FindClosestCompatibleAccepted(cand.puff, outAccepted, bestIdx);
+            const float minU = FindClosestCompatibleAccepted(cand.puff, scratch, bestIdx);
             const float keep = Smoothstep(0.82f, 1.0f, minU);
             if (bestIdx >= 0 && keep < 1.0f)
             {
@@ -195,7 +390,9 @@ namespace
 
             VolumetricSmokePuff kept = cand.puff;
             kept.ageSeedAlphaDens[2] *= keep * ComputeTailCapFade(outAccepted.size(), maxActivePuffs);
+            const uint32_t entryIdx = static_cast<uint32_t>(outAccepted.size());
             outAccepted.push_back({ cand.inputIdx, kept, 0.0f });
+            InsertAcceptedIntoGrid(scratch, entryIdx, kept);
         }
     }
 
@@ -426,7 +623,9 @@ namespace qray
         }
 
         const uint32_t cappedIn = std::min(inCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
-        std::vector<CompactionCandidate> candidates;
+        thread_local CompactionScratch scratch;
+        std::vector<CompactionCandidate> &candidates = scratch.candidates;
+        candidates.clear();
         candidates.reserve(cappedIn);
         for (uint32_t i = 0u; i < cappedIn; i++)
         {
@@ -448,8 +647,8 @@ namespace qray
                       return a.prio != b.prio ? (a.prio > b.prio) : (a.inputIdx < b.inputIdx);
                   });
 
-        std::vector<AcceptedEntry> accepted;
-        SelectCompactedEntries(candidates, maxActivePuffs, accepted);
+        SelectCompactedEntries(scratch, maxActivePuffs);
+        std::vector<AcceptedEntry> &accepted = scratch.accepted;
 
         for (AcceptedEntry &entry : accepted)
         {

@@ -4042,21 +4042,260 @@ bool SeedSideVertSets (const WeldedCutField &wf, const std::vector<BoundedSurfTr
 	return true;
 }
 
-void ComputeIslandMinDistsToSides (const WeldedCutField &wf, const std::vector<BoundedSurfTriRef> &tris,
-                                   const std::vector<size_t> &isl_tris, const SideVertSets &sv, float &out_det_d2,
-                                   float &out_kept_d2)
+struct RefPointSpatialGrid
 {
-	out_det_d2 = 1e30f;
-	out_kept_d2 = 1e30f;
+	static constexpr float kDefaultCellSize = 2.0f;
+	static constexpr int   kCoordClamp = 524280;
+
+	const std::vector<Vec3>                          *pts = nullptr;
+	float                                             cell_size = kDefaultCellSize;
+	float                                             inv_cell_size = 1.0f / kDefaultCellSize;
+	std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+	std::vector<uint32_t>                             overflow;
+	int                                               min_cx = 0, max_cx = 0;
+	int                                               min_cy = 0, max_cy = 0;
+	int                                               min_cz = 0, max_cz = 0;
+	bool                                              has_grid_pts = false;
+
+	bool ToCell (const Vec3 &p, int &out_cx, int &out_cy, int &out_cz) const
+	{
+		const float sx = std::floor (p.x * inv_cell_size);
+		const float sy = std::floor (p.y * inv_cell_size);
+		const float sz = std::floor (p.z * inv_cell_size);
+		if (!std::isfinite (sx) || !std::isfinite (sy) || !std::isfinite (sz) ||
+		    std::fabs (sx) > static_cast<float> (kCoordClamp) ||
+		    std::fabs (sy) > static_cast<float> (kCoordClamp) ||
+		    std::fabs (sz) > static_cast<float> (kCoordClamp))
+		{
+			return false;
+		}
+		out_cx = static_cast<int> (sx);
+		out_cy = static_cast<int> (sy);
+		out_cz = static_cast<int> (sz);
+		return true;
+	}
+
+	void Insert (uint32_t idx)
+	{
+		const Vec3 &p = (*pts)[idx];
+		int         cx = 0, cy = 0, cz = 0;
+		if (!ToCell (p, cx, cy, cz))
+		{
+			overflow.push_back (idx);
+			return;
+		}
+		if (!has_grid_pts)
+		{
+			min_cx = max_cx = cx;
+			min_cy = max_cy = cy;
+			min_cz = max_cz = cz;
+			has_grid_pts = true;
+		}
+		else
+		{
+			min_cx = std::min (min_cx, cx);
+			max_cx = std::max (max_cx, cx);
+			min_cy = std::min (min_cy, cy);
+			max_cy = std::max (max_cy, cy);
+			min_cz = std::min (min_cz, cz);
+			max_cz = std::max (max_cz, cz);
+		}
+		cells[PackWeldCellKey (cx, cy, cz)].push_back (idx);
+	}
+
+	void Build (const std::vector<Vec3> &source_pts, float cell_sz = kDefaultCellSize)
+	{
+		pts = &source_pts;
+		cell_size = std::max (cell_sz, 0.25f);
+		inv_cell_size = 1.0f / cell_size;
+		cells.clear ();
+		overflow.clear ();
+		has_grid_pts = false;
+		for (uint32_t i = 0u; i < static_cast<uint32_t> (source_pts.size ()); i++)
+			Insert (i);
+	}
+
+	void ScanCell (int cx, int cy, int cz, const Vec3 &p, float &io_best_d2) const
+	{
+		const auto it = cells.find (PackWeldCellKey (cx, cy, cz));
+		if (it == cells.end ())
+			return;
+		const std::vector<Vec3> &arr = *pts;
+		for (uint32_t idx : it->second)
+			io_best_d2 = std::min (io_best_d2, LenSq3 (Sub3 (p, arr[idx])));
+	}
+
+	void ScanRing (int cx, int cy, int cz, int ring, const Vec3 &p, float &io_best_d2) const
+	{
+		const int x0 = std::max (cx - ring, min_cx);
+		const int x1 = std::min (cx + ring, max_cx);
+		const int y0 = std::max (cy - ring, min_cy);
+		const int y1 = std::min (cy + ring, max_cy);
+		const int z0 = std::max (cz - ring, min_cz);
+		const int z1 = std::min (cz + ring, max_cz);
+		for (int ix = x0; ix <= x1; ix++)
+		{
+			const bool bx = (ix == cx - ring || ix == cx + ring);
+			for (int iy = y0; iy <= y1; iy++)
+			{
+				const bool bxy = bx || (iy == cy - ring || iy == cy + ring);
+				for (int iz = z0; iz <= z1; iz++)
+				{
+					if (bxy || iz == cz - ring || iz == cz + ring)
+						ScanCell (ix, iy, iz, p, io_best_d2);
+				}
+			}
+		}
+	}
+
+	float QueryMinDistSq (const Vec3 &p, float cap_d2) const
+	{
+		if (!pts || pts->empty ())
+			return 1e30f;
+		const std::vector<Vec3> &arr = *pts;
+		if (arr.size () <= 16u)
+		{
+			float best_d2 = 1e30f;
+			for (const Vec3 &q : arr)
+				best_d2 = std::min (best_d2, LenSq3 (Sub3 (p, q)));
+			return best_d2;
+		}
+
+		float best_d2 = 1e30f;
+		for (uint32_t idx : overflow)
+			best_d2 = std::min (best_d2, LenSq3 (Sub3 (p, arr[idx])));
+
+		int cx = 0, cy = 0, cz = 0;
+		if (!has_grid_pts || !ToCell (p, cx, cy, cz))
+		{
+			for (const Vec3 &q : arr)
+				best_d2 = std::min (best_d2, LenSq3 (Sub3 (p, q)));
+			return best_d2;
+		}
+
+		const int max_ring = std::min (
+		    4, static_cast<int> (std::ceil (std::sqrt (std::max (cap_d2, 0.0f)) * inv_cell_size)) + 1);
+		for (int ring = 0; ring <= max_ring; ring++)
+		{
+			ScanRing (cx, cy, cz, ring, p, best_d2);
+			const float min_ax = std::min (p.x - static_cast<float> (cx - ring) * cell_size,
+			                               static_cast<float> (cx + ring + 1) * cell_size - p.x);
+			const float min_ay = std::min (p.y - static_cast<float> (cy - ring) * cell_size,
+			                               static_cast<float> (cy + ring + 1) * cell_size - p.y);
+			const float min_az = std::min (p.z - static_cast<float> (cz - ring) * cell_size,
+			                               static_cast<float> (cz + ring + 1) * cell_size - p.z);
+			const float min_out = std::max (0.0f, std::min ({min_ax, min_ay, min_az})) * 0.9999f;
+			const float min_out_d2 = min_out * min_out;
+			if (best_d2 <= min_out_d2 || min_out_d2 >= cap_d2)
+				return best_d2;
+		}
+
+		if (cap_d2 > 1e20f)
+		{
+			for (const Vec3 &q : arr)
+				best_d2 = std::min (best_d2, LenSq3 (Sub3 (p, q)));
+		}
+		return best_d2;
+	}
+};
+
+struct IslandAttachInfo
+{
+	size_t                island_idx = 0u;
+	std::vector<uint32_t> unique_verts;
+	Vec3                  bmin {1e30f, 1e30f, 1e30f};
+	Vec3                  bmax {-1e30f, -1e30f, -1e30f};
+	float                 kept_d2 = -1.0f;
+	bool                  attached = false;
+};
+
+void CollectIslandAttachInfos (const WeldedCutField &wf, const std::vector<BoundedSurfTriRef> &tris,
+                               const std::vector<std::vector<size_t>> &island_tris,
+                               const std::vector<uint8_t> &island_untouched,
+                               std::vector<IslandAttachInfo> &out_infos)
+{
+	std::vector<uint32_t> seen (wf.canon_ref_pos.size (), 0u);
+	uint32_t              stamp = 1u;
+	out_infos.clear ();
+	for (size_t isl = 0u; isl < island_tris.size (); isl++)
+	{
+		if (island_untouched[isl] == 0u)
+			continue;
+		IslandAttachInfo info;
+		info.island_idx = isl;
+		for (size_t ti : island_tris[isl])
+		{
+			for (int k = 0; k < 3; k++)
+			{
+				const uint32_t w = tris[ti].w[k];
+				if (seen[w] == stamp)
+					continue;
+				seen[w] = stamp;
+				const Vec3 &p = wf.canon_ref_pos[w];
+				info.unique_verts.push_back (w);
+				info.bmin.x = std::min (info.bmin.x, p.x);
+				info.bmin.y = std::min (info.bmin.y, p.y);
+				info.bmin.z = std::min (info.bmin.z, p.z);
+				info.bmax.x = std::max (info.bmax.x, p.x);
+				info.bmax.y = std::max (info.bmax.y, p.y);
+				info.bmax.z = std::max (info.bmax.z, p.z);
+			}
+		}
+		stamp++;
+		if (!info.unique_verts.empty ())
+			out_infos.push_back (std::move (info));
+	}
+}
+
+float ComputeIslandMinDistSqInGrid (const WeldedCutField &wf, const std::vector<uint32_t> &verts,
+                                    const RefPointSpatialGrid &grid, float cap_d2)
+{
+	float best_d2 = 1e30f;
+	for (uint32_t w : verts)
+	{
+		const float query_cap = std::min (cap_d2, best_d2);
+		best_d2 = std::min (best_d2, grid.QueryMinDistSq (wf.canon_ref_pos[w], query_cap));
+	}
+	return best_d2;
+}
+
+bool IslandBoxOverlapsExpanded (const IslandAttachInfo &info, const Vec3 &bmin, const Vec3 &bmax, float pad)
+{
+	return info.bmax.x + pad >= bmin.x && info.bmin.x - pad <= bmax.x &&
+	       info.bmax.y + pad >= bmin.y && info.bmin.y - pad <= bmax.y &&
+	       info.bmax.z + pad >= bmin.z && info.bmin.z - pad <= bmax.z;
+}
+
+void AttachSingleFloatingIsland (const WeldedCutField &wf, std::vector<BoundedSurfTriRef> &tris,
+                                 const std::vector<size_t> &isl_tris, SideVertSets &sv,
+                                 RefPointSpatialGrid &det_grid, Vec3 &out_added_min, Vec3 &out_added_max,
+                                 bool &out_added_any)
+{
+	out_added_min = {1e30f, 1e30f, 1e30f};
+	out_added_max = {-1e30f, -1e30f, -1e30f};
+	out_added_any = false;
 	for (size_t ti : isl_tris)
 	{
+		tris[ti].tag = BTRI_DETACHED;
 		for (int k = 0; k < 3; k++)
 		{
-			const Vec3 &p = wf.canon_ref_pos[tris[ti].w[k]];
-			for (const Vec3 &dp : sv.det_ref_pts)
-				out_det_d2 = std::min (out_det_d2, LenSq3 (Sub3 (p, dp)));
-			for (const Vec3 &kp : sv.kept_ref_pts)
-				out_kept_d2 = std::min (out_kept_d2, LenSq3 (Sub3 (p, kp)));
+			const uint32_t w = tris[ti].w[k];
+			if ((sv.vert_side[w] & 2u) != 0u)
+				continue;
+			sv.vert_side[w] = 2u;
+			const uint32_t pt_idx = static_cast<uint32_t> (sv.det_ref_pts.size ());
+			const Vec3    &p = wf.canon_ref_pos[w];
+			sv.det_ref_pts.push_back (p);
+			det_grid.Insert (pt_idx);
+			sv.bind_sum = Add3 (sv.bind_sum, wf.canon_pos[w]);
+			sv.det_v_cnt++;
+			out_added_min.x = std::min (out_added_min.x, p.x);
+			out_added_min.y = std::min (out_added_min.y, p.y);
+			out_added_min.z = std::min (out_added_min.z, p.z);
+			out_added_max.x = std::max (out_added_max.x, p.x);
+			out_added_max.y = std::max (out_added_max.y, p.y);
+			out_added_max.z = std::max (out_added_max.z, p.z);
+			out_added_any = true;
 		}
 	}
 }
@@ -4065,35 +4304,57 @@ void AttachFloatingDetachedIslands (const WeldedCutField &wf, std::vector<Bounde
                                     const std::vector<std::vector<size_t>> &island_tris,
                                     std::vector<uint8_t> &island_untouched, SideVertSets &sv)
 {
+	constexpr float kMaxFloatingAttachDist = 6.0f;
 	constexpr float kMaxFloatingAttachDistSq = 36.0f;
-	bool            attached_more = true;
-	while (attached_more)
+
+	std::vector<IslandAttachInfo> infos;
+	CollectIslandAttachInfos (wf, tris, island_tris, island_untouched, infos);
+	if (infos.empty ())
+		return;
+
+	RefPointSpatialGrid det_grid;
+	RefPointSpatialGrid kept_grid;
+	det_grid.Build (sv.det_ref_pts);
+	kept_grid.Build (sv.kept_ref_pts);
+
+	std::vector<size_t> pending;
+	pending.reserve (infos.size ());
+	std::vector<uint8_t> in_pending (infos.size (), 1u);
+	for (size_t i = 0u; i < infos.size (); i++)
+		pending.push_back (i);
+
+	size_t cursor = 0u;
+	while (cursor < pending.size ())
 	{
-		attached_more = false;
-		for (size_t isl = 0u; isl < island_tris.size (); isl++)
+		const size_t      ii = pending[cursor++];
+		in_pending[ii] = 0u;
+		IslandAttachInfo &info = infos[ii];
+		if (info.attached)
+			continue;
+		const float min_det_d2 =
+		    ComputeIslandMinDistSqInGrid (wf, info.unique_verts, det_grid, kMaxFloatingAttachDistSq);
+		if (min_det_d2 > kMaxFloatingAttachDistSq)
+			continue;
+		if (info.kept_d2 < 0.0f)
+			info.kept_d2 = ComputeIslandMinDistSqInGrid (wf, info.unique_verts, kept_grid, kMaxFloatingAttachDistSq);
+		if (min_det_d2 >= info.kept_d2)
+			continue;
+
+		info.attached = true;
+		island_untouched[info.island_idx] = 0u;
+		Vec3 added_min {}, added_max {};
+		bool added_any = false;
+		AttachSingleFloatingIsland (wf, tris, island_tris[info.island_idx], sv, det_grid, added_min, added_max,
+		                            added_any);
+		if (!added_any)
+			continue;
+		for (size_t j = 0u; j < infos.size (); j++)
 		{
-			if (island_untouched[isl] == 0u)
-				continue;
-			float min_det_d2 = 0.0f, min_kept_d2 = 0.0f;
-			ComputeIslandMinDistsToSides (wf, tris, island_tris[isl], sv, min_det_d2, min_kept_d2);
-			if (min_det_d2 >= min_kept_d2 || min_det_d2 > kMaxFloatingAttachDistSq)
-				continue;
-			island_untouched[isl] = 0u;
-			attached_more = true;
-			for (size_t ti : island_tris[isl])
+			if (!infos[j].attached && !in_pending[j] &&
+			    IslandBoxOverlapsExpanded (infos[j], added_min, added_max, kMaxFloatingAttachDist))
 			{
-				tris[ti].tag = BTRI_DETACHED;
-				for (int k = 0; k < 3; k++)
-				{
-					const uint32_t w = tris[ti].w[k];
-					if ((sv.vert_side[w] & 2u) == 0u)
-					{
-						sv.vert_side[w] = 2u;
-						sv.det_ref_pts.push_back (wf.canon_ref_pos[w]);
-						sv.bind_sum = Add3 (sv.bind_sum, wf.canon_pos[w]);
-						sv.det_v_cnt++;
-					}
-				}
+				in_pending[j] = 1u;
+				pending.push_back (j);
 			}
 		}
 	}
@@ -4127,6 +4388,11 @@ void TagBoundedMeatCapTris (const qr_cut_surface_t &cap, const WeldedCutField &w
 {
 	if (!cap.verts || cap.num_indices < 3u)
 		return;
+	RefPointSpatialGrid det_grid;
+	RefPointSpatialGrid kept_grid;
+	det_grid.Build (sv.det_ref_pts);
+	kept_grid.Build (sv.kept_ref_pts);
+
 	const uint32_t ncap = cap.num_indices / 3u;
 	out_cap_tags.assign (ncap, BTRI_KEPT);
 	for (uint32_t ct = 0u; ct < ncap; ct++)
@@ -4139,11 +4405,8 @@ void TagBoundedMeatCapTris (const qr_cut_surface_t &cap, const WeldedCutField &w
 		const Vec3 ctr = Scale3 (Add3 (Add3 (wf.canon_ref_pos[wf.cap_v2w[i0]], wf.canon_ref_pos[wf.cap_v2w[i1]]),
 		                               wf.canon_ref_pos[wf.cap_v2w[i2]]),
 		                         1.0f / 3.0f);
-		float min_det_d2 = 1e30f, min_kept_d2 = 1e30f;
-		for (const Vec3 &dp : sv.det_ref_pts)
-			min_det_d2 = std::min (min_det_d2, LenSq3 (Sub3 (ctr, dp)));
-		for (const Vec3 &kp : sv.kept_ref_pts)
-			min_kept_d2 = std::min (min_kept_d2, LenSq3 (Sub3 (ctr, kp)));
+		const float min_det_d2 = det_grid.QueryMinDistSq (ctr, 1e30f);
+		const float min_kept_d2 = kept_grid.QueryMinDistSq (ctr, min_det_d2);
 		if (min_det_d2 < min_kept_d2)
 			out_cap_tags[ct] = BTRI_DETACHED;
 	}

@@ -22,10 +22,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace qr_phys
@@ -95,14 +97,195 @@ struct FrozenChunk
 	bool                                wall_pinned = false;
 };
 
+constexpr float  kFrozenGridCellMeters = 1.0f;
+constexpr size_t kMaxFrozenCellsPerChunk = 64u;
+constexpr size_t kMaxFrozenCellsPerQuery = 512u;
+
+struct FrozenCellKey
+{
+	int32_t x = 0;
+	int32_t y = 0;
+	int32_t z = 0;
+
+	bool operator== (const FrozenCellKey &o) const = default;
+};
+
+struct FrozenCellHash
+{
+	size_t operator() (const FrozenCellKey &k) const noexcept
+	{
+		uint64_t h = static_cast<uint64_t> (static_cast<uint32_t> (k.x)) * 73856093ull;
+		h ^= static_cast<uint64_t> (static_cast<uint32_t> (k.y)) * 19349663ull;
+		h ^= static_cast<uint64_t> (static_cast<uint32_t> (k.z)) * 83492791ull;
+		h ^= h >> 33u;
+		h *= 0xff51afd7ed558ccdull;
+		h ^= h >> 33u;
+		return static_cast<size_t> (h);
+	}
+};
+
 std::array<ChunkSlot, QR_MAX_ACTIVE_CHUNKS> g_chunks;
-std::deque<FrozenChunk>                     g_frozen_chunks;
+std::vector<FrozenChunk>                    g_frozen_chunks;
+std::unordered_map<FrozenCellKey, std::vector<uint32_t>, FrozenCellHash> g_frozen_grid;
+std::vector<uint32_t>                       g_frozen_oversized;
+std::vector<uint32_t>                       g_frozen_visit_stamp;
+uint32_t                                    g_frozen_visit_gen = 1u;
+std::vector<uint32_t>                       g_frozen_query_scratch;
+std::vector<ChunkRawImpact>                 g_eval_impacts_scratch;
+std::atomic<bool>                           g_has_substep_impacts {false};
 std::mutex                                  g_impact_mutex;
 std::vector<ChunkRawImpact>                 g_substep_impacts;
 std::deque<qr_chunk_impact_t>               g_impact_queue;
 uint64_t                                    g_chunk_seq = 1u;
 uint32_t                                    g_frozen_seq = 1u;
 uint64_t                                    g_frozen_static_mut_gen = 1u;
+
+bool ComputeFrozenCellRange (const JPH::AABox &box, size_t max_cells, int32_t out_min[3], int32_t out_max[3])
+{
+	const float mn[3] = {box.mMin.GetX (), box.mMin.GetY (), box.mMin.GetZ ()};
+	const float mx[3] = {box.mMax.GetX (), box.mMax.GetY (), box.mMax.GetZ ()};
+	uint64_t    total = 1u;
+	for (int a = 0; a < 3; a++)
+	{
+		if (!std::isfinite (mn[a]) || !std::isfinite (mx[a]) || mn[a] > mx[a])
+			return false;
+		const float lo = std::clamp (mn[a] / kFrozenGridCellMeters, -1.0e6f, 1.0e6f);
+		const float hi = std::clamp (mx[a] / kFrozenGridCellMeters, -1.0e6f, 1.0e6f);
+		out_min[a] = static_cast<int32_t> (std::floor (lo));
+		out_max[a] = static_cast<int32_t> (std::floor (hi));
+		const uint64_t span = static_cast<uint64_t> (out_max[a] - out_min[a]) + 1u;
+		if (span > max_cells || total > max_cells / span)
+			return false;
+		total *= span;
+	}
+	return true;
+}
+
+void SwapPopIndex (std::vector<uint32_t> &vec, uint32_t idx)
+{
+	for (size_t i = 0u; i < vec.size (); i++)
+	{
+		if (vec[i] == idx)
+		{
+			vec[i] = vec.back ();
+			vec.pop_back ();
+			return;
+		}
+	}
+}
+
+void GridInsertFrozenChunk (uint32_t idx)
+{
+	int32_t mn[3] {}, mx[3] {};
+	if (!ComputeFrozenCellRange (g_frozen_chunks[idx].world_bounds_m, kMaxFrozenCellsPerChunk, mn, mx))
+	{
+		g_frozen_oversized.push_back (idx);
+		return;
+	}
+	for (int32_t z = mn[2]; z <= mx[2]; z++)
+	{
+		for (int32_t y = mn[1]; y <= mx[1]; y++)
+		{
+			for (int32_t x = mn[0]; x <= mx[0]; x++)
+				g_frozen_grid[{x, y, z}].push_back (idx);
+		}
+	}
+}
+
+void GridRemoveFrozenChunk (uint32_t idx)
+{
+	int32_t mn[3] {}, mx[3] {};
+	if (!ComputeFrozenCellRange (g_frozen_chunks[idx].world_bounds_m, kMaxFrozenCellsPerChunk, mn, mx))
+	{
+		SwapPopIndex (g_frozen_oversized, idx);
+		return;
+	}
+	for (int32_t z = mn[2]; z <= mx[2]; z++)
+	{
+		for (int32_t y = mn[1]; y <= mx[1]; y++)
+		{
+			for (int32_t x = mn[0]; x <= mx[0]; x++)
+			{
+				const auto it = g_frozen_grid.find ({x, y, z});
+				if (it == g_frozen_grid.end ())
+					continue;
+				SwapPopIndex (it->second, idx);
+				if (it->second.empty ())
+					g_frozen_grid.erase (it);
+			}
+		}
+	}
+}
+
+void RemoveFrozenChunkAt (size_t idx)
+{
+	const size_t last = g_frozen_chunks.size () - 1u;
+	GridRemoveFrozenChunk (static_cast<uint32_t> (idx));
+	if (idx != last)
+	{
+		GridRemoveFrozenChunk (static_cast<uint32_t> (last));
+		g_frozen_chunks[idx] = std::move (g_frozen_chunks[last]);
+		GridInsertFrozenChunk (static_cast<uint32_t> (idx));
+	}
+	g_frozen_chunks.pop_back ();
+}
+
+uint32_t NextFrozenVisitGen ()
+{
+	if (g_frozen_visit_stamp.size () < g_frozen_chunks.size ())
+		g_frozen_visit_stamp.resize (g_frozen_chunks.size (), 0u);
+	if (++g_frozen_visit_gen == 0u)
+	{
+		std::fill (g_frozen_visit_stamp.begin (), g_frozen_visit_stamp.end (), 0u);
+		g_frozen_visit_gen = 1u;
+	}
+	return g_frozen_visit_gen;
+}
+
+void QueryFrozenGridForBox (const JPH::AABox &box, uint32_t stamp, std::vector<uint32_t> &out_indices)
+{
+	int32_t mn[3] {}, mx[3] {};
+	if (!ComputeFrozenCellRange (box, kMaxFrozenCellsPerQuery, mn, mx))
+	{
+		for (uint32_t i = 0u; i < static_cast<uint32_t> (g_frozen_chunks.size ()); i++)
+		{
+			if (g_frozen_visit_stamp[i] != stamp)
+			{
+				g_frozen_visit_stamp[i] = stamp;
+				out_indices.push_back (i);
+			}
+		}
+		return;
+	}
+	for (uint32_t i : g_frozen_oversized)
+	{
+		if (g_frozen_visit_stamp[i] != stamp)
+		{
+			g_frozen_visit_stamp[i] = stamp;
+			out_indices.push_back (i);
+		}
+	}
+	for (int32_t z = mn[2]; z <= mx[2]; z++)
+	{
+		for (int32_t y = mn[1]; y <= mx[1]; y++)
+		{
+			for (int32_t x = mn[0]; x <= mx[0]; x++)
+			{
+				const auto it = g_frozen_grid.find ({x, y, z});
+				if (it == g_frozen_grid.end ())
+					continue;
+				for (uint32_t i : it->second)
+				{
+					if (g_frozen_visit_stamp[i] != stamp)
+					{
+						g_frozen_visit_stamp[i] = stamp;
+						out_indices.push_back (i);
+					}
+				}
+			}
+		}
+	}
+}
 
 void BumpFrozenStaticMutGen ()
 {
@@ -209,8 +392,11 @@ bool ChunkProbeTouchesMover (const JPH::AABox &probe)
 {
 	if (WorldInternal_BoxTouchesKinematicBrush (probe))
 		return true;
-	for (const FrozenChunk &other : g_frozen_chunks)
+	g_frozen_query_scratch.clear ();
+	QueryFrozenGridForBox (probe, NextFrozenVisitGen (), g_frozen_query_scratch);
+	for (uint32_t idx : g_frozen_query_scratch)
 	{
+		const FrozenChunk &other = g_frozen_chunks[idx];
 		if (!other.allow_static_promote && other.world_bounds_m.Overlaps (probe))
 			return true;
 	}
@@ -235,18 +421,24 @@ void EvictOneFrozenChunkIfFull ()
 	if (g_frozen_chunks.size () < kMaxFrozenChunks)
 		return;
 
-	size_t evict_idx = 0u;
+	size_t   evict_idx = 0u;
+	bool     found_unpinned = false;
+	uint32_t oldest_id = 0u;
 	for (size_t i = 0u; i < g_frozen_chunks.size (); i++)
 	{
-		if (!g_frozen_chunks[i].wall_pinned)
+		if (g_frozen_chunks[i].wall_pinned)
+			continue;
+		const uint32_t uid = g_frozen_chunks[i].unique_slot_id;
+		if (!found_unpinned || static_cast<int32_t> (uid - oldest_id) < 0)
 		{
+			found_unpinned = true;
+			oldest_id = uid;
 			evict_idx = i;
-			break;
 		}
 	}
 	if (g_frozen_chunks[evict_idx].promoted_to_static)
 		BumpFrozenStaticMutGen ();
-	g_frozen_chunks.erase (g_frozen_chunks.begin () + static_cast<std::ptrdiff_t> (evict_idx));
+	RemoveFrozenChunkAt (evict_idx);
 }
 
 void FreezeChunkSlot (ChunkSlot &slot, JPH::BodyInterface &bi)
@@ -318,6 +510,7 @@ void FreezeChunkSlot (ChunkSlot &slot, JPH::BodyInterface &bi)
 	fc.cap_verts = std::move (slot.cap_verts);
 	fc.cap_indices = std::move (slot.cap_indices);
 	BuildChunkViews (fc.surf_verts, fc.surf_indices, fc.cap_verts, fc.cap_indices, fc.surf_views, fc.cap_view);
+	GridInsertFrozenChunk (static_cast<uint32_t> (g_frozen_chunks.size () - 1u));
 	RetireChunkSlot (slot);
 }
 
@@ -651,23 +844,44 @@ bool RunFrozenWakePass (const std::vector<JPH::AABox> &frontier, JPH::BodyInterf
                         std::vector<JPH::AABox> &out_next_frontier)
 {
 	out_next_frontier.clear ();
-	size_t scan_limit = g_frozen_chunks.size ();
-	size_t i = 0u;
-	while (i < scan_limit)
-	{
-		if (g_frozen_chunks[i].wall_pinned || !BoxOverlapsAnyFrontier (g_frozen_chunks[i].world_bounds_m, frontier))
-		{
-			i++;
-			continue;
-		}
-		FrozenChunk fc = std::move (g_frozen_chunks[i]);
-		g_frozen_chunks.erase (g_frozen_chunks.begin () + static_cast<std::ptrdiff_t> (i));
-		scan_limit--;
+	if (g_frozen_chunks.empty () || frontier.empty ())
+		return true;
 
-		JPH::AABox thawed_bounds;
+	g_frozen_query_scratch.clear ();
+	const uint32_t stamp = NextFrozenVisitGen ();
+	for (const JPH::AABox &fb : frontier)
+		QueryFrozenGridForBox (fb, stamp, g_frozen_query_scratch);
+
+	std::vector<uint32_t> to_remove;
+	for (uint32_t idx : g_frozen_query_scratch)
+	{
+		const FrozenChunk &fc = g_frozen_chunks[idx];
+		if (!fc.wall_pinned && BoxOverlapsAnyFrontier (fc.world_bounds_m, frontier))
+			to_remove.push_back (idx);
+	}
+	if (to_remove.empty ())
+		return true;
+
+	std::sort (to_remove.begin (), to_remove.end (), std::greater<uint32_t> ());
+	std::vector<FrozenChunk> to_thaw;
+	to_thaw.reserve (to_remove.size ());
+	for (uint32_t idx : to_remove)
+	{
+		to_thaw.push_back (std::move (g_frozen_chunks[idx]));
+		RemoveFrozenChunkAt (static_cast<size_t> (idx));
+	}
+
+	for (size_t i = 0u; i < to_thaw.size (); i++)
+	{
+		FrozenChunk &fc = to_thaw[i];
+		JPH::AABox   thawed_bounds;
 		if (!ThawFrozenChunk (fc, bi, wake_gen, &thawed_bounds))
 		{
-			g_frozen_chunks.push_back (std::move (fc));
+			for (size_t rem = i; rem < to_thaw.size (); rem++)
+			{
+				g_frozen_chunks.push_back (std::move (to_thaw[rem]));
+				GridInsertFrozenChunk (static_cast<uint32_t> (g_frozen_chunks.size () - 1u));
+			}
 			return false;
 		}
 		if (fc.promoted_to_static)
@@ -731,6 +945,7 @@ int SpawnWallPinnedFrozenPiece (const ChunkSpawnReq &req)
 	fc.cap_verts = std::move (tmp.cap_verts);
 	fc.cap_indices = std::move (tmp.cap_indices);
 	BuildChunkViews (fc.surf_verts, fc.surf_indices, fc.cap_verts, fc.cap_indices, fc.surf_views, fc.cap_view);
+	GridInsertFrozenChunk (static_cast<uint32_t> (g_frozen_chunks.size () - 1u));
 	return 1;
 }
 
@@ -793,12 +1008,19 @@ void ChunksInternal_ClearAll ()
 			RetireChunkSlot (s);
 	}
 	g_frozen_chunks.clear ();
+	g_frozen_grid.clear ();
+	g_frozen_oversized.clear ();
+	g_frozen_visit_stamp.clear ();
+	g_frozen_query_scratch.clear ();
+	g_frozen_visit_gen = 1u;
 	if (had_promoted)
 		BumpFrozenStaticMutGen ();
 	{
 		std::lock_guard<std::mutex> lock (g_impact_mutex);
 		g_substep_impacts.clear ();
+		g_has_substep_impacts.store (false, std::memory_order_release);
 	}
+	g_eval_impacts_scratch.clear ();
 	g_impact_queue.clear ();
 	g_chunk_seq = 1u;
 	g_frozen_seq = 1u;
@@ -830,22 +1052,30 @@ void ChunksInternal_BeginSubstepContacts ()
 {
 	std::lock_guard<std::mutex> lock (g_impact_mutex);
 	g_substep_impacts.clear ();
+	g_has_substep_impacts.store (false, std::memory_order_release);
 }
 
 void ChunksInternal_RecordImpact (const ChunkRawImpact &c)
 {
 	std::lock_guard<std::mutex> lock (g_impact_mutex);
 	g_substep_impacts.push_back (c);
+	g_has_substep_impacts.store (true, std::memory_order_release);
 }
 
 void ChunksInternal_EvaluateImpacts ()
 {
-	std::vector<ChunkRawImpact> raw;
+	if (!g_has_substep_impacts.load (std::memory_order_acquire))
+		return;
+
 	{
 		std::lock_guard<std::mutex> lock (g_impact_mutex);
 		if (g_substep_impacts.empty ())
+		{
+			g_has_substep_impacts.store (false, std::memory_order_release);
 			return;
-		raw.swap (g_substep_impacts);
+		}
+		g_eval_impacts_scratch.swap (g_substep_impacts);
+		g_has_substep_impacts.store (false, std::memory_order_release);
 	}
 
 	for (ChunkSlot &s : g_chunks)
@@ -854,7 +1084,8 @@ void ChunksInternal_EvaluateImpacts ()
 		    (s.age_sec - s.last_impact_sound_age) < 0.16 || s.impact_sound_count >= 3)
 			continue;
 
-		const ChunkRawImpact *best = FindBestChunkImpact (raw, s.body_id.GetIndexAndSequenceNumber ());
+		const ChunkRawImpact *best =
+		    FindBestChunkImpact (g_eval_impacts_scratch, s.body_id.GetIndexAndSequenceNumber ());
 		if (!best)
 			continue;
 
@@ -873,6 +1104,7 @@ void ChunksInternal_EvaluateImpacts ()
 		s.last_impact_sound_age = s.age_sec;
 		s.impact_sound_count++;
 	}
+	g_eval_impacts_scratch.clear ();
 }
 
 void ChunksInternal_ApplyLiquidForces (float dt)

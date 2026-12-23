@@ -501,75 +501,82 @@ void AccumulateSkyboxRgb(const std::vector<uint8_t> &rgba, uint32_t width, uint3
 struct ScrollingSkyContext
 {
     const float *origin = nullptr;
-    double timeSeconds = 0.0;
     float halfExtent = 0.0f;
 };
 
-void ComputeSkyBoxVertex(float s, float t, int axis, const ScrollingSkyContext &ctx,
-                         float outPos[3])
+void ComputeSkyBoxOffset(float s, float t, int axis, float halfExtent, float outOffset[3])
 {
     static constexpr int kStToVec[6][3] = {
         { 3, -1, 2 },  { -3, 1, 2 },  { 1, 3, 2 },
         { -1, -3, 2 }, { -2, -1, 3 }, { 2, -1, -3 },
     };
-    const float b[3] = { s * ctx.halfExtent, t * ctx.halfExtent, ctx.halfExtent };
+    const float b[3] = { s * halfExtent, t * halfExtent, halfExtent };
     for (int j = 0; j < 3; j++)
     {
         const int k = kStToVec[axis][j];
         const int axisIdx = std::clamp((k < 0 ? -k : k) - 1, 0, 2);
-        const float component = k < 0 ? -b[axisIdx] : b[axisIdx];
-        outPos[j] = component + ctx.origin[j];
+        outOffset[j] = k < 0 ? -b[axisIdx] : b[axisIdx];
     }
 }
 
-void MakeScrollingSkyVertex(const float posQuake[3], const ScrollingSkyContext &ctx, float speed,
-                            QrVertex &outVertex)
+void ComputeSkyBoxVertex(float s, float t, int axis, const ScrollingSkyContext &ctx,
+                         float outPos[3])
+{
+    float offset[3] = {};
+    ComputeSkyBoxOffset(s, t, axis, ctx.halfExtent, offset);
+    for (int j = 0; j < 3; j++)
+    {
+        outPos[j] = offset[j] + ctx.origin[j];
+    }
+}
+
+void MakeStaticScrollingSkyVertex(const float offsetQuake[3], QrVertex &outVertex)
 {
     const float dir[3] = {
-        posQuake[0] - ctx.origin[0],
-        posQuake[1] - ctx.origin[1],
-        (posQuake[2] - ctx.origin[2]) * 3.0f,
+        offsetQuake[0],
+        offsetQuake[1],
+        offsetQuake[2] * 3.0f,
     };
     const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     const float scale = len > 1e-6f ? (6.0f * 63.0f) / len : 0.0f;
-    const float scroll = float(std::fmod(ctx.timeSeconds * double(speed), 128.0));
 
     outVertex = {};
-    outVertex.position[0] = EditorMetersLength(posQuake[0]);
-    outVertex.position[1] = EditorMetersLength(posQuake[1]);
-    outVertex.position[2] = EditorMetersLength(posQuake[2]);
-    outVertex.texCoord[0] = (scroll + dir[0] * scale) * (1.0f / 128.0f);
-    outVertex.texCoord[1] = (scroll + dir[1] * scale) * (1.0f / 128.0f);
+    outVertex.position[0] = EditorMetersLength(offsetQuake[0]);
+    outVertex.position[1] = EditorMetersLength(offsetQuake[1]);
+    outVertex.position[2] = EditorMetersLength(offsetQuake[2]);
+    outVertex.texCoord[0] = dir[0] * scale * (1.0f / 128.0f);
+    outVertex.texCoord[1] = dir[1] * scale * (1.0f / 128.0f);
     outVertex.packedColor = 0xFFFFFFFFu;
 }
 
-void AppendScrollingSkyFace(int axis, const ScrollingSkyContext &ctx,
-                            std::vector<QrVertex> &solidVerts, std::vector<QrVertex> &alphaVerts)
+void RebuildScrollingSkyMesh(float halfExtent, std::vector<QrVertex> &outVerts)
 {
     static constexpr uint32_t kQuadTri[6] = { 0, 1, 2, 0, 2, 3 };
-    const int di = 4;
-    const int dj = axis < 4 ? di * 2 : di;
-    for (int i = 0; i < di; i++)
+    outVerts.clear();
+    outVerts.reserve(1152);
+    for (int axis = 0; axis < 6; axis++)
     {
-        const float s0 = -1.0f + 2.0f * float(i) / float(di);
-        const float s1 = -1.0f + 2.0f * float(i + 1) / float(di);
-        for (int j = 0; j < dj; j++)
+        const int di = 4;
+        const int dj = axis < 4 ? di * 2 : di;
+        for (int i = 0; i < di; i++)
         {
-            const float t0 = -1.0f + 2.0f * float(j) / float(dj);
-            const float t1 = -1.0f + 2.0f * float(j + 1) / float(dj);
-            float corners[4][3];
-            ComputeSkyBoxVertex(s0, t0, axis, ctx, corners[0]);
-            ComputeSkyBoxVertex(s0, t1, axis, ctx, corners[1]);
-            ComputeSkyBoxVertex(s1, t1, axis, ctx, corners[2]);
-            ComputeSkyBoxVertex(s1, t0, axis, ctx, corners[3]);
-            for (uint32_t corner : kQuadTri)
+            const float s0 = -1.0f + 2.0f * float(i) / float(di);
+            const float s1 = -1.0f + 2.0f * float(i + 1) / float(di);
+            for (int j = 0; j < dj; j++)
             {
-                QrVertex solid = {};
-                MakeScrollingSkyVertex(corners[corner], ctx, 8.0f, solid);
-                solidVerts.push_back(solid);
-                QrVertex alpha = {};
-                MakeScrollingSkyVertex(corners[corner], ctx, 16.0f, alpha);
-                alphaVerts.push_back(alpha);
+                const float t0 = -1.0f + 2.0f * float(j) / float(dj);
+                const float t1 = -1.0f + 2.0f * float(j + 1) / float(dj);
+                float corners[4][3];
+                ComputeSkyBoxOffset(s0, t0, axis, halfExtent, corners[0]);
+                ComputeSkyBoxOffset(s0, t1, axis, halfExtent, corners[1]);
+                ComputeSkyBoxOffset(s1, t1, axis, halfExtent, corners[2]);
+                ComputeSkyBoxOffset(s1, t0, axis, halfExtent, corners[3]);
+                for (uint32_t corner : kQuadTri)
+                {
+                    QrVertex v = {};
+                    MakeStaticScrollingSkyVertex(corners[corner], v);
+                    outVerts.push_back(v);
+                }
             }
         }
     }
@@ -1050,13 +1057,20 @@ void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings
     ApplyEditorFrameGeneration(instance, settings);
 }
 
+void EditorSceneRuntime::ClearDynamicMaterialCache()
+{
+    m_dynamicMaterialCache.clear();
+    m_dynamicMaterialRawCache[0].clear();
+    m_dynamicMaterialRawCache[1].clear();
+}
+
 bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
                                             const std::string &sourceName,
                                             const uint8_t *palette768,
                                             const EditorSceneLoadOptions &options,
                                             std::string &error)
 {
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     m_baseSceneCountsCaptured = false;
     overlayCache.InvalidateSceneTextureIndex();
     overlayCache.InvalidateOverlayGeometryCaches();
@@ -1185,7 +1199,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
                                                  size_t *outLoaded, size_t *outInherited,
                                                  const EditorAssetSource *assets)
 {
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     BuildDocumentNameIndex(&activeDoc, m_activeDocIndex.exact, m_activeDocIndex.stem);
     BuildDocumentNameIndex(baseDoc, m_baseDocIndex.exact, m_baseDocIndex.stem);
 
@@ -1467,7 +1481,7 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
 
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     overlayCache.InvalidateSceneTextureIndex();
     overlayCache.ClearStaticEmissiveOverlays();
     DestroyPoolMaterials(instance);
@@ -1507,7 +1521,7 @@ bool EditorSceneRuntime::RecreatePoolAndSkyMaterials(QrInstance instance,
 
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     DestroyOverlayMaterials(instance);
     DestroySkyMaterials(instance);
     for (QrMaterial &material : textureMaterials)
@@ -1758,17 +1772,25 @@ void EditorSceneRuntime::ResolveUnbakedDynamicMaterial(QrInstance instance,
     }
 }
 
-EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
+const EditorDynamicMaterialResult *EditorSceneRuntime::ResolveDynamicMaterialRef(
     QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
     const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
     bool forceEnvBase)
 {
+    auto &rawCache = m_dynamicMaterialRawCache[forceEnvBase ? 1 : 0];
+    if (const auto rawIt = rawCache.find(std::string_view(shaderName)); rawIt != rawCache.end())
+    {
+        return rawIt->second;
+    }
+
     const std::string norm = NormalizeEditorAssetPath(shaderName);
     const std::string cacheKey = forceEnvBase ? (norm + "|env") : norm;
     if (const auto cached = m_dynamicMaterialCache.find(cacheKey);
         cached != m_dynamicMaterialCache.end())
     {
-        return cached->second;
+        const EditorDynamicMaterialResult *ptr = &cached->second;
+        rawCache.emplace(shaderName, ptr);
+        return ptr;
     }
 
     EditorDynamicMaterialResult result;
@@ -1810,8 +1832,20 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
         ResolveUnbakedDynamicMaterial(instance, assets, shaderName, result);
     }
 
-    m_dynamicMaterialCache.emplace(cacheKey, result);
-    return result;
+    const auto [inserted, didInsert] = m_dynamicMaterialCache.emplace(cacheKey, std::move(result));
+    (void)didInsert;
+    const EditorDynamicMaterialResult *ptr = &inserted->second;
+    rawCache.emplace(shaderName, ptr);
+    return ptr;
+}
+
+EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
+    QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
+    const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
+    bool forceEnvBase)
+{
+    return *ResolveDynamicMaterialRef(instance, assets, shaderName, activeDoc, baseDoc,
+                                      forceEnvBase);
 }
 
 EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterizedBatch(
@@ -2788,10 +2822,10 @@ void EditorSceneRuntime::UploadSky(QrInstance instance, const float cameraOrigin
         return;
     }
 
+    const float halfExtent = std::max(skyDistance * 0.5f, 512.0f) / std::sqrt(3.0f);
     const ScrollingSkyContext ctx{
         cameraOrigin,
-        timeSeconds,
-        std::max(skyDistance * 0.5f, 512.0f) / std::sqrt(3.0f),
+        halfExtent,
     };
     const float visibleSkyScale =
         std::max(0.0f, settings.skyScale * settings.skyBrightness * settings.brightness);
@@ -2822,31 +2856,39 @@ void EditorSceneRuntime::UploadSky(QrInstance instance, const float cameraOrigin
         return;
     }
 
-    std::vector<QrVertex> solidVerts;
-    std::vector<QrVertex> alphaVerts;
-    solidVerts.reserve(1152);
-    alphaVerts.reserve(1152);
-    for (int axis = 0; axis < 6; axis++)
+    if (m_cachedScrollingSkyHalfExtent != halfExtent || m_cachedScrollingSkyVerts.empty())
     {
-        AppendScrollingSkyFace(axis, ctx, solidVerts, alphaVerts);
+        RebuildScrollingSkyMesh(halfExtent, m_cachedScrollingSkyVerts);
+        m_cachedScrollingSkyHalfExtent = halfExtent;
     }
+
+    const float solidScroll = float(std::fmod(timeSeconds * 8.0, 128.0)) * (1.0f / 128.0f);
+    const float alphaScroll = float(std::fmod(timeSeconds * 16.0, 128.0)) * (1.0f / 128.0f);
 
     QrRasterizedGeometryUploadInfo upload = {};
     upload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY;
     upload.transform.matrix[0][0] = 1.0f;
     upload.transform.matrix[1][1] = 1.0f;
     upload.transform.matrix[2][2] = 1.0f;
+    upload.transform.matrix[0][3] = EditorMetersLength(cameraOrigin[0]);
+    upload.transform.matrix[1][3] = EditorMetersLength(cameraOrigin[1]);
+    upload.transform.matrix[2][3] = EditorMetersLength(cameraOrigin[2]);
     upload.color = skyColor;
-
-    upload.vertexCount = uint32_t(solidVerts.size());
-    upload.pVertices = solidVerts.data();
+    upload.vertexCount = uint32_t(m_cachedScrollingSkyVerts.size());
+    upload.pVertices = m_cachedScrollingSkyVerts.data();
+    upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+    upload.texCoordScale[0] = 1.0f;
+    upload.texCoordScale[1] = 1.0f;
+    upload.texCoordOffset[0] = solidScroll;
+    upload.texCoordOffset[1] = solidScroll;
     upload.material = skySolidMaterial;
     qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
 
-    upload.vertexCount = uint32_t(alphaVerts.size());
-    upload.pVertices = alphaVerts.data();
     upload.material = skyAlphaMaterial;
-    upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+    upload.texCoordOffset[0] = alphaScroll;
+    upload.texCoordOffset[1] = alphaScroll;
+    upload.pipelineState =
+        QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
     upload.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
     upload.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
@@ -3405,7 +3447,7 @@ void EditorSceneRuntime::DestroyPoolMaterials(QrInstance instance)
     textureEmissions.clear();
     textureIndexByName.clear();
     missingExternalTextures.clear();
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     while (!scene.textures.empty() && scene.textures.back().isExternal)
     {
         scene.textures.pop_back();
@@ -3978,6 +4020,165 @@ bool RaycastSurfaceFloorZ(const EditorSurface &surface, float px, float py, floa
     return updated;
 }
 
+struct FloorTriEntry
+{
+    uint32_t surfaceIndex = 0u;
+    uint32_t indexOffset = 0u;
+    float minX = 0.0f;
+    float minY = 0.0f;
+    float minZ = 0.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    float maxZ = 0.0f;
+    float centerX = 0.0f;
+    float centerY = 0.0f;
+};
+
+struct FloorBvhNode
+{
+    float minX = 0.0f;
+    float minY = 0.0f;
+    float minZ = 0.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    float maxZ = 0.0f;
+    uint32_t first = 0u;
+    uint32_t count = 0u;
+    uint32_t left = 0u;
+    uint32_t right = 0u;
+};
+
+void ComputeFloorTriRangeBounds(const std::vector<FloorTriEntry> &tris, uint32_t begin, uint32_t end,
+                                FloorBvhNode &node)
+{
+    node.minX = node.minY = node.minZ = 1e30f;
+    node.maxX = node.maxY = node.maxZ = -1e30f;
+    for (uint32_t i = begin; i < end; i++)
+    {
+        const FloorTriEntry &e = tris[i];
+        node.minX = std::min(node.minX, e.minX);
+        node.minY = std::min(node.minY, e.minY);
+        node.minZ = std::min(node.minZ, e.minZ);
+        node.maxX = std::max(node.maxX, e.maxX);
+        node.maxY = std::max(node.maxY, e.maxY);
+        node.maxZ = std::max(node.maxZ, e.maxZ);
+    }
+}
+
+uint32_t BuildFloorBvhRecursive(std::vector<FloorTriEntry> &tris,
+                                std::vector<FloorBvhNode> &nodes, uint32_t begin, uint32_t end)
+{
+    const uint32_t nodeIdx = uint32_t(nodes.size());
+    nodes.emplace_back();
+    ComputeFloorTriRangeBounds(tris, begin, end, nodes[nodeIdx]);
+    const uint32_t count = end - begin;
+    if (count <= 8u)
+    {
+        nodes[nodeIdx].first = begin;
+        nodes[nodeIdx].count = count;
+        return nodeIdx;
+    }
+
+    const bool splitX = (nodes[nodeIdx].maxX - nodes[nodeIdx].minX) >=
+                        (nodes[nodeIdx].maxY - nodes[nodeIdx].minY);
+    const uint32_t mid = begin + count / 2u;
+    std::nth_element(
+        tris.begin() + ptrdiff_t(begin), tris.begin() + ptrdiff_t(mid),
+        tris.begin() + ptrdiff_t(end),
+        [splitX](const FloorTriEntry &a, const FloorTriEntry &b) {
+            return splitX ? (a.centerX < b.centerX) : (a.centerY < b.centerY);
+        });
+    const uint32_t left = BuildFloorBvhRecursive(tris, nodes, begin, mid);
+    const uint32_t right = BuildFloorBvhRecursive(tris, nodes, mid, end);
+    nodes[nodeIdx].left = left;
+    nodes[nodeIdx].right = right;
+    return nodeIdx;
+}
+
+float ComputeFloorTriXyPad(const float v0[3], const float v1[3], const float v2[3])
+{
+    const float e0 = std::hypot(v1[0] - v0[0], v1[1] - v0[1]);
+    const float e1 = std::hypot(v2[0] - v1[0], v2[1] - v1[1]);
+    const float e2 = std::hypot(v0[0] - v2[0], v0[1] - v2[1]);
+    const float minEdge = std::min({ e0, e1, e2 });
+    return std::min(2.0f, std::max(0.01f, 1.5e-4f / std::max(minEdge, 1e-4f)));
+}
+
+void AppendSurfaceFloorTris(const EditorSurface &surface, uint32_t surfaceIndex,
+                            std::vector<FloorTriEntry> &outTris)
+{
+    const size_t vertCount = surface.vertices.size();
+    for (size_t i = 0; i + 2u < surface.indices.size(); i += 3u)
+    {
+        const uint32_t i0 = surface.indices[i];
+        const uint32_t i1 = surface.indices[i + 1u];
+        const uint32_t i2 = surface.indices[i + 2u];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
+        {
+            continue;
+        }
+        const float *v0 = surface.vertices[i0].position;
+        const float *v1 = surface.vertices[i1].position;
+        const float *v2 = surface.vertices[i2].position;
+        const float area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+        if (std::fabs(area) <= 1e-6f)
+        {
+            continue;
+        }
+        const float pad = ComputeFloorTriXyPad(v0, v1, v2);
+        FloorTriEntry e;
+        e.surfaceIndex = surfaceIndex;
+        e.indexOffset = uint32_t(i);
+        e.minX = std::min({ v0[0], v1[0], v2[0] }) - pad;
+        e.minY = std::min({ v0[1], v1[1], v2[1] }) - pad;
+        e.minZ = std::min({ v0[2], v1[2], v2[2] });
+        e.maxX = std::max({ v0[0], v1[0], v2[0] }) + pad;
+        e.maxY = std::max({ v0[1], v1[1], v2[1] }) + pad;
+        e.maxZ = std::max({ v0[2], v1[2], v2[2] });
+        e.centerX = (v0[0] + v1[0] + v2[0]) * (1.0f / 3.0f);
+        e.centerY = (v0[1] + v1[1] + v2[1]) * (1.0f / 3.0f);
+        outTris.push_back(e);
+    }
+}
+
+struct SurfaceFloorBvh
+{
+    bool built = false;
+    std::vector<const std::string *> surfaceEffNames;
+    std::vector<FloorTriEntry> tris;
+    std::vector<FloorBvhNode> nodes;
+
+    void EnsureBuilt(const EditorScene &scene, const EditorMaterialTable &materials)
+    {
+        if (built)
+        {
+            return;
+        }
+        built = true;
+        surfaceEffNames.assign(scene.surfaces.size(), nullptr);
+        for (size_t s = 0; s < scene.surfaces.size(); s++)
+        {
+            const EditorSurface &other = scene.surfaces[s];
+            if (other.kind == EditorSurfaceKind::Sky || other.kind == EditorSurfaceKind::Teleport)
+            {
+                continue;
+            }
+            const EditorMaterialParams &otherMat = materials.For(other);
+            if (!otherMat.enabled || otherMat.particleMedium != EditorParticleMediumType::None)
+            {
+                continue;
+            }
+            surfaceEffNames[s] = &materials.EffectiveNameFor(other);
+            AppendSurfaceFloorTris(other, uint32_t(s), tris);
+        }
+        if (!tris.empty())
+        {
+            nodes.reserve(tris.size() / 2u + 8u);
+            BuildFloorBvhRecursive(tris, nodes, 0u, uint32_t(tris.size()));
+        }
+    }
+};
+
 struct MediumFallbackCtx
 {
     const EditorScene &scene;
@@ -3986,6 +4187,7 @@ struct MediumFallbackCtx
     const std::string &matName;
     const EditorMaterialParams &params;
     bool surfaceIsOpaque = true;
+    SurfaceFloorBvh *floorBvh = nullptr;
 };
 
 struct MediumVerticalProbe
@@ -3995,8 +4197,22 @@ struct MediumVerticalProbe
     float maxZ = 0.0f;
 };
 
-bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
-                           float &outFloorZ)
+bool FloorBvhNodeCouldHit(const FloorBvhNode &n, const MediumVerticalProbe &probe, bool hasHit,
+                          float bestZ)
+{
+    if (probe.px < n.minX || probe.px > n.maxX || probe.py < n.minY || probe.py > n.maxY)
+    {
+        return false;
+    }
+    if (n.minZ >= probe.maxZ)
+    {
+        return false;
+    }
+    return !hasHit || n.maxZ > bestZ;
+}
+
+bool RaycastFloorBruteForce(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
+                            float &outFloorZ)
 {
     bool hasHit = false;
     float bestZ = 0.0f;
@@ -4018,6 +4234,107 @@ bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalPro
             continue;
         }
         RaycastSurfaceFloorZ(other, probe.px, probe.py, probe.maxZ, bestZ, hasHit);
+    }
+    outFloorZ = bestZ;
+    return hasHit;
+}
+
+bool FloorTriEntryCouldHit(const FloorTriEntry &e, const MediumFallbackCtx &ctx,
+                           const MediumVerticalProbe &probe, bool hasHit, float bestZ)
+{
+    if (e.surfaceIndex == ctx.surfaceIndex || probe.px < e.minX || probe.px > e.maxX ||
+        probe.py < e.minY || probe.py > e.maxY || e.minZ >= probe.maxZ)
+    {
+        return false;
+    }
+    return !hasHit || e.maxZ > bestZ;
+}
+
+void RaycastFloorBvhLeaf(const FloorBvhNode &n, const MediumFallbackCtx &ctx,
+                         const MediumVerticalProbe &probe, bool &ioHasHit, float &ioBestZ)
+{
+    for (uint32_t k = 0u; k < n.count; k++)
+    {
+        const FloorTriEntry &e = ctx.floorBvh->tris[n.first + k];
+        if (!FloorTriEntryCouldHit(e, ctx, probe, ioHasHit, ioBestZ))
+        {
+            continue;
+        }
+        const std::string *effName = ctx.floorBvh->surfaceEffNames[e.surfaceIndex];
+        if (effName != nullptr && EqualsIgnoreCaseRuntime(*effName, ctx.matName))
+        {
+            continue;
+        }
+        const EditorSurface &surf = ctx.scene.surfaces[e.surfaceIndex];
+        float z = 0.0f;
+        if (HitDownwardTriangleZ(probe.px, probe.py, probe.maxZ,
+                                 surf.vertices[surf.indices[e.indexOffset]].position,
+                                 surf.vertices[surf.indices[e.indexOffset + 1u]].position,
+                                 surf.vertices[surf.indices[e.indexOffset + 2u]].position, z) &&
+            (!ioHasHit || z > ioBestZ))
+        {
+            ioBestZ = z;
+            ioHasHit = true;
+        }
+    }
+}
+
+void PushFloorBvhChildren(const std::vector<FloorBvhNode> &nodes, const FloorBvhNode &n,
+                          const MediumVerticalProbe &probe, bool hasHit, float bestZ,
+                          uint32_t stack[64], uint32_t &ioSp)
+{
+    const bool pushLeft = FloorBvhNodeCouldHit(nodes[n.left], probe, hasHit, bestZ);
+    const bool pushRight = FloorBvhNodeCouldHit(nodes[n.right], probe, hasHit, bestZ);
+    if (pushLeft && pushRight && ioSp + 2u <= 64u)
+    {
+        const bool leftHigher = nodes[n.left].maxZ >= nodes[n.right].maxZ;
+        stack[ioSp++] = leftHigher ? n.right : n.left;
+        stack[ioSp++] = leftHigher ? n.left : n.right;
+        return;
+    }
+    if (pushLeft && ioSp < 64u)
+    {
+        stack[ioSp++] = n.left;
+    }
+    else if (pushRight && ioSp < 64u)
+    {
+        stack[ioSp++] = n.right;
+    }
+}
+
+bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
+                           float &outFloorZ)
+{
+    if (ctx.floorBvh == nullptr)
+    {
+        return RaycastFloorBruteForce(ctx, probe, outFloorZ);
+    }
+
+    ctx.floorBvh->EnsureBuilt(ctx.scene, ctx.materials);
+    if (ctx.floorBvh->nodes.empty())
+    {
+        outFloorZ = 0.0f;
+        return false;
+    }
+
+    bool hasHit = false;
+    float bestZ = 0.0f;
+    uint32_t stack[64] = {};
+    uint32_t sp = 0u;
+    stack[sp++] = 0u;
+    while (sp > 0u)
+    {
+        const FloorBvhNode &n = ctx.floorBvh->nodes[stack[--sp]];
+        if (!FloorBvhNodeCouldHit(n, probe, hasHit, bestZ))
+        {
+            continue;
+        }
+        if (n.count > 0u)
+        {
+            RaycastFloorBvhLeaf(n, ctx, probe, hasHit, bestZ);
+            continue;
+        }
+        PushFloorBvhChildren(ctx.floorBvh->nodes, n, probe, hasHit, bestZ, stack, sp);
     }
     outFloorZ = bestZ;
     return hasHit;
@@ -4294,6 +4611,7 @@ void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
     std::vector<TaggedMediumBox> boxes;
     std::vector<MediumSurfaceSample> allSamples;
     std::vector<MediumSurfaceSample> unmatchedSamples;
+    SurfaceFloorBvh floorBvh;
 
     for (size_t s = 0; s < scene.surfaces.size(); s++)
     {
@@ -4336,7 +4654,9 @@ void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
         }
         if (!unmatchedSamples.empty())
         {
-            const MediumFallbackCtx fbCtx{ scene, materials, s, matName, params, surfaceIsOpaque };
+            const MediumFallbackCtx fbCtx{
+                scene, materials, s, matName, params, surfaceIsOpaque, &floorBvh,
+            };
             BuildFallbackSurfaceBoxes(fbCtx, unmatchedSamples, boxes);
         }
     }
@@ -4828,7 +5148,7 @@ void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
 void EditorSceneRuntime::ClearTransientGpuCaches()
 {
     emissiveLights.clear();
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();
     InvalidateHeatHazeCache();
@@ -5762,7 +6082,8 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
     }
     SetIdentityMatrix3x4(upload.transform);
-    EditorMetersGeometry(upload, meterVertices);
+    (void)meterVertices;
+    EditorMetersGeometryTransformOnly(upload);
     const QrResult res = qrUploadGeometry(frame.instance, &upload);
     if (res != QR_SUCCESS)
     {
@@ -5804,7 +6125,8 @@ void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
     backingUpload.defaultRoughness = 0.9f;
     backingUpload.geomMaterial.layerMaterials[0] = backingMat;
     SetIdentityMatrix3x4(backingUpload.transform);
-    EditorMetersGeometry(backingUpload, meterVertices);
+    (void)meterVertices;
+    EditorMetersGeometryTransformOnly(backingUpload);
     qrUploadGeometry(instance, &backingUpload);
 }
 

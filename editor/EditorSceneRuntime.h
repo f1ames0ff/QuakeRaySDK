@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -190,6 +191,11 @@ public:
                                                        const EditorMaterialsDocument *activeDoc,
                                                        const EditorMaterialsDocument *baseDoc,
                                                        bool forceEnvBase = false);
+    // Non-copying cached lookup returning a pointer valid until the next cache clear/mutation or unload.
+    const EditorDynamicMaterialResult *ResolveDynamicMaterialRef(
+        QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
+        const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
+        bool forceEnvBase = false);
 
     bool UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                               QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
@@ -437,9 +443,29 @@ private:
         std::unordered_map<std::string, std::string> stem;
     };
 
+    struct TransparentStringHash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept
+        {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string &s) const noexcept
+        {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    void ClearDynamicMaterialCache();
+
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
+    std::unordered_map<std::string, const EditorDynamicMaterialResult *,
+                       TransparentStringHash, std::equal_to<>>
+        m_dynamicMaterialRawCache[2];
+    mutable std::vector<QrVertex> m_cachedScrollingSkyVerts;
+    mutable float m_cachedScrollingSkyHalfExtent = -1.0f;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
     mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;

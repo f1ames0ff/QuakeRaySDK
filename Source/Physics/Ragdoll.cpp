@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace qr_phys
@@ -108,14 +109,61 @@ struct RagdollSlot
 	bool                                has_preset = false;
 };
 
+constexpr int                                   kDirectEntMapLimit = 4096;
+
 std::array<RagdollSlot, QR_MAX_ACTIVE_RAGDOLLS> g_slots;
+std::array<int8_t, kDirectEntMapLimit>          g_ent_to_slot = [] {
+	std::array<int8_t, kDirectEntMapLimit> a {};
+	a.fill (-1);
+	return a;
+} ();
+std::unordered_map<int, int>                    g_ent_to_slot_overflow;
 bool                                            g_dismember_enabled = true;
 uint64_t                                        g_next_spawn_seq = 1u;
 JPH::CollisionGroup::GroupID                    g_next_group_id = 1u;
 std::mutex                                      g_contact_mutex;
 std::vector<RagdollEnvContact>                  g_substep_contacts;
+std::vector<RagdollEnvContact>                  g_eval_contacts_scratch;
+std::array<std::vector<const RagdollEnvContact *>, QR_MAX_ACTIVE_RAGDOLLS> g_slot_contacts_scratch;
 std::vector<qr_ragdoll_crush_t>                 g_crushed_queue;
 std::vector<qr_wall_pin_event_t>                g_wall_pin_events;
+
+int FindSlotIdxByEnt (int entnum)
+{
+	if (entnum >= 0 && entnum < kDirectEntMapLimit)
+		return static_cast<int> (g_ent_to_slot[static_cast<size_t> (entnum)]);
+	const auto it = g_ent_to_slot_overflow.find (entnum);
+	return (it != g_ent_to_slot_overflow.end ()) ? it->second : -1;
+}
+
+void RegisterSlotEnt (const RagdollSlot &slot, int entnum)
+{
+	const int slot_idx = static_cast<int> (&slot - g_slots.data ());
+	if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
+		return;
+	if (entnum >= 0 && entnum < kDirectEntMapLimit)
+		g_ent_to_slot[static_cast<size_t> (entnum)] = static_cast<int8_t> (slot_idx);
+	else
+		g_ent_to_slot_overflow[entnum] = slot_idx;
+}
+
+void UnregisterSlotEnt (const RagdollSlot &slot)
+{
+	if (!slot.active)
+		return;
+	const int slot_idx = static_cast<int> (&slot - g_slots.data ());
+	if (slot.entnum >= 0 && slot.entnum < kDirectEntMapLimit)
+	{
+		if (g_ent_to_slot[static_cast<size_t> (slot.entnum)] == static_cast<int8_t> (slot_idx))
+			g_ent_to_slot[static_cast<size_t> (slot.entnum)] = -1;
+	}
+	else
+	{
+		const auto it = g_ent_to_slot_overflow.find (slot.entnum);
+		if (it != g_ent_to_slot_overflow.end () && it->second == slot_idx)
+			g_ent_to_slot_overflow.erase (it);
+	}
+}
 
 void DestroyCachedRagdollSettings (void *ptr)
 {
@@ -320,6 +368,7 @@ void RetireSlot (RagdollSlot &slot)
 	slot.surf_indices_owned.clear ();
 	slot.part_to_body.clear ();
 	slot.skinned_verts.clear ();
+	UnregisterSlotEnt (slot);
 	slot.active = false;
 	slot.is_severed = false;
 	slot.limb_severed = false;
@@ -352,12 +401,11 @@ void RetireSlot (RagdollSlot &slot)
 
 RagdollSlot *FindSlotByEnt (int entnum)
 {
-	for (auto &slot : g_slots)
-	{
-		if (slot.active && slot.entnum == entnum)
-			return &slot;
-	}
-	return nullptr;
+	const int slot_idx = FindSlotIdxByEnt (entnum);
+	if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
+		return nullptr;
+	RagdollSlot &slot = g_slots[static_cast<size_t> (slot_idx)];
+	return (slot.active && slot.entnum == entnum) ? &slot : nullptr;
 }
 
 RagdollSlot *PickVictimSlotToRetire ()
@@ -1282,58 +1330,68 @@ float ComputeMaxJointSeparationMeters (const JPH::Ragdoll &rag, const JPH::BodyI
 	return max_sep;
 }
 
-int EvaluateContactPinchDelta (const std::vector<RagdollEnvContact> &contacts, int entnum, bool &out_touches_kinematic,
+bool CheckContactPairPinch (const RagdollEnvContact &a, const RagdollEnvContact &b, float pen_sum)
+{
+	if (!a.other_is_moving && !b.other_is_moving)
+		return false;
+	const float dot = a.normal_into_rag[0] * b.normal_into_rag[0] +
+	                  a.normal_into_rag[1] * b.normal_into_rag[1] +
+	                  a.normal_into_rag[2] * b.normal_into_rag[2];
+	if (a.other_body_raw == b.other_body_raw && dot > -0.55f)
+		return false;
+	return dot < -0.35f && pen_sum > 0.025f;
+}
+
+int EvaluateContactPinchDelta (std::vector<const RagdollEnvContact *> &bucket, bool &out_touches_kinematic,
                                bool &out_touches_moving, float &out_max_pen)
 {
-	int delta = 0;
 	out_touches_kinematic = false;
 	out_touches_moving = false;
 	out_max_pen = 0.0f;
-
-	for (size_t i = 0u; i < contacts.size (); i++)
+	for (const RagdollEnvContact *cp : bucket)
 	{
-		const RagdollEnvContact &a = contacts[i];
-		if (a.entnum != entnum)
-			continue;
+		out_touches_kinematic |= cp->other_is_kinematic;
+		out_touches_moving |= cp->other_is_moving;
+		out_max_pen = std::max (out_max_pen, cp->penetration_m);
+	}
+	if (!out_touches_moving || bucket.size () < 2u)
+		return 0;
 
-		if (a.other_is_kinematic)
-			out_touches_kinematic = true;
-		if (a.other_is_moving)
-			out_touches_moving = true;
-		if (a.penetration_m > out_max_pen)
-			out_max_pen = a.penetration_m;
+	std::sort (bucket.begin (), bucket.end (),
+	           [] (const RagdollEnvContact *a, const RagdollEnvContact *b) {
+		           return a->penetration_m > b->penetration_m;
+	           });
 
-		for (size_t j = i + 1u; j < contacts.size (); j++)
+	int   delta = 0;
+	float needed_pen = 0.025f;
+	for (size_t i = 0u; i + 1u < bucket.size (); i++)
+	{
+		const RagdollEnvContact &a = *bucket[i];
+		if (a.penetration_m + bucket[i + 1u]->penetration_m <= needed_pen)
+			break;
+		for (size_t j = i + 1u; j < bucket.size (); j++)
 		{
-			const RagdollEnvContact &b = contacts[j];
-			if (b.entnum != entnum || (!a.other_is_moving && !b.other_is_moving))
+			const float pen_sum = a.penetration_m + bucket[j]->penetration_m;
+			if (pen_sum <= needed_pen)
+				break;
+			if (!CheckContactPairPinch (a, *bucket[j], pen_sum))
 				continue;
-
-			const float dot = a.normal_into_rag[0] * b.normal_into_rag[0] +
-			                  a.normal_into_rag[1] * b.normal_into_rag[1] +
-			                  a.normal_into_rag[2] * b.normal_into_rag[2];
-			if (a.other_body_raw == b.other_body_raw && dot > -0.55f)
-				continue;
-			if (dot >= -0.35f)
-				continue;
-
-			const float pen_sum = a.penetration_m + b.penetration_m;
 			if (pen_sum > 0.075f)
-				delta = std::max (delta, 3);
-			else if (pen_sum > 0.025f)
-				delta = std::max (delta, 1);
+				return 3;
+			delta = 1;
+			needed_pen = 0.075f;
 		}
 	}
 	return delta;
 }
 
-int EvaluateSlotCrushDelta (const RagdollSlot &slot, const std::vector<RagdollEnvContact> &contacts,
+int EvaluateSlotCrushDelta (const RagdollSlot &slot, std::vector<const RagdollEnvContact *> &bucket,
                             const JPH::BodyInterface &bi)
 {
 	bool  touches_kinematic = false;
 	bool  touches_moving = false;
 	float max_pen = 0.0f;
-	int   delta = EvaluateContactPinchDelta (contacts, slot.entnum, touches_kinematic, touches_moving, max_pen);
+	int   delta = EvaluateContactPinchDelta (bucket, touches_kinematic, touches_moving, max_pen);
 
 	if (!touches_kinematic && !touches_moving)
 		return 0;
@@ -2320,10 +2378,15 @@ void RagdollInternal_ClearAll ()
 		if (slot.active)
 			RetireSlot (slot);
 	}
+	g_ent_to_slot.fill (-1);
+	g_ent_to_slot_overflow.clear ();
 	{
 		std::lock_guard<std::mutex> lock (g_contact_mutex);
 		g_substep_contacts.clear ();
 	}
+	g_eval_contacts_scratch.clear ();
+	for (auto &bucket : g_slot_contacts_scratch)
+		bucket.clear ();
 	g_crushed_queue.clear ();
 	g_wall_pin_events.clear ();
 	g_next_spawn_seq = 1u;
@@ -2424,20 +2487,34 @@ void RagdollInternal_EvaluateCrushes ()
 	if (!w.initialized || !w.physics_system)
 		return;
 
-	std::vector<RagdollEnvContact> contacts;
 	{
 		std::lock_guard<std::mutex> lock (g_contact_mutex);
-		contacts.swap (g_substep_contacts);
+		g_eval_contacts_scratch.swap (g_substep_contacts);
+	}
+
+	for (auto &bucket : g_slot_contacts_scratch)
+		bucket.clear ();
+	for (const RagdollEnvContact &c : g_eval_contacts_scratch)
+	{
+		const int slot_idx = FindSlotIdxByEnt (c.entnum);
+		if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
+			continue;
+		const RagdollSlot &slot = g_slots[static_cast<size_t> (slot_idx)];
+		if (!slot.active || !slot.ragdoll || slot.sleeping ||
+		    slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
+			continue;
+		g_slot_contacts_scratch[static_cast<size_t> (slot_idx)].push_back (&c);
 	}
 
 	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
-	for (auto &slot : g_slots)
+	for (size_t s = 0u; s < g_slots.size (); s++)
 	{
+		RagdollSlot &slot = g_slots[s];
 		if (!slot.active || !slot.ragdoll || slot.sleeping ||
 		    slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
 			continue;
 
-		const int delta = EvaluateSlotCrushDelta (slot, contacts, bi);
+		const int delta = EvaluateSlotCrushDelta (slot, g_slot_contacts_scratch[s], bi);
 		if (delta > 0)
 			slot.crush_ticks += delta;
 		else if (slot.crush_ticks > 0)
@@ -2467,6 +2544,7 @@ void RagdollInternal_EvaluateCrushes ()
 			RetireSlot (slot);
 		}
 	}
+	g_eval_contacts_scratch.clear ();
 }
 
 void RagdollInternal_ApplyLiquidForces (float dt)
@@ -3109,6 +3187,7 @@ void InitSpawnedSlotState (RagdollSlot &slot, const qr_ragdoll_spawn_desc_t &des
 {
 	slot.active = true;
 	slot.entnum = desc.entnum;
+	RegisterSlotEnt (slot, desc.entnum);
 	slot.model_key = desc.model_key;
 	slot.rig = desc.rig;
 	slot.ragdoll = std::move (rag);

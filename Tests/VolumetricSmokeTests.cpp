@@ -21,6 +21,8 @@
 #include "RHI/RhiRtGodRaysPass.h"
 #include "LightShaftMath.h"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -550,6 +552,266 @@ void TestUnderwaterLiquidCloudsContainmentAndLifecycle()
     VerifyBspSubdividedAndLShapedLiquidPools(mgr, up);
 }
 
+uint32_t NextSmokeTestRng(uint32_t &state)
+{
+    state ^= state << 13u;
+    state ^= state >> 17u;
+    state ^= state << 5u;
+    return state;
+}
+
+float SmokeTestRand01(uint32_t &state)
+{
+    return float(NextSmokeTestRng(state) & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void ReferenceCompactVolumetricSmokePuffs(
+    const qray::VolumetricSmokePuff *pInPuffs,
+    uint32_t inCount,
+    std::vector<qray::VolumetricSmokePuff> &outPuffs,
+    uint32_t maxActivePuffs = qray::MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS)
+{
+    outPuffs.clear();
+    if (pInPuffs == nullptr || inCount == 0u || maxActivePuffs == 0u)
+    {
+        return;
+    }
+
+    struct RefCand
+    {
+        uint32_t inputIdx;
+        uint32_t prio;
+        qray::VolumetricSmokePuff puff;
+    };
+    struct RefAcc
+    {
+        uint32_t inputIdx;
+        qray::VolumetricSmokePuff puff;
+        float absorbedWeight;
+    };
+    auto hashSeed = [](float seed)
+    {
+        const float n = seed == 0.0f ? 0.0f : seed;
+        uint32_t h = std::bit_cast<uint32_t>(n);
+        h ^= h >> 16;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        h *= 0xc2b2ae35u;
+        h ^= h >> 16;
+        return h;
+    };
+    auto smooth = [](float e0, float e1, float x)
+    {
+        const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
+    const uint32_t capped = std::min(inCount, qray::MAX_VOLUMETRIC_SMOKE_PUFFS);
+    std::vector<RefCand> cands;
+    cands.reserve(capped);
+    for (uint32_t i = 0u; i < capped; i++)
+    {
+        const auto &p = pInPuffs[i];
+        const float age = p.ageSeedAlphaDens[0];
+        const float r = p.centerRadius[3];
+        if (!std::isfinite(p.centerRadius[0]) || !std::isfinite(p.centerRadius[1]) ||
+            !std::isfinite(p.centerRadius[2]) || !std::isfinite(r) ||
+            !std::isfinite(age) || !std::isfinite(p.ageSeedAlphaDens[1]) ||
+            !std::isfinite(p.ageSeedAlphaDens[2]) || !std::isfinite(p.ageSeedAlphaDens[3]))
+        {
+            continue;
+        }
+        if (age >= 0.98f || age < 0.0f || r <= 1e-5f)
+        {
+            continue;
+        }
+        const float oma = 1.0f - age;
+        if ((p.ageSeedAlphaDens[2] * p.ageSeedAlphaDens[3] * oma * oma) <= 1e-6f)
+        {
+            continue;
+        }
+        cands.push_back({ i, hashSeed(p.ageSeedAlphaDens[1]), p });
+    }
+    std::sort(cands.begin(), cands.end(), [](const RefCand &a, const RefCand &b)
+    {
+        if (a.puff.ageSeedAlphaDens[0] != b.puff.ageSeedAlphaDens[0])
+        {
+            return a.puff.ageSeedAlphaDens[0] < b.puff.ageSeedAlphaDens[0];
+        }
+        return a.prio != b.prio ? (a.prio > b.prio) : (a.inputIdx < b.inputIdx);
+    });
+
+    std::vector<RefAcc> acc;
+    for (const RefCand &cand : cands)
+    {
+        int bestIdx = -1;
+        float minU = 1e9f;
+        for (size_t j = 0; j < acc.size(); j++)
+        {
+            const auto &a = acc[j].puff;
+            if (cand.puff.packedColor != a.packedColor ||
+                std::fabs(cand.puff.ageSeedAlphaDens[0] - a.ageSeedAlphaDens[0]) >= 0.18f)
+            {
+                continue;
+            }
+            const float dx = cand.puff.centerRadius[0] - a.centerRadius[0];
+            const float dy = cand.puff.centerRadius[1] - a.centerRadius[1];
+            const float dz = cand.puff.centerRadius[2] - a.centerRadius[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float inhib = 0.30f * std::min(cand.puff.centerRadius[3], a.centerRadius[3]);
+            const float u = dist / std::max(inhib, 1e-4f);
+            if (u < minU)
+            {
+                minU = u;
+                bestIdx = static_cast<int>(j);
+            }
+        }
+        const float keep = smooth(0.82f, 1.0f, minU);
+        if (bestIdx >= 0 && keep < 1.0f)
+        {
+            const auto &t = acc[bestIdx].puff;
+            const float ratio = std::min(
+                (cand.puff.ageSeedAlphaDens[2] * cand.puff.ageSeedAlphaDens[3]) /
+                    std::max(t.ageSeedAlphaDens[2] * t.ageSeedAlphaDens[3], 1e-5f),
+                2.0f);
+            acc[bestIdx].absorbedWeight += (1.0f - keep) * ratio;
+        }
+        if (keep <= 1e-3f)
+        {
+            continue;
+        }
+        if (acc.size() >= maxActivePuffs)
+        {
+            break;
+        }
+        auto kept = cand.puff;
+        const float fade = (maxActivePuffs > 32u && acc.size() + 32u > maxActivePuffs)
+                               ? float(maxActivePuffs - acc.size()) / 32.0f
+                               : 1.0f;
+        kept.ageSeedAlphaDens[2] *= keep * fade;
+        acc.push_back({ cand.inputIdx, kept, 0.0f });
+    }
+    for (RefAcc &e : acc)
+    {
+        e.puff.ageSeedAlphaDens[3] *= std::min(2.0f, std::sqrt(1.0f + 0.28f * e.absorbedWeight));
+    }
+    std::sort(acc.begin(), acc.end(), [](const RefAcc &a, const RefAcc &b)
+    {
+        return a.inputIdx < b.inputIdx;
+    });
+    for (const RefAcc &e : acc)
+    {
+        outPuffs.push_back(e.puff);
+    }
+}
+
+void VerifyCompactionParity(const char *label, const std::vector<qray::VolumetricSmokePuff> &input)
+{
+    std::vector<qray::VolumetricSmokePuff> expected;
+    std::vector<qray::VolumetricSmokePuff> actual;
+    ReferenceCompactVolumetricSmokePuffs(input.data(), static_cast<uint32_t>(input.size()), expected);
+    qray::CompactVolumetricSmokePuffs(input.data(), static_cast<uint32_t>(input.size()), actual);
+
+    CHECK(actual.size() == expected.size(), "%s: compacted size mismatch (%zu vs %zu)",
+          label, actual.size(), expected.size());
+    const size_t n = std::min(actual.size(), expected.size());
+    bool allMatch = (actual.size() == expected.size());
+    for (size_t i = 0; i < n; i++)
+    {
+        const auto &a = actual[i];
+        const auto &e = expected[i];
+        const bool same =
+            a.centerRadius[0] == e.centerRadius[0] &&
+            a.centerRadius[1] == e.centerRadius[1] &&
+            a.centerRadius[2] == e.centerRadius[2] &&
+            a.centerRadius[3] == e.centerRadius[3] &&
+            a.ageSeedAlphaDens[0] == e.ageSeedAlphaDens[0] &&
+            a.ageSeedAlphaDens[1] == e.ageSeedAlphaDens[1] &&
+            NearlyEqual(a.ageSeedAlphaDens[2], e.ageSeedAlphaDens[2], 1e-6f) &&
+            NearlyEqual(a.ageSeedAlphaDens[3], e.ageSeedAlphaDens[3], 1e-6f) &&
+            a.packedColor == e.packedColor;
+        if (!same)
+        {
+            allMatch = false;
+            break;
+        }
+    }
+    CHECK(allMatch, "%s: spatial-hash compaction must match brute-force reference exactly", label);
+}
+
+void TestCompactSpatialHashParity()
+{
+    const uint32_t palette[3] = { 0xFF808080u, 0xFF406080u, 0xFFFFFFFFu };
+    uint32_t rng = 0x13579BDFu;
+
+    // Case 1: Random 2,048-puff scene across a 12m volume with varied radii & colors.
+    std::vector<qray::VolumetricSmokePuff> randomPuffs(qray::MAX_VOLUMETRIC_SMOKE_PUFFS);
+    for (uint32_t i = 0u; i < qray::MAX_VOLUMETRIC_SMOKE_PUFFS; i++)
+    {
+        auto &p = randomPuffs[i];
+        p.centerRadius[0] = (SmokeTestRand01(rng) - 0.5f) * 12.0f;
+        p.centerRadius[1] = (SmokeTestRand01(rng) - 0.5f) * 12.0f;
+        p.centerRadius[2] = (SmokeTestRand01(rng) - 0.5f) * 12.0f;
+        p.centerRadius[3] = 0.25f + SmokeTestRand01(rng) * 1.40f;
+        p.ageSeedAlphaDens[0] = SmokeTestRand01(rng) * 0.90f;
+        p.ageSeedAlphaDens[1] = SmokeTestRand01(rng) * 1000.0f;
+        p.ageSeedAlphaDens[2] = 0.2f + SmokeTestRand01(rng) * 0.8f;
+        p.ageSeedAlphaDens[3] = 0.4f + SmokeTestRand01(rng) * 2.0f;
+        p.packedColor = palette[NextSmokeTestRng(rng) % 3u];
+    }
+    VerifyCompactionParity("random-2048", randomPuffs);
+
+    // Case 2: Dense 2,048-puff cluster forcing heavy inhibition & absorbedWeight accumulation.
+    std::vector<qray::VolumetricSmokePuff> densePuffs(qray::MAX_VOLUMETRIC_SMOKE_PUFFS);
+    for (uint32_t i = 0u; i < qray::MAX_VOLUMETRIC_SMOKE_PUFFS; i++)
+    {
+        auto &p = densePuffs[i];
+        p.centerRadius[0] = (SmokeTestRand01(rng) - 0.5f) * 1.2f;
+        p.centerRadius[1] = (SmokeTestRand01(rng) - 0.5f) * 1.2f;
+        p.centerRadius[2] = (SmokeTestRand01(rng) - 0.5f) * 1.2f;
+        p.centerRadius[3] = 0.35f + SmokeTestRand01(rng) * 0.55f;
+        p.ageSeedAlphaDens[0] = 0.20f + SmokeTestRand01(rng) * 0.25f;
+        p.ageSeedAlphaDens[1] = float(i) * 0.73f;
+        p.ageSeedAlphaDens[2] = 0.5f + SmokeTestRand01(rng) * 0.5f;
+        p.ageSeedAlphaDens[3] = 0.8f + SmokeTestRand01(rng) * 1.5f;
+        p.packedColor = palette[i % 2u];
+    }
+    VerifyCompactionParity("dense-2048", densePuffs);
+
+    // Case 3: Small puffs mixed with large-radius outliers (overflow + huge-query-small paths).
+    std::vector<qray::VolumetricSmokePuff> outlierPuffs = densePuffs;
+    for (uint32_t i = 0u; i < 64u; i++)
+    {
+        auto &p = outlierPuffs[i * 31u];
+        p.centerRadius[3] = 12.0f + SmokeTestRand01(rng) * 35.0f;
+        p.centerRadius[0] = (SmokeTestRand01(rng) - 0.5f) * 2.0f;
+        p.centerRadius[1] = (SmokeTestRand01(rng) - 0.5f) * 2.0f;
+        p.centerRadius[2] = (SmokeTestRand01(rng) - 0.5f) * 2.0f;
+        p.ageSeedAlphaDens[0] = 0.15f + SmokeTestRand01(rng) * 0.35f;
+    }
+    // Extreme coordinate outlier routing safely to overflow list.
+    outlierPuffs[1u].centerRadius[0] = 1.0e8f;
+    outlierPuffs[2u].centerRadius[0] = 1.0e8f + 0.05f;
+    VerifyCompactionParity("large-radius-outliers", outlierPuffs);
+
+    // Case 4: Exact tie-breaking on identical positions, ages, radii, and colors.
+    std::vector<qray::VolumetricSmokePuff> tiedPuffs(128u);
+    for (uint32_t i = 0u; i < 128u; i++)
+    {
+        auto &p = tiedPuffs[i];
+        p.centerRadius[0] = (i & 1u) ? 0.08f : 0.0f;
+        p.centerRadius[1] = 0.0f;
+        p.centerRadius[2] = 0.0f;
+        p.centerRadius[3] = 0.50f;
+        p.ageSeedAlphaDens[0] = 0.25f;
+        p.ageSeedAlphaDens[1] = float(i % 4u);
+        p.ageSeedAlphaDens[2] = 0.8f;
+        p.ageSeedAlphaDens[3] = 1.0f;
+        p.packedColor = 0xFF808080u;
+    }
+    VerifyCompactionParity("exact-ties", tiedPuffs);
+}
+
 }
 
 int main()
@@ -559,6 +821,7 @@ int main()
     TestNonIndexedAndTransformScaling();
     TestFilteringNegativeZeroAndCap();
     TestCompactVolumetricSmokePuffs();
+    TestCompactSpatialHashParity();
     TestVolumetricSmokeCameraFar();
     TestExplicitZeroSmokeParams();
     TestUnderwaterLiquidCloudsContainmentAndLifecycle();

@@ -47,6 +47,10 @@ void EditorMetersTransmittance(QrFloat3D &color);
 // The vertices of an upload, retargeted at a converted copy the caller keeps alive for the call.
 void EditorMetersGeometry(QrGeometryUploadInfo &upload, std::vector<QrVertex> &scratch);
 
+// Converts a geometry upload to meters by scaling upload.transform in place without copying or
+// mutating pVertices. Use for read-only QR_GEOMETRY_TYPE_DYNAMIC meshes.
+void EditorMetersGeometryTransformOnly(QrGeometryUploadInfo &upload);
+
 void EditorMetersSphericalLight(QrSphericalLightUploadInfo &upload);
 void EditorMetersSpotLight(QrSpotLightUploadInfo &upload);
 void EditorMetersAreaLight(QrTexturedAreaLightUploadInfo &upload);
