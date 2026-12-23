@@ -188,7 +188,8 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         : 10.0;
     if (!doesPayloadContainHitInfo(payload))
     {
-        if (fgTMax < globalUniform.rayLength)
+        const bool indoorNoSky = (originCluster > 0u && !q2ClusterSeesSky(originCluster));
+        if (fgTMax < globalUniform.rayLength && indoorNoSky)
         {
             float3 irr = (float3)0.0;
             if (q2SampleLightVolumeOctahedral(origin, rayDir, -rayDir, irr))
@@ -196,7 +197,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
                 return fgSoftClampRadiance(max(irr * (1.0 / M_PI), (float3)0.0), fireflyShoulder);
             }
         }
-        if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
+        if (indoorNoSky)
         {
             return (float3)0.0;
         }
@@ -410,7 +411,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (dot(surfNormal, diffDir) > 0.0 && dot(surfNormalGeom, diffDir) > 0.0)
     {
-        const float fgTMax = (globalUniform.lightVolumeParams.x > 0.0)
+        const bool fgIndoorCapped = (globalUniform.lightVolumeParams.x > 0.0) &&
+                                    (cluster > 0u) && !q2ClusterSeesSky(cluster);
+        const float fgTMax = fgIndoorCapped
             ? min(globalUniform.rayLength, 24.0)
             : globalUniform.rayLength;
         float hitT = fgTMax;
