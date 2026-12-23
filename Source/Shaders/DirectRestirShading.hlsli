@@ -98,6 +98,15 @@ bool q2DirectUsesSampleSeed(const uint lightIndex)
     return lightType == LIGHT_TYPE_TEXTURED_AREA || lightType == LIGHT_TYPE_DTAL_GROUP;
 }
 
+uint q2DirectEffectiveSeed(const uint lightIndex, const uint sampleSeed16, const uint pixelSeed)
+{
+    if (q2DirectUsesSampleSeed(lightIndex))
+    {
+        return q2RestirExpandSeed16(sampleSeed16);
+    }
+    return pixelSeed;
+}
+
 // The light sample this pixel shades for 'lightIndex' (the sun's disk point for the directional
 // slot). Deterministic per pixel and frame: both dispatches draw the same point.
 LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, const Surface surf,
@@ -113,10 +122,7 @@ LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, 
     }
 
     const ShLightEncoded encoded = lightSources[lightIndex];
-    const uint effectiveSeed =
-        (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA || encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
-            ? q2RestirExpandSeed16(sampleSeed16)
-            : pixelSeed;
+    const uint effectiveSeed = q2DirectEffectiveSeed(lightIndex, sampleSeed16, pixelSeed);
     return sampleLightDirectRis(encoded, surf.position, effectiveSeed, 0u, memberPdf);
 }
 

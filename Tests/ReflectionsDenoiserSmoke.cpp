@@ -590,6 +590,298 @@ void VerifyCpuEnvBrdfAndMatteSpecular()
             "CPU gate: dark matte dielectric energy conserved (total=" + std::to_string(totalDark) + ")");
 }
 
+struct Vec3
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+Vec3 VAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+Vec3 VSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+Vec3 VMul(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+float VDot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 VCross(Vec3 a, Vec3 b)
+{
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+float VLen(Vec3 a) { return std::sqrt(VDot(a, a)); }
+Vec3 VNorm(Vec3 a)
+{
+    const float l = VLen(a);
+    return (l > 1e-12f) ? VMul(a, 1.0f / l) : Vec3{ 0.0f, 0.0f, 1.0f };
+}
+
+float CpuD_GGX(float nm, float alpha)
+{
+    const float a2 = alpha * alpha;
+    const float sin2 = std::max(0.0f, (1.0f - nm) * (1.0f + nm));
+    const float denom = std::max(sin2 + nm * nm * a2, 1e-16f);
+    return a2 / (kPi * denom * denom);
+}
+
+float CpuEvalGgxAlpha(Vec3 n, Vec3 v, Vec3 l, float alphaIn, float f0)
+{
+    const float alpha = std::clamp(alphaIn, 1e-4f, 1.0f);
+    const float nl = std::max(VDot(n, l), 0.0f);
+    const float nv = std::max(VDot(n, v), 0.0f);
+    if (nl <= 0.0f || nv <= 0.0f) return 0.0f;
+    const Vec3 h = VNorm(VAdd(v, l));
+    const float vh = std::clamp(VDot(v, h), 0.0f, 1.0f);
+    const float f = f0 + (1.0f - f0) * std::pow(1.0f - vh, 5.0f);
+    const float d = CpuD_GGX(std::max(VDot(n, h), 0.0f), alpha);
+    const float g2 = 0.5f / std::max((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv), 1e-6f);
+    return f * g2 * d;
+}
+
+float CpuRepPointSphereSpec(Vec3 p, Vec3 n, Vec3 v, Vec3 center, float radius, float roughness, float f0)
+{
+    const Vec3 toCenter = VSub(center, p);
+    const float dCenter = std::max(VLen(toCenter), 1e-4f);
+    const Vec3 refl = VSub(VMul(n, 2.0f * VDot(n, v)), v);
+    const Vec3 c2r = VSub(VMul(refl, VDot(toCenter, refl)), toCenter);
+    const float lenC2r = VLen(c2r);
+    const Vec3 repPt = (lenC2r > 1e-6f)
+        ? VAdd(center, VMul(c2r, std::min(1.0f, radius / lenC2r)))
+        : VSub(center, VMul(refl, radius));
+    const Vec3 l = VNorm(VSub(repPt, p));
+    const float nl = std::max(VDot(n, l), 0.0f);
+    const float alpha = std::max(roughness * roughness, 1e-4f);
+    const float alphaPrime = std::clamp(alpha + radius / (2.0f * std::max(dCenter, radius * 0.5f + 1e-3f)), 0.0f, 1.0f);
+    const float sinT = radius / std::max(radius, dCenter);
+    const float dw = std::min(2.0f * kPi * (1.0f - std::sqrt(std::max(0.0f, 1.0f - sinT * sinT))), 2.0f * kPi);
+    return dw * nl * CpuEvalGgxAlpha(n, v, l, alphaPrime, f0);
+}
+
+std::vector<Vec3> CpuLtcClipZ(const std::vector<Vec3> &src)
+{
+    std::vector<Vec3> dst;
+    const size_t n = src.size();
+    for (size_t i = 0; i < n; i++)
+    {
+        const Vec3 a = src[i];
+        const Vec3 b = src[(i + 1u) % n];
+        const bool aIn = a.z >= 0.0f;
+        const bool bIn = b.z >= 0.0f;
+        if (aIn) dst.push_back(a);
+        if (aIn != bIn)
+        {
+            const float denom = a.z - b.z;
+            const float t = (std::abs(denom) > 1e-12f) ? std::clamp(a.z / denom, 0.0f, 1.0f) : 0.0f;
+            dst.push_back({ a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), 0.0f });
+        }
+    }
+    return dst;
+}
+
+float CpuEvalLtcPolygonFormFactor(Vec3 p, Vec3 n, Vec3 v, float roughness, const std::vector<Vec3> &verts)
+{
+    Vec3 t1 = VSub(v, VMul(n, VDot(v, n)));
+    t1 = (VLen(t1) > 1e-4f) ? VNorm(t1) : Vec3{ 1.0f, 0.0f, 0.0f };
+    const Vec3 t2 = VCross(n, t1);
+
+    std::vector<Vec3> local;
+    local.reserve(verts.size());
+    for (const Vec3 &wv : verts)
+    {
+        const Vec3 rel = VSub(wv, p);
+        local.push_back({ VDot(rel, t1), VDot(rel, t2), VDot(rel, n) });
+    }
+    auto surfClip = CpuLtcClipZ(local);
+    if (surfClip.size() < 3u) return 0.0f;
+
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float nv = std::clamp(VDot(n, v), 0.01f, 1.0f);
+    const float r2 = r * r;
+    const float a = std::max(r2, 1e-4f);
+    const float tiltRough = std::max(0.0f, (r - 0.45f) / 0.55f);
+    const float tiltMask = std::max(0.0f, 1.0f - std::pow(tiltRough, 1.8f) * 0.85f);
+    const float tilt = std::clamp((1.0f - r2 * r2) * (1.0f - 0.18f * (1.0f - nv) * (1.0f - nv)) * tiltMask, 0.0f, 1.0f);
+    const float phi = std::acos(nv) * tilt;
+    const float cp = std::cos(phi), sp = std::sin(phi);
+    const float sx = std::clamp((2.0f * a) / (1.0f + 0.72f * a), 0.005f, 1.15f);
+    const float syRatio = 0.42f + 0.58f * nv;
+    const float sy = std::clamp(sx * (syRatio + (1.0f - syRatio) * r2), 0.005f, 1.15f);
+
+    std::vector<Vec3> cosVerts;
+    for (const Vec3 &q : surfClip)
+    {
+        cosVerts.push_back(VNorm({ (q.x * cp + q.z * sp) / sx, q.y / sy, -q.x * sp + q.z * cp }));
+    }
+    auto finalClip = CpuLtcClipZ(cosVerts);
+    if (finalClip.size() < 3u) return 0.0f;
+    for (Vec3 &q : finalClip) q = VNorm(q);
+
+    float sumZ = 0.0f;
+    const size_t k = finalClip.size();
+    for (size_t i = 0; i < k; i++)
+    {
+        const Vec3 v1 = finalClip[i];
+        const Vec3 v2 = finalClip[(i + 1u) % k];
+        const float x = std::clamp(VDot(v1, v2), -1.0f, 1.0f);
+        const float y = std::abs(x);
+        const float ca = 0.8543985f + (0.4965155f + 0.0145206f * y) * y;
+        const float cb = 3.4175940f + (4.1616724f + y) * y;
+        const float vv = ca / cb;
+        const float ts = (x > 0.0f) ? vv : (0.5f / std::sqrt(std::max(1.0f - x * x, 1e-7f)) - vv);
+        sumZ += (v1.x * v2.y - v1.y * v2.x) * ts;
+    }
+    return std::isfinite(sumZ) ? std::clamp(std::abs(sumZ), 0.0f, 1.0f) : 0.0f;
+}
+
+bool CpuIntersectRayTriangle(Vec3 orig, Vec3 dir, Vec3 v0, Vec3 v1, Vec3 v2, float maxT, float &outT)
+{
+    const Vec3 e1 = VSub(v1, v0);
+    const Vec3 e2 = VSub(v2, v0);
+    const Vec3 pvec = VCross(dir, e2);
+    const float det = VDot(e1, pvec);
+    if (std::abs(det) < 1e-10f) return false;
+    const float invDet = 1.0f / det;
+    const Vec3 tvec = VSub(orig, v0);
+    const float u = VDot(tvec, pvec) * invDet;
+    if (u < 0.0f || u > 1.0f) return false;
+    const Vec3 qvec = VCross(tvec, e1);
+    const float v = VDot(dir, qvec) * invDet;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    const float t = VDot(e2, qvec) * invDet;
+    if (t <= 0.01f || t > maxT) return false;
+    outT = t;
+    return true;
+}
+
+bool CpuIntersectRayQuad(Vec3 orig, Vec3 dir, Vec3 A, Vec3 B, Vec3 C, Vec3 normal,
+                         const std::array<std::array<float, 2>, 4> &uvs, float maxT, float &outT)
+{
+    const float denom = VDot(normal, dir);
+    if (!(denom < -1e-6f)) return false;
+    const float t = VDot(VSub(C, orig), normal) / denom;
+    if (t <= 0.01f || t > maxT) return false;
+    const Vec3 rel = VSub(VAdd(orig, VMul(dir, t)), C);
+    const float a11 = VDot(A, A), a12 = VDot(A, B), a22 = VDot(B, B);
+    const float det = a11 * a22 - a12 * a12;
+    if (!(std::abs(det) > 1e-12f)) return false;
+    const float b1 = VDot(A, rel), b2 = VDot(B, rel);
+    const float u = (b1 * a22 - b2 * a12) / det;
+    const float v = (b2 * a11 - b1 * a12) / det;
+    float sign = 0.0f;
+    for (size_t i = 0; i < 4u; i++)
+    {
+        const auto a = uvs[i];
+        const auto b = uvs[(i + 1u) % 4u];
+        const float cross = (b[0] - a[0]) * (v - a[1]) - (b[1] - a[1]) * (u - a[0]);
+        if (cross != 0.0f)
+        {
+            if (sign == 0.0f) sign = cross > 0.0f ? 1.0f : -1.0f;
+            else if (cross * sign < 0.0f) return false;
+        }
+    }
+    outT = t;
+    return true;
+}
+
+float CpuRegularizeDemodSpec(float lum, float roughness)
+{
+    if (!std::isfinite(lum) || lum <= 0.0f) return 0.0f;
+    const float t = std::clamp((roughness - 0.05f) / 0.40f, 0.0f, 1.0f);
+    const float roughT = t * t * (3.0f - 2.0f * t);
+    if (roughT <= 0.0f) return std::min(lum, 32768.0f);
+    const float cap = 64.0f + (32.0f - 64.0f) * roughT;
+    if (lum <= cap) return lum;
+    const float excess = lum - cap;
+    return cap + (excess * cap) / (excess + cap * 2.0f);
+}
+
+float CpuGetBounceLod(float roughness, float viewDist, float hitDist, float screenWidth)
+{
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float alpha = r * r;
+    const float pixelScale = std::max(3840.0f / std::max(screenWidth, 1.0f), 1.0f);
+    const float coneWidth = ((viewDist + hitDist) * 0.10f + hitDist * alpha * 16.0f + viewDist * alpha * 2.0f) * pixelScale;
+    return std::max(0.0f, std::log2(std::max(coneWidth, 1.0f)));
+}
+
+void VerifyCpuAnalyticDirectSpecAndMirrorDtal()
+{
+    const Vec3 p{ 0.0f, 0.0f, 0.0f }, n{ 0.0f, 0.0f, 1.0f }, v{ 0.0f, 0.0f, 1.0f };
+
+    // 1. Representative-Point GGX across r = 0.026..0.85: smooth, bounded, monotonic.
+    const float pk026 = CpuRepPointSphereSpec(p, n, v, { 0.0f, 0.0f, 4.0f }, 0.5f, 0.026f, 0.04f);
+    Require(pk026 > 0.032f && pk026 <= 0.042f,
+            "CPU gate: rep-point sphere seamless at r=0.026 (pk=" + std::to_string(pk026) + ")");
+    float prevSp = 1e9f;
+    for (float r : { 0.20f, 0.45f, 0.65f, 0.85f })
+    {
+        const float sp = CpuRepPointSphereSpec(p, n, v, { 0.0f, 0.0f, 4.0f }, 0.5f, r, 0.04f);
+        Require(std::isfinite(sp) && sp > 0.0f && sp < prevSp && sp <= 0.045f,
+                "CPU gate: rep-point sphere monotonic/bounded at r=" + std::to_string(r));
+        prevSp = sp;
+    }
+
+    // 2. Closed-form LTC: full hemisphere == 1, clipped/behind == 0, matte panels accurate.
+    const float fullHemi = CpuEvalLtcPolygonFormFactor(
+        p, n, v, 1.0f, { { -1e4f, -1e4f, 1.0f }, { 1e4f, -1e4f, 1.0f }, { 1e4f, 1e4f, 1.0f }, { -1e4f, 1e4f, 1.0f } });
+    Require(std::abs(fullHemi - 1.0f) < 1e-3f, "CPU gate: LTC full hemisphere form factor == 1");
+    const float below = CpuEvalLtcPolygonFormFactor(
+        p, n, v, 0.6f, { { -1.0f, -1.0f, -2.0f }, { 1.0f, -1.0f, -2.0f }, { 1.0f, 1.0f, -2.0f }, { -1.0f, 1.0f, -2.0f } });
+    Require(below == 0.0f, "CPU gate: LTC below horizon == 0");
+    const std::vector<Vec3> panel = { { -1.0f, -1.0f, 2.0f }, { 1.0f, -1.0f, 2.0f }, { 1.0f, 1.0f, 2.0f }, { -1.0f, 1.0f, 2.0f } };
+    const std::vector<Vec3> horizonQuad = { { -1.0f, -1.0f, -0.5f }, { 1.0f, -1.0f, -0.5f }, { 1.0f, 1.0f, 1.5f }, { -1.0f, 1.0f, 1.5f } };
+    const float clippedFf = CpuEvalLtcPolygonFormFactor(p, n, { 0.0f, 0.0f, 1.0f }, 0.7f, horizonQuad);
+    Require(std::isfinite(clippedFf) && clippedFf > 0.1f && clippedFf < 1.0f,
+            "CPU gate: LTC horizon-clipped polygon finite and bounded");
+    for (float r : { 0.20f, 0.40f, 0.60f, 0.85f })
+    {
+        const float ff = CpuEvalLtcPolygonFormFactor(p, n, v, r, panel);
+        Require(std::isfinite(ff) && ff > 0.15f && ff <= 1.0f,
+                "CPU gate: LTC overhead panel form factor valid at r=" + std::to_string(r));
+    }
+
+    // 3. Relaxed q2RegularizeDemodulatedSpecular cap (64 at r=0.05, 32 at r>=0.45).
+    Require(std::abs(CpuRegularizeDemodSpec(64.0f, 0.05f) - 64.0f) < 1e-4f, "CPU gate: reg cap 64 at r=0.05");
+    Require(std::abs(CpuRegularizeDemodSpec(30.0f, 0.50f) - 30.0f) < 1e-4f, "CPU gate: reg keeps 30 at r=0.50");
+    Require(std::abs(CpuRegularizeDemodSpec(32.0f, 0.85f) - 32.0f) < 1e-4f, "CPU gate: reg keeps 32 at r=0.85");
+    const float regSpike = CpuRegularizeDemodSpec(10000.0f, 0.60f);
+    Require(regSpike > 32.0f && regSpike < 64.0f, "CPU gate: reg clamps extreme fireflies");
+    Require(CpuRegularizeDemodSpec(std::numeric_limits<float>::quiet_NaN(), 0.60f) == 0.0f, "CPU gate: reg maps NaN to 0");
+
+    // 4. getBounceLOD smooth cone footprint (no +10 cliff at r=0.06).
+    const float lod02 = CpuGetBounceLod(0.02f, 3.0f, 3.0f, 1920.0f);
+    const float lod06 = CpuGetBounceLod(0.06f, 3.0f, 3.0f, 1920.0f);
+    const float lodNear = CpuGetBounceLod(0.85f, 1.0f, 0.5f, 1920.0f);
+    const float lodFar = CpuGetBounceLod(0.85f, 10.0f, 10.0f, 1920.0f);
+    Require((lod06 - lod02) >= 0.0f && (lod06 - lod02) < 0.8f && lodFar > lodNear + 3.0f,
+            "CPU gate: getBounceLOD removes r=0.06 cliff and scales smoothly with distance/roughness");
+
+    // 5. Sub-pixel LEADR variance expansion for nrmFootprint <= 1.0.
+    auto evalLeadr = [](float rough, float footprint, float slopeVar) {
+        const float t = std::clamp((footprint - 0.25f) / 0.75f, 0.0f, 1.0f);
+        const float regGain = 0.025f * (t * t * (3.0f - 2.0f * t)) + 0.08f * std::clamp((footprint - 1.0f) * 0.5f, 0.0f, 1.0f);
+        if (regGain <= 0.0f || slopeVar <= 0.0f) return rough;
+        const float alpha0 = rough * rough;
+        const float alphaReg = std::sqrt(std::clamp(alpha0 * alpha0 + regGain * slopeVar, 0.0f, 1.0f));
+        return std::clamp(std::max(rough, std::sqrt(alphaReg)), 0.005f, 1.0f);
+    };
+    Require(std::abs(evalLeadr(0.10f, 0.8f, 0.0f) - 0.10f) < 1e-6f, "CPU gate: LEADR leaves flat normal untouched");
+    Require(evalLeadr(0.10f, 0.8f, 0.25f) > 0.18f, "CPU gate: LEADR expands rough at sub-pixel footprint with variance");
+
+    // 6. Analytic mirror intersection for triangle and textured area / DTAL quad.
+    float hitT = 0.0f;
+    const Vec3 mirrorDir{ 0.0f, 0.0f, 1.0f };
+    Require(CpuIntersectRayTriangle(p, mirrorDir, { -1.0f, -1.0f, 3.0f }, { 2.0f, -1.0f, 3.0f }, { 0.0f, 2.0f, 3.0f }, 100.0f, hitT) &&
+                std::abs(hitT - 3.0f) < 1e-4f,
+            "CPU gate: mirror hits triangle light at exact t=3");
+    Require(!CpuIntersectRayTriangle(p, mirrorDir, { 2.0f, 2.0f, 3.0f }, { 3.0f, 2.0f, 3.0f }, { 2.0f, 3.0f, 3.0f }, 100.0f, hitT),
+            "CPU gate: mirror misses off-axis triangle");
+    const std::array<std::array<float, 2>, 4> quadUvs = {{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } }};
+    Require(CpuIntersectRayQuad(p, mirrorDir, { 2.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { -1.0f, -0.5f, 4.0f },
+                                { 0.0f, 0.0f, -1.0f }, quadUvs, 100.0f, hitT) &&
+                std::abs(hitT - 4.0f) < 1e-4f,
+            "CPU gate: mirror hits front-facing DTAL/area quad at exact t=4");
+    Require(!CpuIntersectRayQuad(p, mirrorDir, { 2.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { -1.0f, -0.5f, 4.0f },
+                                 { 0.0f, 0.0f, 1.0f }, quadUvs, 100.0f, hitT),
+            "CPU gate: mirror ignores back-facing DTAL/area quad");
+}
+
 void RunCpuMathGates()
 {
     VerifyCpuAtrousImpulse();
@@ -597,7 +889,8 @@ void RunCpuMathGates()
     VerifyCpuBrdfWeights();
     VerifyCpuGradientMask();
     VerifyCpuEnvBrdfAndMatteSpecular();
-    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds, EnvBRDF matte OK\n";
+    VerifyCpuAnalyticDirectSpecAndMirrorDtal();
+    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds, EnvBRDF matte, LTC/rep-point/mirror DTAL OK\n";
 }
 
 // --- Format & Readback Helpers ---
@@ -2184,6 +2477,208 @@ void VerifyMatteDielectricWave3Composite(const SynthHarness &h, const std::files
               << " cliffRatio=" << cliffRatio << ")\n";
 }
 
+void PopulateAnalyticMatteDirectBands(
+    nvrhi::ICommandList *cmd,
+    const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs,
+    uint32_t w,
+    uint32_t h,
+    const std::array<float, 4> &roughs,
+    const std::array<float, 4> &demodSpecs)
+{
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
+    }
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
+
+    const size_t count = size_t(w) * h;
+    std::vector<uint16_t> albedoBuf(count * 4u, 0u);
+    std::vector<uint8_t> mrBuf(count * 2u, 0u);
+    std::vector<uint16_t> viewDirBuf(count * 4u, 0u);
+    std::vector<float> depthBuf(count, 3.0f);
+    std::vector<uint32_t> pingSpecBuf(count, 0u);
+
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const uint32_t band = y / 32u;
+        const float rough = roughs[band];
+        const float dSpec = demodSpecs[band];
+        const float scaledSpec = dSpec * 32.0f; // Q2_STORAGE_SCALE_SPEC
+        const uint32_t pSpec = CpuPackRGBE(scaledSpec, scaledSpec, scaledSpec);
+        const float depth = 3.0f + 10.0f * static_cast<float>(band);
+        for (uint32_t x = 0; x < w; x++)
+        {
+            const size_t i = size_t(y) * w + x;
+            albedoBuf[i * 4u + 0u] = FloatToHalf(0.25f);
+            albedoBuf[i * 4u + 1u] = FloatToHalf(0.25f);
+            albedoBuf[i * 4u + 2u] = FloatToHalf(0.25f);
+            mrBuf[i * 2u + 0u] = 0u;
+            mrBuf[i * 2u + 1u] = static_cast<uint8_t>(std::lround(rough * 255.0f));
+            viewDirBuf[i * 4u + 0u] = FloatToHalf(0.0f);
+            viewDirBuf[i * 4u + 2u] = FloatToHalf(-1.0f);
+            viewDirBuf[i * 4u + 3u] = FloatToHalf(3.0f);
+            depthBuf[i] = depth;
+            pingSpecBuf[i] = pSpec;
+        }
+    }
+
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_ALBEDO], 0, 0, albedoBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_METALLIC_ROUGHNESS], 0, 0, mrBuf.data(), w * 2u * sizeof(uint8_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], 0, 0, viewDirBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], 0, 0, depthBuf.data(), w * sizeof(float));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC], 0, 0, pingSpecBuf.data(), w * sizeof(uint32_t));
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        cmd->setTextureState(texs[e.image], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    cmd->commitBarriers();
+}
+
+void VerifyAnalyticMatteDirectSpecModes(const SynthHarness &h, const std::filesystem::path &probeDir)
+{
+    nvrhi::IDevice *device = h.device;
+    constexpr uint32_t w = 64u, hPx = 128u;
+    const std::array<float, 4> roughs = { 0.20f, 0.40f, 0.60f, 0.85f };
+    const Vec3 p{ 0.0f, 0.0f, 0.0f }, n{ 0.0f, 0.0f, 1.0f }, v{ 0.0f, 0.0f, 1.0f };
+    const std::vector<Vec3> panel = { { -1.0f, -1.0f, 2.0f }, { 1.0f, -1.0f, 2.0f }, { 1.0f, 1.0f, 2.0f }, { -1.0f, 1.0f, 2.0f } };
+
+    // Bright area panel (L_e = 24.0) feeds realistic analytic demodulated direct specular.
+    std::array<float, 4> demodSpecs{};
+    for (size_t b = 0; b < 4u; b++)
+    {
+        const float ff = CpuEvalLtcPolygonFormFactor(p, n, v, roughs[b], panel);
+        const float specRadiosity = 24.0f * ff * CpuEvalEnvBrdf(0.04f, roughs[b], 1.0f);
+        demodSpecs[b] = CpuRegularizeDemodSpec(specRadiosity / 0.04f, roughs[b]);
+    }
+    Require(demodSpecs[0] > 10.0f && demodSpecs[0] > demodSpecs[3],
+            "analytic LTC demodulated specular preserves bright highlight above old 7.5 cap");
+
+    const auto texs = CreateHighResAtrousTextures(device, w, hPx);
+    auto guLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+    nvrhi::BufferDesc cbuf;
+    cbuf.isConstantBuffer = true;
+    cbuf.byteSize = sizeof(ShGlobalUniform);
+    cbuf.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    cbuf.keepInitialState = true;
+    auto guBuf = device->createBuffer(cbuf);
+    nvrhi::BindingSetDesc guDesc;
+    guDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, guBuf));
+    auto guSet = device->createBindingSet(guDesc, guLayout);
+
+    nvrhi::BindingLayoutDesc ldesc;
+    ldesc.visibility = nvrhi::ShaderType::Compute;
+    ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                .setShaderResourceOffset(0).setUnorderedAccessViewOffset(0)
+                                .setConstantBufferOffset(0).setSamplerOffset(0));
+    nvrhi::BindingSetDesc sdesc;
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        const uint32_t slot = e.isUav ? ShFramebuffers_Bindings[e.image] : ShFramebuffers_Sampled_Bindings[e.image];
+        ldesc.addItem(e.isUav ? nvrhi::BindingLayoutItem::Texture_UAV(slot) : nvrhi::BindingLayoutItem::Texture_SRV(slot));
+        sdesc.addItem(e.isUav ? nvrhi::BindingSetItem::Texture_UAV(slot, texs[e.image])
+                              : nvrhi::BindingSetItem::Texture_SRV(slot, texs[e.image]));
+    }
+    auto fbLayout = device->createBindingLayout(ldesc);
+    auto fbSet = device->createBindingSet(sdesc, fbLayout);
+    auto baseShader = rhi::loadShader(device, (probeDir / "CmQ2Atrous.comp.spv").string(),
+                                      nvrhi::ShaderType::Compute, "CmQ2Atrous");
+
+    static constexpr FramebufferImageIndex kWrites[3][3] = {
+        { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+    };
+
+    struct ModeCase { const char *name; float fixedAlbedo; bool sdr; };
+    const std::array<ModeCase, 4> cases = {{
+        { "textured-HDR", 0.0f, false },
+        { "textured-SDR", 0.0f, true },
+        { "grey-HDR", 0.5f, false },
+        { "grey-SDR", 0.5f, true },
+    }};
+
+    for (const ModeCase &mc : cases)
+    {
+        auto cmd = device->createCommandList();
+        cmd->open();
+        PopulateAnalyticMatteDirectBands(cmd, texs, w, hPx, roughs, demodSpecs);
+        ShGlobalUniform gu{};
+        gu.renderWidth = static_cast<float>(w);
+        gu.renderHeight = static_cast<float>(hPx);
+        gu.rayLength = 1000.0f;
+        gu.fltEnable[0] = 1.0f;
+        gu.finalGatherParams[0] = 1u;
+        gu.fixedAlbedo[0] = mc.fixedAlbedo;
+        if (mc.sdr)
+        {
+            gu.sdrLightingParams[0] = 22.0f;
+            gu.sdrLightingParams[1] = 0.25f;
+            gu.sdrLightingParams[2] = 4.0f;
+            gu.sdrLightingParams[3] = 0.0f;
+        }
+        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+
+        const uint32_t gx = (w + 15u) / 16u, gy = (hPx + 15u) / 16u;
+        for (uint32_t iter = 0; iter < 4; iter++)
+        {
+            const auto spec = nvrhi::ShaderSpecialization::UInt32(0, iter);
+            auto sh = device->createShaderSpecialization(baseShader, &spec, 1);
+            nvrhi::ComputePipelineDesc pdesc;
+            pdesc.CS = sh;
+            pdesc.addBindingLayout(fbLayout);
+            pdesc.addBindingLayout(guLayout);
+            pdesc.addBindingLayout(h.giDummyLayout);
+            pdesc.addBindingLayout(h.waterCausticsDummyLayout);
+            auto pipe = device->createComputePipeline(pdesc);
+            nvrhi::ComputeState state;
+            state.setPipeline(pipe);
+            state.addBindingSet(fbSet);
+            state.addBindingSet(guSet);
+            state.addBindingSet(h.giDummySet);
+            state.addBindingSet(h.waterCausticsDummySet);
+            cmd->setComputeState(state);
+            cmd->dispatch(gx, gy, 1);
+            if (iter < 3u)
+            {
+                RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
+                    texs[kWrites[iter][0]], texs[kWrites[iter][1]], texs[kWrites[iter][2]] });
+            }
+        }
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), std::string("analytic matte direct spec dispatch ") + mc.name);
+
+        const auto out = ReadFloatTexture(device, texs[FB_IMAGE_INDEX_Q2_COLOR], 4);
+        std::array<double, 4> bandLums{};
+        for (uint32_t b = 0; b < 4u; b++)
+        {
+            double sum = 0.0;
+            uint32_t cnt = 0;
+            for (uint32_t y = b * 32u + 8u; y < b * 32u + 24u; y++)
+            {
+                for (uint32_t x = 8u; x < 24u; x++)
+                {
+                    const size_t idx = (size_t(y) * w + x) * 4u;
+                    Require(std::isfinite(out[idx]) && std::isfinite(out[idx + 1]) && std::isfinite(out[idx + 2]),
+                            std::string("finite analytic matte output ") + mc.name);
+                    sum += Luminance(out[idx], out[idx + 1], out[idx + 2]);
+                    cnt++;
+                }
+            }
+            bandLums[b] = sum / std::max(cnt, 1u);
+            const double expected = std::min(double(demodSpecs[b]) * 0.04, mc.sdr ? 1.0 : 10.0);
+            Require(bandLums[b] > 0.04 && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
+                    std::string("analytic matte energy bounds ") + mc.name + " b=" + std::to_string(b) +
+                        " lum=" + std::to_string(bandLums[b]));
+        }
+        Require(bandLums[0] > bandLums[3], std::string("analytic matte r=0.20 brighter than r=0.85 ") + mc.name);
+        std::cout << "  GPU analytic matte (" << mc.name << "): r0.20=" << bandLums[0]
+                  << " r0.40=" << bandLums[1] << " r0.60=" << bandLums[2] << " r0.85=" << bandLums[3] << "\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2207,6 +2702,7 @@ int main(int argc, char **argv)
             VerifyPrepareFinalAndProbes(harness);
             VerifyHighResAtrousNoRinging(harness, argv[2]);
             VerifyMatteDielectricWave3Composite(harness, argv[2]);
+            VerifyAnalyticMatteDirectSpecModes(harness, argv[2]);
             Require(device->waitForIdle(), "final waitForIdle");
         }
         Require(gpu.errors.load() == 0, "zero Vulkan validation errors");

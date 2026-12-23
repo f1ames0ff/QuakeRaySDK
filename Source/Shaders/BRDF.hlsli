@@ -214,7 +214,7 @@ float3 q2RegularizeDemodulatedSpecular(const float3 demodSpec, float roughness)
     {
         return min(demodSpec, (float3)32768.0);
     }
-    const float cap = lerp(48.0, 7.5, roughT);
+    const float cap = lerp(64.0, 32.0, roughT);
     if (lum <= cap)
     {
         return demodSpec;

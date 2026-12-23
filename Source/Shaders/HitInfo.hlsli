@@ -190,20 +190,12 @@ void getCompactHitSurfaceBasic(
 #if defined(HITINFO_INL_PRIM)
 float getBounceLOD(float roughness, float viewDist, float hitDist, float screenWidth, float bounceMipBias)
 {
-    const float range = 300.0 * pow((1.0 - roughness) * 0.9 + 0.1, 4.0);
-
-    float2 f = float2(viewDist, hitDist);
-    f = clamp(f / range, (float2)0.0, (float2)1.0);
-    f = sqrt(f);
-
-    float mip = max(log2(3840.0 / screenWidth), 0.0);
-
-    mip += f.x * 10.0;
-    mip += f.y * 10.0;
-
-    const float diffuseRoughMip = mip + bounceMipBias;
-    const float mirrorMip = max(0.0, log2(max((viewDist + hitDist) * 0.10, 1.0)));
-    return lerp(mirrorMip + bounceMipBias, diffuseRoughMip, smoothstep(0.02, 0.06, roughness));
+    const float alpha = square(saturate(roughness));
+    const float pixelScale = max(3840.0 / max(screenWidth, 1.0), 1.0);
+    const float coneWidth = ((viewDist + hitDist) * 0.10 +
+                             hitDist * alpha * 16.0 +
+                             viewDist * alpha * 2.0) * pixelScale;
+    return max(0.0, log2(max(coneWidth, 1.0)) + bounceMipBias);
 }
 #endif
 
@@ -996,15 +988,17 @@ ShHitInfo getHitInfoBounce(
             || h.roughness < globalUniform.minRoughness;
         if (!skipNormalRoughReg && globalUniform.normalMapStrength > 0.0 && (any(dTdx[0] != 0.0) || any(dTdy[0] != 0.0)))
         {
-            // Toksvig/LEADR bump-to-roughness regularization: apply only when normal texels are
-            // minified below pixel resolution so resolved close-up bump details keep crisp gloss.
+            // Toksvig/LEADR bump-to-roughness regularization: also cover nrmFootprint <= 1.0
+            // (above close-up magnification) where normal variance is non-zero so sub-pixel edges
+            // stay alias-free while smooth close-up normals keep crisp gloss.
             const uint nrmTex = tr.materials[0][MATERIAL_NORMAL_INDEX];
             const int2 nrmSize = getTextureSize(nrmTex, 0);
             const float2 nrmPxX = dTdx[0] * (float2)nrmSize;
             const float2 nrmPxY = dTdy[0] * (float2)nrmSize;
             const float nrmFootprint = sqrt(max(dot(nrmPxX, nrmPxX), dot(nrmPxY, nrmPxY)));
             const float nrmSubpixel = saturate((nrmFootprint - 1.0) * 0.5);
-            if (nrmSubpixel > 0.0)
+            const float regGain = 0.025 * smoothstep(0.25, 1.0, nrmFootprint) + 0.08 * nrmSubpixel;
+            if (regGain > 0.0)
             {
                 const float2 nrmFine0 = nrm.xy;
                 const float2 nrmFineDx = (getTextureSampleGrad(nrmTex, texCoords[0] + dTdx[0], dTdx[0], dTdy[0]).xy * 255.0 - 128.0) / 127.0;
@@ -1014,10 +1008,12 @@ ShHitInfo getHitInfoBounce(
                 const float toksvigStrength = min(globalUniform.normalMapStrength, 1.5);
                 const float slopeVar = square(toksvigStrength) *
                                        0.25 * (dot(diffDx, diffDx) + dot(diffDy, diffDy));
-                const float regGain = 0.08 * nrmSubpixel;
-                const float alpha0 = square(h.roughness);
-                const float alphaReg = sqrt(clamp(square(alpha0) + regGain * slopeVar, 0.0, 1.0));
-                h.roughness = clamp(max(h.roughness, sqrt(alphaReg)), MIN_GGX_ROUGHNESS, 1.0);
+                if (slopeVar > 0.0)
+                {
+                    const float alpha0 = square(h.roughness);
+                    const float alphaReg = sqrt(clamp(square(alpha0) + regGain * slopeVar, 0.0, 1.0));
+                    h.roughness = clamp(max(h.roughness, sqrt(alphaReg)), MIN_GGX_ROUGHNESS, 1.0);
+                }
             }
         }
     #endif
