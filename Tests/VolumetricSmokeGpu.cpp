@@ -1789,21 +1789,21 @@ void TestShadowMapStaticCache(const SmokeTestEnv &baseEnv, const char *pShaderDi
     Require(shadowPass.Create(baseEnv.dev, engineShaderDir.c_str(), nullptr), "create RhiShadowMapPass");
 
     // Two opposite-winding triangles at z = 0 around origin so front-face culling keeps one at ~0.5 depth.
-    std::array<QrVertex, 6> verts{};
+    std::array<qray::ShVertex, 6> verts{};
     const float coords[6][3] = {
         { -5.0f, -5.0f, 0.0f }, {  6.0f, -5.0f, 0.0f }, { -5.0f,  6.0f, 0.0f },
         { -5.0f, -5.0f, 0.0f }, { -5.0f,  6.0f, 0.0f }, {  6.0f, -5.0f, 0.0f },
     };
     for (size_t i = 0; i < 6; i++)
     {
-        verts[i].position[0] = coords[i][0];
-        verts[i].position[1] = coords[i][1];
-        verts[i].position[2] = coords[i][2];
+        verts[i].posX = coords[i][0];
+        verts[i].posY = coords[i][1];
+        verts[i].posZ = coords[i][2];
     }
     const std::array<uint32_t, 6> indices = { 0u, 1u, 2u, 3u, 4u, 5u };
 
     nvrhi::BufferDesc vbDesc;
-    vbDesc.byteSize = uint64_t(verts.size() * sizeof(QrVertex));
+    vbDesc.byteSize = uint64_t(verts.size() * sizeof(qray::ShVertex));
     vbDesc.isVertexBuffer = true;
     vbDesc.initialState = nvrhi::ResourceStates::CopyDest;
     vbDesc.keepInitialState = true;
@@ -2663,9 +2663,7 @@ void BuildHalfResDepthAndSurfBuffers(std::vector<float> &depthBuf, std::vector<f
     {
         for (uint32_t x = 0u; x < kW; x++)
         {
-            const uint32_t isOdd = (x + (y % 2u)) % 2u;
-            const uint32_t cbX = isOdd * (kW / 2u) + (x / 2u);
-            const size_t cbIdx = size_t(y) * kW + cbX;
+            const size_t cbIdx = size_t(y) * kW + x;
             const bool isWeapon = (x >= kWeaponX0 && x < kWeaponX1 && y >= kWeaponY0 && y < kWeaponY1);
             const float zVal = isWeapon ? 0.25f : 8.0f;
             depthBuf[cbIdx] = zVal;
@@ -2943,9 +2941,7 @@ void TestBilateralAccumWallSilhouette(const SmokeTestEnv &baseEnv, const char *p
     {
         for (uint32_t x = 0u; x < kW; x++)
         {
-            const uint32_t isOdd = (x + (y % 2u)) % 2u;
-            const uint32_t cbX = isOdd * (kW / 2u) + (x / 2u);
-            const size_t cbIdx = size_t(y) * kW + cbX;
+            const size_t cbIdx = size_t(y) * kW + x;
             const float zVal = (x < kW / 2u) ? 3.0f : 20.0f;
             depthBuf[cbIdx] = zVal;
             surfBuf[cbIdx * 4u + 2u] = -zVal;

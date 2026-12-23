@@ -2115,8 +2115,7 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
 
 uint32_t CheckerboardIndex(uint32_t x, uint32_t y, uint32_t width)
 {
-    const uint32_t isOdd = (x + (y % 2u)) % 2u;
-    return y * width + isOdd * (width / 2u) + (x / 2u);
+    return y * width + x;
 }
 
 struct TestCameraTransforms
@@ -3675,13 +3674,15 @@ public:
         cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(glassTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
-        cmd->writeTexture(q2ColorTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(q2ColorTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
         cmd->writeTexture(screenEmisRtTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
+        const uint32_t zeroArgs[4] = {};
+        cmd->writeBuffer(indirectBuf, zeroArgs, sizeof(zeroArgs));
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
 
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
-        state.addBindingSet(fbSet).addBindingSet(guSet);
+        state.addBindingSet(fbSet).addBindingSet(guSet).addBindingSet(indirectSet);
         cmd->setComputeState(state);
         cmd->dispatch(W / 16u, H / 16u);
         cmd->close();
@@ -3714,6 +3715,15 @@ private:
         gd.keepInitialState = true;
         guBuf = device->createBuffer(gd);
         Require(guBuf != nullptr, "create PrepareHdr uniform buffer");
+
+        nvrhi::BufferDesc id;
+        id.byteSize = 16u;
+        id.structStride = 4u;
+        id.canHaveUAVs = true;
+        id.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        id.keepInitialState = true;
+        indirectBuf = device->createBuffer(id);
+        Require(indirectBuf != nullptr, "create PrepareHdr indirect buffer");
 
         finalTex = MakeTex(FB_IMAGE_INDEX_FINAL);
         bloomInputTex = MakeTex(FB_IMAGE_INDEX_BLOOM_INPUT);
@@ -3761,14 +3771,18 @@ private:
         guLayout = Layout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
         guSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
             nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
-        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout });
+        indirectLayout = Layout(device, { nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0) });
+        indirectSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::StructuredBuffer_UAV(0, indirectBuf)), indirectLayout);
+        Require(indirectLayout != nullptr && indirectSet != nullptr, "create PrepareHdr indirect set");
+        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout, indirectLayout });
     }
 
     nvrhi::IDevice *device;
-    nvrhi::BindingLayoutHandle fbLayout, guLayout;
-    nvrhi::BindingSetHandle fbSet, guSet;
+    nvrhi::BindingLayoutHandle fbLayout, guLayout, indirectLayout;
+    nvrhi::BindingSetHandle fbSet, guSet, indirectSet;
     nvrhi::ComputePipelineHandle pipeline;
-    nvrhi::BufferHandle guBuf;
+    nvrhi::BufferHandle guBuf, indirectBuf;
     nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
     nvrhi::TextureHandle q2ColorTex, screenEmisRtTex;
 };
@@ -4128,9 +4142,7 @@ struct EffectUnderwaterUniform
 
 size_t UnderwaterCbIndex(uint32_t x, uint32_t y, uint32_t w)
 {
-    const uint32_t isOdd = ((x + (y & 1u)) & 1u);
-    const uint32_t cbX = isOdd * (w / 2u) + (x / 2u);
-    return size_t(y) * w + cbX;
+    return size_t(y) * w + x;
 }
 
 struct UnderwaterFbInputs

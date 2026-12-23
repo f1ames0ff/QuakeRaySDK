@@ -32,9 +32,9 @@ void causticsAccumBilateralTap(const int hx,
                                const int hy,
                                const float spatialWeight,
                                const uint halfFieldOrigin,
-                               const uint fieldStart,
-                               const uint fieldEnd,
-                               const uint fullH,
+                               const uint xOffset,
+                               const uint lastParityX,
+                               const uint lastEvenY,
                                const float3 centerPos,
                                const float3 centerNormal,
                                const float invSigmaPlane,
@@ -47,8 +47,8 @@ void causticsAccumBilateralTap(const int hx,
     }
 
     const int2 tapFull = int2(
-        int(min(fieldStart + uint(hx) * 2u, fieldEnd - 1u)),
-        int(min(uint(hy) * 2u, fullH - 1u)));
+        int(min(uint(hx) * 4u + xOffset, lastParityX)),
+        int(min(uint(hy) * 2u, lastEvenY)));
 
     if (g_causticsIsSky.Load(int3(tapFull, 0)).r != 0u)
     {
@@ -120,19 +120,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const bool isOddField = (fullPix.x >= sep);
-    const uint fieldStart = isOddField ? sep : 0u;
-    const uint fieldEnd = isOddField ? fullW : sep;
-    const uint fieldHalfCount = (fieldEnd > fieldStart) ? ((fieldEnd - fieldStart + 1u) / 2u) : 0u;
-    if (fieldHalfCount == 0u)
-    {
-        g_outWaterCaustics[ipos] = (float4)0.0;
-        return;
-    }
-
-    const uint fieldFx = fullPix.x - fieldStart;
+    const bool isOddField = (((fullPix.x + fullPix.y) & 1u) != 0u);
+    const uint xOffset = isOddField ? 1u : 0u;
+    const uint lastParityX = (fullW > xOffset) ? (fullW - 1u - (((fullW - 1u) ^ xOffset) & 1u)) : 0u;
+    const uint lastEvenY = (fullH - 1u) & ~1u;
     const uint halfFieldOrigin = isOddField ? halfSep : 0u;
-    const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
+    const int maxHx = int(halfSep) - 1;
     const int maxHy = int(halfH) - 1;
 
     const float3 centerNormal = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
@@ -141,7 +134,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float sigmaPlane = max(0.08 * unitScale, 0.032 * eyeDist);
     const float invSigmaPlane = 1.0 / max(sigmaPlane, 1e-4);
 
-    const float u = float(fieldFx) * 0.5;
+    const float u = max(float(fullPix.x) - float(xOffset), 0.0) * 0.25;
     const float v = float(fullPix.y) * 0.5;
     const int cx = clamp(int(round(u)), 0, maxHx);
     const int cy = clamp(int(round(v)), 0, maxHy);
@@ -169,7 +162,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
             const float2 normDiff = float2(float(thx) - u, float(thy) - v) * invStep;
             const float spatialW = exp(-0.62 * dot(normDiff, normDiff));
-            causticsAccumBilateralTap(thx, thy, spatialW, halfFieldOrigin, fieldStart, fieldEnd, fullH,
+            causticsAccumBilateralTap(thx, thy, spatialW, halfFieldOrigin, xOffset, lastParityX, lastEvenY,
                                       centerPos, centerNormal, invSigmaPlane, accumVal, accumW);
         }
     }

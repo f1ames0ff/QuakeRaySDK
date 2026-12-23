@@ -1043,8 +1043,7 @@ void PopulateSurfaceShadowBuffers(std::vector<float> &depthData,
     {
         for (uint32_t cbX = 0u; cbX < 64u; cbX++)
         {
-            const uint32_t isOdd = cbX >= 32u ? 1u : 0u;
-            const uint32_t regX = (cbX - isOdd * 32u) * 2u + ((isOdd + cbY) & 1u);
+            const uint32_t regX = cbX;
             const float u = (float(regX) + 0.5f) / 64.0f;
             const float v = (float(cbY) + 0.5f) / 64.0f;
             const float rx = (2.0f * u - 1.0f) * tanHalf;

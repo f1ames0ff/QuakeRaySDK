@@ -3316,7 +3316,7 @@ bool RhiAccelStructs::EnsureVertexNormalAccumBuffer(uint32_t requiredVerts)
     desc.structStride = sizeof(uint32_t);
     desc.canHaveUAVs = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-    desc.keepInitialState = false;
+    desc.keepInitialState = true;
     desc.debugName = "RHI vertex normal accum";
 
     vertexNormalAccumBuffer = device->createBuffer(desc);

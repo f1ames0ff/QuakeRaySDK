@@ -1016,9 +1016,8 @@ std::vector<float> ReadFloatTexture(nvrhi::IDevice *device, nvrhi::ITexture *tex
 
 void CheckerToFlat(uint32_t cx, uint32_t cy, uint32_t width, uint32_t &fx, uint32_t &fy)
 {
-    const uint32_t halfW = width / 2u;
-    const bool evenField = cx < halfW;
-    fx = evenField ? (cx * 2u + (cy & 1u)) : ((cx - halfW) * 2u + ((cy & 1u) ^ 1u));
+    (void)width;
+    fx = cx;
     fy = cy;
 }
 
@@ -2127,7 +2126,7 @@ void PopulateHighResAtrousScene(nvrhi::ICommandList *cmd,
         if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
     }
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_ALBEDO], nvrhi::AllSubresources, nvrhi::Color(1.f));
-    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], nvrhi::AllSubresources, nvrhi::Color(3.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, -1.f, 3.f));
@@ -2276,7 +2275,7 @@ void PopulateMatteDielectricBands(
     {
         if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
     }
-    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
 
@@ -2489,7 +2488,7 @@ void PopulateAnalyticMatteDirectBands(
     {
         if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
     }
-    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
 

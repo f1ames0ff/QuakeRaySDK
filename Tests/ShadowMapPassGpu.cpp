@@ -16,6 +16,7 @@
 //
 
 #include "VulkanTestContext.h"
+#include "Generated/ShaderCommonC.h"
 #include "RHI/RhiResources.h"
 #include "RHI/RhiShadowMapPass.h"
 
@@ -33,12 +34,12 @@
 namespace
 {
 
-QrVertex MakeVertex(float x, float y, float z)
+qray::ShVertex MakeVertex(float x, float y, float z)
 {
-    QrVertex v = {};
-    v.position[0] = x;
-    v.position[1] = y;
-    v.position[2] = z;
+    qray::ShVertex v = {};
+    v.posX = x;
+    v.posY = y;
+    v.posZ = z;
     return v;
 }
 
@@ -259,7 +260,7 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
     // Static vertices:
     //  [0..2] CCW in framebuffer space -> visible at z = 0.0 (expected depth = 0.5).
     //  [3..5] CW in framebuffer space -> front-face culled (expected background depth = 1.0).
-    const std::array<QrVertex, 6> staticVerts = {
+    const std::array<qray::ShVertex, 6> staticVerts = {
         MakeVertex(0.5f, 0.5f, 0.0f),
         MakeVertex(0.5f, 6.5f, 0.0f),
         MakeVertex(6.5f, 0.5f, 0.0f),
@@ -271,7 +272,7 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
 
     // Dynamic non-indexed triangle translated by (-7, 0, 5) into [-6.5, -0.5] x [0.5, 6.5] at z = 5.0
     // (expected depth = 0.25).
-    const std::array<QrVertex, 3> dynamicVerts = {
+    const std::array<qray::ShVertex, 3> dynamicVerts = {
         MakeVertex(0.5f, 0.5f, 0.0f),
         MakeVertex(0.5f, 6.5f, 0.0f),
         MakeVertex(6.5f, 0.5f, 0.0f),
