@@ -368,6 +368,9 @@ public:
     bool IsStaticBuiltAndGenerationCurrent() const;
 
     bool HasGlassInstances() const { return hasGlassInstances; }
+    bool HasReflRefrGeometry(uint32_t frameIndex) const;
+    bool HasGlassGeometry(uint32_t frameIndex) const;
+    bool HasWaterOrAcidGeometry(uint32_t frameIndex) const;
     bool HasSubsurfaceInstances(uint32_t frameIndex) const;
 
     struct DirtyDynamicAabb
@@ -384,11 +387,13 @@ public:
     // the next BuildTopLevel of the same slot.
     nvrhi::IBuffer *GetParticleProxyBuffer(uint32_t frameIndex) const;
 
+    void SetPendingGpuParticleAabbs(nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount);
     bool AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 nvrhi::IBuffer *pAabbBuffer,
                                                 uint32_t aabbCount);
     bool IsGpuParticleProxyActive(uint32_t frameIndex) const;
+    uint32_t GetIncludedGpuParticleAabbCount(uint32_t frameIndex) const;
 
     void SetSortedShapeReuse(bool enable);
     void SetShapeRefit(bool enable);
@@ -959,13 +964,20 @@ private:
     bool particleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
 
     bool EnsureGpuParticleBlas(uint32_t frameIndex, nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount);
+    void TryAppendPendingGpuParticleInstance(nvrhi::ICommandList *pCommandList,
+                                             uint32_t frameIndex,
+                                             bool disableRayTracedGeometry,
+                                             std::vector<nvrhi::rt::InstanceDesc> &instances);
 
     nvrhi::BufferHandle smokeAabbBuffer[MAX_FRAMES_IN_FLIGHT];
     uint64_t smokeAabbCapacity[MAX_FRAMES_IN_FLIGHT] = {};
     nvrhi::rt::AccelStructHandle smokeBlas[MAX_FRAMES_IN_FLIGHT];
     bool smokeProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::IBuffer *pendingGpuParticleAabbBuffer = nullptr;
+    uint32_t pendingGpuParticleAabbCount = 0u;
     nvrhi::rt::AccelStructHandle gpuParticleBlas[MAX_FRAMES_IN_FLIGHT];
     uint32_t gpuParticleBlasCapacity[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t includedGpuParticleAabbCount[MAX_FRAMES_IN_FLIGHT] = {};
     bool gpuParticleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
     std::vector<nvrhi::rt::InstanceDesc> lastTlasInstances[MAX_FRAMES_IN_FLIGHT];
     bool preparedDynamicReady[MAX_FRAMES_IN_FLIGHT] = {};
@@ -1015,9 +1027,26 @@ private:
     // The instance count of the last BuildTopLevel: filterInstanceCount covers filter-grid
     // instances [0..filterInstanceCount) (uniform offsets & preprocessing), while tlasInstanceCount
     // includes appended DIRECT_GEOM instanced draws.
+    struct SceneFeatureFlags
+    {
+        bool hasReflRefr = false;
+        bool hasGlass = false;
+        bool hasWaterOrAcid = false;
+    };
+
+    void RefreshStaticSceneFeatures(uint32_t frameIndex, bool refreshNonMovable, bool refreshMovable);
+    void UpdateCombinedSceneFeatures(uint32_t frameIndex);
+
     uint32_t filterInstanceCount = 0;
     uint32_t tlasInstanceCount = 0;
     bool hasGlassInstances = false;
+    SceneFeatureFlags staticNonMovableFeatures;
+    SceneFeatureFlags staticMovableFeatures;
+    SceneFeatureFlags dynamicFeatures[MAX_FRAMES_IN_FLIGHT];
+    SceneFeatureFlags instancedFeatures[MAX_FRAMES_IN_FLIGHT];
+    SceneFeatureFlags sceneFeatures[MAX_FRAMES_IN_FLIGHT];
+    uint64_t cachedStaticFeaturesRevision = UINT64_MAX;
+    uint32_t cachedStaticFeaturesGeneration = UINT32_MAX;
 
     void UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords);
 

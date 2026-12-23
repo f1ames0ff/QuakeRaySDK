@@ -399,6 +399,12 @@ public:
     // Create; the set-9 sets are rebuilt over the same buffer pointer. The module-owned placeholder
     // cubes and the set-8 set (over the real render cubemaps after SetRenderCubemaps) do not
     // reference framebuffer images and survive.
+    void ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const Framebuffers *pFramebuffers,
+                                    uint32_t width,
+                                    uint32_t height);
+
     void ReleaseTargets();
 
 private:
@@ -458,6 +464,12 @@ private:
         // Set 10: the tonemapping buffer the set was built over, the same pointer-keyed shape.
         nvrhi::IBuffer *tonemappingBuffer = nullptr;
         nvrhi::BindingSetHandle tonemappingSet;
+
+        // Lightweight wrap used when RtQ2ReflectRefract is skipped so Q2_PARTICLE_LAYER is cleared
+        // once per idle streak without building full pass wraps/sets.
+        nvrhi::TextureHandle particleLayerClearTexture;
+        uint64_t particleLayerClearHandle = 0;
+        bool particleLayerCleared = false;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);

@@ -123,7 +123,10 @@ public:
         float simTime = 0.0f;
         nvrhi::IBuffer *pStaticVertexDataBuffer = nullptr;
         uint32_t activeRing = 0u;
+        bool hasActiveGpuParticleImpulses = true;
     };
+
+    static constexpr uint32_t kActiveWaveFramesOnImpulse = 240u;
 
     RhiLiquidWavePass();
     ~RhiLiquidWavePass();
@@ -141,6 +144,7 @@ public:
     void ConsumeAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
     void ConsumeHostAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
     void ReleaseTargets();
+    bool DidUpdateLastFrame() const { return updatedLastFrame; }
 
     uint32_t GetActiveAtlasIndex() const { return pingPongIndex; }
     nvrhi::IBuffer *GetCountersBuffer() const { return countersBuffer.Get(); }
@@ -183,6 +187,8 @@ private:
     uint32_t simStepSeq = 0u;
     uint32_t lastUploadedStaticGeneration = 0u;
     uint32_t uploadedRestVertexCount = 0u;
+    uint32_t activeWaveFramesRemaining = 0u;
+    bool updatedLastFrame = false;
     LiquidWakeCameraState cameraState = {};
 
     std::vector<QrLiquidWaveImpulseInfo> mergedImpulsesScratch;

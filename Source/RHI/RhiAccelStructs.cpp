@@ -1643,6 +1643,164 @@ bool RhiAccelStructs::BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pComman
     return true;
 }
 
+namespace
+{
+constexpr uint32_t kReflRefrGeomFlagMask =
+    GEOM_INST_FLAG_REFLECT | GEOM_INST_FLAG_REFRACT | GEOM_INST_FLAG_PORTAL |
+    GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+    GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+
+constexpr uint32_t kWaterOrAcidGeomFlagMask =
+    GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+
+template <typename FlagsT>
+void AccumulateFilterFlags(uint32_t filter, FlagsT &out)
+{
+    const uint32_t glassBits = uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+    const uint32_t refractBits = uint32_t(VertexCollectorFilterTypeFlagBits::PT_REFRACT);
+    if ((filter & glassBits) == glassBits)
+    {
+        out.hasGlass = true;
+        out.hasReflRefr = true;
+    }
+    else if ((filter & refractBits) != 0u)
+    {
+        out.hasReflRefr = true;
+    }
+}
+
+template <typename FlagsT>
+void AccumulateGeomFlags(uint32_t geomFlags, FlagsT &out)
+{
+    if ((geomFlags & kReflRefrGeomFlagMask) != 0u)
+    {
+        out.hasReflRefr = true;
+    }
+    if ((geomFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
+    {
+        out.hasGlass = true;
+    }
+    if ((geomFlags & kWaterOrAcidGeomFlagMask) != 0u)
+    {
+        out.hasWaterOrAcid = true;
+    }
+}
+
+template <typename FlagsT>
+void MergeSceneFlags(FlagsT &dst, const FlagsT &src)
+{
+    dst.hasReflRefr |= src.hasReflRefr;
+    dst.hasGlass |= src.hasGlass;
+    dst.hasWaterOrAcid |= src.hasWaterOrAcid;
+}
+} // namespace
+
+void RhiAccelStructs::RefreshStaticSceneFeatures(uint32_t frameIndex,
+                                                 bool refreshNonMovable,
+                                                 bool refreshMovable)
+{
+    if (asManager == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+    const std::shared_ptr<VertexCollector> &collector = asManager->GetStaticCollector();
+    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
+    if (collector == nullptr)
+    {
+        return;
+    }
+
+    const ShGeometryInstance *stagingRecords =
+        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
+    const uint32_t stagingCapacity =
+        geomInfoMgr != nullptr
+            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
+            : 0u;
+
+    if (refreshNonMovable)
+    {
+        staticNonMovableFeatures = {};
+    }
+    if (refreshMovable)
+    {
+        staticMovableFeatures = {};
+    }
+
+    for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
+    {
+        if (component == nullptr)
+        {
+            continue;
+        }
+        const VertexCollectorFilterTypeFlags filter = component->GetFilter();
+        if ((filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) != 0)
+        {
+            continue;
+        }
+        const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+        if ((isMovable && !refreshMovable) || (!isMovable && !refreshNonMovable))
+        {
+            continue;
+        }
+        const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
+        if (geomCount == 0u)
+        {
+            continue;
+        }
+
+        SceneFeatureFlags &dst = isMovable ? staticMovableFeatures : staticNonMovableFeatures;
+        AccumulateFilterFlags(filter, dst);
+        if (stagingRecords != nullptr)
+        {
+            const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+            const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
+            const uint32_t scanCount = std::min(geomCount, bucketMax);
+            if (offset <= stagingCapacity && scanCount <= stagingCapacity - offset)
+            {
+                for (uint32_t g = 0u; g < scanCount; g++)
+                {
+                    AccumulateGeomFlags(stagingRecords[offset + g].flags, dst);
+                }
+            }
+        }
+    }
+
+    if (refreshNonMovable && geomInfoMgr != nullptr)
+    {
+        cachedStaticFeaturesGeneration = staticGeneration;
+        cachedStaticFeaturesRevision = geomInfoMgr->GetStaticContentRevision();
+    }
+}
+
+void RhiAccelStructs::UpdateCombinedSceneFeatures(uint32_t frameIndex)
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+    SceneFeatureFlags combined = {};
+    MergeSceneFlags(combined, staticNonMovableFeatures);
+    MergeSceneFlags(combined, staticMovableFeatures);
+    MergeSceneFlags(combined, dynamicFeatures[frameIndex]);
+    MergeSceneFlags(combined, instancedFeatures[frameIndex]);
+    sceneFeatures[frameIndex] = combined;
+}
+
+bool RhiAccelStructs::HasReflRefrGeometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasReflRefr;
+}
+
+bool RhiAccelStructs::HasGlassGeometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasGlass;
+}
+
+bool RhiAccelStructs::HasWaterOrAcidGeometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasWaterOrAcid;
+}
+
 void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
 {
     frameStaticWorldRebuilds = 0;
@@ -1666,6 +1824,10 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
         staticGeometryCount = 0;
         staticVertexCount = 0;
         staticPrimitiveCount = 0;
+        staticNonMovableFeatures = {};
+        staticMovableFeatures = {};
+        cachedStaticFeaturesGeneration = UINT32_MAX;
+        cachedStaticFeaturesRevision = UINT64_MAX;
         for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
         {
             for (DynamicBlas &dyn : dynamicBlas[slot])
@@ -1731,6 +1893,7 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
         }
         staticMovableRevision = movableRevision;
         frameStaticMovableRefits += refitCount;
+        RefreshStaticSceneFeatures(frameIndex, false, true);
         return;
     }
 
@@ -1755,6 +1918,7 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     }
 
     staticMovableRevision = movableRevision;
+    RefreshStaticSceneFeatures(frameIndex, !rebuildMovable, true);
 
     if (!rebuildMovable)
     {
@@ -2110,6 +2274,7 @@ bool RhiAccelStructs::CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList
 void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, const TopLevelDynamicInputs &inputs)
 {
     const uint32_t frameIndex = inputs.frameIndex;
+    dynamicFeatures[frameIndex] = {};
     for (DynamicBlas &blas : dynamicBlas[frameIndex])
     {
         blas.active = false;
@@ -2155,6 +2320,14 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
         inputs.allowGeometryWithSkyFlag
     };
 
+    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
+    const ShGeometryInstance *stagingRecords =
+        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
+    const uint32_t stagingCapacity =
+        geomInfoMgr != nullptr
+            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
+            : 0u;
+
     VertexCollectorFilterTypeFlags_IterateOverFlags(
         [&](VertexCollectorFilterTypeFlags filter)
         {
@@ -2163,6 +2336,24 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
                 return;
             }
             BuildOrUpdateDynamicFilterBlas(pCommandList, frameIndex, filter, ctx);
+            const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
+            if (geomCount > 0u)
+            {
+                AccumulateFilterFlags(filter, dynamicFeatures[frameIndex]);
+                if (stagingRecords != nullptr)
+                {
+                    const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+                    const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
+                    const uint32_t scanCount = std::min(geomCount, bucketMax);
+                    if (offset <= stagingCapacity && scanCount <= stagingCapacity - offset)
+                    {
+                        for (uint32_t g = 0u; g < scanCount; g++)
+                        {
+                            AccumulateGeomFlags(stagingRecords[offset + g].flags, dynamicFeatures[frameIndex]);
+                        }
+                    }
+                }
+            }
         });
 }
 
@@ -2702,6 +2893,12 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
         copies.uploadedStaticFilterMask = 0;
         copies.uploadedStaticGeneration = staticGeneration;
         copies.uploadedStaticContentRevision = staticContentRev;
+        if (cachedStaticFeaturesGeneration != staticGeneration ||
+            cachedStaticFeaturesRevision != staticContentRev)
+        {
+            RefreshStaticSceneFeatures(frameIndex, true, true);
+            UpdateCombinedSceneFeatures(frameIndex);
+        }
     }
 
     const ShGeometryInstance *stagingRecords = geomInfoMgr.GetStagingData(frameIndex);
@@ -3314,10 +3511,19 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
                                                    bool disableRayTracedGeometry,
                                                    std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
+    instancedFeatures[frameIndex] = {};
     if (disableRayTracedGeometry || asManager == nullptr)
     {
         return;
     }
+
+    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
+    const ShGeometryInstance *stagingRecords =
+        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
+    const uint32_t stagingCapacity =
+        geomInfoMgr != nullptr
+            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
+            : 0u;
 
     for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
     {
@@ -3363,6 +3569,12 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
         frameInstancedInstanceCount++;
         hasGlassInstances |= (draw.filterFlags & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
                              uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+        AccumulateFilterFlags(draw.filterFlags, instancedFeatures[frameIndex]);
+        const uint32_t recordIndex = INSTANCED_GEOM_OFFSET + draw.slotIndex;
+        if (stagingRecords != nullptr && recordIndex < stagingCapacity)
+        {
+            AccumulateGeomFlags(stagingRecords[recordIndex].flags, instancedFeatures[frameIndex]);
+        }
     }
 }
 
@@ -3484,6 +3696,8 @@ void RhiAccelStructs::FinalizeTopLevelBuild(nvrhi::ICommandList *pCommandList,
 
     AppendInstancedTlasInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
                                  disableRayTracedGeometry, instances);
+    UpdateCombinedSceneFeatures(frameIndex);
+    TryAppendPendingGpuParticleInstance(pCommandList, frameIndex, disableRayTracedGeometry, instances);
 
     tlasInstanceCount = static_cast<uint32_t>(instances.size());
 
@@ -3566,6 +3780,7 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
     particleProxyActive[frameIndex] = false;
     smokeProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
+    includedGpuParticleAabbCount[frameIndex] = 0u;
     lastTlasInstances[frameIndex].clear();
     pendingSmokePuffs = nullptr;
     pendingSmokePuffCount = 0;
@@ -3640,6 +3855,7 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
+    includedGpuParticleAabbCount[frameIndex] = 0u;
     lastTlasInstances[frameIndex].clear();
     preparedDynamicReady[frameIndex] = false;
     preparedParticleReady[frameIndex] = false;
@@ -3735,6 +3951,60 @@ bool RhiAccelStructs::EnsureGpuParticleBlas(uint32_t frameIndex, nvrhi::IBuffer 
     return true;
 }
 
+void RhiAccelStructs::SetPendingGpuParticleAabbs(nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount)
+{
+    pendingGpuParticleAabbBuffer = pAabbBuffer;
+    pendingGpuParticleAabbCount = (pAabbBuffer != nullptr) ? aabbCount : 0u;
+}
+
+void RhiAccelStructs::TryAppendPendingGpuParticleInstance(
+    nvrhi::ICommandList *pCommandList,
+    uint32_t frameIndex,
+    bool disableRayTracedGeometry,
+    std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    nvrhi::IBuffer *const pAabbBuffer = pendingGpuParticleAabbBuffer;
+    const uint32_t aabbCount = pendingGpuParticleAabbCount;
+    pendingGpuParticleAabbBuffer = nullptr;
+    pendingGpuParticleAabbCount = 0u;
+
+    if (disableRayTracedGeometry || pAabbBuffer == nullptr || aabbCount == 0u ||
+        instances.empty() || instances.size() >= MAX_TOTAL_TLAS_INSTANCES)
+    {
+        return;
+    }
+
+    if (!EnsureGpuParticleBlas(frameIndex, pAabbBuffer, aabbCount))
+    {
+        return;
+    }
+
+    pCommandList->setBufferState(
+        pAabbBuffer, nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+    pCommandList->commitBarriers();
+
+    nvrhi::rt::GeometryAABBs boxes;
+    boxes.setBuffer(pAabbBuffer).setOffset(0).setCount(aabbCount).setStride(sizeof(ParticleAabb));
+
+    nvrhi::rt::GeometryDesc geometry;
+    geometry.setAABBs(boxes);
+    geometry.setFlags(nvrhi::rt::GeometryFlags::None);
+
+    pCommandList->buildBottomLevelAccelStruct(gpuParticleBlas[frameIndex].Get(), &geometry, 1,
+                                              DYNAMIC_BLAS_BUILD_FLAGS);
+
+    nvrhi::rt::InstanceDesc instance;
+    instance.setBLAS(gpuParticleBlas[frameIndex].Get());
+    instance.setInstanceMask(INSTANCE_MASK_PARTICLE);
+    instance.setInstanceID(GPU_PARTICLE_TLAS_INSTANCE_ID);
+    instance.setInstanceContributionToHitGroupIndex(0);
+    instance.setFlags(nvrhi::rt::InstanceFlags::None);
+    instances.push_back(instance);
+
+    gpuParticleProxyActive[frameIndex] = true;
+    includedGpuParticleAabbCount[frameIndex] = aabbCount;
+}
+
 bool RhiAccelStructs::AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList *pCommandList,
                                                              uint32_t frameIndex,
                                                              nvrhi::IBuffer *pAabbBuffer,
@@ -3743,11 +4013,19 @@ bool RhiAccelStructs::AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         gpuParticleProxyActive[frameIndex] = false;
+        includedGpuParticleAabbCount[frameIndex] = 0u;
     }
     if (device == nullptr || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
         pAabbBuffer == nullptr || aabbCount == 0u ||
-        lastTlasInstances[frameIndex].empty() ||
-        lastTlasInstances[frameIndex].size() >= MAX_TOTAL_TLAS_INSTANCES)
+        lastTlasInstances[frameIndex].empty())
+    {
+        return false;
+    }
+
+    auto &tlasInstances = lastTlasInstances[frameIndex];
+    const bool replacingExisting =
+        !tlasInstances.empty() && tlasInstances.back().instanceID == GPU_PARTICLE_TLAS_INSTANCE_ID;
+    if (!replacingExisting && tlasInstances.size() >= MAX_TOTAL_TLAS_INSTANCES)
     {
         return false;
     }
@@ -3777,22 +4055,35 @@ bool RhiAccelStructs::AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList
     instance.setInstanceID(GPU_PARTICLE_TLAS_INSTANCE_ID);
     instance.setInstanceContributionToHitGroupIndex(0);
     instance.setFlags(nvrhi::rt::InstanceFlags::None);
-    lastTlasInstances[frameIndex].push_back(instance);
+    if (replacingExisting)
+    {
+        tlasInstances.back() = instance;
+    }
+    else
+    {
+        tlasInstances.push_back(instance);
+    }
 
-    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, lastTlasInstances[frameIndex], 0u);
+    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, tlasInstances, 0u);
     if (topLevel[frameIndex] == nullptr)
     {
         return false;
     }
 
-    tlasInstanceCount = static_cast<uint32_t>(lastTlasInstances[frameIndex].size());
+    tlasInstanceCount = static_cast<uint32_t>(tlasInstances.size());
     gpuParticleProxyActive[frameIndex] = true;
+    includedGpuParticleAabbCount[frameIndex] = aabbCount;
     return true;
 }
 
 bool RhiAccelStructs::IsGpuParticleProxyActive(uint32_t frameIndex) const
 {
     return frameIndex < MAX_FRAMES_IN_FLIGHT && gpuParticleProxyActive[frameIndex];
+}
+
+uint32_t RhiAccelStructs::GetIncludedGpuParticleAabbCount(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT ? includedGpuParticleAabbCount[frameIndex] : 0u;
 }
 
 RhiAccelStructs::VertexDataBuffers RhiAccelStructs::GetVertexDataBuffers(uint32_t frameIndex) const

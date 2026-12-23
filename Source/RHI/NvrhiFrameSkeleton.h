@@ -718,9 +718,17 @@ private:
                                                  RhiRtGodRaysPass::Params &godRaysParams,
                                                  bool &outFroxelsDispatched,
                                                  const GodRaysShadowOverride &shadowOverride);
+    bool ShouldRunDryTransparencyFroxels(uint32_t frameIndex,
+                                         const SkyFrameInputs &sky,
+                                         const ShGlobalUniform *pUniform) const;
     void RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
                                       uint32_t frameIndex,
+                                      const SkyFrameInputs &sky,
                                       const ShGlobalUniform *pUniform);
+    void RecordDryTransparencyFroxelsWithDepth(nvrhi::ICommandList *pCommandList,
+                                               uint32_t frameIndex,
+                                               const ShGlobalUniform *pUniform,
+                                               const DepthBoundsInput &depthBounds);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);
@@ -915,6 +923,7 @@ private:
                                         const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void AssignPendingGpuParticlesToAccelStructs(const SkyFrameInputs &sky);
     void RecordGpuParticleAccelStructFinalization(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                                   const SkyFrameInputs &sky, bool hostWantsGlassParticles);
     void UploadUniformAndRecordPreprocess(nvrhi::ICommandList *commandList, uint32_t frameIndex,

@@ -1368,25 +1368,81 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const bool froxelPrepopulated = params.prevCameraPosition.w > 0.5;
     const uint3 froxelDim = q2TransparencyFroxelDim();
-    float3 inlineFroxelSh0 = (float3)0.0;
-    float3 inlineFroxelSunSh0 = (float3)0.0;
-    bool hasInlineFroxel = false;
-    if (!froxelPrepopulated &&
-        globalUniform.transparencyFroxelParams.x != 0u &&
-        froxelDim.x > 0u && froxelDim.y > 0u && froxelDim.z > 0u &&
-        all(cellU < froxelDim))
-    {
-        hasInlineFroxel = fillTransparencyFroxelSh(cellU, froxelDim, inlineFroxelSh0, inlineFroxelSunSh0);
-    }
+    const bool froxelActive = !froxelPrepopulated &&
+                              globalUniform.transparencyFroxelParams.x != 0u &&
+                              froxelDim.x > 0u && froxelDim.y > 0u && froxelDim.z > 0u &&
+                              all(cellU < froxelDim);
 
     uint volTexW = 0u, volTexH = 0u, volTexD = 0u;
     lightShaftVolume.GetDimensions(volTexW, volTexH, volTexD);
     const bool hasMediumTarget =
         (params.volumeSizeX > 0u && params.volumeSizeY > 0u && params.volumeSizeZ > 0u) &&
         (volTexW >= params.volumeSizeX && volTexH >= params.volumeSizeY && volTexD >= params.volumeSizeZ);
-    if (!hasMediumTarget ||
-        cell.x >= (int)params.volumeSizeX || cell.y >= (int)params.volumeSizeY ||
-        cell.z >= (int)params.volumeSizeZ)
+    const bool insideMedium = hasMediumTarget &&
+                              cell.x < (int)params.volumeSizeX &&
+                              cell.y < (int)params.volumeSizeY &&
+                              cell.z < (int)params.volumeSizeZ;
+    const bool dimsMatch = (froxelDim.x == params.volumeSizeX &&
+                            froxelDim.y == params.volumeSizeY &&
+                            froxelDim.z == params.volumeSizeZ);
+
+    const float nearPlane = hasMediumTarget
+        ? shaftFroxelNear(globalUniform.volumeCameraNear)
+        : q2TransparencyFroxelNear();
+    const float farPlane = hasMediumTarget
+        ? shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar)
+        : q2TransparencyFroxelFar();
+    float colMinDepth = farPlane;
+    float colMaxDepth = farPlane;
+    const float invZ = hasMediumTarget ? (1.0 / (float)params.volumeSizeZ) : (1.0 / max((float)froxelDim.z, 1.0));
+    const float d0 = shaftFroxelSliceToDistance(saturate((float)cell.z * invZ), nearPlane, farPlane);
+
+    // Evaluate depthBounds early-out BEFORE fillTransparencyFroxelSh so behind-wall froxels
+    // perform 0 RayQueries in both active medium mode and dry transparency froxel mode.
+    if (params.debugMode == 0u && params.depthBoundsEnabled != 0u)
+    {
+        if (insideMedium)
+        {
+            const uint3 volumeSize = uint3(params.volumeSizeX, params.volumeSizeY, params.volumeSizeZ);
+            const int maxActiveSlice = computeColumnMaxActiveSlice(
+                depthBounds, cell.xy, volumeSize, nearPlane, farPlane);
+            const float2 colDepth = depthBounds.Load(int3(cell.xy, 0));
+            colMinDepth = colDepth.x;
+            colMaxDepth = colDepth.y;
+            if (cell.z > maxActiveSlice || (colMaxDepth > 0.0 && d0 >= colMaxDepth))
+            {
+                lightShaftVolume[cell] = (float4)0;
+                if (froxelActive && dimsMatch)
+                {
+                    const uint probeIndex = (cellU.z * froxelDim.y + cellU.y) * froxelDim.x + cellU.x;
+                    writeInvalidFroxelProbe(probeIndex);
+                }
+                return;
+            }
+        }
+        else if (!hasMediumTarget && froxelActive && dimsMatch)
+        {
+            const int maxActiveSlice = computeColumnMaxActiveSlice(
+                depthBounds, cell.xy, froxelDim, nearPlane, farPlane);
+            const float2 colDepth = depthBounds.Load(int3(cell.xy, 0));
+            if (cell.z > maxActiveSlice || (colDepth.y > 0.0 && d0 >= colDepth.y))
+            {
+                const uint probeIndex = (cellU.z * froxelDim.y + cellU.y) * froxelDim.x + cellU.x;
+                writeInvalidFroxelProbe(probeIndex);
+                return;
+            }
+        }
+    }
+
+    float3 inlineFroxelSh0 = (float3)0.0;
+    float3 inlineFroxelSunSh0 = (float3)0.0;
+    bool hasInlineFroxel = false;
+    if (froxelActive)
+    {
+        hasInlineFroxel = fillTransparencyFroxelSh(cellU, froxelDim, inlineFroxelSh0, inlineFroxelSunSh0);
+    }
+
+    if (!insideMedium)
     {
         return;
     }
@@ -1414,32 +1470,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         cameraSubmerged && !murkIgnoreCamera &&
         (globalUniform.debugShowFlags == 0u) &&
         (murkIntensity > 1e-4) && (murkDensity > 1e-4);
-
-    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
-    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
-    float colMinDepth = farPlane;
-    float colMaxDepth = farPlane;
-    const float invZ = 1.0 / (float)params.volumeSizeZ;
-    const float d0 = shaftFroxelSliceToDistance(saturate((float)cell.z * invZ), nearPlane, farPlane);
-    if (params.debugMode == 0u && params.depthBoundsEnabled != 0u)
-    {
-        const uint3 volumeSize = uint3(params.volumeSizeX, params.volumeSizeY, params.volumeSizeZ);
-        const int maxActiveSlice = computeColumnMaxActiveSlice(
-            depthBounds, cell.xy, volumeSize, nearPlane, farPlane);
-        if (cell.z > maxActiveSlice)
-        {
-            lightShaftVolume[cell] = (float4)0;
-            return;
-        }
-        const float2 colDepth = depthBounds.Load(int3(cell.xy, 0));
-        colMinDepth = colDepth.x;
-        colMaxDepth = colDepth.y;
-        if (colMaxDepth > 0.0 && d0 >= colMaxDepth)
-        {
-            lightShaftVolume[cell] = (float4)0;
-            return;
-        }
-    }
 
     const uint clusterCount = params.lightListClusterCount;
     const uint clusterIndex = volumeClusterIndex(cell);
@@ -1889,16 +1919,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float froxelBlendBase = (globalUniform.transparencyFroxelParams.x == 1u)
             ? saturate(globalUniform.transparencyFroxelBlendParams.x)
             : 1.0;
-        const bool dimsMatch = (froxelDim.x == params.volumeSizeX &&
-                                froxelDim.y == params.volumeSizeY &&
-                                froxelDim.z == params.volumeSizeZ);
-        if (!fogSunActive &&
-            sliceOcc >= 0.999 &&
-            globalUniform.transparencyFroxelParams.x == 1u &&
+        if (sliceOcc >= 0.999 &&
             hasInlineFroxel &&
             dimsMatch)
         {
-            froxelIndirect = inlineFroxelSh0 * 0.282095 * froxelBlendBase;
+            // Reuse this thread's own inline froxel L0 (stripping out its separated sun share
+            // when the fog pass already evaluates sun in-scatter directly) instead of duplicating
+            // the 8+2 RayQueries in the fallback branch below. Boundary cells (sliceOcc < 0.999)
+            // still re-evaluate at the wall-clamped evalPos to avoid leaking across walls.
+            const float3 reusedSh0 = fogSunActive
+                ? max(inlineFroxelSh0 - inlineFroxelSunSh0, (float3)0.0)
+                : inlineFroxelSh0;
+            froxelIndirect = reusedSh0 * 0.282095 * froxelBlendBase;
         }
         else if (!fogSunActive &&
                  globalUniform.transparencyFroxelParams.x == 1u &&

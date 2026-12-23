@@ -2019,10 +2019,10 @@ void NvrhiFrameSkeleton::RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCom
                                                        bool filterEnabled,
                                                        bool allowAsyncSsdo)
 {
-    const bool giReady = idTech8GiPass != nullptr && idTech8GiPass->IsCreated() && pUniform != nullptr;
-    const bool ssdoActive = giReady && pUniform->ssdoParams[0] > 0.5f;
-    const bool gradientOff = !filterEnabled || (pUniform != nullptr && pUniform->fltEnable[1] >= 0.5f);
-    const bool wantAsyncSsdo = allowAsyncSsdo && ssdoActive && gradientOff && pUniform->finalGatherParams[3] != 0u;
+    (void)filterEnabled;
+    (void)allowAsyncSsdo;
+    // Negative-ROI Async SSDO disabled (Phase 1); Async Compute Window #1 stays active.
+    const bool wantAsyncSsdo = false;
 
     const uint64_t asyncSsdoInstance = wantAsyncSsdo
         ? TryLaunchAsyncSsdoOverlap(pCommandList, frameIndex, sky, pUniform, passVertexData)
@@ -2463,6 +2463,30 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     gpuParticlePass->Simulate(commandList, sim);
 }
 
+void NvrhiFrameSkeleton::AssignPendingGpuParticlesToAccelStructs(const SkyFrameInputs &sky)
+{
+    if (accelStructs == nullptr)
+    {
+        return;
+    }
+
+    const bool hostWantsGlassParticles =
+        (sky.uniform != nullptr && sky.uniform->GetData()->glassParticles != 0u);
+    if (!sky.disableRayTracedGeometry && hostWantsGlassParticles &&
+        gpuParticlePass != nullptr && gpuParticlePass->IsCreated())
+    {
+        const uint32_t prevAabbCount = gpuParticlePass->GetLastSimulatedAabbCount();
+        nvrhi::IBuffer *pAabbBuffer = gpuParticlePass->GetAabbBuffer();
+        if (prevAabbCount > 0u && pAabbBuffer != nullptr)
+        {
+            accelStructs->SetPendingGpuParticleAabbs(pAabbBuffer, prevAabbCount);
+            return;
+        }
+    }
+
+    accelStructs->SetPendingGpuParticleAabbs(nullptr, 0u);
+}
+
 void NvrhiFrameSkeleton::RecordGpuParticleAccelStructFinalization(nvrhi::ICommandList *commandList,
                                                                   uint32_t frameIndex,
                                                                   const SkyFrameInputs &sky,
@@ -2489,8 +2513,16 @@ void NvrhiFrameSkeleton::RecordGpuParticleAccelStructFinalization(nvrhi::IComman
         return;
     }
 
-    const bool appended = accelStructs->AppendAndRebuildGpuParticleAccelStruct(
-        commandList, frameIndex, pAabbBuffer, aabbCount);
+    // Fast path: steady-state frames already built gpuParticleBlas inside the single TLAS build.
+    // Only fall back to the 2nd TLAS rebuild on cold frame 0 or when newly spawned particles grew
+    // past the included count.
+    bool appended = accelStructs->IsGpuParticleProxyActive(frameIndex) &&
+                    aabbCount <= accelStructs->GetIncludedGpuParticleAabbCount(frameIndex);
+    if (!appended)
+    {
+        appended = accelStructs->AppendAndRebuildGpuParticleAccelStruct(
+            commandList, frameIndex, pAabbBuffer, aabbCount);
+    }
     if (appended && sky.uniform != nullptr && worldUniformBuffer != nullptr)
     {
         sky.uniform->GetData()->glassParticles |= 2u;
@@ -2590,7 +2622,7 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
     }
 
     const uint32_t activeRing = accelStructs->HasLiquidWaveBlases()
-                                    ? accelStructs->AdvanceLiquidWaveRing()
+                                    ? ((accelStructs->GetActiveLiquidWaveRing() + 1u) % 3u)
                                     : 0u;
 
     accelStructs->CollectDynamicLiquidWakeMovers(frameIndex, wakeMoversScratch);
@@ -2609,12 +2641,16 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
     liq.simTime = sky.liquidWaves.simTime;
     liq.pStaticVertexDataBuffer = accelStructs->GetStaticVertexDataBuffer();
     liq.activeRing = activeRing;
+    liq.hasActiveGpuParticleImpulses =
+        gpuParticlePass != nullptr && gpuParticlePass->IsCreated() &&
+        (gpuParticlePass->GetActiveSlotLimit() > 0u || sky.gpuParticles.spawnCount > 0u);
 
     liquidWavePass->Update(commandList, liq);
 
-    if (accelStructs->HasLiquidWaveBlases())
+    if (liquidWavePass->DidUpdateLastFrame() && accelStructs->HasLiquidWaveBlases())
     {
-        accelStructs->RefitLiquidBlases(commandList, activeRing);
+        const uint32_t advancedRing = accelStructs->AdvanceLiquidWaveRing();
+        accelStructs->RefitLiquidBlases(commandList, advancedRing);
     }
 
     const uint32_t activeAtlas = liquidWavePass->GetActiveAtlasIndex();
@@ -3051,12 +3087,23 @@ void NvrhiFrameSkeleton::RecordReflRefrPass(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    EnsurePortalBuffers(pCommandList, frameIndex, sky, true);
-
     if (pUniform == nullptr || pUniform->reflectRefractMaxDepth <= 0)
     {
+        EnsurePortalBuffers(pCommandList, frameIndex, sky, true);
         return;
     }
+
+    // Skip dispatching RtQ2ReflectRefract when no reflective/refractive/portal/glass/water/acid
+    // geometry exists in this frame's TLAS; clear Q2_PARTICLE_LAYER once per idle streak.
+    const bool hasReflRefr = accelStructs == nullptr || accelStructs->HasReflRefrGeometry(frameIndex);
+    if (!hasReflRefr)
+    {
+        reflRefrPass->ClearParticleLayerIfNeeded(
+            pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height);
+        return;
+    }
+
+    EnsurePortalBuffers(pCommandList, frameIndex, sky, true);
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_REFLREFR);
     const nvrhi::BindingSetHandle lightSet =
@@ -3180,9 +3227,15 @@ bool NvrhiFrameSkeleton::AreGodRaysOptionalPassesReadyForParallel(uint32_t frame
                                                                   bool smokeActive) const
 {
     const uint32_t smokePuffs = smokeActive ? sky.volumetricSmokePuffCount : 0u;
-    const bool submergedMurk = IsSubmergedLiquidMurkActive(rawUniform);
-    if (godRaysPass != nullptr && godRaysPass->IsCreated() &&
-        (sky.godRays.hasAabb || smokePuffs > 0u || submergedMurk) &&
+    const GodRaysFrameModes godRaysModes =
+        EvaluateGodRaysFrameModes(sky.godRays, rawUniform, smokePuffs);
+    const bool debugGodRays =
+        rawUniform != nullptr && (rawUniform->debugShowFlags & DEBUG_SHOW_FLAG_GOD_RAYS) != 0u;
+    const bool godRaysActive = debugGodRays || godRaysModes.sunShadowMapNeeded ||
+                               godRaysModes.lightShaftsActive || godRaysModes.froxelSmokeActive ||
+                               godRaysModes.submergedMurkActive;
+    if (godRaysPass != nullptr && godRaysPass->IsCreated() && godRaysActive &&
+        (sky.godRays.hasAabb || smokePuffs > 0u || godRaysModes.submergedMurkActive) &&
         !godRaysPass->IsReadyForParallel(frameIndex, sky.width, sky.height,
                                          GetPrimaryOccluderDepth(frameIndex)))
     {
@@ -3524,6 +3577,7 @@ bool NvrhiFrameSkeleton::RecordParallelBridgeAndPrepass(uint32_t frameIndex,
 
     cmdBridge->open();
     BeginGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
+    AssignPendingGpuParticlesToAccelStructs(sky);
     accelStructs->BuildTopLevelFromPreparedDynamic(cmdBridge, dynInputs, worldUniformBuffer.Get());
     EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
 
@@ -3633,10 +3687,10 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveSync(uint32_t frameIndex,
         state.godRaysReflectionsPending = RecordGodRaysAndLightShaftsWithOverride(
             cmdVolumes, frameIndex, sky, state.pUniform, state.godRaysParams,
             state.froxelsDispatched, state.shadowOverride);
-        if (!state.froxelsDispatched && state.lightSetReady && state.pUniform != nullptr &&
-            state.pUniform->transparencyFroxelParams[0] != 0u)
+        if (!state.froxelsDispatched && state.lightSetReady &&
+            ShouldRunDryTransparencyFroxels(frameIndex, sky, state.pUniform))
         {
-            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, state.pUniform);
+            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, sky, state.pUniform);
         }
         cmdVolumes->close();
     };
@@ -3706,10 +3760,9 @@ void NvrhiFrameSkeleton::LaunchParallelAsyncPhase1b(uint32_t frameIndex,
 
 bool NvrhiFrameSkeleton::ComputeWantAsyncSsdo(const ParallelFrameState &state) const
 {
-    const bool giReady = idTech8GiPass != nullptr && idTech8GiPass->IsCreated() && state.pUniform != nullptr;
-    const bool ssdoActive = giReady && state.pUniform->ssdoParams[0] > 0.5f;
-    const bool gradientOff = !state.filterEnabled || (state.pUniform != nullptr && state.pUniform->fltEnable[1] >= 0.5f);
-    return ssdoActive && gradientOff && state.pUniform->finalGatherParams[3] != 0u;
+    (void)state;
+    // Negative-ROI Async SSDO disabled (Phase 1); Async Compute Window #1 stays active.
+    return false;
 }
 
 void NvrhiFrameSkeleton::SubmitParallelSceneMainGraphics(nvrhi::ICommandList *commandList,
@@ -3803,10 +3856,10 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveAsync(nvrhi::ICommandList *comma
         state.godRaysReflectionsPending = RecordGodRaysAndLightShaftsWithOverride(
             cmdVolumes, frameIndex, sky, state.pUniform, state.godRaysParams,
             state.froxelsDispatched, state.shadowOverride);
-        if (!state.froxelsDispatched && state.lightSetReady && state.pUniform != nullptr &&
-            state.pUniform->transparencyFroxelParams[0] != 0u)
+        if (!state.froxelsDispatched && state.lightSetReady &&
+            ShouldRunDryTransparencyFroxels(frameIndex, sky, state.pUniform))
         {
-            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, state.pUniform);
+            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, sky, state.pUniform);
         }
         cmdVolumes->close();
     };
@@ -4390,6 +4443,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             RecordLiquidWaveUpdate(commandList, frameIndex, sky, true);
             BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_TLAS);
             AssignSmokeToAccelStructs(sky);
+            AssignPendingGpuParticlesToAccelStructs(sky);
             accelStructs->BuildTopLevel(commandList, frameIndex, sky.rayCullMaskWorld,
                                         sky.allowGeometryWithSkyFlag, sky.disableRayTracedGeometry,
                                         sky.particleProxies, sky.particleProxyCount);
@@ -4522,9 +4576,9 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         shadowGeometry.dynamicIndices = vertexData.dynamicIndices;
         godRaysReflectionsPending = RecordGodRaysAndLightShafts(
             commandList, frameIndex, sky, uniform, shadowGeometry, godRaysParams, froxelsDispatched);
-        if (!froxelsDispatched && uniform != nullptr && uniform->transparencyFroxelParams[0] != 0u)
+        if (!froxelsDispatched && ShouldRunDryTransparencyFroxels(frameIndex, sky, uniform))
         {
-            RecordDryTransparencyFroxels(commandList, frameIndex, uniform);
+            RecordDryTransparencyFroxels(commandList, frameIndex, sky, uniform);
         }
 
         // The Q2 reflect/refract pass (A5.3)
@@ -5186,7 +5240,13 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.upscaledWidth = sky.upscaledWidth;
     composeInputs.upscaledHeight = sky.upscaledHeight;
     composeInputs.filterEnabled = filterEnabled;
-    composeInputs.sssBlurEnabled = (accelStructs == nullptr) || accelStructs->HasSubsurfaceInstances(frameIndex);
+    const bool stainsMayHaveSss =
+        surfaceStainPass != nullptr && surfaceStainPass->IsCreated() &&
+        (surfaceStainPass->GetStats().activeTiles > 0u ||
+         surfaceStainPass->DidLastFrameDispatchWork() ||
+         sky.surfaceStains.cpuStainCount > 0u);
+    composeInputs.sssBlurEnabled =
+        (accelStructs == nullptr) || accelStructs->HasSubsurfaceInstances(frameIndex) || stainsMayHaveSss;
     composeInputs.glassBlurEnabled = ComputeGlassBlurEnabled(uniform, filterEnabled, accelStructs);
     composeInputs.pUniformBuffer = worldUniformBuffer.Get();
     composeInputs.postEffectParams = sky.postEffectParams;
@@ -6074,7 +6134,8 @@ void NvrhiFrameSkeleton::DispatchLightShaftFroxelVolume(
 {
     if (volumeInputs.froxelPrepopulated)
     {
-        RecordDryTransparencyFroxels(pCommandList, frameIndex, pUniform);
+        RecordDryTransparencyFroxelsWithDepth(
+            pCommandList, frameIndex, pUniform, volumeInputs.depthBounds);
         outFroxelsDispatched = true;
     }
     if (froxelsMatchVolume)
@@ -6330,9 +6391,59 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     return reflectionsPending;
 }
 
+bool NvrhiFrameSkeleton::ShouldRunDryTransparencyFroxels(uint32_t frameIndex,
+                                                         const SkyFrameInputs &sky,
+                                                         const ShGlobalUniform *pUniform) const
+{
+    if (pUniform == nullptr || pUniform->transparencyFroxelParams[0] == 0u)
+    {
+        return false;
+    }
+    if (pUniform->transparencyFroxelParams[0] == 2u || IsSubmergedLiquidMurkActive(pUniform))
+    {
+        return true;
+    }
+    if ((sky.particleDraws != nullptr && sky.particleDrawCount > 0u) ||
+        (sky.particlePointDraws != nullptr && sky.particlePointDrawCount > 0u) ||
+        (sky.particleProxies != nullptr && sky.particleProxyCount > 0u))
+    {
+        return true;
+    }
+    if (HasLegacySmokeDraws(frameIndex, sky) ||
+        (UseVolumetricSmoke(sky) && sky.volumetricSmokePuffCount > 0u))
+    {
+        return true;
+    }
+    if (gpuParticlePass != nullptr && gpuParticlePass->IsCreated() &&
+        (gpuParticlePass->GetLastSimulatedAabbCount() > 0u ||
+         gpuParticlePass->GetActiveSlotLimit() > 0u ||
+         sky.gpuParticles.spawnCount > 0u))
+    {
+        return true;
+    }
+    return accelStructs == nullptr ||
+           accelStructs->HasGlassGeometry(frameIndex) ||
+           accelStructs->HasWaterOrAcidGeometry(frameIndex);
+}
+
 void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
                                                       uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
                                                       const ShGlobalUniform *pUniform)
+{
+    const DepthBoundsInput depthBounds = {
+        sky.framebuffers,
+        GetPrimaryOccluderDepth(frameIndex),
+        sky.width,
+        sky.height,
+    };
+    RecordDryTransparencyFroxelsWithDepth(pCommandList, frameIndex, pUniform, depthBounds);
+}
+
+void NvrhiFrameSkeleton::RecordDryTransparencyFroxelsWithDepth(nvrhi::ICommandList *pCommandList,
+                                                               uint32_t frameIndex,
+                                                               const ShGlobalUniform *pUniform,
+                                                               const DepthBoundsInput &depthBounds)
 {
     if (pCommandList == nullptr || pUniform == nullptr ||
         pUniform->transparencyFroxelParams[0] == 0u ||
@@ -6360,6 +6471,7 @@ void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pComm
     dryInputs.pTopLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
     dryInputs.pLightSet = volumeLightSet.Get();
     dryInputs.pParams = &dryParams;
+    dryInputs.depthBounds = depthBounds;
     dryInputs.mediumActive = false;
     dryInputs.froxelDims = pUniform->transparencyFroxelParams + 1;
     const bool rendered = lightShaftVolumePass->RenderVolume(dryInputs);

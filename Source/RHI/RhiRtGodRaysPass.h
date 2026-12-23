@@ -493,6 +493,11 @@ private:
         bool sunReflectionsPending = false;
         bool volumeShaftsPending = false;
         bool halfResLightShafts = false;
+        nvrhi::TextureHandle idleFilteredTexture;
+        uint64_t idleFilteredHandle = 0;
+        uint32_t idleFilteredWidth = 0;
+        uint32_t idleFilteredHeight = 0;
+        bool idleFilteredCleared = false;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -557,6 +562,11 @@ private:
                               bool volumeActive,
                               bool halfRes);
     static void ClearFilteredGodRaysDirect(nvrhi::ICommandList *pCommandList, const Target &target);
+    void ClearFilteredGodRaysIdle(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  const Framebuffers *pFramebuffers,
+                                  uint32_t width,
+                                  uint32_t height);
     void RecordVolumeShaftsDispatch(nvrhi::ICommandList *pCommandList,
                                     uint32_t frameIndex,
                                     const Target &target,

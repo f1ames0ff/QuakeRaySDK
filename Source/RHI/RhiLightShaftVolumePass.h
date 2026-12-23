@@ -292,7 +292,13 @@ private:
                               nvrhi::IBuffer *pUniformBuffer,
                               nvrhi::rt::IAccelStruct *pTopLevel,
                               nvrhi::IBindingSet *pLightSet,
-                              const uint32_t froxelDims[3]);
+                              const uint32_t froxelDims[3],
+                              const DepthBoundsInput &depthBounds);
+    void RetireDryDepthBoundsSlot(uint32_t slot);
+    bool PrepareDryDepthBounds(nvrhi::ICommandList *pCommandList,
+                               uint32_t frameIndex,
+                               const DepthBoundsInput &depthBounds,
+                               const uint32_t froxelDims[3]);
     void RetireDepthBoundsResources(Target &target);
     bool PrepareDepthBoundsSet(Target &target,
                                uint32_t frameIndex,
@@ -379,6 +385,19 @@ private:
         nvrhi::IBuffer *uniformBuffer[MAX_FRAMES_IN_FLIGHT] = {};
         nvrhi::BindingSetHandle tlasSet[MAX_FRAMES_IN_FLIGHT];
         nvrhi::rt::IAccelStruct *topLevel[MAX_FRAMES_IN_FLIGHT] = {};
+        nvrhi::TextureHandle depthBoundsTex2D[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::TextureHandle depthWorldTexture[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::TextureHandle primaryToReflRefrTexture[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle depthBoundsSet[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle paramsWithDepthSet[MAX_FRAMES_IN_FLIGHT];
+        uint64_t depthWorldHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint64_t primaryToReflRefrHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthWorldWidth[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthWorldHeight[MAX_FRAMES_IN_FLIGHT] = {};
+        nvrhi::ITexture *occluderDepthTexture[MAX_FRAMES_IN_FLIGHT] = {};
+        uint64_t occluderDepthHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthBoundsWidth[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthBoundsHeight[MAX_FRAMES_IN_FLIGHT] = {};
         bool initialized = false;
         bool cleared = false;
     };

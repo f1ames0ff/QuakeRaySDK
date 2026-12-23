@@ -301,6 +301,11 @@ bool RhiLightShaftVolumePass::Create(nvrhi::IDevice *pDevice,
 
 void RhiLightShaftVolumePass::ReleaseTargets()
 {
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        RetireDryDepthBoundsSlot(i);
+    }
+
     if (!targetsAllocated)
     {
         return;
@@ -1121,12 +1126,197 @@ bool RhiLightShaftVolumePass::EnsureDryResources(nvrhi::ICommandList *pCommandLi
     return true;
 }
 
+void RhiLightShaftVolumePass::RetireDryDepthBoundsSlot(uint32_t slot)
+{
+    if (frameContext != nullptr)
+    {
+        frameContext->Retire(std::move(dryResources.paramsWithDepthSet[slot]));
+        frameContext->Retire(std::move(dryResources.depthBoundsSet[slot]));
+        frameContext->Retire(std::move(dryResources.depthWorldTexture[slot]));
+        frameContext->Retire(std::move(dryResources.primaryToReflRefrTexture[slot]));
+        frameContext->Retire(std::move(dryResources.depthBoundsTex2D[slot]));
+    }
+    dryResources.paramsWithDepthSet[slot] = nullptr;
+    dryResources.depthBoundsSet[slot] = nullptr;
+    dryResources.depthWorldTexture[slot] = nullptr;
+    dryResources.primaryToReflRefrTexture[slot] = nullptr;
+    dryResources.depthBoundsTex2D[slot] = nullptr;
+    dryResources.depthWorldHandle[slot] = 0;
+    dryResources.primaryToReflRefrHandle[slot] = 0;
+    dryResources.depthWorldWidth[slot] = 0;
+    dryResources.depthWorldHeight[slot] = 0;
+    dryResources.occluderDepthTexture[slot] = nullptr;
+    dryResources.occluderDepthHandle[slot] = 0;
+    dryResources.depthBoundsWidth[slot] = 0;
+    dryResources.depthBoundsHeight[slot] = 0;
+}
+
+bool RhiLightShaftVolumePass::PrepareDryDepthBounds(nvrhi::ICommandList *pCommandList,
+                                                    uint32_t frameIndex,
+                                                    const DepthBoundsInput &depthBounds,
+                                                    const uint32_t froxelDims[3])
+{
+    nvrhi::ITexture *pEffectiveOccluder =
+        depthBounds.occluderDepth != nullptr ? depthBounds.occluderDepth : dummyOccluderDepthTexture.Get();
+    if (depthBounds.framebuffers == nullptr || depthBounds.renderWidth == 0 ||
+        depthBounds.renderHeight == 0 || pEffectiveOccluder == nullptr)
+    {
+        return false;
+    }
+
+    uint64_t depthHandle = 0;
+    uint64_t depthView = 0;
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    VkExtent2D depthExtent = {};
+    uint64_t primaryHandle = 0;
+    uint64_t primaryView = 0;
+    VkFormat primaryFormat = VK_FORMAT_UNDEFINED;
+    VkExtent2D primaryExtent = {};
+    if (!FetchDepthBoundsEngineImage(depthBounds, FB_IMAGE_INDEX_DEPTH_WORLD, frameIndex,
+                                     depthHandle, depthView, depthFormat, depthExtent) ||
+        !FetchDepthBoundsEngineImage(depthBounds, FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR, frameIndex,
+                                     primaryHandle, primaryView, primaryFormat, primaryExtent))
+    {
+        return false;
+    }
+
+    const uint64_t occluderHandle =
+        pEffectiveOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    const bool sizeChanged = dryResources.depthBoundsTex2D[frameIndex] == nullptr ||
+                             dryResources.depthBoundsWidth[frameIndex] != froxelDims[0] ||
+                             dryResources.depthBoundsHeight[frameIndex] != froxelDims[1];
+    const bool inputsChanged = dryResources.depthWorldHandle[frameIndex] != depthHandle ||
+                               dryResources.primaryToReflRefrHandle[frameIndex] != primaryHandle ||
+                               dryResources.depthWorldWidth[frameIndex] != depthExtent.width ||
+                               dryResources.depthWorldHeight[frameIndex] != depthExtent.height ||
+                               dryResources.depthWorldTexture[frameIndex] == nullptr ||
+                               dryResources.primaryToReflRefrTexture[frameIndex] == nullptr ||
+                               dryResources.occluderDepthTexture[frameIndex] != pEffectiveOccluder ||
+                               dryResources.occluderDepthHandle[frameIndex] != occluderHandle ||
+                               dryResources.depthBoundsSet[frameIndex] == nullptr ||
+                               dryResources.paramsWithDepthSet[frameIndex] == nullptr;
+
+    if (sizeChanged || inputsChanged)
+    {
+        if (sizeChanged)
+        {
+            RetireDryDepthBoundsSlot(frameIndex);
+            nvrhi::TextureDesc dbDesc;
+            dbDesc.dimension = nvrhi::TextureDimension::Texture2D;
+            dbDesc.format = nvrhi::Format::RG32_FLOAT;
+            dbDesc.width = froxelDims[0];
+            dbDesc.height = froxelDims[1];
+            dbDesc.mipLevels = 1;
+            dbDesc.isUAV = true;
+            dbDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+            dbDesc.keepInitialState = true;
+            dryResources.depthBoundsTex2D[frameIndex] = rhi::createTexture(
+                device, dbDesc, "RhiLightShaftVolumePass dry depthBounds " + std::to_string(frameIndex));
+            if (dryResources.depthBoundsTex2D[frameIndex] == nullptr)
+            {
+                return false;
+            }
+            dryResources.depthBoundsWidth[frameIndex] = froxelDims[0];
+            dryResources.depthBoundsHeight[frameIndex] = froxelDims[1];
+        }
+        else if (frameContext != nullptr)
+        {
+            frameContext->Retire(std::move(dryResources.paramsWithDepthSet[frameIndex]));
+            frameContext->Retire(std::move(dryResources.depthBoundsSet[frameIndex]));
+            frameContext->Retire(std::move(dryResources.depthWorldTexture[frameIndex]));
+            frameContext->Retire(std::move(dryResources.primaryToReflRefrTexture[frameIndex]));
+            dryResources.paramsWithDepthSet[frameIndex] = nullptr;
+            dryResources.depthBoundsSet[frameIndex] = nullptr;
+            dryResources.depthWorldTexture[frameIndex] = nullptr;
+            dryResources.primaryToReflRefrTexture[frameIndex] = nullptr;
+        }
+
+        const std::string slotSuffix = " frame " + std::to_string(frameIndex);
+        dryResources.depthWorldTexture[frameIndex] = rhi::wrapEngineStorageImage(
+            device, depthHandle, depthView, depthFormat, depthExtent.width, depthExtent.height,
+            "RhiLightShaftVolumePass dry depthWorld" + slotSuffix);
+        dryResources.primaryToReflRefrTexture[frameIndex] = rhi::wrapEngineStorageImage(
+            device, primaryHandle, primaryView, primaryFormat, primaryExtent.width, primaryExtent.height,
+            "RhiLightShaftVolumePass dry primaryToReflRefr" + slotSuffix);
+        if (dryResources.depthWorldTexture[frameIndex] == nullptr ||
+            dryResources.primaryToReflRefrTexture[frameIndex] == nullptr)
+        {
+            RetireDryDepthBoundsSlot(frameIndex);
+            return false;
+        }
+
+        nvrhi::BindingSetDesc dbSetDesc;
+        dbSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, dryResources.depthWorldTexture[frameIndex]));
+        dbSetDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            1, dryResources.depthBoundsTex2D[frameIndex], nvrhi::Format::RG32_FLOAT,
+            nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
+        dbSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, pEffectiveOccluder));
+        dbSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, dryResources.primaryToReflRefrTexture[frameIndex]));
+        dryResources.depthBoundsSet[frameIndex] = device->createBindingSet(dbSetDesc, depthBoundsLayout);
+
+        nvrhi::BindingSetDesc paramsDesc;
+        paramsDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, dryResources.paramsBuffer[frameIndex]));
+        paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, dryResources.dummyHistoryTex3D));
+        paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, dryResources.dummyLightListBuffer));
+        paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, dryResources.dummyRayCounterBuffer));
+        paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, dryResources.dummySunVisibilityBuffer));
+        paramsDesc.addItem(nvrhi::BindingSetItem::Sampler(5, sampler));
+        paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, dryResources.depthBoundsTex2D[frameIndex]));
+        paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, dryResources.depthBoundsTex2D[frameIndex]));
+        dryResources.paramsWithDepthSet[frameIndex] = device->createBindingSet(paramsDesc, paramsLayout);
+
+        if (dryResources.depthBoundsSet[frameIndex] == nullptr ||
+            dryResources.paramsWithDepthSet[frameIndex] == nullptr)
+        {
+            RetireDryDepthBoundsSlot(frameIndex);
+            return false;
+        }
+
+        dryResources.depthWorldHandle[frameIndex] = depthHandle;
+        dryResources.primaryToReflRefrHandle[frameIndex] = primaryHandle;
+        dryResources.depthWorldWidth[frameIndex] = depthExtent.width;
+        dryResources.depthWorldHeight[frameIndex] = depthExtent.height;
+        dryResources.occluderDepthTexture[frameIndex] = pEffectiveOccluder;
+        dryResources.occluderDepthHandle[frameIndex] = occluderHandle;
+    }
+
+    pCommandList->beginTrackingTextureState(dryResources.depthWorldTexture[frameIndex],
+                                            nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->beginTrackingTextureState(dryResources.primaryToReflRefrTexture[frameIndex],
+                                            nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(dryResources.depthBoundsTex2D[frameIndex],
+                                  nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+
+    nvrhi::ComputeState dbState;
+    dbState.setPipeline(depthBoundsPipeline);
+    dbState.addBindingSet(dryResources.depthBoundsSet[frameIndex]);
+    dbState.addBindingSet(dryResources.uniformSet[frameIndex]);
+    pCommandList->setComputeState(dbState);
+    pCommandList->dispatch((froxelDims[0] + 7u) / 8u, (froxelDims[1] + 7u) / 8u, 1u);
+
+    pCommandList->setTextureState(dryResources.depthBoundsTex2D[frameIndex],
+                                  nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setTextureState(dryResources.depthWorldTexture[frameIndex],
+                                  nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(dryResources.primaryToReflRefrTexture[frameIndex],
+                                  nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+    return true;
+}
+
 bool RhiLightShaftVolumePass::RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                                                    uint32_t frameIndex,
                                                    nvrhi::IBuffer *pUniformBuffer,
                                                    nvrhi::rt::IAccelStruct *pTopLevel,
                                                    nvrhi::IBindingSet *pLightSet,
-                                                   const uint32_t froxelDims[3])
+                                                   const uint32_t froxelDims[3],
+                                                   const DepthBoundsInput &depthBounds)
 {
     if (froxelDims == nullptr || froxelDims[0] == 0u || froxelDims[1] == 0u || froxelDims[2] == 0u ||
         !EnsureDryResources(pCommandList) ||
@@ -1138,7 +1328,14 @@ bool RhiLightShaftVolumePass::RenderDryFroxelsOnly(nvrhi::ICommandList *pCommand
         return false;
     }
 
-    const Params dryParams{};
+    const bool hasDryDepthBounds =
+        PrepareDryDepthBounds(pCommandList, frameIndex, depthBounds, froxelDims);
+
+    Params dryParams{};
+    dryParams.volumeSizeX = froxelDims[0];
+    dryParams.volumeSizeY = froxelDims[1];
+    dryParams.volumeSizeZ = froxelDims[2];
+    dryParams.depthBoundsEnabled = hasDryDepthBounds ? 1u : 0u;
     rhi::writeBuffer(pCommandList, dryResources.paramsBuffer[frameIndex], &dryParams, sizeof(dryParams));
 
     pCommandList->setTextureState(dryResources.dummyVolumeTex3D, nvrhi::AllSubresources,
@@ -1148,7 +1345,8 @@ bool RhiLightShaftVolumePass::RenderDryFroxelsOnly(nvrhi::ICommandList *pCommand
     nvrhi::ComputeState state;
     state.setPipeline(volumePipeline);
     state.addBindingSet(dryResources.tlasSet[frameIndex]);
-    state.addBindingSet(dryResources.paramsSet[frameIndex]);
+    state.addBindingSet(hasDryDepthBounds ? dryResources.paramsWithDepthSet[frameIndex]
+                                          : dryResources.paramsSet[frameIndex]);
     state.addBindingSet(dryResources.uniformSet[frameIndex]);
     state.addBindingSet(dryResources.dummyVolumeUavSet);
     state.addBindingSet(textureTable->GetTable());
@@ -1244,7 +1442,8 @@ bool RhiLightShaftVolumePass::RenderVolume(const VolumeRenderInputs &inputs)
     if (!inputs.mediumActive)
     {
         return RenderDryFroxelsOnly(inputs.pCommandList, inputs.frameIndex, inputs.pUniformBuffer,
-                                    inputs.pTopLevel, inputs.pLightSet, inputs.froxelDims);
+                                    inputs.pTopLevel, inputs.pLightSet, inputs.froxelDims,
+                                    inputs.depthBounds);
     }
 
     const Params &params = *inputs.pParams;

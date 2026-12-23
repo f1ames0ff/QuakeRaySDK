@@ -1063,10 +1063,96 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     nvrhi::rt::DispatchRaysArguments args;
     args.setDimensions(width, height, 1);
     pCommandList->dispatchRays(args);
+    target.particleLayerCleared = false;
 
     // Move any SRV-only images (currently the two 1/3-res LF ping SRVs; image 25 is bound as a UAV)
     // back to UnorderedAccess; all UAV images are already in GENERAL.
     RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
+}
+
+void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommandList,
+                                                   uint32_t frameIndex,
+                                                   const Framebuffers *pFramebuffers,
+                                                   uint32_t width,
+                                                   uint32_t height)
+{
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        pFramebuffers == nullptr || width == 0 || height == 0)
+    {
+        return;
+    }
+
+    // Q2ParticleLayer is created without VK_IMAGE_USAGE_TRANSFER_DST_BIT (flags == 0 in
+    // GenerateShaderCommon.py), so vkCmdClearColorImage would fail Vulkan validation. That is
+    // safe to skip because CmCheckerboard.comp.hlsl:126 only reads Q2ParticleLayer when
+    // abs(glass) >= 4.0, RaygenPrimary.hlsli zeroes Q2GlassFilter every frame before any
+    // early-out, and only GLASS/WATER hits (which force HasReflRefrGeometry == true and run
+    // RtQ2ReflectRefract, clearing Q2ParticleLayer) write >= 4.0.
+    if ((ShFramebuffers_Flags[FB_IMAGE_INDEX_Q2_PARTICLE_LAYER] &
+         FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) == 0u)
+    {
+        return;
+    }
+
+    const ResolutionState resolutionState = { width, height, width, height };
+    const auto [image, view, format, extent] =
+        pFramebuffers->GetImageHandles(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER, frameIndex, resolutionState);
+    const uint64_t handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    if (handle == 0 || extent.width == 0 || extent.height == 0)
+    {
+        return;
+    }
+
+    Target &target = targets[frameIndex];
+    if (target.particleLayerCleared && target.particleLayerClearHandle == handle)
+    {
+        return;
+    }
+
+    nvrhi::ITexture *clearTarget = nullptr;
+    constexpr uint32_t kParticleLayerSlot = 25u;
+    static_assert(FRAMEBUFFER_BINDINGS[kParticleLayerSlot].image == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,
+                  "Update kParticleLayerSlot if FRAMEBUFFER_BINDINGS changes");
+    if (target.framebufferTextures[kParticleLayerSlot] != nullptr &&
+        target.imageHandles[kParticleLayerSlot] == handle)
+    {
+        clearTarget = target.framebufferTextures[kParticleLayerSlot].Get();
+    }
+    else
+    {
+        if (target.particleLayerClearTexture == nullptr || target.particleLayerClearHandle != handle ||
+            target.particleLayerClearTexture->getDesc().width != extent.width ||
+            target.particleLayerClearTexture->getDesc().height != extent.height)
+        {
+            if (frameContext != nullptr && target.particleLayerClearTexture != nullptr)
+            {
+                frameContext->Retire(target.particleLayerClearTexture);
+            }
+            const std::string debugName =
+                "RhiRtReflRefrPass Q2ParticleLayer clear frame " + std::to_string(frameIndex);
+            target.particleLayerClearTexture = rhi::wrapEngineStorageImage(
+                device, handle, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)), format,
+                extent.width, extent.height, debugName);
+            if (target.particleLayerClearTexture == nullptr)
+            {
+                target.particleLayerClearHandle = 0;
+                target.particleLayerCleared = false;
+                return;
+            }
+        }
+        clearTarget = target.particleLayerClearTexture.Get();
+    }
+
+    pCommandList->beginTrackingTextureState(
+        clearTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->clearTextureFloat(
+        clearTarget, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    pCommandList->setTextureState(
+        clearTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    target.particleLayerClearHandle = handle;
+    target.particleLayerCleared = true;
 }
 
 void RhiRtReflRefrPass::ReleaseTargets()
@@ -1097,6 +1183,10 @@ void RhiRtReflRefrPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.particleLayerClearTexture != nullptr)
+        {
+            frameContext->Retire(target.particleLayerClearTexture);
+        }
     }
 
     target.framebufferSet = nullptr;
@@ -1106,6 +1196,9 @@ void RhiRtReflRefrPass::ReleaseFramebufferTarget(Target &target)
         texture = nullptr;
     }
 
+    target.particleLayerClearTexture = nullptr;
+    target.particleLayerClearHandle = 0;
+    target.particleLayerCleared = false;
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
     target.height = 0;

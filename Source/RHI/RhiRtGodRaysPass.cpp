@@ -342,6 +342,11 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
             texture = nullptr;
         }
 
+        target.idleFilteredTexture = nullptr;
+        target.idleFilteredHandle = 0;
+        target.idleFilteredWidth = 0;
+        target.idleFilteredHeight = 0;
+        target.idleFilteredCleared = false;
         target.uniformSet = nullptr;
         target.uniformBuffer = nullptr;
         target.lightShaftVolumeTexture = nullptr;
@@ -1742,6 +1747,80 @@ void RhiRtGodRaysPass::ClearFilteredGodRaysDirect(nvrhi::ICommandList *pCommandL
     pCommandList->commitBarriers();
 }
 
+void RhiRtGodRaysPass::ClearFilteredGodRaysIdle(nvrhi::ICommandList *pCommandList,
+                                                uint32_t frameIndex,
+                                                const Framebuffers *pFramebuffers,
+                                                uint32_t width,
+                                                uint32_t height)
+{
+    if (pFramebuffers == nullptr)
+    {
+        return;
+    }
+
+    const ResolutionState resolutionState = { width, height, 0, 0 };
+    const auto [image, view, format, extent] =
+        pFramebuffers->GetImageHandles(FB_IMAGE_INDEX_GOD_RAYS_FILTERED, frameIndex, resolutionState);
+    const uint64_t imageHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    if (imageHandle == 0 || extent.width != width || extent.height != height)
+    {
+        return;
+    }
+
+    Target &target = targets[frameIndex];
+    if (target.idleFilteredCleared && target.idleFilteredHandle == imageHandle &&
+        target.idleFilteredWidth == width && target.idleFilteredHeight == height)
+    {
+        return;
+    }
+
+    nvrhi::ITexture *clearTarget = nullptr;
+    if (target.engineTextures[IMAGE_GOD_RAYS_FILTERED] != nullptr &&
+        target.imageHandles[IMAGE_GOD_RAYS_FILTERED] == imageHandle &&
+        target.width == width && target.height == height)
+    {
+        clearTarget = target.engineTextures[IMAGE_GOD_RAYS_FILTERED].Get();
+    }
+    else
+    {
+        if (target.idleFilteredTexture == nullptr || target.idleFilteredHandle != imageHandle ||
+            target.idleFilteredWidth != width || target.idleFilteredHeight != height)
+        {
+            if (frameContext != nullptr && target.idleFilteredTexture != nullptr)
+            {
+                frameContext->Retire(target.idleFilteredTexture);
+            }
+            const std::string debugName =
+                "RhiRtGodRaysPass idle GOD_RAYS_FILTERED frame " + std::to_string(frameIndex);
+            target.idleFilteredTexture = rhi::wrapEngineStorageImage(
+                device, imageHandle, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)),
+                format, extent.width, extent.height, debugName);
+            if (target.idleFilteredTexture == nullptr)
+            {
+                target.idleFilteredHandle = 0;
+                target.idleFilteredWidth = 0;
+                target.idleFilteredHeight = 0;
+                target.idleFilteredCleared = false;
+                return;
+            }
+        }
+        clearTarget = target.idleFilteredTexture.Get();
+    }
+
+    pCommandList->beginTrackingTextureState(clearTarget, nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->clearTextureFloat(clearTarget, nvrhi::AllSubresources,
+                                    nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    pCommandList->setTextureState(clearTarget, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    target.idleFilteredHandle = imageHandle;
+    target.idleFilteredWidth = width;
+    target.idleFilteredHeight = height;
+    target.idleFilteredCleared = true;
+}
+
 void RhiRtGodRaysPass::RecordVolumeShaftsDispatch(nvrhi::ICommandList *pCommandList,
                                                   uint32_t frameIndex,
                                                   const Target &target,
@@ -1857,6 +1936,7 @@ bool RhiRtGodRaysPass::RecordActiveRenderInput(const RenderInputs &inputs,
     {
         RequireImageUnorderedAccess(inputs.pCommandList, target, GOD_RAYS_RESTORE_IMAGES[i]);
     }
+    inputs.pCommandList->commitBarriers();
 
     target.reflectionsPending = reflectionsFollow;
     target.sunReflectionsPending = sunRefl;
@@ -1879,22 +1959,23 @@ bool RhiRtGodRaysPass::RenderInput(const RenderInputs &inputs)
     targets[inputs.frameIndex].sunReflectionsPending = false;
     targets[inputs.frameIndex].volumeShaftsPending = false;
 
-    Target *pTarget = PrepareFrame(inputs.frameIndex, inputs.pFramebuffers, inputs.width, inputs.height,
-                                   inputs.pUniformBuffer);
-    if (pTarget == nullptr)
-    {
-        return false;
-    }
-
     const Params &params = *inputs.pParams;
     const bool sunGodRaysActive = IsSunGodRaysActive(params, inputs.debugShowGodRays);
     const bool volumeShaftsActive = (params.lightShaftCount > 0u || params.volumeActive != 0u);
 
-    // Idle fast-clear path: when neither volumetric sun shafts nor volumetric fog/light-shafts
-    // are active, clear GOD_RAYS_FILTERED directly instead of running clear + full-screen 5x5 filter.
+    // Idle fast-clear path: check BEFORE PrepareFrame so inactive god rays / light shafts do NOT
+    // allocate the 4 full-res RGBA16F internal textures (253 MiB @ 4K) or wrap all 12 G-buffers.
     if (!sunGodRaysActive && !volumeShaftsActive)
     {
-        ClearFilteredGodRaysDirect(inputs.pCommandList, *pTarget);
+        ClearFilteredGodRaysIdle(inputs.pCommandList, inputs.frameIndex,
+                                 inputs.pFramebuffers, inputs.width, inputs.height);
+        return false;
+    }
+
+    Target *pTarget = PrepareFrame(inputs.frameIndex, inputs.pFramebuffers, inputs.width, inputs.height,
+                                   inputs.pUniformBuffer);
+    if (pTarget == nullptr)
+    {
         return false;
     }
 
@@ -1903,6 +1984,7 @@ bool RhiRtGodRaysPass::RenderInput(const RenderInputs &inputs)
         return false;
     }
 
+    pTarget->idleFilteredCleared = false;
     return RecordActiveRenderInput(inputs, *pTarget, sunGodRaysActive, volumeShaftsActive);
 }
 
@@ -1957,6 +2039,20 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
     if (runSunRefl && godRaysEnabled != 0)
     {
         RequireImageUnorderedAccess(pCommandList, target, IMAGE_GOD_RAYS);
+        // When RecordDryTransparencyFroxels, RecordReflRefrPass, and runVolumeShafts are all
+        // skipped between RenderInput and RenderReflections on the same command list, NVRHI sees
+        // identical binding sets (bindingUpdateMask == 0) and skips re-transitioning the trace
+        // SRVs from GENERAL back to SHADER_READ_ONLY_OPTIMAL; require them explicitly.
+        for (uint32_t i = 0; i < TRACE_FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            if (!TRACE_FRAMEBUFFER_BINDINGS[i].isUAV)
+            {
+                pCommandList->setTextureState(
+                    target.engineTextures[TRACE_FRAMEBUFFER_BINDINGS[i].imageSlot],
+                    nvrhi::AllSubresources,
+                    nvrhi::ResourceStates::NonPixelShaderResource);
+            }
+        }
 
         const uint32_t halfWidth = (width + 1) / 2;
         const uint32_t halfHeight = (height + 1) / 2;
@@ -1990,6 +2086,7 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
     {
         RequireImageUnorderedAccess(pCommandList, target, GOD_RAYS_RESTORE_IMAGES[i]);
     }
+    pCommandList->commitBarriers();
 }
 
 void RhiRtGodRaysPass::RenderReflections(nvrhi::ICommandList *pCommandList,
@@ -2168,6 +2265,10 @@ void RhiRtGodRaysPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.idleFilteredTexture != nullptr)
+        {
+            frameContext->Retire(target.idleFilteredTexture);
+        }
     }
 
     for (nvrhi::TextureHandle &texture : target.engineTextures)
@@ -2175,6 +2276,11 @@ void RhiRtGodRaysPass::ReleaseFramebufferTarget(Target &target)
         texture = nullptr;
     }
 
+    target.idleFilteredTexture = nullptr;
+    target.idleFilteredHandle = 0;
+    target.idleFilteredWidth = 0;
+    target.idleFilteredHeight = 0;
+    target.idleFilteredCleared = false;
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
     target.height = 0;

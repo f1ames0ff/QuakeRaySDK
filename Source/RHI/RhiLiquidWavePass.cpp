@@ -867,16 +867,31 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
     }
 
     const uint32_t slot = inputs.frameIndex;
+    const bool clearedOrRebuilt = needGpuInit || pendingClear ||
+                                  (inputs.staticGeneration != lastUploadedStaticGeneration);
     if (needGpuInit || pendingClear)
     {
         RecordClearState(pCommandList);
     }
     if (!UploadStaticMeshDataIfChanged(pCommandList, inputs.staticGeneration, inputs.pWaveBuild))
     {
+        updatedLastFrame = false;
         return;
     }
 
     BuildGpuImpulseList(inputs, inputs.pWaveBuild, gpuImpulsesScratch);
+    const uint32_t cpuImpulseCount = static_cast<uint32_t>(gpuImpulsesScratch.size());
+    if (clearedOrRebuilt || cpuImpulseCount > 0u || inputs.hasActiveGpuParticleImpulses)
+    {
+        activeWaveFramesRemaining = kActiveWaveFramesOnImpulse;
+    }
+
+    if (activeWaveFramesRemaining == 0u)
+    {
+        updatedLastFrame = false;
+        return;
+    }
+
     if (!gpuImpulsesScratch.empty())
     {
         rhi::writeBuffer(pCommandList, cpuImpulseBuffers[slot],
@@ -891,7 +906,6 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
     float axisY[3] = {};
     BuildLiquidWaveBasis(up, axisX, axisY);
 
-    const uint32_t cpuImpulseCount = static_cast<uint32_t>(gpuImpulsesScratch.size());
     if (inputs.dt > 0.0f || cpuImpulseCount > 0u || simStepSeq == 0u)
     {
         simStepSeq++;
@@ -921,6 +935,12 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
         HasActiveWaveWork(inputs.pWaveBuild, uploadedRestVertexCount, cpuImpulseCount);
     DispatchWaveSimulation(pCommandList, slot, hasPoolsOrImpulses);
     DispatchVertexDisplacement(pCommandList, slot, inputs, ap);
+    updatedLastFrame = hasPoolsOrImpulses || (uploadedRestVertexCount > 0u && inputs.pStaticVertexDataBuffer != nullptr);
+    if (inputs.dt > 0.0f && cpuImpulseCount == 0u && !inputs.hasActiveGpuParticleImpulses &&
+        activeWaveFramesRemaining > 0u)
+    {
+        activeWaveFramesRemaining--;
+    }
 }
 
 void RhiLiquidWavePass::ReleaseTargets()
@@ -982,6 +1002,8 @@ void RhiLiquidWavePass::ReleaseTargets()
 
     uploadedRestVertexCount = 0u;
     lastUploadedStaticGeneration = 0u;
+    activeWaveFramesRemaining = 0u;
+    updatedLastFrame = false;
     needGpuInit = true;
     pendingClear = false;
     pingPongIndex = 0u;
