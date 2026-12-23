@@ -3150,11 +3150,32 @@ bool NvrhiFrameSkeleton::AreDecalAndSmokeReadyForParallel(uint32_t frameIndex,
 bool NvrhiFrameSkeleton::AreSkyPassesReadyForParallel(const SkyFrameInputs &sky,
                                                       const ShGlobalUniform *rawUniform) const
 {
-    if (rawUniform->skyType == SKY_TYPE_PROCEDURAL && sky.cloudsLayer &&
-        cloudsPass != nullptr && cloudsPass->IsCreated() &&
-        !cloudsPass->IsReadyForParallel(sky.cloudsQuality))
+    if (rawUniform->skyType == SKY_TYPE_PROCEDURAL)
     {
-        return false;
+        if (proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated() &&
+            !proceduralSkyPass->IsReadyForParallel())
+        {
+            return false;
+        }
+        if (sky.cloudsLayer && cloudsPass != nullptr && cloudsPass->IsCreated() &&
+            !cloudsPass->IsReadyForParallel(sky.cloudsQuality))
+        {
+            return false;
+        }
+    }
+
+    if (liquidWavePass != nullptr && liquidWavePass->IsCreated())
+    {
+        bool hasPools = false;
+        if (accelStructs != nullptr && accelStructs->GetASManager() != nullptr &&
+            accelStructs->GetASManager()->GetStaticCollector() != nullptr)
+        {
+            hasPools = !accelStructs->GetASManager()->GetStaticCollector()->GetLiquidWaveBuildResult().pools.empty();
+        }
+        if (!liquidWavePass->IsReadyForParallel(hasPools))
+        {
+            return false;
+        }
     }
 
     return !(!sky.disableRasterization && rawUniform->skyType == SKY_TYPE_RASTERIZED_GEOMETRY &&
