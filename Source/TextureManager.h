@@ -129,8 +129,7 @@ private:
 
     void RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t textureIndex, const uint8_t *pData);
 
-    uint32_t GenerateMaterialIndex(const MaterialTextures &materialTextures);
-    uint32_t GenerateMaterialIndex(const std::vector<uint32_t> &materialIndices);
+    uint32_t GenerateMaterialIndex();
 
     uint32_t InsertMaterial(const MaterialTextures &materialTextures, bool isUpdateable);
     uint32_t InsertAnimatedMaterial(std::vector<uint32_t> &materialIndices);
@@ -176,6 +175,7 @@ private:
     mutable std::shared_mutex materialsMutex;
     rgl::unordered_map<uint32_t, AnimatedMaterial> animatedMaterials;
     rgl::unordered_map<uint32_t, Material> materials;
+    uint32_t nextMaterialId = 1u;
 
     uint32_t waterNormalTextureIndex;
 

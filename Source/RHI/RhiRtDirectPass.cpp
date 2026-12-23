@@ -1629,7 +1629,8 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
             target.lightStagingHandles[i] = copy.staging;
         }
 
-        pCommandList->copyBuffer(target.lightWraps[bufferIndex], 0, target.lightStagingWraps[i], 0, copy.size);
+        pCommandList->copyBuffer(target.lightWraps[bufferIndex], copy.offset,
+                                 target.lightStagingWraps[i], copy.offset, copy.size);
     }
 
     RecordFrameGridObbCopy(pCommandList, target, copies.gridObbs.staging, copies.gridObbs.size, frameIndex);

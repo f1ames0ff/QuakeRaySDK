@@ -19,7 +19,6 @@
 
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #include "qray/qray.h"
@@ -27,12 +26,14 @@
 #include "Containers.h"
 #include "AutoBuffer.h"
 #include "DeferredLightUploads.h"
+#include "FlatUidTable.h"
 #include "LightDefs.h"
 #include "LightGrid.h"
 
 namespace qray
 {
 
+struct ShDtalMember;
 struct ShLightEncoded;
 
 constexpr uint64_t kLightUidHole = ~0ull;
@@ -141,6 +142,7 @@ public:
         VkDeviceSize size;
         // Capacity of 'staging' when it is not the fixed binding size, else 0.
         VkDeviceSize bufferSize = 0;
+        VkDeviceSize offset = 0;
     };
 
     struct FrameCopies
@@ -177,11 +179,23 @@ private:
     LightArrayIndex GetIndex(const ShLightEncoded &encodedLight) const;
     void IncrementCount(const ShLightEncoded &encodedLight);
     bool AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
+    bool AddLightUnlocked(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
     void AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
                           const LightGridSource &gridSource);
+    void AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
+                                  const LightGridSource &gridSource);
     void AddLightShaft(const LightShaft &shaft);
-    void AddDtalGroupLightShafts(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
-                                 uint32_t textureIndex);
+    void AddLightShaftUnlocked(const LightShaft &shaft);
+    void AddDtalGroupLightShaftsUnlocked(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
+                                         uint32_t textureIndex);
+    void InvalidateDtalRangeCachesLocked(uint32_t diffBegin, uint32_t diffEnd);
+    void UpdateDtalMembersCpuAndCurrentSlotLocked(uint32_t frameIndex, const QrDtalMemberUpload *pMembers,
+                                                  uint32_t memberCount);
+    float GetOrComputeDtalGroupNormalSpreadLocked(const QrDtalGroupUploadInfo &info);
+    void ResolveCachedLightGridGeomLocked(const ShLightEncoded &encoded, const LightGridSource &source,
+                                          const ShDtalMember *pDtalMembers, uint32_t dtalCount,
+                                          LightGridObb &outObb, uint32_t &outDirBits);
+    void FlushPrevToCurStagingLocked(uint32_t frameIndex) const;
 
     void CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
     void BeginLightGridFrame();
@@ -204,9 +218,41 @@ private:
     bool                        clusterSkyVisCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
 
     std::shared_ptr<AutoBuffer> dtalMembersBuffer;
+    std::vector<ShDtalMember>   dtalMembersCpu;
     std::vector<LightShaft>     lightShafts;
     uint32_t                    dtalMemberCount = 0;
+    uint64_t                    dtalGeneration = 1;
+    uint64_t                    dtalUploadedGeneration[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    dtalDirtyBegin[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    dtalDirtyEnd[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    dtalMembersCopyBegin[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    dtalMembersCopyEnd[MAX_FRAMES_IN_FLIGHT] = {};
     bool                        dtalMembersCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+
+    struct CachedDtalSpread
+    {
+        uint32_t memberBase = 0;
+        uint32_t memberCount = 0;
+        float    center[3] = {};
+        float    normal[3] = {};
+        float    normalSpread = 1.0f;
+    };
+    robin_hood::unordered_flat_map<uint64_t, CachedDtalSpread> cachedDtalSpread;
+
+    struct CachedLightGridGeom
+    {
+        uint32_t     lightType = 0;
+        uint32_t     memberBase = 0;
+        uint32_t     memberCount = 0;
+        float        origin[3] = {};
+        float        reach = 0.0f;
+        float        radius = 0.0f;
+        float        coneCosOuter = 0.0f;
+        float        data[8][4] = {};
+        uint32_t     dirBits = 0;
+        LightGridObb obb = {};
+    };
+    robin_hood::unordered_flat_map<uint64_t, CachedLightGridGeom> cachedLightGridGeom;
 
     Buffer                      lightGridOffsets;
     Buffer                      lightGridIds;
@@ -227,10 +273,13 @@ private:
     uint32_t                    deviceGridSeed = 0;
     bool                        deviceGridSeedValid = false;
     std::vector<LightGridSource> nativeGridSources;
-    std::unordered_map<uint64_t, float> gridReachOverrides;
+    robin_hood::unordered_flat_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;
     std::vector<LightGridSource> prevFinalizedGridSources;
+    static constexpr uint32_t kPrevGridSourceTableCapacity = 8192u;
+    FlatUidTable<kPrevGridSourceTableCapacity> prevGridSourceTable;
+    std::vector<uint8_t>        prevGridSourceMatched;
     bool                        prevFinalizedGridSourcesValid = false;
     bool                        lastGridEnabled = false;
     struct PeakLightState
@@ -238,7 +287,7 @@ private:
         float peakPower;
         float peakReach;
     };
-    std::unordered_map<uint64_t, PeakLightState> peakGridSources;
+    robin_hood::unordered_flat_map<uint64_t, PeakLightState> peakGridSources;
     struct ActiveDirtyLightAabb
     {
         float    min[4];
@@ -286,6 +335,8 @@ private:
                         uint32_t textureIndex);
 
     std::shared_ptr<AutoBuffer> prevToCurIndex;
+    std::vector<uint32_t>       prevToCurCpu[MAX_FRAMES_IN_FLIGHT];
+    mutable bool                prevToCurStagingDirty[MAX_FRAMES_IN_FLIGHT] = {};
 
     RegistryEntry registry[MAX_FRAMES_IN_FLIGHT][LIGHT_REGISTRY_SIZE] = {};
     uint32_t registryGeneration[MAX_FRAMES_IN_FLIGHT] = {};

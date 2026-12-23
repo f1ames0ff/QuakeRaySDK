@@ -939,25 +939,13 @@ bool TextureManager::ChangeAnimatedMaterialFrame(uint32_t animMaterial, uint32_t
     return true;
 }
 
-uint32_t TextureManager::GenerateMaterialIndex(const MaterialTextures &materialTextures)
+uint32_t TextureManager::GenerateMaterialIndex()
 {
-    uint32_t materialIndex = std::accumulate(materialTextures.indices, materialTextures.indices + TEXTURES_PER_MATERIAL_COUNT, 0u);
+    uint32_t materialIndex = nextMaterialId++;
 
     while (materialIndex == QR_NO_MATERIAL || materials.count(materialIndex) != 0 || animatedMaterials.count(materialIndex) != 0)
     {
-        materialIndex++;
-    }
-
-    return materialIndex;
-}
-
-uint32_t TextureManager::GenerateMaterialIndex(const std::vector<uint32_t> &materialIndices)
-{
-    uint32_t materialIndex = std::accumulate(materialIndices.begin(), materialIndices.end(), 0u);
-
-    while (materialIndex == QR_NO_MATERIAL || materials.count(materialIndex) != 0 || animatedMaterials.count(materialIndex) != 0)
-    {
-        materialIndex++;
+        materialIndex = nextMaterialId++;
     }
 
     return materialIndex;
@@ -974,7 +962,7 @@ uint32_t TextureManager::InsertMaterial(const MaterialTextures &materialTextures
     }
 
     std::unique_lock<std::shared_mutex> lock(materialsMutex);
-    const uint32_t materialIndex = GenerateMaterialIndex(materialTextures);
+    const uint32_t materialIndex = GenerateMaterialIndex();
 
     materials[materialIndex] = Material
     {
@@ -996,7 +984,7 @@ uint32_t TextureManager::InsertAnimatedMaterial(std::vector<uint32_t> &materialI
     }
 
     std::unique_lock<std::shared_mutex> lock(materialsMutex);
-    const uint32_t animMaterialIndex = GenerateMaterialIndex(materialIndices);
+    const uint32_t animMaterialIndex = GenerateMaterialIndex();
 
     animatedMaterials[animMaterialIndex] = AnimatedMaterial
     {

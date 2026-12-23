@@ -17,8 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 
 namespace qray
@@ -27,12 +27,12 @@ namespace qray
 template <uint32_t Capacity>
 class FlatUidTable
 {
-    static_assert(Capacity >= 16u && (Capacity & (Capacity - 1u)) == 0u,
-                  "FlatUidTable Capacity must be a power of two >= 16");
+    static_assert(Capacity >= 16u && Capacity <= (1u << 30u) && (Capacity & (Capacity - 1u)) == 0u,
+                  "FlatUidTable Capacity must be a power of two in [16, 2^30]");
 
 public:
     FlatUidTable()
-        : entries(std::make_unique<Entry[]>(Capacity))
+        : entries(std::make_unique<Entry[]>(kBucketCount))
     {}
 
     void ResetForNextGeneration() noexcept
@@ -40,7 +40,7 @@ public:
         liveCount = 0u;
         if (currentGeneration == UINT32_MAX)
         {
-            std::memset(entries.get(), 0, sizeof(Entry) * Capacity);
+            std::fill_n(entries.get(), kBucketCount, Entry{});
             currentGeneration = 1u;
         }
         else
@@ -58,7 +58,7 @@ public:
     bool Find(uint64_t key, uint32_t *outValue = nullptr) const noexcept
     {
         uint32_t slot = HashKey(key);
-        for (uint32_t step = 0u; step < Capacity; ++step)
+        for (uint32_t step = 0u; step < kBucketCount; ++step)
         {
             const Entry &entry = entries[slot];
             if (entry.generation != currentGeneration)
@@ -73,7 +73,7 @@ public:
                 }
                 return true;
             }
-            slot = (slot + 1u) & (Capacity - 1u);
+            slot = (slot + 1u) & kBucketMask;
         }
         return false;
     }
@@ -86,12 +86,12 @@ public:
     bool TryInsertOrAssign(uint64_t key, uint32_t value, bool *outInsertedNew = nullptr) noexcept
     {
         uint32_t slot = HashKey(key);
-        for (uint32_t step = 0u; step < Capacity; ++step)
+        for (uint32_t step = 0u; step < kBucketCount; ++step)
         {
             Entry &entry = entries[slot];
             if (entry.generation != currentGeneration)
             {
-                if (liveCount + 1u >= Capacity)
+                if (liveCount >= kMaxEntries)
                 {
                     if (outInsertedNew != nullptr)
                     {
@@ -118,7 +118,7 @@ public:
                 }
                 return true;
             }
-            slot = (slot + 1u) & (Capacity - 1u);
+            slot = (slot + 1u) & kBucketMask;
         }
         if (outInsertedNew != nullptr)
         {
@@ -137,7 +137,22 @@ public:
         return currentGeneration;
     }
 
+    static constexpr uint32_t BucketCount() noexcept
+    {
+        return kBucketCount;
+    }
+
+    static constexpr uint32_t MaxEntries() noexcept
+    {
+        return kMaxEntries;
+    }
+
 private:
+    // Double the backing array to keep linear-probing load factor < 50% even at full capacity.
+    static constexpr uint32_t kBucketCount = Capacity * 2u;
+    static constexpr uint32_t kBucketMask = kBucketCount - 1u;
+    static constexpr uint32_t kMaxEntries = Capacity - 1u;
+
     struct Entry
     {
         uint64_t key = 0;
@@ -153,7 +168,7 @@ private:
         h ^= h >> 33u;
         h *= 0xc4ceb9fe1a85ec53ull;
         h ^= h >> 33u;
-        return static_cast<uint32_t>(h) & (Capacity - 1u);
+        return static_cast<uint32_t>(h) & kBucketMask;
     }
 
     std::unique_ptr<Entry[]> entries;

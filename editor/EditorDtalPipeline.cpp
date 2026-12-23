@@ -22,9 +22,13 @@
 #include "EditorSpatial.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace
@@ -2783,25 +2787,285 @@ void MergeDynamicDirectionalCandidates(const EditorMaterialEmission &emission,
     }
 }
 
-std::vector<EditorEmissiveLight> CollectDynamicMeshLightCandidates(
-    const EditorDynamicMeshDtalRequest &request, const std::vector<ModelTriRank> &ranked,
-    bool masked)
+namespace
 {
-    const EditorRenderSettings &settings = *request.settings;
-    const EditorMaterialParams &params = *request.params;
-    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
-    const float globalFactor =
-        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
+
+constexpr size_t kMaxDynamicDtalCacheEntries = 256u;
+
+struct CachedDynamicMeshCluster
+{
+    EditorEmissiveLight light;
+    bool usesGlowMean = false;
+};
+
+using CachedDynamicMeshClusterList = std::vector<CachedDynamicMeshCluster>;
+using CachedDynamicMeshClusterPtr = std::shared_ptr<const CachedDynamicMeshClusterList>;
+
+struct DynamicMeshDtalCacheKey
+{
+    uint64_t modelKey = 0;
+    uint32_t skin = 0;
+    uint32_t frame = 0;
+    uint64_t vertexCount = 0;
+    uint64_t indexCount = 0;
+    uint64_t triangleHash = 0;
+    uint32_t glowUvBits[4] = {};
+    uint8_t  masked = 0;
+    uint8_t  hasGlow = 0;
+    uint8_t  directionalMode = 0;
+    uint8_t  reserved = 0;
+
+    bool operator==(const DynamicMeshDtalCacheKey &other) const = default;
+};
+
+uint64_t MixHash64(uint64_t h, uint64_t v)
+{
+    v += 0x9e3779b97f4a7c15ull;
+    v = (v ^ (v >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    v = (v ^ (v >> 27u)) * 0x94d049bb133111ebull;
+    v ^= v >> 31u;
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+    return h;
+}
+
+struct DynamicMeshDtalCacheKeyHash
+{
+    size_t operator()(const DynamicMeshDtalCacheKey &k) const noexcept
+    {
+        uint64_t h = 0x517cc1b727220a95ull;
+        h = MixHash64(h, k.modelKey);
+        h = MixHash64(h, (uint64_t(k.skin) << 32u) | uint64_t(k.frame));
+        h = MixHash64(h, k.vertexCount);
+        h = MixHash64(h, k.indexCount);
+        h = MixHash64(h, k.triangleHash);
+        h = MixHash64(h, (uint64_t(k.glowUvBits[0]) << 32u) | uint64_t(k.glowUvBits[1]));
+        h = MixHash64(h, (uint64_t(k.glowUvBits[2]) << 32u) | uint64_t(k.glowUvBits[3]));
+        const uint64_t flags = uint64_t(k.masked) | (uint64_t(k.hasGlow) << 8u) |
+                               (uint64_t(k.directionalMode) << 16u);
+        h = MixHash64(h, flags);
+        return static_cast<size_t>(h);
+    }
+};
+
+uint64_t ComputeDynamicMeshTriangleHash(const std::vector<QrVertex> &vertices,
+                                        const std::vector<uint32_t> &indices)
+{
+    uint64_t h = MixHash64(0x9e3779b97f4a7c15ull, uint64_t(vertices.size()));
+    h = MixHash64(h, uint64_t(indices.size()));
+
+    for (const QrVertex &v : vertices)
+    {
+        const uint64_t px = (uint64_t(std::bit_cast<uint32_t>(v.position[0])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.position[1]));
+        const uint64_t pz = (uint64_t(std::bit_cast<uint32_t>(v.position[2])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.normal[0]));
+        const uint64_t nn = (uint64_t(std::bit_cast<uint32_t>(v.normal[1])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.normal[2]));
+        const uint64_t uv = (uint64_t(std::bit_cast<uint32_t>(v.texCoord[0])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.texCoord[1]));
+        h = MixHash64(h, px);
+        h = MixHash64(h, pz);
+        h = MixHash64(h, nn);
+        h = MixHash64(h, uv);
+    }
+
+    size_t i = 0;
+    for (; i + 1 < indices.size(); i += 2)
+    {
+        const uint64_t pair = (uint64_t(indices[i]) << 32u) | uint64_t(indices[i + 1]);
+        h = MixHash64(h, pair);
+    }
+    if (i < indices.size())
+    {
+        h = MixHash64(h, uint64_t(indices[i]));
+    }
+    return h;
+}
+
+class DynamicMeshDtalCache
+{
+public:
+    CachedDynamicMeshClusterPtr Find(const DynamicMeshDtalCacheKey &key)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = index.find(key);
+        if (it == index.end())
+        {
+            return nullptr;
+        }
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->clusters;
+    }
+
+    void Insert(const DynamicMeshDtalCacheKey &key, CachedDynamicMeshClusterPtr clusters)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto existing = index.find(key);
+        if (existing != index.end())
+        {
+            existing->second->clusters = std::move(clusters);
+            lru.splice(lru.begin(), lru, existing->second);
+            return;
+        }
+        if (index.size() >= kMaxDynamicDtalCacheEntries && !lru.empty())
+        {
+            index.erase(lru.back().key);
+            lru.pop_back();
+        }
+        lru.push_front(CacheNode{ key, std::move(clusters) });
+        index.emplace(key, lru.begin());
+    }
+
+private:
+    struct CacheNode
+    {
+        DynamicMeshDtalCacheKey key;
+        CachedDynamicMeshClusterPtr clusters;
+    };
+
+    std::mutex mutex;
+    std::list<CacheNode> lru;
+    std::unordered_map<DynamicMeshDtalCacheKey, std::list<CacheNode>::iterator,
+                       DynamicMeshDtalCacheKeyHash> index;
+};
+
+DynamicMeshDtalCache &GetDynamicMeshDtalCache()
+{
+    static DynamicMeshDtalCache cache;
+    return cache;
+}
+
+DynamicMeshDtalCacheKey MakeDynamicMeshDtalCacheKey(const EditorDynamicMeshDtalRequest &request,
+                                                    bool masked, bool directionalMode)
+{
+    DynamicMeshDtalCacheKey key;
+    key.modelKey = request.modelKey;
+    key.skin = request.skin;
+    key.frame = request.frame;
+    key.vertexCount = uint64_t(request.vertices->size());
+    key.indexCount = uint64_t(request.indices->size());
+    key.triangleHash = ComputeDynamicMeshTriangleHash(*request.vertices, *request.indices);
+    key.masked = masked ? 1u : 0u;
+    key.hasGlow = (masked && request.emission.hasGlow) ? 1u : 0u;
+    key.directionalMode = directionalMode ? 1u : 0u;
+    if (key.hasGlow != 0u)
+    {
+        key.glowUvBits[0] = std::bit_cast<uint32_t>(request.emission.glowUvMin[0]);
+        key.glowUvBits[1] = std::bit_cast<uint32_t>(request.emission.glowUvMin[1]);
+        key.glowUvBits[2] = std::bit_cast<uint32_t>(request.emission.glowUvMax[0]);
+        key.glowUvBits[3] = std::bit_cast<uint32_t>(request.emission.glowUvMax[1]);
+    }
+    return key;
+}
+
+void TransformVector3x3(const float m[3][4], const float in[3], float out[3])
+{
+    out[0] = m[0][0] * in[0] + m[0][1] * in[1] + m[0][2] * in[2];
+    out[1] = m[1][0] * in[0] + m[1][1] * in[1] + m[1][2] * in[2];
+    out[2] = m[2][0] * in[0] + m[2][1] * in[1] + m[2][2] * in[2];
+}
+
+void TransformPoint3x4(const float m[3][4], const float in[3], float out[3])
+{
+    out[0] = m[0][0] * in[0] + m[0][1] * in[1] + m[0][2] * in[2] + m[0][3];
+    out[1] = m[1][0] * in[0] + m[1][1] * in[1] + m[1][2] * in[2] + m[1][3];
+    out[2] = m[2][0] * in[0] + m[2][1] * in[1] + m[2][2] * in[2] + m[2][3];
+}
+
+void TransformAreaLightBy3x4(const QrTransform &xform, QrTexturedAreaLightUploadInfo &info,
+                             float center[3])
+{
+    const auto &m = xform.matrix;
+    const float origA[3] = { info.A.data[0], info.A.data[1], info.A.data[2] };
+    const float origB[3] = { info.B.data[0], info.B.data[1], info.B.data[2] };
+    const float origC[3] = { info.C.data[0], info.C.data[1], info.C.data[2] };
+    const float origCenter[3] = { center[0], center[1], center[2] };
+    const float origNormal[3] = { info.normal.data[0], info.normal.data[1], info.normal.data[2] };
+
+    TransformVector3x3(m, origA, info.A.data);
+    TransformVector3x3(m, origB, info.B.data);
+    TransformPoint3x4(m, origC, info.C.data);
+    TransformPoint3x4(m, origCenter, center);
+
+    float cof0[3] = {};
+    float cof1[3] = {};
+    float cof2[3] = {};
+    Cross3(m[1], m[2], cof0);
+    Cross3(m[2], m[0], cof1);
+    Cross3(m[0], m[1], cof2);
+    const float det = Dot3(m[0], cof0);
+
+    float newNormal[3] = {
+        Dot3(cof0, origNormal),
+        Dot3(cof1, origNormal),
+        Dot3(cof2, origNormal),
+    };
+    if (det < 0.0f)
+    {
+        newNormal[0] = -newNormal[0];
+        newNormal[1] = -newNormal[1];
+        newNormal[2] = -newNormal[2];
+    }
+    if (Normalize3(newNormal))
+    {
+        std::copy_n(newNormal, 3, info.normal.data);
+    }
+
+    float origCross[3] = {};
+    float newCross[3] = {};
+    Cross3(origA, origB, origCross);
+    Cross3(info.A.data, info.B.data, newCross);
+    const float origJ = Length3(origCross);
+    const float newJ = Length3(newCross);
+    if (origJ > 1.0e-12f && newJ > 0.0f)
+    {
+        info.area *= newJ / origJ;
+    }
+    else if (std::fabs(det) > 1.0e-12f)
+    {
+        info.area *= std::pow(std::fabs(det), 2.0f / 3.0f);
+    }
+}
+
+CachedDynamicMeshClusterPtr BuildDynamicMeshDtalClustersUncached(
+    const EditorDynamicMeshDtalRequest &request, bool masked, bool directionalMode)
+{
+    auto result = std::make_shared<CachedDynamicMeshClusterList>();
+    const EditorMaterialEmission *glowFilter =
+        (masked && request.emission.hasGlow) ? &request.emission : nullptr;
+    const std::vector<ModelTriRank> ranked =
+        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter);
+    if (ranked.empty())
+    {
+        return result;
+    }
+
+    // Use distinct sentinel mean/glowMean values while building cached geometry so each
+    // emitted cluster records accurately whether it used glowMean or mean.
+    EditorDynamicMeshDtalRequest buildReq = request;
+    EditorMaterialParams buildParams = *request.params;
+    buildParams.hasLightColor = true;
+    buildParams.lightColor[0] = 1.0f;
+    buildParams.lightColor[1] = 1.0f;
+    buildParams.lightColor[2] = 1.0f;
+    buildParams.lightBrightness = 1.0f;
+    buildReq.params = &buildParams;
+    buildReq.lightMaterial = QR_NO_MATERIAL;
+    buildReq.cluster = QR_CLUSTER_NONE;
+    if (masked && buildReq.emission.hasGlow)
+    {
+        buildReq.emission.mean = 1.0f;
+        buildReq.emission.glowMean = 2.0f;
+    }
+
     DynamicTriEmitParams emit{
-        request,
-        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
-        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
+        buildReq,
+        buildParams.lightColor,
+        1.0f,
         masked,
         0.0f,
         0.0f,
     };
-    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
-                 emit.outerRad);
 
     const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
     std::vector<EditorEmissiveLight> candidates;
@@ -2814,39 +3078,83 @@ std::vector<EditorEmissiveLight> CollectDynamicMeshLightCandidates(
     }
     if (candidates.empty())
     {
-        return candidates;
+        return result;
     }
 
-    const bool directionalMode =
-        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
     if (directionalMode)
     {
-        MergeDynamicDirectionalCandidates(request.emission, candidates);
+        MergeDynamicDirectionalCandidates(buildReq.emission, candidates);
     }
     std::stable_sort(candidates.begin(), candidates.end(),
                      [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
                          return a.info.area > b.info.area;
                      });
-    return candidates;
+
+    result->reserve(candidates.size());
+    for (const EditorEmissiveLight &cand : candidates)
+    {
+        const bool usesGlowMean =
+            masked && buildReq.emission.hasGlow && cand.info.meanEmiss > 1.5f;
+        result->push_back(CachedDynamicMeshCluster{ cand, usesGlowMean });
+    }
+    return result;
 }
 
-void AppendCappedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
-                                   const std::vector<EditorEmissiveLight> &candidates,
-                                   int32_t maxPolys, int32_t &budget,
-                                   std::vector<EditorEmissiveLight> &outLights)
+void AppendCappedCachedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
+                                         const CachedDynamicMeshClusterList &cached,
+                                         bool masked, float innerRad, float outerRad,
+                                         int32_t maxPolys, int32_t &budget,
+                                         std::vector<EditorEmissiveLight> &outLights)
 {
+    const EditorRenderSettings &settings = *request.settings;
+    const EditorMaterialParams &params = *request.params;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
+    const float *colorPtr =
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color;
+    const float globalFactor =
+        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
+    const float gain = params.lightBrightness * kEditorEmissionLightScale * globalFactor;
+
     const int32_t take =
-        std::min<int32_t>(int32_t(candidates.size()), std::min(maxPolys, budget));
+        std::min<int32_t>(int32_t(cached.size()), std::min(maxPolys, budget));
     for (int32_t t = 0; t < take; t++)
     {
-        EditorEmissiveLight item = candidates[size_t(t)];
-        item.info.uniqueID = request.nextUniqueId != nullptr
-                                 ? ((*request.nextUniqueId)++)
-                                 : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+        const CachedDynamicMeshCluster &entry = cached[size_t(t)];
+        EditorEmissiveLight item = entry.light;
+        if (request.modelTransform != nullptr)
+        {
+            TransformAreaLightBy3x4(*request.modelTransform, item.info, item.center);
+        }
+        item.cluster = request.cluster;
+        item.isAliasModel = true;
+
+        QrTexturedAreaLightUploadInfo &info = item.info;
+        info.uniqueID = request.nextUniqueId != nullptr
+                            ? ((*request.nextUniqueId)++)
+                            : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+        info.color = { colorPtr[0] * gain, colorPtr[1] * gain, colorPtr[2] * gain };
+        info.meanEmiss = masked
+                             ? (entry.usesGlowMean ? request.emission.glowMean : request.emission.mean)
+                             : 1.0f;
+        info.material = masked ? request.lightMaterial : QR_NO_MATERIAL;
+        info.angleInner = innerRad;
+        info.angleOuter = outerRad;
+        info.projector = params.lightProjector ? 1.0f : 0.0f;
+        info.isStatic = 0;
+        info.lightShafts = params.lightShafts ? 1u : 0u;
+        info.lightShaftsPower = std::max(0.0f, params.lightShaftsPower);
+        info.lightShaftsDistance = std::max(0.0f, params.lightShaftsDistance);
+        info.lightShaftsFalloff = std::max(0.01f, params.lightShaftsFalloff);
+
+        const float *c = info.color.data;
+        item.power =
+            info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
         outLights.push_back(item);
         budget--;
     }
 }
+
+} // namespace
 
 void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request,
                                       std::vector<EditorEmissiveLight> &outLights)
@@ -2858,20 +3166,32 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
         return;
     }
 
+    const EditorMaterialParams &params = *request.params;
     const bool masked =
         request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
-    const EditorMaterialEmission *glowFilter =
-        (masked && request.emission.hasGlow) ? &request.emission : nullptr;
-    const std::vector<ModelTriRank> ranked =
-        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter);
-    if (ranked.empty())
+    float innerRad = 0.0f;
+    float outerRad = 0.0f;
+    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, innerRad,
+                 outerRad);
+    const bool directionalMode =
+        params.lightProjector || (outerRad > 0.0f && outerRad <= kDirectionalMaxOuterAngle);
+
+    const DynamicMeshDtalCacheKey cacheKey =
+        MakeDynamicMeshDtalCacheKey(request, masked, directionalMode);
+    DynamicMeshDtalCache &cache = GetDynamicMeshDtalCache();
+    CachedDynamicMeshClusterPtr cached = cache.Find(cacheKey);
+    if (!cached)
+    {
+        cached = BuildDynamicMeshDtalClustersUncached(request, masked, directionalMode);
+        cache.Insert(cacheKey, cached);
+    }
+    if (cached->empty())
     {
         return;
     }
 
-    const std::vector<EditorEmissiveLight> candidates =
-        CollectDynamicMeshLightCandidates(request, ranked, masked);
-    AppendCappedDynamicMeshLights(request, candidates, maxPolys, budget, outLights);
+    AppendCappedCachedDynamicMeshLights(request, *cached, masked, innerRad, outerRad, maxPolys,
+                                        budget, outLights);
 
     if (request.budgetRemaining != nullptr)
     {

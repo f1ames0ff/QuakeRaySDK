@@ -129,6 +129,13 @@ struct EditorDynamicMeshDtalRequest
     uint32_t cluster = QR_CLUSTER_NONE;
     int32_t *budgetRemaining = nullptr;
     uint64_t *nextUniqueId = nullptr;
+    // Optional cache key and rigid/affine 3x4 local-to-world transform. When modelTransform is
+    // provided, vertices are treated as local-space and cached merged clusters are transformed
+    // per call without re-running triangle ranking or MergeDirectionalBrushClusters.
+    uint64_t modelKey = 0;
+    uint32_t skin = 0;
+    uint32_t frame = 0;
+    const QrTransform *modelTransform = nullptr;
 };
 
 bool ClipFaceUvToGlowPolygons(const std::vector<QrFloat2D> &surfUv, const float A[3],
