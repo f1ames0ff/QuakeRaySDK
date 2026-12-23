@@ -21,6 +21,7 @@
 #include "EditorSpatial.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -1057,6 +1058,10 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
 {
     m_dynamicMaterialCache.clear();
     m_baseSceneCountsCaptured = false;
+    overlayCache.InvalidateSceneTextureIndex();
+    overlayCache.InvalidateOverlayGeometryCaches();
+    overlayCache.ClearStaticEmissiveOverlays();
+    InvalidateHeatHazeCache();
     decorations.clear();
     hasSavedDecorations = false;
     decorationModelCache.clear();
@@ -1210,6 +1215,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
         *outInherited = inherited;
     }
     mediumVolumesDirty = true;
+    RebuildHeatHazeCache();
 }
 
 int EditorSceneRuntime::ApplyConfigText(const std::string &text)
@@ -1462,6 +1468,8 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
     m_dynamicMaterialCache.clear();
+    overlayCache.InvalidateSceneTextureIndex();
+    overlayCache.ClearStaticEmissiveOverlays();
     DestroyPoolMaterials(instance);
 
     for (size_t i = 0; i < scene.textures.size(); i++)
@@ -1614,6 +1622,7 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     texture.isExternal = true;
     texture.gpuPoolDeferred = !createGpuPoolMaterial;
     scene.textures.push_back(std::move(texture));
+    overlayCache.InvalidateSceneTextureIndex();
 
     QrMaterial material = QR_NO_MATERIAL;
     EditorMaterialEmission emission;
@@ -2561,6 +2570,9 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
 
     materialBakes.BeginPass();
     m_forceRasterizedBatches.clear();
+    overlayCache.InvalidateOverlayGeometryCaches();
+    overlayCache.ClearStaticEmissiveOverlays();
+    RebuildHeatHazeCache();
     RebuildSurfaceMask();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
     m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
@@ -2612,11 +2624,26 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
 
     EmitLog(log, "geometry upload: " + std::to_string(uploadedSurfaces) + " surfaces");
 
+    if (!scene.overlaySurfaces.empty())
+    {
+        const EditorOverlaySceneUploadOptions overlayOpts{
+            &scene,      &materials, &assets,
+            nullptr,     settings.truelight > 0.0f, settings.emissiveNee,
+            0.0f,        nullptr,    &overlayState,
+            &authoredDecalMeshes, BaseOverlaySurfaceCount(),
+        };
+        UploadEditorStaticEmissiveOverlays(instance, overlayOpts, overlayCache);
+    }
+
     const QrResult submitResult = qrSubmitStaticGeometries(instance);
     if (submitResult == QR_SUCCESS)
     {
         materialBakes.EndPass(instance);
         UploadMediumVolumes(instance, nullptr, log);
+    }
+    else
+    {
+        overlayCache.ClearStaticEmissiveOverlays();
     }
 
     EmitLog(log, "material bakes: " + std::to_string(materialBakes.Count()));
@@ -3158,27 +3185,65 @@ void AppendLightHeatHazePrimitives(const std::vector<EditorLight> &lights, uint3
     }
 }
 
+void HashMixU64(uint64_t &hash, uint64_t value)
+{
+    hash ^= value;
+    hash *= 1099511628211ull;
+}
+
+uint64_t ComputeHeatHazeMaterialsHash(const EditorMaterialTable &materials)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const size_t count = materials.Count();
+    HashMixU64(hash, uint64_t(count));
+    for (size_t i = 0; i < count; i++)
+    {
+        const EditorMaterialParams &params = materials.At(i);
+        const uint64_t flags = (params.enabled ? 1ull : 0ull) | (params.heatHaze ? 2ull : 0ull);
+        HashMixU64(hash, flags);
+        if (params.enabled && params.heatHaze && params.heatHazeStrength > 0.0f)
+        {
+            HashMixU64(hash, uint64_t(i));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeStrength)));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeRadius)));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeHeight)));
+        }
+    }
+    return hash;
+}
+
 } // namespace
 
-QrResult EditorSceneRuntime::UploadDistortions(
-    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+void EditorSceneRuntime::InvalidateHeatHazeCache() const
 {
-    if (instance == nullptr)
-    {
-        return QR_SUCCESS;
-    }
+    m_cachedHeatHazePrimitives.clear();
+    m_heatHazeCachedSurfacesData = nullptr;
+    m_heatHazeCachedSurfacesSize = 0;
+    m_heatHazeMaterialsHash = 0;
+    m_heatHazeCacheValid = false;
+}
 
-    std::vector<QrDistortionPrimitive> primitives;
-    uint32_t seedCounter = 1u;
-    AppendLightHeatHazePrimitives(scene.lights, seedCounter, primitives);
-    AppendLightHeatHazePrimitives(customLights, seedCounter, primitives);
+void EditorSceneRuntime::RebuildHeatHazeCache() const
+{
+    m_cachedHeatHazePrimitives.clear();
+    m_heatHazeCachedSurfacesData = scene.surfaces.data();
+    m_heatHazeCachedSurfacesSize = scene.surfaces.size();
+    m_heatHazeMaterialsHash = ComputeHeatHazeMaterialsHash(materials);
+    m_heatHazeCacheValid = true;
 
-    for (const EditorLevelEffect &effect : levelEffects)
+    bool anyMaterialHeatHaze = false;
+    for (size_t i = 0; i < materials.Count(); i++)
     {
-        if (qray::fx::LevelEffectHasDistortion(effect))
+        const EditorMaterialParams &params = materials.At(i);
+        if (params.enabled && params.heatHaze && params.heatHazeStrength > 0.0f)
         {
-            primitives.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+            anyMaterialHeatHaze = true;
+            break;
         }
+    }
+    if (!anyMaterialHeatHaze)
+    {
+        return;
     }
 
     std::vector<HeatHazeBoundsCluster> clusters;
@@ -3197,20 +3262,57 @@ QrResult EditorSceneRuntime::UploadDistortions(
         CollectSurfaceHeatHazeClusters(surface, clusters);
         for (const HeatHazeBoundsCluster &box : clusters)
         {
-            primitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, seedCounter++));
+            m_cachedHeatHazePrimitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, 0u));
         }
+    }
+}
+
+QrResult EditorSceneRuntime::UploadDistortions(
+    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+{
+    if (instance == nullptr)
+    {
+        return QR_SUCCESS;
+    }
+
+    const uint64_t matHash = ComputeHeatHazeMaterialsHash(materials);
+    if (!m_heatHazeCacheValid || m_heatHazeCachedSurfacesData != scene.surfaces.data() ||
+        m_heatHazeCachedSurfacesSize != scene.surfaces.size() || m_heatHazeMaterialsHash != matHash)
+    {
+        RebuildHeatHazeCache();
+    }
+
+    m_distortionScratch.clear();
+    uint32_t seedCounter = 1u;
+    AppendLightHeatHazePrimitives(scene.lights, seedCounter, m_distortionScratch);
+    AppendLightHeatHazePrimitives(customLights, seedCounter, m_distortionScratch);
+
+    for (const EditorLevelEffect &effect : levelEffects)
+    {
+        if (qray::fx::LevelEffectHasDistortion(effect))
+        {
+            m_distortionScratch.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+        }
+    }
+
+    for (QrDistortionPrimitive prim : m_cachedHeatHazePrimitives)
+    {
+        prim.seed = float(seedCounter++) * 0.61f;
+        m_distortionScratch.push_back(prim);
     }
 
     if (extraPrimitives != nullptr && !extraPrimitives->empty())
     {
-        primitives.insert(primitives.end(), extraPrimitives->begin(), extraPrimitives->end());
+        m_distortionScratch.insert(m_distortionScratch.end(), extraPrimitives->begin(),
+                                   extraPrimitives->end());
     }
-    entityEffectsRuntime.CollectDistortions(primitives);
-    if (primitives.empty())
+    entityEffectsRuntime.CollectDistortions(m_distortionScratch);
+    if (m_distortionScratch.empty())
     {
         return QR_SUCCESS;
     }
-    return qrUploadDistortions(instance, uint32_t(primitives.size()), primitives.data());
+    return qrUploadDistortions(instance, uint32_t(m_distortionScratch.size()),
+                               m_distortionScratch.data());
 }
 
 void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float viewerPos[3],
@@ -3308,6 +3410,7 @@ void EditorSceneRuntime::DestroyPoolMaterials(QrInstance instance)
     {
         scene.textures.pop_back();
     }
+    overlayCache.InvalidateSceneTextureIndex();
 }
 
 void EditorSceneRuntime::DestroySkyMaterials(QrInstance instance)
@@ -4728,6 +4831,8 @@ void EditorSceneRuntime::ClearTransientGpuCaches()
     m_dynamicMaterialCache.clear();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();
+    InvalidateHeatHazeCache();
+    m_distortionScratch.clear();
     particlesDirty = true;
     mediumVolumesDirty = true;
 }
@@ -5253,6 +5358,7 @@ int32_t EditorSceneRuntime::EnsureDecorationTexture(QrInstance instance, const E
     EditorTexture copy = tex;
     copy.isExternal = false;
     scene.textures.push_back(std::move(copy));
+    overlayCache.InvalidateSceneTextureIndex();
 
     if (instance != nullptr && textureMaterials.size() == scene.textures.size() - 1u)
     {
@@ -5526,6 +5632,8 @@ void EditorSceneRuntime::RebuildDecorationSceneGeometry(
     scene.surfaces.resize(std::min(m_baseSurfaceCount, scene.surfaces.size()));
     scene.overlaySurfaces.resize(std::min(m_baseOverlaySurfaceCount, scene.overlaySurfaces.size()));
     scene.aliasInstances.resize(std::min(m_baseAliasInstanceCount, scene.aliasInstances.size()));
+    overlayCache.InvalidateOverlayGeometryCaches();
+    InvalidateHeatHazeCache();
 
     StaticDecorationBatchContext ctx;
     ctx.instance = instance;
@@ -5796,7 +5904,7 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     ovInput.vertices = &overlayVerts;
     ovInput.indices = &overlayIndices;
     UploadEditorOverlayStageSet(frame.instance, ovInput, *frame.cam, frame.timeSeconds,
-                                resolveOverlayMat);
+                                resolveOverlayMat, &overlayCache.Scratch());
 }
 
 void EditorSceneRuntime::UploadDynamicMultiSectionEntry(

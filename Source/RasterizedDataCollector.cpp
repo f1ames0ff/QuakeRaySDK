@@ -368,15 +368,24 @@ void RasterizedDataCollector::CopyFromArrayOfStructs(
     static_assert(offsetof(ShVertex, texCoordLayer2)    == offsetof(QrVertex, texCoordLayer2));
     static_assert(offsetof(ShVertex, packedColor)       == offsetof(QrVertex, packedColor));
 
-    memcpy(dstVerts, info.pVertices, sizeof(QrVertex) * info.vertexCount);
-
     if ( info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM )
     {
+        const float scaleU = info.texCoordScale[0];
+        const float scaleV = info.texCoordScale[1];
+        const float offsetU = info.texCoordOffset[0];
+        const float offsetV = info.texCoordOffset[1];
         for ( uint32_t i = 0; i < info.vertexCount; i++ )
         {
-            dstVerts[ i ].texCoord[0] = dstVerts[ i ].texCoord[0] * info.texCoordScale[0] + info.texCoordOffset[0];
-            dstVerts[ i ].texCoord[1] = dstVerts[ i ].texCoord[1] * info.texCoordScale[1] + info.texCoordOffset[1];
+            ShVertex v;
+            memcpy( &v, &info.pVertices[ i ], sizeof( ShVertex ) );
+            v.texCoord[0] = v.texCoord[0] * scaleU + offsetU;
+            v.texCoord[1] = v.texCoord[1] * scaleV + offsetV;
+            dstVerts[ i ] = v;
         }
+    }
+    else
+    {
+        memcpy(dstVerts, info.pVertices, sizeof(QrVertex) * info.vertexCount);
     }
 }
 

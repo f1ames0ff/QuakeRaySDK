@@ -428,6 +428,8 @@ private:
     void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
                                        const std::string &shaderName,
                                        EditorDynamicMaterialResult &result);
+    void InvalidateHeatHazeCache() const;
+    void RebuildHeatHazeCache() const;
 
     struct DocumentNameIndex
     {
@@ -440,6 +442,12 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;
+    mutable std::vector<QrDistortionPrimitive> m_distortionScratch;
+    mutable const EditorSurface *m_heatHazeCachedSurfacesData = nullptr;
+    mutable size_t m_heatHazeCachedSurfacesSize = 0;
+    mutable uint64_t m_heatHazeMaterialsHash = 0;
+    mutable bool m_heatHazeCacheValid = false;
     std::vector<std::vector<uint8_t>> m_faceRenderMask;
     std::vector<std::vector<uint8_t>> m_faceDtalMask;
     std::vector<std::vector<int32_t>> m_faceGroupIndex;

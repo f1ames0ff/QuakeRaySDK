@@ -15426,17 +15426,35 @@ bool TestOverlayHostInstanceColorAndGroupColorOverrides()
     ov0.promoteToTraced = true;
     ResetRuntimeUploadLog(true);
     rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const RecordedTracedUpload *promotedOverlay = nullptr;
+    const RecordedTracedUpload *staticEmissiveBatch = nullptr;
+    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
+    {
+        if (rec.uniqueID == 0x200000001ull)
+        {
+            promotedOverlay = &rec;
+        }
+        else if (rec.uniqueID == 0x300000001ull)
+        {
+            staticEmissiveBatch = &rec;
+        }
+    }
     const bool promotedTintOk =
-        g_recordedTracedUploads.size() == 1u &&
-        Near(g_recordedTracedUploads[0].layerColor0.data[0], 1.0f, 1e-3f) &&
-        Near(g_recordedTracedUploads[0].layerColor0.data[1], 1.0f, 1e-3f) &&
-        g_recordedTracedUploads[0].layerColor0.data[2] < 0.05f;
+        g_recordedTracedUploads.size() == 2u && promotedOverlay != nullptr &&
+        Near(promotedOverlay->layerColor0.data[0], 1.0f, 1e-3f) &&
+        Near(promotedOverlay->layerColor0.data[1], 1.0f, 1e-3f) &&
+        promotedOverlay->layerColor0.data[2] < 0.05f && staticEmissiveBatch != nullptr &&
+        staticEmissiveBatch->geomType == QR_GEOMETRY_TYPE_STATIC &&
+        (staticEmissiveBatch->flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT) != 0u &&
+        staticEmissiveBatch->layerColor0.data[0] < 0.05f &&
+        staticEmissiveBatch->layerColor0.data[2] > 1.4f;
 
     rt.overlayState.groups[0].enabled = false;
     rt.overlayState.overrides[0].promoteToTraced = false;
     ResetRuntimeUploadLog(true);
     rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-    const bool groupDisableOk = g_recordedRasterUploads.size() == 1u;
+    const bool groupDisableOk =
+        g_recordedRasterUploads.size() == 1u && g_recordedTracedUploads.empty();
 
     std::string yaml = "e1m1:\n  sky:\n    scale: 1.0\n";
     MergeEditorLevelOverlaysYaml(yaml, "e1m1", rt.overlayState);

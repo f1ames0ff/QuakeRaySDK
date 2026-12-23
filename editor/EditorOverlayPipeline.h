@@ -262,12 +262,56 @@ struct EditorOverlaySceneUploadOptions
     size_t mapOverlayCount = (std::numeric_limits<size_t>::max)();
 };
 
+struct EditorStaticEmissiveOverlayEntry
+{
+    QrMaterial material = QR_NO_MATERIAL;
+    QrGeometryPassThroughType passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    float emissionScale = 0.0f;
+    float tintColor[3] = { 1.0f, 1.0f, 1.0f };
+    float texCoordScale[2] = { 1.0f, 1.0f };
+    float texCoordOffset[2] = { 0.0f, 0.0f };
+};
+
+struct EditorOverlayOrderItem
+{
+    int group = 0;
+    float distSq = 0.0f;
+    size_t index = 0;
+};
+
+struct EditorOverlayScratch
+{
+    std::vector<QrVertex> deformedVerts;
+    std::vector<uint32_t> deformedIndices;
+    std::vector<QrVertex> stageVertices;
+    std::vector<QrVertex> modVertices;
+    std::vector<QrVertex> rayVerts;
+    std::vector<uint32_t> rayIndices;
+    std::vector<EditorOverlayOrderItem> order;
+    std::string lookupKey;
+    std::string materialKey;
+    std::string pathScratchA;
+    std::string pathScratchB;
+};
+
 class EditorOverlayCache
 {
 public:
     void Destroy(QrInstance instance);
     void ResetHandlesOnly();
     bool InvalidateImage(QrInstance instance, const std::string &imageName);
+    void InvalidateSceneTextureIndex();
+    void InvalidateOverlayGeometryCaches();
+    void ClearStaticEmissiveOverlays();
+    void RegisterStaticEmissiveOverlay(size_t overlaySurfaceIndex, size_t stageIndex,
+                                       const EditorStaticEmissiveOverlayEntry &entry);
+    bool IsStaticEmissiveOverlayUploaded(size_t overlaySurfaceIndex, size_t stageIndex,
+                                         const EditorStaticEmissiveOverlayEntry &entry) const;
+
+    const EditorTexture *FindSceneTexture(const EditorScene &scene, std::string_view shaderName);
+    float GetOverlayCentroidDistSq(const std::vector<EditorOverlaySurface> &surfaces, size_t index,
+                                   const EditorCameraBasis &cam);
+    EditorOverlayScratch &Scratch() { return m_scratch; }
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,
@@ -275,8 +319,26 @@ public:
                                        const EditorOverlayMaterialRequest &request);
 
 private:
+    struct CachedCentroid
+    {
+        float pos[3] = {};
+        bool valid = false;
+    };
+
     QrMaterial m_cutoutBackingMaterial = QR_NO_MATERIAL;
     std::unordered_map<std::string, QrMaterial> m_overlayMaterials;
+    std::unordered_map<std::string, int32_t> m_sceneTextureIndexByLowerName;
+    const std::vector<EditorTexture> *m_cachedTexturesOwner = nullptr;
+    const EditorTexture *m_cachedTexturesData = nullptr;
+    size_t m_cachedTexturesSize = 0;
+    bool m_sceneTextureIndexValid = false;
+    std::vector<CachedCentroid> m_overlayCentroids;
+    const std::vector<EditorOverlaySurface> *m_cachedOverlaysOwner = nullptr;
+    const EditorOverlaySurface *m_cachedOverlaysData = nullptr;
+    size_t m_cachedOverlaysSize = 0;
+    bool m_overlayCentroidsValid = false;
+    std::unordered_map<uint64_t, EditorStaticEmissiveOverlayEntry> m_staticEmissiveOverlays;
+    EditorOverlayScratch m_scratch;
 };
 
 bool LoadEditorExternalImageRgba(const EditorAssetSource &assets, const std::string &key,
@@ -322,6 +384,16 @@ void UploadEditorOverlayStageSet(
     QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
     float timeSeconds,
     const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> &resolveRequest);
+
+void UploadEditorOverlayStageSet(
+    QrInstance instance, const EditorOverlayUploadInput &input, const EditorCameraBasis &cam,
+    float timeSeconds,
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> &resolveRequest,
+    EditorOverlayScratch *scratch);
+
+void UploadEditorStaticEmissiveOverlays(QrInstance instance,
+                                        const EditorOverlaySceneUploadOptions &options,
+                                        EditorOverlayCache &cache);
 
 void UploadEditorOverlaySurfaces(QrInstance instance,
                                  const EditorOverlaySceneUploadOptions &options,
