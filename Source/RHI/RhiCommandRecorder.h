@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -34,7 +35,7 @@ namespace qray::rhi
 class RhiCommandRecorder final
 {
 public:
-    static constexpr uint32_t kMaxTasks = 8u;
+    static constexpr uint32_t kMaxTasks = 16u;
 
     struct Task
     {
@@ -75,6 +76,59 @@ public:
     uint32_t GetWorkerCount() const { return static_cast<uint32_t>(workers.size()); }
 
     void Dispatch(const Task *pTasks, uint32_t taskCount);
+
+    // Shards [0, itemCount) into contiguous subranges of at least minGrain items and invokes
+    // fn(begin, end) across the persistent worker pool with main-thread participation and zero
+    // heap allocation.
+    template <typename Fn>
+    void ParallelFor(uint32_t itemCount, uint32_t minGrain, Fn &&fn)
+    {
+        if (itemCount == 0u)
+        {
+            return;
+        }
+
+        const uint32_t grain = (minGrain > 0u) ? minGrain : 1u;
+        const uint32_t maxByGrain = (itemCount + grain - 1u) / grain;
+        const uint32_t maxByPool = GetWorkerCount() + 1u;
+        const uint32_t taskCount = std::min({ kMaxTasks, maxByGrain, maxByPool });
+        if (!IsEnabled() || taskCount <= 1u || workers.empty())
+        {
+            fn(0u, itemCount);
+            return;
+        }
+
+        struct RangeCtx
+        {
+            Fn *pFn;
+            uint32_t begin;
+            uint32_t end;
+        };
+
+        std::array<RangeCtx, kMaxTasks> ranges = {};
+        std::array<Task, kMaxTasks> shardTasks = {};
+
+        const uint32_t baseChunk = itemCount / taskCount;
+        const uint32_t remainder = itemCount % taskCount;
+        uint32_t cursor = 0u;
+        for (uint32_t i = 0u; i < taskCount; ++i)
+        {
+            const uint32_t chunk = baseChunk + (i < remainder ? 1u : 0u);
+            ranges[i] = { &fn, cursor, cursor + chunk };
+            cursor += chunk;
+            shardTasks[i] = Task{
+                [](void *p)
+                {
+                    const auto *ctx = static_cast<const RangeCtx *>(p);
+                    (*ctx->pFn)(ctx->begin, ctx->end);
+                },
+                &ranges[i]
+            };
+        }
+
+        Dispatch(shardTasks.data(), taskCount);
+    }
+
     void Shutdown();
 
 private:

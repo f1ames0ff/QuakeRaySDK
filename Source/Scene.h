@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -60,9 +61,6 @@ public:
 
     void PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex);
 
-    void PreprocessVertices(VkCommandBuffer cmd, uint32_t frameIndex,
-                            const std::shared_ptr<GlobalUniform> &uniform,
-                            const ShVertPreprocessing &push);
     uint32_t GetVertexPreprocessingMode() const;
     void ConsumeStaticSubmittedFlag() { submittedStaticInCurrentFrame = false; }
 
@@ -122,7 +120,8 @@ void FlushDeferredLightUploads();
 private:
     static constexpr uint32_t kDynamicUniqueIdTableCapacity = 32768;
 
-    void MergeWorldBounds(const float localMin[3], const float localMax[3]) noexcept;
+    void MergeStaticBounds(const float localMin[3], const float localMax[3]) noexcept;
+    void MergeDynamicBounds(const float localMin[3], const float localMax[3]) noexcept;
     void MergeInstancedBounds(const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept;
     bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
@@ -153,9 +152,13 @@ private:
     bool isRecordingStatic;
     bool submittedStaticInCurrentFrame;
 
-    float aabbMin[3];
-    float aabbMax[3];
-    bool  aabbInitialized;
+    mutable std::mutex aabbMutex;
+    float staticAabbMin[3];
+    float staticAabbMax[3];
+    bool  staticAabbInitialized;
+    float dynamicAabbMin[3];
+    float dynamicAabbMax[3];
+    bool  dynamicAabbInitialized;
 };
 
 }

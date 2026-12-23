@@ -156,6 +156,9 @@ public:
                       VkSemaphore semaphoreToSignal = VK_NULL_HANDLE,
                       nvrhi::CommandQueue queue = nvrhi::CommandQueue::Graphics);
 
+    static uint64_t GetTotalGraphicsSubmits();
+    static uint64_t GetTotalComputeSubmits();
+
     void WaitForIdle();
 
 private:

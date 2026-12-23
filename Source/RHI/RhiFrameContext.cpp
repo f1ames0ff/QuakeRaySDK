@@ -18,12 +18,43 @@
 #include "RhiFrameContext.h"
 
 #include <array>
+#include <atomic>
 #include "../CpuFrameProfiler.h"
 
 #include <utility>
 
 namespace qray::rhi
 {
+
+namespace
+{
+
+std::atomic<uint64_t> g_totalGraphicsSubmits{0u};
+std::atomic<uint64_t> g_totalComputeSubmits{0u};
+
+void RecordQueueSubmit(nvrhi::CommandQueue queue)
+{
+    if (queue == nvrhi::CommandQueue::Compute)
+    {
+        g_totalComputeSubmits.fetch_add(1u, std::memory_order_relaxed);
+    }
+    else
+    {
+        g_totalGraphicsSubmits.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+} // namespace
+
+uint64_t RhiFrameContext::GetTotalGraphicsSubmits()
+{
+    return g_totalGraphicsSubmits.load(std::memory_order_relaxed);
+}
+
+uint64_t RhiFrameContext::GetTotalComputeSubmits()
+{
+    return g_totalComputeSubmits.load(std::memory_order_relaxed);
+}
 
 RhiFrameContext::RhiFrameContext() = default;
 
@@ -258,6 +289,7 @@ void RhiFrameContext::EndSlot(uint32_t slot,
     s.isOpen = false;
 
     device->executeCommandList(s.commandList, queue);
+    RecordQueueSubmit(queue);
     if (s.frameDoneQuery != nullptr)
     {
         // NVRHI's vulkan-queries.cpp asserts commandListID == 0 before re-arming an EventQuery.
@@ -306,6 +338,7 @@ uint64_t RhiFrameContext::SubmitAndReopenGraphics(uint32_t slot)
     s.commandList->close();
     s.isOpen = false;
     const uint64_t instance = device->executeCommandList(s.commandList, nvrhi::CommandQueue::Graphics);
+    RecordQueueSubmit(nvrhi::CommandQueue::Graphics);
     s.hasSubmission = true;
 
     s.commandList->open();
@@ -367,6 +400,7 @@ uint64_t RhiFrameContext::EndAsyncCompute(uint32_t slot)
     }
 
     const uint64_t instance = device->executeCommandList(s.computeCommandList, nvrhi::CommandQueue::Compute);
+    RecordQueueSubmit(nvrhi::CommandQueue::Compute);
     s.lastComputeInstance = instance;
     if (s.computeDoneQuery != nullptr)
     {
@@ -393,6 +427,7 @@ void RhiFrameContext::WaitGraphicsOnAsyncCompute(uint32_t slot, uint64_t compute
     s.commandList->close();
     s.isOpen = false;
     device->executeCommandList(s.commandList, nvrhi::CommandQueue::Graphics);
+    RecordQueueSubmit(nvrhi::CommandQueue::Graphics);
     s.hasSubmission = true;
 
     device->queueWaitForCommandList(
@@ -612,6 +647,7 @@ uint64_t RhiFrameContext::SubmitGraphicsBatch(uint32_t slotIndex,
 
     const uint64_t inst = device->executeCommandLists(
         compact.data(), validCount, nvrhi::CommandQueue::Graphics);
+    RecordQueueSubmit(nvrhi::CommandQueue::Graphics);
     Slot &s = slots[slotIndex];
     s.lastGraphicsInstance = inst;
     s.computeWaitGraphicsInstance = inst;
@@ -646,6 +682,7 @@ void RhiFrameContext::SubmitAsyncComputeList(uint32_t slotIndex, uint64_t waitGr
 
     s.lastComputeInstance = device->executeCommandList(
         s.computeCommandList.Get(), nvrhi::CommandQueue::Compute);
+    RecordQueueSubmit(nvrhi::CommandQueue::Compute);
     s.computeIsOpen = false;
     s.hasComputeSubmission = true;
     if (s.computeDoneQuery != nullptr)
@@ -713,6 +750,7 @@ void RhiFrameContext::EndSlotBatch(uint32_t slotIndex,
         {
             s.lastGraphicsInstance = device->executeCommandLists(
                 compact.data(), validCount, queue);
+            RecordQueueSubmit(queue);
             s.hasSubmission = true;
         }
     }

@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "HaltonSequence.h"
 #include "LightBudget.h"
@@ -407,24 +408,6 @@ void PopulateLightShaftSkySettings(const QrDrawFrameSkyParams *pSkyParams,
     }
 }
 
-void CopyLightShaftSources(const LightManager::LightShaft *src,
-                           uint32_t count,
-                           NvrhiFrameSkeleton::SkyFrameInputs::GodRays &out)
-{
-    for (uint32_t i = 0; i < count; i++)
-    {
-        memcpy(out.lightShafts[i].position, src[i].position, sizeof(src[i].position));
-        memcpy(out.lightShafts[i].direction, src[i].direction, sizeof(src[i].direction));
-        memcpy(out.lightShafts[i].color, src[i].color, sizeof(src[i].color));
-        memcpy(out.lightShafts[i].cone, src[i].cone, sizeof(src[i].cone));
-        memcpy(out.lightShafts[i].tangentU, src[i].tangentU, sizeof(src[i].tangentU));
-        memcpy(out.lightShafts[i].tangentV, src[i].tangentV, sizeof(src[i].tangentV));
-        memcpy(out.lightShafts[i].surface, src[i].surface, sizeof(src[i].surface));
-        memcpy(out.lightShafts[i].emission, src[i].emission, sizeof(src[i].emission));
-        memcpy(out.lightShafts[i].source, src[i].source, sizeof(src[i].source));
-    }
-}
-
 void PopulateGodRaysWorldBounds(Scene &scene,
                                 uint32_t frameIndex,
                                 NvrhiFrameSkeleton::SkyFrameInputs::GodRays &out)
@@ -547,6 +530,7 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
                            uint32_t frameIndex,
                            const ShGlobalUniform *globalUniform,
                            Scene &scene,
+                           LightManager::LightShaft *lightShaftScratch,
                            NvrhiFrameSkeleton::SkyFrameInputs::GodRays &out)
 {
     static constexpr float kGodRaysRadianceScale = 50.0f;
@@ -567,10 +551,9 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
     const bool sunShaftsOn = godRaysEnabled && (sunExists || useSkyBrightest);
 
     const bool lightShaftsEnabled = drawInfo.pSkyParams != nullptr && drawInfo.pSkyParams->lightShaftsEnabled != 0;
-    LightManager::LightShaft lightShafts[LightManager::MAX_LIGHT_SHAFTS] = {};
     const uint32_t lightShaftCount = lightShaftsEnabled
         ? scene.GetLightManager()->CollectLightShafts(
-              lightShafts, LightManager::MAX_LIGHT_SHAFTS,
+              lightShaftScratch, LightManager::MAX_LIGHT_SHAFTS,
               globalUniform->cameraPosition, globalUniform->volumeCameraFar)
         : 0;
     const bool lightShaftsOn = lightShaftCount > 0;
@@ -581,15 +564,15 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
     const uint32_t quality = (drawInfo.pSkyParams != nullptr) ? std::min(drawInfo.pSkyParams->godRaysQuality, 4u) : 2u;
     out.sunStepScale = kStepScales[quality];
     out.lightShaftCount = lightShaftCount;
+    out.lightShafts = lightShaftsOn ? lightShaftScratch : nullptr;
 
     PopulateLightShaftSkySettings(drawInfo.pSkyParams, out);
     out.murkSoftness = ResolveUnderwaterMurkSoftness(drawInfo.postEffectParams.pUnderwater);
     PopulateGodRaysSunDirections(drawInfo.pSkyParams, sunShaftsOn, useSkyBrightest, sunDir, sunColor, out);
     if (!sunShaftsOn && lightShaftsOn)
     {
-        PopulateFallbackShaftDirection(lightShafts[0], out);
+        PopulateFallbackShaftDirection(lightShaftScratch[0], out);
     }
-    CopyLightShaftSources(lightShafts, lightShaftCount, out);
     PopulateGodRaysWorldBounds(scene, frameIndex, out);
 }
 
@@ -1388,14 +1371,23 @@ void VulkanDevice::AcquireFrameImage(bool allowRecreate)
     }
 
     {
-        const std::string presentModeName =
-            std::string(swapchain->GetPresentModeName()) + ", images " + std::to_string(swapchain->GetImageCount()) +
-            (swapchain->IsPresentWaitActive() ? ", present wait on" : ", present wait off");
+        const char *modeName = swapchain->GetPresentModeName();
+        const uint32_t imageCount = swapchain->GetImageCount();
+        const bool presentWaitActive = swapchain->IsPresentWaitActive();
+        const std::string_view modeView = (modeName != nullptr) ? std::string_view(modeName) : std::string_view{};
+        const std::string_view prevView =
+            (printedPresentModeName != nullptr) ? std::string_view(printedPresentModeName) : std::string_view{};
 
-        if (presentModeName != printedPresentModeName)
+        if (!hasPrintedPresentMode || modeView != prevView ||
+            imageCount != printedPresentImageCount || presentWaitActive != printedPresentWaitActive)
         {
-            printedPresentModeName = presentModeName;
-            Print(("RHI: the swapchain uses " + presentModeName).c_str());
+            hasPrintedPresentMode = true;
+            printedPresentModeName = modeName;
+            printedPresentImageCount = imageCount;
+            printedPresentWaitActive = presentWaitActive;
+            Print(("RHI: the swapchain uses " + std::string(modeView) + ", images " +
+                   std::to_string(imageCount) +
+                   (presentWaitActive ? ", present wait on" : ", present wait off")).c_str());
         }
     }
 
@@ -2470,15 +2462,25 @@ struct GpuParticleFrameBuilder
 {
     struct Outputs
     {
-        std::vector<RhiGpuParticlePass::SpawnSubmission> spawns;
-        std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
-        std::vector<QrMediumVolume> mediumVolumes;
-        std::vector<QrSurfaceStainInfo> cpuStains;
-        std::vector<QrLiquidWaveImpulseInfo> cpuWaveImpulses;
-        std::vector<VolumetricSmokePuff> underwaterCloudPuffs;
+        std::vector<RhiGpuParticlePass::SpawnSubmission> &spawns;
+        std::vector<RhiGpuParticlePass::VolumeSubmission> &volumes;
+        std::vector<QrMediumVolume> &mediumVolumes;
+        std::vector<QrSurfaceStainInfo> &cpuStains;
+        std::vector<QrLiquidWaveImpulseInfo> &cpuWaveImpulses;
+        std::vector<VolumetricSmokePuff> &underwaterCloudPuffs;
         NvrhiFrameSkeleton::SkyFrameInputs::SurfaceStains stains = {};
         NvrhiFrameSkeleton::SkyFrameInputs::LiquidWaves liquidWaves = {};
         NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles inputs = {};
+
+        explicit Outputs(VulkanDevice &dev)
+            : spawns(dev.frameParticleSpawnsScratch),
+              volumes(dev.frameParticleVolumesScratch),
+              mediumVolumes(dev.frameMediumVolumesScratch),
+              cpuStains(dev.frameSurfaceStainsScratch),
+              cpuWaveImpulses(dev.frameLiquidWaveImpulsesScratch),
+              underwaterCloudPuffs(dev.frameUnderwaterCloudPuffsScratch)
+        {
+        }
     };
 
     static void EnqueueSpawnLiquidClouds(const QrParticleBurstInfo &b,
@@ -2948,7 +2950,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     if (!drawInfo.renderUiOnly)
     {
-        PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *scene, sky.godRays);
+        PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *scene,
+                              godRaysLightShaftsScratch.data(), sky.godRays);
     }
 
     sky.portalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetStagingBuffer(frameIndex)));
@@ -2962,7 +2965,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.decalCopySize = static_cast<uint64_t>(decalManager->GetCopySize());
     sky.decalCount = decalManager->GetDecalCount();
 
-    GpuParticleFrameBuilder::Outputs particleFrame;
+    GpuParticleFrameBuilder::Outputs particleFrame(*this);
     GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
                                    !drawInfo.disableRayTracedGeometry, particleFrame);
     sky.surfaceStains = particleFrame.stains;
@@ -4297,14 +4300,18 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         uploadInfo = &converted;
     }
 
-    const auto boundsStart = std::chrono::steady_clock::now();
+    const bool traceBounds = uploadLockTracing.load(std::memory_order_relaxed);
+    const auto boundsStart = traceBounds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     bool  localInit = false;
     float localMin[3] = {};
     float localMax[3] = {};
     AccumulateGeometryBounds(*uploadInfo, localInit, localMin, localMax);
-    const uint64_t boundsNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - boundsStart).count());
-    scene->RecordBoundsScan(boundsNs, uploadInfo->vertexCount);
+    if (traceBounds)
+    {
+        const uint64_t boundsNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - boundsStart).count());
+        scene->RecordBoundsScan(boundsNs, uploadInfo->vertexCount);
+    }
 
     const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
 
