@@ -176,6 +176,8 @@ void main(
     float3 worldNormal = -camForward;
     float2 uv = float2(0.5, 0.5);
 
+    float maxCornerRadius = curSize * 2.0;
+
     if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
     {
         const uint faceIdx = (vertexId / 3u) & 7u;
@@ -291,6 +293,7 @@ void main(
                     worldPos += worldUp * (0.5 * (renderSize - curSize));
                 }
             }
+            maxCornerRadius = max(maxCornerRadius, renderSize * 1.5 + 0.05);
             if (isFloatingInLiquid)
             {
                 const float sideSign = (dot(globalUniform.cameraPosition.xyz - worldPos, worldUp) >= 0.0) ? 1.0 : -1.0;
@@ -306,34 +309,45 @@ void main(
         }
     }
 
+    outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    outViewDepth  = outPosition.w;
+
     const bool selfLit = (renderMode == GPU_PARTICLE_MODE_SPARK) ||
                          ((flags & GPU_PARTICLE_FLAG_SELF_LIT) != 0u);
 
     float3 lit = float3(0.0, 0.0, -1.0);
     if (!selfLit)
     {
-        const uint cluster = p.meta.z;
-        const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
-        const float3 direct = smokeLightAt(worldPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
-        if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+        const float cullRadius = max(maxCornerRadius, length(p.posAndAge.xyz - worldPos) + curSize);
+        if (smokeSphereOutsideFrustum(drawPush.viewProj, p.posAndAge.xyz, cullRadius))
         {
-            const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
-            const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(worldNormal, keyDir));
-            lit = direct * (0.45 * faceShade);
-        }
-        else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
-        {
-            const float3 nrm = safeNormalize(worldNormal);
-            const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
-            const float3 viewDir = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
-            const float3 halfDir = safeNormalize(keyDir + viewDir);
-            const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
-            const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
-            lit = direct * (2.0 * diffShade + specGlint);
+            lit = (float3)0.0;
         }
         else
         {
-            lit = direct * ((renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45);
+            const uint cluster = p.meta.z;
+            const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+            const float3 direct = smokeLightAt(worldPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
+            if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+            {
+                const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+                const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(worldNormal, keyDir));
+                lit = direct * (0.45 * faceShade);
+            }
+            else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+            {
+                const float3 nrm = safeNormalize(worldNormal);
+                const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+                const float3 viewDir = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+                const float3 halfDir = safeNormalize(keyDir + viewDir);
+                const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
+                const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
+                lit = direct * (2.0 * diffShade + specGlint);
+            }
+            else
+            {
+                lit = direct * ((renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45);
+            }
         }
     }
 
@@ -353,6 +367,4 @@ void main(
     outWorldPos   = worldPos;
     outSoftDepth  = float2(camDist, softRange);
     outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + modeOffset);
-    outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
-    outViewDepth  = outPosition.w;
 }

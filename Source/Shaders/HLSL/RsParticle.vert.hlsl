@@ -34,6 +34,11 @@ void main(
     [[vk::location(4)]] out float  outFroxelBlend : TEXCOORD4,
     out float4 outPosition : SV_Position)
 {
+    outPosition = mul(rasterizerVertInfo.viewProj, float4(position, 1.0));
+    /* The pane-depth test of the fragment needs the sprite's own view depth: the clip-space w is
+       the axis depth the glass mask stores (RaygenPrimary.hlsli writes the pane's -view.z), and
+       the perspective-correct varying interpolation keeps them comparable per fragment. */
+    outViewDepth = outPosition.w;
     outColor    = color;
     outTexCoord = texCoord;
     // Single-count froxel contract (TransparencyFroxels.hlsli): a lit sprite's outLit is
@@ -47,15 +52,22 @@ void main(
     }
     else
     {
-        const float directStrength = rasterizerVertInfo.particleLook[1];
-        outLit = smokeLightBlendedAt(position, particleCluster, 0.0, directStrength,
-                                     smokeFroxelGain(directStrength, SMOKE_AMBIENT_GAIN), 0.0,
-                                     outFroxelBlend);
+        const float pad = max(abs(outPosition.w) * 1.75, 2.0);
+        const bool offscreen = (outPosition.w <= -2.0) ||
+                               (abs(outPosition.x) > pad) ||
+                               (abs(outPosition.y) > pad) ||
+                               (outPosition.z < -2.0) ||
+                               (outPosition.z > outPosition.w + 2.0);
+        if (offscreen)
+        {
+            outLit = (float3)0.0;
+        }
+        else
+        {
+            const float directStrength = rasterizerVertInfo.particleLook[1];
+            outLit = smokeLightBlendedAt(position, particleCluster, 0.0, directStrength,
+                                         smokeFroxelGain(directStrength, SMOKE_AMBIENT_GAIN), 0.0,
+                                         outFroxelBlend);
+        }
     }
-
-    outPosition = mul(rasterizerVertInfo.viewProj, float4(position, 1.0));
-    /* The pane-depth test of the fragment needs the sprite's own view depth: the clip-space w is
-       the axis depth the glass mask stores (RaygenPrimary.hlsli writes the pane's -view.z), and
-       the perspective-correct varying interpolation keeps them comparable per fragment. */
-    outViewDepth = outPosition.w;
 }

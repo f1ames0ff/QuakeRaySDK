@@ -71,6 +71,7 @@ void main(
 
     const float3 worldPos = position + (right * texCoord.x + up * texCoord.y) * puffParams.y;
 
+    outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
     outColor    = color;
     outCorner   = texCoord;
     outWorldPos = worldPos;
@@ -79,10 +80,16 @@ void main(
     // Single-count froxel contract (TransparencyFroxels.hlsli): outLit already holds
     // lerp(direct, froxel, outFroxelBlend); the fragment scales its screen-space ambient by
     // (1 - outFroxelBlend) so the froxel replaces direct + indirect exactly once.
-    outLit      = smokeLightBlendedAt(worldPos, puffCluster, puffParams.z,
-                                      SMOKE_LIGHT_STRENGTH,
-                                      smokeFroxelGain(SMOKE_LIGHT_STRENGTH, SMOKE_AMBIENT_GAIN),
-                                      SMOKE_MIN_LIGHT, outFroxelBlend);
-
-    outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
+    if (smokeSphereOutsideFrustum(rasterizerVertInfo.viewProj, position, max(puffParams.y, 0.0) * 1.5))
+    {
+        outLit         = (float3)0.0;
+        outFroxelBlend = 0.0;
+    }
+    else
+    {
+        outLit = smokeLightBlendedAt(worldPos, puffCluster, puffParams.z,
+                                     SMOKE_LIGHT_STRENGTH,
+                                     smokeFroxelGain(SMOKE_LIGHT_STRENGTH, SMOKE_AMBIENT_GAIN),
+                                     SMOKE_MIN_LIGHT, outFroxelBlend);
+    }
 }

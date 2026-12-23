@@ -87,17 +87,24 @@ void smokeRayStatsAdd(const uint count)
 
 bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
 {
+    if (maxDistance <= SMOKE_SHADOW_RAY_EPS * 2.0)
+    {
+        return true;
+    }
+
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+
+    const float maxRange = max(globalUniform.rayLength, 16.0);
 
     RayDesc rayDesc;
     rayDesc.Origin    = start;
     rayDesc.Direction = dir;
     rayDesc.TMin      = SMOKE_SHADOW_RAY_EPS;
-    rayDesc.TMax      = max(0.0, maxDistance - SMOKE_SHADOW_RAY_EPS);
+    rayDesc.TMax      = min(max(0.0, maxDistance - SMOKE_SHADOW_RAY_EPS), maxRange);
 
     query.TraceRayInline(topLevelAS,
                          RAY_FLAG_NONE,
-                         globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT,
+                         globalUniform.rayCullMaskWorld_Shadow | INSTANCE_MASK_REFRACT,
                          rayDesc);
 
     smokeRayStatsAdd(1u);
@@ -107,6 +114,42 @@ bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
     }
 
     return query.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+bool smokeSphereOutsidePlane(const float4 plane, const float3 center, const float radius)
+{
+    const float nLen = length(plane.xyz);
+    if (!(nLen > 1e-6))
+    {
+        return false;
+    }
+
+    const float4 normalizedPlane = plane / nLen;
+    return (dot(normalizedPlane.xyz, center) + normalizedPlane.w) < -radius;
+}
+
+// Conservative frustum test against Vulkan clip space (-w <= x, y <= w, 0 <= z <= w).
+// Extracts rows from column vectors via getColumn so CheckMatrixReads.py stays clean.
+bool smokeSphereOutsideFrustum(const float4x4 viewProj, const float3 center, const float radius)
+{
+    const float safeRadius = max(radius, 0.0);
+
+    const float4 c0 = getColumn(viewProj, 0);
+    const float4 c1 = getColumn(viewProj, 1);
+    const float4 c2 = getColumn(viewProj, 2);
+    const float4 c3 = getColumn(viewProj, 3);
+
+    const float4 r0 = float4(c0.x, c1.x, c2.x, c3.x);
+    const float4 r1 = float4(c0.y, c1.y, c2.y, c3.y);
+    const float4 r2 = float4(c0.z, c1.z, c2.z, c3.z);
+    const float4 r3 = float4(c0.w, c1.w, c2.w, c3.w);
+
+    return smokeSphereOutsidePlane(r3 + r0, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r0, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 + r1, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r1, center, safeRadius) ||
+           smokeSphereOutsidePlane(r2,      center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r2, center, safeRadius);
 }
 
 float smokeSafeSolidAngle(float a)
