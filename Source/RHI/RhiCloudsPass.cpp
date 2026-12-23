@@ -345,24 +345,12 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    layerTexture = CreateLayerTexture(device, "RhiCloudsPass layer cubemap (RGBA16F 1024, 6x1)");
-    shadowTexture = CreateShadowTexture(device, "RhiCloudsPass shadow volume (R16F 1024x1024x8)");
-    if (layerTexture == nullptr || shadowTexture == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the cloud images");
-        return false;
-    }
-
     layerSampler = CreateCloudSampler(device, "RhiCloudsPass layer sampler (linear, clamp)");
     shadowSampler = CreateCloudSampler(device, "RhiCloudsPass shadow sampler (linear, clamp)");
-    if (layerSampler == nullptr || shadowSampler == nullptr)
+    noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    if (layerSampler == nullptr || shadowSampler == nullptr || noiseSampler == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the cloud samplers");
-        return false;
-    }
-
-    if (!BakeNoiseTextures())
-    {
         return false;
     }
 
@@ -374,13 +362,76 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
                                                 "RhiCloudsPass shadow compute",
                                                 "Warning: RHI: failed to create the cloud shadow pipeline",
                                                 print);
-    if (layerPipeline == nullptr || shadowPipeline == nullptr || !CreateSlotResources())
+    if (layerPipeline == nullptr || shadowPipeline == nullptr)
     {
         return false;
     }
 
+    resourcesAllocated = false;
     created = true;
 
+    return true;
+}
+
+void RhiCloudsPass::SetOnResourcesAllocated(std::function<void()> callback)
+{
+    onResourcesAllocated = std::move(callback);
+}
+
+bool RhiCloudsPass::EnsureResourcesAllocated(uint32_t requestedQuality)
+{
+    if (!created)
+    {
+        return false;
+    }
+    if (resourcesAllocated)
+    {
+        return SetQuality(requestedQuality);
+    }
+
+    constexpr uint32_t layerSizes[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 384, 512, 1024, 2048 };
+    constexpr uint32_t shadowSizes[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 512, 1024, 1024, 2048 };
+    const uint32_t clampedQuality = std::min(requestedQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY));
+
+    layerTexture = CreateLayerTexture(device, "RhiCloudsPass layer cubemap", layerSizes[clampedQuality]);
+    shadowTexture = CreateShadowTexture(device, "RhiCloudsPass shadow volume", shadowSizes[clampedQuality]);
+    if (layerTexture == nullptr || shadowTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud images");
+        layerTexture = nullptr;
+        shadowTexture = nullptr;
+        return false;
+    }
+
+    if (!BakeNoiseTextures() || !CreateSlotResources())
+    {
+        for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
+        {
+            layerSets[frame] = nullptr;
+            shadowSets[frame] = nullptr;
+            layerParamsBuffers[frame] = nullptr;
+            shadowParamsBuffers[frame] = nullptr;
+        }
+        shapeNoiseTexture = nullptr;
+        detailNoiseTexture = nullptr;
+        weatherMapTexture = nullptr;
+        layerTexture = nullptr;
+        shadowTexture = nullptr;
+        return false;
+    }
+
+    quality = clampedQuality;
+    layerValid = false;
+    shadowValid = false;
+    pendingLayerPhases = 0;
+    lastUpdatedFaceOffset = 0;
+    lastUpdatedFaceCount = 0;
+    resourcesAllocated = true;
+
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
     return true;
 }
 
@@ -497,7 +548,10 @@ bool RhiCloudsPass::BakeNoiseTextures()
     shapeNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass shape noise (RGBA8 128^3)", SHAPE_NOISE_SIZE);
     detailNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass detail noise (RGBA8 64^3)", DETAIL_NOISE_SIZE);
     weatherMapTexture = CreateWeatherTexture(device, "RhiCloudsPass weather map (RGBA8 512^2)", WEATHER_MAP_SIZE);
-    noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    if (noiseSampler == nullptr)
+    {
+        noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    }
     if (shapeNoiseTexture == nullptr || detailNoiseTexture == nullptr ||
         weatherMapTexture == nullptr || noiseSampler == nullptr)
     {
@@ -619,6 +673,10 @@ bool RhiCloudsPass::SetQuality(uint32_t requestedQuality)
     pendingLayerPhases = 0;
     lastUpdatedFaceOffset = 0;
     lastUpdatedFaceCount = 0;
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
     return true;
 }
 
@@ -966,7 +1024,7 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         shadowPlacement[0] = 0.0f;
         return false;
     }
-    if (!SetQuality(requestedQuality))
+    if (!EnsureResourcesAllocated(requestedQuality))
     {
         return false;
     }

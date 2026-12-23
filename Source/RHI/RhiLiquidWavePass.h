@@ -138,6 +138,9 @@ public:
 
     bool Create(const CreateInfo &info);
     bool IsCreated() const { return created; }
+    bool AreFullResourcesAllocated() const { return fullResourcesAllocated; }
+    bool IsReadyForParallel(bool hasPools) const { return created && (!hasPools || fullResourcesAllocated); }
+    void SetOnResourcesAllocated(std::function<void()> callback);
     void RequestClear();
 
     void Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
@@ -158,10 +161,13 @@ public:
 private:
     bool LoadShaders();
     bool CreateLayouts();
+    bool CreatePlaceholderResources();
     bool CreateResources();
+    bool EnsureFullResourcesAllocated();
     bool CreatePerFrameResources();
     bool CreatePipelines();
     bool CreateStaticBindingSets();
+    void RecordPlaceholderInit(nvrhi::ICommandList *pCommandList);
     void RecordClearState(nvrhi::ICommandList *pCommandList);
     bool UploadStaticMeshDataIfChanged(nvrhi::ICommandList *pCommandList,
                                        uint32_t staticGeneration,
@@ -180,7 +186,10 @@ private:
     rhi::RhiFrameContext *frameContext = nullptr;
     std::string shaderFolderPath;
     PrintFunction print;
+    std::function<void()> onResourcesAllocated;
     bool created = false;
+    bool fullResourcesAllocated = false;
+    bool placeholderNeedGpuInit = true;
     bool needGpuInit = true;
     bool pendingClear = false;
     uint32_t pingPongIndex = 0u;

@@ -62,9 +62,10 @@ namespace qray::rhi
 // queue. Teardown is the one exception: the host guarantees the device is idle before the table is
 // destroyed, so the destructor drops the fallback pair and the slots directly.
 //
-// Cost: every SetSlot/ResetSlot ends in one vkUpdateDescriptorSets call (the backend does not batch),
-// and the engine's initial all-dirty fill is up to TEXTURE_COUNT_MAX of them - accepted as a one-time
-// start-up cost.
+// Cost: SetSlot/ResetSlot/RebuildSamplers queue dirty slot writes and flush them in a single
+// batched vkUpdateDescriptorSets call (via TrackPendingTextures, RebuildSamplers, or
+// FlushPendingWrites). ResetSlot(..., releaseImmediately=true) flushes immediately so the
+// native descriptor set drops the dying view before the caller destroys the VkImage.
 //
 // Wrap fidelity: a slot is filled through RhiTextureSource::wrapEngineTexture with the engine's
 // optional PBR channel swizzle mapped to TextureDesc::defaultComponentMapping; only formats
@@ -118,9 +119,13 @@ public:
     // queueing it behind RhiFrameContext.
     void ResetSlot(uint32_t slot, bool releaseImmediately = false);
 
+    // Flushes any queued texture/sampler descriptor updates in a single vkUpdateDescriptorSets call.
+    void FlushPendingWrites();
+
     // A wrapped engine image is foreign to NVRHI, so the first command list that will sample it has
     // to declare its state (RhiTextureSource.h documents why). The passes call this once per frame,
-    // before they bind the table; it is a no-op when nothing is pending.
+    // before they bind the table; it also flushes pending descriptor writes and is a no-op when
+    // nothing is pending.
     void TrackPendingTextures(nvrhi::ICommandList *commandList);
 
     // The engine calls SetSamplerDesc while it creates its VkSamplers (index -> filter/address/
@@ -164,11 +169,29 @@ private:
     std::vector<nvrhi::SamplerHandle> samplers;
     std::vector<nvrhi::SamplerDesc> samplerDescs;
 
+    // Queued bindless descriptor updates coalesced per slot and flushed in one vkUpdateDescriptorSets call.
+    VkDevice vkDevice = VK_NULL_HANDLE;
+    VkDescriptorSet vkDescriptorSet = VK_NULL_HANDLE;
+    mutable std::mutex pendingWritesMutex;
+    std::vector<uint32_t> pendingDirtySlots;
+    std::vector<uint8_t> pendingTextureDirty;
+    std::vector<uint8_t> pendingSamplerDirty;
+    std::vector<nvrhi::TextureHandle> pendingTextures;
+    std::vector<nvrhi::SamplerHandle> pendingSamplers;
+    std::vector<VkDescriptorImageInfo> batchImageInfos;
+    std::vector<VkWriteDescriptorSet> batchWrites;
+
     // Wrapped engine textures whose first-use state has not been declared in a command list yet;
     // drained by TrackPendingTextures.
     std::vector<nvrhi::TextureHandle> pendingTracking;
     mutable std::mutex pendingTrackingMutex;
     uint32_t fallbackSlotCount = 0;
+
+    void QueueSlotWrite(uint32_t slot,
+                        nvrhi::ITexture *texture,
+                        bool writeTexture,
+                        nvrhi::ISampler *sampler,
+                        bool writeSampler);
 };
 
 }

@@ -149,6 +149,8 @@ public:
 
     bool Create(const CreateInfo &info);
     bool IsCreated() const { return created; }
+    bool AreFullResourcesAllocated() const { return fullResourcesAllocated; }
+    void SetOnResourcesAllocated(std::function<void()> callback);
     void RequestClear();
     QrSurfaceStainStats GetStats() const { return cachedStats; }
     uint32_t GetDirtyTilesLastFrame() const { return cachedDirtyTilesLastFrame; }
@@ -179,10 +181,13 @@ public:
 private:
     bool LoadShaders();
     bool CreateLayouts();
+    bool CreatePlaceholderResources();
     bool CreateResources();
+    bool EnsureFullResourcesAllocated(nvrhi::ICommandList *pCommandList);
     bool CreateSlotResources();
     bool CreatePipelines();
     bool CreateBindingSets();
+    void InitializePlaceholderResources(nvrhi::ICommandList *pCommandList);
     void ReadCompletedStats(uint32_t slotIndex);
     void FlushPendingStatsReadback(nvrhi::ICommandList *pCommandList, uint32_t slot);
     bool EvaluateDecayRun(const UpdateInputs &inputs, uint32_t cpuCount, bool cpuHasDynamic,
@@ -198,7 +203,10 @@ private:
     rhi::RhiFrameContext *frameContext = nullptr;
     std::string shaderFolderPath;
     PrintFunction print;
+    std::function<void()> onResourcesAllocated;
     bool created = false;
+    bool fullResourcesAllocated = false;
+    bool placeholderInitialized = false;
     bool initialized = false;
     bool pendingClear = false;
     bool lastFrameDispatchedWork = false;

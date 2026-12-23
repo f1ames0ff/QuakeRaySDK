@@ -89,6 +89,16 @@ RhiTextureTable::~RhiTextureTable()
 {
     // Teardown does not go through the frame tracker: the host guarantees the device is idle before
     // the table goes away, so everything below can be dropped directly.
+    pendingDirtySlots.clear();
+    pendingTextureDirty.clear();
+    pendingSamplerDirty.clear();
+    pendingTextures.clear();
+    pendingSamplers.clear();
+    batchImageInfos.clear();
+    batchWrites.clear();
+    vkDescriptorSet = VK_NULL_HANDLE;
+    vkDevice = VK_NULL_HANDLE;
+
     bindingLayout = nullptr;
     table = nullptr;
     fallbackTexture = nullptr;
@@ -115,6 +125,16 @@ bool RhiTextureTable::Create(nvrhi::IDevice *pDevice, uint32_t capacity, rhi::Rh
     // mixing records of the old table with the new one.
     auto empty = [this]()
     {
+        pendingDirtySlots.clear();
+        pendingTextureDirty.clear();
+        pendingSamplerDirty.clear();
+        pendingTextures.clear();
+        pendingSamplers.clear();
+        batchImageInfos.clear();
+        batchWrites.clear();
+        vkDescriptorSet = VK_NULL_HANDLE;
+        vkDevice = VK_NULL_HANDLE;
+
         bindingLayout = nullptr;
         table = nullptr;
         fallbackTexture = nullptr;
@@ -203,7 +223,150 @@ bool RhiTextureTable::Create(nvrhi::IDevice *pDevice, uint32_t capacity, rhi::Rh
     samplers.resize(capacity);
     samplerDescs.resize(capacity);
 
+    vkDevice = static_cast<VkDevice>(device->getNativeObject(nvrhi::ObjectTypes::VK_Device).pointer);
+    vkDescriptorSet = reinterpret_cast<VkDescriptorSet>(
+        static_cast<uintptr_t>(table->getNativeObject(nvrhi::ObjectTypes::VK_DescriptorSet).integer));
+    pendingTextureDirty.assign(capacity, 0u);
+    pendingSamplerDirty.assign(capacity, 0u);
+    pendingTextures.resize(capacity);
+    pendingSamplers.resize(capacity);
+    pendingDirtySlots.reserve(capacity);
+    batchImageInfos.reserve(size_t(capacity) * 2u);
+    batchWrites.reserve(size_t(capacity) * 2u);
+
     return true;
+}
+
+void RhiTextureTable::QueueSlotWrite(uint32_t slot,
+                                     nvrhi::ITexture *texture,
+                                     bool writeTexture,
+                                     nvrhi::ISampler *sampler,
+                                     bool writeSampler)
+{
+    if ((!writeTexture && !writeSampler) || slot >= slots.size())
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(pendingWritesMutex);
+    if (pendingTextureDirty[slot] == 0u && pendingSamplerDirty[slot] == 0u)
+    {
+        pendingDirtySlots.push_back(slot);
+    }
+    if (writeTexture && texture != nullptr)
+    {
+        pendingTextures[slot] = texture;
+        pendingTextureDirty[slot] = 1u;
+    }
+    if (writeSampler && sampler != nullptr)
+    {
+        pendingSamplers[slot] = sampler;
+        pendingSamplerDirty[slot] = 1u;
+    }
+}
+
+void RhiTextureTable::FlushPendingWrites()
+{
+    if (!IsCreated())
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(pendingWritesMutex);
+    if (pendingDirtySlots.empty())
+    {
+        return;
+    }
+
+    batchImageInfos.clear();
+    batchWrites.clear();
+    const size_t maxWrites = pendingDirtySlots.size() * 2u;
+    batchImageInfos.reserve(maxWrites);
+    batchWrites.reserve(maxWrites);
+
+    const bool canBatchNative = (vkDevice != VK_NULL_HANDLE && vkDescriptorSet != VK_NULL_HANDLE);
+    for (uint32_t slot : pendingDirtySlots)
+    {
+        if (pendingTextureDirty[slot] != 0u)
+        {
+            nvrhi::ITexture *tex = pendingTextures[slot].Get();
+            const VkImageView view = (canBatchNative && tex != nullptr)
+                ? reinterpret_cast<VkImageView>(static_cast<uintptr_t>(
+                      tex->getNativeView(nvrhi::ObjectTypes::VK_ImageView,
+                                         tex->getDesc().format,
+                                         nvrhi::AllSubresources,
+                                         tex->getDesc().dimension,
+                                         false,
+                                         tex->getDesc().defaultComponentMapping)
+                          .integer))
+                : VK_NULL_HANDLE;
+            if (view != VK_NULL_HANDLE)
+            {
+                VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
+                info = {};
+                info.imageView = view;
+                info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                VkWriteDescriptorSet &write = batchWrites.emplace_back();
+                write = {};
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = vkDescriptorSet;
+                write.dstBinding = 0u;
+                write.dstArrayElement = slot;
+                write.descriptorCount = 1u;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                write.pImageInfo = &info;
+            }
+            else if (tex != nullptr)
+            {
+                rhi::setTexture(device, table, slot, tex);
+            }
+        }
+
+        if (pendingSamplerDirty[slot] != 0u)
+        {
+            nvrhi::ISampler *samp = pendingSamplers[slot].Get();
+            const VkSampler vkSamp = (canBatchNative && samp != nullptr)
+                ? reinterpret_cast<VkSampler>(static_cast<uintptr_t>(
+                      samp->getNativeObject(nvrhi::ObjectTypes::VK_Sampler).integer))
+                : VK_NULL_HANDLE;
+            if (vkSamp != VK_NULL_HANDLE)
+            {
+                VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
+                info = {};
+                info.sampler = vkSamp;
+
+                VkWriteDescriptorSet &write = batchWrites.emplace_back();
+                write = {};
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = vkDescriptorSet;
+                write.dstBinding = 1u;
+                write.dstArrayElement = slot;
+                write.descriptorCount = 1u;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                write.pImageInfo = &info;
+            }
+            else if (samp != nullptr)
+            {
+                rhi::setSampler(device, table, slot, samp);
+            }
+        }
+    }
+
+    if (!batchWrites.empty())
+    {
+        vkUpdateDescriptorSets(vkDevice, static_cast<uint32_t>(batchWrites.size()),
+                               batchWrites.data(), 0u, nullptr);
+    }
+
+    for (uint32_t slot : pendingDirtySlots)
+    {
+        pendingTextures[slot] = nullptr;
+        pendingSamplers[slot] = nullptr;
+        pendingTextureDirty[slot] = 0u;
+        pendingSamplerDirty[slot] = 0u;
+    }
+    pendingDirtySlots.clear();
 }
 
 void RhiTextureTable::SetSlot(const SlotDesc &desc)
@@ -289,13 +452,13 @@ void RhiTextureTable::SetSlot(const SlotDesc &desc)
 
     s.samplerIndex = desc.samplerIndex;
 
-    if (textureDirty)
+    if (textureDirty || samplerDirty)
     {
-        rhi::setTexture(device, table, desc.slot, s.texture);
-    }
-    if (samplerDirty)
-    {
-        rhi::setSampler(device, table, desc.slot, resolveSampler(samplers, desc.samplerIndex, fallbackSampler));
+        QueueSlotWrite(desc.slot,
+                       s.texture,
+                       textureDirty,
+                       resolveSampler(samplers, desc.samplerIndex, fallbackSampler),
+                       samplerDirty);
     }
     s.descriptorWritten = true;
 }
@@ -313,7 +476,11 @@ void RhiTextureTable::ResetSlot(uint32_t slot, bool releaseImmediately)
     // wrapped texture: the backend cannot clear a descriptor (RhiDescriptors.h) and must not be
     // left pointing at an image that is about to die. The white texture and the fallback sampler
     // take the pair's place, the same values an unwrappable slot starts with.
-    rhi::setTexture(device, table, slot, fallbackTexture);
+    QueueSlotWrite(slot, fallbackTexture, true, fallbackSampler, true);
+    if (releaseImmediately)
+    {
+        FlushPendingWrites();
+    }
 
     // A reset slot holds the fallback because it has no image any more, not because a wrap failed:
     // GetFallbackSlotCount() tracks only the fidelity gaps, so a counted slot gives its entry back.
@@ -354,10 +521,6 @@ void RhiTextureTable::ResetSlot(uint32_t slot, bool releaseImmediately)
     }
 
     s.texture = nullptr;
-
-    // The sampler element follows the texture into the reset state, and RebuildSamplers skips the
-    // slot from now on because it carries no texture.
-    rhi::setSampler(device, table, slot, fallbackSampler);
 }
 
 void RhiTextureTable::TrackPendingTextures(nvrhi::ICommandList *commandList)
@@ -366,6 +529,8 @@ void RhiTextureTable::TrackPendingTextures(nvrhi::ICommandList *commandList)
     {
         return;
     }
+
+    FlushPendingWrites();
 
     std::vector<nvrhi::TextureHandle> toTrack;
     {
@@ -459,8 +624,10 @@ void RhiTextureTable::RebuildSamplers()
             continue;
         }
 
-        rhi::setSampler(device, table, uint32_t(slot), resolveSampler(samplers, s.samplerIndex, fallbackSampler));
+        QueueSlotWrite(uint32_t(slot), nullptr, false, resolveSampler(samplers, s.samplerIndex, fallbackSampler), true);
     }
+
+    FlushPendingWrites();
 
     // The rebuild is done writing; the handles it replaced are referenced only by that vector now,
     // and recorded lists can still sample them. Each goes to the tracker instead of being destroyed

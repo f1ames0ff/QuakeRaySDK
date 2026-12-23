@@ -285,6 +285,10 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool AreGpuResourcesAllocated() const { return resourcesAllocated; }
+    bool IsReadyForParallel() const { return created && resourcesAllocated; }
+    void SetOnResourcesAllocated(std::function<void()> callback);
+    bool EnsureGpuResourcesAllocated(nvrhi::ICommandList *pCommandList = nullptr);
 
     bool SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler);
     bool SetCloudNoise(nvrhi::ITexture *pShapeTexture, nvrhi::ITexture *pDetailTexture,
@@ -350,7 +354,9 @@ private:
 
     bool CreateShadersAndLayouts();
     bool CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer, nvrhi::ISampler *pCloudLayerSampler);
+    bool CreateCubemapResources(nvrhi::ICommandList *pCommandList);
     bool CreatePipelinesAndPerFrameResources();
+    bool CreateCubemapBindingSets();
     bool RebuildSkySets();
     bool IsAtmoDirty(const Params &params, AtmoCacheKey &outKey) const;
     bool IsCosmicDirty(const CosmicParams &params, CosmicBakeKey &outKey) const;
@@ -427,6 +433,8 @@ private:
     uint32_t lastSkyFaceOffset = 0;
     uint32_t lastSkyFaceCount = 0;
 
+    std::function<void()> onResourcesAllocated;
+    bool resourcesAllocated = false;
     bool created = false;
 };
 

@@ -3471,8 +3471,15 @@ int main(int argc, char **argv)
             const std::string probes = std::filesystem::absolute(argv[2]).string() + "/";
             qray::RhiCloudsPass clouds;
             Require(clouds.Create(device, &frames, shaders.c_str(), print), "create cloud passes");
+            Require(!clouds.AreResourcesAllocated() && clouds.GetLayerTexture() == nullptr &&
+                        clouds.GetShadowTexture() == nullptr && clouds.GetNoiseBakeCount() == 0u,
+                    "clouds pass must allocate lazily");
+            Require(clouds.EnsureResourcesAllocated(2u), "allocate cloud resources");
             qray::RhiProceduralSkyPass sky;
             Require(sky.Create(device, &frames, shaders.c_str(), clouds.GetLayerTexture(), clouds.GetLayerSampler(), print), "create sky pass");
+            Require(!sky.AreGpuResourcesAllocated() && sky.GetCubemapTexture() == nullptr &&
+                        sky.GetEnvironmentTexture() == nullptr,
+                    "procedural sky pass must allocate cubemaps lazily");
             Require(sky.SetCloudNoise(clouds.GetShapeNoiseTexture(), clouds.GetDetailNoiseTexture(),
                                       clouds.GetNoiseSampler(), clouds.GetWeatherTexture()),
                     "bind 3D cloud noise and weather map");

@@ -273,8 +273,115 @@ RhiRasterSkyPass::~RhiRasterSkyPass()
 
     vertexBuffer = nullptr;
     indexBuffer = nullptr;
+    visibleCubeProvider = nullptr;
     visibleCube = nullptr;
     textureTable = nullptr;
+}
+
+void RhiRasterSkyPass::SetVisibleCubeProvider(std::function<nvrhi::ITexture *()> provider)
+{
+    visibleCubeProvider = std::move(provider);
+}
+
+bool RhiRasterSkyPass::ValidateAndSetVisibleCube(nvrhi::ITexture *pCube)
+{
+    if (pCube == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: the raster sky pass needs the procedural sky pass's visible cube");
+        return false;
+    }
+
+    const nvrhi::TextureDesc &cubeDesc = pCube->getDesc();
+    const bool cubeShapeOk =
+        cubeDesc.dimension == nvrhi::TextureDimension::TextureCube &&
+        cubeDesc.arraySize == CUBEMAP_FACE_COUNT &&
+        cubeDesc.mipLevels == CUBEMAP_MIP_LEVELS &&
+        cubeDesc.width == CUBEMAP_SIZE &&
+        cubeDesc.height == CUBEMAP_SIZE &&
+        cubeDesc.format == nvrhi::Format::RGBA16_FLOAT &&
+        cubeDesc.isRenderTarget;
+
+    if (!cubeShapeOk)
+    {
+        LogMessage(print, "Warning: RHI: the raster sky pass needs a "
+                          + std::to_string(CUBEMAP_SIZE) + "x" + std::to_string(CUBEMAP_SIZE) + ", "
+                          + std::to_string(CUBEMAP_FACE_COUNT) + "-face, "
+                          + std::to_string(CUBEMAP_MIP_LEVELS) + "-mip RGBA16_FLOAT render-target cube "
+                          "(RhiProceduralSkyPass::GetCubemapTexture()), the raster sky is skipped");
+        return false;
+    }
+
+    visibleCube = pCube;
+    pipelineColorFormat = cubeDesc.format;
+    return true;
+}
+
+bool RhiRasterSkyPass::EnsureCubeTargetsAllocated()
+{
+    if (!created)
+    {
+        return false;
+    }
+    if (depthTexture != nullptr && visibleCube != nullptr && framebuffers[0] != nullptr)
+    {
+        return true;
+    }
+
+    if (visibleCube == nullptr)
+    {
+        if (!visibleCubeProvider)
+        {
+            return false;
+        }
+        if (!ValidateAndSetVisibleCube(visibleCubeProvider()))
+        {
+            return false;
+        }
+    }
+
+    nvrhi::TextureDesc depthDesc;
+    depthDesc.width = CUBEMAP_SIZE;
+    depthDesc.height = CUBEMAP_SIZE;
+    depthDesc.format = DEPTH_FORMAT;
+    depthDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
+    depthDesc.mipLevels = 1;
+    depthDesc.arraySize = CUBEMAP_FACE_COUNT;
+    depthDesc.sampleCount = 1;
+    depthDesc.isShaderResource = false;
+    depthDesc.isRenderTarget = true;
+    depthDesc.initialState = nvrhi::ResourceStates::DepthWrite;
+    depthDesc.keepInitialState = true;
+
+    depthTexture = rhi::createTexture(device, depthDesc, "RhiRasterSky depth");
+    if (depthTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the raster sky depth image");
+        return false;
+    }
+
+    for (uint32_t face = 0; face < CUBEMAP_FACE_COUNT; face++)
+    {
+        const nvrhi::TextureSubresourceSet subresources(0, 1, face, 1);
+
+        nvrhi::FramebufferDesc framebufferDesc;
+        framebufferDesc.addColorAttachment(visibleCube, subresources);
+        framebufferDesc.setDepthAttachment(depthTexture, subresources);
+
+        nvrhi::FramebufferHandle &framebuffer = framebuffers[face];
+        framebuffer = device->createFramebuffer(framebufferDesc);
+        if (framebuffer == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the raster sky framebuffers");
+            for (nvrhi::FramebufferHandle &fb : framebuffers)
+            {
+                fb = nullptr;
+            }
+            depthTexture = nullptr;
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool RhiRasterSkyPass::Create(nvrhi::IDevice *pDevice,
@@ -306,40 +413,18 @@ bool RhiRasterSkyPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (pVisibleCube == nullptr)
+    if (pVisibleCube != nullptr)
     {
-        LogMessage(print, "Warning: RHI: the raster sky pass needs the procedural sky pass's visible cube");
-        return false;
+        if (!ValidateAndSetVisibleCube(pVisibleCube))
+        {
+            return false;
+        }
     }
-
-    // The module's own depth and its 66 framebuffers are built over the exact shape of the A5.4
-    // cube (1024-square, 6 faces, 11 mips, RGBA16_FLOAT, render target), so a cube of another
-    // shape is refused here instead of being drawn into with mismatched subresources. Taking the
-    // pipeline's colour format from the cube keeps the framebuffer info and the attachment from
-    // drifting; the A5.4 cube makes it nvrhi::Format::RGBA16_FLOAT, the legacy CUBEMAP_FORMAT
-    // (VK_FORMAT_R16G16B16A16_SFLOAT, RenderCubemap.cpp:35).
-    const nvrhi::TextureDesc &cubeDesc = pVisibleCube->getDesc();
-    const bool cubeShapeOk =
-        cubeDesc.dimension == nvrhi::TextureDimension::TextureCube &&
-        cubeDesc.arraySize == CUBEMAP_FACE_COUNT &&
-        cubeDesc.mipLevels == CUBEMAP_MIP_LEVELS &&
-        cubeDesc.width == CUBEMAP_SIZE &&
-        cubeDesc.height == CUBEMAP_SIZE &&
-        cubeDesc.format == nvrhi::Format::RGBA16_FLOAT &&
-        cubeDesc.isRenderTarget;
-
-    if (!cubeShapeOk)
+    else
     {
-        LogMessage(print, "Warning: RHI: the raster sky pass needs a "
-                          + std::to_string(CUBEMAP_SIZE) + "x" + std::to_string(CUBEMAP_SIZE) + ", "
-                          + std::to_string(CUBEMAP_FACE_COUNT) + "-face, "
-                          + std::to_string(CUBEMAP_MIP_LEVELS) + "-mip RGBA16_FLOAT render-target cube "
-                          "(RhiProceduralSkyPass::GetCubemapTexture()), the raster sky is skipped");
-        return false;
+        visibleCube = nullptr;
+        pipelineColorFormat = nvrhi::Format::RGBA16_FLOAT;
     }
-
-    visibleCube = pVisibleCube;
-    pipelineColorFormat = cubeDesc.format;
 
     if (!LoadShader(VERTEX_SHADER_FILE_NAME, nvrhi::ShaderType::Vertex, vertexShader) ||
         !LoadShader(PIXEL_SHADER_FILE_NAME, nvrhi::ShaderType::Pixel, pixelShader))
@@ -400,56 +485,6 @@ bool RhiRasterSkyPass::Create(nvrhi::IDevice *pDevice,
         if (pushConstantLayout == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create the raster sky pass push-constant layout");
-            ReleaseResources();
-            return false;
-        }
-    }
-
-    // The pass's own depth image: the legacy cube depth's format (RenderCubemap.cpp:36) with one
-    // mip per colour mip, because a (mip, face) framebuffer's depth attachment has to match the
-    // colour attachment's mip. It is a 2D array, not a cube: the framebuffers address it per face
-    // and the NVRHI validation device refuses arraySize != 1 on a plain Texture2D
-    // (validation-device.cpp:174-187). initialState/keepInitialState make NVRHI start and end every
-    // list in the depth-attachment layout, the layout the engine's own depth descriptor declares;
-    // the first use of a subresource is the explicit clear, which the backend does through CopyDest.
-    {
-        nvrhi::TextureDesc depthDesc;
-        depthDesc.width = CUBEMAP_SIZE;
-        depthDesc.height = CUBEMAP_SIZE;
-        depthDesc.format = DEPTH_FORMAT;
-        depthDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
-        depthDesc.mipLevels = 1;
-        depthDesc.arraySize = CUBEMAP_FACE_COUNT;
-        depthDesc.sampleCount = 1;
-        depthDesc.isShaderResource = false;
-        depthDesc.isRenderTarget = true;
-        depthDesc.initialState = nvrhi::ResourceStates::DepthWrite;
-        depthDesc.keepInitialState = true;
-
-        depthTexture = rhi::createTexture(device, depthDesc, "RhiRasterSky depth");
-        if (depthTexture == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the raster sky depth image");
-            ReleaseResources();
-            return false;
-        }
-    }
-
-    // One framebuffer per face at mip 0; mips 1..10 are generated via rhi::generateCubemapMips.
-    for (uint32_t face = 0; face < CUBEMAP_FACE_COUNT; face++)
-    {
-        const nvrhi::TextureSubresourceSet subresources(0, 1, face, 1);
-
-        nvrhi::FramebufferDesc framebufferDesc;
-        framebufferDesc.addColorAttachment(visibleCube, subresources);
-        framebufferDesc.setDepthAttachment(depthTexture, subresources);
-
-        nvrhi::FramebufferHandle &framebuffer = framebuffers[face];
-        framebuffer = device->createFramebuffer(framebufferDesc);
-
-        if (framebuffer == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the raster sky framebuffers");
             ReleaseResources();
             return false;
         }
@@ -517,6 +552,11 @@ void RhiRasterSkyPass::Render(nvrhi::ICommandList *pCommandList,
     if (faceViewProj == nullptr)
     {
         assert(0);
+        return;
+    }
+
+    if (!EnsureCubeTargetsAllocated())
+    {
         return;
     }
 

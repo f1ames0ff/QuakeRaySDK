@@ -43,25 +43,6 @@ namespace
                i == 118u || i == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV;
     }
 
-    bool IsAsyncSsdoFramebufferIndex(uint32_t i)
-    {
-        // RhiIdTech8GiPass::DispatchSsdoAsync reads kSsdoSrvSlots on the compute queue
-        // without queue family ownership transfer barriers; keep those 12 images (including
-        // swapped *_PREV partners) CONCURRENT until QFOT barriers are added.
-        return i == FB_IMAGE_INDEX_IS_SKY ||
-               i == FB_IMAGE_INDEX_NORMAL ||
-               i == FB_IMAGE_INDEX_NORMAL_PREV ||
-               i == FB_IMAGE_INDEX_NORMAL_GEOMETRY ||
-               i == FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV ||
-               i == FB_IMAGE_INDEX_MOTION ||
-               i == FB_IMAGE_INDEX_SURFACE_POSITION ||
-               i == FB_IMAGE_INDEX_SURFACE_POSITION_PREV ||
-               i == FB_IMAGE_INDEX_THROUGHPUT ||
-               i == FB_IMAGE_INDEX_SCREEN_EMIS_R_T ||
-               i == FB_IMAGE_INDEX_Q2_VIEW_DEPTH ||
-               i == FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV;
-    }
-
     bool IsLegacyGiFramebufferIndex(uint32_t i)
     {
         return (i >= FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R && i <= FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B) ||
@@ -401,22 +382,9 @@ void Framebuffers::CreateSingleImage(uint32_t i,
         imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
-    // Exclusive queue ownership restores AMD RDNA hardware DCC on all images not read by
-    // Async Compute Window #2 (DispatchSsdoAsync). Async Compute Window #1 (CmBuildLightGrid /
-    // CmLightVolume*) accesses zero Framebuffers images.
-    uint32_t sharedQueueFamilies[2] = {};
-    if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) == 0 &&
-        IsAsyncSsdoFramebufferIndex(i) &&
-        allocator->GetSharedQueueFamilies(sharedQueueFamilies))
-    {
-        imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        imageInfo.queueFamilyIndexCount = 2u;
-        imageInfo.pQueueFamilyIndices = sharedQueueFamilies;
-    }
-    else
-    {
-        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    // Async SSDO is disabled, so every framebuffer image uses exclusive queue ownership
+    // to enable full AMD RDNA hardware DCC across all core G-buffer targets.
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     images[i] = allocator->CreateFramebufferImage(&imageInfo, ShFramebuffers_DebugNames[i]);
 
