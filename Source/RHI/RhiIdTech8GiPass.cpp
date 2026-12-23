@@ -27,6 +27,7 @@
 #include "../Generated/ShaderCommonC.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <initializer_list>
 
@@ -615,10 +616,12 @@ void RhiIdTech8GiPass::RetireAndClearOwnedTextures()
         RetireBindingSet(ssdoTraceSet[f]);
     }
 
+    InvalidateScreenRadianceMipSets();
     for (auto &t : screenRadianceHistory)
     {
         RetireTexture(t);
     }
+    screenHistMipCount = 0u;
     RetireFgTextures();
     RetireSpecularTextures();
     for (uint32_t p = 0; p < 2; p++)
@@ -800,26 +803,49 @@ void RhiIdTech8GiPass::EnsureComposeReady(nvrhi::ICommandList *pCommandList,
 
 bool RhiIdTech8GiPass::EnsureScreenHistoryTargets(uint32_t width, uint32_t height)
 {
-    if (screenHistW == width && screenHistH == height &&
+    const uint32_t maxDim = std::max({ width, height, 1u });
+    const uint32_t newMips =
+        std::clamp<uint32_t>(static_cast<uint32_t>(std::bit_width(maxDim)), 1u, MAX_SCREEN_RADIANCE_MIPS);
+    if (screenHistW == width && screenHistH == height && screenHistMipCount == newMips &&
         screenRadianceHistory[0] != nullptr && screenRadianceHistory[1] != nullptr)
     {
         return true;
     }
 
+    InvalidateScreenRadianceMipSets();
+    for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++)
+    {
+        RetireBindingSet(targets[f].finalGatherSet);
+        targets[f].boundScreenPrev = nullptr;
+        for (uint32_t p = 0; p < 2; p++)
+        {
+            RetireBindingSet(indSpecSets[f][p]);
+            indSpecScreenPrevKey[f][p] = nullptr;
+        }
+    }
     for (auto &t : screenRadianceHistory)
     {
         RetireTexture(t);
     }
     screenRadianceHistory[0] = CreateOwnedTexture(
-        width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 0");
+        width, height, newMips, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 0");
     screenRadianceHistory[1] = CreateOwnedTexture(
-        width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 1");
+        width, height, newMips, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 1");
     if (screenRadianceHistory[0] == nullptr || screenRadianceHistory[1] == nullptr)
     {
+        for (auto &t : screenRadianceHistory)
+        {
+            RetireTexture(t);
+        }
+        screenHistW = 0;
+        screenHistH = 0;
+        screenHistMipCount = 0u;
+        screenCaptureCount = 0;
         return false;
     }
     screenHistW = width;
     screenHistH = height;
+    screenHistMipCount = newMips;
     screenCaptureCount = 0;
     return true;
 }
@@ -1915,6 +1941,12 @@ void RhiIdTech8GiPass::CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
         pBloomInputTexture, nvrhi::TextureSlice());
     pCommandList->setTextureState(
         pBloomInputTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(
+        screenRadianceHistory[writeSlot],
+        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(0u), nvrhi::MipLevel(1u), 0u, 1u),
+        nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->commitBarriers();
+    DispatchScreenRadianceMips(pCommandList, writeSlot, width, height);
     screenCaptureCount++;
 }
 

@@ -49,6 +49,7 @@ public:
     static constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
     static constexpr uint32_t FB_INPUT_COUNT = 15;
     static constexpr uint32_t MAX_HIZ_MIPS = 7u;
+    static constexpr uint32_t MAX_SCREEN_RADIANCE_MIPS = 6u;
     static constexpr uint32_t MAX_WRC_WARMUP_CELLS = 8192u;
     static constexpr uint32_t WRC_WARMUP_CELL_STRIDE = 32u;
 
@@ -195,6 +196,7 @@ private:
                                       uint32_t stride);
     bool EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, bool ssdoEnabled);
     bool EnsureHiZSets(uint32_t frameIndex, const FrameTarget &target);
+    bool EnsureScreenRadianceMipSets(uint32_t slot);
     bool EnsureIndSpecSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, nvrhi::ITexture *pScreenPrev);
     bool EnsureSpecUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
     bool EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
@@ -206,12 +208,14 @@ private:
                                      FrameTarget &target, uint32_t fgStep, uint32_t curSlot,
                                      bool ssdoEnabled, bool resetHistory);
     void DispatchHiZMips(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const FrameTarget &target);
+    void DispatchScreenRadianceMips(nvrhi::ICommandList *pCommandList, uint32_t slot, uint32_t width, uint32_t height);
     void DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                 FrameTarget &target, const SpecularDispatchParams &params);
     void DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                             FrameTarget &target, uint32_t width, uint32_t height,
                             const rhi::SubpassTimerSink &timers);
     void InvalidateFgSets();
+    void InvalidateScreenRadianceMipSets();
     void InvalidateSpecularSets();
     void RefreshComposeSets(uint32_t frameIndex, bool finalGatherEnabled, bool ssdoEnabled);
     void RetireBindingSet(nvrhi::BindingSetHandle &set);
@@ -245,6 +249,7 @@ private:
     nvrhi::BindingLayoutHandle denoiseLayout;
     nvrhi::BindingLayoutHandle upscaleLayout;
     nvrhi::BindingLayoutHandle hiZBuildLayout;
+    nvrhi::BindingLayoutHandle screenRadianceMipLayout;
     nvrhi::BindingLayoutHandle indSpecLayout;
     nvrhi::BindingLayoutHandle specUpscaleLayout;
     nvrhi::BindingLayoutHandle pushConstantLayout;
@@ -260,6 +265,7 @@ private:
     nvrhi::ShaderHandle giDenoiseShader;
     nvrhi::ShaderHandle giUpscaleShader;
     nvrhi::ShaderHandle hiZBuildShader;
+    nvrhi::ShaderHandle screenRadianceMipShader;
     nvrhi::ShaderHandle indSpecShader;
     nvrhi::ShaderHandle specUpscaleShader;
     nvrhi::ShaderHandle ssdoTraceShader;
@@ -271,6 +277,7 @@ private:
     nvrhi::ComputePipelineHandle giDenoisePipeline;
     nvrhi::ComputePipelineHandle giUpscalePipeline;
     nvrhi::ComputePipelineHandle hiZBuildPipeline;
+    nvrhi::ComputePipelineHandle screenRadianceMipPipeline;
     nvrhi::ComputePipelineHandle indSpecPipeline;
     nvrhi::ComputePipelineHandle specUpscalePipeline;
     nvrhi::ComputePipelineHandle ssdoTracePipeline;
@@ -288,6 +295,7 @@ private:
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
     nvrhi::SamplerHandle ssdoLinearSampler;
+    nvrhi::SamplerHandle screenRadianceLinearSampler;
 
     nvrhi::TextureHandle screenRadianceHistory[2];
     nvrhi::TextureHandle hiZDepth;
@@ -319,6 +327,7 @@ private:
     uint32_t targetFgW = 0;
     uint32_t targetFgH = 0;
     uint32_t hiZMipCount = 0;
+    uint32_t screenHistMipCount = 0;
     uint32_t screenHistW = 0;
     uint32_t screenHistH = 0;
     bool hasFgTargets = false;
@@ -340,6 +349,7 @@ private:
     nvrhi::BindingSetHandle upscaleSet[MAX_FRAMES_IN_FLIGHT][2];
     nvrhi::ITexture *upscaleSsdoKey[MAX_FRAMES_IN_FLIGHT][2] = {};
     std::array<std::array<nvrhi::BindingSetHandle, MAX_HIZ_MIPS>, MAX_FRAMES_IN_FLIGHT> hiZBuildSets;
+    std::array<std::array<nvrhi::BindingSetHandle, MAX_SCREEN_RADIANCE_MIPS>, 2> screenRadianceMipSets;
     nvrhi::BindingSetHandle indSpecSets[MAX_FRAMES_IN_FLIGHT][2];
     nvrhi::ITexture *indSpecScreenPrevKey[MAX_FRAMES_IN_FLIGHT][2] = {};
     nvrhi::BindingSetHandle specUpscaleSets[MAX_FRAMES_IN_FLIGHT][2];

@@ -130,9 +130,38 @@ bool spProjectStaticMotion(const float3 worldPos, out float2 outMotion)
     return true;
 }
 
+float2 spProjectAnisoAxis(const float3 surfPos, const float3 surfNorm, const float3 surfGeoNorm,
+                          const float3 viewDir, const float2 viewSize)
+{
+    const float3 axisNormal = (abs(dot(surfNorm, viewDir)) > 0.05) ? surfNorm : surfGeoNorm;
+    const float3 reflDir = reflect(viewDir, axisNormal);
+    float3 tangentWorld = reflDir - axisNormal * dot(reflDir, axisNormal);
+    const float tLenSq = dot(tangentWorld, tangentWorld);
+    if (tLenSq < 1e-6)
+    {
+        return float2(1.0, 0.0);
+    }
+    tangentWorld *= rsqrt(tLenSq);
+
+    const float4 clip0 = mul(globalUniform.projection, mul(globalUniform.view, float4(surfPos, 1.0)));
+    const float4 clipDir = mul(globalUniform.projection, mul(globalUniform.view, float4(tangentWorld, 0.0)));
+    if (clip0.w <= 1e-4)
+    {
+        return float2(1.0, 0.0);
+    }
+    const float2 dirPx = (clipDir.xy * clip0.w - clip0.xy * clipDir.w) * viewSize;
+    const float lenSq = dot(dirPx, dirPx);
+    if (lenSq < 1e-6)
+    {
+        return float2(1.0, 0.0);
+    }
+    return dirPx * rsqrt(lenSq);
+}
+
 bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
                const float3 surfPos, const float3 surfNorm, const float3 surfGeoNorm,
                const float depthCurr, const float roughness, const float planeTol,
+               const float3 anisoParams,
                const bool isFirstPerson, const bool isDynamic, const bool isMovable,
                const bool isViewer,
                out float4 outTapSpec, out float outW)
@@ -192,8 +221,17 @@ bool spEvalTap(const int2 regPix, const int2 localFg, const int step,
 
     const int2 tapReg = int2(int(flagsReg.y & 0xFFFFu), int(flagsReg.y >> 16));
     const float2 deltaPx = float2(regPix - tapReg);
-    const float kernelSigma = lerp(isFirstPerson ? 1.45 : 1.15, 3.20, smoothstep(0.01, 0.35, roughness)) * max(float(step) * 0.5, 1.0);
-    const float spatialW = exp(-0.5 * dot(deltaPx, deltaPx) / max(kernelSigma * kernelSigma, 0.25));
+    const float baseSigma = lerp(isFirstPerson ? 1.45 : 1.15, 3.20, smoothstep(0.01, 0.35, roughness)) * max(float(step) * 0.5, 1.0);
+    const float anisoRatio = max(anisoParams.z, 1.0);
+    const float2 anisoAxis = anisoParams.xy;
+    const float2 anisoPerp = float2(-anisoAxis.y, anisoAxis.x);
+    const float dAlong = dot(deltaPx, anisoAxis);
+    const float dPerp = dot(deltaPx, anisoPerp);
+    const float sigmaAlong = baseSigma * anisoRatio;
+    const float sigmaPerp = baseSigma;
+    const float spatialW = exp(-0.5 * (
+        (dAlong * dAlong) / max(sigmaAlong * sigmaAlong, 0.25) +
+        (dPerp * dPerp) / max(sigmaPerp * sigmaPerp, 0.25)));
     const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
     const float wSpecNorm = pow(nDot, lerp(16.0, 2.5, smoothstep(0.02, 0.30, roughness)));
     const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
@@ -260,6 +298,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float ndotvGeo = abs(dot(surfGeoNorm, viewDir));
     const float grazing = smoothstep(0.45, 0.10, ndotvGeo);
     const float planeTol = max(abs(depthCurr) * (isDynamic ? 0.06 : lerp(0.035, 0.10, grazing)), 0.03);
+    const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
+    const float anisoRatio = validPrimary ? lerp(1.0, 3.0, grazing) : 1.0;
+    const float2 anisoAxis = (validPrimary && anisoRatio > 1.01)
+        ? spProjectAnisoAxis(surfPos, surfNorm, surfGeoNorm, viewDir, float2(float(width), float(height)))
+        : float2(1.0, 0.0);
+    const float3 anisoParams = float3(anisoAxis, anisoRatio);
 
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
     const float NdotV = saturate(dot(surfNorm, -viewDir));
@@ -304,7 +348,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
             float4 tapSpec;
             float w;
             if (!spEvalTap(regPix, tapFg - minFg, step, surfPos, surfNorm, surfGeoNorm,
-                           depthCurr, roughness, planeTol, isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
+                           depthCurr, roughness, planeTol, anisoParams,
+                           isFirstPerson, isDynamic, isMovable, isViewer, tapSpec, w))
             {
                 continue;
             }
@@ -400,7 +445,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 effMax = (sumSpecW > 1e-4) ? specMax : giSpecFallback;
 
     const bool allowTemporal = (g_spPush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
-    const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
 
     const float2 jitterDelta = float2(
         globalUniform.jitterX - globalUniform.jitterPrevX,
