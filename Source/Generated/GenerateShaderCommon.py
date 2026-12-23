@@ -299,22 +299,6 @@ CONST = {
     "INSTANCE_MASK_FIRST_PERSON"            : 1 << 6,
     "INSTANCE_MASK_FIRST_PERSON_VIEWER"     : 1 << 7,
 
-    "PAYLOAD_INDEX_DEFAULT"                 : 0,
-    "PAYLOAD_INDEX_SHADOW"                  : 1,
-
-    "SBT_INDEX_RAYGEN_PRIMARY"              : 0,
-    "SBT_INDEX_RAYGEN_REFL_REFR"            : 1,
-    "SBT_INDEX_RAYGEN_DIRECT"               : 2,
-    "SBT_INDEX_RAYGEN_Q2_REFL_REFR"         : 3,
-    "SBT_INDEX_RAYGEN_Q2_INDIRECT"          : 4,
-    "SBT_INDEX_MISS_DEFAULT"                : 0,
-    "SBT_INDEX_MISS_SHADOW"                 : 1,
-    "SBT_INDEX_HITGROUP_FULLY_OPAQUE"       : 0,
-    "SBT_INDEX_HITGROUP_ALPHA_TESTED"       : 1,
-    "SBT_INDEX_HITGROUP_SHADOW_OFFSET"       : 2,
-    "SBT_INDEX_HITGROUP_SHADOW_FULLY_OPAQUE" : 2,
-    "SBT_INDEX_HITGROUP_SHADOW_ALPHA_TESTED" : 3,
-
     "MATERIAL_ALBEDO_ALPHA_INDEX"                   : 0,
     "MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX"    : 1,
     "MATERIAL_NORMAL_INDEX"                         : 2,

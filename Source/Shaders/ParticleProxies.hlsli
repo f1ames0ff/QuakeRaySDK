@@ -1560,6 +1560,8 @@ float4 q2TraceSegmentParticlesAndSmoke(const float3 origin,
 
     const ShRayFrame rf = q2MakeRayFrame(origin, normDir, float2(2.5e-4, tMax));
 
+    // Particle proxies and volumetric smoke are procedural AABB geometry (INSTANCE_MASK_PARTICLE),
+    // so this query must not skip procedural primitives.
     RayQuery<RAY_FLAG_NONE> query;
     RayDesc ray;
     ray.Origin = origin;

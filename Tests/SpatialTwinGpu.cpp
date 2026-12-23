@@ -789,7 +789,7 @@ public:
         info.overridenRoughnessMetallicEmissionTextureIsSRGB = 0;
         info.overridenNormalTextureIsSRGB = 0;
 
-        const nvrhi::Feature requiredNvrhiFeature = nvrhi::Feature::RayTracingPipeline;
+        const nvrhi::Feature requiredNvrhiFeature = nvrhi::Feature::RayQuery;
         const char *requiredInstanceExtension = VK_KHR_SURFACE_EXTENSION_NAME;
         const char *requiredDeviceExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         qray::QrayGpuFormatRequirement requiredFormat = {};

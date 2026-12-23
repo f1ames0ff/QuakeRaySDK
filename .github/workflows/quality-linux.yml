@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/sdk-deps
-          key: sdk-deps-linux-${{ env.VULKAN_HEADERS_TAG }}-${{ env.NVRHI_COMMIT }}-${{ env.JOLT_COMMIT }}-${{ env.QR_DXC_VERSION }}
+          key: sdk-deps-linux-${{ env.VULKAN_HEADERS_TAG }}-${{ env.NVRHI_COMMIT }}-${{ env.JOLT_COMMIT }}-${{ env.QR_DXC_VERSION }}-${{ hashFiles('cmake/nvrhi-max-binding-layouts.patch') }}
 
       - name: Install pinned Vulkan headers, NVRHI, JoltPhysics, and Linux DXC
         shell: bash

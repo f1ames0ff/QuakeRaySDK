@@ -194,7 +194,7 @@ float3 traceLiquidRtReflection(
     const uint cullMask = skipRefractHits
         ? (globalUniform.rayCullMaskWorld & ~uint(INSTANCE_MASK_REFRACT))
         : (globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT);
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(topLevelAS, 0u, cullMask, ray);
 
     while (query.Proceed())

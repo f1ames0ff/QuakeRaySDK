@@ -194,11 +194,8 @@ struct RtVulkanTestContext
         }
         Require(family < qCount, "no graphics+compute queue");
 
-        VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipeline{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
-        };
         VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
-        rayQuery.pNext = &rtPipeline;
+        rayQuery.pNext = nullptr;
         VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
         };
@@ -210,16 +207,14 @@ struct RtVulkanTestContext
         VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
         f2.pNext = &f12;
         vkGetPhysicalDeviceFeatures2(physical, &f2);
-        Require(rayQuery.rayQuery == VK_TRUE && accel.accelerationStructure == VK_TRUE &&
-                    rtPipeline.rayTracingPipeline == VK_TRUE,
-                "GPU lacks ray tracing / ray query / acceleration structure");
+        Require(rayQuery.rayQuery == VK_TRUE && accel.accelerationStructure == VK_TRUE,
+                "GPU lacks ray query / acceleration structure");
 
-        const char *devExts[4] =
+        const char *devExts[3] =
         {
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
             VK_KHR_RAY_QUERY_EXTENSION_NAME,
-            VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         };
         float priority = 1.0f;
         VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -232,7 +227,7 @@ struct RtVulkanTestContext
         dci.pEnabledFeatures = &f2.features;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 4;
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = devExts;
         CheckVk(vkCreateDevice(physical, &dci, nullptr, &vkDevice));
 
@@ -249,7 +244,7 @@ struct RtVulkanTestContext
         info.instanceExtensions = &instExt;
         info.instanceExtensionCount = 1;
         info.deviceExtensions = devExts;
-        info.deviceExtensionCount = 4;
+        info.deviceExtensionCount = 3;
         info.bufferDeviceAddressSupported = f12.bufferDeviceAddress == VK_TRUE;
 
         std::string err;

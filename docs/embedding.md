@@ -237,8 +237,7 @@ parse the effect / select the animation frame
 - **Traced path (`ALPHA_TESTED` cutouts):** `qrUploadGeometry` with
   `QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED` gives binary cutout visibility,
   cutout shadows, and GI for solid silhouette geometry (grates, fences,
-  foliage, ironwork). In `RtAlphaTest.rahit.hlsl` and
-  `RtAlphaTestShadow.rahit.hlsl`, default cutout rejection tests
+  foliage, ironwork). In `AlphaTestInline.hlsli`, default cutout rejection tests
   `(color.r + color.g + color.b) / 3 * color.a + color.a < 0.5`
   (`ALPHA_THRESHOLD = 0.5`, where `color` is the sampled layer-0 albedo/alpha
   multiplied by `layerColors[0]`) — note that bright RGB pixels pass down to

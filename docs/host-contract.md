@@ -93,7 +93,7 @@ and early-shader pipelines of this period.
 | Source concept | Supported mapping |
 |---|---|
 | Opaque texture | `pDataAlbedoAlpha`; `QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE` |
-| Alpha-tested cutout | Albedo alpha plus `QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED` (`RtAlphaTest*.rahit.hlsl` rejects hits where `(r+g+b)/3 * a + a < 0.5`). Optional `QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT` enables stochastic binary transmission (`rand < 1 - a`), not smooth ordered blending; prefer `qrUploadRasterizedGeometry` for translucent FX, decals, and soft sprites |
+| Alpha-tested cutout | Albedo alpha plus `QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED` (`AlphaTestInline.hlsli` rejects hits where `(r+g+b)/3 * a + a < 0.5`). Optional `QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT` enables stochastic binary transmission (`rand < 1 - a`), not smooth ordered blending; prefer `qrUploadRasterizedGeometry` for translucent FX, decals, and soft sprites |
 | Roughness/metallic/emission | `pDataRoughnessMetallicEmission` using `QrTextureSwizzling`, or per-instance defaults |
 | Tangent-space normal map | `pDataNormal`; renderer preprocess derives the tangent basis |
 | Animated texture frames | `qrCreateAnimatedMaterial` and `qrChangeAnimatedMaterialFrame` |

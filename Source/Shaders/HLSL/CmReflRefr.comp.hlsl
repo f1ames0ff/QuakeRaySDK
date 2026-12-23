@@ -1,4 +1,10 @@
+// Copyright (C) 2018 Christoph Schied
+// Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
 // Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This file is a port of shader/reflect_refract.rgen from Quake 2 RTX (https://github.com/NVIDIA/Q2RTX),
+// which is distributed under the terms of the GNU General Public License
+// version 2.  It has been adapted to the renderer interface of this project.
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -14,18 +20,13 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
+// Q2RTX-style reflection/refraction compute shader (Compute + inline RayQuery).
+//
 
-#include "ShaderCommonHLSLFunc.hlsli"
+[[vk::constant_id(0)]] const uint maxAlbedoLayerCount = 0;
+#define MATERIAL_MAX_ALBEDO_LAYERS maxAlbedoLayerCount
 
-struct HitAttributes
-{
-    float2 inBaryCoords;
-};
-
-[shader("closesthit")]
-void main(inout ShPayload g_payload, in HitAttributes attribs)
-{
-    g_payload.baryCoords = attribs.inBaryCoords;
-    g_payload.instIdAndIndex = packInstanceIdAndCustomIndex((int)InstanceIndex(), (int)InstanceID());
-    g_payload.geomAndPrimIndex = packGeometryAndPrimitiveIndex((int)GeometryIndex(), (int)PrimitiveIndex());
-}
+#define COMPUTE_SHADER_INLINE_RT 1
+#define Q2_REFL_REFR_SHADER
+#include "RaygenPrimary.hlsli"
+#include "RayClearance.hlsli"

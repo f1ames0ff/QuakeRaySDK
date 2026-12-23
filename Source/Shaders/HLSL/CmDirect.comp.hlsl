@@ -15,6 +15,8 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
+#define COMPUTE_SHADER_INLINE_RT 1
+#define QR_INLINE_SHADOW_FULL 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 0
 
 #define DESC_SET_TLAS 0
@@ -30,7 +32,7 @@
 #define Q2_RNG_CELL_SELECT 200
 
 // Direct lighting. Without ReSTIR this is the whole pass (grid / cluster NEE plus a separate sun
-// ray). With ReSTIR it is dispatch 2 of 2, after RtRaygenDirectInitial.rgen has written every
+// ray). With ReSTIR it is dispatch 2 of 2, after CmDirectInitial.comp has written every
 // pixel's initial+temporal reservoir (canonical sample already shadow-tested) to the intermediate
 // slot: it merges two current-frame spatial neighbours, traces the winner (or reuses the
 // canonical test when the winner is the canonical light), shades it and writes the final slot.
@@ -462,10 +464,14 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     }
 }
 
-[shader("raygeneration")]
-void main()
+[numthreads(8, 4, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    const int2 pix = (int2)DispatchRaysIndex().xy;
+    const int2 pix = int2(dispatchThreadID.xy);
+    if (pix.x >= int(globalUniform.renderWidth) || pix.y >= int(globalUniform.renderHeight))
+    {
+        return;
+    }
 
     const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
 

@@ -11,3 +11,27 @@ index 489edf4..3f06b26 100644
      static constexpr uint32_t c_MaxBindlessRegisterSpaces = 16;
      static constexpr uint32_t c_MaxVolatileConstantBuffersPerLayout = 6;
      static constexpr uint32_t c_MaxVolatileConstantBuffers = 32;
+diff --git a/src/vulkan/vulkan-upload.cpp b/src/vulkan/vulkan-upload.cpp
+--- a/src/vulkan/vulkan-upload.cpp
++++ b/src/vulkan/vulkan-upload.cpp
+@@ -51,7 +51,7 @@
+
+             // The upload manager buffers are used in buildTopLevelAccelStruct to store instance data, and SBT for shader entries
+             desc.isAccelStructBuildInput = m_Device->queryFeatureSupport(Feature::RayTracingAccelStruct);
+-            desc.isShaderBindingTable = m_Device->queryFeatureSupport(Feature::RayTracingAccelStruct);
++            desc.isShaderBindingTable = m_Device->queryFeatureSupport(Feature::RayTracingPipeline);
+
+             chunk->buffer = m_Device->createBuffer(desc);
+             chunk->mappedMemory = m_Device->mapBuffer(chunk->buffer, CpuAccessMode::Write);
+diff --git a/src/vulkan/vulkan-constants.cpp b/src/vulkan/vulkan-constants.cpp
+--- a/src/vulkan/vulkan-constants.cpp
++++ b/src/vulkan/vulkan-constants.cpp
+@@ -280,7 +280,7 @@
+             vk::AccessFlagBits2::eMemoryRead,
+             vk::ImageLayout::ePresentSrcKHR },
+         { ResourceStates::AccelStructRead,
+-            vk::PipelineStageFlagBits2::eRayTracingShaderKHR | vk::PipelineStageFlagBits2::eComputeShader,
++            vk::PipelineStageFlagBits2::eVertexShader | vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+             vk::AccessFlagBits2::eAccelerationStructureReadKHR,
+             vk::ImageLayout::eUndefined },
+         { ResourceStates::AccelStructWrite,
