@@ -3678,10 +3678,12 @@ public:
         cmd->writeTexture(q2ColorTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(screenEmisRtTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        const uint32_t zeroArgs[4] = {};
+        cmd->writeBuffer(glassBlurArgsBuf, zeroArgs, sizeof(zeroArgs));
 
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
-        state.addBindingSet(fbSet).addBindingSet(guSet);
+        state.addBindingSet(fbSet).addBindingSet(guSet).addBindingSet(argsSet);
         cmd->setComputeState(state);
         cmd->dispatch(W / 16u, H / 16u);
         cmd->close();
@@ -3714,6 +3716,15 @@ private:
         gd.keepInitialState = true;
         guBuf = device->createBuffer(gd);
         Require(guBuf != nullptr, "create PrepareHdr uniform buffer");
+
+        nvrhi::BufferDesc ad;
+        ad.byteSize = 4u * sizeof(uint32_t);
+        ad.structStride = sizeof(uint32_t);
+        ad.canHaveUAVs = true;
+        ad.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        ad.keepInitialState = true;
+        glassBlurArgsBuf = device->createBuffer(ad);
+        Require(glassBlurArgsBuf != nullptr, "create PrepareHdr glassBlurArgsBuf");
 
         finalTex = MakeTex(FB_IMAGE_INDEX_FINAL);
         bloomInputTex = MakeTex(FB_IMAGE_INDEX_BLOOM_INPUT);
@@ -3761,14 +3772,18 @@ private:
         guLayout = Layout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
         guSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
             nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
-        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout });
+        argsLayout = Layout(device, { nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0) });
+        argsSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::StructuredBuffer_UAV(0, glassBlurArgsBuf)), argsLayout);
+        Require(argsLayout != nullptr && argsSet != nullptr, "create PrepareHdr args set");
+        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout, argsLayout });
     }
 
     nvrhi::IDevice *device;
-    nvrhi::BindingLayoutHandle fbLayout, guLayout;
-    nvrhi::BindingSetHandle fbSet, guSet;
+    nvrhi::BindingLayoutHandle fbLayout, guLayout, argsLayout;
+    nvrhi::BindingSetHandle fbSet, guSet, argsSet;
     nvrhi::ComputePipelineHandle pipeline;
-    nvrhi::BufferHandle guBuf;
+    nvrhi::BufferHandle guBuf, glassBlurArgsBuf;
     nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
     nvrhi::TextureHandle q2ColorTex, screenEmisRtTex;
 };

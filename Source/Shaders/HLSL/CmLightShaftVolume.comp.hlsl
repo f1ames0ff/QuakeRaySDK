@@ -1481,6 +1481,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (submergedMurkActive)
         {
             rayLiquidExitDist = traceLiquidExitDist(camPos, rayDir, min(d1Raw, rayWallDist));
+            if (rayLiquidExitDist <= d0 &&
+                params.mediumSigma <= 1e-6 && params.mediumLocalScale <= 1e-6 &&
+                params.smokePuffCount == 0u && activeShaftLoopCount == 0u &&
+                params.sunEnabled == 0u)
+            {
+                lightShaftVolume[cell] = (float4)0;
+                return;
+            }
         }
     }
 

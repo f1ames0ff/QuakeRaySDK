@@ -47,6 +47,7 @@ struct DepthBoundsInput
     nvrhi::ITexture *occluderDepth = nullptr;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
+    bool hasLiquidGeometry = true;
 };
 
 class RhiLightShaftVolumePass final
@@ -312,7 +313,7 @@ private:
     ResolvedSmokeBindings ResolveSmokeBindings() const;
     bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
     bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
-    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
+    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target, bool hasLiquidGeometry);
     bool BuildDepthBoundsSet(Target &target, uint32_t frameIndex,
                              const DepthBoundsInput &depthBounds, nvrhi::ITexture *pEffectiveOccluder);
 

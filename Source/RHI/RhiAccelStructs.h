@@ -368,6 +368,8 @@ public:
     bool IsStaticBuiltAndGenerationCurrent() const;
 
     bool HasGlassInstances() const { return hasGlassInstances; }
+    bool HasRefractInstances() const { return hasRefractInstances; }
+    bool HasLiquidInstances() const { return hasLiquidInstances; }
     bool HasSubsurfaceInstances(uint32_t frameIndex) const;
 
     struct DirtyDynamicAabb
@@ -1018,6 +1020,8 @@ private:
     uint32_t filterInstanceCount = 0;
     uint32_t tlasInstanceCount = 0;
     bool hasGlassInstances = false;
+    bool hasRefractInstances = false;
+    bool hasLiquidInstances = false;
 
     void UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords);
 

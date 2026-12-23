@@ -175,6 +175,7 @@ bool RhiLightShaftVolumePass::CreateBindingLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         depthBoundsLayout = device->createBindingLayout(desc);
     }
 
@@ -250,6 +251,7 @@ bool RhiLightShaftVolumePass::CreatePipelines()
         desc.setComputeShader(depthBoundsShader);
         desc.addBindingLayout(depthBoundsLayout);
         desc.addBindingLayout(uniformLayout);
+        desc.addBindingLayout(tlasLayout);
         depthBoundsPipeline = rhi::createComputePipeline(device, desc, "RhiLightShaftVolumePass depth bounds");
     }
 
@@ -953,7 +955,9 @@ void RhiLightShaftVolumePass::ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCom
     depthBoundsCleared = true;
 }
 
-void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target)
+void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandList,
+                                                  Target &target,
+                                                  bool hasLiquidGeometry)
 {
     pCommandList->beginTrackingTextureState(target.depthWorldTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
@@ -966,8 +970,11 @@ void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandL
     depthBoundsState.setPipeline(depthBoundsPipeline);
     depthBoundsState.addBindingSet(target.depthBoundsSet);
     depthBoundsState.addBindingSet(target.uniformSet);
+    depthBoundsState.addBindingSet(target.tlasSet);
     pCommandList->setComputeState(depthBoundsState);
-    pCommandList->dispatch((volumeSizeX + 7) / 8, (volumeSizeY + 7) / 8, 1);
+    const uint32_t depthBoundsFlags = hasLiquidGeometry ? 1u : 0u;
+    pCommandList->setPushConstants(&depthBoundsFlags, sizeof(depthBoundsFlags));
+    pCommandList->dispatch(volumeSizeX, volumeSizeY, 1);
 
     pCommandList->setTextureState(target.depthBoundsTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource);
@@ -1272,7 +1279,7 @@ bool RhiLightShaftVolumePass::RenderVolume(const VolumeRenderInputs &inputs)
 
     if (hasDepthBounds)
     {
-        DispatchDepthBounds(inputs.pCommandList, target);
+        DispatchDepthBounds(inputs.pCommandList, target, inputs.depthBounds.hasLiquidGeometry);
     }
 
     DispatchLightShaftAssign(inputs.pCommandList, target, effectiveParams);

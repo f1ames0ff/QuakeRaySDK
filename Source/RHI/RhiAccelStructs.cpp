@@ -1864,6 +1864,9 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
         RecordStaticInstanceSlot(static_cast<uint32_t>(instances.size()), geomMeta);
         instances.push_back(MakeInstanceDesc(record, blasHandle));
         hasGlassInstances |= isGlassFilter;
+        const bool isRefractMask = (record.mask & INSTANCE_MASK_REFRACT) != 0u;
+        hasRefractInstances |= isRefractMask;
+        hasLiquidInstances |= isRefractMask && ((record.mask & INSTANCE_MASK_GLASS) == 0u);
     }
 
     if (liquidHandle != nullptr && liquidGeomCount > 0u)
@@ -1883,6 +1886,9 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
         liquidRecord.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         instances.push_back(MakeInstanceDesc(liquidRecord, liquidHandle));
         hasGlassInstances |= isGlassFilter;
+        const bool isRefractMask = (liquidRecord.mask & INSTANCE_MASK_REFRACT) != 0u;
+        hasRefractInstances |= isRefractMask;
+        hasLiquidInstances |= isRefractMask;
     }
 }
 
@@ -2483,6 +2489,9 @@ void RhiAccelStructs::AppendPreparedDynamicInstances(uint32_t frameIndex,
 
             instances.push_back(MakeInstanceDesc(record, blas->handle.Get()));
             hasGlassInstances |= (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) == uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+            const bool isRefractMask = (record.mask & INSTANCE_MASK_REFRACT) != 0u;
+            hasRefractInstances |= isRefractMask;
+            hasLiquidInstances |= isRefractMask && ((record.mask & INSTANCE_MASK_GLASS) == 0u);
         });
 }
 
@@ -3363,6 +3372,9 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
         frameInstancedInstanceCount++;
         hasGlassInstances |= (draw.filterFlags & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
                              uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+        const bool isRefractMask = (inst.instanceMask & INSTANCE_MASK_REFRACT) != 0u;
+        hasRefractInstances |= isRefractMask;
+        hasLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
     }
 }
 
@@ -3563,6 +3575,8 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
     frameTlasRecreations = 0;
     dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
+    hasRefractInstances = false;
+    hasLiquidInstances = false;
     particleProxyActive[frameIndex] = false;
     smokeProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
@@ -3638,6 +3652,8 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     frameTlasRecreations = 0;
     dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
+    hasRefractInstances = false;
+    hasLiquidInstances = false;
     particleProxyActive[frameIndex] = false;
     gpuParticleProxyActive[frameIndex] = false;
     lastTlasInstances[frameIndex].clear();

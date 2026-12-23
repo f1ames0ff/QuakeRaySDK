@@ -3372,6 +3372,446 @@ void TestUnderwaterLiquidCloudsChromaAndWaterLighting(const SmokeTestEnv &baseEn
     VerifyLiquidCloudDarkRoomNoFloor(waterEnv, sp, fp, worldUp);
 }
 
+float DecodeRgb9E5Channel(uint32_t packed, uint32_t shift)
+{
+    const uint32_t mant = (packed >> shift) & 0x1FFu;
+    const int expBits = int((packed >> 27u) & 0x1Fu);
+    return float(mant) * std::ldexp(1.0f, expBits - 15 - 9);
+}
+
+nvrhi::rt::AccelStructHandle BuildLiquidPoolTlas(nvrhi::IDevice *dev, float liquidZ, float solidZ)
+{
+    std::vector<float> solidVerts, liquidVerts;
+    std::vector<uint32_t> solidInds, liquidInds;
+    AppendRoomQuad(solidVerts, solidInds, { {
+        { -30.f, -30.f, solidZ }, { 30.f, -30.f, solidZ },
+        { 30.f, 30.f, solidZ }, { -30.f, 30.f, solidZ } } });
+    AppendRoomQuad(liquidVerts, liquidInds, { {
+        { -30.f, -30.f, liquidZ }, { 30.f, -30.f, liquidZ },
+        { 30.f, 30.f, liquidZ }, { -30.f, 30.f, liquidZ } } });
+
+    const auto solidBlas = BuildMeshBlas(dev, solidVerts, solidInds);
+    const auto liquidBlas = BuildMeshBlas(dev, liquidVerts, liquidInds);
+    nvrhi::rt::AccelStructDesc tlasDesc;
+    tlasDesc.setTopLevelMaxInstances(2);
+    auto tlas = dev->createAccelStruct(tlasDesc);
+    const nvrhi::rt::AffineTransform identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    nvrhi::rt::InstanceDesc inst[2];
+    inst[0].setBLAS(solidBlas.Get()).setInstanceMask(INSTANCE_MASK_WORLD_0).setInstanceID(0u);
+    inst[0].setTransform(identity);
+    inst[1].setBLAS(liquidBlas.Get()).setInstanceMask(INSTANCE_MASK_REFRACT).setInstanceID(1u);
+    inst[1].setTransform(identity);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->buildTopLevelAccelStruct(tlas, inst, 2);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return tlas;
+}
+
+std::array<float, 2> ReadRG32Texel(nvrhi::IDevice *dev, nvrhi::ITexture *tex, uint32_t tx, uint32_t ty)
+{
+    auto desc = tex->getDesc();
+    desc.isUAV = false;
+    desc.keepInitialState = false;
+    auto staging = dev->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), tex, nvrhi::TextureSlice());
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *mapped = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    const auto *row = reinterpret_cast<const float *>(mapped + size_t(ty) * pitch);
+    const std::array<float, 2> val = { row[tx * 2u], row[tx * 2u + 1u] };
+    dev->unmapStagingTexture(staging);
+    return val;
+}
+
+std::vector<uint32_t> ReadR32UIntTex2D(nvrhi::IDevice *dev, nvrhi::ITexture *tex)
+{
+    auto desc = tex->getDesc();
+    desc.isUAV = false;
+    desc.keepInitialState = false;
+    auto staging = dev->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), tex, nvrhi::TextureSlice());
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *mapped = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    std::vector<uint32_t> out(size_t(desc.width) * desc.height);
+    for (uint32_t y = 0; y < desc.height; y++)
+    {
+        std::memcpy(out.data() + size_t(y) * desc.width, mapped + size_t(y) * pitch,
+                    size_t(desc.width) * sizeof(uint32_t));
+    }
+    dev->unmapStagingTexture(staging);
+    return out;
+}
+
+struct DepthBoundsTestRig
+{
+    static constexpr uint32_t kW = 128u;
+    static constexpr uint32_t kH = 72u;
+    static constexpr uint32_t kVolW = 32u;
+    static constexpr uint32_t kVolH = 18u;
+
+    nvrhi::BindingLayoutHandle dbLayout, uLayout, tlasLayout;
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::TextureHandle depthWorldTex, occTex, primFlagsTex, outBoundsTex;
+};
+
+DepthBoundsTestRig CreateDepthBoundsTestRig(nvrhi::IDevice *dev, const std::string &shaderDir)
+{
+    DepthBoundsTestRig rig;
+    auto shader = qray::rhi::loadShader(
+        dev, shaderDir + "CmLightShaftDepthBounds.comp.spv", nvrhi::ShaderType::Compute, "test depth bounds");
+    Require(shader != nullptr, "load CmLightShaftDepthBounds.comp.spv");
+
+    rig.dbLayout = CreateTestComputeLayout(dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Texture_UAV(1),
+        nvrhi::BindingLayoutItem::Texture_SRV(2),
+        nvrhi::BindingLayoutItem::Texture_SRV(3),
+        nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)),
+    });
+    rig.uLayout = CreateTestComputeLayout(dev, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+    nvrhi::BindingLayoutDesc tlasDesc;
+    tlasDesc.visibility = nvrhi::ShaderType::All;
+    tlasDesc.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(0));
+    rig.tlasLayout = dev->createBindingLayout(tlasDesc);
+
+    nvrhi::ComputePipelineDesc pd;
+    pd.setComputeShader(shader)
+        .addBindingLayout(rig.dbLayout)
+        .addBindingLayout(rig.uLayout)
+        .addBindingLayout(rig.tlasLayout);
+    rig.pipeline = dev->createComputePipeline(pd);
+    Require(rig.pipeline != nullptr, "create depth bounds test pipeline");
+
+    rig.depthWorldTex = CreateTestTex2D(
+        dev, DepthBoundsTestRig::kW, DepthBoundsTestRig::kH, nvrhi::Format::R32_FLOAT,
+        false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.occTex = CreateTestTex2D(
+        dev, 1u, 1u, nvrhi::Format::R32_FLOAT,
+        false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.primFlagsTex = CreateTestTex2D(
+        dev, DepthBoundsTestRig::kW, DepthBoundsTestRig::kH, nvrhi::Format::RGBA32_UINT,
+        false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.outBoundsTex = CreateTestTex2D(
+        dev, DepthBoundsTestRig::kVolW, DepthBoundsTestRig::kVolH, nvrhi::Format::RG32_FLOAT,
+        true, nvrhi::ResourceStates::UnorderedAccess);
+    return rig;
+}
+
+std::array<float, 2> RunLiquidDepthBoundsCase(nvrhi::IDevice *dev,
+                                              const DepthBoundsTestRig &rig,
+                                              nvrhi::rt::IAccelStruct *tlas,
+                                              const qray::ShGlobalUniform &u,
+                                              float primaryDist,
+                                              uint32_t pushFlags)
+{
+    constexpr size_t kPx = size_t(DepthBoundsTestRig::kW) * DepthBoundsTestRig::kH;
+    std::vector<float> depths(kPx, primaryDist);
+    std::vector<uint32_t> flags(kPx * 4u, 0u);
+    for (size_t i = 0; i < kPx; i++)
+    {
+        flags[i * 4u] = GEOM_INST_FLAG_MEDIA_TYPE_WATER;
+    }
+    const float zeroOcc = 0.0f;
+    const auto uBuf = UploadTestUniformCopy(dev, u);
+
+    auto dbSet = dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.depthWorldTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.outBoundsTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.occTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(3, rig.primFlagsTex)),
+        rig.dbLayout);
+    auto uSet = dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::ConstantBuffer(0, uBuf)),
+        rig.uLayout);
+    auto tlasSet = dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(0, tlas)),
+        rig.tlasLayout);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->writeTexture(rig.depthWorldTex, 0, 0, depths.data(),
+                      size_t(DepthBoundsTestRig::kW) * sizeof(float));
+    cmd->writeTexture(rig.occTex, 0, 0, &zeroOcc, sizeof(zeroOcc));
+    cmd->writeTexture(rig.primFlagsTex, 0, 0, flags.data(),
+                      size_t(DepthBoundsTestRig::kW) * 4u * sizeof(uint32_t));
+    nvrhi::ComputeState state;
+    state.setPipeline(rig.pipeline).addBindingSet(dbSet).addBindingSet(uSet).addBindingSet(tlasSet);
+    cmd->setComputeState(state);
+    cmd->setPushConstants(&pushFlags, sizeof(pushFlags));
+    cmd->dispatch(DepthBoundsTestRig::kVolW, DepthBoundsTestRig::kVolH, 1u);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    return ReadRG32Texel(dev, rig.outBoundsTex, DepthBoundsTestRig::kVolW / 2u, DepthBoundsTestRig::kVolH / 2u);
+}
+
+struct MixedGodRaysRig
+{
+    static constexpr uint32_t kW = 32u;
+    static constexpr uint32_t kH = 32u;
+    static constexpr uint32_t kHalfW = kW / 2u;
+    static constexpr uint32_t kHalfH = kH / 2u;
+
+    nvrhi::ComputePipelineHandle pipe;
+    nvrhi::TextureHandle shadowTex, grTex, depthTex, surfTex, viewDirTex, throughputTex, q2DepthTex, segTex, bnTex;
+    nvrhi::BufferHandle uBuf, gpBuf;
+    nvrhi::BindingSetHandle shadowSet, paramsSet, fbSet, uSet, bnSet;
+    qray::rhi::RhiCloudShadowBinding cloudBinding;
+};
+
+MixedGodRaysRig CreateMixedGodRaysRig(const SmokeTestEnv &baseEnv, const std::string &shaderDir)
+{
+    MixedGodRaysRig rig;
+    auto grShader = qray::rhi::loadShader(
+        baseEnv.dev, shaderDir + "CmGodRays.comp.spv", nvrhi::ShaderType::Compute, "test mixed god rays");
+    Require(grShader != nullptr, "load CmGodRays.comp.spv");
+
+    const auto fbOffsets = nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(qray::ShFramebuffers_Count)
+                               .setUnorderedAccessViewOffset(0);
+    auto shadowLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Sampler(1),
+    });
+    auto paramsLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0),
+    });
+    auto fbLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_UAV(FbUavBinding(qray::FB_IMAGE_INDEX_GOD_RAYS)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_VIEW_DIRECTION)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_THROUGHPUT)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST)),
+    }, &fbOffsets);
+    auto uLayout = CreateTestComputeLayout(baseEnv.dev, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+    auto bnLayout = CreateTestComputeLayout(baseEnv.dev, { nvrhi::BindingLayoutItem::Texture_SRV(0) });
+    Require(rig.cloudBinding.Create(baseEnv.dev, baseEnv.fc, nvrhi::ShaderType::Compute, 4u),
+            "create cloud shadow binding");
+
+    nvrhi::ComputePipelineDesc pd;
+    pd.setComputeShader(grShader)
+        .addBindingLayout(shadowLayout).addBindingLayout(paramsLayout)
+        .addBindingLayout(fbLayout).addBindingLayout(uLayout)
+        .addBindingLayout(bnLayout).addBindingLayout(rig.cloudBinding.GetLayout());
+    rig.pipe = baseEnv.dev->createComputePipeline(pd);
+    Require(rig.pipe != nullptr, "create mixed god rays pipeline");
+
+    rig.shadowTex = CreateTestTex2D(baseEnv.dev, 4u, 4u, nvrhi::Format::R32_FLOAT,
+                                    false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.grTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kHalfW, MixedGodRaysRig::kHalfH,
+                                nvrhi::Format::R32_UINT, true, nvrhi::ResourceStates::UnorderedAccess);
+    rig.depthTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                   nvrhi::Format::R32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.surfTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                  nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.viewDirTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                     nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.throughputTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                        nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.q2DepthTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                     nvrhi::Format::R32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.segTex = CreateTestTex2D(baseEnv.dev, MixedGodRaysRig::kW, MixedGodRaysRig::kH,
+                                 nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    nvrhi::TextureDesc bnDesc;
+    bnDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
+    bnDesc.format = nvrhi::Format::RGBA8_UNORM;
+    bnDesc.width = 128u;
+    bnDesc.height = 128u;
+    bnDesc.arraySize = 128u;
+    bnDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    bnDesc.keepInitialState = true;
+    rig.bnTex = baseEnv.dev->createTexture(bnDesc);
+    auto samp = baseEnv.dev->createSampler(
+        nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+
+    nvrhi::BufferDesc gpDesc;
+    gpDesc.byteSize = qray::RhiRtGodRaysPass::GOD_RAYS_PARAMS_STRIDE;
+    gpDesc.structStride = qray::RhiRtGodRaysPass::GOD_RAYS_PARAMS_STRIDE;
+    gpDesc.initialState = nvrhi::ResourceStates::CopyDest;
+    gpDesc.keepInitialState = true;
+    rig.gpBuf = baseEnv.dev->createBuffer(gpDesc);
+
+    qray::ShGlobalUniform u = BuildFroxelParityUniform(MixedGodRaysRig::kW, MixedGodRaysRig::kH, 0u, 1.0f, false);
+    u.rayLength = 100.0f;
+    u.cameraMediaType = MEDIA_TYPE_VACUUM;
+    u.waterColorAndDensity[0] = 0.6f;
+    u.waterColorAndDensity[1] = 0.85f;
+    u.waterColorAndDensity[2] = 0.9f;
+    u.waterColorAndDensity[3] = 1.0f;
+    u.waterWaveSpeed = 1.0f;
+    u.time = 1.25f;
+    rig.uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    rig.shadowSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.shadowTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(1, samp)), shadowLayout);
+    rig.paramsSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, rig.gpBuf)), paramsLayout);
+    rig.fbSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(FbUavBinding(qray::FB_IMAGE_INDEX_GOD_RAYS), rig.grTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD), rig.depthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION), rig.surfTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_VIEW_DIRECTION), rig.viewDirTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_THROUGHPUT), rig.throughputTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH), rig.q2DepthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST), rig.segTex)),
+        fbLayout);
+    rig.uSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::ConstantBuffer(0, rig.uBuf)), uLayout);
+    rig.bnSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.bnTex)), bnLayout);
+    return rig;
+}
+
+void VerifyMixedGodRaysPass1(const SmokeTestEnv &baseEnv, const std::string &shaderDir)
+{
+    constexpr uint32_t kW = MixedGodRaysRig::kW;
+    constexpr uint32_t kH = MixedGodRaysRig::kH;
+    constexpr uint32_t kHalfW = MixedGodRaysRig::kHalfW;
+    constexpr uint32_t kHalfH = MixedGodRaysRig::kHalfH;
+    MixedGodRaysRig rig = CreateMixedGodRaysRig(baseEnv, shaderDir);
+
+    qray::RhiRtGodRaysPass::Params gp{};
+    gp.sunDirection[2] = -1.0f;
+    gp.sunColor[0] = gp.sunColor[1] = gp.sunColor[2] = 10.0f;
+    gp.sunColor[3] = 1.0f;
+    gp.worldHalfSizeInv[0] = gp.worldHalfSizeInv[1] = gp.worldHalfSizeInv[2] = 0.02f;
+    gp.shadowMapVP[0] = gp.shadowMapVP[5] = gp.shadowMapVP[10] = gp.shadowMapVP[15] = 1.0f;
+    gp.godRaysIntensity = 1.0f;
+    gp.godRaysEccentricity = 0.5f;
+    gp.godRaysEnabled = 1u;
+    gp.sunStepScale = 1.0f;
+
+    constexpr size_t kPx = size_t(kW) * kH;
+    std::vector<float> shadowVals(16u, 100.0f);
+    std::vector<float> depths(kPx, 6.0f);
+    std::vector<float> q2Depths(kPx, -5.0f);
+    std::vector<float> surf(kPx * 4u, 0.0f);
+    std::vector<float> viewDir(kPx * 4u, 0.0f);
+    std::vector<float> throughput(kPx * 4u, 1.0f);
+    std::vector<float> seg(kPx * 4u, 1.0f);
+    for (uint32_t y = 0; y < kH; y++)
+    {
+        for (uint32_t x = 0; x < kW; x++)
+        {
+            const size_t idx = (size_t(y) * kW + x) * 4u;
+            surf[idx + 2u] = -6.0f;
+            viewDir[idx + 2u] = -1.0f;
+            throughput[idx + 3u] = ((y & 1u) != 0u) ? -2.0f : -1.0f;
+            seg[idx + 3u] = 4.0f;
+        }
+    }
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(rig.gpBuf, &gp, sizeof(gp));
+    cmd->clearTextureUInt(rig.grTex, nvrhi::AllSubresources, 0u);
+    cmd->writeTexture(rig.shadowTex, 0, 0, shadowVals.data(), 4u * sizeof(float));
+    cmd->writeTexture(rig.depthTex, 0, 0, depths.data(), kW * sizeof(float));
+    cmd->writeTexture(rig.q2DepthTex, 0, 0, q2Depths.data(), kW * sizeof(float));
+    cmd->writeTexture(rig.surfTex, 0, 0, surf.data(), kW * 4u * sizeof(float));
+    cmd->writeTexture(rig.viewDirTex, 0, 0, viewDir.data(), kW * 4u * sizeof(float));
+    cmd->writeTexture(rig.throughputTex, 0, 0, throughput.data(), kW * 4u * sizeof(float));
+    cmd->writeTexture(rig.segTex, 0, 0, seg.data(), kW * 4u * sizeof(float));
+    const uint32_t passIndex = 1u;
+    nvrhi::ComputeState state;
+    state.setPipeline(rig.pipe)
+        .addBindingSet(rig.shadowSet).addBindingSet(rig.paramsSet)
+        .addBindingSet(rig.fbSet).addBindingSet(rig.uSet)
+        .addBindingSet(rig.bnSet).addBindingSet(rig.cloudBinding.GetSet());
+    cmd->setComputeState(state);
+    cmd->setPushConstants(&passIndex, sizeof(passIndex));
+    cmd->dispatch((kHalfW + 15u) / 16u, (kHalfH + 15u) / 16u, 1u);
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto out = ReadR32UIntTex2D(baseEnv.dev, rig.grTex);
+    uint32_t litWater = 0u;
+    uint32_t litVacuum = 0u;
+    for (uint32_t y = 0; y < kHalfH; y++)
+    {
+        for (uint32_t x = 0; x < kHalfW; x++)
+        {
+            const uint32_t packed = out[size_t(y) * kHalfW + x];
+            const float r = DecodeRgb9E5Channel(packed, 0u);
+            const float g = DecodeRgb9E5Channel(packed, 9u);
+            const float b = DecodeRgb9E5Channel(packed, 18u);
+            Require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b), "mixed god rays output finite");
+            if (r + g + b > 1e-6f)
+            {
+                const int fullY = int(y) * 2 + (1 - (int(x) & 1));
+                ((fullY & 1) != 0 ? litWater : litVacuum)++;
+            }
+        }
+    }
+    std::cout << "Mixed checkerboard CmGodRays(pass=1): litWater=" << litWater
+              << " litVacuum=" << litVacuum << '\n';
+    Require(litWater > 0u && litVacuum > 0u,
+            "Mixed checkerboard CmGodRays(pass=1) must produce positive inscatter on both water and vacuum pixels");
+}
+
+void TestLiquidDepthBoundsAndGodRays(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    const std::string shaderDir = pShaderDir;
+    const DepthBoundsTestRig rig = CreateDepthBoundsTestRig(baseEnv.dev, shaderDir);
+
+    const auto poolTlas = BuildLiquidPoolTlas(baseEnv.dev, -4.0f, -6.0f);
+    qray::ShGlobalUniform aboveU = BuildFroxelParityUniform(
+        DepthBoundsTestRig::kW, DepthBoundsTestRig::kH, 0u, 1.0f, false);
+    aboveU.volumeCameraNear = 0.05f;
+    aboveU.volumeCameraFar = 64.0f;
+    aboveU.rayLength = 100.0f;
+    aboveU.cameraMediaType = MEDIA_TYPE_VACUUM;
+    aboveU.rayCullMaskWorld = INSTANCE_MASK_WORLD_0 | INSTANCE_MASK_WORLD_1 | INSTANCE_MASK_WORLD_2;
+    aboveU.rayCullMaskWorld_Shadow = INSTANCE_MASK_WORLD_0 | INSTANCE_MASK_WORLD_1;
+
+    const auto aboveBounds = RunLiquidDepthBoundsCase(baseEnv.dev, rig, poolTlas.Get(), aboveU, 4.0f, 1u);
+    std::cout << "Liquid depthBounds above-water: min=" << aboveBounds[0]
+              << " max=" << aboveBounds[1] << '\n';
+    Require(aboveBounds[0] >= 5.5f && aboveBounds[0] <= 6.2f &&
+            aboveBounds[1] >= 6.0f && aboveBounds[1] < 10.0f,
+            "Above-water liquid column must tighten depthBounds to the opaque bottom (~6m), not 4m..80m");
+
+    const auto snellTlas = BuildLiquidPoolTlas(baseEnv.dev, -2.0f, -8.0f);
+    qray::ShGlobalUniform subU = aboveU;
+    subU.cameraMediaType = MEDIA_TYPE_WATER;
+    const auto subBounds = RunLiquidDepthBoundsCase(baseEnv.dev, rig, snellTlas.Get(), subU, 2.0f, 1u);
+    std::cout << "Liquid depthBounds submerged: min=" << subBounds[0]
+              << " max=" << subBounds[1] << '\n';
+    Require(subBounds[0] <= 2.2f && subBounds[1] >= 8.0f && subBounds[1] < 12.0f,
+            "Submerged liquid column must keep minDepth at water exit (~2m) and tighten maxDepth (~8m)");
+
+    const auto dryBounds = RunLiquidDepthBoundsCase(baseEnv.dev, rig, poolTlas.Get(), aboveU, 4.0f, 0u);
+    std::cout << "Liquid depthBounds dry fast-path: min=" << dryBounds[0]
+              << " max=" << dryBounds[1] << '\n';
+    Require(std::fabs(dryBounds[0] - 4.0f) < 0.05f && std::fabs(dryBounds[1] - 4.0f) < 0.05f,
+            "Dry fast-path (flags=0) must ignore stale liquid flags in primaryToReflRefrTex");
+
+    VerifyMixedGodRaysPass1(baseEnv, shaderDir);
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -3459,6 +3899,7 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestFogTemporalHistoryWallReject(env, shaderDir.c_str());
     TestFogNearLightFireflyCap(env, shaderDir.c_str());
     TestUnderwaterLiquidCloudsChromaAndWaterLighting(env);
+    TestLiquidDepthBoundsAndGodRays(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

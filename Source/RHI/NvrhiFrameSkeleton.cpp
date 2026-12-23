@@ -6142,11 +6142,18 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     volumeInputs.pTopLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
     volumeInputs.pLightSet = volumeLightSet.Get();
     volumeInputs.pParams = &volumeParams;
+    const bool cameraSubmerged =
+        pUniform != nullptr &&
+        (pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
+         pUniform->cameraMediaType == MEDIA_TYPE_ACID);
+    const bool hasLiquidOrSubmerged =
+        accelStructs == nullptr || accelStructs->HasLiquidInstances() || cameraSubmerged;
     volumeInputs.depthBounds = {
         sky.framebuffers,
         GetPrimaryOccluderDepth(frameIndex),
         sky.width,
         sky.height,
+        hasLiquidOrSubmerged,
     };
     volumeInputs.mediumActive = true;
     volumeInputs.froxelDims = froxelsMatchVolume ? froxelDims : nullptr;
@@ -6310,9 +6317,16 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
     }
     else
     {
+        const bool cameraSubmerged =
+            pUniform != nullptr &&
+            (pUniform->cameraMediaType == MEDIA_TYPE_WATER ||
+             pUniform->cameraMediaType == MEDIA_TYPE_ACID);
+        const bool hasRefractOrSubmerged =
+            accelStructs == nullptr || accelStructs->HasRefractInstances() || cameraSubmerged;
         GodRaysFrameModes effectiveModes = modes;
         effectiveModes.sunShadowMapNeeded = shadow.rendered;
-        effectiveModes.traceReflections = modes.traceReflections && (shadow.rendered || froxelVolumeNeeded);
+        effectiveModes.traceReflections =
+            modes.traceReflections && (shadow.rendered || (froxelVolumeNeeded && hasRefractOrSubmerged));
         PopulateGodRaysParams(sky.godRays, shadow.viewProjection, shadow.depthScale, effectiveModes, godRaysParams);
         PopulateSmokeAccumParams(sky, effectiveModes.smokePuffCount, godRaysParams);
         const LightShaftPrepFlags prepFlags{
@@ -6323,6 +6337,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
         PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky, pUniform,
                                           prepFlags, godRaysParams, outFroxelsDispatched);
         godRaysInputs.traceReflections = effectiveModes.traceReflections;
+        godRaysInputs.hasRefractGeometry = hasRefractOrSubmerged;
         reflectionsPending = godRaysPass->RenderInput(godRaysInputs);
     }
 
