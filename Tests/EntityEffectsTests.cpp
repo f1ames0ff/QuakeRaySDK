@@ -21,9 +21,23 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace
+{
+
+int g_burstStubCalls = 0;
+
+} // namespace
+
+extern "C" QrResult QRCONV qrSpawnParticleBurst(QrInstance, const QrParticleBurstInfo *)
+{
+    ++g_burstStubCalls;
+    return QR_SUCCESS;
+}
 
 namespace
 {
@@ -962,6 +976,265 @@ void TestContinuousSmokeAcrossHighFpsFrames()
           "continuous volumetric smoke builds non-empty smoke batches");
 }
 
+void TestMultiInstanceUniqueIds()
+{
+    EntityEffectsDocument doc;
+    EffectBinding b;
+    b.name = "torch_fx";
+    b.matchType = EffectMatchType::Classname;
+    b.match = "light_torch_small_walltorch";
+
+    EffectSlot gpu = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    gpu.trigger = EffectSlotTrigger::Continuous;
+    gpu.gpu.emitter.enabled = true;
+    gpu.gpu.emitter.spawnRate = 10.0f;
+
+    EffectSlot smoke = MakeDefaultEffectSlot(EffectSlotType::VolumetricSmoke);
+    smoke.trigger = EffectSlotTrigger::Continuous;
+    smoke.smoke.emitter.enabled = true;
+    smoke.smoke.emitter.spawnRate = 12.0f;
+
+    EffectSlot light = MakeDefaultEffectSlot(EffectSlotType::LightFlash);
+    light.trigger = EffectSlotTrigger::Continuous;
+    light.light.intensity = 4.0f;
+
+    b.slots = { gpu, smoke, light };
+    doc.bindings.push_back(b);
+
+    EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    rt.SeedRandom(7u);
+
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    EntityObservation obs[3] = {};
+    for (int i = 0; i < 3; ++i)
+    {
+        obs[i].instanceId = uint64_t(100 + i);
+        obs[i].classname = "light_torch_small_walltorch";
+        obs[i].model = "progs/flame.mdl";
+        obs[i].origin[0] = float(i + 1) * 5.0f;
+        obs[i].forward[0] = 1.0f;
+        obs[i].left[1] = 1.0f;
+        obs[i].up[2] = 1.0f;
+    }
+
+    rt.Step(0.05, 0.05f, false, cam, obs, 3);
+
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.CollectGpuEmitters(emitters, fields);
+    std::set<uint64_t> emitterIds;
+    for (const QrParticleEmitterInfo &e : emitters)
+    {
+        Check(e.uniqueID >= kEntityFxEmitterBaseUniqueId, "torch emitter uniqueID in range");
+        emitterIds.insert(e.uniqueID);
+    }
+    Check(emitters.size() == 3u && emitterIds.size() == 3u,
+          "3 torches produce 3 distinct GPU emitter uniqueIDs");
+
+    std::vector<EntityEffectLightOutput> lights;
+    rt.CollectLights(lights);
+    std::set<uint64_t> lightIds;
+    for (const EntityEffectLightOutput &l : lights)
+    {
+        Check(l.uniqueID >= kEntityFxLightBaseUniqueId, "torch light uniqueID in range");
+        lightIds.insert(l.uniqueID);
+    }
+    Check(lights.size() == 3u && lightIds.size() == 3u,
+          "3 torches produce 3 distinct light uniqueIDs");
+
+    Check(rt.LivePuffs() >= 3u, "smoke puffs spawned across multiple torches");
+}
+
+void TestNearestCameraSorting()
+{
+    EntityEffectsDocument doc;
+    EffectBinding b;
+    b.name = "sorted_fx";
+    b.matchType = EffectMatchType::Model;
+    b.match = "progs/flame.mdl";
+
+    EffectSlot gpu = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    gpu.trigger = EffectSlotTrigger::Continuous;
+    gpu.gpu.emitter.enabled = true;
+    gpu.gpu.emitter.spawnRate = 5.0f;
+    gpu.gpu.emitter.curl = true;
+
+    EffectSlot dist = MakeDefaultEffectSlot(EffectSlotType::Distortion);
+    dist.trigger = EffectSlotTrigger::Continuous;
+
+    EffectSlot light = MakeDefaultEffectSlot(EffectSlotType::LightFlash);
+    light.trigger = EffectSlotTrigger::Continuous;
+    light.light.intensity = 2.0f;
+
+    b.slots = { gpu, dist, light };
+    doc.bindings.push_back(b);
+
+    EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    const float xs[10] = { 50.0f, 9.0f, 30.0f, 2.0f, 40.0f, 5.0f, 20.0f, 1.0f, 15.0f, 60.0f };
+    EntityObservation obs[10] = {};
+    for (int i = 0; i < 10; ++i)
+    {
+        obs[i].instanceId = uint64_t(10 + i);
+        obs[i].model = "progs/flame.mdl";
+        obs[i].origin[0] = xs[i];
+        obs[i].forward[0] = 1.0f;
+        obs[i].left[1] = 1.0f;
+        obs[i].up[2] = 1.0f;
+    }
+
+    rt.Step(0.016, 0.016f, false, cam, obs, 10);
+
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.CollectGpuEmitters(emitters, fields, 3u);
+    Check(emitters.size() == 3u && Near(emitters[0].burst.origin.data[0], 1.0f) &&
+              Near(emitters[1].burst.origin.data[0], 2.0f) &&
+              Near(emitters[2].burst.origin.data[0], 5.0f),
+          "CollectGpuEmitters keeps 3 nearest emitters");
+
+    std::vector<QrDistortionPrimitive> dists;
+    rt.CollectDistortions(dists, 3u);
+    Check(dists.size() == 3u && Near(dists[0].position.data[0], 1.0f) &&
+              Near(dists[1].position.data[0], 2.0f) && Near(dists[2].position.data[0], 5.0f),
+          "CollectDistortions keeps 3 nearest distortions");
+
+    std::vector<EntityEffectLightOutput> lights;
+    rt.CollectLights(lights, 3u);
+    Check(lights.size() == 3u && Near(lights[0].position[0], 1.0f) &&
+              Near(lights[1].position[0], 2.0f) && Near(lights[2].position[0], 5.0f),
+          "CollectLights keeps 3 nearest lights");
+}
+
+void TestSmokeDisabledRoundTrip()
+{
+    const std::string yaml =
+        "version: 1\n"
+        "entity_fx:\n"
+        "  - name: disabled_smoke\n"
+        "    match_type: classname\n"
+        "    match: torch\n"
+        "    slots:\n"
+        "      - name: smoke\n"
+        "        type: volumetric_smoke\n"
+        "        trigger: continuous\n"
+        "        smoke_enabled: false\n"
+        "        smoke_spawn_rate: 20\n";
+    EntityEffectsDocument parsed;
+    Check(ParseEntityEffectsYaml(yaml, parsed), "parse disabled smoke yaml");
+    Check(parsed.bindings.size() == 1u && parsed.bindings[0].slots.size() == 1u &&
+              !parsed.bindings[0].slots[0].smoke.emitter.enabled,
+          "smoke_enabled: false preserved on parse");
+
+    const std::string saved = FormatEntityEffectsYaml(parsed);
+    EntityEffectsDocument reparsed;
+    Check(ParseEntityEffectsYaml(saved, reparsed) &&
+              reparsed.bindings.size() == 1u && reparsed.bindings[0].slots.size() == 1u &&
+              !reparsed.bindings[0].slots[0].smoke.emitter.enabled,
+          "smoke_enabled: false round-trips through YAML");
+
+    EntityEffectsRuntime rt;
+    rt.SetDocument(reparsed);
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    EntityObservation obs = {};
+    obs.instanceId = 1u;
+    obs.classname = "torch";
+    obs.forward[0] = 1.0f;
+    obs.left[1] = 1.0f;
+    obs.up[2] = 1.0f;
+    rt.Step(0.05, 0.05f, false, cam, &obs, 1);
+    Check(rt.LivePuffs() == 0u, "disabled smoke slot spawns no puffs");
+}
+
+void TestBaseDocumentMergeAndFallback()
+{
+    const std::filesystem::path tmpPath =
+        std::filesystem::temp_directory_path() / "qray_entity_fx_base_override_test.yaml";
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    EntityEffectsDocument baseDoc;
+    EffectBinding baseA;
+    baseA.name = "base_a";
+    baseA.matchType = EffectMatchType::Classname;
+    baseA.match = "torch_a";
+    baseA.scale = 1.0f;
+    EffectBinding baseB;
+    baseB.name = "base_b";
+    baseB.matchType = EffectMatchType::Classname;
+    baseB.match = "torch_b";
+    baseB.scale = 1.5f;
+    baseDoc.bindings = { baseA, baseB };
+
+    EntityEffectsRuntime rt;
+    rt.SetBaseDocument(baseDoc);
+    rt.SetWatchPaths({ tmpPath.string() });
+    Check(rt.ReloadNow(), "ReloadNow succeeds with missing loose override");
+    Check(rt.Document().bindings.size() == 2u, "falls back to base bindings when override absent");
+
+    {
+        std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+        f << "version: 1\n"
+             "entity_fx:\n"
+             "  - name: override_a\n"
+             "    match_type: classname\n"
+             "    match: torch_a\n"
+             "    scale: 2.5\n"
+             "  - name: loose_c\n"
+             "    match_type: model\n"
+             "    match: progs/flame.mdl\n";
+    }
+    Check(rt.ReloadNow(), "ReloadNow merges loose override on top of base");
+    Check(rt.Document().bindings.size() == 3u, "merged doc keeps base_b + override_a + loose_c");
+    bool sawOverride = false;
+    for (const EffectBinding &b : rt.Document().bindings)
+    {
+        if (b.match == "torch_a" && Near(b.scale, 2.5f))
+        {
+            sawOverride = true;
+        }
+    }
+    Check(sawOverride, "loose override replaces matching base binding");
+    std::filesystem::remove(tmpPath, ec);
+}
+
+void TestSubmitBurstsDrainsOnce()
+{
+    EntityEffectsDocument doc;
+    EffectBinding b;
+    b.name = "burst_once";
+    b.matchType = EffectMatchType::Classname;
+    b.match = "rocket";
+    EffectSlot gpu = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    gpu.trigger = EffectSlotTrigger::OnSpawn;
+    gpu.gpu.burstCount = 12u;
+    b.slots = { gpu };
+    doc.bindings.push_back(b);
+
+    EntityEffectsRuntime rt;
+    rt.SetDocument(doc);
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    EntityObservation obs = {};
+    obs.instanceId = 99u;
+    obs.classname = "rocket";
+    obs.forward[0] = 1.0f;
+    obs.left[1] = 1.0f;
+    obs.up[2] = 1.0f;
+    rt.Step(0.016, 0.016f, false, cam, &obs, 1);
+
+    g_burstStubCalls = 0;
+    const QrInstance dummy = reinterpret_cast<QrInstance>(static_cast<uintptr_t>(1));
+    Check(rt.SubmitBursts(dummy) == QR_SUCCESS && g_burstStubCalls == 1,
+          "SubmitBursts emits queued burst once");
+    Check(rt.SubmitBursts(dummy) == QR_SUCCESS && g_burstStubCalls == 1,
+          "second SubmitBursts does not re-emit drained burst");
+    std::vector<QrParticleBurstInfo> leftover;
+    rt.TakeBursts(leftover);
+    Check(leftover.empty(), "TakeBursts empty after SubmitBursts");
+}
+
 } // namespace
 
 int main()
@@ -976,6 +1249,11 @@ int main()
     TestVisualScaleProportions();
     TestSimulatedTravelAndBurstClearing();
     TestContinuousSmokeAcrossHighFpsFrames();
+    TestMultiInstanceUniqueIds();
+    TestNearestCameraSorting();
+    TestSmokeDisabledRoundTrip();
+    TestBaseDocumentMergeAndFallback();
+    TestSubmitBurstsDrainsOnce();
     TestHotReload();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

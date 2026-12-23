@@ -1597,6 +1597,7 @@ inline void ParseSlotListBlock(const std::vector<YamlLine> &lines, size_t &i, in
         EffectSlot slot;
         slot.type = EffectSlotType::GpuParticles;
         slot.gpu.emitter.enabled = true;
+        slot.smoke.emitter.enabled = true;
         std::string_view body = ListItemBody(lines[i].text);
         if (!body.empty())
         {
@@ -1610,11 +1611,7 @@ inline void ParseSlotListBlock(const std::vector<YamlLine> &lines, size_t &i, in
         }
         ++i;
         ParseEffectSlotLines(lines, i, slotIndent, slot);
-        if (slot.type == EffectSlotType::VolumetricSmoke)
-        {
-            slot.smoke.emitter.enabled = true;
-        }
-        else if (slot.type == EffectSlotType::LightFlash && slot.enabled && slot.light.intensity <= 0.0f)
+        if (slot.type == EffectSlotType::LightFlash && slot.enabled && slot.light.intensity <= 0.0f)
         {
             slot.light.intensity = 3.0f;
         }
@@ -2249,6 +2246,16 @@ public:
 
     // ---- document & hot-reload configuration ----
 
+    void SetBaseDocument(const EntityEffectsDocument &doc)
+    {
+        baseDoc_ = doc;
+        if (watchPaths_.empty())
+        {
+            doc_ = baseDoc_;
+            CompileAndPublish();
+        }
+    }
+
     void SetDocument(const EntityEffectsDocument &doc)
     {
         doc_ = doc;
@@ -2273,8 +2280,8 @@ public:
 
     bool ReloadNow(std::string *outSummary = nullptr)
     {
-        EntityEffectsDocument merged;
-        bool loadedAny = false;
+        EntityEffectsDocument merged = baseDoc_;
+        bool loadedAny = !baseDoc_.bindings.empty();
         size_t loadedFiles = 0;
         std::vector<FileStamp> newStamps;
         newStamps.reserve(watchPaths_.size());
@@ -2324,7 +2331,7 @@ public:
             CompileAndPublish();
             reloadCount_.fetch_add(1u, std::memory_order_release);
         }
-        else if (!watchPaths_.empty() && !doc_.bindings.empty())
+        else if (!doc_.bindings.empty())
         {
             doc_ = {};
             CompileAndPublish();
@@ -2659,21 +2666,54 @@ public:
                             std::vector<QrVectorFieldVolume> &appendFields,
                             size_t maxTotalEmitters = kMaxGpuEmitters) const
     {
-        for (const FrameGpuEmitter &e : frameGpuEmitters_)
+        if (appendTo.size() < maxTotalEmitters && !frameGpuEmitters_.empty())
         {
-            if (appendTo.size() >= maxTotalEmitters)
+            const size_t remaining = maxTotalEmitters - appendTo.size();
+            if (frameGpuEmitters_.size() <= remaining)
             {
-                break;
+                for (const FrameGpuEmitter &e : frameGpuEmitters_)
+                {
+                    appendTo.push_back(e.emitter);
+                }
             }
-            appendTo.push_back(e.emitter);
+            else
+            {
+                const std::vector<size_t> order = SortIndicesByDistSq(
+                    frameGpuEmitters_.size(), [&](size_t i) {
+                        return DistSqToCam(frameGpuEmitters_[i].emitter.burst.origin.data);
+                    });
+                for (size_t k = 0; k < remaining; ++k)
+                {
+                    appendTo.push_back(frameGpuEmitters_[order[k]].emitter);
+                }
+            }
         }
-        for (const QrVectorFieldVolume &vf : frameVectorFields_)
+        if (appendFields.size() < QR_MAX_VECTOR_FIELD_VOLUMES && !frameVectorFields_.empty())
         {
-            if (appendFields.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+            const size_t remaining = QR_MAX_VECTOR_FIELD_VOLUMES - appendFields.size();
+            if (frameVectorFields_.size() <= remaining)
             {
-                break;
+                for (const QrVectorFieldVolume &vf : frameVectorFields_)
+                {
+                    appendFields.push_back(vf);
+                }
             }
-            appendFields.push_back(vf);
+            else
+            {
+                const std::vector<size_t> order = SortIndicesByDistSq(
+                    frameVectorFields_.size(), [&](size_t i) {
+                        const float p[3] = {
+                            frameVectorFields_[i].worldFromLocal.matrix[0][3],
+                            frameVectorFields_[i].worldFromLocal.matrix[1][3],
+                            frameVectorFields_[i].worldFromLocal.matrix[2][3],
+                        };
+                        return DistSqToCam(p);
+                    });
+                for (size_t k = 0; k < remaining; ++k)
+                {
+                    appendFields.push_back(frameVectorFields_[order[k]]);
+                }
+            }
         }
     }
 
@@ -2683,57 +2723,95 @@ public:
         pendingBursts_.clear();
     }
 
-    QrResult SubmitBursts(QrInstance instance) const
+    QrResult SubmitBursts(QrInstance instance)
     {
         if (instance == nullptr)
         {
             return QR_SUCCESS;
         }
+        QrResult lastResult = QR_SUCCESS;
         for (const QrParticleBurstInfo &b : pendingBursts_)
         {
             const QrResult r = qrSpawnParticleBurst(instance, &b);
-            if (r != QR_SUCCESS)
+            if (r != QR_SUCCESS && lastResult == QR_SUCCESS)
             {
-                return r;
+                lastResult = r;
             }
         }
-        return QR_SUCCESS;
+        pendingBursts_.clear();
+        return lastResult;
     }
 
     void CollectDistortions(std::vector<QrDistortionPrimitive> &appendTo,
                             size_t maxTotal = QR_MAX_DISTORTION_PRIMITIVES) const
     {
-        for (const QrDistortionPrimitive &d : frameDistortions_)
+        if (appendTo.size() >= maxTotal || frameDistortions_.empty())
         {
-            if (appendTo.size() >= maxTotal)
+            return;
+        }
+        const size_t remaining = maxTotal - appendTo.size();
+        if (frameDistortions_.size() <= remaining)
+        {
+            for (const QrDistortionPrimitive &d : frameDistortions_)
             {
-                break;
+                appendTo.push_back(d);
             }
-            appendTo.push_back(d);
+            return;
+        }
+        const std::vector<size_t> order = SortIndicesByDistSq(
+            frameDistortions_.size(), [&](size_t i) {
+                return DistSqToCam(frameDistortions_[i].position.data);
+            });
+        for (size_t k = 0; k < remaining; ++k)
+        {
+            appendTo.push_back(frameDistortions_[order[k]]);
         }
     }
 
     void CollectLights(std::vector<EntityEffectLightOutput> &appendTo,
                        size_t maxTotal = kEntityFxMaxLightFlashes) const
     {
-        for (const EntityEffectLightOutput &l : frameLights_)
+        if (appendTo.size() >= maxTotal || frameLights_.empty())
         {
-            if (appendTo.size() >= maxTotal)
+            return;
+        }
+        const size_t remaining = maxTotal - appendTo.size();
+        if (frameLights_.size() <= remaining)
+        {
+            for (const EntityEffectLightOutput &l : frameLights_)
             {
-                break;
+                appendTo.push_back(l);
             }
-            appendTo.push_back(l);
+            return;
+        }
+        const std::vector<size_t> order = SortIndicesByDistSq(
+            frameLights_.size(), [&](size_t i) {
+                return DistSqToCam(frameLights_[i].position);
+            });
+        for (size_t k = 0; k < remaining; ++k)
+        {
+            appendTo.push_back(frameLights_[order[k]]);
         }
     }
 
     QrResult SubmitLights(QrInstance instance) const
     {
-        if (instance == nullptr)
+        if (instance == nullptr || frameLights_.empty())
         {
             return QR_SUCCESS;
         }
-        for (const EntityEffectLightOutput &l : frameLights_)
+        const size_t limit = std::min(frameLights_.size(), size_t(kEntityFxMaxLightFlashes));
+        std::vector<size_t> order;
+        if (frameLights_.size() > limit)
         {
+            order = SortIndicesByDistSq(
+                frameLights_.size(), [&](size_t i) {
+                    return DistSqToCam(frameLights_[i].position);
+                });
+        }
+        for (size_t k = 0; k < limit; ++k)
+        {
+            const EntityEffectLightOutput &l = frameLights_[order.empty() ? k : order[k]];
             if (l.spot)
             {
                 QrSpotLightUploadInfo info = {};
@@ -2773,6 +2851,13 @@ public:
             }
         }
         return QR_SUCCESS;
+    }
+
+    bool HasActiveEffects() const
+    {
+        return HasActiveBindings() || !puffs_.empty() || !timedEffects_.empty() ||
+               !frameGpuEmitters_.empty() || !frameDistortions_.empty() ||
+               !frameLights_.empty() || !pendingBursts_.empty();
     }
 
     size_t LivePuffs() const { return puffs_.size(); }
@@ -3522,21 +3607,56 @@ private:
         }
     }
 
+    static uint64_t MixEntitySlotUniqueId(uint64_t basePrefix, uint64_t instanceId,
+                                          size_t ruleIdx, size_t sIdx)
+    {
+        uint64_t h = instanceId ^ (uint64_t(ruleIdx + 1u) * 0x9E3779B97F4A7C15ull) ^
+                     (uint64_t(sIdx + 1u) * 0xBF58476D1CE4E5B9ull);
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+        h ^= (h >> 31);
+        return basePrefix | (h & 0x00FFFFFFFFFFFFFFull);
+    }
+
+    float DistSqToCam(const float p[3]) const
+    {
+        const float dx = p[0] - cam_.x;
+        const float dy = p[1] - cam_.y;
+        const float dz = p[2] - cam_.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    template <typename DistFn>
+    static std::vector<size_t> SortIndicesByDistSq(size_t count, DistFn &&distFn)
+    {
+        std::vector<size_t> order(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return distFn(a) < distFn(b);
+        });
+        return order;
+    }
+
     void AddContinuousSlotSlot(size_t ruleIdx, size_t sIdx, const EffectSlot &slot,
                                const SlotPose &pose, const float velocity[3],
                                const float origin[3], uint64_t instanceId)
     {
-        const uint64_t uid = kEntityFxEmitterBaseUniqueId +
-                             ((uint64_t(ruleIdx) * 257u + uint64_t(sIdx) * 31u) << 16u);
+        const uint64_t emitterUid =
+            MixEntitySlotUniqueId(kEntityFxEmitterBaseUniqueId, instanceId, ruleIdx, sIdx);
+        const uint64_t lightUid =
+            MixEntitySlotUniqueId(kEntityFxLightBaseUniqueId, instanceId, ruleIdx, sIdx);
         if (slot.type == EffectSlotType::GpuParticles && slot.gpu.emitter.enabled)
         {
             if (slot.gpu.emitter.spawnRate > 0.0f)
             {
                 FrameGpuEmitter fg;
-                fg.emitter = BuildGpuEmitterInfo(slot.gpu, pose, velocity, uid);
+                fg.emitter = BuildGpuEmitterInfo(slot.gpu, pose, velocity, emitterUid);
                 frameGpuEmitters_.push_back(fg);
             }
-            if (slot.gpu.emitter.curl && frameVectorFields_.size() < QR_MAX_VECTOR_FIELD_VOLUMES)
+            if (slot.gpu.emitter.curl)
             {
                 frameVectorFields_.push_back(BuildCurlField(slot.gpu.emitter, pose));
             }
@@ -3554,12 +3674,13 @@ private:
         }
         else if (slot.type == EffectSlotType::Distortion)
         {
-            frameDistortions_.push_back(BuildDistortionPrimitive(slot, pose, 1.0f, 1.0f, uid));
+            frameDistortions_.push_back(
+                BuildDistortionPrimitive(slot, pose, 1.0f, 1.0f, emitterUid));
         }
         else if (slot.type == EffectSlotType::LightFlash && slot.light.intensity > 0.0f)
         {
-            const float flicker = EvaluateFlicker(slot.light, lastSimTime_, uid);
-            frameLights_.push_back(BuildLightOutput(slot.light, pose, 1.0f, flicker, uid));
+            const float flicker = EvaluateFlicker(slot.light, lastSimTime_, lightUid);
+            frameLights_.push_back(BuildLightOutput(slot.light, pose, 1.0f, flicker, lightUid));
         }
         (void)origin;
     }
@@ -3975,6 +4096,7 @@ private:
     std::atomic<uint64_t> revision_{ 0 };
     std::atomic<uint64_t> reloadCount_{ 0 };
 
+    EntityEffectsDocument baseDoc_;
     EntityEffectsDocument doc_;
     EntityEffectHostCallbacks host_;
     std::vector<std::string> watchPaths_;

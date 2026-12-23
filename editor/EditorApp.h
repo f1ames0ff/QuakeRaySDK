@@ -680,7 +680,8 @@ private:
     bool EntityFxCatalogMatchesCategory(const EntityFxCatalogItem &item, int32_t filter) const;
     bool EntityFxCatalogMatchesFilter(const EntityFxCatalogItem &item, int32_t filter,
                                       const std::string &needle) const;
-    int32_t SelectOrCreateEntityFxCatalogBinding(const EntityFxCatalogItem &item);
+    int32_t FindEntityFxCatalogBinding(const EntityFxCatalogItem &item) const;
+    int32_t CreateEntityFxBindingFromCatalog(const EntityFxCatalogItem &item);
     void AddEntityFxCatalogItem(const EntityFxCatalogItem &item);
     void AppendEntityFxBuiltInCatalog();
     void AppendEntityFxSceneCatalog();
@@ -712,6 +713,8 @@ private:
     void ReloadEntityFxMergedRecipes();
     void RebuildEntityFxCatalog();
     void SyncEntityFxRuntime();
+    void SyncMapEntityEffectsDocument();
+    void StepMapEntityEffects(float deltaSeconds);
     void MarkEntityFxEdited(bool rebuildPreview = true);
     void ResetActiveEntityFx();
     void SelectEntityFxBinding(int32_t idx, bool updatePreviewModel);
@@ -1522,6 +1525,8 @@ private:
         std::string recipeMessage;
 
         std::vector<EntityFxCatalogItem> catalog;
+        EntityFxCatalogItem selectedCatalogItem;
+        bool hasSelectedCatalogItem = false;
         char searchBuf[64] = {};
         int32_t categoryFilter = 0;
         bool catalogDirty = true;
@@ -1555,6 +1560,8 @@ private:
         qray::fx::EntityEffectsDocument syncedPreviewDoc;
         std::string previewFailedModel;
         bool previewDocDirty = true;
+        bool mapDocDirty = true;
+        bool wasPreviewActive = false;
         bool previewCallbacksBound = false;
         float previewPrevOrigin[3] = {};
         bool previewHasPrevOrigin = false;

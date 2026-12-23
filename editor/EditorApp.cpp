@@ -2818,6 +2818,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         }
         AdvancePhysicsPreview(deltaSeconds);
         AdvanceEntityFxPreview(deltaSeconds);
+        StepMapEntityEffects(deltaSeconds);
         UpdateLightGrab();
         UpdateDecorationGrab();
         UpdateOverlayGrab();
@@ -3168,6 +3169,7 @@ void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &sel
                   m_entityFx.bindings[size_t(m_entityFx.selectedBinding)].slots.size())
             : -1;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     m_selectedParticleEmitter =
         ClampUndoIndex(selection.selectedParticleEmitter, m_runtime.particleEmitters.size());
@@ -3209,6 +3211,7 @@ void EditorApp::ApplyUndoSnapshotStateFields(const EditorUndoSnapshot &snapshot)
     m_runtime.hasSavedEffects = snapshot.state.hasSavedEffects;
     m_entityFx.bindings = snapshot.state.entityEffects;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     m_runtime.particleEmitters = snapshot.state.particleEmitters;
     m_runtime.vectorFields = snapshot.state.vectorFields;
@@ -12012,6 +12015,7 @@ void EditorApp::DiscardSession()
     LoadEffectsSession();
     m_entityFx.selectedSlot = -1;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     LoadLightsSession();
     LoadEffectsSession();
@@ -12147,6 +12151,7 @@ void EditorApp::ResetSession()
     LoadEffectsSession();
     m_entityFx.selectedSlot = -1;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     LoadLightsSession();
     LoadEffectsSession();
@@ -12573,6 +12578,7 @@ bool EditorApp::PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::stri
     req.materialsPath = ToAbsoluteNormalizedPath(m_sessionPaths.materials);
     req.lightsPath = ToAbsoluteNormalizedPath(m_sessionPaths.lights);
     req.modelsPath = ToAbsoluteNormalizedPath(m_sessionPaths.models);
+    req.effectsPath = ToAbsoluteNormalizedPath(m_sessionPaths.effects);
     req.configPath = ToAbsoluteNormalizedPath(ResolveSystemConfigPath());
     req.multiplayer = m_multiplayerMode;
 

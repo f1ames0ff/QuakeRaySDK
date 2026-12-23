@@ -4591,7 +4591,6 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
 
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
                              gpuEmitters.empty() ? nullptr : gpuEmitters.data());
-    entityEffectsRuntime.SubmitBursts(instance);
 
     UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, &fxVolumes,
                                   log);
