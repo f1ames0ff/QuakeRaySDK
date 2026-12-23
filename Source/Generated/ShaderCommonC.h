@@ -24,6 +24,7 @@ namespace qray
 #define BINDING_GEOMETRY_INSTANCES_MATCH_PREV (5)
 #define BINDING_PREV_POSITIONS_BUFFER_DYNAMIC (6)
 #define BINDING_PREV_INDEX_BUFFER_DYNAMIC (7)
+#define BINDING_VERTEX_NORMAL_ACCUM (8)
 #define BINDING_GLOBAL_UNIFORM (0)
 #define BINDING_ACCELERATION_STRUCTURE_MAIN (0)
 #define BINDING_TEXTURES (0)
@@ -236,17 +237,19 @@ namespace qray
 
 struct ShVertex
 {
-    float position[4];
-    float normal[4];
-    float texCoord[2];
-    float texCoordLayer1[2];
-    float texCoordLayer2[2];
+    float posX;
+    float posY;
+    float posZ;
+    uint32_t packedNormal;
+    float texCoordU;
+    float texCoordV;
+    float texCoordLayer1U;
+    float texCoordLayer1V;
+    float texCoordLayer2U;
+    float texCoordLayer2V;
     uint32_t packedColor;
     uint32_t cluster;
     uint32_t lightStyles;
-    uint32_t __pad0;
-    uint32_t __pad1;
-    uint32_t __pad2;
 };
 
 struct ShGlobalUniform

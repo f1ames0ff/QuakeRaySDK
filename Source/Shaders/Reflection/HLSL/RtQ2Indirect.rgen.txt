@@ -12,6 +12,13 @@
 [1] offset 4 uint32
 [2] offset 8 uint32
 [3] offset 12 uint32
+=== block set 13 binding 5
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
 === block set 2 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -163,30 +170,34 @@
 [146] offset 4096 array[4](v4(float32)) stride 16
 === block set 3 binding 0
 
-[0] offset 0 v4(float32)
-[1] offset 16 v4(float32)
-[2] offset 32 v2(float32)
-[3] offset 40 v2(float32)
-[4] offset 48 v2(float32)
-[5] offset 56 uint32
-[6] offset 60 uint32
-[7] offset 64 uint32
-[8] offset 68 uint32
-[9] offset 72 uint32
-[10] offset 76 uint32
+[0] offset 0 float32
+[1] offset 4 float32
+[2] offset 8 float32
+[3] offset 12 uint32
+[4] offset 16 float32
+[5] offset 20 float32
+[6] offset 24 float32
+[7] offset 28 float32
+[8] offset 32 float32
+[9] offset 36 float32
+[10] offset 40 uint32
+[11] offset 44 uint32
+[12] offset 48 uint32
 === block set 3 binding 1
 
-[0] offset 0 v4(float32)
-[1] offset 16 v4(float32)
-[2] offset 32 v2(float32)
-[3] offset 40 v2(float32)
-[4] offset 48 v2(float32)
-[5] offset 56 uint32
-[6] offset 60 uint32
-[7] offset 64 uint32
-[8] offset 68 uint32
-[9] offset 72 uint32
-[10] offset 76 uint32
+[0] offset 0 float32
+[1] offset 4 float32
+[2] offset 8 float32
+[3] offset 12 uint32
+[4] offset 16 float32
+[5] offset 20 float32
+[6] offset 24 float32
+[7] offset 28 float32
+[8] offset 32 float32
+[9] offset 36 float32
+[10] offset 40 uint32
+[11] offset 44 uint32
+[12] offset 48 uint32
 === block set 3 binding 2
 
 [0] offset 0 array[](uint32) stride 4
@@ -220,17 +231,19 @@
 [22] offset 252 uint32
 === block set 3 binding 6
 
-[0] offset 0 v4(float32)
-[1] offset 16 v4(float32)
-[2] offset 32 v2(float32)
-[3] offset 40 v2(float32)
-[4] offset 48 v2(float32)
-[5] offset 56 uint32
-[6] offset 60 uint32
-[7] offset 64 uint32
-[8] offset 68 uint32
-[9] offset 72 uint32
-[10] offset 76 uint32
+[0] offset 0 float32
+[1] offset 4 float32
+[2] offset 8 float32
+[3] offset 12 uint32
+[4] offset 16 float32
+[5] offset 20 float32
+[6] offset 24 float32
+[7] offset 28 float32
+[8] offset 32 float32
+[9] offset 36 float32
+[10] offset 40 uint32
+[11] offset 44 uint32
+[12] offset 48 uint32
 === block set 3 binding 7
 
 [0] offset 0 array[](uint32) stride 4
@@ -454,6 +467,10 @@ UniformConstant
 sampler
 === descriptor set 13 binding 4: storage class
 UniformConstant
+=== descriptor set 13 binding 5
+struct nonwritable
+=== descriptor set 13 binding 5: storage class
+StorageBuffer
 === descriptor set 2 binding 0
 struct
 === descriptor set 2 binding 0: storage class

@@ -562,16 +562,4 @@ inline void ApplyWaterSmoothNormalsToVertices( const QrGeometryUploadInfo &info,
     }
 }
 
-inline void ApplyWaterSmoothNormalsToStaging( const QrGeometryUploadInfo &info, ShVertex *pDst )
-{
-    thread_local std::vector< WaterVec3 > s_normals;
-    ComputeWaterSmoothNormals( info, s_normals );
-    for( uint32_t i = 0; i < info.vertexCount; i++ )
-    {
-        pDst[ i ].normal[ 0 ] = s_normals[ i ].x;
-        pDst[ i ].normal[ 1 ] = s_normals[ i ].y;
-        pDst[ i ].normal[ 2 ] = s_normals[ i ].z;
-    }
-}
-
 } // namespace qray

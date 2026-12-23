@@ -538,7 +538,7 @@ void VertexCollector::BuildAsGeometryDescriptor(
     trData.vertexFormat  = VK_FORMAT_R32G32B32_SFLOAT;
     trData.maxVertex     = info.vertexCount;
     trData.vertexData.deviceAddress =
-        vertexBufferBaseAddress + reservation.baseVertexIndex * sizeof( ShVertex ) + offsetof( ShVertex, position );
+        vertexBufferBaseAddress + reservation.baseVertexIndex * sizeof( ShVertex ) + offsetof( ShVertex, posX );
     trData.vertexStride = sizeof( ShVertex );
     trData.transformData.deviceAddress =
         transformsBufferBaseAddress + reservation.transformIndex * sizeof( VkTransformMatrixKHR );
@@ -712,6 +712,7 @@ void VertexCollector::PopulateDynamicGeometry(
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    TrackIndexedGenNormalsRange( geomInfo );
 
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
 }
@@ -797,6 +798,7 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    TrackIndexedGenNormalsRange( geomInfo );
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
 
@@ -881,6 +883,24 @@ void VertexCollector::TrackStaticMaterialDependencies( uint32_t                 
     simpleIndexToTransformIndex[ simpleIndex ] = transformIndex;
 }
 
+void VertexCollector::TrackIndexedGenNormalsRange( const ShGeometryInstance& geomInfo ) noexcept
+{
+    if( ( geomInfo.flags & GEOM_INST_FLAG_GENERATE_NORMALS ) == 0u ||
+        geomInfo.baseIndexIndex == UINT32_MAX ||
+        geomInfo.vertexCount == 0u )
+    {
+        return;
+    }
+
+    const uint32_t endVertex = geomInfo.baseVertexIndex + geomInfo.vertexCount;
+    uint32_t       prevMax   = maxIndexedGenNormalsVertexEnd.load( std::memory_order_relaxed );
+    while( endVertex > prevMax &&
+           !maxIndexedGenNormalsVertexEnd.compare_exchange_weak(
+               prevMax, endVertex, std::memory_order_relaxed, std::memory_order_relaxed ) )
+    {
+    }
+}
+
 void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed)
 {
     assert( ( uint64_t( vertIndex ) + info.vertexCount ) * sizeof( ShVertex ) <= vertexBufferByteSize );
@@ -888,33 +908,45 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
     ShVertex* const pDst = &mappedVertexData[ vertIndex ];
 
     static_assert( std::is_same_v< decltype( info.pVertices ), const QrVertex* > );
-    static_assert( sizeof( ShVertex )                   == sizeof( QrVertex ) );
-    static_assert( offsetof( ShVertex, position )       == offsetof( QrVertex, position ) );
-    static_assert( offsetof( ShVertex, normal )         == offsetof( QrVertex, normal ) );
-    static_assert( offsetof( ShVertex, texCoord )       == offsetof( QrVertex, texCoord ) );
-    static_assert( offsetof( ShVertex, texCoordLayer1 ) == offsetof( QrVertex, texCoordLayer1 ) );
-    static_assert( offsetof( ShVertex, texCoordLayer2 ) == offsetof( QrVertex, texCoordLayer2 ) );
-    static_assert( offsetof( ShVertex, packedColor )    == offsetof( QrVertex, packedColor ) );
+    static_assert( sizeof( ShVertex ) == 52 );
+    static_assert( offsetof( ShVertex, posX ) == 0 );
+    static_assert( offsetof( ShVertex, posY ) == 4 );
+    static_assert( offsetof( ShVertex, posZ ) == 8 );
+    static_assert( offsetof( ShVertex, packedNormal ) == 12 );
 
-    if( info.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT )
+    const bool transformUv = ( info.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT ) != 0u;
+    const bool smoothWater = !waterNormalsPreSmoothed && ShouldSmoothWaterGeometry( info );
+
+    if( smoothWater )
+    {
+        thread_local std::vector< WaterVec3 > s_normals;
+        ComputeWaterSmoothNormals( info, s_normals );
+        for( uint32_t i = 0; i < info.vertexCount; i++ )
+        {
+            ShVertex v     = PackQrVertexToShVertex( info.pVertices[ i ] );
+            v.packedNormal = PackOctNormalSnorm16( s_normals[ i ].x, s_normals[ i ].y, s_normals[ i ].z );
+            if( transformUv )
+            {
+                ApplyShVertexTexCoordTransform( v, info.texCoordScale, info.texCoordOffset );
+            }
+            pDst[ i ] = v;
+        }
+    }
+    else if( transformUv )
     {
         for( uint32_t i = 0; i < info.vertexCount; i++ )
         {
-            ShVertex v;
-            memcpy( &v, &info.pVertices[ i ], sizeof( ShVertex ) );
-            v.texCoord[0] = v.texCoord[0] * info.texCoordScale[0] + info.texCoordOffset[0];
-            v.texCoord[1] = v.texCoord[1] * info.texCoordScale[1] + info.texCoordOffset[1];
+            ShVertex v = PackQrVertexToShVertex( info.pVertices[ i ] );
+            ApplyShVertexTexCoordTransform( v, info.texCoordScale, info.texCoordOffset );
             pDst[ i ] = v;
         }
     }
     else
     {
-        memcpy( pDst, info.pVertices, info.vertexCount * sizeof( ShVertex ) );
-    }
-
-    if( !waterNormalsPreSmoothed && ShouldSmoothWaterGeometry( info ) )
-    {
-        ApplyWaterSmoothNormalsToStaging( info, pDst );
+        for( uint32_t i = 0; i < info.vertexCount; i++ )
+        {
+            pDst[ i ] = PackQrVertexToShVertex( info.pVertices[ i ] );
+        }
     }
 }
 
@@ -947,6 +979,7 @@ void VertexCollector::Reset()
     curPrimitiveCount = 0;
     curTransformCount = 0;
     hasSubsurfaceGeometries.store( false, std::memory_order_relaxed );
+    maxIndexedGenNormalsVertexEnd.store( 0u, std::memory_order_relaxed );
 
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();
@@ -1161,11 +1194,21 @@ void VertexCollector::UpdateTexCoordRing( uint32_t                     dstVertIn
         anyLayerUpdated = true;
         for( uint32_t i = 0; i < texCoordsInfo.vertexCount; i++ )
         {
-            float* const pUv = layer == 0 ? pDst[ i ].texCoord
-                             : layer == 1 ? pDst[ i ].texCoordLayer1
-                                          : pDst[ i ].texCoordLayer2;
-            pUv[ 0 ]         = pSrc[ i * 2 + 0 ];
-            pUv[ 1 ]         = pSrc[ i * 2 + 1 ];
+            if( layer == 0 )
+            {
+                pDst[ i ].texCoordU = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordV = pSrc[ i * 2 + 1 ];
+            }
+            else if( layer == 1 )
+            {
+                pDst[ i ].texCoordLayer1U = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordLayer1V = pSrc[ i * 2 + 1 ];
+            }
+            else
+            {
+                pDst[ i ].texCoordLayer2U = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordLayer2V = pSrc[ i * 2 + 1 ];
+            }
         }
     }
 
@@ -1359,7 +1402,7 @@ void VertexCollector::GetDrawInfosByFilterMask( VertexCollectorFilterTypeFlags f
         return;
     }
 
-    const VkDeviceAddress vertexBase     = vertBuffer->GetAddress() + offsetof( ShVertex, position );
+    const VkDeviceAddress vertexBase     = vertBuffer->GetAddress() + offsetof( ShVertex, posX );
     const VkDeviceAddress indexBase      = indexBuffer->GetAddress();
     const VkDeviceAddress transformsBase = transformsBuffer->GetAddress();
 

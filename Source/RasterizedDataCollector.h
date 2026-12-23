@@ -29,8 +29,6 @@
 
 namespace qray
 {
-    struct ShVertex;
-
     class RasterizedDataCollector final
     {
     public:
@@ -164,7 +162,7 @@ namespace qray
 
     private:
         static void CopyFromArrayOfStructs( const QrRasterizedGeometryUploadInfo& info,
-                                            ShVertex*                             dstVerts );
+                                            QrVertex*                             dstVerts );
 
         bool CaptureParticleProxies( const QrRasterizedGeometryUploadInfo& info );
         bool CaptureParticlePointProxies( const QrParticleUploadInfo& info );

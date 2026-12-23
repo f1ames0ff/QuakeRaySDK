@@ -19,6 +19,39 @@
 #ifndef VERTEX_DATA_HLSLI_
 #define VERTEX_DATA_HLSLI_
 #include "VertexTransform.hlsli"
+
+uint packOctNormalSnorm16(float3 n)
+{
+    const float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (!all(isfinite(n)) || !(l1 > 1.0e-12))
+    {
+        return 0u;
+    }
+    float2 o = n.xy * (1.0 / l1);
+    if (n.z < 0.0)
+    {
+        const float2 s = float2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0);
+        o = (1.0 - abs(o.yx)) * s;
+    }
+    const int2 q = int2(round(clamp(o, -1.0, 1.0) * 32767.0));
+    return (uint(q.x) & 0xFFFFu) | ((uint(q.y) & 0xFFFFu) << 16u);
+}
+
+float3 unpackOctNormalSnorm16(uint packed)
+{
+    const int qx = int(packed << 16u) >> 16;
+    const int qy = int(packed) >> 16;
+    float2 o = max(float2(-1.0, -1.0), float2(qx, qy) * (1.0 / 32767.0));
+    float3 n = float3(o.x, o.y, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0)
+    {
+        const float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    const float lenSq = dot(n, n);
+    return lenSq > 1.0e-20 ? n * rsqrt(lenSq) : float3(0.0, 0.0, 1.0);
+}
+
 #ifdef DESC_SET_GLOBAL_UNIFORM
 #ifdef DESC_SET_VERTEX_DATA
 
@@ -50,83 +83,97 @@
 
 #ifdef VERTEX_BUFFER_WRITEABLE
 [[vk::binding(BINDING_PREV_INDEX_BUFFER_DYNAMIC, DESC_SET_VERTEX_DATA)]] RWStructuredBuffer<uint> prevDynamicIndices;
+[[vk::binding(BINDING_VERTEX_NORMAL_ACCUM, DESC_SET_VERTEX_DATA)]] RWStructuredBuffer<uint> vertexNormalAccum;
 #else
 [[vk::binding(BINDING_PREV_INDEX_BUFFER_DYNAMIC, DESC_SET_VERTEX_DATA)]] StructuredBuffer<uint> prevDynamicIndices;
 #endif
 
 float3 getStaticVerticesPositions(uint index)
 {
-    return g_staticVertices[index].position.xyz;
+    const ShVertex v = g_staticVertices[index];
+    return float3(v.posX, v.posY, v.posZ);
 }
 
 float3 getStaticVerticesNormals(uint index)
 {
-    return g_staticVertices[index].normal.xyz;
+    return unpackOctNormalSnorm16(g_staticVertices[index].packedNormal);
 }
 
 float3 getDynamicVerticesPositions(uint index)
 {
-    return g_dynamicVertices[index].position.xyz;
+    const ShVertex v = g_dynamicVertices[index];
+    return float3(v.posX, v.posY, v.posZ);
 }
 
 float3 getDynamicVerticesNormals(uint index)
 {
-    return g_dynamicVertices[index].normal.xyz;
+    return unpackOctNormalSnorm16(g_dynamicVertices[index].packedNormal);
 }
 
 #ifdef VERTEX_BUFFER_WRITEABLE
 void setStaticVerticesNormals(uint index, float3 value)
 {
-    g_staticVertices[index].normal = float4(value, 0.0);
+    g_staticVertices[index].packedNormal = packOctNormalSnorm16(value);
 }
 
 void setDynamicVerticesNormals(uint index, float3 value)
 {
-    g_dynamicVertices[index].normal = float4(value, 0.0);
+    g_dynamicVertices[index].packedNormal = packOctNormalSnorm16(value);
+}
+
+void clearVertexNormalAccum(uint index)
+{
+    const uint base = index * 3u;
+    vertexNormalAccum[base + 0u] = 0u;
+    vertexNormalAccum[base + 1u] = 0u;
+    vertexNormalAccum[base + 2u] = 0u;
+}
+
+void accumVertexNormal(uint index, int3 qNormal)
+{
+    const uint base = index * 3u;
+    InterlockedAdd(vertexNormalAccum[base + 0u], asuint(qNormal.x));
+    InterlockedAdd(vertexNormalAccum[base + 1u], asuint(qNormal.y));
+    InterlockedAdd(vertexNormalAccum[base + 2u], asuint(qNormal.z));
+}
+
+int3 readVertexNormalAccum(uint index)
+{
+    const uint base = index * 3u;
+    return int3(
+        asint(vertexNormalAccum[base + 0u]),
+        asint(vertexNormalAccum[base + 1u]),
+        asint(vertexNormalAccum[base + 2u]));
 }
 
 void clearStaticVertexNormalAccum(uint index)
 {
-    g_staticVertices[index].__pad0 = 0u;
-    g_staticVertices[index].__pad1 = 0u;
-    g_staticVertices[index].__pad2 = 0u;
+    clearVertexNormalAccum(index);
 }
 
 void clearDynamicVertexNormalAccum(uint index)
 {
-    g_dynamicVertices[index].__pad0 = 0u;
-    g_dynamicVertices[index].__pad1 = 0u;
-    g_dynamicVertices[index].__pad2 = 0u;
+    clearVertexNormalAccum(index);
 }
 
 void accumStaticVertexNormal(uint index, int3 qNormal)
 {
-    InterlockedAdd(g_staticVertices[index].__pad0, asuint(qNormal.x));
-    InterlockedAdd(g_staticVertices[index].__pad1, asuint(qNormal.y));
-    InterlockedAdd(g_staticVertices[index].__pad2, asuint(qNormal.z));
+    accumVertexNormal(index, qNormal);
 }
 
 void accumDynamicVertexNormal(uint index, int3 qNormal)
 {
-    InterlockedAdd(g_dynamicVertices[index].__pad0, asuint(qNormal.x));
-    InterlockedAdd(g_dynamicVertices[index].__pad1, asuint(qNormal.y));
-    InterlockedAdd(g_dynamicVertices[index].__pad2, asuint(qNormal.z));
+    accumVertexNormal(index, qNormal);
 }
 
 int3 readStaticVertexNormalAccum(uint index)
 {
-    return int3(
-        asint(g_staticVertices[index].__pad0),
-        asint(g_staticVertices[index].__pad1),
-        asint(g_staticVertices[index].__pad2));
+    return readVertexNormalAccum(index);
 }
 
 int3 readDynamicVertexNormalAccum(uint index)
 {
-    return int3(
-        asint(g_dynamicVertices[index].__pad0),
-        asint(g_dynamicVertices[index].__pad1),
-        asint(g_dynamicVertices[index].__pad2));
+    return readVertexNormalAccum(index);
 }
 #endif
 
@@ -186,7 +233,8 @@ uint3 getPrevVertIndicesDynamic(uint prevBaseVertexIndex, uint prevBaseIndexInde
 
 float3 getPrevDynamicVerticesPositions(uint index)
 {
-    return g_dynamicVertices_Prev[index].position.xyz;
+    const ShVertex v = g_dynamicVertices_Prev[index];
+    return float3(v.posX, v.posY, v.posZ);
 }
 
 float4 getTangent(const float3x3 localPos, const float3 normal, const float2x3 texCoord)
@@ -220,18 +268,24 @@ ShTriangle makeTriangle(const ShVertex a, const ShVertex b, const ShVertex c)
 {
     ShTriangle tr;
 
-    tr.positions = transpose(float3x3(a.position.xyz, b.position.xyz, c.position.xyz));
+    tr.positions = transpose(float3x3(
+        float3(a.posX, a.posY, a.posZ),
+        float3(b.posX, b.posY, b.posZ),
+        float3(c.posX, c.posY, c.posZ)));
 
-    tr.normals = transpose(float3x3(a.normal.xyz, b.normal.xyz, c.normal.xyz));
+    tr.normals = transpose(float3x3(
+        unpackOctNormalSnorm16(a.packedNormal),
+        unpackOctNormalSnorm16(b.packedNormal),
+        unpackOctNormalSnorm16(c.packedNormal)));
 
-    tr.layerTexCoord[0][0] = float3(a.texCoord.x, b.texCoord.x, c.texCoord.x);
-    tr.layerTexCoord[0][1] = float3(a.texCoord.y, b.texCoord.y, c.texCoord.y);
+    tr.layerTexCoord[0][0] = float3(a.texCoordU, b.texCoordU, c.texCoordU);
+    tr.layerTexCoord[0][1] = float3(a.texCoordV, b.texCoordV, c.texCoordV);
 
-    tr.layerTexCoord[1][0] = float3(a.texCoordLayer1.x, b.texCoordLayer1.x, c.texCoordLayer1.x);
-    tr.layerTexCoord[1][1] = float3(a.texCoordLayer1.y, b.texCoordLayer1.y, c.texCoordLayer1.y);
+    tr.layerTexCoord[1][0] = float3(a.texCoordLayer1U, b.texCoordLayer1U, c.texCoordLayer1U);
+    tr.layerTexCoord[1][1] = float3(a.texCoordLayer1V, b.texCoordLayer1V, c.texCoordLayer1V);
 
-    tr.layerTexCoord[2][0] = float3(a.texCoordLayer2.x, b.texCoordLayer2.x, c.texCoordLayer2.x);
-    tr.layerTexCoord[2][1] = float3(a.texCoordLayer2.y, b.texCoordLayer2.y, c.texCoordLayer2.y);
+    tr.layerTexCoord[2][0] = float3(a.texCoordLayer2U, b.texCoordLayer2U, c.texCoordLayer2U);
+    tr.layerTexCoord[2][1] = float3(a.texCoordLayer2V, b.texCoordLayer2V, c.texCoordLayer2V);
 
     tr.cluster = a.cluster;
     tr.vertexColors[0] = a.packedColor;
@@ -275,9 +329,25 @@ float2 getTriangleLayer0TexCoord(const ShGeometryInstance inst, int instanceCust
     const uint3 vertIndices = isDynamic
         ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId)
         : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId);
-    const float2 tc0 = isDynamic ? g_dynamicVertices[vertIndices[0]].texCoord : g_staticVertices[vertIndices[0]].texCoord;
-    const float2 tc1 = isDynamic ? g_dynamicVertices[vertIndices[1]].texCoord : g_staticVertices[vertIndices[1]].texCoord;
-    const float2 tc2 = isDynamic ? g_dynamicVertices[vertIndices[2]].texCoord : g_staticVertices[vertIndices[2]].texCoord;
+    float2 tc0, tc1, tc2;
+    if (isDynamic)
+    {
+        const ShVertex v0 = g_dynamicVertices[vertIndices[0]];
+        const ShVertex v1 = g_dynamicVertices[vertIndices[1]];
+        const ShVertex v2 = g_dynamicVertices[vertIndices[2]];
+        tc0 = float2(v0.texCoordU, v0.texCoordV);
+        tc1 = float2(v1.texCoordU, v1.texCoordV);
+        tc2 = float2(v2.texCoordU, v2.texCoordV);
+    }
+    else
+    {
+        const ShVertex v0 = g_staticVertices[vertIndices[0]];
+        const ShVertex v1 = g_staticVertices[vertIndices[1]];
+        const ShVertex v2 = g_staticVertices[vertIndices[2]];
+        tc0 = float2(v0.texCoordU, v0.texCoordV);
+        tc1 = float2(v1.texCoordU, v1.texCoordV);
+        tc2 = float2(v2.texCoordU, v2.texCoordV);
+    }
     return tc0 * baryCoords.x + tc1 * baryCoords.y + tc2 * baryCoords.z;
 }
 

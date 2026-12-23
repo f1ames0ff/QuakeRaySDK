@@ -65,7 +65,7 @@ static_assert(static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque) ==
 
 // The element strides the vertex-data set binds with (its StructuredBuffer_SRV items): the sizes the
 // RT shaders' std430 types have, so a change to either struct has to change the bindings as well.
-static_assert(sizeof(ShVertex) == 80, "ShVertex must stay the 80-byte vertex the vertex-data set binds");
+static_assert(sizeof(ShVertex) == 52, "ShVertex must stay the 52-byte vertex the vertex-data set binds");
 static_assert(sizeof(ShGeometryInstance) == 256,
               "ShGeometryInstance must stay the 256-byte geometry record the vertex-data set binds");
 
@@ -251,7 +251,7 @@ nvrhi::rt::GeometryDesc MakeGeometryDesc(const VkAccelerationStructureGeometryKH
     triangles.vertexBuffer = vertexBuffer;
     triangles.vertexOffset = srcTriangles.vertexData.deviceAddress - vertexBufferAddress;
     // The engine's vertex format is R32G32B32_SFLOAT with the position as the first member of the
-    // 80-byte ShVertex (VertexCollector.cpp:121-123, :285-288).
+    // 52-byte ShVertex (posX/posY/posZ contiguous float[3] at offset 0).
     triangles.vertexFormat = nvrhi::Format::RGB32_FLOAT;
     triangles.vertexStride = srcTriangles.vertexStride;
     // The engine stores the vertex count in maxVertex (VertexCollector.cpp:286); NVRHI turns its
@@ -641,6 +641,12 @@ RhiAccelStructs::~RhiAccelStructs()
     previousVertexCapacity = 0;
     previousIndexBuffer = nullptr;
     previousIndexCapacity = 0;
+    vertexNormalAccumBuffer = nullptr;
+    vertexNormalAccumCapacity = 0;
+    texCoordStagingBuffer = nullptr;
+    texCoordStagingCapacity = 0;
+    texCoordUploadScratch.clear();
+    texCoordCopyRegions.clear();
 
     vertexPreprocessAllPipeline = nullptr;
     vertexPreprocessPipeline = nullptr;
@@ -936,6 +942,7 @@ bool RhiAccelStructs::CreateVertexPreprocessing(const char *pShaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_INDEX_BUFFER_STATIC));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_INDEX_BUFFER_DYNAMIC));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_GEOMETRY_INSTANCES));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_VERTEX_NORMAL_ACCUM));
 
         vertexPreprocessVertexDataLayout = device->createBindingLayout(desc);
     }
@@ -1224,7 +1231,7 @@ bool RhiAccelStructs::TryAppendLiquidWaveBlasGeometry(const VertexCollector &col
         nvrhi::rt::GeometryDesc rdesc = gdesc;
         rdesc.geometryData.triangles.vertexOffset =
             uint64_t(slotMeta.baseSlot0Vertex + r * slotMeta.ringStrideVertices) * sizeof(ShVertex) +
-            offsetof(ShVertex, position);
+            offsetof(ShVertex, posX);
         liqBlas.ringGeometries[r].push_back(rdesc);
     }
     return true;
@@ -1409,7 +1416,7 @@ static void FillInstancedGeometryDesc(nvrhi::IBuffer *vertexBuf,
 
     nvrhi::rt::GeometryTriangles &tri = outGeom.geometryData.triangles;
     tri.vertexBuffer = vertexBuf;
-    tri.vertexOffset = uint64_t(u.baseVertex) * sizeof(ShVertex) + offsetof(ShVertex, position);
+    tri.vertexOffset = uint64_t(u.baseVertex) * sizeof(ShVertex) + offsetof(ShVertex, posX);
     tri.vertexFormat = nvrhi::Format::RGB32_FLOAT;
     tri.vertexStride = sizeof(ShVertex);
     tri.vertexCount = uint32_t(u.vertices.size());
@@ -2695,9 +2702,17 @@ static uint64_t WriteMatchPrevBucketSlices(nvrhi::ICommandList *pCommandList,
                                              nvrhi::IBuffer *dstBuffer,
                                              const int32_t *matchPrev,
                                              VertexCollectorFilterTypeFlagBits cf,
-                                             uint32_t upperCount)
+                                             uint32_t upperCount,
+                                             uint64_t &writtenMask)
 {
-    uint64_t copiedBytes = 0;
+    struct Slice
+    {
+        uint32_t baseIndex = 0;
+        uint32_t count = 0;
+    };
+    Slice slices[MAX_TOP_LEVEL_INSTANCE_COUNT];
+    uint32_t sliceCount = 0;
+
     for (auto pt : VertexCollectorFilterGroup_PassThrough)
     {
         for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
@@ -2711,13 +2726,99 @@ static uint64_t WriteMatchPrevBucketSlices(nvrhi::ICommandList *pCommandList,
                 continue;
             }
 
-            const uint64_t byteOffset = uint64_t(baseIndex) * sizeof(int32_t);
-            const size_t byteSize = size_t(count) * sizeof(int32_t);
-            pCommandList->writeBuffer(dstBuffer, matchPrev + baseIndex, byteSize, byteOffset);
-            copiedBytes += byteSize;
+            const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(flags);
+            const uint64_t bit = (filterId < 64u) ? (1ull << filterId) : 0ull;
+            const bool hasNonEmpty = std::any_of(matchPrev + baseIndex, matchPrev + baseIndex + count,
+                                                 [](int32_t v) { return v != -1; });
+            if (!hasNonEmpty && (writtenMask & bit) == 0ull)
+            {
+                continue;
+            }
+
+            if (hasNonEmpty)
+            {
+                writtenMask |= bit;
+            }
+            else
+            {
+                writtenMask &= ~bit;
+            }
+            slices[sliceCount++] = Slice{ baseIndex, count };
         }
     }
+
+    if (sliceCount == 0)
+    {
+        return 0;
+    }
+
+    std::sort(slices, slices + sliceCount,
+              [](const Slice &a, const Slice &b) { return a.baseIndex < b.baseIndex; });
+
+    uint64_t copiedBytes = 0;
+    uint32_t curBase = slices[0].baseIndex;
+    uint32_t curEnd = curBase + slices[0].count;
+    for (uint32_t i = 1; i < sliceCount; i++)
+    {
+        const uint32_t nextBase = slices[i].baseIndex;
+        const uint32_t nextEnd = nextBase + slices[i].count;
+        if (nextBase <= curEnd)
+        {
+            curEnd = std::max(curEnd, nextEnd);
+            continue;
+        }
+        const uint64_t byteOffset = uint64_t(curBase) * sizeof(int32_t);
+        const size_t byteSize = size_t(curEnd - curBase) * sizeof(int32_t);
+        pCommandList->writeBuffer(dstBuffer, matchPrev + curBase, byteSize, byteOffset);
+        copiedBytes += byteSize;
+        curBase = nextBase;
+        curEnd = nextEnd;
+    }
+
+    const uint64_t byteOffset = uint64_t(curBase) * sizeof(int32_t);
+    const size_t byteSize = size_t(curEnd - curBase) * sizeof(int32_t);
+    pCommandList->writeBuffer(dstBuffer, matchPrev + curBase, byteSize, byteOffset);
+    copiedBytes += byteSize;
     return copiedBytes;
+}
+
+bool RhiAccelStructs::EnsureTexCoordStagingBuffer(uint64_t neededBytes)
+{
+    if (texCoordStagingBuffer != nullptr && texCoordStagingCapacity >= neededBytes)
+    {
+        return true;
+    }
+    if (device == nullptr || neededBytes == 0)
+    {
+        return false;
+    }
+
+    uint64_t newCapacity = std::max<uint64_t>(neededBytes, 4096ull);
+    if (texCoordStagingCapacity > 0 && newCapacity < texCoordStagingCapacity * 2ull)
+    {
+        newCapacity = texCoordStagingCapacity * 2ull;
+    }
+
+    if (texCoordStagingBuffer != nullptr)
+    {
+        frameContext->Retire(texCoordStagingBuffer);
+        texCoordStagingBuffer = nullptr;
+        texCoordStagingCapacity = 0;
+    }
+
+    nvrhi::BufferDesc desc;
+    desc.byteSize = newCapacity;
+    desc.initialState = nvrhi::ResourceStates::CopyDest;
+    desc.keepInitialState = false;
+    desc.debugName = "RHI static texcoord update staging";
+
+    texCoordStagingBuffer = device->createBuffer(desc);
+    if (texCoordStagingBuffer == nullptr)
+    {
+        return false;
+    }
+    texCoordStagingCapacity = newCapacity;
+    return true;
 }
 
 void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandList)
@@ -2741,11 +2842,24 @@ void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandL
         return;
     }
 
-    static_assert(offsetof(ShVertex, texCoordLayer1) == offsetof(ShVertex, texCoord) + 2 * sizeof(float) &&
-                  offsetof(ShVertex, texCoordLayer2) == offsetof(ShVertex, texCoord) + 4 * sizeof(float),
+    static_assert(offsetof(ShVertex, texCoordV) == offsetof(ShVertex, texCoordU) + sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer1U) == offsetof(ShVertex, texCoordU) + 2 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer1V) == offsetof(ShVertex, texCoordU) + 3 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer2U) == offsetof(ShVertex, texCoordU) + 4 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer2V) == offsetof(ShVertex, texCoordU) + 5 * sizeof(float),
                   "ShVertex texCoord layers must be contiguous");
-    constexpr size_t kTexCoordsOffset = offsetof(ShVertex, texCoord);
-    constexpr size_t kTexCoordsSize = 6 * sizeof(float);
+    constexpr size_t kTexCoordsOffset = offsetof(ShVertex, texCoordU);
+    constexpr size_t kTexCoordsFloats = 6;
+    constexpr size_t kTexCoordsSize = kTexCoordsFloats * sizeof(float);
+
+    struct VertexRun
+    {
+        uint32_t first = 0;
+        uint32_t end = 0;
+    };
+    std::vector<VertexRun> fullRuns;
+    texCoordUploadScratch.clear();
+    texCoordCopyRegions.clear();
 
     for (const VertexCollector::TexCoordUpdateRange &range : uvRanges)
     {
@@ -2756,25 +2870,77 @@ void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandL
 
         if (!range.preserveGpuNormals)
         {
-            const uint64_t byteOffset = uint64_t(range.firstVertex) * sizeof(ShVertex);
-            const size_t byteSize = size_t(range.vertexCount) * sizeof(ShVertex);
+            fullRuns.push_back(VertexRun{ range.firstVertex, range.firstVertex + range.vertexCount });
+            continue;
+        }
+
+        // Batch GPU-normal-preserving UV updates into one staging writeBuffer + one vkCmdCopyBuffer.
+        for (uint32_t i = 0; i < range.vertexCount; i++)
+        {
+            const uint32_t vertIdx = range.firstVertex + i;
+            const uint64_t srcOffset = uint64_t(texCoordUploadScratch.size()) * sizeof(float);
+            const float *srcUv = &stagingVerts[vertIdx].texCoordU;
+            texCoordUploadScratch.insert(texCoordUploadScratch.end(), srcUv, srcUv + kTexCoordsFloats);
+            texCoordCopyRegions.push_back(VkBufferCopy{
+                .srcOffset = srcOffset,
+                .dstOffset = uint64_t(vertIdx) * sizeof(ShVertex) + kTexCoordsOffset,
+                .size = kTexCoordsSize,
+            });
+        }
+    }
+
+    if (!fullRuns.empty())
+    {
+        std::sort(fullRuns.begin(), fullRuns.end(),
+                  [](const VertexRun &a, const VertexRun &b) { return a.first < b.first; });
+        uint32_t curFirst = fullRuns[0].first;
+        uint32_t curEnd = fullRuns[0].end;
+        for (size_t i = 1; i < fullRuns.size(); i++)
+        {
+            if (fullRuns[i].first <= curEnd)
+            {
+                curEnd = std::max(curEnd, fullRuns[i].end);
+                continue;
+            }
+            const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
+            const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
             pCommandList->writeBuffer(staticVertexDataBuffer.Get(),
-                                      stagingVerts + range.firstVertex,
+                                      stagingVerts + curFirst,
                                       byteSize, byteOffset);
             vertexDataCopyBytes += byteSize;
+            curFirst = fullRuns[i].first;
+            curEnd = fullRuns[i].end;
         }
-        else
+        const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
+        const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
+        pCommandList->writeBuffer(staticVertexDataBuffer.Get(),
+                                  stagingVerts + curFirst,
+                                  byteSize, byteOffset);
+        vertexDataCopyBytes += byteSize;
+    }
+
+    if (!texCoordCopyRegions.empty())
+    {
+        const uint64_t uploadBytes = uint64_t(texCoordUploadScratch.size()) * sizeof(float);
+        if (EnsureTexCoordStagingBuffer(uploadBytes))
         {
-            // Preserve GPU-generated ShVertex::normal written by CmVertexPreprocess.comp.
-            for (uint32_t i = 0; i < range.vertexCount; i++)
-            {
-                const uint32_t vertIdx = range.firstVertex + i;
-                const uint64_t byteOffset = uint64_t(vertIdx) * sizeof(ShVertex) + kTexCoordsOffset;
-                pCommandList->writeBuffer(staticVertexDataBuffer.Get(),
-                                          stagingVerts[vertIdx].texCoord,
-                                          kTexCoordsSize, byteOffset);
-            }
-            vertexDataCopyBytes += uint64_t(range.vertexCount) * kTexCoordsSize;
+            pCommandList->writeBuffer(texCoordStagingBuffer.Get(),
+                                      texCoordUploadScratch.data(),
+                                      size_t(uploadBytes), 0);
+            pCommandList->setBufferState(texCoordStagingBuffer.Get(), nvrhi::ResourceStates::CopySource);
+            pCommandList->setBufferState(staticVertexDataBuffer.Get(), nvrhi::ResourceStates::CopyDest);
+            pCommandList->commitBarriers();
+
+            VkCommandBuffer vkCmd = static_cast<VkCommandBuffer>(
+                pCommandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
+            VkBuffer srcBuf = static_cast<VkBuffer>(
+                texCoordStagingBuffer->getNativeObject(nvrhi::ObjectTypes::VK_Buffer).pointer);
+            VkBuffer dstBuf = static_cast<VkBuffer>(
+                staticVertexDataBuffer->getNativeObject(nvrhi::ObjectTypes::VK_Buffer).pointer);
+            vkCmdCopyBuffer(vkCmd, srcBuf, dstBuf,
+                            static_cast<uint32_t>(texCoordCopyRegions.size()),
+                            texCoordCopyRegions.data());
+            vertexDataCopyBytes += uploadBytes;
         }
     }
 }
@@ -2977,6 +3143,7 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
     if (copies.matchPrev.Get() != prevMatchPtr)
     {
         copies.matchPrevInitialized = false;
+        copies.matchPrevWrittenMask = 0;
         copies.uploadedMatchPrevStaticRevision = UINT64_MAX;
     }
 
@@ -2987,6 +3154,26 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
         vertexDataCopyBytes += matchPrevSize;
         copies.matchPrevInitialized = true;
         copies.uploadedMatchPrevStaticRevision = staticMatchRev;
+        copies.matchPrevWrittenMask = 0;
+        for (auto cf : VertexCollectorFilterGroup_ChangeFrequency)
+        {
+            for (auto pt : VertexCollectorFilterGroup_PassThrough)
+            {
+                for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
+                {
+                    const VertexCollectorFilterTypeFlags flags = cf | pt | pm;
+                    const uint32_t baseIndex = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(flags);
+                    const uint32_t amount = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(flags);
+                    const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(flags);
+                    if (filterId < 64u &&
+                        std::any_of(matchPrev + baseIndex, matchPrev + baseIndex + amount,
+                                    [](int32_t v) { return v != -1; }))
+                    {
+                        copies.matchPrevWrittenMask |= (1ull << filterId);
+                    }
+                }
+            }
+        }
         return;
     }
 
@@ -3006,8 +3193,8 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
         const uint32_t upperCount = isDynamicCf ? maxDynamic : maxStatic;
         if (upperCount > 0)
         {
-            vertexDataCopyBytes +=
-                WriteMatchPrevBucketSlices(pCommandList, copies.matchPrev.Get(), matchPrev, cf, upperCount);
+            vertexDataCopyBytes += WriteMatchPrevBucketSlices(
+                pCommandList, copies.matchPrev.Get(), matchPrev, cf, upperCount, copies.matchPrevWrittenMask);
         }
     }
 
@@ -3102,6 +3289,49 @@ bool RhiAccelStructs::EnsureVertexPreprocessUniformSet(nvrhi::IBuffer *pUniformB
     return true;
 }
 
+bool RhiAccelStructs::EnsureVertexNormalAccumBuffer(uint32_t requiredVerts)
+{
+    const uint64_t neededBytes =
+        requiredVerts > 0u ? (uint64_t(requiredVerts) * 3u * sizeof(uint32_t)) : (4u * sizeof(uint32_t));
+    if (vertexNormalAccumBuffer != nullptr && vertexNormalAccumCapacity >= neededBytes)
+    {
+        return true;
+    }
+
+    uint64_t newCapacity = neededBytes;
+    if (vertexNormalAccumCapacity > 0 && newCapacity < vertexNormalAccumCapacity * 2ull)
+    {
+        newCapacity = vertexNormalAccumCapacity * 2ull;
+    }
+
+    if (vertexNormalAccumBuffer != nullptr)
+    {
+        frameContext->Retire(vertexNormalAccumBuffer);
+        vertexNormalAccumBuffer = nullptr;
+        vertexNormalAccumCapacity = 0;
+    }
+
+    nvrhi::BufferDesc desc;
+    desc.byteSize = newCapacity;
+    desc.structStride = sizeof(uint32_t);
+    desc.canHaveUAVs = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.keepInitialState = false;
+    desc.debugName = "RHI vertex normal accum";
+
+    vertexNormalAccumBuffer = device->createBuffer(desc);
+    if (vertexNormalAccumBuffer == nullptr)
+    {
+        vertexPreprocessCreationFailed = true;
+        print("Warning: RHI: failed to create the vertex normal accumulation buffer, the geometry "
+              "keeps the uploaded normals");
+        return false;
+    }
+
+    vertexNormalAccumCapacity = newCapacity;
+    return true;
+}
+
 void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 nvrhi::IBuffer *pUniformBuffer,
@@ -3141,10 +3371,21 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         return;
     }
 
-    // The very buffers the TLAS describes and the traced passes read: the two vertex buffers as
-    // UAVs, the dynamic index buffer and the geometry records as SRVs. GetVertexDataBuffers answers
-    // with the slot's current handles (a grown copy buffer is a new one), and the static vertex
-    // buffer is the engine's own - the dynamic-only mode never writes it, but the shader declares it.
+    const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
+    const std::shared_ptr<VertexCollector> &dynamicCollector = asManager->GetDynamicCollector(frameIndex);
+    const uint32_t dynVerts = (hasDynamicInstance && dynamicCollector != nullptr)
+        ? dynamicCollector->GetMaxIndexedGenNormalsVertexEnd()
+        : 0u;
+    const uint32_t statVerts = (includeStatic && staticCollector != nullptr)
+        ? staticCollector->GetMaxIndexedGenNormalsVertexEnd()
+        : 0u;
+    if (!EnsureVertexNormalAccumBuffer(std::max(dynVerts, statVerts)))
+    {
+        return;
+    }
+
+    // The very buffers the TLAS describes and the traced passes read: the two vertex buffers and
+    // the smooth-normal accumulator as UAVs, the index buffers and geometry records as SRVs.
     const VertexDataBuffers vertexData = GetVertexDataBuffers(frameIndex);
 
     nvrhi::IBuffer *const buffers[VERTEX_PREPROCESS_BUFFER_COUNT] =
@@ -3154,6 +3395,7 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         vertexData.staticIndices,
         vertexData.dynamicIndices,
         vertexData.geometryInstances,
+        vertexNormalAccumBuffer.Get(),
     };
 
     for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
@@ -3199,6 +3441,8 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
             BINDING_INDEX_BUFFER_DYNAMIC, buffers[3]));
         setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
             BINDING_GEOMETRY_INSTANCES, buffers[4]));
+        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+            BINDING_VERTEX_NORMAL_ACCUM, buffers[5]));
 
         target.set = device->createBindingSet(setDesc, vertexPreprocessVertexDataLayout);
 
@@ -3217,24 +3461,46 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         }
     }
 
-    // One dispatch, one workgroup per (TLAS instance, geometry slice): the slice comes from the
-    // group's Y index and the dynamicChunkCount specialization the RHI's pipeline sets; the
-    // engine's own path keeps Y = 1, the constant's default and the historical shape
-    // (VertexPreprocessing.cpp:88). The push constant is the range the descriptor-less layout
-    // declared, and it has to follow the state, which setPushConstants requires (nvrhi.h:3430-3440).
-    nvrhi::IComputePipeline *pipeline =
-        (includeStatic && vertexPreprocessAllPipeline != nullptr)
-            ? vertexPreprocessAllPipeline.Get()
-            : vertexPreprocessPipeline.Get();
+    // One dispatch per phase when both dynamic and static indexed normal generation are active so
+    // the shared vertexNormalAccum buffer is never written concurrently by both phases.
+    if (includeStatic && hasDynamicInstance && dynVerts > 0u && statVerts > 0u &&
+        vertexPreprocessAllPipeline != nullptr)
+    {
+        nvrhi::ComputeState dynState;
+        dynState.setPipeline(vertexPreprocessPipeline.Get());
+        dynState.addBindingSet(vertexPreprocessUniformSet);
+        dynState.addBindingSet(target.set);
+        pCommandList->setComputeState(dynState);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
 
-    nvrhi::ComputeState state;
-    state.setPipeline(pipeline);
-    state.addBindingSet(vertexPreprocessUniformSet);
-    state.addBindingSet(target.set);
+        ShVertPreprocessing staticPush = push;
+        staticPush.tlasInstanceIsDynamicBits[0] = 0u;
+        staticPush.tlasInstanceIsDynamicBits[1] = 0u;
+        nvrhi::ComputeState staticState;
+        staticState.setPipeline(vertexPreprocessAllPipeline.Get());
+        staticState.addBindingSet(vertexPreprocessUniformSet);
+        staticState.addBindingSet(target.set);
+        pCommandList->setComputeState(staticState);
+        pCommandList->setPushConstants(&staticPush, sizeof(staticPush));
+        pCommandList->dispatch(staticPush.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+    }
+    else
+    {
+        nvrhi::IComputePipeline *pipeline =
+            (includeStatic && vertexPreprocessAllPipeline != nullptr)
+                ? vertexPreprocessAllPipeline.Get()
+                : vertexPreprocessPipeline.Get();
 
-    pCommandList->setComputeState(state);
-    pCommandList->setPushConstants(&push, sizeof(push));
-    pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+        nvrhi::ComputeState state;
+        state.setPipeline(pipeline);
+        state.addBindingSet(vertexPreprocessUniformSet);
+        state.addBindingSet(target.set);
+
+        pCommandList->setComputeState(state);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+    }
 }
 
 void RhiAccelStructs::WarnUnresolvedFilter(uint32_t filter)

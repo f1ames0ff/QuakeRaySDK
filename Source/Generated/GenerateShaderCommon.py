@@ -228,6 +228,7 @@ CONST = {
     "BINDING_GEOMETRY_INSTANCES_MATCH_PREV"     : 5,
     "BINDING_PREV_POSITIONS_BUFFER_DYNAMIC"     : 6,
     "BINDING_PREV_INDEX_BUFFER_DYNAMIC"         : 7,
+    "BINDING_VERTEX_NORMAL_ACCUM"               : 8,
     "BINDING_GLOBAL_UNIFORM"                    : 0,
     "BINDING_ACCELERATION_STRUCTURE_MAIN"       : 0,
     "BINDING_TEXTURES"                          : 0,
@@ -501,14 +502,19 @@ def resolve_derived_constants():
 
 
 VERTEX_MEMBERS = [
-    (FLOAT32, 4, "position",      1),
-    (FLOAT32, 4, "normal",        1),
-    (FLOAT32, 2, "texCoord",      1),
-    (FLOAT32, 2, "texCoordLayer1", 1),
-    (FLOAT32, 2, "texCoordLayer2", 1),
-    (UINT32,  1, "packedColor",   1),
-    (UINT32,  1, "cluster",       1),
-    (UINT32,  1, "lightStyles",   1),
+    (FLOAT32, 1, "posX",            1),
+    (FLOAT32, 1, "posY",            1),
+    (FLOAT32, 1, "posZ",            1),
+    (UINT32,  1, "packedNormal",    1),
+    (FLOAT32, 1, "texCoordU",       1),
+    (FLOAT32, 1, "texCoordV",       1),
+    (FLOAT32, 1, "texCoordLayer1U", 1),
+    (FLOAT32, 1, "texCoordLayer1V", 1),
+    (FLOAT32, 1, "texCoordLayer2U", 1),
+    (FLOAT32, 1, "texCoordLayer2V", 1),
+    (UINT32,  1, "packedColor",     1),
+    (UINT32,  1, "cluster",         1),
+    (UINT32,  1, "lightStyles",     1),
 ]
 
 GLOBAL_UNIFORM_MEMBERS = [
@@ -866,7 +872,7 @@ BREAK_COMPLEX = 1
 BREAK_C_ONLY  = 2
 
 STRUCTS = {
-    "ShVertex":                 (VERTEX_MEMBERS,              ALIGN_STD430, BREAK_NONE),
+    "ShVertex":                 (VERTEX_MEMBERS,              ALIGN_NONE,   BREAK_NONE),
     "ShGlobalUniform":          (GLOBAL_UNIFORM_MEMBERS,      ALIGN_STD140, BREAK_C_ONLY),
     "ShGeometryInstance":       (GEOM_INSTANCE_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShTonemapping":            (TONEMAPPING_MEMBERS,         ALIGN_NONE,   BREAK_NONE),
@@ -939,7 +945,7 @@ FRAMEBUFFERS = {
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
-    "PreFinal"                          : (FLOAT16,   CHANNELS_RGBA, 0),
+    "PreFinal"                          : (PACKED_11, CHANNELS_RGB,  0),
     "Final"                             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
 
     "UpscaledPing"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
@@ -1039,7 +1045,7 @@ if Q2_CORE_ENABLED:
         "Q2GradHFSpecPong"              : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
         "Q2GradSmplPos"                 : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_FORCE_SIZE_1_3 | FRAMEBUF_FLAGS_STORE_PREV),
 
-        "Q2Color"                       : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2Color"                       : (PACKED_11, CHANNELS_RGB,  0),
 
         "Q2TaaOutput"                   : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE),
         "Q2TaaHistory"                  : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_STORE_PREV),

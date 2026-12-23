@@ -234,7 +234,7 @@ bool RasterizedDataCollector::AddGeometry(uint32_t frameIndex,
 
     const bool useIndices = info.indexCount != 0 && info.pIndices != nullptr;
 
-    if (uint64_t(curVertexCount) + info.vertexCount > vertexBuffer->GetSize() / sizeof(ShVertex))
+    if (uint64_t(curVertexCount) + info.vertexCount > vertexBuffer->GetSize() / sizeof(QrVertex))
     {
         droppedUploadBatches++;
         return false;
@@ -248,7 +248,7 @@ bool RasterizedDataCollector::AddGeometry(uint32_t frameIndex,
 
     DrawInfo &drawInfo = PushInfo(info.renderType);
 
-    ShVertex* const vertsBase   = static_cast< ShVertex* >( vertexBuffer->GetMapped( frameIndex ) );
+    QrVertex* const vertsBase   = static_cast< QrVertex* >( vertexBuffer->GetMapped( frameIndex ) );
     uint32_t* const indicesBase = static_cast< uint32_t* >( indexBuffer->GetMapped( frameIndex ) );
 
     drawInfo = {
@@ -355,18 +355,11 @@ RasterizedDataCollector::DrawInfo& RasterizedDataCollector::PushInfo(
 }
 
 void RasterizedDataCollector::CopyFromArrayOfStructs(
-    const QrRasterizedGeometryUploadInfo &info, ShVertex *dstVerts)
+    const QrRasterizedGeometryUploadInfo &info, QrVertex *dstVerts)
 {
     assert(info.pVertices != nullptr);
 
     static_assert(std::is_same_v<decltype(info.pVertices), const QrVertex * >);
-    static_assert(sizeof(ShVertex)                      == sizeof(QrVertex));
-    static_assert(offsetof(ShVertex, position)          == offsetof(QrVertex, position));
-    static_assert(offsetof(ShVertex, normal)            == offsetof(QrVertex, normal));
-    static_assert(offsetof(ShVertex, texCoord)          == offsetof(QrVertex, texCoord));
-    static_assert(offsetof(ShVertex, texCoordLayer1)    == offsetof(QrVertex, texCoordLayer1));
-    static_assert(offsetof(ShVertex, texCoordLayer2)    == offsetof(QrVertex, texCoordLayer2));
-    static_assert(offsetof(ShVertex, packedColor)       == offsetof(QrVertex, packedColor));
 
     if ( info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM )
     {
@@ -376,8 +369,7 @@ void RasterizedDataCollector::CopyFromArrayOfStructs(
         const float offsetV = info.texCoordOffset[1];
         for ( uint32_t i = 0; i < info.vertexCount; i++ )
         {
-            ShVertex v;
-            memcpy( &v, &info.pVertices[ i ], sizeof( ShVertex ) );
+            QrVertex v = info.pVertices[ i ];
             v.texCoord[0] = v.texCoord[0] * scaleU + offsetU;
             v.texCoord[1] = v.texCoord[1] * scaleV + offsetV;
             dstVerts[ i ] = v;

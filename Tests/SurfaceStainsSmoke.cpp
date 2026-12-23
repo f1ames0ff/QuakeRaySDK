@@ -38,6 +38,7 @@
 #include "RHI/RhiSurfaceStainPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "RHI/NvrhiRequirements.h"
+#include "VertexCollector.h"
 #include "Generated/ShaderCommonC.h"
 
 namespace
@@ -437,10 +438,10 @@ void FillQuadVerts(std::array<ShVertex, 4> &verts, float x0, float x1, float y0,
     for (int i = 0; i < 4; i++)
     {
         verts[size_t(i)] = {};
-        verts[size_t(i)].position[0] = coords[i][0];
-        verts[size_t(i)].position[1] = coords[i][1];
-        verts[size_t(i)].position[2] = coords[i][2];
-        verts[size_t(i)].normal[2] = 1.0f;
+        verts[size_t(i)].posX = coords[i][0];
+        verts[size_t(i)].posY = coords[i][1];
+        verts[size_t(i)].posZ = coords[i][2];
+        verts[size_t(i)].packedNormal = qray::PackOctNormalSnorm16(0.0f, 0.0f, 1.0f);
     }
 }
 

@@ -17,6 +17,7 @@
 
 #include "ShaderCommonHLSL.hlsli"
 #include "Utils.hlsli"
+#include "VertexData.hlsli"
 #include "LiquidWaves.hlsli"
 
 struct LiquidWaveDisplaceParams_BT
@@ -152,6 +153,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         tr.modelRow1.xyz * worldN.y +
         tr.modelRow2.xyz * worldN.z);
 
-    g_staticVertices[dstVertexIndex].position = float4(localPos, 1.0);
-    g_staticVertices[dstVertexIndex].normal = float4(localN, 0.0);
+    g_staticVertices[dstVertexIndex].posX = localPos.x;
+    g_staticVertices[dstVertexIndex].posY = localPos.y;
+    g_staticVertices[dstVertexIndex].posZ = localPos.z;
+    g_staticVertices[dstVertexIndex].packedNormal = packOctNormalSnorm16(localN);
 }

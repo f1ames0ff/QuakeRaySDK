@@ -62,7 +62,7 @@ class RhiFrameContext;
 // Where the data comes from:
 //  - Static BLAS: the geometry descriptors are translated from the static collector's own
 //    VkAccelerationStructureGeometryKHR entries (VertexCollector::GetASGeometries): triangles,
-//    position at offset 0 with an 80-byte stride (ShVertex), R32_UINT indices, one NVRHI geometry
+//    position at offset 0 with a 52-byte stride (ShVertex), R32_UINT indices, one NVRHI geometry
 //    entry per surface, and the surface's row-major 12-float transform (GeometryDesc::setTransform)
 //    read from the collector's staging transform array - the same source GetGeometryDrawInfos uses.
 //    NVRHI copies that transform into its own upload buffer at build time, so the engine's
@@ -308,7 +308,7 @@ public:
     // [[vk::binding(BINDING_*, DESC_SET_VERTEX_DATA)]] (Generated/ShaderCommonC.h:19-26) - static
     // vertices, dynamic vertices, static indices, dynamic indices, the geometry records, the
     // previous-frame match table, and the previous-frame dynamic vertices and indices. Every one is
-    // a structured buffer whose element stride is its shader type's (ShVertex 80 B, uint 4 B,
+    // a structured buffer whose element stride is its shader type's (ShVertex 52 B, uint 4 B,
     // ShGeometryInstance 256 B, int 4 B), so the caller creates the set 3 layout with
     // BindingLayoutItem::StructuredBuffer_SRV(0..7) and the default binding offsets
     // (RhiPipeline.h documents that slot N of a shader-resource item is raw binding N).
@@ -540,16 +540,16 @@ private:
         uint64_t uploadedStaticContentRevision = UINT64_MAX;
         uint64_t uploadedStaticFilterMask = 0;
         uint64_t uploadedMatchPrevStaticRevision = UINT64_MAX;
+        uint64_t matchPrevWrittenMask = 0;
         bool     matchPrevInitialized = false;
     };
 
-    // The buffers of the shader's set 1 (Generated/ShaderCommonC.h:19-26) that the RHI
-    // vertex-preprocessing pass binds: the two vertex buffers as UAVs and the two index buffers plus
-    // the geometry-instance buffer as SRVs. Bindings 5..7 of the engine's own layout
-    // (ASManager.cpp:155-195) are not statically referenced by the compiled blob - the shader's
-    // dynamic branch never touches the match table or the previous-frame pair - so the RHI layout is
-    // partial, like the traced passes' set 3 (RhiRtPrimaryPass.h).
-    static constexpr uint32_t VERTEX_PREPROCESS_BUFFER_COUNT = 5;
+    // The buffers of the shader's set 1 (Generated/ShaderCommonC.h:19-27) that the RHI
+    // vertex-preprocessing pass binds: the two vertex buffers as UAVs, the two index buffers plus
+    // the geometry-instance buffer as SRVs, and the dedicated smooth-normal accumulator buffer as
+    // a UAV at binding 8. Bindings 5..7 of the engine's own layout are not statically referenced by
+    // the compiled blob.
+    static constexpr uint32_t VERTEX_PREPROCESS_BUFFER_COUNT = 6;
 
     // The per-slot set 1 of the vertex-preprocessing pass, over the buffers above. The pointers are
     // the keys: a copy buffer is replaced when it grows, and the set has to follow it. A replaced set
@@ -825,6 +825,8 @@ private:
                                 const GeomInfoManager &geomInfoMgr,
                                 VertexDataCopies &copies);
     bool EnsureVertexPreprocessUniformSet(nvrhi::IBuffer *pUniformBuffer);
+    bool EnsureVertexNormalAccumBuffer(uint32_t requiredVerts);
+    bool EnsureTexCoordStagingBuffer(uint64_t neededBytes);
 
     // The one-shot warning for a non-empty filter that has no RHI BLAS ('filter' is its grid filter).
     void WarnUnresolvedFilter(uint32_t filter);
@@ -860,6 +862,12 @@ private:
     uint64_t previousVertexCapacity = 0;
     nvrhi::BufferHandle previousIndexBuffer;
     uint64_t previousIndexCapacity = 0;
+    nvrhi::BufferHandle vertexNormalAccumBuffer;
+    uint64_t vertexNormalAccumCapacity = 0;
+    nvrhi::BufferHandle texCoordStagingBuffer;
+    uint64_t texCoordStagingCapacity = 0;
+    std::vector<float> texCoordUploadScratch;
+    std::vector<VkBufferCopy> texCoordCopyRegions;
 
     // The engine's vertex-preprocessing pass, RHI side (CreateVertexPreprocessing): the blob and its
     // dynamic-only specialization, the three binding layouts (set 0 the global uniform, set 1 the

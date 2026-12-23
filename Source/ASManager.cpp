@@ -136,6 +136,7 @@ void ASManager::CreateDescriptors()
             { BINDING_GEOMETRY_INSTANCES_MATCH_PREV, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
             { BINDING_PREV_POSITIONS_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
             { BINDING_PREV_INDEX_BUFFER_DYNAMIC,     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
+            { BINDING_VERTEX_NORMAL_ACCUM,           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         };
 
         VkDescriptorSetLayoutCreateInfo layoutInfo = {};
@@ -214,6 +215,7 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
         geomInfoMgr->GetMatchPrevBuffer(),
         previousDynamicPositions.IsInitted() ? previousDynamicPositions.GetBuffer() : VK_NULL_HANDLE,
         previousDynamicIndices.IsInitted() ? previousDynamicIndices.GetBuffer() : VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
     };
 
     const uint32_t bindings[] =
@@ -226,9 +228,10 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
         BINDING_GEOMETRY_INSTANCES_MATCH_PREV,
         BINDING_PREV_POSITIONS_BUFFER_DYNAMIC,
         BINDING_PREV_INDEX_BUFFER_DYNAMIC,
+        BINDING_VERTEX_NORMAL_ACCUM,
     };
 
-    constexpr uint32_t bindingCount = 8;
+    constexpr uint32_t bindingCount = 9;
     static_assert(std::size(buffers) == bindingCount);
     static_assert(std::size(bindings) == bindingCount);
 
@@ -899,11 +902,11 @@ namespace
                 continue;
             }
 
-            const float *p0 = upload.vertices[i0].position;
-            const float *p1 = upload.vertices[i1].position;
-            const float *p2 = upload.vertices[i2].position;
-            const float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
-            const float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+            const ShVertex &v0 = upload.vertices[i0];
+            const ShVertex &v1 = upload.vertices[i1];
+            const ShVertex &v2 = upload.vertices[i2];
+            const float e1[3] = { v1.posX - v0.posX, v1.posY - v0.posY, v1.posZ - v0.posZ };
+            const float e2[3] = { v2.posX - v0.posX, v2.posY - v0.posY, v2.posZ - v0.posZ };
             const float raw[3] = {
                 e1[1] * e2[2] - e1[2] * e2[1],
                 e1[2] * e2[0] - e1[0] * e2[2],
@@ -923,9 +926,10 @@ namespace
             n[1] *= normalSign;
             n[2] *= normalSign;
 
+            const uint32_t packedN = PackOctNormalSnorm16(n[0], n[1], n[2]);
             for (uint32_t vi : { i0, i1, i2 })
             {
-                std::memcpy(upload.vertices[vi].normal, n, sizeof(n));
+                upload.vertices[vi].packedNormal = packedN;
             }
         }
     }
@@ -982,7 +986,10 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     upload.opaque = (geomFlags & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0;
     upload.generation = generation;
     upload.vertices.resize(info.vertexCount);
-    std::memcpy(upload.vertices.data(), info.pVertices, info.vertexCount * sizeof(ShVertex));
+    for (uint32_t i = 0; i < info.vertexCount; i++)
+    {
+        upload.vertices[i] = PackQrVertexToShVertex(info.pVertices[i]);
+    }
     if (useIndices)
     {
         upload.indices.assign(info.pIndices, info.pIndices + info.indexCount);
@@ -1002,19 +1009,20 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
     record.opaque = upload.opaque;
     record.generation = generation;
-    record.localMin[0] = upload.vertices[0].position[0];
-    record.localMin[1] = upload.vertices[0].position[1];
-    record.localMin[2] = upload.vertices[0].position[2];
+    record.localMin[0] = upload.vertices[0].posX;
+    record.localMin[1] = upload.vertices[0].posY;
+    record.localMin[2] = upload.vertices[0].posZ;
     record.localMax[0] = record.localMin[0];
     record.localMax[1] = record.localMin[1];
     record.localMax[2] = record.localMin[2];
     for (const ShVertex &v : upload.vertices)
     {
-        for (int axis = 0; axis < 3; axis++)
-        {
-            record.localMin[axis] = std::min(record.localMin[axis], v.position[axis]);
-            record.localMax[axis] = std::max(record.localMax[axis], v.position[axis]);
-        }
+        record.localMin[0] = std::min(record.localMin[0], v.posX);
+        record.localMin[1] = std::min(record.localMin[1], v.posY);
+        record.localMin[2] = std::min(record.localMin[2], v.posZ);
+        record.localMax[0] = std::max(record.localMax[0], v.posX);
+        record.localMax[1] = std::max(record.localMax[1], v.posY);
+        record.localMax[2] = std::max(record.localMax[2], v.posZ);
     }
 
     auto inserted = instancedMeshes.emplace(info.instancedMeshKey, record).first;

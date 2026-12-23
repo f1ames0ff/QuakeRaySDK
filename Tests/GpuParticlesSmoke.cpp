@@ -61,6 +61,7 @@
 #include "RHI/RhiSurfaceStainPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "SpatialFrame.h"
+#include "VertexCollector.h"
 #include "Generated/ShaderCommonC.h"
 
 namespace
@@ -453,8 +454,10 @@ void AppendSmokeQuadVerts(std::vector<ShVertex> &verts, std::vector<uint32_t> &i
     for (int i = 0; i < 4; i++)
     {
         ShVertex v = {};
-        std::memcpy(v.position, coords[i], sizeof(coords[i]));
-        v.normal[1] = 1.0f;
+        v.posX = coords[i][0];
+        v.posY = coords[i][1];
+        v.posZ = coords[i][2];
+        v.packedNormal = qray::PackOctNormalSnorm16(0.0f, 1.0f, 0.0f);
         verts.push_back(v);
     }
     indices.insert(indices.end(), { base, base + 1u, base + 2u, base, base + 2u, base + 3u });

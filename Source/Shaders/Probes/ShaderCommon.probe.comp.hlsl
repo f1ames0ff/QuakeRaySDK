@@ -116,10 +116,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);
 
     // ShVertex
-    v += vertices[0].position.x + vertices[0].normal.x + vertices[0].texCoord.x +
-         vertices[0].texCoordLayer1.x + vertices[0].texCoordLayer2.x + float(vertices[0].packedColor) +
-         float(vertices[0].cluster) + float(vertices[0].lightStyles) + float(vertices[0].__pad0) +
-         float(vertices[0].__pad1) + float(vertices[0].__pad2);
+    v += vertices[0].posX + vertices[0].posY + vertices[0].posZ + float(vertices[0].packedNormal) +
+         vertices[0].texCoordU + vertices[0].texCoordV + vertices[0].texCoordLayer1U +
+         vertices[0].texCoordLayer1V + vertices[0].texCoordLayer2U + vertices[0].texCoordLayer2V +
+         float(vertices[0].packedColor) + float(vertices[0].cluster) + float(vertices[0].lightStyles);
 
     // ShGeometryInstance
     v += geometryInstances[0].model[0][0] + geometryInstances[0].prevModel[0][0] +
@@ -332,7 +332,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufThroughput_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufThroughput_Sampler, uv, 0.0).x;
 
-    // framebufPreFinal  rgba16f
+    // framebufPreFinal  r11g11b10f
     framebufPreFinal[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufPreFinal[pix].x);
     v += float(framebufPreFinal_Sampled.Load(int3(pix, 0)).x);
@@ -872,7 +872,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2GradSmplPos_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2GradSmplPos_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2Color  rgba16f
+    // framebufQ2Color  r11g11b10f
     framebufQ2Color[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2Color[pix].x);
     v += float(framebufQ2Color_Sampled.Load(int3(pix, 0)).x);

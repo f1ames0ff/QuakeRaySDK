@@ -55,8 +55,10 @@ static_assert(sizeof(ShadowMapPushBlock) == 128);
 
 static_assert(offsetof(QrVertex, position) == 0);
 static_assert(sizeof(QrVertex) == 80);
-static_assert(offsetof(ShVertex, position) == 0);
-static_assert(sizeof(ShVertex) == sizeof(QrVertex));
+static_assert(offsetof(ShVertex, posX) == 0);
+static_assert(offsetof(ShVertex, posY) == 4);
+static_assert(offsetof(ShVertex, posZ) == 8);
+static_assert(sizeof(ShVertex) == 52);
 static_assert(sizeof(RhiShadowMapPass::DrawBatch) == 80);
 
 struct SunBasis
@@ -400,8 +402,8 @@ bool RhiShadowMapPass::CreatePipelineResources()
             .setName("POSITION")
             .setFormat(nvrhi::Format::RGB32_FLOAT)
             .setBufferIndex(0)
-            .setOffset(offsetof(QrVertex, position))
-            .setElementStride(static_cast<uint32_t>(sizeof(QrVertex))),
+            .setOffset(offsetof(ShVertex, posX))
+            .setElementStride(static_cast<uint32_t>(sizeof(ShVertex))),
     };
 
     inputLayout = device->createInputLayout(
