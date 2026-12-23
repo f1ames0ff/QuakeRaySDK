@@ -979,7 +979,7 @@ float q2RestirScreenMarchVis(const uint lightIndex, const Q2RestirCandidateVisCo
             break;
         }
 
-        const int2 tapReg = int2(floor(uv * renderSize - jitter));
+        int2 tapReg = int2(floor(uv * renderSize - jitter));
         if (tapReg.x < 0 || tapReg.y < 0 ||
             tapReg.x >= int(globalUniform.renderWidth) || tapReg.y >= int(globalUniform.renderHeight))
         {
@@ -988,6 +988,7 @@ float q2RestirScreenMarchVis(const uint lightIndex, const Q2RestirCandidateVisCo
 
         if (!all(tapReg == ctx.originRegPix))
         {
+            tapReg.x &= ~1;
             const int2  tapCb = getCheckerboardPix(tapReg);
             const float sceneDepth = framebufQ2ViewDepth_Sampled.Load(int3(tapCb, 0)).r;
             if (sceneDepth > 0.0 && sceneDepth <= globalUniform.rayLength)

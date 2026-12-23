@@ -51,14 +51,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const int2 cbPix = int2((int)murkParams.meta.x + tid.x, tid.y);
-    if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
+    const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
+    const uint media = waterMurkDecodeLiquidMedia(throughputSample);
+    if (media == MEDIA_TYPE_VACUUM)
     {
         return;
     }
 
-    const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
-    const uint media = waterMurkDecodeLiquidMedia(throughputSample);
-    if (media == MEDIA_TYPE_VACUUM)
+    if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
     {
         return;
     }

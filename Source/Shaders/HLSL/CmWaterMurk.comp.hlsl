@@ -431,14 +431,14 @@ bool findOddLiquidPixel(
             const int2 cbPix = int2(
                 clamp(sep + halfCoord.x * 2 + dx, minX, maxX),
                 clamp(halfCoord.y * 2 + dy, 0, maxY));
-            if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
+            const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
+            const uint media = waterMurkDecodeLiquidMedia(throughputSample);
+            if (media == MEDIA_TYPE_VACUUM)
             {
                 continue;
             }
 
-            const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
-            const uint media = waterMurkDecodeLiquidMedia(throughputSample);
-            if (media == MEDIA_TYPE_VACUUM)
+            if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
             {
                 continue;
             }

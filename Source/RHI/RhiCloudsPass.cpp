@@ -778,11 +778,12 @@ CloudLayerUpdate AnalyzeCloudLayerUpdate(const RhiCloudsPass::LayerParams &layer
     const float layerHalfTexel = std::max(
         refScale * 0.5f * (3.14159265358979323846f * 0.5f) / float(layerWidth),
         0.025f);
-    const float windJump =
-        std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]) *
-        std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float dtSec = std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]);
+    const float windJump = dtSec * std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float windJumpThreshold = std::max(refScale * 0.04f, layerHalfTexel * 24.0f);
     const bool layerJump =
-        windJump > layerHalfTexel * 6.0f ||
+        dtSec > 0.5f ||
+        windJump > windJumpThreshold ||
         std::abs(layer.cloudAnchor[0] - lastLayerParams.cloudAnchor[0]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[1] - lastLayerParams.cloudAnchor[1]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[2] - lastLayerParams.cloudAnchor[2]) > layerHalfTexel;

@@ -197,6 +197,7 @@ public:
         const Params *pParams = nullptr;
         DepthBoundsInput depthBounds = {};
         bool mediumActive = true;
+        bool submergedMurkActive = false;
         const uint32_t *froxelDims = nullptr;
         bool froxelPrepopulated = false;
     };
@@ -287,7 +288,8 @@ private:
     void DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
                                  Target &target,
                                  nvrhi::IBindingSet *pLightSet,
-                                 const uint32_t froxelDims[3]);
+                                 const uint32_t froxelDims[3],
+                                 bool submergedMurkActive);
     bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               nvrhi::IBuffer *pUniformBuffer,
@@ -326,6 +328,8 @@ private:
     bool created = false;
 
     nvrhi::ShaderHandle volumeShader;
+    nvrhi::ShaderHandle volumeSubmergedShader;
+    nvrhi::ShaderHandle dryFroxelShader;
     nvrhi::ShaderHandle prefixShader;
     nvrhi::ShaderHandle assignShader;
     nvrhi::ShaderHandle depthBoundsShader;
@@ -339,6 +343,8 @@ private:
     nvrhi::BindingLayoutHandle smokeAssignLayout;
     nvrhi::BindingLayoutHandle smokeVolumeLayout;
     nvrhi::ComputePipelineHandle volumePipeline;
+    nvrhi::ComputePipelineHandle volumeSubmergedPipeline;
+    nvrhi::ComputePipelineHandle dryFroxelPipeline;
     nvrhi::ComputePipelineHandle prefixPipeline;
     nvrhi::ComputePipelineHandle assignPipeline;
     nvrhi::ComputePipelineHandle depthBoundsPipeline;

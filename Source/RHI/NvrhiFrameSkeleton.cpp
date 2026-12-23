@@ -6157,6 +6157,7 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
         hasLiquidOrSubmerged,
     };
     volumeInputs.mediumActive = true;
+    volumeInputs.submergedMurkActive = flags.submergedMurkActive;
     volumeInputs.froxelDims = froxelsMatchVolume ? froxelDims : nullptr;
     volumeInputs.froxelPrepopulated = (froxelDims != nullptr && !froxelsMatchVolume);
 

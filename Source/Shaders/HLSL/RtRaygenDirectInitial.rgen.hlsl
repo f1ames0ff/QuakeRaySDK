@@ -174,10 +174,23 @@ void main()
         }
     }
 
+    const bool canonWasVisibleInRes =
+        (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u &&
+        canonicalLight != uint(LIGHT_INDEX_NONE) &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight;
+
     if (hasHistory)
     {
         q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
                             rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
+    }
+
+    if (canonWasVisibleInRes &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight)
+    {
+        reservoir.lightIndex = q2RestirPackLightSample(canonicalLight, canonSeed16);
     }
 
     if ((flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) == 0u &&

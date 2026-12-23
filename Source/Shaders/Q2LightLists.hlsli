@@ -459,7 +459,7 @@ float q2LightSelectionMassGeomPrecomp(
             0.15 * saturate((dot(n, -rel) + shadProjR) / max(2.0 * shadProjR, 1e-3)));
 
         float specTerm = diffuseTerm;
-        if (phongWeight > 1e-4 && dot(V, V) > 0.5)
+        if ((baseAlpha < 0.45 || phongWeight > 0.15) && phongWeight > 1e-4 && dot(V, V) > 0.5)
         {
             const float rDotN = dot(R, unitN);
             const float tSpec = (rDotN < -1e-4) ? min(-h / rDotN, 64.0) : dClosest;

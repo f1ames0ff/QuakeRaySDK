@@ -29,6 +29,8 @@
 RWTexture2D<float4> g_outWaterCaustics;
 [[vk::binding(6, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint> g_causticsTileMask;
 
+groupshared uint s_tileActive;
+
 void causticsAccumBilateralTap(const int hx,
                                const int hy,
                                const float spatialWeight,
@@ -90,7 +92,9 @@ void causticsAccumBilateralTap(const int hx,
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+          uint3 groupID : SV_GroupID,
+          uint groupIndex : SV_GroupIndex)
 {
     const uint2 fullPix = dispatchThreadID.xy;
     const WaterCausticsParams_BT params = causticsParams;
@@ -100,14 +104,81 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint halfSep = params.halfAndSepSize.z;
     const uint sep = params.halfAndSepSize.w;
 
+    const bool activeConfig = (params.countsAndSize.x != 0u && params.axisXAndIntensity.w > 1e-4 &&
+                               halfSep != 0u && halfH != 0u && fullW != 0u && fullH != 0u);
+
+    if (groupIndex == 0u)
+    {
+        uint tileActive = 0u;
+        const uint gx0 = groupID.x * 8u;
+        const uint gy0 = groupID.y * 8u;
+        if (activeConfig && gx0 < fullW && gy0 < fullH)
+        {
+            const uint gx1 = min(gx0 + 7u, fullW - 1u);
+            const uint gy1 = min(gy0 + 7u, fullH - 1u);
+            const int maxHy = int(halfH) - 1;
+            const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
+            const int radius = 2 * tapStep;
+            const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
+            const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
+            const int cy0 = clamp(int(round(float(gy0) * 0.5)), 0, maxHy);
+            const int cy1 = clamp(int(round(float(gy1) * 0.5)), 0, maxHy);
+            const int ty0 = clamp(max(0, cy0 - radius) >> 3, 0, tileMaxY);
+            const int ty1 = clamp(min(maxHy, cy1 + radius) >> 3, 0, tileMaxY);
+
+            if (gx0 < sep)
+            {
+                const uint evenHalfCount = (sep + 1u) / 2u;
+                if (evenHalfCount > 0u)
+                {
+                    const int maxHx = int(min(evenHalfCount, halfSep)) - 1;
+                    const int cx0 = clamp(int(round(float(gx0) * 0.5)), 0, maxHx);
+                    const int cx1 = clamp(int(round(float(min(gx1, sep - 1u)) * 0.5)), 0, maxHx);
+                    const int tx0 = clamp(max(0, cx0 - radius) >> 3, 0, tileMaxX);
+                    const int tx1 = clamp(min(maxHx, cx1 + radius) >> 3, 0, tileMaxX);
+                    for (int ty = ty0; ty <= ty1; ty++)
+                    {
+                        for (int tx = tx0; tx <= tx1; tx++)
+                        {
+                            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
+                        }
+                    }
+                }
+            }
+
+            if (gx1 >= sep && fullW > sep)
+            {
+                const uint oddHalfCount = (fullW - sep + 1u) / 2u;
+                if (oddHalfCount > 0u)
+                {
+                    const int maxHx = int(min(oddHalfCount, halfSep)) - 1;
+                    const uint ox0 = max(gx0, sep) - sep;
+                    const uint ox1 = gx1 - sep;
+                    const int cx0 = clamp(int(round(float(ox0) * 0.5)), 0, maxHx);
+                    const int cx1 = clamp(int(round(float(ox1) * 0.5)), 0, maxHx);
+                    const int tx0 = clamp((int(halfSep) + max(0, cx0 - radius)) >> 3, 0, tileMaxX);
+                    const int tx1 = clamp((int(halfSep) + min(maxHx, cx1 + radius)) >> 3, 0, tileMaxX);
+                    for (int ty = ty0; ty <= ty1; ty++)
+                    {
+                        for (int tx = tx0; tx <= tx1; tx++)
+                        {
+                            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
+                        }
+                    }
+                }
+            }
+        }
+        s_tileActive = tileActive;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (fullPix.x >= fullW || fullPix.y >= fullH)
     {
         return;
     }
 
     const int2 ipos = int2(fullPix);
-    if (params.countsAndSize.x == 0u || params.axisXAndIntensity.w <= 1e-4 ||
-        halfSep == 0u || halfH == 0u || g_causticsIsSky.Load(int3(ipos, 0)).r != 0u)
+    if (!activeConfig || s_tileActive == 0u || g_causticsIsSky.Load(int3(ipos, 0)).r != 0u)
     {
         g_outWaterCaustics[ipos] = (float4)0.0;
         return;
@@ -133,27 +204,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int cx = clamp(int(round(u)), 0, maxHx);
     const int cy = clamp(int(round(v)), 0, maxHy);
     const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
-
-    const int radius = 2 * tapStep;
-    const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
-    const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
-    const int tx0 = clamp((int(halfFieldOrigin) + max(0, cx - radius)) >> 3, 0, tileMaxX);
-    const int tx1 = clamp((int(halfFieldOrigin) + min(maxHx, cx + radius)) >> 3, 0, tileMaxX);
-    const int ty0 = clamp(max(0, cy - radius) >> 3, 0, tileMaxY);
-    const int ty1 = clamp(min(maxHy, cy + radius) >> 3, 0, tileMaxY);
-    uint tileActive = 0u;
-    for (int ty = ty0; ty <= ty1; ty++)
-    {
-        for (int tx = tx0; tx <= tx1; tx++)
-        {
-            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
-        }
-    }
-    if (tileActive == 0u)
-    {
-        g_outWaterCaustics[ipos] = (float4)0.0;
-        return;
-    }
 
     const float3 centerPos = g_causticsSurfacePosition.Load(int3(ipos, 0)).xyz;
     if (!all(isfinite(centerPos)) ||

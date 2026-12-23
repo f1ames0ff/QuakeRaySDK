@@ -980,8 +980,9 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
     float3 chosenPos = surfPosition;
     bool hasWinner = false;
 
-    [unroll]
-    for (uint k = 0u; k < 4u; k++)
+    const uint sampleCount = (textureIndex != 0u || l.coneCosOuter > 0.0) ? 4u : 2u;
+    [loop]
+    for (uint k = 0u; k < sampleCount; k++)
     {
         const uint salt = saltBase + k * 4u;
         const float2 pointRnd = rnd16_2(sampleSeed, salt);
@@ -1014,7 +1015,7 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
         return emptyLightSample();
     }
 
-    const float risWeight = (wSum * 0.25) / chosenW;
+    const float risWeight = (wSum / float(sampleCount)) / chosenW;
     LightSample r;
     r.position = chosenPos;
     r.color = l.color * (chosenMaskSpot * risWeight) * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
