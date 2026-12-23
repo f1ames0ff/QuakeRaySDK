@@ -45,72 +45,25 @@ class RhiFrameContext;
 class RhiTextureTable;
 }
 
-// The RHI module of the renderer's second ray-tracing pass: the engine's direct-lighting raygen
-// `RGenDirect` (`RtRaygenDirect.rgen.spv`) with the same two misses and two hit groups the primary
-// pass carries, dispatched over the RHI acceleration structures into the engine's
-// UNFILTERED_DIRECT / UNFILTERED_SPECULAR storage images and read back through the G-buffer the
-// primary pass wrote. It is stream 3 of the A4.2a cut of the refactor plan, the A4.2 reconnaissance
-// (a42_recon.md) §4/§6.2; the sibling of RhiRtPrimaryPass, dispatched on the same command list
-// directly after it (the legacy order is primary `VulkanDevice.cpp:901` -> direct `:1039`).
+// The RHI module of the renderer's direct-lighting compute passes (`CmDirect.comp.spv` and
+// `CmDirectInitial.comp.spv`, Compute + inline `VK_KHR_ray_query`). Writes UNFILTERED_DIRECT /
+// UNFILTERED_SPECULAR / VIEW_DIRECTION from the primary G-buffer and shared light buffers.
 //
-// The raygen's interface (measured 2026-09-25 with `spirv-dis` over the blob built from the current
-// sources by the very command `GenerateShaders.py:157-164` produces, dxc from Vulkan SDK 1.4.321.1;
-// the A4.2a shader-side fix that drops the sampled view-direction binding 147 is in the source
-// state and in that blob):
+// Descriptor sets follow the shared compute-RT set order:
 //   set 0  TLAS                - RhiAccelStructs::GetTopLevel, raw binding 0;
-//   set 1  framebuffers        - 12 items, exactly: the UAVs at raw bindings 14
-//                                (framebufUnfilteredDirect), 15 (framebufUnfilteredSpecular) and
-//                                23 (framebufViewDirection), and the SRVs at raw bindings 124
-//                                (framebufAlbedo_Sampled), 126 (IsSky), 127 (Normal), 129
-//                                (NormalGeometry), 131 (MetallicRoughness), 143
-//                                (SurfacePosition), 239 (Q2GradSmplPos), 245 (Q2RngSeed) and 247
-//                                (Q2Cluster). The blob declares no other set-1 binding: the
-//                                sampled view direction (147) is gone (S1's fix, a42_recon.md §0.1.1
-//                                and §6.2.1) and the sampled screen emission (185) is dead-stripped
-//                                because `RGenDirect` never reads `surf.emission`;
-//   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
-//   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 6  light sources       - the 10 engine buffers (lightSources, q2ClusterSkyVis, dtalMembers,
-//                                the 6 light-grid buffers, prevToCur) plus owned id Tech 8 buffers;
-//   set 11 ray stats           - an RHI-owned RWStructuredBuffer<RtRayStats> stand-in, raw
-//                                binding 0.
-// The raygen has no specialization constants (measured: no `OpSpecConstant` in the blob), so no
-// createShaderSpecialization is needed; it declares only `ShPayloadShadow` = 4 B in its own
-// interface, but the pipeline also carries the two misses and the two hit groups, whose payload is
-// `ShPayload` = 16 B, so the pipeline keeps the engine's per-pipeline 16 B / 8 B limits (see the
-// .cpp). The shadow rays address miss index SBT_INDEX_MISS_SHADOW = 1
-// (`RaygenCommon.hlsli:465-473`), which fixes the shader table's miss order: `RtMiss` has to fill
-// index 0 although the direct raygen never enters it.
-//
-// Why this pass needs its own pipeline and shader table (a42_recon.md §4): the pinned NVRHI refuses
-// a binding set that leaves any item of its layout unfilled (validation-device.cpp:1855-1871), so
-// one pipeline cannot serve the primary's 26-UAV set 1 and this raygen's 3-UAV/9-SRV set over a
-// single layout, and set 6 is empty for the primary but real here. The layouts the two pipelines
-// *can* share have to be the same layout handles, not equal copies: the backend compares
-// `set->getLayout() != expectedLayout` when it applies a state (validation-commandlist.cpp:
-// 509-520). This module therefore builds its own sets 0/2/3 over `primaryPass`'s layout handles,
-// uses the primary's empty layout at 5/7/8/9/10 and the primary's ray-stats layout and set at 11,
-// and owns only two layouts: the exact set-1 layout above and the exact set-6 layout below. The
-// direct raygen declares neither set 7 nor set 8, so no cubemap placeholders are needed - the
-// positions are the same empty hole the primary binds at 5/6/9/10 (a42_recon.md §4).
-//
-// The twelve sets, in the engine's RT set order (RayTracingPipeline.cpp:62-86):
-//   set 0  TLAS                - own per-slot set over the primary's tlasLayout;
-//   set 1  framebuffers        - own per-slot set over the module's exact 12-item layout;
-//   set 2  global uniform      - own per-slot set over the primary's uniformLayout;
-//   set 3  vertex data         - own per-slot set over the primary's 7-item vertexDataLayout (the
-//                                direct raygen itself fetches no geometry, but `RtAlphaTest.rahit`,
-//                                the any-hit of the alpha-tested hit group the shadow rays enter,
-//                                reads the static/dynamic vertices, indices and the geometry
-//                                records - measured: the any-hit blob declares set 3 bindings 0-4);
+//   set 1  framebuffers        - module-owned exact set-1 layout (UAVs + sampled G-buffer SRVs);
+//   set 2  global uniform      - own per-slot set over primaryPass's uniformLayout;
+//   set 3  vertex data         - own per-slot set over primaryPass's 7-item vertexDataLayout (used
+//                                inline by AlphaTestInline.hlsli during shadow queries);
 //   set 4  textures            - the shared texture table itself;
-//   set 5  (random)            - the primary's empty set;
-//   set 6  light sources       - own per-slot set over the module's exact 5-item layout;
-//   set 7  cubemaps            - the primary's empty set (`RGenDirect` declares no set 7);
-//   set 8  render cubemap      - the primary's empty set (`RGenDirect` declares no set 8);
-//   set 9  (portals)           - the primary's empty set;
-//   set 10 (volumetric)        - the primary's empty set;
-//   set 11 ray stats           - the primary's ray-stats set.
+//   set 5  (random)            - primaryPass's empty set;
+//   set 6  light sources       - module-owned profile set (LightSetAccess::DirectRestir);
+//   set 7  cubemaps            - primaryPass's empty set;
+//   set 8  render cubemap      - primaryPass's empty set;
+//   set 9  (portals)           - primaryPass's empty set;
+//   set 10 (volumetric)        - primaryPass's empty set;
+//   set 11 ray stats           - primaryPass's ray-stats set;
+//   set 12 cloud shadows       - cloudShadowBinding.
 //
 // Light data (a42_recon.md §2, §5): the engine runs its host-side light composition every frame but
 // under `rhiframe` skips the device copies that used to publish it (`LightManager::CopyFromStaging`
@@ -292,12 +245,9 @@ public:
     // engine re-created an image or the size changed; the replaced wraps and the sets over them go
     // through the frame context's retire queue), the per-slot sets 0-3 and 6, the four light copies
     // and the light-statistics fill of the slots the frame needs while the mode is not disabled
-    // (both before the state, so the automatic barriers order them before the dispatch), then one
-    // `dispatchRays(width, height, 1)`. The full-size dispatch is what the raygen wants: its
-    // `DispatchRaysIndex` is the checkerboard-packed texel itself (the shader hands it straight to
-    // `fetchGbufferSurface` and to the two image stores, RtRaygenDirect.rgen.hlsl:82,186-188), and
-    // the packed images are created at the render size, so one invocation covers one packed texel
-    // - nothing is halved and no dispatch index is unused.
+    // (both before the state, so the automatic barriers order them before the dispatch), then
+    // compute dispatches over `(ceil(width/8), ceil(height/4), 1)` matching `[numthreads(8, 4, 1)]`.
+    // Each invocation covers one checkerboard-packed texel directly.
     //
     // The image-state contract: the engine leaves every framebuffer image in VK_IMAGE_LAYOUT_GENERAL
     // (= NVRHI's UnorderedAccess), and a native wrap keeps no state between command lists, so the
@@ -416,8 +366,8 @@ private:
     bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel, const Framebuffers *pFramebuffers,
                               nvrhi::IBuffer *pUniformBuffer,
                               const RhiRtPrimaryPass::VertexData &vertexData);
-    void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
-                                  uint32_t width, uint32_t height) const;
+    void DispatchDirectCompute(nvrhi::ICommandList *pCommandList, nvrhi::ComputeState &state,
+                               uint32_t width, uint32_t height) const;
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     bool PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                              uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
@@ -439,11 +389,10 @@ private:
     bool EnsureOctahedralAtlasCapacity(uint32_t localCount);
     bool EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes);
     bool CreateIdTech8PassBuffers();
-    bool CreateRayTracingPipelines();
-    bool BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
-                                 nvrhi::IBindingLayout *pSet1Layout,
-                                 nvrhi::rt::PipelineHandle &outPipeline,
-                                 nvrhi::rt::ShaderTableHandle &outTable);
+    bool CreateLightingPipelines();
+    bool BuildComputePipeline(const nvrhi::ShaderHandle &shader,
+                              nvrhi::IBindingLayout *pSet1Layout,
+                              nvrhi::ComputePipelineHandle &outPipeline);
     void CreateVolumeComputePipelines();
     void CreateVolumeTracePipeline();
     void CreateVolumeIntegratePipeline();
@@ -475,17 +424,11 @@ private:
     LightManager *lightManager = nullptr;
     const RhiRtPrimaryPass *primaryPass = nullptr;
 
-    // The five engine blobs. The raygen needs no specialization (measured: the module declares no
-    // SpecId), so the base module is what the pipeline uses.
+    // The two direct lighting compute shaders (main and ReSTIR initial/temporal).
     nvrhi::ShaderHandle raygenShader;
     // Direct ReSTIR dispatch 1 (initial candidates + canonical shadow test + temporal reuse),
     // recorded before raygenShader whenever the reservoirs are allocated.
     nvrhi::ShaderHandle restirInitialShader;
-    nvrhi::ShaderHandle missShader;
-    nvrhi::ShaderHandle shadowMissShader;
-    nvrhi::ShaderHandle closestHitShader;
-    nvrhi::ShaderHandle anyHitShader;
-    nvrhi::ShaderHandle shadowAnyHitShader;
 
     // The two layouts this module owns: set 1 (the exact 12 items above) and set 6 (the exact 5
     // items). Every other layout is the primary's.
@@ -584,13 +527,9 @@ private:
     uint32_t lightSetPreparedFrame[MAX_FRAMES_IN_FLIGHT] = {};
     bool lightSetPrepared[MAX_FRAMES_IN_FLIGHT] = {};
 
-    // The pipeline and its table: one raygen (RGenDirect), the engine's two misses, the two engine
-    // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.
-    nvrhi::rt::PipelineHandle pipeline;
-    nvrhi::rt::ShaderTableHandle shaderTable;
-    // The same pipeline layout and SBT around the ReSTIR initial/temporal raygen.
-    nvrhi::rt::PipelineHandle restirInitialPipeline;
-    nvrhi::rt::ShaderTableHandle restirInitialShaderTable;
+    // The compute pipelines for direct lighting and its ReSTIR initial/temporal pass.
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::ComputePipelineHandle restirInitialPipeline;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

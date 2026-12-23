@@ -35,7 +35,6 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
     , properties{}
     , driverProperties{}
     , memoryProperties{}
-    , rtPipelineProperties{}
     , asProperties{}
 {
     const QrayGpuRequirements defaultRequirements = {};
@@ -65,17 +64,21 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
     std::string lastFailure;
     for (const VkPhysicalDevice device : devices)
     {
-        VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtFeatures{};
-        rtFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+        VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{};
+        rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures{};
+        asFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        asFeatures.pNext = &rayQueryFeatures;
 
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        features2.pNext = &rtFeatures;
+        features2.pNext = &asFeatures;
         vkGetPhysicalDeviceFeatures2(device, &features2);
 
-        if (!rtFeatures.rayTracingPipeline)
+        if (!asFeatures.accelerationStructure || !rayQueryFeatures.rayQuery)
         {
-            lastFailure = "physical device has no ray-tracing pipeline support";
+            lastFailure = "physical device has no ray-query / acceleration-structure support";
             continue;
         }
 
@@ -91,13 +94,11 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
 
         physDevice = device;
 
-        rtPipelineProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
         asProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
 
         VkPhysicalDeviceProperties2 properties2{};
         properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        properties2.pNext = &rtPipelineProperties;
-        rtPipelineProperties.pNext = &asProperties;
+        properties2.pNext = &asProperties;
 
         vkGetPhysicalDeviceProperties2(physDevice, &properties2);
         properties = properties2.properties;
@@ -192,11 +193,6 @@ uint32_t PhysicalDevice::GetMemoryTypeIndex(uint32_t memoryTypeBits,
 const VkPhysicalDeviceMemoryProperties &PhysicalDevice::GetMemoryProperties() const
 {
     return memoryProperties;
-}
-
-const VkPhysicalDeviceRayTracingPipelinePropertiesKHR &PhysicalDevice::GetRTPipelineProperties() const
-{
-    return rtPipelineProperties;
 }
 
 const VkPhysicalDeviceAccelerationStructurePropertiesKHR &PhysicalDevice::GetASProperties() const

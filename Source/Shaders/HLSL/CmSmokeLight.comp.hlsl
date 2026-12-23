@@ -57,7 +57,7 @@ bool smokeVolVisible(const float3 start, const float3 dir, const float maxDistan
         return true;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     RayDesc rayDesc;
     rayDesc.Origin = start;
@@ -84,7 +84,7 @@ bool smokeSkyRayVisible(const float3 start, const float3 dir, const float maxDis
         return false;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     RayDesc rayDesc;
     rayDesc.Origin = start;

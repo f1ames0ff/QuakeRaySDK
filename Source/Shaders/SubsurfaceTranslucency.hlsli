@@ -42,34 +42,32 @@ float3 traceSubsurfaceTransmittance(
         return (float3)0.0;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
-
     RayDesc rayDesc;
     rayDesc.Origin = surf.position - surf.normalGeom * RAY_ORIGIN_LEAK_BIAS;
     rayDesc.Direction = l;
     rayDesc.TMin = 2.5e-5;
     rayDesc.TMax = max(lightDist - 1e-3, 1e-4);
 
-    query.TraceRayInline(topLevelAS, 0u, getShadowCullMask(surf.instCustomIndex), rayDesc);
+    g_q2InlineRayQuery.TraceRayInline(topLevelAS, RAY_FLAG_FORCE_OPAQUE, getShadowCullMask(surf.instCustomIndex), rayDesc);
 
-    while (query.Proceed())
+    while (g_q2InlineRayQuery.Proceed())
     {
     }
 
-    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    if (g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        if (query.CommittedTriangleFrontFace())
+        if (g_q2InlineRayQuery.CommittedTriangleFrontFace())
         {
             return (float3)0.0;
         }
 
-        const float thickness = query.CommittedRayT() + RAY_ORIGIN_LEAK_BIAS;
+        const float thickness = g_q2InlineRayQuery.CommittedRayT() + RAY_ORIGIN_LEAK_BIAS;
         if (thickness > maxD * 6.0)
         {
             return (float3)0.0;
         }
 
-        const float3 exitOrigin = rayDesc.Origin + l * (query.CommittedRayT() + RAY_ORIGIN_LEAK_BIAS);
+        const float3 exitOrigin = rayDesc.Origin + l * (g_q2InlineRayQuery.CommittedRayT() + RAY_ORIGIN_LEAK_BIAS);
         const bool ignoreFpv = (!isSun) && (globalUniform.lightIndexIgnoreFPVShadows == lightIndex);
         const float3 vis = traceShadowRay(surf.instCustomIndex, exitOrigin, lightPos, ignoreFpv);
         return vis * exp(-thickness / max(sssD, (float3)1e-4));

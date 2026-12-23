@@ -42,121 +42,33 @@ class RhiTextureTable;
 
 class RhiRtDirectPass;
 
-// The RHI module of the renderer's third ray-tracing pass: the engine's indirect / GI raygen
-// `RGenQ2Indirect` (`RtQ2Indirect.rgen.spv`) with the same two misses and two hit groups the primary
-// and direct passes carry, dispatched over the RHI acceleration structures after the direct pass. It
-// reads the G-buffer the primary pass wrote and the direct pass's specular and view-direction
-// storage images, and writes the three spherical-harmonics images 16-18 (plus its share of 15 and
-// 23) that the compose chain's adapter consumes. It is stream 3 of the A4.3 cut of the refactor
-// plan, the A4.3 reconnaissance (a43_recon.md) §1-§6.2; the sibling of RhiRtPrimaryPass and
-// RhiRtDirectPass, dispatched on the same command list directly after the direct pass (the legacy
-// order is direct `VulkanDevice.cpp:1039` -> indirect `:1043`, both before the denoise and compose
-// chain).
+// The RHI module of the renderer's indirect / GI compute pass (`CmQ2Indirect.comp.spv`, Compute +
+// inline `VK_KHR_ray_query`). Dispatched after `RhiRtDirectPass` in normal (`width x height`) or
+// half-res (`width x ceil(height / 2)`) mode with `maxAlbedoLayerCount = 1`.
 //
-// Why this pass needs its own pipeline and shader table (a43_recon.md §6.2): the indirect raygen
-// declares set 5 (the blue-noise array, which neither of the other two blobs declares), a set-1
-// footprint that differs from both (the direct pass's 12 items, the primary's 26 UAVs), and a
-// four-item set 8 (the primary's render-cubemap layout has two items). The pinned NVRHI refuses a
-// binding set that leaves any item of its layout unfilled (validation-device.cpp:1855-1871) and the
-// backend accepts a state's set only when it was created over the very layout handle the pipeline
-// declared (validation-commandlist.cpp:509-520), so one pipeline cannot serve all three raygens.
-// Like the two siblings this module therefore declares twelve layout positions and shares the
-// handles it can: the primary's TLAS/uniform/vertex-data layouts (0/2/3) and its empty and
-// ray-stats layouts and sets (9/10/11), the shared texture table's layout and table (4), and the
-// direct pass's light layout and per-slot set (6, new read-only accessors on that module). It owns
-// three layouts: the exact 14-item set 1 below, the one-item set 5, and the four-item set 8; set 7
-// needs a bindless layout and is owned as a placeholder too (see below).
-//
-// The raygen's interface (measured 2026-09-25 with `spirv-dis` over `renderer/Build/RtQ2Indirect.rgen.spv`,
-// both the pre-fix blob of 101,596 B and the post-fix one S1's rebuild left in the tree; the command
-// is the one GenerateShaders.py:157-164 produces, dxc from Vulkan SDK 1.4.321.1, and an independent
-// compile of the fixed source reproduces the tree's blob byte for byte):
+// Descriptor sets follow the shared compute-RT set order:
 //   set 0  TLAS                - RhiAccelStructs::GetTopLevel, raw binding 0;
-//   set 1  framebuffers        - **14 items after S1's fix** (the pre-fix blob had 15): the UAVs at
-//                                raw bindings 15 (framebufUnfilteredSpecular, r32ui), 16/17/18
-//                                (framebufUnfilteredIndirectSH_R/G/B, rgba16f), 23
-//                                (framebufViewDirection, rgba16f), and the SRVs at raw bindings 124
-//                                (framebufAlbedo_Sampled), 126 (IsSky), 127 (Normal), 129
-//                                (NormalGeometry), 131 (MetallicRoughness), 143 (SurfacePosition),
-//                                239 (Q2GradSmplPos), 245 (Q2RngSeed) and 247 (Q2Cluster). The pre-fix
-//                                blob's binding 139 (framebufUnfilteredSpecular_Sampled) was the
-//                                sampled view of the same image 15 the raygen writes; S1's storage
-//                                read replaced `texelFetchUnfilteredSpecular(pix)`
-//                                (RtQ2Indirect.rgen.hlsl:523 -> GLSL/RtQ2Indirect.rgen:470;
-//                                a43_recon.md §4.2) and DXC dead-stripped the sampled resource, so the
-//                                descriptor list has 36 pairs instead of 37 and no image is bound as
-//                                both an SRV and a UAV. The nine remaining SRVs map to images
-//                                0/2/3/5/7/19/115/121/123, none of which is a UAV of this blob;
-//   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
-//   set 3  vertex data         - bindings 0-4 only (the alpha-tested any-hit's triangle fetches); the
-//                                primary's 7-item layout and this module's own 7-item set over it;
-//   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 5  random              - one `Texture2DArray<float4>` SRV at raw binding 0 (BINDING_BLUE_NOISE,
-//                                `blueNoiseTextures`), no sampler. The engine's BlueNoise asset is
-//                                128x128 RGBA8_UNORM with 128 array layers (BlueNoise.cpp:51-55,
-//                                66-74; ShaderCommonC.h:120-122) and rests read-only;
-//   set 6  light sources       - the engine buffers bound by the direct pass (lightSources,
-//                                q2ClusterSkyVis, dtalMembers, light grid, etc.). This module binds the
-//                                direct pass's own layout handle and per-slot set: that pass already
-//                                wraps the buffers and records the light copies, and the copies must have one consumer
-//                                (a43_recon.md §6.2). If the direct pass did not render the slot this
-//                                frame there is no set and this pass skips;
-//   set 7  cubemaps            - the `globalCubemaps[]` bindless array and its sampler, raw bindings
-//                                0/1. The primary's cubemap layout/table are private and have no
-//                                accessors, so this module owns a second bindless layout and fills it
-//                                with a 1x1 dummy cube in every slot, exactly like the primary's
-//                                placeholder (RhiRtPrimaryPass.cpp:435-493; a43_recon.md §8.9);
-//   set 8  render cubemap      - FOUR items, unlike the primary's two: `renderCubemap` at raw 0,
-//                                `renderCubemapEnv` at raw 1 and their samplers at raw 2/3
-//                                (BINDING_RENDER_CUBEMAP*). The module owns a 4-item layout and one
-//                                dummy cube set; the dummy cube is cleared to black once, so the
-//                                PROCEDURAL sky path the default `rt_physical_sky 1` selects reads a
-//                                defined value instead of the primary placeholder's undefined
-//                                contents (a43_recon.md §8.3). SetRenderCubemaps replaces the
-//                                placeholder pair with the procedural-sky module's real cubes;
-//   set 9/10 (portals/volumetric) - the primary's empty set; neither set is declared by the blob;
-//   set 11 ray stats           - the primary's RHI-owned RWStructuredBuffer<RtRayStats> stand-in,
-//                                raw binding 0.
+//   set 1  framebuffers        - module-owned exact set-1 layout (UAVs + sampled SRVs);
+//   set 2  global uniform      - own per-slot set over primaryPass's uniformLayout;
+//   set 3  vertex data         - own per-slot set over primaryPass's 7-item vertexDataLayout;
+//   set 4  textures            - the shared texture table (RhiTextureTable);
+//   set 5  random              - blue noise Texture2DArray SRV;
+//   set 6  light sources       - directPass's light set (LightSetConsumer::IndirectTrace);
+//   set 7  cubemaps            - bindless placeholder cubemap array;
+//   set 8  render cubemap      - visible + env cubemaps and samplers (4 items);
+//   set 9  GI reservoirs       - ReSTIR GI ping-pong buffer;
+//   set 10 GI motion           - motion vector texture SRV;
+//   set 11 ray stats           - primaryPass's ray-stats set;
+//   set 12 cloud shadows       - cloudShadowBinding;
+//   set 13 surface stains      - surfaceStainBinding.
 //
-// The raygen has exactly one specialization constant, `maxAlbedoLayerCount` (SpecId 0, uint, the
-// SPIR-V default 0; RtQ2Indirect.rgen.hlsl:73-74), which the engine passes as
-// `indirectIlluminationMaxAlbedoLayers` and the game sets to 1 (RayTracingPipeline.cpp:100,
-// Quake/gl_vidsdl.c:1459). The pipeline therefore uses an `createShaderSpecialization` with
-// UInt32(0, 1) - the direct sibling needs none, the primary uses 2. The payloads are ShPayload = 16 B
-// (used by the bounce rays) and ShPayloadShadow = 4 B; the measured entry-point interface names both,
-// and the pipeline also carries the two misses and the two hit groups, so the pipeline keeps the
-// engine's per-pipeline 16 B / 8 B / recursion-depth-2 limits (a43_recon.md §1.3).
+// The dispatch is `ceil(width / 8) x ceil(giRows / 8) x 1`, where `giRows` is `height` normally
+// and `(height + 1) / 2` when `globalUniform.giBounceRays[0]` is in `[0.25, 0.75)`.
 //
-// The shader-binding table: one raygen, `RtMiss` at miss index 0 and `RtMissShadowCheck` at index 1,
-// the fully-opaque hit group at offset 0 and the alpha-tested one at offset 1 - the same shape and
-// the same engine SBT indices the primary and direct passes build. The bounce rays enter miss 0, the
-// three shadow sites enter miss 1 (a43_recon.md §1.4); `RtMiss` has to fill index 0 although the
-// raygen's bounce path is the only user of it. NVRHI has one raygen per table, so this module owns
-// its own uncached table; the engine's raygen index for this shader (SBT_INDEX_RAYGEN_Q2_INDIRECT = 4)
-// has no NVRHI counterpart.
-//
-// The dispatch (a43_recon.md §5): the normal mode is `width x height`; the half mode is
-// `width x (height + 1) / 2` - the height is halved, the width stays full. The host chooses the mode
-// exactly as PathTracer.cpp:203-210 does, from `globalUniform.giBounceRays[0]`: the value in
-// (0.25, 0.75) selects the half dispatch. The raygen itself doubles the row back and picks the
-// checkerboard parity from `globalUniform.frameId & 1`, and stores zeros when `giBounceRays[0] <
-// 0.25`, so no host-side skip exists for `rt_gi_level 0`. The dispatch index is the packed texel, so
-// the images keep the render extents and `width`/`height` are the full render resolution.
-//
-// The image-state contract (a43_recon.md §3.2): the engine leaves every framebuffer image in
-// VK_IMAGE_LAYOUT_GENERAL (= NVRHI's UnorderedAccess) and a native wrap keeps no state between
-// command lists, so this pass announces that state for all 14 set-1 images before its dispatch and
-// moves the 9 images it binds as SRVs only back to UnorderedAccess after it. The five UAV images
-// (15-18, 23) end the list in GENERAL already; the direct pass wrote 15 and 23 before this pass on
-// the same list and the automatic barriers between the two dispatches order those writes before
-// these reads through the shared images (each pass has its own wrap objects, but the states are the
-// engine's real layouts). The next frame's compose chain re-announces UnorderedAccess for its own
-// wraps of 16-18, and the end-of-chain restore (stream 4) is what keeps the following frame's UAV
-// writes legal. The blue-noise texture is engine-owned and never changes state: the module announces
-// NonPixelShaderResource - the state its AllRayTracing-visibility Texture_SRV binding requires,
-// which maps to the same SHADER_READ_ONLY_OPTIMAL layout the engine leaves it in - on every list
-// before binding set 5. The two placeholder cubes are module-owned; the clear of the render-cubemap
-// dummy is recorded once on the first list that binds it.
+// The image-state contract: engine framebuffer images rest in VK_IMAGE_LAYOUT_GENERAL
+// (= NVRHI UnorderedAccess), so this pass announces UnorderedAccess before dispatch and restores
+// SRV-only images back to UnorderedAccess afterwards. Blue noise rests in NonPixelShaderResource
+// (Compute visibility, SHADER_READ_ONLY_OPTIMAL).
 //
 // Host contract (the skeleton wires the pass, the pass only records):
 //  - Create after RhiRtPrimaryPass and RhiRtDirectPass were created: the pass shares the primary's
@@ -257,7 +169,7 @@ public:
     // The wrap must be in (or claim) the engine's resting
     // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL and must not be used by another pass with a different
     // state: this module announces NonPixelShaderResource for it before binding set 5 on every list,
-    // which is the state an AllRayTracing visibility Texture_SRV binding requires and the NVRHI name
+    // which is the state a Compute-visibility Texture_SRV binding requires and the NVRHI name
     // of that layout. The pass holds a reference to the handle but does not own the image; calling
     // the method again with a different texture replaces the set-5 set (the replaced one goes through
     // the retire queue), and passing null clears it.
@@ -266,7 +178,7 @@ public:
     // Set 8's real content: the coordinator's `renderCubemap`/`renderCubemapEnv` pair and their
     // sampler - stream S1's RhiProceduralSkyPass objects, handed over as bare pointers (its
     // `GetCubemapTexture()`, `GetEnvironmentTexture()` and `GetCubemapSampler()`). The blob
-    // declares all four items (measured over RtQ2Indirect.rgen), so both cubes are required;
+    // declares all four items (measured over CmQ2Indirect.comp), so both cubes are required;
     // one sampler fills both sampler positions, exactly as the placeholder pair does and as the
     // engine's set does (both engine SAMPLER bindings name the same LINEAR/REPEAT sampler,
     // RenderCubemap.cpp:696-697).
@@ -320,7 +232,7 @@ public:
     // through the frame context's retire queue), the per-slot sets 0-3, the set-5 set if the
     // blue-noise texture changed, the set-8 set if the render-cubemap pair changed, the clear of the
     // placeholder cube on the first list that binds the placeholder (the real cubes skip it), then
-    // one `dispatchRays(width, halfRes ? (height + 1) / 2 : height, 1)` over the direct pass's set-6
+    // one `dispatch(ceil(width / 8), ceil((halfRes ? (height + 1) / 2 : height) / 8), 1)` over the direct pass's set-6
     // set and the primary's sets 9/10/11. The five UAV images end the list in
     // UnorderedAccess; the 9 SRV-only images are moved back there after the dispatch, so the next
     // frame's writers (and this pass's own UAVs) find the layout the engine knows.
@@ -449,16 +361,9 @@ private:
     const RhiRtPrimaryPass *primaryPass = nullptr;
     const RhiRtDirectPass *directPass = nullptr;
 
-    // The five engine blobs. 'specializedRaygenShader' is the RGenQ2Indirect module with its SpecId 0
-    // set to the game's indirectIlluminationMaxAlbedoLayers (1); it is what the pipeline uses, and it
-    // keeps the base module alive through its own reference.
+    // The indirect lighting compute shader with SpecId 0 set to indirectIlluminationMaxAlbedoLayers (1).
     nvrhi::ShaderHandle raygenShader;
     nvrhi::ShaderHandle specializedRaygenShader;
-    nvrhi::ShaderHandle missShader;
-    nvrhi::ShaderHandle shadowMissShader;
-    nvrhi::ShaderHandle closestHitShader;
-    nvrhi::ShaderHandle anyHitShader;
-    nvrhi::ShaderHandle shadowAnyHitShader;
 
     // The three layouts this module owns: set 1 (the exact 14 items above), set 5 (the blue-noise
     // array) and set 8 (the four render-cubemap items). Set 7 also needs its own bindless layout,
@@ -510,11 +415,8 @@ private:
     nvrhi::BindingSetHandle renderCubemapSet;
     bool dummyCubemapCleared = false;
 
-    // The pipeline and its table: one raygen (RGenQ2Indirect), the engine's two misses, the two
-    // engine hit groups. Both are created once; the table is uncached, so the backend bakes it per
-    // list.
-    nvrhi::rt::PipelineHandle pipeline;
-    nvrhi::rt::ShaderTableHandle shaderTable;
+    // The compute pipeline for indirect lighting (Compute + inline RayQuery).
+    nvrhi::ComputePipelineHandle pipeline;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

@@ -21,15 +21,20 @@
 
 
 
-#if defined(RAYGEN_PRIMARY_SHADER) && defined(RAYGEN_REFL_REFR_SHADER)
-    #error Only one of RAYGEN_PRIMARY_SHADER and RAYGEN_REFL_REFR_SHADER must be defined
+#if defined(RAYGEN_PRIMARY_SHADER) && defined(Q2_REFL_REFR_SHADER)
+    #error Only one of RAYGEN_PRIMARY_SHADER and Q2_REFL_REFR_SHADER must be defined
 #endif
-#if !defined(RAYGEN_PRIMARY_SHADER) && !defined(RAYGEN_REFL_REFR_SHADER) && !defined(Q2_REFL_REFR_SHADER)
-    #error RAYGEN_PRIMARY_SHADER, RAYGEN_REFL_REFR_SHADER or Q2_REFL_REFR_SHADER must be defined
+#if !defined(RAYGEN_PRIMARY_SHADER) && !defined(Q2_REFL_REFR_SHADER)
+    #error RAYGEN_PRIMARY_SHADER or Q2_REFL_REFR_SHADER must be defined
 #endif
 #ifndef MATERIAL_MAX_ALBEDO_LAYERS
     #error MATERIAL_MAX_ALBEDO_LAYERS is not defined
 #endif
+
+#define PRIMARY_COMPUTE_TILE_X 8
+#define PRIMARY_COMPUTE_TILE_Y 8
+#define REFLREFR_COMPUTE_TILE_X 4
+#define REFLREFR_COMPUTE_TILE_Y 8
 
 
 
@@ -48,9 +53,17 @@
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_NONE)
 
 #ifndef RAYGEN_PRIMARY_ENTRY_ATTR
-    #define RAYGEN_PRIMARY_ENTRY_ATTR [shader("raygeneration")]
+    #define RAYGEN_PRIMARY_ENTRY_ATTR
     #define DESC_SET_LIQUID_WAVES 13
     #define DESC_SET_OCCLUDER_DEPTH 14
+#endif
+
+#ifdef RAYGEN_PRIMARY_PROBE
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR
+#elif defined(Q2_REFL_REFR_SHADER)
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR [numthreads(REFLREFR_COMPUTE_TILE_X, REFLREFR_COMPUTE_TILE_Y, 1)]
+#else
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR [numthreads(PRIMARY_COMPUTE_TILE_X, PRIMARY_COMPUTE_TILE_Y, 1)]
 #endif
 
 #include "ShaderCommonHLSLFunc.hlsli"
@@ -65,6 +78,10 @@
 
 #if defined(DESC_SET_OCCLUDER_DEPTH)
 [[vk::binding(0, DESC_SET_OCCLUDER_DEPTH), vk::image_format("r32f")]] RWTexture2D<float> g_occluderDepth;
+#if defined(COMPUTE_SHADER_INLINE_RT)
+[[vk::binding(1, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrActiveTiles;
+[[vk::binding(2, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrIndirectArgs;
+#endif
 #endif
 
 float q2ComputePayloadHitDistance(const ShPayload pl, const float3 rayOrigin)
@@ -504,6 +521,10 @@ float3 getNormal(const float3 position, const float3 normalFromMap, const float3
     }
 }
 
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+groupshared uint g_primaryTileNeedsReflRefr;
+#endif
+
 #if defined(RAYGEN_PRIMARY_SHADER)
 float2 rtGlassPaneNormalOct(float3 normal)
 {
@@ -516,10 +537,8 @@ float2 rtGlassPaneNormalOct(float3 normal)
     return oct;
 }
 
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+bool q2ProcessPrimaryPixel(const int2 regularPix)
 {
-    const int2 regularPix = (int2)DispatchRaysIndex().xy;
     const int2 pix = getCheckerboardPix(regularPix);
     const float2 inUV = getPixelUVWithJitter(regularPix);
 
@@ -531,8 +550,9 @@ void main()
     const uint randomSeed = getRandomSeed(pix, globalUniform.frameId);
 
 
-    const ShPayload primaryPayload = tracePrimaryRay(cameraOrigin, cameraRayDir);
+    const ShPayload primaryPayload = tracePrimaryRay(cameraOrigin, cameraRayDir, regularPix);
     rayStatsAdd(RAY_STATS_CATEGORY_PRIMARY, 1);
+    framebufQ2ParticleLayer[regularPix] = (float4)0.0;
     framebufQ2GlassFilter[pix] = (float4)0.0;
     framebufQ2GlassReflection[regularPix] = (float4)0.0;
 
@@ -564,7 +584,7 @@ void main()
             framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, 1.0 + primaryPayload.glassFilter.x);
             framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
         }
-        return;
+        return false;
     }
 
 
@@ -657,338 +677,79 @@ void main()
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,
                    firstHitDepthLinear, 0.5 * length(cameraRayDir - cameraRayDirAX), firstHitDepthLinear,
                    (float3)0.0, 0.0, q2FogAccum, h.cluster);
-}
+
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    bool needsReflRefr = false;
+    if (globalUniform.reflectRefractMaxDepth > 0u)
+    {
+        if (globalUniform.reflRefrEarlyOut == 0u)
+        {
+            needsReflRefr = true;
+        }
+        else
+        {
+            const uint primaryFlags = h.geometryInstanceFlags;
+            needsReflRefr =
+                (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                                 GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0u ||
+                (isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE);
+            if (!needsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
+            {
+                const float quantizedRoughness = floor(saturate(h.roughness) * 255.0 + 0.5) / 255.0;
+                needsReflRefr = quantizedRoughness < globalUniform.minRoughness;
+            }
+        }
+    }
+    return needsReflRefr;
+#else
+    return false;
 #endif
+}
 
-
-#if defined(RAYGEN_REFL_REFR_SHADER)
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+RAYGEN_PRIMARY_COMPUTE_ATTR
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-    if (globalUniform.reflectRefractMaxDepth == 0)
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    if (groupIndex == 0u)
     {
-        return;
+        g_primaryTileNeedsReflRefr = 0u;
     }
-
-
-    const int2 regularPix = (int2)DispatchRaysIndex().xy;
-    const int2 pix = getCheckerboardPix(regularPix);
-    const float2 inUV = getPixelUVWithJitter(regularPix);
-
-    const float3 cameraRayDir = getRayDir(inUV);
-
-    if (isSkyPix(pix))
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    const int2 regularPix = int2(dispatchThreadID.xy);
+    if (regularPix.x < int(globalUniform.renderWidth) && regularPix.y < int(globalUniform.renderHeight))
     {
-        return;
+        const bool needsReflRefr = q2ProcessPrimaryPixel(regularPix);
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+        if (needsReflRefr)
+        {
+            InterlockedOr(g_primaryTileNeedsReflRefr, isRegularPixOdd(regularPix) != 0 ? 2u : 1u);
+        }
+#endif
     }
-
-
-
-    const uint4 primaryToReflRefrRaw        = framebufPrimaryToReflRefr.Load(pix);
-    const uint3 primaryToReflRefrBuf        = primaryToReflRefrRaw.rgb;
-    ShHitInfo h;
-    h.albedo                                = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
-    h.hitPosition                           = framebufSurfacePosition_Sampled.Load(int3(pix, 0)).xyz;
-    h.geometryInstanceFlags                 = primaryToReflRefrBuf.r;
-    h.portalIndex                           = primaryToReflRefrBuf.b;
-    h.normalGeom                            = texelFetchNormalGeometry(pix);
-    h.normal                                = texelFetchNormal(pix);
-    h.roughness                             = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).g;
-    const float3  motionBuf                 = framebufMotion_Sampled.Load(int3(pix, 0)).rgb;
-    float2        motionCurToPrev           = motionBuf.rg;
-    float         motionDepthLinearCurToPrev = motionBuf.b;
-    float         firstHitDepthLinear        = framebufDepthWorld_Sampled.Load(int3(pix, 0)).r;
-    float3        screenEmission            = texelFetchScreenEmisRT(getRegularPixFromCheckerboardPix(pix));
-    uint          pathEmisBlendCode         = primaryToReflRefrRaw.a;
-    float         pathEmisBestLum           = getLuminance(screenEmission);
-    float3        acidFog                   = texelFetchAcidFogRT(getRegularPixFromCheckerboardPix(pix));
-    float3        throughput                = framebufThroughput_Sampled.Load(int3(pix, 0)).rgb;
-    ShPayload currentPayload;
-    currentPayload.instIdAndIndex           = primaryToReflRefrBuf.g;
-
-    float4 q2FogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
-
-
-
-    RayCone rayCone;
-    rayCone.width = 0;
-    rayCone.spreadAngle = globalUniform.cameraRayConeSpreadAngle;
-
-    float fullPathLength = firstHitDepthLinear;
-    float q2LastSegmentLen = 0.0;
-    float3 prevHitPosition = h.hitPosition;
-    float3 lastSegmentEntryThroughput = throughput;
-    bool wasSplit = false;
-    bool wasPortal = false;
-    float3 virtualPos = h.hitPosition;
-    float3x3 virtualMotionBasis = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
-    float3 virtualPosOffsetCurToPrev = (float3)0.0;
-    float3 surfDeltaCurToPrev = (float3)0.0;
-    float3 rayDir = cameraRayDir;
-    uint currentRayMedia = globalUniform.cameraMediaType;
-    bool hitInfoWasOverwritten = false;
-
-    const uint rawCustomIdx = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
-    const uint directDynamicFlag =
-        ((rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
-    const uint movableCustomFlag =
-        ((h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
-    h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | movableCustomFlag;
-
-    propagateRayCone(rayCone, firstHitDepthLinear);
-
-
-
-    for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u && g_primaryTileNeedsReflRefr != 0u)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
-
-
-        bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
-
-
-        uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
-
-        bool isPortal = isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
-        bool toRefract = isRefractFromFlags(h.geometryInstanceFlags);
-        bool toReflect = isReflectFromFlags( h.geometryInstanceFlags ) &&
-                         h.roughness < globalUniform.minRoughness;
-
-
-        if (!toReflect && !toRefract && !isPortal)
+        if ((g_primaryTileNeedsReflRefr & 1u) != 0u)
         {
-            break;
+            uint slot = 0u;
+            InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+            g_reflRefrActiveTiles[slot] = (groupID.x & 0x7FFFu) | ((groupID.y & 0x7FFFu) << 15u);
         }
-
-
-        const float curIndexOfRefraction = getIndexOfRefraction(currentRayMedia);
-        const float newIndexOfRefraction = getIndexOfRefraction(newRayMedia);
-
-        const float3 normal = getNormal(
-            h.hitPosition,
-            h.normal,
-            h.normalGeom,
-            rayCone,
-            rayDir,
-            !isPortal && ( newRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_WATER ||
-                           newRayMedia == MEDIA_TYPE_ACID || currentRayMedia == MEDIA_TYPE_ACID ),
-            wasPortal );
-
-
-        bool delaySplitOnNextTime = false;
-
-        if ((h.geometryInstanceFlags & GEOM_INST_FLAG_NO_MEDIA_CHANGE) != 0)
+        if ((g_primaryTileNeedsReflRefr & 2u) != 0u)
         {
-            throughput *= getMediaTransmittance(newRayMedia, 1.0);
-            newRayMedia = currentRayMedia;
-
-            delaySplitOnNextTime = (globalUniform.noBackfaceReflForNoMediaChange != 0) && isBackface(h.normalGeom, rayDir);
+            uint slot = 0u;
+            InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+            g_reflRefrActiveTiles[slot] =
+                (groupID.x & 0x7FFFu) | ((groupID.y & 0x7FFFu) << 15u) | (1u << 30u);
         }
-
-
-
-        const float3 inDir = rayDir;
-        const float3 orientedGeomN = isBackface(h.normalGeom, inDir) ? -h.normalGeom : h.normalGeom;
-        float3 rayOrigin = h.hitPosition;
-        bool doSplit = !wasSplit;
-        bool doRefraction;
-        float3 refractionDir;
-        float F;
-        float3x3 portalInLookAt = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
-        float3x3 portalOutLookAt = portalInLookAt;
-
-        if (delaySplitOnNextTime)
-        {
-            doSplit = false;
-            toRefract = true;
-            isPixOdd = true;
-        }
-
-        if (toRefract && calcRefractionDirection(curIndexOfRefraction, newIndexOfRefraction, rayDir, normal, refractionDir))
-        {
-            doRefraction = isPixOdd;
-            F = getFresnelSchlick(curIndexOfRefraction, newIndexOfRefraction, -rayDir, normal);
-        }
-        else
-        {
-            doRefraction = false;
-            doSplit = false;
-            F = 1.0;
-        }
-
-        if (doRefraction)
-        {
-            rayDir = refractionDir;
-            throughput *= (1 - F);
-
-            currentRayMedia = newRayMedia;
-        }
-        else if (isPortal)
-        {
-            const ShPortalInstance portal = portalInstances.g_portals[h.portalIndex];
-
-            const float3 inCenter = portal.inPosition.xyz;
-            const float3 inWorldOffset = h.hitPosition - inCenter;
-
-            float3x3 inLookAt = lookAt(getPortalNormal(normal, inWorldOffset), globalUniform.worldUpVector.xyz);
-
-            const float3 outCenter = portal.outPosition.xyz;
-            const float3x3 outLookAt = lookAt(portal.outDirection.xyz,
-                                              portal.outUp.xyz);
-
-            portalInLookAt = inLookAt;
-            portalOutLookAt = outLookAt;
-
-            rayDir = mul(outLookAt, mul(transpose(inLookAt), rayDir));
-
-            const float2 localOffset = float2(dot(inWorldOffset, getColumn(inLookAt, 0)),
-                                              dot(inWorldOffset, getColumn(inLookAt, 1)));
-
-            rayOrigin = outCenter + localOffset.x * getColumn(outLookAt, 0) + localOffset.y * getColumn(outLookAt, 1);
-
-            wasPortal = true;
-        }
-        else
-        {
-            rayDir = reflect(rayDir, normal);
-            throughput *= F;
-        }
-
-        if (!doRefraction && !isPortal)
-        {
-            if (i == 0)
-            {
-                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex);
-            }
-            if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
-            {
-                const float3 planeShift = (2.0 * dot(surfDeltaCurToPrev, orientedGeomN)) * orientedGeomN;
-                virtualPosOffsetCurToPrev += mul(virtualMotionBasis, planeShift);
-            }
-            const float3 diffDir = inDir - rayDir;
-            const float3 reflectN = (dot(diffDir, diffDir) > 1e-6) ? normalize(diffDir) : orientedGeomN;
-            virtualMotionBasis = mul(virtualMotionBasis, makeHouseholderReflection(reflectN));
-        }
-        else if (isPortal)
-        {
-            virtualMotionBasis = mul(virtualMotionBasis, mul(portalInLookAt, transpose(portalOutLookAt)));
-        }
-
-        if (doSplit)
-        {
-            throughput *= 2;
-            wasSplit = true;
-        }
-
-
-        if ((h.geometryInstanceFlags & GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT) != 0)
-        {
-            throughput *= h.albedo;
-        }
-        else if ((h.geometryInstanceFlags & GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD) != 0)
-        {
-            throughput += h.albedo;
-        }
-
-
-        currentPayload = traceReflectionRefractionRay(rayOrigin, rayDir, instIndex, h.geometryInstanceFlags, doRefraction);
-        rayStatsMark(RAY_STATS_CATEGORY_REFLECTION_REFRACTION);
-
-
-        if (!doesPayloadContainHitInfo(currentPayload))
-        {
-            throughput *= getMediaTransmittance(currentRayMedia, pow(abs(dot(rayDir, globalUniform.worldUpVector.xyz)), -3));
-
-            uint4 q2SegFog1, q2SegFog2;
-            q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
-            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
-
-            storeSky(pix, rayDir, true, throughput, wasSplit, cameraRayDir, q2FogAccum, true, currentRayMedia);
-            return;
-        }
-
-        float rayLen;
-        float emis;
-        uint emisBlendCode;
-        float3 hitDeltaCurToPrev = (float3)0.0;
-
-        h = getHitInfoWithRayCone_ReflectionRefraction(
-            currentPayload, rayCone,
-            rayOrigin, rayDir, cameraRayDir,
-            virtualMotionBasis,
-            virtualPosOffsetCurToPrev,
-            virtualPos,
-            hitDeltaCurToPrev,
-            rayLen,
-            motionCurToPrev, motionDepthLinearCurToPrev,
-            emis,
-            emisBlendCode,
-            0.0f
-        );
-        surfDeltaCurToPrev = hitDeltaCurToPrev;
-        {
-            const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
-            float3 stainEmis;
-            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
-            h.vertexEmission += stainEmis;
-            float3 decalEmis;
-            applyTracedDecals(h.hitPosition, h.instCustomIndex, h.geometryInstanceFlags, stainLod * 0.5, h.albedo, decalEmis);
-            h.vertexEmission = max(h.vertexEmission, decalEmis);
-        }
-
-        uint4 q2SegFog1, q2SegFog2;
-        q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
-        q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, rayLen));
-
-        hitInfoWasOverwritten = true;
-        lastSegmentEntryThroughput = throughput;
-        throughput *= getMediaTransmittance(currentRayMedia, rayLen);
-        propagateRayCone(rayCone, rayLen);
-        fullPathLength += rayLen;
-        q2LastSegmentLen = rayLen;
-        prevHitPosition = h.hitPosition;
-        const float3 segEmission = (h.albedo * emis + h.vertexEmission) * throughput;
-        screenEmission += segEmission;
-        const float segEmisLum = getLuminance(segEmission);
-        if (emisBlendCode != 0u && (pathEmisBlendCode == 0u || segEmisLum >= pathEmisBestLum))
-        {
-            pathEmisBlendCode = emisBlendCode;
-            pathEmisBestLum = max(pathEmisBestLum, segEmisLum);
-        }
-        acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
-
-
-    if (!hitInfoWasOverwritten)
-    {
-        return;
-    }
-
-
-    framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    imageStoreScreenEmisRT(
-        getRegularPixFromCheckerboardPix(pix),
-        max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
-    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
-    imageStoreNormal(                       pix, h.normal);
-    imageStoreNormalGeometry(               pix, h.normalGeom);
-    framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
-    framebufDepthWorld[pix]                 = (float4)fullPathLength;
-    framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0);
-    framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
-    framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
-    framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufPrimaryToReflRefr[pix]          = uint4(primaryToReflRefrBuf, pathEmisBlendCode);
-    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
-
-    const float q2HalfConeAngle = framebufQ2BounceThroughput_Sampled.Load(int3(pix, 0)).w;
-    storeQ2GBuffer(pix, h.albedo, 1.0, (float2)0.0, (float3)1.0, h.subsurface, h.metallic, h.roughness,
-                   -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
-                   (float3)0.0, 0.0, q2FogAccum, h.cluster);
-    framebufQ2GodRaysThroughputDist[pix]    = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+#endif
 }
 #endif
+
+
 
 
 #if defined(Q2_REFL_REFR_SHADER)
@@ -1011,15 +772,27 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
     compositeGlassPaint(cbPix, surfaceOverlay);
 }
 
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+RAYGEN_PRIMARY_COMPUTE_ATTR
+void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 {
     if (globalUniform.reflectRefractMaxDepth == 0)
     {
         return;
     }
 
-    const int2 pix = (int2)DispatchRaysIndex().xy;
+    const uint packedTile = g_reflRefrActiveTiles[groupID.x];
+    const uint tileX = packedTile & 0x7FFFu;
+    const uint tileY = (packedTile >> 15u) & 0x7FFFu;
+    const uint isOddHalf = (packedTile >> 30u) & 1u;
+    const int sep = getCheckerboardSeparatorX();
+    const int xInHalf = int(tileX) * REFLREFR_COMPUTE_TILE_X + int(groupThreadID.x);
+    const int halfWidth = (isOddHalf != 0u) ? (int(globalUniform.renderWidth) - sep) : sep;
+    if (xInHalf >= halfWidth)
+    {
+        return;
+    }
+    const int2 pix = int2(int(isOddHalf) * sep + xInHalf,
+                          int(tileY) * REFLREFR_COMPUTE_TILE_Y + int(groupThreadID.y));
     const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
     if (regularPix.x < 0 || regularPix.y < 0 ||
         regularPix.x >= int(globalUniform.renderWidth) ||

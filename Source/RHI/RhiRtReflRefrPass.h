@@ -42,127 +42,34 @@ class RhiFrameContext;
 class RhiTextureTable;
 }
 
-// The RHI module of the renderer's reflect/refract ray-tracing pass: the engine's Q2
-// reflection/refraction raygen `RGenQ2ReflRefr` (`RtQ2ReflectRefract.rgen.spv`) with the engine's
-// default miss and the two engine hit groups, dispatched over the RHI acceleration structures into
-// the G-buffer images the raygen overwrites for the surfaces that reflect or refract. It is stream
-// 2 of the A5.3 cut of the refactor plan, the A5b reconnaissance (a5b_volumetric_recon.md) §3. The
-// legacy twin of the family, `RtRaygenReflRefr.rgen.spv` (the engine's SBT index 1), is NOT
-// ported: it has no dispatch site anywhere in the tree (a3/a4 reconnaissance), its set 1 is a
-// different 36-item shape and its set 8 a different two-item one, so it could not share this
-// pipeline anyway.
+// The RHI module of the renderer's reflection/refraction compute pass (`CmReflRefr.comp.spv`,
+// Compute + inline `VK_KHR_ray_query`). Dispatched indirectly over the active 8x8 tiles collected
+// by `RhiRtPrimaryPass` (`dispatchIndirect` via `GetReflRefrIndirectArgsBuffer`), overwriting the
+// G-buffer images for surfaces that reflect or refract.
 //
-// The legacy call site this module replaces is
-// `PathTracer::TraceQ2ReflectionRefractionRays` (PathTracer.cpp:131-155): the engine barriers the
-// twelve images the raygen touches (its `BarrierMultiple` list includes ALBEDO, NORMAL,
-// NORMAL_GEOMETRY, METALLIC_ROUGHNESS, DEPTH_WORLD, DEPTH_NDC, MOTION, SURFACE_POSITION,
-// VISIBILITY_BUFFER, VIEW_DIRECTION, THROUGHPUT and PRIMARY_TO_REFL_REFR) and then
-// `TraceRays(cmd, SBT_INDEX_RAYGEN_Q2_REFL_REFR, width, height)`, one ray per pixel at the full
-// render resolution. The host gate is `VulkanDevice.cpp:1011-1014`: the dispatch happens exactly
-// when `globalUniform.reflectRefractMaxDepth > 0` (the game's `rt_reflrefr_depth`, default 2,
-// clamped to 8, VulkanDevice.cpp:437). In the legacy frame the call sits between the god-rays
-// input trace and the reflected-segment god-rays trace (VulkanDevice.cpp:901 -> :908-1028 -> :1011
-// -> :1018-1028), i.e. after the primary and the shadow-map/god-rays pair; the RHI frame's matching
-// slot is after `RhiRtPrimaryPass::Render` and the input side of the god rays, before their
-// reflected-segment dispatch (the current A5.2 module bundles trace(0) [+ trace(1)] + filter into
-// one Render, so the coordinator has to order or split that call around this pass: the reflected
-// god rays consume the Q2GodRaysThroughputDist/negative-depth marks this raygen writes) and before
-// the compose chain's gradient reproject (NvrhiFrameSkeleton.cpp's traced branch), because the
-// reproject also reads the images this pass overwrites for reflection pixels. The module records
-// only the dispatch; the ordering and the gate belong to the coordinator.
+// The host gate is `globalUniform.reflectRefractMaxDepth > 0`. In the frame order this runs after
+// `RhiRtPrimaryPass::Render` and the input side of god rays, before their reflected-segment trace
+// and before gradient reproject.
 //
-// The raygen's interface (measured with `spirv-dis` over `renderer/Build/RtQ2ReflectRefract.rgen.spv`;
-// the set 1 numbers below are the POST-FIX shape stream S1's storage-image reads leave - see the
-// interface assumption section):
-//   set 0  TLAS                - the slot's rt::IAccelStruct from RhiAccelStructs::GetTopLevel,
-//                                raw binding 0;
-//   set 1  framebuffers        - **24 items after S1's fix**: the 23 storage images the raygen
-//                                writes and reads and the one sampled image it only reads. The
-//                                UAVs are at raw bindings 0 (framebufAlbedo), 2 (IsSky), 3 (Normal),
-//                                5 (NormalGeometry), 7 (MetallicRoughness), 9 (DepthWorld), 12
-//                                (DepthNdc), 13 (Motion), 19 (SurfacePosition), 21
-//                                (VisibilityBuffer), 23 (ViewDirection), 26 (Throughput), 59
-//                                (AcidFogRT), 61 (ScreenEmisRT), 81 (Q2ViewDepth), 83
-//                                (Q2BaseColor), 85 (Q2Metallic), 87 (Q2BounceThroughput), 88
-//                                (Q2Transparent), 89 (Q2GodRaysThroughputDist), 90 (Q2FogAccum),
-//                                121 (Q2RngSeed) and 123 (Q2Cluster); the only SRV is raw 149
-//                                (framebufPrimaryToReflRefr_Sampled, image 25). The pre-fix blob had
-//                                39 items: the fifteen same-image SRV/UAV pairs (images 0, 2, 3, 5,
-//                                7, 9, 13, 19, 26, 59, 61, 83, 87, 88, 90) were removed by S1's fix,
-//                                which reads those images through their storage views
-//                                (`framebufX.Load`), and DXC dead-strips the now-unused sampled
-//                                resources. Image 25 has no UAV in the blob (SRV-only, safe);
-//   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
-//   set 3  vertex data         - bindings 0-4 only in the blob (the alpha-tested any-hit's
-//                                triangle fetches: static/dynamic vertices, indices and the
-//                                geometry records). The pipeline still declares the primary's
-//                                seven-item layout and this module builds its own seven-item set
-//                                over that layout handle: NVRHI refuses a set that leaves any item
-//                                of its layout unfilled (validation-device.cpp:1855-1871), so a
-//                                five-item set-3 layout of its own would be the only alternative -
-//                                the shared layout is the cheaper, established shape;
-//   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 5  (random)            - empty: the blob declares no set 5 (unlike the indirect raygen);
-//   set 6  (light sources)     - empty: the blob declares no set 6 (the reflect/refract segments
-//                                do not trace the ambient/light loop, they recurse through
-//                                `traceReflectionRefractionRay` only);
-//   set 7  cubemaps            - the `globalCubemaps[]` bindless array and its sampler, raw
-//                                bindings 0/1. The primary's and the indirect's cubemap layouts are
-//                                private and have no accessors, so this module owns a third bindless
-//                                layout, filled with a 1x1 dummy cube in every slot exactly like the
-//                                siblings' placeholders (RhiRtPrimaryPass.cpp:435-493,
-//                                RhiRtIndirectPass.cpp:431-495);
-//   set 8  render cubemap      - FOUR items, unlike the primary's two: `renderCubemap` at raw 0,
-//                                `renderCubemapEnv` at raw 1 and their samplers at raw 2/3
-//                                (BINDING_RENDER_CUBEMAP*), the same shape the indirect module owns.
-//                                SetRenderCubemaps replaces the placeholder pair with the
-//                                procedural-sky module's real cubes;
-//   set 9  portal instances    - `ConstantBuffer<PortalInstances_BT> portalInstances` at raw
-//                                binding 0 (RaygenCommon.hlsli:149-160): one module-owned one-item
-//                                layout and a per-slot set over it. The buffer is the engine's
-//                                PortalList device-local array (63 x 64 B `ShPortalInstance`,
-//                                ShaderCommonC.h:435-441; PortalList.cpp:40) that the coordinator
-//                                wraps and fills per frame (the host contract below);
-//   set 10 (volumetric)        - empty: no RT shader declares set 10 (a5b §1.3);
-//   set 11 ray stats           - the primary's RHI-owned RWStructuredBuffer<RtRayStats> stand-in,
-//                                raw binding 0.
+// Descriptor sets follow the shared compute-RT set order:
+//   set 0  TLAS                - the slot's rt::IAccelStruct from RhiAccelStructs::GetTopLevel;
+//   set 1  framebuffers        - module-owned set-1 layout (UAVs + sampled SRVs);
+//   set 2  global uniform      - own per-slot set over primaryPass's uniformLayout;
+//   set 3  vertex data         - own per-slot set over primaryPass's 7-item vertexDataLayout;
+//   set 4  textures            - the shared texture table (RhiTextureTable);
+//   set 5  particles           - particle proxy / smoke / GPU particle bindings;
+//   set 6  light sources       - read-only light set (LightSetConsumer::ReflRefr);
+//   set 7  cubemaps            - bindless placeholder cubemap array;
+//   set 8  render cubemap      - visible + env cubemaps and samplers (4 items);
+//   set 9  portal instances    - ConstantBuffer<PortalInstances_BT>;
+//   set 10 tonemapping         - tonemapping params;
+//   set 11 ray stats           - primaryPass's ray-stats set;
+//   set 12 surface stains      - surface stain binding;
+//   set 13 liquid waves        - liquid wave binding;
+//   set 14 occluder / tiles    - occluder depth UAV + active-tile list + indirect args buffer.
 //
-// The raygen has exactly one specialization constant, `maxAlbedoLayerCount` (SpecId 0, uint, the
-// SPIR-V default 0; RaygenPrimary.hlsli's reflrefr entry points), which the engine passes as
-// `primaryRaysMaxAlbedoLayers` (RayTracingPipeline.cpp:96-98, i.e. the primary family's value) and
-// the game sets to 2 (gl_vidsdl.c:1458). The pipeline therefore uses an
-// `createShaderSpecialization` with UInt32(0, 2) - leaving the blob's default 0 compiles quietly
-// but changes the multi-layer material evaluation, so the value must be set explicitly. The blob's
-// own interface names `g_payload` (ShPayload = 16 B) and `HitAttributes` = 8 B; the pipeline keeps
-// the engine's per-pipeline 16 B / 8 B / recursion-depth-2 limits (RayTracingPipeline.cpp:203).
-//
-// Why this pass needs its own pipeline and shader table: the pinned NVRHI refuses a binding set
-// that leaves any item of its layout unfilled (validation-device.cpp:1855-1871) and the backend
-// accepts a state's set only when it was created over the very layout handle the pipeline declared
-// (validation-commandlist.cpp:509-520), so the primary's 26-UAV set 1, the direct pass's 12-item
-// one and the indirect pass's 14-item one cannot express this raygen's 23+1 items, and this
-// raygen's four-item set 8 / declared set 9 differ from all three. The layouts the pipelines *can*
-// share have to be the same layout handles, not equal copies; this module therefore builds its own
-// sets 0/2/3/11 over the primary pass's TLAS, uniform, vertex-data and ray-stats layouts, uses the
-// primary's empty layout and empty set at the 5/6/10 holes, the shared texture table at 4, and
-// owns only four layouts: the exact 24-item set 1, the one-item set 9, the set-7 bindless
-// placeholder and the four-item set 8.
-//
-// The shader-binding table: one raygen, `RtMiss` at miss index 0, the fully-opaque hit group at
-// offset 0 and the alpha-tested one at offset 1 - the engine's SBT indices for the two hit groups.
-// There is NO shadow miss: the raygen has no shadow rays (measured: one `OpTraceRayKHR`, miss
-// index 0, the reflective/refractive ray of `traceReflectionRefractionRay`,
-// RaygenCommon.hlsli:306-329), so `RtMissShadowCheck` is neither loaded nor tabled and miss index 1
-// is never addressed. The alpha-tested any-hit does run for reflective hits (`RtAlphaTest.rahit`
-// reads the warped UV and sets 2/3/4). NVRHI has one raygen per table, so this module owns its own
-// uncached table; the engine's raygen index for this shader (SBT_INDEX_RAYGEN_Q2_REFL_REFR = 3) has
-// no NVRHI counterpart.
-//
-// The dispatch (a5b §3.3): `dispatchRays(width, height, 1)`, one ray per pixel over the full render
-// resolution; the raygen maps `DispatchRaysIndex` to the checkerboard itself and early-outs on
-// `isSkyPix`, `reflectRefractMaxDepth == 0` and `reflRefrEarlyOut`, so no host-side gating exists
-// inside this module - the coordinator calls Render only while `reflectRefractMaxDepth > 0`
-// (VulkanDevice.cpp:1011-1014).
+// Specialization constant `maxAlbedoLayerCount` (SpecId 0) is set to `primaryRaysMaxAlbedoLayers`
+// (2) via `createShaderSpecialization`.
 //
 // The image-state contract (a5b §6 risks 4/6): the engine leaves every framebuffer image in
 // VK_IMAGE_LAYOUT_GENERAL (= NVRHI's UnorderedAccess) and a native wrap keeps no state between
@@ -278,7 +185,7 @@ public:
     // Set 8's real content: the coordinator's `renderCubemap`/`renderCubemapEnv` pair and their
     // sampler - stream S1's RhiProceduralSkyPass objects, handed over as bare pointers (its
     // `GetCubemapTexture()`, `GetEnvironmentTexture()` and `GetCubemapSampler()`). The blob
-    // declares all four items (measured over RtQ2ReflectRefract.rgen), so both cubes are required;
+    // declares all four items (measured over CmReflRefr.comp), so both cubes are required;
     // one sampler fills both sampler positions, exactly as the placeholder pair and the engine's
     // set do (both engine SAMPLER bindings name the same LINEAR/REPEAT sampler,
     // RenderCubemap.cpp:696-697).
@@ -343,7 +250,7 @@ public:
     // engine re-created an image or the size changed; the replaced wraps and the sets over them go
     // through the frame context's retire queue), the per-slot sets 0-3 and 9, the set-8 set if the
     // render-cubemap pair changed, the clear of the placeholder cube on the first list that binds
-    // the placeholder (the real cubes skip it), then one `dispatchRays(width, height, 1)`.
+    // the placeholder (the real cubes skip it), then one `dispatchIndirect(0u)`.
     //
     // The image state contract, spelled out on the class: UnorderedAccess is announced for all 24
     // images before the first binding, and after the dispatch exactly image 25 - the only SRV-only
@@ -461,9 +368,9 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
-    bool BuildRtPipelineAndTable(nvrhi::IShader *pRaygen,
-                                 nvrhi::rt::PipelineHandle &outPipeline,
-                                 nvrhi::rt::ShaderTableHandle &outTable);
+    bool BuildComputePipeline(nvrhi::IShader *pShader,
+                              const char *pName,
+                              nvrhi::ComputePipelineHandle &outPipeline);
     bool CreateRtPipeline();
 
     bool ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
@@ -532,16 +439,10 @@ private:
     rhi::RhiTextureTable *textureTable = nullptr;
     const RhiRtPrimaryPass *primaryPass = nullptr;
 
-    // The four engine blobs. 'specializedRaygenShader' is the RGenQ2ReflRefr module with its
-    // SpecId 0 set to the game's primaryRaysMaxAlbedoLayers (2); it is what the pipeline uses, and
-    // it keeps the base module alive through its own reference. There is no shadow-miss shader: the
-    // raygen traces no shadow rays.
+    // The reflect/refraction compute shader with SpecId 0 set to primaryRaysMaxAlbedoLayers (2).
     nvrhi::ShaderHandle raygenShader;
     nvrhi::ShaderHandle specializedRaygenShader;
     nvrhi::ShaderHandle specializedRaygenNoParticlesShader;
-    nvrhi::ShaderHandle missShader;
-    nvrhi::ShaderHandle closestHitShader;
-    nvrhi::ShaderHandle anyHitShader;
 
     // The four layouts this module owns: set 1 (the exact 24 items above), set 9 (the one portal
     // constant buffer), set 7 (a bindless cube table like the siblings' placeholder) and set 8
@@ -603,13 +504,10 @@ private:
     nvrhi::BindingSetHandle renderCubemapSet;
     bool dummyCubemapCleared = false;
 
-    // The pipeline and its table: one raygen (RGenQ2ReflRefr), the engine's default miss and the
-    // two engine hit groups. Both are created once; the table is uncached, so the backend bakes it
-    // per list.
-    nvrhi::rt::PipelineHandle pipeline;
-    nvrhi::rt::ShaderTableHandle shaderTable;
-    nvrhi::rt::PipelineHandle pipelineNoParticles;
-    nvrhi::rt::ShaderTableHandle shaderTableNoParticles;
+    // Specialized compute pipelines for reflection/refraction (Compute + inline RayQuery):
+    // with and without particle/smoke proxy tracing.
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::ComputePipelineHandle pipelineNoParticles;
     bool particlesAndSmokeActive = true;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).

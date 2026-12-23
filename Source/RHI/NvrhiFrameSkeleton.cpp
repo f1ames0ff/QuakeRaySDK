@@ -3556,7 +3556,7 @@ bool NvrhiFrameSkeleton::RecordParallelBridgeAndPrepass(uint32_t frameIndex,
     PrepareParallelGiAndShadowState(cmdBridge, frameIndex, sky, state);
     if (rtPrimaryPass != nullptr && rtPrimaryPass->IsCreated())
     {
-        rtPrimaryPass->PrepareOccluderDepthTarget(frameIndex, sky.width, sky.height);
+        rtPrimaryPass->PrepareOccluderDepthTarget(frameIndex, sky.width, sky.height, cmdBridge);
     }
 
     state.useAsyncCompute =

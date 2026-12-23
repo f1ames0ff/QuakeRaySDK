@@ -169,6 +169,8 @@
 // This file has to be edited together with its other half. Measured with spirv-dis on
 // Build/RaygenPrimary.probe.rgen.{glsl,hlsl}.spv, both halves additionally through spirv-opt -O.
 
+#define COMPUTE_SHADER_INLINE_RT 1
+#define RAYGEN_PRIMARY_PROBE 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 1
 
 #define RAYGEN_PRIMARY_ENTRY_ATTR
@@ -244,12 +246,12 @@
 // :1045 inputs
 #define PROBE_REFR_POSITION float3(0.5, -0.25, 1.5)
 
-[shader("raygeneration")]
+[numthreads(1, 1, 1)]
 void main()
 {
-    // The pinned entry point, instantiated from here: the whole primary raygen body is reachable in
-    // the module on both halves.
-    raygenPrimaryPrimaryMain();
+    // The pinned entry point, instantiated from here: the whole primary compute body is reachable in
+    // the module.
+    raygenPrimaryPrimaryMain(uint3(0, 0, 0), uint3(0, 0, 0), 0u);
 
     float v = 0.0;
 

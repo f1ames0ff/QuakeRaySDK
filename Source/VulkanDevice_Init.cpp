@@ -1390,12 +1390,6 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         vkEnumerateDeviceExtensionProperties(physDevice->Get(), nullptr, &supportedExtensionsCount, supportedDeviceExtensions.data());
     }
 
-    const bool rayQuerySupported = std::any_of(supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
-        [](const VkExtensionProperties& ext)
-        {
-            return !std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
-        });
-
     const bool presentId2ExtensionSupported = std::any_of(supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
         [](const VkExtensionProperties& ext)
         {
@@ -1457,16 +1451,11 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = {};
     rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     rayQueryFeatures.pNext = &storage16;
-    rayQueryFeatures.rayQuery = rayQuerySupported ? 1 : 0;
-
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipelineFeatures = {};
-    rtPipelineFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-    rtPipelineFeatures.pNext = rayQuerySupported ? static_cast<void *>(&rayQueryFeatures) : static_cast<void *>(&storage16);
-    rtPipelineFeatures.rayTracingPipeline = 1;
+    rayQueryFeatures.rayQuery = 1;
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures = {};
     asFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-    asFeatures.pNext = &rtPipelineFeatures;
+    asFeatures.pNext = &rayQueryFeatures;
     asFeatures.accelerationStructure = 1;
 
     VkPhysicalDeviceFeatures2 physicalDeviceFeatures2 = {};
@@ -1490,9 +1479,8 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     std::vector<const char *> deviceExtensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
-        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
         VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
         VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
@@ -1515,11 +1503,6 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         }
 
         deviceExtensions.push_back(n);
-    }
-
-    if (rayQuerySupported)
-    {
-        deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     }
 
     if (presentWait2Supported)
