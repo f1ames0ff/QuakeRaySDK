@@ -13224,6 +13224,902 @@ bool TestCastAreaLightDisablesNestedDtalSettings()
            CheckUncheckedIsLightYamlDropsLightKeys(params);
 }
 
+struct DynamicTestMesh
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+};
+
+struct DynamicTestRect
+{
+    float origin[3] = {};
+    float uAxis[3] = { 1.0f, 0.0f, 0.0f };
+    float vAxis[3] = { 0.0f, 1.0f, 0.0f };
+    float lenU = 1.0f;
+    float lenV = 1.0f;
+    float uvMin[2] = { 0.0f, 0.0f };
+    float uvMax[2] = { 1.0f, 1.0f };
+    bool uvFlipU = false;
+    bool sharedVerts = true;
+};
+
+uint32_t AddDynamicTestVertex(DynamicTestMesh &mesh, const float pos[3], const float uv[2],
+                              const float normal[3])
+{
+    QrVertex v = {};
+    std::copy_n(pos, 3, v.position);
+    std::copy_n(uv, 2, v.texCoord);
+    std::copy_n(normal, 3, v.normal);
+    const uint32_t idx = uint32_t(mesh.verts.size());
+    mesh.verts.push_back(v);
+    return idx;
+}
+
+void AppendDynamicTestRect(DynamicTestMesh &mesh, const DynamicTestRect &rect)
+{
+    const float normal[3] = {
+        rect.uAxis[1] * rect.vAxis[2] - rect.uAxis[2] * rect.vAxis[1],
+        rect.uAxis[2] * rect.vAxis[0] - rect.uAxis[0] * rect.vAxis[2],
+        rect.uAxis[0] * rect.vAxis[1] - rect.uAxis[1] * rect.vAxis[0],
+    };
+    const float uv0[2] = { rect.uvFlipU ? rect.uvMax[0] : rect.uvMin[0], rect.uvMin[1] };
+    const float uv1[2] = { rect.uvFlipU ? rect.uvMin[0] : rect.uvMax[0], rect.uvMin[1] };
+    const float uv2[2] = { rect.uvFlipU ? rect.uvMin[0] : rect.uvMax[0], rect.uvMax[1] };
+    const float uv3[2] = { rect.uvFlipU ? rect.uvMax[0] : rect.uvMin[0], rect.uvMax[1] };
+    float p[4][3] = {};
+    const float cornerU[4] = { 0.0f, rect.lenU, rect.lenU, 0.0f };
+    const float cornerV[4] = { 0.0f, 0.0f, rect.lenV, rect.lenV };
+    for (int c = 0; c < 4; c++)
+    {
+        for (int a = 0; a < 3; a++)
+        {
+            p[c][a] = rect.origin[a] + cornerU[c] * rect.uAxis[a] + cornerV[c] * rect.vAxis[a];
+        }
+    }
+    const float *uvs[4] = { uv0, uv1, uv2, uv3 };
+    if (rect.sharedVerts)
+    {
+        const uint32_t base = uint32_t(mesh.verts.size());
+        for (int c = 0; c < 4; c++)
+        {
+            AddDynamicTestVertex(mesh, p[c], uvs[c], normal);
+        }
+        mesh.indices.insert(mesh.indices.end(),
+                            { base, base + 1u, base + 2u, base, base + 2u, base + 3u });
+        return;
+    }
+    const int tris[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+    for (int t = 0; t < 2; t++)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            const int c = tris[t][k];
+            const uint32_t idx = AddDynamicTestVertex(mesh, p[c], uvs[c], normal);
+            mesh.indices.push_back(idx);
+        }
+    }
+}
+
+void AppendDynamicTestTri(DynamicTestMesh &mesh, const float p0[3], const float p1[3],
+                          const float p2[3], const float uv0[2], const float uv1[2],
+                          const float uv2[2], const float normal[3])
+{
+    const uint32_t i0 = AddDynamicTestVertex(mesh, p0, uv0, normal);
+    const uint32_t i1 = AddDynamicTestVertex(mesh, p1, uv1, normal);
+    const uint32_t i2 = AddDynamicTestVertex(mesh, p2, uv2, normal);
+    mesh.indices.insert(mesh.indices.end(), { i0, i1, i2 });
+}
+
+float MergedLightWorldArea(const QrTexturedAreaLightUploadInfo &info)
+{
+    if (info.numVerts != 4)
+    {
+        return 0.0f;
+    }
+    float p[4][3] = {};
+    for (int k = 0; k < 4; k++)
+    {
+        const float u = info.uvVerts[k].data[0];
+        const float v = info.uvVerts[k].data[1];
+        for (int a = 0; a < 3; a++)
+        {
+            p[k][a] = info.C.data[a] + info.A.data[a] * u + info.B.data[a] * v;
+        }
+    }
+    const float e1[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] };
+    const float e2[3] = { p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2] };
+    const float cross[3] = {
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    };
+    return std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+}
+
+float SumDtalAreas(const std::vector<EditorEmissiveLight> &lights)
+{
+    float sum = 0.0f;
+    for (const EditorEmissiveLight &light : lights)
+    {
+        sum += light.info.area;
+    }
+    return sum;
+}
+
+struct DynamicTestUvBounds
+{
+    float uMin = 1.0e9f;
+    float uMax = -1.0e9f;
+    float vMin = 1.0e9f;
+    float vMax = -1.0e9f;
+};
+
+DynamicTestUvBounds ComputeDynamicUvBounds(const QrTexturedAreaLightUploadInfo &info)
+{
+    DynamicTestUvBounds bounds;
+    for (int k = 0; k < info.numVerts; k++)
+    {
+        const float u = info.uvVerts[k].data[0];
+        const float v = info.uvVerts[k].data[1];
+        bounds.uMin = std::min(bounds.uMin, u);
+        bounds.uMax = std::max(bounds.uMax, u);
+        bounds.vMin = std::min(bounds.vMin, v);
+        bounds.vMax = std::max(bounds.vMax, v);
+    }
+    return bounds;
+}
+
+struct DynamicTestWorldBounds
+{
+    float xMin = 1.0e9f;
+    float xMax = -1.0e9f;
+    float yMin = 1.0e9f;
+    float yMax = -1.0e9f;
+};
+
+DynamicTestWorldBounds ComputeDynamicWorldBounds(const QrTexturedAreaLightUploadInfo &info)
+{
+    DynamicTestWorldBounds bounds;
+    for (int k = 0; k < info.numVerts; k++)
+    {
+        const float u = info.uvVerts[k].data[0];
+        const float v = info.uvVerts[k].data[1];
+        const float px = info.C.data[0] + info.A.data[0] * u + info.B.data[0] * v;
+        const float py = info.C.data[1] + info.A.data[1] * u + info.B.data[1] * v;
+        bounds.xMin = std::min(bounds.xMin, px);
+        bounds.xMax = std::max(bounds.xMax, px);
+        bounds.yMin = std::min(bounds.yMin, py);
+        bounds.yMax = std::max(bounds.yMax, py);
+    }
+    return bounds;
+}
+
+struct DynamicDtalTestContext
+{
+    DynamicTestMesh mesh;
+    EditorRenderSettings settings;
+    EditorMaterialParams params;
+    EditorMaterialEmission emission;
+    EditorDynamicMeshDtalRequest request;
+    int32_t budget = 64;
+    uint64_t nextUniqueId = 9000;
+
+    explicit DynamicDtalTestContext(bool maskedMaterial = false)
+    {
+        settings.truelight = 1.0f;
+        settings.modelLights = true;
+        settings.dtalModelMaxPolys = 8;
+        settings.dtalModelBudget = 512;
+        params.enabled = true;
+        params.luma = true;
+        params.lightBrightness = 4.0f;
+        params.hasLightColor = true;
+        params.lightColor[0] = 1.0f;
+        params.lightColor[1] = 0.9f;
+        params.lightColor[2] = 0.8f;
+        if (maskedMaterial)
+        {
+            emission.valid = true;
+            emission.mean = 1.0f;
+            emission.meanBase = 1.0f;
+            emission.color[0] = 1.0f;
+            emission.color[1] = 0.9f;
+            emission.color[2] = 0.8f;
+        }
+        request.settings = &settings;
+        request.params = &params;
+        request.lightMaterial = maskedMaterial ? 77u : QR_NO_MATERIAL;
+        request.emission = emission;
+        request.vertices = &mesh.verts;
+        request.indices = &mesh.indices;
+        request.cluster = 5u;
+        request.budgetRemaining = &budget;
+        request.nextUniqueId = &nextUniqueId;
+    }
+
+    void Build(std::vector<EditorEmissiveLight> &outLights)
+    {
+        request.emission = emission;
+        request.lightMaterial = emission.valid ? 77u : QR_NO_MATERIAL;
+        BuildEditorDynamicMeshAreaLights(request, outLights);
+    }
+};
+
+bool VerifyDynamicSingleRectAndRotatedStrip()
+{
+    DynamicDtalTestContext ctx(false);
+    DynamicTestRect rect;
+    rect.lenU = 32.0f;
+    rect.lenV = 16.0f;
+    rect.sharedVerts = false;
+    AppendDynamicTestRect(ctx.mesh, rect);
+    std::vector<EditorEmissiveLight> lights;
+    ctx.Build(lights);
+    if (!Check(lights.size() == 1u && lights[0].info.numVerts == 4 &&
+                   Near(lights[0].info.area, 512.0f, 1e-3f) &&
+                   Near(MergedLightWorldArea(lights[0].info), 512.0f, 1e-2f) &&
+                   Near(lights[0].info.normal.data[2], 1.0f, 1e-4f) && ctx.budget == 63 &&
+                   ctx.nextUniqueId == 9001 && lights[0].isAliasModel,
+               "dynamic coplanar rect (unshared verts) must merge into 1 minimal rectangle"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext stripCtx(false);
+    const float invSqrt2 = 1.0f / std::sqrt(2.0f);
+    for (int i = 0; i < 8; i++)
+    {
+        DynamicTestRect seg;
+        seg.origin[0] = 10.0f + float(i) * 8.0f * invSqrt2;
+        seg.origin[1] = -5.0f + float(i) * 8.0f * invSqrt2;
+        seg.origin[2] = 3.0f;
+        seg.uAxis[0] = invSqrt2;
+        seg.uAxis[1] = invSqrt2;
+        seg.vAxis[0] = -invSqrt2;
+        seg.vAxis[1] = invSqrt2;
+        seg.lenU = 8.0f;
+        seg.lenV = 4.0f;
+        seg.uvMin[0] = float(i);
+        seg.uvMax[0] = float(i + 1);
+        AppendDynamicTestRect(stripCtx.mesh, seg);
+    }
+    std::vector<EditorEmissiveLight> stripLights;
+    stripCtx.Build(stripLights);
+    return Check(stripLights.size() == 1u && stripLights[0].info.numVerts == 4 &&
+                     Near(stripLights[0].info.area, 256.0f, 1e-2f) &&
+                     Near(MergedLightWorldArea(stripLights[0].info), 256.0f, 1e-1f),
+                 "rotated 45-deg narrow strip must use minimal-area bounding rectangle, not world AABB");
+}
+
+bool VerifyDynamicSegmentedAndSmallTris()
+{
+    DynamicDtalTestContext segCtx(false);
+    segCtx.settings.dtalModelMaxPolys = 8;
+    for (int i = 0; i < 8; i++)
+    {
+        DynamicTestRect seg;
+        seg.origin[0] = float(i) * 8.0f;
+        seg.lenU = 8.0f;
+        seg.lenV = 2.0f;
+        seg.uvMin[0] = float(i);
+        seg.uvMax[0] = float(i + 1);
+        AppendDynamicTestRect(segCtx.mesh, seg);
+    }
+    std::vector<EditorEmissiveLight> segLights;
+    segCtx.Build(segLights);
+    if (!Check(segLights.size() == 1u && segLights[0].info.numVerts == 4 &&
+                   Near(segLights[0].info.area, 128.0f, 1e-2f) && segCtx.budget == 63,
+               "16-triangle segmented strip must collapse to 1 rectangle under maxPolys=8"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext smallCtx(false);
+    for (int i = 0; i < 4; i++)
+    {
+        DynamicTestRect seg;
+        seg.origin[0] = float(i) * 0.5f;
+        seg.lenU = 0.5f;
+        seg.lenV = 1.0f;
+        seg.uvMin[0] = float(i) * 0.25f;
+        seg.uvMax[0] = float(i + 1) * 0.25f;
+        AppendDynamicTestRect(smallCtx.mesh, seg);
+    }
+    std::vector<EditorEmissiveLight> smallLights;
+    smallCtx.Build(smallLights);
+    if (!Check(smallLights.size() == 1u && smallLights[0].info.numVerts == 4 &&
+                   Near(smallLights[0].info.area, 2.0f, 1e-3f),
+               "sub-threshold small triangles forming a 2x1 lamp must merge into 1 rectangle"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext tCtx(false);
+    DynamicTestRect left;
+    left.lenU = 2.0f;
+    left.lenV = 2.0f;
+    AppendDynamicTestRect(tCtx.mesh, left);
+    DynamicTestRect rightTop;
+    rightTop.origin[0] = 2.0f;
+    rightTop.origin[1] = 1.0f;
+    rightTop.lenU = 2.0f;
+    rightTop.lenV = 1.0f;
+    AppendDynamicTestRect(tCtx.mesh, rightTop);
+    DynamicTestRect rightBottom;
+    rightBottom.origin[0] = 2.0f;
+    rightBottom.lenU = 2.0f;
+    rightBottom.lenV = 1.0f;
+    AppendDynamicTestRect(tCtx.mesh, rightBottom);
+    std::vector<EditorEmissiveLight> tLights;
+    tCtx.Build(tLights);
+    return Check(tLights.size() == 1u && tLights[0].info.numVerts == 4 &&
+                     Near(tLights[0].info.area, 8.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(tLights[0].info), 8.0f, 1e-2f),
+                 "T-junction coplanar quad must merge into 1 rectangle");
+}
+
+bool VerifyDynamicFanAndOctagon()
+{
+    // 4-triangle fan from center of 8x8 square.
+    {
+        DynamicDtalTestContext fanCtx(false);
+        const float center[3] = { 4.0f, 4.0f, 0.0f };
+        const float corners[4][3] = {
+            { 0.0f, 0.0f, 0.0f },
+            { 8.0f, 0.0f, 0.0f },
+            { 8.0f, 8.0f, 0.0f },
+            { 0.0f, 8.0f, 0.0f },
+        };
+        const float centerUv[2] = { 0.5f, 0.5f };
+        const float cornerUv[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+        const float normal[3] = { 0.0f, 0.0f, 1.0f };
+        for (int i = 0; i < 4; i++)
+        {
+            AppendDynamicTestTri(fanCtx.mesh, center, corners[i], corners[(i + 1) % 4], centerUv,
+                                 cornerUv[i], cornerUv[(i + 1) % 4], normal);
+        }
+        std::vector<EditorEmissiveLight> fanLights;
+        fanCtx.Build(fanLights);
+        if (!Check(fanLights.size() == 1u && fanLights[0].info.numVerts == 4 &&
+                       Near(fanLights[0].info.area, 64.0f, 1e-3f) &&
+                       Near(MergedLightWorldArea(fanLights[0].info), 64.0f, 1e-2f),
+                   "4-triangle center fan must merge into 1 exact square"))
+        {
+            return false;
+        }
+    }
+
+    // 8-triangle octagon fan: true MABR is 50 (45-deg rotated), info.area stays 46.
+    {
+        DynamicDtalTestContext octCtx(false);
+        const float verts[8][3] = {
+            { 3.0f, 0.0f, 0.0f }, { 5.0f, 0.0f, 0.0f }, { 8.0f, 3.0f, 0.0f }, { 8.0f, 5.0f, 0.0f },
+            { 5.0f, 8.0f, 0.0f }, { 3.0f, 8.0f, 0.0f }, { 0.0f, 5.0f, 0.0f }, { 0.0f, 3.0f, 0.0f },
+        };
+        const float center[3] = { 4.0f, 4.0f, 0.0f };
+        const float centerUv[2] = { 0.5f, 0.5f };
+        const float normal[3] = { 0.0f, 0.0f, 1.0f };
+        for (int i = 0; i < 8; i++)
+        {
+            const float *a = verts[i];
+            const float *b = verts[(i + 1) % 8];
+            const float uvA[2] = { a[0] / 8.0f, a[1] / 8.0f };
+            const float uvB[2] = { b[0] / 8.0f, b[1] / 8.0f };
+            AppendDynamicTestTri(octCtx.mesh, center, a, b, centerUv, uvA, uvB, normal);
+        }
+        std::vector<EditorEmissiveLight> octLights;
+        octCtx.Build(octLights);
+        if (!Check(octLights.size() == 1u && octLights[0].info.numVerts == 4 &&
+                       Near(octLights[0].info.area, 46.0f, 1e-2f) &&
+                       Near(MergedLightWorldArea(octLights[0].info), 50.0f, 5e-2f),
+                   "octagon fan must emit 1 MABR rectangle preserving exact area 46 over 50 MABR"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyDynamicLShapeSplit()
+{
+    DynamicDtalTestContext lCtx(false);
+    for (int y = 0; y < 4; y++)
+    {
+        DynamicTestRect sq;
+        sq.origin[1] = float(y) * 4.0f;
+        sq.lenU = 4.0f;
+        sq.lenV = 4.0f;
+        AppendDynamicTestRect(lCtx.mesh, sq);
+    }
+    for (int x = 1; x < 4; x++)
+    {
+        DynamicTestRect sq;
+        sq.origin[0] = float(x) * 4.0f;
+        sq.lenU = 4.0f;
+        sq.lenV = 4.0f;
+        AppendDynamicTestRect(lCtx.mesh, sq);
+    }
+    std::vector<EditorEmissiveLight> lLights;
+    lCtx.Build(lLights);
+    float worldAreaSum = 0.0f;
+    bool allQuads = true;
+    for (const EditorEmissiveLight &light : lLights)
+    {
+        allQuads = allQuads && light.info.numVerts == 4 &&
+                   Near(MergedLightWorldArea(light.info), light.info.area, 1e-2f);
+        worldAreaSum += MergedLightWorldArea(light.info);
+    }
+    return Check(lLights.size() == 2u && allQuads && Near(SumDtalAreas(lLights), 112.0f, 1e-2f) &&
+                     Near(worldAreaSum, 112.0f, 1e-1f),
+                 "L-shaped lamp must split into 2 dense rectangles without phantom center");
+}
+
+bool VerifyDynamicNonConvexShapes()
+{
+    if (!VerifyDynamicLShapeSplit())
+    {
+        return false;
+    }
+
+    // Two parallel strips separated by 4 units and corner-touching squares must stay separate.
+    {
+        DynamicDtalTestContext twoCtx(false);
+        DynamicTestRect a;
+        a.lenU = 32.0f;
+        a.lenV = 4.0f;
+        AppendDynamicTestRect(twoCtx.mesh, a);
+        DynamicTestRect b;
+        b.origin[1] = 8.0f;
+        b.lenU = 32.0f;
+        b.lenV = 4.0f;
+        AppendDynamicTestRect(twoCtx.mesh, b);
+        std::vector<EditorEmissiveLight> twoLights;
+        twoCtx.Build(twoLights);
+        if (!Check(twoLights.size() == 2u && Near(SumDtalAreas(twoLights), 256.0f, 1e-2f),
+                   "parallel separated strips must remain 2 distinct rectangles"))
+        {
+            return false;
+        }
+
+        DynamicDtalTestContext cornerCtx(false);
+        DynamicTestRect c1;
+        c1.lenU = 4.0f;
+        c1.lenV = 4.0f;
+        AppendDynamicTestRect(cornerCtx.mesh, c1);
+        DynamicTestRect c2;
+        c2.origin[0] = 4.0f;
+        c2.origin[1] = 4.0f;
+        c2.lenU = 4.0f;
+        c2.lenV = 4.0f;
+        AppendDynamicTestRect(cornerCtx.mesh, c2);
+        std::vector<EditorEmissiveLight> cornerLights;
+        cornerCtx.Build(cornerLights);
+        if (!Check(cornerLights.size() == 2u && Near(SumDtalAreas(cornerLights), 32.0f, 1e-2f),
+                   "corner-touching squares must not merge"))
+        {
+            return false;
+        }
+    }
+
+    // Isolated single triangle must stay 3-vertex triangle.
+    {
+        DynamicDtalTestContext singleCtx(false);
+        const float p0[3] = { 0.0f, 0.0f, 0.0f };
+        const float p1[3] = { 4.0f, 0.0f, 0.0f };
+        const float p2[3] = { 0.0f, 4.0f, 0.0f };
+        const float uv0[2] = { 0.0f, 0.0f };
+        const float uv1[2] = { 1.0f, 0.0f };
+        const float uv2[2] = { 0.0f, 1.0f };
+        const float normal[3] = { 0.0f, 0.0f, 1.0f };
+        AppendDynamicTestTri(singleCtx.mesh, p0, p1, p2, uv0, uv1, uv2, normal);
+        std::vector<EditorEmissiveLight> singleLights;
+        singleCtx.Build(singleLights);
+        if (!Check(singleLights.size() == 1u && singleLights[0].info.numVerts == 3 &&
+                       Near(singleLights[0].info.area, 8.0f, 1e-3f),
+                   "isolated single triangle must remain a 3-vertex triangle"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyDynamicAnglesAndDirectional()
+{
+    DynamicDtalTestContext cornerCtx(false);
+    DynamicTestRect wall;
+    wall.origin[2] = 8.0f;
+    wall.uAxis[0] = 0.0f;
+    wall.uAxis[1] = 1.0f;
+    wall.vAxis[0] = 0.0f;
+    wall.vAxis[1] = 0.0f;
+    wall.vAxis[2] = 1.0f;
+    wall.lenU = 4.0f;
+    wall.lenV = 2.0f;
+    AppendDynamicTestRect(cornerCtx.mesh, wall);
+    DynamicTestRect ceil;
+    ceil.origin[2] = 10.0f;
+    ceil.uAxis[0] = 1.0f;
+    ceil.uAxis[1] = 0.0f;
+    ceil.uAxis[2] = 0.0f;
+    ceil.vAxis[0] = 0.0f;
+    ceil.vAxis[1] = 1.0f;
+    ceil.vAxis[2] = 0.0f;
+    ceil.lenU = 2.0f;
+    ceil.lenV = 4.0f;
+    AppendDynamicTestRect(cornerCtx.mesh, ceil);
+    std::vector<EditorEmissiveLight> nonDirLights;
+    cornerCtx.Build(nonDirLights);
+    if (!Check(nonDirLights.size() == 2u,
+               "non-directional 90-deg corner must stay 2 separate lights"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext dirCtx(false);
+    dirCtx.params.lightProjector = true;
+    dirCtx.params.lightFocus = 25.0f;
+    AppendDynamicTestRect(dirCtx.mesh, wall);
+    AppendDynamicTestRect(dirCtx.mesh, ceil);
+    std::vector<EditorEmissiveLight> dirLights;
+    dirCtx.Build(dirLights);
+    return Check(dirLights.size() == 1u,
+                 "directional 90-deg corner must continue merging via directional path");
+}
+
+bool VerifyDynamicOpposingAndCylinder()
+{
+    DynamicDtalTestContext oppCtx(false);
+    DynamicTestRect front;
+    front.lenU = 4.0f;
+    front.lenV = 4.0f;
+    AppendDynamicTestRect(oppCtx.mesh, front);
+    DynamicTestRect back;
+    back.uAxis[0] = -1.0f;
+    back.vAxis[1] = -1.0f;
+    back.lenU = 4.0f;
+    back.lenV = 4.0f;
+    AppendDynamicTestRect(oppCtx.mesh, back);
+    std::vector<EditorEmissiveLight> oppLights;
+    oppCtx.Build(oppLights);
+    if (!Check(oppLights.size() == 2u, "opposing 180-deg faces must stay separate"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext cylCtx(false);
+    cylCtx.settings.dtalModelMaxPolys = 64;
+    constexpr int kCylSegments = 72;
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kRadius = 32.0f;
+    for (int i = 0; i < kCylSegments; i++)
+    {
+        const float a0 = 2.0f * kPi * float(i) / float(kCylSegments);
+        const float a1 = 2.0f * kPi * float(i + 1) / float(kCylSegments);
+        const float mid = 0.5f * (a0 + a1);
+        const float chord = 2.0f * kRadius * std::sin(0.5f * (a1 - a0));
+        DynamicTestRect seg;
+        seg.origin[0] = kRadius * std::cos(a0);
+        seg.origin[1] = kRadius * std::sin(a0);
+        seg.uAxis[0] = -std::sin(mid);
+        seg.uAxis[1] = std::cos(mid);
+        seg.vAxis[0] = 0.0f;
+        seg.vAxis[1] = 0.0f;
+        seg.vAxis[2] = 1.0f;
+        seg.lenU = chord;
+        seg.lenV = 8.0f;
+        AppendDynamicTestRect(cylCtx.mesh, seg);
+    }
+    std::vector<EditorEmissiveLight> cylLights;
+    cylCtx.Build(cylLights);
+    bool hasOppositeNormals = false;
+    for (size_t i = 0; i < cylLights.size(); i++)
+    {
+        for (size_t j = i + 1; j < cylLights.size(); j++)
+        {
+            const float *na = cylLights[i].info.normal.data;
+            const float *nb = cylLights[j].info.normal.data;
+            if (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] < -0.9f)
+            {
+                hasOppositeNormals = true;
+            }
+        }
+    }
+    return Check(cylLights.size() >= 24u && hasOppositeNormals,
+                 "smooth 5-deg cylinder segments must not collapse into one plane");
+}
+
+bool VerifyDynamicMaskedUvAtlas()
+{
+    DynamicDtalTestContext maskedCtx(true);
+    DynamicTestRect rect;
+    rect.lenU = 16.0f;
+    rect.lenV = 8.0f;
+    rect.uvMin[0] = 10.0f;
+    rect.uvMin[1] = 20.0f;
+    rect.uvMax[0] = 11.0f;
+    rect.uvMax[1] = 21.0f;
+    AppendDynamicTestRect(maskedCtx.mesh, rect);
+    std::vector<EditorEmissiveLight> lights;
+    maskedCtx.Build(lights);
+    if (!Check(lights.size() == 1u && lights[0].info.numVerts == 4 &&
+                   lights[0].info.material == 77u,
+               "masked atlas UV rectangle must merge into 1 textured quad"))
+    {
+        return false;
+    }
+    const DynamicTestUvBounds bounds = ComputeDynamicUvBounds(lights[0].info);
+    return Check(Near(bounds.uMin, 10.0f, 1e-3f) && Near(bounds.uMax, 11.0f, 1e-3f) &&
+                     Near(bounds.vMin, 20.0f, 1e-3f) && Near(bounds.vMax, 21.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(lights[0].info), 128.0f, 1e-2f),
+                 "masked atlas UV rectangle must preserve UV affine map");
+}
+
+bool VerifyDynamicMaskedUvRotated()
+{
+    DynamicDtalTestContext rotMasked(true);
+    const float invSqrt2 = 1.0f / std::sqrt(2.0f);
+    DynamicTestRect rotRect;
+    rotRect.origin[0] = 4.0f;
+    rotRect.origin[1] = -2.0f;
+    rotRect.origin[2] = 6.0f;
+    rotRect.uAxis[0] = invSqrt2;
+    rotRect.uAxis[1] = invSqrt2;
+    rotRect.vAxis[0] = -invSqrt2;
+    rotRect.vAxis[1] = invSqrt2;
+    rotRect.lenU = 32.0f;
+    rotRect.lenV = 8.0f;
+    rotRect.uvMin[0] = 2.0f;
+    rotRect.uvMin[1] = 5.0f;
+    rotRect.uvMax[0] = 6.0f;
+    rotRect.uvMax[1] = 6.0f;
+    AppendDynamicTestRect(rotMasked.mesh, rotRect);
+    std::vector<EditorEmissiveLight> rotLights;
+    rotMasked.Build(rotLights);
+    if (!Check(rotLights.size() == 1u && rotLights[0].info.numVerts == 4,
+               "rotated 45-deg masked rectangle must merge into 1 quad"))
+    {
+        return false;
+    }
+    const DynamicTestUvBounds rotBounds = ComputeDynamicUvBounds(rotLights[0].info);
+    return Check(Near(rotBounds.uMin, 2.0f, 1e-3f) && Near(rotBounds.uMax, 6.0f, 1e-3f) &&
+                     Near(rotBounds.vMin, 5.0f, 1e-3f) && Near(rotBounds.vMax, 6.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(rotLights[0].info), 256.0f, 1e-1f),
+                 "rotated 45-deg masked rectangle must preserve non-axis-aligned UV affine map");
+}
+
+bool VerifyDynamicMaskedUvAtlasAndRepeat()
+{
+    if (!VerifyDynamicMaskedUvAtlas() || !VerifyDynamicMaskedUvRotated())
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext repeatCtx(true);
+    DynamicTestRect left;
+    left.lenU = 16.0f;
+    left.lenV = 8.0f;
+    AppendDynamicTestRect(repeatCtx.mesh, left);
+    DynamicTestRect right;
+    right.origin[0] = 16.0f;
+    right.lenU = 16.0f;
+    right.lenV = 8.0f;
+    AppendDynamicTestRect(repeatCtx.mesh, right);
+    std::vector<EditorEmissiveLight> repeatLights;
+    repeatCtx.Build(repeatLights);
+    const DynamicTestUvBounds repeatBounds =
+        repeatLights.size() == 1u ? ComputeDynamicUvBounds(repeatLights[0].info)
+                                  : DynamicTestUvBounds{};
+    return Check(repeatLights.size() == 1u && repeatLights[0].info.numVerts == 4 &&
+                     Near(repeatBounds.uMin, 0.0f, 1e-3f) && Near(repeatBounds.uMax, 2.0f, 1e-3f) &&
+                     Near(MergedLightWorldArea(repeatLights[0].info), 256.0f, 1e-2f),
+                 "repeating 2-tile masked strip must merge into 1 rectangle spanning [0..2] UV");
+}
+
+bool VerifyDynamicMaskedMirroredUv()
+{
+    DynamicTestRect left;
+    left.lenU = 16.0f;
+    left.lenV = 8.0f;
+    DynamicTestRect right;
+    right.origin[0] = 16.0f;
+    right.lenU = 16.0f;
+    right.lenV = 8.0f;
+    right.uvFlipU = true;
+
+    DynamicDtalTestContext maskedMirror(true);
+    AppendDynamicTestRect(maskedMirror.mesh, left);
+    AppendDynamicTestRect(maskedMirror.mesh, right);
+    std::vector<EditorEmissiveLight> maskedLights;
+    maskedMirror.Build(maskedLights);
+    if (!Check(maskedLights.size() == 2u && maskedLights[0].info.numVerts == 4 &&
+                   maskedLights[1].info.numVerts == 4 &&
+                   Near(SumDtalAreas(maskedLights), 256.0f, 1e-2f),
+               "mirrored UV halves under masked material must remain 2 clean rectangles"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext plainMirror(false);
+    AppendDynamicTestRect(plainMirror.mesh, left);
+    AppendDynamicTestRect(plainMirror.mesh, right);
+    std::vector<EditorEmissiveLight> plainLights;
+    plainMirror.Build(plainLights);
+    return Check(plainLights.size() == 1u && plainLights[0].info.numVerts == 4 &&
+                     Near(MergedLightWorldArea(plainLights[0].info), 256.0f, 1e-2f),
+                 "mirrored UV halves under unmasked material must merge geometrically");
+}
+
+bool VerifyDynamicGlowClipping()
+{
+    DynamicDtalTestContext glowCtx(true);
+    glowCtx.emission.mean = 1.0f;
+    glowCtx.emission.hasGlow = true;
+    glowCtx.emission.glowUvMin[0] = 0.25f;
+    glowCtx.emission.glowUvMin[1] = 0.25f;
+    glowCtx.emission.glowUvMax[0] = 0.75f;
+    glowCtx.emission.glowUvMax[1] = 0.75f;
+    glowCtx.emission.glowMean = 4.0f;
+    DynamicTestRect lamp;
+    lamp.lenU = 16.0f;
+    lamp.lenV = 16.0f;
+    AppendDynamicTestRect(glowCtx.mesh, lamp);
+    DynamicTestRect frame;
+    frame.origin[1] = 16.0f;
+    frame.lenU = 16.0f;
+    frame.lenV = 4.0f;
+    frame.uvMin[0] = 0.0f;
+    frame.uvMin[1] = 0.0f;
+    frame.uvMax[0] = 0.2f;
+    frame.uvMax[1] = 0.2f;
+    AppendDynamicTestRect(glowCtx.mesh, frame);
+    std::vector<EditorEmissiveLight> glowLights;
+    glowCtx.Build(glowLights);
+    const DynamicTestWorldBounds wb =
+        glowLights.size() == 1u ? ComputeDynamicWorldBounds(glowLights[0].info)
+                                : DynamicTestWorldBounds{};
+    const bool cornersInGlowRect = glowLights.size() == 1u && glowLights[0].info.numVerts == 4 &&
+                                   Near(wb.xMin, 4.0f, 1e-2f) && Near(wb.xMax, 12.0f, 1e-2f) &&
+                                   Near(wb.yMin, 4.0f, 1e-2f) && Near(wb.yMax, 12.0f, 1e-2f);
+    if (!Check(glowLights.size() == 1u && cornersInGlowRect &&
+                   Near(glowLights[0].info.area, 64.0f, 1e-2f) &&
+                   Near(glowLights[0].info.meanEmiss, 4.0f, 1e-4f) &&
+                   Near(MergedLightWorldArea(glowLights[0].info), 64.0f, 1e-2f),
+               "glow clipping must discard dark frame and emit 1 clipped 8x8 glowing rectangle"))
+    {
+        return false;
+    }
+
+    DynamicDtalTestContext darkCtx(true);
+    darkCtx.emission.mean = 1.0f;
+    darkCtx.emission.hasGlow = true;
+    darkCtx.emission.glowUvMin[0] = 0.25f;
+    darkCtx.emission.glowUvMin[1] = 0.25f;
+    darkCtx.emission.glowUvMax[0] = 0.75f;
+    darkCtx.emission.glowUvMax[1] = 0.75f;
+    darkCtx.emission.glowMean = 4.0f;
+    DynamicTestRect darkRect;
+    darkRect.lenU = 16.0f;
+    darkRect.lenV = 16.0f;
+    darkRect.uvMin[0] = 0.8f;
+    darkRect.uvMin[1] = 0.8f;
+    darkRect.uvMax[0] = 1.0f;
+    darkRect.uvMax[1] = 1.0f;
+    AppendDynamicTestRect(darkCtx.mesh, darkRect);
+    std::vector<EditorEmissiveLight> darkLights;
+    darkCtx.Build(darkLights);
+    return Check(darkLights.empty(),
+                 "face completely outside glowUv must be discarded when hasGlow is active");
+}
+
+EditorSurfaceFace MakeTriDtalFace(const std::array<QrFloat3D, 3> &pts,
+                                  const std::array<QrFloat2D, 3> &uvs, const float normal[3])
+{
+    EditorSurfaceFace face;
+    std::copy_n(normal, 3, face.normal);
+    face.positions.assign(pts.begin(), pts.end());
+    face.texCoords.assign(uvs.begin(), uvs.end());
+    return face;
+}
+
+bool VerifyAliasStaticCoplanarMergeParity()
+{
+    EditorScene scene;
+    EditorAliasInstance inst;
+    inst.modelName = "progs/testlamp.ase";
+    inst.textureName = "progs/testlamp.ase:frame0";
+    inst.uniqueID = 100u;
+    inst.aliasInstanceId = 1u;
+    scene.aliasInstances.push_back(inst);
+
+    const float normal[3] = { 0.0f, 0.0f, 1.0f };
+    EditorSurfaceFace mainA = MakeTriDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 16.0f, 0.0f, 0.0f } },
+          QrFloat3D{ { 16.0f, 16.0f, 0.0f } } },
+        { QrFloat2D{ { 0.0f, 0.0f } }, QrFloat2D{ { 1.0f, 0.0f } }, QrFloat2D{ { 1.0f, 1.0f } } },
+        normal);
+    EditorSurfaceFace mainB = MakeTriDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 16.0f, 16.0f, 0.0f } },
+          QrFloat3D{ { 0.0f, 16.0f, 0.0f } } },
+        { QrFloat2D{ { 0.0f, 0.0f } }, QrFloat2D{ { 1.0f, 1.0f } }, QrFloat2D{ { 0.0f, 1.0f } } },
+        normal);
+    EditorSurfaceFace darkFace = MakeTriDtalFace(
+        { QrFloat3D{ { 0.0f, 16.0f, 0.0f } }, QrFloat3D{ { 16.0f, 16.0f, 0.0f } },
+          QrFloat3D{ { 16.0f, 22.0f, 0.0f } } },
+        { QrFloat2D{ { 0.0f, 0.0f } }, QrFloat2D{ { 0.2f, 0.0f } }, QrFloat2D{ { 0.2f, 0.2f } } },
+        normal);
+    mainA.aliasInstanceId = 1u;
+    mainB.aliasInstanceId = 1u;
+    darkFace.aliasInstanceId = 1u;
+
+    EditorSurface surf;
+    surf.textureName = "progs/testlamp.ase:frame0";
+    surf.faces = { mainA, mainB };
+    scene.surfaces.push_back(std::move(surf));
+
+    EditorMaterialTable materials;
+    const int32_t matIdx = materials.Ensure("progs/testlamp.ase:frame0");
+    EditorMaterialParams &params = materials.At(size_t(matIdx));
+    params.enabled = true;
+    params.luma = true;
+    params.lightBrightness = 4.0f;
+    params.hasLightColor = true;
+    params.lightColor[0] = 1.0f;
+    params.lightColor[1] = 0.9f;
+    params.lightColor[2] = 0.8f;
+
+    EditorRenderSettings settings;
+    settings.truelight = 1.0f;
+    settings.modelLights = true;
+
+    EditorDtalMaterialLookup lookup;
+    EditorDtalBuildResult unmaskedOut;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, unmaskedOut);
+    if (!Check(unmaskedOut.emissiveLights.size() == 1u &&
+                   unmaskedOut.emissiveLights[0].info.numVerts == 4 &&
+                   Near(unmaskedOut.emissiveLights[0].info.area, 256.0f, 1e-2f),
+               "static alias non-directional coplanar triangles must merge into 1 rectangle"))
+    {
+        return false;
+    }
+
+    lookup.surfaceMaterial = [](const EditorSurface &, const EditorMaterialParams &) {
+        return QrMaterial(77u);
+    };
+    lookup.materialEmission = [](QrMaterial) {
+        EditorMaterialEmission em;
+        em.valid = true;
+        em.mean = 1.0f;
+        em.meanBase = 1.0f;
+        em.hasGlow = true;
+        em.glowUvMin[0] = 0.25f;
+        em.glowUvMin[1] = 0.25f;
+        em.glowUvMax[0] = 0.75f;
+        em.glowUvMax[1] = 0.75f;
+        em.glowMean = 4.0f;
+        return em;
+    };
+    scene.surfaces[0].faces = { mainA, mainB, darkFace };
+    EditorDtalBuildResult maskedOut;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, maskedOut);
+    return Check(maskedOut.emissiveLights.size() == 1u &&
+                     maskedOut.emissiveLights[0].info.numVerts == 4 &&
+                     maskedOut.emissiveLights[0].info.material == 77u &&
+                     Near(maskedOut.emissiveLights[0].info.area, 64.0f, 1e-2f) &&
+                     Near(maskedOut.emissiveLights[0].info.meanEmiss, 4.0f, 1e-4f) &&
+                     Near(MergedLightWorldArea(maskedOut.emissiveLights[0].info), 64.0f, 1e-2f),
+                 "static alias glow-clipped non-directional triangles must discard dark face and merge");
+}
+
+bool TestDynamicMeshCoplanarAreaLightMerge()
+{
+    return VerifyDynamicSingleRectAndRotatedStrip() && VerifyDynamicSegmentedAndSmallTris() &&
+           VerifyDynamicFanAndOctagon() && VerifyDynamicNonConvexShapes() &&
+           VerifyDynamicAnglesAndDirectional() && VerifyDynamicOpposingAndCylinder() &&
+           VerifyDynamicMaskedUvAtlasAndRepeat() && VerifyDynamicMaskedMirroredUv() &&
+           VerifyDynamicGlowClipping() && VerifyAliasStaticCoplanarMergeParity();
+}
+
 bool CheckMultiLightHeatHazeBatch(EditorLight &lightA, EditorLight &lightB)
 {
     lightA.heatHaze = true;
@@ -19350,6 +20246,7 @@ constexpr TestFn kTests[] = {
     TestEditorFieldCatalogAndLocalization,
     TestEditorEscapeDismissesActiveWindowWithoutExiting,
     TestCompoundDtalDirectionalMerge,
+    TestDynamicMeshCoplanarAreaLightMerge,
     TestCastAreaLightDisablesNestedDtalSettings,
     TestMapLightGroupEditAllProperties,
     TestSteamDiscoveryAndBrowserLabels,
