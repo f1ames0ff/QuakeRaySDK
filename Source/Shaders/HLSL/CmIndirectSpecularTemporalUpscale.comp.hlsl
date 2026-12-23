@@ -513,9 +513,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
             const float rawCurrSpecLum = currSpecLum;
             const float refSpecHi = max(rawCurrSpecLum, getLuminance(effMax));
-            // Deterministic LightVolume refit takes over at r >= Q2_SPEC_RT_ROUGHNESS_MAX (0.38 in v0.96.0);
-            // keep responsive decay there instead of locking history.
-            const float tracedRough = roughBlend * (1.0 - smoothstep(0.28, 0.38, roughness));
+            // Rough surfaces (r >= 0.38) use LightVolume refit directly rather than pre-filtered giDiffuse;
+            // keep stationaryRough active to smooth probe refreshes/cascade steps while hugeFlashDrop handles abrupt drops.
+            const float tracedRough = roughBlend;
             const float flashFloor = max(getLuminance(giDiffuse) * 8.0 + 0.35, refSpecHi * 6.0 + 0.35);
             const float hugeFlashDrop = saturate((histSpecLum - flashFloor) / max(histSpecLum, 0.5));
             const float stationaryRough = isFirstPerson
