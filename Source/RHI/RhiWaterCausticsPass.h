@@ -178,10 +178,13 @@ private:
 
         nvrhi::IBuffer *causticsUniformRef = nullptr;
         nvrhi::IBuffer *causticsPoolRef = nullptr;
+        nvrhi::IBuffer *causticsBboxRef = nullptr;
+        nvrhi::IBuffer *causticsIndirectArgsRef = nullptr;
         nvrhi::ITexture *causticsHalfRef = nullptr;
         nvrhi::ITexture *causticsOutRef = nullptr;
         nvrhi::ITexture *causticsTileMaskRef = nullptr;
         nvrhi::BindingSetHandle causticsSet;
+        nvrhi::BindingSetHandle indirectSet;
         nvrhi::BindingSetHandle upsampleSet;
 
         nvrhi::rt::IAccelStruct *topLevelRef = nullptr;
@@ -256,15 +259,20 @@ private:
     bool warnedMissingLightSet = false;
 
     nvrhi::ShaderHandle computeShader;
+    nvrhi::ShaderHandle indirectShader;
     nvrhi::ShaderHandle upsampleShader;
     nvrhi::BindingLayoutHandle causticsLayout;
+    nvrhi::BindingLayoutHandle indirectLayout;
     nvrhi::BindingLayoutHandle upsampleLayout;
     nvrhi::BindingLayoutHandle composeLayout;
     nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::ComputePipelineHandle indirectPipeline;
     nvrhi::ComputePipelineHandle upsamplePipeline;
     rhi::RhiLiquidWaveBinding liquidWaveBinding;
 
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> paramsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> bboxStateBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> indirectArgsBuffers = {};
     nvrhi::BufferHandle poolBuffer;
     nvrhi::TextureHandle fallbackBlackTex;
     nvrhi::BindingSetHandle fallbackComposeSet;

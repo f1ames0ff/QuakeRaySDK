@@ -28,6 +28,7 @@
 [[vk::binding(5, DESC_SET_CAUSTICS_UPSAMPLE), vk::image_format("rgba16f")]]
 RWTexture2D<float4> g_outWaterCaustics;
 [[vk::binding(6, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint> g_causticsTileMask;
+[[vk::binding(7, DESC_SET_CAUSTICS_UPSAMPLE)]] StructuredBuffer<uint> g_causticsBboxState;
 
 groupshared uint s_tileActive;
 
@@ -45,6 +46,12 @@ void causticsAccumBilateralTap(const int hx,
                                inout float accumW)
 {
     if (spatialWeight <= 1e-6)
+    {
+        return;
+    }
+
+    const int2 halfCoord = int2(int(halfFieldOrigin) + hx, hy);
+    if (g_causticsTileMask.Load(int3(halfCoord.x >> 3, halfCoord.y >> 3, 0)) == 0u)
     {
         return;
     }
@@ -80,7 +87,6 @@ void causticsAccumBilateralTap(const int hx,
         return;
     }
 
-    const int2 halfCoord = int2(int(halfFieldOrigin) + hx, hy);
     const float4 val = g_halfWaterCaustics.Load(int3(halfCoord, 0));
     if (!all(isfinite(val)))
     {
@@ -92,11 +98,10 @@ void causticsAccumBilateralTap(const int hx,
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+void main(uint3 groupThreadID : SV_GroupThreadID,
           uint3 groupID : SV_GroupID,
           uint groupIndex : SV_GroupIndex)
 {
-    const uint2 fullPix = dispatchThreadID.xy;
     const WaterCausticsParams_BT params = causticsParams;
     const uint fullW = params.countsAndSize.y;
     const uint fullH = params.countsAndSize.z;
@@ -104,67 +109,49 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     const uint halfSep = params.halfAndSepSize.z;
     const uint sep = params.halfAndSepSize.w;
 
+    const bool isOddField = (groupID.z != 0u);
+    const uint fieldStart = isOddField ? sep : 0u;
+    const uint fieldEnd = isOddField ? fullW : sep;
+    const uint fieldW = (fieldEnd > fieldStart) ? (fieldEnd - fieldStart) : 0u;
+    const uint halfFieldOrigin = isOddField ? halfSep : 0u;
+
+    const uint originGx = g_causticsBboxState[0];
+    const uint originGy = g_causticsBboxState[1];
+    const uint fieldFx0 = (originGx + groupID.x) * 8u;
+    const uint gy0 = (originGy + groupID.y) * 8u;
+    const uint fieldFx = fieldFx0 + groupThreadID.x;
+    const uint2 fullPix = uint2(fieldStart + fieldFx, gy0 + groupThreadID.y);
+
     const bool activeConfig = (params.countsAndSize.x != 0u && params.axisXAndIntensity.w > 1e-4 &&
                                halfSep != 0u && halfH != 0u && fullW != 0u && fullH != 0u);
 
     if (groupIndex == 0u)
     {
         uint tileActive = 0u;
-        const uint gx0 = groupID.x * 8u;
-        const uint gy0 = groupID.y * 8u;
-        if (activeConfig && gx0 < fullW && gy0 < fullH)
+        const uint fieldHalfCount = (fieldW + 1u) / 2u;
+        if (activeConfig && fieldFx0 < fieldW && gy0 < fullH && fieldHalfCount > 0u)
         {
-            const uint gx1 = min(gx0 + 7u, fullW - 1u);
+            const uint fieldFx1 = min(fieldFx0 + 7u, fieldW - 1u);
             const uint gy1 = min(gy0 + 7u, fullH - 1u);
+            const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
             const int maxHy = int(halfH) - 1;
             const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
             const int radius = 2 * tapStep;
             const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
             const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
+            const int cx0 = clamp(int(round(float(fieldFx0) * 0.5)), 0, maxHx);
+            const int cx1 = clamp(int(round(float(fieldFx1) * 0.5)), 0, maxHx);
             const int cy0 = clamp(int(round(float(gy0) * 0.5)), 0, maxHy);
             const int cy1 = clamp(int(round(float(gy1) * 0.5)), 0, maxHy);
+            const int tx0 = clamp((int(halfFieldOrigin) + max(0, cx0 - radius)) >> 3, 0, tileMaxX);
+            const int tx1 = clamp((int(halfFieldOrigin) + min(maxHx, cx1 + radius)) >> 3, 0, tileMaxX);
             const int ty0 = clamp(max(0, cy0 - radius) >> 3, 0, tileMaxY);
             const int ty1 = clamp(min(maxHy, cy1 + radius) >> 3, 0, tileMaxY);
-
-            if (gx0 < sep)
+            for (int ty = ty0; ty <= ty1; ty++)
             {
-                const uint evenHalfCount = (sep + 1u) / 2u;
-                if (evenHalfCount > 0u)
+                for (int tx = tx0; tx <= tx1; tx++)
                 {
-                    const int maxHx = int(min(evenHalfCount, halfSep)) - 1;
-                    const int cx0 = clamp(int(round(float(gx0) * 0.5)), 0, maxHx);
-                    const int cx1 = clamp(int(round(float(min(gx1, sep - 1u)) * 0.5)), 0, maxHx);
-                    const int tx0 = clamp(max(0, cx0 - radius) >> 3, 0, tileMaxX);
-                    const int tx1 = clamp(min(maxHx, cx1 + radius) >> 3, 0, tileMaxX);
-                    for (int ty = ty0; ty <= ty1; ty++)
-                    {
-                        for (int tx = tx0; tx <= tx1; tx++)
-                        {
-                            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
-                        }
-                    }
-                }
-            }
-
-            if (gx1 >= sep && fullW > sep)
-            {
-                const uint oddHalfCount = (fullW - sep + 1u) / 2u;
-                if (oddHalfCount > 0u)
-                {
-                    const int maxHx = int(min(oddHalfCount, halfSep)) - 1;
-                    const uint ox0 = max(gx0, sep) - sep;
-                    const uint ox1 = gx1 - sep;
-                    const int cx0 = clamp(int(round(float(ox0) * 0.5)), 0, maxHx);
-                    const int cx1 = clamp(int(round(float(ox1) * 0.5)), 0, maxHx);
-                    const int tx0 = clamp((int(halfSep) + max(0, cx0 - radius)) >> 3, 0, tileMaxX);
-                    const int tx1 = clamp((int(halfSep) + min(maxHx, cx1 + radius)) >> 3, 0, tileMaxX);
-                    for (int ty = ty0; ty <= ty1; ty++)
-                    {
-                        for (int tx = tx0; tx <= tx1; tx++)
-                        {
-                            tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
-                        }
-                    }
+                    tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
                 }
             }
         }
@@ -172,7 +159,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (fullPix.x >= fullW || fullPix.y >= fullH)
+    if (fieldFx >= fieldW || fullPix.x >= fullW || fullPix.y >= fullH)
     {
         return;
     }
@@ -184,18 +171,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         return;
     }
 
-    const bool isOddField = (fullPix.x >= sep);
-    const uint fieldStart = isOddField ? sep : 0u;
-    const uint fieldEnd = isOddField ? fullW : sep;
-    const uint fieldHalfCount = (fieldEnd > fieldStart) ? ((fieldEnd - fieldStart + 1u) / 2u) : 0u;
+    const uint fieldHalfCount = (fieldW + 1u) / 2u;
     if (fieldHalfCount == 0u)
     {
         g_outWaterCaustics[ipos] = (float4)0.0;
         return;
     }
 
-    const uint fieldFx = fullPix.x - fieldStart;
-    const uint halfFieldOrigin = isOddField ? halfSep : 0u;
     const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
     const int maxHy = int(halfH) - 1;
 

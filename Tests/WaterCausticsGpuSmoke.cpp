@@ -1719,9 +1719,66 @@ bool VerifyAcidAndDry(WaterCausticsSmokeApp &app)
     return true;
 }
 
+bool VerifyOccludedAndFrustumTransitions(WaterCausticsSmokeApp &app)
+{
+    // Populate all 3 ring-buffer slots with active full-screen caustics first.
+    RenderConfig wetWarmup = SunUnderwaterConfig(1.2f, true, 1.0f, true, true);
+    wetWarmup.warmupFrames = 4u;
+    FrameCapture dummyWet;
+    if (!app.RenderShot(wetWarmup, dummyWet))
+    {
+        return false;
+    }
+
+    // Reference dry grey wall with caustics disabled vs immediate transition after active caustics
+    // (pool at x in [-4.5, 4.5] sits 3.2 m behind the x = -7.7 opaque wall inside the frustum).
+    RenderConfig dryGreyOn = DryRoomConfig(1.4f, true);
+    dryGreyOn.fixedAlbedo = 0.45f;
+    dryGreyOn.warmupFrames = 3u;
+    RenderConfig dryGreyOff = dryGreyOn;
+    dryGreyOff.causticsEnabled = false;
+
+    // Look -X away from all pools (exercises CPU frustum-cull skip), then back at the wall-occluded pool.
+    RenderConfig awayGreyOn = dryGreyOn;
+    awayGreyOn.eye[0] = -9.0f; awayGreyOn.eye[1] = 0.0f; awayGreyOn.eye[2] = 1.05f;
+    awayGreyOn.target[0] = -16.5f; awayGreyOn.target[1] = 0.0f; awayGreyOn.target[2] = 1.05f;
+
+    FrameCapture dryOnCap, awayCap, dryAfterAwayCap, dryOffCap;
+    const ShotCaptureSpec specs[] = {
+        { nullptr, dryGreyOn, &dryOnCap },
+        { nullptr, awayGreyOn, &awayCap },
+        { nullptr, dryGreyOn, &dryAfterAwayCap },
+        { nullptr, dryGreyOff, &dryOffCap },
+    };
+    if (!RenderShotBatch(app, specs, sizeof(specs) / sizeof(specs[0])))
+    {
+        return false;
+    }
+
+    const RoiMetrics rOff = MeasureRoi(dryOffCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const RoiMetrics rOn0 = MeasureRoi(dryOnCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const RoiMetrics rOn1 = MeasureRoi(dryAfterAwayCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const DiffMetrics d0 = MeasureDiff(dryOnCap, dryOffCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const DiffMetrics d1 = MeasureDiff(dryAfterAwayCap, dryOffCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    std::printf("Occluded/frustum grey transitions: wet->dry(mean=%.5f dLum=%.5f) away->dry(mean=%.5f dLum=%.5f)\n",
+                d0.meanAbs, rOn0.meanLum - rOff.meanLum, d1.meanAbs, rOn1.meanLum - rOff.meanLum);
+    if (d0.meanAbs > 0.0025f || d1.meanAbs > 0.0025f ||
+        std::fabs(rOn0.meanLum - rOff.meanLum) > 0.0025f ||
+        std::fabs(rOn1.meanLum - rOff.meanLum) > 0.0025f ||
+        (rOn0.gradLum - rOff.gradLum) > 0.0015f ||
+        (rOn1.gradLum - rOff.gradLum) > 0.0015f)
+    {
+        std::fprintf(stderr, "FAIL: stale caustics or wall leak during wet/occluded/frustum transitions\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifySunlitAcidAndDry(WaterCausticsSmokeApp &app)
 {
-    return VerifySunlitUnderwater(app) && VerifyAcidAndDry(app);
+    return VerifySunlitUnderwater(app) &&
+           VerifyAcidAndDry(app) &&
+           VerifyOccludedAndFrustumTransitions(app);
 }
 
 bool VerifyWaveModulation(const std::string &shaderDir, TestWindow &win, uint32_t &outValidationErrors)
