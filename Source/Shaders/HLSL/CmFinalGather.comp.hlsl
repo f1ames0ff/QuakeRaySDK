@@ -420,6 +420,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const ShPayload diffPayload = traceInlineRay(
             rayOrigin, diffDir, rayFlags | RAY_FLAG_FORCE_OPAQUE, cullMask, rayTMin, fgTMax, hitT);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
+        if (doesPayloadContainHitInfo(diffPayload))
+        {
+            int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+            unpackInstanceIdAndCustomIndex(diffPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+            unpackGeometryAndPrimitiveIndex(diffPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+            rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+        }
 
         const float3 hitRad = fgResolveHitRadiance(
             diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, fgTMax, cluster, allowWrcWarmup);

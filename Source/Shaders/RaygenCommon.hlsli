@@ -841,6 +841,7 @@ void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf,
 struct RtRayStats
 {
     uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
 };
 
 [[vk::binding(0, DESC_SET_RAY_STATS)]] RWStructuredBuffer<RtRayStats> rtStats;
@@ -867,5 +868,41 @@ void rayStatsMark(const uint category)
         }
     }
 }
+
+void rayStatsMarkChunk(const uint chunkId)
+{
+    if (chunkId >= VISIBILITY_CHUNK_MAX_COUNT)
+    {
+        return;
+    }
+    const uint wordIdx = chunkId >> 5u;
+    const uint bit = 1u << (chunkId & 31u);
+    if ((rtStats[0].chunkVisMask[wordIdx] & bit) == 0u)
+    {
+        InterlockedOr(rtStats[0].chunkVisMask[wordIdx], bit);
+    }
+}
+
+void rayStatsMarkStaticChunkFromGeom(const uint clusterOverrideField)
+{
+    const uint encodedChunk = clusterOverrideField >> 16u;
+    if (encodedChunk != 0u)
+    {
+        rayStatsMarkChunk(encodedChunk - 1u);
+    }
+}
+
+#ifdef DESC_SET_VERTEX_DATA
+void rayStatsMarkHitChunk(const int instId, const int instCustomIdx, const int localGeomIdx)
+{
+    if ((instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) == 0)
+    {
+        return;
+    }
+    const ShGeometryInstance inst =
+        geometryInstances[getGeometryIndex(instId, instCustomIdx, localGeomIdx)];
+    rayStatsMarkStaticChunkFromGeom(inst.clusterOverride);
+}
+#endif
 
 #endif

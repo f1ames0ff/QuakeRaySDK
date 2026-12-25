@@ -173,6 +173,13 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         return;
     }
 
+    {
+        int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+        unpackInstanceIdAndCustomIndex(payload.instIdAndIndex, hitInstId, hitCustomIdx);
+        unpackGeometryAndPrimitiveIndex(payload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+        rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+    }
+
     if (!(globalUniform.radianceCacheParams.x > 0.0) ||
         (hitGeomFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {

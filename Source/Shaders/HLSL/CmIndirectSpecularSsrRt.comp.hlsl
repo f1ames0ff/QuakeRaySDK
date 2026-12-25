@@ -706,6 +706,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const ShPayload specPayload = traceInlineRay(
                 rayOrigin, specDir, rayFlags, cullMask, rayTMin, specTMax, hitT);
             rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
+            if (doesPayloadContainHitInfo(specPayload))
+            {
+                int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+                unpackInstanceIdAndCustomIndex(specPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+                unpackGeometryAndPrimitiveIndex(specPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+                rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+            }
 
             if (!doesPayloadContainHitInfo(specPayload) && specTMax < globalUniform.rayLength)
             {

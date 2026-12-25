@@ -305,6 +305,11 @@ int getGeometryIndex(int instanceID, int localGeometryIndex)
 
 int getGeometryIndex(int instanceID, int instanceCustomIndex, int localGeometryIndex)
 {
+    if ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) != 0)
+    {
+        const int base = (instanceCustomIndex >> INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT) & INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK;
+        return base + localGeometryIndex;
+    }
     if ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
     {
         const int slot = (instanceCustomIndex >> INSTANCE_CUSTOM_INDEX_GEOM_SHIFT) & INSTANCE_CUSTOM_INDEX_GEOM_MASK;
@@ -362,9 +367,21 @@ bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevLocalGeometryInde
 
 bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevInstCustomIndex, int prevLocalGeometryIndex, out int curFrameGlobalGeomIndex)
 {
-    const int prevFrameGeomIndex = ((prevInstCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
-        ? (INSTANCED_GEOM_OFFSET + ((prevInstCustomIndex >> INSTANCE_CUSTOM_INDEX_GEOM_SHIFT) & INSTANCE_CUSTOM_INDEX_GEOM_MASK) + prevLocalGeometryIndex)
-        : (globalUniform.instanceGeomInfoOffsetPrev[prevInstanceID / 4][prevInstanceID % 4] + prevLocalGeometryIndex);
+    int prevFrameGeomIndex;
+    if ((prevInstCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) != 0)
+    {
+        const int base = (prevInstCustomIndex >> INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT) & INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK;
+        prevFrameGeomIndex = base + prevLocalGeometryIndex;
+    }
+    else if ((prevInstCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
+    {
+        const int slot = (prevInstCustomIndex >> INSTANCE_CUSTOM_INDEX_GEOM_SHIFT) & INSTANCE_CUSTOM_INDEX_GEOM_MASK;
+        prevFrameGeomIndex = INSTANCED_GEOM_OFFSET + slot + prevLocalGeometryIndex;
+    }
+    else
+    {
+        prevFrameGeomIndex = globalUniform.instanceGeomInfoOffsetPrev[prevInstanceID / 4][prevInstanceID % 4] + prevLocalGeometryIndex;
+    }
 
     curFrameGlobalGeomIndex = geomIndexPrevToCur[prevFrameGeomIndex];
 
@@ -408,9 +425,10 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
                 g_dynamicVertices[vertIndices[2]]);
         }
 
-        if (inst.clusterOverride != 0u)
+        const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
+        if (clusterOverride != 0u)
         {
-            tr.cluster = inst.clusterOverride;
+            tr.cluster = clusterOverride;
         }
 
         tr.positions = transpose(float3x3(
@@ -452,9 +470,10 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
                 g_staticVertices[vertIndices[2]]);
         }
 
-        if (inst.clusterOverride != 0u)
+        const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
+        if (clusterOverride != 0u)
         {
-            tr.cluster = inst.clusterOverride;
+            tr.cluster = clusterOverride;
         }
 
         const float4 prevLocalPos[3] =

@@ -1072,8 +1072,9 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
         ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
         : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
 
-    outCluster = inst.clusterOverride != 0u
-        ? inst.clusterOverride
+    const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
+    outCluster = clusterOverride != 0u
+        ? clusterOverride
         : (isDynamic ? g_dynamicVertices[vertIndices[0]].cluster : g_staticVertices[vertIndices[0]].cluster);
 
     float3 faceNormal = safeNormalize(

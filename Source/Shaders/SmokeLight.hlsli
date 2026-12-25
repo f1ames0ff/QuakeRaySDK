@@ -69,6 +69,7 @@
 struct SmokeRayStats
 {
     uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
 };
 
 [[vk::binding(0, SMOKE_RAY_STATS_SET)]] RWStructuredBuffer<SmokeRayStats> smokeRayStats;

@@ -583,6 +583,12 @@ void main()
     uint emissionBlendCode;
     float pomRayDist = 0.0;
     ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
+    {
+        int primInstId, primCustomIdx, primGeomIdx, primPrimIdx;
+        unpackInstanceIdAndCustomIndex(primaryPayload.instIdAndIndex, primInstId, primCustomIdx);
+        unpackGeometryAndPrimitiveIndex(primaryPayload.geomAndPrimIndex, primGeomIdx, primPrimIdx);
+        rayStatsMarkHitChunk(primInstId, primCustomIdx, primGeomIdx);
+    }
 #if defined(DESC_SET_OCCLUDER_DEPTH)
     g_occluderDepth[regularPix] = firstHitDepthLinear;
 #endif
@@ -1169,6 +1175,7 @@ void main()
                                visInstId, visCustomIdx, visGeomIdx, visPrimIdx, visBary);
         const ShGeometryInstance visInst =
             geometryInstances[getGeometryIndex(visInstId, visCustomIdx, visGeomIdx)];
+        rayStatsMarkStaticChunkFromGeom(visInst.clusterOverride);
         prevGlassMat0A = visInst.materials0A;
         prevGlassColor = visInst.materialColors[1].xyz;
         prevGlassGeomN = isBackface(h.normalGeom, rayDir) ? -h.normalGeom : h.normalGeom;
@@ -1867,6 +1874,7 @@ void main()
             {
                 const int globalIdx = getGeometryIndex(hitInstId, hitCustomIdx, hitGeomIdx);
                 const ShGeometryInstance inst = geometryInstances[globalIdx];
+                rayStatsMarkStaticChunkFromGeom(inst.clusterOverride);
                 if (inst.materials1A == MATERIAL_NO_TEXTURE)
                 {
                     const float3 hitBary = float3(
@@ -1963,6 +1971,11 @@ void main()
 
         if (segHitSurface && !handledLightGlass)
         {
+            int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+            unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+            unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+            rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+
             float3 hitDeltaCurToPrev = (float3)0.0;
             h = getHitInfoWithRayCone_ReflectionRefraction(
                 currentPayload, rayCone,
