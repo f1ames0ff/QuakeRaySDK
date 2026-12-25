@@ -1,0 +1,246 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+#include "LightManager.h"
+#include "VisibilityChunkGraph.h"
+
+namespace
+{
+
+int g_failures = 0;
+
+void Check(bool cond, const char *msg)
+{
+    if (!cond)
+    {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_failures;
+    }
+}
+
+void AppendQuad(std::vector<std::array<float, 9>> &tris,
+                const std::array<float, 3> &a,
+                const std::array<float, 3> &b,
+                const std::array<float, 3> &c,
+                const std::array<float, 3> &d)
+{
+    tris.push_back({ a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2] });
+    tris.push_back({ a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2] });
+}
+
+void AppendRoomGeoms(std::vector<qray::VisibilityChunkInputGeom> &geoms,
+                     uint32_t cluster,
+                     float xMin,
+                     float xMax)
+{
+    for (uint32_t i = 0u; i < 2u; ++i)
+    {
+        qray::VisibilityChunkInputGeom g = {};
+        g.localIndex = static_cast<uint32_t>(geoms.size());
+        g.aabbMin[0] = xMin;
+        g.aabbMin[1] = 0.0f;
+        g.aabbMin[2] = 0.0f;
+        g.aabbMax[0] = xMax;
+        g.aabbMax[1] = 4.0f;
+        g.aabbMax[2] = 4.0f;
+        g.primaryCluster = cluster;
+        g.isOpaqueOccluder = true;
+        geoms.push_back(g);
+    }
+}
+
+struct ThreeRoomScene
+{
+    qray::VisibilityChunkGraph graph;
+    uint32_t chunkA = 0u;
+    uint32_t chunkB = 0u;
+    uint32_t chunkC = 0u;
+};
+
+ThreeRoomScene BuildThreeRoomScene()
+{
+    // Room B [-10, -6] | solid wall at x=-5 | Room A [0, 4] | door frame at x=7 | Room C [9.5, 13.5]
+    std::vector<qray::VisibilityChunkInputGeom> geoms;
+    AppendRoomGeoms(geoms, 1u, 0.0f, 4.0f);
+    AppendRoomGeoms(geoms, 2u, -10.0f, -6.0f);
+    AppendRoomGeoms(geoms, 3u, 9.5f, 13.5f);
+
+    std::vector<std::array<float, 9>> occluders;
+    // Solid static wall separating Room A and Room B.
+    AppendQuad(occluders, { -5.0f, -20.0f, -20.0f }, { -5.0f, 20.0f, -20.0f },
+               { -5.0f, 20.0f, 20.0f }, { -5.0f, -20.0f, 20.0f });
+
+    // Static wall frame between Room A and Room C with an open center gap for a dynamic door.
+    AppendQuad(occluders, { 7.0f, -20.0f, -20.0f }, { 7.0f, 1.2f, -20.0f },
+               { 7.0f, 1.2f, 20.0f }, { 7.0f, -20.0f, 20.0f });
+    AppendQuad(occluders, { 7.0f, 2.8f, -20.0f }, { 7.0f, 20.0f, -20.0f },
+               { 7.0f, 20.0f, 20.0f }, { 7.0f, 2.8f, 20.0f });
+    AppendQuad(occluders, { 7.0f, 1.2f, -20.0f }, { 7.0f, 2.8f, -20.0f },
+               { 7.0f, 2.8f, 1.2f }, { 7.0f, 1.2f, 1.2f });
+    AppendQuad(occluders, { 7.0f, 1.2f, 2.8f }, { 7.0f, 2.8f, 2.8f },
+               { 7.0f, 2.8f, 20.0f }, { 7.0f, 1.2f, 20.0f });
+
+    ThreeRoomScene scene;
+    std::vector<uint32_t> chunkIds;
+    scene.graph.Build(1u, geoms, occluders, chunkIds);
+    scene.chunkA = chunkIds[0];
+    scene.chunkB = chunkIds[2];
+    scene.chunkC = chunkIds[4];
+    return scene;
+}
+
+qray::FrustumPlanes MakeNegativeXFrustum()
+{
+    // Valid frustum whose visible half-space is strictly behind x = 0 (far away from Room C at x >= 9.5).
+    qray::FrustumPlanes f = {};
+    f.valid = true;
+    for (int p = 0; p < 6; ++p)
+    {
+        f.planes[p][0] = -1.0f;
+        f.planes[p][3] = 0.0f;
+    }
+    return f;
+}
+
+void TestWallIsolationAndDoorGap()
+{
+    ThreeRoomScene scene = BuildThreeRoomScene();
+    qray::VisibilityChunkSnapshot snap = scene.graph.GetSnapshot();
+    Check(snap.cullingActive, "chunk graph culling must be active");
+    Check(snap.chunkCount == 3u, "3-room scene must produce exactly 3 chunks");
+    Check(scene.chunkA != scene.chunkB && scene.chunkA != scene.chunkC && scene.chunkB != scene.chunkC,
+          "all three rooms must map to distinct chunk IDs");
+    Check(snap.connectivity != nullptr, "connectivity array must be populated");
+
+    Check(!snap.connectivity[scene.chunkA].Test(scene.chunkB), "solid wall must disconnect Room A and Room B");
+    Check(!snap.connectivity[scene.chunkB].Test(scene.chunkA), "solid wall must disconnect Room B and Room A");
+    Check(snap.connectivity[scene.chunkA].Test(scene.chunkC), "dynamic door gap must leave A and C connected");
+    Check(snap.connectivity[scene.chunkC].Test(scene.chunkA), "dynamic door gap must leave C and A connected");
+
+    // Room B light whose sphere reaches into Room A spatially, but static wall blocks connectivity.
+    const float roomBLight[3] = { -6.5f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 maskB = qray::ComputeLightChunkReachMask(snap, roomBLight, 8.0f, false);
+    Check(maskB.Test(scene.chunkB), "Room B light must include its own chunk");
+    Check(!maskB.Test(scene.chunkA), "Room B light must not leak into Room A through solid wall");
+
+    snap.activeMask = {};
+    snap.activeMask.Set(scene.chunkA);
+    Check(!maskB.Intersects(snap.activeMask), "Room B light must be culled when only Room A is active");
+
+    // Room C light confined inside Room C: culled while C is inactive, unculled immediately when C wakes.
+    const float roomCLight[3] = { 13.0f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 maskC = qray::ComputeLightChunkReachMask(snap, roomCLight, 3.0f, false);
+    Check(maskC.Test(scene.chunkC), "Room C light must include its own chunk");
+    Check(!maskC.Test(scene.chunkA), "short-reach Room C light must stay within Room C");
+    Check(!maskC.Intersects(snap.activeMask), "Room C light must be culled while Room C is inactive");
+
+    snap.activeMask.Set(scene.chunkC);
+    Check(maskC.Intersects(snap.activeMask), "Room C light must become visible immediately when C is active");
+
+    // Room C doorway light reaching across the dynamic door gap must include Room A via static connectivity.
+    const float roomCDoorLight[3] = { 10.0f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 maskCDoor = qray::ComputeLightChunkReachMask(snap, roomCDoorLight, 7.0f, false);
+    Check(maskCDoor.Test(scene.chunkC), "doorway light must include Room C");
+    Check(maskCDoor.Test(scene.chunkA), "doorway light across dynamic door gap must include connected Room A");
+}
+
+void TestHysteresisAndDoorWake()
+{
+    ThreeRoomScene scene = BuildThreeRoomScene();
+    const float camA[3] = { 2.0f, 2.0f, 2.0f };
+    const qray::FrustumPlanes negX = MakeNegativeXFrustum();
+    const uint32_t zeroGpu[qray::kVisibilityChunkMaskWords] = {};
+    const std::vector<std::array<float, 6>> noMovers;
+
+    for (uint32_t frame = 1u; frame <= qray::kVisibilityHysteresisFrames + 2u; ++frame)
+    {
+        scene.graph.UpdateFrameVisibility(camA, negX, zeroGpu, false, noMovers, frame);
+    }
+
+    const float roomCLight[3] = { 13.0f, 2.0f, 2.0f };
+    qray::VisibilityChunkSnapshot snap = scene.graph.GetSnapshot();
+    const qray::VisibilityMask512 maskC = qray::ComputeLightChunkReachMask(snap, roomCLight, 3.0f, false);
+    Check(!snap.activeMask.Test(scene.chunkC), "Room C must decay inactive after hysteresis frames");
+    Check(!maskC.Intersects(snap.activeMask), "Room C light must be culled after Room C decays inactive");
+
+    const std::vector<std::array<float, 6>> doorMover = { { 6.8f, 1.2f, 1.2f, 7.2f, 2.8f, 2.8f } };
+    scene.graph.UpdateFrameVisibility(camA, negX, zeroGpu, false, doorMover, qray::kVisibilityHysteresisFrames + 3u);
+    snap = scene.graph.GetSnapshot();
+    Check(snap.activeMask.Test(scene.chunkC), "moving dynamic door must wake Room C");
+    Check(maskC.Intersects(snap.activeMask), "Room C light must wake immediately when door wakes Room C");
+}
+
+void TestGlobalAndFallbackMasks()
+{
+    ThreeRoomScene scene = BuildThreeRoomScene();
+    const qray::VisibilityChunkSnapshot snap = scene.graph.GetSnapshot();
+    const float pos[3] = { 13.0f, 2.0f, 2.0f };
+
+    const qray::VisibilityMask512 globalFlag = qray::ComputeLightChunkReachMask(snap, pos, 1.0f, true);
+    Check(globalFlag.PopCount() == qray::kMaxVisibilityChunks, "directional/global light must return all-1 mask");
+
+    const qray::VisibilityMask512 reach200 = qray::ComputeLightChunkReachMask(snap, pos, 200.0f, false);
+    Check(reach200.PopCount() == qray::kMaxVisibilityChunks, "reach == 200m light must return all-1 mask");
+
+    const qray::VisibilityMask512 reachInf = qray::ComputeLightChunkReachMask(
+        snap, pos, std::numeric_limits<float>::infinity(), false);
+    Check(reachInf.PopCount() == qray::kMaxVisibilityChunks, "non-finite reach light must return all-1 mask");
+
+    const float nanPos[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+    const qray::VisibilityMask512 badPos = qray::ComputeLightChunkReachMask(snap, nanPos, 4.0f, false);
+    Check(badPos.PopCount() == qray::kMaxVisibilityChunks, "non-finite origin light must return all-1 mask");
+
+    qray::VisibilityChunkSnapshot inactiveSnap = snap;
+    inactiveSnap.cullingActive = false;
+    const qray::VisibilityMask512 inactiveMask = qray::ComputeLightChunkReachMask(inactiveSnap, pos, 2.0f, false);
+    Check(inactiveMask.PopCount() == qray::kMaxVisibilityChunks, "inactive snapshot must return all-1 mask");
+
+    // Gap light outside all chunks expanded by 0.5m falls back to pure sphereMask.
+    const float gapLight[3] = { 6.75f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 gapMask = qray::ComputeLightChunkReachMask(snap, gapLight, 2.5f, false);
+    Check(gapMask.Test(scene.chunkA) && gapMask.Test(scene.chunkC), "gap light must include chunks within sphere");
+    Check(!gapMask.Test(scene.chunkB), "gap light must exclude far chunk B");
+
+    // Light just outside Room C within 0.5m AABB expansion gets Room C as home chunk.
+    const float nearCLight[3] = { 9.1f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 nearCMask = qray::ComputeLightChunkReachMask(snap, nearCLight, 0.2f, false);
+    Check(nearCMask.Test(scene.chunkC), "light within 0.5m pad of Room C must keep Room C in home mask");
+}
+
+} // namespace
+
+int main()
+{
+    TestWallIsolationAndDoorGap();
+    TestHysteresisAndDoorWake();
+    TestGlobalAndFallbackMasks();
+
+    if (g_failures != 0)
+    {
+        std::fprintf(stderr, "LightChunkCullingTests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("LightChunkCullingTests: ALL PASSED\n");
+    return 0;
+}

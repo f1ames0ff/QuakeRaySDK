@@ -2051,6 +2051,8 @@ void qray::LightManager::ResetLightGridState()
     lightGridOracle.Reset();
     lightGridStats = {};
     lightGridOracleDirty = false;
+    cachedLightChunkMasks.clear();
+    lastCulledGridLightCount = 0u;
     for (int i = 0; i < 3; i++)
     {
         finalizedGridViewOrigin[i] = 0.0f;
@@ -2882,8 +2884,70 @@ void qray::LightManager::ResolveCachedLightGridGeomLocked(const ShLightEncoded &
     }
 }
 
-void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
-                                           const float viewOrigin[3], uint32_t frameId)
+uint32_t qray::LightManager::GetLastCulledGridLightCount() const
+{
+    return lastCulledGridLightCount;
+}
+
+qray::VisibilityMask512 qray::LightManager::ResolveCachedLightChunkMaskLocked(
+    const VisibilityChunkSnapshot &snapshot,
+    const LightGridSource &source,
+    bool isGlobal)
+{
+    constexpr float kCacheEpsilon = 0.05f;
+    const auto it = cachedLightChunkMasks.find(source.uid);
+    if (it != cachedLightChunkMasks.end())
+    {
+        const CachedLightChunkMask &c = it->second;
+        const bool sameOrigin =
+            std::fabs(c.origin[0] - source.origin[0]) <= kCacheEpsilon &&
+            std::fabs(c.origin[1] - source.origin[1]) <= kCacheEpsilon &&
+            std::fabs(c.origin[2] - source.origin[2]) <= kCacheEpsilon;
+        const bool sameReach = std::fabs(c.reach - source.reach) <= kCacheEpsilon;
+        if (c.staticGeneration == snapshot.staticGeneration &&
+            c.isGlobal == isGlobal &&
+            sameOrigin &&
+            sameReach)
+        {
+            return c.mask;
+        }
+    }
+
+    const VisibilityMask512 mask =
+        ComputeLightChunkReachMask(snapshot, source.origin, source.reach, isGlobal);
+    if (cachedLightChunkMasks.size() > LIGHT_ARRAY_ENTRY_COUNT * 2u)
+    {
+        cachedLightChunkMasks.clear();
+    }
+    CachedLightChunkMask entry = {};
+    entry.staticGeneration = snapshot.staticGeneration;
+    std::memcpy(entry.origin, source.origin, sizeof(entry.origin));
+    entry.reach = source.reach;
+    entry.isGlobal = isGlobal;
+    entry.mask = mask;
+    cachedLightChunkMasks[source.uid] = entry;
+    return mask;
+}
+
+bool qray::LightManager::ShouldCullLightByChunksLocked(const VisibilityChunkSnapshot &snapshot,
+                                                       const LightGridSource &source,
+                                                       uint32_t lightIndex,
+                                                       const ShLightEncoded *pEncodedLights)
+{
+    const bool isGlobal =
+        (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr &&
+         pEncodedLights[lightIndex].lightType == LIGHT_TYPE_DIRECTIONAL) ||
+        source.reach >= kGlobalLightReachMeters;
+    const VisibilityMask512 reachMask =
+        ResolveCachedLightChunkMaskLocked(snapshot, source, isGlobal);
+    return !isGlobal && !reachMask.Intersects(snapshot.activeMask);
+}
+
+void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
+                                           bool enabled,
+                                           const float viewOrigin[3],
+                                           uint32_t frameId,
+                                           const VisibilityChunkSnapshot *pVisibilityChunks)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     std::lock_guard<std::mutex> registryLock(registryMutex);
@@ -2901,39 +2965,44 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
         prevFinalizedGridSources.clear();
     }
     finalizedGridSources.clear();
+    lastCulledGridLightCount = 0u;
 
-    const uint32_t count = enabled
+    const uint32_t candidateCount = enabled
         ? std::min<uint32_t>(uint32_t(nativeGridSources.size()), Q2_LIGHT_GRID_SOURCE_CAPACITY)
         : 0u;
-    finalizedGridEnabled = enabled && count > 0u;
+    const bool chunkCullActive = pVisibilityChunks != nullptr &&
+                                 pVisibilityChunks->cullingActive &&
+                                 pVisibilityChunks->chunkCount > 0u;
     lastGridEnabled = enabled;
-
-    lightGridStats = {};
-    lightGridStats.cells = LightGrid::kCells;
-    lightGridStats.cascades = LightGrid::kCascades;
-    lightGridStats.enabled = finalizedGridEnabled ? 1u : 0u;
-    lightGridStats.sources = count;
 
     float snapOrigin[3] = {};
     ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, snapOrigin);
 
     ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
     ShLightGridObb *pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
-    if (count > 0u)
+    uint32_t emittedCount = 0u;
+    if (candidateCount > 0u)
     {
         const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
         const ShLightEncoded *pEncodedLights =
             static_cast<const ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
         const ShDtalMember *pDtalMembers = dtalMembersCpu.empty() ? nullptr : dtalMembersCpu.data();
 
-        finalizedGridSources.reserve(count);
-        for (uint32_t i = 0; i < count; i++)
+        finalizedGridSources.reserve(candidateCount);
+        for (uint32_t i = 0; i < candidateCount; i++)
         {
             LightGridSource source = nativeGridSources[i];
             ApplyGridReachOverride(source, gridReachOverridesActive, gridReachOverrides);
 
             const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
             source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+            if (chunkCullActive &&
+                ShouldCullLightByChunksLocked(*pVisibilityChunks, source, lightIndex, pEncodedLights))
+            {
+                lastCulledGridLightCount++;
+                continue;
+            }
+
             uint32_t dirBits = 0u;
             if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
             {
@@ -2942,13 +3011,22 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
                                                  source.obb, dirBits);
             }
             finalizedGridSources.push_back(source);
-            EncodeFinalizedGridEntry(source, lightIndex, snapOrigin, dirBits, pDst[i]);
-            EncodeShLightGridObb(source.obb, pDstObbs[i]);
+            EncodeFinalizedGridEntry(source, lightIndex, snapOrigin, dirBits, pDst[emittedCount]);
+            EncodeShLightGridObb(source.obb, pDstObbs[emittedCount]);
+            emittedCount++;
         }
     }
 
+    finalizedGridEnabled = enabled && emittedCount > 0u;
+
+    lightGridStats = {};
+    lightGridStats.cells = LightGrid::kCells;
+    lightGridStats.cascades = LightGrid::kCascades;
+    lightGridStats.enabled = finalizedGridEnabled ? 1u : 0u;
+    lightGridStats.sources = emittedCount;
+
     const uint64_t contentHash =
-        ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, pDstObbs, count);
+        ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, pDstObbs, emittedCount);
     const uint32_t gridSeed = finalizedGridEnabled ? ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
     FillLightGridHeaderWords(pHeader, snapOrigin, gridSeed, lightGridStats);
 
@@ -2968,7 +3046,7 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
         finalizedGridRevision++;
     }
 
-    publishedGridSources[frameIndex] = count;
+    publishedGridSources[frameIndex] = emittedCount;
     gridSourcesCopyPending[frameIndex] = sourcesCopyNeeded;
     gridHeaderCopyPending[frameIndex] = headerCopyNeeded;
     pendingSlotGridHash[frameIndex] = contentHash;

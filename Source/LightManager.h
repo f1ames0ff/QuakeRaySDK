@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "FlatUidTable.h"
 #include "LightDefs.h"
 #include "LightGrid.h"
+#include "VisibilityChunkGraph.h"
 
 namespace qray
 {
@@ -37,6 +40,106 @@ struct ShDtalMember;
 struct ShLightEncoded;
 
 constexpr uint64_t kLightUidHole = ~0ull;
+constexpr float kGlobalLightReachMeters = 200.0f;
+constexpr float kLightChunkPadMeters = 0.5f;
+
+namespace light_chunk_detail
+{
+
+inline VisibilityMask512 MakeAllOnesVisibilityMask() noexcept
+{
+    VisibilityMask512 mask;
+    for (uint32_t i = 0u; i < kVisibilityChunkMaskQwords; ++i)
+    {
+        mask.words[i] = ~uint64_t(0u);
+    }
+    return mask;
+}
+
+inline bool ShouldBypassLightChunkMask(const VisibilityChunkSnapshot &snapshot,
+                                       const float origin[3],
+                                       float reach,
+                                       bool isGlobalLight) noexcept
+{
+    if (isGlobalLight || !std::isfinite(reach) || reach >= kGlobalLightReachMeters)
+    {
+        return true;
+    }
+    if (!snapshot.cullingActive || snapshot.chunkCount == 0u || snapshot.chunks == nullptr || origin == nullptr)
+    {
+        return true;
+    }
+    return !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2]);
+}
+
+inline float PointAabbDistSqAndHome(const float origin[3],
+                                    const VisibilityChunkDesc &chunk,
+                                    float pad,
+                                    bool &outInExpanded) noexcept
+{
+    float distSq = 0.0f;
+    outInExpanded = true;
+    for (int k = 0; k < 3; ++k)
+    {
+        const float lo = chunk.aabbMin[k];
+        const float hi = chunk.aabbMax[k];
+        const float d = (origin[k] < lo) ? (lo - origin[k]) : ((origin[k] > hi) ? (origin[k] - hi) : 0.0f);
+        distSq += d * d;
+        if (origin[k] < lo - pad || origin[k] > hi + pad)
+        {
+            outInExpanded = false;
+        }
+    }
+    return distSq;
+}
+
+} // namespace light_chunk_detail
+
+inline VisibilityMask512 ComputeLightChunkReachMask(const VisibilityChunkSnapshot &snapshot,
+                                                    const float origin[3],
+                                                    float reach,
+                                                    bool isGlobalLight)
+{
+    if (light_chunk_detail::ShouldBypassLightChunkMask(snapshot, origin, reach, isGlobalLight))
+    {
+        return light_chunk_detail::MakeAllOnesVisibilityMask();
+    }
+
+    const uint32_t count = std::min(snapshot.chunkCount, kMaxVisibilityChunks);
+    const float radius = std::max(reach, 0.0f) + kLightChunkPadMeters;
+    const float radiusSq = radius * radius;
+    VisibilityMask512 sphereMask;
+    VisibilityMask512 homeMask;
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        bool inExpanded = false;
+        const float distSq = light_chunk_detail::PointAabbDistSqAndHome(
+            origin, snapshot.chunks[c], kLightChunkPadMeters, inExpanded);
+        if (distSq <= radiusSq)
+        {
+            sphereMask.Set(c);
+        }
+        if (inExpanded)
+        {
+            homeMask.Set(c);
+        }
+    }
+
+    if (homeMask.Any() && snapshot.connectivity != nullptr)
+    {
+        VisibilityMask512 connMask;
+        for (uint32_t h = 0u; h < count; ++h)
+        {
+            if (homeMask.Test(h))
+            {
+                connMask.OrWith(snapshot.connectivity[h]);
+            }
+        }
+        sphereMask.AndWith(connMask);
+        sphereMask.OrWith(homeMask);
+    }
+    return sphereMask;
+}
 
 class LightManager
 {
@@ -104,7 +207,12 @@ public:
     };
 
     void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
-    void FinalizeLightGrid(uint32_t frameIndex, bool enabled, const float viewOrigin[3], uint32_t frameId);
+    void FinalizeLightGrid(uint32_t frameIndex,
+                           bool enabled,
+                           const float viewOrigin[3],
+                           uint32_t frameId,
+                           const VisibilityChunkSnapshot *pVisibilityChunks = nullptr);
+    uint32_t GetLastCulledGridLightCount() const;
     bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
     uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
     uint32_t GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const;
@@ -195,6 +303,13 @@ private:
     void ResolveCachedLightGridGeomLocked(const ShLightEncoded &encoded, const LightGridSource &source,
                                           const ShDtalMember *pDtalMembers, uint32_t dtalCount,
                                           LightGridObb &outObb, uint32_t &outDirBits);
+    VisibilityMask512 ResolveCachedLightChunkMaskLocked(const VisibilityChunkSnapshot &snapshot,
+                                                        const LightGridSource &source,
+                                                        bool isGlobal);
+    bool ShouldCullLightByChunksLocked(const VisibilityChunkSnapshot &snapshot,
+                                       const LightGridSource &source,
+                                       uint32_t lightIndex,
+                                       const ShLightEncoded *pEncodedLights);
     void FlushPrevToCurStagingLocked(uint32_t frameIndex) const;
 
     void CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
@@ -253,6 +368,17 @@ private:
         LightGridObb obb = {};
     };
     robin_hood::unordered_flat_map<uint64_t, CachedLightGridGeom> cachedLightGridGeom;
+
+    struct CachedLightChunkMask
+    {
+        uint32_t          staticGeneration = 0u;
+        float             origin[3] = {};
+        float             reach = 0.0f;
+        bool              isGlobal = false;
+        VisibilityMask512 mask = {};
+    };
+    robin_hood::unordered_flat_map<uint64_t, CachedLightChunkMask> cachedLightChunkMasks;
+    uint32_t lastCulledGridLightCount = 0u;
 
     Buffer                      lightGridOffsets;
     Buffer                      lightGridIds;
