@@ -797,26 +797,6 @@ void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frame
     }
 }
 
-void ASManager::OnVertexPreprocessingBegin(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic)
-{
-    if (!onlyDynamic)
-    {
-        collectorStatic->InsertVertexPreprocessBeginBarrier(cmd);
-    }
-
-    collectorDynamic[frameIndex]->InsertVertexPreprocessBeginBarrier(cmd);
-}
-
-void ASManager::OnVertexPreprocessingFinish(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic)
-{
-    if (!onlyDynamic)
-    {
-        collectorStatic->InsertVertexPreprocessFinishBarrier(cmd);
-    }
-
-    collectorDynamic[frameIndex]->InsertVertexPreprocessFinishBarrier(cmd);
-}
-
 VkDescriptorSet ASManager::GetBuffersDescSet(uint32_t frameIndex) const
 {
     return buffersDescSets[frameIndex];

@@ -21,7 +21,6 @@
 #include "FlatUidTable.h"
 #include "LightManager.h"
 #include "LiquidWaveMesh.h"
-#include "VertexPreprocessing.h"
 
 #include <atomic>
 #include <cstdint>
@@ -48,9 +47,7 @@ public:
         std::shared_ptr<PhysicalDevice> physDevice,
         std::shared_ptr<MemoryAllocator> &allocator,
         std::shared_ptr<CommandBufferManager> &cmdManager,
-        std::shared_ptr<TextureManager> &textureManager,
-        const std::shared_ptr<const GlobalUniform> &uniform,
-        const std::shared_ptr<const ShaderManager> &shaderManager);
+        std::shared_ptr<TextureManager> &textureManager);
 
     ~Scene();
 
@@ -104,7 +101,6 @@ void FlushDeferredLightUploads();
 
     const std::shared_ptr<ASManager> &GetASManager();
     const std::shared_ptr<LightManager> &GetLightManager();
-    const std::shared_ptr<VertexPreprocessing> &GetVertexPreprocessing();
 
     bool HasAABB() const;
     void GetAABB(float outMin[3], float outMax[3]) const;
@@ -134,7 +130,6 @@ private:
     std::shared_ptr<ASManager> asManager;
     std::shared_ptr<LightManager> lightManager;
     std::shared_ptr<GeomInfoManager> geomInfoMgr;
-    std::shared_ptr<VertexPreprocessing> vertPreproc;
 
     FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;

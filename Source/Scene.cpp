@@ -32,9 +32,7 @@ qray::Scene::Scene(
     std::shared_ptr<PhysicalDevice> _physDevice,
     std::shared_ptr<MemoryAllocator> &_allocator,
     std::shared_ptr<CommandBufferManager> &_cmdManager,
-    std::shared_ptr<TextureManager> &_textureManager,
-    const std::shared_ptr<const GlobalUniform> &_uniform,
-    const std::shared_ptr<const ShaderManager> &_shaderManager)
+    std::shared_ptr<TextureManager> &_textureManager)
 :
     isRecordingStatic(false),
     submittedStaticInCurrentFrame(false),
@@ -53,8 +51,6 @@ qray::Scene::Scene(
     geomInfoMgr = std::make_shared<GeomInfoManager>(_device, _allocator);
 
     asManager = std::make_shared<ASManager>(_device, _physDevice, _allocator, _cmdManager, _textureManager, geomInfoMgr);
-
-    vertPreproc = std::make_shared<VertexPreprocessing>(_device, _uniform, asManager, _shaderManager);
 }
 
 qray::Scene::~Scene()
@@ -609,11 +605,6 @@ const std::shared_ptr<ASManager> &qray::Scene::GetASManager()
 const std::shared_ptr<LightManager> &qray::Scene::GetLightManager()
 {
     return lightManager;
-}
-
-const std::shared_ptr<VertexPreprocessing> &qray::Scene::GetVertexPreprocessing()
-{
-    return vertPreproc;
 }
 
 bool qray::Scene::DoesUniqueIDExist(uint64_t uniqueID) const

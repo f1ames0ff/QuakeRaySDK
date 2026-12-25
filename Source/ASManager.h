@@ -175,10 +175,6 @@ public:
     void CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frameIndex);
 
 
-    void OnVertexPreprocessingBegin(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic);
-    void OnVertexPreprocessingFinish(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic);
-
-
     VkDescriptorSet GetBuffersDescSet(uint32_t frameIndex) const;
     VkDescriptorSet GetTLASDescSet(uint32_t frameIndex) const;
 

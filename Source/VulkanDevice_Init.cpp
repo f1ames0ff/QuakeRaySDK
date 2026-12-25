@@ -615,9 +615,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         physDevice,
         memAllocator,
         cmdManager,
-        textureManager,
-        uniform,
-        shaderManager);
+        textureManager);
 
     tonemapping         = std::make_shared<Tonemapping>(
         device,
@@ -651,7 +649,6 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     shaderManager->Subscribe(decalManager);
     shaderManager->Subscribe(tonemapping);
-    shaderManager->Subscribe(scene->GetVertexPreprocessing());
 
     framebuffers->Subscribe(decalManager);
     framebuffers->Subscribe(amdFsr);

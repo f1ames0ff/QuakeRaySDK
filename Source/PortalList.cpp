@@ -24,12 +24,9 @@
 static_assert(sizeof(qray::ShPortalInstance) % 16 == 0);
 static_assert(qray::detail::PORTAL_LIST_BITCOUNT == PORTAL_MAX_COUNT);
 
-qray::PortalList::PortalList(VkDevice _device, std::shared_ptr<MemoryAllocator> _allocator) :
-    device(_device),
-    descPool(VK_NULL_HANDLE),
-    descSetLayout(VK_NULL_HANDLE),
-    descSet(VK_NULL_HANDLE)
+qray::PortalList::PortalList(VkDevice _device, std::shared_ptr<MemoryAllocator> _allocator)
 {
+    (void)_device;
     buffer = std::make_shared<AutoBuffer>(std::move(_allocator));
     buffer->Create(
         PORTAL_MAX_COUNT * sizeof(ShPortalInstance),
@@ -39,14 +36,6 @@ qray::PortalList::PortalList(VkDevice _device, std::shared_ptr<MemoryAllocator> 
 
 qray::PortalList::~PortalList()
 {
-    if (descPool != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorPool(device, descPool, nullptr);
-    }
-    if (descSetLayout != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorSetLayout(device, descSetLayout, nullptr);
-    }
 }
 
 void qray::PortalList::Upload(uint32_t frameIndex, const QrPortalUploadInfo &info)
@@ -90,75 +79,4 @@ VkDeviceSize qray::PortalList::GetBufferSize() const
 void qray::PortalList::ResetUploads()
 {
     uploadedIndices.reset();
-}
-
-VkDescriptorSet qray::PortalList::GetDescSet(uint32_t frameIndex) const
-{
-    return descSet;
-}
-
-VkDescriptorSetLayout qray::PortalList::GetDescSetLayout() const
-{
-    return descSetLayout;
-}
-
-void qray::PortalList::CreateDescriptors()
-{
-    VkDescriptorSetLayoutBinding binding = {};
-    binding.binding = BINDING_PORTAL_INSTANCES;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo = {};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 1;
-    layoutInfo.pBindings = &binding;
-
-    VkResult r = vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &descSetLayout);
-    VK_CHECKERROR(r);
-
-    SET_DEBUG_NAME(device, descSetLayout, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, "Portals Desc set layout");
-
-    VkDescriptorPoolSize poolSize = {};
-    poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSize.descriptorCount = MAX_FRAMES_IN_FLIGHT;
-
-    VkDescriptorPoolCreateInfo poolInfo = {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-    poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT;
-
-    r = vkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
-    VK_CHECKERROR(r);
-
-    SET_DEBUG_NAME(device, descPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, "Portals Desc pool");
-
-    VkDescriptorSetAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocInfo.descriptorPool = descPool;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &descSetLayout;
-
-    r = vkAllocateDescriptorSets(device, &allocInfo, &descSet);
-    VK_CHECKERROR(r);
-
-    SET_DEBUG_NAME(device, descSet, VK_OBJECT_TYPE_DESCRIPTOR_SET, "Portals Desc set");
-
-    VkDescriptorBufferInfo bufInfo = {};
-    bufInfo.buffer = buffer->GetDeviceLocal();
-    bufInfo.offset = 0;
-    bufInfo.range = VK_WHOLE_SIZE;
-
-    VkWriteDescriptorSet wrt = {};
-    wrt.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    wrt.dstSet = descSet;
-    wrt.dstBinding = BINDING_PORTAL_INSTANCES;
-    wrt.dstArrayElement = 0;
-    wrt.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    wrt.descriptorCount = 1;
-    wrt.pBufferInfo = &bufInfo;
-
-    vkUpdateDescriptorSets(device, 1, &wrt, 0, nullptr);
 }
