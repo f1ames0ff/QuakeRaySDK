@@ -32,7 +32,7 @@ constexpr float kClusterSplitMaxMeters = 16.0f;
 constexpr float kSpatialTargetMeters = 10.0f;
 constexpr uint32_t kSpatialTargetGeomsPerChunk = 6u;
 constexpr float kCameraJumpResetDistSq = 16.0f;
-constexpr float kCameraKeepAliveDistSq = 16.0f;
+constexpr float kCameraKeepAliveDistSq = 2.25f;
 constexpr float kDirtyMoverWakeRadius = 3.0f;
 constexpr float kFrustumChunkPadMeters = 0.25f;
 constexpr float kLightUnboundedReachMeters = 200.0f;
@@ -926,12 +926,15 @@ void VisibilityChunkGraph::WakeChunkAndNeighbors(uint32_t chunkId,
     }
 }
 
-void VisibilityChunkGraph::RefreshNearbyChunks(const float cameraPos[3],
+void VisibilityChunkGraph::RefreshNearbyChunks(uint32_t camChunk,
+                                                 const float cameraPos[3],
                                                  std::vector<uint8_t> &refreshed) noexcept
 {
+    const VisibilityMask512 &camConn = connectivity[camChunk];
     for (uint32_t c = 0u; c < static_cast<uint32_t>(chunks.size()); ++c)
     {
-        if (PointToAabbDistSq(cameraPos, chunks[c].aabbMin, chunks[c].aabbMax) <= kCameraKeepAliveDistSq)
+        if (camConn.Test(c) &&
+            PointToAabbDistSq(cameraPos, chunks[c].aabbMin, chunks[c].aabbMax) <= kCameraKeepAliveDistSq)
         {
             holdFrames[c] = kVisibilityHysteresisFrames;
             refreshed[c] = 1u;
@@ -1015,7 +1018,7 @@ void VisibilityChunkGraph::UpdateFrameVisibility(
 
     holdFrames[camChunk] = kVisibilityHysteresisFrames;
     refreshed[camChunk] = 1u;
-    RefreshNearbyChunks(cameraPos, refreshed);
+    RefreshNearbyChunks(camChunk, cameraPos, refreshed);
 
     if (hasValidGpuFeedback && gpuVisWords != nullptr)
     {
@@ -1031,14 +1034,17 @@ void VisibilityChunkGraph::UpdateFrameVisibility(
         }
     }
 
-    const VisibilityMask512 &camConn = connectivity[camChunk];
-    for (uint32_t c = 0u; c < count; ++c)
+    if (!hasValidGpuFeedback)
     {
-        if (camConn.Test(c) &&
-            frustum.IntersectsAabb(chunks[c].aabbMin, chunks[c].aabbMax, kFrustumChunkPadMeters))
+        const VisibilityMask512 &camConn = connectivity[camChunk];
+        for (uint32_t c = 0u; c < count; ++c)
         {
-            holdFrames[c] = kVisibilityHysteresisFrames;
-            refreshed[c] = 1u;
+            if (camConn.Test(c) &&
+                frustum.IntersectsAabb(chunks[c].aabbMin, chunks[c].aabbMax, kFrustumChunkPadMeters))
+            {
+                holdFrames[c] = kVisibilityHysteresisFrames;
+                refreshed[c] = 1u;
+            }
         }
     }
 

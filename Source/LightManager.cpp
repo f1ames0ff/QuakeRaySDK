@@ -2943,6 +2943,33 @@ bool qray::LightManager::ShouldCullLightByChunksLocked(const VisibilityChunkSnap
     return !isGlobal && !reachMask.Intersects(snapshot.activeMask);
 }
 
+namespace
+{
+
+bool IsViewNearStaticChunks(const qray::VisibilityChunkSnapshot &snapshot,
+                            const float viewOrigin[3]) noexcept
+{
+    if (viewOrigin == nullptr || snapshot.chunks == nullptr || snapshot.chunkCount == 0u)
+    {
+        return false;
+    }
+    constexpr float kMaxViewToStaticChunkDistSq = 16.0f; // 4.0 m
+    const uint32_t count = std::min(snapshot.chunkCount, qray::kMaxVisibilityChunks);
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        bool dummyInExpanded = false;
+        if (qray::light_chunk_detail::PointAabbDistSqAndHome(
+                viewOrigin, snapshot.chunks[c], qray::kLightChunkPadMeters, dummyInExpanded) <=
+            kMaxViewToStaticChunkDistSq)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
                                            bool enabled,
                                            const float viewOrigin[3],
@@ -2972,7 +2999,8 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
         : 0u;
     const bool chunkCullActive = pVisibilityChunks != nullptr &&
                                  pVisibilityChunks->cullingActive &&
-                                 pVisibilityChunks->chunkCount > 0u;
+                                 pVisibilityChunks->chunkCount > 0u &&
+                                 IsViewNearStaticChunks(*pVisibilityChunks, viewOrigin);
     lastGridEnabled = enabled;
 
     float snapOrigin[3] = {};

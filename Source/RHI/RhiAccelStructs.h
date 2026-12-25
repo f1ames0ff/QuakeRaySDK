@@ -233,7 +233,8 @@ public:
                                uint32_t frameIndex,
                                nvrhi::IBuffer *pUniformBuffer,
                                nvrhi::IBindingSet *pRayStatsSet);
-    void UpdateFrameChunkVisibility(const float cameraPos[3],
+    void UpdateFrameChunkVisibility(uint32_t frameIndex,
+                                    const float cameraPos[3],
                                     const float viewProjColMajor[16],
                                     const uint32_t gpuVisWords[16],
                                     bool hasValidGpuFeedback,
@@ -1152,6 +1153,7 @@ private:
     nvrhi::BufferHandle chunkAabbBuffer;
     uint32_t chunkAabbCount = 0u;
     uint32_t lastVisibilityStaticGeneration = UINT32_MAX;
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> gpuFeedbackSlotStaticGeneration;
     uint32_t lastVisibilityFrameId = 0u;
     float lastCameraPos[3] = {};
     FrustumPlanes lastFrustum;

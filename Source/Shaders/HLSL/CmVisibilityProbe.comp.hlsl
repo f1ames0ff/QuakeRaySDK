@@ -39,7 +39,7 @@ struct VisibilityProbePush
 [[vk::push_constant]] ConstantBuffer<VisibilityProbePush> g_probePush;
 
 static const uint kProbeRayCount = 512u;
-static const float kProbeTMin = 0.05;
+static const float kProbeTMin = 0.0001;
 static const float kProbeHitBackoff = 0.05;
 static const float kPi = 3.14159265359;
 static const float kGoldenAngle = 2.39996322973;
@@ -88,8 +88,8 @@ float3 sampleBounceCone(float3 centerDir, uint tid, uint frameSeed)
 {
     const float u0 = probeRand01(tid * 1973u ^ frameSeed * 9277u ^ 0x9E3779B9u);
     const float u1 = probeRand01(tid * 26699u ^ frameSeed * 31991u ^ 0x85EBCA6Bu);
-    // Cosine-weighted 60-degree cone (cosTheta in [0.5, 1.0]) around -dir0 avoids vertex fetches.
-    const float cosTheta = sqrt(lerp(0.25, 1.0, u0));
+    // Cosine-weighted 45-degree cone (cosTheta in [sqrt(0.5), 1.0]) around -dir0 avoids vertex fetches.
+    const float cosTheta = sqrt(lerp(0.5, 1.0, u0));
     const float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
     const float phi = 2.0 * kPi * u1;
 
@@ -235,7 +235,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     markVisibleAabbsAlongRay(origin0, dir0, tMaxSlab0, chunkCount);
 
-    if (!hit0 || (instCustom0 & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0u)
+    if (!hit0 || tHit0 <= kProbeHitBackoff || (instCustom0 & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0u)
     {
         return;
     }

@@ -125,6 +125,13 @@ inline VisibilityMask512 ComputeLightChunkReachMask(const VisibilityChunkSnapsho
         }
     }
 
+    if (!homeMask.Any() && !sphereMask.Any())
+    {
+        // Light lies outside all static chunks and does not reach any static chunk
+        // (e.g., dynamic-only room or exterior); static chunk visibility cannot prove occlusion.
+        return light_chunk_detail::MakeAllOnesVisibilityMask();
+    }
+
     if (homeMask.Any() && snapshot.connectivity != nullptr)
     {
         VisibilityMask512 connMask;

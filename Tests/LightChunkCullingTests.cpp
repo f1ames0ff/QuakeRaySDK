@@ -226,6 +226,12 @@ void TestGlobalAndFallbackMasks()
     const float nearCLight[3] = { 9.1f, 2.0f, 2.0f };
     const qray::VisibilityMask512 nearCMask = qray::ComputeLightChunkReachMask(snap, nearCLight, 0.2f, false);
     Check(nearCMask.Test(scene.chunkC), "light within 0.5m pad of Room C must keep Room C in home mask");
+
+    // Light completely outside all static chunks (e.g., dynamic-only room or exterior) must never be culled.
+    const float outsideLight[3] = { 60.0f, 2.0f, 2.0f };
+    const qray::VisibilityMask512 outsideMask = qray::ComputeLightChunkReachMask(snap, outsideLight, 10.0f, false);
+    Check(outsideMask.PopCount() == qray::kMaxVisibilityChunks,
+          "light completely outside all static chunks must return all-1 mask");
 }
 
 } // namespace

@@ -2934,6 +2934,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     }
     FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode,
                               compactedVolumetricSmokePuffs, pSmokeCull, sky);
+    lastUploadedSmokePuffCount = sky.volumetricSmokePuffCount;
 
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());
@@ -3415,7 +3416,7 @@ void VulkanDevice::PrepareDrawFrameRenderInputs(const QrDrawFrameInfo &drawInfo,
         if (rhiAccelStructs != nullptr)
         {
             rhiAccelStructs->UpdateFrameChunkVisibility(
-                gu->cameraPosition, viewProj, lastGpuChunkVisMask, hasValidGpuChunkFeedback, gu->frameId);
+                frameIndex, gu->cameraPosition, viewProj, lastGpuChunkVisMask, hasValidGpuChunkFeedback, gu->frameId);
         }
         if (decalManager != nullptr)
         {
@@ -5013,8 +5014,11 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     const bool gridEnabled =
         (illum == nullptr || illum->idTech8Configured == QR_FALSE) ? true : (illum->lightGridEnabled != 0);
     const ShGlobalUniform *gu = uniform->GetData();
-    // Stage 3.1: coordinator passes rhiAccelStructs->GetVisibilityChunkSnapshot() after merging p3-light-cull
-    scene->GetLightManager()->FinalizeLightGrid(frameIndex, gridEnabled, gu->cameraPosition, gu->frameId);
+    const VisibilityChunkSnapshot visSnapshot =
+        (rhiAccelStructs != nullptr) ? rhiAccelStructs->GetVisibilityChunkSnapshot() : VisibilityChunkSnapshot{};
+    scene->GetLightManager()->FinalizeLightGrid(
+        frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
+        visSnapshot.cullingActive ? &visSnapshot : nullptr);
 }
 
 void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)
@@ -5072,6 +5076,31 @@ void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnost
         outDiagnostics.lightVolumeProbesDeviceBytes = rhiRtDirectPass->GetLightVolumeProbesByteSize();
         outDiagnostics.gridBuildDispatchCount = rhiRtDirectPass->GetGridBuildDispatchCount();
     }
+}
+
+void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiagnostics) const
+{
+    outDiagnostics = {};
+    if (rhiAccelStructs != nullptr)
+    {
+        outDiagnostics.staticChunkCount = rhiAccelStructs->GetStaticVisibilityChunkCount();
+        outDiagnostics.activeStaticChunkCount = rhiAccelStructs->GetActiveStaticChunkCount();
+        outDiagnostics.culledStaticChunkCount = rhiAccelStructs->GetCulledStaticChunkCount();
+        outDiagnostics.culledInstancedDrawCount = rhiAccelStructs->GetCulledInstancedDrawCount();
+        const VisibilityChunkSnapshot snap = rhiAccelStructs->GetVisibilityChunkSnapshot();
+        snap.activeMask.ToUint32Words(outDiagnostics.activeChunkMaskWords);
+    }
+    if (scene != nullptr && scene->GetLightManager() != nullptr)
+    {
+        outDiagnostics.culledGridLightCount = scene->GetLightManager()->GetLastCulledGridLightCount();
+    }
+    if (decalManager != nullptr)
+    {
+        outDiagnostics.uploadedDecalCount = decalManager->GetLastUploadedDecalCount();
+        outDiagnostics.culledDecalCount = decalManager->GetLastCulledDecalCount();
+    }
+    outDiagnostics.uploadedSmokePuffCount = lastUploadedSmokePuffCount;
+    outDiagnostics.lastGpuChunkVisMaskWord0 = lastGpuChunkVisMask[0];
 }
 
 void VulkanDevice::GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount)

@@ -402,6 +402,20 @@ bool TestHysteresisGpuAndDirtyMover()
         return false;
     }
 
+    // Closed dynamic door in front of camera with live GPU feedback reporting B unseen:
+    // B must decay cleanly after 24 frames even though B is connected & inside frustum.
+    const qray::FrustumPlanes towardB =
+        BuildCameraFrustum(camPos, 0.0f, -kPi * 0.5f, 16.0f / 9.0f, kPi * 0.5f, 0.5f, 30.0f);
+    for (uint32_t f = 51u; f <= 74u; ++f)
+    {
+        graph.UpdateFrameVisibility(camPos, towardB, emptyWords, true, noMovers, f);
+    }
+    if (!Check(!graph.GetSnapshot().activeMask.Test(b) && graph.GetSnapshot().activeMask.Test(a),
+               "connected room B behind closed door must decay when GPU feedback omits it"))
+    {
+        return false;
+    }
+
     // Light chunk mask blocks through solid wall into C, but unbounded reach ignores wall blocking.
     const float lightOrigin[3] = { 3.0f, 3.0f, 2.0f };
     const qray::VisibilityMask512 boundedLight = graph.ComputeLightChunkMask(lightOrigin, 15.0f);

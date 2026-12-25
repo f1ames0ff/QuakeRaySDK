@@ -167,6 +167,22 @@ struct VisibilityChunkSnapshot
     const VisibilityMask512 *connectivity = nullptr;
 };
 
+struct HybridCullingDiagnostics
+{
+    uint32_t staticChunkCount = 0u;
+    uint32_t activeStaticChunkCount = 0u;
+    uint32_t culledStaticChunkCount = 0u;
+    uint32_t culledInstancedDrawCount = 0u;
+    uint32_t culledGridLightCount = 0u;
+    uint32_t uploadedDecalCount = 0u;
+    uint32_t culledDecalCount = 0u;
+    uint32_t uploadedSmokePuffCount = 0u;
+    uint32_t lastGpuChunkVisMaskWord0 = 0u;
+    uint32_t activeChunkMaskWords[kVisibilityChunkMaskWords] = {};
+};
+
+bool GetHybridCullingDiagnostics(void *qrInstance, HybridCullingDiagnostics &outDiagnostics);
+
 class VisibilityChunkGraph
 {
 public:
@@ -195,7 +211,9 @@ public:
 private:
     uint32_t FindCameraChunk(const float cameraPos[3]) const noexcept;
     void WakeChunkAndNeighbors(uint32_t chunkId, std::vector<uint8_t> &refreshed) noexcept;
-    void RefreshNearbyChunks(const float cameraPos[3], std::vector<uint8_t> &refreshed) noexcept;
+    void RefreshNearbyChunks(uint32_t camChunk,
+                             const float cameraPos[3],
+                             std::vector<uint8_t> &refreshed) noexcept;
     void RefreshDirtyMoverChunks(const std::vector<std::array<float, 6>> &dirtyMoverAabbs,
                                  std::vector<uint8_t> &refreshed) noexcept;
     void FinalizeActiveMask(const std::vector<uint8_t> &refreshed) noexcept;

@@ -684,7 +684,10 @@ static void BuildDynamicHeadroom(const std::vector<nvrhi::rt::GeometryDesc> &geo
 namespace qray::rhi
 {
 
-RhiAccelStructs::RhiAccelStructs() = default;
+RhiAccelStructs::RhiAccelStructs()
+{
+    gpuFeedbackSlotStaticGeneration.fill(UINT32_MAX);
+}
 
 RhiAccelStructs::~RhiAccelStructs()
 {
@@ -1219,6 +1222,7 @@ void RhiAccelStructs::RetireStaticSet()
     visibilityProbeChunkKey = nullptr;
     visibilityChunkGraph.Reset();
     lastVisibilityStaticGeneration = UINT32_MAX;
+    gpuFeedbackSlotStaticGeneration.fill(UINT32_MAX);
     prevDirtyDynamicAabbs.clear();
     for (VertexDataCopies &copies : vertexDataCopies)
     {
@@ -3091,13 +3095,16 @@ void RhiAccelStructs::AppendPreparedDynamicInstances(uint32_t frameIndex,
             const uint32_t instanceIndex = static_cast<uint32_t>(instances.size());
             if (instanceIndex < MAX_TLAS_INSTANCES)
             {
-                instanceGeomInfo[instanceIndex].offset =
+                InstanceGeomInfo meta = {};
+                meta.offset =
                     static_cast<int32_t>(VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter));
-                instanceGeomInfo[instanceIndex].count = static_cast<int32_t>(blas->geometries.size());
-                instanceGeomInfo[instanceIndex].filterId = VertexCollectorFilterTypeFlags_GetID(filter);
-                instanceGeomInfo[instanceIndex].movable = false;
-                instanceGeomInfo[instanceIndex].isStatic = false;
-                instanceGeomInfo[instanceIndex].firstPerson = IsFirstPersonFilter(filter);
+                meta.count = static_cast<int32_t>(blas->geometries.size());
+                meta.filterId = VertexCollectorFilterTypeFlags_GetID(filter);
+                meta.filter = filter;
+                meta.movable = false;
+                meta.isStatic = false;
+                meta.firstPerson = IsFirstPersonFilter(filter);
+                instanceGeomInfo[instanceIndex] = meta;
 
                 vertexPreprocessPush[frameIndex]
                     .tlasInstanceIsDynamicBits[instanceIndex / 32] |= 1u << (instanceIndex % 32);
@@ -4675,6 +4682,7 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
     vertexDataCopyBytes = 0;
     filterInstanceCount = 0;
     preprocessSlotCount = 0;
+    std::fill(std::begin(instanceGeomInfo), std::end(instanceGeomInfo), InstanceGeomInfo{});
     tlasInstanceCount = 0;
     frameCulledInstancedDrawCount = 0;
     frameInstancedMeshCount = 0;
@@ -4753,6 +4761,7 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     vertexDataCopyBytes = 0;
     filterInstanceCount = 0;
     preprocessSlotCount = 0;
+    std::fill(std::begin(instanceGeomInfo), std::end(instanceGeomInfo), InstanceGeomInfo{});
     tlasInstanceCount = 0;
     frameCulledInstancedDrawCount = 0;
     frameInstancedMeshCount = 0;
@@ -5658,7 +5667,63 @@ RhiAccelStructs::DynamicFilterCounters &RhiAccelStructs::FilterCountersFor(uint3
     return dynamicFrameFilterOverflow;
 }
 
-void RhiAccelStructs::UpdateFrameChunkVisibility(const float cameraPos[3],
+namespace
+{
+
+void CollectMoverAabbsForFilter(const VertexCollector *collector,
+                                const ShGeometryInstance *stagingRecords,
+                                uint32_t stagingCount,
+                                VertexCollectorFilterTypeFlags filter,
+                                bool isStaticMovable,
+                                const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevAabbs,
+                                std::vector<std::array<float, 6>> &outAabbs)
+{
+    if (collector == nullptr || stagingRecords == nullptr ||
+        (filter & (VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON |
+                   VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON_VIEWER)) != 0)
+    {
+        return;
+    }
+
+    const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
+    const uint32_t base = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+    if (geomCount == 0u || base >= stagingCount)
+    {
+        return;
+    }
+
+    const DirtyBoundsSource source = { collector, nullptr, nullptr };
+    const uint32_t limit = std::min(geomCount, stagingCount - base);
+    for (uint32_t g = 0u; g < limit; ++g)
+    {
+        const ShGeometryInstance &rec = stagingRecords[base + g];
+        const bool hasPrevModel = isStaticMovable || (rec.prevBaseVertexIndex != UINT32_MAX);
+        const bool matrixMoved = hasPrevModel && ModelMatricesDiffer(rec.model, rec.prevModel);
+        if (isStaticMovable && !matrixMoved)
+        {
+            continue;
+        }
+        DynamicDirtyAccumulator acc;
+        SampleDirtyRecord(rec, source, isStaticMovable, acc);
+        if (!acc.HasSamples())
+        {
+            continue;
+        }
+        RhiAccelStructs::DirtyDynamicAabb pose = {};
+        acc.PoseBounds(pose.min, pose.max);
+        if (isStaticMovable || matrixMoved ||
+            (!prevAabbs.empty() && !MatchesPreviousDynamicAabb(pose, prevAabbs)))
+        {
+            outAabbs.push_back(
+                { pose.min[0], pose.min[1], pose.min[2], pose.max[0], pose.max[1], pose.max[2] });
+        }
+    }
+}
+
+} // namespace
+
+void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
+                                                 const float cameraPos[3],
                                                  const float viewProjColMajor[16],
                                                  const uint32_t gpuVisWords[16],
                                                  bool hasValidGpuFeedback,
@@ -5681,10 +5746,40 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(const float cameraPos[3],
         return;
     }
 
+    std::vector<std::array<float, 6>> frameMoverAabbs = prevDirtyDynamicAabbs;
+    if (asManager != nullptr && frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
+        const ShGeometryInstance *stagingRecords =
+            (geomInfoMgr != nullptr) ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
+        const uint32_t stagingCount =
+            (geomInfoMgr != nullptr)
+                ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
+                : 0u;
+        const std::shared_ptr<VertexCollector> &dynCollector = asManager->GetDynamicCollector(frameIndex);
+        const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
+
+        for (auto pt : VertexCollectorFilterGroup_PassThrough)
+        {
+            for (auto pv : VertexCollectorFilterGroup_PrimaryVisibility)
+            {
+                CollectMoverAabbsForFilter(dynCollector.get(), stagingRecords, stagingCount,
+                                           VertexCollectorFilterTypeFlagBits::CF_DYNAMIC | pt | pv,
+                                           false, prevDynamicFrameAabbs, frameMoverAabbs);
+                CollectMoverAabbsForFilter(staticCollector.get(), stagingRecords, stagingCount,
+                                           VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE | pt | pv,
+                                           true, prevDynamicFrameAabbs, frameMoverAabbs);
+            }
+        }
+    }
+
+    const bool slotMatchesStatic =
+        (frameIndex < MAX_FRAMES_IN_FLIGHT) &&
+        (gpuFeedbackSlotStaticGeneration[frameIndex] == staticGeneration);
     const bool useGpuFeedback =
-        hasValidGpuFeedback && (lastVisibilityStaticGeneration == staticGeneration);
+        hasValidGpuFeedback && slotMatchesStatic && (lastVisibilityStaticGeneration == staticGeneration);
     visibilityChunkGraph.UpdateFrameVisibility(
-        lastCameraPos, lastFrustum, gpuVisWords, useGpuFeedback, prevDirtyDynamicAabbs, frameId);
+        lastCameraPos, lastFrustum, gpuVisWords, useGpuFeedback, frameMoverAabbs, frameId);
     lastVisibilityStaticGeneration = staticGeneration;
 }
 
@@ -5916,6 +6011,7 @@ void RhiAccelStructs::RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
     pCommandList->setComputeState(state);
     pCommandList->setPushConstants(&push, sizeof(push));
     pCommandList->dispatch(8u, 1u, 1u);
+    gpuFeedbackSlotStaticGeneration[frameIndex] = staticGeneration;
 }
 
 }

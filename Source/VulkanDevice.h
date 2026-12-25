@@ -213,6 +213,7 @@ public:
     void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
     void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
+    void GetHybridCullingDiagnostics(struct HybridCullingDiagnostics &outDiagnostics) const;
 
     void UploadLanePush(uint32_t lane);
     void UploadLanePop();
@@ -556,6 +557,7 @@ private:
     uint32_t                                statsRays = 0;
     uint32_t                                statsRaysPerCategory[RAY_STATS_CATEGORY_COUNT] = {};
     uint32_t                                lastGpuChunkVisMask[RAY_STATS_CHUNK_VIS_WORDS] = {};
+    uint32_t                                lastUploadedSmokePuffCount = 0;
     bool                                    hasValidGpuChunkFeedback = false;
     uint32_t                                statsFpsX10 = 0;
     float                                   statsSmoothedFps = 0.0f;
