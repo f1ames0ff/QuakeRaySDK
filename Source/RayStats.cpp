@@ -53,7 +53,7 @@ RayStats::~RayStats()
 
 void RayStats::CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator)
 {
-    const VkDeviceSize size = RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t);
+    const VkDeviceSize size = RayStats::GetBufferByteSize();
 
     // The RHI layer wraps these buffers for the primary pass's ray-stats set
     // (RHI/RhiRtPrimaryPass.cpp): NVRHI's native-buffer wrap queries the device address of every
@@ -83,13 +83,14 @@ void RayStats::CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator)
 void RayStats::Reset(uint32_t frameIndex)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    const size_t size = RayStats::GetBufferByteSize();
     if (mapped[frameIndex] != nullptr)
     {
-        memset(mapped[frameIndex], 0, RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t));
+        memset(mapped[frameIndex], 0, size);
     }
     if (asyncMapped[frameIndex] != nullptr)
     {
-        memset(asyncMapped[frameIndex], 0, RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t));
+        memset(asyncMapped[frameIndex], 0, size);
     }
 }
 
@@ -121,6 +122,24 @@ void RayStats::GetRaysPerCategory(uint32_t frameIndex, uint32_t *pOutCounts) con
     for (uint32_t i = 0; i < RAY_STATS_CATEGORY_COUNT; i++)
     {
         pOutCounts[i] = (p != nullptr ? p[i] : 0u) + (pAsync != nullptr ? pAsync[i] : 0u);
+    }
+}
+
+void RayStats::GetChunkVisMask(uint32_t frameIndex, uint32_t outWords[RAY_STATS_CHUNK_VIS_WORDS]) const
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+
+    if (outWords == nullptr)
+    {
+        return;
+    }
+
+    const uint32_t *p = static_cast<const uint32_t *>(mapped[frameIndex]);
+    const uint32_t *pAsync = static_cast<const uint32_t *>(asyncMapped[frameIndex]);
+    for (uint32_t i = 0; i < RAY_STATS_CHUNK_VIS_WORDS; i++)
+    {
+        const uint32_t wordIdx = RAY_STATS_CATEGORY_COUNT + i;
+        outWords[i] = (p != nullptr ? p[wordIdx] : 0u) | (pAsync != nullptr ? pAsync[wordIdx] : 0u);
     }
 }
 

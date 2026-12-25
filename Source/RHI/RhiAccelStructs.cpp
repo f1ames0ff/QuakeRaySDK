@@ -30,9 +30,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -76,6 +78,117 @@ bool IsFirstPersonFilter(VertexCollectorFilterTypeFlags filter)
 {
     return (filter & (VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON |
                       VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON_VIEWER)) != 0;
+}
+
+bool IsChunkEligibleStaticFilter(VertexCollectorFilterTypeFlags filter)
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    return (filter & FT::CF_STATIC_NON_MOVABLE) != 0u &&
+           (filter & FT::PV_WORLD_2) == 0u &&
+           !IsFirstPersonFilter(filter);
+}
+
+struct VisibilityProbePush
+{
+    uint32_t chunkCount = 0u;
+    uint32_t frameSeed = 0u;
+    float rayLength = 0.0f;
+    uint32_t pad = 0u;
+};
+static_assert(sizeof(VisibilityProbePush) == 16u, "VisibilityProbePush must stay 16 bytes");
+
+constexpr char const *VISIBILITY_PROBE_SHADER_FILE_NAME = "CmVisibilityProbe.comp.spv";
+constexpr size_t kMaxStaticOccluderTriangles = 200000u;
+constexpr float kInstancedNearKeepDistSq = 64.0f; // 8.0 m squared
+constexpr float kFrustumDrawPadMeters = 0.25f;
+
+uint32_t ResolveOrigGeomIndex(const std::vector<uint32_t> &nonLiquidOrigGeomIndices, size_t idx)
+{
+    return idx < nonLiquidOrigGeomIndices.size() ? nonLiquidOrigGeomIndices[idx] : static_cast<uint32_t>(idx);
+}
+
+float PointToAabbDistanceSq(const float p[3], const float bmin[3], const float bmax[3])
+{
+    float distSq = 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        float d = 0.0f;
+        if (p[k] < bmin[k])
+        {
+            d = bmin[k] - p[k];
+        }
+        else if (p[k] > bmax[k])
+        {
+            d = p[k] - bmax[k];
+        }
+        distSq += d * d;
+    }
+    return distSq;
+}
+
+bool AabbsOverlap(const float aMin[3], const float aMax[3], const float bMin[3], const float bMax[3])
+{
+    return aMin[0] <= bMax[0] && aMax[0] >= bMin[0] &&
+           aMin[1] <= bMax[1] && aMax[1] >= bMin[1] &&
+           aMin[2] <= bMax[2] && aMax[2] >= bMin[2];
+}
+
+bool ComputeLocalBoundsFromVertices(const std::vector<ShVertex> &verts,
+                                    float outMin[3],
+                                    float outMax[3])
+{
+    if (verts.empty())
+    {
+        return false;
+    }
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    outMin[0] = outMin[1] = outMin[2] = kInf;
+    outMax[0] = outMax[1] = outMax[2] = -kInf;
+    for (const ShVertex &v : verts)
+    {
+        if (!std::isfinite(v.posX) || !std::isfinite(v.posY) || !std::isfinite(v.posZ))
+        {
+            return false;
+        }
+        outMin[0] = std::min(outMin[0], v.posX);
+        outMin[1] = std::min(outMin[1], v.posY);
+        outMin[2] = std::min(outMin[2], v.posZ);
+        outMax[0] = std::max(outMax[0], v.posX);
+        outMax[1] = std::max(outMax[1], v.posY);
+        outMax[2] = std::max(outMax[2], v.posZ);
+    }
+    return outMin[0] <= outMax[0] && outMin[1] <= outMax[1] && outMin[2] <= outMax[2];
+}
+
+bool TransformLocalAabbToWorld(const QrTransform &xf,
+                               const float localMin[3],
+                               const float localMax[3],
+                               float outMin[3],
+                               float outMax[3])
+{
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    outMin[0] = outMin[1] = outMin[2] = kInf;
+    outMax[0] = outMax[1] = outMax[2] = -kInf;
+    for (uint32_t corner = 0u; corner < 8u; corner++)
+    {
+        const float lx = (corner & 1u) ? localMax[0] : localMin[0];
+        const float ly = (corner & 2u) ? localMax[1] : localMin[1];
+        const float lz = (corner & 4u) ? localMax[2] : localMin[2];
+        const float wx = xf.matrix[0][0] * lx + xf.matrix[0][1] * ly + xf.matrix[0][2] * lz + xf.matrix[0][3];
+        const float wy = xf.matrix[1][0] * lx + xf.matrix[1][1] * ly + xf.matrix[1][2] * lz + xf.matrix[1][3];
+        const float wz = xf.matrix[2][0] * lx + xf.matrix[2][1] * ly + xf.matrix[2][2] * lz + xf.matrix[2][3];
+        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz))
+        {
+            return false;
+        }
+        outMin[0] = std::min(outMin[0], wx);
+        outMin[1] = std::min(outMin[1], wy);
+        outMin[2] = std::min(outMin[2], wz);
+        outMax[0] = std::max(outMax[0], wx);
+        outMax[1] = std::max(outMax[1], wy);
+        outMax[2] = std::max(outMax[2], wz);
+    }
+    return true;
 }
 
 // The engine builds every static component with PREFER_FAST_TRACE and every dynamic one with
@@ -625,6 +738,13 @@ RhiAccelStructs::~RhiAccelStructs()
         }
     }
     staticBlas.clear();
+    for (StaticChunkBlas &cb : staticChunkBlas)
+    {
+        cb.handle = nullptr;
+    }
+    staticChunkBlas.clear();
+    chunkAabbBuffer = nullptr;
+    chunkAabbCount = 0u;
     instancedBlas.clear();
     for (LiquidWaveBlas &lw : liquidWaveBlas)
     {
@@ -667,7 +787,25 @@ RhiAccelStructs::~RhiAccelStructs()
         {
             buffer = nullptr;
         }
+
+        visibilityProbeTlasSet[i] = nullptr;
+        visibilityProbeTlasKey[i] = nullptr;
+        visibilityProbeGeomSet[i] = nullptr;
+        visibilityProbeGeomKey[i] = nullptr;
     }
+
+    visibilityProbeChunkSet = nullptr;
+    visibilityProbeChunkKey = nullptr;
+    visibilityProbeUniformSet = nullptr;
+    visibilityProbeUniformKey = nullptr;
+    visibilityProbePipeline = nullptr;
+    visibilityProbeRayStatsLayout = nullptr;
+    visibilityProbePushLayout = nullptr;
+    visibilityProbeChunkLayout = nullptr;
+    visibilityProbeGeomLayout = nullptr;
+    visibilityProbeUniformLayout = nullptr;
+    visibilityProbeTlasLayout = nullptr;
+    visibilityProbeShader = nullptr;
 
     device = nullptr;
     frameContext = nullptr;
@@ -1057,6 +1195,35 @@ void RhiAccelStructs::RetireStaticSet()
     }
 
     staticBlas.clear();
+    for (StaticChunkBlas &cb : staticChunkBlas)
+    {
+        if (cb.handle != nullptr)
+        {
+            frameContext->Retire(std::move(cb.handle));
+        }
+    }
+    staticChunkBlas.clear();
+    for (ChunkedFilterLayout &layout : chunkOrderByFilter)
+    {
+        layout = ChunkedFilterLayout{};
+    }
+    if (chunkAabbBuffer != nullptr)
+    {
+        frameContext->Retire(std::move(chunkAabbBuffer));
+    }
+    chunkAabbCount = 0u;
+    if (visibilityProbeChunkSet != nullptr)
+    {
+        frameContext->Retire(std::move(visibilityProbeChunkSet));
+    }
+    visibilityProbeChunkKey = nullptr;
+    visibilityChunkGraph.Reset();
+    lastVisibilityStaticGeneration = UINT32_MAX;
+    prevDirtyDynamicAabbs.clear();
+    for (VertexDataCopies &copies : vertexDataCopies)
+    {
+        copies.uploadedChunkMatchPrevGeneration = UINT32_MAX;
+    }
     liquidWaveBlas.clear();
     activeLiquidWaveRing = 0u;
     prevLiquidWaveRing = 0u;
@@ -1495,7 +1662,10 @@ void RhiAccelStructs::SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandLis
         {
             frameContext->Retire(std::move(existingIt->second.handle));
         }
-        instancedBlas[u.meshKey] = CachedInstancedBlas{ std::move(handle) };
+        CachedInstancedBlas cached;
+        cached.handle = std::move(handle);
+        cached.boundsValid = ComputeLocalBoundsFromVertices(u.vertices, cached.localMin, cached.localMax);
+        instancedBlas[u.meshKey] = std::move(cached);
     }
 }
 
@@ -1912,7 +2082,12 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     const uint64_t vertexCount = counts.vertexCount;
     const uint64_t primitiveCount = counts.primitiveCount;
 
-    if (candidates.empty() && liquidCandidates.empty())
+    if (!rebuildMovable && !BuildStaticChunkVisibility(pCommandList, *collector, candidates))
+    {
+        return;
+    }
+
+    if (candidates.empty() && liquidCandidates.empty() && staticChunkBlas.empty())
     {
         staticMovableRevision = movableRevision;
         return;
@@ -1994,6 +2169,249 @@ void RhiAccelStructs::RecordStaticInstanceSlot(uint32_t instanceIndex, const Ins
     }
 }
 
+bool RhiAccelStructs::UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList)
+{
+    const uint32_t count = visibilityChunkGraph.GetChunkCount();
+    const VisibilityChunkDesc *descs = visibilityChunkGraph.GetChunks();
+    if (pCommandList == nullptr || count == 0u || descs == nullptr)
+    {
+        return false;
+    }
+
+    std::vector<ShVisibilityChunkAabb> upload(count);
+    for (uint32_t c = 0u; c < count; c++)
+    {
+        upload[c].aabbMinPad[0] = descs[c].aabbMin[0];
+        upload[c].aabbMinPad[1] = descs[c].aabbMin[1];
+        upload[c].aabbMinPad[2] = descs[c].aabbMin[2];
+        upload[c].aabbMinPad[3] = 0.0f;
+        upload[c].aabbMaxPad[0] = descs[c].aabbMax[0];
+        upload[c].aabbMaxPad[1] = descs[c].aabbMax[1];
+        upload[c].aabbMaxPad[2] = descs[c].aabbMax[2];
+        upload[c].aabbMaxPad[3] = 0.0f;
+    }
+
+    const uint64_t byteSize = uint64_t(count) * sizeof(ShVisibilityChunkAabb);
+    nvrhi::BufferDesc desc;
+    desc.byteSize = byteSize;
+    desc.structStride = sizeof(ShVisibilityChunkAabb);
+    desc.isAccelStructBuildInput = false;
+    desc.initialState = nvrhi::ResourceStates::CopyDest;
+    desc.keepInitialState = true;
+    desc.debugName = "RHI visibility chunk AABBs";
+
+    nvrhi::BufferHandle buf = device->createBuffer(desc);
+    if (buf == nullptr)
+    {
+        print("Warning: RHI: failed to create visibility chunk AABB buffer; falling back to monolithic BLAS");
+        return false;
+    }
+
+    pCommandList->writeBuffer(buf.Get(), upload.data(), size_t(byteSize), 0);
+    if (chunkAabbBuffer != nullptr)
+    {
+        frameContext->Retire(std::move(chunkAabbBuffer));
+    }
+    chunkAabbBuffer = std::move(buf);
+    chunkAabbCount = count;
+    return true;
+}
+
+bool RhiAccelStructs::TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommandList,
+                                                   const StaticBlas &srcBlas,
+                                                   const std::vector<uint32_t> &chunkIds,
+                                                   uint32_t chunkCount)
+{
+    const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(srcBlas.filter);
+    const uint32_t bucketOffset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(srcBlas.filter);
+    const size_t geomCount = srcBlas.geometries.size();
+    if (filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT || geomCount == 0u || chunkIds.size() != geomCount)
+    {
+        return false;
+    }
+
+    std::vector<std::vector<size_t>> grouped(chunkCount);
+    for (size_t i = 0u; i < geomCount; i++)
+    {
+        const uint32_t cid = chunkIds[i] < chunkCount ? chunkIds[i] : 0u;
+        grouped[cid].push_back(i);
+    }
+
+    ChunkedFilterLayout layout;
+    layout.filter = srcBlas.filter;
+    layout.filterId = filterId;
+    layout.bucketOffset = bucketOffset;
+    layout.nonLiquidCount = static_cast<uint32_t>(geomCount);
+    layout.isChunked = true;
+    layout.entries.reserve(geomCount);
+
+    uint32_t runningOffset = 0u;
+    for (uint32_t cid = 0u; cid < chunkCount; cid++)
+    {
+        const std::vector<size_t> &bucket = grouped[cid];
+        if (bucket.empty())
+        {
+            continue;
+        }
+        const uint32_t globalGeomBase = bucketOffset + runningOffset;
+        if (globalGeomBase > uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
+        {
+            return false;
+        }
+
+        std::vector<nvrhi::rt::GeometryDesc> chunkGeoms;
+        chunkGeoms.reserve(bucket.size());
+        StaticChunkBlas chunkBlas;
+        chunkBlas.filter = srcBlas.filter;
+        chunkBlas.chunkId = cid;
+        chunkBlas.globalGeomBase = globalGeomBase;
+        chunkBlas.geomCount = static_cast<uint32_t>(bucket.size());
+        chunkBlas.filterId = filterId;
+        chunkBlas.origGeomIndices.reserve(bucket.size());
+
+        for (size_t localSlot : bucket)
+        {
+            const uint32_t origIdx = ResolveOrigGeomIndex(srcBlas.nonLiquidOrigGeomIndices, localSlot);
+            chunkGeoms.push_back(srcBlas.geometries[localSlot]);
+            chunkBlas.origGeomIndices.push_back(origIdx);
+            layout.entries.push_back(ChunkOrderEntry{ origIdx, cid });
+        }
+
+        nvrhi::rt::AccelStructDesc desc;
+        desc.bottomLevelGeometries = chunkGeoms;
+        desc.setBuildFlags(STATIC_BLAS_BUILD_FLAGS);
+        desc.setDebugName(srcBlas.debugName + " chunk " + std::to_string(cid));
+        nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+        if (handle == nullptr)
+        {
+            print(("Warning: RHI: failed to create static chunk BLAS \"" + srcBlas.debugName + "\"").c_str());
+            staticCreationFailed.store(true, std::memory_order_release);
+            return false;
+        }
+
+        pCommandList->buildBottomLevelAccelStruct(handle.Get(), chunkGeoms.data(), chunkGeoms.size(),
+                                                  STATIC_BLAS_BUILD_FLAGS);
+        chunkBlas.handle = std::move(handle);
+        staticChunkBlas.push_back(std::move(chunkBlas));
+        frameStaticWorldRebuilds++;
+        runningOffset += static_cast<uint32_t>(bucket.size());
+    }
+
+    chunkOrderByFilter[filterId] = std::move(layout);
+    return true;
+}
+
+bool RhiAccelStructs::GatherStaticChunkInputs(const VertexCollector &collector,
+                                              const std::vector<StaticBlas> &candidates,
+                                              std::vector<VisibilityChunkInputGeom> &outInputs,
+                                              std::vector<std::array<float, 9>> &outOccluders,
+                                              std::vector<std::vector<size_t>> &outSlices) const
+{
+    outSlices.resize(candidates.size());
+    for (size_t cIdx = 0u; cIdx < candidates.size(); cIdx++)
+    {
+        const auto &cand = candidates[cIdx];
+        if (!IsChunkEligibleStaticFilter(cand.filter))
+        {
+            continue;
+        }
+        const uint32_t bucketOffset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(cand.filter);
+        if (bucketOffset + uint64_t(cand.geometries.size()) > uint64_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
+        {
+            return false;
+        }
+        const auto &boundsVec = collector.GetGeometryBounds(cand.filter);
+        const bool isOpaque = (cand.filter & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0u;
+        outSlices[cIdx].reserve(cand.geometries.size());
+
+        for (size_t i = 0u; i < cand.geometries.size(); i++)
+        {
+            const uint32_t origIdx = ResolveOrigGeomIndex(cand.nonLiquidOrigGeomIndices, i);
+            VisibilityChunkInputGeom in = {};
+            in.filter = cand.filter;
+            in.localIndex = origIdx;
+            in.isOpaqueOccluder = isOpaque;
+            if (origIdx < boundsVec.size() && boundsVec[origIdx].valid)
+            {
+                std::copy_n(boundsVec[origIdx].aabbMin, 3, in.aabbMin);
+                std::copy_n(boundsVec[origIdx].aabbMax, 3, in.aabbMax);
+                in.primaryCluster = boundsVec[origIdx].primaryCluster;
+            }
+            else
+            {
+                in.aabbMin[0] = 1.0f;
+                in.aabbMax[0] = -1.0f;
+            }
+            outSlices[cIdx].push_back(outInputs.size());
+            outInputs.push_back(in);
+            if (isOpaque)
+            {
+                collector.CollectStaticOpaqueTriangles(cand.filter, origIdx, outOccluders,
+                                                       kMaxStaticOccluderTriangles);
+            }
+        }
+    }
+    return true;
+}
+
+bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandList,
+                                                 const VertexCollector &collector,
+                                                 std::vector<StaticBlas> &candidates)
+{
+    std::vector<VisibilityChunkInputGeom> chunkInputs;
+    std::vector<std::array<float, 9>> opaqueOccluderTris;
+    std::vector<std::vector<size_t>> inputSlices;
+    if (!GatherStaticChunkInputs(collector, candidates, chunkInputs, opaqueOccluderTris, inputSlices) ||
+        chunkInputs.empty())
+    {
+        return true;
+    }
+
+    std::vector<uint32_t> geomChunkIds;
+    visibilityChunkGraph.Build(staticGeneration, chunkInputs, opaqueOccluderTris, geomChunkIds);
+    if (!visibilityChunkGraph.IsCullingActive())
+    {
+        return true;
+    }
+    if (!UploadChunkAabbBuffer(pCommandList))
+    {
+        visibilityChunkGraph.Reset();
+        return true;
+    }
+
+    const uint32_t chunkCount = visibilityChunkGraph.GetChunkCount();
+    std::vector<StaticBlas> remaining;
+    remaining.reserve(candidates.size());
+    for (size_t cIdx = 0u; cIdx < candidates.size(); cIdx++)
+    {
+        StaticBlas &cand = candidates[cIdx];
+        if (!IsChunkEligibleStaticFilter(cand.filter))
+        {
+            remaining.push_back(std::move(cand));
+            continue;
+        }
+        std::vector<uint32_t> filterChunkIds;
+        filterChunkIds.reserve(inputSlices[cIdx].size());
+        for (size_t globalSlot : inputSlices[cIdx])
+        {
+            filterChunkIds.push_back(globalSlot < geomChunkIds.size() ? geomChunkIds[globalSlot] : 0u);
+        }
+        if (!TryBuildChunkedBlasForFilter(pCommandList, cand, filterChunkIds, chunkCount))
+        {
+            return false;
+        }
+    }
+    candidates = std::move(remaining);
+
+    if (hasLastVisibilityCamera)
+    {
+        visibilityChunkGraph.UpdateFrameVisibility(
+            lastCameraPos, lastFrustum, nullptr, false, prevDirtyDynamicAabbs, lastVisibilityFrameId);
+        lastVisibilityStaticGeneration = staticGeneration;
+    }
+    return true;
+}
+
 void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStructureInstanceKHR &record,
                                                        uint32_t filter,
                                                        uint32_t frameIndex,
@@ -2039,8 +2457,12 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
 
     if (liquidHandle != nullptr && liquidGeomCount > 0u)
     {
+        const uint32_t nonLiquidCount =
+            (blasHandle == nullptr && filterId < MAX_TOP_LEVEL_INSTANCE_COUNT && chunkOrderByFilter[filterId].isChunked)
+                ? chunkOrderByFilter[filterId].nonLiquidCount
+                : geomCount;
         InstanceGeomInfo geomMeta = {};
-        geomMeta.offset = bucketOffset + static_cast<int32_t>(geomCount);
+        geomMeta.offset = bucketOffset + static_cast<int32_t>(nonLiquidCount);
         geomMeta.count = static_cast<int32_t>(liquidGeomCount);
         geomMeta.filterId = filterId;
         geomMeta.filter = filter;
@@ -2084,9 +2506,11 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
         const StaticBlas *blas = FindStaticBlas(filter);
         const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
         const LiquidWaveBlas *liquidBlas = isMovable ? nullptr : FindLiquidWaveBlas(filter);
+        const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(filter);
+        const bool isChunked = filterId < MAX_TOP_LEVEL_INSTANCE_COUNT && chunkOrderByFilter[filterId].isChunked;
         if (blas == nullptr && liquidBlas == nullptr)
         {
-            if (!collector->GetASGeometries(filter).empty())
+            if (!isChunked && !collector->GetASGeometries(filter).empty())
             {
                 WarnUnresolvedFilter(filter);
             }
@@ -2978,6 +3402,25 @@ void RhiAccelStructs::WritePartitionedGeometryInstances(nvrhi::ICommandList *pCo
             partitionedGeomInstScratch.push_back(rec);
         }
     }
+    else if (info.isChunkedStatic)
+    {
+        if (info.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
+        {
+            return;
+        }
+        const ChunkedFilterLayout &layout = chunkOrderByFilter[info.filterId];
+        if (!layout.isChunked)
+        {
+            return;
+        }
+        partitionedGeomInstScratch.reserve(layout.entries.size());
+        for (const ChunkOrderEntry &entry : layout.entries)
+        {
+            ShGeometryInstance rec = stagingRecords[bucketOffset + entry.origGeomIndex];
+            rec.clusterOverride = (rec.clusterOverride & 0xFFFFu) | ((entry.chunkId + 1u) << 16u);
+            partitionedGeomInstScratch.push_back(rec);
+        }
+    }
     else
     {
         const StaticBlas *sb = FindStaticBlas(info.filter);
@@ -3006,7 +3449,8 @@ bool RhiAccelStructs::TryCopyPartitionedInstance(nvrhi::ICommandList *pCommandLi
                                                  const InstanceGeomInfo &info,
                                                  uint64_t copyBytes)
 {
-    if (stagingRecords == nullptr || !(info.isPartitionedLiquid || info.isPartitionedNonLiquid))
+    if (stagingRecords == nullptr ||
+        !(info.isPartitionedLiquid || info.isPartitionedNonLiquid || info.isChunkedStatic))
     {
         return false;
     }
@@ -3069,7 +3513,7 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
 
     const ShGeometryInstance *stagingRecords = geomInfoMgr.GetStagingData(frameIndex);
 
-    for (uint32_t i = 0; i < filterInstanceCount; i++)
+    for (uint32_t i = 0; i < preprocessSlotCount; i++)
     {
         const uint64_t offset = uint64_t(instanceGeomInfo[i].offset) * sizeof(ShGeometryInstance);
         const uint64_t size = uint64_t(instanceGeomInfo[i].count) * sizeof(ShGeometryInstance);
@@ -3120,6 +3564,39 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
     UpdateDirtyDynamicAabbs(frameIndex, stagingRecords);
 }
 
+void RhiAccelStructs::WriteChunkedStaticMatchPrev(nvrhi::ICommandList *pCommandList,
+                                                  nvrhi::IBuffer *dstBuffer) const
+{
+    if (pCommandList == nullptr || dstBuffer == nullptr || staticChunkBlas.empty())
+    {
+        return;
+    }
+
+    const uint64_t maxEntries = dstBuffer->getDesc().byteSize / sizeof(int32_t);
+    for (const ChunkedFilterLayout &layout : chunkOrderByFilter)
+    {
+        if (!layout.isChunked || layout.nonLiquidCount == 0u)
+        {
+            continue;
+        }
+        const LiquidWaveBlas *lw = FindLiquidWaveBlas(layout.filter);
+        const uint32_t liquidCount = (lw != nullptr) ? static_cast<uint32_t>(lw->originalGeomIndices.size()) : 0u;
+        const uint32_t totalCount = layout.nonLiquidCount + liquidCount;
+        if (uint64_t(layout.bucketOffset) + uint64_t(totalCount) > maxEntries)
+        {
+            continue;
+        }
+        chunkMatchPrevScratch.resize(totalCount);
+        for (uint32_t i = 0u; i < totalCount; i++)
+        {
+            chunkMatchPrevScratch[i] = static_cast<int32_t>(layout.bucketOffset + i);
+        }
+        pCommandList->writeBuffer(dstBuffer, chunkMatchPrevScratch.data(),
+                                  size_t(totalCount) * sizeof(int32_t),
+                                  uint64_t(layout.bucketOffset) * sizeof(int32_t));
+    }
+}
+
 void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
                                              uint32_t frameIndex,
                                              const GeomInfoManager &geomInfoMgr,
@@ -3145,6 +3622,7 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
         copies.matchPrevInitialized = false;
         copies.matchPrevWrittenMask = 0;
         copies.uploadedMatchPrevStaticRevision = UINT64_MAX;
+        copies.uploadedChunkMatchPrevGeneration = UINT32_MAX;
     }
 
     const uint64_t staticMatchRev = geomInfoMgr.GetStaticMatchPrevRevision();
@@ -3174,6 +3652,8 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
                 }
             }
         }
+        WriteChunkedStaticMatchPrev(pCommandList, copies.matchPrev.Get());
+        copies.uploadedChunkMatchPrevGeneration = staticChunkBlas.empty() ? UINT32_MAX : staticGeneration;
         return;
     }
 
@@ -3201,6 +3681,13 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
     if (uploadStaticMatch)
     {
         copies.uploadedMatchPrevStaticRevision = staticMatchRev;
+    }
+
+    if (!staticChunkBlas.empty() &&
+        (uploadStaticMatch || copies.uploadedChunkMatchPrevGeneration != staticGeneration))
+    {
+        WriteChunkedStaticMatchPrev(pCommandList, copies.matchPrev.Get());
+        copies.uploadedChunkMatchPrevGeneration = staticGeneration;
     }
 
     const uint32_t instMatchBound = geomInfoMgr.GetInstancedMatchPrevBound();
@@ -3237,7 +3724,7 @@ void RhiAccelStructs::RecordVertexDataCopies(nvrhi::ICommandList *pCommandList, 
     VertexDataCopies &copies = vertexDataCopies[frameIndex];
 
     uint64_t geometryInstancesNeeded = 0;
-    for (uint32_t i = 0; i < filterInstanceCount; i++)
+    for (uint32_t i = 0; i < preprocessSlotCount; i++)
     {
         geometryInstancesNeeded =
             std::max(geometryInstancesNeeded,
@@ -3771,6 +4258,146 @@ void RhiAccelStructs::TryAppendVolumetricSmokeInstance(
     AppendBuiltVolumetricSmokeInstance(frameIndex, instances);
 }
 
+bool RhiAccelStructs::ShouldKeepInstancedDraw(uint32_t filterFlags,
+                                              const QrTransform &transform,
+                                              const CachedInstancedBlas &cached) const
+{
+    if (!visibilityChunkGraph.IsCullingActive() ||
+        !hasLastVisibilityCamera ||
+        lastVisibilityStaticGeneration != staticGeneration ||
+        !cached.boundsValid ||
+        IsFirstPersonFilter(filterFlags) ||
+        (filterFlags & VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0u)
+    {
+        return true;
+    }
+
+    float worldMin[3] = {};
+    float worldMax[3] = {};
+    if (!TransformLocalAabbToWorld(transform, cached.localMin, cached.localMax, worldMin, worldMax))
+    {
+        return true;
+    }
+    if (PointToAabbDistanceSq(lastCameraPos, worldMin, worldMax) <= kInstancedNearKeepDistSq ||
+        lastFrustum.IntersectsAabb(worldMin, worldMax, kFrustumDrawPadMeters))
+    {
+        return true;
+    }
+
+    const VisibilityChunkSnapshot snap = visibilityChunkGraph.GetSnapshot();
+    if (snap.chunks == nullptr)
+    {
+        return true;
+    }
+    for (uint32_t c = 0u; c < snap.chunkCount; c++)
+    {
+        if (snap.activeMask.Test(c) &&
+            AabbsOverlap(worldMin, worldMax, snap.chunks[c].aabbMin, snap.chunks[c].aabbMax))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RhiAccelStructs::RegisterChunkedStaticPreprocessSlots()
+{
+    preprocessSlotCount = filterInstanceCount;
+    for (const ChunkedFilterLayout &layout : chunkOrderByFilter)
+    {
+        if (!layout.isChunked || layout.nonLiquidCount == 0u)
+        {
+            continue;
+        }
+        if (preprocessSlotCount >= MAX_TLAS_INSTANCES)
+        {
+            if (!warnedInstanceOverflow)
+            {
+                warnedInstanceOverflow = true;
+                print("Warning: RHI: preprocess slot count exceeded MAX_TLAS_INSTANCES for chunked static filters");
+            }
+            break;
+        }
+        InstanceGeomInfo meta = {};
+        meta.offset = static_cast<int32_t>(layout.bucketOffset);
+        meta.count = static_cast<int32_t>(layout.nonLiquidCount);
+        meta.filterId = layout.filterId;
+        meta.filter = layout.filter;
+        meta.isStatic = true;
+        meta.isChunkedStatic = true;
+        instanceGeomInfo[preprocessSlotCount++] = meta;
+    }
+}
+
+void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
+                                                 uint32_t rayCullMaskWorld,
+                                                 bool allowGeometryWithSkyFlag,
+                                                 bool disableRayTracedGeometry,
+                                                 std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    (void)frameIndex;
+    if (disableRayTracedGeometry || staticChunkBlas.empty())
+    {
+        return;
+    }
+
+    const bool filterActive =
+        visibilityChunkGraph.IsCullingActive() && (lastVisibilityStaticGeneration == staticGeneration);
+    const VisibilityMask512 activeMask = filterActive ? visibilityChunkGraph.GetSnapshot().activeMask : VisibilityMask512{};
+    VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
+    uint8_t templateState[MAX_TOP_LEVEL_INSTANCE_COUNT] = {}; // 0 = unknown, 1 = keep, 2 = skip
+
+    for (const StaticChunkBlas &chunk : staticChunkBlas)
+    {
+        if (chunk.handle == nullptr || chunk.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
+        {
+            continue;
+        }
+        if (filterActive && !activeMask.Test(chunk.chunkId))
+        {
+            continue;
+        }
+        if (instances.size() >= MAX_TOTAL_TLAS_INSTANCES)
+        {
+            if (!warnedInstanceOverflow)
+            {
+                warnedInstanceOverflow = true;
+                print("Warning: RHI: TLAS chunk instance count exceeded MAX_TOTAL_TLAS_INSTANCES; clamping");
+            }
+            break;
+        }
+
+        if (templateState[chunk.filterId] == 0u)
+        {
+            const bool ok = ASManager::GetTLASInstanceForFilter(
+                chunk.filter, rayCullMaskWorld, allowGeometryWithSkyFlag, cachedTemplates[chunk.filterId]);
+            templateState[chunk.filterId] = ok ? 1u : 2u;
+        }
+        if (templateState[chunk.filterId] != 1u)
+        {
+            continue;
+        }
+
+        const VkAccelerationStructureInstanceKHR &templateInst = cachedTemplates[chunk.filterId];
+        nvrhi::rt::InstanceDesc inst;
+        std::memcpy(inst.transform, &templateInst.transform, sizeof(inst.transform));
+        const uint32_t baseFlags =
+            (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
+            ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+        inst.instanceID = baseFlags |
+                          uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) |
+                          ((chunk.globalGeomBase & uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
+                           << uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT));
+        inst.instanceMask = templateInst.mask;
+        inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
+        inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
+        inst.setBLAS(chunk.handle.Get());
+        instances.push_back(inst);
+        hasGlassInstances |= (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
+                             uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+    }
+}
+
 void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
                                                    uint32_t rayCullMaskWorld,
                                                    bool allowGeometryWithSkyFlag,
@@ -3778,6 +4405,7 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
                                                    std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
     instancedFeatures[frameIndex] = {};
+    frameCulledInstancedDrawCount = 0u;
     if (disableRayTracedGeometry || asManager == nullptr)
     {
         return;
@@ -3806,6 +4434,12 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
         const auto blasIt = instancedBlas.find(draw.meshKey);
         if (blasIt == instancedBlas.end() || blasIt->second.handle == nullptr)
         {
+            continue;
+        }
+
+        if (!ShouldKeepInstancedDraw(draw.filterFlags, draw.transform, blasIt->second))
+        {
+            frameCulledInstancedDrawCount++;
             continue;
         }
 
@@ -3959,7 +4593,10 @@ void RhiAccelStructs::FinalizeTopLevelBuild(nvrhi::ICommandList *pCommandList,
     }
 
     filterInstanceCount = static_cast<uint32_t>(instances.size());
+    RegisterChunkedStaticPreprocessSlots();
 
+    AppendStaticChunkInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
+                               disableRayTracedGeometry, instances);
     AppendInstancedTlasInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
                                  disableRayTracedGeometry, instances);
     UpdateCombinedSceneFeatures(frameIndex);
@@ -3967,7 +4604,7 @@ void RhiAccelStructs::FinalizeTopLevelBuild(nvrhi::ICommandList *pCommandList,
 
     tlasInstanceCount = static_cast<uint32_t>(instances.size());
 
-    vertexPreprocessPush[frameIndex].tlasInstanceCount = filterInstanceCount;
+    vertexPreprocessPush[frameIndex].tlasInstanceCount = preprocessSlotCount;
 
     RecordVertexDataCopies(pCommandList, frameIndex);
 
@@ -4037,7 +4674,9 @@ bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCom
 
     vertexDataCopyBytes = 0;
     filterInstanceCount = 0;
+    preprocessSlotCount = 0;
     tlasInstanceCount = 0;
+    frameCulledInstancedDrawCount = 0;
     frameInstancedMeshCount = 0;
     frameInstancedInstanceCount = 0;
     frameTlasRecreations = 0;
@@ -4113,7 +4752,9 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     dynamicCopyBytes = 0;
     vertexDataCopyBytes = 0;
     filterInstanceCount = 0;
+    preprocessSlotCount = 0;
     tlasInstanceCount = 0;
+    frameCulledInstancedDrawCount = 0;
     frameInstancedMeshCount = 0;
     frameInstancedInstanceCount = 0;
     frameTlasRecreations = 0;
@@ -4387,13 +5028,13 @@ uint32_t RhiAccelStructs::GetInstanceGeometryInfo(int32_t *pInstanceGeomInfoOffs
         return 0;
     }
 
-    for (uint32_t i = 0; i < filterInstanceCount; i++)
+    for (uint32_t i = 0; i < preprocessSlotCount; i++)
     {
         pInstanceGeomInfoOffset[i] = instanceGeomInfo[i].offset;
         pInstanceGeomInfoCount[i] = instanceGeomInfo[i].count;
     }
 
-    return filterInstanceCount;
+    return preprocessSlotCount;
 }
 
 namespace
@@ -4633,6 +5274,13 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
     // be crowded out by lower-priority geometry entries.
     KeepStrongestDynamicDirtyAabbs(dirtyDynamicAabbs, kMaxDirtyDynamicAabbs);
 
+    prevDirtyDynamicAabbs.clear();
+    prevDirtyDynamicAabbs.reserve(dirtyDynamicAabbs.size());
+    for (const DirtyDynamicAabb &a : dirtyDynamicAabbs)
+    {
+        prevDirtyDynamicAabbs.push_back({ a.min[0], a.min[1], a.min[2], a.max[0], a.max[1], a.max[2] });
+    }
+
     prevDynamicFrameAabbs.swap(currentAabbs);
 }
 
@@ -4842,7 +5490,7 @@ void RhiAccelStructs::PrintSummary()
              "RHI: acceleration structures: %u/%u static BLAS, %u geometries, %llu triangles, "
              "%llu vertices; %u/%u dynamic BLAS, %u geometries, %llu triangles, %llu vertices; "
              "%llu KiB dynamic copies and %llu KiB vertex-data copies this frame; TLAS instances %u\n",
-             static_cast<uint32_t>(staticBlas.size()), componentCount, staticGeometryCount,
+             static_cast<uint32_t>(staticBlas.size() + staticChunkBlas.size()), componentCount, staticGeometryCount,
              static_cast<unsigned long long>(staticPrimitiveCount),
              static_cast<unsigned long long>(staticVertexCount),
              dynamicBlasCount, dynamicActiveFilterCount, dynamicGeometryCount,
@@ -5008,6 +5656,266 @@ RhiAccelStructs::DynamicFilterCounters &RhiAccelStructs::FilterCountersFor(uint3
     }
 
     return dynamicFrameFilterOverflow;
+}
+
+void RhiAccelStructs::UpdateFrameChunkVisibility(const float cameraPos[3],
+                                                 const float viewProjColMajor[16],
+                                                 const uint32_t gpuVisWords[16],
+                                                 bool hasValidGpuFeedback,
+                                                 uint32_t frameId)
+{
+    if (cameraPos == nullptr)
+    {
+        return;
+    }
+
+    lastCameraPos[0] = cameraPos[0];
+    lastCameraPos[1] = cameraPos[1];
+    lastCameraPos[2] = cameraPos[2];
+    lastFrustum = FrustumPlanes::ExtractFrustumPlanes(viewProjColMajor);
+    lastVisibilityFrameId = frameId;
+    hasLastVisibilityCamera = true;
+
+    if (!visibilityChunkGraph.IsCullingActive())
+    {
+        return;
+    }
+
+    const bool useGpuFeedback =
+        hasValidGpuFeedback && (lastVisibilityStaticGeneration == staticGeneration);
+    visibilityChunkGraph.UpdateFrameVisibility(
+        lastCameraPos, lastFrustum, gpuVisWords, useGpuFeedback, prevDirtyDynamicAabbs, frameId);
+    lastVisibilityStaticGeneration = staticGeneration;
+}
+
+VisibilityChunkSnapshot RhiAccelStructs::GetVisibilityChunkSnapshot() const
+{
+    return visibilityChunkGraph.GetSnapshot();
+}
+
+uint32_t RhiAccelStructs::GetStaticVisibilityChunkCount() const
+{
+    return visibilityChunkGraph.GetChunkCount();
+}
+
+uint32_t RhiAccelStructs::GetActiveStaticChunkCount() const
+{
+    return visibilityChunkGraph.IsCullingActive()
+               ? visibilityChunkGraph.GetSnapshot().activeMask.PopCount()
+               : 0u;
+}
+
+uint32_t RhiAccelStructs::GetCulledStaticChunkCount() const
+{
+    if (!visibilityChunkGraph.IsCullingActive())
+    {
+        return 0u;
+    }
+    const uint32_t total = visibilityChunkGraph.GetChunkCount();
+    const uint32_t active = visibilityChunkGraph.GetSnapshot().activeMask.PopCount();
+    return active < total ? (total - active) : 0u;
+}
+
+uint32_t RhiAccelStructs::GetCulledInstancedDrawCount() const
+{
+    return frameCulledInstancedDrawCount;
+}
+
+static bool CreateVisibilityProbeLayoutsImpl(nvrhi::IDevice *device,
+                                               nvrhi::BindingLayoutHandle &tlasLayout,
+                                               nvrhi::BindingLayoutHandle &uniformLayout,
+                                               nvrhi::BindingLayoutHandle &geomLayout,
+                                               nvrhi::BindingLayoutHandle &chunkLayout,
+                                               nvrhi::BindingLayoutHandle &pushLayout)
+{
+    nvrhi::BindingLayoutDesc tlasDesc;
+    tlasDesc.visibility = nvrhi::ShaderType::Compute;
+    tlasDesc.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(BINDING_ACCELERATION_STRUCTURE_MAIN));
+    tlasLayout = device->createBindingLayout(tlasDesc);
+
+    nvrhi::BindingLayoutDesc uniformDesc;
+    uniformDesc.visibility = nvrhi::ShaderType::Compute;
+    uniformDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
+    uniformDesc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
+    uniformLayout = device->createBindingLayout(uniformDesc);
+
+    nvrhi::BindingLayoutDesc geomDesc;
+    geomDesc.visibility = nvrhi::ShaderType::Compute;
+    geomDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    geomDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_GEOMETRY_INSTANCES));
+    geomLayout = device->createBindingLayout(geomDesc);
+
+    nvrhi::BindingLayoutDesc chunkDesc;
+    chunkDesc.visibility = nvrhi::ShaderType::Compute;
+    chunkDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    chunkDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+    chunkLayout = device->createBindingLayout(chunkDesc);
+
+    nvrhi::BindingLayoutDesc pushDesc;
+    pushDesc.visibility = nvrhi::ShaderType::Compute;
+    pushDesc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(VisibilityProbePush)));
+    pushLayout = device->createBindingLayout(pushDesc);
+
+    return tlasLayout != nullptr && uniformLayout != nullptr && geomLayout != nullptr &&
+           chunkLayout != nullptr && pushLayout != nullptr;
+}
+
+template <typename KeyT>
+static bool RefreshProbeBindingSet(nvrhi::IDevice *device,
+                                   RhiFrameContext *frameContext,
+                                   nvrhi::BindingSetHandle &set,
+                                   KeyT *&cachedKey,
+                                   KeyT *currentKey,
+                                   nvrhi::IBindingLayout *layout,
+                                   const nvrhi::BindingSetItem &item)
+{
+    if (set != nullptr && cachedKey == currentKey)
+    {
+        return true;
+    }
+    if (set != nullptr)
+    {
+        frameContext->Retire(std::move(set));
+    }
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(item);
+    set = device->createBindingSet(desc, layout);
+    cachedKey = currentKey;
+    return set != nullptr;
+}
+
+bool RhiAccelStructs::CreateVisibilityProbe(const char *pShaderFolderPath,
+                                            nvrhi::IBindingLayout *pRayStatsLayout)
+{
+    if (visibilityProbePipeline != nullptr)
+    {
+        return true;
+    }
+    if (device == nullptr || pRayStatsLayout == nullptr || visibilityProbeCreationFailed)
+    {
+        return false;
+    }
+
+    const std::string folder = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
+    const std::string blobPath = folder + VISIBILITY_PROBE_SHADER_FILE_NAME;
+    visibilityProbeShader = rhi::loadShader(device, blobPath, nvrhi::ShaderType::Compute,
+                                            "RHI visibility probe");
+    if (visibilityProbeShader == nullptr)
+    {
+        visibilityProbeCreationFailed = true;
+        if (print != nullptr)
+        {
+            print(("Warning: RHI: cannot load visibility probe shader \"" + blobPath +
+                   "\", chunk visibility uses CPU fallback only").c_str());
+        }
+        return false;
+    }
+
+    if (!CreateVisibilityProbeLayoutsImpl(device, visibilityProbeTlasLayout, visibilityProbeUniformLayout,
+                                           visibilityProbeGeomLayout, visibilityProbeChunkLayout,
+                                           visibilityProbePushLayout))
+    {
+        visibilityProbeCreationFailed = true;
+        if (print != nullptr)
+        {
+            print("Warning: RHI: failed to create visibility probe binding layouts");
+        }
+        return false;
+    }
+
+    nvrhi::ComputePipelineDesc pipeDesc;
+    pipeDesc.setComputeShader(visibilityProbeShader);
+    pipeDesc.addBindingLayout(visibilityProbeTlasLayout);
+    pipeDesc.addBindingLayout(visibilityProbeUniformLayout);
+    pipeDesc.addBindingLayout(visibilityProbeGeomLayout);
+    pipeDesc.addBindingLayout(visibilityProbeChunkLayout);
+    pipeDesc.addBindingLayout(pRayStatsLayout);
+    pipeDesc.addBindingLayout(visibilityProbePushLayout);
+
+    visibilityProbePipeline = rhi::createComputePipeline(device, pipeDesc, "RhiAccelStructs visibility probe");
+    if (visibilityProbePipeline == nullptr)
+    {
+        visibilityProbeCreationFailed = true;
+        if (print != nullptr)
+        {
+            print("Warning: RHI: failed to create visibility probe compute pipeline");
+        }
+        return false;
+    }
+
+    visibilityProbeRayStatsLayout = pRayStatsLayout;
+    return true;
+}
+
+bool RhiAccelStructs::EnsureVisibilityProbeBindingSets(uint32_t frameIndex,
+                                                       nvrhi::IBuffer *pUniformBuffer,
+                                                       nvrhi::IBuffer *pGeomInstances)
+{
+    nvrhi::rt::IAccelStruct *tlas = topLevel[frameIndex].Get();
+    nvrhi::IBuffer *chunkBuf = chunkAabbBuffer.Get();
+
+    return RefreshProbeBindingSet(
+               device, frameContext, visibilityProbeTlasSet[frameIndex], visibilityProbeTlasKey[frameIndex],
+               tlas, visibilityProbeTlasLayout,
+               nvrhi::BindingSetItem::RayTracingAccelStruct(BINDING_ACCELERATION_STRUCTURE_MAIN, tlas)) &&
+           RefreshProbeBindingSet(
+               device, frameContext, visibilityProbeUniformSet, visibilityProbeUniformKey,
+               pUniformBuffer, visibilityProbeUniformLayout,
+               nvrhi::BindingSetItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM, pUniformBuffer)) &&
+           RefreshProbeBindingSet(
+               device, frameContext, visibilityProbeGeomSet[frameIndex], visibilityProbeGeomKey[frameIndex],
+               pGeomInstances, visibilityProbeGeomLayout,
+               nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_GEOMETRY_INSTANCES, pGeomInstances)) &&
+           RefreshProbeBindingSet(
+               device, frameContext, visibilityProbeChunkSet, visibilityProbeChunkKey,
+               chunkBuf, visibilityProbeChunkLayout,
+               nvrhi::BindingSetItem::StructuredBuffer_SRV(0, chunkBuf));
+}
+
+void RhiAccelStructs::RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            nvrhi::IBuffer *pUniformBuffer,
+                                            nvrhi::IBindingSet *pRayStatsSet)
+{
+    if (device == nullptr || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        visibilityProbePipeline == nullptr || visibilityProbeCreationFailed ||
+        !visibilityChunkGraph.IsCullingActive() || chunkAabbBuffer == nullptr || chunkAabbCount == 0u ||
+        topLevel[frameIndex] == nullptr || pUniformBuffer == nullptr || pRayStatsSet == nullptr ||
+        vertexDataCreationFailed)
+    {
+        return;
+    }
+
+    if (!pUniformBuffer->getDesc().isConstantBuffer || pUniformBuffer->getDesc().isVolatile)
+    {
+        return;
+    }
+
+    nvrhi::IBuffer *pGeomInstances = vertexDataCopies[frameIndex].geometryInstances.Get();
+    if (pGeomInstances == nullptr ||
+        !EnsureVisibilityProbeBindingSets(frameIndex, pUniformBuffer, pGeomInstances))
+    {
+        return;
+    }
+
+    const VisibilityProbePush push = {
+        chunkAabbCount,
+        visibilityProbeSeed++,
+        0.0f,
+        0u,
+    };
+
+    nvrhi::ComputeState state;
+    state.setPipeline(visibilityProbePipeline.Get());
+    state.addBindingSet(visibilityProbeTlasSet[frameIndex]);
+    state.addBindingSet(visibilityProbeUniformSet);
+    state.addBindingSet(visibilityProbeGeomSet[frameIndex]);
+    state.addBindingSet(visibilityProbeChunkSet);
+    state.addBindingSet(pRayStatsSet);
+
+    pCommandList->setComputeState(state);
+    pCommandList->setPushConstants(&push, sizeof(push));
+    pCommandList->dispatch(8u, 1u, 1u);
 }
 
 }

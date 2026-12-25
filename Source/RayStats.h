@@ -33,6 +33,8 @@ namespace qray
 {
 
 constexpr uint32_t RAY_STATS_CATEGORY_COUNT = 10;
+constexpr uint32_t RAY_STATS_CHUNK_VIS_WORDS = 16u;
+constexpr uint32_t RAY_STATS_BUFFER_WORDS = RAY_STATS_CATEGORY_COUNT + RAY_STATS_CHUNK_VIS_WORDS;
 
 constexpr uint32_t RAY_STATS_CATEGORY_REFLECTION_REFRACTION = 1;
 
@@ -54,9 +56,15 @@ public:
     RayStats &operator=(const RayStats &other) = delete;
     RayStats &operator=(RayStats &&other) noexcept = delete;
 
+    static constexpr uint32_t GetBufferByteSize()
+    {
+        return RAY_STATS_BUFFER_WORDS * sizeof(uint32_t);
+    }
+
     void Reset(uint32_t frameIndex);
     uint32_t GetRays(uint32_t frameIndex) const;
     void GetRaysPerCategory(uint32_t frameIndex, uint32_t *pOutCounts) const;
+    void GetChunkVisMask(uint32_t frameIndex, uint32_t outWords[RAY_STATS_CHUNK_VIS_WORDS]) const;
 
     // The slot's raw buffers. The RHI layer wraps `GetBuffer` for graphics raygen/compute passes
     // and `GetAsyncBuffer` for overlapping Async Compute volume passes so neither queue races on

@@ -30,6 +30,7 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../LiquidWaveMesh.h"
 #include "../ParticleProxies.h"
+#include "../VisibilityChunkGraph.h"
 #include "../VolumetricSmoke.h"
 
 namespace qray
@@ -227,6 +228,21 @@ public:
     // uploads with QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT). Unlike a Create failure this is not
     // fatal for the frame - only the generated normals are lost.
     bool CreateVertexPreprocessing(const char *pShaderFolderPath);
+    bool CreateVisibilityProbe(const char *pShaderFolderPath, nvrhi::IBindingLayout *pRayStatsLayout);
+    void RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                               uint32_t frameIndex,
+                               nvrhi::IBuffer *pUniformBuffer,
+                               nvrhi::IBindingSet *pRayStatsSet);
+    void UpdateFrameChunkVisibility(const float cameraPos[3],
+                                    const float viewProjColMajor[16],
+                                    const uint32_t gpuVisWords[16],
+                                    bool hasValidGpuFeedback,
+                                    uint32_t frameId);
+    VisibilityChunkSnapshot GetVisibilityChunkSnapshot() const;
+    uint32_t GetStaticVisibilityChunkCount() const;
+    uint32_t GetActiveStaticChunkCount() const;
+    uint32_t GetCulledStaticChunkCount() const;
+    uint32_t GetCulledInstancedDrawCount() const;
 
     // Records the static BLAS of the current static geometry: one rt::IAccelStruct per non-empty
     // static component, one NVRHI geometry per surface. Retires and recreates the whole set when
@@ -477,6 +493,36 @@ private:
     struct CachedInstancedBlas
     {
         nvrhi::rt::AccelStructHandle handle;
+        float localMin[3] = {};
+        float localMax[3] = {};
+        bool boundsValid = false;
+    };
+
+    struct StaticChunkBlas
+    {
+        uint32_t filter = 0;
+        uint32_t chunkId = 0;
+        uint32_t globalGeomBase = 0;
+        uint32_t geomCount = 0;
+        uint32_t filterId = 0;
+        std::vector<uint32_t> origGeomIndices;
+        nvrhi::rt::AccelStructHandle handle;
+    };
+
+    struct ChunkOrderEntry
+    {
+        uint32_t origGeomIndex = 0;
+        uint32_t chunkId = 0;
+    };
+
+    struct ChunkedFilterLayout
+    {
+        uint32_t filter = 0;
+        uint32_t filterId = 0;
+        uint32_t bucketOffset = 0;
+        uint32_t nonLiquidCount = 0;
+        bool isChunked = false;
+        std::vector<ChunkOrderEntry> entries;
     };
 
     struct DynamicBlas
@@ -540,6 +586,7 @@ private:
         uint64_t uploadedStaticContentRevision = UINT64_MAX;
         uint64_t uploadedStaticFilterMask = 0;
         uint64_t uploadedMatchPrevStaticRevision = UINT64_MAX;
+        uint32_t uploadedChunkMatchPrevGeneration = UINT32_MAX;
         uint64_t matchPrevWrittenMask = 0;
         bool     matchPrevInitialized = false;
     };
@@ -576,6 +623,7 @@ private:
         bool     firstPerson = false;
         bool     isPartitionedNonLiquid = false;
         bool     isPartitionedLiquid = false;
+        bool     isChunkedStatic = false;
     };
 
     struct StaticCollectorMemory
@@ -630,6 +678,33 @@ private:
                                uint32_t movableRevision,
                                bool rebuildMovable,
                                std::vector<StaticBlas> &candidates);
+    bool GatherStaticChunkInputs(const VertexCollector &collector,
+                                 const std::vector<StaticBlas> &candidates,
+                                 std::vector<VisibilityChunkInputGeom> &outInputs,
+                                 std::vector<std::array<float, 9>> &outOccluders,
+                                 std::vector<std::vector<size_t>> &outSlices) const;
+    bool BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandList,
+                                    const VertexCollector &collector,
+                                    std::vector<StaticBlas> &candidates);
+    bool TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommandList,
+                                      const StaticBlas &srcBlas,
+                                      const std::vector<uint32_t> &chunkIds,
+                                      uint32_t chunkCount);
+    bool UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList);
+    void RegisterChunkedStaticPreprocessSlots();
+    void AppendStaticChunkInstances(uint32_t frameIndex,
+                                    uint32_t rayCullMaskWorld,
+                                    bool allowGeometryWithSkyFlag,
+                                    bool disableRayTracedGeometry,
+                                    std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void WriteChunkedStaticMatchPrev(nvrhi::ICommandList *pCommandList,
+                                     nvrhi::IBuffer *dstBuffer) const;
+    bool ShouldKeepInstancedDraw(uint32_t filterFlags,
+                                 const QrTransform &transform,
+                                 const CachedInstancedBlas &cached) const;
+    bool EnsureVisibilityProbeBindingSets(uint32_t frameIndex,
+                                          nvrhi::IBuffer *pUniformBuffer,
+                                          nvrhi::IBuffer *pGeomInstances);
     bool BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pCommandList,
                                        bool rebuildMovable,
                                        std::vector<LiquidWaveBlas> &liquidCandidates);
@@ -1046,7 +1121,9 @@ private:
     void UpdateCombinedSceneFeatures(uint32_t frameIndex);
 
     uint32_t filterInstanceCount = 0;
+    uint32_t preprocessSlotCount = 0;
     uint32_t tlasInstanceCount = 0;
+    uint32_t frameCulledInstancedDrawCount = 0;
     bool hasGlassInstances = false;
     SceneFeatureFlags staticNonMovableFeatures;
     SceneFeatureFlags staticMovableFeatures;
@@ -1065,7 +1142,39 @@ private:
 
     std::vector<DirtyDynamicAabb> dirtyDynamicAabbs;
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
+    std::vector<std::array<float, 6>> prevDirtyDynamicAabbs;
     mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
+    mutable std::vector<int32_t> chunkMatchPrevScratch;
+
+    VisibilityChunkGraph visibilityChunkGraph;
+    std::vector<StaticChunkBlas> staticChunkBlas;
+    std::array<ChunkedFilterLayout, MAX_TOP_LEVEL_INSTANCE_COUNT> chunkOrderByFilter;
+    nvrhi::BufferHandle chunkAabbBuffer;
+    uint32_t chunkAabbCount = 0u;
+    uint32_t lastVisibilityStaticGeneration = UINT32_MAX;
+    uint32_t lastVisibilityFrameId = 0u;
+    float lastCameraPos[3] = {};
+    FrustumPlanes lastFrustum;
+    bool hasLastVisibilityCamera = false;
+
+    nvrhi::ShaderHandle visibilityProbeShader;
+    nvrhi::BindingLayoutHandle visibilityProbeTlasLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeUniformLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeGeomLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeChunkLayout;
+    nvrhi::BindingLayoutHandle visibilityProbePushLayout;
+    nvrhi::IBindingLayout *visibilityProbeRayStatsLayout = nullptr;
+    nvrhi::ComputePipelineHandle visibilityProbePipeline;
+    nvrhi::IBuffer *visibilityProbeUniformKey = nullptr;
+    nvrhi::BindingSetHandle visibilityProbeUniformSet;
+    nvrhi::IBuffer *visibilityProbeChunkKey = nullptr;
+    nvrhi::BindingSetHandle visibilityProbeChunkSet;
+    nvrhi::rt::IAccelStruct *visibilityProbeTlasKey[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::BindingSetHandle visibilityProbeTlasSet[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::IBuffer *visibilityProbeGeomKey[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::BindingSetHandle visibilityProbeGeomSet[MAX_FRAMES_IN_FLIGHT];
+    bool visibilityProbeCreationFailed = false;
+    uint32_t visibilityProbeSeed = 1u;
 };
 
 }

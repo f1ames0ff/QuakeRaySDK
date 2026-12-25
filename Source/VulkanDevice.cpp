@@ -1146,6 +1146,7 @@ namespace
 void FillVolumetricSmokeInputs(const RasterizedDataCollector *collector,
                                QrSmokeRenderMode smokeRenderMode,
                                std::vector<VolumetricSmokePuff> &compactedOut,
+                               const VolumetricSmokeCullParams *pCullParams,
                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
 {
     compactedOut.clear();
@@ -1164,7 +1165,8 @@ void FillVolumetricSmokeInputs(const RasterizedDataCollector *collector,
         return;
     }
     CompactVolumetricSmokePuffs(
-        rawPuffs.data(), static_cast<uint32_t>(rawPuffs.size()), compactedOut);
+        rawPuffs.data(), static_cast<uint32_t>(rawPuffs.size()), compactedOut,
+        MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS, pCullParams);
     sky.volumetricSmokePuffs = compactedOut.empty() ? nullptr : compactedOut.data();
     sky.volumetricSmokePuffCount = static_cast<uint32_t>(compactedOut.size());
     sky.volumetricSmokeCompacted = true;
@@ -2921,7 +2923,17 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         std::lock_guard<std::mutex> lock(fogAndSmokeMutex);
         localSmokeRenderMode = smokeRenderMode;
     }
-    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode, compactedVolumetricSmokePuffs, sky);
+    VolumetricSmokeCullParams smokeCull = {};
+    const VolumetricSmokeCullParams *pSmokeCull = nullptr;
+    if (globalUniform != nullptr && globalUniform->rayLength > 0.0f)
+    {
+        float viewProj[16] = {};
+        Matrix::Multiply(viewProj, globalUniform->view, globalUniform->projection);
+        smokeCull = ExtractSmokeCullParams(viewProj, globalUniform->cameraPosition, globalUniform->rayLength);
+        pSmokeCull = &smokeCull;
+    }
+    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode,
+                              compactedVolumetricSmokePuffs, pSmokeCull, sky);
 
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());
@@ -3261,8 +3273,15 @@ void VulkanDevice::UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo
     {
         rays = rayStats->GetRays(frameIndex);
         rayStats->GetRaysPerCategory(frameIndex, raysPerCategory);
+        rayStats->GetChunkVisMask(frameIndex, lastGpuChunkVisMask);
+        hasValidGpuChunkFeedback = (frameId >= MAX_FRAMES_IN_FLIGHT);
         lastReflRefrTraced = raysPerCategory[RAY_STATS_CATEGORY_REFLECTION_REFRACTION] != 0;
         rayStats->Reset(frameIndex);
+    }
+    else
+    {
+        std::fill_n(lastGpuChunkVisMask, RAY_STATS_CHUNK_VIS_WORDS, 0u);
+        hasValidGpuChunkFeedback = false;
     }
 
     const uint64_t rasterUploadBytes = rasterizedDataCollector->GetUploadedBytes();
@@ -3390,6 +3409,18 @@ void VulkanDevice::PrepareDrawFrameRenderInputs(const QrDrawFrameInfo &drawInfo,
     {
         CpuProfileScope fillUniform(cpuProfiler, QR_CPU_PASS_PREPARE);
         FillUniform(uniform->GetData(), drawInfo);
+        const ShGlobalUniform *gu = uniform->GetData();
+        float viewProj[16] = {};
+        Matrix::Multiply(viewProj, gu->view, gu->projection);
+        if (rhiAccelStructs != nullptr)
+        {
+            rhiAccelStructs->UpdateFrameChunkVisibility(
+                gu->cameraPosition, viewProj, lastGpuChunkVisMask, hasValidGpuChunkFeedback, gu->frameId);
+        }
+        if (decalManager != nullptr)
+        {
+            decalManager->FinalizeForFrame(frameIndex, viewProj);
+        }
         PrepareLightGridForFrame(drawInfo, frameIndex);
     }
 
@@ -4982,6 +5013,7 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     const bool gridEnabled =
         (illum == nullptr || illum->idTech8Configured == QR_FALSE) ? true : (illum->lightGridEnabled != 0);
     const ShGlobalUniform *gu = uniform->GetData();
+    // Stage 3.1: coordinator passes rhiAccelStructs->GetVisibilityChunkSnapshot() after merging p3-light-cull
     scene->GetLightManager()->FinalizeLightGrid(frameIndex, gridEnabled, gu->cameraPosition, gu->frameId);
 }
 

@@ -172,9 +172,8 @@ constexpr uint32_t MAX_ATTRIBUTE_SIZE = 2 * sizeof(float);
 // can carry stays inside the descriptor array.
 constexpr uint32_t CUBEMAP_TABLE_CAPACITY = 32;
 
-// RtRayStats = uint counts[RAY_STATS_CATEGORY_COUNT] (RaygenCommon.hlsli:602-605), 5 uints, the
-// size of each engine RayStats buffer (RayStats.cpp:59).
-constexpr uint32_t RAY_STATS_BUFFER_SIZE = RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t);
+// RtRayStats = uint counts[RAY_STATS_CATEGORY_COUNT] + uint chunkVisMask[RAY_STATS_CHUNK_VIS_WORDS].
+constexpr uint32_t RAY_STATS_BUFFER_SIZE = RayStats::GetBufferByteSize();
 
 // The flags that make a framebuffer image a size other than the render size. None of the 26 images
 // above carries one today (measured against the generated tables), so the module may wrap them at

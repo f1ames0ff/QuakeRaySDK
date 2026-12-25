@@ -729,6 +729,12 @@ NvrhiFrameSkeleton::NvrhiFrameSkeleton(nvrhi::IDevice *pDevice,
         return;
     }
 
+    if (frameMode == FrameMode::Traced)
+    {
+        accelStructs->CreateVisibilityProbe(shaderFolderPath.c_str(),
+                                            rtPrimaryPass->GetRayStatsLayout().Get());
+    }
+
     if (!LoadShader(VERTEX_SHADER_FILE_NAME, nvrhi::ShaderType::Vertex, vertexShader) ||
         !LoadShader(PIXEL_SHADER_FILE_NAME, nvrhi::ShaderType::Pixel, pixelShader))
     {
@@ -3629,6 +3635,8 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveSync(uint32_t frameIndex,
             cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
             worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
         EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        accelStructs->RecordVisibilityProbe(
+            cmdPrimary, frameIndex, worldUniformBuffer.Get(), rtPrimaryPass->GetRayStatsSet(frameIndex).Get());
         RecordDecalPass(cmdPrimary, frameIndex, sky);
         cmdPrimary->close();
     };
@@ -3739,6 +3747,8 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveAsync(uint32_t frameIndex,
             cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
             worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
         EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        accelStructs->RecordVisibilityProbe(
+            cmdPrimary, frameIndex, worldUniformBuffer.Get(), rtPrimaryPass->GetRayStatsSet(frameIndex).Get());
         RecordDecalPass(cmdPrimary, frameIndex, sky);
         cmdPrimary->close();
     };
@@ -4443,6 +4453,11 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             sky.framebuffers,
             sky.width, sky.height);
         EndGpuPass(commandList, frameIndex, GPU_PASS_PRIMARY);
+        if (accelStructs != nullptr)
+        {
+            accelStructs->RecordVisibilityProbe(
+                commandList, frameIndex, worldUniformBuffer.Get(), rtPrimaryPass->GetRayStatsSet(frameIndex).Get());
+        }
 
         // The decals (A5.6): the ported DecalManager::Draw into ALBEDO right after the primary and
         // before the god-rays block - the legacy order (VulkanDevice.cpp:901 -> :904 -> :909) - so

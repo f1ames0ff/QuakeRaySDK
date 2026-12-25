@@ -555,6 +555,8 @@ private:
     mutable std::mutex                      frameStatsMutex;
     uint32_t                                statsRays = 0;
     uint32_t                                statsRaysPerCategory[RAY_STATS_CATEGORY_COUNT] = {};
+    uint32_t                                lastGpuChunkVisMask[RAY_STATS_CHUNK_VIS_WORDS] = {};
+    bool                                    hasValidGpuChunkFeedback = false;
     uint32_t                                statsFpsX10 = 0;
     float                                   statsSmoothedFps = 0.0f;
     bool                                    statsGpuTimingValid = false;
