@@ -16,10 +16,10 @@
 //
 // Wave 3 Slice 2 Indirect Specular hierarchy at (1/2)x(1/2) or (1/4)x(1/4) resolution:
 //   - Skips sky and water/waterfall/glass split pixels (throughput.a > 0.5).
-//   - Rough surfaces (roughness >= 0.50): 0 SSR, 0 RT -> LightVolume octahedral refit.
-//   - Satin-to-smooth surfaces (roughness < 0.50):
+//   - Rough surfaces (roughness >= 0.72): 0 SSR, 0 RT -> LightVolume octahedral refit.
+//   - Matte-to-smooth surfaces (roughness < 0.72):
 //       Stage 1: Hierarchical (minZ, maxZ) Hi-Z cone-traced SSR on 6-mip screenRadianceHistory
-//       Stage 2: Smoothness-gated (roughness < 0.38) inline RayQuery fallback (Screen -> WRC -> LightVolume)
+//       Stage 2: Smoothness-gated (roughness < 0.45) inline RayQuery fallback (Screen -> WRC -> LightVolume)
 
 #define COMPUTE_SHADER_INLINE_RT 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 1
@@ -268,16 +268,27 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     if (hit.emission > 0.0 && isfinite(hit.emission))
     {
         float3 rawEmis = max(hit.emission * hit.albedo, (float3)0.0);
-        const float hitDist = max(length(hit.hitPosition - origin), 0.0);
-        const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
-        rawEmis *= lerp(1.0, distFalloff, roughT);
-        const float emisCap = isRayOnlyEmis
-            ? (lerp(9.0, 0.70, smoothstep(0.02, 0.24, originRoughness)) * distFalloff)
-            : (lerp(9.0, 0.85, smoothstep(0.02, 0.30, originRoughness)) * distFalloff);
-        const float emisLum = getLuminance(rawEmis);
-        if (emisLum > emisCap && emisLum > 1e-6)
+        if (isRayOnlyEmis)
         {
-            rawEmis *= (emisCap / emisLum);
+            const float hitDist = max(length(hit.hitPosition - origin), 0.0);
+            const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
+            const float emisCap = lerp(9.0, 0.70, smoothstep(0.02, 0.24, originRoughness)) * distFalloff;
+            rawEmis *= lerp(1.0, distFalloff, roughT);
+            const float emisLum = getLuminance(rawEmis);
+            if (emisLum > emisCap && emisLum > 1e-6)
+            {
+                rawEmis *= (emisCap / emisLum);
+            }
+        }
+        else
+        {
+            // Keep standard emissive surface radiance invariant along the reflection ray.
+            const float emisCap = lerp(9.0, 1.25, smoothstep(0.02, 0.30, originRoughness));
+            const float emisLum = getLuminance(rawEmis);
+            if (emisLum > emisCap && emisLum > 1e-6)
+            {
+                rawEmis *= (emisCap / emisLum);
+            }
         }
         tier3 += rawEmis;
     }
@@ -517,6 +528,21 @@ bool specPayloadHitMoved(const ShPayload pl)
     return dot(delta, delta) > 1e-6;
 }
 
+float3 specSafeDominantReflDir(const float3 surfNormal, const float3 surfNormalGeom,
+                               const float3 toViewerDir, const float roughness)
+{
+    const float3 refl = reflect(-toViewerDir, surfNormal);
+    const float r2 = roughness * roughness;
+    const float domBlend = saturate(r2 * (sqrt(r2) + r2) * 0.35);
+    float3 evalR = safeNormalize(lerp(refl, surfNormal, domBlend));
+    const float rDotG = dot(evalR, surfNormalGeom);
+    if (rDotG < 0.02)
+    {
+        evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
+    }
+    return evalR;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -573,43 +599,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (surfRoughness >= Q2_SPEC_SSR_ROUGHNESS_MAX)
     {
-        float3 evalR = reflect(-toViewerDir, surfNormal);
-        const float rDotG = dot(evalR, surfNormalGeom);
-        if (rDotG < 0.02)
-        {
-            evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
-        }
-        const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
-            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
-        g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
-        return;
-    }
-
-    const int2 bnCoord = int2(uint2(specPix) & (BLUE_NOISE_TEXTURE_SIZE - 1u));
-    const uint bnLayer = (globalUniform.frameId * 2u + 1u) % BLUE_NOISE_TEXTURE_COUNT;
-    const float2 uSpec = blueNoiseTextures.Load(int4(bnCoord, int(bnLayer), 0)).xy;
-
-    float oneOverPdfSpec = 1.0;
-    const float effRough = max(surfRoughness, 0.02);
-    const float mirrorTighten = smoothstep(0.005, 0.03, surfRoughness);
-    const float roughTailTighten = lerp(
-        0.96,
-        (globalUniform.antiFireflyEnabled != 0u) ? 0.30 : 0.46,
-        smoothstep(0.03, 0.38, surfRoughness));
-    const float uLobeX = uSpec.x * mirrorTighten * roughTailTighten;
-    const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
-    const float nl = dot(surfNormal, specDir);
-    const float ngl = dot(surfNormalGeom, specDir);
-
-    if (!(nl > 0.0 && ngl > 0.0))
-    {
-        float3 evalR = reflect(-toViewerDir, surfNormal);
-        const float rDotG = dot(evalR, surfNormalGeom);
-        if (rDotG < 0.02)
-        {
-            evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
-        }
+        const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
         const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
             surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
             * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
@@ -628,6 +618,55 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             ? lerp(18.0, 2.2, smoothstep(0.05, 0.25, surfRoughness))
             : lerp(50.0, 2.2, smoothstep(0.08, 0.32, surfRoughness)));
 
+    // Regime 2 (0.45 <= r < 0.72): zero RT rays and zero VNDF grazing noise; blend pre-filtered
+    // 6-mip cone Hi-Z SSR with LightVolume refit along the Lagarde dominant reflection direction.
+    if (surfRoughness >= Q2_SPEC_RT_ROUGHNESS_MAX)
+    {
+        const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
+        float3 ssrRad = (float3)0.0;
+        float ssrHitDist = 0.0;
+        float ssrWeight = 0.0;
+        if (viewDepth > 0.0 && screenPrevValid)
+        {
+            const float3 ssrOrigin = surfPos + surfNormalGeom * max(0.03, viewDepth * 0.008);
+            specTraceHiZSsr(ssrOrigin, evalR, globalUniform.cameraPosition.xyz,
+                            isOriginFirstPerson, surfRoughness,
+                            width, height, hiZMipCount, screenMipCount, fireflyShoulder,
+                            ssrRad, ssrHitDist, ssrWeight);
+        }
+        const float3 lvRad = q2EvalRefitLightVolumeSpecular(
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
+        const float lvBlendSsr = smoothstep(0.28, Q2_SPEC_SSR_ROUGHNESS_MAX, surfRoughness);
+        const float ssrMix = ssrWeight * (1.0 - lvBlendSsr);
+        const float3 effRad = lerp(lvRad, ssrRad, ssrMix);
+        const float3 demodSpec = effRad * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
+        const float specHitDist = lerp(4.0, ssrHitDist, ssrMix);
+        g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);
+        return;
+    }
+
+    const int2 bnCoord = int2(uint2(specPix) & (BLUE_NOISE_TEXTURE_SIZE - 1u));
+    const uint bnLayer = (globalUniform.frameId * 2u + 1u) % BLUE_NOISE_TEXTURE_COUNT;
+    const float2 uSpec = blueNoiseTextures.Load(int4(bnCoord, int(bnLayer), 0)).xy;
+
+    float oneOverPdfSpec = 1.0;
+    const float effRough = max(surfRoughness, 0.02);
+    const float mirrorTighten = smoothstep(0.005, 0.03, surfRoughness);
+    const float uLobeX = uSpec.x * mirrorTighten;
+    const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
+    const float nl = dot(surfNormal, specDir);
+    const float ngl = dot(surfNormalGeom, specDir);
+
+    if (!(nl > 0.0 && ngl > 0.0))
+    {
+        const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
+        const float3 lvSpec = q2EvalRefitLightVolumeSpecular(
+            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
+            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
+        g_specOutRaw[specPix] = float4(all(isfinite(lvSpec)) ? max(lvSpec, (float3)0.0) : (float3)0.0, 4.0);
+        return;
+    }
+
     float3 ssrRad = (float3)0.0;
     float ssrHitDist = 0.0;
     float ssrWeight = 0.0;
@@ -643,6 +682,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 fallbackRad = ssrRad;
     float fallbackHitDist = ssrHitDist;
     bool rtHitMoved = false;
+    bool usedSingleRayRt = false;
     if (ssrWeight < 0.98)
     {
         const bool allowRt = (surfRoughness < Q2_SPEC_RT_ROUGHNESS_MAX);
@@ -678,6 +718,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 fallbackRad = specResolveRtHit(specPayload, rayOrigin, specDir, surfRoughness, cluster);
                 fallbackHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
                 rtHitMoved = specPayloadHitMoved(specPayload);
+                usedSingleRayRt = true;
             }
         }
         else
@@ -688,12 +729,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
-    const float3 tracedRad = boostChroma(lerp(fallbackRad, ssrRad, ssrWeight));
-    float specHitDist = lerp(fallbackHitDist, ssrHitDist, ssrWeight);
     const float3 specWeight = clamp(
         nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, effRough, specColor) * oneOverPdfSpec,
         (float3)0.0, (float3)2.0);
-    float3 contrib = tracedRad * specWeight;
+    const float3 envBrdf = q2EvalEnvBrdf(specColor, surfRoughness, ndotv);
+    const float ssrSplitT = smoothstep(0.10, 0.35, surfRoughness);
+    const float3 ssrContrib = lerp(boostChroma(ssrRad) * specWeight, ssrRad * envBrdf, ssrSplitT);
+    const float3 fbContrib = usedSingleRayRt
+        ? (boostChroma(fallbackRad) * specWeight)
+        : (fallbackRad * envBrdf);
+    float3 contrib = lerp(fbContrib, ssrContrib, ssrWeight);
+    float specHitDist = lerp(fallbackHitDist, ssrHitDist, ssrWeight);
     const float metalBoost = lerp(1.0, 2.2, metalRough.x * saturate(getLuminance(albedo) * 2.5));
     if (globalUniform.antiFireflyEnabled != 0u)
     {
@@ -723,16 +769,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 demodSpec = tracedDemod;
     const float lvBlendFallback = smoothstep(0.13, Q2_SPEC_RT_ROUGHNESS_MAX, surfRoughness);
-    const float lvBlendSsr = smoothstep(0.24, Q2_SPEC_SSR_ROUGHNESS_MAX, surfRoughness);
+    const float lvBlendSsr = smoothstep(0.28, Q2_SPEC_SSR_ROUGHNESS_MAX, surfRoughness);
     const float lvBlend = lerp(lvBlendFallback, lvBlendSsr, ssrWeight);
     if (lvBlend > 1e-3)
     {
-        float3 evalR = reflect(-toViewerDir, surfNormal);
-        const float rDotG = dot(evalR, surfNormalGeom);
-        if (rDotG < 0.02)
-        {
-            evalR = safeNormalize(evalR - surfNormalGeom * (rDotG - 0.02));
-        }
+        const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
         const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
             surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
             * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
