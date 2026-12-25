@@ -820,21 +820,52 @@ private:
         roomD.AppendWallX(0.0f, 4.0f, 52.0f, 0.0f, 4.0f, -1.0f, 4u);
         roomD.AppendWallY(52.0f, -6.0f, 0.0f, 0.0f, 4.0f, -1.0f, 4u);
 
+        // Also include a zero-normal static panel using GPU normal generation in Room A
+        // alongside the generated-normal dynamic door so concurrent preprocess paths are tested.
+        MeshBuilder genPanel;
+        genPanel.AppendWallX(-0.03f, -2.8f, -1.4f, 0.7f, 2.7f, 0.0f, 1u);
+        for (QrVertex &v : genPanel.verts)
+        {
+            v.normal[0] = v.normal[1] = v.normal[2] = 0.0f;
+        }
+        QrGeometryUploadInfo genGeom = {};
+        genGeom.uniqueID = 105ull;
+        genGeom.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+        genGeom.geomType = QR_GEOMETRY_TYPE_STATIC;
+        genGeom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        genGeom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        genGeom.vertexCount = static_cast<uint32_t>(genPanel.verts.size());
+        genGeom.pVertices = genPanel.verts.data();
+        genGeom.indexCount = static_cast<uint32_t>(genPanel.indices.size());
+        genGeom.pIndices = genPanel.indices.data();
+        genGeom.layerColors[0] = { 0.85f, 0.85f, 0.85f, 1.0f };
+        genGeom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        genGeom.texCoordScale[0] = 1.0f;
+        genGeom.texCoordScale[1] = 1.0f;
+        genGeom.geomMaterial.layerMaterials[0] = m_wallMat;
+        genGeom.defaultRoughness = 0.7f;
+        genGeom.transform = MakeIdentityTransform();
+
         return CheckQr(qrBeginStaticGeometries(m_instance), "qrBeginStaticGeometries") &&
                UploadStaticRoom(101ull, roomA, 0.85f, 0.85f, 0.85f) &&
                UploadStaticRoom(102ull, roomB, 0.50f, 0.95f, 0.70f) &&
                UploadStaticRoom(103ull, roomC, 0.95f, 0.35f, 0.35f) &&
                UploadStaticRoom(104ull, roomD, 0.75f, 0.80f, 0.95f) &&
+               CheckQr(qrUploadGeometry(m_instance, &genGeom), "qrUploadGeometry static gen normals") &&
                CheckQr(qrSubmitStaticGeometries(m_instance), "qrSubmitStaticGeometries");
     }
 
     bool UploadDynamicDoorAndFx(float slideY)
     {
         MeshBuilder door;
-        door.AppendWallX(0.02f, -1.4f, 1.4f, -0.05f, 2.95f, -1.0f, 0u);
+        door.AppendWallX(0.02f, -1.4f, 1.4f, -0.05f, 2.95f, 0.0f, 0u);
+        for (QrVertex &v : door.verts)
+        {
+            v.normal[0] = v.normal[1] = v.normal[2] = 0.0f;
+        }
         QrGeometryUploadInfo doorGeom = {};
         doorGeom.uniqueID = kDoorUniqueId;
-        doorGeom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+        doorGeom.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
         doorGeom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
         doorGeom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
         doorGeom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;

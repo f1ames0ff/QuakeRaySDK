@@ -1125,8 +1125,8 @@ bool RhiAccelStructs::CreateVertexPreprocessing(const char *pShaderFolderPath)
     {
         { VERT_PREPROC_MODE_ONLY_DYNAMIC, std::addressof(vertexPreprocessSpecializedShader),
           std::addressof(vertexPreprocessPipeline), "RhiAccelStructs vertex preprocessing" },
-        { VERT_PREPROC_MODE_ALL, std::addressof(vertexPreprocessAllSpecializedShader),
-          std::addressof(vertexPreprocessAllPipeline), "RhiAccelStructs vertex preprocessing (all)" },
+        { VERT_PREPROC_MODE_ONLY_STATIC, std::addressof(vertexPreprocessAllSpecializedShader),
+          std::addressof(vertexPreprocessAllPipeline), "RhiAccelStructs vertex preprocessing (static)" },
     };
 
     for (const ModeSpec &spec : specs)
@@ -3955,8 +3955,9 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         }
     }
 
-    // One dispatch per phase when both dynamic and static indexed normal generation are active so
-    // the shared vertexNormalAccum buffer is never written concurrently by both phases.
+    // One mutually-exclusive dispatch per phase when both dynamic and static indexed normal
+    // generation are active so dynamic slots never write g_staticVertices or race on
+    // vertexNormalAccumBuffer.
     if (includeStatic && hasDynamicInstance && dynVerts > 0u && statVerts > 0u &&
         vertexPreprocessAllPipeline != nullptr)
     {
@@ -3968,16 +3969,13 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         pCommandList->setPushConstants(&push, sizeof(push));
         pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
 
-        ShVertPreprocessing staticPush = push;
-        staticPush.tlasInstanceIsDynamicBits[0] = 0u;
-        staticPush.tlasInstanceIsDynamicBits[1] = 0u;
         nvrhi::ComputeState staticState;
         staticState.setPipeline(vertexPreprocessAllPipeline.Get());
         staticState.addBindingSet(vertexPreprocessUniformSet);
         staticState.addBindingSet(target.set);
         pCommandList->setComputeState(staticState);
-        pCommandList->setPushConstants(&staticPush, sizeof(staticPush));
-        pCommandList->dispatch(staticPush.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
     }
     else
     {

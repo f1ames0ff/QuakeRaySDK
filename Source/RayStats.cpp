@@ -138,7 +138,7 @@ void RayStats::GetChunkVisMask(uint32_t frameIndex, uint32_t outWords[RAY_STATS_
     const uint32_t *pAsync = static_cast<const uint32_t *>(asyncMapped[frameIndex]);
     for (uint32_t i = 0; i < RAY_STATS_CHUNK_VIS_WORDS; i++)
     {
-        const uint32_t wordIdx = RAY_STATS_CATEGORY_COUNT + i;
+        const uint32_t wordIdx = RAY_STATS_CHUNK_VIS_WORD_OFFSET + i;
         outWords[i] = (p != nullptr ? p[wordIdx] : 0u) | (pAsync != nullptr ? pAsync[wordIdx] : 0u);
     }
 }

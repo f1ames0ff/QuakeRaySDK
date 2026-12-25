@@ -257,6 +257,8 @@ public:
         float aabbMin[3] = {};
         float aabbMax[3] = {};
         uint32_t primaryCluster = 0u;
+        bool hasCluster = false;
+        bool multiCluster = false;
         bool valid = false;
     };
 

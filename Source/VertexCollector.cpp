@@ -294,9 +294,18 @@ namespace
                 bounds.aabbMax[ k ] = std::max( bounds.aabbMax[ k ], wp[ k ] );
             }
         }
-        if( bounds.primaryCluster == 0u && vertex.cluster != 0u && vertex.cluster != UINT32_MAX )
+        if( vertex.cluster != 0u && vertex.cluster != UINT32_MAX )
         {
-            bounds.primaryCluster = vertex.cluster;
+            if( !bounds.hasCluster )
+            {
+                bounds.primaryCluster = vertex.cluster;
+                bounds.hasCluster = true;
+            }
+            else if( bounds.primaryCluster != vertex.cluster )
+            {
+                bounds.primaryCluster = 0u;
+                bounds.multiCluster = true;
+            }
         }
     }
 

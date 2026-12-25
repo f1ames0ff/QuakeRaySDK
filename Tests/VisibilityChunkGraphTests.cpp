@@ -459,6 +459,23 @@ bool TestLargeChunkCap()
     return clusteredOk && clusterlessOk;
 }
 
+bool TestMapWideBatchFallback()
+{
+    std::vector<qray::VisibilityChunkInputGeom> geoms;
+    for (uint32_t i = 0u; i < 12u; ++i)
+    {
+        const float pad = float(i % 4u) * 2.0f;
+        geoms.push_back(MakeGeom(i, pad, 0.0f, 0.0f, 40.0f - pad, 16.0f, 8.0f, 0u));
+    }
+    qray::VisibilityChunkGraph graph;
+    std::vector<uint32_t> chunkIds;
+    graph.Build(200u, geoms, {}, chunkIds);
+    return Check(!graph.IsCullingActive(),
+                 "map-wide overlapping texture batches must fall back to monolithic BLAS") &&
+           Check(graph.GetChunkCount() == 0u,
+                 "monolithic fallback must report 0 chunks");
+}
+
 } // namespace
 
 int main()
@@ -470,7 +487,8 @@ int main()
                     CheckFourRoomConnectivity(true, false) &&
                     CheckFourRoomConnectivity(false, true) &&
                     TestHysteresisGpuAndDirtyMover() &&
-                    TestLargeChunkCap();
+                    TestLargeChunkCap() &&
+                    TestMapWideBatchFallback();
     if (!ok)
     {
         return 1;

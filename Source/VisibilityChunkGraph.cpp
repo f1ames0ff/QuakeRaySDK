@@ -790,6 +790,68 @@ void VisibilityChunkGraph::Reset()
     activeMask = {};
 }
 
+namespace
+{
+
+bool HasExcessiveMapWideGeoms(const std::vector<uint32_t> &validIndices,
+                              const std::vector<VisibilityChunkInputGeom> &geoms,
+                              const float worldMin[3],
+                              const float worldMax[3]) noexcept
+{
+    int axis = 0;
+    const float worldExtent = AabbMaxExtent(worldMin, worldMax, axis);
+    if (!(worldExtent > 1.0e-3f) || validIndices.empty())
+    {
+        return false;
+    }
+    const float spanThreshold = 0.60f * worldExtent;
+    size_t mapWideCount = 0u;
+    for (uint32_t idx : validIndices)
+    {
+        int gAxis = 0;
+        if (AabbMaxExtent(geoms[idx].aabbMin, geoms[idx].aabbMax, gAxis) > spanThreshold)
+        {
+            ++mapWideCount;
+        }
+    }
+    return mapWideCount * 5u >= validIndices.size() * 2u;
+}
+
+bool HasExcessiveChunkOverlap(const std::vector<VisibilityChunkDesc> &chunkList,
+                              const float worldMin[3],
+                              const float worldMax[3]) noexcept
+{
+    const size_t count = chunkList.size();
+    if (count < 2u)
+    {
+        return true;
+    }
+    const float worldVol = AabbVolume(worldMin, worldMax);
+    float sumChunkVol = 0.0f;
+    for (size_t i = 0u; i < count; ++i)
+    {
+        sumChunkVol += AabbVolume(chunkList[i].aabbMin, chunkList[i].aabbMax);
+    }
+    if (worldVol > 1.0e-3f && sumChunkVol > 1.35f * worldVol)
+    {
+        return true;
+    }
+    size_t deepOverlapPairs = 0u;
+    for (size_t a = 0u; a < count; ++a)
+    {
+        for (size_t b = a + 1u; b < count; ++b)
+        {
+            if (AabbsDeeplyOverlap(chunkList[a], chunkList[b]))
+            {
+                ++deepOverlapPairs;
+            }
+        }
+    }
+    return deepOverlapPairs * 2u > count;
+}
+
+} // namespace
+
 void VisibilityChunkGraph::Build(uint32_t staticGen,
                                  const std::vector<VisibilityChunkInputGeom> &geoms,
                                  const std::vector<std::array<float, 9>> &opaqueOccluderTris,
@@ -826,7 +888,8 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
 
     int worldAxis = 0;
     if (validIndices.size() < kMinGeometriesForChunking ||
-        AabbMaxExtent(worldMin, worldMax, worldAxis) < kMinWorldExtentForChunking)
+        AabbMaxExtent(worldMin, worldMax, worldAxis) < kMinWorldExtentForChunking ||
+        HasExcessiveMapWideGeoms(validIndices, geoms, worldMin, worldMax))
     {
         return;
     }
@@ -856,6 +919,13 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
         {
             outChunkIdPerGeom[gi] = c;
         }
+    }
+
+    if (HasExcessiveChunkOverlap(chunks, worldMin, worldMax))
+    {
+        outChunkIdPerGeom.assign(geoms.size(), 0u);
+        Reset();
+        return;
     }
 
     connectivity.assign(count, VisibilityMask512{});

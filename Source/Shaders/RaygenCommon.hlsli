@@ -841,6 +841,7 @@ void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf,
 struct RtRayStats
 {
     uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisPad[32 - RAY_STATS_CATEGORY_COUNT];
     uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
 };
 
