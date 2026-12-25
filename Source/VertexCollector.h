@@ -252,11 +252,25 @@ public:
     uint64_t GetNonMovableGeneration() const { return nonMovableGeneration; }
 
 
+    struct GeometryBounds
+    {
+        float aabbMin[3] = {};
+        float aabbMax[3] = {};
+        uint32_t primaryCluster = 0u;
+        bool valid = false;
+    };
+
     const std::vector<uint32_t> &GetPrimitiveCounts(VertexCollectorFilterTypeFlags filter) const;
 
     const std::vector<VkAccelerationStructureGeometryKHR> &GetASGeometries(VertexCollectorFilterTypeFlags filter) const;
 
     const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &GetASBuildRangeInfos(VertexCollectorFilterTypeFlags filter) const;
+
+    const std::vector<GeometryBounds> &GetGeometryBounds(VertexCollectorFilterTypeFlags filter) const;
+    void CollectStaticOpaqueTriangles(VertexCollectorFilterTypeFlags filter,
+                                      uint32_t localGeomIndex,
+                                      std::vector<std::array<float, 9>> &outTris,
+                                      size_t maxTris) const;
 
 
     bool AreGeometriesEmpty(VertexCollectorFilterTypeFlags flags) const;
@@ -296,6 +310,9 @@ private:
     void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed = false);
     void TrackIndexedGenNormalsRange(const ShGeometryInstance &geomInfo) noexcept;
     void RecordLocalBounds(VertexCollectorFilterTypeFlags geomFlags, const QrGeometryUploadInfo &info, uint32_t vertIndex);
+    void RecordStaticGeometryBounds(VertexCollectorFilterTypeFlags geomFlags,
+                                    uint32_t localIndex,
+                                    const QrGeometryUploadInfo &info);
 
     bool CopyVertexDataFromStaging(VkCommandBuffer cmd);
     bool CopyIndexDataFromStaging(VkCommandBuffer cmd);
@@ -395,6 +412,7 @@ private:
     rgl::unordered_map<uint32_t, uint32_t> simpleIndexToTransformIndex;
     std::vector<TexCoordUpdateRange> pendingTexCoordUpdates;
     std::vector<LocalBoundsEntry> localBounds;
+    std::array<std::vector<GeometryBounds>, MAX_TOP_LEVEL_INSTANCE_COUNT> staticGeomBoundsByFilterId{};
     LiquidWaveBuildResult liquidWaveBuildResult;
     rgl::unordered_map<uint64_t, LiquidWaveGeomSlotMeta> liquidWaveGeomSlots;
     rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;

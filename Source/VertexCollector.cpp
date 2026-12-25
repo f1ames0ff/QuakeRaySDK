@@ -259,6 +259,72 @@ namespace
 
         return flags;
     }
+
+    bool TransformPoint3x4( const float m[ 3 ][ 4 ], const float p[ 3 ], float out[ 3 ] ) noexcept
+    {
+        out[ 0 ] = m[ 0 ][ 0 ] * p[ 0 ] + m[ 0 ][ 1 ] * p[ 1 ] + m[ 0 ][ 2 ] * p[ 2 ] + m[ 0 ][ 3 ];
+        out[ 1 ] = m[ 1 ][ 0 ] * p[ 0 ] + m[ 1 ][ 1 ] * p[ 1 ] + m[ 1 ][ 2 ] * p[ 2 ] + m[ 1 ][ 3 ];
+        out[ 2 ] = m[ 2 ][ 0 ] * p[ 0 ] + m[ 2 ][ 1 ] * p[ 1 ] + m[ 2 ][ 2 ] * p[ 2 ] + m[ 2 ][ 3 ];
+        return std::isfinite( out[ 0 ] ) && std::isfinite( out[ 1 ] ) && std::isfinite( out[ 2 ] );
+    }
+
+    void AccumulateVertexIntoBounds( const QrTransform& transform,
+                                     const QrVertex&    vertex,
+                                     VertexCollector::GeometryBounds& bounds ) noexcept
+    {
+        float wp[ 3 ] = {};
+        if( !TransformPoint3x4( transform.matrix, vertex.position, wp ) )
+        {
+            return;
+        }
+        if( !bounds.valid )
+        {
+            for( int k = 0; k < 3; k++ )
+            {
+                bounds.aabbMin[ k ] = wp[ k ];
+                bounds.aabbMax[ k ] = wp[ k ];
+            }
+            bounds.valid = true;
+        }
+        else
+        {
+            for( int k = 0; k < 3; k++ )
+            {
+                bounds.aabbMin[ k ] = std::min( bounds.aabbMin[ k ], wp[ k ] );
+                bounds.aabbMax[ k ] = std::max( bounds.aabbMax[ k ], wp[ k ] );
+            }
+        }
+        if( bounds.primaryCluster == 0u && vertex.cluster != 0u && vertex.cluster != UINT32_MAX )
+        {
+            bounds.primaryCluster = vertex.cluster;
+        }
+    }
+
+    VertexCollector::GeometryBounds ComputeStaticGeometryBounds( const QrGeometryUploadInfo& info ) noexcept
+    {
+        VertexCollector::GeometryBounds bounds = {};
+        if( info.pVertices == nullptr || info.vertexCount == 0u )
+        {
+            return bounds;
+        }
+        if( info.indexCount != 0u && info.pIndices != nullptr )
+        {
+            for( uint32_t i = 0u; i < info.indexCount; i++ )
+            {
+                const uint32_t vIdx = info.pIndices[ i ];
+                if( vIdx < info.vertexCount )
+                {
+                    AccumulateVertexIntoBounds( info.transform, info.pVertices[ vIdx ], bounds );
+                }
+            }
+            return bounds;
+        }
+        for( uint32_t i = 0u; i < info.vertexCount; i++ )
+        {
+            AccumulateVertexIntoBounds( info.transform, info.pVertices[ i ], bounds );
+        }
+        return bounds;
+    }
 }
 
 VertexCollector::VertexCollector( VkDevice                                  _device,
@@ -786,6 +852,7 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
     BuildAsGeometryDescriptor( geomFlags, info, res, geom, rangeInfo );
 
     const uint32_t localIndex = filter->ReserveSlot( geom, rangeInfo, slice.primitiveCount );
+    RecordStaticGeometryBounds( geomFlags, localIndex, info );
 
     ShGeometryInstance geomInfo = BuildGeometryInstance(
         info, geomFlags, materials,
@@ -968,6 +1035,27 @@ void VertexCollector::RecordLocalBounds( VertexCollectorFilterTypeFlags geomFlag
     }
 }
 
+void VertexCollector::RecordStaticGeometryBounds( VertexCollectorFilterTypeFlags geomFlags,
+                                                  uint32_t                       localIndex,
+                                                  const QrGeometryUploadInfo&    info )
+{
+    if( ( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_NON_MOVABLE ) == 0u )
+    {
+        return;
+    }
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( geomFlags );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        return;
+    }
+    auto& boundsVec = staticGeomBoundsByFilterId[ flagsId ];
+    if( boundsVec.size() <= localIndex )
+    {
+        boundsVec.resize( static_cast< size_t >( localIndex ) + 1u );
+    }
+    boundsVec[ localIndex ] = ComputeStaticGeometryBounds( info );
+}
+
 void VertexCollector::EndCollecting()
 {
 }
@@ -984,6 +1072,10 @@ void VertexCollector::Reset()
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();
     localBounds.clear();
+    for( auto& boundsVec : staticGeomBoundsByFilterId )
+    {
+        boundsVec.clear();
+    }
     liquidWaveBuildResult = {};
     liquidWaveGeomSlots.clear();
     liquidWaveBaseToStride.clear();
@@ -1481,6 +1573,144 @@ const std::vector< VkAccelerationStructureBuildRangeInfoKHR >& VertexCollector::
     GetASBuildRangeInfos( VertexCollectorFilterTypeFlags filter ) const
 {
     return GetFilterByFlags( filter )->GetASBuildRangeInfos();
+}
+
+const std::vector< VertexCollector::GeometryBounds >& VertexCollector::GetGeometryBounds(
+    VertexCollectorFilterTypeFlags filter ) const
+{
+    static const std::vector< GeometryBounds > kEmptyBounds;
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( filter );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        return kEmptyBounds;
+    }
+    return staticGeomBoundsByFilterId[ flagsId ];
+}
+
+namespace
+{
+    struct StaticOpaqueTriSlice
+    {
+        uint32_t baseVertex = 0u;
+        uint32_t maxVertex = 0u;
+        uint32_t baseIndex = 0u;
+        uint32_t xfIndex = 0u;
+        uint32_t primCount = 0u;
+        bool indexed = false;
+    };
+
+    bool ValidateStaticOpaqueTriSlice( const VkAccelerationStructureGeometryTrianglesDataKHR& tr,
+                                       uint32_t primCount,
+                                       VkDeviceAddress vertexBaseAddr,
+                                       VkDeviceAddress indexBaseAddr,
+                                       VkDeviceAddress xfBaseAddr,
+                                       const uint32_t counts[3],
+                                       StaticOpaqueTriSlice& outSlice ) noexcept
+    {
+        const VkDeviceAddress vertAddr = vertexBaseAddr + offsetof( ShVertex, posX );
+        if( primCount == 0u || tr.vertexData.deviceAddress < vertAddr ||
+            tr.transformData.deviceAddress < xfBaseAddr )
+        {
+            return false;
+        }
+        const uint32_t baseVertex = static_cast< uint32_t >(
+            ( tr.vertexData.deviceAddress - vertAddr ) / sizeof( ShVertex ) );
+        const uint32_t xfIndex = static_cast< uint32_t >(
+            ( tr.transformData.deviceAddress - xfBaseAddr ) / sizeof( VkTransformMatrixKHR ) );
+        if( xfIndex >= counts[ 2 ] || baseVertex >= counts[ 0 ] ||
+            tr.maxVertex > counts[ 0 ] - baseVertex )
+        {
+            return false;
+        }
+        outSlice = { baseVertex, tr.maxVertex, 0u, xfIndex, primCount, tr.indexType == VK_INDEX_TYPE_UINT32 };
+        if( !outSlice.indexed )
+        {
+            return uint64_t( primCount ) * 3u <= tr.maxVertex;
+        }
+        if( tr.indexData.deviceAddress < indexBaseAddr )
+        {
+            return false;
+        }
+        outSlice.baseIndex = static_cast< uint32_t >(
+            ( tr.indexData.deviceAddress - indexBaseAddr ) / sizeof( uint32_t ) );
+        return outSlice.baseIndex < counts[ 1 ] &&
+               uint64_t( primCount ) * 3u <= counts[ 1 ] - outSlice.baseIndex;
+    }
+
+    void AppendStaticOpaqueTriSlice( const StaticOpaqueTriSlice& slice,
+                                     const ShVertex* verts,
+                                     const uint32_t* indices,
+                                     const float xf[3][4],
+                                     std::vector< std::array< float, 9 > >& outTris,
+                                     size_t maxTris )
+    {
+        for( uint32_t p = 0u; p < slice.primCount && outTris.size() < maxTris; p++ )
+        {
+            const uint32_t raw0 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 0u ] : ( p * 3u + 0u );
+            const uint32_t raw1 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 1u ] : ( p * 3u + 1u );
+            const uint32_t raw2 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 2u ] : ( p * 3u + 2u );
+            if( raw0 >= slice.maxVertex || raw1 >= slice.maxVertex || raw2 >= slice.maxVertex )
+            {
+                continue;
+            }
+            const ShVertex& sv0 = verts[ slice.baseVertex + raw0 ];
+            const ShVertex& sv1 = verts[ slice.baseVertex + raw1 ];
+            const ShVertex& sv2 = verts[ slice.baseVertex + raw2 ];
+            const float lp0[ 3 ] = { sv0.posX, sv0.posY, sv0.posZ };
+            const float lp1[ 3 ] = { sv1.posX, sv1.posY, sv1.posZ };
+            const float lp2[ 3 ] = { sv2.posX, sv2.posY, sv2.posZ };
+            std::array< float, 9 > tri = {};
+            if( TransformPoint3x4( xf, lp0, &tri[ 0 ] ) &&
+                TransformPoint3x4( xf, lp1, &tri[ 3 ] ) &&
+                TransformPoint3x4( xf, lp2, &tri[ 6 ] ) )
+            {
+                outTris.push_back( tri );
+            }
+        }
+    }
+}
+
+void VertexCollector::CollectStaticOpaqueTriangles(
+    VertexCollectorFilterTypeFlags      filter,
+    uint32_t                            localGeomIndex,
+    std::vector< std::array< float, 9 > >& outTris,
+    size_t                              maxTris ) const
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    if( maxTris == 0u || outTris.size() >= maxTris ||
+        ( filter & FT::CF_STATIC_NON_MOVABLE ) == 0u ||
+        ( filter & FT::PT_OPAQUE ) == 0u ||
+        mappedVertexData == nullptr || mappedTransformData == nullptr )
+    {
+        return;
+    }
+
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( filter );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT || filtersById[ flagsId ] == nullptr )
+    {
+        return;
+    }
+
+    const auto& geoms  = filtersById[ flagsId ]->GetASGeometries();
+    const auto& ranges = filtersById[ flagsId ]->GetASBuildRangeInfos();
+    if( localGeomIndex >= geoms.size() || localGeomIndex >= ranges.size() )
+    {
+        return;
+    }
+
+    const auto& tr = geoms[ localGeomIndex ].geometry.triangles;
+    const uint32_t counts[ 3 ] = { curVertexCount, curIndexCount, curTransformCount };
+    StaticOpaqueTriSlice slice = {};
+    if( !ValidateStaticOpaqueTriSlice( tr, ranges[ localGeomIndex ].primitiveCount,
+                                       vertexBufferBaseAddress, indexBufferBaseAddress,
+                                       transformsBufferBaseAddress, counts, slice ) ||
+        ( slice.indexed && mappedIndexData == nullptr ) )
+    {
+        return;
+    }
+
+    AppendStaticOpaqueTriSlice( slice, mappedVertexData, mappedIndexData,
+                                mappedTransformData[ slice.xfIndex ].matrix, outTris, maxTris );
 }
 
 bool VertexCollector::AreGeometriesEmpty( VertexCollectorFilterTypeFlags flags ) const

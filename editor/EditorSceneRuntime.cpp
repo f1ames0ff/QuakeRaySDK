@@ -25,6 +25,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 namespace
 {
@@ -2342,10 +2343,350 @@ struct EditorSceneRuntime::SurfaceSlotUploadContext
     QrMaterial fallbackMaterial = QR_NO_MATERIAL;
     std::vector<QrVertex> &meterVertices;
     const EditorRuntimeLogFn &log;
+    float splitCellUnits = 0.0f;
+    uint32_t *splitExtraBudget = nullptr;
 };
 
 namespace
 {
+
+constexpr uint32_t kStaticChunkUploadBudget = 3200u;
+constexpr uint32_t kStaticSplitMinTriangles = 24u;
+constexpr float kStaticSplitMinUnits = 10.0f * kEditorUnitsPerMeter;
+constexpr uint64_t kStaticChunkUniqueIdPrefix = 0x11ull;
+constexpr uint64_t kStaticChunkBackingUniqueIdPrefix = 0x12ull;
+
+struct StaticSplitCandidate
+{
+    size_t surfaceIndex = 0u;
+    uint32_t slotMultiplier = 1u;
+};
+
+struct SpatialCellMesh
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+};
+
+uint64_t PackSpatialCellKey(const QrVertex &a, const QrVertex &b, const QrVertex &c,
+                            float invCellUnits)
+{
+    constexpr int64_t kCoordBias = 1048576;
+    constexpr int64_t kCoordMax = 1048575;
+    auto quantize = [&](int axis) -> uint64_t {
+        const float centroid =
+            (a.position[axis] + b.position[axis] + c.position[axis]) * (1.0f / 3.0f);
+        const int64_t q = std::clamp(int64_t(std::floor(centroid * invCellUnits)),
+                                     -kCoordMax, kCoordMax);
+        return uint64_t(q + kCoordBias) & 0x1FFFFFull;
+    };
+    return (quantize(0) << 42) | (quantize(1) << 21) | quantize(2);
+}
+
+float ComputeMeshAabbExtent(const QrVertex *verts, uint32_t vertCount, const uint32_t *indices,
+                            uint32_t indexCount)
+{
+    if (verts == nullptr || indices == nullptr || vertCount == 0u || indexCount < 3u)
+    {
+        return 0.0f;
+    }
+    float minB[3] = { 1e30f, 1e30f, 1e30f };
+    float maxB[3] = { -1e30f, -1e30f, -1e30f };
+    bool any = false;
+    for (uint32_t i = 0u; i < indexCount; i++)
+    {
+        const uint32_t idx = indices[i];
+        if (idx >= vertCount)
+        {
+            continue;
+        }
+        const float *p = verts[idx].position;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        {
+            continue;
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            minB[k] = std::min(minB[k], p[k]);
+            maxB[k] = std::max(maxB[k], p[k]);
+        }
+        any = true;
+    }
+    if (!any)
+    {
+        return 0.0f;
+    }
+    return std::max({ maxB[0] - minB[0], maxB[1] - minB[1], maxB[2] - minB[2] });
+}
+
+uint32_t CountSurfaceSpatialCells(const EditorSurface &surface, float cellUnits)
+{
+    const uint32_t triCount = uint32_t(surface.indices.size() / 3u);
+    const uint32_t vertCount = uint32_t(surface.vertices.size());
+    const float invCell = 1.0f / cellUnits;
+    std::vector<uint64_t> keys;
+    keys.reserve(triCount);
+    for (uint32_t t = 0u; t < triCount; t++)
+    {
+        const uint32_t i0 = surface.indices[t * 3u + 0u];
+        const uint32_t i1 = surface.indices[t * 3u + 1u];
+        const uint32_t i2 = surface.indices[t * 3u + 2u];
+        if (i0 < vertCount && i1 < vertCount && i2 < vertCount)
+        {
+            keys.push_back(PackSpatialCellKey(surface.vertices[i0], surface.vertices[i1],
+                                              surface.vertices[i2], invCell));
+        }
+    }
+    if (keys.empty())
+    {
+        return 0u;
+    }
+    std::sort(keys.begin(), keys.end());
+    uint32_t uniqueCount = 1u;
+    for (size_t i = 1u; i < keys.size(); i++)
+    {
+        if (keys[i] != keys[i - 1u])
+        {
+            uniqueCount++;
+        }
+    }
+    return uniqueCount;
+}
+
+float ChooseStaticSplitCellUnits(const std::vector<EditorSurface> &surfaces,
+                                 const std::vector<StaticSplitCandidate> &candidates,
+                                 uint32_t extraBudget)
+{
+    static constexpr float kCellSizes[] = {
+        400.0f, 565.6854f, 800.0f, 1131.3708f, 1600.0f, 2262.7417f,
+        3200.0f, 4525.4834f, 6400.0f, 9050.9668f, 12800.0f,
+    };
+    if (candidates.empty() || extraBudget == 0u)
+    {
+        return 0.0f;
+    }
+    for (float cellUnits : kCellSizes)
+    {
+        uint64_t estimatedExtra = 0u;
+        for (const StaticSplitCandidate &cand : candidates)
+        {
+            const uint32_t cells = CountSurfaceSpatialCells(surfaces[cand.surfaceIndex], cellUnits);
+            if (cells > 1u)
+            {
+                estimatedExtra += uint64_t(cells - 1u) * uint64_t(cand.slotMultiplier);
+            }
+            if (estimatedExtra > extraBudget)
+            {
+                break;
+            }
+        }
+        if (estimatedExtra <= extraBudget)
+        {
+            return cellUnits;
+        }
+    }
+    return 0.0f;
+}
+
+void CompactTriangleBucket(const QrVertex *verts, const uint32_t *indices,
+                           const std::vector<uint32_t> &triList,
+                           std::vector<uint32_t> &remap,
+                           std::vector<uint32_t> &touched,
+                           SpatialCellMesh &outCell)
+{
+    outCell.verts.clear();
+    outCell.indices.reserve(triList.size() * 3u);
+    touched.clear();
+    for (uint32_t t : triList)
+    {
+        for (uint32_t k = 0u; k < 3u; k++)
+        {
+            const uint32_t srcIdx = indices[t * 3u + k];
+            uint32_t dstIdx = remap[srcIdx];
+            if (dstIdx == UINT32_MAX)
+            {
+                dstIdx = uint32_t(outCell.verts.size());
+                remap[srcIdx] = dstIdx;
+                touched.push_back(srcIdx);
+                outCell.verts.push_back(verts[srcIdx]);
+            }
+            outCell.indices.push_back(dstIdx);
+        }
+    }
+    for (uint32_t srcIdx : touched)
+    {
+        remap[srcIdx] = UINT32_MAX;
+    }
+}
+
+bool BuildSpatialSplitCells(const QrVertex *verts, uint32_t vertCount, const uint32_t *indices,
+                            uint32_t indexCount, float cellUnits,
+                            std::vector<SpatialCellMesh> &outCells)
+{
+    outCells.clear();
+    if (verts == nullptr || indices == nullptr || vertCount == 0u ||
+        indexCount < kStaticSplitMinTriangles * 3u || cellUnits < kStaticSplitMinUnits)
+    {
+        return false;
+    }
+    if (!(ComputeMeshAabbExtent(verts, vertCount, indices, indexCount) > kStaticSplitMinUnits))
+    {
+        return false;
+    }
+
+    const uint32_t triCount = indexCount / 3u;
+    const float invCell = 1.0f / cellUnits;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
+    for (uint32_t t = 0u; t < triCount; t++)
+    {
+        const uint32_t i0 = indices[t * 3u + 0u];
+        const uint32_t i1 = indices[t * 3u + 1u];
+        const uint32_t i2 = indices[t * 3u + 2u];
+        if (i0 < vertCount && i1 < vertCount && i2 < vertCount)
+        {
+            buckets[PackSpatialCellKey(verts[i0], verts[i1], verts[i2], invCell)].push_back(t);
+        }
+    }
+    if (buckets.size() <= 1u)
+    {
+        return false;
+    }
+
+    std::vector<uint64_t> sortedKeys;
+    sortedKeys.reserve(buckets.size());
+    for (const auto &entry : buckets)
+    {
+        sortedKeys.push_back(entry.first);
+    }
+    std::sort(sortedKeys.begin(), sortedKeys.end());
+
+    std::vector<uint32_t> remap(vertCount, UINT32_MAX);
+    std::vector<uint32_t> touched;
+    outCells.resize(sortedKeys.size());
+    for (size_t i = 0u; i < sortedKeys.size(); i++)
+    {
+        CompactTriangleBucket(verts, indices, buckets[sortedKeys[i]], remap, touched, outCells[i]);
+    }
+    return true;
+}
+
+struct StaticSurfaceGroupMasks
+{
+    const std::vector<std::vector<uint8_t>> &faceRenderMask;
+    const std::vector<std::vector<int32_t>> &faceGroupIndex;
+    const EditorSurfaceLevelState &surfaceState;
+};
+
+bool IsFaceEnabledInMask(const StaticSurfaceGroupMasks &masks, size_t surfIdx, size_t faceIdx)
+{
+    if (surfIdx >= masks.faceRenderMask.size() || masks.faceRenderMask[surfIdx].empty() ||
+        faceIdx >= masks.faceRenderMask[surfIdx].size())
+    {
+        return true;
+    }
+    return masks.faceRenderMask[surfIdx][faceIdx] != 0u;
+}
+
+int32_t FaceGroupInMask(const StaticSurfaceGroupMasks &masks, size_t surfIdx, size_t faceIdx)
+{
+    if (surfIdx >= masks.faceGroupIndex.size() || masks.faceGroupIndex[surfIdx].empty() ||
+        faceIdx >= masks.faceGroupIndex[surfIdx].size())
+    {
+        return -1;
+    }
+    return masks.faceGroupIndex[surfIdx][faceIdx];
+}
+
+void CollectSortedActiveSlots(const EditorSurface &surf, const StaticSurfaceGroupMasks &masks,
+                              size_t surfIdx, std::vector<int32_t> &outSlots)
+{
+    outSlots.clear();
+    for (size_t f = 0; f < surf.faces.size(); f++)
+    {
+        if (!IsFaceEnabledInMask(masks, surfIdx, f))
+        {
+            continue;
+        }
+        const int32_t slot = FaceGroupInMask(masks, surfIdx, f);
+        if (std::find(outSlots.begin(), outSlots.end(), slot) == outSlots.end())
+        {
+            outSlots.push_back(slot);
+        }
+    }
+    std::sort(outSlots.begin(), outSlots.end());
+}
+
+EditorMaterialParams ResolveSlotParams(const EditorMaterialParams &globalParams,
+                                       const EditorSurfaceLevelState &surfaceState, int32_t slot)
+{
+    return (slot < 0 || size_t(slot) >= surfaceState.groups.size())
+               ? globalParams
+               : ApplyEditorSurfaceGroupMaterialOverrides(globalParams,
+                                                          surfaceState.groups[size_t(slot)]);
+}
+
+uint32_t ComputeSurfaceSlotMultiplier(const EditorScene &scene, const EditorSurface &surf,
+                                      const EditorMaterialParams &params)
+{
+    const bool isSky = surf.kind == EditorSurfaceKind::Sky;
+    const bool hasBacking =
+        surf.isCutoutUnderlay && !isSky && HasEnabledSurfaceUnderlayStage(scene, surf, params);
+    return hasBacking ? 2u : 1u;
+}
+
+uint32_t CountStaticBaseUploadsAndCandidates(const EditorScene &scene,
+                                             const EditorMaterialTable &materials,
+                                             const StaticSurfaceGroupMasks &masks,
+                                             const std::vector<uint8_t> &skipProxy,
+                                             std::vector<StaticSplitCandidate> &outCandidates)
+{
+    uint32_t baseUploads = 0u;
+    std::vector<int32_t> slots;
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        if (skipProxy[i] != 0u)
+        {
+            continue;
+        }
+        const EditorSurface &surf = scene.surfaces[i];
+        const bool hasGroups = i < masks.faceGroupIndex.size() && !masks.faceGroupIndex[i].empty();
+        const EditorMaterialParams &globalParams = materials.For(surf);
+        uint32_t surfUploads = 0u;
+        uint32_t slotMultiplier = 1u;
+        if (!hasGroups)
+        {
+            if (ShouldUploadStaticSurface(scene, surf, globalParams))
+            {
+                slotMultiplier = ComputeSurfaceSlotMultiplier(scene, surf, globalParams);
+                surfUploads = slotMultiplier;
+            }
+        }
+        else
+        {
+            CollectSortedActiveSlots(surf, masks, i, slots);
+            for (const int32_t slot : slots)
+            {
+                const EditorMaterialParams sp = ResolveSlotParams(globalParams, masks.surfaceState, slot);
+                if (ShouldUploadStaticSurface(scene, surf, sp))
+                {
+                    const uint32_t mult = ComputeSurfaceSlotMultiplier(scene, surf, sp);
+                    slotMultiplier = std::max(slotMultiplier, mult);
+                    surfUploads += mult;
+                }
+            }
+        }
+        baseUploads += surfUploads;
+        if (surfUploads > 0u && surf.kind != EditorSurfaceKind::Sky &&
+            surf.indices.size() >= kStaticSplitMinTriangles * 3u &&
+            ComputeMeshAabbExtent(surf.vertices.data(), uint32_t(surf.vertices.size()),
+                                  surf.indices.data(), uint32_t(surf.indices.size())) >
+                kStaticSplitMinUnits)
+        {
+            outCandidates.push_back({ i, slotMultiplier });
+        }
+    }
+    return baseUploads;
+}
 
 EditorMaterialParams BuildEffectiveSurfaceSlotParams(const EditorMaterialParams &slotParams,
                                                      bool suppressBaseSurfaceEmission)
@@ -2369,6 +2710,15 @@ uint64_t MakeSurfaceUploadUniqueId(uint64_t taggedPrefix, uint64_t legacyBase, s
     }
     const uint64_t slotBits = uint64_t(slot + 1) & 0xFFFFull;
     return (taggedPrefix << 48) | (uint64_t(surfaceIndex) << 16) | slotBits;
+}
+
+uint64_t MakeSurfaceChunkUploadUniqueId(uint64_t chunkPrefix, size_t surfaceIndex, int32_t slot,
+                                        uint32_t cellOrdinal)
+{
+    const uint64_t surfBits = uint64_t(surfaceIndex) & 0x3FFFFull;
+    const uint64_t slotBits = uint64_t(slot >= 0 ? (slot + 1) : 0) & 0xFFFull;
+    const uint64_t cellBits = uint64_t(cellOrdinal) & 0xFFFFull;
+    return (chunkPrefix << 48) | (surfBits << 28) | (slotBits << 16) | cellBits;
 }
 
 struct SurfaceUploadTintArgs
@@ -2437,27 +2787,9 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         return true;
     }
 
-    const uint64_t uploadUniqueId =
-        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot);
-    const uint64_t backingUniqueId =
-        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot);
-
     const bool isSkySurface = ctx.surface.kind == EditorSurfaceKind::Sky;
-    QrGeometryUploadInfo upload = {};
-    upload.uniqueID = uploadUniqueId;
-    upload.flags = ctx.surface.hasAuthoredNormals
-                       ? 0u
-                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
-    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
-    upload.visibilityType =
-        isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-    upload.vertexCount = slice.vertCount;
-    upload.pVertices = slice.verts;
-    upload.indexCount = slice.indexCount;
-    upload.pIndices = slice.indices;
-    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-    upload.geomMaterial.layerMaterials[0] = material;
+    const bool hasCutoutBacking = ctx.surface.isCutoutUnderlay && !isSkySurface &&
+                                  HasEnabledSurfaceUnderlayStage(scene, ctx.surface, slotParams);
     const EditorTexture *surfaceTex =
         (ctx.surface.texture >= 0 && size_t(ctx.surface.texture) < scene.textures.size())
             ? &scene.textures[size_t(ctx.surface.texture)]
@@ -2466,30 +2798,80 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         ctx.surface, effectiveParams, surfaceTex, emissionMode,
         PassThroughTypeForSurface(ctx.surface.kind), MaterialEmissionOf(material).valid,
     };
-    ApplySurfaceUploadParamsAndTint(tintArgs, upload);
-    EditorMetersGeometry(upload, ctx.meterVertices);
 
-    const QrResult uploadResult = qrUploadGeometry(ctx.instance, &upload);
-    if (uploadResult != QR_SUCCESS)
+    auto uploadOneMesh = [&](uint64_t mainUid, uint64_t backingUid, const QrVertex *verts,
+                             uint32_t vertCount, const uint32_t *indices,
+                             uint32_t indexCount) -> bool {
+        QrGeometryUploadInfo upload = {};
+        upload.uniqueID = mainUid;
+        upload.flags = ctx.surface.hasAuthoredNormals
+                           ? 0u
+                           : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+        upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+        upload.visibilityType =
+            isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        upload.vertexCount = vertCount;
+        upload.pVertices = verts;
+        upload.indexCount = indexCount;
+        upload.pIndices = indices;
+        upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        upload.geomMaterial.layerMaterials[0] = material;
+        ApplySurfaceUploadParamsAndTint(tintArgs, upload);
+        EditorMetersGeometry(upload, ctx.meterVertices);
+
+        const QrResult uploadResult = qrUploadGeometry(ctx.instance, &upload);
+        if (uploadResult != QR_SUCCESS)
+        {
+            EmitLog(ctx.log, "geometry upload for '" + ctx.surface.textureName + "': " +
+                                 std::string(qrGetResultDescription(uploadResult)));
+            return false;
+        }
+        if (hasCutoutBacking)
+        {
+            const CutoutBackingMeshSpan backingSpan{ verts, vertCount, indices, indexCount };
+            UploadCutoutBackingGeometry(ctx.instance,
+                                        overlayCache.GetCutoutBackingMaterial(ctx.instance),
+                                        backingUid, ctx.surface.hasAuthoredNormals, backingSpan);
+        }
+        return true;
+    };
+
+    std::vector<SpatialCellMesh> splitCells;
+    if (!isSkySurface && ctx.splitCellUnits >= kStaticSplitMinUnits &&
+        ctx.splitExtraBudget != nullptr && *ctx.splitExtraBudget > 0u &&
+        BuildSpatialSplitCells(slice.verts, slice.vertCount, slice.indices, slice.indexCount,
+                               ctx.splitCellUnits, splitCells))
     {
-        EmitLog(ctx.log, "geometry upload for '" + ctx.surface.textureName + "': " +
-                             std::string(qrGetResultDescription(uploadResult)));
-        return false;
+        const uint32_t slotMultiplier = hasCutoutBacking ? 2u : 1u;
+        const uint64_t extraCost = uint64_t(splitCells.size() - 1u) * uint64_t(slotMultiplier);
+        if (extraCost <= *ctx.splitExtraBudget)
+        {
+            *ctx.splitExtraBudget -= uint32_t(extraCost);
+            for (size_t c = 0u; c < splitCells.size(); c++)
+            {
+                const uint64_t mainUid = MakeSurfaceChunkUploadUniqueId(
+                    kStaticChunkUniqueIdPrefix, ctx.surfaceIndex, slot, uint32_t(c));
+                const uint64_t backingUid = MakeSurfaceChunkUploadUniqueId(
+                    kStaticChunkBackingUniqueIdPrefix, ctx.surfaceIndex, slot, uint32_t(c));
+                if (!uploadOneMesh(mainUid, backingUid, splitCells[c].verts.data(),
+                                   uint32_t(splitCells[c].verts.size()),
+                                   splitCells[c].indices.data(),
+                                   uint32_t(splitCells[c].indices.size())))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
-    if (ctx.surface.isCutoutUnderlay && !isSkySurface &&
-        HasEnabledSurfaceUnderlayStage(scene, ctx.surface, slotParams))
-    {
-        const CutoutBackingMeshSpan backingSpan{
-            slice.verts,
-            slice.vertCount,
-            slice.indices,
-            slice.indexCount,
-        };
-        UploadCutoutBackingGeometry(ctx.instance, overlayCache.GetCutoutBackingMaterial(ctx.instance),
-                                    backingUniqueId, ctx.surface.hasAuthoredNormals, backingSpan);
-    }
-    return true;
+    const uint64_t uploadUniqueId =
+        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot);
+    const uint64_t backingUniqueId =
+        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot);
+    return uploadOneMesh(uploadUniqueId, backingUniqueId, slice.verts, slice.vertCount,
+                         slice.indices, slice.indexCount);
 }
 
 bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
@@ -2610,19 +2992,63 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     RebuildSurfaceMask();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
     m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
-    uint32_t uploadedSurfaces = 0;
-    std::vector<QrVertex> meterVertices;
+    const StaticSurfaceGroupMasks groupMasks{ m_faceRenderMask, m_faceGroupIndex, surfaceState };
+    std::vector<uint8_t> skipProxy(scene.surfaces.size(), 0u);
     for (size_t i = 0; i < scene.surfaces.size(); i++)
     {
-        if ((!SurfaceHasMaterialGroups(i) &&
-             !ShouldUploadStaticSurface(scene, scene.surfaces[i], materials.For(scene.surfaces[i]))) ||
-            ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]))
+        skipProxy[i] = ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]) ? 1u : 0u;
+    }
+    std::vector<StaticSplitCandidate> splitCandidates;
+    const uint32_t baseStaticUploads =
+        CountStaticBaseUploadsAndCandidates(scene, materials, groupMasks, skipProxy, splitCandidates);
+    uint32_t splitExtraBudget = kStaticChunkUploadBudget > baseStaticUploads
+                                    ? (kStaticChunkUploadBudget - baseStaticUploads)
+                                    : 0u;
+    const float splitCellUnits =
+        ChooseStaticSplitCellUnits(scene.surfaces, splitCandidates, splitExtraBudget);
+
+    uint32_t uploadedSurfaces = 0;
+    std::vector<QrVertex> meterVertices;
+    std::vector<int32_t> slots;
+    std::vector<uint8_t> slotMask;
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        const EditorSurface &surface = scene.surfaces[i];
+        const bool hasGroups = SurfaceHasMaterialGroups(i);
+        const EditorMaterialParams &globalParams = materials.For(surface);
+        if (skipProxy[i] != 0u || (!hasGroups && !ShouldUploadStaticSurface(scene, surface, globalParams)))
         {
             continue;
         }
-        if (!UploadSurfaceGeometry(instance, assets, i, fallbackMaterial, meterVertices, log))
+        SurfaceSlotUploadContext ctx{
+            instance, assets, i, surface, fallbackMaterial, meterVertices, log,
+            splitCellUnits, &splitExtraBudget,
+        };
+        if (!hasGroups)
         {
-            return false;
+            if (!UploadSurfaceGeometrySlot(ctx, -1, globalParams, nullptr))
+            {
+                return false;
+            }
+            uploadedSurfaces++;
+            continue;
+        }
+        CollectSortedActiveSlots(surface, groupMasks, i, slots);
+        slotMask.resize(surface.faces.size());
+        for (const int32_t slot : slots)
+        {
+            const EditorMaterialParams slotParams = ResolveSlotParams(globalParams, surfaceState, slot);
+            for (size_t f = 0; f < surface.faces.size(); f++)
+            {
+                slotMask[f] =
+                    (IsFaceEnabledInMask(groupMasks, i, f) && FaceGroupInMask(groupMasks, i, f) == slot)
+                        ? 1u
+                        : 0u;
+            }
+            if (!UploadSurfaceGeometrySlot(ctx, slot, slotParams, &slotMask))
+            {
+                return false;
+            }
         }
         uploadedSurfaces++;
     }
