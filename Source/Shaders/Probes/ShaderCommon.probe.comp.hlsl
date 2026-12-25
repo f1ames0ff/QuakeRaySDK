@@ -159,8 +159,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(drawCmds[0].__pad1) + float(drawCmds[0].__pad2);
 
     // ShDecalInstance
-    v += decals[0].transform[0][0] + float(decals[0].textureAlbedoAlpha) +
-         float(decals[0].textureRougnessMetallic) + float(decals[0].textureNormals) + float(decals[0].__pad0);
+    v += decals[0].transform[0][0] + decals[0].invRow0.x + decals[0].invRow1.x + decals[0].invRow2.x +
+         float(decals[0].textureAlbedoAlpha) + float(decals[0].textureRougnessMetallic) +
+         float(decals[0].textureNormals) + float(decals[0].__pad0);
 
     // ShPortalInstance
     v += portalBuffer.portals[0].inPosition.x + portalBuffer.portals[0].outPosition.x +

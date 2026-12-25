@@ -107,7 +107,7 @@ set(renderer_SOURCES
     Source/CubemapManager.cpp
     Source/CubemapUploader.cpp
     Source/GeomInfoManager.cpp
-    Source/VertexPreprocessing.cpp
+    Source/VisibilityChunkGraph.cpp
     Source/UserFunction.cpp
     Source/QrException.cpp
     Source/DLSS.cpp
@@ -366,6 +366,34 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_spatial_contract_tests PRIVATE Include Source)
     add_test(NAME qray_spatial_contract_tests COMMAND qray_spatial_contract_tests)
     set_tests_properties(qray_spatial_contract_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_visibility_chunk_graph_tests
+        Tests/VisibilityChunkGraphTests.cpp
+        Source/VisibilityChunkGraph.cpp
+        Source/Matrix.cpp)
+    target_compile_features(qray_visibility_chunk_graph_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_visibility_chunk_graph_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_visibility_chunk_graph_tests PRIVATE Include Source)
+    add_test(NAME qray_visibility_chunk_graph_tests COMMAND qray_visibility_chunk_graph_tests)
+    set_tests_properties(qray_visibility_chunk_graph_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_fx_culling_tests
+        Tests/FxCullingTests.cpp
+        Source/DecalManager.cpp
+        Source/Matrix.cpp
+        Source/VolumetricSmoke.cpp
+        editor/EditorOverlayPipeline.cpp)
+    target_compile_features(qray_fx_culling_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_fx_culling_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_fx_culling_tests PRIVATE Include Source editor ${Vulkan_INCLUDE_DIRS})
+    if(MSVC)
+        target_link_options(qray_fx_culling_tests PRIVATE /OPT:REF)
+    else()
+        target_compile_options(qray_fx_culling_tests PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(qray_fx_culling_tests PRIVATE -Wl,--gc-sections)
+    endif()
+    add_test(NAME qray_fx_culling_tests COMMAND qray_fx_culling_tests)
+    set_tests_properties(qray_fx_culling_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_distortion_tests Tests/DistortionTests.cpp)
     target_compile_features(qray_distortion_tests PRIVATE cxx_std_20)
