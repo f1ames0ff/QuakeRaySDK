@@ -590,6 +590,7 @@ ShHitInfo getHitInfoBounce(
     h.glassColor = (float3)1.0f;
     h.subsurface = (float4)0.0f;
     h.vertexEmission = (float3)0.0f;
+    h.cavityOcclusion = 0.0f;
 
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -759,6 +760,7 @@ ShHitInfo getHitInfoBounce(
             dTdy[0],
             pomEffScale,
             pomHitHeight);
+        h.cavityOcclusion = saturate(1.0 - cavityAo);
         const float ssdoCavityAtten = (globalUniform.ssdoParams.x > 0.05)
             ? min(saturate(globalUniform.ssdoParams.x) * 0.40, 0.45)
             : 0.0;

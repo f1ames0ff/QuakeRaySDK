@@ -25,6 +25,23 @@
 #define Q2_SPEC_RT_ROUGHNESS_MAX 0.45
 #define Q2_SPEC_STOCHASTIC_RT_ROUGHNESS 0.24
 
+float3 q2NormalizeSdrIndirectRadiance(const float3 rad)
+{
+    const float3 clean = max(rad, (float3)0.0);
+    if (!isSdrLightingMode())
+    {
+        return clean;
+    }
+    // LightVolume and WRC store raw SDR-gained bounce radiance (kSdrLightGain = 22x, up to 28.0),
+    // while screenRadianceHistory (SSR / Tier-1 cache) is bounded into [0, 1] by
+    // sdrBoundSurfaceRadiance(..., 1.0). Match the post-bound SDR radiance domain so probe
+    // fallback and off-screen RT hits match SSR without rough-wall white pop.
+    const float sdrProbeScale = min(
+        globalUniform.sdrLightingParams.z / max(globalUniform.sdrLightingParams.x, 1.0),
+        0.40);
+    return sdrBoundSurfaceRadiance(clean * sdrProbeScale, 1.0);
+}
+
 float3 q2EvalRefitLightVolumeSpecular(
     const float3 surfPos,
     const float3 reflDir,
@@ -62,7 +79,7 @@ float3 q2EvalRefitLightVolumeSpecular(
         fallbackRad += max(getSkyAmbientMultiplied(reflDir, skyLod), (float3)0.0);
     }
 #endif
-    return max(fallbackRad, (float3)0.0);
+    return q2NormalizeSdrIndirectRadiance(fallbackRad);
 }
 
 #endif // INDIRECT_SPECULAR_COMMON_HLSLI_

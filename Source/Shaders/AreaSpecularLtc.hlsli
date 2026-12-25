@@ -292,15 +292,13 @@ void q2LtcSmithGgxFit(const float roughness, const float ndotv,
     const float oneMinusNv = 1.0 - nv;
     const float thetaV = acos(nv);
 
-    const float tiltRough = max(0.0, (r - 0.45) / 0.55);
-    const float tiltMask = max(0.0, 1.0 - pow(tiltRough, 1.8) * 0.85);
-    const float tilt = (1.0 - r2 * r2) * (1.0 - 0.10 * oneMinusNv * oneMinusNv) * tiltMask;
+    const float tilt = (1.0 - 0.65 * r2 * r2) * (1.0 - 0.08 * oneMinusNv * oneMinusNv);
     const float phi = thetaV * saturate(tilt);
     sincos(phi, outSinPhi, outCosPhi);
 
-    const float baseS = clamp((2.0 * a) / (1.0 + 0.85 * a), 0.005, 1.05);
-    const float sx = max(0.005, baseS * (0.42 + 0.58 * nv + 0.40 * r2 * oneMinusNv));
-    const float sy = max(0.005, baseS * (0.28 + 0.72 * nv + 0.55 * r2 * oneMinusNv));
+    const float baseS = clamp((2.0 * a) / (1.0 + 0.90 * a), 0.005, 1.05);
+    const float sx = max(0.005, baseS * (0.45 + 0.55 * nv + 0.35 * r2 * oneMinusNv));
+    const float sy = max(0.005, baseS * (0.30 + 0.70 * nv + 0.48 * r2 * oneMinusNv));
     outInvSx = 1.0 / sx;
     outInvSy = 1.0 / sy;
 }
@@ -456,7 +454,7 @@ float q2EvalAreaLightSdrDistScale(const float area, const float dist)
         return 1.0;
     }
     const float areaReg = max(area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
-    return clamp((square(dist) + areaReg) / max(sdrEffectiveDistanceSq(dist) + areaReg, 1e-4), 0.05, 8.0);
+    return clamp((square(dist) + areaReg) / max(sdrEffectiveDistanceSq(dist) + areaReg, 1e-4), 0.05, 1.15);
 }
 
 float3 q2EvalPolygonLtcRadiance(const Surface surf, const float3 A, const float3 B, const float3 C,
@@ -556,10 +554,14 @@ float3 q2EvalRepPointSphereSpecular(const Surface surf, const float3 center, con
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
-    const float dw = min(calcSolidAngleForSphere(safeRadius, dCenter), 2.0 * M_PI);
+    const float physSinT = safeRadius / max(safeRadius, dCenter);
+    const float physDw = safeSolidAngle(2.0 * M_PI * (1.0 - sqrt(max(0.0, 1.0 - physSinT * physSinT))));
+    const float dw = min(min(calcSolidAngleForSphere(safeRadius, dCenter), physDw * 1.15), 2.0 * M_PI);
     const float nl = max(dot(surf.normal, l), 0.0);
     const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.specularColor) * sphereNorm;
-    return boostChroma(color) * (dw * nl * oneOverPdf) * brdf;
+    const float3 envBrdfCap = q2EvalEnvBrdf(surf.specularColor, surf.roughness, nv);
+    const float3 specLobe = min(brdf * (dw * nl), envBrdfCap);
+    return boostChroma(color) * oneOverPdf * specLobe;
 }
 
 float3 q2EvalRepPointSpotSpecular(const Surface surf, const SpotLight sp,
@@ -598,11 +600,15 @@ float3 q2EvalRepPointSpotSpecular(const Surface surf, const SpotLight sp,
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
-    const float dw = min(calcSolidAngleForSphere(safeRadius, dCenter), 2.0 * M_PI);
+    const float physSinT = safeRadius / max(safeRadius, dCenter);
+    const float physDw = safeSolidAngle(2.0 * M_PI * (1.0 - sqrt(max(0.0, 1.0 - physSinT * physSinT))));
+    const float dw = min(min(calcSolidAngleForSphere(safeRadius, dCenter), physDw * 1.15), 2.0 * M_PI);
     const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
     const float nl = max(dot(surf.normal, l), 0.0);
     const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.specularColor) * sphereNorm;
-    return boostChroma(sp.color) * (spotlight * sdrScale * dw * nl * oneOverPdf) * brdf;
+    const float3 envBrdfCap = q2EvalEnvBrdf(surf.specularColor, surf.roughness, nv);
+    const float3 specLobe = min(brdf * (dw * nl), envBrdfCap);
+    return boostChroma(sp.color) * (spotlight * sdrScale * oneOverPdf) * specLobe;
 }
 
 float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tri,
@@ -639,11 +645,20 @@ float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tr
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + effRadius / (2.0 * max(effDist, effRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
-    const float dw = q2CapAreaLightSolidAngle(tri.area, calcSolidAngleForArea(tri.area, evalPt, tri.normal, surf.position));
+    const float physAreaReg = max(tri.area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+    const float physTriDist = max(length(surf.position - evalPt), DTAL_MIN_DISTANCE);
+    const float physTriDw = safeSolidAngle(
+        tri.area * abs(dot(tri.normal, safeNormalize(surf.position - evalPt))) *
+        safePositiveRcp(square(physTriDist) + physAreaReg));
+    const float dw = min(
+        q2CapAreaLightSolidAngle(tri.area, calcSolidAngleForArea(tri.area, evalPt, tri.normal, surf.position)),
+        physTriDw * 1.15);
     const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
     const float nl = max(dot(surf.normal, l), 0.0);
     const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.specularColor) * sphereNorm;
-    return boostChroma(tri.color) * (polySpot * sdrScale * dw * nl * oneOverPdf) * brdf;
+    const float3 envBrdfCap = q2EvalEnvBrdf(surf.specularColor, surf.roughness, nv);
+    const float3 specLobe = min(brdf * (dw * nl), envBrdfCap);
+    return boostChroma(tri.color) * (polySpot * sdrScale * oneOverPdf) * specLobe;
 }
 
 float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,

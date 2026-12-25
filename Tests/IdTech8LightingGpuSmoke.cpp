@@ -775,6 +775,7 @@ struct SmokeHarness
         m_emissionBlendStrength = blendStrength;
     }
     void SetDebugDrawFlags(uint32_t flags) { m_debugDrawFlags = flags; }
+    void SetTonemapMode(QrTonemapMode mode) { m_tonemapMode = mode; }
     void SetSkyType(QrSkyType type) { m_skyType = type; }
     void SetSkyAppearance(const float color[3], float colorMult, float lightMult)
     {
@@ -1158,11 +1159,12 @@ private:
         QrDrawFrameTonemappingParams tm = {};
         tm.minLogLuminance = -8.0f;
         tm.maxLogLuminance = 4.0f;
-        tm.luminanceWhitePoint = 8.0f;
+        tm.luminanceWhitePoint = (m_tonemapMode == QR_TONEMAP_MODE_AGX) ? 20.0f : 8.0f;
         tm.tonemapPower = 1.0f;
-        tm.chromaPreservation = 1.0f;
+        tm.chromaPreservation = (m_tonemapMode == QR_TONEMAP_MODE_AGX) ? 0.8f : 1.0f;
         tm.minAdaptedLuminance = m_adaptedLuminance;
         tm.maxAdaptedLuminance = m_adaptedLuminance;
+        tm.tonemapType = static_cast<uint32_t>(m_tonemapMode);
 
         QrDrawFrameInfo draw = {};
         LookAtRhZUp(eye, target, draw.view);
@@ -1200,6 +1202,7 @@ private:
     uint64_t m_readbackId = 0ull;
     bool m_readbackActive = false;
     uint32_t m_debugDrawFlags = 0u;
+    QrTonemapMode m_tonemapMode = QR_TONEMAP_MODE_OFF;
     float m_eyeStepY = 0.0f;
     float m_eyeStepYLinear = 0.0f;
     float m_eyeStepZ = 0.0f;
@@ -6476,6 +6479,243 @@ bool RunScenario19WallDtalRestirNoHaloAndMotionStability(SmokeHarness &h)
                    "Scenario 19 zero Vulkan/NVRHI validation errors");
 }
 
+bool CreateScenario22BrickMaterial(QrInstance instance, QrMaterial *outMat)
+{
+    constexpr uint32_t kTexSize = 64u;
+    const size_t pxCount = size_t(kTexSize) * kTexSize;
+    std::vector<uint8_t> albedo(pxCount * 4u, 255u);
+    std::vector<uint8_t> rme(pxCount * 4u, 255u);
+    std::vector<uint8_t> normal(pxCount * 4u, 255u);
+
+    for (uint32_t y = 0u; y < kTexSize; y++)
+    {
+        const uint32_t rowInBrick = y % 16u;
+        const bool isMortar = (rowInBrick < 3u);
+        const uint8_t hByte = isMortar ? 20u : 245u;
+        const uint8_t nyByte = (rowInBrick == 3u) ? 175u : ((rowInBrick == 15u) ? 80u : 128u);
+        for (uint32_t x = 0u; x < kTexSize; x++)
+        {
+            const size_t i = (size_t(y) * kTexSize + x) * 4u;
+            // Dark warm brick (sRGB ~(104, 80, 65) -> linear ~(0.14, 0.08, 0.05)).
+            albedo[i + 0u] = isMortar ? 78u : 104u;
+            albedo[i + 1u] = isMortar ? 62u : 80u;
+            albedo[i + 2u] = isMortar ? 52u : 65u;
+            albedo[i + 3u] = 255u;
+
+            // Left half glossy (r=0.20), right half matte (r=0.82), non-metallic.
+            rme[i + 0u] = (x < kTexSize / 2u) ? 51u : 209u;
+            rme[i + 1u] = 0u;
+            rme[i + 2u] = 0u;
+            rme[i + 3u] = 255u;
+
+            normal[i + 0u] = 128u;
+            normal[i + 1u] = nyByte;
+            normal[i + 2u] = 255u;
+            normal[i + 3u] = hByte;
+        }
+    }
+
+    QrMaterialCreateInfo info = {};
+    info.size = { kTexSize, kTexSize };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    info.textures.pDataNormal = normal.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    return CheckQr(qrCreateMaterial(instance, &info, outMat), "create Scenario 22 PBR brick material");
+}
+
+bool UploadScenario22WallAndLights(QrInstance instance, QrMaterial brickMat, QrMaterial whiteMat)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { -3.15f, 7.49f, 0.05f },
+        {  3.15f, 7.49f, 0.05f },
+        {  3.15f, 7.49f, 3.35f },
+        { -3.15f, 7.49f, 3.35f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 2.0f }, { 0.0f, 2.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = 0x4000000000022001ull;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    geom.layerColors[2] = { 1.0f, 1.0f, 0.06f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = brickMat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.geomMaterial.layerMaterials[2] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.80f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+
+    QrTexturedAreaLightUploadInfo panel = {};
+    panel.uniqueID = 22010ull;
+    panel.color = { { 8.0f, 7.2f, 6.0f } };
+    panel.A = { { 5.2f, 0.0f, 0.0f } };
+    panel.B = { { 0.0f, 2.2f, 0.0f } };
+    panel.C = { { -2.6f, 4.2f, 3.35f } };
+    panel.normal = { { 0.0f, 0.0f, -1.0f } };
+    panel.area = 5.2f * 2.2f;
+    panel.numVerts = 4;
+    panel.uvVerts[0] = { { 0.0f, 0.0f } };
+    panel.uvVerts[1] = { { 1.0f, 0.0f } };
+    panel.uvVerts[2] = { { 1.0f, 1.0f } };
+    panel.uvVerts[3] = { { 0.0f, 1.0f } };
+    panel.material = whiteMat;
+    panel.meanEmiss = 1.0f;
+
+    const float spLeft[3] = { -1.4f, 5.4f, 2.35f };
+    const float spRight[3] = { 1.4f, 5.4f, 2.35f };
+    const float spCol[3] = { 6.0f, 5.4f, 4.5f };
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload Scenario 22 PBR brick wall") &&
+           CheckQr(qrUploadTexturedAreaLight(instance, &panel), "upload Scenario 22 DTAL panel") &&
+           UploadSpherical(instance, 22011ull, spLeft, spCol, 0.30f) &&
+           UploadSpherical(instance, 22012ull, spRight, spCol, 0.30f);
+}
+
+QrDrawFrameIlluminationParams MakeScenario22Wave3Illum(const SmokeHarness &h, float fixedAlbedo)
+{
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+    illum.fixedAlbedo = fixedAlbedo;
+    return illum;
+}
+
+double SrgbToLinear(double c)
+{
+    const double clamped = std::clamp(c, 0.0, 1.0);
+    return (clamped <= 0.04045) ? (clamped / 12.92) : std::pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+bool CheckScenario22Mode(SmokeHarness &h, QrMaterial brickMat, QrTonemapMode mode,
+                         const char *label, bool checkMotion)
+{
+    const float eye[3] = { 0.0f, 3.2f, 1.5f };
+    const QrDrawFrameIlluminationParams illumTex = MakeScenario22Wave3Illum(h, 0.0f);
+    const QrDrawFrameIlluminationParams illumGrey = MakeScenario22Wave3Illum(h, 0.5f);
+
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario22WallAndLights(h.Instance(), brickMat, h.WhiteMat());
+    };
+
+    h.SetTonemapMode(mode);
+    h.SetDebugDrawFlags(0u);
+    Rgba16fImage imgTex;
+    Rgba16fImage imgSpec;
+    Rgba16fImage imgGrey;
+    bool ok = h.RunFramesAndCapture(8u, eye, &illumTex, kWidth, kHeight, true, upload, imgTex);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_SPECULAR_BIT);
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illumTex, kWidth, kHeight, false, upload, imgSpec);
+    h.SetDebugDrawFlags(0u);
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, imgGrey);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats texGloss = AnalyzeRoi(imgTex, 180u, 75u, 290u, 175u);
+    const RoiStats texMatte = AnalyzeRoi(imgTex, 350u, 75u, 460u, 175u);
+    const RoiStats specGloss = AnalyzeRoi(imgSpec, 180u, 75u, 290u, 175u);
+    const RoiStats specMatte = AnalyzeRoi(imgSpec, 350u, 75u, 460u, 175u);
+    const RoiStats greyGloss = AnalyzeRoi(imgGrey, 180u, 75u, 290u, 175u);
+    const RoiStats greyMatte = AnalyzeRoi(imgGrey, 350u, 75u, 460u, 175u);
+
+    const double specGlossLin = SrgbToLinear(specGloss.meanLum);
+    const double specMatteLin = SrgbToLinear(specMatte.meanLum);
+    const double texMatteLin = SrgbToLinear(texMatte.meanLum);
+    const double specRatioLin = specGlossLin / std::max(specMatteLin, 1e-6);
+    const double matteSpecShare = specMatteLin / std::max(texMatteLin, 1e-6);
+    const double matteRB = texMatte.meanR / std::max(texMatte.meanB, 1e-6);
+    const bool isSdr = (mode == QR_TONEMAP_MODE_SDR);
+    const double minSpecRatioLin = isSdr ? 3.0 : 3.5;
+    const double minRB = isSdr ? 1.50 : 1.40;
+    const double minMatteSpec = isSdr ? 0.005 : 0.003;
+
+    std::printf(
+        "Scenario 22 [%s]: texG=%.3f texM=%.3f specG=%.3f specM=%.3f (specLinRatio=%.2fx matteSpecShare=%.3f) matteRB=%.2f greyG=%.3f greyM=%.3f\n",
+        label, texGloss.meanLum, texMatte.meanLum, specGloss.meanLum, specMatte.meanLum,
+        specRatioLin, matteSpecShare, matteRB, greyGloss.meanLum, greyMatte.meanLum);
+
+    const std::string msgAlive = std::string("Scenario 22 ") + label + " matte specular stays alive (audit 3.1-3.3)";
+    const std::string msgSep = std::string("Scenario 22 ") + label + " gloss map separates glossy vs matte";
+    const std::string msgChroma = std::string("Scenario 22 ") + label + " dark brick preserves warm chroma (no white wash)";
+    const std::string msgGrey = std::string("Scenario 22 ") + label + " grey mode stays neutral without white wash";
+    bool passed =
+        Require(specMatte.meanLum > minMatteSpec, msgAlive.c_str()) &&
+        Require(specRatioLin >= minSpecRatioLin && texGloss.meanLum > texMatte.meanLum, msgSep.c_str()) &&
+        Require(matteSpecShare < 0.12 && matteRB > minRB, msgChroma.c_str()) &&
+        Require(greyMatte.meanLum < (isSdr ? 0.72 : 0.78) && greyGloss.meanLum > greyMatte.meanLum, msgGrey.c_str());
+
+    if (passed && checkMotion)
+    {
+        h.SetSuppressAutoEyeJitter(true);
+        h.StartLinearEyeMotionY(0.03f);
+        Rgba16fImage m0, m1, m2;
+        const bool mOk =
+            h.RunFramesAndCapture(6u, eye, &illumTex, kWidth, kHeight, false, upload, m0) &&
+            h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m1) &&
+            h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m2);
+        h.StopLinearEyeMotionY();
+        h.SetSuppressAutoEyeJitter(false);
+        if (!mOk)
+        {
+            return false;
+        }
+        const TemporalDiffStats d01 = AnalyzeTemporalDiffRoi(m0, m1, 180u, 75u, 460u, 175u);
+        const TemporalDiffStats d12 = AnalyzeTemporalDiffRoi(m1, m2, 180u, 75u, 460u, 175u);
+        const RoiStats mvM = AnalyzeRoi(m2, 350u, 75u, 460u, 175u);
+        const double maxDiff = std::max(d01.meanAbsLumDiff, d12.meanAbsLumDiff);
+        std::printf("Scenario 22 [%s motion]: maxMeanDiff=%.4f imp=%.2f\n",
+                    label, maxDiff, mvM.maxImpulseRatio);
+        const std::string msgMotion = std::string("Scenario 22 ") + label + " motion stability clean";
+        passed = Require(maxDiff < 0.03 && mvM.maxImpulseRatio < 1.50, msgMotion.c_str());
+    }
+    return passed;
+}
+
+bool RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx(SmokeHarness &h)
+{
+    QrMaterial brickMat = QR_NO_MATERIAL;
+    if (!CreateScenario22BrickMaterial(h.Instance(), &brickMat))
+    {
+        return false;
+    }
+    const bool sdrOk = CheckScenario22Mode(h, brickMat, QR_TONEMAP_MODE_SDR, "SDR", true);
+    const bool agxOk = CheckScenario22Mode(h, brickMat, QR_TONEMAP_MODE_AGX, "AgX", true);
+    const bool ok = sdrOk && agxOk;
+    h.SetDebugDrawFlags(0u);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    qrDestroyMaterial(h.Instance(), brickMat);
+    return ok && Require(h.ValidationErrors() == 0u,
+                         "Scenario 22 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6522,6 +6762,7 @@ int main(int argc, char **argv)
         RunScenario19WallDtalRestirNoHaloAndMotionStability,
         RunScenario20PomCornerNoSunLeakAndMidRoughMetalStability,
         RunScenario21DarkRoomBlotchesAndCornerMicroLeak,
+        RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx,
     };
 
     size_t firstIdx = 0u;

@@ -487,7 +487,9 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb
         : q2FetchReconstructedIndirectSpec(pix, width, height, false);
 
-    const float3 albedo = framebufAlbedo_Sampled.Load(int3(regPix, 0)).rgb;
+    const float4 albedoEnc = framebufAlbedo_Sampled.Load(int3(regPix, 0));
+    const float3 albedo = albedoEnc.rgb;
+    const float pomCavityAo = saturate(1.0 - albedoEnc.a);
     const float4 throughputSample = framebufThroughput_Sampled.Load(int3(pix, 0));
     const float3 throughput = throughputSample.rgb;
 
@@ -506,9 +508,18 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
         const float NdotV = saturate(dot(normal, toViewerDir));
         float3 sdrAmbientAo = (float3)1.0;
-        if (globalUniform.ssdoParams.x > 0.5 &&
-            !wasSplit(throughputSample.a) &&
-            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
+        float indirSpecOcc = 1.0;
+        float directSpecOcc = 1.0;
+        const bool allowSpecOcc = !wasSplit(throughputSample.a) &&
+            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05;
+        if (allowSpecOcc && pomCavityAo < 0.995)
+        {
+            const float pomSpecOcc = saturate(
+                pow(max(NdotV, 0.0) + pomCavityAo, exp2(-16.0 * roughness - 1.0)) - 1.0 + pomCavityAo);
+            indirSpecOcc = min(indirSpecOcc, pomSpecOcc);
+            directSpecOcc = min(directSpecOcc, lerp(1.0, pomSpecOcc, 0.65));
+        }
+        if (globalUniform.ssdoParams.x > 0.5 && allowSpecOcc)
         {
             const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
             const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
@@ -517,9 +528,11 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
             const float3 R = reflect(-toViewerDir, normal);
             const float specOcc = q2SpecularOcclusion(
                 NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
-            indirectSpec *= specOcc;
-            directSpec *= lerp(1.0, specOcc, 0.35);
+            indirSpecOcc = min(indirSpecOcc, specOcc);
+            directSpecOcc = min(directSpecOcc, lerp(1.0, specOcc, 0.35));
         }
+        indirectSpec *= indirSpecOcc;
+        directSpec *= directSpecOcc;
         const float3 specular = directSpec + indirectSpec;
 
         const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
@@ -534,7 +547,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
             : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
 
         illuminated = q2ComposeIlluminatedSurface(
-            albedo, diffuse, indirect, specular, ro_d, ro_s, roughness, sssMask,
+            albedo, diffuse, indirect, specular, ro_d, ro_s, metallic, roughness, sssMask,
             globalUniform.fixedAlbedo.x,
             globalUniform.sdrLightingParams.x > 0.0,
             globalUniform.sdrLightingParams.z,

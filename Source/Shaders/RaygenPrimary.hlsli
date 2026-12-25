@@ -632,7 +632,7 @@ void main()
 
 
     framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
+    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, h.cavityOcclusion);
     imageStoreScreenEmisRT(
         getRegularPixFromCheckerboardPix(pix),
         max((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
@@ -699,7 +699,9 @@ void main()
     const uint4 primaryToReflRefrRaw        = framebufPrimaryToReflRefr.Load(pix);
     const uint3 primaryToReflRefrBuf        = primaryToReflRefrRaw.rgb;
     ShHitInfo h;
-    h.albedo                                = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
+    const float4 primAlbedoEnc              = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0));
+    h.albedo                                = primAlbedoEnc.rgb;
+    h.cavityOcclusion                       = primAlbedoEnc.a;
     h.hitPosition                           = framebufSurfacePosition_Sampled.Load(int3(pix, 0)).xyz;
     h.geometryInstanceFlags                 = primaryToReflRefrBuf.r;
     h.portalIndex                           = primaryToReflRefrBuf.b;
@@ -978,7 +980,7 @@ void main()
 
 
     framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
+    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, h.cavityOcclusion);
     imageStoreScreenEmisRT(
         getRegularPixFromCheckerboardPix(pix),
         max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
@@ -1075,7 +1077,9 @@ void main()
     framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
 
     ShHitInfo h;
-    h.albedo                            = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix)).rgb;
+    const float4 primAlbedoEnc          = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix));
+    h.albedo                            = primAlbedoEnc.rgb;
+    h.cavityOcclusion                   = primAlbedoEnc.a;
     h.hitPosition                       = framebufSurfacePosition.Load(pix).xyz;
     h.geometryInstanceFlags             = primaryToReflRefrBuf.r;
     h.portalIndex                       = primaryToReflRefrBuf.b;
@@ -2078,7 +2082,7 @@ void main()
     }
 
     framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
+    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, h.cavityOcclusion);
     imageStoreScreenEmisRT(
         getRegularPixFromCheckerboardPix(pix),
         max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));

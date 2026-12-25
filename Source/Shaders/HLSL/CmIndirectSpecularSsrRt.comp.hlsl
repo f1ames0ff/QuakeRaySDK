@@ -258,13 +258,13 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     if (!isRayOnlyEmis && (hitGeomEmission <= 0.0) &&
         q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
     {
-        return specSoftClampRadiance(rad, fireflyShoulder);
+        return specSoftClampRadiance(q2NormalizeSdrIndirectRadiance(rad), fireflyShoulder);
     }
 
     const ShHitInfo hit = getHitInfoBounce(payload, origin, originRoughness, 0.0);
     float3 irr = (float3)0.0;
     q2SampleLightVolumeOctahedral(hit.hitPosition, hit.normal, -rayDir, irr);
-    float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
+    float3 tier3 = q2NormalizeSdrIndirectRadiance(max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo);
     if (hit.emission > 0.0 && isfinite(hit.emission))
     {
         float3 rawEmis = max(hit.emission * hit.albedo, (float3)0.0);

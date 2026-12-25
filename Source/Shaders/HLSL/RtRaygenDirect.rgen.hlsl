@@ -115,6 +115,16 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
         shadeAreaAware(surf, light, oneOverPdf, areaSpecSolidAngle, d, s);
     }
 
+    if (isSdrLightingMode() && !isSun)
+    {
+        // Local lights carry kSdrLightGain (22x) so diffuse irradiance hits sdrIrrCeiling (6.0),
+        // then diffuse is compressed by sdrBoundIrradiance(..., 6.0). Rescale direct specular to
+        // ~1.8x-2.1x over physical HDR matching post-bound SDR diffuse exposure so glossy highlights
+        // stay crisp while rough/matte dielectrics never blow out into a flat white coat.
+        // Sun lights already use 0.42 in sampleDirectionalLight and must not be rescaled here.
+        s *= (1.8 / max(globalUniform.sdrLightingParams.x, 1.0));
+    }
+
     const float3 specContrib = s * vis;
     acc.diffuse += d * (vis * contactVis);
     acc.specular += specContrib;

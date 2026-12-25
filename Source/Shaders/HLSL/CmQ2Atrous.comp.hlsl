@@ -953,7 +953,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         filtered_hf /= Q2_STORAGE_SCALE_HF;
         filtered_spec /= Q2_STORAGE_SCALE_SPEC;
 
-        float3 albedo = framebufAlbedo_Sampled.Load(int3( regPix, 0 )).rgb;
+        const float4 albedoEnc = framebufAlbedo_Sampled.Load(int3( regPix, 0 ));
+        float3 albedo = albedoEnc.rgb;
+        const float pomCavityAo = saturate(1.0 - albedoEnc.a);
         const float4 throughputSample = framebufThroughput_Sampled.Load(int3( ipos, 0 ));
         float3 throughput = throughputSample.rgb;
 
@@ -996,9 +998,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             float3 combinedWave1Spec = useFg ? (float3)0.0 : lerp(filtered_spec, roughSpecFallback, roughBlend);
 
             float3 sdrAmbientAo = (float3)1.0;
-            if (globalUniform.ssdoParams.x > 0.5 &&
-                !wasSplit(throughputSample.a) &&
-                getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
+            float indirSpecOcc = 1.0;
+            float directSpecOcc = 1.0;
+            float wave1SpecOcc = 1.0;
+            const bool allowSpecOcc = !wasSplit(throughputSample.a) &&
+                getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05;
+            if (allowSpecOcc && pomCavityAo < 0.995)
+            {
+                const float pomSpecOcc = saturate(
+                    pow(max(NdotV, 0.0) + pomCavityAo, exp2(-16.0 * roughness - 1.0)) - 1.0 + pomCavityAo);
+                indirSpecOcc = min(indirSpecOcc, pomSpecOcc);
+                directSpecOcc = min(directSpecOcc, lerp(1.0, pomSpecOcc, 0.65));
+                wave1SpecOcc = min(wave1SpecOcc, lerp(1.0, pomSpecOcc, 0.65));
+            }
+            if (globalUniform.ssdoParams.x > 0.5 && allowSpecOcc)
             {
                 const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
                 const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
@@ -1007,15 +1020,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float3 R = reflect(-toViewerDir, normal);
                 const float specOcc = q2SpecularOcclusion(
                     NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
-                if (useFg)
-                {
-                    directSpecOut *= lerp(1.0, specOcc, 0.35);
-                    indirectSpec *= specOcc;
-                }
-                else
-                {
-                    combinedWave1Spec *= lerp(1.0, specOcc, 0.50);
-                }
+                indirSpecOcc = min(indirSpecOcc, specOcc);
+                directSpecOcc = min(directSpecOcc, lerp(1.0, specOcc, 0.35));
+                wave1SpecOcc = min(wave1SpecOcc, lerp(1.0, specOcc, 0.50));
+            }
+            if (useFg)
+            {
+                directSpecOut *= directSpecOcc;
+                indirectSpec *= indirSpecOcc;
+            }
+            else
+            {
+                combinedWave1Spec *= wave1SpecOcc;
             }
             const float3 specular = useFg ? (directSpecOut + indirectSpec) : combinedWave1Spec;
 
@@ -1028,7 +1044,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(ipos, 0)));
 
             illuminated = q2ComposeIlluminatedSurface(
-                albedo, diffuse, indirect, specular, ro_d, ro_s, roughness, sssMask,
+                albedo, diffuse, indirect, specular, ro_d, ro_s, metallic, roughness, sssMask,
                 globalUniform.fixedAlbedo.x,
                 globalUniform.sdrLightingParams.x > 0.0,
                 globalUniform.sdrLightingParams.z,

@@ -308,7 +308,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
     const float NdotV = saturate(dot(surfNorm, -viewDir));
     const float3 specColorFallback = getSpecularColor(float3(0.5, 0.5, 0.5), metalRough.x);
-    const float3 giSpecFallback = giDiffuse * q2EvalEnvBrdfDemod(specColorFallback, roughness, NdotV);
+    float3 giSpecEnv = giDiffuse;
+    if (globalUniform.sdrLightingParams.x > 0.0)
+    {
+        const float sdrProbeScale = min(
+            globalUniform.sdrLightingParams.z / max(globalUniform.sdrLightingParams.x, 1.0),
+            0.40);
+        giSpecEnv = sdrBoundSurfaceRadiance(max(giDiffuse, (float3)0.0) * sdrProbeScale, 1.0);
+    }
+    const float3 giSpecFallback = giSpecEnv * q2EvalEnvBrdfDemod(specColorFallback, roughness, NdotV);
 
     const int2 minFg = (int2(groupID.xy) * 8) / step - int2(2, 2);
     const float2 fgCont = (float2(regPix) + 0.5) / float(step) - 0.5;

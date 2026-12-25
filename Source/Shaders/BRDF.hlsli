@@ -134,6 +134,7 @@ float3 q2ComposeIlluminatedSurface(
     const float3 specularIrr,
     const float3 ro_d_in,
     const float3 ro_s,
+    float metallic,
     float roughness,
     float sssMask,
     float fixedAlbedoX,
@@ -164,14 +165,25 @@ float3 q2ComposeIlluminatedSurface(
         totalDiffuseIrr = sdrBoundIrradiance(totalDiffuseIrr, sdrIrrCeiling);
         effectiveDiffuseIrr = sdrBoundIrradiance(diffuseIrr, sdrIrrCeiling);
         effectiveIndirectIrr = sdrBoundIrradiance(baseIndirect, sdrIrrCeiling);
-        effectiveSpecularIrr = sdrBoundIrradiance(specularIrr, sdrIrrCeiling);
+        // Keep demodulated dielectric specular headroom above sdrIrrCeiling (6.0) so glossy
+        // highlights retain dynamic range while final specular radiance is bounded cleanly below.
+        effectiveSpecularIrr = sdrBoundIrradiance(specularIrr, max(sdrIrrCeiling * 4.5, 24.0));
     }
 
     const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
     const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
+    const float3 cavityAlbedo = (fixedAlbedoX != 0.0) ? ro_d : albedo;
+    const float roughDielectricT = smoothstep(0.35, 0.80, roughness) * (1.0 - saturate(metallic));
+    const float microCavity = lerp(0.50, 1.0, smoothstep(0.02, 0.28, getLuminance(max(cavityAlbedo, (float3)0.0))));
+    const float specMicroOcc = lerp(1.0, microCavity, roughDielectricT);
+    float3 specRad = effectiveSpecularIrr * ro_s * (specAmbient * specMicroOcc);
+    if (sdrActive)
+    {
+        specRad = sdrBoundSurfaceRadiance(specRad, 0.95);
+    }
     float3 illuminated =
         totalDiffuseIrr * ((1.0 - sssMask) * ro_d) * matAmbient +
-        effectiveSpecularIrr * ro_s * specAmbient;
+        specRad;
     outSssDiffuse = (sssMask > 0.0) ? max(totalDiffuseIrr, (float3)0.0) : (float3)0.0;
 
     if (onlyDirectDiffuse)
@@ -180,7 +192,7 @@ float3 q2ComposeIlluminatedSurface(
     }
     else if (onlySpecular)
     {
-        illuminated = effectiveSpecularIrr * ro_s * specAmbient;
+        illuminated = specRad;
     }
     else if (onlyIndirectDiffuse)
     {
