@@ -978,17 +978,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
             const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
             const float NdotV = saturate(dot(normal, toViewerDir));
-            const float3 ro_s = getSpecularColor(albedo, metallic);
-            const float3 ro_d = albedo * (1.0 - metallic) * saturate((float3)1.0 - q2EvalEnvBrdf(ro_s, roughness, NdotV));
+            const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
+            const float3 ro_d = albedo * (1.0 - metallic);
 
             // Keep direct GGX specular intact for all roughnesses in Wave 3; in Wave 1 legacy GI,
-            // scale dielectric rough fallback by EnvBRDFDemod so dark matte stone does not bleach white.
+            // scale dielectric rough fallback by EnvBRDFDemod and attenuate via ro_s so dark matte
+            // stone does not bleach white.
             const float roughBlend = smoothstep(
                 FAKE_ROUGH_SPECULAR_THRESHOLD,
                 FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH,
                 roughness);
             const float3 roughSpecFallback = lerp(
-                indirect * q2EvalEnvBrdfDemod(ro_s, roughness, NdotV),
+                indirect * q2EvalEnvBrdfDemod(getSpecularColor(albedo, metallic), roughness, NdotV),
                 diffuse + indirect,
                 saturate(metallic));
             float3 directSpecOut = filtered_spec;

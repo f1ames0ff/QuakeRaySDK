@@ -16,10 +16,10 @@
 //
 // Wave 3 Slice 2 Indirect Specular hierarchy at (1/2)x(1/2) or (1/4)x(1/4) resolution:
 //   - Skips sky and water/waterfall/glass split pixels (throughput.a > 0.5).
-//   - Rough surfaces (roughness >= 0.72): 0 SSR, 0 RT -> LightVolume octahedral refit.
-//   - Matte-to-smooth surfaces (roughness < 0.72):
+//   - Rough surfaces (roughness >= 0.50): 0 SSR, 0 RT -> LightVolume octahedral refit.
+//   - Satin-to-smooth surfaces (roughness < 0.50):
 //       Stage 1: Hierarchical (minZ, maxZ) Hi-Z cone-traced SSR on 6-mip screenRadianceHistory
-//       Stage 2: Smoothness-gated (roughness < 0.45) inline RayQuery fallback (Screen -> WRC -> LightVolume)
+//       Stage 2: Smoothness-gated (roughness < 0.38) inline RayQuery fallback (Screen -> WRC -> LightVolume)
 
 #define COMPUTE_SHADER_INLINE_RT 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 1
@@ -268,27 +268,16 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     if (hit.emission > 0.0 && isfinite(hit.emission))
     {
         float3 rawEmis = max(hit.emission * hit.albedo, (float3)0.0);
-        if (isRayOnlyEmis)
+        const float hitDist = max(length(hit.hitPosition - origin), 0.0);
+        const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
+        rawEmis *= lerp(1.0, distFalloff, roughT);
+        const float emisCap = isRayOnlyEmis
+            ? (lerp(9.0, 0.70, smoothstep(0.02, 0.24, originRoughness)) * distFalloff)
+            : (lerp(9.0, 0.85, smoothstep(0.02, 0.30, originRoughness)) * distFalloff);
+        const float emisLum = getLuminance(rawEmis);
+        if (emisLum > emisCap && emisLum > 1e-6)
         {
-            const float hitDist = max(length(hit.hitPosition - origin), 0.0);
-            const float distFalloff = 1.0 / (1.0 + hitDist * hitDist * lerp(0.0, 0.85, roughT));
-            const float emisCap = lerp(9.0, 0.70, smoothstep(0.02, 0.24, originRoughness)) * distFalloff;
-            rawEmis *= lerp(1.0, distFalloff, roughT);
-            const float emisLum = getLuminance(rawEmis);
-            if (emisLum > emisCap && emisLum > 1e-6)
-            {
-                rawEmis *= (emisCap / emisLum);
-            }
-        }
-        else
-        {
-            // Keep standard emissive surface radiance invariant along the reflection ray.
-            const float emisCap = lerp(9.0, 1.25, smoothstep(0.02, 0.30, originRoughness));
-            const float emisLum = getLuminance(rawEmis);
-            if (emisLum > emisCap && emisLum > 1e-6)
-            {
-                rawEmis *= (emisCap / emisLum);
-            }
+            rawEmis *= (emisCap / emisLum);
         }
         tier3 += rawEmis;
     }
@@ -604,7 +593,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float oneOverPdfSpec = 1.0;
     const float effRough = max(surfRoughness, 0.02);
     const float mirrorTighten = smoothstep(0.005, 0.03, surfRoughness);
-    const float uLobeX = uSpec.x * mirrorTighten;
+    const float roughTailTighten = lerp(
+        0.96,
+        (globalUniform.antiFireflyEnabled != 0u) ? 0.30 : 0.46,
+        smoothstep(0.03, 0.38, surfRoughness));
+    const float uLobeX = uSpec.x * mirrorTighten * roughTailTighten;
     const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
     const float nl = dot(surfNormal, specDir);
     const float ngl = dot(surfNormalGeom, specDir);
@@ -730,7 +723,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 demodSpec = tracedDemod;
     const float lvBlendFallback = smoothstep(0.13, Q2_SPEC_RT_ROUGHNESS_MAX, surfRoughness);
-    const float lvBlendSsr = smoothstep(0.28, Q2_SPEC_SSR_ROUGHNESS_MAX, surfRoughness);
+    const float lvBlendSsr = smoothstep(0.24, Q2_SPEC_SSR_ROUGHNESS_MAX, surfRoughness);
     const float lvBlend = lerp(lvBlendFallback, lvBlendSsr, ssrWeight);
     if (lvBlend > 1e-3)
     {

@@ -533,10 +533,17 @@ std::array<float, 2> CpuEnvBrdfAB(float roughness, float ndotv)
     };
 }
 
+float CpuSmoothstep(float edge0, float edge1, float x)
+{
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 float CpuEvalEnvBrdf(float f0, float roughness, float ndotv)
 {
     const auto ab = CpuEnvBrdfAB(roughness, ndotv);
-    return std::max(f0 * ab[0] + ab[1], 0.0f);
+    const float grazingDamp = 1.0f - CpuSmoothstep(0.40f, 0.85f, roughness);
+    return std::max(f0 * ab[0] + ab[1] * grazingDamp, 0.0f);
 }
 
 float CpuEvalEnvBrdfDemod(float f0, float roughness, float ndotv)
@@ -544,17 +551,34 @@ float CpuEvalEnvBrdfDemod(float f0, float roughness, float ndotv)
     return CpuEvalEnvBrdf(f0, roughness, ndotv) / std::max(0.01f, f0);
 }
 
+float CpuCompositeSpecularColor(float albedo, float metallic, float roughness)
+{
+    const float dielectricFade = 1.0f - CpuSmoothstep(0.50f, 0.85f, roughness);
+    const float dielectricF0 = 0.04f * dielectricFade;
+    const float m = std::clamp(metallic, 0.0f, 1.0f);
+    return dielectricF0 + (albedo - dielectricF0) * m;
+}
+
 void VerifyCpuEnvBrdfAndMatteSpecular()
 {
     constexpr float kF0 = 0.04f;
+    // Composite F0: glossy dielectrics keep 0.04, matte dielectrics fade to 0 at r>=0.85, metals keep albedo.
+    Require(std::abs(CpuCompositeSpecularColor(0.08f, 0.0f, 0.40f) - 0.04f) < 1e-6f,
+            "CPU gate: glossy dielectric r=0.40 keeps F0=0.04");
+    Require(CpuCompositeSpecularColor(0.08f, 0.0f, 0.85f) == 0.0f,
+            "CPU gate: matte dielectric r=0.85 fades white F0 to 0");
+    Require(std::abs(CpuCompositeSpecularColor(0.80f, 1.0f, 0.85f) - 0.80f) < 1e-6f,
+            "CPU gate: rough metal r=0.85 retains full colored albedo F0");
+
     const float envHeadOn = CpuEvalEnvBrdf(kF0, 0.80f, 1.0f);
     const float envGrazing = CpuEvalEnvBrdf(kF0, 0.80f, 0.10f);
     Require(envHeadOn > 0.018f && envHeadOn < 0.030f,
             "CPU gate: matte dielectric r=0.80 head-on EnvBRDF ~0.022 (got " + std::to_string(envHeadOn) + ")");
-    Require(envGrazing >= envHeadOn && envGrazing < 0.08f,
-            "CPU gate: matte dielectric r=0.80 grazing EnvBRDF smooth without white veil");
+    Require(envGrazing >= envHeadOn * 0.95f && envGrazing < 0.035f,
+            "CPU gate: matte dielectric r=0.80 grazing EnvBRDF damped without white veil (got " +
+                std::to_string(envGrazing) + ")");
 
-    // Full Schlick Fresnel GGX at grazing angle (no fresnelMax cap wiping rough dielectrics).
+    // Roughness-damped Schlick Fresnel GGX at grazing angle; glossy surfaces (r <= 0.50) keep full Fresnel.
     constexpr float r = 0.80f;
     constexpr float alpha = r * r;
     constexpr float alpha2 = alpha * alpha;
@@ -562,32 +586,33 @@ void VerifyCpuEnvBrdfAndMatteSpecular()
     constexpr float nl = 0.10f;
     const float vdoth = std::sqrt(0.5f * (nv * nl + 1.0f));
     const float fullF = kF0 + (1.0f - kF0) * std::pow(1.0f - vdoth, 5.0f);
-    const float dampedFMax = std::max(1.0f - (3.0f * 0.6f * 0.6f - 2.0f * 0.6f * 0.6f * 0.6f), kF0);
+    const float dampedFMax = std::max(1.0f - CpuSmoothstep(0.50f, 1.0f, r), kF0);
     const float dampedF = kF0 + (dampedFMax - kF0) * std::pow(1.0f - vdoth, 5.0f);
+    const float glossyFMax = std::max(1.0f - CpuSmoothstep(0.50f, 1.0f, 0.40f), kF0);
     const float dGgx = alpha2 / kPi; // n == h for symmetric grazing test
     const float g2 = 0.5f / ((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv));
-    Require(fullF * dGgx * g2 > dampedF * dGgx * g2 && fullF > kF0,
-            "CPU gate: matte dielectric retains full Schlick Fresnel GGX without fresnelMax cap");
+    Require(dampedF * dGgx * g2 < fullF * dGgx * g2 && glossyFMax == 1.0f,
+            "CPU gate: grazing Fresnel damped on matte r=0.80 while glossy r<=0.50 keeps full Fresnel");
 
-    // Smooth continuity across v0.96 Q2_SPEC_RT_ROUGHNESS_MAX (0.38) and Phase 1 ref (0.48) at grazing angles.
-    for (float splitR : { 0.38f, 0.48f })
+    // Smooth continuity across Q2_SPEC_RT_ROUGHNESS_MAX (0.38) and Q2_SPEC_SSR_ROUGHNESS_MAX (0.50) at grazing angles.
+    for (float splitR : { 0.38f, 0.50f })
     {
         for (float ndv : { 0.05f, 0.10f, 0.25f })
         {
             const float dLo = CpuEvalEnvBrdfDemod(kF0, splitR - 0.01f, ndv);
             const float dHi = CpuEvalEnvBrdfDemod(kF0, splitR + 0.01f, ndv);
             const float ratio = dHi / std::max(dLo, 1e-6f);
-            Require(ratio > 0.85f && ratio < 1.15f,
+            Require(ratio > 0.82f && ratio < 1.15f,
                     "CPU gate: smooth EnvBRDFDemod across r=" + std::to_string(splitR) +
                         " (ratio=" + std::to_string(ratio) + ")");
         }
     }
 
-    // Dark matte dielectric (albedo=0.08, r=0.80) under unit ambient/GI does not bleach white.
-    const float roD = 0.08f * (1.0f - envHeadOn);
-    const float totalDark = roD + envHeadOn;
-    Require(totalDark > 0.085f && totalDark < 0.12f,
-            "CPU gate: dark matte dielectric energy conserved (total=" + std::to_string(totalDark) + ")");
+    // Dark matte dielectric (albedo=0.08, r=0.85) under unit ambient/GI has zero white specular veil.
+    const float roS = CpuCompositeSpecularColor(0.08f, 0.0f, 0.85f);
+    const float totalDark = 0.08f + roS * CpuEvalEnvBrdfDemod(kF0, 0.85f, 1.0f);
+    Require(std::abs(totalDark - 0.08f) < 1e-6f,
+            "CPU gate: dark matte dielectric r=0.85 has zero white veil (total=" + std::to_string(totalDark) + ")");
 }
 
 struct Vec3
@@ -620,7 +645,7 @@ float CpuD_GGX(float nm, float alpha)
     return a2 / (kPi * denom * denom);
 }
 
-float CpuEvalGgxAlpha(Vec3 n, Vec3 v, Vec3 l, float alphaIn, float f0)
+float CpuEvalGgxAlpha(Vec3 n, Vec3 v, Vec3 l, float alphaIn, float roughness, float f0)
 {
     const float alpha = std::clamp(alphaIn, 1e-4f, 1.0f);
     const float nl = std::max(VDot(n, l), 0.0f);
@@ -628,7 +653,8 @@ float CpuEvalGgxAlpha(Vec3 n, Vec3 v, Vec3 l, float alphaIn, float f0)
     if (nl <= 0.0f || nv <= 0.0f) return 0.0f;
     const Vec3 h = VNorm(VAdd(v, l));
     const float vh = std::clamp(VDot(v, h), 0.0f, 1.0f);
-    const float f = f0 + (1.0f - f0) * std::pow(1.0f - vh, 5.0f);
+    const float fresnelMax = std::max(1.0f - CpuSmoothstep(0.50f, 1.0f, roughness), f0);
+    const float f = f0 + (fresnelMax - f0) * std::pow(1.0f - vh, 5.0f);
     const float d = CpuD_GGX(std::max(VDot(n, h), 0.0f), alpha);
     const float g2 = 0.5f / std::max((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv), 1e-6f);
     return f * g2 * d;
@@ -648,9 +674,11 @@ float CpuRepPointSphereSpec(Vec3 p, Vec3 n, Vec3 v, Vec3 center, float radius, f
     const float nl = std::max(VDot(n, l), 0.0f);
     const float alpha = std::max(roughness * roughness, 1e-4f);
     const float alphaPrime = std::clamp(alpha + radius / (2.0f * std::max(dCenter, radius * 0.5f + 1e-3f)), 0.0f, 1.0f);
+    const float normRatio = alpha / std::max(alphaPrime, alpha);
+    const float sphereNorm = normRatio * normRatio;
     const float sinT = radius / std::max(radius, dCenter);
     const float dw = std::min(2.0f * kPi * (1.0f - std::sqrt(std::max(0.0f, 1.0f - sinT * sinT))), 2.0f * kPi);
-    return dw * nl * CpuEvalGgxAlpha(n, v, l, alphaPrime, f0);
+    return dw * nl * CpuEvalGgxAlpha(n, v, l, alpha, roughness, f0) * sphereNorm;
 }
 
 std::vector<Vec3> CpuLtcClipZ(const std::vector<Vec3> &src)
@@ -696,12 +724,13 @@ float CpuEvalLtcPolygonFormFactor(Vec3 p, Vec3 n, Vec3 v, float roughness, const
     const float a = std::max(r2, 1e-4f);
     const float tiltRough = std::max(0.0f, (r - 0.45f) / 0.55f);
     const float tiltMask = std::max(0.0f, 1.0f - std::pow(tiltRough, 1.8f) * 0.85f);
-    const float tilt = std::clamp((1.0f - r2 * r2) * (1.0f - 0.18f * (1.0f - nv) * (1.0f - nv)) * tiltMask, 0.0f, 1.0f);
+    const float oneMinusNv = 1.0f - nv;
+    const float tilt = std::clamp((1.0f - r2 * r2) * (1.0f - 0.10f * oneMinusNv * oneMinusNv) * tiltMask, 0.0f, 1.0f);
     const float phi = std::acos(nv) * tilt;
     const float cp = std::cos(phi), sp = std::sin(phi);
-    const float sx = std::clamp((2.0f * a) / (1.0f + 0.72f * a), 0.005f, 1.15f);
-    const float syRatio = 0.42f + 0.58f * nv;
-    const float sy = std::clamp(sx * (syRatio + (1.0f - syRatio) * r2), 0.005f, 1.15f);
+    const float baseS = std::clamp((2.0f * a) / (1.0f + 0.85f * a), 0.005f, 1.05f);
+    const float sx = std::max(0.005f, baseS * (0.42f + 0.58f * nv + 0.40f * r2 * oneMinusNv));
+    const float sy = std::max(0.005f, baseS * (0.28f + 0.72f * nv + 0.55f * r2 * oneMinusNv));
 
     std::vector<Vec3> cosVerts;
     for (const Vec3 &q : surfClip)
@@ -785,7 +814,7 @@ float CpuRegularizeDemodSpec(float lum, float roughness)
     const float t = std::clamp((roughness - 0.05f) / 0.40f, 0.0f, 1.0f);
     const float roughT = t * t * (3.0f - 2.0f * t);
     if (roughT <= 0.0f) return std::min(lum, 32768.0f);
-    const float cap = 64.0f + (32.0f - 64.0f) * roughT;
+    const float cap = 48.0f + (7.5f - 48.0f) * roughT;
     if (lum <= cap) return lum;
     const float excess = lum - cap;
     return cap + (excess * cap) / (excess + cap * 2.0f);
@@ -817,6 +846,15 @@ void VerifyCpuAnalyticDirectSpecAndMirrorDtal()
         prevSp = sp;
     }
 
+    // 1b. Off-peak sphere light (25 deg off reflection) must stay tight (no Karis double-broadening halo).
+    const float offAng = 25.0f * kPi / 180.0f;
+    const Vec3 offCenter{ 0.0f, 1.5f * std::sin(offAng), 1.5f * std::cos(offAng) };
+    const float off05 = CpuRepPointSphereSpec(p, n, v, offCenter, 0.35f, 0.05f, 0.04f);
+    const float off15 = CpuRepPointSphereSpec(p, n, v, offCenter, 0.35f, 0.15f, 0.04f);
+    Require(off05 < 1e-4f && off15 < 5e-4f,
+            "CPU gate: rep-point off-peak sphere stays tight without halo (r0.05=" +
+                std::to_string(off05) + " r0.15=" + std::to_string(off15) + ")");
+
     // 2. Closed-form LTC: full hemisphere == 1, clipped/behind == 0, matte panels accurate.
     const float fullHemi = CpuEvalLtcPolygonFormFactor(
         p, n, v, 1.0f, { { -1e4f, -1e4f, 1.0f }, { 1e4f, -1e4f, 1.0f }, { 1e4f, 1e4f, 1.0f }, { -1e4f, 1e4f, 1.0f } });
@@ -836,12 +874,20 @@ void VerifyCpuAnalyticDirectSpecAndMirrorDtal()
                 "CPU gate: LTC overhead panel form factor valid at r=" + std::to_string(r));
     }
 
-    // 3. Relaxed q2RegularizeDemodulatedSpecular cap (64 at r=0.05, 32 at r>=0.45).
-    Require(std::abs(CpuRegularizeDemodSpec(64.0f, 0.05f) - 64.0f) < 1e-4f, "CPU gate: reg cap 64 at r=0.05");
-    Require(std::abs(CpuRegularizeDemodSpec(30.0f, 0.50f) - 30.0f) < 1e-4f, "CPU gate: reg keeps 30 at r=0.50");
-    Require(std::abs(CpuRegularizeDemodSpec(32.0f, 0.85f) - 32.0f) < 1e-4f, "CPU gate: reg keeps 32 at r=0.85");
+    // 2b. Grazing LTC (nv=0.15) stays tightly bounded against GGX (no 2x-5x white wash).
+    const Vec3 vGrazing{ std::sqrt(1.0f - 0.15f * 0.15f), 0.0f, 0.15f };
+    const float ltcGz35 = CpuEvalLtcPolygonFormFactor(p, n, vGrazing, 0.35f, panel) * CpuEvalEnvBrdf(0.04f, 0.35f, 0.15f);
+    const float ltcGz60 = CpuEvalLtcPolygonFormFactor(p, n, vGrazing, 0.60f, panel) * CpuEvalEnvBrdf(0.04f, 0.60f, 0.15f);
+    Require(ltcGz35 < 0.0012f && ltcGz60 < 0.0035f,
+            "CPU gate: grazing LTC stays tight without white wash (r0.35=" +
+                std::to_string(ltcGz35) + " r0.60=" + std::to_string(ltcGz60) + ")");
+
+    // 3. Restored q2RegularizeDemodulatedSpecular cap (48 at r=0.05, 7.5 at r>=0.45).
+    Require(std::abs(CpuRegularizeDemodSpec(48.0f, 0.05f) - 48.0f) < 1e-4f, "CPU gate: reg cap 48 at r=0.05");
+    Require(std::abs(CpuRegularizeDemodSpec(7.5f, 0.50f) - 7.5f) < 1e-4f, "CPU gate: reg keeps 7.5 at r=0.50");
+    Require(std::abs(CpuRegularizeDemodSpec(7.5f, 0.85f) - 7.5f) < 1e-4f, "CPU gate: reg keeps 7.5 at r=0.85");
     const float regSpike = CpuRegularizeDemodSpec(10000.0f, 0.60f);
-    Require(regSpike > 32.0f && regSpike < 64.0f, "CPU gate: reg clamps extreme fireflies");
+    Require(regSpike > 7.5f && regSpike < 15.0f, "CPU gate: reg clamps extreme fireflies");
     Require(CpuRegularizeDemodSpec(std::numeric_limits<float>::quiet_NaN(), 0.60f) == 0.0f, "CPU gate: reg maps NaN to 0");
 
     // 4. getBounceLOD smooth cone footprint (no +10 cliff at r=0.06).
@@ -2291,19 +2337,19 @@ void PopulateMatteDielectricBands(
     const float gzX = std::sqrt(1.0f - 0.10f * 0.10f);
     const float gzZ = -0.10f;
     const uint32_t directSpecRgbe = CpuPackRGBE(0.25f * 32.0f, 0.25f * 32.0f, 0.25f * 32.0f);
-    const float d80 = CpuEvalEnvBrdfDemod(0.04f, 0.80f, 1.0f);
+    const float d85 = CpuEvalEnvBrdfDemod(0.04f, 0.85f, 1.0f);
     const float d37 = CpuEvalEnvBrdfDemod(0.04f, 0.37f, 0.10f);
     const float d39 = CpuEvalEnvBrdfDemod(0.04f, 0.39f, 0.10f);
 
     for (uint32_t y = 0; y < h; y++)
     {
-        const uint32_t band = y / 32u; // 0: direct matte, 1: dark matte GI, 2: grazing r=0.37, 3: grazing r=0.39
+        const uint32_t band = y / 32u; // 0: satin direct, 1: dark matte GI, 2: grazing r=0.37, 3: grazing r=0.39
         const float albedo = (band == 0u) ? 0.50f : 0.08f;
-        const float rough = (band == 2u) ? 0.37f : ((band == 3u) ? 0.39f : 0.80f);
+        const float rough = (band == 0u) ? 0.55f : ((band == 1u) ? 0.85f : ((band == 2u) ? 0.37f : 0.39f));
         const float vx = (band >= 2u) ? gzX : 0.0f;
         const float vz = (band >= 2u) ? gzZ : -1.0f;
         const float depth = 3.0f + 10.0f * static_cast<float>(band);
-        const float giSpec = (band == 1u) ? d80 : ((band == 2u) ? d37 : ((band == 3u) ? d39 : 0.0f));
+        const float giSpec = (band == 1u) ? d85 : ((band == 2u) ? d37 : ((band == 3u) ? d39 : 0.0f));
         const uint32_t giDiff = (band == 1u) ? EncodeE5B9G9R9Unit() : 0u;
         const uint32_t pSpec = (band == 0u) ? directSpecRgbe : 0u;
 
@@ -2465,10 +2511,11 @@ void VerifyMatteDielectricWave3Composite(const SynthHarness &h, const std::files
     const double grazing37 = bandLum(2u);
     const double grazing39 = bandLum(3u);
     const double cliffRatio = grazing39 / std::max(grazing37, 1e-6);
-    Require(directMatte > 0.008 && directMatte < 0.014,
-            "Wave3 matte dielectric retains direct GGX spec (lum=" + std::to_string(directMatte) + ")");
-    Require(darkMatteGi > 0.085 && darkMatteGi < 0.13,
-            "Wave3 dark matte dielectric does not bleach white (lum=" + std::to_string(darkMatteGi) + ")");
+    Require(directMatte > 0.007 && directMatte < 0.013,
+            "Wave3 satin dielectric r=0.55 retains direct GGX spec (lum=" + std::to_string(directMatte) + ")");
+    Require(darkMatteGi > 0.076 && darkMatteGi < 0.085,
+            "Wave3 dark matte dielectric r=0.85 has zero white veil and intact albedo (lum=" +
+                std::to_string(darkMatteGi) + ")");
     Require(grazing37 > 0.01 && cliffRatio > 0.85 && cliffRatio < 1.15,
             "Wave3 grazing r=0.37 vs r=0.39 continuity (ratio=" + std::to_string(cliffRatio) + ")");
     std::cout << "  GPU Wave3 matte dielectric OK (direct=" << directMatte
@@ -2551,8 +2598,8 @@ void VerifyAnalyticMatteDirectSpecModes(const SynthHarness &h, const std::filesy
         const float specRadiosity = 24.0f * ff * CpuEvalEnvBrdf(0.04f, roughs[b], 1.0f);
         demodSpecs[b] = CpuRegularizeDemodSpec(specRadiosity / 0.04f, roughs[b]);
     }
-    Require(demodSpecs[0] > 10.0f && demodSpecs[0] > demodSpecs[3],
-            "analytic LTC demodulated specular preserves bright highlight above old 7.5 cap");
+    Require(demodSpecs[0] > 7.5f && demodSpecs[0] > demodSpecs[3],
+            "analytic LTC demodulated specular preserves crisp glossy highlight while capping rough tail");
 
     const auto texs = CreateHighResAtrousTextures(device, w, hPx);
     auto guLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
@@ -2667,12 +2714,22 @@ void VerifyAnalyticMatteDirectSpecModes(const SynthHarness &h, const std::filesy
                 }
             }
             bandLums[b] = sum / std::max(cnt, 1u);
-            const double expected = std::min(double(demodSpecs[b]) * 0.04, mc.sdr ? 1.0 : 10.0);
-            Require(bandLums[b] > 0.04 && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
-                    std::string("analytic matte energy bounds ") + mc.name + " b=" + std::to_string(b) +
-                        " lum=" + std::to_string(bandLums[b]));
+            if (b == 3u)
+            {
+                Require(bandLums[b] < 1e-4,
+                        std::string("analytic matte r=0.85 has zero white dielectric bleaching ") + mc.name +
+                            " lum=" + std::to_string(bandLums[b]));
+            }
+            else
+            {
+                const double expected = std::min(double(demodSpecs[b]) * 0.04, mc.sdr ? 1.0 : 10.0);
+                Require(bandLums[b] > 0.04 && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
+                        std::string("analytic matte energy bounds ") + mc.name + " b=" + std::to_string(b) +
+                            " lum=" + std::to_string(bandLums[b]));
+            }
         }
-        Require(bandLums[0] > bandLums[3], std::string("analytic matte r=0.20 brighter than r=0.85 ") + mc.name);
+        Require(bandLums[0] > 0.08 && bandLums[0] > bandLums[1] && bandLums[1] > bandLums[2] && bandLums[2] > bandLums[3],
+                std::string("analytic highlight monotonic r0.20>r0.40>r0.60>r0.85 ") + mc.name);
         std::cout << "  GPU analytic matte (" << mc.name << "): r0.20=" << bandLums[0]
                   << " r0.40=" << bandLums[1] << " r0.60=" << bandLums[2] << " r0.85=" << bandLums[3] << "\n";
     }

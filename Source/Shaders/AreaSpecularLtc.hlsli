@@ -28,12 +28,11 @@
 
 #define Q2_LTC_MAX_VERTS 9
 
-// Evaluate Smith-GGX using an explicit linear roughness parameter alpha = r^2 directly.
-// Passing broadened alpha' = saturate(alpha + r / (2*d)) embeds the Karis (alpha / alpha')^2
-// peak normalization relative to D_GGX(1, alpha) while remaining continuous across the r=0.025
-// mirror threshold (avoiding double-normalizing glossy reflections by (alpha / alpha')^4).
+// Evaluate Smith-GGX using explicit linear roughness alpha = r^2 with roughness-damped
+// grazing Fresnel matching evalBRDFSmithGGX. Callers apply Karis (alpha / alpha')^2
+// energy normalization separately so off-peak lobes stay tight instead of broadening into halos.
 float3 q2EvalGgxAlpha(const float3 n, const float3 v, const float3 l,
-                      const float alphaIn, const float3 specularColor)
+                      const float alphaIn, const float roughness, const float3 specularColor)
 {
     const float alpha = clamp(alphaIn, MIN_GGX_ALPHA, 1.0);
     const float nl = max(dot(n, l), 0.0);
@@ -45,7 +44,8 @@ float3 q2EvalGgxAlpha(const float3 n, const float3 v, const float3 l,
 
     const float3 h = safeNormalize(v + l);
     const float vh = saturate(dot(v, h));
-    const float3 f = specularColor + ((float3)1.0 - specularColor) * pow(1.0 - vh, 5.0);
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, roughness)), specularColor);
+    const float3 f = specularColor + (fresnelMax - specularColor) * pow(1.0 - vh, 5.0);
     const float3 nCrossH = cross(n, h);
     const float d = D_GGX_Sin2(max(dot(n, h), 0.0), dot(nCrossH, nCrossH), alpha);
     const float g2Modif = 0.5 / max(lerp(2.0 * nl * nv, nl + nv, alpha), 1e-6);
@@ -295,13 +295,13 @@ void q2LtcSmithGgxFit(const float roughness, const float ndotv,
 
     const float tiltRough = max(0.0, (r - 0.45) / 0.55);
     const float tiltMask = max(0.0, 1.0 - pow(tiltRough, 1.8) * 0.85);
-    const float tilt = (1.0 - r2 * r2) * (1.0 - 0.18 * oneMinusNv * oneMinusNv) * tiltMask;
+    const float tilt = (1.0 - r2 * r2) * (1.0 - 0.10 * oneMinusNv * oneMinusNv) * tiltMask;
     const float phi = thetaV * saturate(tilt);
     sincos(phi, outSinPhi, outCosPhi);
 
-    const float sx = clamp((2.0 * a) / (1.0 + 0.72 * a), 0.005, 1.15);
-    const float syRatio = 0.42 + 0.58 * nv;
-    const float sy = clamp(sx * (syRatio + (1.0 - syRatio) * r2), 0.005, 1.15);
+    const float baseS = clamp((2.0 * a) / (1.0 + 0.85 * a), 0.005, 1.05);
+    const float sx = max(0.005, baseS * (0.42 + 0.58 * nv + 0.40 * r2 * oneMinusNv));
+    const float sy = max(0.005, baseS * (0.28 + 0.72 * nv + 0.55 * r2 * oneMinusNv));
     outInvSx = 1.0 / sx;
     outInvSy = 1.0 / sy;
 }
@@ -555,9 +555,10 @@ float3 q2EvalRepPointSphereSpecular(const Surface surf, const float3 center, con
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = saturate(alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3)));
+    const float sphereNorm = square(alpha / max(alphaPrime, alpha));
     const float dw = min(calcSolidAngleForSphere(safeRadius, dCenter), 2.0 * M_PI);
     const float nl = max(dot(surf.normal, l), 0.0);
-    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alphaPrime, surf.specularColor);
+    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.roughness, surf.specularColor) * sphereNorm;
     return boostChroma(color) * (dw * nl * oneOverPdf) * brdf;
 }
 
@@ -595,10 +596,11 @@ float3 q2EvalRepPointSpotSpecular(const Surface surf, const SpotLight sp,
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = saturate(alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3)));
+    const float sphereNorm = square(alpha / max(alphaPrime, alpha));
     const float dw = min(calcSolidAngleForSphere(safeRadius, dCenter), 2.0 * M_PI);
     const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
     const float nl = max(dot(surf.normal, l), 0.0);
-    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alphaPrime, surf.specularColor);
+    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.roughness, surf.specularColor) * sphereNorm;
     return boostChroma(sp.color) * (spotlight * sdrScale * dw * nl * oneOverPdf) * brdf;
 }
 
@@ -634,10 +636,11 @@ float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tr
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = saturate(alpha + effRadius / (2.0 * max(effDist, effRadius * 0.5 + 1e-3)));
+    const float sphereNorm = square(alpha / max(alphaPrime, alpha));
     const float dw = q2CapAreaLightSolidAngle(tri.area, calcSolidAngleForArea(tri.area, evalPt, tri.normal, surf.position));
     const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
     const float nl = max(dot(surf.normal, l), 0.0);
-    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alphaPrime, surf.specularColor);
+    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.roughness, surf.specularColor) * sphereNorm;
     return boostChroma(tri.color) * (polySpot * sdrScale * dw * nl * oneOverPdf) * brdf;
 }
 

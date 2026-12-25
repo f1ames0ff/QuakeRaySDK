@@ -755,6 +755,38 @@ void shade(const Surface surf, const LightSample light, float oneOverPdf, out fl
     specular *= oneOverPdf;
 }
 
+float q2AreaSpecRoughness(const float surfRoughness, const float areaSpecSolidAngle)
+{
+    if (areaSpecSolidAngle > 0.0)
+    {
+        const float patchAlpha = saturate(sqrt(areaSpecSolidAngle * (1.0 / M_PI))) * 0.85;
+        const float baseAlpha = square(surfRoughness);
+        return saturate(sqrt(sqrt(baseAlpha * baseAlpha + patchAlpha * patchAlpha)));
+    }
+    return surfRoughness;
+}
+
+void q2SoftClampAreaSpecular(const Surface surf, const float3 diffuse,
+                             const float areaSpecSolidAngle, inout float3 specular)
+{
+    if (areaSpecSolidAngle > 0.0 && surf.roughness >= 0.06)
+    {
+        const float specRough = q2AreaSpecRoughness(surf.roughness, areaSpecSolidAngle);
+        const float diffLum = getLuminance(diffuse);
+        const float specLum = getLuminance(specular);
+        const float fMax = max(surf.specularColor.r, max(surf.specularColor.g, surf.specularColor.b));
+        const float fresnelScale = lerp(0.35, 1.35, saturate(fMax));
+        const float maxRatio = fresnelScale / max(square(specRough), 0.035);
+        const float maxSpecLum = (diffLum + 0.015) * maxRatio;
+        if (specLum > maxSpecLum && specLum > 1e-6)
+        {
+            const float excess = specLum - maxSpecLum;
+            const float softSpec = maxSpecLum + (excess * maxSpecLum * 0.25) / (excess + maxSpecLum * 1.5);
+            specular *= (softSpec / specLum);
+        }
+    }
+}
+
 void shadeAreaAware(const Surface surf, const LightSample light, float oneOverPdf,
                     float areaSpecSolidAngle, out float3 diffuse, out float3 specular)
 {
@@ -769,32 +801,12 @@ void shadeAreaAware(const Surface surf, const LightSample light, float oneOverPd
     }
 
     const float3 color = boostChroma(light.color);
-    float specRough = surf.roughness;
-    if (areaSpecSolidAngle > 0.0)
-    {
-        const float patchAlpha = saturate(sqrt(areaSpecSolidAngle * (1.0 / M_PI))) * 0.85;
-        const float baseAlpha = square(surf.roughness);
-        specRough = saturate(sqrt(sqrt(baseAlpha * baseAlpha + patchAlpha * patchAlpha)));
-    }
+    const float specRough = q2AreaSpecRoughness(surf.roughness, areaSpecSolidAngle);
 
     diffuse  = light.dw * nl * color * evalBRDFLambertian(1.0) * oneOverPdf;
     specular = light.dw * nl * color * evalBRDFSmithGGX(surf.normal, surf.toViewerDir, l, specRough, surf.specularColor) * oneOverPdf;
 
-    if (areaSpecSolidAngle > 0.0 && surf.roughness >= 0.06)
-    {
-        const float diffLum = getLuminance(diffuse);
-        const float specLum = getLuminance(specular);
-        const float fMax = max(surf.specularColor.r, max(surf.specularColor.g, surf.specularColor.b));
-        const float fresnelScale = lerp(0.35, 1.35, saturate(fMax));
-        const float maxRatio = fresnelScale / max(square(specRough), 0.035);
-        const float maxSpecLum = (diffLum + 0.015) * maxRatio;
-        if (specLum > maxSpecLum && specLum > 1e-6)
-        {
-            const float excess = specLum - maxSpecLum;
-            const float softSpec = maxSpecLum + (excess * maxSpecLum * 0.25) / (excess + maxSpecLum * 1.5);
-            specular *= (softSpec / specLum);
-        }
-    }
+    q2SoftClampAreaSpecular(surf, diffuse, areaSpecSolidAngle, specular);
 }
 
 void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf, out float3 diffuse)

@@ -108,6 +108,7 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
     if (analyticOk)
     {
         shadeDiffuse(surf, light, oneOverPdf, d);
+        q2SoftClampAreaSpecular(surf, d, areaSpecSolidAngle, s);
     }
     else
     {
