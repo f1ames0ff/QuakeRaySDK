@@ -288,6 +288,11 @@ CONST = {
     "INSTANCE_CUSTOM_INDEX_FLAGS_MASK"                  : "0x1F",
     "INSTANCE_CUSTOM_INDEX_GEOM_SHIFT"                  : 6,
     "INSTANCE_CUSTOM_INDEX_GEOM_MASK"                   : "0x1FFF",
+    "INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK"           : "1 << 23",
+    "INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT"          : 6,
+    "INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK"           : "0x1FFFF",
+    "CHUNK_VIS_MASK_WORDS"                              : 16,
+    "VISIBILITY_CHUNK_MAX_COUNT"                        : 512,
     "MAX_INSTANCED_GEOMETRIES_COUNT"                    : 8192,
     "INSTANCED_GEOM_OFFSET"                             : 153600,
 
@@ -851,9 +856,12 @@ INDIRECT_DRAW_CMD_MEMBERS = [
 
 DECAL_INSTANCE_MEMBERS = [
     (FLOAT32, 44, "transform",                1),
-    (UINT32, 1, "textureAlbedoAlpha",       1),
-    (UINT32, 1, "textureRougnessMetallic",  1),
-    (UINT32, 1, "textureNormals",           1),
+    (FLOAT32, 4,  "invRow0",                  1),
+    (FLOAT32, 4,  "invRow1",                  1),
+    (FLOAT32, 4,  "invRow2",                  1),
+    (UINT32,  1,  "textureAlbedoAlpha",       1),
+    (UINT32,  1,  "textureRougnessMetallic",  1),
+    (UINT32,  1,  "textureNormals",           1),
 ]
 
 PORTAL_INSTANCE_MEMBERS = [
@@ -861,6 +869,11 @@ PORTAL_INSTANCE_MEMBERS = [
     (FLOAT32, 4, "outPosition",              1),
     (FLOAT32, 4, "outDirection",             1),
     (FLOAT32, 4, "outUp",                    1),
+]
+
+VISIBILITY_CHUNK_AABB_MEMBERS = [
+    (FLOAT32, 4, "aabbMinPad",               1),
+    (FLOAT32, 4, "aabbMaxPad",               1),
 ]
 
 ALIGN_NONE   = 0
@@ -885,6 +898,7 @@ STRUCTS = {
     "ShIndirectDrawCommand":    (INDIRECT_DRAW_CMD_MEMBERS,   ALIGN_STD430, BREAK_NONE),
     "ShDecalInstance":          (DECAL_INSTANCE_MEMBERS,      ALIGN_STD430, BREAK_NONE),
     "ShPortalInstance":         (PORTAL_INSTANCE_MEMBERS,     ALIGN_STD140, BREAK_NONE),
+    "ShVisibilityChunkAabb":    (VISIBILITY_CHUNK_AABB_MEMBERS, ALIGN_STD430, BREAK_NONE),
 }
 
 

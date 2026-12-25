@@ -432,6 +432,59 @@ namespace
         return true;
     }
 
+    void NormalizeSmokePlane(float outPlane[4], float a, float b, float c, float d)
+    {
+        const float lenSq = a * a + b * b + c * c;
+        if (!std::isfinite(lenSq) || lenSq <= 1e-16f)
+        {
+            outPlane[0] = 0.0f;
+            outPlane[1] = 0.0f;
+            outPlane[2] = 0.0f;
+            outPlane[3] = 0.0f;
+            return;
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        outPlane[0] = a * invLen;
+        outPlane[1] = b * invLen;
+        outPlane[2] = c * invLen;
+        outPlane[3] = d * invLen;
+    }
+
+    bool IsPuffVisible(const VolumetricSmokePuff &p, const qray::VolumetricSmokeCullParams *pCullParams)
+    {
+        if (pCullParams == nullptr)
+        {
+            return true;
+        }
+        const float cx = p.centerRadius[0];
+        const float cy = p.centerRadius[1];
+        const float cz = p.centerRadius[2];
+        const float r = p.centerRadius[3];
+        if (pCullParams->enableFrustumCull)
+        {
+            const float cullRadius = r * 1.35f;
+            for (const float (&pl)[4] : pCullParams->frustumPlanes)
+            {
+                if (pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3] < -cullRadius)
+                {
+                    return false;
+                }
+            }
+        }
+        if (pCullParams->enableDistanceCull && pCullParams->maxDistance > 0.0f)
+        {
+            const float dx = cx - pCullParams->cameraPos[0];
+            const float dy = cy - pCullParams->cameraPos[1];
+            const float dz = cz - pCullParams->cameraPos[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist - r > pCullParams->maxDistance)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void FillNoiseAndLookParams(const QrRasterizedGeometryUploadInfo &info, VolumetricSmokePuff &outPuff)
     {
         const bool hasNoise =
@@ -543,6 +596,38 @@ namespace
 
 namespace qray
 {
+    VolumetricSmokeCullParams ExtractSmokeCullParams(
+        const float viewProjColMajor[16],
+        const float cameraPos[3],
+        float maxDistance)
+    {
+        VolumetricSmokeCullParams params{};
+        if (viewProjColMajor != nullptr)
+        {
+            const float *m = viewProjColMajor;
+            // Gribb-Hartmann extraction for column-major projection * view in Vulkan NDC (z in [0, 1]).
+            NormalizeSmokePlane(params.frustumPlanes[0], m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]);
+            NormalizeSmokePlane(params.frustumPlanes[1], m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]);
+            NormalizeSmokePlane(params.frustumPlanes[2], m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]);
+            NormalizeSmokePlane(params.frustumPlanes[3], m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]);
+            NormalizeSmokePlane(params.frustumPlanes[4], m[2],        m[6],        m[10],         m[14]);
+            NormalizeSmokePlane(params.frustumPlanes[5], m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+            params.enableFrustumCull = true;
+        }
+        if (cameraPos != nullptr && IsFiniteVec(cameraPos, 3))
+        {
+            params.cameraPos[0] = cameraPos[0];
+            params.cameraPos[1] = cameraPos[1];
+            params.cameraPos[2] = cameraPos[2];
+            if (std::isfinite(maxDistance) && maxDistance > 0.0f)
+            {
+                params.maxDistance = maxDistance;
+                params.enableDistanceCull = true;
+            }
+        }
+        return params;
+    }
+
     void ExtractVolumetricSmokePuffs(
         const QrRasterizedGeometryUploadInfo &info,
         uint32_t textureIndex,
@@ -616,6 +701,16 @@ namespace qray
         std::vector<VolumetricSmokePuff> &outPuffs,
         uint32_t maxActivePuffs)
     {
+        CompactVolumetricSmokePuffs(pInPuffs, inCount, outPuffs, maxActivePuffs, nullptr);
+    }
+
+    void CompactVolumetricSmokePuffs(
+        const VolumetricSmokePuff *pInPuffs,
+        uint32_t inCount,
+        std::vector<VolumetricSmokePuff> &outPuffs,
+        uint32_t maxActivePuffs,
+        const VolumetricSmokeCullParams *pCullParams)
+    {
         outPuffs.clear();
         if (pInPuffs == nullptr || inCount == 0u || maxActivePuffs == 0u)
         {
@@ -629,7 +724,7 @@ namespace qray
         candidates.reserve(cappedIn);
         for (uint32_t i = 0u; i < cappedIn; i++)
         {
-            if (IsValidCompactionPuff(pInPuffs[i]))
+            if (IsValidCompactionPuff(pInPuffs[i]) && IsPuffVisible(pInPuffs[i], pCullParams))
             {
                 candidates.push_back({ i, HashSeed(pInPuffs[i].ageSeedAlphaDens[1]), pInPuffs[i] });
             }

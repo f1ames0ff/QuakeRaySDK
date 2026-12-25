@@ -29,26 +29,33 @@ namespace
 {
     constexpr uint32_t DECAL_MAX_COUNT = 4096;
 
-    bool BuildTracedDecal(const QrTransform &m,
-                          uint32_t albedoTexIdx,
-                          uint32_t packedMeta,
-                          qray::ShTracedDecal &out)
+    void NormalizePlane(float outPlane[4], float a, float b, float c, float d)
     {
-        if (!qray::DecalManager::InvertAffineRows(m, out.invRow0, out.invRow1, out.invRow2))
+        const float lenSq = a * a + b * b + c * c;
+        if (!std::isfinite(lenSq) || lenSq <= 1e-16f)
         {
-            return false;
+            outPlane[0] = 0.0f;
+            outPlane[1] = 0.0f;
+            outPlane[2] = 0.0f;
+            outPlane[3] = 0.0f;
+            return;
         }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        outPlane[0] = a * invLen;
+        outPlane[1] = b * invLen;
+        outPlane[2] = c * invLen;
+        outPlane[3] = d * invLen;
+    }
 
-        for (int r = 0; r < 3; r++)
-        {
-            const float halfExt =
-                0.5f * (std::abs(m.matrix[r][0]) + std::abs(m.matrix[r][1]) + std::abs(m.matrix[r][2])) + 0.005f;
-            out.aabbMin[r] = m.matrix[r][3] - halfExt;
-            out.aabbMax[r] = m.matrix[r][3] + halfExt;
-        }
-        out.aabbMin[3] = std::bit_cast<float>(albedoTexIdx);
-        out.aabbMax[3] = std::bit_cast<float>(packedMeta);
-        return true;
+    uint32_t PackDecalMeta(const QrDecalUploadInfo &uploadInfo)
+    {
+        const float    opacity        = (uploadInfo.opacity > 0.0f) ? std::clamp(uploadInfo.opacity, 0.0f, 1.0f) : 1.0f;
+        const float    heat           = std::clamp(uploadInfo.emissiveHeat, 0.0f, 1.0f);
+        const uint32_t packedOpacity  = static_cast<uint32_t>(std::clamp(std::lround(opacity * 65535.0f), 1L, 65535L));
+        const uint32_t packedHeat     = static_cast<uint32_t>(std::clamp(std::lround(heat * 32767.0f), 0L, 32767L));
+        const uint32_t dynamicOnlyBit =
+            (uploadInfo.flags & QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT) ? (1u << 31u) : 0u;
+        return packedOpacity | (packedHeat << 16u) | dynamicOnlyBit;
     }
 }
 
@@ -102,6 +109,56 @@ bool qray::DecalManager::InvertAffineRows(const QrTransform &m,
     return true;
 }
 
+void qray::DecalManager::ComputeDecalWorldAabb(const QrTransform &m,
+                                               float outMin[3],
+                                               float outMax[3])
+{
+    for (int r = 0; r < 3; r++)
+    {
+        const float halfExt =
+            0.5f * (std::abs(m.matrix[r][0]) + std::abs(m.matrix[r][1]) + std::abs(m.matrix[r][2])) + 0.005f;
+        outMin[r] = m.matrix[r][3] - halfExt;
+        outMax[r] = m.matrix[r][3] + halfExt;
+    }
+}
+
+qray::DecalManager::FrustumPlanes qray::DecalManager::ExtractFrustumPlanes(
+    const float viewProjColMajor[16])
+{
+    FrustumPlanes frustum = {};
+    if (viewProjColMajor == nullptr)
+    {
+        return frustum;
+    }
+    const float *m = viewProjColMajor;
+    // Gribb-Hartmann extraction for column-major projection * view in Vulkan NDC (z in [0, 1]).
+    NormalizePlane(frustum.planes[0], m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]);
+    NormalizePlane(frustum.planes[1], m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]);
+    NormalizePlane(frustum.planes[2], m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]);
+    NormalizePlane(frustum.planes[3], m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]);
+    NormalizePlane(frustum.planes[4], m[2],        m[6],        m[10],         m[14]);
+    NormalizePlane(frustum.planes[5], m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+    return frustum;
+}
+
+bool qray::DecalManager::IsAabbInsideFrustum(const FrustumPlanes &frustum,
+                                             const float aabbMin[3],
+                                             const float aabbMax[3])
+{
+    for (int i = 0; i < 6; i++)
+    {
+        const float *p = frustum.planes[i];
+        const float px = (p[0] >= 0.0f) ? aabbMax[0] : aabbMin[0];
+        const float py = (p[1] >= 0.0f) ? aabbMax[1] : aabbMin[1];
+        const float pz = (p[2] >= 0.0f) ? aabbMax[2] : aabbMin[2];
+        if (p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 qray::DecalManager::DecalManager(
     VkDevice _device,
     std::shared_ptr<MemoryAllocator> &_allocator,
@@ -109,7 +166,9 @@ qray::DecalManager::DecalManager(
     const std::shared_ptr<GlobalUniform> &_uniform,
     std::shared_ptr<Framebuffers> _storageFramebuffers,
     const std::shared_ptr<TextureManager> &_textureManager)
-    : decalCount(0)
+    : decalCount(0),
+      lastUploadedDecalCount(0),
+      lastCulledDecalCount(0)
 {
     instanceBuffer = std::make_unique<AutoBuffer>(_allocator);
     instanceBuffer->Create(
@@ -123,8 +182,11 @@ qray::DecalManager::~DecalManager() = default;
 void qray::DecalManager::PrepareForFrame(uint32_t frameIndex)
 {
     decalCount = 0;
+    lastUploadedDecalCount = 0;
+    lastCulledDecalCount = 0;
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
+        pendingDecals[frameIndex].clear();
         tracedDecals[frameIndex].clear();
     }
 }
@@ -132,44 +194,86 @@ void qray::DecalManager::PrepareForFrame(uint32_t frameIndex)
 void qray::DecalManager::Upload(uint32_t frameIndex, const QrDecalUploadInfo &uploadInfo,
                                 const std::shared_ptr<TextureManager> &textureManager)
 {
-    if (decalCount >= DECAL_MAX_COUNT)
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || decalCount >= DECAL_MAX_COUNT)
+    {
+        return;
+    }
+
+    ShDecalInstance decalInstance = {};
+    if (!InvertAffineRows(uploadInfo.transform,
+                          decalInstance.invRow0,
+                          decalInstance.invRow1,
+                          decalInstance.invRow2))
     {
         return;
     }
 
     const MaterialTextures materialTextures = textureManager->GetMaterialTextures(uploadInfo.material);
-
-    ShDecalInstance *pFrameInstances = static_cast<ShDecalInstance *>(instanceBuffer->GetMapped(frameIndex));
-
-    ShDecalInstance &decalInstance = pFrameInstances[decalCount];
-    decalInstance = {};
     decalInstance.textureAlbedoAlpha      = materialTextures.indices[MATERIAL_ALBEDO_ALPHA_INDEX];
     decalInstance.textureRougnessMetallic = materialTextures.indices[MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX];
     decalInstance.textureNormals          = materialTextures.indices[MATERIAL_NORMAL_INDEX];
-    const float    opacity       = (uploadInfo.opacity > 0.0f) ? std::clamp(uploadInfo.opacity, 0.0f, 1.0f) : 1.0f;
-    const float    heat          = std::clamp(uploadInfo.emissiveHeat, 0.0f, 1.0f);
-    const uint32_t packedOpacity = static_cast<uint32_t>(std::clamp(std::lround(opacity * 65535.0f), 1L, 65535L));
-    const uint32_t packedHeat    = static_cast<uint32_t>(std::clamp(std::lround(heat * 32767.0f), 0L, 32767L));
-    const uint32_t dynamicOnlyBit =
-        (uploadInfo.flags & QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT) ? (1u << 31u) : 0u;
-    decalInstance.__pad0         = packedOpacity | (packedHeat << 16u) | dynamicOnlyBit;
+    decalInstance.__pad0                  = PackDecalMeta(uploadInfo);
     Matrix::ToMat4Transposed(decalInstance.transform, uploadInfo.transform);
 
-    if (frameIndex < MAX_FRAMES_IN_FLIGHT &&
-        tracedDecals[frameIndex].size() < MAX_TRACED_DECALS &&
+    PendingDecal pending = {};
+    pending.instance = decalInstance;
+    ComputeDecalWorldAabb(uploadInfo.transform, pending.aabbMin, pending.aabbMax);
+    pendingDecals[frameIndex].push_back(pending);
+
+    ShDecalInstance *pFrameInstances = static_cast<ShDecalInstance *>(instanceBuffer->GetMapped(frameIndex));
+    pFrameInstances[decalCount] = decalInstance;
+    decalCount++;
+    lastUploadedDecalCount = decalCount;
+    lastCulledDecalCount = 0;
+
+    if (tracedDecals[frameIndex].size() < MAX_TRACED_DECALS &&
         decalInstance.textureAlbedoAlpha != EMPTY_TEXTURE_INDEX)
     {
         ShTracedDecal traced = {};
-        if (BuildTracedDecal(uploadInfo.transform,
-                             decalInstance.textureAlbedoAlpha,
-                             decalInstance.__pad0,
-                             traced))
-        {
-            tracedDecals[frameIndex].push_back(traced);
-        }
+        std::memcpy(traced.invRow0, decalInstance.invRow0, sizeof(traced.invRow0));
+        std::memcpy(traced.invRow1, decalInstance.invRow1, sizeof(traced.invRow1));
+        std::memcpy(traced.invRow2, decalInstance.invRow2, sizeof(traced.invRow2));
+        std::memcpy(traced.aabbMin, pending.aabbMin, sizeof(pending.aabbMin));
+        std::memcpy(traced.aabbMax, pending.aabbMax, sizeof(pending.aabbMax));
+        traced.aabbMin[3] = std::bit_cast<float>(decalInstance.textureAlbedoAlpha);
+        traced.aabbMax[3] = std::bit_cast<float>(decalInstance.__pad0);
+        tracedDecals[frameIndex].push_back(traced);
+    }
+}
+
+void qray::DecalManager::FinalizeForFrame(uint32_t frameIndex, const float *pViewProjColMajor)
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
     }
 
-    decalCount++;
+    const std::vector<PendingDecal> &pending = pendingDecals[frameIndex];
+    ShDecalInstance *pFrameInstances = static_cast<ShDecalInstance *>(instanceBuffer->GetMapped(frameIndex));
+    if (pViewProjColMajor == nullptr)
+    {
+        for (size_t i = 0; i < pending.size(); i++)
+        {
+            pFrameInstances[i] = pending[i].instance;
+        }
+        decalCount = static_cast<uint32_t>(pending.size());
+        lastUploadedDecalCount = decalCount;
+        lastCulledDecalCount = 0u;
+        return;
+    }
+
+    const FrustumPlanes frustum = ExtractFrustumPlanes(pViewProjColMajor);
+    uint32_t visibleCount = 0u;
+    for (const PendingDecal &entry : pending)
+    {
+        if (IsAabbInsideFrustum(frustum, entry.aabbMin, entry.aabbMax))
+        {
+            pFrameInstances[visibleCount++] = entry.instance;
+        }
+    }
+    decalCount = visibleCount;
+    lastUploadedDecalCount = visibleCount;
+    lastCulledDecalCount = static_cast<uint32_t>(pending.size()) - visibleCount;
 }
 
 VkBuffer qray::DecalManager::GetStagingBuffer(uint32_t frameIndex)
@@ -197,6 +301,16 @@ uint32_t qray::DecalManager::GetDecalCount() const
     return decalCount;
 }
 
+uint32_t qray::DecalManager::GetLastUploadedDecalCount() const
+{
+    return lastUploadedDecalCount;
+}
+
+uint32_t qray::DecalManager::GetLastCulledDecalCount() const
+{
+    return lastCulledDecalCount;
+}
+
 const qray::ShTracedDecal *qray::DecalManager::GetTracedDecals(uint32_t frameIndex) const
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT || tracedDecals[frameIndex].empty())
@@ -218,6 +332,12 @@ uint32_t qray::DecalManager::GetTracedDecalCount(uint32_t frameIndex) const
 void qray::DecalManager::ResetUploads()
 {
     decalCount = 0;
+    lastUploadedDecalCount = 0;
+    lastCulledDecalCount = 0;
+    for (std::vector<PendingDecal> &slotPending : pendingDecals)
+    {
+        slotPending.clear();
+    }
     for (std::vector<ShTracedDecal> &slotDecals : tracedDecals)
     {
         slotDecals.clear();

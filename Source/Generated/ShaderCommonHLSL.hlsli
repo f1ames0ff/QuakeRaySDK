@@ -78,6 +78,11 @@
 #define INSTANCE_CUSTOM_INDEX_FLAGS_MASK (0x1F)
 #define INSTANCE_CUSTOM_INDEX_GEOM_SHIFT (6)
 #define INSTANCE_CUSTOM_INDEX_GEOM_MASK (0x1FFF)
+#define INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK (1 << 23)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT (6)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK (0x1FFFF)
+#define CHUNK_VIS_MASK_WORDS (16)
+#define VISIBILITY_CHUNK_MAX_COUNT (512)
 #define MAX_INSTANCED_GEOMETRIES_COUNT (8192)
 #define INSTANCED_GEOM_OFFSET (153600)
 #define INSTANCE_MASK_WORLD_0 (1)
@@ -535,6 +540,9 @@ struct ShIndirectDrawCommand
 struct ShDecalInstance
 {
     float4x4 transform;
+    float4 invRow0;
+    float4 invRow1;
+    float4 invRow2;
     uint textureAlbedoAlpha;
     uint textureRougnessMetallic;
     uint textureNormals;
@@ -547,6 +555,12 @@ struct ShPortalInstance
     float4 outPosition;
     float4 outDirection;
     float4 outUp;
+};
+
+struct ShVisibilityChunkAabb
+{
+    float4 aabbMinPad;
+    float4 aabbMaxPad;
 };
 
 #ifdef DESC_SET_FRAMEBUFFERS

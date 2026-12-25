@@ -1536,6 +1536,23 @@ void BuildOverlayOrder(const EditorOverlaySceneUploadOptions &options, EditorOve
         {
             continue;
         }
+        if (!surf.autoSprite && !surf.autoSprite2 &&
+            !outScales[i].hasAnimatedEmissiveStage &&
+            !outScales[i].promotedOverlayToTraced)
+        {
+            float aabbMin[3] = {};
+            float aabbMax[3] = {};
+            if (cache.GetOverlayBounds(scene.overlaySurfaces, i, aabbMin, aabbMax))
+            {
+                const float wavePad = (surf.deformWave != EditorWaveType::None)
+                    ? (std::fabs(surf.deformBase) + std::fabs(surf.deformAmplitude))
+                    : 0.0f;
+                if (!IsOverlayAabbVisibleToCamera(aabbMin, aabbMax, cam, wavePad))
+                {
+                    continue;
+                }
+            }
+        }
         const bool effectiveTraced = surf.tracedBase || outScales[i].promotedOverlayToTraced;
         const int group = surf.cutoutUnderlay ? 0 : (effectiveTraced ? 1 : 2);
         const float distSq =
@@ -1721,8 +1738,7 @@ const EditorTexture *EditorOverlayCache::FindSceneTexture(const EditorScene &sce
     return &textures[size_t(it->second)];
 }
 
-float EditorOverlayCache::GetOverlayCentroidDistSq(
-    const std::vector<EditorOverlaySurface> &surfaces, size_t index, const EditorCameraBasis &cam)
+void EditorOverlayCache::EnsureOverlayGeomCache(const std::vector<EditorOverlaySurface> &surfaces)
 {
     if (!m_overlayCentroidsValid || m_cachedOverlaysOwner != &surfaces ||
         m_cachedOverlaysData != surfaces.data() || m_cachedOverlaysSize != surfaces.size())
@@ -1733,31 +1749,90 @@ float EditorOverlayCache::GetOverlayCentroidDistSq(
         m_cachedOverlaysSize = surfaces.size();
         m_overlayCentroidsValid = true;
     }
+}
 
+EditorOverlayCache::CachedCentroid &EditorOverlayCache::GetOrBuildOverlayGeom(
+    const std::vector<EditorOverlaySurface> &surfaces, size_t index)
+{
+    EnsureOverlayGeomCache(surfaces);
     CachedCentroid &cached = m_overlayCentroids[index];
-    if (!cached.valid)
+    if (cached.valid)
     {
-        const std::vector<QrVertex> &vertices = surfaces[index].vertices;
-        double cx = 0.0;
-        double cy = 0.0;
-        double cz = 0.0;
-        for (const QrVertex &v : vertices)
-        {
-            cx += v.position[0];
-            cy += v.position[1];
-            cz += v.position[2];
-        }
-        const float inv = vertices.empty() ? 0.0f : (1.0f / float(vertices.size()));
-        cached.pos[0] = float(cx) * inv;
-        cached.pos[1] = float(cy) * inv;
-        cached.pos[2] = float(cz) * inv;
-        cached.valid = true;
+        return cached;
     }
 
+    const std::vector<QrVertex> &vertices = surfaces[index].vertices;
+    if (vertices.empty())
+    {
+        cached.valid = true;
+        cached.boundsValid = false;
+        return cached;
+    }
+
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    float bMin[3] = { vertices[0].position[0], vertices[0].position[1], vertices[0].position[2] };
+    float bMax[3] = { bMin[0], bMin[1], bMin[2] };
+    bool allFinite = true;
+    for (const QrVertex &v : vertices)
+    {
+        cx += v.position[0];
+        cy += v.position[1];
+        cz += v.position[2];
+        for (int axis = 0; axis < 3; axis++)
+        {
+            const float coord = v.position[axis];
+            if (!std::isfinite(coord))
+            {
+                allFinite = false;
+                continue;
+            }
+            bMin[axis] = std::min(bMin[axis], coord);
+            bMax[axis] = std::max(bMax[axis], coord);
+        }
+    }
+    const float inv = 1.0f / float(vertices.size());
+    cached.pos[0] = float(cx) * inv;
+    cached.pos[1] = float(cy) * inv;
+    cached.pos[2] = float(cz) * inv;
+    std::copy_n(bMin, 3, cached.min);
+    std::copy_n(bMax, 3, cached.max);
+    cached.boundsValid = allFinite;
+    cached.valid = true;
+    return cached;
+}
+
+float EditorOverlayCache::GetOverlayCentroidDistSq(
+    const std::vector<EditorOverlaySurface> &surfaces, size_t index, const EditorCameraBasis &cam)
+{
+    if (index >= surfaces.size())
+    {
+        return 0.0f;
+    }
+    const CachedCentroid &cached = GetOrBuildOverlayGeom(surfaces, index);
     const float dx = cached.pos[0] - cam.origin[0];
     const float dy = cached.pos[1] - cam.origin[1];
     const float dz = cached.pos[2] - cam.origin[2];
     return dx * dx + dy * dy + dz * dz;
+}
+
+bool EditorOverlayCache::GetOverlayBounds(
+    const std::vector<EditorOverlaySurface> &surfaces, size_t index,
+    float outMin[3], float outMax[3])
+{
+    if (index >= surfaces.size() || outMin == nullptr || outMax == nullptr)
+    {
+        return false;
+    }
+    const CachedCentroid &cached = GetOrBuildOverlayGeom(surfaces, index);
+    if (!cached.boundsValid)
+    {
+        return false;
+    }
+    std::copy_n(cached.min, 3, outMin);
+    std::copy_n(cached.max, 3, outMax);
+    return true;
 }
 
 bool EditorOverlayCache::InvalidateImage(QrInstance instance, const std::string &imageName)
@@ -2795,6 +2870,106 @@ void UploadEditorOverlayStageSet(
     EditorOverlayScratch localScratch;
     UploadOverlayStageSetInternal(instance, input, cam, timeSeconds, resolveRequest, localScratch,
                                   nullptr);
+}
+
+namespace
+{
+
+bool NormalizeOverlayBasisAxis(const float src[3], float dst[3])
+{
+    const float lenSq = src[0] * src[0] + src[1] * src[1] + src[2] * src[2];
+    if (!std::isfinite(lenSq) || lenSq <= 1.0e-8f)
+    {
+        return false;
+    }
+    const float invLen = 1.0f / std::sqrt(lenSq);
+    dst[0] = src[0] * invLen;
+    dst[1] = src[1] * invLen;
+    dst[2] = src[2] * invLen;
+    return true;
+}
+
+bool TestOriginRelativeAabbPlane(const float pMin[3], const float pMax[3],
+                                 const float normal[3], float pad)
+{
+    const float nLen = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] +
+                                 normal[2] * normal[2]);
+    if (!(nLen > 1.0e-6f))
+    {
+        return true;
+    }
+    const float px = (normal[0] >= 0.0f) ? pMax[0] : pMin[0];
+    const float py = (normal[1] >= 0.0f) ? pMax[1] : pMin[1];
+    const float pz = (normal[2] >= 0.0f) ? pMax[2] : pMin[2];
+    return (normal[0] * px + normal[1] * py + normal[2] * pz) >= -pad * nLen;
+}
+
+bool IsFiniteOverlayBounds(const float aabbMin[3], const float aabbMax[3], const float origin[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (!std::isfinite(aabbMin[axis]) || !std::isfinite(aabbMax[axis]) ||
+            !std::isfinite(origin[axis]) || aabbMin[axis] > aabbMax[axis])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float ConservativeOverlayTanHalf(float tanHalfFov)
+{
+    // Wide >= 130 deg full cone (tan(65 deg) ~= 2.144507) with 1.25x FOV padding.
+    constexpr float kMinConservativeTanHalf = 2.144507f;
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f)
+    {
+        return kMinConservativeTanHalf;
+    }
+    return std::max(tanHalfFov * 1.25f, kMinConservativeTanHalf);
+}
+
+} // namespace
+
+bool IsOverlayAabbVisibleToCamera(const float aabbMin[3], const float aabbMax[3],
+                                  const EditorCameraBasis &cam, float padding)
+{
+    if (aabbMin == nullptr || aabbMax == nullptr || !IsFiniteOverlayBounds(aabbMin, aabbMax, cam.origin))
+    {
+        return true;
+    }
+    float f[3] = {};
+    if (!NormalizeOverlayBasisAxis(cam.forward, f))
+    {
+        return true;
+    }
+
+    const float pad = std::max(0.0f, std::isfinite(padding) ? padding : 0.0f) + 0.05f;
+    const float pMin[3] = { aabbMin[0] - cam.origin[0], aabbMin[1] - cam.origin[1],
+                            aabbMin[2] - cam.origin[2] };
+    const float pMax[3] = { aabbMax[0] - cam.origin[0], aabbMax[1] - cam.origin[1],
+                            aabbMax[2] - cam.origin[2] };
+    if (!TestOriginRelativeAabbPlane(pMin, pMax, f, pad))
+    {
+        return false;
+    }
+
+    float r[3] = {};
+    float u[3] = {};
+    if (!NormalizeOverlayBasisAxis(cam.right, r) || !NormalizeOverlayBasisAxis(cam.up, u))
+    {
+        return true;
+    }
+
+    const float tx = ConservativeOverlayTanHalf(cam.tanHalfFovX);
+    const float ty = ConservativeOverlayTanHalf(cam.tanHalfFovY);
+    const float leftN[3]   = { f[0] * tx + r[0], f[1] * tx + r[1], f[2] * tx + r[2] };
+    const float rightN[3]  = { f[0] * tx - r[0], f[1] * tx - r[1], f[2] * tx - r[2] };
+    const float bottomN[3] = { f[0] * ty + u[0], f[1] * ty + u[1], f[2] * ty + u[2] };
+    const float topN[3]    = { f[0] * ty - u[0], f[1] * ty - u[1], f[2] * ty - u[2] };
+    return TestOriginRelativeAabbPlane(pMin, pMax, leftN, pad) &&
+           TestOriginRelativeAabbPlane(pMin, pMax, rightN, pad) &&
+           TestOriginRelativeAabbPlane(pMin, pMax, bottomN, pad) &&
+           TestOriginRelativeAabbPlane(pMin, pMax, topN, pad);
 }
 
 void UploadEditorStaticEmissiveOverlays(QrInstance instance,

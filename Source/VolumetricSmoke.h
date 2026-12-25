@@ -85,6 +85,20 @@ namespace qray
     };
     static_assert(sizeof(VolumetricSmokeParams) == 80, "VolumetricSmokeParams must be 80 bytes");
 
+    struct VolumetricSmokeCullParams
+    {
+        float frustumPlanes[6][4] = {};
+        float cameraPos[3] = {};
+        float maxDistance = 0.0f;
+        bool enableFrustumCull = false;
+        bool enableDistanceCull = false;
+    };
+
+    VolumetricSmokeCullParams ExtractSmokeCullParams(
+        const float viewProjColMajor[16],
+        const float cameraPos[3],
+        float maxDistance);
+
     void ExtractVolumetricSmokePuffs(
         const QrRasterizedGeometryUploadInfo &info,
         uint32_t textureIndex,
@@ -95,4 +109,11 @@ namespace qray
         uint32_t inCount,
         std::vector<VolumetricSmokePuff> &outPuffs,
         uint32_t maxActivePuffs = MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS);
+
+    void CompactVolumetricSmokePuffs(
+        const VolumetricSmokePuff *pInPuffs,
+        uint32_t inCount,
+        std::vector<VolumetricSmokePuff> &outPuffs,
+        uint32_t maxActivePuffs,
+        const VolumetricSmokeCullParams *pCullParams);
 }

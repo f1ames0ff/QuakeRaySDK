@@ -20,6 +20,7 @@
 #include "AutoBuffer.h"
 #include "Common.h"
 #include "Framebuffers.h"
+#include "Generated/ShaderCommonC.h"
 #include "GlobalUniform.h"
 #include "ShaderManager.h"
 #include "TextureManager.h"
@@ -58,20 +59,35 @@ public:
     DecalManager &operator=(const DecalManager &other) = delete;
     DecalManager &operator=(DecalManager &&other) noexcept = delete;
 
+    struct FrustumPlanes
+    {
+        float planes[6][4];
+    };
+
     static bool InvertAffineRows(const QrTransform &m,
                                  float outRow0[4],
                                  float outRow1[4],
                                  float outRow2[4]);
+    static void ComputeDecalWorldAabb(const QrTransform &m,
+                                      float outMin[3],
+                                      float outMax[3]);
+    static FrustumPlanes ExtractFrustumPlanes(const float viewProjColMajor[16]);
+    static bool IsAabbInsideFrustum(const FrustumPlanes &frustum,
+                                    const float aabbMin[3],
+                                    const float aabbMax[3]);
 
     void PrepareForFrame(uint32_t frameIndex);
     void Upload(uint32_t frameIndex, const QrDecalUploadInfo &uploadInfo,
                 const std::shared_ptr<TextureManager> &textureManager);
+    void FinalizeForFrame(uint32_t frameIndex, const float *pViewProjColMajor);
 
     VkBuffer GetStagingBuffer(uint32_t frameIndex);
     VkBuffer GetDeviceLocalBuffer() const;
     VkDeviceSize GetBufferSize() const;
     VkDeviceSize GetCopySize() const;
     uint32_t GetDecalCount() const;
+    uint32_t GetLastUploadedDecalCount() const;
+    uint32_t GetLastCulledDecalCount() const;
     const ShTracedDecal *GetTracedDecals(uint32_t frameIndex) const;
     uint32_t GetTracedDecalCount(uint32_t frameIndex) const;
 
@@ -81,9 +97,19 @@ public:
     void OnFramebuffersSizeChange(const ResolutionState &resolutionState) override;
 
 private:
+    struct PendingDecal
+    {
+        ShDecalInstance instance;
+        float aabbMin[3];
+        float aabbMax[3];
+    };
+
     std::unique_ptr<AutoBuffer> instanceBuffer;
+    std::vector<PendingDecal> pendingDecals[MAX_FRAMES_IN_FLIGHT];
     std::vector<ShTracedDecal> tracedDecals[MAX_FRAMES_IN_FLIGHT];
     uint32_t decalCount;
+    uint32_t lastUploadedDecalCount;
+    uint32_t lastCulledDecalCount;
 };
 
 }

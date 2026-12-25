@@ -311,6 +311,8 @@ public:
     const EditorTexture *FindSceneTexture(const EditorScene &scene, std::string_view shaderName);
     float GetOverlayCentroidDistSq(const std::vector<EditorOverlaySurface> &surfaces, size_t index,
                                    const EditorCameraBasis &cam);
+    bool GetOverlayBounds(const std::vector<EditorOverlaySurface> &surfaces, size_t index,
+                          float outMin[3], float outMax[3]);
     EditorOverlayScratch &Scratch() { return m_scratch; }
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
@@ -322,8 +324,15 @@ private:
     struct CachedCentroid
     {
         float pos[3] = {};
+        float min[3] = {};
+        float max[3] = {};
         bool valid = false;
+        bool boundsValid = false;
     };
+
+    void EnsureOverlayGeomCache(const std::vector<EditorOverlaySurface> &surfaces);
+    CachedCentroid &GetOrBuildOverlayGeom(const std::vector<EditorOverlaySurface> &surfaces,
+                                          size_t index);
 
     QrMaterial m_cutoutBackingMaterial = QR_NO_MATERIAL;
     std::unordered_map<std::string, QrMaterial> m_overlayMaterials;
@@ -390,6 +399,9 @@ void UploadEditorOverlayStageSet(
     float timeSeconds,
     const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> &resolveRequest,
     EditorOverlayScratch *scratch);
+
+bool IsOverlayAabbVisibleToCamera(const float aabbMin[3], const float aabbMax[3],
+                                  const EditorCameraBasis &cam, float padding = 0.0f);
 
 void UploadEditorStaticEmissiveOverlays(QrInstance instance,
                                         const EditorOverlaySceneUploadOptions &options,
