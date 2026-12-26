@@ -27,6 +27,8 @@
 #define AREA_SPECULAR_LTC_HLSLI_
 
 #define Q2_LTC_MAX_VERTS 9
+#define Q2_LTC_GLOSSY_MAX_ROUGHNESS 0.45
+#define Q2_LTC_NEAR_SPAN_MULT 3.0
 
 // Evaluate Smith-GGX using explicit linear roughness alpha = r^2 with full Schlick Fresnel.
 // Callers apply Karis (alpha / alpha')^2 energy normalization separately so off-peak lobes
@@ -661,7 +663,171 @@ float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tr
     return boostChroma(tri.color) * (polySpot * sdrScale * oneOverPdf) * specLobe;
 }
 
+float3 q2EvalRepPointAreaCore(const Surface surf, const float3 evalPt, const float3 unitN,
+                              const float3 l, const float dCenter, const float evalDist,
+                              const float cosEmit, const float area, const float3 color,
+                              const float emissScale, const float emitSpot, const float oneOverPdf)
+{
+    const float effRadius = sqrt(max(area, 1e-6) / M_PI);
+    const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
+    const float nv = max(dot(surf.normal, surf.toViewerDir), 0.04);
+    const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
+    const float alphaPrime = alpha + effRadius / (2.0 * max(effDist, effRadius * 0.5 + 1e-3) * sqrt(nv));
+    // Planar area lights already regularize solid angle by areaReg and cap by envBrdfCap; using
+    // linear alpha / alphaPrime (instead of squared sphere normalization) matches
+    // q2EvalPolygonLtcRadiance energy smoothly across roughness=0.45 and distance=3x span.
+    const float sphereNorm = alpha / max(alphaPrime, alpha);
+    const float physAreaReg = max(area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+    const float physDw = safeSolidAngle(
+        area * cosEmit * safePositiveRcp(square(evalDist) + physAreaReg));
+    const float dw = min(
+        q2CapAreaLightSolidAngle(area, calcSolidAngleForArea(area, evalPt, unitN, surf.position)),
+        physDw * 1.15);
+    const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
+    const float nl = max(dot(surf.normal, l), 0.0);
+    const float3 brdf = q2EvalGgxAlpha(surf.normal, surf.toViewerDir, l, alpha, surf.specularColor) * sphereNorm;
+    const float3 envBrdfCap = q2EvalEnvBrdf(surf.specularColor, surf.roughness, nv);
+    const float3 specLobe = min(brdf * (dw * nl), envBrdfCap);
+    return boostChroma(color) * (emitSpot * emissScale * sdrScale * oneOverPdf) * specLobe;
+}
+
+float3 q2EvalRepPointRectSpecular(const Surface surf, const float3 boxCenter, const float3 unitN,
+                                  const float3 uAxis, const float3 vAxis,
+                                  const float halfU, const float halfV, const float area,
+                                  const float3 color, const float meanEmiss, const uint textureIndex,
+                                  const float2 fallbackUv,
+                                  const float coneCosInner, const float coneCosOuter,
+                                  const float oneOverPdf, out float outRepDist)
+{
+    const float dCenter = max(length(surf.position - boxCenter), DTAL_MIN_DISTANCE);
+    outRepDist = dCenter;
+    if (!(area > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    const float h = dot(surf.position - boxCenter, unitN);
+    if (!(h > 1e-4))
+    {
+        return (float3)0.0;
+    }
+
+    const float safeHalfU = max(halfU, 0.0);
+    const float safeHalfV = max(halfV, 0.0);
+    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    const float rDotN = dot(refl, unitN);
+    const float tHit = (rDotN < -1e-4) ? clamp(-h / rDotN, 0.0, dCenter * 4.0) : dCenter;
+    const float3 hitRel = (surf.position + refl * tHit) - boxCenter;
+    const float clampedU = clamp(dot(hitRel, uAxis), -safeHalfU, safeHalfU);
+    const float clampedV = clamp(dot(hitRel, vAxis), -safeHalfV, safeHalfV);
+    float3 evalPt = boxCenter + uAxis * clampedU + vAxis * clampedV;
+
+    float3 l = safeNormalize(evalPt - surf.position);
+    if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
+    {
+        evalPt = boxCenter;
+        l = safeNormalize(boxCenter - surf.position);
+        if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
+        {
+            return (float3)0.0;
+        }
+    }
+
+    const float evalDist = max(length(surf.position - evalPt), DTAL_MIN_DISTANCE);
+    const float cosEmit = saturate(h / evalDist);
+    if (!(cosEmit > 0.0))
+    {
+        return (float3)0.0;
+    }
+    const float emitSpot = (coneCosOuter > 0.0)
+        ? getSpotFactor(cosEmit, coneCosInner, coneCosOuter)
+        : sqrt(cosEmit);
+    if (!(emitSpot > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    float emissScale = max(meanEmiss, 0.0);
+    if (textureIndex != 0u && !(emissScale > 1e-5))
+    {
+        emissScale = getTextureSampleLod(textureIndex, fallbackUv, 4.0).b;
+    }
+    if (!(emissScale > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    return q2EvalRepPointAreaCore(
+        surf, evalPt, unitN, l, dCenter, evalDist, cosEmit, area,
+        color, emissScale, emitSpot, oneOverPdf);
+}
+
+float3 q2EvalRepPointDiskSpecular(const Surface surf, const float3 diskCenter, const float3 diskNormal,
+                                  const float diskRadius, const float area, const float3 color,
+                                  const float meanEmiss, const uint textureIndex,
+                                  const float coneCosInner, const float coneCosOuter,
+                                  const float oneOverPdf, out float outRepDist)
+{
+    const float dCenter = max(length(surf.position - diskCenter), DTAL_MIN_DISTANCE);
+    outRepDist = dCenter;
+    const float nLenSq = dot(diskNormal, diskNormal);
+    if (!(nLenSq > 1e-12) || !(area > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    const float3 unitN = diskNormal * rsqrt(nLenSq);
+    const float h = dot(surf.position - diskCenter, unitN);
+    if (!(h > 1e-4))
+    {
+        return (float3)0.0;
+    }
+
+    const float safeRadius = max(diskRadius, 1e-4);
+    const float3 refl = reflect(-surf.toViewerDir, surf.normal);
+    float3 evalPt = q2ClosestPointOnDiskToRay(surf.position, refl, diskCenter, unitN, safeRadius);
+    float3 l = safeNormalize(evalPt - surf.position);
+    if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
+    {
+        evalPt = diskCenter;
+        l = safeNormalize(diskCenter - surf.position);
+        if (!(dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0))
+        {
+            return (float3)0.0;
+        }
+    }
+
+    const float evalDist = max(length(surf.position - evalPt), DTAL_MIN_DISTANCE);
+    const float cosEmit = saturate(h / evalDist);
+    if (!(cosEmit > 0.0))
+    {
+        return (float3)0.0;
+    }
+    const float emitSpot = (coneCosOuter > 0.0)
+        ? getSpotFactor(cosEmit, coneCosInner, coneCosOuter)
+        : sqrt(cosEmit);
+    if (!(emitSpot > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    float emissScale = max(meanEmiss, 0.0);
+    if (textureIndex != 0u && !(emissScale > 1e-5))
+    {
+        emissScale = getTextureSampleLod(textureIndex, float2(0.5, 0.5), 4.0).b;
+    }
+    if (!(emissScale > 0.0))
+    {
+        return (float3)0.0;
+    }
+
+    return q2EvalRepPointAreaCore(
+        surf, evalPt, unitN, l, dCenter, evalDist, cosEmit, area,
+        color, emissScale, emitSpot, oneOverPdf);
+}
+
 float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
+                                  const float encodedNormalSpread,
                                   const uint effectiveSeed, const uint sampleOrd,
                                   const float lightPdf, const float oneOverPdf,
                                   out bool outHandled, out float outRepDist)
@@ -671,6 +837,107 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
     if (g.projector > 0.5 || g.memberCount == 0u || !(g.reach > 0.0))
     {
         return (float3)0.0;
+    }
+
+    const float dGroup = length(surf.position - g.center);
+    if (dGroup > g.reach + g.boundsRadius)
+    {
+        outHandled = true;
+        outRepDist = dGroup;
+        return (float3)0.0;
+    }
+
+    const float groupSpan = max(2.0 * g.boundsRadius, 0.25);
+    const bool useFastLod = (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS) ||
+                            (dGroup > Q2_LTC_NEAR_SPAN_MULT * groupSpan);
+    const uint textureIndex = asuint(g.textureIndex);
+    if (useFastLod)
+    {
+        const float normalSpread = isfinite(encodedNormalSpread) ? saturate(encodedNormalSpread) : 1.0;
+        if (normalSpread < 0.25 && dot(g.normal, g.normal) > 1e-6 &&
+            dGroup > 1.5 * groupSpan &&
+            (textureIndex == 0u || g.meanEmiss > 1e-5))
+        {
+            const float diskRadius =
+                clamp(sqrt(max(g.area, 1e-6) / M_PI), DTAL_MIN_DISTANCE, max(g.boundsRadius, DTAL_MIN_DISTANCE));
+            outHandled = true;
+            return q2EvalRepPointDiskSpecular(
+                surf, g.center, g.normal, diskRadius, g.area, g.color,
+                g.meanEmiss, textureIndex, g.coneCosInner, g.coneCosOuter,
+                oneOverPdf, outRepDist);
+        }
+
+        const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
+        const int column = aliasColumn(memberU, (int)g.memberCount);
+        const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
+        const uint chosen = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
+                                        columnMember.aliasIndex);
+        if (chosen >= g.memberCount)
+        {
+            return (float3)0.0;
+        }
+
+        const ShDtalMember m0 = dtalMembers[g.memberBase + chosen];
+        outHandled = true;
+        outRepDist = max(length(surf.position - m0.C), DTAL_MIN_DISTANCE);
+        const int numVerts = clamp((int)m0.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+        const float nLenSq = dot(m0.normal, m0.normal);
+        if (numVerts < 3 || !(nLenSq > 1e-12))
+        {
+            return (float3)0.0;
+        }
+
+        const float3 unitN = m0.normal * rsqrt(nLenSq);
+        const float3 uAxisRaw = m0.A - unitN * dot(m0.A, unitN);
+        const float uLenSq = dot(uAxisRaw, uAxisRaw);
+        const float3 uAxis = (uLenSq > 1e-10) ? (uAxisRaw * rsqrt(uLenSq)) : getColumn(getONB(unitN), 0);
+        const float3 vAxis = normalize(cross(unitN, uAxis));
+
+        float3 planeOrigin = (float3)0.0;
+        float2 centerUv = (float2)0.0;
+        float uMin = 0.0;
+        float uMax = 0.0;
+        float vMin = 0.0;
+        float vMax = 0.0;
+        for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+        {
+            if (i >= numVerts)
+            {
+                break;
+            }
+            const float2 uv = m0.uv[i];
+            centerUv += uv;
+            const float3 wp = m0.C + m0.A * uv.x + m0.B * uv.y;
+            if (i == 0)
+            {
+                planeOrigin = wp;
+            }
+            else
+            {
+                const float3 d = wp - planeOrigin;
+                const float ku = dot(d, uAxis);
+                const float kv = dot(d, vAxis);
+                uMin = min(uMin, ku);
+                uMax = max(uMax, ku);
+                vMin = min(vMin, kv);
+                vMax = max(vMax, kv);
+            }
+        }
+        centerUv /= max((float)numVerts, 1.0);
+        const float3 boxCenter = planeOrigin + uAxis * (0.5 * (uMin + uMax)) + vAxis * (0.5 * (vMin + vMax));
+        const float halfU = max(0.5 * (uMax - uMin), 0.01);
+        const float halfV = max(0.5 * (vMax - vMin), 0.01);
+        const float boxDist = length(surf.position - boxCenter);
+        if (boxDist > g.reach + sqrt(halfU * halfU + halfV * halfV))
+        {
+            outRepDist = max(boxDist, DTAL_MIN_DISTANCE);
+            return (float3)0.0;
+        }
+        const float invPdf = 1.0 / max(lightPdf * max(m0.marginalProb, 1e-6), 1e-9);
+        return q2EvalRepPointRectSpecular(
+            surf, boxCenter, unitN, uAxis, vAxis, halfU, halfV, m0.area,
+            g.color, g.meanEmiss, textureIndex, centerUv,
+            g.coneCosInner, g.coneCosOuter, invPdf, outRepDist);
     }
 
     const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
@@ -684,7 +951,6 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
     }
 
     const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, max(dot(surf.normal, surf.toViewerDir), 0.0));
-    const uint textureIndex = asuint(g.textureIndex);
     const ShDtalMember m0 = dtalMembers[g.memberBase + chosen];
 
     // Sum LTC over all coplanar members within reach so a strip fixture produces zero member-choice
@@ -778,11 +1044,46 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
     }
     if (lt == LIGHT_TYPE_TEXTURED_AREA)
     {
-        const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
-        if (tal.projector > 0.5)
+        if (encoded.projector > 0.5)
         {
             return false;
         }
+        float3 unitN, uAxis, vAxis, boxCenter;
+        float halfU, halfV;
+        const bool hasObb = q2DecodeTexturedAreaLocalObb(
+            encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV);
+        const float panelSpan = 2.0 * max(halfU, halfV);
+        const float dCenter = length(surf.position - boxCenter);
+        if (hasObb && (surf.roughness > Q2_LTC_GLOSSY_MAX_ROUGHNESS ||
+                       dCenter > Q2_LTC_NEAR_SPAN_MULT * max(panelSpan, 0.25)))
+        {
+            const uint textureIndex = asuint(encoded.data_0.w);
+            const float meanEmiss = encoded.data_1.w;
+            float2 fallbackUv = (float2)0.0;
+            if (textureIndex != 0u && !(meanEmiss > 1e-5))
+            {
+                const int numVerts = clamp((int)encoded.data_2.w, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+                if (numVerts > 0)
+                {
+                    const TexturedAreaLight talUv = decodeAsTexturedAreaLight(encoded);
+                    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+                    {
+                        if (i >= numVerts)
+                        {
+                            break;
+                        }
+                        fallbackUv += talUv.uvVerts[i];
+                    }
+                    fallbackUv /= (float)numVerts;
+                }
+            }
+            outSpecular = q2EvalRepPointRectSpecular(
+                surf, boxCenter, unitN, uAxis, vAxis, halfU, halfV, encoded.data_7.w,
+                encoded.color, meanEmiss, textureIndex, fallbackUv,
+                encoded.coneCosInner, encoded.coneCosOuter, oneOverPdf, outRepDist);
+            return true;
+        }
+        const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
         const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, max(dot(surf.normal, surf.toViewerDir), 0.0));
         outSpecular = q2EvalPolygonLtcRadiance(
             surf, tal.A, tal.B, tal.C, tal.normal, tal.area, tal.uvVerts, tal.numVerts,
@@ -794,8 +1095,8 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
     {
         bool handled = false;
         outSpecular = q2EvalDtalGroupLtcSpecular(
-            surf, decodeAsDtalGroupLight(encoded), effectiveSeed, sampleOrd,
-            lightPdf, oneOverPdf, handled, outRepDist);
+            surf, decodeAsDtalGroupLight(encoded), encoded.data_7.w,
+            effectiveSeed, sampleOrd, lightPdf, oneOverPdf, handled, outRepDist);
         return handled;
     }
     return false;

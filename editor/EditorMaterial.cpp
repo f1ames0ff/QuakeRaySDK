@@ -1294,6 +1294,76 @@ void FinalizeEditorGlowExtents(int minX, int minY, int maxX, int maxY, uint32_t 
     }
 }
 
+namespace
+{
+
+bool ResolveGlowUniformityBox(const EditorMaterialEmission &em, uint32_t width, uint32_t height,
+                              int &x0, int &y0, int &x1, int &y1)
+{
+    x0 = 0;
+    y0 = 0;
+    x1 = int(width) - 1;
+    y1 = int(height) - 1;
+    if (!em.hasGlow)
+    {
+        return em.mean > 1e-6f;
+    }
+    x0 = std::clamp(int(std::lround(em.glowUvMin[0] * float(width))), 0, int(width) - 1);
+    y0 = std::clamp(int(std::lround(em.glowUvMin[1] * float(height))), 0, int(height) - 1);
+    x1 = std::clamp(int(std::lround(em.glowUvMax[0] * float(width))) - 1, 0, int(width) - 1);
+    y1 = std::clamp(int(std::lround(em.glowUvMax[1] * float(height))) - 1, 0, int(height) - 1);
+    return x1 >= x0 && y1 >= y0;
+}
+
+} // namespace
+
+void FinalizeEditorGlowUniformity(const uint8_t *rmeRgba, uint32_t width, uint32_t height,
+                                  EditorMaterialEmission &out)
+{
+    if (out.uniform)
+    {
+        out.glowUniform = true;
+        return;
+    }
+    out.glowUniform = false;
+    if (!out.valid || rmeRgba == nullptr || width == 0u || height == 0u)
+    {
+        return;
+    }
+
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    if (!ResolveGlowUniformityBox(out, width, height, x0, y0, x1, y1))
+    {
+        return;
+    }
+
+    size_t activeInBox = 0;
+    size_t boxCount = 0;
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (int y = y0; y <= y1; y++)
+    {
+        const size_t rowBase = size_t(y) * size_t(width);
+        for (int x = x0; x <= x1; x++)
+        {
+            const float e = float(rmeRgba[(rowBase + size_t(x)) * 4u + 2u]) / 255.0f;
+            activeInBox += (e > kEditorGlowThreshold) ? 1u : 0u;
+            sum += double(e);
+            sumSq += double(e) * double(e);
+            boxCount++;
+        }
+    }
+
+    const double boxMean = boxCount > 0u ? (sum / double(boxCount)) : 0.0;
+    const double variance = boxCount > 0u ? (sumSq / double(boxCount) - boxMean * boxMean) : 0.0;
+    out.glowUniform =
+        boxCount > 0u && boxMean > 1e-4 && float(activeInBox) >= 0.90f * float(boxCount) &&
+        std::sqrt(std::max(variance, 0.0)) <= 0.15 * boxMean;
+}
+
 bool HasEditorSubsurface(const EditorMaterialParams &material)
 {
     const bool blockedType = material.type == EditorMaterialType::Glass ||
@@ -2498,6 +2568,7 @@ EditorMaterialEmission BuildBakeEmissionSummary(bool valid, bool uniformEmissive
     {
         emissionInfo.hasGlow = false;
         emissionInfo.glowMean = emissionInfo.mean;
+        emissionInfo.glowUniform = true;
     }
     else
     {
@@ -3184,8 +3255,9 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
     const bool emissionValid = IsBakeEmissionValid(
         key.enabled && params.emissiveEnabled, HasBakeEmissiveSource(ctx, hasColorEmission),
         emissAccum.meanBase);
-    const EditorMaterialEmission emissionInfo = BuildBakeEmissionSummary(
+    EditorMaterialEmission emissionInfo = BuildBakeEmissionSummary(
         emissionValid, ctx.uniformEmissive, pixels, ctx.targetWidth, ctx.targetHeight, emissAccum);
+    FinalizeEditorGlowUniformity(rmeData.data(), ctx.targetWidth, ctx.targetHeight, emissionInfo);
 
     m_entries.push_back(Entry{ key, material, emissionInfo, true });
     return material;

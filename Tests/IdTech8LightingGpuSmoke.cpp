@@ -5019,6 +5019,116 @@ bool VerifyScenario18IndirectMetrics(const RoiStats &indStats, const TemporalDif
                    "Scenario 18 indirect emissive bounce smooth without bubble pops");
 }
 
+bool UploadScenario18AutoReachDtalGroup(QrInstance instance, float wallY, float dist, float span)
+{
+    const float halfSpan = 0.5f * span;
+    const float lightY = wallY - dist;
+    const float cx = -0.8f;
+    const float cz = 1.5f;
+    const float p0[3] = { cx + halfSpan, lightY, cz - halfSpan };
+    const float p1[3] = { cx - halfSpan, lightY, cz - halfSpan };
+    const float p3[3] = { cx + halfSpan, lightY, cz + halfSpan };
+    const float normal[3] = { 0.0f, 1.0f, 0.0f };
+    const QrDtalMemberUpload member = MakeScenario18DtalMember(p0, p1, p3, normal, 1.0f, 1.0f, 0u);
+
+    QrDtalGroupUploadInfo g = {};
+    g.uniqueID = 18099ull;
+    g.color = { { 12.0f, 11.0f, 9.5f } };
+    g.center = { { cx, lightY, cz } };
+    g.normal = { { 0.0f, 1.0f, 0.0f } };
+    g.boundsMin = { { cx - halfSpan, lightY - 0.01f, cz - halfSpan } };
+    g.boundsMax = { { cx + halfSpan, lightY + 0.01f, cz + halfSpan } };
+    g.material = QR_NO_MATERIAL;
+    g.area = member.area;
+    g.meanEmiss = 1.0f;
+    g.reach = 0.0f; // Exercise auto-reach estimation & LightManager DTAL sync.
+    const float lum = 0.2126f * 12.0f + 0.7152f * 11.0f + 0.0722f * 9.5f;
+    g.estimatedPower = g.area * lum;
+    g.boundsRadius = halfSpan * std::sqrt(2.0f);
+    g.memberBase = 0u;
+    g.memberCount = 1u;
+
+    QrDtalGroupUploadBatch batch = {};
+    batch.groupCount = 1u;
+    batch.pGroups = &g;
+    batch.memberCount = 1u;
+    batch.pMembers = &member;
+    return CheckQr(qrUploadDtalGroups(instance, &batch), "upload scenario 18f auto-reach DTAL group");
+}
+
+bool CheckScenario18AutoReachAndLtcLod(SmokeHarness &h)
+{
+    constexpr float kWallY = 6.8f;
+    constexpr float kSpan = 0.7f; // boundsRadius=0.495m, groupSpan=0.99m, 3*span=2.97m.
+    const float eye[3] = { -0.8f, 3.0f, 1.5f };
+    const float panelPts[4][3] = {
+        { -2.4f, kWallY, 0.3f },
+        {  0.8f, kWallY, 0.3f },
+        {  0.8f, kWallY, 2.9f },
+        { -2.4f, kWallY, 2.9f },
+    };
+    const float panelNorm[3] = { 0.0f, -1.0f, 0.0f };
+
+    auto captureCase = [&](float dist, float roughness, float fixedAlbedo,
+                           uint32_t debugFlags, Rgba16fImage &outImg) -> bool {
+        QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+        illum.fixedAlbedo = fixedAlbedo;
+        h.SetDebugDrawFlags(debugFlags);
+        auto upload = [&](uint32_t) -> bool {
+            return UploadScenario18AutoReachDtalGroup(h.Instance(), kWallY, dist, kSpan) &&
+                   UploadRoughDielectricPanel(h.Instance(), h.WhiteMat(), 0x4000000000018099ull,
+                                              panelPts, panelNorm, roughness);
+        };
+        const bool ok = h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, upload, outImg);
+        h.SetDebugDrawFlags(0u);
+        return ok;
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage imgTex, imgGrey, specR44, specR46, specNear, specFar;
+    const bool ok =
+        captureCase(2.4f, 0.44f, 0.0f, 0u, imgTex) &&
+        captureCase(2.4f, 0.44f, 1.0f, 0u, imgGrey) &&
+        captureCase(2.4f, 0.44f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specR44) &&
+        captureCase(2.4f, 0.46f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specR46) &&
+        captureCase(2.8f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specNear) &&
+        captureCase(3.1f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specFar);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sTex = AnalyzeRoi(imgTex, 280u, 150u, 360u, 210u);
+    const RoiStats sGrey = AnalyzeRoi(imgGrey, 280u, 150u, 360u, 210u);
+    const RoiStats sR44 = AnalyzeRoi(specR44, 295u, 160u, 345u, 200u);
+    const RoiStats sR46 = AnalyzeRoi(specR46, 295u, 160u, 345u, 200u);
+    const RoiStats sNear = AnalyzeRoi(specNear, 295u, 160u, 345u, 200u);
+    const RoiStats sFar = AnalyzeRoi(specFar, 295u, 160u, 345u, 200u);
+    const double rRatio = sR46.meanLum / std::max(sR44.meanLum, 1e-6);
+    const double dRatio = sFar.meanLum / std::max(sNear.meanLum, 1e-6);
+
+    std::printf(
+        "Scenario 18f (AutoReach reach=0 + LTC-LOD): tex=%.4f grey=%.4f | "
+        "spec r0.44=%.4f r0.46=%.4f (ratio=%.2fx) | spec d2.8=%.4f d3.1=%.4f (ratio=%.2fx)\n",
+        sTex.meanLum, sGrey.meanLum, sR44.meanLum, sR46.meanLum, rRatio,
+        sNear.meanLum, sFar.meanLum, dRatio);
+
+    return Require(sTex.nonFiniteCount == 0u && sTex.meanLum > 0.02,
+                   "Scenario 18f auto-reach DTAL group lights textured view cleanly") &&
+           Require(sGrey.nonFiniteCount == 0u && sGrey.meanLum > 0.02,
+                   "Scenario 18f auto-reach DTAL group lights grey view cleanly") &&
+           Require(sR44.nonFiniteCount == 0u && sR46.nonFiniteCount == 0u &&
+                       sNear.nonFiniteCount == 0u && sFar.nonFiniteCount == 0u &&
+                       sR44.meanLum > 1e-3 && sR46.meanLum > 1e-3 &&
+                       sNear.meanLum > 1e-3 && sFar.meanLum > 1e-3,
+                   "Scenario 18f LTC and rep-point LOD paths produce finite non-black specular") &&
+           Require(rRatio >= 0.85 && rRatio <= 1.20,
+                   "Scenario 18f LTC->rep-point roughness seam stays continuous") &&
+           Require(dRatio >= 0.80 && dRatio <= 1.30,
+                   "Scenario 18f LTC->rep-point distance seam stays continuous");
+}
+
 bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -5072,6 +5182,7 @@ bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
            VerifyScenario18IndirectMetrics(indStats, indDiff) &&
            CheckScenario18PureEmissiveBounceAndRoughSpec(h, eye) &&
            CheckScenario18DarkRoomStyledLightStability(h, eye) &&
+           CheckScenario18AutoReachAndLtcLod(h) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 18 zero Vulkan/NVRHI validation errors");
 }

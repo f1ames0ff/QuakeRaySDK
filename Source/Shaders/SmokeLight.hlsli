@@ -179,23 +179,13 @@ float3 smokeLightCenter(const ShLightEncoded e, out float radius)
 
     if (e.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
-        const int numVerts = clamp(int(e.data_2.w), 0, 8);
-
-        float2 uvs[8];
-        uvs[0] = e.data_3.xy;  uvs[1] = e.data_3.zw;
-        uvs[2] = e.data_4.xy;  uvs[3] = e.data_4.zw;
-        uvs[4] = e.data_5.xy;  uvs[5] = e.data_5.zw;
-        uvs[6] = e.data_6.xy;  uvs[7] = e.data_6.zw;
-
-        float2 uvCenter = (float2)0.0;
-        for (int i = 0; i < numVerts; i++)
-        {
-            uvCenter += uvs[i];
-        }
-        uvCenter /= max(float(numVerts), 1.0);
-
-        radius = max(0.025, 0.5 * (length(e.data_0.xyz) + length(e.data_1.xyz)));
-        return e.data_2.xyz + e.data_0.xyz * uvCenter.x + e.data_1.xyz * uvCenter.y;
+        float3 center;
+        float3 unitN;
+        float area;
+        float meanEmiss;
+        float2 midUv;
+        decodeTexturedAreaDiskProxy(e, center, unitN, area, radius, meanEmiss, midUv);
+        return center;
     }
 
     if (e.lightType == LIGHT_TYPE_DTAL_GROUP)
@@ -343,7 +333,7 @@ float3 smokeDirectLightAtEx(const float3 worldPos, const uint cluster, const flo
     {
         const float2 memberRnd = float2(smokeHash(float3(seed, 11.3, 13.7)), smokeHash(float3(seed, 17.9, 23.1)));
         float memberPdf = 1.0;
-        const LightSample lightSample = sampleLightNee(lightSources[bestLight], worldPos, rnd, memberRnd, memberPdf);
+        const LightSample lightSample = sampleLightNeeSecondary(lightSources[bestLight], worldPos, rnd, memberRnd, memberPdf);
         const float dw = memberPdf > 1e-6 ? (lightSample.dw / memberPdf) : 0.0;
 
         if (dw > 0.0)

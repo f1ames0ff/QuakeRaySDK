@@ -63,7 +63,7 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
     const float2 pointRnd = rnd16_2(seed, salt + 3u);
     const float2 memberRnd = float2(rnd24(seed, salt + 4u), rnd24(seed, salt + 5u));
     float memberPdf = 1.0;
-    LightSample light = sampleLightNee(lightSources[lightIndex], hit.position, pointRnd, memberRnd, memberPdf);
+    LightSample light = sampleLightNeeSecondary(lightSources[lightIndex], hit.position, pointRnd, memberRnd, memberPdf);
 
     const uint lightType = lightSources[lightIndex].lightType;
     if (lightType == LIGHT_TYPE_SPHERE || lightType == LIGHT_TYPE_SPOT)

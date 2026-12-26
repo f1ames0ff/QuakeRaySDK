@@ -61,7 +61,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const int gridCell = q2GetLightGridCell(surf.position);
-    if (q2RestirShouldUseAdaptiveNee(gridCell))
+    if (q2RestirShouldUseAdaptiveNee(gridCell, surf.cluster))
     {
         q2RestirStoreIntermediate(
             pix, q2RestirMakeEmpty(),

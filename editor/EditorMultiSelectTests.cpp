@@ -438,13 +438,41 @@ QrResult QRCONV qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadIn
     return QR_SUCCESS;
 }
 
+struct RecordedDtalUploadState
+{
+    uint32_t groupUploadCalls = 0;
+    uint32_t lastGroupCount = 0;
+    uint32_t lastMemberCount = 0;
+    const QrDtalMemberUpload *lastMembersPtr = nullptr;
+    uint32_t areaUploadCalls = 0;
+    uint32_t lastAreaCount = 0;
+    const QrTexturedAreaLightUploadInfo *lastAreaPtr = nullptr;
+};
+
+RecordedDtalUploadState g_recordedDtalUploads;
+
 QrResult QRCONV qrUploadTexturedAreaLights(QrInstance qrInstance,
                                            const QrTexturedAreaLightUploadInfo *pUploadInfos,
                                            uint32_t count)
 {
     (void)qrInstance;
-    (void)pUploadInfos;
-    (void)count;
+    g_recordedDtalUploads.areaUploadCalls++;
+    g_recordedDtalUploads.lastAreaCount = count;
+    g_recordedDtalUploads.lastAreaPtr = pUploadInfos;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadDtalGroups(QrInstance qrInstance,
+                                   const QrDtalGroupUploadBatch *pUploadInfo)
+{
+    (void)qrInstance;
+    g_recordedDtalUploads.groupUploadCalls++;
+    if (pUploadInfo != nullptr)
+    {
+        g_recordedDtalUploads.lastGroupCount = pUploadInfo->groupCount;
+        g_recordedDtalUploads.lastMemberCount = pUploadInfo->memberCount;
+        g_recordedDtalUploads.lastMembersPtr = pUploadInfo->pMembers;
+    }
     return QR_SUCCESS;
 }
 
@@ -17153,9 +17181,10 @@ bool CheckUniformMaskTransition(EditorSceneRuntime &rt, EditorMaterialBakes &bak
     EditorDtalBuildResult dtal;
     BuildEditorSceneEmissiveLights(rt.scene, rt.materials, rt.settings, maskedLookup, dtal);
     if (!Check(maskedMat != QR_NO_MATERIAL && maskedEm.valid && !maskedEm.uniform &&
-                   !dtal.emissiveLights.empty() &&
-                   dtal.emissiveLights[0].info.material == maskedMat,
-               "adding a mask block must switch to masked material and masked DTAL"))
+                   maskedEm.hasGlow && maskedEm.glowUniform && !dtal.emissiveLights.empty() &&
+                   dtal.emissiveLights[0].info.material == QR_NO_MATERIAL &&
+                   Near(dtal.emissiveLights[0].info.meanEmiss, maskedEm.glowMean, 1e-4f),
+               "adding a uniform mask block must switch to masked material and unbind uniform DTAL"))
     {
         return false;
     }
@@ -20241,6 +20270,358 @@ bool TestConfigureEntityEffectsWatchPathsLoadsAndClears()
     return loadedOk && clearedOk;
 }
 
+bool TestFinalizeEditorGlowUniformity()
+{
+    const uint32_t w = 8u;
+    const uint32_t h = 8u;
+    std::vector<uint8_t> rme(size_t(w) * size_t(h) * 4u, 0u);
+
+    EditorMaterialEmission uniformEm;
+    uniformEm.valid = true;
+    uniformEm.uniform = true;
+    FinalizeEditorGlowUniformity(rme.data(), w, h, uniformEm);
+    if (!Check(uniformEm.glowUniform, "uniform emission must set glowUniform=true"))
+    {
+        return false;
+    }
+
+    for (uint32_t y = 2u; y <= 5u; y++)
+    {
+        for (uint32_t x = 2u; x <= 5u; x++)
+        {
+            rme[(size_t(y) * w + x) * 4u + 2u] = 200u;
+        }
+    }
+    EditorMaterialEmission solidBox;
+    solidBox.valid = true;
+    solidBox.mean = (16.0f / 64.0f) * (200.0f / 255.0f);
+    solidBox.meanBase = solidBox.mean;
+    FinalizeEditorGlowExtents(2, 2, 5, 5, w, h, solidBox);
+    FinalizeEditorGlowUniformity(rme.data(), w, h, solidBox);
+    if (!Check(solidBox.hasGlow && solidBox.glowUniform,
+               "solid glow box must set glowUniform=true"))
+    {
+        return false;
+    }
+
+    for (uint32_t y = 2u; y <= 3u; y++)
+    {
+        for (uint32_t x = 2u; x <= 5u; x++)
+        {
+            rme[(size_t(y) * w + x) * 4u + 2u] = 0u;
+        }
+    }
+    EditorMaterialEmission sparseBox = solidBox;
+    FinalizeEditorGlowUniformity(rme.data(), w, h, sparseBox);
+    if (!Check(!sparseBox.glowUniform, "sparse glow box must keep glowUniform=false"))
+    {
+        return false;
+    }
+
+    for (uint32_t y = 2u; y <= 5u; y++)
+    {
+        for (uint32_t x = 2u; x <= 5u; x++)
+        {
+            rme[(size_t(y) * w + x) * 4u + 2u] = ((x + y) % 2u == 0u) ? 40u : 240u;
+        }
+    }
+    EditorMaterialEmission noisyBox = solidBox;
+    FinalizeEditorGlowUniformity(rme.data(), w, h, noisyBox);
+    if (!Check(!noisyBox.glowUniform, "high-variance glow box must keep glowUniform=false"))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> fullRme(size_t(w) * size_t(h) * 4u, 0u);
+    for (size_t p = 0; p < size_t(w) * size_t(h); p++)
+    {
+        fullRme[p * 4u + 2u] = 180u;
+    }
+    EditorMaterialEmission fullUniform;
+    fullUniform.valid = true;
+    fullUniform.mean = 180.0f / 255.0f;
+    fullUniform.meanBase = fullUniform.mean;
+    FinalizeEditorGlowExtents(0, 0, int(w) - 1, int(h) - 1, w, h, fullUniform);
+    FinalizeEditorGlowUniformity(fullRme.data(), w, h, fullUniform);
+    return Check(!fullUniform.hasGlow && fullUniform.glowUniform,
+                 "full uniform non-flagged RME must set glowUniform=true");
+}
+
+bool TestUniformGlowUnbindingAndEnergyPreservation()
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+    std::vector<EditorSurfaceFace> faces;
+    AppendGlowParityQuad({ 0.0f, 0.0f, 20.0f, 20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f }, verts,
+                         indices, faces);
+
+    EditorScene scene;
+    EditorSurface surf;
+    surf.textureName = "textures/uniform_glow_test";
+    surf.faces = faces;
+    scene.surfaces.push_back(std::move(surf));
+
+    EditorMaterialTable mats;
+    const int32_t matIdx = mats.Ensure("textures/uniform_glow_test");
+    EditorMaterialParams &params = mats.At(size_t(matIdx));
+    params.enabled = true;
+    params.luma = true;
+    params.lightBrightness = 2.0f;
+
+    EditorRenderSettings settings;
+    settings.truelight = 1.0f;
+    settings.modelLights = true;
+    settings.dtalModelBudget = 32;
+    settings.dtalModelMaxPolys = 8;
+
+    EditorMaterialEmission uniformEm;
+    uniformEm.valid = true;
+    uniformEm.hasGlow = true;
+    uniformEm.glowUniform = true;
+    uniformEm.glowUvMin[0] = 0.25f;
+    uniformEm.glowUvMin[1] = 0.25f;
+    uniformEm.glowUvMax[0] = 0.75f;
+    uniformEm.glowUvMax[1] = 0.75f;
+    uniformEm.glowMean = 0.8f;
+    uniformEm.mean = 0.2f;
+    uniformEm.meanBase = 0.2f;
+    uniformEm.color[0] = 1.0f;
+    uniformEm.color[1] = 0.5f;
+    uniformEm.color[2] = 0.25f;
+
+    EditorMaterialEmission heteroEm = uniformEm;
+    heteroEm.glowUniform = false;
+
+    const QrMaterial kFakeMat = QrMaterial(77);
+    auto runStatic = [&](const EditorMaterialEmission &em, bool projector, bool shafts,
+                         EditorDtalBuildResult &out) {
+        params.lightProjector = projector;
+        params.lightShafts = shafts;
+        EditorDtalMaterialLookup lookup;
+        lookup.surfaceMaterial = [kFakeMat](const EditorSurface &, const EditorMaterialParams &) {
+            return kFakeMat;
+        };
+        lookup.materialEmission = [em](QrMaterial) { return em; };
+        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
+    };
+
+    EditorDtalBuildResult unbindRes;
+    EditorDtalBuildResult heteroRes;
+    EditorDtalBuildResult projRes;
+    EditorDtalBuildResult shaftRes;
+    runStatic(uniformEm, false, false, unbindRes);
+    runStatic(heteroEm, false, false, heteroRes);
+    runStatic(uniformEm, true, false, projRes);
+    runStatic(uniformEm, false, true, shaftRes);
+
+    if (!Check(unbindRes.emissiveLights.size() == 1u &&
+                   unbindRes.emissiveLights[0].info.material == QR_NO_MATERIAL &&
+                   Near(unbindRes.emissiveLights[0].info.meanEmiss, uniformEm.glowMean, 1e-5f),
+               "uniform glow box must unbind material to QR_NO_MATERIAL and keep glowMean"))
+    {
+        return false;
+    }
+    const auto energy = [](const EditorEmissiveLight &l) {
+        const float *c = l.info.color.data;
+        return l.info.area * l.info.meanEmiss * (c[0] + c[1] + c[2]);
+    };
+    if (!Check(heteroRes.emissiveLights.size() == 1u &&
+                   heteroRes.emissiveLights[0].info.material == kFakeMat &&
+                   Near(energy(unbindRes.emissiveLights[0]), energy(heteroRes.emissiveLights[0]),
+                        1e-3f),
+               "heterogeneous mask must keep material and match uniform glow energy"))
+    {
+        return false;
+    }
+    if (!Check(projRes.emissiveLights.size() == 1u &&
+                   projRes.emissiveLights[0].info.material == kFakeMat &&
+                   shaftRes.emissiveLights.size() == 1u &&
+                   shaftRes.emissiveLights[0].info.material == kFakeMat,
+               "projectors and light-shaft lights must keep their material handle"))
+    {
+        return false;
+    }
+
+    params.lightProjector = false;
+    params.lightShafts = false;
+    int32_t budget = 32;
+    uint64_t nextId = kEditorFirstEmissiveLightUniqueID;
+    EditorDynamicMeshDtalRequest req;
+    req.settings = &settings;
+    req.params = &params;
+    req.lightMaterial = kFakeMat;
+    req.emission = uniformEm;
+    req.vertices = &verts;
+    req.indices = &indices;
+    req.budgetRemaining = &budget;
+    req.nextUniqueId = &nextId;
+    std::vector<EditorEmissiveLight> dynOut;
+    BuildEditorDynamicMeshAreaLights(req, dynOut);
+    return Check(!dynOut.empty() && dynOut[0].info.material == QR_NO_MATERIAL &&
+                     Near(dynOut[0].info.meanEmiss, uniformEm.glowMean, 1e-5f),
+                 "dynamic mesh DTAL must unbind uniform glow material while keeping glowMean");
+}
+
+EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, float cyUnits,
+                                              float colorR, float meanEmiss, float projector)
+{
+    EditorEmissiveLight entry = {};
+    entry.info.uniqueID = uniqueID;
+    entry.info.color = { colorR, colorR * 0.5f, colorR * 0.25f };
+    entry.info.A = { 20.0f, 0.0f, 0.0f };
+    entry.info.B = { 0.0f, 20.0f, 0.0f };
+    entry.info.C = { cxUnits, cyUnits, 40.0f };
+    entry.info.normal = { 0.0f, 0.0f, 1.0f };
+    entry.info.numVerts = 4;
+    entry.info.uvVerts[0] = { 0.0f, 0.0f };
+    entry.info.uvVerts[1] = { 1.0f, 0.0f };
+    entry.info.uvVerts[2] = { 1.0f, 1.0f };
+    entry.info.uvVerts[3] = { 0.0f, 1.0f };
+    entry.info.area = 400.0f;
+    entry.info.meanEmiss = meanEmiss;
+    entry.info.material = QR_NO_MATERIAL;
+    entry.info.projector = projector;
+    return entry;
+}
+
+bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
+{
+    EditorScene scene;
+    EditorMaterialTable mats;
+    std::vector<EditorEmissiveLight> lights;
+    uint64_t expectedMinId = kEditorFirstEmissiveLightUniqueID + 100u;
+    for (int i = 0; i < 12; i++)
+    {
+        const float cx = float(i % 4) * 16.0f;
+        const float cy = float(i / 4) * 16.0f;
+        // Alternate (color, meanEmiss) pairs that share identical effective radiance (4.0).
+        const float meanEmiss = (i % 2 == 0) ? 0.5f : 1.0f;
+        const float colorR = 4.0f / meanEmiss;
+        lights.push_back(
+            MakeUnitQuadEmissiveLight(expectedMinId + uint64_t(i), cx, cy, colorR, meanEmiss, 0.0f));
+    }
+    lights.push_back(MakeUnitQuadEmissiveLight(expectedMinId + 50u, 600.0f, 0.0f, 4.0f, 1.0f, 0.0f));
+    lights.push_back(MakeUnitQuadEmissiveLight(expectedMinId + 51u, 0.0f, 0.0f, 4.0f, 1.0f, 1.0f));
+
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, lights, 64, batch);
+    if (!Check(batch.groups.size() == 1u && batch.members.size() == 12u &&
+                   batch.singletons.size() == 2u && batch.animatedIndices.empty(),
+               "12 nearby compatible lights must pack into 1 group, distant+projector stay singletons"))
+    {
+        return false;
+    }
+
+    const QrDtalGroupUploadInfo &grp = batch.groups[0];
+    if (!Check(grp.memberCount == 12u && grp.uniqueID == expectedMinId &&
+                   Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 3.5f,
+               "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=3.5m"))
+    {
+        return false;
+    }
+
+    float probSum = 0.0f;
+    for (uint32_t i = 0; i < grp.memberCount; i++)
+    {
+        const QrDtalMemberUpload &m = batch.members[grp.memberBase + i];
+        probSum += m.marginalProb;
+        if (!Check(m.prob >= 0.0f && m.prob <= 1.0f && m.aliasIndex < grp.memberCount,
+                   "DTAL alias entry must have 0<=prob<=1 and aliasIndex<memberCount"))
+        {
+            return false;
+        }
+    }
+    if (!Check(Near(probSum, 1.0f, 1e-4f), "DTAL marginalProb values must sum to 1"))
+    {
+        return false;
+    }
+
+    g_recordedDtalUploads = {};
+    EditorSceneRuntime rt;
+    rt.settings.dtalMaxGroups = 64;
+    rt.emissiveLights = lights;
+    const auto fakeInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1));
+    if (rt.UploadEmissiveLights(fakeInstance, 0.0f) != QR_SUCCESS)
+    {
+        return false;
+    }
+    const QrDtalMemberUpload *firstMembers = g_recordedDtalUploads.lastMembersPtr;
+    const QrTexturedAreaLightUploadInfo *firstArea = g_recordedDtalUploads.lastAreaPtr;
+    if (rt.UploadEmissiveLights(fakeInstance, 1.0f) != QR_SUCCESS)
+    {
+        return false;
+    }
+    if (!Check(g_recordedDtalUploads.groupUploadCalls == 2u &&
+                   g_recordedDtalUploads.lastMembersPtr == firstMembers &&
+                   g_recordedDtalUploads.lastAreaPtr == firstArea &&
+                   g_recordedDtalUploads.lastAreaCount == 2u,
+               "cached UploadEmissiveLights must reuse identical group and singleton buffers"))
+    {
+        return false;
+    }
+
+    rt.settings.dtalMaxGroups = 0;
+    if (rt.UploadEmissiveLights(fakeInstance, 2.0f) != QR_SUCCESS)
+    {
+        return false;
+    }
+    return Check(g_recordedDtalUploads.groupUploadCalls == 2u &&
+                     g_recordedDtalUploads.lastAreaCount == 14u,
+                 "changing dtalMaxGroups to 0 must invalidate cache and upload all as singletons");
+}
+
+bool TestEditorSurfaceHasAnimatedTcMods()
+{
+    EditorMaterialTable mats;
+    EditorScene scene;
+    EditorTexture tex;
+    tex.name = "textures/tcmod_test";
+    tex.baseStageIndex = 0;
+    EditorOverlayStage baseStage;
+    tex.shaderStages.push_back(baseStage);
+    EditorOverlayStage fxStage;
+    tex.shaderStages.push_back(fxStage);
+    scene.textures.push_back(tex);
+
+    EditorSurface surf;
+    surf.texture = 0;
+    surf.textureName = "textures/tcmod_test";
+    scene.surfaces.push_back(surf);
+
+    if (!Check(!EditorSurfaceHasAnimatedTcMods(scene, mats, 0u),
+               "surface with no tcMods must return false"))
+    {
+        return false;
+    }
+
+    EditorTcMod mod;
+    mod.type = EditorTcModType::Scale;
+    scene.textures[0].shaderStages[1].tcMods = { mod };
+    if (!Check(!EditorSurfaceHasAnimatedTcMods(scene, mats, 0u),
+               "Scale-only tcMod must return false"))
+    {
+        return false;
+    }
+
+    const EditorTcModType animatedTypes[] = {
+        EditorTcModType::Scroll,
+        EditorTcModType::Rotate,
+        EditorTcModType::Stretch,
+        EditorTcModType::Turb,
+    };
+    for (EditorTcModType type : animatedTypes)
+    {
+        mod.type = type;
+        scene.textures[0].shaderStages[1].tcMods = { mod };
+        if (!Check(EditorSurfaceHasAnimatedTcMods(scene, mats, 0u),
+                   "time-varying tcMod must return true"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -20373,6 +20754,10 @@ constexpr TestFn kTests[] = {
     TestUnifiedEffectsVfxModeTabsAndRouting,
     TestEntityFxPreviewCoordinateBinding,
     TestConfigureEntityEffectsWatchPathsLoadsAndClears,
+    TestFinalizeEditorGlowUniformity,
+    TestUniformGlowUnbindingAndEnergyPreservation,
+    TestBuildPreparedEditorEmissiveBatchGroupingAndAlias,
+    TestEditorSurfaceHasAnimatedTcMods,
 };
 
 } // namespace

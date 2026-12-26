@@ -359,7 +359,7 @@ namespace
         memcpy(&light.data_0[1], &memberCount, sizeof(uint32_t));
         memcpy(&light.data_0[3], &textureIndex, sizeof(uint32_t));
 
-        light.data_0[2] = (std::isfinite(info.reach) && info.reach > 0.0f) ? info.reach : 0.0f;
+        light.data_0[2] = ResolveDtalGroupReachForEncoding(info, 20.0f);
         light.data_1[0] = (std::isfinite(info.meanEmiss) && info.meanEmiss > 0.0f) ? info.meanEmiss : 0.0f;
         light.data_1[1] = (std::isfinite(info.area) && info.area > 0.0f) ? info.area : 0.0f;
         light.data_1[2] = (std::isfinite(info.estimatedPower) && info.estimatedPower > 0.0f) ? info.estimatedPower : 0.0f;
@@ -804,12 +804,7 @@ namespace
 
     float ComputeAreaLightGridPower(const float color[3], float rawArea, float rawMeanEmiss, float radius)
     {
-        const float area = SafePositiveFloat(rawArea);
-        const float effectiveArea =
-            area > 0.0f ? area : std::max(static_cast<float>(kPi) * radius * radius, 1.0e-4f);
-        const float meanEmiss = SafePositiveFloat(rawMeanEmiss);
-        const float effectiveEmiss = meanEmiss > 0.0f ? meanEmiss : 1.0f;
-        return ComputeColorLuminance(color) * effectiveArea * effectiveEmiss;
+        return ComputePlanarAreaLightPower(color, rawArea, rawMeanEmiss, radius);
     }
 
     LightGridSource MakeTexturedAreaGridSource(const QrTexturedAreaLightUploadInfo &info)
@@ -851,13 +846,13 @@ namespace
         return {
             info.uniqueID,
             { origin[0], origin[1], origin[2] },
-            EstimateNativeLightReach(power, radius),
+            EstimatePlanarAreaLightReach(power, radius, 20.0f),
             radius,
             power,
         };
     }
 
-    LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info)
+    LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info, bool &outAutoPlanarReach)
     {
         const float radius = SafePositiveFloat(info.boundsRadius);
         const float metricPower =
@@ -865,9 +860,11 @@ namespace
         const float power = metricPower > 0.0f
                                 ? metricPower
                                 : std::max(SafePositiveFloat(info.estimatedPower), 1.0e-6f);
-        const float reach = (std::isfinite(info.reach) && info.reach > 0.0f)
+        const bool hasExplicitReach = std::isfinite(info.reach) && info.reach > 0.0f;
+        const float reach = hasExplicitReach
                                 ? info.reach
-                                : EstimateNativeLightReach(power, radius);
+                                : EstimatePlanarAreaLightReach(power, radius, 20.0f);
+        outAutoPlanarReach = !hasExplicitReach;
         return {
             info.uniqueID,
             { info.center.data[0], info.center.data[1], info.center.data[2] },
@@ -1210,7 +1207,8 @@ bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
 
 void qray::LightManager::AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t uniqueId,
                                                   const ShLightEncoded &encodedLight,
-                                                  const LightGridSource &gridSource)
+                                                  const LightGridSource &gridSource,
+                                                  bool autoPlanarReach)
 {
     if (!AddLightUnlocked(frameIndex, uniqueId, encodedLight))
     {
@@ -1218,14 +1216,16 @@ void qray::LightManager::AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t 
     }
 
     nativeGridSources.push_back(gridSource);
+    nativeGridAutoPlanarReach.push_back(autoPlanarReach ? 1u : 0u);
 }
 
 void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId,
                                           const ShLightEncoded &encodedLight,
-                                          const LightGridSource &gridSource)
+                                          const LightGridSource &gridSource,
+                                          bool autoPlanarReach)
 {
     std::lock_guard<std::mutex> registryLock(registryMutex);
-    AddLightWithGridUnlocked(frameIndex, uniqueId, encodedLight, gridSource);
+    AddLightWithGridUnlocked(frameIndex, uniqueId, encodedLight, gridSource, autoPlanarReach);
 }
 
 bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredLightKind kind, const void *pPayload,
@@ -1335,7 +1335,7 @@ void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTextu
     }
 
     AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsTexturedAreaLight(info, textureIndex),
-                     MakeTexturedAreaGridSource(info));
+                     MakeTexturedAreaGridSource(info), true);
 
     uint32_t areaLightIndex = 0;
     const bool areaLightRegistered = FindRegisteredLight(frameIndex, info.uniqueID, areaLightIndex);
@@ -1664,7 +1664,9 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
 
         const float normalSpread = GetOrComputeDtalGroupNormalSpreadLocked(info);
         const ShLightEncoded encoded = EncodeAsDtalGroup(info, pTextureIndices[i], normalSpread);
-        AddLightWithGridUnlocked(frameIndex, info.uniqueID, encoded, MakeDtalGridSource(info));
+        bool autoPlanarReach = false;
+        const LightGridSource gridSource = MakeDtalGridSource(info, autoPlanarReach);
+        AddLightWithGridUnlocked(frameIndex, info.uniqueID, encoded, gridSource, autoPlanarReach);
         AddDtalGroupLightShaftsUnlocked(info, batch.pMembers, pTextureIndices[i]);
     }
 
@@ -2074,6 +2076,7 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
 void qray::LightManager::BeginLightGridFrame()
 {
     nativeGridSources.clear();
+    nativeGridAutoPlanarReach.clear();
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
 }
@@ -2081,6 +2084,7 @@ void qray::LightManager::BeginLightGridFrame()
 void qray::LightManager::ResetLightGridState()
 {
     nativeGridSources.clear();
+    nativeGridAutoPlanarReach.clear();
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
     finalizedGridSources.clear();
@@ -3101,11 +3105,38 @@ uint32_t qray::LightManager::UpdateChunkAabbStagingLocked(uint32_t frameIndex,
     return chunkCount;
 }
 
+namespace
+{
+
+void ApplyPlanarAutoReachAndSyncDtal(LightGridSource &source,
+                                     bool autoPlanarReach,
+                                     uint32_t lightIndex,
+                                     ShLightEncoded *pEncodedLights,
+                                     float luminanceWhitePoint,
+                                     bool overridesActive,
+                                     const robin_hood::unordered_flat_map<uint64_t, float> &overrides)
+{
+    source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+    if (autoPlanarReach)
+    {
+        source.reach = EstimatePlanarAreaLightReach(source.power, source.radius, luminanceWhitePoint);
+    }
+    ApplyGridReachOverride(source, overridesActive, overrides);
+    if (autoPlanarReach && lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr &&
+        pEncodedLights[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        pEncodedLights[lightIndex].data_0[2] = source.reach + source.radius;
+    }
+}
+
+} // namespace
+
 void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
                                            bool enabled,
                                            const float viewOrigin[3],
                                            uint32_t frameId,
-                                           const VisibilityChunkSnapshot *pVisibilityChunks)
+                                           const VisibilityChunkSnapshot *pVisibilityChunks,
+                                           float luminanceWhitePoint)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     std::lock_guard<std::mutex> registryLock(registryMutex);
@@ -3146,18 +3177,20 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
     if (candidateCount > 0u)
     {
         const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
-        const ShLightEncoded *pEncodedLights =
-            static_cast<const ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
+        ShLightEncoded *pEncodedLights =
+            static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
         const ShDtalMember *pDtalMembers = dtalMembersCpu.empty() ? nullptr : dtalMembersCpu.data();
 
         finalizedGridSources.reserve(candidateCount);
         for (uint32_t i = 0; i < candidateCount; i++)
         {
             LightGridSource source = nativeGridSources[i];
-            ApplyGridReachOverride(source, gridReachOverridesActive, gridReachOverrides);
-
+            const bool autoPlanarReach =
+                i < nativeGridAutoPlanarReach.size() && nativeGridAutoPlanarReach[i] != 0u;
             const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
-            source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+            ApplyPlanarAutoReachAndSyncDtal(source, autoPlanarReach, lightIndex, pEncodedLights,
+                                            luminanceWhitePoint, gridReachOverridesActive,
+                                            gridReachOverrides);
             uint32_t *pMaskOut = pDstChunkMasks + size_t(emittedCount) * kVisibilityChunkMaskWords;
             if (chunkCullActive)
             {

@@ -457,6 +457,8 @@ private:
     };
 
     void ClearDynamicMaterialCache();
+    void InvalidatePreparedEmissiveCache();
+    void ClearPreparedEmissiveCache();
 
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
@@ -464,6 +466,9 @@ private:
     std::unordered_map<std::string, const EditorDynamicMaterialResult *,
                        TransparentStringHash, std::equal_to<>>
         m_dynamicMaterialRawCache[2];
+    mutable EditorPreparedEmissiveBatch m_preparedEmissiveCache;
+    mutable bool m_preparedEmissiveCacheValid = false;
+    mutable std::vector<QrTexturedAreaLightUploadInfo> m_emissiveUploadScratch;
     mutable std::vector<QrVertex> m_cachedScrollingSkyVerts;
     mutable float m_cachedScrollingSkyHalfExtent = -1.0f;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;

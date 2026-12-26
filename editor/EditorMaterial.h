@@ -501,6 +501,7 @@ struct EditorMaterialEmission
 {
     bool valid = false;
     bool uniform = false;
+    bool glowUniform = false;
     float color[3] = { 1.0f, 1.0f, 1.0f };
     float mean = 0.0f;
     float meanBase = 0.0f;
@@ -513,6 +514,11 @@ struct EditorMaterialEmission
 // Computes tight UV glow bounds and mean emission over the active box from texel extents.
 void FinalizeEditorGlowExtents(int minX, int minY, int maxX, int maxY, uint32_t width,
                                uint32_t height, EditorMaterialEmission &out);
+
+// Evaluates active fill ratio and RMS spread over the baked RME emission channel so homogeneous
+// glow regions can safely unbind their emission texture (QR_NO_MATERIAL).
+void FinalizeEditorGlowUniformity(const uint8_t *rmeRgba, uint32_t width, uint32_t height,
+                                  EditorMaterialEmission &out);
 
 // Bakes the material parameters whose only consumer is a packed material texture. The SDK takes
 // one albedo, one normal and one roughness-metallic-emission image, so a material that names a

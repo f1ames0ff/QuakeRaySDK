@@ -5146,7 +5146,8 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
         (rhiAccelStructs != nullptr) ? rhiAccelStructs->GetVisibilityChunkSnapshot() : VisibilityChunkSnapshot{};
     scene->GetLightManager()->FinalizeLightGrid(
         frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
-        visSnapshot.cullingActive ? &visSnapshot : nullptr);
+        visSnapshot.cullingActive ? &visSnapshot : nullptr,
+        gu->luminanceWhitePoint);
 }
 
 void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)

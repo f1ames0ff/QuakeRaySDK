@@ -399,21 +399,95 @@ float q2LightSelectionMassGeomPrecomp(
     }
     else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
+        const float lightArea = encoded.data_7.w;
+        if (!(lightArea > 1e-8))
+        {
+            return 0.0;
+        }
+        const float meanEmiss = encoded.data_1.w;
+        const float coneCosInner = encoded.coneCosInner;
+        const float coneCosOuter = encoded.coneCosOuter;
+
+        const float rawNumVerts = encoded.data_2.w;
+        const uint packedExt16 = (rawNumVerts >= 3.0)
+            ? uint(max(rawNumVerts - floor(rawNumVerts), 0.0) * 131072.0 + 0.5)
+            : 0u;
+        const uint qU = packedExt16 & 0xFFu;
+        const uint qV = (packedExt16 >> 8u) & 0xFFu;
+
         float3 unitN;
         float3 uAxis;
         float3 vAxis;
         float3 boxCenter;
         float  halfU;
         float  halfV;
-        if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
+        if (qU > 0u && qV > 0u)
+        {
+            const float nLenSq = dot(encoded.data_7.xyz, encoded.data_7.xyz);
+            if (!(nLenSq > 1e-12))
+            {
+                return 0.0;
+            }
+            unitN = encoded.data_7.xyz * rsqrt(nLenSq);
+            const float hFast = dot(p - encoded.data_2.xyz, unitN);
+            if (!(hFast > 1e-4))
+            {
+                return 0.0;
+            }
+
+            const float3 uAxisRaw = encoded.data_0.xyz - unitN * dot(encoded.data_0.xyz, unitN);
+            const float uLenSq = dot(uAxisRaw, uAxisRaw);
+            uAxis = (uLenSq > 1e-10) ? (uAxisRaw * rsqrt(uLenSq)) : getColumn(getONB(unitN), 0);
+            vAxis = normalize(cross(unitN, uAxis));
+            const float midU = f16tof32(encoded.__pad0 & 0xFFFFu);
+            const float midV = f16tof32(encoded.__pad0 >> 16u);
+            boxCenter = encoded.data_2.xyz + uAxis * midU + vAxis * midV;
+
+            const float3 relFast = p - boxCenter;
+            const float distSqFast = dot(relFast, relFast);
+            if (distSqFast > 9.0 * max(lightArea, 0.04))
+            {
+                const float effR = max(sqrt(lightArea * (1.0 / M_PI)), 0.03);
+                if (!allowBackFace && dot(nGeom, -relFast) + effR <= 1e-4)
+                {
+                    return 0.0;
+                }
+                if (dot(n, -relFast) + effR <= 1e-4)
+                {
+                    return 0.0;
+                }
+
+                const float invDist = rsqrt(max(distSqFast, square(DTAL_MIN_DISTANCE)));
+                const float dist = distSqFast * invDist;
+                const float cosDisk = saturate(hFast * invDist);
+                const float spotW = (coneCosOuter > 0.0)
+                    ? getSpotFactor(cosDisk, coneCosInner, coneCosOuter)
+                    : sqrt(cosDisk);
+                if (!(spotW > 0.0))
+                {
+                    return 0.0;
+                }
+
+                const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+                    p, n, V, R, baseAlpha, boxCenter, effR, phongExp, phongScale, phongWeight);
+                if (!(brdfW > 0.0))
+                {
+                    return 0.0;
+                }
+
+                const float areaReg = max(lightArea * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+                const float effDistSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dist) : distSqFast;
+                const float rawDw = safeSolidAngle(lightArea * cosDisk * safePositiveRcp(effDistSq + areaReg));
+                return q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW * brdfW * max(meanEmiss, 1e-4);
+            }
+
+            halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
+            halfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
+        }
+        else if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
         {
             return 0.0;
         }
-
-        const float lightArea = encoded.data_7.w;
-        const float meanEmiss = encoded.data_1.w;
-        const float coneCosInner = encoded.coneCosInner;
-        const float coneCosOuter = encoded.coneCosOuter;
 
         const float3 rel = p - boxCenter;
         const float h = dot(rel, unitN);
@@ -720,6 +794,30 @@ struct Q2GridRestirCellInfo
     bool  isTailPool;
     bool  hasTail;
 };
+
+// Inverts CmBuildLightGrid's 0.75 * scoreFrac + 0.25 * unifFrac 14-bit mixed CDF packing in O(1)
+// using the sorted descending fast-list prefix (slots 0..kCount-1).
+float q2GetLightGridTopKScoreFrac(const int gridCell, const uint kCount)
+{
+    const uint fastCount = q2GetLightGridCount(gridCell);
+    if (kCount == 0u || fastCount == 0u)
+    {
+        return 0.0;
+    }
+    if (kCount >= fastCount)
+    {
+        return 1.0;
+    }
+
+    const uint cell = uint(gridCell);
+    const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const uint packed = q2LightGridIds[base + (kCount - 1u)];
+    const uint cdfVal = (packed >> 16u) & 0x3FFFu;
+    const float denom = max(float(16383u - fastCount), 1.0);
+    const float mixFrac = float(max(int(cdfVal) - int(kCount), 0)) / denom;
+    const float unifFrac = float(kCount) / float(fastCount);
+    return saturate((mixFrac - 0.25 * unifFrac) * (4.0 / 3.0));
+}
 
 Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
 {

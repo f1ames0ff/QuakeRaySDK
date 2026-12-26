@@ -666,7 +666,7 @@ uint q2DirectShadePixel(const int2 pix)
     acc.shadowRayCount = 0u;
 
     const bool isMirrorSurface = (surf.roughness <= 0.025);
-    const bool useAdaptiveNee = useRestir && q2RestirShouldUseAdaptiveNee(gridCell);
+    const bool useAdaptiveNee = useRestir && q2RestirShouldUseAdaptiveNee(gridCell, surf.cluster);
 
     if (useRestir && !useAdaptiveNee)
     {

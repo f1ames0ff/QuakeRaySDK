@@ -42,6 +42,57 @@ struct ShLightEncoded;
 constexpr uint64_t kLightUidHole = ~0ull;
 constexpr float kGlobalLightReachMeters = 200.0f;
 constexpr float kLightChunkPadMeters = 0.5f;
+constexpr double kLightMathPi = 3.1415926535897932384626433;
+
+inline float SafePositiveLightFloat(float value) noexcept
+{
+    return (std::isfinite(value) && value > 0.0f) ? value : 0.0f;
+}
+
+inline float ComputePlanarAreaLightPower(const float color[3],
+                                         float rawArea,
+                                         float rawMeanEmiss,
+                                         float radius) noexcept
+{
+    const float lum = std::max(0.0f, 0.2126f * std::fabs(color[0]) +
+                                     0.7152f * std::fabs(color[1]) +
+                                     0.0722f * std::fabs(color[2]));
+    const float area = SafePositiveLightFloat(rawArea);
+    const float effectiveArea =
+        area > 0.0f ? area : std::max(static_cast<float>(kLightMathPi) * radius * radius, 1.0e-4f);
+    const float meanEmiss = SafePositiveLightFloat(rawMeanEmiss);
+    const float effectiveEmiss = meanEmiss > 0.0f ? meanEmiss : 1.0f;
+    return lum * effectiveArea * effectiveEmiss;
+}
+
+inline float EstimatePlanarAreaLightReach(float power, float radius, float whitePoint = 20.0f) noexcept
+{
+    if (!(power > 0.0f))
+    {
+        return std::max(4.0f, radius * 2.0f);
+    }
+    const float safeWhite = std::clamp(
+        (std::isfinite(whitePoint) && whitePoint > 0.0f) ? whitePoint : 20.0f,
+        4.0f, 40.0f);
+    const float denom = static_cast<float>(kLightMathPi) * 0.0018f * safeWhite;
+    return std::clamp(std::sqrt(power / denom) + radius, 4.5f, 64.0f);
+}
+
+inline float ResolveDtalGroupReachForEncoding(const QrDtalGroupUploadInfo &info,
+                                              float whitePoint = 20.0f) noexcept
+{
+    if (std::isfinite(info.reach) && info.reach > 0.0f)
+    {
+        return info.reach;
+    }
+    const float radius = SafePositiveLightFloat(info.boundsRadius);
+    const float metricPower =
+        ComputePlanarAreaLightPower(info.color.data, info.area, info.meanEmiss, radius);
+    const float power = metricPower > 0.0f
+                            ? metricPower
+                            : std::max(SafePositiveLightFloat(info.estimatedPower), 1.0e-6f);
+    return EstimatePlanarAreaLightReach(power, radius, whitePoint) + radius;
+}
 
 namespace light_chunk_detail
 {
@@ -218,7 +269,8 @@ public:
                            bool enabled,
                            const float viewOrigin[3],
                            uint32_t frameId,
-                           const VisibilityChunkSnapshot *pVisibilityChunks = nullptr);
+                           const VisibilityChunkSnapshot *pVisibilityChunks = nullptr,
+                           float luminanceWhitePoint = 20.0f);
     uint32_t GetLastCulledGridLightCount() const;
     bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
     uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
@@ -300,9 +352,9 @@ private:
     bool AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
     bool AddLightUnlocked(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
     void AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
-                          const LightGridSource &gridSource);
+                          const LightGridSource &gridSource, bool autoPlanarReach = false);
     void AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
-                                  const LightGridSource &gridSource);
+                                  const LightGridSource &gridSource, bool autoPlanarReach = false);
     void AddLightShaft(const LightShaft &shaft);
     void AddLightShaftUnlocked(const LightShaft &shaft);
     void AddDtalGroupLightShaftsUnlocked(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
@@ -422,6 +474,7 @@ private:
     uint32_t                    deviceGridSeed = 0;
     bool                        deviceGridSeedValid = false;
     std::vector<LightGridSource> nativeGridSources;
+    std::vector<uint8_t>         nativeGridAutoPlanarReach;
     robin_hood::unordered_flat_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;

@@ -599,7 +599,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                         rnd24( seed, Q2_RNG_INDIR_LIGHT_MEMBER + 1u ) );
                     float memberPdf = 1.0;
                     LightSample light =
-                        sampleLightNee( lightSources[ lightIndex ], hitSurf.position, pointRnd, memberRnd, memberPdf );
+                        sampleLightNeeSecondary( lightSources[ lightIndex ], hitSurf.position, pointRnd, memberRnd, memberPdf );
 
                     const uint indirLightType = lightSources[ lightIndex ].lightType;
                     if ( indirLightType == LIGHT_TYPE_SPHERE ||

@@ -355,22 +355,13 @@ float3 smokeVolLightCenter(const ShLightEncoded e, out float outRadius)
 
     if (e.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
-        const int numVerts = clamp(int(e.data_2.w), 0, 8);
-        float2 uvs[8];
-        uvs[0] = e.data_3.xy; uvs[1] = e.data_3.zw;
-        uvs[2] = e.data_4.xy; uvs[3] = e.data_4.zw;
-        uvs[4] = e.data_5.xy; uvs[5] = e.data_5.zw;
-        uvs[6] = e.data_6.xy; uvs[7] = e.data_6.zw;
-
-        float2 uvCenter = (float2)0.0;
-        for (int i = 0; i < numVerts; i++)
-        {
-            uvCenter += uvs[i];
-        }
-        uvCenter /= max(float(numVerts), 1.0);
-
-        outRadius = max(0.025, 0.5 * (length(e.data_0.xyz) + length(e.data_1.xyz)));
-        return e.data_2.xyz + e.data_0.xyz * uvCenter.x + e.data_1.xyz * uvCenter.y;
+        float3 center;
+        float3 unitN;
+        float area;
+        float meanEmiss;
+        float2 midUv;
+        decodeTexturedAreaDiskProxy(e, center, unitN, area, outRadius, meanEmiss, midUv);
+        return center;
     }
 
     if (e.lightType == LIGHT_TYPE_DTAL_GROUP)
@@ -598,7 +589,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 smokeVolHash(float3(seed, 11.3 + float(rank) * 3.1, 13.7)),
                 smokeVolHash(float3(seed, 17.9 + float(rank) * 5.7, 23.1)));
             float memberPdf = 1.0;
-            const LightSample lightSample = sampleLightNee(lightSources[li], center, rnd, memberRnd, memberPdf);
+            const LightSample lightSample = sampleLightNeeSecondary(lightSources[li], center, rnd, memberRnd, memberPdf);
             const float rawDw = memberPdf > 1e-6 ? (lightSample.dw / memberPdf) : 0.0;
             const float dw = (rawDw > 0.0 && !isnan(rawDw) && !isinf(rawDw))
                 ? clamp(rawDw, 0.0, 4.0 * SMOKE_VOL_PI)

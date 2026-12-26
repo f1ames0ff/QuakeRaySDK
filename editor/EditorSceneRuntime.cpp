@@ -148,6 +148,7 @@ void BuildFullbrightRmeAndEmission(const EditorTexture &texture, std::vector<uin
         outEmission.color[2] = float(emissB * scale);
     }
     FinalizeEditorGlowExtents(minX, minY, maxX, maxY, texture.width, texture.height, outEmission);
+    FinalizeEditorGlowUniformity(outRme.data(), texture.width, texture.height, outEmission);
 }
 
 int32_t FindTextureIndexByKey(const std::unordered_map<std::string, int32_t> &indexByName,
@@ -1072,6 +1073,7 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
                                             std::string &error)
 {
     ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
     m_baseSceneCountsCaptured = false;
     overlayCache.InvalidateSceneTextureIndex();
     overlayCache.InvalidateOverlayGeometryCaches();
@@ -1203,6 +1205,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
     ClearDynamicMaterialCache();
     BuildDocumentNameIndex(&activeDoc, m_activeDocIndex.exact, m_activeDocIndex.stem);
     BuildDocumentNameIndex(baseDoc, m_baseDocIndex.exact, m_baseDocIndex.stem);
+    InvalidatePreparedEmissiveCache();
 
     size_t loaded = 0;
     size_t inherited = 0;
@@ -1342,6 +1345,7 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     ReadEditorLevelSurfacesYaml(levelDoc.Text(), levelKey, surfaceState, hasSavedSurfaces);
     result.hasSurfaces = hasSavedSurfaces;
     RebuildSurfaceMask();
+    InvalidatePreparedEmissiveCache();
 
     return result;
 }
@@ -1483,6 +1487,7 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
     ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
     overlayCache.InvalidateSceneTextureIndex();
     overlayCache.ClearStaticEmissiveOverlays();
     DestroyPoolMaterials(instance);
@@ -1523,6 +1528,7 @@ bool EditorSceneRuntime::RecreatePoolAndSkyMaterials(QrInstance instance,
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
     ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
     DestroyOverlayMaterials(instance);
     DestroySkyMaterials(instance);
     for (QrMaterial &material : textureMaterials)
@@ -2953,6 +2959,7 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
     BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, built);
     emissiveLights = std::move(built.emissiveLights);
     generatedLightBases = std::move(built.generatedLightBases);
+    InvalidatePreparedEmissiveCache();
 
     if (settings.truelight > 0.0f)
     {
@@ -3479,8 +3486,78 @@ QrResult EditorSceneRuntime::UploadEmissiveLights(
     const std::vector<EditorEmissiveLight> *extraDynamicLights,
     const EditorRuntimeLogFn &log) const
 {
-    const QrResult result = UploadEditorEmissiveLights(instance, scene, materials, emissiveLights,
-                                                       timeSeconds, extraDynamicLights);
+    const size_t extraCount = extraDynamicLights != nullptr ? extraDynamicLights->size() : 0u;
+    if (instance == nullptr || (emissiveLights.empty() && extraCount == 0u))
+    {
+        return QR_SUCCESS;
+    }
+
+    const int32_t maxGroups = std::max<int32_t>(0, settings.dtalMaxGroups);
+    if (!m_preparedEmissiveCacheValid || m_preparedEmissiveCache.maxGroups != maxGroups)
+    {
+        BuildPreparedEditorEmissiveBatch(scene, materials, emissiveLights, maxGroups,
+                                         m_preparedEmissiveCache);
+        m_preparedEmissiveCacheValid = true;
+    }
+
+    QrResult result = QR_SUCCESS;
+    if (!m_preparedEmissiveCache.groups.empty())
+    {
+        const QrDtalGroupUploadBatch batch{
+            uint32_t(m_preparedEmissiveCache.groups.size()),
+            m_preparedEmissiveCache.groups.data(),
+            uint32_t(m_preparedEmissiveCache.members.size()),
+            m_preparedEmissiveCache.members.data(),
+        };
+        result = qrUploadDtalGroups(instance, &batch);
+        if (result != QR_SUCCESS)
+        {
+            EmitLog(log, "dtal groups: " + std::string(qrGetResultDescription(result)));
+            return result;
+        }
+    }
+
+    if (m_preparedEmissiveCache.animatedIndices.empty() && extraCount == 0u)
+    {
+        if (!m_preparedEmissiveCache.singletons.empty())
+        {
+            result = qrUploadTexturedAreaLights(instance, m_preparedEmissiveCache.singletons.data(),
+                                                uint32_t(m_preparedEmissiveCache.singletons.size()));
+        }
+    }
+    else
+    {
+        m_emissiveUploadScratch.clear();
+        m_emissiveUploadScratch.reserve(m_preparedEmissiveCache.singletons.size() +
+                                        m_preparedEmissiveCache.animatedIndices.size() +
+                                        extraCount);
+        m_emissiveUploadScratch.insert(m_emissiveUploadScratch.end(),
+                                       m_preparedEmissiveCache.singletons.begin(),
+                                       m_preparedEmissiveCache.singletons.end());
+        for (size_t idx : m_preparedEmissiveCache.animatedIndices)
+        {
+            const EditorEmissiveLight &entry = emissiveLights[idx];
+            QrTexturedAreaLightUploadInfo info = entry.info;
+            ApplyEditorSurfaceAnimatedTcModsToAreaLight(scene, materials, entry.surfaceIndex,
+                                                        timeSeconds, info);
+            EditorMetersAreaLight(info);
+            m_emissiveUploadScratch.push_back(info);
+        }
+        if (extraDynamicLights != nullptr)
+        {
+            for (const EditorEmissiveLight &dyn : *extraDynamicLights)
+            {
+                QrTexturedAreaLightUploadInfo info = dyn.info;
+                EditorMetersAreaLight(info);
+                m_emissiveUploadScratch.push_back(info);
+            }
+        }
+        if (!m_emissiveUploadScratch.empty())
+        {
+            result = qrUploadTexturedAreaLights(instance, m_emissiveUploadScratch.data(),
+                                                uint32_t(m_emissiveUploadScratch.size()));
+        }
+    }
     if (result != QR_SUCCESS)
     {
         EmitLog(log, "area lights: " + std::string(qrGetResultDescription(result)));
@@ -5571,9 +5648,22 @@ void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
     vectorFieldCache.clear();
 }
 
+void EditorSceneRuntime::InvalidatePreparedEmissiveCache()
+{
+    m_preparedEmissiveCacheValid = false;
+}
+
+void EditorSceneRuntime::ClearPreparedEmissiveCache()
+{
+    m_preparedEmissiveCacheValid = false;
+    m_preparedEmissiveCache = EditorPreparedEmissiveBatch{};
+    m_emissiveUploadScratch.clear();
+}
+
 void EditorSceneRuntime::ClearTransientGpuCaches()
 {
     emissiveLights.clear();
+    ClearPreparedEmissiveCache();
     ClearDynamicMaterialCache();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();

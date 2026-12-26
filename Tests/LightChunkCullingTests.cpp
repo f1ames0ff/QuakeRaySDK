@@ -234,6 +234,79 @@ void TestGlobalAndFallbackMasks()
           "light completely outside all static chunks must return all-1 mask");
 }
 
+void TestPlanarAreaLightAutoReach()
+{
+    const float color160[3] = { 160.0f, 160.0f, 160.0f };
+
+    // 0.2x0.2m panel: area=0.04, mean=0.5, power=3.2, radius=half-diagonal.
+    const float rSmall = std::sqrt(0.04f * 0.5f);
+    const float pSmall = qray::ComputePlanarAreaLightPower(color160, 0.04f, 0.5f, rSmall);
+    const float reachSmall = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 20.0f);
+    Check(reachSmall >= 5.0f && reachSmall <= 6.5f,
+          "0.2x0.2m color=160 mean=0.5 whitePoint=20 reach must fall in [5.0, 6.5]m");
+    Check(reachSmall < qray::kGlobalLightReachMeters,
+          "0.2x0.2m planar area light reach must enable chunk culling");
+
+    // 0.4x0.4m panel: area=0.16, mean=1.0, power=25.6.
+    const float rMed = std::sqrt(0.16f * 0.5f);
+    const float pMed = qray::ComputePlanarAreaLightPower(color160, 0.16f, 1.0f, rMed);
+    const float reachMed = qray::EstimatePlanarAreaLightReach(pMed, rMed, 20.0f);
+    Check(reachMed >= 14.0f && reachMed <= 16.5f,
+          "0.4x0.4m color=160 mean=1.0 whitePoint=20 reach must fall in [14.0, 16.5]m");
+
+    // Clamp bounds and non-positive power fallback.
+    Check(qray::EstimatePlanarAreaLightReach(1.0e7f, 1.0f, 20.0f) == 64.0f,
+          "large/bright planar emitter reach must clamp at 64.0m");
+    Check(qray::EstimatePlanarAreaLightReach(1.0e-6f, 0.01f, 20.0f) == 4.5f,
+          "tiny planar emitter reach must floor at 4.5m");
+    Check(qray::EstimatePlanarAreaLightReach(0.0f, 0.5f, 20.0f) == 4.0f,
+          "zero-power planar emitter reach must use max(4.0, 2*radius)");
+    Check(qray::EstimatePlanarAreaLightReach(0.0f, 3.0f, 20.0f) == 6.0f,
+          "zero-power large-radius planar emitter reach must use 2*radius");
+
+    // Lower white point increases reach monotonically; non-finite falls back to 20.0.
+    const float reachWp8 = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 8.0f);
+    const float reachWp20 = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 20.0f);
+    const float reachWpNan = qray::EstimatePlanarAreaLightReach(
+        pSmall, rSmall, std::numeric_limits<float>::quiet_NaN());
+    Check(reachWp8 > reachWp20, "whitePoint=8.0 must increase planar auto-reach vs whitePoint=20.0");
+    Check(reachWpNan == reachWp20, "non-finite whitePoint must fall back to 20.0");
+    Check(qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 1.0f) ==
+              qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 4.0f),
+          "whitePoint below 4.0 must clamp to 4.0");
+    Check(qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 100.0f) ==
+              qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 40.0f),
+          "whitePoint above 40.0 must clamp to 40.0");
+
+    // DTAL group auto-reach encoding must never emit 0.0 when info.reach == 0.0.
+    QrDtalGroupUploadInfo autoDtal = {};
+    autoDtal.color.data[0] = 160.0f;
+    autoDtal.color.data[1] = 160.0f;
+    autoDtal.color.data[2] = 160.0f;
+    autoDtal.area = 0.04f;
+    autoDtal.meanEmiss = 0.5f;
+    autoDtal.boundsRadius = rSmall;
+    autoDtal.reach = 0.0f;
+    const float encodedAuto = qray::ResolveDtalGroupReachForEncoding(autoDtal, 20.0f);
+    Check(encodedAuto > 0.0f && std::fabs(encodedAuto - (reachSmall + rSmall)) < 1.0e-5f,
+          "DTAL auto-reach encoding must emit reach + boundsRadius");
+
+    // Estimated-power fallback path when color/area produce zero metric power.
+    QrDtalGroupUploadInfo estDtal = {};
+    estDtal.estimatedPower = 3.2f;
+    estDtal.boundsRadius = rSmall;
+    estDtal.reach = 0.0f;
+    const float encodedEst = qray::ResolveDtalGroupReachForEncoding(estDtal, 20.0f);
+    Check(encodedEst > 0.0f && std::fabs(encodedEst - (reachSmall + rSmall)) < 1.0e-5f,
+          "DTAL estimatedPower fallback encoding must emit reach + boundsRadius");
+
+    // Explicit positive reach is preserved verbatim.
+    QrDtalGroupUploadInfo explicitDtal = autoDtal;
+    explicitDtal.reach = 11.25f;
+    Check(qray::ResolveDtalGroupReachForEncoding(explicitDtal, 20.0f) == 11.25f,
+          "DTAL explicit positive reach must be preserved");
+}
+
 } // namespace
 
 int main()
@@ -241,6 +314,7 @@ int main()
     TestWallIsolationAndDoorGap();
     TestHysteresisAndDoorWake();
     TestGlobalAndFallbackMasks();
+    TestPlanarAreaLightAutoReach();
 
     if (g_failures != 0)
     {

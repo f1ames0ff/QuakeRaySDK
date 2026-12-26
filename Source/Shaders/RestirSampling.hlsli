@@ -482,9 +482,11 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     return q2MakeRestirShadeParamsFull(surf, metallic, toViewerDir, cluster, false);
 }
 
-#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS 4u
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS       4u
+#define Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS  24u
+#define Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD 0.93
 
-bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+bool q2RestirShouldUseAdaptiveNee(const int gridCell, const uint surfCluster)
 {
     if (globalUniform.restirParams.x < 2u ||
         q2LightGridOffsets[0] == 0u ||
@@ -496,7 +498,27 @@ bool q2RestirShouldUseAdaptiveNee(const int gridCell)
     {
         return false;
     }
-    return q2GetLightGridCount(gridCell) <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS;
+
+    const uint fastCount = q2GetLightGridCount(gridCell);
+    if (fastCount <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS)
+    {
+        return true;
+    }
+    if (fastCount > Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS)
+    {
+        return false;
+    }
+    if (globalUniform.directionalLightExists != 0u && q2ClusterSeesSky(surfCluster))
+    {
+        return false;
+    }
+
+    return q2GetLightGridTopKScoreFrac(gridCell, 3u) >= Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD;
+}
+
+bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+{
+    return q2RestirShouldUseAdaptiveNee(gridCell, ~0u);
 }
 
 bool q2RestirSunAvailable()

@@ -138,10 +138,32 @@ struct EditorDynamicMeshDtalRequest
     const QrTransform *modelTransform = nullptr;
 };
 
+struct EditorPreparedEmissiveBatch
+{
+    std::vector<QrDtalGroupUploadInfo> groups;
+    std::vector<QrDtalMemberUpload> members;
+    std::vector<QrTexturedAreaLightUploadInfo> singletons;
+    std::vector<size_t> animatedIndices;
+    int32_t maxGroups = 0;
+};
+
 bool ClipFaceUvToGlowPolygons(const std::vector<QrFloat2D> &surfUv, const float A[3],
                                const float B[3], const float C[3],
                                const EditorMaterialEmission &emission,
                                std::vector<EditorClippedGlowPoly> &outPolys);
+
+bool EditorSurfaceHasAnimatedTcMods(const EditorScene &scene,
+                                    const EditorMaterialTable &materials, size_t surfaceIndex);
+
+void ApplyEditorSurfaceAnimatedTcModsToAreaLight(const EditorScene &scene,
+                                                 const EditorMaterialTable &materials,
+                                                 size_t surfaceIndex, float timeSeconds,
+                                                 QrTexturedAreaLightUploadInfo &info);
+
+void BuildPreparedEditorEmissiveBatch(const EditorScene &scene,
+                                      const EditorMaterialTable &materials,
+                                      const std::vector<EditorEmissiveLight> &emissiveLights,
+                                      int32_t maxGroups, EditorPreparedEmissiveBatch &out);
 
 void BuildEditorSceneEmissiveLights(const EditorScene &scene,
                                     const EditorMaterialTable &materials,
