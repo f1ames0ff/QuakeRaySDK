@@ -61,6 +61,9 @@ constexpr uint32_t kHeight = 270u;
 constexpr uint32_t kBlueNoiseSize = 128u;
 constexpr uint32_t kBlueNoiseLayers = 128u;
 constexpr uint32_t kSuiteLanes = 4u;
+constexpr uint32_t kSuiteExtraAuxIndices[3] = { 12u, 13u, 14u };
+static_assert(qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists >= 16u,
+              "RhiFrameContext aux pool must hold Wave 2 and Post-Wave-2 lists");
 
 bool CheckQr(QrResult result, const char *what)
 {
@@ -479,7 +482,7 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
         }
     }
 
-    std::array<nvrhi::ICommandList *, kSuiteLanes + 1u> lists = {};
+    std::array<nvrhi::ICommandList *, kSuiteLanes + 4u> lists = {};
     for (uint32_t i = 0u; i < kSuiteLanes; ++i)
     {
         void *mapped = device->mapBuffer(res.upload[i], nvrhi::CpuAccessMode::Write);
@@ -498,6 +501,18 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
         {
             return false;
         }
+    }
+
+    for (uint32_t e = 0u; e < 3u; ++e)
+    {
+        nvrhi::ICommandList *extraCmd = frameCtx.GetAuxGraphicsCommandList(slot, kSuiteExtraAuxIndices[e]);
+        if (extraCmd == nullptr)
+        {
+            return false;
+        }
+        extraCmd->open();
+        extraCmd->close();
+        lists[kSuiteLanes + e] = extraCmd;
     }
 
     auto makeTask = [&](uint32_t lane) {
@@ -636,6 +651,33 @@ bool VerifyRecorderScalingAndParallelFor()
     return true;
 }
 
+bool VerifyAuxPoolSlots(qray::rhi::RhiFrameContext &frameCtx)
+{
+    for (uint32_t slot = 0u; slot < 2u; ++slot)
+    {
+        std::array<nvrhi::ICommandList *, qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists> seen = {};
+        for (uint32_t aux = 0u; aux < qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists; ++aux)
+        {
+            nvrhi::ICommandList *cmd = frameCtx.GetAuxGraphicsCommandList(slot, aux);
+            if (cmd == nullptr)
+            {
+                std::fprintf(stderr, "FAIL: Suite A aux[%u][%u] null\n", slot, aux);
+                return false;
+            }
+            for (uint32_t prev = 0u; prev < aux; ++prev)
+            {
+                if (seen[prev] == cmd)
+                {
+                    std::fprintf(stderr, "FAIL: Suite A aux[%u][%u] aliases aux[%u]\n", slot, aux, prev);
+                    return false;
+                }
+            }
+            seen[aux] = cmd;
+        }
+    }
+    return true;
+}
+
 bool RunSuiteAFrameContextAndRecorder()
 {
     std::printf("Running Suite A (RhiFrameContext + RhiCommandRecorder + Vulkan Validation)...\n");
@@ -662,7 +704,7 @@ bool RunSuiteAFrameContextAndRecorder()
     qray::rhi::RhiCommandRecorder recorder(3u);
     recorder.SetEnabled(true);
 
-    bool ok = true;
+    bool ok = VerifyAuxPoolSlots(frameCtx);
     uint64_t parallelGfxSubmits = 0u;
     uint64_t parallelCmpSubmits = 0u;
     {
@@ -790,6 +832,8 @@ struct ScenarioCapture
     uint32_t steadyFrames = 0u;
     uint64_t steadyGfxSubmits = 0u;
     uint64_t steadyCmpSubmits = 0u;
+    uint64_t steadyBatchedFrames = 0u;
+    uint32_t firstParallelFrame = UINT32_MAX;
 };
 
 class ParitySceneRunner
@@ -1009,14 +1053,18 @@ public:
         bool readbackDone = (measureFrames > 0u);
         uint64_t gfxStart = 0u;
         uint64_t cmpStart = 0u;
+        uint64_t batchedStart = 0u;
         uint32_t steadyFrames = 0u;
+        uint32_t lastFrame = 0u;
 
         for (uint32_t frame = 0u; frame < totalFrames; ++frame)
         {
+            lastFrame = frame;
             if (frame == warmupFrames)
             {
                 gfxStart = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits();
                 cmpStart = qray::rhi::RhiFrameContext::GetTotalComputeSubmits();
+                batchedStart = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
             }
             if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out))
             {
@@ -1028,10 +1076,17 @@ public:
                 return false;
             }
 
+            const uint64_t batchedBefore = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
             const uint32_t motionStep = cfg.movingCamera ? frame : 0u;
-            if (!UploadDynamicBoxes(motionStep) || !DrawSingleFrame(cfg, motionStep, w, h, sumWall, frame >= warmupFrames))
+            if (!UploadDynamicBoxes(motionStep) ||
+                !DrawSingleFrame(cfg, motionStep, w, h, sumWall, frame >= warmupFrames, 0.0f))
             {
                 return false;
+            }
+            if (out.firstParallelFrame == UINT32_MAX &&
+                qray::rhi::RhiFrameContext::GetTotalBatchedFrames() > batchedBefore)
+            {
+                out.firstParallelFrame = frame;
             }
             if (frame >= warmupFrames)
             {
@@ -1053,8 +1108,17 @@ public:
             out.steadyFrames = steadyFrames;
             out.steadyGfxSubmits = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits() - gfxStart;
             out.steadyCmpSubmits = qray::rhi::RhiFrameContext::GetTotalComputeSubmits() - cmpStart;
+            out.steadyBatchedFrames = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - batchedStart;
         }
-        return FinalizeScenarioCapture(cfg.name, readbackDone, statSamples, sums, sumWall, out);
+        if (!FinalizeScenarioCapture(cfg.name, readbackDone, statSamples, sums, sumWall, out))
+        {
+            return false;
+        }
+        if (m_parallelEnabled && measureFrames == 0u)
+        {
+            return VerifyCameraCutResumesImmediately(cfg, lastFrame, out);
+        }
+        return true;
     }
 
     uint32_t GetValidationErrors() const { return s_validationErrors.load(std::memory_order_acquire); }
@@ -1330,11 +1394,55 @@ private:
         p.illum.asyncComputeEnabled = cfg.asyncCompute ? 1u : 0u;
     }
 
+    bool VerifyCameraCutResumesImmediately(const ScenarioConfig &cfg,
+                                           uint32_t lastFrame,
+                                           ScenarioCapture &out)
+    {
+        bool sized = true;
+        uint32_t w = out.width;
+        uint32_t h = out.height;
+        uint32_t pitch = out.rowPitch;
+        uint64_t bufSize = uint64_t(out.pixels.size());
+        double ignoredWall = 0.0;
+        const uint32_t cutStep = cfg.movingCamera ? (lastFrame + 1u) : 0u;
+        const uint64_t beforeCut = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out) ||
+            !UploadDynamicBoxes(cutStep) ||
+            !DrawSingleFrame(cfg, cutStep, w, h, ignoredWall, false, -3.0f))
+        {
+            return false;
+        }
+        const uint64_t cutDelta = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - beforeCut;
+        if (cutDelta != 0u)
+        {
+            std::fprintf(stderr, "FAIL [%s]: camera-cut resetHistory frame expected serial, got %llu batched\n",
+                         cfg.name, static_cast<unsigned long long>(cutDelta));
+            return false;
+        }
+
+        const uint32_t nextStep = cfg.movingCamera ? (lastFrame + 2u) : 0u;
+        const uint64_t beforeNext = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out) ||
+            !UploadDynamicBoxes(nextStep) ||
+            !DrawSingleFrame(cfg, nextStep, w, h, ignoredWall, false, -3.0f))
+        {
+            return false;
+        }
+        const uint64_t nextDelta = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - beforeNext;
+        if (nextDelta != 1u)
+        {
+            std::fprintf(stderr, "FAIL [%s]: frame after camera-cut did not resume parallel immediately (%llu batched)\n",
+                         cfg.name, static_cast<unsigned long long>(nextDelta));
+            return false;
+        }
+        return s_validationErrors.load(std::memory_order_acquire) == 0u;
+    }
+
     bool DrawSingleFrame(const ScenarioConfig &cfg, uint32_t motionStep, uint32_t w, uint32_t h,
-                         double &sumWallMs, bool accumulateWall)
+                         double &sumWallMs, bool accumulateWall, float cameraCutOffsetX)
     {
         const float t = float(motionStep) * 0.08f;
-        const float eye[3] = { -1.8f + t * 0.6f, -0.8f + std::sin(t) * 0.3f, 2.0f };
+        const float eye[3] = { -1.8f + t * 0.6f + cameraCutOffsetX, -0.8f + std::sin(t) * 0.3f, 2.0f };
         const float target[3] = { 5.0f, 0.2f + std::sin(t * 0.7f) * 0.4f, 1.1f };
         float view[16] = {};
         LookAtRhZUp(eye, target, view);
@@ -1382,7 +1490,10 @@ private:
     static inline bool s_printAllLogs = true;
 };
 
-bool VerifyImageParity(const char *name, const ScenarioCapture &single, const ScenarioCapture &parallel)
+bool VerifyImageParity(const char *name,
+                       const ScenarioCapture &single,
+                       const ScenarioCapture &parallel,
+                       bool requireBitExact)
 {
     if (single.width != parallel.width || single.height != parallel.height ||
         single.pixels.size() != parallel.pixels.size() || single.pixels.empty())
@@ -1422,12 +1533,20 @@ bool VerifyImageParity(const char *name, const ScenarioCapture &single, const Sc
     const double meanB = double(sumB) / channels;
     const double relMeanDiff = (meanA > 1e-6) ? (std::fabs(meanA - meanB) / meanA) : std::fabs(meanA - meanB);
 
-    std::printf("Parity [%s]: MAE=%.4f/255 maxDiff=%u meanA=%.2f meanB=%.2f relDiff=%.4f%%\n",
-                name, mae, maxDiff, meanA, meanB, relMeanDiff * 100.0);
+    const bool bitExact = (mae == 0.0 && maxDiff == 0u);
+    std::printf("Parity [%s]: MAE=%.4f/255 maxDiff=%u meanA=%.2f meanB=%.2f relDiff=%.4f%%%s\n",
+                name, mae, maxDiff, meanA, meanB, relMeanDiff * 100.0,
+                bitExact ? " [BIT-EXACT]" : "");
 
     if (meanA < 5.0 || meanB < 5.0)
     {
         std::fprintf(stderr, "FAIL [%s]: dark/blank frame detected (meanA=%.2f meanB=%.2f)\n", name, meanA, meanB);
+        return false;
+    }
+    if (requireBitExact && !bitExact)
+    {
+        std::fprintf(stderr, "FAIL [%s]: expected bit-exact parity (MAE=0.0000, maxDiff=0), got MAE=%.4f maxDiff=%u\n",
+                     name, mae, maxDiff);
         return false;
     }
     if (mae >= 1.5 || relMeanDiff >= 0.01)
@@ -1470,8 +1589,24 @@ bool RunParitySuite(const std::string &shaderDir, const char *validationConfigPa
                 return false;
             }
         }
-        if (!VerifyImageParity(cfg.name, capSingle, capParallel))
+        if (!VerifyImageParity(cfg.name, capSingle, capParallel, !cfg.asyncCompute))
         {
+            return false;
+        }
+
+        std::printf("Parallel [%s]: firstParallelFrame=%u steadyBatched=%llu/%u\n",
+                    cfg.name, capParallel.firstParallelFrame,
+                    static_cast<unsigned long long>(capParallel.steadyBatchedFrames),
+                    capParallel.steadyFrames);
+        if (capParallel.firstParallelFrame != 2u ||
+            capParallel.steadyBatchedFrames != capParallel.steadyFrames)
+        {
+            std::fprintf(stderr,
+                         "FAIL [%s]: expected immediate parallel recording (first=2, steady=%u/%u), got first=%u steady=%llu/%u\n",
+                         cfg.name, capParallel.steadyFrames, capParallel.steadyFrames,
+                         capParallel.firstParallelFrame,
+                         static_cast<unsigned long long>(capParallel.steadyBatchedFrames),
+                         capParallel.steadyFrames);
             return false;
         }
 

@@ -31,6 +31,7 @@ namespace
 
 std::atomic<uint64_t> g_totalGraphicsSubmits{0u};
 std::atomic<uint64_t> g_totalComputeSubmits{0u};
+std::atomic<uint64_t> g_totalBatchedFrames{0u};
 
 void RecordQueueSubmit(nvrhi::CommandQueue queue)
 {
@@ -54,6 +55,11 @@ uint64_t RhiFrameContext::GetTotalGraphicsSubmits()
 uint64_t RhiFrameContext::GetTotalComputeSubmits()
 {
     return g_totalComputeSubmits.load(std::memory_order_relaxed);
+}
+
+uint64_t RhiFrameContext::GetTotalBatchedFrames()
+{
+    return g_totalBatchedFrames.load(std::memory_order_relaxed);
 }
 
 RhiFrameContext::RhiFrameContext() = default;
@@ -751,6 +757,7 @@ void RhiFrameContext::EndSlotBatch(uint32_t slotIndex,
             s.lastGraphicsInstance = device->executeCommandLists(
                 compact.data(), validCount, queue);
             RecordQueueSubmit(queue);
+            g_totalBatchedFrames.fetch_add(1u, std::memory_order_relaxed);
             s.hasSubmission = true;
         }
     }
