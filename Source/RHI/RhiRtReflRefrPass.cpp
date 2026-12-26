@@ -883,8 +883,10 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
     {
         const FramebufferImageIndex index = FRAMEBUFFER_BINDINGS[i].image;
+        const bool isLazyStub = pFramebuffers->IsLazyStubImage(index);
 
-        if ((ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
+        if (!isLazyStub &&
+            (ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
             !FRAMEBUFFER_BINDINGS[i].allowNotRenderSized)
         {
             if (!warnedUnexpectedSize)
@@ -902,7 +904,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
         imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
         imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
         imageFormats[i] = format;
-        imageExtents[i] = extent;
+        imageExtents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
 
         if (imageHandles[i] == 0)
         {
@@ -1089,7 +1091,8 @@ void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommand
     // early-out, and only GLASS/WATER hits (which force HasReflRefrGeometry == true and run
     // RtQ2ReflectRefract, clearing Q2ParticleLayer) write >= 4.0.
     if ((ShFramebuffers_Flags[FB_IMAGE_INDEX_Q2_PARTICLE_LAYER] &
-         FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) == 0u)
+         FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) == 0u ||
+        pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER))
     {
         return;
     }

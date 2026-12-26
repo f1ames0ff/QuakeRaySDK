@@ -198,6 +198,7 @@ public:
     uint32_t GetStaticGeneration() const;
     uint32_t GetStaticMovableRevision() const;
     bool HasInstancedSubsurfaceGeometries(uint32_t frameIndex) const;
+    uint32_t GetSceneFeatureFlags(uint32_t frameIndex) const;
 
 private:
     void CreateDescriptors();
@@ -243,6 +244,7 @@ private:
     std::vector<PendingInstancedMeshUpload> pendingInstancedUploads;
     std::vector<InstancedFrameDraw> instancedFrameDraws[MAX_FRAMES_IN_FLIGHT];
     std::atomic<bool> instancedFrameHasSubsurface[MAX_FRAMES_IN_FLIGHT] = {};
+    std::atomic<uint32_t> instancedFeatureMask[MAX_FRAMES_IN_FLIGHT] = {};
 
     VkAccelerationStructureBuildSizesInfoKHR tlasBuildSizes[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t tlasBuildSizesInstanceCount[MAX_FRAMES_IN_FLIGHT] = {};

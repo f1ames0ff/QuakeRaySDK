@@ -52,10 +52,14 @@ public:
     bool NeedsPrepareForSize(const ResolutionState &resolutionState) const { return !(currentResolution == resolutionState); }
 
     bool NeedsLegacyAllocation(bool needLegacyGi, bool needGradient,
-                               bool needGlassBlur = false, bool needTaau = false) const;
+                               bool needGlassBlur = false, bool needTaau = false,
+                               bool needReflRefr = false, bool needSss = false,
+                               bool needFogVolumes = false, bool needGodRays = false) const;
     bool EnsureLegacyAllocated(bool needLegacyGi, bool needGradient,
                                bool needGlassBlur = false, bool needTaau = false,
-                               bool waitIdle = true);
+                               bool waitIdle = true,
+                               bool needReflRefr = false, bool needSss = false,
+                               bool needFogVolumes = false, bool needGodRays = false);
     bool IsLazyStubImage(FramebufferImageIndex fbImageIndex) const;
     uint64_t GetAllocatedBytes() const;
 
@@ -102,6 +106,10 @@ private:
     bool     gradientAllocated = false;
     bool     glassBlurAllocated = false;
     bool     taauAllocated = false;
+    bool     reflRefrAllocated = false;
+    bool     sssAllocated = false;
+    bool     fogVolumesAllocated = false;
+    bool     godRaysAllocated = false;
 
     std::shared_ptr<MemoryAllocator> allocator;
     std::shared_ptr<CommandBufferManager> cmdManager;

@@ -164,8 +164,16 @@ uint32_t GetFramebufferSrvSlot(FramebufferImageIndex image)
 
 // The extent the engine gives one module image at the passed resolution
 // (`Framebuffers::GetFramebufSize`): 63 is FORCE_SIZE_1_2, everything else is render-sized.
-VkExtent2D GetGodRaysImageExtent(uint32_t imageSlot, uint32_t width, uint32_t height)
+VkExtent2D GetGodRaysImageExtent(const Framebuffers *pFramebuffers,
+                                 uint32_t imageSlot,
+                                 uint32_t width,
+                                 uint32_t height)
 {
+    if (pFramebuffers != nullptr && pFramebuffers->IsLazyStubImage(GOD_RAYS_IMAGES[imageSlot]))
+    {
+        return { 1u, 1u };
+    }
+
     if (imageSlot == RhiRtGodRaysPass::IMAGE_GOD_RAYS)
     {
         return { std::max(1u, (width + 1) / 2), std::max(1u, (height + 1) / 2) };
@@ -1440,7 +1448,7 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
             return nullptr;
         }
 
-        const VkExtent2D expectedExtent = GetGodRaysImageExtent(i, width, height);
+        const VkExtent2D expectedExtent = GetGodRaysImageExtent(pFramebuffers, i, width, height);
 
         if (imageExtents[i].width != expectedExtent.width || imageExtents[i].height != expectedExtent.height)
         {
@@ -1753,7 +1761,8 @@ void RhiRtGodRaysPass::ClearFilteredGodRaysIdle(nvrhi::ICommandList *pCommandLis
                                                 uint32_t width,
                                                 uint32_t height)
 {
-    if (pFramebuffers == nullptr)
+    if (pFramebuffers == nullptr ||
+        pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_GOD_RAYS_FILTERED))
     {
         return;
     }

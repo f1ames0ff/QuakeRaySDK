@@ -240,6 +240,30 @@ float2 getMotionVectorForUpscaler(const float2 motionCurToPrev)
 
 #include "SkyMotion.hlsli"
 
+bool q2NeedLegacyGi()
+{
+    return (globalUniform.finalGatherParams.x == 0u) ||
+           ((globalUniform.debugShowFlags & (1u << 19)) != 0u);
+}
+
+bool q2NeedGradient()
+{
+    return (globalUniform.fltEnable.x >= 0.5) && (globalUniform.fltEnable.y < 0.5);
+}
+
+bool q2NeedReflRefr()
+{
+    return ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u) ||
+           q2NeedGradient() || q2NeedLegacyGi();
+}
+
+bool q2NeedGodRays()
+{
+    return (globalUniform.sceneFeatureParams.x &
+            (SCENE_FEATURE_HAS_GOD_RAYS | SCENE_FEATURE_HAS_WATER_OR_ACID |
+             SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
+}
+
 void storeQ2GBuffer(
     const int2 pix,
     const float3 baseColor, float transparency, const float2 glassParams, const float3 glassColor,
@@ -256,17 +280,41 @@ void storeQ2GBuffer(
         return;
     }
 
+    const uint sceneFeatures = globalUniform.sceneFeatureParams.x;
+    const bool needLegacyGi = q2NeedLegacyGi();
+    const bool needGradient = q2NeedGradient();
+    const bool needReflRefr = q2NeedReflRefr();
+    const bool needSss = (sceneFeatures & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
+    const bool needFogVolumes = (sceneFeatures & (SCENE_FEATURE_HAS_FOG_VOLUMES |
+                                                  SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    const bool needGodRays = q2NeedGodRays();
+
     framebufQ2ViewDepth[pix]                = (float4)depth;
-    framebufQ2BaseColor[pix]                = float4(baseColor, transparency);
-    /* The metallic buffer's free tail and the bounce throughput's third channel carry the
-       pane's glass colour to the reflect/refract pass, which reads it back for the tint. */
-    framebufQ2Subsurface[pix]               = subsurface;
-    framebufQ2Metallic[pix]                 = float4(metallic, roughness, glassColor.g, glassColor.b);
-    framebufQ2BounceThroughput[pix]         = float4(glassParams, glassColor.r, halfConeAngle);
+    if (needReflRefr)
+    {
+        framebufQ2BaseColor[pix]            = float4(baseColor, transparency);
+        /* The metallic buffer's free tail and the bounce throughput's third channel carry the
+           pane's glass colour to the reflect/refract pass, which reads it back for the tint. */
+        framebufQ2Metallic[pix]             = float4(metallic, roughness, glassColor.g, glassColor.b);
+        framebufQ2BounceThroughput[pix]     = float4(glassParams, glassColor.r, halfConeAngle);
+    }
+    if (needSss)
+    {
+        framebufQ2Subsurface[pix]           = subsurface;
+    }
     framebufQ2Transparent[pix]              = float4(transparentColor, transparentAlpha);
-    framebufQ2GodRaysThroughputDist[pix]    = float4(1.0, 1.0, 1.0, distToLight);
-    framebufQ2RngSeed[pix]                  = (uint4)getRandomSeed(pix, globalUniform.frameId);
-    framebufQ2FogAccum[pix]                 = fogAccum;
+    if (needGodRays)
+    {
+        framebufQ2GodRaysThroughputDist[pix] = float4(1.0, 1.0, 1.0, distToLight);
+    }
+    if (needGradient || needLegacyGi)
+    {
+        framebufQ2RngSeed[pix]              = (uint4)getRandomSeed(pix, globalUniform.frameId);
+    }
+    if (needFogVolumes)
+    {
+        framebufQ2FogAccum[pix]             = fogAccum;
+    }
     framebufQ2Cluster[pix]                  = (uint4)cluster;
 }
 
@@ -279,7 +327,8 @@ float3x3 makeHouseholderReflection(const float3 n)
         -2.0 * n.z * n.x,      -2.0 * n.z * n.y,        1.0 - 2.0 * n.z * n.z);
 }
 
-float3 getPrimaryHitDeltaCurToPrev(const int2 pix, const float3 hitPosition, const uint instCustomIndex)
+float3 getPrimaryHitDeltaCurToPrev(const int2 pix, const float3 hitPosition,
+                                   const uint instCustomIndex, const float3 cameraRayDir)
 {
     if ((instCustomIndex & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) == 0u)
     {
@@ -287,7 +336,9 @@ float3 getPrimaryHitDeltaCurToPrev(const int2 pix, const float3 hitPosition, con
     }
     int vInstId, vCustomIdx, vGeomIdx, vPrimIdx;
     float2 vBary;
-    unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), vInstId, vCustomIdx, vGeomIdx, vPrimIdx, vBary);
+    unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                              globalUniform.cameraPosition.xyz, cameraRayDir,
+                              vInstId, vCustomIdx, vGeomIdx, vPrimIdx, vBary);
     const int vGlobalGeomIdx = getGeometryIndex(vInstId, vCustomIdx, vGeomIdx);
     const float3x3 vPrevPos = getOnlyPrevPositions(vGlobalGeomIdx, vCustomIdx, vPrimIdx);
     const float3 vBary3 = float3(1.0 - vBary.x - vBary.y, vBary.x, vBary.y);
@@ -348,7 +399,7 @@ void storeSky(
     framebufDepthWorld[pix]                 = (float4)(globalUniform.rayLength * 2.0);
     framebufMotion[pix]                     = float4(m, 0.0, 0.0);
     framebufSurfacePosition[pix]            = (float4)SURFACE_POSITION_INCORRECT;
-    framebufVisibilityBuffer[pix]           = (float4)UINT32_MAX;
+    framebufVisibilityBuffer[pix]           = uint4(UINT32_MAX, UINT32_MAX, 0u, 0u);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
     imageStoreScreenEmisRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
     imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
@@ -878,7 +929,7 @@ void main()
         {
             if (i == 0)
             {
-                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex);
+                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex, cameraRayDir);
             }
             if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
             {
@@ -1006,7 +1057,10 @@ void main()
     storeQ2GBuffer(pix, h.albedo, 1.0, (float2)0.0, (float3)1.0, h.subsurface, h.metallic, h.roughness,
                    -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
                    (float3)0.0, 0.0, q2FogAccum, h.cluster);
-    framebufQ2GodRaysThroughputDist[pix]    = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+    if (q2NeedGodRays())
+    {
+        framebufQ2GodRaysThroughputDist[pix] = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+    }
 }
 #endif
 
@@ -1020,7 +1074,7 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
                                   const float  splitBranchAlphaWeight,
                                   const float4 surfaceOverlay)
 {
-    if (routeToParticleLayer &&
+    if (q2NeedReflRefr() && routeToParticleLayer &&
         (particleLayerAccum.a > 0.0 ||
          max(particleLayerAccum.r, max(particleLayerAccum.g, particleLayerAccum.b)) > 0.0))
     {
@@ -1080,7 +1134,10 @@ void main()
        it runs after the sky/non-refl-refr early-outs (CmCheckerboard only reads it where abs(glass)
        >= 4.0, which passes primaryNeedsReflRefr above), so every pixel the composite can read is
        reset, and the writes of q2BlendParticleProxies below accumulate on top. */
-    framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
+    if (q2NeedReflRefr())
+    {
+        framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
+    }
 
     ShHitInfo h;
     const float4 primAlbedoEnc          = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix));
@@ -1171,8 +1228,9 @@ void main()
     {
         int visInstId, visCustomIdx, visGeomIdx, visPrimIdx;
         float2 visBary;
-        unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix),
-                               visInstId, visCustomIdx, visGeomIdx, visPrimIdx, visBary);
+        unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                                  globalUniform.cameraPosition.xyz, cameraRayDir,
+                                  visInstId, visCustomIdx, visGeomIdx, visPrimIdx, visBary);
         const ShGeometryInstance visInst =
             geometryInstances[getGeometryIndex(visInstId, visCustomIdx, visGeomIdx)];
         rayStatsMarkStaticChunkFromGeom(visInst.clusterOverride);
@@ -1239,8 +1297,9 @@ void main()
             int wInstId, wCustomIdx, wGeomIdx, wPrimIdx;
             if (i == 0)
             {
-                unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), wInstId, wCustomIdx,
-                                       wGeomIdx, wPrimIdx, wBary);
+                unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                                          globalUniform.cameraPosition.xyz, cameraRayDir,
+                                          wInstId, wCustomIdx, wGeomIdx, wPrimIdx, wBary);
             }
             else
             {
@@ -1768,7 +1827,7 @@ void main()
         {
             if (i == 0)
             {
-                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex);
+                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex, cameraRayDir);
             }
             if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
             {
@@ -2045,7 +2104,10 @@ void main()
             /* The transport's spare RGB carries the segment's own origin to the
                god-rays reflection pass, whose sky continuation would otherwise
                march from the camera and count the primary segment twice. */
-            framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
+            if (q2NeedGodRays())
+            {
+                framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
+            }
             q2FlushParticleLayerAndPaint(
                 pix, primaryRouteToParticleLayer, particleLayerAccum, splitBranchAlphaWeight, surfaceOverlay);
             return;
@@ -2131,7 +2193,10 @@ void main()
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,
                    -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
                    q2Transparent.rgb, q2Transparent.a, q2FogAccum, h.cluster);
-    framebufQ2GodRaysThroughputDist[pix]    = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+    if (q2NeedGodRays())
+    {
+        framebufQ2GodRaysThroughputDist[pix] = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+    }
 }
 #endif
 

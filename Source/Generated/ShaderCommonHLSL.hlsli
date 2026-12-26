@@ -235,6 +235,15 @@
 #define VOLUME_ENABLE_NONE (0)
 #define VOLUME_ENABLE_SIMPLE (1)
 #define VOLUME_ENABLE_VOLUMETRIC (2)
+#define SCENE_FEATURE_HAS_GLASS (1 << 0)
+#define SCENE_FEATURE_HAS_ALPHA_TESTED (1 << 1)
+#define SCENE_FEATURE_HAS_REFL_REFR (1 << 2)
+#define SCENE_FEATURE_HAS_SUBSURFACE (1 << 3)
+#define SCENE_FEATURE_HAS_FOG_VOLUMES (1 << 4)
+#define SCENE_FEATURE_HAS_GOD_RAYS (1 << 5)
+#define SCENE_FEATURE_HAS_WATER_OR_ACID (1 << 6)
+#define SCENE_FEATURE_HAS_SURFACE_STAINS (1 << 7)
+#define SCENE_FEATURE_HAS_LIQUID_WAVES (1 << 8)
 
 #define SURFACE_POSITION_INCORRECT (250000.0)
 
@@ -404,6 +413,7 @@ struct ShGlobalUniform
     float4 proceduralPlanetRingNormalInner[4];
     float4 proceduralPlanetRingColorOuter[4];
     float4 proceduralPlanetMeta[4];
+    uint4 sceneFeatureParams;
 };
 
 struct ShGeometryInstance
@@ -729,8 +739,8 @@ struct ShVisibilityChunkAabb
 [[vk::binding(18, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufUnfilteredIndirectSH_B;
 [[vk::binding(19, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufSurfacePosition;
 [[vk::binding(20, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufSurfacePosition_Prev;
-[[vk::binding(21, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufVisibilityBuffer;
-[[vk::binding(22, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufVisibilityBuffer_Prev;
+[[vk::binding(21, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufVisibilityBuffer;
+[[vk::binding(22, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufVisibilityBuffer_Prev;
 [[vk::binding(23, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection;
 [[vk::binding(24, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection_Prev;
 [[vk::binding(25, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32ui")]] RWTexture2D<uint4> framebufPrimaryToReflRefr;
@@ -848,7 +858,7 @@ struct ShVisibilityChunkAabb
 [[vk::binding(129, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassHistory;
 [[vk::binding(130, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassHistory_Prev;
 [[vk::binding(131, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2ParticleLayer;
-[[vk::binding(132, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2Subsurface;
+[[vk::binding(132, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba8")]] RWTexture2D<float4> framebufQ2Subsurface;
 [[vk::binding(133, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2SssDiffuse;
 [[vk::binding(134, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2SssTemp;
 
@@ -878,8 +888,8 @@ struct ShVisibilityChunkAabb
 [[vk::binding(153, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufUnfilteredIndirectSH_B_Sampled;
 [[vk::binding(154, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufSurfacePosition_Sampled;
 [[vk::binding(155, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufSurfacePosition_Prev_Sampled;
-[[vk::binding(156, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufVisibilityBuffer_Sampled;
-[[vk::binding(157, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufVisibilityBuffer_Prev_Sampled;
+[[vk::binding(156, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufVisibilityBuffer_Sampled;
+[[vk::binding(157, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufVisibilityBuffer_Prev_Sampled;
 [[vk::binding(158, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufViewDirection_Sampled;
 [[vk::binding(159, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufViewDirection_Prev_Sampled;
 [[vk::binding(160, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufPrimaryToReflRefr_Sampled;

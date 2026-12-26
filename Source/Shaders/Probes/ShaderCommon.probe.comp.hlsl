@@ -110,7 +110,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          globalUniform.proceduralSkyAtmoExtinction.x + globalUniform.proceduralSkyCosmicMeta.x +
          globalUniform.proceduralPlanetDirRadius[0].x + globalUniform.proceduralPlanetAlbedoSeed[0].x +
          globalUniform.proceduralPlanetAtmo[0].x + globalUniform.proceduralPlanetRingNormalInner[0].x +
-         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x;
+         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x +
+         float(globalUniform.sceneFeatureParams.x);
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);
@@ -297,14 +298,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufSurfacePosition_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufSurfacePosition_Prev_Sampler, uv, 0.0).x;
 
-    // framebufVisibilityBuffer  rgba32f
-    framebufVisibilityBuffer[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufVisibilityBuffer  rg32ui
+    framebufVisibilityBuffer[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufVisibilityBuffer[pix].x);
     v += float(framebufVisibilityBuffer_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufVisibilityBuffer_Sampler, uv, 0.0).x;
 
-    // framebufVisibilityBuffer_Prev  rgba32f
-    framebufVisibilityBuffer_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufVisibilityBuffer_Prev  rg32ui
+    framebufVisibilityBuffer_Prev[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufVisibilityBuffer_Prev[pix].x);
     v += float(framebufVisibilityBuffer_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufVisibilityBuffer_Prev_Sampler, uv, 0.0).x;
@@ -963,7 +964,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2ParticleLayer_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2ParticleLayer_Sampler, uv, 0.0).x;
 
-    // framebufQ2Subsurface  rgba16f
+    // framebufQ2Subsurface  rgba8
     framebufQ2Subsurface[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2Subsurface[pix].x);
     v += float(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)).x);

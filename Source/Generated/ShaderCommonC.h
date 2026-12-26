@@ -240,6 +240,15 @@ namespace qray
 #define VOLUME_ENABLE_NONE (0)
 #define VOLUME_ENABLE_SIMPLE (1)
 #define VOLUME_ENABLE_VOLUMETRIC (2)
+#define SCENE_FEATURE_HAS_GLASS (1 << 0)
+#define SCENE_FEATURE_HAS_ALPHA_TESTED (1 << 1)
+#define SCENE_FEATURE_HAS_REFL_REFR (1 << 2)
+#define SCENE_FEATURE_HAS_SUBSURFACE (1 << 3)
+#define SCENE_FEATURE_HAS_FOG_VOLUMES (1 << 4)
+#define SCENE_FEATURE_HAS_GOD_RAYS (1 << 5)
+#define SCENE_FEATURE_HAS_WATER_OR_ACID (1 << 6)
+#define SCENE_FEATURE_HAS_SURFACE_STAINS (1 << 7)
+#define SCENE_FEATURE_HAS_LIQUID_WAVES (1 << 8)
 
 struct ShVertex
 {
@@ -407,6 +416,7 @@ struct ShGlobalUniform
     float proceduralPlanetRingNormalInner[16];
     float proceduralPlanetRingColorOuter[16];
     float proceduralPlanetMeta[16];
+    uint32_t sceneFeatureParams[4];
 };
 
 struct ShGeometryInstance
