@@ -16,9 +16,11 @@
 //
 // Direct ReSTIR, dispatch 1 of 2 (only when ReSTIR is on): initial candidates (grid / cluster /
 // global lights plus the sun), the canonical shadow test BEFORE reuse, and the temporal merge of
-// the previous frame's final reservoir. Writes the intermediate slot only; RtRaygenDirect.rgen
+// the previous frame's final reservoir. Writes the intermediate slot only; CmDirect.comp
 // then does the current-frame spatial reuse, the final visibility and the shading.
 
+#define COMPUTE_SHADER_INLINE_RT 1
+#define QR_INLINE_SHADOW_FULL 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 0
 
 #define DESC_SET_TLAS 0
@@ -40,10 +42,14 @@
 #include "Subsurface.hlsli"
 #include "DirectRestirShading.hlsli"
 
-[shader("raygeneration")]
-void main()
+[numthreads(8, 4, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    const int2 pix = (int2)DispatchRaysIndex().xy;
+    const int2 pix = int2(dispatchThreadID.xy);
+    if (pix.x >= int(globalUniform.renderWidth) || pix.y >= int(globalUniform.renderHeight))
+    {
+        return;
+    }
 
     float metallic = 0.0;
     Surface surf = q2DirectFetchMinimalSurface(pix, metallic);
@@ -54,11 +60,6 @@ void main()
         return;
     }
 
-    const uint seed = (globalUniform.fltEnable.y >= 0.5)
-        ? getRandomSeed(pix, globalUniform.frameId)
-        : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
-    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
-    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int gridCell = q2GetLightGridCell(surf.position);
     if (q2RestirShouldUseAdaptiveNee(gridCell))
     {
@@ -68,6 +69,12 @@ void main()
             uint(LIGHT_INDEX_NONE));
         return;
     }
+
+    const uint seed = (globalUniform.fltEnable.y >= 0.5)
+        ? getRandomSeed(pix, globalUniform.frameId)
+        : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const float sssMask = ((globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u)
         ? getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)))
         : 0.0;
@@ -103,14 +110,16 @@ void main()
     q2RestirInitScreenVisContext(pix, regularPix, surf, visCtx);
 
     ShRestirReservoir history;
-    Q2RestirShadeParams prevParams;
+    int2 historyPacked = pix;
+    bool historyIsSplit = false;
     uint sunHint;
     const bool hasHistory = q2RestirFetchTemporalHistoryEx(
-        pix, regularPix, surf, params, history, prevParams, sunHint, visCtx);
+        pix, regularPix, surf, history, historyPacked, historyIsSplit, sunHint, visCtx);
 
     float unoccludedMeanW = 0.0;
-    ShRestirReservoir reservoir = q2RestirSampleCanonicalFiltered(
-        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW);
+    uint screenOccHintLight = uint(LIGHT_INDEX_NONE);
+    ShRestirReservoir reservoir = q2RestirSampleCanonicalFilteredEx(
+        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW, screenOccHintLight);
 
     const uint tileSlot = (uint(max(regularPix.x, 0)) + uint(max(regularPix.y, 0)) * 2u) % 5u;
     uint occHintLight = (visCtx.occCount > 0u)
@@ -119,6 +128,11 @@ void main()
     const uint altOccHintLight = (visCtx.occCount > 1u)
         ? visCtx.occLights[(tileSlot + 1u) % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
+    if (screenOccHintLight != uint(LIGHT_INDEX_NONE) &&
+        (occHintLight == uint(LIGHT_INDEX_NONE) || tileSlot == 0u))
+    {
+        occHintLight = screenOccHintLight;
+    }
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
     float3 canonTint = (float3)0.0;
@@ -178,10 +192,25 @@ void main()
         }
     }
 
+    const bool canonWasVisibleInRes =
+        (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u &&
+        canonicalLight != uint(LIGHT_INDEX_NONE) &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight;
+
     if (hasHistory)
     {
+        const Q2RestirShadeParams prevParams = q2RestirFetchPrevShadeParams(
+            historyPacked, historyIsSplit, surf.toViewerDir, params);
         q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
                             rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
+    }
+
+    if (canonWasVisibleInRes &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight)
+    {
+        reservoir.lightIndex = q2RestirPackLightSample(canonicalLight, canonSeed16);
     }
 
     if ((flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) == 0u &&

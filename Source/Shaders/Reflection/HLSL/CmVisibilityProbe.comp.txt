@@ -1,6 +1,12 @@
 # Format: 1
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
-=== block set 2 binding 0
+=== block pushconstant
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 float32
+[3] offset 12 uint32
+=== block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
 [1] offset 64 m4(v4(float32)) matrixstride 16
@@ -149,43 +155,8 @@
 [144] offset 3968 array[4](v4(float32)) stride 16
 [145] offset 4032 array[4](v4(float32)) stride 16
 [146] offset 4096 array[4](v4(float32)) stride 16
-=== block set 3 binding 0
-
-[0] offset 0 float32
-[1] offset 4 float32
-[2] offset 8 float32
-[3] offset 12 uint32
-[4] offset 16 float32
-[5] offset 20 float32
-[6] offset 24 float32
-[7] offset 28 float32
-[8] offset 32 float32
-[9] offset 36 float32
-[10] offset 40 uint32
-[11] offset 44 uint32
-[12] offset 48 uint32
-=== block set 3 binding 1
-
-[0] offset 0 float32
-[1] offset 4 float32
-[2] offset 8 float32
-[3] offset 12 uint32
-[4] offset 16 float32
-[5] offset 20 float32
-[6] offset 24 float32
-[7] offset 28 float32
-[8] offset 32 float32
-[9] offset 36 float32
-[10] offset 40 uint32
-[11] offset 44 uint32
-[12] offset 48 uint32
-=== block set 3 binding 2
-
-[0] offset 0 array[](uint32) stride 4
-=== block set 3 binding 3
-
-[0] offset 0 array[](uint32) stride 4
-=== block set 3 binding 4
+[147] offset 4160 v4(uint32)
+=== block set 2 binding 4
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
 [1] offset 64 m4(v4(float32)) matrixstride 16
@@ -210,60 +181,44 @@
 [20] offset 244 float32
 [21] offset 248 float32
 [22] offset 252 uint32
-=== builtin InstanceCustomIndexKHR
-int32
-=== builtin InstanceId
-int32
-=== builtin PrimitiveId
-int32
-=== builtin RayGeometryIndexKHR
-int32
-=== builtin RayTmaxKHR
-float32
-=== builtin WorldRayDirectionKHR
-v3(float32)
-=== capability RayTracingKHR
+=== block set 3 binding 0
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+=== block set 4 binding 0
+
+[0] offset 0 array[10](uint32) stride 4
+[1] offset 40 array[22](uint32) stride 4
+[2] offset 128 array[16](uint32) stride 4
+=== builtin GlobalInvocationId
+v3(int32)
+=== capability RayQueryKHR
 declared
-=== capability RuntimeDescriptorArray
+=== capability Shader
 declared
-=== capability SampledImageArrayNonUniformIndexing
-declared
-=== capability ShaderNonUniform
-declared
-=== descriptor set 2 binding 0
+=== descriptor set 0 binding 0
+accelerationstructure
+=== descriptor set 0 binding 0: storage class
+UniformConstant
+=== descriptor set 1 binding 0
 struct
-=== descriptor set 2 binding 0: storage class
+=== descriptor set 1 binding 0: storage class
 Uniform
+=== descriptor set 2 binding 4
+struct nonwritable
+=== descriptor set 2 binding 4: storage class
+StorageBuffer
 === descriptor set 3 binding 0
 struct nonwritable
 === descriptor set 3 binding 0: storage class
 StorageBuffer
-=== descriptor set 3 binding 1
-struct nonwritable
-=== descriptor set 3 binding 1: storage class
-StorageBuffer
-=== descriptor set 3 binding 2
-struct nonwritable
-=== descriptor set 3 binding 2: storage class
-StorageBuffer
-=== descriptor set 3 binding 3
-struct nonwritable
-=== descriptor set 3 binding 3: storage class
-StorageBuffer
-=== descriptor set 3 binding 4
-struct nonwritable
-=== descriptor set 3 binding 4: storage class
-StorageBuffer
 === descriptor set 4 binding 0
-image:2D:0:0:0:1:Unknown
+struct
 === descriptor set 4 binding 0: storage class
-UniformConstant
-=== descriptor set 4 binding 1
-sampler
-=== descriptor set 4 binding 1: storage class
-UniformConstant
+StorageBuffer
 === entry point
-AnyHitKHR main
-=== extension SPV_KHR_ray_tracing
+GLCompute main
+=== extension SPV_KHR_ray_query
 declared
 === workgroup size
+64 1 1

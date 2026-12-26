@@ -1930,7 +1930,7 @@ bool RhiRtGodRaysPass::RecordActiveRenderInput(const RenderInputs &inputs,
     ClearLightShaftScratch(inputs.pCommandList);
 
     const bool sunRefl = sunGodRaysActive && params.godRaysEnabled != 0u && inputs.traceReflections;
-    const bool volumeRefl = volumeShaftsActive && inputs.traceReflections;
+    const bool volumeRefl = volumeShaftsActive && inputs.traceReflections && inputs.hasRefractGeometry;
     const bool reflectionsFollow = sunRefl || volumeRefl;
 
     if (volumeShaftsActive && !volumeRefl)
@@ -2033,18 +2033,14 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
 
     AnnounceFrameImages(pCommandList, target);
 
-    if (runVolumeShafts)
-    {
-        RecordVolumeShaftsDispatch(pCommandList, frameIndex, target, width, height, target.halfResLightShafts);
-    }
-
     // The reflected-segment accumulation (passIndex 1), only while the host's
     // `params.godRaysEnabled` still says the shader is not on the clear path (the input call's
     // return carried the other gate). It adds its inscatter on top of the primary result in the same
     // UAV; the explicit same-state requirement covers the whole gap since that write - the
     // reflect/refract pass in between does not touch image 63 - and documents the write -> read
     // ordering of the accumulation (the backend also re-requires the UAV-binding set on every state
-    // set, vulkan-state-tracking.cpp:111).
+    // set, vulkan-state-tracking.cpp:111). Dispatch before the volume accum/blur so both overlap
+    // prior to the final barrier into CmGodRaysFilter.
     if (runSunRefl && godRaysEnabled != 0)
     {
         RequireImageUnorderedAccess(pCommandList, target, IMAGE_GOD_RAYS);
@@ -2073,6 +2069,11 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
                        { shadowSet, paramsSets[frameIndex], target.traceFramebufferSet,
                          target.uniformSet, blueNoiseSet, cloudShadowBinding.GetSet() },
                        traceGroupsX, traceGroupsY, 1, &passIndexReflections);
+    }
+
+    if (runVolumeShafts)
+    {
+        RecordVolumeShaftsDispatch(pCommandList, frameIndex, target, width, height, target.halfResLightShafts);
     }
 
     // The full-resolution bilateral upscale the input call deferred: after every trace pass, so it

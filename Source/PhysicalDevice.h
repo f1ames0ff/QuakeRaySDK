@@ -40,7 +40,6 @@ public:
     const VkPhysicalDeviceProperties &GetProperties() const;
     const VkPhysicalDeviceDriverProperties &GetDriverProperties() const;
     const VkPhysicalDeviceMemoryProperties &GetMemoryProperties() const;
-    const VkPhysicalDeviceRayTracingPipelinePropertiesKHR &GetRTPipelineProperties() const;
     const VkPhysicalDeviceAccelerationStructurePropertiesKHR &GetASProperties() const;
 
     uint32_t GetMemoryTypeIndex(uint32_t memoryTypeBits,
@@ -52,7 +51,6 @@ private:
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceDriverProperties driverProperties;
     VkPhysicalDeviceMemoryProperties memoryProperties;
-    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipelineProperties;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties;
 };
 

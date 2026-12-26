@@ -2239,11 +2239,25 @@ void CheckLowQualitySoftnessAndLowAltThick(nvrhi::IDevice *device,
         maxDriftFaces = std::max(maxDriftFaces, clouds.GetLastUpdatedFaceCount());
     }
 
+    renderAtQuality(1, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.0f);
+    uint32_t maxLowFpsDriftFaces = 0u;
+    for (uint32_t f = 1u; f <= 5u; ++f)
+    {
+        const bool updated = renderAtQuality(f % 2u, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.04f * float(f));
+        Require(updated, "animated 25 FPS ultra clouds must update");
+        maxLowFpsDriftFaces = std::max(maxLowFpsDriftFaces, clouds.GetLastUpdatedFaceCount());
+    }
+    const bool jumpUpdated = renderAtQuality(0, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.04f * 5.0f + 2.0f);
+    Require(jumpUpdated, "large cloud time jump must update");
+    const uint32_t jumpFaces = clouds.GetLastUpdatedFaceCount();
+
     std::cout << "Low/medium/low-alt/ultra check: lowRipple=" << lowRipple
               << ", medRipple=" << medRipple
               << ", lowAltCov=" << lowAltMetrics.coveredFraction
               << " (coh=" << lowAltMetrics.coherence << ")"
-              << ", ultraMaxDriftFaces=" << maxDriftFaces << '\n';
+              << ", ultraMaxDriftFaces=" << maxDriftFaces
+              << ", ultraLowFpsMaxDriftFaces=" << maxLowFpsDriftFaces
+              << ", jumpFaces=" << jumpFaces << '\n';
 
     Require(lowRipple < 0.020, "low quality cloud sky shows slicing/dithering ripple: " + std::to_string(lowRipple));
     Require(medRipple < 0.015, "medium quality cloud sky shows slicing/dithering ripple: " + std::to_string(medRipple));
@@ -2253,6 +2267,10 @@ void CheckLowQualitySoftnessAndLowAltThick(nvrhi::IDevice *device,
             "low-altitude thick cloud layer stretched into fragmented streaks: " + std::to_string(lowAltMetrics.coherence));
     Require(maxDriftFaces >= 1u && maxDriftFaces <= 2u,
             "ultra quality rebuilt all faces every animated frame instead of staggering: " + std::to_string(maxDriftFaces));
+    Require(maxLowFpsDriftFaces >= 1u && maxLowFpsDriftFaces <= 2u,
+            "25 FPS ultra quality rebuilt all faces instead of staggering: " + std::to_string(maxLowFpsDriftFaces));
+    Require(jumpFaces == 5u,
+            "large cloud time jump must rebuild all 5 sky faces: " + std::to_string(jumpFaces));
 }
 
 struct TodCloudStats
@@ -3016,6 +3034,10 @@ std::array<float, 4> RenderAndProbeCloudShadowCase(nvrhi::IDevice *device,
     Require(placement[0] > 0.5f, "active celestial caster must enable cloud shadow placement");
     Require(clouds.ResolveShadowPlacement(cfg.layer, cfg.shadow, cfg.quality)[0] > 0.5f,
             "ResolveShadowPlacement must enable active celestial caster");
+    qray::RhiCloudsPass::ShadowParams disabledShadow = cfg.shadow;
+    disabledShadow.cloudMarch[2] = -1.0f;
+    Require(qray::RhiCloudsPass::MakeShadowPlacement(cfg.layer, disabledShadow)[0] < 0.5f,
+            "disabled celestial caster must turn off cloud shadow placement");
     const auto uniform = BuildCloudShadowProbeUniform(cfg.layer, placement, cfg.customDir, cfg.camPos);
     const auto probe = Probe(device, frames, clouds, sky, uniform, probePath, false);
     return { probe[36], probe[37], probe[38], probe[39] };

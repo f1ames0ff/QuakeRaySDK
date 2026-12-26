@@ -123,7 +123,8 @@
 //    51..53 lerp() with the arguments swapped, negative control (slots 52, 53 differ by one ulp)
 //    54..56 boostEmissionChroma without the max(), negative control (slot 55 differs by one ulp)
 
-// don't need albedo for direct illumination, as in RtRaygenDirect.rgen
+// don't need albedo for direct illumination, as in CmDirect.comp
+#define COMPUTE_SHADER_INLINE_RT 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 0
 
 #define DESC_SET_TLAS 0
@@ -149,7 +150,7 @@
 #define PROBE_ROT_MAT4 float4x4(0.776040196, -0.236367688, 0.584715307, 0.0, 0.325951606, 0.944010019, -0.0509958975, 0.0, -0.53992331, 0.230163753, 0.809634149, 0.0, 0.0, 0.0, 0.0, 1.0)
 #define PROBE_DIRECTION float3(1.0, 2.0, 3.0)
 
-[shader("raygeneration")]
+[numthreads(1, 1, 1)]
 void main()
 {
     float v = 0.0;
@@ -225,10 +226,10 @@ void main()
     probeOutput[29] = (float)RAY_STATS_CATEGORY_SHADOW_INDIRECT;
     probeOutput[30] = (float)RAY_STATS_CATEGORY_COUNT;
 
-    probeOutput[31] = (float)PAYLOAD_INDEX_DEFAULT;
-    probeOutput[32] = (float)PAYLOAD_INDEX_SHADOW;
-    probeOutput[33] = (float)SBT_INDEX_MISS_DEFAULT;
-    probeOutput[34] = (float)SBT_INDEX_MISS_SHADOW;
+    probeOutput[31] = 0.0;
+    probeOutput[32] = 1.0;
+    probeOutput[33] = 0.0;
+    probeOutput[34] = 1.0;
     probeOutput[35] = 1.0 / M_PI;
 
     probeOutput[36] = (float)(RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES);
@@ -275,7 +276,7 @@ void main()
     // tracing functions and both payload types -- and with them the payload locations 0 and 1 -- in
     // the module. The default payload is traced before the shadow payload: see the header comment.
     // The results are discarded, exactly as in the golden half.
-    tracePrimaryRay(PROBE_DIRECTION, float3(0.0, 0.0, 1.0));
+    tracePrimaryRay(PROBE_DIRECTION, float3(0.0, 0.0, 1.0), int2(0, 0));
     traceReflectionRefractionRay(PROBE_DIRECTION, float3(0.0, 0.0, 1.0), 0u, 0u, false);
     traceIndirectRay(0u, PROBE_DIRECTION, float3(0.0, 0.0, 1.0));
 

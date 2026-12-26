@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.96.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.97.1 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -916,6 +916,57 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_vertex_transform_gpu PROPERTIES TIMEOUT 60
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    set(QR_RAY_QUERY_PROBE "${QR_PROBE_DIR}/RayQueryRegressionProbe.comp.spv")
+    add_custom_command(OUTPUT "${QR_RAY_QUERY_PROBE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
+        COMMAND "${QR_DXC}" -spirv -fspv-target-env=vulkan1.2 -T cs_6_2 -E main
+            -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_ray_query
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/RayQueryRegressionProbe.comp.hlsl"
+            -Fo "${QR_RAY_QUERY_PROBE}"
+        DEPENDS
+            Tests/RayQueryRegressionProbe.comp.hlsl
+            Source/Shaders/AlphaTestInline.hlsli
+            Source/Shaders/Media.hlsli
+            Source/Shaders/Structs.hlsli
+            Source/Shaders/ShaderCommonHLSLFunc.hlsli
+            Source/Shaders/TurbWarp.hlsli
+            Source/Shaders/Utils.hlsli
+            Source/Shaders/VertexData.hlsli
+            Source/Shaders/VertexTransform.hlsli
+            Source/Generated/ShaderCommonHLSL.hlsli
+        VERBATIM)
+    add_executable(qray_ray_query_regression_gpu Tests/RayQueryRegressionGpu.cpp
+        "${QR_RAY_QUERY_PROBE}")
+    target_compile_features(qray_ray_query_regression_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_ray_query_regression_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_ray_query_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_ray_query_regression_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_ray_query_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_ray_query_regression_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_ray_query_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_ray_query_regression_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_ray_query_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_ray_query_regression_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_ray_query_regression_gpu COMMAND qray_ray_query_regression_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_RAY_QUERY_PROBE}")
+    set_tests_properties(qray_ray_query_regression_gpu PROPERTIES TIMEOUT 60
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     set(QR_PROBE_DEPENDENCIES
         Tests/CloudsProbe.comp.hlsl
         Source/Shaders/SkyMotion.hlsli
@@ -1782,7 +1833,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.96.0")
+set(QRAY_RENDERER_VERSION "0.97.1")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

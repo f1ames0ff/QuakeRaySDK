@@ -39,6 +39,7 @@ namespace
 {
 
 constexpr const char *SHADER_FILE_NAME = "CmWaterMurk.comp.spv";
+constexpr const char *INDIRECT_SHADER_FILE_NAME = "CmWaterMurkIndirect.comp.spv";
 constexpr const char *UPSAMPLE_SHADER_FILE_NAME = "CmWaterMurkUpsample.comp.spv";
 constexpr float kTeleportResetDistanceSq = 64.0f;
 
@@ -159,18 +160,64 @@ nvrhi::TextureHandle CreateHistoryTarget(nvrhi::IDevice *device,
     return rhi::createTexture(device, desc, desc.debugName);
 }
 
-template <typename Target>
-bool IsMurkSetCacheValid(const Target &target,
-                         uint32_t writeIndex,
-                         nvrhi::IBuffer *cb,
-                         nvrhi::ITexture *colorCur,
-                         nvrhi::ITexture *guideCur)
+struct MurkSetKeys
 {
-    return target.murkUniformRef == cb &&
-           target.murkSets[writeIndex] != nullptr &&
-           target.upsampleSets[writeIndex] != nullptr &&
-           target.colorRefs[writeIndex] == colorCur &&
-           target.guideRefs[writeIndex] == guideCur;
+    uint32_t writeIndex = 0u;
+    nvrhi::IBuffer *cb = nullptr;
+    nvrhi::IBuffer *bboxState = nullptr;
+    nvrhi::IBuffer *indirectArgs = nullptr;
+    nvrhi::ITexture *colorCur = nullptr;
+    nvrhi::ITexture *guideCur = nullptr;
+    nvrhi::ITexture *tileMaskCur = nullptr;
+};
+
+template <typename Target>
+bool IsMurkSetCacheValid(const Target &target, const MurkSetKeys &keys)
+{
+    const uint32_t w = keys.writeIndex;
+    return target.murkUniformRef == keys.cb &&
+           target.bboxStateRef == keys.bboxState &&
+           target.indirectArgsRef == keys.indirectArgs &&
+           target.indirectSet != nullptr &&
+           target.murkSets[w] != nullptr &&
+           target.upsampleSets[w] != nullptr &&
+           target.colorRefs[w] == keys.colorCur &&
+           target.guideRefs[w] == keys.guideCur &&
+           target.tileMaskRefs[w] == keys.tileMaskCur;
+}
+
+bool AreMurkHistoryTexturesReady(const nvrhi::TextureHandle *colorTex,
+                                 const nvrhi::TextureHandle *guideTex,
+                                 const nvrhi::TextureHandle *tileMaskTex)
+{
+    return colorTex[0] != nullptr && colorTex[1] != nullptr &&
+           guideTex[0] != nullptr && guideTex[1] != nullptr &&
+           tileMaskTex[0] != nullptr && tileMaskTex[1] != nullptr;
+}
+
+bool AreMurkSetInputsReady(const MurkSetKeys &keys,
+                           nvrhi::ITexture *colorPrev,
+                           nvrhi::ITexture *guidePrev,
+                           nvrhi::ITexture *tileMaskPrev)
+{
+    return keys.cb != nullptr && keys.bboxState != nullptr && keys.indirectArgs != nullptr &&
+           keys.colorCur != nullptr && keys.guideCur != nullptr && keys.tileMaskCur != nullptr &&
+           colorPrev != nullptr && guidePrev != nullptr && tileMaskPrev != nullptr;
+}
+
+template <typename Ctx, typename Target>
+void RetireMurkSlotSets(Ctx *frameContext, Target &target, uint32_t writeIndex)
+{
+    if (target.murkSets[writeIndex] != nullptr)
+    {
+        frameContext->Retire(target.murkSets[writeIndex]);
+        target.murkSets[writeIndex] = nullptr;
+    }
+    if (target.upsampleSets[writeIndex] != nullptr)
+    {
+        frameContext->Retire(target.upsampleSets[writeIndex]);
+        target.upsampleSets[writeIndex] = nullptr;
+    }
 }
 
 } // namespace
@@ -204,10 +251,13 @@ bool RhiWaterMurkPass::CreateShadersAndLayouts(const char *shaderFolderPath)
     computeShader = rhi::loadShader(
         device, BuildShaderPath(shaderFolderPath, SHADER_FILE_NAME),
         nvrhi::ShaderType::Compute, "RhiWaterMurkPass shader");
+    indirectShader = rhi::loadShader(
+        device, BuildShaderPath(shaderFolderPath, INDIRECT_SHADER_FILE_NAME),
+        nvrhi::ShaderType::Compute, "RhiWaterMurkPass indirect");
     upsampleShader = rhi::loadShader(
         device, BuildShaderPath(shaderFolderPath, UPSAMPLE_SHADER_FILE_NAME),
         nvrhi::ShaderType::Compute, "RhiWaterMurkPass upsample");
-    if (computeShader == nullptr || upsampleShader == nullptr)
+    if (computeShader == nullptr || indirectShader == nullptr || upsampleShader == nullptr)
     {
         return false;
     }
@@ -226,7 +276,20 @@ bool RhiWaterMurkPass::CreateShadersAndLayouts(const char *shaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(7u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(8u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(9u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(10u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(11u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(12u));
         murkLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(DirectRawOffsets());
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2u));
+        indirectLayout = device->createBindingLayout(desc);
     }
 
     {
@@ -240,10 +303,12 @@ bool RhiWaterMurkPass::CreateShadersAndLayouts(const char *shaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(6u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(7u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8u));
         upsampleLayout = device->createBindingLayout(desc);
     }
 
-    if (murkLayout == nullptr || upsampleLayout == nullptr ||
+    if (murkLayout == nullptr || indirectLayout == nullptr || upsampleLayout == nullptr ||
         !cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
     {
         LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass binding layouts");
@@ -270,6 +335,20 @@ bool RhiWaterMurkPass::CreatePipelines()
         if (pipeline == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass compute pipeline");
+            return false;
+        }
+    }
+
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = indirectShader;
+        desc.bindingLayouts = {
+            indirectLayout,
+        };
+        indirectPipeline = rhi::createComputePipeline(device, desc, "RhiWaterMurkPass indirect pipeline");
+        if (indirectPipeline == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create RhiWaterMurkPass indirect pipeline");
             return false;
         }
     }
@@ -308,6 +387,35 @@ bool RhiWaterMurkPass::CreatePersistentResources()
         {
             return false;
         }
+
+        nvrhi::BufferDesc bboxDesc;
+        bboxDesc.byteSize = 10u * sizeof(uint32_t);
+        bboxDesc.structStride = sizeof(uint32_t);
+        bboxDesc.canHaveUAVs = true;
+        bboxDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        bboxDesc.keepInitialState = true;
+        bboxDesc.debugName = "RhiWaterMurkPass bbox state " + std::to_string(f);
+        bboxStateBuffers[f] = rhi::createBuffer(device, bboxDesc, bboxDesc.debugName);
+        if (bboxStateBuffers[f] == nullptr)
+        {
+            return false;
+        }
+
+        nvrhi::BufferDesc indDesc;
+        indDesc.byteSize = 4u * sizeof(uint32_t);
+        indDesc.structStride = sizeof(uint32_t);
+        indDesc.canHaveUAVs = true;
+        indDesc.isDrawIndirectArgs = true;
+        indDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
+        indDesc.keepInitialState = true;
+        indDesc.debugName = "RhiWaterMurkPass indirect args " + std::to_string(f);
+        indirectArgsBuffers[f] = rhi::createBuffer(device, indDesc, indDesc.debugName);
+        if (indirectArgsBuffers[f] == nullptr)
+        {
+            return false;
+        }
+
+        bboxClearPending[f] = true;
     }
     return true;
 }
@@ -363,6 +471,10 @@ void RhiWaterMurkPass::RetireFrameTargetSets(FrameTarget &target)
                 frameContext->Retire(target.upsampleSets[i]);
             }
         }
+        if (target.indirectSet != nullptr)
+        {
+            frameContext->Retire(target.indirectSet);
+        }
         if (target.tlasSet != nullptr)
         {
             frameContext->Retire(target.tlasSet);
@@ -393,9 +505,14 @@ void RhiWaterMurkPass::RetireHistoryTextures()
             {
                 frameContext->Retire(murkGuideTextures[i]);
             }
+            if (tileMaskTextures[i] != nullptr)
+            {
+                frameContext->Retire(tileMaskTextures[i]);
+            }
         }
         murkColorTextures[i] = nullptr;
         murkGuideTextures[i] = nullptr;
+        tileMaskTextures[i] = nullptr;
     }
     targetWidth = 0u;
     targetHeight = 0u;
@@ -415,19 +532,26 @@ void RhiWaterMurkPass::Destroy()
     {
         targets[f] = FrameTarget{};
         paramsBuffers[f] = nullptr;
+        bboxStateBuffers[f] = nullptr;
+        indirectArgsBuffers[f] = nullptr;
+        bboxClearPending[f] = false;
     }
     for (uint32_t i = 0u; i < 2u; i++)
     {
         murkColorTextures[i] = nullptr;
         murkGuideTextures[i] = nullptr;
+        tileMaskTextures[i] = nullptr;
     }
 
     cloudShadowBinding = rhi::RhiCloudShadowBinding{};
     upsamplePipeline = nullptr;
+    indirectPipeline = nullptr;
     pipeline = nullptr;
     upsampleLayout = nullptr;
+    indirectLayout = nullptr;
     murkLayout = nullptr;
     upsampleShader = nullptr;
+    indirectShader = nullptr;
     computeShader = nullptr;
 
     historyClearPending = false;
@@ -466,14 +590,16 @@ bool RhiWaterMurkPass::EnsureRenderTargets(uint32_t width, uint32_t height)
     }
 
     if (targetWidth == width && targetHeight == height &&
-        murkColorTextures[0] != nullptr && murkColorTextures[1] != nullptr &&
-        murkGuideTextures[0] != nullptr && murkGuideTextures[1] != nullptr)
+        AreMurkHistoryTexturesReady(murkColorTextures.data(), murkGuideTextures.data(),
+                                    tileMaskTextures.data()))
     {
         return true;
     }
 
     RetireHistoryTextures();
 
+    const uint32_t tileW = (grid.halfOddWidth + 7u) / 8u;
+    const uint32_t tileH = (grid.halfHeight + 7u) / 8u;
     for (uint32_t i = 0u; i < 2u; i++)
     {
         murkColorTextures[i] = CreateHistoryTarget(
@@ -482,7 +608,11 @@ bool RhiWaterMurkPass::EnsureRenderTargets(uint32_t width, uint32_t height)
         murkGuideTextures[i] = CreateHistoryTarget(
             device, nvrhi::Format::RGBA32_FLOAT, grid.halfOddWidth, grid.halfHeight,
             "RhiWaterMurkPass guide " + std::to_string(i));
-        if (murkColorTextures[i] == nullptr || murkGuideTextures[i] == nullptr)
+        tileMaskTextures[i] = CreateHistoryTarget(
+            device, nvrhi::Format::R8_UINT, tileW, tileH,
+            "RhiWaterMurkPass tile mask " + std::to_string(i));
+        if (murkColorTextures[i] == nullptr || murkGuideTextures[i] == nullptr ||
+            tileMaskTextures[i] == nullptr)
         {
             RetireHistoryTextures();
             return false;
@@ -496,26 +626,52 @@ bool RhiWaterMurkPass::EnsureRenderTargets(uint32_t width, uint32_t height)
     return true;
 }
 
-void RhiWaterMurkPass::ClearPendingResources(nvrhi::ICommandList *pCommandList)
+void RhiWaterMurkPass::ClearPendingResources(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
 {
-    if (!historyClearPending || pCommandList == nullptr)
+    if (pCommandList == nullptr)
     {
         return;
     }
 
-    const nvrhi::Color zero(0.0f, 0.0f, 0.0f, 0.0f);
-    for (uint32_t i = 0u; i < 2u; i++)
+    if (historyClearPending)
     {
-        if (murkColorTextures[i] != nullptr)
+        const nvrhi::Color zero(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t i = 0u; i < 2u; i++)
         {
-            pCommandList->clearTextureFloat(murkColorTextures[i], nvrhi::AllSubresources, zero);
+            if (murkColorTextures[i] != nullptr)
+            {
+                pCommandList->clearTextureFloat(murkColorTextures[i], nvrhi::AllSubresources, zero);
+            }
+            if (murkGuideTextures[i] != nullptr)
+            {
+                pCommandList->clearTextureFloat(murkGuideTextures[i], nvrhi::AllSubresources, zero);
+            }
+            if (tileMaskTextures[i] != nullptr)
+            {
+                pCommandList->clearTextureUInt(tileMaskTextures[i], nvrhi::AllSubresources, 0u);
+            }
         }
-        if (murkGuideTextures[i] != nullptr)
-        {
-            pCommandList->clearTextureFloat(murkGuideTextures[i], nvrhi::AllSubresources, zero);
-        }
+        historyClearPending = false;
     }
-    historyClearPending = false;
+
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && bboxClearPending[frameIndex])
+    {
+        if (bboxStateBuffers[frameIndex] != nullptr)
+        {
+            static constexpr uint32_t kInitBboxState[10] = {
+                0u, 0u, 0xFFFFu, 0xFFFFu, 0u, 0u, 0xFFFFu, 0xFFFFu, 0u, 0u
+            };
+            rhi::writeBuffer(pCommandList, bboxStateBuffers[frameIndex],
+                             kInitBboxState, sizeof(kInitBboxState));
+        }
+        if (indirectArgsBuffers[frameIndex] != nullptr)
+        {
+            static constexpr uint32_t kZeroArgs[4] = {};
+            rhi::writeBuffer(pCommandList, indirectArgsBuffers[frameIndex],
+                             kZeroArgs, sizeof(kZeroArgs));
+        }
+        bboxClearPending[frameIndex] = false;
+    }
 }
 
 bool RhiWaterMurkPass::CollectFramebufferChanges(const FrameTarget &target,
@@ -568,6 +724,7 @@ void RhiWaterMurkPass::RetireFramebufferSets(FrameTarget &target)
         }
         target.colorRefs[i] = nullptr;
         target.guideRefs[i] = nullptr;
+        target.tileMaskRefs[i] = nullptr;
     }
 }
 
@@ -670,37 +827,45 @@ bool RhiWaterMurkPass::EnsureUniformSet(FrameTarget &target, nvrhi::IBuffer *uni
 bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex, uint32_t writeIndex)
 {
     nvrhi::IBuffer *const cb = paramsBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const bboxBuf = bboxStateBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const indBuf = indirectArgsBuffers[frameIndex].Get();
     nvrhi::ITexture *const colorCur = murkColorTextures[writeIndex].Get();
     nvrhi::ITexture *const guideCur = murkGuideTextures[writeIndex].Get();
+    nvrhi::ITexture *const tileMaskCur = tileMaskTextures[writeIndex].Get();
     nvrhi::ITexture *const colorPrev = murkColorTextures[writeIndex ^ 1u].Get();
     nvrhi::ITexture *const guidePrev = murkGuideTextures[writeIndex ^ 1u].Get();
-    if (cb == nullptr || colorCur == nullptr || guideCur == nullptr ||
-        colorPrev == nullptr || guidePrev == nullptr)
+    nvrhi::ITexture *const tileMaskPrev = tileMaskTextures[writeIndex ^ 1u].Get();
+    const MurkSetKeys keys{ writeIndex, cb, bboxBuf, indBuf, colorCur, guideCur, tileMaskCur };
+    if (!AreMurkSetInputsReady(keys, colorPrev, guidePrev, tileMaskPrev))
     {
         return false;
     }
-
-    if (IsMurkSetCacheValid(target, writeIndex, cb, colorCur, guideCur))
+    if (IsMurkSetCacheValid(target, keys))
     {
         return true;
     }
 
-    if (target.murkUniformRef != cb)
+    if (target.murkUniformRef != cb || target.bboxStateRef != bboxBuf || target.indirectArgsRef != indBuf)
     {
         RetireFramebufferSets(target);
+        if (target.indirectSet != nullptr)
+        {
+            frameContext->Retire(target.indirectSet);
+            target.indirectSet = nullptr;
+        }
     }
     else
     {
-        if (target.murkSets[writeIndex] != nullptr)
-        {
-            frameContext->Retire(target.murkSets[writeIndex]);
-            target.murkSets[writeIndex] = nullptr;
-        }
-        if (target.upsampleSets[writeIndex] != nullptr)
-        {
-            frameContext->Retire(target.upsampleSets[writeIndex]);
-            target.upsampleSets[writeIndex] = nullptr;
-        }
+        RetireMurkSlotSets(frameContext, target, writeIndex);
+    }
+
+    if (target.indirectSet == nullptr)
+    {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1u, bboxBuf));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2u, indBuf));
+        target.indirectSet = device->createBindingSet(d, indirectLayout);
     }
 
     {
@@ -715,6 +880,9 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, guidePrev));
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(8u, colorCur));
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(9u, guideCur));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(10u, tileMaskPrev));
+        d.addItem(nvrhi::BindingSetItem::Texture_UAV(11u, tileMaskCur));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(12u, bboxBuf));
         target.murkSets[writeIndex] = device->createBindingSet(d, murkLayout);
     }
 
@@ -727,17 +895,23 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[4]));
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(6u, target.fbTextures[5]));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, tileMaskCur));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8u, bboxBuf));
         target.upsampleSets[writeIndex] = device->createBindingSet(d, upsampleLayout);
     }
 
-    if (target.murkSets[writeIndex] == nullptr || target.upsampleSets[writeIndex] == nullptr)
+    if (target.indirectSet == nullptr || target.murkSets[writeIndex] == nullptr ||
+        target.upsampleSets[writeIndex] == nullptr)
     {
         return false;
     }
 
     target.murkUniformRef = cb;
+    target.bboxStateRef = bboxBuf;
+    target.indirectArgsRef = indBuf;
     target.colorRefs[writeIndex] = colorCur;
     target.guideRefs[writeIndex] = guideCur;
+    target.tileMaskRefs[writeIndex] = tileMaskCur;
     return true;
 }
 
@@ -770,7 +944,7 @@ bool RhiWaterMurkPass::PrepareBindings(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    ClearPendingResources(pCommandList);
+    ClearPendingResources(pCommandList, frameIndex);
 
     FrameTarget &target = targets[frameIndex];
     return EnsureFramebufferWraps(target, frameIndex, inputs) &&
@@ -823,12 +997,21 @@ void RhiWaterMurkPass::DispatchMurkPasses(nvrhi::ICommandList *pCommandList,
     }
 
     {
+        nvrhi::ComputeState indState;
+        indState.pipeline = indirectPipeline;
+        indState.addBindingSet(target.indirectSet);
+        pCommandList->setComputeState(indState);
+        pCommandList->dispatch(1u, 1u, 1u);
+    }
+
+    {
         nvrhi::ComputeState upState;
         upState.pipeline = upsamplePipeline;
+        upState.setIndirectParams(indirectArgsBuffers[frameIndex]);
         upState.addBindingSet(target.upsampleSets[writeIndex]);
         upState.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(upState);
-        pCommandList->dispatch((grid.oddWidth + 7u) / 8u, (grid.fullHeight + 7u) / 8u, 1u);
+        pCommandList->dispatchIndirect(0u);
     }
 
     for (uint32_t i = 0u; i < FB_INPUT_COUNT; i++)
@@ -845,7 +1028,7 @@ void RhiWaterMurkPass::SkipFrame(nvrhi::ICommandList *pCommandList, uint32_t fra
         return;
     }
 
-    ClearPendingResources(pCommandList);
+    ClearPendingResources(pCommandList, frameIndex);
     historyValid = false;
     hasPrevCameraPos = false;
 }
@@ -860,7 +1043,7 @@ void RhiWaterMurkPass::Render(nvrhi::ICommandList *pCommandList,
     }
 
     if (inputs.framebuffers == nullptr || inputs.width == 0u || inputs.height == 0u ||
-        !IsAboveWaterMurkActive(inputs.uniform))
+        !inputs.hasLiquidGeometry || !IsAboveWaterMurkActive(inputs.uniform))
     {
         SkipFrame(pCommandList, frameIndex);
         return;

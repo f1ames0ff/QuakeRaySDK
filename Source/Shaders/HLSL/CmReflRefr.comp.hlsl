@@ -20,24 +20,13 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Q2RTX-style reflection/refraction raygen (used on the Q2 core path).
-// Ported from Q2RTX reflect_refract.rgen; see the Q2_REFL_REFR_SHADER section
-// in RaygenPrimary.inl for the implementation.
+// Q2RTX-style reflection/refraction compute shader (Compute + inline RayQuery).
 //
-
-// HLSL counterpart of RtQ2ReflectRefract.rgen. The file is the golden's three lines: the
-// specialization constant, MATERIAL_MAX_ALBEDO_LAYERS and the entry point macro.
-//
-//   * layout (constant_id = 0) const uint maxAlbedoLayerCount = 0 -> [[vk::constant_id(0)]]
-//     const uint maxAlbedoLayerCount = 0: the same SpecId 0, uint, default 0.
-//   * #include "RaygenPrimary.inl" -> #include "RaygenPrimary.hlsli".
-//
-// No main() is defined here. The header's main(), guarded by Q2_REFL_REFR_SHADER and carrying
-// RAYGEN_PRIMARY_ENTRY_ATTR, is the raygen entry point, exactly as the golden's guarded main() is.
 
 [[vk::constant_id(0)]] const uint maxAlbedoLayerCount = 0;
 #define MATERIAL_MAX_ALBEDO_LAYERS maxAlbedoLayerCount
 
+#define COMPUTE_SHADER_INLINE_RT 1
 #define Q2_REFL_REFR_SHADER
 #include "RaygenPrimary.hlsli"
 #include "RayClearance.hlsli"

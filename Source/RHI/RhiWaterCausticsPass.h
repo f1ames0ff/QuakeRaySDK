@@ -142,6 +142,7 @@ public:
         uint64_t staticGeneration = 0u;
         RhiLiquidWavePass *pLiquidWavePass = nullptr;
         WaterCausticsSettings settings;
+        const float *viewProj = nullptr;
         uint32_t width = 0u;
         uint32_t height = 0u;
     };
@@ -177,9 +178,13 @@ private:
 
         nvrhi::IBuffer *causticsUniformRef = nullptr;
         nvrhi::IBuffer *causticsPoolRef = nullptr;
+        nvrhi::IBuffer *causticsBboxRef = nullptr;
+        nvrhi::IBuffer *causticsIndirectArgsRef = nullptr;
         nvrhi::ITexture *causticsHalfRef = nullptr;
         nvrhi::ITexture *causticsOutRef = nullptr;
+        nvrhi::ITexture *causticsTileMaskRef = nullptr;
         nvrhi::BindingSetHandle causticsSet;
+        nvrhi::BindingSetHandle indirectSet;
         nvrhi::BindingSetHandle upsampleSet;
 
         nvrhi::rt::IAccelStruct *topLevelRef = nullptr;
@@ -254,15 +259,20 @@ private:
     bool warnedMissingLightSet = false;
 
     nvrhi::ShaderHandle computeShader;
+    nvrhi::ShaderHandle indirectShader;
     nvrhi::ShaderHandle upsampleShader;
     nvrhi::BindingLayoutHandle causticsLayout;
+    nvrhi::BindingLayoutHandle indirectLayout;
     nvrhi::BindingLayoutHandle upsampleLayout;
     nvrhi::BindingLayoutHandle composeLayout;
     nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::ComputePipelineHandle indirectPipeline;
     nvrhi::ComputePipelineHandle upsamplePipeline;
     rhi::RhiLiquidWaveBinding liquidWaveBinding;
 
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> paramsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> bboxStateBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> indirectArgsBuffers = {};
     nvrhi::BufferHandle poolBuffer;
     nvrhi::TextureHandle fallbackBlackTex;
     nvrhi::BindingSetHandle fallbackComposeSet;
@@ -271,6 +281,7 @@ private:
 
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> halfCausticsTextures = {};
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> causticsTextures = {};
+    std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> tileMaskTextures = {};
     std::array<nvrhi::BindingSetHandle, MAX_FRAMES_IN_FLIGHT> composeBindingSets = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> textureClearPending = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> frameActive = {};
@@ -281,6 +292,7 @@ private:
     uint64_t uploadedStaticGeneration = 0u;
     uint32_t uploadedPoolCount = 0u;
     bool poolsUploaded = false;
+    std::vector<ShWaterCausticsPool> cachedAllPools;
 };
 
 } // namespace qray

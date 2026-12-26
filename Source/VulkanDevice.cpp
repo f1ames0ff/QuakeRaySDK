@@ -780,7 +780,8 @@ void PopulateCloudShadowCasterDirection(const RhiProceduralSkyPass::Params &p,
     cloudsShadow.sunDirection[0] = p.sunDirection[0];
     cloudsShadow.sunDirection[1] = p.sunDirection[1];
     cloudsShadow.sunDirection[2] = p.sunDirection[2];
-    cloudsShadow.cloudMarch[2] = 0.0f;
+    const bool zeroStrengthProceduralSun = p.skyTint[3] > 0.5f && p.sunTint[3] <= 1e-3f;
+    cloudsShadow.cloudMarch[2] = (p.sunDirection[3] <= 0.5f || zeroStrengthProceduralSun) ? -1.0f : 0.0f;
 }
 
 void AssignCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,

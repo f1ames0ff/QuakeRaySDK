@@ -3649,12 +3649,24 @@ public:
 
     std::vector<float> Run(const std::vector<float> &finalRgba,
                            const std::vector<float> &screenEmisRgba,
-                           float maxScreenColor)
+                           float maxScreenColor,
+                           bool enableGlassBlur = false,
+                           float glassAlpha = 0.0f)
     {
         const auto packedFinal = PackRGBA16F(finalRgba);
         const auto packedEmis = PackRGBA16F(screenEmisRgba);
         const std::vector<uint32_t> zeroUint(size_t(W) * H * 4u, 0u);
         const std::vector<uint16_t> zeroHalf(size_t(W) * H * 4u, 0u);
+        std::vector<uint16_t> glassHalf(size_t(W) * H * 4u, 0u);
+        if (glassAlpha != 0.0f)
+        {
+            const uint16_t alphaHalf = FloatToHalf(glassAlpha);
+            for (size_t i = 3u; i < glassHalf.size(); i += 4u)
+            {
+                glassHalf[i] = alphaHalf;
+            }
+        }
+        const uint32_t zeroIndirectArgs[4] = { 0u, H / 16u, 1u, 0u };
 
         ShGlobalUniform gu{};
         gu.renderWidth = W;
@@ -3664,7 +3676,8 @@ public:
         gu.emissionBlendMode = 1u;
         gu.emissionBlendStrength = 1.0f;
         gu.emissionMaxScreenColor = maxScreenColor;
-        gu.coreQ2RTX = 0u;
+        gu.coreQ2RTX = enableGlassBlur ? 1u : 0u;
+        gu.glassBlur = enableGlassBlur ? 1u : 0u;
 
         auto cmd = device->createCommandList();
         cmd->open();
@@ -3673,12 +3686,13 @@ public:
         cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 4u * sizeof(uint32_t));
         cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
-        cmd->writeTexture(glassTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(glassTex, 0, 0, glassHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(q2ColorTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
         cmd->writeTexture(screenEmisRtTex, 0, 0, zeroUint.data(), size_t(W) * sizeof(uint32_t));
         const uint32_t zeroArgs[4] = {};
         cmd->writeBuffer(indirectBuf, zeroArgs, sizeof(zeroArgs));
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        cmd->writeBuffer(indirectBuf, zeroIndirectArgs, sizeof(zeroIndirectArgs));
 
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
@@ -3687,11 +3701,18 @@ public:
         const uint32_t zeroPush = 0u;
         cmd->setPushConstants(&zeroPush, sizeof(zeroPush));
         cmd->dispatch(W / 16u, H / 16u);
+        cmd->copyBuffer(indirectReadbackBuf, 0, indirectBuf, 0, sizeof(lastIndirectArgs));
         cmd->close();
         device->executeCommandList(cmd);
         Require(device->waitForIdle(), "wait CmPrepareHdr");
+        auto *indirectData = device->mapBuffer(indirectReadbackBuf, nvrhi::CpuAccessMode::Read);
+        Require(indirectData != nullptr, "map PrepareHdr indirect args");
+        std::memcpy(lastIndirectArgs.data(), indirectData, sizeof(lastIndirectArgs));
+        device->unmapBuffer(indirectReadbackBuf);
         return ReadTextureRGBA(device, bloomInputTex);
     }
+
+    uint32_t LastIndirectGroupX() const { return lastIndirectArgs[0]; }
 
 private:
     nvrhi::TextureHandle MakeTex(FramebufferImageIndex idx)
@@ -3719,13 +3740,21 @@ private:
         Require(guBuf != nullptr, "create PrepareHdr uniform buffer");
 
         nvrhi::BufferDesc id;
-        id.byteSize = 16u;
-        id.structStride = 4u;
+        id.byteSize = sizeof(uint32_t) * 4u;
+        id.structStride = sizeof(uint32_t);
         id.canHaveUAVs = true;
         id.initialState = nvrhi::ResourceStates::UnorderedAccess;
         id.keepInitialState = true;
         indirectBuf = device->createBuffer(id);
-        Require(indirectBuf != nullptr, "create PrepareHdr indirect buffer");
+        Require(indirectBuf != nullptr, "create PrepareHdr indirect args buffer");
+
+        nvrhi::BufferDesc rbd;
+        rbd.byteSize = sizeof(uint32_t) * 4u;
+        rbd.cpuAccess = nvrhi::CpuAccessMode::Read;
+        rbd.initialState = nvrhi::ResourceStates::CopyDest;
+        rbd.keepInitialState = true;
+        indirectReadbackBuf = device->createBuffer(rbd);
+        Require(indirectReadbackBuf != nullptr, "create PrepareHdr indirect readback buffer");
 
         finalTex = MakeTex(FB_IMAGE_INDEX_FINAL);
         bloomInputTex = MakeTex(FB_IMAGE_INDEX_BLOOM_INPUT);
@@ -3790,7 +3819,7 @@ private:
         indirectSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, indirectBuf))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(1, screenRadianceTex)), indirectLayout);
-        Require(indirectLayout != nullptr && indirectSet != nullptr, "create PrepareHdr indirect set");
+        Require(guSet != nullptr && indirectLayout != nullptr && indirectSet != nullptr, "create PrepareHdr uniform/indirect sets");
         pushLayout = Layout(device, { nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)) });
         Require(pushLayout != nullptr, "create PrepareHdr push layout");
         pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv",
@@ -3801,9 +3830,10 @@ private:
     nvrhi::BindingLayoutHandle fbLayout, guLayout, indirectLayout, pushLayout;
     nvrhi::BindingSetHandle fbSet, guSet, indirectSet;
     nvrhi::ComputePipelineHandle pipeline;
-    nvrhi::BufferHandle guBuf, indirectBuf;
+    nvrhi::BufferHandle guBuf, indirectBuf, indirectReadbackBuf;
     nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
     nvrhi::TextureHandle q2ColorTex, screenEmisRtTex, screenRadianceTex;
+    std::array<uint32_t, 4> lastIndirectArgs{};
 };
 
 void CheckMultiLampBrightRoomEmissionAndBloom(nvrhi::IDevice *device, const std::string &shaders)
@@ -3836,6 +3866,12 @@ void CheckMultiLampBrightRoomEmissionAndBloom(nvrhi::IDevice *device, const std:
         "dimmer and brighter lamps preserve visible monotonic surface emission in bright rooms");
     Require(b05 > 0.03f && b10 > b05 && b50 > b10,
         "dimmer 0.5/1.0 lamps keep visible monotonic bloom alongside 5.0 lamp");
+
+    Require(hdrProbe.LastIndirectGroupX() == 0u,
+        "PrepareHdr leaves glassBlurDispatchArgs[0] zero when glass blur is inactive");
+    hdrProbe.Run(roomFinal, Image(PrepareHdrProbe::W, PrepareHdrProbe::H, 0.0f), 4.0f, true, 1.0f);
+    Require(hdrProbe.LastIndirectGroupX() == PrepareHdrProbe::W / 16u,
+        "PrepareHdr writes workgroup X count into Set 2 glassBlurDispatchArgs[0] when glass blur is active");
 }
 
 void CheckBloomScalesWithLampBrightness(nvrhi::IDevice *device, const std::string &shaders)

@@ -15,17 +15,9 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
-#include "ShaderCommonHLSLFunc.hlsli"
+[[vk::constant_id(0)]] const uint maxAlbedoLayerCount = 0;
+#define MATERIAL_MAX_ALBEDO_LAYERS maxAlbedoLayerCount
 
-struct HitAttributes
-{
-    float2 inBaryCoords;
-};
-
-[shader("closesthit")]
-void main(inout ShPayload g_payload, in HitAttributes attribs)
-{
-    g_payload.baryCoords = attribs.inBaryCoords;
-    g_payload.instIdAndIndex = packInstanceIdAndCustomIndex((int)InstanceIndex(), (int)InstanceID());
-    g_payload.geomAndPrimIndex = packGeometryAndPrimitiveIndex((int)GeometryIndex(), (int)PrimitiveIndex());
-}
+#define COMPUTE_SHADER_INLINE_RT 1
+#define RAYGEN_PRIMARY_SHADER
+#include "RaygenPrimary.hlsli"

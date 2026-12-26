@@ -47,6 +47,7 @@ struct DepthBoundsInput
     nvrhi::ITexture *occluderDepth = nullptr;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
+    bool hasLiquidGeometry = true;
 };
 
 class RhiLightShaftVolumePass final
@@ -196,6 +197,7 @@ public:
         const Params *pParams = nullptr;
         DepthBoundsInput depthBounds = {};
         bool mediumActive = true;
+        bool submergedMurkActive = false;
         const uint32_t *froxelDims = nullptr;
         bool froxelPrepopulated = false;
     };
@@ -286,7 +288,8 @@ private:
     void DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
                                  Target &target,
                                  nvrhi::IBindingSet *pLightSet,
-                                 const uint32_t froxelDims[3]);
+                                 const uint32_t froxelDims[3],
+                                 bool submergedMurkActive);
     bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               nvrhi::IBuffer *pUniformBuffer,
@@ -318,7 +321,7 @@ private:
     ResolvedSmokeBindings ResolveSmokeBindings() const;
     bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
     bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
-    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
+    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target, bool hasLiquidGeometry);
     bool BuildDepthBoundsSet(Target &target, uint32_t frameIndex,
                              const DepthBoundsInput &depthBounds, nvrhi::ITexture *pEffectiveOccluder);
 
@@ -331,6 +334,8 @@ private:
     bool created = false;
 
     nvrhi::ShaderHandle volumeShader;
+    nvrhi::ShaderHandle volumeSubmergedShader;
+    nvrhi::ShaderHandle dryFroxelShader;
     nvrhi::ShaderHandle prefixShader;
     nvrhi::ShaderHandle assignShader;
     nvrhi::ShaderHandle depthBoundsShader;
@@ -344,6 +349,8 @@ private:
     nvrhi::BindingLayoutHandle smokeAssignLayout;
     nvrhi::BindingLayoutHandle smokeVolumeLayout;
     nvrhi::ComputePipelineHandle volumePipeline;
+    nvrhi::ComputePipelineHandle volumeSubmergedPipeline;
+    nvrhi::ComputePipelineHandle dryFroxelPipeline;
     nvrhi::ComputePipelineHandle prefixPipeline;
     nvrhi::ComputePipelineHandle assignPipeline;
     nvrhi::ComputePipelineHandle depthBoundsPipeline;

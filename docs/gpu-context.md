@@ -339,6 +339,10 @@ resources, NVRHI device, surface, Vulkan device and instance in that order.
 
 ## Compatibility and limits
 
+- The SDK requires Vulkan 1.3 plus `VK_KHR_acceleration_structure`,
+  `VK_KHR_ray_query` and `VK_KHR_deferred_host_operations`. Ray-traced passes
+  run as compute shaders with inline `VK_KHR_ray_query`; the SDK no longer
+  requires or enables `VK_KHR_ray_tracing_pipeline` or `VK_KHR_pipeline_library`.
 - `qrayGetGpuContractInfo()` reports contract version, maximum frames in flight,
   queue limits and minimum Vulkan API version before creation.
 - `qrayValidateGpuRequirements()` validates a descriptor without creating a

@@ -80,3 +80,4 @@ void qray::PortalList::ResetUploads()
 {
     uploadedIndices.reset();
 }
+

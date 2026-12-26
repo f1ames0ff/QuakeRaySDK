@@ -6716,6 +6716,113 @@ bool RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx(SmokeHarness &h)
                          "Scenario 22 zero Vulkan/NVRHI validation errors");
 }
 
+QrMaterial CreateTestRmeMaterial(QrInstance instance, uint8_t emissiveByte)
+{
+    std::vector<uint8_t> albedo(16u * 4u, 200u);
+    std::vector<uint8_t> rme(16u * 4u, 0u);
+    for (size_t i = 0u; i < 16u; i++)
+    {
+        albedo[i * 4u + 3u] = 255u;
+        rme[i * 4u + 0u] = 210u;
+        rme[i * 4u + 1u] = 0u;
+        rme[i * 4u + 2u] = emissiveByte;
+        rme[i * 4u + 3u] = 255u;
+    }
+    QrMaterialCreateInfo info = {};
+    info.size = { 4, 4 };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    QrMaterial mat = QR_NO_MATERIAL;
+    return CheckQr(qrCreateMaterial(instance, &info, &mat), "create test RME material") ? mat : QR_NO_MATERIAL;
+}
+
+bool UploadScenario23RayOnlyRoom(QrInstance instance, QrMaterial zeroRmeMat, QrMaterial emisRmeMat)
+{
+    const uint32_t flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    const QuadSpec backWall = {
+        zeroRmeMat, QR_NO_MATERIAL, 0x4000000000022001ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+        { { -3.15f, 7.45f, 0.0f }, { 3.15f, 7.45f, 0.0f }, { 3.15f, 7.45f, 3.35f }, { -3.15f, 7.45f, 3.35f } },
+        { 0.0f, -1.0f, 0.0f }, { 0.7f, 0.7f, 0.7f }, 0.85f, 0.0f, 0.0f, 0.0f, QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec leftWall = {
+        zeroRmeMat, QR_NO_MATERIAL, 0x4000000000022002ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+        { { -3.15f, -0.45f, 0.0f }, { -3.15f, 7.45f, 0.0f }, { -3.15f, 7.45f, 3.35f }, { -3.15f, -0.45f, 3.35f } },
+        { 1.0f, 0.0f, 0.0f }, { 0.7f, 0.7f, 0.7f }, 0.85f, 0.0f, 0.0f, 0.0f, QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec rightWall = {
+        zeroRmeMat, QR_NO_MATERIAL, 0x4000000000022003ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+        { { 3.15f, 7.45f, 0.0f }, { 3.15f, -0.45f, 0.0f }, { 3.15f, -0.45f, 3.35f }, { 3.15f, 7.45f, 3.35f } },
+        { -1.0f, 0.0f, 0.0f }, { 0.7f, 0.7f, 0.7f }, 0.85f, 0.0f, 0.0f, 0.0f, QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec floorQuad = {
+        zeroRmeMat, QR_NO_MATERIAL, 0x4000000000022004ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+        { { -3.15f, -0.45f, 0.02f }, { 3.15f, -0.45f, 0.02f }, { 3.15f, 7.45f, 0.02f }, { -3.15f, 7.45f, 0.02f } },
+        { 0.0f, 0.0f, 1.0f }, { 0.7f, 0.7f, 0.7f }, 0.85f, 0.0f, 0.0f, 0.0f, QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec emisStrip = {
+        emisRmeMat, QR_NO_MATERIAL, 0x4000000000022005ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+        { { -0.25f, 7.40f, 1.8f }, { 0.25f, 7.40f, 1.8f }, { 0.25f, 7.40f, 2.2f }, { -0.25f, 7.40f, 2.2f } },
+        { 0.0f, -1.0f, 0.0f }, { 1.0f, 0.8f, 0.6f }, 0.85f, 0.0f, 0.0f, 0.0f, QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const float lightPos[3] = { 0.0f, 3.5f, 2.5f };
+    const float lightCol[3] = { 6.0f, 5.5f, 5.0f };
+    return UploadQuad(instance, backWall) && UploadQuad(instance, leftWall) &&
+           UploadQuad(instance, rightWall) && UploadQuad(instance, floorQuad) &&
+           UploadQuad(instance, emisStrip) &&
+           UploadSpherical(instance, 22001ull, lightPos, lightCol, 0.2f);
+}
+
+bool RunScenario23RayOnlyNonEmissiveWrcCache(SmokeHarness &h)
+{
+    const QrMaterial zeroRmeMat = CreateTestRmeMaterial(h.Instance(), 0u);
+    const QrMaterial emisRmeMat = CreateTestRmeMaterial(h.Instance(), 200u);
+    if (zeroRmeMat == QR_NO_MATERIAL || emisRmeMat == QR_NO_MATERIAL)
+    {
+        return false;
+    }
+
+    const float eye[3] = { 0.0f, 0.4f, 1.75f };
+    const QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario23RayOnlyRoom(h.Instance(), zeroRmeMat, emisRmeMat);
+    };
+
+    Rgba16fImage warmupImg;
+    QrFrameStats stats = {};
+    const bool ok = h.RunFramesAndCapture(16u, eye, &illum, kWidth, kHeight, false, upload, warmupImg) &&
+                    h.CollectRayStats(eye, &illum, false, upload, stats);
+    qrDestroyMaterial(h.Instance(), zeroRmeMat);
+    qrDestroyMaterial(h.Instance(), emisRmeMat);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const uint32_t cacheHit = stats.raysPerCategory[6];
+    const uint32_t cacheMiss = stats.raysPerCategory[7];
+    const uint32_t cacheActive = stats.raysPerCategory[8];
+    const uint32_t totalLookups = cacheHit + cacheMiss;
+    const double hitRate = (totalLookups > 0u) ? (double(cacheHit) / double(totalLookups)) : 0.0;
+    std::printf("Scenario 23 (non-emissive RAY_ONLY WRC): hit=%u miss=%u active=%u hitRate=%.3f\n",
+                cacheHit, cacheMiss, cacheActive, hitRate);
+
+    return Require(cacheHit > cacheMiss && hitRate > 0.60,
+                   "Scenario 23 non-emissive RAY_ONLY walls keep WRC hit rate > 60%") &&
+           Require(cacheActive > 0u,
+                   "Scenario 23 non-emissive RAY_ONLY walls populate WRC cells") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 23 zero Vulkan/NVRHI validation errors");
+
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6763,6 +6870,7 @@ int main(int argc, char **argv)
         RunScenario20PomCornerNoSunLeakAndMidRoughMetalStability,
         RunScenario21DarkRoomBlotchesAndCornerMicroLeak,
         RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx,
+        RunScenario23RayOnlyNonEmissiveWrcCache,
     };
 
     size_t firstIdx = 0u;

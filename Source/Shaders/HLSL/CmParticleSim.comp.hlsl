@@ -365,7 +365,7 @@ void updateRestingOnStaticMovable(
     const float sweepLen = length(sweepVec);
     if (sweepLen > 1e-4)
     {
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         RayDesc rayDesc;
         rayDesc.Origin    = sweepStart;
         rayDesc.Direction = sweepVec / sweepLen;
@@ -425,7 +425,7 @@ void updateRestingOnDynamic(
     const float probeDown = clamp(dt * 6.0, 0.06, 0.25);
     const float3 probeOrigin = pos + worldUp * probeUp;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     RayDesc rayDesc;
     rayDesc.Origin    = probeOrigin;
     rayDesc.Direction = -worldUp;
@@ -830,7 +830,7 @@ void advanceWithWorldCollision(
 
         const float3 stepDir = stepVec / stepLen;
 
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         RayDesc rayDesc;
         rayDesc.Origin    = pos;
         rayDesc.Direction = stepDir;

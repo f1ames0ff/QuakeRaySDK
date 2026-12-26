@@ -46,6 +46,10 @@
 
 [[vk::binding(0, DESC_SET_PRIMARY_TILES)]] RWStructuredBuffer<uint> g_tileCoords;
 [[vk::binding(0, DESC_SET_OCCLUDER_DEPTH), vk::image_format("r32f")]] RWTexture2D<float> g_occluderDepth;
+[[vk::binding(1, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrActiveTiles;
+[[vk::binding(2, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrIndirectArgs;
+
+groupshared uint g_primaryTileNeedsReflRefr;
 
 #include "PrimaryShadeCommon.hlsli"
 
@@ -122,8 +126,14 @@ void applyLavaLiquidWavesCompute(inout ShHitInfo h, const float footprint)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
+void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
+    if (groupIndex == 0u)
+    {
+        g_primaryTileNeedsReflRefr = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     const uint width = uint(globalUniform.renderWidth);
     const uint height = uint(globalUniform.renderHeight);
     const uint tilesX = (width + 7u) / 8u;
@@ -131,118 +141,137 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const uint maxTiles = tilesX * tilesY;
 
     const uint packedTile = g_tileCoords[maxTiles + groupID.x];
+    const uint tileX = packedTile & 0xFFFFu;
+    const uint tileY = packedTile >> 16u;
     const int2 regularPix = int2(
-        int((packedTile & 0xFFFFu) * 8u + groupThreadID.x),
-        int((packedTile >> 16u) * 8u + groupThreadID.y));
+        int(tileX * 8u + groupThreadID.x),
+        int(tileY * 8u + groupThreadID.y));
 
-    if (uint(regularPix.x) >= width || uint(regularPix.y) >= height)
+    bool needsReflRefr = false;
+    if (uint(regularPix.x) < width && uint(regularPix.y) < height)
     {
-        return;
-    }
+        const int2 pix = getCheckerboardPix(regularPix);
+        const float2 inUV = getPixelUVWithJitter(regularPix);
+        const float3 cameraOrigin = globalUniform.cameraPosition.xyz;
+        const float3 cameraRayDir = getRayDir(inUV);
 
-    const int2 pix = getCheckerboardPix(regularPix);
-    const float2 inUV = getPixelUVWithJitter(regularPix);
-    const float3 cameraOrigin = globalUniform.cameraPosition.xyz;
-    const float3 cameraRayDir = getRayDir(inUV);
-
-    framebufQ2GlassFilter[pix] = (float4)0.0;
-    if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
-    {
-        framebufQ2GlassReflection[regularPix] = (float4)0.0;
-    }
-
-    const uint2 vis = framebufVisibilityBuffer.Load(pix).xy;
-    bool isSkyOrMiss = (vis.x == UINT32_MAX || vis.y == UINT32_MAX);
-    int instId = 0, instCustom = 0, geomIdx = 0, primIdx = 0;
-    float2 bary = (float2)0.0;
-    if (!isSkyOrMiss)
-    {
-        unpackVisibilityBufferRay(
-            uint4(vis, 0u, 0u), cameraOrigin, cameraRayDir,
-            instId, instCustom, geomIdx, primIdx, bary);
-        isSkyOrMiss = ((instCustom & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0);
-    }
-
-    if (isSkyOrMiss)
-    {
-        float4 q2FogAccum = (float4)0.0;
-        if (globalUniform.coreQ2RTX != 0)
+        if (primaryNeedReflRefr())
         {
-            uint4 q2SkyFog1, q2SkyFog2;
-            q2FindFogVolumes(cameraOrigin, cameraRayDir, 0.0, 25000.0, q2SkyFog1, q2SkyFog2);
-            q2FogAccum = q2SegmentFog(q2SkyFog1, q2SkyFog2, 25000.0);
+            framebufQ2ParticleLayer[regularPix] = (float4)0.0;
         }
-        storeSkyPrimaryCompute(
-            pix, cameraRayDir,
-            globalUniform.skyType != SKY_TYPE_RASTERIZED_GEOMETRY,
-            (float3)1.0, globalUniform.rayLength * 2.0, q2FogAccum);
-        return;
-    }
-
-    ShPayload primaryPayload;
-    primaryPayload.baryCoords = bary;
-    primaryPayload.instIdAndIndex = vis.x;
-    primaryPayload.geomAndPrimIndex = vis.y;
-    primaryPayload.glassTint = (float3)1.0;
-    primaryPayload.glassDistance = globalUniform.rayLength * 2.0;
-    primaryPayload.glassFilter = (float4)0.0;
-
-    const float3 cameraRayDirAX = getRayDirAX(inUV);
-    const float3 cameraRayDirAY = getRayDirAY(inUV);
-
-    float2 motionCurToPrev;
-    float motionDepthLinearCurToPrev;
-    float3 gradDepth;
-    float firstHitDepthNDC;
-    float firstHitDepthLinear;
-    float screenEmission;
-    uint emissionBlendCode;
-    float pomRayDist = 0.0;
-    ShHitInfo h = getHitInfoPrimaryRay(
-        primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY,
-        motionCurToPrev, motionDepthLinearCurToPrev, gradDepth,
-        firstHitDepthNDC, firstHitDepthLinear, screenEmission,
-        emissionBlendCode, pomRayDist);
-
-    {
-        const float stainLod = clamp(
-            log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) *
-                 float(SURFACE_STAIN_TILE_INTERIOR)),
-            0.0, 2.0);
-        float3 stainEmis;
-        applySurfaceStainForPayload(
-            primaryPayload, h.hitPosition, h.normalGeom, h.instCustomIndex,
-            h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u),
-            h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
-        h.vertexEmission += stainEmis;
-    }
-
-    applyLavaLiquidWavesCompute(
-        h, max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 0.02));
-
-    if (globalUniform.glassBlur == 0u &&
-        globalUniform.reflectRefractMaxDepth > 0u &&
-        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
-        (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u)
-    {
-        const float field = isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
-        const float paneViewDepth = -mul(globalUniform.view, float4(h.hitPosition, 1.0)).z;
-        framebufQ2GlassFilter[pix] = float4(
-            rtGlassPaneNormalOctCompute(h.normalGeom), paneViewDepth, field * (4.0 + h.roughness));
-        if (globalUniform.glassDenoise != 0u)
+        framebufQ2GlassFilter[pix] = (float4)0.0;
+        if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
         {
-            framebufQ2GlassReflection[regularPix] = float4(
-                motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+            framebufQ2GlassReflection[regularPix] = (float4)0.0;
+        }
+
+        const uint2 vis = framebufVisibilityBuffer.Load(pix).xy;
+        bool isSkyOrMiss = (vis.x == UINT32_MAX || vis.y == UINT32_MAX);
+        int instId = 0, instCustom = 0, geomIdx = 0, primIdx = 0;
+        float2 bary = (float2)0.0;
+        if (!isSkyOrMiss)
+        {
+            unpackVisibilityBufferRay(
+                uint4(vis, 0u, 0u), cameraOrigin, cameraRayDir,
+                instId, instCustom, geomIdx, primIdx, bary);
+            isSkyOrMiss = ((instCustom & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0);
+        }
+
+        if (isSkyOrMiss)
+        {
+            float4 q2FogAccum = (float4)0.0;
+            if (globalUniform.coreQ2RTX != 0)
+            {
+                uint4 q2SkyFog1, q2SkyFog2;
+                q2FindFogVolumes(cameraOrigin, cameraRayDir, 0.0, 25000.0, q2SkyFog1, q2SkyFog2);
+                q2FogAccum = q2SegmentFog(q2SkyFog1, q2SkyFog2, 25000.0);
+            }
+            storeSkyPrimaryCompute(
+                pix, cameraRayDir,
+                globalUniform.skyType != SKY_TYPE_RASTERIZED_GEOMETRY,
+                (float3)1.0, globalUniform.rayLength * 2.0, q2FogAccum);
+        }
+        else
+        {
+            ShPayload primaryPayload;
+            primaryPayload.baryCoords = bary;
+            primaryPayload.instIdAndIndex = vis.x;
+            primaryPayload.geomAndPrimIndex = vis.y;
+            primaryPayload.glassTint = (float3)1.0;
+            primaryPayload.glassDistance = globalUniform.rayLength * 2.0;
+            primaryPayload.glassFilter = (float4)0.0;
+
+            const float3 cameraRayDirAX = getRayDirAX(inUV);
+            const float3 cameraRayDirAY = getRayDirAY(inUV);
+
+            float2 motionCurToPrev;
+            float motionDepthLinearCurToPrev;
+            float3 gradDepth;
+            float firstHitDepthNDC;
+            float firstHitDepthLinear;
+            float screenEmission;
+            uint emissionBlendCode;
+            float pomRayDist = 0.0;
+            ShHitInfo h = getHitInfoPrimaryRay(
+                primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY,
+                motionCurToPrev, motionDepthLinearCurToPrev, gradDepth,
+                firstHitDepthNDC, firstHitDepthLinear, screenEmission,
+                emissionBlendCode, pomRayDist);
+
+            {
+                const float stainLod = clamp(
+                    log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) *
+                         float(SURFACE_STAIN_TILE_INTERIOR)),
+                    0.0, 2.0);
+                float3 stainEmis;
+                applySurfaceStainForPayload(
+                    primaryPayload, h.hitPosition, h.normalGeom, h.instCustomIndex,
+                    h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u),
+                    h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+                h.vertexEmission += stainEmis;
+            }
+
+            applyLavaLiquidWavesCompute(
+                h, max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 0.02));
+
+            if (globalUniform.glassBlur == 0u &&
+                globalUniform.reflectRefractMaxDepth > 0u &&
+                (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+                (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u)
+            {
+                const float field = isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
+                const float paneViewDepth = -mul(globalUniform.view, float4(h.hitPosition, 1.0)).z;
+                framebufQ2GlassFilter[pix] = float4(
+                    rtGlassPaneNormalOctCompute(h.normalGeom), paneViewDepth, field * (4.0 + h.roughness));
+                if (globalUniform.glassDenoise != 0u)
+                {
+                    framebufQ2GlassReflection[regularPix] = float4(
+                        motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+                }
+            }
+
+            uint4 q2Fog1, q2Fog2;
+            q2FindFogVolumes(cameraOrigin, cameraRayDir, 0.0, firstHitDepthLinear, q2Fog1, q2Fog2);
+            const float4 q2FogAccum = q2SegmentFog(q2Fog1, q2Fog2, firstHitDepthLinear);
+
+            storeHitPrimaryCompute(
+                regularPix, pix, primaryPayload, h, cameraRayDir, cameraRayDirAX,
+                motionCurToPrev, motionDepthLinearCurToPrev, gradDepth,
+                firstHitDepthNDC, firstHitDepthLinear, screenEmission,
+                emissionBlendCode, pomRayDist, q2FogAccum);
+            needsReflRefr = primaryHitNeedsReflRefr(h);
         }
     }
 
-    uint4 q2Fog1, q2Fog2;
-    q2FindFogVolumes(cameraOrigin, cameraRayDir, 0.0, firstHitDepthLinear, q2Fog1, q2Fog2);
-    const float4 q2FogAccum = q2SegmentFog(q2Fog1, q2Fog2, firstHitDepthLinear);
-
-    storeHitPrimaryCompute(
-        regularPix, pix, primaryPayload, h, cameraRayDir, cameraRayDirAX,
-        motionCurToPrev, motionDepthLinearCurToPrev, gradDepth,
-        firstHitDepthNDC, firstHitDepthLinear, screenEmission,
-        emissionBlendCode, pomRayDist, q2FogAccum);
+    if (needsReflRefr)
+    {
+        g_primaryTileNeedsReflRefr = 1u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u && g_primaryTileNeedsReflRefr != 0u)
+    {
+        uint slot = 0u;
+        InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+        g_reflRefrActiveTiles[slot] = (tileX & 0x7FFFu) | ((tileY & 0x7FFFu) << 15u);
+    }
 }

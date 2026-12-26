@@ -3,7 +3,10 @@
 QuakeRaySDK implements a Wave 3 (`W3.1–W3.6`) id Tech 8-inspired GPU lighting
 pipeline built atop NVRHI/Vulkan, with host-independent light feeding,
 multi-window Async Compute overlap, and full parity between clusterless hosts and
-Quake BSP hosts.
+Quake BSP hosts. All ray-traced passes (`CmPrimary`, `CmReflRefr`, `CmDirect`,
+`CmDirectInitial`, `CmQ2Indirect`, and the Final Gather / Light Volume passes)
+run as compute shaders with inline `VK_KHR_ray_query`; `VK_KHR_ray_tracing_pipeline`
+and shader binding tables are not used.
 
 ## Overview of the Pipeline Modules
 
@@ -35,7 +38,7 @@ Quake BSP hosts.
      2. **Tier 2:** World Radiance Cache (`RadianceCache`, plus same-frame `CmPrepareWrcWarmupIndirect` / `CmWrcWarmupShade` fill for missed cells).
      3. **Tier 3:** Octahedral/SH Irradiance Volumes (`LightVolume`, local-first then cascades).
    - Stores **RGB 2-Band SH (`3 x RGBA16F + RG16F` luminance moments)** denoised via a `< 4 KiB` FP16 `groupshared` separable spatial filter (`CmGiDenoiseSeparable`, weighted by depth, normal, and `hitDistance`) and temporally upscaled in `CmGiUpscaleTemporal` into packed **`R32_UINT` (`RGB9E5`)** indirect diffuse targets (`Q2GiDiffuseSh*`) consumed by `CmQ2Atrous` / `CmQ2Adapter`.
-   - When `finalGatherEnabled == 0`, the renderer falls back cleanly to the path-traced indirect pass (`RtQ2Indirect.rgen.hlsl`) + optional ReSTIR GI (`RestirGiReservoir.h`, `RestirGi.hlsli`, ping-pong bounce reservoirs on Sets 9/10) + ASVGF low-frequency path; legacy full-res GI/gradient targets stay lazily stubbed at `{ 1, 1 }` (`EnsureLegacyAllocated`) until needed.
+   - When `finalGatherEnabled == 0`, the renderer falls back cleanly to the path-traced indirect pass (`CmQ2Indirect.comp.hlsl`) + optional ReSTIR GI (`RestirGiReservoir.h`, `RestirGi.hlsli`, ping-pong bounce reservoirs on Sets 9/10) + ASVGF low-frequency path; legacy full-res GI/gradient targets stay lazily stubbed at `{ 1, 1 }` (`EnsureLegacyAllocated`) until needed.
 
 6. **Standalone 3-Tier Indirect Specular (`RhiIdTech8Specular.{h,cpp}`, `CmBuildHiZDepth.comp.hlsl`, `CmIndirectSpecularSsrRt.comp.hlsl`, `CmIndirectSpecularTemporalUpscale.comp.hlsl`)**
    - Decoupled from diffuse Final Gather and probe IDs in the light grid:
@@ -44,9 +47,9 @@ Quake BSP hosts.
      3. **Tier 3:** Rough/fallback evaluation directly from **`LightVolume` octahedral atlas**.
    - `CmIndirectSpecularTemporalUpscale` reconstructs glossy reflections with dynamic/first-person isolation (`isDynamic` / `FIRST_PERSON`) and path-space firefly clamping.
 
-7. **Relief POM Screen-Space Horizon SSDO & Per-Light Contact Shadows (`CmSsdoTrace.comp.hlsl`, `CmSsdoDenoiseTemporal.comp.hlsl`, `RtRaygenDirect.rgen.hlsl`)**
+7. **Relief POM Screen-Space Horizon SSDO & Per-Light Contact Shadows (`CmSsdoTrace.comp.hlsl`, `CmSsdoDenoiseTemporal.comp.hlsl`, `CmDirect.comp.hlsl`)**
    - When `ssdoEnabled != 0` (**SDK/Wave 3 default ON**), `CmSsdoTrace` + `CmSsdoDenoiseTemporal` march `Q2ViewDepth` + `Motion.w` (`pomRayDist`) to capture high-frequency **Relief POM** crevice occlusion, bent normals, and cone specular occlusion (`ssdoStrength` `[0, 2]`, `ssdoRadius` `0.45 m`), while attenuating baked `computeParallaxCavityAO` (`HitInfo.hlsli`) to prevent double-darkening.
-   - `RtRaygenDirect::traceScreenContactShadow` adds short-range post-ReSTIR screen-space depth-marched contact shadows on the winning direct light.
+   - `CmDirect` / `DirectRestirShading.hlsli::traceScreenContactShadow` adds short-range post-ReSTIR screen-space depth-marched contact shadows on the winning direct light.
    - Dynamic and first-person (`FIRST_PERSON`) surfaces remain strictly isolated across `CmSsdoTrace` and `CmSsdoDenoiseTemporal`.
 
 8. **Merged Single-Pass Wronski Transparency & Light-Shaft Froxels (`TransparencyFroxelVolume.{h,cpp}`, `TransparencyFroxels.hlsli`, `CmLightShaftVolume.comp.hlsl`)**

@@ -703,7 +703,11 @@ std::array<float, 4> RhiCloudsPass::MakeShadowPlacement(const LayerParams &param
     const float refScale = std::max(params.cloudLayer[0], params.cloudLayer[1] * 0.75f);
     const float extent = std::max(refScale * SHADOW_VOLUME_EXTENT_PER_ALTITUDE, 0.025f);
     bool enabled = false;
-    if (shadowParams.cloudMarch[2] > 0.5f)
+    if (shadowParams.cloudMarch[2] < -0.5f)
+    {
+        enabled = false;
+    }
+    else if (shadowParams.cloudMarch[2] > 0.5f)
     {
         const float dirLenSq = shadowParams.sunDirection[0] * shadowParams.sunDirection[0] +
                                shadowParams.sunDirection[1] * shadowParams.sunDirection[1] +
@@ -805,14 +809,17 @@ ShadowUpdateState AnalyzeShadowUpdate(const RhiCloudsPass::ShadowParams &shadow,
     shadowStructural.mapProjection[1] = lastShadowStructural.mapProjection[1] = 0.0f;
 
     const float shadowTexelWorld = std::max(placement[3] / float(shadowWidth), 0.001f);
-    const float shadowRebuildThreshold = 0.75f * shadowTexelWorld;
+    const float anchorRebuildThreshold = 0.75f * shadowTexelWorld;
+    // Soft cloud shadow maps vary over many meters; avoid rebuilding 2048x2048 every frame from
+    // continuous wind drift alone when frame times exceed 20 ms.
+    const float windRebuildThreshold = 2.5f * shadowTexelWorld;
     // Wind displaces coordinates in world space by time * speed * (0.75, 0.30).
     const float windDrift = std::abs(shadow.cloudMarch[0] - lastShadowParams.cloudMarch[0]) *
                             std::abs(shadow.cloudMarch[1]) * 0.8078f;
     const float anchorDrift = std::max(std::abs(shadow.mapProjection[0] - lastShadowParams.mapProjection[0]),
                                        std::abs(shadow.mapProjection[1] - lastShadowParams.mapProjection[1]));
     const bool structural = !shadowValid || !ShadowParamsEqual(shadowStructural, lastShadowStructural);
-    const bool drift = windDrift >= shadowRebuildThreshold || anchorDrift >= shadowRebuildThreshold;
+    const bool drift = windDrift >= windRebuildThreshold || anchorDrift >= anchorRebuildThreshold;
     return { structural || drift, structural };
 }
 
@@ -836,11 +843,12 @@ CloudLayerUpdate AnalyzeCloudLayerUpdate(const RhiCloudsPass::LayerParams &layer
     const float layerHalfTexel = std::max(
         refScale * 0.5f * (3.14159265358979323846f * 0.5f) / float(layerWidth),
         0.025f);
-    const float windJump =
-        std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]) *
-        std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float dtSec = std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]);
+    const float windJump = dtSec * std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float windJumpThreshold = std::max(refScale * 0.04f, layerHalfTexel * 24.0f);
     const bool layerJump =
-        windJump > layerHalfTexel * 6.0f ||
+        dtSec > 0.5f ||
+        windJump > windJumpThreshold ||
         std::abs(layer.cloudAnchor[0] - lastLayerParams.cloudAnchor[0]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[1] - lastLayerParams.cloudAnchor[1]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[2] - lastLayerParams.cloudAnchor[2]) > layerHalfTexel;
@@ -1089,7 +1097,7 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         uint32_t faceCount = LAYER_CUBEMAP_FACE_COUNT;
         const bool rebuildDirty = layerUpdate.dirty;
         const bool rebuildSkyFaces = layerUpdate.skyJump || shadowUpdate.structural;
-        const bool motionChanged = layerUpdate.motionChanged || shadowUpdate.needsUpdate;
+        const bool motionChanged = layerUpdate.motionChanged || shadowUpdate.structural;
         AdvanceLayerFaceSchedule(rebuildDirty, rebuildSkyFaces, motionChanged,
                                  nextLayerFacePhase, pendingLayerPhases, faceOffset, faceCount);
         lastUpdatedFaceOffset = faceOffset;

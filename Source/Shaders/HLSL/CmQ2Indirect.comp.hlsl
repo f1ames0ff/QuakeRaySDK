@@ -22,40 +22,11 @@
 //
 // Indirect lighting (one or two bounces) of the Q2RTX-style path tracer.
 //
-// HLSL counterpart of GLSL/RtQ2Indirect.rgen, the indirect raygen: the first-bounce specular ray
-// with the sky-NEE weight, the cluster light NEE of the hit, the sun bounce with its range
-// attenuation, the optional second diffuse bounce, and the three temporal outputs. The body is a
-// statement by statement port into the already ported headers -- RaygenCommon.hlsli (the bounce
-// and shadow ray casts, fetch, shadeDiffuse, boostChroma, getSkyAmbientMultiplied, evalSkyNeePdf,
-// rayStatsAdd), Q2LightLists.hlsli (q2SampleClusterLights, q2AccumulateLightStats,
-// q2ClusterSeesSky, q2GetIsGradient, q2RoughnessSquareToSpecPower), Q2Asvgf.hlsli
-// (SKY_MIP_COUNT arrives from RaygenCommon.hlsli, the gradient constants from here),
-// Light.hlsli, Random.hlsli, HitInfo.hlsli (getHitInfoBounce), Surface.hlsli
-// (hitInfoToSurface_Indirect) and BRDF.hlsli.
+// Indirect lighting compute shader (Compute + inline RayQuery, one or two bounces).
 //
-// This file is one of the two raygen files of the base that define their own main(); the
-// [shader("raygeneration")] attribute below is what makes it the OpEntryPoint of the lib_6_3
-// module, and the entry stays named main, so the blob name and the host are untouched.
-//
-// Spellings that had to change:
-//   * `layout (constant_id = 0) const uint maxAlbedoLayerCount = 0` ->
-//     `[[vk::constant_id(0)]] const uint maxAlbedoLayerCount = 0`: the same SpecId 0, uint and
-//     default 0 (the mechanism the accepted RaygenPrimary port and EfSimple.hlsli use).
-//   * ivec2 -> int2, vec3 -> float3, vec2 -> float2, vec4 -> float4, gl_LaunchIDEXT.xy ->
-//     DispatchRaysIndex().xy, i.e. the golden's ivec2(gl_LaunchIDEXT.xy) becomes the truncating
-//     (int2) cast of the uint3 the intrinsic hands back, as in RaygenPrimary.hlsli.
-//   * imageStore(img, pix, v) -> img[pix] = v, and texelFetch(t, pix, 0) -> t.Load(int3(pix, 0)).
-//   * textureSize(framebufQ2RngSeed_Sampled, 0).y -> the seeded texture's own GetDimensions: HLSL
-//     has no textureSize intrinsic, the size is a method of the texture and it hands back uints,
-//     so the int pix.y comparison takes a (int) cast. Every framebuffer height of this renderer
-//     is far below 2^31, so that cast is exact where the golden's ivec2 component is already an
-//     int. This is the only site of the file that is not a one to one re-spelling.
-//   * vecN(scalar) -> (floatN)scalar (the golden's explicit zero constants; the one three component
-//     constructor of the file, float3( 10.0, 0.0, 0.0 ), is copied unchanged) and the scalar
-//     conversions of the golden become C style casts of the same truncating conversion:
-//     uint(x) -> (uint)x, int(x) -> (int)x, float(x) -> (float)x.
-//   * mix -> lerp, atan(y, x) -> atan2(y, x), and every matrix site is inside the ported headers:
-//     this file has no product, no index and no constructor of a matrix in its own text.
+// Runs as a cs_6_2 compute dispatch over the full frame or half-resolution checkerboard rows
+// (giBounceRays.x in [0.25, 0.75)) with SpecId 0 (`maxAlbedoLayerCount`) set to 1 by
+// RhiRtIndirectPass. All primary/bounce/shadow rays evaluate inline via AlphaTestInline.hlsli.
 //
 // What did not change: the whole GPL header, every #define and its value (the five RNG salts, the
 // two bounce mip biases, Q2_INDIR_MAX_SPHERE_SOLID_ANGLE and the five rt_debugflags bits with
@@ -72,6 +43,8 @@
 
 [[vk::constant_id(0)]] const uint maxAlbedoLayerCount = 0;
 #define MATERIAL_MAX_ALBEDO_LAYERS maxAlbedoLayerCount
+#define COMPUTE_SHADER_INLINE_RT 1
+#define QR_INLINE_SHADOW_FULL 1
 #define DESC_SET_TLAS 0
 #define DESC_SET_FRAMEBUFFERS 1
 #define DESC_SET_GLOBAL_UNIFORM 2
@@ -461,10 +434,17 @@ void q2GiWriteEmptyReservoir( const int2 pix )
     giReservoirs[currentSlot * stride + q2GiPixelIndex( regularPix )] = (ShRestirGiReservoir)0;
 }
 
-[shader("raygeneration")]
-void main()
+[numthreads(8, 4, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    int2 pix = (int2)DispatchRaysIndex().xy;
+    int2 pix = int2(dispatchThreadID.xy);
+
+    const bool halfResDispatch = globalUniform.giBounceRays.x >= 0.25 && globalUniform.giBounceRays.x < 0.75;
+    const int giRows = halfResDispatch ? int((globalUniform.renderHeight + 1u) / 2u) : int(globalUniform.renderHeight);
+    if (pix.x >= int(globalUniform.renderWidth) || pix.y >= giRows)
+    {
+        return;
+    }
 
     if ( globalUniform.giBounceRays.x < 0.25 )
     {

@@ -156,7 +156,8 @@ void ASManager::CreateDescriptors()
         binding.binding = BINDING_ACCELERATION_STRUCTURE_MAIN;
         binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         binding.descriptorCount = 1;
-        binding.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_VERTEX_BIT;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT |
+                             VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutCreateInfo layoutInfo = {};
         layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -603,7 +604,7 @@ bool ASManager::GetTLASInstanceForFilter(VertexCollectorFilterTypeFlags filter, 
 
     if (filter & FT::PT_ALPHA_TESTED)
     {
-        instance.instanceShaderBindingTableRecordOffset = SBT_INDEX_HITGROUP_ALPHA_TESTED;
+        instance.instanceShaderBindingTableRecordOffset = 0u;
         instance.flags =
             VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR |
             VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;
@@ -612,7 +613,7 @@ bool ASManager::GetTLASInstanceForFilter(VertexCollectorFilterTypeFlags filter, 
     {
         assert((filter & FT::PT_OPAQUE) || (filter & FT::PT_REFRACT));
 
-        instance.instanceShaderBindingTableRecordOffset = SBT_INDEX_HITGROUP_FULLY_OPAQUE;
+        instance.instanceShaderBindingTableRecordOffset = 0u;
         instance.flags =
             VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR |
             VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;

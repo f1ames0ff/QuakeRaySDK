@@ -886,6 +886,35 @@ void TestShadowFilterMaskExcludesRefractAndFirstPerson()
         makeFilter(QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON)));
 }
 
+void TestRayOnlyEmissionFlagStripping()
+{
+    VertexCollectorFilterTypeFlags_Init();
+
+    const auto buildWith = [](float defaultEmission, bool matHasEmissive) -> uint32_t {
+        QrGeometryUploadInfo info = {};
+        info.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+        info.geomType = QR_GEOMETRY_TYPE_STATIC;
+        info.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        info.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        info.defaultEmission = defaultEmission;
+        const VertexCollectorFilterTypeFlags filter = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+        std::array<MaterialTextures, 3> mats = {};
+        mats[0].indices[0] = 1u;
+        mats[0].indices[1] = 2u;
+        mats[0].indices[2] = EMPTY_TEXTURE_INDEX;
+        mats[0].hasEmissive = matHasEmissive;
+        const ShGeometryInstance inst =
+            VertexCollector::BuildGeometryInstance(info, filter, mats, 0u, 0u, 3u, 3u);
+        return inst.flags;
+    };
+
+    const uint32_t bit = uint32_t(GEOM_INST_FLAG_EMISSION_RAY_ONLY);
+    QR_REQUIRE((buildWith(0.0f, false) & bit) == 0u);
+    QR_REQUIRE((buildWith(1.0f, false) & bit) != 0u);
+    QR_REQUIRE((buildWith(0.0f, true) & bit) != 0u);
+    QR_REQUIRE((buildWith(2.5f, true) & bit) != 0u);
+}
+
 } // namespace
 
 int main()
@@ -894,6 +923,7 @@ int main()
     TestDeferredLightUploadQueue();
     TestMultithreadedDynamicAndInstancedUploads();
     TestShadowFilterMaskExcludesRefractAndFirstPerson();
+    TestRayOnlyEmissionFlagStripping();
     std::printf("MultithreadingUploadTests PASSED\n");
     return 0;
 }

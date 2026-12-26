@@ -39,51 +39,30 @@ class RhiFrameContext;
 class RhiTextureTable;
 }
 
-// The RHI module of the renderer's first real ray-tracing pass: the engine's primary-visibility
-// raygen `RGenPrimary` (`RtRaygenPrimary.rgen.spv`) with the engine's two miss shaders and two hit
-// groups, dispatched over the RHI acceleration structures into the engine's ALBEDO framebuffer
-// storage image and the rest of the G-buffer the raygen writes (26 storage images in total). It is
-// the pass the A4.1 cut of the refactor plan describes ("the primary visibility pass into ALBEDO",
-// a4_recon §6), the successor of the A3.1 debug trace: the same plumbing - an `rt::IPipeline`, an
-// uncached `rt::IShaderTable`, the per-list engine-image state announcements, the `Retire`
-// contract - with the engine's real shaders, binding sets and shader-binding-table layout behind
-// it.
+// The RHI module of the renderer's primary-visibility compute pass: `CmPrimary.comp.spv` (Compute +
+// inline `VK_KHR_ray_query`), dispatched over the RHI acceleration structures into the engine's
+// ALBEDO framebuffer storage image and the rest of the G-buffer (30 storage images including
+// `framebufQ2ParticleLayer`, cleared for active-tile indirect `CmReflRefr` dispatch).
 //
-// The module was created under the temporary "direct" name and renamed to "primary" once its
-// raygen was confirmed against the shipped blobs: `RGenPrimary` is the visibility raygen that
-// writes the G-buffer and ALBEDO, and the engine's `RGenDirect` cannot run until that G-buffer
-// exists (a4_recon §6), so the primary pass is the first cut. The direct-lighting chain of A4.2
-// becomes a sibling module; the layouts, the SBT shape and the per-slot machinery here are what it
-// will reuse. The five shaders are the union of the A4.1 stage set and the shadow miss, so the
-// shader table carries the engine's miss and hit-group indices unchanged.
-//
-// The pipeline, in the engine's RT order (RayTracingPipeline.cpp:62-86; the order differs from the
-// raster passes' and must not be re-derived from them):
+// Descriptor sets match the shared RT set order:
 //   set 0  TLAS                - the slot's rt::IAccelStruct from RhiAccelStructs::GetTopLevel;
-//   set 1  framebuffers        - the 26 storage images the raygen writes, at their engine binding
-//                                numbers (= their image indices);
+//   set 1  framebuffers        - the 30 storage images the compute shader writes;
 //   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
 //   set 3  vertex data         - the engine's vertex/index/instance storage buffers;
-//   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 5  (random)            - empty: `RGenPrimary` declares no set 5;
-//   set 6  (light sources)     - empty: no light data yet (see Render);
-//   set 7  cubemaps            - a bindless table with a 1x1 dummy cube in every slot (placeholder
-//                                until the real cubemaps have RHI accessors, a4_recon §5);
-//   set 8  render cubemap      - `renderCubemap` and its sampler: the procedural sky's real cube
-//                                once the host handed it over (SetRenderCubemap), a 1x1 dummy
-//                                cube until then;
-//   set 9  (portals)           - empty: `RGenPrimary` declares no set 9;
-//   set 10 (volumetric)        - empty: no RT shader declares set 10;
-//   set 11 ray stats           - the engine's own RayStats buffers: one wrap of the slot's
-//                                host-visible RtRayStats buffer per frame slot, with the module's
-//                                RHI-owned stand-in as the fallback when RayStats is unavailable.
-// Twelve layouts, so the pinned NVRHI's binding-layout cap has to be the raised one: the module
-// is written against `c_MaxBindingLayouts == 16` (the patch build_win.ps1 applies for the duration
-// of a build, third_party/nvrhi-max-binding-layouts.patch). Every set is laid out with
-// `ShaderType::AllRayTracing` visibility, the same choice RhiDebugTracePass documents and the A3.1
-// gate proved validation-clean: the acceleration-structure-read state names the ray-tracing and
-// the compute stages (vulkan-constants.cpp:282-285), so the descriptor bindings stay in the stages
-// these shaders actually run in.
+//   set 4  textures            - the shared bindless table (RhiTextureTable);
+//   set 5  (random)            - empty;
+//   set 6  (light sources)     - empty;
+//   set 7  cubemaps            - a bindless table with a 1x1 dummy cube in every slot;
+//   set 8  render cubemap      - `renderCubemap` and its sampler (SetRenderCubemap or 1x1 dummy);
+//   set 9  (portals)           - empty;
+//   set 10 (volumetric)        - empty;
+//   set 11 ray stats           - per-slot wrapped RtRayStats buffer (with fallback);
+//   set 12 surface stains      - surface stain binding;
+//   set 13 liquid waves        - liquid wave binding;
+//   set 14 occluder / tiles    - occluder depth UAV + active-tile list + indirect dispatch args.
+// Fifteen layouts (`c_MaxBindingLayouts == 16`, cmake/nvrhi-max-binding-layouts.patch). Every
+// module-private layout uses `ShaderType::Compute` visibility (only `rayStatsLayout` includes
+// `AllGraphics | Compute` for raster consumers).
 //
 // What the pass needs from the host:
 //  - the RHI device, the frame context, the shared texture table, the engine's RayStats object and
@@ -191,14 +170,16 @@ public:
     nvrhi::BindingSetHandle GetAsyncRayStatsSet(uint32_t frameIndex) const;
     bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareAsyncRayStatsSet(uint32_t frameIndex) const;
-    bool PrepareOccluderDepthTarget(uint32_t frameIndex, uint32_t width, uint32_t height);
+    bool PrepareOccluderDepthTarget(uint32_t frameIndex, uint32_t width, uint32_t height,
+                                    nvrhi::ICommandList *pInitCommandList = nullptr);
     nvrhi::BindingSetHandle GetOccluderDepthSet(uint32_t frameIndex) const;
     nvrhi::ITexture *GetOccluderDepthTexture(uint32_t frameIndex) const;
+    nvrhi::IBuffer *GetReflRefrIndirectArgsBuffer(uint32_t frameIndex) const;
 
     // Set 8's real content: the coordinator's render cubemap and its sampler - stream S1's
     // RhiProceduralSkyPass objects, handed over as bare pointers (its `GetCubemapTexture()` and
     // `GetCubemapSampler()`). The primary raygen's set 8 declares only `renderCubemap` and its
-    // sampler (measured over RtRaygenPrimary.rgen; there is no env position), which is why this
+    // Set 8 render cubemap sampler.
     // setter takes one cube where the indirect and reflect/refract siblings' four-item sets take
     // two.
     //
@@ -322,17 +303,20 @@ private:
         // as VkImages, because they are what the change detection compares; a change in any of them
         // or in the size means the engine re-created the framebuffers and the wraps and the set
         // have to follow.
-        uint64_t imageHandles[29] = {};
-        uint32_t imageWidths[29] = {};
-        uint32_t imageHeights[29] = {};
+        uint64_t imageHandles[30] = {};
+        uint32_t imageWidths[30] = {};
+        uint32_t imageHeights[30] = {};
         uint32_t width = 0;
         uint32_t height = 0;
-        nvrhi::TextureHandle framebufferTextures[29];
+        nvrhi::TextureHandle framebufferTextures[30];
         nvrhi::BindingSetHandle framebufferSet;
         uint32_t occluderDepthWidth = 0;
         uint32_t occluderDepthHeight = 0;
         nvrhi::TextureHandle occluderDepthTexture;
         nvrhi::BindingSetHandle occluderDepthSet;
+        uint32_t reflRefrTileCapacity = 0u;
+        nvrhi::BufferHandle reflRefrActiveTiles;
+        nvrhi::BufferHandle reflRefrIndirectArgs;
 
         // Set 9 (compute vis-buffer path): tile coordinate list and indirect dispatch arguments.
         uint32_t tileCapacity = 0;
@@ -374,9 +358,14 @@ private:
     void ReleaseTarget(Target &target);
 
     bool PrepareFramebuffers(Target &target, uint32_t frameIndex,
-                             const Framebuffers *pFramebuffers, uint32_t width, uint32_t height);
+                             const Framebuffers *pFramebuffers, uint32_t width, uint32_t height,
+                             nvrhi::ICommandList *pCommandList);
     bool EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles);
-    bool EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
+    bool EnsureReflRefrTileBuffers(Target &target, uint32_t frameIndex, uint32_t tileCapacity,
+                                   nvrhi::ICommandList *pInitCommandList);
+    static void ResetReflRefrIndirectArgs(nvrhi::ICommandList *pCommandList, const Target &target);
+    bool EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height,
+                                   nvrhi::ICommandList *pInitCommandList = nullptr);
     bool EnsureFramebufferSet(Target &target);
     void RecordComputeVisBuf(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                              Target &target, uint32_t width, uint32_t height);
@@ -420,10 +409,6 @@ private:
     // base module alive through its own reference.
     nvrhi::ShaderHandle raygenShader;
     nvrhi::ShaderHandle specializedRaygenShader;
-    nvrhi::ShaderHandle missShader;
-    nvrhi::ShaderHandle shadowMissShader;
-    nvrhi::ShaderHandle closestHitShader;
-    nvrhi::ShaderHandle anyHitShader;
 
     // The twelve set layouts, in the engine's RT order (the empty ones are one shared zero-item
     // layout bound at 5, 6, 9 and 10).
@@ -479,15 +464,16 @@ private:
     nvrhi::BindingSetHandle asyncRayStatsFallbackSet;
     nvrhi::TextureHandle occluderDepthFallbackTexture;
     nvrhi::BindingSetHandle occluderDepthFallbackSet;
+    nvrhi::BufferHandle occluderDepthFallbackTiles;
+    nvrhi::BufferHandle occluderDepthFallbackIndirectArgs;
 
     // One-shot for any per-slot ray-stats setup problem (a missing engine buffer, a failed wrap or
     // set); the fallback keeps set 11 valid and the warning is not repeated.
     mutable bool warnedBadRayStats = false;
 
-    // The pipeline and its table: one raygen (RGenPrimary), the two engine misses, the two engine
-    // hit groups. Both are created lazily when compute vis-buffer is unavailable or glassBlur is on.
-    nvrhi::rt::PipelineHandle pipeline;
-    nvrhi::rt::ShaderTableHandle shaderTable;
+    // Fallback compute pipeline for primary visibility (Compute + inline RayQuery), created lazily
+    // when compute vis-buffer is unavailable or glassBlur is enabled.
+    nvrhi::ComputePipelineHandle pipeline;
 
     // Visibility-buffer compute path shaders and pipelines.
     nvrhi::ShaderHandle visTraceShader;

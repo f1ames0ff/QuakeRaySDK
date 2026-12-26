@@ -230,11 +230,10 @@ private:
         std::vector<VkExtensionProperties> exts(extCount);
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &extCount, exts.data());
 
-        const char *reqExts[4] = {
+        const char *reqExts[3] = {
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
             VK_KHR_RAY_QUERY_EXTENSION_NAME,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-            VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         };
         for (uint32_t i = 0; i < 3u; i++)
         {
@@ -243,7 +242,6 @@ private:
                 return false;
             }
         }
-        const bool hasRtPipe = HasExtension(exts, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
 
         const qray::NvrhiRequirements reqs = qray::QueryNvrhiRequirements(physical);
         if (!reqs.IsCriticalSupported())
@@ -251,17 +249,13 @@ private:
             return false;
         }
 
-        VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipe{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
-        };
         VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
         VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
         };
         VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
         VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-        rtPipe.pNext = nullptr;
-        rayQuery.pNext = hasRtPipe ? &rtPipe : nullptr;
+        rayQuery.pNext = nullptr;
         accel.pNext = &rayQuery;
         f13.pNext = &accel;
         f12.pNext = &f13;
@@ -300,7 +294,7 @@ private:
         di.pEnabledFeatures = &f2.features;
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &qi;
-        di.enabledExtensionCount = hasRtPipe ? 4u : 3u;
+        di.enabledExtensionCount = 3u;
         di.ppEnabledExtensionNames = reqExts;
         if (vkCreateDevice(physical, &di, nullptr, &m_vkDevice) != VK_SUCCESS)
         {
@@ -319,7 +313,7 @@ private:
         info.instanceExtensions = m_instExts;
         info.instanceExtensionCount = 1;
         info.deviceExtensions = reqExts;
-        info.deviceExtensionCount = hasRtPipe ? 4u : 3u;
+        info.deviceExtensionCount = 3u;
         info.bufferDeviceAddressSupported = true;
         info.uniformBufferUpdateAfterBindSupported = reqs.descriptorBindingUniformBufferUpdateAfterBind;
 

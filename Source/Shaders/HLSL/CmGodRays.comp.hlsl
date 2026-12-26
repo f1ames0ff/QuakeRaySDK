@@ -372,10 +372,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 relPos = (currentPosInit - worldCenter) * worldHalfSizeInv;
     float density = getDensity(currentPosInit);
 
+    const bool isLiquid = (medium != MEDIA_TYPE_VACUUM);
+    const float minInteriorStepQu = (push.passIndex != 0 && isLiquid) ? 9.0 : 5.0;
+
     // randomize the first step to break banding
     const uint seed = getRandomSeed(pixelPos, globalUniform.frameId);
     const float rnd = rndBlueNoise8(seed, 0).x;
-    offset += max(1.0, lerp(20.0, 5.0, density) * stepScale) * Q2_UNIT_IN_METERS * (rnd - 1.0);
+    offset += max(1.0, lerp(20.0, minInteriorStepQu, density) * stepScale) * Q2_UNIT_IN_METERS * (rnd - 1.0);
 
     // Q2RTX: shift the sample 20 world units away from the sun (deeper into
     // the shadow map) so occluders are effectively thickened and the shafts
@@ -391,7 +394,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 inscatter = (float3)0;
 
-    if (medium == MEDIA_TYPE_VACUUM)
+    if (push.passIndex == 0u && medium == MEDIA_TYPE_VACUUM)
     {
         float scalarInscatter = 0.0;
         float scalarThrough = 1.0;
@@ -437,15 +440,30 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             extinctionFactors *= max(1.0, sqrt(globalUniform.acidColorAndDensity.a));
         }
 
+        const float interiorStep = max(1.0, minInteriorStepQu * stepScale) * Q2_UNIT_IN_METERS;
+        const float3 interiorAtten = isLiquid
+            ? exp(-interiorStep * extinctionFactors)
+            : (float3)max(1.0 - interiorStep * 0.0001, 0.0);
+
+        float3 phiOrigin = (float3)0.0;
+        float3 phiDir = (float3)0.0;
+        if (isLiquid)
+        {
+            const float shimmerTime = globalUniform.time * max(globalUniform.waterWaveSpeed, 0.25);
+            underwaterSunCausticShimmerRayInit(
+                originalPos, direction, godRaysParams[0].sunDirection.xyz,
+                globalUniform.worldUpVector.xyz, shimmerTime, phiOrigin, phiDir);
+        }
+
         float3 through = (float3)1.0;
         float3 mediumInscatter = (float3)0.0;
-        const float shimmerTime = globalUniform.time * max(globalUniform.waterWaveSpeed, 0.25);
+        float maxThrough = 1.0;
 
         for (uint stepIdx = 0u; stepIdx < 1024u; stepIdx++)
         {
             const float3 bounds = clamp(3.0 - 2.0 * abs(relPos), (float3)0, (float3)1);
             density = bounds.x * bounds.y * bounds.z;
-            const float stepLength = max(1.0, lerp(20.0, 5.0, density) * stepScale) * Q2_UNIT_IN_METERS;
+            const float stepLength = max(1.0, lerp(20.0, minInteriorStepQu, density) * stepScale) * Q2_UNIT_IN_METERS;
 
             offset += stepLength;
             if (offset >= rayDistance)
@@ -457,18 +475,34 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             float shadow = texShadowMap.SampleLevel(texShadowMap_Sampler, uvz.xy, 0).x > uvz.z ? 1.0 : 0.0;
             if (shadow > 0.0)
             {
-                const float3 currentPos = originalPos + direction * offset;
                 if (hasCloudShadow)
                 {
+                    const float3 currentPos = originalPos + direction * offset;
                     shadow *= getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
                 }
-                shadow *= underwaterSunCausticShimmer(
-                    currentPos, godRaysParams[0].sunDirection.xyz, globalUniform.worldUpVector.xyz, shimmerTime);
+                if (isLiquid && maxThrough > 0.05)
+                {
+                    shadow *= underwaterSunCausticShimmerEval(phiOrigin, phiDir, offset);
+                }
             }
 
             const float stepTau = stepLength * density;
             mediumInscatter += (shadow * stepTau) * through;
-            through *= exp(-stepTau * extinctionFactors);
+            if (density >= 0.9999)
+            {
+                through *= interiorAtten;
+            }
+            else if (isLiquid)
+            {
+                through *= exp(-stepTau * extinctionFactors);
+            }
+            else
+            {
+                through *= max(1.0 - stepTau * 0.0001, 0.0);
+            }
+            maxThrough = max(through.r, max(through.g, through.b));
+            if (maxThrough < 0.005)
+                break;
         }
 
         inscatter = (mediumInscatter * entryThroughput) * phase;

@@ -68,4 +68,4 @@ StorageBuffer
 === entry point
 GLCompute main
 === workgroup size
-4 4 2
+4 4 4

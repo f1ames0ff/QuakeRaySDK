@@ -194,58 +194,20 @@ void resetPayload(inout ShPayload g_payload)
     g_payload.glassFilter = (float4)0.0;
 }
 
-#if !defined(COMPUTE_SHADER_INLINE_RT)
-ShPayload tracePrimaryRay(float3 origin, float3 direction)
+#include "AlphaTestInline.hlsli"
+
+ShPayload tracePrimaryRay(float3 origin, float3 direction, int2 regularPix)
 {
-    ShPayload g_payload;
-    resetPayload(g_payload);
-    g_payload.glassFilter.y = globalUniform.glassBlur != 0u ? 1.0 : 0.0;
-
-    uint cullMask = getPrimaryVisibilityCullMask();
-
-    RayDesc rayDesc;
-    rayDesc.Origin = origin;
-    rayDesc.TMin = globalUniform.primaryRayMinDist;
-    rayDesc.Direction = direction;
-    rayDesc.TMax = globalUniform.rayLength;
-
-    TraceRay(
-        topLevelAS,
-        getAdditionalRayFlags(),
-        cullMask,
-        0, 0,
-        SBT_INDEX_MISS_DEFAULT,
-        rayDesc,
-        g_payload);
-
-    return g_payload;
+    return tracePrimaryRayInline(origin, direction, regularPix);
 }
 
 ShPayload traceReflectionRefractionRayWithMaskEx(float3 origin, float3 direction, uint cullMask, float tMin,
                                              float4 glassFilter, float3 glassTint, float glassDistance)
 {
-    ShPayload g_payload;
-    resetPayload(g_payload);
-    g_payload.glassFilter = glassFilter;
-    g_payload.glassTint = glassTint;
-    g_payload.glassDistance = glassDistance;
-
-    RayDesc rayDesc;
-    rayDesc.Origin = origin;
-    rayDesc.TMin = tMin;
-    rayDesc.Direction = direction;
-    rayDesc.TMax = globalUniform.rayLength;
-
-    TraceRay(
-        topLevelAS,
-        getAdditionalRayFlags(),
-        cullMask,
-        0, 0,
-        SBT_INDEX_MISS_DEFAULT,
-        rayDesc,
-        g_payload);
-
-    return g_payload;
+    float ignoredHitT;
+    return traceSecondaryRayInlineFullEx(
+        origin, direction, getAdditionalRayFlags(), cullMask, tMin, globalUniform.rayLength,
+        glassFilter, glassTint, glassDistance, ignoredHitT);
 }
 
 ShPayload traceReflectionRefractionRayWithMask(float3 origin, float3 direction, uint cullMask, float tMin)
@@ -262,29 +224,12 @@ ShPayload traceReflectionRefractionRay(float3 origin, float3 direction, uint sur
 
 ShPayload traceIndirectRay(uint surfInstCustomIndex, float3 surfPosition, float3 bounceDirection)
 {
-    ShPayload g_payload;
-    resetPayload(g_payload);
-
-    uint cullMask = getIndirectIlluminationCullMask(surfInstCustomIndex);
-
-    RayDesc rayDesc;
-    rayDesc.Origin = surfPosition;
-    rayDesc.TMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    rayDesc.Direction = bounceDirection;
-    rayDesc.TMax = globalUniform.rayLength;
-
-    TraceRay(
-        topLevelAS,
-        RAY_FLAG_NONE,
-        cullMask,
-        0, 0,
-        SBT_INDEX_MISS_DEFAULT,
-        rayDesc,
-        g_payload);
-
-    return g_payload;
+    const uint cullMask = getIndirectIlluminationCullMask(surfInstCustomIndex);
+    float ignoredHitT;
+    return traceSecondaryRayInlineFull(
+        surfPosition, bounceDirection, RAY_FLAG_NONE, cullMask,
+        2.5e-5 * globalUniform.sceneUnitsPerHostUnit, globalUniform.rayLength, ignoredHitT);
 }
-#endif
 
 
 
@@ -535,176 +480,14 @@ float evalSkyNeePdf(const float3 n, const float3 direction)
 #define SHADOW_RAY_EPS       (2.5e-4 * globalUniform.sceneUnitsPerHostUnit)
 #define RAY_ORIGIN_LEAK_BIAS 2.5e-4
 
-/* One segment per pane the light may cross, plus the segment that reaches it. */
-#define GLASS_SHADOW_MAX_SEGMENTS 3
-
-#if defined(COMPUTE_SHADER_INLINE_RT)
-float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer);
 float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer)
 {
-    return traceInlineShadowRay(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
-}
+#if defined(QR_INLINE_SHADOW_FULL)
+    return traceInlineShadowRayFull(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
 #else
-float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer  )
-{
-    ShPayloadShadow g_payloadShadow;
-
-    uint cullMask = getShadowCullMask(surfInstCustomIndex);
-
-    if (ignoreFirstPersonViewer)
-    {
-        cullMask &= ~INSTANCE_MASK_FIRST_PERSON_VIEWER;
-    }
-
-    const float maxRayRange = max(globalUniform.rayLength, 16.0);
-    const float tMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    const bool hasGlass = (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
-
-    /* Non-glass surfaces never tint or refract shadow rays (RtAlphaTestShadow.rahit.hlsl),
-       so a single TraceRay resolves visibility; pure opaque scenes also skip any-hit entirely. */
-    if (!hasGlass)
-    {
-        const float3 l = end - start;
-        const float maxDistance = length(l);
-        if (maxDistance <= SHADOW_RAY_EPS)
-        {
-            return (float3)1.0;
-        }
-
-        g_payloadShadow.transmittance = (float3)1.0;
-        g_payloadShadow.isShadowed = 1;
-        g_payloadShadow.glassNormal = (float3)0.0;
-        g_payloadShadow.glassDistance = 0.0;
-        g_payloadShadow.glassParams = (float4)0.0;
-        g_payloadShadow.glassDirection = (float3)0.0;
-        g_payloadShadow.glassPad = 0.0;
-
-        RayDesc rayDesc;
-        rayDesc.Origin = start;
-        rayDesc.TMin = tMin;
-        rayDesc.Direction = l / maxDistance;
-        rayDesc.TMax = max(min(maxDistance - SHADOW_RAY_EPS, maxRayRange), tMin);
-
-        const bool hasAlphaTested = (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
-        const uint fastFlags =
-            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER |
-            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
-            RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
-            getAdditionalRayFlags() |
-            (hasAlphaTested ? 0u : RAY_FLAG_FORCE_OPAQUE);
-
-        TraceRay(
-            topLevelAS,
-            fastFlags,
-            cullMask,
-            SBT_INDEX_HITGROUP_SHADOW_OFFSET, 0,
-            SBT_INDEX_MISS_SHADOW,
-            rayDesc,
-            g_payloadShadow);
-
-        return (g_payloadShadow.isShadowed == 0) ? (float3)1.0 : (float3)0.0;
-    }
-
-    float3 origin = start;
-    float3 dirOverride = (float3)0.0;
-    float3 transmittance = (float3)1.0;
-
-    for (uint segment = 0; segment < GLASS_SHADOW_MAX_SEGMENTS; segment++)
-    {
-        float3 l = end - origin;
-        float maxDistance = length(l);
-
-        /* The light sits where the segment starts: nothing is left to trace. */
-        if (maxDistance <= SHADOW_RAY_EPS)
-        {
-            return transmittance;
-        }
-
-        if (dot(dirOverride, dirOverride) > 0.0)
-        {
-        	l = dirOverride;
-        }
-        else
-        {
-        	l /= maxDistance;
-        }
-
-        g_payloadShadow.transmittance = (float3)1.0;
-        g_payloadShadow.isShadowed = 1;
-        g_payloadShadow.glassNormal = (float3)0.0;
-        g_payloadShadow.glassDistance = 0.0;
-        g_payloadShadow.glassParams = (float4)0.0;
-        g_payloadShadow.glassDirection = (float3)0.0;
-        g_payloadShadow.glassPad = 0.0;
-
-        RayDesc rayDesc;
-        rayDesc.Origin = origin;
-        rayDesc.TMin = tMin;
-        rayDesc.Direction = l;
-        rayDesc.TMax = max(min(maxDistance - SHADOW_RAY_EPS, maxRayRange), tMin);
-
-        TraceRay(
-            topLevelAS,
-            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | getAdditionalRayFlags(),
-            cullMask,
-            SBT_INDEX_HITGROUP_SHADOW_OFFSET, 0,
-            SBT_INDEX_MISS_SHADOW,
-            rayDesc,
-            g_payloadShadow);
-
-        if (g_payloadShadow.isShadowed == 0)
-        {
-            return transmittance * g_payloadShadow.transmittance;
-        }
-
-        transmittance *= g_payloadShadow.transmittance;
-
-        if ((g_payloadShadow.isShadowed & 2) == 0)
-        {
-            return (float3)0.0;
-        }
-
-        /* A pane with depth crossed the light: it is bent by the index the
-           pane carries, leaves the far face the thickness implies and goes on
-           to the source from there. */
-        const float3 hitPoint = origin + l * g_payloadShadow.glassDistance;
-
-        float3 paneNormal = g_payloadShadow.glassNormal;
-
-        if (dot(paneNormal, l) > 0.0)
-        {
-            paneNormal = -paneNormal;
-        }
-
-        const float ior = g_payloadShadow.glassParams.x > 0.0
-            ? clamp(g_payloadShadow.glassParams.x, 1.0, 5.0)
-            : getIndexOfRefraction(MEDIA_TYPE_GLASS);
-
-        const float3 insideDir = refract(l, paneNormal, 1.0 / ior);
-
-        if (dot(insideDir, insideDir) == 0.0)
-        {
-            return (float3)0.0;
-        }
-
-        const float cosInside = max(-dot(insideDir, paneNormal), 0.1);
-
-        origin = hitPoint + insideDir * (max(g_payloadShadow.glassParams.y, 0.0) / cosInside);
-        dirOverride = g_payloadShadow.glassDirection;
-
-        /* A pane closer to the light than its own thickness: the exit point
-           would sit past the light and the next segment would look back at it. */
-        if (dot(end - origin, l) <= 0.0)
-        {
-            return transmittance;
-        }
-    }
-
-    /* The pane budget is spent: the tint of every crossing stands and the rest
-       of the path is taken as clear, rather than turning the light off. */
-    return transmittance;
-}
+    return traceInlineShadowRay(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
 #endif
+}
 
 float3 traceVisibility(const Surface surf, const float3 lightPosition, uint lightIndex)
 {

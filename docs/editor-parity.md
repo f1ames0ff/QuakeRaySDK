@@ -116,7 +116,7 @@ parameter block below it is a second scrolling child with the `Textures`, `Surfa
 | `metalness_factor` | `Metalness` | `defaultMetallicity` |
 | `base_factor` | `Base factor` | `layerColors[0]` as a grey albedo tint |
 | `mirror` | `Mirror` | `QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR` plus `QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT`; glass and water outrank it, exactly as `r_world.c`'s `is_mirror` does |
-| `glass_ior` | `Glass IOR` | `layerColors[2].x`, the field `RtAlphaTest.rahit.hlsl` reads; 0 keeps the engine's `rt_refr_glass` |
+| `glass_ior` | `Glass IOR` | `layerColors[2].x`, the field `AlphaTestInline.hlsli` reads; 0 keeps the engine's `rt_refr_glass` |
 | `glass_thickness` | `Glass thickness` | `layerColors[2].y`, shifted view and light through the pane |
 | `glass_color` | `Glass colour` | `layerColors[1].xyz`, multiplied into the transmitted view |
 | `exact_normals` | `Exact normals` | `QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT` |

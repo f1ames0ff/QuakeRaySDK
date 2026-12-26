@@ -514,6 +514,13 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     float3 canonTint;
     ShRestirReservoir chosen = q2RestirLoadIntermediateEx(pix, flags, canonicalLight, occHintLight, canonTint);
 
+    const bool canonWasVisibleInRes =
+        (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u &&
+        (flags & Q2_RESTIR_FLAG_CANON_IN_RES) != 0u &&
+        canonicalLight != uint(LIGHT_INDEX_NONE) &&
+        q2RestirIsUsable(chosen) &&
+        q2RestirLightId(chosen.lightIndex) == canonicalLight;
+
     if ((flags & Q2_RESTIR_FLAG_NO_SPATIAL) == 0u)
     {
         q2RestirSpatialReuse(chosen, seed, pix, getRegularPixFromCheckerboardPix(pix), surf, params);
@@ -524,6 +531,10 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     if (reservoirWeight > 0.0)
     {
         const uint canonSeed16 = q2RestirDeriveSeed16(seed);
+        if (canonWasVisibleInRes && q2RestirLightId(chosen.lightIndex) == canonicalLight)
+        {
+            chosen.lightIndex = q2RestirPackLightSample(canonicalLight, canonSeed16);
+        }
         const uint lightIndex = q2RestirLightId(chosen.lightIndex);
         const uint winnerSeed16 = q2RestirSampleSeed16(chosen.lightIndex);
         const bool isCanonSample = (lightIndex == canonicalLight) &&
@@ -645,7 +656,7 @@ uint q2DirectShadePixel(const int2 pix)
         ? framebufQ2Subsurface_Sampled.Load(int3(pix, 0))
         : (float4)0.0;
     const Q2RestirShadeParams params = q2DirectPixelShadeParams(
-        pix, surf, getSubsurfaceMask(sssData) > 0.0);
+        surf, surfMetallic, getSubsurfaceMask(sssData) > 0.0);
 
     DirectAccum acc;
     acc.diffuse = (float3)0.0;

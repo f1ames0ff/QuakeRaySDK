@@ -421,6 +421,7 @@ public:
         const Params *pParams = nullptr;
         bool traceReflections = false;
         bool debugShowGodRays = false;
+        bool hasRefractGeometry = true;
     };
 
     bool RenderInput(const RenderInputs &inputs);

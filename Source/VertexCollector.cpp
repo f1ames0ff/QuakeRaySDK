@@ -555,6 +555,12 @@ ShGeometryInstance VertexCollector::BuildGeometryInstance(
 
     geomInfo.flags = GetMaterialsBlendFlags( info.layerBlendingTypes, MATERIALS_MAX_LAYER_COUNT ) |
                      GetGeometryInstanceUploadFlags( info, geomFlags );
+    const bool hasActualRayOnlyEmission =
+        ( geomInfo.defaultEmission > 0.0f ) || materials[ 0 ].hasEmissive;
+    if( !hasActualRayOnlyEmission )
+    {
+        geomInfo.flags &= ~uint32_t( GEOM_INST_FLAG_EMISSION_RAY_ONLY );
+    }
     ApplySubsurfaceInstanceParams( info, geomInfo );
 
     static_assert( sizeof( QrLayeredMaterial ) / sizeof( QrMaterial ) == MATERIALS_MAX_LAYER_COUNT,
@@ -1849,7 +1855,7 @@ void VertexCollector::InsertVertexPreprocessFinishBarrier( VkCommandBuffer cmd )
     vkCmdPipelineBarrier( cmd,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                              VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           0,
                           0,
                           nullptr,

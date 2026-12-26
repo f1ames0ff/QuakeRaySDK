@@ -5320,8 +5320,9 @@ void EditorSceneRuntime::ConfigureEntityEffectsWatchPaths(const std::string &act
     {
         paths.push_back(activePath);
     }
+    const bool hasPaths = !paths.empty();
     entityEffectsRuntime.SetWatchPaths(std::move(paths));
-    if (!paths.empty())
+    if (hasPaths)
     {
         entityEffectsRuntime.ReloadNow(nullptr);
     }
@@ -5440,7 +5441,6 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
 
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
                              gpuEmitters.empty() ? nullptr : gpuEmitters.data());
-    entityEffectsRuntime.SubmitBursts(instance);
 
     UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, &fxVolumes,
                                   log);

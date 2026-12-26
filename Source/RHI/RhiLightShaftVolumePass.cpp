@@ -37,6 +37,8 @@ namespace
 {
 
 constexpr const char *VOLUME_SHADER_FILE_NAME = "CmLightShaftVolume.comp.spv";
+constexpr const char *VOLUME_SUBMERGED_SHADER_FILE_NAME = "CmLightShaftVolumeSubmerged.comp.spv";
+constexpr const char *DRY_FROXEL_SHADER_FILE_NAME = "CmTransparencyFroxels.comp.spv";
 constexpr const char *PREFIX_SHADER_FILE_NAME = "CmLightShaftPrefix.comp.spv";
 constexpr const char *ASSIGN_SHADER_FILE_NAME = "CmLightShaftAssign.comp.spv";
 constexpr const char *DEPTH_BOUNDS_SHADER_FILE_NAME = "CmLightShaftDepthBounds.comp.spv";
@@ -85,14 +87,18 @@ bool RhiLightShaftVolumePass::LoadShaders()
 {
     volumeShader = rhi::loadShader(device, shaderFolderPath + VOLUME_SHADER_FILE_NAME,
                                    nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass shader");
+    volumeSubmergedShader = rhi::loadShader(device, shaderFolderPath + VOLUME_SUBMERGED_SHADER_FILE_NAME,
+                                            nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass submerged shader");
+    dryFroxelShader = rhi::loadShader(device, shaderFolderPath + DRY_FROXEL_SHADER_FILE_NAME,
+                                      nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass dry froxel shader");
     prefixShader = rhi::loadShader(device, shaderFolderPath + PREFIX_SHADER_FILE_NAME,
                                    nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass prefix shader");
     assignShader = rhi::loadShader(device, shaderFolderPath + ASSIGN_SHADER_FILE_NAME,
                                    nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass assign shader");
     depthBoundsShader = rhi::loadShader(device, shaderFolderPath + DEPTH_BOUNDS_SHADER_FILE_NAME,
                                         nvrhi::ShaderType::Compute, "RhiLightShaftVolumePass depth bounds shader");
-    if (volumeShader == nullptr || prefixShader == nullptr || assignShader == nullptr ||
-        depthBoundsShader == nullptr)
+    if (volumeShader == nullptr || volumeSubmergedShader == nullptr || dryFroxelShader == nullptr ||
+        prefixShader == nullptr || assignShader == nullptr || depthBoundsShader == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to load the light-shaft volume shader");
         return false;
@@ -175,6 +181,7 @@ bool RhiLightShaftVolumePass::CreateBindingLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         depthBoundsLayout = device->createBindingLayout(desc);
     }
 
@@ -223,6 +230,12 @@ bool RhiLightShaftVolumePass::CreatePipelines()
         desc.addBindingLayout(cloudShadowBinding.GetLayout());
         desc.addBindingLayout(smokeVolumeLayout);
         volumePipeline = rhi::createComputePipeline(device, desc, "RhiLightShaftVolumePass");
+
+        desc.setComputeShader(volumeSubmergedShader);
+        volumeSubmergedPipeline = rhi::createComputePipeline(device, desc, "RhiLightShaftVolumePass submerged");
+
+        desc.setComputeShader(dryFroxelShader);
+        dryFroxelPipeline = rhi::createComputePipeline(device, desc, "RhiLightShaftVolumePass dry froxels");
     }
 
     {
@@ -250,11 +263,12 @@ bool RhiLightShaftVolumePass::CreatePipelines()
         desc.setComputeShader(depthBoundsShader);
         desc.addBindingLayout(depthBoundsLayout);
         desc.addBindingLayout(uniformLayout);
+        desc.addBindingLayout(tlasLayout);
         depthBoundsPipeline = rhi::createComputePipeline(device, desc, "RhiLightShaftVolumePass depth bounds");
     }
 
-    if (volumePipeline == nullptr || prefixPipeline == nullptr || assignPipeline == nullptr ||
-        depthBoundsPipeline == nullptr)
+    if (volumePipeline == nullptr || volumeSubmergedPipeline == nullptr || dryFroxelPipeline == nullptr ||
+        prefixPipeline == nullptr || assignPipeline == nullptr || depthBoundsPipeline == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the light-shaft volume pipeline");
         return false;
@@ -958,7 +972,9 @@ void RhiLightShaftVolumePass::ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCom
     depthBoundsCleared = true;
 }
 
-void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target)
+void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandList,
+                                                  Target &target,
+                                                  bool hasLiquidGeometry)
 {
     pCommandList->beginTrackingTextureState(target.depthWorldTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
@@ -971,8 +987,11 @@ void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandL
     depthBoundsState.setPipeline(depthBoundsPipeline);
     depthBoundsState.addBindingSet(target.depthBoundsSet);
     depthBoundsState.addBindingSet(target.uniformSet);
+    depthBoundsState.addBindingSet(target.tlasSet);
     pCommandList->setComputeState(depthBoundsState);
-    pCommandList->dispatch((volumeSizeX + 7) / 8, (volumeSizeY + 7) / 8, 1);
+    const uint32_t depthBoundsFlags = hasLiquidGeometry ? 1u : 0u;
+    pCommandList->setPushConstants(&depthBoundsFlags, sizeof(depthBoundsFlags));
+    pCommandList->dispatch(volumeSizeX, volumeSizeY, 1);
 
     pCommandList->setTextureState(target.depthBoundsTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource);
@@ -1294,8 +1313,11 @@ bool RhiLightShaftVolumePass::PrepareDryDepthBounds(nvrhi::ICommandList *pComman
     dbState.setPipeline(depthBoundsPipeline);
     dbState.addBindingSet(dryResources.depthBoundsSet[frameIndex]);
     dbState.addBindingSet(dryResources.uniformSet[frameIndex]);
+    dbState.addBindingSet(dryResources.tlasSet[frameIndex]);
     pCommandList->setComputeState(dbState);
-    pCommandList->dispatch((froxelDims[0] + 7u) / 8u, (froxelDims[1] + 7u) / 8u, 1u);
+    const uint32_t depthBoundsFlags = depthBounds.hasLiquidGeometry ? 1u : 0u;
+    pCommandList->setPushConstants(&depthBoundsFlags, sizeof(depthBoundsFlags));
+    pCommandList->dispatch(froxelDims[0], froxelDims[1], 1u);
 
     pCommandList->setTextureState(dryResources.depthBoundsTex2D[frameIndex],
                                   nvrhi::AllSubresources,
@@ -1343,7 +1365,7 @@ bool RhiLightShaftVolumePass::RenderDryFroxelsOnly(nvrhi::ICommandList *pCommand
     textureTable->TrackPendingTextures(pCommandList);
 
     nvrhi::ComputeState state;
-    state.setPipeline(volumePipeline);
+    state.setPipeline(dryFroxelPipeline);
     state.addBindingSet(dryResources.tlasSet[frameIndex]);
     state.addBindingSet(hasDryDepthBounds ? dryResources.paramsWithDepthSet[frameIndex]
                                           : dryResources.paramsSet[frameIndex]);
@@ -1390,14 +1412,15 @@ void RhiLightShaftVolumePass::DispatchLightShaftAssign(nvrhi::ICommandList *pCom
 void RhiLightShaftVolumePass::DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
                                                     Target &target,
                                                     nvrhi::IBindingSet *pLightSet,
-                                                    const uint32_t froxelDims[3])
+                                                    const uint32_t froxelDims[3],
+                                                    bool submergedMurkActive)
 {
     pCommandList->setTextureState(target.texture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
     textureTable->TrackPendingTextures(pCommandList);
 
     nvrhi::ComputeState state;
-    state.setPipeline(volumePipeline);
+    state.setPipeline(submergedMurkActive ? volumeSubmergedPipeline : volumePipeline);
     state.addBindingSet(target.tlasSet);
     state.addBindingSet(target.paramsSet);
     state.addBindingSet(target.uniformSet);
@@ -1471,11 +1494,12 @@ bool RhiLightShaftVolumePass::RenderVolume(const VolumeRenderInputs &inputs)
 
     if (hasDepthBounds)
     {
-        DispatchDepthBounds(inputs.pCommandList, target);
+        DispatchDepthBounds(inputs.pCommandList, target, inputs.depthBounds.hasLiquidGeometry);
     }
 
     DispatchLightShaftAssign(inputs.pCommandList, target, effectiveParams);
-    DispatchVolumeAndPrefix(inputs.pCommandList, target, inputs.pLightSet, inputs.froxelDims);
+    DispatchVolumeAndPrefix(inputs.pCommandList, target, inputs.pLightSet, inputs.froxelDims,
+                            inputs.submergedMurkActive);
     return true;
 }
 

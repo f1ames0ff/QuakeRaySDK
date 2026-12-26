@@ -127,7 +127,7 @@ private:
     void MarkDescDirty(uint32_t textureIndex);
     void MarkAllDescDirty();
 
-    void RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t textureIndex, const uint8_t *pData);
+    bool RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t textureIndex, const uint8_t *pData);
 
     uint32_t GenerateMaterialIndex();
 

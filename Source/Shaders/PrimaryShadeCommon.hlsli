@@ -53,6 +53,31 @@ bool primaryNeedGodRays()
              SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
 }
 
+bool primaryHitNeedsReflRefr(const ShHitInfo h)
+{
+    if (globalUniform.reflectRefractMaxDepth == 0u)
+    {
+        return false;
+    }
+    if (globalUniform.reflRefrEarlyOut == 0u)
+    {
+        return true;
+    }
+    const uint primaryFlags = h.geometryInstanceFlags;
+    if ((primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                         GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0u ||
+        (isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE))
+    {
+        return true;
+    }
+    if ((primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
+    {
+        const float quantizedRoughness = floor(saturate(h.roughness) * 255.0 + 0.5) / 255.0;
+        return quantizedRoughness < globalUniform.minRoughness;
+    }
+    return false;
+}
+
 float2 rtGlassPaneNormalOctCompute(float3 normal)
 {
     normal /= max(abs(normal.x) + abs(normal.y) + abs(normal.z), 0.001);

@@ -153,6 +153,7 @@
 [144] offset 3968 array[4](v4(float32)) stride 16
 [145] offset 4032 array[4](v4(float32)) stride 16
 [146] offset 4096 array[4](v4(float32)) stride 16
+[147] offset 4160 v4(uint32)
 === block set 2 binding 0
 
 [0] offset 0 float32
@@ -251,10 +252,13 @@
 === block set 2 binding 5
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
-[1] offset 64 uint32
-[2] offset 68 uint32
-[3] offset 72 uint32
-[4] offset 76 uint32
+[1] offset 64 v4(float32)
+[2] offset 80 v4(float32)
+[3] offset 96 v4(float32)
+[4] offset 112 uint32
+[5] offset 116 uint32
+[6] offset 120 uint32
+[7] offset 124 uint32
 === block set 2 binding 7
 
 [0] offset 0 v4(float32)
@@ -417,7 +421,7 @@ image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 131: storage class
 UniformConstant
 === descriptor set 0 binding 132
-image:2D:0:0:0:2:Rgba16f
+image:2D:0:0:0:2:Rgba8
 === descriptor set 0 binding 132: storage class
 UniformConstant
 === descriptor set 0 binding 133
@@ -763,7 +767,7 @@ UniformConstant
 === descriptor set 0 binding 20: storage class
 UniformConstant
 === descriptor set 0 binding 21
-image:2D:0:0:0:2:Rgba32f
+image:2D:0:0:0:2:Rg32ui
 === descriptor set 0 binding 210
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 210: storage class
@@ -807,7 +811,7 @@ UniformConstant
 === descriptor set 0 binding 21: storage class
 UniformConstant
 === descriptor set 0 binding 22
-image:2D:0:0:0:2:Rgba32f
+image:2D:0:0:0:2:Rg32ui
 === descriptor set 0 binding 220
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 220: storage class

@@ -4,6 +4,9 @@
 
 [0] offset 0 v4(uint32)
 [1] offset 16 v4(uint32)
+=== block set 1 binding 12
+
+[0] offset 0 array[](uint32) stride 4
 === block set 2 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -153,6 +156,7 @@
 [144] offset 3968 array[4](v4(float32)) stride 16
 [145] offset 4032 array[4](v4(float32)) stride 16
 [146] offset 4096 array[4](v4(float32)) stride 16
+[147] offset 4160 v4(uint32)
 === block set 4 binding 0
 
 [0] offset 0 v3(float32)
@@ -200,6 +204,10 @@
 [10] offset 132 array[3](uint32) stride 4
 === builtin GlobalInvocationId
 v3(int32)
+=== builtin LocalInvocationIndex
+int32
+=== builtin WorkgroupId
+v3(int32)
 === capability ImageQuery
 declared
 === capability RayQueryKHR
@@ -212,6 +220,8 @@ declared
 declared
 === capability ShaderNonUniform
 declared
+=== capability StorageImageExtendedFormats
+declared
 === descriptor set 0 binding 0
 accelerationstructure
 === descriptor set 0 binding 0: storage class
@@ -222,6 +232,18 @@ struct
 Uniform
 === descriptor set 1 binding 1
 image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 10
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 10: storage class
+UniformConstant
+=== descriptor set 1 binding 11
+image:2D:0:0:0:2:R8ui
+=== descriptor set 1 binding 11: storage class
+UniformConstant
+=== descriptor set 1 binding 12
+struct
+=== descriptor set 1 binding 12: storage class
+StorageBuffer
 === descriptor set 1 binding 1: storage class
 UniformConstant
 === descriptor set 1 binding 2

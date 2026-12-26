@@ -38,7 +38,10 @@ namespace
 {
     static_assert(TEXTURES_PER_MATERIAL_COUNT == sizeof(QrTextureSet) / sizeof(const void *), "TEXTURES_PER_MATERIAL_COUNT must be same as in QrTextureSet");
 
-    constexpr MaterialTextures EmptyMaterialTextures = { EMPTY_TEXTURE_INDEX, EMPTY_TEXTURE_INDEX, EMPTY_TEXTURE_INDEX };
+    constexpr MaterialTextures EmptyMaterialTextures = {
+        { EMPTY_TEXTURE_INDEX, EMPTY_TEXTURE_INDEX, EMPTY_TEXTURE_INDEX },
+        false,
+    };
 
     constexpr QrSamplerFilter DefaultDynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
 
@@ -605,19 +608,17 @@ uint32_t TextureManager::CreateMaterial( VkCommandBuffer             cmd,
                                                             : std::nullopt );
     }
 
-    const uint32_t materialIndex = InsertMaterial( mtextures, isUpdateable );
-
     const uint32_t rmeIndex = mtextures.indices[ MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX ];
-
     if( rmeIndex != EMPTY_TEXTURE_INDEX )
     {
         const auto& rmeInfo = ovrd.GetResult( MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX );
-
-        if( rmeInfo.has_value() )
-        {
-            RebuildTalCdf( cmd, frameIndex, rmeIndex, rmeInfo->pData + rmeInfo->levelOffsets[ 0 ] );
-        }
+        const bool rmeHasEmissive = rmeInfo.has_value()
+            ? RebuildTalCdf( cmd, frameIndex, rmeIndex, rmeInfo->pData + rmeInfo->levelOffsets[ 0 ] )
+            : true;
+        mtextures.hasEmissive = isUpdateable || rmeHasEmissive;
     }
+
+    const uint32_t materialIndex = InsertMaterial( mtextures, isUpdateable );
 
     if( observer )
     {
@@ -826,11 +827,11 @@ uint32_t TextureManager::PrepareTexture(
     return textureIndex;
 }
 
-void TextureManager::RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t textureIndex, const uint8_t *pData)
+bool TextureManager::RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t textureIndex, const uint8_t *pData)
 {
     if (textureIndex >= talCdfSources.size() || pData == nullptr)
     {
-        return;
+        return true;
     }
 
     const TalCdfSource &source = talCdfSources[textureIndex];
@@ -847,15 +848,17 @@ void TextureManager::RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uin
 
     talCdfScratch.assign(TAL_CDF_LUT_ENTRIES, TAL_CDF_EMPTY_ENTRY);
 
+    bool hasEmissive = isEmissiveChannelBlue;
     if (layoutMatches)
     {
-        BuildTalCdfEntries(pData,
-                           source.baseSize.width,
-                           source.baseSize.height,
-                           bytesPerPixel,
-                           emissiveOffset,
-                           talCdfScratch.data(),
-                           uint32_t(TAL_CDF_LUT_ENTRIES));
+        const uint32_t entries = BuildTalCdfEntries(pData,
+                                                    source.baseSize.width,
+                                                    source.baseSize.height,
+                                                    bytesPerPixel,
+                                                    emissiveOffset,
+                                                    talCdfScratch.data(),
+                                                    uint32_t(TAL_CDF_LUT_ENTRIES));
+        hasEmissive = (entries > 0u);
     }
 
     const VkDeviceSize lutSize = VkDeviceSize(TAL_CDF_LUT_ENTRIES) * sizeof(uint32_t);
@@ -867,6 +870,7 @@ void TextureManager::RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uin
     std::memcpy(pStaging, talCdfScratch.data(), size_t(lutSize));
 
     talCdfBuffer->CopyFromStaging(cmd, frameIndex, lutSize, offset);
+    return hasEmissive;
 }
 
 uint32_t TextureManager::CreateAnimatedMaterial(VkCommandBuffer cmd, uint32_t frameIndex, const QrAnimatedMaterialCreateInfo &createInfo)
@@ -985,11 +989,22 @@ uint32_t TextureManager::InsertAnimatedMaterial(std::vector<uint32_t> &materialI
 
     std::unique_lock<std::shared_mutex> lock(materialsMutex);
     const uint32_t animMaterialIndex = GenerateMaterialIndex();
+    bool anyEmissive = false;
+    for (uint32_t frameMatIndex : materialIndices)
+    {
+        const auto it = materials.find(frameMatIndex);
+        if (it != materials.end() && it->second.textures.hasEmissive)
+        {
+            anyEmissive = true;
+            break;
+        }
+    }
 
     animatedMaterials[animMaterialIndex] = AnimatedMaterial
     {
         .materialIndices = std::move(materialIndices),
         .currentFrame = 0,
+        .anyFrameHasEmissive = anyEmissive,
     };
 
     return animMaterialIndex;
@@ -1177,8 +1192,9 @@ MaterialTextures TextureManager::GetMaterialTexturesUnlocked(uint32_t materialIn
     if (animIt != animatedMaterials.end())
     {
         const AnimatedMaterial &anim = animIt->second;
-
-        return GetMaterialTexturesUnlocked(anim.materialIndices[anim.currentFrame]);
+        MaterialTextures result = GetMaterialTexturesUnlocked(anim.materialIndices[anim.currentFrame]);
+        result.hasEmissive = result.hasEmissive || anim.anyFrameHasEmissive;
+        return result;
     }
 
     const auto materialIt = materials.find(materialIndex);
