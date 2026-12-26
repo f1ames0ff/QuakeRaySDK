@@ -294,7 +294,8 @@ public:
                 const VertexData &vertexData,
                 const Framebuffers *pFramebuffers,
                 uint32_t width,
-                uint32_t height);
+                uint32_t height,
+                bool glassBlurEnabled = false);
 
     // Drops every slot's image wraps and the sets over them, plus the per-slot TLAS/uniform/vertex
     // sets, and retires them through the frame context's queue. The caller has to call it before
@@ -322,6 +323,8 @@ private:
         // or in the size means the engine re-created the framebuffers and the wraps and the set
         // have to follow.
         uint64_t imageHandles[29] = {};
+        uint32_t imageWidths[29] = {};
+        uint32_t imageHeights[29] = {};
         uint32_t width = 0;
         uint32_t height = 0;
         nvrhi::TextureHandle framebufferTextures[29];
@@ -330,6 +333,13 @@ private:
         uint32_t occluderDepthHeight = 0;
         nvrhi::TextureHandle occluderDepthTexture;
         nvrhi::BindingSetHandle occluderDepthSet;
+
+        // Set 9 (compute vis-buffer path): tile coordinate list and indirect dispatch arguments.
+        uint32_t tileCapacity = 0;
+        nvrhi::BufferHandle tileCoordsBuf;
+        nvrhi::BufferHandle tileArgsUavBuf;
+        nvrhi::BufferHandle tileArgsIndirectBuf;
+        nvrhi::BindingSetHandle primaryTilesSet;
 
         // Set 0: the pointer is only the cache key that tells whether the set still addresses the
         // current AS; the set itself holds the reference that keeps the AS alive.
@@ -350,16 +360,28 @@ private:
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
     bool CreateCubemapPlaceholderResources();
     bool CreateOccluderDepthResources();
+    bool CreateComputePipelines();
+    bool EnsureFallbackRtPipelineCreated();
     bool CreateRtPipeline();
+    void DestroyComputeResources();
+    void DestroyRtResources();
 
     // Retires the slot's image wraps and the framebuffer set over them (the framebuffer re-create
     // path), and the slot's TLAS/uniform/vertex-data sets (ReleaseTargets).
     void ReleaseFramebufferTarget(Target &target);
     void ReleaseOccluderDepthTarget(Target &target);
+    void ReleasePrimaryTileTarget(Target &target);
     void ReleaseTarget(Target &target);
 
+    bool PrepareFramebuffers(Target &target, uint32_t frameIndex,
+                             const Framebuffers *pFramebuffers, uint32_t width, uint32_t height);
+    bool EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles);
     bool EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
     bool EnsureFramebufferSet(Target &target);
+    void RecordComputeVisBuf(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                             Target &target, uint32_t width, uint32_t height);
+    void RecordFallbackRt(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                          Target &target, uint32_t width, uint32_t height);
 
     // The per-slot sets 0-3, rebuilt when their key changed. Return false when the input is
     // unusable for this frame (the caller skips the dispatch).
@@ -414,6 +436,7 @@ private:
     nvrhi::BindingLayoutHandle renderCubemapLayout;
     nvrhi::BindingLayoutHandle rayStatsLayout;
     nvrhi::BindingLayoutHandle occluderDepthLayout;
+    nvrhi::BindingLayoutHandle primaryTilesLayout;
 
     // The sets that do not depend on the frame: the four holes (one real empty set bound four
     // times), the cubemap placeholder table and the set-8 set (the render-cubemap placeholder or
@@ -462,9 +485,20 @@ private:
     mutable bool warnedBadRayStats = false;
 
     // The pipeline and its table: one raygen (RGenPrimary), the two engine misses, the two engine
-    // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.
+    // hit groups. Both are created lazily when compute vis-buffer is unavailable or glassBlur is on.
     nvrhi::rt::PipelineHandle pipeline;
     nvrhi::rt::ShaderTableHandle shaderTable;
+
+    // Visibility-buffer compute path shaders and pipelines.
+    nvrhi::ShaderHandle visTraceShader;
+    nvrhi::ShaderHandle shadeFastShader;
+    nvrhi::ShaderHandle shadeComplexShader;
+    nvrhi::ShaderHandle specializedShadeComplexShader;
+    nvrhi::ComputePipelineHandle visTracePipeline;
+    nvrhi::ComputePipelineHandle shadeFastPipeline;
+    nvrhi::ComputePipelineHandle shadeComplexPipeline;
+    bool computePipelinesReady = false;
+    bool warnedFallbackRtFailed = false;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];
