@@ -49,6 +49,7 @@ public:
     static constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
     static constexpr uint32_t FB_INPUT_COUNT = 15;
     static constexpr uint32_t MAX_HIZ_MIPS = 7u;
+    static constexpr uint32_t MAX_HIZ_BATCH_MIPS = 4u;
     static constexpr uint32_t MAX_SCREEN_RADIANCE_MIPS = 6u;
     static constexpr uint32_t MAX_WRC_WARMUP_CELLS = 8192u;
     static constexpr uint32_t WRC_WARMUP_CELL_STRIDE = 32u;
@@ -249,6 +250,7 @@ private:
     nvrhi::BindingLayoutHandle denoiseLayout;
     nvrhi::BindingLayoutHandle upscaleLayout;
     nvrhi::BindingLayoutHandle hiZBuildLayout;
+    nvrhi::BindingLayoutHandle hiZPushLayout;
     nvrhi::BindingLayoutHandle screenRadianceMipLayout;
     nvrhi::BindingLayoutHandle indSpecLayout;
     nvrhi::BindingLayoutHandle specUpscaleLayout;
@@ -292,6 +294,7 @@ private:
     nvrhi::TextureHandle fallbackBlackTex;
     nvrhi::TextureHandle fallbackBlackUIntTex;
     nvrhi::TextureHandle fallbackHiZTex;
+    nvrhi::TextureHandle dummyHiZUavTex;
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
     nvrhi::SamplerHandle ssdoLinearSampler;

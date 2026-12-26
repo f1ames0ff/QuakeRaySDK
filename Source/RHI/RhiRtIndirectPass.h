@@ -400,6 +400,8 @@ private:
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
     bool CreateRtPipeline();
+    bool CreateLegacyShaderTable();
+    bool EnsureLegacyRtPipelineCreated();
 
     bool ValidateCreateBaseInputs();
     bool ValidateCreatePassDependencies();
@@ -534,6 +536,7 @@ private:
     bool warnedMissingLightSet = false;
 
     bool created = false;
+    bool legacyPipelineFailed = false;
 };
 
 }

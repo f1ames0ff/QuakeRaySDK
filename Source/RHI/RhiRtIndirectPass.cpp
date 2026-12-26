@@ -407,34 +407,13 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, raygenShader) ||
-        !LoadShader(MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, missShader) ||
-        !LoadShader(SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, shadowMissShader) ||
-        !LoadShader(CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, closestHitShader) ||
-        !LoadShader(ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, anyHitShader) ||
-        !LoadShader(ANY_HIT_SHADOW_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, shadowAnyHitShader))
+    if (!CreatePassLayouts() || !CreateGiLayouts())
     {
         return false;
     }
 
-    // The raygen is the one stage with a specialization constant (SpecId 0 = 1, see above). The
-    // backend's createShaderSpecialization returns a derived shader that carries the constant into
-    // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
-    // and keeps the base module alive through its reference.
-    {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, INDIRECT_RAYS_MAX_ALBEDO_LAYERS);
-
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
-
-        if (specializedRaygenShader == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the indirect RT pass raygen (maxAlbedoLayerCount)");
-            return false;
-        }
-    }
-
-    if (!CreatePassLayouts() || !CreateGiLayouts())
+    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing) ||
+        !surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
     {
         return false;
     }
@@ -506,11 +485,12 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    if (!CreateRtPipeline())
-    {
-        return false;
-    }
+    created = true;
+    return true;
+}
 
+bool RhiRtIndirectPass::CreateLegacyShaderTable()
+{
     // The table: one raygen, two misses and four hit groups, at the engine's own SBT indices. The
     // returned indices are verified against the SBT_INDEX_* contract, so a shader-table shape
     // regression cannot pass silently - the bounce rays address miss 0 and the shadow rays miss 1,
@@ -542,7 +522,75 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    created = true;
+    return true;
+}
+
+bool RhiRtIndirectPass::EnsureLegacyRtPipelineCreated()
+{
+    if (pipeline != nullptr && shaderTable != nullptr)
+    {
+        return true;
+    }
+    if (legacyPipelineFailed)
+    {
+        return false;
+    }
+
+    const auto fail = [this]() -> bool
+    {
+        shaderTable = nullptr;
+        pipeline = nullptr;
+        shadowAnyHitShader = nullptr;
+        anyHitShader = nullptr;
+        closestHitShader = nullptr;
+        shadowMissShader = nullptr;
+        missShader = nullptr;
+        specializedRaygenShader = nullptr;
+        raygenShader = nullptr;
+        legacyPipelineFailed = true;
+        return false;
+    };
+
+    struct LegacyShaderSpec
+    {
+        const char *fileName;
+        nvrhi::ShaderType type;
+        nvrhi::ShaderHandle *out;
+    };
+    const LegacyShaderSpec specs[] = {
+        { RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, &raygenShader },
+        { MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &missShader },
+        { SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &shadowMissShader },
+        { CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, &closestHitShader },
+        { ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &anyHitShader },
+        { ANY_HIT_SHADOW_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &shadowAnyHitShader },
+    };
+    for (const LegacyShaderSpec &spec : specs)
+    {
+        if (!LoadShader(spec.fileName, spec.type, *spec.out))
+        {
+            return fail();
+        }
+    }
+
+    // The raygen is the one stage with a specialization constant (SpecId 0 = 1, see above). The
+    // backend's createShaderSpecialization returns a derived shader that carries the constant into
+    // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
+    // and keeps the base module alive through its reference.
+    const nvrhi::ShaderSpecialization specialization =
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, INDIRECT_RAYS_MAX_ALBEDO_LAYERS);
+    specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
+    if (specializedRaygenShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize the indirect RT pass raygen (maxAlbedoLayerCount)");
+        return fail();
+    }
+
+    if (!CreateRtPipeline() || !CreateLegacyShaderTable())
+    {
+        return fail();
+    }
+
     return true;
 }
 
@@ -998,6 +1046,11 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     }
 
     if (width == 0 || height == 0)
+    {
+        return;
+    }
+
+    if (!EnsureLegacyRtPipelineCreated())
     {
         return;
     }
@@ -1487,12 +1540,6 @@ bool RhiRtIndirectPass::PrepareCubemapSets(nvrhi::ICommandList *pCommandList)
 
 bool RhiRtIndirectPass::CreateRtPipeline()
 {
-    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing) ||
-        !surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
-    {
-        return false;
-    }
-
     nvrhi::rt::PipelineDesc desc;
     desc.addShader(nvrhi::rt::PipelineShaderDesc()
                        .setExportName(RAYGEN_EXPORT_NAME)

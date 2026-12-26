@@ -42,18 +42,86 @@ constexpr const char *SCREEN_RADIANCE_MIP_SHADER_FILE = "CmScreenRadianceMip.com
 constexpr const char *IND_SPEC_SHADER_FILE = "CmIndirectSpecularSsrRt.comp.spv";
 constexpr const char *SPEC_UPSCALE_SHADER_FILE = "CmIndirectSpecularTemporalUpscale.comp.spv";
 
+struct HiZPushConstants
+{
+    uint32_t baseMip = 0u;
+    uint32_t mipCount = 0u;
+};
+static_assert(sizeof(HiZPushConstants) == 8u);
+
+struct HiZBatch
+{
+    uint32_t baseMip = 0u;
+    uint32_t mipCount = 0u;
+};
+
 uint32_t ComputeHiZMipCount(uint32_t width, uint32_t height)
 {
     const uint32_t maxDim = std::max({ width, height, 1u });
     return std::clamp<uint32_t>(static_cast<uint32_t>(std::bit_width(maxDim)), 1u, RhiIdTech8GiPass::MAX_HIZ_MIPS);
 }
 
-void AddSingleMipBinding(nvrhi::BindingSetDesc &desc,
+bool IsEvenMipDim(uint32_t width, uint32_t height)
+{
+    return width >= 2u && height >= 2u && (width & 1u) == 0u && (height & 1u) == 0u;
+}
+
+uint32_t ComputeHiZBatchSize(uint32_t width, uint32_t height, uint32_t baseMip, uint32_t totalMips)
+{
+    const uint32_t remaining = totalMips - baseMip;
+    if (remaining <= 1u)
+    {
+        return remaining;
+    }
+    if (baseMip > 0u)
+    {
+        const uint32_t prevW = std::max(width >> (baseMip - 1u), 1u);
+        const uint32_t prevH = std::max(height >> (baseMip - 1u), 1u);
+        if (!IsEvenMipDim(prevW, prevH))
+        {
+            return 1u;
+        }
+    }
+
+    uint32_t count = 1u;
+    const uint32_t maxBatch = std::min(remaining, RhiIdTech8GiPass::MAX_HIZ_BATCH_MIPS);
+    while (count < maxBatch)
+    {
+        const uint32_t curMip = baseMip + count - 1u;
+        const uint32_t curW = std::max(width >> curMip, 1u);
+        const uint32_t curH = std::max(height >> curMip, 1u);
+        if (!IsEvenMipDim(curW, curH))
+        {
+            break;
+        }
+        count++;
+    }
+    return count;
+}
+
+uint32_t BuildHiZBatches(uint32_t width,
+                         uint32_t height,
+                         uint32_t totalMips,
+                         std::array<HiZBatch, RhiIdTech8GiPass::MAX_HIZ_MIPS> &outBatches)
+{
+    uint32_t batchCount = 0u;
+    uint32_t baseMip = 0u;
+    while (baseMip < totalMips && batchCount < RhiIdTech8GiPass::MAX_HIZ_MIPS)
+    {
+        const uint32_t mipCount = ComputeHiZBatchSize(width, height, baseMip, totalMips);
+        outBatches[batchCount++] = HiZBatch{ baseMip, mipCount };
+        baseMip += mipCount;
+    }
+    return batchCount;
+}
+
+void AddHiZBatchBindings(nvrhi::BindingSetDesc &desc,
                          nvrhi::ITexture *pHiZ,
                          nvrhi::ITexture *pFallbackHiZ,
-                         uint32_t mip)
+                         nvrhi::ITexture *pDummyUav,
+                         const HiZBatch &batch)
 {
-    if (mip == 0u)
+    if (batch.baseMip == 0u)
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, pFallbackHiZ));
     }
@@ -61,18 +129,51 @@ void AddSingleMipBinding(nvrhi::BindingSetDesc &desc,
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(
             2u, pHiZ, nvrhi::Format::RG32_FLOAT,
-            nvrhi::TextureSubresourceSet(nvrhi::MipLevel(mip - 1u), nvrhi::MipLevel(1u), 0u, 1u)));
+            nvrhi::TextureSubresourceSet(nvrhi::MipLevel(batch.baseMip - 1u), nvrhi::MipLevel(1u), 0u, 1u)));
     }
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        16u, pHiZ, nvrhi::Format::RG32_FLOAT,
-        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(mip), nvrhi::MipLevel(1u), 0u, 1u)));
+    for (uint32_t i = 0u; i < RhiIdTech8GiPass::MAX_HIZ_BATCH_MIPS; i++)
+    {
+        const uint32_t slot = 16u + i;
+        if (i < batch.mipCount)
+        {
+            desc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+                slot, pHiZ, nvrhi::Format::RG32_FLOAT,
+                nvrhi::TextureSubresourceSet(nvrhi::MipLevel(batch.baseMip + i), nvrhi::MipLevel(1u), 0u, 1u)));
+        }
+        else
+        {
+            desc.addItem(nvrhi::BindingSetItem::Texture_UAV(slot, pDummyUav));
+        }
+    }
+}
+
+nvrhi::TextureHandle CreateDummyHiZUavTexture(nvrhi::IDevice *pDevice)
+{
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::Texture2D;
+    desc.width = 1u;
+    desc.height = 1u;
+    desc.mipLevels = 1u;
+    desc.format = nvrhi::Format::RG32_FLOAT;
+    desc.isShaderResource = false;
+    desc.isUAV = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.keepInitialState = true;
+    desc.debugName = "IdTech8 dummy HiZ UAV";
+    return rhi::createTexture(pDevice, desc, desc.debugName);
 }
 
 } // namespace
 
 bool RhiIdTech8GiPass::CreateSpecularLayouts()
 {
-    hiZBuildLayout = CreateSrvUavLayout(3u, 16u, 1u);
+    hiZBuildLayout = CreateSrvUavLayout(3u, 16u, MAX_HIZ_BATCH_MIPS);
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0u, sizeof(HiZPushConstants)));
+        hiZPushLayout = device->createBindingLayout(desc);
+    }
     screenRadianceMipLayout = CreateSrvUavLayout(1u, 1u, 1u);
     {
         nvrhi::BindingLayoutDesc desc;
@@ -91,8 +192,9 @@ bool RhiIdTech8GiPass::CreateSpecularLayouts()
         indSpecLayout = device->createBindingLayout(desc);
     }
     specUpscaleLayout = CreateSrvUavLayout(16u, 20u, 2u);
-    return hiZBuildLayout != nullptr && screenRadianceMipLayout != nullptr &&
-           indSpecLayout != nullptr && specUpscaleLayout != nullptr;
+    return hiZBuildLayout != nullptr && hiZPushLayout != nullptr &&
+           screenRadianceMipLayout != nullptr && indSpecLayout != nullptr &&
+           specUpscaleLayout != nullptr;
 }
 
 bool RhiIdTech8GiPass::CreateSpecularPipelines()
@@ -131,12 +233,22 @@ bool RhiIdTech8GiPass::CreateSpecularPipelines()
         return false;
     }
 
+    dummyHiZUavTex = CreateDummyHiZUavTexture(device);
+    if (dummyHiZUavTex == nullptr)
+    {
+        if (print)
+        {
+            print("Warning: RHI: failed to create dummy HiZ UAV texture");
+        }
+        return false;
+    }
+
     {
         nvrhi::ComputePipelineDesc desc;
         desc.CS = hiZBuildShader;
         desc.bindingLayouts.push_back(hiZBuildLayout);
         desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());
-        desc.bindingLayouts.push_back(pushConstantLayout);
+        desc.bindingLayouts.push_back(hiZPushLayout);
         hiZBuildPipeline = rhi::createComputePipeline(device, desc, "RhiIdTech8GiPass HiZ build");
     }
 
@@ -289,7 +401,10 @@ void RhiIdTech8GiPass::DestroySpecularResources()
     indSpecShader = nullptr;
     specUpscaleShader = nullptr;
 
+    RetireTexture(dummyHiZUavTex);
+
     hiZBuildLayout = nullptr;
+    hiZPushLayout = nullptr;
     screenRadianceMipLayout = nullptr;
     indSpecLayout = nullptr;
     specUpscaleLayout = nullptr;
@@ -298,17 +413,24 @@ void RhiIdTech8GiPass::DestroySpecularResources()
 
 bool RhiIdTech8GiPass::EnsureHiZSets(uint32_t frameIndex, const FrameTarget &target)
 {
-    for (uint32_t mip = 0; mip < hiZMipCount; mip++)
+    if (dummyHiZUavTex == nullptr)
     {
-        if (hiZBuildSets[frameIndex][mip] == nullptr)
+        return false;
+    }
+
+    std::array<HiZBatch, MAX_HIZ_MIPS> batches{};
+    const uint32_t batchCount = BuildHiZBatches(target.width, target.height, hiZMipCount, batches);
+    for (uint32_t b = 0u; b < batchCount; b++)
+    {
+        if (hiZBuildSets[frameIndex][b] == nullptr)
         {
             nvrhi::BindingSetDesc desc;
             desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, target.fbTextures[9]));  // ViewDepth
             desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, target.fbTextures[13])); // IsSky
-            AddSingleMipBinding(desc, hiZDepth, fallbackHiZTex, mip);
-            hiZBuildSets[frameIndex][mip] = device->createBindingSet(desc, hiZBuildLayout);
+            AddHiZBatchBindings(desc, hiZDepth, fallbackHiZTex, dummyHiZUavTex, batches[b]);
+            hiZBuildSets[frameIndex][b] = device->createBindingSet(desc, hiZBuildLayout);
         }
-        if (hiZBuildSets[frameIndex][mip] == nullptr)
+        if (hiZBuildSets[frameIndex][b] == nullptr)
         {
             return false;
         }
@@ -455,18 +577,22 @@ void RhiIdTech8GiPass::DispatchHiZMips(nvrhi::ICommandList *pCommandList,
                                        uint32_t frameIndex,
                                        const FrameTarget &target)
 {
+    std::array<HiZBatch, MAX_HIZ_MIPS> batches{};
+    const uint32_t batchCount = BuildHiZBatches(target.width, target.height, hiZMipCount, batches);
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
-    for (uint32_t mip = 0; mip < hiZMipCount; mip++)
+    for (uint32_t b = 0u; b < batchCount; b++)
     {
-        const uint32_t mipW = std::max(target.width >> mip, 1u);
-        const uint32_t mipH = std::max(target.height >> mip, 1u);
+        const HiZBatch &batch = batches[b];
+        const uint32_t baseW = std::max(target.width >> batch.baseMip, 1u);
+        const uint32_t baseH = std::max(target.height >> batch.baseMip, 1u);
+        const HiZPushConstants push{ batch.baseMip, batch.mipCount };
         nvrhi::ComputeState state;
         state.pipeline = hiZBuildPipeline;
-        state.addBindingSet(hiZBuildSets[frameIndex][mip]);
+        state.addBindingSet(hiZBuildSets[frameIndex][b]);
         state.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(state);
-        pCommandList->setPushConstants(&mip, sizeof(mip));
-        pCommandList->dispatch((mipW + 7u) / 8u, (mipH + 7u) / 8u, 1u);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch((baseW + 7u) / 8u, (baseH + 7u) / 8u, 1u);
     }
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
 }
