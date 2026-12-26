@@ -162,7 +162,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
        the raster overlay draws the raster particles - the same temporal treatment they get. The
        layer is written by the reflect/refract raygen at plain pixels and only for the panes it
        covered, so the mask gates the read. */
-    if (abs(glass) >= 4.0)
+    const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
+    if (hasReflRefr && abs(glass) >= 4.0)
     {
         float4 particleLayer = framebufQ2ParticleLayer_Sampled.Load(int3(pix, 0));
         if (globalUniform.glassBlur == 0u && needResolveCheckerboard(checkerboardPix))

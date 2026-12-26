@@ -559,7 +559,25 @@ private:
     bool CreateSssBlurResources();
     bool CreatePrepareHdrIndirectLayout();
     bool CreatePrepareHdrIndirectResources();
+    bool PreparePrepareHdrIndirectSet(uint32_t frameIndex, nvrhi::ITexture *pScreenRadianceMip0);
+    void RecordPrepareHdrPass(const RenderInputs &inputs,
+                              Target &target,
+                              uint32_t groupsX,
+                              uint32_t groupsY);
     void ReleaseIndirectResources();
+    bool EnsureLazyPipeline(uint32_t bitIndex,
+                            const char *pShaderFile,
+                            nvrhi::ShaderHandle &shader,
+                            nvrhi::ComputePipelineHandle &pipeline,
+                            std::initializer_list<nvrhi::IBindingLayout *> layouts);
+    bool EnsureGradientReprojectPipeline();
+    bool EnsureGradientImgPipeline();
+    bool EnsureGradientAtrousPipeline();
+    bool EnsureAtrousLfPipeline();
+    bool EnsureGlassBlurPipeline();
+    bool EnsureSssBlurPipeline();
+    bool EnsureInterleavePipeline();
+    bool EnsureTaauPipeline();
     bool PrepareBlurSets(Target &target);
     bool PrepareSssBlurSet(Target &target);
     void RecordSssBlur(nvrhi::ICommandList *pCommandList,
@@ -613,10 +631,6 @@ private:
     nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
     nvrhi::IBindingLayout *GetActiveWaterCausticsLayout() const;
     nvrhi::IBindingSet *GetWaterCausticsSetForFrame(uint32_t frameIndex) const;
-    void CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
-                                         const Target &target,
-                                         uint32_t width,
-                                         uint32_t height);
     void RecordExposurePasses(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               const Target &target,
@@ -739,6 +753,10 @@ private:
     nvrhi::BindingSetHandle tonemappingSrvSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle glassBlurIndirectBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle prepareHdrIndirectSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::ITexture *prepareHdrScreenRadianceKeys[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::TextureHandle screenRadianceFallbackTex;
+    bool screenRadianceFallbackCleared = false;
+    uint32_t lazyPipelineFailedMask = 0u;
     uint32_t previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
 
     // The module-owned stand-ins: the real empty set, the 1x1x1 RGBA16F volumetric dummy with its

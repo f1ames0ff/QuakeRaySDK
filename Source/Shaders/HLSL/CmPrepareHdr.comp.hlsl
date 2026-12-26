@@ -20,6 +20,21 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 
 [[vk::binding(0, 2)]] RWStructuredBuffer<uint> glassBlurDispatchArgs;
+[[vk::binding(1, 2), vk::image_format("rgba16f")]] RWTexture2D<float4> outScreenRadianceMip0;
+
+struct PrepareHdrPush
+{
+    uint captureScreenRadiance;
+};
+
+[[vk::push_constant]] ConstantBuffer<PrepareHdrPush> push;
+
+bool hasGodRaysFeature()
+{
+    return (globalUniform.sceneFeatureParams.x &
+            (SCENE_FEATURE_HAS_GOD_RAYS | SCENE_FEATURE_HAS_WATER_OR_ACID |
+             SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
+}
 
 float3 blendEmissionDelta( const float3 baseColor, const float3 layer, const float3 scale, const uint mode )
 {
@@ -122,7 +137,9 @@ float3 evalBounceSampleEmissionDelta( const int2 regSamplePix, const int2 cbSamp
 
 float4 sampleGlassLayer(int2 pix, bool reflection)
 {
-    return framebufGodRaysFiltered_Sampled.Load(int3(pix, 0));
+    return hasGodRaysFeature()
+        ? framebufGodRaysFiltered_Sampled.Load(int3(pix, 0))
+        : (float4)0.0;
 }
 
 #include "GlassLayers.hlsli"
@@ -130,7 +147,10 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
 float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out float outPureSceneLum, out float outGlassAlpha )
 {
     const int2   cbPix              = getCheckerboardPix( pix );
-    const float4 godRays            = framebufGodRaysFiltered_Sampled.Load( int3( pix, 0 ) );
+    const bool   hasGodRays         = hasGodRaysFeature();
+    const float4 godRays            = hasGodRays
+        ? framebufGodRaysFiltered_Sampled.Load( int3( pix, 0 ) )
+        : (float4)0.0;
     const float  shaftTransmittance = saturate( 1.0 - godRays.a );
     float3       transRgb           = (float3)shaftTransmittance;
     if (godRays.a > 1e-4)
@@ -164,7 +184,7 @@ float3 sampleGlassBackground( const int2 pix, out bool outHasScreenEmis, out flo
 
     if( globalUniform.coreQ2RTX != 0 )
     {
-        hdr += globalUniform.glassBlur != 0u && abs( glass ) >= 1.0 ?
+        hdr += (hasGodRays && globalUniform.glassBlur != 0u && abs( glass ) >= 1.0) ?
             reconstructGlassLayer( pix, false ).rgb : godRays.rgb;
     }
     else if( tpCenter.a == 0.0 )
@@ -266,7 +286,12 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         color = (float3)0.0;
         pureSceneLum = 0.0;
     }
-    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), hasScreenEmis ? -1.0 : pureSceneLum );
+    const float4 outHdr = float4( max( color, (float3)0.0 ), hasScreenEmis ? -1.0 : pureSceneLum );
+    framebufBloomInput[pix] = outHdr;
+    if( push.captureScreenRadiance != 0u )
+    {
+        outScreenRadianceMip0[pix] = outHdr;
+    }
 
     const bool needsGlassBlur =
         (globalUniform.coreQ2RTX != 0) &&

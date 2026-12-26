@@ -80,7 +80,28 @@
 
 #define Q2_LF_CHROMA_TO_RADIANCE (1.0 / 0.282095)
 
-float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4> buf, const int width, const int height)
+#define ADAPTER_GROUP_SIZE 16
+#define ADAPTER_TILE_SIZE (ADAPTER_GROUP_SIZE + 2)
+
+// Cooperative 18x18 tile of raw packed UnfilteredDirect (~1.3 KB LDS) so q2AntiFirefly
+// reads neighbors from shared memory (~1.26 global loads/px instead of up to 9).
+groupshared uint s_unfilteredDir[ADAPTER_TILE_SIZE][ADAPTER_TILE_SIZE];
+
+void preloadUnfilteredDirect(const uint3 groupID, const uint linearIdx, const int width, const int height)
+{
+    const int2 groupBase = int2(groupID.xy) * ADAPTER_GROUP_SIZE - int2(1, 1);
+    const int2 maxCoord = int2(max(width - 1, 0), max(height - 1, 0));
+
+    for (uint i = linearIdx; i < ADAPTER_TILE_SIZE * ADAPTER_TILE_SIZE; i += ADAPTER_GROUP_SIZE * ADAPTER_GROUP_SIZE)
+    {
+        const int xx = (int)(i % ADAPTER_TILE_SIZE);
+        const int yy = (int)(i / ADAPTER_TILE_SIZE);
+        const int2 loadPix = clamp(groupBase + int2(xx, yy), int2(0, 0), maxCoord);
+        s_unfilteredDir[yy][xx] = framebufUnfilteredDirect_Sampled.Load(int3(loadPix, 0)).r;
+    }
+}
+
+float3 q2AntiFirefly(const int2 pix, const int2 centerLds, const float3 center, const int width, const int height)
 {
     const float centerLum = getLuminance(center);
     if (!isfinite(centerLum))
@@ -116,7 +137,7 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
                 continue;
             }
 
-            const float3 c = decodeE5B9G9R9(buf.Load(int3(p, 0)).r);
+            const float3 c = decodeE5B9G9R9(s_unfilteredDir[centerLds.y + yy][centerLds.x + xx]);
             const float lum = getLuminance(c);
             if (!isfinite(lum))
             {
@@ -542,7 +563,8 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const bool onlySpecular = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0;
         const bool onlyIndirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0;
         const bool debugDisableSss = onlyDirectDiffuse || onlySpecular || onlyIndirectDiffuse;
-        const float sssMask = debugDisableSss
+        const bool hasSubsurface = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
+        const float sssMask = (debugDisableSss || !hasSubsurface)
             ? 0.0
             : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
 
@@ -566,19 +588,36 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
     illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
 
-    const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
-    illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
+    const bool hasFogVolumes =
+        (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    if (hasFogVolumes)
+    {
+        const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
+        illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
+    }
 
     framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
-    imageStoreQ2SssDiffuse(pix, sssDiffuse);
+    if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u)
+    {
+        imageStoreQ2SssDiffuse(pix, sssDiffuse);
+    }
 }
 
-[numthreads(16, 16, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+[numthreads(ADAPTER_GROUP_SIZE, ADAPTER_GROUP_SIZE, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+          uint3 groupThreadID : SV_GroupThreadID,
+          uint groupIndex : SV_GroupIndex,
+          uint3 groupID : SV_GroupID)
 {
     const int2 pix = int2(dispatchThreadID.xy);
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
+    const bool useLds = (globalUniform.fltEnable.x >= 0.5) && (width > 0) && (height > 0);
+    if (useLds)
+    {
+        preloadUnfilteredDirect(groupID, groupIndex, width, height);
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     if (pix.x >= width || pix.y >= height)
     {
@@ -592,7 +631,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const bool useFg = (globalUniform.finalGatherParams.x != 0u);
-    const float3 diffuse = q2AntiFirefly(pix, texelFetchUnfilteredDirect(pix), framebufUnfilteredDirect_Sampled, width, height);
+    const int2 centerLds = int2(groupThreadID.xy) + int2(1, 1);
+    const float3 centerDir = decodeE5B9G9R9(s_unfilteredDir[centerLds.y][centerLds.x]);
+    const float3 diffuse = q2AntiFirefly(pix, centerLds, centerDir, width, height);
     const float3 rawDirectSpec = texelFetchUnfilteredSpecular(pix);
     const float3 directSpec = isfinite(getLuminance(rawDirectSpec)) ? max(rawDirectSpec, (float3)0.0) : (float3)0.0;
     const float3 indirectSpec = useFg ? (float3)0.0 : q2FetchReconstructedIndirectSpec(pix, width, height, false);
