@@ -245,6 +245,8 @@ public:
         VkBuffer gridHeader;
         VkBuffer gridSources;
         VkBuffer gridObbs;
+        VkBuffer gridSourceChunkMasks;
+        VkBuffer gridChunkAabbs;
         VkBuffer gridCounts;
         VkBuffer gridTail;
         // The grid ids carry the per-cell fast lists plus the tail pool (Q2_LIGHT_GRID_TAIL_POOL_*).
@@ -269,6 +271,8 @@ public:
         Copy gridHeader;
         Copy gridSources;
         Copy gridObbs;
+        Copy gridSourceChunkMasks;
+        Copy gridChunkAabbs;
     };
 
     Buffers GetBuffers() const;
@@ -317,6 +321,9 @@ private:
                                        const LightGridSource &source,
                                        uint32_t lightIndex,
                                        const ShLightEncoded *pEncodedLights);
+    uint32_t UpdateChunkAabbStagingLocked(uint32_t frameIndex,
+                                          bool chunkCullActive,
+                                          const VisibilityChunkSnapshot *pVisibilityChunks);
     void FlushPrevToCurStagingLocked(uint32_t frameIndex) const;
 
     void CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
@@ -392,11 +399,24 @@ private:
     std::shared_ptr<AutoBuffer> lightGridHeader;
     std::shared_ptr<AutoBuffer> lightGridSources;
     std::shared_ptr<AutoBuffer> lightGridObbs;
+    std::shared_ptr<AutoBuffer> lightGridSourceChunkMasks;
+    std::shared_ptr<AutoBuffer> lightGridChunkAabbs;
     Buffer                      lightGridCounts;
     Buffer                      lightGridTail;
     bool                        gridHeaderCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
     bool                        gridSourcesCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        gridChunkAabbsCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t                    publishedGridSources[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    publishedChunkCount[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    uploadedChunkAabbGeneration[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    uploadedChunkAabbCount[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        chunkAabbGenerationValid[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    pendingChunkAabbGeneration[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    pendingChunkAabbCount[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        pendingChunkAabbValid[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    deviceChunkAabbGeneration = 0u;
+    uint32_t                    deviceChunkAabbCount = 0u;
+    bool                        deviceChunkAabbGenerationValid = false;
     uint64_t                    pendingSlotGridHash[MAX_FRAMES_IN_FLIGHT] = {};
     bool                        pendingSlotGridHashValid[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t                    pendingSlotGridSeed[MAX_FRAMES_IN_FLIGHT] = {};
