@@ -541,6 +541,9 @@ private:
     bool PrepareLightShaftVolumeSet(Target &target, uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
 
     bool PrepareLightShaftHistory(uint32_t width, uint32_t height);
+    bool CreateLightShaftPlaceholderSets();
+    bool EnsureLightShaftPlaceholderBindings(uint32_t width, uint32_t height);
+    void TickIdleLightShaftHistory();
     bool CreateBlurTargets(uint32_t width, uint32_t height);
     bool RebuildBlurFilterSlotSets(uint32_t slot, nvrhi::ITexture *pOccluderDepth, uint64_t occluderHandle);
     bool EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
@@ -579,7 +582,10 @@ private:
                                    bool halfRes,
                                    bool sunGodRaysActive,
                                    bool reflectionsFollow);
-    bool PrepareActiveRenderSets(const RenderInputs &inputs, Target &target);
+    bool PrepareActiveRenderSets(const RenderInputs &inputs,
+                                 Target &target,
+                                 bool sunGodRaysActive,
+                                 bool volumeShaftsActive);
     bool RecordActiveRenderInput(const RenderInputs &inputs,
                                  Target &target,
                                  bool sunGodRaysActive,
@@ -702,7 +708,10 @@ private:
     nvrhi::ITexture *lightShaftBlurFilterOccluderTextures[MAX_FRAMES_IN_FLIGHT] = {};
     uint64_t lightShaftBlurFilterOccluderHandles[MAX_FRAMES_IN_FLIGHT] = {};
 
+    static constexpr uint32_t kLightShaftIdleReleaseFrames = 60u;
+
     nvrhi::SamplerHandle lightShaftHistorySampler;
+    nvrhi::TextureHandle lightShaftPlaceholderTextures[2];
     nvrhi::TextureHandle lightShaftHistoryTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::TextureHandle lightShaftBlurTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftHistorySets[MAX_FRAMES_IN_FLIGHT];
@@ -712,6 +721,8 @@ private:
     nvrhi::BindingSetHandle lightShaftFilterHalfSets[MAX_FRAMES_IN_FLIGHT];
     uint32_t lightShaftHistoryWidth = 0;
     uint32_t lightShaftHistoryHeight = 0;
+    uint32_t lightShaftInactiveFrames = 0;
+    bool lightShaftHistoryIsPlaceholder = false;
     bool lightShaftHistoryCleared = false;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).

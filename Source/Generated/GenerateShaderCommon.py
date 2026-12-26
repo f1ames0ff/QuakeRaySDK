@@ -969,7 +969,7 @@ FRAMEBUFFERS = {
 
     "DiffTemporary"                     : (PACKED_E5, CHANNELS_RGB,  0),
     "DiffAccumColor"                    : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_STORE_PREV),
-    "Q2HistMomentsSpec"                 : (FLOAT32,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
+    "Q2HistMomentsSpec"                 : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
     "Q2GradSavedSurfPos"                : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
     "UnfilteredIndirectSpecular"        : (FLOAT16,   CHANNELS_RGBA, 0),
     "Q2GradSavedViewDir"                : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
@@ -1037,7 +1037,7 @@ if Q2_CORE_ENABLED:
         "Q2HistColorLF_SH"              : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2HistColorLF_COCG"            : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
         "Q2HistColorHF"                 : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
-        "Q2HistMomentsHF"               : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
+        "Q2HistMomentsHF"               : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2FilteredSpec"                : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
 
         "Q2AtrousPingLF_SH"             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),

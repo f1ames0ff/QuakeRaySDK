@@ -830,6 +830,7 @@ struct SmokeHarness
 
     QrMaterial WhiteMat() const { return m_whiteMat; }
     QrMaterial PomMat() const { return m_pomMat; }
+    bool RestoreScene() { return UploadScene(); }
     void SetInitialLazyFbBytes(uint64_t bytes) { m_initialLazyFbBytes = bytes; }
     uint64_t InitialLazyFbBytes() const { return m_initialLazyFbBytes; }
 
@@ -6823,6 +6824,195 @@ bool RunScenario23RayOnlyNonEmissiveWrcCache(SmokeHarness &h)
 
 }
 
+bool UploadScenario30TwoRooms(QrInstance instance, QrMaterial whiteMat, bool openDoorway)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 30 begin static geometries"))
+    {
+        return false;
+    }
+
+    const uint32_t flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    const auto wall = [&](uint64_t id,
+                          const float p0[3], const float p1[3],
+                          const float p2[3], const float p3[3],
+                          const float n[3]) -> bool {
+        QuadSpec q = {};
+        q.mat0 = whiteMat;
+        q.uniqueID = id;
+        q.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        q.flags = flags;
+        std::copy_n(p0, 3, q.pts[0]);
+        std::copy_n(p1, 3, q.pts[1]);
+        std::copy_n(p2, 3, q.pts[2]);
+        std::copy_n(p3, 3, q.pts[3]);
+        std::copy_n(n, 3, q.normal);
+        q.color[0] = 0.65f;
+        q.color[1] = 0.65f;
+        q.color[2] = 0.65f;
+        q.roughness = 0.85f;
+        return UploadQuad(instance, q);
+    };
+
+    const auto uploadBoxShell = [&](uint64_t idBase, float y0, float y1) -> bool {
+        const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+        const float nDn[3] = { 0.0f, 0.0f, -1.0f };
+        const float nR[3] = { 1.0f, 0.0f, 0.0f };
+        const float nL[3] = { -1.0f, 0.0f, 0.0f };
+        const float f0[3] = { -3.0f, y0, 0.0f }, f1[3] = { 3.0f, y0, 0.0f },
+                    f2[3] = { 3.0f, y1, 0.0f }, f3[3] = { -3.0f, y1, 0.0f };
+        const float c0[3] = { -3.0f, y1, 3.5f }, c1[3] = { 3.0f, y1, 3.5f },
+                    c2[3] = { 3.0f, y0, 3.5f }, c3[3] = { -3.0f, y0, 3.5f };
+        const float l0[3] = { -3.0f, y0, 0.0f }, l1[3] = { -3.0f, y1, 0.0f },
+                    l2[3] = { -3.0f, y1, 3.5f }, l3[3] = { -3.0f, y0, 3.5f };
+        const float r0[3] = { 3.0f, y1, 0.0f }, r1[3] = { 3.0f, y0, 0.0f },
+                    r2[3] = { 3.0f, y0, 3.5f }, r3[3] = { 3.0f, y1, 3.5f };
+        return wall(idBase + 0u, f0, f1, f2, f3, nUp) &&
+               wall(idBase + 1u, c0, c1, c2, c3, nDn) &&
+               wall(idBase + 2u, l0, l1, l2, l3, nR) &&
+               wall(idBase + 3u, r0, r1, r2, r3, nL);
+    };
+
+    const auto uploadDividingWall = [&](uint64_t idBase, float y, float ny) -> bool {
+        const float n[3] = { 0.0f, ny, 0.0f };
+        if (!openDoorway)
+        {
+            const float a[3] = { -3.0f, y, 0.0f }, b[3] = { 3.0f, y, 0.0f },
+                        c[3] = { 3.0f, y, 3.5f }, d[3] = { -3.0f, y, 3.5f };
+            return wall(idBase, a, b, c, d, n);
+        }
+        const float lj0[3] = { -3.0f, y, 0.0f }, lj1[3] = { -0.9f, y, 0.0f },
+                    lj2[3] = { -0.9f, y, 3.5f }, lj3[3] = { -3.0f, y, 3.5f };
+        const float rj0[3] = { 0.9f, y, 0.0f }, rj1[3] = { 3.0f, y, 0.0f },
+                    rj2[3] = { 3.0f, y, 3.5f }, rj3[3] = { 0.9f, y, 3.5f };
+        const float tl0[3] = { -0.9f, y, 2.4f }, tl1[3] = { 0.9f, y, 2.4f },
+                    tl2[3] = { 0.9f, y, 3.5f }, tl3[3] = { -0.9f, y, 3.5f };
+        return wall(idBase + 0u, lj0, lj1, lj2, lj3, n) &&
+               wall(idBase + 1u, rj0, rj1, rj2, rj3, n) &&
+               wall(idBase + 2u, tl0, tl1, tl2, tl3, n);
+    };
+
+    const float nBackA[3] = { 0.0f, 1.0f, 0.0f };
+    const float ba0[3] = { 3.0f, -8.0f, 0.0f }, ba1[3] = { -3.0f, -8.0f, 0.0f },
+                ba2[3] = { -3.0f, -8.0f, 3.5f }, ba3[3] = { 3.0f, -8.0f, 3.5f };
+    const float nFarB[3] = { 0.0f, -1.0f, 0.0f };
+    const float fb0[3] = { -3.0f, 8.5f, 0.0f }, fb1[3] = { 3.0f, 8.5f, 0.0f },
+                fb2[3] = { 3.0f, 8.5f, 3.5f }, fb3[3] = { -3.0f, 8.5f, 3.5f };
+
+    const bool ok = uploadBoxShell(30100ull, -8.0f, 0.0f) &&
+                    wall(30104ull, ba0, ba1, ba2, ba3, nBackA) &&
+                    uploadDividingWall(30110ull, 0.0f, -1.0f) &&
+                    uploadBoxShell(30200ull, 0.5f, 8.5f) &&
+                    wall(30204ull, fb0, fb1, fb2, fb3, nFarB) &&
+                    uploadDividingWall(30210ull, 0.5f, 1.0f);
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 30 submit static geometries");
+}
+
+bool CellListContainsLight(QrInstance instance, const QrLightGridStats &stats,
+                           const float pos[3], uint64_t targetUid)
+{
+    const float cs = (stats.cellSize[0] > 0.0f) ? stats.cellSize[0] : 2.0f;
+    const uint32_t cx = uint32_t(std::clamp(int(std::floor((pos[0] - stats.origin[0].data[0]) / cs)), 0, 15));
+    const uint32_t cy = uint32_t(std::clamp(int(std::floor((pos[1] - stats.origin[0].data[1]) / cs)), 0, 15));
+    const uint32_t cz = uint32_t(std::clamp(int(std::floor((pos[2] - stats.origin[0].data[2]) / cs)), 0, 15));
+    const uint32_t cell = (cz * 16u + cy) * 16u + cx;
+    std::array<uint64_t, 128> ids = {};
+    uint32_t count = 0u;
+    if (!CheckQr(qrGetLightGridList(instance, cell, ids.data(), 128u, &count),
+                 "Scenario 30 get light grid list"))
+    {
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        if (ids[i] == targetUid)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
+{
+    constexpr uint64_t kUidRoomA = 30001ull;
+    constexpr uint64_t kUidRoomB = 30002ull;
+    const float eye[3] = { 0.0f, -5.0f, 1.6f };
+    const float posA[3] = { 0.0f, -4.5f, 2.2f };
+    const float colA[3] = { 0.35f, 0.35f, 0.35f };
+    const float posB[3] = { 0.0f, 3.0f, 1.8f };
+    const float colB[3] = { 28.0f, 22.0f, 16.0f };
+    const float reachOverrideB = 30.0f;
+    const uint64_t overrideUidB = kUidRoomB;
+
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+
+    auto uploadOnlyA = [&](uint32_t) -> bool {
+        return UploadSpherical(h.Instance(), kUidRoomA, posA, colA, 0.15f);
+    };
+    auto uploadAandB = [&](uint32_t) -> bool {
+        return UploadSpherical(h.Instance(), kUidRoomA, posA, colA, 0.15f) &&
+               UploadSpherical(h.Instance(), kUidRoomB, posB, colB, 0.20f) &&
+               CheckQr(qrSetLightGridReachOverrides(h.Instance(), &overrideUidB, &reachOverrideB, 1u),
+                       "Scenario 30 set Room B reach override");
+    };
+
+    h.ResetSkyAppearance();
+    Rgba16fImage imgSealedRef, imgSealedWithB, imgDoorRef, imgDoorWithB;
+    QrLightGridStats statsSealed = {};
+    QrLightGridStats statsDoor = {};
+
+    bool ok = UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), false) &&
+              h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadOnlyA, imgSealedRef) &&
+              h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadAandB, imgSealedWithB) &&
+              CheckQr(qrGetLightGridStats(h.Instance(), &statsSealed), "Scenario 30 sealed grid stats");
+
+    const float cellQueryA[3] = { 0.0f, -2.0f, 1.0f };
+    const bool sealedHasA = ok && CellListContainsLight(h.Instance(), statsSealed, cellQueryA, kUidRoomA);
+    const bool sealedHasB = ok && CellListContainsLight(h.Instance(), statsSealed, cellQueryA, kUidRoomB);
+
+    ok = ok &&
+         UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), true) &&
+         h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadOnlyA, imgDoorRef) &&
+         h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadAandB, imgDoorWithB) &&
+         CheckQr(qrGetLightGridStats(h.Instance(), &statsDoor), "Scenario 30 doorway grid stats");
+
+    const float dummyReach = 1.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &overrideUidB, &dummyReach, 0u);
+    ok = ok && h.RestoreScene();
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sRef = AnalyzeRoi(imgSealedRef, 120u, 140u, 520u, 320u);
+    const RoiStats sWithB = AnalyzeRoi(imgSealedWithB, 120u, 140u, 520u, 320u);
+    const RoiStats dRef = AnalyzeRoi(imgDoorRef, 240u, 120u, 400u, 280u);
+    const RoiStats dWithB = AnalyzeRoi(imgDoorWithB, 240u, 120u, 400u, 280u);
+
+    std::printf(
+        "Scenario 30 (Chunk LightGrid Wall): sealedSrc=%u hasA=%d hasB=%d lumRef=%.4f lumWithB=%.4f | doorSrc=%u lumRef=%.4f lumWithB=%.4f\n",
+        statsSealed.sources, int(sealedHasA), int(sealedHasB), sRef.meanLum, sWithB.meanLum,
+        statsDoor.sources, dRef.meanLum, dWithB.meanLum);
+
+    return Require(statsSealed.enabled != 0u && statsSealed.sources == 1u,
+                   "Scenario 30 sealed Room B light pruned from LightGrid") &&
+           Require(sealedHasA && !sealedHasB,
+                   "Scenario 30 Room A cell keeps Room A light and excludes sealed Room B light") &&
+           Require(sWithB.meanLum <= sRef.meanLum + 0.025,
+                   "Scenario 30 zero light leak into sealed Room A") &&
+           Require(statsDoor.enabled != 0u && statsDoor.sources >= 2u,
+                   "Scenario 30 doorway connects Room A/B so LightGrid retains Room B light") &&
+           Require(dWithB.meanLum > dRef.meanLum + 0.15,
+                   "Scenario 30 doorway lets Room B light illuminate doorway cleanly") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 30 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6871,6 +7061,7 @@ int main(int argc, char **argv)
         RunScenario21DarkRoomBlotchesAndCornerMicroLeak,
         RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx,
         RunScenario23RayOnlyNonEmissiveWrcCache,
+        RunScenario30ChunkOccludedLightGridWallIsolation,
     };
 
     size_t firstIdx = 0u;

@@ -1125,6 +1125,9 @@ private:
                               const ShGlobalUniform *pUniform,
                               const RhiRtPrimaryPass::VertexData &passVertexData,
                               const AsyncPrepassState &state);
+    void RecordDirectPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                          const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                          const RhiRtPrimaryPass::VertexData &passVertexData);
     void RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                        const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                        const RhiRtPrimaryPass::VertexData &passVertexData,
@@ -1174,7 +1177,7 @@ private:
 
     struct ParallelFrameState
     {
-        std::array<nvrhi::ICommandList *, 16> pendingLists = {};
+        std::array<nvrhi::ICommandList *, 20> pendingLists = {};
         uint32_t pendingCount = 0u;
         RhiRtPrimaryPass::VertexData passVertexData = {};
         RhiShadowMapPass::GeometryBuffers shadowGeometry = {};
@@ -1294,6 +1297,13 @@ private:
     void RecordParallelSceneWaveAsync(uint32_t frameIndex,
                                       const SkyFrameInputs &sky,
                                       ParallelFrameState &state);
+    bool IsWaterPassActiveForParallel(const SkyFrameInputs &sky,
+                                      const ShGlobalUniform *pUniform) const;
+    void RecordParallelPostWave2Passes(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       ParallelFrameState &state,
+                                       bool resetHistory);
     bool RecordParallelComposeAndPresent(const Swapchain *pSwapchain,
                                          nvrhi::ICommandList *commandList,
                                          uint32_t frameIndex,

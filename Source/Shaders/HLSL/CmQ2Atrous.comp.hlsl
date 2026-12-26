@@ -81,6 +81,12 @@
 
 [[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
+struct AtrousPush_BT
+{
+    uint writeDirectFinal;
+};
+[[vk::push_constant]] ConstantBuffer<AtrousPush_BT> push;
+
 [[vk::constant_id(0)]] const uint q2AtrousIteration = 0;
 
 #define ATROUS_GROUP_SIZE 16
@@ -977,6 +983,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         float3 illuminated;
         float3 sssDiffuse = (float3)0.0;
 
+        const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
         if(!isSkyPix(ipos))
         {
             const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3( ipos, 0 )).xy;
@@ -1073,11 +1080,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
         else
         {
-            illuminated = albedo * throughput;
+            illuminated = hasReflRefr ? (albedo * throughput) : albedo;
         }
 
-        const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3( ipos, 0 ));
-        illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+        if (hasReflRefr)
+        {
+            const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3( ipos, 0 ));
+            illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+        }
 
         // Blend the per-ray accumulated fog (Q2RTX approach: fog is traced in
         // the primary/refl passes and accumulated over each path segment), so
@@ -1090,7 +1100,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
         }
 
-        framebufQ2Color[ipos] = float4(max((float3)0.0, illuminated), 0);
+        const float3 outColor = max((float3)0.0, illuminated);
+        framebufQ2Color[ipos] = float4(outColor, 0);
+        if (push.writeDirectFinal != 0u)
+        {
+            framebufFinal[ipos] = float4(outColor, 0.0);
+            framebufScreenEmission[ipos] = float4(texelFetchScreenEmisRT(ipos), 0.0);
+        }
         if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u)
         {
             imageStoreQ2SssDiffuse(ipos, sssDiffuse);

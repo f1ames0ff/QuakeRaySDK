@@ -214,6 +214,7 @@ public:
     void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
     void GetHybridCullingDiagnostics(struct HybridCullingDiagnostics &outDiagnostics) const;
+    static uint32_t GetLastCulledDynamicGeomCount() noexcept;
 
     void UploadLanePush(uint32_t lane);
     void UploadLanePop();
@@ -300,9 +301,7 @@ private:
     void RecordHostWorldUp(const QrFloat3D &worldUp);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
-                                       const float localMin[3],
-                                       const float localMax[3],
-                                       bool localInit,
+                                       const struct DynamicGeometryBounds &bounds,
                                        bool waterNormalsPreSmoothed);
     void NotifyGpuParticlesStaticSceneChanged();
     QrSmokeRenderMode CopyFogAndSmokeSnapshot(ShGlobalUniform *gu,

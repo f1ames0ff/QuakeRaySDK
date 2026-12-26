@@ -33,6 +33,7 @@
 #include "../TransparencyFroxelVolume.h"
 
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -963,6 +964,22 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
         {
             frameContext->Retire(target.gridObbStagingWrap);
         }
+        if (target.gridSourceChunkMaskWrap != nullptr)
+        {
+            frameContext->Retire(target.gridSourceChunkMaskWrap);
+        }
+        if (target.gridSourceChunkMaskStagingWrap != nullptr)
+        {
+            frameContext->Retire(target.gridSourceChunkMaskStagingWrap);
+        }
+        if (target.gridChunkAabbWrap != nullptr)
+        {
+            frameContext->Retire(target.gridChunkAabbWrap);
+        }
+        if (target.gridChunkAabbStagingWrap != nullptr)
+        {
+            frameContext->Retire(target.gridChunkAabbStagingWrap);
+        }
 
         for (nvrhi::BufferHandle &wrap : target.lightWraps)
         {
@@ -997,6 +1014,12 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
     target.gridObbWrap = nullptr;
     target.gridObbStagingWrap = nullptr;
     target.gridObbStagingHandle = VK_NULL_HANDLE;
+    target.gridSourceChunkMaskWrap = nullptr;
+    target.gridSourceChunkMaskStagingWrap = nullptr;
+    target.gridSourceChunkMaskStagingHandle = VK_NULL_HANDLE;
+    target.gridChunkAabbWrap = nullptr;
+    target.gridChunkAabbStagingWrap = nullptr;
+    target.gridChunkAabbStagingHandle = VK_NULL_HANDLE;
     std::fill_n(target.gridBuildHandles, std::size(target.gridBuildHandles), VkBuffer(VK_NULL_HANDLE));
 }
 
@@ -1566,54 +1589,133 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
                                  target.lightStagingWraps[i], copy.offset, copy.size);
     }
 
-    RecordFrameGridObbCopy(pCommandList, target, copies.gridObbs.staging, copies.gridObbs.size, frameIndex);
+    const VkBuffer gridAuxStagings[3] = {
+        copies.gridObbs.staging,
+        copies.gridSourceChunkMasks.staging,
+        copies.gridChunkAabbs.staging,
+    };
+    const uint64_t gridAuxSizes[3] = {
+        copies.gridObbs.size,
+        copies.gridSourceChunkMasks.size,
+        copies.gridChunkAabbs.size,
+    };
+    RecordFrameGridAuxCopies(pCommandList, target, gridAuxStagings, gridAuxSizes, frameIndex);
     lightManager->ConsumeFrameCopies(frameIndex);
     return true;
 }
 
-void RhiRtDirectPass::RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
-                                             VkBuffer obbStaging, uint64_t obbCopySize,
-                                             uint32_t frameIndex)
+namespace
 {
-    const VkBuffer gridObbsDevice = lightManager->GetBuffers().gridObbs;
-    if (gridObbsDevice != VK_NULL_HANDLE && target.gridBuildHandles[6] != gridObbsDevice)
+
+struct GridAuxCopyItem
+{
+    VkBuffer deviceBuffer;
+    VkBuffer prevDeviceHandle;
+    nvrhi::BufferHandle *pDeviceWrap;
+    VkBuffer *pStagingHandle;
+    nvrhi::BufferHandle *pStagingWrap;
+    uint64_t copySize;
+    VkBuffer stagingBuffer;
+    uint64_t byteSize;
+    uint32_t stride;
+    const char *pName;
+};
+
+void RecordOneGridAuxCopy(nvrhi::IDevice *pDevice,
+                          rhi::RhiFrameContext *pFrameContext,
+                          nvrhi::ICommandList *pCommandList,
+                          uint32_t frameIndex,
+                          const GridAuxCopyItem &item)
+{
+    if (item.deviceBuffer != VK_NULL_HANDLE &&
+        (*item.pDeviceWrap == nullptr || item.prevDeviceHandle != item.deviceBuffer))
     {
-        if (target.gridObbWrap != nullptr && frameContext != nullptr)
+        if (*item.pDeviceWrap != nullptr && pFrameContext != nullptr)
         {
-            frameContext->Retire(target.gridObbWrap);
+            pFrameContext->Retire(*item.pDeviceWrap);
         }
-        const LightBufferBinding obbBinding = {
-            0u, false,
-            uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
-            static_cast<uint32_t>(sizeof(ShLightGridObb)),
-        };
-        target.gridObbWrap = device->createHandleForNativeBuffer(
+        const LightBufferBinding binding = { 0u, false, item.byteSize, item.stride };
+        const std::string name = std::string("RhiRtDirectPass ") + item.pName + " frame " + std::to_string(frameIndex);
+        *item.pDeviceWrap = pDevice->createHandleForNativeBuffer(
             nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gridObbsDevice))),
-            MakeLightBufferDesc(obbBinding, "RhiRtDirectPass q2 light grid obbs frame " + std::to_string(frameIndex)));
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(item.deviceBuffer))),
+            MakeLightBufferDesc(binding, name));
     }
 
-    if (obbCopySize == 0 || target.gridObbWrap == nullptr || obbStaging == VK_NULL_HANDLE)
+    if (item.copySize == 0 || *item.pDeviceWrap == nullptr || item.stagingBuffer == VK_NULL_HANDLE)
     {
         return;
     }
 
-    if (target.gridObbStagingHandle != obbStaging)
+    if (*item.pStagingHandle != item.stagingBuffer)
     {
-        if (target.gridObbStagingWrap != nullptr && frameContext != nullptr)
+        if (*item.pStagingWrap != nullptr && pFrameContext != nullptr)
         {
-            frameContext->Retire(target.gridObbStagingWrap);
+            pFrameContext->Retire(*item.pStagingWrap);
         }
-        target.gridObbStagingWrap = device->createHandleForNativeBuffer(
+        const std::string name =
+            std::string("RhiRtDirectPass ") + item.pName + " staging frame " + std::to_string(frameIndex);
+        *item.pStagingWrap = pDevice->createHandleForNativeBuffer(
             nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obbStaging))),
-            MakeCopySourceBufferDesc(uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
-                                     "RhiRtDirectPass q2 light grid obbs staging frame " + std::to_string(frameIndex)));
-        target.gridObbStagingHandle = target.gridObbStagingWrap != nullptr ? obbStaging : VK_NULL_HANDLE;
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(item.stagingBuffer))),
+            MakeCopySourceBufferDesc(item.byteSize, name));
+        *item.pStagingHandle = (*item.pStagingWrap != nullptr) ? item.stagingBuffer : VK_NULL_HANDLE;
     }
-    if (target.gridObbStagingWrap != nullptr)
+    if (*item.pStagingWrap != nullptr)
     {
-        pCommandList->copyBuffer(target.gridObbWrap, 0, target.gridObbStagingWrap, 0, obbCopySize);
+        pCommandList->copyBuffer(*item.pDeviceWrap, 0, *item.pStagingWrap, 0, item.copySize);
+    }
+}
+
+} // namespace
+
+void RhiRtDirectPass::RecordFrameGridAuxCopies(nvrhi::ICommandList *pCommandList, Target &target,
+                                               const VkBuffer stagings[3], const uint64_t sizes[3],
+                                               uint32_t frameIndex)
+{
+    const LightManager::Buffers buffers = lightManager->GetBuffers();
+    const GridAuxCopyItem items[3] = {
+        {
+            buffers.gridObbs,
+            target.gridBuildHandles[6],
+            std::addressof(target.gridObbWrap),
+            &target.gridObbStagingHandle,
+            std::addressof(target.gridObbStagingWrap),
+            sizes[0],
+            stagings[0],
+            uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+            static_cast<uint32_t>(sizeof(ShLightGridObb)),
+            "q2 light grid obbs",
+        },
+        {
+            buffers.gridSourceChunkMasks,
+            target.gridBuildHandles[7],
+            std::addressof(target.gridSourceChunkMaskWrap),
+            &target.gridSourceChunkMaskStagingHandle,
+            std::addressof(target.gridSourceChunkMaskStagingWrap),
+            sizes[1],
+            stagings[1],
+            uint64_t(sizeof(uint32_t)) * CHUNK_VIS_MASK_WORDS * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+            static_cast<uint32_t>(sizeof(uint32_t)),
+            "q2 light grid source chunk masks",
+        },
+        {
+            buffers.gridChunkAabbs,
+            target.gridBuildHandles[8],
+            std::addressof(target.gridChunkAabbWrap),
+            &target.gridChunkAabbStagingHandle,
+            std::addressof(target.gridChunkAabbStagingWrap),
+            sizes[2],
+            stagings[2],
+            uint64_t(sizeof(ShVisibilityChunkAabb)) * VISIBILITY_CHUNK_MAX_COUNT,
+            static_cast<uint32_t>(sizeof(ShVisibilityChunkAabb)),
+            "q2 light grid chunk aabbs",
+        },
+    };
+
+    for (const GridAuxCopyItem &item : items)
+    {
+        RecordOneGridAuxCopy(device, frameContext, pCommandList, frameIndex, item);
     }
 }
 
@@ -1631,6 +1733,8 @@ bool RhiRtDirectPass::CreateGridBuildPipeline()
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(7));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8));
 
     gridBuildLayout = device->createBindingLayout(desc);
 
@@ -1661,7 +1765,7 @@ bool RhiRtDirectPass::CreateGridBuildPipeline()
 bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
 {
     const LightManager::Buffers buffers = lightManager->GetBuffers();
-    const VkBuffer rawHandles[7] =
+    const VkBuffer rawHandles[9] =
     {
         buffers.gridHeader,
         buffers.gridSources,
@@ -1670,23 +1774,27 @@ bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
         buffers.gridCounts,
         buffers.gridTail,
         buffers.gridObbs,
+        buffers.gridSourceChunkMasks,
+        buffers.gridChunkAabbs,
     };
 
-    for (uint32_t i = 0; i < 7; i++)
+    for (uint32_t i = 0; i < 9; i++)
     {
         if (rawHandles[i] == VK_NULL_HANDLE)
         {
             return false;
         }
     }
-    if (target.gridObbWrap == nullptr)
+    if (target.gridObbWrap == nullptr ||
+        target.gridSourceChunkMaskWrap == nullptr ||
+        target.gridChunkAabbWrap == nullptr)
     {
         return false;
     }
 
     bool changed = false;
 
-    for (uint32_t i = 0; i < 7; i++)
+    for (uint32_t i = 0; i < 9; i++)
     {
         changed = changed || target.gridBuildHandles[i] != rawHandles[i];
     }
@@ -1712,6 +1820,8 @@ bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, target.lightWraps[LIGHT_BUF_GRID_COUNTS]));
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, target.lightWraps[LIGHT_BUF_GRID_TAIL]));
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, target.gridObbWrap));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, target.gridSourceChunkMaskWrap));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, target.gridChunkAabbWrap));
 
         target.gridBuildSet = device->createBindingSet(desc, gridBuildLayout);
 

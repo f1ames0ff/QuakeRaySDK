@@ -1343,8 +1343,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         // Store the outputs for further processing by the a-trous filter
-        framebufQ2HistMomentsHF[ipos] = out_moments_histlen_hf;
-        framebufQ2HistMomentsSpec[ipos] = float4(out_moments_spec, 0.0, 0.0);
+        framebufQ2HistMomentsHF[ipos] = clamp(out_moments_histlen_hf, (float4)0.0, (float4)65000.0);
+        framebufQ2HistMomentsSpec[ipos] = float4(clamp(out_moments_spec, (float2)0.0, (float2)65000.0), 0.0, 0.0);
         if (globalUniform.finalGatherParams.x == 0u)
         {
             Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);

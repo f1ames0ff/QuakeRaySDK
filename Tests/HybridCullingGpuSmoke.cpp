@@ -18,6 +18,7 @@
 #include <qray/qray.h>
 
 #include "VisibilityChunkGraph.h"
+#include "VulkanDevice.h"
 #include "VulkanValidationConfig.h"
 
 #ifdef _WIN32
@@ -52,6 +53,9 @@ constexpr uint32_t kBlueNoiseSize = 128;
 constexpr uint32_t kBlueNoiseLayers = 128;
 constexpr uint32_t kClusterNone = ~0u;
 constexpr uint64_t kDoorUniqueId = 0x4000000000000001ull;
+constexpr uint64_t kHiddenDynUniqueId = 0x4000000000000002ull;
+constexpr uint64_t kVisibleDynUniqueId = 0x4000000000000003ull;
+constexpr uint64_t kRoomAStaticUniqueId = 101ull;
 
 std::atomic<uint32_t> g_validationErrors{ 0u };
 
@@ -661,6 +665,11 @@ public:
             return false;
         }
 
+        if (!RunDynamicMeshCullingChecks(simTime, eyeA, lookDoor, closedTexMetrics))
+        {
+            return false;
+        }
+
         // Phase 2: Slide dynamic door open across consecutive frames; Room B must wake on frame 0!
         qray::HybridCullingDiagnostics openFrame0Diag = {};
         for (uint32_t s = 0; s < 5u; ++s)
@@ -952,44 +961,128 @@ private:
                        "qrSetLightGridReachOverrides");
     }
 
-    bool StepFrame(double simTimeSec,
-                   const float eye[3],
-                   const float target[3],
-                   float slideY,
-                   bool textured,
-                   bool requestReadback,
-                   uint64_t *outReqId = nullptr)
+    bool UploadDynamicBox(uint64_t uid, float cx, float cy, float cz, float halfExtent,
+                          QrResult expectedResult = QR_SUCCESS)
+    {
+        MeshBuilder box;
+        box.AppendWallX(-halfExtent, -halfExtent, halfExtent, -halfExtent, halfExtent, 0.0f, 0u);
+        box.AppendWallX(halfExtent, -halfExtent, halfExtent, -halfExtent, halfExtent, 0.0f, 0u);
+        for (QrVertex &v : box.verts)
+        {
+            v.normal[0] = v.normal[1] = v.normal[2] = 0.0f;
+        }
+        QrGeometryUploadInfo geom = {};
+        geom.uniqueID = uid;
+        geom.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+        geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+        geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        geom.vertexCount = static_cast<uint32_t>(box.verts.size());
+        geom.pVertices = box.verts.data();
+        geom.indexCount = static_cast<uint32_t>(box.indices.size());
+        geom.pIndices = box.indices.data();
+        geom.layerColors[0] = { 0.45f, 0.42f, 0.40f, 1.0f };
+        geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        geom.texCoordScale[0] = 1.0f;
+        geom.texCoordScale[1] = 1.0f;
+        geom.geomMaterial.layerMaterials[0] = m_wallMat;
+        geom.defaultRoughness = 0.6f;
+        geom.transform = MakeBoxTransform(cx, cy, cz, 1.0f, 1.0f, 1.0f);
+        const QrResult result = qrUploadGeometry(m_instance, &geom);
+        if (result != expectedResult)
+        {
+            std::fprintf(stderr, "FAIL: UploadDynamicBox uid=%llu expected=%s got=%s\n",
+                         static_cast<unsigned long long>(uid),
+                         qrGetResultDescription(expectedResult),
+                         qrGetResultDescription(result));
+            return false;
+        }
+        return true;
+    }
+
+    bool UploadDynamicCullingProbes()
+    {
+        // Sealed Room C (x in [-16, -6.5]) at x=-13.5 is >8 m from eyeA (-3.0) and behind +X view.
+        return UploadDynamicBox(kHiddenDynUniqueId, -13.5f, 0.0f, 1.0f, 0.5f, QR_SUCCESS) &&
+               UploadDynamicBox(kHiddenDynUniqueId, -13.5f, 0.0f, 1.0f, 0.5f, QR_SUCCESS) &&
+               UploadDynamicBox(kRoomAStaticUniqueId, -13.5f, 0.0f, 1.0f, 0.5f, QR_WRONG_ARGUMENT) &&
+               UploadDynamicBox(kVisibleDynUniqueId, -1.2f, 2.2f, 1.0f, 0.35f, QR_SUCCESS) &&
+               UploadDynamicBox(kVisibleDynUniqueId, -1.2f, 2.2f, 1.0f, 0.35f, QR_SUCCESS);
+    }
+
+    bool RunDynamicMeshCullingChecks(double &simTimeSec,
+                                     const float eye[3],
+                                     const float target[3],
+                                     const FrameMetrics &closedBaseline)
     {
         QrStartFrameInfo start = {};
         start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
         start.maxFrameLatency = 1;
         start.hasFocus = 1;
-        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
-            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame") ||
-            !UploadDynamicDoorAndFx(slideY) ||
-            !UploadRoomLights())
+        simTimeSec += 1.0 / 60.0;
+        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame dynCull") ||
+            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame dynCull") ||
+            !UploadDynamicDoorAndFx(0.0f) ||
+            !UploadRoomLights() ||
+            !UploadDynamicCullingProbes())
         {
             return false;
         }
 
-        if (requestReadback && outReqId != nullptr)
+        uint64_t reqId = 0u;
+        if (!RequestLatestReadback(&reqId) ||
+            !DrawCurrentFrame(simTimeSec, eye, target, true))
         {
-            QrFrameReadbackInfo rb = {};
-            rb.width = kWidth;
-            rb.height = kHeight;
-            rb.rowPitch = m_readbackRowPitch;
-            rb.bufferSize = m_readbackBuffer.size();
-            rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-            rb.includeUi = QR_TRUE;
-            rb.pDst = m_readbackBuffer.data();
-            rb.frameId = QR_FRAME_ID_LATEST;
-            const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
-            if (rbr != QR_SUCCESS && rbr != QR_READBACK_BUSY)
-            {
-                return CheckQr(rbr, "qrRequestFrameReadback");
-            }
+            return false;
         }
 
+        qray::HybridCullingDiagnostics dynDiag = {};
+        if (!CheckCond(qray::GetHybridCullingDiagnostics(m_instance, dynDiag),
+                       "GetHybridCullingDiagnostics dynCull"))
+        {
+            return false;
+        }
+        const uint32_t culledDyn = qray::VulkanDevice::GetLastCulledDynamicGeomCount();
+        std::fprintf(stderr, "HybridCulling dynCull: culledDyn=%u culledChunks=%u\n",
+                     culledDyn, dynDiag.culledStaticChunkCount);
+        if (!CheckCond(culledDyn == 1u,
+                       "expected exactly 1 culled dynamic mesh (duplicate UID must not double-count)"))
+        {
+            return false;
+        }
+
+        FrameMetrics dynMetrics;
+        if (!WaitForReadback(simTimeSec, eye, target, 0.0f, true, reqId, dynMetrics))
+        {
+            return false;
+        }
+        const bool lumaOk = dynMetrics.meanLuma > 0.05 && dynMetrics.centerLuma > 0.03;
+        const bool stableDoor = std::abs(dynMetrics.centerLuma - closedBaseline.centerLuma) < 0.05;
+        return CheckCond(lumaOk && stableDoor,
+                         "dynamic culling changed visible Room A / doorway rendering unexpectedly");
+    }
+
+    bool RequestLatestReadback(uint64_t *outReqId)
+    {
+        QrFrameReadbackInfo rb = {};
+        rb.width = kWidth;
+        rb.height = kHeight;
+        rb.rowPitch = m_readbackRowPitch;
+        rb.bufferSize = m_readbackBuffer.size();
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = m_readbackBuffer.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+        const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
+        if (rbr != QR_SUCCESS && rbr != QR_READBACK_BUSY)
+        {
+            return CheckQr(rbr, "qrRequestFrameReadback");
+        }
+        return true;
+    }
+
+    bool DrawCurrentFrame(double simTimeSec, const float eye[3], const float target[3], bool textured)
+    {
         QrDrawFrameRenderResolutionParams res = {};
         res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
         res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
@@ -1049,19 +1142,42 @@ private:
         return CheckQr(qrDrawFrame(m_instance, &draw), "qrDrawFrame");
     }
 
-    bool CaptureFrameMetrics(double &simTimeSec,
-                             const float eye[3],
-                             const float target[3],
-                             float slideY,
-                             bool textured,
-                             FrameMetrics &outMetrics)
+    bool StepFrame(double simTimeSec,
+                   const float eye[3],
+                   const float target[3],
+                   float slideY,
+                   bool textured,
+                   bool requestReadback,
+                   uint64_t *outReqId = nullptr)
     {
-        uint64_t reqId = 0u;
-        simTimeSec += 1.0 / 60.0;
-        if (!StepFrame(simTimeSec, eye, target, slideY, textured, true, &reqId))
+        QrStartFrameInfo start = {};
+        start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+        start.maxFrameLatency = 1;
+        start.hasFocus = 1;
+        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
+            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame") ||
+            !UploadDynamicDoorAndFx(slideY) ||
+            !UploadRoomLights())
         {
             return false;
         }
+
+        if (requestReadback && outReqId != nullptr && !RequestLatestReadback(outReqId))
+        {
+            return false;
+        }
+
+        return DrawCurrentFrame(simTimeSec, eye, target, textured);
+    }
+
+    bool WaitForReadback(double &simTimeSec,
+                         const float eye[3],
+                         const float target[3],
+                         float slideY,
+                         bool textured,
+                         uint64_t &reqId,
+                         FrameMetrics &outMetrics)
+    {
         for (int attempt = 0; attempt < 24; ++attempt)
         {
             if (reqId != 0u)
@@ -1085,6 +1201,22 @@ private:
             }
         }
         return CheckCond(false, "Timed out waiting for frame readback");
+    }
+
+    bool CaptureFrameMetrics(double &simTimeSec,
+                             const float eye[3],
+                             const float target[3],
+                             float slideY,
+                             bool textured,
+                             FrameMetrics &outMetrics)
+    {
+        uint64_t reqId = 0u;
+        simTimeSec += 1.0 / 60.0;
+        if (!StepFrame(simTimeSec, eye, target, slideY, textured, true, &reqId))
+        {
+            return false;
+        }
+        return WaitForReadback(simTimeSec, eye, target, slideY, textured, reqId, outMetrics);
     }
 
     std::string m_shaderDir;

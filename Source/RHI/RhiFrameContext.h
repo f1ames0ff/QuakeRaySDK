@@ -142,7 +142,7 @@ public:
 
     // Waits until every submission finished and releases all retire queues. For teardown, not for the
     // frame loop.
-    static constexpr uint32_t kMaxAuxGraphicsLists = 12u;
+    static constexpr uint32_t kMaxAuxGraphicsLists = 16u;
 
     nvrhi::ICommandList *GetAuxGraphicsCommandList(uint32_t slotIndex, uint32_t auxIndex);
     nvrhi::ICommandList *GetAsyncComputeCommandList(uint32_t slotIndex);
@@ -158,6 +158,7 @@ public:
 
     static uint64_t GetTotalGraphicsSubmits();
     static uint64_t GetTotalComputeSubmits();
+    static uint64_t GetTotalBatchedFrames();
 
     void WaitForIdle();
 

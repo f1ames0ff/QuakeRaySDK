@@ -161,7 +161,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 albedo = framebufAlbedo_Sampled.Load(int3(pix, 0)).rgb;
     const float3 throughput = framebufThroughput_Sampled.Load(int3(cbPix, 0)).rgb;
     const float metallic = framebufMetallicRoughness_Sampled.Load(int3(cbPix, 0)).x;
-    const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(cbPix, 0));
+    const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
+    const float4 q2Transparent = hasReflRefr
+        ? framebufQ2Transparent_Sampled.Load(int3(cbPix, 0))
+        : (float4)0.0;
     const uint fogMask = SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID;
     const float4 fogAccum = ((globalUniform.sceneFeatureParams.x & fogMask) != 0u)
         ? framebufQ2FogAccum_Sampled.Load(int3(cbPix, 0))

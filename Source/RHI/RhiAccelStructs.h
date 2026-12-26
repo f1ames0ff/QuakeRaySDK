@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -244,6 +245,12 @@ public:
     uint32_t GetActiveStaticChunkCount() const;
     uint32_t GetCulledStaticChunkCount() const;
     uint32_t GetCulledInstancedDrawCount() const;
+    uint32_t GetCulledDynamicGeomCount() const noexcept;
+    void ResetCulledDynamicGeomCount() noexcept;
+    void IncrementCulledDynamicGeomCount() noexcept;
+    bool ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
+                                    const float worldMin[3],
+                                    const float worldMax[3]) const;
 
     // Records the static BLAS of the current static geometry: one rt::IAccelStruct per non-empty
     // static component, one NVRHI geometry per surface. Retires and recreates the whole set when
@@ -1139,6 +1146,8 @@ private:
     uint32_t preprocessSlotCount = 0;
     uint32_t tlasInstanceCount = 0;
     uint32_t frameCulledInstancedDrawCount = 0;
+    std::atomic<uint32_t> frameCulledDynamicGeomCount{ 0u };
+    mutable std::mutex visibilitySnapshotMutex;
     bool hasGlassInstances = false;
     SceneFeatureFlags staticNonMovableFeatures;
     SceneFeatureFlags staticMovableFeatures;

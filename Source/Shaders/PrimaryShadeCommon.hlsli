@@ -131,7 +131,10 @@ void storeQ2GBufferCompute(
     {
         framebufQ2Subsurface[pix] = subsurface;
     }
-    framebufQ2Transparent[pix] = float4(transparentColor, transparentAlpha);
+    if (needReflRefr)
+    {
+        framebufQ2Transparent[pix] = float4(transparentColor, transparentAlpha);
+    }
     if (needGodRays)
     {
         framebufQ2GodRaysThroughputDist[pix] = float4(1.0, 1.0, 1.0, distToLight);
@@ -188,7 +191,11 @@ void storeSkyPrimaryCompute(
     framebufVisibilityBuffer[pix] = uint4(UINT32_MAX, UINT32_MAX, 0u, 0u);
     framebufViewDirection[pix] = float4(rayDir, 0.0);
     imageStoreScreenEmisRT(regPix, (float3)0.0);
-    imageStoreAcidFogRT(regPix, (float3)0.0);
+    if ((globalUniform.sceneFeatureParams.x &
+         (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u)
+    {
+        imageStoreAcidFogRT(regPix, (float3)0.0);
+    }
     framebufPrimaryToReflRefr[pix] = uint4(0, 0, PORTAL_INDEX_NONE, 0);
     framebufDepthGrad[pix] = (float4)0.0;
     framebufDepthNdc[regPix] = (float4)clamp(firstHitDepthNDC, 0.0, 1.0);
@@ -225,9 +232,13 @@ void storeHitPrimaryCompute(
                 ? ((float3)screenEmission + h.vertexEmission)
                 : (h.albedo * screenEmission + h.vertexEmission) * throughput,
             (float3)0.0));
-    imageStoreAcidFogRT(
-        regPix,
-        max(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), (float3)0.0));
+    if ((globalUniform.sceneFeatureParams.x &
+         (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u)
+    {
+        imageStoreAcidFogRT(
+            regPix,
+            max(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), (float3)0.0));
+    }
     imageStoreNormal(pix, h.normal);
     imageStoreNormalGeometry(pix, h.normalGeom);
     framebufMetallicRoughness[pix] = float4(h.metallic, h.roughness, 0.0, 0.0);
