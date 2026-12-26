@@ -4471,8 +4471,9 @@ void EditorSceneRuntime::ConfigureEntityEffectsWatchPaths(const std::string &act
     {
         paths.push_back(activePath);
     }
+    const bool hasPaths = !paths.empty();
     entityEffectsRuntime.SetWatchPaths(std::move(paths));
-    if (!paths.empty())
+    if (hasPaths)
     {
         entityEffectsRuntime.ReloadNow(nullptr);
     }
