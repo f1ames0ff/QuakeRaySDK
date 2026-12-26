@@ -1738,7 +1738,8 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu,
 
     gu->lightVolumeParams[0] = illum.lightVolumeEnabled != 0 ? 1.0f : 0.0f;
     gu->lightVolumeParams[1] = std::clamp(illum.lightVolumeWeight, 0.0f, 1.0f);
-    gu->lightVolumeParams[2] = float(std::clamp(illum.lightVolumeRays, 16u, 64u));
+    const uint32_t minLvRays = (illum.enableSecondBounceForIndirect != 0 && illum.lightVolumeRays <= 16u) ? 32u : 16u;
+    gu->lightVolumeParams[2] = float(std::clamp(illum.lightVolumeRays, minLvRays, 64u));
     gu->lightVolumeParams[3] = float(localVolumeCount);
 
     gu->radianceCacheParams[0] = illum.radianceCacheEnabled != 0 ? 1.0f : 0.0f;
@@ -1820,6 +1821,40 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu,
     gu->lightVolumeAtlasParams[1] = 0u;
     gu->lightVolumeAtlasParams[2] = LightVolume::kOctaProbesPerRow;
     gu->lightVolumeAtlasParams[3] = 0u;
+}
+
+static void FillSunBounceCeilingAndGiGuiding(ShGlobalUniform *gu, const LightManager *lightMgr)
+{
+    gu->sunBounce[2] = 0.0f;
+    gu->sunBounce[3] = 0.0f;
+
+    if (gu->lightVolumeParams[0] > 0.0f && gu->finalGatherParams[0] != 0u)
+    {
+        gu->sunBounce[3] = (gu->indirSecondBounce != 0u) ? 0.50f : 0.25f;
+    }
+
+    if (gu->directionalLightExists == 0u || gu->sunBounce[1] <= 0.0f || lightMgr == nullptr)
+    {
+        return;
+    }
+
+    float sunCol[3] = {};
+    float sunDir[3] = {};
+    float sunRad = 0.0f;
+    if (!lightMgr->GetLastDirectionalLight(sunCol, sunDir, &sunRad))
+    {
+        return;
+    }
+
+    const float sdrScale = (gu->sdrLightingParams[0] > 0.0f) ? gu->sdrLightingParams[0] : 1.0f;
+    const float sunLum =
+        std::max(0.0f, 0.2126f * sunCol[0] + 0.7152f * sunCol[1] + 0.0722f * sunCol[2]) * sdrScale * gu->sunBounce[1];
+    const float skyDefLum =
+        std::max(0.0f, 0.2126f * gu->skyColorDefault[0] + 0.7152f * gu->skyColorDefault[1] + 0.0722f * gu->skyColorDefault[2]);
+    const float skyMult = std::max(gu->skyColorMultiplier, 0.0f) * std::max(gu->skyLightMultiplier, 1.0f);
+    const float skyLum = std::min(std::max(skyDefLum, 0.35f) * skyMult, 64.0f);
+    constexpr float kInvPi = 0.318309886f;
+    gu->sunBounce[2] = std::clamp((sunLum + skyLum) * kInvPi * 1.35f, 0.0f, 256.0f);
 }
 
 static void FillUnderwaterMurkUniforms(ShGlobalUniform *gu,
@@ -2136,6 +2171,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
+    FillSunBounceCeilingAndGiGuiding(gu, scene->GetLightManager().get());
     FillUnderwaterMurkUniforms(gu, drawInfo.postEffectParams);
 
     FillUniformBloom(gu, drawInfo.pBloomParams);

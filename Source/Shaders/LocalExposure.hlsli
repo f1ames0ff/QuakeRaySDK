@@ -68,7 +68,7 @@ float localExposureCorrectionWithCenter(Texture2D<float4> source, SamplerState s
                                         float3 centerColor)
 {
     const float center = localExposureLogLuminance(centerColor);
-    const float radiusPx = clamp(0.016 / max(inverseSize.y, 1e-6), 2.5, 128.0);
+    const float radiusPx = clamp(0.045 / max(inverseSize.y, 1e-6), 2.5, 192.0);
     const float innerScale = 0.38;
     float sum = center;
     float totalWeight = 1.0;

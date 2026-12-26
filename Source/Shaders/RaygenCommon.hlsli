@@ -542,6 +542,26 @@ float3 traceSunVisibility(const Surface surf, const LightSample sunLight, out bo
     return visibility;
 }
 
+float3 traceSunVisibilityBounce(const Surface surf, const LightSample sunLight, out bool traced)
+{
+    const float3 l = safeNormalize(sunLight.position - surf.position);
+    traced = dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0;
+
+    if (!traced)
+    {
+        return (float3)0.0;
+    }
+
+    float3 visibility = traceVisibility(surf, sunLight.position, LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET);
+#ifdef DESC_SET_CLOUD_SHADOW
+    if (getLuminance(visibility) > 0.0)
+    {
+        visibility *= getCloudSunTransmittance(surf.position, l, false);
+    }
+#endif
+    return visibility;
+}
+
 float3 traceSkyVisibility(const Surface surf, const float3 skyDirection)
 {
     const float3 start = surf.position + surf.normalGeom * 2.5e-4;

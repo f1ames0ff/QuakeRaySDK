@@ -7124,6 +7124,229 @@ bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
                    "Scenario 30 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario31Quad(QrInstance instance, const QuadSpec &spec,
+                          QrGeometryPrimaryVisibilityType visType, uint32_t cluster)
+{
+    const float uvs[4][2] = {
+        { 0.0f, 0.0f },
+        { 1.0f, 0.0f },
+        { 1.0f, 1.0f },
+        { 0.0f, 1.0f },
+    };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(spec.pts[i], 3, verts[i].position);
+        std::copy_n(spec.normal, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = cluster;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = spec.uniqueID;
+    geom.flags = spec.flags;
+    geom.geomType = QR_GEOMETRY_TYPE_STATIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = visType;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { spec.color[0], spec.color[1], spec.color[2], 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = spec.mat0;
+    geom.defaultRoughness = spec.roughness;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "Scenario 31 upload static quad");
+}
+
+bool UploadScenario31SunlitWindowRoom(QrInstance instance, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 31 begin static geometries"))
+    {
+        return false;
+    }
+
+    constexpr float kX0 = 116.8f;
+    constexpr float kX1 = 123.2f;
+    constexpr float kY0 = -0.5f;
+    constexpr float kY1 = 5.5f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 3.4f;
+    constexpr float kWinY0 = 0.0f;
+    constexpr float kWinY1 = 3.0f;
+    constexpr float kWinZ0 = 0.6f;
+    constexpr float kWinZ1 = 3.1f;
+    constexpr uint32_t kRoomCluster = 2u;
+
+    const auto rightQuad = [&](uint64_t id, float ya, float yb, float za, float zb,
+                               QrGeometryPrimaryVisibilityType visType, uint32_t cluster) -> bool {
+        QuadSpec q = {};
+        q.mat0 = whiteMat;
+        q.uniqueID = id;
+        q.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+        q.pts[0][0] = kX1; q.pts[0][1] = yb; q.pts[0][2] = za;
+        q.pts[1][0] = kX1; q.pts[1][1] = ya; q.pts[1][2] = za;
+        q.pts[2][0] = kX1; q.pts[2][1] = ya; q.pts[2][2] = zb;
+        q.pts[3][0] = kX1; q.pts[3][1] = yb; q.pts[3][2] = zb;
+        q.normal[0] = -1.0f;
+        q.color[0] = (visType == QR_GEOMETRY_VISIBILITY_TYPE_SKY) ? 1.0f : 0.55f;
+        q.color[1] = (visType == QR_GEOMETRY_VISIBILITY_TYPE_SKY) ? 1.0f : 0.55f;
+        q.color[2] = (visType == QR_GEOMETRY_VISIBILITY_TYPE_SKY) ? 1.0f : 0.55f;
+        q.roughness = 0.85f;
+        return UploadScenario31Quad(instance, q, visType, cluster);
+    };
+
+    const std::array<QuadSpec, 5> shell = { {
+        { whiteMat, QR_NO_MATERIAL, 31100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.72f, 0.66f, 0.56f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 31101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 0.68f, 0.68f, 0.70f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 31102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.58f, 0.55f, 0.52f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 31103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 0.62f, 0.62f, 0.64f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 31104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.55f, 0.55f, 0.55f }, 0.85f, 0.0f, 0.0f, 0.0f },
+    } };
+
+    bool ok = true;
+    for (const QuadSpec &spec : shell)
+    {
+        ok = ok && UploadScenario31Quad(instance, spec, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kRoomCluster);
+    }
+    ok = ok &&
+         rightQuad(31105ull, kY0, kY1, kZ0, kWinZ0, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kRoomCluster) &&
+         rightQuad(31106ull, kY0, kY1, kWinZ1, kZ1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kRoomCluster) &&
+         rightQuad(31107ull, kY0, kWinY0, kWinZ0, kWinZ1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kRoomCluster) &&
+         rightQuad(31108ull, kWinY1, kY1, kWinZ0, kWinZ1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kRoomCluster) &&
+         rightQuad(31109ull, kWinY0, kWinY1, kWinZ0, kWinZ1, QR_GEOMETRY_VISIBILITY_TYPE_SKY, 0u);
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 31 submit static geometries");
+}
+
+bool VerifyScenario31Results(SmokeHarness &h,
+                             const Rgba16fImage &sunOffImg,
+                             const Rgba16fImage &sunOnPrev,
+                             const Rgba16fImage &sunOnCur,
+                             const Rgba16fImage &greyImg)
+{
+    const RoiStats offWall = AnalyzeRoi(sunOffImg, 165u, 95u, 475u, 250u);
+    const RoiStats onWall = AnalyzeRoi(sunOnCur, 165u, 95u, 475u, 250u);
+    const RoiStats greyWall = AnalyzeRoi(greyImg, 165u, 95u, 475u, 250u);
+    const RoiStats onCeil = AnalyzeRoi(sunOnCur, 200u, 15u, 440u, 65u);
+    const RoiStats greyCeil = AnalyzeRoi(greyImg, 200u, 15u, 440u, 65u);
+    const TemporalDiffStats wallDiff = AnalyzeTemporalDiffRoi(sunOnPrev, sunOnCur, 165u, 95u, 475u, 250u);
+
+    std::printf(
+        "Scenario 31 (SunlitWindowRoom GI2 skyVis=0): wall off=%.4f on=%.4f (%.2fx, imp=%.2f, dt=%.4f) "
+        "| ceil on=%.4f | grey wall=%.4f (imp=%.2f) ceil=%.4f\n",
+        offWall.meanLum, onWall.meanLum, onWall.meanLum / std::max(offWall.meanLum, 1e-4),
+        onWall.maxImpulseRatio, wallDiff.meanAbsLumDiff, onCeil.meanLum,
+        greyWall.meanLum, greyWall.maxImpulseRatio, greyCeil.meanLum);
+
+    return Require(offWall.nonFiniteCount == 0u && onWall.nonFiniteCount == 0u &&
+                       wallDiff.nonFiniteCount == 0u && onCeil.nonFiniteCount == 0u,
+                   "Scenario 31 textured sunlit window room outputs remain finite") &&
+           Require(onWall.meanLum >= 3.5 * offWall.meanLum && onWall.meanLum > 0.05,
+                   "Scenario 31 indirect bounce from sunlit floor patch lights shaded wall with skyVis=0") &&
+           Require(onWall.maxImpulseRatio < 2.2,
+                   "Scenario 31 textured shaded wall free of firefly spikes") &&
+           Require(wallDiff.meanAbsLumDiff < 0.025,
+                   "Scenario 31 textured shaded wall temporally stable") &&
+           Require(greyWall.nonFiniteCount == 0u && greyCeil.nonFiniteCount == 0u,
+                   "Scenario 31 grey view outputs remain finite") &&
+           Require(greyWall.meanLum > 0.06 && greyWall.meanLum < 0.92 &&
+                       greyCeil.meanLum > 0.06 && greyCeil.meanLum < 0.92,
+                   "Scenario 31 grey view stays well-lit without blowing out into a white furnace") &&
+           Require(greyWall.maxImpulseRatio < 2.2,
+                   "Scenario 31 grey shaded wall free of firefly spikes") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 31 zero Vulkan/NVRHI validation errors");
+}
+
+bool RunScenario31SunlitWindowRoomMultiBounceGi(SmokeHarness &h)
+{
+    const float eye[3] = { 120.0f, 0.2f, 1.65f };
+    const float skyCol[3] = { 0.35f, 0.45f, 0.65f };
+    // Enters through right-wall sky portal onto floor patch X=[119.69..122.52], Y=[0.0..3.0],
+    // strictly below the camera frustum floor edge (Y=3.06) and off all visible walls/ceiling.
+    const float sunDir[3] = { -0.75f, 0.0f, -0.6614378f };
+    const float sunCol[3] = { 24.0f, 22.0f, 18.0f };
+    const uint8_t skyBits = uint8_t(~(1u << 2u));
+
+    QrClusterSkyVisibilityUploadInfo maskSkyVis = {};
+    maskSkyVis.numClusters = 8u;
+    maskSkyVis.pClusterSkyVisibility = &skyBits;
+
+    QrDrawFrameIlluminationParams illumTex = MakeW36FullStackIllum(h, 1u);
+    illumTex.enableSecondBounceForIndirect = QR_TRUE;
+    illumTex.finalGatherEnabled = 1u;
+    illumTex.finalGatherQuality = 0u;
+    illumTex.lightVolumeEnabled = 1u;
+    illumTex.radianceCacheEnabled = 1u;
+    illumTex.lightVolumeRays = 16u;
+    illumTex.sunBounceRange = 50.0f;
+    illumTex.sunBounceScale = 1.0f;
+    illumTex.fixedAlbedo = 0.0f;
+
+    QrDrawFrameIlluminationParams illumGrey = illumTex;
+    illumGrey.fixedAlbedo = 1.0f;
+
+    auto uploadNoSun = [](uint32_t) -> bool { return true; };
+    auto uploadSun = [&](uint32_t) -> bool {
+        return UploadDirectionalSun(h.Instance(), 31001ull, sunDir, sunCol, 1.0f);
+    };
+
+    h.SetSkyAppearance(skyCol, 0.15f, 1.0f);
+    h.SetSuppressAutoEyeJitter(true);
+
+    Rgba16fImage sunOffImg;
+    Rgba16fImage sunOnPrev;
+    Rgba16fImage sunOnCur;
+    Rgba16fImage greyImg;
+
+    const bool ok =
+        FlushScenario21LightingCaches(h) &&
+        UploadScenario31SunlitWindowRoom(h.Instance(), h.WhiteMat()) &&
+        CheckQr(qrUploadClusterSkyVisibility(h.Instance(), &maskSkyVis),
+                "Scenario 31 upload cluster sky visibility mask (cluster 2 = 0)") &&
+        h.RunFramesAndCapture(16u, eye, &illumTex, kWidth, kHeight, false, uploadNoSun, sunOffImg) &&
+        h.RunFramesAndCapture(30u, eye, &illumTex, kWidth, kHeight, false, uploadSun, sunOnPrev) &&
+        h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, uploadSun, sunOnCur) &&
+        FlushScenario21LightingCaches(h) &&
+        h.RunFramesAndCapture(24u, eye, &illumGrey, kWidth, kHeight, false, uploadSun, greyImg);
+
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetDebugDrawFlags(0u);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    QrClusterSkyVisibilityUploadInfo restoreSkyVis = {};
+    restoreSkyVis.numClusters = 0u;
+    restoreSkyVis.pClusterSkyVisibility = nullptr;
+    const bool restored =
+        CheckQr(qrUploadClusterSkyVisibility(h.Instance(), &restoreSkyVis),
+                "Scenario 31 restore cluster sky visibility") &&
+        h.RestoreScene();
+
+    if (!ok || !restored)
+    {
+        return false;
+    }
+    return VerifyScenario31Results(h, sunOffImg, sunOnPrev, sunOnCur, greyImg);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -7173,6 +7396,7 @@ int main(int argc, char **argv)
         RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx,
         RunScenario23RayOnlyNonEmissiveWrcCache,
         RunScenario30ChunkOccludedLightGridWallIsolation,
+        RunScenario31SunlitWindowRoomMultiBounceGi,
     };
 
     size_t firstIdx = 0u;

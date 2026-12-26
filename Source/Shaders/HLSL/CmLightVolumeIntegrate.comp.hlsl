@@ -265,7 +265,8 @@ void main(
             const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
             const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
             const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
-            const float cap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
+            const float baseCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
+            const float cap = max(baseCap, globalUniform.sunBounce.z);
             if (maxRayLum > cap)
             {
                 outlierCap = cap;

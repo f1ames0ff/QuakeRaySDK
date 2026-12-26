@@ -71,7 +71,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         volumeHitDirectReflectedRadiance(hit, seed, 917u));
     const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
     const float3 cleanRad = max(radiance, (float3)0.0);
-    const float wrcCap = (globalUniform.antiFireflyEnabled != 0u) ? 12.0 : 24.0;
+    const float baseWrcCap = (globalUniform.antiFireflyEnabled != 0u) ? 12.0 : 24.0;
+    const float wrcCap = max(baseWrcCap, globalUniform.sunBounce.z);
     const float cleanLum = getLuminance(cleanRad);
     float3 clampedRad = cleanRad;
     if (cleanLum > wrcCap && cleanLum > 1e-6)

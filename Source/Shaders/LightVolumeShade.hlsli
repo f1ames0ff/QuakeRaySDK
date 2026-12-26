@@ -109,7 +109,7 @@ float3 volumeHitDirectReflectedRadiance(const Surface hit, const uint seed, cons
         if (getLuminance(sunLight.color) > 0.0)
         {
             bool sunTraced = false;
-            const float3 sunVis = traceSunVisibility(hit, sunLight, sunTraced);
+            const float3 sunVis = traceSunVisibilityBounce(hit, sunLight, sunTraced);
 
             if (sunTraced)
             {
@@ -123,7 +123,8 @@ float3 volumeHitDirectReflectedRadiance(const Surface hit, const uint seed, cons
     }
 
     direct += volumeHitLocalLights(hit, seed, salt + 1u);
-    direct = clamp(direct, (float3)0.0, (float3)28.0);
+    const float directCeiling = max(28.0, globalUniform.sunBounce.z * M_PI * 1.25);
+    direct = clamp(direct, (float3)0.0, (float3)directCeiling);
     return direct * hit.albedo;
 }
 
@@ -159,7 +160,10 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
     if (!q2LightVolumeIsProbeHistoryStale(hit.position, 0.25) &&
         q2SampleLightVolumeOctahedral(hit.position, hit.normal, hit.toViewerDir, prevVolIrr))
     {
-        radiance += min(prevVolIrr * (1.0 / M_PI) * 0.35, (float3)12.0) * hit.albedo;
+        const float maxBounceAlbedo = (globalUniform.fixedAlbedo.x > 0.0) ? 0.50 : 0.80;
+        const float3 bounceAlbedo = clamp(hit.albedo, (float3)0.0, (float3)maxBounceAlbedo);
+        const float multiBounceCap = max(12.0, globalUniform.sunBounce.z);
+        radiance += min(max(prevVolIrr, (float3)0.0) * (1.0 / M_PI), (float3)multiBounceCap) * bounceAlbedo;
     }
 
     return radiance;

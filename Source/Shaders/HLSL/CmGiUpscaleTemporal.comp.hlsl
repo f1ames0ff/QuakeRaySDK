@@ -520,12 +520,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     const float warmT = saturate((histLenAcc - 1.5) / 4.5);
                     const float steadyMult = isSplitSurface ? (af ? 1.24 : 1.55) : (af ? 1.28 : (isMovingEntity ? 1.45 : 1.80));
                     const float spikeMult = lerp(af ? 1.80 : (isMovingEntity ? 1.95 : 2.25), steadyMult, warmT);
-                    const float spikeBias = max(histLum * 0.10, af ? 0.0010 : (isMovingEntity ? 0.003 : 0.004));
+                    const float baseSpikeBias = max(histLum * 0.10, af ? 0.0010 : (isMovingEntity ? 0.003 : 0.004));
+                    const float sunSpikeAllowance = globalUniform.sunBounce.z * 0.35;
+                    const float spikeBias = (globalUniform.sunBounce.z > 0.0)
+                        ? max(baseSpikeBias, min(sunSpikeAllowance, histLum * 4.0 + sunSpikeAllowance * 0.25))
+                        : baseSpikeBias;
                     const float spikeCap = histLum * spikeMult + spikeBias;
                     if (currLum > spikeCap && currLum > 1e-6)
                     {
                         const float excess = currLum - spikeCap;
-                        const float kneeGain = af ? lerp(0.40, 0.25, warmT) : 0.45;
+                        const float baseKneeGain = af ? lerp(0.40, 0.25, warmT) : 0.45;
+                        const float kneeGain = (globalUniform.sunBounce.z > 0.0 && currLum <= globalUniform.sunBounce.z)
+                            ? max(baseKneeGain, 0.65)
+                            : baseKneeGain;
                         const float softLum = spikeCap + (excess * spikeCap * kneeGain) / (excess + spikeCap * 1.5);
                         currDiff *= (softLum / currLum);
                         currLum = softLum;
