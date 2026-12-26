@@ -75,6 +75,12 @@
 
 [[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
+struct AdapterPush_BT
+{
+    uint writeDirectFinal;
+};
+[[vk::push_constant]] ConstantBuffer<AdapterPush_BT> push;
+
 #define Q2_FIREFLY_FACTOR 8.0
 #define Q2_FIREFLY_MIN_LUM 1.0
 
@@ -517,6 +523,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     float3 illuminated;
     float3 sssDiffuse = (float3)0.0;
 
+    const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
     if (!isSkyPix(pix))
     {
         const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).xy;
@@ -582,11 +589,14 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     }
     else
     {
-        illuminated = albedo * throughput;
+        illuminated = hasReflRefr ? (albedo * throughput) : albedo;
     }
 
-    const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
-    illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+    if (hasReflRefr)
+    {
+        const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
+        illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+    }
 
     const bool hasFogVolumes =
         (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
@@ -596,7 +606,13 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
     }
 
-    framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
+    const float3 outColor = max((float3)0.0, illuminated);
+    framebufQ2Color[pix] = float4(outColor, 0);
+    if (push.writeDirectFinal != 0u)
+    {
+        framebufFinal[pix] = float4(outColor, 0.0);
+        framebufScreenEmission[pix] = float4(texelFetchScreenEmisRT(pix), 0.0);
+    }
     if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u)
     {
         imageStoreQ2SssDiffuse(pix, sssDiffuse);

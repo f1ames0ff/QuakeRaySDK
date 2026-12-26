@@ -47,7 +47,7 @@ struct SpecUpscalePush
 [[vk::binding(15, DESC_SET_SPEC_UPSCALE)]] Texture2D<float4> g_spPrevMoments;
 
 [[vk::binding(20, DESC_SET_SPEC_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_spOutSpecular;
-[[vk::binding(21, DESC_SET_SPEC_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_spOutMoments;
+[[vk::binding(21, DESC_SET_SPEC_UPSCALE), vk::image_format("r11g11b10f")]] RWTexture2D<float4> g_spOutMoments;
 
 // Cooperative 8x8 FG grid tile per 8x8 pixel workgroup (for step in {2, 4}, baseFg spans <= 4x4 + radius 2).
 groupshared float  s_spDepth[8][8];
@@ -640,5 +640,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float cleanFastS = isfinite(outFastSpecLum) ? max(outFastSpecLum, 0.0) : (isfinite(specLum) ? specLum : 0.0);
     const float cleanSlowS = isfinite(specLum) ? specLum : 0.0;
     g_spOutSpecular[regPix] = float4(cleanSpec, currSpecHitDist);
-    g_spOutMoments[regPix] = float4(outSpecHistLen, cleanFastS, cleanSlowS, 0.0);
+    g_spOutMoments[regPix] = float4(clamp(float3(outSpecHistLen, cleanFastS, cleanSlowS), (float3)0.0, (float3)65000.0), 0.0);
 }

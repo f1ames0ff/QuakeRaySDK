@@ -100,6 +100,7 @@ namespace
         return i == FB_IMAGE_INDEX_Q2_BASE_COLOR ||
                i == FB_IMAGE_INDEX_Q2_METALLIC ||
                i == FB_IMAGE_INDEX_Q2_BOUNCE_THROUGHPUT ||
+               i == FB_IMAGE_INDEX_Q2_TRANSPARENT ||
                i == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER;
     }
 
@@ -112,7 +113,9 @@ namespace
 
     bool IsFogVolumesFramebufferIndex(uint32_t i)
     {
-        return i == FB_IMAGE_INDEX_Q2_FOG_ACCUM;
+        return i == FB_IMAGE_INDEX_ACID_FOG_R_T ||
+               i == FB_IMAGE_INDEX_ACID_FOG ||
+               i == FB_IMAGE_INDEX_Q2_FOG_ACCUM;
     }
 
     bool IsGodRaysFramebufferIndex(uint32_t i)

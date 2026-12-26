@@ -747,8 +747,8 @@ struct ShVisibilityChunkAabb
 [[vk::binding(34, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffTemporary;
 [[vk::binding(35, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffAccumColor;
 [[vk::binding(36, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffAccumColor_Prev;
-[[vk::binding(37, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec;
-[[vk::binding(38, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec_Prev;
+[[vk::binding(37, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec;
+[[vk::binding(38, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec_Prev;
 [[vk::binding(39, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2GradSavedSurfPos;
 [[vk::binding(40, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufUnfilteredIndirectSpecular;
 [[vk::binding(41, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GradSavedViewDir;
@@ -809,8 +809,8 @@ struct ShVisibilityChunkAabb
 [[vk::binding(94, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistColorLF_COCG_Prev;
 [[vk::binding(95, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2HistColorHF;
 [[vk::binding(96, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2HistColorHF_Prev;
-[[vk::binding(97, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2HistMomentsHF;
-[[vk::binding(98, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2HistMomentsHF_Prev;
+[[vk::binding(97, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2HistMomentsHF;
+[[vk::binding(98, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2HistMomentsHF_Prev;
 [[vk::binding(99, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2FilteredSpec;
 [[vk::binding(100, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2FilteredSpec_Prev;
 [[vk::binding(101, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPingLF_SH;

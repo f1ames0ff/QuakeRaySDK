@@ -148,11 +148,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    const bool hasFogVolumes =
+        (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
     float3 hdr  = (push.fusedInterleave != 0u)
         ? resolveFusedQ2Color(pix)
         : framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
     float3 emis = texelFetchScreenEmisRT(pix);
-    float3 fog  = texelFetchAcidFogRT(pix);
+    float3 fog  = hasFogVolumes ? texelFetchAcidFogRT(pix) : (float3)0.0;
     float reactive = 0.0;
 
     const float glass = framebufQ2GlassFilter_Sampled.Load(int3(checkerboardPix, 0)).a;
@@ -202,7 +204,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     else if (needResolveCheckerboard(checkerboardPix))
     {
         emis = resolveCheckerboard(framebufScreenEmisRT_Sampled, pix, checkerboardPix, emis);
-        fog  = resolveCheckerboard(framebufAcidFogRT_Sampled, pix, checkerboardPix, fog);
+        if (hasFogVolumes)
+        {
+            fog = resolveCheckerboard(framebufAcidFogRT_Sampled, pix, checkerboardPix, fog);
+        }
     }
 
     if (needResolveCheckerboard(checkerboardPix))
@@ -272,6 +277,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     framebufFinal[pix] = float4( hdr, 0 );
     framebufScreenEmission[pix] = float4( emis, 0 );
-    imageStoreAcidFog(pix, max(fog, (float3)0.0));
+    if (hasFogVolumes)
+    {
+        imageStoreAcidFog(pix, max(fog, (float3)0.0));
+    }
     checkerboardReactiveMask[pix] = reactive;
 }

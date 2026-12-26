@@ -51,7 +51,7 @@ constexpr uint32_t kAltWidth = 1280u;
 constexpr uint32_t kAltHeight = 720u;
 constexpr uint32_t kBlueNoiseSize = 128u;
 constexpr uint32_t kBlueNoiseLayers = 128u;
-constexpr uint64_t kDryMaxVramBytes = 720ull * 1024ull * 1024ull;
+constexpr uint64_t kDryMaxVramBytes = 640ull * 1024ull * 1024ull;
 constexpr uint32_t kPassPrimary = 3u;
 constexpr uint32_t kPassDirect = 9u;
 constexpr uint32_t kPassIndirect = 10u;
@@ -1097,14 +1097,14 @@ private:
         outDryVram = t8.framebufferAllocatedBytes;
         const double inv = avg.samples > 0u ? (1.0 / double(avg.samples)) : 0.0;
         std::fprintf(stderr,
-                     "Stage32 Dry 1080p: FB_VRAM=%.2f MiB (limit 720.00) | samples=%u "
+                     "Stage32 Dry 1080p: FB_VRAM=%.2f MiB (limit 640.00) | samples=%u "
                      "primary=%.3f ms direct=%.3f ms indirect=%.3f ms compose=%.3f ms total=%.3f ms\n",
                      double(outDryVram) / (1024.0 * 1024.0), avg.samples,
                      avg.primaryMs * inv, avg.directMs * inv, avg.indirectMs * inv,
                      avg.composeMs * inv, avg.totalMs * inv);
 
         if (!CheckCond(outDryVram > 0u && outDryVram < kDryMaxVramBytes,
-                       "dry 1080p framebufferAllocatedBytes exceeded 720 MiB"))
+                       "dry 1080p framebufferAllocatedBytes exceeded 640 MiB"))
         {
             return false;
         }

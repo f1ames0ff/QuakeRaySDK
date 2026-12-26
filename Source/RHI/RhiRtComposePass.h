@@ -473,6 +473,7 @@ private:
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
         nvrhi::ITexture *taauReactiveTexture = nullptr;
         nvrhi::TextureHandle splitReactiveTexture;
+        bool reactiveMaskCleared = false;
 
         // Set 1: the engine's global uniform never changes, but it is an argument here, so the
         // set follows the pointer the way the other passes' uniform sets do.
@@ -611,7 +612,8 @@ private:
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet,
                              nvrhi::IBindingSet *pWaterCausticsSet,
-                             const rhi::SubpassTimerSink &timerSink);
+                             const rhi::SubpassTimerSink &timerSink,
+                             bool writeDirectFinal);
     void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
                                      Target &target,
                                      const ComposeDispatchDims &dims);
@@ -619,7 +621,8 @@ private:
                               Target &target,
                               const ComposeDispatchDims &dims,
                               nvrhi::IBindingSet *pGiComposeSet,
-                              nvrhi::IBindingSet *pWaterCausticsSet);
+                              nvrhi::IBindingSet *pWaterCausticsSet,
+                              bool writeDirectFinal);
     bool CreateAtrousSpecializations();
     bool CreateComposeBindingLayouts();
     bool CreateFallbackGiComposeLayout();

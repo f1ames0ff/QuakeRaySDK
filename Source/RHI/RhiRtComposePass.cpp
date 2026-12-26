@@ -316,10 +316,12 @@ constexpr ComposeBinding GRADIENT_REPROJECT_BINDINGS[GRADIENT_REPROJECT_BINDING_
     { FB_IMAGE_INDEX_Q2_CLUSTER_PREV,      false, false },
 };
 
-// CmQ2Adapter: 6 storage images and 16 sampled images.
-constexpr uint32_t ADAPTER_BINDING_COUNT = 24;
+// CmQ2Adapter: 8 storage images and 18 sampled images.
+constexpr uint32_t ADAPTER_BINDING_COUNT = 26;
 constexpr ComposeBinding ADAPTER_BINDINGS[ADAPTER_BINDING_COUNT] =
 {
+    { FB_IMAGE_INDEX_FINAL,                true, false }, //  28  framebufFinal (dry direct compose)
+    { FB_IMAGE_INDEX_SCREEN_EMISSION,      true, false }, //  62  framebufScreenEmission (dry direct compose)
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H,     true, false }, //  73  framebufQ2ColorLF_SH
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_C_O_C_G, true, false }, //  75  framebufQ2ColorLF_COCG
     { FB_IMAGE_INDEX_Q2_COLOR_H_F,         true, false }, //  77  framebufQ2ColorHF
@@ -451,9 +453,11 @@ constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
 // fields through their storage images, so the measured item count is 23 instead of the pre-fix 30.
 // The iteration is the shader's specialization constant, so the module dispatches four
 // specialized pipelines.
-constexpr uint32_t ATROUS_BINDING_COUNT = 29;
+constexpr uint32_t ATROUS_BINDING_COUNT = 31;
 constexpr ComposeBinding ATROUS_BINDINGS[ATROUS_BINDING_COUNT] =
 {
+    { FB_IMAGE_INDEX_FINAL,                      true, false }, //  28  framebufFinal (dry direct compose)
+    { FB_IMAGE_INDEX_SCREEN_EMISSION,            true, false }, //  62  framebufScreenEmission (dry direct compose)
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F,          true, false }, //  95  framebufQ2HistColorHF
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F,         true, false }, // 105  framebufQ2AtrousPingHF
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F,         true, false }, // 106  framebufQ2AtrousPongHF
@@ -1620,6 +1624,7 @@ RhiRtComposePass::~RhiRtComposePass()
         target.prepareFinalBloomTexture = nullptr;
         target.taauReactiveTexture = nullptr;
         target.splitReactiveTexture = nullptr;
+        target.reactiveMaskCleared = false;
 
         for (nvrhi::TextureHandle &texture : target.engineTextures)
         {
@@ -1984,7 +1989,8 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
 
     adapterPipeline = CreateComposePipeline(device, adapterShader,
                                             { adapterFramebufferLayout, uniformLayout,
-                                              activeGiComposeLayout, activeWaterCausticsLayout });
+                                              activeGiComposeLayout, activeWaterCausticsLayout,
+                                              pushConstantLayout });
     temporalPipeline = CreateComposePipeline(device, temporalShader,
                                              { temporalFramebufferLayout, uniformLayout });
 
@@ -1992,7 +1998,8 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     {
         atrousPipelines[i] = CreateComposePipeline(device, atrousIterationShaders[i],
                                                    { atrousFramebufferLayout, uniformLayout,
-                                                     activeGiComposeLayout, activeWaterCausticsLayout });
+                                                     activeGiComposeLayout, activeWaterCausticsLayout,
+                                                     pushConstantLayout });
     }
 
     histogramPipeline = CreateComposePipeline(device, histogramShader,
@@ -2704,6 +2711,11 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     }
     inputs.pCommandList->commitBarriers();
     distortionPass->Render(dInputs);
+    if (dInputs.primitiveCount > 0u || dInputs.settings.isActive || dInputs.waves.isActive)
+    {
+        // Active distortion can mutate splitReactiveTexture; re-clear on the next dry frame.
+        target.reactiveMaskCleared = false;
+    }
 }
 
 float RhiRtComposePass::EvaluateOpticalCa(const QrPostEffectChromaticAberration *pChromaticAberration,
@@ -2877,14 +2889,22 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
     nvrhi::IBindingSet *const waterCausticsSet = GetWaterCausticsSetForFrame(inputs.frameIndex);
 
+    const bool fuseInterleave = !inputs.sssBlurEnabled && !inputs.glassBlurEnabled;
+    const bool hasReflRefr = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_TRANSPARENT);
+    const bool hasFogVolumes = !inputs.pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_ACID_FOG);
+    const bool dryDirectFinal =
+        fuseInterleave && !hasReflRefr && !hasFogVolumes && !inputs.glassBlurEnabled;
+
     inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
+    const uint32_t adapterPush = (!inputs.filterEnabled && dryDirectFinal) ? 1u : 0u;
     RecordDispatch(pCommandList, adapterPipeline,
                    { target.adapterSet, target.uniformSet, giComposeSet, waterCausticsSet },
-                   groupsX, groupsY, 1);
+                   groupsX, groupsY, 1, &adapterPush);
 
     if (inputs.filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, waterCausticsSet, inputs.timerSink);
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, waterCausticsSet,
+                            inputs.timerSink, dryDirectFinal);
     }
     else
     {
@@ -2892,7 +2912,6 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
         inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
     }
 
-    const bool fuseInterleave = !inputs.sssBlurEnabled && !inputs.glassBlurEnabled;
     if (!fuseInterleave)
     {
         if (EnsureInterleavePipeline())
@@ -2909,9 +2928,26 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
 
     RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY, fuseInterleave);
 
-    const uint32_t checkerboardPush = fuseInterleave ? 1u : 0u;
-    RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
-                   groupsX, groupsY, 1, &checkerboardPush);
+    if (dryDirectFinal)
+    {
+        if (!target.reactiveMaskCleared && target.splitReactiveTexture != nullptr)
+        {
+            pCommandList->setTextureState(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            pCommandList->clearTextureFloat(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+            pCommandList->setTextureState(
+                target.splitReactiveTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            target.reactiveMaskCleared = true;
+        }
+    }
+    else
+    {
+        target.reactiveMaskCleared = false;
+        const uint32_t checkerboardPush = fuseInterleave ? 1u : 0u;
+        RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
+                       groupsX, groupsY, 1, &checkerboardPush);
+    }
     inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
 
     if (inputs.pfnRasterOverlay)
@@ -3033,13 +3069,16 @@ void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                                             Target &target,
                                             const ComposeDispatchDims &dims,
                                             nvrhi::IBindingSet *pGiComposeSet,
-                                            nvrhi::IBindingSet *pWaterCausticsSet)
+                                            nvrhi::IBindingSet *pWaterCausticsSet,
+                                            bool writeDirectFinal)
 {
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
+        const uint32_t atrousPush =
+            (writeDirectFinal && i == COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1u) ? 1u : 0u;
         RecordDispatch(pCommandList, atrousPipelines[i],
                        { target.atrousSet, target.uniformSet, pGiComposeSet, pWaterCausticsSet },
-                       dims.groupsX, dims.groupsY, 1);
+                       dims.groupsX, dims.groupsY, 1, &atrousPush);
 
         if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
         {
@@ -3057,7 +3096,8 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                                            const ComposeDispatchDims &dims,
                                            nvrhi::IBindingSet *pGiComposeSet,
                                            nvrhi::IBindingSet *pWaterCausticsSet,
-                                           const rhi::SubpassTimerSink &timerSink)
+                                           const rhi::SubpassTimerSink &timerSink,
+                                           bool writeDirectFinal)
 {
     RecordGradientDenoisePasses(pCommandList, target, dims);
 
@@ -3085,7 +3125,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet);
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet, pWaterCausticsSet, writeDirectFinal);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,
@@ -3370,6 +3410,7 @@ void RhiRtComposePass::ReleaseFramebufferTarget(Target &target)
         texture = nullptr;
     }
     target.splitReactiveTexture = nullptr;
+    target.reactiveMaskCleared = false;
 
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;

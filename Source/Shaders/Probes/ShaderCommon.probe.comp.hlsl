@@ -394,13 +394,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufDiffAccumColor_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufDiffAccumColor_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsSpec  rg32f
+    // framebufQ2HistMomentsSpec  rg16f
     framebufQ2HistMomentsSpec[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsSpec[pix].x);
     v += float(framebufQ2HistMomentsSpec_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistMomentsSpec_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsSpec_Prev  rg32f
+    // framebufQ2HistMomentsSpec_Prev  rg16f
     framebufQ2HistMomentsSpec_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsSpec_Prev[pix].x);
     v += float(framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(pix, 0)).x);
@@ -754,13 +754,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2HistColorHF_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistColorHF_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsHF  rgba32f
+    // framebufQ2HistMomentsHF  rgba16f
     framebufQ2HistMomentsHF[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsHF[pix].x);
     v += float(framebufQ2HistMomentsHF_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistMomentsHF_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsHF_Prev  rgba32f
+    // framebufQ2HistMomentsHF_Prev  rgba16f
     framebufQ2HistMomentsHF_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsHF_Prev[pix].x);
     v += float(framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(pix, 0)).x);
