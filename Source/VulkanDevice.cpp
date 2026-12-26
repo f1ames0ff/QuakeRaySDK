@@ -57,6 +57,8 @@ using namespace qray;
 namespace
 {
 
+std::atomic<uint32_t> g_lastCulledDynamicGeomCount{ 0u };
+
 // Calibrated SDK Native SDR lighting budget constants (applied only when tonemapType == QR_TONEMAP_MODE_SDR).
 constexpr float kSdrLightGain = 22.0f;
 constexpr float kSdrFalloffCoreSq = 0.90f;
@@ -1336,6 +1338,10 @@ VkCommandBuffer VulkanDevice::BeginFrame(const QrStartFrameInfo &startInfo)
 
     rasterizedDataCollector->Clear(frameIndex);
     decalManager->PrepareForFrame(frameIndex);
+    if (rhiAccelStructs != nullptr)
+    {
+        rhiAccelStructs->ResetCulledDynamicGeomCount();
+    }
     scene->PrepareForFrame(cmd, frameIndex);
 
     const Clock::time_point beginEnd = Clock::now();
@@ -4347,22 +4353,41 @@ bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &upload
 }
 
 void VulkanDevice::UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
-                                                 const float localMin[3],
-                                                 const float localMax[3],
-                                                 bool localInit,
+                                                 const DynamicGeometryBounds &bounds,
                                                  bool waterNormalsPreSmoothed)
 {
     using namespace std::string_literals;
 
-    Scene::DynamicUploadBounds dynamicBounds = {};
-    dynamicBounds.localInit = localInit;
-    std::memcpy(dynamicBounds.localMin, localMin, sizeof(dynamicBounds.localMin));
-    std::memcpy(dynamicBounds.localMax, localMax, sizeof(dynamicBounds.localMax));
-
     const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
-    if (VertexCollector::ShouldTrackLocalBounds(geomFlags) && info.vertexCount != 0u)
+    if (bounds.worldBoundsValid && rhiAccelStructs != nullptr &&
+        !rhiAccelStructs->ShouldKeepDynamicWorldAabb(geomFlags, bounds.worldMin, bounds.worldMax))
     {
-        dynamicBounds.localDirtyBounds = rhi::ComputeDynamicDirtyLocalBounds(info.pVertices, info.vertexCount);
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+        if (scene->DoesUniqueIDExist(info.uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(info.uniqueID))
+            {
+                return;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(info.uniqueID) + " already exists");
+        }
+        scene->TryRecordCulledDynamicUniqueID(info.uniqueID);
+        rhiAccelStructs->IncrementCulledDynamicGeomCount();
+        return;
+    }
+
+    Scene::DynamicUploadBounds dynamicBounds = {};
+    dynamicBounds.localInit = bounds.worldBoundsValid;
+    std::memcpy(dynamicBounds.localMin, bounds.worldMin, sizeof(dynamicBounds.localMin));
+    std::memcpy(dynamicBounds.localMax, bounds.worldMax, sizeof(dynamicBounds.localMax));
+
+    if (VertexCollector::ShouldTrackLocalBounds(geomFlags) && bounds.localInitialized)
+    {
+        rhi::DynamicDirtyLocalBounds &dirty = dynamicBounds.localDirtyBounds;
+        std::memcpy(dirty.min, bounds.rawMin, sizeof(dirty.min));
+        std::memcpy(dirty.max, bounds.rawMax, sizeof(dirty.max));
+        std::memcpy(dirty.centroid, bounds.centroid, sizeof(dirty.centroid));
+        dirty.valid = true;
     }
 
     const std::array<MaterialTextures, 3> layerMaterials =
@@ -4448,10 +4473,19 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 
     const bool traceBounds = uploadLockTracing.load(std::memory_order_relaxed);
     const auto boundsStart = traceBounds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool isDynamic = (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC);
+    DynamicGeometryBounds dynBounds = {};
     bool  localInit = false;
     float localMin[3] = {};
     float localMax[3] = {};
-    AccumulateGeometryBounds(*uploadInfo, localInit, localMin, localMax);
+    if (isDynamic)
+    {
+        dynBounds = ComputeDynamicGeometryBounds(*uploadInfo);
+    }
+    else
+    {
+        AccumulateGeometryBounds(*uploadInfo, localInit, localMin, localMax);
+    }
     if (traceBounds)
     {
         const uint64_t boundsNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4460,10 +4494,9 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     }
 
     const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
-
-    if (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    if (isDynamic)
     {
-        UploadDynamicGeometryPrepared(*uploadInfo, localMin, localMax, localInit, waterNormalsPreSmoothed);
+        UploadDynamicGeometryPrepared(*uploadInfo, dynBounds, waterNormalsPreSmoothed);
         return;
     }
 
@@ -5193,8 +5226,13 @@ void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiag
         outDiagnostics.activeStaticChunkCount = rhiAccelStructs->GetActiveStaticChunkCount();
         outDiagnostics.culledStaticChunkCount = rhiAccelStructs->GetCulledStaticChunkCount();
         outDiagnostics.culledInstancedDrawCount = rhiAccelStructs->GetCulledInstancedDrawCount();
+        g_lastCulledDynamicGeomCount.store(rhiAccelStructs->GetCulledDynamicGeomCount(), std::memory_order_relaxed);
         const VisibilityChunkSnapshot snap = rhiAccelStructs->GetVisibilityChunkSnapshot();
         snap.activeMask.ToUint32Words(outDiagnostics.activeChunkMaskWords);
+    }
+    else
+    {
+        g_lastCulledDynamicGeomCount.store(0u, std::memory_order_relaxed);
     }
     if (scene != nullptr && scene->GetLightManager() != nullptr)
     {
@@ -5207,6 +5245,11 @@ void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiag
     }
     outDiagnostics.uploadedSmokePuffCount = lastUploadedSmokePuffCount;
     outDiagnostics.lastGpuChunkVisMaskWord0 = lastGpuChunkVisMask[0];
+}
+
+uint32_t VulkanDevice::GetLastCulledDynamicGeomCount() noexcept
+{
+    return g_lastCulledDynamicGeomCount.load(std::memory_order_relaxed);
 }
 
 void VulkanDevice::GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount)

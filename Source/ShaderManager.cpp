@@ -28,22 +28,6 @@ using namespace qray;
 
 namespace
 {
-    struct ShaderDefinition
-    {
-        const char *name = nullptr;
-        const char *filename = nullptr;
-        VkShaderStageFlagBits stage = VK_SHADER_STAGE_ALL;
-    };
-
-    ShaderDefinition G_SHADERS[] =
-    {
-        {"CLuminanceHistogram",     "CmLuminanceHistogram.comp.spv"        },
-        {"CLuminanceAvg",           "CmLuminanceAvg.comp.spv"              },
-        {"CVertexPreprocess",       "CmVertexPreprocess.comp.spv"          },
-        {"VertDecal",               "RsDecal.vert.spv"                     },
-        {"FragDecal",               "RsDecal.frag.spv"                     },
-    };
-
     struct ShaderExtension
     {
         const char *suffix;
@@ -89,32 +73,11 @@ void ShaderManager::ReloadShaders()
 
 void ShaderManager::LoadShaderModules()
 {
-    for (ShaderDefinition &shader : G_SHADERS)
-    {
-        assert(shader.filename != nullptr);
-        assert(shader.name != nullptr);
-
-        if (shader.stage == VK_SHADER_STAGE_ALL)
-        {
-            shader.stage = GetStageByExtension(shader.filename);
-        }
-
-        const std::string path = shaderFolderPath + shader.filename;
-        const VkShaderModule shaderModule = LoadModule(path.c_str());
-
-        SET_DEBUG_NAME(device, shaderModule, VK_OBJECT_TYPE_SHADER_MODULE, shader.name);
-
-        modules[shader.name] = { shaderModule, shader.stage };
-    }
+    // Raw VkShaderModule loading is retired: all active NVRHI passes load SPIR-V directly.
 }
 
 void ShaderManager::UnloadShaderModules()
 {
-    for (auto &entry : modules)
-    {
-        vkDestroyShaderModule(device, entry.second.vkModule, nullptr);
-    }
-
     modules.clear();
 }
 

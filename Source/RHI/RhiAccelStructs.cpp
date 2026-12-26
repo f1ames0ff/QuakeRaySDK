@@ -1019,7 +1019,10 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         geometryStagingBuffer[i] = std::move(geometryStaging[i]);
     }
 
-    staticGeneration = pAsManager->GetStaticGeneration();
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        staticGeneration = pAsManager->GetStaticGeneration();
+    }
     staticMovableRevision = pAsManager->GetStaticMovableRevision();
     instancedGeneration = pAsManager->GetInstancedGeneration();
 
@@ -1220,8 +1223,11 @@ void RhiAccelStructs::RetireStaticSet()
         frameContext->Retire(std::move(visibilityProbeChunkSet));
     }
     visibilityProbeChunkKey = nullptr;
-    visibilityChunkGraph.Reset();
-    lastVisibilityStaticGeneration = UINT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        visibilityChunkGraph.Reset();
+        lastVisibilityStaticGeneration = UINT32_MAX;
+    }
     gpuFeedbackSlotStaticGeneration.fill(UINT32_MAX);
     prevDirtyDynamicAabbs.clear();
     for (VertexDataCopies &copies : vertexDataCopies)
@@ -2003,7 +2009,10 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     const uint32_t generation = asManager->GetStaticGeneration();
     if (generation != staticGeneration)
     {
-        staticGeneration = generation;
+        {
+            std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+            staticGeneration = generation;
+        }
         RetireStaticSet();
         staticBuilt = false;
         staticGeometryCount = 0;
@@ -2377,13 +2386,19 @@ bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandLi
     }
 
     std::vector<uint32_t> geomChunkIds;
-    visibilityChunkGraph.Build(staticGeneration, chunkInputs, opaqueOccluderTris, geomChunkIds);
-    if (!visibilityChunkGraph.IsCullingActive())
+    bool cullingActive = false;
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        visibilityChunkGraph.Build(staticGeneration, chunkInputs, opaqueOccluderTris, geomChunkIds);
+        cullingActive = visibilityChunkGraph.IsCullingActive();
+    }
+    if (!cullingActive)
     {
         return true;
     }
     if (!UploadChunkAabbBuffer(pCommandList))
     {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
         visibilityChunkGraph.Reset();
         return true;
     }
@@ -2412,11 +2427,14 @@ bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandLi
     }
     candidates = std::move(remaining);
 
-    if (hasLastVisibilityCamera)
     {
-        visibilityChunkGraph.UpdateFrameVisibility(
-            lastCameraPos, lastFrustum, nullptr, false, prevDirtyDynamicAabbs, lastVisibilityFrameId);
-        lastVisibilityStaticGeneration = staticGeneration;
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        if (hasLastVisibilityCamera)
+        {
+            visibilityChunkGraph.UpdateFrameVisibility(
+                lastCameraPos, lastFrustum, nullptr, false, prevDirtyDynamicAabbs, lastVisibilityFrameId);
+            lastVisibilityStaticGeneration = staticGeneration;
+        }
     }
     return true;
 }
@@ -5998,14 +6016,20 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
         return;
     }
 
-    lastCameraPos[0] = cameraPos[0];
-    lastCameraPos[1] = cameraPos[1];
-    lastCameraPos[2] = cameraPos[2];
-    lastFrustum = FrustumPlanes::ExtractFrustumPlanes(viewProjColMajor);
-    lastVisibilityFrameId = frameId;
-    hasLastVisibilityCamera = true;
+    const FrustumPlanes frameFrustum = FrustumPlanes::ExtractFrustumPlanes(viewProjColMajor);
+    bool cullingActive = false;
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        lastCameraPos[0] = cameraPos[0];
+        lastCameraPos[1] = cameraPos[1];
+        lastCameraPos[2] = cameraPos[2];
+        lastFrustum = frameFrustum;
+        lastVisibilityFrameId = frameId;
+        hasLastVisibilityCamera = true;
+        cullingActive = visibilityChunkGraph.IsCullingActive();
+    }
 
-    if (!visibilityChunkGraph.IsCullingActive())
+    if (!cullingActive)
     {
         return;
     }
@@ -6040,11 +6064,14 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
     const bool slotMatchesStatic =
         (frameIndex < MAX_FRAMES_IN_FLIGHT) &&
         (gpuFeedbackSlotStaticGeneration[frameIndex] == staticGeneration);
-    const bool useGpuFeedback =
-        hasValidGpuFeedback && slotMatchesStatic && (lastVisibilityStaticGeneration == staticGeneration);
-    visibilityChunkGraph.UpdateFrameVisibility(
-        lastCameraPos, lastFrustum, gpuVisWords, useGpuFeedback, frameMoverAabbs, frameId);
-    lastVisibilityStaticGeneration = staticGeneration;
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        const bool useGpuFeedback =
+            hasValidGpuFeedback && slotMatchesStatic && (lastVisibilityStaticGeneration == staticGeneration);
+        visibilityChunkGraph.UpdateFrameVisibility(
+            lastCameraPos, lastFrustum, gpuVisWords, useGpuFeedback, frameMoverAabbs, frameId);
+        lastVisibilityStaticGeneration = staticGeneration;
+    }
 }
 
 VisibilityChunkSnapshot RhiAccelStructs::GetVisibilityChunkSnapshot() const
@@ -6078,6 +6105,61 @@ uint32_t RhiAccelStructs::GetCulledStaticChunkCount() const
 uint32_t RhiAccelStructs::GetCulledInstancedDrawCount() const
 {
     return frameCulledInstancedDrawCount;
+}
+
+uint32_t RhiAccelStructs::GetCulledDynamicGeomCount() const noexcept
+{
+    return frameCulledDynamicGeomCount.load(std::memory_order_relaxed);
+}
+
+void RhiAccelStructs::ResetCulledDynamicGeomCount() noexcept
+{
+    frameCulledDynamicGeomCount.store(0u, std::memory_order_relaxed);
+}
+
+void RhiAccelStructs::IncrementCulledDynamicGeomCount() noexcept
+{
+    frameCulledDynamicGeomCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool RhiAccelStructs::ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
+                                                 const float worldMin[3],
+                                                 const float worldMax[3]) const
+{
+    if (worldMin == nullptr || worldMax == nullptr ||
+        IsFirstPersonFilter(filterFlags) ||
+        (filterFlags & VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0u)
+    {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+    if (!visibilityChunkGraph.IsCullingActive() ||
+        !hasLastVisibilityCamera ||
+        lastVisibilityStaticGeneration != staticGeneration)
+    {
+        return true;
+    }
+    if (PointToAabbDistanceSq(lastCameraPos, worldMin, worldMax) <= kInstancedNearKeepDistSq ||
+        lastFrustum.IntersectsAabb(worldMin, worldMax, kFrustumDrawPadMeters))
+    {
+        return true;
+    }
+
+    const VisibilityChunkSnapshot snap = visibilityChunkGraph.GetSnapshot();
+    if (snap.chunks == nullptr)
+    {
+        return true;
+    }
+    for (uint32_t c = 0u; c < snap.chunkCount; ++c)
+    {
+        if (snap.activeMask.Test(c) &&
+            AabbsOverlap(worldMin, worldMax, snap.chunks[c].aabbMin, snap.chunks[c].aabbMax))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool CreateVisibilityProbeLayoutsImpl(nvrhi::IDevice *device,
