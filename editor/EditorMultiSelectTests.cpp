@@ -20167,6 +20167,62 @@ bool TestChromePassThroughOnlyForAuthoredGlossSignals()
     return ok;
 }
 
+bool TestConfigureEntityEffectsWatchPathsLoadsAndClears()
+{
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() / "qray_entity_fx_watch_paths_test";
+    struct TempCleanupGuard
+    {
+        const std::filesystem::path &root;
+        ~TempCleanupGuard()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } guard{ tempRoot };
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+
+    const auto makeDoc = [](const char *name, const char *match) {
+        qray::fx::EntityEffectsDocument doc;
+        qray::fx::EffectBinding binding;
+        binding.name = name;
+        binding.matchType = qray::fx::EffectMatchType::Classname;
+        binding.match = match;
+        binding.enabled = true;
+        binding.slots.push_back(
+            qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles));
+        doc.bindings.push_back(std::move(binding));
+        return doc;
+    };
+
+    const std::filesystem::path basePath = tempRoot / "base_effects.yaml";
+    const std::filesystem::path activePath = tempRoot / "active_effects.yaml";
+    {
+        std::ofstream baseFile(basePath, std::ios::binary);
+        baseFile << qray::fx::FormatEntityEffectsYaml(makeDoc("rocket_base", "rocket"));
+        std::ofstream activeFile(activePath, std::ios::binary);
+        activeFile << qray::fx::FormatEntityEffectsYaml(makeDoc("grenade_override", "grenade"));
+    }
+
+    EditorSceneRuntime rt;
+    rt.ConfigureEntityEffectsWatchPaths(activePath.string(), basePath.string());
+    const bool loadedOk =
+        Check(rt.entityEffectsRuntime.Document().bindings.size() == 2u &&
+                  rt.entityEffectsRuntime.HasActiveBindings(),
+              "ConfigureEntityEffectsWatchPaths must load and merge base/active YAML immediately");
+
+    rt.ConfigureEntityEffectsWatchPaths("", "");
+    const bool clearedOk =
+        Check(rt.entityEffectsRuntime.Document().bindings.empty() &&
+                  !rt.entityEffectsRuntime.HasActiveBindings(),
+              "ConfigureEntityEffectsWatchPaths with empty paths must clear loaded bindings");
+
+    return loadedOk && clearedOk;
+}
+
 using TestFn = bool (*)();
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
@@ -20298,6 +20354,7 @@ constexpr TestFn kTests[] = {
     TestLiquidsSettingsAndCameraMedia,
     TestUnifiedEffectsVfxModeTabsAndRouting,
     TestEntityFxPreviewCoordinateBinding,
+    TestConfigureEntityEffectsWatchPathsLoadsAndClears,
 };
 
 } // namespace
