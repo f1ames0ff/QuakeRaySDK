@@ -60,7 +60,6 @@ qray::Scene::~Scene()
 void qray::Scene::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex)
 {
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
-    culledDynamicUniqueIDs.ResetForNextGeneration();
     {
         const float maxF = std::numeric_limits<float>::max();
         std::lock_guard<std::mutex> lock(aabbMutex);
@@ -254,7 +253,16 @@ bool qray::Scene::TryReserveDynamicUpload(
 
     const rhi::DynamicDirtyLocalBounds *pDirty =
         bounds.localDirtyBounds.valid ? &bounds.localDirtyBounds : nullptr;
-    if (!asManager->TryReserveDynamicGeometry(frameIndex, uploadInfo, pDirty, outReservation))
+    VertexCollector::GeometryBounds worldBounds = {};
+    if (bounds.localInit)
+    {
+        std::memcpy(worldBounds.aabbMin, bounds.localMin, sizeof(worldBounds.aabbMin));
+        std::memcpy(worldBounds.aabbMax, bounds.localMax, sizeof(worldBounds.aabbMax));
+        worldBounds.valid = true;
+    }
+    if (!asManager->TryReserveDynamicGeometry(
+            frameIndex, uploadInfo, pDirty, outReservation,
+            bounds.localInit ? &worldBounds : nullptr))
     {
         return false;
     }
@@ -591,7 +599,6 @@ void qray::Scene::StartNewStatic()
 
     staticUniqueIDToSimpleIndex.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
-    culledDynamicUniqueIDs.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
     pendingStaticLiquids.clear();
     pendingStaticLiquidFrameIndices.clear();
@@ -614,25 +621,12 @@ bool qray::Scene::DoesUniqueIDExist(uint64_t uniqueID) const
     return
         staticUniqueIDToSimpleIndex.find(uniqueID) != staticUniqueIDToSimpleIndex.end() ||
         pendingStaticLiquidUniqueIDs.find(uniqueID) != pendingStaticLiquidUniqueIDs.end() ||
-        dynamicUniqueIDToSimpleIndex.Contains(uniqueID) ||
-        culledDynamicUniqueIDs.Contains(uniqueID);
+        dynamicUniqueIDToSimpleIndex.Contains(uniqueID);
 }
 
 bool qray::Scene::DoesDynamicUniqueIDExist(uint64_t uniqueID) const
 {
-    return dynamicUniqueIDToSimpleIndex.Contains(uniqueID) ||
-           culledDynamicUniqueIDs.Contains(uniqueID);
-}
-
-bool qray::Scene::TryRecordCulledDynamicUniqueID(uint64_t uniqueID)
-{
-    if (isRecordingStatic)
-    {
-        throw QrException(QR_WRONG_FUNCTION_CALL,
-                          "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
-    }
-    bool insertedNew = false;
-    return culledDynamicUniqueIDs.TryInsertOrAssign(uniqueID, UINT32_MAX, &insertedNew);
+    return dynamicUniqueIDToSimpleIndex.Contains(uniqueID);
 }
 
 bool qray::Scene::TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const

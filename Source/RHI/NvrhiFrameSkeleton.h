@@ -753,6 +753,7 @@ private:
     std::string screenshotPath;
     nvrhi::StagingTextureHandle screenshotStaging;
     bool screenshotPending = false;
+    std::vector<RasterizedDataCollector::DrawInfo> filteredWorldDrawsScratch;
     float lastHdrPaperWhiteNits = 200.0f;
 
     struct ReadbackSlot

@@ -2957,6 +2957,13 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
         {
             RequireImageUnorderedAccess(pCommandList, target, RASTER_OVERLAY_HANDOFF_IMAGES[i]);
         }
+        const uint32_t glassFilterSlot = FindComposeImage(FB_IMAGE_INDEX_Q2_GLASS_FILTER);
+        if (glassFilterSlot != COMPOSE_IMAGE_NONE)
+        {
+            pCommandList->setTextureState(target.engineTextures[glassFilterSlot], nvrhi::AllSubresources,
+                                          nvrhi::ResourceStates::ShaderResource);
+        }
+        pCommandList->commitBarriers();
 
         inputs.pfnRasterOverlay(pCommandList);
         inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OVERLAY);

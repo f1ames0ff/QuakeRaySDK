@@ -1016,6 +1016,16 @@ void VisibilityChunkGraph::RefreshDirtyMoverChunks(
     const std::vector<std::array<float, 6>> &dirtyMoverAabbs,
     std::vector<uint8_t> &refreshed) noexcept
 {
+    const uint32_t count = static_cast<uint32_t>(chunks.size());
+    VisibilityMask512 liveMask = activeMask;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        if (refreshed[i] != 0u || holdFrames[i] > 0u)
+        {
+            liveMask.Set(i);
+        }
+    }
+
     const float wakeDistSq = kDirtyMoverWakeRadius * kDirtyMoverWakeRadius;
     VisibilityMask512 wakeMask;
     for (const auto &box : dirtyMoverAabbs)
@@ -1026,15 +1036,19 @@ void VisibilityChunkGraph::RefreshDirtyMoverChunks(
         {
             continue;
         }
-        for (uint32_t c = 0u; c < static_cast<uint32_t>(chunks.size()); ++c)
+        for (uint32_t c = 0u; c < count; ++c)
         {
+            if (!connectivity[c].Intersects(liveMask))
+            {
+                continue;
+            }
             if (AabbToAabbDistSq(chunks[c].aabbMin, chunks[c].aabbMax, bMin, bMax) <= wakeDistSq)
             {
                 wakeMask.OrWith(connectivity[c]);
             }
         }
     }
-    for (uint32_t c = 0u; c < static_cast<uint32_t>(chunks.size()); ++c)
+    for (uint32_t c = 0u; c < count; ++c)
     {
         if (wakeMask.Test(c))
         {

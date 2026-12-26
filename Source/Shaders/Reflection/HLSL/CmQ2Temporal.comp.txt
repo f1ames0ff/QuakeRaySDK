@@ -291,7 +291,7 @@ image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 250: storage class
 UniformConstant
 === descriptor set 0 binding 37
-image:2D:0:0:0:2:Rg32f
+image:2D:0:0:0:2:Rg16f
 === descriptor set 0 binding 37: storage class
 UniformConstant
 === descriptor set 0 binding 91
@@ -303,7 +303,7 @@ image:2D:0:0:0:2:Rg16f
 === descriptor set 0 binding 93: storage class
 UniformConstant
 === descriptor set 0 binding 97
-image:2D:0:0:0:2:Rgba32f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 97: storage class
 UniformConstant
 === descriptor set 0 binding 99

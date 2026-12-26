@@ -169,11 +169,13 @@ public:
                          std::span<const MaterialTextures, 3> materials,
                          bool waterNormalsPreSmoothed = false);
     static bool ShouldTrackLocalBounds(VertexCollectorFilterTypeFlags geomFlags) noexcept;
+    struct GeometryBounds;
     bool TryReserveDynamicGeometry(
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,
         const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-        DynamicGeometryReservation &outReservation);
+        DynamicGeometryReservation &outReservation,
+        const GeometryBounds *precomputedWorldBounds = nullptr);
     void PopulateDynamicGeometry(
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,

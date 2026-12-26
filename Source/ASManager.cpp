@@ -397,12 +397,13 @@ bool ASManager::TryReserveDynamicGeometry(
     uint32_t frameIndex,
     const QrGeometryUploadInfo &info,
     const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-    DynamicGeometryReservation &outReservation)
+    DynamicGeometryReservation &outReservation,
+    const VertexCollector::GeometryBounds *precomputedWorldBounds)
 {
     if (frameIndex < MAX_FRAMES_IN_FLIGHT && info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
         return collectorDynamic[frameIndex]->TryReserveDynamicGeometry(
-            frameIndex, info, precomputedBounds, outReservation);
+            frameIndex, info, precomputedBounds, outReservation, precomputedWorldBounds);
     }
 
     assert(0);

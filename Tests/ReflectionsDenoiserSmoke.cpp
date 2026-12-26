@@ -145,7 +145,9 @@ constexpr std::array<FbEntry, 29> kReprojectBindings = {{
     { FB_IMAGE_INDEX_Q2_CLUSTER_PREV, false },
 }};
 
-constexpr std::array<FbEntry, 24> kAdapterBindings = {{
+constexpr std::array<FbEntry, 26> kAdapterBindings = {{
+    { FB_IMAGE_INDEX_FINAL, true },
+    { FB_IMAGE_INDEX_SCREEN_EMISSION, true },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_C_O_C_G, true },
     { FB_IMAGE_INDEX_Q2_COLOR_H_F, true },
@@ -252,7 +254,9 @@ constexpr std::array<FbEntry, 8> kAtrousLfBindings = {{
     { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
 }};
 
-constexpr std::array<FbEntry, 29> kAtrousBindings = {{
+constexpr std::array<FbEntry, 31> kAtrousBindings = {{
+    { FB_IMAGE_INDEX_FINAL, true },
+    { FB_IMAGE_INDEX_SCREEN_EMISSION, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, true },
@@ -1325,9 +1329,9 @@ PassBundle SynthHarness::BuildPass(const std::string &spvPath, std::span<const F
     pdesc.CS = shader;
     pdesc.addBindingLayout(out.fbLayout);
     pdesc.addBindingLayout(guLayout);
-    if (withPush) pdesc.addBindingLayout(pushLayout);
     if (extraSet2 != nullptr) pdesc.addBindingLayout(extraSet2);
     if (extraSet3 != nullptr) pdesc.addBindingLayout(extraSet3);
+    if (withPush) pdesc.addBindingLayout(pushLayout);
     out.pipeline = device->createComputePipeline(pdesc);
     Require(out.pipeline != nullptr, "create pipeline " + spvPath);
     return out;
@@ -1449,14 +1453,14 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     synthGbuffer = BuildPass(spv("SynthGbuffer.comp.spv"), kGbufferBindings, false, testGbufLayout, nullptr);
     synthShade = BuildPass(spv("SynthShade.comp.spv"), kShadeBindings, false, testShadeLayout, nullptr);
     gradReproj = BuildPass(spv("CmQ2GradientReproject.comp.spv"), kReprojectBindings, false, nullptr, nullptr);
-    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, giDummyLayout, nullptr, waterCausticsDummyLayout);
+    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, true, giDummyLayout, nullptr, waterCausticsDummyLayout);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
     temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
-        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, giDummyLayout, &i, waterCausticsDummyLayout);
+        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, true, giDummyLayout, &i, waterCausticsDummyLayout);
     }
     prepareFinal = BuildPrepareFinalPass(spv("CmPrepareFinal.comp.spv"));
 }
@@ -1522,9 +1526,10 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
         { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
         { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
     };
+    const uint32_t zeroPush = 0u;
     for (uint32_t iter = 0; iter < 4; iter++)
     {
-        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
+        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);
         if (iter < 3u)
         {
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
@@ -1583,7 +1588,8 @@ void SynthHarness::RunFrame(const FrameConfig &cfg) const
         DispatchBundle(cmd, gradReproj, nullptr, gradGroups, gradGroups, nullptr);
     }
     DispatchBundle(cmd, synthShade, testShadeSet, fullGroups, fullGroups, nullptr);
-    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
+    const uint32_t zeroPush = 0u;
+    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);
 
     if (cfg.fltEnable >= 0.5f)
     {

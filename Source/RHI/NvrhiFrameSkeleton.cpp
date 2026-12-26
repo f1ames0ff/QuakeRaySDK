@@ -2851,11 +2851,30 @@ void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverla
         gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
     rasterOverlayPass->SetOccluderDepthTexture(frameIndex, GetPrimaryOccluderDepth(frameIndex));
 
+    const RasterizedDataCollector::DrawInfo *worldDraws = sky.worldDraws;
+    uint32_t worldDrawCount = sky.worldDrawCount;
+    if (!hasLegacySmoke && sky.worldDraws != nullptr && sky.worldDrawCount > 0u)
+    {
+        filteredWorldDrawsScratch.clear();
+        filteredWorldDrawsScratch.reserve(sky.worldDrawCount);
+        for (uint32_t i = 0; i < sky.worldDrawCount; ++i)
+        {
+            const RasterizedDataCollector::DrawInfo &draw = sky.worldDraws[i];
+            if ((draw.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
+            {
+                continue;
+            }
+            filteredWorldDrawsScratch.push_back(draw);
+        }
+        worldDraws = filteredWorldDrawsScratch.empty() ? nullptr : filteredWorldDrawsScratch.data();
+        worldDrawCount = static_cast<uint32_t>(filteredWorldDrawsScratch.size());
+    }
+
     rasterOverlayPass->Render(
         pOverlayList, frameIndex, sky.framebuffers,
         sky.width, sky.height, sky.jitter,
         worldUniformBuffer.Get(),
-        sky.worldDraws, sky.worldDrawCount,
+        worldDraws, worldDrawCount,
         sky.view, sky.projection, sky.applyVertexColorGamma,
         hasLegacySmoke ? sky.smokeDraws : nullptr,
         hasLegacySmoke ? sky.smokeDrawCount : 0u,
@@ -6613,7 +6632,8 @@ bool NvrhiFrameSkeleton::HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrame
 }
 
 static bool HasVisibleWorldDraws(const RasterizedDataCollector::DrawInfo *pDraws,
-                                 uint32_t drawCount)
+                                 uint32_t drawCount,
+                                 bool skipVolumetricSmoke)
 {
     if (pDraws == nullptr || drawCount == 0)
     {
@@ -6624,7 +6644,8 @@ static bool HasVisibleWorldDraws(const RasterizedDataCollector::DrawInfo *pDraws
     {
         const RasterizedDataCollector::DrawInfo &draw = pDraws[i];
         if ((draw.vertexCount == 0 && draw.indexCount == 0) ||
-            (draw.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+            (draw.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0 ||
+            (skipVolumetricSmoke && (draw.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0))
         {
             continue;
         }
@@ -6640,11 +6661,12 @@ bool NvrhiFrameSkeleton::HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, boo
     {
         return true;
     }
-    if (HasVisibleWorldDraws(sky.worldDraws, sky.worldDrawCount))
+    const bool hasParticles = sky.particleDraws != nullptr && sky.particleDrawCount > 0;
+    if (HasVisibleWorldDraws(sky.worldDraws, sky.worldDrawCount, !hasLegacySmoke))
     {
         return true;
     }
-    if (sky.particleDraws != nullptr && sky.particleDrawCount > 0)
+    if (hasParticles)
     {
         return true;
     }

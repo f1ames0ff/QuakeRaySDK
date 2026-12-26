@@ -579,12 +579,17 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         hdr = applyVolumetrics( pix, hdr, invExposure, virtualdepth, isSky );
     }
 #if SHIPPING_HACK
-    float3 acidFog = texelFetchAcidFog(pix);
-    if( any( isnan( acidFog ) ) || any( isinf( acidFog ) ) )
+    const bool hasFogVolumes =
+        (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    if (hasFogVolumes)
     {
-        acidFog = (float3)0.0;
+        float3 acidFog = texelFetchAcidFog(pix);
+        if( any( isnan( acidFog ) ) || any( isinf( acidFog ) ) )
+        {
+            acidFog = (float3)0.0;
+        }
+        hdr += max( acidFog, (float3)0.0 ) * invExposure;
     }
-    hdr += max( acidFog, (float3)0.0 ) * invExposure;
 #endif
     if( needFog )
     {

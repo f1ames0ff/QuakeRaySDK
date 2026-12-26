@@ -3024,20 +3024,6 @@ qray::VisibilityMask512 qray::LightManager::ResolveCachedLightChunkMaskLocked(
     return mask;
 }
 
-bool qray::LightManager::ShouldCullLightByChunksLocked(const VisibilityChunkSnapshot &snapshot,
-                                                       const LightGridSource &source,
-                                                       uint32_t lightIndex,
-                                                       const ShLightEncoded *pEncodedLights)
-{
-    const bool isGlobal =
-        (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr &&
-         pEncodedLights[lightIndex].lightType == LIGHT_TYPE_DIRECTIONAL) ||
-        source.reach >= kGlobalLightReachMeters;
-    const VisibilityMask512 reachMask =
-        ResolveCachedLightChunkMaskLocked(snapshot, source, isGlobal);
-    return !isGlobal && !reachMask.Intersects(snapshot.activeMask);
-}
-
 namespace
 {
 

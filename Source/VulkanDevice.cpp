@@ -2412,7 +2412,12 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
                 break;
             }
         }
-        if (HasActiveGodRaysFeature(gu, drawInfo, *scene))
+        const bool hasVolumetricSmoke =
+            localSmokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC &&
+            (hasWaterSlimeVolumes ||
+             (rasterizedDataCollector != nullptr &&
+              !rasterizedDataCollector->GetVolumetricSmokePuffs().empty()));
+        if (hasVolumetricSmoke || HasActiveGodRaysFeature(gu, drawInfo, *scene))
         {
             featureFlags |= SCENE_FEATURE_HAS_GOD_RAYS;
         }
@@ -4359,22 +4364,6 @@ void VulkanDevice::UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &inf
     using namespace std::string_literals;
 
     const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
-    if (bounds.worldBoundsValid && rhiAccelStructs != nullptr &&
-        !rhiAccelStructs->ShouldKeepDynamicWorldAabb(geomFlags, bounds.worldMin, bounds.worldMax))
-    {
-        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
-        if (scene->DoesUniqueIDExist(info.uniqueID))
-        {
-            if (scene->DoesDynamicUniqueIDExist(info.uniqueID))
-            {
-                return;
-            }
-            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(info.uniqueID) + " already exists");
-        }
-        scene->TryRecordCulledDynamicUniqueID(info.uniqueID);
-        rhiAccelStructs->IncrementCulledDynamicGeomCount();
-        return;
-    }
 
     Scene::DynamicUploadBounds dynamicBounds = {};
     dynamicBounds.localInit = bounds.worldBoundsValid;

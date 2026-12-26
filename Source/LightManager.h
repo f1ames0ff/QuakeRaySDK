@@ -317,10 +317,6 @@ private:
     VisibilityMask512 ResolveCachedLightChunkMaskLocked(const VisibilityChunkSnapshot &snapshot,
                                                         const LightGridSource &source,
                                                         bool isGlobal);
-    bool ShouldCullLightByChunksLocked(const VisibilityChunkSnapshot &snapshot,
-                                       const LightGridSource &source,
-                                       uint32_t lightIndex,
-                                       const ShLightEncoded *pEncodedLights);
     uint32_t UpdateChunkAabbStagingLocked(uint32_t frameIndex,
                                           bool chunkCullActive,
                                           const VisibilityChunkSnapshot *pVisibilityChunks);

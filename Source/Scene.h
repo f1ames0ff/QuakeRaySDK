@@ -107,7 +107,6 @@ void FlushDeferredLightUploads();
 
     bool DoesUniqueIDExist(uint64_t uniqueID) const;
     bool DoesDynamicUniqueIDExist(uint64_t uniqueID) const;
-    bool TryRecordCulledDynamicUniqueID(uint64_t uniqueID);
 
     uint64_t GetBoundsScanSumNs() const;
     uint64_t GetBoundsScanCalls() const;
@@ -133,7 +132,6 @@ private:
     std::shared_ptr<GeomInfoManager> geomInfoMgr;
 
     FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
-    FlatUidTable<kDynamicUniqueIdTableCapacity> culledDynamicUniqueIDs;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;
     std::vector<QueuedStaticLiquidUpload> pendingStaticLiquids;
     std::vector<uint32_t> pendingStaticLiquidFrameIndices;

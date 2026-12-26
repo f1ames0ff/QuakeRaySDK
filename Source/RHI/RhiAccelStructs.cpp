@@ -370,7 +370,7 @@ nvrhi::rt::GeometryDesc MakeGeometryDesc(const VkAccelerationStructureGeometryKH
     // The engine stores the vertex count in maxVertex (VertexCollector.cpp:286); NVRHI turns its
     // vertexCount into maxVertex = count - 1 (vulkan-raytracing.cpp:118), the highest index the
     // data can reference.
-    triangles.vertexCount = srcTriangles.maxVertex;
+    triangles.vertexCount = (range.primitiveCount == 0u) ? 0u : srcTriangles.maxVertex;
 
     if (srcTriangles.indexType == VK_INDEX_TYPE_UINT32)
     {
@@ -2800,6 +2800,19 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
                 return;
             }
             BuildOrUpdateDynamicFilterBlas(pCommandList, frameIndex, filter, ctx);
+            const DynamicBlas *builtBlas = nullptr;
+            for (const DynamicBlas &candidate : dynamicBlas[frameIndex])
+            {
+                if (candidate.filter == filter && candidate.active)
+                {
+                    builtBlas = &candidate;
+                    break;
+                }
+            }
+            if (builtBlas == nullptr)
+            {
+                return;
+            }
             const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
             if (geomCount > 0u)
             {
@@ -2813,6 +2826,10 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
                     {
                         for (uint32_t g = 0u; g < scanCount; g++)
                         {
+                            if (g < builtBlas->keptMaskScratch.size() && builtBlas->keptMaskScratch[g] == 0u)
+                            {
+                                continue;
+                            }
                             AccumulateGeomFlags(stagingRecords[offset + g].flags, dynamicFeatures[frameIndex]);
                         }
                     }
@@ -2946,20 +2963,35 @@ uint32_t RhiAccelStructs::PopulateDynamicBlasGeometry(
     shape.clear();
     shape.reserve(geoms.size() * 5);
 
+    const std::vector<VertexCollector::GeometryBounds> &geomBounds =
+        ctx.collector.GetGeometryBounds(static_cast<VertexCollectorFilterTypeFlags>(blas.filter));
+    std::vector<uint8_t> &keptMask = blas.keptMaskScratch;
+    keptMask.assign(geoms.size(), 1u);
+
     uint32_t listPrimitives = 0;
     for (size_t i = 0; i < geoms.size(); i++)
     {
-        geometries.push_back(MakeGeometryDesc(geoms[i], ranges[i], ctx.vertexBufferAddress,
+        const bool culled =
+            (i < geomBounds.size() && geomBounds[i].valid &&
+             !ShouldKeepDynamicWorldAabb(blas.filter, geomBounds[i].aabbMin, geomBounds[i].aabbMax));
+        VkAccelerationStructureBuildRangeInfoKHR effectiveRange = ranges[i];
+        if (culled)
+        {
+            keptMask[i] = 0u;
+            IncrementCulledDynamicGeomCount();
+            effectiveRange.primitiveCount = 0u;
+        }
+        geometries.push_back(MakeGeometryDesc(geoms[i], effectiveRange, ctx.vertexBufferAddress,
                                               ctx.indexBufferAddress, ctx.transformsBufferAddress,
                                               ctx.transforms, ctx.copies.vertex.Get(), ctx.copies.index.Get()));
 
         const VkAccelerationStructureGeometryTrianglesDataKHR &triangles = geoms[i].geometry.triangles;
-        shape.push_back(ranges[i].primitiveCount);
-        shape.push_back(triangles.maxVertex);
+        shape.push_back(effectiveRange.primitiveCount);
+        shape.push_back(culled ? 0u : triangles.maxVertex);
         shape.push_back(triangles.vertexStride);
         shape.push_back(triangles.indexType == VK_INDEX_TYPE_UINT32 ? 1u : 0u);
         shape.push_back(triangles.transformData.deviceAddress != 0 ? 1u : 0u);
-        listPrimitives += ranges[i].primitiveCount;
+        listPrimitives += effectiveRange.primitiveCount;
     }
 
     std::vector<uint64_t> &buildId = blas.buildIdScratch;
@@ -2969,7 +3001,12 @@ uint32_t RhiAccelStructs::PopulateDynamicBlasGeometry(
         buildId.reserve(geoms.size() * 12);
         for (size_t i = 0; i < geoms.size(); i++)
         {
-            AppendGeometryIdentity(buildId, geoms[i], ranges[i], ctx.vertexBufferAddress,
+            VkAccelerationStructureBuildRangeInfoKHR effectiveRange = ranges[i];
+            if (keptMask[i] == 0u)
+            {
+                effectiveRange.primitiveCount = 0u;
+            }
+            AppendGeometryIdentity(buildId, geoms[i], effectiveRange, ctx.vertexBufferAddress,
                                    ctx.indexBufferAddress, ctx.copies.vertex.Get(), ctx.copies.index.Get());
         }
     }
@@ -3026,6 +3063,10 @@ void RhiAccelStructs::RecordDynamicBlasBuiltStats(
     dynamicGeometryCount += uint32_t(blas.geometries.size());
     for (size_t i = 0; i < geoms.size(); i++)
     {
+        if (i < blas.keptMaskScratch.size() && blas.keptMaskScratch[i] == 0u)
+        {
+            continue;
+        }
         dynamicVertexCount += geoms[i].geometry.triangles.maxVertex;
         dynamicPrimitiveCount += ranges[i].primitiveCount;
     }
@@ -3053,9 +3094,14 @@ void RhiAccelStructs::BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pComma
         return;
     }
 
-    dynamicActiveFilterCount++;
     DynamicBlas *blas = FindOrCreateDynamicBlas(frameIndex, filter);
     const uint32_t listPrimitives = PopulateDynamicBlasGeometry(*blas, geoms, ranges, ctx);
+    if (listPrimitives == 0u)
+    {
+        return;
+    }
+
+    dynamicActiveFilterCount++;
 
     bool createdThisFrame = false;
     if (!EnsureDynamicBlasReady(*blas, blas->shapeScratch, listPrimitives, createdThisFrame))
@@ -5328,13 +5374,6 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
     // be crowded out by lower-priority geometry entries.
     KeepStrongestDynamicDirtyAabbs(dirtyDynamicAabbs, kMaxDirtyDynamicAabbs);
 
-    prevDirtyDynamicAabbs.clear();
-    prevDirtyDynamicAabbs.reserve(dirtyDynamicAabbs.size());
-    for (const DirtyDynamicAabb &a : dirtyDynamicAabbs)
-    {
-        prevDirtyDynamicAabbs.push_back({ a.min[0], a.min[1], a.min[2], a.max[0], a.max[1], a.max[2] });
-    }
-
     prevDynamicFrameAabbs.swap(currentAabbs);
 }
 
@@ -5953,11 +5992,11 @@ namespace
 {
 
 void CollectMoverAabbsForFilter(const VertexCollector *collector,
+                                const VertexCollector *prevCollector,
                                 const ShGeometryInstance *stagingRecords,
                                 uint32_t stagingCount,
                                 VertexCollectorFilterTypeFlags filter,
                                 bool isStaticMovable,
-                                const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevAabbs,
                                 std::vector<std::array<float, 6>> &outAabbs)
 {
     if (collector == nullptr || stagingRecords == nullptr ||
@@ -5974,14 +6013,23 @@ void CollectMoverAabbsForFilter(const VertexCollector *collector,
         return;
     }
 
-    const DirtyBoundsSource source = { collector, nullptr, nullptr };
+    const DirtyBoundsSource source = {
+        collector,
+        isStaticMovable ? nullptr : prevCollector,
+        nullptr
+    };
+    const DynamicDirtyKind kind =
+        isStaticMovable ? DynamicDirtyKind::BrushMover : DynamicDirtyKind::Dynamic;
     const uint32_t limit = std::min(geomCount, stagingCount - base);
     for (uint32_t g = 0u; g < limit; ++g)
     {
         const ShGeometryInstance &rec = stagingRecords[base + g];
         const bool hasPrevModel = isStaticMovable || (rec.prevBaseVertexIndex != UINT32_MAX);
-        const bool matrixMoved = hasPrevModel && ModelMatricesDiffer(rec.model, rec.prevModel);
-        if (isStaticMovable && !matrixMoved)
+        if (!hasPrevModel)
+        {
+            continue;
+        }
+        if (isStaticMovable && !ModelMatricesDiffer(rec.model, rec.prevModel))
         {
             continue;
         }
@@ -5991,11 +6039,15 @@ void CollectMoverAabbsForFilter(const VertexCollector *collector,
         {
             continue;
         }
-        RhiAccelStructs::DirtyDynamicAabb pose = {};
-        acc.PoseBounds(pose.min, pose.max);
-        if (isStaticMovable || matrixMoved ||
-            (!prevAabbs.empty() && !MatchesPreviousDynamicAabb(pose, prevAabbs)))
+        const DynamicDirtyMotion motion = acc.Motion(kind);
+        const bool moved =
+            motion.hasPrevPose &&
+            (motion.maxDisplacement >= kDynamicDirtyMoverMinDisplacement ||
+             ClassifyDynamicDirtyAabb(motion, false).emit);
+        if (moved)
         {
+            RhiAccelStructs::DirtyDynamicAabb pose = {};
+            acc.PoseBounds(pose.min, pose.max);
             outAabbs.push_back(
                 { pose.min[0], pose.min[1], pose.min[2], pose.max[0], pose.max[1], pose.max[2] });
         }
@@ -6034,7 +6086,7 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
         return;
     }
 
-    std::vector<std::array<float, 6>> frameMoverAabbs = prevDirtyDynamicAabbs;
+    std::vector<std::array<float, 6>> frameMoverAabbs;
     if (asManager != nullptr && frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
@@ -6044,19 +6096,21 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
             (geomInfoMgr != nullptr)
                 ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
                 : 0u;
+        const uint32_t prevFrameIndex = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
         const std::shared_ptr<VertexCollector> &dynCollector = asManager->GetDynamicCollector(frameIndex);
+        const std::shared_ptr<VertexCollector> &prevDynCollector = asManager->GetDynamicCollector(prevFrameIndex);
         const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
 
         for (auto pt : VertexCollectorFilterGroup_PassThrough)
         {
             for (auto pv : VertexCollectorFilterGroup_PrimaryVisibility)
             {
-                CollectMoverAabbsForFilter(dynCollector.get(), stagingRecords, stagingCount,
+                CollectMoverAabbsForFilter(dynCollector.get(), prevDynCollector.get(), stagingRecords, stagingCount,
                                            VertexCollectorFilterTypeFlagBits::CF_DYNAMIC | pt | pv,
-                                           false, prevDynamicFrameAabbs, frameMoverAabbs);
-                CollectMoverAabbsForFilter(staticCollector.get(), stagingRecords, stagingCount,
+                                           false, frameMoverAabbs);
+                CollectMoverAabbsForFilter(staticCollector.get(), nullptr, stagingRecords, stagingCount,
                                            VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE | pt | pv,
-                                           true, prevDynamicFrameAabbs, frameMoverAabbs);
+                                           true, frameMoverAabbs);
             }
         }
     }
@@ -6066,6 +6120,7 @@ void RhiAccelStructs::UpdateFrameChunkVisibility(uint32_t frameIndex,
         (gpuFeedbackSlotStaticGeneration[frameIndex] == staticGeneration);
     {
         std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        prevDirtyDynamicAabbs = frameMoverAabbs;
         const bool useGpuFeedback =
             hasValidGpuFeedback && slotMatchesStatic && (lastVisibilityStaticGeneration == staticGeneration);
         visibilityChunkGraph.UpdateFrameVisibility(

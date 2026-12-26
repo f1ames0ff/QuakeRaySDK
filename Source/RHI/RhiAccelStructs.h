@@ -571,6 +571,7 @@ private:
         // the frame refits this structure with PerformUpdate instead of a full build.
         std::vector<uint64_t> lastBuildId;
         std::vector<uint64_t> buildIdScratch;
+        std::vector<uint8_t> keptMaskScratch;
 
         // Whether this filter's BLAS was built in the slot's current frame; only an active entry is
         // added to the TLAS. Empty filters keep the handle but stay inactive.

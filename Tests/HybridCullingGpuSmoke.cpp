@@ -550,6 +550,7 @@ public:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay Hybrid Culling GPU Smoke";
         info.pAppGUID = "c9f15a2d-77e4-432b-810e-5f4c9a8b1234";
+        info.pConfigPath = m_validationCfg.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
@@ -1219,6 +1220,7 @@ private:
         return WaitForReadback(simTimeSec, eye, target, slideY, textured, reqId, outMetrics);
     }
 
+    qray::test::ScopedVulkanValidationConfig m_validationCfg{ "hybrid_culling" };
     std::string m_shaderDir;
     TestWindow m_window;
     QrInstance m_instance = nullptr;

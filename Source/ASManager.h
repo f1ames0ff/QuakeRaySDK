@@ -127,7 +127,8 @@ public:
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,
         const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-        DynamicGeometryReservation &outReservation);
+        DynamicGeometryReservation &outReservation,
+        const VertexCollector::GeometryBounds *precomputedWorldBounds = nullptr);
     void PopulateDynamicGeometry(
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,

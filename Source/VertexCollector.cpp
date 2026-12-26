@@ -713,7 +713,8 @@ bool VertexCollector::TryReserveDynamicGeometry(
     uint32_t                           frameIndex,
     const QrGeometryUploadInfo&        info,
     const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-    DynamicGeometryReservation&        outReservation )
+    DynamicGeometryReservation&        outReservation,
+    const GeometryBounds*              precomputedWorldBounds )
 {
     using FT = VertexCollectorFilterTypeFlagBits;
     const VertexCollectorFilterTypeFlags geomFlags =
@@ -745,6 +746,18 @@ bool VertexCollector::TryReserveDynamicGeometry(
 
     CommitPreparedGeometrySlice( slice );
     outReservation = slice.reservation;
+
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( geomFlags );
+    if( precomputedWorldBounds != nullptr && precomputedWorldBounds->valid &&
+        flagsId < MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        auto& boundsVec = staticGeomBoundsByFilterId[ flagsId ];
+        if( boundsVec.size() <= localIndex )
+        {
+            boundsVec.resize( static_cast< size_t >( localIndex ) + 1u );
+        }
+        boundsVec[ localIndex ] = *precomputedWorldBounds;
+    }
 
     if( precomputedBounds != nullptr && precomputedBounds->valid &&
         ShouldTrackLocalBounds( geomFlags ) && info.vertexCount != 0u )
