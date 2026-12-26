@@ -43,6 +43,18 @@ constexpr float kCompoundAngledDotThreshold = 0.996f;
 constexpr float kCompoundNonPlanarSpanEps = 0.05f;
 constexpr float kCompoundFrontClearanceUnits = 0.25f;
 constexpr float kCompoundUvSingleTileMaxSpan = 1.05f;
+constexpr float kDynamicCoplanarNormalMinDot = 0.996f;
+constexpr float kDynamicCoplanarPlaneEps = 0.25f;
+constexpr float kDynamicCoplanarWeldEps = 0.25f;
+constexpr float kDynamicCoplanarMinOverlapUnits = 0.05f;
+constexpr float kDynamicCoplanarMinFillRatio = 0.65f;
+constexpr float kDynamicCoplanarUvAxisEps = 0.05f;
+constexpr float kDynamicMinEmitArea = 0.5f;
+constexpr float kDynamicMinInputTriArea = 1.0e-3f;
+constexpr size_t kMaxDynamicCoplanarScanTris = 512u;
+constexpr uint8_t kCoplanarKindFitted = 0;
+constexpr uint8_t kCoplanarKindGlowClipped = 1;
+constexpr uint8_t kCoplanarKindSquared = 2;
 
 std::string LowerAscii(const std::string &text)
 {
@@ -1281,6 +1293,875 @@ void BuildTangentBasisFromNormal(const float normal[3], const float hintA[3], fl
     }
 }
 
+struct AffineFit3D
+{
+    float A[3] = {};
+    float B[3] = {};
+    float C[3] = {};
+};
+
+struct CoplanarPiece
+{
+    EditorEmissiveLight light;
+    std::vector<QrFloat3D> worldVerts;
+    std::vector<QrFloat2D> uvVerts;
+    float normal[3] = {};
+    float area = 0.0f;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    uint8_t kind = kCoplanarKindFitted;
+    bool hasAffineUv = false;
+    bool valid = true;
+};
+
+struct CoplanarMergedOutput
+{
+    EditorEmissiveLight light;
+    uint8_t kind = kCoplanarKindFitted;
+};
+
+struct Vec2d
+{
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct CoplanarMabrResult
+{
+    float Q[4][3] = {};
+    float uAxis[3] = {};
+    float vAxis[3] = {};
+    float center[3] = {};
+    double spanU = 0.0;
+    double spanV = 0.0;
+    double area = 0.0;
+};
+
+struct CoplanarRect2D
+{
+    double uAxis[2] = { 1.0, 0.0 };
+    double vAxis[2] = { 0.0, 1.0 };
+    double uMin = 0.0;
+    double uMax = 0.0;
+    double vMin = 0.0;
+    double vMax = 0.0;
+    double area = 0.0;
+};
+
+struct CoplanarComponent
+{
+    std::vector<size_t> members;
+    float normal[3] = {};
+    float origin[3] = {};
+    float sumNormal[3] = {};
+    float sumArea = 0.0f;
+    size_t refMember = 0;
+};
+
+struct CoplanarSubcluster
+{
+    std::vector<size_t> members;
+    float sumArea = 0.0f;
+};
+
+double Cross2D(const Vec2d &a, const Vec2d &b, const Vec2d &c)
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+void Build2DConvexHull(std::vector<Vec2d> pts, std::vector<Vec2d> &outHull)
+{
+    outHull.clear();
+    std::sort(pts.begin(), pts.end(), [](const Vec2d &a, const Vec2d &b) {
+        return a.x < b.x - 1.0e-9 || (std::fabs(a.x - b.x) <= 1.0e-9 && a.y < b.y);
+    });
+    std::vector<Vec2d> uniquePts;
+    uniquePts.reserve(pts.size());
+    for (const Vec2d &v : pts)
+    {
+        if (uniquePts.empty() ||
+            std::hypot(v.x - uniquePts.back().x, v.y - uniquePts.back().y) > 1.0e-5)
+        {
+            uniquePts.push_back(v);
+        }
+    }
+    if (uniquePts.size() < 3)
+    {
+        return;
+    }
+    std::vector<Vec2d> lower;
+    lower.reserve(uniquePts.size());
+    for (const Vec2d &v : uniquePts)
+    {
+        while (lower.size() >= 2 &&
+               Cross2D(lower[lower.size() - 2], lower.back(), v) <= 1.0e-10)
+        {
+            lower.pop_back();
+        }
+        lower.push_back(v);
+    }
+    std::vector<Vec2d> upper;
+    upper.reserve(uniquePts.size());
+    for (size_t i = uniquePts.size(); i-- > 0;)
+    {
+        const Vec2d &v = uniquePts[i];
+        while (upper.size() >= 2 &&
+               Cross2D(upper[upper.size() - 2], upper.back(), v) <= 1.0e-10)
+        {
+            upper.pop_back();
+        }
+        upper.push_back(v);
+    }
+    lower.pop_back();
+    upper.pop_back();
+    outHull = std::move(lower);
+    outHull.insert(outHull.end(), upper.begin(), upper.end());
+}
+
+bool ComputeMinimumAreaRect2D(const std::vector<Vec2d> &hull, CoplanarRect2D &out)
+{
+    if (hull.size() < 3)
+    {
+        return false;
+    }
+    double bestArea = std::numeric_limits<double>::infinity();
+    CoplanarRect2D best;
+    for (size_t i = 0; i < hull.size(); i++)
+    {
+        const Vec2d &a = hull[i];
+        const Vec2d &b = hull[(i + 1) % hull.size()];
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double len = std::hypot(dx, dy);
+        if (!(len > 1.0e-9))
+        {
+            continue;
+        }
+        const double ux = dx / len;
+        const double uy = dy / len;
+        const double vx = -uy;
+        const double vy = ux;
+        double uMin = 0.0;
+        double uMax = 0.0;
+        double vMin = 0.0;
+        double vMax = 0.0;
+        for (size_t k = 0; k < hull.size(); k++)
+        {
+            const double u = hull[k].x * ux + hull[k].y * uy;
+            const double v = hull[k].x * vx + hull[k].y * vy;
+            if (k == 0)
+            {
+                uMin = uMax = u;
+                vMin = vMax = v;
+            }
+            else
+            {
+                uMin = std::min(uMin, u);
+                uMax = std::max(uMax, u);
+                vMin = std::min(vMin, v);
+                vMax = std::max(vMax, v);
+            }
+        }
+        const double area = (uMax - uMin) * (vMax - vMin);
+        if (area < bestArea - 1.0e-9)
+        {
+            bestArea = area;
+            best.uAxis[0] = ux;
+            best.uAxis[1] = uy;
+            best.vAxis[0] = vx;
+            best.vAxis[1] = vy;
+            best.uMin = uMin;
+            best.uMax = uMax;
+            best.vMin = vMin;
+            best.vMax = vMax;
+            best.area = area;
+        }
+    }
+    if (!(best.area > 1.0e-9) || !std::isfinite(best.area))
+    {
+        return false;
+    }
+    out = best;
+    return true;
+}
+
+bool IsFiniteAffineMap(const float A[3], const float B[3], const float C[3])
+{
+    for (int a = 0; a < 3; a++)
+    {
+        if (!std::isfinite(A[a]) || !std::isfinite(B[a]) || !std::isfinite(C[a]))
+        {
+            return false;
+        }
+    }
+    float cross[3] = {};
+    Cross3(A, B, cross);
+    const float jacobian = Length3(cross);
+    return jacobian > 1.0e-6f && std::isfinite(jacobian);
+}
+
+bool InvertAffineUvOnPlane(const float A[3], const float B[3], const float C[3], const float P[3],
+                           double outUv[2])
+{
+    const double a11 = double(A[0]) * A[0] + double(A[1]) * A[1] + double(A[2]) * A[2];
+    const double a12 = double(A[0]) * B[0] + double(A[1]) * B[1] + double(A[2]) * B[2];
+    const double a22 = double(B[0]) * B[0] + double(B[1]) * B[1] + double(B[2]) * B[2];
+    const double det = a11 * a22 - a12 * a12;
+    if (!(a11 > 1.0e-12) || !(a22 > 1.0e-12) || !(det > 1.0e-9 * a11 * a22))
+    {
+        return false;
+    }
+    const double r[3] = { double(P[0]) - C[0], double(P[1]) - C[1], double(P[2]) - C[2] };
+    const double b1 = double(A[0]) * r[0] + double(A[1]) * r[1] + double(A[2]) * r[2];
+    const double b2 = double(B[0]) * r[0] + double(B[1]) * r[1] + double(B[2]) * r[2];
+    outUv[0] = (a22 * b1 - a12 * b2) / det;
+    outUv[1] = (a11 * b2 - a12 * b1) / det;
+    return std::isfinite(outUv[0]) && std::isfinite(outUv[1]);
+}
+
+void InitCoplanarPieceBounds(CoplanarPiece &piece)
+{
+    piece.valid = false;
+    if (piece.worldVerts.size() < 3 || !Normalize3(piece.normal))
+    {
+        return;
+    }
+    if (!(piece.area > 0.0f) || !std::isfinite(piece.area))
+    {
+        return;
+    }
+    ComputePointsBounds(piece.worldVerts, piece.boundsMin, piece.boundsMax);
+    piece.valid = true;
+}
+
+bool PointWithinPlane(const float p[3], const float planeOrigin[3], const float normal[3],
+                      float maxDistSq)
+{
+    const float rel[3] = { p[0] - planeOrigin[0], p[1] - planeOrigin[1], p[2] - planeOrigin[2] };
+    const float d = Dot3(rel, normal);
+    return d * d <= maxDistSq;
+}
+
+bool PieceWithinPlane(const CoplanarPiece &piece, const float planeOrigin[3],
+                      const float planeNormal[3], float maxDistSq)
+{
+    for (const QrFloat3D &p : piece.worldVerts)
+    {
+        if (!PointWithinPlane(p.data, planeOrigin, planeNormal, maxDistSq))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float DistPointToSegmentSq3D(const float p[3], const float s0[3], const float s1[3])
+{
+    const float d[3] = { s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2] };
+    const float lenSq = Dot3(d, d);
+    const float rel[3] = { p[0] - s0[0], p[1] - s0[1], p[2] - s0[2] };
+    const float t = lenSq > 1.0e-12f ? std::clamp(Dot3(rel, d) / lenSq, 0.0f, 1.0f) : 0.0f;
+    const float diff[3] = {
+        p[0] - (s0[0] + d[0] * t),
+        p[1] - (s0[1] + d[1] * t),
+        p[2] - (s0[2] + d[2] * t),
+    };
+    return Dot3(diff, diff);
+}
+
+bool SegmentsOverlapCoplanar(const QrFloat3D &a0v, const QrFloat3D &a1v, const QrFloat3D &b0v,
+                             const QrFloat3D &b1v)
+{
+    const float *a0 = a0v.data;
+    const float *a1 = a1v.data;
+    const float *b0 = b0v.data;
+    const float *b1 = b1v.data;
+    const float da[3] = { a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2] };
+    const float db[3] = { b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2] };
+    const float lenA = Length3(da);
+    const float lenB = Length3(db);
+    if (!(lenA > 1.0e-4f) || !(lenB > 1.0e-4f))
+    {
+        return false;
+    }
+    const float ua[3] = { da[0] / lenA, da[1] / lenA, da[2] / lenA };
+    const float ub[3] = { db[0] / lenB, db[1] / lenB, db[2] / lenB };
+    if (std::fabs(Dot3(ua, ub)) < 0.995f)
+    {
+        return false;
+    }
+    const float rel0[3] = { b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2] };
+    const float rel1[3] = { b1[0] - a0[0], b1[1] - a0[1], b1[2] - a0[2] };
+    const float t0 = Dot3(rel0, ua);
+    const float t1 = Dot3(rel1, ua);
+    const float ovStart = std::max(0.0f, std::min(t0, t1));
+    const float ovEnd = std::min(lenA, std::max(t0, t1));
+    if (ovEnd - ovStart < kDynamicCoplanarMinOverlapUnits)
+    {
+        return false;
+    }
+    const float p0[3] = { a0[0] + ua[0] * ovStart, a0[1] + ua[1] * ovStart,
+                          a0[2] + ua[2] * ovStart };
+    const float p1[3] = { a0[0] + ua[0] * ovEnd, a0[1] + ua[1] * ovEnd, a0[2] + ua[2] * ovEnd };
+    const float weldSq = kDynamicCoplanarWeldEps * kDynamicCoplanarWeldEps;
+    return DistPointToSegmentSq3D(p0, b0, b1) <= weldSq && DistPointToSegmentSq3D(p1, b0, b1) <= weldSq;
+}
+
+bool PiecesShareEdge(const CoplanarPiece &a, const CoplanarPiece &b)
+{
+    if (!AabbBoundsWithinGap(a.boundsMin, a.boundsMax, b.boundsMin, b.boundsMax,
+                             kDynamicCoplanarWeldEps))
+    {
+        return false;
+    }
+    const size_t na = a.worldVerts.size();
+    const size_t nb = b.worldVerts.size();
+    if (na < 3 || nb < 3)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < na; i++)
+    {
+        const QrFloat3D &a0 = a.worldVerts[i];
+        const QrFloat3D &a1 = a.worldVerts[(i + 1) % na];
+        for (size_t j = 0; j < nb; j++)
+        {
+            if (SegmentsOverlapCoplanar(a0, a1, b.worldVerts[j], b.worldVerts[(j + 1) % nb]))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AffineAxesMatch(const QrTexturedAreaLightUploadInfo &a, const QrTexturedAreaLightUploadInfo &b)
+{
+    if (!(Length3(a.A.data) > 1.0e-4f) || !(Length3(b.A.data) > 1.0e-4f) ||
+        !(Length3(a.B.data) > 1.0e-4f) || !(Length3(b.B.data) > 1.0e-4f))
+    {
+        return false;
+    }
+    const float diffA[3] = { b.A.data[0] - a.A.data[0], b.A.data[1] - a.A.data[1],
+                             b.A.data[2] - a.A.data[2] };
+    const float diffB[3] = { b.B.data[0] - a.B.data[0], b.B.data[1] - a.B.data[1],
+                             b.B.data[2] - a.B.data[2] };
+    return Length3(diffA) <= kDynamicCoplanarUvAxisEps &&
+           Length3(diffB) <= kDynamicCoplanarUvAxisEps;
+}
+
+bool ArePiecesUvCompatible(const CoplanarPiece &a, const CoplanarPiece &b, int outShift[2])
+{
+    outShift[0] = 0;
+    outShift[1] = 0;
+    const QrTexturedAreaLightUploadInfo &la = a.light.info;
+    const QrTexturedAreaLightUploadInfo &lb = b.light.info;
+    if (la.material == QR_NO_MATERIAL && lb.material == QR_NO_MATERIAL)
+    {
+        return true;
+    }
+    if (la.material != lb.material || !a.hasAffineUv || !b.hasAffineUv || !AffineAxesMatch(la, lb))
+    {
+        return false;
+    }
+    const float delta[3] = { lb.C.data[0] - la.C.data[0], lb.C.data[1] - la.C.data[1],
+                             lb.C.data[2] - la.C.data[2] };
+    const float zeroOrigin[3] = { 0.0f, 0.0f, 0.0f };
+    double rawShift[2] = {};
+    if (!InvertAffineUvOnPlane(la.A.data, la.B.data, zeroOrigin, delta, rawShift))
+    {
+        return false;
+    }
+    if (std::fabs(rawShift[0]) > 1.0e5 || std::fabs(rawShift[1]) > 1.0e5)
+    {
+        return false;
+    }
+    const int du = int(std::lround(rawShift[0]));
+    const int dv = int(std::lround(rawShift[1]));
+    const float expected[3] = {
+        la.A.data[0] * float(du) + la.B.data[0] * float(dv),
+        la.A.data[1] * float(du) + la.B.data[1] * float(dv),
+        la.A.data[2] * float(du) + la.B.data[2] * float(dv),
+    };
+    const float residual[3] = { delta[0] - expected[0], delta[1] - expected[1],
+                                delta[2] - expected[2] };
+    if (Length3(residual) > kDynamicCoplanarPlaneEps)
+    {
+        return false;
+    }
+    outShift[0] = du;
+    outShift[1] = dv;
+    return true;
+}
+
+bool ComputeMabrForPieces(const std::vector<CoplanarPiece> &pieces,
+                          const std::vector<size_t> &members, const float normal[3],
+                          const float origin[3], CoplanarMabrResult &out)
+{
+    if (members.empty())
+    {
+        return false;
+    }
+    const float hint[3] = {
+        pieces[members[0]].light.info.A.data[0],
+        pieces[members[0]].light.info.A.data[1],
+        pieces[members[0]].light.info.A.data[2],
+    };
+    float e1[3] = {};
+    float e2[3] = {};
+    BuildTangentBasisFromNormal(normal, hint, e1, e2);
+
+    std::vector<Vec2d> pts;
+    size_t totalVerts = 0;
+    for (size_t idx : members)
+    {
+        totalVerts += pieces[idx].worldVerts.size();
+    }
+    pts.reserve(totalVerts);
+    double sumH = 0.0;
+    double sumWeight = 0.0;
+    for (size_t idx : members)
+    {
+        const CoplanarPiece &piece = pieces[idx];
+        double pieceH = 0.0;
+        for (const QrFloat3D &p : piece.worldVerts)
+        {
+            const double rx = double(p.data[0]) - double(origin[0]);
+            const double ry = double(p.data[1]) - double(origin[1]);
+            const double rz = double(p.data[2]) - double(origin[2]);
+            pts.push_back({ rx * e1[0] + ry * e1[1] + rz * e1[2],
+                            rx * e2[0] + ry * e2[1] + rz * e2[2] });
+            pieceH += rx * normal[0] + ry * normal[1] + rz * normal[2];
+        }
+        if (!piece.worldVerts.empty())
+        {
+            sumH += (pieceH / double(piece.worldVerts.size())) * double(piece.area);
+            sumWeight += double(piece.area);
+        }
+    }
+    std::vector<Vec2d> hull;
+    Build2DConvexHull(std::move(pts), hull);
+    CoplanarRect2D rect;
+    if (!ComputeMinimumAreaRect2D(hull, rect))
+    {
+        return false;
+    }
+    const double shiftH = sumWeight > 1.0e-9 ? (sumH / sumWeight) : 0.0;
+    const double u3[3] = {
+        rect.uAxis[0] * double(e1[0]) + rect.uAxis[1] * double(e2[0]),
+        rect.uAxis[0] * double(e1[1]) + rect.uAxis[1] * double(e2[1]),
+        rect.uAxis[0] * double(e1[2]) + rect.uAxis[1] * double(e2[2]),
+    };
+    const double v3[3] = {
+        rect.vAxis[0] * double(e1[0]) + rect.vAxis[1] * double(e2[0]),
+        rect.vAxis[0] * double(e1[1]) + rect.vAxis[1] * double(e2[1]),
+        rect.vAxis[0] * double(e1[2]) + rect.vAxis[1] * double(e2[2]),
+    };
+    const double base[3] = {
+        double(origin[0]) + shiftH * double(normal[0]),
+        double(origin[1]) + shiftH * double(normal[1]),
+        double(origin[2]) + shiftH * double(normal[2]),
+    };
+    const double cornerU[4] = { rect.uMin, rect.uMax, rect.uMax, rect.uMin };
+    const double cornerV[4] = { rect.vMin, rect.vMin, rect.vMax, rect.vMax };
+    for (int c = 0; c < 4; c++)
+    {
+        for (int a = 0; a < 3; a++)
+        {
+            out.Q[c][a] = float(base[a] + cornerU[c] * u3[a] + cornerV[c] * v3[a]);
+        }
+    }
+    const double centerU = 0.5 * (rect.uMin + rect.uMax);
+    const double centerV = 0.5 * (rect.vMin + rect.vMax);
+    for (int a = 0; a < 3; a++)
+    {
+        out.uAxis[a] = float(u3[a]);
+        out.vAxis[a] = float(v3[a]);
+        out.center[a] = float(base[a] + centerU * u3[a] + centerV * v3[a]);
+    }
+    out.spanU = rect.uMax - rect.uMin;
+    out.spanV = rect.vMax - rect.vMin;
+    out.area = rect.area;
+    return true;
+}
+
+bool CanAppendToCoplanarComponent(const std::vector<CoplanarPiece> &pieces,
+                                  const CoplanarComponent &comp, size_t candIdx, size_t curIdx,
+                                  int outShift[2])
+{
+    const CoplanarPiece &cand = pieces[candIdx];
+    const CoplanarPiece &ref = pieces[comp.refMember];
+    const CoplanarPiece &cur = pieces[curIdx];
+    if (!cand.valid)
+    {
+        return false;
+    }
+    if (Dot3(ref.normal, cand.normal) < kDynamicCoplanarNormalMinDot ||
+        Dot3(comp.normal, cand.normal) < kDynamicCoplanarNormalMinDot)
+    {
+        return false;
+    }
+    const float planeEpsSq = kDynamicCoplanarPlaneEps * kDynamicCoplanarPlaneEps;
+    if (!PieceWithinPlane(cand, comp.origin, comp.normal, planeEpsSq))
+    {
+        return false;
+    }
+    if (!PiecesShareEdge(cur, cand))
+    {
+        return false;
+    }
+    return ArePiecesUvCompatible(ref, cand, outShift);
+}
+
+void UpdateCoplanarComponentPlane(CoplanarComponent &comp, const CoplanarPiece &piece)
+{
+    comp.sumArea += piece.area;
+    for (int a = 0; a < 3; a++)
+    {
+        comp.sumNormal[a] += piece.normal[a] * piece.area;
+    }
+    float normalized[3] = { comp.sumNormal[0], comp.sumNormal[1], comp.sumNormal[2] };
+    if (Normalize3(normalized))
+    {
+        std::copy_n(normalized, 3, comp.normal);
+    }
+}
+
+void CollectCoplanarComponents(const std::vector<CoplanarPiece> &pieces,
+                               std::vector<CoplanarComponent> &outComponents)
+{
+    outComponents.clear();
+    std::vector<bool> visited(pieces.size(), false);
+    for (size_t start = 0; start < pieces.size(); start++)
+    {
+        if (visited[start] || !pieces[start].valid)
+        {
+            continue;
+        }
+        visited[start] = true;
+        CoplanarComponent comp;
+        comp.refMember = start;
+        comp.members.push_back(start);
+        std::copy_n(pieces[start].worldVerts[0].data, 3, comp.origin);
+        std::copy_n(pieces[start].normal, 3, comp.normal);
+        for (int a = 0; a < 3; a++)
+        {
+            comp.sumNormal[a] = pieces[start].normal[a] * pieces[start].area;
+        }
+        comp.sumArea = pieces[start].area;
+        for (size_t q = 0; q < comp.members.size(); q++)
+        {
+            const size_t curIdx = comp.members[q];
+            for (size_t candIdx = 0; candIdx < pieces.size(); candIdx++)
+            {
+                if (visited[candIdx])
+                {
+                    continue;
+                }
+                int shift[2] = { 0, 0 };
+                if (!CanAppendToCoplanarComponent(pieces, comp, candIdx, curIdx, shift))
+                {
+                    continue;
+                }
+                visited[candIdx] = true;
+                comp.members.push_back(candIdx);
+                UpdateCoplanarComponentPlane(comp, pieces[candIdx]);
+            }
+        }
+        outComponents.push_back(std::move(comp));
+    }
+}
+
+bool IsFiniteBoundedUv(const double uv[2])
+{
+    return std::isfinite(uv[0]) && std::isfinite(uv[1]) && std::fabs(uv[0]) <= 1.0e7 &&
+           std::fabs(uv[1]) <= 1.0e7;
+}
+
+bool FillMergedMaskedUv(const std::vector<CoplanarPiece> &pieces,
+                        const std::vector<size_t> &members, const CoplanarMabrResult &mabr,
+                        QrTexturedAreaLightUploadInfo &info)
+{
+    const CoplanarPiece &ref = pieces[members[0]];
+    std::vector<QrFloat3D> fitPos;
+    std::vector<QrFloat2D> fitUv;
+    for (size_t idx : members)
+    {
+        int sh[2] = { 0, 0 };
+        if (!ArePiecesUvCompatible(ref, pieces[idx], sh))
+        {
+            return false;
+        }
+        for (size_t k = 0; k < pieces[idx].uvVerts.size(); k++)
+        {
+            fitPos.push_back(pieces[idx].worldVerts[k]);
+            fitUv.push_back({ { float(double(pieces[idx].uvVerts[k].data[0]) + sh[0]),
+                                float(double(pieces[idx].uvVerts[k].data[1]) + sh[1]) } });
+        }
+    }
+    AffineFit3D fit;
+    if (!FitFaceUvToPosition(fitPos, fitUv, fit.A, fit.B, fit.C) ||
+        !IsFiniteAffineMap(fit.A, fit.B, fit.C))
+    {
+        return false;
+    }
+    double uvQ[4][2] = {};
+    for (int c = 0; c < 4; c++)
+    {
+        if (!InvertAffineUvOnPlane(fit.A, fit.B, fit.C, mabr.Q[c], uvQ[c]) ||
+            !IsFiniteBoundedUv(uvQ[c]))
+        {
+            return false;
+        }
+    }
+    const double crossUv = (uvQ[1][0] - uvQ[0][0]) * (uvQ[3][1] - uvQ[0][1]) -
+                           (uvQ[1][1] - uvQ[0][1]) * (uvQ[3][0] - uvQ[0][0]);
+    if (!(std::fabs(crossUv) > 1.0e-9))
+    {
+        return false;
+    }
+    int order[4] = { 0, 1, 2, 3 };
+    if (crossUv < 0.0)
+    {
+        order[1] = 3;
+        order[3] = 1;
+    }
+    std::copy_n(fit.A, 3, info.A.data);
+    std::copy_n(fit.B, 3, info.B.data);
+    std::copy_n(fit.C, 3, info.C.data);
+    for (int k = 0; k < 4; k++)
+    {
+        info.uvVerts[k] = { float(uvQ[order[k]][0]), float(uvQ[order[k]][1]) };
+    }
+    return true;
+}
+
+void SummarizeCoplanarMembers(const std::vector<CoplanarPiece> &pieces,
+                              const std::vector<size_t> &members, float &outSumArea,
+                              float &outSumPower, uint32_t &outFallbackCluster)
+{
+    outSumArea = 0.0f;
+    outSumPower = 0.0f;
+    outFallbackCluster = QR_CLUSTER_NONE;
+    for (size_t idx : members)
+    {
+        outSumArea += pieces[idx].area;
+        outSumPower += pieces[idx].light.power;
+        const uint32_t cluster = pieces[idx].light.cluster;
+        if (outFallbackCluster == QR_CLUSTER_NONE && cluster != 0u && cluster != QR_CLUSTER_NONE)
+        {
+            outFallbackCluster = cluster;
+        }
+    }
+}
+
+bool BuildMergedCoplanarLight(const std::vector<CoplanarPiece> &pieces,
+                              const std::vector<size_t> &members, const float normal[3],
+                              const float origin[3], EditorEmissiveLight &outLight)
+{
+    if (members.size() < 2)
+    {
+        return false;
+    }
+    CoplanarMabrResult mabr;
+    if (!ComputeMabrForPieces(pieces, members, normal, origin, mabr))
+    {
+        return false;
+    }
+    float sumArea = 0.0f;
+    float sumPower = 0.0f;
+    uint32_t fallbackCluster = QR_CLUSTER_NONE;
+    SummarizeCoplanarMembers(pieces, members, sumArea, sumPower, fallbackCluster);
+    if (!(mabr.area > 1.0e-9) || !(sumArea > 0.0f) ||
+        float(sumArea / mabr.area) < kDynamicCoplanarMinFillRatio)
+    {
+        return false;
+    }
+    EditorEmissiveLight light = pieces[members[0]].light;
+    std::copy_n(normal, 3, light.info.normal.data);
+    light.info.area = sumArea;
+    light.power = sumPower;
+    std::copy_n(mabr.center, 3, light.center);
+    light.info.fit = 1;
+    light.info.numVerts = 4;
+    for (int k = 0; k < MAX_TEXTURED_AREA_LIGHT_VERTS; k++)
+    {
+        light.info.uvVerts[k] = { 0.0f, 0.0f };
+    }
+    if (light.info.material != QR_NO_MATERIAL)
+    {
+        if (!FillMergedMaskedUv(pieces, members, mabr, light.info))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        const float spanU = float(mabr.spanU);
+        const float spanV = float(mabr.spanV);
+        for (int a = 0; a < 3; a++)
+        {
+            light.info.A.data[a] = mabr.uAxis[a] * spanU;
+            light.info.B.data[a] = mabr.vAxis[a] * spanV;
+        }
+        std::copy_n(mabr.Q[0], 3, light.info.C.data);
+        light.info.uvVerts[0] = { 0.0f, 0.0f };
+        light.info.uvVerts[1] = { 1.0f, 0.0f };
+        light.info.uvVerts[2] = { 1.0f, 1.0f };
+        light.info.uvVerts[3] = { 0.0f, 1.0f };
+    }
+    if (light.cluster == 0u || light.cluster == QR_CLUSTER_NONE)
+    {
+        light.cluster = fallbackCluster;
+    }
+    outLight = light;
+    return true;
+}
+
+bool SubclustersShareEdge(const std::vector<CoplanarPiece> &pieces, const CoplanarSubcluster &a,
+                          const CoplanarSubcluster &b)
+{
+    for (size_t ia : a.members)
+    {
+        for (size_t ib : b.members)
+        {
+            if (PiecesShareEdge(pieces[ia], pieces[ib]))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool FindBestCoplanarSubmerge(const std::vector<CoplanarPiece> &pieces,
+                              const std::vector<CoplanarSubcluster> &subs,
+                              const CoplanarComponent &comp, size_t &outI, size_t &outJ)
+{
+    outI = size_t(-1);
+    outJ = size_t(-1);
+    float bestFill = -1.0f;
+    double bestArea = -1.0;
+    std::vector<size_t> combined;
+    for (size_t i = 0; i < subs.size(); i++)
+    {
+        for (size_t j = i + 1; j < subs.size(); j++)
+        {
+            if (!SubclustersShareEdge(pieces, subs[i], subs[j]))
+            {
+                continue;
+            }
+            combined.clear();
+            combined.insert(combined.end(), subs[i].members.begin(), subs[i].members.end());
+            combined.insert(combined.end(), subs[j].members.begin(), subs[j].members.end());
+            CoplanarMabrResult mabr;
+            if (!ComputeMabrForPieces(pieces, combined, comp.normal, comp.origin, mabr))
+            {
+                continue;
+            }
+            const float sumArea = subs[i].sumArea + subs[j].sumArea;
+            const float fill = sumArea / float(mabr.area);
+            if (fill < kDynamicCoplanarMinFillRatio)
+            {
+                continue;
+            }
+            if (fill > bestFill + 1.0e-4f ||
+                (std::fabs(fill - bestFill) <= 1.0e-4f && mabr.area > bestArea))
+            {
+                bestFill = fill;
+                bestArea = mabr.area;
+                outI = i;
+                outJ = j;
+            }
+        }
+    }
+    return outI != size_t(-1) && outJ != size_t(-1);
+}
+
+void SplitAndEmitCoplanarComponent(const std::vector<CoplanarPiece> &pieces,
+                                   const CoplanarComponent &comp, float minArea,
+                                   std::vector<CoplanarMergedOutput> &outOutputs)
+{
+    std::vector<CoplanarSubcluster> subs;
+    subs.reserve(comp.members.size());
+    for (size_t idx : comp.members)
+    {
+        CoplanarSubcluster sub;
+        sub.members.push_back(idx);
+        sub.sumArea = pieces[idx].area;
+        subs.push_back(std::move(sub));
+    }
+    size_t mergeI = 0;
+    size_t mergeJ = 0;
+    while (FindBestCoplanarSubmerge(pieces, subs, comp, mergeI, mergeJ))
+    {
+        subs[mergeI].members.insert(subs[mergeI].members.end(), subs[mergeJ].members.begin(),
+                                    subs[mergeJ].members.end());
+        subs[mergeI].sumArea += subs[mergeJ].sumArea;
+        subs.erase(subs.begin() + ptrdiff_t(mergeJ));
+    }
+    for (const CoplanarSubcluster &sub : subs)
+    {
+        if (sub.members.size() >= 2)
+        {
+            EditorEmissiveLight merged;
+            if (BuildMergedCoplanarLight(pieces, sub.members, comp.normal, comp.origin, merged))
+            {
+                if (!(minArea > 0.0f) || merged.info.area > minArea)
+                {
+                    outOutputs.push_back({ merged, pieces[sub.members[0]].kind });
+                }
+                continue;
+            }
+        }
+        for (size_t idx : sub.members)
+        {
+            const CoplanarPiece &piece = pieces[idx];
+            if (!(minArea > 0.0f) || piece.light.info.area > minArea)
+            {
+                outOutputs.push_back({ piece.light, piece.kind });
+            }
+        }
+    }
+}
+
+void BuildMergedCoplanarPieces(const std::vector<CoplanarPiece> &pieces, float minArea,
+                               std::vector<CoplanarMergedOutput> &outOutputs)
+{
+    outOutputs.clear();
+    std::vector<CoplanarComponent> components;
+    CollectCoplanarComponents(pieces, components);
+    for (const CoplanarPiece &p : pieces)
+    {
+        if (!p.valid && (!(minArea > 0.0f) || p.light.info.area > minArea))
+        {
+            outOutputs.push_back({ p.light, p.kind });
+        }
+    }
+    for (const CoplanarComponent &comp : components)
+    {
+        if (comp.members.size() == 1)
+        {
+            const CoplanarPiece &p = pieces[comp.members[0]];
+            if (!(minArea > 0.0f) || p.light.info.area > minArea)
+            {
+                outOutputs.push_back({ p.light, p.kind });
+            }
+            continue;
+        }
+        EditorEmissiveLight merged;
+        if (BuildMergedCoplanarLight(pieces, comp.members, comp.normal, comp.origin, merged))
+        {
+            if (!(minArea > 0.0f) || merged.info.area > minArea)
+            {
+                outOutputs.push_back({ merged, pieces[comp.members[0]].kind });
+            }
+            continue;
+        }
+        SplitAndEmitCoplanarComponent(pieces, comp, minArea, outOutputs);
+    }
+}
+
 void ComputeClusterTangentExtents(const std::vector<QrFloat3D> &corners, const float center[3],
                                   const float uAxis[3], const float vAxis[3], float outBounds[4])
 {
@@ -1732,6 +2613,16 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
     }
 }
 
+bool NearFloatRel(float a, float b)
+{
+    return std::fabs(a - b) <= 1.0e-4f * (1.0f + std::fabs(a) + std::fabs(b));
+}
+
+bool NearVec3Rel(const float a[3], const float b[3])
+{
+    return NearFloatRel(a[0], b[0]) && NearFloatRel(a[1], b[1]) && NearFloatRel(a[2], b[2]);
+}
+
 bool SameAliasBucketKey(const AliasPieceCandidate &a, const AliasPieceCandidate &b)
 {
     const QrTexturedAreaLightUploadInfo &la = a.light.info;
@@ -1739,6 +2630,81 @@ bool SameAliasBucketKey(const AliasPieceCandidate &a, const AliasPieceCandidate 
     return la.material == lb.material && (la.projector > 0.5f) == (lb.projector > 0.5f) &&
            std::fabs(la.angleOuter - lb.angleOuter) <= 1.0e-4f &&
            la.lightShafts == lb.lightShafts && a.emission.hasGlow == b.emission.hasGlow;
+}
+
+bool SameAliasNonDirBucketKey(const AliasPieceCandidate &a, const AliasPieceCandidate &b)
+{
+    const QrTexturedAreaLightUploadInfo &la = a.light.info;
+    const QrTexturedAreaLightUploadInfo &lb = b.light.info;
+    return la.material == lb.material && (la.projector > 0.5f) == (lb.projector > 0.5f) &&
+           NearFloatRel(la.angleInner, lb.angleInner) &&
+           NearFloatRel(la.angleOuter, lb.angleOuter) && la.lightShafts == lb.lightShafts &&
+           NearFloatRel(la.lightShaftsPower, lb.lightShaftsPower) &&
+           NearFloatRel(la.lightShaftsDistance, lb.lightShaftsDistance) &&
+           NearFloatRel(la.lightShaftsFalloff, lb.lightShaftsFalloff) &&
+           NearFloatRel(la.meanEmiss, lb.meanEmiss) && NearVec3Rel(la.color.data, lb.color.data) &&
+           a.emission.hasGlow == b.emission.hasGlow;
+}
+
+bool BuildCoplanarPieceFromAlias(const AliasPieceCandidate &cand, CoplanarPiece &out)
+{
+    const QrTexturedAreaLightUploadInfo &info = cand.light.info;
+    const int n = std::clamp(info.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (n < 3)
+    {
+        return false;
+    }
+    out = {};
+    out.light = cand.light;
+    out.kind = cand.kind;
+    std::copy_n(info.normal.data, 3, out.normal);
+    out.area = info.area;
+    out.hasAffineUv = (cand.kind != kCoplanarKindSquared) &&
+                      IsFiniteAffineMap(info.A.data, info.B.data, info.C.data);
+    out.worldVerts.reserve(size_t(n));
+    out.uvVerts.reserve(size_t(n));
+    for (int k = 0; k < n; k++)
+    {
+        const QrFloat2D uv = info.uvVerts[k];
+        out.uvVerts.push_back(uv);
+        out.worldVerts.push_back(
+            { { info.C.data[0] + info.A.data[0] * uv.data[0] + info.B.data[0] * uv.data[1],
+                info.C.data[1] + info.A.data[1] * uv.data[0] + info.B.data[1] * uv.data[1],
+                info.C.data[2] + info.A.data[2] * uv.data[0] + info.B.data[2] * uv.data[1] } });
+    }
+    InitCoplanarPieceBounds(out);
+    return out.valid;
+}
+
+void MergeAliasCoplanarBucket(std::vector<AliasPieceCandidate> &bucket)
+{
+    if (bucket.size() <= 1)
+    {
+        return;
+    }
+    const EditorMaterialEmission bucketEmission = bucket[0].emission;
+    std::vector<CoplanarPiece> pieces;
+    pieces.reserve(bucket.size());
+    for (const AliasPieceCandidate &cand : bucket)
+    {
+        CoplanarPiece piece;
+        if (!BuildCoplanarPieceFromAlias(cand, piece))
+        {
+            piece = {};
+            piece.light = cand.light;
+            piece.kind = cand.kind;
+            piece.valid = false;
+        }
+        pieces.push_back(std::move(piece));
+    }
+    std::vector<CoplanarMergedOutput> outputs;
+    BuildMergedCoplanarPieces(pieces, 0.0f, outputs);
+    bucket.clear();
+    bucket.reserve(outputs.size());
+    for (const CoplanarMergedOutput &out : outputs)
+    {
+        bucket.push_back({ out.light, out.kind, bucketEmission });
+    }
 }
 
 void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
@@ -1755,8 +2721,20 @@ void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
         }
         if (!IsDirectionalConeLight(pieces[i].light.info))
         {
-            consumed[i] = true;
-            merged.push_back(pieces[i]);
+            std::vector<AliasPieceCandidate> bucket;
+            for (size_t j = i; j < pieces.size(); j++)
+            {
+                if (!consumed[j] && SameAliasNonDirBucketKey(pieces[i], pieces[j]))
+                {
+                    consumed[j] = true;
+                    bucket.push_back(pieces[j]);
+                }
+            }
+            MergeAliasCoplanarBucket(bucket);
+            for (const AliasPieceCandidate &cand : bucket)
+            {
+                merged.push_back(cand);
+            }
             continue;
         }
 
@@ -2137,7 +3115,8 @@ struct ModelTriRank
 
 std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex> &vertices,
                                                       const std::vector<uint32_t> &indices,
-                                                      const EditorMaterialEmission *glowFilter)
+                                                      const EditorMaterialEmission *glowFilter,
+                                                      float minArea = kDynamicMinInputTriArea)
 {
     std::vector<ModelTriRank> ranked;
     ranked.reserve(indices.size() / 3u);
@@ -2171,7 +3150,7 @@ std::vector<ModelTriRank> CollectRankedModelTriangles(const std::vector<QrVertex
         rank.triIndex = uint32_t(i);
         Cross3(e1, e2, rank.normal);
         rank.area = 0.5f * Length3(rank.normal);
-        if (!(rank.area > 1.0e-3f) || !Normalize3(rank.normal))
+        if (!(rank.area > minArea) || !Normalize3(rank.normal))
         {
             continue;
         }
@@ -2565,6 +3544,33 @@ struct DynamicTriEmitParams
     float outerRad = 0.0f;
 };
 
+void ApplyDynamicEmitFields(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
+                            const float center[3], EditorEmissiveLight &light)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    const EditorMaterialParams &params = *request.params;
+    light = {};
+    light.cluster = request.cluster;
+    light.isAliasModel = true;
+    std::copy_n(center, 3, light.center);
+    QrTexturedAreaLightUploadInfo &info = light.info;
+    info.uniqueID = 0;
+    info.color = { emit.colorPtr[0] * emit.gain, emit.colorPtr[1] * emit.gain,
+                   emit.colorPtr[2] * emit.gain };
+    info.normal = { tri.normal[0], tri.normal[1], tri.normal[2] };
+    info.area = tri.area;
+    info.meanEmiss = emit.masked ? request.emission.mean : 1.0f;
+    info.material = emit.masked ? request.lightMaterial : QR_NO_MATERIAL;
+    info.angleInner = emit.innerRad;
+    info.angleOuter = emit.outerRad;
+    info.projector = params.lightProjector ? 1.0f : 0.0f;
+    info.isStatic = 0;
+    info.lightShafts = params.lightShafts ? 1u : 0u;
+    info.lightShaftsPower = std::max(0.0f, params.lightShaftsPower);
+    info.lightShaftsDistance = std::max(0.0f, params.lightShaftsDistance);
+    info.lightShaftsFalloff = std::max(0.01f, params.lightShaftsFalloff);
+}
+
 enum class DynamicTriGeomStatus
 {
     Rejected,
@@ -2611,7 +3617,6 @@ bool AppendDynamicMeshTriangleLights(const DynamicTriEmitParams &emit, const Mod
                                      std::vector<EditorEmissiveLight> &outLights)
 {
     const EditorDynamicMeshDtalRequest &request = emit.request;
-    const EditorMaterialParams &params = *request.params;
     for (int corner = 0; corner < 3; corner++)
     {
         const QrVertex &v = (*request.vertices)[(*request.indices)[tri.triIndex + size_t(corner)]];
@@ -2620,25 +3625,10 @@ bool AppendDynamicMeshTriangleLights(const DynamicTriEmitParams &emit, const Mod
     }
 
     EditorEmissiveLight light;
-    light.cluster = request.cluster;
-    light.isAliasModel = true;
-    std::copy_n(tri.center, 3, light.center);
+    ApplyDynamicEmitFields(emit, tri, tri.center, light);
     QrTexturedAreaLightUploadInfo &info = light.info;
-    info.uniqueID = 0;
-    info.color = { emit.colorPtr[0] * emit.gain, emit.colorPtr[1] * emit.gain,
-                   emit.colorPtr[2] * emit.gain };
-    info.normal = { tri.normal[0], tri.normal[1], tri.normal[2] };
-    info.area = tri.area;
-    info.meanEmiss = emit.masked ? request.emission.mean : 1.0f;
-    info.material = emit.masked ? request.lightMaterial : QR_NO_MATERIAL;
-    info.angleInner = emit.innerRad;
-    info.angleOuter = emit.outerRad;
-    info.projector = params.lightProjector ? 1.0f : 0.0f;
-    info.isStatic = 0;
-    info.lightShafts = params.lightShafts ? 1u : 0u;
-    info.lightShaftsPower = std::max(0.0f, params.lightShaftsPower);
-    info.lightShaftsDistance = std::max(0.0f, params.lightShaftsDistance);
-    info.lightShaftsFalloff = std::max(0.01f, params.lightShaftsFalloff);
+    info.uniqueID = request.nextUniqueId != nullptr ? ((*request.nextUniqueId)++)
+                                                    : (kEditorFirstEmissiveLightUniqueID + outLights.size());
 
     const DynamicTriGeomStatus status =
         PopulateDynamicTriAreaLightGeometry(emit, tri, triPos, triUv, light, outLights);
@@ -2652,6 +3642,175 @@ bool AppendDynamicMeshTriangleLights(const DynamicTriEmitParams &emit, const Mod
         info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
     outLights.push_back(light);
     return true;
+}
+
+bool AddClippedDynamicGlowPieces(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
+                                 const std::vector<QrFloat2D> &triUv, const AffineFit3D &fit,
+                                 std::vector<CoplanarPiece> &outPieces)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    std::vector<EditorClippedGlowPoly> polys;
+    if (!ClipFaceUvToGlowPolygons(triUv, fit.A, fit.B, fit.C, request.emission, polys))
+    {
+        return false;
+    }
+    for (const EditorClippedGlowPoly &poly : polys)
+    {
+        EditorEmissiveLight light;
+        ApplyDynamicEmitFields(emit, tri, poly.center, light);
+        light.info.area = poly.area;
+        light.info.meanEmiss = request.emission.glowMean;
+        light.info.numVerts = poly.numVerts;
+        light.info.A = { fit.A[0], fit.A[1], fit.A[2] };
+        light.info.B = { fit.B[0], fit.B[1], fit.B[2] };
+        light.info.C = { fit.C[0], fit.C[1], fit.C[2] };
+        for (int k = 0; k < poly.numVerts; k++)
+        {
+            light.info.uvVerts[k] = poly.uvVerts[k];
+        }
+        light.info.fit = 1;
+        std::copy_n(poly.center, 3, light.center);
+        const float *c = light.info.color.data;
+        light.power = poly.area * request.emission.glowMean *
+                      (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
+
+        CoplanarPiece piece;
+        piece.light = light;
+        piece.kind = kCoplanarKindGlowClipped;
+        std::copy_n(tri.normal, 3, piece.normal);
+        piece.area = poly.area;
+        piece.hasAffineUv = true;
+        piece.worldVerts.reserve(size_t(poly.numVerts));
+        piece.uvVerts.reserve(size_t(poly.numVerts));
+        for (int k = 0; k < poly.numVerts; k++)
+        {
+            const float u = poly.uvVerts[k].data[0];
+            const float v = poly.uvVerts[k].data[1];
+            piece.worldVerts.push_back({ { fit.C[0] + fit.A[0] * u + fit.B[0] * v,
+                                           fit.C[1] + fit.A[1] * u + fit.B[1] * v,
+                                           fit.C[2] + fit.A[2] * u + fit.B[2] * v } });
+            piece.uvVerts.push_back(poly.uvVerts[k]);
+        }
+        InitCoplanarPieceBounds(piece);
+        outPieces.push_back(std::move(piece));
+    }
+    return true;
+}
+
+void AddUnclippedDynamicPiece(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
+                              const std::vector<QrFloat3D> &triPos,
+                              const std::vector<QrFloat2D> &triUv, const AffineFit3D &fit,
+                              bool fitted, std::vector<CoplanarPiece> &outPieces)
+{
+    EditorEmissiveLight light;
+    ApplyDynamicEmitFields(emit, tri, tri.center, light);
+    QrTexturedAreaLightUploadInfo &info = light.info;
+    if (fitted)
+    {
+        info.numVerts = 3;
+        std::copy_n(fit.A, 3, info.A.data);
+        std::copy_n(fit.B, 3, info.B.data);
+        std::copy_n(fit.C, 3, info.C.data);
+        for (int corner = 0; corner < 3; corner++)
+        {
+            info.uvVerts[corner] = triUv[size_t(corner)];
+        }
+    }
+    else if (!BuildSquaredAreaLight(tri.center, tri.area, info))
+    {
+        return;
+    }
+    info.fit = 1;
+
+    const float *c = info.color.data;
+    light.power =
+        info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
+
+    CoplanarPiece piece;
+    piece.light = light;
+    piece.kind = fitted ? kCoplanarKindFitted : kCoplanarKindSquared;
+    std::copy_n(tri.normal, 3, piece.normal);
+    piece.area = tri.area;
+    piece.hasAffineUv = fitted;
+    piece.worldVerts = triPos;
+    piece.uvVerts = triUv;
+    InitCoplanarPieceBounds(piece);
+    outPieces.push_back(std::move(piece));
+}
+
+std::vector<CoplanarPiece> CollectDynamicCoplanarPieces(const DynamicTriEmitParams &emit,
+                                                        const std::vector<ModelTriRank> &ranked)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    const bool clipGlow =
+        emit.masked && request.emission.hasGlow &&
+        request.emission.glowUvMax[0] > request.emission.glowUvMin[0] &&
+        request.emission.glowUvMax[1] > request.emission.glowUvMin[1];
+    std::vector<CoplanarPiece> pieces;
+    const size_t scanCount = std::min<size_t>(ranked.size(), kMaxDynamicCoplanarScanTris);
+    pieces.reserve(scanCount);
+    std::vector<QrFloat3D> triPos(3);
+    std::vector<QrFloat2D> triUv(3);
+    for (size_t t = 0; t < scanCount; t++)
+    {
+        const ModelTriRank &tri = ranked[t];
+        for (int corner = 0; corner < 3; corner++)
+        {
+            const QrVertex &v =
+                (*request.vertices)[(*request.indices)[tri.triIndex + size_t(corner)]];
+            triPos[size_t(corner)] = { v.position[0], v.position[1], v.position[2] };
+            triUv[size_t(corner)] = { v.texCoord[0], v.texCoord[1] };
+        }
+        AffineFit3D fit;
+        const bool fitted = FitFaceUvToPosition(triPos, triUv, fit.A, fit.B, fit.C) &&
+                            IsFiniteAffineMap(fit.A, fit.B, fit.C);
+        if (clipGlow && fitted)
+        {
+            if (AddClippedDynamicGlowPieces(emit, tri, triUv, fit, pieces))
+            {
+                continue;
+            }
+            if (!DoesUvRangeOverlapGlow(triUv.data(), 3u, request.emission))
+            {
+                continue;
+            }
+        }
+        if (clipGlow && !fitted && !AllowsDegenerateGlowFallback(emit.masked, request.emission, triUv.data(), 3u))
+        {
+            continue;
+        }
+        AddUnclippedDynamicPiece(emit, tri, triPos, triUv, fit, fitted, pieces);
+    }
+    return pieces;
+}
+
+void BuildMergedCoplanarDynamicLights(const DynamicTriEmitParams &emit,
+                                      const std::vector<ModelTriRank> &ranked, int32_t maxPolys,
+                                      int32_t &budget, std::vector<EditorEmissiveLight> &outLights)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    std::vector<CoplanarPiece> pieces = CollectDynamicCoplanarPieces(emit, ranked);
+    if (pieces.empty())
+    {
+        return;
+    }
+    std::vector<CoplanarMergedOutput> outputs;
+    BuildMergedCoplanarPieces(pieces, kDynamicMinEmitArea, outputs);
+    std::stable_sort(outputs.begin(), outputs.end(),
+                     [](const CoplanarMergedOutput &a, const CoplanarMergedOutput &b) {
+                         return a.light.info.area > b.light.info.area;
+                     });
+    const int32_t take =
+        std::min<int32_t>(int32_t(outputs.size()), std::min(maxPolys, budget));
+    for (int32_t t = 0; t < take; t++)
+    {
+        EditorEmissiveLight item = outputs[size_t(t)].light;
+        item.info.uniqueID = request.nextUniqueId != nullptr
+                                 ? ((*request.nextUniqueId)++)
+                                 : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+        outLights.push_back(item);
+        budget--;
+    }
 }
 
 bool CanBuildDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request, int32_t &outBudget,
@@ -2848,6 +4007,31 @@ void AppendCappedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
     }
 }
 
+void BuildDirectionalDynamicMeshLights(const DynamicTriEmitParams &emit,
+                                     const std::vector<ModelTriRank> &ranked, int32_t maxPolys,
+                                     int32_t &budget, std::vector<EditorEmissiveLight> &outLights)
+{
+    const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
+    std::vector<EditorEmissiveLight> candidates;
+    candidates.reserve(scanCount);
+    std::vector<QrFloat3D> triPos(3);
+    std::vector<QrFloat2D> triUv(3);
+    for (size_t t = 0; t < scanCount; t++)
+    {
+        AppendDynamicMeshTriangleLights(emit, ranked[t], triPos, triUv, candidates);
+    }
+    if (candidates.empty())
+    {
+        return;
+    }
+    MergeDynamicDirectionalCandidates(emit.request.emission, candidates);
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
+                         return a.info.area > b.info.area;
+                     });
+    AppendCappedDynamicMeshLights(emit.request, candidates, maxPolys, budget, outLights);
+}
+
 void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request,
                                       std::vector<EditorEmissiveLight> &outLights)
 {
@@ -2858,20 +4042,44 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
         return;
     }
 
+    const EditorRenderSettings &settings = *request.settings;
+    const EditorMaterialParams &params = *request.params;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
     const bool masked =
         request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
+    const float globalFactor =
+        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
+    DynamicTriEmitParams emit{
+        request,
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
+        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
+        masked,
+        0.0f,
+        0.0f,
+    };
+    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
+                 emit.outerRad);
+
+    const bool directionalMode =
+        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
     const EditorMaterialEmission *glowFilter =
         (masked && request.emission.hasGlow) ? &request.emission : nullptr;
+    const float minInputArea = directionalMode ? kDynamicMinEmitArea : kDynamicMinInputTriArea;
     const std::vector<ModelTriRank> ranked =
-        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter);
+        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter, minInputArea);
     if (ranked.empty())
     {
         return;
     }
 
-    const std::vector<EditorEmissiveLight> candidates =
-        CollectDynamicMeshLightCandidates(request, ranked, masked);
-    AppendCappedDynamicMeshLights(request, candidates, maxPolys, budget, outLights);
+    if (!directionalMode)
+    {
+        BuildMergedCoplanarDynamicLights(emit, ranked, maxPolys, budget, outLights);
+    }
+    else
+    {
+        BuildDirectionalDynamicMeshLights(emit, ranked, maxPolys, budget, outLights);
+    }
 
     if (request.budgetRemaining != nullptr)
     {

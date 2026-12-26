@@ -72,7 +72,7 @@ bool lightShaftTraceVisible(float3 origin, float3 target)
     }
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
-             RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+             RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     RayDesc ray;
     ray.Origin = origin;

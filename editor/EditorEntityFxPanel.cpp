@@ -451,6 +451,7 @@ void EditorApp::LoadEffectsSession()
     m_entityFx.recipeEditing = false;
     m_entityFx.catalogDirty = true;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.previewRuntime.Reset();
 
     if (!m_entityFx.bindings.empty())
@@ -506,6 +507,7 @@ bool EditorApp::SaveEffectsSession()
     m_effectsTouched = false;
     m_runtime.ConfigureEntityEffectsWatchPaths(m_sessionPaths.effects,
                                                m_entityFx.baseEffectsPath);
+    m_entityFx.mapDocDirty = true;
     PrintMessage(("entity fx: saved " + m_sessionPaths.effects).c_str(), this);
     return true;
 }
@@ -516,6 +518,7 @@ void EditorApp::MarkEntityFxEdited(bool rebuildPreview)
     {
         m_entityFx.previewDocDirty = true;
     }
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     if (m_playProcess.handle != 0 && m_entityFx.liveSyncPlayLevel && m_entityFx.autoSaveLive)
     {
@@ -806,19 +809,30 @@ std::string EditorApp::ResolveEntityFxWantedModelPath(const std::string &modelPa
     {
         return modelPath;
     }
-    if (m_entityFx.selectedBinding < 0 ||
-        size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
+    if (m_entityFx.selectedBinding >= 0 &&
+        size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
     {
-        return {};
+        const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
+        if (!b.previewModel.empty())
+        {
+            return b.previewModel;
+        }
+        if (b.matchType == qray::fx::EffectMatchType::Model && !b.match.empty())
+        {
+            return b.match;
+        }
     }
-    const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
-    if (!b.previewModel.empty())
+    if (m_entityFx.hasSelectedCatalogItem)
     {
-        return b.previewModel;
-    }
-    if (b.matchType == qray::fx::EffectMatchType::Model && !b.match.empty())
-    {
-        return b.match;
+        if (!m_entityFx.selectedCatalogItem.previewModel.empty())
+        {
+            return m_entityFx.selectedCatalogItem.previewModel;
+        }
+        if (m_entityFx.selectedCatalogItem.matchType == qray::fx::EffectMatchType::Model &&
+            !m_entityFx.selectedCatalogItem.matchKey.empty())
+        {
+            return m_entityFx.selectedCatalogItem.matchKey;
+        }
     }
     return {};
 }
@@ -938,6 +952,98 @@ void EditorApp::SyncEntityFxRuntime()
     m_entityFx.previewDocDirty = false;
 }
 
+void EditorApp::SyncMapEntityEffectsDocument()
+{
+    if (!m_entityFx.mapDocDirty)
+    {
+        return;
+    }
+    qray::fx::EntityEffectsDocument liveDoc;
+    liveDoc.version = 1;
+    liveDoc.bindings = m_entityFx.bindings;
+    m_runtime.entityEffectsRuntime.SetDocument(liveDoc);
+    m_entityFx.mapDocDirty = false;
+    m_runtime.particlesDirty = true;
+}
+
+void EditorApp::StepMapEntityEffects(float deltaSeconds)
+{
+    if (IsEntityFxPreviewActive())
+    {
+        if (!m_entityFx.wasPreviewActive)
+        {
+            m_runtime.entityEffectsRuntime.Reset();
+            m_runtime.particlesDirty = true;
+            m_entityFx.wasPreviewActive = true;
+        }
+        return;
+    }
+    if (m_entityFx.wasPreviewActive)
+    {
+        m_runtime.entityEffectsRuntime.Reset();
+        m_runtime.particlesDirty = true;
+        m_entityFx.wasPreviewActive = false;
+    }
+    SyncMapEntityEffectsDocument();
+    if (!m_runtime.entityEffectsRuntime.HasActiveEffects())
+    {
+        return;
+    }
+    std::vector<qray::fx::EntityObservation> obs;
+    obs.reserve(m_scene.aliasInstances.size() + m_scene.spriteMarkers.size());
+    for (size_t i = 0; i < m_scene.aliasInstances.size(); ++i)
+    {
+        const EditorAliasInstance &inst = m_scene.aliasInstances[i];
+        if (!m_runtime.entityEffectsRuntime.HasBindingFor(
+                qray::fx::EffectBindingSection::EntityFx, inst.className.c_str(),
+                inst.modelName.c_str(), nullptr))
+        {
+            continue;
+        }
+        qray::fx::EntityObservation o = {};
+        o.instanceId = inst.uniqueID != 0u ? inst.uniqueID : (0x100000ull + uint64_t(i));
+        o.classname = inst.className.c_str();
+        o.model = inst.modelName.c_str();
+        for (int a = 0; a < 3; ++a)
+        {
+            o.origin[a] = inst.origin[a] / kEditorUnitsPerMeter;
+            o.prevOrigin[a] = o.origin[a];
+        }
+        o.radius = std::max(0.05f, inst.modelSizeMeters);
+        const uint32_t cluster = ResolveEditorLightCluster(m_scene, inst.origin);
+        o.cluster = cluster == QR_CLUSTER_NONE ? 0u : cluster;
+        o.isStatic = true;
+        o.transformValid = true;
+        obs.push_back(o);
+    }
+    for (size_t i = 0; i < m_scene.spriteMarkers.size(); ++i)
+    {
+        const EditorSpriteMarker &m = m_scene.spriteMarkers[i];
+        if (!m_runtime.entityEffectsRuntime.HasBindingFor(
+                qray::fx::EffectBindingSection::EntityFx, m.className.c_str(),
+                m.spriteModel.c_str(), nullptr))
+        {
+            continue;
+        }
+        qray::fx::EntityObservation o = {};
+        o.instanceId = 0x200000ull + uint64_t(i);
+        o.classname = m.className.c_str();
+        o.model = m.spriteModel.c_str();
+        for (int a = 0; a < 3; ++a)
+        {
+            o.origin[a] = m.origin[a] / kEditorUnitsPerMeter;
+            o.prevOrigin[a] = o.origin[a];
+        }
+        o.radius = 0.25f;
+        const uint32_t cluster = ResolveEditorLightCluster(m_scene, m.origin);
+        o.cluster = cluster == QR_CLUSTER_NONE ? 0u : cluster;
+        o.isStatic = true;
+        o.transformValid = true;
+        obs.push_back(o);
+    }
+    m_runtime.StepEntityEffects(m_instance, m_cameraPosition, deltaSeconds, obs.data(), obs.size());
+}
+
 void EditorApp::TriggerEntityFxPreviewEvent()
 {
     if (m_entityFx.selectedBinding < 0 ||
@@ -1044,6 +1150,7 @@ void EditorApp::ResetActiveEntityFx()
     m_entityFx.previewRuntime.Reset();
     m_entityFx.previewHasPrevOrigin = false;
     m_entityFx.previewDocDirty = true;
+    m_entityFx.mapDocDirty = true;
     m_entityFx.catalogDirty = true;
     ClearDirtyFlagIfClean();
 }
@@ -1301,20 +1408,29 @@ void EditorApp::DrawEntityFxCatalogToolbar()
     if (ImGui::Button("+ Entity FX"))
     {
         qray::fx::EffectBinding b;
-        b.name = UniqueBindingName(m_entityFx.bindings, "entity_fx");
         b.section = qray::fx::EffectBindingSection::EntityFx;
-        b.matchType = qray::fx::EffectMatchType::Model;
-        if (!m_previewModelPath.empty())
+        if (m_entityFx.hasSelectedCatalogItem &&
+            m_entityFx.selectedCatalogItem.section == qray::fx::EffectBindingSection::EntityFx)
         {
+            b.name = UniqueBindingName(m_entityFx.bindings, m_entityFx.selectedCatalogItem.matchKey);
+            b.matchType = m_entityFx.selectedCatalogItem.matchType;
+            b.match = m_entityFx.selectedCatalogItem.matchKey;
+            b.eventFilter = m_entityFx.selectedCatalogItem.defaultEvent;
+            b.previewModel = m_entityFx.selectedCatalogItem.previewModel;
+        }
+        else if (!m_previewModelPath.empty())
+        {
+            b.name = UniqueBindingName(m_entityFx.bindings, "entity_fx");
+            b.matchType = qray::fx::EffectMatchType::Model;
             b.match = m_previewModelPath;
             b.previewModel = m_previewModelPath;
         }
         else
         {
+            b.name = UniqueBindingName(m_entityFx.bindings, "entity_fx");
             b.match = "classname";
             b.matchType = qray::fx::EffectMatchType::Classname;
         }
-        b.slots.push_back(qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles));
         m_entityFx.bindings.push_back(std::move(b));
         SelectEntityFxBinding(int32_t(m_entityFx.bindings.size() - 1), false);
         MarkEntityFxEdited(true);
@@ -1327,10 +1443,6 @@ void EditorApp::DrawEntityFxCatalogToolbar()
         b.section = qray::fx::EffectBindingSection::EventBinding;
         b.matchType = qray::fx::EffectMatchType::Event;
         b.match = "event_name";
-        qray::fx::EffectSlot slot =
-            qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
-        slot.trigger = qray::fx::EffectSlotTrigger::OnImpact;
-        b.slots.push_back(slot);
         m_entityFx.bindings.push_back(std::move(b));
         SelectEntityFxBinding(int32_t(m_entityFx.bindings.size() - 1), false);
         MarkEntityFxEdited(true);
@@ -1360,7 +1472,7 @@ void EditorApp::DrawEntityFxCatalogToolbar()
     ImGui::EndDisabled();
 }
 
-int32_t EditorApp::SelectOrCreateEntityFxCatalogBinding(const EntityFxCatalogItem &item)
+int32_t EditorApp::FindEntityFxCatalogBinding(const EntityFxCatalogItem &item) const
 {
     for (size_t bi = 0; bi < m_entityFx.bindings.size(); ++bi)
     {
@@ -1371,6 +1483,16 @@ int32_t EditorApp::SelectOrCreateEntityFxCatalogBinding(const EntityFxCatalogIte
             return int32_t(bi);
         }
     }
+    return -1;
+}
+
+int32_t EditorApp::CreateEntityFxBindingFromCatalog(const EntityFxCatalogItem &item)
+{
+    const int32_t existing = FindEntityFxCatalogBinding(item);
+    if (existing >= 0)
+    {
+        return existing;
+    }
     qray::fx::EffectBinding b;
     b.name = UniqueBindingName(m_entityFx.bindings, item.matchKey);
     b.section = item.section;
@@ -1378,17 +1500,74 @@ int32_t EditorApp::SelectOrCreateEntityFxCatalogBinding(const EntityFxCatalogIte
     b.match = item.matchKey;
     b.eventFilter = item.defaultEvent;
     b.previewModel = item.previewModel;
-    qray::fx::EffectSlot slot =
-        qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
-    if (item.section == qray::fx::EffectBindingSection::EventBinding)
-    {
-        slot.trigger = qray::fx::EffectSlotTrigger::OnImpact;
-    }
-    b.slots.push_back(slot);
     m_entityFx.bindings.push_back(std::move(b));
     MarkEntityFxEdited(true);
     return int32_t(m_entityFx.bindings.size() - 1);
 }
+
+void EditorApp::SelectEntityFxCatalogItem(const EntityFxCatalogItem &item)
+{
+    m_entityFx.selectedCatalogItem = item;
+    m_entityFx.hasSelectedCatalogItem = true;
+    const int32_t found = FindEntityFxCatalogBinding(item);
+    if (found >= 0)
+    {
+        SelectEntityFxBinding(found, true);
+        return;
+    }
+    SelectEntityFxBinding(-1, false);
+    if (!item.previewModel.empty())
+    {
+        EnsureEntityFxPreviewModel(item.previewModel);
+    }
+    else if (item.matchType == qray::fx::EffectMatchType::Model)
+    {
+        EnsureEntityFxPreviewModel(item.matchKey);
+    }
+}
+
+namespace
+{
+
+int CountCatalogItemBindings(const std::vector<qray::fx::EffectBinding> &bindings,
+                             const EditorApp::EntityFxCatalogItem &item)
+{
+    int count = 0;
+    const std::string key = NormalizeMatchKeyEff(item.matchKey);
+    for (const qray::fx::EffectBinding &b : bindings)
+    {
+        if (b.section == item.section && b.matchType == item.matchType &&
+            NormalizeMatchKeyEff(b.match) == key)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool IsCatalogItemSelected(bool hasSelected, const EditorApp::EntityFxCatalogItem &selected,
+                           const EditorApp::EntityFxCatalogItem &item)
+{
+    return hasSelected && selected.section == item.section &&
+           selected.matchType == item.matchType &&
+           NormalizeMatchKeyEff(selected.matchKey) == NormalizeMatchKeyEff(item.matchKey);
+}
+
+std::string FormatCatalogItemLabel(const EditorApp::EntityFxCatalogItem &item, int boundCount)
+{
+    std::string label = "[" + item.category + "] " + item.displayName;
+    if (boundCount <= 0)
+    {
+        return label;
+    }
+    label += EditorGuiHasIconFont()
+                 ? ("  [" + std::string(EditorGuiIconGlyph(EditorGuiIcon::Plug)) + " " +
+                    std::to_string(boundCount) + "]")
+                 : ("  [bound: " + std::to_string(boundCount) + "]");
+    return label;
+}
+
+} // namespace
 
 void EditorApp::DrawEntityFxCatalogList(const std::string &needle)
 {
@@ -1402,27 +1581,13 @@ void EditorApp::DrawEntityFxCatalogList(const std::string &needle)
             continue;
         }
         ++visibleCount;
-        int boundCount = 0;
-        for (const qray::fx::EffectBinding &b : m_entityFx.bindings)
+        const int boundCount = CountCatalogItemBindings(m_entityFx.bindings, item);
+        const bool isSelected = IsCatalogItemSelected(m_entityFx.hasSelectedCatalogItem,
+                                                      m_entityFx.selectedCatalogItem, item);
+        const std::string label = FormatCatalogItemLabel(item, boundCount);
+        if (ImGui::Selectable((label + "###efcat" + std::to_string(ci)).c_str(), isSelected))
         {
-            if (b.section == item.section && b.matchType == item.matchType &&
-                NormalizeMatchKeyEff(b.match) == NormalizeMatchKeyEff(item.matchKey))
-            {
-                ++boundCount;
-            }
-        }
-        std::string label = "[" + item.category + "] " + item.displayName;
-        if (boundCount > 0)
-        {
-            label += EditorGuiHasIconFont()
-                         ? ("  [" + std::string(EditorGuiIconGlyph(EditorGuiIcon::Plug)) + " " +
-                            std::to_string(boundCount) + "]")
-                         : ("  [bound: " + std::to_string(boundCount) + "]");
-        }
-        if (ImGui::Selectable((label + "###efcat" + std::to_string(ci)).c_str(), false))
-        {
-            const int32_t found = SelectOrCreateEntityFxCatalogBinding(item);
-            SelectEntityFxBinding(found, true);
+            SelectEntityFxCatalogItem(item);
         }
         if (ImGui::IsItemHovered() && !item.source.empty())
         {
@@ -1540,13 +1705,29 @@ void EditorApp::DrawEntityFxBindingInspector()
     if (m_entityFx.selectedBinding < 0 ||
         size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
     {
-        ImGui::TextDisabled("Select or create a binding above to edit its slots.");
+        if (m_entityFx.hasSelectedCatalogItem)
+        {
+            ImGui::TextWrapped("Selected: [%s] %s", m_entityFx.selectedCatalogItem.category.c_str(),
+                               m_entityFx.selectedCatalogItem.displayName.c_str());
+            ImGui::TextDisabled("No effect binding configured yet.");
+            if (ImGui::Button("+ Create Binding"))
+            {
+                const int32_t created =
+                    CreateEntityFxBindingFromCatalog(m_entityFx.selectedCatalogItem);
+                SelectEntityFxBinding(created, false);
+            }
+        }
+        else
+        {
+            ImGui::TextDisabled("Select an item above or click '+ Entity FX' / '+ Event' to bind effects.");
+        }
         return;
     }
     qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
     bool edited = EditorGuiCheckbox("entity_fx.enabled", &b.enabled);
     DrawEntityFxBindingMatchFields(b, edited);
 
+    bool deleted = false;
     ImGui::BeginDisabled(m_entityFx.bindings.empty());
     if (ImGui::Button("Delete Binding"))
     {
@@ -1556,10 +1737,14 @@ void EditorApp::DrawEntityFxBindingInspector()
             m_entityFx.bindings.erase(m_entityFx.bindings.begin() + ptrdiff_t(rem));
             SelectEntityFxBinding(std::min(rem, int32_t(m_entityFx.bindings.size()) - 1), false);
             MarkEntityFxEdited(true);
-            return;
+            deleted = true;
         }
     }
     ImGui::EndDisabled();
+    if (deleted)
+    {
+        return;
+    }
     ImGui::SameLine();
     const std::string focusModel = ResolveEntityFxWantedModelPath({});
     if (ImGui::Button("Focus Model") && !focusModel.empty())

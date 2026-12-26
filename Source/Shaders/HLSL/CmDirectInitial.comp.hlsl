@@ -16,9 +16,11 @@
 //
 // Direct ReSTIR, dispatch 1 of 2 (only when ReSTIR is on): initial candidates (grid / cluster /
 // global lights plus the sun), the canonical shadow test BEFORE reuse, and the temporal merge of
-// the previous frame's final reservoir. Writes the intermediate slot only; RtRaygenDirect.rgen
+// the previous frame's final reservoir. Writes the intermediate slot only; CmDirect.comp
 // then does the current-frame spatial reuse, the final visibility and the shading.
 
+#define COMPUTE_SHADER_INLINE_RT 1
+#define QR_INLINE_SHADOW_FULL 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 0
 
 #define DESC_SET_TLAS 0
@@ -40,10 +42,14 @@
 #include "Subsurface.hlsli"
 #include "DirectRestirShading.hlsli"
 
-[shader("raygeneration")]
-void main()
+[numthreads(8, 4, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-    const int2 pix = (int2)DispatchRaysIndex().xy;
+    const int2 pix = int2(dispatchThreadID.xy);
+    if (pix.x >= int(globalUniform.renderWidth) || pix.y >= int(globalUniform.renderHeight))
+    {
+        return;
+    }
 
     float metallic = 0.0;
     Surface surf = q2DirectFetchMinimalSurface(pix, metallic);

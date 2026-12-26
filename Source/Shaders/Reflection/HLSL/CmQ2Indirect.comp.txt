@@ -12,6 +12,13 @@
 [1] offset 4 uint32
 [2] offset 8 uint32
 [3] offset 12 uint32
+=== block set 13 binding 5
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
 === block set 2 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -306,15 +313,17 @@
 [3] offset 36 float32
 [4] offset 40 uint32
 [5] offset 44 uint32
-=== builtin LaunchIdKHR
+=== builtin GlobalInvocationId
 v3(int32)
 === capability ImageQuery
 declared
-=== capability RayTracingKHR
+=== capability RayQueryKHR
 declared
 === capability RuntimeDescriptorArray
 declared
 === capability SampledImageArrayNonUniformIndexing
+declared
+=== capability Shader
 declared
 === capability ShaderNonUniform
 declared
@@ -454,6 +463,10 @@ UniformConstant
 sampler
 === descriptor set 13 binding 4: storage class
 UniformConstant
+=== descriptor set 13 binding 5
+struct nonwritable
+=== descriptor set 13 binding 5: storage class
+StorageBuffer
 === descriptor set 2 binding 0
 struct
 === descriptor set 2 binding 0: storage class
@@ -575,7 +588,8 @@ struct
 === descriptor set 9 binding 0: storage class
 StorageBuffer
 === entry point
-RayGenerationKHR main
-=== extension SPV_KHR_ray_tracing
+GLCompute main
+=== extension SPV_KHR_ray_query
 declared
 === workgroup size
+8 4 1
