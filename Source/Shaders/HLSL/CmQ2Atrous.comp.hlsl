@@ -657,13 +657,8 @@ filter_image(
                 && all(p_hf >= int2(0, 0))
                 && all(p_hf < int2(width, height));
 
-            const bool reuseHfTapForSpec = do_hf && (roughness_center >= 0.22);
-            const int2 p_spec = reuseHfTapForSpec
-                ? p_hf
-                : (ipos + int2(xx * step_size, yy * step_size));
-            const bool spec_in_bounds = reuseHfTapForSpec
-                ? hf_in_bounds
-                : (all(p_spec >= int2(0, 0)) && all(p_spec < int2(width, height)));
+            const int2 p_spec = ipos + int2(xx * step_size, yy * step_size);
+            const bool spec_in_bounds = all(p_spec >= int2(0, 0)) && all(p_spec < int2(width, height));
 
             float3 normal_spec = normal_center;
             float3 geo_normal_spec = geo_normal_center;
@@ -726,7 +721,7 @@ filter_image(
 
             if (hf_in_bounds)
             {
-                const bool same_tap_as_spec = (reuseHfTapForSpec || (hf_rot == 0)) && do_spec;
+                const bool same_tap_as_spec = (hf_rot == 0) && do_spec;
                 if (!same_tap_as_spec || spec_gbuffer_loaded)
                 {
                     const float depth_hf = same_tap_as_spec

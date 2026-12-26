@@ -3684,6 +3684,8 @@ public:
         state.pipeline = pipeline;
         state.addBindingSet(fbSet).addBindingSet(guSet).addBindingSet(indirectSet);
         cmd->setComputeState(state);
+        const uint32_t zeroPush = 0u;
+        cmd->setPushConstants(&zeroPush, sizeof(zeroPush));
         cmd->dispatch(W / 16u, H / 16u);
         cmd->close();
         device->executeCommandList(cmd);
@@ -3735,6 +3737,16 @@ private:
         q2ColorTex = MakeTex(FB_IMAGE_INDEX_Q2_COLOR);
         screenEmisRtTex = MakeTex(FB_IMAGE_INDEX_SCREEN_EMIS_R_T);
 
+        nvrhi::TextureDesc srDesc;
+        srDesc.width = 1u;
+        srDesc.height = 1u;
+        srDesc.format = nvrhi::Format::RGBA16_FLOAT;
+        srDesc.isUAV = true;
+        srDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        srDesc.keepInitialState = true;
+        screenRadianceTex = device->createTexture(srDesc);
+        Require(screenRadianceTex != nullptr, "create PrepareHdr screen radiance texture");
+
         nvrhi::BindingLayoutDesc ldesc;
         ldesc.visibility = nvrhi::ShaderType::Compute;
         ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
@@ -3771,20 +3783,27 @@ private:
         guLayout = Layout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
         guSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
             nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
-        indirectLayout = Layout(device, { nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0) });
-        indirectSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
-            nvrhi::BindingSetItem::StructuredBuffer_UAV(0, indirectBuf)), indirectLayout);
+        indirectLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0),
+            nvrhi::BindingLayoutItem::Texture_UAV(1),
+        });
+        indirectSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, indirectBuf))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, screenRadianceTex)), indirectLayout);
         Require(indirectLayout != nullptr && indirectSet != nullptr, "create PrepareHdr indirect set");
-        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv", { fbLayout, guLayout, indirectLayout });
+        pushLayout = Layout(device, { nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)) });
+        Require(pushLayout != nullptr, "create PrepareHdr push layout");
+        pipeline = Pipeline(device, shaders + "/CmPrepareHdr.comp.spv",
+                            { fbLayout, guLayout, indirectLayout, pushLayout });
     }
 
     nvrhi::IDevice *device;
-    nvrhi::BindingLayoutHandle fbLayout, guLayout, indirectLayout;
+    nvrhi::BindingLayoutHandle fbLayout, guLayout, indirectLayout, pushLayout;
     nvrhi::BindingSetHandle fbSet, guSet, indirectSet;
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::BufferHandle guBuf, indirectBuf;
     nvrhi::TextureHandle finalTex, bloomInputTex, reflRefrTex, throughputTex, emisTex, godRaysTex, glassTex;
-    nvrhi::TextureHandle q2ColorTex, screenEmisRtTex;
+    nvrhi::TextureHandle q2ColorTex, screenEmisRtTex, screenRadianceTex;
 };
 
 void CheckMultiLampBrightRoomEmissionAndBloom(nvrhi::IDevice *device, const std::string &shaders)

@@ -3631,9 +3631,13 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveSync(uint32_t frameIndex,
         cmdPrimary->open();
         RecordTracedRasterSky(cmdPrimary, frameIndex, sky, state.pUniform);
         BeginGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        const bool primaryGlassBlur =
+            state.pUniform != nullptr && state.pUniform->glassBlur != 0u &&
+            accelStructs != nullptr && accelStructs->HasGlassInstances();
         rtPrimaryPass->Render(
             cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
-            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
+            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height,
+            primaryGlassBlur);
         EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
         accelStructs->RecordVisibilityProbe(
             cmdPrimary, frameIndex, worldUniformBuffer.Get(), rtPrimaryPass->GetRayStatsSet(frameIndex).Get());
@@ -3743,9 +3747,13 @@ void NvrhiFrameSkeleton::RecordParallelSceneWaveAsync(uint32_t frameIndex,
         cmdPrimary->open();
         RecordTracedRasterSky(cmdPrimary, frameIndex, sky, state.pUniform);
         BeginGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        const bool primaryGlassBlur =
+            state.pUniform != nullptr && state.pUniform->glassBlur != 0u &&
+            accelStructs != nullptr && accelStructs->HasGlassInstances();
         rtPrimaryPass->Render(
             cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
-            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
+            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height,
+            primaryGlassBlur);
         EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
         accelStructs->RecordVisibilityProbe(
             cmdPrimary, frameIndex, worldUniformBuffer.Get(), rtPrimaryPass->GetRayStatsSet(frameIndex).Get());
@@ -4445,13 +4453,17 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         StartAsyncIdTech8Phase1b(commandList, frameIndex, passVertexData, asyncPrepass);
 
         BeginGpuPass(commandList, frameIndex, GPU_PASS_PRIMARY);
+        const bool primaryGlassBlur =
+            uniform != nullptr && uniform->glassBlur != 0u &&
+            accelStructs != nullptr && accelStructs->HasGlassInstances();
         rtPrimaryPass->Render(
             commandList, frameIndex,
             accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
             worldUniformBuffer.Get(),
             passVertexData,
             sky.framebuffers,
-            sky.width, sky.height);
+            sky.width, sky.height,
+            primaryGlassBlur);
         EndGpuPass(commandList, frameIndex, GPU_PASS_PRIMARY);
         if (accelStructs != nullptr)
         {

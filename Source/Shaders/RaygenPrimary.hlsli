@@ -307,7 +307,7 @@ void storeQ2GBuffer(
     {
         framebufQ2GodRaysThroughputDist[pix] = float4(1.0, 1.0, 1.0, distToLight);
     }
-    if (needGradient || needLegacyGi)
+    if (needGradient)
     {
         framebufQ2RngSeed[pix]              = (uint4)getRandomSeed(pix, globalUniform.frameId);
     }
@@ -777,7 +777,10 @@ void main()
     ShPayload currentPayload;
     currentPayload.instIdAndIndex           = primaryToReflRefrBuf.g;
 
-    float4 q2FogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
+    const uint fogMask = SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID;
+    float4 q2FogAccum = ((globalUniform.sceneFeatureParams.x & fogMask) != 0u)
+        ? framebufQ2FogAccum_Sampled.Load(int3(pix, 0))
+        : (float4)0.0;
 
 
 
@@ -1174,7 +1177,10 @@ void main()
     const float q2HalfConeAngle           = q2BounceThroughput.w;
     float4 q2Transparent                  = framebufQ2Transparent.Load(pix);
 
-    float4 q2FogAccum                     = framebufQ2FogAccum.Load(pix);
+    const uint fogMask = SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID;
+    float4 q2FogAccum = ((globalUniform.sceneFeatureParams.x & fogMask) != 0u)
+        ? framebufQ2FogAccum.Load(pix)
+        : (float4)0.0;
 
     RayCone rayCone;
     rayCone.width = 0;

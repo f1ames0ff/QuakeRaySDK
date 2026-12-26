@@ -14,11 +14,15 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Shared direct-lighting shading core used by both CmDirectShade.comp.hlsl (inline RayQuery)
-// and fallback RtRaygenDirect.rgen.hlsl (RT pipeline).
+// Shared direct-lighting shading core used by RtRaygenDirect.rgen.hlsl.
 
 #ifndef DIRECT_SHADE_CORE_HLSLI_
 #define DIRECT_SHADE_CORE_HLSLI_
+
+bool directSssFeatureActive()
+{
+    return (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u;
+}
 
 struct DirectAccum
 {
@@ -155,6 +159,12 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
 
         const ShLightEncoded encoded = lightSources[li];
         const uint mLightType = encoded.lightType;
+        bool foundMirrorHit = false;
+        float3 mirrorHitPos = (float3)0.0;
+        float mirrorHitDist = 0.0;
+        float3 mirrorEmit = (float3)0.0;
+        float mirrorHitMask = 0.0;
+
         if (mLightType == LIGHT_TYPE_SPHERE || mLightType == LIGHT_TYPE_SPOT)
         {
             float3 spCenter;
@@ -195,7 +205,11 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
             if (hitMask > 0.0)
             {
                 const float hitAlong = max(tProj - sqrt(max(spRadius * spRadius - distAxis * distAxis, 0.0)), 0.01);
-                addMirrorDirectSpecHit(acc, surf, li, ndotv, surf.position + mirrorR * hitAlong, hitAlong, spColor, hitMask);
+                foundMirrorHit = true;
+                mirrorHitPos = surf.position + mirrorR * hitAlong;
+                mirrorHitDist = hitAlong;
+                mirrorEmit = spColor;
+                mirrorHitMask = hitMask;
             }
         }
         else if (mLightType == LIGHT_TYPE_TRIANGLE)
@@ -210,7 +224,11 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
                                            0.01, globalUniform.rayLength, hitT, hitPos))
                 {
                     const float polySpot = getPolySpotFactor(tri.normal, -mirrorR);
-                    addMirrorDirectSpecHit(acc, surf, li, ndotv, hitPos, hitT, tri.color * polySpot, 1.0);
+                    foundMirrorHit = true;
+                    mirrorHitPos = hitPos;
+                    mirrorHitDist = hitT;
+                    mirrorEmit = tri.color * polySpot;
+                    mirrorHitMask = 1.0;
                 }
             }
         }
@@ -232,7 +250,11 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
                 const float spot = (tal.coneCosOuter > 0.0)
                     ? getSpotFactor(negDenom, tal.coneCosInner, tal.coneCosOuter)
                     : sqrt(negDenom);
-                addMirrorDirectSpecHit(acc, surf, li, ndotv, hitPos, hitT, tal.color * (emissMask * spot), 1.0);
+                foundMirrorHit = true;
+                mirrorHitPos = hitPos;
+                mirrorHitDist = hitT;
+                mirrorEmit = tal.color * (emissMask * spot);
+                mirrorHitMask = 1.0;
             }
         }
         else if (mLightType == LIGHT_TYPE_DTAL_GROUP)
@@ -290,8 +312,17 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
                 const float spot = (g.coneCosOuter > 0.0)
                     ? getSpotFactor(bestNegDenom, g.coneCosInner, g.coneCosOuter)
                     : sqrt(bestNegDenom);
-                addMirrorDirectSpecHit(acc, surf, li, ndotv, bestHitPos, bestT, g.color * (emissMask * spot), 1.0);
+                foundMirrorHit = true;
+                mirrorHitPos = bestHitPos;
+                mirrorHitDist = bestT;
+                mirrorEmit = g.color * (emissMask * spot);
+                mirrorHitMask = 1.0;
             }
+        }
+
+        if (foundMirrorHit)
+        {
+            addMirrorDirectSpecHit(acc, surf, li, ndotv, mirrorHitPos, mirrorHitDist, mirrorEmit, mirrorHitMask);
         }
     }
 
@@ -396,7 +427,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
         accumulateDirectSample(acc, pix, surf, lightIndex, false, seed, (uint)s, lightPdf,
                                light, vis, lightDist, oneOverPdf,
                                min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST), isMirrorSurface, areaSpecDw);
-        if (!lightTraced)
+        if (!lightTraced && directSssFeatureActive())
         {
             acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
         }
@@ -427,7 +458,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
             accumulateDirectSample(acc, pix, surf, uint(LIGHT_INDEX_NONE), true, seed, 0u, 1.0,
                                    sunLight, sunVis, globalUniform.rayLength, 1.0,
                                    Q2_MAX_VIEW_DIR_HIT_DIST, isMirrorSurface, 0.0);
-            if (!sunTraced)
+            if (!sunTraced && directSssFeatureActive())
             {
                 acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
             }
@@ -437,10 +468,11 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
 
 // The visibility of the reservoir's winner: the canonical shadow test of dispatch 1 when the
 // winner is the canonical light (same sample point, same surface), otherwise one ray.
-// Note: q2DirectTraceLight already accounts for RAY_STATS_CATEGORY_SHADOW_DIRECT.
+// Note: shadowRayCount batches all direct rays for a single rayStatsAdd in RtRaygenDirect.rgen.hlsl.
 float3 restirWinnerVisibility(const Surface surf, const LightSample light, const uint lightIndex,
                               const bool isSun, const uint flags, const uint canonicalLight,
-                              const bool isCanonSample, const float3 canonTint)
+                              const bool isCanonSample, const float3 canonTint,
+                              inout uint shadowRayCount)
 {
     float3 vis;
     if (isCanonSample && (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u)
@@ -457,7 +489,8 @@ float3 restirWinnerVisibility(const Surface surf, const LightSample light, const
     }
     else
     {
-        vis = q2DirectTraceLight(surf, light, lightIndex);
+        vis = q2DirectTraceLightNoStats(surf, light, lightIndex);
+        shadowRayCount++;
     }
 
 #ifdef DESC_SET_CLOUD_SHADOW
@@ -505,7 +538,8 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
             const bool facing = q2DirectLightFacing(surf, light, isSun);
             const float3 vis = facing
                 ? restirWinnerVisibility(surf, light, lightIndex, isSun, flags,
-                                         canonicalLight, isCanonSample, canonTint)
+                                         canonicalLight, isCanonSample, canonTint,
+                                         acc.shadowRayCount)
                 : (float3)0.0;
 
             if (!facing || !(getLuminance(vis) > 0.0))
@@ -543,7 +577,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
                                    isSun ? globalUniform.rayLength : lightDist, oneOverPdf,
                                    isSun ? Q2_MAX_VIEW_DIR_HIT_DIST : min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST),
                                    isMirrorSurface, areaSpecDw);
-            if (!facing && !isSun)
+            if (!facing && !isSun && directSssFeatureActive())
             {
                 acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
             }
@@ -570,7 +604,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     }
 
     // The sun's back-lit subsurface term runs only on translucent SSS surfaces (no ray on opaque).
-    if (globalUniform.directionalLightExists != 0 && getSubsurfaceMask(sssData) > 0.0)
+    if (directSssFeatureActive() && globalUniform.directionalLightExists != 0 && getSubsurfaceMask(sssData) > 0.0)
     {
         const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
         const LightSample sunLight = sampleDirectionalLight(sun, surf.position, rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99);
@@ -607,7 +641,7 @@ uint q2DirectShadePixel(const int2 pix)
 
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int  gridCell = q2GetLightGridCell(surf.position);
-    const float4 sssData = ((globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u)
+    const float4 sssData = directSssFeatureActive()
         ? framebufQ2Subsurface_Sampled.Load(int3(pix, 0))
         : (float4)0.0;
     const Q2RestirShadeParams params = q2DirectPixelShadeParams(

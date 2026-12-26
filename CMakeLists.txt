@@ -1334,6 +1334,36 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_hybrid_culling_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_stage32_pipeline_gpu Tests/Stage32PipelineGpuTests.cpp)
+    target_compile_features(qray_stage32_pipeline_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_stage32_pipeline_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_stage32_pipeline_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_stage32_pipeline_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_stage32_pipeline_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_stage32_pipeline_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_stage32_pipeline_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_stage32_pipeline_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_stage32_pipeline_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_stage32_pipeline_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_stage32_pipeline_gpu COMMAND qray_stage32_pipeline_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_stage32_pipeline_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     add_executable(qray_water_caustics_gpu_smoke Tests/WaterCausticsGpuSmoke.cpp)
     target_compile_features(qray_water_caustics_gpu_smoke PRIVATE cxx_std_20)
     target_include_directories(qray_water_caustics_gpu_smoke PRIVATE Include Source)

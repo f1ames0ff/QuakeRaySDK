@@ -73,6 +73,7 @@ namespace
                i == FB_IMAGE_INDEX_Q2_COLOR_SPEC_PREV ||
                i == FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV ||
                i == FB_IMAGE_INDEX_Q2_METALLIC_PREV ||
+               i == FB_IMAGE_INDEX_Q2_RNG_SEED ||
                i == FB_IMAGE_INDEX_Q2_RNG_SEED_PREV ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR ||

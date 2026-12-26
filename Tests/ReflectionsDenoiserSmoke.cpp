@@ -942,6 +942,7 @@ nvrhi::Format MapVkFormat(VkFormat fmt)
     case VK_FORMAT_R32G32B32A32_SFLOAT: return nvrhi::Format::RGBA32_FLOAT;
     case VK_FORMAT_R32G32B32A32_UINT: return nvrhi::Format::RGBA32_UINT;
     case VK_FORMAT_R32G32_SFLOAT: return nvrhi::Format::RG32_FLOAT;
+    case VK_FORMAT_R32G32_UINT: return nvrhi::Format::RG32_UINT;
     case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
     case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;

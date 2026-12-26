@@ -556,6 +556,55 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
         cullMask &= ~INSTANCE_MASK_FIRST_PERSON_VIEWER;
     }
 
+    const float maxRayRange = max(globalUniform.rayLength, 16.0);
+    const float tMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
+    const bool hasGlass = (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
+
+    /* Non-glass surfaces never tint or refract shadow rays (RtAlphaTestShadow.rahit.hlsl),
+       so a single TraceRay resolves visibility; pure opaque scenes also skip any-hit entirely. */
+    if (!hasGlass)
+    {
+        const float3 l = end - start;
+        const float maxDistance = length(l);
+        if (maxDistance <= SHADOW_RAY_EPS)
+        {
+            return (float3)1.0;
+        }
+
+        g_payloadShadow.transmittance = (float3)1.0;
+        g_payloadShadow.isShadowed = 1;
+        g_payloadShadow.glassNormal = (float3)0.0;
+        g_payloadShadow.glassDistance = 0.0;
+        g_payloadShadow.glassParams = (float4)0.0;
+        g_payloadShadow.glassDirection = (float3)0.0;
+        g_payloadShadow.glassPad = 0.0;
+
+        RayDesc rayDesc;
+        rayDesc.Origin = start;
+        rayDesc.TMin = tMin;
+        rayDesc.Direction = l / maxDistance;
+        rayDesc.TMax = max(min(maxDistance - SHADOW_RAY_EPS, maxRayRange), tMin);
+
+        const bool hasAlphaTested = (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+        const uint fastFlags =
+            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER |
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+            RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+            getAdditionalRayFlags() |
+            (hasAlphaTested ? 0u : RAY_FLAG_FORCE_OPAQUE);
+
+        TraceRay(
+            topLevelAS,
+            fastFlags,
+            cullMask,
+            SBT_INDEX_HITGROUP_SHADOW_OFFSET, 0,
+            SBT_INDEX_MISS_SHADOW,
+            rayDesc,
+            g_payloadShadow);
+
+        return (g_payloadShadow.isShadowed == 0) ? (float3)1.0 : (float3)0.0;
+    }
+
     float3 origin = start;
     float3 dirOverride = (float3)0.0;
     float3 transmittance = (float3)1.0;
@@ -590,13 +639,13 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
 
         RayDesc rayDesc;
         rayDesc.Origin = origin;
-        rayDesc.TMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
+        rayDesc.TMin = tMin;
         rayDesc.Direction = l;
-        rayDesc.TMax = maxDistance - SHADOW_RAY_EPS;
+        rayDesc.TMax = max(min(maxDistance - SHADOW_RAY_EPS, maxRayRange), tMin);
 
         TraceRay(
             topLevelAS,
-            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | getAdditionalRayFlags(),
+            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | getAdditionalRayFlags(),
             cullMask,
             SBT_INDEX_HITGROUP_SHADOW_OFFSET, 0,
             SBT_INDEX_MISS_SHADOW,

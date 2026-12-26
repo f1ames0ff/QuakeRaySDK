@@ -139,6 +139,12 @@ bool q2DirectLightFacing(const Surface surf, const LightSample light, const bool
     return !isSun || q2ClusterSeesSky(surf.cluster);
 }
 
+// The shadow ray of a facing sample without atomic ray-stats update (for wave-batched compute paths).
+float3 q2DirectTraceLightNoStats(const Surface surf, const LightSample light, const uint lightIndex)
+{
+    return traceVisibility(surf, light.position, lightIndex);
+}
+
 // The shadow ray of a facing sample (without the cloud term, which is not a ray).
 float3 q2DirectTraceLight(const Surface surf, const LightSample light, const uint lightIndex)
 {

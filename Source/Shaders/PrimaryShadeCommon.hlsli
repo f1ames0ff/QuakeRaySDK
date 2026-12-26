@@ -111,7 +111,7 @@ void storeQ2GBufferCompute(
     {
         framebufQ2GodRaysThroughputDist[pix] = float4(1.0, 1.0, 1.0, distToLight);
     }
-    if (needGradient || needLegacyGi)
+    if (needGradient)
     {
         framebufQ2RngSeed[pix] = (uint4)getRandomSeed(pix, globalUniform.frameId);
     }
