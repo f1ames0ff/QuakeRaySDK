@@ -481,8 +481,7 @@ void main()
         const int2 pixOther = int2( pix.x, pix.y * 2 + ( parity ^ 1 ) );
         pix.y = pix.y * 2 + parity;
 
-        uint seedTexWidth, seedTexHeight;
-        framebufQ2RngSeed_Sampled.GetDimensions( seedTexWidth, seedTexHeight );
+        const uint seedTexHeight = uint(max(globalUniform.renderHeight, 0.0));
 
         if ( pixOther.y < (int)seedTexHeight )
         {
@@ -500,7 +499,9 @@ void main()
         }
     }
 
-    uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    uint seed = (globalUniform.fltEnable.y >= 0.5)
+        ? getRandomSeed(pix, globalUniform.frameId)
+        : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
 
     Surface surf = fetchGbufferSurface( pix );
     if ( !surf.isSky && q2GetIsGradient( pix ) )

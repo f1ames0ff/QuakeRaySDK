@@ -1920,6 +1920,38 @@ bool RhiIdTech8GiPass::BeginParallelFrame(nvrhi::ICommandList *pSetupCmd,
     return true;
 }
 
+nvrhi::ITexture *RhiIdTech8GiPass::PrepareScreenRadianceMip0Target(uint32_t width, uint32_t height)
+{
+    if (!created || width == 0 || height == 0 || !EnsureScreenHistoryTargets(width, height))
+    {
+        return nullptr;
+    }
+    const uint32_t writeSlot = static_cast<uint32_t>(screenCaptureCount & 1ull);
+    return screenRadianceHistory[writeSlot].Get();
+}
+
+void RhiIdTech8GiPass::FinalizeScreenRadianceMip0Capture(nvrhi::ICommandList *pCommandList,
+                                                         uint32_t width,
+                                                         uint32_t height)
+{
+    if (!created || pCommandList == nullptr || width == 0 || height == 0)
+    {
+        return;
+    }
+    const uint32_t writeSlot = static_cast<uint32_t>(screenCaptureCount & 1ull);
+    if (screenRadianceHistory[writeSlot] == nullptr)
+    {
+        return;
+    }
+    pCommandList->setTextureState(
+        screenRadianceHistory[writeSlot],
+        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(0u), nvrhi::MipLevel(1u), 0u, 1u),
+        nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->commitBarriers();
+    DispatchScreenRadianceMips(pCommandList, writeSlot, width, height);
+    screenCaptureCount++;
+}
+
 void RhiIdTech8GiPass::CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
                                              nvrhi::ITexture *pBloomInputTexture,
                                              uint32_t width,

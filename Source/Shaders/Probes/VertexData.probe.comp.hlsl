@@ -147,19 +147,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     p.geomAndPrimIndex = 0u;
     p.baryCoords = float2(0.0, 0.0);
 
-    const float4 packed = packVisibilityBuffer(p);
-    v += packed.x + packed.y + packed.z + packed.w;
+    const uint4 packed = packVisibilityBuffer(p);
+    v += float(packed.x + packed.y + packed.z + packed.w);
     v += float(unpackInstCustomIndexFromVisibilityBuffer(packed));
 
     int instanceID, instCustomIndex;
     int localGeomIndex, primIndex;
     float2 bary;
-    unpackVisibilityBuffer(packed, instanceID, instCustomIndex, localGeomIndex, primIndex, bary);
+    unpackVisibilityBufferRay(packed, float3(0.0, 0.0, 0.0), float3(1.0, 0.0, 0.0),
+                              instanceID, instCustomIndex, localGeomIndex, primIndex, bary);
     v += float(instanceID + instCustomIndex + localGeomIndex + primIndex) + bary.x + bary.y;
-
-    float3 prevWorldPos = float3(0.0, 0.0, 0.0);
-    v += unpackPrevVisibilityBuffer(packed, prevWorldPos) ? 1.0 : 0.0;
-    v += prevWorldPos.x + prevWorldPos.y + prevWorldPos.z;
 
     v += getModelMatrix(0, 0)[0][0];
 

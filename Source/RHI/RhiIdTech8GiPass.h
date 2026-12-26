@@ -115,6 +115,10 @@ public:
                                nvrhi::ITexture *pBloomInputTexture,
                                uint32_t width,
                                uint32_t height);
+    nvrhi::ITexture *PrepareScreenRadianceMip0Target(uint32_t width, uint32_t height);
+    void FinalizeScreenRadianceMip0Capture(nvrhi::ICommandList *pCommandList,
+                                           uint32_t width,
+                                           uint32_t height);
 
 private:
     struct ComposeSetCache

@@ -555,19 +555,19 @@ bool RhiRtIndirectPass::EnsureLegacyRtPipelineCreated()
     {
         const char *fileName;
         nvrhi::ShaderType type;
-        nvrhi::ShaderHandle *out;
+        nvrhi::ShaderHandle RhiRtIndirectPass::*out;
     };
     const LegacyShaderSpec specs[] = {
-        { RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, &raygenShader },
-        { MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &missShader },
-        { SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &shadowMissShader },
-        { CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, &closestHitShader },
-        { ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &anyHitShader },
-        { ANY_HIT_SHADOW_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &shadowAnyHitShader },
+        { RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, &RhiRtIndirectPass::raygenShader },
+        { MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &RhiRtIndirectPass::missShader },
+        { SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, &RhiRtIndirectPass::shadowMissShader },
+        { CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, &RhiRtIndirectPass::closestHitShader },
+        { ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &RhiRtIndirectPass::anyHitShader },
+        { ANY_HIT_SHADOW_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, &RhiRtIndirectPass::shadowAnyHitShader },
     };
     for (const LegacyShaderSpec &spec : specs)
     {
-        if (!LoadShader(spec.fileName, spec.type, *spec.out))
+        if (!LoadShader(spec.fileName, spec.type, this->*spec.out))
         {
             return fail();
         }

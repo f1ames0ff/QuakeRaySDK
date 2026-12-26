@@ -32,7 +32,9 @@ static_assert(offsetof(qray::ShGlobalUniform, finalGatherParams) == 3616 &&
 static_assert(offsetof(qray::ShGlobalUniform, proceduralSkySunDirRadius) == 3664 &&
               offsetof(qray::ShGlobalUniform, proceduralPlanetMeta) == 4096,
               "ShGlobalUniform procedural sky fields must match HLSL cbuffer offsets");
-static_assert(sizeof(qray::ShGlobalUniform) == 4160 && (sizeof(qray::ShGlobalUniform) % 16) == 0,
+static_assert(offsetof(qray::ShGlobalUniform, sceneFeatureParams) == 4160,
+              "ShGlobalUniform::sceneFeatureParams must match HLSL cbuffer offset");
+static_assert(sizeof(qray::ShGlobalUniform) == 4176 && (sizeof(qray::ShGlobalUniform) % 16) == 0,
               "ShGlobalUniform size must match HLSL cbuffer layout");
 
 using namespace qray;
