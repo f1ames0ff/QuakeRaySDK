@@ -195,6 +195,16 @@ bool AreMurkHistoryTexturesReady(const nvrhi::TextureHandle *colorTex,
            tileMaskTex[0] != nullptr && tileMaskTex[1] != nullptr;
 }
 
+bool AreMurkSetInputsReady(const MurkSetKeys &keys,
+                           nvrhi::ITexture *colorPrev,
+                           nvrhi::ITexture *guidePrev,
+                           nvrhi::ITexture *tileMaskPrev)
+{
+    return keys.cb != nullptr && keys.bboxState != nullptr && keys.indirectArgs != nullptr &&
+           keys.colorCur != nullptr && keys.guideCur != nullptr && keys.tileMaskCur != nullptr &&
+           colorPrev != nullptr && guidePrev != nullptr && tileMaskPrev != nullptr;
+}
+
 template <typename Ctx, typename Target>
 void RetireMurkSlotSets(Ctx *frameContext, Target &target, uint32_t writeIndex)
 {
@@ -825,14 +835,11 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
     nvrhi::ITexture *const colorPrev = murkColorTextures[writeIndex ^ 1u].Get();
     nvrhi::ITexture *const guidePrev = murkGuideTextures[writeIndex ^ 1u].Get();
     nvrhi::ITexture *const tileMaskPrev = tileMaskTextures[writeIndex ^ 1u].Get();
-    if (cb == nullptr || bboxBuf == nullptr || indBuf == nullptr ||
-        colorCur == nullptr || guideCur == nullptr || tileMaskCur == nullptr ||
-        colorPrev == nullptr || guidePrev == nullptr || tileMaskPrev == nullptr)
+    const MurkSetKeys keys{ writeIndex, cb, bboxBuf, indBuf, colorCur, guideCur, tileMaskCur };
+    if (!AreMurkSetInputsReady(keys, colorPrev, guidePrev, tileMaskPrev))
     {
         return false;
     }
-
-    const MurkSetKeys keys{ writeIndex, cb, bboxBuf, indBuf, colorCur, guideCur, tileMaskCur };
     if (IsMurkSetCacheValid(target, keys))
     {
         return true;

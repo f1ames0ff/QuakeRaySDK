@@ -4538,6 +4538,47 @@ RhiAccelStructs::WorldAabb ComputeWorldAabbForVerts(const ShVertex *verts,
     }
     return aabb;
 }
+
+bool AppendComponentRefractAabbs(const VertexCollector &collector,
+                                 uint64_t vertexBufferAddress,
+                                 uint64_t transformsBufferAddress,
+                                 const VkTransformMatrixKHR *transforms,
+                                 VertexCollectorFilterTypeFlags filter,
+                                 std::vector<RhiAccelStructs::WorldAabb> &outAabbs)
+{
+    const ShVertex *verts = collector.GetStagingVertexData();
+    const auto &geoms = collector.GetASGeometries(filter);
+    const auto &ranges = collector.GetASBuildRangeInfos(filter);
+    if (verts == nullptr || geoms.size() != ranges.size())
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < geoms.size(); i++)
+    {
+        const auto &tri = geoms[i].geometry.triangles;
+        const uint32_t vCount = tri.maxVertex;
+        if (vCount == 0u || tri.vertexData.deviceAddress < vertexBufferAddress)
+        {
+            continue;
+        }
+        const uint32_t baseVert =
+            uint32_t((tri.vertexData.deviceAddress - vertexBufferAddress) / sizeof(ShVertex)) +
+            ranges[i].firstVertex;
+
+        const VkTransformMatrixKHR *xform = nullptr;
+        if (tri.transformData.deviceAddress >= transformsBufferAddress && transforms != nullptr)
+        {
+            const uint32_t xformIdx = uint32_t(
+                (tri.transformData.deviceAddress - transformsBufferAddress) /
+                sizeof(VkTransformMatrixKHR));
+            xform = &transforms[xformIdx];
+        }
+
+        outAabbs.push_back(ComputeWorldAabbForVerts(verts, baseVert, vCount, xform));
+    }
+    return true;
+}
 } // namespace
 
 bool RhiAccelStructs::IsWorldAabbInFrustum(const float viewProj[16],
@@ -4570,7 +4611,6 @@ void RhiAccelStructs::CollectStaticRefractAabbs(const VertexCollector &collector
     hasStaticMovableLiquid = false;
     hasStaticMovableRefract = false;
 
-    const ShVertex *verts = collector.GetStagingVertexData();
     if (asManager == nullptr)
     {
         return;
@@ -4595,7 +4635,12 @@ void RhiAccelStructs::CollectStaticRefractAabbs(const VertexCollector &collector
             uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
         const bool isLiquid = !isGlass;
 
-        if ((filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0)
+        const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+        std::vector<WorldAabb> componentAabbs;
+        if (isMovable ||
+            !AppendComponentRefractAabbs(collector, mem.vertexBufferAddress,
+                                         mem.transformsBufferAddress, mem.transforms,
+                                         filter, componentAabbs))
         {
             hasStaticMovableRefract = true;
             if (isLiquid)
@@ -4605,45 +4650,10 @@ void RhiAccelStructs::CollectStaticRefractAabbs(const VertexCollector &collector
             continue;
         }
 
-        const auto &geoms = collector.GetASGeometries(filter);
-        const auto &ranges = collector.GetASBuildRangeInfos(filter);
-        if (verts == nullptr || geoms.size() != ranges.size())
+        staticRefractAabbs.insert(staticRefractAabbs.end(), componentAabbs.begin(), componentAabbs.end());
+        if (isLiquid)
         {
-            hasStaticMovableRefract = true;
-            if (isLiquid)
-            {
-                hasStaticMovableLiquid = true;
-            }
-            continue;
-        }
-
-        for (size_t i = 0; i < geoms.size(); i++)
-        {
-            const auto &tri = geoms[i].geometry.triangles;
-            const uint32_t vCount = tri.maxVertex;
-            if (vCount == 0u || tri.vertexData.deviceAddress < mem.vertexBufferAddress)
-            {
-                continue;
-            }
-            const uint32_t baseVert =
-                uint32_t((tri.vertexData.deviceAddress - mem.vertexBufferAddress) / sizeof(ShVertex)) +
-                ranges[i].firstVertex;
-
-            const VkTransformMatrixKHR *xform = nullptr;
-            if (tri.transformData.deviceAddress >= mem.transformsBufferAddress && mem.transforms != nullptr)
-            {
-                const uint32_t xformIdx = uint32_t(
-                    (tri.transformData.deviceAddress - mem.transformsBufferAddress) /
-                    sizeof(VkTransformMatrixKHR));
-                xform = &mem.transforms[xformIdx];
-            }
-
-            const WorldAabb aabb = ComputeWorldAabbForVerts(verts, baseVert, vCount, xform);
-            staticRefractAabbs.push_back(aabb);
-            if (isLiquid)
-            {
-                staticLiquidAabbs.push_back(aabb);
-            }
+            staticLiquidAabbs.insert(staticLiquidAabbs.end(), componentAabbs.begin(), componentAabbs.end());
         }
     }
 }
