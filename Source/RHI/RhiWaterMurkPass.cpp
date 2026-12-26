@@ -160,25 +160,54 @@ nvrhi::TextureHandle CreateHistoryTarget(nvrhi::IDevice *device,
     return rhi::createTexture(device, desc, desc.debugName);
 }
 
-template <typename Target>
-bool IsMurkSetCacheValid(const Target &target,
-                         uint32_t writeIndex,
-                         nvrhi::IBuffer *cb,
-                         nvrhi::IBuffer *bboxState,
-                         nvrhi::IBuffer *indirectArgs,
-                         nvrhi::ITexture *colorCur,
-                         nvrhi::ITexture *guideCur,
-                         nvrhi::ITexture *tileMaskCur)
+struct MurkSetKeys
 {
-    return target.murkUniformRef == cb &&
-           target.bboxStateRef == bboxState &&
-           target.indirectArgsRef == indirectArgs &&
+    uint32_t writeIndex = 0u;
+    nvrhi::IBuffer *cb = nullptr;
+    nvrhi::IBuffer *bboxState = nullptr;
+    nvrhi::IBuffer *indirectArgs = nullptr;
+    nvrhi::ITexture *colorCur = nullptr;
+    nvrhi::ITexture *guideCur = nullptr;
+    nvrhi::ITexture *tileMaskCur = nullptr;
+};
+
+template <typename Target>
+bool IsMurkSetCacheValid(const Target &target, const MurkSetKeys &keys)
+{
+    const uint32_t w = keys.writeIndex;
+    return target.murkUniformRef == keys.cb &&
+           target.bboxStateRef == keys.bboxState &&
+           target.indirectArgsRef == keys.indirectArgs &&
            target.indirectSet != nullptr &&
-           target.murkSets[writeIndex] != nullptr &&
-           target.upsampleSets[writeIndex] != nullptr &&
-           target.colorRefs[writeIndex] == colorCur &&
-           target.guideRefs[writeIndex] == guideCur &&
-           target.tileMaskRefs[writeIndex] == tileMaskCur;
+           target.murkSets[w] != nullptr &&
+           target.upsampleSets[w] != nullptr &&
+           target.colorRefs[w] == keys.colorCur &&
+           target.guideRefs[w] == keys.guideCur &&
+           target.tileMaskRefs[w] == keys.tileMaskCur;
+}
+
+bool AreMurkHistoryTexturesReady(const nvrhi::TextureHandle *colorTex,
+                                 const nvrhi::TextureHandle *guideTex,
+                                 const nvrhi::TextureHandle *tileMaskTex)
+{
+    return colorTex[0] != nullptr && colorTex[1] != nullptr &&
+           guideTex[0] != nullptr && guideTex[1] != nullptr &&
+           tileMaskTex[0] != nullptr && tileMaskTex[1] != nullptr;
+}
+
+template <typename Ctx, typename Target>
+void RetireMurkSlotSets(Ctx *frameContext, Target &target, uint32_t writeIndex)
+{
+    if (target.murkSets[writeIndex] != nullptr)
+    {
+        frameContext->Retire(target.murkSets[writeIndex]);
+        target.murkSets[writeIndex] = nullptr;
+    }
+    if (target.upsampleSets[writeIndex] != nullptr)
+    {
+        frameContext->Retire(target.upsampleSets[writeIndex]);
+        target.upsampleSets[writeIndex] = nullptr;
+    }
 }
 
 } // namespace
@@ -551,9 +580,8 @@ bool RhiWaterMurkPass::EnsureRenderTargets(uint32_t width, uint32_t height)
     }
 
     if (targetWidth == width && targetHeight == height &&
-        murkColorTextures[0] != nullptr && murkColorTextures[1] != nullptr &&
-        murkGuideTextures[0] != nullptr && murkGuideTextures[1] != nullptr &&
-        tileMaskTextures[0] != nullptr && tileMaskTextures[1] != nullptr)
+        AreMurkHistoryTexturesReady(murkColorTextures.data(), murkGuideTextures.data(),
+                                    tileMaskTextures.data()))
     {
         return true;
     }
@@ -804,7 +832,8 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
         return false;
     }
 
-    if (IsMurkSetCacheValid(target, writeIndex, cb, bboxBuf, indBuf, colorCur, guideCur, tileMaskCur))
+    const MurkSetKeys keys{ writeIndex, cb, bboxBuf, indBuf, colorCur, guideCur, tileMaskCur };
+    if (IsMurkSetCacheValid(target, keys))
     {
         return true;
     }
@@ -820,16 +849,7 @@ bool RhiWaterMurkPass::PrepareMurkSets(FrameTarget &target, uint32_t frameIndex,
     }
     else
     {
-        if (target.murkSets[writeIndex] != nullptr)
-        {
-            frameContext->Retire(target.murkSets[writeIndex]);
-            target.murkSets[writeIndex] = nullptr;
-        }
-        if (target.upsampleSets[writeIndex] != nullptr)
-        {
-            frameContext->Retire(target.upsampleSets[writeIndex]);
-            target.upsampleSets[writeIndex] = nullptr;
-        }
+        RetireMurkSlotSets(frameContext, target, writeIndex);
     }
 
     if (target.indirectSet == nullptr)

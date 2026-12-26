@@ -4462,6 +4462,84 @@ bool RhiAccelStructs::HasSubsurfaceInstances(uint32_t frameIndex) const
     return false;
 }
 
+namespace
+{
+bool AccumulateFrustumCornerMask(const float viewProj[16],
+                                 const float aabbMin[3],
+                                 const float aabbMax[3],
+                                 uint32_t cornerIdx,
+                                 bool &anyPositiveW,
+                                 uint32_t &outMask)
+{
+    const float x = (cornerIdx & 1u) ? aabbMax[0] : aabbMin[0];
+    const float y = (cornerIdx & 2u) ? aabbMax[1] : aabbMin[1];
+    const float z = (cornerIdx & 4u) ? aabbMax[2] : aabbMin[2];
+
+    const float cx = viewProj[0] * x + viewProj[4] * y + viewProj[8] * z + viewProj[12];
+    const float cy = viewProj[1] * x + viewProj[5] * y + viewProj[9] * z + viewProj[13];
+    const float cz = viewProj[2] * x + viewProj[6] * y + viewProj[10] * z + viewProj[14];
+    const float cw = viewProj[3] * x + viewProj[7] * y + viewProj[11] * z + viewProj[15];
+
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw))
+    {
+        return false;
+    }
+
+    if (cw > 0.0f)
+    {
+        anyPositiveW = true;
+    }
+
+    uint32_t cornerOut = 0u;
+    if (cx < -cw) cornerOut |= 1u;
+    if (cx >  cw) cornerOut |= 2u;
+    if (cy < -cw) cornerOut |= 4u;
+    if (cy >  cw) cornerOut |= 8u;
+    if (cz < 0.0f) cornerOut |= 16u;
+    if (cz >  cw) cornerOut |= 32u;
+    outMask &= cornerOut;
+    return true;
+}
+
+RhiAccelStructs::WorldAabb ComputeWorldAabbForVerts(const ShVertex *verts,
+                                                     uint32_t baseVert,
+                                                     uint32_t vCount,
+                                                     const VkTransformMatrixKHR *xform)
+{
+    RhiAccelStructs::WorldAabb aabb;
+    aabb.min[0] = aabb.min[1] = aabb.min[2] = std::numeric_limits<float>::max();
+    aabb.max[0] = aabb.max[1] = aabb.max[2] = -std::numeric_limits<float>::max();
+
+    for (uint32_t v = 0; v < vCount; v++)
+    {
+        const float *p = verts[baseVert + v].position;
+        float wx = p[0];
+        float wy = p[1];
+        float wz = p[2];
+        if (xform != nullptr)
+        {
+            wx = xform->matrix[0][0] * p[0] + xform->matrix[0][1] * p[1] + xform->matrix[0][2] * p[2] + xform->matrix[0][3];
+            wy = xform->matrix[1][0] * p[0] + xform->matrix[1][1] * p[1] + xform->matrix[1][2] * p[2] + xform->matrix[1][3];
+            wz = xform->matrix[2][0] * p[0] + xform->matrix[2][1] * p[1] + xform->matrix[2][2] * p[2] + xform->matrix[2][3];
+        }
+        aabb.min[0] = std::min(aabb.min[0], wx);
+        aabb.min[1] = std::min(aabb.min[1], wy);
+        aabb.min[2] = std::min(aabb.min[2], wz);
+        aabb.max[0] = std::max(aabb.max[0], wx);
+        aabb.max[1] = std::max(aabb.max[1], wy);
+        aabb.max[2] = std::max(aabb.max[2], wz);
+    }
+
+    constexpr float kMargin = 0.25f;
+    for (int k = 0; k < 3; k++)
+    {
+        aabb.min[k] -= kMargin;
+        aabb.max[k] += kMargin;
+    }
+    return aabb;
+}
+} // namespace
+
 bool RhiAccelStructs::IsWorldAabbInFrustum(const float viewProj[16],
                                            const float aabbMin[3],
                                            const float aabbMax[3])
@@ -4475,33 +4553,10 @@ bool RhiAccelStructs::IsWorldAabbInFrustum(const float viewProj[16],
     bool anyPositiveW = false;
     for (uint32_t c = 0u; c < 8u; c++)
     {
-        const float x = (c & 1u) ? aabbMax[0] : aabbMin[0];
-        const float y = (c & 2u) ? aabbMax[1] : aabbMin[1];
-        const float z = (c & 4u) ? aabbMax[2] : aabbMin[2];
-
-        const float cx = viewProj[0] * x + viewProj[4] * y + viewProj[8] * z + viewProj[12];
-        const float cy = viewProj[1] * x + viewProj[5] * y + viewProj[9] * z + viewProj[13];
-        const float cz = viewProj[2] * x + viewProj[6] * y + viewProj[10] * z + viewProj[14];
-        const float cw = viewProj[3] * x + viewProj[7] * y + viewProj[11] * z + viewProj[15];
-
-        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw))
+        if (!AccumulateFrustumCornerMask(viewProj, aabbMin, aabbMax, c, anyPositiveW, outMask))
         {
             return true;
         }
-
-        if (cw > 0.0f)
-        {
-            anyPositiveW = true;
-        }
-
-        uint32_t cornerOut = 0u;
-        if (cx < -cw) cornerOut |= 1u;
-        if (cx >  cw) cornerOut |= 2u;
-        if (cy < -cw) cornerOut |= 4u;
-        if (cy >  cw) cornerOut |= 8u;
-        if (cz < 0.0f) cornerOut |= 16u;
-        if (cz >  cw) cornerOut |= 32u;
-        outMask &= cornerOut;
     }
 
     return anyPositiveW && (outMask == 0u);
@@ -4583,36 +4638,7 @@ void RhiAccelStructs::CollectStaticRefractAabbs(const VertexCollector &collector
                 xform = &mem.transforms[xformIdx];
             }
 
-            WorldAabb aabb;
-            aabb.min[0] = aabb.min[1] = aabb.min[2] = std::numeric_limits<float>::max();
-            aabb.max[0] = aabb.max[1] = aabb.max[2] = -std::numeric_limits<float>::max();
-
-            for (uint32_t v = 0; v < vCount; v++)
-            {
-                const float *p = verts[baseVert + v].position;
-                float wx = p[0];
-                float wy = p[1];
-                float wz = p[2];
-                if (xform != nullptr)
-                {
-                    wx = xform->matrix[0][0] * p[0] + xform->matrix[0][1] * p[1] + xform->matrix[0][2] * p[2] + xform->matrix[0][3];
-                    wy = xform->matrix[1][0] * p[0] + xform->matrix[1][1] * p[1] + xform->matrix[1][2] * p[2] + xform->matrix[1][3];
-                    wz = xform->matrix[2][0] * p[0] + xform->matrix[2][1] * p[1] + xform->matrix[2][2] * p[2] + xform->matrix[2][3];
-                }
-                aabb.min[0] = std::min(aabb.min[0], wx);
-                aabb.min[1] = std::min(aabb.min[1], wy);
-                aabb.min[2] = std::min(aabb.min[2], wz);
-                aabb.max[0] = std::max(aabb.max[0], wx);
-                aabb.max[1] = std::max(aabb.max[1], wy);
-                aabb.max[2] = std::max(aabb.max[2], wz);
-            }
-
-            constexpr float kMargin = 0.25f;
-            for (int k = 0; k < 3; k++)
-            {
-                aabb.min[k] -= kMargin;
-                aabb.max[k] += kMargin;
-            }
+            const WorldAabb aabb = ComputeWorldAabbForVerts(verts, baseVert, vCount, xform);
             staticRefractAabbs.push_back(aabb);
             if (isLiquid)
             {

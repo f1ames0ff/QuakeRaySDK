@@ -778,6 +778,61 @@ void RhiWaterCausticsPass::Destroy()
     created = false;
 }
 
+namespace
+{
+bool AreCausticsSlotResourcesComplete(const nvrhi::TextureHandle *halfTex,
+                                      const nvrhi::TextureHandle *causticsTex,
+                                      const nvrhi::TextureHandle *tileMaskTex,
+                                      const nvrhi::BindingSetHandle *composeSets)
+{
+    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+    {
+        if (halfTex[f] == nullptr || causticsTex[f] == nullptr ||
+            tileMaskTex[f] == nullptr || composeSets[f] == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Target>
+bool IsCausticsSetCacheValid(const Target &target,
+                             nvrhi::IBuffer *cb,
+                             nvrhi::IBuffer *poolBuf,
+                             nvrhi::IBuffer *bboxBuf,
+                             nvrhi::IBuffer *indArgsBuf)
+{
+    return target.causticsSet != nullptr &&
+           target.indirectSet != nullptr &&
+           target.upsampleSet != nullptr &&
+           target.causticsUniformRef == cb &&
+           target.causticsPoolRef == poolBuf &&
+           target.causticsBboxRef == bboxBuf &&
+           target.causticsIndirectArgsRef == indArgsBuf;
+}
+
+template <typename Ctx, typename Target>
+void RetireCausticsTargetSets(Ctx *frameContext, Target &target)
+{
+    if (target.causticsSet != nullptr)
+    {
+        frameContext->Retire(target.causticsSet);
+        target.causticsSet = nullptr;
+    }
+    if (target.indirectSet != nullptr)
+    {
+        frameContext->Retire(target.indirectSet);
+        target.indirectSet = nullptr;
+    }
+    if (target.upsampleSet != nullptr)
+    {
+        frameContext->Retire(target.upsampleSet);
+        target.upsampleSet = nullptr;
+    }
+}
+} // namespace
+
 bool RhiWaterCausticsPass::EnsureRenderTargets(uint32_t width, uint32_t height)
 {
     const WaterCausticsHalfGrid grid = ComputeWaterCausticsHalfGrid(width, height);
@@ -786,24 +841,11 @@ bool RhiWaterCausticsPass::EnsureRenderTargets(uint32_t width, uint32_t height)
         return false;
     }
 
-    if (targetWidth == width && targetHeight == height)
+    if (targetWidth == width && targetHeight == height &&
+        AreCausticsSlotResourcesComplete(halfCausticsTextures.data(), causticsTextures.data(),
+                                         tileMaskTextures.data(), composeBindingSets.data()))
     {
-        bool complete = true;
-        for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
-        {
-            if (halfCausticsTextures[f] == nullptr ||
-                causticsTextures[f] == nullptr ||
-                tileMaskTextures[f] == nullptr ||
-                composeBindingSets[f] == nullptr)
-            {
-                complete = false;
-                break;
-            }
-        }
-        if (complete)
-        {
-            return true;
-        }
+        return true;
     }
 
     RetireFrameTexturesAndSets();
@@ -1112,13 +1154,7 @@ bool RhiWaterCausticsPass::PrepareCausticsSets(FrameTarget &target, uint32_t fra
         return false;
     }
 
-    if (target.causticsSet != nullptr &&
-        target.indirectSet != nullptr &&
-        target.upsampleSet != nullptr &&
-        target.causticsUniformRef == cb &&
-        target.causticsPoolRef == poolBuffer.Get() &&
-        target.causticsBboxRef == bboxBuf &&
-        target.causticsIndirectArgsRef == indArgsBuf &&
+    if (IsCausticsSetCacheValid(target, cb, poolBuffer.Get(), bboxBuf, indArgsBuf) &&
         target.causticsHalfRef == halfTex &&
         target.causticsOutRef == outTex &&
         target.causticsTileMaskRef == tileMaskTex)
@@ -1126,21 +1162,7 @@ bool RhiWaterCausticsPass::PrepareCausticsSets(FrameTarget &target, uint32_t fra
         return true;
     }
 
-    if (target.causticsSet != nullptr)
-    {
-        frameContext->Retire(target.causticsSet);
-        target.causticsSet = nullptr;
-    }
-    if (target.indirectSet != nullptr)
-    {
-        frameContext->Retire(target.indirectSet);
-        target.indirectSet = nullptr;
-    }
-    if (target.upsampleSet != nullptr)
-    {
-        frameContext->Retire(target.upsampleSet);
-        target.upsampleSet = nullptr;
-    }
+    RetireCausticsTargetSets(frameContext, target);
 
     {
         nvrhi::BindingSetDesc d;
