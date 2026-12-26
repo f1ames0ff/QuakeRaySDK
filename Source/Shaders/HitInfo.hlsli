@@ -491,8 +491,11 @@ float computeParallaxCavityAO(
     const float2 texel = 1.0 / texSize;
     const float2 pxDx = dTdx0 * texSize;
     const float2 pxDy = dTdy0 * texSize;
+    const float ssdoStrength = globalUniform.ssdoParams.x;
+    const bool ssdoActive = (ssdoStrength > 0.5);
     const float footPx = sqrt(max(dot(pxDx, pxDx), dot(pxDy, pxDy)));
-    if (footPx > 2.25)
+    const float maxFootPx = ssdoActive ? 1.25 : 2.25;
+    if (footPx > maxFootPx)
     {
         return 1.0;
     }
@@ -505,13 +508,26 @@ float computeParallaxCavityAO(
         float2( 4.5,  4.5), float2(-4.5,  4.5), float2( 4.5, -4.5), float2(-4.5, -4.5)
     };
     float occ = 0.0;
-    [unroll]
-    for (int k = 0; k < 8; k++)
+    if (ssdoActive)
     {
-        const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
-        occ += max(0.0, (nh - centerH) - 0.045);
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
+            occ += max(0.0, (nh - centerH) - 0.045);
+        }
+        occ *= 0.25;
     }
-    occ *= 0.125;
+    else
+    {
+        [unroll]
+        for (int k = 0; k < 8; k++)
+        {
+            const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
+            occ += max(0.0, (nh - centerH) - 0.045);
+        }
+        occ *= 0.125;
+    }
     return clamp(1.0 - occ * saturate(effScale * 14.0) * 1.10, 0.45, 1.0);
 }
 #endif

@@ -76,6 +76,8 @@ Surface q2DirectFetchMinimalSurface(const int2 pix, out float outMetallic)
     s.normal = texelFetchNormal(pix);
     s.toViewerDir = -framebufViewDirection.Load(pix).xyz;
     s.cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    const float pomRayDist = framebufMotion_Sampled.Load(int3(pix, 0)).w;
+    s.position = applyPomTangentPositionOffset(s.position, s.normalGeom, s.toViewerDir, pomRayDist);
     return s;
 }
 

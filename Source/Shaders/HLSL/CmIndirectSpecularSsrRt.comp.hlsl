@@ -698,8 +698,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const uint rayFlags = getAdditionalRayFlags() | ((surfRoughness > 0.25) ? RAY_FLAG_FORCE_OPAQUE : 0u);
             const bool specIndoorCapped = (cluster > 0u) && !q2ClusterSeesSky(cluster);
             const float specTMax = specIndoorCapped
-                ? lerp(min(globalUniform.rayLength, 48.0), min(globalUniform.rayLength, 16.0),
-                       smoothstep(0.15, 0.45, surfRoughness))
+                ? lerp(min(globalUniform.rayLength, 48.0), min(globalUniform.rayLength, 14.0),
+                       smoothstep(0.18, 0.45, surfRoughness))
                 : globalUniform.rayLength;
 
             float hitT = specTMax;

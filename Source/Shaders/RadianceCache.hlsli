@@ -100,21 +100,42 @@ StructuredBuffer<uint> q2WrcIndirectArgs;
 void q2WrcRayStatsHit()
 {
 #ifdef DESC_SET_RAY_STATS
-    rayStatsAdd(RAY_STATS_CATEGORY_CACHE_HIT, 1);
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
+    {
+        const uint laneCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane())
+        {
+            rayStatsAdd(RAY_STATS_CATEGORY_CACHE_HIT, laneCount);
+        }
+    }
 #endif
 }
 
 void q2WrcRayStatsMiss()
 {
 #ifdef DESC_SET_RAY_STATS
-    rayStatsAdd(RAY_STATS_CATEGORY_CACHE_MISS, 1);
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
+    {
+        const uint laneCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane())
+        {
+            rayStatsAdd(RAY_STATS_CATEGORY_CACHE_MISS, laneCount);
+        }
+    }
 #endif
 }
 
 void q2WrcRayStatsActive()
 {
 #ifdef DESC_SET_RAY_STATS
-    rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, 1);
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
+    {
+        const uint laneCount = WaveActiveCountBits(true);
+        if (WaveIsFirstLane())
+        {
+            rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, laneCount);
+        }
+    }
 #endif
 }
 
@@ -219,7 +240,7 @@ bool q2RadianceCacheGetMinFrame(
             continue;
         }
 
-#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE) || defined(QR_RADIANCE_CACHE_WRITEABLE)
+#if defined(QR_RADIANCE_CACHE_WRITEABLE)
         // Seqlock read side, pairing with the two DeviceMemoryBarrier()s of the writer
         // (frame = 0 -> payload -> frame = tag): the barrier after the first tag load keeps the
         // payload loads from being hoisted above it, the one before the second tag load keeps them
@@ -234,7 +255,7 @@ bool q2RadianceCacheGetMinFrame(
         }
 
         const float3 entryRad = decodeE5B9G9R9(radianceCache[slot].packedRadiance);
-#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE) || defined(QR_RADIANCE_CACHE_WRITEABLE)
+#if defined(QR_RADIANCE_CACHE_WRITEABLE)
         DeviceMemoryBarrier();
         const uint frameAfter = radianceCache[slot].frame;
         if (frameAfter != frameBefore || !all(isfinite(entryRad)))
