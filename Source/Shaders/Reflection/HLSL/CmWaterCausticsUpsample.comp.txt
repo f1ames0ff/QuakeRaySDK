@@ -8,6 +8,9 @@
 [3] offset 48 v4(float32)
 [4] offset 64 v4(uint32)
 [5] offset 80 v4(uint32)
+=== block set 0 binding 7
+
+[0] offset 0 array[](uint32) stride 4
 === block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -157,7 +160,11 @@
 [144] offset 3968 array[4](v4(float32)) stride 16
 [145] offset 4032 array[4](v4(float32)) stride 16
 [146] offset 4096 array[4](v4(float32)) stride 16
-=== builtin GlobalInvocationId
+=== builtin LocalInvocationId
+v3(int32)
+=== builtin LocalInvocationIndex
+int32
+=== builtin WorkgroupId
 v3(int32)
 === capability Shader
 declared
@@ -185,6 +192,14 @@ UniformConstant
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 5: storage class
 UniformConstant
+=== descriptor set 0 binding 6
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 6: storage class
+UniformConstant
+=== descriptor set 0 binding 7
+struct nonwritable
+=== descriptor set 0 binding 7: storage class
+StorageBuffer
 === descriptor set 1 binding 0
 struct
 === descriptor set 1 binding 0: storage class

@@ -14,7 +14,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiWaterCausticsPass.h"
+#include "Matrix.h"
 
 #include <cmath>
 #include <cstdio>
@@ -207,6 +209,33 @@ void TestBuildWaterCausticsPools()
     Check(pools.front().minMaxXY[2] > 7.5f, "largest pools retained when capping");
 }
 
+void TestWorldAabbFrustumCull()
+{
+    float view[16] = {};
+    float proj[16] = {};
+    float viewProj[16] = {};
+    const float camPos[3] = { 0.0f, 0.0f, 0.0f };
+    qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, 16.0f / 9.0f, 1.5707963f, 0.1f, 100.0f);
+    qray::Matrix::Multiply(viewProj, view, proj);
+
+    // With GetViewMatrix(0,0,0) + MakeProjectionMatrix (matrix[2*4+3] = -1), camera looks along -Z.
+    const float inMin[3] = { -1.0f, -1.0f, -10.0f };
+    const float inMax[3] = { 1.0f, 1.0f, -5.0f };
+    Check(qray::rhi::RhiAccelStructs::IsWorldAabbInFrustum(viewProj, inMin, inMax),
+          "AABB in front of camera must be in frustum");
+
+    const float behindMin[3] = { -1.0f, -1.0f, 5.0f };
+    const float behindMax[3] = { 1.0f, 1.0f, 15.0f };
+    Check(!qray::rhi::RhiAccelStructs::IsWorldAabbInFrustum(viewProj, behindMin, behindMax),
+          "AABB behind camera must be culled");
+
+    const float sideMin[3] = { 40.0f, -1.0f, -10.0f };
+    const float sideMax[3] = { 50.0f, 1.0f, -5.0f };
+    Check(!qray::rhi::RhiAccelStructs::IsWorldAabbInFrustum(viewProj, sideMin, sideMax),
+          "AABB far off-side must be culled");
+}
+
 } // namespace
 
 int main()
@@ -216,6 +245,7 @@ int main()
     TestResolveDefaultsAndOverrides();
     TestCoplanarPoolMerging();
     TestBuildWaterCausticsPools();
+    TestWorldAabbFrustumCull();
 
     if (g_failures > 0)
     {

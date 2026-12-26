@@ -239,6 +239,8 @@ void TestReflectionParity(const std::string &reflectionDir)
         { "CmFinalGather.comp.txt",            6u, C::FinalGather },
         { "CmWrcWarmupShade.comp.txt",         6u, C::WrcWarmupShade },
         { "CmLightShaftVolume.comp.txt",       5u, C::LightShaftVolume },
+        { "CmLightShaftVolumeSubmerged.comp.txt", 5u, C::LightShaftVolume },
+        { "CmTransparencyFroxels.comp.txt",    5u, C::LightShaftVolume },
         { "CmLightVolumeTrace.comp.txt",       6u, C::LightVolume },
         { "CmPrepareWrcIndirect.comp.txt",     6u, C::LightVolume },
         { "CmLightVolumeShade.comp.txt",       6u, C::LightVolume },

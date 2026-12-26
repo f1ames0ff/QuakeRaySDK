@@ -34,6 +34,37 @@ float underwaterSunCausticShimmer(float3 worldPos, float3 sunDir, float3 worldUp
     return lerp(0.72, 1.28, ridge * ridge);
 }
 
+void underwaterSunCausticShimmerRayInit(float3 rayOrigin, float3 rayDir, float3 sunDir,
+                                       float3 worldUp, float time,
+                                       out float3 outPhiOrigin, out float3 outPhiDir)
+{
+    const float3 up = (dot(worldUp, worldUp) > 1e-4) ? normalize(worldUp) : float3(0.0, 0.0, 1.0);
+    const float3 refAxis = (abs(up.z) < 0.9) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    const float3 t0 = normalize(cross(up, refAxis));
+    const float3 t1 = cross(up, t0);
+    const float sunUp = max(abs(dot(sunDir, up)), 0.25);
+    const float invSunUp = 1.0 / sunUp;
+    const float3 projOrigin = rayOrigin - sunDir * (dot(rayOrigin, up) * invSunUp);
+    const float3 projDir = rayDir - sunDir * (dot(rayDir, up) * invSunUp);
+    const float2 pOrigin = float2(dot(projOrigin, t0), dot(projOrigin, t1));
+    const float2 pDir = float2(dot(projDir, t0), dot(projDir, t1));
+    outPhiOrigin = float3(
+        dot(pOrigin, float2(1.45, 0.85)) + time * 1.15,
+        dot(pOrigin, float2(-0.95, 1.60)) - time * 0.90 + 1.3,
+        dot(pOrigin, float2(2.30, -1.75)) + time * 1.55 + 2.4);
+    outPhiDir = float3(
+        dot(pDir, float2(1.45, 0.85)),
+        dot(pDir, float2(-0.95, 1.60)),
+        dot(pDir, float2(2.30, -1.75)));
+}
+
+float underwaterSunCausticShimmerEval(float3 phiOrigin, float3 phiDir, float offset)
+{
+    const float3 w = sin(phiOrigin + phiDir * offset);
+    const float ridge = saturate(0.5 + 0.5 * (w.x * 0.45 + w.y * 0.35 + w.z * 0.20));
+    return lerp(0.72, 1.28, ridge * ridge);
+}
+
 uint decodeThroughputSegmentMedia(float throughputAlpha, uint fallbackMedia)
 {
     const float enc = abs(throughputAlpha);

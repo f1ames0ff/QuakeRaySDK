@@ -367,7 +367,21 @@ public:
                                           nvrhi::IBuffer *pUniformBuffer);
     bool IsStaticBuiltAndGenerationCurrent() const;
 
+    struct WorldAabb
+    {
+        float min[3] = {};
+        float max[3] = {};
+    };
+
+    static bool IsWorldAabbInFrustum(const float viewProj[16],
+                                     const float aabbMin[3],
+                                     const float aabbMax[3]);
+
     bool HasGlassInstances() const { return hasGlassInstances; }
+    bool HasRefractInstances() const { return hasRefractInstances; }
+    bool HasLiquidInstances() const { return hasLiquidInstances; }
+    bool HasVisibleLiquidInFrustum(const float viewProj[16]) const;
+    bool HasVisibleRefractInFrustum(const float viewProj[16]) const;
     bool HasSubsurfaceInstances(uint32_t frameIndex) const;
 
     struct DirtyDynamicAabb
@@ -1018,6 +1032,17 @@ private:
     uint32_t filterInstanceCount = 0;
     uint32_t tlasInstanceCount = 0;
     bool hasGlassInstances = false;
+    bool hasRefractInstances = false;
+    bool hasLiquidInstances = false;
+    bool hasDynamicRefractInstances = false;
+    bool hasDynamicLiquidInstances = false;
+    bool hasStaticMovableLiquid = false;
+    bool hasStaticMovableRefract = false;
+    std::vector<WorldAabb> staticLiquidAabbs;
+    std::vector<WorldAabb> staticRefractAabbs;
+
+    void CollectStaticRefractAabbs(const VertexCollector &collector,
+                                   const StaticCollectorMemory &mem);
 
     void UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords);
 

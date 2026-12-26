@@ -412,7 +412,7 @@ filter_image(
         const float noise_t = smoothstep(0.03, 0.30, eff_rel_var_spec);
         const float short_hist_t = saturate((6.0 - hist_len_spec) / 5.0);
         active_noise_t = max(noise_t, short_hist_t);
-        steady_rough_t = max(active_noise_t, 0.50 * smoothstep(0.22, 0.52, roughness_center));
+        steady_rough_t = max(active_noise_t, 0.50 * smoothstep(0.22, 0.52, roughness_center) * saturate((24.0 - hist_len_spec) / 16.0));
         const float base_lum_tol = (Q2_FLT_ATROUS_LUM_SPEC * 0.25) * sqrt(eff_var_spec) + 0.08;
         const float rough_lum_tol = rough_relax_spec * steady_rough_t * (0.15 + 0.45 * max(lum_mean_spec, 0.0));
         inv_lum_scale_spec = (Q2_FLT_ATROUS_LUM_SPEC != 0.0)
@@ -503,6 +503,11 @@ filter_image(
         spec_filter_width_scale = depth_center > 0.0
             ? saturate(eff_spec_radius / float(step_size))
             : clamp(roughness_center * 30.0 - (float)q2AtrousIteration, 0.0, 1.0);
+        if (q2AtrousIteration >= 1u && center_l_spec <= 1e-5 &&
+            moments_center.z <= 1e-5 && moments_center.w <= 1e-4)
+        {
+            spec_filter_width_scale = 0.0;
+        }
         rough_sharpness = lerp(12.0, 26.0, saturate(hist_len_spec / 16.0));
     }
 

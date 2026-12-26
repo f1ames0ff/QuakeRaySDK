@@ -222,19 +222,27 @@ void prepareSeamSafeReflRefrLaunch(
 
     if (isRefraction && crossInterface)
     {
-        const float hAbove = max(dot(safeOrigin - hitPosition, geomN), 0.0);
-        const float cosExit = max(-dot(outDir, geomN), 0.05);
-        const float tCross = (hAbove + baseTMin) / cosExit;
-
-        if (hasClearanceBlocker(safeOrigin, outDir, 0.0, tCross + 2.0 * baseTMin, opaqueMask))
+        if ((fullMask & INSTANCE_MASK_REFRACT) == 0u)
         {
             launchOrigin = safeOrigin;
-            launchMask = opaqueMask;
             launchTMin = 0.0;
         }
         else
         {
-            launchOrigin = safeOrigin + outDir * tCross;
+            const float hAbove = max(dot(safeOrigin - hitPosition, geomN), 0.0);
+            const float cosExit = max(-dot(outDir, geomN), 0.05);
+            const float tCross = (hAbove + baseTMin) / cosExit;
+
+            if (hasClearanceBlocker(safeOrigin, outDir, 0.0, tCross + 2.0 * baseTMin, opaqueMask))
+            {
+                launchOrigin = safeOrigin;
+                launchMask = opaqueMask;
+                launchTMin = 0.0;
+            }
+            else
+            {
+                launchOrigin = safeOrigin + outDir * tCross;
+            }
         }
     }
     else
@@ -1828,6 +1836,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             pathEmisBestLum = max(pathEmisBestLum, segEmisLum);
         }
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
+        if ((h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID | GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_REFLECT | GEOM_INST_FLAG_PORTAL)) == 0u)
+        {
+            break;
+        }
     }
 
 

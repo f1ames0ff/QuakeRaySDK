@@ -60,9 +60,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
-    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
-    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int gridCell = q2GetLightGridCell(surf.position);
     if (q2RestirShouldUseAdaptiveNee(gridCell))
     {
@@ -72,6 +69,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             uint(LIGHT_INDEX_NONE));
         return;
     }
+
+    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const float sssMask = getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
     const Q2RestirShadeParams params = q2MakeRestirShadeParamsFull(
         surf, metallic, surf.toViewerDir, surf.cluster, sssMask > 0.0);
@@ -105,14 +106,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     q2RestirInitScreenVisContext(pix, regularPix, surf, visCtx);
 
     ShRestirReservoir history;
-    Q2RestirShadeParams prevParams;
+    int2 historyPacked = pix;
+    bool historyIsSplit = false;
     uint sunHint;
     const bool hasHistory = q2RestirFetchTemporalHistoryEx(
-        pix, regularPix, surf, params, history, prevParams, sunHint, visCtx);
+        pix, regularPix, surf, history, historyPacked, historyIsSplit, sunHint, visCtx);
 
     float unoccludedMeanW = 0.0;
-    ShRestirReservoir reservoir = q2RestirSampleCanonicalFiltered(
-        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW);
+    uint screenOccHintLight = uint(LIGHT_INDEX_NONE);
+    ShRestirReservoir reservoir = q2RestirSampleCanonicalFilteredEx(
+        seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW, screenOccHintLight);
 
     const uint tileSlot = (uint(max(regularPix.x, 0)) + uint(max(regularPix.y, 0)) * 2u) % 5u;
     uint occHintLight = (visCtx.occCount > 0u)
@@ -121,6 +124,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint altOccHintLight = (visCtx.occCount > 1u)
         ? visCtx.occLights[(tileSlot + 1u) % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
+    if (screenOccHintLight != uint(LIGHT_INDEX_NONE) &&
+        (occHintLight == uint(LIGHT_INDEX_NONE) || tileSlot == 0u))
+    {
+        occHintLight = screenOccHintLight;
+    }
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
     float3 canonTint = (float3)0.0;
@@ -180,10 +188,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
+    const bool canonWasVisibleInRes =
+        (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u &&
+        canonicalLight != uint(LIGHT_INDEX_NONE) &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight;
+
     if (hasHistory)
     {
+        const Q2RestirShadeParams prevParams = q2RestirFetchPrevShadeParams(
+            historyPacked, historyIsSplit, surf.toViewerDir, params);
         q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
                             rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
+    }
+
+    if (canonWasVisibleInRes &&
+        q2RestirIsUsable(reservoir) &&
+        q2RestirLightId(reservoir.lightIndex) == canonicalLight)
+    {
+        reservoir.lightIndex = q2RestirPackLightSample(canonicalLight, canonSeed16);
     }
 
     if ((flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) == 0u &&
