@@ -1158,7 +1158,7 @@ void causticsEvalCachedWaterField(const uint poolIdx,
                                   inout float3 accumAdd,
                                   inout float accumUnderMod)
 {
-    const float directComplement = 1.0 / (1.0 + 5.5 * getLuminance(accumAdd));
+    const float directComplement = 1.0 / (1.0 + 5.5 * (getLuminance(accumAdd) + abs(accumUnderMod) * 0.55));
     if (directComplement <= 0.04)
     {
         return;

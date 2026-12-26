@@ -48,6 +48,13 @@ RaytracingAccelerationStructure topLevelAS;
 RWTexture2D<float4> g_murkColorOut;
 [[vk::binding(9, DESC_SET_WATER_MURK), vk::image_format("rgba32f")]]
 RWTexture2D<float4> g_murkGuideOut;
+[[vk::binding(10, DESC_SET_WATER_MURK)]] Texture2D<uint> g_murkTileMaskPrev;
+[[vk::binding(11, DESC_SET_WATER_MURK), vk::image_format("r8ui")]]
+RWTexture2D<uint> g_murkTileMask;
+[[vk::binding(12, DESC_SET_WATER_MURK)]] RWStructuredBuffer<uint> g_murkBboxState;
+
+groupshared uint s_tileHasLiquid;
+groupshared uint s_tilePrevNonZero;
 
 uint waterMurkPcgHash(uint v)
 {
@@ -204,6 +211,8 @@ float3 waterMurkSampleStepLighting(
     const float  depthFrac,
     const float  murkSoftness,
     const float  msGain,
+    const bool   reuseVisibility,
+    inout uint   cachedVisFlags,
     inout uint   rng)
 {
     const float inv4Pi = 1.0 / (4.0 * 3.14159265358979323846);
@@ -228,7 +237,17 @@ float3 waterMurkSampleStepLighting(
         if (dist > 1e-5 && sunSample.dw > 0.0 && (getLuminance(sunSample.color) * sunSample.dw) > 1e-6)
         {
             const float3 toSun = diff / dist;
-            if (waterMurkSunVisible(litPos, toSun, dist))
+            bool sunVis = false;
+            if (reuseVisibility && (cachedVisFlags & 4u) != 0u)
+            {
+                sunVis = (cachedVisFlags & 1u) != 0u;
+            }
+            else
+            {
+                sunVis = waterMurkSunVisible(litPos, toSun, dist);
+                cachedVisFlags = (cachedVisFlags & ~1u) | 4u | (sunVis ? 1u : 0u);
+            }
+            if (sunVis)
             {
 #ifdef DESC_SET_CLOUD_SHADOW
                 const float cloudTrans = getCloudSunTransmittance(litPos, toSun, true);
@@ -246,7 +265,7 @@ float3 waterMurkSampleStepLighting(
         const uint gridCount = q2GetLightGridCount(gridCell);
         if (gridCount > 0u)
         {
-            const uint count = min(gridCount, 12u);
+            const uint count = min(gridCount, 6u);
             float weightSum = 0.0;
             float selWeight = 0.0;
             float3 selPos = litPos;
@@ -297,7 +316,17 @@ float3 waterMurkSampleStepLighting(
                 if (dist > 1e-5)
                 {
                     const float3 toLight = diff / dist;
-                    if (waterMurkShadowVisible(litPos, toLight, dist))
+                    bool localVis = false;
+                    if (reuseVisibility && (cachedVisFlags & 8u) != 0u)
+                    {
+                        localVis = (cachedVisFlags & 2u) != 0u;
+                    }
+                    else
+                    {
+                        localVis = waterMurkShadowVisible(litPos, toLight, dist);
+                        cachedVisFlags = (cachedVisFlags & ~2u) | 8u | (localVis ? 2u : 0u);
+                    }
+                    if (localVis)
                     {
                         lEnv += selRad * ((weightSum / selWeight) * inv4Pi);
                     }
@@ -468,13 +497,19 @@ bool findOddLiquidPixel(
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+          uint3 groupID : SV_GroupID,
+          uint groupIndex : SV_GroupIndex)
 {
-    const int2 tid = int2(dispatchThreadID.xy);
-    if (tid.x >= (int)murkParams.dims.x || tid.y >= (int)murkParams.dims.y)
+    if (groupIndex == 0u)
     {
-        return;
+        s_tileHasLiquid = 0u;
+        s_tilePrevNonZero = (g_murkTileMaskPrev.Load(int3(int2(groupID.xy), 0)) != 0u) ? 1u : 0u;
     }
+    GroupMemoryBarrierWithGroupSync();
+
+    const int2 tid = int2(dispatchThreadID.xy);
+    const bool inBounds = (tid.x < (int)murkParams.dims.x && tid.y < (int)murkParams.dims.y);
 
     const float murkIntensity = isfinite(globalUniform.transparencyFroxelBlendParams.y)
         ? clamp(globalUniform.transparencyFroxelBlendParams.y, 0.0, 2.0)
@@ -492,19 +527,61 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float segLen = 0.0;
     float3 entryT = (float3)1.0;
     float3 exitT = (float3)1.0;
+    float3 segOrigin = (float3)0.0;
+    bool pixelHasLiquid = false;
 
-    if (!cameraDry ||
-        globalUniform.debugShowFlags != 0u ||
-        !(murkIntensity > 1e-4) || !(murkDensity > 1e-4) ||
-        !findOddLiquidPixel(tid, media, segEnd, segDir, segLen, entryT, exitT))
+    if (inBounds &&
+        cameraDry &&
+        globalUniform.debugShowFlags == 0u &&
+        (murkIntensity > 1e-4) && (murkDensity > 1e-4) &&
+        findOddLiquidPixel(tid, media, segEnd, segDir, segLen, entryT, exitT))
     {
-        g_murkColorOut[tid] = (float4)0.0;
-        g_murkGuideOut[tid] = (float4)0.0;
+        segOrigin = segEnd - segDir * segLen;
+        if (all(isfinite(segOrigin)))
+        {
+            pixelHasLiquid = true;
+            InterlockedOr(s_tileHasLiquid, 1u);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    const bool tileHasLiquid = (s_tileHasLiquid != 0u);
+    const bool tilePrevNonZero = (s_tilePrevNonZero != 0u);
+    if (groupIndex == 0u)
+    {
+        g_murkTileMask[int2(groupID.xy)] = tileHasLiquid ? 1u : 0u;
+        if (tileHasLiquid)
+        {
+            const uint maxHxLimit = max(murkParams.dims.x, 1u) - 1u;
+            const uint maxHyLimit = max(murkParams.dims.y, 1u) - 1u;
+            const uint minHx = min(groupID.x * 8u, maxHxLimit);
+            const uint minHy = min(groupID.y * 8u, maxHyLimit);
+            const uint maxHx = min(groupID.x * 8u + 7u, maxHxLimit);
+            const uint maxHy = min(groupID.y * 8u + 7u, maxHyLimit);
+            InterlockedMin(g_murkBboxState[6], minHx);
+            InterlockedMin(g_murkBboxState[7], minHy);
+            InterlockedMax(g_murkBboxState[8], maxHx);
+            InterlockedMax(g_murkBboxState[9], maxHy);
+        }
+    }
+
+    if (!tileHasLiquid)
+    {
+        if (inBounds && tilePrevNonZero)
+        {
+            g_murkColorOut[tid] = (float4)0.0;
+            g_murkGuideOut[tid] = (float4)0.0;
+        }
         return;
     }
 
-    const float3 segOrigin = segEnd - segDir * segLen;
-    if (!all(isfinite(segOrigin)))
+    if (!inBounds)
+    {
+        return;
+    }
+
+    if (!pixelHasLiquid)
     {
         g_murkColorOut[tid] = (float4)0.0;
         g_murkGuideOut[tid] = (float4)0.0;
@@ -528,7 +605,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float4 prevColor = (float4)0.0;
     const bool hasHistory = waterMurkReprojectHistory(segOrigin, segLen, isAcid, prevColor);
-    const int stepCount = hasHistory ? 3 : 4;
+    const int stepCount = hasHistory ? 2 : 3;
+    const bool isShallowSegment = (effEnd - tStart) < 0.95;
 
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     const float3 mediaExt = waterMurkRecoverMediaExt(media, entryT, exitT, segLen, activeWaterColor);
@@ -551,6 +629,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 accumRgb = (float3)0.0;
     float3 mediaTrans = exp(-tStart * mediaExt);
     float murkTrans = 1.0;
+    uint cachedVisFlags = 0u;
 
     for (int step = 0; step < stepCount; step++)
     {
@@ -564,7 +643,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             const float depthFrac = saturate(tSample / 3.0);
             const float3 litPos = waterMurkDiffuseStepPos(stepPos, segOrigin, worldUp, tSample, isAcid, murkSoftness, rng);
-            const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, murkSoftness, msGain, rng);
+            const bool reuseVis = isShallowSegment && ((step & 1) != 0);
+            const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, murkSoftness, msGain, reuseVis, cachedVisFlags, rng);
             const float3 totalExt = mediaExt + (float3)sigma;
             const float3 stepWeight = ((float3)sigma / max(totalExt, (float3)1e-4)) *
                 ((float3)1.0 - exp(-totalExt * dt));

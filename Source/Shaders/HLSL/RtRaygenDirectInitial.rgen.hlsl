@@ -54,9 +54,6 @@ void main()
         return;
     }
 
-    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
-    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
-    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int gridCell = q2GetLightGridCell(surf.position);
     if (q2RestirShouldUseAdaptiveNee(gridCell))
     {
@@ -66,6 +63,10 @@ void main()
             uint(LIGHT_INDEX_NONE));
         return;
     }
+
+    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    const uint canonSeed16 = q2RestirDeriveSeed16(seed);
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const float sssMask = getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
     const Q2RestirShadeParams params = q2MakeRestirShadeParamsFull(
         surf, metallic, surf.toViewerDir, surf.cluster, sssMask > 0.0);
@@ -99,10 +100,11 @@ void main()
     q2RestirInitScreenVisContext(pix, regularPix, surf, visCtx);
 
     ShRestirReservoir history;
-    Q2RestirShadeParams prevParams;
+    int2 historyPacked = pix;
+    bool historyIsSplit = false;
     uint sunHint;
     const bool hasHistory = q2RestirFetchTemporalHistoryEx(
-        pix, regularPix, surf, params, history, prevParams, sunHint, visCtx);
+        pix, regularPix, surf, history, historyPacked, historyIsSplit, sunHint, visCtx);
 
     float unoccludedMeanW = 0.0;
     uint screenOccHintLight = uint(LIGHT_INDEX_NONE);
@@ -188,6 +190,8 @@ void main()
 
     if (hasHistory)
     {
+        const Q2RestirShadeParams prevParams = q2RestirFetchPrevShadeParams(
+            historyPacked, historyIsSplit, surf.toViewerDir, params);
         q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
                             rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
     }

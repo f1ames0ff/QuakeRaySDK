@@ -973,6 +973,29 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
     const uint textureIndex = asuint(l.textureIndex);
     const float emiss = (textureIndex != 0u) ? 1.0 : l.meanEmiss;
 
+    const float3 toCenter = surfPosition - l.C;
+    if (textureIndex == 0u && l.coneCosOuter <= 0.0 &&
+        dot(toCenter, toCenter) > 6.0 * max(l.area, 0.04))
+    {
+        const float2 pointRnd = rnd16_2(sampleSeed, saltBase);
+        const float2 uv = sampleConvexPolygon(l.uvVerts, l.numVerts, pointRnd.x, pointRnd.y);
+        const float3 pos = texturedAreaLightWorldPos(l, uv);
+        const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, surfPosition);
+        const float cosNL = max(dot(l.normal, lightToSurf.dir), 0.0);
+        const float spotlight = sqrt(cosNL);
+        const float rawDw = emiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf.dir, lightToSurf.len);
+        const float cappedDw = q2CapAreaLightSolidAngle(capArea, rawDw);
+        if (!(spotlight > 0.0) || !(cappedDw > 0.0))
+        {
+            return emptyLightSample();
+        }
+        LightSample r;
+        r.position = pos;
+        r.color = l.color * spotlight * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
+        r.dw = cappedDw;
+        return r;
+    }
+
     float wSum = 0.0;
     float chosenW = 0.0;
     float chosenMaskSpot = 0.0;

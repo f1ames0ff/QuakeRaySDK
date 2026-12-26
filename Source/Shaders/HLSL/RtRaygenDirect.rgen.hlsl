@@ -502,7 +502,7 @@ void main()
     const int  gridCell = q2GetLightGridCell(surf.position);
     const float4 sssData = framebufQ2Subsurface_Sampled.Load(int3(pix, 0));
     const Q2RestirShadeParams params = q2DirectPixelShadeParams(
-        pix, surf, getSubsurfaceMask(sssData) > 0.0);
+        surf, surfMetallic, getSubsurfaceMask(sssData) > 0.0);
 
     DirectAccum acc;
     acc.diffuse = (float3)0.0;

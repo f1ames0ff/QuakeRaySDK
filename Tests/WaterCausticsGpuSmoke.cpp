@@ -2485,6 +2485,70 @@ bool VerifyAboveWaterSpotConeSmoothness(WaterCausticsSmokeApp &app)
     return true;
 }
 
+bool VerifyMurkIndirectTransitions(WaterCausticsSmokeApp &app)
+{
+    RenderConfig wetOff = SunUnderwaterConfig(1.0f, false, 1.0f, true, true);
+    wetOff.froxelsEnabled = true;
+    wetOff.murkEnabled = false;
+    wetOff.warmupFrames = 4u;
+
+    RenderConfig wetOn = wetOff;
+    wetOn.murkEnabled = true;
+    wetOn.murkIntensity = 1.35f;
+    wetOn.murkDensity = 1.25f;
+
+    RenderConfig dryOff = DryRoomConfig(1.4f, false);
+    dryOff.fixedAlbedo = 0.45f;
+    dryOff.froxelsEnabled = true;
+    dryOff.murkEnabled = false;
+    dryOff.warmupFrames = 3u;
+
+    RenderConfig dryOn = dryOff;
+    dryOn.murkEnabled = true;
+    dryOn.murkIntensity = 1.35f;
+    dryOn.murkDensity = 1.25f;
+
+    FrameCapture wetOffCap, wetOnCap, dryOffCap, dryOnCap, wetAfterDryCap;
+    const ShotCaptureSpec specs[5] = {
+        { nullptr, wetOff, &wetOffCap },
+        { nullptr, wetOn, &wetOnCap },
+        { nullptr, dryOff, &dryOffCap },
+        { nullptr, dryOn, &dryOnCap },
+        { nullptr, wetOn, &wetAfterDryCap },
+    };
+    if (!RenderShotBatch(app, specs, 5u))
+    {
+        return false;
+    }
+
+    const RoiMetrics rDryOff = MeasureRoi(dryOffCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const RoiMetrics rDryOn = MeasureRoi(dryOnCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const DiffMetrics dryDiff = MeasureDiff(dryOnCap, dryOffCap, 0.05f, 0.05f, 0.95f, 0.95f);
+    const DiffMetrics wetDiff0 = MeasureDiff(wetOnCap, wetOffCap, 0.20f, 0.30f, 0.80f, 0.85f);
+    const DiffMetrics wetDiff1 = MeasureDiff(wetAfterDryCap, wetOffCap, 0.20f, 0.30f, 0.80f, 0.85f);
+    const DiffMetrics wetConsistency = MeasureDiff(wetAfterDryCap, wetOnCap, 0.20f, 0.30f, 0.80f, 0.85f);
+
+    std::printf(
+        "Murk indirect transitions: dry(mean=%.5f dLum=%.5f) wet0(mean=%.4f dB=%.4f dR=%.4f) wet1(mean=%.4f dB=%.4f dR=%.4f) consistency=%.5f\n",
+        dryDiff.meanAbs, rDryOn.meanLum - rDryOff.meanLum,
+        wetDiff0.meanAbs, wetDiff0.dB, wetDiff0.dR,
+        wetDiff1.meanAbs, wetDiff1.dB, wetDiff1.dR,
+        wetConsistency.meanAbs);
+
+    const bool dryOk = dryDiff.meanAbs <= 0.0025f &&
+                       std::fabs(rDryOn.meanLum - rDryOff.meanLum) <= 0.0025f &&
+                       (rDryOn.gradLum - rDryOff.gradLum) <= 0.0015f;
+    const bool wet0Ok = wetDiff0.meanAbs > 0.004f && wetDiff0.dB > wetDiff0.dR;
+    const bool wet1Ok = wetDiff1.meanAbs > 0.004f && wetDiff1.dB > wetDiff1.dR;
+    const bool consistencyOk = wetConsistency.meanAbs <= 0.02f;
+    if (!dryOk || !wet0Ok || !wet1Ok || !consistencyOk)
+    {
+        std::fprintf(stderr, "FAIL: murk wet -> wall-occluded dry -> wet indirect transition failed\n");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
                                            const std::string &shaderDir,
                                            TestWindow &win,
@@ -2495,7 +2559,8 @@ bool VerifyLiquidMurkLightingAndAboveWater(WaterCausticsSmokeApp &app,
         !VerifyAboveWaterBridgeShadowSmoothness(app) ||
         !VerifyParapetOcclusionInvariance(app) ||
         !VerifyVerticalJumpStability(app) ||
-        !VerifyAboveWaterSpotConeSmoothness(app))
+        !VerifyAboveWaterSpotConeSmoothness(app) ||
+        !VerifyMurkIndirectTransitions(app))
     {
         return false;
     }

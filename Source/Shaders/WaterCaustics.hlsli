@@ -106,18 +106,14 @@ float causticsCompressFocus(const float rawC)
 
 float3 causticsSampleRealWaterNormal(const float3 waterPos,
                                      const float3 worldUp,
-                                     const float3 lwAx,
-                                     const float3 lwAy,
                                      const float3 triX,
                                      const float3 triY,
                                      const ShWaterParams wp,
                                      const float scaleMul,
                                      const float derivU,
                                      const bool isAcid,
-                                     out float outCrest)
+                                     const float3 dynWavePerturb)
 {
-    outCrest = 0.0;
-
     const float waveStrength = globalUniform.waterWaveStrength * (wp.valid ? wp.waveStrength : 1.0);
     const float areaScale = max(globalUniform.waterTextureAreaScale * (wp.valid ? wp.waveScale : 1.0), 1e-3);
     const float uvScale = 0.05 / areaScale;
@@ -146,20 +142,7 @@ float3 causticsSampleRealWaterNormal(const float3 waterPos,
         worldPerturb += waveStrength * (triX * pZ.x + triY * pZ.y);
     }
 
-    float dynH = 0.0;
-    float2 dynGrad = (float2)0.0;
-    float2 dynHiGrad = (float2)0.0;
-    float dynFoam = 0.0;
-    float dynCrest = 0.0;
-    uint dynMed = 0u;
-    const float footprintM = clamp(derivU * areaScale * 10.0, 0.035, 0.35);
-    if (sampleLiquidWaveField(waterPos, worldUp, footprintM,
-                              dynH, dynGrad, dynHiGrad, dynFoam, dynCrest, dynMed))
-    {
-        const float2 combGrad = clamp(dynHiGrad * 0.95 + dynGrad * 0.50, (float2)(-1.8), (float2)(1.8));
-        worldPerturb -= (lwAx * combGrad.x + lwAy * combGrad.y) * (isAcid ? 0.70 : 1.05);
-        outCrest = saturate(dynCrest);
-    }
+    worldPerturb += dynWavePerturb;
 
     return safeNormalize(worldUp + worldPerturb);
 }
@@ -180,12 +163,12 @@ float2 causticsEvalDeflectionAt(const float2 wXY,
                                 const ShWaterParams wp,
                                 const float scaleMul,
                                 const float derivU,
-                                out float3 outWaveN,
-                                out float outCrest)
+                                const float3 dynWavePerturb,
+                                out float3 outWaveN)
 {
     const float3 pos = lwAx * wXY.x + lwAy * wXY.y + worldUp * zW;
     outWaveN = causticsSampleRealWaterNormal(
-        pos, worldUp, lwAx, lwAy, triX, triY, wp, scaleMul, derivU, isAcid, outCrest);
+        pos, worldUp, triX, triY, wp, scaleMul, derivU, isAcid, dynWavePerturb);
 
     float3 outDir;
     if (isReflected)
@@ -206,6 +189,17 @@ float2 causticsEvalDeflectionAt(const float2 wXY,
     return (dEff / denomZ) * float2(dot(dDir, lwAx), dot(dDir, lwAy));
 }
 
+float causticsConcentrationFromGrad(const float2 dWx,
+                                    const float2 dWy,
+                                    const bool isReflected,
+                                    const bool isAcid)
+{
+    const float detJ = (1.0 + dWx.x) * (1.0 + dWy.y) - dWx.y * dWy.x;
+    const float effDet = (isReflected && detJ < 0.0) ? (detJ * 0.22) : detJ;
+    const float minDet = isReflected ? 0.22 : (isAcid ? 0.18 : 0.145);
+    return causticsCompressFocus(rsqrt(effDet * effDet + minDet * minDet));
+}
+
 float causticsEvalJacobianConcentration(const float2 centerXY,
                                         const float eps,
                                         const float zW,
@@ -222,30 +216,62 @@ float causticsEvalJacobianConcentration(const float2 centerXY,
                                         const bool isAcid,
                                         const ShWaterParams wp,
                                         const float scaleMul,
-                                        const float derivU)
+                                        const float derivU,
+                                        const float3 dynWavePerturb)
 {
     float3 dummyN;
-    float dummyCrest;
     const float2 defXp = causticsEvalDeflectionAt(
         centerXY + float2(eps, 0.0), zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dummyN, dummyCrest);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
     const float2 defXm = causticsEvalDeflectionAt(
         centerXY - float2(eps, 0.0), zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dummyN, dummyCrest);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
     const float2 defYp = causticsEvalDeflectionAt(
         centerXY + float2(0.0, eps), zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dummyN, dummyCrest);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
     const float2 defYm = causticsEvalDeflectionAt(
         centerXY - float2(0.0, eps), zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dummyN, dummyCrest);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
 
     const float inv2Eps = 0.5 / max(eps, 1e-4);
     const float2 dWx = (defXp - defXm) * inv2Eps;
     const float2 dWy = (defYp - defYm) * inv2Eps;
-    const float detJ = (1.0 + dWx.x) * (1.0 + dWy.y) - dWx.y * dWy.x;
-    const float effDet = (isReflected && detJ < 0.0) ? (detJ * 0.22) : detJ;
-    const float minDet = isReflected ? 0.22 : (isAcid ? 0.18 : 0.145);
-    return causticsCompressFocus(rsqrt(effDet * effDet + minDet * minDet));
+    return causticsConcentrationFromGrad(dWx, dWy, isReflected, isAcid);
+}
+
+float causticsEvalJacobianConcentrationForward(const float2 centerXY,
+                                               const float eps,
+                                               const float zW,
+                                               const float3 worldUp,
+                                               const float3 lwAx,
+                                               const float3 lwAy,
+                                               const float3 triX,
+                                               const float3 triY,
+                                               const float3 toLight,
+                                               const float3 flatOutDir,
+                                               const float dEff,
+                                               const float etaInv,
+                                               const bool isAcid,
+                                               const ShWaterParams wp,
+                                               const float scaleMul,
+                                               const float derivU,
+                                               const float3 dynWavePerturb)
+{
+    float3 dummyN;
+    const float2 defC = causticsEvalDeflectionAt(
+        centerXY, zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 defXp = causticsEvalDeflectionAt(
+        centerXY + float2(eps, 0.0), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 defYp = causticsEvalDeflectionAt(
+        centerXY + float2(0.0, eps), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+
+    const float invEps = 1.0 / max(eps, 1e-4);
+    const float2 dWx = (defXp - defC) * invEps;
+    const float2 dWy = (defYp - defC) * invEps;
+    return causticsConcentrationFromGrad(dWx, dWy, false, isAcid);
 }
 
 CausticsOpticalResult causticsSolveOpticalJacobian(const float3 surfPos,
@@ -343,26 +369,43 @@ CausticsOpticalResult causticsSolveOpticalJacobian(const float3 surfPos,
         ? reflect(-toLight, worldUp)
         : refract(-toLight, worldUp, etaInv);
 
+    float3 dynWavePerturb = (float3)0.0;
+    float dynCrestVal = 0.0;
+    {
+        float dynH = 0.0;
+        float2 dynGrad = (float2)0.0;
+        float2 dynHiGrad = (float2)0.0;
+        float dynFoam = 0.0;
+        float dynCrest = 0.0;
+        uint dynMed = 0u;
+        const float footprintM = clamp(derivU * areaScale * 10.0, 0.035, 0.35);
+        if (sampleLiquidWaveField(waterHitPos, worldUp, footprintM,
+                                  dynH, dynGrad, dynHiGrad, dynFoam, dynCrest, dynMed))
+        {
+            const float2 combGrad = clamp(dynHiGrad * 0.95 + dynGrad * 0.50, (float2)(-1.8), (float2)(1.8));
+            dynWavePerturb = -(lwAx * combGrad.x + lwAy * combGrad.y) * (isAcid ? 0.70 : 1.05);
+            dynCrestVal = saturate(dynCrest);
+        }
+    }
+
     float3 n0;
-    float crest0;
     const float2 def0 = causticsEvalDeflectionAt(
         w0, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, n0, crest0);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, n0);
 
     float3 n1;
-    float crest1;
     const float2 w1 = w0 - 0.60 * def0;
     const float2 def1 = causticsEvalDeflectionAt(
         w1, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, n1, crest1);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, n1);
 
     const float2 w2 = w0 - 0.95 * def1;
     res.landedXY = w2;
     const float cG = causticsEvalJacobianConcentration(
         w2, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU);
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb);
 
-    res.dynCrest = max(crest0, crest1);
+    res.dynCrest = dynCrestVal;
     res.focusMean = cG;
 
     // Front-surface reflection obeys theta_r = theta_i with zero chromatic dispersion;
@@ -392,12 +435,12 @@ CausticsOpticalResult causticsSolveOpticalJacobian(const float3 surfPos,
         return res;
     }
 
-    const float cR = causticsEvalJacobianConcentration(
+    const float cR = causticsEvalJacobianConcentrationForward(
         w2 + dispShift, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU);
-    const float cB = causticsEvalJacobianConcentration(
+        toLight, flatOutDir, dEff, etaInv, isAcid, wp, scaleMul, derivU, dynWavePerturb);
+    const float cB = causticsEvalJacobianConcentrationForward(
         w2 - dispShift, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU);
+        toLight, flatOutDir, dEff, etaInv, isAcid, wp, scaleMul, derivU, dynWavePerturb);
 
     res.focusRGB = float3(cR, cG, cB);
     res.focusMean = (cR + cG + cB) * (1.0 / 3.0);

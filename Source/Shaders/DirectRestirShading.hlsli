@@ -79,10 +79,9 @@ Surface q2DirectFetchMinimalSurface(const int2 pix, out float outMetallic)
     return s;
 }
 
-Q2RestirShadeParams q2DirectPixelShadeParams(const int2 pix, const Surface surf,
+Q2RestirShadeParams q2DirectPixelShadeParams(const Surface surf, const float metallic,
                                             const bool allowBackFace)
 {
-    const float metallic = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x;
     return q2MakeRestirShadeParamsFull(surf, metallic, surf.toViewerDir, surf.cluster,
                                        allowBackFace);
 }

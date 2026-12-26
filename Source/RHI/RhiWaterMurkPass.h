@@ -125,10 +125,14 @@ private:
         VkExtent2D fbExtent = {};
 
         nvrhi::IBuffer *murkUniformRef = nullptr;
+        nvrhi::IBuffer *bboxStateRef = nullptr;
+        nvrhi::IBuffer *indirectArgsRef = nullptr;
+        nvrhi::BindingSetHandle indirectSet;
         std::array<nvrhi::BindingSetHandle, 2u> murkSets = {};
         std::array<nvrhi::BindingSetHandle, 2u> upsampleSets = {};
         std::array<nvrhi::ITexture *, 2u> colorRefs = {};
         std::array<nvrhi::ITexture *, 2u> guideRefs = {};
+        std::array<nvrhi::ITexture *, 2u> tileMaskRefs = {};
 
         nvrhi::rt::IAccelStruct *topLevelRef = nullptr;
         nvrhi::BindingSetHandle tlasSet;
@@ -146,7 +150,7 @@ private:
     bool EnsureRenderTargets(uint32_t width, uint32_t height);
     void RetireHistoryTextures();
     void RetireFrameTargetSets(FrameTarget &target);
-    void ClearPendingResources(nvrhi::ICommandList *pCommandList);
+    void ClearPendingResources(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
     bool CollectFramebufferChanges(const FrameTarget &target,
                                    uint32_t frameIndex,
                                    const RenderInputs &inputs,
@@ -179,18 +183,25 @@ private:
     bool warnedMissingLightSet = false;
 
     nvrhi::ShaderHandle computeShader;
+    nvrhi::ShaderHandle indirectShader;
     nvrhi::ShaderHandle upsampleShader;
     nvrhi::BindingLayoutHandle murkLayout;
+    nvrhi::BindingLayoutHandle indirectLayout;
     nvrhi::BindingLayoutHandle upsampleLayout;
     nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::ComputePipelineHandle indirectPipeline;
     nvrhi::ComputePipelineHandle upsamplePipeline;
     rhi::RhiCloudShadowBinding cloudShadowBinding;
 
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> paramsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> bboxStateBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> indirectArgsBuffers = {};
     std::array<nvrhi::TextureHandle, 2u> murkColorTextures = {};
     std::array<nvrhi::TextureHandle, 2u> murkGuideTextures = {};
+    std::array<nvrhi::TextureHandle, 2u> tileMaskTextures = {};
     std::array<FrameTarget, MAX_FRAMES_IN_FLIGHT> targets = {};
 
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> bboxClearPending = {};
     bool historyClearPending = false;
     bool historyValid = false;
     uint32_t historyWriteIndex = 0u;
