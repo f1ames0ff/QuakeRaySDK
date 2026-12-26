@@ -418,6 +418,10 @@ private:
                               const RhiRtPrimaryPass::VertexData &vertexData);
     void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
                                   uint32_t width, uint32_t height) const;
+    void DispatchDirectCompute(nvrhi::ICommandList *pCommandList, const Target &target,
+                               uint32_t frameIndex, uint32_t width, uint32_t height) const;
+    bool CreateDirectComputePipelines();
+    bool EnsureFallbackDirectRtPipelines();
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     bool PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                              uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
@@ -585,12 +589,18 @@ private:
     bool lightSetPrepared[MAX_FRAMES_IN_FLIGHT] = {};
 
     // The pipeline and its table: one raygen (RGenDirect), the engine's two misses, the two engine
-    // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.
+    // hit groups. Both are created once (or deferred when inline RayQuery compute pipelines succeed);
+    // the table is uncached, so the backend bakes it per list.
+    nvrhi::ShaderHandle directInitialShader;
+    nvrhi::ShaderHandle directShadeShader;
+    nvrhi::ComputePipelineHandle directInitialPipeline;
+    nvrhi::ComputePipelineHandle directShadePipeline;
     nvrhi::rt::PipelineHandle pipeline;
     nvrhi::rt::ShaderTableHandle shaderTable;
     // The same pipeline layout and SBT around the ReSTIR initial/temporal raygen.
     nvrhi::rt::PipelineHandle restirInitialPipeline;
     nvrhi::rt::ShaderTableHandle restirInitialShaderTable;
+    bool fallbackRtPipelinesFailed = false;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

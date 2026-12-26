@@ -21,6 +21,31 @@
 #include "Subsurface.hlsli"
 
 #if defined(HITINFO_INL_PRIM)
+float3 processAlbedoGradSingle(
+    uint geometryInstanceFlags,
+    const float2 texCoord0,
+    uint albedoTex0,
+    const float4 materialColor0,
+    const float2 dPdx0,
+    const float2 dPdy0)
+{
+    float3 dst = materialColor0.rgb;
+    if (albedoTex0 != MATERIAL_NO_TEXTURE)
+    {
+        const uint blend0 = geometryInstanceFlags & MATERIAL_BLENDING_MASK_FIRST_LAYER;
+        const float4 src = materialColor0 * getTextureSampleGrad(albedoTex0, texCoord0, dPdx0, dPdy0);
+        const bool opq = (blend0 & (MATERIAL_BLENDING_FLAG_OPAQUE | MATERIAL_BLENDING_FLAG_ALPHA)) != 0u;
+        const bool add = (blend0 & MATERIAL_BLENDING_FLAG_ADD) != 0u;
+        const bool shd = (blend0 & MATERIAL_BLENDING_FLAG_SHADE) != 0u;
+        dst = float(opq) * src.rgb +
+              float(add) * (src.rgb + (float3)1.0) +
+              float(shd) * (src.rgb * 2.0);
+    }
+    return clamp(dst, (float3)0.0, (float3)1.0);
+}
+#endif
+
+#if defined(HITINFO_INL_PRIM)
 float3 processAlbedoGrad(uint geometryInstanceFlags, const float2 texCoords[3], const uint3 materials[3], const float4 materialColors[3], const float2 dPdx[3], const float2 dPdy[3])
 #elif defined(HITINFO_INL_RFL)
 float3 processAlbedoRayConeDeriv(uint geometryInstanceFlags, const float2 texCoords[3], const uint3 materials[3], const float4 materialColors[3], const DerivativeSet derivSet)
@@ -28,6 +53,12 @@ float3 processAlbedoRayConeDeriv(uint geometryInstanceFlags, const float2 texCoo
 float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], const uint3 materials[3], const float4 materialColors[3], float lod)
 #endif
 {
+#if defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE)
+    return processAlbedoGradSingle(
+        geometryInstanceFlags, texCoords[0],
+        materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], materialColors[0],
+        dPdx[0], dPdy[0]);
+#else
     const uint blendsFlags[3] =
     {
         (geometryInstanceFlags & MATERIAL_BLENDING_MASK_FIRST_LAYER)  >> (MATERIAL_BLENDING_FLAG_BIT_COUNT * 0),
@@ -75,6 +106,7 @@ float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], cons
     dst = lerp(materialColors[0].rgb, dst, float(hasAnyAlbedoTexture));
 
     return clamp(dst, (float3)0.0, (float3)1.0);
+#endif
 }
 
 
@@ -311,7 +343,7 @@ bool setupParallaxGeometry(
 }
 #endif
 
-#if defined(HITINFO_INL_PRIM)
+#if defined(HITINFO_INL_PRIM) && !defined(HITINFO_PRIM_SIMPLE)
 void computeParallaxOcclusionPrimary(
     const ShTriangle tr,
     const float3 hitPosition,
@@ -338,12 +370,21 @@ void computeParallaxOcclusionPrimary(
         return;
     }
 
+    const float duvPerPx = max(length(dTdx0), length(dTdy0));
+    const float screenPomPx = length(maxDeltaUV) / max(duvPerPx, 1e-6);
+    if (screenPomPx < 0.35)
+    {
+        outEffScale = 0.0;
+        return;
+    }
+
     const float2 baseUV = uv;
     const float hitDist = length(rayOrigin - hitPosition);
     const float nearFactor = 1.0 - smoothstep(1.5, 8.0, hitDist);
-    const float farLayers = lerp(24.0, 8.0, saturate(viewTS.z));
-    const float nearLayers = lerp(48.0, 20.0, saturate(viewTS.z));
-    const int numLayers = (int)round(lerp(farLayers, nearLayers, nearFactor));
+    const float farLayers = lerp(16.0, 6.0, saturate(viewTS.z));
+    const float nearLayers = lerp(32.0, 14.0, saturate(viewTS.z));
+    const float pomLayerScale = smoothstep(0.35, 2.5, screenPomPx);
+    const int numLayers = max(2, (int)round(lerp(farLayers, nearLayers, nearFactor) * pomLayerScale));
 
     const float2 texSize = max((float2)getTextureSize(nrmTex, 0), (float2)1.0);
     const float2 pxDx = dTdx0 * texSize;
@@ -388,7 +429,7 @@ void computeParallaxOcclusionPrimary(
         float loSurfD = prevSurfDepth;
         float hiSurfD = curSurfDepth;
         [unroll]
-        for (int b = 0; b < 5; b++)
+        for (int b = 0; b < 4; b++)
         {
             const float2 midUV = 0.5 * (loUV + hiUV);
             const float midD = 0.5 * (loD + hiD);
@@ -451,6 +492,10 @@ float computeParallaxCavityAO(
     const float2 pxDx = dTdx0 * texSize;
     const float2 pxDy = dTdy0 * texSize;
     const float footPx = sqrt(max(dot(pxDx, pxDx), dot(pxDy, pxDy)));
+    if (footPx > 2.25)
+    {
+        return 1.0;
+    }
     const float aoGradScale = (footPx > 1e-5) ? max(1.0, 2.5 / footPx) : 1.0;
     const float2 aoDx = dTdx0 * aoGradScale;
     const float2 aoDy = dTdy0 * aoGradScale;
@@ -603,14 +648,22 @@ ShHitInfo getHitInfoBounce(
     const float2 inBaryCoords = pl.baryCoords;
     const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
 
+#if defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE)
+    float2 texCoords[1] =
+    {
+        getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords))
+    };
+#else
     float2 texCoords[3] =
     {
         getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords)),
         mul(tr.layerTexCoord[1], baryCoords),
         mul(tr.layerTexCoord[2], baryCoords)
     };
+#endif
 
     h.hitPosition = mul(tr.positions, baryCoords);
+#if !(defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE))
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0)
     {
         h.glassParams = tr.materialColors[2].xy;
@@ -618,6 +671,7 @@ ShHitInfo getHitInfoBounce(
            surface's unused second texture layer leaves free. */
         h.glassColor = tr.materialColors[1].xyz;
     }
+#endif
 
     if( ( tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS ) == 0 )
     {
@@ -646,6 +700,18 @@ ShHitInfo getHitInfoBounce(
     const float3 baryCoordsAX = intersectRayTriangle(tr.positions, rayOrigin, rayDirAX);
     const float3 baryCoordsAY = intersectRayTriangle(tr.positions, rayOrigin, rayDirAY);
 
+#if defined(HITINFO_PRIM_SIMPLE)
+    const float2 dTdx[1] =
+    {
+        (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAX)) - texCoords[0])
+    };
+    const float2 dTdy[1] =
+    {
+        (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAY)) - texCoords[0])
+    };
+    const float3 pomDepthShift = (float3)0.0;
+    outPomRayDist = 0.0;
+#else
     const float2 dTdx[3] =
     {
         (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAX)) - texCoords[0]),
@@ -671,6 +737,7 @@ ShHitInfo getHitInfoBounce(
 
     const float3 pomDepthShift = pomToCam * pomRayDist;
     outPomRayDist = pomRayDist;
+#endif
     const float3 pomPosCur = h.hitPosition - pomDepthShift;
     const float3 pomPosPrev = mul(tr.prevPositions, baryCoords) - pomDepthShift;
 
@@ -747,6 +814,12 @@ ShHitInfo getHitInfoBounce(
 
 
 #if defined(HITINFO_INL_PRIM)
+#if defined(HITINFO_PRIM_SIMPLE)
+    h.albedo = processAlbedoGradSingle(
+        tr.geometryInstanceFlags, texCoords[0],
+        tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], tr.materialColors[0],
+        dTdx[0], dTdy[0]);
+#else
     h.albedo = processAlbedoGrad(
         tr.geometryInstanceFlags, texCoords,
             tr.materials, tr.materialColors,
@@ -766,6 +839,7 @@ ShHitInfo getHitInfoBounce(
             : 0.0;
         h.albedo *= lerp(cavityAo, 1.0, ssdoCavityAtten);
     }
+#endif
 #endif
 
 
@@ -1038,7 +1112,7 @@ ShHitInfo getHitInfoBounce(
 
     h.cluster = tr.cluster;
 
-#if !defined(HITINFO_INL_INDIR)
+#if !defined(HITINFO_INL_INDIR) && !(defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE))
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_SUBSURFACE) != 0u)
     {
         h.subsurface = buildSubsurfaceGBuffer(tr.subsurfacePacked, sssMaskAlpha);

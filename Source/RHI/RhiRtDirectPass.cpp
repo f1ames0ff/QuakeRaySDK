@@ -54,6 +54,8 @@ namespace
 const char *const RAYGEN_SHADER_FILE_NAME = "RtRaygenDirect.rgen.spv";
 // Direct ReSTIR dispatch 1 of 2: initial candidates, canonical shadow test, temporal reuse.
 const char *const RESTIR_INITIAL_SHADER_FILE_NAME = "RtRaygenDirectInitial.rgen.spv";
+const char *const DIRECT_INITIAL_COMPUTE_FILE_NAME = "CmDirectInitial.comp.spv";
+const char *const DIRECT_SHADE_COMPUTE_FILE_NAME = "CmDirectShade.comp.spv";
 const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
 const char *const SHADOW_MISS_SHADER_FILE_NAME = "RtMissShadowCheck.rmiss.spv";
 const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
@@ -471,6 +473,10 @@ RhiRtDirectPass::~RhiRtDirectPass()
     pipeline = nullptr;
     restirInitialShaderTable = nullptr;
     restirInitialPipeline = nullptr;
+    directShadePipeline = nullptr;
+    directInitialPipeline = nullptr;
+    directShadeShader = nullptr;
+    directInitialShader = nullptr;
 
     for (Target &target : targets)
     {
@@ -716,22 +722,32 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
 
     textureTable->TrackPendingTextures(pCommandList);
 
-    nvrhi::rt::State state;
-    state.addBindingSet(target.tlasSet);                          // 0
-    state.addBindingSet(target.framebufferSet);                   // 1
-    state.addBindingSet(target.uniformSet);                       // 2
-    state.addBindingSet(target.vertexDataSet);                    // 3
-    state.addBindingSet(textureTable->GetTable());                // 4
-    state.addBindingSet(primaryPass->GetHoleSet());                               // 5
-    state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
-    state.addBindingSet(primaryPass->GetHoleSet());                               // 7
-    state.addBindingSet(primaryPass->GetHoleSet());               // 8
-    state.addBindingSet(primaryPass->GetHoleSet());               // 9
-    state.addBindingSet(primaryPass->GetHoleSet());               // 10
-    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(cloudShadowBinding.GetSet());             // 12
+    const bool useDirectCompute =
+        directShadePipeline != nullptr &&
+        (!restirEnabled || restirReservoir == nullptr || directInitialPipeline != nullptr);
+    if (useDirectCompute)
+    {
+        DispatchDirectCompute(pCommandList, target, frameIndex, width, height);
+    }
+    else if (EnsureFallbackDirectRtPipelines())
+    {
+        nvrhi::rt::State state;
+        state.addBindingSet(target.tlasSet);                                              // 0
+        state.addBindingSet(target.framebufferSet);                                       // 1
+        state.addBindingSet(target.uniformSet);                                           // 2
+        state.addBindingSet(target.vertexDataSet);                                        // 3
+        state.addBindingSet(textureTable->GetTable());                                    // 4
+        state.addBindingSet(primaryPass->GetHoleSet());                                   // 5
+        state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
+        state.addBindingSet(primaryPass->GetHoleSet());                                   // 7
+        state.addBindingSet(primaryPass->GetHoleSet());                                   // 8
+        state.addBindingSet(primaryPass->GetHoleSet());                                   // 9
+        state.addBindingSet(primaryPass->GetHoleSet());                                   // 10
+        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));                     // 11
+        state.addBindingSet(cloudShadowBinding.GetSet());                                 // 12
 
-    DispatchDirectRayTracing(pCommandList, state, width, height);
+        DispatchDirectRayTracing(pCommandList, state, width, height);
+    }
 
     if (!gbuffersPreTransitioned)
     {
@@ -744,6 +760,45 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
             }
         }
     }
+}
+
+void RhiRtDirectPass::DispatchDirectCompute(nvrhi::ICommandList *pCommandList,
+                                            const Target &target,
+                                            uint32_t frameIndex,
+                                            uint32_t width,
+                                            uint32_t height) const
+{
+    const uint32_t groupsX = (width + 7u) / 8u;
+    const uint32_t groupsY = (height + 7u) / 8u;
+
+    nvrhi::ComputeState state;
+    state.addBindingSet(target.tlasSet);                                              // 0
+    state.addBindingSet(target.framebufferSet);                                       // 1
+    state.addBindingSet(target.uniformSet);                                           // 2
+    state.addBindingSet(target.vertexDataSet);                                        // 3
+    state.addBindingSet(textureTable->GetTable());                                    // 4
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 5
+    state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 7
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 8
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 9
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 10
+    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));                     // 11
+    state.addBindingSet(cloudShadowBinding.GetSet());                                 // 12
+
+    if (restirEnabled && restirReservoir != nullptr && directInitialPipeline != nullptr)
+    {
+        state.pipeline = directInitialPipeline;
+        rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
+        pCommandList->dispatch(groupsX, groupsY, 1u);
+
+        pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->commitBarriers();
+    }
+
+    state.pipeline = directShadePipeline;
+    rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
+    pCommandList->dispatch(groupsX, groupsY, 1u);
 }
 
 void RhiRtDirectPass::DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList,
@@ -1402,7 +1457,7 @@ bool RhiRtDirectPass::CreatePassLayouts()
 {
     {
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                    .setShaderResourceOffset(0)
                                    .setUnorderedAccessViewOffset(0));
@@ -2350,6 +2405,91 @@ bool RhiRtDirectPass::BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader,
     return true;
 }
 
+bool RhiRtDirectPass::CreateDirectComputePipelines()
+{
+    if (cloudShadowBinding.GetLayout() == nullptr)
+    {
+        return false;
+    }
+
+    if (!LoadShader(DIRECT_INITIAL_COMPUTE_FILE_NAME, nvrhi::ShaderType::Compute, directInitialShader) ||
+        !LoadShader(DIRECT_SHADE_COMPUTE_FILE_NAME, nvrhi::ShaderType::Compute, directShadeShader))
+    {
+        directInitialShader = nullptr;
+        directShadeShader = nullptr;
+        return false;
+    }
+
+    nvrhi::ComputePipelineDesc desc;
+    desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());                       // 0
+    desc.bindingLayouts.push_back(framebufferLayout);                                  // 1
+    desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());                    // 2
+    desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout());                 // 3
+    desc.bindingLayouts.push_back(textureTable->GetLayout());                          // 4
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());                       // 5
+    desc.bindingLayouts.push_back(GetLightLayout(rhi::LightSetConsumer::DirectTrace)); // 6
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());                       // 7
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());                       // 8
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());                       // 9
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());                       // 10
+    desc.bindingLayouts.push_back(primaryPass->GetRayStatsLayout());                   // 11
+    desc.bindingLayouts.push_back(cloudShadowBinding.GetLayout());                     // 12
+
+    desc.CS = directInitialShader;
+    directInitialPipeline = rhi::createComputePipeline(
+        device, desc, "RhiRtDirectPass inline direct initial");
+
+    desc.CS = directShadeShader;
+    directShadePipeline = rhi::createComputePipeline(
+        device, desc, "RhiRtDirectPass inline direct shade");
+
+    if (directInitialPipeline == nullptr || directShadePipeline == nullptr)
+    {
+        directShadePipeline = nullptr;
+        directInitialPipeline = nullptr;
+        directShadeShader = nullptr;
+        directInitialShader = nullptr;
+        LogMessage(print, "Warning: RHI: inline RayQuery direct compute pipelines unavailable; using RT pipeline fallback");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtDirectPass::EnsureFallbackDirectRtPipelines()
+{
+    if (pipeline != nullptr && shaderTable != nullptr &&
+        restirInitialPipeline != nullptr && restirInitialShaderTable != nullptr)
+    {
+        return true;
+    }
+
+    if (fallbackRtPipelinesFailed)
+    {
+        return false;
+    }
+
+    if (!BuildRayTracingPipeline(raygenShader, RAYGEN_EXPORT_NAME,
+                                 framebufferLayout, pipeline, shaderTable))
+    {
+        fallbackRtPipelinesFailed = true;
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
+        return false;
+    }
+
+    if (!BuildRayTracingPipeline(restirInitialShader, RESTIR_INITIAL_EXPORT_NAME,
+                                 framebufferLayout, restirInitialPipeline, restirInitialShaderTable))
+    {
+        fallbackRtPipelinesFailed = true;
+        shaderTable = nullptr;
+        pipeline = nullptr;
+        LogMessage(print, "Warning: RHI: failed to create the direct ReSTIR initial pipeline or shader table");
+        return false;
+    }
+
+    return true;
+}
+
 bool RhiRtDirectPass::CreateRayTracingPipelines()
 {
     if (!cloudShadowBinding.Create(device, frameContext,
@@ -2358,17 +2498,10 @@ bool RhiRtDirectPass::CreateRayTracingPipelines()
         return false;
     }
 
-    if (!BuildRayTracingPipeline(raygenShader, RAYGEN_EXPORT_NAME,
-                                 framebufferLayout, pipeline, shaderTable))
+    const bool useInlineCompute =
+        device->queryFeatureSupport(nvrhi::Feature::RayQuery) && CreateDirectComputePipelines();
+    if (!useInlineCompute && !EnsureFallbackDirectRtPipelines())
     {
-        LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
-        return false;
-    }
-
-    if (!BuildRayTracingPipeline(restirInitialShader, RESTIR_INITIAL_EXPORT_NAME,
-                                 framebufferLayout, restirInitialPipeline, restirInitialShaderTable))
-    {
-        LogMessage(print, "Warning: RHI: failed to create the direct ReSTIR initial pipeline or shader table");
         return false;
     }
 

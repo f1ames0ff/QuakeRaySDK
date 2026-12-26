@@ -54,7 +54,9 @@ void main()
         return;
     }
 
-    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    const uint seed = (globalUniform.fltEnable.y >= 0.5)
+        ? getRandomSeed(pix, globalUniform.frameId)
+        : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
     const uint canonSeed16 = q2RestirDeriveSeed16(seed);
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int gridCell = q2GetLightGridCell(surf.position);
@@ -66,7 +68,9 @@ void main()
             uint(LIGHT_INDEX_NONE));
         return;
     }
-    const float sssMask = getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
+    const float sssMask = ((globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_SUBSURFACE)) != 0u)
+        ? getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)))
+        : 0.0;
     const Q2RestirShadeParams params = q2MakeRestirShadeParamsFull(
         surf, metallic, surf.toViewerDir, surf.cluster, sssMask > 0.0);
 
