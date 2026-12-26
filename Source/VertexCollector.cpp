@@ -787,6 +787,7 @@ void VertexCollector::PopulateDynamicGeometry(
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    RecordFeatureMask( reservation.geomFlags, geomInfo.flags );
     TrackIndexedGenNormalsRange( geomInfo );
 
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
@@ -874,6 +875,7 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    RecordFeatureMask( geomFlags, geomInfo.flags );
     TrackIndexedGenNormalsRange( geomInfo );
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
@@ -957,6 +959,59 @@ void VertexCollector::TrackStaticMaterialDependencies( uint32_t                 
     }
 
     simpleIndexToTransformIndex[ simpleIndex ] = transformIndex;
+}
+
+uint32_t VertexCollector::ComputeGeometryFeatureMask(
+    VertexCollectorFilterTypeFlags filter,
+    uint32_t                       geomInstFlags ) noexcept
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    constexpr uint32_t kGlassFilter = static_cast< uint32_t >( FT::PT_GLASS );
+    constexpr uint32_t kAlphaTestedFilter = static_cast< uint32_t >( FT::PT_ALPHA_TESTED );
+    constexpr uint32_t kRefractFilter = static_cast< uint32_t >( FT::PT_REFRACT );
+    constexpr uint32_t kReflRefrGeomMask =
+        GEOM_INST_FLAG_REFLECT | GEOM_INST_FLAG_REFRACT | GEOM_INST_FLAG_PORTAL |
+        GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+        GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+    constexpr uint32_t kWaterAcidMask =
+        GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+
+    uint32_t mask = 0u;
+    const bool isGlass =
+        ( geomInstFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS ) != 0u ||
+        ( filter & kGlassFilter ) == kGlassFilter;
+    if( isGlass )
+    {
+        mask |= SCENE_FEATURE_HAS_GLASS | SCENE_FEATURE_HAS_REFL_REFR;
+    }
+    if( ( filter & kAlphaTestedFilter ) == kAlphaTestedFilter && !isGlass )
+    {
+        mask |= SCENE_FEATURE_HAS_ALPHA_TESTED;
+    }
+    if( ( geomInstFlags & kReflRefrGeomMask ) != 0u || ( filter & kRefractFilter ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_REFL_REFR;
+    }
+    if( ( geomInstFlags & GEOM_INST_FLAG_SUBSURFACE ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_SUBSURFACE;
+    }
+    if( ( geomInstFlags & kWaterAcidMask ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_WATER_OR_ACID;
+    }
+    return mask;
+}
+
+void VertexCollector::RecordFeatureMask(
+    VertexCollectorFilterTypeFlags geomFlags,
+    uint32_t                       geomInstFlags ) noexcept
+{
+    const uint32_t bits = ComputeGeometryFeatureMask( geomFlags, geomInstFlags );
+    if( ( uploadedFeatureMask.load( std::memory_order_relaxed ) & bits ) != bits )
+    {
+        uploadedFeatureMask.fetch_or( bits, std::memory_order_relaxed );
+    }
 }
 
 void VertexCollector::TrackIndexedGenNormalsRange( const ShGeometryInstance& geomInfo ) noexcept
@@ -1076,6 +1131,7 @@ void VertexCollector::Reset()
     curPrimitiveCount = 0;
     curTransformCount = 0;
     hasSubsurfaceGeometries.store( false, std::memory_order_relaxed );
+    uploadedFeatureMask.store( 0u, std::memory_order_relaxed );
     maxIndexedGenNormalsVertexEnd.store( 0u, std::memory_order_relaxed );
 
     simpleIndexToTransformIndex.clear();

@@ -490,6 +490,7 @@ void ASManager::BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex)
     collectorDynamic[frameIndex]->BeginCollecting(false);
     instancedFrameDraws[frameIndex].clear();
     instancedFrameHasSubsurface[frameIndex].store(false, std::memory_order_relaxed);
+    instancedFeatureMask[frameIndex].store(0u, std::memory_order_relaxed);
 }
 
 void ASManager::UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo)
@@ -923,6 +924,7 @@ void ASManager::ResetInstancedMeshes()
     {
         instancedFrameDraws[i].clear();
         instancedFrameHasSubsurface[i].store(false, std::memory_order_relaxed);
+        instancedFeatureMask[i].store(0u, std::memory_order_relaxed);
     }
     instancedVertexFloor = MAX_STATIC_VERTEX_COUNT;
     instancedIndexFloor = MAX_INDEXED_PRIMITIVE_COUNT * 3;
@@ -1090,6 +1092,12 @@ void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryU
     {
         instancedFrameHasSubsurface[frameIndex].store(true, std::memory_order_relaxed);
     }
+    const uint32_t featureBits = VertexCollector::ComputeGeometryFeatureMask(
+        reservation.geomFlags, geomInfo.flags);
+    if ((instancedFeatureMask[frameIndex].load(std::memory_order_relaxed) & featureBits) != featureBits)
+    {
+        instancedFeatureMask[frameIndex].fetch_or(featureBits, std::memory_order_relaxed);
+    }
 
     geomInfoMgr->PopulateInstancedGeomInfo(
         frameIndex, info.uniqueID, reservation.instancedSlotIndex, geomInfo);
@@ -1099,6 +1107,20 @@ bool ASManager::HasInstancedSubsurfaceGeometries(uint32_t frameIndex) const
 {
     return frameIndex < MAX_FRAMES_IN_FLIGHT &&
            instancedFrameHasSubsurface[frameIndex].load(std::memory_order_relaxed);
+}
+
+uint32_t ASManager::GetSceneFeatureFlags(uint32_t frameIndex) const
+{
+    uint32_t mask = (collectorStatic != nullptr) ? collectorStatic->GetUploadedFeatureMask() : 0u;
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        if (collectorDynamic[frameIndex] != nullptr)
+        {
+            mask |= collectorDynamic[frameIndex]->GetUploadedFeatureMask();
+        }
+        mask |= instancedFeatureMask[frameIndex].load(std::memory_order_relaxed);
+    }
+    return mask;
 }
 
 bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,

@@ -1491,7 +1491,19 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
         pFsr == nullptr ||
         !pFsr->IsUpscaleVersionAvailable(renderResolution.GetUpscaleTechnique());
 
-    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient, needGlassBlur, needTaau))
+    const uint32_t featureFlags = globalUniform->sceneFeatureParams[0];
+    const bool needReflRefr =
+        (featureFlags & SCENE_FEATURE_HAS_REFL_REFR) != 0u || needGradient || needLegacyGi;
+    const bool needSss =
+        (featureFlags & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
+    const bool needFogVolumes =
+        (featureFlags & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    const bool needGodRays =
+        (featureFlags & (SCENE_FEATURE_HAS_GOD_RAYS | SCENE_FEATURE_HAS_WATER_OR_ACID |
+                         SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
+
+    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient, needGlassBlur, needTaau,
+                                             needReflRefr, needSss, needFogVolumes, needGodRays))
     {
         return;
     }
@@ -1500,7 +1512,48 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
     {
         nvrhiFrameSkeleton->ReleaseFramebufferTargets();
     }
-    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, needGlassBlur, needTaau, true);
+    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, needGlassBlur, needTaau, true,
+                                        needReflRefr, needSss, needFogVolumes, needGodRays);
+}
+
+static bool HasActiveGodRaysFeature(const ShGlobalUniform *gu,
+                                    const QrDrawFrameInfo &drawInfo,
+                                    Scene &scene)
+{
+    if ((gu->debugShowFlags & DEBUG_SHOW_FLAG_GOD_RAYS) != 0u ||
+        IsLevelFogActive(gu, drawInfo) ||
+        IsSubmergedMurkActive(gu))
+    {
+        return true;
+    }
+    const float intensity =
+        (drawInfo.pSkyParams == nullptr) ? 1.0f : std::max(drawInfo.pSkyParams->godRaysIntensity, 0.0f);
+    const bool godRaysOn =
+        ((drawInfo.pSkyParams == nullptr) || (drawInfo.pSkyParams->godRaysEnabled != 0)) &&
+        (intensity > 0.0f);
+    if (godRaysOn)
+    {
+        float sunColor[3] = {}, sunDir[3] = {}, sunAngularRadius = 0.0f;
+        const bool sunExists = scene.GetLightManager()->GetLastDirectionalLight(
+            sunColor, sunDir, &sunAngularRadius);
+        const bool useSkyBrightest =
+            drawInfo.pSkyParams != nullptr &&
+            drawInfo.pSkyParams->skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY &&
+            drawInfo.pSkyParams->godRaysFromSkyTexture != 0;
+        if (sunExists || useSkyBrightest)
+        {
+            return true;
+        }
+    }
+    if (drawInfo.pSkyParams != nullptr && drawInfo.pSkyParams->lightShaftsEnabled != 0)
+    {
+        LightManager::LightShaft tmpShaft = {};
+        if (scene.GetLightManager()->CollectLightShafts(&tmpShaft, 1u, nullptr, 0.0f) > 0u)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
@@ -2258,10 +2311,14 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformWorldUpVector(gu, drawInfo.worldUpVector);
 
     bool hasWaterMediaOrClouds = false;
+    bool hasWaterSlimeVolumes = false;
+    bool hasPendingStains = false;
     {
         std::lock_guard<std::mutex> lock(gpuParticleMutex);
         hasWaterMediaOrClouds = underwaterLiquidClouds.HasActiveClouds() ||
                                 HasWaterMediumVolume(activeMediumVolumes);
+        hasWaterSlimeVolumes = waterSlimeMediumVolumeCount.load(std::memory_order_acquire) > 0u;
+        hasPendingStains = !pendingSurfaceStains.empty();
     }
 
     FillVolumetricCameraUniform(
@@ -2329,6 +2386,49 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
             gu->fogIsActive[i * 4] = 1;
         }
+    }
+
+    {
+        const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+        const auto &asMgr = scene->GetASManager();
+        uint32_t featureFlags = (asMgr != nullptr) ? asMgr->GetSceneFeatureFlags(frameIndex) : 0u;
+        if (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID ||
+            hasWaterMediaOrClouds)
+        {
+            featureFlags |= SCENE_FEATURE_HAS_WATER_OR_ACID;
+        }
+        for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
+        {
+            if (gu->fogIsActive[i * 4] != 0u)
+            {
+                featureFlags |= SCENE_FEATURE_HAS_FOG_VOLUMES;
+                break;
+            }
+        }
+        if (HasActiveGodRaysFeature(gu, drawInfo, *scene))
+        {
+            featureFlags |= SCENE_FEATURE_HAS_GOD_RAYS;
+        }
+        const bool hasStainState =
+            hasPendingStains || hasWaterSlimeVolumes ||
+            (rhiSurfaceStainPass != nullptr && rhiSurfaceStainPass->IsCreated() &&
+             (rhiSurfaceStainPass->GetStats().activeTiles > 0u ||
+              rhiSurfaceStainPass->DidLastFrameDispatchWork())) ||
+            (decalManager != nullptr &&
+             (decalManager->GetDecalCount() > 0u ||
+              decalManager->GetTracedDecalCount(frameIndex) > 0u));
+        if (hasStainState)
+        {
+            featureFlags |= SCENE_FEATURE_HAS_SURFACE_STAINS;
+        }
+        if (asMgr != nullptr && !asMgr->GetLiquidWaveBuildResult().pools.empty())
+        {
+            featureFlags |= SCENE_FEATURE_HAS_LIQUID_WAVES;
+        }
+        gu->sceneFeatureParams[0] = featureFlags;
+        gu->sceneFeatureParams[1] = 0u;
+        gu->sceneFeatureParams[2] = 0u;
+        gu->sceneFeatureParams[3] = 0u;
     }
 }
 
@@ -2855,7 +2955,12 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     CpuFrameProfiler *cpuProfiler = cpuFrameProfiler.IsEnabled() ? &cpuFrameProfiler : nullptr;
     CpuProfileScope prepareInputs(cpuProfiler, QR_CPU_PASS_PREPARE);
-    const ShGlobalUniform *globalUniform = uniform->GetData();
+    ShGlobalUniform *globalUniform = uniform->GetData();
+    if (globalUniform != nullptr && decalManager != nullptr &&
+        decalManager->GetTracedDecalCount(frameIndex) > 0u)
+    {
+        globalUniform->sceneFeatureParams[0] |= SCENE_FEATURE_HAS_SURFACE_STAINS;
+    }
     EnsureLegacyFramebuffersForFrame(renderResolution, framebuffers.get(), nvrhiFrameSkeleton.get(),
                                      globalUniform, rhiIdTech8GiPass.get(), amdFsr.get(),
                                      drawInfo.renderUiOnly != 0);

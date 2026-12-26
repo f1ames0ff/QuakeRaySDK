@@ -474,6 +474,16 @@ CONST = {
     "VOLUME_ENABLE_NONE"                    : 0,
     "VOLUME_ENABLE_SIMPLE"                  : 1,
     "VOLUME_ENABLE_VOLUMETRIC"              : 2,
+
+    "SCENE_FEATURE_HAS_GLASS"               : "1 << 0",
+    "SCENE_FEATURE_HAS_ALPHA_TESTED"        : "1 << 1",
+    "SCENE_FEATURE_HAS_REFL_REFR"           : "1 << 2",
+    "SCENE_FEATURE_HAS_SUBSURFACE"          : "1 << 3",
+    "SCENE_FEATURE_HAS_FOG_VOLUMES"         : "1 << 4",
+    "SCENE_FEATURE_HAS_GOD_RAYS"            : "1 << 5",
+    "SCENE_FEATURE_HAS_WATER_OR_ACID"       : "1 << 6",
+    "SCENE_FEATURE_HAS_SURFACE_STAINS"      : "1 << 7",
+    "SCENE_FEATURE_HAS_LIQUID_WAVES"        : "1 << 8",
 }
 
 CONST_SHADER_ONLY = {
@@ -728,6 +738,9 @@ GLOBAL_UNIFORM_MEMBERS = [
     (FLOAT32, 4, "proceduralPlanetRingNormalInner", 4),
     (FLOAT32, 4, "proceduralPlanetRingColorOuter",  4),
     (FLOAT32, 4, "proceduralPlanetMeta",          4),
+
+    # Per-frame active scene feature bitmask (16-byte aligned uint4 at tail).
+    (UINT32,  4, "sceneFeatureParams",            1),
 ]
 
 GEOM_INSTANCE_MEMBERS = [
@@ -956,7 +969,7 @@ FRAMEBUFFERS = {
     "UnfilteredIndirectSH_G"            : (FLOAT16,   CHANNELS_RGBA, 0),
     "UnfilteredIndirectSH_B"            : (FLOAT16,   CHANNELS_RGBA, 0),
     "SurfacePosition"                   : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
-    "VisibilityBuffer"                  : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
+    "VisibilityBuffer"                  : (UINT32,    CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
@@ -1077,7 +1090,7 @@ if Q2_CORE_ENABLED:
         # so the contribution never passes the pane's half-field reconstruction, which mixes a
         # one-field signal at half weight and made a moving particle flicker.
         "Q2ParticleLayer"               : (FLOAT16,   CHANNELS_RGBA, 0),
-        "Q2Subsurface"                  : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2Subsurface"                  : (UNORM8,    CHANNELS_RGBA, 0),
         "Q2SssDiffuse"                  : (PACKED_E5, CHANNELS_RGB,  0),
         "Q2SssTemp"                     : (PACKED_E5, CHANNELS_RGB,  0),
     })

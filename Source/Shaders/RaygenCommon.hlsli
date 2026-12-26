@@ -855,6 +855,18 @@ void rayStatsAdd(const uint category, const uint count)
     }
 }
 
+void rayStatsAddWave(const uint category, const uint count)
+{
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
+    {
+        const uint total = WaveActiveSum(count);
+        if (WaveIsFirstLane() && total > 0u)
+        {
+            InterlockedAdd(rtStats[0].counts[category], total);
+        }
+    }
+}
+
 void rayStatsMark(const uint category)
 {
     if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)

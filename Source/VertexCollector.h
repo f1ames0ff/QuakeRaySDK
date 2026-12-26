@@ -281,6 +281,12 @@ public:
     {
         return hasSubsurfaceGeometries.load(std::memory_order_relaxed);
     }
+    static uint32_t ComputeGeometryFeatureMask(VertexCollectorFilterTypeFlags filter,
+                                               uint32_t geomInstFlags) noexcept;
+    uint32_t GetUploadedFeatureMask() const
+    {
+        return uploadedFeatureMask.load(std::memory_order_relaxed);
+    }
     uint32_t GetMaxIndexedGenNormalsVertexEnd() const
     {
         return maxIndexedGenNormalsVertexEnd.load(std::memory_order_relaxed);
@@ -311,6 +317,7 @@ private:
 
     void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed = false);
     void TrackIndexedGenNormalsRange(const ShGeometryInstance &geomInfo) noexcept;
+    void RecordFeatureMask(VertexCollectorFilterTypeFlags geomFlags, uint32_t geomInstFlags) noexcept;
     void RecordLocalBounds(VertexCollectorFilterTypeFlags geomFlags, const QrGeometryUploadInfo &info, uint32_t vertIndex);
     void RecordStaticGeometryBounds(VertexCollectorFilterTypeFlags geomFlags,
                                     uint32_t localIndex,
@@ -420,6 +427,7 @@ private:
     rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;
     uint64_t nonMovableGeneration = 0;
     std::atomic<bool> hasSubsurfaceGeometries{ false };
+    std::atomic<uint32_t> uploadedFeatureMask{ 0u };
     std::atomic<uint32_t> maxIndexedGenNormalsVertexEnd{ 0u };
 };
 

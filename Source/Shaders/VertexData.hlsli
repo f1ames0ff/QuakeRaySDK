@@ -679,52 +679,61 @@ float3x3 getOnlyPrevPositions(int globalGeometryIndex, int instanceCustomIndex, 
     return prevPositions;
 }
 
-float4 packVisibilityBuffer(const ShPayload p)
+float2 q2IntersectRayTriangleVis(const float3x3 positions, const float3 orig, const float3 dir)
 {
-    return float4(asfloat(p.instIdAndIndex), asfloat(p.geomAndPrimIndex), p.baryCoords);
+    const float3x3 cols = transpose(positions);
+    const float3 v0 = cols[0];
+    const float3 edge1 = cols[1] - v0;
+    const float3 edge2 = cols[2] - v0;
+    const float3 pvec = cross(dir, edge2);
+    const float det = dot(edge1, pvec);
+    if (!isfinite(det) || abs(det) < 1e-12)
+    {
+        return float2(1.0 / 3.0, 1.0 / 3.0);
+    }
+    const float invDet = 1.0 / det;
+    const float3 tvec = orig - v0;
+    const float3 qvec = cross(tvec, edge1);
+    const float u = dot(tvec, pvec) * invDet;
+    const float v = dot(dir, qvec) * invDet;
+    if (!isfinite(u) || !isfinite(v))
+    {
+        return float2(1.0 / 3.0, 1.0 / 3.0);
+    }
+    return float2(u, v);
 }
 
-int unpackInstCustomIndexFromVisibilityBuffer(const float4 v)
+uint4 packVisibilityBuffer(const ShPayload p)
+{
+    return uint4(p.instIdAndIndex, p.geomAndPrimIndex, 0u, 0u);
+}
+
+int unpackInstCustomIndexFromVisibilityBuffer(const uint4 v)
 {
     int instanceID, instCustomIndex;
-    unpackInstanceIdAndCustomIndex(asuint(v[0]), instanceID, instCustomIndex);
+    unpackInstanceIdAndCustomIndex(v.x, instanceID, instCustomIndex);
 
     return instCustomIndex;
 }
 
-void unpackVisibilityBuffer(
-    const float4 v,
+void unpackVisibilityBufferRay(
+    const uint4 v,
+    const float3 rayOrigin,
+    const float3 rayDir,
     out int instanceID, out int instCustomIndex,
     out int localGeomIndex, out int primIndex,
     out float2 bary)
 {
-    unpackInstanceIdAndCustomIndex(asuint(v[0]), instanceID, instCustomIndex);
-    unpackGeometryAndPrimitiveIndex(asuint(v[1]), localGeomIndex, primIndex);
-    bary = float2(v[2], v[3]);
-}
-
-bool unpackPrevVisibilityBuffer(const float4 v, out float3 prevPos)
-{
-    int prevInstanceID, instCustomIndex;
-    int prevLocalGeomIndex, primIndex;
-
-    unpackInstanceIdAndCustomIndex(asuint(v[0]), prevInstanceID, instCustomIndex);
-    unpackGeometryAndPrimitiveIndex(asuint(v[1]), prevLocalGeomIndex, primIndex);
-
-    int curFrameGlobalGeomIndex;
-    const bool matched = getCurrentGeometryIndexByPrev(prevInstanceID, instCustomIndex, prevLocalGeomIndex, curFrameGlobalGeomIndex);
-
-    if (!matched)
+    unpackInstanceIdAndCustomIndex(v.x, instanceID, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(v.y, localGeomIndex, primIndex);
+    if (v.x == UINT32_MAX || v.y == UINT32_MAX)
     {
-        return false;
+        bary = float2(1.0 / 3.0, 1.0 / 3.0);
+        return;
     }
-
-    const float3x3 prevVerts = getOnlyCurPositions(curFrameGlobalGeomIndex, instCustomIndex, primIndex);
-    const float3 baryCoords = float3(1.0 - v[2] - v[3], v[2], v[3]);
-
-    prevPos = mul(prevVerts, baryCoords);
-
-    return true;
+    const int globalGeomIndex = getGeometryIndex(instanceID, instCustomIndex, localGeomIndex);
+    const float3x3 positions = getOnlyCurPositions(globalGeomIndex, instCustomIndex, primIndex);
+    bary = q2IntersectRayTriangleVis(positions, rayOrigin, rayDir);
 }
 
 float4x4 getModelMatrix(int instanceID, int localGeometryIndex)
