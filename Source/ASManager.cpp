@@ -331,11 +331,7 @@ ASManager::~ASManager()
 
 std::array<MaterialTextures, 3> ASManager::ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const
 {
-    return {
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[0]),
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[1]),
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[2]),
-    };
+    return textureMgr->GetLayeredMaterialTextures(geomMaterial);
 }
 
 uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
@@ -356,13 +352,7 @@ uint32_t ASManager::AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometr
 {
     if (info.geomType == QR_GEOMETRY_TYPE_STATIC)
     {
-        MaterialTextures materials[] =
-        {
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-        };
-
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorStatic->AddStaticLiquidGeometry(frameIndex, info, materials, outSlotMeta);
     }
 

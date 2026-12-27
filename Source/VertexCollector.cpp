@@ -768,6 +768,10 @@ bool VertexCollector::TryReserveDynamicGeometry(
     return true;
 }
 
+// Thread-safe for concurrent calls on the same frameIndex when each caller holds a disjoint
+// DynamicGeometryReservation with a unique per-frame info.uniqueID (and prevFrame tables remain
+// immutable). Writes land in disjoint staging slices / matchPrev / frameInfo slots; shared flags
+// and watermarks use atomics, and water normal smoothing uses thread_local scratch buffers.
 void VertexCollector::PopulateDynamicGeometry(
     uint32_t                               frameIndex,
     const QrGeometryUploadInfo&            info,

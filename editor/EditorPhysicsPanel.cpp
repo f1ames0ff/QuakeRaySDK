@@ -886,6 +886,7 @@ void EditorApp::UploadPhysicsPieceSubMeshes(size_t pieceIdx, size_t skinIdx,
                                             const PhysicsPreviewPose &pose,
                                             std::vector<QrVertex> &meterVertices)
 {
+    (void)meterVertices;
     const EditorSlicedPiece &pc = m_physics.cachedEval.pieces[pieceIdx];
     const PhysicsSimPiece *sp = (m_physics.simActive && pieceIdx < m_physics.simPieces.size())
                                     ? &m_physics.simPieces[pieceIdx]
@@ -948,7 +949,7 @@ void EditorApp::UploadPhysicsPieceSubMeshes(size_t pieceIdx, size_t skinIdx,
         }
 
         ApplyPhysicsPieceUploadTransform(pose.rotation, pose.scale, pose.worldCenter, upload);
-        EditorMetersGeometry(upload, meterVertices);
+        EditorMetersGeometryTransformOnly(upload);
         qrUploadGeometry(m_instance, &upload);
     }
 }
@@ -956,6 +957,7 @@ void EditorApp::UploadPhysicsPieceSubMeshes(size_t pieceIdx, size_t skinIdx,
 void EditorApp::UploadPhysicsPieceCap(size_t pieceIdx, const PhysicsPreviewPose &pose,
                                       std::vector<QrVertex> &meterVertices)
 {
+    (void)meterVertices;
     const EditorSlicedPiece &pc = m_physics.cachedEval.pieces[pieceIdx];
     if (pc.capVertices.empty() || pc.capIndices.empty())
     {
@@ -992,7 +994,7 @@ void EditorApp::UploadPhysicsPieceCap(size_t pieceIdx, const PhysicsPreviewPose 
         }
         capUpload.transform.matrix[r][3] = pose.worldCenter[r];
     }
-    EditorMetersGeometry(capUpload, meterVertices);
+    EditorMetersGeometryTransformOnly(capUpload);
     qrUploadGeometry(m_instance, &capUpload);
 }
 

@@ -22,6 +22,7 @@
 #include "LightManager.h"
 #include "LiquidWaveMesh.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -119,6 +120,8 @@ private:
     void MergeStaticBounds(const float localMin[3], const float localMax[3]) noexcept;
     void MergeDynamicBounds(const float localMin[3], const float localMax[3]) noexcept;
     void MergeInstancedBounds(const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept;
+    void ResetDynamicAabb() noexcept;
+    bool TryLoadDynamicAabb(float outMin[3], float outMax[3]) const noexcept;
     bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
     bool TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
@@ -151,9 +154,9 @@ private:
     float staticAabbMin[3];
     float staticAabbMax[3];
     bool  staticAabbInitialized;
-    float dynamicAabbMin[3];
-    float dynamicAabbMax[3];
-    bool  dynamicAabbInitialized;
+    std::array<std::atomic<uint32_t>, 3> dynamicAabbMin{};
+    std::array<std::atomic<uint32_t>, 3> dynamicAabbMax{};
+    std::atomic<bool> dynamicAabbInitialized{false};
 };
 
 }

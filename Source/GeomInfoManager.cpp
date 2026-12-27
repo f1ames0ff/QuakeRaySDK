@@ -28,9 +28,8 @@ static_assert(sizeof(qray::ShGeometryInstance) % 16 == 0, "Std430 structs must b
 
 void qray::GeomInfoManager::InitFrameTables()
 {
-    const uint32_t maxGeoms = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
-    geomType.reserve(maxGeoms);
-    simpleToLocalIndex.reserve(maxGeoms);
+    geomType.reserve(MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT);
+    simpleToLocalIndex.reserve(MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT);
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -218,8 +217,9 @@ qray::ShGeometryInstance *qray::GeomInfoManager::GetGeomInfoAddressByGlobalIndex
 
 uint32_t qray::GeomInfoManager::ConvertSimpleIndexToGlobal(uint32_t simpleIndex) const
 {
-    assert(simpleIndex < geomType.size());
-    assert(geomType.size() == simpleToLocalIndex.size());
+    // Callers are static-only; compare against staticGeomCount instead of geomType.size()
+    // so WriteStaticGeomInfoMaterials cannot race with dynamic push_back in TryReserveDynamicGeomInfo.
+    assert(simpleIndex < staticGeomCount);
 
     const VertexCollectorFilterTypeFlags flags = geomType[simpleIndex];
     const uint32_t localGeomIndex = simpleToLocalIndex[simpleIndex];
@@ -346,7 +346,12 @@ bool qray::GeomInfoManager::TryReserveDynamicGeomInfo(
     assert(insertedNew);
     (void)insertedNew;
 
-    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+    // Serialized by geometryUploadMutex. geomType and simpleToLocalIndex are reserved to
+    // MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT and never shrink, so appending dynamic entries at
+    // >= staticGeomCount cannot reallocate or race with WriteStaticGeomInfoMaterials (which
+    // only reads indices < staticGeomCount and writes disjoint static copyRegion* slots).
+    assert(geomType.size() < geomType.capacity());
+    assert(simpleToLocalIndex.size() < simpleToLocalIndex.capacity());
 
     geomType.push_back(flags);
     simpleToLocalIndex.push_back(localGeomIndex);
@@ -364,6 +369,10 @@ bool qray::GeomInfoManager::TryReserveDynamicGeomInfo(
     return true;
 }
 
+// Thread-safe for concurrent calls on the same frameIndex when each caller owns a disjoint
+// DynamicGeometryReservation and unique per-frame geomUniqueID, while prevFrame tables are
+// immutable (MAX_FRAMES_IN_FLIGHT == 2). Writes target distinct matchPrevShadow, staging, and
+// dynamicFrameValues[frameIndex] slots; instanced writes use indices >= INSTANCED_GEOM_OFFSET.
 void qray::GeomInfoManager::PopulateDynamicGeomInfo(
     uint32_t frameIndex,
     uint64_t geomUniqueID,
@@ -499,9 +508,8 @@ void qray::GeomInfoManager::WriteStaticGeomInfoMaterials(
 {
     std::lock_guard<std::mutex> lock(staticMaterialMutex);
 
-    assert(simpleIndex < geomType.size());
+    assert(simpleIndex < staticGeomCount);
     assert(!(geomType[simpleIndex] & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
-    assert(geomType.size() == simpleToLocalIndex.size());
 
     const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(geomType[simpleIndex]);
     const uint32_t globalIndex = ConvertSimpleIndexToGlobal(simpleIndex);

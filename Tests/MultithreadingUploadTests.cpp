@@ -35,6 +35,7 @@
 #include "GeomInfoManager.h"
 #include "Matrix.h"
 #include "RHI/DynamicDirtyAabb.h"
+#include "RHI/RhiCommandRecorder.h"
 #include "VertexCollector.h"
 #include "VertexCollectorFilterType.h"
 
@@ -915,12 +916,267 @@ void TestRayOnlyEmissionFlagStripping()
     QR_REQUIRE((buildWith(2.5f, true) & bit) != 0u);
 }
 
+void VerifyReentrantDispatchLane(rhi::RhiCommandRecorder &recorder,
+                                 std::array<std::atomic<uint32_t>, 64> &hits,
+                                 std::atomic<bool> &ranInline,
+                                 std::atomic<uint64_t> &sumOut)
+{
+    const std::thread::id outerTid = std::this_thread::get_id();
+    uint64_t localSum = 0u;
+    recorder.ParallelFor(64u, 4u, [&](uint32_t begin, uint32_t end) {
+        if (std::this_thread::get_id() != outerTid)
+        {
+            ranInline.store(false, std::memory_order_relaxed);
+        }
+        for (uint32_t i = begin; i < end; ++i)
+        {
+            hits[i].fetch_add(1u, std::memory_order_relaxed);
+            localSum += i;
+        }
+    });
+    sumOut.store(localSum, std::memory_order_relaxed);
+}
+
+void TestCommandRecorderReentrantParallelFor()
+{
+    rhi::RhiCommandRecorder recorder(4u);
+    recorder.SetEnabled(true);
+    QR_REQUIRE(recorder.GetWorkerCount() >= 1u);
+
+    uint32_t emptyCalls = 0u;
+    recorder.ParallelFor(0u, 1u, [&](uint32_t, uint32_t) { ++emptyCalls; });
+    QR_REQUIRE(emptyCalls == 0u);
+
+    uint32_t singleCalls = 0u;
+    recorder.ParallelFor(1u, 1u, [&](uint32_t b, uint32_t e) {
+        QR_REQUIRE(b == 0u && e == 1u);
+        ++singleCalls;
+    });
+    QR_REQUIRE(singleCalls == 1u);
+
+    constexpr uint32_t kLanes = 4u;
+    std::array<std::array<std::atomic<uint32_t>, 64>, kLanes> laneHits = {};
+    std::array<std::atomic<uint64_t>, kLanes> laneSums = {};
+    std::atomic<bool> allInline{ true };
+
+    auto runLane0 = [&]() { VerifyReentrantDispatchLane(recorder, laneHits[0], allInline, laneSums[0]); };
+    auto runLane1 = [&]() { VerifyReentrantDispatchLane(recorder, laneHits[1], allInline, laneSums[1]); };
+    auto runLane2 = [&]() { VerifyReentrantDispatchLane(recorder, laneHits[2], allInline, laneSums[2]); };
+    auto runLane3 = [&]() { VerifyReentrantDispatchLane(recorder, laneHits[3], allInline, laneSums[3]); };
+    const std::array<rhi::RhiCommandRecorder::Task, kLanes> tasks = {
+        rhi::RhiCommandRecorder::MakeTask(runLane0),
+        rhi::RhiCommandRecorder::MakeTask(runLane1),
+        rhi::RhiCommandRecorder::MakeTask(runLane2),
+        rhi::RhiCommandRecorder::MakeTask(runLane3),
+    };
+    recorder.Dispatch(tasks.data(), kLanes);
+
+    QR_REQUIRE(allInline.load(std::memory_order_relaxed));
+    constexpr uint64_t kExpectedLaneSum = 63u * 64u / 2u;
+    for (uint32_t lane = 0u; lane < kLanes; ++lane)
+    {
+        QR_REQUIRE(laneSums[lane].load(std::memory_order_relaxed) == kExpectedLaneSum);
+        for (uint32_t i = 0u; i < 64u; ++i)
+        {
+            QR_REQUIRE(laneHits[lane][i].load(std::memory_order_relaxed) == 1u);
+        }
+    }
+
+    constexpr uint32_t kOuter = 32u;
+    constexpr uint32_t kInner = 16u;
+    std::array<std::atomic<uint32_t>, kOuter * kInner> gridHits{};
+    std::atomic<uint64_t> nestedSum{ 0u };
+    recorder.ParallelFor(kOuter, 1u, [&](uint32_t ob, uint32_t oe) {
+        const std::thread::id outerTid = std::this_thread::get_id();
+        for (uint32_t o = ob; o < oe; ++o)
+        {
+            recorder.ParallelFor(kInner, 1u, [&](uint32_t ib, uint32_t ie) {
+                if (std::this_thread::get_id() != outerTid)
+                {
+                    allInline.store(false, std::memory_order_relaxed);
+                }
+                for (uint32_t i = ib; i < ie; ++i)
+                {
+                    gridHits[o * kInner + i].fetch_add(1u, std::memory_order_relaxed);
+                    nestedSum.fetch_add(o * kInner + i, std::memory_order_relaxed);
+                }
+            });
+        }
+    });
+    QR_REQUIRE(allInline.load(std::memory_order_relaxed));
+    constexpr uint64_t kTotalCells = kOuter * kInner;
+    QR_REQUIRE(nestedSum.load(std::memory_order_relaxed) == kTotalCells * (kTotalCells - 1u) / 2u);
+    for (uint32_t c = 0u; c < kTotalCells; ++c)
+    {
+        QR_REQUIRE(gridHits[c].load(std::memory_order_relaxed) == 1u);
+    }
+
+    // Confirm subsequent wave executes normally after nested dispatch releases guard.
+    std::atomic<uint64_t> followUpSum{ 0u };
+    recorder.ParallelFor(128u, 1u, [&](uint32_t b, uint32_t e) {
+        uint64_t local = 0u;
+        for (uint32_t i = b; i < e; ++i)
+        {
+            local += i;
+        }
+        followUpSum.fetch_add(local, std::memory_order_relaxed);
+    });
+    QR_REQUIRE(followUpSum.load(std::memory_order_relaxed) == 127u * 128u / 2u);
+}
+
+struct DynamicGeomWorkerCtx
+{
+    GeomInfoManager &geomInfoMgr;
+    uint32_t frameIndex = 0u;
+    std::mutex &reserveMutex;
+    std::atomic<uint32_t> &cursor;
+    std::vector<DynamicGeometryReservation> &reservations;
+    uint32_t count = 0u;
+    VertexCollectorFilterTypeFlags flags = 0u;
+};
+
+void RunDynamicGeomInfoWorker(DynamicGeomWorkerCtx &ctx)
+{
+    while (true)
+    {
+        const uint32_t idx = ctx.cursor.fetch_add(1u, std::memory_order_relaxed);
+        if (idx >= ctx.count)
+        {
+            break;
+        }
+        const uint64_t uid = 0x500000ull + idx;
+        DynamicGeometryReservation res = {};
+        {
+            std::lock_guard<std::mutex> lock(ctx.reserveMutex);
+            QR_REQUIRE(ctx.geomInfoMgr.TryReserveDynamicGeomInfo(
+                ctx.frameIndex, uid, idx, ctx.flags, res));
+        }
+        ctx.reservations[idx] = res;
+
+        ShGeometryInstance src = {};
+        src.baseVertexIndex = (idx + 1u) * 3u;
+        src.baseIndexIndex = (idx + 1u) * 6u;
+        src.vertexCount = 3u;
+        src.indexCount = 3u;
+        src.materials0A = 100u + idx;
+        src.model[0] = 1.0f;
+        src.model[5] = 1.0f;
+        src.model[10] = 1.0f;
+        src.model[12] = static_cast<float>(idx) + static_cast<float>(ctx.frameIndex) * 10.0f;
+        src.model[15] = 1.0f;
+        ctx.geomInfoMgr.PopulateDynamicGeomInfo(ctx.frameIndex, uid, res, src);
+    }
+}
+
+void VerifyDynamicGeomInfoDisjoint(GeomInfoManager &geomInfoMgr,
+                                   uint32_t frameIndex,
+                                   const std::vector<DynamicGeometryReservation> &reservations,
+                                   const std::vector<uint32_t> &prevGlobals)
+{
+    const ShGeometryInstance *staging = geomInfoMgr.GetStagingData(frameIndex);
+    const int32_t *matchPrev = geomInfoMgr.GetMatchPrevData();
+    const uint32_t count = static_cast<uint32_t>(reservations.size());
+
+    std::vector<uint32_t> simpleIds;
+    std::vector<uint32_t> globalIds;
+    std::vector<uint32_t> frameSlots;
+    simpleIds.reserve(count);
+    globalIds.reserve(count);
+    frameSlots.reserve(count);
+
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const DynamicGeometryReservation &r = reservations[i];
+        simpleIds.push_back(r.simpleIndex);
+        globalIds.push_back(r.globalGeomIndex);
+        frameSlots.push_back(r.frameInfoSlot);
+
+        const ShGeometryInstance &gi = staging[r.globalGeomIndex];
+        QR_REQUIRE(gi.baseVertexIndex == (i + 1u) * 3u);
+        QR_REQUIRE(gi.baseIndexIndex == (i + 1u) * 6u);
+        QR_REQUIRE(gi.materials0A == 100u + i);
+        QR_REQUIRE(FloatNear(gi.model[12], static_cast<float>(i) + static_cast<float>(frameIndex) * 10.0f));
+        if (frameIndex == 1u)
+        {
+            QR_REQUIRE(gi.prevBaseVertexIndex == (i + 1u) * 3u);
+            QR_REQUIRE(FloatNear(gi.prevModel[12], static_cast<float>(i)));
+            QR_REQUIRE(matchPrev[prevGlobals[i]] == static_cast<int32_t>(r.globalGeomIndex));
+        }
+    }
+
+    std::sort(simpleIds.begin(), simpleIds.end());
+    std::sort(globalIds.begin(), globalIds.end());
+    std::sort(frameSlots.begin(), frameSlots.end());
+    for (uint32_t i = 1u; i < count; ++i)
+    {
+        QR_REQUIRE(simpleIds[i - 1u] < simpleIds[i]);
+        QR_REQUIRE(globalIds[i - 1u] < globalIds[i]);
+        QR_REQUIRE(frameSlots[i - 1u] < frameSlots[i]);
+    }
+}
+
+void TestConcurrentDynamicGeomInfoReserveAndPopulate()
+{
+    VertexCollectorFilterTypeFlags_Init();
+    constexpr uint32_t kThreads = 8u;
+    constexpr uint32_t kCount = 512u;
+
+    GeomInfoManager geomInfoMgr(HostMemoryTestTag{});
+    QR_REQUIRE(!geomInfoMgr.CanReserveDynamicGeomInfo(MAX_FRAMES_IN_FLIGHT));
+
+    const VertexCollectorFilterTypeFlags dynFlags =
+        VertexCollectorFilterTypeFlagBits::CF_DYNAMIC |
+        VertexCollectorFilterTypeFlagBits::PT_OPAQUE |
+        VertexCollectorFilterTypeFlagBits::PV_WORLD_0;
+    const VertexCollectorFilterTypeFlags staticFlags =
+        VertexCollectorFilterTypeFlagBits::CF_STATIC_NON_MOVABLE |
+        VertexCollectorFilterTypeFlagBits::PT_OPAQUE |
+        VertexCollectorFilterTypeFlagBits::PV_WORLD_0;
+
+    DynamicGeometryReservation rejected = {};
+    QR_REQUIRE(!geomInfoMgr.TryReserveDynamicGeomInfo(0u, 999999ull, 0u, staticFlags, rejected));
+
+    std::vector<uint32_t> prevGlobals(kCount, UINT32_MAX);
+    for (uint32_t frameIndex = 0u; frameIndex < MAX_FRAMES_IN_FLIGHT; ++frameIndex)
+    {
+        geomInfoMgr.PrepareForFrame(frameIndex);
+        std::vector<DynamicGeometryReservation> reservations(kCount);
+        std::mutex reserveMutex;
+        std::atomic<uint32_t> cursor{ 0u };
+        StartGate gate(kThreads);
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        DynamicGeomWorkerCtx workerCtx{
+            geomInfoMgr, frameIndex, reserveMutex, cursor, reservations, kCount, dynFlags,
+        };
+        for (uint32_t t = 0u; t < kThreads; ++t)
+        {
+            workers.emplace_back([&]() {
+                gate.ArriveAndWait();
+                RunDynamicGeomInfoWorker(workerCtx);
+            });
+        }
+        for (std::thread &w : workers)
+        {
+            w.join();
+        }
+        QR_REQUIRE(geomInfoMgr.GetDynamicCount() == kCount);
+        VerifyDynamicGeomInfoDisjoint(geomInfoMgr, frameIndex, reservations, prevGlobals);
+        for (uint32_t i = 0u; i < kCount; ++i)
+        {
+            prevGlobals[i] = reservations[i].globalGeomIndex;
+        }
+    }
+}
+
 } // namespace
 
 int main()
 {
     TestFlatUidTable();
     TestDeferredLightUploadQueue();
+    TestCommandRecorderReentrantParallelFor();
+    TestConcurrentDynamicGeomInfoReserveAndPopulate();
     TestMultithreadedDynamicAndInstancedUploads();
     TestShadowFilterMaskExcludesRefractAndFirstPerson();
     TestRayOnlyEmissionFlagStripping();

@@ -603,6 +603,7 @@ public:
     void SetParallelCommandRecordingEnabled(bool enable) { commandRecorder.SetEnabled(enable); }
     bool IsParallelCommandRecordingEnabled() const { return commandRecorder.IsEnabled(); }
     uint32_t GetCommandRecorderWorkerCount() const { return commandRecorder.GetWorkerCount(); }
+    rhi::RhiCommandRecorder &GetCommandRecorder() { return commandRecorder; }
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -1192,7 +1193,7 @@ private:
 
     struct ParallelFrameState
     {
-        std::array<nvrhi::ICommandList *, 20> pendingLists = {};
+        std::array<nvrhi::ICommandList *, 24> pendingLists = {};
         uint32_t pendingCount = 0u;
         RhiRtPrimaryPass::VertexData passVertexData = {};
         RhiShadowMapPass::GeometryBuffers shadowGeometry = {};
