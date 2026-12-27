@@ -2846,7 +2846,7 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
         blas.active = false;
     }
 
-    if (dynamicCreationFailed)
+    if (dynamicCreationFailed || asManager == nullptr)
     {
         return;
     }
@@ -3488,7 +3488,7 @@ uint64_t FlushFullVertexRuns(nvrhi::ICommandList *pCommandList,
 
 void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandList)
 {
-    if (staticVertexDataBuffer == nullptr)
+    if (staticVertexDataBuffer == nullptr || asManager == nullptr)
     {
         return;
     }
@@ -3940,7 +3940,7 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
 
 void RhiAccelStructs::RecordVertexDataCopies(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
 {
-    if (vertexDataCreationFailed)
+    if (vertexDataCreationFailed || asManager == nullptr)
     {
         return;
     }
@@ -4192,7 +4192,8 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
                                                 bool includeStatic)
 {
     if (device == nullptr || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
-        vertexPreprocessPipeline == nullptr || vertexPreprocessCreationFailed || vertexDataCreationFailed)
+        vertexPreprocessPipeline == nullptr || vertexPreprocessCreationFailed || vertexDataCreationFailed ||
+        asManager == nullptr)
     {
         return;
     }
