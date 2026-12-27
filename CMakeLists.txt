@@ -396,7 +396,7 @@ if(QR_BUILD_TESTS)
 
     add_executable(qray_light_chunk_culling_tests
         Tests/LightChunkCullingTests.cpp
-        Source/VisibilityChunkGraph.cpp)
+        Source/LightGrid.cpp)
     target_compile_features(qray_light_chunk_culling_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_light_chunk_culling_tests PRIVATE QR_STATIC)
     target_include_directories(qray_light_chunk_culling_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})

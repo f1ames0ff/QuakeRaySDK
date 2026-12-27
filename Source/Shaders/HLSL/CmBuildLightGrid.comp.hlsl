@@ -23,8 +23,6 @@
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> gridCounts;
 [[vk::binding(5, 0)]] RWStructuredBuffer<ShLightGridTail> gridTail;
 [[vk::binding(6, 0)]] StructuredBuffer<ShLightGridObb> gridObbs;
-[[vk::binding(7, 0)]] StructuredBuffer<uint> gridSourceChunkMasks;
-[[vk::binding(8, 0)]] StructuredBuffer<ShVisibilityChunkAabb> gridChunkAabbs;
 
 #define LIGHT_GRID_BIT_WORDS (Q2_LIGHT_GRID_SOURCE_CAPACITY / 32)
 #define LIGHT_GRID_ACTIVE_MASK_WORDS ((LIGHT_GRID_BIT_WORDS + 31) / 32)
@@ -33,41 +31,6 @@ groupshared uint s_lightBits[LIGHT_GRID_BIT_WORDS];
 groupshared uint s_needsObbBits[LIGHT_GRID_BIT_WORDS];
 groupshared uint s_needsDirBits[LIGHT_GRID_BIT_WORDS];
 groupshared uint s_activeWordMask[LIGHT_GRID_ACTIVE_MASK_WORDS];
-groupshared uint s_brickChunkMask[CHUNK_VIS_MASK_WORDS];
-groupshared uint s_brickHasChunks;
-
-bool q2AabbOverlapsRange(const float3 aMin, const float3 aMax, const float3 bMin, const float3 bMax)
-{
-    return all(aMin <= bMax) && all(bMin <= aMax);
-}
-
-bool q2BrickChunkMaskIntersectsSource(const uint srcIdx)
-{
-    const uint baseWord = srcIdx * uint(CHUNK_VIS_MASK_WORDS);
-    [unroll]
-    for (uint w = 0u; w < uint(CHUNK_VIS_MASK_WORDS); w++)
-    {
-        if ((s_brickChunkMask[w] & gridSourceChunkMasks[baseWord + w]) != 0u)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool q2ChunkMaskIntersectsSource(const uint mask[CHUNK_VIS_MASK_WORDS], const uint srcIdx)
-{
-    const uint baseWord = srcIdx * uint(CHUNK_VIS_MASK_WORDS);
-    [unroll]
-    for (uint w = 0u; w < uint(CHUNK_VIS_MASK_WORDS); w++)
-    {
-        if ((mask[w] & gridSourceChunkMasks[baseWord + w]) != 0u)
-        {
-            return true;
-        }
-    }
-    return false;
-}
 
 float3 q2DecodeGridDir(const uint pad)
 {
@@ -213,7 +176,6 @@ float q2GridReachScoreWindow(const float dist2, const float rawReach, const floa
 // both see exactly the same candidate set and the same packed entries.
 bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float halfCell, const float cellScale,
                          const bool checkDir, const bool checkObb,
-                         const uint cellChunkMask[CHUNK_VIS_MASK_WORDS], const bool cellHasChunks,
                          out uint outEntry, out float outScore, out uint outCandId)
 {
     outEntry = 0u;
@@ -225,11 +187,6 @@ bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float hal
     const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
     const float dist2 = dot(delta, delta);
     if (dist2 > influence * influence)
-    {
-        return false;
-    }
-
-    if (cellHasChunks && !q2ChunkMaskIntersectsSource(cellChunkMask, srcIdx))
     {
         return false;
     }
@@ -266,7 +223,6 @@ bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float hal
 // of entries written, 0 when the pool is full (the cell keeps the single seeded reservoir pick).
 uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapMin, const float3 center,
                          const float halfCell, const float cellScale,
-                         const uint cellChunkMask[CHUNK_VIS_MASK_WORDS], const bool cellHasChunks,
                          out uint outPoolBase, out float outTotal)
 {
     outPoolBase = 0u;
@@ -311,10 +267,6 @@ uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapM
                 const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
                 const float dist2 = dot(delta, delta);
                 if (dist2 > influence * influence)
-                {
-                    continue;
-                }
-                if (cellHasChunks && !q2ChunkMaskIntersectsSource(cellChunkMask, srcIdx))
                 {
                     continue;
                 }
@@ -446,7 +398,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     }
 
     const uint frameSeed = gridHeader[35];
-    const uint chunkCount = min(gridHeader[36], uint(VISIBILITY_CHUNK_MAX_COUNT));
     const float cellSize = asfloat(gridHeader[26u + cascade]);
     const float3 origin = float3(
         asfloat(gridHeader[2u + cascade * 3u + 0u]),
@@ -470,31 +421,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     {
         s_activeWordMask[groupIndex] = 0u;
     }
-    if (groupIndex < uint(CHUNK_VIS_MASK_WORDS))
-    {
-        s_brickChunkMask[groupIndex] = 0u;
-    }
-    if (groupIndex == 0u)
-    {
-        s_brickHasChunks = 0u;
-    }
     GroupMemoryBarrierWithGroupSync();
-
-    if (chunkCount > 0u)
-    {
-        const float3 brickMin = brickCenter - brickHalf - 0.5;
-        const float3 brickMax = brickCenter + brickHalf + 0.5;
-        for (uint c = groupIndex; c < chunkCount; c += 64u)
-        {
-            const ShVisibilityChunkAabb cb = gridChunkAabbs[c];
-            if (q2AabbOverlapsRange(cb.aabbMinPad.xyz, cb.aabbMaxPad.xyz, brickMin, brickMax))
-            {
-                InterlockedOr(s_brickChunkMask[c >> 5u], 1u << (c & 31u));
-                InterlockedOr(s_brickHasChunks, 1u);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
 
     const uint cascadeBit = 1u << cascade;
     for (uint srcIdx = groupIndex; srcIdx < sourceCount; srcIdx += 64u)
@@ -508,11 +435,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         const float influence = source.originReach.w + source.radius + 0.8;
         const float3 delta = max(abs(source.originReach.xyz - brickCenter) - brickHalf, 0.0);
         if (dot(delta, delta) > influence * influence)
-        {
-            continue;
-        }
-
-        if (s_brickHasChunks != 0u && !q2BrickChunkMaskIntersectsSource(srcIdx))
         {
             continue;
         }
@@ -573,35 +495,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint cellChunkMask[CHUNK_VIS_MASK_WORDS];
-    [unroll]
-    for (uint w = 0u; w < uint(CHUNK_VIS_MASK_WORDS); w++)
-    {
-        cellChunkMask[w] = 0u;
-    }
-    bool cellHasChunks = false;
-    if (s_brickHasChunks != 0u)
-    {
-        const float3 cellMin = center - (float3)(halfCell + 0.25);
-        const float3 cellMax = center + (float3)(halfCell + 0.25);
-        for (uint w = 0u; w < uint(CHUNK_VIS_MASK_WORDS); w++)
-        {
-            uint m = s_brickChunkMask[w];
-            while (m != 0u)
-            {
-                const uint b = firstbitlow(m);
-                m &= m - 1u;
-                const uint c = (w << 5u) | b;
-                const ShVisibilityChunkAabb cb = gridChunkAabbs[c];
-                if (q2AabbOverlapsRange(cb.aabbMinPad.xyz, cb.aabbMaxPad.xyz, cellMin, cellMax))
-                {
-                    cellChunkMask[w] |= (1u << b);
-                    cellHasChunks = true;
-                }
-            }
-        }
-    }
-
     uint heap[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
     uint heapCount = 0u;
     uint heapMin = 0u;
@@ -636,7 +529,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                 uint candId;
                 if (!q2EvalGridCandidate(srcIdx, center, halfCell, cellScale,
                                          (dirBits & bitMask) != 0u, (obbBits & bitMask) != 0u,
-                                         cellChunkMask, cellHasChunks,
                                          entry, score, candId))
                 {
                     continue;
@@ -806,7 +698,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         uint poolBase;
         float poolTotal;
         const uint poolCount = q2WriteGridTailPool(cell, tailCount, heap[heapCount - 1u], center,
-                                                   halfCell, cellScale, cellChunkMask, cellHasChunks,
+                                                   halfCell, cellScale,
                                                    poolBase, poolTotal);
         if (poolCount > 0u)
         {

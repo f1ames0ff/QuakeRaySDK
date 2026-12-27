@@ -5399,11 +5399,8 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     const bool gridEnabled =
         (illum == nullptr || illum->idTech8Configured == QR_FALSE) ? true : (illum->lightGridEnabled != 0);
     const ShGlobalUniform *gu = uniform->GetData();
-    const VisibilityChunkSnapshot visSnapshot =
-        (rhiAccelStructs != nullptr) ? rhiAccelStructs->GetVisibilityChunkSnapshot() : VisibilityChunkSnapshot{};
     scene->GetLightManager()->FinalizeLightGrid(
         frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
-        visSnapshot.cullingActive ? &visSnapshot : nullptr,
         gu->luminanceWhitePoint,
         gu->sdrLightingParams[0] > 0.0f);
 }
@@ -5496,10 +5493,7 @@ void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiag
     {
         g_lastCulledDynamicGeomCount.store(0u, std::memory_order_relaxed);
     }
-    if (scene != nullptr && scene->GetLightManager() != nullptr)
-    {
-        outDiagnostics.culledGridLightCount = scene->GetLightManager()->GetLastCulledGridLightCount();
-    }
+    outDiagnostics.culledGridLightCount = 0u;
     if (decalManager != nullptr)
     {
         outDiagnostics.uploadedDecalCount = decalManager->GetLastUploadedDecalCount();
