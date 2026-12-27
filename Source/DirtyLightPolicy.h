@@ -39,7 +39,7 @@ struct DirtyLightDecision
 {
     bool     emit = false;
     uint32_t screenStaleFrames = 0u;
-    bool     probeStale = false;
+    uint32_t probeStaleFrames = 0u;
     uint32_t ttlFrames = 0u;
 };
 
@@ -62,9 +62,9 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
     {
         if (effectivePower >= kDirtyLightScreenStalePower)
         {
-            return { true, 1u, false, kDirtyLightTtlMinorFrames };
+            return { true, 1u, 0u, kDirtyLightTtlMinorFrames };
         }
-        return { true, 0u, false, kDirtyLightTtlMinorFrames };
+        return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
     }
     if (deltaPower < kDirtyLightMinDeltaPower)
     {
@@ -72,13 +72,13 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
     }
     if (effectivePower >= kDirtyLightScreenStalePower)
     {
-        return { true, 2u, true, kDirtyLightTtlMajorFrames };
+        return { true, 2u, kDirtyLightTtlMajorFrames, kDirtyLightTtlMajorFrames };
     }
     if (effectivePower >= kDirtyLightProbeFlushPower)
     {
-        return { true, 0u, true, kDirtyLightTtlModerateFrames };
+        return { true, 0u, kDirtyLightTtlModerateFrames, kDirtyLightTtlModerateFrames };
     }
-    return { true, 0u, false, kDirtyLightTtlMinorFrames };
+    return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
 }
 
 } // namespace qray

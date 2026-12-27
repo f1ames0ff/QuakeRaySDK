@@ -66,6 +66,14 @@ float3 q2EvalEnvBrdfDemod(const float3 f0, float roughness, float NdotV)
     return q2EvalEnvBrdf(f0, roughness, NdotV) / max((float3)0.01, f0);
 }
 
+// Smoothly attenuates achromatic dielectric F0 = 0.04 on rough matte surfaces (r > 0.48)
+// where microfacet multi-scattering collapses grazing mirror sheen into diffuse reflectance.
+// Glossy dielectrics (r <= 0.48) keep 1.0; metallic F0 is never attenuated by this factor.
+float q2MatteDielectricFade(float roughness)
+{
+    return 1.0 - 0.90 * smoothstep(0.48, 0.96, saturate(roughness));
+}
+
 // Effective specular reflectance for compositing: full physical F0 = 0.04 for all
 // dielectrics and albedo F0 for metals across all roughness in [0, 1].
 float3 q2GetCompositeSpecularColor(const float3 albedo, float metallic, float roughness)
@@ -172,11 +180,16 @@ float3 q2ComposeIlluminatedSurface(
 
     const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
     const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
+    const float satMetal = saturate(metallic);
     const float3 cavityAlbedo = (fixedAlbedoX != 0.0) ? ro_d : albedo;
-    const float roughDielectricT = smoothstep(0.35, 0.80, roughness) * (1.0 - saturate(metallic));
+    const float roughDielectricT = smoothstep(0.35, 0.80, roughness);
     const float microCavity = lerp(0.50, 1.0, smoothstep(0.02, 0.28, getLuminance(max(cavityAlbedo, (float3)0.0))));
     const float specMicroOcc = lerp(1.0, microCavity, roughDielectricT);
-    float3 specRad = effectiveSpecularIrr * ro_s * (specAmbient * specMicroOcc);
+    const float matteFade = q2MatteDielectricFade(roughness);
+    const float3 dielectricRoS = (float3)(BRDF_MIN_SPECULAR_COLOR * (1.0 - satMetal));
+    const float3 metalRoS = max(ro_s - dielectricRoS, (float3)0.0);
+    const float3 effRoS = dielectricRoS * (specMicroOcc * matteFade) + metalRoS;
+    float3 specRad = effectiveSpecularIrr * effRoS * specAmbient;
     if (sdrActive)
     {
         specRad = sdrBoundSurfaceRadiance(specRad, 0.95);
@@ -290,7 +303,8 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
     }
 
     const float3  h = normalize( v + l );
-    const float3 F = specularColor + ((float3)1.0 - specularColor) * pow(1.0 - saturate(dot(v, h)), 5.0);
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.35, 0.85, roughness)), specularColor);
+    const float3 F = specularColor + (fresnelMax - specularColor) * pow(1.0 - saturate(dot(v, h)), 5.0);
     const float3 nCrossH = cross(n, h);
     const float D = D_GGX_Sin2( dot( n, h ), dot( nCrossH, nCrossH ), alpha );
 

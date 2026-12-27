@@ -83,7 +83,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const float hitDist = length(hit.position - inv.probePosition);
     const float3 rayOnlyEmis = volumeHitRayOnlyEmissionScaled(hit, hitDist, inv.cellSize);
 
-    float3 storedReflected = clamp(reflectedRad, (float3)0.0, (float3)28.0);
+    const float lvRadCap = max(28.0, globalUniform.sunBounce.z);
+    float3 storedReflected = clamp(reflectedRad, (float3)0.0, (float3)lvRadCap);
     if (cell.cacheSlot < Q2_RADIANCE_CACHE_SIZE && globalUniform.radianceCacheParams.x > 0.0)
     {
         uint dummyIdx = 0u;
@@ -94,7 +95,7 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         storedReflected = decodeE5B9G9R9(radianceCache[cell.cacheSlot].packedRadiance);
     }
 
-    const uint packedRad = encodeE5B9G9R9(clamp(storedReflected + rayOnlyEmis, (float3)0.0, (float3)28.0));
+    const uint packedRad = encodeE5B9G9R9(clamp(storedReflected + rayOnlyEmis, (float3)0.0, (float3)lvRadCap));
 
     lightVolumeHits[cell.hitIndex].word0 = packedRad;
     lightVolumeHits[cell.hitIndex].packedBaryAndFlags =

@@ -517,15 +517,15 @@ private:
         float    max[4];
         uint32_t ttlFrames;
         uint32_t screenStaleFrames;
-        bool     probeStale;
+        uint32_t probeStaleFrames;
     };
     static constexpr uint32_t   kDirtyLightTtlFrames = 8u;
     static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
                                   uint32_t frameId, uint32_t screenStaleFrames,
-                                  bool probeStale, uint32_t ttlFrames);
-    void AgeDirtyLightAabbs();
+                                  uint32_t probeStaleFrames, uint32_t ttlFrames);
+    void AgeDirtyLightAabbs(uint32_t frameId);
     void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};

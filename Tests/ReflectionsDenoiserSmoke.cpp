@@ -2611,9 +2611,9 @@ void VerifyMatteDielectricWave3Composite(const SynthHarness &h, const std::files
     const double grazing37 = ComputeRectMeanLuminance(out, { w, 8u, 24u, 72u, 88u }, "finite matte Wave3 output");
     const double grazing39 = ComputeRectMeanLuminance(out, { w, 8u, 24u, 104u, 120u }, "finite matte Wave3 output");
     const double cliffRatio = grazing39 / std::max(grazing37, 1e-6);
-    Require(directMatte > 0.008 && directMatte < 0.014,
-            "Wave3 matte dielectric r=0.80 retains direct GGX spec (lum=" + std::to_string(directMatte) + ")");
-    Require(darkMatteGi > 0.085 && darkMatteGi < 0.12,
+    Require(directMatte > 0.0025 && directMatte < 0.0065,
+            "Wave3 matte dielectric r=0.80 retains subdued direct GGX spec (lum=" + std::to_string(directMatte) + ")");
+    Require(darkMatteGi > 0.078 && darkMatteGi < 0.100,
             "Wave3 dark matte dielectric r=0.80 conserves energy without white veil (lum=" +
                 std::to_string(darkMatteGi) + ")");
     Require(grazing37 > 0.01 && cliffRatio > 0.85 && cliffRatio < 1.15,
@@ -2719,7 +2719,8 @@ void EvaluateAnalyticMatteMode(const SynthHarness &h,
         bandLums[b] = ComputeRectMeanLuminance(out, { ctx.width, 8u, 24u, b * 32u + 8u, b * 32u + 24u },
                                                std::string("finite analytic matte output ") + mc.name);
         const double expected = std::min(double(demodSpecs[b]) * 0.04, mc.sdr ? 1.0 : 10.0);
-        Require(bandLums[b] > 0.04 && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
+        const double minExpected = (b < 3u) ? 0.04 : 0.01;
+        Require(bandLums[b] > minExpected && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
                 std::string("analytic matte energy bounds ") + mc.name + " b=" + std::to_string(b) +
                     " lum=" + std::to_string(bandLums[b]));
     }
@@ -2731,7 +2732,7 @@ void EvaluateAnalyticMatteMode(const SynthHarness &h,
                 " ratio=" + std::to_string(glossContrast));
     if (mc.sdr)
     {
-        Require(bandLums[0] > 0.45 && bandLums[3] < 0.16,
+        Require(bandLums[0] > 0.45 && bandLums[3] < 0.08,
                 std::string("analytic SDR vibrant glossy highlight & low matte floor ") + mc.name +
                     " r0.20=" + std::to_string(bandLums[0]) + " r0.85=" + std::to_string(bandLums[3]));
     }

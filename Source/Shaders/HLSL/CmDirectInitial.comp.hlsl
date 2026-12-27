@@ -122,17 +122,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         seed, canonSeed16, gridCell, params, sunHint, visCtx, unoccludedMeanW, screenOccHintLight);
 
     const uint tileSlot = (uint(max(regularPix.x, 0)) + uint(max(regularPix.y, 0)) * 2u) % 5u;
-    uint occHintLight = (visCtx.occCount > 0u)
+    const bool allowCarryOcc = (((tileSlot + globalUniform.frameId) & 7u) != 0u);
+    uint occHintLight = (allowCarryOcc && visCtx.occCount > 0u)
         ? visCtx.occLights[tileSlot % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
-    const uint altOccHintLight = (visCtx.occCount > 1u)
+    const uint altOccHintLight = (allowCarryOcc && visCtx.occCount > 1u)
         ? visCtx.occLights[(tileSlot + 1u) % visCtx.occCount]
         : uint(LIGHT_INDEX_NONE);
-    if (screenOccHintLight != uint(LIGHT_INDEX_NONE) &&
-        (occHintLight == uint(LIGHT_INDEX_NONE) || tileSlot == 0u))
-    {
-        occHintLight = screenOccHintLight;
-    }
 
     uint canonicalLight = uint(LIGHT_INDEX_NONE);
     float3 canonTint = (float3)0.0;

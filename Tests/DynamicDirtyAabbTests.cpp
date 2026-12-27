@@ -567,15 +567,16 @@ void TestDirtyLightPolicyTiers()
     // 2. Moderate local lights avoid probe flush and global cascade-0 lock.
     const DirtyLightDecision modLight = ClassifyDirtyLightChange(0.35f, 0.35f, false);
     const float modExtent = ComputeDirtyLightHalfExtent(10.0f, 0.35f);
-    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && !modLight.probeStale &&
+    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && modLight.probeStaleFrames == 0u &&
               modExtent >= 0.75f && modExtent <= 1.50f,
           "moderate local light (power=0.35) avoids probe flush & cascade-0 lock (r=%.2f)", double(modExtent));
 
-    // 3. Medium-bright local lights flush nearby probes without blocking cascade 0.
+    // 3. Medium-bright local lights flush nearby probes across the moderate TTL without blocking cascade 0.
     const DirtyLightDecision medLight = ClassifyDirtyLightChange(0.75f, 0.75f, false);
-    CHECK(medLight.emit && medLight.screenStaleFrames == 0u && medLight.probeStale &&
+    CHECK(medLight.emit && medLight.screenStaleFrames == 0u &&
+              medLight.probeStaleFrames == qray::kDirtyLightTtlModerateFrames &&
               medLight.ttlFrames == qray::kDirtyLightTtlModerateFrames,
-          "medium-bright local light (power=0.75) flushes probes without cascade-0 lock");
+          "medium-bright local light (power=0.75) flushes probes over moderate TTL without cascade-0 lock");
 
     // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
     const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
@@ -589,20 +590,53 @@ void TestDirtyLightPolicyFlashesAndWeight()
     using qray::ComputeDirtyLightHalfExtent;
     using qray::DirtyLightDecision;
 
-    // 4. Ramp-tail / bright muzzle flashes / explosions keep full screen-stale + probe flush invalidation.
+    // 4. Ramp-tail / bright muzzle flashes / explosions keep short screen-stale + probe flush invalidation.
     const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
     const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
     const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
     const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
-    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u && rampTailToggle.probeStale &&
+    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u &&
+              rampTailToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
               rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
           "muzzle-flash ramp tail (power=1.68) keeps mode-2 invalidation");
-    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u && flashToggle.probeStale &&
+    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u &&
+              flashToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
               flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
           "bright flash toggle keeps mode-2 invalidation and full extent (r=%.2f)", double(flashExtent));
-    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && !flashMove.probeStale &&
+    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && flashMove.probeStaleFrames == 0u &&
               flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
           "bright light move keeps mode-2 short screen-stale recovery");
+
+    // 5b. screenStale decays in 2 frames while probeStale covers all 6 cascade rotations over the 8-frame TTL.
+    uint32_t ttl = flashToggle.ttlFrames;
+    uint32_t screenStale = flashToggle.screenStaleFrames;
+    uint32_t probeStale = flashToggle.probeStaleFrames;
+    uint32_t screenStaleActiveFrames = 0u;
+    uint32_t probeStaleActiveFrames = 0u;
+    for (uint32_t step = 0u; step < 8u && ttl > 0u; step++)
+    {
+        if (screenStale > 0u)
+        {
+            screenStaleActiveFrames++;
+        }
+        if (probeStale > 0u)
+        {
+            probeStaleActiveFrames++;
+        }
+        ttl--;
+        if (screenStale > 0u)
+        {
+            screenStale--;
+        }
+        if (probeStale > 0u)
+        {
+            probeStale--;
+        }
+    }
+    CHECK(screenStaleActiveFrames == 2u && probeStaleActiveFrames == qray::kDirtyLightTtlMajorFrames &&
+              probeStale == 0u && screenStale == 0u && ttl == 0u,
+          "screenStale lasts 2 frames and probeStale covers 8-frame TTL (screen=%u probe=%u)",
+          screenStaleActiveFrames, probeStaleActiveFrames);
 
     // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
     const float bmin[3] = { -1.0f, -1.0f, -1.0f };

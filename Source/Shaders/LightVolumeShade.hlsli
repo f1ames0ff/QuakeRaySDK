@@ -157,7 +157,7 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
 {
     float3 radiance = directRadiance;
     float3 prevVolIrr;
-    if (!q2LightVolumeIsProbeHistoryStale(hit.position, 0.25) &&
+    if (!q2LightVolumeIsScreenHistoryStale(hit.position, 0.25) &&
         q2SampleLightVolumeOctahedral(hit.position, hit.normal, hit.toViewerDir, prevVolIrr))
     {
         const float maxBounceAlbedo = (globalUniform.fixedAlbedo.x > 0.0) ? 0.50 : 0.80;
