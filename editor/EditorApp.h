@@ -1079,6 +1079,7 @@ private:
     bool m_effectPlacing = false;
     EditorEffectShape m_effectPlaceShape = EditorEffectShape::HeatBox;
     int32_t m_selectedEffect = -1;
+    int32_t m_mutedHeatShimmerEffect = -1;
     int32_t m_hoverEffect = -1;
     EditorLevelEffect m_effectClipboard;
     bool m_hasEffectClipboard = false;

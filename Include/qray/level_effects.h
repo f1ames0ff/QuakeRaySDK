@@ -804,6 +804,105 @@ inline bool LevelEffectHasDistortion(const LevelEffect &effect)
     return true;
 }
 
+namespace detail
+{
+
+inline float MaxAxisTravelMeters(float v0, float accelAlongAxis, float drag, float lifetime)
+{
+    const float t = std::max(0.0f, lifetime);
+    if (t <= 1e-4f)
+    {
+        return 0.0f;
+    }
+    const float k = std::max(0.0f, drag);
+    auto evalPos = [v0, accelAlongAxis, k](float s) {
+        if (k > 1e-4f)
+        {
+            const float vt = accelAlongAxis / k;
+            return (v0 - vt) * (1.0f - std::exp(-k * s)) / k + vt * s;
+        }
+        return v0 * s + 0.5f * accelAlongAxis * s * s;
+    };
+    float maxPos = std::max(0.0f, evalPos(t));
+    if (v0 > 1e-4f && accelAlongAxis < -1e-4f)
+    {
+        float tApex = t;
+        if (k > 1e-4f)
+        {
+            const float ratio = 1.0f - (k * v0) / accelAlongAxis;
+            tApex = ratio > 1e-5f ? std::log(ratio) / k : t;
+        }
+        else
+        {
+            tApex = -v0 / accelAlongAxis;
+        }
+        if (tApex > 0.0f && tApex < t)
+        {
+            maxPos = std::max(maxPos, evalPos(tApex));
+        }
+    }
+    return maxPos;
+}
+
+} // namespace detail
+
+inline Vec3 ResolveLevelEffectAxis(const LevelEffect &effect)
+{
+    return Normalized({ effect.direction[0], effect.direction[1], effect.direction[2] },
+                      { 0.0f, 0.0f, 1.0f });
+}
+
+inline float EstimateLevelEffectAxisLengthMeters(const LevelEffect &effect)
+{
+    const Vec3 dir = ResolveLevelEffectAxis(effect);
+    const float scale = std::max(0.05f, effect.sizeScale);
+    if (effect.smoke.enabled)
+    {
+        const float v0 = 0.5f * (std::max(0.0f, effect.smoke.speedMin) +
+                                 std::max(0.0f, effect.smoke.speedMax));
+        const float life = 0.5f * (std::max(0.0f, effect.smoke.lifetimeMin) +
+                                   std::max(0.0f, effect.smoke.lifetimeMax));
+        const float accel = effect.smoke.buoyancy * dir.z;
+        const float reach = detail::MaxAxisTravelMeters(v0, accel, effect.smoke.drag, life) +
+                            0.5f * std::max(0.0f, effect.smoke.sizeEnd) * scale;
+        if (reach > 0.05f)
+        {
+            return std::clamp(reach, 0.25f, 12.0f);
+        }
+    }
+    else
+    {
+        float best = 0.0f;
+        for (size_t li = 0; li < effect.GpuLayerCount(); ++li)
+        {
+            const GpuEmitterSpec &g = effect.GpuLayerAt(li);
+            if (!g.enabled)
+            {
+                continue;
+            }
+            const float v0 = 0.5f * (std::max(0.0f, g.speedMin) + std::max(0.0f, g.speedMax));
+            const float life =
+                0.5f * (std::max(0.0f, g.lifetimeMin) + std::max(0.0f, g.lifetimeMax));
+            const float accel = -9.81f * g.gravityScale * dir.z;
+            best = std::max(best, detail::MaxAxisTravelMeters(v0, accel, g.drag, life));
+        }
+        if (best > 0.05f)
+        {
+            return std::clamp(best, 0.25f, 12.0f);
+        }
+    }
+    return 2.0f;
+}
+
+inline float ResolveLevelEffectHeatHeightMeters(const LevelEffect &effect)
+{
+    if (effect.shape == LevelEffectShape::SpriteEmitter && effect.height <= 0.0f)
+    {
+        return EstimateLevelEffectAxisLengthMeters(effect);
+    }
+    return std::max(0.05f, effect.height);
+}
+
 inline QrDistortionPrimitive MakeDistortionPrimitiveMeters(const LevelEffect &effect, uint32_t seedIndex)
 {
     QrDistortionPrimitive prim = {};
@@ -835,6 +934,15 @@ inline QrDistortionPrimitive MakeDistortionPrimitiveMeters(const LevelEffect &ef
 
     prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
     prim.position = { { ox, oy, oz } };
+    if (effect.shape == LevelEffectShape::SpriteEmitter)
+    {
+        const Vec3 axis = ResolveLevelEffectAxis(effect);
+        prim.axis = { { axis.x, axis.y, axis.z } };
+        prim.radius = std::max(0.05f, effect.radius);
+        prim.height = ResolveLevelEffectHeatHeightMeters(effect);
+        return prim;
+    }
+
     prim.axis = { { 0.0f, 0.0f, 0.0f } };
     prim.radius = std::max(0.05f, effect.radius);
     prim.height = std::max(0.05f, effect.height);
@@ -920,7 +1028,7 @@ inline bool ApplyFloatField(std::string_view key, std::string_view value, LevelE
     static constexpr Rule kRules[] = {
         { "edge_feather", &LevelEffect::radius, 0.0f, 25.0f },
         { "radius", &LevelEffect::radius, 0.0f, 25.0f },
-        { "height", &LevelEffect::height, 0.05f, 25.0f },
+        { "height", &LevelEffect::height, 0.0f, 25.0f },
         { "strength", &LevelEffect::strength, 0.0f, 8.0f },
         { "frequency", &LevelEffect::frequency, 0.05f, 20.0f },
         { "speed", &LevelEffect::speed, 0.0f, 20.0f },
@@ -1402,6 +1510,10 @@ inline void ApplyParsedEffectFields(const std::vector<ParsedEffectField> &fields
     if (effect.shape == LevelEffectShape::SpriteEmitter && !hasSyncToSource)
     {
         effect.syncToSource = effect.hideSprites;
+    }
+    if (effect.shape == LevelEffectShape::HeatCylinder)
+    {
+        effect.height = std::max(0.05f, effect.height);
     }
 }
 
