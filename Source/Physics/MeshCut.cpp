@@ -4173,8 +4173,12 @@ struct RefPointSpatialGrid
 			return best_d2;
 		}
 
-		const int max_ring = std::min (
-		    4, static_cast<int> (std::ceil (std::sqrt (std::max (cap_d2, 0.0f)) * inv_cell_size)) + 1);
+		const float ring_f = std::isfinite (cap_d2)
+		                         ? std::ceil (std::sqrt (std::max (cap_d2, 0.0f)) * inv_cell_size)
+		                         : 4.0f;
+		const int max_ring = (std::isfinite (ring_f) && ring_f < 3.0f)
+		                         ? (static_cast<int> (std::max (ring_f, 0.0f)) + 1)
+		                         : 4;
 		for (int ring = 0; ring <= max_ring; ring++)
 		{
 			ScanRing (cx, cy, cz, ring, p, best_d2);
