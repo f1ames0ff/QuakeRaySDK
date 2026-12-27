@@ -234,6 +234,42 @@ float sdrEffectiveDistance(float dist)
     return sqrt(sdrEffectiveDistanceSq(dist));
 }
 
+float q2EvalReachWindow(float dist, float reach)
+{
+    if (!(reach > 0.0))
+    {
+        return 1.0;
+    }
+    if (!(dist < reach))
+    {
+        return 0.0;
+    }
+    const float x = saturate(dist / reach);
+    const float x2 = x * x;
+    const float w = saturate(1.0 - x2 * x2);
+    return w * w;
+}
+
+float q2DecodeLightReach(const ShLightEncoded encoded)
+{
+    switch (encoded.lightType)
+    {
+        case LIGHT_TYPE_SPHERE:
+        case LIGHT_TYPE_SPOT:
+            return max(encoded.data_1.w, 0.0);
+        case LIGHT_TYPE_TRIANGLE:
+            return max(encoded.data_3.x, 0.0);
+        case LIGHT_TYPE_TEXTURED_AREA:
+            return (encoded.projector > 0.5)
+                ? max(encoded.projector - 1.0, 0.0)
+                : max(-encoded.projector, 0.0);
+        case LIGHT_TYPE_DTAL_GROUP:
+            return max(encoded.data_0.z, 0.0);
+        default:
+            return 0.0;
+    }
+}
+
 float safeSolidAngle(float a)
 {
     return a > 0.0 && !isnan(a) && !isinf(a) ? clamp(a, 0.0, 4.0 * M_PI) : 0.0;
@@ -920,13 +956,13 @@ LightSample sampleDtalGroup(const ShLightEncoded encoded, const float3 surfPosit
 
     outMemberPdf = max(chosenMember.marginalProb, 0.0);
 
-    const LightSample memberSample = sampleDtalGroupMember(g, chosen, surfPosition, pointRnd);
-
-    if (!(g.reach > 0.0) || length(surfPosition - memberSample.position) > g.reach)
+    LightSample memberSample = sampleDtalGroupMember(g, chosen, surfPosition, pointRnd);
+    const float reachW = q2EvalReachWindow(length(surfPosition - memberSample.position), g.reach);
+    if (!(g.reach > 0.0) || !(reachW > 0.0))
     {
         return emptyLightSample();
     }
-
+    memberSample.dw *= reachW;
     return memberSample;
 }
 
@@ -972,29 +1008,65 @@ LightSample sampleSpotLight(const SpotLight l, const float3 surfPosition, const 
 
 float getLightWeight(const ShLightEncoded encoded, const float3 cellCenter, float cellRadius)
 {
+    float weight = 0.0;
+    float3 lightCenter = encoded.data_0.xyz;
     switch (encoded.lightType)
     {
-        case LIGHT_TYPE_DIRECTIONAL:       return getDirectionalLightWeight    (decodeAsSphereLight          (encoded), cellCenter, cellRadius);
-        case LIGHT_TYPE_SPHERE:            return getSphereLightWeight         (decodeAsSphereLight          (encoded), cellCenter, cellRadius);
-        case LIGHT_TYPE_TRIANGLE:          return getTriangleLightWeight       (decodeAsTriangleLight        (encoded), cellCenter, cellRadius);
-        case LIGHT_TYPE_SPOT:              return getSpotLightWeight           (decodeAsSpotLight            (encoded), cellCenter, cellRadius);
-        case LIGHT_TYPE_TEXTURED_AREA:     return getTexturedAreaLightWeight   (decodeAsTexturedAreaLight    (encoded), cellCenter, cellRadius);
-        case LIGHT_TYPE_DTAL_GROUP:        return getDtalGroupWeight           (encoded, cellCenter, cellRadius);
-        default:                           return 0.0;
+        case LIGHT_TYPE_DIRECTIONAL:
+            return getDirectionalLightWeight(decodeAsSphereLight(encoded), cellCenter, cellRadius);
+        case LIGHT_TYPE_SPHERE:
+            weight = getSphereLightWeight(decodeAsSphereLight(encoded), cellCenter, cellRadius);
+            break;
+        case LIGHT_TYPE_TRIANGLE:
+        {
+            const TriangleLight tri = decodeAsTriangleLight(encoded);
+            lightCenter = (tri.position[0] + tri.position[1] + tri.position[2]) * (1.0 / 3.0);
+            weight = getTriangleLightWeight(tri, cellCenter, cellRadius);
+            break;
+        }
+        case LIGHT_TYPE_SPOT:
+            weight = getSpotLightWeight(decodeAsSpotLight(encoded), cellCenter, cellRadius);
+            break;
+        case LIGHT_TYPE_TEXTURED_AREA:
+        {
+            const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
+            lightCenter = getTexturedAreaLightCenter(tal);
+            weight = getTexturedAreaLightWeight(tal, cellCenter, cellRadius);
+            break;
+        }
+        case LIGHT_TYPE_DTAL_GROUP:
+            lightCenter = encoded.data_2.xyz;
+            weight = getDtalGroupWeight(encoded, cellCenter, cellRadius);
+            break;
+        default:
+            return 0.0;
     }
+    const float cellDist = max(length(lightCenter - cellCenter) - cellRadius, 0.0);
+    return weight * q2EvalReachWindow(cellDist, q2DecodeLightReach(encoded));
 }
 
 LightSample sampleLight(const ShLightEncoded encoded, const float3 surfPosition, const float2 pointRnd)
 {
+    LightSample r;
     switch (encoded.lightType)
     {
         case LIGHT_TYPE_DIRECTIONAL:       return sampleDirectionalLight       (decodeAsDirectionalLight     (encoded), surfPosition, pointRnd);
-        case LIGHT_TYPE_SPHERE:            return sampleSphereLight            (decodeAsSphereLight          (encoded), surfPosition, pointRnd);
-        case LIGHT_TYPE_TRIANGLE:          return sampleTriangleLight          (decodeAsTriangleLight        (encoded), surfPosition, pointRnd);
-        case LIGHT_TYPE_SPOT:              return sampleSpotLight              (decodeAsSpotLight            (encoded), surfPosition, pointRnd);
-        case LIGHT_TYPE_TEXTURED_AREA:     return sampleTexturedAreaLight      (decodeAsTexturedAreaLight    (encoded), surfPosition, pointRnd);
+        case LIGHT_TYPE_SPHERE:            r =    sampleSphereLight            (decodeAsSphereLight          (encoded), surfPosition, pointRnd); break;
+        case LIGHT_TYPE_TRIANGLE:          r =    sampleTriangleLight          (decodeAsTriangleLight        (encoded), surfPosition, pointRnd); break;
+        case LIGHT_TYPE_SPOT:              r =    sampleSpotLight              (decodeAsSpotLight            (encoded), surfPosition, pointRnd); break;
+        case LIGHT_TYPE_TEXTURED_AREA:     r =    sampleTexturedAreaLight      (decodeAsTexturedAreaLight    (encoded), surfPosition, pointRnd); break;
         default:                           return emptyLightSample();
     }
+    if (r.dw > 0.0)
+    {
+        const float reachW = q2EvalReachWindow(length(surfPosition - r.position), q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return emptyLightSample();
+        }
+        r.dw *= reachW;
+    }
+    return r;
 }
 
 LightSample sampleLightFullDomain(const ShLightEncoded encoded, const float3 surfPosition, const float2 pointRnd)
@@ -1031,7 +1103,17 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
     {
         if (encoded.projector > 0.5)
         {
-            return sampleProjectedAreaLight(decodeAsTexturedAreaLight(encoded), surfPosition, pointRnd);
+            LightSample r = sampleProjectedAreaLight(decodeAsTexturedAreaLight(encoded), surfPosition, pointRnd);
+            if (r.dw > 0.0)
+            {
+                const float reachW = q2EvalReachWindow(length(surfPosition - r.position), q2DecodeLightReach(encoded));
+                if (!(reachW > 0.0))
+                {
+                    return emptyLightSample();
+                }
+                r.dw *= reachW;
+            }
+            return r;
         }
 
         float3 center;
@@ -1056,6 +1138,11 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
         const float3x3 basis = getONB(unitN);
         const float3 pos = center + getColumn(basis, 0) * disk.x + getColumn(basis, 1) * disk.y;
         const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, surfPosition);
+        const float reachW = q2EvalReachWindow(lightToSurf.len, q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return emptyLightSample();
+        }
         const float cosNL = max(dot(unitN, lightToSurf.dir), 0.0);
         const float spotlight = (encoded.coneCosOuter > 0.0)
             ? getSpotFactor(cosNL, encoded.coneCosInner, encoded.coneCosOuter)
@@ -1068,7 +1155,7 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
         LightSample r;
         r.position = pos;
         r.color = encoded.color * spotlight * sdrScale;
-        r.dw = meanEmiss * getTexturedAreaLightDw(area, unitN, lightToSurf.dir, lightToSurf.len);
+        r.dw = meanEmiss * getTexturedAreaLightDw(area, unitN, lightToSurf.dir, lightToSurf.len) * reachW;
         return r;
     }
 
@@ -1100,7 +1187,8 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
             const float2 disk = sampleDisk(effRadius, pointRnd.x, pointRnd.y);
             const float3x3 basis = getONB(unitN);
             const float3 pos = g.center + getColumn(basis, 0) * disk.x + getColumn(basis, 1) * disk.y;
-            if (length(surfPosition - pos) > g.reach)
+            const float reachW = q2EvalReachWindow(length(surfPosition - pos), g.reach);
+            if (!(reachW > 0.0))
             {
                 return emptyLightSample();
             }
@@ -1130,7 +1218,7 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
             LightSample r;
             r.position = pos;
             r.color = g.color * spotlight * sdrScale;
-            r.dw = meanEmiss * getTexturedAreaLightDw(g.area, unitN, lightToSurf.dir, lightToSurf.len);
+            r.dw = meanEmiss * getTexturedAreaLightDw(g.area, unitN, lightToSurf.dir, lightToSurf.len) * reachW;
             outMemberPdf = 1.0;
             return r;
         }
@@ -1149,11 +1237,13 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
 
         if (g.projector > 0.5)
         {
-            const LightSample projSample = sampleDtalGroupMember(g, chosen, surfPosition, pointRnd);
-            if (length(surfPosition - projSample.position) > g.reach)
+            LightSample projSample = sampleDtalGroupMember(g, chosen, surfPosition, pointRnd);
+            const float reachW = q2EvalReachWindow(length(surfPosition - projSample.position), g.reach);
+            if (!(reachW > 0.0))
             {
                 return emptyLightSample();
             }
+            projSample.dw *= reachW;
             return projSample;
         }
 
@@ -1184,7 +1274,8 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
         const float2 disk = sampleDisk(memberRadius, pointRnd.x, pointRnd.y);
         const float3x3 basis = getONB(memberUnitN);
         const float3 pos = memberCenter + getColumn(basis, 0) * disk.x + getColumn(basis, 1) * disk.y;
-        if (length(surfPosition - pos) > g.reach)
+        const float reachW = q2EvalReachWindow(length(surfPosition - pos), g.reach);
+        if (!(reachW > 0.0))
         {
             return emptyLightSample();
         }
@@ -1213,7 +1304,7 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
         LightSample r;
         r.position = pos;
         r.color = g.color * spotlight * sdrScale;
-        r.dw = meanEmiss * getTexturedAreaLightDw(memberArea, memberUnitN, lightToSurf.dir, lightToSurf.len);
+        r.dw = meanEmiss * getTexturedAreaLightDw(memberArea, memberUnitN, lightToSurf.dir, lightToSurf.len) * reachW;
         return r;
     }
 
@@ -1411,13 +1502,13 @@ LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPo
         tal.uvVerts[i] = m.uv[i];
     }
 
-    const LightSample memberSample = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, g.area);
-
-    if (!(g.reach > 0.0) || length(surfPosition - memberSample.position) > g.reach)
+    LightSample memberSample = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, g.area);
+    const float reachW = q2EvalReachWindow(length(surfPosition - memberSample.position), g.reach);
+    if (!(g.reach > 0.0) || !(reachW > 0.0))
     {
         return emptyLightSample();
     }
-
+    memberSample.dw *= reachW;
     return memberSample;
 }
 
@@ -1430,7 +1521,17 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
     {
         const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
         const uint pointSaltBase = 640u + sampleOrd * 32u;
-        return sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, tal.area);
+        LightSample r = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, tal.area);
+        if (r.dw > 0.0)
+        {
+            const float reachW = q2EvalReachWindow(length(surfPosition - r.position), q2DecodeLightReach(encoded));
+            if (!(reachW > 0.0))
+            {
+                return emptyLightSample();
+            }
+            r.dw *= reachW;
+        }
+        return r;
     }
 
     if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)

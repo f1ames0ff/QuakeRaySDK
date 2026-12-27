@@ -65,7 +65,9 @@ inline float ComputePlanarAreaLightPower(const float color[3],
     return lum * effectiveArea * effectiveEmiss;
 }
 
-inline float EstimatePlanarAreaLightReach(float power, float radius, float whitePoint = 20.0f) noexcept
+inline float EstimatePlanarAreaLightReach(float power, float radius,
+                                          float whitePoint = 20.0f,
+                                          bool sdrMode = false) noexcept
 {
     if (!(power > 0.0f))
     {
@@ -74,12 +76,19 @@ inline float EstimatePlanarAreaLightReach(float power, float radius, float white
     const float safeWhite = std::clamp(
         (std::isfinite(whitePoint) && whitePoint > 0.0f) ? whitePoint : 20.0f,
         4.0f, 40.0f);
-    const float denom = static_cast<float>(kLightMathPi) * 0.0018f * safeWhite;
-    return std::clamp(std::sqrt(power / denom) + radius, 4.5f, 64.0f);
+    if (sdrMode)
+    {
+        const float denom = static_cast<float>(kLightMathPi) * 0.0020f;
+        return std::clamp(std::sqrt(power / denom) + radius, 11.0f, 64.0f);
+    }
+    const float whiteScale = std::sqrt(safeWhite / 20.0f);
+    const float denom = static_cast<float>(kLightMathPi) * 0.0040f * whiteScale;
+    return std::clamp(std::sqrt(power / denom) + radius, 8.0f, 64.0f);
 }
 
 inline float ResolveDtalGroupReachForEncoding(const QrDtalGroupUploadInfo &info,
-                                              float whitePoint = 20.0f) noexcept
+                                              float whitePoint = 20.0f,
+                                              bool sdrMode = false) noexcept
 {
     if (std::isfinite(info.reach) && info.reach > 0.0f)
     {
@@ -91,7 +100,7 @@ inline float ResolveDtalGroupReachForEncoding(const QrDtalGroupUploadInfo &info,
     const float power = metricPower > 0.0f
                             ? metricPower
                             : std::max(SafePositiveLightFloat(info.estimatedPower), 1.0e-6f);
-    return EstimatePlanarAreaLightReach(power, radius, whitePoint) + radius;
+    return EstimatePlanarAreaLightReach(power, radius, whitePoint, sdrMode) + radius;
 }
 
 namespace light_chunk_detail
@@ -270,7 +279,8 @@ public:
                            const float viewOrigin[3],
                            uint32_t frameId,
                            const VisibilityChunkSnapshot *pVisibilityChunks = nullptr,
-                           float luminanceWhitePoint = 20.0f);
+                           float luminanceWhitePoint = 20.0f,
+                           bool sdrLightingMode = false);
     uint32_t GetLastCulledGridLightCount() const;
     bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
     uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }

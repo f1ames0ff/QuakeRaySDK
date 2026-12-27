@@ -2047,7 +2047,8 @@ SurfaceOverrideLookup BuildSurfaceOverrideLookup(const EditorSurfaceLevelState &
 
 void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
                                const EditorSurfaceOverride *ov, bool &renderEnabled,
-                               bool &dtalEnabled, int32_t &groupIndex)
+                               EditorSurfaceGenerateMode &mode, float &dlightRadius,
+                               int32_t &groupIndex)
 {
     if (ov == nullptr)
     {
@@ -2060,7 +2061,8 @@ void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
         {
             const EditorSurfaceGroup &grp = state.groups[size_t(grpIdx)];
             renderEnabled = grp.enabled;
-            dtalEnabled = grp.allowDtal;
+            mode = grp.GenerateMode();
+            dlightRadius = std::max(0.0f, grp.dlightRadius);
             groupIndex = grpIdx;
         }
     }
@@ -2068,16 +2070,27 @@ void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
     {
         renderEnabled = ov->enabled;
     }
-    if (ov->hasAllowDtal)
+    if (ov->generateDlight)
     {
-        dtalEnabled = ov->allowDtal;
+        mode = EditorSurfaceGenerateMode::Dlight;
+    }
+    else if (ov->hasAllowDtal)
+    {
+        mode = ov->allowDtal ? EditorSurfaceGenerateMode::Dtal : EditorSurfaceGenerateMode::None;
+    }
+    if (ov->hasDlightRadius)
+    {
+        dlightRadius = std::max(0.0f, ov->dlightRadius);
     }
 }
 
 struct SurfaceFaceOverrideResult
 {
     bool renderEnabled = true;
+    EditorSurfaceGenerateMode mode = EditorSurfaceGenerateMode::Dtal;
     bool dtalEnabled = true;
+    bool dlightEnabled = false;
+    float dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
     int32_t matGroupIndex = -1;
 };
 
@@ -2087,7 +2100,8 @@ void ResolveSurfaceFaceOverrideState(const EditorScene &scene,
                                      size_t faceIndex, SurfaceFaceOverrideResult &out)
 {
     out.renderEnabled = true;
-    out.dtalEnabled = true;
+    out.mode = EditorSurfaceGenerateMode::Dtal;
+    out.dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
     int32_t resolvedGrp = -1;
     const int32_t islandIdx =
         (surfaceIndex < scene.surfaceFaceToIsland.size() &&
@@ -2098,15 +2112,16 @@ void ResolveSurfaceFaceOverrideState(const EditorScene &scene,
     {
         const auto it = lookup.island.find(scene.surfaceIslands[size_t(islandIdx)].islandKey);
         ApplySurfaceOverrideFlags(state, it != lookup.island.end() ? it->second : nullptr,
-                                  out.renderEnabled, out.dtalEnabled, resolvedGrp);
+                                  out.renderEnabled, out.mode, out.dlightRadius, resolvedGrp);
     }
     if (!lookup.face.empty())
     {
         const auto fit = lookup.face.find(BuildEditorSurfaceFaceKey(scene, surfaceIndex, faceIndex));
         ApplySurfaceOverrideFlags(state, fit != lookup.face.end() ? fit->second : nullptr,
-                                  out.renderEnabled, out.dtalEnabled, resolvedGrp);
+                                  out.renderEnabled, out.mode, out.dlightRadius, resolvedGrp);
     }
-    out.dtalEnabled = out.renderEnabled && out.dtalEnabled;
+    out.dtalEnabled = out.renderEnabled && (out.mode == EditorSurfaceGenerateMode::Dtal);
+    out.dlightEnabled = out.renderEnabled && (out.mode == EditorSurfaceGenerateMode::Dlight);
     out.matGroupIndex =
         (resolvedGrp >= 0 && size_t(resolvedGrp) < state.groups.size() &&
          state.groups[size_t(resolvedGrp)].HasMaterialOverrides())
@@ -2118,9 +2133,13 @@ struct SurfaceMaskScanResult
 {
     std::vector<uint8_t> renderVec;
     std::vector<uint8_t> dtalVec;
+    std::vector<uint8_t> dlightVec;
+    std::vector<float> dlightRadiusVec;
     std::vector<int32_t> groupVec;
     bool anyRenderDisabled = false;
     bool anyDtalDisabled = false;
+    bool anyDlightEnabled = false;
+    bool anyDlightRadiusCustom = false;
     bool anyMatGroup = false;
 };
 
@@ -2131,6 +2150,8 @@ void ScanSurfaceMaskFaces(const EditorScene &scene, const EditorSurfaceLevelStat
     const size_t faceCount = scene.surfaces[surfIdx].faces.size();
     out.renderVec.assign(faceCount, 1u);
     out.dtalVec.assign(faceCount, 1u);
+    out.dlightVec.assign(faceCount, 0u);
+    out.dlightRadiusVec.assign(faceCount, kEditorDefaultSurfaceDlightRadiusUnits);
     out.groupVec.assign(faceCount, -1);
     for (size_t f = 0; f < faceCount; f++)
     {
@@ -2138,9 +2159,15 @@ void ScanSurfaceMaskFaces(const EditorScene &scene, const EditorSurfaceLevelStat
         ResolveSurfaceFaceOverrideState(scene, state, lookup, surfIdx, f, faceOut);
         out.renderVec[f] = faceOut.renderEnabled ? 1u : 0u;
         out.dtalVec[f] = faceOut.dtalEnabled ? 1u : 0u;
+        out.dlightVec[f] = faceOut.dlightEnabled ? 1u : 0u;
+        out.dlightRadiusVec[f] = faceOut.dlightRadius;
         out.groupVec[f] = faceOut.matGroupIndex;
         out.anyRenderDisabled = out.anyRenderDisabled || !faceOut.renderEnabled;
         out.anyDtalDisabled = out.anyDtalDisabled || !faceOut.dtalEnabled;
+        out.anyDlightEnabled = out.anyDlightEnabled || faceOut.dlightEnabled;
+        out.anyDlightRadiusCustom =
+            out.anyDlightRadiusCustom ||
+            (faceOut.dlightRadius != kEditorDefaultSurfaceDlightRadiusUnits);
         out.anyMatGroup = out.anyMatGroup || (faceOut.matGroupIndex >= 0);
     }
 }
@@ -2152,6 +2179,8 @@ void EditorSceneRuntime::ClearSurfaceRuntimeState()
     hasSavedSurfaces = false;
     m_faceRenderMask.clear();
     m_faceDtalMask.clear();
+    m_faceDlightMask.clear();
+    m_faceDlightRadius.clear();
     m_faceGroupIndex.clear();
 }
 
@@ -2164,6 +2193,8 @@ void EditorSceneRuntime::RebuildSurfaceMask()
 
     m_faceRenderMask.assign(scene.surfaces.size(), {});
     m_faceDtalMask.assign(scene.surfaces.size(), {});
+    m_faceDlightMask.assign(scene.surfaces.size(), {});
+    m_faceDlightRadius.assign(scene.surfaces.size(), {});
     m_faceGroupIndex.assign(scene.surfaces.size(), {});
     if (surfaceState.overrides.empty())
     {
@@ -2192,6 +2223,14 @@ void EditorSceneRuntime::RebuildSurfaceMask()
         {
             m_faceDtalMask[s] = std::move(scan.dtalVec);
         }
+        if (scan.anyDlightEnabled)
+        {
+            m_faceDlightMask[s] = std::move(scan.dlightVec);
+        }
+        if (scan.anyDlightRadiusCustom)
+        {
+            m_faceDlightRadius[s] = std::move(scan.dlightRadiusVec);
+        }
         if (scan.anyMatGroup)
         {
             m_faceGroupIndex[s] = std::move(scan.groupVec);
@@ -2217,6 +2256,40 @@ bool EditorSceneRuntime::IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex
         return true;
     }
     return m_faceDtalMask[surfaceIndex][faceIndex] != 0u;
+}
+
+bool EditorSceneRuntime::IsFaceDlightEnabled(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceDlightMask.size() || m_faceDlightMask[surfaceIndex].empty() ||
+        faceIndex >= m_faceDlightMask[surfaceIndex].size())
+    {
+        return false;
+    }
+    return m_faceDlightMask[surfaceIndex][faceIndex] != 0u;
+}
+
+float EditorSceneRuntime::FaceDlightMergeRadius(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceDlightRadius.size() || m_faceDlightRadius[surfaceIndex].empty() ||
+        faceIndex >= m_faceDlightRadius[surfaceIndex].size())
+    {
+        return kEditorDefaultSurfaceDlightRadiusUnits;
+    }
+    return m_faceDlightRadius[surfaceIndex][faceIndex];
+}
+
+EditorSurfaceGenerateMode EditorSceneRuntime::FaceGenerateMode(size_t surfaceIndex,
+                                                               size_t faceIndex) const
+{
+    if (IsFaceDlightEnabled(surfaceIndex, faceIndex))
+    {
+        return EditorSurfaceGenerateMode::Dlight;
+    }
+    if (IsFaceDtalEnabled(surfaceIndex, faceIndex))
+    {
+        return EditorSurfaceGenerateMode::Dtal;
+    }
+    return EditorSurfaceGenerateMode::None;
 }
 
 bool EditorSceneRuntime::IsIslandRenderEnabled(size_t islandIndex) const
@@ -2259,6 +2332,36 @@ bool EditorSceneRuntime::IsIslandDtalEnabled(size_t islandIndex) const
         }
     }
     return false;
+}
+
+bool EditorSceneRuntime::IsIslandDlightEnabled(size_t islandIndex) const
+{
+    if (islandIndex >= scene.surfaceIslands.size())
+    {
+        return false;
+    }
+    const EditorSurfaceIsland &island = scene.surfaceIslands[islandIndex];
+    for (const uint32_t faceIdx : island.faceIndices)
+    {
+        if (IsFaceDlightEnabled(island.surfaceIndex, faceIdx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+EditorSurfaceGenerateMode EditorSceneRuntime::IslandGenerateMode(size_t islandIndex) const
+{
+    if (IsIslandDlightEnabled(islandIndex))
+    {
+        return EditorSurfaceGenerateMode::Dlight;
+    }
+    if (IsIslandDtalEnabled(islandIndex))
+    {
+        return EditorSurfaceGenerateMode::Dtal;
+    }
+    return EditorSurfaceGenerateMode::None;
 }
 
 bool EditorSceneRuntime::SurfaceHasAnyDisabledFace(size_t surfaceIndex) const
@@ -2952,6 +3055,12 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
                        ? ApplyEditorSurfaceGroupMaterialOverrides(
                              base, surfaceState.groups[size_t(grpIdx)])
                        : base;
+        },
+        [&](size_t surfaceIndex, size_t faceIndex) {
+            return IsFaceDlightEnabled(surfaceIndex, faceIndex);
+        },
+        [&](size_t surfaceIndex, size_t faceIndex) {
+            return FaceDlightMergeRadius(surfaceIndex, faceIndex);
         },
     };
 

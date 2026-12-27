@@ -861,10 +861,11 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
             const float diskRadius =
                 clamp(sqrt(max(g.area, 1e-6) / M_PI), DTAL_MIN_DISTANCE, max(g.boundsRadius, DTAL_MIN_DISTANCE));
             outHandled = true;
-            return q2EvalRepPointDiskSpecular(
+            const float3 diskSpec = q2EvalRepPointDiskSpecular(
                 surf, g.center, g.normal, diskRadius, g.area, g.color,
                 g.meanEmiss, textureIndex, g.coneCosInner, g.coneCosOuter,
                 oneOverPdf, outRepDist);
+            return diskSpec * q2EvalReachWindow(outRepDist, g.reach);
         }
 
         const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
@@ -934,10 +935,11 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
             return (float3)0.0;
         }
         const float invPdf = 1.0 / max(lightPdf * max(m0.marginalProb, 1e-6), 1e-9);
-        return q2EvalRepPointRectSpecular(
+        const float3 rectSpec = q2EvalRepPointRectSpecular(
             surf, boxCenter, unitN, uAxis, vAxis, halfU, halfV, m0.area,
             g.color, g.meanEmiss, textureIndex, centerUv,
             g.coneCosInner, g.coneCosOuter, invPdf, outRepDist);
+        return rectSpec * q2EvalReachWindow(outRepDist, g.reach);
     }
 
     const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
@@ -986,9 +988,10 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
         }
 
         float repDist = 0.0;
-        const float3 contrib = q2EvalPolygonLtcRadiance(
+        const float3 rawContrib = q2EvalPolygonLtcRadiance(
             surf, m.A, m.B, m.C, m.normal, m.area, uvVerts, numVerts,
             g.color, g.meanEmiss, textureIndex, g.coneCosInner, g.coneCosOuter, envBrdf, repDist);
+        const float3 contrib = rawContrib * q2EvalReachWindow(repDist, g.reach);
         const float cLum = getLuminance(contrib);
         specSum += contrib;
         distSum += repDist * cLum;
@@ -1030,16 +1033,19 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
         const SphereLight sp = decodeAsSphereLight(encoded);
         const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
         outSpecular = q2EvalRepPointSphereSpecular(surf, sp.center, sp.radius, sp.color * sdrScale, oneOverPdf, outRepDist);
+        outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
     if (lt == LIGHT_TYPE_SPOT)
     {
         outSpecular = q2EvalRepPointSpotSpecular(surf, decodeAsSpotLight(encoded), oneOverPdf, outRepDist);
+        outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
     if (lt == LIGHT_TYPE_TRIANGLE)
     {
         outSpecular = q2EvalRepPointTriangleSpecular(surf, decodeAsTriangleLight(encoded), oneOverPdf, outRepDist);
+        outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
     if (lt == LIGHT_TYPE_TEXTURED_AREA)
@@ -1081,6 +1087,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
                 surf, boxCenter, unitN, uAxis, vAxis, halfU, halfV, encoded.data_7.w,
                 encoded.color, meanEmiss, textureIndex, fallbackUv,
                 encoded.coneCosInner, encoded.coneCosOuter, oneOverPdf, outRepDist);
+            outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
             return true;
         }
         const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
@@ -1089,6 +1096,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
             surf, tal.A, tal.B, tal.C, tal.normal, tal.area, tal.uvVerts, tal.numVerts,
             tal.color, tal.meanEmiss, asuint(tal.textureIndex), tal.coneCosInner, tal.coneCosOuter,
             envBrdf, outRepDist) * oneOverPdf;
+        outSpecular *= q2EvalReachWindow(outRepDist, q2DecodeLightReach(encoded));
         return true;
     }
     if (lt == LIGHT_TYPE_DTAL_GROUP)

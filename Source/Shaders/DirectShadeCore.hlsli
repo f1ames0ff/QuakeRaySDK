@@ -305,18 +305,22 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
 
             if (foundHit)
             {
-                const uint textureIndex = asuint(g.textureIndex);
-                const float emissMask = (textureIndex != 0u)
-                    ? getTextureSampleLod(textureIndex, bestUv, 0.0).b
-                    : max(g.meanEmiss, 0.0);
-                const float spot = (g.coneCosOuter > 0.0)
-                    ? getSpotFactor(bestNegDenom, g.coneCosInner, g.coneCosOuter)
-                    : sqrt(bestNegDenom);
-                foundMirrorHit = true;
-                mirrorHitPos = bestHitPos;
-                mirrorHitDist = bestT;
-                mirrorEmit = g.color * (emissMask * spot);
-                mirrorHitMask = 1.0;
+                const float reachW = q2EvalReachWindow(bestT, maxRange);
+                if (reachW > 0.0)
+                {
+                    const uint textureIndex = asuint(g.textureIndex);
+                    const float emissMask = (textureIndex != 0u)
+                        ? getTextureSampleLod(textureIndex, bestUv, 0.0).b
+                        : max(g.meanEmiss, 0.0);
+                    const float spot = (g.coneCosOuter > 0.0)
+                        ? getSpotFactor(bestNegDenom, g.coneCosInner, g.coneCosOuter)
+                        : sqrt(bestNegDenom);
+                    foundMirrorHit = true;
+                    mirrorHitPos = bestHitPos;
+                    mirrorHitDist = bestT;
+                    mirrorEmit = g.color * (emissMask * spot * reachW);
+                    mirrorHitMask = 1.0;
+                }
             }
         }
 

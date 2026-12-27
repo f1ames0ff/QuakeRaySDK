@@ -21,6 +21,7 @@
 #include "EditorAiTexture.h"
 #include "EditorAiWorkerClient.h"
 #include "EditorAiWorkerProtocol.h"
+#include "EditorApp.h"
 #include "EditorDecorations.h"
 #include "EditorDismember.h"
 #include "EditorDtalPipeline.h"
@@ -20623,6 +20624,284 @@ bool TestEditorSurfaceHasAnimatedTcMods()
 }
 
 using TestFn = bool (*)();
+bool VerifySurfaceGenerateAsYamlRoundTrip(EditorSceneRuntime &rt)
+{
+    EditorSurfaceLevelState state;
+    EditorSurfaceGroup dlightGrp;
+    dlightGrp.name = "lamp_dlights";
+    dlightGrp.SetGenerateMode(EditorSurfaceGenerateMode::Dlight);
+    dlightGrp.dlightRadius = 256.0f;
+    dlightGrp.hasLightBrightness = true;
+    dlightGrp.lightBrightness = 3.0f;
+    state.groups.push_back(dlightGrp);
+
+    EditorSurfaceGroup legacyOffGrp;
+    legacyOffGrp.name = "legacy_off";
+    legacyOffGrp.allowDtal = false;
+    state.groups.push_back(legacyOffGrp);
+
+    EditorSurfaceOverride ovDlight;
+    ovDlight.key = rt.scene.surfaceIslands[0].islandKey;
+    ovDlight.granularity = EditorSurfaceTargetGranularity::Island;
+    ovDlight.generateDlight = true;
+    ovDlight.hasDlightRadius = true;
+    ovDlight.dlightRadius = 192.0f;
+    state.overrides.push_back(ovDlight);
+
+    EditorSurfaceOverride ovNone;
+    ovNone.key = BuildEditorSurfaceFaceKey(rt.scene, 0u, 1u);
+    ovNone.granularity = EditorSurfaceTargetGranularity::Face;
+    ovNone.hasAllowDtal = true;
+    ovNone.allowDtal = false;
+    state.overrides.push_back(ovNone);
+
+    std::string yaml;
+    MergeEditorLevelSurfacesYaml(yaml, "q3dm1", state);
+    EditorSurfaceLevelState readBack;
+    bool hasBlock = false;
+    ReadEditorLevelSurfacesYaml(yaml, "q3dm1", readBack, hasBlock);
+    const bool roundTripOk =
+        hasBlock && readBack == state && !ovDlight.IsIdentity() &&
+        yaml.find("generate_as: dlight") != std::string::npos &&
+        yaml.find("dlight_radius: 256") != std::string::npos &&
+        yaml.find("dlight_radius: 192") != std::string::npos &&
+        yaml.find("dtal: false") != std::string::npos;
+
+    dlightGrp.ClearMaterialOverrides();
+    const bool clearPreserved = dlightGrp.generateDlight &&
+                                Near(dlightGrp.dlightRadius, 256.0f) &&
+                                !dlightGrp.hasLightBrightness;
+    return Check(roundTripOk, "generate_as / dlight_radius YAML round-trip failed") &&
+           Check(clearPreserved,
+                 "ClearMaterialOverrides must preserve generateDlight and dlightRadius");
+}
+
+bool VerifySurfaceLegacyAndInvalidRadiusYaml(EditorSceneRuntime &rt)
+{
+    const std::string legacyYaml =
+        "q3dm2:\n"
+        "  surfaces:\n"
+        "    groups:\n"
+        "      - name: g_dlight\n"
+        "        generate_as: dlight\n"
+        "        dlight_radius: -15\n"
+        "      - name: g_legacy\n"
+        "        dtal: false\n"
+        "    overrides:\n"
+        "      - key: k_nan\n"
+        "        dlight_radius: nan\n"
+        "      - key: k_off\n"
+        "        dtal: false\n";
+    EditorSurfaceLevelState parsed;
+    bool hasBlock = false;
+    ReadEditorLevelSurfacesYaml(legacyYaml, "q3dm2", parsed, hasBlock);
+    const bool parsedOk =
+        hasBlock && parsed.groups.size() == 2u &&
+        parsed.groups[0].GenerateMode() == EditorSurfaceGenerateMode::Dlight &&
+        Near(parsed.groups[0].dlightRadius, 0.0f) &&
+        parsed.groups[1].GenerateMode() == EditorSurfaceGenerateMode::None &&
+        parsed.overrides.size() == 2u && !parsed.overrides[0].hasDlightRadius &&
+        parsed.overrides[0].IsIdentity() &&
+        parsed.overrides[1].GenerateMode() == EditorSurfaceGenerateMode::None;
+
+    rt.surfaceState = {};
+    EditorSurfaceGroup grp;
+    grp.name = "grp_dl";
+    grp.SetGenerateMode(EditorSurfaceGenerateMode::Dlight);
+    grp.dlightRadius = 256.0f;
+    rt.surfaceState.groups.push_back(grp);
+
+    const std::string islKey = rt.scene.surfaceIslands[0].islandKey;
+    EditorSurfaceOverride &islOv = GetOrCreateEditorSurfaceOverride(
+        rt.surfaceState, islKey, EditorSurfaceTargetGranularity::Island);
+    islOv.group = "grp_dl";
+
+    EditorSurfaceOverride &f1Ov = GetOrCreateEditorSurfaceOverride(
+        rt.surfaceState, BuildEditorSurfaceFaceKey(rt.scene, 0u, 1u),
+        EditorSurfaceTargetGranularity::Face);
+    f1Ov.hasAllowDtal = true;
+    f1Ov.allowDtal = true;
+
+    EditorSurfaceOverride &f2Ov = GetOrCreateEditorSurfaceOverride(
+        rt.surfaceState, BuildEditorSurfaceFaceKey(rt.scene, 0u, 2u),
+        EditorSurfaceTargetGranularity::Face);
+    f2Ov.hasEnabled = true;
+    f2Ov.enabled = false;
+    rt.RebuildSurfaceMask();
+
+    const bool maskOk =
+        rt.FaceGenerateMode(0u, 0u) == EditorSurfaceGenerateMode::Dlight &&
+        Near(rt.FaceDlightMergeRadius(0u, 0u), 256.0f) &&
+        rt.FaceGenerateMode(0u, 1u) == EditorSurfaceGenerateMode::Dtal &&
+        !rt.IsFaceDlightEnabled(0u, 1u) &&
+        !rt.IsFaceDtalEnabled(0u, 2u) && !rt.IsFaceDlightEnabled(0u, 2u) &&
+        rt.FaceGenerateMode(0u, 2u) == EditorSurfaceGenerateMode::None &&
+        rt.IslandGenerateMode(size_t(rt.scene.surfaceFaceToIsland[0][0])) ==
+            EditorSurfaceGenerateMode::Dlight;
+    return Check(parsedOk, "Legacy dtal:false or invalid dlight_radius YAML parsing failed") &&
+           Check(maskOk, "Surface DLIGHT/DTAL/None mask precedence failed");
+}
+
+bool TestSurfaceGenerateAsAndDlightRadiusYaml()
+{
+    EditorSceneRuntime rt;
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/trim_dl", 200, 180, 140));
+    EditorSurface surf;
+    surf.textureName = "textures/trim_dl";
+    surf.texture = 0;
+    AppendFaceToSurface(surf, MakeQuadFace(0.0f, 0.0f, 0.0f, 16.0f, 16.0f));
+    AppendFaceToSurface(surf, MakeQuadFace(40.0f, 0.0f, 0.0f, 56.0f, 16.0f));
+    AppendFaceToSurface(surf, MakeQuadFace(80.0f, 0.0f, 0.0f, 96.0f, 16.0f));
+    rt.scene.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(rt.scene);
+    rt.materials.Ensure("textures/trim_dl");
+
+    return VerifySurfaceGenerateAsYamlRoundTrip(rt) && VerifySurfaceLegacyAndInvalidRadiusYaml(rt);
+}
+
+void BuildDlightTestRuntimeAtCenters(EditorSceneRuntime &rt, const std::vector<float> &centersX,
+                                     bool lumaEnabled, float truelightValue, float radiusUnits)
+{
+    rt.ClearSurfaceRuntimeState();
+    rt.scene = {};
+    rt.materials = {};
+    rt.settings.truelight = truelightValue;
+    rt.settings.emissionLightIntensity = 1.0f;
+    rt.scene.textures.push_back(MakeSolidTestTexture("textures/lamp_dlight", 255, 200, 120));
+    EditorSurface surf;
+    surf.textureName = "textures/lamp_dlight";
+    surf.texture = 0;
+    surf.hasAuthoredNormals = true;
+    for (const float cx : centersX)
+    {
+        AppendFaceToSurface(surf, MakeQuadFace(cx - 8.0f, -8.0f, 0.0f, cx + 8.0f, 8.0f));
+    }
+    rt.scene.surfaces.push_back(std::move(surf));
+    BuildEditorSceneSurfaceIslands(rt.scene);
+    EditorMaterialParams &mp =
+        rt.materials.At(size_t(rt.materials.Ensure("textures/lamp_dlight")));
+    mp.luma = lumaEnabled;
+    mp.emissiveFactor = 1.0f;
+    mp.lightBrightness = 4.0f;
+
+    for (size_t f = 0; f < centersX.size(); f++)
+    {
+        EditorSurfaceOverride &ov = GetOrCreateEditorSurfaceOverride(
+            rt.surfaceState, BuildEditorSurfaceFaceKey(rt.scene, 0u, f),
+            EditorSurfaceTargetGranularity::Face);
+        ov.generateDlight = true;
+        ov.hasDlightRadius = true;
+        ov.dlightRadius = radiusUnits;
+    }
+    rt.RebuildSurfaceMask();
+}
+
+bool VerifyDlightPairMergeAndOverride()
+{
+    EditorSceneRuntime rt;
+    BuildDlightTestRuntimeAtCenters(rt, { 0.0f, 80.0f, 380.0f }, true, 1.0f, 128.0f);
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x2233));
+    rt.CreateTextureMaterials(dummyInstance, assets);
+    rt.BuildEmissiveLights(dummyInstance, assets, 1);
+
+    if (!Check(rt.emissiveLights.empty() && rt.generatedLightBases.size() == 2u &&
+                   rt.scene.lights.size() == 2u,
+               "Expected 0 DTAL and 2 merged DLIGHTs for (0, 80, 380) at radius 128"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
+    const EditorGeneratedLightBase &c0 = rt.generatedLightBases[0];
+    const EditorGeneratedLightBase &c1 = rt.generatedLightBases[1];
+    const bool posOk = Near(c0.position[0], 40.0f, 1e-2f) && c0.position[2] > 0.0f &&
+                       Near(c1.position[0], 380.0f, 1e-2f) && c1.position[2] > 0.0f;
+
+    EditorEmitterLightOverride ov;
+    ov.name = c0.name + "#" + std::to_string(c0.uniqueID);
+    ov.hasColor = true;
+    ov.color[0] = 0.25f;
+    ov.color[1] = 0.5f;
+    ov.color[2] = 1.0f;
+    ov.hasIntensity = true;
+    ov.intensity = 2.0f;
+    rt.emitterLightOverrides.push_back(ov);
+    rt.ReapplyGeneratedLights();
+    const bool overrideOk =
+        rt.scene.lights.size() == 2u &&
+        Near(rt.scene.lights[0].tint[2], 1.0f, 1e-3f) &&
+        Near(rt.scene.lights[0].intensity,
+             EditorLightPowerToIntensity(c0.baseGain * 2.0f), 1e-2f);
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(posOk, "Merged DLIGHT centroids or normal nudge mismatch") &&
+           Check(overrideOk, "emitterLightOverrides did not customize generated centroid DLIGHT");
+}
+
+bool VerifyDlightAntiChainingAndZeroTruelight()
+{
+    EditorSceneRuntime chainRt;
+    BuildDlightTestRuntimeAtCenters(chainRt, { 0.0f, 100.0f, 200.0f, 300.0f, 400.0f, 500.0f }, true,
+                                    1.0f, 128.0f);
+    const EditorAssetSource assets{};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x2234));
+    chainRt.CreateTextureMaterials(dummyInstance, assets);
+    chainRt.BuildEmissiveLights(dummyInstance, assets, 1);
+    const bool antiChainOk =
+        chainRt.emissiveLights.empty() && chainRt.generatedLightBases.size() == 3u &&
+        Near(chainRt.generatedLightBases[0].position[0], 50.0f, 1e-2f) &&
+        Near(chainRt.generatedLightBases[1].position[0], 250.0f, 1e-2f) &&
+        Near(chainRt.generatedLightBases[2].position[0], 450.0f, 1e-2f);
+
+    EditorDtalMaterialLookup indepLookup;
+    indepLookup.isFaceDlightEnabled = [](size_t, size_t f) { return f == 0u; };
+    indepLookup.faceDlightRadius = [](size_t, size_t) { return 128.0f; };
+    EditorDtalBuildResult indepOut;
+    BuildEditorSceneEmissiveLights(chainRt.scene, chainRt.materials, chainRt.settings, indepLookup,
+                                   indepOut);
+    const bool noDupOk = indepOut.generatedLightBases.size() == 1u &&
+                         Near(indepOut.generatedLightBases[0].position[0], 0.0f, 1e-2f) &&
+                         std::all_of(indepOut.emissiveLights.begin(), indepOut.emissiveLights.end(),
+                                     [](const EditorEmissiveLight &l) {
+                                         return l.center[0] > 50.0f;
+                                     });
+    chainRt.DestroyGpuResources(dummyInstance);
+
+    EditorSceneRuntime zeroTlRt;
+    BuildDlightTestRuntimeAtCenters(zeroTlRt, { 0.0f, 60.0f }, false, 0.0f, 128.0f);
+    zeroTlRt.BuildEmissiveLights(nullptr, assets, QR_NO_MATERIAL);
+    const bool zeroTlOk =
+        zeroTlRt.emissiveLights.empty() && zeroTlRt.generatedLightBases.size() == 1u &&
+        zeroTlRt.scene.lights.size() == 1u && zeroTlRt.generatedLightBases[0].baseGain > 0.05f &&
+        Near(zeroTlRt.generatedLightBases[0].position[0], 30.0f, 1e-2f);
+    return Check(antiChainOk, "6 collinear DLIGHT lamps chained instead of 3 pairs") &&
+           Check(zeroTlOk, "Surface DLIGHT must emit even when truelight == 0 and luma == false") &&
+           Check(noDupOk, "Independent isFaceDlightEnabled must suppress DTAL for DLIGHT faces");
+}
+
+bool TestSurfaceDlightCentroidClustering()
+{
+    return VerifyDlightPairMergeAndOverride() && VerifyDlightAntiChainingAndZeroTruelight();
+}
+
+bool TestEditorCameraSpeedWheelAdjust()
+{
+    const float upOne = AdjustEditorCameraSpeedForWheel(450.0f, 1.0f);
+    const float upTwo = AdjustEditorCameraSpeedForWheel(450.0f, 2.0f);
+    const float downOne = AdjustEditorCameraSpeedForWheel(450.0f, -1.0f);
+    const float clampedLow = AdjustEditorCameraSpeedForWheel(20.0f, -50.0f);
+    const float clampedHigh = AdjustEditorCameraSpeedForWheel(4000.0f, 50.0f);
+    const float unchangedZero = AdjustEditorCameraSpeedForWheel(300.0f, 0.0f);
+    const float unchangedNan =
+        AdjustEditorCameraSpeedForWheel(300.0f, std::numeric_limits<float>::quiet_NaN());
+    return Check(Near(upOne, 450.0f * kEditorCameraSpeedWheelStep, 1e-3f) &&
+                     Near(upTwo, 450.0f * std::pow(kEditorCameraSpeedWheelStep, 2.0f), 1e-3f) &&
+                     Near(downOne, 450.0f / kEditorCameraSpeedWheelStep, 1e-3f) &&
+                     Near(clampedLow, kEditorCameraSpeedMin, 1e-4f) &&
+                     Near(clampedHigh, kEditorCameraSpeedMax, 1e-4f) &&
+                     Near(unchangedZero, 300.0f, 1e-4f) && Near(unchangedNan, 300.0f, 1e-4f),
+                 "AdjustEditorCameraSpeedForWheel scaling or clamping mismatch");
+}
+
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
     TestMixedAggregationAndBatchOverwrite,
@@ -20758,6 +21037,9 @@ constexpr TestFn kTests[] = {
     TestUniformGlowUnbindingAndEnergyPreservation,
     TestBuildPreparedEditorEmissiveBatchGroupingAndAlias,
     TestEditorSurfaceHasAnimatedTcMods,
+    TestSurfaceGenerateAsAndDlightRadiusYaml,
+    TestSurfaceDlightCentroidClustering,
+    TestEditorCameraSpeedWheelAdjust,
 };
 
 } // namespace

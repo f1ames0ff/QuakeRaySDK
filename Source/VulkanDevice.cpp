@@ -5183,7 +5183,8 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     scene->GetLightManager()->FinalizeLightGrid(
         frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
         visSnapshot.cullingActive ? &visSnapshot : nullptr,
-        gu->luminanceWhitePoint);
+        gu->luminanceWhitePoint,
+        gu->sdrLightingParams[0] > 0.0f);
 }
 
 void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)

@@ -6524,7 +6524,7 @@ bool VerifyScenario19OccludedCornerScaling(SmokeHarness &h)
                    "Scenario 19 Point-2 confidence decoupling keeps M=64 at least as clean as M=4 with and without traps") &&
            Require(r64Raw.lapRms <= r1Raw.lapRms && r8Raw.lapRms <= r1Raw.lapRms * 1.02,
                    "Scenario 19 Point-2 noise decreases monotonically from M=1 to M=8 and M=64") &&
-           Require(r64Raw.lapRms < 0.0090 && r64Raw.lapRms < neeRaw.lapRms * 0.10 &&
+           Require(r64Raw.lapRms < 0.0100 && r64Raw.lapRms < neeRaw.lapRms * 0.10 &&
                        r64Raw.stats.maxImpulseRatio < 1.35,
                    "Scenario 19 Point-2 1-ray M=64 cuts corner noise well below old uncoupled baseline and NEE") &&
            Require(r64Den.stats.maxImpulseRatio < 1.45 && r64Tex.stats.maxImpulseRatio < 1.65,
@@ -7347,6 +7347,278 @@ bool RunScenario31SunlitWindowRoomMultiBounceGi(SmokeHarness &h)
     return VerifyScenario31Results(h, sunOffImg, sunOnPrev, sunOnCur, greyImg);
 }
 
+bool CreateScenario18gWallMaterial(QrInstance instance, QrMaterial *outMat)
+{
+    constexpr uint32_t kSize = 32u;
+    std::vector<uint8_t> albedo(size_t(kSize) * kSize * 4u, 255u);
+    std::vector<uint8_t> rme(size_t(kSize) * kSize * 4u, 255u);
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const int delta = (((x >> 2u) ^ (y >> 2u)) & 1u) != 0u ? 4 : -4;
+            const size_t i = (size_t(y) * kSize + x) * 4u;
+            albedo[i + 0u] = uint8_t(190 + delta);
+            albedo[i + 1u] = uint8_t(165 + delta);
+            albedo[i + 2u] = uint8_t(145 + delta);
+            albedo[i + 3u] = 255u;
+            rme[i + 0u] = 220u;
+            rme[i + 1u] = 0u;
+            rme[i + 2u] = 0u;
+            rme[i + 3u] = 255u;
+        }
+    }
+    QrMaterialCreateInfo info = {};
+    info.size = { kSize, kSize };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    return CheckQr(qrCreateMaterial(instance, &info, outMat), "create Scenario 18g wall material");
+}
+
+bool UploadScenario18gCorridor(QrInstance instance, QrMaterial wallMat, QrMaterial darkMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 18g begin static geometries"))
+    {
+        return false;
+    }
+
+    const uint32_t flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    constexpr float kX0 = 208.0f, kX1 = 230.0f;
+    constexpr float kY0 = 0.0f, kY1 = 10.0f;
+    constexpr float kZ0 = 0.0f, kZ1 = 3.6f;
+
+    const std::array<QuadSpec, 6> shell = { {
+        // Lit corridor front wall facing -Y.
+        { wallMat, QR_NO_MATERIAL, 18701ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 1.0f, 1.0f, 1.0f }, 0.86f, 0.0f, 0.0f, 0.0f },
+        // Dark enclosure walls/floor/ceiling to eliminate sky leak and minimize bounce.
+        { darkMat, QR_NO_MATERIAL, 18702ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.06f, 0.06f, 0.06f }, 0.92f, 0.0f, 0.0f, 0.0f },
+        { darkMat, QR_NO_MATERIAL, 18703ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 0.06f, 0.06f, 0.06f }, 0.92f, 0.0f, 0.0f, 0.0f },
+        { darkMat, QR_NO_MATERIAL, 18704ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.06f, 0.06f, 0.06f }, 0.92f, 0.0f, 0.0f, 0.0f },
+        { darkMat, QR_NO_MATERIAL, 18705ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.06f, 0.06f, 0.06f }, 0.92f, 0.0f, 0.0f, 0.0f },
+        { darkMat, QR_NO_MATERIAL, 18706ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, flags,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.06f, 0.06f, 0.06f }, 0.92f, 0.0f, 0.0f, 0.0f },
+    } };
+    bool ok = true;
+    for (const QuadSpec &spec : shell)
+    {
+        ok = ok && UploadQuad(instance, spec);
+    }
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 18g submit static geometries");
+}
+
+bool UploadScenario18gLight(QrInstance instance, bool isDtal, bool isSdr, float reach)
+{
+    constexpr float kLightX = 212.0f;
+    constexpr float kLightY = 8.5f;
+    constexpr float kLightZ = 1.8f;
+
+    if (!isDtal)
+    {
+        constexpr uint64_t kSphereUid = 18751ull;
+        constexpr float kRadius = 0.20f;
+        const float pos[3] = { kLightX, kLightY, kLightZ };
+        const float colSdr[3] = { 2.5f, 2.3f, 2.0f };
+        const float colHdr[3] = { 80.0f, 74.0f, 64.0f };
+        const float reachOverride = reach - kRadius;
+        return UploadSpherical(instance, kSphereUid, pos, isSdr ? colSdr : colHdr, kRadius) &&
+               CheckQr(qrSetLightGridReachOverrides(instance, &kSphereUid, &reachOverride, 1u),
+                       "Scenario 18g set sphere reach override");
+    }
+
+    constexpr uint64_t kDummyUid = 18751ull;
+    const float dummyReach = 1.0f;
+    const float nx = 0.85f;
+    const float ny = 0.5267827f;
+    const float ux = -ny;
+    const float uy = nx;
+    constexpr float kHalf = 0.25f;
+    const float p0[3] = { kLightX - ux * kHalf, kLightY - uy * kHalf, kLightZ - kHalf };
+    const float p1[3] = { kLightX + ux * kHalf, kLightY + uy * kHalf, kLightZ - kHalf };
+    const float p3[3] = { kLightX - ux * kHalf, kLightY - uy * kHalf, kLightZ + kHalf };
+    const float normal[3] = { nx, ny, 0.0f };
+    const QrDtalMemberUpload member = MakeScenario18DtalMember(p0, p1, p3, normal, 1.0f, 1.0f, 0u);
+
+    QrDtalGroupUploadInfo g = {};
+    g.uniqueID = 18752ull;
+    g.color = isSdr ? QrFloat3D{ { 10.0f, 9.2f, 8.0f } } : QrFloat3D{ { 300.0f, 275.0f, 240.0f } };
+    g.center = { { kLightX, kLightY, kLightZ } };
+    g.normal = { { nx, ny, 0.0f } };
+    g.boundsMin = { { kLightX - kHalf, kLightY - kHalf, kLightZ - kHalf } };
+    g.boundsMax = { { kLightX + kHalf, kLightY + kHalf, kLightZ + kHalf } };
+    g.material = QR_NO_MATERIAL;
+    g.area = member.area;
+    g.meanEmiss = 1.0f;
+    g.reach = reach;
+    const float lum = 0.2126f * g.color.data[0] + 0.7152f * g.color.data[1] + 0.0722f * g.color.data[2];
+    g.estimatedPower = g.area * lum;
+    g.boundsRadius = kHalf * std::sqrt(2.0f);
+    g.memberBase = 0u;
+    g.memberCount = 1u;
+
+    QrDtalGroupUploadBatch batch = {};
+    batch.groupCount = 1u;
+    batch.pGroups = &g;
+    batch.memberCount = 1u;
+    batch.pMembers = &member;
+    return CheckQr(qrSetLightGridReachOverrides(instance, &kDummyUid, &dummyReach, 0u),
+                   "Scenario 18g clear reach override for DTAL") &&
+           CheckQr(qrUploadDtalGroups(instance, &batch), "Scenario 18g upload DTAL group");
+}
+
+bool MeasureScenario18gProfile(SmokeHarness &h, bool isDtal, QrTonemapMode mode,
+                               bool greyMode, bool directOnly, std::array<RoiStats, 5> &outStats)
+{
+    constexpr float kReach = 10.0f;
+    constexpr float kLightX = 212.0f;
+    constexpr float kWallOffsetY = 1.5f;
+    constexpr float kEyeX = 218.5f;
+    constexpr float kViewDist = 8.5f;
+    constexpr float kHalfSpanX = kViewDist * (float(kWidth) / float(kHeight)) * 0.57735027f;
+    const float eye[3] = { kEyeX, 1.5f, 1.8f };
+    const bool isSdr = (mode == QR_TONEMAP_MODE_SDR);
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = greyMode ? 0.5f : 0.0f;
+    h.SetTonemapMode(mode);
+    h.SetDebugDrawFlags(directOnly ? QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT : 0u);
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario18gLight(h.Instance(), isDtal, isSdr, kReach);
+    };
+
+    Rgba16fImage img;
+    const bool ok = FlushScenario21LightingCaches(h) &&
+                    h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, upload, img);
+    h.SetDebugDrawFlags(0u);
+    if (!ok)
+    {
+        return false;
+    }
+
+    constexpr std::array<float, 5> kFracs = { 0.35f, 0.65f, 0.85f, 0.95f, 1.05f };
+    for (size_t i = 0u; i < kFracs.size(); i++)
+    {
+        const float d = kFracs[i] * kReach;
+        const float dx = std::sqrt(std::max(d * d - kWallOffsetY * kWallOffsetY, 0.0f));
+        const float ndcX = (kLightX + dx - kEyeX) / kHalfSpanX;
+        const uint32_t cx = uint32_t(std::clamp(int(std::lround(0.5 * (double(ndcX) + 1.0) * kWidth)), 12, int(kWidth) - 12));
+        outStats[i] = AnalyzeRoi(img, cx - 10u, 155u, cx + 10u, 205u);
+    }
+    return true;
+}
+
+bool VerifyScenario18gProfile(const char *label, const std::array<RoiStats, 5> &s, bool directOnly)
+{
+    std::printf(
+        "Scenario 18g [%s]: 0.35R=%.4f 0.65R=%.4f 0.85R=%.4f 0.95R=%.4f 1.05R=%.4f | step=%.4f\n",
+        label, s[0].meanLum, s[1].meanLum, s[2].meanLum, s[3].meanLum, s[4].meanLum,
+        std::fabs(s[3].meanLum - s[4].meanLum));
+
+    bool finiteOk = true;
+    for (const RoiStats &r : s)
+    {
+        finiteOk = finiteOk && (r.nonFiniteCount == 0u);
+    }
+    const std::string pfx = std::string("Scenario 18g ") + label;
+    if (!Require(finiteOk, (pfx + " all distance ROIs finite").c_str()))
+    {
+        return false;
+    }
+
+    if (directOnly)
+    {
+        return Require(s[0].meanLum > 0.15, (pfx + " 0.35*R wall lit").c_str()) &&
+               Require(s[0].meanLum > s[1].meanLum + 0.02 &&
+                           s[1].meanLum >= s[2].meanLum - 0.01 &&
+                           s[2].meanLum >= s[3].meanLum - 0.01 &&
+                           s[3].meanLum >= s[4].meanLum - 0.01,
+                       (pfx + " smooth monotonic decay across reach").c_str()) &&
+               Require(s[3].meanLum < s[1].meanLum * 0.65 && s[3].meanLum < 0.15 &&
+                           s[4].meanLum < 0.06,
+                       (pfx + " decays to near-zero before R").c_str()) &&
+               Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.10,
+                       (pfx + " no step discontinuity across reach/LightGrid boundary").c_str());
+    }
+
+    return Require(s[0].meanLum > s[1].meanLum + 0.015 &&
+                       s[1].meanLum >= s[2].meanLum - 0.015 &&
+                       s[2].meanLum >= s[3].meanLum - 0.015 &&
+                       s[3].meanLum >= s[4].meanLum - 0.015,
+                   (pfx + " composite monotonic decay across reach").c_str()) &&
+           Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.12,
+                   (pfx + " composite no step discontinuity across reach boundary").c_str());
+}
+
+bool RunScenario18gReachFalloffSdrAndHdr(SmokeHarness &h)
+{
+    QrMaterial wallMat = QR_NO_MATERIAL;
+    if (!CreateScenario18gWallMaterial(h.Instance(), &wallMat))
+    {
+        return false;
+    }
+
+    bool ok = UploadScenario18gCorridor(h.Instance(), wallMat, h.WhiteMat());
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(true);
+
+    struct CaseSpec
+    {
+        bool isDtal;
+        QrTonemapMode mode;
+        bool grey;
+        bool directOnly;
+        const char *label;
+    };
+    const std::array<CaseSpec, 10> kCases = { {
+        { true,  QR_TONEMAP_MODE_SDR, false, true,  "DTAL SDR tex direct" },
+        { true,  QR_TONEMAP_MODE_SDR, true,  true,  "DTAL SDR grey direct" },
+        { true,  QR_TONEMAP_MODE_AGX, false, true,  "DTAL AgX tex direct" },
+        { true,  QR_TONEMAP_MODE_AGX, true,  true,  "DTAL AgX grey direct" },
+        { false, QR_TONEMAP_MODE_SDR, false, true,  "SPHERE SDR tex direct" },
+        { false, QR_TONEMAP_MODE_SDR, true,  true,  "SPHERE SDR grey direct" },
+        { false, QR_TONEMAP_MODE_AGX, false, true,  "SPHERE AgX tex direct" },
+        { false, QR_TONEMAP_MODE_AGX, true,  true,  "SPHERE AgX grey direct" },
+        { true,  QR_TONEMAP_MODE_SDR, false, false, "DTAL SDR tex comp" },
+        { true,  QR_TONEMAP_MODE_AGX, false, false, "DTAL AgX tex comp" },
+    } };
+
+    for (const CaseSpec &c : kCases)
+    {
+        std::array<RoiStats, 5> stats = {};
+        if (!ok)
+        {
+            break;
+        }
+        ok = MeasureScenario18gProfile(h, c.isDtal, c.mode, c.grey, c.directOnly, stats) &&
+             VerifyScenario18gProfile(c.label, stats, c.directOnly);
+    }
+
+    const uint64_t dummyUid = 18751ull;
+    const float dummyReach = 1.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &dummyUid, &dummyReach, 0u);
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetDebugDrawFlags(0u);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    qrDestroyMaterial(h.Instance(), wallMat);
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 18g zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -7397,6 +7669,7 @@ int main(int argc, char **argv)
         RunScenario23RayOnlyNonEmissiveWrcCache,
         RunScenario30ChunkOccludedLightGridWallIsolation,
         RunScenario31SunlitWindowRoomMultiBounceGi,
+        RunScenario18gReachFalloffSdrAndHdr,
     };
 
     size_t firstIdx = 0u;

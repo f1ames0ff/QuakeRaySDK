@@ -394,8 +394,14 @@ float q2LightSelectionMassGeomPrecomp(
         {
             return 0.0;
         }
+        const float3 triCenter = (l.position[0] + l.position[1] + l.position[2]) * (1.0 / 3.0);
+        const float triReachW = q2EvalReachWindow(length(triCenter - p), q2DecodeLightReach(encoded));
+        if (!(triReachW > 0.0))
+        {
+            return 0.0;
+        }
         const float3x3 positions = transpose(float3x3(l.position[0], l.position[1], l.position[2]));
-        return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight);
+        return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight) * triReachW;
     }
     else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
@@ -459,6 +465,11 @@ float q2LightSelectionMassGeomPrecomp(
 
                 const float invDist = rsqrt(max(distSqFast, square(DTAL_MIN_DISTANCE)));
                 const float dist = distSqFast * invDist;
+                const float reachWFast = q2EvalReachWindow(dist, q2DecodeLightReach(encoded));
+                if (!(reachWFast > 0.0))
+                {
+                    return 0.0;
+                }
                 const float cosDisk = saturate(hFast * invDist);
                 const float spotW = (coneCosOuter > 0.0)
                     ? getSpotFactor(cosDisk, coneCosInner, coneCosOuter)
@@ -478,7 +489,7 @@ float q2LightSelectionMassGeomPrecomp(
                 const float areaReg = max(lightArea * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
                 const float effDistSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dist) : distSqFast;
                 const float rawDw = safeSolidAngle(lightArea * cosDisk * safePositiveRcp(effDistSq + areaReg));
-                return q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW * brdfW * max(meanEmiss, 1e-4);
+                return q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW * brdfW * max(meanEmiss, 1e-4) * reachWFast;
             }
 
             halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
@@ -514,6 +525,11 @@ float q2LightSelectionMassGeomPrecomp(
         const float exU = max(abs(du) - halfU, 0.0);
         const float exV = max(abs(dv) - halfV, 0.0);
         const float dClosest = sqrt(max(h * h + exU * exU + exV * exV, square(DTAL_MIN_DISTANCE)));
+        const float reachW = q2EvalReachWindow(dClosest, q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
         const float cosRect = saturate(h / dClosest);
 
         const float spotW = (coneCosOuter > 0.0)
@@ -567,7 +583,7 @@ float q2LightSelectionMassGeomPrecomp(
         const float rawDw = safeSolidAngle(lightArea * cosRect * safePositiveRcp(distSq + areaReg));
         const float mass = q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW;
 
-        return mass * brdfW * max(meanEmiss, 1e-4);
+        return mass * brdfW * max(meanEmiss, 1e-4) * reachW;
     }
     else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
@@ -598,6 +614,12 @@ float q2LightSelectionMassGeomPrecomp(
             return 0.0;
         }
 
+        const float reachW = q2EvalReachWindow(max(dist - radius, 0.0), q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
+
         const float3 rel = p - l.center;
         float unusedCosDisk;
         float mass = q2CapAreaLightSolidAngle(
@@ -622,7 +644,7 @@ float q2LightSelectionMassGeomPrecomp(
             }
         }
 
-        return mass * max(l.meanEmiss, 1e-4) * brdfW;
+        return mass * max(l.meanEmiss, 1e-4) * brdfW * reachW;
     }
     else
     {
@@ -642,6 +664,12 @@ float q2LightSelectionMassGeomPrecomp(
             return 0.0;
         }
 
+        const float reachW = q2EvalReachWindow(max(dist - rawR, 0.0), q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
+
         float sa = calcSolidAngleForSphere(encoded.data_0.w, max(dist, encoded.data_0.w));
 
         if (encoded.lightType == LIGHT_TYPE_SPOT)
@@ -651,7 +679,7 @@ float q2LightSelectionMassGeomPrecomp(
             sa *= getSpotFactor(max(dot(l.direction, lightToSurf), 0.0), l.cosAngleInner, l.cosAngleOuter);
         }
 
-        return sa * brdfW;
+        return sa * brdfW * reachW;
     }
 }
 

@@ -116,6 +116,8 @@ struct EditorDtalMaterialLookup
     std::function<int32_t(size_t surfaceIndex, size_t faceIndex)> faceMaterialGroup;
     std::function<EditorMaterialParams(const EditorMaterialParams &, int32_t groupIndex)>
         resolveGroupMaterial;
+    std::function<bool(size_t surfaceIndex, size_t faceIndex)> isFaceDlightEnabled;
+    std::function<float(size_t surfaceIndex, size_t faceIndex)> faceDlightRadius;
 };
 
 struct EditorDynamicMeshDtalRequest

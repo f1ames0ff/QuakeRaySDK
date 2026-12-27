@@ -198,6 +198,17 @@ float q2UnpackGridScore(const uint packed)
     return asfloat((packed >> 16u) << 15u);
 }
 
+float q2GridReachScoreWindow(const float dist2, const float rawReach, const float influence)
+{
+    if (!(rawReach > 0.0) || rawReach >= 199.0 || !(influence > 0.0))
+    {
+        return 1.0;
+    }
+    const float x2 = saturate(dist2 / max(influence * influence * 1.02, 1.0e-6));
+    const float om = saturate(1.0 - x2 * x2);
+    return om * om;
+}
+
 // The per-cell candidate test and score shared by the fast-list pass and the tail-pool pass, so
 // both see exactly the same candidate set and the same packed entries.
 bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float halfCell, const float cellScale,
@@ -234,7 +245,8 @@ bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float hal
     }
 
     const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
-    const float weight = source.power > 0.0 ? source.power : 1.0;
+    const float weight = (source.power > 0.0 ? source.power : 1.0) *
+                         q2GridReachScoreWindow(dist2, source.originReach.w, influence);
     const float score = weight / (dist2 + scale);
     if (!(score > 0.0) || !isfinite(score))
     {
@@ -308,7 +320,8 @@ uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapM
                 }
 
                 const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
-                const float weight = source.power > 0.0 ? source.power : 1.0;
+                const float weight = (source.power > 0.0 ? source.power : 1.0) *
+                                     q2GridReachScoreWindow(dist2, source.originReach.w, influence);
                 const float score = weight / (dist2 + scale);
                 if (!(score > 0.0) || !isfinite(score))
                 {

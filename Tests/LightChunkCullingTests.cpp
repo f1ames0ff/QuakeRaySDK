@@ -242,8 +242,11 @@ void TestPlanarAreaLightAutoReach()
     const float rSmall = std::sqrt(0.04f * 0.5f);
     const float pSmall = qray::ComputePlanarAreaLightPower(color160, 0.04f, 0.5f, rSmall);
     const float reachSmall = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 20.0f);
-    Check(reachSmall >= 5.0f && reachSmall <= 6.5f,
-          "0.2x0.2m color=160 mean=0.5 whitePoint=20 reach must fall in [5.0, 6.5]m");
+    const float reachSmallSdr = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 20.0f, true);
+    Check(reachSmall >= 15.0f && reachSmall <= 17.5f,
+          "0.2x0.2m color=160 mean=0.5 whitePoint=20 HDR reach must fall in [15.0, 17.5]m");
+    Check(reachSmallSdr > reachSmall && reachSmallSdr <= 64.0f,
+          "0.2x0.2m SDR reach must exceed HDR reach and stay <= 64.0m");
     Check(reachSmall < qray::kGlobalLightReachMeters,
           "0.2x0.2m planar area light reach must enable chunk culling");
 
@@ -251,20 +254,27 @@ void TestPlanarAreaLightAutoReach()
     const float rMed = std::sqrt(0.16f * 0.5f);
     const float pMed = qray::ComputePlanarAreaLightPower(color160, 0.16f, 1.0f, rMed);
     const float reachMed = qray::EstimatePlanarAreaLightReach(pMed, rMed, 20.0f);
-    Check(reachMed >= 14.0f && reachMed <= 16.5f,
-          "0.4x0.4m color=160 mean=1.0 whitePoint=20 reach must fall in [14.0, 16.5]m");
+    const float reachMedSdr = qray::EstimatePlanarAreaLightReach(pMed, rMed, 20.0f, true);
+    Check(reachMed >= 43.0f && reachMed <= 47.5f,
+          "0.4x0.4m color=160 mean=1.0 whitePoint=20 HDR reach must fall in [43.0, 47.5]m");
+    Check(reachMedSdr == 64.0f,
+          "0.4x0.4m SDR reach must clamp at 64.0m");
 
     // Clamp bounds and non-positive power fallback.
     Check(qray::EstimatePlanarAreaLightReach(1.0e7f, 1.0f, 20.0f) == 64.0f,
-          "large/bright planar emitter reach must clamp at 64.0m");
-    Check(qray::EstimatePlanarAreaLightReach(1.0e-6f, 0.01f, 20.0f) == 4.5f,
-          "tiny planar emitter reach must floor at 4.5m");
+          "large/bright HDR planar emitter reach must clamp at 64.0m");
+    Check(qray::EstimatePlanarAreaLightReach(1.0e7f, 1.0f, 20.0f, true) == 64.0f,
+          "large/bright SDR planar emitter reach must clamp at 64.0m");
+    Check(qray::EstimatePlanarAreaLightReach(1.0e-6f, 0.01f, 20.0f) == 8.0f,
+          "tiny HDR planar emitter reach must floor at 8.0m");
+    Check(qray::EstimatePlanarAreaLightReach(1.0e-6f, 0.01f, 20.0f, true) == 11.0f,
+          "tiny SDR planar emitter reach must floor at 11.0m");
     Check(qray::EstimatePlanarAreaLightReach(0.0f, 0.5f, 20.0f) == 4.0f,
           "zero-power planar emitter reach must use max(4.0, 2*radius)");
     Check(qray::EstimatePlanarAreaLightReach(0.0f, 3.0f, 20.0f) == 6.0f,
           "zero-power large-radius planar emitter reach must use 2*radius");
 
-    // Lower white point increases reach monotonically; non-finite falls back to 20.0.
+    // Lower white point increases HDR reach monotonically; non-finite falls back to 20.0.
     const float reachWp8 = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 8.0f);
     const float reachWp20 = qray::EstimatePlanarAreaLightReach(pSmall, rSmall, 20.0f);
     const float reachWpNan = qray::EstimatePlanarAreaLightReach(
@@ -288,8 +298,12 @@ void TestPlanarAreaLightAutoReach()
     autoDtal.boundsRadius = rSmall;
     autoDtal.reach = 0.0f;
     const float encodedAuto = qray::ResolveDtalGroupReachForEncoding(autoDtal, 20.0f);
+    const float encodedAutoSdr = qray::ResolveDtalGroupReachForEncoding(autoDtal, 20.0f, true);
     Check(encodedAuto > 0.0f && std::fabs(encodedAuto - (reachSmall + rSmall)) < 1.0e-5f,
-          "DTAL auto-reach encoding must emit reach + boundsRadius");
+          "DTAL HDR auto-reach encoding must emit reach + boundsRadius");
+    Check(encodedAutoSdr > encodedAuto &&
+              std::fabs(encodedAutoSdr - (reachSmallSdr + rSmall)) < 1.0e-5f,
+          "DTAL SDR auto-reach encoding must emit SDR reach + boundsRadius");
 
     // Estimated-power fallback path when color/area produce zero metric power.
     QrDtalGroupUploadInfo estDtal = {};

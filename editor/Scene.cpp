@@ -5611,6 +5611,44 @@ bool TryApplyGroupVec3Override(std::string_view k, std::string_view v, EditorSur
     return false;
 }
 
+bool TryParseSurfGenerateMode(std::string_view v, EditorSurfaceGenerateMode &outMode)
+{
+    const std::string low = SurfLowerAscii(StripSurfYamlComment(v));
+    if (low == "dtal")
+    {
+        outMode = EditorSurfaceGenerateMode::Dtal;
+        return true;
+    }
+    if (low == "dlight")
+    {
+        outMode = EditorSurfaceGenerateMode::Dlight;
+        return true;
+    }
+    if (low == "none" || low == "off" || low == "false")
+    {
+        outMode = EditorSurfaceGenerateMode::None;
+        return true;
+    }
+    return false;
+}
+
+bool TryParseSurfNonNegativeFloat(std::string_view raw, float &outVal)
+{
+    const std::string s = StripSurfYamlComment(raw);
+    if (s.empty())
+    {
+        return false;
+    }
+    char *end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || !std::isfinite(v))
+    {
+        return false;
+    }
+    outVal = std::max(0.0f, v);
+    return true;
+}
+
 void ApplySurfaceGroupField(std::string_view k, std::string_view v, EditorSurfaceGroup &grp)
 {
     if (k == "name")
@@ -5626,6 +5664,24 @@ void ApplySurfaceGroupField(std::string_view k, std::string_view v, EditorSurfac
     if (k == "dtal")
     {
         grp.allowDtal = ParseSurfYamlBool(v, grp.allowDtal);
+        return;
+    }
+    if (k == "generate_as")
+    {
+        EditorSurfaceGenerateMode mode = EditorSurfaceGenerateMode::Dtal;
+        if (TryParseSurfGenerateMode(v, mode))
+        {
+            grp.SetGenerateMode(mode);
+        }
+        return;
+    }
+    if (k == "dlight_radius")
+    {
+        float radius = grp.dlightRadius;
+        if (TryParseSurfNonNegativeFloat(v, radius))
+        {
+            grp.dlightRadius = radius;
+        }
         return;
     }
     if (TryApplyGroupBoolOverride(k, v, grp) || TryApplyGroupFloatOverride(k, v, grp))
@@ -5660,6 +5716,25 @@ void ApplySurfaceOverrideField(std::string_view k, std::string_view v, EditorSur
     {
         ov.hasAllowDtal = true;
         ov.allowDtal = ParseSurfYamlBool(v, ov.allowDtal);
+    }
+    else if (k == "generate_as")
+    {
+        EditorSurfaceGenerateMode mode = EditorSurfaceGenerateMode::Dtal;
+        if (TryParseSurfGenerateMode(v, mode))
+        {
+            ov.generateDlight = (mode == EditorSurfaceGenerateMode::Dlight);
+            ov.hasAllowDtal = (mode != EditorSurfaceGenerateMode::Dlight);
+            ov.allowDtal = (mode != EditorSurfaceGenerateMode::None);
+        }
+    }
+    else if (k == "dlight_radius")
+    {
+        float radius = ov.dlightRadius;
+        if (TryParseSurfNonNegativeFloat(v, radius))
+        {
+            ov.hasDlightRadius = true;
+            ov.dlightRadius = radius;
+        }
     }
 }
 
@@ -5794,9 +5869,18 @@ void RenderSurfaceGroupsYaml(const EditorSurfaceLevelState &state, std::string &
         {
             out += "        enabled: false\n";
         }
-        if (!g.allowDtal)
+        if (g.generateDlight)
+        {
+            out += "        generate_as: dlight\n";
+        }
+        else if (!g.allowDtal)
         {
             out += "        dtal: false\n";
+        }
+        if (g.generateDlight || g.dlightRadius != kEditorDefaultSurfaceDlightRadiusUnits)
+        {
+            out += "        dlight_radius: " + FormatSurfYamlFloat(std::max(0.0f, g.dlightRadius)) +
+                   "\n";
         }
         RenderSingleSurfaceGroupOverridesYaml(g, out);
     }
@@ -5824,9 +5908,18 @@ void RenderSurfaceOverridesYaml(const EditorSurfaceLevelState &state, std::strin
         {
             out += std::string("        enabled: ") + (ov.enabled ? "true" : "false") + "\n";
         }
-        if (ov.hasAllowDtal)
+        if (ov.generateDlight)
+        {
+            out += "        generate_as: dlight\n";
+        }
+        else if (ov.hasAllowDtal)
         {
             out += std::string("        dtal: ") + (ov.allowDtal ? "true" : "false") + "\n";
+        }
+        if (ov.hasDlightRadius)
+        {
+            out += "        dlight_radius: " +
+                   FormatSurfYamlFloat(std::max(0.0f, ov.dlightRadius)) + "\n";
         }
     }
 }
@@ -5994,15 +6087,20 @@ void EditorSurfaceGroup::ClearMaterialOverrides()
     const std::string savedName = name;
     const bool savedEnabled = enabled;
     const bool savedDtal = allowDtal;
+    const bool savedGenerateDlight = generateDlight;
+    const float savedDlightRadius = dlightRadius;
     *this = EditorSurfaceGroup{};
     name = savedName;
     enabled = savedEnabled;
     allowDtal = savedDtal;
+    generateDlight = savedGenerateDlight;
+    dlightRadius = savedDlightRadius;
 }
 
 bool EditorSurfaceOverride::IsIdentity() const
 {
-    return group.empty() && (!hasEnabled || enabled) && (!hasAllowDtal || allowDtal);
+    return group.empty() && (!hasEnabled || enabled) && (!hasAllowDtal || allowDtal) &&
+           !generateDlight && !hasDlightRadius;
 }
 
 bool EditorSurfaceLevelState::IsEmpty() const

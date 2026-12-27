@@ -264,8 +264,13 @@ public:
     void ClearSurfaceRuntimeState();
     bool IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const;
     bool IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsFaceDlightEnabled(size_t surfaceIndex, size_t faceIndex) const;
     bool IsIslandRenderEnabled(size_t islandIndex) const;
     bool IsIslandDtalEnabled(size_t islandIndex) const;
+    bool IsIslandDlightEnabled(size_t islandIndex) const;
+    float FaceDlightMergeRadius(size_t surfaceIndex, size_t faceIndex) const;
+    EditorSurfaceGenerateMode FaceGenerateMode(size_t surfaceIndex, size_t faceIndex) const;
+    EditorSurfaceGenerateMode IslandGenerateMode(size_t islandIndex) const;
     bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
     int32_t FaceMaterialGroupIndex(size_t surfaceIndex, size_t faceIndex) const;
     bool SurfaceHasMaterialGroups(size_t surfaceIndex) const;
@@ -481,6 +486,8 @@ private:
     mutable bool m_heatHazeCacheValid = false;
     std::vector<std::vector<uint8_t>> m_faceRenderMask;
     std::vector<std::vector<uint8_t>> m_faceDtalMask;
+    std::vector<std::vector<uint8_t>> m_faceDlightMask;
+    std::vector<std::vector<float>> m_faceDlightRadius;
     std::vector<std::vector<int32_t>> m_faceGroupIndex;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;

@@ -3961,6 +3961,18 @@ void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
     }
 }
 
+bool EditorApp::TryHandleCameraSpeedWheel(const EditorEvent &event)
+{
+    const bool shiftHeld = event.modifiers.shift || m_keys[size_t(EditorKey::Shift)];
+    if (event.wheelY == 0.0f || !shiftHeld || HasModalOpen() || IsModelOrbitMode() ||
+        (m_showPanel && m_ui.WantsMouse()))
+    {
+        return false;
+    }
+    m_cameraSpeed = AdjustEditorCameraSpeedForWheel(m_cameraSpeed, event.wheelY);
+    return true;
+}
+
 void EditorApp::HandleMouseWheelEvent(const EditorEvent &event)
 {
     if ((IsModelOrbitMode() || IsEntityFxPreviewActive()) && !m_ui.WantsMouse() &&
@@ -4602,6 +4614,11 @@ void EditorApp::HandleEvent(const EditorEvent &event)
     if (IsCursorModeToggleEvent(event, HasModalOpen(), m_showPanel, m_ui.WantsTextInput()))
     {
         SetCursorMode(!m_showPanel);
+        return;
+    }
+
+    if (event.type == EditorEventType::MouseWheel && TryHandleCameraSpeedWheel(event))
+    {
         return;
     }
 
@@ -7376,7 +7393,7 @@ void DrawViewportKeyHints(ImDrawList *draw, float height, bool notifyActive)
     static const char *const kHints[] = {
         "QR EDITOR",
         "LMB - pick face or light   (opens panel)",
-        "WASD - fly   Space/Ctrl - up/down   Shift - x3",
+        "WASD - fly   Space/Ctrl - up/down   Shift - x3 (Shift+Wheel - speed)",
         "Tab - panel / cursor   Home - reset camera   Ctrl+O - open level",
         "Esc - cancel / return to fly",
     };

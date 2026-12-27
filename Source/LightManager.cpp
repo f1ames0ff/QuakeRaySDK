@@ -3108,24 +3108,90 @@ uint32_t qray::LightManager::UpdateChunkAabbStagingLocked(uint32_t frameIndex,
 namespace
 {
 
+struct GridReachConfig
+{
+    float luminanceWhitePoint;
+    bool sdrLightingMode;
+    bool overridesActive;
+    const robin_hood::unordered_flat_map<uint64_t, float> &overrides;
+};
+
+void EncodeLightReachField(ShLightEncoded &enc, float reachTotal, bool allowDtalWrite)
+{
+    switch (enc.lightType)
+    {
+    case LIGHT_TYPE_DTAL_GROUP:
+        if (allowDtalWrite)
+        {
+            enc.data_0[2] = reachTotal;
+        }
+        break;
+    case LIGHT_TYPE_TEXTURED_AREA:
+    {
+        const bool isProj = enc.projector > 0.5f;
+        enc.projector = isProj ? (1.0f + reachTotal) : -reachTotal;
+        break;
+    }
+    case LIGHT_TYPE_SPHERE:
+    case LIGHT_TYPE_SPOT:
+        enc.data_1[3] = reachTotal;
+        break;
+    case LIGHT_TYPE_TRIANGLE:
+        enc.data_3[0] = reachTotal;
+        break;
+    default:
+        break;
+    }
+}
+
+void ClearEncodedLightReaches(ShLightEncoded *pEncodedLights, uint32_t regLightCount, uint32_t dirLightCount)
+{
+    if (pEncodedLights == nullptr)
+    {
+        return;
+    }
+    const uint32_t end = std::min(GetLightArrayEnd(regLightCount, dirLightCount), kLightArrayMaxSize);
+    for (uint32_t idx = LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET; idx < end; ++idx)
+    {
+        ShLightEncoded &enc = pEncodedLights[idx];
+        switch (enc.lightType)
+        {
+        case LIGHT_TYPE_SPHERE:
+        case LIGHT_TYPE_SPOT:
+            enc.data_1[3] = 0.0f;
+            break;
+        case LIGHT_TYPE_TRIANGLE:
+            enc.data_3[0] = 0.0f;
+            break;
+        case LIGHT_TYPE_TEXTURED_AREA:
+            enc.projector = (enc.projector > 0.5f) ? 1.0f : 0.0f;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 void ApplyPlanarAutoReachAndSyncDtal(LightGridSource &source,
                                      bool autoPlanarReach,
                                      uint32_t lightIndex,
                                      ShLightEncoded *pEncodedLights,
-                                     float luminanceWhitePoint,
-                                     bool overridesActive,
-                                     const robin_hood::unordered_flat_map<uint64_t, float> &overrides)
+                                     const GridReachConfig &cfg)
 {
     source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
     if (autoPlanarReach)
     {
-        source.reach = EstimatePlanarAreaLightReach(source.power, source.radius, luminanceWhitePoint);
+        source.reach = EstimatePlanarAreaLightReach(
+            source.power, source.radius, cfg.luminanceWhitePoint, cfg.sdrLightingMode);
     }
-    ApplyGridReachOverride(source, overridesActive, overrides);
-    if (autoPlanarReach && lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr &&
-        pEncodedLights[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP)
+    ApplyGridReachOverride(source, cfg.overridesActive, cfg.overrides);
+    if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
     {
-        pEncodedLights[lightIndex].data_0[2] = source.reach + source.radius;
+        const bool hasOverride =
+            cfg.overridesActive && cfg.overrides.find(source.uid) != cfg.overrides.end();
+        const float rawTotal = source.reach + source.radius;
+        const float reachTotal = std::isfinite(rawTotal) ? std::max(0.0f, rawTotal) : 0.0f;
+        EncodeLightReachField(pEncodedLights[lightIndex], reachTotal, autoPlanarReach || hasOverride);
     }
 }
 
@@ -3136,7 +3202,8 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
                                            const float viewOrigin[3],
                                            uint32_t frameId,
                                            const VisibilityChunkSnapshot *pVisibilityChunks,
-                                           float luminanceWhitePoint)
+                                           float luminanceWhitePoint,
+                                           bool sdrLightingMode)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     std::lock_guard<std::mutex> registryLock(registryMutex);
@@ -3180,6 +3247,9 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
         ShLightEncoded *pEncodedLights =
             static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
         const ShDtalMember *pDtalMembers = dtalMembersCpu.empty() ? nullptr : dtalMembersCpu.data();
+        const GridReachConfig reachCfg = {
+            luminanceWhitePoint, sdrLightingMode, gridReachOverridesActive, gridReachOverrides,
+        };
 
         finalizedGridSources.reserve(candidateCount);
         for (uint32_t i = 0; i < candidateCount; i++)
@@ -3188,9 +3258,7 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
             const bool autoPlanarReach =
                 i < nativeGridAutoPlanarReach.size() && nativeGridAutoPlanarReach[i] != 0u;
             const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
-            ApplyPlanarAutoReachAndSyncDtal(source, autoPlanarReach, lightIndex, pEncodedLights,
-                                            luminanceWhitePoint, gridReachOverridesActive,
-                                            gridReachOverrides);
+            ApplyPlanarAutoReachAndSyncDtal(source, autoPlanarReach, lightIndex, pEncodedLights, reachCfg);
             uint32_t *pMaskOut = pDstChunkMasks + size_t(emittedCount) * kVisibilityChunkMaskWords;
             if (chunkCullActive)
             {
@@ -3224,6 +3292,12 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
             EncodeShLightGridObb(source.obb, pDstObbs[emittedCount]);
             emittedCount++;
         }
+    }
+    else if (!enabled)
+    {
+        ClearEncodedLightReaches(
+            static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex)),
+            regLightCount, dirLightCount);
     }
 
     finalizedGridEnabled = enabled && emittedCount > 0u;
