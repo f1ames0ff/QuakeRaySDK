@@ -94,8 +94,6 @@ bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
         return true;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-
     const float maxRange = max(globalUniform.rayLength, 16.0);
 
     RayDesc rayDesc;
@@ -103,6 +101,23 @@ bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
     rayDesc.Direction = dir;
     rayDesc.TMin      = SMOKE_SHADOW_RAY_EPS;
     rayDesc.TMax      = min(max(0.0, maxDistance - SMOKE_SHADOW_RAY_EPS), maxRange);
+
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(ALPHA_TEST_INLINE_HLSLI_)
+    g_q2InlineRayQuery.TraceRayInline(
+        topLevelAS,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
+        globalUniform.rayCullMaskWorld_Shadow | INSTANCE_MASK_REFRACT,
+        rayDesc);
+
+    smokeRayStatsAdd(1u);
+
+    while (g_q2InlineRayQuery.Proceed())
+    {
+    }
+
+    return g_q2InlineRayQuery.CommittedStatus() == COMMITTED_NOTHING;
+#else
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     query.TraceRayInline(topLevelAS,
                          RAY_FLAG_NONE,
@@ -116,6 +131,7 @@ bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
     }
 
     return query.CommittedStatus() == COMMITTED_NOTHING;
+#endif
 }
 
 bool smokeSphereOutsidePlane(const float4 plane, const float3 center, const float radius)

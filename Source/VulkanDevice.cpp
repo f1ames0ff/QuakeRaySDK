@@ -5450,6 +5450,20 @@ void VulkanDevice::GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) c
     }
 }
 
+void VulkanDevice::GetWaterGpuTimings(QrWaterGpuTimings *pTimings) const
+{
+    if (pTimings == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pTimings = {};
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->FillWaterGpuTimings(*pTimings);
+    }
+}
+
 void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnostics) const
 {
     outDiagnostics = {};

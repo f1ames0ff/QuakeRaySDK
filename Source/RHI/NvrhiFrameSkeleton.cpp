@@ -756,7 +756,8 @@ bool HasCpuParticleOrSmokeDraws(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
 bool HasGpuParticlesOrRefractiveGeometry(uint32_t frameIndex,
                                          const RhiGpuParticlePass *pGpuPass,
                                          uint32_t spawnCount,
-                                         const rhi::RhiAccelStructs *pAccelStructs)
+                                         const rhi::RhiAccelStructs *pAccelStructs,
+                                         const float *viewProj)
 {
     if (pGpuPass != nullptr && pGpuPass->IsCreated() &&
         (pGpuPass->GetLastSimulatedAabbCount() > 0u ||
@@ -767,7 +768,7 @@ bool HasGpuParticlesOrRefractiveGeometry(uint32_t frameIndex,
     }
     return pAccelStructs == nullptr ||
            pAccelStructs->HasGlassGeometry(frameIndex) ||
-           pAccelStructs->HasWaterOrAcidGeometry(frameIndex);
+           pAccelStructs->HasVisibleLiquidInFrustum(viewProj);
 }
 
 }
@@ -1877,6 +1878,19 @@ void NvrhiFrameSkeleton::FillComposePostGpuTimings(QrComposePostGpuTimings &outT
     outTimings.postCopyMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_COPY];
 }
 
+void NvrhiFrameSkeleton::FillWaterGpuTimings(QrWaterGpuTimings &outTimings) const
+{
+    outTimings.valid = gpuTimingValid ? QR_TRUE : QR_FALSE;
+    if (!gpuTimingValid)
+    {
+        return;
+    }
+
+    outTimings.waterCausticsMs = internalGpuPassMs[INTERNAL_GPU_PASS_WATER_CAUSTICS];
+    outTimings.waterMurkMs = internalGpuPassMs[INTERNAL_GPU_PASS_WATER_MURK];
+    outTimings.liquidWavesMs = internalGpuPassMs[INTERNAL_GPU_PASS_LIQUID_WAVES];
+}
+
 bool NvrhiFrameSkeleton::PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 const ShGlobalUniform *pUniform)
@@ -2752,6 +2766,7 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
         gpuParticlePass != nullptr && gpuParticlePass->IsCreated() &&
         (gpuParticlePass->GetActiveSlotLimit() > 0u || sky.gpuParticles.spawnCount > 0u);
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_LIQUID_WAVES);
     liquidWavePass->Update(commandList, liq);
 
     if (liquidWavePass->DidUpdateLastFrame() && accelStructs->HasLiquidWaveBlases())
@@ -2759,6 +2774,7 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
         const uint32_t advancedRing = accelStructs->AdvanceLiquidWaveRing();
         accelStructs->RefitLiquidBlases(commandList, advancedRing);
     }
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_LIQUID_WAVES);
 
     const uint32_t activeAtlas = liquidWavePass->GetActiveAtlasIndex();
     if (rtPrimaryPass != nullptr)
@@ -2839,7 +2855,9 @@ void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
     inputs.width = sky.width;
     inputs.height = sky.height;
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_CAUSTICS);
     waterCausticsPass->Render(commandList, frameIndex, inputs);
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_CAUSTICS);
 }
 
 void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
@@ -2878,7 +2896,9 @@ void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
         cameraSubmerged || (accelStructs == nullptr) ||
         accelStructs->HasVisibleLiquidInFrustum(viewProj);
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_MURK);
     waterMurkPass->Render(commandList, frameIndex, inputs);
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_MURK);
 }
 
 void NvrhiFrameSkeleton::RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList,
@@ -3253,6 +3273,10 @@ void NvrhiFrameSkeleton::RecordReflRefrPass(nvrhi::ICommandList *pCommandList,
 
     reflRefrPass->SetParticlesAndSmokeActive((pUniform->glassParticles != 0u) ||
                                              (sky.volumetricSmokePuffCount > 0u));
+    reflRefrPass->SetSceneFeatureFlags(
+        accelStructs == nullptr || accelStructs->HasWaterOrAcidGeometry(frameIndex),
+        accelStructs == nullptr || accelStructs->HasGlassGeometry(frameIndex),
+        accelStructs == nullptr || accelStructs->HasPortalGeometry(frameIndex));
 
     reflRefrPass->Render(pCommandList, frameIndex,
                          accelStructs != nullptr
@@ -6812,8 +6836,10 @@ bool NvrhiFrameSkeleton::ShouldRunDryTransparencyFroxels(uint32_t frameIndex,
     {
         return true;
     }
+    float viewProj[16] = {};
+    Matrix::Multiply(viewProj, pUniform->view, pUniform->projection);
     return HasGpuParticlesOrRefractiveGeometry(
-        frameIndex, gpuParticlePass, sky.gpuParticles.spawnCount, accelStructs);
+        frameIndex, gpuParticlePass, sky.gpuParticles.spawnCount, accelStructs, viewProj);
 }
 
 void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,

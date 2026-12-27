@@ -248,11 +248,7 @@ void prepareSeamSafeReflRefrLaunch(
     else
     {
         launchOrigin = safeOrigin;
-        if (hasClearanceBlocker(safeOrigin, outDir, 0.0, 2.0 * baseTMin, opaqueMask))
-        {
-            launchMask = opaqueMask;
-            launchTMin = 0.0;
-        }
+        launchTMin = baseTMin;
     }
 }
 
@@ -833,6 +829,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
 #if defined(Q2_REFL_REFR_SHADER)
 [[vk::constant_id(1)]] const uint reflRefrEnableParticlesAndSmoke = 1u;
+[[vk::constant_id(2)]] const uint reflRefrEnableWater = 1u;
+[[vk::constant_id(3)]] const uint reflRefrEnableGlass = 1u;
+[[vk::constant_id(4)]] const uint reflRefrEnablePortals = 1u;
 
 void q2FlushParticleLayerAndPaint(const int2   cbPix,
                                   const bool   routeToParticleLayer,
@@ -887,9 +886,9 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     {
         const uint primaryFlags = primaryToReflRefrBuf.r;
         bool primaryNeedsReflRefr =
-            (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
-                             GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0 ||
-            (isPortalFromFlags(primaryFlags) && primaryToReflRefrBuf.b != PORTAL_INDEX_NONE);
+            ((reflRefrEnableWater != 0u) && (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0) ||
+            ((reflRefrEnableGlass != 0u) && (primaryFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0) ||
+            ((reflRefrEnablePortals != 0u) && isPortalFromFlags(primaryFlags) && primaryToReflRefrBuf.b != PORTAL_INDEX_NONE);
         if (!primaryNeedsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0)
         {
             primaryNeedsReflRefr = framebufMetallicRoughness.Load(pix).g < globalUniform.minRoughness;
@@ -967,7 +966,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     uint currentRayMedia = globalUniform.cameraMediaType;
     bool hitInfoWasOverwritten = false;
     bool pathReachedRefraction = false;
-    const bool shaderGlassReflection = globalUniform.glassBlur != 0u &&
+    const bool shaderGlassReflection = (reflRefrEnableGlass != 0u) && globalUniform.glassBlur != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
     float3 refrHitPosition = h.hitPosition;
 
@@ -980,14 +979,17 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         ((h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
     h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | movableCustomFlag;
     h.emission = 0.0;
-    const float4 panePaint = shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0);
+    const float4 panePaint = (reflRefrEnableGlass != 0u)
+        ? (shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0))
+        : (float4)0.0;
     float4 surfaceOverlay = panePaint;
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     float activeWaterDensity = 1.0;
     uint liquidBounceCount = 0u;
     const bool primaryRouteToParticleLayer =
         globalUniform.glassBlur == 0u &&
-        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+        (((reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u) ||
+         ((reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0u)) &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u;
     float4 particleLayerAccum = (float4)0.0;
     float splitBranchAlphaWeight = 1.0;
@@ -997,7 +999,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     float3 prevGlassGeomN = h.normalGeom;
     float prevGlassThickness = max(h.glassParams.y, 0.0);
     bool hasPrevGlassMeta = false;
-    if ((h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
+    if ((reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
     {
         int visInstId, visCustomIdx, visGeomIdx, visPrimIdx;
         float2 visBary;
@@ -1014,7 +1016,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     }
 
     int maxIters = globalUniform.reflectRefractMaxDepth;
-    if (maxIters > 0 && globalUniform.glassBlur == 0u &&
+    if ((reflRefrEnableGlass != 0u) && maxIters > 0 && globalUniform.glassBlur == 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
         ((regularPix.x + regularPix.y) & 1) != 0)
     {
@@ -1028,11 +1030,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const bool isPixOdd = ((regularPix.x + regularPix.y) & 1) != 0;
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
-        bool isPortal = isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
+        bool isPortal = (reflRefrEnablePortals != 0u) && isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
 
-        const bool primaryIsWater  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0;
-        const bool primaryIsSlime  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_ACID) != 0;
-        const bool primaryIsGlass  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
+        const bool primaryIsWater  = (reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0;
+        const bool primaryIsSlime  = (reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_ACID) != 0;
+        const bool primaryIsGlass  = (reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
         float traversalBlur = 0.0f;
         if (i >= globalUniform.reflectRefractMaxDepth &&
             (!primaryIsGlass || globalUniform.reflectRefractMaxDepth < 2))
@@ -1063,11 +1065,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float3 loopWorldUp = safeNormalize(globalUniform.worldUpVector.xyz);
         float3 macroLiquidUp = loopWorldUp;
         bool isHorizontalLiquid = false;
-        ShTriangle trWater = (ShTriangle)0;
+        int wInstId = 0, wCustomIdx = 0, wGeomIdx = 0, wPrimIdx = 0;
+        uint wTexId = MATERIAL_NO_TEXTURE;
         float2 wBary = (float2)0.0;
         if ((primaryIsWater || primaryIsSlime) && !isPortal)
         {
-            int wInstId, wCustomIdx, wGeomIdx, wPrimIdx;
             if (i == 0)
             {
                 unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
@@ -1080,10 +1082,13 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
                 unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, wGeomIdx, wPrimIdx);
                 wBary = currentPayload.baryCoords;
             }
-            trWater = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
+            const int wGlobalIdx = getGeometryIndex(wInstId, wCustomIdx, wGeomIdx);
+            const ShGeometryInstance wInst = geometryInstances[wGlobalIdx];
+            wTexId = wInst.materials0A;
+            const float3x3 wPositions = getOnlyCurPositions(wGlobalIdx, wCustomIdx, wPrimIdx);
             const float3 rawTriN = cross(
-                getColumn(trWater.positions, 1) - getColumn(trWater.positions, 0),
-                getColumn(trWater.positions, 2) - getColumn(trWater.positions, 0));
+                getColumn(wPositions, 1) - getColumn(wPositions, 0),
+                getColumn(wPositions, 2) - getColumn(wPositions, 0));
             if (dot(rawTriN, rawTriN) > 0.0)
             {
                 trueTriN = safeNormalize(rawTriN);
@@ -1127,7 +1132,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 #endif
             if (primaryIsWater)
             {
-                wp = unpackWaterParams(trWater);
+                wp = unpackWaterParamsFromInstance(wInst);
                 if (wp.valid)
                 {
                     const float verticality = 1.0 - abs(upDotSmooth);
@@ -1174,7 +1179,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             if (wantWaterOverlay)
             {
                 const float4 layerOverlay = shadeWaterSurfaceLayer(
-                    h, trWater, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
+                    h, wInstId, wCustomIdx, wGeomIdx, wPrimIdx, wTexId, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
                     useEnhancedWater ? waterSurfaceN : normal, wpWaterfall, dynamicWaveFoam,
                     useEnhancedWater, primaryIsSlime, pix) * float4(throughput, 1.0);
                 surfaceOverlay = float4(
@@ -1659,7 +1664,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         float4 glassSkipFilter = (float4)0.0;
         float3 glassSkipTint = (float3)0.0;
         float glassSkipMaxT = 0.0;
-        if (wasSplit && doRefraction && primaryIsGlass && globalUniform.glassBlur == 0u && hasPrevGlassMeta)
+        if ((reflRefrEnableGlass != 0u) && wasSplit && doRefraction && primaryIsGlass && globalUniform.glassBlur == 0u && hasPrevGlassMeta)
         {
             const float unitScale = globalUniform.sceneUnitsPerHostUnit;
             const float expectedBrushPath =
@@ -1693,7 +1698,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
                 : (globalUniform.rayLength * 2.0);
             segDist = skySegDist;
         }
-        else if (wasSplit && doRefraction && globalUniform.glassBlur == 0u && (i + 1 < maxIters))
+        else if ((reflRefrEnableGlass != 0u) && wasSplit && doRefraction && globalUniform.glassBlur == 0u && (i + 1 < maxIters))
         {
             int hitInstId, hitCustomIdx;
             int hitGeomIdx, hitPrimIdx;
@@ -1820,7 +1825,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
                 motionCurToPrev, motionDepthLinearCurToPrev,
                 emis,
                 emisBlendCode,
-                traversalBlur
+                traversalBlur,
+                !(primaryIsWater || primaryIsSlime)
             );
             surfDeltaCurToPrev = hitDeltaCurToPrev;
             {

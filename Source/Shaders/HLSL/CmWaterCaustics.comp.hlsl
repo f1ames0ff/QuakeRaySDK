@@ -52,6 +52,7 @@ RWTexture2D<float4> g_outWaterCaustics;
 RWTexture2D<uint> g_outCausticsTileMask;
 [[vk::binding(8, DESC_SET_CAUSTICS)]]
 RWStructuredBuffer<uint> g_causticsBboxState;
+[[vk::binding(9, DESC_SET_CAUSTICS)]] Texture2D<float4> g_causticsThroughput;
 
 groupshared uint s_tileNonZero;
 groupshared uint s_tilePoolMaskLo;
@@ -589,7 +590,7 @@ void causticsAccumulatePoolHit(const CausticsPoolHitInput hit,
     float visFactor = 1.0;
     if (hit.traceLightShadow)
     {
-        visFactor = causticsEvalLightVisibility(hit, worldUp, lwAx, lwAy, opt.landedXY, opt.filterEps, 2u);
+        visFactor = causticsEvalLightVisibility(hit, worldUp, lwAx, lwAy, opt.landedXY, opt.filterEps, 1u);
         if (visFactor <= 1e-4)
         {
             return;
@@ -1159,7 +1160,7 @@ void causticsEvalCachedWaterField(const uint poolIdx,
                                   inout float accumUnderMod)
 {
     const float directComplement = 1.0 / (1.0 + 5.5 * (getLuminance(accumAdd) + abs(accumUnderMod) * 0.55));
-    if (directComplement <= 0.04)
+    if (directComplement <= 0.15)
     {
         return;
     }
@@ -1627,7 +1628,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
             ipos = int2(
                 int(min(fieldHx * 4u + xOffset, lastParityX)),
                 int(min(halfPix.y * 2u, lastEvenY)));
-            if (g_causticsIsSky.Load(int3(ipos, 0)).r == 0u)
+            if (g_causticsIsSky.Load(int3(ipos, 0)).r == 0u &&
+                (!isOddField || (g_causticsThroughput.Load(int3(ipos, 0)).a > 0.5)))
             {
                 const float4 surfPosEnc = g_causticsSurfacePosition.Load(int3(ipos, 0));
                 surfPos = surfPosEnc.xyz;
@@ -1930,7 +1932,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
                                         surfPos, normalGeom, normalShading, toSun, sunColor,
                                         maxDist, unitScale, occKeys, occCounts, accumAdd, accumUnderMod);
                 }
-                if (underPool1 != 0xFFFFFFFFu)
+                if (underPool1 != 0xFFFFFFFFu &&
+                    !(any(accumAdd > 1e-4) || abs(accumUnderMod) > 1e-4))
                 {
                     causticsEvalPoolSun(underPool1, causticsPools[underPool1], false, halfPix,
                                         surfPos, normalGeom, normalShading, toSun, sunColor,
@@ -1938,13 +1941,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
                 }
                 if (evalReflected)
                 {
+                    const float3 preAboveAdd = accumAdd;
                     if (abovePool0 != 0xFFFFFFFFu)
                     {
                         causticsEvalPoolSun(abovePool0, causticsPools[abovePool0], true, halfPix,
                                             surfPos, normalGeom, normalShading, toSun, sunColor,
                                             reflMaxDist, unitScale, occKeys, occCounts, accumAdd, accumUnderMod);
                     }
-                    if (abovePool1 != 0xFFFFFFFFu)
+                    if (abovePool1 != 0xFFFFFFFFu && !any((accumAdd - preAboveAdd) > 1e-4))
                     {
                         causticsEvalPoolSun(abovePool1, causticsPools[abovePool1], true, halfPix,
                                             surfPos, normalGeom, normalShading, toSun, sunColor,

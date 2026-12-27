@@ -2856,6 +2856,18 @@ QRAPI QrResult QRCONV qrGetComposePostGpuTimings(
     QrInstance                          qrInstance,
     QrComposePostGpuTimings            *pTimings);
 
+typedef struct QrWaterGpuTimings
+{
+    QrBool32                valid;
+    float                   waterCausticsMs;
+    float                   waterMurkMs;
+    float                   liquidWavesMs;
+} QrWaterGpuTimings;
+
+QRAPI QrResult QRCONV qrGetWaterGpuTimings(
+    QrInstance                          qrInstance,
+    QrWaterGpuTimings                  *pTimings);
+
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);
 

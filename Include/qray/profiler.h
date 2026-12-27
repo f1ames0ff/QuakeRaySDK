@@ -169,6 +169,8 @@ typedef struct QrProfilerSnapshot
     QrIdTech8GpuTimings     idTech8;
     QrBool32                haveComposePost;
     QrComposePostGpuTimings composePost;
+    QrBool32                haveWater;
+    QrWaterGpuTimings       water;
     QrBool32                haveReport;
     QrProfilerReport        report;
     float                   gaugeMs[QR_PROFILER_MAX_SCOPES];
@@ -253,6 +255,9 @@ typedef enum QrProfilerId8Series QR_ENUM_UINT32
     QR_PROFILER_ID8_IND_SPEC, /* HiZ + trace + upscale */
     QR_PROFILER_ID8_SSDO,     /* trace + denoise */
     QR_PROFILER_ID8_GI_COMPOSE,
+    QR_PROFILER_ID8_WATER_CAUSTICS,
+    QR_PROFILER_ID8_WATER_MURK,
+    QR_PROFILER_ID8_LIQUID_WAVES,
     QR_PROFILER_ID8_COUNT
 } QrProfilerId8Series;
 

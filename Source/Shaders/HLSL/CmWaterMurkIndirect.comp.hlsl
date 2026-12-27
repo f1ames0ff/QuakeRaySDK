@@ -60,11 +60,11 @@ void main()
     const uint maxGxLimit = (oddW - 1u) >> 3u;
     const uint maxGyLimit = (fullH - 1u) >> 3u;
 
-    // Pad by +-8 odd-field pixels (+-16 full-res pixels) for the bilateral upsample halo.
-    const uint minPx = (curMinHx * 2u > 8u) ? (curMinHx * 2u - 8u) : 0u;
-    const uint maxPx = min(curMaxHx * 2u + 9u, oddW - 1u);
-    const uint minPy = (curMinHy * 2u > 8u) ? (curMinHy * 2u - 8u) : 0u;
-    const uint maxPy = min(curMaxHy * 2u + 9u, fullH - 1u);
+    // Pad by +-16 full-res pixels for the quarter-res bilateral upsample halo.
+    const uint minPx = (curMinHx * 4u > 16u) ? (curMinHx * 4u - 16u) : 0u;
+    const uint maxPx = min(curMaxHx * 4u + 19u, oddW - 1u);
+    const uint minPy = (curMinHy * 4u > 16u) ? (curMinHy * 4u - 16u) : 0u;
+    const uint maxPy = min(curMaxHy * 4u + 19u, fullH - 1u);
 
     const uint minGx = min(minPx >> 3u, maxGxLimit);
     const uint maxGx = min(maxPx >> 3u, maxGxLimit);

@@ -129,6 +129,11 @@ void q2FindFogVolumes(float3 origin, float3 dir, float tMin, float tMax,
     fog1 = (uint4)0;
     fog2 = (uint4)0;
 
+    if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_FOG_VOLUMES) == 0u)
+    {
+        return;
+    }
+
     const float3 safe_dir = float3(
         abs(dir.x) < 1e-8 ? (dir.x < 0.0 ? -1e-8 : 1e-8) : dir.x,
         abs(dir.y) < 1e-8 ? (dir.y < 0.0 ? -1e-8 : 1e-8) : dir.y,

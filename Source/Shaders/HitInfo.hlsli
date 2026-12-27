@@ -636,7 +636,8 @@ ShHitInfo getHitInfoWithRayCone_ReflectionRefraction(
     out float2 motion, out float motionDepthLinear,
     out float screenEmission,
     out uint emissionBlendCode,
-    float roughnessBlur)
+    float roughnessBlur,
+    bool enablePom = true)
 
 #elif defined(HITINFO_INL_INDIR)
 
@@ -867,9 +868,12 @@ ShHitInfo getHitInfoBounce(
 
     DerivativeSet derivSet = getTriangleUVDerivativesFromRayCone(tr, h.normalGeom, blurredCone, rayDir);
 
-    computeParallaxOcclusionRefl(
-        tr, h.hitPosition, h.normalGeom, rayOrigin,
-        derivSet, texCoords[0]);
+    if (enablePom)
+    {
+        computeParallaxOcclusionRefl(
+            tr, h.hitPosition, h.normalGeom, rayOrigin,
+            derivSet, texCoords[0]);
+    }
 
     h.albedo = processAlbedoRayConeDeriv(
         tr.geometryInstanceFlags, texCoords,

@@ -212,6 +212,7 @@ public:
 
     void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
     void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
+    void GetWaterGpuTimings(QrWaterGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
     void GetHybridCullingDiagnostics(struct HybridCullingDiagnostics &outDiagnostics) const;
     static uint32_t GetLastCulledDynamicGeomCount() noexcept;

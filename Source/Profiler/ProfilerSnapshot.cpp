@@ -130,6 +130,14 @@ void PushSnapshot(OverlayState &o, const QrProfilerSnapshot &snap)
         o.id8[QR_PROFILER_ID8_GI_COMPOSE].Push(t.streamlinedComposeMs);
     }
 
+    if (snap.haveWater && snap.water.valid)
+    {
+        const QrWaterGpuTimings &w = snap.water;
+        o.id8[QR_PROFILER_ID8_WATER_CAUSTICS].Push(w.waterCausticsMs);
+        o.id8[QR_PROFILER_ID8_WATER_MURK].Push(w.waterMurkMs);
+        o.id8[QR_PROFILER_ID8_LIQUID_WAVES].Push(w.liquidWavesMs);
+    }
+
     if (snap.haveComposePost && snap.composePost.valid)
     {
         const QrComposePostGpuTimings &cp = snap.composePost;
@@ -200,6 +208,7 @@ void qrProfilerCaptureSnapshot(QrInstance instance, QrProfilerSnapshot *pOutSnap
         pOutSnapshot->haveRenderer = qrGetFrameStatsEx(instance, &pOutSnapshot->renderer) == QR_SUCCESS;
         pOutSnapshot->haveIdTech8 = qrGetIdTech8GpuTimings(instance, &pOutSnapshot->idTech8) == QR_SUCCESS;
         pOutSnapshot->haveComposePost = qrGetComposePostGpuTimings(instance, &pOutSnapshot->composePost) == QR_SUCCESS;
+        pOutSnapshot->haveWater = qrGetWaterGpuTimings(instance, &pOutSnapshot->water) == QR_SUCCESS;
     }
     qrProfilerGetReport(&pOutSnapshot->report);
     pOutSnapshot->haveReport = pOutSnapshot->report.valid;

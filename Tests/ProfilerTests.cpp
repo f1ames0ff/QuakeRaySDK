@@ -35,6 +35,7 @@ extern "C" {
 QRAPI QrResult QRCONV qrGetFrameStatsEx(QrInstance, QrFrameStats *) { return QR_FEATURE_UNAVAILABLE; }
 QRAPI QrResult QRCONV qrGetIdTech8GpuTimings(QrInstance, QrIdTech8GpuTimings *) { return QR_FEATURE_UNAVAILABLE; }
 QRAPI QrResult QRCONV qrGetComposePostGpuTimings(QrInstance, QrComposePostGpuTimings *) { return QR_FEATURE_UNAVAILABLE; }
+QRAPI QrResult QRCONV qrGetWaterGpuTimings(QrInstance, QrWaterGpuTimings *) { return QR_FEATURE_UNAVAILABLE; }
 QRAPI const char *QRCONV qrGetGpuPassName(uint32_t passIndex)
 {
     static char name[32];

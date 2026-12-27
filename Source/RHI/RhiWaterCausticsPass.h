@@ -118,7 +118,7 @@ public:
     using PrintFunction = std::function<void(const char *)>;
 
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = qray::MAX_FRAMES_IN_FLIGHT;
-    static constexpr uint32_t FB_INPUT_COUNT = 4u;
+    static constexpr uint32_t FB_INPUT_COUNT = 5u;
     static constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7u;
 
     struct CreateDesc
