@@ -3038,9 +3038,53 @@ namespace qray
 
 struct RhiFrameInputBuilder
 {
+    struct FrameInputPrepContext
+    {
+        VulkanDevice &dev;
+        const QrDrawFrameInfo &drawInfo;
+        const ShGlobalUniform *globalUniform = nullptr;
+        uint32_t frameIndex = 0u;
+        uint32_t upscaledWidth = 0u;
+        uint32_t upscaledHeight = 0u;
+        bool renderUiOnly = false;
+    };
+
+    struct SmokeLaneOut
+    {
+        const VolumetricSmokePuff *puffs = nullptr;
+        uint32_t puffCount = 0u;
+        bool enabled = false;
+        bool hostEnabled = false;
+        bool compacted = false;
+    };
+
+    struct ParticleLaneOut
+    {
+        GpuParticleFrameBuilder::Outputs particleFrame;
+        WaterCausticsSettings waterCaustics = {};
+        float currentTime = 0.0f;
+        const DistortionPrimitive *distortionPrimitives = nullptr;
+        uint32_t distortionPrimitiveCount = 0u;
+
+        explicit ParticleLaneOut(VulkanDevice &dev) : particleFrame(dev) {}
+    };
+
+    struct SkyLaneOut
+    {
+        NvrhiFrameSkeleton::SkyFrameInputs::GodRays godRays = {};
+        QrDrawFramePostEffectsParams postEffectParams = {};
+        ScreenLiquids::FrameOutput managedScreenLiquids = {};
+        RhiCloudsPass::LayerParams cloudsParams = {};
+        RhiCloudsPass::ShadowParams cloudsShadowParams = {};
+        bool cloudsLayer = false;
+        uint32_t cloudsQuality = 2u;
+        RhiProceduralSkyPass::Params proceduralSkyParams = {};
+        RhiProceduralSkyPass::CosmicParams proceduralCosmicParams = {};
+    };
+
     static void PopulateVolumetricSmokeInputs(VulkanDevice &dev,
                                               const ShGlobalUniform *globalUniform,
-                                              NvrhiFrameSkeleton::SkyFrameInputs &sky)
+                                              SmokeLaneOut &out)
     {
         QrSmokeRenderMode localSmokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
         {
@@ -3056,84 +3100,179 @@ struct RhiFrameInputBuilder
             smokeCull = ExtractSmokeCullParams(viewProj, globalUniform->cameraPosition, globalUniform->rayLength);
             pSmokeCull = &smokeCull;
         }
+        NvrhiFrameSkeleton::SkyFrameInputs smokeSky = {};
         FillVolumetricSmokeInputs(dev.rasterizedDataCollector.get(), localSmokeRenderMode,
-                                  dev.compactedVolumetricSmokePuffs, pSmokeCull, sky);
-        dev.lastUploadedSmokePuffCount = sky.volumetricSmokePuffCount;
+                                  dev.compactedVolumetricSmokePuffs, pSmokeCull, smokeSky);
+        dev.lastUploadedSmokePuffCount = smokeSky.volumetricSmokePuffCount;
+        out.puffs = smokeSky.volumetricSmokePuffs;
+        out.puffCount = smokeSky.volumetricSmokePuffCount;
+        out.enabled = smokeSky.volumetricSmokeEnabled;
+        out.hostEnabled = smokeSky.hostVolumetricSmokeEnabled;
+        out.compacted = smokeSky.volumetricSmokeCompacted;
     }
 
-    static void PopulateTonemapAndGodRaysInputs(VulkanDevice &dev,
-                                                const QrDrawFrameInfo &drawInfo,
-                                                const ShGlobalUniform *globalUniform,
-                                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    static void RunParticleAndOpticalLane(const FrameInputPrepContext &ctx, ParticleLaneOut &out)
     {
-        if (drawInfo.pTonemappingParams != nullptr)
+        GpuParticleFrameBuilder::Build(ctx.dev, ctx.globalUniform, ctx.renderUiOnly,
+                                       !ctx.drawInfo.disableRayTracedGeometry, out.particleFrame);
+        NvrhiFrameSkeleton::SkyFrameInputs laneSky = {};
+        laneSky.liquidWaves = out.particleFrame.liquidWaves;
+        PopulateWaterCausticsFrameInputs(ctx.drawInfo, ctx.globalUniform, laneSky);
+        out.waterCaustics = laneSky.waterCaustics;
+        if (ctx.globalUniform != nullptr)
         {
-            sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
-            sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-            sky.tonemapType = qrResolveTonemapMode(drawInfo.pTonemappingParams);
-            sky.exposureParams = *drawInfo.pTonemappingParams;
+            PopulateDistortionAndOpticalInputs(ctx.dev.distortionUploadMutex,
+                                               ctx.dev.frameDistortions,
+                                               ctx.dev.convertedDistortions,
+                                               *ctx.globalUniform, laneSky);
+            out.currentTime = laneSky.currentTime;
+            out.distortionPrimitives = laneSky.distortionPrimitives;
+            out.distortionPrimitiveCount = laneSky.distortionPrimitiveCount;
         }
+    }
+
+    static void RunSkyAndGodRaysLane(const FrameInputPrepContext &ctx, SkyLaneOut &out)
+    {
+        out.postEffectParams = ctx.drawInfo.postEffectParams;
+        if (ctx.renderUiOnly)
+        {
+            PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, ctx.dev.uniform->GetData());
+            return;
+        }
+        PopulateGodRaysInputs(ctx.drawInfo, ctx.frameIndex, ctx.globalUniform, *ctx.dev.scene,
+                              ctx.dev.godRaysLightShaftsScratch.data(), out.godRays);
+        ctx.dev.ResolveManagedScreenLiquids(ctx.drawInfo, ctx.globalUniform, ctx.upscaledWidth,
+                                            ctx.upscaledHeight, out.postEffectParams,
+                                            out.managedScreenLiquids);
+        const ProceduralSkyWiringContext skyCtx{
+            ctx.dev.rhiCloudsPass.get(), ctx.dev.rhiProceduralSkyPass.get(), ctx.dev.uniform->GetData()
+        };
+        NvrhiFrameSkeleton::SkyFrameInputs laneSky = {};
+        PopulateProceduralSkyFrameInputs(ctx.drawInfo, ctx.globalUniform, *ctx.dev.scene, skyCtx, laneSky);
+        out.cloudsParams = laneSky.cloudsParams;
+        out.cloudsShadowParams = laneSky.cloudsShadowParams;
+        out.cloudsLayer = laneSky.cloudsLayer;
+        out.cloudsQuality = laneSky.cloudsQuality;
+        out.proceduralSkyParams = laneSky.proceduralSkyParams;
+        out.proceduralCosmicParams = laneSky.proceduralCosmicParams;
+    }
+
+    static void PopulatePreWaveFrameInputs(const FrameInputPrepContext &ctx,
+                                           NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        VulkanDevice &dev = ctx.dev;
+        if (ctx.drawInfo.pTonemappingParams != nullptr)
+        {
+            sky.exposureBias = ctx.drawInfo.pTonemappingParams->exposureBias;
+            sky.tonemapPower = std::clamp(ctx.drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
+            sky.tonemapType = qrResolveTonemapMode(ctx.drawInfo.pTonemappingParams);
+            sky.exposureParams = *ctx.drawInfo.pTonemappingParams;
+        }
+        // Keep FSR::SetHdrDisplayActive / EnsureContext on the calling thread before parallel lanes.
         SyncFrameHdrDisplayState(dev.swapchain.get(), dev.amdFsr.get(), sky);
-        sky.rayCullMaskWorld = dev.uniform->GetData()->rayCullMaskWorld;
+        sky.rayCullMaskWorld = (ctx.globalUniform != nullptr) ? ctx.globalUniform->rayCullMaskWorld : 0u;
         sky.allowGeometryWithSkyFlag = dev.allowGeometryWithSkyFlag;
-        sky.disableRayTracedGeometry = drawInfo.disableRayTracedGeometry;
-        sky.preprocessStatic = !drawInfo.renderUiOnly &&
-                               !drawInfo.disableRayTracedGeometry &&
+        sky.disableRayTracedGeometry = ctx.drawInfo.disableRayTracedGeometry;
+        sky.preprocessStatic = !ctx.renderUiOnly &&
+                               !ctx.drawInfo.disableRayTracedGeometry &&
                                dev.scene->GetVertexPreprocessingMode() == VERT_PREPROC_MODE_ALL;
 
-        if (!drawInfo.renderUiOnly)
-        {
-            const uint32_t frameIndex = dev.currentFrameState.GetFrameIndex();
-            PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *dev.scene,
-                                  dev.godRaysLightShaftsScratch.data(), sky.godRays);
-        }
+        sky.portalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev.portalList->GetStagingBuffer(ctx.frameIndex)));
+        sky.portalDevice = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev.portalList->GetDeviceLocalBuffer()));
+        sky.portalSize = static_cast<uint64_t>(dev.portalList->GetBufferSize());
+        dev.portalList->ResetUploads();
+
+        sky.decalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev.decalManager->GetStagingBuffer(ctx.frameIndex)));
+        sky.decalDevice = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev.decalManager->GetDeviceLocalBuffer()));
+        sky.decalBufferSize = static_cast<uint64_t>(dev.decalManager->GetBufferSize());
+        sky.decalCopySize = static_cast<uint64_t>(dev.decalManager->GetCopySize());
+        sky.decalCount = dev.decalManager->GetDecalCount();
+        sky.surfaceStains.pTracedDecals = dev.decalManager->GetTracedDecals(ctx.frameIndex);
+        sky.surfaceStains.tracedDecalCount = dev.decalManager->GetTracedDecalCount(ctx.frameIndex);
+
+        sky.renderResolution = &dev.renderResolution;
+        sky.cameraNear = ctx.drawInfo.cameraNear;
+        sky.cameraFar = ctx.drawInfo.cameraFar;
+        sky.fovYRadians = ctx.drawInfo.fovYRadians;
+        sky.postEffectParams = ctx.drawInfo.postEffectParams;
+        sky.postEffectFrameId = dev.frameId;
     }
 
-    static void PopulateFrameExtrasAndSkyInputs(VulkanDevice &dev,
-                                                const QrDrawFrameInfo &drawInfo,
-                                                const ShGlobalUniform *globalUniform,
-                                                ScreenLiquids::FrameOutput &managedScreenLiquids,
-                                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    static void MergeFrameInputLanes(VulkanDevice &dev,
+                                     const SmokeLaneOut &smokeOut,
+                                     const ParticleLaneOut &particleOut,
+                                     const SkyLaneOut &skyOut,
+                                     NvrhiFrameSkeleton::SkyFrameInputs &sky)
     {
-        const uint32_t frameIndex = dev.currentFrameState.GetFrameIndex();
-        GpuParticleFrameBuilder::Outputs particleFrame(dev);
-        GpuParticleFrameBuilder::Build(dev, globalUniform, drawInfo.renderUiOnly != 0,
-                                       !drawInfo.disableRayTracedGeometry, particleFrame);
-        sky.surfaceStains = particleFrame.stains;
-        sky.surfaceStains.pTracedDecals = dev.decalManager->GetTracedDecals(frameIndex);
-        sky.surfaceStains.tracedDecalCount = dev.decalManager->GetTracedDecalCount(frameIndex);
-        sky.liquidWaves = particleFrame.liquidWaves;
-        sky.gpuParticles = particleFrame.inputs;
-        PopulateWaterCausticsFrameInputs(drawInfo, globalUniform, sky);
-        if (!particleFrame.underwaterCloudPuffs.empty())
+        sky.volumetricSmokePuffs = smokeOut.puffs;
+        sky.volumetricSmokePuffCount = smokeOut.puffCount;
+        sky.volumetricSmokeEnabled = smokeOut.enabled;
+        sky.hostVolumetricSmokeEnabled = smokeOut.hostEnabled;
+        sky.volumetricSmokeCompacted = smokeOut.compacted;
+
+        const ShTracedDecal *tracedDecals = sky.surfaceStains.pTracedDecals;
+        const uint32_t tracedDecalCount = sky.surfaceStains.tracedDecalCount;
+        sky.surfaceStains = particleOut.particleFrame.stains;
+        sky.surfaceStains.pTracedDecals = tracedDecals;
+        sky.surfaceStains.tracedDecalCount = tracedDecalCount;
+        sky.liquidWaves = particleOut.particleFrame.liquidWaves;
+        sky.gpuParticles = particleOut.particleFrame.inputs;
+        sky.waterCaustics = particleOut.waterCaustics;
+        sky.currentTime = particleOut.currentTime;
+        sky.distortionPrimitives = particleOut.distortionPrimitives;
+        sky.distortionPrimitiveCount = particleOut.distortionPrimitiveCount;
+
+        if (!particleOut.particleFrame.underwaterCloudPuffs.empty())
         {
-            MergeVolumetricSmokePuffs(particleFrame.underwaterCloudPuffs,
+            MergeVolumetricSmokePuffs(particleOut.particleFrame.underwaterCloudPuffs,
                                       dev.combinedVolumetricSmokePuffs, sky);
         }
 
-        sky.renderResolution = &dev.renderResolution;
-        sky.cameraNear = drawInfo.cameraNear;
-        sky.cameraFar = drawInfo.cameraFar;
-        sky.fovYRadians = drawInfo.fovYRadians;
+        sky.godRays = skyOut.godRays;
+        sky.postEffectParams = skyOut.postEffectParams;
+        sky.cloudsParams = skyOut.cloudsParams;
+        sky.cloudsShadowParams = skyOut.cloudsShadowParams;
+        sky.cloudsLayer = skyOut.cloudsLayer;
+        sky.cloudsQuality = skyOut.cloudsQuality;
+        sky.proceduralSkyParams = skyOut.proceduralSkyParams;
+        sky.proceduralCosmicParams = skyOut.proceduralCosmicParams;
+    }
 
-        sky.postEffectParams = drawInfo.postEffectParams;
-        sky.postEffectFrameId = dev.frameId;
-        dev.ResolveManagedScreenLiquids(drawInfo, globalUniform, sky.upscaledWidth, sky.upscaledHeight,
-                                        sky.postEffectParams, managedScreenLiquids);
-        PopulateDistortionAndOpticalInputs(dev.distortionUploadMutex, dev.frameDistortions,
-                                           dev.convertedDistortions, *globalUniform, sky);
+    static void PrepareFrameInputLanes(const FrameInputPrepContext &ctx,
+                                       SkyLaneOut &skyOut,
+                                       NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        PopulatePreWaveFrameInputs(ctx, sky);
 
-        if (!drawInfo.renderUiOnly)
+        SmokeLaneOut smokeOut = {};
+        ParticleLaneOut particleOut(ctx.dev);
+        // Lanes touch disjoint SkyFrameInputs outs, mutexes, and ShGlobalUniform members;
+        // Lane 2 (Task 0, calling thread) is the sole writer of dev.uniform->GetData().
+        auto runSkyLane = [&ctx, &skyOut]() { RunSkyAndGodRaysLane(ctx, skyOut); };
+        auto runSmokeLane = [&ctx, &smokeOut]() {
+            PopulateVolumetricSmokeInputs(ctx.dev, ctx.globalUniform, smokeOut);
+        };
+        auto runParticleLane = [&ctx, &particleOut]() {
+            RunParticleAndOpticalLane(ctx, particleOut);
+        };
+
+        if (!ctx.renderUiOnly && ctx.dev.nvrhiFrameSkeleton != nullptr)
         {
-            const ProceduralSkyWiringContext skyCtx{
-                dev.rhiCloudsPass.get(), dev.rhiProceduralSkyPass.get(), dev.uniform->GetData()
+            const std::array<rhi::RhiCommandRecorder::Task, 3> tasks = {
+                rhi::RhiCommandRecorder::MakeTask(runSkyLane),
+                rhi::RhiCommandRecorder::MakeTask(runSmokeLane),
+                rhi::RhiCommandRecorder::MakeTask(runParticleLane),
             };
-            PopulateProceduralSkyFrameInputs(drawInfo, globalUniform, *dev.scene, skyCtx, sky);
+            ctx.dev.nvrhiFrameSkeleton->GetCommandRecorder().Dispatch(tasks.data(), 3u);
         }
         else
         {
-            PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, dev.uniform->GetData());
+            runSmokeLane();
+            runParticleLane();
+            runSkyLane();
         }
+
+        MergeFrameInputLanes(ctx.dev, smokeOut, particleOut, skyOut, sky);
     }
 
     static bool AcquireFrameForRender(VulkanDevice &dev,
@@ -3244,8 +3383,6 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.particleProxies = particleProxies.empty() ? nullptr : particleProxies.data();
     sky.particleProxyCount = static_cast<uint32_t>(particleProxies.size());
 
-    RhiFrameInputBuilder::PopulateVolumetricSmokeInputs(*this, globalUniform, sky);
-
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());
     sky.swapchainVertexStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
@@ -3264,22 +3401,13 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.uniform = uniform;
     sky.tonemapping = tonemapping.get();
     sky.disableEyeAdaptation = drawInfo.disableEyeAdaptation != 0;
-    RhiFrameInputBuilder::PopulateTonemapAndGodRaysInputs(*this, drawInfo, globalUniform, sky);
 
-    sky.portalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetStagingBuffer(frameIndex)));
-    sky.portalDevice = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetDeviceLocalBuffer()));
-    sky.portalSize = static_cast<uint64_t>(portalList->GetBufferSize());
-    portalList->ResetUploads();
-
-    sky.decalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(decalManager->GetStagingBuffer(frameIndex)));
-    sky.decalDevice = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(decalManager->GetDeviceLocalBuffer()));
-    sky.decalBufferSize = static_cast<uint64_t>(decalManager->GetBufferSize());
-    sky.decalCopySize = static_cast<uint64_t>(decalManager->GetCopySize());
-    sky.decalCount = decalManager->GetDecalCount();
-
-    ScreenLiquids::FrameOutput managedScreenLiquids = {};
-    RhiFrameInputBuilder::PopulateFrameExtrasAndSkyInputs(
-        *this, drawInfo, globalUniform, managedScreenLiquids, sky);
+    RhiFrameInputBuilder::SkyLaneOut skyLaneOut = {};
+    const RhiFrameInputBuilder::FrameInputPrepContext prepCtx{
+        *this, drawInfo, globalUniform, frameIndex,
+        sky.upscaledWidth, sky.upscaledHeight, sky.renderUiOnly,
+    };
+    RhiFrameInputBuilder::PrepareFrameInputLanes(prepCtx, skyLaneOut, sky);
 
     sky.disableFrameGeneration = PrepareScreenshotAndFgDisableFlag(drawInfo);
 

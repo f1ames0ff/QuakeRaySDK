@@ -92,7 +92,8 @@ public:
         const uint32_t maxByGrain = (itemCount + grain - 1u) / grain;
         const uint32_t maxByPool = GetWorkerCount() + 1u;
         const uint32_t taskCount = std::min({ kMaxTasks, maxByGrain, maxByPool });
-        if (!IsEnabled() || taskCount <= 1u || workers.empty())
+        if (!IsEnabled() || taskCount <= 1u || workers.empty() ||
+            dispatchActive.load(std::memory_order_acquire))
         {
             fn(0u, itemCount);
             return;
@@ -138,6 +139,7 @@ private:
 
     std::atomic<bool> enabled{true};
     std::atomic<bool> stopRequested{false};
+    std::atomic<bool> dispatchActive{false};
     // Packed (generation << 32) | taskCount so workers observe generation and count atomically.
     std::atomic<uint64_t> waveHeader{0u};
     // Packed (generation << 32) | nextTaskIndex so late workers never steal from a subsequent wave.

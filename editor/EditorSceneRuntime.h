@@ -383,6 +383,44 @@ private:
     struct DynamicDecorationFrameContext;
     struct DynamicDecorationSectionReq;
 
+    struct DynamicDecorationPreparedSection
+    {
+        size_t sectionIndex = 0u;
+        uint32_t cluster = 0u;
+        const EditorPreviewModelSection *section = nullptr;
+        std::string matName;
+        EditorMaterialParams params;
+        bool promoteToTraced = false;
+        bool uploadTraced = false;
+        bool uploadBacking = false;
+        bool uploadOverlay = false;
+        bool deformOverlayAutoSprite = false;
+        std::vector<QrVertex> worldVerts;
+        std::vector<uint32_t> worldIndices;
+        std::vector<QrVertex> tracedVerts;
+        std::vector<uint32_t> tracedIndices;
+        std::vector<QrVertex> backingVerts;
+        std::vector<QrVertex> overlayVerts;
+        std::vector<uint32_t> overlayIndices;
+    };
+
+    struct DynamicDecorationPreparedSlot
+    {
+        size_t decorationIndex = 0u;
+        const EditorModelDecoration *dec = nullptr;
+        const EditorPreviewModel *model = nullptr;
+        EditorDecorationPoseRef pose;
+        uint32_t cluster = 0u;
+        uint32_t aliasInstanceId = 0u;
+        bool isMultiSection = false;
+        bool singleActive = false;
+        std::string singleMatName;
+        EditorMaterialParams singleParams;
+        std::vector<QrVertex> singleVerts;
+        std::vector<DynamicDecorationPreparedSection> sections;
+        size_t sectionCount = 0u;
+    };
+
     int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
     void EnsureDecorationMaterial(const std::string &matName,
                                   const EditorMaterialsDocument *activeMaterialsDoc,
@@ -417,6 +455,10 @@ private:
                                               const std::vector<QrVertex> &tracedVerts,
                                               const std::vector<uint32_t> &tracedIndices,
                                               std::vector<QrVertex> &meterVertices);
+    void SubmitDynamicDecorationCutoutBacking(QrInstance instance, uint64_t backingUid,
+                                              bool hasAuthoredNormals,
+                                              const std::vector<QrVertex> &backingVerts,
+                                              const std::vector<uint32_t> &tracedIndices);
     void UploadDynamicMultiSectionTracedAndBacking(DynamicDecorationFrameContext &frame,
                                                    const EditorPreviewModelSection &sec,
                                                    const std::string &matName,
@@ -438,6 +480,26 @@ private:
                                            const EditorDecorationPoseRef &pose);
     void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
                                          const EditorModelDecoration &dec, size_t index);
+    size_t CollectActiveDynamicDecorations(float timeSeconds, const EditorAssetSource &assets,
+                                           const uint8_t *palette768);
+    void PopulateDynamicMultiSectionMetadata(DynamicDecorationPreparedSlot &slot) const;
+    void PrepareDynamicDecorationSlotMetadata(DynamicDecorationPreparedSlot &slot) const;
+    static void PrepareDynamicDecorationSectionCpu(float timeSeconds, const EditorCameraBasis &cam,
+                                                   const EditorModelDecoration &dec,
+                                                   const float poseCenter[3],
+                                                   DynamicDecorationPreparedSection &prep);
+    static void PrepareDynamicDecorationSlotCpu(float timeSeconds, const EditorCameraBasis &cam,
+                                                DynamicDecorationPreparedSlot &slot);
+    void UploadDynamicDecorationFromSlot(DynamicDecorationFrameContext &frame,
+                                         const DynamicDecorationPreparedSlot &slot);
+    void SubmitPreparedDynamicOverlay(const DynamicDecorationFrameContext &frame,
+                                      const EditorPreviewModel &model,
+                                      const DynamicDecorationPreparedSection &prep);
+    void SubmitPreparedDynamicMultiSection(DynamicDecorationFrameContext &frame,
+                                           const DynamicDecorationPreparedSlot &slot,
+                                           const DynamicDecorationPreparedSection &prep);
+    void SubmitPreparedDynamicDecoration(DynamicDecorationFrameContext &frame,
+                                         const DynamicDecorationPreparedSlot &slot);
     void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
                                        const std::string &shaderName,
                                        EditorDynamicMaterialResult &result);
@@ -480,6 +542,7 @@ private:
     mutable float m_cachedScrollingSkyHalfExtent = -1.0f;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    std::vector<DynamicDecorationPreparedSlot> m_dynDecorationSlots;
     mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;
     mutable std::vector<QrDistortionPrimitive> m_distortionScratch;
     mutable const EditorSurface *m_heatHazeCachedSurfacesData = nullptr;

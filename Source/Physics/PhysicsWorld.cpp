@@ -625,7 +625,7 @@ public:
 	int GetMaxConcurrency () const override
 	{
 		const int requested = mGetMaxConcurrency ? mGetMaxConcurrency (mJobUserData) : 1;
-		return std::clamp (requested, 1, 8);
+		return std::clamp (requested, 1, 12);
 	}
 
 	JobHandle CreateJob (const char *inJobName, JPH::ColorArg inColor, const JobFunction &inJobFunction,
@@ -829,7 +829,7 @@ void QR_PhysicsCore_InitEx (const qr_physics_config_t *config)
 	}
 
 	const unsigned int hw = std::thread::hardware_concurrency ();
-	const unsigned int worker_threads = std::clamp (hw > 1u ? hw - 1u : 1u, 1u, 4u);
+	const unsigned int worker_threads = std::clamp (hw > 2u ? hw - 2u : 1u, 1u, 8u);
 
 	g_world.temp_allocator = std::make_unique<JPH::TempAllocatorImpl> (16u * 1024u * 1024u);
 	if (g_world.config.submit_job != nullptr)

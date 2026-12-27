@@ -1218,6 +1218,45 @@ MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) con
     return GetMaterialTexturesUnlocked(materialIndex);
 }
 
+std::array<MaterialTextures, 3> TextureManager::GetLayeredMaterialTextures(
+    const QrLayeredMaterial &layered) const
+{
+    std::array<MaterialTextures, 3> result = {
+        EmptyMaterialTextures,
+        EmptyMaterialTextures,
+        EmptyMaterialTextures,
+    };
+    const uint32_t ids[3] = {
+        layered.layerMaterials[0],
+        layered.layerMaterials[1],
+        layered.layerMaterials[2],
+    };
+    if (ids[0] == QR_NO_MATERIAL && ids[1] == QR_NO_MATERIAL && ids[2] == QR_NO_MATERIAL)
+    {
+        return result;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(materialsMutex);
+    for (size_t i = 0; i < result.size(); ++i)
+    {
+        if (ids[i] == QR_NO_MATERIAL)
+        {
+            continue;
+        }
+        size_t match = i;
+        for (size_t prev = 0; prev < i; ++prev)
+        {
+            if (ids[prev] == ids[i])
+            {
+                match = prev;
+                break;
+            }
+        }
+        result[i] = (match < i) ? result[match] : GetMaterialTexturesUnlocked(ids[i]);
+    }
+    return result;
+}
+
 VkBuffer TextureManager::GetTalCdfBuffer() const
 {
     if (!talCdfBuffer)

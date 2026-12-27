@@ -17,9 +17,11 @@
 
 #include <qray/physics.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 namespace
@@ -578,6 +580,229 @@ void TestCollectRagdollAndChunkDebugColliders (const TestMonsterFixture &fix)
 
 } // namespace
 
+namespace qr_phys
+{
+
+struct RagdollEnvContact
+{
+	int      entnum = -1;
+	uint32_t rag_body_raw = 0u;
+	uint32_t other_body_raw = 0u;
+	float    normal_into_rag[3] {};
+	float    penetration_m = 0.0f;
+	bool     other_is_kinematic = false;
+	bool     other_is_moving = false;
+};
+
+struct ChunkRawImpact
+{
+	uint32_t body_raw = 0u;
+	float    pos_qu[3] {};
+	float    speed_m_s = 0.0f;
+};
+
+void RagdollInternal_BeginSubstepContacts ();
+void RagdollInternal_RecordEnvContact (const RagdollEnvContact &c);
+void RagdollInternal_EvaluateCrushes ();
+void ChunksInternal_BeginSubstepContacts ();
+void ChunksInternal_RecordImpact (const ChunkRawImpact &c);
+void ChunksInternal_EvaluateImpacts ();
+
+} // namespace qr_phys
+
+namespace
+{
+
+int SeqInlineSubmitJob (void (*) (void *), void *, void *)
+{
+	return 0;
+}
+
+int SeqMaxConcurrency (void *)
+{
+	return 1;
+}
+
+struct RagdollSkinSnapshot
+{
+	float                 pelvis[3] {};
+	uint32_t              skin_eval_count = 0u;
+	std::vector<QrVertex> verts;
+};
+
+std::vector<RagdollSkinSnapshot> RunMultiRagdollSkinningPass (const TestMonsterFixture &fix,
+                                                              bool forceSequential)
+{
+	constexpr int kCount = 6;
+	if (forceSequential)
+	{
+		qr_physics_config_t cfg {};
+		cfg.submit_job = &SeqInlineSubmitJob;
+		cfg.get_max_concurrency = &SeqMaxConcurrency;
+		QR_PhysicsCore_InitEx (&cfg);
+	}
+	else
+	{
+		QR_PhysicsCore_Init ();
+	}
+	BuildFloorAndWall ();
+
+	for (int i = 0; i < kCount; ++i)
+	{
+		const float x = -600.0f + static_cast<float> (i) * 240.0f;
+		qr_ragdoll_spawn_desc_t d = MakeSpawnDesc (100 + i, fix, x, 120.0f);
+		Check (QR_PhysicsCore_SpawnRagdoll (&d) == 1, "Spawn ragdoll for parallel skinning parity");
+	}
+	for (int f = 0; f < 12; ++f)
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+
+	std::vector<RagdollSkinSnapshot> out;
+	out.reserve (kCount);
+	for (int i = 0; i < kCount; ++i)
+	{
+		qr_ragdoll_render_t r {};
+		const int ok = QR_PhysicsCore_GetRagdollRender (100 + i, fix.rig, &r);
+		Check (ok == 1 && r.vertices != nullptr && r.num_vertices == fix.template_verts.size (),
+		       "Multi-ragdoll render output valid");
+		RagdollSkinSnapshot snap;
+		std::memcpy (snap.pelvis, r.pelvis_world_qu, sizeof (snap.pelvis));
+		snap.skin_eval_count = r.skin_eval_count;
+		if (r.vertices != nullptr && r.num_vertices > 0u)
+			snap.verts.assign (r.vertices, r.vertices + r.num_vertices);
+		out.push_back (std::move (snap));
+	}
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+	return out;
+}
+
+bool AreRagdollSnapshotsClose (const RagdollSkinSnapshot &a, const RagdollSkinSnapshot &b)
+{
+	if (a.skin_eval_count != b.skin_eval_count || a.verts.size () != b.verts.size ())
+		return false;
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		if (std::fabs (a.pelvis[axis] - b.pelvis[axis]) > 1e-4f)
+			return false;
+	}
+	for (size_t v = 0u; v < a.verts.size (); ++v)
+	{
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			if (std::fabs (a.verts[v].position[axis] - b.verts[v].position[axis]) > 1e-4f)
+				return false;
+		}
+	}
+	return true;
+}
+
+void TestMultiRagdollParallelSkinningParity (const TestMonsterFixture &fix)
+{
+	const auto seq = RunMultiRagdollSkinningPass (fix, true);
+	const auto par = RunMultiRagdollSkinningPass (fix, false);
+	Check (seq.size () == par.size (), "Parallel and sequential ragdoll counts match");
+
+	bool allClose = (seq.size () == par.size ());
+	for (size_t i = 0u; i < seq.size () && allClose; ++i)
+		allClose = AreRagdollSnapshotsClose (seq[i], par[i]);
+	Check (allClose, "Parallel multi-ragdoll skinning matches sequential output");
+}
+
+void RecordRingOverflowWave (uint32_t numThreads, uint32_t contactsPerThread, uint32_t impactsPerThread)
+{
+	std::atomic<uint32_t> ready {0u};
+	std::atomic<bool>     go {false};
+	std::vector<std::thread> workers;
+	workers.reserve (numThreads);
+	for (uint32_t t = 0u; t < numThreads; ++t)
+	{
+		workers.emplace_back ([&, t] () {
+			ready.fetch_add (1u, std::memory_order_release);
+			while (!go.load (std::memory_order_acquire))
+				std::this_thread::yield ();
+			for (uint32_t i = 0u; i < contactsPerThread; ++i)
+			{
+				qr_phys::RagdollEnvContact c {};
+				c.entnum = -1;
+				c.rag_body_raw = t * 1000u + i;
+				c.normal_into_rag[2] = 1.0f;
+				c.penetration_m = 0.01f;
+				qr_phys::RagdollInternal_RecordEnvContact (c);
+			}
+			for (uint32_t i = 0u; i < impactsPerThread; ++i)
+			{
+				qr_phys::ChunkRawImpact imp {};
+				imp.body_raw = 0xFFFFFFFFu;
+				imp.pos_qu[0] = static_cast<float> (t);
+				imp.speed_m_s = 2.0f + static_cast<float> (i) * 0.01f;
+				qr_phys::ChunksInternal_RecordImpact (imp);
+			}
+		});
+	}
+	while (ready.load (std::memory_order_acquire) < numThreads)
+		std::this_thread::yield ();
+	go.store (true, std::memory_order_release);
+	for (std::thread &w : workers)
+		w.join ();
+}
+
+void TestConcurrentContactAndImpactRings (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
+	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+	qr_ragdoll_spawn_desc_t rag = MakeSpawnDesc (70, fix, -64.0f, 36.0f);
+	rag.surfaces = &surf_in;
+	rag.num_surfaces = 1u;
+	Check (QR_PhysicsCore_SpawnRagdoll (&rag) == 1, "Spawn ragdoll for ring overflow test");
+
+	qr_ragdoll_spawn_desc_t chunk_desc = MakeSpawnDesc (71, fix, -128.0f, 36.0f);
+	chunk_desc.surfaces = &surf_in;
+	chunk_desc.num_surfaces = 1u;
+	chunk_desc.impulse.has_impulse = 1;
+	chunk_desc.impulse.damage = 60.0f;
+	chunk_desc.impulse.dismember_zone = QR_DISMEMBER_FULL;
+	chunk_desc.impulse.hit_pos_qu[0] = -128.0f;
+	chunk_desc.impulse.hit_pos_qu[2] = 56.0f;
+	Check (QR_PhysicsCore_SpawnDismemberedChunks (&chunk_desc) > 0, "Spawn chunks for ring overflow test");
+
+	for (int f = 0; f < 4; ++f)
+	{
+		QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, 96);
+	}
+
+	// Exceed both kMaxSubstepContacts (4096) and kMaxSubstepImpacts (2048) concurrently from 8 threads.
+	qr_phys::RagdollInternal_BeginSubstepContacts ();
+	qr_phys::ChunksInternal_BeginSubstepContacts ();
+	RecordRingOverflowWave (8u, 1024u, 512u);
+	qr_phys::RagdollInternal_EvaluateCrushes ();
+	qr_phys::ChunksInternal_EvaluateImpacts ();
+
+	qr_ragdoll_render_t r {};
+	QR_PhysicsCore_UpdateRagdollsSkinning (32);
+	Check (QR_PhysicsCore_GetRagdollRender (70, fix.rig, &r) == 1, "Ragdoll unaffected by overflow drain");
+	Check (QR_PhysicsCore_GetDynamicChunkCount () > 0u, "Chunks unaffected by overflow drain");
+
+	// Reset and run a follow-up wave to verify counters reset cleanly after evaluation.
+	qr_phys::RagdollInternal_BeginSubstepContacts ();
+	qr_phys::ChunksInternal_BeginSubstepContacts ();
+	RecordRingOverflowWave (4u, 8u, 8u);
+	qr_phys::RagdollInternal_EvaluateCrushes ();
+	qr_phys::ChunksInternal_EvaluateImpacts ();
+
+	QR_PhysicsCore_ClearDynamic ();
+	QR_PhysicsCore_Shutdown ();
+}
+
+} // namespace
+
 int main ()
 {
 	TestMonsterFixture fix = BuildTestMonster ();
@@ -589,6 +814,8 @@ int main ()
 		TestRagdollUnderwaterSlowSinking (fix);
 		TestUnderwaterChunksPreserveRotationAndDrift (fix);
 		TestCollectRagdollAndChunkDebugColliders (fix);
+		TestMultiRagdollParallelSkinningParity (fix);
+		TestConcurrentContactAndImpactRings (fix);
 		QR_Rig_Free (fix.rig);
 	}
 	if (g_failures > 0)

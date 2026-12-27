@@ -34,9 +34,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +80,8 @@ struct RagdollSlot
 	std::vector<std::vector<uint32_t>>  surf_indices_owned;
 	std::vector<float>                  ref_positions_xyz;
 	std::vector<qr_vert_skin_t>         sanitized_vert_skins;
+	std::vector<float>                  world_mats_scratch;
+	std::vector<float>                  skin_mats_scratch;
 	qr_chunk_surf_render_t              severed_cap_view {};
 	qr_cut_piece_t                      severed_body {};
 	qr_dismember_preset_t               preset_copy {};
@@ -121,9 +123,9 @@ std::unordered_map<int, int>                    g_ent_to_slot_overflow;
 bool                                            g_dismember_enabled = true;
 uint64_t                                        g_next_spawn_seq = 1u;
 JPH::CollisionGroup::GroupID                    g_next_group_id = 1u;
-std::mutex                                      g_contact_mutex;
-std::vector<RagdollEnvContact>                  g_substep_contacts;
-std::vector<RagdollEnvContact>                  g_eval_contacts_scratch;
+constexpr size_t                                   kMaxSubstepContacts = 4096u;
+std::array<RagdollEnvContact, kMaxSubstepContacts> g_substep_contacts_ring;
+std::atomic<uint32_t>                              g_substep_contact_count {0u};
 std::array<std::vector<const RagdollEnvContact *>, QR_MAX_ACTIVE_RAGDOLLS> g_slot_contacts_scratch;
 std::vector<qr_ragdoll_crush_t>                 g_crushed_queue;
 std::vector<qr_wall_pin_event_t>                g_wall_pin_events;
@@ -397,6 +399,8 @@ void RetireSlot (RagdollSlot &slot)
 	slot.has_preset = false;
 	slot.ref_positions_xyz.clear ();
 	slot.sanitized_vert_skins.clear ();
+	slot.world_mats_scratch.clear ();
+	slot.skin_mats_scratch.clear ();
 }
 
 RagdollSlot *FindSlotByEnt (int entnum)
@@ -1265,9 +1269,8 @@ void ExtractSlotWorldAndSkinMats (const RagdollSlot &slot, std::vector<float> &w
 
 void UpdateSlotSkinning (RagdollSlot &slot)
 {
-	const qr_rig_t    &rig = *slot.rig;
-	std::vector<float> world_mats, skin_mats;
-	ExtractSlotWorldAndSkinMats (slot, world_mats, skin_mats, slot.pelvis_world_qu, true);
+	const qr_rig_t &rig = *slot.rig;
+	ExtractSlotWorldAndSkinMats (slot, slot.world_mats_scratch, slot.skin_mats_scratch, slot.pelvis_world_qu, true);
 
 	std::memset (&slot.render_transform, 0, sizeof (slot.render_transform));
 	slot.render_transform.matrix[0][0] = 1.0f;
@@ -1284,14 +1287,14 @@ void UpdateSlotSkinning (RagdollSlot &slot)
 		{
 			if (slot.severed_surf_verts[s].empty ())
 				continue;
-			QR_MeshCut_EvalSurface (&slot.severed_body.surfaces[s], skin_mats.data (), rig.num_bones,
+			QR_MeshCut_EvalSurface (&slot.severed_body.surfaces[s], slot.skin_mats_scratch.data (), rig.num_bones,
 			                        nullptr, slot.severed_surf_verts[s].data ());
 			for (QrVertex &qv : slot.severed_surf_verts[s])
 				qv.cluster = cl_u;
 		}
 		if (!slot.severed_cap_verts.empty ())
 		{
-			QR_MeshCut_EvalSurface (&slot.severed_body.meat_cap, skin_mats.data (), rig.num_bones,
+			QR_MeshCut_EvalSurface (&slot.severed_body.meat_cap, slot.skin_mats_scratch.data (), rig.num_bones,
 			                        nullptr, slot.severed_cap_verts.data ());
 			for (QrVertex &qv : slot.severed_cap_verts)
 				qv.cluster = cl_u;
@@ -1302,7 +1305,7 @@ void UpdateSlotSkinning (RagdollSlot &slot)
 		const qr_vert_skin_t *skins =
 		    (slot.sanitized_vert_skins.size () == rig.num_vbo_verts) ? slot.sanitized_vert_skins.data () : rig.vert_skins;
 		for (uint32_t v = 0u; v < rig.num_vbo_verts && v < slot.skinned_verts.size (); v++)
-			SkinVertexLBS (skins[v], slot.skinned_verts[v], skin_mats, slot.cluster, slot.skinned_verts[v]);
+			SkinVertexLBS (skins[v], slot.skinned_verts[v], slot.skin_mats_scratch, slot.cluster, slot.skinned_verts[v]);
 	}
 
 	slot.skin_eval_count++;
@@ -2338,6 +2341,49 @@ bool SweepRagdollSlot (const RagdollSweepReq &req, RagdollSweepHit &out_hit)
 	return true;
 }
 
+size_t CollectDirtyRagdollSlots (std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> &out_indices)
+{
+	size_t count = 0u;
+	for (size_t s = 0u; s < g_slots.size (); s++)
+	{
+		RagdollSlot &slot = g_slots[s];
+		if (!slot.active || !slot.ragdoll)
+			continue;
+
+		const bool awake = slot.ragdoll->IsActive (true);
+		slot.sleeping = !awake;
+		if (!awake && slot.skinned_at_rest && slot.skin_eval_count > 0u)
+			continue;
+		slot.skinned_at_rest = !awake;
+		out_indices[count++] = s;
+	}
+	return count;
+}
+
+void DispatchParallelRagdollSkinning (JPH::JobSystem &js,
+                                      const std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> &dirty_indices,
+                                      size_t dirty_count)
+{
+	JPH::JobSystem::Barrier *barrier = js.CreateBarrier ();
+	if (!barrier)
+	{
+		for (size_t i = 0u; i < dirty_count; i++)
+			UpdateSlotSkinning (g_slots[dirty_indices[i]]);
+		return;
+	}
+
+	std::array<JPH::JobSystem::JobHandle, QR_MAX_ACTIVE_RAGDOLLS> handles {};
+	for (size_t i = 0u; i < dirty_count; i++)
+	{
+		RagdollSlot *slot = &g_slots[dirty_indices[i]];
+		handles[i] = js.CreateJob ("RagdollSkinLBS", JPH::Color::sCyan,
+		                           [slot] () { UpdateSlotSkinning (*slot); });
+	}
+	barrier->AddJobs (handles.data (), static_cast<JPH::uint> (dirty_count));
+	js.WaitForJobs (barrier);
+	js.DestroyBarrier (barrier);
+}
+
 } // namespace
 
 void RagdollInternal_AdvanceAges (float dt)
@@ -2380,11 +2426,7 @@ void RagdollInternal_ClearAll ()
 	}
 	g_ent_to_slot.fill (-1);
 	g_ent_to_slot_overflow.clear ();
-	{
-		std::lock_guard<std::mutex> lock (g_contact_mutex);
-		g_substep_contacts.clear ();
-	}
-	g_eval_contacts_scratch.clear ();
+	g_substep_contact_count.store (0u, std::memory_order_release);
 	for (auto &bucket : g_slot_contacts_scratch)
 		bucket.clear ();
 	g_crushed_queue.clear ();
@@ -2471,14 +2513,17 @@ void RagdollInternal_PostStepWallPins ()
 
 void RagdollInternal_BeginSubstepContacts ()
 {
-	std::lock_guard<std::mutex> lock (g_contact_mutex);
-	g_substep_contacts.clear ();
+	g_substep_contact_count.store (0u, std::memory_order_release);
 }
 
 void RagdollInternal_RecordEnvContact (const RagdollEnvContact &c)
 {
-	std::lock_guard<std::mutex> lock (g_contact_mutex);
-	g_substep_contacts.push_back (c);
+	constexpr uint32_t kCap = static_cast<uint32_t> (kMaxSubstepContacts);
+	if (g_substep_contact_count.load (std::memory_order_relaxed) >= kCap)
+		return;
+	const uint32_t idx = g_substep_contact_count.fetch_add (1u, std::memory_order_relaxed);
+	if (idx < kCap)
+		g_substep_contacts_ring[idx] = c;
 }
 
 bool IsSlotEligibleForCrushEval (const RagdollSlot &slot)
@@ -2530,16 +2575,15 @@ void RagdollInternal_EvaluateCrushes ()
 	if (!w.initialized || !w.physics_system)
 		return;
 
-	{
-		std::lock_guard<std::mutex> lock (g_contact_mutex);
-		g_eval_contacts_scratch.swap (g_substep_contacts);
-	}
+	const uint32_t raw_count = g_substep_contact_count.exchange (0u, std::memory_order_acq_rel);
+	const uint32_t count = std::min (raw_count, static_cast<uint32_t> (kMaxSubstepContacts));
 
 	for (auto &bucket : g_slot_contacts_scratch)
 		bucket.clear ();
-	for (const RagdollEnvContact &c : g_eval_contacts_scratch)
+	for (uint32_t i = 0u; i < count; i++)
 	{
-		const int slot_idx = FindSlotIdxByEnt (c.entnum);
+		const RagdollEnvContact &c = g_substep_contacts_ring[i];
+		const int                slot_idx = FindSlotIdxByEnt (c.entnum);
 		if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
 			continue;
 		const RagdollSlot &slot = g_slots[static_cast<size_t> (slot_idx)];
@@ -2551,7 +2595,6 @@ void RagdollInternal_EvaluateCrushes ()
 	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
 	for (size_t s = 0u; s < g_slots.size (); s++)
 		EvaluateSingleSlotCrush (g_slots[s], g_slot_contacts_scratch[s], bi);
-	g_eval_contacts_scratch.clear ();
 }
 
 void RagdollInternal_ApplyLiquidForces (float dt)
@@ -3311,19 +3354,18 @@ void QR_PhysicsCore_UpdateRagdollsSkinning (int max_active_limit)
 	const uint32_t limit = static_cast<uint32_t> (std::clamp (max_active_limit, 1, QR_MAX_ACTIVE_RAGDOLLS));
 	EnforceActiveRagdollLimit (limit);
 
-	for (auto &slot : g_slots)
+	std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> dirty_indices {};
+	const size_t                               dirty_count = CollectDirtyRagdollSlots (dirty_indices);
+	if (dirty_count == 0u)
+		return;
+
+	if (dirty_count >= 2u && w.job_system != nullptr && w.job_system->GetMaxConcurrency () > 1)
 	{
-		if (!slot.active || !slot.ragdoll)
-			continue;
-
-		const bool awake = slot.ragdoll->IsActive (true);
-		slot.sleeping = !awake;
-		if (!awake && slot.skinned_at_rest && slot.skin_eval_count > 0u)
-			continue;
-
-		UpdateSlotSkinning (slot);
-		slot.skinned_at_rest = !awake;
+		DispatchParallelRagdollSkinning (*w.job_system, dirty_indices, dirty_count);
+		return;
 	}
+	for (size_t i = 0u; i < dirty_count; i++)
+		UpdateSlotSkinning (g_slots[dirty_indices[i]]);
 }
 
 void QR_PhysicsCore_SetDismemberEnabled (int enabled)

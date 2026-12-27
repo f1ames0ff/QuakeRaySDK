@@ -26,7 +26,6 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -131,10 +130,9 @@ std::vector<uint32_t>                       g_frozen_oversized;
 std::vector<uint32_t>                       g_frozen_visit_stamp;
 uint32_t                                    g_frozen_visit_gen = 1u;
 std::vector<uint32_t>                       g_frozen_query_scratch;
-std::vector<ChunkRawImpact>                 g_eval_impacts_scratch;
-std::atomic<bool>                           g_has_substep_impacts {false};
-std::mutex                                  g_impact_mutex;
-std::vector<ChunkRawImpact>                 g_substep_impacts;
+constexpr size_t                               kMaxSubstepImpacts = 2048u;
+std::array<ChunkRawImpact, kMaxSubstepImpacts> g_substep_impacts_ring;
+std::atomic<uint32_t>                          g_substep_impact_count {0u};
 std::deque<qr_chunk_impact_t>               g_impact_queue;
 uint64_t                                    g_chunk_seq = 1u;
 uint32_t                                    g_frozen_seq = 1u;
@@ -894,11 +892,14 @@ bool RunFrozenWakePass (const std::vector<JPH::AABox> &frontier, JPH::BodyInterf
 	return true;
 }
 
-const ChunkRawImpact *FindBestChunkImpact (const std::vector<ChunkRawImpact> &raw, uint32_t body_raw)
+const ChunkRawImpact *FindBestChunkImpact (const ChunkRawImpact *raw, uint32_t count, uint32_t body_raw)
 {
+	if (!raw)
+		return nullptr;
 	const ChunkRawImpact *best = nullptr;
-	for (const ChunkRawImpact &ev : raw)
+	for (uint32_t i = 0u; i < count; i++)
 	{
+		const ChunkRawImpact &ev = raw[i];
 		if (ev.body_raw == body_raw && ev.speed_m_s >= 1.35f && (!best || ev.speed_m_s > best->speed_m_s))
 			best = &ev;
 	}
@@ -1015,12 +1016,7 @@ void ChunksInternal_ClearAll ()
 	g_frozen_visit_gen = 1u;
 	if (had_promoted)
 		BumpFrozenStaticMutGen ();
-	{
-		std::lock_guard<std::mutex> lock (g_impact_mutex);
-		g_substep_impacts.clear ();
-		g_has_substep_impacts.store (false, std::memory_order_release);
-	}
-	g_eval_impacts_scratch.clear ();
+	g_substep_impact_count.store (0u, std::memory_order_release);
 	g_impact_queue.clear ();
 	g_chunk_seq = 1u;
 	g_frozen_seq = 1u;
@@ -1050,33 +1046,26 @@ void ChunksInternal_WakeInBox (const JPH::AABox &box, uint64_t wake_gen)
 
 void ChunksInternal_BeginSubstepContacts ()
 {
-	std::lock_guard<std::mutex> lock (g_impact_mutex);
-	g_substep_impacts.clear ();
-	g_has_substep_impacts.store (false, std::memory_order_release);
+	g_substep_impact_count.store (0u, std::memory_order_release);
 }
 
 void ChunksInternal_RecordImpact (const ChunkRawImpact &c)
 {
-	std::lock_guard<std::mutex> lock (g_impact_mutex);
-	g_substep_impacts.push_back (c);
-	g_has_substep_impacts.store (true, std::memory_order_release);
+	constexpr uint32_t kCap = static_cast<uint32_t> (kMaxSubstepImpacts);
+	if (g_substep_impact_count.load (std::memory_order_relaxed) >= kCap)
+		return;
+	const uint32_t idx = g_substep_impact_count.fetch_add (1u, std::memory_order_relaxed);
+	if (idx < kCap)
+		g_substep_impacts_ring[idx] = c;
 }
 
 void ChunksInternal_EvaluateImpacts ()
 {
-	if (!g_has_substep_impacts.load (std::memory_order_acquire))
+	if (g_substep_impact_count.load (std::memory_order_acquire) == 0u)
 		return;
 
-	{
-		std::lock_guard<std::mutex> lock (g_impact_mutex);
-		if (g_substep_impacts.empty ())
-		{
-			g_has_substep_impacts.store (false, std::memory_order_release);
-			return;
-		}
-		g_eval_impacts_scratch.swap (g_substep_impacts);
-		g_has_substep_impacts.store (false, std::memory_order_release);
-	}
+	const uint32_t raw_count = g_substep_impact_count.exchange (0u, std::memory_order_acq_rel);
+	const uint32_t count = std::min (raw_count, static_cast<uint32_t> (kMaxSubstepImpacts));
 
 	for (ChunkSlot &s : g_chunks)
 	{
@@ -1085,7 +1074,7 @@ void ChunksInternal_EvaluateImpacts ()
 			continue;
 
 		const ChunkRawImpact *best =
-		    FindBestChunkImpact (g_eval_impacts_scratch, s.body_id.GetIndexAndSequenceNumber ());
+		    FindBestChunkImpact (g_substep_impacts_ring.data (), count, s.body_id.GetIndexAndSequenceNumber ());
 		if (!best)
 			continue;
 
@@ -1104,7 +1093,6 @@ void ChunksInternal_EvaluateImpacts ()
 		s.last_impact_sound_age = s.age_sec;
 		s.impact_sound_count++;
 	}
-	g_eval_impacts_scratch.clear ();
 }
 
 void ChunksInternal_ApplyLiquidForces (float dt)

@@ -1715,8 +1715,7 @@ void ClearPreviewEmissionIfUnmasked(const EditorMaterialBakes &previewBakes,
 
 void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
                                 const EditorPreviewModelSection &sec,
-                                const PreviewSectionState &state, std::vector<QrVertex> &verts,
-                                std::vector<QrVertex> &meterVertices)
+                                const PreviewSectionState &state, std::vector<QrVertex> &verts)
 {
     const PreviewSectionUploadPose &pose = *ctx.pose;
     const bool isEnvBase =
@@ -1745,7 +1744,7 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
         upload.defaultEmission = 0.0f;
     }
     ApplyPreviewPoseTransform(pose.rotation, pose.scale, pose.worldCenter, upload);
-    EditorMetersGeometry(upload, meterVertices);
+    EditorMetersGeometryTransformOnly(upload);
     qrUploadGeometry(ctx.instance, &upload);
 
     if (!state.hasEnabledUnderlay || ctx.cutoutBackingMaterial == QR_NO_MATERIAL)
@@ -1772,7 +1771,7 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     backingUpload.defaultRoughness = 0.9f;
     backingUpload.geomMaterial.layerMaterials[0] = ctx.cutoutBackingMaterial;
     ApplyPreviewPoseTransform(pose.rotation, pose.scale, pose.worldCenter, backingUpload);
-    EditorMetersGeometry(backingUpload, meterVertices);
+    EditorMetersGeometryTransformOnly(backingUpload);
     qrUploadGeometry(ctx.instance, &backingUpload);
 }
 
@@ -1884,7 +1883,7 @@ void UploadPreviewSectionOverlays(const PreviewSectionUploadContext &ctx,
 
 void UploadOnePreviewModelSection(const PreviewSectionUploadContext &ctx, size_t secIndex,
                                   const EditorPreviewModelSection &sec,
-                                  std::vector<QrVertex> &verts, std::vector<QrVertex> &meterVertices)
+                                  std::vector<QrVertex> &verts)
 {
     if (sec.vertices.empty() || sec.indices.empty())
     {
@@ -1931,7 +1930,7 @@ void UploadOnePreviewModelSection(const PreviewSectionUploadContext &ctx, size_t
 
     if ((!sec.isNonTracedOverlay || state.promoteOverlayToTraced) && !state.baseStageDisabled)
     {
-        UploadPreviewTracedSection(ctx, sec, state, verts, meterVertices);
+        UploadPreviewTracedSection(ctx, sec, state, verts);
     }
     UploadPreviewSectionOverlays(ctx, sec, state, verts);
 }
@@ -1940,10 +1939,9 @@ void UploadPreviewModelSections(const PreviewSectionUploadContext &ctx,
                                 const EditorPreviewModelFrame &frame)
 {
     std::vector<QrVertex> verts;
-    std::vector<QrVertex> meterVertices;
     for (size_t s = 0; s < frame.sections.size(); s++)
     {
-        UploadOnePreviewModelSection(ctx, s, frame.sections[s], verts, meterVertices);
+        UploadOnePreviewModelSection(ctx, s, frame.sections[s], verts);
     }
 }
 
@@ -2032,7 +2030,6 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         return;
     }
     std::vector<QrVertex> verts;
-    std::vector<QrVertex> meterVertices;
 
     if (m_previewModel.hasMultiSections && !frame.sections.empty())
     {
@@ -2105,7 +2102,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, params, upload);
     ApplyPreviewPoseTransform(rotation, scale, worldCenter, upload);
 
-    EditorMetersGeometry(upload, meterVertices);
+    EditorMetersGeometryTransformOnly(upload);
     const QrResult result = qrUploadGeometry(m_instance, &upload);
     m_previewMaterialBakes.EndPass(m_instance);
 
