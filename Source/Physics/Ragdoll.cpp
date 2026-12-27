@@ -2481,6 +2481,49 @@ void RagdollInternal_RecordEnvContact (const RagdollEnvContact &c)
 	g_substep_contacts.push_back (c);
 }
 
+bool IsSlotEligibleForCrushEval (const RagdollSlot &slot)
+{
+	return slot.active && slot.ragdoll && !slot.sleeping &&
+	       slot.wall_pin_state != RagdollSlot::WallPinState::Pinned;
+}
+
+void EvaluateSingleSlotCrush (RagdollSlot &slot, std::vector<const RagdollEnvContact *> &contacts,
+                              const JPH::BodyInterface &bi)
+{
+	if (!IsSlotEligibleForCrushEval (slot))
+		return;
+
+	const int delta = EvaluateSlotCrushDelta (slot, contacts, bi);
+	if (delta > 0)
+		slot.crush_ticks += delta;
+	else if (slot.crush_ticks > 0)
+		slot.crush_ticks--;
+
+	if (slot.crush_ticks < 3)
+		return;
+
+	const JPH::RVec3   p = bi.GetPosition (slot.ragdoll->GetBodyID (0));
+	qr_ragdoll_crush_t crush {};
+	crush.entnum = slot.entnum;
+	crush.pos_qu[0] = static_cast<float> (p.GetX ()) * UnitsPerMeter ();
+	crush.pos_qu[1] = static_cast<float> (p.GetY ()) * UnitsPerMeter ();
+	crush.pos_qu[2] = static_cast<float> (p.GetZ ()) * UnitsPerMeter ();
+	crush.chunks_spawned = 0;
+	if (g_dismember_enabled && !slot.surf_slices.empty ())
+	{
+		qr_ragdoll_impulse_t imp {};
+		imp.has_impulse = 1;
+		imp.is_explosion = 1;
+		imp.damage = 70.0f;
+		imp.hit_pos_qu[0] = crush.pos_qu[0];
+		imp.hit_pos_qu[1] = crush.pos_qu[1];
+		imp.hit_pos_qu[2] = crush.pos_qu[2] - 8.0f;
+		crush.chunks_spawned = DismemberActiveSlotToChunks (slot, imp, 0.85f);
+	}
+	g_crushed_queue.push_back (crush);
+	RetireSlot (slot);
+}
+
 void RagdollInternal_EvaluateCrushes ()
 {
 	PhysicsWorldState &w = GetWorldState ();
@@ -2500,50 +2543,14 @@ void RagdollInternal_EvaluateCrushes ()
 		if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
 			continue;
 		const RagdollSlot &slot = g_slots[static_cast<size_t> (slot_idx)];
-		if (!slot.active || !slot.ragdoll || slot.sleeping ||
-		    slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
+		if (!IsSlotEligibleForCrushEval (slot))
 			continue;
 		g_slot_contacts_scratch[static_cast<size_t> (slot_idx)].push_back (&c);
 	}
 
 	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
 	for (size_t s = 0u; s < g_slots.size (); s++)
-	{
-		RagdollSlot &slot = g_slots[s];
-		if (!slot.active || !slot.ragdoll || slot.sleeping ||
-		    slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
-			continue;
-
-		const int delta = EvaluateSlotCrushDelta (slot, g_slot_contacts_scratch[s], bi);
-		if (delta > 0)
-			slot.crush_ticks += delta;
-		else if (slot.crush_ticks > 0)
-			slot.crush_ticks--;
-
-		if (slot.crush_ticks >= 3)
-		{
-			const JPH::RVec3 p = bi.GetPosition (slot.ragdoll->GetBodyID (0));
-			qr_ragdoll_crush_t crush {};
-			crush.entnum = slot.entnum;
-			crush.pos_qu[0] = static_cast<float> (p.GetX ()) * UnitsPerMeter ();
-			crush.pos_qu[1] = static_cast<float> (p.GetY ()) * UnitsPerMeter ();
-			crush.pos_qu[2] = static_cast<float> (p.GetZ ()) * UnitsPerMeter ();
-			crush.chunks_spawned = 0;
-			if (g_dismember_enabled && !slot.surf_slices.empty ())
-			{
-				qr_ragdoll_impulse_t imp {};
-				imp.has_impulse = 1;
-				imp.is_explosion = 1;
-				imp.damage = 70.0f;
-				imp.hit_pos_qu[0] = crush.pos_qu[0];
-				imp.hit_pos_qu[1] = crush.pos_qu[1];
-				imp.hit_pos_qu[2] = crush.pos_qu[2] - 8.0f;
-				crush.chunks_spawned = DismemberActiveSlotToChunks (slot, imp, 0.85f);
-			}
-			g_crushed_queue.push_back (crush);
-			RetireSlot (slot);
-		}
-	}
+		EvaluateSingleSlotCrush (g_slots[s], g_slot_contacts_scratch[s], bi);
 	g_eval_contacts_scratch.clear ();
 }
 

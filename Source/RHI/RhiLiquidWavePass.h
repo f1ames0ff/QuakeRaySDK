@@ -162,6 +162,8 @@ private:
     bool LoadShaders();
     bool CreateLayouts();
     bool CreatePlaceholderResources();
+    bool CreatePlaceholderBuffers();
+    bool CreatePlaceholderPerFrameResources();
     bool CreateResources();
     bool EnsureFullResourcesAllocated();
     bool CreatePerFrameResources();
@@ -181,6 +183,15 @@ private:
                                     uint32_t slot,
                                     const UpdateInputs &inputs,
                                     const AllocSimParams &ap);
+    bool EnsureReadyForUpdate(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
+    bool PrepareWaveImpulsesForUpdate(nvrhi::ICommandList *pCommandList,
+                                      const UpdateInputs &inputs,
+                                      bool clearedOrRebuilt,
+                                      uint32_t &outCpuImpulseCount);
+    AllocSimParams BuildWaveAllocSimParams(const UpdateInputs &inputs, uint32_t cpuImpulseCount);
+    void DispatchWaveStep(nvrhi::ICommandList *pCommandList,
+                          const UpdateInputs &inputs,
+                          uint32_t cpuImpulseCount);
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;

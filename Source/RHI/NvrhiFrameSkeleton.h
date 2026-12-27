@@ -942,6 +942,20 @@ private:
     // staging buffers (the UI is rewritten every frame, and the engine's device copy is recorded on
     // the legacy command buffer, submitted after this list), wrapped once per slot and re-wrapped
     // through the frame context if a handle ever changes. The handle arrays are the wrap keys.
+    bool ValidateCoreDependencies();
+    void CopyRasterGeometryAndBindSky(nvrhi::ICommandList *commandList,
+                                      uint32_t frameIndex,
+                                      const SkyFrameInputs &sky);
+    void EnsureWorldUniformBuffer(const SkyFrameInputs &sky);
+    void RecordSetupAccelStructs(nvrhi::ICommandList *commandList,
+                                 uint32_t frameIndex,
+                                 const SkyFrameInputs &sky,
+                                 bool tracedFrame);
+    void RecordTracedPrimaryPass(nvrhi::ICommandList *commandList,
+                                 uint32_t frameIndex,
+                                 const SkyFrameInputs &sky,
+                                 const ShGlobalUniform *uniform,
+                                 const RhiRtPrimaryPass::VertexData &passVertexData);
     bool PrepareAndCopyRasterGeometry(
         nvrhi::ICommandList *commandList, uint32_t frameIndex, const SkyFrameInputs &sky);
 

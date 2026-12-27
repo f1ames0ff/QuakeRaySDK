@@ -67,23 +67,66 @@ void AppendWallY(std::vector<std::array<float, 9>> &tris,
     AppendQuadTris(tris, p0, p1, p2, p3);
 }
 
-qray::VisibilityChunkInputGeom MakeGeom(uint32_t idx,
-                                        float minX, float minY, float minZ,
-                                        float maxX, float maxY, float maxZ,
-                                        uint32_t cluster = 0u)
+struct Box3
+{
+    float minB[3];
+    float maxB[3];
+};
+
+qray::VisibilityChunkInputGeom MakeGeom(uint32_t idx, const Box3 &box, uint32_t cluster = 0u)
 {
     qray::VisibilityChunkInputGeom g = {};
     g.filter = 1u;
     g.localIndex = idx;
-    g.aabbMin[0] = minX;
-    g.aabbMin[1] = minY;
-    g.aabbMin[2] = minZ;
-    g.aabbMax[0] = maxX;
-    g.aabbMax[1] = maxY;
-    g.aabbMax[2] = maxZ;
+    g.aabbMin[0] = box.minB[0];
+    g.aabbMin[1] = box.minB[1];
+    g.aabbMin[2] = box.minB[2];
+    g.aabbMax[0] = box.maxB[0];
+    g.aabbMax[1] = box.maxB[1];
+    g.aabbMax[2] = box.maxB[2];
     g.primaryCluster = cluster;
     g.isOpaqueOccluder = true;
     return g;
+}
+
+bool CheckMaskSetBits(const qray::VisibilityMask512 &a)
+{
+    if (!Check(a.Any() && a.PopCount() == 5u, "mask Any/PopCount failed"))
+    {
+        return false;
+    }
+    if (!Check(a.Test(0u) && a.Test(63u) && a.Test(64u), "mask low Test failed"))
+    {
+        return false;
+    }
+    return Check(a.Test(300u) && a.Test(511u) && !a.Test(512u) && !a.Test(999u),
+                 "mask high/oob Test failed");
+}
+
+bool CheckMaskRoundTripAndCombine(const qray::VisibilityMask512 &a, const qray::VisibilityMask512 &b)
+{
+    uint32_t words[qray::kVisibilityChunkMaskWords] = {};
+    a.ToUint32Words(words);
+    qray::VisibilityMask512 roundTrip;
+    roundTrip.FromUint32Words(words);
+    bool bitsOk = (roundTrip.PopCount() == 5u);
+    for (uint32_t bit : { 0u, 63u, 64u, 300u, 511u })
+    {
+        bitsOk = bitsOk && roundTrip.Test(bit);
+    }
+    if (!Check(bitsOk, "mask uint32[16] round-trip failed"))
+    {
+        return false;
+    }
+    roundTrip.AndWith(b);
+    if (!Check(roundTrip.PopCount() == 1u && roundTrip.Test(64u), "mask AndWith failed"))
+    {
+        return false;
+    }
+    roundTrip.OrWith(b);
+    roundTrip.Clear(64u);
+    return Check(roundTrip.PopCount() == 1u && roundTrip.Test(128u) && !roundTrip.Test(64u),
+                 "mask OrWith/Clear failed");
 }
 
 bool TestMask512Operations()
@@ -102,10 +145,7 @@ bool TestMask512Operations()
     a.Set(511u);
     a.Set(512u);
     a.Set(999u);
-    if (!Check(a.Any() && a.PopCount() == 5u &&
-                   a.Test(0u) && a.Test(63u) && a.Test(64u) && a.Test(300u) && a.Test(511u) &&
-                   !a.Test(512u) && !a.Test(999u),
-               "mask set/test/popcount failed"))
+    if (!CheckMaskSetBits(a))
     {
         return false;
     }
@@ -116,29 +156,7 @@ bool TestMask512Operations()
     {
         return false;
     }
-
-    uint32_t words[qray::kVisibilityChunkMaskWords] = {};
-    a.ToUint32Words(words);
-    qray::VisibilityMask512 roundTrip;
-    roundTrip.FromUint32Words(words);
-    if (!Check(roundTrip.PopCount() == 5u &&
-                   roundTrip.Test(0u) && roundTrip.Test(63u) &&
-                   roundTrip.Test(64u) && roundTrip.Test(300u) && roundTrip.Test(511u),
-               "mask uint32[16] round-trip failed"))
-    {
-        return false;
-    }
-
-    roundTrip.AndWith(b);
-    if (!Check(roundTrip.PopCount() == 1u && roundTrip.Test(64u), "mask AndWith failed"))
-    {
-        return false;
-    }
-
-    roundTrip.OrWith(b);
-    roundTrip.Clear(64u);
-    return Check(roundTrip.PopCount() == 1u && roundTrip.Test(128u) && !roundTrip.Test(64u),
-                 "mask OrWith/Clear failed");
+    return CheckMaskRoundTripAndCombine(a, b);
 }
 
 qray::FrustumPlanes BuildCameraFrustum(const float pos[3], float pitch, float yaw,
@@ -154,20 +172,10 @@ qray::FrustumPlanes BuildCameraFrustum(const float pos[3], float pitch, float ya
     return qray::FrustumPlanes::ExtractFrustumPlanes(vp);
 }
 
-bool TestFrustumPlanesVulkan()
+bool CheckFrustumAabbs(const qray::FrustumPlanes &frustum)
 {
-    const float origin[3] = { 0.0f, 0.0f, 0.0f };
-    const qray::FrustumPlanes frustum =
-        BuildCameraFrustum(origin, 0.0f, 0.0f, 16.0f / 9.0f, kPi * 0.5f, 0.5f, 50.0f);
-    if (!Check(frustum.valid, "valid Vulkan frustum rejected"))
-    {
-        return false;
-    }
-
     const float insideMin[3] = { -1.0f, -1.0f, -11.0f };
     const float insideMax[3] = { 1.0f, 1.0f, -9.0f };
-    const float insideCenter[3] = { 0.0f, 0.0f, -10.0f };
-
     const float behindMin[3] = { -1.0f, -1.0f, 1.0f };
     const float behindMax[3] = { 1.0f, 1.0f, 3.0f };
     const float farOutMin[3] = { -1.0f, -1.0f, -60.0f };
@@ -182,26 +190,31 @@ bool TestFrustumPlanesVulkan()
     const float topOutMax[3] = { 1.0f, 20.0f, -9.0f };
     const float straddleFarMin[3] = { -1.0f, -1.0f, -55.0f };
     const float straddleFarMax[3] = { 1.0f, 1.0f, -45.0f };
+
+    return Check(frustum.IntersectsAabb(insideMin, insideMax), "inside AABB culled") &&
+           Check(!frustum.IntersectsAabb(behindMin, behindMax), "near/behind AABB not culled") &&
+           Check(!frustum.IntersectsAabb(farOutMin, farOutMax), "far AABB not culled") &&
+           Check(!frustum.IntersectsAabb(leftOutMin, leftOutMax), "left AABB not culled") &&
+           Check(!frustum.IntersectsAabb(rightOutMin, rightOutMax), "right AABB not culled") &&
+           Check(!frustum.IntersectsAabb(bottomOutMin, bottomOutMax), "bottom AABB not culled") &&
+           Check(!frustum.IntersectsAabb(topOutMin, topOutMax), "top AABB not culled") &&
+           Check(frustum.IntersectsAabb(straddleFarMin, straddleFarMax), "straddling far AABB culled");
+}
+
+bool CheckFrustumSpheres(const qray::FrustumPlanes &frustum)
+{
+    const float insideCenter[3] = { 0.0f, 0.0f, -10.0f };
     const float straddleLeftCenter[3] = { -18.5f, 0.0f, -10.0f };
-
-    const bool aabbsOk =
-        Check(frustum.IntersectsAabb(insideMin, insideMax), "inside AABB culled") &&
-        Check(!frustum.IntersectsAabb(behindMin, behindMax), "near/behind AABB not culled") &&
-        Check(!frustum.IntersectsAabb(farOutMin, farOutMax), "far AABB not culled") &&
-        Check(!frustum.IntersectsAabb(leftOutMin, leftOutMax), "left AABB not culled") &&
-        Check(!frustum.IntersectsAabb(rightOutMin, rightOutMax), "right AABB not culled") &&
-        Check(!frustum.IntersectsAabb(bottomOutMin, bottomOutMax), "bottom AABB not culled") &&
-        Check(!frustum.IntersectsAabb(topOutMin, topOutMax), "top AABB not culled") &&
-        Check(frustum.IntersectsAabb(straddleFarMin, straddleFarMax), "straddling far AABB culled");
-
     const float farSphere[3] = { 0.0f, 0.0f, -52.0f };
     const float nearSphere[3] = { 0.0f, 0.0f, 0.2f };
-    const bool spheresOk =
-        Check(frustum.IntersectsSphere(insideCenter, 1.0f), "inside sphere culled") &&
-        Check(!frustum.IntersectsSphere(farSphere, 1.0f), "far sphere not culled") &&
-        Check(!frustum.IntersectsSphere(nearSphere, 0.5f), "near sphere not culled") &&
-        Check(frustum.IntersectsSphere(straddleLeftCenter, 2.0f), "straddling sphere culled");
+    return Check(frustum.IntersectsSphere(insideCenter, 1.0f), "inside sphere culled") &&
+           Check(!frustum.IntersectsSphere(farSphere, 1.0f), "far sphere not culled") &&
+           Check(!frustum.IntersectsSphere(nearSphere, 0.5f), "near sphere not culled") &&
+           Check(frustum.IntersectsSphere(straddleLeftCenter, 2.0f), "straddling sphere culled");
+}
 
+bool CheckFrustumRotationAndInvalid()
+{
     // Verify rotated camera looking down +X (yaw = -pi/2 in Matrix::GetViewMatrix).
     const float rotPos[3] = { 0.0f, 0.0f, 0.0f };
     const qray::FrustumPlanes rotFrustum =
@@ -214,6 +227,9 @@ bool TestFrustumPlanesVulkan()
                   !rotFrustum.IntersectsSphere(minusX, 1.0f),
               "rotated Vulkan frustum orientation failed");
 
+    const float behindMin[3] = { -1.0f, -1.0f, 1.0f };
+    const float behindMax[3] = { 1.0f, 1.0f, 3.0f };
+    const float farSphere[3] = { 0.0f, 0.0f, -52.0f };
     const float zeroMat[16] = {};
     const qray::FrustumPlanes invalid = qray::FrustumPlanes::ExtractFrustumPlanes(zeroMat);
     const bool invalidOk =
@@ -221,8 +237,19 @@ bool TestFrustumPlanesVulkan()
                   invalid.IntersectsAabb(behindMin, behindMax) &&
                   invalid.IntersectsSphere(farSphere, 1.0f),
               "invalid frustum must be conservative");
+    return rotOk && invalidOk;
+}
 
-    return aabbsOk && spheresOk && rotOk && invalidOk;
+bool TestFrustumPlanesVulkan()
+{
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    const qray::FrustumPlanes frustum =
+        BuildCameraFrustum(origin, 0.0f, 0.0f, 16.0f / 9.0f, kPi * 0.5f, 0.5f, 50.0f);
+    if (!Check(frustum.valid, "valid Vulkan frustum rejected"))
+    {
+        return false;
+    }
+    return CheckFrustumAabbs(frustum) && CheckFrustumSpheres(frustum) && CheckFrustumRotationAndInvalid();
 }
 
 bool TestThresholds()
@@ -231,9 +258,9 @@ bool TestThresholds()
     std::vector<uint32_t> chunkIds;
 
     std::vector<qray::VisibilityChunkInputGeom> tooFew = {
-        MakeGeom(0u, 0.0f, 0.0f, 0.0f, 10.0f, 4.0f, 4.0f),
-        MakeGeom(1u, 10.0f, 0.0f, 0.0f, 20.0f, 4.0f, 4.0f),
-        MakeGeom(2u, 20.0f, 0.0f, 0.0f, 30.0f, 4.0f, 4.0f),
+        MakeGeom(0u, { { 0.0f, 0.0f, 0.0f }, { 10.0f, 4.0f, 4.0f } }),
+        MakeGeom(1u, { { 10.0f, 0.0f, 0.0f }, { 20.0f, 4.0f, 4.0f } }),
+        MakeGeom(2u, { { 20.0f, 0.0f, 0.0f }, { 30.0f, 4.0f, 4.0f } }),
     };
     graph.Build(1u, tooFew, {}, chunkIds);
     if (!Check(!graph.IsCullingActive() && graph.GetChunkCount() == 0u && chunkIds.size() == 3u,
@@ -243,10 +270,10 @@ bool TestThresholds()
     }
 
     std::vector<qray::VisibilityChunkInputGeom> tooSmall = {
-        MakeGeom(0u, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f),
-        MakeGeom(1u, 1.0f, 0.0f, 0.0f, 2.0f, 1.0f, 1.0f),
-        MakeGeom(2u, 2.0f, 0.0f, 0.0f, 3.0f, 1.0f, 1.0f),
-        MakeGeom(3u, 2.5f, 0.0f, 0.0f, 3.5f, 1.0f, 1.0f),
+        MakeGeom(0u, { { 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 1.0f } }),
+        MakeGeom(1u, { { 1.0f, 0.0f, 0.0f }, { 2.0f, 1.0f, 1.0f } }),
+        MakeGeom(2u, { { 2.0f, 0.0f, 0.0f }, { 3.0f, 1.0f, 1.0f } }),
+        MakeGeom(3u, { { 2.5f, 0.0f, 0.0f }, { 3.5f, 1.0f, 1.0f } }),
     };
     graph.Build(2u, tooSmall, {}, chunkIds);
     return Check(!graph.IsCullingActive() && graph.GetChunkCount() == 0u,
@@ -271,13 +298,13 @@ FourRoomSetup BuildFourRooms(bool clustered, bool zeroThicknessWallC)
     const float wallCY = zeroThicknessWallC ? 6.0f : 6.1f;
 
     // Room A: [0,6]x[0,6]x[0,4]
-    s.geoms.push_back(MakeGeom(0u, 0.0f, 0.0f, 0.0f, 6.0f, 6.0f, 4.0f, cA));
+    s.geoms.push_back(MakeGeom(0u, { { 0.0f, 0.0f, 0.0f }, { 6.0f, 6.0f, 4.0f } }, cA));
     // Room B behind doorway gap at x = 6.1 (room sits at [12,18] to test > 4 m hysteresis).
-    s.geoms.push_back(MakeGeom(1u, 12.0f, 0.0f, 0.0f, 18.0f, 6.0f, 4.0f, cB));
+    s.geoms.push_back(MakeGeom(1u, { { 12.0f, 0.0f, 0.0f }, { 18.0f, 6.0f, 4.0f } }, cB));
     // Room C behind solid static wall along Y.
-    s.geoms.push_back(MakeGeom(2u, 0.0f, cMinY, 0.0f, 6.0f, cMaxY, 4.0f, cC));
+    s.geoms.push_back(MakeGeom(2u, { { 0.0f, cMinY, 0.0f }, { 6.0f, cMaxY, 4.0f } }, cC));
     // Room D down open corridor along -X.
-    s.geoms.push_back(MakeGeom(3u, -12.0f, 0.0f, 0.0f, -6.0f, 6.0f, 4.0f, cD));
+    s.geoms.push_back(MakeGeom(3u, { { -12.0f, 0.0f, 0.0f }, { -6.0f, 6.0f, 4.0f } }, cD));
 
     // Doorway wall between A and B at x = 6.1: gap y in [2.0, 4.0], z in [0.0, 2.5].
     AppendWallX(s.occluders, 6.1f, -1.0f, 2.0f, -0.5f, 4.5f);
@@ -286,6 +313,30 @@ FourRoomSetup BuildFourRooms(bool clustered, bool zeroThicknessWallC)
     // Solid static wall between A and C (no gaps; extends to cover B's side too so no diagonal leak).
     AppendWallY(s.occluders, wallCY, -13.0f, 19.0f, -1.0f, 5.0f);
     return s;
+}
+
+bool AreFourChunksDistinct(const std::vector<uint32_t> &chunkIds)
+{
+    const uint32_t a = chunkIds[0];
+    const uint32_t b = chunkIds[1];
+    const uint32_t c = chunkIds[2];
+    const uint32_t d = chunkIds[3];
+    return a != b && a != c && a != d && b != c && b != d && c != d;
+}
+
+bool CheckFourRoomEdges(const qray::VisibilityChunkSnapshot &snap, const std::vector<uint32_t> &chunkIds)
+{
+    const uint32_t a = chunkIds[0];
+    const uint32_t b = chunkIds[1];
+    const uint32_t c = chunkIds[2];
+    const uint32_t d = chunkIds[3];
+    return Check(snap.connectivity[a].Test(a), "chunk A must connect to itself") &&
+           Check(snap.connectivity[a].Test(b) && snap.connectivity[b].Test(a),
+                 "A and B (door gap) must be mutually connected") &&
+           Check(snap.connectivity[a].Test(d) && snap.connectivity[d].Test(a),
+                 "A and D (open corridor) must be mutually connected") &&
+           Check(!snap.connectivity[a].Test(c) && !snap.connectivity[c].Test(a),
+                 "A and C (solid static wall) must NOT be connected");
 }
 
 bool CheckFourRoomConnectivity(bool clustered, bool zeroThicknessWallC)
@@ -301,39 +352,15 @@ bool CheckFourRoomConnectivity(bool clustered, bool zeroThicknessWallC)
         return false;
     }
 
-    const uint32_t a = chunkIds[0];
-    const uint32_t b = chunkIds[1];
-    const uint32_t c = chunkIds[2];
-    const uint32_t d = chunkIds[3];
-    const bool distinct = (a != b && a != c && a != d && b != c && b != d && c != d);
     const qray::VisibilityChunkSnapshot snap = graph.GetSnapshot();
-    return Check(distinct, "4 rooms did not map to 4 distinct chunks") &&
-           Check(snap.connectivity[a].Test(a), "chunk A must connect to itself") &&
-           Check(snap.connectivity[a].Test(b) && snap.connectivity[b].Test(a),
-                 "A and B (door gap) must be mutually connected") &&
-           Check(snap.connectivity[a].Test(d) && snap.connectivity[d].Test(a),
-                 "A and D (open corridor) must be mutually connected") &&
-           Check(!snap.connectivity[a].Test(c) && !snap.connectivity[c].Test(a),
-                 "A and C (solid static wall) must NOT be connected");
+    return Check(AreFourChunksDistinct(chunkIds), "4 rooms did not map to 4 distinct chunks") &&
+           CheckFourRoomEdges(snap, chunkIds);
 }
 
-bool TestHysteresisGpuAndDirtyMover()
+bool CheckInitialWakeAndHold(qray::VisibilityChunkGraph &graph, const float camPos[3],
+                             const qray::FrustumPlanes &frustum, const std::vector<uint32_t> &chunkIds)
 {
-    const FourRoomSetup setup = BuildFourRooms(true, false);
-    qray::VisibilityChunkGraph graph;
-    std::vector<uint32_t> chunkIds;
-    graph.Build(42u, setup.geoms, setup.occluders, chunkIds);
-
-    const uint32_t a = chunkIds[0];
-    const uint32_t b = chunkIds[1];
-    const uint32_t c = chunkIds[2];
-    const uint32_t d = chunkIds[3];
-
-    // Camera sits inside Room A at y = 1.5 (> 4.0 m from Room C's solid wall at y = 6.2)
-    // looking toward -X (Room D), so Room B (+X) is behind the camera.
-    const float camPos[3] = { 2.0f, 1.5f, 2.0f };
-    const qray::FrustumPlanes frustum =
-        BuildCameraFrustum(camPos, 0.0f, kPi * 0.5f, 16.0f / 9.0f, kPi * 0.5f, 0.5f, 30.0f);
+    const uint32_t a = chunkIds[0], b = chunkIds[1], c = chunkIds[2], d = chunkIds[3];
     const uint32_t emptyWords[qray::kVisibilityChunkMaskWords] = {};
     const std::vector<std::array<float, 6>> noMovers;
 
@@ -353,15 +380,20 @@ bool TestHysteresisGpuAndDirtyMover()
         graph.UpdateFrameVisibility(camPos, frustum, emptyWords, false, noMovers, f);
     }
     snap = graph.GetSnapshot();
-    if (!Check(snap.activeMask.Test(b) && snap.activeMask.Test(a) && snap.activeMask.Test(d),
-               "chunk B decayed before 24 frames"))
-    {
-        return false;
-    }
+    return Check(snap.activeMask.Test(b) && snap.activeMask.Test(a) && snap.activeMask.Test(d),
+                 "chunk B decayed before 24 frames");
+}
+
+bool CheckExpiryAndGpuRefresh(qray::VisibilityChunkGraph &graph, const float camPos[3],
+                              const qray::FrustumPlanes &frustum, const std::vector<uint32_t> &chunkIds)
+{
+    const uint32_t a = chunkIds[0], b = chunkIds[1], c = chunkIds[2], d = chunkIds[3];
+    const uint32_t emptyWords[qray::kVisibilityChunkMaskWords] = {};
+    const std::vector<std::array<float, 6>> noMovers;
 
     // Frame 24: B cleanly expires to 0.
     graph.UpdateFrameVisibility(camPos, frustum, emptyWords, false, noMovers, 24u);
-    snap = graph.GetSnapshot();
+    const qray::VisibilityChunkSnapshot snap = graph.GetSnapshot();
     if (!Check(!snap.activeMask.Test(b) && snap.activeMask.Test(a) &&
                    snap.activeMask.Test(d) && !snap.activeMask.Test(c),
                "chunk B did not cull cleanly on frame 24"))
@@ -385,17 +417,22 @@ bool TestHysteresisGpuAndDirtyMover()
     {
         graph.UpdateFrameVisibility(camPos, frustum, emptyWords, false, noMovers, f);
     }
-    if (!Check(!graph.GetSnapshot().activeMask.Test(b), "chunk B failed to expire after GPU refresh"))
-    {
-        return false;
-    }
+    return Check(!graph.GetSnapshot().activeMask.Test(b), "chunk B failed to expire after GPU refresh");
+}
+
+bool CheckDirtyMoverAndClosedDoor(qray::VisibilityChunkGraph &graph, const float camPos[3],
+                                  const qray::FrustumPlanes &frustum, const std::vector<uint32_t> &chunkIds)
+{
+    const uint32_t a = chunkIds[0], b = chunkIds[1], c = chunkIds[2];
+    const uint32_t emptyWords[qray::kVisibilityChunkMaskWords] = {};
+    const std::vector<std::array<float, 6>> noMovers;
 
     // Frame 50: sliding door AABB near B wakes B immediately while C stays culled.
     const std::vector<std::array<float, 6>> doorMovers = {
         { 11.8f, 2.0f, 0.0f, 12.2f, 4.0f, 2.5f },
     };
     graph.UpdateFrameVisibility(camPos, frustum, emptyWords, false, doorMovers, 50u);
-    snap = graph.GetSnapshot();
+    const qray::VisibilityChunkSnapshot snap = graph.GetSnapshot();
     if (!Check(snap.activeMask.Test(b) && !snap.activeMask.Test(c),
                "dirty mover did not wake B cleanly without waking C"))
     {
@@ -410,12 +447,13 @@ bool TestHysteresisGpuAndDirtyMover()
     {
         graph.UpdateFrameVisibility(camPos, towardB, emptyWords, true, noMovers, f);
     }
-    if (!Check(!graph.GetSnapshot().activeMask.Test(b) && graph.GetSnapshot().activeMask.Test(a),
-               "connected room B behind closed door must decay when GPU feedback omits it"))
-    {
-        return false;
-    }
+    return Check(!graph.GetSnapshot().activeMask.Test(b) && graph.GetSnapshot().activeMask.Test(a),
+                 "connected room B behind closed door must decay when GPU feedback omits it");
+}
 
+bool CheckLightChunkMasks(const qray::VisibilityChunkGraph &graph, const std::vector<uint32_t> &chunkIds)
+{
+    const uint32_t a = chunkIds[0], b = chunkIds[1], c = chunkIds[2], d = chunkIds[3];
     // Light chunk mask blocks through solid wall into C, but unbounded reach ignores wall blocking.
     const float lightOrigin[3] = { 3.0f, 3.0f, 2.0f };
     const qray::VisibilityMask512 boundedLight = graph.ComputeLightChunkMask(lightOrigin, 15.0f);
@@ -430,6 +468,24 @@ bool TestHysteresisGpuAndDirtyMover()
            Check(outsideLight.Test(c), "light outside all chunks should use sphere mask");
 }
 
+bool TestHysteresisGpuAndDirtyMover()
+{
+    const FourRoomSetup setup = BuildFourRooms(true, false);
+    qray::VisibilityChunkGraph graph;
+    std::vector<uint32_t> chunkIds;
+    graph.Build(42u, setup.geoms, setup.occluders, chunkIds);
+
+    // Camera sits inside Room A at y = 1.5 (> 4.0 m from Room C's solid wall at y = 6.2)
+    // looking toward -X (Room D), so Room B (+X) is behind the camera.
+    const float camPos[3] = { 2.0f, 1.5f, 2.0f };
+    const qray::FrustumPlanes frustum =
+        BuildCameraFrustum(camPos, 0.0f, kPi * 0.5f, 16.0f / 9.0f, kPi * 0.5f, 0.5f, 30.0f);
+    return CheckInitialWakeAndHold(graph, camPos, frustum, chunkIds) &&
+           CheckExpiryAndGpuRefresh(graph, camPos, frustum, chunkIds) &&
+           CheckDirtyMoverAndClosedDoor(graph, camPos, frustum, chunkIds) &&
+           CheckLightChunkMasks(graph, chunkIds);
+}
+
 bool TestLargeChunkCap()
 {
     std::vector<qray::VisibilityChunkInputGeom> clustered;
@@ -439,8 +495,8 @@ bool TestLargeChunkCap()
     for (uint32_t i = 0u; i < 700u; ++i)
     {
         const float x = float(i) * 2.0f;
-        clustered.push_back(MakeGeom(i, x, 0.0f, 0.0f, x + 1.5f, 4.0f, 4.0f, i + 1u));
-        clusterless.push_back(MakeGeom(i, x, 0.0f, 0.0f, x + 1.5f, 4.0f, 4.0f, 0u));
+        clustered.push_back(MakeGeom(i, { { x, 0.0f, 0.0f }, { x + 1.5f, 4.0f, 4.0f } }, i + 1u));
+        clusterless.push_back(MakeGeom(i, { { x, 0.0f, 0.0f }, { x + 1.5f, 4.0f, 4.0f } }, 0u));
     }
     qray::VisibilityChunkGraph graph;
     std::vector<uint32_t> chunkIds;
@@ -462,10 +518,11 @@ bool TestLargeChunkCap()
 bool TestMapWideBatchFallback()
 {
     std::vector<qray::VisibilityChunkInputGeom> geoms;
+    geoms.reserve(12u);
     for (uint32_t i = 0u; i < 12u; ++i)
     {
         const float pad = float(i % 4u) * 2.0f;
-        geoms.push_back(MakeGeom(i, pad, 0.0f, 0.0f, 40.0f - pad, 16.0f, 8.0f, 0u));
+        geoms.push_back(MakeGeom(i, { { pad, 0.0f, 0.0f }, { 40.0f - pad, 16.0f, 8.0f } }, 0u));
     }
     qray::VisibilityChunkGraph graph;
     std::vector<uint32_t> chunkIds;

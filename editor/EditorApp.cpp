@@ -3963,6 +3963,10 @@ void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
 
 bool EditorApp::TryHandleCameraSpeedWheel(const EditorEvent &event)
 {
+    if (event.type != EditorEventType::MouseWheel)
+    {
+        return false;
+    }
     const bool shiftHeld = event.modifiers.shift || m_keys[size_t(EditorKey::Shift)];
     if (event.wheelY == 0.0f || !shiftHeld || HasModalOpen() || IsModelOrbitMode() ||
         (m_showPanel && m_ui.WantsMouse()))
@@ -4523,6 +4527,14 @@ bool IsCursorModeToggleEvent(const EditorEvent &event, bool hasModal, bool showP
            (event.key == EditorKey::Tab || event.key == EditorKey::F1) &&
            (!showPanel || !wantsTextInput);
 }
+
+bool ShouldForwardEventToUi(const EditorEvent &event, bool showPanel, bool hasModalOpen)
+{
+    const bool forwardToUi = showPanel || hasModalOpen;
+    const bool isEscapeKey =
+        event.type == EditorEventType::Key && event.key == EditorKey::Escape;
+    return forwardToUi && !isEscapeKey;
+}
 } // namespace
 
 void EditorApp::HandleFocusEvent(bool focused)
@@ -4617,15 +4629,12 @@ void EditorApp::HandleEvent(const EditorEvent &event)
         return;
     }
 
-    if (event.type == EditorEventType::MouseWheel && TryHandleCameraSpeedWheel(event))
+    if (TryHandleCameraSpeedWheel(event))
     {
         return;
     }
 
-    const bool forwardToUi = m_showPanel || HasModalOpen();
-    const bool isEscapeKey =
-        event.type == EditorEventType::Key && event.key == EditorKey::Escape;
-    if (forwardToUi && !isEscapeKey)
+    if (ShouldForwardEventToUi(event, m_showPanel, HasModalOpen()))
     {
         m_ui.HandleEvent(event);
     }

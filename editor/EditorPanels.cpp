@@ -6957,32 +6957,49 @@ void DrawSelectedSurfaceSelectionHeader(const EditorScene &scene,
     ImGui::TextDisabled("Surface #%d Face #%d | %s", r.surfaceIndex, r.faceIndex, texName.c_str());
 }
 
+bool TryLookupSurfaceFaceIslandKey(const EditorScene &scene, const SelectedSurfaceRef &r,
+                                   std::string &outKey)
+{
+    if (r.granularity != EditorSurfaceTargetGranularity::Face || r.surfaceIndex < 0 ||
+        size_t(r.surfaceIndex) >= scene.surfaceFaceToIsland.size() || r.faceIndex < 0 ||
+        size_t(r.faceIndex) >= scene.surfaceFaceToIsland[size_t(r.surfaceIndex)].size())
+    {
+        return false;
+    }
+    const int32_t islIdx =
+        scene.surfaceFaceToIsland[size_t(r.surfaceIndex)][size_t(r.faceIndex)];
+    if (islIdx < 0 || size_t(islIdx) >= scene.surfaceIslands.size())
+    {
+        return false;
+    }
+    outKey = scene.surfaceIslands[size_t(islIdx)].islandKey;
+    return true;
+}
+
+std::string FindIslandOverrideGroupName(const EditorSurfaceLevelState &state,
+                                        const std::string &islKey)
+{
+    for (const EditorSurfaceOverride &cand : state.overrides)
+    {
+        if (cand.granularity == EditorSurfaceTargetGranularity::Island &&
+            cand.key == islKey && !cand.group.empty())
+        {
+            return cand.group;
+        }
+    }
+    return {};
+}
+
 EditorSurfaceGenerateMode EffectiveGroupModeForSurfaceRef(const EditorScene &scene,
                                                            const EditorSurfaceLevelState &state,
                                                            const SelectedSurfaceRef &r,
                                                            const EditorSurfaceOverride &ov)
 {
     std::string grpName = ov.group;
-    if (grpName.empty() && r.granularity == EditorSurfaceTargetGranularity::Face &&
-        r.surfaceIndex >= 0 && size_t(r.surfaceIndex) < scene.surfaceFaceToIsland.size() &&
-        r.faceIndex >= 0 &&
-        size_t(r.faceIndex) < scene.surfaceFaceToIsland[size_t(r.surfaceIndex)].size())
+    std::string islKey;
+    if (grpName.empty() && TryLookupSurfaceFaceIslandKey(scene, r, islKey))
     {
-        const int32_t islIdx =
-            scene.surfaceFaceToIsland[size_t(r.surfaceIndex)][size_t(r.faceIndex)];
-        if (islIdx >= 0 && size_t(islIdx) < scene.surfaceIslands.size())
-        {
-            const std::string &islKey = scene.surfaceIslands[size_t(islIdx)].islandKey;
-            for (const EditorSurfaceOverride &cand : state.overrides)
-            {
-                if (cand.granularity == EditorSurfaceTargetGranularity::Island &&
-                    cand.key == islKey && !cand.group.empty())
-                {
-                    grpName = cand.group;
-                    break;
-                }
-            }
-        }
+        grpName = FindIslandOverrideGroupName(state, islKey);
     }
     const int32_t grpIdx =
         grpName.empty() ? -1 : FindEditorSurfaceGroupIndex(state, grpName);

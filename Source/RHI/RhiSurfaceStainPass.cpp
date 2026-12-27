@@ -1323,6 +1323,38 @@ void RhiSurfaceStainPass::DispatchStainWork(nvrhi::ICommandList *pCommandList,
     pCommandList->commitBarriers();
 }
 
+namespace
+{
+bool IsWaterWetWorldUpEqual(const float a[3], const float b[3])
+{
+    return std::abs(a[0] - b[0]) < 1e-4f &&
+           std::abs(a[1] - b[1]) < 1e-4f &&
+           std::abs(a[2] - b[2]) < 1e-4f;
+}
+
+void PopulateWaterWetVolumeBuffer(const QrMediumVolume *pVolumes,
+                                  uint32_t count,
+                                  const float up[3],
+                                  std::vector<RhiSurfaceStainPass::ShWaterWetVolume> &gpuVols)
+{
+    gpuVols.resize(1u);
+    if (pVolumes == nullptr || count == 0u)
+    {
+        return;
+    }
+    const uint32_t clamped = std::min(count, RhiSurfaceStainPass::MAX_WATER_WET_VOLUMES);
+    gpuVols.reserve(size_t(clamped) + 1u);
+    for (uint32_t i = 0u; i < clamped; i++)
+    {
+        RhiSurfaceStainPass::ShWaterWetVolume entry = {};
+        if (BuildWaterWetVolumeEntry(pVolumes[i], up, entry))
+        {
+            gpuVols.push_back(entry);
+        }
+    }
+}
+} // namespace
+
 void RhiSurfaceStainPass::UpdateWaterWetVolumes(nvrhi::ICommandList *pCommandList,
                                                   const QrMediumVolume *pVolumes,
                                                   uint32_t count,
@@ -1337,30 +1369,18 @@ void RhiSurfaceStainPass::UpdateWaterWetVolumes(nvrhi::ICommandList *pCommandLis
     float up[3] = {};
     ResolveNormalizedWorldUp(worldUp, up);
 
-    const bool upMatches =
-        std::abs(up[0] - uploadedWaterWetWorldUp[0]) < 1e-4f &&
-        std::abs(up[1] - uploadedWaterWetWorldUp[1]) < 1e-4f &&
-        std::abs(up[2] - uploadedWaterWetWorldUp[2]) < 1e-4f;
+    const bool upMatches = IsWaterWetWorldUpEqual(up, uploadedWaterWetWorldUp);
     if (hasUploadedWaterWet && version == uploadedWaterWetVersion && upMatches)
     {
         return;
     }
 
-    std::vector<ShWaterWetVolume> gpuVols(1u);
-    const uint32_t clamped = (pVolumes != nullptr) ? std::min(count, MAX_WATER_WET_VOLUMES) : 0u;
-    gpuVols.reserve(size_t(clamped) + 1u);
-    for (uint32_t i = 0u; i < clamped; i++)
-    {
-        ShWaterWetVolume entry = {};
-        if (BuildWaterWetVolumeEntry(pVolumes[i], up, entry))
-        {
-            gpuVols.push_back(entry);
-        }
-    }
+    std::vector<ShWaterWetVolume> gpuVols;
+    PopulateWaterWetVolumeBuffer(pVolumes, count, up, gpuVols);
 
     if (!fullResourcesAllocated)
     {
-        if (pVolumes == nullptr || count == 0u || gpuVols.size() <= 1u)
+        if (gpuVols.size() <= 1u)
         {
             return;
         }

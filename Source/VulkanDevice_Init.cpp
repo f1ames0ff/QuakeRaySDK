@@ -473,6 +473,196 @@ void VulkanDevice::InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *i
         instance, device, physDevice->Get(), info->pAppGUID, libconfig.dlssValidation);
 }
 
+void VulkanDevice::InitRhiFrameContextAndTextureTable(const QrInstanceCreateInfo *info)
+{
+    const uint32_t maxTextureCount =
+        std::clamp(info->maxTextureCount, TEXTURE_COUNT_MIN, TEXTURE_COUNT_MAX);
+
+    rhiFrameContext = std::make_shared<rhi::RhiFrameContext>();
+
+    if (!rhiFrameContext->Create(nvrhi->GetDevice(), MAX_FRAMES_IN_FLIGHT))
+    {
+        rhiFrameContext.reset();
+        Print("Warning: RHI: failed to create the frame context, the RHI renderer is unavailable");
+        return;
+    }
+
+    rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
+    rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
+
+    if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
+    {
+        rhiTextureTable.reset();
+        Print("Warning: RHI: failed to create the texture table, the RHI renderer will not see engine textures");
+    }
+}
+
+void VulkanDevice::BindProceduralSkyResourceCallbacks()
+{
+    if (rhiProceduralSkyPass == nullptr || !rhiProceduralSkyPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    std::weak_ptr<RhiVolumetricSmokePass> weakSmoke = rhiVolumetricSmokePass;
+    rhiProceduralSkyPass->SetOnResourcesAllocated(
+        [weakSky, weakPrimary, weakIndirect, weakRefl, weakSmoke]() {
+            auto sky = weakSky.lock();
+            if (sky == nullptr)
+            {
+                return;
+            }
+            nvrhi::ITexture *cube = sky->GetCubemapTexture();
+            nvrhi::ITexture *env = sky->GetEnvironmentTexture();
+            nvrhi::ISampler *samp = sky->GetCubemapSampler();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakSmoke.lock())
+            {
+                p->SetEnvironmentCubemap(env, samp);
+            }
+        });
+}
+
+void VulkanDevice::BindSurfaceStainResourceCallbacks()
+{
+    if (rhiSurfaceStainPass == nullptr || !rhiSurfaceStainPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiSurfaceStainPass> weakStain = rhiSurfaceStainPass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    rhiSurfaceStainPass->SetOnResourcesAllocated(
+        [weakStain, weakPrimary, weakIndirect, weakRefl]() {
+            auto stain = weakStain.lock();
+            if (stain == nullptr)
+            {
+                return;
+            }
+            nvrhi::IBuffer *pCounters = stain->GetCountersBuffer();
+            nvrhi::IBuffer *pHash = stain->GetHashTableBuffer();
+            nvrhi::ITexture *pAlbedo = stain->GetAlbedoTexture();
+            nvrhi::ITexture *pSurface = stain->GetSurfaceTexture();
+            nvrhi::ISampler *pSampler = stain->GetSampler();
+            nvrhi::IBuffer *pWaterWet = stain->GetWaterWetVolumesBuffer();
+            nvrhi::IBuffer *pTracedDecals = stain->GetTracedDecalsBuffer();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+        });
+}
+
+void VulkanDevice::BindLiquidWaveResourceCallbacks()
+{
+    if (rhiLiquidWavePass == nullptr || !rhiLiquidWavePass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiLiquidWavePass> weakWave = rhiLiquidWavePass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    rhiLiquidWavePass->SetOnResourcesAllocated(
+        [weakWave, weakPrimary, weakRefl]() {
+            auto wave = weakWave.lock();
+            if (wave == nullptr)
+            {
+                return;
+            }
+            nvrhi::IBuffer *pCounters = wave->GetCountersBuffer();
+            nvrhi::IBuffer *pHash = wave->GetHashTableBuffer();
+            nvrhi::IBuffer *pTileMeta = wave->GetTileMetaBuffer();
+            nvrhi::ITexture *pAtlas0 = wave->GetAtlasTexture(0u);
+            nvrhi::ITexture *pAtlas1 = wave->GetAtlasTexture(1u);
+            nvrhi::ISampler *pSampler = wave->GetSampler();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+            }
+        });
+}
+
+void VulkanDevice::BindCloudsResourceCallbacks()
+{
+    if (rhiCloudsPass == nullptr || !rhiCloudsPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiCloudsPass> weakClouds = rhiCloudsPass;
+    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
+    std::weak_ptr<RhiRtDirectPass> weakDirect = rhiRtDirectPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtGodRaysPass> weakGodRays = rhiRtGodRaysPass;
+    std::weak_ptr<RhiLightShaftVolumePass> weakLightShaft = rhiLightShaftVolumePass;
+    std::weak_ptr<RhiWaterMurkPass> weakWaterMurk = rhiWaterMurkPass;
+    rhiCloudsPass->SetOnResourcesAllocated(
+        [weakClouds, weakSky, weakDirect, weakIndirect,
+         weakGodRays, weakLightShaft, weakWaterMurk]() {
+            auto clouds = weakClouds.lock();
+            if (clouds == nullptr)
+            {
+                return;
+            }
+            if (auto sky = weakSky.lock())
+            {
+                sky->SetCloudNoise(clouds->GetShapeNoiseTexture(),
+                                   clouds->GetDetailNoiseTexture(),
+                                   clouds->GetNoiseSampler(),
+                                   clouds->GetWeatherTexture());
+                sky->SetCloudLayer(clouds->GetLayerTexture(), clouds->GetLayerSampler());
+            }
+            nvrhi::ITexture *shadowTex = clouds->GetShadowTexture();
+            nvrhi::ISampler *shadowSamp = clouds->GetShadowSampler();
+            if (auto p = weakDirect.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakGodRays.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakLightShaft.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakWaterMurk.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+        });
+}
+
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             const QrayGpuRequirements* pGpuRequirements )
     : instance( VK_NULL_HANDLE )
@@ -528,29 +718,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     CreateNvrhiDevice( gpuRequirements );
 
-    {
-        const uint32_t maxTextureCount =
-            std::clamp(info->maxTextureCount, TEXTURE_COUNT_MIN, TEXTURE_COUNT_MAX);
-
-        rhiFrameContext = std::make_shared<rhi::RhiFrameContext>();
-
-        if (!rhiFrameContext->Create(nvrhi->GetDevice(), MAX_FRAMES_IN_FLIGHT))
-        {
-            rhiFrameContext.reset();
-            Print("Warning: RHI: failed to create the frame context, the RHI renderer is unavailable");
-        }
-        else
-        {
-            rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
-            rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
-
-            if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
-            {
-                rhiTextureTable.reset();
-                Print("Warning: RHI: failed to create the texture table, the RHI renderer will not see engine textures");
-            }
-        }
-    }
+    InitRhiFrameContextAndTextureTable( info );
 
     memAllocator        = std::make_shared<MemoryAllocator>(instance, device, physDevice);
     memAllocator->SetSharedQueueFamilies(queues->GetIndexGraphics(), queues->GetIndexCompute());
@@ -800,159 +968,17 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     }
                 }
 
-                if (rhiProceduralSkyPass != nullptr && rhiProceduralSkyPass->IsCreated())
-                {
-                    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
-                    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
-                    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
-                    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
-                    std::weak_ptr<RhiVolumetricSmokePass> weakSmoke = rhiVolumetricSmokePass;
-                    rhiProceduralSkyPass->SetOnResourcesAllocated(
-                        [weakSky, weakPrimary, weakIndirect, weakRefl, weakSmoke]() {
-                            auto sky = weakSky.lock();
-                            if (sky == nullptr)
-                            {
-                                return;
-                            }
-                            nvrhi::ITexture *cube = sky->GetCubemapTexture();
-                            nvrhi::ITexture *env = sky->GetEnvironmentTexture();
-                            nvrhi::ISampler *samp = sky->GetCubemapSampler();
-                            if (auto p = weakPrimary.lock())
-                            {
-                                p->SetRenderCubemaps(cube, env, samp);
-                            }
-                            if (auto p = weakIndirect.lock())
-                            {
-                                p->SetRenderCubemaps(cube, env, samp);
-                            }
-                            if (auto p = weakRefl.lock())
-                            {
-                                p->SetRenderCubemaps(cube, env, samp);
-                            }
-                            if (auto p = weakSmoke.lock())
-                            {
-                                p->SetEnvironmentCubemap(env, samp);
-                            }
-                        });
-                }
+                BindProceduralSkyResourceCallbacks();
 
                 WireSurfaceStainPassToRtPasses();
-                if (rhiSurfaceStainPass != nullptr && rhiSurfaceStainPass->IsCreated())
-                {
-                    std::weak_ptr<RhiSurfaceStainPass> weakStain = rhiSurfaceStainPass;
-                    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
-                    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
-                    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
-                    rhiSurfaceStainPass->SetOnResourcesAllocated(
-                        [weakStain, weakPrimary, weakIndirect, weakRefl]() {
-                            auto stain = weakStain.lock();
-                            if (stain == nullptr)
-                            {
-                                return;
-                            }
-                            nvrhi::IBuffer *pCounters = stain->GetCountersBuffer();
-                            nvrhi::IBuffer *pHash = stain->GetHashTableBuffer();
-                            nvrhi::ITexture *pAlbedo = stain->GetAlbedoTexture();
-                            nvrhi::ITexture *pSurface = stain->GetSurfaceTexture();
-                            nvrhi::ISampler *pSampler = stain->GetSampler();
-                            nvrhi::IBuffer *pWaterWet = stain->GetWaterWetVolumesBuffer();
-                            nvrhi::IBuffer *pTracedDecals = stain->GetTracedDecalsBuffer();
-                            if (auto p = weakPrimary.lock())
-                            {
-                                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
-                            }
-                            if (auto p = weakIndirect.lock())
-                            {
-                                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
-                            }
-                            if (auto p = weakRefl.lock())
-                            {
-                                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
-                            }
-                        });
-                }
+                BindSurfaceStainResourceCallbacks();
 
                 WireLiquidWavePassToRtPasses();
-                if (rhiLiquidWavePass != nullptr && rhiLiquidWavePass->IsCreated())
-                {
-                    std::weak_ptr<RhiLiquidWavePass> weakWave = rhiLiquidWavePass;
-                    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
-                    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
-                    rhiLiquidWavePass->SetOnResourcesAllocated(
-                        [weakWave, weakPrimary, weakRefl]() {
-                            auto wave = weakWave.lock();
-                            if (wave == nullptr)
-                            {
-                                return;
-                            }
-                            nvrhi::IBuffer *pCounters = wave->GetCountersBuffer();
-                            nvrhi::IBuffer *pHash = wave->GetHashTableBuffer();
-                            nvrhi::IBuffer *pTileMeta = wave->GetTileMetaBuffer();
-                            nvrhi::ITexture *pAtlas0 = wave->GetAtlasTexture(0u);
-                            nvrhi::ITexture *pAtlas1 = wave->GetAtlasTexture(1u);
-                            nvrhi::ISampler *pSampler = wave->GetSampler();
-                            if (auto p = weakPrimary.lock())
-                            {
-                                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
-                            }
-                            if (auto p = weakRefl.lock())
-                            {
-                                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
-                            }
-                        });
-                }
+                BindLiquidWaveResourceCallbacks();
 
                 InitIdTech8GiAndComposePasses(info);
 
-                if (rhiCloudsPass != nullptr && rhiCloudsPass->IsCreated())
-                {
-                    std::weak_ptr<RhiCloudsPass> weakClouds = rhiCloudsPass;
-                    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
-                    std::weak_ptr<RhiRtDirectPass> weakDirect = rhiRtDirectPass;
-                    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
-                    std::weak_ptr<RhiRtGodRaysPass> weakGodRays = rhiRtGodRaysPass;
-                    std::weak_ptr<RhiLightShaftVolumePass> weakLightShaft = rhiLightShaftVolumePass;
-                    std::weak_ptr<RhiWaterMurkPass> weakWaterMurk = rhiWaterMurkPass;
-                    rhiCloudsPass->SetOnResourcesAllocated(
-                        [weakClouds, weakSky, weakDirect, weakIndirect,
-                         weakGodRays, weakLightShaft, weakWaterMurk]() {
-                            auto clouds = weakClouds.lock();
-                            if (clouds == nullptr)
-                            {
-                                return;
-                            }
-                            if (auto sky = weakSky.lock())
-                            {
-                                sky->SetCloudNoise(clouds->GetShapeNoiseTexture(),
-                                                   clouds->GetDetailNoiseTexture(),
-                                                   clouds->GetNoiseSampler(),
-                                                   clouds->GetWeatherTexture());
-                                sky->SetCloudLayer(clouds->GetLayerTexture(), clouds->GetLayerSampler());
-                            }
-                            nvrhi::ITexture *shadowTex = clouds->GetShadowTexture();
-                            nvrhi::ISampler *shadowSamp = clouds->GetShadowSampler();
-                            if (auto p = weakDirect.lock())
-                            {
-                                p->SetCloudShadow(shadowTex, shadowSamp);
-                            }
-                            if (auto p = weakIndirect.lock())
-                            {
-                                p->SetCloudShadow(shadowTex, shadowSamp);
-                            }
-                            if (auto p = weakGodRays.lock())
-                            {
-                                p->SetCloudShadow(shadowTex, shadowSamp);
-                            }
-                            if (auto p = weakLightShaft.lock())
-                            {
-                                p->SetCloudShadow(shadowTex, shadowSamp);
-                            }
-                            if (auto p = weakWaterMurk.lock())
-                            {
-                                p->SetCloudShadow(shadowTex, shadowSamp);
-                            }
-                        });
-                }
+                BindCloudsResourceCallbacks();
 
                 InitOpticalAndPostPasses(info);
 

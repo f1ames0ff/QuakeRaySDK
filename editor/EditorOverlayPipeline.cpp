@@ -1511,6 +1511,40 @@ bool CompareOverlayOrderItems(const EditorOverlayOrderItem &a, const EditorOverl
     return a.index < b.index;
 }
 
+bool IsOverlaySurfaceVisibleForOrder(const EditorScene &scene, EditorOverlayCache &cache,
+                                     const EditorCameraBasis &cam, size_t index,
+                                     const OverlayMaterialScale &scale)
+{
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[index];
+    if (surf.autoSprite || surf.autoSprite2 || scale.hasAnimatedEmissiveStage ||
+        scale.promotedOverlayToTraced)
+    {
+        return true;
+    }
+    float aabbMin[3] = {};
+    float aabbMax[3] = {};
+    if (!cache.GetOverlayBounds(scene.overlaySurfaces, index, aabbMin, aabbMax))
+    {
+        return true;
+    }
+    const float wavePad = (surf.deformWave != EditorWaveType::None)
+                              ? (std::fabs(surf.deformBase) + std::fabs(surf.deformAmplitude))
+                              : 0.0f;
+    return IsOverlayAabbVisibleToCamera(aabbMin, aabbMax, cam, wavePad);
+}
+
+EditorOverlayOrderItem MakeOverlayOrderItem(const EditorScene &scene, EditorOverlayCache &cache,
+                                            const EditorCameraBasis &cam, size_t index,
+                                            const OverlayMaterialScale &scale)
+{
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[index];
+    const bool effectiveTraced = surf.tracedBase || scale.promotedOverlayToTraced;
+    const int group = surf.cutoutUnderlay ? 0 : (effectiveTraced ? 1 : 2);
+    const float distSq =
+        (group == 2) ? cache.GetOverlayCentroidDistSq(scene.overlaySurfaces, index, cam) : 0.0f;
+    return { group, distSq, index };
+}
+
 void BuildOverlayOrder(const EditorOverlaySceneUploadOptions &options, EditorOverlayCache &cache,
                        std::vector<OverlayMaterialScale> &outScales,
                        std::vector<EditorOverlayOrderItem> &order)
@@ -1536,28 +1570,11 @@ void BuildOverlayOrder(const EditorOverlaySceneUploadOptions &options, EditorOve
         {
             continue;
         }
-        if (!surf.autoSprite && !surf.autoSprite2 &&
-            !outScales[i].hasAnimatedEmissiveStage &&
-            !outScales[i].promotedOverlayToTraced)
+        if (!IsOverlaySurfaceVisibleForOrder(scene, cache, cam, i, outScales[i]))
         {
-            float aabbMin[3] = {};
-            float aabbMax[3] = {};
-            if (cache.GetOverlayBounds(scene.overlaySurfaces, i, aabbMin, aabbMax))
-            {
-                const float wavePad = (surf.deformWave != EditorWaveType::None)
-                    ? (std::fabs(surf.deformBase) + std::fabs(surf.deformAmplitude))
-                    : 0.0f;
-                if (!IsOverlayAabbVisibleToCamera(aabbMin, aabbMax, cam, wavePad))
-                {
-                    continue;
-                }
-            }
+            continue;
         }
-        const bool effectiveTraced = surf.tracedBase || outScales[i].promotedOverlayToTraced;
-        const int group = surf.cutoutUnderlay ? 0 : (effectiveTraced ? 1 : 2);
-        const float distSq =
-            (group == 2) ? cache.GetOverlayCentroidDistSq(scene.overlaySurfaces, i, cam) : 0.0f;
-        order.push_back({ group, distSq, i });
+        order.push_back(MakeOverlayOrderItem(scene, cache, cam, i, outScales[i]));
     }
 
     std::stable_sort(order.begin(), order.end(), CompareOverlayOrderItems);
@@ -2687,26 +2704,73 @@ float ComputeStaticEmissiveScale(const EditorOverlayUploadInput &input, size_t s
     return useScaledDynamic ? (rgbScale * effectiveAlpha) : rgbScale;
 }
 
-void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUploadOptions &options,
-                                EditorOverlayCache &cache, const EditorOverlayUploadInput &input,
-                                const std::string &baseMap, size_t stageIndex,
-                                std::vector<StaticEmissiveBatch> &batches, size_t passCounts[2])
+struct StaticEmissiveBatchCollector
+{
+    std::vector<StaticEmissiveBatch> batches;
+    size_t passCounts[2] = {};
+};
+
+struct StaticEmissiveScaleResult
+{
+    float dynamicScale = 0.0f;
+    bool addScreenEmission = false;
+};
+
+bool IsStaticEmissiveStageEligible(const EditorOverlayUploadInput &input, size_t stageIndex,
+                                   const EditorOverlayStage *&outStage,
+                                   const std::string *&outActiveTexture)
 {
     if (stageIndex >= kMaxStaticEmissiveStageIndex ||
         ShouldSkipOverlayStagePreCheck(input, stageIndex))
     {
-        return;
+        return false;
     }
     const EditorOverlayStage &stage = (*input.stages)[stageIndex];
     if (stage.isEnvironment || stage.dynamic || IsEditorTextureStageAnimated(stage))
     {
-        return;
+        return false;
     }
     const std::string &activeTexture = ActiveOverlayStageTexture(stage, 0.0f);
     if (activeTexture.empty() || stage.isLightmap)
     {
+        return false;
+    }
+    outStage = &stage;
+    outActiveTexture = &activeTexture;
+    return true;
+}
+
+bool TryResolveStaticEmissiveScale(const EditorOverlayUploadInput &input, size_t stageIndex,
+                                   const EditorOverlayStage &stage,
+                                   const OverlayStageBlendState &blend,
+                                   StaticEmissiveScaleResult &out)
+{
+    out.dynamicScale = ComputeStaticEmissiveScale(input, stageIndex, stage, blend);
+    out.addScreenEmission = ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, blend);
+    if (out.dynamicScale <= 1.0e-4f ||
+        !ShouldUploadDynamicEmissiveStage(input, out.addScreenEmission, out.dynamicScale))
+    {
+        return false;
+    }
+    const float maxTint = std::max({ std::max(0.0f, input.tintColor[0]),
+                                     std::max(0.0f, input.tintColor[1]),
+                                     std::max(0.0f, input.tintColor[2]) });
+    return maxTint > 1.0e-4f;
+}
+
+void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUploadOptions &options,
+                                EditorOverlayCache &cache, const EditorOverlayUploadInput &input,
+                                const std::string &baseMap, size_t stageIndex,
+                                StaticEmissiveBatchCollector &collector)
+{
+    const EditorOverlayStage *stagePtr = nullptr;
+    const std::string *activeTexturePtr = nullptr;
+    if (!IsStaticEmissiveStageEligible(input, stageIndex, stagePtr, activeTexturePtr))
+    {
         return;
     }
+    const EditorOverlayStage &stage = *stagePtr;
+    const std::string &activeTexture = *activeTexturePtr;
 
     EditorOverlayScratch &scratch = cache.Scratch();
     const OverlayStageBlendState blend = ResolveOverlayStageBlendAndState(input, stage);
@@ -2717,18 +2781,8 @@ void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUpl
         return;
     }
 
-    const float dynamicScale = ComputeStaticEmissiveScale(input, stageIndex, stage, blend);
-    const bool addScreenEmission =
-        ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, blend);
-    if (dynamicScale <= 1.0e-4f ||
-        !ShouldUploadDynamicEmissiveStage(input, addScreenEmission, dynamicScale))
-    {
-        return;
-    }
-    const float maxTint = std::max({ std::max(0.0f, input.tintColor[0]),
-                                     std::max(0.0f, input.tintColor[1]),
-                                     std::max(0.0f, input.tintColor[2]) });
-    if (maxTint <= 1.0e-4f)
+    StaticEmissiveScaleResult scale;
+    if (!TryResolveStaticEmissiveScale(input, stageIndex, stage, blend, scale))
     {
         return;
     }
@@ -2740,7 +2794,7 @@ void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUpl
     matReq.imageName = textureName;
     matReq.clampMap = stage.clampMap;
     matReq.cleanAdditiveBlack = blend.cleanAdditiveBlack;
-    matReq.addScreenEmission = addScreenEmission;
+    matReq.addScreenEmission = scale.addScreenEmission;
     matReq.extraTextureLists = options.extraTextureLists;
     matReq.invertForDarken = blend.invertForDarken;
     matReq.alphaMatteMode = blend.alphaMatteMode;
@@ -2755,9 +2809,10 @@ void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUpl
 
     const QrGeometryPassThroughType passThroughType = OverlayEmissivePassThrough(stage, blend);
     const EditorStaticEmissiveOverlayEntry entry = MakeStaticEmissiveEntry(
-        input, stage, material, passThroughType, std::max(0.0f, dynamicScale));
+        input, stage, material, passThroughType, std::max(0.0f, scale.dynamicScale));
     const StaticEmissiveBatchKey key = BuildStaticEmissiveBatchKey(input, stage, entry);
-    const int batchIdx = FindOrCreateStaticEmissiveBatch(batches, passCounts, key, entry);
+    const int batchIdx =
+        FindOrCreateStaticEmissiveBatch(collector.batches, collector.passCounts, key, entry);
     if (batchIdx < 0)
     {
         return;
@@ -2770,7 +2825,7 @@ void CollectStaticEmissiveStage(QrInstance instance, const EditorOverlaySceneUpl
     BuildEmissiveOverlayStageGeometry(scratch.stageVertices, *input.indices, stageIndex,
                                       duplicateBackfaces, scratch.rayVerts, scratch.rayIndices);
 
-    StaticEmissiveBatch &batch = batches[size_t(batchIdx)];
+    StaticEmissiveBatch &batch = collector.batches[size_t(batchIdx)];
     if (batch.vertices.size() + scratch.rayVerts.size() >
         size_t((std::numeric_limits<uint32_t>::max)()))
     {
@@ -2972,70 +3027,108 @@ bool IsOverlayAabbVisibleToCamera(const float aabbMin[3], const float aabbMax[3]
            TestOriginRelativeAabbPlane(pMin, pMax, topN, pad);
 }
 
+namespace
+{
+
+bool CanUploadStaticEmissiveOverlays(QrInstance instance,
+                                     const EditorOverlaySceneUploadOptions &options)
+{
+    return instance != nullptr && options.scene != nullptr && options.materials != nullptr &&
+           options.assets != nullptr && !options.scene->overlaySurfaces.empty();
+}
+
+std::vector<int32_t> MatchOverlayOverridesIfPresent(const EditorOverlaySceneUploadOptions &options,
+                                                    const EditorScene &scene, size_t mapCount)
+{
+    if (options.overlayState == nullptr || options.overlayState->overrides.empty())
+    {
+        return {};
+    }
+    return MatchEditorOverlayOverrides(scene, options.overlayState->overrides, mapCount);
+}
+
+bool IsStaticEmissiveOverlayCandidate(const EditorOverlaySurface &surf)
+{
+    return !surf.vertices.empty() && !surf.indices.empty() && !surf.stages.empty() &&
+           surf.deformWave == EditorWaveType::None && !surf.autoSprite && !surf.autoSprite2;
+}
+
+bool ResolveStaticEmissiveOverlayState(const EditorOverlaySceneUploadOptions &options,
+                                       const std::vector<int32_t> &overrideMap, size_t mapCount,
+                                       size_t surfIndex, EditorResolvedOverlayState &resolved)
+{
+    const EditorScene &scene = *options.scene;
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfIndex];
+    resolved = {};
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
+        resolved.hasEffectiveColor = true;
+    }
+    if (options.overlayState != nullptr && surfIndex < mapCount)
+    {
+        const int32_t matchedOv =
+            (surfIndex < overrideMap.size()) ? overrideMap[surfIndex] : -1;
+        resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfIndex,
+                                                     matchedOv);
+        if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasValidStaticEmissiveInput(const EditorOverlayUploadInput &input)
+{
+    return !input.skipAllRasterStages && input.vertices != nullptr && input.indices != nullptr &&
+           !input.vertices->empty() && !input.indices->empty();
+}
+
+} // namespace
+
 void UploadEditorStaticEmissiveOverlays(QrInstance instance,
                                         const EditorOverlaySceneUploadOptions &options,
                                         EditorOverlayCache &cache)
 {
     cache.ClearStaticEmissiveOverlays();
-    if (instance == nullptr || options.scene == nullptr || options.materials == nullptr ||
-        options.assets == nullptr || options.scene->overlaySurfaces.empty())
+    if (!CanUploadStaticEmissiveOverlays(instance, options))
     {
         return;
     }
 
     const EditorScene &scene = *options.scene;
     const size_t mapCount = std::min(options.mapOverlayCount, scene.overlaySurfaces.size());
-    std::vector<int32_t> overrideMap;
-    if (options.overlayState != nullptr && !options.overlayState->overrides.empty())
-    {
-        overrideMap = MatchEditorOverlayOverrides(scene, options.overlayState->overrides, mapCount);
-    }
+    const std::vector<int32_t> overrideMap =
+        MatchOverlayOverridesIfPresent(options, scene, mapCount);
 
     const EditorCameraBasis zeroCam = {};
     static const std::string kEmpty;
     EditorOverlayScratch &scratch = cache.Scratch();
     EditorOverlayUploadInput input;
     OverlayMaterialScale scale;
-    std::vector<StaticEmissiveBatch> batches;
-    size_t passCounts[2] = {};
+    StaticEmissiveBatchCollector collector;
 
     for (size_t surfIndex = 0; surfIndex < scene.overlaySurfaces.size(); surfIndex++)
     {
         const EditorOverlaySurface &surf = scene.overlaySurfaces[surfIndex];
-        if (surf.vertices.empty() || surf.indices.empty() || surf.stages.empty() ||
-            surf.deformWave != EditorWaveType::None || surf.autoSprite || surf.autoSprite2)
-        {
-            continue;
-        }
-        if (!ResolveOverlayMaterialScale(*options.materials, scene, cache, options.truelightEnabled,
+        if (!IsStaticEmissiveOverlayCandidate(surf) ||
+            !ResolveOverlayMaterialScale(*options.materials, scene, cache, options.truelightEnabled,
                                          options.emissiveNee, surf.shaderName, scale))
         {
             continue;
         }
 
         EditorResolvedOverlayState resolved;
-        if (surf.hasInstanceColor)
+        if (!ResolveStaticEmissiveOverlayState(options, overrideMap, mapCount, surfIndex, resolved))
         {
-            std::copy_n(surf.instanceColor, 3, resolved.effectiveColor);
-            resolved.hasEffectiveColor = true;
-        }
-        if (options.overlayState != nullptr && surfIndex < mapCount)
-        {
-            const int32_t matchedOv =
-                (surfIndex < overrideMap.size()) ? overrideMap[surfIndex] : -1;
-            resolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfIndex,
-                                                         matchedOv);
-            if (!resolved.effectiveVisible || resolved.opacity <= 1.0e-4f)
-            {
-                continue;
-            }
+            continue;
         }
 
         PopulateOverlayUploadInput(surf, zeroCam, 0.0f, scratch.deformedVerts,
                                    scratch.deformedIndices, input);
         ApplyOverlayScaleAndResolvedState(scale, resolved, surf, surfIndex, input);
-        if (input.skipAllRasterStages || input.vertices == nullptr || input.indices == nullptr ||
-            input.vertices->empty() || input.indices->empty())
+        if (!HasValidStaticEmissiveInput(input))
         {
             continue;
         }
@@ -3048,11 +3141,11 @@ void UploadEditorStaticEmissiveOverlays(QrInstance instance,
         for (size_t stageIndex = firstStage; stageIndex < endStage; stageIndex++)
         {
             CollectStaticEmissiveStage(instance, options, cache, input, baseMap, stageIndex,
-                                       batches, passCounts);
+                                       collector);
         }
     }
 
-    UploadStaticEmissiveBatches(instance, batches, cache);
+    UploadStaticEmissiveBatches(instance, collector.batches, cache);
 }
 
 void UploadEditorOverlaySurfaces(QrInstance instance,

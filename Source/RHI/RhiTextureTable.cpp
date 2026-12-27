@@ -265,6 +265,79 @@ void RhiTextureTable::QueueSlotWrite(uint32_t slot,
     }
 }
 
+void RhiTextureTable::QueuePendingTextureWrite(uint32_t slot, bool canBatchNative)
+{
+    if (pendingTextureDirty[slot] == 0u)
+    {
+        return;
+    }
+    nvrhi::ITexture *tex = pendingTextures[slot].Get();
+    const VkImageView view = (canBatchNative && tex != nullptr)
+        ? reinterpret_cast<VkImageView>(static_cast<uintptr_t>(
+              tex->getNativeView(nvrhi::ObjectTypes::VK_ImageView,
+                                 tex->getDesc().format,
+                                 nvrhi::AllSubresources,
+                                 tex->getDesc().dimension,
+                                 false,
+                                 tex->getDesc().defaultComponentMapping)
+                  .integer))
+        : VK_NULL_HANDLE;
+    if (view != VK_NULL_HANDLE)
+    {
+        VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
+        info = {};
+        info.imageView = view;
+        info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet &write = batchWrites.emplace_back();
+        write = {};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = vkDescriptorSet;
+        write.dstBinding = 0u;
+        write.dstArrayElement = slot;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        write.pImageInfo = &info;
+    }
+    else if (tex != nullptr)
+    {
+        rhi::setTexture(device, table, slot, tex);
+    }
+}
+
+void RhiTextureTable::QueuePendingSamplerWrite(uint32_t slot, bool canBatchNative)
+{
+    if (pendingSamplerDirty[slot] == 0u)
+    {
+        return;
+    }
+    nvrhi::ISampler *samp = pendingSamplers[slot].Get();
+    const VkSampler vkSamp = (canBatchNative && samp != nullptr)
+        ? reinterpret_cast<VkSampler>(static_cast<uintptr_t>(
+              samp->getNativeObject(nvrhi::ObjectTypes::VK_Sampler).integer))
+        : VK_NULL_HANDLE;
+    if (vkSamp != VK_NULL_HANDLE)
+    {
+        VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
+        info = {};
+        info.sampler = vkSamp;
+
+        VkWriteDescriptorSet &write = batchWrites.emplace_back();
+        write = {};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = vkDescriptorSet;
+        write.dstBinding = 1u;
+        write.dstArrayElement = slot;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        write.pImageInfo = &info;
+    }
+    else if (samp != nullptr)
+    {
+        rhi::setSampler(device, table, slot, samp);
+    }
+}
+
 void RhiTextureTable::FlushPendingWrites()
 {
     if (!IsCreated())
@@ -287,70 +360,8 @@ void RhiTextureTable::FlushPendingWrites()
     const bool canBatchNative = (vkDevice != VK_NULL_HANDLE && vkDescriptorSet != VK_NULL_HANDLE);
     for (uint32_t slot : pendingDirtySlots)
     {
-        if (pendingTextureDirty[slot] != 0u)
-        {
-            nvrhi::ITexture *tex = pendingTextures[slot].Get();
-            const VkImageView view = (canBatchNative && tex != nullptr)
-                ? reinterpret_cast<VkImageView>(static_cast<uintptr_t>(
-                      tex->getNativeView(nvrhi::ObjectTypes::VK_ImageView,
-                                         tex->getDesc().format,
-                                         nvrhi::AllSubresources,
-                                         tex->getDesc().dimension,
-                                         false,
-                                         tex->getDesc().defaultComponentMapping)
-                          .integer))
-                : VK_NULL_HANDLE;
-            if (view != VK_NULL_HANDLE)
-            {
-                VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
-                info = {};
-                info.imageView = view;
-                info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-                VkWriteDescriptorSet &write = batchWrites.emplace_back();
-                write = {};
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = vkDescriptorSet;
-                write.dstBinding = 0u;
-                write.dstArrayElement = slot;
-                write.descriptorCount = 1u;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-                write.pImageInfo = &info;
-            }
-            else if (tex != nullptr)
-            {
-                rhi::setTexture(device, table, slot, tex);
-            }
-        }
-
-        if (pendingSamplerDirty[slot] != 0u)
-        {
-            nvrhi::ISampler *samp = pendingSamplers[slot].Get();
-            const VkSampler vkSamp = (canBatchNative && samp != nullptr)
-                ? reinterpret_cast<VkSampler>(static_cast<uintptr_t>(
-                      samp->getNativeObject(nvrhi::ObjectTypes::VK_Sampler).integer))
-                : VK_NULL_HANDLE;
-            if (vkSamp != VK_NULL_HANDLE)
-            {
-                VkDescriptorImageInfo &info = batchImageInfos.emplace_back();
-                info = {};
-                info.sampler = vkSamp;
-
-                VkWriteDescriptorSet &write = batchWrites.emplace_back();
-                write = {};
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = vkDescriptorSet;
-                write.dstBinding = 1u;
-                write.dstArrayElement = slot;
-                write.descriptorCount = 1u;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-                write.pImageInfo = &info;
-            }
-            else if (samp != nullptr)
-            {
-                rhi::setSampler(device, table, slot, samp);
-            }
-        }
+        QueuePendingTextureWrite(slot, canBatchNative);
+        QueuePendingSamplerWrite(slot, canBatchNative);
     }
 
     if (!batchWrites.empty())

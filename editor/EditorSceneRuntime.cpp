@@ -2868,6 +2868,121 @@ void ApplySurfaceUploadParamsAndTint(const SurfaceUploadTintArgs &args, QrGeomet
     upload.transform.matrix[2][2] = 1.0f;
 }
 
+struct SurfaceMeshUploadTarget
+{
+    QrInstance instance = nullptr;
+    EditorOverlayCache &overlayCache;
+    const EditorSurface &surface;
+    const SurfaceUploadTintArgs &tintArgs;
+    QrMaterial material = QR_NO_MATERIAL;
+    bool isSkySurface = false;
+    bool hasCutoutBacking = false;
+    std::vector<QrVertex> &meterVertices;
+    const EditorRuntimeLogFn &log;
+};
+
+struct SurfaceMeshUploadSpan
+{
+    uint64_t mainUid = 0;
+    uint64_t backingUid = 0;
+    const QrVertex *verts = nullptr;
+    uint32_t vertCount = 0;
+    const uint32_t *indices = nullptr;
+    uint32_t indexCount = 0;
+};
+
+struct SurfaceSplitChunkArgs
+{
+    size_t surfaceIndex = 0;
+    int32_t slot = -1;
+    float splitCellUnits = 0.0f;
+    uint32_t *splitExtraBudget = nullptr;
+    const SurfaceMeshUploadSpan &sliceSpan;
+};
+
+bool UploadSingleSurfaceMesh(const SurfaceMeshUploadTarget &target,
+                             const SurfaceMeshUploadSpan &span)
+{
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = span.mainUid;
+    upload.flags = target.surface.hasAuthoredNormals
+                       ? 0u
+                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.visibilityType =
+        target.isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = span.vertCount;
+    upload.pVertices = span.verts;
+    upload.indexCount = span.indexCount;
+    upload.pIndices = span.indices;
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = target.material;
+    ApplySurfaceUploadParamsAndTint(target.tintArgs, upload);
+    EditorMetersGeometry(upload, target.meterVertices);
+
+    const QrResult uploadResult = qrUploadGeometry(target.instance, &upload);
+    if (uploadResult != QR_SUCCESS)
+    {
+        EmitLog(target.log, "geometry upload for '" + target.surface.textureName + "': " +
+                                std::string(qrGetResultDescription(uploadResult)));
+        return false;
+    }
+    if (target.hasCutoutBacking)
+    {
+        const CutoutBackingMeshSpan backingSpan{ span.verts, span.vertCount, span.indices,
+                                                 span.indexCount };
+        UploadCutoutBackingGeometry(target.instance,
+                                    target.overlayCache.GetCutoutBackingMaterial(target.instance),
+                                    span.backingUid, target.surface.hasAuthoredNormals,
+                                    backingSpan);
+    }
+    return true;
+}
+
+bool TryUploadSurfaceSplitChunks(const SurfaceMeshUploadTarget &target,
+                                 const SurfaceSplitChunkArgs &args, bool &outResult)
+{
+    std::vector<SpatialCellMesh> splitCells;
+    if (target.isSkySurface || args.splitCellUnits < kStaticSplitMinUnits ||
+        args.splitExtraBudget == nullptr || *args.splitExtraBudget == 0u ||
+        !BuildSpatialSplitCells(args.sliceSpan.verts, args.sliceSpan.vertCount,
+                                args.sliceSpan.indices, args.sliceSpan.indexCount,
+                                args.splitCellUnits, splitCells))
+    {
+        return false;
+    }
+    const uint32_t slotMultiplier = target.hasCutoutBacking ? 2u : 1u;
+    const uint64_t extraCost = uint64_t(splitCells.size() - 1u) * uint64_t(slotMultiplier);
+    if (extraCost > *args.splitExtraBudget)
+    {
+        return false;
+    }
+    *args.splitExtraBudget -= uint32_t(extraCost);
+    for (size_t c = 0u; c < splitCells.size(); c++)
+    {
+        const uint64_t mainUid = MakeSurfaceChunkUploadUniqueId(
+            kStaticChunkUniqueIdPrefix, args.surfaceIndex, args.slot, uint32_t(c));
+        const uint64_t backingUid = MakeSurfaceChunkUploadUniqueId(
+            kStaticChunkBackingUniqueIdPrefix, args.surfaceIndex, args.slot, uint32_t(c));
+        const SurfaceMeshUploadSpan span{
+            mainUid,
+            backingUid,
+            splitCells[c].verts.data(),
+            uint32_t(splitCells[c].verts.size()),
+            splitCells[c].indices.data(),
+            uint32_t(splitCells[c].indices.size()),
+        };
+        if (!UploadSingleSurfaceMesh(target, span))
+        {
+            outResult = false;
+            return true;
+        }
+    }
+    outResult = true;
+    return true;
+}
+
 } // namespace
 
 bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
@@ -2907,80 +3022,28 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         ctx.surface, effectiveParams, surfaceTex, emissionMode,
         PassThroughTypeForSurface(ctx.surface.kind), MaterialEmissionOf(material).valid,
     };
-
-    auto uploadOneMesh = [&](uint64_t mainUid, uint64_t backingUid, const QrVertex *verts,
-                             uint32_t vertCount, const uint32_t *indices,
-                             uint32_t indexCount) -> bool {
-        QrGeometryUploadInfo upload = {};
-        upload.uniqueID = mainUid;
-        upload.flags = ctx.surface.hasAuthoredNormals
-                           ? 0u
-                           : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
-        upload.geomType = QR_GEOMETRY_TYPE_STATIC;
-        upload.visibilityType =
-            isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-        upload.vertexCount = vertCount;
-        upload.pVertices = verts;
-        upload.indexCount = indexCount;
-        upload.pIndices = indices;
-        upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-        upload.geomMaterial.layerMaterials[0] = material;
-        ApplySurfaceUploadParamsAndTint(tintArgs, upload);
-        EditorMetersGeometry(upload, ctx.meterVertices);
-
-        const QrResult uploadResult = qrUploadGeometry(ctx.instance, &upload);
-        if (uploadResult != QR_SUCCESS)
-        {
-            EmitLog(ctx.log, "geometry upload for '" + ctx.surface.textureName + "': " +
-                                 std::string(qrGetResultDescription(uploadResult)));
-            return false;
-        }
-        if (hasCutoutBacking)
-        {
-            const CutoutBackingMeshSpan backingSpan{ verts, vertCount, indices, indexCount };
-            UploadCutoutBackingGeometry(ctx.instance,
-                                        overlayCache.GetCutoutBackingMaterial(ctx.instance),
-                                        backingUid, ctx.surface.hasAuthoredNormals, backingSpan);
-        }
-        return true;
+    const SurfaceMeshUploadTarget target{
+        ctx.instance, overlayCache, ctx.surface, tintArgs, material, isSkySurface,
+        hasCutoutBacking, ctx.meterVertices, ctx.log,
     };
 
-    std::vector<SpatialCellMesh> splitCells;
-    if (!isSkySurface && ctx.splitCellUnits >= kStaticSplitMinUnits &&
-        ctx.splitExtraBudget != nullptr && *ctx.splitExtraBudget > 0u &&
-        BuildSpatialSplitCells(slice.verts, slice.vertCount, slice.indices, slice.indexCount,
-                               ctx.splitCellUnits, splitCells))
+    const SurfaceMeshUploadSpan sliceSpan{
+        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot),
+        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot),
+        slice.verts,
+        slice.vertCount,
+        slice.indices,
+        slice.indexCount,
+    };
+    const SurfaceSplitChunkArgs splitArgs{
+        ctx.surfaceIndex, slot, ctx.splitCellUnits, ctx.splitExtraBudget, sliceSpan,
+    };
+    bool splitResult = false;
+    if (TryUploadSurfaceSplitChunks(target, splitArgs, splitResult))
     {
-        const uint32_t slotMultiplier = hasCutoutBacking ? 2u : 1u;
-        const uint64_t extraCost = uint64_t(splitCells.size() - 1u) * uint64_t(slotMultiplier);
-        if (extraCost <= *ctx.splitExtraBudget)
-        {
-            *ctx.splitExtraBudget -= uint32_t(extraCost);
-            for (size_t c = 0u; c < splitCells.size(); c++)
-            {
-                const uint64_t mainUid = MakeSurfaceChunkUploadUniqueId(
-                    kStaticChunkUniqueIdPrefix, ctx.surfaceIndex, slot, uint32_t(c));
-                const uint64_t backingUid = MakeSurfaceChunkUploadUniqueId(
-                    kStaticChunkBackingUniqueIdPrefix, ctx.surfaceIndex, slot, uint32_t(c));
-                if (!uploadOneMesh(mainUid, backingUid, splitCells[c].verts.data(),
-                                   uint32_t(splitCells[c].verts.size()),
-                                   splitCells[c].indices.data(),
-                                   uint32_t(splitCells[c].indices.size())))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
+        return splitResult;
     }
-
-    const uint64_t uploadUniqueId =
-        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot);
-    const uint64_t backingUniqueId =
-        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot);
-    return uploadOneMesh(uploadUniqueId, backingUniqueId, slice.verts, slice.vertCount,
-                         slice.indices, slice.indexCount);
+    return UploadSingleSurfaceMesh(target, sliceSpan);
 }
 
 bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
@@ -3084,6 +3147,132 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
                      std::to_string(generatedLightBases.size()) + " emitters)");
 }
 
+struct EditorSceneRuntime::StaticSceneUploadArgs
+{
+    QrInstance instance = nullptr;
+    const EditorAssetSource &assets;
+    QrMaterial fallbackMaterial = QR_NO_MATERIAL;
+    std::vector<QrVertex> &meterVertices;
+    const EditorRuntimeLogFn &log;
+};
+
+namespace
+{
+
+void FillSurfaceSlotFaceMask(const StaticSurfaceGroupMasks &groupMasks, size_t surfIndex,
+                             int32_t slot, size_t faceCount, std::vector<uint8_t> &slotMask)
+{
+    slotMask.resize(faceCount);
+    for (size_t f = 0; f < faceCount; f++)
+    {
+        slotMask[f] =
+            (IsFaceEnabledInMask(groupMasks, surfIndex, f) &&
+             FaceGroupInMask(groupMasks, surfIndex, f) == slot)
+                ? 1u
+                : 0u;
+    }
+}
+
+float ChooseStaticSplitBudget(const EditorScene &scene, const EditorMaterialTable &materials,
+                              const StaticSurfaceGroupMasks &groupMasks,
+                              const std::vector<uint8_t> &skipProxy, uint32_t &outExtraBudget)
+{
+    std::vector<StaticSplitCandidate> splitCandidates;
+    const uint32_t baseStaticUploads =
+        CountStaticBaseUploadsAndCandidates(scene, materials, groupMasks, skipProxy,
+                                            splitCandidates);
+    outExtraBudget = kStaticChunkUploadBudget > baseStaticUploads
+                         ? (kStaticChunkUploadBudget - baseStaticUploads)
+                         : 0u;
+    return ChooseStaticSplitCellUnits(scene.surfaces, splitCandidates, outExtraBudget);
+}
+
+bool UploadFallbackStaticMesh(QrInstance instance, const EditorScene &scene,
+                              QrMaterial fallbackMaterial, std::vector<QrVertex> &meterVertices,
+                              const EditorRuntimeLogFn &log)
+{
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = 1;
+    upload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = uint32_t(scene.vertices.size());
+    upload.pVertices = scene.vertices.data();
+    upload.indexCount = uint32_t(scene.indices.size());
+    upload.pIndices = scene.indices.data();
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = fallbackMaterial;
+    ApplyEditorMaterial(EditorMaterialParams{}, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    upload.transform.matrix[0][0] = 1.0f;
+    upload.transform.matrix[1][1] = 1.0f;
+    upload.transform.matrix[2][2] = 1.0f;
+    EditorMetersGeometry(upload, meterVertices);
+    if (const QrResult res = qrUploadGeometry(instance, &upload); res != QR_SUCCESS)
+    {
+        EmitLog(log, "geometry upload: " + std::string(qrGetResultDescription(res)));
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool EditorSceneRuntime::UploadStaticSurfaces(const StaticSceneUploadArgs &args,
+                                              uint32_t &outUploadedSurfaces)
+{
+    const StaticSurfaceGroupMasks groupMasks{ m_faceRenderMask, m_faceGroupIndex, surfaceState };
+    std::vector<uint8_t> skipProxy(scene.surfaces.size(), 0u);
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        skipProxy[i] = ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]) ? 1u : 0u;
+    }
+    uint32_t splitExtraBudget = 0u;
+    const float splitCellUnits =
+        ChooseStaticSplitBudget(scene, materials, groupMasks, skipProxy, splitExtraBudget);
+
+    outUploadedSurfaces = 0;
+    std::vector<int32_t> slots;
+    std::vector<uint8_t> slotMask;
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        const EditorSurface &surface = scene.surfaces[i];
+        const bool hasGroups = SurfaceHasMaterialGroups(i);
+        const EditorMaterialParams &globalParams = materials.For(surface);
+        if (skipProxy[i] != 0u ||
+            (!hasGroups && !ShouldUploadStaticSurface(scene, surface, globalParams)))
+        {
+            continue;
+        }
+        SurfaceSlotUploadContext ctx{
+            args.instance, args.assets, i, surface, args.fallbackMaterial, args.meterVertices,
+            args.log, splitCellUnits, &splitExtraBudget,
+        };
+        if (!hasGroups)
+        {
+            if (!UploadSurfaceGeometrySlot(ctx, -1, globalParams, nullptr))
+            {
+                return false;
+            }
+            outUploadedSurfaces++;
+            continue;
+        }
+        CollectSortedActiveSlots(surface, groupMasks, i, slots);
+        for (const int32_t slot : slots)
+        {
+            const EditorMaterialParams slotParams = ResolveSlotParams(globalParams, surfaceState, slot);
+            FillSurfaceSlotFaceMask(groupMasks, i, slot, surface.faces.size(), slotMask);
+            if (!UploadSurfaceGeometrySlot(ctx, slot, slotParams, &slotMask))
+            {
+                return false;
+            }
+        }
+        outUploadedSurfaces++;
+    }
+    return true;
+}
+
 bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                                               QrMaterial fallbackMaterial,
                                               const EditorRuntimeLogFn &log)
@@ -3108,94 +3297,23 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     RebuildSurfaceMask();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
     m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
-    const StaticSurfaceGroupMasks groupMasks{ m_faceRenderMask, m_faceGroupIndex, surfaceState };
-    std::vector<uint8_t> skipProxy(scene.surfaces.size(), 0u);
-    for (size_t i = 0; i < scene.surfaces.size(); i++)
-    {
-        skipProxy[i] = ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]) ? 1u : 0u;
-    }
-    std::vector<StaticSplitCandidate> splitCandidates;
-    const uint32_t baseStaticUploads =
-        CountStaticBaseUploadsAndCandidates(scene, materials, groupMasks, skipProxy, splitCandidates);
-    uint32_t splitExtraBudget = kStaticChunkUploadBudget > baseStaticUploads
-                                    ? (kStaticChunkUploadBudget - baseStaticUploads)
-                                    : 0u;
-    const float splitCellUnits =
-        ChooseStaticSplitCellUnits(scene.surfaces, splitCandidates, splitExtraBudget);
 
     uint32_t uploadedSurfaces = 0;
     std::vector<QrVertex> meterVertices;
-    std::vector<int32_t> slots;
-    std::vector<uint8_t> slotMask;
-    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    const StaticSceneUploadArgs uploadArgs{
+        instance, assets, fallbackMaterial, meterVertices, log,
+    };
+    if (!UploadStaticSurfaces(uploadArgs, uploadedSurfaces))
     {
-        const EditorSurface &surface = scene.surfaces[i];
-        const bool hasGroups = SurfaceHasMaterialGroups(i);
-        const EditorMaterialParams &globalParams = materials.For(surface);
-        if (skipProxy[i] != 0u || (!hasGroups && !ShouldUploadStaticSurface(scene, surface, globalParams)))
-        {
-            continue;
-        }
-        SurfaceSlotUploadContext ctx{
-            instance, assets, i, surface, fallbackMaterial, meterVertices, log,
-            splitCellUnits, &splitExtraBudget,
-        };
-        if (!hasGroups)
-        {
-            if (!UploadSurfaceGeometrySlot(ctx, -1, globalParams, nullptr))
-            {
-                return false;
-            }
-            uploadedSurfaces++;
-            continue;
-        }
-        CollectSortedActiveSlots(surface, groupMasks, i, slots);
-        slotMask.resize(surface.faces.size());
-        for (const int32_t slot : slots)
-        {
-            const EditorMaterialParams slotParams = ResolveSlotParams(globalParams, surfaceState, slot);
-            for (size_t f = 0; f < surface.faces.size(); f++)
-            {
-                slotMask[f] =
-                    (IsFaceEnabledInMask(groupMasks, i, f) && FaceGroupInMask(groupMasks, i, f) == slot)
-                        ? 1u
-                        : 0u;
-            }
-            if (!UploadSurfaceGeometrySlot(ctx, slot, slotParams, &slotMask))
-            {
-                return false;
-            }
-        }
-        uploadedSurfaces++;
+        return false;
     }
 
     UploadPromotedOverlayGeometries(instance, assets, fallbackMaterial, meterVertices);
 
-    if (scene.surfaces.empty() && !scene.vertices.empty() && !scene.indices.empty())
+    if (scene.surfaces.empty() && !scene.vertices.empty() && !scene.indices.empty() &&
+        !UploadFallbackStaticMesh(instance, scene, fallbackMaterial, meterVertices, log))
     {
-        QrGeometryUploadInfo upload = {};
-        upload.uniqueID = 1;
-        upload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
-        upload.geomType = QR_GEOMETRY_TYPE_STATIC;
-        upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-        upload.vertexCount = uint32_t(scene.vertices.size());
-        upload.pVertices = scene.vertices.data();
-        upload.indexCount = uint32_t(scene.indices.size());
-        upload.pIndices = scene.indices.data();
-        upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-        upload.geomMaterial.layerMaterials[0] = fallbackMaterial;
-        ApplyEditorMaterial(EditorMaterialParams{}, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
-        upload.transform.matrix[0][0] = 1.0f;
-        upload.transform.matrix[1][1] = 1.0f;
-        upload.transform.matrix[2][2] = 1.0f;
-        EditorMetersGeometry(upload, meterVertices);
-        if (const QrResult res = qrUploadGeometry(instance, &upload); res != QR_SUCCESS)
-        {
-            EmitLog(log, "geometry upload: " + std::string(qrGetResultDescription(res)));
-            return false;
-        }
+        return false;
     }
 
     EmitLog(log, "geometry upload: " + std::to_string(uploadedSurfaces) + " surfaces");
@@ -3590,6 +3708,82 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
     return lastResult;
 }
 
+namespace
+{
+
+struct EmissiveAreaUploadSources
+{
+    const EditorScene &scene;
+    const EditorMaterialTable &materials;
+    const std::vector<EditorEmissiveLight> &emissiveLights;
+    const EditorPreparedEmissiveBatch &prepared;
+    const std::vector<EditorEmissiveLight> *extraDynamicLights = nullptr;
+    float timeSeconds = 0.0f;
+};
+
+QrResult UploadPreparedDtalGroups(QrInstance instance, const EditorPreparedEmissiveBatch &prepared,
+                                  const EditorRuntimeLogFn &log)
+{
+    if (prepared.groups.empty())
+    {
+        return QR_SUCCESS;
+    }
+    const QrDtalGroupUploadBatch batch{
+        uint32_t(prepared.groups.size()),
+        prepared.groups.data(),
+        uint32_t(prepared.members.size()),
+        prepared.members.data(),
+    };
+    const QrResult result = qrUploadDtalGroups(instance, &batch);
+    if (result != QR_SUCCESS)
+    {
+        EmitLog(log, "dtal groups: " + std::string(qrGetResultDescription(result)));
+    }
+    return result;
+}
+
+QrResult UploadEmissiveAreaLights(QrInstance instance, const EmissiveAreaUploadSources &src,
+                                  std::vector<QrTexturedAreaLightUploadInfo> &scratch)
+{
+    const size_t extraCount =
+        src.extraDynamicLights != nullptr ? src.extraDynamicLights->size() : 0u;
+    if (src.prepared.animatedIndices.empty() && extraCount == 0u)
+    {
+        return src.prepared.singletons.empty()
+                   ? QR_SUCCESS
+                   : qrUploadTexturedAreaLights(instance, src.prepared.singletons.data(),
+                                                uint32_t(src.prepared.singletons.size()));
+    }
+
+    scratch.clear();
+    scratch.reserve(src.prepared.singletons.size() + src.prepared.animatedIndices.size() +
+                    extraCount);
+    scratch.insert(scratch.end(), src.prepared.singletons.begin(), src.prepared.singletons.end());
+    for (size_t idx : src.prepared.animatedIndices)
+    {
+        const EditorEmissiveLight &entry = src.emissiveLights[idx];
+        QrTexturedAreaLightUploadInfo info = entry.info;
+        ApplyEditorSurfaceAnimatedTcModsToAreaLight(src.scene, src.materials, entry.surfaceIndex,
+                                                    src.timeSeconds, info);
+        EditorMetersAreaLight(info);
+        scratch.push_back(info);
+    }
+    if (src.extraDynamicLights != nullptr)
+    {
+        for (const EditorEmissiveLight &dyn : *src.extraDynamicLights)
+        {
+            QrTexturedAreaLightUploadInfo info = dyn.info;
+            EditorMetersAreaLight(info);
+            scratch.push_back(info);
+        }
+    }
+    return scratch.empty()
+               ? QR_SUCCESS
+               : qrUploadTexturedAreaLights(instance, scratch.data(), uint32_t(scratch.size()));
+}
+
+} // namespace
+
 QrResult EditorSceneRuntime::UploadEmissiveLights(
     QrInstance instance, float timeSeconds,
     const std::vector<EditorEmissiveLight> *extraDynamicLights,
@@ -3609,64 +3803,18 @@ QrResult EditorSceneRuntime::UploadEmissiveLights(
         m_preparedEmissiveCacheValid = true;
     }
 
-    QrResult result = QR_SUCCESS;
-    if (!m_preparedEmissiveCache.groups.empty())
+    const QrResult groupResult =
+        UploadPreparedDtalGroups(instance, m_preparedEmissiveCache, log);
+    if (groupResult != QR_SUCCESS)
     {
-        const QrDtalGroupUploadBatch batch{
-            uint32_t(m_preparedEmissiveCache.groups.size()),
-            m_preparedEmissiveCache.groups.data(),
-            uint32_t(m_preparedEmissiveCache.members.size()),
-            m_preparedEmissiveCache.members.data(),
-        };
-        result = qrUploadDtalGroups(instance, &batch);
-        if (result != QR_SUCCESS)
-        {
-            EmitLog(log, "dtal groups: " + std::string(qrGetResultDescription(result)));
-            return result;
-        }
+        return groupResult;
     }
 
-    if (m_preparedEmissiveCache.animatedIndices.empty() && extraCount == 0u)
-    {
-        if (!m_preparedEmissiveCache.singletons.empty())
-        {
-            result = qrUploadTexturedAreaLights(instance, m_preparedEmissiveCache.singletons.data(),
-                                                uint32_t(m_preparedEmissiveCache.singletons.size()));
-        }
-    }
-    else
-    {
-        m_emissiveUploadScratch.clear();
-        m_emissiveUploadScratch.reserve(m_preparedEmissiveCache.singletons.size() +
-                                        m_preparedEmissiveCache.animatedIndices.size() +
-                                        extraCount);
-        m_emissiveUploadScratch.insert(m_emissiveUploadScratch.end(),
-                                       m_preparedEmissiveCache.singletons.begin(),
-                                       m_preparedEmissiveCache.singletons.end());
-        for (size_t idx : m_preparedEmissiveCache.animatedIndices)
-        {
-            const EditorEmissiveLight &entry = emissiveLights[idx];
-            QrTexturedAreaLightUploadInfo info = entry.info;
-            ApplyEditorSurfaceAnimatedTcModsToAreaLight(scene, materials, entry.surfaceIndex,
-                                                        timeSeconds, info);
-            EditorMetersAreaLight(info);
-            m_emissiveUploadScratch.push_back(info);
-        }
-        if (extraDynamicLights != nullptr)
-        {
-            for (const EditorEmissiveLight &dyn : *extraDynamicLights)
-            {
-                QrTexturedAreaLightUploadInfo info = dyn.info;
-                EditorMetersAreaLight(info);
-                m_emissiveUploadScratch.push_back(info);
-            }
-        }
-        if (!m_emissiveUploadScratch.empty())
-        {
-            result = qrUploadTexturedAreaLights(instance, m_emissiveUploadScratch.data(),
-                                                uint32_t(m_emissiveUploadScratch.size()));
-        }
-    }
+    const EmissiveAreaUploadSources areaSources{
+        scene, materials, emissiveLights, m_preparedEmissiveCache, extraDynamicLights, timeSeconds,
+    };
+    const QrResult result =
+        UploadEmissiveAreaLights(instance, areaSources, m_emissiveUploadScratch);
     if (result != QR_SUCCESS)
     {
         EmitLog(log, "area lights: " + std::string(qrGetResultDescription(result)));

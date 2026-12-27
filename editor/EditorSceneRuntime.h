@@ -353,9 +353,11 @@ private:
                                                          std::vector<QrVertex> &&verts,
                                                          std::vector<uint32_t> &&indices);
     struct SurfaceSlotUploadContext;
+    struct StaticSceneUploadArgs;
     bool UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
                                    const EditorMaterialParams &slotParams,
                                    const std::vector<uint8_t> *slotFaceMask);
+    bool UploadStaticSurfaces(const StaticSceneUploadArgs &args, uint32_t &outUploadedSurfaces);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,

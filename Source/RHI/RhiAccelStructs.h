@@ -667,6 +667,9 @@ private:
     // Retires and clears the whole static set (a level change, or teardown before the handles are
     // dropped directly).
     void RetireStaticSet();
+    void ResetStaticBuildStateForGeneration(uint32_t generation);
+    bool AnyStaticMovableNeedsUpdate(uint32_t frameIndex, uint32_t movableRevision) const;
+    void MarkStaticMovableRefitRevision(uint32_t frameIndex, uint32_t movableRevision);
 
     // The static structure that mirrors 'filter', or null.
     const StaticBlas *FindStaticBlas(uint32_t filter) const;
@@ -728,6 +731,11 @@ private:
     bool EnsureVisibilityProbeBindingSets(uint32_t frameIndex,
                                           nvrhi::IBuffer *pUniformBuffer,
                                           nvrhi::IBuffer *pGeomInstances);
+    bool IsVisibilityProbeReady() const;
+    bool CanRecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  nvrhi::IBuffer *pUniformBuffer,
+                                  nvrhi::IBindingSet *pRayStatsSet) const;
     bool BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pCommandList,
                                        bool rebuildMovable,
                                        std::vector<LiquidWaveBlas> &liquidCandidates);
@@ -760,6 +768,15 @@ private:
                                            nvrhi::IBuffer *dstBuffer,
                                            const ShGeometryInstance *stagingRecords,
                                            const InstanceGeomInfo &info) const;
+    void AppendLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                          const InstanceGeomInfo &info,
+                                          uint32_t bucketOffset) const;
+    void AppendChunkedPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                           const InstanceGeomInfo &info,
+                                           uint32_t bucketOffset) const;
+    void AppendNonLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                             const InstanceGeomInfo &info,
+                                             uint32_t bucketOffset) const;
     void SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList);
     bool BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
                                        uint32_t frameIndex,
@@ -772,6 +789,20 @@ private:
                                            nvrhi::rt::AccelStructBuildFlags buildFlags,
                                            StaticBlas &candidate,
                                            StaticBlas *existing);
+    struct InstancedDrawAppendContext
+    {
+        uint32_t frameIndex = 0u;
+        uint32_t rayCullMaskWorld = 0u;
+        bool allowGeometryWithSkyFlag = false;
+        const ShGeometryInstance *stagingRecords = nullptr;
+        uint32_t stagingCapacity = 0u;
+    };
+    void AppendSingleInstancedTlasInstance(const InstancedDrawAppendContext &ctx,
+                                           uint32_t filterFlags,
+                                           uint32_t slotIndex,
+                                           const QrTransform &transform,
+                                           const CachedInstancedBlas &cached,
+                                           std::vector<nvrhi::rt::InstanceDesc> &instances);
     void AppendInstancedTlasInstances(uint32_t frameIndex,
                                       uint32_t rayCullMaskWorld,
                                       bool allowGeometryWithSkyFlag,
@@ -918,11 +949,36 @@ private:
                                       GeomInfoManager &geomInfoMgr,
                                       VertexDataCopies &copies,
                                       uint64_t geometryInstancesNeeded);
+    void SyncStaticGeomInstanceCache(uint32_t frameIndex,
+                                     const GeomInfoManager &geomInfoMgr,
+                                     VertexDataCopies &copies);
+    void CopySlotGeometryInstance(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  const ShGeometryInstance *stagingRecords,
+                                  VertexDataCopies &copies,
+                                  const InstanceGeomInfo &info);
     void RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
                                 uint32_t frameIndex,
                                 const GeomInfoManager &geomInfoMgr,
                                 VertexDataCopies &copies);
+    void InitializeMatchPrevBuffer(nvrhi::ICommandList *pCommandList,
+                                   const int32_t *matchPrev,
+                                   VkDeviceSize matchPrevSize,
+                                   uint64_t staticMatchRev,
+                                   VertexDataCopies &copies);
+    void UpdateIncrementalMatchPrevSlices(nvrhi::ICommandList *pCommandList,
+                                          const GeomInfoManager &geomInfoMgr,
+                                          const int32_t *matchPrev,
+                                          uint64_t staticMatchRev,
+                                          VertexDataCopies &copies);
     bool EnsureVertexPreprocessUniformSet(nvrhi::IBuffer *pUniformBuffer);
+    bool EnsureVertexPreprocessTargetSet(uint32_t frameIndex,
+                                         nvrhi::IBuffer *const buffers[VERTEX_PREPROCESS_BUFFER_COUNT]);
+    void DispatchVertexPreprocessPass(nvrhi::ICommandList *pCommandList,
+                                      nvrhi::IBindingSet *pTargetSet,
+                                      const ShVertPreprocessing &push,
+                                      bool includeStatic,
+                                      bool splitDynamicAndStatic);
     bool EnsureVertexNormalAccumBuffer(uint32_t requiredVerts);
     bool EnsureTexCoordStagingBuffer(uint64_t neededBytes);
 

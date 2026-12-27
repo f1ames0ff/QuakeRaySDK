@@ -624,6 +624,56 @@ void TestDirtyLightPolicy()
     TestDirtyLightPolicyFlashesAndWeight();
 }
 
+void VerifyFlatUidTableLookups(const qray::FlatUidTable<4096u> &table, uint32_t gen, uint32_t count)
+{
+    bool allFound = true;
+    bool allMissesClean = true;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const uint64_t key = (uint64_t(gen) << 36u) | (uint64_t(i + 1u) * 0x9E3779B97F4A7C15ull);
+        uint32_t value = 0u;
+        if (!table.Find(key, &value) || value != i * 2u + 1u)
+        {
+            allFound = false;
+        }
+        const uint64_t missKey = (uint64_t(gen + 10u) << 36u) | uint64_t(i);
+        if (table.Contains(missKey))
+        {
+            allMissesClean = false;
+        }
+    }
+    CHECK(allFound, "high-fill lookup returns all exact values");
+    CHECK(allMissesClean, "high-fill miss lookups report absent");
+}
+
+void RunFlatUidTableGeneration(qray::FlatUidTable<4096u> &table, uint32_t gen, uint32_t maxEntries)
+{
+    for (uint32_t i = 0u; i < maxEntries; ++i)
+    {
+        const uint64_t key = (uint64_t(gen) << 36u) | (uint64_t(i + 1u) * 0x9E3779B97F4A7C15ull);
+        bool insertedNew = false;
+        CHECK(table.TryInsertOrAssign(key, i * 2u + 1u, &insertedNew) && insertedNew,
+              "high-fill insert gen=%u i=%u", gen, i);
+    }
+    CHECK(table.Size() == maxEntries, "full table reports Capacity - 1 entries");
+
+    VerifyFlatUidTableLookups(table, gen, maxEntries);
+
+    const uint64_t firstKey = (uint64_t(gen) << 36u) | 0x9E3779B97F4A7C15ull;
+    bool updatedNew = true;
+    CHECK(table.TryInsertOrAssign(firstKey, 12345u, &updatedNew) && !updatedNew,
+          "overwrite on full table succeeds without growing");
+    uint32_t updated = 0u;
+    CHECK(table.Find(firstKey, &updated) && updated == 12345u, "overwrite updates stored value");
+
+    bool overflowNew = true;
+    CHECK(!table.TryInsertOrAssign(0xF00DBABE0000ull + gen, 1u, &overflowNew) && !overflowNew,
+          "insert beyond Capacity - 1 is rejected cleanly");
+
+    table.ResetForNextGeneration();
+    CHECK(table.Size() == 0u && !table.Contains(firstKey), "generation reset clears table");
+}
+
 void TestFlatUidTableHighFill()
 {
     constexpr uint32_t kCap = 4096u;
@@ -636,47 +686,7 @@ void TestFlatUidTableHighFill()
     qray::FlatUidTable<kCap> table;
     for (uint32_t gen = 1u; gen <= 3u; ++gen)
     {
-        for (uint32_t i = 0u; i < kMax; ++i)
-        {
-            const uint64_t key = (uint64_t(gen) << 36u) | (uint64_t(i + 1u) * 0x9E3779B97F4A7C15ull);
-            bool insertedNew = false;
-            CHECK(table.TryInsertOrAssign(key, i * 2u + 1u, &insertedNew) && insertedNew,
-                  "high-fill insert gen=%u i=%u", gen, i);
-        }
-        CHECK(table.Size() == kMax, "full table reports Capacity - 1 entries");
-
-        bool allFound = true;
-        bool allMissesClean = true;
-        for (uint32_t i = 0u; i < kMax; ++i)
-        {
-            const uint64_t key = (uint64_t(gen) << 36u) | (uint64_t(i + 1u) * 0x9E3779B97F4A7C15ull);
-            uint32_t value = 0u;
-            if (!table.Find(key, &value) || value != i * 2u + 1u)
-            {
-                allFound = false;
-            }
-            const uint64_t missKey = (uint64_t(gen + 10u) << 36u) | uint64_t(i);
-            if (table.Contains(missKey))
-            {
-                allMissesClean = false;
-            }
-        }
-        CHECK(allFound, "high-fill lookup returns all exact values");
-        CHECK(allMissesClean, "high-fill miss lookups report absent");
-
-        const uint64_t firstKey = (uint64_t(gen) << 36u) | 0x9E3779B97F4A7C15ull;
-        bool updatedNew = true;
-        CHECK(table.TryInsertOrAssign(firstKey, 12345u, &updatedNew) && !updatedNew,
-              "overwrite on full table succeeds without growing");
-        uint32_t updated = 0u;
-        CHECK(table.Find(firstKey, &updated) && updated == 12345u, "overwrite updates stored value");
-
-        bool overflowNew = true;
-        CHECK(!table.TryInsertOrAssign(0xF00DBABE0000ull + gen, 1u, &overflowNew) && !overflowNew,
-              "insert beyond Capacity - 1 is rejected cleanly");
-
-        table.ResetForNextGeneration();
-        CHECK(table.Size() == 0u && !table.Contains(firstKey), "generation reset clears table");
+        RunFlatUidTableGeneration(table, gen, kMax);
     }
 
     table.ForceGenerationForTest(UINT32_MAX);
@@ -696,38 +706,85 @@ void TestFlatUidTableHighFill()
     CHECK(gridUidTable.Size() == 4096u, "grid table tracks all 4096 light UIDs");
 }
 
+struct SyntheticDirtyLight
+{
+    uint64_t uid;
+    float    origin[3];
+    float    reach;
+    float    power;
+};
+
+void BuildSyntheticDirtyLightFrame(std::vector<SyntheticDirtyLight> &out, uint32_t frame)
+{
+    out.clear();
+    for (uint32_t i = 0u; i < 64u; ++i)
+    {
+        out.push_back({ 1000ull + i, { float(i), 0.0f, 1.0f }, 8.0f, 2.0f });
+    }
+    if (frame >= 4u && frame <= 8u)
+    {
+        out.push_back({ 9001ull, { 5.0f, float(frame - 4u) * 0.5f, 1.0f }, 12.0f, 6.0f });
+    }
+}
+
+uint32_t CountAddedOrMovedDirtyLightEvents(const std::vector<SyntheticDirtyLight> &prevLights,
+                                           const std::vector<SyntheticDirtyLight> &curLights,
+                                           const qray::FlatUidTable<8192u> &uidTable,
+                                           std::vector<uint8_t> &matched)
+{
+    uint32_t emittedEvents = 0u;
+    for (const SyntheticDirtyLight &cur : curLights)
+    {
+        uint32_t prevIdx = 0u;
+        if (!uidTable.Find(cur.uid, &prevIdx))
+        {
+            if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false).emit)
+            {
+                emittedEvents++;
+            }
+            continue;
+        }
+        matched[prevIdx] = 1u;
+        const SyntheticDirtyLight &prev = prevLights[prevIdx];
+        const float dx = cur.origin[0] - prev.origin[0];
+        const float dy = cur.origin[1] - prev.origin[1];
+        const float dz = cur.origin[2] - prev.origin[2];
+        if (dx * dx + dy * dy + dz * dz > 0.15f * 0.15f &&
+            qray::ClassifyDirtyLightChange(std::max(cur.power, prev.power), 0.0f, true).emit)
+        {
+            emittedEvents++;
+        }
+    }
+    return emittedEvents;
+}
+
+uint32_t CountRemovedDirtyLightEvents(const std::vector<SyntheticDirtyLight> &prevLights,
+                                      const std::vector<uint8_t> &matched)
+{
+    uint32_t emittedEvents = 0u;
+    for (uint32_t i = 0u; i < uint32_t(prevLights.size()); ++i)
+    {
+        if (matched[i] == 0u &&
+            qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false).emit)
+        {
+            emittedEvents++;
+        }
+    }
+    return emittedEvents;
+}
+
 void TestSteadyStateDirtyAabbConsistency()
 {
-    struct SyntheticLight
-    {
-        uint64_t uid;
-        float    origin[3];
-        float    reach;
-        float    power;
-    };
-
-    std::vector<SyntheticLight> prevLights;
-    std::vector<SyntheticLight> curLights;
+    std::vector<SyntheticDirtyLight> prevLights;
+    std::vector<SyntheticDirtyLight> curLights;
     qray::FlatUidTable<8192u> uidTable;
     std::vector<uint8_t> matched;
 
-    const auto buildFrame = [](std::vector<SyntheticLight> &out, uint32_t frame) {
-        out.clear();
-        for (uint32_t i = 0u; i < 64u; ++i)
-        {
-            out.push_back({ 1000ull + i, { float(i), 0.0f, 1.0f }, 8.0f, 2.0f });
-        }
-        if (frame >= 4u && frame <= 8u)
-        {
-            out.push_back({ 9001ull, { 5.0f, float(frame - 4u) * 0.5f, 1.0f }, 12.0f, 6.0f });
-        }
-    };
-
-    buildFrame(curLights, 0u);
+    BuildSyntheticDirtyLightFrame(curLights, 0u);
     for (uint32_t frame = 1u; frame <= 12u; ++frame)
     {
         std::swap(prevLights, curLights);
-        buildFrame(curLights, frame);
+        BuildSyntheticDirtyLightFrame(curLights, frame);
 
         uidTable.ResetForNextGeneration();
         matched.assign(prevLights.size(), 0u);
@@ -736,37 +793,9 @@ void TestSteadyStateDirtyAabbConsistency()
             uidTable.TryInsertOrAssign(prevLights[i].uid, i, nullptr);
         }
 
-        uint32_t emittedEvents = 0u;
-        for (const SyntheticLight &cur : curLights)
-        {
-            uint32_t prevIdx = 0u;
-            if (!uidTable.Find(cur.uid, &prevIdx))
-            {
-                if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false).emit)
-                {
-                    emittedEvents++;
-                }
-                continue;
-            }
-            matched[prevIdx] = 1u;
-            const SyntheticLight &prev = prevLights[prevIdx];
-            const float dx = cur.origin[0] - prev.origin[0];
-            const float dy = cur.origin[1] - prev.origin[1];
-            const float dz = cur.origin[2] - prev.origin[2];
-            if (dx * dx + dy * dy + dz * dz > 0.15f * 0.15f &&
-                qray::ClassifyDirtyLightChange(std::max(cur.power, prev.power), 0.0f, true).emit)
-            {
-                emittedEvents++;
-            }
-        }
-        for (uint32_t i = 0u; i < uint32_t(prevLights.size()); ++i)
-        {
-            if (matched[i] == 0u &&
-                qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false).emit)
-            {
-                emittedEvents++;
-            }
-        }
+        const uint32_t emittedEvents =
+            CountAddedOrMovedDirtyLightEvents(prevLights, curLights, uidTable, matched) +
+            CountRemovedDirtyLightEvents(prevLights, matched);
 
         const bool expectEvent = (frame >= 4u && frame <= 9u);
         CHECK(expectEvent ? (emittedEvents == 1u) : (emittedEvents == 0u),

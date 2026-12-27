@@ -278,9 +278,14 @@ private:
                         const QrayGpuRequirements &gpuRequirements);
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
+    void InitRhiFrameContextAndTextureTable(const QrInstanceCreateInfo *info);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
     void WireSurfaceStainPassToRtPasses();
     void WireLiquidWavePassToRtPasses();
+    void BindProceduralSkyResourceCallbacks();
+    void BindSurfaceStainResourceCallbacks();
+    void BindLiquidWaveResourceCallbacks();
+    void BindCloudsResourceCallbacks();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
@@ -307,6 +312,13 @@ private:
     QrSmokeRenderMode CopyFogAndSmokeSnapshot(ShGlobalUniform *gu,
                                               std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &outFogVolumes,
                                               uint32_t &outFogVolumeCount) const;
+    struct FrameParticleFeatureFlags;
+    bool HasVolumetricSmokeFeature(const FrameParticleFeatureFlags &flags) const;
+    bool HasActiveStainFeatureState(uint32_t frameIndex,
+                                    const FrameParticleFeatureFlags &flags) const;
+    void FillUniformSceneFeatureFlags(ShGlobalUniform *gu,
+                                      const QrDrawFrameInfo &drawInfo,
+                                      const FrameParticleFeatureFlags &flags) const;
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
     void UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
@@ -459,6 +471,7 @@ private:
     std::shared_ptr<RhiLiquidWavePass>      rhiLiquidWavePass;
 
     friend struct GpuParticleFrameBuilder;
+    friend struct RhiFrameInputBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
 
     uint32_t                                maxGpuParticleCount = 0u;

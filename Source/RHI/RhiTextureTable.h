@@ -192,6 +192,8 @@ private:
                         bool writeTexture,
                         nvrhi::ISampler *sampler,
                         bool writeSampler);
+    void QueuePendingTextureWrite(uint32_t slot, bool canBatchNative);
+    void QueuePendingSamplerWrite(uint32_t slot, bool canBatchNative);
 };
 
 }

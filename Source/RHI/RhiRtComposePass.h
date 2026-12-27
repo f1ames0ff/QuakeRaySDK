@@ -640,6 +640,20 @@ private:
                               uint32_t groupsX,
                               uint32_t groupsY,
                               bool fuseInterleave);
+    struct ComposeResolveMode
+    {
+        bool fuseInterleave = false;
+        bool dryDirectFinal = false;
+    };
+    void RecordComposePostFilterPasses(const RenderInputs &inputs,
+                                       Target &target,
+                                       uint32_t groupsX,
+                                       uint32_t groupsY,
+                                       const ComposeResolveMode &mode);
+    void RecordComposeRasterOverlay(const RenderInputs &inputs, const Target &target) const;
+    void RestoreComposeFrameImages(nvrhi::ICommandList *pCommandList,
+                                   const Target &target,
+                                   bool filterEnabled) const;
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,

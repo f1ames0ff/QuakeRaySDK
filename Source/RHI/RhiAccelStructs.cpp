@@ -1884,6 +1884,77 @@ void MergeSceneFlags(FlagsT &dst, const FlagsT &src)
     dst.hasGlass |= src.hasGlass;
     dst.hasWaterOrAcid |= src.hasWaterOrAcid;
 }
+
+struct StagingRecordView
+{
+    const ShGeometryInstance *records = nullptr;
+    uint32_t capacity = 0u;
+};
+
+StagingRecordView MakeStagingRecordView(GeomInfoManager *geomInfoMgr, uint32_t frameIndex)
+{
+    if (geomInfoMgr == nullptr)
+    {
+        return {};
+    }
+    return {
+        geomInfoMgr->GetStagingData(frameIndex),
+        static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance)),
+    };
+}
+
+bool MatchesStaticFeatureRefresh(VertexCollectorFilterTypeFlags filter,
+                                 bool refreshNonMovable,
+                                 bool refreshMovable,
+                                 bool &isMovable)
+{
+    if ((filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) != 0)
+    {
+        return false;
+    }
+    isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+    return isMovable ? refreshMovable : refreshNonMovable;
+}
+
+template <typename FlagsT>
+void AccumulateBucketGeomFlags(VertexCollectorFilterTypeFlags filter,
+                               uint32_t geomCount,
+                               const StagingRecordView &staging,
+                               FlagsT &dst)
+{
+    if (staging.records == nullptr)
+    {
+        return;
+    }
+    const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+    const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
+    const uint32_t scanCount = std::min(geomCount, bucketMax);
+    if (offset <= staging.capacity && scanCount <= staging.capacity - offset)
+    {
+        for (uint32_t g = 0u; g < scanCount; g++)
+        {
+            AccumulateGeomFlags(staging.records[offset + g].flags, dst);
+        }
+    }
+}
+
+template <typename FlagsT>
+void AccumulateStaticComponentFeatures(const VertexCollector &collector,
+                                       VertexCollectorFilterTypeFlags filter,
+                                       bool isMovable,
+                                       const StagingRecordView &staging,
+                                       FlagsT &nonMovableDst,
+                                       FlagsT &movableDst)
+{
+    const uint32_t geomCount = static_cast<uint32_t>(collector.GetASGeometries(filter).size());
+    if (geomCount == 0u)
+    {
+        return;
+    }
+    FlagsT &dst = isMovable ? movableDst : nonMovableDst;
+    AccumulateFilterFlags(filter, dst);
+    AccumulateBucketGeomFlags(filter, geomCount, staging, dst);
+}
 } // namespace
 
 void RhiAccelStructs::RefreshStaticSceneFeatures(uint32_t frameIndex,
@@ -1901,12 +1972,7 @@ void RhiAccelStructs::RefreshStaticSceneFeatures(uint32_t frameIndex,
         return;
     }
 
-    const ShGeometryInstance *stagingRecords =
-        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
-    const uint32_t stagingCapacity =
-        geomInfoMgr != nullptr
-            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
-            : 0u;
+    const StagingRecordView staging = MakeStagingRecordView(geomInfoMgr.get(), frameIndex);
 
     if (refreshNonMovable)
     {
@@ -1919,41 +1985,18 @@ void RhiAccelStructs::RefreshStaticSceneFeatures(uint32_t frameIndex,
 
     for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
     {
+        bool isMovable = false;
         if (component == nullptr)
         {
             continue;
         }
         const VertexCollectorFilterTypeFlags filter = component->GetFilter();
-        if ((filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) != 0)
+        if (!MatchesStaticFeatureRefresh(filter, refreshNonMovable, refreshMovable, isMovable))
         {
             continue;
         }
-        const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
-        if ((isMovable && !refreshMovable) || (!isMovable && !refreshNonMovable))
-        {
-            continue;
-        }
-        const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
-        if (geomCount == 0u)
-        {
-            continue;
-        }
-
-        SceneFeatureFlags &dst = isMovable ? staticMovableFeatures : staticNonMovableFeatures;
-        AccumulateFilterFlags(filter, dst);
-        if (stagingRecords != nullptr)
-        {
-            const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
-            const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
-            const uint32_t scanCount = std::min(geomCount, bucketMax);
-            if (offset <= stagingCapacity && scanCount <= stagingCapacity - offset)
-            {
-                for (uint32_t g = 0u; g < scanCount; g++)
-                {
-                    AccumulateGeomFlags(stagingRecords[offset + g].flags, dst);
-                }
-            }
-        }
+        AccumulateStaticComponentFeatures(*collector, filter, isMovable, staging,
+                                          staticNonMovableFeatures, staticMovableFeatures);
     }
 
     if (refreshNonMovable && geomInfoMgr != nullptr)
@@ -1992,6 +2035,55 @@ bool RhiAccelStructs::HasWaterOrAcidGeometry(uint32_t frameIndex) const
     return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasWaterOrAcid;
 }
 
+void RhiAccelStructs::ResetStaticBuildStateForGeneration(uint32_t generation)
+{
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        staticGeneration = generation;
+    }
+    RetireStaticSet();
+    staticBuilt = false;
+    staticGeometryCount = 0;
+    staticVertexCount = 0;
+    staticPrimitiveCount = 0;
+    staticNonMovableFeatures = {};
+    staticMovableFeatures = {};
+    cachedStaticFeaturesGeneration = UINT32_MAX;
+    cachedStaticFeaturesRevision = UINT64_MAX;
+    for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+    {
+        for (DynamicBlas &dyn : dynamicBlas[slot])
+        {
+            dyn.peakPrims.clear();
+            dyn.peakVerts.clear();
+        }
+    }
+}
+
+bool RhiAccelStructs::AnyStaticMovableNeedsUpdate(uint32_t frameIndex, uint32_t movableRevision) const
+{
+    for (const StaticBlas &blas : staticBlas)
+    {
+        if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0 &&
+            (!blas.movableBuilt[frameIndex] || blas.movableBuiltRevision[frameIndex] != movableRevision))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RhiAccelStructs::MarkStaticMovableRefitRevision(uint32_t frameIndex, uint32_t movableRevision)
+{
+    for (StaticBlas &blas : staticBlas)
+    {
+        if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0)
+        {
+            blas.movableBuiltRevision[frameIndex] = movableRevision;
+        }
+    }
+}
+
 void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
 {
     frameStaticWorldRebuilds = 0;
@@ -2009,46 +2101,13 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     const uint32_t generation = asManager->GetStaticGeneration();
     if (generation != staticGeneration)
     {
-        {
-            std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
-            staticGeneration = generation;
-        }
-        RetireStaticSet();
-        staticBuilt = false;
-        staticGeometryCount = 0;
-        staticVertexCount = 0;
-        staticPrimitiveCount = 0;
-        staticNonMovableFeatures = {};
-        staticMovableFeatures = {};
-        cachedStaticFeaturesGeneration = UINT32_MAX;
-        cachedStaticFeaturesRevision = UINT64_MAX;
-        for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
-        {
-            for (DynamicBlas &dyn : dynamicBlas[slot])
-            {
-                dyn.peakPrims.clear();
-                dyn.peakVerts.clear();
-            }
-        }
+        ResetStaticBuildStateForGeneration(generation);
     }
 
     const uint32_t movableRevision = asManager->GetStaticMovableRevision();
-    bool anyMovableNeedsUpdate = false;
-    if (staticBuilt)
+    if (staticBuilt && !AnyStaticMovableNeedsUpdate(frameIndex, movableRevision))
     {
-        for (const StaticBlas &blas : staticBlas)
-        {
-            if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0 &&
-                (!blas.movableBuilt[frameIndex] || blas.movableBuiltRevision[frameIndex] != movableRevision))
-            {
-                anyMovableNeedsUpdate = true;
-                break;
-            }
-        }
-        if (!anyMovableNeedsUpdate)
-        {
-            return;
-        }
+        return;
     }
 
     const std::shared_ptr<VertexCollector> &collector = asManager->GetStaticCollector();
@@ -2078,13 +2137,7 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     if (rebuildMovable && staticMovableRefit && CanRefitStaticMovableInPlace(frameIndex, *collector, staticMem))
     {
         const uint32_t refitCount = RefitStaticMovableInPlace(pCommandList, frameIndex, *collector, staticMem);
-        for (StaticBlas &blas : staticBlas)
-        {
-            if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0)
-            {
-                blas.movableBuiltRevision[frameIndex] = movableRevision;
-            }
-        }
+        MarkStaticMovableRefitRevision(frameIndex, movableRevision);
         staticMovableRevision = movableRevision;
         frameStaticMovableRefits += refitCount;
         RefreshStaticSceneFeatures(frameIndex, false, true);
@@ -2517,6 +2570,10 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
                                             bool allowGeometryWithSkyFlag,
                                             std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
+    if (asManager == nullptr)
+    {
+        return;
+    }
     const std::shared_ptr<VertexCollector> &collector = asManager->GetStaticCollector();
     if (collector == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -2735,6 +2792,51 @@ bool RhiAccelStructs::CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList
     return true;
 }
 
+namespace
+{
+bool HasValidCollectorAddresses(VkDeviceAddress vertexAddr,
+                                VkDeviceAddress indexAddr,
+                                VkDeviceAddress transformsAddr,
+                                const VkTransformMatrixKHR *transforms)
+{
+    return vertexAddr != 0 && indexAddr != 0 && transformsAddr != 0 && transforms != nullptr;
+}
+
+template <typename FlagsT>
+void AccumulateDynamicFilterFeatures(const VertexCollector &collector,
+                                     VertexCollectorFilterTypeFlags filter,
+                                     const std::vector<uint8_t> &keptMask,
+                                     const StagingRecordView &staging,
+                                     FlagsT &outFeatures)
+{
+    const uint32_t geomCount = static_cast<uint32_t>(collector.GetASGeometries(filter).size());
+    if (geomCount == 0u)
+    {
+        return;
+    }
+    AccumulateFilterFlags(filter, outFeatures);
+    if (staging.records == nullptr)
+    {
+        return;
+    }
+    const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+    const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
+    const uint32_t scanCount = std::min(geomCount, bucketMax);
+    if (offset > staging.capacity || scanCount > staging.capacity - offset)
+    {
+        return;
+    }
+    for (uint32_t g = 0u; g < scanCount; g++)
+    {
+        if (g < keptMask.size() && keptMask[g] == 0u)
+        {
+            continue;
+        }
+        AccumulateGeomFlags(staging.records[offset + g].flags, outFeatures);
+    }
+}
+} // namespace
+
 void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, const TopLevelDynamicInputs &inputs)
 {
     const uint32_t frameIndex = inputs.frameIndex;
@@ -2764,8 +2866,8 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
     const VkDeviceAddress transformsBufferAddress = collector->GetTransformsBufferAddress();
     const VkTransformMatrixKHR *transforms = collector->GetTransformsStaging();
 
-    if (vertexBufferAddress == 0 || indexBufferAddress == 0 || transformsBufferAddress == 0 ||
-        transforms == nullptr)
+    if (!HasValidCollectorAddresses(vertexBufferAddress, indexBufferAddress,
+                                    transformsBufferAddress, transforms))
     {
         dynamicCreationFailed = true;
         print("Warning: RHI: the engine's dynamic geometry buffers have no device address, no "
@@ -2783,14 +2885,7 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
         transformsBufferAddress, transforms, inputs.rayCullMaskWorld,
         inputs.allowGeometryWithSkyFlag
     };
-
-    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
-    const ShGeometryInstance *stagingRecords =
-        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
-    const uint32_t stagingCapacity =
-        geomInfoMgr != nullptr
-            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
-            : 0u;
+    const StagingRecordView staging = MakeStagingRecordView(asManager->GetGeomInfoManager().get(), frameIndex);
 
     VertexCollectorFilterTypeFlags_IterateOverFlags(
         [&](VertexCollectorFilterTypeFlags filter)
@@ -2800,39 +2895,13 @@ void RhiAccelStructs::PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, 
                 return;
             }
             BuildOrUpdateDynamicFilterBlas(pCommandList, frameIndex, filter, ctx);
-            const DynamicBlas *builtBlas = nullptr;
             for (const DynamicBlas &candidate : dynamicBlas[frameIndex])
             {
                 if (candidate.filter == filter && candidate.active)
                 {
-                    builtBlas = &candidate;
+                    AccumulateDynamicFilterFeatures(*collector, filter, candidate.keptMaskScratch,
+                                                    staging, dynamicFeatures[frameIndex]);
                     break;
-                }
-            }
-            if (builtBlas == nullptr)
-            {
-                return;
-            }
-            const uint32_t geomCount = static_cast<uint32_t>(collector->GetASGeometries(filter).size());
-            if (geomCount > 0u)
-            {
-                AccumulateFilterFlags(filter, dynamicFeatures[frameIndex]);
-                if (stagingRecords != nullptr)
-                {
-                    const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
-                    const uint32_t bucketMax = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter);
-                    const uint32_t scanCount = std::min(geomCount, bucketMax);
-                    if (offset <= stagingCapacity && scanCount <= stagingCapacity - offset)
-                    {
-                        for (uint32_t g = 0u; g < scanCount; g++)
-                        {
-                            if (g < builtBlas->keptMaskScratch.size() && builtBlas->keptMaskScratch[g] == 0u)
-                            {
-                                continue;
-                            }
-                            AccumulateGeomFlags(stagingRecords[offset + g].flags, dynamicFeatures[frameIndex]);
-                        }
-                    }
                 }
             }
         });
@@ -3332,6 +3401,91 @@ bool RhiAccelStructs::EnsureTexCoordStagingBuffer(uint64_t neededBytes)
     return true;
 }
 
+namespace
+{
+struct TexCoordVertexRun
+{
+    uint32_t first = 0;
+    uint32_t end = 0;
+};
+
+void PartitionTexCoordUpdateRuns(const std::vector<VertexCollector::TexCoordUpdateRange> &uvRanges,
+                                 const ShVertex *stagingVerts,
+                                 std::vector<TexCoordVertexRun> &fullRuns,
+                                 std::vector<float> &uploadScratch,
+                                 std::vector<VkBufferCopy> &copyRegions)
+{
+    static_assert(offsetof(ShVertex, texCoordV) == offsetof(ShVertex, texCoordU) + sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer1U) == offsetof(ShVertex, texCoordU) + 2 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer1V) == offsetof(ShVertex, texCoordU) + 3 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer2U) == offsetof(ShVertex, texCoordU) + 4 * sizeof(float) &&
+                  offsetof(ShVertex, texCoordLayer2V) == offsetof(ShVertex, texCoordU) + 5 * sizeof(float),
+                  "ShVertex texCoord layers must be contiguous");
+    constexpr size_t kTexCoordsOffset = offsetof(ShVertex, texCoordU);
+    constexpr size_t kTexCoordsFloats = 6;
+    constexpr size_t kTexCoordsSize = kTexCoordsFloats * sizeof(float);
+
+    for (const VertexCollector::TexCoordUpdateRange &range : uvRanges)
+    {
+        if (range.vertexCount == 0)
+        {
+            continue;
+        }
+
+        if (!range.preserveGpuNormals)
+        {
+            fullRuns.push_back(TexCoordVertexRun{ range.firstVertex, range.firstVertex + range.vertexCount });
+            continue;
+        }
+
+        // Batch GPU-normal-preserving UV updates into one staging writeBuffer + one vkCmdCopyBuffer.
+        for (uint32_t i = 0; i < range.vertexCount; i++)
+        {
+            const uint32_t vertIdx = range.firstVertex + i;
+            const uint64_t srcOffset = uint64_t(uploadScratch.size()) * sizeof(float);
+            const float *srcUv = &stagingVerts[vertIdx].texCoordU;
+            uploadScratch.insert(uploadScratch.end(), srcUv, srcUv + kTexCoordsFloats);
+            copyRegions.push_back(VkBufferCopy{
+                .srcOffset = srcOffset,
+                .dstOffset = uint64_t(vertIdx) * sizeof(ShVertex) + kTexCoordsOffset,
+                .size = kTexCoordsSize,
+            });
+        }
+    }
+}
+
+uint64_t FlushFullVertexRuns(nvrhi::ICommandList *pCommandList,
+                             nvrhi::IBuffer *dstBuffer,
+                             const ShVertex *stagingVerts,
+                             std::vector<TexCoordVertexRun> &fullRuns)
+{
+    std::sort(fullRuns.begin(), fullRuns.end(),
+              [](const TexCoordVertexRun &a, const TexCoordVertexRun &b) { return a.first < b.first; });
+    uint64_t bytesCopied = 0u;
+    uint32_t curFirst = fullRuns[0].first;
+    uint32_t curEnd = fullRuns[0].end;
+    for (size_t i = 1; i < fullRuns.size(); i++)
+    {
+        if (fullRuns[i].first <= curEnd)
+        {
+            curEnd = std::max(curEnd, fullRuns[i].end);
+            continue;
+        }
+        const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
+        const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
+        pCommandList->writeBuffer(dstBuffer, stagingVerts + curFirst, byteSize, byteOffset);
+        bytesCopied += byteSize;
+        curFirst = fullRuns[i].first;
+        curEnd = fullRuns[i].end;
+    }
+    const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
+    const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
+    pCommandList->writeBuffer(dstBuffer, stagingVerts + curFirst, byteSize, byteOffset);
+    bytesCopied += byteSize;
+    return bytesCopied;
+}
+} // namespace
+
 void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandList)
 {
     if (staticVertexDataBuffer == nullptr)
@@ -3353,81 +3507,15 @@ void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandL
         return;
     }
 
-    static_assert(offsetof(ShVertex, texCoordV) == offsetof(ShVertex, texCoordU) + sizeof(float) &&
-                  offsetof(ShVertex, texCoordLayer1U) == offsetof(ShVertex, texCoordU) + 2 * sizeof(float) &&
-                  offsetof(ShVertex, texCoordLayer1V) == offsetof(ShVertex, texCoordU) + 3 * sizeof(float) &&
-                  offsetof(ShVertex, texCoordLayer2U) == offsetof(ShVertex, texCoordU) + 4 * sizeof(float) &&
-                  offsetof(ShVertex, texCoordLayer2V) == offsetof(ShVertex, texCoordU) + 5 * sizeof(float),
-                  "ShVertex texCoord layers must be contiguous");
-    constexpr size_t kTexCoordsOffset = offsetof(ShVertex, texCoordU);
-    constexpr size_t kTexCoordsFloats = 6;
-    constexpr size_t kTexCoordsSize = kTexCoordsFloats * sizeof(float);
-
-    struct VertexRun
-    {
-        uint32_t first = 0;
-        uint32_t end = 0;
-    };
-    std::vector<VertexRun> fullRuns;
+    std::vector<TexCoordVertexRun> fullRuns;
     texCoordUploadScratch.clear();
     texCoordCopyRegions.clear();
-
-    for (const VertexCollector::TexCoordUpdateRange &range : uvRanges)
-    {
-        if (range.vertexCount == 0)
-        {
-            continue;
-        }
-
-        if (!range.preserveGpuNormals)
-        {
-            fullRuns.push_back(VertexRun{ range.firstVertex, range.firstVertex + range.vertexCount });
-            continue;
-        }
-
-        // Batch GPU-normal-preserving UV updates into one staging writeBuffer + one vkCmdCopyBuffer.
-        for (uint32_t i = 0; i < range.vertexCount; i++)
-        {
-            const uint32_t vertIdx = range.firstVertex + i;
-            const uint64_t srcOffset = uint64_t(texCoordUploadScratch.size()) * sizeof(float);
-            const float *srcUv = &stagingVerts[vertIdx].texCoordU;
-            texCoordUploadScratch.insert(texCoordUploadScratch.end(), srcUv, srcUv + kTexCoordsFloats);
-            texCoordCopyRegions.push_back(VkBufferCopy{
-                .srcOffset = srcOffset,
-                .dstOffset = uint64_t(vertIdx) * sizeof(ShVertex) + kTexCoordsOffset,
-                .size = kTexCoordsSize,
-            });
-        }
-    }
+    PartitionTexCoordUpdateRuns(uvRanges, stagingVerts, fullRuns, texCoordUploadScratch, texCoordCopyRegions);
 
     if (!fullRuns.empty())
     {
-        std::sort(fullRuns.begin(), fullRuns.end(),
-                  [](const VertexRun &a, const VertexRun &b) { return a.first < b.first; });
-        uint32_t curFirst = fullRuns[0].first;
-        uint32_t curEnd = fullRuns[0].end;
-        for (size_t i = 1; i < fullRuns.size(); i++)
-        {
-            if (fullRuns[i].first <= curEnd)
-            {
-                curEnd = std::max(curEnd, fullRuns[i].end);
-                continue;
-            }
-            const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
-            const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
-            pCommandList->writeBuffer(staticVertexDataBuffer.Get(),
-                                      stagingVerts + curFirst,
-                                      byteSize, byteOffset);
-            vertexDataCopyBytes += byteSize;
-            curFirst = fullRuns[i].first;
-            curEnd = fullRuns[i].end;
-        }
-        const uint64_t byteOffset = uint64_t(curFirst) * sizeof(ShVertex);
-        const size_t byteSize = size_t(curEnd - curFirst) * sizeof(ShVertex);
-        pCommandList->writeBuffer(staticVertexDataBuffer.Get(),
-                                  stagingVerts + curFirst,
-                                  byteSize, byteOffset);
-        vertexDataCopyBytes += byteSize;
+        vertexDataCopyBytes += FlushFullVertexRuns(pCommandList, staticVertexDataBuffer.Get(),
+                                                   stagingVerts, fullRuns);
     }
 
     if (!texCoordCopyRegions.empty())
@@ -3456,6 +3544,67 @@ void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandL
     }
 }
 
+void RhiAccelStructs::AppendLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                                       const InstanceGeomInfo &info,
+                                                       uint32_t bucketOffset) const
+{
+    const LiquidWaveBlas *lw = FindLiquidWaveBlas(info.filter);
+    if (lw == nullptr || activeLiquidWaveRing >= 3u)
+    {
+        return;
+    }
+    partitionedGeomInstScratch.reserve(lw->originalGeomIndices.size());
+    for (size_t i = 0; i < lw->originalGeomIndices.size(); i++)
+    {
+        const uint32_t origIdx = lw->originalGeomIndices[i];
+        const LiquidWaveGeomSlotMeta &slot = lw->slotMetas[i];
+        ShGeometryInstance rec = stagingRecords[bucketOffset + origIdx];
+        rec.baseVertexIndex = slot.baseSlot0Vertex + activeLiquidWaveRing * slot.ringStrideVertices;
+        rec.prevBaseVertexIndex = hasPrevLiquidWaveRing
+            ? (slot.baseSlot0Vertex + prevLiquidWaveRing * slot.ringStrideVertices)
+            : rec.baseVertexIndex;
+        partitionedGeomInstScratch.push_back(rec);
+    }
+}
+
+void RhiAccelStructs::AppendChunkedPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                                        const InstanceGeomInfo &info,
+                                                        uint32_t bucketOffset) const
+{
+    if (info.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
+    {
+        return;
+    }
+    const ChunkedFilterLayout &layout = chunkOrderByFilter[info.filterId];
+    if (!layout.isChunked)
+    {
+        return;
+    }
+    partitionedGeomInstScratch.reserve(layout.entries.size());
+    for (const ChunkOrderEntry &entry : layout.entries)
+    {
+        ShGeometryInstance rec = stagingRecords[bucketOffset + entry.origGeomIndex];
+        rec.clusterOverride = (rec.clusterOverride & 0xFFFFu) | ((entry.chunkId + 1u) << 16u);
+        partitionedGeomInstScratch.push_back(rec);
+    }
+}
+
+void RhiAccelStructs::AppendNonLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                                          const InstanceGeomInfo &info,
+                                                          uint32_t bucketOffset) const
+{
+    const StaticBlas *sb = FindStaticBlas(info.filter);
+    if (sb == nullptr)
+    {
+        return;
+    }
+    partitionedGeomInstScratch.reserve(sb->nonLiquidOrigGeomIndices.size());
+    for (uint32_t origIdx : sb->nonLiquidOrigGeomIndices)
+    {
+        partitionedGeomInstScratch.push_back(stagingRecords[bucketOffset + origIdx]);
+    }
+}
+
 void RhiAccelStructs::WritePartitionedGeometryInstances(nvrhi::ICommandList *pCommandList,
                                                         nvrhi::IBuffer *dstBuffer,
                                                         const ShGeometryInstance *stagingRecords,
@@ -3471,55 +3620,15 @@ void RhiAccelStructs::WritePartitionedGeometryInstances(nvrhi::ICommandList *pCo
 
     if (info.isPartitionedLiquid)
     {
-        const LiquidWaveBlas *lw = FindLiquidWaveBlas(info.filter);
-        if (lw == nullptr || activeLiquidWaveRing >= 3u)
-        {
-            return;
-        }
-        partitionedGeomInstScratch.reserve(lw->originalGeomIndices.size());
-        for (size_t i = 0; i < lw->originalGeomIndices.size(); i++)
-        {
-            const uint32_t origIdx = lw->originalGeomIndices[i];
-            const LiquidWaveGeomSlotMeta &slot = lw->slotMetas[i];
-            ShGeometryInstance rec = stagingRecords[bucketOffset + origIdx];
-            rec.baseVertexIndex = slot.baseSlot0Vertex + activeLiquidWaveRing * slot.ringStrideVertices;
-            rec.prevBaseVertexIndex = hasPrevLiquidWaveRing
-                ? (slot.baseSlot0Vertex + prevLiquidWaveRing * slot.ringStrideVertices)
-                : rec.baseVertexIndex;
-            partitionedGeomInstScratch.push_back(rec);
-        }
+        AppendLiquidPartitionedInstances(stagingRecords, info, bucketOffset);
     }
     else if (info.isChunkedStatic)
     {
-        if (info.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
-        {
-            return;
-        }
-        const ChunkedFilterLayout &layout = chunkOrderByFilter[info.filterId];
-        if (!layout.isChunked)
-        {
-            return;
-        }
-        partitionedGeomInstScratch.reserve(layout.entries.size());
-        for (const ChunkOrderEntry &entry : layout.entries)
-        {
-            ShGeometryInstance rec = stagingRecords[bucketOffset + entry.origGeomIndex];
-            rec.clusterOverride = (rec.clusterOverride & 0xFFFFu) | ((entry.chunkId + 1u) << 16u);
-            partitionedGeomInstScratch.push_back(rec);
-        }
+        AppendChunkedPartitionedInstances(stagingRecords, info, bucketOffset);
     }
     else
     {
-        const StaticBlas *sb = FindStaticBlas(info.filter);
-        if (sb == nullptr)
-        {
-            return;
-        }
-        partitionedGeomInstScratch.reserve(sb->nonLiquidOrigGeomIndices.size());
-        for (uint32_t origIdx : sb->nonLiquidOrigGeomIndices)
-        {
-            partitionedGeomInstScratch.push_back(stagingRecords[bucketOffset + origIdx]);
-        }
+        AppendNonLiquidPartitionedInstances(stagingRecords, info, bucketOffset);
     }
 
     if (!partitionedGeomInstScratch.empty())
@@ -3563,6 +3672,67 @@ bool RhiAccelStructs::TryCopyPartitionedInstance(nvrhi::ICommandList *pCommandLi
     return true;
 }
 
+void RhiAccelStructs::SyncStaticGeomInstanceCache(uint32_t frameIndex,
+                                                  const GeomInfoManager &geomInfoMgr,
+                                                  VertexDataCopies &copies)
+{
+    const uint64_t staticContentRev = geomInfoMgr.GetStaticContentRevision();
+    if (copies.uploadedStaticGeneration == staticGeneration &&
+        copies.uploadedStaticContentRevision == staticContentRev)
+    {
+        return;
+    }
+    copies.uploadedStaticFilterMask = 0;
+    copies.uploadedStaticGeneration = staticGeneration;
+    copies.uploadedStaticContentRevision = staticContentRev;
+    if (cachedStaticFeaturesGeneration != staticGeneration ||
+        cachedStaticFeaturesRevision != staticContentRev)
+    {
+        RefreshStaticSceneFeatures(frameIndex, true, true);
+        UpdateCombinedSceneFeatures(frameIndex);
+    }
+}
+
+void RhiAccelStructs::CopySlotGeometryInstance(nvrhi::ICommandList *pCommandList,
+                                               uint32_t frameIndex,
+                                               const ShGeometryInstance *stagingRecords,
+                                               VertexDataCopies &copies,
+                                               const InstanceGeomInfo &info)
+{
+    const uint64_t offset = uint64_t(info.offset) * sizeof(ShGeometryInstance);
+    const uint64_t size = uint64_t(info.count) * sizeof(ShGeometryInstance);
+    if (size == 0)
+    {
+        return;
+    }
+
+    if (TryCopyPartitionedInstance(pCommandList, copies, stagingRecords, info, size))
+    {
+        return;
+    }
+
+    if (info.movable && stagingRecords != nullptr)
+    {
+        pCommandList->writeBuffer(copies.geometryInstances.Get(),
+                                  stagingRecords + info.offset, size_t(size), offset);
+    }
+    else
+    {
+        const uint64_t staticBit =
+            (info.isStatic && info.filterId < 64u) ? (1ull << info.filterId) : 0ull;
+        if (staticBit != 0u && (copies.uploadedStaticFilterMask & staticBit) != 0u)
+        {
+            return;
+        }
+
+        pCommandList->copyBuffer(copies.geometryInstances.Get(), offset,
+                                 geometryStagingBuffer[frameIndex].Get(), offset, size);
+        copies.uploadedStaticFilterMask |= staticBit;
+    }
+
+    vertexDataCopyBytes += size;
+}
+
 void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommandList,
                                                    uint32_t frameIndex,
                                                    GeomInfoManager &geomInfoMgr,
@@ -3583,59 +3753,12 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
         copies.uploadedStaticFilterMask = 0;
     }
 
-    const uint64_t staticContentRev = geomInfoMgr.GetStaticContentRevision();
-    if (copies.uploadedStaticGeneration != staticGeneration ||
-        copies.uploadedStaticContentRevision != staticContentRev)
-    {
-        copies.uploadedStaticFilterMask = 0;
-        copies.uploadedStaticGeneration = staticGeneration;
-        copies.uploadedStaticContentRevision = staticContentRev;
-        if (cachedStaticFeaturesGeneration != staticGeneration ||
-            cachedStaticFeaturesRevision != staticContentRev)
-        {
-            RefreshStaticSceneFeatures(frameIndex, true, true);
-            UpdateCombinedSceneFeatures(frameIndex);
-        }
-    }
+    SyncStaticGeomInstanceCache(frameIndex, geomInfoMgr, copies);
 
     const ShGeometryInstance *stagingRecords = geomInfoMgr.GetStagingData(frameIndex);
-
     for (uint32_t i = 0; i < preprocessSlotCount; i++)
     {
-        const uint64_t offset = uint64_t(instanceGeomInfo[i].offset) * sizeof(ShGeometryInstance);
-        const uint64_t size = uint64_t(instanceGeomInfo[i].count) * sizeof(ShGeometryInstance);
-        if (size == 0)
-        {
-            continue;
-        }
-
-        if (TryCopyPartitionedInstance(pCommandList, copies, stagingRecords, instanceGeomInfo[i], size))
-        {
-            continue;
-        }
-
-        if (instanceGeomInfo[i].movable && stagingRecords != nullptr)
-        {
-            pCommandList->writeBuffer(copies.geometryInstances.Get(),
-                                      stagingRecords + instanceGeomInfo[i].offset, size_t(size), offset);
-        }
-        else
-        {
-            const uint64_t staticBit =
-                (instanceGeomInfo[i].isStatic && instanceGeomInfo[i].filterId < 64u)
-                    ? (1ull << instanceGeomInfo[i].filterId)
-                    : 0ull;
-            if (staticBit != 0u && (copies.uploadedStaticFilterMask & staticBit) != 0u)
-            {
-                continue;
-            }
-
-            pCommandList->copyBuffer(copies.geometryInstances.Get(), offset,
-                                     geometryStagingBuffer[frameIndex].Get(), offset, size);
-            copies.uploadedStaticFilterMask |= staticBit;
-        }
-
-        vertexDataCopyBytes += size;
+        CopySlotGeometryInstance(pCommandList, frameIndex, stagingRecords, copies, instanceGeomInfo[i]);
     }
 
     const uint32_t instancedCount = geomInfoMgr.GetInstancedCount(frameIndex);
@@ -3684,66 +3807,55 @@ void RhiAccelStructs::WriteChunkedStaticMatchPrev(nvrhi::ICommandList *pCommandL
     }
 }
 
-void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
-                                             uint32_t frameIndex,
-                                             const GeomInfoManager &geomInfoMgr,
-                                             VertexDataCopies &copies)
+namespace
 {
-    const int32_t *matchPrev = geomInfoMgr.GetMatchPrevData();
-    const VkDeviceSize matchPrevSize = geomInfoMgr.GetMatchPrevSize();
-    if (matchPrev == nullptr || matchPrevSize <= 0)
+uint64_t ComputeMatchPrevWrittenMask(const int32_t *matchPrev)
+{
+    uint64_t writtenMask = 0;
+    for (auto cf : VertexCollectorFilterGroup_ChangeFrequency)
     {
-        return;
-    }
-
-    const nvrhi::IBuffer *prevMatchPtr = copies.matchPrev.Get();
-    if (!EnsureVertexDataCopyBuffer(copies.matchPrev, copies.matchPrevCapacity, uint64_t(matchPrevSize),
-                                    uint64_t(matchPrevSize), sizeof(int32_t), frameIndex, "geometry match"))
-    {
-        vertexDataCreationFailed = true;
-        return;
-    }
-
-    if (copies.matchPrev.Get() != prevMatchPtr)
-    {
-        copies.matchPrevInitialized = false;
-        copies.matchPrevWrittenMask = 0;
-        copies.uploadedMatchPrevStaticRevision = UINT64_MAX;
-        copies.uploadedChunkMatchPrevGeneration = UINT32_MAX;
-    }
-
-    const uint64_t staticMatchRev = geomInfoMgr.GetStaticMatchPrevRevision();
-    if (!copies.matchPrevInitialized)
-    {
-        pCommandList->writeBuffer(copies.matchPrev.Get(), matchPrev, size_t(matchPrevSize), 0);
-        vertexDataCopyBytes += matchPrevSize;
-        copies.matchPrevInitialized = true;
-        copies.uploadedMatchPrevStaticRevision = staticMatchRev;
-        copies.matchPrevWrittenMask = 0;
-        for (auto cf : VertexCollectorFilterGroup_ChangeFrequency)
+        for (auto pt : VertexCollectorFilterGroup_PassThrough)
         {
-            for (auto pt : VertexCollectorFilterGroup_PassThrough)
+            for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
             {
-                for (auto pm : VertexCollectorFilterGroup_PrimaryVisibility)
+                const VertexCollectorFilterTypeFlags flags = cf | pt | pm;
+                const uint32_t baseIndex = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(flags);
+                const uint32_t amount = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(flags);
+                const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(flags);
+                if (filterId < 64u &&
+                    std::any_of(matchPrev + baseIndex, matchPrev + baseIndex + amount,
+                                [](int32_t v) { return v != -1; }))
                 {
-                    const VertexCollectorFilterTypeFlags flags = cf | pt | pm;
-                    const uint32_t baseIndex = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(flags);
-                    const uint32_t amount = VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(flags);
-                    const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(flags);
-                    if (filterId < 64u &&
-                        std::any_of(matchPrev + baseIndex, matchPrev + baseIndex + amount,
-                                    [](int32_t v) { return v != -1; }))
-                    {
-                        copies.matchPrevWrittenMask |= (1ull << filterId);
-                    }
+                    writtenMask |= (1ull << filterId);
                 }
             }
         }
-        WriteChunkedStaticMatchPrev(pCommandList, copies.matchPrev.Get());
-        copies.uploadedChunkMatchPrevGeneration = staticChunkBlas.empty() ? UINT32_MAX : staticGeneration;
-        return;
     }
+    return writtenMask;
+}
+} // namespace
 
+void RhiAccelStructs::InitializeMatchPrevBuffer(nvrhi::ICommandList *pCommandList,
+                                                const int32_t *matchPrev,
+                                                VkDeviceSize matchPrevSize,
+                                                uint64_t staticMatchRev,
+                                                VertexDataCopies &copies)
+{
+    pCommandList->writeBuffer(copies.matchPrev.Get(), matchPrev, size_t(matchPrevSize), 0);
+    vertexDataCopyBytes += matchPrevSize;
+    copies.matchPrevInitialized = true;
+    copies.uploadedMatchPrevStaticRevision = staticMatchRev;
+    copies.matchPrevWrittenMask = ComputeMatchPrevWrittenMask(matchPrev);
+    WriteChunkedStaticMatchPrev(pCommandList, copies.matchPrev.Get());
+    copies.uploadedChunkMatchPrevGeneration = staticChunkBlas.empty() ? UINT32_MAX : staticGeneration;
+}
+
+void RhiAccelStructs::UpdateIncrementalMatchPrevSlices(nvrhi::ICommandList *pCommandList,
+                                                       const GeomInfoManager &geomInfoMgr,
+                                                       const int32_t *matchPrev,
+                                                       uint64_t staticMatchRev,
+                                                       VertexDataCopies &copies)
+{
     uint32_t maxStatic = 0;
     uint32_t maxDynamic = 0;
     geomInfoMgr.GetMatchPrevCopyBounds(maxStatic, maxDynamic);
@@ -3776,6 +3888,44 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
         WriteChunkedStaticMatchPrev(pCommandList, copies.matchPrev.Get());
         copies.uploadedChunkMatchPrevGeneration = staticGeneration;
     }
+}
+
+void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
+                                             uint32_t frameIndex,
+                                             const GeomInfoManager &geomInfoMgr,
+                                             VertexDataCopies &copies)
+{
+    const int32_t *matchPrev = geomInfoMgr.GetMatchPrevData();
+    const VkDeviceSize matchPrevSize = geomInfoMgr.GetMatchPrevSize();
+    if (matchPrev == nullptr || matchPrevSize <= 0)
+    {
+        return;
+    }
+
+    const nvrhi::IBuffer *prevMatchPtr = copies.matchPrev.Get();
+    if (!EnsureVertexDataCopyBuffer(copies.matchPrev, copies.matchPrevCapacity, uint64_t(matchPrevSize),
+                                    uint64_t(matchPrevSize), sizeof(int32_t), frameIndex, "geometry match"))
+    {
+        vertexDataCreationFailed = true;
+        return;
+    }
+
+    if (copies.matchPrev.Get() != prevMatchPtr)
+    {
+        copies.matchPrevInitialized = false;
+        copies.matchPrevWrittenMask = 0;
+        copies.uploadedMatchPrevStaticRevision = UINT64_MAX;
+        copies.uploadedChunkMatchPrevGeneration = UINT32_MAX;
+    }
+
+    const uint64_t staticMatchRev = geomInfoMgr.GetStaticMatchPrevRevision();
+    if (!copies.matchPrevInitialized)
+    {
+        InitializeMatchPrevBuffer(pCommandList, matchPrev, matchPrevSize, staticMatchRev, copies);
+        return;
+    }
+
+    UpdateIncrementalMatchPrevSlices(pCommandList, geomInfoMgr, matchPrev, staticMatchRev, copies);
 
     const uint32_t instMatchBound = geomInfoMgr.GetInstancedMatchPrevBound();
     if (instMatchBound > 0)
@@ -3906,6 +4056,136 @@ bool RhiAccelStructs::EnsureVertexNormalAccumBuffer(uint32_t requiredVerts)
     return true;
 }
 
+bool RhiAccelStructs::EnsureVertexPreprocessTargetSet(
+    uint32_t frameIndex,
+    nvrhi::IBuffer *const buffers[VERTEX_PREPROCESS_BUFFER_COUNT])
+{
+    VertexPreprocessTarget &target = vertexPreprocessTargets[frameIndex];
+    bool sameBuffers = target.set != nullptr;
+    for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
+    {
+        sameBuffers = sameBuffers && target.buffers[i] == buffers[i];
+    }
+    if (sameBuffers)
+    {
+        return true;
+    }
+
+    if (target.set != nullptr)
+    {
+        frameContext->Retire(target.set);
+    }
+    target.set = nullptr;
+
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_VERTEX_BUFFER_STATIC, buffers[0]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_VERTEX_BUFFER_DYNAMIC, buffers[1]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+        BINDING_INDEX_BUFFER_STATIC, buffers[2]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+        BINDING_INDEX_BUFFER_DYNAMIC, buffers[3]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+        BINDING_GEOMETRY_INSTANCES, buffers[4]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_VERTEX_NORMAL_ACCUM, buffers[5]));
+
+    target.set = device->createBindingSet(setDesc, vertexPreprocessVertexDataLayout);
+    if (target.set == nullptr)
+    {
+        // Same as the uniform set above: a failed set creation is permanent.
+        vertexPreprocessCreationFailed = true;
+        print("Warning: RHI: failed to create the vertex-preprocessing binding set, the dynamic "
+              "geometry keeps the uploaded normals");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
+    {
+        target.buffers[i] = buffers[i];
+    }
+    return true;
+}
+
+void RhiAccelStructs::DispatchVertexPreprocessPass(nvrhi::ICommandList *pCommandList,
+                                                   nvrhi::IBindingSet *pTargetSet,
+                                                   const ShVertPreprocessing &push,
+                                                   bool includeStatic,
+                                                   bool splitDynamicAndStatic)
+{
+    if (splitDynamicAndStatic)
+    {
+        nvrhi::ComputeState dynState;
+        dynState.setPipeline(vertexPreprocessPipeline.Get());
+        dynState.addBindingSet(vertexPreprocessUniformSet);
+        dynState.addBindingSet(pTargetSet);
+        pCommandList->setComputeState(dynState);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+
+        nvrhi::ComputeState staticState;
+        staticState.setPipeline(vertexPreprocessAllPipeline.Get());
+        staticState.addBindingSet(vertexPreprocessUniformSet);
+        staticState.addBindingSet(pTargetSet);
+        pCommandList->setComputeState(staticState);
+        pCommandList->setPushConstants(&push, sizeof(push));
+        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+        return;
+    }
+
+    nvrhi::IComputePipeline *pipeline =
+        (includeStatic && vertexPreprocessAllPipeline != nullptr)
+            ? vertexPreprocessAllPipeline.Get()
+            : vertexPreprocessPipeline.Get();
+
+    nvrhi::ComputeState state;
+    state.setPipeline(pipeline);
+    state.addBindingSet(vertexPreprocessUniformSet);
+    state.addBindingSet(pTargetSet);
+
+    pCommandList->setComputeState(state);
+    pCommandList->setPushConstants(&push, sizeof(push));
+    pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
+}
+
+namespace
+{
+bool IsValidVertexPreprocessUniform(nvrhi::IBuffer *pUniformBuffer,
+                                    bool &warnedBadUniform,
+                                    const RhiAccelStructs::PrintFunction &print)
+{
+    if (pUniformBuffer->getDesc().isConstantBuffer && !pUniformBuffer->getDesc().isVolatile)
+    {
+        return true;
+    }
+    if (!warnedBadUniform)
+    {
+        warnedBadUniform = true;
+        print("Warning: RHI: the vertex preprocessing needs the global uniform as a static "
+              "constant-buffer wrap, the dynamic geometry keeps the uploaded normals");
+    }
+    return false;
+}
+
+bool AllVertexPreprocessBuffersPresent(nvrhi::IBuffer *const buffers[], uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (buffers[i] == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t ComputeCollectorGenNormalsEnd(const std::shared_ptr<VertexCollector> &collector, bool enabled)
+{
+    return (enabled && collector != nullptr) ? collector->GetMaxIndexedGenNormalsVertexEnd() : 0u;
+}
+} // namespace
+
 void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 nvrhi::IBuffer *pUniformBuffer,
@@ -3934,25 +4214,15 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
     // pass reads describe this frame's instance list. The validation device requires
     // isConstantBuffer of a ConstantBuffer item and refuses a volatile one
     // (validation-device.cpp:1717-1730).
-    if (!pUniformBuffer->getDesc().isConstantBuffer || pUniformBuffer->getDesc().isVolatile)
+    if (!IsValidVertexPreprocessUniform(pUniformBuffer, warnedBadVertexPreprocessUniform, print))
     {
-        if (!warnedBadVertexPreprocessUniform)
-        {
-            warnedBadVertexPreprocessUniform = true;
-            print("Warning: RHI: the vertex preprocessing needs the global uniform as a static "
-                  "constant-buffer wrap, the dynamic geometry keeps the uploaded normals");
-        }
         return;
     }
 
-    const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
-    const std::shared_ptr<VertexCollector> &dynamicCollector = asManager->GetDynamicCollector(frameIndex);
-    const uint32_t dynVerts = (hasDynamicInstance && dynamicCollector != nullptr)
-        ? dynamicCollector->GetMaxIndexedGenNormalsVertexEnd()
-        : 0u;
-    const uint32_t statVerts = (includeStatic && staticCollector != nullptr)
-        ? staticCollector->GetMaxIndexedGenNormalsVertexEnd()
-        : 0u;
+    const uint32_t dynVerts =
+        ComputeCollectorGenNormalsEnd(asManager->GetDynamicCollector(frameIndex), hasDynamicInstance);
+    const uint32_t statVerts =
+        ComputeCollectorGenNormalsEnd(asManager->GetStaticCollector(), includeStatic);
     if (!EnsureVertexNormalAccumBuffer(std::max(dynVerts, statVerts)))
     {
         return;
@@ -3972,107 +4242,21 @@ void RhiAccelStructs::RecordVertexPreprocessing(nvrhi::ICommandList *pCommandLis
         vertexNormalAccumBuffer.Get(),
     };
 
-    for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
-    {
-        if (buffers[i] == nullptr)
-        {
-            return;
-        }
-    }
-
-    if (!EnsureVertexPreprocessUniformSet(pUniformBuffer))
+    if (!AllVertexPreprocessBuffersPresent(buffers, VERTEX_PREPROCESS_BUFFER_COUNT) ||
+        !EnsureVertexPreprocessUniformSet(pUniformBuffer) ||
+        !EnsureVertexPreprocessTargetSet(frameIndex, buffers))
     {
         return;
-    }
-
-    // Set 1: rebuilt when a copy buffer was replaced (a growth), the pointer keys the same way the
-    // traced passes' vertex-data set does. The replaced set goes through the retire queue, so a
-    // submission that still reads its descriptors keeps them alive.
-    VertexPreprocessTarget &target = vertexPreprocessTargets[frameIndex];
-
-    bool sameBuffers = target.set != nullptr;
-    for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
-    {
-        sameBuffers = sameBuffers && target.buffers[i] == buffers[i];
-    }
-
-    if (!sameBuffers)
-    {
-        if (target.set != nullptr)
-        {
-            frameContext->Retire(target.set);
-        }
-        target.set = nullptr;
-
-        nvrhi::BindingSetDesc setDesc;
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-            BINDING_VERTEX_BUFFER_STATIC, buffers[0]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-            BINDING_VERTEX_BUFFER_DYNAMIC, buffers[1]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-            BINDING_INDEX_BUFFER_STATIC, buffers[2]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-            BINDING_INDEX_BUFFER_DYNAMIC, buffers[3]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-            BINDING_GEOMETRY_INSTANCES, buffers[4]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-            BINDING_VERTEX_NORMAL_ACCUM, buffers[5]));
-
-        target.set = device->createBindingSet(setDesc, vertexPreprocessVertexDataLayout);
-
-        if (target.set == nullptr)
-        {
-            // Same as the uniform set above: a failed set creation is permanent.
-            vertexPreprocessCreationFailed = true;
-            print("Warning: RHI: failed to create the vertex-preprocessing binding set, the dynamic "
-                  "geometry keeps the uploaded normals");
-            return;
-        }
-
-        for (uint32_t i = 0; i < VERTEX_PREPROCESS_BUFFER_COUNT; i++)
-        {
-            target.buffers[i] = buffers[i];
-        }
     }
 
     // One mutually-exclusive dispatch per phase when both dynamic and static indexed normal
     // generation are active so dynamic slots never write g_staticVertices or race on
     // vertexNormalAccumBuffer.
-    if (includeStatic && hasDynamicInstance && dynVerts > 0u && statVerts > 0u &&
-        vertexPreprocessAllPipeline != nullptr)
-    {
-        nvrhi::ComputeState dynState;
-        dynState.setPipeline(vertexPreprocessPipeline.Get());
-        dynState.addBindingSet(vertexPreprocessUniformSet);
-        dynState.addBindingSet(target.set);
-        pCommandList->setComputeState(dynState);
-        pCommandList->setPushConstants(&push, sizeof(push));
-        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
-
-        nvrhi::ComputeState staticState;
-        staticState.setPipeline(vertexPreprocessAllPipeline.Get());
-        staticState.addBindingSet(vertexPreprocessUniformSet);
-        staticState.addBindingSet(target.set);
-        pCommandList->setComputeState(staticState);
-        pCommandList->setPushConstants(&push, sizeof(push));
-        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
-    }
-    else
-    {
-        nvrhi::IComputePipeline *pipeline =
-            (includeStatic && vertexPreprocessAllPipeline != nullptr)
-                ? vertexPreprocessAllPipeline.Get()
-                : vertexPreprocessPipeline.Get();
-
-        nvrhi::ComputeState state;
-        state.setPipeline(pipeline);
-        state.addBindingSet(vertexPreprocessUniformSet);
-        state.addBindingSet(target.set);
-
-        pCommandList->setComputeState(state);
-        pCommandList->setPushConstants(&push, sizeof(push));
-        pCommandList->dispatch(push.tlasInstanceCount, VERTEX_PREPROCESS_DYNAMIC_CHUNKS, 1);
-    }
+    const bool splitDynamicAndStatic =
+        includeStatic && hasDynamicInstance && dynVerts > 0u && statVerts > 0u &&
+        vertexPreprocessAllPipeline != nullptr;
+    DispatchVertexPreprocessPass(pCommandList, vertexPreprocessTargets[frameIndex].set.Get(),
+                                 push, includeStatic, splitDynamicAndStatic);
 }
 
 void RhiAccelStructs::WarnUnresolvedFilter(uint32_t filter)
@@ -4483,6 +4667,58 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
     }
 }
 
+void RhiAccelStructs::AppendSingleInstancedTlasInstance(const InstancedDrawAppendContext &ctx,
+                                                        uint32_t filterFlags,
+                                                        uint32_t slotIndex,
+                                                        const QrTransform &transform,
+                                                        const CachedInstancedBlas &cached,
+                                                        std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    if (!ShouldKeepInstancedDraw(filterFlags, transform, cached))
+    {
+        frameCulledInstancedDrawCount++;
+        return;
+    }
+
+    VkAccelerationStructureInstanceKHR templateInst = {};
+    if (!ASManager::GetTLASInstanceForFilter(filterFlags, ctx.rayCullMaskWorld,
+                                             ctx.allowGeometryWithSkyFlag, templateInst))
+    {
+        return;
+    }
+
+    nvrhi::rt::InstanceDesc inst;
+    static_assert(sizeof(inst.transform) == sizeof(transform));
+    std::memcpy(inst.transform, &transform, sizeof(inst.transform));
+
+    const uint32_t baseFlags =
+        (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
+        ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+    inst.instanceID = baseFlags |
+                      uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) |
+                      ((slotIndex & uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_MASK))
+                       << uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_SHIFT));
+    inst.instanceMask = templateInst.mask;
+    inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
+    inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
+    inst.setBLAS(cached.handle.Get());
+    instances.push_back(inst);
+    frameInstancedInstanceCount++;
+    hasGlassInstances |= (filterFlags & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
+                         uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+    AccumulateFilterFlags(filterFlags, instancedFeatures[ctx.frameIndex]);
+    const uint32_t recordIndex = INSTANCED_GEOM_OFFSET + slotIndex;
+    if (ctx.stagingRecords != nullptr && recordIndex < ctx.stagingCapacity)
+    {
+        AccumulateGeomFlags(ctx.stagingRecords[recordIndex].flags, instancedFeatures[ctx.frameIndex]);
+    }
+    const bool isRefractMask = (inst.instanceMask & INSTANCE_MASK_REFRACT) != 0u;
+    hasRefractInstances |= isRefractMask;
+    hasLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
+    hasDynamicRefractInstances |= isRefractMask;
+    hasDynamicLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
+}
+
 void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
                                                    uint32_t rayCullMaskWorld,
                                                    bool allowGeometryWithSkyFlag,
@@ -4496,13 +4732,10 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
         return;
     }
 
-    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
-    const ShGeometryInstance *stagingRecords =
-        geomInfoMgr != nullptr ? geomInfoMgr->GetStagingData(frameIndex) : nullptr;
-    const uint32_t stagingCapacity =
-        geomInfoMgr != nullptr
-            ? static_cast<uint32_t>(geomInfoMgr->GetBufferSize() / sizeof(ShGeometryInstance))
-            : 0u;
+    const StagingRecordView staging = MakeStagingRecordView(asManager->GetGeomInfoManager().get(), frameIndex);
+    const InstancedDrawAppendContext ctx = {
+        frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag, staging.records, staging.capacity
+    };
 
     for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
     {
@@ -4522,49 +4755,8 @@ void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
             continue;
         }
 
-        if (!ShouldKeepInstancedDraw(draw.filterFlags, draw.transform, blasIt->second))
-        {
-            frameCulledInstancedDrawCount++;
-            continue;
-        }
-
-        VkAccelerationStructureInstanceKHR templateInst = {};
-        if (!ASManager::GetTLASInstanceForFilter(draw.filterFlags, rayCullMaskWorld,
-                                                 allowGeometryWithSkyFlag, templateInst))
-        {
-            continue;
-        }
-
-        nvrhi::rt::InstanceDesc inst;
-        static_assert(sizeof(inst.transform) == sizeof(draw.transform));
-        std::memcpy(inst.transform, &draw.transform, sizeof(inst.transform));
-
-        const uint32_t baseFlags =
-            (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
-            ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
-        inst.instanceID = baseFlags |
-                          uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) |
-                          ((draw.slotIndex & uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_MASK))
-                           << uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_SHIFT));
-        inst.instanceMask = templateInst.mask;
-        inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
-        inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
-        inst.setBLAS(blasIt->second.handle.Get());
-        instances.push_back(inst);
-        frameInstancedInstanceCount++;
-        hasGlassInstances |= (draw.filterFlags & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
-                             uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
-        AccumulateFilterFlags(draw.filterFlags, instancedFeatures[frameIndex]);
-        const uint32_t recordIndex = INSTANCED_GEOM_OFFSET + draw.slotIndex;
-        if (stagingRecords != nullptr && recordIndex < stagingCapacity)
-        {
-            AccumulateGeomFlags(stagingRecords[recordIndex].flags, instancedFeatures[frameIndex]);
-        }
-        const bool isRefractMask = (inst.instanceMask & INSTANCE_MASK_REFRACT) != 0u;
-        hasRefractInstances |= isRefractMask;
-        hasLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
-        hasDynamicRefractInstances |= isRefractMask;
-        hasDynamicLiquidInstances |= isRefractMask && ((inst.instanceMask & INSTANCE_MASK_GLASS) == 0u);
+        AppendSingleInstancedTlasInstance(ctx, draw.filterFlags, draw.slotIndex,
+                                           draw.transform, blasIt->second, instances);
     }
 }
 
@@ -5991,6 +6183,42 @@ RhiAccelStructs::DynamicFilterCounters &RhiAccelStructs::FilterCountersFor(uint3
 namespace
 {
 
+bool TryEvaluateMoverAabb(const ShGeometryInstance &rec,
+                          const DirtyBoundsSource &source,
+                          bool isStaticMovable,
+                          DynamicDirtyKind kind,
+                          std::array<float, 6> &outAabb)
+{
+    const bool hasPrevModel = isStaticMovable || (rec.prevBaseVertexIndex != UINT32_MAX);
+    if (!hasPrevModel)
+    {
+        return false;
+    }
+    if (isStaticMovable && !ModelMatricesDiffer(rec.model, rec.prevModel))
+    {
+        return false;
+    }
+    DynamicDirtyAccumulator acc;
+    SampleDirtyRecord(rec, source, isStaticMovable, acc);
+    if (!acc.HasSamples())
+    {
+        return false;
+    }
+    const DynamicDirtyMotion motion = acc.Motion(kind);
+    const bool moved =
+        motion.hasPrevPose &&
+        (motion.maxDisplacement >= kDynamicDirtyMoverMinDisplacement ||
+         ClassifyDynamicDirtyAabb(motion, false).emit);
+    if (!moved)
+    {
+        return false;
+    }
+    RhiAccelStructs::DirtyDynamicAabb pose = {};
+    acc.PoseBounds(pose.min, pose.max);
+    outAabb = { pose.min[0], pose.min[1], pose.min[2], pose.max[0], pose.max[1], pose.max[2] };
+    return true;
+}
+
 void CollectMoverAabbsForFilter(const VertexCollector *collector,
                                 const VertexCollector *prevCollector,
                                 const ShGeometryInstance *stagingRecords,
@@ -6023,33 +6251,10 @@ void CollectMoverAabbsForFilter(const VertexCollector *collector,
     const uint32_t limit = std::min(geomCount, stagingCount - base);
     for (uint32_t g = 0u; g < limit; ++g)
     {
-        const ShGeometryInstance &rec = stagingRecords[base + g];
-        const bool hasPrevModel = isStaticMovable || (rec.prevBaseVertexIndex != UINT32_MAX);
-        if (!hasPrevModel)
+        std::array<float, 6> aabb = {};
+        if (TryEvaluateMoverAabb(stagingRecords[base + g], source, isStaticMovable, kind, aabb))
         {
-            continue;
-        }
-        if (isStaticMovable && !ModelMatricesDiffer(rec.model, rec.prevModel))
-        {
-            continue;
-        }
-        DynamicDirtyAccumulator acc;
-        SampleDirtyRecord(rec, source, isStaticMovable, acc);
-        if (!acc.HasSamples())
-        {
-            continue;
-        }
-        const DynamicDirtyMotion motion = acc.Motion(kind);
-        const bool moved =
-            motion.hasPrevPose &&
-            (motion.maxDisplacement >= kDynamicDirtyMoverMinDisplacement ||
-             ClassifyDynamicDirtyAabb(motion, false).emit);
-        if (moved)
-        {
-            RhiAccelStructs::DirtyDynamicAabb pose = {};
-            acc.PoseBounds(pose.min, pose.max);
-            outAabbs.push_back(
-                { pose.min[0], pose.min[1], pose.min[2], pose.max[0], pose.max[1], pose.max[2] });
+            outAabbs.push_back(aabb);
         }
     }
 }
@@ -6368,21 +6573,30 @@ bool RhiAccelStructs::EnsureVisibilityProbeBindingSets(uint32_t frameIndex,
                nvrhi::BindingSetItem::StructuredBuffer_SRV(0, chunkBuf));
 }
 
+bool RhiAccelStructs::IsVisibilityProbeReady() const
+{
+    return device != nullptr && visibilityProbePipeline != nullptr &&
+           !visibilityProbeCreationFailed && visibilityChunkGraph.IsCullingActive() &&
+           chunkAabbBuffer != nullptr && chunkAabbCount != 0u && !vertexDataCreationFailed;
+}
+
+bool RhiAccelStructs::CanRecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                                               uint32_t frameIndex,
+                                               nvrhi::IBuffer *pUniformBuffer,
+                                               nvrhi::IBindingSet *pRayStatsSet) const
+{
+    return IsVisibilityProbeReady() && pCommandList != nullptr &&
+           frameIndex < MAX_FRAMES_IN_FLIGHT && topLevel[frameIndex] != nullptr &&
+           pUniformBuffer != nullptr && pRayStatsSet != nullptr &&
+           pUniformBuffer->getDesc().isConstantBuffer && !pUniformBuffer->getDesc().isVolatile;
+}
+
 void RhiAccelStructs::RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
                                             uint32_t frameIndex,
                                             nvrhi::IBuffer *pUniformBuffer,
                                             nvrhi::IBindingSet *pRayStatsSet)
 {
-    if (device == nullptr || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
-        visibilityProbePipeline == nullptr || visibilityProbeCreationFailed ||
-        !visibilityChunkGraph.IsCullingActive() || chunkAabbBuffer == nullptr || chunkAabbCount == 0u ||
-        topLevel[frameIndex] == nullptr || pUniformBuffer == nullptr || pRayStatsSet == nullptr ||
-        vertexDataCreationFailed)
-    {
-        return;
-    }
-
-    if (!pUniformBuffer->getDesc().isConstantBuffer || pUniformBuffer->getDesc().isVolatile)
+    if (!CanRecordVisibilityProbe(pCommandList, frameIndex, pUniformBuffer, pRayStatsSet))
     {
         return;
     }

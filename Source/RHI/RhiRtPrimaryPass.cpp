@@ -198,6 +198,25 @@ void LogMessage(const RhiRtPrimaryPass::PrintFunction &print, const std::string 
     }
 }
 
+bool EnsurePrimaryTileBuffer(nvrhi::IDevice *pDevice,
+                             const RhiRtPrimaryPass::PrintFunction &print,
+                             nvrhi::BufferHandle &buffer,
+                             const nvrhi::BufferDesc &desc,
+                             const char *pWarning)
+{
+    if (buffer != nullptr)
+    {
+        return true;
+    }
+    buffer = rhi::createBuffer(pDevice, desc, desc.debugName);
+    if (buffer == nullptr)
+    {
+        LogMessage(print, pWarning);
+        return false;
+    }
+    return true;
+}
+
 }
 
 RhiRtPrimaryPass::RhiRtPrimaryPass() = default;
@@ -303,25 +322,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
     raygenShader = nullptr;
 }
 
-bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
-                             rhi::RhiFrameContext *pFrameContext,
-                             rhi::RhiTextureTable *pTextureTable,
-                             RayStats *pRayStats,
-                             const char *pShaderFolderPath,
-                             PrintFunction pfnPrint)
+bool RhiRtPrimaryPass::ValidateCreateInputs()
 {
-    if (created)
-    {
-        return true;
-    }
-
-    device = pDevice;
-    print = std::move(pfnPrint);
-    shaderFolderPath = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
-    frameContext = pFrameContext;
-    textureTable = pTextureTable;
-    rayStats = pRayStats;
-
     if (device == nullptr)
     {
         LogMessage(print, "Warning: RHI: the primary RT pass needs an RHI device");
@@ -354,8 +356,18 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // Defer loading/building the fallback CmPrimary compute pipeline until compute vis-buffer is
-    // unavailable or a frame explicitly requires glassBlur. Shared layouts and bindings are always created.
+    return true;
+}
+
+bool RhiRtPrimaryPass::ArePrimaryLayoutsCreated() const
+{
+    return tlasLayout != nullptr && framebufferLayout != nullptr && uniformLayout != nullptr &&
+           vertexDataLayout != nullptr && cubemapLayout != nullptr && renderCubemapLayout != nullptr &&
+           rayStatsLayout != nullptr;
+}
+
+bool RhiRtPrimaryPass::CreateBindingLayouts()
+{
     {
         // Set 0: the top-level AS at raw binding 0.
         nvrhi::BindingLayoutDesc desc;
@@ -456,11 +468,43 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         rayStatsLayout = device->createBindingLayout(desc);
     }
 
-    if (tlasLayout == nullptr || framebufferLayout == nullptr || uniformLayout == nullptr ||
-        vertexDataLayout == nullptr || cubemapLayout == nullptr || renderCubemapLayout == nullptr ||
-        rayStatsLayout == nullptr)
+    if (!ArePrimaryLayoutsCreated())
     {
         LogMessage(print, "Warning: RHI: failed to create a primary RT pass binding layout");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
+                             rhi::RhiFrameContext *pFrameContext,
+                             rhi::RhiTextureTable *pTextureTable,
+                             RayStats *pRayStats,
+                             const char *pShaderFolderPath,
+                             PrintFunction pfnPrint)
+{
+    if (created)
+    {
+        return true;
+    }
+
+    device = pDevice;
+    print = std::move(pfnPrint);
+    shaderFolderPath = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
+    frameContext = pFrameContext;
+    textureTable = pTextureTable;
+    rayStats = pRayStats;
+
+    if (!ValidateCreateInputs())
+    {
+        return false;
+    }
+
+    // Defer loading/building the fallback CmPrimary compute pipeline until compute vis-buffer is
+    // unavailable or a frame explicitly requires glassBlur. Shared layouts and bindings are always created.
+    if (!CreateBindingLayouts())
+    {
         return false;
     }
 
@@ -811,16 +855,13 @@ void RhiRtPrimaryPass::SetRenderCubemaps(nvrhi::ITexture *pCubemap,
     renderCubemapSampler = pSampler;
 }
 
-bool RhiRtPrimaryPass::PrepareFramebuffers(Target &target, uint32_t frameIndex,
-                                           const Framebuffers *pFramebuffers,
-                                           uint32_t width, uint32_t height, nvrhi::ICommandList *pCommandList)
+bool RhiRtPrimaryPass::GatherFramebufferImages(FramebufferImageBatch &outBatch,
+                                               uint32_t frameIndex,
+                                               const Framebuffers *pFramebuffers,
+                                               uint32_t width,
+                                               uint32_t height)
 {
     const ResolutionState resolutionState = { width, height, width, height };
-    uint64_t imageHandles[FRAMEBUFFER_UAV_COUNT] = {};
-    uint64_t imageViews[FRAMEBUFFER_UAV_COUNT] = {};
-    VkFormat imageFormats[FRAMEBUFFER_UAV_COUNT] = {};
-    VkExtent2D imageExtents[FRAMEBUFFER_UAV_COUNT] = {};
-
     for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
     {
         const FramebufferImageIndex index = FRAMEBUFFER_UAV_IMAGES[i];
@@ -841,12 +882,12 @@ bool RhiRtPrimaryPass::PrepareFramebuffers(Target &target, uint32_t frameIndex,
         const auto [image, view, format, extent] =
             pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
 
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
+        outBatch.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        outBatch.views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        outBatch.formats[i] = format;
+        outBatch.extents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
 
-        if (imageHandles[i] == 0)
+        if (outBatch.handles[i] == 0)
         {
             if (!warnedMissingFramebuffers)
             {
@@ -856,43 +897,66 @@ bool RhiRtPrimaryPass::PrepareFramebuffers(Target &target, uint32_t frameIndex,
             return false;
         }
     }
+    return true;
+}
 
+bool RhiRtPrimaryPass::WrapFramebufferImages(Target &target,
+                                             uint32_t frameIndex,
+                                             const FramebufferImageBatch &batch,
+                                             uint32_t width,
+                                             uint32_t height)
+{
     bool framebuffersChanged = target.width != width || target.height != height;
     for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
     {
         framebuffersChanged = framebuffersChanged ||
-                              target.imageHandles[i] != imageHandles[i] ||
-                              target.imageWidths[i] != imageExtents[i].width ||
-                              target.imageHeights[i] != imageExtents[i].height;
+                              target.imageHandles[i] != batch.handles[i] ||
+                              target.imageWidths[i] != batch.extents[i].width ||
+                              target.imageHeights[i] != batch.extents[i].height;
     }
 
-    if (framebuffersChanged)
+    if (!framebuffersChanged)
     {
-        ReleaseFramebufferTarget(target);
+        return true;
+    }
 
-        for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtPrimaryPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_UAV_IMAGES[i]] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
+            device, batch.handles[i], batch.views[i], batch.formats[i],
+            batch.extents[i].width, batch.extents[i].height, debugName);
+
+        if (target.framebufferTextures[i] == nullptr)
         {
-            const std::string debugName = std::string("RhiRtPrimaryPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_UAV_IMAGES[i]] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a primary RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return false;
-            }
-            target.imageWidths[i] = imageExtents[i].width;
-            target.imageHeights[i] = imageExtents[i].height;
+            LogMessage(print, "Warning: RHI: failed to wrap a primary RT pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
         }
+        target.imageWidths[i] = batch.extents[i].width;
+        target.imageHeights[i] = batch.extents[i].height;
+    }
 
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
+    std::memcpy(target.imageHandles, batch.handles, sizeof(target.imageHandles));
+    target.width = width;
+    target.height = height;
+    return true;
+}
+
+bool RhiRtPrimaryPass::PrepareFramebuffers(Target &target, uint32_t frameIndex,
+                                           const Framebuffers *pFramebuffers,
+                                           uint32_t width, uint32_t height, nvrhi::ICommandList *pCommandList)
+{
+    FramebufferImageBatch batch;
+    if (!GatherFramebufferImages(batch, frameIndex, pFramebuffers, width, height) ||
+        !WrapFramebufferImages(target, frameIndex, batch, width, height))
+    {
+        return false;
     }
 
     return EnsureFramebufferSet(target) && EnsureOccluderDepthTarget(target, frameIndex, width, height, pCommandList);
@@ -1007,29 +1071,21 @@ void RhiRtPrimaryPass::RecordFallbackRt(nvrhi::ICommandList *pCommandList,
     pCommandList->dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 }
 
-void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
-                             uint32_t frameIndex,
-                             nvrhi::rt::IAccelStruct *pTopLevel,
-                             nvrhi::IBuffer *pUniformBuffer,
-                             const VertexData &vertexData,
-                             const Framebuffers *pFramebuffers,
-                             uint32_t width,
-                             uint32_t height,
-                             bool glassBlurEnabled)
+void RhiRtPrimaryPass::Render(const RenderParams &params)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (!created || params.pCommandList == nullptr || params.frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
-    ResetReflRefrIndirectArgs(pCommandList, targets[frameIndex]);
+    ResetReflRefrIndirectArgs(params.pCommandList, targets[params.frameIndex]);
 
-    if (width == 0 || height == 0)
+    if (params.width == 0 || params.height == 0)
     {
         return;
     }
 
-    if (pTopLevel == nullptr)
+    if (params.pTopLevel == nullptr)
     {
         if (!warnedMissingTopLevel)
         {
@@ -1039,7 +1095,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pFramebuffers == nullptr)
+    if (params.pFramebuffers == nullptr)
     {
         if (!warnedMissingFramebuffers)
         {
@@ -1049,7 +1105,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pUniformBuffer == nullptr)
+    if (params.pUniformBuffer == nullptr)
     {
         if (!warnedMissingUniform)
         {
@@ -1059,7 +1115,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (!vertexData.IsComplete())
+    if (!params.vertexData.IsComplete())
     {
         if (!warnedMissingVertexData)
         {
@@ -1069,44 +1125,44 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    Target &target = targets[frameIndex];
-    if (!PrepareFramebuffers(target, frameIndex, pFramebuffers, width, height, pCommandList) ||
-        !PrepareTlasSet(target, pTopLevel) ||
-        !PrepareUniformSet(target, pUniformBuffer) ||
-        !PrepareVertexDataSet(target, vertexData))
+    Target &target = targets[params.frameIndex];
+    if (!PrepareFramebuffers(target, params.frameIndex, params.pFramebuffers, params.width, params.height, params.pCommandList) ||
+        !PrepareTlasSet(target, params.pTopLevel) ||
+        !PrepareUniformSet(target, params.pUniformBuffer) ||
+        !PrepareVertexDataSet(target, params.vertexData))
     {
         return;
     }
 
-    PrepareRayStatsSet(frameIndex);
+    PrepareRayStatsSet(params.frameIndex);
 
     for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
     {
-        pCommandList->beginTrackingTextureState(
+        params.pCommandList->beginTrackingTextureState(
             target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
 
-    textureTable->TrackPendingTextures(pCommandList);
+    textureTable->TrackPendingTextures(params.pCommandList);
 
     if (!PrepareRenderCubemapSet())
     {
         return;
     }
 
-    surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
-    liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
+    surfaceStainBinding.EnsureFallbackInitialized(params.pCommandList);
+    liquidWaveBinding.EnsureFallbackInitialized(params.pCommandList);
 
     const bool useComputeVisBuf =
-        !glassBlurEnabled &&
+        !params.glassBlurEnabled &&
         computePipelinesReady &&
         device->queryFeatureSupport(nvrhi::Feature::RayQuery);
     if (useComputeVisBuf)
     {
-        RecordComputeVisBuf(pCommandList, frameIndex, target, width, height);
+        RecordComputeVisBuf(params.pCommandList, params.frameIndex, target, params.width, params.height);
     }
     else if (EnsureFallbackRtPipelineCreated())
     {
-        RecordFallbackRt(pCommandList, frameIndex, target, width, height);
+        RecordFallbackRt(params.pCommandList, params.frameIndex, target, params.width, params.height);
     }
 }
 
@@ -1173,20 +1229,15 @@ void RhiRtPrimaryPass::ReleasePrimaryTileTarget(Target &target)
     target.tileCapacity = 0u;
 }
 
-bool RhiRtPrimaryPass::EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles)
+bool RhiRtPrimaryPass::ArePrimaryTileResourcesReady(const Target &target, uint32_t maxTiles) const
 {
-    if (target.tileCoordsBuf != nullptr && target.tileCapacity >= maxTiles &&
-        target.tileArgsUavBuf != nullptr && target.tileArgsIndirectBuf != nullptr &&
-        target.primaryTilesSet != nullptr)
-    {
-        return true;
-    }
+    return target.tileCoordsBuf != nullptr && target.tileCapacity >= maxTiles &&
+           target.tileArgsUavBuf != nullptr && target.tileArgsIndirectBuf != nullptr &&
+           target.primaryTilesSet != nullptr;
+}
 
-    if (target.tileCoordsBuf != nullptr && target.tileCapacity < maxTiles)
-    {
-        ReleasePrimaryTileTarget(target);
-    }
-
+bool RhiRtPrimaryPass::EnsurePrimaryTileBuffers(Target &target, uint32_t frameIndex, uint32_t maxTiles)
+{
     if (target.tileCoordsBuf == nullptr)
     {
         nvrhi::BufferDesc coordsDesc;
@@ -1196,47 +1247,53 @@ bool RhiRtPrimaryPass::EnsurePrimaryTileResources(Target &target, uint32_t frame
         coordsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
         coordsDesc.keepInitialState = true;
         coordsDesc.debugName = "RhiRtPrimaryPass_TileCoords frame " + std::to_string(frameIndex);
-        target.tileCoordsBuf = rhi::createBuffer(device, coordsDesc, coordsDesc.debugName);
-        if (target.tileCoordsBuf == nullptr)
+        if (!EnsurePrimaryTileBuffer(device, print, target.tileCoordsBuf, coordsDesc,
+                                     "Warning: RHI: failed to create the primary tile coords buffer"))
         {
-            LogMessage(print, "Warning: RHI: failed to create the primary tile coords buffer");
             return false;
         }
         target.tileCapacity = maxTiles;
     }
 
-    if (target.tileArgsUavBuf == nullptr)
+    nvrhi::BufferDesc argsDesc;
+    argsDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
+    argsDesc.structStride = sizeof(uint32_t);
+    argsDesc.canHaveUAVs = true;
+    argsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    argsDesc.keepInitialState = true;
+    argsDesc.debugName = "RhiRtPrimaryPass_TileArgsUav frame " + std::to_string(frameIndex);
+    if (!EnsurePrimaryTileBuffer(device, print, target.tileArgsUavBuf, argsDesc,
+                                 "Warning: RHI: failed to create the primary tile args UAV buffer"))
     {
-        nvrhi::BufferDesc argsDesc;
-        argsDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
-        argsDesc.structStride = sizeof(uint32_t);
-        argsDesc.canHaveUAVs = true;
-        argsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-        argsDesc.keepInitialState = true;
-        argsDesc.debugName = "RhiRtPrimaryPass_TileArgsUav frame " + std::to_string(frameIndex);
-        target.tileArgsUavBuf = rhi::createBuffer(device, argsDesc, argsDesc.debugName);
-        if (target.tileArgsUavBuf == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary tile args UAV buffer");
-            return false;
-        }
+        return false;
     }
 
-    if (target.tileArgsIndirectBuf == nullptr)
+    nvrhi::BufferDesc indDesc;
+    indDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
+    indDesc.structStride = sizeof(uint32_t);
+    indDesc.isDrawIndirectArgs = true;
+    indDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
+    indDesc.keepInitialState = true;
+    indDesc.debugName = "RhiRtPrimaryPass_TileArgsIndirect frame " + std::to_string(frameIndex);
+    return EnsurePrimaryTileBuffer(device, print, target.tileArgsIndirectBuf, indDesc,
+                                   "Warning: RHI: failed to create the primary tile indirect args buffer");
+}
+
+bool RhiRtPrimaryPass::EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles)
+{
+    if (ArePrimaryTileResourcesReady(target, maxTiles))
     {
-        nvrhi::BufferDesc indDesc;
-        indDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
-        indDesc.structStride = sizeof(uint32_t);
-        indDesc.isDrawIndirectArgs = true;
-        indDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
-        indDesc.keepInitialState = true;
-        indDesc.debugName = "RhiRtPrimaryPass_TileArgsIndirect frame " + std::to_string(frameIndex);
-        target.tileArgsIndirectBuf = rhi::createBuffer(device, indDesc, indDesc.debugName);
-        if (target.tileArgsIndirectBuf == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary tile indirect args buffer");
-            return false;
-        }
+        return true;
+    }
+
+    if (target.tileCoordsBuf != nullptr && target.tileCapacity < maxTiles)
+    {
+        ReleasePrimaryTileTarget(target);
+    }
+
+    if (!EnsurePrimaryTileBuffers(target, frameIndex, maxTiles))
+    {
+        return false;
     }
 
     if (target.primaryTilesSet == nullptr)

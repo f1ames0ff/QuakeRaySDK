@@ -132,6 +132,10 @@ void TestWallIsolationAndDoorGap()
     Check(scene.chunkA != scene.chunkB && scene.chunkA != scene.chunkC && scene.chunkB != scene.chunkC,
           "all three rooms must map to distinct chunk IDs");
     Check(snap.connectivity != nullptr, "connectivity array must be populated");
+    if (snap.connectivity == nullptr)
+    {
+        return;
+    }
 
     Check(!snap.connectivity[scene.chunkA].Test(scene.chunkB), "solid wall must disconnect Room A and Room B");
     Check(!snap.connectivity[scene.chunkB].Test(scene.chunkA), "solid wall must disconnect Room B and Room A");

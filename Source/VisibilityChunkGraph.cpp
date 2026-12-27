@@ -510,9 +510,9 @@ public:
             BvhTri tri = {};
             InitEmptyAabb(tri.minB, tri.maxB);
             bool ok = true;
-            for (int v = 0; v < 3; ++v)
+            for (size_t v = 0u; v < 3u; ++v)
             {
-                const float p[3] = { rt[size_t(v * 3)], rt[size_t(v * 3 + 1)], rt[size_t(v * 3 + 2)] };
+                const float p[3] = { rt[v * 3u], rt[v * 3u + 1u], rt[v * 3u + 2u] };
                 ok = ok && IsFinite3(p);
                 ExpandAabb(tri.minB, tri.maxB, p, p);
             }
@@ -520,12 +520,12 @@ public:
             {
                 continue;
             }
-            for (int k = 0; k < 3; ++k)
+            for (size_t k = 0u; k < 3u; ++k)
             {
-                tri.v0[k] = rt[size_t(k)];
-                tri.e1[k] = rt[size_t(3 + k)] - rt[size_t(k)];
-                tri.e2[k] = rt[size_t(6 + k)] - rt[size_t(k)];
-                tri.centroid[k] = (rt[size_t(k)] + rt[size_t(3 + k)] + rt[size_t(6 + k)]) * (1.0f / 3.0f);
+                tri.v0[k] = rt[k];
+                tri.e1[k] = rt[3u + k] - rt[k];
+                tri.e2[k] = rt[6u + k] - rt[k];
+                tri.centroid[k] = (rt[k] + rt[3u + k] + rt[6u + k]) * (1.0f / 3.0f);
             }
             tris.push_back(tri);
         }
@@ -620,10 +620,11 @@ private:
             return nodeIdx;
         }
         const uint32_t midOffset = count / 2u;
+        const ptrdiff_t startOff = static_cast<ptrdiff_t>(start);
         std::nth_element(
-            triOrder.begin() + static_cast<ptrdiff_t>(start),
-            triOrder.begin() + static_cast<ptrdiff_t>(start + midOffset),
-            triOrder.begin() + static_cast<ptrdiff_t>(start + count),
+            triOrder.begin() + startOff,
+            triOrder.begin() + startOff + static_cast<ptrdiff_t>(midOffset),
+            triOrder.begin() + startOff + static_cast<ptrdiff_t>(count),
             [&](uint32_t a, uint32_t b) {
                 return tris[a].centroid[axis] < tris[b].centroid[axis];
             });
@@ -850,6 +851,113 @@ bool HasExcessiveChunkOverlap(const std::vector<VisibilityChunkDesc> &chunkList,
     return deepOverlapPairs * 2u > count;
 }
 
+bool CollectValidChunkGeoms(const std::vector<VisibilityChunkInputGeom> &geoms,
+                            std::vector<uint32_t> &validIndices,
+                            float worldMin[3],
+                            float worldMax[3])
+{
+    std::unordered_map<uint32_t, uint8_t> nonZeroClusters;
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(geoms.size()); ++i)
+    {
+        if (!IsValidAabb(geoms[i].aabbMin, geoms[i].aabbMax))
+        {
+            continue;
+        }
+        validIndices.push_back(i);
+        ExpandAabb(worldMin, worldMax, geoms[i].aabbMin, geoms[i].aabbMax);
+        if (geoms[i].primaryCluster != 0u && geoms[i].primaryCluster != UINT32_MAX)
+        {
+            nonZeroClusters.emplace(geoms[i].primaryCluster, 1u);
+        }
+    }
+    return nonZeroClusters.size() > 1u;
+}
+
+uint32_t PopulateChunksFromGroups(const std::vector<GeomGroup> &groups,
+                                  std::vector<VisibilityChunkDesc> &outChunks,
+                                  std::vector<uint32_t> &outChunkIdPerGeom)
+{
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(groups.size(), kMaxVisibilityChunks));
+    outChunks.resize(count);
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        const GeomGroup &g = groups[c];
+        VisibilityChunkDesc &desc = outChunks[c];
+        for (int k = 0; k < 3; ++k)
+        {
+            desc.aabbMin[k] = g.aabbMin[k];
+            desc.aabbMax[k] = g.aabbMax[k];
+            desc.centroid[k] = g.centroid[k];
+        }
+        desc.geomCount = static_cast<uint32_t>(g.geomIndices.size());
+        for (uint32_t gi : g.geomIndices)
+        {
+            outChunkIdPerGeom[gi] = c;
+        }
+    }
+    return count;
+}
+
+void BuildChunkConnectivity(const std::vector<VisibilityChunkDesc> &chunkList,
+                            const std::vector<std::array<float, 9>> &opaqueOccluderTris,
+                            std::vector<VisibilityMask512> &outConnectivity)
+{
+    const uint32_t count = static_cast<uint32_t>(chunkList.size());
+    outConnectivity.assign(count, VisibilityMask512{});
+    const OccluderBvh bvh(opaqueOccluderTris);
+    for (uint32_t a = 0u; a < count; ++a)
+    {
+        outConnectivity[a].Set(a);
+        for (uint32_t b = a + 1u; b < count; ++b)
+        {
+            if (AreChunksStaticallyConnected(chunkList[a], chunkList[b], bvh))
+            {
+                outConnectivity[a].Set(b);
+                outConnectivity[b].Set(a);
+            }
+        }
+    }
+}
+
+void ApplyGpuFeedbackMask(const uint32_t gpuVisWords[kVisibilityChunkMaskWords],
+                          uint32_t count,
+                          std::vector<uint32_t> &holdFrames,
+                          std::vector<uint8_t> &refreshed) noexcept
+{
+    if (gpuVisWords == nullptr)
+    {
+        return;
+    }
+    VisibilityMask512 gpuMask;
+    gpuMask.FromUint32Words(gpuVisWords);
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        if (gpuMask.Test(c))
+        {
+            holdFrames[c] = kVisibilityHysteresisFrames;
+            refreshed[c] = 1u;
+        }
+    }
+}
+
+void ApplyFrustumVisibilityMask(const VisibilityMask512 &camConn,
+                                const std::vector<VisibilityChunkDesc> &chunkList,
+                                const FrustumPlanes &frustum,
+                                std::vector<uint32_t> &holdFrames,
+                                std::vector<uint8_t> &refreshed) noexcept
+{
+    const uint32_t count = static_cast<uint32_t>(chunkList.size());
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        if (camConn.Test(c) &&
+            frustum.IntersectsAabb(chunkList[c].aabbMin, chunkList[c].aabbMax, kFrustumChunkPadMeters))
+        {
+            holdFrames[c] = kVisibilityHysteresisFrames;
+            refreshed[c] = 1u;
+        }
+    }
+}
+
 } // namespace
 
 void VisibilityChunkGraph::Build(uint32_t staticGen,
@@ -870,21 +978,7 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
     float worldMin[3];
     float worldMax[3];
     InitEmptyAabb(worldMin, worldMax);
-    std::unordered_map<uint32_t, uint8_t> nonZeroClusters;
-
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(geoms.size()); ++i)
-    {
-        if (!IsValidAabb(geoms[i].aabbMin, geoms[i].aabbMax))
-        {
-            continue;
-        }
-        validIndices.push_back(i);
-        ExpandAabb(worldMin, worldMax, geoms[i].aabbMin, geoms[i].aabbMax);
-        if (geoms[i].primaryCluster != 0u && geoms[i].primaryCluster != UINT32_MAX)
-        {
-            nonZeroClusters.emplace(geoms[i].primaryCluster, 1u);
-        }
-    }
+    const bool hasMultipleClusters = CollectValidChunkGeoms(geoms, validIndices, worldMin, worldMax);
 
     int worldAxis = 0;
     if (validIndices.size() < kMinGeometriesForChunking ||
@@ -894,7 +988,7 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
         return;
     }
 
-    const std::vector<GeomGroup> groups = (nonZeroClusters.size() > 1u)
+    const std::vector<GeomGroup> groups = hasMultipleClusters
                                               ? PartitionClusteredGeoms(validIndices, geoms)
                                               : PartitionSpatialGeoms(validIndices, geoms);
     if (groups.empty())
@@ -902,25 +996,7 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
         return;
     }
 
-    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(groups.size(), kMaxVisibilityChunks));
-    chunks.resize(count);
-    for (uint32_t c = 0u; c < count; ++c)
-    {
-        const GeomGroup &g = groups[c];
-        VisibilityChunkDesc &desc = chunks[c];
-        for (int k = 0; k < 3; ++k)
-        {
-            desc.aabbMin[k] = g.aabbMin[k];
-            desc.aabbMax[k] = g.aabbMax[k];
-            desc.centroid[k] = g.centroid[k];
-        }
-        desc.geomCount = static_cast<uint32_t>(g.geomIndices.size());
-        for (uint32_t gi : g.geomIndices)
-        {
-            outChunkIdPerGeom[gi] = c;
-        }
-    }
-
+    const uint32_t count = PopulateChunksFromGroups(groups, chunks, outChunkIdPerGeom);
     if (HasExcessiveChunkOverlap(chunks, worldMin, worldMax))
     {
         outChunkIdPerGeom.assign(geoms.size(), 0u);
@@ -928,20 +1004,7 @@ void VisibilityChunkGraph::Build(uint32_t staticGen,
         return;
     }
 
-    connectivity.assign(count, VisibilityMask512{});
-    const OccluderBvh bvh(opaqueOccluderTris);
-    for (uint32_t a = 0u; a < count; ++a)
-    {
-        connectivity[a].Set(a);
-        for (uint32_t b = a + 1u; b < count; ++b)
-        {
-            if (AreChunksStaticallyConnected(chunks[a], chunks[b], bvh))
-            {
-                connectivity[a].Set(b);
-                connectivity[b].Set(a);
-            }
-        }
-    }
+    BuildChunkConnectivity(chunks, opaqueOccluderTris, connectivity);
 
     holdFrames.assign(count, 0u);
     activeMask = {};
@@ -1104,32 +1167,13 @@ void VisibilityChunkGraph::UpdateFrameVisibility(
     refreshed[camChunk] = 1u;
     RefreshNearbyChunks(camChunk, cameraPos, refreshed);
 
-    if (hasValidGpuFeedback && gpuVisWords != nullptr)
+    if (hasValidGpuFeedback)
     {
-        VisibilityMask512 gpuMask;
-        gpuMask.FromUint32Words(gpuVisWords);
-        for (uint32_t c = 0u; c < count; ++c)
-        {
-            if (gpuMask.Test(c))
-            {
-                holdFrames[c] = kVisibilityHysteresisFrames;
-                refreshed[c] = 1u;
-            }
-        }
+        ApplyGpuFeedbackMask(gpuVisWords, count, holdFrames, refreshed);
     }
-
-    if (!hasValidGpuFeedback)
+    else
     {
-        const VisibilityMask512 &camConn = connectivity[camChunk];
-        for (uint32_t c = 0u; c < count; ++c)
-        {
-            if (camConn.Test(c) &&
-                frustum.IntersectsAabb(chunks[c].aabbMin, chunks[c].aabbMax, kFrustumChunkPadMeters))
-            {
-                holdFrames[c] = kVisibilityHysteresisFrames;
-                refreshed[c] = 1u;
-            }
-        }
+        ApplyFrustumVisibilityMask(connectivity[camChunk], chunks, frustum, holdFrames, refreshed);
     }
 
     if (!dirtyMoverAabbs.empty())

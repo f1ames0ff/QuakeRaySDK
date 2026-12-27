@@ -297,7 +297,34 @@ private:
                               nvrhi::IBindingSet *pLightSet,
                               const uint32_t froxelDims[3],
                               const DepthBoundsInput &depthBounds);
+    struct DryDepthBoundsImages
+    {
+        uint64_t depthHandle = 0;
+        uint64_t depthView = 0;
+        VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+        VkExtent2D depthExtent = {};
+        uint64_t primaryHandle = 0;
+        uint64_t primaryView = 0;
+        VkFormat primaryFormat = VK_FORMAT_UNDEFINED;
+        VkExtent2D primaryExtent = {};
+        nvrhi::ITexture *pEffectiveOccluder = nullptr;
+        uint64_t occluderHandle = 0;
+    };
+
     void RetireDryDepthBoundsSlot(uint32_t slot);
+    bool FetchDryDepthBoundsImages(uint32_t frameIndex,
+                                   const DepthBoundsInput &depthBounds,
+                                   DryDepthBoundsImages &outImages) const;
+    bool AreDryDepthBoundsBindingsStale(uint32_t frameIndex,
+                                        const DryDepthBoundsImages &images) const;
+    bool RebuildDryDepthBoundsSlot(uint32_t frameIndex,
+                                   const DryDepthBoundsImages &images,
+                                   const uint32_t froxelDims[3],
+                                   bool sizeChanged);
+    void DispatchDryDepthBounds(nvrhi::ICommandList *pCommandList,
+                                uint32_t frameIndex,
+                                const uint32_t froxelDims[3],
+                                bool hasLiquidGeometry);
     bool PrepareDryDepthBounds(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                const DepthBoundsInput &depthBounds,

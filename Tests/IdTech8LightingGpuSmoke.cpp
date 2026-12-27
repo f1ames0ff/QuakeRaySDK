@@ -5056,55 +5056,78 @@ bool UploadScenario18AutoReachDtalGroup(QrInstance instance, float wallY, float 
     return CheckQr(qrUploadDtalGroups(instance, &batch), "upload scenario 18f auto-reach DTAL group");
 }
 
-bool CheckScenario18AutoReachAndLtcLod(SmokeHarness &h)
+struct Scenario18fCaseSpec
 {
-    constexpr float kWallY = 6.8f;
-    constexpr float kSpan = 0.7f; // boundsRadius=0.495m, groupSpan=0.99m, 3*span=2.97m.
-    const float eye[3] = { -0.8f, 3.0f, 1.5f };
-    const float panelPts[4][3] = {
+    float    dist;
+    float    roughness;
+    float    fixedAlbedo;
+    uint32_t debugFlags;
+};
+
+struct Scenario18fCaptures
+{
+    Rgba16fImage tex;
+    Rgba16fImage grey;
+    Rgba16fImage specR44;
+    Rgba16fImage specR46;
+    Rgba16fImage specNear;
+    Rgba16fImage specFar;
+};
+
+bool CaptureScenario18fCase(SmokeHarness &h, const Scenario18fCaseSpec &spec, Rgba16fImage &outImg)
+{
+    static constexpr float kWallY = 6.8f;
+    static constexpr float kSpan = 0.7f; // boundsRadius=0.495m, groupSpan=0.99m, 3*span=2.97m.
+    static constexpr float kEye[3] = { -0.8f, 3.0f, 1.5f };
+    static constexpr float kPanelPts[4][3] = {
         { -2.4f, kWallY, 0.3f },
         {  0.8f, kWallY, 0.3f },
         {  0.8f, kWallY, 2.9f },
         { -2.4f, kWallY, 2.9f },
     };
-    const float panelNorm[3] = { 0.0f, -1.0f, 0.0f };
+    static constexpr float kPanelNorm[3] = { 0.0f, -1.0f, 0.0f };
 
-    auto captureCase = [&](float dist, float roughness, float fixedAlbedo,
-                           uint32_t debugFlags, Rgba16fImage &outImg) -> bool {
-        QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
-        illum.fixedAlbedo = fixedAlbedo;
-        h.SetDebugDrawFlags(debugFlags);
-        auto upload = [&](uint32_t) -> bool {
-            return UploadScenario18AutoReachDtalGroup(h.Instance(), kWallY, dist, kSpan) &&
-                   UploadRoughDielectricPanel(h.Instance(), h.WhiteMat(), 0x4000000000018099ull,
-                                              panelPts, panelNorm, roughness);
-        };
-        const bool ok = h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, upload, outImg);
-        h.SetDebugDrawFlags(0u);
-        return ok;
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = spec.fixedAlbedo;
+    h.SetDebugDrawFlags(spec.debugFlags);
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario18AutoReachDtalGroup(h.Instance(), kWallY, spec.dist, kSpan) &&
+               UploadRoughDielectricPanel(h.Instance(), h.WhiteMat(), 0x4000000000018099ull,
+                                          kPanelPts, kPanelNorm, spec.roughness);
     };
+    const bool ok = h.RunFramesAndCapture(10u, kEye, &illum, kWidth, kHeight, false, upload, outImg);
+    h.SetDebugDrawFlags(0u);
+    return ok;
+}
 
-    h.SetSuppressAutoEyeJitter(true);
-    Rgba16fImage imgTex, imgGrey, specR44, specR46, specNear, specFar;
-    const bool ok =
-        captureCase(2.4f, 0.44f, 0.0f, 0u, imgTex) &&
-        captureCase(2.4f, 0.44f, 1.0f, 0u, imgGrey) &&
-        captureCase(2.4f, 0.44f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specR44) &&
-        captureCase(2.4f, 0.46f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specR46) &&
-        captureCase(2.8f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specNear) &&
-        captureCase(3.1f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, specFar);
-    h.SetSuppressAutoEyeJitter(false);
-    if (!ok)
+bool VerifyScenario18fSpecularStats(const std::array<RoiStats, 4> &specStats,
+                                    double rRatio,
+                                    double dRatio)
+{
+    bool allSpecOk = true;
+    for (const RoiStats &s : specStats)
     {
-        return false;
+        if (s.nonFiniteCount != 0u || s.meanLum <= 1e-3)
+        {
+            allSpecOk = false;
+        }
     }
+    return Require(allSpecOk,
+                   "Scenario 18f LTC and rep-point LOD paths produce finite non-black specular") &&
+           Require(rRatio >= 0.85 && rRatio <= 1.20,
+                   "Scenario 18f LTC->rep-point roughness seam stays continuous") &&
+           Require(dRatio >= 0.80 && dRatio <= 1.30,
+                   "Scenario 18f LTC->rep-point distance seam stays continuous");
+}
 
-    const RoiStats sTex = AnalyzeRoi(imgTex, 280u, 150u, 360u, 210u);
-    const RoiStats sGrey = AnalyzeRoi(imgGrey, 280u, 150u, 360u, 210u);
-    const RoiStats sR44 = AnalyzeRoi(specR44, 295u, 160u, 345u, 200u);
-    const RoiStats sR46 = AnalyzeRoi(specR46, 295u, 160u, 345u, 200u);
-    const RoiStats sNear = AnalyzeRoi(specNear, 295u, 160u, 345u, 200u);
-    const RoiStats sFar = AnalyzeRoi(specFar, 295u, 160u, 345u, 200u);
+bool VerifyScenario18fCaptures(const Scenario18fCaptures &imgs)
+{
+    const RoiStats sTex = AnalyzeRoi(imgs.tex, 280u, 150u, 360u, 210u);
+    const RoiStats sGrey = AnalyzeRoi(imgs.grey, 280u, 150u, 360u, 210u);
+    const RoiStats sR44 = AnalyzeRoi(imgs.specR44, 295u, 160u, 345u, 200u);
+    const RoiStats sR46 = AnalyzeRoi(imgs.specR46, 295u, 160u, 345u, 200u);
+    const RoiStats sNear = AnalyzeRoi(imgs.specNear, 295u, 160u, 345u, 200u);
+    const RoiStats sFar = AnalyzeRoi(imgs.specFar, 295u, 160u, 345u, 200u);
     const double rRatio = sR46.meanLum / std::max(sR44.meanLum, 1e-6);
     const double dRatio = sFar.meanLum / std::max(sNear.meanLum, 1e-6);
 
@@ -5114,19 +5137,31 @@ bool CheckScenario18AutoReachAndLtcLod(SmokeHarness &h)
         sTex.meanLum, sGrey.meanLum, sR44.meanLum, sR46.meanLum, rRatio,
         sNear.meanLum, sFar.meanLum, dRatio);
 
+    const std::array<RoiStats, 4> specStats = { sR44, sR46, sNear, sFar };
     return Require(sTex.nonFiniteCount == 0u && sTex.meanLum > 0.02,
                    "Scenario 18f auto-reach DTAL group lights textured view cleanly") &&
            Require(sGrey.nonFiniteCount == 0u && sGrey.meanLum > 0.02,
                    "Scenario 18f auto-reach DTAL group lights grey view cleanly") &&
-           Require(sR44.nonFiniteCount == 0u && sR46.nonFiniteCount == 0u &&
-                       sNear.nonFiniteCount == 0u && sFar.nonFiniteCount == 0u &&
-                       sR44.meanLum > 1e-3 && sR46.meanLum > 1e-3 &&
-                       sNear.meanLum > 1e-3 && sFar.meanLum > 1e-3,
-                   "Scenario 18f LTC and rep-point LOD paths produce finite non-black specular") &&
-           Require(rRatio >= 0.85 && rRatio <= 1.20,
-                   "Scenario 18f LTC->rep-point roughness seam stays continuous") &&
-           Require(dRatio >= 0.80 && dRatio <= 1.30,
-                   "Scenario 18f LTC->rep-point distance seam stays continuous");
+           VerifyScenario18fSpecularStats(specStats, rRatio, dRatio);
+}
+
+bool CheckScenario18AutoReachAndLtcLod(SmokeHarness &h)
+{
+    h.SetSuppressAutoEyeJitter(true);
+    Scenario18fCaptures imgs;
+    const bool ok =
+        CaptureScenario18fCase(h, { 2.4f, 0.44f, 0.0f, 0u }, imgs.tex) &&
+        CaptureScenario18fCase(h, { 2.4f, 0.44f, 1.0f, 0u }, imgs.grey) &&
+        CaptureScenario18fCase(h, { 2.4f, 0.44f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT }, imgs.specR44) &&
+        CaptureScenario18fCase(h, { 2.4f, 0.46f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT }, imgs.specR46) &&
+        CaptureScenario18fCase(h, { 2.8f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT }, imgs.specNear) &&
+        CaptureScenario18fCase(h, { 3.1f, 0.25f, 0.0f, QR_DEBUG_DRAW_ONLY_SPECULAR_BIT }, imgs.specFar);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+    return VerifyScenario18fCaptures(imgs);
 }
 
 bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
@@ -6725,6 +6760,84 @@ double SrgbToLinear(double c)
     return (clamped <= 0.04045) ? (clamped / 12.92) : std::pow((clamped + 0.055) / 1.055, 2.4);
 }
 
+struct Scenario22Thresholds
+{
+    double minSpecRatioLin;
+    double minRB;
+    double minMatteSpec;
+    double maxGreyMatte;
+};
+
+bool VerifyScenario22StaticMetrics(const Rgba16fImage &imgTex,
+                                   const Rgba16fImage &imgSpec,
+                                   const Rgba16fImage &imgGrey,
+                                   QrTonemapMode mode,
+                                   const char *label)
+{
+    const RoiStats texGloss = AnalyzeRoi(imgTex, 180u, 75u, 290u, 175u);
+    const RoiStats texMatte = AnalyzeRoi(imgTex, 350u, 75u, 460u, 175u);
+    const RoiStats specGloss = AnalyzeRoi(imgSpec, 180u, 75u, 290u, 175u);
+    const RoiStats specMatte = AnalyzeRoi(imgSpec, 350u, 75u, 460u, 175u);
+    const RoiStats greyGloss = AnalyzeRoi(imgGrey, 180u, 75u, 290u, 175u);
+    const RoiStats greyMatte = AnalyzeRoi(imgGrey, 350u, 75u, 460u, 175u);
+
+    const double specGlossLin = SrgbToLinear(specGloss.meanLum);
+    const double specMatteLin = SrgbToLinear(specMatte.meanLum);
+    const double texMatteLin = SrgbToLinear(texMatte.meanLum);
+    const double specRatioLin = specGlossLin / std::max(specMatteLin, 1e-6);
+    const double matteSpecShare = specMatteLin / std::max(texMatteLin, 1e-6);
+    const double matteRB = texMatte.meanR / std::max(texMatte.meanB, 1e-6);
+    const Scenario22Thresholds thr = (mode == QR_TONEMAP_MODE_SDR)
+        ? Scenario22Thresholds{ 3.0, 1.50, 0.005, 0.72 }
+        : Scenario22Thresholds{ 3.5, 1.40, 0.003, 0.78 };
+
+    std::printf(
+        "Scenario 22 [%s]: texG=%.3f texM=%.3f specG=%.3f specM=%.3f (specLinRatio=%.2fx matteSpecShare=%.3f) matteRB=%.2f greyG=%.3f greyM=%.3f\n",
+        label, texGloss.meanLum, texMatte.meanLum, specGloss.meanLum, specMatte.meanLum,
+        specRatioLin, matteSpecShare, matteRB, greyGloss.meanLum, greyMatte.meanLum);
+
+    const std::string msgAlive = std::string("Scenario 22 ") + label + " matte specular stays alive (audit 3.1-3.3)";
+    const std::string msgSep = std::string("Scenario 22 ") + label + " gloss map separates glossy vs matte";
+    const std::string msgChroma = std::string("Scenario 22 ") + label + " dark brick preserves warm chroma (no white wash)";
+    const std::string msgGrey = std::string("Scenario 22 ") + label + " grey mode stays neutral without white wash";
+    return Require(specMatte.meanLum > thr.minMatteSpec, msgAlive.c_str()) &&
+           Require(specRatioLin >= thr.minSpecRatioLin && texGloss.meanLum > texMatte.meanLum, msgSep.c_str()) &&
+           Require(matteSpecShare < 0.12 && matteRB > thr.minRB, msgChroma.c_str()) &&
+           Require(greyMatte.meanLum < thr.maxGreyMatte && greyGloss.meanLum > greyMatte.meanLum, msgGrey.c_str());
+}
+
+bool VerifyScenario22Motion(SmokeHarness &h,
+                            const float eye[3],
+                            const QrDrawFrameIlluminationParams &illumTex,
+                            QrMaterial brickMat,
+                            const char *label)
+{
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario22WallAndLights(h.Instance(), brickMat, h.WhiteMat());
+    };
+    h.SetSuppressAutoEyeJitter(true);
+    h.StartLinearEyeMotionY(0.03f);
+    Rgba16fImage m0, m1, m2;
+    const bool mOk =
+        h.RunFramesAndCapture(6u, eye, &illumTex, kWidth, kHeight, false, upload, m0) &&
+        h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m1) &&
+        h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m2);
+    h.StopLinearEyeMotionY();
+    h.SetSuppressAutoEyeJitter(false);
+    if (!mOk)
+    {
+        return false;
+    }
+    const TemporalDiffStats d01 = AnalyzeTemporalDiffRoi(m0, m1, 180u, 75u, 460u, 175u);
+    const TemporalDiffStats d12 = AnalyzeTemporalDiffRoi(m1, m2, 180u, 75u, 460u, 175u);
+    const RoiStats mvM = AnalyzeRoi(m2, 350u, 75u, 460u, 175u);
+    const double maxDiff = std::max(d01.meanAbsLumDiff, d12.meanAbsLumDiff);
+    std::printf("Scenario 22 [%s motion]: maxMeanDiff=%.4f imp=%.2f\n",
+                label, maxDiff, mvM.maxImpulseRatio);
+    const std::string msgMotion = std::string("Scenario 22 ") + label + " motion stability clean";
+    return Require(maxDiff < 0.03 && mvM.maxImpulseRatio < 1.50, msgMotion.c_str());
+}
+
 bool CheckScenario22Mode(SmokeHarness &h, QrMaterial brickMat, QrTonemapMode mode,
                          const char *label, bool checkMotion)
 {
@@ -6751,62 +6864,10 @@ bool CheckScenario22Mode(SmokeHarness &h, QrMaterial brickMat, QrTonemapMode mod
         return false;
     }
 
-    const RoiStats texGloss = AnalyzeRoi(imgTex, 180u, 75u, 290u, 175u);
-    const RoiStats texMatte = AnalyzeRoi(imgTex, 350u, 75u, 460u, 175u);
-    const RoiStats specGloss = AnalyzeRoi(imgSpec, 180u, 75u, 290u, 175u);
-    const RoiStats specMatte = AnalyzeRoi(imgSpec, 350u, 75u, 460u, 175u);
-    const RoiStats greyGloss = AnalyzeRoi(imgGrey, 180u, 75u, 290u, 175u);
-    const RoiStats greyMatte = AnalyzeRoi(imgGrey, 350u, 75u, 460u, 175u);
-
-    const double specGlossLin = SrgbToLinear(specGloss.meanLum);
-    const double specMatteLin = SrgbToLinear(specMatte.meanLum);
-    const double texMatteLin = SrgbToLinear(texMatte.meanLum);
-    const double specRatioLin = specGlossLin / std::max(specMatteLin, 1e-6);
-    const double matteSpecShare = specMatteLin / std::max(texMatteLin, 1e-6);
-    const double matteRB = texMatte.meanR / std::max(texMatte.meanB, 1e-6);
-    const bool isSdr = (mode == QR_TONEMAP_MODE_SDR);
-    const double minSpecRatioLin = isSdr ? 3.0 : 3.5;
-    const double minRB = isSdr ? 1.50 : 1.40;
-    const double minMatteSpec = isSdr ? 0.005 : 0.003;
-
-    std::printf(
-        "Scenario 22 [%s]: texG=%.3f texM=%.3f specG=%.3f specM=%.3f (specLinRatio=%.2fx matteSpecShare=%.3f) matteRB=%.2f greyG=%.3f greyM=%.3f\n",
-        label, texGloss.meanLum, texMatte.meanLum, specGloss.meanLum, specMatte.meanLum,
-        specRatioLin, matteSpecShare, matteRB, greyGloss.meanLum, greyMatte.meanLum);
-
-    const std::string msgAlive = std::string("Scenario 22 ") + label + " matte specular stays alive (audit 3.1-3.3)";
-    const std::string msgSep = std::string("Scenario 22 ") + label + " gloss map separates glossy vs matte";
-    const std::string msgChroma = std::string("Scenario 22 ") + label + " dark brick preserves warm chroma (no white wash)";
-    const std::string msgGrey = std::string("Scenario 22 ") + label + " grey mode stays neutral without white wash";
-    bool passed =
-        Require(specMatte.meanLum > minMatteSpec, msgAlive.c_str()) &&
-        Require(specRatioLin >= minSpecRatioLin && texGloss.meanLum > texMatte.meanLum, msgSep.c_str()) &&
-        Require(matteSpecShare < 0.12 && matteRB > minRB, msgChroma.c_str()) &&
-        Require(greyMatte.meanLum < (isSdr ? 0.72 : 0.78) && greyGloss.meanLum > greyMatte.meanLum, msgGrey.c_str());
-
+    bool passed = VerifyScenario22StaticMetrics(imgTex, imgSpec, imgGrey, mode, label);
     if (passed && checkMotion)
     {
-        h.SetSuppressAutoEyeJitter(true);
-        h.StartLinearEyeMotionY(0.03f);
-        Rgba16fImage m0, m1, m2;
-        const bool mOk =
-            h.RunFramesAndCapture(6u, eye, &illumTex, kWidth, kHeight, false, upload, m0) &&
-            h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m1) &&
-            h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, upload, m2);
-        h.StopLinearEyeMotionY();
-        h.SetSuppressAutoEyeJitter(false);
-        if (!mOk)
-        {
-            return false;
-        }
-        const TemporalDiffStats d01 = AnalyzeTemporalDiffRoi(m0, m1, 180u, 75u, 460u, 175u);
-        const TemporalDiffStats d12 = AnalyzeTemporalDiffRoi(m1, m2, 180u, 75u, 460u, 175u);
-        const RoiStats mvM = AnalyzeRoi(m2, 350u, 75u, 460u, 175u);
-        const double maxDiff = std::max(d01.meanAbsLumDiff, d12.meanAbsLumDiff);
-        std::printf("Scenario 22 [%s motion]: maxMeanDiff=%.4f imp=%.2f\n",
-                    label, maxDiff, mvM.maxImpulseRatio);
-        const std::string msgMotion = std::string("Scenario 22 ") + label + " motion stability clean";
-        passed = Require(maxDiff < 0.03 && mvM.maxImpulseRatio < 1.50, msgMotion.c_str());
+        passed = VerifyScenario22Motion(h, eye, illumTex, brickMat, label);
     }
     return passed;
 }
@@ -7043,16 +7104,87 @@ bool CellListContainsLight(QrInstance instance, const QrLightGridStats &stats,
     return false;
 }
 
+struct Scenario30PassResult
+{
+    Rgba16fImage     refImg;
+    Rgba16fImage     withBImg;
+    QrLightGridStats stats = {};
+};
+
+struct Scenario30Captures
+{
+    Scenario30PassResult sealed;
+    Scenario30PassResult door;
+    bool                 sealedHasA = false;
+    bool                 sealedHasB = false;
+};
+
+bool UploadScenario30Lights(QrInstance instance, bool includeRoomB)
+{
+    constexpr uint64_t kUidRoomA = 30001ull;
+    constexpr uint64_t kUidRoomB = 30002ull;
+    static constexpr float kPosA[3] = { 0.0f, -4.5f, 2.2f };
+    static constexpr float kColA[3] = { 0.35f, 0.35f, 0.35f };
+    static constexpr float kPosB[3] = { 0.0f, 3.0f, 1.8f };
+    static constexpr float kColB[3] = { 28.0f, 22.0f, 16.0f };
+    const float reachOverrideB = 30.0f;
+    const uint64_t overrideUidB = kUidRoomB;
+
+    if (!includeRoomB)
+    {
+        return UploadSpherical(instance, kUidRoomA, kPosA, kColA, 0.15f);
+    }
+    return UploadSpherical(instance, kUidRoomA, kPosA, kColA, 0.15f) &&
+           UploadSpherical(instance, kUidRoomB, kPosB, kColB, 0.20f) &&
+           CheckQr(qrSetLightGridReachOverrides(instance, &overrideUidB, &reachOverrideB, 1u),
+                   "Scenario 30 set Room B reach override");
+}
+
+bool CaptureScenario30Pass(SmokeHarness &h,
+                           const QrDrawFrameIlluminationParams &illum,
+                           bool doorway,
+                           Scenario30PassResult &out)
+{
+    static constexpr float kEye[3] = { 0.0f, -5.0f, 1.6f };
+    auto uploadOnlyA = [&](uint32_t) -> bool { return UploadScenario30Lights(h.Instance(), false); };
+    auto uploadAandB = [&](uint32_t) -> bool { return UploadScenario30Lights(h.Instance(), true); };
+    const char *statsLabel = doorway ? "Scenario 30 doorway grid stats" : "Scenario 30 sealed grid stats";
+    return UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), doorway) &&
+           h.RunFramesAndCapture(8u, kEye, &illum, kWidth, kHeight, false, uploadOnlyA, out.refImg) &&
+           h.RunFramesAndCapture(8u, kEye, &illum, kWidth, kHeight, false, uploadAandB, out.withBImg) &&
+           CheckQr(qrGetLightGridStats(h.Instance(), &out.stats), statsLabel);
+}
+
+bool VerifyScenario30Results(SmokeHarness &h, const Scenario30Captures &cap)
+{
+    const RoiStats sRef = AnalyzeRoi(cap.sealed.refImg, 120u, 140u, 520u, 320u);
+    const RoiStats sWithB = AnalyzeRoi(cap.sealed.withBImg, 120u, 140u, 520u, 320u);
+    const RoiStats dRef = AnalyzeRoi(cap.door.refImg, 240u, 120u, 400u, 280u);
+    const RoiStats dWithB = AnalyzeRoi(cap.door.withBImg, 240u, 120u, 400u, 280u);
+
+    std::printf(
+        "Scenario 30 (Chunk LightGrid Wall): sealedSrc=%u hasA=%d hasB=%d lumRef=%.4f lumWithB=%.4f | doorSrc=%u lumRef=%.4f lumWithB=%.4f\n",
+        cap.sealed.stats.sources, int(cap.sealedHasA), int(cap.sealedHasB), sRef.meanLum, sWithB.meanLum,
+        cap.door.stats.sources, dRef.meanLum, dWithB.meanLum);
+
+    return Require(cap.sealed.stats.enabled != 0u && cap.sealed.stats.sources == 1u,
+                   "Scenario 30 sealed Room B light pruned from LightGrid") &&
+           Require(cap.sealedHasA && !cap.sealedHasB,
+                   "Scenario 30 Room A cell keeps Room A light and excludes sealed Room B light") &&
+           Require(sWithB.meanLum <= sRef.meanLum + 0.025,
+                   "Scenario 30 zero light leak into sealed Room A") &&
+           Require(cap.door.stats.enabled != 0u && cap.door.stats.sources >= 2u,
+                   "Scenario 30 doorway connects Room A/B so LightGrid retains Room B light") &&
+           Require(dWithB.meanLum > dRef.meanLum + 0.15,
+                   "Scenario 30 doorway lets Room B light illuminate doorway cleanly") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 30 zero Vulkan/NVRHI validation errors");
+}
+
 bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
 {
     constexpr uint64_t kUidRoomA = 30001ull;
     constexpr uint64_t kUidRoomB = 30002ull;
-    const float eye[3] = { 0.0f, -5.0f, 1.6f };
-    const float posA[3] = { 0.0f, -4.5f, 2.2f };
-    const float colA[3] = { 0.35f, 0.35f, 0.35f };
-    const float posB[3] = { 0.0f, 3.0f, 1.8f };
-    const float colB[3] = { 28.0f, 22.0f, 16.0f };
-    const float reachOverrideB = 30.0f;
     const uint64_t overrideUidB = kUidRoomB;
 
     QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
@@ -7062,35 +7194,13 @@ bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
     illum.radianceCacheEnabled = 1u;
     illum.lightVolumeEnabled = 1u;
 
-    auto uploadOnlyA = [&](uint32_t) -> bool {
-        return UploadSpherical(h.Instance(), kUidRoomA, posA, colA, 0.15f);
-    };
-    auto uploadAandB = [&](uint32_t) -> bool {
-        return UploadSpherical(h.Instance(), kUidRoomA, posA, colA, 0.15f) &&
-               UploadSpherical(h.Instance(), kUidRoomB, posB, colB, 0.20f) &&
-               CheckQr(qrSetLightGridReachOverrides(h.Instance(), &overrideUidB, &reachOverrideB, 1u),
-                       "Scenario 30 set Room B reach override");
-    };
-
     h.ResetSkyAppearance();
-    Rgba16fImage imgSealedRef, imgSealedWithB, imgDoorRef, imgDoorWithB;
-    QrLightGridStats statsSealed = {};
-    QrLightGridStats statsDoor = {};
-
-    bool ok = UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), false) &&
-              h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadOnlyA, imgSealedRef) &&
-              h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadAandB, imgSealedWithB) &&
-              CheckQr(qrGetLightGridStats(h.Instance(), &statsSealed), "Scenario 30 sealed grid stats");
-
+    Scenario30Captures cap;
+    bool ok = CaptureScenario30Pass(h, illum, false, cap.sealed);
     const float cellQueryA[3] = { 0.0f, -2.0f, 1.0f };
-    const bool sealedHasA = ok && CellListContainsLight(h.Instance(), statsSealed, cellQueryA, kUidRoomA);
-    const bool sealedHasB = ok && CellListContainsLight(h.Instance(), statsSealed, cellQueryA, kUidRoomB);
-
-    ok = ok &&
-         UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), true) &&
-         h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadOnlyA, imgDoorRef) &&
-         h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadAandB, imgDoorWithB) &&
-         CheckQr(qrGetLightGridStats(h.Instance(), &statsDoor), "Scenario 30 doorway grid stats");
+    cap.sealedHasA = ok && CellListContainsLight(h.Instance(), cap.sealed.stats, cellQueryA, kUidRoomA);
+    cap.sealedHasB = ok && CellListContainsLight(h.Instance(), cap.sealed.stats, cellQueryA, kUidRoomB);
+    ok = ok && CaptureScenario30Pass(h, illum, true, cap.door);
 
     const float dummyReach = 1.0f;
     (void)qrSetLightGridReachOverrides(h.Instance(), &overrideUidB, &dummyReach, 0u);
@@ -7099,29 +7209,7 @@ bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
     {
         return false;
     }
-
-    const RoiStats sRef = AnalyzeRoi(imgSealedRef, 120u, 140u, 520u, 320u);
-    const RoiStats sWithB = AnalyzeRoi(imgSealedWithB, 120u, 140u, 520u, 320u);
-    const RoiStats dRef = AnalyzeRoi(imgDoorRef, 240u, 120u, 400u, 280u);
-    const RoiStats dWithB = AnalyzeRoi(imgDoorWithB, 240u, 120u, 400u, 280u);
-
-    std::printf(
-        "Scenario 30 (Chunk LightGrid Wall): sealedSrc=%u hasA=%d hasB=%d lumRef=%.4f lumWithB=%.4f | doorSrc=%u lumRef=%.4f lumWithB=%.4f\n",
-        statsSealed.sources, int(sealedHasA), int(sealedHasB), sRef.meanLum, sWithB.meanLum,
-        statsDoor.sources, dRef.meanLum, dWithB.meanLum);
-
-    return Require(statsSealed.enabled != 0u && statsSealed.sources == 1u,
-                   "Scenario 30 sealed Room B light pruned from LightGrid") &&
-           Require(sealedHasA && !sealedHasB,
-                   "Scenario 30 Room A cell keeps Room A light and excludes sealed Room B light") &&
-           Require(sWithB.meanLum <= sRef.meanLum + 0.025,
-                   "Scenario 30 zero light leak into sealed Room A") &&
-           Require(statsDoor.enabled != 0u && statsDoor.sources >= 2u,
-                   "Scenario 30 doorway connects Room A/B so LightGrid retains Room B light") &&
-           Require(dWithB.meanLum > dRef.meanLum + 0.15,
-                   "Scenario 30 doorway lets Room B light illuminate doorway cleanly") &&
-           Require(h.ValidationErrors() == 0u,
-                   "Scenario 30 zero Vulkan/NVRHI validation errors");
+    return VerifyScenario30Results(h, cap);
 }
 
 bool UploadScenario31Quad(QrInstance instance, const QuadSpec &spec,
@@ -7236,6 +7324,21 @@ bool UploadScenario31SunlitWindowRoom(QrInstance instance, QrMaterial whiteMat)
     return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 31 submit static geometries");
 }
 
+bool VerifyScenario31GreyAndValidation(SmokeHarness &h,
+                                      const RoiStats &greyWall,
+                                      const RoiStats &greyCeil)
+{
+    return Require(greyWall.nonFiniteCount == 0u && greyCeil.nonFiniteCount == 0u,
+                   "Scenario 31 grey view outputs remain finite") &&
+           Require(greyWall.meanLum > 0.06 && greyWall.meanLum < 0.92 &&
+                       greyCeil.meanLum > 0.06 && greyCeil.meanLum < 0.92,
+                   "Scenario 31 grey view stays well-lit without blowing out into a white furnace") &&
+           Require(greyWall.maxImpulseRatio < 2.2,
+                   "Scenario 31 grey shaded wall free of firefly spikes") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 31 zero Vulkan/NVRHI validation errors");
+}
+
 bool VerifyScenario31Results(SmokeHarness &h,
                              const Rgba16fImage &sunOffImg,
                              const Rgba16fImage &sunOnPrev,
@@ -7265,15 +7368,7 @@ bool VerifyScenario31Results(SmokeHarness &h,
                    "Scenario 31 textured shaded wall free of firefly spikes") &&
            Require(wallDiff.meanAbsLumDiff < 0.025,
                    "Scenario 31 textured shaded wall temporally stable") &&
-           Require(greyWall.nonFiniteCount == 0u && greyCeil.nonFiniteCount == 0u,
-                   "Scenario 31 grey view outputs remain finite") &&
-           Require(greyWall.meanLum > 0.06 && greyWall.meanLum < 0.92 &&
-                       greyCeil.meanLum > 0.06 && greyCeil.meanLum < 0.92,
-                   "Scenario 31 grey view stays well-lit without blowing out into a white furnace") &&
-           Require(greyWall.maxImpulseRatio < 2.2,
-                   "Scenario 31 grey shaded wall free of firefly spikes") &&
-           Require(h.ValidationErrors() == 0u,
-                   "Scenario 31 zero Vulkan/NVRHI validation errors");
+           VerifyScenario31GreyAndValidation(h, greyWall, greyCeil);
 }
 
 bool RunScenario31SunlitWindowRoomMultiBounceGi(SmokeHarness &h)
@@ -7520,6 +7615,32 @@ bool MeasureScenario18gProfile(SmokeHarness &h, bool isDtal, QrTonemapMode mode,
     return true;
 }
 
+bool VerifyScenario18gDirectProfile(const std::string &pfx, const std::array<RoiStats, 5> &s)
+{
+    return Require(s[0].meanLum > 0.15, (pfx + " 0.35*R wall lit").c_str()) &&
+           Require(s[0].meanLum > s[1].meanLum + 0.02 &&
+                       s[1].meanLum >= s[2].meanLum - 0.01 &&
+                       s[2].meanLum >= s[3].meanLum - 0.01 &&
+                       s[3].meanLum >= s[4].meanLum - 0.01,
+                   (pfx + " smooth monotonic decay across reach").c_str()) &&
+           Require(s[3].meanLum < s[1].meanLum * 0.65 && s[3].meanLum < 0.15 &&
+                       s[4].meanLum < 0.06,
+                   (pfx + " decays to near-zero before R").c_str()) &&
+           Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.10,
+                   (pfx + " no step discontinuity across reach/LightGrid boundary").c_str());
+}
+
+bool VerifyScenario18gCompositeProfile(const std::string &pfx, const std::array<RoiStats, 5> &s)
+{
+    return Require(s[0].meanLum > s[1].meanLum + 0.015 &&
+                       s[1].meanLum >= s[2].meanLum - 0.015 &&
+                       s[2].meanLum >= s[3].meanLum - 0.015 &&
+                       s[3].meanLum >= s[4].meanLum - 0.015,
+                   (pfx + " composite monotonic decay across reach").c_str()) &&
+           Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.12,
+                   (pfx + " composite no step discontinuity across reach boundary").c_str());
+}
+
 bool VerifyScenario18gProfile(const char *label, const std::array<RoiStats, 5> &s, bool directOnly)
 {
     std::printf(
@@ -7540,26 +7661,9 @@ bool VerifyScenario18gProfile(const char *label, const std::array<RoiStats, 5> &
 
     if (directOnly)
     {
-        return Require(s[0].meanLum > 0.15, (pfx + " 0.35*R wall lit").c_str()) &&
-               Require(s[0].meanLum > s[1].meanLum + 0.02 &&
-                           s[1].meanLum >= s[2].meanLum - 0.01 &&
-                           s[2].meanLum >= s[3].meanLum - 0.01 &&
-                           s[3].meanLum >= s[4].meanLum - 0.01,
-                       (pfx + " smooth monotonic decay across reach").c_str()) &&
-               Require(s[3].meanLum < s[1].meanLum * 0.65 && s[3].meanLum < 0.15 &&
-                           s[4].meanLum < 0.06,
-                       (pfx + " decays to near-zero before R").c_str()) &&
-               Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.10,
-                       (pfx + " no step discontinuity across reach/LightGrid boundary").c_str());
+        return VerifyScenario18gDirectProfile(pfx, s);
     }
-
-    return Require(s[0].meanLum > s[1].meanLum + 0.015 &&
-                       s[1].meanLum >= s[2].meanLum - 0.015 &&
-                       s[2].meanLum >= s[3].meanLum - 0.015 &&
-                       s[3].meanLum >= s[4].meanLum - 0.015,
-                   (pfx + " composite monotonic decay across reach").c_str()) &&
-           Require(std::fabs(s[3].meanLum - s[4].meanLum) < 0.12,
-                   (pfx + " composite no step discontinuity across reach boundary").c_str());
+    return VerifyScenario18gCompositeProfile(pfx, s);
 }
 
 bool RunScenario18gReachFalloffSdrAndHdr(SmokeHarness &h)

@@ -776,6 +776,98 @@ bool RhiRtReflRefrPass::ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
     return true;
 }
 
+namespace
+{
+struct ReflRefrFramebufferHandles
+{
+    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
+    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
+};
+
+struct ReflRefrCollectState
+{
+    ReflRefrFramebufferHandles handles;
+    bool &warnedUnexpectedSize;
+    bool &warnedMissingFramebuffers;
+    const RhiRtReflRefrPass::PrintFunction &print;
+};
+
+bool CollectReflRefrFramebufferHandles(const Framebuffers *pFramebuffers,
+                                       uint32_t frameIndex,
+                                       const ResolutionState &resolutionState,
+                                       ReflRefrCollectState &state)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const FramebufferImageIndex index = FRAMEBUFFER_BINDINGS[i].image;
+        const bool isLazyStub = pFramebuffers->IsLazyStubImage(index);
+
+        if (!isLazyStub &&
+            (ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
+            !FRAMEBUFFER_BINDINGS[i].allowNotRenderSized)
+        {
+            if (!state.warnedUnexpectedSize)
+            {
+                state.warnedUnexpectedSize = true;
+                LogMessage(state.print, std::string("Warning: RHI: the reflect/refract RT pass touches \"") +
+                                            ShFramebuffers_DebugNames[index] +
+                                            "\", which is not render-sized; the trace is skipped");
+            }
+            return false;
+        }
+
+        const auto [image, view, format, extent] = pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
+
+        state.handles.imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        state.handles.imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        state.handles.imageFormats[i] = format;
+        state.handles.imageExtents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
+
+        if (state.handles.imageHandles[i] == 0)
+        {
+            if (!state.warnedMissingFramebuffers)
+            {
+                state.warnedMissingFramebuffers = true;
+                LogMessage(state.print, "Warning: RHI: the reflect/refract RT pass got no framebuffer image, the trace is skipped");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EnsureReflRefrFramebufferSet(nvrhi::IDevice *device,
+                                  nvrhi::IBindingLayout *framebufferLayout,
+                                  const nvrhi::TextureHandle textures[],
+                                  nvrhi::BindingSetHandle &outSet,
+                                  const RhiRtReflRefrPass::PrintFunction &print)
+{
+    if (outSet != nullptr)
+    {
+        return true;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+        setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, textures[i])
+                            : nvrhi::BindingSetItem::Texture_SRV(rawBinding, textures[i]));
+    }
+
+    outSet = device->createBindingSet(setDesc, framebufferLayout);
+    if (outSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass framebuffer binding set");
+        return false;
+    }
+    return true;
+}
+} // namespace
+
 void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                nvrhi::IBuffer *pParticleProxies,
@@ -820,52 +912,17 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     static_assert(sizeof(Target::framebufferTextures) / sizeof(Target::framebufferTextures[0]) == FRAMEBUFFER_BINDING_COUNT);
 
     const ResolutionState resolutionState = { width, height, width, height };
-    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
-    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
-
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    ReflRefrCollectState collectState = { {}, warnedUnexpectedSize, warnedMissingFramebuffers, print };
+    if (!CollectReflRefrFramebufferHandles(pFramebuffers, frameIndex, resolutionState, collectState))
     {
-        const FramebufferImageIndex index = FRAMEBUFFER_BINDINGS[i].image;
-        const bool isLazyStub = pFramebuffers->IsLazyStubImage(index);
-
-        if (!isLazyStub &&
-            (ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
-            !FRAMEBUFFER_BINDINGS[i].allowNotRenderSized)
-        {
-            if (!warnedUnexpectedSize)
-            {
-                warnedUnexpectedSize = true;
-                LogMessage(print, std::string("Warning: RHI: the reflect/refract RT pass touches \"") +
-                                      ShFramebuffers_DebugNames[index] +
-                                      "\", which is not render-sized; the trace is skipped");
-            }
-            return;
-        }
-
-        const auto [image, view, format, extent] = pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the reflect/refract RT pass got no framebuffer image, the trace is skipped");
-            }
-            return;
-        }
+        return;
     }
+    const ReflRefrFramebufferHandles &fbHandles = collectState.handles;
 
     bool framebuffersChanged = target.width != width || target.height != height;
     for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
     {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
+        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != fbHandles.imageHandles[i];
     }
 
     if (framebuffersChanged)
@@ -882,8 +939,8 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
                                           " frame " + std::to_string(frameIndex);
 
             target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
+                device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
+                fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
 
             if (target.framebufferTextures[i] == nullptr)
             {
@@ -893,7 +950,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
             }
         }
 
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
+        std::memcpy(target.imageHandles, fbHandles.imageHandles, sizeof(target.imageHandles));
         target.width = width;
         target.height = height;
     }
@@ -901,26 +958,10 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     // Set 1 over the wraps; rebuilt exactly when ReleaseFramebufferTarget nulled it. The item slots
     // are the raw bindings, because the layout's offsets are both 0. Image 25 is bound once, as its
     // sampled view - the post-fix blob has no UAV for it.
-    if (target.framebufferSet == nullptr)
+    if (!EnsureReflRefrFramebufferSet(device, framebufferLayout, target.framebufferTextures,
+                                      target.framebufferSet, print))
     {
-        nvrhi::BindingSetDesc setDesc;
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                                ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, target.framebufferTextures[i])
-                                : nvrhi::BindingSetItem::Texture_SRV(rawBinding, target.framebufferTextures[i]));
-        }
-
-        target.framebufferSet = device->createBindingSet(setDesc, framebufferLayout);
-
-        if (target.framebufferSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass framebuffer binding set");
-            return;
-        }
+        return;
     }
 
     // The per-slot sets 0, 2 and 3, over the primary's layout handles. Their keys are the pointers
@@ -1013,14 +1054,91 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
 }
 
+namespace
+{
+struct ParticleLayerClearArgs
+{
+    bool created = false;
+    nvrhi::ICommandList *pCommandList = nullptr;
+    uint32_t frameIndex = 0;
+    const Framebuffers *pFramebuffers = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+bool AreParticleLayerClearArgsValid(const ParticleLayerClearArgs &args)
+{
+    return args.created && args.pCommandList != nullptr && args.frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           args.pFramebuffers != nullptr && args.width != 0 && args.height != 0;
+}
+
+bool IsParticleLayerClearSupported(const Framebuffers *pFramebuffers)
+{
+    return (ShFramebuffers_Flags[FB_IMAGE_INDEX_Q2_PARTICLE_LAYER] &
+            FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) != 0u &&
+           !pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER);
+}
+
+struct ParticleLayerClearWrapState
+{
+    nvrhi::ITexture *cachedFramebufferTex = nullptr;
+    uint64_t cachedFramebufferHandle = 0;
+    nvrhi::TextureHandle &clearTexture;
+    uint64_t &clearHandle;
+    bool &cleared;
+};
+
+struct ParticleLayerImageDesc
+{
+    uint64_t handle = 0;
+    uint64_t view = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent = {};
+};
+
+nvrhi::ITexture *ResolveParticleLayerClearTexture(nvrhi::IDevice *device,
+                                                  rhi::RhiFrameContext *frameContext,
+                                                  uint32_t frameIndex,
+                                                  const ParticleLayerImageDesc &desc,
+                                                  ParticleLayerClearWrapState &state)
+{
+    if (state.cachedFramebufferTex != nullptr && state.cachedFramebufferHandle == desc.handle)
+    {
+        return state.cachedFramebufferTex;
+    }
+
+    const bool needsWrap = state.clearTexture == nullptr || state.clearHandle != desc.handle ||
+                           state.clearTexture->getDesc().width != desc.extent.width ||
+                           state.clearTexture->getDesc().height != desc.extent.height;
+    if (needsWrap)
+    {
+        if (frameContext != nullptr && state.clearTexture != nullptr)
+        {
+            frameContext->Retire(state.clearTexture);
+        }
+        const std::string debugName =
+            "RhiRtReflRefrPass Q2ParticleLayer clear frame " + std::to_string(frameIndex);
+        state.clearTexture = rhi::wrapEngineStorageImage(
+            device, desc.handle, desc.view, desc.format, desc.extent.width, desc.extent.height, debugName);
+        if (state.clearTexture == nullptr)
+        {
+            state.clearHandle = 0;
+            state.cleared = false;
+            return nullptr;
+        }
+    }
+    return state.clearTexture.Get();
+}
+} // namespace
+
 void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommandList,
                                                    uint32_t frameIndex,
                                                    const Framebuffers *pFramebuffers,
                                                    uint32_t width,
                                                    uint32_t height)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
-        pFramebuffers == nullptr || width == 0 || height == 0)
+    const ParticleLayerClearArgs args = { created, pCommandList, frameIndex, pFramebuffers, width, height };
+    if (!AreParticleLayerClearArgsValid(args))
     {
         return;
     }
@@ -1031,9 +1149,7 @@ void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommand
     // abs(glass) >= 4.0, RaygenPrimary.hlsli zeroes Q2GlassFilter every frame before any
     // early-out, and only GLASS/WATER hits (which force HasReflRefrGeometry == true and run
     // RtQ2ReflectRefract, clearing Q2ParticleLayer) write >= 4.0.
-    if ((ShFramebuffers_Flags[FB_IMAGE_INDEX_Q2_PARTICLE_LAYER] &
-         FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) == 0u ||
-        pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER))
+    if (!IsParticleLayerClearSupported(pFramebuffers))
     {
         return;
     }
@@ -1053,38 +1169,24 @@ void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommand
         return;
     }
 
-    nvrhi::ITexture *clearTarget = nullptr;
     constexpr uint32_t kParticleLayerSlot = 25u;
     static_assert(FRAMEBUFFER_BINDINGS[kParticleLayerSlot].image == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,
                   "Update kParticleLayerSlot if FRAMEBUFFER_BINDINGS changes");
-    if (target.framebufferTextures[kParticleLayerSlot] != nullptr &&
-        target.imageHandles[kParticleLayerSlot] == handle)
+    const ParticleLayerImageDesc imageDesc = {
+        handle, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)), format, extent
+    };
+    ParticleLayerClearWrapState wrapState = {
+        target.framebufferTextures[kParticleLayerSlot].Get(),
+        target.imageHandles[kParticleLayerSlot],
+        target.particleLayerClearTexture,
+        target.particleLayerClearHandle,
+        target.particleLayerCleared,
+    };
+    nvrhi::ITexture *clearTarget =
+        ResolveParticleLayerClearTexture(device, frameContext, frameIndex, imageDesc, wrapState);
+    if (clearTarget == nullptr)
     {
-        clearTarget = target.framebufferTextures[kParticleLayerSlot].Get();
-    }
-    else
-    {
-        if (target.particleLayerClearTexture == nullptr || target.particleLayerClearHandle != handle ||
-            target.particleLayerClearTexture->getDesc().width != extent.width ||
-            target.particleLayerClearTexture->getDesc().height != extent.height)
-        {
-            if (frameContext != nullptr && target.particleLayerClearTexture != nullptr)
-            {
-                frameContext->Retire(target.particleLayerClearTexture);
-            }
-            const std::string debugName =
-                "RhiRtReflRefrPass Q2ParticleLayer clear frame " + std::to_string(frameIndex);
-            target.particleLayerClearTexture = rhi::wrapEngineStorageImage(
-                device, handle, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)), format,
-                extent.width, extent.height, debugName);
-            if (target.particleLayerClearTexture == nullptr)
-            {
-                target.particleLayerClearHandle = 0;
-                target.particleLayerCleared = false;
-                return;
-            }
-        }
-        clearTarget = target.particleLayerClearTexture.Get();
+        return;
     }
 
     pCommandList->beginTrackingTextureState(

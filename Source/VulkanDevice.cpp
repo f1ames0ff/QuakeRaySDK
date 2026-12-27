@@ -1487,30 +1487,30 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
     const bool finalGatherActive =
         globalUniform->finalGatherParams[0] != 0u &&
         idTech8GiPass != nullptr && idTech8GiPass->IsCreated();
-    const bool needLegacyGi =
+    LegacyAllocRequest req;
+    req.needLegacyGi =
         !finalGatherActive || (globalUniform->debugShowFlags & (1u << 19)) != 0u;
-    const bool needGradient =
+    req.needGradient =
         globalUniform->fltEnable[0] >= 0.5f && globalUniform->fltEnable[1] < 0.5f;
-    const bool needGlassBlur =
+    req.needGlassBlur =
         globalUniform->glassBlur != 0u || globalUniform->glassDenoise != 0u;
-    const bool needTaau =
+    req.needTaau =
         !renderResolution.IsAmdFsrEnabled() ||
         pFsr == nullptr ||
         !pFsr->IsUpscaleVersionAvailable(renderResolution.GetUpscaleTechnique());
 
     const uint32_t featureFlags = globalUniform->sceneFeatureParams[0];
-    const bool needReflRefr =
-        (featureFlags & SCENE_FEATURE_HAS_REFL_REFR) != 0u || needGradient || needLegacyGi;
-    const bool needSss =
+    req.needReflRefr =
+        (featureFlags & SCENE_FEATURE_HAS_REFL_REFR) != 0u || req.needGradient || req.needLegacyGi;
+    req.needSss =
         (featureFlags & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
-    const bool needFogVolumes =
+    req.needFogVolumes =
         (featureFlags & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
-    const bool needGodRays =
+    req.needGodRays =
         (featureFlags & (SCENE_FEATURE_HAS_GOD_RAYS | SCENE_FEATURE_HAS_WATER_OR_ACID |
                          SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
 
-    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient, needGlassBlur, needTaau,
-                                             needReflRefr, needSss, needFogVolumes, needGodRays))
+    if (!framebuffers->NeedsLegacyAllocation(req))
     {
         return;
     }
@@ -1519,8 +1519,7 @@ static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &rende
     {
         nvrhiFrameSkeleton->ReleaseFramebufferTargets();
     }
-    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, needGlassBlur, needTaau, true,
-                                        needReflRefr, needSss, needFogVolumes, needGodRays);
+    framebuffers->EnsureLegacyAllocated(req, true);
 }
 
 static bool HasActiveGodRaysFeature(const ShGlobalUniform *gu,
@@ -2025,6 +2024,211 @@ static bool HasWaterMediumVolume(const std::vector<QrMediumVolume> &volumes)
     return false;
 }
 
+namespace
+{
+
+struct DebugFlagMapping
+{
+    QrDebugDrawFlags src;
+    uint32_t dst;
+};
+
+void FillUniformDebugFlags(ShGlobalUniform *gu, const QrDrawFrameDebugParams *pDebugParams)
+{
+    gu->debugShowFlags = 0;
+    if (pDebugParams == nullptr)
+    {
+        return;
+    }
+
+    const QrDebugDrawFlags fs = pDebugParams->drawFlags;
+    static constexpr DebugFlagMapping kExclusiveFlags[] = {
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT,        DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE },
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT,      DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE },
+        { QR_DEBUG_DRAW_ONLY_SPECULAR_BIT,              DEBUG_SHOW_FLAG_ONLY_SPECULAR },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT,  DEBUG_SHOW_FLAG_UNFILTERED_DIFFUSE },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT, DEBUG_SHOW_FLAG_UNFILTERED_INDIRECT },
+        { QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT,        DEBUG_SHOW_FLAG_UNFILTERED_SPECULAR },
+    };
+    for (const DebugFlagMapping &entry : kExclusiveFlags)
+    {
+        if (fs & entry.src)
+        {
+            gu->debugShowFlags |= entry.dst;
+            break;
+        }
+    }
+
+    static constexpr DebugFlagMapping kAdditiveFlags[] = {
+        { QR_DEBUG_DRAW_ALBEDO_WHITE_BIT,   DEBUG_SHOW_FLAG_ALBEDO_WHITE },
+        { QR_DEBUG_DRAW_MOTION_VECTORS_BIT, DEBUG_SHOW_FLAG_MOTION_VECTORS },
+        { QR_DEBUG_DRAW_GRADIENTS_BIT,      DEBUG_SHOW_FLAG_GRADIENTS },
+        { QR_DEBUG_DRAW_GOD_RAYS_BIT,       DEBUG_SHOW_FLAG_GOD_RAYS },
+        { QR_DEBUG_DRAW_STATS_BIT,          DEBUG_SHOW_FLAG_RAY_STATS },
+        { QR_DEBUG_DRAW_LUMA_BIT,           DEBUG_SHOW_FLAG_LUMA },
+    };
+    for (const DebugFlagMapping &entry : kAdditiveFlags)
+    {
+        if (fs & entry.src)
+        {
+            gu->debugShowFlags |= entry.dst;
+        }
+    }
+
+    const uint32_t giProbeBits =
+        (1u << 15) | (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) |
+        QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT | QR_DEBUG_DRAW_SPEC_GRADIENT_BIT;
+    gu->debugShowFlags |= (fs & giProbeBits);
+}
+
+void FillSingleFogVolumeUniform(ShGlobalUniform *gu, uint32_t index, const QrFogVolume &v)
+{
+    const float *pa = v.pointA.data;
+    const float *pb = v.pointB.data;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        gu->fogMins[index * 4 + axis] = std::min(pa[axis], pb[axis]);
+        gu->fogMaxs[index * 4 + axis] = std::max(pa[axis], pb[axis]);
+    }
+    gu->fogMins[index * 4 + 3] = 0.0f;
+    gu->fogMaxs[index * 4 + 3] = 0.0f;
+    gu->fogColor[index * 4 + 0] = v.color.data[0];
+    gu->fogColor[index * 4 + 1] = v.color.data[1];
+    gu->fogColor[index * 4 + 2] = v.color.data[2];
+    gu->fogColor[index * 4 + 3] = 0.0f;
+
+    const float density = 0.69315f / v.halfExtinctionDistance;
+    gu->fogDensity[index * 4 + 0] = 0.0f;
+    gu->fogDensity[index * 4 + 1] = 0.0f;
+    gu->fogDensity[index * 4 + 2] = 0.0f;
+    if (1 <= v.softface && v.softface <= 6)
+    {
+        const int axis = (v.softface - 1) / 2;
+        const float pos0 = (v.softface & 1) ? pa[axis] : pb[axis];
+        const float pos1 = (v.softface & 1) ? pb[axis] : pa[axis];
+        const float a = density / (pos1 - pos0);
+        gu->fogDensity[index * 4 + axis] = a;
+        gu->fogDensity[index * 4 + 3] = -pos0 * a;
+    }
+    else
+    {
+        gu->fogDensity[index * 4 + 3] = density;
+    }
+    gu->fogIsActive[index * 4] = 1;
+}
+
+void FillUniformFogVolumes(ShGlobalUniform *gu,
+                           const std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &volumes,
+                           uint32_t count)
+{
+    for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
+    {
+        gu->fogIsActive[i * 4] = 0;
+    }
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const QrFogVolume &v = volumes[i];
+        if (v.halfExtinctionDistance <= 0.0f ||
+            v.pointA.data[0] == v.pointB.data[0] ||
+            v.pointA.data[1] == v.pointB.data[1] ||
+            v.pointA.data[2] == v.pointB.data[2])
+        {
+            continue;
+        }
+        FillSingleFogVolumeUniform(gu, i, v);
+    }
+}
+
+bool HasActiveFogVolumeFlag(const ShGlobalUniform *gu)
+{
+    for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
+    {
+        if (gu->fogIsActive[i * 4] != 0u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+struct VulkanDevice::FrameParticleFeatureFlags
+{
+    bool hasWaterMediaOrClouds = false;
+    bool hasWaterSlimeVolumes = false;
+    bool hasPendingStains = false;
+    QrSmokeRenderMode smokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+};
+
+bool VulkanDevice::HasVolumetricSmokeFeature(const FrameParticleFeatureFlags &flags) const
+{
+    if (flags.smokeRenderMode != QR_SMOKE_RENDER_MODE_VOLUMETRIC)
+    {
+        return false;
+    }
+    if (flags.hasWaterSlimeVolumes)
+    {
+        return true;
+    }
+    return rasterizedDataCollector != nullptr &&
+           !rasterizedDataCollector->GetVolumetricSmokePuffs().empty();
+}
+
+bool VulkanDevice::HasActiveStainFeatureState(uint32_t frameIndex,
+                                              const FrameParticleFeatureFlags &flags) const
+{
+    if (flags.hasPendingStains || flags.hasWaterSlimeVolumes)
+    {
+        return true;
+    }
+    const bool stainPassActive =
+        rhiSurfaceStainPass != nullptr && rhiSurfaceStainPass->IsCreated() &&
+        (rhiSurfaceStainPass->GetStats().activeTiles > 0u ||
+         rhiSurfaceStainPass->DidLastFrameDispatchWork());
+    if (stainPassActive)
+    {
+        return true;
+    }
+    return decalManager != nullptr &&
+           (decalManager->GetDecalCount() > 0u ||
+            decalManager->GetTracedDecalCount(frameIndex) > 0u);
+}
+
+void VulkanDevice::FillUniformSceneFeatureFlags(ShGlobalUniform *gu,
+                                                const QrDrawFrameInfo &drawInfo,
+                                                const FrameParticleFeatureFlags &flags) const
+{
+    const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+    const auto &asMgr = scene->GetASManager();
+    uint32_t featureFlags = (asMgr != nullptr) ? asMgr->GetSceneFeatureFlags(frameIndex) : 0u;
+    if (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID ||
+        flags.hasWaterMediaOrClouds)
+    {
+        featureFlags |= SCENE_FEATURE_HAS_WATER_OR_ACID;
+    }
+    if (HasActiveFogVolumeFlag(gu))
+    {
+        featureFlags |= SCENE_FEATURE_HAS_FOG_VOLUMES;
+    }
+    if (HasVolumetricSmokeFeature(flags) || HasActiveGodRaysFeature(gu, drawInfo, *scene))
+    {
+        featureFlags |= SCENE_FEATURE_HAS_GOD_RAYS;
+    }
+    if (HasActiveStainFeatureState(frameIndex, flags))
+    {
+        featureFlags |= SCENE_FEATURE_HAS_SURFACE_STAINS;
+    }
+    if (asMgr != nullptr && !asMgr->GetLiquidWaveBuildResult().pools.empty())
+    {
+        featureFlags |= SCENE_FEATURE_HAS_LIQUID_WAVES;
+    }
+    gu->sceneFeatureParams[0] = featureFlags;
+    gu->sceneFeatureParams[1] = 0u;
+    gu->sceneFeatureParams[2] = 0u;
+    gu->sceneFeatureParams[3] = 0u;
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -2092,67 +2296,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     FillUniformTonemappingAndSky(gu, drawInfo, cubemapManager.get(), IdentityMat4x4);
 
-    gu->debugShowFlags = 0;
-
-    if( drawInfo.pDebugParams != nullptr )
-    {
-        QrDebugDrawFlags fs = drawInfo.pDebugParams->drawFlags;
-
-        if( fs & QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE;
-        }
-        else if( fs & QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE;
-        }
-        else if( fs & QR_DEBUG_DRAW_ONLY_SPECULAR_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_ONLY_SPECULAR;
-        }
-        else if( fs & QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_UNFILTERED_DIFFUSE;
-        }
-        else if( fs & QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_UNFILTERED_INDIRECT;
-        }
-        else if( fs & QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_UNFILTERED_SPECULAR;
-        }
-
-        if( fs & QR_DEBUG_DRAW_ALBEDO_WHITE_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_ALBEDO_WHITE;
-        }
-        if( fs & QR_DEBUG_DRAW_MOTION_VECTORS_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_MOTION_VECTORS;
-        }
-        if( fs & QR_DEBUG_DRAW_GRADIENTS_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_GRADIENTS;
-        }
-        if( fs & QR_DEBUG_DRAW_GOD_RAYS_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_GOD_RAYS;
-        }
-        if( fs & QR_DEBUG_DRAW_STATS_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_RAY_STATS;
-        }
-        if( fs & QR_DEBUG_DRAW_LUMA_BIT )
-        {
-            gu->debugShowFlags |= DEBUG_SHOW_FLAG_LUMA;
-        }
-
-        const uint32_t giProbeBits =
-            ( 1u << 15 ) | ( 1u << 16 ) | ( 1u << 17 ) | ( 1u << 18 ) | ( 1u << 19 ) |
-            QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT | QR_DEBUG_DRAW_SPEC_GRADIENT_BIT;
-        gu->debugShowFlags |= ( fs & giProbeBits );
-    }
+    FillUniformDebugFlags(gu, drawInfo.pDebugParams);
 
     gu->coreQ2RTX = 1u;
 
@@ -2353,131 +2497,29 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     FillUniformWorldUpVector(gu, drawInfo.worldUpVector);
 
-    bool hasWaterMediaOrClouds = false;
-    bool hasWaterSlimeVolumes = false;
-    bool hasPendingStains = false;
+    FrameParticleFeatureFlags particleFeatureFlags = {};
+    particleFeatureFlags.smokeRenderMode = localSmokeRenderMode;
     {
         std::lock_guard<std::mutex> lock(gpuParticleMutex);
-        hasWaterMediaOrClouds = underwaterLiquidClouds.HasActiveClouds() ||
-                                HasWaterMediumVolume(activeMediumVolumes);
-        hasWaterSlimeVolumes = waterSlimeMediumVolumeCount.load(std::memory_order_acquire) > 0u;
-        hasPendingStains = !pendingSurfaceStains.empty();
+        particleFeatureFlags.hasWaterMediaOrClouds = underwaterLiquidClouds.HasActiveClouds() ||
+                                                     HasWaterMediumVolume(activeMediumVolumes);
+        particleFeatureFlags.hasWaterSlimeVolumes =
+            waterSlimeMediumVolumeCount.load(std::memory_order_acquire) > 0u;
+        particleFeatureFlags.hasPendingStains = !pendingSurfaceStains.empty();
     }
 
     FillVolumetricCameraUniform(
         gu, drawInfo, aspect,
-        (localSmokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC) || hasWaterMediaOrClouds);
+        (localSmokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC) ||
+            particleFeatureFlags.hasWaterMediaOrClouds);
 
     gu->antiFireflyEnabled = !!drawInfo.forceAntiFirefly;
 
     FillLevelFogUniform( gu, drawInfo );
 
-    {
-        for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
-        {
-            gu->fogIsActive[i * 4] = 0;
-        }
+    FillUniformFogVolumes(gu, localFogVolumes, localFogVolumeCount);
 
-        for (uint32_t i = 0; i < localFogVolumeCount; i++)
-        {
-            const QrFogVolume &v = localFogVolumes[i];
-
-            if (v.halfExtinctionDistance <= 0.0f ||
-                v.pointA.data[0] == v.pointB.data[0] ||
-                v.pointA.data[1] == v.pointB.data[1] ||
-                v.pointA.data[2] == v.pointB.data[2])
-            {
-                continue;
-            }
-
-            const float *pa = v.pointA.data;
-            const float *pb = v.pointB.data;
-
-            for (int axis = 0; axis < 3; axis++)
-            {
-                gu->fogMins[i * 4 + axis] = std::min(pa[axis], pb[axis]);
-                gu->fogMaxs[i * 4 + axis] = std::max(pa[axis], pb[axis]);
-            }
-            gu->fogMins[i * 4 + 3] = 0.0f;
-            gu->fogMaxs[i * 4 + 3] = 0.0f;
-
-            gu->fogColor[i * 4 + 0] = v.color.data[0];
-            gu->fogColor[i * 4 + 1] = v.color.data[1];
-            gu->fogColor[i * 4 + 2] = v.color.data[2];
-            gu->fogColor[i * 4 + 3] = 0.0f;
-
-            const float density = 0.69315f / v.halfExtinctionDistance;
-
-            gu->fogDensity[i * 4 + 0] = 0.0f;
-            gu->fogDensity[i * 4 + 1] = 0.0f;
-            gu->fogDensity[i * 4 + 2] = 0.0f;
-
-            if (1 <= v.softface && v.softface <= 6)
-            {
-                const int axis = (v.softface - 1) / 2;
-                const float pos0 = (v.softface & 1) ? pa[axis] : pb[axis];
-                const float pos1 = (v.softface & 1) ? pb[axis] : pa[axis];
-                const float a = density / (pos1 - pos0);
-                const float b = -pos0 * a;
-                gu->fogDensity[i * 4 + axis] = a;
-                gu->fogDensity[i * 4 + 3] = b;
-            }
-            else
-            {
-                gu->fogDensity[i * 4 + 3] = density;
-            }
-
-            gu->fogIsActive[i * 4] = 1;
-        }
-    }
-
-    {
-        const uint32_t frameIndex = currentFrameState.GetFrameIndex();
-        const auto &asMgr = scene->GetASManager();
-        uint32_t featureFlags = (asMgr != nullptr) ? asMgr->GetSceneFeatureFlags(frameIndex) : 0u;
-        if (gu->cameraMediaType == MEDIA_TYPE_WATER || gu->cameraMediaType == MEDIA_TYPE_ACID ||
-            hasWaterMediaOrClouds)
-        {
-            featureFlags |= SCENE_FEATURE_HAS_WATER_OR_ACID;
-        }
-        for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
-        {
-            if (gu->fogIsActive[i * 4] != 0u)
-            {
-                featureFlags |= SCENE_FEATURE_HAS_FOG_VOLUMES;
-                break;
-            }
-        }
-        const bool hasVolumetricSmoke =
-            localSmokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC &&
-            (hasWaterSlimeVolumes ||
-             (rasterizedDataCollector != nullptr &&
-              !rasterizedDataCollector->GetVolumetricSmokePuffs().empty()));
-        if (hasVolumetricSmoke || HasActiveGodRaysFeature(gu, drawInfo, *scene))
-        {
-            featureFlags |= SCENE_FEATURE_HAS_GOD_RAYS;
-        }
-        const bool hasStainState =
-            hasPendingStains || hasWaterSlimeVolumes ||
-            (rhiSurfaceStainPass != nullptr && rhiSurfaceStainPass->IsCreated() &&
-             (rhiSurfaceStainPass->GetStats().activeTiles > 0u ||
-              rhiSurfaceStainPass->DidLastFrameDispatchWork())) ||
-            (decalManager != nullptr &&
-             (decalManager->GetDecalCount() > 0u ||
-              decalManager->GetTracedDecalCount(frameIndex) > 0u));
-        if (hasStainState)
-        {
-            featureFlags |= SCENE_FEATURE_HAS_SURFACE_STAINS;
-        }
-        if (asMgr != nullptr && !asMgr->GetLiquidWaveBuildResult().pools.empty())
-        {
-            featureFlags |= SCENE_FEATURE_HAS_LIQUID_WAVES;
-        }
-        gu->sceneFeatureParams[0] = featureFlags;
-        gu->sceneFeatureParams[1] = 0u;
-        gu->sceneFeatureParams[2] = 0u;
-        gu->sceneFeatureParams[3] = 0u;
-    }
+    FillUniformSceneFeatureFlags(gu, drawInfo, particleFeatureFlags);
 }
 
 QrSmokeRenderMode VulkanDevice::CopyFogAndSmokeSnapshot(
@@ -2991,6 +3033,137 @@ static void MergeVolumetricSmokePuffs(const std::vector<VolumetricSmokePuff> &un
     sky.volumetricSmokeCompacted = true;
 }
 
+namespace qray
+{
+
+struct RhiFrameInputBuilder
+{
+    static void PopulateVolumetricSmokeInputs(VulkanDevice &dev,
+                                              const ShGlobalUniform *globalUniform,
+                                              NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        QrSmokeRenderMode localSmokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+        {
+            std::lock_guard<std::mutex> lock(dev.fogAndSmokeMutex);
+            localSmokeRenderMode = dev.smokeRenderMode;
+        }
+        VolumetricSmokeCullParams smokeCull = {};
+        const VolumetricSmokeCullParams *pSmokeCull = nullptr;
+        if (globalUniform != nullptr && globalUniform->rayLength > 0.0f)
+        {
+            float viewProj[16] = {};
+            Matrix::Multiply(viewProj, globalUniform->view, globalUniform->projection);
+            smokeCull = ExtractSmokeCullParams(viewProj, globalUniform->cameraPosition, globalUniform->rayLength);
+            pSmokeCull = &smokeCull;
+        }
+        FillVolumetricSmokeInputs(dev.rasterizedDataCollector.get(), localSmokeRenderMode,
+                                  dev.compactedVolumetricSmokePuffs, pSmokeCull, sky);
+        dev.lastUploadedSmokePuffCount = sky.volumetricSmokePuffCount;
+    }
+
+    static void PopulateTonemapAndGodRaysInputs(VulkanDevice &dev,
+                                                const QrDrawFrameInfo &drawInfo,
+                                                const ShGlobalUniform *globalUniform,
+                                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        if (drawInfo.pTonemappingParams != nullptr)
+        {
+            sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
+            sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
+            sky.tonemapType = qrResolveTonemapMode(drawInfo.pTonemappingParams);
+            sky.exposureParams = *drawInfo.pTonemappingParams;
+        }
+        SyncFrameHdrDisplayState(dev.swapchain.get(), dev.amdFsr.get(), sky);
+        sky.rayCullMaskWorld = dev.uniform->GetData()->rayCullMaskWorld;
+        sky.allowGeometryWithSkyFlag = dev.allowGeometryWithSkyFlag;
+        sky.disableRayTracedGeometry = drawInfo.disableRayTracedGeometry;
+        sky.preprocessStatic = !drawInfo.renderUiOnly &&
+                               !drawInfo.disableRayTracedGeometry &&
+                               dev.scene->GetVertexPreprocessingMode() == VERT_PREPROC_MODE_ALL;
+
+        if (!drawInfo.renderUiOnly)
+        {
+            const uint32_t frameIndex = dev.currentFrameState.GetFrameIndex();
+            PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *dev.scene,
+                                  dev.godRaysLightShaftsScratch.data(), sky.godRays);
+        }
+    }
+
+    static void PopulateFrameExtrasAndSkyInputs(VulkanDevice &dev,
+                                                const QrDrawFrameInfo &drawInfo,
+                                                const ShGlobalUniform *globalUniform,
+                                                ScreenLiquids::FrameOutput &managedScreenLiquids,
+                                                NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        const uint32_t frameIndex = dev.currentFrameState.GetFrameIndex();
+        GpuParticleFrameBuilder::Outputs particleFrame(dev);
+        GpuParticleFrameBuilder::Build(dev, globalUniform, drawInfo.renderUiOnly != 0,
+                                       !drawInfo.disableRayTracedGeometry, particleFrame);
+        sky.surfaceStains = particleFrame.stains;
+        sky.surfaceStains.pTracedDecals = dev.decalManager->GetTracedDecals(frameIndex);
+        sky.surfaceStains.tracedDecalCount = dev.decalManager->GetTracedDecalCount(frameIndex);
+        sky.liquidWaves = particleFrame.liquidWaves;
+        sky.gpuParticles = particleFrame.inputs;
+        PopulateWaterCausticsFrameInputs(drawInfo, globalUniform, sky);
+        if (!particleFrame.underwaterCloudPuffs.empty())
+        {
+            MergeVolumetricSmokePuffs(particleFrame.underwaterCloudPuffs,
+                                      dev.combinedVolumetricSmokePuffs, sky);
+        }
+
+        sky.renderResolution = &dev.renderResolution;
+        sky.cameraNear = drawInfo.cameraNear;
+        sky.cameraFar = drawInfo.cameraFar;
+        sky.fovYRadians = drawInfo.fovYRadians;
+
+        sky.postEffectParams = drawInfo.postEffectParams;
+        sky.postEffectFrameId = dev.frameId;
+        dev.ResolveManagedScreenLiquids(drawInfo, globalUniform, sky.upscaledWidth, sky.upscaledHeight,
+                                        sky.postEffectParams, managedScreenLiquids);
+        PopulateDistortionAndOpticalInputs(dev.distortionUploadMutex, dev.frameDistortions,
+                                           dev.convertedDistortions, *globalUniform, sky);
+
+        if (!drawInfo.renderUiOnly)
+        {
+            const ProceduralSkyWiringContext skyCtx{
+                dev.rhiCloudsPass.get(), dev.rhiProceduralSkyPass.get(), dev.uniform->GetData()
+            };
+            PopulateProceduralSkyFrameInputs(drawInfo, globalUniform, *dev.scene, skyCtx, sky);
+        }
+        else
+        {
+            PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, dev.uniform->GetData());
+        }
+    }
+
+    static bool AcquireFrameForRender(VulkanDevice &dev,
+                                      FrameSubmissionSynchronization &submission,
+                                      CpuFrameProfiler *cpuProfiler,
+                                      NvrhiFrameSkeleton::SkyFrameInputs &sky)
+    {
+        if (dev.gpuFrameHooks.pfnCallback != nullptr)
+        {
+            if (!dev.TryAcquireFrameForSubmission(submission, cpuProfiler))
+            {
+                return false;
+            }
+            sky.gpuFrameCallback = [&dev](QrayGpuFramePhase phase, nvrhi::ICommandList *pCommandList,
+                                          nvrhi::ITexture *pOutputColor, nvrhi::ITexture *pBackBuffer,
+                                          uint32_t frameIdx) {
+                dev.InvokeGpuFrameCallback(phase, pCommandList, pOutputColor, pBackBuffer, frameIdx);
+            };
+            return true;
+        }
+        return dev.ConfigureSwapchainAcquireForFrame(
+            [&dev, &submission, cpuProfiler] {
+                return dev.TryAcquireFrameForSubmission(submission, cpuProfiler);
+            },
+            sky.acquireSwapchainForPresent);
+    }
+};
+
+} // namespace qray
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -3071,23 +3244,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.particleProxies = particleProxies.empty() ? nullptr : particleProxies.data();
     sky.particleProxyCount = static_cast<uint32_t>(particleProxies.size());
 
-    QrSmokeRenderMode localSmokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
-    {
-        std::lock_guard<std::mutex> lock(fogAndSmokeMutex);
-        localSmokeRenderMode = smokeRenderMode;
-    }
-    VolumetricSmokeCullParams smokeCull = {};
-    const VolumetricSmokeCullParams *pSmokeCull = nullptr;
-    if (globalUniform != nullptr && globalUniform->rayLength > 0.0f)
-    {
-        float viewProj[16] = {};
-        Matrix::Multiply(viewProj, globalUniform->view, globalUniform->projection);
-        smokeCull = ExtractSmokeCullParams(viewProj, globalUniform->cameraPosition, globalUniform->rayLength);
-        pSmokeCull = &smokeCull;
-    }
-    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), localSmokeRenderMode,
-                              compactedVolumetricSmokePuffs, pSmokeCull, sky);
-    lastUploadedSmokePuffCount = sky.volumetricSmokePuffCount;
+    RhiFrameInputBuilder::PopulateVolumetricSmokeInputs(*this, globalUniform, sky);
 
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());
@@ -3107,26 +3264,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.uniform = uniform;
     sky.tonemapping = tonemapping.get();
     sky.disableEyeAdaptation = drawInfo.disableEyeAdaptation != 0;
-    if (drawInfo.pTonemappingParams != nullptr)
-    {
-        sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
-        sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-        sky.tonemapType = qrResolveTonemapMode(drawInfo.pTonemappingParams);
-        sky.exposureParams = *drawInfo.pTonemappingParams;
-    }
-    SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);
-    sky.rayCullMaskWorld = uniform->GetData()->rayCullMaskWorld;
-    sky.allowGeometryWithSkyFlag = allowGeometryWithSkyFlag;
-    sky.disableRayTracedGeometry = drawInfo.disableRayTracedGeometry;
-    sky.preprocessStatic = !drawInfo.renderUiOnly &&
-                           !drawInfo.disableRayTracedGeometry &&
-                           scene->GetVertexPreprocessingMode() == VERT_PREPROC_MODE_ALL;
-
-    if (!drawInfo.renderUiOnly)
-    {
-        PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *scene,
-                              godRaysLightShaftsScratch.data(), sky.godRays);
-    }
+    RhiFrameInputBuilder::PopulateTonemapAndGodRaysInputs(*this, drawInfo, globalUniform, sky);
 
     sky.portalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetStagingBuffer(frameIndex)));
     sky.portalDevice = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetDeviceLocalBuffer()));
@@ -3139,72 +3277,17 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.decalCopySize = static_cast<uint64_t>(decalManager->GetCopySize());
     sky.decalCount = decalManager->GetDecalCount();
 
-    GpuParticleFrameBuilder::Outputs particleFrame(*this);
-    GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
-                                   !drawInfo.disableRayTracedGeometry, particleFrame);
-    sky.surfaceStains = particleFrame.stains;
-    sky.surfaceStains.pTracedDecals = decalManager->GetTracedDecals(frameIndex);
-    sky.surfaceStains.tracedDecalCount = decalManager->GetTracedDecalCount(frameIndex);
-    sky.liquidWaves = particleFrame.liquidWaves;
-    sky.gpuParticles = particleFrame.inputs;
-    PopulateWaterCausticsFrameInputs(drawInfo, globalUniform, sky);
-    if (!particleFrame.underwaterCloudPuffs.empty())
-    {
-        MergeVolumetricSmokePuffs(particleFrame.underwaterCloudPuffs,
-                                  combinedVolumetricSmokePuffs, sky);
-    }
-
-    sky.renderResolution = &renderResolution;
-    sky.cameraNear = drawInfo.cameraNear;
-    sky.cameraFar = drawInfo.cameraFar;
-    sky.fovYRadians = drawInfo.fovYRadians;
-
     ScreenLiquids::FrameOutput managedScreenLiquids = {};
-    sky.postEffectParams = drawInfo.postEffectParams;
-    sky.postEffectFrameId = frameId;
-    ResolveManagedScreenLiquids(drawInfo, globalUniform, sky.upscaledWidth, sky.upscaledHeight,
-                                sky.postEffectParams, managedScreenLiquids);
-    PopulateDistortionAndOpticalInputs(distortionUploadMutex, frameDistortions,
-                                       convertedDistortions, *globalUniform, sky);
-
-    if (!drawInfo.renderUiOnly)
-    {
-        const ProceduralSkyWiringContext skyCtx{
-            rhiCloudsPass.get(), rhiProceduralSkyPass.get(), uniform->GetData()
-        };
-        PopulateProceduralSkyFrameInputs(drawInfo, globalUniform, *scene, skyCtx, sky);
-    }
-    else
-    {
-        PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, uniform->GetData());
-    }
+    RhiFrameInputBuilder::PopulateFrameExtrasAndSkyInputs(
+        *this, drawInfo, globalUniform, managedScreenLiquids, sky);
 
     sky.disableFrameGeneration = PrepareScreenshotAndFgDisableFlag(drawInfo);
 
     FrameSubmissionSynchronization submission;
     fillInputs.Finish();
-    if (gpuFrameHooks.pfnCallback != nullptr)
+    if (!RhiFrameInputBuilder::AcquireFrameForRender(*this, submission, cpuProfiler, sky))
     {
-        if (!TryAcquireFrameForSubmission(submission, cpuProfiler))
-        {
-            return false;
-        }
-        sky.gpuFrameCallback = [this](QrayGpuFramePhase phase, nvrhi::ICommandList *pCommandList,
-                                      nvrhi::ITexture *pOutputColor, nvrhi::ITexture *pBackBuffer,
-                                      uint32_t frameIdx) {
-            InvokeGpuFrameCallback(phase, pCommandList, pOutputColor, pBackBuffer, frameIdx);
-        };
-    }
-    else
-    {
-        if (!ConfigureSwapchainAcquireForFrame(
-                [this, &submission, cpuProfiler] {
-                    return TryAcquireFrameForSubmission(submission, cpuProfiler);
-                },
-                sky.acquireSwapchainForPresent))
-        {
-            return false;
-        }
+        return false;
     }
 
     SyncFrameGenerationBeforeRender();
@@ -4443,6 +4526,36 @@ void VulkanDevice::UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &inf
     scene->PopulateDynamicUpload(frameIndex, info, layerMaterials, reservation, waterNormalsPreSmoothed);
 }
 
+namespace
+{
+
+void ReverseGeometryWinding(const QrGeometryUploadInfo &src,
+                            QrGeometryUploadInfo &converted,
+                            std::vector<uint32_t> &convertedIndices,
+                            std::vector<QrVertex> &convertedVertices)
+{
+    if (src.pIndices != nullptr && src.indexCount >= 3)
+    {
+        convertedIndices.assign(src.pIndices, src.pIndices + src.indexCount);
+        for (uint32_t index = 0; index + 2 < src.indexCount; index += 3)
+        {
+            std::swap(convertedIndices[index + 1], convertedIndices[index + 2]);
+        }
+        converted.pIndices = convertedIndices.data();
+    }
+    else if (src.pIndices == nullptr && src.vertexCount >= 3)
+    {
+        convertedVertices.assign(src.pVertices, src.pVertices + src.vertexCount);
+        for (uint32_t vertex = 0; vertex + 2 < src.vertexCount; vertex += 3)
+        {
+            std::swap(convertedVertices[vertex + 1], convertedVertices[vertex + 2]);
+        }
+        converted.pVertices = convertedVertices.data();
+    }
+}
+
+} // namespace
+
 void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 {
     statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
@@ -4460,38 +4573,18 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     thread_local std::vector<uint32_t> convertedIndices;
     thread_local std::vector<QrVertex> convertedVertices;
 
+    bool modified = false;
     if (!spatialFrame.IsIdentity())
     {
         converted = spatialFrame.Geometry(*uploadInfo);
+        modified = true;
     }
-
     if (reversesWinding)
     {
-        if (uploadInfo->pIndices != nullptr && uploadInfo->indexCount >= 3)
-        {
-            convertedIndices.assign(uploadInfo->pIndices, uploadInfo->pIndices + uploadInfo->indexCount);
-
-            for (uint32_t index = 0; index + 2 < uploadInfo->indexCount; index += 3)
-            {
-                std::swap(convertedIndices[index + 1], convertedIndices[index + 2]);
-            }
-
-            converted.pIndices = convertedIndices.data();
-        }
-        else if (uploadInfo->pIndices == nullptr && uploadInfo->vertexCount >= 3)
-        {
-            convertedVertices.assign(uploadInfo->pVertices, uploadInfo->pVertices + uploadInfo->vertexCount);
-
-            for (uint32_t vertex = 0; vertex + 2 < uploadInfo->vertexCount; vertex += 3)
-            {
-                std::swap(convertedVertices[vertex + 1], convertedVertices[vertex + 2]);
-            }
-
-            converted.pVertices = convertedVertices.data();
-        }
+        ReverseGeometryWinding(*uploadInfo, converted, convertedIndices, convertedVertices);
+        modified = true;
     }
-
-    if (!spatialFrame.IsIdentity() || reversesWinding)
+    if (modified)
     {
         uploadInfo = &converted;
     }

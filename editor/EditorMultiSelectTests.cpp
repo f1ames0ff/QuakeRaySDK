@@ -16301,6 +16301,71 @@ bool VerifyHostInstanceColorsAndKeys(EditorSceneRuntime &rt, QrInstance dummyIns
            Check(hostColOk, "Host instanceColor hostColOk failed");
 }
 
+bool IsPromotedYellowOverlay(const RecordedTracedUpload *rec)
+{
+    return rec != nullptr && Near(rec->layerColor0.data[0], 1.0f, 1e-3f) &&
+           Near(rec->layerColor0.data[1], 1.0f, 1e-3f) && rec->layerColor0.data[2] < 0.05f;
+}
+
+bool IsStaticBlueEmissiveBatch(const RecordedTracedUpload *rec)
+{
+    return rec != nullptr && rec->geomType == QR_GEOMETRY_TYPE_STATIC &&
+           (rec->flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT) != 0u &&
+           rec->layerColor0.data[0] < 0.05f && rec->layerColor0.data[2] > 1.4f;
+}
+
+bool VerifyPromotedOverlayAndBatchTint(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                       const EditorAssetSource &assets, QrMaterial fallbackMat)
+{
+    EditorOverlayInstanceOverride &ov0 = rt.overlayState.overrides[0];
+    ov0.hasColor = true;
+    ov0.color[0] = 1.0f;
+    ov0.color[1] = 1.0f;
+    ov0.color[2] = 0.0f;
+    ov0.promoteToTraced = true;
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const RecordedTracedUpload *promotedOverlay = nullptr;
+    const RecordedTracedUpload *staticEmissiveBatch = nullptr;
+    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
+    {
+        if (rec.uniqueID == 0x200000001ull)
+        {
+            promotedOverlay = &rec;
+        }
+        else if (rec.uniqueID == 0x300000001ull)
+        {
+            staticEmissiveBatch = &rec;
+        }
+    }
+    const bool promotedTintOk = g_recordedTracedUploads.size() == 2u &&
+                                IsPromotedYellowOverlay(promotedOverlay) &&
+                                IsStaticBlueEmissiveBatch(staticEmissiveBatch);
+    return Check(promotedTintOk, "Host instanceColor promotedTintOk failed");
+}
+
+bool VerifyOverlayGroupDisableAndYamlRoundTrip(EditorSceneRuntime &rt, QrInstance dummyInstance,
+                                               const EditorAssetSource &assets,
+                                               const EditorCameraBasis &cam)
+{
+    rt.overlayState.groups[0].enabled = false;
+    rt.overlayState.overrides[0].promoteToTraced = false;
+    ResetRuntimeUploadLog(true);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    const bool groupDisableOk =
+        g_recordedRasterUploads.size() == 1u && g_recordedTracedUploads.empty();
+
+    std::string yaml = "e1m1:\n  sky:\n    scale: 1.0\n";
+    MergeEditorLevelOverlaysYaml(yaml, "e1m1", rt.overlayState);
+    EditorOverlayLevelState roundTrip;
+    bool hasOv = false;
+    ReadEditorLevelOverlaysYaml(yaml, "e1m1", roundTrip, hasOv);
+    const bool yamlRoundTripOk = (roundTrip == rt.overlayState);
+    return Check(groupDisableOk, "Host instanceColor groupDisableOk failed") &&
+           Check(hasOv, "Host instanceColor hasOv failed") &&
+           Check(yamlRoundTripOk, "Host instanceColor roundTrip YAML failed");
+}
+
 bool TestOverlayHostInstanceColorAndGroupColorOverrides()
 {
     const EditorAssetSource assets{};
@@ -16343,56 +16408,11 @@ bool TestOverlayHostInstanceColorAndGroupColorOverrides()
     const bool groupTintOk = g_recordedRasterUploads.size() == 2u &&
                              g_recordedRasterUploads[0].color.data[1] > 2.5f &&
                              g_recordedRasterUploads[0].color.data[0] < 0.05f;
-
-    ov0.hasColor = true;
-    ov0.color[0] = 1.0f;
-    ov0.color[1] = 1.0f;
-    ov0.color[2] = 0.0f;
-    ov0.promoteToTraced = true;
-    ResetRuntimeUploadLog(true);
-    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
-    const RecordedTracedUpload *promotedOverlay = nullptr;
-    const RecordedTracedUpload *staticEmissiveBatch = nullptr;
-    for (const RecordedTracedUpload &rec : g_recordedTracedUploads)
-    {
-        if (rec.uniqueID == 0x200000001ull)
-        {
-            promotedOverlay = &rec;
-        }
-        else if (rec.uniqueID == 0x300000001ull)
-        {
-            staticEmissiveBatch = &rec;
-        }
-    }
-    const bool promotedTintOk =
-        g_recordedTracedUploads.size() == 2u && promotedOverlay != nullptr &&
-        Near(promotedOverlay->layerColor0.data[0], 1.0f, 1e-3f) &&
-        Near(promotedOverlay->layerColor0.data[1], 1.0f, 1e-3f) &&
-        promotedOverlay->layerColor0.data[2] < 0.05f && staticEmissiveBatch != nullptr &&
-        staticEmissiveBatch->geomType == QR_GEOMETRY_TYPE_STATIC &&
-        (staticEmissiveBatch->flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT) != 0u &&
-        staticEmissiveBatch->layerColor0.data[0] < 0.05f &&
-        staticEmissiveBatch->layerColor0.data[2] > 1.4f;
-
-    rt.overlayState.groups[0].enabled = false;
-    rt.overlayState.overrides[0].promoteToTraced = false;
-    ResetRuntimeUploadLog(true);
-    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
-    const bool groupDisableOk =
-        g_recordedRasterUploads.size() == 1u && g_recordedTracedUploads.empty();
-
-    std::string yaml = "e1m1:\n  sky:\n    scale: 1.0\n";
-    MergeEditorLevelOverlaysYaml(yaml, "e1m1", rt.overlayState);
-    EditorOverlayLevelState roundTrip;
-    bool hasOv = false;
-    ReadEditorLevelOverlaysYaml(yaml, "e1m1", roundTrip, hasOv);
-    const bool yamlRoundTripOk = (roundTrip == rt.overlayState);
+    const bool ok = Check(groupTintOk, "Host instanceColor groupTintOk failed") &&
+                    VerifyPromotedOverlayAndBatchTint(rt, dummyInstance, assets, fallbackMat) &&
+                    VerifyOverlayGroupDisableAndYamlRoundTrip(rt, dummyInstance, assets, cam);
     rt.DestroyGpuResources(dummyInstance);
-    return Check(groupTintOk, "Host instanceColor groupTintOk failed") &&
-           Check(promotedTintOk, "Host instanceColor promotedTintOk failed") &&
-           Check(groupDisableOk, "Host instanceColor groupDisableOk failed") &&
-           Check(hasOv, "Host instanceColor hasOv failed") &&
-           Check(yamlRoundTripOk, "Host instanceColor roundTrip YAML failed");
+    return ok;
 }
 
 bool TestEditorDisabledAndColorFilters()
@@ -20485,16 +20505,15 @@ EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, 
     return entry;
 }
 
-bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
+std::vector<EditorEmissiveLight> MakePreparedBatchGroupingTestLights(uint64_t expectedMinId)
 {
-    EditorScene scene;
-    EditorMaterialTable mats;
     std::vector<EditorEmissiveLight> lights;
-    uint64_t expectedMinId = kEditorFirstEmissiveLightUniqueID + 100u;
     for (int i = 0; i < 12; i++)
     {
-        const float cx = float(i % 4) * 16.0f;
-        const float cy = float(i / 4) * 16.0f;
+        const int gridCol = i % 4;
+        const int gridRow = i / 4;
+        const float cx = static_cast<float>(gridCol) * 16.0f;
+        const float cy = static_cast<float>(gridRow) * 16.0f;
         // Alternate (color, meanEmiss) pairs that share identical effective radiance (4.0).
         const float meanEmiss = (i % 2 == 0) ? 0.5f : 1.0f;
         const float colorR = 4.0f / meanEmiss;
@@ -20503,9 +20522,12 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
     }
     lights.push_back(MakeUnitQuadEmissiveLight(expectedMinId + 50u, 600.0f, 0.0f, 4.0f, 1.0f, 0.0f));
     lights.push_back(MakeUnitQuadEmissiveLight(expectedMinId + 51u, 0.0f, 0.0f, 4.0f, 1.0f, 1.0f));
+    return lights;
+}
 
-    EditorPreparedEmissiveBatch batch;
-    BuildPreparedEditorEmissiveBatch(scene, mats, lights, 64, batch);
+bool VerifyPreparedBatchGroupMetadata(const EditorPreparedEmissiveBatch &batch,
+                                      uint64_t expectedMinId)
+{
     if (!Check(batch.groups.size() == 1u && batch.members.size() == 12u &&
                    batch.singletons.size() == 2u && batch.animatedIndices.empty(),
                "12 nearby compatible lights must pack into 1 group, distant+projector stay singletons"))
@@ -20514,13 +20536,14 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
     }
 
     const QrDtalGroupUploadInfo &grp = batch.groups[0];
-    if (!Check(grp.memberCount == 12u && grp.uniqueID == expectedMinId &&
-                   Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 3.5f,
-               "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=3.5m"))
-    {
-        return false;
-    }
+    return Check(grp.memberCount == 12u && grp.uniqueID == expectedMinId &&
+                     Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 3.5f,
+                 "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=3.5m");
+}
 
+bool VerifyPreparedBatchAliasProbabilities(const EditorPreparedEmissiveBatch &batch)
+{
+    const QrDtalGroupUploadInfo &grp = batch.groups[0];
     float probSum = 0.0f;
     for (uint32_t i = 0; i < grp.memberCount; i++)
     {
@@ -20532,11 +20555,11 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
             return false;
         }
     }
-    if (!Check(Near(probSum, 1.0f, 1e-4f), "DTAL marginalProb values must sum to 1"))
-    {
-        return false;
-    }
+    return Check(Near(probSum, 1.0f, 1e-4f), "DTAL marginalProb values must sum to 1");
+}
 
+bool VerifyPreparedBatchRuntimeUploadCaching(const std::vector<EditorEmissiveLight> &lights)
+{
     g_recordedDtalUploads = {};
     EditorSceneRuntime rt;
     rt.settings.dtalMaxGroups = 64;
@@ -20569,6 +20592,21 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
     return Check(g_recordedDtalUploads.groupUploadCalls == 2u &&
                      g_recordedDtalUploads.lastAreaCount == 14u,
                  "changing dtalMaxGroups to 0 must invalidate cache and upload all as singletons");
+}
+
+bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
+{
+    EditorScene scene;
+    EditorMaterialTable mats;
+    const uint64_t expectedMinId = kEditorFirstEmissiveLightUniqueID + 100u;
+    const std::vector<EditorEmissiveLight> lights =
+        MakePreparedBatchGroupingTestLights(expectedMinId);
+
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, lights, 64, batch);
+    return VerifyPreparedBatchGroupMetadata(batch, expectedMinId) &&
+           VerifyPreparedBatchAliasProbabilities(batch) &&
+           VerifyPreparedBatchRuntimeUploadCaching(lights);
 }
 
 bool TestEditorSurfaceHasAnimatedTcMods()
@@ -20676,7 +20714,7 @@ bool VerifySurfaceGenerateAsYamlRoundTrip(EditorSceneRuntime &rt)
                  "ClearMaterialOverrides must preserve generateDlight and dlightRadius");
 }
 
-bool VerifySurfaceLegacyAndInvalidRadiusYaml(EditorSceneRuntime &rt)
+bool VerifyLegacySurfaceYamlParsing()
 {
     const std::string legacyYaml =
         "q3dm2:\n"
@@ -20695,15 +20733,21 @@ bool VerifySurfaceLegacyAndInvalidRadiusYaml(EditorSceneRuntime &rt)
     EditorSurfaceLevelState parsed;
     bool hasBlock = false;
     ReadEditorLevelSurfacesYaml(legacyYaml, "q3dm2", parsed, hasBlock);
-    const bool parsedOk =
+    const bool groupsOk =
         hasBlock && parsed.groups.size() == 2u &&
         parsed.groups[0].GenerateMode() == EditorSurfaceGenerateMode::Dlight &&
         Near(parsed.groups[0].dlightRadius, 0.0f) &&
-        parsed.groups[1].GenerateMode() == EditorSurfaceGenerateMode::None &&
+        parsed.groups[1].GenerateMode() == EditorSurfaceGenerateMode::None;
+    const bool overridesOk =
         parsed.overrides.size() == 2u && !parsed.overrides[0].hasDlightRadius &&
         parsed.overrides[0].IsIdentity() &&
         parsed.overrides[1].GenerateMode() == EditorSurfaceGenerateMode::None;
+    return Check(groupsOk && overridesOk,
+                 "Legacy dtal:false or invalid dlight_radius YAML parsing failed");
+}
 
+bool VerifySurfaceMaskPrecedence(EditorSceneRuntime &rt)
+{
     rt.surfaceState = {};
     EditorSurfaceGroup grp;
     grp.name = "grp_dl";
@@ -20738,8 +20782,12 @@ bool VerifySurfaceLegacyAndInvalidRadiusYaml(EditorSceneRuntime &rt)
         rt.FaceGenerateMode(0u, 2u) == EditorSurfaceGenerateMode::None &&
         rt.IslandGenerateMode(size_t(rt.scene.surfaceFaceToIsland[0][0])) ==
             EditorSurfaceGenerateMode::Dlight;
-    return Check(parsedOk, "Legacy dtal:false or invalid dlight_radius YAML parsing failed") &&
-           Check(maskOk, "Surface DLIGHT/DTAL/None mask precedence failed");
+    return Check(maskOk, "Surface DLIGHT/DTAL/None mask precedence failed");
+}
+
+bool VerifySurfaceLegacyAndInvalidRadiusYaml(EditorSceneRuntime &rt)
+{
+    return VerifyLegacySurfaceYamlParsing() && VerifySurfaceMaskPrecedence(rt);
 }
 
 bool TestSurfaceGenerateAsAndDlightRadiusYaml()

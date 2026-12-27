@@ -604,25 +604,18 @@ public:
             return false;
         }
 
-        // Phase 1: Door closed steady-state (35 frames looking +X toward closed door).
         const float eyeA[3] = { -3.0f, 0.0f, 1.8f };
         const float lookDoor[3] = { 0.5f, 0.0f, 1.8f };
         double simTime = 0.0;
-        for (uint32_t f = 0; f < 36u; ++f)
-        {
-            simTime += 1.0 / 60.0;
-            if (!StepFrame(simTime, eyeA, lookDoor, 0.0f, true, false))
-            {
-                return false;
-            }
-        }
-
         qray::HybridCullingDiagnostics closedDiag = {};
-        if (!CheckCond(qray::GetHybridCullingDiagnostics(m_instance, closedDiag),
-                       "GetHybridCullingDiagnostics closed"))
-        {
-            return false;
-        }
+        return RunClosedDoorPhase(eyeA, lookDoor, simTime, closedDiag) &&
+               RunOpenDoorPhase(eyeA, lookDoor, simTime, closedDiag) &&
+               RunTurnAndValidationPhase(eyeA, simTime);
+    }
+
+private:
+    bool VerifyClosedDoorDiagnostics(const qray::HybridCullingDiagnostics &closedDiag) const
+    {
         std::fprintf(stderr,
                      "HybridCulling closed: chunks=%u active=%u culled=%u mask0=0x%x gpuMask0=0x%x culledLights=%u "
                      "decalUp=%u decalCulled=%u smokeUp=%u\n",
@@ -633,20 +626,22 @@ public:
                      closedDiag.uploadedDecalCount, closedDiag.culledDecalCount,
                      closedDiag.uploadedSmokePuffCount);
 
-        if (!CheckCond(closedDiag.staticChunkCount >= 4u, "expected >= 4 static chunks") ||
-            !CheckCond(closedDiag.culledStaticChunkCount >= 2u,
-                       "expected >= 2 culled static chunks with door closed") ||
-            !CheckCond(closedDiag.culledGridLightCount >= 2u,
-                       "expected >= 2 culled lights behind closed door/wall") ||
-            !CheckCond(closedDiag.culledDecalCount >= 1u && closedDiag.uploadedDecalCount >= 1u,
-                       "expected off-frustum decal culled and visible decal kept") ||
-            !CheckCond(closedDiag.uploadedSmokePuffCount == 1u,
-                       "expected off-frustum smoke puff culled (1 visible left)"))
-        {
-            return false;
-        }
+        return CheckCond(closedDiag.staticChunkCount >= 4u, "expected >= 4 static chunks") &&
+               CheckCond(closedDiag.culledStaticChunkCount >= 2u,
+                         "expected >= 2 culled static chunks with door closed") &&
+               CheckCond(closedDiag.culledGridLightCount >= 2u,
+                         "expected >= 2 culled lights behind closed door/wall") &&
+               CheckCond(closedDiag.culledDecalCount >= 1u && closedDiag.uploadedDecalCount >= 1u,
+                         "expected off-frustum decal culled and visible decal kept") &&
+               CheckCond(closedDiag.uploadedSmokePuffCount == 1u,
+                         "expected off-frustum smoke puff culled (1 visible left)");
+    }
 
-        FrameMetrics closedTexMetrics;
+    bool VerifyClosedDoorMetrics(double simTime,
+                                 const float eyeA[3],
+                                 const float lookDoor[3],
+                                 FrameMetrics &closedTexMetrics)
+    {
         if (!CaptureFrameMetrics(simTime, eyeA, lookDoor, 0.0f, true, closedTexMetrics))
         {
             return false;
@@ -665,12 +660,41 @@ public:
         {
             return false;
         }
+        return RunDynamicMeshCullingChecks(simTime, eyeA, lookDoor, closedTexMetrics);
+    }
 
-        if (!RunDynamicMeshCullingChecks(simTime, eyeA, lookDoor, closedTexMetrics))
+    bool RunClosedDoorPhase(const float eyeA[3],
+                            const float lookDoor[3],
+                            double &simTime,
+                            qray::HybridCullingDiagnostics &closedDiag)
+    {
+        // Phase 1: Door closed steady-state (35 frames looking +X toward closed door).
+        for (uint32_t f = 0; f < 36u; ++f)
+        {
+            simTime += 1.0 / 60.0;
+            if (!StepFrame(simTime, eyeA, lookDoor, 0.0f, true, false))
+            {
+                return false;
+            }
+        }
+        if (!CheckCond(qray::GetHybridCullingDiagnostics(m_instance, closedDiag),
+                       "GetHybridCullingDiagnostics closed"))
         {
             return false;
         }
+        if (!VerifyClosedDoorDiagnostics(closedDiag))
+        {
+            return false;
+        }
+        FrameMetrics closedTexMetrics;
+        return VerifyClosedDoorMetrics(simTime, eyeA, lookDoor, closedTexMetrics);
+    }
 
+    bool RunOpenDoorPhase(const float eyeA[3],
+                          const float lookDoor[3],
+                          double &simTime,
+                          const qray::HybridCullingDiagnostics &closedDiag)
+    {
         // Phase 2: Slide dynamic door open across consecutive frames; Room B must wake on frame 0!
         qray::HybridCullingDiagnostics openFrame0Diag = {};
         for (uint32_t s = 0; s < 5u; ++s)
@@ -705,12 +729,12 @@ public:
         }
         std::fprintf(stderr, "Open doorway: mean=%.3f center=%.3f greenMean=%.3f\n",
                      openMetrics.meanLuma, openMetrics.centerLuma, openMetrics.greenMean);
-        if (!CheckCond(openMetrics.centerLuma > 0.04 && openMetrics.greenMean > 0.04,
-                       "open doorway Room B pixels dark or unlit"))
-        {
-            return false;
-        }
+        return CheckCond(openMetrics.centerLuma > 0.04 && openMetrics.greenMean > 0.04,
+                         "open doorway Room B pixels dark or unlit");
+    }
 
+    bool RunTurnAndValidationPhase(const float eyeA[3], double &simTime)
+    {
         // Phase 3: Rapid 180-degree camera snap looking -X toward Room A's back wall.
         const float lookBack[3] = { -6.0f, 0.0f, 1.8f };
         simTime += 1.0 / 60.0;
@@ -730,8 +754,6 @@ public:
         return CheckCond(g_validationErrors.load(std::memory_order_relaxed) == 0u,
                          "Expected 0 Vulkan validation errors");
     }
-
-private:
     bool CreateMaterials()
     {
         const uint8_t wallPx[16] = {

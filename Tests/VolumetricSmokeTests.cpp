@@ -565,74 +565,77 @@ float SmokeTestRand01(uint32_t &state)
     return float(NextSmokeTestRng(state) & 0x00FFFFFFu) / float(0x01000000u);
 }
 
-void ReferenceCompactVolumetricSmokePuffs(
-    const qray::VolumetricSmokePuff *pInPuffs,
-    uint32_t inCount,
-    std::vector<qray::VolumetricSmokePuff> &outPuffs,
-    uint32_t maxActivePuffs = qray::MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS)
+struct RefSmokeCand
 {
-    outPuffs.clear();
-    if (pInPuffs == nullptr || inCount == 0u || maxActivePuffs == 0u)
+    uint32_t inputIdx;
+    uint32_t prio;
+    qray::VolumetricSmokePuff puff;
+};
+
+struct RefSmokeAcc
+{
+    uint32_t inputIdx;
+    qray::VolumetricSmokePuff puff;
+    float absorbedWeight;
+};
+
+struct RefSmokeNeighbor
+{
+    int idx;
+    float minU;
+};
+
+uint32_t HashRefSmokeSeed(float seed)
+{
+    const float n = seed == 0.0f ? 0.0f : seed;
+    uint32_t h = std::bit_cast<uint32_t>(n);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
+}
+
+float SmoothRefSmokeStep(float e0, float e1, float x)
+{
+    const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+bool IsRefSmokePuffValid(const qray::VolumetricSmokePuff &p)
+{
+    for (int i = 0; i < 4; i++)
     {
-        return;
+        if (!std::isfinite(p.centerRadius[i]) || !std::isfinite(p.ageSeedAlphaDens[i]))
+        {
+            return false;
+        }
     }
+    const float age = p.ageSeedAlphaDens[0];
+    const float r = p.centerRadius[3];
+    if (age >= 0.98f || age < 0.0f || r <= 1e-5f)
+    {
+        return false;
+    }
+    const float oma = 1.0f - age;
+    return (p.ageSeedAlphaDens[2] * p.ageSeedAlphaDens[3] * oma * oma) > 1e-6f;
+}
 
-    struct RefCand
-    {
-        uint32_t inputIdx;
-        uint32_t prio;
-        qray::VolumetricSmokePuff puff;
-    };
-    struct RefAcc
-    {
-        uint32_t inputIdx;
-        qray::VolumetricSmokePuff puff;
-        float absorbedWeight;
-    };
-    auto hashSeed = [](float seed)
-    {
-        const float n = seed == 0.0f ? 0.0f : seed;
-        uint32_t h = std::bit_cast<uint32_t>(n);
-        h ^= h >> 16;
-        h *= 0x85ebca6bu;
-        h ^= h >> 13;
-        h *= 0xc2b2ae35u;
-        h ^= h >> 16;
-        return h;
-    };
-    auto smooth = [](float e0, float e1, float x)
-    {
-        const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
-        return t * t * (3.0f - 2.0f * t);
-    };
-
+std::vector<RefSmokeCand> CollectSortedRefSmokeCands(const qray::VolumetricSmokePuff *pInPuffs, uint32_t inCount)
+{
     const uint32_t capped = std::min(inCount, qray::MAX_VOLUMETRIC_SMOKE_PUFFS);
-    std::vector<RefCand> cands;
+    std::vector<RefSmokeCand> cands;
     cands.reserve(capped);
     for (uint32_t i = 0u; i < capped; i++)
     {
         const auto &p = pInPuffs[i];
-        const float age = p.ageSeedAlphaDens[0];
-        const float r = p.centerRadius[3];
-        if (!std::isfinite(p.centerRadius[0]) || !std::isfinite(p.centerRadius[1]) ||
-            !std::isfinite(p.centerRadius[2]) || !std::isfinite(r) ||
-            !std::isfinite(age) || !std::isfinite(p.ageSeedAlphaDens[1]) ||
-            !std::isfinite(p.ageSeedAlphaDens[2]) || !std::isfinite(p.ageSeedAlphaDens[3]))
+        if (IsRefSmokePuffValid(p))
         {
-            continue;
+            cands.push_back({ i, HashRefSmokeSeed(p.ageSeedAlphaDens[1]), p });
         }
-        if (age >= 0.98f || age < 0.0f || r <= 1e-5f)
-        {
-            continue;
-        }
-        const float oma = 1.0f - age;
-        if ((p.ageSeedAlphaDens[2] * p.ageSeedAlphaDens[3] * oma * oma) <= 1e-6f)
-        {
-            continue;
-        }
-        cands.push_back({ i, hashSeed(p.ageSeedAlphaDens[1]), p });
     }
-    std::sort(cands.begin(), cands.end(), [](const RefCand &a, const RefCand &b)
+    std::sort(cands.begin(), cands.end(), [](const RefSmokeCand &a, const RefSmokeCand &b)
     {
         if (a.puff.ageSeedAlphaDens[0] != b.puff.ageSeedAlphaDens[0])
         {
@@ -640,41 +643,52 @@ void ReferenceCompactVolumetricSmokePuffs(
         }
         return a.prio != b.prio ? (a.prio > b.prio) : (a.inputIdx < b.inputIdx);
     });
+    return cands;
+}
 
-    std::vector<RefAcc> acc;
-    for (const RefCand &cand : cands)
+RefSmokeNeighbor FindClosestRefSmokeNeighbor(const RefSmokeCand &cand, const std::vector<RefSmokeAcc> &acc)
+{
+    RefSmokeNeighbor best{ -1, 1e9f };
+    for (size_t j = 0; j < acc.size(); j++)
     {
-        int bestIdx = -1;
-        float minU = 1e9f;
-        for (size_t j = 0; j < acc.size(); j++)
+        const auto &a = acc[j].puff;
+        if (cand.puff.packedColor != a.packedColor ||
+            std::fabs(cand.puff.ageSeedAlphaDens[0] - a.ageSeedAlphaDens[0]) >= 0.18f)
         {
-            const auto &a = acc[j].puff;
-            if (cand.puff.packedColor != a.packedColor ||
-                std::fabs(cand.puff.ageSeedAlphaDens[0] - a.ageSeedAlphaDens[0]) >= 0.18f)
-            {
-                continue;
-            }
-            const float dx = cand.puff.centerRadius[0] - a.centerRadius[0];
-            const float dy = cand.puff.centerRadius[1] - a.centerRadius[1];
-            const float dz = cand.puff.centerRadius[2] - a.centerRadius[2];
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const float inhib = 0.30f * std::min(cand.puff.centerRadius[3], a.centerRadius[3]);
-            const float u = dist / std::max(inhib, 1e-4f);
-            if (u < minU)
-            {
-                minU = u;
-                bestIdx = static_cast<int>(j);
-            }
+            continue;
         }
-        const float keep = smooth(0.82f, 1.0f, minU);
-        if (bestIdx >= 0 && keep < 1.0f)
+        const float dx = cand.puff.centerRadius[0] - a.centerRadius[0];
+        const float dy = cand.puff.centerRadius[1] - a.centerRadius[1];
+        const float dz = cand.puff.centerRadius[2] - a.centerRadius[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float inhib = 0.30f * std::min(cand.puff.centerRadius[3], a.centerRadius[3]);
+        const float u = dist / std::max(inhib, 1e-4f);
+        if (u < best.minU)
         {
-            const auto &t = acc[bestIdx].puff;
+            best.minU = u;
+            best.idx = static_cast<int>(j);
+        }
+    }
+    return best;
+}
+
+std::vector<RefSmokeAcc> SuppressAndAccumulateRefSmoke(const std::vector<RefSmokeCand> &cands,
+                                                       uint32_t maxActivePuffs)
+{
+    std::vector<RefSmokeAcc> acc;
+    acc.reserve(std::min<size_t>(cands.size(), maxActivePuffs));
+    for (const RefSmokeCand &cand : cands)
+    {
+        const RefSmokeNeighbor best = FindClosestRefSmokeNeighbor(cand, acc);
+        const float keep = SmoothRefSmokeStep(0.82f, 1.0f, best.minU);
+        if (best.idx >= 0 && keep < 1.0f)
+        {
+            const auto &t = acc[best.idx].puff;
             const float ratio = std::min(
                 (cand.puff.ageSeedAlphaDens[2] * cand.puff.ageSeedAlphaDens[3]) /
                     std::max(t.ageSeedAlphaDens[2] * t.ageSeedAlphaDens[3], 1e-5f),
                 2.0f);
-            acc[bestIdx].absorbedWeight += (1.0f - keep) * ratio;
+            acc[best.idx].absorbedWeight += (1.0f - keep) * ratio;
         }
         if (keep <= 1e-3f)
         {
@@ -691,15 +705,33 @@ void ReferenceCompactVolumetricSmokePuffs(
         kept.ageSeedAlphaDens[2] *= keep * fade;
         acc.push_back({ cand.inputIdx, kept, 0.0f });
     }
-    for (RefAcc &e : acc)
+    for (RefSmokeAcc &e : acc)
     {
         e.puff.ageSeedAlphaDens[3] *= std::min(2.0f, std::sqrt(1.0f + 0.28f * e.absorbedWeight));
     }
-    std::sort(acc.begin(), acc.end(), [](const RefAcc &a, const RefAcc &b)
+    return acc;
+}
+
+void ReferenceCompactVolumetricSmokePuffs(
+    const qray::VolumetricSmokePuff *pInPuffs,
+    uint32_t inCount,
+    std::vector<qray::VolumetricSmokePuff> &outPuffs,
+    uint32_t maxActivePuffs = qray::MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS)
+{
+    outPuffs.clear();
+    if (pInPuffs == nullptr || inCount == 0u || maxActivePuffs == 0u)
+    {
+        return;
+    }
+
+    const std::vector<RefSmokeCand> cands = CollectSortedRefSmokeCands(pInPuffs, inCount);
+    std::vector<RefSmokeAcc> acc = SuppressAndAccumulateRefSmoke(cands, maxActivePuffs);
+    std::sort(acc.begin(), acc.end(), [](const RefSmokeAcc &a, const RefSmokeAcc &b)
     {
         return a.inputIdx < b.inputIdx;
     });
-    for (const RefAcc &e : acc)
+    outPuffs.reserve(acc.size());
+    for (const RefSmokeAcc &e : acc)
     {
         outPuffs.push_back(e.puff);
     }

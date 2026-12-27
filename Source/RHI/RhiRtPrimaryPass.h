@@ -268,15 +268,20 @@ public:
     // No-op when the pass is not created, the frame index is out of range, the size is zero, the
     // TLAS or the framebuffers are missing, or the uniform/vertex-data inputs are missing or in a
     // shape NVRHI's validation refuses.
-    void Render(nvrhi::ICommandList *pCommandList,
-                uint32_t frameIndex,
-                nvrhi::rt::IAccelStruct *pTopLevel,
-                nvrhi::IBuffer *pUniformBuffer,
-                const VertexData &vertexData,
-                const Framebuffers *pFramebuffers,
-                uint32_t width,
-                uint32_t height,
-                bool glassBlurEnabled = false);
+    struct RenderParams
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0u;
+        nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        VertexData vertexData = {};
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        bool glassBlurEnabled = false;
+    };
+
+    void Render(const RenderParams &params);
 
     // Drops every slot's image wraps and the sets over them, plus the per-slot TLAS/uniform/vertex
     // sets, and retires them through the frame context's queue. The caller has to call it before
@@ -357,9 +362,26 @@ private:
     void ReleasePrimaryTileTarget(Target &target);
     void ReleaseTarget(Target &target);
 
+    struct FramebufferImageBatch
+    {
+        uint64_t handles[30] = {};
+        uint64_t views[30] = {};
+        VkFormat formats[30] = {};
+        VkExtent2D extents[30] = {};
+    };
+
+    bool ValidateCreateInputs();
+    bool ArePrimaryLayoutsCreated() const;
+    bool CreateBindingLayouts();
+    bool GatherFramebufferImages(FramebufferImageBatch &outBatch, uint32_t frameIndex,
+                                 const Framebuffers *pFramebuffers, uint32_t width, uint32_t height);
+    bool WrapFramebufferImages(Target &target, uint32_t frameIndex,
+                               const FramebufferImageBatch &batch, uint32_t width, uint32_t height);
     bool PrepareFramebuffers(Target &target, uint32_t frameIndex,
                              const Framebuffers *pFramebuffers, uint32_t width, uint32_t height,
                              nvrhi::ICommandList *pCommandList);
+    bool ArePrimaryTileResourcesReady(const Target &target, uint32_t maxTiles) const;
+    bool EnsurePrimaryTileBuffers(Target &target, uint32_t frameIndex, uint32_t maxTiles);
     bool EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles);
     bool EnsureReflRefrTileBuffers(Target &target, uint32_t frameIndex, uint32_t tileCapacity,
                                    nvrhi::ICommandList *pInitCommandList);

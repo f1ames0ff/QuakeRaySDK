@@ -49,14 +49,22 @@ bool Near(float a, float b, float eps = 1e-4f)
     return std::fabs(a - b) <= eps;
 }
 
-void BuildViewProj(const float camPos[3], float yaw, float pitch,
-                   float aspect, float fovYRad, float zNear, float zFar,
-                   float outVp[16])
+struct ViewProjParams
+{
+    float yaw;
+    float pitch;
+    float aspect;
+    float fovYRad;
+    float zNear;
+    float zFar;
+};
+
+void BuildViewProj(const float camPos[3], const ViewProjParams &params, float outVp[16])
 {
     float view[16] = {};
     float proj[16] = {};
-    qray::Matrix::GetViewMatrix(view, camPos, pitch, yaw, 0.0f);
-    qray::Matrix::MakeProjectionMatrix(proj, aspect, fovYRad, zNear, zFar);
+    qray::Matrix::GetViewMatrix(view, camPos, params.pitch, params.yaw, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, params.aspect, params.fovYRad, params.zNear, params.zFar);
     // Matrix::Multiply operates in row-major order, so view * proj yields column-major proj * view.
     qray::Matrix::Multiply(outVp, view, proj);
 }
@@ -111,10 +119,15 @@ void TestShaderStructLayouts()
     static_assert(offsetof(qray::ShDecalInstance, textureNormals) == 120);
     static_assert(offsetof(qray::ShDecalInstance, __pad0) == 124);
     static_assert(sizeof(qray::ShVisibilityChunkAabb) == 32, "ShVisibilityChunkAabb must be 32 bytes");
-    Check(INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK == (1 << 23), "static chunk flag bit");
-    Check(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT == 6, "static chunk shift");
-    Check(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK == 0x1FFFF, "static chunk mask");
-    Check(CHUNK_VIS_MASK_WORDS == 16 && VISIBILITY_CHUNK_MAX_COUNT == 512, "chunk visibility capacity");
+    const uint32_t actualFlag = INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK;
+    const uint32_t actualShift = INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT;
+    const uint32_t actualMask = INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK;
+    const uint32_t actualWords = CHUNK_VIS_MASK_WORDS;
+    const uint32_t actualMaxChunks = VISIBILITY_CHUNK_MAX_COUNT;
+    Check(actualFlag == 0x00800000u, "static chunk flag bit");
+    Check(actualShift == 6u, "static chunk shift");
+    Check(actualMask == 0x1FFFFu, "static chunk mask");
+    Check(actualWords == 16u && actualMaxChunks == 512u, "chunk visibility capacity");
 }
 
 void TestDecalInvertAffineRows()
@@ -165,7 +178,7 @@ void TestDecalFrustumCulling()
 {
     const float camPos[3] = { 0.0f, 0.0f, 0.0f };
     float vp[16] = {};
-    BuildViewProj(camPos, 0.0f, 0.0f, 16.0f / 9.0f, 1.0471976f, 0.1f, 50.0f, vp);
+    BuildViewProj(camPos, { 0.0f, 0.0f, 16.0f / 9.0f, 1.0471976f, 0.1f, 50.0f }, vp);
     const qray::DecalManager::FrustumPlanes frustum = qray::DecalManager::ExtractFrustumPlanes(vp);
 
     auto testAt = [&](float x, float y, float z, float scale) -> bool {
@@ -202,7 +215,7 @@ void TestVolumetricSmokeCulling()
 {
     const float camPos[3] = { 0.0f, 0.0f, 0.0f };
     float vp[16] = {};
-    BuildViewProj(camPos, 0.0f, 0.0f, 16.0f / 9.0f, 1.0471976f, 0.1f, 100.0f, vp);
+    BuildViewProj(camPos, { 0.0f, 0.0f, 16.0f / 9.0f, 1.0471976f, 0.1f, 100.0f }, vp);
     const qray::VolumetricSmokeCullParams cull =
         qray::ExtractSmokeCullParams(vp, camPos, 20.0f);
 

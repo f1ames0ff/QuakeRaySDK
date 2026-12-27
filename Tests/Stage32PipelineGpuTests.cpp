@@ -855,23 +855,8 @@ private:
         return CheckQr(qrUploadGeometry(m_instance, &g), "qrUploadGeometry mover");
     }
 
-    bool StepFrame(const FrameConfig &cfg, double simTime, bool includeMover,
-                   bool requestReadback = false, uint64_t *outReqId = nullptr)
+    bool UploadFrameLightsAndFog(bool enableFog)
     {
-        QrStartFrameInfo start = {};
-        start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
-        start.maxFrameLatency = 1;
-        start.hasFocus = 1;
-        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
-            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame"))
-        {
-            return false;
-        }
-        if (includeMover && !UploadDynamicMover(cfg.dynamicX))
-        {
-            return false;
-        }
-
         QrSphericalLightUploadInfo l0 = {};
         l0.uniqueID = 5001ull;
         l0.position = { { 0.0f, 0.0f, 3.0f } };
@@ -887,42 +872,43 @@ private:
         {
             return false;
         }
-
-        if (cfg.enableFog)
+        if (enableFog)
         {
             QrFogVolume fog = {};
             fog.pointA = { -2.0f, -2.0f, 0.5f };
             fog.pointB = { 3.0f, 2.0f, 2.5f };
             fog.color = { 0.6f, 0.7f, 0.9f };
             fog.halfExtinctionDistance = 6.0f;
-            if (!CheckQr(qrSetFogVolumes(m_instance, 1u, &fog), "qrSetFogVolumes"))
-            {
-                return false;
-            }
+            return CheckQr(qrSetFogVolumes(m_instance, 1u, &fog), "qrSetFogVolumes");
         }
-        else if (!CheckQr(qrSetFogVolumes(m_instance, 0u, nullptr), "clear fog"))
-        {
-            return false;
-        }
+        return CheckQr(qrSetFogVolumes(m_instance, 0u, nullptr), "clear fog");
+    }
 
-        if (requestReadback && outReqId != nullptr)
+    bool MaybeRequestFrameReadback(bool requestReadback, uint64_t *outReqId)
+    {
+        if (!requestReadback || outReqId == nullptr)
         {
-            QrFrameReadbackInfo rb = {};
-            rb.width = kBenchWidth;
-            rb.height = kBenchHeight;
-            rb.rowPitch = m_readbackRowPitch;
-            rb.bufferSize = m_readbackBuffer.size();
-            rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-            rb.includeUi = QR_TRUE;
-            rb.pDst = m_readbackBuffer.data();
-            rb.frameId = QR_FRAME_ID_LATEST;
-            const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
-            if (rbr != QR_SUCCESS && rbr != QR_READBACK_BUSY)
-            {
-                return CheckQr(rbr, "qrRequestFrameReadback");
-            }
+            return true;
         }
+        QrFrameReadbackInfo rb = {};
+        rb.width = kBenchWidth;
+        rb.height = kBenchHeight;
+        rb.rowPitch = m_readbackRowPitch;
+        rb.bufferSize = m_readbackBuffer.size();
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = m_readbackBuffer.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+        const QrResult rbr = qrRequestFrameReadback(m_instance, &rb, outReqId);
+        if (rbr != QR_SUCCESS && rbr != QR_READBACK_BUSY)
+        {
+            return CheckQr(rbr, "qrRequestFrameReadback");
+        }
+        return true;
+    }
 
+    bool SubmitDrawFrame(const FrameConfig &cfg, double simTime)
+    {
         QrDrawFrameRenderResolutionParams res = {};
         res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
         res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
@@ -1001,6 +987,30 @@ private:
         return CheckQr(qrDrawFrame(m_instance, &draw), "qrDrawFrame");
     }
 
+    bool StepFrame(const FrameConfig &cfg, double simTime, bool includeMover,
+                   bool requestReadback = false, uint64_t *outReqId = nullptr)
+    {
+        QrStartFrameInfo start = {};
+        start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+        start.maxFrameLatency = 1;
+        start.hasFocus = 1;
+        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
+            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame"))
+        {
+            return false;
+        }
+        if (includeMover && !UploadDynamicMover(cfg.dynamicX))
+        {
+            return false;
+        }
+        if (!UploadFrameLightsAndFog(cfg.enableFog) ||
+            !MaybeRequestFrameReadback(requestReadback, outReqId))
+        {
+            return false;
+        }
+        return SubmitDrawFrame(cfg, simTime);
+    }
+
     bool CaptureFrame(const FrameConfig &cfg, double &simTime, bool includeMover,
                       FrameMetrics &outMetrics, PassTimingsAvg *outTimings = nullptr)
     {
@@ -1060,14 +1070,23 @@ private:
                CheckCond(m.meanLuma > 0.03 && m.centerLuma > 0.02, "variant output unexpectedly dark");
     }
 
-    bool RunDryOpaqueSuite(uint64_t &outDryVram)
+    void RecordGpuPassTimings(PassTimingsAvg &avg)
     {
-        if (!UploadDryOpaqueScene())
+        QrFrameStats fs = {};
+        if (qrGetFrameStatsEx(m_instance, &fs) == QR_SUCCESS &&
+            fs.gpuTimingValid != QR_FALSE && fs.gpuFrameMs > 0.0f)
         {
-            return false;
+            avg.primaryMs += fs.gpuPassMs[kPassPrimary];
+            avg.directMs += fs.gpuPassMs[kPassDirect];
+            avg.indirectMs += fs.gpuPassMs[kPassIndirect];
+            avg.composeMs += fs.gpuPassMs[kPassCompose];
+            avg.totalMs += fs.gpuFrameMs;
+            avg.samples++;
         }
-        FrameConfig cfg;
-        double simTime = 0.0;
+    }
+
+    bool WarmupAndCheckDryVram(const FrameConfig &cfg, double &simTime, uint64_t &outDryVram)
+    {
         PassTimingsAvg avg;
         for (int i = 0; i < 16; ++i)
         {
@@ -1076,16 +1095,9 @@ private:
             {
                 return false;
             }
-            QrFrameStats fs = {};
-            if (i >= 6 && qrGetFrameStatsEx(m_instance, &fs) == QR_SUCCESS &&
-                fs.gpuTimingValid != QR_FALSE && fs.gpuFrameMs > 0.0f)
+            if (i >= 6)
             {
-                avg.primaryMs += fs.gpuPassMs[kPassPrimary];
-                avg.directMs += fs.gpuPassMs[kPassDirect];
-                avg.indirectMs += fs.gpuPassMs[kPassIndirect];
-                avg.composeMs += fs.gpuPassMs[kPassCompose];
-                avg.totalMs += fs.gpuFrameMs;
-                avg.samples++;
+                RecordGpuPassTimings(avg);
             }
         }
 
@@ -1102,9 +1114,19 @@ private:
                      double(outDryVram) / (1024.0 * 1024.0), avg.samples,
                      avg.primaryMs * inv, avg.directMs * inv, avg.indirectMs * inv,
                      avg.composeMs * inv, avg.totalMs * inv);
+        return CheckCond(outDryVram > 0u && outDryVram < kDryMaxVramBytes,
+                         "dry 1080p framebufferAllocatedBytes exceeded 640 MiB");
+    }
 
-        if (!CheckCond(outDryVram > 0u && outDryVram < kDryMaxVramBytes,
-                       "dry 1080p framebufferAllocatedBytes exceeded 640 MiB"))
+    bool RunDryOpaqueSuite(uint64_t &outDryVram)
+    {
+        if (!UploadDryOpaqueScene())
+        {
+            return false;
+        }
+        FrameConfig cfg;
+        double simTime = 0.0;
+        if (!WarmupAndCheckDryVram(cfg, simTime, outDryVram))
         {
             return false;
         }

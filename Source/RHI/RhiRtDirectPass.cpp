@@ -591,6 +591,41 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
+namespace
+{
+void BeginDirectFramebufferTracking(nvrhi::ICommandList *pCommandList,
+                                    const nvrhi::TextureHandle textures[],
+                                    bool gbuffersPreTransitioned)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const nvrhi::ResourceStates initState =
+            (gbuffersPreTransitioned && !FRAMEBUFFER_BINDINGS[i].isUAV)
+                ? nvrhi::ResourceStates::NonPixelShaderResource
+                : nvrhi::ResourceStates::UnorderedAccess;
+        pCommandList->beginTrackingTextureState(textures[i], nvrhi::AllSubresources, initState);
+    }
+}
+
+void RestoreDirectFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                    const nvrhi::TextureHandle textures[],
+                                    bool gbuffersPreTransitioned)
+{
+    if (gbuffersPreTransitioned)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                textures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+} // namespace
+
 void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
                              uint32_t frameIndex,
                              uint32_t frameId,
@@ -639,14 +674,7 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        const nvrhi::ResourceStates initState =
-            (gbuffersPreTransitioned && !FRAMEBUFFER_BINDINGS[i].isUAV)
-                ? nvrhi::ResourceStates::NonPixelShaderResource
-                : nvrhi::ResourceStates::UnorderedAccess;
-        pCommandList->beginTrackingTextureState(target.framebufferTextures[i], nvrhi::AllSubresources, initState);
-    }
+    BeginDirectFramebufferTracking(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 
     textureTable->TrackPendingTextures(pCommandList);
 
@@ -667,17 +695,7 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
 
     DispatchDirectCompute(pCommandList, state, width, height);
 
-    if (!gbuffersPreTransitioned)
-    {
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-            {
-                pCommandList->setTextureState(
-                    target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-            }
-        }
-    }
+    RestoreDirectFramebufferStates(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 }
 
 void RhiRtDirectPass::DispatchDirectCompute(nvrhi::ICommandList *pCommandList,

@@ -373,9 +373,20 @@ private:
     void UpdateDtalMembersCpuAndCurrentSlotLocked(uint32_t frameIndex, const QrDtalMemberUpload *pMembers,
                                                   uint32_t memberCount);
     float GetOrComputeDtalGroupNormalSpreadLocked(const QrDtalGroupUploadInfo &info);
+    struct LightGridBuildContext;
+    bool TryLookupCachedLightGridGeomLocked(const ShLightEncoded &encoded,
+                                            const LightGridSource &source,
+                                            const uint32_t dtalRange[2],
+                                            LightGridObb &outObb,
+                                            uint32_t &outDirBits) const;
     void ResolveCachedLightGridGeomLocked(const ShLightEncoded &encoded, const LightGridSource &source,
                                           const ShDtalMember *pDtalMembers, uint32_t dtalCount,
                                           LightGridObb &outObb, uint32_t &outDirBits);
+    uint32_t PopulateFinalizedGridSourcesLocked(const LightGridBuildContext &ctx);
+    void PublishFinalizedLightGridLocked(const LightGridBuildContext &ctx,
+                                         uint32_t emittedCount,
+                                         uint32_t frameId,
+                                         uint32_t chunkCount);
     VisibilityMask512 ResolveCachedLightChunkMaskLocked(const VisibilityChunkSnapshot &snapshot,
                                                         const LightGridSource &source,
                                                         bool isGlobal);
