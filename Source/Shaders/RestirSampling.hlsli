@@ -482,9 +482,11 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     return q2MakeRestirShadeParamsFull(surf, metallic, toViewerDir, cluster, false);
 }
 
-#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS 4u
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS       4u
+#define Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS  24u
+#define Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD 0.93
 
-bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+bool q2RestirShouldUseAdaptiveNee(const int gridCell, const uint surfCluster)
 {
     if (globalUniform.restirParams.x < 2u ||
         q2LightGridOffsets[0] == 0u ||
@@ -496,7 +498,27 @@ bool q2RestirShouldUseAdaptiveNee(const int gridCell)
     {
         return false;
     }
-    return q2GetLightGridCount(gridCell) <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS;
+
+    const uint fastCount = q2GetLightGridCount(gridCell);
+    if (fastCount <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS)
+    {
+        return true;
+    }
+    if (fastCount > Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS)
+    {
+        return false;
+    }
+    if (globalUniform.directionalLightExists != 0u && q2ClusterSeesSky(surfCluster))
+    {
+        return false;
+    }
+
+    return q2GetLightGridTopKScoreFrac(gridCell, 3u) >= Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD;
+}
+
+bool q2RestirShouldUseAdaptiveNee(const int gridCell)
+{
+    return q2RestirShouldUseAdaptiveNee(gridCell, ~0u);
 }
 
 bool q2RestirSunAvailable()
@@ -900,15 +922,16 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
         (parity == 0u) ? int2(-1, 0) : int2(1, 0),
         (parity == 0u) ? int2(0, -1) : int2(0, 1)
     };
+    static const int2 kDiagonalOffsets[4] =
+    {
+        int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+    };
 
     [unroll]
     for (uint ni = 0u; ni < 2u; ni++)
     {
-        const int2 off = kCardinalOffsets[ni];
-        const int2 nPix = isSplitSurface
-            ? clamp(historyPacked + off,
-                    int2(fieldBoundsX.x, 0), int2(fieldBoundsX.y - 1, maxPixel.y))
-            : getCheckerboardPix(clamp(baseReg + off, int2(0, 0), maxPixel));
+        const int2 off = isSplitSurface ? kDiagonalOffsets[ni] : kCardinalOffsets[ni];
+        const int2 nPix = clamp(baseReg + off, int2(0, 0), maxPixel);
         if (all(nPix == historyPacked))
         {
             continue;
@@ -1065,45 +1088,36 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
     outIsSplitSurface = isSplitSurface;
     const int2 maxPixel = int2(resolution) - int2(1, 1);
 
-    const int halfWidth = int(resolution.x) / 2;
-    const int fieldLeft = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (pix.x >= halfWidth) ? int(resolution.x) : halfWidth;
-
-    bool reprojectionValid = false;
-    int2 historyPacked = pix;
-
-    if (!isSplitSurface)
+    const float2 safeMotion = all(isfinite(motion)) ? motion : (float2)0.0;
+    const float2 currentUV = (float2(regularPix) + 0.5 + jitterDelta) / resolutionF;
+    float2 previousUV = currentUV + safeMotion;
+    if (!all(isfinite(previousUV)))
     {
-        const float2 currentUV = (float2(regularPix) + 0.5 + jitterDelta) / resolutionF;
-        float2 previousUV = currentUV + motion;
-
-        if (!all(isfinite(previousUV)))
-        {
-            previousUV = currentUV;
-        }
-
-        reprojectionValid =
-            all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
-        if (reprojectionValid)
-        {
-            const int2 historyRegular = clamp(int2(floor(previousUV * resolutionF)), int2(0, 0), maxPixel);
-            historyPacked = getCheckerboardPix(historyRegular);
-        }
+        previousUV = currentUV;
     }
-    else if (halfWidth > 0)
-    {
-        const float2 safeMotion = all(isfinite(motion)) ? motion : (float2)0.0;
-        const float2 prevChecker =
-            float2(pix) + 0.5 + float2(0.5 * jitterDelta.x, jitterDelta.y) +
-            safeMotion * float2(float(halfWidth), resolutionF.y);
 
-        reprojectionValid =
-            prevChecker.x >= float(fieldLeft) && prevChecker.x < float(fieldRight) &&
-            prevChecker.y >= 0.0 && prevChecker.y < resolutionF.y;
-        if (reprojectionValid)
+    const int2 fieldBoundsX = int2(0, int(resolution.x));
+    bool reprojectionValid = all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
+    int2 historyPacked = pix;
+    if (reprojectionValid)
+    {
+        const float2 prevCoord = previousUV * resolutionF;
+        historyPacked = clamp(int2(floor(prevCoord)), int2(0, 0), maxPixel);
+        if (isSplitSurface && (((historyPacked.x + historyPacked.y) & 1) != ((pix.x + pix.y) & 1)))
         {
-            historyPacked = clamp(int2(floor(prevChecker)),
-                                  int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
+            const int dx = (frac(prevCoord.x) >= 0.5) ? 1 : -1;
+            if (historyPacked.x + dx >= 0 && historyPacked.x + dx <= maxPixel.x)
+            {
+                historyPacked.x += dx;
+            }
+            else if (historyPacked.x - dx >= 0 && historyPacked.x - dx <= maxPixel.x)
+            {
+                historyPacked.x -= dx;
+            }
+            else
+            {
+                reprojectionValid = false;
+            }
         }
     }
 
@@ -1137,7 +1151,7 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
 
     q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
     q2RestirGatherCardinalVisHints(
-        historyPacked, int2(fieldLeft, fieldRight), isSplitSurface, matchSurf, inoutVisCtx);
+        historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx);
 
     if (centerSurfaceOk)
     {
@@ -1613,14 +1627,16 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
     float totalUnoccW = 0.0;
     float chosenUnoccTarget = 0.0;
 
-    if (prep.candidates > 0u)
+    const bool isEmptyValidCell =
+        (prep.gridCell >= 0) && (prep.gridInfo.fastCount == 0u) && !prep.gridInfo.hasTail;
+    if (prep.candidates > 0u && !isEmptyValidCell)
     {
         const Q2GridRestirCellInfo info = prep.gridInfo;
         const bool validGridFast = (prep.gridCell >= 0 && info.totalCdf > 0u && info.fastCount > 0u);
         const bool hasTop = validGridFast && (prep.topVisSum > 0.0) && (prep.topCount > 0u);
         const bool hasSuffix = validGridFast && (prep.suffixCount > 0u);
         const bool hasTail = (prep.gridCell >= 0) && info.hasTail;
-        const bool isUniformFallback = !hasSuffix && !hasTail;
+        const bool isUniformFallback = (prep.gridCell < 0) || (!validGridFast && !hasTail);
 
         const float effectiveBeta = hasTail
             ? ((info.fastCount == 0u || !validGridFast)
@@ -1651,8 +1667,14 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
 
         const float pTopIdeal = hasTop ? ((1.0 - effectiveBeta) * pTopInsideFast) : 0.0;
         const float pRemIdeal = clamp(1.0 - pTopIdeal, 0.0, 1.0);
-        const bool hasRem = hasSuffix || hasTail || !hasTop;
+        const bool hasRem = hasSuffix || hasTail || isUniformFallback;
 
+        if (!hasTop && !hasRem)
+        {
+            reservoir.sampleCount = prep.candidates;
+        }
+        else
+        {
         uint qRem256 = 0u;
         if (!hasTop || pTopIdeal <= 0.0)
         {
@@ -1816,7 +1838,12 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
                         }
                         else
                         {
-                            subUnoccTarget = q2RestirTargetPrecomp(lightSources[subLi], params);
+                            const ShLightEncoded candEncoded = lightSources[subLi];
+                            if (prep.gridCell >= 0 || candEncoded.lightType != LIGHT_TYPE_DTAL_GROUP ||
+                                length(params.position - candEncoded.data_2.xyz) <= candEncoded.data_0.z + candEncoded.data_1.w)
+                            {
+                                subUnoccTarget = q2RestirTargetPrecomp(candEncoded, params);
+                            }
                         }
 
                         subVisTarget = subUnoccTarget * subHintVis;
@@ -1836,6 +1863,7 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
                     }
                 }
             }
+        }
         }
     }
 
@@ -1936,27 +1964,11 @@ void q2RestirSpatialReuse(inout ShRestirReservoir reservoir, const uint seed, co
 
     const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
     const int2 maxPixel = int2(resolution) - int2(1, 1);
-    const int halfWidth = int(resolution.x) / 2;
-    if (isSplitSurface && halfWidth <= 0)
-    {
-        return;
-    }
-    const int fieldLeft = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int fieldRight = (pix.x >= halfWidth) ? int(resolution.x) : halfWidth;
 
     for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
     {
-        int2 offset = q2RestirSpatialOffset(tap);
-        int2 tapPacked;
-        if (isSplitSurface)
-        {
-            offset.x >>= 1;
-            tapPacked = clamp(pix + offset, int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
-        }
-        else
-        {
-            tapPacked = getCheckerboardPix(clamp(regularPix + offset, int2(0, 0), maxPixel));
-        }
+        const int2 offset = q2RestirSpatialOffset(tap);
+        const int2 tapPacked = clamp(regularPix + offset, int2(0, 0), maxPixel);
 
         if (all(tapPacked == pix) || isSkyPix(tapPacked))
         {

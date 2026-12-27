@@ -189,10 +189,17 @@ void main(
         optics.w = heatWeight * saturate(p.sizeAndStretch.w / 6.0);
     }
 
-    const uint cluster = p.meta.z;
-    const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+    outPosition    = mul(drawPush.viewProj, float4(worldPos, 1.0));
+
+    const float cullRadius = max(curSize * 3.5, length(worldPos - particleCenter) + max(curSize, 0.05));
     float sunVis3d = 0.0;
-    const float3 direct3d = smokeLightAtEx(particleCenter, safeCluster, 0.0, 0.55, 0.0, sunVis3d);
+    float3 direct3d = (float3)0.0;
+    if (!smokeSphereOutsideFrustum(drawPush.viewProj, particleCenter, cullRadius))
+    {
+        const uint cluster = p.meta.z;
+        const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+        direct3d = smokeLightAtEx(particleCenter, safeCluster, 0.0, 0.55, 0.0, sunVis3d);
+    }
 
     outColor       = col;
     outUv          = corner;
@@ -201,5 +208,4 @@ void main(
     outMeta        = float2((isResting || isSurfaceFloating) ? 1.0 : 0.0, endFade);
     outOptics      = optics;
     outDirectLight = float4(direct3d, sunVis3d);
-    outPosition    = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

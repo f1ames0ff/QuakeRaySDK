@@ -61,15 +61,18 @@ uint32_t ScreenEmisRtBinding()
     return ShFramebuffers_Bindings[FB_IMAGE_INDEX_SCREEN_EMIS_R_T];
 }
 
-// The instance stride is the shader's runtime-array stride (the shipped blobs' ArrayStride 80)
-// and the engine's own element (DecalManager.cpp:117, :130, :151); the generated struct is the
-// authority, asserted here so a change of ShDecalInstance cannot silently break the layout and
-// the copy the host records. The offsets are the ones the blob's OpMemberDecorate carries.
-static_assert(sizeof(ShDecalInstance) == 80, "the decal instance stride has to stay the shader's 80 bytes");
+// The instance stride is the shader's runtime-array stride (ArrayStride 128) and the engine's own
+// element (DecalManager.cpp); the generated struct is the authority, asserted here so a change of
+// ShDecalInstance cannot silently break the layout and the copy the host records.
+static_assert(sizeof(ShDecalInstance) == 128, "the decal instance stride has to stay the shader's 128 bytes");
 static_assert(offsetof(ShDecalInstance, transform) == 0);
-static_assert(offsetof(ShDecalInstance, textureAlbedoAlpha) == 64);
-static_assert(offsetof(ShDecalInstance, textureRougnessMetallic) == 68);
-static_assert(offsetof(ShDecalInstance, textureNormals) == 72);
+static_assert(offsetof(ShDecalInstance, invRow0) == 64);
+static_assert(offsetof(ShDecalInstance, invRow1) == 80);
+static_assert(offsetof(ShDecalInstance, invRow2) == 96);
+static_assert(offsetof(ShDecalInstance, textureAlbedoAlpha) == 112);
+static_assert(offsetof(ShDecalInstance, textureRougnessMetallic) == 116);
+static_assert(offsetof(ShDecalInstance, textureNormals) == 120);
+static_assert(offsetof(ShDecalInstance, __pad0) == 124);
 static_assert(BINDING_DECAL_INSTANCES == 0, "the decal instance buffer has to stay the shader's set-3 binding 0");
 
 // The legacy viewport of DecalManager::Draw, as an NVRHI viewport that makes the Vulkan backend

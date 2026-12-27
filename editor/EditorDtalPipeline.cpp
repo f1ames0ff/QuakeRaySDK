@@ -22,9 +22,13 @@
 #include "EditorSpatial.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace
@@ -504,6 +508,10 @@ bool EmitClippedGlowLights(const EditorMaterialEmission &emission,
         std::copy_n(poly.uvVerts, MAX_TEXTURED_AREA_LIGHT_VERTS, piece.info.uvVerts);
         piece.info.area = poly.area;
         piece.info.meanEmiss = emission.glowMean;
+        if (emission.glowUniform && piece.info.projector <= 0.5f && piece.info.lightShafts == 0u)
+        {
+            piece.info.material = QR_NO_MATERIAL;
+        }
         piece.info.fit = 1;
         std::copy_n(poly.center, 3, piece.center);
 
@@ -3365,7 +3373,623 @@ struct SurfaceBuildContext
     std::unordered_map<uint32_t, size_t> &aliasGroupIndex;
     EditorDtalBuildResult &out;
     std::vector<EditorGeneratedLightBase> &proxyBases;
+    std::vector<EditorGeneratedLightBase> &surfaceDlightBases;
 };
+
+struct SurfaceDlightFaceSample
+{
+    size_t faceIndex = 0;
+    float area = 0.0f;
+    float center[3] = {};
+    float normal[3] = { 0.0f, 0.0f, 1.0f };
+    float radius = kEditorDefaultSurfaceDlightRadiusUnits;
+    const std::vector<QrFloat3D> *positions = nullptr;
+    std::vector<QrFloat3D> fallbackPositions;
+};
+
+struct DlightSurfaceCluster
+{
+    double areaSum = 0.0;
+    double weightedCenter[3] = {};
+    double weightedNormal[3] = {};
+    float centroid[3] = {};
+    float maxRadius = 0.0f;
+    size_t minFaceIndex = 0;
+    bool active = true;
+    std::vector<size_t> members;
+};
+
+float DistSq3(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+bool MeasureIndexedFaceTriangles(const EditorSurface &surface, const EditorSurfaceFace &face,
+                                 std::vector<QrFloat3D> &outPositions, float &outArea,
+                                 float outCenter[3], float outNormal[3])
+{
+    outPositions.clear();
+    outArea = 0.0f;
+    outCenter[0] = outCenter[1] = outCenter[2] = 0.0f;
+    outNormal[0] = outNormal[1] = outNormal[2] = 0.0f;
+    const size_t endIdx = size_t(face.firstIndex) + size_t(face.indexCount);
+    if (face.indexCount < 3u || endIdx > surface.indices.size())
+    {
+        return false;
+    }
+    for (uint32_t offset = 0; offset + 2u < face.indexCount; offset += 3u)
+    {
+        const uint32_t i0 = surface.indices[size_t(face.firstIndex) + offset + 0u];
+        const uint32_t i1 = surface.indices[size_t(face.firstIndex) + offset + 1u];
+        const uint32_t i2 = surface.indices[size_t(face.firstIndex) + offset + 2u];
+        if (i0 >= surface.vertices.size() || i1 >= surface.vertices.size() ||
+            i2 >= surface.vertices.size())
+        {
+            continue;
+        }
+        const float *p0 = surface.vertices[i0].position;
+        const float *p1 = surface.vertices[i1].position;
+        const float *p2 = surface.vertices[i2].position;
+        outPositions.push_back({ p0[0], p0[1], p0[2] });
+        outPositions.push_back({ p1[0], p1[1], p1[2] });
+        outPositions.push_back({ p2[0], p2[1], p2[2] });
+        const float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        const float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        float cross[3] = {};
+        Cross3(e1, e2, cross);
+        const float triArea = 0.5f * Length3(cross);
+        if (!(triArea > 0.0f))
+        {
+            continue;
+        }
+        outArea += triArea;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outCenter[axis] += triArea * (p0[axis] + p1[axis] + p2[axis]) / 3.0f;
+            outNormal[axis] += cross[axis];
+        }
+    }
+    if (!(outArea > 0.0f))
+    {
+        return false;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outCenter[axis] /= outArea;
+    }
+    return true;
+}
+
+bool ComputeFaceNormalFallback(const std::vector<QrFloat3D> &positions, float outNormal[3])
+{
+    for (size_t i = 2; i < positions.size(); i++)
+    {
+        const float e1[3] = {
+            positions[i - 1].data[0] - positions[0].data[0],
+            positions[i - 1].data[1] - positions[0].data[1],
+            positions[i - 1].data[2] - positions[0].data[2],
+        };
+        const float e2[3] = {
+            positions[i].data[0] - positions[0].data[0],
+            positions[i].data[1] - positions[0].data[1],
+            positions[i].data[2] - positions[0].data[2],
+        };
+        Cross3(e1, e2, outNormal);
+        if (Normalize3(outNormal))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BuildSurfaceDlightFaceSample(const EditorSurface &surface, size_t surfaceIndex,
+                                  size_t faceIndex, const EditorDtalMaterialLookup &lookup,
+                                  SurfaceDlightFaceSample &out)
+{
+    const EditorSurfaceFace &face = surface.faces[faceIndex];
+    out = {};
+    out.faceIndex = faceIndex;
+    float fallbackNormal[3] = {};
+    if (face.positions.size() >= 3u)
+    {
+        MeasureFace(face.positions, out.area, out.center);
+        out.positions = &face.positions;
+    }
+    else if (!MeasureIndexedFaceTriangles(surface, face, out.fallbackPositions, out.area,
+                                          out.center, fallbackNormal))
+    {
+        return false;
+    }
+    if (!(out.area > 0.0f) || !std::isfinite(out.area))
+    {
+        return false;
+    }
+    std::copy_n(face.normal, 3, out.normal);
+    if (!Normalize3(out.normal))
+    {
+        std::copy_n(fallbackNormal, 3, out.normal);
+        if (!Normalize3(out.normal))
+        {
+            const std::vector<QrFloat3D> &posRef =
+                out.positions != nullptr ? *out.positions : out.fallbackPositions;
+            if (!ComputeFaceNormalFallback(posRef, out.normal))
+            {
+                out.normal[0] = 0.0f;
+                out.normal[1] = 0.0f;
+                out.normal[2] = 1.0f;
+            }
+        }
+    }
+    const float rawRadius = lookup.faceDlightRadius
+                                ? lookup.faceDlightRadius(surfaceIndex, faceIndex)
+                                : kEditorDefaultSurfaceDlightRadiusUnits;
+    out.radius = std::isfinite(rawRadius) ? std::max(0.0f, rawRadius)
+                                          : kEditorDefaultSurfaceDlightRadiusUnits;
+    return true;
+}
+
+bool CheckMergedDlightMemberRadii(const DlightSurfaceCluster &a, const DlightSurfaceCluster &b,
+                                  const std::vector<SurfaceDlightFaceSample> &samples,
+                                  float limitSq, const float mergedCentroid[3])
+{
+    for (const size_t idx : a.members)
+    {
+        if (DistSq3(samples[idx].center, mergedCentroid) > limitSq)
+        {
+            return false;
+        }
+    }
+    for (const size_t idx : b.members)
+    {
+        if (DistSq3(samples[idx].center, mergedCentroid) > limitSq)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CanMergeDlightClusterPair(const DlightSurfaceCluster &a, const DlightSurfaceCluster &b,
+                               const std::vector<SurfaceDlightFaceSample> &samples,
+                               float &outDistSq)
+{
+    const float rUv = std::max(a.maxRadius, b.maxRadius);
+    const float tol = (rUv > 0.0f) ? 1.0e-4f : 1.0e-5f;
+    const float limit = rUv + tol;
+    const float limitSq = limit * limit;
+    outDistSq = DistSq3(a.centroid, b.centroid);
+    if (outDistSq > limitSq)
+    {
+        return false;
+    }
+    const double areaSum = a.areaSum + b.areaSum;
+    if (!(areaSum > 0.0))
+    {
+        return false;
+    }
+    const float mergedCentroid[3] = {
+        float((a.weightedCenter[0] + b.weightedCenter[0]) / areaSum),
+        float((a.weightedCenter[1] + b.weightedCenter[1]) / areaSum),
+        float((a.weightedCenter[2] + b.weightedCenter[2]) / areaSum),
+    };
+    return CheckMergedDlightMemberRadii(a, b, samples, limitSq, mergedCentroid);
+}
+
+struct DlightMergeCandidate
+{
+    bool valid = false;
+    float distSq = std::numeric_limits<float>::infinity();
+    size_t minA = 0;
+    size_t minB = 0;
+    size_t idxA = 0;
+    size_t idxB = 0;
+};
+
+void ConsiderDlightMergeCandidate(const DlightSurfaceCluster &ci, const DlightSurfaceCluster &cj,
+                                  size_t i, size_t j, float distSq, DlightMergeCandidate &best)
+{
+    const size_t minA = std::min(ci.minFaceIndex, cj.minFaceIndex);
+    const size_t minB = std::max(ci.minFaceIndex, cj.minFaceIndex);
+    const bool closer = !best.valid || distSq < best.distSq - 1.0e-6f;
+    const bool tieBetter = best.valid && std::fabs(distSq - best.distSq) <= 1.0e-6f &&
+                           std::make_pair(minA, minB) < std::make_pair(best.minA, best.minB);
+    if (!closer && !tieBetter)
+    {
+        return;
+    }
+    best.valid = true;
+    best.distSq = distSq;
+    best.minA = minA;
+    best.minB = minB;
+    best.idxA = (ci.minFaceIndex <= cj.minFaceIndex) ? i : j;
+    best.idxB = (best.idxA == i) ? j : i;
+}
+
+bool TryFindBestDlightMergePair(const std::vector<DlightSurfaceCluster> &clusters,
+                                const std::vector<SurfaceDlightFaceSample> &samples,
+                                size_t &outA, size_t &outB)
+{
+    DlightMergeCandidate best;
+    for (size_t i = 0; i < clusters.size(); i++)
+    {
+        if (!clusters[i].active)
+        {
+            continue;
+        }
+        for (size_t j = i + 1u; j < clusters.size(); j++)
+        {
+            float distSq = 0.0f;
+            if (!clusters[j].active ||
+                !CanMergeDlightClusterPair(clusters[i], clusters[j], samples, distSq))
+            {
+                continue;
+            }
+            ConsiderDlightMergeCandidate(clusters[i], clusters[j], i, j, distSq, best);
+        }
+    }
+    if (!best.valid)
+    {
+        return false;
+    }
+    outA = best.idxA;
+    outB = best.idxB;
+    return true;
+}
+
+void MergeDlightClusterInto(DlightSurfaceCluster &dst, DlightSurfaceCluster &src)
+{
+    dst.areaSum += src.areaSum;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        dst.weightedCenter[axis] += src.weightedCenter[axis];
+        dst.weightedNormal[axis] += src.weightedNormal[axis];
+        dst.centroid[axis] = float(dst.weightedCenter[axis] / dst.areaSum);
+    }
+    dst.maxRadius = std::max(dst.maxRadius, src.maxRadius);
+    dst.minFaceIndex = std::min(dst.minFaceIndex, src.minFaceIndex);
+    dst.members.insert(dst.members.end(), src.members.begin(), src.members.end());
+    src.active = false;
+    src.members.clear();
+}
+
+void PickBoxDlightOutwardNormal(const DlightSurfaceCluster &cluster,
+                                const std::vector<SurfaceDlightFaceSample> &samples,
+                                float outDir[3])
+{
+    const SurfaceDlightFaceSample *best = &samples[cluster.members.front()];
+    for (size_t i = 1u; i < cluster.members.size(); i++)
+    {
+        const SurfaceDlightFaceSample &cand = samples[cluster.members[i]];
+        const float areaEps = 1.0e-4f * std::max(1.0f, best->area);
+        if (cand.area > best->area + areaEps)
+        {
+            best = &cand;
+        }
+        else if (std::fabs(cand.area - best->area) <= areaEps)
+        {
+            if (cand.normal[2] < best->normal[2] - 1.0e-4f ||
+                (std::fabs(cand.normal[2] - best->normal[2]) <= 1.0e-4f &&
+                 cand.faceIndex < best->faceIndex))
+            {
+                best = &cand;
+            }
+        }
+    }
+    std::copy_n(best->normal, 3, outDir);
+    if (!Normalize3(outDir))
+    {
+        outDir[0] = 0.0f;
+        outDir[1] = 0.0f;
+        outDir[2] = -1.0f;
+    }
+}
+
+bool IsPointInsideExpandedAabb(const float pos[3], const float boundsMin[3],
+                               const float boundsMax[3], float eps)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (pos[axis] < boundsMin[axis] - eps || pos[axis] > boundsMax[axis] + eps)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ExpandBoundsAndMaxProj(const QrFloat3D &p, const float pos[3], const float dir[3],
+                            bool &hasVert, float boundsMin[3], float boundsMax[3], float &maxProj)
+{
+    const float rel[3] = {
+        p.data[0] - pos[0],
+        p.data[1] - pos[1],
+        p.data[2] - pos[2],
+    };
+    maxProj = std::max(maxProj, Dot3(rel, dir));
+    for (int axis = 0; axis < 3; axis++)
+    {
+        boundsMin[axis] = hasVert ? std::min(boundsMin[axis], p.data[axis]) : p.data[axis];
+        boundsMax[axis] = hasVert ? std::max(boundsMax[axis], p.data[axis]) : p.data[axis];
+    }
+    hasVert = true;
+}
+
+void PushBoxDlightOutsideBounds(const EditorScene &scene, const DlightSurfaceCluster &cluster,
+                                const std::vector<SurfaceDlightFaceSample> &samples,
+                                const float dir[3], float pos[3])
+{
+    float boundsMin[3] = { pos[0], pos[1], pos[2] };
+    float boundsMax[3] = { pos[0], pos[1], pos[2] };
+    bool hasVert = false;
+    float maxProj = 0.0f;
+    for (const size_t idx : cluster.members)
+    {
+        const SurfaceDlightFaceSample &s = samples[idx];
+        const std::vector<QrFloat3D> &pts =
+            s.positions != nullptr ? *s.positions : s.fallbackPositions;
+        for (const QrFloat3D &p : pts)
+        {
+            ExpandBoundsAndMaxProj(p, pos, dir, hasVert, boundsMin, boundsMax, maxProj);
+        }
+    }
+    const bool insideBounds = hasVert && IsPointInsideExpandedAabb(pos, boundsMin, boundsMax, 1.0e-3f);
+    const uint32_t cl = ResolveEditorLightCluster(scene, pos);
+    const bool isSolid = scene.worldClusters.numLeafs > 0u && (cl == 0u || cl == QR_CLUSTER_NONE);
+    if (isSolid || insideBounds)
+    {
+        const float push = std::max(0.0f, maxProj) + 3.0f;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            pos[axis] += dir[axis] * push;
+        }
+    }
+}
+
+struct DlightClusterPlacement
+{
+    float pos[3] = {};
+    float dir[3] = { 0.0f, 0.0f, 1.0f };
+    float coherence = 0.0f;
+    float radiusUnits = 1.0f;
+};
+
+void ComputeDlightClusterPlacement(const EditorScene &scene, const SurfaceEmissiveSpec &spec,
+                                   const DlightSurfaceCluster &cluster,
+                                   const std::vector<SurfaceDlightFaceSample> &samples,
+                                   DlightClusterPlacement &out)
+{
+    const float wVec[3] = {
+        float(cluster.weightedNormal[0]),
+        float(cluster.weightedNormal[1]),
+        float(cluster.weightedNormal[2]),
+    };
+    const float wLen = Length3(wVec);
+    const float totalArea = float(cluster.areaSum);
+    out.coherence = wLen / std::max(totalArea, 1.0e-6f);
+    out.radiusUnits = std::max(std::sqrt(totalArea / 12.566370614f), 1.0f);
+    std::copy_n(cluster.centroid, 3, out.pos);
+
+    if (out.coherence >= 0.25f)
+    {
+        std::copy_n(wVec, 3, out.dir);
+        if (!Normalize3(out.dir))
+        {
+            out.dir[0] = 0.0f;
+            out.dir[1] = 0.0f;
+            out.dir[2] = 1.0f;
+        }
+        const float offset =
+            std::max(spec.normalOffset, std::clamp(out.radiusUnits * 0.35f, 2.0f, 8.0f));
+        for (int axis = 0; axis < 3; axis++)
+        {
+            out.pos[axis] += out.dir[axis] * offset;
+        }
+    }
+    else
+    {
+        PickBoxDlightOutwardNormal(cluster, samples, out.dir);
+        PushBoxDlightOutsideBounds(scene, cluster, samples, out.dir, out.pos);
+    }
+    NudgeProxyPositionOutOfSolid(scene, out.dir, std::max(out.radiusUnits, 4.0f), out.pos);
+}
+
+void EmitMergedSurfaceDlightBases(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
+                                  const EditorScene &scene, const EditorSurface &surface,
+                                  const std::vector<DlightSurfaceCluster> &clusters,
+                                  const std::vector<SurfaceDlightFaceSample> &samples,
+                                  std::vector<EditorGeneratedLightBase> &outBases)
+{
+    std::vector<size_t> activeOrder;
+    activeOrder.reserve(clusters.size());
+    for (size_t i = 0; i < clusters.size(); i++)
+    {
+        if (clusters[i].active && !clusters[i].members.empty())
+        {
+            activeOrder.push_back(i);
+        }
+    }
+    std::sort(activeOrder.begin(), activeOrder.end(), [&](size_t a, size_t b) {
+        return clusters[a].minFaceIndex < clusters[b].minFaceIndex;
+    });
+
+    for (const size_t idx : activeOrder)
+    {
+        const DlightSurfaceCluster &cluster = clusters[idx];
+        DlightClusterPlacement placement;
+        ComputeDlightClusterPlacement(scene, spec, cluster, samples, placement);
+
+        EditorGeneratedLightBase base;
+        base.name = surface.textureName;
+        base.uniqueID = (uint64_t(3) << 60) | (uint64_t(surfaceIndex + 1) << 32) |
+                        uint64_t(cluster.minFaceIndex);
+        std::copy_n(placement.pos, 3, base.position);
+        std::copy_n(spec.rawColor, 3, base.baseColor);
+        const float meanFactor = spec.meanEmiss > 0.0f ? spec.meanEmiss : 1.0f;
+        base.baseGain = std::max(spec.proxyGain * meanFactor, 0.05f);
+        base.defaultRadiusMeters = placement.radiusUnits / kEditorUnitsPerMeter;
+        base.modelSizeMeters = 0.0f;
+        base.lightShafts = spec.lightShafts;
+        base.lightShaftsPower = spec.lightShaftsPower;
+        base.lightShaftsDistance = spec.lightShaftsDistance;
+        base.lightShaftsFalloff = spec.lightShaftsFalloff;
+        base.isAliasModel = false;
+        if (placement.coherence >= 0.35f && spec.angleOuter > 0.0f &&
+            spec.angleOuter <= 1.5707963f)
+        {
+            constexpr float kRadToDeg = 180.0f / kDtalPi;
+            base.spot = true;
+            std::copy_n(placement.dir, 3, base.direction);
+            base.angleInner = spec.angleInner * kRadToDeg;
+            base.angleOuter = spec.angleOuter * kRadToDeg;
+        }
+        outBases.push_back(std::move(base));
+    }
+}
+
+void AppendSurfaceDlightClusters(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
+                                 const EditorScene &scene, const EditorSurface &surface,
+                                 const EditorDtalMaterialLookup &lookup,
+                                 const std::function<bool(size_t, size_t)> &dlightPred,
+                                 std::vector<EditorGeneratedLightBase> &outBases)
+{
+    std::vector<SurfaceDlightFaceSample> samples;
+    std::vector<DlightSurfaceCluster> clusters;
+    for (size_t f = 0; f < surface.faces.size(); f++)
+    {
+        if (!dlightPred || !dlightPred(surfaceIndex, f))
+        {
+            continue;
+        }
+        SurfaceDlightFaceSample sample;
+        if (!BuildSurfaceDlightFaceSample(surface, surfaceIndex, f, lookup, sample))
+        {
+            continue;
+        }
+        const size_t sIdx = samples.size();
+        DlightSurfaceCluster cluster;
+        cluster.areaSum = double(sample.area);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            cluster.weightedCenter[axis] = double(sample.area) * double(sample.center[axis]);
+            cluster.weightedNormal[axis] = double(sample.area) * double(sample.normal[axis]);
+            cluster.centroid[axis] = sample.center[axis];
+        }
+        cluster.maxRadius = sample.radius;
+        cluster.minFaceIndex = f;
+        cluster.members.push_back(sIdx);
+        samples.push_back(std::move(sample));
+        clusters.push_back(std::move(cluster));
+    }
+    if (clusters.empty())
+    {
+        return;
+    }
+
+    size_t mergeA = 0;
+    size_t mergeB = 0;
+    while (TryFindBestDlightMergePair(clusters, samples, mergeA, mergeB))
+    {
+        MergeDlightClusterInto(clusters[mergeA], clusters[mergeB]);
+    }
+    EmitMergedSurfaceDlightBases(spec, surfaceIndex, scene, surface, clusters, samples, outBases);
+}
+
+SurfaceEmissiveSpec BuildFallbackDlightSpec(const SurfaceBuildContext &ctx,
+                                            const EditorSurface &surface,
+                                            const EditorMaterialParams &params,
+                                            EditorMaterialEmission &emission)
+{
+    float rawColor[3] = { 1.0f, 1.0f, 1.0f };
+    const float emissSum = emission.color[0] + emission.color[1] + emission.color[2];
+    if (params.hasLightColor)
+    {
+        std::copy_n(params.lightColor, 3, rawColor);
+    }
+    else if (emission.valid && emissSum > 1.0e-3f)
+    {
+        std::copy_n(emission.color, 3, rawColor);
+    }
+    else
+    {
+        const EditorTexture *albedoTex =
+            FindEffectiveSurfaceAlbedoTexture(ctx.scene, surface, params);
+        if (!ComputeEditorTextureMeanAlbedoRgb(albedoTex, params.baseFactor, rawColor))
+        {
+            if (albedoTex != nullptr && albedoTex->hasSurfaceLightColor)
+            {
+                std::copy_n(albedoTex->surfaceLightColor, 3, rawColor);
+            }
+        }
+    }
+
+    const float brightness = params.lightBrightness > 0.0f ? params.lightBrightness : 1.0f;
+    float angleInner = 0.0f;
+    float angleOuter = 0.0f;
+    bool lightShafts = false;
+    float shaftsPower = 1.0f;
+    float shaftsDistance = 0.0f;
+    float shaftsFalloff = 1.0f;
+    if (params.luma || params.lightProjector || params.lightShafts)
+    {
+        EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, angleInner,
+                     angleOuter);
+        lightShafts = params.lightShafts;
+        shaftsPower = params.lightShaftsPower;
+        shaftsDistance = params.lightShaftsDistance;
+        shaftsFalloff = params.lightShaftsFalloff;
+    }
+
+    return SurfaceEmissiveSpec{
+        emission,
+        QR_NO_MATERIAL,
+        { rawColor[0], rawColor[1], rawColor[2] },
+        { rawColor[0], rawColor[1], rawColor[2] },
+        0.0f,
+        brightness * std::max(0.0f, ctx.settings.emissionLightIntensity),
+        1.0f,
+        angleInner,
+        angleOuter,
+        params.lightProjector,
+        lightShafts,
+        shaftsPower,
+        shaftsDistance,
+        shaftsFalloff,
+        false,
+        false,
+        0,
+        false,
+        surface.isOverlayOnly,
+        0.0f,
+        0.0f,
+        0.0f,
+        0,
+        128.0f,
+        false,
+        ComputeEditorSurfaceEmissiveNormalOffset(ctx.scene, surface, params),
+        surface.textureName,
+    };
+}
+
+bool SurfaceSlotHasAnyDlightFace(size_t surfaceIndex, const EditorSurface &surface,
+                                 const std::function<bool(size_t, size_t)> &dlightPred)
+{
+    if (!dlightPred)
+    {
+        return false;
+    }
+    for (size_t f = 0; f < surface.faces.size(); f++)
+    {
+        if (dlightPred(surfaceIndex, f))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 SurfaceEmissiveSpec BuildSurfaceEmissiveSpec(const SurfaceBuildContext &ctx,
                                              const EditorSurface &surface,
@@ -3398,7 +4022,9 @@ SurfaceEmissiveSpec BuildSurfaceEmissiveSpec(const SurfaceBuildContext &ctx,
         materialMinArea = params.lightMinArea;
     }
 
-    const QrMaterial maskMat = mode.masked ? material : QR_NO_MATERIAL;
+    const bool unbindUniformMask = mode.masked && !emission.hasGlow && emission.glowUniform &&
+                                   !projector && !lightShafts;
+    const QrMaterial maskMat = (mode.masked && !unbindUniformMask) ? material : QR_NO_MATERIAL;
     const float meanEmiss = mode.masked ? emission.mean : 1.0f;
     const bool allowModelDtal =
         IsLevelLightModelTexture(surface.textureName) ? ctx.settings.levelLights
@@ -3438,13 +4064,16 @@ SurfaceEmissiveSpec BuildSurfaceEmissiveSpec(const SurfaceBuildContext &ctx,
 void CollectSurfaceSlotForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex,
                                              const EditorSurface &surface,
                                              const EditorMaterialParams &params,
-                                             const std::function<bool(size_t, size_t)> &facePred)
+                                             const std::function<bool(size_t, size_t)> &dtalPred,
+                                             const std::function<bool(size_t, size_t)> &dlightPred)
 {
     const bool explicitDtal = EditorSurfaceUsesDtalLighting(ctx.settings.truelight, params) &&
                               params.lightBrightness > 0.0f;
     const bool autoEmissive = !explicitDtal && ctx.settings.emissiveNee &&
                               EditorSurfaceHasAutoEmissiveSource(ctx.scene, surface, params);
-    if (!explicitDtal && !autoEmissive)
+    const bool hasDtal = (ctx.settings.truelight > 0.0f) && (explicitDtal || autoEmissive);
+    const bool hasDlight = SurfaceSlotHasAnyDlightFace(surfaceIndex, surface, dlightPred);
+    if (!hasDtal && !hasDlight)
     {
         return;
     }
@@ -3454,23 +4083,39 @@ void CollectSurfaceSlotForSceneEmissiveLights(const SurfaceBuildContext &ctx, si
     EditorMaterialEmission emission =
         ctx.lookup.materialEmission ? ctx.lookup.materialEmission(material) : EditorMaterialEmission{};
     const SurfaceEmissiveSpec spec =
-        BuildSurfaceEmissiveSpec(ctx, surface, params, material, emission, explicitDtal);
+        (explicitDtal || autoEmissive)
+            ? BuildSurfaceEmissiveSpec(ctx, surface, params, material, emission, explicitDtal)
+            : BuildFallbackDlightSpec(ctx, surface, params, emission);
 
-    DtalCollectState collectState{
-        ctx.scene, ctx.out.emissiveLights, ctx.proxyBases, ctx.out.counts, ctx.aliasGroups,
-        ctx.aliasGroupIndex, &facePred,
-    };
-    AppendSurfaceEmissiveFaces(spec, surfaceIndex, surface, collectState);
+    if (hasDtal)
+    {
+        DtalCollectState collectState{
+            ctx.scene, ctx.out.emissiveLights, ctx.proxyBases, ctx.out.counts, ctx.aliasGroups,
+            ctx.aliasGroupIndex, &dtalPred,
+        };
+        AppendSurfaceEmissiveFaces(spec, surfaceIndex, surface, collectState);
+    }
+    if (hasDlight)
+    {
+        AppendSurfaceDlightClusters(spec, surfaceIndex, ctx.scene, surface, ctx.lookup, dlightPred,
+                                    ctx.surfaceDlightBases);
+    }
 }
 
 std::vector<int32_t> CollectSortedSurfaceDtalSlots(const SurfaceBuildContext &ctx,
                                                    size_t surfaceIndex,
                                                    const EditorSurface &surface)
 {
+    const bool allowDtal = ctx.settings.truelight > 0.0f;
     std::vector<int32_t> slots;
     for (size_t f = 0; f < surface.faces.size(); f++)
     {
-        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(surfaceIndex, f))
+        const bool dlightOn =
+            ctx.lookup.isFaceDlightEnabled && ctx.lookup.isFaceDlightEnabled(surfaceIndex, f);
+        const bool dtalOn =
+            allowDtal &&
+            (!ctx.lookup.isFaceDtalEnabled || ctx.lookup.isFaceDtalEnabled(surfaceIndex, f));
+        if (!dtalOn && !dlightOn)
         {
             continue;
         }
@@ -3488,11 +4133,44 @@ std::function<bool(size_t, size_t)> MakeSurfaceSlotDtalPredicate(const SurfaceBu
                                                                  int32_t slot)
 {
     return [&ctx, slot](size_t s, size_t f) {
+        if (ctx.lookup.isFaceDlightEnabled && ctx.lookup.isFaceDlightEnabled(s, f))
+        {
+            return false;
+        }
         if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(s, f))
         {
             return false;
         }
-        return ctx.lookup.faceMaterialGroup(s, f) == slot;
+        return (slot < 0 && !ctx.lookup.faceMaterialGroup) ||
+               ctx.lookup.faceMaterialGroup(s, f) == slot;
+    };
+}
+
+std::function<bool(size_t, size_t)> MakeSurfaceUngroupedDtalPredicate(
+    const SurfaceBuildContext &ctx)
+{
+    return [&ctx](size_t s, size_t f) {
+        if (ctx.lookup.isFaceDlightEnabled && ctx.lookup.isFaceDlightEnabled(s, f))
+        {
+            return false;
+        }
+        if (ctx.lookup.isFaceDtalEnabled && !ctx.lookup.isFaceDtalEnabled(s, f))
+        {
+            return false;
+        }
+        return true;
+    };
+}
+
+std::function<bool(size_t, size_t)> MakeSurfaceSlotDlightPredicate(const SurfaceBuildContext &ctx,
+                                                                   int32_t slot, bool grouped)
+{
+    return [&ctx, slot, grouped](size_t s, size_t f) {
+        if (!ctx.lookup.isFaceDlightEnabled || !ctx.lookup.isFaceDlightEnabled(s, f))
+        {
+            return false;
+        }
+        return !grouped || ctx.lookup.faceMaterialGroup(s, f) == slot;
     };
 }
 
@@ -3507,8 +4185,9 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
     const EditorMaterialParams &baseParams = ctx.materials.For(surface);
     if (!ctx.lookup.faceMaterialGroup || !ctx.lookup.resolveGroupMaterial)
     {
-        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, baseParams,
-                                                 ctx.lookup.isFaceDtalEnabled);
+        CollectSurfaceSlotForSceneEmissiveLights(
+            ctx, surfaceIndex, surface, baseParams, MakeSurfaceUngroupedDtalPredicate(ctx),
+            MakeSurfaceSlotDlightPredicate(ctx, -1, false));
         return;
     }
 
@@ -3520,8 +4199,9 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
     }
     if (slots.size() == 1u && slots.front() < 0)
     {
-        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, baseParams,
-                                                 ctx.lookup.isFaceDtalEnabled);
+        CollectSurfaceSlotForSceneEmissiveLights(
+            ctx, surfaceIndex, surface, baseParams, MakeSurfaceUngroupedDtalPredicate(ctx),
+            MakeSurfaceSlotDlightPredicate(ctx, -1, false));
         return;
     }
 
@@ -3529,8 +4209,9 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
     {
         const EditorMaterialParams slotParams =
             (slot < 0) ? baseParams : ctx.lookup.resolveGroupMaterial(baseParams, slot);
-        CollectSurfaceSlotForSceneEmissiveLights(ctx, surfaceIndex, surface, slotParams,
-                                                 MakeSurfaceSlotDtalPredicate(ctx, slot));
+        CollectSurfaceSlotForSceneEmissiveLights(
+            ctx, surfaceIndex, surface, slotParams, MakeSurfaceSlotDtalPredicate(ctx, slot),
+            MakeSurfaceSlotDlightPredicate(ctx, slot, true));
     }
 }
 
@@ -3543,6 +4224,12 @@ struct DynamicTriEmitParams
     float innerRad = 0.0f;
     float outerRad = 0.0f;
 };
+
+bool ShouldUnbindDynamicUniformGlow(const EditorMaterialEmission &emission,
+                                    const EditorMaterialParams &params)
+{
+    return emission.glowUniform && !params.lightProjector && !params.lightShafts;
+}
 
 void ApplyDynamicEmitFields(const DynamicTriEmitParams &emit, const ModelTriRank &tri,
                             const float center[3], EditorEmissiveLight &light)
@@ -3559,8 +4246,10 @@ void ApplyDynamicEmitFields(const DynamicTriEmitParams &emit, const ModelTriRank
                    emit.colorPtr[2] * emit.gain };
     info.normal = { tri.normal[0], tri.normal[1], tri.normal[2] };
     info.area = tri.area;
+    const bool unbindUnclipped =
+        !request.emission.hasGlow && ShouldUnbindDynamicUniformGlow(request.emission, params);
     info.meanEmiss = emit.masked ? request.emission.mean : 1.0f;
-    info.material = emit.masked ? request.lightMaterial : QR_NO_MATERIAL;
+    info.material = (emit.masked && !unbindUnclipped) ? request.lightMaterial : QR_NO_MATERIAL;
     info.angleInner = emit.innerRad;
     info.angleOuter = emit.outerRad;
     info.projector = params.lightProjector ? 1.0f : 0.0f;
@@ -3660,6 +4349,10 @@ bool AddClippedDynamicGlowPieces(const DynamicTriEmitParams &emit, const ModelTr
         ApplyDynamicEmitFields(emit, tri, poly.center, light);
         light.info.area = poly.area;
         light.info.meanEmiss = request.emission.glowMean;
+        if (ShouldUnbindDynamicUniformGlow(request.emission, *request.params))
+        {
+            light.info.material = QR_NO_MATERIAL;
+        }
         light.info.numVerts = poly.numVerts;
         light.info.A = { fit.A[0], fit.A[1], fit.A[2] };
         light.info.B = { fit.B[0], fit.B[1], fit.B[2] };
@@ -3835,7 +4528,553 @@ bool CanBuildDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request, 
     return outBudget > 0 && outMaxPolys > 0;
 }
 
+constexpr uint32_t kDtalGroupMaxMembers = 32u;
+constexpr float kDtalGroupMaxRadiusMeters = 3.5f;
+constexpr float kDtalSpatialCellSizeMeters = 7.0f;
+constexpr int32_t kDefaultDtalMaxGroups = 2048;
+constexpr float kDtalGroupRelTol = 1.0e-2f;
+constexpr float kDtalGroupMinConeNormalDot = 0.98f;
+
+struct DtalGroupCandidate
+{
+    QrTexturedAreaLightUploadInfo info = {};
+    QrFloat3D worldVerts[MAX_TEXTURED_AREA_LIGHT_VERTS] = {};
+    int numVerts = 0;
+    float center[3] = {};
+    float unitNormal[3] = { 0.0f, 0.0f, 1.0f };
+};
+
+struct DtalSpatialCellKey
+{
+    int64_t x = 0;
+    int64_t y = 0;
+    int64_t z = 0;
+    bool operator==(const DtalSpatialCellKey &other) const = default;
+};
+
+struct DtalSpatialCellKeyHash
+{
+    size_t operator()(const DtalSpatialCellKey &k) const noexcept
+    {
+        uint64_t h = uint64_t(k.x) * 0x9e3779b97f4a7c15ull;
+        h ^= uint64_t(k.y) * 0xbf58476d1ce4e5b9ull;
+        h ^= uint64_t(k.z) * 0x94d049bb133111ebull;
+        return static_cast<size_t>(h ^ (h >> 32u));
+    }
+};
+
+DtalSpatialCellKey SpatialCellForPoint(const float p[3])
+{
+    return DtalSpatialCellKey{
+        int64_t(std::floor(double(p[0]) / double(kDtalSpatialCellSizeMeters))),
+        int64_t(std::floor(double(p[1]) / double(kDtalSpatialCellSizeMeters))),
+        int64_t(std::floor(double(p[2]) / double(kDtalSpatialCellSizeMeters))),
+    };
+}
+
+bool RelNear1Pct(float a, float b)
+{
+    return std::fabs(a - b) <= kDtalGroupRelTol * (1.0f + std::fabs(a) + std::fabs(b));
+}
+
+bool IsDtalGroupShaftCompatible(const QrTexturedAreaLightUploadInfo &a,
+                                const QrTexturedAreaLightUploadInfo &b)
+{
+    if ((a.lightShafts != 0u) != (b.lightShafts != 0u))
+    {
+        return false;
+    }
+    if (a.lightShafts == 0u)
+    {
+        return true;
+    }
+    return RelNear1Pct(a.lightShaftsPower, b.lightShaftsPower) &&
+           RelNear1Pct(a.lightShaftsDistance, b.lightShaftsDistance) &&
+           RelNear1Pct(a.lightShaftsFalloff, b.lightShaftsFalloff);
+}
+
+bool AreDtalGroupCandidatesCompatible(const DtalGroupCandidate &a, const DtalGroupCandidate &b)
+{
+    const QrTexturedAreaLightUploadInfo &la = a.info;
+    const QrTexturedAreaLightUploadInfo &lb = b.info;
+    if (la.material != lb.material || !IsDtalGroupShaftCompatible(la, lb))
+    {
+        return false;
+    }
+    for (int c = 0; c < 3; c++)
+    {
+        if (!RelNear1Pct(la.color.data[c], lb.color.data[c]))
+        {
+            return false;
+        }
+    }
+    if (!RelNear1Pct(la.meanEmiss, lb.meanEmiss) || !RelNear1Pct(la.angleInner, lb.angleInner) ||
+        !RelNear1Pct(la.angleOuter, lb.angleOuter))
+    {
+        return false;
+    }
+    if (la.angleOuter > 0.0f && Dot3(a.unitNormal, b.unitNormal) < kDtalGroupMinConeNormalDot)
+    {
+        return false;
+    }
+    return true;
+}
+
+uint64_t MakeDtalGroupBucketKey(const QrTexturedAreaLightUploadInfo &info)
+{
+    return (uint64_t(info.material) << 1u) | (info.lightShafts != 0u ? 1ull : 0ull);
+}
+
+bool InitDtalGroupCandidate(const QrTexturedAreaLightUploadInfo &info, DtalGroupCandidate &out)
+{
+    if (info.projector > 0.5f || info.numVerts < 3 ||
+        info.numVerts > MAX_TEXTURED_AREA_LIGHT_VERTS || !std::isfinite(info.area) ||
+        !(info.area > 1.0e-6f))
+    {
+        return false;
+    }
+    out = {};
+    out.info = info;
+    out.numVerts = info.numVerts;
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    for (int k = 0; k < info.numVerts; k++)
+    {
+        const float u = info.uvVerts[k].data[0];
+        const float v = info.uvVerts[k].data[1];
+        for (int axis = 0; axis < 3; axis++)
+        {
+            out.worldVerts[k].data[axis] =
+                info.C.data[axis] + info.A.data[axis] * u + info.B.data[axis] * v;
+        }
+        cx += double(out.worldVerts[k].data[0]);
+        cy += double(out.worldVerts[k].data[1]);
+        cz += double(out.worldVerts[k].data[2]);
+    }
+    const double invN = 1.0 / double(info.numVerts);
+    out.center[0] = float(cx * invN);
+    out.center[1] = float(cy * invN);
+    out.center[2] = float(cz * invN);
+
+    float n[3] = { info.normal.data[0], info.normal.data[1], info.normal.data[2] };
+    if (Normalize3(n))
+    {
+        std::copy_n(n, 3, out.unitNormal);
+    }
+    return true;
+}
+
+float MaxVertexDistSqToCenter(const DtalGroupCandidate &cand, const float center[3])
+{
+    float maxDistSq = 0.0f;
+    for (int k = 0; k < cand.numVerts; k++)
+    {
+        const float dx = cand.worldVerts[k].data[0] - center[0];
+        const float dy = cand.worldVerts[k].data[1] - center[1];
+        const float dz = cand.worldVerts[k].data[2] - center[2];
+        maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
+    }
+    return maxDistSq;
+}
+
+bool CanAddToDtalCluster(const std::vector<DtalGroupCandidate> &candidates,
+                         const std::vector<size_t> &cluster, double areaSum,
+                         const double weightedCenterSum[3], const DtalGroupCandidate &cand)
+{
+    if (cluster.size() >= kDtalGroupMaxMembers)
+    {
+        return false;
+    }
+    const double nextArea = areaSum + double(cand.info.area);
+    if (!(nextArea > 0.0))
+    {
+        return false;
+    }
+    const float nextCenter[3] = {
+        float((weightedCenterSum[0] + double(cand.center[0]) * double(cand.info.area)) / nextArea),
+        float((weightedCenterSum[1] + double(cand.center[1]) * double(cand.info.area)) / nextArea),
+        float((weightedCenterSum[2] + double(cand.center[2]) * double(cand.info.area)) / nextArea),
+    };
+    const float maxRadSq = kDtalGroupMaxRadiusMeters * kDtalGroupMaxRadiusMeters;
+    if (MaxVertexDistSqToCenter(cand, nextCenter) > maxRadSq)
+    {
+        return false;
+    }
+    for (size_t idx : cluster)
+    {
+        if (MaxVertexDistSqToCenter(candidates[idx], nextCenter) > maxRadSq)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void BuildDtalGroupAliasTable(std::vector<QrDtalMemberUpload> &members, size_t base, size_t count,
+                              double totalArea)
+{
+    if (count == 0u || !(totalArea > 0.0))
+    {
+        return;
+    }
+    std::vector<double> scaled(count, 0.0);
+    std::vector<size_t> small;
+    std::vector<size_t> large;
+    small.reserve(count);
+    large.reserve(count);
+    for (size_t i = 0; i < count; i++)
+    {
+        QrDtalMemberUpload &m = members[base + i];
+        const double prob = double(m.area) / totalArea;
+        m.marginalProb = float(prob);
+        m.prob = 1.0f;
+        m.aliasIndex = uint32_t(i);
+        scaled[i] = prob * double(count);
+        if (scaled[i] < 1.0)
+        {
+            small.push_back(i);
+        }
+        else
+        {
+            large.push_back(i);
+        }
+    }
+    while (!small.empty() && !large.empty())
+    {
+        const size_t s = small.back();
+        const size_t l = large.back();
+        small.pop_back();
+        large.pop_back();
+        members[base + s].prob = std::clamp(float(scaled[s]), 0.0f, 1.0f);
+        members[base + s].aliasIndex = uint32_t(l);
+        scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+        if (scaled[l] < 1.0)
+        {
+            small.push_back(l);
+        }
+        else
+        {
+            large.push_back(l);
+        }
+    }
+}
+
+void FinalizeDtalGroup(const std::vector<DtalGroupCandidate> &candidates,
+                       const std::vector<size_t> &cluster, EditorPreparedEmissiveBatch &out)
+{
+    const size_t memberBase = out.members.size();
+    double totalArea = 0.0;
+    double weightedCenter[3] = {};
+    double normalSum[3] = {};
+    float bmin[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+                      std::numeric_limits<float>::max() };
+    float bmax[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                      -std::numeric_limits<float>::max() };
+    uint64_t minUniqueId = std::numeric_limits<uint64_t>::max();
+
+    for (size_t idx : cluster)
+    {
+        const DtalGroupCandidate &cand = candidates[idx];
+        const double w = double(cand.info.area);
+        totalArea += w;
+        minUniqueId = std::min(minUniqueId, cand.info.uniqueID);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            weightedCenter[axis] += w * double(cand.center[axis]);
+            normalSum[axis] += w * double(cand.unitNormal[axis]);
+        }
+        for (int k = 0; k < cand.numVerts; k++)
+        {
+            for (int axis = 0; axis < 3; axis++)
+            {
+                bmin[axis] = std::min(bmin[axis], cand.worldVerts[k].data[axis]);
+                bmax[axis] = std::max(bmax[axis], cand.worldVerts[k].data[axis]);
+            }
+        }
+        QrDtalMemberUpload member = {};
+        member.A = cand.info.A;
+        member.area = cand.info.area;
+        member.B = cand.info.B;
+        member.numVerts = float(cand.numVerts);
+        member.C = cand.info.C;
+        member.normal = { cand.unitNormal[0], cand.unitNormal[1], cand.unitNormal[2] };
+        std::copy_n(cand.info.uvVerts, MAX_TEXTURED_AREA_LIGHT_VERTS, member.uv);
+        out.members.push_back(member);
+    }
+
+    BuildDtalGroupAliasTable(out.members, memberBase, cluster.size(), totalArea);
+
+    const float center[3] = {
+        float(weightedCenter[0] / totalArea),
+        float(weightedCenter[1] / totalArea),
+        float(weightedCenter[2] / totalArea),
+    };
+    float maxDistSq = 0.0f;
+    for (size_t idx : cluster)
+    {
+        maxDistSq = std::max(maxDistSq, MaxVertexDistSqToCenter(candidates[idx], center));
+    }
+    float groupNormal[3] = { float(normalSum[0]), float(normalSum[1]), float(normalSum[2]) };
+    if (!Normalize3(groupNormal))
+    {
+        groupNormal[0] = 0.0f;
+        groupNormal[1] = 0.0f;
+        groupNormal[2] = 1.0f;
+    }
+
+    const QrTexturedAreaLightUploadInfo &rep = candidates[cluster[0]].info;
+    const float lum =
+        0.2126f * rep.color.data[0] + 0.7152f * rep.color.data[1] + 0.0722f * rep.color.data[2];
+    QrDtalGroupUploadInfo group = {};
+    group.uniqueID = minUniqueId;
+    group.color = rep.color;
+    group.center = { center[0], center[1], center[2] };
+    group.normal = { groupNormal[0], groupNormal[1], groupNormal[2] };
+    group.boundsMin = { bmin[0], bmin[1], bmin[2] };
+    group.boundsMax = { bmax[0], bmax[1], bmax[2] };
+    group.material = rep.material;
+    group.area = float(totalArea);
+    group.meanEmiss = rep.meanEmiss;
+    group.angleInner = rep.angleInner;
+    group.angleOuter = rep.angleOuter;
+    group.projector = 0.0f;
+    group.reach = 0.0f;
+    group.estimatedPower = float(totalArea) * rep.meanEmiss * lum;
+    group.boundsRadius = std::sqrt(maxDistSq);
+    group.memberBase = uint32_t(memberBase);
+    group.memberCount = uint32_t(cluster.size());
+    group.lightShafts = rep.lightShafts;
+    group.lightShaftsPower = rep.lightShaftsPower;
+    group.lightShaftsDistance = rep.lightShaftsDistance;
+    group.lightShaftsFalloff = rep.lightShaftsFalloff;
+    out.groups.push_back(group);
+}
+
+void EmitClusterOrSingletons(const std::vector<DtalGroupCandidate> &candidates,
+                             const std::vector<size_t> &cluster, EditorPreparedEmissiveBatch &out)
+{
+    if (cluster.size() >= 2u && out.groups.size() < size_t(out.maxGroups) &&
+        out.members.size() + cluster.size() <= QR_DTAL_MAX_UPLOAD_MEMBERS)
+    {
+        FinalizeDtalGroup(candidates, cluster, out);
+        return;
+    }
+    for (size_t idx : cluster)
+    {
+        out.singletons.push_back(candidates[idx].info);
+    }
+}
+
+struct DtalClusterAccum
+{
+    std::vector<size_t> members;
+    double areaSum = 0.0;
+    double weightedCenter[3] = {};
+};
+
+using DtalSpatialGrid =
+    std::unordered_map<DtalSpatialCellKey, std::vector<size_t>, DtalSpatialCellKeyHash>;
+
+void TryGrowDtalClusterFromCell(const std::vector<DtalGroupCandidate> &candidates,
+                                const std::vector<size_t> &bucket, const std::vector<size_t> &slots,
+                                std::vector<uint8_t> &assigned, DtalClusterAccum &acc,
+                                size_t existingMembers)
+{
+    for (size_t slot : slots)
+    {
+        if (assigned[slot] != 0u || acc.members.size() >= kDtalGroupMaxMembers ||
+            existingMembers + acc.members.size() >= QR_DTAL_MAX_UPLOAD_MEMBERS)
+        {
+            continue;
+        }
+        const DtalGroupCandidate &cand = candidates[bucket[slot]];
+        if (!CanAddToDtalCluster(candidates, acc.members, acc.areaSum, acc.weightedCenter, cand))
+        {
+            continue;
+        }
+        assigned[slot] = 1u;
+        acc.members.push_back(bucket[slot]);
+        const double w = double(cand.info.area);
+        acc.areaSum += w;
+        acc.weightedCenter[0] += w * double(cand.center[0]);
+        acc.weightedCenter[1] += w * double(cand.center[1]);
+        acc.weightedCenter[2] += w * double(cand.center[2]);
+    }
+}
+
+void GrowDtalClusterFromNeighbors(const std::vector<DtalGroupCandidate> &candidates,
+                                  const std::vector<size_t> &bucket, const DtalSpatialGrid &grid,
+                                  std::vector<uint8_t> &assigned, DtalClusterAccum &acc,
+                                  size_t existingMembers)
+{
+    const DtalSpatialCellKey baseCell = SpatialCellForPoint(candidates[acc.members[0]].center);
+    for (int64_t dz = -1; dz <= 1 && acc.members.size() < kDtalGroupMaxMembers; dz++)
+    {
+        for (int64_t dy = -1; dy <= 1 && acc.members.size() < kDtalGroupMaxMembers; dy++)
+        {
+            for (int64_t dx = -1; dx <= 1 && acc.members.size() < kDtalGroupMaxMembers; dx++)
+            {
+                const auto it = grid.find(
+                    DtalSpatialCellKey{ baseCell.x + dx, baseCell.y + dy, baseCell.z + dz });
+                if (it != grid.end())
+                {
+                    TryGrowDtalClusterFromCell(candidates, bucket, it->second, assigned, acc,
+                                               existingMembers);
+                }
+            }
+        }
+    }
+}
+
+void ClusterDtalCompatibilityBucket(const std::vector<DtalGroupCandidate> &candidates,
+                                    const std::vector<size_t> &bucket,
+                                    EditorPreparedEmissiveBatch &out)
+{
+    if (bucket.size() <= 1u || out.maxGroups <= 0)
+    {
+        for (size_t idx : bucket)
+        {
+            out.singletons.push_back(candidates[idx].info);
+        }
+        return;
+    }
+
+    DtalSpatialGrid grid;
+    grid.reserve(bucket.size());
+    for (size_t slot = 0; slot < bucket.size(); slot++)
+    {
+        grid[SpatialCellForPoint(candidates[bucket[slot]].center)].push_back(slot);
+    }
+
+    std::vector<uint8_t> assigned(bucket.size(), 0u);
+    DtalClusterAccum acc;
+    acc.members.reserve(kDtalGroupMaxMembers);
+    for (size_t slot = 0; slot < bucket.size(); slot++)
+    {
+        if (assigned[slot] != 0u)
+        {
+            continue;
+        }
+        assigned[slot] = 1u;
+        const DtalGroupCandidate &seed = candidates[bucket[slot]];
+        acc.members.clear();
+        acc.members.push_back(bucket[slot]);
+        acc.areaSum = double(seed.info.area);
+        acc.weightedCenter[0] = acc.areaSum * double(seed.center[0]);
+        acc.weightedCenter[1] = acc.areaSum * double(seed.center[1]);
+        acc.weightedCenter[2] = acc.areaSum * double(seed.center[2]);
+        if (out.groups.size() < size_t(out.maxGroups) &&
+            out.members.size() + 2u <= QR_DTAL_MAX_UPLOAD_MEMBERS)
+        {
+            GrowDtalClusterFromNeighbors(candidates, bucket, grid, assigned, acc,
+                                         out.members.size());
+        }
+        EmitClusterOrSingletons(candidates, acc.members, out);
+    }
+}
+
+void AppendStaticDtalCandidate(const QrTexturedAreaLightUploadInfo &info,
+                               std::vector<DtalGroupCandidate> &candidates,
+                               std::vector<std::vector<size_t>> &subBuckets,
+                               std::unordered_map<uint64_t, std::vector<size_t>> &bucketLookup,
+                               EditorPreparedEmissiveBatch &out)
+{
+    DtalGroupCandidate cand;
+    if (out.maxGroups <= 0 || !InitDtalGroupCandidate(info, cand))
+    {
+        out.singletons.push_back(info);
+        return;
+    }
+    const size_t candIndex = candidates.size();
+    candidates.push_back(cand);
+    std::vector<size_t> &subBucketIds = bucketLookup[MakeDtalGroupBucketKey(info)];
+    for (size_t subId : subBucketIds)
+    {
+        const size_t repIndex = subBuckets[subId][0];
+        if (AreDtalGroupCandidatesCompatible(candidates[repIndex], cand))
+        {
+            subBuckets[subId].push_back(candIndex);
+            return;
+        }
+    }
+    const size_t newSubId = subBuckets.size();
+    subBuckets.push_back({ candIndex });
+    subBucketIds.push_back(newSubId);
+}
+
 } // namespace
+
+bool EditorSurfaceHasAnimatedTcMods(const EditorScene &scene,
+                                    const EditorMaterialTable &materials, size_t surfaceIndex)
+{
+    const std::vector<EditorTcMod> *tcMods =
+        FindSurfaceAnimatedTcMods(scene, materials, surfaceIndex);
+    if (tcMods == nullptr)
+    {
+        return false;
+    }
+    for (const EditorTcMod &mod : *tcMods)
+    {
+        if (mod.type == EditorTcModType::Scroll || mod.type == EditorTcModType::Rotate ||
+            mod.type == EditorTcModType::Stretch || mod.type == EditorTcModType::Turb)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApplyEditorSurfaceAnimatedTcModsToAreaLight(const EditorScene &scene,
+                                                 const EditorMaterialTable &materials,
+                                                 size_t surfaceIndex, float timeSeconds,
+                                                 QrTexturedAreaLightUploadInfo &info)
+{
+    ApplySurfaceAnimatedTcModsToAreaLight(scene, materials, surfaceIndex, timeSeconds, info);
+}
+
+void BuildPreparedEditorEmissiveBatch(const EditorScene &scene,
+                                      const EditorMaterialTable &materials,
+                                      const std::vector<EditorEmissiveLight> &emissiveLights,
+                                      int32_t maxGroups, EditorPreparedEmissiveBatch &out)
+{
+    out.groups.clear();
+    out.members.clear();
+    out.singletons.clear();
+    out.animatedIndices.clear();
+    out.maxGroups = maxGroups;
+
+    std::vector<DtalGroupCandidate> candidates;
+    std::vector<std::vector<size_t>> subBuckets;
+    std::unordered_map<uint64_t, std::vector<size_t>> bucketLookup;
+    candidates.reserve(emissiveLights.size());
+
+    for (size_t i = 0; i < emissiveLights.size(); i++)
+    {
+        const EditorEmissiveLight &entry = emissiveLights[i];
+        if (EditorSurfaceHasAnimatedTcMods(scene, materials, entry.surfaceIndex))
+        {
+            out.animatedIndices.push_back(i);
+            continue;
+        }
+        QrTexturedAreaLightUploadInfo info = entry.info;
+        EditorMetersAreaLight(info);
+        if (info.material == QR_NO_MATERIAL)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                info.color.data[c] *= info.meanEmiss;
+            }
+            info.meanEmiss = 1.0f;
+        }
+        AppendStaticDtalCandidate(info, candidates, subBuckets, bucketLookup, out);
+    }
+
+    for (const std::vector<size_t> &bucket : subBuckets)
+    {
+        ClusterDtalCompatibilityBucket(candidates, bucket, out);
+    }
+}
 
 void BuildEditorSceneEmissiveLights(const EditorScene &scene,
                                     const EditorMaterialTable &materials,
@@ -3846,8 +5085,9 @@ void BuildEditorSceneEmissiveLights(const EditorScene &scene,
     out = EditorDtalBuildResult{};
     std::vector<uint32_t> qualifiedAliasIds;
     std::vector<EditorGeneratedLightBase> proxyBases;
+    std::vector<EditorGeneratedLightBase> surfaceDlightBases;
 
-    if (settings.truelight > 0.0f)
+    if (settings.truelight > 0.0f || lookup.isFaceDlightEnabled)
     {
         const float globalFactor =
             ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
@@ -3857,15 +5097,18 @@ void BuildEditorSceneEmissiveLights(const EditorScene &scene,
         std::unordered_map<uint32_t, size_t> aliasGroupIndex;
         SurfaceBuildContext ctx{
             scene, materials, settings, lookup, intensityScale, aliasGroups, aliasGroupIndex, out,
-            proxyBases,
+            proxyBases, surfaceDlightBases,
         };
         for (size_t surfaceIndex = 0; surfaceIndex < scene.surfaces.size(); surfaceIndex++)
         {
             CollectSurfaceForSceneEmissiveLights(ctx, surfaceIndex);
         }
 
-        AppendCappedAliasInstanceLights(aliasGroups, settings.dtalModelBudget, out.emissiveLights,
-                                        out.counts, qualifiedAliasIds);
+        if (settings.truelight > 0.0f)
+        {
+            AppendCappedAliasInstanceLights(aliasGroups, settings.dtalModelBudget,
+                                            out.emissiveLights, out.counts, qualifiedAliasIds);
+        }
     }
 
     CollectAliasBases(scene, materials, settings, qualifiedAliasIds, out.generatedLightBases);
@@ -3875,6 +5118,10 @@ void BuildEditorSceneEmissiveLights(const EditorScene &scene,
         {
             out.generatedLightBases.push_back(std::move(proxy));
         }
+    }
+    for (EditorGeneratedLightBase &dlight : surfaceDlightBases)
+    {
+        out.generatedLightBases.push_back(std::move(dlight));
     }
 }
 
@@ -3894,10 +5141,39 @@ QrResult UploadEditorEmissiveLights(QrInstance instance, const EditorScene &scen
     // Quake 3 q3map_surfacelight area lights stay steady while rgbGen wave shader stages animate
     // visually on surface overlays via UploadWorldOverlays; modulating area-light RGB with wave
     // stages drives lights below IsColorTooDim and causes 7-10 Hz room strobing and cluster churn.
-    std::vector<QrTexturedAreaLightUploadInfo> infos;
-    infos.reserve(staticCount + extraCount);
-    for (const EditorEmissiveLight &entry : emissiveLights)
+    EditorPreparedEmissiveBatch prepared;
+    BuildPreparedEditorEmissiveBatch(scene, materials, emissiveLights, kDefaultDtalMaxGroups,
+                                     prepared);
+
+    if (!prepared.groups.empty())
     {
+        const QrDtalGroupUploadBatch batch{
+            uint32_t(prepared.groups.size()),
+            prepared.groups.data(),
+            uint32_t(prepared.members.size()),
+            prepared.members.data(),
+        };
+        const QrResult groupResult = qrUploadDtalGroups(instance, &batch);
+        if (groupResult != QR_SUCCESS)
+        {
+            return groupResult;
+        }
+    }
+
+    if (prepared.animatedIndices.empty() && extraCount == 0u)
+    {
+        return prepared.singletons.empty()
+                   ? QR_SUCCESS
+                   : qrUploadTexturedAreaLights(instance, prepared.singletons.data(),
+                                                uint32_t(prepared.singletons.size()));
+    }
+
+    std::vector<QrTexturedAreaLightUploadInfo> infos;
+    infos.reserve(prepared.singletons.size() + prepared.animatedIndices.size() + extraCount);
+    infos.insert(infos.end(), prepared.singletons.begin(), prepared.singletons.end());
+    for (size_t idx : prepared.animatedIndices)
+    {
+        const EditorEmissiveLight &entry = emissiveLights[idx];
         QrTexturedAreaLightUploadInfo info = entry.info;
         ApplySurfaceAnimatedTcModsToAreaLight(scene, materials, entry.surfaceIndex, timeSeconds,
                                               info);
@@ -3915,7 +5191,8 @@ QrResult UploadEditorEmissiveLights(QrInstance instance, const EditorScene &scen
         }
     }
 
-    return qrUploadTexturedAreaLights(instance, infos.data(), uint32_t(infos.size()));
+    return infos.empty() ? QR_SUCCESS
+                         : qrUploadTexturedAreaLights(instance, infos.data(), uint32_t(infos.size()));
 }
 
 void MergeDynamicDirectionalCandidates(const EditorMaterialEmission &emission,
@@ -3942,77 +5219,293 @@ void MergeDynamicDirectionalCandidates(const EditorMaterialEmission &emission,
     }
 }
 
-std::vector<EditorEmissiveLight> CollectDynamicMeshLightCandidates(
-    const EditorDynamicMeshDtalRequest &request, const std::vector<ModelTriRank> &ranked,
-    bool masked)
+namespace
 {
-    const EditorRenderSettings &settings = *request.settings;
-    const EditorMaterialParams &params = *request.params;
-    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
-    const float globalFactor =
-        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
-    DynamicTriEmitParams emit{
-        request,
-        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
-        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
-        masked,
-        0.0f,
-        0.0f,
+
+constexpr size_t kMaxDynamicDtalCacheEntries = 256u;
+
+struct CachedDynamicMeshCluster
+{
+    EditorEmissiveLight light;
+    bool usesGlowMean = false;
+};
+
+using CachedDynamicMeshClusterList = std::vector<CachedDynamicMeshCluster>;
+using CachedDynamicMeshClusterPtr = std::shared_ptr<const CachedDynamicMeshClusterList>;
+
+struct DynamicMeshDtalCacheKey
+{
+    uint64_t modelKey = 0;
+    uint32_t skin = 0;
+    uint32_t frame = 0;
+    uint64_t vertexCount = 0;
+    uint64_t indexCount = 0;
+    uint64_t triangleHash = 0;
+    uint32_t glowUvBits[4] = {};
+    uint8_t  masked = 0;
+    uint8_t  hasGlow = 0;
+    uint8_t  directionalMode = 0;
+    uint8_t  hasMaskedMaterial = 0;
+
+    bool operator==(const DynamicMeshDtalCacheKey &other) const = default;
+};
+
+uint64_t MixHash64(uint64_t h, uint64_t v)
+{
+    v += 0x9e3779b97f4a7c15ull;
+    v = (v ^ (v >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    v = (v ^ (v >> 27u)) * 0x94d049bb133111ebull;
+    v ^= v >> 31u;
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+    return h;
+}
+
+struct DynamicMeshDtalCacheKeyHash
+{
+    size_t operator()(const DynamicMeshDtalCacheKey &k) const noexcept
+    {
+        uint64_t h = 0x517cc1b727220a95ull;
+        h = MixHash64(h, k.modelKey);
+        h = MixHash64(h, (uint64_t(k.skin) << 32u) | uint64_t(k.frame));
+        h = MixHash64(h, k.vertexCount);
+        h = MixHash64(h, k.indexCount);
+        h = MixHash64(h, k.triangleHash);
+        h = MixHash64(h, (uint64_t(k.glowUvBits[0]) << 32u) | uint64_t(k.glowUvBits[1]));
+        h = MixHash64(h, (uint64_t(k.glowUvBits[2]) << 32u) | uint64_t(k.glowUvBits[3]));
+        const uint64_t flags = uint64_t(k.masked) | (uint64_t(k.hasGlow) << 8u) |
+                               (uint64_t(k.directionalMode) << 16u) |
+                               (uint64_t(k.hasMaskedMaterial) << 24u);
+        h = MixHash64(h, flags);
+        return static_cast<size_t>(h);
+    }
+};
+
+uint64_t ComputeDynamicMeshTriangleHash(const std::vector<QrVertex> &vertices,
+                                        const std::vector<uint32_t> &indices)
+{
+    uint64_t h = MixHash64(0x9e3779b97f4a7c15ull, uint64_t(vertices.size()));
+    h = MixHash64(h, uint64_t(indices.size()));
+
+    for (const QrVertex &v : vertices)
+    {
+        const uint64_t px = (uint64_t(std::bit_cast<uint32_t>(v.position[0])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.position[1]));
+        const uint64_t pz = (uint64_t(std::bit_cast<uint32_t>(v.position[2])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.normal[0]));
+        const uint64_t nn = (uint64_t(std::bit_cast<uint32_t>(v.normal[1])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.normal[2]));
+        const uint64_t uv = (uint64_t(std::bit_cast<uint32_t>(v.texCoord[0])) << 32u) |
+                            uint64_t(std::bit_cast<uint32_t>(v.texCoord[1]));
+        h = MixHash64(h, px);
+        h = MixHash64(h, pz);
+        h = MixHash64(h, nn);
+        h = MixHash64(h, uv);
+    }
+
+    size_t i = 0;
+    for (; i + 1 < indices.size(); i += 2)
+    {
+        const uint64_t pair = (uint64_t(indices[i]) << 32u) | uint64_t(indices[i + 1]);
+        h = MixHash64(h, pair);
+    }
+    if (i < indices.size())
+    {
+        h = MixHash64(h, uint64_t(indices[i]));
+    }
+    return h;
+}
+
+class DynamicMeshDtalCache
+{
+public:
+    CachedDynamicMeshClusterPtr Find(const DynamicMeshDtalCacheKey &key)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = index.find(key);
+        if (it == index.end())
+        {
+            return nullptr;
+        }
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->clusters;
+    }
+
+    void Insert(const DynamicMeshDtalCacheKey &key, CachedDynamicMeshClusterPtr clusters)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto existing = index.find(key);
+        if (existing != index.end())
+        {
+            existing->second->clusters = std::move(clusters);
+            lru.splice(lru.begin(), lru, existing->second);
+            return;
+        }
+        if (index.size() >= kMaxDynamicDtalCacheEntries && !lru.empty())
+        {
+            index.erase(lru.back().key);
+            lru.pop_back();
+        }
+        lru.push_front(CacheNode{ key, std::move(clusters) });
+        index.emplace(key, lru.begin());
+    }
+
+private:
+    struct CacheNode
+    {
+        DynamicMeshDtalCacheKey key;
+        CachedDynamicMeshClusterPtr clusters;
     };
-    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
-                 emit.outerRad);
 
-    const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
-    std::vector<EditorEmissiveLight> candidates;
-    candidates.reserve(scanCount);
-    std::vector<QrFloat3D> triPos(3);
-    std::vector<QrFloat2D> triUv(3);
-    for (size_t t = 0; t < scanCount; t++)
-    {
-        AppendDynamicMeshTriangleLights(emit, ranked[t], triPos, triUv, candidates);
-    }
-    if (candidates.empty())
-    {
-        return candidates;
-    }
+    std::mutex mutex;
+    std::list<CacheNode> lru;
+    std::unordered_map<DynamicMeshDtalCacheKey, std::list<CacheNode>::iterator,
+                       DynamicMeshDtalCacheKeyHash> index;
+};
 
-    const bool directionalMode =
-        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
-    if (directionalMode)
-    {
-        MergeDynamicDirectionalCandidates(request.emission, candidates);
-    }
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
-                         return a.info.area > b.info.area;
-                     });
-    return candidates;
+DynamicMeshDtalCache &GetDynamicMeshDtalCache()
+{
+    static DynamicMeshDtalCache cache;
+    return cache;
 }
 
-void AppendCappedDynamicMeshLights(const EditorDynamicMeshDtalRequest &request,
-                                   const std::vector<EditorEmissiveLight> &candidates,
-                                   int32_t maxPolys, int32_t &budget,
-                                   std::vector<EditorEmissiveLight> &outLights)
+DynamicMeshDtalCacheKey MakeDynamicMeshDtalCacheKey(const EditorDynamicMeshDtalRequest &request,
+                                                    bool masked, bool directionalMode)
 {
-    const int32_t take =
-        std::min<int32_t>(int32_t(candidates.size()), std::min(maxPolys, budget));
-    for (int32_t t = 0; t < take; t++)
+    DynamicMeshDtalCacheKey key;
+    key.modelKey = request.modelKey;
+    key.skin = request.skin;
+    key.frame = request.frame;
+    key.vertexCount = uint64_t(request.vertices->size());
+    key.indexCount = uint64_t(request.indices->size());
+    key.triangleHash = ComputeDynamicMeshTriangleHash(*request.vertices, *request.indices);
+    key.masked = masked ? 1u : 0u;
+    key.hasGlow = (masked && request.emission.hasGlow) ? 1u : 0u;
+    key.directionalMode = directionalMode ? 1u : 0u;
+    const bool unbindUniform =
+        ShouldUnbindDynamicUniformGlow(request.emission, *request.params);
+    key.hasMaskedMaterial =
+        (masked && request.lightMaterial != QR_NO_MATERIAL && !unbindUniform) ? 1u : 0u;
+    if (key.hasGlow != 0u)
     {
-        EditorEmissiveLight item = candidates[size_t(t)];
-        item.info.uniqueID = request.nextUniqueId != nullptr
-                                 ? ((*request.nextUniqueId)++)
-                                 : (kEditorFirstEmissiveLightUniqueID + outLights.size());
-        outLights.push_back(item);
-        budget--;
+        key.glowUvBits[0] = std::bit_cast<uint32_t>(request.emission.glowUvMin[0]);
+        key.glowUvBits[1] = std::bit_cast<uint32_t>(request.emission.glowUvMin[1]);
+        key.glowUvBits[2] = std::bit_cast<uint32_t>(request.emission.glowUvMax[0]);
+        key.glowUvBits[3] = std::bit_cast<uint32_t>(request.emission.glowUvMax[1]);
+    }
+    return key;
+}
+
+void TransformVector3x3(const float m[3][4], const float in[3], float out[3])
+{
+    out[0] = m[0][0] * in[0] + m[0][1] * in[1] + m[0][2] * in[2];
+    out[1] = m[1][0] * in[0] + m[1][1] * in[1] + m[1][2] * in[2];
+    out[2] = m[2][0] * in[0] + m[2][1] * in[1] + m[2][2] * in[2];
+}
+
+void TransformPoint3x4(const float m[3][4], const float in[3], float out[3])
+{
+    out[0] = m[0][0] * in[0] + m[0][1] * in[1] + m[0][2] * in[2] + m[0][3];
+    out[1] = m[1][0] * in[0] + m[1][1] * in[1] + m[1][2] * in[2] + m[1][3];
+    out[2] = m[2][0] * in[0] + m[2][1] * in[1] + m[2][2] * in[2] + m[2][3];
+}
+
+void TransformAreaLightBy3x4(const QrTransform &xform, QrTexturedAreaLightUploadInfo &info,
+                             float center[3])
+{
+    const auto &m = xform.matrix;
+    const float origA[3] = { info.A.data[0], info.A.data[1], info.A.data[2] };
+    const float origB[3] = { info.B.data[0], info.B.data[1], info.B.data[2] };
+    const float origC[3] = { info.C.data[0], info.C.data[1], info.C.data[2] };
+    const float origCenter[3] = { center[0], center[1], center[2] };
+    const float origNormal[3] = { info.normal.data[0], info.normal.data[1], info.normal.data[2] };
+
+    TransformVector3x3(m, origA, info.A.data);
+    TransformVector3x3(m, origB, info.B.data);
+    TransformPoint3x4(m, origC, info.C.data);
+    TransformPoint3x4(m, origCenter, center);
+
+    float cof0[3] = {};
+    float cof1[3] = {};
+    float cof2[3] = {};
+    Cross3(m[1], m[2], cof0);
+    Cross3(m[2], m[0], cof1);
+    Cross3(m[0], m[1], cof2);
+    const float det = Dot3(m[0], cof0);
+
+    float newNormal[3] = {
+        Dot3(cof0, origNormal),
+        Dot3(cof1, origNormal),
+        Dot3(cof2, origNormal),
+    };
+    if (det < 0.0f)
+    {
+        newNormal[0] = -newNormal[0];
+        newNormal[1] = -newNormal[1];
+        newNormal[2] = -newNormal[2];
+    }
+    if (Normalize3(newNormal))
+    {
+        std::copy_n(newNormal, 3, info.normal.data);
+    }
+
+    float origCross[3] = {};
+    float newCross[3] = {};
+    Cross3(origA, origB, origCross);
+    Cross3(info.A.data, info.B.data, newCross);
+    const float origJ = Length3(origCross);
+    const float newJ = Length3(newCross);
+    if (origJ > 1.0e-12f && newJ > 0.0f)
+    {
+        info.area *= newJ / origJ;
+    }
+    else if (std::fabs(det) > 1.0e-12f)
+    {
+        info.area *= std::pow(std::fabs(det), 2.0f / 3.0f);
     }
 }
 
-void BuildDirectionalDynamicMeshLights(const DynamicTriEmitParams &emit,
-                                     const std::vector<ModelTriRank> &ranked, int32_t maxPolys,
-                                     int32_t &budget, std::vector<EditorEmissiveLight> &outLights)
+void PrepareSentinelDynamicBuildRequest(const EditorDynamicMeshDtalRequest &request, bool masked,
+                                        EditorMaterialParams &buildParams,
+                                        EditorDynamicMeshDtalRequest &buildReq)
 {
+    // Use distinct sentinel mean/glowMean values while building cached geometry so each
+    // emitted cluster records accurately whether it used glowMean or mean.
+    buildReq = request;
+    buildParams = *request.params;
+    buildParams.hasLightColor = true;
+    buildParams.lightColor[0] = 1.0f;
+    buildParams.lightColor[1] = 1.0f;
+    buildParams.lightColor[2] = 1.0f;
+    buildParams.lightBrightness = 1.0f;
+    buildReq.params = &buildParams;
+    const bool keepMaskedMat =
+        masked && request.lightMaterial != QR_NO_MATERIAL &&
+        !(ShouldUnbindDynamicUniformGlow(request.emission, *request.params) &&
+          !request.emission.hasGlow);
+    buildReq.lightMaterial = keepMaskedMat ? 1u : QR_NO_MATERIAL;
+    buildReq.cluster = QR_CLUSTER_NONE;
+    buildReq.budgetRemaining = nullptr;
+    buildReq.nextUniqueId = nullptr;
+    buildReq.modelTransform = nullptr;
+    if (masked && buildReq.emission.hasGlow)
+    {
+        buildReq.emission.mean = 1.0f;
+        buildReq.emission.glowMean = 2.0f;
+    }
+}
+
+void CollectDynamicMeshCandidates(const DynamicTriEmitParams &emit,
+                                  const std::vector<ModelTriRank> &ranked, bool directionalMode,
+                                  std::vector<EditorEmissiveLight> &candidates)
+{
+    if (!directionalMode)
+    {
+        int32_t dummyBudget = 512;
+        BuildMergedCoplanarDynamicLights(emit, ranked, 512, dummyBudget, candidates);
+        return;
+    }
+
     const size_t scanCount = std::min<size_t>(ranked.size(), 512u);
-    std::vector<EditorEmissiveLight> candidates;
     candidates.reserve(scanCount);
     std::vector<QrFloat3D> triPos(3);
     std::vector<QrFloat2D> triUv(3);
@@ -4029,8 +5522,137 @@ void BuildDirectionalDynamicMeshLights(const DynamicTriEmitParams &emit,
                      [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
                          return a.info.area > b.info.area;
                      });
-    AppendCappedDynamicMeshLights(emit.request, candidates, maxPolys, budget, outLights);
 }
+
+CachedDynamicMeshClusterPtr BuildDynamicMeshDtalClustersUncached(
+    const EditorDynamicMeshDtalRequest &request, bool masked, bool directionalMode)
+{
+    auto result = std::make_shared<CachedDynamicMeshClusterList>();
+    const EditorMaterialEmission *glowFilter =
+        (masked && request.emission.hasGlow) ? &request.emission : nullptr;
+    const float minInputArea = directionalMode ? kDynamicMinEmitArea : kDynamicMinInputTriArea;
+    const std::vector<ModelTriRank> ranked =
+        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter, minInputArea);
+    if (ranked.empty())
+    {
+        return result;
+    }
+
+    EditorMaterialParams buildParams;
+    EditorDynamicMeshDtalRequest buildReq;
+    PrepareSentinelDynamicBuildRequest(request, masked, buildParams, buildReq);
+    const DynamicTriEmitParams emit{
+        buildReq,
+        buildParams.lightColor,
+        1.0f,
+        masked,
+        0.0f,
+        0.0f,
+    };
+
+    std::vector<EditorEmissiveLight> candidates;
+    CollectDynamicMeshCandidates(emit, ranked, directionalMode, candidates);
+    if (candidates.empty())
+    {
+        return result;
+    }
+
+    result->reserve(candidates.size());
+    const bool useSentinelGlow = masked && buildReq.emission.hasGlow;
+    for (const EditorEmissiveLight &cand : candidates)
+    {
+        const bool usesGlowMean = useSentinelGlow && cand.info.meanEmiss > 1.5f;
+        result->push_back(CachedDynamicMeshCluster{ cand, usesGlowMean });
+    }
+    return result;
+}
+
+struct CachedDynamicLightAppendArgs
+{
+    const EditorDynamicMeshDtalRequest &request;
+    const CachedDynamicMeshClusterList &cached;
+    bool masked = false;
+    float innerRad = 0.0f;
+    float outerRad = 0.0f;
+    int32_t maxPolys = 0;
+};
+
+struct DynamicLightTintAndId
+{
+    const float *color = nullptr;
+    float gain = 0.0f;
+    uint64_t uniqueId = 0;
+};
+
+void PopulateDynamicLightFromCachedEntry(const CachedDynamicLightAppendArgs &args,
+                                         const CachedDynamicMeshCluster &entry,
+                                         const DynamicLightTintAndId &tint,
+                                         EditorEmissiveLight &item)
+{
+    const EditorDynamicMeshDtalRequest &request = args.request;
+    const EditorMaterialParams &params = *request.params;
+    item = entry.light;
+    if (request.modelTransform != nullptr)
+    {
+        TransformAreaLightBy3x4(*request.modelTransform, item.info, item.center);
+    }
+    item.cluster = request.cluster;
+    item.isAliasModel = true;
+
+    QrTexturedAreaLightUploadInfo &info = item.info;
+    info.uniqueID = tint.uniqueId;
+    info.color = { tint.color[0] * tint.gain, tint.color[1] * tint.gain, tint.color[2] * tint.gain };
+    const bool unbindUniform =
+        ShouldUnbindDynamicUniformGlow(request.emission, params) &&
+        (entry.usesGlowMean || !request.emission.hasGlow);
+    info.meanEmiss = args.masked
+                         ? (entry.usesGlowMean ? request.emission.glowMean : request.emission.mean)
+                         : 1.0f;
+    info.material = (args.masked && !unbindUniform) ? request.lightMaterial : QR_NO_MATERIAL;
+    info.angleInner = args.innerRad;
+    info.angleOuter = args.outerRad;
+    info.projector = params.lightProjector ? 1.0f : 0.0f;
+    info.isStatic = 0;
+    info.lightShafts = params.lightShafts ? 1u : 0u;
+    info.lightShaftsPower = std::max(0.0f, params.lightShaftsPower);
+    info.lightShaftsDistance = std::max(0.0f, params.lightShaftsDistance);
+    info.lightShaftsFalloff = std::max(0.01f, params.lightShaftsFalloff);
+
+    const float *c = info.color.data;
+    item.power =
+        info.area * info.meanEmiss * (0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]);
+}
+
+void AppendCappedCachedDynamicMeshLights(const CachedDynamicLightAppendArgs &args, int32_t &budget,
+                                         std::vector<EditorEmissiveLight> &outLights)
+{
+    const EditorDynamicMeshDtalRequest &request = args.request;
+    const EditorRenderSettings &settings = *request.settings;
+    const EditorMaterialParams &params = *request.params;
+    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
+    const float *colorPtr =
+        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color;
+    const float globalFactor =
+        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
+    const float gain = params.lightBrightness * kEditorEmissionLightScale * globalFactor;
+
+    const int32_t take =
+        std::min<int32_t>(int32_t(args.cached.size()), std::min(args.maxPolys, budget));
+    for (int32_t t = 0; t < take; t++)
+    {
+        const uint64_t uniqueId = request.nextUniqueId != nullptr
+                                      ? ((*request.nextUniqueId)++)
+                                      : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+        EditorEmissiveLight item;
+        PopulateDynamicLightFromCachedEntry(args, args.cached[size_t(t)],
+                                            DynamicLightTintAndId{ colorPtr, gain, uniqueId },
+                                            item);
+        outLights.push_back(item);
+        budget--;
+    }
+}
+
+} // namespace
 
 void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request,
                                       std::vector<EditorEmissiveLight> &outLights)
@@ -4042,44 +5664,34 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
         return;
     }
 
-    const EditorRenderSettings &settings = *request.settings;
     const EditorMaterialParams &params = *request.params;
-    const bool hasEmissionColor = request.emission.valid && request.emission.meanBase > 1.0e-6f;
     const bool masked =
         request.emission.valid && !request.emission.uniform && request.emission.meanBase > 1.0e-6f;
-    const float globalFactor =
-        ComputeEditorGlobalLightScale(settings) * std::max(0.0f, settings.emissionLightIntensity);
-    DynamicTriEmitParams emit{
-        request,
-        (params.hasLightColor || !hasEmissionColor) ? params.lightColor : request.emission.color,
-        params.lightBrightness * kEditorEmissionLightScale * globalFactor,
-        masked,
-        0.0f,
-        0.0f,
-    };
-    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
-                 emit.outerRad);
-
+    float innerRad = 0.0f;
+    float outerRad = 0.0f;
+    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, innerRad,
+                 outerRad);
     const bool directionalMode =
-        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
-    const EditorMaterialEmission *glowFilter =
-        (masked && request.emission.hasGlow) ? &request.emission : nullptr;
-    const float minInputArea = directionalMode ? kDynamicMinEmitArea : kDynamicMinInputTriArea;
-    const std::vector<ModelTriRank> ranked =
-        CollectRankedModelTriangles(*request.vertices, *request.indices, glowFilter, minInputArea);
-    if (ranked.empty())
+        params.lightProjector || (outerRad > 0.0f && outerRad <= kDirectionalMaxOuterAngle);
+
+    const DynamicMeshDtalCacheKey cacheKey =
+        MakeDynamicMeshDtalCacheKey(request, masked, directionalMode);
+    DynamicMeshDtalCache &cache = GetDynamicMeshDtalCache();
+    CachedDynamicMeshClusterPtr cached = cache.Find(cacheKey);
+    if (!cached)
+    {
+        cached = BuildDynamicMeshDtalClustersUncached(request, masked, directionalMode);
+        cache.Insert(cacheKey, cached);
+    }
+    if (cached->empty())
     {
         return;
     }
 
-    if (!directionalMode)
-    {
-        BuildMergedCoplanarDynamicLights(emit, ranked, maxPolys, budget, outLights);
-    }
-    else
-    {
-        BuildDirectionalDynamicMeshLights(emit, ranked, maxPolys, budget, outLights);
-    }
+    const CachedDynamicLightAppendArgs appendArgs{
+        request, *cached, masked, innerRad, outerRad, maxPolys,
+    };
+    AppendCappedCachedDynamicMeshLights(appendArgs, budget, outLights);
 
     if (request.budgetRemaining != nullptr)
     {

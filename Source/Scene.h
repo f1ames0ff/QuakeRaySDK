@@ -21,10 +21,10 @@
 #include "FlatUidTable.h"
 #include "LightManager.h"
 #include "LiquidWaveMesh.h"
-#include "VertexPreprocessing.h"
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -47,9 +47,7 @@ public:
         std::shared_ptr<PhysicalDevice> physDevice,
         std::shared_ptr<MemoryAllocator> &allocator,
         std::shared_ptr<CommandBufferManager> &cmdManager,
-        std::shared_ptr<TextureManager> &textureManager,
-        const std::shared_ptr<const GlobalUniform> &uniform,
-        const std::shared_ptr<const ShaderManager> &shaderManager);
+        std::shared_ptr<TextureManager> &textureManager);
 
     ~Scene();
 
@@ -60,9 +58,6 @@ public:
 
     void PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex);
 
-    void PreprocessVertices(VkCommandBuffer cmd, uint32_t frameIndex,
-                            const std::shared_ptr<GlobalUniform> &uniform,
-                            const ShVertPreprocessing &push);
     uint32_t GetVertexPreprocessingMode() const;
     void ConsumeStaticSubmittedFlag() { submittedStaticInCurrentFrame = false; }
 
@@ -106,7 +101,6 @@ void FlushDeferredLightUploads();
 
     const std::shared_ptr<ASManager> &GetASManager();
     const std::shared_ptr<LightManager> &GetLightManager();
-    const std::shared_ptr<VertexPreprocessing> &GetVertexPreprocessing();
 
     bool HasAABB() const;
     void GetAABB(float outMin[3], float outMax[3]) const;
@@ -122,7 +116,8 @@ void FlushDeferredLightUploads();
 private:
     static constexpr uint32_t kDynamicUniqueIdTableCapacity = 32768;
 
-    void MergeWorldBounds(const float localMin[3], const float localMax[3]) noexcept;
+    void MergeStaticBounds(const float localMin[3], const float localMax[3]) noexcept;
+    void MergeDynamicBounds(const float localMin[3], const float localMax[3]) noexcept;
     void MergeInstancedBounds(const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept;
     bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
@@ -135,7 +130,6 @@ private:
     std::shared_ptr<ASManager> asManager;
     std::shared_ptr<LightManager> lightManager;
     std::shared_ptr<GeomInfoManager> geomInfoMgr;
-    std::shared_ptr<VertexPreprocessing> vertPreproc;
 
     FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;
@@ -153,9 +147,13 @@ private:
     bool isRecordingStatic;
     bool submittedStaticInCurrentFrame;
 
-    float aabbMin[3];
-    float aabbMax[3];
-    bool  aabbInitialized;
+    mutable std::mutex aabbMutex;
+    float staticAabbMin[3];
+    float staticAabbMax[3];
+    bool  staticAabbInitialized;
+    float dynamicAabbMin[3];
+    float dynamicAabbMax[3];
+    bool  dynamicAabbInitialized;
 };
 
 }

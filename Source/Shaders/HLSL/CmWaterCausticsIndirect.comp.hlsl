@@ -29,9 +29,7 @@ void main()
     const WaterCausticsParams_BT params = causticsParams;
     const uint fullW = params.countsAndSize.y;
     const uint fullH = params.countsAndSize.z;
-    const uint sep = params.halfAndSepSize.w;
-    const uint oddW = (fullW > sep) ? (fullW - sep) : 0u;
-    const uint maxFieldW = max(sep, oddW);
+    const uint maxFieldW = fullW;
 
     const uint curMinHx = g_causticsBboxState[6];
     const uint curMinHy = g_causticsBboxState[7];
@@ -75,9 +73,9 @@ void main()
     uint curMaxGy = 0u;
     if (hasCur)
     {
-        // Pad by 16 full-res pixels (8 half-res pixels >= max bilateral radius 6) on every side.
-        const uint minPx = (curMinHx * 2u > 16u) ? (curMinHx * 2u - 16u) : 0u;
-        const uint maxPx = min(curMaxHx * 2u + 17u, maxFieldW - 1u);
+        // Pad by 28 full-res pixels (linear parity stride is 4x in X) on every side.
+        const uint minPx = (curMinHx * 4u > 28u) ? (curMinHx * 4u - 28u) : 0u;
+        const uint maxPx = min(curMaxHx * 4u + 31u, maxFieldW - 1u);
         const uint minPy = (curMinHy * 2u > 16u) ? (curMinHy * 2u - 16u) : 0u;
         const uint maxPy = min(curMaxHy * 2u + 17u, fullH - 1u);
         curMinGx = min(minPx >> 3u, maxGxLimit);
@@ -111,6 +109,6 @@ void main()
     g_causticsBboxState[1] = uMinGy;
     g_causticsIndirectArgs[0] = (uMaxGx >= uMinGx) ? (uMaxGx - uMinGx + 1u) : 0u;
     g_causticsIndirectArgs[1] = (uMaxGy >= uMinGy) ? (uMaxGy - uMinGy + 1u) : 0u;
-    g_causticsIndirectArgs[2] = 2u;
+    g_causticsIndirectArgs[2] = 1u;
     g_causticsIndirectArgs[3] = 0u;
 }

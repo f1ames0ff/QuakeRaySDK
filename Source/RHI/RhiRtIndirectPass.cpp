@@ -342,29 +342,13 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
+    if (!CreatePassLayouts() || !CreateGiLayouts())
     {
         return false;
     }
 
-    // The raygen is the one stage with a specialization constant (SpecId 0 = 1, see above). The
-    // backend's createShaderSpecialization returns a derived shader that carries the constant into
-    // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
-    // and keeps the base module alive through its reference.
-    {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, INDIRECT_RAYS_MAX_ALBEDO_LAYERS);
-
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
-
-        if (specializedRaygenShader == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the indirect RT pass raygen (maxAlbedoLayerCount)");
-            return false;
-        }
-    }
-
-    if (!CreatePassLayouts() || !CreateGiLayouts())
+    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::Compute) ||
+        !surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
     {
         return false;
     }
@@ -436,12 +420,49 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    if (!CreateRtPipeline())
+    created = true;
+    return true;
+}
+
+bool RhiRtIndirectPass::EnsureLegacyPipelineCreated()
+{
+    if (pipeline != nullptr)
+    {
+        return true;
+    }
+    if (legacyPipelineFailed)
     {
         return false;
     }
 
-    created = true;
+    const auto fail = [this]() -> bool
+    {
+        pipeline = nullptr;
+        specializedRaygenShader = nullptr;
+        raygenShader = nullptr;
+        legacyPipelineFailed = true;
+        return false;
+    };
+
+    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
+    {
+        return fail();
+    }
+
+    const nvrhi::ShaderSpecialization specialization =
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, INDIRECT_RAYS_MAX_ALBEDO_LAYERS);
+    specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
+    if (specializedRaygenShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize the indirect RT pass compute shader (maxAlbedoLayerCount)");
+        return fail();
+    }
+
+    if (!CreateRtPipeline())
+    {
+        return fail();
+    }
+
     return true;
 }
 
@@ -881,6 +902,61 @@ bool RhiRtIndirectPass::ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
     return true;
 }
 
+namespace
+{
+bool EnsureIndirectFramebufferSet(nvrhi::IDevice *device,
+                                  nvrhi::IBindingLayout *framebufferLayout,
+                                  const nvrhi::TextureHandle textures[],
+                                  nvrhi::BindingSetHandle &outSet,
+                                  const RhiRtIndirectPass::PrintFunction &print)
+{
+    if (outSet != nullptr)
+    {
+        return true;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+        setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, textures[i])
+                            : nvrhi::BindingSetItem::Texture_SRV(rawBinding, textures[i]));
+    }
+
+    outSet = device->createBindingSet(setDesc, framebufferLayout);
+    if (outSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the indirect RT pass framebuffer binding set");
+        return false;
+    }
+    return true;
+}
+
+void BeginIndirectFramebufferTracking(nvrhi::ICommandList *pCommandList,
+                                      const nvrhi::TextureHandle textures[])
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        pCommandList->beginTrackingTextureState(
+            textures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
+void RestoreIndirectFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                      const nvrhi::TextureHandle textures[])
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                textures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+} // namespace
+
 void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                float numBounceRays,
@@ -897,6 +973,11 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     }
 
     if (width == 0 || height == 0)
+    {
+        return;
+    }
+
+    if (!EnsureLegacyPipelineCreated())
     {
         return;
     }
@@ -930,35 +1011,11 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
 
     Target &target = targets[frameIndex];
 
-    if (!PrepareFramebufferTarget(target, frameIndex, pFramebuffers, width, height))
+    if (!PrepareFramebufferTarget(target, frameIndex, pFramebuffers, width, height) ||
+        !EnsureIndirectFramebufferSet(device, framebufferLayout, target.framebufferTextures,
+                                      target.framebufferSet, print))
     {
         return;
-    }
-
-    // Set 1 over the wraps; rebuilt exactly when ReleaseFramebufferTarget nulled it. The item slots
-    // are the raw bindings, because the layout's offsets are both 0. Image 15 is bound once, as its
-    // storage view - the pre-fix blob's second descriptor for the same image (the sampled 139) is
-    // gone after stream 1's fix, which is what lets the layout hold one item per image.
-    if (target.framebufferSet == nullptr)
-    {
-        nvrhi::BindingSetDesc setDesc;
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                                ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, target.framebufferTextures[i])
-                                : nvrhi::BindingSetItem::Texture_SRV(rawBinding, target.framebufferTextures[i]));
-        }
-
-        target.framebufferSet = device->createBindingSet(setDesc, framebufferLayout);
-
-        if (target.framebufferSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the indirect RT pass framebuffer binding set");
-            return;
-        }
     }
 
     // The per-slot sets 0, 2 and 3, over the primary's layout handles. Their keys are the pointers
@@ -976,11 +1033,7 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     // framebuffer image in VK_IMAGE_LAYOUT_GENERAL - NVRHI's UnorderedAccess - and this native wrap
     // keeps no state between command lists (RhiTextureSource.h), so every list announces that state
     // for all 17 images before the first use.
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        pCommandList->beginTrackingTextureState(
-            target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-    }
+    BeginIndirectFramebufferTracking(pCommandList, target.framebufferTextures);
 
     textureTable->TrackPendingTextures(pCommandList);
 
@@ -1024,14 +1077,7 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     const uint32_t groupsY = (giRows + 3u) / 4u;
     pCommandList->dispatch(groupsX, groupsY, 1u);
 
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-        {
-            pCommandList->setTextureState(
-                target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-        }
-    }
+    RestoreIndirectFramebufferStates(pCommandList, target.framebufferTextures);
     pCommandList->setTextureState(
         target.motionTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
 }
@@ -1386,12 +1432,6 @@ bool RhiRtIndirectPass::PrepareCubemapSets(nvrhi::ICommandList *pCommandList)
 
 bool RhiRtIndirectPass::CreateRtPipeline()
 {
-    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::Compute) ||
-        !surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
-    {
-        return false;
-    }
-
     nvrhi::ComputePipelineDesc desc;
     desc.CS = specializedRaygenShader;
     desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());       // 0

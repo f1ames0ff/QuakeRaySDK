@@ -88,7 +88,7 @@ uint32_t RhiCommandRecorder::ResolveWorkerCount(uint32_t requestedWorkers)
     {
         return 1u;
     }
-    return std::clamp(hw / 4u, 1u, 3u);
+    return std::clamp(hw > 2u ? hw - 2u : 1u, 1u, kMaxTasks - 1u);
 }
 
 RhiCommandRecorder::RhiCommandRecorder(uint32_t requestedWorkers)

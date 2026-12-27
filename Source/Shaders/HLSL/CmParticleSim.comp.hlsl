@@ -394,7 +394,8 @@ void updateRestingOnStaticMovable(
     }
 
     pos = newPos;
-    const uint nextCluster = inst.clusterOverride != 0u ? inst.clusterOverride : g_staticVertices[vi.x].cluster;
+    const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
+    const uint nextCluster = clusterOverride != 0u ? clusterOverride : g_staticVertices[vi.x].cluster;
     if (nextCluster != 0u)
     {
         cluster = nextCluster;

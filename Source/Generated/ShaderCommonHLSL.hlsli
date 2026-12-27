@@ -19,6 +19,7 @@
 #define BINDING_GEOMETRY_INSTANCES_MATCH_PREV (5)
 #define BINDING_PREV_POSITIONS_BUFFER_DYNAMIC (6)
 #define BINDING_PREV_INDEX_BUFFER_DYNAMIC (7)
+#define BINDING_VERTEX_NORMAL_ACCUM (8)
 #define BINDING_GLOBAL_UNIFORM (0)
 #define BINDING_ACCELERATION_STRUCTURE_MAIN (0)
 #define BINDING_TEXTURES (0)
@@ -77,6 +78,11 @@
 #define INSTANCE_CUSTOM_INDEX_FLAGS_MASK (0x1F)
 #define INSTANCE_CUSTOM_INDEX_GEOM_SHIFT (6)
 #define INSTANCE_CUSTOM_INDEX_GEOM_MASK (0x1FFF)
+#define INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK (1 << 23)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT (6)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK (0x1FFFF)
+#define CHUNK_VIS_MASK_WORDS (16)
+#define VISIBILITY_CHUNK_MAX_COUNT (512)
 #define MAX_INSTANCED_GEOMETRIES_COUNT (8192)
 #define INSTANCED_GEOM_OFFSET (153600)
 #define INSTANCE_MASK_WORLD_0 (1)
@@ -144,6 +150,7 @@
 #define VERT_PREPROC_MODE_ONLY_DYNAMIC (0)
 #define VERT_PREPROC_MODE_DYNAMIC_AND_MOVABLE (1)
 #define VERT_PREPROC_MODE_ALL (2)
+#define VERT_PREPROC_MODE_ONLY_STATIC (3)
 #define GRADIENT_ESTIMATION_ENABLED (0)
 #define COMPUTE_GRADIENT_ATROUS_GROUP_SIZE_X (16)
 #define COMPUTE_ANTIFIREFLY_GROUP_SIZE_X (16)
@@ -214,22 +221,33 @@
 #define VOLUME_ENABLE_NONE (0)
 #define VOLUME_ENABLE_SIMPLE (1)
 #define VOLUME_ENABLE_VOLUMETRIC (2)
+#define SCENE_FEATURE_HAS_GLASS (1 << 0)
+#define SCENE_FEATURE_HAS_ALPHA_TESTED (1 << 1)
+#define SCENE_FEATURE_HAS_REFL_REFR (1 << 2)
+#define SCENE_FEATURE_HAS_SUBSURFACE (1 << 3)
+#define SCENE_FEATURE_HAS_FOG_VOLUMES (1 << 4)
+#define SCENE_FEATURE_HAS_GOD_RAYS (1 << 5)
+#define SCENE_FEATURE_HAS_WATER_OR_ACID (1 << 6)
+#define SCENE_FEATURE_HAS_SURFACE_STAINS (1 << 7)
+#define SCENE_FEATURE_HAS_LIQUID_WAVES (1 << 8)
 
 #define SURFACE_POSITION_INCORRECT (250000.0)
 
 struct ShVertex
 {
-    float4 position;
-    float4 normal;
-    float2 texCoord;
-    float2 texCoordLayer1;
-    float2 texCoordLayer2;
+    float posX;
+    float posY;
+    float posZ;
+    uint packedNormal;
+    float texCoordU;
+    float texCoordV;
+    float texCoordLayer1U;
+    float texCoordLayer1V;
+    float texCoordLayer2U;
+    float texCoordLayer2V;
     uint packedColor;
     uint cluster;
     uint lightStyles;
-    uint __pad0;
-    uint __pad1;
-    uint __pad2;
 };
 
 struct ShGlobalUniform
@@ -381,6 +399,7 @@ struct ShGlobalUniform
     float4 proceduralPlanetRingNormalInner[4];
     float4 proceduralPlanetRingColorOuter[4];
     float4 proceduralPlanetMeta[4];
+    uint4 sceneFeatureParams;
 };
 
 struct ShGeometryInstance
@@ -518,6 +537,9 @@ struct ShIndirectDrawCommand
 struct ShDecalInstance
 {
     float4x4 transform;
+    float4 invRow0;
+    float4 invRow1;
+    float4 invRow2;
     uint textureAlbedoAlpha;
     uint textureRougnessMetallic;
     uint textureNormals;
@@ -530,6 +552,12 @@ struct ShPortalInstance
     float4 outPosition;
     float4 outDirection;
     float4 outUp;
+};
+
+struct ShVisibilityChunkAabb
+{
+    float4 aabbMinPad;
+    float4 aabbMaxPad;
 };
 
 #ifdef DESC_SET_FRAMEBUFFERS
@@ -697,13 +725,13 @@ struct ShPortalInstance
 [[vk::binding(18, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufUnfilteredIndirectSH_B;
 [[vk::binding(19, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufSurfacePosition;
 [[vk::binding(20, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufSurfacePosition_Prev;
-[[vk::binding(21, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufVisibilityBuffer;
-[[vk::binding(22, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufVisibilityBuffer_Prev;
+[[vk::binding(21, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufVisibilityBuffer;
+[[vk::binding(22, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32ui")]] RWTexture2D<uint4> framebufVisibilityBuffer_Prev;
 [[vk::binding(23, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection;
 [[vk::binding(24, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufViewDirection_Prev;
 [[vk::binding(25, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32ui")]] RWTexture2D<uint4> framebufPrimaryToReflRefr;
 [[vk::binding(26, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufThroughput;
-[[vk::binding(27, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufPreFinal;
+[[vk::binding(27, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufPreFinal;
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
 [[vk::binding(28, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufFinal;
 #endif
@@ -719,8 +747,8 @@ struct ShPortalInstance
 [[vk::binding(34, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffTemporary;
 [[vk::binding(35, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffAccumColor;
 [[vk::binding(36, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufDiffAccumColor_Prev;
-[[vk::binding(37, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec;
-[[vk::binding(38, DESC_SET_FRAMEBUFFERS), vk::image_format("rg32f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec_Prev;
+[[vk::binding(37, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec;
+[[vk::binding(38, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistMomentsSpec_Prev;
 [[vk::binding(39, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2GradSavedSurfPos;
 [[vk::binding(40, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufUnfilteredIndirectSpecular;
 [[vk::binding(41, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GradSavedViewDir;
@@ -781,8 +809,8 @@ struct ShPortalInstance
 [[vk::binding(94, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2HistColorLF_COCG_Prev;
 [[vk::binding(95, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2HistColorHF;
 [[vk::binding(96, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2HistColorHF_Prev;
-[[vk::binding(97, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2HistMomentsHF;
-[[vk::binding(98, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2HistMomentsHF_Prev;
+[[vk::binding(97, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2HistMomentsHF;
+[[vk::binding(98, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2HistMomentsHF_Prev;
 [[vk::binding(99, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2FilteredSpec;
 [[vk::binding(100, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2FilteredSpec_Prev;
 [[vk::binding(101, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPingLF_SH;
@@ -801,7 +829,7 @@ struct ShPortalInstance
 [[vk::binding(114, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradHFSpecPong;
 [[vk::binding(115, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2GradSmplPos;
 [[vk::binding(116, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2GradSmplPos_Prev;
-[[vk::binding(117, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2Color;
+[[vk::binding(117, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufQ2Color;
 [[vk::binding(118, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2TaaOutput;
 [[vk::binding(119, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2TaaHistory;
 [[vk::binding(120, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2TaaHistory_Prev;
@@ -816,7 +844,7 @@ struct ShPortalInstance
 [[vk::binding(129, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassHistory;
 [[vk::binding(130, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2GlassHistory_Prev;
 [[vk::binding(131, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2ParticleLayer;
-[[vk::binding(132, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2Subsurface;
+[[vk::binding(132, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba8")]] RWTexture2D<float4> framebufQ2Subsurface;
 [[vk::binding(133, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2SssDiffuse;
 [[vk::binding(134, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2SssTemp;
 
@@ -846,8 +874,8 @@ struct ShPortalInstance
 [[vk::binding(153, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufUnfilteredIndirectSH_B_Sampled;
 [[vk::binding(154, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufSurfacePosition_Sampled;
 [[vk::binding(155, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufSurfacePosition_Prev_Sampled;
-[[vk::binding(156, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufVisibilityBuffer_Sampled;
-[[vk::binding(157, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufVisibilityBuffer_Prev_Sampled;
+[[vk::binding(156, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufVisibilityBuffer_Sampled;
+[[vk::binding(157, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufVisibilityBuffer_Prev_Sampled;
 [[vk::binding(158, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufViewDirection_Sampled;
 [[vk::binding(159, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufViewDirection_Prev_Sampled;
 [[vk::binding(160, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufPrimaryToReflRefr_Sampled;

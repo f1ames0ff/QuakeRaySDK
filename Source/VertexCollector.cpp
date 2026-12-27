@@ -259,6 +259,81 @@ namespace
 
         return flags;
     }
+
+    bool TransformPoint3x4( const float m[ 3 ][ 4 ], const float p[ 3 ], float out[ 3 ] ) noexcept
+    {
+        out[ 0 ] = m[ 0 ][ 0 ] * p[ 0 ] + m[ 0 ][ 1 ] * p[ 1 ] + m[ 0 ][ 2 ] * p[ 2 ] + m[ 0 ][ 3 ];
+        out[ 1 ] = m[ 1 ][ 0 ] * p[ 0 ] + m[ 1 ][ 1 ] * p[ 1 ] + m[ 1 ][ 2 ] * p[ 2 ] + m[ 1 ][ 3 ];
+        out[ 2 ] = m[ 2 ][ 0 ] * p[ 0 ] + m[ 2 ][ 1 ] * p[ 1 ] + m[ 2 ][ 2 ] * p[ 2 ] + m[ 2 ][ 3 ];
+        return std::isfinite( out[ 0 ] ) && std::isfinite( out[ 1 ] ) && std::isfinite( out[ 2 ] );
+    }
+
+    void AccumulateVertexIntoBounds( const QrTransform& transform,
+                                     const QrVertex&    vertex,
+                                     VertexCollector::GeometryBounds& bounds ) noexcept
+    {
+        float wp[ 3 ] = {};
+        if( !TransformPoint3x4( transform.matrix, vertex.position, wp ) )
+        {
+            return;
+        }
+        if( !bounds.valid )
+        {
+            for( int k = 0; k < 3; k++ )
+            {
+                bounds.aabbMin[ k ] = wp[ k ];
+                bounds.aabbMax[ k ] = wp[ k ];
+            }
+            bounds.valid = true;
+        }
+        else
+        {
+            for( int k = 0; k < 3; k++ )
+            {
+                bounds.aabbMin[ k ] = std::min( bounds.aabbMin[ k ], wp[ k ] );
+                bounds.aabbMax[ k ] = std::max( bounds.aabbMax[ k ], wp[ k ] );
+            }
+        }
+        if( vertex.cluster != 0u && vertex.cluster != UINT32_MAX )
+        {
+            if( !bounds.hasCluster )
+            {
+                bounds.primaryCluster = vertex.cluster;
+                bounds.hasCluster = true;
+            }
+            else if( bounds.primaryCluster != vertex.cluster )
+            {
+                bounds.primaryCluster = 0u;
+                bounds.multiCluster = true;
+            }
+        }
+    }
+
+    VertexCollector::GeometryBounds ComputeStaticGeometryBounds( const QrGeometryUploadInfo& info ) noexcept
+    {
+        VertexCollector::GeometryBounds bounds = {};
+        if( info.pVertices == nullptr || info.vertexCount == 0u )
+        {
+            return bounds;
+        }
+        if( info.indexCount != 0u && info.pIndices != nullptr )
+        {
+            for( uint32_t i = 0u; i < info.indexCount; i++ )
+            {
+                const uint32_t vIdx = info.pIndices[ i ];
+                if( vIdx < info.vertexCount )
+                {
+                    AccumulateVertexIntoBounds( info.transform, info.pVertices[ vIdx ], bounds );
+                }
+            }
+            return bounds;
+        }
+        for( uint32_t i = 0u; i < info.vertexCount; i++ )
+        {
+            AccumulateVertexIntoBounds( info.transform, info.pVertices[ i ], bounds );
+        }
+        return bounds;
+    }
 }
 
 VertexCollector::VertexCollector( VkDevice                                  _device,
@@ -280,39 +355,43 @@ VertexCollector::VertexCollector( VkDevice                                  _dev
 {
     assert( filtersFlags != 0 );
 
-    const bool isDynamic = filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC;
+    const bool isDynamic = ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) != 0;
 
-    vertBuffer       = std::make_shared< Buffer >();
-    indexBuffer      = std::make_shared< Buffer >();
-    transformsBuffer = std::make_shared< Buffer >();
+    vertexBufferByteSize = _bufferSize;
+    indexBufferByteSize  = INDEX_BUFFER_SIZE;
 
-    const VkBufferUsageFlags transferUsage =
-        isDynamic ? VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                  : VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    // NVRHI copies dynamic geometry from staging into its own per-slot buffers, so dynamic
+    // collectors skip device-local vertex/index/transform allocations (~172 MiB).
+    if( !isDynamic )
+    {
+        vertBuffer       = std::make_shared< Buffer >();
+        indexBuffer      = std::make_shared< Buffer >();
+        transformsBuffer = std::make_shared< Buffer >();
 
-    vertBuffer->Init(
-        _allocator, _bufferSize,
-        transferUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic Vertices data buffer" : "Static Vertices data buffer");
+        const VkBufferUsageFlags transferUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    indexBuffer->Init(
-        _allocator, INDEX_BUFFER_SIZE,
-        transferUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic Index data buffer" : "Static Index data buffer");
+        vertBuffer->Init(
+            _allocator, _bufferSize,
+            transferUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static Vertices data buffer");
 
-    transformsBuffer->Init(
-        _allocator, TRANSFORM_BUFFER_SIZE,
-        transferUsage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        isDynamic ? "Dynamic BLAS transforms buffer" : "Static BLAS transforms buffer");
+        indexBuffer->Init(
+            _allocator, INDEX_BUFFER_SIZE,
+            transferUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static Index data buffer");
 
-    vertexBufferByteSize        = vertBuffer->GetSize();
-    indexBufferByteSize         = indexBuffer->GetSize();
-    vertexBufferBaseAddress     = vertBuffer->GetAddress();
-    indexBufferBaseAddress      = indexBuffer->GetAddress();
-    transformsBufferBaseAddress = transformsBuffer->GetAddress();
+        transformsBuffer->Init(
+            _allocator, TRANSFORM_BUFFER_SIZE,
+            transferUsage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            "Static BLAS transforms buffer");
+
+        vertexBufferBaseAddress     = vertBuffer->GetAddress();
+        indexBufferBaseAddress      = indexBuffer->GetAddress();
+        transformsBufferBaseAddress = transformsBuffer->GetAddress();
+    }
 
     InitStagingBuffers( _allocator );
     InitFilters( filtersFlags );
@@ -381,38 +460,49 @@ VertexCollector::VertexCollector( HostMemoryTestTag,
 
 void VertexCollector::InitStagingBuffers( const std::shared_ptr< MemoryAllocator >& allocator )
 {
-    assert( vertBuffer && vertBuffer->GetSize() > 0 );
-    assert( indexBuffer && indexBuffer->GetSize() > 0 );
-    assert( transformsBuffer && transformsBuffer->GetSize() > 0 );
+    const bool isDynamic = ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) != 0;
+
+    assert( vertexBufferByteSize > 0 );
+    assert( indexBufferByteSize > 0 );
+    assert( isDynamic || ( vertBuffer && vertBuffer->GetSize() == vertexBufferByteSize ) );
+    assert( isDynamic || ( indexBuffer && indexBuffer->GetSize() == indexBufferByteSize ) );
+    assert( isDynamic || ( transformsBuffer && transformsBuffer->GetSize() == TRANSFORM_BUFFER_SIZE ) );
     assert( geomInfoMgr );
 
     const VkMemoryPropertyFlags vertPreferred =
-        ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) ? 0u : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        isDynamic ? 0u : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
     stagingVertBuffer.Init( allocator,
-                            vertBuffer->GetSize(),
+                            vertexBufferByteSize,
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                            isDynamic
                                 ? "Dynamic Vertices data staging buffer"
                                 : "Static Vertices data staging buffer",
                             vertPreferred );
 
     stagingIndexBuffer.Init( allocator,
-                             indexBuffer->GetSize(),
+                             indexBufferByteSize,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                             isDynamic
                                  ? "Dynamic Index data staging buffer"
                                  : "Static Index data staging buffer" );
 
     stagingTransformsBuffer.Init( allocator,
-                                  transformsBuffer->GetSize(),
+                                  TRANSFORM_BUFFER_SIZE,
                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
+                                  isDynamic
                                       ? "Dynamic BLAS transforms staging buffer"
                                       : "Static BLAS transforms staging buffer" );
+
+    if( isDynamic )
+    {
+        vertexBufferBaseAddress     = stagingVertBuffer.GetAddress();
+        indexBufferBaseAddress      = stagingIndexBuffer.GetAddress();
+        transformsBufferBaseAddress = stagingTransformsBuffer.GetAddress();
+    }
 
     mappedVertexData    = static_cast< ShVertex* >( stagingVertBuffer.Map() );
     mappedIndexData     = static_cast< uint32_t* >( stagingIndexBuffer.Map() );
@@ -529,7 +619,7 @@ void VertexCollector::BuildAsGeometryDescriptor(
     trData.vertexFormat  = VK_FORMAT_R32G32B32_SFLOAT;
     trData.maxVertex     = info.vertexCount;
     trData.vertexData.deviceAddress =
-        vertexBufferBaseAddress + reservation.baseVertexIndex * sizeof( ShVertex ) + offsetof( ShVertex, position );
+        vertexBufferBaseAddress + reservation.baseVertexIndex * sizeof( ShVertex ) + offsetof( ShVertex, posX );
     trData.vertexStride = sizeof( ShVertex );
     trData.transformData.deviceAddress =
         transformsBufferBaseAddress + reservation.transformIndex * sizeof( VkTransformMatrixKHR );
@@ -623,7 +713,8 @@ bool VertexCollector::TryReserveDynamicGeometry(
     uint32_t                           frameIndex,
     const QrGeometryUploadInfo&        info,
     const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-    DynamicGeometryReservation&        outReservation )
+    DynamicGeometryReservation&        outReservation,
+    const GeometryBounds*              precomputedWorldBounds )
 {
     using FT = VertexCollectorFilterTypeFlagBits;
     const VertexCollectorFilterTypeFlags geomFlags =
@@ -655,6 +746,18 @@ bool VertexCollector::TryReserveDynamicGeometry(
 
     CommitPreparedGeometrySlice( slice );
     outReservation = slice.reservation;
+
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( geomFlags );
+    if( precomputedWorldBounds != nullptr && precomputedWorldBounds->valid &&
+        flagsId < MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        auto& boundsVec = staticGeomBoundsByFilterId[ flagsId ];
+        if( boundsVec.size() <= localIndex )
+        {
+            boundsVec.resize( static_cast< size_t >( localIndex ) + 1u );
+        }
+        boundsVec[ localIndex ] = *precomputedWorldBounds;
+    }
 
     if( precomputedBounds != nullptr && precomputedBounds->valid &&
         ShouldTrackLocalBounds( geomFlags ) && info.vertexCount != 0u )
@@ -703,6 +806,8 @@ void VertexCollector::PopulateDynamicGeometry(
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    RecordFeatureMask( reservation.geomFlags, geomInfo.flags );
+    TrackIndexedGenNormalsRange( geomInfo );
 
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
 }
@@ -776,6 +881,7 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
     BuildAsGeometryDescriptor( geomFlags, info, res, geom, rangeInfo );
 
     const uint32_t localIndex = filter->ReserveSlot( geom, rangeInfo, slice.primitiveCount );
+    RecordStaticGeometryBounds( geomFlags, localIndex, info );
 
     ShGeometryInstance geomInfo = BuildGeometryInstance(
         info, geomFlags, materials,
@@ -788,6 +894,8 @@ uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                
     {
         hasSubsurfaceGeometries.store( true, std::memory_order_relaxed );
     }
+    RecordFeatureMask( geomFlags, geomInfo.flags );
+    TrackIndexedGenNormalsRange( geomInfo );
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
 
@@ -872,6 +980,77 @@ void VertexCollector::TrackStaticMaterialDependencies( uint32_t                 
     simpleIndexToTransformIndex[ simpleIndex ] = transformIndex;
 }
 
+uint32_t VertexCollector::ComputeGeometryFeatureMask(
+    VertexCollectorFilterTypeFlags filter,
+    uint32_t                       geomInstFlags ) noexcept
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    constexpr uint32_t kGlassFilter = static_cast< uint32_t >( FT::PT_GLASS );
+    constexpr uint32_t kAlphaTestedFilter = static_cast< uint32_t >( FT::PT_ALPHA_TESTED );
+    constexpr uint32_t kRefractFilter = static_cast< uint32_t >( FT::PT_REFRACT );
+    constexpr uint32_t kReflRefrGeomMask =
+        GEOM_INST_FLAG_REFLECT | GEOM_INST_FLAG_REFRACT | GEOM_INST_FLAG_PORTAL |
+        GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+        GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+    constexpr uint32_t kWaterAcidMask =
+        GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID;
+
+    uint32_t mask = 0u;
+    const bool isGlass =
+        ( geomInstFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS ) != 0u ||
+        ( filter & kGlassFilter ) == kGlassFilter;
+    if( isGlass )
+    {
+        mask |= SCENE_FEATURE_HAS_GLASS | SCENE_FEATURE_HAS_REFL_REFR;
+    }
+    if( ( filter & kAlphaTestedFilter ) == kAlphaTestedFilter && !isGlass )
+    {
+        mask |= SCENE_FEATURE_HAS_ALPHA_TESTED;
+    }
+    if( ( geomInstFlags & kReflRefrGeomMask ) != 0u || ( filter & kRefractFilter ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_REFL_REFR;
+    }
+    if( ( geomInstFlags & GEOM_INST_FLAG_SUBSURFACE ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_SUBSURFACE;
+    }
+    if( ( geomInstFlags & kWaterAcidMask ) != 0u )
+    {
+        mask |= SCENE_FEATURE_HAS_WATER_OR_ACID;
+    }
+    return mask;
+}
+
+void VertexCollector::RecordFeatureMask(
+    VertexCollectorFilterTypeFlags geomFlags,
+    uint32_t                       geomInstFlags ) noexcept
+{
+    const uint32_t bits = ComputeGeometryFeatureMask( geomFlags, geomInstFlags );
+    if( ( uploadedFeatureMask.load( std::memory_order_relaxed ) & bits ) != bits )
+    {
+        uploadedFeatureMask.fetch_or( bits, std::memory_order_relaxed );
+    }
+}
+
+void VertexCollector::TrackIndexedGenNormalsRange( const ShGeometryInstance& geomInfo ) noexcept
+{
+    if( ( geomInfo.flags & GEOM_INST_FLAG_GENERATE_NORMALS ) == 0u ||
+        geomInfo.baseIndexIndex == UINT32_MAX ||
+        geomInfo.vertexCount == 0u )
+    {
+        return;
+    }
+
+    const uint32_t endVertex = geomInfo.baseVertexIndex + geomInfo.vertexCount;
+    uint32_t       prevMax   = maxIndexedGenNormalsVertexEnd.load( std::memory_order_relaxed );
+    while( endVertex > prevMax &&
+           !maxIndexedGenNormalsVertexEnd.compare_exchange_weak(
+               prevMax, endVertex, std::memory_order_relaxed, std::memory_order_relaxed ) )
+    {
+    }
+}
+
 void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed)
 {
     assert( ( uint64_t( vertIndex ) + info.vertexCount ) * sizeof( ShVertex ) <= vertexBufferByteSize );
@@ -879,33 +1058,45 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
     ShVertex* const pDst = &mappedVertexData[ vertIndex ];
 
     static_assert( std::is_same_v< decltype( info.pVertices ), const QrVertex* > );
-    static_assert( sizeof( ShVertex )                   == sizeof( QrVertex ) );
-    static_assert( offsetof( ShVertex, position )       == offsetof( QrVertex, position ) );
-    static_assert( offsetof( ShVertex, normal )         == offsetof( QrVertex, normal ) );
-    static_assert( offsetof( ShVertex, texCoord )       == offsetof( QrVertex, texCoord ) );
-    static_assert( offsetof( ShVertex, texCoordLayer1 ) == offsetof( QrVertex, texCoordLayer1 ) );
-    static_assert( offsetof( ShVertex, texCoordLayer2 ) == offsetof( QrVertex, texCoordLayer2 ) );
-    static_assert( offsetof( ShVertex, packedColor )    == offsetof( QrVertex, packedColor ) );
+    static_assert( sizeof( ShVertex ) == 52 );
+    static_assert( offsetof( ShVertex, posX ) == 0 );
+    static_assert( offsetof( ShVertex, posY ) == 4 );
+    static_assert( offsetof( ShVertex, posZ ) == 8 );
+    static_assert( offsetof( ShVertex, packedNormal ) == 12 );
 
-    if( info.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT )
+    const bool transformUv = ( info.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT ) != 0u;
+    const bool smoothWater = !waterNormalsPreSmoothed && ShouldSmoothWaterGeometry( info );
+
+    if( smoothWater )
+    {
+        thread_local std::vector< WaterVec3 > s_normals;
+        ComputeWaterSmoothNormals( info, s_normals );
+        for( uint32_t i = 0; i < info.vertexCount; i++ )
+        {
+            ShVertex v     = PackQrVertexToShVertex( info.pVertices[ i ] );
+            v.packedNormal = PackOctNormalSnorm16( s_normals[ i ].x, s_normals[ i ].y, s_normals[ i ].z );
+            if( transformUv )
+            {
+                ApplyShVertexTexCoordTransform( v, info.texCoordScale, info.texCoordOffset );
+            }
+            pDst[ i ] = v;
+        }
+    }
+    else if( transformUv )
     {
         for( uint32_t i = 0; i < info.vertexCount; i++ )
         {
-            ShVertex v;
-            memcpy( &v, &info.pVertices[ i ], sizeof( ShVertex ) );
-            v.texCoord[0] = v.texCoord[0] * info.texCoordScale[0] + info.texCoordOffset[0];
-            v.texCoord[1] = v.texCoord[1] * info.texCoordScale[1] + info.texCoordOffset[1];
+            ShVertex v = PackQrVertexToShVertex( info.pVertices[ i ] );
+            ApplyShVertexTexCoordTransform( v, info.texCoordScale, info.texCoordOffset );
             pDst[ i ] = v;
         }
     }
     else
     {
-        memcpy( pDst, info.pVertices, info.vertexCount * sizeof( ShVertex ) );
-    }
-
-    if( !waterNormalsPreSmoothed && ShouldSmoothWaterGeometry( info ) )
-    {
-        ApplyWaterSmoothNormalsToStaging( info, pDst );
+        for( uint32_t i = 0; i < info.vertexCount; i++ )
+        {
+            pDst[ i ] = PackQrVertexToShVertex( info.pVertices[ i ] );
+        }
     }
 }
 
@@ -927,6 +1118,27 @@ void VertexCollector::RecordLocalBounds( VertexCollectorFilterTypeFlags geomFlag
     }
 }
 
+void VertexCollector::RecordStaticGeometryBounds( VertexCollectorFilterTypeFlags geomFlags,
+                                                  uint32_t                       localIndex,
+                                                  const QrGeometryUploadInfo&    info )
+{
+    if( ( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_NON_MOVABLE ) == 0u )
+    {
+        return;
+    }
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( geomFlags );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        return;
+    }
+    auto& boundsVec = staticGeomBoundsByFilterId[ flagsId ];
+    if( boundsVec.size() <= localIndex )
+    {
+        boundsVec.resize( static_cast< size_t >( localIndex ) + 1u );
+    }
+    boundsVec[ localIndex ] = ComputeStaticGeometryBounds( info );
+}
+
 void VertexCollector::EndCollecting()
 {
 }
@@ -938,10 +1150,16 @@ void VertexCollector::Reset()
     curPrimitiveCount = 0;
     curTransformCount = 0;
     hasSubsurfaceGeometries.store( false, std::memory_order_relaxed );
+    uploadedFeatureMask.store( 0u, std::memory_order_relaxed );
+    maxIndexedGenNormalsVertexEnd.store( 0u, std::memory_order_relaxed );
 
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();
     localBounds.clear();
+    for( auto& boundsVec : staticGeomBoundsByFilterId )
+    {
+        boundsVec.clear();
+    }
     liquidWaveBuildResult = {};
     liquidWaveGeomSlots.clear();
     liquidWaveBaseToStride.clear();
@@ -961,7 +1179,7 @@ void VertexCollector::Reset()
 
 bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )
 {
-    if( curVertexCount == 0 )
+    if( vertBuffer == nullptr || curVertexCount == 0 )
     {
         return false;
     }
@@ -982,7 +1200,7 @@ bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )
 
 bool VertexCollector::CopyIndexDataFromStaging( VkCommandBuffer cmd )
 {
-    if( curIndexCount == 0 )
+    if( indexBuffer == nullptr || curIndexCount == 0 )
     {
         return false;
     }
@@ -1001,7 +1219,7 @@ bool VertexCollector::CopyIndexDataFromStaging( VkCommandBuffer cmd )
 
 bool VertexCollector::CopyTransformsFromStaging( VkCommandBuffer cmd )
 {
-    if( curTransformCount == 0 )
+    if( transformsBuffer == nullptr || curTransformCount == 0 )
     {
         return false;
     }
@@ -1152,11 +1370,21 @@ void VertexCollector::UpdateTexCoordRing( uint32_t                     dstVertIn
         anyLayerUpdated = true;
         for( uint32_t i = 0; i < texCoordsInfo.vertexCount; i++ )
         {
-            float* const pUv = layer == 0 ? pDst[ i ].texCoord
-                             : layer == 1 ? pDst[ i ].texCoordLayer1
-                                          : pDst[ i ].texCoordLayer2;
-            pUv[ 0 ]         = pSrc[ i * 2 + 0 ];
-            pUv[ 1 ]         = pSrc[ i * 2 + 1 ];
+            if( layer == 0 )
+            {
+                pDst[ i ].texCoordU = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordV = pSrc[ i * 2 + 1 ];
+            }
+            else if( layer == 1 )
+            {
+                pDst[ i ].texCoordLayer1U = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordLayer1V = pSrc[ i * 2 + 1 ];
+            }
+            else
+            {
+                pDst[ i ].texCoordLayer2U = pSrc[ i * 2 + 0 ];
+                pDst[ i ].texCoordLayer2V = pSrc[ i * 2 + 1 ];
+            }
         }
     }
 
@@ -1292,12 +1520,12 @@ void VertexCollector::OnMaterialChange( uint32_t materialIndex, const MaterialTe
 
 VkBuffer VertexCollector::GetVertexBuffer() const
 {
-    return vertBuffer->GetBuffer();
+    return vertBuffer != nullptr ? vertBuffer->GetBuffer() : VK_NULL_HANDLE;
 }
 
 VkBuffer VertexCollector::GetIndexBuffer() const
 {
-    return indexBuffer->GetBuffer();
+    return indexBuffer != nullptr ? indexBuffer->GetBuffer() : VK_NULL_HANDLE;
 }
 
 VkDeviceAddress VertexCollector::GetVertexBufferAddress() const
@@ -1350,7 +1578,7 @@ void VertexCollector::GetDrawInfosByFilterMask( VertexCollectorFilterTypeFlags f
         return;
     }
 
-    const VkDeviceAddress vertexBase     = vertBuffer->GetAddress() + offsetof( ShVertex, position );
+    const VkDeviceAddress vertexBase     = vertBuffer->GetAddress() + offsetof( ShVertex, posX );
     const VkDeviceAddress indexBase      = indexBuffer->GetAddress();
     const VkDeviceAddress transformsBase = transformsBuffer->GetAddress();
 
@@ -1431,6 +1659,144 @@ const std::vector< VkAccelerationStructureBuildRangeInfoKHR >& VertexCollector::
     return GetFilterByFlags( filter )->GetASBuildRangeInfos();
 }
 
+const std::vector< VertexCollector::GeometryBounds >& VertexCollector::GetGeometryBounds(
+    VertexCollectorFilterTypeFlags filter ) const
+{
+    static const std::vector< GeometryBounds > kEmptyBounds;
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( filter );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT )
+    {
+        return kEmptyBounds;
+    }
+    return staticGeomBoundsByFilterId[ flagsId ];
+}
+
+namespace
+{
+    struct StaticOpaqueTriSlice
+    {
+        uint32_t baseVertex = 0u;
+        uint32_t maxVertex = 0u;
+        uint32_t baseIndex = 0u;
+        uint32_t xfIndex = 0u;
+        uint32_t primCount = 0u;
+        bool indexed = false;
+    };
+
+    bool ValidateStaticOpaqueTriSlice( const VkAccelerationStructureGeometryTrianglesDataKHR& tr,
+                                       uint32_t primCount,
+                                       VkDeviceAddress vertexBaseAddr,
+                                       VkDeviceAddress indexBaseAddr,
+                                       VkDeviceAddress xfBaseAddr,
+                                       const uint32_t counts[3],
+                                       StaticOpaqueTriSlice& outSlice ) noexcept
+    {
+        const VkDeviceAddress vertAddr = vertexBaseAddr + offsetof( ShVertex, posX );
+        if( primCount == 0u || tr.vertexData.deviceAddress < vertAddr ||
+            tr.transformData.deviceAddress < xfBaseAddr )
+        {
+            return false;
+        }
+        const uint32_t baseVertex = static_cast< uint32_t >(
+            ( tr.vertexData.deviceAddress - vertAddr ) / sizeof( ShVertex ) );
+        const uint32_t xfIndex = static_cast< uint32_t >(
+            ( tr.transformData.deviceAddress - xfBaseAddr ) / sizeof( VkTransformMatrixKHR ) );
+        if( xfIndex >= counts[ 2 ] || baseVertex >= counts[ 0 ] ||
+            tr.maxVertex > counts[ 0 ] - baseVertex )
+        {
+            return false;
+        }
+        outSlice = { baseVertex, tr.maxVertex, 0u, xfIndex, primCount, tr.indexType == VK_INDEX_TYPE_UINT32 };
+        if( !outSlice.indexed )
+        {
+            return uint64_t( primCount ) * 3u <= tr.maxVertex;
+        }
+        if( tr.indexData.deviceAddress < indexBaseAddr )
+        {
+            return false;
+        }
+        outSlice.baseIndex = static_cast< uint32_t >(
+            ( tr.indexData.deviceAddress - indexBaseAddr ) / sizeof( uint32_t ) );
+        return outSlice.baseIndex < counts[ 1 ] &&
+               uint64_t( primCount ) * 3u <= counts[ 1 ] - outSlice.baseIndex;
+    }
+
+    void AppendStaticOpaqueTriSlice( const StaticOpaqueTriSlice& slice,
+                                     const ShVertex* verts,
+                                     const uint32_t* indices,
+                                     const float xf[3][4],
+                                     std::vector< std::array< float, 9 > >& outTris,
+                                     size_t maxTris )
+    {
+        for( uint32_t p = 0u; p < slice.primCount && outTris.size() < maxTris; p++ )
+        {
+            const uint32_t raw0 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 0u ] : ( p * 3u + 0u );
+            const uint32_t raw1 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 1u ] : ( p * 3u + 1u );
+            const uint32_t raw2 = slice.indexed ? indices[ slice.baseIndex + p * 3u + 2u ] : ( p * 3u + 2u );
+            if( raw0 >= slice.maxVertex || raw1 >= slice.maxVertex || raw2 >= slice.maxVertex )
+            {
+                continue;
+            }
+            const ShVertex& sv0 = verts[ slice.baseVertex + raw0 ];
+            const ShVertex& sv1 = verts[ slice.baseVertex + raw1 ];
+            const ShVertex& sv2 = verts[ slice.baseVertex + raw2 ];
+            const float lp0[ 3 ] = { sv0.posX, sv0.posY, sv0.posZ };
+            const float lp1[ 3 ] = { sv1.posX, sv1.posY, sv1.posZ };
+            const float lp2[ 3 ] = { sv2.posX, sv2.posY, sv2.posZ };
+            std::array< float, 9 > tri = {};
+            if( TransformPoint3x4( xf, lp0, &tri[ 0 ] ) &&
+                TransformPoint3x4( xf, lp1, &tri[ 3 ] ) &&
+                TransformPoint3x4( xf, lp2, &tri[ 6 ] ) )
+            {
+                outTris.push_back( tri );
+            }
+        }
+    }
+}
+
+void VertexCollector::CollectStaticOpaqueTriangles(
+    VertexCollectorFilterTypeFlags      filter,
+    uint32_t                            localGeomIndex,
+    std::vector< std::array< float, 9 > >& outTris,
+    size_t                              maxTris ) const
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    if( maxTris == 0u || outTris.size() >= maxTris ||
+        ( filter & FT::CF_STATIC_NON_MOVABLE ) == 0u ||
+        ( filter & FT::PT_OPAQUE ) == 0u ||
+        mappedVertexData == nullptr || mappedTransformData == nullptr )
+    {
+        return;
+    }
+
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID( filter );
+    if( flagsId >= MAX_TOP_LEVEL_INSTANCE_COUNT || filtersById[ flagsId ] == nullptr )
+    {
+        return;
+    }
+
+    const auto& geoms  = filtersById[ flagsId ]->GetASGeometries();
+    const auto& ranges = filtersById[ flagsId ]->GetASBuildRangeInfos();
+    if( localGeomIndex >= geoms.size() || localGeomIndex >= ranges.size() )
+    {
+        return;
+    }
+
+    const auto& tr = geoms[ localGeomIndex ].geometry.triangles;
+    const uint32_t counts[ 3 ] = { curVertexCount, curIndexCount, curTransformCount };
+    StaticOpaqueTriSlice slice = {};
+    if( !ValidateStaticOpaqueTriSlice( tr, ranges[ localGeomIndex ].primitiveCount,
+                                       vertexBufferBaseAddress, indexBufferBaseAddress,
+                                       transformsBufferBaseAddress, counts, slice ) ||
+        ( slice.indexed && mappedIndexData == nullptr ) )
+    {
+        return;
+    }
+
+    AppendStaticOpaqueTriSlice( slice, mappedVertexData, mappedIndexData,
+                                mappedTransformData[ slice.xfIndex ].matrix, outTris, maxTris );
+}
+
 bool VertexCollector::AreGeometriesEmpty( VertexCollectorFilterTypeFlags flags ) const
 {
     for( const auto& p : filters )
@@ -1460,7 +1826,7 @@ void VertexCollector::InsertVertexPreprocessFinishBarrier( VkCommandBuffer cmd )
     std::array< VkBufferMemoryBarrier, 2 > barriers     = {};
     uint32_t                               barrierCount = 0;
 
-    if( curVertexCount > 0 )
+    if( curVertexCount > 0 && vertBuffer != nullptr )
     {
         VkBufferMemoryBarrier& barrier = barriers[ barrierCount ];
         barrierCount++;
@@ -1477,7 +1843,7 @@ void VertexCollector::InsertVertexPreprocessFinishBarrier( VkCommandBuffer cmd )
         barrier.size   = curVertexCount * sizeof( ShVertex );
     }
 
-    if( curIndexCount > 0 )
+    if( curIndexCount > 0 && indexBuffer != nullptr )
     {
         VkBufferMemoryBarrier& barrier = barriers[ barrierCount ];
         barrierCount++;

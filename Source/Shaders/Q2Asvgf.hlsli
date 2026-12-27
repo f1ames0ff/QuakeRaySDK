@@ -360,28 +360,15 @@ float q2GetLFGradientNormalized(float l_curr, float l_prev)
     return saturate(abs(l_curr - l_prev) / l_max);
 }
 
-// Convert a checkerboarded pixel position (left/right fields) to flat-screen position
+// Linear screen-space identity helpers (split-field checkerboard layout removed).
 int2 q2CheckerToFlat(int2 pos, int width)
 {
-    const int half_width = width / 2;
-    const bool is_even_checkerboard = pos.x < half_width;
-
-    return int2(
-        is_even_checkerboard
-            ? (pos.x * 2) + (pos.y & 1)
-            : ((pos.x - half_width) * 2) + ((pos.y & 1) ^ 1),
-        pos.y);
+    return pos;
 }
 
-// Convert a flat-screen (regular) pixel position to checkerboarded (left/right fields)
 int2 q2FlatToChecker(int2 pos, int width)
 {
-    const int half_width = width / 2;
-    const bool is_even_checkerboard = (pos.x & 1) == (pos.y & 1);
-
-    return int2(
-        (pos.x / 2) + (is_even_checkerboard ? 0 : half_width),
-        pos.y);
+    return pos;
 }
 
 bool q2InGradBounds(const int2 p, const int width, const int height)

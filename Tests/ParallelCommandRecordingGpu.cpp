@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -60,6 +61,9 @@ constexpr uint32_t kHeight = 270u;
 constexpr uint32_t kBlueNoiseSize = 128u;
 constexpr uint32_t kBlueNoiseLayers = 128u;
 constexpr uint32_t kSuiteLanes = 4u;
+constexpr uint32_t kSuiteExtraAuxIndices[3] = { 12u, 13u, 14u };
+static_assert(qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists >= 16u,
+              "RhiFrameContext aux pool must hold Wave 2 and Post-Wave-2 lists");
 
 bool CheckQr(QrResult result, const char *what)
 {
@@ -478,7 +482,10 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
         }
     }
 
-    std::array<nvrhi::ICommandList *, kSuiteLanes + 1u> lists = {};
+    static_assert(kSuiteLanes == 4u, "extra command list offset assumes 4 suite lanes");
+    static_assert(kSuiteLanes + 3u < 8u, "lists buffer must hold lanes, extras, and main");
+    constexpr uint32_t kTotalSuiteLists = kSuiteLanes + 4u;
+    nvrhi::ICommandList *lists[8] = {};
     for (uint32_t i = 0u; i < kSuiteLanes; ++i)
     {
         void *mapped = device->mapBuffer(res.upload[i], nvrhi::CpuAccessMode::Write);
@@ -497,6 +504,18 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
         {
             return false;
         }
+    }
+
+    for (uint32_t e = 0u; e < 3u; ++e)
+    {
+        nvrhi::ICommandList *extraCmd = frameCtx.GetAuxGraphicsCommandList(slot, kSuiteExtraAuxIndices[e]);
+        if (extraCmd == nullptr)
+        {
+            return false;
+        }
+        extraCmd->open();
+        extraCmd->close();
+        lists[4u + e] = extraCmd;
     }
 
     auto makeTask = [&](uint32_t lane) {
@@ -538,14 +557,210 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
     {
         mainCmd->copyBuffer(res.readback, 0u, res.deviceBuf[0], 0u, 256u);
     }
-    lists.back() = mainCmd;
-    frameCtx.EndSlotBatch(slot, lists.data(), uint32_t(lists.size()));
+    lists[kTotalSuiteLists - 1u] = mainCmd;
+    frameCtx.EndSlotBatch(slot, lists, kTotalSuiteLists);
     return true;
+}
+
+bool VerifyDefaultWorkerCount(const qray::rhi::RhiCommandRecorder &recorder, uint32_t &outWorkerCount)
+{
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t workerCount = recorder.GetWorkerCount();
+    const uint32_t expectedWorkers = std::clamp(
+        hw > 2u ? hw - 2u : 1u, 1u, qray::rhi::RhiCommandRecorder::kMaxTasks - 1u);
+    std::printf("RhiCommandRecorder: hw=%u defaultWorkers=%u expected=%u kMaxTasks=%u\n",
+                hw, workerCount, expectedWorkers, qray::rhi::RhiCommandRecorder::kMaxTasks);
+    if (workerCount != expectedWorkers)
+    {
+        std::fprintf(stderr, "FAIL: default worker count %u != expected %u\n", workerCount, expectedWorkers);
+        return false;
+    }
+    if (hw >= 8u && workerCount <= 3u)
+    {
+        std::fprintf(stderr, "FAIL: expected worker count > 3 on %u-core CPU, got %u\n", hw, workerCount);
+        return false;
+    }
+    outWorkerCount = workerCount;
+    return true;
+}
+
+bool VerifyParallelForEdgeCases(qray::rhi::RhiCommandRecorder &recorder)
+{
+    uint32_t emptyCalls = 0u;
+    recorder.ParallelFor(0u, 16u, [&](uint32_t, uint32_t) { ++emptyCalls; });
+    if (emptyCalls != 0u)
+    {
+        std::fprintf(stderr, "FAIL: ParallelFor(0) invoked callback %u times\n", emptyCalls);
+        return false;
+    }
+
+    constexpr uint32_t kZeroGrainItems = 5u;
+    std::array<uint32_t, kZeroGrainItems> zeroGrainHits = {};
+    recorder.ParallelFor(kZeroGrainItems, 0u, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i)
+        {
+            zeroGrainHits[i]++;
+        }
+    });
+    for (uint32_t i = 0u; i < kZeroGrainItems; ++i)
+    {
+        if (zeroGrainHits[i] != 1u)
+        {
+            std::fprintf(stderr, "FAIL: ParallelFor(minGrain=0) item %u hit %u times\n", i, zeroGrainHits[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyParallelForFanOut(qray::rhi::RhiCommandRecorder &recorder, uint32_t workerCount)
+{
+    constexpr uint32_t kItemCount = 4099u;
+    constexpr uint32_t kGrain = 128u;
+    std::vector<uint32_t> hits(kItemCount, 0u);
+    std::atomic<uint32_t> shardCount{ 0u };
+    std::atomic<bool> sawWorkerThread{ false };
+    const std::thread::id mainId = std::this_thread::get_id();
+    recorder.ParallelFor(kItemCount, kGrain, [&](uint32_t begin, uint32_t end) {
+        shardCount.fetch_add(1u, std::memory_order_relaxed);
+        if (std::this_thread::get_id() != mainId)
+        {
+            sawWorkerThread.store(true, std::memory_order_relaxed);
+        }
+        for (uint32_t i = begin; i < end; ++i)
+        {
+            hits[i]++;
+        }
+    });
+    for (uint32_t i = 0u; i < kItemCount; ++i)
+    {
+        if (hits[i] != 1u)
+        {
+            std::fprintf(stderr, "FAIL: ParallelFor item %u hit %u times\n", i, hits[i]);
+            return false;
+        }
+    }
+    if (shardCount.load(std::memory_order_relaxed) < 2u ||
+        (workerCount >= 2u && !sawWorkerThread.load(std::memory_order_relaxed)))
+    {
+        std::fprintf(stderr, "FAIL: ParallelFor did not fan out across workers (shards=%u)\n",
+                     shardCount.load(std::memory_order_relaxed));
+        return false;
+    }
+    return true;
+}
+
+bool VerifyRecorderScalingAndParallelFor()
+{
+    ScopedEnvVar parallelEnv("QRAY_PARALLEL_CMD_RECORD", "1");
+    qray::rhi::RhiCommandRecorder defaultRecorder;
+    uint32_t workerCount = 0u;
+    if (!VerifyDefaultWorkerCount(defaultRecorder, workerCount) ||
+        !VerifyParallelForEdgeCases(defaultRecorder) ||
+        !VerifyParallelForFanOut(defaultRecorder, workerCount))
+    {
+        return false;
+    }
+
+    defaultRecorder.SetEnabled(false);
+    uint32_t singleHits = 0u;
+    defaultRecorder.ParallelFor(1024u, 64u, [&](uint32_t begin, uint32_t end) {
+        singleHits += (end - begin);
+    });
+    if (singleHits != 1024u)
+    {
+        std::fprintf(stderr, "FAIL: disabled ParallelFor covered %u items\n", singleHits);
+        return false;
+    }
+    return true;
+}
+
+bool VerifyAuxPoolSlots(qray::rhi::RhiFrameContext &frameCtx)
+{
+    for (uint32_t slot = 0u; slot < 2u; ++slot)
+    {
+        std::array<nvrhi::ICommandList *, qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists> seen = {};
+        for (uint32_t aux = 0u; aux < qray::rhi::RhiFrameContext::kMaxAuxGraphicsLists; ++aux)
+        {
+            nvrhi::ICommandList *cmd = frameCtx.GetAuxGraphicsCommandList(slot, aux);
+            if (cmd == nullptr)
+            {
+                std::fprintf(stderr, "FAIL: Suite A aux[%u][%u] null\n", slot, aux);
+                return false;
+            }
+            for (uint32_t prev = 0u; prev < aux; ++prev)
+            {
+                if (seen[prev] == cmd)
+                {
+                    std::fprintf(stderr, "FAIL: Suite A aux[%u][%u] aliases aux[%u]\n", slot, aux, prev);
+                    return false;
+                }
+            }
+            seen[aux] = cmd;
+        }
+    }
+    return true;
+}
+
+struct SuiteASubmitCounts
+{
+    uint64_t gfx = 0u;
+    uint64_t cmp = 0u;
+};
+
+bool RunSuiteARecorderFrames(nvrhi::IDevice *device,
+                             qray::rhi::RhiFrameContext &frameCtx,
+                             qray::rhi::RhiCommandRecorder &recorder,
+                             SuiteASubmitCounts &submits)
+{
+    SuiteAResources res;
+    bool ok = InitSuiteAResources(device, res);
+    uint64_t gfxBeforeParallel = 0u;
+    uint64_t cmpBeforeParallel = 0u;
+    for (uint32_t frame = 0u; ok && frame < 20u; ++frame)
+    {
+        const uint32_t slot = frame % 2u;
+        if (frame == 2u)
+        {
+            gfxBeforeParallel = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits();
+            cmpBeforeParallel = qray::rhi::RhiFrameContext::GetTotalComputeSubmits();
+        }
+        frameCtx.BeginSlot(slot);
+        if (frame < 2u)
+        {
+            RecordSuiteAWarmFrame(frameCtx.GetCommandList(slot), res);
+            frameCtx.EndSlot(slot);
+        }
+        else
+        {
+            ok = RecordSuiteAParallelFrame(device, frameCtx, recorder, res, frame, slot);
+        }
+    }
+    submits.gfx = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits() - gfxBeforeParallel;
+    submits.cmp = qray::rhi::RhiFrameContext::GetTotalComputeSubmits() - cmpBeforeParallel;
+    frameCtx.WaitForIdle();
+    recorder.Shutdown();
+
+    if (ok)
+    {
+        void *rb = device->mapBuffer(res.readback, nvrhi::CpuAccessMode::Read);
+        ok = (rb != nullptr) && (*static_cast<const uint32_t *>(rb) == 0x1000u + 19u * 16u);
+        if (rb != nullptr)
+        {
+            device->unmapBuffer(res.readback);
+        }
+    }
+    return ok;
 }
 
 bool RunSuiteAFrameContextAndRecorder()
 {
     std::printf("Running Suite A (RhiFrameContext + RhiCommandRecorder + Vulkan Validation)...\n");
+    if (!VerifyRecorderScalingAndParallelFor())
+    {
+        return false;
+    }
+
     VulkanTestContext ctx;
     if (ctx.context.GetDevice() == nullptr)
     {
@@ -564,38 +779,24 @@ bool RunSuiteAFrameContextAndRecorder()
     qray::rhi::RhiCommandRecorder recorder(3u);
     recorder.SetEnabled(true);
 
-    bool ok = true;
+    bool ok = VerifyAuxPoolSlots(frameCtx);
+    SuiteASubmitCounts submits;
+    if (ok)
     {
-        SuiteAResources res;
-        ok = InitSuiteAResources(device, res);
-        for (uint32_t frame = 0u; ok && frame < 20u; ++frame)
-        {
-            const uint32_t slot = frame % 2u;
-            frameCtx.BeginSlot(slot);
-            if (frame < 2u)
-            {
-                RecordSuiteAWarmFrame(frameCtx.GetCommandList(slot), res);
-                frameCtx.EndSlot(slot);
-            }
-            else
-            {
-                ok = RecordSuiteAParallelFrame(device, frameCtx, recorder, res, frame, slot);
-            }
-        }
-        frameCtx.WaitForIdle();
+        ok = RunSuiteARecorderFrames(device, frameCtx, recorder, submits);
+    }
+    else
+    {
         recorder.Shutdown();
-
-        if (ok)
-        {
-            void *rb = device->mapBuffer(res.readback, nvrhi::CpuAccessMode::Read);
-            ok = (rb != nullptr) && (*static_cast<const uint32_t *>(rb) == 0x1000u + 19u * 16u);
-            if (rb != nullptr)
-            {
-                device->unmapBuffer(res.readback);
-            }
-        }
     }
 
+    if (submits.gfx != 18u || submits.cmp != 0u)
+    {
+        std::fprintf(stderr, "FAIL: Suite A submit coalescing expected 18 gfx / 0 cmp, got %llu / %llu\n",
+                     static_cast<unsigned long long>(submits.gfx),
+                     static_cast<unsigned long long>(submits.cmp));
+        return false;
+    }
     if (ctx.errors.load() != 0u)
     {
         std::fprintf(stderr, "FAIL: Suite A had %u Vulkan validation errors\n", ctx.errors.load());
@@ -606,7 +807,7 @@ bool RunSuiteAFrameContextAndRecorder()
         std::fprintf(stderr, "FAIL: Suite A buffer/command recording check failed\n");
         return false;
     }
-    std::printf("PASS: Suite A (0 validation errors)\n");
+    std::printf("PASS: Suite A (18/18 coalesced submits, 0 validation errors)\n");
     return true;
 }
 
@@ -671,6 +872,11 @@ struct ScenarioCapture
     double avgSubmitMs = 0.0;
     double avgDrawWallMs = 0.0;
     double avgGpuMs = 0.0;
+    uint32_t steadyFrames = 0u;
+    uint64_t steadyGfxSubmits = 0u;
+    uint64_t steadyCmpSubmits = 0u;
+    uint64_t steadyBatchedFrames = 0u;
+    uint32_t firstParallelFrame = UINT32_MAX;
 };
 
 class ParitySceneRunner
@@ -876,51 +1082,125 @@ public:
         return s_validationErrors.load(std::memory_order_acquire) == 0u;
     }
 
-    bool RunScenario(const ScenarioConfig &cfg, uint32_t measureFrames, ScenarioCapture &out)
+    struct ScenarioLoopState
     {
-        uint32_t w = 0u, h = 0u, pitch = 0u;
-        uint64_t bufSize = 0u, requestId = 0u;
-        bool sized = false, requested = false;
-        const uint32_t warmupFrames = 14u;
-        const uint32_t totalFrames = (measureFrames > 0u) ? (warmupFrames + measureFrames) : (warmupFrames + 8u);
-
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint32_t pitch = 0u;
+        uint64_t bufSize = 0u;
+        uint64_t requestId = 0u;
+        bool sized = false;
+        bool requested = false;
+        uint32_t warmupFrames = 14u;
+        uint32_t measureFrames = 0u;
         double sums[4] = {};
         double sumWall = 0.0;
         uint32_t statSamples = 0u;
-        bool readbackDone = (measureFrames > 0u);
+        bool readbackDone = false;
+        uint64_t gfxStart = 0u;
+        uint64_t cmpStart = 0u;
+        uint64_t batchedStart = 0u;
+        uint32_t steadyFrames = 0u;
+        uint32_t lastFrame = 0u;
+    };
+
+    bool PrepareScenarioFrameReadback(uint32_t frame, ScenarioLoopState &st, ScenarioCapture &out)
+    {
+        if (frame == st.warmupFrames)
+        {
+            st.gfxStart = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits();
+            st.cmpStart = qray::rhi::RhiFrameContext::GetTotalComputeSubmits();
+            st.batchedStart = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        }
+        if (!BeginAndEnsureReadbackSize(st.sized, st.w, st.h, st.pitch, st.bufSize, out))
+        {
+            return false;
+        }
+        const bool needReadbackNow = (st.measureFrames == 0u) && !st.requested && (frame == st.warmupFrames);
+        if (needReadbackNow &&
+            !MaybeRequestScenarioReadback(st.w, st.h, st.pitch, st.bufSize, out, st.requestId, st.requested))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    bool DrawAndRecordScenarioFrame(const ScenarioConfig &cfg,
+                                    uint32_t frame,
+                                    ScenarioLoopState &st,
+                                    ScenarioCapture &out)
+    {
+        const uint64_t batchedBefore = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        const uint32_t motionStep = cfg.movingCamera ? frame : 0u;
+        if (!UploadDynamicBoxes(motionStep) ||
+            !DrawSingleFrame(cfg, motionStep, st.w, st.h, st.sumWall, frame >= st.warmupFrames, 0.0f))
+        {
+            return false;
+        }
+        if (out.firstParallelFrame == UINT32_MAX &&
+            qray::rhi::RhiFrameContext::GetTotalBatchedFrames() > batchedBefore)
+        {
+            out.firstParallelFrame = frame;
+        }
+        if (frame >= st.warmupFrames)
+        {
+            AccumulateScenarioStats(st.sums[0], st.sums[1], st.sums[2], st.sums[3], st.statSamples);
+            st.steadyFrames++;
+        }
+        return PollScenarioReadbackDone(st.requestId, st.requested, st.readbackDone);
+    }
+
+    bool StepScenarioFrame(const ScenarioConfig &cfg,
+                           uint32_t frame,
+                           ScenarioLoopState &st,
+                           ScenarioCapture &out)
+    {
+        st.lastFrame = frame;
+        return PrepareScenarioFrameReadback(frame, st, out) &&
+               DrawAndRecordScenarioFrame(cfg, frame, st, out);
+    }
+
+    static bool IsScenarioEarlyStop(const ScenarioLoopState &st)
+    {
+        return st.measureFrames == 0u && st.readbackDone && st.steadyFrames >= 4u;
+    }
+
+    bool RunScenario(const ScenarioConfig &cfg, uint32_t measureFrames, ScenarioCapture &out)
+    {
+        ScenarioLoopState st;
+        st.measureFrames = measureFrames;
+        st.readbackDone = (measureFrames > 0u);
+        const uint32_t totalFrames =
+            (measureFrames > 0u) ? (st.warmupFrames + measureFrames) : (st.warmupFrames + 8u);
 
         for (uint32_t frame = 0u; frame < totalFrames; ++frame)
         {
-            if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out))
+            if (!StepScenarioFrame(cfg, frame, st, out))
             {
                 return false;
             }
-            const bool needReadbackNow = (measureFrames == 0u) && !requested && (frame == warmupFrames);
-            if (needReadbackNow && !MaybeRequestScenarioReadback(w, h, pitch, bufSize, out, requestId, requested))
-            {
-                return false;
-            }
-
-            const uint32_t motionStep = cfg.movingCamera ? frame : 0u;
-            if (!UploadDynamicBoxes(motionStep) || !DrawSingleFrame(cfg, motionStep, w, h, sumWall, frame >= warmupFrames))
-            {
-                return false;
-            }
-            if (frame >= warmupFrames)
-            {
-                AccumulateScenarioStats(sums[0], sums[1], sums[2], sums[3], statSamples);
-            }
-            if (!PollScenarioReadbackDone(requestId, requested, readbackDone))
-            {
-                return false;
-            }
-            if (measureFrames == 0u && readbackDone)
+            if (IsScenarioEarlyStop(st))
             {
                 break;
             }
         }
 
-        return FinalizeScenarioCapture(cfg.name, readbackDone, statSamples, sums, sumWall, out);
+        if (st.steadyFrames > 0u)
+        {
+            out.steadyFrames = st.steadyFrames;
+            out.steadyGfxSubmits = qray::rhi::RhiFrameContext::GetTotalGraphicsSubmits() - st.gfxStart;
+            out.steadyCmpSubmits = qray::rhi::RhiFrameContext::GetTotalComputeSubmits() - st.cmpStart;
+            out.steadyBatchedFrames = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - st.batchedStart;
+        }
+        if (!FinalizeScenarioCapture(cfg.name, st.readbackDone, st.statSamples, st.sums, st.sumWall, out))
+        {
+            return false;
+        }
+        if (m_parallelEnabled && measureFrames == 0u)
+        {
+            return VerifyCameraCutResumesImmediately(cfg, st.lastFrame, out);
+        }
+        return true;
     }
 
     uint32_t GetValidationErrors() const { return s_validationErrors.load(std::memory_order_acquire); }
@@ -1196,11 +1476,55 @@ private:
         p.illum.asyncComputeEnabled = cfg.asyncCompute ? 1u : 0u;
     }
 
+    bool VerifyCameraCutResumesImmediately(const ScenarioConfig &cfg,
+                                           uint32_t lastFrame,
+                                           ScenarioCapture &out)
+    {
+        bool sized = true;
+        uint32_t w = out.width;
+        uint32_t h = out.height;
+        uint32_t pitch = out.rowPitch;
+        uint64_t bufSize = uint64_t(out.pixels.size());
+        double ignoredWall = 0.0;
+        const uint32_t cutStep = cfg.movingCamera ? (lastFrame + 1u) : 0u;
+        const uint64_t beforeCut = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out) ||
+            !UploadDynamicBoxes(cutStep) ||
+            !DrawSingleFrame(cfg, cutStep, w, h, ignoredWall, false, -3.0f))
+        {
+            return false;
+        }
+        const uint64_t cutDelta = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - beforeCut;
+        if (cutDelta != 0u)
+        {
+            std::fprintf(stderr, "FAIL [%s]: camera-cut resetHistory frame expected serial, got %llu batched\n",
+                         cfg.name, static_cast<unsigned long long>(cutDelta));
+            return false;
+        }
+
+        const uint32_t nextStep = cfg.movingCamera ? (lastFrame + 2u) : 0u;
+        const uint64_t beforeNext = qray::rhi::RhiFrameContext::GetTotalBatchedFrames();
+        if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out) ||
+            !UploadDynamicBoxes(nextStep) ||
+            !DrawSingleFrame(cfg, nextStep, w, h, ignoredWall, false, -3.0f))
+        {
+            return false;
+        }
+        const uint64_t nextDelta = qray::rhi::RhiFrameContext::GetTotalBatchedFrames() - beforeNext;
+        if (nextDelta != 1u)
+        {
+            std::fprintf(stderr, "FAIL [%s]: frame after camera-cut did not resume parallel immediately (%llu batched)\n",
+                         cfg.name, static_cast<unsigned long long>(nextDelta));
+            return false;
+        }
+        return s_validationErrors.load(std::memory_order_acquire) == 0u;
+    }
+
     bool DrawSingleFrame(const ScenarioConfig &cfg, uint32_t motionStep, uint32_t w, uint32_t h,
-                         double &sumWallMs, bool accumulateWall)
+                         double &sumWallMs, bool accumulateWall, float cameraCutOffsetX)
     {
         const float t = float(motionStep) * 0.08f;
-        const float eye[3] = { -1.8f + t * 0.6f, -0.8f + std::sin(t) * 0.3f, 2.0f };
+        const float eye[3] = { -1.8f + t * 0.6f + cameraCutOffsetX, -0.8f + std::sin(t) * 0.3f, 2.0f };
         const float target[3] = { 5.0f, 0.2f + std::sin(t * 0.7f) * 0.4f, 1.1f };
         float view[16] = {};
         LookAtRhZUp(eye, target, view);
@@ -1248,7 +1572,18 @@ private:
     static inline bool s_printAllLogs = true;
 };
 
-bool VerifyImageParity(const char *name, const ScenarioCapture &single, const ScenarioCapture &parallel)
+struct ImageDiffMetrics
+{
+    double   mae = 0.0;
+    double   meanA = 0.0;
+    double   meanB = 0.0;
+    double   relMeanDiff = 0.0;
+    uint32_t maxDiff = 0u;
+};
+
+bool ValidateParityExtents(const char *name,
+                           const ScenarioCapture &single,
+                           const ScenarioCapture &parallel)
 {
     if (single.width != parallel.width || single.height != parallel.height ||
         single.pixels.size() != parallel.pixels.size() || single.pixels.empty())
@@ -1256,7 +1591,12 @@ bool VerifyImageParity(const char *name, const ScenarioCapture &single, const Sc
         std::fprintf(stderr, "FAIL [%s]: extent/size mismatch\n", name);
         return false;
     }
+    return true;
+}
 
+ImageDiffMetrics ComputeImageDiffMetrics(const ScenarioCapture &single,
+                                         const ScenarioCapture &parallel)
+{
     uint64_t diffSum = 0u;
     uint64_t sumA = 0u;
     uint64_t sumB = 0u;
@@ -1283,26 +1623,122 @@ bool VerifyImageParity(const char *name, const ScenarioCapture &single, const Sc
     }
 
     const double channels = double(pixelCount) * 3.0;
-    const double mae = double(diffSum) / channels;
-    const double meanA = double(sumA) / channels;
-    const double meanB = double(sumB) / channels;
-    const double relMeanDiff = (meanA > 1e-6) ? (std::fabs(meanA - meanB) / meanA) : std::fabs(meanA - meanB);
+    ImageDiffMetrics m;
+    m.mae = double(diffSum) / channels;
+    m.meanA = double(sumA) / channels;
+    m.meanB = double(sumB) / channels;
+    m.relMeanDiff = (m.meanA > 1e-6) ? (std::fabs(m.meanA - m.meanB) / m.meanA) : std::fabs(m.meanA - m.meanB);
+    m.maxDiff = maxDiff;
+    return m;
+}
 
-    std::printf("Parity [%s]: MAE=%.4f/255 maxDiff=%u meanA=%.2f meanB=%.2f relDiff=%.4f%%\n",
-                name, mae, maxDiff, meanA, meanB, relMeanDiff * 100.0);
-
-    if (meanA < 5.0 || meanB < 5.0)
+bool VerifyImageParity(const char *name,
+                       const ScenarioCapture &single,
+                       const ScenarioCapture &parallel,
+                       bool requireBitExact)
+{
+    if (!ValidateParityExtents(name, single, parallel))
     {
-        std::fprintf(stderr, "FAIL [%s]: dark/blank frame detected (meanA=%.2f meanB=%.2f)\n", name, meanA, meanB);
         return false;
     }
-    if (mae >= 1.5 || relMeanDiff >= 0.01)
+
+    const ImageDiffMetrics m = ComputeImageDiffMetrics(single, parallel);
+    const bool bitExact = (m.mae == 0.0 && m.maxDiff == 0u);
+    std::printf("Parity [%s]: MAE=%.4f/255 maxDiff=%u meanA=%.2f meanB=%.2f relDiff=%.4f%%%s\n",
+                name, m.mae, m.maxDiff, m.meanA, m.meanB, m.relMeanDiff * 100.0,
+                bitExact ? " [BIT-EXACT]" : "");
+
+    if (m.meanA < 5.0 || m.meanB < 5.0)
+    {
+        std::fprintf(stderr, "FAIL [%s]: dark/blank frame detected (meanA=%.2f meanB=%.2f)\n", name, m.meanA, m.meanB);
+        return false;
+    }
+    if (requireBitExact && !bitExact)
+    {
+        std::fprintf(stderr, "FAIL [%s]: expected bit-exact parity (MAE=0.0000, maxDiff=0), got MAE=%.4f maxDiff=%u\n",
+                     name, m.mae, m.maxDiff);
+        return false;
+    }
+    if (m.mae >= 1.5 || m.relMeanDiff >= 0.01)
     {
         std::fprintf(stderr, "FAIL [%s]: MAE=%.4f (limit 1.5) relDiff=%.4f%% (limit 1%%)\n",
-                     name, mae, relMeanDiff * 100.0);
+                     name, m.mae, m.relMeanDiff * 100.0);
         return false;
     }
     return true;
+}
+
+bool VerifyParallelSubmitBudget(const ScenarioConfig &cfg, const ScenarioCapture &capParallel)
+{
+    std::printf("Parallel [%s]: firstParallelFrame=%u steadyBatched=%llu/%u\n",
+                cfg.name, capParallel.firstParallelFrame,
+                static_cast<unsigned long long>(capParallel.steadyBatchedFrames),
+                capParallel.steadyFrames);
+    if (capParallel.firstParallelFrame != 2u ||
+        capParallel.steadyBatchedFrames != capParallel.steadyFrames)
+    {
+        std::fprintf(stderr,
+                     "FAIL [%s]: expected immediate parallel recording (first=2, steady=%u/%u), got first=%u steady=%llu/%u\n",
+                     cfg.name, capParallel.steadyFrames, capParallel.steadyFrames,
+                     capParallel.firstParallelFrame,
+                     static_cast<unsigned long long>(capParallel.steadyBatchedFrames),
+                     capParallel.steadyFrames);
+        return false;
+    }
+
+    const uint64_t maxGfxPerFrame = cfg.asyncCompute ? 3u : 2u;
+    const uint64_t maxCmpPerFrame = cfg.asyncCompute ? 1u : 0u;
+    const double gfxPerFrame = (capParallel.steadyFrames > 0u)
+        ? double(capParallel.steadyGfxSubmits) / double(capParallel.steadyFrames)
+        : 0.0;
+    const double cmpPerFrame = (capParallel.steadyFrames > 0u)
+        ? double(capParallel.steadyCmpSubmits) / double(capParallel.steadyFrames)
+        : 0.0;
+    std::printf("Submits [%s]: parallel %.2f gfx/f, %.2f cmp/f (over %u frames)\n",
+                cfg.name, gfxPerFrame, cmpPerFrame, capParallel.steadyFrames);
+    if (capParallel.steadyFrames == 0u ||
+        capParallel.steadyGfxSubmits > uint64_t(capParallel.steadyFrames) * maxGfxPerFrame ||
+        capParallel.steadyCmpSubmits > uint64_t(capParallel.steadyFrames) * maxCmpPerFrame)
+    {
+        std::fprintf(stderr, "FAIL [%s]: submit count exceeded limit (%llu gfx / %llu cmp over %u frames; max %llu gfx/f, %llu cmp/f)\n",
+                     cfg.name,
+                     static_cast<unsigned long long>(capParallel.steadyGfxSubmits),
+                     static_cast<unsigned long long>(capParallel.steadyCmpSubmits),
+                     capParallel.steadyFrames,
+                     static_cast<unsigned long long>(maxGfxPerFrame),
+                     static_cast<unsigned long long>(maxCmpPerFrame));
+        return false;
+    }
+    return true;
+}
+
+bool RunParityScenarioPair(const std::string &shaderDir,
+                           const char *validationConfigPath,
+                           const ScenarioConfig &cfg)
+{
+    ScenarioCapture capSingle;
+    ScenarioCapture capParallel;
+    {
+        ParitySceneRunner singleRunner(shaderDir, false, validationConfigPath);
+        if (!singleRunner.Init() || !singleRunner.RunScenario(cfg, 0u, capSingle))
+        {
+            std::fprintf(stderr, "FAIL: single-list run failed in %s\n", cfg.name);
+            return false;
+        }
+    }
+    {
+        ParitySceneRunner parallelRunner(shaderDir, true, validationConfigPath);
+        if (!parallelRunner.Init() || !parallelRunner.RunScenario(cfg, 0u, capParallel))
+        {
+            std::fprintf(stderr, "FAIL: parallel run failed in %s\n", cfg.name);
+            return false;
+        }
+    }
+    if (!VerifyImageParity(cfg.name, capSingle, capParallel, !cfg.asyncCompute))
+    {
+        return false;
+    }
+    return VerifyParallelSubmitBudget(cfg, capParallel);
 }
 
 bool RunParitySuite(const std::string &shaderDir, const char *validationConfigPath)
@@ -1318,25 +1754,7 @@ bool RunParitySuite(const std::string &shaderDir, const char *validationConfigPa
 
     for (const ScenarioConfig &cfg : scenarios)
     {
-        ScenarioCapture capSingle;
-        ScenarioCapture capParallel;
-        {
-            ParitySceneRunner singleRunner(shaderDir, false, validationConfigPath);
-            if (!singleRunner.Init() || !singleRunner.RunScenario(cfg, 0u, capSingle))
-            {
-                std::fprintf(stderr, "FAIL: single-list run failed in %s\n", cfg.name);
-                return false;
-            }
-        }
-        {
-            ParitySceneRunner parallelRunner(shaderDir, true, validationConfigPath);
-            if (!parallelRunner.Init() || !parallelRunner.RunScenario(cfg, 0u, capParallel))
-            {
-                std::fprintf(stderr, "FAIL: parallel run failed in %s\n", cfg.name);
-                return false;
-            }
-        }
-        if (!VerifyImageParity(cfg.name, capSingle, capParallel))
+        if (!RunParityScenarioPair(shaderDir, validationConfigPath, cfg))
         {
             return false;
         }

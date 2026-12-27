@@ -1613,20 +1613,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     if (inBounds && poolCount != 0u && params.axisXAndIntensity.w > 1e-4)
     {
         const uint halfSep = params.halfAndSepSize.z;
-        const uint sep = params.halfAndSepSize.w;
         const uint fullW = params.countsAndSize.y;
         const uint fullH = params.countsAndSize.z;
 
         const bool isOddField = (halfPix.x >= halfSep);
         const uint fieldHx = isOddField ? (halfPix.x - halfSep) : halfPix.x;
+        const uint xOffset = isOddField ? 1u : 0u;
         myFieldHx = fieldHx;
-        const uint fieldStart = isOddField ? sep : 0u;
-        const uint fieldEnd = isOddField ? fullW : sep;
-        if (fieldEnd > fieldStart && fullH != 0u)
+        if (fullW > 0u && fullH > 0u && halfSep > 0u)
         {
+            const uint lastParityX = (fullW > xOffset) ? (fullW - 1u - (((fullW - 1u) ^ xOffset) & 1u)) : 0u;
+            const uint lastEvenY = (fullH - 1u) & ~1u;
             ipos = int2(
-                int(min(fieldStart + fieldHx * 2u, fieldEnd - 1u)),
-                int(min(halfPix.y * 2u, fullH - 1u)));
+                int(min(fieldHx * 4u + xOffset, lastParityX)),
+                int(min(halfPix.y * 2u, lastEvenY)));
             if (g_causticsIsSky.Load(int3(ipos, 0)).r == 0u)
             {
                 const float4 surfPosEnc = g_causticsSurfacePosition.Load(int3(ipos, 0));

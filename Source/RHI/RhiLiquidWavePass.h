@@ -123,7 +123,10 @@ public:
         float simTime = 0.0f;
         nvrhi::IBuffer *pStaticVertexDataBuffer = nullptr;
         uint32_t activeRing = 0u;
+        bool hasActiveGpuParticleImpulses = true;
     };
+
+    static constexpr uint32_t kActiveWaveFramesOnImpulse = 240u;
 
     RhiLiquidWavePass();
     ~RhiLiquidWavePass();
@@ -135,12 +138,16 @@ public:
 
     bool Create(const CreateInfo &info);
     bool IsCreated() const { return created; }
+    bool AreFullResourcesAllocated() const { return fullResourcesAllocated; }
+    bool IsReadyForParallel(bool hasPools) const { return created && (!hasPools || fullResourcesAllocated); }
+    void SetOnResourcesAllocated(std::function<void()> callback);
     void RequestClear();
 
     void Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
     void ConsumeAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
     void ConsumeHostAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents);
     void ReleaseTargets();
+    bool DidUpdateLastFrame() const { return updatedLastFrame; }
 
     uint32_t GetActiveAtlasIndex() const { return pingPongIndex; }
     nvrhi::IBuffer *GetCountersBuffer() const { return countersBuffer.Get(); }
@@ -154,10 +161,15 @@ public:
 private:
     bool LoadShaders();
     bool CreateLayouts();
+    bool CreatePlaceholderResources();
+    bool CreatePlaceholderBuffers();
+    bool CreatePlaceholderPerFrameResources();
     bool CreateResources();
+    bool EnsureFullResourcesAllocated();
     bool CreatePerFrameResources();
     bool CreatePipelines();
     bool CreateStaticBindingSets();
+    void RecordPlaceholderInit(nvrhi::ICommandList *pCommandList);
     void RecordClearState(nvrhi::ICommandList *pCommandList);
     bool UploadStaticMeshDataIfChanged(nvrhi::ICommandList *pCommandList,
                                        uint32_t staticGeneration,
@@ -171,18 +183,32 @@ private:
                                     uint32_t slot,
                                     const UpdateInputs &inputs,
                                     const AllocSimParams &ap);
+    bool EnsureReadyForUpdate(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs);
+    bool PrepareWaveImpulsesForUpdate(nvrhi::ICommandList *pCommandList,
+                                      const UpdateInputs &inputs,
+                                      bool clearedOrRebuilt,
+                                      uint32_t &outCpuImpulseCount);
+    AllocSimParams BuildWaveAllocSimParams(const UpdateInputs &inputs, uint32_t cpuImpulseCount);
+    void DispatchWaveStep(nvrhi::ICommandList *pCommandList,
+                          const UpdateInputs &inputs,
+                          uint32_t cpuImpulseCount);
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;
     std::string shaderFolderPath;
     PrintFunction print;
+    std::function<void()> onResourcesAllocated;
     bool created = false;
+    bool fullResourcesAllocated = false;
+    bool placeholderNeedGpuInit = true;
     bool needGpuInit = true;
     bool pendingClear = false;
     uint32_t pingPongIndex = 0u;
     uint32_t simStepSeq = 0u;
     uint32_t lastUploadedStaticGeneration = 0u;
     uint32_t uploadedRestVertexCount = 0u;
+    uint32_t activeWaveFramesRemaining = 0u;
+    bool updatedLastFrame = false;
     LiquidWakeCameraState cameraState = {};
 
     std::vector<QrLiquidWaveImpulseInfo> mergedImpulsesScratch;

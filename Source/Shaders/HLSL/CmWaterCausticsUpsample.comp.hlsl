@@ -36,9 +36,9 @@ void causticsAccumBilateralTap(const int hx,
                                const int hy,
                                const float spatialWeight,
                                const uint halfFieldOrigin,
-                               const uint fieldStart,
-                               const uint fieldEnd,
-                               const uint fullH,
+                               const uint xOffset,
+                               const uint lastParityX,
+                               const uint lastEvenY,
                                const float3 centerPos,
                                const float3 centerNormal,
                                const float invSigmaPlane,
@@ -57,8 +57,8 @@ void causticsAccumBilateralTap(const int hx,
     }
 
     const int2 tapFull = int2(
-        int(min(fieldStart + uint(hx) * 2u, fieldEnd - 1u)),
-        int(min(uint(hy) * 2u, fullH - 1u)));
+        int(min(uint(hx) * 4u + xOffset, lastParityX)),
+        int(min(uint(hy) * 2u, lastEvenY)));
 
     if (g_causticsIsSky.Load(int3(tapFull, 0)).r != 0u)
     {
@@ -109,18 +109,11 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     const uint halfSep = params.halfAndSepSize.z;
     const uint sep = params.halfAndSepSize.w;
 
-    const bool isOddField = (groupID.z != 0u);
-    const uint fieldStart = isOddField ? sep : 0u;
-    const uint fieldEnd = isOddField ? fullW : sep;
-    const uint fieldW = (fieldEnd > fieldStart) ? (fieldEnd - fieldStart) : 0u;
-    const uint halfFieldOrigin = isOddField ? halfSep : 0u;
-
     const uint originGx = g_causticsBboxState[0];
     const uint originGy = g_causticsBboxState[1];
-    const uint fieldFx0 = (originGx + groupID.x) * 8u;
+    const uint gx0 = (originGx + groupID.x) * 8u;
     const uint gy0 = (originGy + groupID.y) * 8u;
-    const uint fieldFx = fieldFx0 + groupThreadID.x;
-    const uint2 fullPix = uint2(fieldStart + fieldFx, gy0 + groupThreadID.y);
+    const uint2 fullPix = uint2(gx0 + groupThreadID.x, gy0 + groupThreadID.y);
 
     const bool activeConfig = (params.countsAndSize.x != 0u && params.axisXAndIntensity.w > 1e-4 &&
                                halfSep != 0u && halfH != 0u && fullW != 0u && fullH != 0u);
@@ -128,30 +121,33 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     if (groupIndex == 0u)
     {
         uint tileActive = 0u;
-        const uint fieldHalfCount = (fieldW + 1u) / 2u;
-        if (activeConfig && fieldFx0 < fieldW && gy0 < fullH && fieldHalfCount > 0u)
+        if (activeConfig && gx0 < fullW && gy0 < fullH)
         {
-            const uint fieldFx1 = min(fieldFx0 + 7u, fieldW - 1u);
+            const uint gx1 = min(gx0 + 7u, fullW - 1u);
             const uint gy1 = min(gy0 + 7u, fullH - 1u);
-            const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
+            const int maxHx = int(halfSep) - 1;
             const int maxHy = int(halfH) - 1;
             const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
             const int radius = 2 * tapStep;
             const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
             const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
-            const int cx0 = clamp(int(round(float(fieldFx0) * 0.5)), 0, maxHx);
-            const int cx1 = clamp(int(round(float(fieldFx1) * 0.5)), 0, maxHx);
+            const int cx0 = clamp(int(round(float(gx0) * 0.25)) - 1, 0, maxHx);
+            const int cx1 = clamp(int(round(float(gx1) * 0.25)), 0, maxHx);
             const int cy0 = clamp(int(round(float(gy0) * 0.5)), 0, maxHy);
             const int cy1 = clamp(int(round(float(gy1) * 0.5)), 0, maxHy);
-            const int tx0 = clamp((int(halfFieldOrigin) + max(0, cx0 - radius)) >> 3, 0, tileMaxX);
-            const int tx1 = clamp((int(halfFieldOrigin) + min(maxHx, cx1 + radius)) >> 3, 0, tileMaxX);
             const int ty0 = clamp(max(0, cy0 - radius) >> 3, 0, tileMaxY);
             const int ty1 = clamp(min(maxHy, cy1 + radius) >> 3, 0, tileMaxY);
-            for (int ty = ty0; ty <= ty1; ty++)
+            for (int p = 0; p < 2; p++)
             {
-                for (int tx = tx0; tx <= tx1; tx++)
+                const int hOrg = (p != 0) ? int(halfSep) : 0;
+                const int tx0 = clamp((hOrg + max(0, cx0 - radius)) >> 3, 0, tileMaxX);
+                const int tx1 = clamp((hOrg + min(maxHx, cx1 + radius)) >> 3, 0, tileMaxX);
+                for (int ty = ty0; ty <= ty1; ty++)
                 {
-                    tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
+                    for (int tx = tx0; tx <= tx1; tx++)
+                    {
+                        tileActive |= g_causticsTileMask.Load(int3(tx, ty, 0));
+                    }
                 }
             }
         }
@@ -159,7 +155,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (fieldFx >= fieldW || fullPix.x >= fullW || fullPix.y >= fullH)
+    if (fullPix.x >= fullW || fullPix.y >= fullH)
     {
         return;
     }
@@ -171,22 +167,6 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         return;
     }
 
-    const uint fieldHalfCount = (fieldW + 1u) / 2u;
-    if (fieldHalfCount == 0u)
-    {
-        g_outWaterCaustics[ipos] = (float4)0.0;
-        return;
-    }
-
-    const int maxHx = int(min(fieldHalfCount, halfSep)) - 1;
-    const int maxHy = int(halfH) - 1;
-
-    const float u = float(fieldFx) * 0.5;
-    const float v = float(fullPix.y) * 0.5;
-    const int cx = clamp(int(round(u)), 0, maxHx);
-    const int cy = clamp(int(round(v)), 0, maxHy);
-    const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
-
     const float3 centerPos = g_causticsSurfacePosition.Load(int3(ipos, 0)).xyz;
     if (!all(isfinite(centerPos)) ||
         max(abs(centerPos.x), max(abs(centerPos.y), abs(centerPos.z))) >= (SURFACE_POSITION_INCORRECT - 1.0))
@@ -195,11 +175,23 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         return;
     }
 
+    const bool isOddField = (((fullPix.x + fullPix.y) & 1u) != 0u);
+    const uint xOffset = isOddField ? 1u : 0u;
+    const uint lastParityX = (fullW > xOffset) ? (fullW - 1u - (((fullW - 1u) ^ xOffset) & 1u)) : 0u;
+    const uint lastEvenY = (fullH - 1u) & ~1u;
+    const uint halfFieldOrigin = isOddField ? halfSep : 0u;
+    const int maxHx = int(halfSep) - 1;
+    const int maxHy = int(halfH) - 1;
     const float3 centerNormal = safeNormalize(decodeNormal(g_causticsNormalGeometry.Load(int3(ipos, 0)).r));
     const float unitScale = max(params.tuning.w, 1e-3);
     const float eyeDist = length(centerPos - globalUniform.cameraPosition.xyz);
     const float sigmaPlane = max(0.08 * unitScale, 0.032 * eyeDist);
     const float invSigmaPlane = 1.0 / max(sigmaPlane, 1e-4);
+    const float u = max(float(fullPix.x) - float(xOffset), 0.0) * 0.25;
+    const float v = float(fullPix.y) * 0.5;
+    const int cx = clamp(int(round(u)), 0, maxHx);
+    const int cy = clamp(int(round(v)), 0, maxHy);
+    const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
     const float invStep = 1.0 / float(tapStep);
 
     float4 accumVal = (float4)0.0;
@@ -223,7 +215,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
             }
             const float2 normDiff = float2(float(thx) - u, float(thy) - v) * invStep;
             const float spatialW = exp(-0.62 * dot(normDiff, normDiff));
-            causticsAccumBilateralTap(thx, thy, spatialW, halfFieldOrigin, fieldStart, fieldEnd, fullH,
+            causticsAccumBilateralTap(thx, thy, spatialW, halfFieldOrigin, xOffset, lastParityX, lastEvenY,
                                       centerPos, centerNormal, invSigmaPlane, accumVal, accumW);
         }
     }

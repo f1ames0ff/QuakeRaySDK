@@ -1352,7 +1352,9 @@ bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
             return false;
         }
 
-        if (extent.width != expectedExtents[i].width || extent.height != expectedExtents[i].height)
+        const bool isLazyStub = pFramebuffers->IsLazyStubImage(POST_EFFECT_FB_IMAGES[i]);
+        if (!isLazyStub &&
+            (extent.width != expectedExtents[i].width || extent.height != expectedExtents[i].height))
         {
             if (!warnedUnexpectedSize)
             {

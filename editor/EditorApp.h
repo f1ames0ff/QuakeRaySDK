@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <string>
@@ -54,6 +56,24 @@ struct EditorAiDialogDeleter
 {
     void operator()(EditorAiDialogState *ptr) const;
 };
+
+inline constexpr float kEditorCameraSpeedMin = 16.0f;
+inline constexpr float kEditorCameraSpeedMax = 8192.0f;
+inline constexpr float kEditorCameraSpeedWheelStep = 1.15f;
+
+inline float AdjustEditorCameraSpeedForWheel(float currentSpeed, float wheelY)
+{
+    if (!std::isfinite(currentSpeed))
+    {
+        currentSpeed = 450.0f;
+    }
+    if (!std::isfinite(wheelY) || wheelY == 0.0f)
+    {
+        return std::clamp(currentSpeed, kEditorCameraSpeedMin, kEditorCameraSpeedMax);
+    }
+    return std::clamp(currentSpeed * std::pow(kEditorCameraSpeedWheelStep, wheelY),
+                      kEditorCameraSpeedMin, kEditorCameraSpeedMax);
+}
 
 class EditorApp
 {
@@ -487,6 +507,7 @@ private:
     void HandleMouseButtonEvent(const EditorEvent &event);
     void HandleViewportLeftPress(const EditorEvent &event);
     void HandleViewportLeftRelease(const EditorEvent &event);
+    bool TryHandleCameraSpeedWheel(const EditorEvent &event);
     void HandleMouseWheelEvent(const EditorEvent &event);
     void UpdatePreviewOrbitDrag(int32_t x, int32_t y);
     void UpdatePreviewPanDrag(int32_t x, int32_t y);

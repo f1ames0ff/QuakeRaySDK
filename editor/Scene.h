@@ -297,11 +297,22 @@ enum class EditorColorHueBucket : uint8_t
     Count = 6,
 };
 
+inline constexpr float kEditorDefaultSurfaceDlightRadiusUnits = 128.0f;
+
+enum class EditorSurfaceGenerateMode : uint8_t
+{
+    Dtal = 0,
+    Dlight = 1,
+    None = 2,
+};
+
 struct EditorSurfaceGroup
 {
     std::string name;
     bool enabled = true;
     bool allowDtal = true;
+    bool generateDlight = false;
+    float dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
 
     // Optional per-group material & lighting overrides (when `has*` is true, group overrides the
     // global material for member surfaces; otherwise members inherit the global material setting).
@@ -346,6 +357,21 @@ struct EditorSurfaceGroup
     bool hasMetalnessFactor = false;
     float metalnessFactor = 0.0f;
 
+    EditorSurfaceGenerateMode GenerateMode() const
+    {
+        if (generateDlight)
+        {
+            return EditorSurfaceGenerateMode::Dlight;
+        }
+        return allowDtal ? EditorSurfaceGenerateMode::Dtal : EditorSurfaceGenerateMode::None;
+    }
+
+    void SetGenerateMode(EditorSurfaceGenerateMode mode)
+    {
+        generateDlight = (mode == EditorSurfaceGenerateMode::Dlight);
+        allowDtal = (mode != EditorSurfaceGenerateMode::None);
+    }
+
     bool HasMaterialOverrides() const;
     void ClearMaterialOverrides();
     bool operator==(const EditorSurfaceGroup &) const = default;
@@ -366,6 +392,36 @@ struct EditorSurfaceOverride
     bool enabled = true;
     bool hasAllowDtal = false;
     bool allowDtal = true;
+    bool generateDlight = false;
+    bool hasDlightRadius = false;
+    float dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
+
+    bool HasGenerateMode() const { return generateDlight || hasAllowDtal; }
+
+    EditorSurfaceGenerateMode GenerateMode() const
+    {
+        if (generateDlight)
+        {
+            return EditorSurfaceGenerateMode::Dlight;
+        }
+        return allowDtal ? EditorSurfaceGenerateMode::Dtal : EditorSurfaceGenerateMode::None;
+    }
+
+    void SetGenerateMode(EditorSurfaceGenerateMode mode)
+    {
+        generateDlight = (mode == EditorSurfaceGenerateMode::Dlight);
+        if (mode == EditorSurfaceGenerateMode::Dlight)
+        {
+            hasAllowDtal = false;
+            allowDtal = true;
+        }
+        else
+        {
+            hasAllowDtal = true;
+            allowDtal = (mode == EditorSurfaceGenerateMode::Dtal);
+            hasDlightRadius = false;
+        }
+    }
 
     bool IsIdentity() const;
     bool operator==(const EditorSurfaceOverride &) const = default;

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../LiquidWaveMesh.h"
 #include "../ParticleProxies.h"
+#include "../VisibilityChunkGraph.h"
 #include "../VolumetricSmoke.h"
 
 namespace qray
@@ -62,7 +64,7 @@ class RhiFrameContext;
 // Where the data comes from:
 //  - Static BLAS: the geometry descriptors are translated from the static collector's own
 //    VkAccelerationStructureGeometryKHR entries (VertexCollector::GetASGeometries): triangles,
-//    position at offset 0 with an 80-byte stride (ShVertex), R32_UINT indices, one NVRHI geometry
+//    position at offset 0 with a 52-byte stride (ShVertex), R32_UINT indices, one NVRHI geometry
 //    entry per surface, and the surface's row-major 12-float transform (GeometryDesc::setTransform)
 //    read from the collector's staging transform array - the same source GetGeometryDrawInfos uses.
 //    NVRHI copies that transform into its own upload buffer at build time, so the engine's
@@ -227,6 +229,28 @@ public:
     // uploads with QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT). Unlike a Create failure this is not
     // fatal for the frame - only the generated normals are lost.
     bool CreateVertexPreprocessing(const char *pShaderFolderPath);
+    bool CreateVisibilityProbe(const char *pShaderFolderPath, nvrhi::IBindingLayout *pRayStatsLayout);
+    void RecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                               uint32_t frameIndex,
+                               nvrhi::IBuffer *pUniformBuffer,
+                               nvrhi::IBindingSet *pRayStatsSet);
+    void UpdateFrameChunkVisibility(uint32_t frameIndex,
+                                    const float cameraPos[3],
+                                    const float viewProjColMajor[16],
+                                    const uint32_t gpuVisWords[16],
+                                    bool hasValidGpuFeedback,
+                                    uint32_t frameId);
+    VisibilityChunkSnapshot GetVisibilityChunkSnapshot() const;
+    uint32_t GetStaticVisibilityChunkCount() const;
+    uint32_t GetActiveStaticChunkCount() const;
+    uint32_t GetCulledStaticChunkCount() const;
+    uint32_t GetCulledInstancedDrawCount() const;
+    uint32_t GetCulledDynamicGeomCount() const noexcept;
+    void ResetCulledDynamicGeomCount() noexcept;
+    void IncrementCulledDynamicGeomCount() noexcept;
+    bool ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
+                                    const float worldMin[3],
+                                    const float worldMax[3]) const;
 
     // Records the static BLAS of the current static geometry: one rt::IAccelStruct per non-empty
     // static component, one NVRHI geometry per surface. Retires and recreates the whole set when
@@ -308,7 +332,7 @@ public:
     // [[vk::binding(BINDING_*, DESC_SET_VERTEX_DATA)]] (Generated/ShaderCommonC.h:19-26) - static
     // vertices, dynamic vertices, static indices, dynamic indices, the geometry records, the
     // previous-frame match table, and the previous-frame dynamic vertices and indices. Every one is
-    // a structured buffer whose element stride is its shader type's (ShVertex 80 B, uint 4 B,
+    // a structured buffer whose element stride is its shader type's (ShVertex 52 B, uint 4 B,
     // ShGeometryInstance 256 B, int 4 B), so the caller creates the set 3 layout with
     // BindingLayoutItem::StructuredBuffer_SRV(0..7) and the default binding offsets
     // (RhiPipeline.h documents that slot N of a shader-resource item is raw binding N).
@@ -378,6 +402,9 @@ public:
                                      const float aabbMax[3]);
 
     bool HasGlassInstances() const { return hasGlassInstances; }
+    bool HasReflRefrGeometry(uint32_t frameIndex) const;
+    bool HasGlassGeometry(uint32_t frameIndex) const;
+    bool HasWaterOrAcidGeometry(uint32_t frameIndex) const;
     bool HasRefractInstances() const { return hasRefractInstances; }
     bool HasLiquidInstances() const { return hasLiquidInstances; }
     bool HasVisibleLiquidInFrustum(const float viewProj[16]) const;
@@ -398,11 +425,13 @@ public:
     // the next BuildTopLevel of the same slot.
     nvrhi::IBuffer *GetParticleProxyBuffer(uint32_t frameIndex) const;
 
+    void SetPendingGpuParticleAabbs(nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount);
     bool AppendAndRebuildGpuParticleAccelStruct(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 nvrhi::IBuffer *pAabbBuffer,
                                                 uint32_t aabbCount);
     bool IsGpuParticleProxyActive(uint32_t frameIndex) const;
+    uint32_t GetIncludedGpuParticleAabbCount(uint32_t frameIndex) const;
 
     void SetSortedShapeReuse(bool enable);
     void SetShapeRefit(bool enable);
@@ -486,6 +515,36 @@ private:
     struct CachedInstancedBlas
     {
         nvrhi::rt::AccelStructHandle handle;
+        float localMin[3] = {};
+        float localMax[3] = {};
+        bool boundsValid = false;
+    };
+
+    struct StaticChunkBlas
+    {
+        uint32_t filter = 0;
+        uint32_t chunkId = 0;
+        uint32_t globalGeomBase = 0;
+        uint32_t geomCount = 0;
+        uint32_t filterId = 0;
+        std::vector<uint32_t> origGeomIndices;
+        nvrhi::rt::AccelStructHandle handle;
+    };
+
+    struct ChunkOrderEntry
+    {
+        uint32_t origGeomIndex = 0;
+        uint32_t chunkId = 0;
+    };
+
+    struct ChunkedFilterLayout
+    {
+        uint32_t filter = 0;
+        uint32_t filterId = 0;
+        uint32_t bucketOffset = 0;
+        uint32_t nonLiquidCount = 0;
+        bool isChunked = false;
+        std::vector<ChunkOrderEntry> entries;
     };
 
     struct DynamicBlas
@@ -512,6 +571,7 @@ private:
         // the frame refits this structure with PerformUpdate instead of a full build.
         std::vector<uint64_t> lastBuildId;
         std::vector<uint64_t> buildIdScratch;
+        std::vector<uint8_t> keptMaskScratch;
 
         // Whether this filter's BLAS was built in the slot's current frame; only an active entry is
         // added to the TLAS. Empty filters keep the handle but stay inactive.
@@ -549,16 +609,17 @@ private:
         uint64_t uploadedStaticContentRevision = UINT64_MAX;
         uint64_t uploadedStaticFilterMask = 0;
         uint64_t uploadedMatchPrevStaticRevision = UINT64_MAX;
+        uint32_t uploadedChunkMatchPrevGeneration = UINT32_MAX;
+        uint64_t matchPrevWrittenMask = 0;
         bool     matchPrevInitialized = false;
     };
 
-    // The buffers of the shader's set 1 (Generated/ShaderCommonC.h:19-26) that the RHI
-    // vertex-preprocessing pass binds: the two vertex buffers as UAVs and the two index buffers plus
-    // the geometry-instance buffer as SRVs. Bindings 5..7 of the engine's own layout
-    // (ASManager.cpp:155-195) are not statically referenced by the compiled blob - the shader's
-    // dynamic branch never touches the match table or the previous-frame pair - so the RHI layout is
-    // partial, like the traced passes' set 3 (RhiRtPrimaryPass.h).
-    static constexpr uint32_t VERTEX_PREPROCESS_BUFFER_COUNT = 5;
+    // The buffers of the shader's set 1 (Generated/ShaderCommonC.h:19-27) that the RHI
+    // vertex-preprocessing pass binds: the two vertex buffers as UAVs, the two index buffers plus
+    // the geometry-instance buffer as SRVs, and the dedicated smooth-normal accumulator buffer as
+    // a UAV at binding 8. Bindings 5..7 of the engine's own layout are not statically referenced by
+    // the compiled blob.
+    static constexpr uint32_t VERTEX_PREPROCESS_BUFFER_COUNT = 6;
 
     // The per-slot set 1 of the vertex-preprocessing pass, over the buffers above. The pointers are
     // the keys: a copy buffer is replaced when it grows, and the set has to follow it. A replaced set
@@ -585,6 +646,7 @@ private:
         bool     firstPerson = false;
         bool     isPartitionedNonLiquid = false;
         bool     isPartitionedLiquid = false;
+        bool     isChunkedStatic = false;
     };
 
     struct StaticCollectorMemory
@@ -605,6 +667,9 @@ private:
     // Retires and clears the whole static set (a level change, or teardown before the handles are
     // dropped directly).
     void RetireStaticSet();
+    void ResetStaticBuildStateForGeneration(uint32_t generation);
+    bool AnyStaticMovableNeedsUpdate(uint32_t frameIndex, uint32_t movableRevision) const;
+    void MarkStaticMovableRefitRevision(uint32_t frameIndex, uint32_t movableRevision);
 
     // The static structure that mirrors 'filter', or null.
     const StaticBlas *FindStaticBlas(uint32_t filter) const;
@@ -639,6 +704,38 @@ private:
                                uint32_t movableRevision,
                                bool rebuildMovable,
                                std::vector<StaticBlas> &candidates);
+    bool GatherStaticChunkInputs(const VertexCollector &collector,
+                                 const std::vector<StaticBlas> &candidates,
+                                 std::vector<VisibilityChunkInputGeom> &outInputs,
+                                 std::vector<std::array<float, 9>> &outOccluders,
+                                 std::vector<std::vector<size_t>> &outSlices) const;
+    bool BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandList,
+                                    const VertexCollector &collector,
+                                    std::vector<StaticBlas> &candidates);
+    bool TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommandList,
+                                      const StaticBlas &srcBlas,
+                                      const std::vector<uint32_t> &chunkIds,
+                                      uint32_t chunkCount);
+    bool UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList);
+    void RegisterChunkedStaticPreprocessSlots();
+    void AppendStaticChunkInstances(uint32_t frameIndex,
+                                    uint32_t rayCullMaskWorld,
+                                    bool allowGeometryWithSkyFlag,
+                                    bool disableRayTracedGeometry,
+                                    std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void WriteChunkedStaticMatchPrev(nvrhi::ICommandList *pCommandList,
+                                     nvrhi::IBuffer *dstBuffer) const;
+    bool ShouldKeepInstancedDraw(uint32_t filterFlags,
+                                 const QrTransform &transform,
+                                 const CachedInstancedBlas &cached) const;
+    bool EnsureVisibilityProbeBindingSets(uint32_t frameIndex,
+                                          nvrhi::IBuffer *pUniformBuffer,
+                                          nvrhi::IBuffer *pGeomInstances);
+    bool IsVisibilityProbeReady() const;
+    bool CanRecordVisibilityProbe(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  nvrhi::IBuffer *pUniformBuffer,
+                                  nvrhi::IBindingSet *pRayStatsSet) const;
     bool BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pCommandList,
                                        bool rebuildMovable,
                                        std::vector<LiquidWaveBlas> &liquidCandidates);
@@ -671,6 +768,15 @@ private:
                                            nvrhi::IBuffer *dstBuffer,
                                            const ShGeometryInstance *stagingRecords,
                                            const InstanceGeomInfo &info) const;
+    void AppendLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                          const InstanceGeomInfo &info,
+                                          uint32_t bucketOffset) const;
+    void AppendChunkedPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                           const InstanceGeomInfo &info,
+                                           uint32_t bucketOffset) const;
+    void AppendNonLiquidPartitionedInstances(const ShGeometryInstance *stagingRecords,
+                                             const InstanceGeomInfo &info,
+                                             uint32_t bucketOffset) const;
     void SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList);
     bool BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
                                        uint32_t frameIndex,
@@ -683,6 +789,20 @@ private:
                                            nvrhi::rt::AccelStructBuildFlags buildFlags,
                                            StaticBlas &candidate,
                                            StaticBlas *existing);
+    struct InstancedDrawAppendContext
+    {
+        uint32_t frameIndex = 0u;
+        uint32_t rayCullMaskWorld = 0u;
+        bool allowGeometryWithSkyFlag = false;
+        const ShGeometryInstance *stagingRecords = nullptr;
+        uint32_t stagingCapacity = 0u;
+    };
+    void AppendSingleInstancedTlasInstance(const InstancedDrawAppendContext &ctx,
+                                           uint32_t filterFlags,
+                                           uint32_t slotIndex,
+                                           const QrTransform &transform,
+                                           const CachedInstancedBlas &cached,
+                                           std::vector<nvrhi::rt::InstanceDesc> &instances);
     void AppendInstancedTlasInstances(uint32_t frameIndex,
                                       uint32_t rayCullMaskWorld,
                                       bool allowGeometryWithSkyFlag,
@@ -829,11 +949,38 @@ private:
                                       GeomInfoManager &geomInfoMgr,
                                       VertexDataCopies &copies,
                                       uint64_t geometryInstancesNeeded);
+    void SyncStaticGeomInstanceCache(uint32_t frameIndex,
+                                     const GeomInfoManager &geomInfoMgr,
+                                     VertexDataCopies &copies);
+    void CopySlotGeometryInstance(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  const ShGeometryInstance *stagingRecords,
+                                  VertexDataCopies &copies,
+                                  const InstanceGeomInfo &info);
     void RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
                                 uint32_t frameIndex,
                                 const GeomInfoManager &geomInfoMgr,
                                 VertexDataCopies &copies);
+    void InitializeMatchPrevBuffer(nvrhi::ICommandList *pCommandList,
+                                   const int32_t *matchPrev,
+                                   VkDeviceSize matchPrevSize,
+                                   uint64_t staticMatchRev,
+                                   VertexDataCopies &copies);
+    void UpdateIncrementalMatchPrevSlices(nvrhi::ICommandList *pCommandList,
+                                          const GeomInfoManager &geomInfoMgr,
+                                          const int32_t *matchPrev,
+                                          uint64_t staticMatchRev,
+                                          VertexDataCopies &copies);
     bool EnsureVertexPreprocessUniformSet(nvrhi::IBuffer *pUniformBuffer);
+    bool EnsureVertexPreprocessTargetSet(uint32_t frameIndex,
+                                         nvrhi::IBuffer *const buffers[VERTEX_PREPROCESS_BUFFER_COUNT]);
+    void DispatchVertexPreprocessPass(nvrhi::ICommandList *pCommandList,
+                                      nvrhi::IBindingSet *pTargetSet,
+                                      const ShVertPreprocessing &push,
+                                      bool includeStatic,
+                                      bool splitDynamicAndStatic);
+    bool EnsureVertexNormalAccumBuffer(uint32_t requiredVerts);
+    bool EnsureTexCoordStagingBuffer(uint64_t neededBytes);
 
     // The one-shot warning for a non-empty filter that has no RHI BLAS ('filter' is its grid filter).
     void WarnUnresolvedFilter(uint32_t filter);
@@ -869,6 +1016,12 @@ private:
     uint64_t previousVertexCapacity = 0;
     nvrhi::BufferHandle previousIndexBuffer;
     uint64_t previousIndexCapacity = 0;
+    nvrhi::BufferHandle vertexNormalAccumBuffer;
+    uint64_t vertexNormalAccumCapacity = 0;
+    nvrhi::BufferHandle texCoordStagingBuffer;
+    uint64_t texCoordStagingCapacity = 0;
+    std::vector<float> texCoordUploadScratch;
+    std::vector<VkBufferCopy> texCoordCopyRegions;
 
     // The engine's vertex-preprocessing pass, RHI side (CreateVertexPreprocessing): the blob and its
     // dynamic-only specialization, the three binding layouts (set 0 the global uniform, set 1 the
@@ -973,13 +1126,20 @@ private:
     bool particleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
 
     bool EnsureGpuParticleBlas(uint32_t frameIndex, nvrhi::IBuffer *pAabbBuffer, uint32_t aabbCount);
+    void TryAppendPendingGpuParticleInstance(nvrhi::ICommandList *pCommandList,
+                                             uint32_t frameIndex,
+                                             bool disableRayTracedGeometry,
+                                             std::vector<nvrhi::rt::InstanceDesc> &instances);
 
     nvrhi::BufferHandle smokeAabbBuffer[MAX_FRAMES_IN_FLIGHT];
     uint64_t smokeAabbCapacity[MAX_FRAMES_IN_FLIGHT] = {};
     nvrhi::rt::AccelStructHandle smokeBlas[MAX_FRAMES_IN_FLIGHT];
     bool smokeProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::IBuffer *pendingGpuParticleAabbBuffer = nullptr;
+    uint32_t pendingGpuParticleAabbCount = 0u;
     nvrhi::rt::AccelStructHandle gpuParticleBlas[MAX_FRAMES_IN_FLIGHT];
     uint32_t gpuParticleBlasCapacity[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t includedGpuParticleAabbCount[MAX_FRAMES_IN_FLIGHT] = {};
     bool gpuParticleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
     std::vector<nvrhi::rt::InstanceDesc> lastTlasInstances[MAX_FRAMES_IN_FLIGHT];
     bool preparedDynamicReady[MAX_FRAMES_IN_FLIGHT] = {};
@@ -1029,9 +1189,30 @@ private:
     // The instance count of the last BuildTopLevel: filterInstanceCount covers filter-grid
     // instances [0..filterInstanceCount) (uniform offsets & preprocessing), while tlasInstanceCount
     // includes appended DIRECT_GEOM instanced draws.
+    struct SceneFeatureFlags
+    {
+        bool hasReflRefr = false;
+        bool hasGlass = false;
+        bool hasWaterOrAcid = false;
+    };
+
+    void RefreshStaticSceneFeatures(uint32_t frameIndex, bool refreshNonMovable, bool refreshMovable);
+    void UpdateCombinedSceneFeatures(uint32_t frameIndex);
+
     uint32_t filterInstanceCount = 0;
+    uint32_t preprocessSlotCount = 0;
     uint32_t tlasInstanceCount = 0;
+    uint32_t frameCulledInstancedDrawCount = 0;
+    std::atomic<uint32_t> frameCulledDynamicGeomCount{ 0u };
+    mutable std::mutex visibilitySnapshotMutex;
     bool hasGlassInstances = false;
+    SceneFeatureFlags staticNonMovableFeatures;
+    SceneFeatureFlags staticMovableFeatures;
+    SceneFeatureFlags dynamicFeatures[MAX_FRAMES_IN_FLIGHT];
+    SceneFeatureFlags instancedFeatures[MAX_FRAMES_IN_FLIGHT];
+    SceneFeatureFlags sceneFeatures[MAX_FRAMES_IN_FLIGHT];
+    uint64_t cachedStaticFeaturesRevision = UINT64_MAX;
+    uint32_t cachedStaticFeaturesGeneration = UINT32_MAX;
     bool hasRefractInstances = false;
     bool hasLiquidInstances = false;
     bool hasDynamicRefractInstances = false;
@@ -1053,7 +1234,40 @@ private:
 
     std::vector<DirtyDynamicAabb> dirtyDynamicAabbs;
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
+    std::vector<std::array<float, 6>> prevDirtyDynamicAabbs;
     mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
+    mutable std::vector<int32_t> chunkMatchPrevScratch;
+
+    VisibilityChunkGraph visibilityChunkGraph;
+    std::vector<StaticChunkBlas> staticChunkBlas;
+    std::array<ChunkedFilterLayout, MAX_TOP_LEVEL_INSTANCE_COUNT> chunkOrderByFilter;
+    nvrhi::BufferHandle chunkAabbBuffer;
+    uint32_t chunkAabbCount = 0u;
+    uint32_t lastVisibilityStaticGeneration = UINT32_MAX;
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> gpuFeedbackSlotStaticGeneration;
+    uint32_t lastVisibilityFrameId = 0u;
+    float lastCameraPos[3] = {};
+    FrustumPlanes lastFrustum;
+    bool hasLastVisibilityCamera = false;
+
+    nvrhi::ShaderHandle visibilityProbeShader;
+    nvrhi::BindingLayoutHandle visibilityProbeTlasLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeUniformLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeGeomLayout;
+    nvrhi::BindingLayoutHandle visibilityProbeChunkLayout;
+    nvrhi::BindingLayoutHandle visibilityProbePushLayout;
+    nvrhi::IBindingLayout *visibilityProbeRayStatsLayout = nullptr;
+    nvrhi::ComputePipelineHandle visibilityProbePipeline;
+    nvrhi::IBuffer *visibilityProbeUniformKey = nullptr;
+    nvrhi::BindingSetHandle visibilityProbeUniformSet;
+    nvrhi::IBuffer *visibilityProbeChunkKey = nullptr;
+    nvrhi::BindingSetHandle visibilityProbeChunkSet;
+    nvrhi::rt::IAccelStruct *visibilityProbeTlasKey[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::BindingSetHandle visibilityProbeTlasSet[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::IBuffer *visibilityProbeGeomKey[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::BindingSetHandle visibilityProbeGeomSet[MAX_FRAMES_IN_FLIGHT];
+    bool visibilityProbeCreationFailed = false;
+    uint32_t visibilityProbeSeed = 1u;
 };
 
 }

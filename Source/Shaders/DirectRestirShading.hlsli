@@ -76,6 +76,8 @@ Surface q2DirectFetchMinimalSurface(const int2 pix, out float outMetallic)
     s.normal = texelFetchNormal(pix);
     s.toViewerDir = -framebufViewDirection.Load(pix).xyz;
     s.cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    const float pomRayDist = framebufMotion_Sampled.Load(int3(pix, 0)).w;
+    s.position = applyPomTangentPositionOffset(s.position, s.normalGeom, s.toViewerDir, pomRayDist);
     return s;
 }
 
@@ -97,6 +99,15 @@ bool q2DirectUsesSampleSeed(const uint lightIndex)
     return lightType == LIGHT_TYPE_TEXTURED_AREA || lightType == LIGHT_TYPE_DTAL_GROUP;
 }
 
+uint q2DirectEffectiveSeed(const uint lightIndex, const uint sampleSeed16, const uint pixelSeed)
+{
+    if (q2DirectUsesSampleSeed(lightIndex))
+    {
+        return q2RestirExpandSeed16(sampleSeed16);
+    }
+    return pixelSeed;
+}
+
 // The light sample this pixel shades for 'lightIndex' (the sun's disk point for the directional
 // slot). Deterministic per pixel and frame: both dispatches draw the same point.
 LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, const Surface surf,
@@ -112,10 +123,7 @@ LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, 
     }
 
     const ShLightEncoded encoded = lightSources[lightIndex];
-    const uint effectiveSeed =
-        (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA || encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
-            ? q2RestirExpandSeed16(sampleSeed16)
-            : pixelSeed;
+    const uint effectiveSeed = q2DirectEffectiveSeed(lightIndex, sampleSeed16, pixelSeed);
     return sampleLightDirectRis(encoded, surf.position, effectiveSeed, 0u, memberPdf);
 }
 
@@ -130,6 +138,12 @@ bool q2DirectLightFacing(const Surface surf, const LightSample light, const bool
     }
 
     return !isSun || q2ClusterSeesSky(surf.cluster);
+}
+
+// The shadow ray of a facing sample without atomic ray-stats update (for wave-batched compute paths).
+float3 q2DirectTraceLightNoStats(const Surface surf, const LightSample light, const uint lightIndex)
+{
+    return traceVisibility(surf, light.position, lightIndex);
 }
 
 // The shadow ray of a facing sample (without the cloud term, which is not a ray).

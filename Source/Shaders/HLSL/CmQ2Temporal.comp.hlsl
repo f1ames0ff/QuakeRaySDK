@@ -112,14 +112,89 @@
 #define LOWRES_SIZE_X (GROUP_SIZE_X / Q2_GRAD_DWN)
 #define LOWRES_SIZE_Y (GROUP_SIZE_Y / Q2_GRAD_DWN)
 
-// Store some color data in shared memory for efficient access and for downsampling
-groupshared uint2 s_normal_lum[SHARED_SIZE_Y][SHARED_SIZE_X];
+// Phase 1 tile arrays dead after Wave 1 LF downsampling begins (7168 B) alias
+// Wave 1 LF scratch (s_lf_shy: 4608 B + s_lf_cocg: 2304 B = 6912 B).
+// s_depth and s_spec_rough stay live through the LF downsample tail.
+#define SHARED_TILE_COUNT (SHARED_SIZE_X * SHARED_SIZE_Y)
+#define GROUP_PIXEL_COUNT (GROUP_SIZE_X * GROUP_SIZE_Y)
+#define LDS_OFF_NORMAL_LUM 0u
+#define LDS_OFF_GEO_NORMAL (SHARED_TILE_COUNT * 2u)
+#define LDS_OFF_SPEC_LUM   (SHARED_TILE_COUNT * 3u)
+#define LDS_POOL_UINTS     (SHARED_TILE_COUNT * 4u)
+#define LDS_OFF_LF_SHY     0u
+#define LDS_OFF_LF_COCG    (GROUP_PIXEL_COUNT * 4u)
+
+groupshared uint  s_lds_pool[LDS_POOL_UINTS];
 groupshared float s_depth[SHARED_SIZE_Y][SHARED_SIZE_X];
-groupshared float2 s_spec_lum_rough[SHARED_SIZE_Y][SHARED_SIZE_X];
-groupshared uint s_geo_normal[SHARED_SIZE_Y][SHARED_SIZE_X];
-groupshared float4 s_lf_shy[GROUP_SIZE_Y][GROUP_SIZE_X];
-groupshared float2 s_lf_cocg[GROUP_SIZE_Y][GROUP_SIZE_X];
+groupshared float s_spec_rough[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_depth_width[LOWRES_SIZE_Y][LOWRES_SIZE_X];
+
+void ldsStoreNormalLum(const int yy, const int xx, const uint2 val)
+{
+    const uint base = LDS_OFF_NORMAL_LUM + (uint(yy * SHARED_SIZE_X + xx) << 1u);
+    s_lds_pool[base] = val.x;
+    s_lds_pool[base + 1u] = val.y;
+}
+
+uint2 ldsLoadNormalLum(const int yy, const int xx)
+{
+    const uint base = LDS_OFF_NORMAL_LUM + (uint(yy * SHARED_SIZE_X + xx) << 1u);
+    return uint2(s_lds_pool[base], s_lds_pool[base + 1u]);
+}
+
+void ldsStoreGeoNormal(const int yy, const int xx, const uint val)
+{
+    s_lds_pool[LDS_OFF_GEO_NORMAL + uint(yy * SHARED_SIZE_X + xx)] = val;
+}
+
+uint ldsLoadGeoNormal(const int yy, const int xx)
+{
+    return s_lds_pool[LDS_OFF_GEO_NORMAL + uint(yy * SHARED_SIZE_X + xx)];
+}
+
+void ldsStoreSpecLum(const int yy, const int xx, const float val)
+{
+    s_lds_pool[LDS_OFF_SPEC_LUM + uint(yy * SHARED_SIZE_X + xx)] = asuint(val);
+}
+
+float ldsLoadSpecLum(const int yy, const int xx)
+{
+    return asfloat(s_lds_pool[LDS_OFF_SPEC_LUM + uint(yy * SHARED_SIZE_X + xx)]);
+}
+
+void ldsStoreLfShY(const uint yy, const uint xx, const float4 val)
+{
+    const uint base = LDS_OFF_LF_SHY + ((yy * GROUP_SIZE_X + xx) << 2u);
+    s_lds_pool[base + 0u] = asuint(val.x);
+    s_lds_pool[base + 1u] = asuint(val.y);
+    s_lds_pool[base + 2u] = asuint(val.z);
+    s_lds_pool[base + 3u] = asuint(val.w);
+}
+
+float4 ldsLoadLfShY(const uint yy, const uint xx)
+{
+    const uint base = LDS_OFF_LF_SHY + ((yy * GROUP_SIZE_X + xx) << 2u);
+    return float4(
+        asfloat(s_lds_pool[base + 0u]),
+        asfloat(s_lds_pool[base + 1u]),
+        asfloat(s_lds_pool[base + 2u]),
+        asfloat(s_lds_pool[base + 3u]));
+}
+
+void ldsStoreLfCoCg(const uint yy, const uint xx, const float2 val)
+{
+    const uint base = LDS_OFF_LF_COCG + ((yy * GROUP_SIZE_X + xx) << 1u);
+    s_lds_pool[base + 0u] = asuint(val.x);
+    s_lds_pool[base + 1u] = asuint(val.y);
+}
+
+float2 ldsLoadLfCoCg(const uint yy, const uint xx)
+{
+    const uint base = LDS_OFF_LF_COCG + ((yy * GROUP_SIZE_X + xx) << 1u);
+    return float2(
+        asfloat(s_lds_pool[base + 0u]),
+        asfloat(s_lds_pool[base + 1u]));
+}
 
 // The pair packing of the golden, assembled from the two scalar conversions because HLSL has no
 // intrinsic that packs two halves into one uint. The layout is the GLSL one: the first component
@@ -193,11 +268,10 @@ preload(const uint3 groupID, const uint linearIdx)
                            uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
 
         s_depth[yy][xx] = depth;
-        s_normal_lum[yy][xx] = uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, getLuminance(color_hf))));
-        s_spec_lum_rough[yy][xx] = float2(
-            lumSpec,
-            rough + (isGrad ? 2.0 : 0.0) + (isFp ? 4.0 : 0.0));
-        s_geo_normal[yy][xx] = encGeoNorm;
+        ldsStoreNormalLum(yy, xx, uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, getLuminance(color_hf)))));
+        ldsStoreSpecLum(yy, xx, lumSpec);
+        s_spec_rough[yy][xx] = rough + (isGrad ? 2.0 : 0.0) + (isFp ? 4.0 : 0.0);
+        ldsStoreGeoNormal(yy, xx, encGeoNorm);
     }
 }
 
@@ -207,7 +281,7 @@ get_shared_data(const uint3 groupThreadID, int2 offset, out float depth, out flo
 {
     int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
 
-    uint2 normal_lum = s_normal_lum[addr.y][addr.x];
+    uint2 normal_lum = ldsLoadNormalLum(addr.y, addr.x);
     depth = s_depth[addr.y][addr.x];
 
     normal = float3(unpackHalf2x16(normal_lum.x), unpackHalf2x16(normal_lum.y).x);
@@ -218,17 +292,17 @@ float3
 get_shared_geo_normal(const uint3 groupThreadID, int2 offset)
 {
     int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
-    return decodeNormal(s_geo_normal[addr.y][addr.x]);
+    return decodeNormal(ldsLoadGeoNormal(addr.y, addr.x));
 }
 
 void
 get_shared_spec_data(const uint3 groupThreadID, int2 offset, out float lum_spec, out float rough, out bool is_grad, out bool is_fp)
 {
     int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
-    float2 spec_rough = s_spec_lum_rough[addr.y][addr.x];
-    lum_spec = spec_rough.x;
-    is_fp = (spec_rough.y >= 3.5);
-    const float rem = is_fp ? (spec_rough.y - 4.0) : spec_rough.y;
+    lum_spec = ldsLoadSpecLum(addr.y, addr.x);
+    const float packed_rough = s_spec_rough[addr.y][addr.x];
+    is_fp = (packed_rough >= 3.5);
+    const float rem = is_fp ? (packed_rough - 4.0) : packed_rough;
     is_grad = (rem >= 1.5);
     rough = is_grad ? (rem - 2.0) : rem;
 }
@@ -278,32 +352,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         float4 motion = framebufMotion_Sampled.Load(int3(ipos, 0));
         gradDepth = framebufDepthGrad_Sampled.Load(int3(ipos, 0)).r;
 
-        // Find out if this pixel belongs to a checkerboard-split-path surface (water/glass)
+        // Find out if this pixel belongs to a parity-split surface (water/glass)
         const float wasSplit = framebufThroughput_Sampled.Load(int3(ipos, 0)).a;
         const bool is_checkerboarded_surface = wasSplit > 0.5;
-
-        // On a single GPU we can access both checkerboard fields for higher sampling quality
-        const bool sample_across_fields = !is_checkerboarded_surface;
-
-        const int cb_half = width / 2;
-        const int cb_left = (ipos.x < cb_half) ? 0 : cb_half;
-        const int cb_right = (ipos.x < cb_half) ? cb_half : width;
+        const int center_parity = (ipos.x + ipos.y) & 1;
 
         const float2 jitter_delta = float2(
             globalUniform.jitterX - globalUniform.jitterPrevX,
             globalUniform.jitterY - globalUniform.jitterPrevY);
 
-        float2 pos_prev;
-        if (sample_across_fields)
-        {
-            // Reprojection in flat-screen coordinates
-            pos_prev = (float2(q2CheckerToFlat(ipos, width)) + (float2)0.5 + jitter_delta) + motion.xy * float2(width, height);
-        }
-        else
-        {
-            // Reprojection in checkerboarded coordinates
-            pos_prev = (float2(ipos) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion.xy * float2(width / 2, height);
-        }
+        // Linear screen-space reprojection for both opaque and split surfaces
+        const float2 pos_prev = (float2(ipos) + (float2)0.5 + jitter_delta) + motion.xy * float2(width, height);
 
         float motion_length = length(motion.xy * float2(width, height));
 
@@ -318,7 +377,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
         const float bump_tilt = 1.0 - saturate(dot(normal_curr, geo_normal_curr));
         const bool has_jitter = any(abs(float2(globalUniform.jitterX, globalUniform.jitterY)) > 1e-4);
-        const float base_shininess = clamp(2.0 / max(square(metal_rough.y), 1e-4) - 2.0, 2.0, 24.0);
+        const float base_shininess = clamp(2.0 / max(square(square(metal_rough.y)), 1e-4) - 2.0, 2.0, 24.0);
         const float reproj_shininess = lerp(
             base_shininess, min(base_shininess, 4.0),
             max(smoothstep(0.002, 0.03, bump_tilt), has_jitter ? 0.5 : 0.0));
@@ -360,7 +419,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             for (int ci = 0; ci < 4; ci++)
             {
                 const int2 cp = ipos + cardOffsets[ci];
-                if (cp.x < cb_left || cp.x >= cb_right || cp.y < 0 || cp.y >= height)
+                if (cp.x < 0 || cp.x >= width || cp.y < 0 || cp.y >= height)
                 {
                     continue;
                 }
@@ -440,7 +499,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         if (xxH == 0 && yyH == 0)
                             continue;
                         const int2 hp = ipos + int2(xxH, yyH);
-                        if (hp.x < cb_left || hp.x >= cb_right || hp.y < 0 || hp.y >= height)
+                        if (hp.x < 0 || hp.x >= width || hp.y < 0 || hp.y >= height)
                             continue;
                         const float d_n = framebufQ2ViewDepth_Sampled.Load(int3(hp, 0)).r;
                         if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0
@@ -477,28 +536,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             }
         }
 
-        float2 pos_prev_spec;
-        if (sample_across_fields)
-        {
-            pos_prev_spec = (float2(q2CheckerToFlat(ipos, width)) + (float2)0.5 + jitter_delta) + motion_spec_xy * float2(width, height);
-        }
-        else
-        {
-            pos_prev_spec = (float2(ipos) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion_spec_xy * float2(width / 2, height);
-        }
+        const float2 pos_prev_spec = (float2(ipos) + (float2)0.5 + jitter_delta) + motion_spec_xy * float2(width, height);
 
         const float motion_z = (depth_curr < 0.0) ? -motion.z : motion.z;
         const float3 expectedPosPrev =
             (isMovingPrimary && !is_checkerboarded_surface && depth_curr > 1e-4 && (depth_curr + motion_z) > 1e-4)
-                ? getPrevWorldPosFromMotion(getPixelUVWithJitter(q2CheckerToFlat(ipos, width)) + motion.xy, depth_curr + motion_z)
+                ? getPrevWorldPosFromMotion(getPixelUVWithJitter(ipos) + motion.xy, depth_curr + motion_z)
                 : surfPos;
         const float3 surf_view_dir = safeNormalize(viewDirAndDist.xyz);
         const float ndotv_geo = validPrimarySurface ? abs(dot(geo_normal_curr, surf_view_dir)) : 1.0;
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
         // Cap grazing depth tolerance strictly below 0.50 so genuine coplanar depth discontinuities (e.g. 2.4x step) stay rejected.
         const float grazing_depth_tol = lerp(0.10, 0.35, grazing_factor);
-        const bool specDiscarded = (globalUniform.finalGatherParams.x != 0u)
-            && (metal_rough.y >= (FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH));
+        const bool specDiscarded = false;
 
         if (globalUniform.restirParams.z == 0u && abs(depth_curr) <= globalUniform.rayLength)
         {
@@ -508,15 +558,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             float2 pos_ld = floor(pos_prev - (float2)0.5);
             float2 subpix = frac(pos_prev - (float2)0.5 - pos_ld);
 
-            int field_left = 0;
-            int field_right = sample_across_fields ? width : (width / 2);
-            if (!sample_across_fields && ipos.x >= width / 2)
-            {
-                field_left = field_right;
-                field_right = width;
-            }
-
-            // Bilinear/bilateral filter (diffuse channels at surface motion; fused with specular when spec_virtual_weight <= 0)
+            // Bilinear/bilateral filter (opaque: plain linear 2x2; split water/glass: 3x3 same-parity search)
             const bool fusedSpecReproj = (spec_virtual_weight <= 0.0);
             const int2 off[4] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
             float w[4] = {
@@ -525,21 +567,30 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 (1.0 - subpix.x) * (subpix.y      ),
                 (subpix.x      ) * (subpix.y      )
             };
-            for(int i = 0; i < 4; i++)
+            const int2 base_prev = is_checkerboarded_surface ? (int2(floor(pos_prev)) - int2(1, 1)) : int2(pos_ld);
+            const int tap_side = is_checkerboarded_surface ? 3 : 2;
+            const int tap_count = tap_side * tap_side;
+            for (int i = 0; i < tap_count; i++)
             {
-                if (w[i] <= 1e-4)
+                const int2 p = base_prev + int2(i % tap_side, i / tap_side);
+
+                if (p.x < 0 || p.x >= width || p.y >= height || p.y < 0)
+                    continue;
+                if (is_checkerboarded_surface && (((p.x + p.y) & 1) != center_parity))
                     continue;
 
-                int2 p = int2(pos_ld) + off[i];
-
-                if(p.x < field_left || p.x >= field_right || p.y >= height || p.y < 0)
-                    continue;
-
-                if (sample_across_fields)
+                float tap_w;
+                if (is_checkerboarded_surface)
                 {
-                    // p is in flat coordinates - translate back into checkerboarded coordinates
-                    p = q2FlatToChecker(p, width);
+                    const float2 d = (float2(p) + (float2)0.5) - pos_prev;
+                    tap_w = max(0.0, 1.0 - 0.5 * abs(d.x)) * max(0.0, 1.0 - 0.5 * abs(d.y));
                 }
+                else
+                {
+                    tap_w = w[i];
+                }
+                if (tap_w <= 1e-4)
+                    continue;
 
                 // Issue the 3 validation G-buffer loads in a single flat VMEM clause.
                 const float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p, 0)).r;
@@ -610,7 +661,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                     if (acceptDiff)
                     {
-                        float w_diff = w[i] * max(dot_normals, 0);
+                        float w_diff = tap_w * max(dot_normals, 0);
 
                         if (globalUniform.finalGatherParams.x == 0u)
                         {
@@ -629,7 +680,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         const float w_n_reproj = max(
                             q2SafePow(max(dot_normals, 0.0), reproj_shininess),
                             0.15 * max(dot_geo_normals, 0.0));
-                        const float w_spec = w[i] * w_n_reproj * w_rough;
+                        const float w_spec = tap_w * w_n_reproj * w_rough;
 
                         temporal_color_histlen_spec += framebufQ2FilteredSpec_Prev_Sampled.Load(int3(p, 0)) * w_spec;
                         temporal_moments_spec       += framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(p, 0)).xy * w_spec;
@@ -651,14 +702,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 };
                 for(int j = 0; j < 4; j++)
                 {
-                    int2 p_s = int2(pos_ld_spec) + off[j];
-                    if(p_s.x < field_left || p_s.x >= field_right || p_s.y >= height || p_s.y < 0)
+                    const int2 p_s = int2(pos_ld_spec) + off[j];
+                    if(p_s.x < 0 || p_s.x >= width || p_s.y >= height || p_s.y < 0)
                         continue;
-
-                    if (sample_across_fields)
-                    {
-                        p_s = q2FlatToChecker(p_s, width);
-                    }
+                    if (is_checkerboarded_surface && (((p_s.x + p_s.y) & 1) != center_parity))
+                        continue;
 
                     const float depth_prev_s = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p_s, 0)).r;
                     if (abs(depth_prev_s) > globalUniform.rayLength || (depth_curr * depth_prev_s) <= 0.0)
@@ -749,7 +797,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         continue;
 
                     const int2 mp = ipos + int2(xx, yy);
-                    if (mp.x < cb_left || mp.x >= cb_right || mp.y < 0 || mp.y >= height)
+                    if (mp.x < 0 || mp.x >= width || mp.y < 0 || mp.y >= height)
+                        continue;
+                    if (is_checkerboarded_surface && (((mp.x + mp.y) & 1) != center_parity))
                         continue;
 
                     float lum_p_sp = 0.0;
@@ -821,7 +871,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     if (xxS == 0 && yyS == 0)
                         continue;
                     const int2 np = ipos + int2(xxS, yyS);
-                    if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
+                    if (np.x < 0 || np.x >= width || np.y < 0 || np.y >= height)
+                        continue;
+                    if (is_checkerboarded_surface && (((np.x + np.y) & 1) != center_parity))
                         continue;
 
                     float d_n;
@@ -882,7 +934,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     if (xxP == 0 && yyP == 0)
                         continue;
                     const int2 np = ipos + int2(xxP, yyP);
-                    if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
+                    if (np.x < 0 || np.x >= width || np.y < 0 || np.y >= height)
+                        continue;
+                    if (is_checkerboarded_surface && (((np.x + np.y) & 1) != center_parity))
                         continue;
 
                     float d_n;
@@ -1012,7 +1066,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         if (xxA == 0 && yyA == 0)
                             continue;
                         const int2 ap = ipos + int2(xxA, yyA);
-                        if (ap.x < cb_left || ap.x >= cb_right || ap.y < 0 || ap.y >= height)
+                        if (ap.x < 0 || ap.x >= width || ap.y < 0 || ap.y >= height)
+                            continue;
+                        if (is_checkerboarded_surface && (((ap.x + ap.y) & 1) != center_parity))
                             continue;
 
                         float d_a;
@@ -1200,8 +1256,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         if(temporal_sample_valid_spec)
         {
             // Resolution-normalized motion antilag attenuated when virtual-point parallax is trusted
+            // and for rough matte surfaces whose direct specular history must survive camera turns.
             const float resScale1080 = 1080.0 / max(globalUniform.renderHeight, 1.0);
-            const float motion_length_spec = motion_length * resScale1080 * (1.0 - 0.95 * spec_virtual_weight);
+            const float roughMotionDamp = lerp(1.0, 0.08, smoothstep(0.25, 0.55, metal_rough.y));
+            const float motion_length_spec = motion_length * resScale1080 * (1.0 - 0.95 * spec_virtual_weight) * roughMotionDamp;
             const float grad_spec_clean = saturate((grad_hf_spec.y - 0.03) / 0.97);
             const float antilag_spec_mult = (globalUniform.gradientMultSpecular > 1e-4)
                 ? (globalUniform.gradientMultSpecular * 4.0)
@@ -1248,7 +1306,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     if (xx5 == 0 && yy5 == 0)
                         continue;
                     const int2 mp5 = ipos + int2(xx5, yy5);
-                    if (mp5.x < cb_left || mp5.x >= cb_right || mp5.y < 0 || mp5.y >= height)
+                    if (mp5.x < 0 || mp5.x >= width || mp5.y < 0 || mp5.y >= height)
+                        continue;
+                    if (is_checkerboarded_surface && (((mp5.x + mp5.y) & 1) != center_parity))
                         continue;
                     float d5;
                     float3 n5;
@@ -1283,8 +1343,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         // Store the outputs for further processing by the a-trous filter
-        framebufQ2HistMomentsHF[ipos] = out_moments_histlen_hf;
-        framebufQ2HistMomentsSpec[ipos] = float4(out_moments_spec, 0.0, 0.0);
+        framebufQ2HistMomentsHF[ipos] = clamp(out_moments_histlen_hf, (float4)0.0, (float4)65000.0);
+        framebufQ2HistMomentsSpec[ipos] = float4(clamp(out_moments_spec, (float2)0.0, (float2)65000.0), 0.0, 0.0);
         if (globalUniform.finalGatherParams.x == 0u)
         {
             Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);
@@ -1306,9 +1366,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
     GroupMemoryBarrierWithGroupSync();
 
-    // Store the LF channel into shared memory for averaging
-    s_lf_shy[groupThreadID.y][groupThreadID.x] = out_color_lf.shY;
-    s_lf_cocg[groupThreadID.y][groupThreadID.x] = out_color_lf.CoCg;
+    // Store the LF channel into the aliased LDS pool for averaging
+    ldsStoreLfShY(groupThreadID.y, groupThreadID.x, out_color_lf.shY);
+    ldsStoreLfCoCg(groupThreadID.y, groupThreadID.x, out_color_lf.CoCg);
 
     if(groupThreadID.x % Q2_GRAD_DWN == 1 && groupThreadID.y % Q2_GRAD_DWN == 1)
     {
@@ -1332,17 +1392,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     if (center_ipos.x >= width || center_ipos.y >= height)
         return;
 
-    const int lf_half_width = width / 2;
-    const int lf_field_left = (center_ipos.x < lf_half_width) ? 0 : lf_half_width;
-    const int lf_field_right = (center_ipos.x < lf_half_width) ? lf_half_width : width;
+    const bool center_is_split = wasSplit(framebufThroughput_Sampled.Load(int3(center_ipos, 0)).a);
 
     const float3 center_normal = texelFetchNormalGeometry(center_ipos);
     float center_depth = s_depth[center_shared_pos.y + PRELOAD_RADIUS][center_shared_pos.x + PRELOAD_RADIUS];
     float depth_width = s_depth_width[lowres_local_id.y][lowres_local_id.x];
 
     Q2SH center_lf;
-    center_lf.shY = s_lf_shy[center_shared_pos.y][center_shared_pos.x];
-    center_lf.CoCg = s_lf_cocg[center_shared_pos.y][center_shared_pos.x];
+    center_lf.shY = ldsLoadLfShY(center_shared_pos.y, center_shared_pos.x);
+    center_lf.CoCg = ldsLoadLfCoCg(center_shared_pos.y, center_shared_pos.x);
 
     float sum_w = 1;
     Q2SH sum_lf = center_lf;
@@ -1356,7 +1414,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     // Average the anchor pixel color with the relevant neighborhood
     if (abs(center_depth) <= globalUniform.rayLength)
     {
-        const bool center_is_fp = (s_spec_lum_rough[center_shared_pos.y + PRELOAD_RADIUS][center_shared_pos.x + PRELOAD_RADIUS].y >= 3.5);
+        const bool center_is_fp = (s_spec_rough[center_shared_pos.y + PRELOAD_RADIUS][center_shared_pos.x + PRELOAD_RADIUS] >= 3.5);
         const float3 center_pos = framebufSurfacePosition_Sampled.Load(int3(center_ipos, 0)).xyz;
         for(int yy = -1; yy <= 1; yy++)
         {
@@ -1366,10 +1424,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     continue;
 
                 const int2 p_ipos = center_ipos + int2(xx, yy);
-                if (p_ipos.x < lf_field_left || p_ipos.x >= lf_field_right || p_ipos.y < 0 || p_ipos.y >= height)
+                if (p_ipos.x < 0 || p_ipos.x >= width || p_ipos.y < 0 || p_ipos.y >= height)
+                    continue;
+                if (center_is_split && (((xx + yy) & 1) != 0))
                     continue;
 
-                const bool p_is_fp = (s_spec_lum_rough[center_shared_pos.y + PRELOAD_RADIUS + yy][center_shared_pos.x + PRELOAD_RADIUS + xx].y >= 3.5);
+                const bool p_is_fp = (s_spec_rough[center_shared_pos.y + PRELOAD_RADIUS + yy][center_shared_pos.x + PRELOAD_RADIUS + xx] >= 3.5);
                 if (p_is_fp != center_is_fp)
                     continue;
 
@@ -1395,8 +1455,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     float w = pow(nd, 8);
 
                     Q2SH p_lf;
-                    p_lf.shY = s_lf_shy[center_shared_pos.y + yy][center_shared_pos.x + xx];
-                    p_lf.CoCg = s_lf_cocg[center_shared_pos.y + yy][center_shared_pos.x + xx];
+                    p_lf.shY = ldsLoadLfShY(uint(int(center_shared_pos.y) + yy), uint(int(center_shared_pos.x) + xx));
+                    p_lf.CoCg = ldsLoadLfCoCg(uint(int(center_shared_pos.y) + yy), uint(int(center_shared_pos.x) + xx));
 
                     q2AccumulateSH(sum_lf, p_lf, w);
                     sum_w += w;

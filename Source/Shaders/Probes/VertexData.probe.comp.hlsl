@@ -84,24 +84,33 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // makeTriangle needs three vertices; the texture coordinate layers and the coarse normal are
     // the interesting parts of it
     ShVertex a;
-    a.position = float4(0.0, 0.0, 0.0, 1.0);
-    a.normal = float4(0.0, 0.0, 1.0, 0.0);
-    a.texCoord = float2(0.0, 0.0);
-    a.texCoordLayer1 = float2(0.0, 1.0);
-    a.texCoordLayer2 = float2(1.0, 0.0);
+    a.posX = 0.0;
+    a.posY = 0.0;
+    a.posZ = 0.0;
+    a.packedNormal = packOctNormalSnorm16(float3(0.0, 0.0, 1.0));
+    a.texCoordU = 0.0;
+    a.texCoordV = 0.0;
+    a.texCoordLayer1U = 0.0;
+    a.texCoordLayer1V = 1.0;
+    a.texCoordLayer2U = 1.0;
+    a.texCoordLayer2V = 0.0;
     a.packedColor = 0u;
     a.cluster = 0u;
     a.lightStyles = 0u;
 
     ShVertex b = a;
-    b.position = float4(1.0, 0.0, 0.0, 1.0);
-    b.texCoord = float2(1.0, 0.0);
-    b.texCoordLayer1 = float2(1.0, 1.0);
+    b.posX = 1.0;
+    b.texCoordU = 1.0;
+    b.texCoordV = 0.0;
+    b.texCoordLayer1U = 1.0;
+    b.texCoordLayer1V = 1.0;
 
     ShVertex c = a;
-    c.position = float4(0.0, 1.0, 0.0, 1.0);
-    c.texCoord = float2(0.0, 1.0);
-    c.texCoordLayer2 = float2(0.0, 0.0);
+    c.posY = 1.0;
+    c.texCoordU = 0.0;
+    c.texCoordV = 1.0;
+    c.texCoordLayer2U = 0.0;
+    c.texCoordLayer2V = 0.0;
 
     const ShTriangle made = makeTriangle(a, b, c);
     v += getColumn(made.positions, 0).x + getColumn(made.positions, 1).y + getColumn(made.positions, 2).z;
@@ -138,19 +147,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     p.geomAndPrimIndex = 0u;
     p.baryCoords = float2(0.0, 0.0);
 
-    const float4 packed = packVisibilityBuffer(p);
-    v += packed.x + packed.y + packed.z + packed.w;
+    const uint4 packed = packVisibilityBuffer(p);
+    v += float(packed.x + packed.y + packed.z + packed.w);
     v += float(unpackInstCustomIndexFromVisibilityBuffer(packed));
 
     int instanceID, instCustomIndex;
     int localGeomIndex, primIndex;
     float2 bary;
-    unpackVisibilityBuffer(packed, instanceID, instCustomIndex, localGeomIndex, primIndex, bary);
+    unpackVisibilityBufferRay(packed, float3(0.0, 0.0, 0.0), float3(1.0, 0.0, 0.0),
+                              instanceID, instCustomIndex, localGeomIndex, primIndex, bary);
     v += float(instanceID + instCustomIndex + localGeomIndex + primIndex) + bary.x + bary.y;
-
-    float3 prevWorldPos = float3(0.0, 0.0, 0.0);
-    v += unpackPrevVisibilityBuffer(packed, prevWorldPos) ? 1.0 : 0.0;
-    v += prevWorldPos.x + prevWorldPos.y + prevWorldPos.z;
 
     v += getModelMatrix(0, 0)[0][0];
 

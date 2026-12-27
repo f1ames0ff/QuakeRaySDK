@@ -21,9 +21,11 @@
 #include "EditorSpatial.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 namespace
 {
@@ -146,6 +148,7 @@ void BuildFullbrightRmeAndEmission(const EditorTexture &texture, std::vector<uin
         outEmission.color[2] = float(emissB * scale);
     }
     FinalizeEditorGlowExtents(minX, minY, maxX, maxY, texture.width, texture.height, outEmission);
+    FinalizeEditorGlowUniformity(outRme.data(), texture.width, texture.height, outEmission);
 }
 
 int32_t FindTextureIndexByKey(const std::unordered_map<std::string, int32_t> &indexByName,
@@ -500,75 +503,82 @@ void AccumulateSkyboxRgb(const std::vector<uint8_t> &rgba, uint32_t width, uint3
 struct ScrollingSkyContext
 {
     const float *origin = nullptr;
-    double timeSeconds = 0.0;
     float halfExtent = 0.0f;
 };
 
-void ComputeSkyBoxVertex(float s, float t, int axis, const ScrollingSkyContext &ctx,
-                         float outPos[3])
+void ComputeSkyBoxOffset(float s, float t, int axis, float halfExtent, float outOffset[3])
 {
     static constexpr int kStToVec[6][3] = {
         { 3, -1, 2 },  { -3, 1, 2 },  { 1, 3, 2 },
         { -1, -3, 2 }, { -2, -1, 3 }, { 2, -1, -3 },
     };
-    const float b[3] = { s * ctx.halfExtent, t * ctx.halfExtent, ctx.halfExtent };
+    const float b[3] = { s * halfExtent, t * halfExtent, halfExtent };
     for (int j = 0; j < 3; j++)
     {
         const int k = kStToVec[axis][j];
         const int axisIdx = std::clamp((k < 0 ? -k : k) - 1, 0, 2);
-        const float component = k < 0 ? -b[axisIdx] : b[axisIdx];
-        outPos[j] = component + ctx.origin[j];
+        outOffset[j] = k < 0 ? -b[axisIdx] : b[axisIdx];
     }
 }
 
-void MakeScrollingSkyVertex(const float posQuake[3], const ScrollingSkyContext &ctx, float speed,
-                            QrVertex &outVertex)
+void ComputeSkyBoxVertex(float s, float t, int axis, const ScrollingSkyContext &ctx,
+                         float outPos[3])
+{
+    float offset[3] = {};
+    ComputeSkyBoxOffset(s, t, axis, ctx.halfExtent, offset);
+    for (int j = 0; j < 3; j++)
+    {
+        outPos[j] = offset[j] + ctx.origin[j];
+    }
+}
+
+void MakeStaticScrollingSkyVertex(const float offsetQuake[3], QrVertex &outVertex)
 {
     const float dir[3] = {
-        posQuake[0] - ctx.origin[0],
-        posQuake[1] - ctx.origin[1],
-        (posQuake[2] - ctx.origin[2]) * 3.0f,
+        offsetQuake[0],
+        offsetQuake[1],
+        offsetQuake[2] * 3.0f,
     };
     const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     const float scale = len > 1e-6f ? (6.0f * 63.0f) / len : 0.0f;
-    const float scroll = float(std::fmod(ctx.timeSeconds * double(speed), 128.0));
 
     outVertex = {};
-    outVertex.position[0] = EditorMetersLength(posQuake[0]);
-    outVertex.position[1] = EditorMetersLength(posQuake[1]);
-    outVertex.position[2] = EditorMetersLength(posQuake[2]);
-    outVertex.texCoord[0] = (scroll + dir[0] * scale) * (1.0f / 128.0f);
-    outVertex.texCoord[1] = (scroll + dir[1] * scale) * (1.0f / 128.0f);
+    outVertex.position[0] = EditorMetersLength(offsetQuake[0]);
+    outVertex.position[1] = EditorMetersLength(offsetQuake[1]);
+    outVertex.position[2] = EditorMetersLength(offsetQuake[2]);
+    outVertex.texCoord[0] = dir[0] * scale * (1.0f / 128.0f);
+    outVertex.texCoord[1] = dir[1] * scale * (1.0f / 128.0f);
     outVertex.packedColor = 0xFFFFFFFFu;
 }
 
-void AppendScrollingSkyFace(int axis, const ScrollingSkyContext &ctx,
-                            std::vector<QrVertex> &solidVerts, std::vector<QrVertex> &alphaVerts)
+void RebuildScrollingSkyMesh(float halfExtent, std::vector<QrVertex> &outVerts)
 {
     static constexpr uint32_t kQuadTri[6] = { 0, 1, 2, 0, 2, 3 };
-    const int di = 4;
-    const int dj = axis < 4 ? di * 2 : di;
-    for (int i = 0; i < di; i++)
+    outVerts.clear();
+    outVerts.reserve(1152);
+    for (int axis = 0; axis < 6; axis++)
     {
-        const float s0 = -1.0f + 2.0f * float(i) / float(di);
-        const float s1 = -1.0f + 2.0f * float(i + 1) / float(di);
-        for (int j = 0; j < dj; j++)
+        const int di = 4;
+        const int dj = axis < 4 ? di * 2 : di;
+        for (int i = 0; i < di; i++)
         {
-            const float t0 = -1.0f + 2.0f * float(j) / float(dj);
-            const float t1 = -1.0f + 2.0f * float(j + 1) / float(dj);
-            float corners[4][3];
-            ComputeSkyBoxVertex(s0, t0, axis, ctx, corners[0]);
-            ComputeSkyBoxVertex(s0, t1, axis, ctx, corners[1]);
-            ComputeSkyBoxVertex(s1, t1, axis, ctx, corners[2]);
-            ComputeSkyBoxVertex(s1, t0, axis, ctx, corners[3]);
-            for (uint32_t corner : kQuadTri)
+            const float s0 = -1.0f + 2.0f * float(i) / float(di);
+            const float s1 = -1.0f + 2.0f * float(i + 1) / float(di);
+            for (int j = 0; j < dj; j++)
             {
-                QrVertex solid = {};
-                MakeScrollingSkyVertex(corners[corner], ctx, 8.0f, solid);
-                solidVerts.push_back(solid);
-                QrVertex alpha = {};
-                MakeScrollingSkyVertex(corners[corner], ctx, 16.0f, alpha);
-                alphaVerts.push_back(alpha);
+                const float t0 = -1.0f + 2.0f * float(j) / float(dj);
+                const float t1 = -1.0f + 2.0f * float(j + 1) / float(dj);
+                float corners[4][3];
+                ComputeSkyBoxOffset(s0, t0, axis, halfExtent, corners[0]);
+                ComputeSkyBoxOffset(s0, t1, axis, halfExtent, corners[1]);
+                ComputeSkyBoxOffset(s1, t1, axis, halfExtent, corners[2]);
+                ComputeSkyBoxOffset(s1, t0, axis, halfExtent, corners[3]);
+                for (uint32_t corner : kQuadTri)
+                {
+                    QrVertex v = {};
+                    MakeStaticScrollingSkyVertex(corners[corner], v);
+                    outVerts.push_back(v);
+                }
             }
         }
     }
@@ -1049,14 +1059,26 @@ void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings
     ApplyEditorFrameGeneration(instance, settings);
 }
 
+void EditorSceneRuntime::ClearDynamicMaterialCache()
+{
+    m_dynamicMaterialCache.clear();
+    m_dynamicMaterialRawCache[0].clear();
+    m_dynamicMaterialRawCache[1].clear();
+}
+
 bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
                                             const std::string &sourceName,
                                             const uint8_t *palette768,
                                             const EditorSceneLoadOptions &options,
                                             std::string &error)
 {
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
     m_baseSceneCountsCaptured = false;
+    overlayCache.InvalidateSceneTextureIndex();
+    overlayCache.InvalidateOverlayGeometryCaches();
+    overlayCache.ClearStaticEmissiveOverlays();
+    InvalidateHeatHazeCache();
     decorations.clear();
     hasSavedDecorations = false;
     decorationModelCache.clear();
@@ -1180,9 +1202,10 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
                                                  size_t *outLoaded, size_t *outInherited,
                                                  const EditorAssetSource *assets)
 {
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     BuildDocumentNameIndex(&activeDoc, m_activeDocIndex.exact, m_activeDocIndex.stem);
     BuildDocumentNameIndex(baseDoc, m_baseDocIndex.exact, m_baseDocIndex.stem);
+    InvalidatePreparedEmissiveCache();
 
     size_t loaded = 0;
     size_t inherited = 0;
@@ -1210,6 +1233,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
         *outInherited = inherited;
     }
     mediumVolumesDirty = true;
+    RebuildHeatHazeCache();
 }
 
 int EditorSceneRuntime::ApplyConfigText(const std::string &text)
@@ -1321,6 +1345,7 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     ReadEditorLevelSurfacesYaml(levelDoc.Text(), levelKey, surfaceState, hasSavedSurfaces);
     result.hasSurfaces = hasSavedSurfaces;
     RebuildSurfaceMask();
+    InvalidatePreparedEmissiveCache();
 
     return result;
 }
@@ -1461,7 +1486,10 @@ bool EditorSceneRuntime::CreateTextureMaterials(QrInstance instance,
 
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
+    overlayCache.InvalidateSceneTextureIndex();
+    overlayCache.ClearStaticEmissiveOverlays();
     DestroyPoolMaterials(instance);
 
     for (size_t i = 0; i < scene.textures.size(); i++)
@@ -1499,7 +1527,8 @@ bool EditorSceneRuntime::RecreatePoolAndSkyMaterials(QrInstance instance,
 
     materialBakes.Destroy(instance);
     dynamicMaterialBakes.Destroy(instance);
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
+    InvalidatePreparedEmissiveCache();
     DestroyOverlayMaterials(instance);
     DestroySkyMaterials(instance);
     for (QrMaterial &material : textureMaterials)
@@ -1614,6 +1643,7 @@ int32_t EditorSceneRuntime::ResolveOrLoadTexture(QrInstance instance,
     texture.isExternal = true;
     texture.gpuPoolDeferred = !createGpuPoolMaterial;
     scene.textures.push_back(std::move(texture));
+    overlayCache.InvalidateSceneTextureIndex();
 
     QrMaterial material = QR_NO_MATERIAL;
     EditorMaterialEmission emission;
@@ -1749,17 +1779,25 @@ void EditorSceneRuntime::ResolveUnbakedDynamicMaterial(QrInstance instance,
     }
 }
 
-EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
+const EditorDynamicMaterialResult *EditorSceneRuntime::ResolveDynamicMaterialRef(
     QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
     const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
     bool forceEnvBase)
 {
+    auto &rawCache = m_dynamicMaterialRawCache[forceEnvBase ? 1 : 0];
+    if (const auto rawIt = rawCache.find(std::string_view(shaderName)); rawIt != rawCache.end())
+    {
+        return rawIt->second;
+    }
+
     const std::string norm = NormalizeEditorAssetPath(shaderName);
     const std::string cacheKey = forceEnvBase ? (norm + "|env") : norm;
     if (const auto cached = m_dynamicMaterialCache.find(cacheKey);
         cached != m_dynamicMaterialCache.end())
     {
-        return cached->second;
+        const EditorDynamicMaterialResult *ptr = &cached->second;
+        rawCache.emplace(shaderName, ptr);
+        return ptr;
     }
 
     EditorDynamicMaterialResult result;
@@ -1801,8 +1839,20 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
         ResolveUnbakedDynamicMaterial(instance, assets, shaderName, result);
     }
 
-    m_dynamicMaterialCache.emplace(cacheKey, result);
-    return result;
+    const auto [inserted, didInsert] = m_dynamicMaterialCache.emplace(cacheKey, std::move(result));
+    (void)didInsert;
+    const EditorDynamicMaterialResult *ptr = &inserted->second;
+    rawCache.emplace(shaderName, ptr);
+    return ptr;
+}
+
+EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
+    QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
+    const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
+    bool forceEnvBase)
+{
+    return *ResolveDynamicMaterialRef(instance, assets, shaderName, activeDoc, baseDoc,
+                                      forceEnvBase);
 }
 
 EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterizedBatch(
@@ -1997,7 +2047,8 @@ SurfaceOverrideLookup BuildSurfaceOverrideLookup(const EditorSurfaceLevelState &
 
 void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
                                const EditorSurfaceOverride *ov, bool &renderEnabled,
-                               bool &dtalEnabled, int32_t &groupIndex)
+                               EditorSurfaceGenerateMode &mode, float &dlightRadius,
+                               int32_t &groupIndex)
 {
     if (ov == nullptr)
     {
@@ -2010,7 +2061,8 @@ void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
         {
             const EditorSurfaceGroup &grp = state.groups[size_t(grpIdx)];
             renderEnabled = grp.enabled;
-            dtalEnabled = grp.allowDtal;
+            mode = grp.GenerateMode();
+            dlightRadius = std::max(0.0f, grp.dlightRadius);
             groupIndex = grpIdx;
         }
     }
@@ -2018,16 +2070,27 @@ void ApplySurfaceOverrideFlags(const EditorSurfaceLevelState &state,
     {
         renderEnabled = ov->enabled;
     }
-    if (ov->hasAllowDtal)
+    if (ov->generateDlight)
     {
-        dtalEnabled = ov->allowDtal;
+        mode = EditorSurfaceGenerateMode::Dlight;
+    }
+    else if (ov->hasAllowDtal)
+    {
+        mode = ov->allowDtal ? EditorSurfaceGenerateMode::Dtal : EditorSurfaceGenerateMode::None;
+    }
+    if (ov->hasDlightRadius)
+    {
+        dlightRadius = std::max(0.0f, ov->dlightRadius);
     }
 }
 
 struct SurfaceFaceOverrideResult
 {
     bool renderEnabled = true;
+    EditorSurfaceGenerateMode mode = EditorSurfaceGenerateMode::Dtal;
     bool dtalEnabled = true;
+    bool dlightEnabled = false;
+    float dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
     int32_t matGroupIndex = -1;
 };
 
@@ -2037,7 +2100,8 @@ void ResolveSurfaceFaceOverrideState(const EditorScene &scene,
                                      size_t faceIndex, SurfaceFaceOverrideResult &out)
 {
     out.renderEnabled = true;
-    out.dtalEnabled = true;
+    out.mode = EditorSurfaceGenerateMode::Dtal;
+    out.dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
     int32_t resolvedGrp = -1;
     const int32_t islandIdx =
         (surfaceIndex < scene.surfaceFaceToIsland.size() &&
@@ -2048,15 +2112,16 @@ void ResolveSurfaceFaceOverrideState(const EditorScene &scene,
     {
         const auto it = lookup.island.find(scene.surfaceIslands[size_t(islandIdx)].islandKey);
         ApplySurfaceOverrideFlags(state, it != lookup.island.end() ? it->second : nullptr,
-                                  out.renderEnabled, out.dtalEnabled, resolvedGrp);
+                                  out.renderEnabled, out.mode, out.dlightRadius, resolvedGrp);
     }
     if (!lookup.face.empty())
     {
         const auto fit = lookup.face.find(BuildEditorSurfaceFaceKey(scene, surfaceIndex, faceIndex));
         ApplySurfaceOverrideFlags(state, fit != lookup.face.end() ? fit->second : nullptr,
-                                  out.renderEnabled, out.dtalEnabled, resolvedGrp);
+                                  out.renderEnabled, out.mode, out.dlightRadius, resolvedGrp);
     }
-    out.dtalEnabled = out.renderEnabled && out.dtalEnabled;
+    out.dtalEnabled = out.renderEnabled && (out.mode == EditorSurfaceGenerateMode::Dtal);
+    out.dlightEnabled = out.renderEnabled && (out.mode == EditorSurfaceGenerateMode::Dlight);
     out.matGroupIndex =
         (resolvedGrp >= 0 && size_t(resolvedGrp) < state.groups.size() &&
          state.groups[size_t(resolvedGrp)].HasMaterialOverrides())
@@ -2068,9 +2133,13 @@ struct SurfaceMaskScanResult
 {
     std::vector<uint8_t> renderVec;
     std::vector<uint8_t> dtalVec;
+    std::vector<uint8_t> dlightVec;
+    std::vector<float> dlightRadiusVec;
     std::vector<int32_t> groupVec;
     bool anyRenderDisabled = false;
     bool anyDtalDisabled = false;
+    bool anyDlightEnabled = false;
+    bool anyDlightRadiusCustom = false;
     bool anyMatGroup = false;
 };
 
@@ -2081,6 +2150,8 @@ void ScanSurfaceMaskFaces(const EditorScene &scene, const EditorSurfaceLevelStat
     const size_t faceCount = scene.surfaces[surfIdx].faces.size();
     out.renderVec.assign(faceCount, 1u);
     out.dtalVec.assign(faceCount, 1u);
+    out.dlightVec.assign(faceCount, 0u);
+    out.dlightRadiusVec.assign(faceCount, kEditorDefaultSurfaceDlightRadiusUnits);
     out.groupVec.assign(faceCount, -1);
     for (size_t f = 0; f < faceCount; f++)
     {
@@ -2088,9 +2159,15 @@ void ScanSurfaceMaskFaces(const EditorScene &scene, const EditorSurfaceLevelStat
         ResolveSurfaceFaceOverrideState(scene, state, lookup, surfIdx, f, faceOut);
         out.renderVec[f] = faceOut.renderEnabled ? 1u : 0u;
         out.dtalVec[f] = faceOut.dtalEnabled ? 1u : 0u;
+        out.dlightVec[f] = faceOut.dlightEnabled ? 1u : 0u;
+        out.dlightRadiusVec[f] = faceOut.dlightRadius;
         out.groupVec[f] = faceOut.matGroupIndex;
         out.anyRenderDisabled = out.anyRenderDisabled || !faceOut.renderEnabled;
         out.anyDtalDisabled = out.anyDtalDisabled || !faceOut.dtalEnabled;
+        out.anyDlightEnabled = out.anyDlightEnabled || faceOut.dlightEnabled;
+        out.anyDlightRadiusCustom =
+            out.anyDlightRadiusCustom ||
+            (faceOut.dlightRadius != kEditorDefaultSurfaceDlightRadiusUnits);
         out.anyMatGroup = out.anyMatGroup || (faceOut.matGroupIndex >= 0);
     }
 }
@@ -2102,6 +2179,8 @@ void EditorSceneRuntime::ClearSurfaceRuntimeState()
     hasSavedSurfaces = false;
     m_faceRenderMask.clear();
     m_faceDtalMask.clear();
+    m_faceDlightMask.clear();
+    m_faceDlightRadius.clear();
     m_faceGroupIndex.clear();
 }
 
@@ -2114,6 +2193,8 @@ void EditorSceneRuntime::RebuildSurfaceMask()
 
     m_faceRenderMask.assign(scene.surfaces.size(), {});
     m_faceDtalMask.assign(scene.surfaces.size(), {});
+    m_faceDlightMask.assign(scene.surfaces.size(), {});
+    m_faceDlightRadius.assign(scene.surfaces.size(), {});
     m_faceGroupIndex.assign(scene.surfaces.size(), {});
     if (surfaceState.overrides.empty())
     {
@@ -2142,6 +2223,14 @@ void EditorSceneRuntime::RebuildSurfaceMask()
         {
             m_faceDtalMask[s] = std::move(scan.dtalVec);
         }
+        if (scan.anyDlightEnabled)
+        {
+            m_faceDlightMask[s] = std::move(scan.dlightVec);
+        }
+        if (scan.anyDlightRadiusCustom)
+        {
+            m_faceDlightRadius[s] = std::move(scan.dlightRadiusVec);
+        }
         if (scan.anyMatGroup)
         {
             m_faceGroupIndex[s] = std::move(scan.groupVec);
@@ -2167,6 +2256,40 @@ bool EditorSceneRuntime::IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex
         return true;
     }
     return m_faceDtalMask[surfaceIndex][faceIndex] != 0u;
+}
+
+bool EditorSceneRuntime::IsFaceDlightEnabled(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceDlightMask.size() || m_faceDlightMask[surfaceIndex].empty() ||
+        faceIndex >= m_faceDlightMask[surfaceIndex].size())
+    {
+        return false;
+    }
+    return m_faceDlightMask[surfaceIndex][faceIndex] != 0u;
+}
+
+float EditorSceneRuntime::FaceDlightMergeRadius(size_t surfaceIndex, size_t faceIndex) const
+{
+    if (surfaceIndex >= m_faceDlightRadius.size() || m_faceDlightRadius[surfaceIndex].empty() ||
+        faceIndex >= m_faceDlightRadius[surfaceIndex].size())
+    {
+        return kEditorDefaultSurfaceDlightRadiusUnits;
+    }
+    return m_faceDlightRadius[surfaceIndex][faceIndex];
+}
+
+EditorSurfaceGenerateMode EditorSceneRuntime::FaceGenerateMode(size_t surfaceIndex,
+                                                               size_t faceIndex) const
+{
+    if (IsFaceDlightEnabled(surfaceIndex, faceIndex))
+    {
+        return EditorSurfaceGenerateMode::Dlight;
+    }
+    if (IsFaceDtalEnabled(surfaceIndex, faceIndex))
+    {
+        return EditorSurfaceGenerateMode::Dtal;
+    }
+    return EditorSurfaceGenerateMode::None;
 }
 
 bool EditorSceneRuntime::IsIslandRenderEnabled(size_t islandIndex) const
@@ -2209,6 +2332,36 @@ bool EditorSceneRuntime::IsIslandDtalEnabled(size_t islandIndex) const
         }
     }
     return false;
+}
+
+bool EditorSceneRuntime::IsIslandDlightEnabled(size_t islandIndex) const
+{
+    if (islandIndex >= scene.surfaceIslands.size())
+    {
+        return false;
+    }
+    const EditorSurfaceIsland &island = scene.surfaceIslands[islandIndex];
+    for (const uint32_t faceIdx : island.faceIndices)
+    {
+        if (IsFaceDlightEnabled(island.surfaceIndex, faceIdx))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+EditorSurfaceGenerateMode EditorSceneRuntime::IslandGenerateMode(size_t islandIndex) const
+{
+    if (IsIslandDlightEnabled(islandIndex))
+    {
+        return EditorSurfaceGenerateMode::Dlight;
+    }
+    if (IsIslandDtalEnabled(islandIndex))
+    {
+        return EditorSurfaceGenerateMode::Dtal;
+    }
+    return EditorSurfaceGenerateMode::None;
 }
 
 bool EditorSceneRuntime::SurfaceHasAnyDisabledFace(size_t surfaceIndex) const
@@ -2299,10 +2452,350 @@ struct EditorSceneRuntime::SurfaceSlotUploadContext
     QrMaterial fallbackMaterial = QR_NO_MATERIAL;
     std::vector<QrVertex> &meterVertices;
     const EditorRuntimeLogFn &log;
+    float splitCellUnits = 0.0f;
+    uint32_t *splitExtraBudget = nullptr;
 };
 
 namespace
 {
+
+constexpr uint32_t kStaticChunkUploadBudget = 3200u;
+constexpr uint32_t kStaticSplitMinTriangles = 24u;
+constexpr float kStaticSplitMinUnits = 10.0f * kEditorUnitsPerMeter;
+constexpr uint64_t kStaticChunkUniqueIdPrefix = 0x11ull;
+constexpr uint64_t kStaticChunkBackingUniqueIdPrefix = 0x12ull;
+
+struct StaticSplitCandidate
+{
+    size_t surfaceIndex = 0u;
+    uint32_t slotMultiplier = 1u;
+};
+
+struct SpatialCellMesh
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+};
+
+uint64_t PackSpatialCellKey(const QrVertex &a, const QrVertex &b, const QrVertex &c,
+                            float invCellUnits)
+{
+    constexpr int64_t kCoordBias = 1048576;
+    constexpr int64_t kCoordMax = 1048575;
+    auto quantize = [&](int axis) -> uint64_t {
+        const float centroid =
+            (a.position[axis] + b.position[axis] + c.position[axis]) * (1.0f / 3.0f);
+        const int64_t q = std::clamp(int64_t(std::floor(centroid * invCellUnits)),
+                                     -kCoordMax, kCoordMax);
+        return uint64_t(q + kCoordBias) & 0x1FFFFFull;
+    };
+    return (quantize(0) << 42) | (quantize(1) << 21) | quantize(2);
+}
+
+float ComputeMeshAabbExtent(const QrVertex *verts, uint32_t vertCount, const uint32_t *indices,
+                            uint32_t indexCount)
+{
+    if (verts == nullptr || indices == nullptr || vertCount == 0u || indexCount < 3u)
+    {
+        return 0.0f;
+    }
+    float minB[3] = { 1e30f, 1e30f, 1e30f };
+    float maxB[3] = { -1e30f, -1e30f, -1e30f };
+    bool any = false;
+    for (uint32_t i = 0u; i < indexCount; i++)
+    {
+        const uint32_t idx = indices[i];
+        if (idx >= vertCount)
+        {
+            continue;
+        }
+        const float *p = verts[idx].position;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        {
+            continue;
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            minB[k] = std::min(minB[k], p[k]);
+            maxB[k] = std::max(maxB[k], p[k]);
+        }
+        any = true;
+    }
+    if (!any)
+    {
+        return 0.0f;
+    }
+    return std::max({ maxB[0] - minB[0], maxB[1] - minB[1], maxB[2] - minB[2] });
+}
+
+uint32_t CountSurfaceSpatialCells(const EditorSurface &surface, float cellUnits)
+{
+    const uint32_t triCount = uint32_t(surface.indices.size() / 3u);
+    const uint32_t vertCount = uint32_t(surface.vertices.size());
+    const float invCell = 1.0f / cellUnits;
+    std::vector<uint64_t> keys;
+    keys.reserve(triCount);
+    for (uint32_t t = 0u; t < triCount; t++)
+    {
+        const uint32_t i0 = surface.indices[t * 3u + 0u];
+        const uint32_t i1 = surface.indices[t * 3u + 1u];
+        const uint32_t i2 = surface.indices[t * 3u + 2u];
+        if (i0 < vertCount && i1 < vertCount && i2 < vertCount)
+        {
+            keys.push_back(PackSpatialCellKey(surface.vertices[i0], surface.vertices[i1],
+                                              surface.vertices[i2], invCell));
+        }
+    }
+    if (keys.empty())
+    {
+        return 0u;
+    }
+    std::sort(keys.begin(), keys.end());
+    uint32_t uniqueCount = 1u;
+    for (size_t i = 1u; i < keys.size(); i++)
+    {
+        if (keys[i] != keys[i - 1u])
+        {
+            uniqueCount++;
+        }
+    }
+    return uniqueCount;
+}
+
+float ChooseStaticSplitCellUnits(const std::vector<EditorSurface> &surfaces,
+                                 const std::vector<StaticSplitCandidate> &candidates,
+                                 uint32_t extraBudget)
+{
+    static constexpr float kCellSizes[] = {
+        400.0f, 565.6854f, 800.0f, 1131.3708f, 1600.0f, 2262.7417f,
+        3200.0f, 4525.4834f, 6400.0f, 9050.9668f, 12800.0f,
+    };
+    if (candidates.empty() || extraBudget == 0u)
+    {
+        return 0.0f;
+    }
+    for (float cellUnits : kCellSizes)
+    {
+        uint64_t estimatedExtra = 0u;
+        for (const StaticSplitCandidate &cand : candidates)
+        {
+            const uint32_t cells = CountSurfaceSpatialCells(surfaces[cand.surfaceIndex], cellUnits);
+            if (cells > 1u)
+            {
+                estimatedExtra += uint64_t(cells - 1u) * uint64_t(cand.slotMultiplier);
+            }
+            if (estimatedExtra > extraBudget)
+            {
+                break;
+            }
+        }
+        if (estimatedExtra <= extraBudget)
+        {
+            return cellUnits;
+        }
+    }
+    return 0.0f;
+}
+
+void CompactTriangleBucket(const QrVertex *verts, const uint32_t *indices,
+                           const std::vector<uint32_t> &triList,
+                           std::vector<uint32_t> &remap,
+                           std::vector<uint32_t> &touched,
+                           SpatialCellMesh &outCell)
+{
+    outCell.verts.clear();
+    outCell.indices.reserve(triList.size() * 3u);
+    touched.clear();
+    for (uint32_t t : triList)
+    {
+        for (uint32_t k = 0u; k < 3u; k++)
+        {
+            const uint32_t srcIdx = indices[t * 3u + k];
+            uint32_t dstIdx = remap[srcIdx];
+            if (dstIdx == UINT32_MAX)
+            {
+                dstIdx = uint32_t(outCell.verts.size());
+                remap[srcIdx] = dstIdx;
+                touched.push_back(srcIdx);
+                outCell.verts.push_back(verts[srcIdx]);
+            }
+            outCell.indices.push_back(dstIdx);
+        }
+    }
+    for (uint32_t srcIdx : touched)
+    {
+        remap[srcIdx] = UINT32_MAX;
+    }
+}
+
+bool BuildSpatialSplitCells(const QrVertex *verts, uint32_t vertCount, const uint32_t *indices,
+                            uint32_t indexCount, float cellUnits,
+                            std::vector<SpatialCellMesh> &outCells)
+{
+    outCells.clear();
+    if (verts == nullptr || indices == nullptr || vertCount == 0u ||
+        indexCount < kStaticSplitMinTriangles * 3u || cellUnits < kStaticSplitMinUnits)
+    {
+        return false;
+    }
+    if (!(ComputeMeshAabbExtent(verts, vertCount, indices, indexCount) > kStaticSplitMinUnits))
+    {
+        return false;
+    }
+
+    const uint32_t triCount = indexCount / 3u;
+    const float invCell = 1.0f / cellUnits;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
+    for (uint32_t t = 0u; t < triCount; t++)
+    {
+        const uint32_t i0 = indices[t * 3u + 0u];
+        const uint32_t i1 = indices[t * 3u + 1u];
+        const uint32_t i2 = indices[t * 3u + 2u];
+        if (i0 < vertCount && i1 < vertCount && i2 < vertCount)
+        {
+            buckets[PackSpatialCellKey(verts[i0], verts[i1], verts[i2], invCell)].push_back(t);
+        }
+    }
+    if (buckets.size() <= 1u)
+    {
+        return false;
+    }
+
+    std::vector<uint64_t> sortedKeys;
+    sortedKeys.reserve(buckets.size());
+    for (const auto &entry : buckets)
+    {
+        sortedKeys.push_back(entry.first);
+    }
+    std::sort(sortedKeys.begin(), sortedKeys.end());
+
+    std::vector<uint32_t> remap(vertCount, UINT32_MAX);
+    std::vector<uint32_t> touched;
+    outCells.resize(sortedKeys.size());
+    for (size_t i = 0u; i < sortedKeys.size(); i++)
+    {
+        CompactTriangleBucket(verts, indices, buckets[sortedKeys[i]], remap, touched, outCells[i]);
+    }
+    return true;
+}
+
+struct StaticSurfaceGroupMasks
+{
+    const std::vector<std::vector<uint8_t>> &faceRenderMask;
+    const std::vector<std::vector<int32_t>> &faceGroupIndex;
+    const EditorSurfaceLevelState &surfaceState;
+};
+
+bool IsFaceEnabledInMask(const StaticSurfaceGroupMasks &masks, size_t surfIdx, size_t faceIdx)
+{
+    if (surfIdx >= masks.faceRenderMask.size() || masks.faceRenderMask[surfIdx].empty() ||
+        faceIdx >= masks.faceRenderMask[surfIdx].size())
+    {
+        return true;
+    }
+    return masks.faceRenderMask[surfIdx][faceIdx] != 0u;
+}
+
+int32_t FaceGroupInMask(const StaticSurfaceGroupMasks &masks, size_t surfIdx, size_t faceIdx)
+{
+    if (surfIdx >= masks.faceGroupIndex.size() || masks.faceGroupIndex[surfIdx].empty() ||
+        faceIdx >= masks.faceGroupIndex[surfIdx].size())
+    {
+        return -1;
+    }
+    return masks.faceGroupIndex[surfIdx][faceIdx];
+}
+
+void CollectSortedActiveSlots(const EditorSurface &surf, const StaticSurfaceGroupMasks &masks,
+                              size_t surfIdx, std::vector<int32_t> &outSlots)
+{
+    outSlots.clear();
+    for (size_t f = 0; f < surf.faces.size(); f++)
+    {
+        if (!IsFaceEnabledInMask(masks, surfIdx, f))
+        {
+            continue;
+        }
+        const int32_t slot = FaceGroupInMask(masks, surfIdx, f);
+        if (std::find(outSlots.begin(), outSlots.end(), slot) == outSlots.end())
+        {
+            outSlots.push_back(slot);
+        }
+    }
+    std::sort(outSlots.begin(), outSlots.end());
+}
+
+EditorMaterialParams ResolveSlotParams(const EditorMaterialParams &globalParams,
+                                       const EditorSurfaceLevelState &surfaceState, int32_t slot)
+{
+    return (slot < 0 || size_t(slot) >= surfaceState.groups.size())
+               ? globalParams
+               : ApplyEditorSurfaceGroupMaterialOverrides(globalParams,
+                                                          surfaceState.groups[size_t(slot)]);
+}
+
+uint32_t ComputeSurfaceSlotMultiplier(const EditorScene &scene, const EditorSurface &surf,
+                                      const EditorMaterialParams &params)
+{
+    const bool isSky = surf.kind == EditorSurfaceKind::Sky;
+    const bool hasBacking =
+        surf.isCutoutUnderlay && !isSky && HasEnabledSurfaceUnderlayStage(scene, surf, params);
+    return hasBacking ? 2u : 1u;
+}
+
+uint32_t CountStaticBaseUploadsAndCandidates(const EditorScene &scene,
+                                             const EditorMaterialTable &materials,
+                                             const StaticSurfaceGroupMasks &masks,
+                                             const std::vector<uint8_t> &skipProxy,
+                                             std::vector<StaticSplitCandidate> &outCandidates)
+{
+    uint32_t baseUploads = 0u;
+    std::vector<int32_t> slots;
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        if (skipProxy[i] != 0u)
+        {
+            continue;
+        }
+        const EditorSurface &surf = scene.surfaces[i];
+        const bool hasGroups = i < masks.faceGroupIndex.size() && !masks.faceGroupIndex[i].empty();
+        const EditorMaterialParams &globalParams = materials.For(surf);
+        uint32_t surfUploads = 0u;
+        uint32_t slotMultiplier = 1u;
+        if (!hasGroups)
+        {
+            if (ShouldUploadStaticSurface(scene, surf, globalParams))
+            {
+                slotMultiplier = ComputeSurfaceSlotMultiplier(scene, surf, globalParams);
+                surfUploads = slotMultiplier;
+            }
+        }
+        else
+        {
+            CollectSortedActiveSlots(surf, masks, i, slots);
+            for (const int32_t slot : slots)
+            {
+                const EditorMaterialParams sp = ResolveSlotParams(globalParams, masks.surfaceState, slot);
+                if (ShouldUploadStaticSurface(scene, surf, sp))
+                {
+                    const uint32_t mult = ComputeSurfaceSlotMultiplier(scene, surf, sp);
+                    slotMultiplier = std::max(slotMultiplier, mult);
+                    surfUploads += mult;
+                }
+            }
+        }
+        baseUploads += surfUploads;
+        if (surfUploads > 0u && surf.kind != EditorSurfaceKind::Sky &&
+            surf.indices.size() >= kStaticSplitMinTriangles * 3u &&
+            ComputeMeshAabbExtent(surf.vertices.data(), uint32_t(surf.vertices.size()),
+                                  surf.indices.data(), uint32_t(surf.indices.size())) >
+                kStaticSplitMinUnits)
+        {
+            outCandidates.push_back({ i, slotMultiplier });
+        }
+    }
+    return baseUploads;
+}
 
 EditorMaterialParams BuildEffectiveSurfaceSlotParams(const EditorMaterialParams &slotParams,
                                                      bool suppressBaseSurfaceEmission)
@@ -2326,6 +2819,15 @@ uint64_t MakeSurfaceUploadUniqueId(uint64_t taggedPrefix, uint64_t legacyBase, s
     }
     const uint64_t slotBits = uint64_t(slot + 1) & 0xFFFFull;
     return (taggedPrefix << 48) | (uint64_t(surfaceIndex) << 16) | slotBits;
+}
+
+uint64_t MakeSurfaceChunkUploadUniqueId(uint64_t chunkPrefix, size_t surfaceIndex, int32_t slot,
+                                        uint32_t cellOrdinal)
+{
+    const uint64_t surfBits = uint64_t(surfaceIndex) & 0x3FFFFull;
+    const uint64_t slotBits = uint64_t(slot >= 0 ? (slot + 1) : 0) & 0xFFFull;
+    const uint64_t cellBits = uint64_t(cellOrdinal) & 0xFFFFull;
+    return (chunkPrefix << 48) | (surfBits << 28) | (slotBits << 16) | cellBits;
 }
 
 struct SurfaceUploadTintArgs
@@ -2366,6 +2868,121 @@ void ApplySurfaceUploadParamsAndTint(const SurfaceUploadTintArgs &args, QrGeomet
     upload.transform.matrix[2][2] = 1.0f;
 }
 
+struct SurfaceMeshUploadTarget
+{
+    QrInstance instance = nullptr;
+    EditorOverlayCache &overlayCache;
+    const EditorSurface &surface;
+    const SurfaceUploadTintArgs &tintArgs;
+    QrMaterial material = QR_NO_MATERIAL;
+    bool isSkySurface = false;
+    bool hasCutoutBacking = false;
+    std::vector<QrVertex> &meterVertices;
+    const EditorRuntimeLogFn &log;
+};
+
+struct SurfaceMeshUploadSpan
+{
+    uint64_t mainUid = 0;
+    uint64_t backingUid = 0;
+    const QrVertex *verts = nullptr;
+    uint32_t vertCount = 0;
+    const uint32_t *indices = nullptr;
+    uint32_t indexCount = 0;
+};
+
+struct SurfaceSplitChunkArgs
+{
+    size_t surfaceIndex = 0;
+    int32_t slot = -1;
+    float splitCellUnits = 0.0f;
+    uint32_t *splitExtraBudget = nullptr;
+    const SurfaceMeshUploadSpan &sliceSpan;
+};
+
+bool UploadSingleSurfaceMesh(const SurfaceMeshUploadTarget &target,
+                             const SurfaceMeshUploadSpan &span)
+{
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = span.mainUid;
+    upload.flags = target.surface.hasAuthoredNormals
+                       ? 0u
+                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.visibilityType =
+        target.isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = span.vertCount;
+    upload.pVertices = span.verts;
+    upload.indexCount = span.indexCount;
+    upload.pIndices = span.indices;
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = target.material;
+    ApplySurfaceUploadParamsAndTint(target.tintArgs, upload);
+    EditorMetersGeometry(upload, target.meterVertices);
+
+    const QrResult uploadResult = qrUploadGeometry(target.instance, &upload);
+    if (uploadResult != QR_SUCCESS)
+    {
+        EmitLog(target.log, "geometry upload for '" + target.surface.textureName + "': " +
+                                std::string(qrGetResultDescription(uploadResult)));
+        return false;
+    }
+    if (target.hasCutoutBacking)
+    {
+        const CutoutBackingMeshSpan backingSpan{ span.verts, span.vertCount, span.indices,
+                                                 span.indexCount };
+        UploadCutoutBackingGeometry(target.instance,
+                                    target.overlayCache.GetCutoutBackingMaterial(target.instance),
+                                    span.backingUid, target.surface.hasAuthoredNormals,
+                                    backingSpan);
+    }
+    return true;
+}
+
+bool TryUploadSurfaceSplitChunks(const SurfaceMeshUploadTarget &target,
+                                 const SurfaceSplitChunkArgs &args, bool &outResult)
+{
+    std::vector<SpatialCellMesh> splitCells;
+    if (target.isSkySurface || args.splitCellUnits < kStaticSplitMinUnits ||
+        args.splitExtraBudget == nullptr || *args.splitExtraBudget == 0u ||
+        !BuildSpatialSplitCells(args.sliceSpan.verts, args.sliceSpan.vertCount,
+                                args.sliceSpan.indices, args.sliceSpan.indexCount,
+                                args.splitCellUnits, splitCells))
+    {
+        return false;
+    }
+    const uint32_t slotMultiplier = target.hasCutoutBacking ? 2u : 1u;
+    const uint64_t extraCost = uint64_t(splitCells.size() - 1u) * uint64_t(slotMultiplier);
+    if (extraCost > *args.splitExtraBudget)
+    {
+        return false;
+    }
+    *args.splitExtraBudget -= uint32_t(extraCost);
+    for (size_t c = 0u; c < splitCells.size(); c++)
+    {
+        const uint64_t mainUid = MakeSurfaceChunkUploadUniqueId(
+            kStaticChunkUniqueIdPrefix, args.surfaceIndex, args.slot, uint32_t(c));
+        const uint64_t backingUid = MakeSurfaceChunkUploadUniqueId(
+            kStaticChunkBackingUniqueIdPrefix, args.surfaceIndex, args.slot, uint32_t(c));
+        const SurfaceMeshUploadSpan span{
+            mainUid,
+            backingUid,
+            splitCells[c].verts.data(),
+            uint32_t(splitCells[c].verts.size()),
+            splitCells[c].indices.data(),
+            uint32_t(splitCells[c].indices.size()),
+        };
+        if (!UploadSingleSurfaceMesh(target, span))
+        {
+            outResult = false;
+            return true;
+        }
+    }
+    outResult = true;
+    return true;
+}
+
 } // namespace
 
 bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
@@ -2394,27 +3011,9 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         return true;
     }
 
-    const uint64_t uploadUniqueId =
-        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot);
-    const uint64_t backingUniqueId =
-        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot);
-
     const bool isSkySurface = ctx.surface.kind == EditorSurfaceKind::Sky;
-    QrGeometryUploadInfo upload = {};
-    upload.uniqueID = uploadUniqueId;
-    upload.flags = ctx.surface.hasAuthoredNormals
-                       ? 0u
-                       : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
-    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
-    upload.visibilityType =
-        isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-    upload.vertexCount = slice.vertCount;
-    upload.pVertices = slice.verts;
-    upload.indexCount = slice.indexCount;
-    upload.pIndices = slice.indices;
-    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-    upload.geomMaterial.layerMaterials[0] = material;
+    const bool hasCutoutBacking = ctx.surface.isCutoutUnderlay && !isSkySurface &&
+                                  HasEnabledSurfaceUnderlayStage(scene, ctx.surface, slotParams);
     const EditorTexture *surfaceTex =
         (ctx.surface.texture >= 0 && size_t(ctx.surface.texture) < scene.textures.size())
             ? &scene.textures[size_t(ctx.surface.texture)]
@@ -2423,30 +3022,28 @@ bool EditorSceneRuntime::UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx
         ctx.surface, effectiveParams, surfaceTex, emissionMode,
         PassThroughTypeForSurface(ctx.surface.kind), MaterialEmissionOf(material).valid,
     };
-    ApplySurfaceUploadParamsAndTint(tintArgs, upload);
-    EditorMetersGeometry(upload, ctx.meterVertices);
+    const SurfaceMeshUploadTarget target{
+        ctx.instance, overlayCache, ctx.surface, tintArgs, material, isSkySurface,
+        hasCutoutBacking, ctx.meterVertices, ctx.log,
+    };
 
-    const QrResult uploadResult = qrUploadGeometry(ctx.instance, &upload);
-    if (uploadResult != QR_SUCCESS)
+    const SurfaceMeshUploadSpan sliceSpan{
+        MakeSurfaceUploadUniqueId(1ull, 0ull, ctx.surfaceIndex, slot),
+        MakeSurfaceUploadUniqueId(2ull, 0x100000000ull, ctx.surfaceIndex, slot),
+        slice.verts,
+        slice.vertCount,
+        slice.indices,
+        slice.indexCount,
+    };
+    const SurfaceSplitChunkArgs splitArgs{
+        ctx.surfaceIndex, slot, ctx.splitCellUnits, ctx.splitExtraBudget, sliceSpan,
+    };
+    bool splitResult = false;
+    if (TryUploadSurfaceSplitChunks(target, splitArgs, splitResult))
     {
-        EmitLog(ctx.log, "geometry upload for '" + ctx.surface.textureName + "': " +
-                             std::string(qrGetResultDescription(uploadResult)));
-        return false;
+        return splitResult;
     }
-
-    if (ctx.surface.isCutoutUnderlay && !isSkySurface &&
-        HasEnabledSurfaceUnderlayStage(scene, ctx.surface, slotParams))
-    {
-        const CutoutBackingMeshSpan backingSpan{
-            slice.verts,
-            slice.vertCount,
-            slice.indices,
-            slice.indexCount,
-        };
-        UploadCutoutBackingGeometry(ctx.instance, overlayCache.GetCutoutBackingMaterial(ctx.instance),
-                                    backingUniqueId, ctx.surface.hasAuthoredNormals, backingSpan);
-    }
-    return true;
+    return UploadSingleSurfaceMesh(target, sliceSpan);
 }
 
 bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
@@ -2522,12 +3119,19 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
                              base, surfaceState.groups[size_t(grpIdx)])
                        : base;
         },
+        [&](size_t surfaceIndex, size_t faceIndex) {
+            return IsFaceDlightEnabled(surfaceIndex, faceIndex);
+        },
+        [&](size_t surfaceIndex, size_t faceIndex) {
+            return FaceDlightMergeRadius(surfaceIndex, faceIndex);
+        },
     };
 
     EditorDtalBuildResult built;
     BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, built);
     emissiveLights = std::move(built.emissiveLights);
     generatedLightBases = std::move(built.generatedLightBases);
+    InvalidatePreparedEmissiveCache();
 
     if (settings.truelight > 0.0f)
     {
@@ -2541,6 +3145,132 @@ void EditorSceneRuntime::BuildEmissiveLights(QrInstance instance, const EditorAs
     ReapplyGeneratedLights();
     EmitLog(log, "generated lights: " + std::to_string(scene.lights.size()) + " (" +
                      std::to_string(generatedLightBases.size()) + " emitters)");
+}
+
+struct EditorSceneRuntime::StaticSceneUploadArgs
+{
+    QrInstance instance = nullptr;
+    const EditorAssetSource &assets;
+    QrMaterial fallbackMaterial = QR_NO_MATERIAL;
+    std::vector<QrVertex> &meterVertices;
+    const EditorRuntimeLogFn &log;
+};
+
+namespace
+{
+
+void FillSurfaceSlotFaceMask(const StaticSurfaceGroupMasks &groupMasks, size_t surfIndex,
+                             int32_t slot, size_t faceCount, std::vector<uint8_t> &slotMask)
+{
+    slotMask.resize(faceCount);
+    for (size_t f = 0; f < faceCount; f++)
+    {
+        slotMask[f] =
+            (IsFaceEnabledInMask(groupMasks, surfIndex, f) &&
+             FaceGroupInMask(groupMasks, surfIndex, f) == slot)
+                ? 1u
+                : 0u;
+    }
+}
+
+float ChooseStaticSplitBudget(const EditorScene &scene, const EditorMaterialTable &materials,
+                              const StaticSurfaceGroupMasks &groupMasks,
+                              const std::vector<uint8_t> &skipProxy, uint32_t &outExtraBudget)
+{
+    std::vector<StaticSplitCandidate> splitCandidates;
+    const uint32_t baseStaticUploads =
+        CountStaticBaseUploadsAndCandidates(scene, materials, groupMasks, skipProxy,
+                                            splitCandidates);
+    outExtraBudget = kStaticChunkUploadBudget > baseStaticUploads
+                         ? (kStaticChunkUploadBudget - baseStaticUploads)
+                         : 0u;
+    return ChooseStaticSplitCellUnits(scene.surfaces, splitCandidates, outExtraBudget);
+}
+
+bool UploadFallbackStaticMesh(QrInstance instance, const EditorScene &scene,
+                              QrMaterial fallbackMaterial, std::vector<QrVertex> &meterVertices,
+                              const EditorRuntimeLogFn &log)
+{
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = 1;
+    upload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+    upload.geomType = QR_GEOMETRY_TYPE_STATIC;
+    upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = uint32_t(scene.vertices.size());
+    upload.pVertices = scene.vertices.data();
+    upload.indexCount = uint32_t(scene.indices.size());
+    upload.pIndices = scene.indices.data();
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = fallbackMaterial;
+    ApplyEditorMaterial(EditorMaterialParams{}, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    upload.transform.matrix[0][0] = 1.0f;
+    upload.transform.matrix[1][1] = 1.0f;
+    upload.transform.matrix[2][2] = 1.0f;
+    EditorMetersGeometry(upload, meterVertices);
+    if (const QrResult res = qrUploadGeometry(instance, &upload); res != QR_SUCCESS)
+    {
+        EmitLog(log, "geometry upload: " + std::string(qrGetResultDescription(res)));
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool EditorSceneRuntime::UploadStaticSurfaces(const StaticSceneUploadArgs &args,
+                                              uint32_t &outUploadedSurfaces)
+{
+    const StaticSurfaceGroupMasks groupMasks{ m_faceRenderMask, m_faceGroupIndex, surfaceState };
+    std::vector<uint8_t> skipProxy(scene.surfaces.size(), 0u);
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        skipProxy[i] = ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]) ? 1u : 0u;
+    }
+    uint32_t splitExtraBudget = 0u;
+    const float splitCellUnits =
+        ChooseStaticSplitBudget(scene, materials, groupMasks, skipProxy, splitExtraBudget);
+
+    outUploadedSurfaces = 0;
+    std::vector<int32_t> slots;
+    std::vector<uint8_t> slotMask;
+    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    {
+        const EditorSurface &surface = scene.surfaces[i];
+        const bool hasGroups = SurfaceHasMaterialGroups(i);
+        const EditorMaterialParams &globalParams = materials.For(surface);
+        if (skipProxy[i] != 0u ||
+            (!hasGroups && !ShouldUploadStaticSurface(scene, surface, globalParams)))
+        {
+            continue;
+        }
+        SurfaceSlotUploadContext ctx{
+            args.instance, args.assets, i, surface, args.fallbackMaterial, args.meterVertices,
+            args.log, splitCellUnits, &splitExtraBudget,
+        };
+        if (!hasGroups)
+        {
+            if (!UploadSurfaceGeometrySlot(ctx, -1, globalParams, nullptr))
+            {
+                return false;
+            }
+            outUploadedSurfaces++;
+            continue;
+        }
+        CollectSortedActiveSlots(surface, groupMasks, i, slots);
+        for (const int32_t slot : slots)
+        {
+            const EditorMaterialParams slotParams = ResolveSlotParams(globalParams, surfaceState, slot);
+            FillSurfaceSlotFaceMask(groupMasks, i, slot, surface.faces.size(), slotMask);
+            if (!UploadSurfaceGeometrySlot(ctx, slot, slotParams, &slotMask))
+            {
+                return false;
+            }
+        }
+        outUploadedSurfaces++;
+    }
+    return true;
 }
 
 bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
@@ -2561,62 +3291,53 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
 
     materialBakes.BeginPass();
     m_forceRasterizedBatches.clear();
+    overlayCache.InvalidateOverlayGeometryCaches();
+    overlayCache.ClearStaticEmissiveOverlays();
+    RebuildHeatHazeCache();
     RebuildSurfaceMask();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
     m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
+
     uint32_t uploadedSurfaces = 0;
     std::vector<QrVertex> meterVertices;
-    for (size_t i = 0; i < scene.surfaces.size(); i++)
+    const StaticSceneUploadArgs uploadArgs{
+        instance, assets, fallbackMaterial, meterVertices, log,
+    };
+    if (!UploadStaticSurfaces(uploadArgs, uploadedSurfaces))
     {
-        if ((!SurfaceHasMaterialGroups(i) &&
-             !ShouldUploadStaticSurface(scene, scene.surfaces[i], materials.For(scene.surfaces[i]))) ||
-            ShouldSkipMergedOverlayProxySurface(scene.surfaces[i]))
-        {
-            continue;
-        }
-        if (!UploadSurfaceGeometry(instance, assets, i, fallbackMaterial, meterVertices, log))
-        {
-            return false;
-        }
-        uploadedSurfaces++;
+        return false;
     }
 
     UploadPromotedOverlayGeometries(instance, assets, fallbackMaterial, meterVertices);
 
-    if (scene.surfaces.empty() && !scene.vertices.empty() && !scene.indices.empty())
+    if (scene.surfaces.empty() && !scene.vertices.empty() && !scene.indices.empty() &&
+        !UploadFallbackStaticMesh(instance, scene, fallbackMaterial, meterVertices, log))
     {
-        QrGeometryUploadInfo upload = {};
-        upload.uniqueID = 1;
-        upload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
-        upload.geomType = QR_GEOMETRY_TYPE_STATIC;
-        upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-        upload.vertexCount = uint32_t(scene.vertices.size());
-        upload.pVertices = scene.vertices.data();
-        upload.indexCount = uint32_t(scene.indices.size());
-        upload.pIndices = scene.indices.data();
-        upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-        upload.geomMaterial.layerMaterials[0] = fallbackMaterial;
-        ApplyEditorMaterial(EditorMaterialParams{}, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
-        upload.transform.matrix[0][0] = 1.0f;
-        upload.transform.matrix[1][1] = 1.0f;
-        upload.transform.matrix[2][2] = 1.0f;
-        EditorMetersGeometry(upload, meterVertices);
-        if (const QrResult res = qrUploadGeometry(instance, &upload); res != QR_SUCCESS)
-        {
-            EmitLog(log, "geometry upload: " + std::string(qrGetResultDescription(res)));
-            return false;
-        }
+        return false;
     }
 
     EmitLog(log, "geometry upload: " + std::to_string(uploadedSurfaces) + " surfaces");
+
+    if (!scene.overlaySurfaces.empty())
+    {
+        const EditorOverlaySceneUploadOptions overlayOpts{
+            &scene,      &materials, &assets,
+            nullptr,     settings.truelight > 0.0f, settings.emissiveNee,
+            0.0f,        nullptr,    &overlayState,
+            &authoredDecalMeshes, BaseOverlaySurfaceCount(),
+        };
+        UploadEditorStaticEmissiveOverlays(instance, overlayOpts, overlayCache);
+    }
 
     const QrResult submitResult = qrSubmitStaticGeometries(instance);
     if (submitResult == QR_SUCCESS)
     {
         materialBakes.EndPass(instance);
         UploadMediumVolumes(instance, nullptr, log);
+    }
+    else
+    {
+        overlayCache.ClearStaticEmissiveOverlays();
     }
 
     EmitLog(log, "material bakes: " + std::to_string(materialBakes.Count()));
@@ -2761,10 +3482,10 @@ void EditorSceneRuntime::UploadSky(QrInstance instance, const float cameraOrigin
         return;
     }
 
+    const float halfExtent = std::max(skyDistance * 0.5f, 512.0f) / std::sqrt(3.0f);
     const ScrollingSkyContext ctx{
         cameraOrigin,
-        timeSeconds,
-        std::max(skyDistance * 0.5f, 512.0f) / std::sqrt(3.0f),
+        halfExtent,
     };
     const float visibleSkyScale =
         std::max(0.0f, settings.skyScale * settings.skyBrightness * settings.brightness);
@@ -2795,31 +3516,39 @@ void EditorSceneRuntime::UploadSky(QrInstance instance, const float cameraOrigin
         return;
     }
 
-    std::vector<QrVertex> solidVerts;
-    std::vector<QrVertex> alphaVerts;
-    solidVerts.reserve(1152);
-    alphaVerts.reserve(1152);
-    for (int axis = 0; axis < 6; axis++)
+    if (m_cachedScrollingSkyHalfExtent != halfExtent || m_cachedScrollingSkyVerts.empty())
     {
-        AppendScrollingSkyFace(axis, ctx, solidVerts, alphaVerts);
+        RebuildScrollingSkyMesh(halfExtent, m_cachedScrollingSkyVerts);
+        m_cachedScrollingSkyHalfExtent = halfExtent;
     }
+
+    const float solidScroll = float(std::fmod(timeSeconds * 8.0, 128.0)) * (1.0f / 128.0f);
+    const float alphaScroll = float(std::fmod(timeSeconds * 16.0, 128.0)) * (1.0f / 128.0f);
 
     QrRasterizedGeometryUploadInfo upload = {};
     upload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY;
     upload.transform.matrix[0][0] = 1.0f;
     upload.transform.matrix[1][1] = 1.0f;
     upload.transform.matrix[2][2] = 1.0f;
+    upload.transform.matrix[0][3] = EditorMetersLength(cameraOrigin[0]);
+    upload.transform.matrix[1][3] = EditorMetersLength(cameraOrigin[1]);
+    upload.transform.matrix[2][3] = EditorMetersLength(cameraOrigin[2]);
     upload.color = skyColor;
-
-    upload.vertexCount = uint32_t(solidVerts.size());
-    upload.pVertices = solidVerts.data();
+    upload.vertexCount = uint32_t(m_cachedScrollingSkyVerts.size());
+    upload.pVertices = m_cachedScrollingSkyVerts.data();
+    upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+    upload.texCoordScale[0] = 1.0f;
+    upload.texCoordScale[1] = 1.0f;
+    upload.texCoordOffset[0] = solidScroll;
+    upload.texCoordOffset[1] = solidScroll;
     upload.material = skySolidMaterial;
     qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
 
-    upload.vertexCount = uint32_t(alphaVerts.size());
-    upload.pVertices = alphaVerts.data();
     upload.material = skyAlphaMaterial;
-    upload.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+    upload.texCoordOffset[0] = alphaScroll;
+    upload.texCoordOffset[1] = alphaScroll;
+    upload.pipelineState =
+        QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
     upload.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
     upload.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
@@ -2979,13 +3708,113 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
     return lastResult;
 }
 
+namespace
+{
+
+struct EmissiveAreaUploadSources
+{
+    const EditorScene &scene;
+    const EditorMaterialTable &materials;
+    const std::vector<EditorEmissiveLight> &emissiveLights;
+    const EditorPreparedEmissiveBatch &prepared;
+    const std::vector<EditorEmissiveLight> *extraDynamicLights = nullptr;
+    float timeSeconds = 0.0f;
+};
+
+QrResult UploadPreparedDtalGroups(QrInstance instance, const EditorPreparedEmissiveBatch &prepared,
+                                  const EditorRuntimeLogFn &log)
+{
+    if (prepared.groups.empty())
+    {
+        return QR_SUCCESS;
+    }
+    const QrDtalGroupUploadBatch batch{
+        uint32_t(prepared.groups.size()),
+        prepared.groups.data(),
+        uint32_t(prepared.members.size()),
+        prepared.members.data(),
+    };
+    const QrResult result = qrUploadDtalGroups(instance, &batch);
+    if (result != QR_SUCCESS)
+    {
+        EmitLog(log, "dtal groups: " + std::string(qrGetResultDescription(result)));
+    }
+    return result;
+}
+
+QrResult UploadEmissiveAreaLights(QrInstance instance, const EmissiveAreaUploadSources &src,
+                                  std::vector<QrTexturedAreaLightUploadInfo> &scratch)
+{
+    const size_t extraCount =
+        src.extraDynamicLights != nullptr ? src.extraDynamicLights->size() : 0u;
+    if (src.prepared.animatedIndices.empty() && extraCount == 0u)
+    {
+        return src.prepared.singletons.empty()
+                   ? QR_SUCCESS
+                   : qrUploadTexturedAreaLights(instance, src.prepared.singletons.data(),
+                                                uint32_t(src.prepared.singletons.size()));
+    }
+
+    scratch.clear();
+    scratch.reserve(src.prepared.singletons.size() + src.prepared.animatedIndices.size() +
+                    extraCount);
+    scratch.insert(scratch.end(), src.prepared.singletons.begin(), src.prepared.singletons.end());
+    for (size_t idx : src.prepared.animatedIndices)
+    {
+        const EditorEmissiveLight &entry = src.emissiveLights[idx];
+        QrTexturedAreaLightUploadInfo info = entry.info;
+        ApplyEditorSurfaceAnimatedTcModsToAreaLight(src.scene, src.materials, entry.surfaceIndex,
+                                                    src.timeSeconds, info);
+        EditorMetersAreaLight(info);
+        scratch.push_back(info);
+    }
+    if (src.extraDynamicLights != nullptr)
+    {
+        for (const EditorEmissiveLight &dyn : *src.extraDynamicLights)
+        {
+            QrTexturedAreaLightUploadInfo info = dyn.info;
+            EditorMetersAreaLight(info);
+            scratch.push_back(info);
+        }
+    }
+    return scratch.empty()
+               ? QR_SUCCESS
+               : qrUploadTexturedAreaLights(instance, scratch.data(), uint32_t(scratch.size()));
+}
+
+} // namespace
+
 QrResult EditorSceneRuntime::UploadEmissiveLights(
     QrInstance instance, float timeSeconds,
     const std::vector<EditorEmissiveLight> *extraDynamicLights,
     const EditorRuntimeLogFn &log) const
 {
-    const QrResult result = UploadEditorEmissiveLights(instance, scene, materials, emissiveLights,
-                                                       timeSeconds, extraDynamicLights);
+    const size_t extraCount = extraDynamicLights != nullptr ? extraDynamicLights->size() : 0u;
+    if (instance == nullptr || (emissiveLights.empty() && extraCount == 0u))
+    {
+        return QR_SUCCESS;
+    }
+
+    const int32_t maxGroups = std::max<int32_t>(0, settings.dtalMaxGroups);
+    if (!m_preparedEmissiveCacheValid || m_preparedEmissiveCache.maxGroups != maxGroups)
+    {
+        BuildPreparedEditorEmissiveBatch(scene, materials, emissiveLights, maxGroups,
+                                         m_preparedEmissiveCache);
+        m_preparedEmissiveCacheValid = true;
+    }
+
+    const QrResult groupResult =
+        UploadPreparedDtalGroups(instance, m_preparedEmissiveCache, log);
+    if (groupResult != QR_SUCCESS)
+    {
+        return groupResult;
+    }
+
+    const EmissiveAreaUploadSources areaSources{
+        scene, materials, emissiveLights, m_preparedEmissiveCache, extraDynamicLights, timeSeconds,
+    };
+    const QrResult result =
+        UploadEmissiveAreaLights(instance, areaSources, m_emissiveUploadScratch);
     if (result != QR_SUCCESS)
     {
         EmitLog(log, "area lights: " + std::string(qrGetResultDescription(result)));
@@ -3158,27 +3987,65 @@ void AppendLightHeatHazePrimitives(const std::vector<EditorLight> &lights, uint3
     }
 }
 
+void HashMixU64(uint64_t &hash, uint64_t value)
+{
+    hash ^= value;
+    hash *= 1099511628211ull;
+}
+
+uint64_t ComputeHeatHazeMaterialsHash(const EditorMaterialTable &materials)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const size_t count = materials.Count();
+    HashMixU64(hash, uint64_t(count));
+    for (size_t i = 0; i < count; i++)
+    {
+        const EditorMaterialParams &params = materials.At(i);
+        const uint64_t flags = (params.enabled ? 1ull : 0ull) | (params.heatHaze ? 2ull : 0ull);
+        HashMixU64(hash, flags);
+        if (params.enabled && params.heatHaze && params.heatHazeStrength > 0.0f)
+        {
+            HashMixU64(hash, uint64_t(i));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeStrength)));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeRadius)));
+            HashMixU64(hash, uint64_t(std::bit_cast<uint32_t>(params.heatHazeHeight)));
+        }
+    }
+    return hash;
+}
+
 } // namespace
 
-QrResult EditorSceneRuntime::UploadDistortions(
-    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+void EditorSceneRuntime::InvalidateHeatHazeCache() const
 {
-    if (instance == nullptr)
-    {
-        return QR_SUCCESS;
-    }
+    m_cachedHeatHazePrimitives.clear();
+    m_heatHazeCachedSurfacesData = nullptr;
+    m_heatHazeCachedSurfacesSize = 0;
+    m_heatHazeMaterialsHash = 0;
+    m_heatHazeCacheValid = false;
+}
 
-    std::vector<QrDistortionPrimitive> primitives;
-    uint32_t seedCounter = 1u;
-    AppendLightHeatHazePrimitives(scene.lights, seedCounter, primitives);
-    AppendLightHeatHazePrimitives(customLights, seedCounter, primitives);
+void EditorSceneRuntime::RebuildHeatHazeCache() const
+{
+    m_cachedHeatHazePrimitives.clear();
+    m_heatHazeCachedSurfacesData = scene.surfaces.data();
+    m_heatHazeCachedSurfacesSize = scene.surfaces.size();
+    m_heatHazeMaterialsHash = ComputeHeatHazeMaterialsHash(materials);
+    m_heatHazeCacheValid = true;
 
-    for (const EditorLevelEffect &effect : levelEffects)
+    bool anyMaterialHeatHaze = false;
+    for (size_t i = 0; i < materials.Count(); i++)
     {
-        if (qray::fx::LevelEffectHasDistortion(effect))
+        const EditorMaterialParams &params = materials.At(i);
+        if (params.enabled && params.heatHaze && params.heatHazeStrength > 0.0f)
         {
-            primitives.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+            anyMaterialHeatHaze = true;
+            break;
         }
+    }
+    if (!anyMaterialHeatHaze)
+    {
+        return;
     }
 
     std::vector<HeatHazeBoundsCluster> clusters;
@@ -3197,20 +4064,57 @@ QrResult EditorSceneRuntime::UploadDistortions(
         CollectSurfaceHeatHazeClusters(surface, clusters);
         for (const HeatHazeBoundsCluster &box : clusters)
         {
-            primitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, seedCounter++));
+            m_cachedHeatHazePrimitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, 0u));
         }
+    }
+}
+
+QrResult EditorSceneRuntime::UploadDistortions(
+    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+{
+    if (instance == nullptr)
+    {
+        return QR_SUCCESS;
+    }
+
+    const uint64_t matHash = ComputeHeatHazeMaterialsHash(materials);
+    if (!m_heatHazeCacheValid || m_heatHazeCachedSurfacesData != scene.surfaces.data() ||
+        m_heatHazeCachedSurfacesSize != scene.surfaces.size() || m_heatHazeMaterialsHash != matHash)
+    {
+        RebuildHeatHazeCache();
+    }
+
+    m_distortionScratch.clear();
+    uint32_t seedCounter = 1u;
+    AppendLightHeatHazePrimitives(scene.lights, seedCounter, m_distortionScratch);
+    AppendLightHeatHazePrimitives(customLights, seedCounter, m_distortionScratch);
+
+    for (const EditorLevelEffect &effect : levelEffects)
+    {
+        if (qray::fx::LevelEffectHasDistortion(effect))
+        {
+            m_distortionScratch.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+        }
+    }
+
+    for (QrDistortionPrimitive prim : m_cachedHeatHazePrimitives)
+    {
+        prim.seed = float(seedCounter++) * 0.61f;
+        m_distortionScratch.push_back(prim);
     }
 
     if (extraPrimitives != nullptr && !extraPrimitives->empty())
     {
-        primitives.insert(primitives.end(), extraPrimitives->begin(), extraPrimitives->end());
+        m_distortionScratch.insert(m_distortionScratch.end(), extraPrimitives->begin(),
+                                   extraPrimitives->end());
     }
-    entityEffectsRuntime.CollectDistortions(primitives);
-    if (primitives.empty())
+    entityEffectsRuntime.CollectDistortions(m_distortionScratch);
+    if (m_distortionScratch.empty())
     {
         return QR_SUCCESS;
     }
-    return qrUploadDistortions(instance, uint32_t(primitives.size()), primitives.data());
+    return qrUploadDistortions(instance, uint32_t(m_distortionScratch.size()),
+                               m_distortionScratch.data());
 }
 
 void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float viewerPos[3],
@@ -3303,11 +4207,12 @@ void EditorSceneRuntime::DestroyPoolMaterials(QrInstance instance)
     textureEmissions.clear();
     textureIndexByName.clear();
     missingExternalTextures.clear();
-    m_dynamicMaterialCache.clear();
+    ClearDynamicMaterialCache();
     while (!scene.textures.empty() && scene.textures.back().isExternal)
     {
         scene.textures.pop_back();
     }
+    overlayCache.InvalidateSceneTextureIndex();
 }
 
 void EditorSceneRuntime::DestroySkyMaterials(QrInstance instance)
@@ -3875,6 +4780,165 @@ bool RaycastSurfaceFloorZ(const EditorSurface &surface, float px, float py, floa
     return updated;
 }
 
+struct FloorTriEntry
+{
+    uint32_t surfaceIndex = 0u;
+    uint32_t indexOffset = 0u;
+    float minX = 0.0f;
+    float minY = 0.0f;
+    float minZ = 0.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    float maxZ = 0.0f;
+    float centerX = 0.0f;
+    float centerY = 0.0f;
+};
+
+struct FloorBvhNode
+{
+    float minX = 0.0f;
+    float minY = 0.0f;
+    float minZ = 0.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    float maxZ = 0.0f;
+    uint32_t first = 0u;
+    uint32_t count = 0u;
+    uint32_t left = 0u;
+    uint32_t right = 0u;
+};
+
+void ComputeFloorTriRangeBounds(const std::vector<FloorTriEntry> &tris, uint32_t begin, uint32_t end,
+                                FloorBvhNode &node)
+{
+    node.minX = node.minY = node.minZ = 1e30f;
+    node.maxX = node.maxY = node.maxZ = -1e30f;
+    for (uint32_t i = begin; i < end; i++)
+    {
+        const FloorTriEntry &e = tris[i];
+        node.minX = std::min(node.minX, e.minX);
+        node.minY = std::min(node.minY, e.minY);
+        node.minZ = std::min(node.minZ, e.minZ);
+        node.maxX = std::max(node.maxX, e.maxX);
+        node.maxY = std::max(node.maxY, e.maxY);
+        node.maxZ = std::max(node.maxZ, e.maxZ);
+    }
+}
+
+uint32_t BuildFloorBvhRecursive(std::vector<FloorTriEntry> &tris,
+                                std::vector<FloorBvhNode> &nodes, uint32_t begin, uint32_t end)
+{
+    const uint32_t nodeIdx = uint32_t(nodes.size());
+    nodes.emplace_back();
+    ComputeFloorTriRangeBounds(tris, begin, end, nodes[nodeIdx]);
+    const uint32_t count = end - begin;
+    if (count <= 8u)
+    {
+        nodes[nodeIdx].first = begin;
+        nodes[nodeIdx].count = count;
+        return nodeIdx;
+    }
+
+    const bool splitX = (nodes[nodeIdx].maxX - nodes[nodeIdx].minX) >=
+                        (nodes[nodeIdx].maxY - nodes[nodeIdx].minY);
+    const uint32_t mid = begin + count / 2u;
+    std::nth_element(
+        tris.begin() + ptrdiff_t(begin), tris.begin() + ptrdiff_t(mid),
+        tris.begin() + ptrdiff_t(end),
+        [splitX](const FloorTriEntry &a, const FloorTriEntry &b) {
+            return splitX ? (a.centerX < b.centerX) : (a.centerY < b.centerY);
+        });
+    const uint32_t left = BuildFloorBvhRecursive(tris, nodes, begin, mid);
+    const uint32_t right = BuildFloorBvhRecursive(tris, nodes, mid, end);
+    nodes[nodeIdx].left = left;
+    nodes[nodeIdx].right = right;
+    return nodeIdx;
+}
+
+float ComputeFloorTriXyPad(const float v0[3], const float v1[3], const float v2[3])
+{
+    const float e0 = std::hypot(v1[0] - v0[0], v1[1] - v0[1]);
+    const float e1 = std::hypot(v2[0] - v1[0], v2[1] - v1[1]);
+    const float e2 = std::hypot(v0[0] - v2[0], v0[1] - v2[1]);
+    const float minEdge = std::min({ e0, e1, e2 });
+    return std::min(2.0f, std::max(0.01f, 1.5e-4f / std::max(minEdge, 1e-4f)));
+}
+
+void AppendSurfaceFloorTris(const EditorSurface &surface, uint32_t surfaceIndex,
+                            std::vector<FloorTriEntry> &outTris)
+{
+    const size_t vertCount = surface.vertices.size();
+    for (size_t i = 0; i + 2u < surface.indices.size(); i += 3u)
+    {
+        const uint32_t i0 = surface.indices[i];
+        const uint32_t i1 = surface.indices[i + 1u];
+        const uint32_t i2 = surface.indices[i + 2u];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
+        {
+            continue;
+        }
+        const float *v0 = surface.vertices[i0].position;
+        const float *v1 = surface.vertices[i1].position;
+        const float *v2 = surface.vertices[i2].position;
+        const float area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+        if (std::fabs(area) <= 1e-6f)
+        {
+            continue;
+        }
+        const float pad = ComputeFloorTriXyPad(v0, v1, v2);
+        FloorTriEntry e;
+        e.surfaceIndex = surfaceIndex;
+        e.indexOffset = uint32_t(i);
+        e.minX = std::min({ v0[0], v1[0], v2[0] }) - pad;
+        e.minY = std::min({ v0[1], v1[1], v2[1] }) - pad;
+        e.minZ = std::min({ v0[2], v1[2], v2[2] });
+        e.maxX = std::max({ v0[0], v1[0], v2[0] }) + pad;
+        e.maxY = std::max({ v0[1], v1[1], v2[1] }) + pad;
+        e.maxZ = std::max({ v0[2], v1[2], v2[2] });
+        e.centerX = (v0[0] + v1[0] + v2[0]) * (1.0f / 3.0f);
+        e.centerY = (v0[1] + v1[1] + v2[1]) * (1.0f / 3.0f);
+        outTris.push_back(e);
+    }
+}
+
+struct SurfaceFloorBvh
+{
+    bool built = false;
+    std::vector<const std::string *> surfaceEffNames;
+    std::vector<FloorTriEntry> tris;
+    std::vector<FloorBvhNode> nodes;
+
+    void EnsureBuilt(const EditorScene &scene, const EditorMaterialTable &materials)
+    {
+        if (built)
+        {
+            return;
+        }
+        built = true;
+        surfaceEffNames.assign(scene.surfaces.size(), nullptr);
+        for (size_t s = 0; s < scene.surfaces.size(); s++)
+        {
+            const EditorSurface &other = scene.surfaces[s];
+            if (other.kind == EditorSurfaceKind::Sky || other.kind == EditorSurfaceKind::Teleport)
+            {
+                continue;
+            }
+            const EditorMaterialParams &otherMat = materials.For(other);
+            if (!otherMat.enabled || otherMat.particleMedium != EditorParticleMediumType::None)
+            {
+                continue;
+            }
+            surfaceEffNames[s] = &materials.EffectiveNameFor(other);
+            AppendSurfaceFloorTris(other, uint32_t(s), tris);
+        }
+        if (!tris.empty())
+        {
+            nodes.reserve(tris.size() / 2u + 8u);
+            BuildFloorBvhRecursive(tris, nodes, 0u, uint32_t(tris.size()));
+        }
+    }
+};
+
 struct MediumFallbackCtx
 {
     const EditorScene &scene;
@@ -3883,6 +4947,7 @@ struct MediumFallbackCtx
     const std::string &matName;
     const EditorMaterialParams &params;
     bool surfaceIsOpaque = true;
+    SurfaceFloorBvh *floorBvh = nullptr;
 };
 
 struct MediumVerticalProbe
@@ -3892,8 +4957,22 @@ struct MediumVerticalProbe
     float maxZ = 0.0f;
 };
 
-bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
-                           float &outFloorZ)
+bool FloorBvhNodeCouldHit(const FloorBvhNode &n, const MediumVerticalProbe &probe, bool hasHit,
+                          float bestZ)
+{
+    if (probe.px < n.minX || probe.px > n.maxX || probe.py < n.minY || probe.py > n.maxY)
+    {
+        return false;
+    }
+    if (n.minZ >= probe.maxZ)
+    {
+        return false;
+    }
+    return !hasHit || n.maxZ > bestZ;
+}
+
+bool RaycastFloorBruteForce(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
+                            float &outFloorZ)
 {
     bool hasHit = false;
     float bestZ = 0.0f;
@@ -3915,6 +4994,107 @@ bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalPro
             continue;
         }
         RaycastSurfaceFloorZ(other, probe.px, probe.py, probe.maxZ, bestZ, hasHit);
+    }
+    outFloorZ = bestZ;
+    return hasHit;
+}
+
+bool FloorTriEntryCouldHit(const FloorTriEntry &e, const MediumFallbackCtx &ctx,
+                           const MediumVerticalProbe &probe, bool hasHit, float bestZ)
+{
+    if (e.surfaceIndex == ctx.surfaceIndex || probe.px < e.minX || probe.px > e.maxX ||
+        probe.py < e.minY || probe.py > e.maxY || e.minZ >= probe.maxZ)
+    {
+        return false;
+    }
+    return !hasHit || e.maxZ > bestZ;
+}
+
+void RaycastFloorBvhLeaf(const FloorBvhNode &n, const MediumFallbackCtx &ctx,
+                         const MediumVerticalProbe &probe, bool &ioHasHit, float &ioBestZ)
+{
+    for (uint32_t k = 0u; k < n.count; k++)
+    {
+        const FloorTriEntry &e = ctx.floorBvh->tris[n.first + k];
+        if (!FloorTriEntryCouldHit(e, ctx, probe, ioHasHit, ioBestZ))
+        {
+            continue;
+        }
+        const std::string *effName = ctx.floorBvh->surfaceEffNames[e.surfaceIndex];
+        if (effName != nullptr && EqualsIgnoreCaseRuntime(*effName, ctx.matName))
+        {
+            continue;
+        }
+        const EditorSurface &surf = ctx.scene.surfaces[e.surfaceIndex];
+        float z = 0.0f;
+        if (HitDownwardTriangleZ(probe.px, probe.py, probe.maxZ,
+                                 surf.vertices[surf.indices[e.indexOffset]].position,
+                                 surf.vertices[surf.indices[e.indexOffset + 1u]].position,
+                                 surf.vertices[surf.indices[e.indexOffset + 2u]].position, z) &&
+            (!ioHasHit || z > ioBestZ))
+        {
+            ioBestZ = z;
+            ioHasHit = true;
+        }
+    }
+}
+
+void PushFloorBvhChildren(const std::vector<FloorBvhNode> &nodes, const FloorBvhNode &n,
+                          const MediumVerticalProbe &probe, bool hasHit, float bestZ,
+                          uint32_t stack[64], uint32_t &ioSp)
+{
+    const bool pushLeft = FloorBvhNodeCouldHit(nodes[n.left], probe, hasHit, bestZ);
+    const bool pushRight = FloorBvhNodeCouldHit(nodes[n.right], probe, hasHit, bestZ);
+    if (pushLeft && pushRight && ioSp + 2u <= 64u)
+    {
+        const bool leftHigher = nodes[n.left].maxZ >= nodes[n.right].maxZ;
+        stack[ioSp++] = leftHigher ? n.right : n.left;
+        stack[ioSp++] = leftHigher ? n.left : n.right;
+        return;
+    }
+    if (pushLeft && ioSp < 64u)
+    {
+        stack[ioSp++] = n.left;
+    }
+    else if (pushRight && ioSp < 64u)
+    {
+        stack[ioSp++] = n.right;
+    }
+}
+
+bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
+                           float &outFloorZ)
+{
+    if (ctx.floorBvh == nullptr)
+    {
+        return RaycastFloorBruteForce(ctx, probe, outFloorZ);
+    }
+
+    ctx.floorBvh->EnsureBuilt(ctx.scene, ctx.materials);
+    if (ctx.floorBvh->nodes.empty())
+    {
+        outFloorZ = 0.0f;
+        return false;
+    }
+
+    bool hasHit = false;
+    float bestZ = 0.0f;
+    uint32_t stack[64] = {};
+    uint32_t sp = 0u;
+    stack[sp++] = 0u;
+    while (sp > 0u)
+    {
+        const FloorBvhNode &n = ctx.floorBvh->nodes[stack[--sp]];
+        if (!FloorBvhNodeCouldHit(n, probe, hasHit, bestZ))
+        {
+            continue;
+        }
+        if (n.count > 0u)
+        {
+            RaycastFloorBvhLeaf(n, ctx, probe, hasHit, bestZ);
+            continue;
+        }
+        PushFloorBvhChildren(ctx.floorBvh->nodes, n, probe, hasHit, bestZ, stack, sp);
     }
     outFloorZ = bestZ;
     return hasHit;
@@ -4191,6 +5371,7 @@ void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
     std::vector<TaggedMediumBox> boxes;
     std::vector<MediumSurfaceSample> allSamples;
     std::vector<MediumSurfaceSample> unmatchedSamples;
+    SurfaceFloorBvh floorBvh;
 
     for (size_t s = 0; s < scene.surfaces.size(); s++)
     {
@@ -4233,7 +5414,9 @@ void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
         }
         if (!unmatchedSamples.empty())
         {
-            const MediumFallbackCtx fbCtx{ scene, materials, s, matName, params, surfaceIsOpaque };
+            const MediumFallbackCtx fbCtx{
+                scene, materials, s, matName, params, surfaceIsOpaque, &floorBvh,
+            };
             BuildFallbackSurfaceBoxes(fbCtx, unmatchedSamples, boxes);
         }
     }
@@ -4722,12 +5905,27 @@ void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
     vectorFieldCache.clear();
 }
 
+void EditorSceneRuntime::InvalidatePreparedEmissiveCache()
+{
+    m_preparedEmissiveCacheValid = false;
+}
+
+void EditorSceneRuntime::ClearPreparedEmissiveCache()
+{
+    m_preparedEmissiveCacheValid = false;
+    m_preparedEmissiveCache = EditorPreparedEmissiveBatch{};
+    m_emissiveUploadScratch.clear();
+}
+
 void EditorSceneRuntime::ClearTransientGpuCaches()
 {
     emissiveLights.clear();
-    m_dynamicMaterialCache.clear();
+    ClearPreparedEmissiveCache();
+    ClearDynamicMaterialCache();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();
+    InvalidateHeatHazeCache();
+    m_distortionScratch.clear();
     particlesDirty = true;
     mediumVolumesDirty = true;
 }
@@ -5253,6 +6451,7 @@ int32_t EditorSceneRuntime::EnsureDecorationTexture(QrInstance instance, const E
     EditorTexture copy = tex;
     copy.isExternal = false;
     scene.textures.push_back(std::move(copy));
+    overlayCache.InvalidateSceneTextureIndex();
 
     if (instance != nullptr && textureMaterials.size() == scene.textures.size() - 1u)
     {
@@ -5526,6 +6725,8 @@ void EditorSceneRuntime::RebuildDecorationSceneGeometry(
     scene.surfaces.resize(std::min(m_baseSurfaceCount, scene.surfaces.size()));
     scene.overlaySurfaces.resize(std::min(m_baseOverlaySurfaceCount, scene.overlaySurfaces.size()));
     scene.aliasInstances.resize(std::min(m_baseAliasInstanceCount, scene.aliasInstances.size()));
+    overlayCache.InvalidateOverlayGeometryCaches();
+    InvalidateHeatHazeCache();
 
     StaticDecorationBatchContext ctx;
     ctx.instance = instance;
@@ -5654,7 +6855,8 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
     }
     SetIdentityMatrix3x4(upload.transform);
-    EditorMetersGeometry(upload, meterVertices);
+    (void)meterVertices;
+    EditorMetersGeometryTransformOnly(upload);
     const QrResult res = qrUploadGeometry(frame.instance, &upload);
     if (res != QR_SUCCESS)
     {
@@ -5696,7 +6898,8 @@ void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
     backingUpload.defaultRoughness = 0.9f;
     backingUpload.geomMaterial.layerMaterials[0] = backingMat;
     SetIdentityMatrix3x4(backingUpload.transform);
-    EditorMetersGeometry(backingUpload, meterVertices);
+    (void)meterVertices;
+    EditorMetersGeometryTransformOnly(backingUpload);
     qrUploadGeometry(instance, &backingUpload);
 }
 
@@ -5796,7 +6999,7 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     ovInput.vertices = &overlayVerts;
     ovInput.indices = &overlayIndices;
     UploadEditorOverlayStageSet(frame.instance, ovInput, *frame.cam, frame.timeSeconds,
-                                resolveOverlayMat);
+                                resolveOverlayMat, &overlayCache.Scratch());
 }
 
 void EditorSceneRuntime::UploadDynamicMultiSectionEntry(

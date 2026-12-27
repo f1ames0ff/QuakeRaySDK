@@ -200,8 +200,9 @@ float HalfToFloat(uint16_t h)
 
 uint32_t CheckerboardX(uint32_t regX, uint32_t regY, uint32_t width)
 {
-    const uint32_t isOdd = (regX + (regY & 1u)) & 1u;
-    return isOdd * (width / 2u) + (regX / 2u);
+    (void)regY;
+    (void)width;
+    return regX;
 }
 
 struct TempConfigFile

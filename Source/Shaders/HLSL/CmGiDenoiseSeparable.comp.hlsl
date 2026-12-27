@@ -207,6 +207,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
     const float negInv2Sigma2 = -0.5 / (sigmaDiff * sigmaDiff);
     const float lumaC = giDcLuma(cShR, cShG, cShB);
+    const float sunAllowance = max(globalUniform.sunBounce.z, 0.0) * (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR * 0.88622693 * 0.45);
 
     float4 neighShR = (float4)0.0;
     float4 neighShG = (float4)0.0;
@@ -292,12 +293,12 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         if (globalUniform.antiFireflyEnabled != 0u)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 2.8 - 0.04) * 2.2);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 2.8 - 0.04 - sunAllowance) * 2.2);
         }
         else if (cSurfTag >= 0.5)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.08) * 1.5);
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.5 - 0.08 - sunAllowance) * 1.5);
         }
 
         neighShR += jShR * wDiff;
@@ -315,9 +316,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float invNeighW = 1.0 / neighW;
         const float neighMeanLuma = giDcLuma(neighShR * invNeighW, neighShG * invNeighW, neighShB * invNeighW);
         const float tW = saturate((neighW - 0.65) / 2.0);
+        const float sunClampBoost = min(sunAllowance, neighMeanLuma * 10.0 + sunAllowance * 0.35);
         const float maxAllowed = (globalUniform.antiFireflyEnabled != 0u)
-            ? (neighMeanLuma * lerp(3.8, 2.6, tW) + 0.008)
-            : (neighMeanLuma * lerp(4.8, 3.5, tW) + 0.015);
+            ? (neighMeanLuma * lerp(3.8, 2.6, tW) + 0.008 + sunClampBoost)
+            : (neighMeanLuma * lerp(4.8, 3.5, tW) + 0.015 + sunClampBoost);
         if (lumaC > maxAllowed)
         {
             const float scale = maxAllowed / max(lumaC, 1e-4);

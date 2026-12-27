@@ -120,16 +120,8 @@ void filter_image(
 
     float sum_w_lf = 1.0;
 
-    // Boundaries for the checkerboard field, either left or right half of the screen
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    int field_left = 0;
-    int field_right = width / 2;
-    if(ipos_hires.x >= field_right)
-    {
-        field_left = field_right;
-        field_right = width;
-    }
 
     // Zero-mean centrosymmetric 2x2 Bayer tap rotation on coarse LF steps prevents
     // blocky square grid ringing without temporal jitter.
@@ -162,8 +154,8 @@ void filter_image(
             // texelFetch with out-of-range integer coordinates is undefined, and a NaN
             // result would still poison the accumulated sum (NaN * 0 is NaN).
             if(any(p_lowres < (int2)0)
-                    || any(p_hires < int2(field_left, 0))
-                    || any(p_hires >= int2(field_right, height)))
+                    || any(p_hires < int2(0, 0))
+                    || any(p_hires >= int2(width, height)))
                 continue;
 
             float depth = framebufQ2ViewDepth_Sampled.Load(int3(p_hires, 0)).r;
@@ -257,16 +249,8 @@ void deflicker_image(
 
     const float3 pos_center = framebufSurfacePosition_Sampled.Load(int3(ipos_hires, 0)).xyz;
 
-    // Boundaries for the checkerboard field, either left or right half of the screen
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    int field_left = 0;
-    int field_right = width / 2;
-    if(ipos_hires.x >= field_right)
-    {
-        field_left = field_right;
-        field_right = width;
-    }
 
     float sum_lum = 0.0;
     float max_lum1 = -1e30;
@@ -286,8 +270,8 @@ void deflicker_image(
             // Skip out-of-range neighbours instead of fetching them: texelFetch with
             // out-of-range integer coordinates is undefined, and the other half of the
             // rows belongs to the checkerboard field that this invocation does not own.
-            if(any(p_hires < int2(field_left, 0))
-                    || any(p_hires >= int2(field_right, height)))
+            if(any(p_hires < int2(0, 0))
+                    || any(p_hires >= int2(width, height)))
                 continue;
 
             float depth = framebufQ2ViewDepth_Sampled.Load(int3(p_hires, 0)).r;

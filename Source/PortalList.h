@@ -49,19 +49,8 @@ namespace qray
 
         void ResetUploads();
 
-        VkDescriptorSet GetDescSet(uint32_t frameIndex) const;
-        VkDescriptorSetLayout GetDescSetLayout() const;
-
     private:
-        void CreateDescriptors();
-
-    private:
-        VkDevice device;
         std::shared_ptr<AutoBuffer> buffer;
-
-        VkDescriptorPool        descPool;
-        VkDescriptorSetLayout   descSetLayout;
-        VkDescriptorSet         descSet;
 
         std::bitset<detail::PORTAL_LIST_BITCOUNT> uploadedIndices;
     };

@@ -228,6 +228,7 @@ CONST = {
     "BINDING_GEOMETRY_INSTANCES_MATCH_PREV"     : 5,
     "BINDING_PREV_POSITIONS_BUFFER_DYNAMIC"     : 6,
     "BINDING_PREV_INDEX_BUFFER_DYNAMIC"         : 7,
+    "BINDING_VERTEX_NORMAL_ACCUM"               : 8,
     "BINDING_GLOBAL_UNIFORM"                    : 0,
     "BINDING_ACCELERATION_STRUCTURE_MAIN"       : 0,
     "BINDING_TEXTURES"                          : 0,
@@ -287,6 +288,11 @@ CONST = {
     "INSTANCE_CUSTOM_INDEX_FLAGS_MASK"                  : "0x1F",
     "INSTANCE_CUSTOM_INDEX_GEOM_SHIFT"                  : 6,
     "INSTANCE_CUSTOM_INDEX_GEOM_MASK"                   : "0x1FFF",
+    "INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK"           : "1 << 23",
+    "INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT"          : 6,
+    "INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK"           : "0x1FFFF",
+    "CHUNK_VIS_MASK_WORDS"                              : 16,
+    "VISIBILITY_CHUNK_MAX_COUNT"                        : 512,
     "MAX_INSTANCED_GEOMETRIES_COUNT"                    : 8192,
     "INSTANCED_GEOM_OFFSET"                             : 153600,
 
@@ -365,6 +371,7 @@ CONST = {
     "VERT_PREPROC_MODE_ONLY_DYNAMIC"        : 0,
     "VERT_PREPROC_MODE_DYNAMIC_AND_MOVABLE" : 1,
     "VERT_PREPROC_MODE_ALL"                 : 2,
+    "VERT_PREPROC_MODE_ONLY_STATIC"         : 3,
 
     "GRADIENT_ESTIMATION_ENABLED"           : int(GRADIENT_ESTIMATION_ENABLED),
     "COMPUTE_GRADIENT_ATROUS_GROUP_SIZE_X"  : 16,
@@ -451,6 +458,16 @@ CONST = {
     "VOLUME_ENABLE_NONE"                    : 0,
     "VOLUME_ENABLE_SIMPLE"                  : 1,
     "VOLUME_ENABLE_VOLUMETRIC"              : 2,
+
+    "SCENE_FEATURE_HAS_GLASS"               : "1 << 0",
+    "SCENE_FEATURE_HAS_ALPHA_TESTED"        : "1 << 1",
+    "SCENE_FEATURE_HAS_REFL_REFR"           : "1 << 2",
+    "SCENE_FEATURE_HAS_SUBSURFACE"          : "1 << 3",
+    "SCENE_FEATURE_HAS_FOG_VOLUMES"         : "1 << 4",
+    "SCENE_FEATURE_HAS_GOD_RAYS"            : "1 << 5",
+    "SCENE_FEATURE_HAS_WATER_OR_ACID"       : "1 << 6",
+    "SCENE_FEATURE_HAS_SURFACE_STAINS"      : "1 << 7",
+    "SCENE_FEATURE_HAS_LIQUID_WAVES"        : "1 << 8",
 }
 
 CONST_SHADER_ONLY = {
@@ -485,14 +502,19 @@ def resolve_derived_constants():
 
 
 VERTEX_MEMBERS = [
-    (FLOAT32, 4, "position",      1),
-    (FLOAT32, 4, "normal",        1),
-    (FLOAT32, 2, "texCoord",      1),
-    (FLOAT32, 2, "texCoordLayer1", 1),
-    (FLOAT32, 2, "texCoordLayer2", 1),
-    (UINT32,  1, "packedColor",   1),
-    (UINT32,  1, "cluster",       1),
-    (UINT32,  1, "lightStyles",   1),
+    (FLOAT32, 1, "posX",            1),
+    (FLOAT32, 1, "posY",            1),
+    (FLOAT32, 1, "posZ",            1),
+    (UINT32,  1, "packedNormal",    1),
+    (FLOAT32, 1, "texCoordU",       1),
+    (FLOAT32, 1, "texCoordV",       1),
+    (FLOAT32, 1, "texCoordLayer1U", 1),
+    (FLOAT32, 1, "texCoordLayer1V", 1),
+    (FLOAT32, 1, "texCoordLayer2U", 1),
+    (FLOAT32, 1, "texCoordLayer2V", 1),
+    (UINT32,  1, "packedColor",     1),
+    (UINT32,  1, "cluster",         1),
+    (UINT32,  1, "lightStyles",     1),
 ]
 
 GLOBAL_UNIFORM_MEMBERS = [
@@ -700,6 +722,9 @@ GLOBAL_UNIFORM_MEMBERS = [
     (FLOAT32, 4, "proceduralPlanetRingNormalInner", 4),
     (FLOAT32, 4, "proceduralPlanetRingColorOuter",  4),
     (FLOAT32, 4, "proceduralPlanetMeta",          4),
+
+    # Per-frame active scene feature bitmask (16-byte aligned uint4 at tail).
+    (UINT32,  4, "sceneFeatureParams",            1),
 ]
 
 GEOM_INSTANCE_MEMBERS = [
@@ -829,9 +854,12 @@ INDIRECT_DRAW_CMD_MEMBERS = [
 
 DECAL_INSTANCE_MEMBERS = [
     (FLOAT32, 44, "transform",                1),
-    (UINT32, 1, "textureAlbedoAlpha",       1),
-    (UINT32, 1, "textureRougnessMetallic",  1),
-    (UINT32, 1, "textureNormals",           1),
+    (FLOAT32, 4,  "invRow0",                  1),
+    (FLOAT32, 4,  "invRow1",                  1),
+    (FLOAT32, 4,  "invRow2",                  1),
+    (UINT32,  1,  "textureAlbedoAlpha",       1),
+    (UINT32,  1,  "textureRougnessMetallic",  1),
+    (UINT32,  1,  "textureNormals",           1),
 ]
 
 PORTAL_INSTANCE_MEMBERS = [
@@ -839,6 +867,11 @@ PORTAL_INSTANCE_MEMBERS = [
     (FLOAT32, 4, "outPosition",              1),
     (FLOAT32, 4, "outDirection",             1),
     (FLOAT32, 4, "outUp",                    1),
+]
+
+VISIBILITY_CHUNK_AABB_MEMBERS = [
+    (FLOAT32, 4, "aabbMinPad",               1),
+    (FLOAT32, 4, "aabbMaxPad",               1),
 ]
 
 ALIGN_NONE   = 0
@@ -850,7 +883,7 @@ BREAK_COMPLEX = 1
 BREAK_C_ONLY  = 2
 
 STRUCTS = {
-    "ShVertex":                 (VERTEX_MEMBERS,              ALIGN_STD430, BREAK_NONE),
+    "ShVertex":                 (VERTEX_MEMBERS,              ALIGN_NONE,   BREAK_NONE),
     "ShGlobalUniform":          (GLOBAL_UNIFORM_MEMBERS,      ALIGN_STD140, BREAK_C_ONLY),
     "ShGeometryInstance":       (GEOM_INSTANCE_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShTonemapping":            (TONEMAPPING_MEMBERS,         ALIGN_NONE,   BREAK_NONE),
@@ -863,6 +896,7 @@ STRUCTS = {
     "ShIndirectDrawCommand":    (INDIRECT_DRAW_CMD_MEMBERS,   ALIGN_STD430, BREAK_NONE),
     "ShDecalInstance":          (DECAL_INSTANCE_MEMBERS,      ALIGN_STD430, BREAK_NONE),
     "ShPortalInstance":         (PORTAL_INSTANCE_MEMBERS,     ALIGN_STD140, BREAK_NONE),
+    "ShVisibilityChunkAabb":    (VISIBILITY_CHUNK_AABB_MEMBERS, ALIGN_STD430, BREAK_NONE),
 }
 
 
@@ -919,11 +953,11 @@ FRAMEBUFFERS = {
     "UnfilteredIndirectSH_G"            : (FLOAT16,   CHANNELS_RGBA, 0),
     "UnfilteredIndirectSH_B"            : (FLOAT16,   CHANNELS_RGBA, 0),
     "SurfacePosition"                   : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
-    "VisibilityBuffer"                  : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
+    "VisibilityBuffer"                  : (UINT32,    CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
-    "PreFinal"                          : (FLOAT16,   CHANNELS_RGBA, 0),
+    "PreFinal"                          : (PACKED_11, CHANNELS_RGB,  0),
     "Final"                             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
 
     "UpscaledPing"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
@@ -935,7 +969,7 @@ FRAMEBUFFERS = {
 
     "DiffTemporary"                     : (PACKED_E5, CHANNELS_RGB,  0),
     "DiffAccumColor"                    : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_STORE_PREV),
-    "Q2HistMomentsSpec"                 : (FLOAT32,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
+    "Q2HistMomentsSpec"                 : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
     "Q2GradSavedSurfPos"                : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
     "UnfilteredIndirectSpecular"        : (FLOAT16,   CHANNELS_RGBA, 0),
     "Q2GradSavedViewDir"                : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
@@ -1003,7 +1037,7 @@ if Q2_CORE_ENABLED:
         "Q2HistColorLF_SH"              : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2HistColorLF_COCG"            : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
         "Q2HistColorHF"                 : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
-        "Q2HistMomentsHF"               : (FLOAT32,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
+        "Q2HistMomentsHF"               : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
         "Q2FilteredSpec"                : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
 
         "Q2AtrousPingLF_SH"             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
@@ -1023,7 +1057,7 @@ if Q2_CORE_ENABLED:
         "Q2GradHFSpecPong"              : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
         "Q2GradSmplPos"                 : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_FORCE_SIZE_1_3 | FRAMEBUF_FLAGS_STORE_PREV),
 
-        "Q2Color"                       : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2Color"                       : (PACKED_11, CHANNELS_RGB,  0),
 
         "Q2TaaOutput"                   : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE),
         "Q2TaaHistory"                  : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_STORE_PREV),
@@ -1040,7 +1074,7 @@ if Q2_CORE_ENABLED:
         # so the contribution never passes the pane's half-field reconstruction, which mixes a
         # one-field signal at half weight and made a moving particle flicker.
         "Q2ParticleLayer"               : (FLOAT16,   CHANNELS_RGBA, 0),
-        "Q2Subsurface"                  : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2Subsurface"                  : (UNORM8,    CHANNELS_RGBA, 0),
         "Q2SssDiffuse"                  : (PACKED_E5, CHANNELS_RGB,  0),
         "Q2SssTemp"                     : (PACKED_E5, CHANNELS_RGB,  0),
     })

@@ -217,7 +217,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (params.rayBudget == 0u || slot < params.rayBudget)
         {
             const float3 direction = normalize(params.sunDirection.xyz);
-            visible = lightShaftTraceVisible(clusterCenter, clusterCenter + direction * MAX_RAY_LENGTH);
+            const float sunDist = max(globalUniform.rayLength, 16.0);
+            visible = lightShaftTraceVisible(clusterCenter, clusterCenter + direction * sunDist);
         }
         sun = visible ? 1.0 : 0.0;
     }

@@ -164,8 +164,16 @@ uint32_t GetFramebufferSrvSlot(FramebufferImageIndex image)
 
 // The extent the engine gives one module image at the passed resolution
 // (`Framebuffers::GetFramebufSize`): 63 is FORCE_SIZE_1_2, everything else is render-sized.
-VkExtent2D GetGodRaysImageExtent(uint32_t imageSlot, uint32_t width, uint32_t height)
+VkExtent2D GetGodRaysImageExtent(const Framebuffers *pFramebuffers,
+                                 uint32_t imageSlot,
+                                 uint32_t width,
+                                 uint32_t height)
 {
+    if (pFramebuffers != nullptr && pFramebuffers->IsLazyStubImage(GOD_RAYS_IMAGES[imageSlot]))
+    {
+        return { 1u, 1u };
+    }
+
     if (imageSlot == RhiRtGodRaysPass::IMAGE_GOD_RAYS)
     {
         return { std::max(1u, (width + 1) / 2), std::max(1u, (height + 1) / 2) };
@@ -342,6 +350,11 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
             texture = nullptr;
         }
 
+        target.idleFilteredTexture = nullptr;
+        target.idleFilteredHandle = 0;
+        target.idleFilteredWidth = 0;
+        target.idleFilteredHeight = 0;
+        target.idleFilteredCleared = false;
         target.uniformSet = nullptr;
         target.uniformBuffer = nullptr;
         target.lightShaftVolumeTexture = nullptr;
@@ -377,6 +390,8 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
     lightShaftVolumeLayout = nullptr;
     lightShaftHistoryLayout = nullptr;
     lightShaftHistorySampler = nullptr;
+    lightShaftPlaceholderTextures[0] = nullptr;
+    lightShaftPlaceholderTextures[1] = nullptr;
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         lightShaftHistoryTextures[i] = nullptr;
@@ -392,6 +407,8 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
     }
     lightShaftHistoryWidth = 0;
     lightShaftHistoryHeight = 0;
+    lightShaftInactiveFrames = 0;
+    lightShaftHistoryIsPlaceholder = false;
     lightShaftHistoryCleared = false;
     occluderDepthFallback = nullptr;
     occluderDepthFallbackCleared = false;
@@ -744,11 +761,27 @@ bool RhiRtGodRaysPass::CreateLightShaftFallbackTextures()
     boundsDesc.format = nvrhi::Format::RG32_FLOAT;
     lightShaftDepthBoundsFallback = rhi::createTexture(device, boundsDesc, "RhiRtGodRaysPass depth bounds fallback");
 
+    nvrhi::TextureDesc placeholderDesc;
+    placeholderDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    placeholderDesc.format = nvrhi::Format::RGBA16_FLOAT;
+    placeholderDesc.width = 1;
+    placeholderDesc.height = 1;
+    placeholderDesc.mipLevels = 1;
+    placeholderDesc.isShaderResource = true;
+    placeholderDesc.isUAV = true;
+    placeholderDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    placeholderDesc.keepInitialState = true;
+    lightShaftPlaceholderTextures[0] =
+        rhi::createTexture(device, placeholderDesc, "RhiRtGodRaysPass light-shaft placeholder 0");
+    lightShaftPlaceholderTextures[1] =
+        rhi::createTexture(device, placeholderDesc, "RhiRtGodRaysPass light-shaft placeholder 1");
+
     const void *const required[] = {
         lightShaftVolumeFallback.Get(), lightShaftVolumeFallbackSampler.Get(),
         lightShaftHistorySampler.Get(), smokeNoiseFallback.Get(),
         smokeNoiseFallbackSampler.Get(), occluderDepthFallback.Get(),
-        lightShaftDepthBoundsFallback.Get(),
+        lightShaftDepthBoundsFallback.Get(), lightShaftPlaceholderTextures[0].Get(),
+        lightShaftPlaceholderTextures[1].Get(),
     };
     for (const void *ptr : required)
     {
@@ -1218,7 +1251,8 @@ bool RhiRtGodRaysPass::RebuildBlurFilterSlotSets(uint32_t slot,
 
 bool RhiRtGodRaysPass::EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList)
 {
-    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || lightShaftHistoryIsPlaceholder ||
+        lightShaftHistoryTextures[frameIndex] == nullptr || lightShaftBlurTextures[frameIndex] == nullptr)
     {
         return false;
     }
@@ -1286,10 +1320,173 @@ bool RhiRtGodRaysPass::CreateBlurTargets(uint32_t width, uint32_t height)
     return true;
 }
 
+namespace
+{
+struct LightShaftPlaceholderInputs
+{
+    nvrhi::ITexture *pHist0 = nullptr;
+    nvrhi::ITexture *pHist1 = nullptr;
+    nvrhi::ITexture *pFallbackOcc = nullptr;
+    nvrhi::ISampler *pHistorySampler = nullptr;
+    nvrhi::IBindingLayout *pHistoryLayout = nullptr;
+    nvrhi::IBindingLayout *pBlurLayout = nullptr;
+    nvrhi::IBindingLayout *pFilterLayout = nullptr;
+};
+
+bool AreLightShaftPlaceholderInputsReady(const LightShaftPlaceholderInputs &inputs)
+{
+    return inputs.pHist0 != nullptr && inputs.pHist1 != nullptr && inputs.pFallbackOcc != nullptr &&
+           inputs.pHistorySampler != nullptr && inputs.pHistoryLayout != nullptr &&
+           inputs.pBlurLayout != nullptr && inputs.pFilterLayout != nullptr;
+}
+
+struct LightShaftPlaceholderSlotRefs
+{
+    nvrhi::BindingSetHandle &historySet;
+    nvrhi::BindingSetHandle &blurSet;
+    nvrhi::BindingSetHandle &blurVSet;
+    nvrhi::BindingSetHandle &filterSet;
+    nvrhi::BindingSetHandle &filterHalfSet;
+};
+
+bool CreateLightShaftPlaceholderSlotSets(nvrhi::IDevice *device,
+                                         const LightShaftPlaceholderInputs &inputs,
+                                         uint32_t slotIndex,
+                                         LightShaftPlaceholderSlotRefs &outSets)
+{
+    nvrhi::ITexture *const pA = (slotIndex == 0u) ? inputs.pHist0 : inputs.pHist1;
+    nvrhi::ITexture *const pB = (slotIndex == 0u) ? inputs.pHist1 : inputs.pHist0;
+
+    nvrhi::BindingSetDesc histDesc;
+    histDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pB));
+    histDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        1, pA, nvrhi::Format::RGBA16_FLOAT,
+        nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
+    histDesc.addItem(nvrhi::BindingSetItem::Sampler(2, inputs.pHistorySampler));
+    outSets.historySet = device->createBindingSet(histDesc, inputs.pHistoryLayout);
+
+    nvrhi::BindingSetDesc blurDesc;
+    blurDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pA));
+    blurDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        1, pB, nvrhi::Format::RGBA16_FLOAT,
+        nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
+    blurDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, inputs.pFallbackOcc));
+    outSets.blurSet = device->createBindingSet(blurDesc, inputs.pBlurLayout);
+
+    nvrhi::BindingSetDesc blurVDesc;
+    blurVDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pB));
+    blurVDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        1, pA, nvrhi::Format::RGBA16_FLOAT,
+        nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
+    blurVDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, inputs.pFallbackOcc));
+    outSets.blurVSet = device->createBindingSet(blurVDesc, inputs.pBlurLayout);
+
+    nvrhi::BindingSetDesc filterDesc;
+    filterDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pB));
+    filterDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, inputs.pFallbackOcc));
+    outSets.filterSet = device->createBindingSet(filterDesc, inputs.pFilterLayout);
+
+    nvrhi::BindingSetDesc filterHalfDesc;
+    filterHalfDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pA));
+    filterHalfDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, inputs.pFallbackOcc));
+    outSets.filterHalfSet = device->createBindingSet(filterHalfDesc, inputs.pFilterLayout);
+
+    return outSets.historySet != nullptr && outSets.blurSet != nullptr &&
+           outSets.blurVSet != nullptr && outSets.filterSet != nullptr &&
+           outSets.filterHalfSet != nullptr;
+}
+} // namespace
+
+bool RhiRtGodRaysPass::CreateLightShaftPlaceholderSets()
+{
+    const LightShaftPlaceholderInputs inputs = {
+        lightShaftPlaceholderTextures[0].Get(),
+        lightShaftPlaceholderTextures[1].Get(),
+        occluderDepthFallback.Get(),
+        lightShaftHistorySampler.Get(),
+        lightShaftHistoryLayout.Get(),
+        lightShaftBlurLayout.Get(),
+        lightShaftFilterLayout.Get(),
+    };
+    if (!AreLightShaftPlaceholderInputsReady(inputs))
+    {
+        return false;
+    }
+
+    const uint64_t occHandle = inputs.pFallbackOcc->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        LightShaftPlaceholderSlotRefs slotSets = {
+            lightShaftHistorySets[i],
+            lightShaftBlurSets[i],
+            lightShaftBlurVSets[i],
+            lightShaftFilterSets[i],
+            lightShaftFilterHalfSets[i],
+        };
+        if (!CreateLightShaftPlaceholderSlotSets(device, inputs, i, slotSets))
+        {
+            ReleaseLightShaftHistory();
+            return false;
+        }
+        lightShaftBlurFilterOccluderTextures[i] = inputs.pFallbackOcc;
+        lightShaftBlurFilterOccluderHandles[i] = occHandle;
+    }
+
+    lightShaftHistoryWidth = 0;
+    lightShaftHistoryHeight = 0;
+    lightShaftHistoryIsPlaceholder = true;
+    lightShaftHistoryCleared = false;
+    return true;
+}
+
+bool RhiRtGodRaysPass::EnsureLightShaftPlaceholderBindings(uint32_t width, uint32_t height)
+{
+    if (!lightShaftHistoryIsPlaceholder && lightShaftHistoryTextures[0] != nullptr &&
+        lightShaftHistoryWidth == width && lightShaftHistoryHeight == height)
+    {
+        return true;
+    }
+
+    if (lightShaftHistoryIsPlaceholder)
+    {
+        bool ready = true;
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+        {
+            ready = ready && lightShaftHistorySets[i] != nullptr &&
+                    lightShaftBlurSets[i] != nullptr &&
+                    lightShaftBlurVSets[i] != nullptr &&
+                    lightShaftFilterSets[i] != nullptr &&
+                    lightShaftFilterHalfSets[i] != nullptr;
+        }
+        if (ready)
+        {
+            return true;
+        }
+    }
+
+    ReleaseLightShaftHistory();
+    return CreateLightShaftPlaceholderSets();
+}
+
+void RhiRtGodRaysPass::TickIdleLightShaftHistory()
+{
+    if (lightShaftHistoryIsPlaceholder || lightShaftHistoryTextures[0] == nullptr)
+    {
+        lightShaftInactiveFrames = 0u;
+        return;
+    }
+    lightShaftInactiveFrames++;
+    if (lightShaftInactiveFrames >= kLightShaftIdleReleaseFrames)
+    {
+        ReleaseLightShaftHistory();
+        CreateLightShaftPlaceholderSets();
+    }
+}
+
 bool RhiRtGodRaysPass::PrepareLightShaftHistory(uint32_t width, uint32_t height)
 {
-    if (lightShaftHistoryTextures[0] != nullptr && lightShaftHistoryWidth == width &&
-        lightShaftHistoryHeight == height)
+    if (!lightShaftHistoryIsPlaceholder && lightShaftHistoryTextures[0] != nullptr &&
+        lightShaftHistoryWidth == width && lightShaftHistoryHeight == height)
     {
         return true;
     }
@@ -1342,6 +1539,8 @@ bool RhiRtGodRaysPass::PrepareLightShaftHistory(uint32_t width, uint32_t height)
 
     lightShaftHistoryWidth = width;
     lightShaftHistoryHeight = height;
+    lightShaftHistoryIsPlaceholder = false;
+    lightShaftInactiveFrames = 0;
     lightShaftHistoryCleared = false;
     return true;
 }
@@ -1363,6 +1562,8 @@ void RhiRtGodRaysPass::ReleaseLightShaftHistory()
 
     lightShaftHistoryWidth = 0;
     lightShaftHistoryHeight = 0;
+    lightShaftInactiveFrames = 0;
+    lightShaftHistoryIsPlaceholder = false;
     lightShaftHistoryCleared = false;
 }
 
@@ -1373,7 +1574,7 @@ bool RhiRtGodRaysPass::PrepareFrameBindings(Target &target,
 {
     return PrepareFramebufferSets(target) &&
            PrepareUniformSet(target, pUniformBuffer) &&
-           PrepareLightShaftHistory(width, height);
+           EnsureLightShaftPlaceholderBindings(width, height);
 }
 
 RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
@@ -1435,7 +1636,7 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
             return nullptr;
         }
 
-        const VkExtent2D expectedExtent = GetGodRaysImageExtent(i, width, height);
+        const VkExtent2D expectedExtent = GetGodRaysImageExtent(pFramebuffers, i, width, height);
 
         if (imageExtents[i].width != expectedExtent.width || imageExtents[i].height != expectedExtent.height)
         {
@@ -1742,6 +1943,132 @@ void RhiRtGodRaysPass::ClearFilteredGodRaysDirect(nvrhi::ICommandList *pCommandL
     pCommandList->commitBarriers();
 }
 
+namespace
+{
+struct GodRaysImageKey
+{
+    uint64_t handle = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+bool GodRaysKeysMatch(const GodRaysImageKey &a, const GodRaysImageKey &b)
+{
+    return a.handle == b.handle && a.width == b.width && a.height == b.height;
+}
+
+struct IdleFilteredWrapState
+{
+    nvrhi::TextureHandle &texture;
+    GodRaysImageKey cachedKey;
+    bool &cleared;
+    uint64_t imageView = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent = {};
+};
+
+nvrhi::ITexture *WrapOrReuseIdleFilteredTexture(nvrhi::IDevice *device,
+                                                rhi::RhiFrameContext *frameContext,
+                                                uint32_t frameIndex,
+                                                IdleFilteredWrapState &state,
+                                                const GodRaysImageKey &desired)
+{
+    if (state.texture != nullptr && GodRaysKeysMatch(state.cachedKey, desired))
+    {
+        return state.texture.Get();
+    }
+    if (frameContext != nullptr && state.texture != nullptr)
+    {
+        frameContext->Retire(state.texture);
+    }
+    const std::string debugName =
+        "RhiRtGodRaysPass idle GOD_RAYS_FILTERED frame " + std::to_string(frameIndex);
+    state.texture = rhi::wrapEngineStorageImage(
+        device, desired.handle, state.imageView, state.format,
+        state.extent.width, state.extent.height, debugName);
+    if (state.texture == nullptr)
+    {
+        state.cleared = false;
+        return nullptr;
+    }
+    return state.texture.Get();
+}
+} // namespace
+
+void RhiRtGodRaysPass::ClearFilteredGodRaysIdle(nvrhi::ICommandList *pCommandList,
+                                                uint32_t frameIndex,
+                                                const Framebuffers *pFramebuffers,
+                                                uint32_t width,
+                                                uint32_t height)
+{
+    if (pFramebuffers == nullptr ||
+        pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_GOD_RAYS_FILTERED))
+    {
+        return;
+    }
+
+    const ResolutionState resolutionState = { width, height, 0, 0 };
+    const auto [image, view, format, extent] =
+        pFramebuffers->GetImageHandles(FB_IMAGE_INDEX_GOD_RAYS_FILTERED, frameIndex, resolutionState);
+    const uint64_t imageHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    if (imageHandle == 0 || extent.width != width || extent.height != height)
+    {
+        return;
+    }
+
+    Target &target = targets[frameIndex];
+    const GodRaysImageKey desired = { imageHandle, width, height };
+    const GodRaysImageKey idleKey = {
+        target.idleFilteredHandle, target.idleFilteredWidth, target.idleFilteredHeight
+    };
+    if (target.idleFilteredCleared && GodRaysKeysMatch(idleKey, desired))
+    {
+        return;
+    }
+
+    const GodRaysImageKey engineKey = {
+        target.imageHandles[IMAGE_GOD_RAYS_FILTERED], target.width, target.height
+    };
+    nvrhi::ITexture *clearTarget = nullptr;
+    if (target.engineTextures[IMAGE_GOD_RAYS_FILTERED] != nullptr &&
+        GodRaysKeysMatch(engineKey, desired))
+    {
+        clearTarget = target.engineTextures[IMAGE_GOD_RAYS_FILTERED].Get();
+    }
+    else
+    {
+        IdleFilteredWrapState wrapState = {
+            target.idleFilteredTexture,
+            idleKey,
+            target.idleFilteredCleared,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)),
+            format,
+            extent,
+        };
+        clearTarget = WrapOrReuseIdleFilteredTexture(device, frameContext, frameIndex, wrapState, desired);
+        if (clearTarget == nullptr)
+        {
+            target.idleFilteredHandle = 0;
+            target.idleFilteredWidth = 0;
+            target.idleFilteredHeight = 0;
+            return;
+        }
+    }
+
+    pCommandList->beginTrackingTextureState(clearTarget, nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->clearTextureFloat(clearTarget, nvrhi::AllSubresources,
+                                    nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    pCommandList->setTextureState(clearTarget, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    target.idleFilteredHandle = imageHandle;
+    target.idleFilteredWidth = width;
+    target.idleFilteredHeight = height;
+    target.idleFilteredCleared = true;
+}
+
 void RhiRtGodRaysPass::RecordVolumeShaftsDispatch(nvrhi::ICommandList *pCommandList,
                                                   uint32_t frameIndex,
                                                   const Target &target,
@@ -1814,8 +2141,17 @@ static bool IsSunGodRaysActive(const RhiRtGodRaysPass::Params &params, bool debu
     return params.godRaysEnabled != 0u && params.godRaysIntensity > 0.0f && sunLum > 0.0f;
 }
 
-bool RhiRtGodRaysPass::PrepareActiveRenderSets(const RenderInputs &inputs, Target &target)
+bool RhiRtGodRaysPass::PrepareActiveRenderSets(const RenderInputs &inputs,
+                                               Target &target,
+                                               bool sunGodRaysActive,
+                                               bool volumeShaftsActive)
 {
+    lightShaftInactiveFrames = 0u;
+    if ((sunGodRaysActive || volumeShaftsActive) &&
+        !PrepareLightShaftHistory(inputs.width, inputs.height))
+    {
+        return false;
+    }
     return PrepareShadowSet() &&
            PrepareBlueNoiseSet(inputs.pCommandList) &&
            PrepareLightShaftVolumeSet(target, inputs.frameIndex, inputs.pCommandList) &&
@@ -1857,6 +2193,7 @@ bool RhiRtGodRaysPass::RecordActiveRenderInput(const RenderInputs &inputs,
     {
         RequireImageUnorderedAccess(inputs.pCommandList, target, GOD_RAYS_RESTORE_IMAGES[i]);
     }
+    inputs.pCommandList->commitBarriers();
 
     target.reflectionsPending = reflectionsFollow;
     target.sunReflectionsPending = sunRefl;
@@ -1879,6 +2216,20 @@ bool RhiRtGodRaysPass::RenderInput(const RenderInputs &inputs)
     targets[inputs.frameIndex].sunReflectionsPending = false;
     targets[inputs.frameIndex].volumeShaftsPending = false;
 
+    const Params &params = *inputs.pParams;
+    const bool sunGodRaysActive = IsSunGodRaysActive(params, inputs.debugShowGodRays);
+    const bool volumeShaftsActive = (params.lightShaftCount > 0u || params.volumeActive != 0u);
+
+    // Idle fast-clear path: check BEFORE PrepareFrame so inactive god rays / light shafts do NOT
+    // allocate the 4 full-res RGBA16F internal textures (253 MiB @ 4K) or wrap all 12 G-buffers.
+    if (!sunGodRaysActive && !volumeShaftsActive)
+    {
+        TickIdleLightShaftHistory();
+        ClearFilteredGodRaysIdle(inputs.pCommandList, inputs.frameIndex,
+                                 inputs.pFramebuffers, inputs.width, inputs.height);
+        return false;
+    }
+
     Target *pTarget = PrepareFrame(inputs.frameIndex, inputs.pFramebuffers, inputs.width, inputs.height,
                                    inputs.pUniformBuffer);
     if (pTarget == nullptr)
@@ -1886,23 +2237,12 @@ bool RhiRtGodRaysPass::RenderInput(const RenderInputs &inputs)
         return false;
     }
 
-    const Params &params = *inputs.pParams;
-    const bool sunGodRaysActive = IsSunGodRaysActive(params, inputs.debugShowGodRays);
-    const bool volumeShaftsActive = (params.lightShaftCount > 0u || params.volumeActive != 0u);
-
-    // Idle fast-clear path: when neither volumetric sun shafts nor volumetric fog/light-shafts
-    // are active, clear GOD_RAYS_FILTERED directly instead of running clear + full-screen 5x5 filter.
-    if (!sunGodRaysActive && !volumeShaftsActive)
-    {
-        ClearFilteredGodRaysDirect(inputs.pCommandList, *pTarget);
-        return false;
-    }
-
-    if (!PrepareActiveRenderSets(inputs, *pTarget))
+    if (!PrepareActiveRenderSets(inputs, *pTarget, sunGodRaysActive, volumeShaftsActive))
     {
         return false;
     }
 
+    pTarget->idleFilteredCleared = false;
     return RecordActiveRenderInput(inputs, *pTarget, sunGodRaysActive, volumeShaftsActive);
 }
 
@@ -1953,6 +2293,20 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
     if (runSunRefl && godRaysEnabled != 0)
     {
         RequireImageUnorderedAccess(pCommandList, target, IMAGE_GOD_RAYS);
+        // When RecordDryTransparencyFroxels, RecordReflRefrPass, and runVolumeShafts are all
+        // skipped between RenderInput and RenderReflections on the same command list, NVRHI sees
+        // identical binding sets (bindingUpdateMask == 0) and skips re-transitioning the trace
+        // SRVs from GENERAL back to SHADER_READ_ONLY_OPTIMAL; require them explicitly.
+        for (uint32_t i = 0; i < TRACE_FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            if (!TRACE_FRAMEBUFFER_BINDINGS[i].isUAV)
+            {
+                pCommandList->setTextureState(
+                    target.engineTextures[TRACE_FRAMEBUFFER_BINDINGS[i].imageSlot],
+                    nvrhi::AllSubresources,
+                    nvrhi::ResourceStates::NonPixelShaderResource);
+            }
+        }
 
         const uint32_t halfWidth = (width + 1) / 2;
         const uint32_t halfHeight = (height + 1) / 2;
@@ -1991,6 +2345,7 @@ void RhiRtGodRaysPass::RecordReflectionDispatches(nvrhi::ICommandList *pCommandL
     {
         RequireImageUnorderedAccess(pCommandList, target, GOD_RAYS_RESTORE_IMAGES[i]);
     }
+    pCommandList->commitBarriers();
 }
 
 void RhiRtGodRaysPass::RenderReflections(nvrhi::ICommandList *pCommandList,
@@ -2169,6 +2524,10 @@ void RhiRtGodRaysPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.idleFilteredTexture != nullptr)
+        {
+            frameContext->Retire(target.idleFilteredTexture);
+        }
     }
 
     for (nvrhi::TextureHandle &texture : target.engineTextures)
@@ -2176,6 +2535,11 @@ void RhiRtGodRaysPass::ReleaseFramebufferTarget(Target &target)
         texture = nullptr;
     }
 
+    target.idleFilteredTexture = nullptr;
+    target.idleFilteredHandle = 0;
+    target.idleFilteredWidth = 0;
+    target.idleFilteredHeight = 0;
+    target.idleFilteredCleared = false;
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
     target.height = 0;

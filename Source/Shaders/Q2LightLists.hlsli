@@ -394,26 +394,111 @@ float q2LightSelectionMassGeomPrecomp(
         {
             return 0.0;
         }
+        const float3 triCenter = (l.position[0] + l.position[1] + l.position[2]) * (1.0 / 3.0);
+        const float triReachW = q2EvalReachWindow(length(triCenter - p), q2DecodeLightReach(encoded));
+        if (!(triReachW > 0.0))
+        {
+            return 0.0;
+        }
         const float3x3 positions = transpose(float3x3(l.position[0], l.position[1], l.position[2]));
-        return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight);
+        return q2SphericalTriArea(positions, p, n, V, phongExp, phongScale, phongWeight) * triReachW;
     }
     else if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
+        const float lightArea = encoded.data_7.w;
+        if (!(lightArea > 1e-8))
+        {
+            return 0.0;
+        }
+        const float meanEmiss = encoded.data_1.w;
+        const float coneCosInner = encoded.coneCosInner;
+        const float coneCosOuter = encoded.coneCosOuter;
+
+        const float rawNumVerts = encoded.data_2.w;
+        const uint packedExt16 = (rawNumVerts >= 3.0)
+            ? uint(max(rawNumVerts - floor(rawNumVerts), 0.0) * 131072.0 + 0.5)
+            : 0u;
+        const uint qU = packedExt16 & 0xFFu;
+        const uint qV = (packedExt16 >> 8u) & 0xFFu;
+
         float3 unitN;
         float3 uAxis;
         float3 vAxis;
         float3 boxCenter;
         float  halfU;
         float  halfV;
-        if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
+        if (qU > 0u && qV > 0u)
+        {
+            const float nLenSq = dot(encoded.data_7.xyz, encoded.data_7.xyz);
+            if (!(nLenSq > 1e-12))
+            {
+                return 0.0;
+            }
+            unitN = encoded.data_7.xyz * rsqrt(nLenSq);
+            const float hFast = dot(p - encoded.data_2.xyz, unitN);
+            if (!(hFast > 1e-4))
+            {
+                return 0.0;
+            }
+
+            const float3 uAxisRaw = encoded.data_0.xyz - unitN * dot(encoded.data_0.xyz, unitN);
+            const float uLenSq = dot(uAxisRaw, uAxisRaw);
+            uAxis = (uLenSq > 1e-10) ? (uAxisRaw * rsqrt(uLenSq)) : getColumn(getONB(unitN), 0);
+            vAxis = normalize(cross(unitN, uAxis));
+            const float midU = f16tof32(encoded.__pad0 & 0xFFFFu);
+            const float midV = f16tof32(encoded.__pad0 >> 16u);
+            boxCenter = encoded.data_2.xyz + uAxis * midU + vAxis * midV;
+
+            const float3 relFast = p - boxCenter;
+            const float distSqFast = dot(relFast, relFast);
+            if (distSqFast > 9.0 * max(lightArea, 0.04))
+            {
+                const float effR = max(sqrt(lightArea * (1.0 / M_PI)), 0.03);
+                if (!allowBackFace && dot(nGeom, -relFast) + effR <= 1e-4)
+                {
+                    return 0.0;
+                }
+                if (dot(n, -relFast) + effR <= 1e-4)
+                {
+                    return 0.0;
+                }
+
+                const float invDist = rsqrt(max(distSqFast, square(DTAL_MIN_DISTANCE)));
+                const float dist = distSqFast * invDist;
+                const float reachWFast = q2EvalReachWindow(dist, q2DecodeLightReach(encoded));
+                if (!(reachWFast > 0.0))
+                {
+                    return 0.0;
+                }
+                const float cosDisk = saturate(hFast * invDist);
+                const float spotW = (coneCosOuter > 0.0)
+                    ? getSpotFactor(cosDisk, coneCosInner, coneCosOuter)
+                    : sqrt(cosDisk);
+                if (!(spotW > 0.0))
+                {
+                    return 0.0;
+                }
+
+                const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+                    p, n, V, R, baseAlpha, boxCenter, effR, phongExp, phongScale, phongWeight);
+                if (!(brdfW > 0.0))
+                {
+                    return 0.0;
+                }
+
+                const float areaReg = max(lightArea * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+                const float effDistSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dist) : distSqFast;
+                const float rawDw = safeSolidAngle(lightArea * cosDisk * safePositiveRcp(effDistSq + areaReg));
+                return q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW * brdfW * max(meanEmiss, 1e-4) * reachWFast;
+            }
+
+            halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
+            halfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
+        }
+        else if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
         {
             return 0.0;
         }
-
-        const float lightArea = encoded.data_7.w;
-        const float meanEmiss = encoded.data_1.w;
-        const float coneCosInner = encoded.coneCosInner;
-        const float coneCosOuter = encoded.coneCosOuter;
 
         const float3 rel = p - boxCenter;
         const float h = dot(rel, unitN);
@@ -440,6 +525,11 @@ float q2LightSelectionMassGeomPrecomp(
         const float exU = max(abs(du) - halfU, 0.0);
         const float exV = max(abs(dv) - halfV, 0.0);
         const float dClosest = sqrt(max(h * h + exU * exU + exV * exV, square(DTAL_MIN_DISTANCE)));
+        const float reachW = q2EvalReachWindow(dClosest, q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
         const float cosRect = saturate(h / dClosest);
 
         const float spotW = (coneCosOuter > 0.0)
@@ -493,7 +583,7 @@ float q2LightSelectionMassGeomPrecomp(
         const float rawDw = safeSolidAngle(lightArea * cosRect * safePositiveRcp(distSq + areaReg));
         const float mass = q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW;
 
-        return mass * brdfW * max(meanEmiss, 1e-4);
+        return mass * brdfW * max(meanEmiss, 1e-4) * reachW;
     }
     else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
@@ -524,6 +614,12 @@ float q2LightSelectionMassGeomPrecomp(
             return 0.0;
         }
 
+        const float reachW = q2EvalReachWindow(max(dist - radius, 0.0), q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
+
         const float3 rel = p - l.center;
         float unusedCosDisk;
         float mass = q2CapAreaLightSolidAngle(
@@ -548,7 +644,7 @@ float q2LightSelectionMassGeomPrecomp(
             }
         }
 
-        return mass * max(l.meanEmiss, 1e-4) * brdfW;
+        return mass * max(l.meanEmiss, 1e-4) * brdfW * reachW;
     }
     else
     {
@@ -568,6 +664,12 @@ float q2LightSelectionMassGeomPrecomp(
             return 0.0;
         }
 
+        const float reachW = q2EvalReachWindow(max(dist - rawR, 0.0), q2DecodeLightReach(encoded));
+        if (!(reachW > 0.0))
+        {
+            return 0.0;
+        }
+
         float sa = calcSolidAngleForSphere(encoded.data_0.w, max(dist, encoded.data_0.w));
 
         if (encoded.lightType == LIGHT_TYPE_SPOT)
@@ -577,7 +679,7 @@ float q2LightSelectionMassGeomPrecomp(
             sa *= getSpotFactor(max(dot(l.direction, lightToSurf), 0.0), l.cosAngleInner, l.cosAngleOuter);
         }
 
-        return sa * brdfW;
+        return sa * brdfW * reachW;
     }
 }
 
@@ -704,341 +806,6 @@ bool q2ResolveGridTailSample(
     return true;
 }
 
-void q2EvalGridPartitionMasses(
-    const int listStart, const int stride, const int listEnd,
-    const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
-    const float3 V, const float3 R, const float baseAlpha,
-    const float phongExp, const float phongScale, const float phongWeight,
-    out float masses[Q2_MAX_BRUTEFORCE_SAMPLING], out int outCount,
-    out float outStratumMax, out float outMassSum)
-{
-    int count = 0;
-    float stratumMax = 0.0;
-
-    for (int i = 0; i < Q2_MAX_BRUTEFORCE_SAMPLING; i++)
-    {
-        const int nIdx = listStart + i * stride;
-        if (nIdx >= listEnd)
-        {
-            break;
-        }
-
-        const uint id = q2LightGridIds[uint(nIdx)];
-        float m = 0.0;
-        if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) == Q2_LIGHT_GRID_ID_TYPE_LIGHT)
-        {
-            const uint li = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
-            if (li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) &&
-                li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
-            {
-                const ShLightEncoded l = lightSources[li];
-                m = q2LightSelectionMassGeomPrecomp(
-                    l, p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight);
-                m *= abs(getLuminance(l.color));
-            }
-        }
-
-        masses[i] = m;
-        stratumMax = max(stratumMax, m);
-        count = i + 1;
-    }
-
-    float massSum = 0.0;
-    for (int i = 0; i < count; i++)
-    {
-        massSum += q2FastMass(masses[i], stratumMax);
-    }
-
-    outCount = count;
-    outStratumMax = stratumMax;
-    outMassSum = massSum;
-}
-
-void q2SelectFromGridPartition(
-    const uint base, const int listStart, const int stride, const int count,
-    const float masses[Q2_MAX_BRUTEFORCE_SAMPLING], const float stratumMax, const float massSum,
-    const float r0, const float effectiveBeta, const float partitions,
-    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
-{
-    outLightIndex = LIGHT_INDEX_NONE;
-    outSlot = 0u;
-    outPdf = 0.0;
-    outMass = 0.0;
-
-    if (!(massSum > 0.0))
-    {
-        return;
-    }
-
-    float r = r0 * massSum;
-    float pdf = 0.0;
-    int selected = -1;
-    int lastValid = -1;
-    float lastValidPdf = 0.0;
-
-    for (int i = 0; i < count; i++)
-    {
-        const int nIdx = listStart + i * stride;
-        const float m = q2FastMass(masses[i], stratumMax);
-        if (m > 0.0)
-        {
-            lastValid = nIdx;
-            lastValidPdf = m;
-        }
-
-        r -= m;
-
-        if (r <= 0.0 && m > 0.0)
-        {
-            selected = nIdx;
-            pdf = m;
-            break;
-        }
-    }
-
-    if (selected < 0)
-    {
-        selected = lastValid;
-        pdf = lastValidPdf;
-    }
-
-    if (selected < 0 || !(pdf > 0.0))
-    {
-        return;
-    }
-
-    const uint id = q2LightGridIds[uint(selected)];
-    if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) != Q2_LIGHT_GRID_ID_TYPE_LIGHT)
-    {
-        return;
-    }
-
-    outLightIndex = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
-    outSlot = uint(selected) - base;
-    outPdf = (1.0 - effectiveBeta) * pdf / (massSum * partitions);
-    outMass = pdf;
-}
-
-void q2SampleGridLightsGeom(
-    const int gridCell, const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
-    const float3 V, const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
-    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
-{
-    outLightIndex = LIGHT_INDEX_NONE;
-    outSlot = 0u;
-    outPdf = 0.0;
-    outMass = 0.0;
-
-    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
-    {
-        return;
-    }
-
-    const uint cell = uint(gridCell);
-    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
-    const ShLightGridTail tail = q2LightGridTail[cell];
-
-    uint  tailLight   = uint(LIGHT_INDEX_NONE);
-    float tailBeta    = 0.0;
-    float tailInvProb = 0.0;
-    const bool hasTail = q2ResolveGridTailSample(cell, tail, rng.y, tailLight, tailBeta, tailInvProb);
-
-    const float effectiveBeta = hasTail ? tailBeta : 0.0;
-
-    if (fastCount == 0u)
-    {
-        if (hasTail)
-        {
-            outLightIndex = tailLight;
-            outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
-            outPdf = 1.0 / tailInvProb;
-            outMass = 1.0;
-        }
-        return;
-    }
-
-    if (hasTail && rng.x < effectiveBeta)
-    {
-        outLightIndex = tailLight;
-        outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
-        outPdf = effectiveBeta / tailInvProb;
-        outMass = 1.0;
-        return;
-    }
-
-    const float rFast = clamp((rng.x - effectiveBeta) / max(1.0 - effectiveBeta, 1e-6), 0.0, 0.999999);
-    const uint  base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
-    const int   lightCount = int(fastCount);
-    const int   listEnd = int(base) + lightCount;
-
-    const float partitions = ceil((float)lightCount / (float)Q2_MAX_BRUTEFORCE_SAMPLING);
-    float       r0 = rFast * partitions;
-    const int   fpart = (int)min(floor(r0), partitions - 1.0);
-    r0 -= (float)fpart;
-    const int   stride = (int)partitions;
-    const int   listStart = int(base) + fpart;
-
-    const float3 R = (phongWeight > 1e-4) ? reflect(-V, n) : n;
-    const float  baseAlpha = (phongWeight > 1e-4) ? sqrt(2.0 / (max(phongExp, 0.0) + 2.0)) : 1.0;
-
-    float masses[Q2_MAX_BRUTEFORCE_SAMPLING];
-    int count = 0;
-    float stratumMax = 0.0;
-    float massSum = 0.0;
-    q2EvalGridPartitionMasses(
-        listStart, stride, listEnd, p, n, nGeom, allowBackFace, V, R, baseAlpha,
-        phongExp, phongScale, phongWeight, masses, count, stratumMax, massSum);
-    q2SelectFromGridPartition(
-        base, listStart, stride, count, masses, stratumMax, massSum, r0, effectiveBeta, partitions,
-        outLightIndex, outSlot, outPdf, outMass);
-}
-
-void q2SampleGridLightsGeom2(
-    const int gridCell, const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
-    const float3 V, const float phongExp, const float phongScale, const float phongWeight,
-    const float3 rng0, const float3 rng1,
-    out uint outLightIndex0, out float outPdf0,
-    out uint outLightIndex1, out float outPdf1)
-{
-    outLightIndex0 = LIGHT_INDEX_NONE;
-    outPdf0 = 0.0;
-    outLightIndex1 = LIGHT_INDEX_NONE;
-    outPdf1 = 0.0;
-
-    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
-    {
-        return;
-    }
-
-    const uint cell = uint(gridCell);
-    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
-    const ShLightGridTail tail = q2LightGridTail[cell];
-
-    uint tailLight0 = uint(LIGHT_INDEX_NONE);
-    float tailBeta0 = 0.0;
-    float tailInvProb0 = 0.0;
-    const bool hasTail0 = q2ResolveGridTailSample(cell, tail, rng0.y, tailLight0, tailBeta0, tailInvProb0);
-    const float effBeta0 = hasTail0 ? tailBeta0 : 0.0;
-
-    uint tailLight1 = uint(LIGHT_INDEX_NONE);
-    float tailBeta1 = 0.0;
-    float tailInvProb1 = 0.0;
-    const bool hasTail1 = q2ResolveGridTailSample(cell, tail, rng1.y, tailLight1, tailBeta1, tailInvProb1);
-    const float effBeta1 = hasTail1 ? tailBeta1 : 0.0;
-
-    if (fastCount == 0u)
-    {
-        if (hasTail0)
-        {
-            outLightIndex0 = tailLight0;
-            outPdf0 = 1.0 / tailInvProb0;
-        }
-        if (hasTail1)
-        {
-            outLightIndex1 = tailLight1;
-            outPdf1 = 1.0 / tailInvProb1;
-        }
-        return;
-    }
-
-    bool needFast0 = true;
-    if (hasTail0 && rng0.x < effBeta0)
-    {
-        outLightIndex0 = tailLight0;
-        outPdf0 = effBeta0 / tailInvProb0;
-        needFast0 = false;
-    }
-
-    bool needFast1 = true;
-    if (hasTail1 && rng1.x < effBeta1)
-    {
-        outLightIndex1 = tailLight1;
-        outPdf1 = effBeta1 / tailInvProb1;
-        needFast1 = false;
-    }
-
-    if (!needFast0 && !needFast1)
-    {
-        return;
-    }
-
-    const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
-    const int lightCount = int(fastCount);
-    const int listEnd = int(base) + lightCount;
-    const float partitions = ceil((float)lightCount / (float)Q2_MAX_BRUTEFORCE_SAMPLING);
-    const int stride = (int)partitions;
-
-    const float3 R = (phongWeight > 1e-4) ? reflect(-V, n) : n;
-    const float baseAlpha = (phongWeight > 1e-4) ? sqrt(2.0 / (max(phongExp, 0.0) + 2.0)) : 1.0;
-
-    float masses[Q2_MAX_BRUTEFORCE_SAMPLING];
-    int count = 0;
-    float stratumMax = 0.0;
-    float massSum = 0.0;
-    int fpart0 = -1;
-
-    if (needFast0)
-    {
-        const float rFast0 = clamp((rng0.x - effBeta0) / max(1.0 - effBeta0, 1e-6), 0.0, 0.999999);
-        float r0 = rFast0 * partitions;
-        fpart0 = (int)min(floor(r0), partitions - 1.0);
-        r0 -= (float)fpart0;
-        const int listStart0 = int(base) + fpart0;
-
-        q2EvalGridPartitionMasses(
-            listStart0, stride, listEnd, p, n, nGeom, allowBackFace, V, R, baseAlpha,
-            phongExp, phongScale, phongWeight, masses, count, stratumMax, massSum);
-        uint slot0;
-        float mass0;
-        q2SelectFromGridPartition(
-            base, listStart0, stride, count, masses, stratumMax, massSum, r0, effBeta0, partitions,
-            outLightIndex0, slot0, outPdf0, mass0);
-    }
-
-    if (needFast1)
-    {
-        const float rFast1 = clamp((rng1.x - effBeta1) / max(1.0 - effBeta1, 1e-6), 0.0, 0.999999);
-        float r1 = rFast1 * partitions;
-        const int fpart1 = (int)min(floor(r1), partitions - 1.0);
-        r1 -= (float)fpart1;
-        const int listStart1 = int(base) + fpart1;
-
-        if (!needFast0 || fpart1 != fpart0)
-        {
-            q2EvalGridPartitionMasses(
-                listStart1, stride, listEnd, p, n, nGeom, allowBackFace, V, R, baseAlpha,
-                phongExp, phongScale, phongWeight, masses, count, stratumMax, massSum);
-        }
-        uint slot1;
-        float mass1;
-        q2SelectFromGridPartition(
-            base, listStart1, stride, count, masses, stratumMax, massSum, r1, effBeta1, partitions,
-            outLightIndex1, slot1, outPdf1, mass1);
-    }
-}
-
-void q2SampleGridLights2(
-    const int gridCell, const float3 p, const float3 n, const float3 V,
-    const float phongExp, const float phongScale, const float phongWeight,
-    const float3 rng0, const float3 rng1,
-    out uint outLightIndex0, out float outPdf0,
-    out uint outLightIndex1, out float outPdf1)
-{
-    q2SampleGridLightsGeom2(
-        gridCell, p, n, n, false, V, phongExp, phongScale, phongWeight, rng0, rng1,
-        outLightIndex0, outPdf0, outLightIndex1, outPdf1);
-}
-
-void q2SampleGridLights(
-    const int gridCell, const float3 p, const float3 n, const float3 V,
-    const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
-    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
-{
-    q2SampleGridLightsGeom(
-        gridCell, p, n, n, false, V, phongExp, phongScale, phongWeight, rng,
-        outLightIndex, outSlot, outPdf, outMass);
-}
-
 struct Q2GridRestirCellInfo
 {
     uint  cell;
@@ -1055,6 +822,30 @@ struct Q2GridRestirCellInfo
     bool  isTailPool;
     bool  hasTail;
 };
+
+// Inverts CmBuildLightGrid's 0.75 * scoreFrac + 0.25 * unifFrac 14-bit mixed CDF packing in O(1)
+// using the sorted descending fast-list prefix (slots 0..kCount-1).
+float q2GetLightGridTopKScoreFrac(const int gridCell, const uint kCount)
+{
+    const uint fastCount = q2GetLightGridCount(gridCell);
+    if (kCount == 0u || fastCount == 0u)
+    {
+        return 0.0;
+    }
+    if (kCount >= fastCount)
+    {
+        return 1.0;
+    }
+
+    const uint cell = uint(gridCell);
+    const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const uint packed = q2LightGridIds[base + (kCount - 1u)];
+    const uint cdfVal = (packed >> 16u) & 0x3FFFu;
+    const float denom = max(float(16383u - fastCount), 1.0);
+    const float mixFrac = float(max(int(cdfVal) - int(kCount), 0)) / denom;
+    const float unifFrac = float(kCount) / float(fastCount);
+    return saturate((mixFrac - 0.25 * unifFrac) * (4.0 / 3.0));
+}
 
 Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
 {
@@ -1231,6 +1022,320 @@ void q2ProposeGridLightRestir(
 {
     q2ProposeGridLightRestirPrepared(
         q2PrepareGridLightRestir(gridCell), rng, outLightIndex, outSourcePdf);
+}
+
+void q2SampleGridLightsFastRisGeom(
+    const uint cell, const uint base, const uint fastCount, const float effectiveBeta,
+    const float rFast, const float rngZ,
+    const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
+    const float3 V, const float3 R, const float baseAlpha,
+    const float phongExp, const float phongScale, const float phongWeight,
+    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
+{
+    outLightIndex = LIGHT_INDEX_NONE;
+    outSlot = 0u;
+    outPdf = 0.0;
+    outMass = 0.0;
+
+    const uint rngState = q2LightGridTailHash(
+        asuint(rFast) ^ (asuint(rngZ) * 0x9e3779b9u) ^ (cell * 0x85ebca6bu));
+
+    if (fastCount <= 4u)
+    {
+        float weightSum = 0.0;
+        uint  selectedLi = uint(LIGHT_INDEX_NONE);
+        uint  selectedSlot = 0u;
+        float selectedTarget = 0.0;
+
+        for (uint slot = 0u; slot < fastCount; slot++)
+        {
+            const uint id = q2LightGridIds[base + slot];
+            if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) != Q2_LIGHT_GRID_ID_TYPE_LIGHT)
+            {
+                continue;
+            }
+
+            const uint li = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
+            if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+                li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+            {
+                continue;
+            }
+
+            const ShLightEncoded l = lightSources[li];
+            const float t = q2LightSelectionMassGeomPrecomp(
+                l, p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight) *
+                abs(getLuminance(l.color));
+            if (!(t > 0.0) || !isfinite(t))
+            {
+                continue;
+            }
+
+            weightSum += t;
+            const float uSel = float(q2LightGridTailHash(rngState ^ ((slot + 1u) * 0x27d4eb2du)) >> 8u) *
+                               (1.0 / 16777216.0);
+            if (selectedLi == uint(LIGHT_INDEX_NONE) || uSel * weightSum < t)
+            {
+                selectedLi = li;
+                selectedSlot = slot;
+                selectedTarget = t;
+            }
+        }
+
+        if (selectedLi == uint(LIGHT_INDEX_NONE) || !(selectedTarget > 0.0) ||
+            !(weightSum > 0.0) || !isfinite(weightSum))
+        {
+            return;
+        }
+
+        outLightIndex = selectedLi;
+        outSlot = selectedSlot;
+        outPdf = (1.0 - effectiveBeta) * selectedTarget / weightSum;
+        outMass = selectedTarget;
+        return;
+    }
+
+    // Reuse the prebuilt 14-bit fast-list CDF with streaming K=4 stratified RIS in registers.
+    // hasTail is cleared here because the tail branch was already sampled by the caller at
+    // effectiveBeta, so q2ProposeGridLightRestirPrepared returns exact conditional proposal PDF q_i.
+    Q2GridRestirCellInfo infoFast;
+    infoFast.cell = cell;
+    infoFast.fastCount = fastCount;
+    infoFast.base = base;
+    infoFast.totalCdf = (q2LightGridIds[base + fastCount - 1u] >> 16u) & 0x3FFFu;
+    infoFast.cdfSkip = 0u;
+    infoFast.minSlot = 0u;
+    infoFast.tailLight = uint(LIGHT_INDEX_NONE);
+    infoFast.tailBeta = 0.0;
+    infoFast.tailInvProb = 0.0;
+    infoFast.tailPoolEncoded = 0u;
+    infoFast.tailCandidateCount = 0u;
+    infoFast.isTailPool = false;
+    infoFast.hasTail = false;
+
+    const uint kRisCandidates = 4u;
+    float weightSum = 0.0;
+    uint  selectedLi = uint(LIGHT_INDEX_NONE);
+    float selectedTarget = 0.0;
+
+    for (uint c = 0u; c < kRisCandidates; c++)
+    {
+        const uint h0 = q2LightGridTailHash(rngState ^ ((c * 3u + 1u) * 0x27d4eb2du));
+        const uint h1 = q2LightGridTailHash(rngState ^ ((c * 3u + 2u) * 0x165667b1u));
+        const float uJitter = float(h0 >> 8u) * (1.0 / 16777216.0);
+        const float uCdf = frac(rFast + (float(c) + uJitter) * (1.0 / float(kRisCandidates)));
+        const float uSel = float(h1 >> 8u) * (1.0 / 16777216.0);
+
+        uint  li = uint(LIGHT_INDEX_NONE);
+        float propPdf = 0.0;
+        q2ProposeGridLightRestirPrepared(infoFast, float2(0.0, uCdf), li, propPdf);
+        if (li == uint(LIGHT_INDEX_NONE) || !(propPdf > 0.0))
+        {
+            continue;
+        }
+
+        const ShLightEncoded l = lightSources[li];
+        const float t = q2LightSelectionMassGeomPrecomp(
+            l, p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight) *
+            abs(getLuminance(l.color));
+        const float w = (t > 0.0 && isfinite(t)) ? (t / propPdf) : 0.0;
+        if (w > 0.0 && isfinite(w))
+        {
+            weightSum += w;
+            if (selectedLi == uint(LIGHT_INDEX_NONE) || uSel * weightSum < w)
+            {
+                selectedLi = li;
+                selectedTarget = t;
+            }
+        }
+    }
+
+    if (selectedLi == uint(LIGHT_INDEX_NONE) || !(selectedTarget > 0.0) ||
+        !(weightSum > 0.0) || !isfinite(weightSum))
+    {
+        return;
+    }
+
+    outLightIndex = selectedLi;
+    outSlot = 0u;
+    outPdf = (1.0 - effectiveBeta) * selectedTarget * float(kRisCandidates) / weightSum;
+    outMass = selectedTarget;
+}
+
+void q2SampleGridLightsGeom(
+    const int gridCell, const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
+    const float3 V, const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
+    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
+{
+    outLightIndex = LIGHT_INDEX_NONE;
+    outSlot = 0u;
+    outPdf = 0.0;
+    outMass = 0.0;
+
+    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return;
+    }
+
+    const uint cell = uint(gridCell);
+    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
+    const ShLightGridTail tail = q2LightGridTail[cell];
+
+    uint  tailLight   = uint(LIGHT_INDEX_NONE);
+    float tailBeta    = 0.0;
+    float tailInvProb = 0.0;
+    const bool hasTail = q2ResolveGridTailSample(cell, tail, rng.y, tailLight, tailBeta, tailInvProb);
+
+    const float effectiveBeta = hasTail ? tailBeta : 0.0;
+
+    if (fastCount == 0u)
+    {
+        if (hasTail)
+        {
+            outLightIndex = tailLight;
+            outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+            outPdf = 1.0 / tailInvProb;
+            outMass = 1.0;
+        }
+        return;
+    }
+
+    if (hasTail && rng.x < effectiveBeta)
+    {
+        outLightIndex = tailLight;
+        outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+        outPdf = effectiveBeta / tailInvProb;
+        outMass = 1.0;
+        return;
+    }
+
+    const float rFast = clamp((rng.x - effectiveBeta) / max(1.0 - effectiveBeta, 1e-6), 0.0, 0.999999);
+    const uint  base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const float3 R = (phongWeight > 1e-4) ? reflect(-V, n) : n;
+    const float  baseAlpha = (phongWeight > 1e-4) ? sqrt(2.0 / (max(phongExp, 0.0) + 2.0)) : 1.0;
+
+    q2SampleGridLightsFastRisGeom(
+        cell, base, fastCount, effectiveBeta, rFast, rng.z,
+        p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight,
+        outLightIndex, outSlot, outPdf, outMass);
+}
+
+void q2SampleGridLightsGeom2(
+    const int gridCell, const float3 p, const float3 n, const float3 nGeom, const bool allowBackFace,
+    const float3 V, const float phongExp, const float phongScale, const float phongWeight,
+    const float3 rng0, const float3 rng1,
+    out uint outLightIndex0, out float outPdf0,
+    out uint outLightIndex1, out float outPdf1)
+{
+    outLightIndex0 = LIGHT_INDEX_NONE;
+    outPdf0 = 0.0;
+    outLightIndex1 = LIGHT_INDEX_NONE;
+    outPdf1 = 0.0;
+
+    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return;
+    }
+
+    const uint cell = uint(gridCell);
+    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
+    const ShLightGridTail tail = q2LightGridTail[cell];
+
+    uint tailLight0 = uint(LIGHT_INDEX_NONE);
+    float tailBeta0 = 0.0;
+    float tailInvProb0 = 0.0;
+    const bool hasTail0 = q2ResolveGridTailSample(cell, tail, rng0.y, tailLight0, tailBeta0, tailInvProb0);
+    const float effBeta0 = hasTail0 ? tailBeta0 : 0.0;
+
+    uint tailLight1 = uint(LIGHT_INDEX_NONE);
+    float tailBeta1 = 0.0;
+    float tailInvProb1 = 0.0;
+    const bool hasTail1 = q2ResolveGridTailSample(cell, tail, rng1.y, tailLight1, tailBeta1, tailInvProb1);
+    const float effBeta1 = hasTail1 ? tailBeta1 : 0.0;
+
+    if (fastCount == 0u)
+    {
+        if (hasTail0)
+        {
+            outLightIndex0 = tailLight0;
+            outPdf0 = 1.0 / tailInvProb0;
+        }
+        if (hasTail1)
+        {
+            outLightIndex1 = tailLight1;
+            outPdf1 = 1.0 / tailInvProb1;
+        }
+        return;
+    }
+
+    bool needFast0 = true;
+    if (hasTail0 && rng0.x < effBeta0)
+    {
+        outLightIndex0 = tailLight0;
+        outPdf0 = effBeta0 / tailInvProb0;
+        needFast0 = false;
+    }
+
+    bool needFast1 = true;
+    if (hasTail1 && rng1.x < effBeta1)
+    {
+        outLightIndex1 = tailLight1;
+        outPdf1 = effBeta1 / tailInvProb1;
+        needFast1 = false;
+    }
+
+    if (!needFast0 && !needFast1)
+    {
+        return;
+    }
+
+    const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const float3 R = (phongWeight > 1e-4) ? reflect(-V, n) : n;
+    const float baseAlpha = (phongWeight > 1e-4) ? sqrt(2.0 / (max(phongExp, 0.0) + 2.0)) : 1.0;
+
+    if (needFast0)
+    {
+        const float rFast0 = clamp((rng0.x - effBeta0) / max(1.0 - effBeta0, 1e-6), 0.0, 0.999999);
+        uint slot0;
+        float mass0;
+        q2SampleGridLightsFastRisGeom(
+            cell, base, fastCount, effBeta0, rFast0, rng0.z,
+            p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight,
+            outLightIndex0, slot0, outPdf0, mass0);
+    }
+
+    if (needFast1)
+    {
+        const float rFast1 = clamp((rng1.x - effBeta1) / max(1.0 - effBeta1, 1e-6), 0.0, 0.999999);
+        uint slot1;
+        float mass1;
+        q2SampleGridLightsFastRisGeom(
+            cell, base, fastCount, effBeta1, rFast1, rng1.z,
+            p, n, nGeom, allowBackFace, V, R, baseAlpha, phongExp, phongScale, phongWeight,
+            outLightIndex1, slot1, outPdf1, mass1);
+    }
+}
+
+void q2SampleGridLights2(
+    const int gridCell, const float3 p, const float3 n, const float3 V,
+    const float phongExp, const float phongScale, const float phongWeight,
+    const float3 rng0, const float3 rng1,
+    out uint outLightIndex0, out float outPdf0,
+    out uint outLightIndex1, out float outPdf1)
+{
+    q2SampleGridLightsGeom2(
+        gridCell, p, n, n, false, V, phongExp, phongScale, phongWeight, rng0, rng1,
+        outLightIndex0, outPdf0, outLightIndex1, outPdf1);
+}
+
+void q2SampleGridLights(
+    const int gridCell, const float3 p, const float3 n, const float3 V,
+    const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
+    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
+{
+    q2SampleGridLightsGeom(
+        gridCell, p, n, n, false, V, phongExp, phongScale, phongWeight, rng,
+        outLightIndex, outSlot, outPdf, outMass);
 }
 
 void q2SampleGridLightsRisDiffuse(

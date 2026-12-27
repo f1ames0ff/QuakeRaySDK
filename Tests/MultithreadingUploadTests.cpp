@@ -501,18 +501,30 @@ void VerifyDynamicEntityVertices(
     {
         const ShVertex &actual = verts[r.baseVertexIndex + v];
         const QrVertex &expected = p.vertices[v];
-        QR_REQUIRE(FloatNear(actual.position[0], expected.position[0]));
-        QR_REQUIRE(FloatNear(actual.position[1], expected.position[1]));
-        QR_REQUIRE(FloatNear(actual.position[2], expected.position[2]));
+        QR_REQUIRE(FloatNear(actual.posX, expected.position[0]));
+        QR_REQUIRE(FloatNear(actual.posY, expected.position[1]));
+        QR_REQUIRE(FloatNear(actual.posZ, expected.position[2]));
         QR_REQUIRE(actual.packedColor == expected.packedColor);
+        float unpackedN[3] = {};
+        UnpackOctNormalSnorm16(actual.packedNormal, unpackedN);
+        const float nLen = std::sqrt(expected.normal[0] * expected.normal[0] +
+                                     expected.normal[1] * expected.normal[1] +
+                                     expected.normal[2] * expected.normal[2]);
+        if (nLen > 1.0e-6f)
+        {
+            const float dot = (unpackedN[0] * expected.normal[0] +
+                               unpackedN[1] * expected.normal[1] +
+                               unpackedN[2] * expected.normal[2]) / nLen;
+            QR_REQUIRE(dot > 0.9999f);
+        }
         const float expU = p.useUvTransform
             ? expected.texCoord[0] * p.info.texCoordScale[0] + p.info.texCoordOffset[0]
             : expected.texCoord[0];
         const float expV = p.useUvTransform
             ? expected.texCoord[1] * p.info.texCoordScale[1] + p.info.texCoordOffset[1]
             : expected.texCoord[1];
-        QR_REQUIRE(FloatNear(actual.texCoord[0], expU));
-        QR_REQUIRE(FloatNear(actual.texCoord[1], expV));
+        QR_REQUIRE(FloatNear(actual.texCoordU, expU));
+        QR_REQUIRE(FloatNear(actual.texCoordV, expV));
     }
 }
 

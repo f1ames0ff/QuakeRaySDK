@@ -339,12 +339,8 @@ namespace
         return light;
     }
 
-    float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
-                                       const QrDtalMemberUpload *pMembers,
-                                       uint32_t memberCapacity);
-
     ShLightEncoded EncodeAsDtalGroup(const QrDtalGroupUploadInfo &info, uint32_t textureIndex,
-                                     const QrDtalMemberUpload *pMembers, uint32_t memberCapacity)
+                                     float normalSpread)
     {
         ShLightEncoded light = {};
         light.lightType = LIGHT_TYPE_DTAL_GROUP;
@@ -363,7 +359,7 @@ namespace
         memcpy(&light.data_0[1], &memberCount, sizeof(uint32_t));
         memcpy(&light.data_0[3], &textureIndex, sizeof(uint32_t));
 
-        light.data_0[2] = (std::isfinite(info.reach) && info.reach > 0.0f) ? info.reach : 0.0f;
+        light.data_0[2] = ResolveDtalGroupReachForEncoding(info, 20.0f);
         light.data_1[0] = (std::isfinite(info.meanEmiss) && info.meanEmiss > 0.0f) ? info.meanEmiss : 0.0f;
         light.data_1[1] = (std::isfinite(info.area) && info.area > 0.0f) ? info.area : 0.0f;
         light.data_1[2] = (std::isfinite(info.estimatedPower) && info.estimatedPower > 0.0f) ? info.estimatedPower : 0.0f;
@@ -371,7 +367,7 @@ namespace
 
         const bool projector = std::isfinite(info.projector) && info.projector > 0.5f;
         light.data_2[3] = projector ? 1.0f : 0.0f;
-        light.data_7[3] = ComputeDtalGroupNormalSpread(info, pMembers, memberCapacity);
+        light.data_7[3] = normalSpread;
         EncodeCone(light, info.angleInner, info.angleOuter, projector);
 
         return light;
@@ -808,12 +804,7 @@ namespace
 
     float ComputeAreaLightGridPower(const float color[3], float rawArea, float rawMeanEmiss, float radius)
     {
-        const float area = SafePositiveFloat(rawArea);
-        const float effectiveArea =
-            area > 0.0f ? area : std::max(static_cast<float>(kPi) * radius * radius, 1.0e-4f);
-        const float meanEmiss = SafePositiveFloat(rawMeanEmiss);
-        const float effectiveEmiss = meanEmiss > 0.0f ? meanEmiss : 1.0f;
-        return ComputeColorLuminance(color) * effectiveArea * effectiveEmiss;
+        return ComputePlanarAreaLightPower(color, rawArea, rawMeanEmiss, radius);
     }
 
     LightGridSource MakeTexturedAreaGridSource(const QrTexturedAreaLightUploadInfo &info)
@@ -855,13 +846,13 @@ namespace
         return {
             info.uniqueID,
             { origin[0], origin[1], origin[2] },
-            EstimateNativeLightReach(power, radius),
+            EstimatePlanarAreaLightReach(power, radius, 20.0f),
             radius,
             power,
         };
     }
 
-    LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info)
+    LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info, bool &outAutoPlanarReach)
     {
         const float radius = SafePositiveFloat(info.boundsRadius);
         const float metricPower =
@@ -869,9 +860,11 @@ namespace
         const float power = metricPower > 0.0f
                                 ? metricPower
                                 : std::max(SafePositiveFloat(info.estimatedPower), 1.0e-6f);
-        const float reach = (std::isfinite(info.reach) && info.reach > 0.0f)
+        const bool hasExplicitReach = std::isfinite(info.reach) && info.reach > 0.0f;
+        const float reach = hasExplicitReach
                                 ? info.reach
-                                : EstimateNativeLightReach(power, radius);
+                                : EstimatePlanarAreaLightReach(power, radius, 20.0f);
+        outAutoPlanarReach = !hasExplicitReach;
         return {
             info.uniqueID,
             { info.center.data[0], info.center.data[1], info.center.data[2] },
@@ -896,6 +889,10 @@ qray::LightManager::LightManager(
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         registryGeneration[i] = 1;
+        dtalDirtyBegin[i] = UINT32_MAX;
+        dtalDirtyEnd[i] = 0u;
+        dtalMembersCopyBegin[i] = UINT32_MAX;
+        dtalMembersCopyEnd[i] = 0u;
     }
 
     lightsBuffer = std::make_shared<AutoBuffer>(device, _allocator);
@@ -931,14 +928,18 @@ qray::LightManager::LightManager(
 
 qray::LightManager::~LightManager() = default;
 
-void qray::LightManager::AddLightShaft(const LightShaft &shaft)
+void qray::LightManager::AddLightShaftUnlocked(const LightShaft &shaft)
 {
-    std::lock_guard<std::mutex> registryLock(registryMutex);
-
     if (lightShafts.size() < MAX_LIGHT_SHAFT_CANDIDATES)
     {
         lightShafts.push_back(shaft);
     }
+}
+
+void qray::LightManager::AddLightShaft(const LightShaft &shaft)
+{
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    AddLightShaftUnlocked(shaft);
 }
 
 uint32_t qray::LightManager::CollectLightShafts(LightShaft *out, uint32_t max)
@@ -1026,8 +1027,8 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
     registeredLightIndex[frameIndex].clear();
     BeginLightGridFrame();
 
-    std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(frameIndex)),
-                kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+    std::fill(prevToCurCpu[frameIndex].begin(), prevToCurCpu[frameIndex].end(), uint32_t(LIGHT_INDEX_NONE));
+    prevToCurStagingDirty[frameIndex] = true;
 }
 
 void qray::LightManager::Reset()
@@ -1047,12 +1048,24 @@ void qray::LightManager::Reset()
         clusterSkyVisCopyPending[i] = true;
 
         dtalMembersCopyPending[i] = false;
+        dtalUploadedGeneration[i] = 0u;
+        dtalDirtyBegin[i] = UINT32_MAX;
+        dtalDirtyEnd[i] = 0u;
+        dtalMembersCopyBegin[i] = UINT32_MAX;
+        dtalMembersCopyEnd[i] = 0u;
 
-        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
-                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+        std::fill(prevToCurCpu[i].begin(), prevToCurCpu[i].end(), uint32_t(LIGHT_INDEX_NONE));
+        prevToCurStagingDirty[i] = true;
     }
 
+    dtalMembersCpu.clear();
     dtalMemberCount = 0;
+    if (++dtalGeneration == 0)
+    {
+        dtalGeneration = 1;
+    }
+    cachedDtalSpread.clear();
+    cachedLightGridGeom.clear();
 
     regLightCount_Prev = regLightCount = 0;
     dirLightCount_Prev = dirLightCount = 0;
@@ -1141,11 +1154,9 @@ bool qray::LightManager::FindRegisteredLight(uint32_t frameIndex, uint64_t uniqu
     return found;
 }
 
-bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
-                                  const ShLightEncoded &encodedLight)
+bool qray::LightManager::AddLightUnlocked(uint32_t frameIndex, uint64_t uniqueId,
+                                          const ShLightEncoded &encodedLight)
 {
-    std::lock_guard<std::mutex> registryLock(registryMutex);
-
     bool found = false;
     const uint32_t registrySlot = GetRegistrySlot(registry[frameIndex], registryGeneration[frameIndex],
                                                   uniqueId, found);
@@ -1187,17 +1198,34 @@ bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
     return true;
 }
 
-void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId,
-                                          const ShLightEncoded &encodedLight,
-                                          const LightGridSource &gridSource)
+bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
+                                  const ShLightEncoded &encodedLight)
 {
-    if (!AddLight(frameIndex, uniqueId, encodedLight))
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    return AddLightUnlocked(frameIndex, uniqueId, encodedLight);
+}
+
+void qray::LightManager::AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t uniqueId,
+                                                  const ShLightEncoded &encodedLight,
+                                                  const LightGridSource &gridSource,
+                                                  bool autoPlanarReach)
+{
+    if (!AddLightUnlocked(frameIndex, uniqueId, encodedLight))
     {
         return;
     }
 
-    std::lock_guard<std::mutex> registryLock(registryMutex);
     nativeGridSources.push_back(gridSource);
+    nativeGridAutoPlanarReach.push_back(autoPlanarReach ? 1u : 0u);
+}
+
+void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId,
+                                          const ShLightEncoded &encodedLight,
+                                          const LightGridSource &gridSource,
+                                          bool autoPlanarReach)
+{
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    AddLightWithGridUnlocked(frameIndex, uniqueId, encodedLight, gridSource, autoPlanarReach);
 }
 
 bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredLightKind kind, const void *pPayload,
@@ -1307,7 +1335,7 @@ void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTextu
     }
 
     AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsTexturedAreaLight(info, textureIndex),
-                     MakeTexturedAreaGridSource(info));
+                     MakeTexturedAreaGridSource(info), true);
 
     uint32_t areaLightIndex = 0;
     const bool areaLightRegistered = FindRegisteredLight(frameIndex, info.uniqueID, areaLightIndex);
@@ -1319,9 +1347,144 @@ void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTextu
     }
 }
 
-void qray::LightManager::AddDtalGroupLightShafts(const QrDtalGroupUploadInfo &info,
-                                                  const QrDtalMemberUpload *pMembers,
-                                                  uint32_t textureIndex)
+namespace
+{
+    bool FloatWordsBitEqual(const float *a, const float *b, uint32_t count) noexcept
+    {
+        for (uint32_t i = 0u; i < count; i++)
+        {
+            if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool DtalMemberBitEqual(const ShDtalMember &a, const ShDtalMember &b) noexcept
+    {
+        static_assert(sizeof(ShDtalMember) == 36u * sizeof(uint32_t));
+        const auto wa = std::bit_cast<std::array<uint32_t, 36u>>(a);
+        const auto wb = std::bit_cast<std::array<uint32_t, 36u>>(b);
+        return wa == wb;
+    }
+
+    bool LightEncodedDataBitEqual(const float cached[8][4], const ShLightEncoded &encoded) noexcept
+    {
+        const float *const rows[8] = {
+            encoded.data_0, encoded.data_1, encoded.data_2, encoded.data_3,
+            encoded.data_4, encoded.data_5, encoded.data_6, encoded.data_7,
+        };
+        for (uint32_t r = 0u; r < 8u; r++)
+        {
+            if (!FloatWordsBitEqual(cached[r], rows[r], 4u))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint32_t FindFirstDtalMemberDiff(const ShDtalMember *pOld, const ShDtalMember *pNew,
+                                     uint32_t common) noexcept
+    {
+        for (uint32_t i = 0u; i < common; i++)
+        {
+            if (!DtalMemberBitEqual(pOld[i], pNew[i]))
+            {
+                return i;
+            }
+        }
+        return common;
+    }
+
+    uint32_t FindLastDtalMemberDiff(const ShDtalMember *pOld, const ShDtalMember *pNew,
+                                    uint32_t firstDiff, uint32_t common) noexcept
+    {
+        for (uint32_t i = common; i > firstDiff; i--)
+        {
+            if (!DtalMemberBitEqual(pOld[i - 1u], pNew[i - 1u]))
+            {
+                return i;
+            }
+        }
+        return firstDiff;
+    }
+
+    bool FindDtalMemberDiffRange(const ShDtalMember *pOld, uint32_t oldCount,
+                                 const ShDtalMember *pNew, uint32_t newCount,
+                                 uint32_t &outBegin, uint32_t &outEnd)
+    {
+        const uint32_t common = std::min(oldCount, newCount);
+        const uint32_t firstDiff = FindFirstDtalMemberDiff(pOld, pNew, common);
+        const uint32_t lastDiff = (newCount > oldCount)
+            ? newCount
+            : FindLastDtalMemberDiff(pOld, pNew, firstDiff, common);
+
+        if (firstDiff < lastDiff)
+        {
+            outBegin = firstDiff;
+            outEnd = lastDiff;
+            return true;
+        }
+
+        outBegin = newCount;
+        outEnd = 0u;
+        return false;
+    }
+
+    bool IsValidDtalGroupRange(const QrDtalGroupUploadInfo &info, uint32_t memberCount) noexcept
+    {
+        return info.memberCount != 0u &&
+               info.memberBase <= memberCount &&
+               info.memberCount <= memberCount - info.memberBase;
+    }
+
+    void LogInvalidDtalGroups(const QrDtalGroupUploadBatch &batch)
+    {
+        for (uint32_t i = 0u; i < batch.groupCount; i++)
+        {
+            if (!IsValidDtalGroupRange(batch.pGroups[i], batch.memberCount))
+            {
+                fprintf(stderr, "qray: DTAL group %u has an invalid member range - skipped\n", i);
+            }
+        }
+    }
+
+    bool HasPublishableDtalGroups(const QrDtalGroupUploadBatch &batch)
+    {
+        uint32_t validCount = 0u;
+        bool     invalid = false;
+        for (uint32_t i = 0u; i < batch.groupCount; i++)
+        {
+            const QrDtalGroupUploadInfo &info = batch.pGroups[i];
+            if (!IsValidDtalGroupRange(info, batch.memberCount))
+            {
+                invalid = true;
+                continue;
+            }
+            if (!IsColorTooDim(info.color.data))
+            {
+                validCount++;
+            }
+        }
+
+        if (validCount == 0u && invalid)
+        {
+            LogInvalidDtalGroups(batch);
+            return false;
+        }
+        return true;
+    }
+
+    float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
+                                       const ShDtalMember *pMembers,
+                                       uint32_t memberCapacity);
+} // namespace
+
+void qray::LightManager::AddDtalGroupLightShaftsUnlocked(const QrDtalGroupUploadInfo &info,
+                                                          const QrDtalMemberUpload *pMembers,
+                                                          uint32_t textureIndex)
 {
     if (!info.lightShafts || pMembers == nullptr)
     {
@@ -1334,9 +1497,158 @@ void qray::LightManager::AddDtalGroupLightShafts(const QrDtalGroupUploadInfo &in
         LightShaft shaft = {};
         if (TryBuildDtalMemberLightShaft(info, pMembers[memberIndex], memberIndex, textureIndex, shaft))
         {
-            AddLightShaft(shaft);
+            AddLightShaftUnlocked(shaft);
         }
     }
+}
+
+void qray::LightManager::InvalidateDtalRangeCachesLocked(uint32_t diffBegin, uint32_t diffEnd)
+{
+    for (auto it = cachedDtalSpread.begin(); it != cachedDtalSpread.end();)
+    {
+        const uint32_t start = it->second.memberBase;
+        const uint32_t end = start + it->second.memberCount;
+        if (end > diffBegin && start < diffEnd)
+        {
+            it = cachedDtalSpread.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    for (auto it = cachedLightGridGeom.begin(); it != cachedLightGridGeom.end();)
+    {
+        if (it->second.lightType == LIGHT_TYPE_DTAL_GROUP)
+        {
+            const uint32_t start = it->second.memberBase;
+            const uint32_t end = start + it->second.memberCount;
+            if (end > diffBegin && start < diffEnd)
+            {
+                it = cachedLightGridGeom.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+}
+
+void qray::LightManager::UpdateDtalMembersCpuAndCurrentSlotLocked(uint32_t frameIndex,
+                                                                  const QrDtalMemberUpload *pMembers,
+                                                                  uint32_t memberCount)
+{
+    const auto *pSrc = reinterpret_cast<const ShDtalMember *>(pMembers);
+    const uint32_t oldCount = static_cast<uint32_t>(dtalMembersCpu.size());
+    uint32_t diffBegin = 0u;
+    uint32_t diffEnd = 0u;
+    const bool anyChanged =
+        FindDtalMemberDiffRange(dtalMembersCpu.data(), oldCount, pSrc, memberCount, diffBegin, diffEnd);
+
+    if (anyChanged)
+    {
+        dtalMembersCpu.resize(memberCount);
+        const uint32_t copyEnd = std::min(diffEnd, memberCount);
+        if (copyEnd > diffBegin)
+        {
+            std::memcpy(dtalMembersCpu.data() + diffBegin,
+                        pSrc + diffBegin,
+                        sizeof(ShDtalMember) * (copyEnd - diffBegin));
+        }
+        dtalMemberCount = memberCount;
+
+        if (++dtalGeneration == 0u)
+        {
+            dtalGeneration = 1u;
+            for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+            {
+                dtalUploadedGeneration[f] = 0u;
+                dtalDirtyBegin[f] = UINT32_MAX;
+                dtalDirtyEnd[f] = 0u;
+            }
+            cachedDtalSpread.clear();
+            cachedLightGridGeom.clear();
+        }
+        else
+        {
+            InvalidateDtalRangeCachesLocked(diffBegin, diffEnd);
+            for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+            {
+                if (dtalUploadedGeneration[f] != 0u)
+                {
+                    dtalDirtyBegin[f] = std::min(dtalDirtyBegin[f], diffBegin);
+                    dtalDirtyEnd[f] = std::max(dtalDirtyEnd[f], diffEnd);
+                }
+            }
+        }
+    }
+    else if (memberCount != oldCount)
+    {
+        dtalMembersCpu.resize(memberCount);
+        dtalMemberCount = memberCount;
+    }
+
+    if (dtalUploadedGeneration[frameIndex] != dtalGeneration)
+    {
+        uint32_t copyBegin = 0u;
+        uint32_t copyEnd = dtalMemberCount;
+        if (dtalUploadedGeneration[frameIndex] != 0u)
+        {
+            copyBegin = std::min(dtalDirtyBegin[frameIndex], dtalMemberCount);
+            copyEnd = std::min(dtalDirtyEnd[frameIndex], dtalMemberCount);
+        }
+
+        if (copyEnd > copyBegin)
+        {
+            auto *pDst = static_cast<ShDtalMember *>(dtalMembersBuffer->GetMapped(frameIndex));
+            std::memcpy(pDst + copyBegin,
+                        dtalMembersCpu.data() + copyBegin,
+                        sizeof(ShDtalMember) * (copyEnd - copyBegin));
+            dtalMembersCopyBegin[frameIndex] = std::min(dtalMembersCopyBegin[frameIndex], copyBegin);
+            dtalMembersCopyEnd[frameIndex] = std::max(dtalMembersCopyEnd[frameIndex], copyEnd);
+            dtalMembersCopyPending[frameIndex] = true;
+        }
+
+        dtalDirtyBegin[frameIndex] = UINT32_MAX;
+        dtalDirtyEnd[frameIndex] = 0u;
+        dtalUploadedGeneration[frameIndex] = dtalGeneration;
+    }
+}
+
+float qray::LightManager::GetOrComputeDtalGroupNormalSpreadLocked(const QrDtalGroupUploadInfo &info)
+{
+    if (dtalMembersCpu.empty() || info.memberCount == 0u ||
+        info.memberBase > dtalMemberCount || info.memberCount > dtalMemberCount - info.memberBase)
+    {
+        return 1.0f;
+    }
+
+    auto it = cachedDtalSpread.find(info.uniqueID);
+    if (it != cachedDtalSpread.end())
+    {
+        const CachedDtalSpread &c = it->second;
+        if (c.memberBase == info.memberBase &&
+            c.memberCount == info.memberCount &&
+            FloatWordsBitEqual(c.center, info.center.data, 3u) &&
+            FloatWordsBitEqual(c.normal, info.normal.data, 3u))
+        {
+            return c.normalSpread;
+        }
+    }
+
+    const float spread = ComputeDtalGroupNormalSpread(info, dtalMembersCpu.data(), dtalMemberCount);
+    if (cachedDtalSpread.size() > LIGHT_ARRAY_ENTRY_COUNT * 2u)
+    {
+        cachedDtalSpread.clear();
+    }
+    CachedDtalSpread entry;
+    entry.memberBase = info.memberBase;
+    entry.memberCount = info.memberCount;
+    std::memcpy(entry.center, info.center.data, sizeof(entry.center));
+    std::memcpy(entry.normal, info.normal.data, sizeof(entry.normal));
+    entry.normalSpread = spread;
+    cachedDtalSpread[info.uniqueID] = entry;
+    return spread;
 }
 
 bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUploadBatch &batch,
@@ -1354,18 +1666,21 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
         return false;
     }
 
-    uint32_t published = 0;
-    bool     invalid = false;
+    if (!HasPublishableDtalGroups(batch))
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    UpdateDtalMembersCpuAndCurrentSlotLocked(frameIndex, batch.pMembers, batch.memberCount);
 
     for (uint32_t i = 0; i < batch.groupCount; i++)
     {
         const QrDtalGroupUploadInfo &info = batch.pGroups[i];
 
-        if (info.memberCount == 0 || info.memberBase > batch.memberCount ||
-            info.memberCount > batch.memberCount - info.memberBase)
+        if (!IsValidDtalGroupRange(info, batch.memberCount))
         {
             fprintf(stderr, "qray: DTAL group %u has an invalid member range - skipped\n", i);
-            invalid = true;
             continue;
         }
 
@@ -1374,28 +1689,12 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
             continue;
         }
 
-        const ShLightEncoded encoded =
-            EncodeAsDtalGroup(info, pTextureIndices[i], batch.pMembers, batch.memberCount);
-        AddLightWithGrid(frameIndex, info.uniqueID, encoded, MakeDtalGridSource(info));
-        published++;
-        AddDtalGroupLightShafts(info, batch.pMembers, pTextureIndices[i]);
-    }
-
-    if (published == 0 && invalid)
-    {
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> registryLock(registryMutex);
-        for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++)
-        {
-            auto *pDst = static_cast<ShDtalMember *>(dtalMembersBuffer->GetMapped(f));
-            memcpy(pDst, batch.pMembers, sizeof(ShDtalMember) * batch.memberCount);
-            dtalMembersCopyPending[f] = true;
-        }
-
-        dtalMemberCount = batch.memberCount;
+        const float normalSpread = GetOrComputeDtalGroupNormalSpreadLocked(info);
+        const ShLightEncoded encoded = EncodeAsDtalGroup(info, pTextureIndices[i], normalSpread);
+        bool autoPlanarReach = false;
+        const LightGridSource gridSource = MakeDtalGridSource(info, autoPlanarReach);
+        AddLightWithGridUnlocked(frameIndex, info.uniqueID, encoded, gridSource, autoPlanarReach);
+        AddDtalGroupLightShaftsUnlocked(info, batch.pMembers, pTextureIndices[i]);
     }
 
     return true;
@@ -1499,15 +1798,33 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
         lightGridHeader->GetDeviceLocal(),
         lightGridSources->GetDeviceLocal(),
         lightGridObbs->GetDeviceLocal(),
+        lightGridSourceChunkMasks->GetDeviceLocal(),
+        lightGridChunkAabbs->GetDeviceLocal(),
         lightGridCounts.GetBuffer(),
         lightGridTail.GetBuffer(),
         lightGridIds.GetSize(),
     };
 }
 
+void qray::LightManager::FlushPrevToCurStagingLocked(uint32_t frameIndex) const
+{
+    if (!prevToCurStagingDirty[frameIndex])
+    {
+        return;
+    }
+
+    memcpy(prevToCurIndex->GetMapped(frameIndex),
+           prevToCurCpu[frameIndex].data(),
+           sizeof(uint32_t) * kLightArrayMaxSize);
+    prevToCurStagingDirty[frameIndex] = false;
+}
+
 qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t frame) const
 {
     assert(frame < MAX_FRAMES_IN_FLIGHT);
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+
+    FlushPrevToCurStagingLocked(frame);
 
     FrameCopies copies = {};
 
@@ -1532,13 +1849,20 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
         };
     }
 
-    if (dtalMembersCopyPending[frame] && dtalMemberCount > 0)
+    if (dtalMembersCopyPending[frame])
     {
-        copies.dtalMembers =
+        const uint32_t begin = dtalMembersCopyBegin[frame];
+        const uint32_t end = std::min(dtalMembersCopyEnd[frame], dtalMemberCount);
+        if (end > begin)
         {
-            dtalMembersBuffer->GetStaging(frame),
-            sizeof(ShDtalMember) * dtalMemberCount,
-        };
+            copies.dtalMembers =
+            {
+                dtalMembersBuffer->GetStaging(frame),
+                sizeof(ShDtalMember) * (end - begin),
+                0,
+                sizeof(ShDtalMember) * begin,
+            };
+        }
     }
 
     FillGridFrameCopies(frame, copies);
@@ -1569,8 +1893,21 @@ void qray::LightManager::ConsumeFrameCopies(uint32_t frame)
         gridHeaderCopyPending[frame] = false;
     }
 
+    if (gridChunkAabbsCopyPending[frame])
+    {
+        if (pendingChunkAabbValid[frame])
+        {
+            deviceChunkAabbGeneration = pendingChunkAabbGeneration[frame];
+            deviceChunkAabbCount = pendingChunkAabbCount[frame];
+            deviceChunkAabbGenerationValid = true;
+        }
+        gridChunkAabbsCopyPending[frame] = false;
+    }
+
     clusterSkyVisCopyPending[frame] = false;
     dtalMembersCopyPending[frame] = false;
+    dtalMembersCopyBegin[frame] = UINT32_MAX;
+    dtalMembersCopyEnd[frame] = 0u;
 }
 
 uint64_t qray::LightManager::GetBufferByteSizeOverride(uint32_t binding, const Buffers &buffers) const
@@ -1650,6 +1987,8 @@ uint32_t qray::LightManager::ResolveLightUid(uint32_t frameIndex, uint64_t uid, 
 
 void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator)
 {
+    static_assert(kPrevGridSourceTableCapacity == Q2_LIGHT_GRID_SOURCE_CAPACITY * 2u,
+                  "prev grid source lookup table capacity");
     constexpr VkBufferUsageFlags kGpuGridUsage =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -1691,6 +2030,29 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
                           MAX_FRAMES_IN_FLIGHT,
                           true);
 
+    static_assert(kVisibilityChunkMaskWords == CHUNK_VIS_MASK_WORDS,
+                  "light-grid chunk mask words must match shader CHUNK_VIS_MASK_WORDS");
+    static_assert(kMaxVisibilityChunks == VISIBILITY_CHUNK_MAX_COUNT,
+                  "light-grid chunk cap must match shader VISIBILITY_CHUNK_MAX_COUNT");
+    static_assert(sizeof(ShVisibilityChunkAabb) == 32u,
+                  "ShVisibilityChunkAabb must be two float4s (32 bytes)");
+
+    lightGridSourceChunkMasks = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridSourceChunkMasks->Create(sizeof(uint32_t) * kVisibilityChunkMaskWords * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                      "Q2 light grid source chunk masks",
+                                      MAX_FRAMES_IN_FLIGHT,
+                                      true);
+
+    lightGridChunkAabbs = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridChunkAabbs->Create(sizeof(ShVisibilityChunkAabb) * kMaxVisibilityChunks,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                "Q2 light grid chunk AABBs",
+                                MAX_FRAMES_IN_FLIGHT,
+                                true);
+
     lightGridCounts.Init(allocator, sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS,
                          kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid counts");
 
@@ -1706,24 +2068,42 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         memset(lightGridHeader->GetMapped(i), 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
+        memset(lightGridSourceChunkMasks->GetMapped(i), 0xFF,
+               sizeof(uint32_t) * kVisibilityChunkMaskWords * Q2_LIGHT_GRID_SOURCE_CAPACITY);
+        memset(lightGridChunkAabbs->GetMapped(i), 0,
+               sizeof(ShVisibilityChunkAabb) * kMaxVisibilityChunks);
         gridHeaderCopyPending[i] = true;
         gridSourcesCopyPending[i] = false;
+        gridChunkAabbsCopyPending[i] = false;
+        publishedChunkCount[i] = 0u;
+        uploadedChunkAabbGeneration[i] = 0u;
+        uploadedChunkAabbCount[i] = 0u;
+        chunkAabbGenerationValid[i] = false;
+        pendingChunkAabbGeneration[i] = 0u;
+        pendingChunkAabbCount[i] = 0u;
+        pendingChunkAabbValid[i] = false;
         pendingSlotGridHash[i] = 0;
         pendingSlotGridHashValid[i] = false;
         pendingSlotGridSeed[i] = 0;
         pendingSlotGridSeedValid[i] = false;
-        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
-                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+        prevToCurCpu[i].assign(kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+        memcpy(prevToCurIndex->GetMapped(i), prevToCurCpu[i].data(), sizeof(uint32_t) * kLightArrayMaxSize);
+        prevToCurStagingDirty[i] = false;
     }
+    prevGridSourceMatched.reserve(Q2_LIGHT_GRID_SOURCE_CAPACITY);
     deviceGridHash = 0;
     deviceGridHashValid = false;
     deviceGridSeed = 0;
     deviceGridSeedValid = false;
+    deviceChunkAabbGeneration = 0u;
+    deviceChunkAabbCount = 0u;
+    deviceChunkAabbGenerationValid = false;
 }
 
 void qray::LightManager::BeginLightGridFrame()
 {
     nativeGridSources.clear();
+    nativeGridAutoPlanarReach.clear();
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
 }
@@ -1731,10 +2111,13 @@ void qray::LightManager::BeginLightGridFrame()
 void qray::LightManager::ResetLightGridState()
 {
     nativeGridSources.clear();
+    nativeGridAutoPlanarReach.clear();
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
     finalizedGridSources.clear();
     prevFinalizedGridSources.clear();
+    prevGridSourceTable.ResetForNextGeneration();
+    prevGridSourceMatched.clear();
     prevFinalizedGridSourcesValid = false;
     lastGridEnabled = false;
     peakGridSources.clear();
@@ -1747,9 +2130,14 @@ void qray::LightManager::ResetLightGridState()
     deviceGridHashValid = false;
     deviceGridSeed = 0;
     deviceGridSeedValid = false;
+    deviceChunkAabbGeneration = 0u;
+    deviceChunkAabbCount = 0u;
+    deviceChunkAabbGenerationValid = false;
     lightGridOracle.Reset();
     lightGridStats = {};
     lightGridOracleDirty = false;
+    cachedLightChunkMasks.clear();
+    lastCulledGridLightCount = 0u;
     for (int i = 0; i < 3; i++)
     {
         finalizedGridViewOrigin[i] = 0.0f;
@@ -1758,7 +2146,15 @@ void qray::LightManager::ResetLightGridState()
     {
         gridHeaderCopyPending[i] = false;
         gridSourcesCopyPending[i] = false;
+        gridChunkAabbsCopyPending[i] = false;
         publishedGridSources[i] = 0;
+        publishedChunkCount[i] = 0u;
+        uploadedChunkAabbGeneration[i] = 0u;
+        uploadedChunkAabbCount[i] = 0u;
+        chunkAabbGenerationValid[i] = false;
+        pendingChunkAabbGeneration[i] = 0u;
+        pendingChunkAabbCount[i] = 0u;
+        pendingChunkAabbValid[i] = false;
         pendingSlotGridHash[i] = 0;
         pendingSlotGridHashValid[i] = false;
         pendingSlotGridSeed[i] = 0;
@@ -1788,6 +2184,20 @@ void qray::LightManager::FillGridFrameCopies(uint32_t frame, FrameCopies &copies
         {
             lightGridObbs->GetStaging(frame),
             sizeof(ShLightGridObb) * publishedGridSources[frame],
+        };
+        copies.gridSourceChunkMasks =
+        {
+            lightGridSourceChunkMasks->GetStaging(frame),
+            sizeof(uint32_t) * kVisibilityChunkMaskWords * publishedGridSources[frame],
+        };
+    }
+
+    if (gridChunkAabbsCopyPending[frame] && publishedChunkCount[frame] > 0u)
+    {
+        copies.gridChunkAabbs =
+        {
+            lightGridChunkAabbs->GetStaging(frame),
+            sizeof(ShVisibilityChunkAabb) * publishedChunkCount[frame],
         };
     }
 }
@@ -1985,27 +2395,8 @@ bool IsDtalMemberCoplanar(const ShDtalMember &member, const float origin[3], con
     return true;
 }
 
-ShDtalMember ToShDtalMember(const QrDtalMemberUpload &src)
-{
-    ShDtalMember dst = {};
-    for (int i = 0; i < 3; i++)
-    {
-        dst.A[i] = src.A.data[i];
-        dst.B[i] = src.B.data[i];
-        dst.C[i] = src.C.data[i];
-        dst.normal[i] = src.normal.data[i];
-    }
-    dst.numVerts = src.numVerts;
-    for (int v = 0; v < MAX_TEXTURED_AREA_LIGHT_VERTS; v++)
-    {
-        dst.uv[v][0] = src.uv[v].data[0];
-        dst.uv[v][1] = src.uv[v].data[1];
-    }
-    return dst;
-}
-
 float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
-                                   const QrDtalMemberUpload *pMembers,
+                                   const ShDtalMember *pMembers,
                                    uint32_t memberCapacity)
 {
     if (pMembers == nullptr || info.memberCount == 0u ||
@@ -2024,7 +2415,7 @@ float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
     float minCos = 1.0f;
     for (uint32_t m = 0u; m < info.memberCount; m++)
     {
-        const ShDtalMember member = ToShDtalMember(pMembers[info.memberBase + m]);
+        const ShDtalMember &member = pMembers[info.memberBase + m];
         if (!IsDtalMemberCoplanar(member, info.center.data, groupDir))
         {
             nonCoplanar = true;
@@ -2384,7 +2775,8 @@ void EncodeShLightGridObb(const LightGridObb &obb, ShLightGridObb &outGpuObb)
     outGpuObb.axisZExtent[3] = obb.halfExtents[2];
 }
 
-void ApplyGridReachOverride(LightGridSource &source, bool active, const std::unordered_map<uint64_t, float> &overrides)
+void ApplyGridReachOverride(LightGridSource &source, bool active,
+                            const robin_hood::unordered_flat_map<uint64_t, float> &overrides)
 {
     if (!active)
     {
@@ -2408,9 +2800,17 @@ float ResolveGridSourcePower(float rawPower, uint32_t lightIndex, const ShLightE
     return std::max(1.0e-4f, ComputeColorLuminance(pEncodedLights[lightIndex].color));
 }
 
+struct LightGridChunkHashInfo
+{
+    uint32_t chunkCount = 0u;
+    uint32_t staticGeneration = 0u;
+    const uint32_t *pMasks = nullptr;
+};
+
 uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
                                      const ShLightGridSource *pSources,
-                                     const ShLightGridObb *pObbs, uint32_t count)
+                                     const ShLightGridObb *pObbs, uint32_t count,
+                                     const LightGridChunkHashInfo &chunkInfo)
 {
     uint64_t hash = 14695981039346656037ull;
     const uint32_t enabledFlag = enabled ? 1u : 0u;
@@ -2422,6 +2822,11 @@ uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
 
     hash = Fnv1aMixBytes(hash, snapOrigin, sizeof(float) * 3u);
     hash = Fnv1aMixPod(hash, count);
+    hash = Fnv1aMixPod(hash, chunkInfo.chunkCount);
+    if (chunkInfo.chunkCount > 0u)
+    {
+        hash = Fnv1aMixPod(hash, chunkInfo.staticGeneration);
+    }
     for (uint32_t i = 0; i < count; i++)
     {
         hash = Fnv1aMixBytes(hash, pSources[i].originReach, sizeof(pSources[i].originReach));
@@ -2434,11 +2839,16 @@ uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
             hash = Fnv1aMixPod(hash, pObbs[i]);
         }
     }
+    if (chunkInfo.pMasks != nullptr && count > 0u)
+    {
+        hash = Fnv1aMixBytes(hash, chunkInfo.pMasks,
+                             size_t(count) * qray::kVisibilityChunkMaskWords * sizeof(uint32_t));
+    }
     return hash;
 }
 
 void FillLightGridHeaderWords(uint32_t *pHeader, const float snapOrigin[3], uint32_t gridSeed,
-                              QrLightGridStats &stats)
+                              uint32_t chunkCount, QrLightGridStats &stats)
 {
     memset(pHeader, 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
 
@@ -2460,17 +2870,14 @@ void FillLightGridHeaderWords(uint32_t *pHeader, const float snapOrigin[3], uint
     pHeader[1] = Q2_LIGHT_GRID_CASCADES;
     pHeader[34] = stats.sources;
     pHeader[35] = gridSeed;
+    pHeader[36] = chunkCount;
 }
 
 void EncodeFinalizedGridEntry(const qray::LightGridSource &source, uint32_t lightIndex,
-                              const float snapOrigin[3], const qray::ShLightEncoded *pEncodedLights,
-                              const qray::ShDtalMember *pDtalMembers, uint32_t dtalCount,
+                              const float snapOrigin[3], uint32_t dirBits,
                               qray::ShLightGridSource &outSrc)
 {
     const uint32_t cascadeMask = ComputeLightGridCascadeMask(source, snapOrigin);
-    const uint32_t dirBits = (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
-        ? ComputeLightGridDirectionalBits(pEncodedLights[lightIndex], source.origin, pDtalMembers, dtalCount)
-        : 0u;
 
     outSrc.originReach[0] = source.origin[0];
     outSrc.originReach[1] = source.origin[1];
@@ -2482,66 +2889,473 @@ void EncodeFinalizedGridEntry(const qray::LightGridSource &source, uint32_t ligh
     outSrc.pad = (cascadeMask & 0xFFu) | dirBits;
 }
 
+struct DtalMemberSlice
+{
+    const ShDtalMember *pMembers = nullptr;
+    uint32_t base = 0u;
+    uint32_t count = 0u;
+    uint32_t total = 0u;
+};
+
+bool IsDtalMemberSliceValid(uint32_t lightType, const DtalMemberSlice &slice) noexcept
+{
+    if (lightType != LIGHT_TYPE_DTAL_GROUP)
+    {
+        return true;
+    }
+    return slice.pMembers != nullptr && slice.count > 0u &&
+           slice.base <= slice.total && slice.count <= slice.total - slice.base;
+}
+
+void BuildCoplanarDtalLightGridObb(const ShLightEncoded &encoded,
+                                   const LightGridSource &source,
+                                   const DtalMemberSlice &slice,
+                                   LightGridObb &outObb,
+                                   uint32_t &outDirBits)
+{
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(encoded.data_7, axisZ) ||
+        !IsDtalGroupCoplanar(encoded, source.origin, axisZ, slice.pMembers, slice.total))
+    {
+        return;
+    }
+
+    outDirBits = PackGridDirectionalBits(axisZ, SafePositiveFloat(encoded.coneCosOuter));
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(slice.pMembers[slice.base].A, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t m = 0u; m < slice.count; m++)
+    {
+        const ShDtalMember &member = slice.pMembers[slice.base + m];
+        const int vc = std::clamp(static_cast<int>(std::lround(member.numVerts)), 0,
+                                  MAX_TEXTURED_AREA_LIGHT_VERTS);
+        for (int v = 0; v < vc; v++)
+        {
+            const float u = member.uv[v][0];
+            const float w = member.uv[v][1];
+            const float rel[3] = {
+                member.C[0] + member.A[0] * u + member.B[0] * w - source.origin[0],
+                member.C[1] + member.A[1] * u + member.B[1] * w - source.origin[1],
+                member.C[2] + member.A[2] * u + member.B[2] * w - source.origin[2],
+            };
+            ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+        }
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float lateralGrow = reach * ComputeConeSinOuter(encoded.coneCosOuter) + margin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= lateralGrow;
+    maxLocal[0] += lateralGrow;
+    minLocal[1] -= lateralGrow;
+    maxLocal[1] += lateralGrow;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+}
+
 } // namespace
 
-void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
-                                           const float viewOrigin[3], uint32_t frameId)
+bool qray::LightManager::TryLookupCachedLightGridGeomLocked(const ShLightEncoded &encoded,
+                                                            const LightGridSource &source,
+                                                            const uint32_t dtalRange[2],
+                                                            LightGridObb &outObb,
+                                                            uint32_t &outDirBits) const
 {
-    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-    std::lock_guard<std::mutex> registryLock(registryMutex);
+    auto it = cachedLightGridGeom.find(source.uid);
+    if (it == cachedLightGridGeom.end())
+    {
+        return false;
+    }
 
-    uint32_t *pHeader = static_cast<uint32_t *>(lightGridHeader->GetMapped(frameIndex));
+    const CachedLightGridGeom &c = it->second;
+    if (c.lightType != encoded.lightType || c.memberBase != dtalRange[0] ||
+        c.memberCount != dtalRange[1] || c.reach != source.reach ||
+        c.radius != source.radius || c.coneCosOuter != encoded.coneCosOuter)
+    {
+        return false;
+    }
+    if (!FloatWordsBitEqual(c.origin, source.origin, 3u) ||
+        !LightEncodedDataBitEqual(c.data, encoded))
+    {
+        return false;
+    }
+    outObb = c.obb;
+    outDirBits = c.dirBits;
+    return true;
+}
 
-    finalizedGridSources.clear();
-    const uint32_t count = enabled
-        ? std::min<uint32_t>(uint32_t(nativeGridSources.size()), Q2_LIGHT_GRID_SOURCE_CAPACITY)
-        : 0u;
-    finalizedGridEnabled = enabled && count > 0u;
-    lastGridEnabled = enabled;
+void qray::LightManager::ResolveCachedLightGridGeomLocked(const ShLightEncoded &encoded,
+                                                          const LightGridSource &source,
+                                                          const ShDtalMember *pDtalMembers,
+                                                          uint32_t dtalCount,
+                                                          LightGridObb &outObb,
+                                                          uint32_t &outDirBits)
+{
+    outObb = {};
+    outDirBits = 0u;
 
+    if (encoded.lightType == LIGHT_TYPE_SPHERE || encoded.lightType == LIGHT_TYPE_DIRECTIONAL)
+    {
+        return;
+    }
+
+    DtalMemberSlice slice{ pDtalMembers, 0u, 0u, dtalCount };
+    if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        memcpy(&slice.base, &encoded.data_0[0], sizeof(uint32_t));
+        memcpy(&slice.count, &encoded.data_0[1], sizeof(uint32_t));
+    }
+
+    const bool dtalValid = IsDtalMemberSliceValid(encoded.lightType, slice);
+    const uint32_t dtalRange[2] = { slice.base, slice.count };
+    if (dtalValid && TryLookupCachedLightGridGeomLocked(encoded, source, dtalRange, outObb, outDirBits))
+    {
+        return;
+    }
+
+    if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        if (dtalValid)
+        {
+            BuildCoplanarDtalLightGridObb(encoded, source, slice, outObb, outDirBits);
+        }
+    }
+    else
+    {
+        outObb = BuildLightGridSourceObb(encoded, source, pDtalMembers, dtalCount);
+        outDirBits = ComputeLightGridDirectionalBits(encoded, source.origin, pDtalMembers, dtalCount);
+    }
+
+    if (dtalValid)
+    {
+        if (cachedLightGridGeom.size() > LIGHT_ARRAY_ENTRY_COUNT * 2u)
+        {
+            cachedLightGridGeom.clear();
+        }
+        CachedLightGridGeom entry;
+        entry.lightType = encoded.lightType;
+        entry.memberBase = slice.base;
+        entry.memberCount = slice.count;
+        std::memcpy(entry.origin, source.origin, sizeof(entry.origin));
+        entry.reach = source.reach;
+        entry.radius = source.radius;
+        entry.coneCosOuter = encoded.coneCosOuter;
+        std::memcpy(entry.data, encoded.data_0, sizeof(entry.data));
+        entry.dirBits = outDirBits;
+        entry.obb = outObb;
+        cachedLightGridGeom[source.uid] = entry;
+    }
+}
+
+uint32_t qray::LightManager::GetLastCulledGridLightCount() const
+{
+    return lastCulledGridLightCount;
+}
+
+qray::VisibilityMask512 qray::LightManager::ResolveCachedLightChunkMaskLocked(
+    const VisibilityChunkSnapshot &snapshot,
+    const LightGridSource &source,
+    bool isGlobal)
+{
+    constexpr float kCacheEpsilon = 0.05f;
+    const auto it = cachedLightChunkMasks.find(source.uid);
+    if (it != cachedLightChunkMasks.end())
+    {
+        const CachedLightChunkMask &c = it->second;
+        const bool sameOrigin =
+            std::fabs(c.origin[0] - source.origin[0]) <= kCacheEpsilon &&
+            std::fabs(c.origin[1] - source.origin[1]) <= kCacheEpsilon &&
+            std::fabs(c.origin[2] - source.origin[2]) <= kCacheEpsilon;
+        const bool sameReach = std::fabs(c.reach - source.reach) <= kCacheEpsilon;
+        if (c.staticGeneration == snapshot.staticGeneration &&
+            c.isGlobal == isGlobal &&
+            sameOrigin &&
+            sameReach)
+        {
+            return c.mask;
+        }
+    }
+
+    const VisibilityMask512 mask =
+        ComputeLightChunkReachMask(snapshot, source.origin, source.reach, isGlobal);
+    if (cachedLightChunkMasks.size() > LIGHT_ARRAY_ENTRY_COUNT * 2u)
+    {
+        cachedLightChunkMasks.clear();
+    }
+    CachedLightChunkMask entry = {};
+    entry.staticGeneration = snapshot.staticGeneration;
+    std::memcpy(entry.origin, source.origin, sizeof(entry.origin));
+    entry.reach = source.reach;
+    entry.isGlobal = isGlobal;
+    entry.mask = mask;
+    cachedLightChunkMasks[source.uid] = entry;
+    return mask;
+}
+
+namespace
+{
+
+bool IsViewNearStaticChunks(const qray::VisibilityChunkSnapshot &snapshot,
+                            const float viewOrigin[3]) noexcept
+{
+    if (viewOrigin == nullptr || snapshot.chunks == nullptr || snapshot.chunkCount == 0u)
+    {
+        return false;
+    }
+    constexpr float kMaxViewToStaticChunkDistSq = 16.0f; // 4.0 m
+    const uint32_t count = std::min(snapshot.chunkCount, qray::kMaxVisibilityChunks);
+    for (uint32_t c = 0u; c < count; ++c)
+    {
+        bool dummyInExpanded = false;
+        if (qray::light_chunk_detail::PointAabbDistSqAndHome(
+                viewOrigin, snapshot.chunks[c], qray::kLightChunkPadMeters, dummyInExpanded) <=
+            kMaxViewToStaticChunkDistSq)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+uint32_t qray::LightManager::UpdateChunkAabbStagingLocked(uint32_t frameIndex,
+                                                          bool chunkCullActive,
+                                                          const VisibilityChunkSnapshot *pVisibilityChunks)
+{
+    if (!chunkCullActive || pVisibilityChunks == nullptr || pVisibilityChunks->chunks == nullptr)
+    {
+        publishedChunkCount[frameIndex] = 0u;
+        pendingChunkAabbValid[frameIndex] = false;
+        gridChunkAabbsCopyPending[frameIndex] = false;
+        return 0u;
+    }
+
+    const uint32_t chunkCount = std::min(pVisibilityChunks->chunkCount, kMaxVisibilityChunks);
+    const uint32_t staticGen = pVisibilityChunks->staticGeneration;
+    const bool slotNeedsWrite =
+        !chunkAabbGenerationValid[frameIndex] ||
+        uploadedChunkAabbGeneration[frameIndex] != staticGen ||
+        uploadedChunkAabbCount[frameIndex] != chunkCount;
+    if (slotNeedsWrite)
+    {
+        auto *pDstAabbs = static_cast<ShVisibilityChunkAabb *>(lightGridChunkAabbs->GetMapped(frameIndex));
+        for (uint32_t c = 0u; c < chunkCount; ++c)
+        {
+            const VisibilityChunkDesc &src = pVisibilityChunks->chunks[c];
+            pDstAabbs[c].aabbMinPad[0] = src.aabbMin[0];
+            pDstAabbs[c].aabbMinPad[1] = src.aabbMin[1];
+            pDstAabbs[c].aabbMinPad[2] = src.aabbMin[2];
+            pDstAabbs[c].aabbMinPad[3] = 0.0f;
+            pDstAabbs[c].aabbMaxPad[0] = src.aabbMax[0];
+            pDstAabbs[c].aabbMaxPad[1] = src.aabbMax[1];
+            pDstAabbs[c].aabbMaxPad[2] = src.aabbMax[2];
+            pDstAabbs[c].aabbMaxPad[3] = 0.0f;
+        }
+        uploadedChunkAabbGeneration[frameIndex] = staticGen;
+        uploadedChunkAabbCount[frameIndex] = chunkCount;
+        chunkAabbGenerationValid[frameIndex] = true;
+    }
+
+    const bool deviceStale =
+        !deviceChunkAabbGenerationValid ||
+        deviceChunkAabbGeneration != staticGen ||
+        deviceChunkAabbCount != chunkCount;
+    publishedChunkCount[frameIndex] = chunkCount;
+    pendingChunkAabbGeneration[frameIndex] = staticGen;
+    pendingChunkAabbCount[frameIndex] = chunkCount;
+    pendingChunkAabbValid[frameIndex] = true;
+    gridChunkAabbsCopyPending[frameIndex] = slotNeedsWrite || deviceStale;
+    return chunkCount;
+}
+
+namespace
+{
+
+struct GridReachConfig
+{
+    float luminanceWhitePoint;
+    bool sdrLightingMode;
+    bool overridesActive;
+    const robin_hood::unordered_flat_map<uint64_t, float> &overrides;
+};
+
+void EncodeLightReachField(ShLightEncoded &enc, float reachTotal, bool allowDtalWrite)
+{
+    switch (enc.lightType)
+    {
+    case LIGHT_TYPE_DTAL_GROUP:
+        if (allowDtalWrite)
+        {
+            enc.data_0[2] = reachTotal;
+        }
+        break;
+    case LIGHT_TYPE_TEXTURED_AREA:
+    {
+        const bool isProj = enc.projector > 0.5f;
+        enc.projector = isProj ? (1.0f + reachTotal) : -reachTotal;
+        break;
+    }
+    case LIGHT_TYPE_SPHERE:
+    case LIGHT_TYPE_SPOT:
+        enc.data_1[3] = reachTotal;
+        break;
+    case LIGHT_TYPE_TRIANGLE:
+        enc.data_3[0] = reachTotal;
+        break;
+    default:
+        break;
+    }
+}
+
+void ClearEncodedLightReaches(ShLightEncoded *pEncodedLights, uint32_t regLightCount, uint32_t dirLightCount)
+{
+    if (pEncodedLights == nullptr)
+    {
+        return;
+    }
+    const uint32_t end = std::min(GetLightArrayEnd(regLightCount, dirLightCount), kLightArrayMaxSize);
+    for (uint32_t idx = LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET; idx < end; ++idx)
+    {
+        ShLightEncoded &enc = pEncodedLights[idx];
+        switch (enc.lightType)
+        {
+        case LIGHT_TYPE_SPHERE:
+        case LIGHT_TYPE_SPOT:
+            enc.data_1[3] = 0.0f;
+            break;
+        case LIGHT_TYPE_TRIANGLE:
+            enc.data_3[0] = 0.0f;
+            break;
+        case LIGHT_TYPE_TEXTURED_AREA:
+            enc.projector = (enc.projector > 0.5f) ? 1.0f : 0.0f;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+void ApplyPlanarAutoReachAndSyncDtal(LightGridSource &source,
+                                     bool autoPlanarReach,
+                                     uint32_t lightIndex,
+                                     ShLightEncoded *pEncodedLights,
+                                     const GridReachConfig &cfg)
+{
+    source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+    if (autoPlanarReach)
+    {
+        source.reach = EstimatePlanarAreaLightReach(
+            source.power, source.radius, cfg.luminanceWhitePoint, cfg.sdrLightingMode);
+    }
+    ApplyGridReachOverride(source, cfg.overridesActive, cfg.overrides);
+    if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
+    {
+        const bool hasOverride =
+            cfg.overridesActive && cfg.overrides.find(source.uid) != cfg.overrides.end();
+        const float rawTotal = source.reach + source.radius;
+        const float reachTotal = std::isfinite(rawTotal) ? std::max(0.0f, rawTotal) : 0.0f;
+        EncodeLightReachField(pEncodedLights[lightIndex], reachTotal, autoPlanarReach || hasOverride);
+    }
+}
+
+} // namespace
+
+struct qray::LightManager::LightGridBuildContext
+{
+    uint32_t frameIndex = 0u;
+    uint32_t candidateCount = 0u;
+    bool chunkCullActive = false;
+    float snapOrigin[3] = {};
+    float luminanceWhitePoint = 20.0f;
+    bool sdrLightingMode = false;
+    const VisibilityChunkSnapshot *pVisibilityChunks = nullptr;
+    ShLightGridSource *pDst = nullptr;
+    ShLightGridObb *pDstObbs = nullptr;
+    uint32_t *pDstChunkMasks = nullptr;
+};
+
+uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridBuildContext &ctx)
+{
+    const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
+    ShLightEncoded *pEncodedLights =
+        static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(ctx.frameIndex));
+    const ShDtalMember *pDtalMembers = dtalMembersCpu.empty() ? nullptr : dtalMembersCpu.data();
+    const GridReachConfig reachCfg = {
+        ctx.luminanceWhitePoint, ctx.sdrLightingMode, gridReachOverridesActive, gridReachOverrides,
+    };
+
+    uint32_t emittedCount = 0u;
+    finalizedGridSources.reserve(ctx.candidateCount);
+    for (uint32_t i = 0; i < ctx.candidateCount; i++)
+    {
+        LightGridSource source = nativeGridSources[i];
+        const bool autoPlanarReach =
+            i < nativeGridAutoPlanarReach.size() && nativeGridAutoPlanarReach[i] != 0u;
+        const uint32_t lightIndex = ResolveLightUid(ctx.frameIndex, source.uid, resolveCache.data(), gen);
+        ApplyPlanarAutoReachAndSyncDtal(source, autoPlanarReach, lightIndex, pEncodedLights, reachCfg);
+        uint32_t *pMaskOut = ctx.pDstChunkMasks + size_t(emittedCount) * kVisibilityChunkMaskWords;
+        const bool hasLightEntry = lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr;
+        if (ctx.chunkCullActive)
+        {
+            const bool isDirectional =
+                hasLightEntry && pEncodedLights[lightIndex].lightType == LIGHT_TYPE_DIRECTIONAL;
+            const bool isGlobal = isDirectional || source.reach >= kGlobalLightReachMeters;
+            const VisibilityMask512 reachMask =
+                ResolveCachedLightChunkMaskLocked(*ctx.pVisibilityChunks, source, isGlobal);
+            if (!isGlobal && !reachMask.Intersects(ctx.pVisibilityChunks->activeMask))
+            {
+                lastCulledGridLightCount++;
+                continue;
+            }
+            reachMask.ToUint32Words(pMaskOut);
+        }
+        else
+        {
+            std::fill_n(pMaskOut, kVisibilityChunkMaskWords, 0xFFFFFFFFu);
+        }
+
+        uint32_t dirBits = 0u;
+        if (hasLightEntry)
+        {
+            ResolveCachedLightGridGeomLocked(pEncodedLights[lightIndex], source,
+                                             pDtalMembers, dtalMemberCount,
+                                             source.obb, dirBits);
+        }
+        finalizedGridSources.push_back(source);
+        EncodeFinalizedGridEntry(source, lightIndex, ctx.snapOrigin, dirBits, ctx.pDst[emittedCount]);
+        EncodeShLightGridObb(source.obb, ctx.pDstObbs[emittedCount]);
+        emittedCount++;
+    }
+    return emittedCount;
+}
+
+void qray::LightManager::PublishFinalizedLightGridLocked(const LightGridBuildContext &ctx,
+                                                         uint32_t emittedCount,
+                                                         uint32_t frameId,
+                                                         uint32_t chunkCount)
+{
     lightGridStats = {};
     lightGridStats.cells = LightGrid::kCells;
     lightGridStats.cascades = LightGrid::kCascades;
     lightGridStats.enabled = finalizedGridEnabled ? 1u : 0u;
-    lightGridStats.sources = count;
+    lightGridStats.sources = emittedCount;
 
-    float snapOrigin[3] = {};
-    ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, snapOrigin);
-
-    ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
-    ShLightGridObb *pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
-    if (count > 0u)
-    {
-        const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
-        const ShLightEncoded *pEncodedLights =
-            static_cast<const ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
-        const ShDtalMember *pDtalMembers =
-            static_cast<const ShDtalMember *>(dtalMembersBuffer->GetMapped(frameIndex));
-
-        finalizedGridSources.reserve(count);
-        for (uint32_t i = 0; i < count; i++)
-        {
-            LightGridSource source = nativeGridSources[i];
-            ApplyGridReachOverride(source, gridReachOverridesActive, gridReachOverrides);
-
-            const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
-            source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
-            if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
-            {
-                source.obb = BuildLightGridSourceObb(pEncodedLights[lightIndex], source,
-                                                     pDtalMembers, dtalMemberCount);
-            }
-            finalizedGridSources.push_back(source);
-            EncodeFinalizedGridEntry(source, lightIndex, snapOrigin, pEncodedLights, pDtalMembers,
-                                     dtalMemberCount, pDst[i]);
-            EncodeShLightGridObb(source.obb, pDstObbs[i]);
-        }
-    }
-
-    const uint64_t contentHash =
-        ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, pDstObbs, count);
+    uint32_t *pHeader = static_cast<uint32_t *>(lightGridHeader->GetMapped(ctx.frameIndex));
+    const LightGridChunkHashInfo chunkHashInfo = {
+        chunkCount,
+        ctx.chunkCullActive ? ctx.pVisibilityChunks->staticGeneration : 0u,
+        ctx.pDstChunkMasks,
+    };
+    const uint64_t contentHash = ComputeLightGridContentHash(
+        finalizedGridEnabled, ctx.snapOrigin, ctx.pDst, ctx.pDstObbs, emittedCount, chunkHashInfo);
     const uint32_t gridSeed = finalizedGridEnabled ? ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
-    FillLightGridHeaderWords(pHeader, snapOrigin, gridSeed, lightGridStats);
+    FillLightGridHeaderWords(pHeader, ctx.snapOrigin, gridSeed, chunkCount, lightGridStats);
 
     const bool contentChanged = !finalizedGridHashValid || finalizedGridHash != contentHash;
     if (contentChanged)
@@ -2559,14 +3373,76 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
         finalizedGridRevision++;
     }
 
-    publishedGridSources[frameIndex] = count;
-    gridSourcesCopyPending[frameIndex] = sourcesCopyNeeded;
-    gridHeaderCopyPending[frameIndex] = headerCopyNeeded;
-    pendingSlotGridHash[frameIndex] = contentHash;
-    pendingSlotGridHashValid[frameIndex] = true;
-    pendingSlotGridSeed[frameIndex] = gridSeed;
-    pendingSlotGridSeedValid[frameIndex] = true;
+    publishedGridSources[ctx.frameIndex] = emittedCount;
+    gridSourcesCopyPending[ctx.frameIndex] = sourcesCopyNeeded;
+    gridHeaderCopyPending[ctx.frameIndex] = headerCopyNeeded;
+    pendingSlotGridHash[ctx.frameIndex] = contentHash;
+    pendingSlotGridHashValid[ctx.frameIndex] = true;
+    pendingSlotGridSeed[ctx.frameIndex] = gridSeed;
+    pendingSlotGridSeedValid[ctx.frameIndex] = true;
+}
 
+void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
+                                           bool enabled,
+                                           const float viewOrigin[3],
+                                           uint32_t frameId,
+                                           const VisibilityChunkSnapshot *pVisibilityChunks,
+                                           float luminanceWhitePoint,
+                                           bool sdrLightingMode)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+
+    FlushPrevToCurStagingLocked(frameIndex);
+
+    if (lastGridEnabled)
+    {
+        std::swap(prevFinalizedGridSources, finalizedGridSources);
+    }
+    else
+    {
+        prevFinalizedGridSources.clear();
+    }
+    finalizedGridSources.clear();
+    lastCulledGridLightCount = 0u;
+
+    const uint32_t candidateCount = enabled
+        ? std::min<uint32_t>(uint32_t(nativeGridSources.size()), Q2_LIGHT_GRID_SOURCE_CAPACITY)
+        : 0u;
+    const bool chunkCullActive = pVisibilityChunks != nullptr &&
+                                 pVisibilityChunks->cullingActive &&
+                                 pVisibilityChunks->chunkCount > 0u &&
+                                 pVisibilityChunks->chunks != nullptr &&
+                                 IsViewNearStaticChunks(*pVisibilityChunks, viewOrigin);
+    const uint32_t chunkCount = UpdateChunkAabbStagingLocked(frameIndex, chunkCullActive, pVisibilityChunks);
+    lastGridEnabled = enabled;
+
+    LightGridBuildContext ctx = {};
+    ctx.frameIndex = frameIndex;
+    ctx.candidateCount = candidateCount;
+    ctx.chunkCullActive = chunkCullActive;
+    ctx.luminanceWhitePoint = luminanceWhitePoint;
+    ctx.sdrLightingMode = sdrLightingMode;
+    ctx.pVisibilityChunks = pVisibilityChunks;
+    ctx.pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
+    ctx.pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
+    ctx.pDstChunkMasks = static_cast<uint32_t *>(lightGridSourceChunkMasks->GetMapped(frameIndex));
+    ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, ctx.snapOrigin);
+
+    uint32_t emittedCount = 0u;
+    if (candidateCount > 0u)
+    {
+        emittedCount = PopulateFinalizedGridSourcesLocked(ctx);
+    }
+    else if (!enabled)
+    {
+        ClearEncodedLightReaches(
+            static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex)),
+            regLightCount, dirLightCount);
+    }
+
+    finalizedGridEnabled = enabled && emittedCount > 0u;
+    PublishFinalizedLightGridLocked(ctx, emittedCount, frameId, chunkCount);
     UpdateDirtyLightAabbs(frameId);
 }
 
@@ -2757,7 +3633,6 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
 
     if (!prevFinalizedGridSourcesValid)
     {
-        prevFinalizedGridSources = finalizedGridSources;
         prevFinalizedGridSourcesValid = true;
         peakGridSources.clear();
         for (const LightGridSource &cur : finalizedGridSources)
@@ -2767,22 +3642,22 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         return;
     }
 
-    struct PrevEntry
+    prevGridSourceTable.ResetForNextGeneration();
+    const uint32_t prevCount = static_cast<uint32_t>(prevFinalizedGridSources.size());
+    prevGridSourceMatched.assign(prevCount, 0u);
+    for (uint32_t i = 0u; i < prevCount; i++)
     {
-        LightGridSource src;
-        bool            matched;
-    };
-    std::unordered_map<uint64_t, PrevEntry> prevMap;
-    prevMap.reserve(prevFinalizedGridSources.size() + 8u);
-    for (const LightGridSource &src : prevFinalizedGridSources)
-    {
-        prevMap.emplace(src.uid, PrevEntry{ src, false });
+        const uint64_t uid = prevFinalizedGridSources[i].uid;
+        if (!prevGridSourceTable.Contains(uid))
+        {
+            prevGridSourceTable.TryInsertOrAssign(uid, i, nullptr);
+        }
     }
 
     for (const LightGridSource &cur : finalizedGridSources)
     {
-        auto it = prevMap.find(cur.uid);
-        if (it == prevMap.end())
+        uint32_t prevIdx = 0u;
+        if (!prevGridSourceTable.Find(cur.uid, &prevIdx))
         {
             const DirtyLightDecision dec = ClassifyDirtyLightChange(cur.power, cur.power, false);
             if (dec.emit)
@@ -2796,18 +3671,18 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
             continue;
         }
 
-        it->second.matched = true;
-        RecordDynamicLightDeltaAabb(cur, it->second.src, frameId);
+        prevGridSourceMatched[prevIdx] = 1u;
+        RecordDynamicLightDeltaAabb(cur, prevFinalizedGridSources[prevIdx], frameId);
     }
 
-    for (const auto &kv : prevMap)
+    for (uint32_t i = 0u; i < prevCount; i++)
     {
-        if (kv.second.matched)
+        if (prevGridSourceMatched[i] != 0u)
         {
             continue;
         }
-        const LightGridSource &prev = kv.second.src;
-        auto peakIt = peakGridSources.find(kv.first);
+        const LightGridSource &prev = prevFinalizedGridSources[i];
+        auto peakIt = peakGridSources.find(prev.uid);
         const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
         const float peakPower = (peakIt != peakGridSources.end()) ? peakIt->second.peakPower : prev.power;
         const float effectivePower = std::max(prev.power, peakPower);
@@ -2826,7 +3701,6 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         }
     }
 
-    prevFinalizedGridSources = finalizedGridSources;
     prevFinalizedGridSourcesValid = true;
 }
 
@@ -2919,8 +3793,8 @@ void qray::LightManager::FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex l
         return;
     }
 
-    auto *pPrevToCur = static_cast<uint32_t *>(prevToCurIndex->GetMapped(curFrameIndex));
-    pPrevToCur[lightIndexInPrevFrame] = lightIndexInCurFrame.GetArrayIndex();
+    prevToCurCpu[curFrameIndex][lightIndexInPrevFrame] = lightIndexInCurFrame.GetArrayIndex();
+    prevToCurStagingDirty[curFrameIndex] = true;
 }
 
 uint32_t qray::LightManager::GetLightCount() const

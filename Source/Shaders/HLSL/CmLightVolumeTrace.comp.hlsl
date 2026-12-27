@@ -55,8 +55,14 @@ void queueWrcActiveCell(const uint cacheSlot, const uint hitIndex, const uint in
                         const uint geomAndPrimIndex, const float2 baryCoords, const float clampedDist,
                         const float3 hitPos, const float3 hitNormalGeom, const uint hitCluster)
 {
-    uint activeIdx = 0u;
-    InterlockedAdd(q2WrcIndirectArgs[3], 1u, activeIdx);
+    const uint laneCount = WaveActiveCountBits(true);
+    const uint laneOffset = WavePrefixCountBits(true);
+    uint waveBase = 0u;
+    if (WaveIsFirstLane())
+    {
+        InterlockedAdd(q2WrcIndirectArgs[3], laneCount, waveBase);
+    }
+    const uint activeIdx = WaveReadLaneFirst(waveBase) + laneOffset;
 
     ShLightVolumeHit record;
     record.hitDistanceBits = asuint(clampedDist);
@@ -111,10 +117,13 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
     const float tMin = 0.0005 * globalUniform.sceneUnitsPerHostUnit;
 
-    float hitT = globalUniform.rayLength;
+    const float lvTMax = q2SceneUsesSkyGeometry()
+        ? min(globalUniform.rayLength, max(inv.cellSize * 32.0, 48.0))
+        : min(globalUniform.rayLength, max(inv.cellSize * 24.0, 32.0));
+    float hitT = lvTMax;
     const ShPayload payload = traceInlineRay(
-        inv.probePosition, direction, RAY_FLAG_NONE, getIndirectIlluminationCullMask(0u),
-        tMin, globalUniform.rayLength, hitT);
+        inv.probePosition, direction, RAY_FLAG_FORCE_OPAQUE, getIndirectIlluminationCullMask(0u),
+        tMin, lvTMax, hitT);
     rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
     ShLightVolumeHit record;
@@ -176,7 +185,7 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     uint dirtyMinFrame = 0u;
     const bool hitDirty = q2LightVolumeGetDirtyMinFrame(hitPos, inv.cellSize, dirtyMinFrame);
     const bool probeDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize);
-    const bool allowRead = !hitDirty && !probeDirty && (((seed ^ (ray * 0x9e3779b9u)) & 3u) != 0u);
+    const bool allowRead = !hitDirty && !probeDirty && (((seed ^ (ray * 0x9e3779b9u)) & 15u) != 0u);
 
     uint wrcSlot = 0xFFFFFFFFu;
     uint wrcKey = 0u;

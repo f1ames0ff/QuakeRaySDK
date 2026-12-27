@@ -21,6 +21,7 @@
 #include <atomic>
 
 #include "ASBuilder.h"
+#include "AutoBuffer.h"
 #include "CommandBufferManager.h"
 #include "GlobalUniform.h"
 #include "ScratchBuffer.h"
@@ -126,7 +127,8 @@ public:
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,
         const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-        DynamicGeometryReservation &outReservation);
+        DynamicGeometryReservation &outReservation,
+        const VertexCollector::GeometryBounds *precomputedWorldBounds = nullptr);
     void PopulateDynamicGeometry(
         uint32_t frameIndex,
         const QrGeometryUploadInfo &info,
@@ -174,10 +176,6 @@ public:
     void CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frameIndex);
 
 
-    void OnVertexPreprocessingBegin(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic);
-    void OnVertexPreprocessingFinish(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic);
-
-
     VkDescriptorSet GetBuffersDescSet(uint32_t frameIndex) const;
     VkDescriptorSet GetTLASDescSet(uint32_t frameIndex) const;
 
@@ -201,23 +199,18 @@ public:
     uint32_t GetStaticGeneration() const;
     uint32_t GetStaticMovableRevision() const;
     bool HasInstancedSubsurfaceGeometries(uint32_t frameIndex) const;
+    uint32_t GetSceneFeatureFlags(uint32_t frameIndex) const;
 
 private:
     void CreateDescriptors();
     void UpdateBufferDescriptors(uint32_t frameIndex);
     void UpdateASDescriptors(uint32_t frameIndex);
 
-    bool SetupBLAS(
-        BLASComponent &as,
-        const std::shared_ptr<VertexCollector> &vertCollector);
-
     static bool SetupTLASInstanceFromBLAS(
         const BLASComponent &as,
         uint32_t rayCullMaskWorld,
         bool allowGeometryWithSkyFlag,
         VkAccelerationStructureInstanceKHR &instance);
-
-    static bool IsFastBuild(VertexCollectorFilterTypeFlags filter);
 
     bool CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const InstancedMeshRecord **outRecord);
 
@@ -252,6 +245,7 @@ private:
     std::vector<PendingInstancedMeshUpload> pendingInstancedUploads;
     std::vector<InstancedFrameDraw> instancedFrameDraws[MAX_FRAMES_IN_FLIGHT];
     std::atomic<bool> instancedFrameHasSubsurface[MAX_FRAMES_IN_FLIGHT] = {};
+    std::atomic<uint32_t> instancedFeatureMask[MAX_FRAMES_IN_FLIGHT] = {};
 
     VkAccelerationStructureBuildSizesInfoKHR tlasBuildSizes[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t tlasBuildSizesInstanceCount[MAX_FRAMES_IN_FLIGHT] = {};

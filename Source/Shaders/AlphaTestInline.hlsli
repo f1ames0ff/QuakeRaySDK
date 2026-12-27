@@ -406,9 +406,24 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
     ray.Origin = start;
     ray.Direction = delta / maxDistance;
     ray.TMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    ray.TMax = maxDistance - eps;
+    ray.TMax = max(min(maxDistance - eps, max(globalUniform.rayLength, 16.0)), ray.TMin);
 
     float3 transmittance = (float3)1.0;
+    const uint sceneFlags = globalUniform.sceneFeatureParams.x;
+    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
+    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    if (!hasGlass && !hasAlphaTested)
+    {
+        g_q2InlineRayQuery.TraceRayInline(
+            topLevelAS,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE |
+                RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | getAdditionalRayFlags(),
+            cullMask,
+            ray);
+        g_q2InlineRayQuery.Proceed();
+        return (g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? (float3)0.0 : (float3)1.0;
+    }
+
     g_q2InlineRayQuery.TraceRayInline(
         topLevelAS, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | getAdditionalRayFlags(), cullMask, ray);
 
@@ -488,6 +503,38 @@ float3 traceInlineShadowRayFull(uint surfInstCustomIndex, float3 start, float3 e
     float3 transmittance = (float3)1.0;
     const float eps = ALPHA_INLINE_SHADOW_EPS;
     const float tMinBase = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
+    const float maxRayRange = max(globalUniform.rayLength, 16.0);
+    const uint sceneFlags = globalUniform.sceneFeatureParams.x;
+    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
+    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+
+    if (!hasGlass && !hasAlphaTested)
+    {
+        const float3 delta = end - start;
+        const float maxDistance = length(delta);
+        if (maxDistance <= eps)
+        {
+            return (float3)1.0;
+        }
+        RayDesc opaqueRay;
+        opaqueRay.Origin = start;
+        opaqueRay.TMin = tMinBase;
+        opaqueRay.Direction = delta / maxDistance;
+        opaqueRay.TMax = max(min(maxDistance - eps, maxRayRange), tMinBase);
+        g_q2InlineRayQuery.TraceRayInline(
+            topLevelAS,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE |
+                RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | getAdditionalRayFlags(),
+            cullMask,
+            opaqueRay);
+        g_q2InlineRayQuery.Proceed();
+        return (g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? (float3)0.0 : (float3)1.0;
+    }
+
+    if (!hasGlass)
+    {
+        return traceInlineShadowRay(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
+    }
 
     for (uint segment = 0; segment < ALPHA_INLINE_GLASS_SHADOW_MAX_SEGMENTS; segment++)
     {
@@ -512,7 +559,7 @@ float3 traceInlineShadowRayFull(uint surfInstCustomIndex, float3 start, float3 e
         ray.Origin = origin;
         ray.TMin = tMinBase;
         ray.Direction = l;
-        ray.TMax = maxDistance - eps;
+        ray.TMax = max(min(maxDistance - eps, maxRayRange), tMinBase);
 
         float3 thinTransmittance = (float3)1.0;
         float3 thickGlassTint = (float3)1.0;

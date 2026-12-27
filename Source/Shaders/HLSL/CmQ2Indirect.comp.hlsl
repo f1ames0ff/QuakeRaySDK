@@ -461,8 +461,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const int2 pixOther = int2( pix.x, pix.y * 2 + ( parity ^ 1 ) );
         pix.y = pix.y * 2 + parity;
 
-        uint seedTexWidth, seedTexHeight;
-        framebufQ2RngSeed_Sampled.GetDimensions( seedTexWidth, seedTexHeight );
+        const uint seedTexHeight = uint(max(globalUniform.renderHeight, 0.0));
 
         if ( pixOther.y < (int)seedTexHeight )
         {
@@ -480,7 +479,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
-    uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    uint seed = (globalUniform.fltEnable.y >= 0.5)
+        ? getRandomSeed(pix, globalUniform.frameId)
+        : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
 
     Surface surf = fetchGbufferSurface( pix );
     if ( !surf.isSky && q2GetIsGradient( pix ) )
@@ -598,7 +599,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                         rnd24( seed, Q2_RNG_INDIR_LIGHT_MEMBER + 1u ) );
                     float memberPdf = 1.0;
                     LightSample light =
-                        sampleLightNee( lightSources[ lightIndex ], hitSurf.position, pointRnd, memberRnd, memberPdf );
+                        sampleLightNeeSecondary( lightSources[ lightIndex ], hitSurf.position, pointRnd, memberRnd, memberPdf );
 
                     const uint indirLightType = lightSources[ lightIndex ].lightType;
                     if ( indirLightType == LIGHT_TYPE_SPHERE ||

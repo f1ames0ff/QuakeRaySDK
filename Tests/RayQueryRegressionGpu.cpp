@@ -41,6 +41,7 @@
 #include "RHI/RhiPipeline.h"
 #include "RHI/RhiResources.h"
 #include "Generated/ShaderCommonC.h"
+#include "VertexCollector.h"
 #include "VulkanValidationConfig.h"
 
 #include <algorithm>
@@ -463,16 +464,12 @@ void AddQuad(std::vector<ShVertex> &verts, std::vector<uint32_t> &indices,
     for (int i = 0; i < 4; i++)
     {
         ShVertex v = {};
-        v.position[0] = px[i];
-        v.position[1] = py[i];
-        v.position[2] = quad.z;
-        v.position[3] = 1.0f;
-        v.normal[0] = 0.0f;
-        v.normal[1] = 0.0f;
-        v.normal[2] = 1.0f;
-        v.normal[3] = 0.0f;
-        v.texCoord[0] = uv[i][0];
-        v.texCoord[1] = uv[i][1];
+        v.posX = px[i];
+        v.posY = py[i];
+        v.posZ = quad.z;
+        v.packedNormal = qray::PackOctNormalSnorm16(0.0f, 0.0f, 1.0f);
+        v.texCoordU = uv[i][0];
+        v.texCoordV = uv[i][1];
         v.packedColor = 0xFFFFFFFFu;
         v.cluster = 1u;
         verts.push_back(v);
@@ -811,6 +808,7 @@ void CreateProbeScene(nvrhi::IDevice *dev, const std::string &probeSpvPath, Prob
     gu.renderHeight = 64.0f;
     gu.reflectRefractMaxDepth = 2u;
     gu.glassBlur = 1u;
+    gu.sceneFeatureParams[0] = SCENE_FEATURE_HAS_GLASS | SCENE_FEATURE_HAS_ALPHA_TESTED;
     gu.worldUpVector[1] = 1.0f;
     gu.instanceGeomInfoOffsetPrev[0] = 0;
     for (uint32_t i = 0; i < uint32_t(gis.size()) && i < 64u; i++)
@@ -863,6 +861,7 @@ ShGlobalUniform MakeProbeBaseUniform()
     baseUniform.renderWidth = 64.0f;
     baseUniform.renderHeight = 64.0f;
     baseUniform.reflectRefractMaxDepth = 2u;
+    baseUniform.sceneFeatureParams[0] = SCENE_FEATURE_HAS_GLASS | SCENE_FEATURE_HAS_ALPHA_TESTED;
     baseUniform.worldUpVector[1] = 1.0f;
     baseUniform.instanceGeomInfoOffsetPrev[0] = 0;
     for (uint32_t i = 0; i < 64u; i++)

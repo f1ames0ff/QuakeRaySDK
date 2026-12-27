@@ -110,16 +110,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          globalUniform.proceduralSkyAtmoExtinction.x + globalUniform.proceduralSkyCosmicMeta.x +
          globalUniform.proceduralPlanetDirRadius[0].x + globalUniform.proceduralPlanetAlbedoSeed[0].x +
          globalUniform.proceduralPlanetAtmo[0].x + globalUniform.proceduralPlanetRingNormalInner[0].x +
-         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x;
+         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x +
+         float(globalUniform.sceneFeatureParams.x);
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);
 
     // ShVertex
-    v += vertices[0].position.x + vertices[0].normal.x + vertices[0].texCoord.x +
-         vertices[0].texCoordLayer1.x + vertices[0].texCoordLayer2.x + float(vertices[0].packedColor) +
-         float(vertices[0].cluster) + float(vertices[0].lightStyles) + float(vertices[0].__pad0) +
-         float(vertices[0].__pad1) + float(vertices[0].__pad2);
+    v += vertices[0].posX + vertices[0].posY + vertices[0].posZ + float(vertices[0].packedNormal) +
+         vertices[0].texCoordU + vertices[0].texCoordV + vertices[0].texCoordLayer1U +
+         vertices[0].texCoordLayer1V + vertices[0].texCoordLayer2U + vertices[0].texCoordLayer2V +
+         float(vertices[0].packedColor) + float(vertices[0].cluster) + float(vertices[0].lightStyles);
 
     // ShGeometryInstance
     v += geometryInstances[0].model[0][0] + geometryInstances[0].prevModel[0][0] +
@@ -159,8 +160,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(drawCmds[0].__pad1) + float(drawCmds[0].__pad2);
 
     // ShDecalInstance
-    v += decals[0].transform[0][0] + float(decals[0].textureAlbedoAlpha) +
-         float(decals[0].textureRougnessMetallic) + float(decals[0].textureNormals) + float(decals[0].__pad0);
+    v += decals[0].transform[0][0] + decals[0].invRow0.x + decals[0].invRow1.x + decals[0].invRow2.x +
+         float(decals[0].textureAlbedoAlpha) + float(decals[0].textureRougnessMetallic) +
+         float(decals[0].textureNormals) + float(decals[0].__pad0);
 
     // ShPortalInstance
     v += portalBuffer.portals[0].inPosition.x + portalBuffer.portals[0].outPosition.x +
@@ -296,14 +298,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufSurfacePosition_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufSurfacePosition_Prev_Sampler, uv, 0.0).x;
 
-    // framebufVisibilityBuffer  rgba32f
-    framebufVisibilityBuffer[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufVisibilityBuffer  rg32ui
+    framebufVisibilityBuffer[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufVisibilityBuffer[pix].x);
     v += float(framebufVisibilityBuffer_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufVisibilityBuffer_Sampler, uv, 0.0).x;
 
-    // framebufVisibilityBuffer_Prev  rgba32f
-    framebufVisibilityBuffer_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufVisibilityBuffer_Prev  rg32ui
+    framebufVisibilityBuffer_Prev[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufVisibilityBuffer_Prev[pix].x);
     v += float(framebufVisibilityBuffer_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufVisibilityBuffer_Prev_Sampler, uv, 0.0).x;
@@ -332,7 +334,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufThroughput_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufThroughput_Sampler, uv, 0.0).x;
 
-    // framebufPreFinal  rgba16f
+    // framebufPreFinal  r11g11b10f
     framebufPreFinal[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufPreFinal[pix].x);
     v += float(framebufPreFinal_Sampled.Load(int3(pix, 0)).x);
@@ -392,13 +394,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufDiffAccumColor_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufDiffAccumColor_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsSpec  rg32f
+    // framebufQ2HistMomentsSpec  rg16f
     framebufQ2HistMomentsSpec[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsSpec[pix].x);
     v += float(framebufQ2HistMomentsSpec_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistMomentsSpec_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsSpec_Prev  rg32f
+    // framebufQ2HistMomentsSpec_Prev  rg16f
     framebufQ2HistMomentsSpec_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsSpec_Prev[pix].x);
     v += float(framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(pix, 0)).x);
@@ -752,13 +754,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2HistColorHF_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistColorHF_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsHF  rgba32f
+    // framebufQ2HistMomentsHF  rgba16f
     framebufQ2HistMomentsHF[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsHF[pix].x);
     v += float(framebufQ2HistMomentsHF_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2HistMomentsHF_Sampler, uv, 0.0).x;
 
-    // framebufQ2HistMomentsHF_Prev  rgba32f
+    // framebufQ2HistMomentsHF_Prev  rgba16f
     framebufQ2HistMomentsHF_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2HistMomentsHF_Prev[pix].x);
     v += float(framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(pix, 0)).x);
@@ -872,7 +874,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2GradSmplPos_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2GradSmplPos_Prev_Sampler, uv, 0.0).x;
 
-    // framebufQ2Color  rgba16f
+    // framebufQ2Color  r11g11b10f
     framebufQ2Color[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2Color[pix].x);
     v += float(framebufQ2Color_Sampled.Load(int3(pix, 0)).x);
@@ -962,7 +964,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2ParticleLayer_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2ParticleLayer_Sampler, uv, 0.0).x;
 
-    // framebufQ2Subsurface  rgba16f
+    // framebufQ2Subsurface  rgba8
     framebufQ2Subsurface[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2Subsurface[pix].x);
     v += float(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)).x);

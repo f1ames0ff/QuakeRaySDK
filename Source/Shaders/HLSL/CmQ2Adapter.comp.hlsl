@@ -75,12 +75,39 @@
 
 [[vk::binding(0, DESC_SET_WATER_CAUSTICS)]] Texture2D<float4> g_waterCaustics;
 
+struct AdapterPush_BT
+{
+    uint writeDirectFinal;
+};
+[[vk::push_constant]] ConstantBuffer<AdapterPush_BT> push;
+
 #define Q2_FIREFLY_FACTOR 8.0
 #define Q2_FIREFLY_MIN_LUM 1.0
 
 #define Q2_LF_CHROMA_TO_RADIANCE (1.0 / 0.282095)
 
-float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4> buf, const int width, const int height)
+#define ADAPTER_GROUP_SIZE 16
+#define ADAPTER_TILE_SIZE (ADAPTER_GROUP_SIZE + 2)
+
+// Cooperative 18x18 tile of raw packed UnfilteredDirect (~1.3 KB LDS) so q2AntiFirefly
+// reads neighbors from shared memory (~1.26 global loads/px instead of up to 9).
+groupshared uint s_unfilteredDir[ADAPTER_TILE_SIZE][ADAPTER_TILE_SIZE];
+
+void preloadUnfilteredDirect(const uint3 groupID, const uint linearIdx, const int width, const int height)
+{
+    const int2 groupBase = int2(groupID.xy) * ADAPTER_GROUP_SIZE - int2(1, 1);
+    const int2 maxCoord = int2(max(width - 1, 0), max(height - 1, 0));
+
+    for (uint i = linearIdx; i < ADAPTER_TILE_SIZE * ADAPTER_TILE_SIZE; i += ADAPTER_GROUP_SIZE * ADAPTER_GROUP_SIZE)
+    {
+        const int xx = (int)(i % ADAPTER_TILE_SIZE);
+        const int yy = (int)(i / ADAPTER_TILE_SIZE);
+        const int2 loadPix = clamp(groupBase + int2(xx, yy), int2(0, 0), maxCoord);
+        s_unfilteredDir[yy][xx] = framebufUnfilteredDirect_Sampled.Load(int3(loadPix, 0)).r;
+    }
+}
+
+float3 q2AntiFirefly(const int2 pix, const int2 centerLds, const float3 center, const int width, const int height)
 {
     const float centerLum = getLuminance(center);
     if (!isfinite(centerLum))
@@ -92,9 +119,8 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
         return center;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
+    const bool centerSplit = wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a);
+    const int centerParity = (pix.x + pix.y) & 1;
 
     float max1 = 1.0f;
     float max2 = 1.0f;
@@ -108,12 +134,16 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
             }
 
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (centerSplit && (((p.x + p.y) & 1) != centerParity))
             {
                 continue;
             }
 
-            const float3 c = decodeE5B9G9R9(buf.Load(int3(p, 0)).r);
+            const float3 c = decodeE5B9G9R9(s_unfilteredDir[centerLds.y + yy][centerLds.x + xx]);
             const float lum = getLuminance(c);
             if (!isfinite(lum))
             {
@@ -185,10 +215,6 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
         return (float3)0.0;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
-
     const float4 raw = framebufUnfilteredIndirectSpecular_Sampled.Load(int3(pix, 0));
     const bool halfRes = globalUniform.giBounceRays.x < 0.75;
     const float expectedTag = float(globalUniform.frameId & 1u) + 1.0;
@@ -198,8 +224,8 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
     {
         const float depth_c = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
         const float3 normal_c = texelFetchNormal(pix);
-        const int2 flat_c = q2CheckerToFlat(pix, width);
         const bool canCrossFields = framebufThroughput_Sampled.Load(int3(pix, 0)).a <= 0.5;
+        const int centerParity = (pix.x + pix.y) & 1;
 
         float3 sumBilateral = (float3)0.0;
         float sumW = 0.0;
@@ -212,13 +238,13 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
         {
             for (int yy = -1; yy <= 1; yy += 2)
             {
-                const int fy = flat_c.y + yy;
+                const int fy = pix.y + yy;
                 if (fy < 0 || fy >= height)
                 {
                     continue;
                 }
 
-                const int2 p = q2FlatToChecker(int2(flat_c.x, fy), width);
+                const int2 p = int2(pix.x, fy);
                 const float4 s = framebufUnfilteredIndirectSpecular_Sampled.Load(int3(p, 0));
                 if (abs(s.a - expectedTag) > 0.25)
                 {
@@ -246,13 +272,11 @@ float3 q2FetchReconstructedIndirectSpec(const int2 pix, const int width, const i
             for (int xx = -1; xx <= 1; xx++)
             {
                 const int2 p = pix + int2(xx, yy);
-                if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+                if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
                 {
                     continue;
                 }
-
-                const int2 p_flat = q2CheckerToFlat(p, width);
-                if (abs(p_flat.x - flat_c.x) > 1)
+                if (!canCrossFields && (((p.x + p.y) & 1) != centerParity))
                 {
                     continue;
                 }
@@ -316,13 +340,10 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
         return texelFetchUnfilteredIndirectSH(pix);
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
     const float depth_c = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
     const float3 normal_c = texelFetchNormal(pix);
-    const int2 flat_c = q2CheckerToFlat(pix, width);
     const bool canCrossFields = framebufThroughput_Sampled.Load(int3(pix, 0)).a <= 0.5;
+    const int centerParity = (pix.x + pix.y) & 1;
 
     SH sumBilateral = newSH();
     float sumW = 0.0;
@@ -335,13 +356,13 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
     {
         for (int yy = -1; yy <= 1; yy += 2)
         {
-            const int fy = flat_c.y + yy;
+            const int fy = pix.y + yy;
             if (fy < 0 || fy >= height)
             {
                 continue;
             }
 
-            const int2 p = q2FlatToChecker(int2(flat_c.x, fy), width);
+            const int2 p = int2(pix.x, fy);
             float wDepth, wBi;
             if (!q2EvalHalfResNeighborWeight(p, depth_c, normal_c, width, height, wDepth, wBi))
             {
@@ -364,13 +385,11 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
         for (int xx = -1; xx <= 1; xx++)
         {
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
             {
                 continue;
             }
-
-            const int2 p_flat = q2CheckerToFlat(p, width);
-            if (abs(p_flat.x - flat_c.x) > 1)
+            if (!canCrossFields && (((p.x + p.y) & 1) != centerParity))
             {
                 continue;
             }
@@ -423,9 +442,6 @@ SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int h
         return center;
     }
 
-    const int halfWidth = width / 2;
-    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
-    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
     const bool halfRes = globalUniform.giBounceRays.x < 0.75;
     const int currParity = (int)(globalUniform.frameId & 1u);
     const int rY = halfRes ? 2 : 1;
@@ -442,7 +458,7 @@ SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int h
             }
 
             const int2 p = pix + int2(xx, yy);
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            if (p.x < 0 || p.x >= width || p.y < 0 || p.y >= height)
             {
                 continue;
             }
@@ -498,13 +514,16 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb
         : q2FetchReconstructedIndirectSpec(pix, width, height, false);
 
-    const float3 albedo = framebufAlbedo_Sampled.Load(int3(regPix, 0)).rgb;
+    const float4 albedoEnc = framebufAlbedo_Sampled.Load(int3(regPix, 0));
+    const float3 albedo = albedoEnc.rgb;
+    const float pomCavityAo = saturate(1.0 - albedoEnc.a);
     const float4 throughputSample = framebufThroughput_Sampled.Load(int3(pix, 0));
     const float3 throughput = throughputSample.rgb;
 
     float3 illuminated;
     float3 sssDiffuse = (float3)0.0;
 
+    const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
     if (!isSkyPix(pix))
     {
         const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).xy;
@@ -514,38 +533,50 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const float roughness = mrFb.y;
 
         float3 indirect = useFg ? fgIndir : SHToIrradiance(q2FetchReconstructedIndirectSH(pix, width, height), normal);
+        const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
+        const float NdotV = saturate(dot(normal, toViewerDir));
         float3 sdrAmbientAo = (float3)1.0;
-        if (globalUniform.ssdoParams.x > 0.5 &&
-            !wasSplit(throughputSample.a) &&
-            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
+        float indirSpecOcc = 1.0;
+        float directSpecOcc = 1.0;
+        const bool allowSpecOcc = !wasSplit(throughputSample.a) &&
+            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05;
+        if (allowSpecOcc && pomCavityAo < 0.995)
+        {
+            const float pomSpecOcc = saturate(
+                pow(max(NdotV, 0.0) + pomCavityAo, exp2(-16.0 * roughness - 1.0)) - 1.0 + pomCavityAo);
+            indirSpecOcc = min(indirSpecOcc, pomSpecOcc);
+            directSpecOcc = min(directSpecOcc, lerp(1.0, pomSpecOcc, 0.65));
+        }
+        if (globalUniform.ssdoParams.x > 0.5 && allowSpecOcc)
         {
             const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
             const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
             sdrAmbientAo = q2MultiBounceAO(effVis, albedo);
             indirect *= sdrAmbientAo;
-            const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
-            const float NdotV = saturate(dot(normal, toViewerDir));
             const float3 R = reflect(-toViewerDir, normal);
             const float specOcc = q2SpecularOcclusion(
                 NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
-            indirectSpec *= specOcc;
-            directSpec *= lerp(1.0, specOcc, 0.35);
+            indirSpecOcc = min(indirSpecOcc, specOcc);
+            directSpecOcc = min(directSpecOcc, lerp(1.0, specOcc, 0.35));
         }
+        indirectSpec *= indirSpecOcc;
+        directSpec *= directSpecOcc;
         const float3 specular = directSpec + indirectSpec;
 
         const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
-        const float3 ro_d = albedo * (1.0 - metallic);
+        const float3 ro_d = albedo * (1.0 - metallic) * saturate((float3)1.0 - q2EvalEnvBrdf(ro_s, roughness, NdotV));
 
         const bool onlyDirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0;
         const bool onlySpecular = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0;
         const bool onlyIndirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0;
         const bool debugDisableSss = onlyDirectDiffuse || onlySpecular || onlyIndirectDiffuse;
-        const float sssMask = debugDisableSss
+        const bool hasSubsurface = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
+        const float sssMask = (debugDisableSss || !hasSubsurface)
             ? 0.0
             : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
 
         illuminated = q2ComposeIlluminatedSurface(
-            albedo, diffuse, indirect, specular, ro_d, ro_s, roughness, sssMask,
+            albedo, diffuse, indirect, specular, ro_d, ro_s, metallic, roughness, sssMask,
             globalUniform.fixedAlbedo.x,
             globalUniform.sdrLightingParams.x > 0.0,
             globalUniform.sdrLightingParams.z,
@@ -558,25 +589,51 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     }
     else
     {
-        illuminated = albedo * throughput;
+        illuminated = hasReflRefr ? (albedo * throughput) : albedo;
     }
 
-    const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
-    illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+    if (hasReflRefr)
+    {
+        const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(pix, 0));
+        illuminated = q2Transparent.rgb + illuminated * (1.0 - q2Transparent.a);
+    }
 
-    const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
-    illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
+    const bool hasFogVolumes =
+        (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    if (hasFogVolumes)
+    {
+        const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
+        illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
+    }
 
-    framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
-    imageStoreQ2SssDiffuse(pix, sssDiffuse);
+    const float3 outColor = max((float3)0.0, illuminated);
+    framebufQ2Color[pix] = float4(outColor, 0);
+    if (push.writeDirectFinal != 0u)
+    {
+        framebufFinal[pix] = float4(outColor, 0.0);
+        framebufScreenEmission[pix] = float4(texelFetchScreenEmisRT(pix), 0.0);
+    }
+    if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u)
+    {
+        imageStoreQ2SssDiffuse(pix, sssDiffuse);
+    }
 }
 
-[numthreads(16, 16, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+[numthreads(ADAPTER_GROUP_SIZE, ADAPTER_GROUP_SIZE, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID,
+          uint3 groupThreadID : SV_GroupThreadID,
+          uint groupIndex : SV_GroupIndex,
+          uint3 groupID : SV_GroupID)
 {
     const int2 pix = int2(dispatchThreadID.xy);
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
+    const bool useLds = (globalUniform.fltEnable.x >= 0.5) && (width > 0) && (height > 0);
+    if (useLds)
+    {
+        preloadUnfilteredDirect(groupID, groupIndex, width, height);
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     if (pix.x >= width || pix.y >= height)
     {
@@ -590,7 +647,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const bool useFg = (globalUniform.finalGatherParams.x != 0u);
-    const float3 diffuse = q2AntiFirefly(pix, texelFetchUnfilteredDirect(pix), framebufUnfilteredDirect_Sampled, width, height);
+    const int2 centerLds = int2(groupThreadID.xy) + int2(1, 1);
+    const float3 centerDir = decodeE5B9G9R9(s_unfilteredDir[centerLds.y][centerLds.x]);
+    const float3 diffuse = q2AntiFirefly(pix, centerLds, centerDir, width, height);
     const float3 rawDirectSpec = texelFetchUnfilteredSpecular(pix);
     const float3 directSpec = isfinite(getLuminance(rawDirectSpec)) ? max(rawDirectSpec, (float3)0.0) : (float3)0.0;
     const float3 indirectSpec = useFg ? (float3)0.0 : q2FetchReconstructedIndirectSpec(pix, width, height, false);

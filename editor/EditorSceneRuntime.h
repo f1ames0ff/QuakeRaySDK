@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -190,6 +191,11 @@ public:
                                                        const EditorMaterialsDocument *activeDoc,
                                                        const EditorMaterialsDocument *baseDoc,
                                                        bool forceEnvBase = false);
+    // Non-copying cached lookup returning a pointer valid until the next cache clear/mutation or unload.
+    const EditorDynamicMaterialResult *ResolveDynamicMaterialRef(
+        QrInstance instance, const EditorAssetSource &assets, const std::string &shaderName,
+        const EditorMaterialsDocument *activeDoc, const EditorMaterialsDocument *baseDoc,
+        bool forceEnvBase = false);
 
     bool UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                               QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
@@ -258,8 +264,13 @@ public:
     void ClearSurfaceRuntimeState();
     bool IsFaceRenderEnabled(size_t surfaceIndex, size_t faceIndex) const;
     bool IsFaceDtalEnabled(size_t surfaceIndex, size_t faceIndex) const;
+    bool IsFaceDlightEnabled(size_t surfaceIndex, size_t faceIndex) const;
     bool IsIslandRenderEnabled(size_t islandIndex) const;
     bool IsIslandDtalEnabled(size_t islandIndex) const;
+    bool IsIslandDlightEnabled(size_t islandIndex) const;
+    float FaceDlightMergeRadius(size_t surfaceIndex, size_t faceIndex) const;
+    EditorSurfaceGenerateMode FaceGenerateMode(size_t surfaceIndex, size_t faceIndex) const;
+    EditorSurfaceGenerateMode IslandGenerateMode(size_t islandIndex) const;
     bool SurfaceHasAnyDisabledFace(size_t surfaceIndex) const;
     int32_t FaceMaterialGroupIndex(size_t surfaceIndex, size_t faceIndex) const;
     bool SurfaceHasMaterialGroups(size_t surfaceIndex) const;
@@ -342,9 +353,11 @@ private:
                                                          std::vector<QrVertex> &&verts,
                                                          std::vector<uint32_t> &&indices);
     struct SurfaceSlotUploadContext;
+    struct StaticSceneUploadArgs;
     bool UploadSurfaceGeometrySlot(SurfaceSlotUploadContext &ctx, int32_t slot,
                                    const EditorMaterialParams &slotParams,
                                    const std::vector<uint8_t> *slotFaceMask);
+    bool UploadStaticSurfaces(const StaticSceneUploadArgs &args, uint32_t &outUploadedSurfaces);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
@@ -428,6 +441,8 @@ private:
     void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
                                        const std::string &shaderName,
                                        EditorDynamicMaterialResult &result);
+    void InvalidateHeatHazeCache() const;
+    void RebuildHeatHazeCache() const;
 
     struct DocumentNameIndex
     {
@@ -435,13 +450,46 @@ private:
         std::unordered_map<std::string, std::string> stem;
     };
 
+    struct TransparentStringHash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept
+        {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string &s) const noexcept
+        {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    void ClearDynamicMaterialCache();
+    void InvalidatePreparedEmissiveCache();
+    void ClearPreparedEmissiveCache();
+
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
+    std::unordered_map<std::string, const EditorDynamicMaterialResult *,
+                       TransparentStringHash, std::equal_to<>>
+        m_dynamicMaterialRawCache[2];
+    mutable EditorPreparedEmissiveBatch m_preparedEmissiveCache;
+    mutable bool m_preparedEmissiveCacheValid = false;
+    mutable std::vector<QrTexturedAreaLightUploadInfo> m_emissiveUploadScratch;
+    mutable std::vector<QrVertex> m_cachedScrollingSkyVerts;
+    mutable float m_cachedScrollingSkyHalfExtent = -1.0f;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;
+    mutable std::vector<QrDistortionPrimitive> m_distortionScratch;
+    mutable const EditorSurface *m_heatHazeCachedSurfacesData = nullptr;
+    mutable size_t m_heatHazeCachedSurfacesSize = 0;
+    mutable uint64_t m_heatHazeMaterialsHash = 0;
+    mutable bool m_heatHazeCacheValid = false;
     std::vector<std::vector<uint8_t>> m_faceRenderMask;
     std::vector<std::vector<uint8_t>> m_faceDtalMask;
+    std::vector<std::vector<uint8_t>> m_faceDlightMask;
+    std::vector<std::vector<float>> m_faceDlightRadius;
     std::vector<std::vector<int32_t>> m_faceGroupIndex;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;

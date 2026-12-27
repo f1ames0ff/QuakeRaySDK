@@ -166,7 +166,7 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         float3 lvIrr = (float3)0.0;
         if (q2SampleLightVolumeOctahedral(hitPos, hitNormalGeom, hitNormalGeom, lvIrr))
         {
-            const float lvCap = getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04;
+            const float lvCap = max(getLuminance(max(lvIrr * (1.0 / M_PI), (float3)0.0)) * 4.0 + 0.04, globalUniform.sunBounce.z);
             if (curLum > lvCap && curLum > 1e-6)
             {
                 rawHist *= (lvCap / curLum);
@@ -179,13 +179,24 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
 }
 
 float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 originNormalGeom,
-                            const float3 rayDir, const float hitDistance, const uint originCluster,
-                            const bool allowWrcWarmup)
+                            const float3 rayDir, const float hitDistance, const float fgTMax,
+                            const uint originCluster, const bool allowWrcWarmup)
 {
-    const float skyShoulder = (globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0;
+    const float sunCeiling = globalUniform.sunBounce.z;
+    const float skyShoulder = max((globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0, sunCeiling);
+    const float fireflyShoulder = max((globalUniform.antiFireflyEnabled != 0u) ? 6.0 : 10.0, sunCeiling);
     if (!doesPayloadContainHitInfo(payload))
     {
-        if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
+        const bool indoorNoSky = (originCluster > 0u && !q2ClusterSeesSky(originCluster));
+        if (fgTMax < globalUniform.rayLength && indoorNoSky)
+        {
+            float3 irr = (float3)0.0;
+            if (q2SampleLightVolumeOctahedral(origin, rayDir, -rayDir, irr))
+            {
+                return fgSoftClampRadiance(max(irr * (1.0 / M_PI), (float3)0.0), fireflyShoulder);
+            }
+        }
+        if (indoorNoSky)
         {
             return (float3)0.0;
         }
@@ -207,10 +218,6 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
 
     if (hitIsSky)
     {
-        if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
-        {
-            return (float3)0.0;
-        }
         return fgSoftClampRadiance(
             max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
             skyShoulder);
@@ -229,9 +236,6 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
                           GEOM_INST_FLAG_REFRACT |
                           GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
                           GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u);
-    const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? 6.0
-        : 10.0;
     const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
         (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
          DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
@@ -268,8 +272,14 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
             }
             if (lookupStatus == Q2_WRC_LOOKUP_CLAIMED_NEW && claimSlot < Q2_RADIANCE_CACHE_SIZE)
             {
-                uint writeIdx = 0u;
-                InterlockedAdd(g_fgOutWrcWarmupArgs[3], 1u, writeIdx);
+                const uint laneCount = WaveActiveCountBits(true);
+                const uint laneOffset = WavePrefixCountBits(true);
+                uint waveBase = 0u;
+                if (WaveIsFirstLane())
+                {
+                    InterlockedAdd(g_fgOutWrcWarmupArgs[3], laneCount, waveBase);
+                }
+                const uint writeIdx = WaveReadLaneFirst(waveBase) + laneOffset;
                 if (writeIdx < Q2_WRC_MAX_WARMUP_CELLS)
                 {
                     ShWrcWarmupCell cell;
@@ -330,6 +340,84 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     return fgSoftClampRadiance(tier3, fireflyShoulder);
 }
 
+void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
+                              const float3 surfNormalGeom, const float2 uDiff,
+                              const float uChoice, out float3 outDir,
+                              out float outMisWeight)
+{
+    float dummyOneOverPdf = 1.0;
+    outDir = sampleLambertian(surfNormal, uDiff.x, uDiff.y, dummyOneOverPdf);
+    outMisWeight = 1.0;
+
+    if (!(globalUniform.sunBounce.w > 0.0 && globalUniform.lightVolumeParams.x > 0.0))
+    {
+        return;
+    }
+
+    float probeSh[4][3];
+    if (!q2InterpolateLightVolumeShOriented(surfPos, surfNormalGeom, true, probeSh))
+    {
+        return;
+    }
+
+    const float sh0 = 0.2126 * probeSh[0][0] + 0.7152 * probeSh[0][1] + 0.0722 * probeSh[0][2];
+    const float3 sh1 = float3(
+        0.2126 * probeSh[1][0] + 0.7152 * probeSh[1][1] + 0.0722 * probeSh[1][2],
+        0.2126 * probeSh[2][0] + 0.7152 * probeSh[2][1] + 0.0722 * probeSh[2][2],
+        0.2126 * probeSh[3][0] + 0.7152 * probeSh[3][1] + 0.0722 * probeSh[3][2]);
+    if (!isfinite(sh0) || !(sh0 > 0.0) || !all(isfinite(sh1)))
+    {
+        return;
+    }
+
+    const float fluxLen = length(sh1);
+    const float dcMaxFlux = max(sh0 * (0.488603 / 0.282095), 1e-4);
+    const float dirAniso = saturate(fluxLen / dcMaxFlux);
+    if (!(fluxLen > 1e-5 && dirAniso > 0.15))
+    {
+        return;
+    }
+
+    const float3 gRaw = sh1 / fluxLen;
+    const float gDotN = dot(gRaw, surfNormal);
+    if (!(gDotN > -0.15))
+    {
+        return;
+    }
+
+    const float3 gAxis = normalize(gRaw + surfNormal * max(0.25 - gDotN, 0.0));
+    const float horizonVis = saturate((gDotN + 0.15) / 0.55);
+    const float wGuide = clamp(globalUniform.sunBounce.w * smoothstep(0.15, 0.75, dirAniso) * horizonVis, 0.0, 0.55);
+    if (!(wGuide > 0.02))
+    {
+        return;
+    }
+
+    if (uChoice < wGuide)
+    {
+        const float cosTheta = pow(max(1.0 - uDiff.x, 1e-6), 0.25);
+        const float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+        const float phi = 2.0 * M_PI * uDiff.y;
+        const float3x3 onbG = getONB(gAxis);
+        outDir = getColumn(onbG, 0) * (cos(phi) * sinTheta) +
+                 getColumn(onbG, 1) * (sin(phi) * sinTheta) +
+                 gAxis * cosTheta;
+    }
+
+    if (dot(surfNormal, outDir) > 0.0 && dot(surfNormalGeom, outDir) > 0.0)
+    {
+        const float pdfCos = dot(surfNormal, outDir) * (1.0 / M_PI);
+        const float cosG = max(dot(gAxis, outDir), 0.0);
+        const float pdfGuide = (2.0 / M_PI) * (cosG * cosG * cosG);
+        const float pdfMix = (1.0 - wGuide) * pdfCos + wGuide * pdfGuide;
+        outMisWeight = pdfCos / max(pdfMix, 1e-6);
+    }
+    else
+    {
+        outMisWeight = 0.0;
+    }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -388,22 +476,40 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         ((g_fgPush.warmupFlags & 1u) != 0u) ||
         (((uint(fgPix.x) ^ uint(fgPix.y) ^ globalUniform.frameId) & 3u) == 0u);
 
-    // Cosine-weighted diffuse Final Gather ray (0 indirect shadow rays; specular lives in W3.2 pass)
-    float oneOverPdfDiff = 1.0;
-    const float3 diffDir = sampleLambertian(surfNormal, uDiff.x, uDiff.y, oneOverPdfDiff);
+    // Cosine-weighted diffuse Final Gather ray with optional LightVolume dipole MIS guiding
+    // (0 indirect shadow rays; specular lives in W3.2 pass)
+    const float uChoice = (globalUniform.sunBounce.w > 0.0 && globalUniform.lightVolumeParams.x > 0.0)
+        ? blueNoiseTextures.Load(int4(bnCoord, int((bnLayer0 + 1u) % BLUE_NOISE_TEXTURE_COUNT), 0)).z
+        : 1.0;
+    float3 diffDir = surfNormal;
+    float diffMisWeight = 1.0;
+    fgSampleGuidedHemisphere(surfPos, surfNormal, surfNormalGeom, uDiff, uChoice, diffDir, diffMisWeight);
     float3 diffContrib = (float3)0.0;
     float diffHitDist = 0.0;
 
     if (dot(surfNormal, diffDir) > 0.0 && dot(surfNormalGeom, diffDir) > 0.0)
     {
-        float hitT = globalUniform.rayLength;
+        const bool fgIndoorCapped = (globalUniform.lightVolumeParams.x > 0.0) &&
+                                    (cluster > 0u) && !q2ClusterSeesSky(cluster);
+        const float indoorCapDist = (globalUniform.sunBounce.z > 0.0) ? 48.0 : 24.0;
+        const float fgTMax = fgIndoorCapped
+            ? min(globalUniform.rayLength, indoorCapDist)
+            : globalUniform.rayLength;
+        float hitT = fgTMax;
         const ShPayload diffPayload = traceInlineRay(
-            rayOrigin, diffDir, rayFlags, cullMask, rayTMin, globalUniform.rayLength, hitT);
+            rayOrigin, diffDir, rayFlags | RAY_FLAG_FORCE_OPAQUE, cullMask, rayTMin, fgTMax, hitT);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
+        if (doesPayloadContainHitInfo(diffPayload))
+        {
+            int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+            unpackInstanceIdAndCustomIndex(diffPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+            unpackGeometryAndPrimitiveIndex(diffPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+            rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+        }
 
         const float3 hitRad = fgResolveHitRadiance(
-            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, cluster, allowWrcWarmup);
-        diffContrib = boostChroma(hitRad);
+            diffPayload, rayOrigin, surfNormalGeom, diffDir, hitT, fgTMax, cluster, allowWrcWarmup);
+        diffContrib = boostChroma(hitRad) * diffMisWeight;
         diffHitDist = doesPayloadContainHitInfo(diffPayload) ? hitT : min(globalUniform.rayLength, 64.0);
     }
 

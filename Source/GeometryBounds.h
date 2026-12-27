@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #if defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -128,6 +129,215 @@ inline void AccumulateGeometryBounds(const QrGeometryUploadInfo &info, bool &ini
     }
 #else
     AccumulateGeometryBoundsScalar(info, initialized, minimum, maximum);
+#endif
+}
+
+struct DynamicGeometryBounds
+{
+    bool  localInitialized = false;
+    bool  worldBoundsValid = false;
+    float rawMin[3] = {};
+    float rawMax[3] = {};
+    float centroid[3] = {};
+    float worldMin[3] = {};
+    float worldMax[3] = {};
+};
+
+inline bool TransformLocalAabbCornersToWorld(const QrTransform &transform,
+                                             const float rawMin[3],
+                                             const float rawMax[3],
+                                             float worldMin[3],
+                                             float worldMax[3])
+{
+    constexpr float kLimit = 2.5e5f;
+    const auto &m = transform.matrix;
+    bool init = false;
+    for (uint32_t corner = 0u; corner < 8u; ++corner)
+    {
+        const float lx = (corner & 1u) ? rawMax[0] : rawMin[0];
+        const float ly = (corner & 2u) ? rawMax[1] : rawMin[1];
+        const float lz = (corner & 4u) ? rawMax[2] : rawMin[2];
+        const float wx = m[0][0] * lx + m[0][1] * ly + m[0][2] * lz + m[0][3];
+        const float wy = m[1][0] * lx + m[1][1] * ly + m[1][2] * lz + m[1][3];
+        const float wz = m[2][0] * lx + m[2][1] * ly + m[2][2] * lz + m[2][3];
+        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) ||
+            std::abs(wx) > kLimit || std::abs(wy) > kLimit || std::abs(wz) > kLimit)
+        {
+            return false;
+        }
+        if (!init)
+        {
+            init = true;
+            worldMin[0] = worldMax[0] = wx;
+            worldMin[1] = worldMax[1] = wy;
+            worldMin[2] = worldMax[2] = wz;
+        }
+        else
+        {
+            worldMin[0] = std::min(worldMin[0], wx);
+            worldMin[1] = std::min(worldMin[1], wy);
+            worldMin[2] = std::min(worldMin[2], wz);
+            worldMax[0] = std::max(worldMax[0], wx);
+            worldMax[1] = std::max(worldMax[1], wy);
+            worldMax[2] = std::max(worldMax[2], wz);
+        }
+    }
+    return init;
+}
+
+inline void FinalizeDynamicGeometryBounds(const QrGeometryUploadInfo &info,
+                                          DynamicGeometryBounds &out,
+                                          const double sampleSum[3],
+                                          uint32_t acceptedSamples)
+{
+    if (!out.localInitialized)
+    {
+        return;
+    }
+    if (acceptedSamples > 0u)
+    {
+        const double inv = 1.0 / static_cast<double>(acceptedSamples);
+        out.centroid[0] = static_cast<float>(sampleSum[0] * inv);
+        out.centroid[1] = static_cast<float>(sampleSum[1] * inv);
+        out.centroid[2] = static_cast<float>(sampleSum[2] * inv);
+    }
+    else
+    {
+        out.centroid[0] = 0.5f * (out.rawMin[0] + out.rawMax[0]);
+        out.centroid[1] = 0.5f * (out.rawMin[1] + out.rawMax[1]);
+        out.centroid[2] = 0.5f * (out.rawMin[2] + out.rawMax[2]);
+    }
+    if (TransformLocalAabbCornersToWorld(info.transform, out.rawMin, out.rawMax,
+                                         out.worldMin, out.worldMax))
+    {
+        out.worldBoundsValid = true;
+    }
+    else
+    {
+        AccumulateGeometryBounds(info, out.worldBoundsValid, out.worldMin, out.worldMax);
+    }
+}
+
+inline DynamicGeometryBounds ComputeDynamicGeometryBoundsScalar(const QrGeometryUploadInfo &info)
+{
+    DynamicGeometryBounds out = {};
+    if (info.pVertices == nullptr || info.vertexCount == 0u)
+    {
+        return out;
+    }
+
+    constexpr uint32_t kSampleBudget = 256u;
+    const uint32_t step = std::max(1u, (info.vertexCount + kSampleBudget - 1u) / kSampleBudget);
+    const uint32_t lastIdx = info.vertexCount - 1u;
+    uint64_t nextSample = 0u;
+    double sampleSum[3] = { 0.0, 0.0, 0.0 };
+    uint32_t acceptedSamples = 0u;
+
+    for (uint32_t i = 0u; i < info.vertexCount; ++i)
+    {
+        const bool takeSample = (static_cast<uint64_t>(i) == nextSample) || (i == lastIdx);
+        if (static_cast<uint64_t>(i) == nextSample)
+        {
+            nextSample += step;
+        }
+        const float *p = info.pVertices[i].position;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        {
+            continue;
+        }
+        if (!out.localInitialized)
+        {
+            out.localInitialized = true;
+            std::copy(p, p + 3, out.rawMin);
+            std::copy(p, p + 3, out.rawMax);
+        }
+        else
+        {
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                out.rawMin[axis] = std::min(out.rawMin[axis], p[axis]);
+                out.rawMax[axis] = std::max(out.rawMax[axis], p[axis]);
+            }
+        }
+        if (takeSample)
+        {
+            sampleSum[0] += static_cast<double>(p[0]);
+            sampleSum[1] += static_cast<double>(p[1]);
+            sampleSum[2] += static_cast<double>(p[2]);
+            ++acceptedSamples;
+        }
+    }
+
+    FinalizeDynamicGeometryBounds(info, out, sampleSum, acceptedSamples);
+    return out;
+}
+
+inline DynamicGeometryBounds ComputeDynamicGeometryBounds(const QrGeometryUploadInfo &info)
+{
+#if defined(QR_GEOMETRY_BOUNDS_SSE2)
+    DynamicGeometryBounds out = {};
+    if (info.pVertices == nullptr || info.vertexCount == 0u)
+    {
+        return out;
+    }
+
+    constexpr uint32_t kSampleBudget = 256u;
+    const uint32_t step = std::max(1u, (info.vertexCount + kSampleBudget - 1u) / kSampleBudget);
+    const uint32_t lastIdx = info.vertexCount - 1u;
+    uint64_t nextSample = 0u;
+    double sampleSum[3] = { 0.0, 0.0, 0.0 };
+    uint32_t acceptedSamples = 0u;
+
+    const __m128i exponentMask = _mm_set1_epi32(0x7f800000);
+    __m128 lower = _mm_setzero_ps();
+    __m128 upper = _mm_setzero_ps();
+
+    for (uint32_t i = 0u; i < info.vertexCount; ++i)
+    {
+        const bool takeSample = (static_cast<uint64_t>(i) == nextSample) || (i == lastIdx);
+        if (static_cast<uint64_t>(i) == nextSample)
+        {
+            nextSample += step;
+        }
+        const float *p = info.pVertices[i].position;
+        const __m128 point = _mm_setr_ps(p[0], p[1], p[2], 0.0f);
+        const __m128i exponent = _mm_and_si128(_mm_castps_si128(point), exponentMask);
+        if ((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(exponent, exponentMask))) & 7) != 0)
+        {
+            continue;
+        }
+        if (!out.localInitialized)
+        {
+            out.localInitialized = true;
+            lower = upper = point;
+        }
+        else
+        {
+            lower = _mm_min_ps(lower, point);
+            upper = _mm_max_ps(upper, point);
+        }
+        if (takeSample)
+        {
+            sampleSum[0] += static_cast<double>(p[0]);
+            sampleSum[1] += static_cast<double>(p[1]);
+            sampleSum[2] += static_cast<double>(p[2]);
+            ++acceptedSamples;
+        }
+    }
+
+    if (out.localInitialized)
+    {
+        out.rawMin[0] = _mm_cvtss_f32(lower);
+        out.rawMin[1] = _mm_cvtss_f32(_mm_shuffle_ps(lower, lower, _MM_SHUFFLE(1, 1, 1, 1)));
+        out.rawMin[2] = _mm_cvtss_f32(_mm_shuffle_ps(lower, lower, _MM_SHUFFLE(2, 2, 2, 2)));
+        out.rawMax[0] = _mm_cvtss_f32(upper);
+        out.rawMax[1] = _mm_cvtss_f32(_mm_shuffle_ps(upper, upper, _MM_SHUFFLE(1, 1, 1, 1)));
+        out.rawMax[2] = _mm_cvtss_f32(_mm_shuffle_ps(upper, upper, _MM_SHUFFLE(2, 2, 2, 2)));
+    }
+    FinalizeDynamicGeometryBounds(info, out, sampleSum, acceptedSamples);
+    return out;
+#else
+    return ComputeDynamicGeometryBoundsScalar(info);
 #endif
 }
 

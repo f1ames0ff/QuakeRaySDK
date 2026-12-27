@@ -90,11 +90,11 @@ void TestDefaultEffectsSettings()
     ExpectNear(d.hdrPaperWhiteNits, 200.0f, 1e-3f, "default HDR paper white");
     ExpectNear(d.exposureBias, 0.0f, 1e-5f, "default exposure bias");
     ExpectNear(d.exposureLowPercentile, 25.0f, 1e-4f, "default exposure low percentile");
-    ExpectNear(d.exposureHighPercentile, 85.0f, 1e-4f, "default exposure high percentile");
+    ExpectNear(d.exposureHighPercentile, 72.0f, 1e-4f, "default exposure high percentile");
     ExpectNear(d.exposureMinLuminance, 0.0035f, 1e-6f, "default exposure min luminance");
     ExpectNear(d.exposureMaxLuminance, 16.0f, 1e-4f, "default exposure max luminance");
     ExpectNear(d.filmGrain, 0.5f, 1e-5f, "default film grain is 50%");
-    ExpectNear(d.localExposure, 0.0f, 1e-5f, "default local exposure is 0%");
+    ExpectNear(d.localExposure, 0.30f, 1e-5f, "default local exposure is 30%");
     ExpectNear(d.waterDropsIntensity, 2.0f, 1e-5f, "default water drops intensity");
     ExpectTrue(d.underwater == 1, "default underwater atmosphere enabled");
     ExpectNear(d.underwaterMurkIntensity, 1.0f, 1e-5f, "default underwater murk intensity");

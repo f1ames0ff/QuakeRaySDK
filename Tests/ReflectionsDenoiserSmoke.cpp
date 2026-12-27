@@ -145,7 +145,9 @@ constexpr std::array<FbEntry, 29> kReprojectBindings = {{
     { FB_IMAGE_INDEX_Q2_CLUSTER_PREV, false },
 }};
 
-constexpr std::array<FbEntry, 24> kAdapterBindings = {{
+constexpr std::array<FbEntry, 26> kAdapterBindings = {{
+    { FB_IMAGE_INDEX_FINAL, true },
+    { FB_IMAGE_INDEX_SCREEN_EMISSION, true },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_C_O_C_G, true },
     { FB_IMAGE_INDEX_Q2_COLOR_H_F, true },
@@ -252,7 +254,9 @@ constexpr std::array<FbEntry, 8> kAtrousLfBindings = {{
     { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
 }};
 
-constexpr std::array<FbEntry, 29> kAtrousBindings = {{
+constexpr std::array<FbEntry, 31> kAtrousBindings = {{
+    { FB_IMAGE_INDEX_FINAL, true },
+    { FB_IMAGE_INDEX_SCREEN_EMISSION, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, true },
@@ -518,13 +522,447 @@ void VerifyCpuGradientMask()
     }
 }
 
+std::array<float, 2> CpuEnvBrdfAB(float roughness, float ndotv)
+{
+    const float rClamped = std::clamp(roughness, 0.0f, 1.0f);
+    const float nClamped = std::clamp(ndotv, 0.0f, 1.0f);
+    const float rx = rClamped * -1.0f + 1.0f;
+    const float ry = rClamped * -0.0275f + 0.0425f;
+    const float rz = rClamped * -0.572f + 1.04f;
+    const float rw = rClamped * 0.022f - 0.04f;
+    const float a004 = std::min(rx * rx, std::exp2(-9.28f * nClamped)) * rx + ry;
+    return {
+        std::clamp(-1.04f * a004 + rz, 0.0f, 1.0f),
+        std::clamp(1.04f * a004 + rw, 0.0f, 1.0f),
+    };
+}
+
+float CpuSmoothstep(float edge0, float edge1, float x)
+{
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float CpuEvalEnvBrdf(float f0, float roughness, float ndotv)
+{
+    const auto ab = CpuEnvBrdfAB(roughness, ndotv);
+    return std::max(f0 * ab[0] + ab[1], 0.0f);
+}
+
+float CpuEvalEnvBrdfDemod(float f0, float roughness, float ndotv)
+{
+    return CpuEvalEnvBrdf(f0, roughness, ndotv) / std::max(0.01f, f0);
+}
+
+void VerifyCpuEnvBrdfAndMatteSpecular()
+{
+    constexpr float kF0 = 0.04f;
+    const float envHeadOn = CpuEvalEnvBrdf(kF0, 0.80f, 1.0f);
+    const float envGrazing = CpuEvalEnvBrdf(kF0, 0.80f, 0.10f);
+    Require(envHeadOn > 0.018f && envHeadOn < 0.030f,
+            "CPU gate: matte dielectric r=0.80 head-on EnvBRDF ~0.022 (got " + std::to_string(envHeadOn) + ")");
+    Require(envGrazing >= envHeadOn && envGrazing < 0.045f,
+            "CPU gate: matte dielectric r=0.80 grazing EnvBRDF smooth without white veil (got " +
+                std::to_string(envGrazing) + ")");
+
+    // Full Schlick Fresnel GGX at grazing angle (no fresnelMax cap wiping rough dielectrics).
+    constexpr float r = 0.80f;
+    constexpr float alpha = r * r;
+    constexpr float alpha2 = alpha * alpha;
+    constexpr float nv = 0.10f;
+    constexpr float nl = 0.10f;
+    const float vdoth = std::sqrt(0.5f * (nv * nl + 1.0f));
+    const float fullF = kF0 + (1.0f - kF0) * std::pow(1.0f - vdoth, 5.0f);
+    const float dampedFMax = std::max(1.0f - CpuSmoothstep(0.50f, 1.0f, r), kF0);
+    const float dampedF = kF0 + (dampedFMax - kF0) * std::pow(1.0f - vdoth, 5.0f);
+    const float dGgx = alpha2 / kPi; // n == h for symmetric grazing test
+    const float g2 = 0.5f / ((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv));
+    Require(fullF * dGgx * g2 > dampedF * dGgx * g2 && fullF > kF0,
+            "CPU gate: matte dielectric retains full Schlick Fresnel GGX without fresnelMax cap");
+
+    // Smooth continuity across Q2_SPEC_RT_ROUGHNESS_MAX (0.45) and Q2_SPEC_SSR_ROUGHNESS_MAX (0.72) at grazing angles.
+    for (float splitR : { 0.45f, 0.72f })
+    {
+        for (float ndv : { 0.05f, 0.10f, 0.25f })
+        {
+            const float dLo = CpuEvalEnvBrdfDemod(kF0, splitR - 0.01f, ndv);
+            const float dHi = CpuEvalEnvBrdfDemod(kF0, splitR + 0.01f, ndv);
+            const float ratio = dHi / std::max(dLo, 1e-6f);
+            Require(ratio > 0.85f && ratio < 1.15f,
+                    "CPU gate: smooth EnvBRDFDemod across r=" + std::to_string(splitR) +
+                        " (ratio=" + std::to_string(ratio) + ")");
+        }
+    }
+
+    // Dark matte dielectric (albedo=0.08, r=0.80) under unit ambient/GI conserves energy without bleaching white.
+    const float roD = 0.08f * (1.0f - envHeadOn);
+    const float totalDark = roD + envHeadOn;
+    Require(totalDark > 0.085f && totalDark < 0.115f,
+            "CPU gate: dark matte dielectric energy conserved (total=" + std::to_string(totalDark) + ")");
+}
+
+struct Vec3
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+Vec3 VAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+Vec3 VSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+Vec3 VMul(Vec3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+float VDot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 VCross(Vec3 a, Vec3 b)
+{
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+float VLen(Vec3 a) { return std::sqrt(VDot(a, a)); }
+Vec3 VNorm(Vec3 a)
+{
+    const float l = VLen(a);
+    return (l > 1e-12f) ? VMul(a, 1.0f / l) : Vec3{ 0.0f, 0.0f, 1.0f };
+}
+
+float CpuD_GGX(float nm, float alpha)
+{
+    const float a2 = alpha * alpha;
+    const float sin2 = std::max(0.0f, (1.0f - nm) * (1.0f + nm));
+    const float denom = std::max(sin2 + nm * nm * a2, 1e-16f);
+    return a2 / (kPi * denom * denom);
+}
+
+float CpuEvalGgxAlpha(Vec3 n, Vec3 v, Vec3 l, float alphaIn, float f0)
+{
+    const float alpha = std::clamp(alphaIn, 1e-4f, 1.0f);
+    const float nl = std::max(VDot(n, l), 0.0f);
+    const float nv = std::max(VDot(n, v), 0.0f);
+    if (nl <= 0.0f || nv <= 0.0f) return 0.0f;
+    const Vec3 h = VNorm(VAdd(v, l));
+    const float vh = std::clamp(VDot(v, h), 0.0f, 1.0f);
+    const float f = f0 + (1.0f - f0) * std::pow(1.0f - vh, 5.0f);
+    const float d = CpuD_GGX(std::max(VDot(n, h), 0.0f), alpha);
+    const float g2 = 0.5f / std::max((1.0f - alpha) * (2.0f * nl * nv) + alpha * (nl + nv), 1e-6f);
+    return f * g2 * d;
+}
+
+float CpuRepPointSphereSpec(Vec3 p, Vec3 n, Vec3 v, Vec3 center, float radius, float roughness, float f0)
+{
+    const Vec3 toCenter = VSub(center, p);
+    const float dCenter = std::max(VLen(toCenter), 1e-4f);
+    const Vec3 refl = VSub(VMul(n, 2.0f * VDot(n, v)), v);
+    const Vec3 c2r = VSub(VMul(refl, VDot(toCenter, refl)), toCenter);
+    const float lenC2r = VLen(c2r);
+    const Vec3 repPt = (lenC2r > 1e-6f)
+        ? VAdd(center, VMul(c2r, std::min(1.0f, radius / lenC2r)))
+        : VSub(center, VMul(refl, radius));
+    const Vec3 l = VNorm(VSub(repPt, p));
+    const float nl = std::max(VDot(n, l), 0.0f);
+    const float nv = std::max(VDot(n, v), 0.04f);
+    const float alpha = std::max(roughness * roughness, 1e-4f);
+    const float alphaPrime = alpha + radius / (2.0f * std::max(dCenter, radius * 0.5f + 1e-3f) * std::sqrt(nv));
+    const float normRatio = alpha / std::max(alphaPrime, alpha);
+    const float sphereNorm = normRatio * normRatio;
+    const float sinT = radius / std::max(radius, dCenter);
+    const float dw = std::min(2.0f * kPi * (1.0f - std::sqrt(std::max(0.0f, 1.0f - sinT * sinT))), 2.0f * kPi);
+    return dw * nl * CpuEvalGgxAlpha(n, v, l, alpha, f0) * sphereNorm;
+}
+
+std::vector<Vec3> CpuLtcClipZ(const std::vector<Vec3> &src)
+{
+    std::vector<Vec3> dst;
+    const size_t n = src.size();
+    for (size_t i = 0; i < n; i++)
+    {
+        const Vec3 a = src[i];
+        const Vec3 b = src[(i + 1u) % n];
+        const bool aIn = a.z >= 0.0f;
+        const bool bIn = b.z >= 0.0f;
+        if (aIn) dst.push_back(a);
+        if (aIn != bIn)
+        {
+            const float denom = a.z - b.z;
+            const float t = (std::abs(denom) > 1e-12f) ? std::clamp(a.z / denom, 0.0f, 1.0f) : 0.0f;
+            dst.push_back({ a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), 0.0f });
+        }
+    }
+    return dst;
+}
+
+float CpuEvalLtcPolygonFormFactor(Vec3 p, Vec3 n, Vec3 v, float roughness, const std::vector<Vec3> &verts)
+{
+    Vec3 t1 = VSub(v, VMul(n, VDot(v, n)));
+    t1 = (VLen(t1) > 1e-4f) ? VNorm(t1) : Vec3{ 1.0f, 0.0f, 0.0f };
+    const Vec3 t2 = VCross(n, t1);
+
+    std::vector<Vec3> local;
+    local.reserve(verts.size());
+    for (const Vec3 &wv : verts)
+    {
+        const Vec3 rel = VSub(wv, p);
+        local.push_back({ VDot(rel, t1), VDot(rel, t2), VDot(rel, n) });
+    }
+    auto surfClip = CpuLtcClipZ(local);
+    if (surfClip.size() < 3u) return 0.0f;
+
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float nv = std::clamp(VDot(n, v), 0.01f, 1.0f);
+    const float r2 = r * r;
+    const float a = std::max(r2, 1e-4f);
+    const float oneMinusNv = 1.0f - nv;
+    const float tilt = std::clamp((1.0f - 0.65f * r2 * r2) * (1.0f - 0.08f * oneMinusNv * oneMinusNv), 0.0f, 1.0f);
+    const float phi = std::acos(nv) * tilt;
+    const float cp = std::cos(phi), sp = std::sin(phi);
+    const float baseS = std::clamp((2.0f * a) / (1.0f + 0.90f * a), 0.005f, 1.05f);
+    const float sx = std::max(0.005f, baseS * (0.45f + 0.55f * nv + 0.35f * r2 * oneMinusNv));
+    const float sy = std::max(0.005f, baseS * (0.30f + 0.70f * nv + 0.48f * r2 * oneMinusNv));
+
+    std::vector<Vec3> cosVerts;
+    cosVerts.reserve(surfClip.size());
+    for (const Vec3 &q : surfClip)
+    {
+        cosVerts.push_back(VNorm({ (q.x * cp + q.z * sp) / sx, q.y / sy, -q.x * sp + q.z * cp }));
+    }
+    auto finalClip = CpuLtcClipZ(cosVerts);
+    if (finalClip.size() < 3u) return 0.0f;
+    for (Vec3 &q : finalClip) q = VNorm(q);
+
+    float sumZ = 0.0f;
+    const size_t k = finalClip.size();
+    for (size_t i = 0; i < k; i++)
+    {
+        const Vec3 v1 = finalClip[i];
+        const Vec3 v2 = finalClip[(i + 1u) % k];
+        const float x = std::clamp(VDot(v1, v2), -1.0f, 1.0f);
+        const float y = std::abs(x);
+        const float ca = 0.8543985f + (0.4965155f + 0.0145206f * y) * y;
+        const float cb = 3.4175940f + (4.1616724f + y) * y;
+        const float vv = ca / cb;
+        const float ts = (x > 0.0f) ? vv : (0.5f / std::sqrt(std::max(1.0f - x * x, 1e-7f)) - vv);
+        sumZ += (v1.x * v2.y - v1.y * v2.x) * ts;
+    }
+    return std::isfinite(sumZ) ? std::clamp(std::abs(sumZ), 0.0f, 1.0f) : 0.0f;
+}
+
+bool CpuIntersectRayTriangle(Vec3 orig, Vec3 dir, Vec3 v0, Vec3 v1, Vec3 v2, float maxT, float &outT)
+{
+    const Vec3 e1 = VSub(v1, v0);
+    const Vec3 e2 = VSub(v2, v0);
+    const Vec3 pvec = VCross(dir, e2);
+    const float det = VDot(e1, pvec);
+    if (std::abs(det) < 1e-10f) return false;
+    const float invDet = 1.0f / det;
+    const Vec3 tvec = VSub(orig, v0);
+    const float u = VDot(tvec, pvec) * invDet;
+    if (u < 0.0f || u > 1.0f) return false;
+    const Vec3 qvec = VCross(tvec, e1);
+    const float v = VDot(dir, qvec) * invDet;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    const float t = VDot(e2, qvec) * invDet;
+    if (t <= 0.01f || t > maxT) return false;
+    outT = t;
+    return true;
+}
+
+struct CpuRay
+{
+    Vec3 orig;
+    Vec3 dir;
+    float maxT;
+};
+
+struct CpuAreaQuad
+{
+    Vec3 edgeA;
+    Vec3 edgeB;
+    Vec3 origin;
+    Vec3 normal;
+    std::array<std::array<float, 2>, 4> uvs;
+};
+
+bool CpuIntersectRayQuad(const CpuRay &ray, const CpuAreaQuad &quad, float &outT)
+{
+    const float denom = VDot(quad.normal, ray.dir);
+    if (!(denom < -1e-6f)) return false;
+    const float t = VDot(VSub(quad.origin, ray.orig), quad.normal) / denom;
+    if (t <= 0.01f || t > ray.maxT) return false;
+    const Vec3 rel = VSub(VAdd(ray.orig, VMul(ray.dir, t)), quad.origin);
+    const float a11 = VDot(quad.edgeA, quad.edgeA);
+    const float a12 = VDot(quad.edgeA, quad.edgeB);
+    const float a22 = VDot(quad.edgeB, quad.edgeB);
+    const float det = a11 * a22 - a12 * a12;
+    if (!(std::abs(det) > 1e-12f)) return false;
+    const float b1 = VDot(quad.edgeA, rel), b2 = VDot(quad.edgeB, rel);
+    const float u = (b1 * a22 - b2 * a12) / det;
+    const float v = (b2 * a11 - b1 * a12) / det;
+    float sign = 0.0f;
+    for (size_t i = 0; i < 4u; i++)
+    {
+        const auto a = quad.uvs[i];
+        const auto b = quad.uvs[(i + 1u) % 4u];
+        const float cross = (b[0] - a[0]) * (v - a[1]) - (b[1] - a[1]) * (u - a[0]);
+        if (cross != 0.0f)
+        {
+            if (sign == 0.0f) sign = cross > 0.0f ? 1.0f : -1.0f;
+            else if (cross * sign < 0.0f) return false;
+        }
+    }
+    outT = t;
+    return true;
+}
+
+float CpuRegularizeDemodSpec(float lum, float roughness)
+{
+    if (!std::isfinite(lum) || lum <= 0.0f) return 0.0f;
+    const float t = std::clamp((roughness - 0.05f) / 0.40f, 0.0f, 1.0f);
+    const float roughT = t * t * (3.0f - 2.0f * t);
+    if (roughT <= 0.0f) return std::min(lum, 32768.0f);
+    const float cap = 64.0f + (20.0f - 64.0f) * roughT;
+    if (lum <= cap) return lum;
+    const float excess = lum - cap;
+    return cap + (excess * cap) / (excess + cap * 2.0f);
+}
+
+float CpuGetBounceLod(float roughness, float viewDist, float hitDist, float screenWidth)
+{
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float alpha = r * r;
+    const float pixelScale = std::max(3840.0f / std::max(screenWidth, 1.0f), 1.0f);
+    const float coneWidth = ((viewDist + hitDist) * 0.10f + hitDist * alpha * 16.0f + viewDist * alpha * 2.0f) * pixelScale;
+    return std::max(0.0f, std::log2(std::max(coneWidth, 1.0f)));
+}
+
+void VerifyCpuRepPointSphereSpec(Vec3 p, Vec3 n, Vec3 v)
+{
+    // 1. Representative-Point GGX across r = 0.026..0.85: smooth, bounded, monotonic.
+    const float pk026 = CpuRepPointSphereSpec(p, n, v, { 0.0f, 0.0f, 4.0f }, 0.5f, 0.026f, 0.04f);
+    Require(pk026 > 0.032f && pk026 <= 0.042f,
+            "CPU gate: rep-point sphere seamless at r=0.026 (pk=" + std::to_string(pk026) + ")");
+    float prevSp = 1e9f;
+    for (float r : { 0.20f, 0.45f, 0.65f, 0.85f })
+    {
+        const float sp = CpuRepPointSphereSpec(p, n, v, { 0.0f, 0.0f, 4.0f }, 0.5f, r, 0.04f);
+        Require(std::isfinite(sp) && sp > 0.0f && sp < prevSp && sp <= 0.045f,
+                "CPU gate: rep-point sphere monotonic/bounded at r=" + std::to_string(r));
+        prevSp = sp;
+    }
+
+    // 1b. Off-peak sphere light (25 deg off reflection) must stay tight (no Karis double-broadening halo).
+    const float offAng = 25.0f * kPi / 180.0f;
+    const Vec3 offCenter{ 0.0f, 1.5f * std::sin(offAng), 1.5f * std::cos(offAng) };
+    const float off05 = CpuRepPointSphereSpec(p, n, v, offCenter, 0.35f, 0.05f, 0.04f);
+    const float off15 = CpuRepPointSphereSpec(p, n, v, offCenter, 0.35f, 0.15f, 0.04f);
+    Require(off05 < 1e-4f && off15 < 5e-4f,
+            "CPU gate: rep-point off-peak sphere stays tight without halo (r0.05=" +
+                std::to_string(off05) + " r0.15=" + std::to_string(off15) + ")");
+
+    // 1c. Grazing energy conservation (nv=0.10, light along refl): half-vector Jacobian keeps peak <= F(nv).
+    const Vec3 vGz10{ std::sqrt(1.0f - 0.10f * 0.10f), 0.0f, 0.10f };
+    const Vec3 reflGz10{ -vGz10.x * 3.0f, 0.0f, vGz10.z * 3.0f };
+    const float fGrazing = 0.04f + 0.96f * std::pow(1.0f - 0.10f, 5.0f);
+    const float gzPk026 = CpuRepPointSphereSpec(p, n, vGz10, reflGz10, 0.4f, 0.026f, 0.04f);
+    const float gzPk15 = CpuRepPointSphereSpec(p, n, vGz10, reflGz10, 0.4f, 0.15f, 0.04f);
+    Require(gzPk026 <= fGrazing * 1.02f && gzPk026 > fGrazing * 0.90f && gzPk15 <= fGrazing,
+            "CPU gate: rep-point grazing energy conserved within F(nv) (pk026=" +
+                std::to_string(gzPk026) + " pk15=" + std::to_string(gzPk15) + " F=" + std::to_string(fGrazing) + ")");
+}
+
+void VerifyCpuLtcAndRegularization(Vec3 p, Vec3 n, Vec3 v)
+{
+    // 2. Closed-form LTC: full hemisphere == 1, clipped/behind == 0, matte panels accurate.
+    const float fullHemi = CpuEvalLtcPolygonFormFactor(
+        p, n, v, 1.0f, { { -1e4f, -1e4f, 1.0f }, { 1e4f, -1e4f, 1.0f }, { 1e4f, 1e4f, 1.0f }, { -1e4f, 1e4f, 1.0f } });
+    Require(std::abs(fullHemi - 1.0f) < 1e-3f, "CPU gate: LTC full hemisphere form factor == 1");
+    const float below = CpuEvalLtcPolygonFormFactor(
+        p, n, v, 0.6f, { { -1.0f, -1.0f, -2.0f }, { 1.0f, -1.0f, -2.0f }, { 1.0f, 1.0f, -2.0f }, { -1.0f, 1.0f, -2.0f } });
+    Require(below == 0.0f, "CPU gate: LTC below horizon == 0");
+    const std::vector<Vec3> panel = { { -1.0f, -1.0f, 2.0f }, { 1.0f, -1.0f, 2.0f }, { 1.0f, 1.0f, 2.0f }, { -1.0f, 1.0f, 2.0f } };
+    const std::vector<Vec3> horizonQuad = { { -1.0f, -1.0f, -0.5f }, { 1.0f, -1.0f, -0.5f }, { 1.0f, 1.0f, 1.5f }, { -1.0f, 1.0f, 1.5f } };
+    const float clippedFf = CpuEvalLtcPolygonFormFactor(p, n, { 0.0f, 0.0f, 1.0f }, 0.7f, horizonQuad);
+    Require(std::isfinite(clippedFf) && clippedFf > 0.1f && clippedFf < 1.0f,
+            "CPU gate: LTC horizon-clipped polygon finite and bounded");
+    for (float r : { 0.20f, 0.40f, 0.60f, 0.85f })
+    {
+        const float ff = CpuEvalLtcPolygonFormFactor(p, n, v, r, panel);
+        Require(std::isfinite(ff) && ff > 0.15f && ff <= 1.0f,
+                "CPU gate: LTC overhead panel form factor valid at r=" + std::to_string(r));
+    }
+
+    // 2b. Grazing LTC (nv=0.15) stays tightly bounded against full-Fresnel GGX (no 2x-5x white wash).
+    const Vec3 vGrazing{ std::sqrt(1.0f - 0.15f * 0.15f), 0.0f, 0.15f };
+    const float ltcGz35 = CpuEvalLtcPolygonFormFactor(p, n, vGrazing, 0.35f, panel) * CpuEvalEnvBrdf(0.04f, 0.35f, 0.15f);
+    const float ltcGz60 = CpuEvalLtcPolygonFormFactor(p, n, vGrazing, 0.60f, panel) * CpuEvalEnvBrdf(0.04f, 0.60f, 0.15f);
+    Require(ltcGz35 < 0.0012f && ltcGz60 < 0.0045f,
+            "CPU gate: grazing LTC stays tight without white wash (r0.35=" +
+                std::to_string(ltcGz35) + " r0.60=" + std::to_string(ltcGz60) + ")");
+
+    // 3. Non-crushing q2RegularizeDemodulatedSpecular cap (64 at r=0.05, 20 at r>=0.45).
+    Require(std::abs(CpuRegularizeDemodSpec(64.0f, 0.05f) - 64.0f) < 1e-4f, "CPU gate: reg cap 64 at r=0.05");
+    Require(std::abs(CpuRegularizeDemodSpec(20.0f, 0.50f) - 20.0f) < 1e-4f, "CPU gate: reg keeps 20 at r=0.50");
+    Require(std::abs(CpuRegularizeDemodSpec(20.0f, 0.85f) - 20.0f) < 1e-4f, "CPU gate: reg keeps 20 at r=0.85");
+    const float regSpike = CpuRegularizeDemodSpec(10000.0f, 0.60f);
+    Require(regSpike > 20.0f && regSpike < 40.0f, "CPU gate: reg clamps extreme fireflies");
+    Require(CpuRegularizeDemodSpec(std::numeric_limits<float>::quiet_NaN(), 0.60f) == 0.0f, "CPU gate: reg maps NaN to 0");
+
+    // 4. getBounceLOD smooth cone footprint (no +10 cliff at r=0.06).
+    const float lod02 = CpuGetBounceLod(0.02f, 3.0f, 3.0f, 1920.0f);
+    const float lod06 = CpuGetBounceLod(0.06f, 3.0f, 3.0f, 1920.0f);
+    const float lodNear = CpuGetBounceLod(0.85f, 1.0f, 0.5f, 1920.0f);
+    const float lodFar = CpuGetBounceLod(0.85f, 10.0f, 10.0f, 1920.0f);
+    Require((lod06 - lod02) >= 0.0f && (lod06 - lod02) < 0.8f && lodFar > lodNear + 3.0f,
+            "CPU gate: getBounceLOD removes r=0.06 cliff and scales smoothly with distance/roughness");
+}
+
+void VerifyCpuLeadrAndMirrorIntersect(Vec3 p)
+{
+    // 5. Sub-pixel LEADR variance expansion for nrmFootprint <= 1.0.
+    auto evalLeadr = [](float rough, float footprint, float slopeVar) {
+        const float t = std::clamp((footprint - 0.25f) / 0.75f, 0.0f, 1.0f);
+        const float regGain = 0.025f * (t * t * (3.0f - 2.0f * t)) + 0.08f * std::clamp((footprint - 1.0f) * 0.5f, 0.0f, 1.0f);
+        if (regGain <= 0.0f || slopeVar <= 0.0f) return rough;
+        const float alpha0 = rough * rough;
+        const float alphaReg = std::sqrt(std::clamp(alpha0 * alpha0 + regGain * slopeVar, 0.0f, 1.0f));
+        return std::clamp(std::max(rough, std::sqrt(alphaReg)), 0.005f, 1.0f);
+    };
+    Require(std::abs(evalLeadr(0.10f, 0.8f, 0.0f) - 0.10f) < 1e-6f, "CPU gate: LEADR leaves flat normal untouched");
+    Require(evalLeadr(0.10f, 0.8f, 0.25f) > 0.18f, "CPU gate: LEADR expands rough at sub-pixel footprint with variance");
+
+    // 6. Analytic mirror intersection for triangle and textured area / DTAL quad.
+    float hitT = 0.0f;
+    const Vec3 mirrorDir{ 0.0f, 0.0f, 1.0f };
+    Require(CpuIntersectRayTriangle(p, mirrorDir, { -1.0f, -1.0f, 3.0f }, { 2.0f, -1.0f, 3.0f }, { 0.0f, 2.0f, 3.0f }, 100.0f, hitT) &&
+                std::abs(hitT - 3.0f) < 1e-4f,
+            "CPU gate: mirror hits triangle light at exact t=3");
+    Require(!CpuIntersectRayTriangle(p, mirrorDir, { 2.0f, 2.0f, 3.0f }, { 3.0f, 2.0f, 3.0f }, { 2.0f, 3.0f, 3.0f }, 100.0f, hitT),
+            "CPU gate: mirror misses off-axis triangle");
+    const std::array<std::array<float, 2>, 4> quadUvs = {{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } }};
+    const CpuRay mirrorRay{ p, mirrorDir, 100.0f };
+    const CpuAreaQuad frontQuad{ { 2.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { -1.0f, -0.5f, 4.0f },
+                                 { 0.0f, 0.0f, -1.0f }, quadUvs };
+    const CpuAreaQuad backQuad{ { 2.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { -1.0f, -0.5f, 4.0f },
+                                { 0.0f, 0.0f, 1.0f }, quadUvs };
+    Require(CpuIntersectRayQuad(mirrorRay, frontQuad, hitT) && std::abs(hitT - 4.0f) < 1e-4f,
+            "CPU gate: mirror hits front-facing DTAL/area quad at exact t=4");
+    Require(!CpuIntersectRayQuad(mirrorRay, backQuad, hitT),
+            "CPU gate: mirror ignores back-facing DTAL/area quad");
+}
+
+void VerifyCpuAnalyticDirectSpecAndMirrorDtal()
+{
+    const Vec3 p{ 0.0f, 0.0f, 0.0f }, n{ 0.0f, 0.0f, 1.0f }, v{ 0.0f, 0.0f, 1.0f };
+    VerifyCpuRepPointSphereSpec(p, n, v);
+    VerifyCpuLtcAndRegularization(p, n, v);
+    VerifyCpuLeadrAndMirrorIntersect(p);
+}
+
 void RunCpuMathGates()
 {
     VerifyCpuAtrousImpulse();
     VerifyCpuPackRgbe();
     VerifyCpuBrdfWeights();
     VerifyCpuGradientMask();
-    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds OK\n";
+    VerifyCpuEnvBrdfAndMatteSpecular();
+    VerifyCpuAnalyticDirectSpecAndMirrorDtal();
+    std::cout << "  CPU math gates: atrous impulse, RGBE saturation, VNDF/diff, grad bounds, EnvBRDF matte, LTC/rep-point/mirror DTAL OK\n";
 }
 
 // --- Format & Readback Helpers ---
@@ -540,6 +978,7 @@ nvrhi::Format MapVkFormat(VkFormat fmt)
     case VK_FORMAT_R32G32B32A32_SFLOAT: return nvrhi::Format::RGBA32_FLOAT;
     case VK_FORMAT_R32G32B32A32_UINT: return nvrhi::Format::RGBA32_UINT;
     case VK_FORMAT_R32G32_SFLOAT: return nvrhi::Format::RG32_FLOAT;
+    case VK_FORMAT_R32G32_UINT: return nvrhi::Format::RG32_UINT;
     case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
     case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
@@ -650,9 +1089,8 @@ std::vector<float> ReadFloatTexture(nvrhi::IDevice *device, nvrhi::ITexture *tex
 
 void CheckerToFlat(uint32_t cx, uint32_t cy, uint32_t width, uint32_t &fx, uint32_t &fy)
 {
-    const uint32_t halfW = width / 2u;
-    const bool evenField = cx < halfW;
-    fx = evenField ? (cx * 2u + (cy & 1u)) : ((cx - halfW) * 2u + ((cy & 1u) ^ 1u));
+    (void)width;
+    fx = cx;
     fy = cy;
 }
 
@@ -923,9 +1361,9 @@ PassBundle SynthHarness::BuildPass(const std::string &spvPath, std::span<const F
     pdesc.CS = shader;
     pdesc.addBindingLayout(out.fbLayout);
     pdesc.addBindingLayout(guLayout);
-    if (withPush) pdesc.addBindingLayout(pushLayout);
     if (extraSet2 != nullptr) pdesc.addBindingLayout(extraSet2);
     if (extraSet3 != nullptr) pdesc.addBindingLayout(extraSet3);
+    if (withPush) pdesc.addBindingLayout(pushLayout);
     out.pipeline = device->createComputePipeline(pdesc);
     Require(out.pipeline != nullptr, "create pipeline " + spvPath);
     return out;
@@ -1047,14 +1485,14 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     synthGbuffer = BuildPass(spv("SynthGbuffer.comp.spv"), kGbufferBindings, false, testGbufLayout, nullptr);
     synthShade = BuildPass(spv("SynthShade.comp.spv"), kShadeBindings, false, testShadeLayout, nullptr);
     gradReproj = BuildPass(spv("CmQ2GradientReproject.comp.spv"), kReprojectBindings, false, nullptr, nullptr);
-    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, giDummyLayout, nullptr, waterCausticsDummyLayout);
+    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, true, giDummyLayout, nullptr, waterCausticsDummyLayout);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
     temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
-        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, giDummyLayout, &i, waterCausticsDummyLayout);
+        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, true, giDummyLayout, &i, waterCausticsDummyLayout);
     }
     prepareFinal = BuildPrepareFinalPass(spv("CmPrepareFinal.comp.spv"));
 }
@@ -1120,9 +1558,10 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
         { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
         { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
     };
+    const uint32_t zeroPush = 0u;
     for (uint32_t iter = 0; iter < 4; iter++)
     {
-        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
+        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);
         if (iter < 3u)
         {
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
@@ -1181,7 +1620,8 @@ void SynthHarness::RunFrame(const FrameConfig &cfg) const
         DispatchBundle(cmd, gradReproj, nullptr, gradGroups, gradGroups, nullptr);
     }
     DispatchBundle(cmd, synthShade, testShadeSet, fullGroups, fullGroups, nullptr);
-    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, nullptr, waterCausticsDummySet);
+    const uint32_t zeroPush = 0u;
+    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);
 
     if (cfg.fltEnable >= 0.5f)
     {
@@ -1761,7 +2201,7 @@ void PopulateHighResAtrousScene(nvrhi::ICommandList *cmd,
         if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
     }
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_ALBEDO], nvrhi::AllSubresources, nvrhi::Color(1.f));
-    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], nvrhi::AllSubresources, nvrhi::Color(3.f));
     cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, -1.f, 3.f));
@@ -1875,6 +2315,534 @@ void VerifyHighResAtrousNoRinging(const SynthHarness &h, const std::filesystem::
     std::cout << "  GPU >1440p atrous impulse non-ringing OK (L0=" << profile[0] << " L8=" << profile[8] << ")\n";
 }
 
+uint16_t FloatToHalf(float value)
+{
+    const uint32_t f = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (f >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((f >> 23u) & 0xFFu) - 127 + 15;
+    const uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0)
+    {
+        return static_cast<uint16_t>(sign);
+    }
+    if (exp >= 31)
+    {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+}
+
+constexpr uint32_t EncodeE5B9G9R9Unit()
+{
+    // N=9, B=15: exp_shared=16 -> scale 2^(16-15-9) = 1/256, mantissa 256 -> (1.0, 1.0, 1.0).
+    return (16u << 27u) | (256u << 18u) | (256u << 9u) | 256u;
+}
+
+struct MatteBandParams
+{
+    float albedo;
+    float rough;
+    float vx;
+    float vz;
+    float depth;
+    float giSpec;
+    uint32_t giDiff;
+    uint32_t pSpec;
+};
+
+struct AtrousRunContext
+{
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::array<nvrhi::TextureHandle, ShFramebuffers_Count> texs;
+    nvrhi::BindingLayoutHandle guLayout;
+    nvrhi::BufferHandle guBuf;
+    nvrhi::BindingSetHandle guSet;
+    nvrhi::BindingLayoutHandle fbLayout;
+    nvrhi::BindingSetHandle fbSet;
+    nvrhi::ShaderHandle baseShader;
+};
+
+struct LumRect
+{
+    uint32_t width;
+    uint32_t x0;
+    uint32_t x1;
+    uint32_t y0;
+    uint32_t y1;
+};
+
+struct AnalyticMatteModeCase
+{
+    const char *name;
+    float fixedAlbedo;
+    bool sdr;
+};
+
+void ClearAtrousTargets(nvrhi::ICommandList *cmd,
+                        const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs)
+{
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
+    }
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
+}
+
+void TransitionAtrousTargets(nvrhi::ICommandList *cmd,
+                             const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs)
+{
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        cmd->setTextureState(texs[e.image], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
+AtrousRunContext CreateAtrousRunContext(nvrhi::IDevice *device,
+                                        const std::filesystem::path &probeDir,
+                                        uint32_t w,
+                                        uint32_t hPx)
+{
+    AtrousRunContext ctx;
+    ctx.width = w;
+    ctx.height = hPx;
+    ctx.texs = CreateHighResAtrousTextures(device, w, hPx);
+    ctx.guLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+    nvrhi::BufferDesc cbuf;
+    cbuf.isConstantBuffer = true;
+    cbuf.byteSize = sizeof(ShGlobalUniform);
+    cbuf.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    cbuf.keepInitialState = true;
+    ctx.guBuf = device->createBuffer(cbuf);
+    nvrhi::BindingSetDesc guDesc;
+    guDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, ctx.guBuf));
+    ctx.guSet = device->createBindingSet(guDesc, ctx.guLayout);
+
+    nvrhi::BindingLayoutDesc ldesc;
+    ldesc.visibility = nvrhi::ShaderType::Compute;
+    ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                .setShaderResourceOffset(0).setUnorderedAccessViewOffset(0)
+                                .setConstantBufferOffset(0).setSamplerOffset(0));
+    nvrhi::BindingSetDesc sdesc;
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        const uint32_t slot = e.isUav ? ShFramebuffers_Bindings[e.image] : ShFramebuffers_Sampled_Bindings[e.image];
+        ldesc.addItem(e.isUav ? nvrhi::BindingLayoutItem::Texture_UAV(slot) : nvrhi::BindingLayoutItem::Texture_SRV(slot));
+        sdesc.addItem(e.isUav ? nvrhi::BindingSetItem::Texture_UAV(slot, ctx.texs[e.image])
+                              : nvrhi::BindingSetItem::Texture_SRV(slot, ctx.texs[e.image]));
+    }
+    ctx.fbLayout = device->createBindingLayout(ldesc);
+    ctx.fbSet = device->createBindingSet(sdesc, ctx.fbLayout);
+    ctx.baseShader = rhi::loadShader(device, (probeDir / "CmQ2Atrous.comp.spv").string(),
+                                     nvrhi::ShaderType::Compute, "CmQ2Atrous");
+    return ctx;
+}
+
+void DispatchAtrousIterations(nvrhi::ICommandList *cmd,
+                              const SynthHarness &h,
+                              const AtrousRunContext &ctx,
+                              nvrhi::IBindingSet *giSet)
+{
+    static constexpr FramebufferImageIndex kWrites[3][3] = {
+        { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
+        { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
+    };
+    const uint32_t gx = (ctx.width + 15u) / 16u, gy = (ctx.height + 15u) / 16u;
+    for (uint32_t iter = 0; iter < 4; iter++)
+    {
+        const auto spec = nvrhi::ShaderSpecialization::UInt32(0, iter);
+        auto sh = h.device->createShaderSpecialization(ctx.baseShader, &spec, 1);
+        nvrhi::ComputePipelineDesc pdesc;
+        pdesc.CS = sh;
+        pdesc.addBindingLayout(ctx.fbLayout);
+        pdesc.addBindingLayout(ctx.guLayout);
+        pdesc.addBindingLayout(h.giDummyLayout);
+        pdesc.addBindingLayout(h.waterCausticsDummyLayout);
+        auto pipe = h.device->createComputePipeline(pdesc);
+        nvrhi::ComputeState state;
+        state.setPipeline(pipe);
+        state.addBindingSet(ctx.fbSet);
+        state.addBindingSet(ctx.guSet);
+        state.addBindingSet(giSet);
+        state.addBindingSet(h.waterCausticsDummySet);
+        cmd->setComputeState(state);
+        cmd->dispatch(gx, gy, 1);
+        if (iter < 3u)
+        {
+            RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
+                ctx.texs[kWrites[iter][0]], ctx.texs[kWrites[iter][1]], ctx.texs[kWrites[iter][2]] });
+        }
+    }
+}
+
+double ComputeRectMeanLuminance(const std::vector<float> &out,
+                                const LumRect &rect,
+                                const std::string &finiteLabel)
+{
+    double sum = 0.0;
+    uint32_t cnt = 0u;
+    for (uint32_t y = rect.y0; y < rect.y1; y++)
+    {
+        for (uint32_t x = rect.x0; x < rect.x1; x++)
+        {
+            const size_t idx = (size_t(y) * rect.width + x) * 4u;
+            Require(std::isfinite(out[idx]) && std::isfinite(out[idx + 1]) && std::isfinite(out[idx + 2]),
+                    finiteLabel);
+            sum += Luminance(out[idx], out[idx + 1], out[idx + 2]);
+            cnt++;
+        }
+    }
+    return sum / std::max(cnt, 1u);
+}
+
+MatteBandParams MakeMatteBandParams(uint32_t band, uint32_t directSpecRgbe)
+{
+    const float gzX = std::sqrt(1.0f - 0.10f * 0.10f);
+    const float gzZ = -0.10f;
+    // 0: direct matte, 1: dark matte GI, 2: grazing r=0.44, 3: grazing r=0.46
+    if (band == 0u) return { 0.50f, 0.80f, 0.0f, -1.0f, 3.0f, 0.0f, 0u, directSpecRgbe };
+    if (band == 1u) return { 0.08f, 0.80f, 0.0f, -1.0f, 13.0f, CpuEvalEnvBrdfDemod(0.04f, 0.80f, 1.0f), EncodeE5B9G9R9Unit(), 0u };
+    if (band == 2u) return { 0.08f, 0.44f, gzX, gzZ, 23.0f, CpuEvalEnvBrdfDemod(0.04f, 0.44f, 0.10f), 0u, 0u };
+    return { 0.08f, 0.46f, gzX, gzZ, 33.0f, CpuEvalEnvBrdfDemod(0.04f, 0.46f, 0.10f), 0u, 0u };
+}
+
+void PopulateMatteDielectricBands(
+    nvrhi::ICommandList *cmd,
+    const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs,
+    nvrhi::ITexture *giDiffTex,
+    nvrhi::ITexture *giSpecTex,
+    uint32_t w,
+    uint32_t h)
+{
+    ClearAtrousTargets(cmd, texs);
+
+    const size_t count = size_t(w) * h;
+    std::vector<uint16_t> albedoBuf(count * 4u, 0u);
+    std::vector<uint8_t> mrBuf(count * 2u, 0u);
+    std::vector<uint16_t> viewDirBuf(count * 4u, 0u);
+    std::vector<float> depthBuf(count, 3.0f);
+    std::vector<uint32_t> pingSpecBuf(count, 0u);
+    std::vector<uint32_t> giDiffBuf(count, 0u);
+    std::vector<uint16_t> giSpecBuf(count * 4u, 0u);
+
+    const uint32_t directSpecRgbe = CpuPackRGBE(0.25f * 32.0f, 0.25f * 32.0f, 0.25f * 32.0f);
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const MatteBandParams bp = MakeMatteBandParams(y / 32u, directSpecRgbe);
+        for (uint32_t x = 0; x < w; x++)
+        {
+            const size_t i = size_t(y) * w + x;
+            albedoBuf[i * 4u + 0u] = FloatToHalf(bp.albedo);
+            albedoBuf[i * 4u + 1u] = FloatToHalf(bp.albedo);
+            albedoBuf[i * 4u + 2u] = FloatToHalf(bp.albedo);
+            mrBuf[i * 2u + 0u] = 0u;
+            mrBuf[i * 2u + 1u] = static_cast<uint8_t>(std::lround(bp.rough * 255.0f));
+            viewDirBuf[i * 4u + 0u] = FloatToHalf(bp.vx);
+            viewDirBuf[i * 4u + 2u] = FloatToHalf(bp.vz);
+            viewDirBuf[i * 4u + 3u] = FloatToHalf(3.0f);
+            depthBuf[i] = bp.depth;
+            pingSpecBuf[i] = bp.pSpec;
+            giDiffBuf[i] = bp.giDiff;
+            giSpecBuf[i * 4u + 0u] = FloatToHalf(bp.giSpec);
+            giSpecBuf[i * 4u + 1u] = FloatToHalf(bp.giSpec);
+            giSpecBuf[i * 4u + 2u] = FloatToHalf(bp.giSpec);
+        }
+    }
+
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_ALBEDO], 0, 0, albedoBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_METALLIC_ROUGHNESS], 0, 0, mrBuf.data(), w * 2u * sizeof(uint8_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], 0, 0, viewDirBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], 0, 0, depthBuf.data(), w * sizeof(float));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC], 0, 0, pingSpecBuf.data(), w * sizeof(uint32_t));
+    cmd->writeTexture(giDiffTex, 0, 0, giDiffBuf.data(), w * sizeof(uint32_t));
+    cmd->writeTexture(giSpecTex, 0, 0, giSpecBuf.data(), w * 4u * sizeof(uint16_t));
+    TransitionAtrousTargets(cmd, texs);
+    cmd->setTextureState(giDiffTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->setTextureState(giSpecTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->commitBarriers();
+}
+
+void VerifyMatteDielectricWave3Composite(const SynthHarness &h, const std::filesystem::path &probeDir)
+{
+    nvrhi::IDevice *device = h.device;
+    constexpr uint32_t w = 64u, hPx = 128u;
+    const AtrousRunContext ctx = CreateAtrousRunContext(device, probeDir, w, hPx);
+    nvrhi::TextureDesc gd;
+    gd.width = w;
+    gd.height = hPx;
+    gd.format = nvrhi::Format::R32_UINT;
+    gd.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    gd.keepInitialState = true;
+    auto giDiffTex = device->createTexture(gd);
+    gd.format = nvrhi::Format::RGBA16_FLOAT;
+    auto giSpecTex = device->createTexture(gd);
+    Require(giDiffTex != nullptr && giSpecTex != nullptr, "create matte Wave3 GI textures");
+
+    nvrhi::BindingSetDesc giDesc;
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, giSpecTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, h.ssdoDummyTex));
+    auto giSet = device->createBindingSet(giDesc, h.giDummyLayout);
+
+    auto cmd = device->createCommandList();
+    cmd->open();
+    PopulateMatteDielectricBands(cmd, ctx.texs, giDiffTex, giSpecTex, w, hPx);
+
+    ShGlobalUniform gu{};
+    gu.renderWidth = static_cast<float>(w);
+    gu.renderHeight = static_cast<float>(hPx);
+    gu.rayLength = 1000.0f;
+    gu.fltEnable[0] = 1.0f;
+    gu.finalGatherParams[0] = 1u; // Wave 3 Final Gather composite
+    gu.ssdoParams[0] = 0.0f;      // Exercise NdotV / EnvBRDF path with SSDO disabled
+    cmd->writeBuffer(ctx.guBuf, &gu, sizeof(gu));
+
+    DispatchAtrousIterations(cmd, h, ctx, giSet);
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "matte dielectric Wave3 atrous dispatch");
+
+    const auto out = ReadFloatTexture(device, ctx.texs[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    const double directMatte = ComputeRectMeanLuminance(out, { w, 8u, 24u, 8u, 24u }, "finite matte Wave3 output");
+    const double darkMatteGi = ComputeRectMeanLuminance(out, { w, 8u, 24u, 40u, 56u }, "finite matte Wave3 output");
+    const double grazing37 = ComputeRectMeanLuminance(out, { w, 8u, 24u, 72u, 88u }, "finite matte Wave3 output");
+    const double grazing39 = ComputeRectMeanLuminance(out, { w, 8u, 24u, 104u, 120u }, "finite matte Wave3 output");
+    const double cliffRatio = grazing39 / std::max(grazing37, 1e-6);
+    Require(directMatte > 0.008 && directMatte < 0.014,
+            "Wave3 matte dielectric r=0.80 retains direct GGX spec (lum=" + std::to_string(directMatte) + ")");
+    Require(darkMatteGi > 0.085 && darkMatteGi < 0.12,
+            "Wave3 dark matte dielectric r=0.80 conserves energy without white veil (lum=" +
+                std::to_string(darkMatteGi) + ")");
+    Require(grazing37 > 0.01 && cliffRatio > 0.85 && cliffRatio < 1.15,
+            "Wave3 grazing r=0.44 vs r=0.46 continuity (ratio=" + std::to_string(cliffRatio) + ")");
+    std::cout << "  GPU Wave3 matte dielectric OK (direct=" << directMatte
+              << " darkGI=" << darkMatteGi << " g44=" << grazing37 << " g46=" << grazing39
+              << " cliffRatio=" << cliffRatio << ")\n";
+}
+
+void PopulateAnalyticMatteDirectBands(
+    nvrhi::ICommandList *cmd,
+    const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs,
+    uint32_t w,
+    uint32_t h,
+    const std::array<float, 4> &roughs,
+    const std::array<float, 4> &demodSpecs)
+{
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        if (texs[e.image] != nullptr) ClearTextureZero(cmd, texs[e.image]);
+    }
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_THROUGHPUT], nvrhi::AllSubresources, nvrhi::Color(1.f, 1.f, 1.f, 0.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_DEPTH_GRAD], nvrhi::AllSubresources, nvrhi::Color(250.f));
+    cmd->clearTextureFloat(texs[FB_IMAGE_INDEX_Q2_FILTERED_SPEC], nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 16.f));
+
+    const size_t count = size_t(w) * h;
+    std::vector<uint16_t> albedoBuf(count * 4u, 0u);
+    std::vector<uint8_t> mrBuf(count * 2u, 0u);
+    std::vector<uint16_t> viewDirBuf(count * 4u, 0u);
+    std::vector<float> depthBuf(count, 3.0f);
+    std::vector<uint32_t> pingSpecBuf(count, 0u);
+
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const uint32_t band = y / 32u;
+        const float rough = roughs[band];
+        const float dSpec = demodSpecs[band];
+        const float scaledSpec = dSpec * 32.0f; // Q2_STORAGE_SCALE_SPEC
+        const uint32_t pSpec = CpuPackRGBE(scaledSpec, scaledSpec, scaledSpec);
+        const float depth = 3.0f + 10.0f * static_cast<float>(band);
+        for (uint32_t x = 0; x < w; x++)
+        {
+            const size_t i = size_t(y) * w + x;
+            albedoBuf[i * 4u + 0u] = FloatToHalf(0.25f);
+            albedoBuf[i * 4u + 1u] = FloatToHalf(0.25f);
+            albedoBuf[i * 4u + 2u] = FloatToHalf(0.25f);
+            mrBuf[i * 2u + 0u] = 0u;
+            mrBuf[i * 2u + 1u] = static_cast<uint8_t>(std::lround(rough * 255.0f));
+            viewDirBuf[i * 4u + 0u] = FloatToHalf(0.0f);
+            viewDirBuf[i * 4u + 2u] = FloatToHalf(-1.0f);
+            viewDirBuf[i * 4u + 3u] = FloatToHalf(3.0f);
+            depthBuf[i] = depth;
+            pingSpecBuf[i] = pSpec;
+        }
+    }
+
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_ALBEDO], 0, 0, albedoBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_METALLIC_ROUGHNESS], 0, 0, mrBuf.data(), w * 2u * sizeof(uint8_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], 0, 0, viewDirBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], 0, 0, depthBuf.data(), w * sizeof(float));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC], 0, 0, pingSpecBuf.data(), w * sizeof(uint32_t));
+    for (const FbEntry &e : kAtrousBindings)
+    {
+        cmd->setTextureState(texs[e.image], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    cmd->commitBarriers();
+}
+
+void EvaluateAnalyticMatteMode(const SynthHarness &h,
+                               const AtrousRunContext &ctx,
+                               const std::array<float, 4> &roughs,
+                               const std::array<float, 4> &demodSpecs,
+                               const AnalyticMatteModeCase &mc)
+{
+    auto cmd = h.device->createCommandList();
+    cmd->open();
+    PopulateAnalyticMatteDirectBands(cmd, ctx.texs, ctx.width, ctx.height, roughs, demodSpecs);
+    ShGlobalUniform gu{};
+    gu.renderWidth = static_cast<float>(ctx.width);
+    gu.renderHeight = static_cast<float>(ctx.height);
+    gu.rayLength = 1000.0f;
+    gu.fltEnable[0] = 1.0f;
+    gu.finalGatherParams[0] = 1u;
+    gu.fixedAlbedo[0] = mc.fixedAlbedo;
+    if (mc.sdr)
+    {
+        gu.sdrLightingParams[0] = 22.0f;
+        gu.sdrLightingParams[1] = 0.25f;
+        gu.sdrLightingParams[2] = 4.0f;
+        gu.sdrLightingParams[3] = 0.0f;
+    }
+    cmd->writeBuffer(ctx.guBuf, &gu, sizeof(gu));
+
+    DispatchAtrousIterations(cmd, h, ctx, h.giDummySet);
+    cmd->close();
+    h.device->executeCommandList(cmd);
+    Require(h.device->waitForIdle(), std::string("analytic matte direct spec dispatch ") + mc.name);
+
+    const auto out = ReadFloatTexture(h.device, ctx.texs[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    std::array<double, 4> bandLums{};
+    for (uint32_t b = 0; b < 4u; b++)
+    {
+        bandLums[b] = ComputeRectMeanLuminance(out, { ctx.width, 8u, 24u, b * 32u + 8u, b * 32u + 24u },
+                                               std::string("finite analytic matte output ") + mc.name);
+        const double expected = std::min(double(demodSpecs[b]) * 0.04, mc.sdr ? 1.0 : 10.0);
+        Require(bandLums[b] > 0.04 && bandLums[b] <= (mc.sdr ? 1.02 : expected * 1.20),
+                std::string("analytic matte energy bounds ") + mc.name + " b=" + std::to_string(b) +
+                    " lum=" + std::to_string(bandLums[b]));
+    }
+    const double glossContrast = bandLums[0] / std::max(bandLums[3], 1e-6);
+    Require(bandLums[0] > bandLums[1] && bandLums[1] > bandLums[2] && bandLums[2] > bandLums[3],
+            std::string("analytic highlight monotonic r0.20>r0.40>r0.60>r0.85 ") + mc.name);
+    Require(glossContrast >= 3.5,
+            std::string("analytic gloss-map contrast r0.20/r0.85 >= 3.5 ") + mc.name +
+                " ratio=" + std::to_string(glossContrast));
+    if (mc.sdr)
+    {
+        Require(bandLums[0] > 0.45 && bandLums[3] < 0.16,
+                std::string("analytic SDR vibrant glossy highlight & low matte floor ") + mc.name +
+                    " r0.20=" + std::to_string(bandLums[0]) + " r0.85=" + std::to_string(bandLums[3]));
+    }
+    std::cout << "  GPU analytic matte (" << mc.name << "): r0.20=" << bandLums[0]
+              << " r0.40=" << bandLums[1] << " r0.60=" << bandLums[2] << " r0.85=" << bandLums[3]
+              << " contrast=" << glossContrast << "\n";
+}
+
+void VerifyAnalyticMatteDirectSpecModes(const SynthHarness &h, const std::filesystem::path &probeDir)
+{
+    constexpr uint32_t w = 64u, hPx = 128u;
+    const std::array<float, 4> roughs = { 0.20f, 0.40f, 0.60f, 0.85f };
+    const Vec3 p{ 0.0f, 0.0f, 0.0f }, n{ 0.0f, 0.0f, 1.0f }, v{ 0.0f, 0.0f, 1.0f };
+    const std::vector<Vec3> panel = { { -1.0f, -1.0f, 2.0f }, { 1.0f, -1.0f, 2.0f }, { 1.0f, 1.0f, 2.0f }, { -1.0f, 1.0f, 2.0f } };
+
+    // Bright area panel (L_e = 24.0) feeds realistic analytic demodulated direct specular.
+    std::array<float, 4> demodSpecs{};
+    for (size_t b = 0; b < 4u; b++)
+    {
+        const float ff = CpuEvalLtcPolygonFormFactor(p, n, v, roughs[b], panel);
+        const float specRadiosity = 24.0f * ff * CpuEvalEnvBrdf(0.04f, roughs[b], 1.0f);
+        demodSpecs[b] = CpuRegularizeDemodSpec(specRadiosity / 0.04f, roughs[b]);
+    }
+    Require(demodSpecs[0] > 7.5f && demodSpecs[0] > demodSpecs[3],
+            "analytic LTC demodulated specular preserves crisp glossy highlight while capping rough tail");
+
+    const AtrousRunContext ctx = CreateAtrousRunContext(h.device, probeDir, w, hPx);
+    const std::array<AnalyticMatteModeCase, 4> cases = {{
+        { "textured-HDR", 0.0f, false },
+        { "textured-SDR", 0.0f, true },
+        { "grey-HDR", 0.5f, false },
+        { "grey-SDR", 0.5f, true },
+    }};
+    for (const AnalyticMatteModeCase &mc : cases)
+    {
+        EvaluateAnalyticMatteMode(h, ctx, roughs, demodSpecs, mc);
+    }
+}
+
+void PopulatePomCavityBuffers(nvrhi::ICommandList *cmd,
+                              const std::array<nvrhi::TextureHandle, ShFramebuffers_Count> &texs,
+                              uint32_t w,
+                              uint32_t hPx)
+{
+    ClearAtrousTargets(cmd, texs);
+
+    const size_t count = size_t(w) * hPx;
+    std::vector<uint16_t> albedoBuf(count * 4u, 0u);
+    std::vector<uint8_t> mrBuf(count * 2u, 0u);
+    std::vector<uint16_t> viewDirBuf(count * 4u, 0u);
+    std::vector<float> depthBuf(count, 3.0f);
+    const uint32_t specRgbe = CpuPackRGBE(10.0f * 32.0f, 10.0f * 32.0f, 10.0f * 32.0f);
+    std::vector<uint32_t> pingSpecBuf(count, specRgbe);
+    for (uint32_t y = 0; y < hPx; y++)
+    {
+        const float cavityOcc = (y >= hPx / 2u) ? 0.50f : 0.0f;
+        for (uint32_t x = 0; x < w; x++)
+        {
+            const size_t i = size_t(y) * w + x;
+            albedoBuf[i * 4u + 0u] = FloatToHalf(0.20f);
+            albedoBuf[i * 4u + 1u] = FloatToHalf(0.20f);
+            albedoBuf[i * 4u + 2u] = FloatToHalf(0.20f);
+            albedoBuf[i * 4u + 3u] = FloatToHalf(cavityOcc);
+            mrBuf[i * 2u + 0u] = 0u;
+            mrBuf[i * 2u + 1u] = static_cast<uint8_t>(std::lround(0.40f * 255.0f));
+            viewDirBuf[i * 4u + 2u] = FloatToHalf(-1.0f);
+            viewDirBuf[i * 4u + 3u] = FloatToHalf(3.0f);
+        }
+    }
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_ALBEDO], 0, 0, albedoBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_METALLIC_ROUGHNESS], 0, 0, mrBuf.data(), w * 2u * sizeof(uint8_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_VIEW_DIRECTION], 0, 0, viewDirBuf.data(), w * 4u * sizeof(uint16_t));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_VIEW_DEPTH], 0, 0, depthBuf.data(), w * sizeof(float));
+    cmd->writeTexture(texs[FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC], 0, 0, pingSpecBuf.data(), w * sizeof(uint32_t));
+    TransitionAtrousTargets(cmd, texs);
+    cmd->commitBarriers();
+}
+
+void VerifyPomCavitySpecularOcclusion(const SynthHarness &h, const std::filesystem::path &probeDir)
+{
+    constexpr uint32_t w = 64u, hPx = 64u;
+    const AtrousRunContext ctx = CreateAtrousRunContext(h.device, probeDir, w, hPx);
+
+    auto cmd = h.device->createCommandList();
+    cmd->open();
+    PopulatePomCavityBuffers(cmd, ctx.texs, w, hPx);
+
+    ShGlobalUniform gu{};
+    gu.renderWidth = static_cast<float>(w);
+    gu.renderHeight = static_cast<float>(hPx);
+    gu.rayLength = 1000.0f;
+    gu.fltEnable[0] = 1.0f;
+    gu.finalGatherParams[0] = 1u;
+    gu.ssdoParams[0] = 0.0f;
+    cmd->writeBuffer(ctx.guBuf, &gu, sizeof(gu));
+
+    DispatchAtrousIterations(cmd, h, ctx, h.giDummySet);
+    cmd->close();
+    h.device->executeCommandList(cmd);
+    Require(h.device->waitForIdle(), "POM cavity specular occlusion dispatch");
+
+    const auto out = ReadFloatTexture(h.device, ctx.texs[FB_IMAGE_INDEX_Q2_COLOR], 4);
+    const double faceLum = ComputeRectMeanLuminance(out, { w, 8u, w - 8u, 4u, 24u }, "finite POM cavity output");
+    const double grooveLum = ComputeRectMeanLuminance(out, { w, 8u, w - 8u, 40u, 60u }, "finite POM cavity output");
+    Require(grooveLum > 0.0 && grooveLum < faceLum * 0.80,
+            "POM height-map cavity occludes specular in grooves (face=" +
+                std::to_string(faceLum) + " groove=" + std::to_string(grooveLum) + ")");
+    std::cout << "  GPU POM cavity specular occlusion OK (face=" << faceLum
+              << " groove=" << grooveLum << " ratio=" << (grooveLum / std::max(faceLum, 1e-6)) << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1897,6 +2865,9 @@ int main(int argc, char **argv)
             VerifyStrafeParallaxAndOcclusion(harness);
             VerifyPrepareFinalAndProbes(harness);
             VerifyHighResAtrousNoRinging(harness, argv[2]);
+            VerifyMatteDielectricWave3Composite(harness, argv[2]);
+            VerifyAnalyticMatteDirectSpecModes(harness, argv[2]);
+            VerifyPomCavitySpecularOcclusion(harness, argv[2]);
             Require(device->waitForIdle(), "final waitForIdle");
         }
         Require(gpu.errors.load() == 0, "zero Vulkan validation errors");

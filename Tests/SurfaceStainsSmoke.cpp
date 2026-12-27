@@ -38,6 +38,7 @@
 #include "RHI/RhiSurfaceStainPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "RHI/NvrhiRequirements.h"
+#include "VertexCollector.h"
 #include "Generated/ShaderCommonC.h"
 
 namespace
@@ -431,10 +432,10 @@ void FillQuadVerts(std::array<ShVertex, 4> &verts, float x0, float x1, float y0,
     for (int i = 0; i < 4; i++)
     {
         verts[size_t(i)] = {};
-        verts[size_t(i)].position[0] = coords[i][0];
-        verts[size_t(i)].position[1] = coords[i][1];
-        verts[size_t(i)].position[2] = coords[i][2];
-        verts[size_t(i)].normal[2] = 1.0f;
+        verts[size_t(i)].posX = coords[i][0];
+        verts[size_t(i)].posY = coords[i][1];
+        verts[size_t(i)].posZ = coords[i][2];
+        verts[size_t(i)].packedNormal = qray::PackOctNormalSnorm16(0.0f, 0.0f, 1.0f);
     }
 }
 
@@ -1885,6 +1886,148 @@ void RunScenario16_PermanentWaterContactWetness(SmokeRunner &r)
             "Clearing medium volumes must restore dry wall albedo immediately");
 }
 
+void VerifyStainPlaceholdersAndIdle(nvrhi::IDevice *dev,
+                                    qray::RhiSurfaceStainPass &stainPass,
+                                    SmokeScene &scene,
+                                    uint32_t &allocCallbackCount)
+{
+    Require(!stainPass.AreFullResourcesAllocated(),
+            "RhiSurfaceStainPass must start with placeholder resources");
+    const nvrhi::ITexture *albedo = stainPass.GetAlbedoTexture();
+    const nvrhi::ITexture *surface = stainPass.GetSurfaceTexture();
+    Require(albedo != nullptr && albedo->getDesc().width == 1u &&
+                albedo->getDesc().arraySize == 1u && albedo->getDesc().mipLevels == 1u,
+            "RhiSurfaceStainPass placeholder albedo must be valid 1x1x1 texture");
+    Require(surface != nullptr && surface->getDesc().width == 1u,
+            "RhiSurfaceStainPass placeholder surface must be valid 1x1x1 texture");
+    const nvrhi::IBuffer *const placeholderBuffers[] = {
+        stainPass.GetCountersBuffer(),
+        stainPass.GetHashTableBuffer(),
+        stainPass.GetGpuEventBuffer(),
+        stainPass.GetWaterWetVolumesBuffer(),
+        stainPass.GetTracedDecalsBuffer(),
+    };
+    for (const nvrhi::IBuffer *buf : placeholderBuffers)
+    {
+        Require(buf != nullptr, "RhiSurfaceStainPass placeholder buffers must be non-null");
+    }
+
+    const ProbeResult fb = RunProbe(dev, scene, 0.5f, 0.5f);
+    Require(std::abs(fb.albedo[0] - 0.5f) < 1e-3f && std::abs(fb.roughness - 0.8f) < 1e-3f,
+            "Fallback stain binding must leave unstained material unchanged");
+    Require(scene.stainBinding.SetResources(
+                stainPass.GetCountersBuffer(), stainPass.GetHashTableBuffer(),
+                stainPass.GetAlbedoTexture(), stainPass.GetSurfaceTexture(), stainPass.GetSampler(),
+                stainPass.GetWaterWetVolumesBuffer(), stainPass.GetTracedDecalsBuffer()),
+            "SetResources on RhiSurfaceStainBinding");
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    qray::RhiSurfaceStainPass::UpdateInputs idle = {};
+    idle.frameIndex = 0u;
+    idle.dt = 0.016f;
+    Require(stainPass.Update(cmd, idle), "Idle RhiSurfaceStainPass::Update");
+    const float upZ[3] = { 0.0f, 0.0f, 1.0f };
+    stainPass.UpdateWaterWetVolumes(cmd, nullptr, 0u, upZ, 0u);
+    stainPass.UpdateTracedDecals(cmd, nullptr, 0u);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+    Require(!stainPass.AreFullResourcesAllocated() && allocCallbackCount == 0u,
+            "Idle updates with zero stains/wet-volumes/decals must stay on placeholders");
+
+    const ProbeResult phProbe = RunProbe(dev, scene, 0.5f, 0.5f);
+    Require(std::abs(phProbe.albedo[0] - 0.5f) < 1e-3f && std::abs(phProbe.roughness - 0.8f) < 1e-3f,
+            "Placeholder stain binding must leave unstained material unchanged");
+}
+
+void RunAllStainScenarios(SmokeRunner &r,
+                          const qray::RhiSurfaceStainPass &stainPass,
+                          const uint32_t &allocCallbackCount)
+{
+    RunScenario1_BloodParticles(r);
+    Require(stainPass.AreFullResourcesAllocated() && allocCallbackCount == 1u &&
+                stainPass.GetAlbedoTexture()->getDesc().width == qray::RhiSurfaceStainPass::TILE_RES &&
+                stainPass.GetAlbedoTexture()->getDesc().arraySize == qray::RhiSurfaceStainPass::MAX_TILES &&
+                stainPass.GetAlbedoTexture()->getDesc().mipLevels == qray::RhiSurfaceStainPass::MIP_COUNT,
+            "First active stain event must lazily allocate full 1024-tile stain pool and fire callback once");
+    RunScenario2_WaterDecay(r);
+    RunScenario3_LavaCooling(r);
+    RunScenario4_Rejection(r);
+    RunScenario5_TileBoundaryMips(r);
+    RunScenario6_ClearAndQuietZeroWork(r);
+    RunScenario7_LruEviction(r);
+    RunScenario8_TranslucentPbrAndSeamDecay(r);
+    RunScenario9_LegacyZeroColorFallback(r);
+    RunScenario10_BinaryRoughnessAndCoalescence(r);
+    RunScenario11_MonotonicDryingAndPooling(r);
+    RunScenario12_MatteWetWithoutReflections(r);
+    RunScenario12_PureRedBloodAndWallLift(r);
+    RunScenario13_SubmergedBloodNoStain(r);
+    RunScenario14_ImpactStainKillAndClear(r);
+    RunScenario15_MovingBrushStains(r);
+    RunScenario16_PermanentWaterContactWetness(r);
+    Require(allocCallbackCount == 1u, "Lazy allocation callback must fire only once");
+}
+
+void VerifyWetVolumeLazyAndTexTableBatch(nvrhi::IDevice *dev,
+                                         const qray::RhiSurfaceStainPass::CreateInfo &sci,
+                                         qray::rhi::RhiTextureTable &texTable)
+{
+    {
+        qray::RhiSurfaceStainPass wetLazy;
+        Require(wetLazy.Create(sci), "wetLazy RhiSurfaceStainPass::Create");
+        uint32_t wetAllocCalls = 0u;
+        wetLazy.SetOnResourcesAllocated([&]() { wetAllocCalls++; });
+        Require(!wetLazy.AreFullResourcesAllocated(), "wetLazy must start on placeholders");
+
+        QrMediumVolume waterVol = {};
+        waterVol.worldFromLocal.matrix[0][0] = 1.0f;
+        waterVol.worldFromLocal.matrix[1][1] = 1.0f;
+        waterVol.worldFromLocal.matrix[2][2] = 1.0f;
+        waterVol.kind = QR_PARTICLE_MEDIUM_WATER;
+        const float upZ[3] = { 0.0f, 0.0f, 1.0f };
+        auto cmd = dev->createCommandList();
+        cmd->open();
+        wetLazy.UpdateWaterWetVolumes(cmd, &waterVol, 1u, upZ, 1u);
+        cmd->close();
+        dev->executeCommandList(cmd);
+        dev->waitForIdle();
+        Require(wetLazy.AreFullResourcesAllocated() && wetAllocCalls == 1u,
+                "UpdateWaterWetVolumes with water volume must lazily allocate full stain resources");
+        wetLazy.ReleaseTargets();
+        Require(!wetLazy.AreFullResourcesAllocated(),
+                "ReleaseTargets must reset fullResourcesAllocated");
+    }
+
+    nvrhi::TextureDesc td;
+    td.dimension = nvrhi::TextureDimension::Texture2D;
+    td.width = 1u;
+    td.height = 1u;
+    td.mipLevels = 1u;
+    td.format = nvrhi::Format::RGBA8_UNORM;
+    td.isShaderResource = true;
+    td.initialState = nvrhi::ResourceStates::ShaderResource;
+    td.keepInitialState = true;
+    nvrhi::TextureHandle t0 = dev->createTexture(td);
+    nvrhi::TextureHandle t1 = dev->createTexture(td);
+    Require(t0 != nullptr && t1 != nullptr, "create dummy textures for batched table test");
+
+    texTable.SetSamplerDesc(0u, nvrhi::SamplerDesc().setAllFilters(true));
+    const VkImage img0 = reinterpret_cast<VkImage>(
+        static_cast<uintptr_t>(t0->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer));
+    const VkImage img1 = reinterpret_cast<VkImage>(
+        static_cast<uintptr_t>(t1->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer));
+    texTable.SetSlot({ .slot = 62u, .image = img0, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                       .width = 1u, .height = 1u, .mipLevels = 1u, .samplerIndex = 0u });
+    texTable.SetSlot({ .slot = 63u, .image = img1, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                       .width = 1u, .height = 1u, .mipLevels = 1u, .samplerIndex = 0u });
+    texTable.FlushPendingWrites();
+    texTable.RebuildSamplers();
+    texTable.ResetSlot(62u, true);
+    texTable.ResetSlot(63u, true);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1927,34 +2070,20 @@ int main(int argc, char **argv)
         sci.pShaderFolderPath = shaderDir.c_str();
         Require(stainPass.Create(sci), "RhiSurfaceStainPass::Create");
 
+        uint32_t allocCallbackCount = 0u;
+        stainPass.SetOnResourcesAllocated([&]() {
+            allocCallbackCount++;
+            Require(scene.stainBinding.SetResources(
+                        stainPass.GetCountersBuffer(), stainPass.GetHashTableBuffer(),
+                        stainPass.GetAlbedoTexture(), stainPass.GetSurfaceTexture(), stainPass.GetSampler(),
+                        stainPass.GetWaterWetVolumesBuffer(), stainPass.GetTracedDecalsBuffer()),
+                    "Rebind RhiSurfaceStainBinding on lazy allocation");
+        });
+
         SmokeRunner r{ dev, &frameCtx, &texTable, &partPass, &stainPass, &scene, 0u };
-
-        const ProbeResult fb = RunProbe(dev, scene, 0.5f, 0.5f);
-        Require(std::abs(fb.albedo[0] - 0.5f) < 1e-3f && std::abs(fb.roughness - 0.8f) < 1e-3f,
-                "Fallback stain binding must leave unstained material unchanged");
-        Require(scene.stainBinding.SetResources(
-                    stainPass.GetCountersBuffer(), stainPass.GetHashTableBuffer(),
-                    stainPass.GetAlbedoTexture(), stainPass.GetSurfaceTexture(), stainPass.GetSampler(),
-                    stainPass.GetWaterWetVolumesBuffer(), stainPass.GetTracedDecalsBuffer()),
-                "SetResources on RhiSurfaceStainBinding");
-
-        RunScenario1_BloodParticles(r);
-        RunScenario2_WaterDecay(r);
-        RunScenario3_LavaCooling(r);
-        RunScenario4_Rejection(r);
-        RunScenario5_TileBoundaryMips(r);
-        RunScenario6_ClearAndQuietZeroWork(r);
-        RunScenario7_LruEviction(r);
-        RunScenario8_TranslucentPbrAndSeamDecay(r);
-        RunScenario9_LegacyZeroColorFallback(r);
-        RunScenario10_BinaryRoughnessAndCoalescence(r);
-        RunScenario11_MonotonicDryingAndPooling(r);
-        RunScenario12_MatteWetWithoutReflections(r);
-        RunScenario12_PureRedBloodAndWallLift(r);
-        RunScenario13_SubmergedBloodNoStain(r);
-        RunScenario14_ImpactStainKillAndClear(r);
-        RunScenario15_MovingBrushStains(r);
-        RunScenario16_PermanentWaterContactWetness(r);
+        VerifyStainPlaceholdersAndIdle(dev, stainPass, scene, allocCallbackCount);
+        RunAllStainScenarios(r, stainPass, allocCallbackCount);
+        VerifyWetVolumeLazyAndTexTableBatch(dev, sci, texTable);
 
         stainPass.ReleaseTargets();
         partPass.ReleaseTargets();

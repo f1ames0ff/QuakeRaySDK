@@ -34,6 +34,18 @@ namespace qray
 
 #define FRAMEBUFFERS_HISTORY_LENGTH 2
 
+struct LegacyAllocRequest
+{
+    bool needLegacyGi = false;
+    bool needGradient = false;
+    bool needGlassBlur = false;
+    bool needTaau = false;
+    bool needReflRefr = false;
+    bool needSss = false;
+    bool needFogVolumes = false;
+    bool needGodRays = false;
+};
+
 class Framebuffers
 {
 public:
@@ -51,8 +63,8 @@ public:
     bool PrepareForSize(ResolutionState resolutionState, bool waitIdle = true);
     bool NeedsPrepareForSize(const ResolutionState &resolutionState) const { return !(currentResolution == resolutionState); }
 
-    bool NeedsLegacyAllocation(bool needLegacyGi, bool needGradient) const;
-    bool EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, bool waitIdle = true);
+    bool NeedsLegacyAllocation(const LegacyAllocRequest &request) const;
+    bool EnsureLegacyAllocated(const LegacyAllocRequest &request, bool waitIdle = true);
     bool IsLazyStubImage(FramebufferImageIndex fbImageIndex) const;
     uint64_t GetAllocatedBytes() const;
 
@@ -76,6 +88,8 @@ public:
     void Unsubscribe(const IFramebuffersDependency *subscriber);
 
 private:
+    uint32_t BuildLegacyAllocatedMask() const;
+    void MarkLegacyGroupsAllocated(uint32_t growMask);
     FramebufferImageIndex FrameIndexToFBIndex(FramebufferImageIndex framebufferImageIndex, uint32_t frameIndex) const;
 
     void CreateImages(ResolutionState resolutionState);
@@ -97,6 +111,12 @@ private:
     bool     effectWipeIsUsed;
     bool     legacyGiAllocated = false;
     bool     gradientAllocated = false;
+    bool     glassBlurAllocated = false;
+    bool     taauAllocated = false;
+    bool     reflRefrAllocated = false;
+    bool     sssAllocated = false;
+    bool     fogVolumesAllocated = false;
+    bool     godRaysAllocated = false;
 
     std::shared_ptr<MemoryAllocator> allocator;
     std::shared_ptr<CommandBufferManager> cmdManager;

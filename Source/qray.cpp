@@ -18,6 +18,7 @@
 #include "VulkanDevice.h"
 #include "GpuContextInternal.h"
 #include "LightBudget.h"
+#include "VisibilityChunkGraph.h"
 #include "QrException.h"
 #include "LightVolume.h"
 #include <qray/gpu_context.h>
@@ -932,5 +933,17 @@ bool qray::GetLightMemoryDiagnostics(QrInstance qrInstance, LightMemoryDiagnosti
     }
 
     it->second->GetLightMemoryDiagnostics(outDiagnostics);
+    return true;
+}
+
+bool qray::GetHybridCullingDiagnostics(void *qrInstance, HybridCullingDiagnostics &outDiagnostics)
+{
+    const auto it = G_DEVICES.find(static_cast<QrInstance>(qrInstance));
+    if (it == G_DEVICES.end() || it->second == nullptr)
+    {
+        return false;
+    }
+
+    it->second->GetHybridCullingDiagnostics(outDiagnostics);
     return true;
 }

@@ -39,7 +39,8 @@ namespace
 
     bool IsDeadFramebufferIndex(uint32_t i)
     {
-        return (i >= 32u && i <= 36u) || (i >= 42u && i <= 58u) || (i >= 66u && i <= 71u) || i == 118u;
+        return (i >= 32u && i <= 36u) || (i >= 42u && i <= 58u) || (i >= 66u && i <= 71u) ||
+               i == 118u || i == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV;
     }
 
     bool IsLegacyGiFramebufferIndex(uint32_t i)
@@ -51,18 +52,194 @@ namespace
                (i >= FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H && i <= FB_IMAGE_INDEX_Q2_ATROUS_PONG_L_F_C_O_C_G);
     }
 
+    enum LazyGroupBits : uint32_t
+    {
+        LAZY_GROUP_LEGACY_GI   = 1u << 0,
+        LAZY_GROUP_GRADIENT    = 1u << 1,
+        LAZY_GROUP_GLASS_BLUR  = 1u << 2,
+        LAZY_GROUP_TAAU        = 1u << 3,
+        LAZY_GROUP_REFL_REFR   = 1u << 4,
+        LAZY_GROUP_SSS         = 1u << 5,
+        LAZY_GROUP_FOG_VOLUMES = 1u << 6,
+        LAZY_GROUP_GOD_RAYS    = 1u << 7,
+    };
+
     bool IsGradientFramebufferIndex(uint32_t i)
     {
         return i == FB_IMAGE_INDEX_ALBEDO_PREV ||
+               i == FB_IMAGE_INDEX_VIEW_DIRECTION_PREV ||
+               i == FB_IMAGE_INDEX_Q2_CLUSTER_PREV ||
+               i == FB_IMAGE_INDEX_Q2_COLOR_H_F_PREV ||
+               i == FB_IMAGE_INDEX_Q2_COLOR_SPEC_PREV ||
+               i == FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV ||
+               i == FB_IMAGE_INDEX_Q2_METALLIC_PREV ||
+               i == FB_IMAGE_INDEX_Q2_RNG_SEED ||
+               i == FB_IMAGE_INDEX_Q2_RNG_SEED_PREV ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS ||
                i == FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR ||
                (i >= FB_IMAGE_INDEX_Q2_GRAD_L_F_PING && i <= FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS_PREV);
     }
 
-    bool ShouldGrowLegacyImage(uint32_t i, bool growGi, bool growGrad)
+    bool IsGlassBlurFramebufferIndex(uint32_t i)
     {
-        return (growGi && IsLegacyGiFramebufferIndex(i)) ||
-               (growGrad && IsGradientFramebufferIndex(i));
+        return i == FB_IMAGE_INDEX_Q2_GLASS_FILTER_PREV ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION_PREV ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_HISTORY ||
+               i == FB_IMAGE_INDEX_Q2_GLASS_HISTORY_PREV;
+    }
+
+    bool IsTaauFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_Q2_TAA_HISTORY ||
+               i == FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV;
+    }
+
+    bool IsReflRefrFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_Q2_BASE_COLOR ||
+               i == FB_IMAGE_INDEX_Q2_METALLIC ||
+               i == FB_IMAGE_INDEX_Q2_BOUNCE_THROUGHPUT ||
+               i == FB_IMAGE_INDEX_Q2_TRANSPARENT ||
+               i == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER;
+    }
+
+    bool IsSssFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_Q2_SUBSURFACE ||
+               i == FB_IMAGE_INDEX_Q2_SSS_DIFFUSE ||
+               i == FB_IMAGE_INDEX_Q2_SSS_TEMP;
+    }
+
+    bool IsFogVolumesFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_ACID_FOG_R_T ||
+               i == FB_IMAGE_INDEX_ACID_FOG ||
+               i == FB_IMAGE_INDEX_Q2_FOG_ACCUM;
+    }
+
+    bool IsGodRaysFramebufferIndex(uint32_t i)
+    {
+        return i == FB_IMAGE_INDEX_GOD_RAYS ||
+               i == FB_IMAGE_INDEX_GOD_RAYS_FILTERED ||
+               i == FB_IMAGE_INDEX_Q2_GOD_RAYS_THROUGHPUT_DIST ||
+               i == FB_IMAGE_INDEX_DEPTH_WORLD_PREV;
+    }
+
+    bool IsAnyLazyOrHistoryFramebufferIndex(uint32_t i)
+    {
+        return IsLegacyGiFramebufferIndex(i) ||
+               IsGradientFramebufferIndex(i) ||
+               IsGlassBlurFramebufferIndex(i) ||
+               IsTaauFramebufferIndex(i) ||
+               IsReflRefrFramebufferIndex(i) ||
+               IsSssFramebufferIndex(i) ||
+               IsFogVolumesFramebufferIndex(i) ||
+               IsGodRaysFramebufferIndex(i);
+    }
+
+    uint32_t GetLazyFramebufferGroupMask(uint32_t i)
+    {
+        uint32_t mask = 0u;
+        if (IsLegacyGiFramebufferIndex(i))   { mask |= LAZY_GROUP_LEGACY_GI; }
+        if (IsGradientFramebufferIndex(i))   { mask |= LAZY_GROUP_GRADIENT; }
+        if (IsGlassBlurFramebufferIndex(i))  { mask |= LAZY_GROUP_GLASS_BLUR; }
+        if (IsTaauFramebufferIndex(i))       { mask |= LAZY_GROUP_TAAU; }
+        if (IsReflRefrFramebufferIndex(i))   { mask |= LAZY_GROUP_REFL_REFR; }
+        if (IsSssFramebufferIndex(i))        { mask |= LAZY_GROUP_SSS; }
+        if (IsFogVolumesFramebufferIndex(i)) { mask |= LAZY_GROUP_FOG_VOLUMES; }
+        if (IsGodRaysFramebufferIndex(i))    { mask |= LAZY_GROUP_GOD_RAYS; }
+        return mask;
+    }
+
+    uint32_t BuildRequestedLegacyMask(const LegacyAllocRequest &req)
+    {
+        uint32_t mask = 0u;
+        if (req.needLegacyGi)   { mask |= LAZY_GROUP_LEGACY_GI; }
+        if (req.needGradient)   { mask |= LAZY_GROUP_GRADIENT; }
+        if (req.needGlassBlur)  { mask |= LAZY_GROUP_GLASS_BLUR; }
+        if (req.needTaau)       { mask |= LAZY_GROUP_TAAU; }
+        if (req.needReflRefr)   { mask |= LAZY_GROUP_REFL_REFR; }
+        if (req.needSss)        { mask |= LAZY_GROUP_SSS; }
+        if (req.needFogVolumes) { mask |= LAZY_GROUP_FOG_VOLUMES; }
+        if (req.needGodRays)    { mask |= LAZY_GROUP_GOD_RAYS; }
+        return mask;
+    }
+
+    bool ShouldGrowLegacyImage(uint32_t i, uint32_t growMask)
+    {
+        return (GetLazyFramebufferGroupMask(i) & growMask) != 0u;
+    }
+
+    bool IsUnswappedGradientPair(FramebufferImageIndex idx)
+    {
+        static constexpr FramebufferImageIndex kIndices[] = {
+            FB_IMAGE_INDEX_ALBEDO,
+            FB_IMAGE_INDEX_ALBEDO_PREV,
+            FB_IMAGE_INDEX_VIEW_DIRECTION,
+            FB_IMAGE_INDEX_VIEW_DIRECTION_PREV,
+            FB_IMAGE_INDEX_Q2_CLUSTER,
+            FB_IMAGE_INDEX_Q2_CLUSTER_PREV,
+            FB_IMAGE_INDEX_Q2_COLOR_H_F,
+            FB_IMAGE_INDEX_Q2_COLOR_H_F_PREV,
+            FB_IMAGE_INDEX_Q2_COLOR_SPEC,
+            FB_IMAGE_INDEX_Q2_COLOR_SPEC_PREV,
+            FB_IMAGE_INDEX_Q2_BASE_COLOR,
+            FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV,
+            FB_IMAGE_INDEX_Q2_METALLIC,
+            FB_IMAGE_INDEX_Q2_METALLIC_PREV,
+            FB_IMAGE_INDEX_Q2_RNG_SEED,
+            FB_IMAGE_INDEX_Q2_RNG_SEED_PREV,
+        };
+        for (FramebufferImageIndex entry : kIndices)
+        {
+            if (idx == entry)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsUnswappedReflRefrPair(FramebufferImageIndex idx)
+    {
+        return idx == FB_IMAGE_INDEX_Q2_BASE_COLOR ||
+               idx == FB_IMAGE_INDEX_Q2_BASE_COLOR_PREV ||
+               idx == FB_IMAGE_INDEX_Q2_METALLIC ||
+               idx == FB_IMAGE_INDEX_Q2_METALLIC_PREV;
+    }
+
+    bool IsUnswappedGlassBlurPair(FramebufferImageIndex idx)
+    {
+        return idx == FB_IMAGE_INDEX_Q2_GLASS_FILTER ||
+               idx == FB_IMAGE_INDEX_Q2_GLASS_FILTER_PREV ||
+               idx == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION ||
+               idx == FB_IMAGE_INDEX_Q2_GLASS_REFLECTION_PREV ||
+               idx == FB_IMAGE_INDEX_Q2_GLASS_HISTORY ||
+               idx == FB_IMAGE_INDEX_Q2_GLASS_HISTORY_PREV;
+    }
+
+    bool IsUnswappedGodRaysPair(FramebufferImageIndex idx)
+    {
+        return idx == FB_IMAGE_INDEX_DEPTH_WORLD ||
+               idx == FB_IMAGE_INDEX_DEPTH_WORLD_PREV;
+    }
+
+    bool IsUnswappedTaauPair(FramebufferImageIndex idx)
+    {
+        return idx == FB_IMAGE_INDEX_Q2_TAA_HISTORY ||
+               idx == FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV;
+    }
+
+    bool IsUnswappedLazyPair(FramebufferImageIndex idx, uint32_t allocatedMask)
+    {
+        uint32_t groupMask = 0u;
+        if (IsUnswappedGradientPair(idx))  { groupMask |= LAZY_GROUP_GRADIENT; }
+        if (IsUnswappedReflRefrPair(idx))  { groupMask |= LAZY_GROUP_REFL_REFR; }
+        if (IsUnswappedGlassBlurPair(idx)) { groupMask |= LAZY_GROUP_GLASS_BLUR; }
+        if (IsUnswappedGodRaysPair(idx))   { groupMask |= LAZY_GROUP_GOD_RAYS; }
+        if (IsUnswappedTaauPair(idx))      { groupMask |= LAZY_GROUP_TAAU; }
+        return (groupMask & ~allocatedMask) != 0u;
     }
 
     void SubmitInitBarriersAndZeroClears(CommandBufferManager *cmdManager,
@@ -120,13 +297,44 @@ namespace
     }
 }
 
+uint32_t Framebuffers::BuildLegacyAllocatedMask() const
+{
+    uint32_t mask = 0u;
+    if (legacyGiAllocated)   { mask |= LAZY_GROUP_LEGACY_GI; }
+    if (gradientAllocated)   { mask |= LAZY_GROUP_GRADIENT; }
+    if (glassBlurAllocated)  { mask |= LAZY_GROUP_GLASS_BLUR; }
+    if (taauAllocated)       { mask |= LAZY_GROUP_TAAU; }
+    if (reflRefrAllocated)   { mask |= LAZY_GROUP_REFL_REFR; }
+    if (sssAllocated)        { mask |= LAZY_GROUP_SSS; }
+    if (fogVolumesAllocated) { mask |= LAZY_GROUP_FOG_VOLUMES; }
+    if (godRaysAllocated)    { mask |= LAZY_GROUP_GOD_RAYS; }
+    return mask;
+}
+
+void Framebuffers::MarkLegacyGroupsAllocated(uint32_t growMask)
+{
+    if ((growMask & LAZY_GROUP_LEGACY_GI) != 0u)   { legacyGiAllocated = true; }
+    if ((growMask & LAZY_GROUP_GRADIENT) != 0u)    { gradientAllocated = true; }
+    if ((growMask & LAZY_GROUP_GLASS_BLUR) != 0u)  { glassBlurAllocated = true; }
+    if ((growMask & LAZY_GROUP_TAAU) != 0u)        { taauAllocated = true; }
+    if ((growMask & LAZY_GROUP_REFL_REFR) != 0u)   { reflRefrAllocated = true; }
+    if ((growMask & LAZY_GROUP_SSS) != 0u)         { sssAllocated = true; }
+    if ((growMask & LAZY_GROUP_FOG_VOLUMES) != 0u) { fogVolumesAllocated = true; }
+    if ((growMask & LAZY_GROUP_GOD_RAYS) != 0u)    { godRaysAllocated = true; }
+}
+
 FramebufferImageIndex Framebuffers::FrameIndexToFBIndex(FramebufferImageIndex framebufferImageIndex, uint32_t frameIndex) const
 {
     assert(frameIndex < FRAMEBUFFERS_HISTORY_LENGTH);
     assert(framebufferImageIndex >= 0 && framebufferImageIndex < ShFramebuffers_Count);
 
-    if (!gradientAllocated &&
-        (framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO || framebufferImageIndex == FB_IMAGE_INDEX_ALBEDO_PREV))
+    if (framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER ||
+        framebufferImageIndex == FB_IMAGE_INDEX_VISIBILITY_BUFFER_PREV)
+    {
+        return framebufferImageIndex;
+    }
+
+    if (IsUnswappedLazyPair(framebufferImageIndex, BuildLegacyAllocatedMask()))
     {
         return framebufferImageIndex;
     }
@@ -196,27 +404,24 @@ VkExtent2D Framebuffers::GetImageExtent(FramebufferImageIndex fbImageIndex, uint
 
 bool Framebuffers::IsLazyStubImage(FramebufferImageIndex fbImageIndex) const
 {
-    const uint32_t idx = static_cast<uint32_t>(fbImageIndex);
-    return (!legacyGiAllocated && IsLegacyGiFramebufferIndex(idx)) ||
-           (!gradientAllocated && IsGradientFramebufferIndex(idx));
+    const uint32_t groupMask = GetLazyFramebufferGroupMask(static_cast<uint32_t>(fbImageIndex));
+    return (groupMask & ~BuildLegacyAllocatedMask()) != 0u;
 }
 
-bool Framebuffers::NeedsLegacyAllocation(bool needLegacyGi, bool needGradient) const
+bool Framebuffers::NeedsLegacyAllocation(const LegacyAllocRequest &request) const
 {
-    return (needLegacyGi && !legacyGiAllocated) || (needGradient && !gradientAllocated);
+    return (BuildRequestedLegacyMask(request) & ~BuildLegacyAllocatedMask()) != 0u;
 }
 
-bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, bool waitIdle)
+bool Framebuffers::EnsureLegacyAllocated(const LegacyAllocRequest &request, bool waitIdle)
 {
-    const bool growGi = needLegacyGi && !legacyGiAllocated;
-    const bool growGrad = needGradient && !gradientAllocated;
-    if (!growGi && !growGrad)
+    const uint32_t growMask = BuildRequestedLegacyMask(request) & ~BuildLegacyAllocatedMask();
+    if (growMask == 0u)
     {
         return false;
     }
+    MarkLegacyGroupsAllocated(growMask);
 
-    legacyGiAllocated = legacyGiAllocated || growGi;
-    gradientAllocated = gradientAllocated || growGrad;
     if (currentResolution.renderWidth == 0 || currentResolution.renderHeight == 0)
     {
         return false;
@@ -233,7 +438,7 @@ bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, b
 
     for (uint32_t i = 0; i < ShFramebuffers_Count; i++)
     {
-        if (ShouldGrowLegacyImage(i, growGi, growGrad))
+        if (ShouldGrowLegacyImage(i, growMask))
         {
             DestroySingleImage(i);
             CreateSingleImage(i, currentResolution, barriers, zeroClearImages);
@@ -332,7 +537,7 @@ void Framebuffers::CreateSingleImage(uint32_t i,
     const VkFormat format = ShFramebuffers_Formats[i];
     const FramebufferImageFlags flags = ShFramebuffers_Flags[i];
     const VkExtent2D extent = GetFramebufSize(resolutionState, fbIndex);
-    const bool isLazyOrHistory = IsLegacyGiFramebufferIndex(i) || IsGradientFramebufferIndex(i);
+    const bool isLazyOrHistory = IsAnyLazyOrHistoryFramebufferIndex(i);
 
     VkImageCreateInfo imageInfo = {};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -359,14 +564,9 @@ void Framebuffers::CreateSingleImage(uint32_t i,
         imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
-    uint32_t sharedQueueFamilies[2] = {};
-    if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) == 0 &&
-        allocator->GetSharedQueueFamilies(sharedQueueFamilies))
-    {
-        imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        imageInfo.queueFamilyIndexCount = 2u;
-        imageInfo.pQueueFamilyIndices = sharedQueueFamilies;
-    }
+    // Async SSDO is disabled, so every framebuffer image uses exclusive queue ownership
+    // to enable full AMD RDNA hardware DCC across all core G-buffer targets.
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     images[i] = allocator->CreateFramebufferImage(&imageInfo, ShFramebuffers_DebugNames[i]);
 

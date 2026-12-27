@@ -27,6 +27,7 @@
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../RayStats.h"
+#include "../ResolutionState.h"
 
 #include <algorithm>
 #include <cstring>
@@ -38,9 +39,13 @@ using namespace qray;
 namespace
 {
 
-// Primary visibility compute shader (Compute + inline RayQuery). Hit/miss shaders are no longer
-// needed since alpha-tested and glass evaluation now runs inline via AlphaTestInline.hlsli.
+// Primary visibility compute shaders (Compute + inline RayQuery).
+// CmPrimary.comp.spv serves as the fallback path (e.g. glassBlur or when vis-buffer is unavailable).
 const char *const RAYGEN_SHADER_FILE_NAME = "CmPrimary.comp.spv";
+const char *const VIS_TRACE_SHADER_FILE_NAME = "CmPrimaryVisTrace.comp.spv";
+const char *const SHADE_FAST_SHADER_FILE_NAME = "CmPrimaryShadeFast.comp.spv";
+const char *const SHADE_COMPLEX_SHADER_FILE_NAME = "CmPrimaryShadeComplex.comp.spv";
+constexpr uint32_t TILE_ARGS_BUFFER_BYTES = 8u * sizeof(uint32_t);
 
 // Shared descriptor-set order transcribed as DESC_SET_* by the compute RT shaders. The order is
 // NOT the raster passes' order and is what the pipeline's bindingLayouts order has to follow,
@@ -107,6 +112,9 @@ constexpr FramebufferImageIndex FRAMEBUFFER_UAV_IMAGES[FRAMEBUFFER_UAV_COUNT] =
     FB_IMAGE_INDEX_Q2_SUBSURFACE,
     FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,            // 131 framebufQ2ParticleLayer (cleared for indirect reflrefr)
 };
+constexpr uint32_t VISIBILITY_BUFFER_UAV_SLOT = 10u;
+static_assert(FRAMEBUFFER_UAV_IMAGES[VISIBILITY_BUFFER_UAV_SLOT] == FB_IMAGE_INDEX_VISIBILITY_BUFFER,
+              "VISIBILITY_BUFFER_UAV_SLOT must match FRAMEBUFFER_UAV_IMAGES");
 
 // Set 3's bindings: vertex data, indices and the geometry-instance buffer `getTriangle` reads.
 // Binding 5 (`geomIndexPrevToCur`) is left out because the raygen's module does not reference it;
@@ -133,9 +141,8 @@ constexpr uint32_t PRIMARY_RAYS_MAX_ALBEDO_LAYERS = 2;
 // can carry stays inside the descriptor array.
 constexpr uint32_t CUBEMAP_TABLE_CAPACITY = 32;
 
-// RtRayStats = uint counts[RAY_STATS_CATEGORY_COUNT] (RaygenCommon.hlsli:602-605), 5 uints, the
-// size of each engine RayStats buffer (RayStats.cpp:59).
-constexpr uint32_t RAY_STATS_BUFFER_SIZE = RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t);
+// RtRayStats = uint counts[RAY_STATS_CATEGORY_COUNT] + uint chunkVisMask[RAY_STATS_CHUNK_VIS_WORDS].
+constexpr uint32_t RAY_STATS_BUFFER_SIZE = RayStats::GetBufferByteSize();
 
 // The flags that make a framebuffer image a size other than the render size. None of the 26 images
 // above carries one today (measured against the generated tables), so the module may wrap them at
@@ -191,6 +198,25 @@ void LogMessage(const RhiRtPrimaryPass::PrintFunction &print, const std::string 
     }
 }
 
+bool EnsurePrimaryTileBuffer(nvrhi::IDevice *pDevice,
+                             const RhiRtPrimaryPass::PrintFunction &print,
+                             nvrhi::BufferHandle &buffer,
+                             const nvrhi::BufferDesc &desc,
+                             const char *pWarning)
+{
+    if (buffer != nullptr)
+    {
+        return true;
+    }
+    buffer = rhi::createBuffer(pDevice, desc, desc.debugName);
+    if (buffer == nullptr)
+    {
+        LogMessage(print, pWarning);
+        return false;
+    }
+    return true;
+}
+
 }
 
 RhiRtPrimaryPass::RhiRtPrimaryPass() = default;
@@ -205,11 +231,16 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
         device->waitForIdle();
     }
 
-    // The compute pipeline is released directly; the host waits for idle before destroying.
-    pipeline = nullptr;
+    DestroyRtResources();
+    DestroyComputeResources();
 
     for (Target &target : targets)
     {
+        target.primaryTilesSet = nullptr;
+        target.tileArgsIndirectBuf = nullptr;
+        target.tileArgsUavBuf = nullptr;
+        target.tileCoordsBuf = nullptr;
+        target.tileCapacity = 0u;
         target.occluderDepthSet = nullptr;
         target.occluderDepthTexture = nullptr;
         target.reflRefrActiveTiles = nullptr;
@@ -230,6 +261,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
             buffer = nullptr;
         }
         std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
+        std::memset(target.imageWidths, 0, sizeof(target.imageWidths));
+        std::memset(target.imageHeights, 0, sizeof(target.imageHeights));
         target.width = 0;
         target.height = 0;
     }
@@ -275,6 +308,7 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
     dummyCubemapTexture = nullptr;
     cubemapTable = nullptr;
     holeSet = nullptr;
+    primaryTilesLayout = nullptr;
     occluderDepthLayout = nullptr;
     rayStatsLayout = nullptr;
     renderCubemapLayout = nullptr;
@@ -288,25 +322,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
     raygenShader = nullptr;
 }
 
-bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
-                             rhi::RhiFrameContext *pFrameContext,
-                             rhi::RhiTextureTable *pTextureTable,
-                             RayStats *pRayStats,
-                             const char *pShaderFolderPath,
-                             PrintFunction pfnPrint)
+bool RhiRtPrimaryPass::ValidateCreateInputs()
 {
-    if (created)
-    {
-        return true;
-    }
-
-    device = pDevice;
-    print = std::move(pfnPrint);
-    shaderFolderPath = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
-    frameContext = pFrameContext;
-    textureTable = pTextureTable;
-    rayStats = pRayStats;
-
     if (device == nullptr)
     {
         LogMessage(print, "Warning: RHI: the primary RT pass needs an RHI device");
@@ -339,29 +356,18 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
-    {
-        return false;
-    }
+    return true;
+}
 
-    // The raygen is the one stage of this pipeline with a specialization constant. The backend's
-    // createShaderSpecialization returns a derived shader that carries the constant into the
-    // pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214) and
-    // keeps the base module alive through its reference.
-    {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
+bool RhiRtPrimaryPass::ArePrimaryLayoutsCreated() const
+{
+    return tlasLayout != nullptr && framebufferLayout != nullptr && uniformLayout != nullptr &&
+           vertexDataLayout != nullptr && cubemapLayout != nullptr && renderCubemapLayout != nullptr &&
+           rayStatsLayout != nullptr;
+}
 
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
-
-        if (specializedRaygenShader == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the primary RT pass raygen (maxAlbedoLayerCount)");
-            return false;
-        }
-    }
-
-    // The twelve layouts, in the engine's RT set order.
+bool RhiRtPrimaryPass::CreateBindingLayouts()
+{
     {
         // Set 0: the top-level AS at raw binding 0.
         nvrhi::BindingLayoutDesc desc;
@@ -372,7 +378,7 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     }
     {
         // Set 1: one UAV item per storage image, at the engine's raw binding of that image
-        // (ShFramebuffers_Bindings, the identity for these 26 indices). A partial layout: a binding
+        // (ShFramebuffers_Bindings, the identity for these 29 indices). A partial layout: a binding
         // the module does not declare needs no descriptor.
         nvrhi::BindingLayoutDesc desc;
         desc.visibility = nvrhi::ShaderType::Compute;
@@ -462,11 +468,43 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         rayStatsLayout = device->createBindingLayout(desc);
     }
 
-    if (tlasLayout == nullptr || framebufferLayout == nullptr || uniformLayout == nullptr ||
-        vertexDataLayout == nullptr || cubemapLayout == nullptr || renderCubemapLayout == nullptr ||
-        rayStatsLayout == nullptr)
+    if (!ArePrimaryLayoutsCreated())
     {
         LogMessage(print, "Warning: RHI: failed to create a primary RT pass binding layout");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
+                             rhi::RhiFrameContext *pFrameContext,
+                             rhi::RhiTextureTable *pTextureTable,
+                             RayStats *pRayStats,
+                             const char *pShaderFolderPath,
+                             PrintFunction pfnPrint)
+{
+    if (created)
+    {
+        return true;
+    }
+
+    device = pDevice;
+    print = std::move(pfnPrint);
+    shaderFolderPath = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
+    frameContext = pFrameContext;
+    textureTable = pTextureTable;
+    rayStats = pRayStats;
+
+    if (!ValidateCreateInputs())
+    {
+        return false;
+    }
+
+    // Defer loading/building the fallback CmPrimary compute pipeline until compute vis-buffer is
+    // unavailable or a frame explicitly requires glassBlur. Shared layouts and bindings are always created.
+    if (!CreateBindingLayouts())
+    {
         return false;
     }
 
@@ -481,11 +519,27 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     }
 
     if (!CreateCubemapPlaceholderResources() || !InitRayStatsResources() ||
-        !CreateOccluderDepthResources() || !CreateRtPipeline())
+        !CreateOccluderDepthResources())
     {
         return false;
     }
 
+    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass surface-stain binding");
+        return false;
+    }
+    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass liquid-wave binding");
+        return false;
+    }
+
+    computePipelinesReady = CreateComputePipelines();
+    if (!computePipelinesReady && !EnsureFallbackRtPipelineCreated())
+    {
+        return false;
+    }
     created = true;
     return true;
 }
@@ -801,28 +855,237 @@ void RhiRtPrimaryPass::SetRenderCubemaps(nvrhi::ITexture *pCubemap,
     renderCubemapSampler = pSampler;
 }
 
-void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
-                             uint32_t frameIndex,
-                             nvrhi::rt::IAccelStruct *pTopLevel,
-                             nvrhi::IBuffer *pUniformBuffer,
-                             const VertexData &vertexData,
-                             const Framebuffers *pFramebuffers,
-                             uint32_t width,
-                             uint32_t height)
+bool RhiRtPrimaryPass::GatherFramebufferImages(FramebufferImageBatch &outBatch,
+                                               uint32_t frameIndex,
+                                               const Framebuffers *pFramebuffers,
+                                               uint32_t width,
+                                               uint32_t height)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    const ResolutionState resolutionState = { width, height, width, height };
+    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    {
+        const FramebufferImageIndex index = FRAMEBUFFER_UAV_IMAGES[i];
+        const bool isLazyStub = pFramebuffers->IsLazyStubImage(index);
+
+        if (!isLazyStub && (ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0)
+        {
+            if (!warnedUnexpectedSize)
+            {
+                warnedUnexpectedSize = true;
+                LogMessage(print, std::string("Warning: RHI: the primary RT pass writes \"") +
+                                      ShFramebuffers_DebugNames[index] +
+                                      "\", which is not render-sized; the trace is skipped");
+            }
+            return false;
+        }
+
+        const auto [image, view, format, extent] =
+            pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
+
+        outBatch.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        outBatch.views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        outBatch.formats[i] = format;
+        outBatch.extents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
+
+        if (outBatch.handles[i] == 0)
+        {
+            if (!warnedMissingFramebuffers)
+            {
+                warnedMissingFramebuffers = true;
+                LogMessage(print, "Warning: RHI: the primary RT pass got no framebuffer image, the trace is skipped");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiRtPrimaryPass::WrapFramebufferImages(Target &target,
+                                             uint32_t frameIndex,
+                                             const FramebufferImageBatch &batch,
+                                             uint32_t width,
+                                             uint32_t height)
+{
+    bool framebuffersChanged = target.width != width || target.height != height;
+    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    {
+        framebuffersChanged = framebuffersChanged ||
+                              target.imageHandles[i] != batch.handles[i] ||
+                              target.imageWidths[i] != batch.extents[i].width ||
+                              target.imageHeights[i] != batch.extents[i].height;
+    }
+
+    if (!framebuffersChanged)
+    {
+        return true;
+    }
+
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtPrimaryPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_UAV_IMAGES[i]] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
+            device, batch.handles[i], batch.views[i], batch.formats[i],
+            batch.extents[i].width, batch.extents[i].height, debugName);
+
+        if (target.framebufferTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a primary RT pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
+        }
+        target.imageWidths[i] = batch.extents[i].width;
+        target.imageHeights[i] = batch.extents[i].height;
+    }
+
+    std::memcpy(target.imageHandles, batch.handles, sizeof(target.imageHandles));
+    target.width = width;
+    target.height = height;
+    return true;
+}
+
+bool RhiRtPrimaryPass::PrepareFramebuffers(Target &target, uint32_t frameIndex,
+                                           const Framebuffers *pFramebuffers,
+                                           uint32_t width, uint32_t height, nvrhi::ICommandList *pCommandList)
+{
+    FramebufferImageBatch batch;
+    if (!GatherFramebufferImages(batch, frameIndex, pFramebuffers, width, height) ||
+        !WrapFramebufferImages(target, frameIndex, batch, width, height))
+    {
+        return false;
+    }
+
+    return EnsureFramebufferSet(target) && EnsureOccluderDepthTarget(target, frameIndex, width, height, pCommandList);
+}
+
+void RhiRtPrimaryPass::RecordComputeVisBuf(nvrhi::ICommandList *pCommandList,
+                                           uint32_t frameIndex,
+                                           Target &target,
+                                           uint32_t width,
+                                           uint32_t height)
+{
+    const uint32_t tilesX = (width + 7u) / 8u;
+    const uint32_t tilesY = (height + 7u) / 8u;
+    const uint32_t maxTiles = tilesX * tilesY;
+    if (!EnsurePrimaryTileResources(target, frameIndex, maxTiles))
     {
         return;
     }
 
-    ResetReflRefrIndirectArgs(pCommandList, targets[frameIndex]);
+    const uint32_t initialArgs[8] = { 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u };
+    rhi::writeBuffer(pCommandList, target.tileArgsUavBuf, initialArgs, sizeof(initialArgs));
+    pCommandList->setBufferState(target.tileArgsUavBuf, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setBufferState(target.tileCoordsBuf, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
 
-    if (width == 0 || height == 0)
+    auto bindSets = [&](nvrhi::ComputeState &state)
+    {
+        state.addBindingSet(target.tlasSet);                                 // 0
+        state.addBindingSet(target.framebufferSet);                          // 1
+        state.addBindingSet(target.uniformSet);                              // 2
+        state.addBindingSet(target.vertexDataSet);                           // 3
+        state.addBindingSet(textureTable->GetTable());                       // 4
+        state.addBindingSet(holeSet);                                        // 5
+        state.addBindingSet(holeSet);                                        // 6
+        state.addBindingSet(cubemapTable);                                   // 7
+        state.addBindingSet(renderCubemapSet);                               // 8
+        state.addBindingSet(target.primaryTilesSet);                         // 9
+        state.addBindingSet(holeSet);                                        // 10
+        state.addBindingSet(GetRayStatsSet(frameIndex));                     // 11
+        state.addBindingSet(surfaceStainBinding.GetSet());                   // 12
+        state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas));// 13
+        state.addBindingSet(GetOccluderDepthSet(frameIndex));                // 14
+    };
+
+    {
+        nvrhi::ComputeState visState;
+        visState.pipeline = visTracePipeline;
+        bindSets(visState);
+        pCommandList->setComputeState(visState);
+        pCommandList->dispatch(tilesX, tilesY, 1u);
+    }
+
+    pCommandList->setBufferState(target.tileArgsUavBuf, nvrhi::ResourceStates::CopySource);
+    pCommandList->setBufferState(target.tileCoordsBuf, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(
+        target.framebufferTextures[VISIBILITY_BUFFER_UAV_SLOT],
+        nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(
+        target.occluderDepthTexture,
+        nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    pCommandList->copyBuffer(target.tileArgsIndirectBuf, 0u, target.tileArgsUavBuf, 0u, TILE_ARGS_BUFFER_BYTES);
+
+    pCommandList->setBufferState(target.tileArgsUavBuf, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setBufferState(target.tileArgsIndirectBuf, nvrhi::ResourceStates::IndirectArgument);
+    pCommandList->commitBarriers();
+
+    {
+        nvrhi::ComputeState fastState;
+        fastState.pipeline = shadeFastPipeline;
+        fastState.setIndirectParams(target.tileArgsIndirectBuf);
+        bindSets(fastState);
+        pCommandList->setComputeState(fastState);
+        pCommandList->dispatchIndirect(0u);
+    }
+    {
+        nvrhi::ComputeState complexState;
+        complexState.pipeline = shadeComplexPipeline;
+        complexState.setIndirectParams(target.tileArgsIndirectBuf);
+        bindSets(complexState);
+        pCommandList->setComputeState(complexState);
+        pCommandList->dispatchIndirect(16u);
+    }
+}
+
+void RhiRtPrimaryPass::RecordFallbackRt(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        Target &target,
+                                        uint32_t width,
+                                        uint32_t height)
+{
+    nvrhi::ComputeState state;
+    state.pipeline = pipeline;
+    state.addBindingSet(target.tlasSet);                                 // 0
+    state.addBindingSet(target.framebufferSet);                          // 1
+    state.addBindingSet(target.uniformSet);                              // 2
+    state.addBindingSet(target.vertexDataSet);                           // 3
+    state.addBindingSet(textureTable->GetTable());                       // 4
+    state.addBindingSet(holeSet);                                        // 5
+    state.addBindingSet(holeSet);                                        // 6
+    state.addBindingSet(cubemapTable);                                   // 7
+    state.addBindingSet(renderCubemapSet);                               // 8
+    state.addBindingSet(holeSet);                                        // 9
+    state.addBindingSet(holeSet);                                        // 10
+    state.addBindingSet(GetRayStatsSet(frameIndex));                     // 11
+    state.addBindingSet(surfaceStainBinding.GetSet());                   // 12
+    state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas));// 13
+    state.addBindingSet(GetOccluderDepthSet(frameIndex));                // 14
+
+    pCommandList->setComputeState(state);
+    pCommandList->dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+}
+
+void RhiRtPrimaryPass::Render(const RenderParams &params)
+{
+    if (!created || params.pCommandList == nullptr || params.frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
-    if (pTopLevel == nullptr)
+    ResetReflRefrIndirectArgs(params.pCommandList, targets[params.frameIndex]);
+
+    if (params.width == 0 || params.height == 0)
+    {
+        return;
+    }
+
+    if (params.pTopLevel == nullptr)
     {
         if (!warnedMissingTopLevel)
         {
@@ -832,7 +1095,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pFramebuffers == nullptr)
+    if (params.pFramebuffers == nullptr)
     {
         if (!warnedMissingFramebuffers)
         {
@@ -842,7 +1105,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pUniformBuffer == nullptr)
+    if (params.pUniformBuffer == nullptr)
     {
         if (!warnedMissingUniform)
         {
@@ -852,7 +1115,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (!vertexData.IsComplete())
+    if (!params.vertexData.IsComplete())
     {
         if (!warnedMissingVertexData)
         {
@@ -862,158 +1125,45 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    Target &target = targets[frameIndex];
-
-    // The 26 storage images of this slot. `GetImageHandles` resolves the engine's ping-pong swap
-    // (Framebuffers.cpp:33-53), so the handle of a `_Prev`-paired variable is the slot's current
-    // image, which is the one the engine's own per-slot descriptor set binds to the variable's
-    // fixed raw binding - the shader never sees the swap.
-    uint64_t imageHandles[FRAMEBUFFER_UAV_COUNT] = {};
-    uint64_t imageViews[FRAMEBUFFER_UAV_COUNT] = {};
-    VkFormat imageFormats[FRAMEBUFFER_UAV_COUNT] = {};
-
-    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
-    {
-        const FramebufferImageIndex index = FRAMEBUFFER_UAV_IMAGES[i];
-
-        if ((ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0)
-        {
-            if (!warnedUnexpectedSize)
-            {
-                warnedUnexpectedSize = true;
-                LogMessage(print, std::string("Warning: RHI: the primary RT pass writes \"") +
-                                      ShFramebuffers_DebugNames[index] +
-                                      "\", which is not render-sized; the trace is skipped");
-            }
-            return;
-        }
-
-        const auto [image, view, format] = pFramebuffers->GetImageHandles(index, frameIndex);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the primary RT pass got no framebuffer image, the trace is skipped");
-            }
-            return;
-        }
-    }
-
-    bool framebuffersChanged = target.width != width || target.height != height;
-    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
-    }
-
-    if (framebuffersChanged)
-    {
-        // The engine re-created its framebuffers (a resize or an image-format change): the wraps
-        // and the set over them are retired and rebuilt. Retiring first is safe even if the rebuild
-        // below fails - the next frame retries, and the trace is skipped until it succeeds.
-        ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
-        {
-            const std::string debugName = std::string("RhiRtPrimaryPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_UAV_IMAGES[i]] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i], width, height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a primary RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
-    }
-
-    if (!EnsureFramebufferSet(target) || !EnsureOccluderDepthTarget(target, frameIndex, width, height, pCommandList))
+    Target &target = targets[params.frameIndex];
+    if (!PrepareFramebuffers(target, params.frameIndex, params.pFramebuffers, params.width, params.height, params.pCommandList) ||
+        !PrepareTlasSet(target, params.pTopLevel) ||
+        !PrepareUniformSet(target, params.pUniformBuffer) ||
+        !PrepareVertexDataSet(target, params.vertexData))
     {
         return;
     }
 
-    // The per-slot sets 0, 2 and 3. Their keys are the pointers the host passes, so a re-created AS
-    // or a re-created vertex-data buffer is picked up without a second Create.
-    if (!PrepareTlasSet(target, pTopLevel) ||
-        !PrepareUniformSet(target, pUniformBuffer) ||
-        !PrepareVertexDataSet(target, vertexData))
-    {
-        return;
-    }
+    PrepareRayStatsSet(params.frameIndex);
 
-    // Set 11's refresh for this slot. The wrap and the set were made in Create for every slot; this
-    // is the defensive re-check that picks up a re-created engine RayStats buffer. A failure is not
-    // fatal - GetRayStatsSet serves the stand-in fallback and the trace stays alive.
-    PrepareRayStatsSet(frameIndex);
-
-    // The image state contract, spelled out on Render in the header: the engine leaves every
-    // framebuffer image in VK_IMAGE_LAYOUT_GENERAL - NVRHI's UnorderedAccess - and this native
-    // wrap keeps no state between command lists (RhiTextureSource.h), so every list announces that
-    // state for all 26 images before the first use. The Texture_UAV bindings require the same
-    // state, so the announcement turns the automatic barrier into a same-layout UAV barrier and the
-    // images stay in the layout the engine knows.
     for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
     {
-        pCommandList->beginTrackingTextureState(
+        params.pCommandList->beginTrackingTextureState(
             target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
 
-    // The shared table's slots wrapped since the last frame need their first-use state declared in
-    // the list that samples them (RhiTextureTable.h); the host's frame skeleton does this too, and
-    // a repeated call is a no-op.
-    textureTable->TrackPendingTextures(pCommandList);
+    textureTable->TrackPendingTextures(params.pCommandList);
 
-    // Set 8 over the coordinator's render cubemap, or over the placeholder pair until
-    // SetRenderCubemap delivered the real one; a changed key rebuilds the set through the retire
-    // queue.
     if (!PrepareRenderCubemapSet())
     {
         return;
     }
 
-    // The fifteen sets, in the layout order the pipeline was built with; the pinned backend's legacy
-    // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 5, 6, 9
-    // and 10 are the same empty set: the shaders declare nothing there, but the automatic-barrier
-    // pass dereferences every entry, so a real empty set has to fill each position.
-    surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
-    liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
+    surfaceStainBinding.EnsureFallbackInitialized(params.pCommandList);
+    liquidWaveBinding.EnsureFallbackInitialized(params.pCommandList);
 
-    nvrhi::ComputeState state;
-    state.pipeline = pipeline;
-    state.addBindingSet(target.tlasSet);          // 0
-    state.addBindingSet(target.framebufferSet);   // 1
-    state.addBindingSet(target.uniformSet);       // 2
-    state.addBindingSet(target.vertexDataSet);    // 3
-    state.addBindingSet(textureTable->GetTable()); // 4
-    state.addBindingSet(holeSet);                 // 5
-    state.addBindingSet(holeSet);                 // 6
-    state.addBindingSet(cubemapTable);            // 7
-    state.addBindingSet(renderCubemapSet);        // 8
-    state.addBindingSet(holeSet);                 // 9
-    state.addBindingSet(holeSet);                 // 10
-    state.addBindingSet(GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(surfaceStainBinding.GetSet()); // 12
-    state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
-    state.addBindingSet(GetOccluderDepthSet(frameIndex)); // 14
-
-    pCommandList->setComputeState(state);
-
-    const uint32_t groupsX = (width + 7u) / 8u;
-    const uint32_t groupsY = (height + 7u) / 8u;
-    pCommandList->dispatch(groupsX, groupsY, 1u);
+    const bool useComputeVisBuf =
+        !params.glassBlurEnabled &&
+        computePipelinesReady &&
+        device->queryFeatureSupport(nvrhi::Feature::RayQuery);
+    if (useComputeVisBuf)
+    {
+        RecordComputeVisBuf(params.pCommandList, params.frameIndex, target, params.width, params.height);
+    }
+    else if (EnsureFallbackRtPipelineCreated())
+    {
+        RecordFallbackRt(params.pCommandList, params.frameIndex, target, params.width, params.height);
+    }
 }
 
 void RhiRtPrimaryPass::ReleaseTargets()
@@ -1054,8 +1204,112 @@ void RhiRtPrimaryPass::ReleaseFramebufferTarget(Target &target)
     }
 
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
+    std::memset(target.imageWidths, 0, sizeof(target.imageWidths));
+    std::memset(target.imageHeights, 0, sizeof(target.imageHeights));
     target.width = 0;
     target.height = 0;
+}
+
+void RhiRtPrimaryPass::ReleasePrimaryTileTarget(Target &target)
+{
+    if (frameContext != nullptr)
+    {
+        if (target.primaryTilesSet != nullptr)
+        {
+            frameContext->Retire(target.primaryTilesSet);
+        }
+        if (target.tileCoordsBuf != nullptr)
+        {
+            frameContext->Retire(target.tileCoordsBuf);
+        }
+    }
+
+    target.primaryTilesSet = nullptr;
+    target.tileCoordsBuf = nullptr;
+    target.tileCapacity = 0u;
+}
+
+bool RhiRtPrimaryPass::ArePrimaryTileResourcesReady(const Target &target, uint32_t maxTiles) const
+{
+    return target.tileCoordsBuf != nullptr && target.tileCapacity >= maxTiles &&
+           target.tileArgsUavBuf != nullptr && target.tileArgsIndirectBuf != nullptr &&
+           target.primaryTilesSet != nullptr;
+}
+
+bool RhiRtPrimaryPass::EnsurePrimaryTileBuffers(Target &target, uint32_t frameIndex, uint32_t maxTiles)
+{
+    if (target.tileCoordsBuf == nullptr)
+    {
+        nvrhi::BufferDesc coordsDesc;
+        coordsDesc.byteSize = static_cast<uint64_t>(maxTiles) * 2u * sizeof(uint32_t);
+        coordsDesc.structStride = sizeof(uint32_t);
+        coordsDesc.canHaveUAVs = true;
+        coordsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        coordsDesc.keepInitialState = true;
+        coordsDesc.debugName = "RhiRtPrimaryPass_TileCoords frame " + std::to_string(frameIndex);
+        if (!EnsurePrimaryTileBuffer(device, print, target.tileCoordsBuf, coordsDesc,
+                                     "Warning: RHI: failed to create the primary tile coords buffer"))
+        {
+            return false;
+        }
+        target.tileCapacity = maxTiles;
+    }
+
+    nvrhi::BufferDesc argsDesc;
+    argsDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
+    argsDesc.structStride = sizeof(uint32_t);
+    argsDesc.canHaveUAVs = true;
+    argsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    argsDesc.keepInitialState = true;
+    argsDesc.debugName = "RhiRtPrimaryPass_TileArgsUav frame " + std::to_string(frameIndex);
+    if (!EnsurePrimaryTileBuffer(device, print, target.tileArgsUavBuf, argsDesc,
+                                 "Warning: RHI: failed to create the primary tile args UAV buffer"))
+    {
+        return false;
+    }
+
+    nvrhi::BufferDesc indDesc;
+    indDesc.byteSize = TILE_ARGS_BUFFER_BYTES;
+    indDesc.structStride = sizeof(uint32_t);
+    indDesc.isDrawIndirectArgs = true;
+    indDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
+    indDesc.keepInitialState = true;
+    indDesc.debugName = "RhiRtPrimaryPass_TileArgsIndirect frame " + std::to_string(frameIndex);
+    return EnsurePrimaryTileBuffer(device, print, target.tileArgsIndirectBuf, indDesc,
+                                   "Warning: RHI: failed to create the primary tile indirect args buffer");
+}
+
+bool RhiRtPrimaryPass::EnsurePrimaryTileResources(Target &target, uint32_t frameIndex, uint32_t maxTiles)
+{
+    if (ArePrimaryTileResourcesReady(target, maxTiles))
+    {
+        return true;
+    }
+
+    if (target.tileCoordsBuf != nullptr && target.tileCapacity < maxTiles)
+    {
+        ReleasePrimaryTileTarget(target);
+    }
+
+    if (!EnsurePrimaryTileBuffers(target, frameIndex, maxTiles))
+    {
+        return false;
+    }
+
+    if (target.primaryTilesSet == nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0u, target.tileCoordsBuf));
+        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1u, target.tileArgsUavBuf));
+        target.primaryTilesSet = device->createBindingSet(setDesc, primaryTilesLayout);
+        if (target.primaryTilesSet == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary tiles binding set");
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void RhiRtPrimaryPass::ReleaseOccluderDepthTarget(Target &target)
@@ -1522,19 +1776,144 @@ bool RhiRtPrimaryPass::PrepareAsyncRayStatsSet(uint32_t frameIndex) const
                                asyncRayStatsHandles, asyncRayStatsWraps, asyncRayStatsSets);
 }
 
-bool RhiRtPrimaryPass::CreateRtPipeline()
+void RhiRtPrimaryPass::DestroyComputeResources()
 {
-    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
+    shadeComplexPipeline = nullptr;
+    shadeFastPipeline = nullptr;
+    visTracePipeline = nullptr;
+    primaryTilesLayout = nullptr;
+    specializedShadeComplexShader = nullptr;
+    shadeComplexShader = nullptr;
+    shadeFastShader = nullptr;
+    visTraceShader = nullptr;
+    computePipelinesReady = false;
+}
+
+void RhiRtPrimaryPass::DestroyRtResources()
+{
+    pipeline = nullptr;
+    specializedRaygenShader = nullptr;
+    raygenShader = nullptr;
+}
+
+bool RhiRtPrimaryPass::CreateComputePipelines()
+{
+    if (!device->queryFeatureSupport(nvrhi::Feature::RayQuery))
     {
-        LogMessage(print, "Warning: RHI: failed to create the primary RT pass surface-stain binding");
-        return false;
-    }
-    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
-    {
-        LogMessage(print, "Warning: RHI: failed to create the primary RT pass liquid-wave binding");
         return false;
     }
 
+    if (!LoadShader(VIS_TRACE_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, visTraceShader) ||
+        !LoadShader(SHADE_FAST_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, shadeFastShader) ||
+        !LoadShader(SHADE_COMPLEX_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, shadeComplexShader))
+    {
+        DestroyComputeResources();
+        return false;
+    }
+
+    const nvrhi::ShaderSpecialization specialization =
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
+    specializedShadeComplexShader =
+        device->createShaderSpecialization(shadeComplexShader.Get(), &specialization, 1);
+    if (specializedShadeComplexShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize CmPrimaryShadeComplex (maxAlbedoLayerCount)");
+        DestroyComputeResources();
+        return false;
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1u));
+        primaryTilesLayout = device->createBindingLayout(desc);
+        if (primaryTilesLayout == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary tiles binding layout");
+            DestroyComputeResources();
+            return false;
+        }
+    }
+
+    auto makePipeline = [&](const nvrhi::ShaderHandle &shader) -> nvrhi::ComputePipelineHandle
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.setComputeShader(shader);
+        desc.addBindingLayout(tlasLayout);                      // 0
+        desc.addBindingLayout(framebufferLayout);               // 1
+        desc.addBindingLayout(uniformLayout);                   // 2
+        desc.addBindingLayout(vertexDataLayout);                // 3
+        desc.addBindingLayout(textureTable->GetLayout());       // 4
+        desc.addBindingLayout(holeLayout);                      // 5
+        desc.addBindingLayout(holeLayout);                      // 6
+        desc.addBindingLayout(cubemapLayout);                   // 7
+        desc.addBindingLayout(renderCubemapLayout);             // 8
+        desc.addBindingLayout(primaryTilesLayout);              // 9
+        desc.addBindingLayout(holeLayout);                      // 10
+        desc.addBindingLayout(rayStatsLayout);                  // 11
+        desc.addBindingLayout(surfaceStainBinding.GetLayout()); // 12
+        desc.addBindingLayout(liquidWaveBinding.GetLayout());   // 13
+        desc.addBindingLayout(occluderDepthLayout);             // 14
+        return device->createComputePipeline(desc);
+    };
+
+    visTracePipeline = makePipeline(visTraceShader);
+    shadeFastPipeline = makePipeline(shadeFastShader);
+    shadeComplexPipeline = makePipeline(specializedShadeComplexShader);
+    if (visTracePipeline == nullptr || shadeFastPipeline == nullptr || shadeComplexPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create primary visibility-buffer compute pipelines");
+        DestroyComputeResources();
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtPrimaryPass::EnsureFallbackRtPipelineCreated()
+{
+    if (pipeline != nullptr)
+    {
+        return true;
+    }
+
+    if (warnedFallbackRtFailed)
+    {
+        return false;
+    }
+
+    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
+    {
+        DestroyRtResources();
+        warnedFallbackRtFailed = true;
+        return false;
+    }
+
+    const nvrhi::ShaderSpecialization specialization =
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
+    specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
+    if (specializedRaygenShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize CmPrimary (maxAlbedoLayerCount)");
+        DestroyRtResources();
+        warnedFallbackRtFailed = true;
+        return false;
+    }
+
+    if (!CreateRtPipeline())
+    {
+        DestroyRtResources();
+        warnedFallbackRtFailed = true;
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtPrimaryPass::CreateRtPipeline()
+{
     nvrhi::ComputePipelineDesc desc;
     desc.CS = specializedRaygenShader;
     desc.bindingLayouts.push_back(tlasLayout);                      // 0

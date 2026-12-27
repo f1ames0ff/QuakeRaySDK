@@ -56,7 +56,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint linear_idx : SV_Gro
         const uint left_bin = (uint)histogram_bin;
         const uint right_bin = left_bin + 1;
 
-        const float weight = clamp(1.0 - length((float2)ipos / (float2)screenSize - (float2)0.5) * 1.5, 0.01, 1.0);
+        float weight = clamp(1.0 - length((float2)ipos / (float2)screenSize - (float2)0.5) * 1.5, 0.01, 1.0);
+        if (globalUniform.luminanceWhitePoint > 0.0)
+        {
+            const float highlightKnee = max(globalUniform.luminanceWhitePoint * 0.25, 1.0);
+            if (lum > highlightKnee)
+            {
+                weight /= (1.0 + (lum - highlightKnee) * 0.35);
+            }
+        }
 
         const float right_weight_F = frac(histogram_bin) * weight;
         const float left_weight_F = weight - right_weight_F;

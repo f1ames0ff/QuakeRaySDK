@@ -6343,35 +6343,91 @@ struct SurfaceCardAggregate
     bool anyRenderEnabled = false;
     bool anyDtalEnabled = false;
     bool anyModified = false;
+    EditorSurfaceGenerateMode generateMode = EditorSurfaceGenerateMode::Dtal;
+    float dlightRadius = kEditorDefaultSurfaceDlightRadiusUnits;
 };
+
+float SurfaceRefDlightRadius(const EditorSceneRuntime &runtime, const SelectedSurfaceRef &r)
+{
+    if (r.granularity == EditorSurfaceTargetGranularity::Island && r.islandIndex >= 0 &&
+        size_t(r.islandIndex) < runtime.scene.surfaceIslands.size())
+    {
+        const EditorSurfaceIsland &island = runtime.scene.surfaceIslands[size_t(r.islandIndex)];
+        for (const uint32_t faceIdx : island.faceIndices)
+        {
+            if (runtime.IsFaceDlightEnabled(island.surfaceIndex, faceIdx))
+            {
+                return runtime.FaceDlightMergeRadius(island.surfaceIndex, faceIdx);
+            }
+        }
+        if (!island.faceIndices.empty())
+        {
+            return runtime.FaceDlightMergeRadius(island.surfaceIndex, island.faceIndices.front());
+        }
+        return kEditorDefaultSurfaceDlightRadiusUnits;
+    }
+    return runtime.FaceDlightMergeRadius(size_t(r.surfaceIndex), size_t(r.faceIndex));
+}
+
+bool HasModifiedSurfaceOverride(const EditorSurfaceLevelState &state, const SelectedSurfaceRef &r)
+{
+    for (const EditorSurfaceOverride &ov : state.overrides)
+    {
+        if (ov.key == r.key && ov.granularity == r.granularity && !ov.IsIdentity())
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 SurfaceCardAggregate AggregateSelectedSurfaceState(const EditorSceneRuntime &runtime,
                                                    const std::vector<SelectedSurfaceRef> &refs)
 {
     SurfaceCardAggregate agg;
+    bool anyDlight = false;
+    bool anyDtal = false;
+    bool hasDlightRadius = false;
+    bool hasFallbackRadius = false;
     for (const SelectedSurfaceRef &r : refs)
     {
-        const bool rend = (r.granularity == EditorSurfaceTargetGranularity::Island &&
-                           r.islandIndex >= 0)
-                              ? runtime.IsIslandRenderEnabled(size_t(r.islandIndex))
-                              : runtime.IsFaceRenderEnabled(size_t(r.surfaceIndex),
-                                                            size_t(r.faceIndex));
-        const bool dtal = (r.granularity == EditorSurfaceTargetGranularity::Island &&
-                           r.islandIndex >= 0)
-                              ? runtime.IsIslandDtalEnabled(size_t(r.islandIndex))
-                              : runtime.IsFaceDtalEnabled(size_t(r.surfaceIndex),
-                                                          size_t(r.faceIndex));
+        const bool isIsland =
+            r.granularity == EditorSurfaceTargetGranularity::Island && r.islandIndex >= 0;
+        const bool rend =
+            isIsland ? runtime.IsIslandRenderEnabled(size_t(r.islandIndex))
+                     : runtime.IsFaceRenderEnabled(size_t(r.surfaceIndex), size_t(r.faceIndex));
+        const bool dtal =
+            isIsland ? runtime.IsIslandDtalEnabled(size_t(r.islandIndex))
+                     : runtime.IsFaceDtalEnabled(size_t(r.surfaceIndex), size_t(r.faceIndex));
+        const EditorSurfaceGenerateMode mode =
+            isIsland ? runtime.IslandGenerateMode(size_t(r.islandIndex))
+                     : runtime.FaceGenerateMode(size_t(r.surfaceIndex), size_t(r.faceIndex));
+        const float radius = SurfaceRefDlightRadius(runtime, r);
         agg.anyRenderEnabled |= rend;
         agg.anyDtalEnabled |= dtal;
-        for (const EditorSurfaceOverride &ov : runtime.surfaceState.overrides)
+        if (mode == EditorSurfaceGenerateMode::Dlight)
         {
-            if (ov.key == r.key && ov.granularity == r.granularity && !ov.IsIdentity())
+            anyDlight = true;
+            if (!hasDlightRadius)
             {
-                agg.anyModified = true;
-                break;
+                agg.dlightRadius = radius;
+                hasDlightRadius = true;
             }
         }
+        else if (mode == EditorSurfaceGenerateMode::Dtal)
+        {
+            anyDtal = true;
+        }
+        if (!hasFallbackRadius && !hasDlightRadius)
+        {
+            agg.dlightRadius = radius;
+            hasFallbackRadius = true;
+        }
+        agg.anyModified |= HasModifiedSurfaceOverride(runtime.surfaceState, r);
     }
+    agg.generateMode = anyDlight ? EditorSurfaceGenerateMode::Dlight
+                                 : (anyDtal ? EditorSurfaceGenerateMode::Dtal
+                                            : EditorSurfaceGenerateMode::None);
     return agg;
 }
 
@@ -6387,6 +6443,8 @@ void MoveSurfaceRefsToGroup(EditorSurfaceLevelState &state, const std::string &g
         {
             ov.hasEnabled = false;
             ov.hasAllowDtal = false;
+            ov.generateDlight = false;
+            ov.hasDlightRadius = false;
         }
     }
     PruneIdentitySurfaceOverrides(state);
@@ -6739,7 +6797,23 @@ bool DrawSurfaceGroupOverridesEditor(EditorSurfaceGroup &grp,
 
     bool edited = false;
     edited |= EditorGuiCheckbox("surface.group_enabled", &grp.enabled);
-    edited |= EditorGuiCheckbox("surface.group_dtal", &grp.allowDtal);
+    static constexpr const char *kGenerateAsItems[3] = { "DTAL", "DLIGHT", "None" };
+    int32_t grpModeIdx = int32_t(grp.GenerateMode());
+    if (EditorGuiCombo("surface.group_generate_as", &grpModeIdx, kGenerateAsItems, 3))
+    {
+        grp.SetGenerateMode(EditorSurfaceGenerateMode(std::clamp(grpModeIdx, 0, 2)));
+        edited = true;
+    }
+    if (grp.GenerateMode() == EditorSurfaceGenerateMode::Dlight)
+    {
+        float grpRadius = std::max(0.0f, grp.dlightRadius);
+        if (EditorGuiSliderFloat("surface.group_dlight_radius", &grpRadius, 0.0f, 1024.0f,
+                                 { false, true, nullptr, "%.0f u" }))
+        {
+            grp.dlightRadius = std::max(0.0f, grpRadius);
+            edited = true;
+        }
+    }
     edited |= DrawSurfaceGroupEmissiveOverrides(grp, inherited, resolved);
     edited |= DrawSurfaceGroupLightOverrides(grp, inherited, resolved, lightColorMode);
     edited |= DrawSurfaceGroupPbrOverrides(grp, inherited, resolved);
@@ -6883,7 +6957,91 @@ void DrawSelectedSurfaceSelectionHeader(const EditorScene &scene,
     ImGui::TextDisabled("Surface #%d Face #%d | %s", r.surfaceIndex, r.faceIndex, texName.c_str());
 }
 
-bool DrawSelectedSurfaceToggleCheckboxes(EditorSurfaceLevelState &state,
+bool TryLookupSurfaceFaceIslandKey(const EditorScene &scene, const SelectedSurfaceRef &r,
+                                   std::string &outKey)
+{
+    if (r.granularity != EditorSurfaceTargetGranularity::Face || r.surfaceIndex < 0 ||
+        size_t(r.surfaceIndex) >= scene.surfaceFaceToIsland.size() || r.faceIndex < 0 ||
+        size_t(r.faceIndex) >= scene.surfaceFaceToIsland[size_t(r.surfaceIndex)].size())
+    {
+        return false;
+    }
+    const int32_t islIdx =
+        scene.surfaceFaceToIsland[size_t(r.surfaceIndex)][size_t(r.faceIndex)];
+    if (islIdx < 0 || size_t(islIdx) >= scene.surfaceIslands.size())
+    {
+        return false;
+    }
+    outKey = scene.surfaceIslands[size_t(islIdx)].islandKey;
+    return true;
+}
+
+std::string FindIslandOverrideGroupName(const EditorSurfaceLevelState &state,
+                                        const std::string &islKey)
+{
+    for (const EditorSurfaceOverride &cand : state.overrides)
+    {
+        if (cand.granularity == EditorSurfaceTargetGranularity::Island &&
+            cand.key == islKey && !cand.group.empty())
+        {
+            return cand.group;
+        }
+    }
+    return {};
+}
+
+EditorSurfaceGenerateMode EffectiveGroupModeForSurfaceRef(const EditorScene &scene,
+                                                           const EditorSurfaceLevelState &state,
+                                                           const SelectedSurfaceRef &r,
+                                                           const EditorSurfaceOverride &ov)
+{
+    std::string grpName = ov.group;
+    std::string islKey;
+    if (grpName.empty() && TryLookupSurfaceFaceIslandKey(scene, r, islKey))
+    {
+        grpName = FindIslandOverrideGroupName(state, islKey);
+    }
+    const int32_t grpIdx =
+        grpName.empty() ? -1 : FindEditorSurfaceGroupIndex(state, grpName);
+    if (grpIdx >= 0 && size_t(grpIdx) < state.groups.size())
+    {
+        return state.groups[size_t(grpIdx)].GenerateMode();
+    }
+    return EditorSurfaceGenerateMode::Dtal;
+}
+
+void ApplyGenerateModeToSurfaceOverride(const EditorScene &scene,
+                                        const EditorSurfaceLevelState &state,
+                                        const SelectedSurfaceRef &r,
+                                        EditorSurfaceGenerateMode mode,
+                                        EditorSurfaceOverride &ov)
+{
+    if (mode == EditorSurfaceGenerateMode::Dtal)
+    {
+        ov.generateDlight = false;
+        ov.hasDlightRadius = false;
+        const bool groupNeedsOverride =
+            EffectiveGroupModeForSurfaceRef(scene, state, r, ov) != EditorSurfaceGenerateMode::Dtal;
+        ov.hasAllowDtal = groupNeedsOverride;
+        ov.allowDtal = true;
+    }
+    else if (mode == EditorSurfaceGenerateMode::Dlight)
+    {
+        ov.generateDlight = true;
+        ov.hasAllowDtal = false;
+        ov.allowDtal = true;
+    }
+    else
+    {
+        ov.generateDlight = false;
+        ov.hasDlightRadius = false;
+        ov.hasAllowDtal = true;
+        ov.allowDtal = false;
+    }
+}
+
+bool DrawSelectedSurfaceToggleCheckboxes(const EditorScene &scene,
+                                         EditorSurfaceLevelState &state,
                                          const std::vector<SelectedSurfaceRef> &refs,
                                          const SurfaceCardAggregate &agg)
 {
@@ -6901,17 +7059,39 @@ bool DrawSelectedSurfaceToggleCheckboxes(EditorSurfaceLevelState &state,
         edited = true;
     }
 
-    bool surfDtal = agg.anyDtalEnabled;
-    if (EditorGuiCheckbox("surface.allow_dtal", &surfDtal))
+    static constexpr const char *kGenerateAsItems[3] = { "DTAL", "DLIGHT", "None" };
+    int32_t genModeIdx = int32_t(agg.generateMode);
+    if (EditorGuiCombo("surface.generate_as", &genModeIdx, kGenerateAsItems, 3))
     {
+        const EditorSurfaceGenerateMode chosen =
+            EditorSurfaceGenerateMode(std::clamp(genModeIdx, 0, 2));
         for (const SelectedSurfaceRef &r : refs)
         {
             EditorSurfaceOverride &ov =
                 GetOrCreateEditorSurfaceOverride(state, r.key, r.granularity);
-            ov.hasAllowDtal = true;
-            ov.allowDtal = surfDtal;
+            ApplyGenerateModeToSurfaceOverride(scene, state, r, chosen, ov);
         }
         edited = true;
+    }
+
+    if (EditorSurfaceGenerateMode(std::clamp(genModeIdx, 0, 2)) ==
+        EditorSurfaceGenerateMode::Dlight)
+    {
+        float dlightRadius = std::max(0.0f, agg.dlightRadius);
+        if (EditorGuiSliderFloat("surface.dlight_radius", &dlightRadius, 0.0f, 1024.0f,
+                                 { false, true, nullptr, "%.0f u" }))
+        {
+            const float clamped = std::max(0.0f, dlightRadius);
+            for (const SelectedSurfaceRef &r : refs)
+            {
+                EditorSurfaceOverride &ov =
+                    GetOrCreateEditorSurfaceOverride(state, r.key, r.granularity);
+                ov.generateDlight = true;
+                ov.hasDlightRadius = true;
+                ov.dlightRadius = clamped;
+            }
+            edited = true;
+        }
     }
     return edited;
 }
@@ -6969,7 +7149,7 @@ void EditorApp::DrawMaterialSelectedSurfaceCard()
 
     DrawSelectedSurfaceSelectionHeader(m_scene, refs, m_surfacePickGranularity);
     const SurfaceCardAggregate agg = AggregateSelectedSurfaceState(m_runtime, refs);
-    bool edited = DrawSelectedSurfaceToggleCheckboxes(m_runtime.surfaceState, refs, agg);
+    bool edited = DrawSelectedSurfaceToggleCheckboxes(m_scene, m_runtime.surfaceState, refs, agg);
 
     bool focusReq = false;
     edited |= DrawSurfaceCardGroupAndButtons(m_runtime.surfaceState, refs, agg,
@@ -7457,8 +7637,12 @@ std::string FormatSurfaceIslandRowLabel(const EditorScene &scene,
 {
     const EditorSurfaceIsland &isl = scene.surfaceIslands[size_t(idx)];
     const bool rend = runtime.IsIslandRenderEnabled(size_t(idx));
-    const bool dtal = runtime.IsIslandDtalEnabled(size_t(idx));
-    std::string label = !rend ? "[Off] " : (!dtal ? "[NoDTAL] " : "");
+    const EditorSurfaceGenerateMode mode = runtime.IslandGenerateMode(size_t(idx));
+    std::string label =
+        !rend ? "[Off] "
+              : (mode == EditorSurfaceGenerateMode::Dlight
+                     ? "[DLIGHT] "
+                     : (mode == EditorSurfaceGenerateMode::None ? "[NoDTAL] " : ""));
     const auto git = grpMap.find(isl.islandKey);
     if (git != grpMap.end())
     {
@@ -7574,13 +7758,23 @@ void EditorApp::DrawSurfaceGroupCreateAndList(
             ImGui::PushID(int(g));
             bool rowChanged = ImGui::Checkbox("##en", &grp.enabled);
             ImGui::SameLine();
-            rowChanged |= ImGui::Checkbox("##dtal", &grp.allowDtal);
+            bool genEnabled = (grp.GenerateMode() != EditorSurfaceGenerateMode::None);
+            if (ImGui::Checkbox("##dtal", &genEnabled))
+            {
+                grp.SetGenerateMode(genEnabled ? EditorSurfaceGenerateMode::Dtal
+                                               : EditorSurfaceGenerateMode::None);
+                rowChanged = true;
+            }
             if (rowChanged)
             {
                 MarkSurfacesEdited();
             }
             ImGui::SameLine();
             std::string rowLbl = grp.name + " (" + std::to_string(cnt) + ")";
+            if (grp.generateDlight)
+            {
+                rowLbl += " [DLIGHT]";
+            }
             if (grp.HasMaterialOverrides())
             {
                 rowLbl += " [Ovr]";

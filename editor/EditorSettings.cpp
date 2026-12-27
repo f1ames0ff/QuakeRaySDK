@@ -475,7 +475,8 @@ void PopulateIdTech8GiParams(const EditorRenderSettings &settings, QrDrawFrameIl
     illum.restirGiEnabled = (giEnabled && settings.restirGi) ? 1u : 0u;
     illum.lightVolumeEnabled = (giEnabled && settings.lightVolume) ? 1u : 0u;
     illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
-    illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
+    const int32_t targetLvRays = giFullTier ? std::max(settings.lightVolumeRays, 32) : settings.lightVolumeRays;
+    illum.lightVolumeRays = uint32_t(std::clamp(targetLvRays, 16, 64));
     illum.radianceCacheEnabled = (giEnabled && giCacheTier && settings.radianceCache) ? 1u : 0u;
     illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
     illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);

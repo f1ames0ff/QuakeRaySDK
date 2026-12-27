@@ -542,6 +542,26 @@ float3 traceSunVisibility(const Surface surf, const LightSample sunLight, out bo
     return visibility;
 }
 
+float3 traceSunVisibilityBounce(const Surface surf, const LightSample sunLight, out bool traced)
+{
+    const float3 l = safeNormalize(sunLight.position - surf.position);
+    traced = dot(surf.normal, l) > 0.0 && dot(surf.normalGeom, l) > 0.0;
+
+    if (!traced)
+    {
+        return (float3)0.0;
+    }
+
+    float3 visibility = traceVisibility(surf, sunLight.position, LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET);
+#ifdef DESC_SET_CLOUD_SHADOW
+    if (getLuminance(visibility) > 0.0)
+    {
+        visibility *= getCloudSunTransmittance(surf.position, l, false);
+    }
+#endif
+    return visibility;
+}
+
 float3 traceSkyVisibility(const Surface surf, const float3 skyDirection)
 {
     const float3 start = surf.position + surf.normalGeom * 2.5e-4;
@@ -587,6 +607,38 @@ void shade(const Surface surf, const LightSample light, float oneOverPdf, out fl
     specular *= oneOverPdf;
 }
 
+float q2AreaSpecRoughness(const float surfRoughness, const float areaSpecSolidAngle)
+{
+    if (areaSpecSolidAngle > 0.0)
+    {
+        const float patchAlpha = saturate(sqrt(areaSpecSolidAngle * (1.0 / M_PI))) * 0.85;
+        const float baseAlpha = square(surfRoughness);
+        return saturate(sqrt(sqrt(baseAlpha * baseAlpha + patchAlpha * patchAlpha)));
+    }
+    return surfRoughness;
+}
+
+void q2SoftClampAreaSpecular(const Surface surf, const float3 diffuse,
+                             const float areaSpecSolidAngle, inout float3 specular)
+{
+    if (areaSpecSolidAngle > 0.0 && surf.roughness >= 0.06)
+    {
+        const float specRough = q2AreaSpecRoughness(surf.roughness, areaSpecSolidAngle);
+        const float diffLum = getLuminance(diffuse);
+        const float specLum = getLuminance(specular);
+        const float fMax = max(surf.specularColor.r, max(surf.specularColor.g, surf.specularColor.b));
+        const float fresnelScale = lerp(0.35, 1.35, saturate(fMax));
+        const float maxRatio = fresnelScale / max(square(specRough), 0.035);
+        const float maxSpecLum = (diffLum + 0.015) * maxRatio;
+        if (specLum > maxSpecLum && specLum > 1e-6)
+        {
+            const float excess = specLum - maxSpecLum;
+            const float softSpec = maxSpecLum + (excess * maxSpecLum * 0.25) / (excess + maxSpecLum * 1.5);
+            specular *= (softSpec / specLum);
+        }
+    }
+}
+
 void shadeAreaAware(const Surface surf, const LightSample light, float oneOverPdf,
                     float areaSpecSolidAngle, out float3 diffuse, out float3 specular)
 {
@@ -601,32 +653,12 @@ void shadeAreaAware(const Surface surf, const LightSample light, float oneOverPd
     }
 
     const float3 color = boostChroma(light.color);
-    float specRough = surf.roughness;
-    if (areaSpecSolidAngle > 0.0)
-    {
-        const float patchAlpha = saturate(sqrt(areaSpecSolidAngle * (1.0 / M_PI))) * 0.85;
-        const float baseAlpha = square(surf.roughness);
-        specRough = saturate(sqrt(sqrt(baseAlpha * baseAlpha + patchAlpha * patchAlpha)));
-    }
+    const float specRough = q2AreaSpecRoughness(surf.roughness, areaSpecSolidAngle);
 
     diffuse  = light.dw * nl * color * evalBRDFLambertian(1.0) * oneOverPdf;
     specular = light.dw * nl * color * evalBRDFSmithGGX(surf.normal, surf.toViewerDir, l, specRough, surf.specularColor) * oneOverPdf;
 
-    if (areaSpecSolidAngle > 0.0 && surf.roughness >= 0.06)
-    {
-        const float diffLum = getLuminance(diffuse);
-        const float specLum = getLuminance(specular);
-        const float fMax = max(surf.specularColor.r, max(surf.specularColor.g, surf.specularColor.b));
-        const float fresnelScale = lerp(0.35, 1.35, saturate(fMax));
-        const float maxRatio = fresnelScale / max(square(specRough), 0.035);
-        const float maxSpecLum = (diffLum + 0.015) * maxRatio;
-        if (specLum > maxSpecLum && specLum > 1e-6)
-        {
-            const float excess = specLum - maxSpecLum;
-            const float softSpec = maxSpecLum + (excess * maxSpecLum * 0.25) / (excess + maxSpecLum * 1.5);
-            specular *= (softSpec / specLum);
-        }
-    }
+    q2SoftClampAreaSpecular(surf, diffuse, areaSpecSolidAngle, specular);
 }
 
 void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf, out float3 diffuse)
@@ -661,6 +693,8 @@ void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf,
 struct RtRayStats
 {
     uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisPad[32 - RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
 };
 
 [[vk::binding(0, DESC_SET_RAY_STATS)]] RWStructuredBuffer<RtRayStats> rtStats;
@@ -670,6 +704,18 @@ void rayStatsAdd(const uint category, const uint count)
     if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
     {
         InterlockedAdd(rtStats[0].counts[category], count);
+    }
+}
+
+void rayStatsAddWave(const uint category, const uint count)
+{
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
+    {
+        const uint total = WaveActiveSum(count);
+        if (WaveIsFirstLane() && total > 0u)
+        {
+            InterlockedAdd(rtStats[0].counts[category], total);
+        }
     }
 }
 
@@ -687,5 +733,41 @@ void rayStatsMark(const uint category)
         }
     }
 }
+
+void rayStatsMarkChunk(const uint chunkId)
+{
+    if (chunkId >= VISIBILITY_CHUNK_MAX_COUNT)
+    {
+        return;
+    }
+    const uint wordIdx = chunkId >> 5u;
+    const uint bit = 1u << (chunkId & 31u);
+    if ((rtStats[0].chunkVisMask[wordIdx] & bit) == 0u)
+    {
+        InterlockedOr(rtStats[0].chunkVisMask[wordIdx], bit);
+    }
+}
+
+void rayStatsMarkStaticChunkFromGeom(const uint clusterOverrideField)
+{
+    const uint encodedChunk = clusterOverrideField >> 16u;
+    if (encodedChunk != 0u)
+    {
+        rayStatsMarkChunk(encodedChunk - 1u);
+    }
+}
+
+#ifdef DESC_SET_VERTEX_DATA
+void rayStatsMarkHitChunk(const int instId, const int instCustomIdx, const int localGeomIdx)
+{
+    if ((instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK) == 0)
+    {
+        return;
+    }
+    const ShGeometryInstance inst =
+        geometryInstances[getGeometryIndex(instId, instCustomIdx, localGeomIdx)];
+    rayStatsMarkStaticChunkFromGeom(inst.clusterOverride);
+}
+#endif
 
 #endif
