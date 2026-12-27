@@ -513,6 +513,7 @@ if(QR_BUILD_TESTS)
         Source/Vma/vk_mem_alloc_imp.cpp
         Source/PhysicalDevice.cpp
         Source/RHI/NvrhiRequirements.cpp
+        Source/RHI/RhiCommandRecorder.cpp
         Source/GpuContext.cpp
         Source/Common.cpp)
     target_compile_features(qray_multithreading_upload_tests PRIVATE cxx_std_20)

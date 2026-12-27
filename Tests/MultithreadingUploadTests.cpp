@@ -35,8 +35,7 @@
 #include "GeomInfoManager.h"
 #include "Matrix.h"
 #include "RHI/DynamicDirtyAabb.h"
-// Source/RHI/RhiCommandRecorder.cpp is not listed for qray_multithreading_upload_tests in CMakeLists.txt.
-#include "RHI/RhiCommandRecorder.cpp"
+#include "RHI/RhiCommandRecorder.h"
 #include "VertexCollector.h"
 #include "VertexCollectorFilterType.h"
 

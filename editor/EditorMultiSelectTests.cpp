@@ -20995,7 +20995,9 @@ bool VerifyEditorParallelNestedInline()
 {
     constexpr uint32_t kOuter = 16u;
     constexpr uint32_t kInner = 12u;
-    std::array<std::atomic<uint32_t>, kOuter * kInner> nestedHits{};
+    constexpr size_t kTotalCells = static_cast<size_t>(kOuter) * static_cast<size_t>(kInner);
+    std::array<std::atomic<uint32_t>, 192u> nestedHits{};
+    static_assert(kTotalCells == 192u, "nestedHits size mismatch");
     std::atomic<bool> nestedInline{ true };
     EditorParallelFor(kOuter, 1u, [&](uint32_t ob, uint32_t oe) {
         const std::thread::id outerTid = std::this_thread::get_id();
@@ -21008,13 +21010,14 @@ bool VerifyEditorParallelNestedInline()
                 }
                 for (uint32_t i = ib; i < ie; ++i)
                 {
-                    nestedHits[o * kInner + i].fetch_add(1u, std::memory_order_relaxed);
+                    const size_t cell = static_cast<size_t>(o) * static_cast<size_t>(kInner) + static_cast<size_t>(i);
+                    nestedHits[cell].fetch_add(1u, std::memory_order_relaxed);
                 }
             });
         }
     });
     uint32_t badNested = 0u;
-    for (uint32_t idx = 0u; idx < kOuter * kInner; ++idx)
+    for (size_t idx = 0u; idx < nestedHits.size(); ++idx)
     {
         badNested += (nestedHits[idx].load(std::memory_order_relaxed) != 1u) ? 1u : 0u;
     }

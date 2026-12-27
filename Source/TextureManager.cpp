@@ -1226,7 +1226,7 @@ std::array<MaterialTextures, 3> TextureManager::GetLayeredMaterialTextures(
         EmptyMaterialTextures,
         EmptyMaterialTextures,
     };
-    const uint32_t ids[3] = {
+    const std::array<uint32_t, 3> ids = {
         layered.layerMaterials[0],
         layered.layerMaterials[1],
         layered.layerMaterials[2],
@@ -1237,7 +1237,7 @@ std::array<MaterialTextures, 3> TextureManager::GetLayeredMaterialTextures(
     }
 
     std::shared_lock<std::shared_mutex> lock(materialsMutex);
-    for (size_t i = 0; i < result.size(); ++i)
+    for (size_t i = 0; i < ids.size(); ++i)
     {
         if (ids[i] == QR_NO_MATERIAL)
         {
