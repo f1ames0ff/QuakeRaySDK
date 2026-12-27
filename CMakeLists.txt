@@ -379,7 +379,6 @@ if(QR_BUILD_TESTS)
 
     add_executable(qray_fx_culling_tests
         Tests/FxCullingTests.cpp
-        Source/DecalManager.cpp
         Source/Matrix.cpp
         Source/VolumetricSmoke.cpp
         editor/EditorOverlayPipeline.cpp)
