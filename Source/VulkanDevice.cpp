@@ -5211,8 +5211,9 @@ void VulkanDevice::SetParticleProxyGate(uint32_t gate, uint32_t glassParticles)
 {
     std::lock_guard<std::mutex> rasterLock(rasterUploadMutex);
 
-    const bool hasGlass = rhiAccelStructs != nullptr && rhiAccelStructs->HasGlassInstances();
-    const bool enabled = gate == 0u ? true : (gate == 2u ? false : (glassParticles != 0u && (lastReflRefrTraced || hasGlass)));
+    const bool hasRefract = rhiAccelStructs != nullptr &&
+        (rhiAccelStructs->HasGlassInstances() || rhiAccelStructs->HasLiquidInstances());
+    const bool enabled = gate == 0u ? true : (gate == 2u ? false : (glassParticles != 0u && (lastReflRefrTraced || hasRefract)));
 
     if (rasterizedDataCollector != nullptr)
     {
@@ -5222,8 +5223,8 @@ void VulkanDevice::SetParticleProxyGate(uint32_t gate, uint32_t glassParticles)
     if (enabled != particleProxyGateOpen)
     {
         particleProxyGateOpen = enabled;
-        fprintf(stderr, "qray: particle proxy gate %s (refl/refr traced last frame: %s, glass instances: %s)\n",
-                enabled ? "open" : "closed", lastReflRefrTraced ? "yes" : "no", hasGlass ? "present" : "absent");
+        fprintf(stderr, "qray: particle proxy gate %s (refl/refr traced last frame: %s, glass/liquid instances: %s)\n",
+                enabled ? "open" : "closed", lastReflRefrTraced ? "yes" : "no", hasRefract ? "present" : "absent");
     }
 }
 

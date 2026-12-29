@@ -1628,6 +1628,7 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         target.smokeDepthWorldImage != std::get<0>(smokeDepthWorld) ||
         target.smokePingLfShImage != std::get<0>(smokePingLfSh) ||
         target.smokePingLfCocgImage != std::get<0>(smokePingLfCocg) ||
+        target.glassMaskImage != std::get<0>(glassMask) ||
         target.width != width || target.height != height;
 
     if (targetChanged)
@@ -1957,6 +1958,7 @@ bool RhiRasterOverlayPass::CreateTargetObjects(
     target.smokeDepthWorldImage = std::get<0>(smokeDepthWorld);
     target.smokePingLfShImage = std::get<0>(smokePingLfSh);
     target.smokePingLfCocgImage = std::get<0>(smokePingLfCocg);
+    target.glassMaskImage = std::get<0>(glassMask);
     target.width = width;
     target.height = height;
     target.valid = true;
@@ -2634,6 +2636,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.smokeDepthWorldImage = VK_NULL_HANDLE;
     target.smokePingLfShImage = VK_NULL_HANDLE;
     target.smokePingLfCocgImage = VK_NULL_HANDLE;
+    target.glassMaskImage = VK_NULL_HANDLE;
     target.width = 0;
     target.height = 0;
     target.valid = false;

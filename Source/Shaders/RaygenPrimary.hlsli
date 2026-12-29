@@ -990,8 +990,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     uint liquidBounceCount = 0u;
     const bool primaryRouteToParticleLayer =
         globalUniform.glassBlur == 0u &&
-        (((reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u) ||
-         ((reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u)) &&
+        (reflRefrEnableGlass != 0u) &&
+        (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u;
     float4 particleLayerAccum = (float4)0.0;
     float splitBranchAlphaWeight = 1.0;
@@ -1849,7 +1849,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
                across CPU proxies, GPU particles, and volumetric smoke along [rayOrigin, rayOrigin + dir * segDist]. */
             const float4 segLayer = q2TraceSegmentParticlesAndSmoke(
                 rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, pix);
-            q2FoldSegmentParticleSmokeLayer(segLayer, throughput, primaryRouteToParticleLayer,
+            const bool segRouteToParticleLayer =
+                primaryRouteToParticleLayer &&
+                currentRayMedia != MEDIA_TYPE_WATER &&
+                currentRayMedia != MEDIA_TYPE_ACID;
+            q2FoldSegmentParticleSmokeLayer(segLayer, throughput, segRouteToParticleLayer,
                                             particleLayerAccum, q2Transparent);
         }
 

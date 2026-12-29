@@ -347,17 +347,20 @@ void q2EvalSegmentForegroundVisibility(const ShSegmentMediaDesc media,
                                        out float3               outTotalTrans,
                                        out float                outCoverageScale)
 {
-    const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, dist);
-    const float murkTrans = q2EvalWaterMurkTransmittance(media.mediaType, dist);
-    outTotalTrans = mediaTrans * murkTrans;
-    if (media.mediaType == MEDIA_TYPE_WATER || media.mediaType == MEDIA_TYPE_ACID)
+    // CmWaterMurk (framebufQ2FogAccum) already applies foreground murk attenuation over
+    // q2Transparent when the camera is dry; only Beer-Lambert applies along the segment.
+    outTotalTrans = q2EvalSegmentMediaTransmittance(media, dist);
+    outCoverageScale = 1.0;
+}
+
+float3 q2EvalUnderwaterLightAtten(const ShSegmentMediaDesc media, const float hitDist)
+{
+    if (media.mediaType != MEDIA_TYPE_WATER && media.mediaType != MEDIA_TYPE_ACID)
     {
-        outCoverageScale = saturate(getLuminance(mediaTrans) * murkTrans);
+        return (float3)1.0;
     }
-    else
-    {
-        outCoverageScale = 1.0;
-    }
+    return q2EvalSegmentMediaTransmittance(media, hitDist * 0.65) *
+           q2EvalWaterMurkTransmittance(media.mediaType, hitDist);
 }
 
 float3 q2RotateAroundAxis(const float3 v, const float3 axis, const float angle)
@@ -978,12 +981,14 @@ float4 q2FetchGpuParticleTexel(const ShGpuParticle p, const ShGpuSampleDesc s, o
     return float4(1.0, 1.0, 1.0, 1.0);
 }
 
-float3 q2EvalGpuParticleDirectLight(const ShGpuParticle p,
-                                    const uint          renderMode,
-                                    const uint          liquidKind,
-                                    const float3        hitPos,
-                                    const float3        hitNormal,
-                                    const float3        toViewer)
+float3 q2EvalGpuParticleDirectLight(const ShGpuParticle      p,
+                                    const uint               renderMode,
+                                    const uint               liquidKind,
+                                    const ShSegmentMediaDesc media,
+                                    const float              hitDist,
+                                    const float3             hitPos,
+                                    const float3             hitNormal,
+                                    const float3             toViewer)
 {
     const uint cluster = p.meta.z;
     const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
@@ -996,25 +1001,32 @@ float3 q2EvalGpuParticleDirectLight(const ShGpuParticle p,
     }
     if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
     {
+        const bool inLiquidMedia = (media.mediaType == MEDIA_TYPE_WATER || media.mediaType == MEDIA_TYPE_ACID);
         const float3 nrm = safeNormalize(hitNormal);
         const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
         const float3 halfDir = safeNormalize(keyDir + toViewer);
         const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
         const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
-        return direct * (2.0 * diffShade + specGlint);
+        const float nailGain = inLiquidMedia
+            ? lerp(2.0 * diffShade + specGlint, 0.55 * diffShade, saturate(hitDist / 0.35))
+            : (2.0 * diffShade + specGlint);
+        return direct * nailGain;
     }
     const float dirGain = (renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45;
     return direct * dirGain;
 }
 
-float3 q2EvalGpuParticleLightFactor(const ShGpuParticle    p,
-                                    const ShGpuVisualState v,
-                                    const uint             renderMode,
-                                    const float3           hitPos,
-                                    const float3           hitNormal,
-                                    const float3           toViewer,
-                                    const int2             cbPix)
+float3 q2EvalGpuParticleLightFactor(const ShGpuParticle      p,
+                                    const ShGpuVisualState   v,
+                                    const uint               renderMode,
+                                    const ShSegmentMediaDesc media,
+                                    const float              hitDist,
+                                    const float3             hitPos,
+                                    const float3             hitNormal,
+                                    const float3             toViewer,
+                                    const int2               cbPix)
 {
+    const float3 underwaterLightAtten = q2EvalUnderwaterLightAtten(media, hitDist);
     const float3 shNormal =
         (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D || renderMode == GPU_PARTICLE_MODE_NAIL_3D ||
          (renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && v.isResting))
@@ -1045,14 +1057,14 @@ float3 q2EvalGpuParticleLightFactor(const ShGpuParticle    p,
                 froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
                 if (froxelBlend >= SMOKE_FROXEL_SKIP_DIRECT)
                 {
-                    return max((froxelIrr / M_PI) * froxelGain + sdrFloor, (float3)0.0);
+                    return max((froxelIrr / M_PI) * froxelGain + sdrFloor, (float3)0.0) * underwaterLightAtten;
                 }
             }
         }
     }
 
     const uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
-    const float3 inLit = q2EvalGpuParticleDirectLight(p, renderMode, liquidKind, hitPos, hitNormal, toViewer);
+    const float3 inLit = q2EvalGpuParticleDirectLight(p, renderMode, liquidKind, media, hitDist, hitPos, hitNormal, toViewer);
     const float ambientScale =
         (renderMode == GPU_PARTICLE_MODE_NAIL_3D && p.meta.y != MATERIAL_NO_TEXTURE) ? 0.85 :
         (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D ? 0.85 : 0.75);
@@ -1068,11 +1080,12 @@ float3 q2EvalGpuParticleLightFactor(const ShGpuParticle    p,
     {
         lightFactor = max(lightFactor + float3(0.0, 10.0, 0.0), (float3)0.0);
     }
-    return lightFactor;
+    return lightFactor * underwaterLightAtten;
 }
 
 bool q2ShadeGpuParticle(const ShGpuParticle        p,
                         const ShSegmentParticleHit hit,
+                        const ShSegmentMediaDesc   media,
                         const float3               rayOrigin,
                         const float3               normDir,
                         const int2                 cbPix,
@@ -1115,7 +1128,7 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
         const float3 hitPos = rayOrigin + normDir * hit.t;
         const float3 hitNormal = q2UnpackOctNormal(hit.packedNormal);
         const float3 lightFactor = q2EvalGpuParticleLightFactor(
-            p, v, GPU_PARTICLE_MODE_BILLBOARD, hitPos, hitNormal, -normDir, cbPix);
+            p, v, GPU_PARTICLE_MODE_BILLBOARD, media, hit.t, hitPos, hitNormal, -normDir, cbPix);
         const float3 envCol = lightFactor / (1.0 + lightFactor * 0.25);
 
         const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
@@ -1190,7 +1203,7 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
 
     const float3 hitPos = rayOrigin + normDir * hit.t;
     const float3 hitNormal = q2UnpackOctNormal(hit.packedNormal);
-    const float3 lightFactor = q2EvalGpuParticleLightFactor(p, v, renderMode, hitPos, hitNormal, -normDir, cbPix);
+    const float3 lightFactor = q2EvalGpuParticleLightFactor(p, v, renderMode, media, hit.t, hitPos, hitNormal, -normDir, cbPix);
 
     const uint liquidKind = liquidResolveKind((asuint(p.stainConfig.z) >> 16u) & 0xFFu, v.col.rgb);
     const bool isLiquidBlood =
@@ -1259,6 +1272,7 @@ bool q2ShadeGpuParticle(const ShGpuParticle        p,
 
 void q2ShadeCpuProxyHit(const uint                 proxyIdx,
                          const ShSegmentParticleHit hit,
+                         const ShSegmentMediaDesc   media,
                          const float3               rayOrigin,
                          const float3               normDir,
                          const int2                 cbPix,
@@ -1312,7 +1326,8 @@ void q2ShadeCpuProxyHit(const uint                 proxyIdx,
         {
             lighting += float3(0.0, 10.0, 0.0);
         }
-        const float3 factor = proxy.gain * max(lighting, (float3)proxy.lightFloor);
+        const float3 factor = proxy.gain * max(lighting, (float3)proxy.lightFloor) *
+                              q2EvalUnderwaterLightAtten(media, hit.t);
         rgb = texel.rgb * vertexColor.rgb * factor;
     }
 
@@ -1380,12 +1395,12 @@ void q2ApplyOneParticleHit(const ShSegmentParticleHit    hit,
     float hitCoverage = 0.0;
     if (hitKind == PARTICLE_HIT_KIND_CPU)
     {
-        q2ShadeCpuProxyHit(hitIdx, hit, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage);
+        q2ShadeCpuProxyHit(hitIdx, hit, media, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage);
     }
     else
     {
         const ShGpuParticle p = gpuParticlePool[hitIdx];
-        if (!q2ShadeGpuParticle(p, hit, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage))
+        if (!q2ShadeGpuParticle(p, hit, media, rayOrigin, normDir, cbPix, hitPremulRgb, hitCoverage))
         {
             return;
         }
