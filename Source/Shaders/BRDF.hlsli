@@ -58,7 +58,8 @@ float2 q2EnvBrdfAB(float roughness, float NdotV)
 float3 q2EvalEnvBrdf(const float3 f0, float roughness, float NdotV)
 {
     const float2 ab = q2EnvBrdfAB(roughness, NdotV);
-    return max(f0 * ab.x + ab.y, (float3)0.0);
+    const float grazingFade = 1.0 - smoothstep(0.28, 0.55, roughness);
+    return max(f0 * ab.x + ab.y * lerp((float3)grazingFade, (float3)1.0, saturate(f0)), (float3)0.0);
 }
 
 float3 q2EvalEnvBrdfDemod(const float3 f0, float roughness, float NdotV)
@@ -66,11 +67,23 @@ float3 q2EvalEnvBrdfDemod(const float3 f0, float roughness, float NdotV)
     return q2EvalEnvBrdf(f0, roughness, NdotV) / max((float3)0.01, f0);
 }
 
-// Effective specular reflectance for compositing: full physical F0 = 0.04 for all
-// dielectrics and albedo F0 for metals across all roughness in [0, 1].
+float q2MacroBoundedNdotV(const float3 shadingNormal, const float3 geomNormal,
+                          const float3 toViewerDir, float roughness)
+{
+    const float ndotv = saturate(dot(shadingNormal, toViewerDir));
+    const float ndotvGeom = saturate(dot(geomNormal, toViewerDir));
+    return lerp(ndotv, max(ndotv, ndotvGeom), smoothstep(0.06, 0.24, roughness));
+}
+
+// Effective specular reflectance for compositing: glossy dielectrics (roughness <= 0.5)
+// keep full F0 = 0.04 and metals keep full albedo F0 at all roughnesses, while matte
+// dielectrics (roughness 0.5..0.85+) smoothly fade their achromatic 0.04 plastic coat
+// so dark rough stone/brick walls do not bleach white.
 float3 q2GetCompositeSpecularColor(const float3 albedo, float metallic, float roughness)
 {
-    return getSpecularColor(albedo, saturate(metallic));
+    const float dielectricFade = 1.0 - smoothstep(0.50, 0.85, roughness);
+    const float3 dielectricF0 = (float3)(BRDF_MIN_SPECULAR_COLOR * dielectricFade);
+    return lerp(dielectricF0, albedo, saturate(metallic));
 }
 
 #define AO_ALBEDO_THRESHOLD 0.02
@@ -165,9 +178,7 @@ float3 q2ComposeIlluminatedSurface(
         totalDiffuseIrr = sdrBoundIrradiance(totalDiffuseIrr, sdrIrrCeiling);
         effectiveDiffuseIrr = sdrBoundIrradiance(diffuseIrr, sdrIrrCeiling);
         effectiveIndirectIrr = sdrBoundIrradiance(baseIndirect, sdrIrrCeiling);
-        // Keep demodulated dielectric specular headroom above sdrIrrCeiling (6.0) so glossy
-        // highlights retain dynamic range while final specular radiance is bounded cleanly below.
-        effectiveSpecularIrr = sdrBoundIrradiance(specularIrr, max(sdrIrrCeiling * 4.5, 24.0));
+        effectiveSpecularIrr = sdrBoundIrradiance(specularIrr, sdrIrrCeiling);
     }
 
     const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
@@ -226,7 +237,7 @@ float3 q2RegularizeDemodulatedSpecular(const float3 demodSpec, float roughness)
     {
         return min(demodSpec, (float3)32768.0);
     }
-    const float cap = lerp(64.0, 20.0, roughT);
+    const float cap = lerp(48.0, 7.5, roughT);
     if (lum <= cap)
     {
         return demodSpec;
@@ -290,7 +301,10 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
     }
 
     const float3  h = normalize( v + l );
-    const float3 F = specularColor + ((float3)1.0 - specularColor) * pow(1.0 - saturate(dot(v, h)), 5.0);
+    // Damp unphysical grazing Schlick Fresnel -> 1.0 on rough surfaces;
+    // glossy surfaces (roughness <= 0.5) keep full Fresnel.
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, roughness)), specularColor);
+    const float3 F = specularColor + (fresnelMax - specularColor) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
     const float3 nCrossH = cross(n, h);
     const float D = D_GGX_Sin2( dot( n, h ), dot( nCrossH, nCrossH ), alpha );
 

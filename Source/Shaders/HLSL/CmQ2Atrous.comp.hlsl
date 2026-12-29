@@ -1001,7 +1001,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 : q2SHToIrradiance(filtered_lf, normal);
 
             const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
-            const float NdotV = saturate(dot(normal, toViewerDir));
+            const float3 geoNormal = texelFetchNormalGeometry(ipos);
+            const float NdotV = (dot(geoNormal, geoNormal) > 0.25)
+                ? q2MacroBoundedNdotV(normal, geoNormal, toViewerDir, roughness)
+                : saturate(dot(normal, toViewerDir));
             const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
             const float3 ro_d = albedo * (1.0 - metallic) * saturate((float3)1.0 - q2EvalEnvBrdf(ro_s, roughness, NdotV));
 

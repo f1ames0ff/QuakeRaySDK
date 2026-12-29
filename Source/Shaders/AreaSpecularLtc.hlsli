@@ -46,7 +46,9 @@ float3 q2EvalGgxAlpha(const float3 n, const float3 v, const float3 l,
 
     const float3 h = safeNormalize(v + l);
     const float vh = saturate(dot(v, h));
-    const float3 f = specularColor + ((float3)1.0 - specularColor) * pow(1.0 - vh, 5.0);
+    const float rough = sqrt(alpha);
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, rough)), specularColor);
+    const float3 f = specularColor + (fresnelMax - specularColor) * pow(1.0 - vh, 5.0);
     const float3 nCrossH = cross(n, h);
     const float d = D_GGX_Sin2(max(dot(n, h), 0.0), dot(nCrossH, nCrossH), alpha);
     const float g2Modif = 0.5 / max(lerp(2.0 * nl * nv, nl + nv, alpha), 1e-6);
@@ -552,7 +554,7 @@ float3 q2EvalRepPointSphereSpecular(const Surface surf, const float3 center, con
     }
 
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
-    const float nv = max(dot(surf.normal, surf.toViewerDir), 0.04);
+    const float nv = max(q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness), 0.04);
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
@@ -598,7 +600,7 @@ float3 q2EvalRepPointSpotSpecular(const Surface surf, const SpotLight sp,
     }
 
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
-    const float nv = max(dot(surf.normal, surf.toViewerDir), 0.04);
+    const float nv = max(q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness), 0.04);
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + safeRadius / (2.0 * max(effDist, safeRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
@@ -643,7 +645,7 @@ float3 q2EvalRepPointTriangleSpecular(const Surface surf, const TriangleLight tr
 
     const float effRadius = sqrt(max(tri.area, 1e-6) / M_PI);
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
-    const float nv = max(dot(surf.normal, surf.toViewerDir), 0.04);
+    const float nv = max(q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness), 0.04);
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + effRadius / (2.0 * max(effDist, effRadius * 0.5 + 1e-3) * sqrt(nv));
     const float sphereNorm = square(alpha / max(alphaPrime, alpha));
@@ -670,7 +672,7 @@ float3 q2EvalRepPointAreaCore(const Surface surf, const float3 evalPt, const flo
 {
     const float effRadius = sqrt(max(area, 1e-6) / M_PI);
     const float effDist = isSdrLightingMode() ? sdrEffectiveDistance(dCenter) : dCenter;
-    const float nv = max(dot(surf.normal, surf.toViewerDir), 0.04);
+    const float nv = max(q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness), 0.04);
     const float alpha = max(square(surf.roughness), MIN_GGX_ALPHA);
     const float alphaPrime = alpha + effRadius / (2.0 * max(effDist, effRadius * 0.5 + 1e-3) * sqrt(nv));
     // Planar area lights already regularize solid angle by areaReg and cap by envBrdfCap; using
@@ -952,7 +954,7 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
         return (float3)0.0;
     }
 
-    const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, max(dot(surf.normal, surf.toViewerDir), 0.0));
+    const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness));
     const ShDtalMember m0 = dtalMembers[g.memberBase + chosen];
 
     // Sum LTC over all coplanar members within reach so a strip fixture produces zero member-choice
@@ -1091,7 +1093,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
             return true;
         }
         const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
-        const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, max(dot(surf.normal, surf.toViewerDir), 0.0));
+        const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness));
         outSpecular = q2EvalPolygonLtcRadiance(
             surf, tal.A, tal.B, tal.C, tal.normal, tal.area, tal.uvVerts, tal.numVerts,
             tal.color, tal.meanEmiss, asuint(tal.textureIndex), tal.coneCosInner, tal.coneCosOuter,

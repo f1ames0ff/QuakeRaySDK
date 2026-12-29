@@ -6764,7 +6764,7 @@ struct Scenario22Thresholds
 {
     double minSpecRatioLin;
     double minRB;
-    double minMatteSpec;
+    double maxMatteSpec;
     double maxGreyMatte;
 };
 
@@ -6788,19 +6788,19 @@ bool VerifyScenario22StaticMetrics(const Rgba16fImage &imgTex,
     const double matteSpecShare = specMatteLin / std::max(texMatteLin, 1e-6);
     const double matteRB = texMatte.meanR / std::max(texMatte.meanB, 1e-6);
     const Scenario22Thresholds thr = (mode == QR_TONEMAP_MODE_SDR)
-        ? Scenario22Thresholds{ 3.0, 1.50, 0.005, 0.72 }
-        : Scenario22Thresholds{ 3.5, 1.40, 0.003, 0.78 };
+        ? Scenario22Thresholds{ 3.0, 1.50, 0.05, 0.72 }
+        : Scenario22Thresholds{ 3.5, 1.40, 0.05, 0.78 };
 
     std::printf(
         "Scenario 22 [%s]: texG=%.3f texM=%.3f specG=%.3f specM=%.3f (specLinRatio=%.2fx matteSpecShare=%.3f) matteRB=%.2f greyG=%.3f greyM=%.3f\n",
         label, texGloss.meanLum, texMatte.meanLum, specGloss.meanLum, specMatte.meanLum,
         specRatioLin, matteSpecShare, matteRB, greyGloss.meanLum, greyMatte.meanLum);
 
-    const std::string msgAlive = std::string("Scenario 22 ") + label + " matte specular stays alive (audit 3.1-3.3)";
+    const std::string msgDamp = std::string("Scenario 22 ") + label + " glossy highlight crisp while matte dielectric fades plastic coat";
     const std::string msgSep = std::string("Scenario 22 ") + label + " gloss map separates glossy vs matte";
     const std::string msgChroma = std::string("Scenario 22 ") + label + " dark brick preserves warm chroma (no white wash)";
     const std::string msgGrey = std::string("Scenario 22 ") + label + " grey mode stays neutral without white wash";
-    return Require(specMatte.meanLum > thr.minMatteSpec, msgAlive.c_str()) &&
+    return Require(specGloss.meanLum > 0.15 && specMatte.meanLum < thr.maxMatteSpec, msgDamp.c_str()) &&
            Require(specRatioLin >= thr.minSpecRatioLin && texGloss.meanLum > texMatte.meanLum, msgSep.c_str()) &&
            Require(matteSpecShare < 0.12 && matteRB > thr.minRB, msgChroma.c_str()) &&
            Require(greyMatte.meanLum < thr.maxGreyMatte && greyGloss.meanLum > greyMatte.meanLum, msgGrey.c_str());
