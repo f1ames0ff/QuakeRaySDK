@@ -201,6 +201,10 @@ UniformConstant
 struct nonwritable
 === descriptor set 0 binding 7: storage class
 StorageBuffer
+=== descriptor set 0 binding 8
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 8: storage class
+UniformConstant
 === descriptor set 1 binding 0
 struct
 === descriptor set 1 binding 0: storage class

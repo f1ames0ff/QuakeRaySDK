@@ -932,7 +932,9 @@ public:
     }
 
     void AccumulateGpuFrameSample(bool collectSample, double &gpuFrameSum,
-                                  double gpuPassSum[QR_GPU_PASS_COUNT], uint32_t &gpuSamples) const
+                                  double gpuPassSum[QR_GPU_PASS_COUNT],
+                                  double waterPassSum[3],
+                                  uint32_t &gpuSamples) const
     {
         if (!collectSample)
         {
@@ -948,11 +950,19 @@ public:
         {
             gpuPassSum[p] += double(stats.gpuPassMs[p]);
         }
+        QrWaterGpuTimings wt = {};
+        if (qrGetWaterGpuTimings(m_instance, &wt) == QR_SUCCESS && wt.valid == QR_TRUE)
+        {
+            waterPassSum[0] += double(wt.waterCausticsMs);
+            waterPassSum[1] += double(wt.waterMurkMs);
+            waterPassSum[2] += double(wt.liquidWavesMs);
+        }
         gpuSamples++;
     }
 
     static void FinalizeGpuBenchResult(bool benchMode, double gpuFrameSum,
                                        const double gpuPassSum[QR_GPU_PASS_COUNT],
+                                       const double waterPassSum[3],
                                        uint32_t gpuSamples, BenchResult &outResult)
     {
         if (!benchMode || gpuSamples == 0u)
@@ -973,6 +983,16 @@ public:
                 const char *pName = qrGetGpuPassName(p);
                 std::snprintf(buf, sizeof(buf), " %s=%.3f",
                               (pName != nullptr && pName[0] != '\0') ? pName : "pass", passMs);
+                outResult.gpuPassSummary += buf;
+            }
+        }
+        constexpr const char *kWaterNames[3] = { "caustics", "murk", "waves" };
+        for (int w = 0; w < 3; w++)
+        {
+            const double wMs = waterPassSum[w] * invSamples;
+            if (wMs >= 0.01)
+            {
+                std::snprintf(buf, sizeof(buf), " %s=%.3f", kWaterNames[w], wMs);
                 outResult.gpuPassSummary += buf;
             }
         }
@@ -1001,6 +1021,7 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         double gpuFrameSum = 0.0;
         double gpuPassSum[QR_GPU_PASS_COUNT] = {};
+        double waterPassSum[3] = {};
         uint32_t gpuSamples = 0;
         for (int f = 0; f < timedFrames; f++)
         {
@@ -1009,7 +1030,7 @@ public:
             {
                 return false;
             }
-            AccumulateGpuFrameSample(benchMode && f >= 4, gpuFrameSum, gpuPassSum, gpuSamples);
+            AccumulateGpuFrameSample(benchMode && f >= 4, gpuFrameSum, gpuPassSum, waterPassSum, gpuSamples);
         }
         m_gpuContext.pDevice->waitForIdle();
         const auto t1 = std::chrono::steady_clock::now();
@@ -1018,7 +1039,7 @@ public:
         outResult.name = name;
         outResult.avgMs = totalMs / double(timedFrames);
         outResult.fps = (outResult.avgMs > 0.0) ? (1000.0 / outResult.avgMs) : 0.0;
-        FinalizeGpuBenchResult(benchMode, gpuFrameSum, gpuPassSum, gpuSamples, outResult);
+        FinalizeGpuBenchResult(benchMode, gpuFrameSum, gpuPassSum, waterPassSum, gpuSamples, outResult);
 
         return CaptureFrameMetrics(mode, 0.0f, fixedAlbedo, dumpPath, outResult.metrics);
     }

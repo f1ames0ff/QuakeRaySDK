@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.97.2 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.97.3 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -396,7 +396,7 @@ if(QR_BUILD_TESTS)
 
     add_executable(qray_light_chunk_culling_tests
         Tests/LightChunkCullingTests.cpp
-        Source/VisibilityChunkGraph.cpp)
+        Source/LightGrid.cpp)
     target_compile_features(qray_light_chunk_culling_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_light_chunk_culling_tests PRIVATE QR_STATIC)
     target_include_directories(qray_light_chunk_culling_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
@@ -1833,7 +1833,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.97.2")
+set(QRAY_RENDERER_VERSION "0.97.3")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

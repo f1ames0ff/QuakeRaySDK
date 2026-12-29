@@ -54,6 +54,7 @@ constexpr FramebufferImageIndex CAUSTICS_FB_IMAGES[RhiWaterCausticsPass::FB_INPU
     FB_IMAGE_INDEX_NORMAL,
     FB_IMAGE_INDEX_NORMAL_GEOMETRY,
     FB_IMAGE_INDEX_IS_SKY,
+    FB_IMAGE_INDEX_THROUGHPUT,
 };
 
 constexpr const char *CAUSTICS_FB_NAMES[RhiWaterCausticsPass::FB_INPUT_COUNT] = {
@@ -61,6 +62,7 @@ constexpr const char *CAUSTICS_FB_NAMES[RhiWaterCausticsPass::FB_INPUT_COUNT] = 
     "RhiWaterCausticsPass normal",
     "RhiWaterCausticsPass geometry normal",
     "RhiWaterCausticsPass is sky",
+    "RhiWaterCausticsPass throughput",
 };
 
 constexpr uint32_t CAUSTICS_VERTEX_BINDINGS[RhiWaterCausticsPass::VERTEX_DATA_BUFFER_COUNT] = {
@@ -441,6 +443,7 @@ bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(6u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(7u));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(9u));
         causticsLayout = device->createBindingLayout(desc);
     }
 
@@ -466,6 +469,7 @@ bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(5u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(6u));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(7u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(8u));
         upsampleLayout = device->createBindingLayout(desc);
     }
 
@@ -1175,6 +1179,7 @@ bool RhiWaterCausticsPass::PrepareCausticsSets(FrameTarget &target, uint32_t fra
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(6u, halfTex));
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(7u, tileMaskTex));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8u, bboxBuf));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, target.fbTextures[4]));
         target.causticsSet = device->createBindingSet(d, causticsLayout);
     }
 
@@ -1196,6 +1201,7 @@ bool RhiWaterCausticsPass::PrepareCausticsSets(FrameTarget &target, uint32_t fra
         d.addItem(nvrhi::BindingSetItem::Texture_UAV(5u, outTex));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, tileMaskTex));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7u, bboxBuf));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, target.fbTextures[4]));
         target.upsampleSet = device->createBindingSet(d, upsampleLayout);
     }
 

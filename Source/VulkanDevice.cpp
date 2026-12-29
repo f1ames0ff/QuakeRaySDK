@@ -5211,8 +5211,9 @@ void VulkanDevice::SetParticleProxyGate(uint32_t gate, uint32_t glassParticles)
 {
     std::lock_guard<std::mutex> rasterLock(rasterUploadMutex);
 
-    const bool hasGlass = rhiAccelStructs != nullptr && rhiAccelStructs->HasGlassInstances();
-    const bool enabled = gate == 0u ? true : (gate == 2u ? false : (glassParticles != 0u && (lastReflRefrTraced || hasGlass)));
+    const bool hasRefract = rhiAccelStructs != nullptr &&
+        (rhiAccelStructs->HasGlassInstances() || rhiAccelStructs->HasLiquidInstances());
+    const bool enabled = gate == 0u ? true : (gate == 2u ? false : (glassParticles != 0u && (lastReflRefrTraced || hasRefract)));
 
     if (rasterizedDataCollector != nullptr)
     {
@@ -5222,8 +5223,8 @@ void VulkanDevice::SetParticleProxyGate(uint32_t gate, uint32_t glassParticles)
     if (enabled != particleProxyGateOpen)
     {
         particleProxyGateOpen = enabled;
-        fprintf(stderr, "qray: particle proxy gate %s (refl/refr traced last frame: %s, glass instances: %s)\n",
-                enabled ? "open" : "closed", lastReflRefrTraced ? "yes" : "no", hasGlass ? "present" : "absent");
+        fprintf(stderr, "qray: particle proxy gate %s (refl/refr traced last frame: %s, glass/liquid instances: %s)\n",
+                enabled ? "open" : "closed", lastReflRefrTraced ? "yes" : "no", hasRefract ? "present" : "absent");
     }
 }
 
@@ -5399,11 +5400,8 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     const bool gridEnabled =
         (illum == nullptr || illum->idTech8Configured == QR_FALSE) ? true : (illum->lightGridEnabled != 0);
     const ShGlobalUniform *gu = uniform->GetData();
-    const VisibilityChunkSnapshot visSnapshot =
-        (rhiAccelStructs != nullptr) ? rhiAccelStructs->GetVisibilityChunkSnapshot() : VisibilityChunkSnapshot{};
     scene->GetLightManager()->FinalizeLightGrid(
         frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
-        visSnapshot.cullingActive ? &visSnapshot : nullptr,
         gu->luminanceWhitePoint,
         gu->sdrLightingParams[0] > 0.0f);
 }
@@ -5450,6 +5448,20 @@ void VulkanDevice::GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) c
     }
 }
 
+void VulkanDevice::GetWaterGpuTimings(QrWaterGpuTimings *pTimings) const
+{
+    if (pTimings == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pTimings = {};
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->FillWaterGpuTimings(*pTimings);
+    }
+}
+
 void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnostics) const
 {
     outDiagnostics = {};
@@ -5482,10 +5494,7 @@ void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiag
     {
         g_lastCulledDynamicGeomCount.store(0u, std::memory_order_relaxed);
     }
-    if (scene != nullptr && scene->GetLightManager() != nullptr)
-    {
-        outDiagnostics.culledGridLightCount = scene->GetLightManager()->GetLastCulledGridLightCount();
-    }
+    outDiagnostics.culledGridLightCount = 0u;
     if (decalManager != nullptr)
     {
         outDiagnostics.uploadedDecalCount = decalManager->GetLastUploadedDecalCount();

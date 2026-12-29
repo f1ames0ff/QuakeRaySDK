@@ -544,6 +544,13 @@ void TabGpuLight()
     PassMs("lv shade", t.lightVolumeShadeMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_LV_SHADE);
     PassMs("lv integ", t.lightVolumeIntegrateMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_LV_INTEG);
     PassMs("froxels", t.froxelsMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_FROXELS);
+    if (g.snap->haveWater && g.snap->water.valid)
+    {
+        const QrWaterGpuTimings &w = g.snap->water;
+        PassMs("caustics", w.waterCausticsMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_WATER_CAUSTICS);
+        PassMs("murk", w.waterMurkMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_WATER_MURK);
+        PassMs("waves", w.liquidWavesMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_LIQUID_WAVES);
+    }
     PassMs("fg trace", t.finalGatherMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_FG_TRACE);
     PassMs("fg denoise", t.giDenoiseMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_FG_DENOISE);
     PassMs("fg upscale", t.giUpscaleMs, QR_PROFILER_SERIES_ID8, QR_PROFILER_ID8_FG_UPSCALE);

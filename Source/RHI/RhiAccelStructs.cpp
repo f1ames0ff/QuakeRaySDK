@@ -1876,6 +1876,10 @@ void AccumulateGeomFlags(uint32_t geomFlags, FlagsT &out)
     {
         out.hasWaterOrAcid = true;
     }
+    if ((geomFlags & GEOM_INST_FLAG_PORTAL) != 0u)
+    {
+        out.hasPortal = true;
+    }
 }
 
 template <typename FlagsT>
@@ -1884,6 +1888,7 @@ void MergeSceneFlags(FlagsT &dst, const FlagsT &src)
     dst.hasReflRefr |= src.hasReflRefr;
     dst.hasGlass |= src.hasGlass;
     dst.hasWaterOrAcid |= src.hasWaterOrAcid;
+    dst.hasPortal |= src.hasPortal;
 }
 
 struct StagingRecordView
@@ -2034,6 +2039,11 @@ bool RhiAccelStructs::HasGlassGeometry(uint32_t frameIndex) const
 bool RhiAccelStructs::HasWaterOrAcidGeometry(uint32_t frameIndex) const
 {
     return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasWaterOrAcid;
+}
+
+bool RhiAccelStructs::HasPortalGeometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasPortal;
 }
 
 void RhiAccelStructs::ResetStaticBuildStateForGeneration(uint32_t generation)
@@ -5157,7 +5167,7 @@ bool RhiAccelStructs::FinalizePreparedDynamicBucket(const DynamicBucketPrep &pre
     const nvrhi::rt::AccelStructBuildFlags buildFlags =
         SelectDynamicBuildFlagsAndCommitId(createdThisFrame, blas);
     AddDynamicBuiltCounters(blas, prep.vertexCount, prep.primitiveCount);
-    const SceneFeatureFlags bucketFlags{ prep.hasReflRefr, prep.hasGlass, prep.hasWaterOrAcid };
+    const SceneFeatureFlags bucketFlags{ prep.hasReflRefr, prep.hasGlass, prep.hasWaterOrAcid, prep.hasPortal };
     MergeSceneFlags(dynamicFeatures[frameIndex], bucketFlags);
 
     if (outBatch.count < outBatch.entries.size())

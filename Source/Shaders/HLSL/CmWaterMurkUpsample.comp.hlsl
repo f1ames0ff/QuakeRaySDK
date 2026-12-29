@@ -58,10 +58,10 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         {
             const int gx1 = min(gx0 + 7, oddW - 1);
             const int gy1 = min(gy0 + 7, fullH - 1);
-            const int cx0 = clamp(int(round((float(gx0) + 0.5) * 0.5 - 0.5)) - 5, 0, halfW - 1);
-            const int cx1 = clamp(int(round((float(gx1) + 0.5) * 0.5 - 0.5)) + 5, 0, halfW - 1);
-            const int cy0 = clamp(int(round((float(gy0) + 0.5) * 0.5 - 0.5)) - 5, 0, halfH - 1);
-            const int cy1 = clamp(int(round((float(gy1) + 0.5) * 0.5 - 0.5)) + 5, 0, halfH - 1);
+            const int cx0 = clamp(int(round((float(gx0) + 0.5) * 0.25 - 0.5)) - 4, 0, halfW - 1);
+            const int cx1 = clamp(int(round((float(gx1) + 0.5) * 0.25 - 0.5)) + 4, 0, halfW - 1);
+            const int cy0 = clamp(int(round((float(gy0) + 0.5) * 0.25 - 0.5)) - 4, 0, halfH - 1);
+            const int cy1 = clamp(int(round((float(gy1) + 0.5) * 0.25 - 0.5)) + 4, 0, halfH - 1);
             const int tileMaxX = max(int((murkParams.dims.x + 7u) >> 3u) - 1, 0);
             const int tileMaxY = max(int((murkParams.dims.y + 7u) >> 3u) - 1, 0);
             const int tx0 = clamp(cx0 >> 3, 0, tileMaxX);
@@ -113,7 +113,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     }
 
     const bool isAcid = (media == MEDIA_TYPE_ACID);
-    const float2 hPos = (float2(tid) + 0.5) * 0.5 - 0.5;
+    const float2 hPos = (float2(tid) + 0.5) * 0.25 - 0.5;
     const int2 hCenter = clamp(int2(round(hPos)), int2(0, 0), int2(halfW - 1, halfH - 1));
     const float4 centerGuide = g_murkGuideHalf.Load(int3(hCenter, 0));
     const bool hasCenterOrigin = isfinite(centerGuide.w) && abs(centerGuide.w) > 0.05 &&
@@ -125,7 +125,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         ? lerp(0.45, 1.0, murkSoftness)
         : lerp(1.0, 1.55, murkSoftness - 1.0);
     const float depthT = saturate((segLen - 0.5) / 3.5);
-    const float stride = lerp(1.0, 2.0, depthT) * softScale;
+    const float stride = lerp(0.75, 1.25, depthT) * softScale;
     const float tapStride = stride * 1.35;
     const float depthSigma = lerp(0.22, 0.38, depthT) * lerp(0.75, 1.25, saturate(murkSoftness * 0.5));
     const float spatialSigma = 1.35 * stride;

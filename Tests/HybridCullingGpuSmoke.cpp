@@ -629,8 +629,8 @@ private:
         return CheckCond(closedDiag.staticChunkCount >= 4u, "expected >= 4 static chunks") &&
                CheckCond(closedDiag.culledStaticChunkCount >= 2u,
                          "expected >= 2 culled static chunks with door closed") &&
-               CheckCond(closedDiag.culledGridLightCount >= 2u,
-                         "expected >= 2 culled lights behind closed door/wall") &&
+               CheckCond(closedDiag.culledGridLightCount == 0u,
+                         "expected chunk/portal light culling disabled (culledGridLightCount == 0)") &&
                CheckCond(closedDiag.culledDecalCount >= 1u && closedDiag.uploadedDecalCount >= 1u,
                          "expected off-frustum decal culled and visible decal kept") &&
                CheckCond(closedDiag.uploadedSmokePuffCount == 1u,
@@ -715,9 +715,7 @@ private:
                      openFrame0Diag.activeStaticChunkCount, openFrame0Diag.culledStaticChunkCount,
                      openFrame0Diag.culledGridLightCount);
         if (!CheckCond(openFrame0Diag.activeStaticChunkCount > closedDiag.activeStaticChunkCount,
-                       "expected Room B chunk to wake immediately on door open frame 0") ||
-            !CheckCond(openFrame0Diag.culledGridLightCount < closedDiag.culledGridLightCount,
-                       "expected Room B light to wake immediately on door open frame 0"))
+                       "expected Room B chunk to wake immediately on door open frame 0"))
         {
             return false;
         }

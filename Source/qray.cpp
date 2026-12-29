@@ -505,6 +505,11 @@ QrResult qrGetComposePostGpuTimings(QrInstance qrInstance, QrComposePostGpuTimin
     return Call(qrInstance, &VulkanDevice::GetComposePostGpuTimings, pTimings);
 }
 
+QrResult qrGetWaterGpuTimings(QrInstance qrInstance, QrWaterGpuTimings *pTimings)
+{
+    return Call(qrInstance, &VulkanDevice::GetWaterGpuTimings, pTimings);
+}
+
 QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
                             uint32_t *pCount)
 {

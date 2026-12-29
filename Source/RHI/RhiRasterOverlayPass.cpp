@@ -1549,6 +1549,16 @@ void RhiRasterOverlayPass::PrepareOptionalStorageTarget(
     }
 }
 
+namespace
+{
+bool HasValidFbImage(const std::tuple<VkImage, VkImageView, VkFormat> &img)
+{
+    return std::get<0>(img) != VK_NULL_HANDLE &&
+           std::get<1>(img) != VK_NULL_HANDLE &&
+           std::get<2>(img) != VK_FORMAT_UNDEFINED;
+}
+} // namespace
+
 bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                          Target &target, const Framebuffers &framebuffers,
                                          uint32_t width, uint32_t height, nvrhi::IBuffer *pUniformBuffer,
@@ -1579,14 +1589,8 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
     const std::tuple<VkImage, VkImageView, VkFormat> glassMask =
         framebuffers.GetImageHandles(FB_IMAGE_INDEX_Q2_GLASS_FILTER, frameIndex);
 
-    if (std::get<0>(finalImage) == VK_NULL_HANDLE || std::get<1>(finalImage) == VK_NULL_HANDLE ||
-        std::get<2>(finalImage) == VK_FORMAT_UNDEFINED ||
-        std::get<0>(screenEmission) == VK_NULL_HANDLE || std::get<1>(screenEmission) == VK_NULL_HANDLE ||
-        std::get<2>(screenEmission) == VK_FORMAT_UNDEFINED ||
-        std::get<0>(depthNdc) == VK_NULL_HANDLE || std::get<1>(depthNdc) == VK_NULL_HANDLE ||
-        std::get<2>(depthNdc) == VK_FORMAT_UNDEFINED ||
-        std::get<0>(storageImage) == VK_NULL_HANDLE || std::get<1>(storageImage) == VK_NULL_HANDLE ||
-        std::get<2>(storageImage) == VK_FORMAT_UNDEFINED)
+    if (!HasValidFbImage(finalImage) || !HasValidFbImage(screenEmission) ||
+        !HasValidFbImage(depthNdc) || !HasValidFbImage(storageImage))
     {
         if (!warnedMissingTargets)
         {
@@ -1599,12 +1603,8 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
 
     // The three smoke images are optional, unlike the four above: an invalid handle is not a reason
     // to skip the world half, it only leaves the smoke set 4 unbuilt. It is reported once.
-    if ((std::get<0>(smokeDepthWorld) == VK_NULL_HANDLE || std::get<1>(smokeDepthWorld) == VK_NULL_HANDLE ||
-         std::get<2>(smokeDepthWorld) == VK_FORMAT_UNDEFINED) ||
-        (std::get<0>(smokePingLfSh) == VK_NULL_HANDLE || std::get<1>(smokePingLfSh) == VK_NULL_HANDLE ||
-         std::get<2>(smokePingLfSh) == VK_FORMAT_UNDEFINED) ||
-        (std::get<0>(smokePingLfCocg) == VK_NULL_HANDLE || std::get<1>(smokePingLfCocg) == VK_NULL_HANDLE ||
-         std::get<2>(smokePingLfCocg) == VK_FORMAT_UNDEFINED))
+    if (!HasValidFbImage(smokeDepthWorld) || !HasValidFbImage(smokePingLfSh) ||
+        !HasValidFbImage(smokePingLfCocg))
     {
         if (!warnedMissingSmokeTargets)
         {
@@ -1619,6 +1619,12 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
     // or re-created one rebuilds the slot once and then stays. The state announcement below still
     // has to happen, because a render-target wrap keeps no state between command lists
     // (RhiTextureSource.h:56-70).
+    const TargetHandleBundle bundle{
+        finalImage, screenEmission, depthNdc, storageImage,
+        smokeDepthWorld, smokePingLfSh, smokePingLfCocg, glassMask,
+        framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, frameIndex),
+        framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, frameIndex),
+    };
     const bool targetChanged =
         !target.valid ||
         target.finalImage != std::get<0>(finalImage) ||
@@ -1628,18 +1634,12 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         target.smokeDepthWorldImage != std::get<0>(smokeDepthWorld) ||
         target.smokePingLfShImage != std::get<0>(smokePingLfSh) ||
         target.smokePingLfCocgImage != std::get<0>(smokePingLfCocg) ||
+        target.glassMaskImage != std::get<0>(glassMask) ||
         target.width != width || target.height != height;
 
     if (targetChanged)
     {
         ReleaseTarget(target);
-
-        TargetHandleBundle bundle{
-            finalImage, screenEmission, depthNdc, storageImage,
-            smokeDepthWorld, smokePingLfSh, smokePingLfCocg, glassMask,
-            framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, frameIndex),
-            framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, frameIndex),
-        };
         if (!CreateTargetObjects(target, bundle, frameIndex, width, height))
         {
             ReleaseTarget(target);
@@ -1957,6 +1957,7 @@ bool RhiRasterOverlayPass::CreateTargetObjects(
     target.smokeDepthWorldImage = std::get<0>(smokeDepthWorld);
     target.smokePingLfShImage = std::get<0>(smokePingLfSh);
     target.smokePingLfCocgImage = std::get<0>(smokePingLfCocg);
+    target.glassMaskImage = std::get<0>(glassMask);
     target.width = width;
     target.height = height;
     target.valid = true;
@@ -2634,6 +2635,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.smokeDepthWorldImage = VK_NULL_HANDLE;
     target.smokePingLfShImage = VK_NULL_HANDLE;
     target.smokePingLfCocgImage = VK_NULL_HANDLE;
+    target.glassMaskImage = VK_NULL_HANDLE;
     target.width = 0;
     target.height = 0;
     target.valid = false;

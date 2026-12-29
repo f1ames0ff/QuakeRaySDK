@@ -333,16 +333,10 @@ private:
         VkBuffer lightStagingHandles[6] = {};
         nvrhi::BufferHandle lightStagingWraps[6];
 
-        VkBuffer gridBuildHandles[9] = {};
+        VkBuffer gridBuildHandles[7] = {};
         nvrhi::BufferHandle gridObbWrap;
         VkBuffer gridObbStagingHandle = VK_NULL_HANDLE;
         nvrhi::BufferHandle gridObbStagingWrap;
-        nvrhi::BufferHandle gridSourceChunkMaskWrap;
-        VkBuffer gridSourceChunkMaskStagingHandle = VK_NULL_HANDLE;
-        nvrhi::BufferHandle gridSourceChunkMaskStagingWrap;
-        nvrhi::BufferHandle gridChunkAabbWrap;
-        VkBuffer gridChunkAabbStagingHandle = VK_NULL_HANDLE;
-        nvrhi::BufferHandle gridChunkAabbStagingWrap;
         nvrhi::BindingSetHandle gridBuildSet;
     };
 
@@ -382,7 +376,7 @@ private:
     void ReleaseLightSetVariants(Target &target, bool retire);
     bool RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     void RecordFrameGridAuxCopies(nvrhi::ICommandList *pCommandList, Target &target,
-                                  const VkBuffer stagings[3], const uint64_t sizes[3],
+                                  VkBuffer obbStaging, uint64_t obbCopySize,
                                   uint32_t frameIndex);
     bool CreateGridBuildPipeline();
     bool PrepareGridBuildSet(Target &target);

@@ -3212,6 +3212,7 @@ struct E2eQuadSpec
     std::array<float, 4> color0 = { { 1.0f, 1.0f, 1.0f, 1.0f } };
     std::array<float, 4> color2 = { { 0.0f, 0.0f, 0.0f, 0.0f } };
     float roughness = 0.0f;
+    float emission = 0.0f;
 };
 
 struct E2eViewSpec
@@ -3223,6 +3224,12 @@ struct E2eViewSpec
     QrMediaType cameraMedia = QR_MEDIA_TYPE_VACUUM;
     float iorWater = 1.60f;
     std::array<float, 3> waterColor = { { 0.95f, 0.95f, 0.95f } };
+    std::array<float, 3> acidColor = { { 0.0f, 0.66f, 0.55f } };
+    float acidDensity = 10.0f;
+    bool murkEnabled = false;
+    float murkIntensity = 1.0f;
+    float murkDensity = 1.0f;
+    float fixedAlbedo = 0.0f;
     bool uploadClassicProxy = false;
     std::array<float, 3> classicPos = { { 0.0f, 0.0f, -6.0f } };
     float classicSize = 2.0f;
@@ -3231,6 +3238,8 @@ struct E2eViewSpec
     bool uploadSmokeOverlay = false;
     bool uploadCompactedSmokeBehindGlass = false;
     bool uploadPointLight = false;
+    std::array<float, 3> pointLightPos = { { 0.0f, 1.5f, -5.0f } };
+    float pointLightPower = 10.0f;
     bool uploadWaterlineDecal = false;
     QrMaterial waterlineDecalMat = QR_NO_MATERIAL;
     uint32_t captureAfterFrame = 5u;
@@ -3357,6 +3366,7 @@ public:
             geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
             geom.geomMaterial.layerMaterials[0] = q.material;
             geom.defaultRoughness = q.roughness;
+            geom.defaultEmission = q.emission;
             geom.transform = identity;
             CheckQrOk(qrUploadGeometry(instance, &geom), "upload e2e static quad");
         }
@@ -3375,12 +3385,12 @@ public:
         m_pendingBursts = bursts;
     }
 
-    void UploadE2ePointLight()
+    void UploadE2ePointLight(const E2eViewSpec &vs)
     {
         QrSphericalLightUploadInfo li = {};
         li.uniqueID = 9001ull;
-        li.color = { { 10.0f, 10.0f, 10.0f } };
-        li.position = { { 0.0f, 1.5f, -5.0f } };
+        li.color = { { vs.pointLightPower, vs.pointLightPower, vs.pointLightPower } };
+        li.position = { { vs.pointLightPos[0], vs.pointLightPos[1], vs.pointLightPos[2] } };
         li.radius = 0.5f;
         CheckQrOk(qrUploadSphericalLight(instance, &li), "upload e2e spherical light");
     }
@@ -3555,7 +3565,7 @@ public:
     {
         if (viewSpec.uploadPointLight)
         {
-            UploadE2ePointLight();
+            UploadE2ePointLight(viewSpec);
         }
         if (viewSpec.uploadWaterlineDecal && viewSpec.waterlineDecalMat != QR_NO_MATERIAL)
         {
@@ -3716,6 +3726,66 @@ public:
         const float lowW = tLowMax >= tLowMin ? (tLowMax - tLowMin + 1.0f) : 0.0f;
         const float highW = tHighMax >= tHighMin ? (tHighMax - tHighMin + 1.0f) : 0.0f;
         return std::min(lowW, highW) / std::max(std::max(lowW, highW), 1.0f);
+    }
+
+    uint32_t CountDarkPixels(uint32_t cx, uint32_t cy, uint32_t halfSize,
+                             float maxLum, float &outMinGreen) const
+    {
+        const uint32_t x0 = cx > halfSize ? cx - halfSize : 0u;
+        const uint32_t x1 = std::min(m_rw, cx + halfSize);
+        const uint32_t y0 = cy > halfSize ? cy - halfSize : 0u;
+        const uint32_t y1 = std::min(m_rh, cy + halfSize);
+        uint32_t count = 0u;
+        float minG = 255.0f;
+        for (uint32_t y = y0; y < y1; y++)
+        {
+            const uint8_t *row = m_readbackBuf.data() + size_t(y) * m_rowPitch;
+            for (uint32_t x = x0; x < x1; x++)
+            {
+                const float r = float(row[x * 4u + 0u]);
+                const float g = float(row[x * 4u + 1u]);
+                const float b = float(row[x * 4u + 2u]);
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                minG = std::min(minG, g);
+                if (lum < maxLum)
+                {
+                    count++;
+                }
+            }
+        }
+        outMinGreen = minG;
+        return count;
+    }
+
+    void MeasureRoiGreenAndLum(uint32_t cx, uint32_t cy, uint32_t halfSize,
+                               float &outMinGreen, float &outMeanLum, float &outMaxLum) const
+    {
+        const uint32_t x0 = cx > halfSize ? cx - halfSize : 0u;
+        const uint32_t x1 = std::min(m_rw, cx + halfSize);
+        const uint32_t y0 = cy > halfSize ? cy - halfSize : 0u;
+        const uint32_t y1 = std::min(m_rh, cy + halfSize);
+        float minG = 255.0f;
+        float maxLum = 0.0f;
+        double sumLum = 0.0;
+        uint64_t count = 0u;
+        for (uint32_t y = y0; y < y1; y++)
+        {
+            const uint8_t *row = m_readbackBuf.data() + size_t(y) * m_rowPitch;
+            for (uint32_t x = x0; x < x1; x++)
+            {
+                const float r = float(row[x * 4u + 0u]);
+                const float g = float(row[x * 4u + 1u]);
+                const float b = float(row[x * 4u + 2u]);
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                minG = std::min(minG, g);
+                maxLum = std::max(maxLum, lum);
+                sumLum += double(lum);
+                count++;
+            }
+        }
+        outMinGreen = minG;
+        outMaxLum = maxLum;
+        outMeanLum = count > 0u ? float(sumLum / double(count)) : 0.0f;
     }
 
     E2eNailSilhouetteStats AnalyzeNailSilhouette(uint32_t cx, uint32_t cy, uint32_t halfSize) const
@@ -3931,6 +4001,7 @@ private:
         illum.neeLightSamples = 1u;
         illum.denoiserEnabled = QR_FALSE;
         illum.q2DepthGradMode = 1u;
+        illum.fixedAlbedo = vs.fixedAlbedo;
         if (vs.parallelAsyncIllum)
         {
             illum.lightVolumeEnabled = 1u;
@@ -3955,10 +4026,26 @@ private:
         rr.indexOfRefractionGlass = 1.52f;
         rr.indexOfRefractionWater = vs.iorWater;
         rr.waterColor = { vs.waterColor[0], vs.waterColor[1], vs.waterColor[2] };
-        rr.acidColor = { 0.0f, 0.66f, 0.55f };
-        rr.acidDensity = 10.0f;
+        rr.acidColor = { vs.acidColor[0], vs.acidColor[1], vs.acidColor[2] };
+        rr.acidDensity = vs.acidDensity;
         rr.waterTextureAreaScale = 1.0f;
         rr.glassParticles = QR_TRUE;
+
+        QrPostEffectsBloomParams fxBloom = {};
+        fxBloom.isActive = QR_FALSE;
+        QrPostEffectsUnderwaterParams fxUnderwater = {};
+        QrDrawFramePostEffectsParams postFx = {};
+        if (vs.murkEnabled)
+        {
+            bloom.bloomIntensity = 0.0f;
+            fxUnderwater.isActive = QR_TRUE;
+            fxUnderwater.murkIntensity = vs.murkIntensity;
+            fxUnderwater.murkDensity = vs.murkDensity;
+            fxUnderwater.murkSoftnessConfigured = QR_TRUE;
+            fxUnderwater.murkSoftness = 1.0f;
+            postFx.pBloom = &fxBloom;
+            postFx.pUnderwater = &fxUnderwater;
+        }
 
         QrDrawFrameInfo draw = {};
         qray::Matrix::GetViewMatrix(draw.view, vs.camPos.data(), vs.pitchRad, vs.yawRad, 0.0f);
@@ -3979,6 +4066,10 @@ private:
         draw.pTexturesParams = &tex;
         draw.pIlluminationParams = &illum;
         draw.pReflectRefractParams = &rr;
+        if (vs.murkEnabled)
+        {
+            draw.postEffectParams = postFx;
+        }
         CheckQrOk(qrDrawFrame(instance, &draw), "draw e2e frame");
     }
 };
@@ -4547,6 +4638,324 @@ void VerifyNail3DConeShapeAndSkinUvThroughWater(GpuParticleE2eHarness &h)
     }
 }
 
+using E2eFloat4 = std::array<float, 4>;
+
+struct E2eHorizQuadBounds
+{
+    float y = 0.0f;
+    float x0 = 0.0f;
+    float x1 = 0.0f;
+    float z0 = 0.0f;
+    float z1 = 0.0f;
+};
+
+E2eQuadSpec MakeHorizontalQuad(uint64_t id,
+                               QrGeometryPassThroughType pt,
+                               QrMaterial mat,
+                               const E2eHorizQuadBounds &b,
+                               E2eFloat4 color0,
+                               float emission)
+{
+    E2eQuadSpec q = {};
+    q.uniqueID = id;
+    q.passThrough = pt;
+    q.material = mat;
+    q.normal = { { 0.0f, 1.0f, 0.0f } };
+    q.corners[0] = { { b.x0, b.y, b.z1 } };
+    q.corners[1] = { { b.x1, b.y, b.z1 } };
+    q.corners[2] = { { b.x1, b.y, b.z0 } };
+    q.corners[3] = { { b.x0, b.y, b.z0 } };
+    q.color0 = color0;
+    q.roughness = 0.75f;
+    q.emission = emission;
+    return q;
+}
+
+E2eViewSpec MakeMurkyPoolView(bool isAcid, float fixedAlbedo = 0.0f)
+{
+    const float degToRad = 3.14159265f / 180.0f;
+    E2eViewSpec vs = {};
+    vs.camPos = { { -1.8f, 1.55f, 1.8f } };
+    vs.pitchRad = -38.0f * degToRad;
+    vs.yawRad = -22.0f * degToRad;
+    vs.skyColor = { { 0.04f, 0.07f, 0.04f } };
+    vs.iorWater = 1.33f;
+    vs.waterColor = { { 0.671f, 0.757f, 0.824f } };
+    vs.acidColor = isAcid
+        ? std::array<float, 3>{ { 0.478f, 0.561f, 0.082f } }
+        : std::array<float, 3>{ { 0.671f, 0.757f, 0.824f } };
+    vs.acidDensity = 0.0f;
+    vs.murkEnabled = true;
+    vs.murkIntensity = 1.0f;
+    vs.murkDensity = 1.0f;
+    vs.fixedAlbedo = fixedAlbedo;
+    vs.parallelAsyncIllum = true;
+    vs.uploadPointLight = true;
+    vs.pointLightPos = { { -0.71f, 1.8f, -0.89f } };
+    vs.pointLightPower = 16.0f;
+    vs.captureAfterFrame = 12u;
+    vs.maxPollFrames = 24u;
+    return vs;
+}
+
+std::vector<E2eQuadSpec> BuildMurkyPoolQuads(
+    const GpuParticleE2eHarness &h,
+    QrGeometryPassThroughType liquidType,
+    bool addDarkRef,
+    bool addEmissiveRef)
+{
+    const E2eFloat4 white = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const E2eFloat4 grey = { { 0.45f, 0.45f, 0.45f, 1.0f } };
+    std::vector<E2eQuadSpec> quads = {
+        MakeHorizontalQuad(310ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
+                           { -1.25f, -8.0f, 8.0f, -8.0f, 2.0f }, grey, 0.0f),
+        MakeHorizontalQuad(311ull, liquidType, h.waterMat,
+                           { 0.0f, -8.0f, 8.0f, -8.0f, 0.9f }, white, 0.0f),
+        MakeHorizontalQuad(312ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
+                           { 0.05f, -8.0f, 8.0f, 0.9f, 5.0f }, grey, 0.0f),
+    };
+    if (addDarkRef)
+    {
+        quads.push_back(MakeHorizontalQuad(
+            313ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.darkMat,
+            { -1.22f, -1.06f, -0.36f, -1.24f, -0.54f }, white, 0.0f));
+    }
+    if (addEmissiveRef)
+    {
+        quads.push_back(MakeHorizontalQuad(
+            314ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
+            { -1.22f, -0.96f, -0.46f, -1.14f, -0.64f },
+            { { 0.9f, 1.0f, 0.45f, 1.0f } }, 18.0f));
+    }
+    return quads;
+}
+
+QrParticleBurstInfo MakeRestingFloorBurst(
+    std::array<float, 3> pos,
+    float size,
+    std::array<float, 3> rgb,
+    uint32_t mode,
+    uint32_t flags,
+    float emission = 0.0f)
+{
+    QrParticleBurstInfo b = MakeE2eBurst(pos[0], pos[1], pos[2], size, rgb, mode, flags);
+    b.direction = { { 1.0f, 0.0f, 0.0f } };
+    b.speedMin = 0.001f;
+    b.speedMax = 0.001f;
+    b.gravityScale = 1.0f;
+    b.restitution = 0.0f;
+    b.friction = 1.0f;
+    b.count = 3u;
+    b.emission = emission;
+    return b;
+}
+
+void VerifyMurkyPoolGreyMode(
+    GpuParticleE2eHarness &h,
+    const E2eViewSpec &vs,
+    const char *label,
+    float baseLum,
+    float refMinG)
+{
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT;
+    const std::array<float, 3> floorPos = { { -0.7124f, -1.20f, -0.8918f } };
+    const float darkFloor = std::max(0.0f, refMinG * 0.85f - 4.0f);
+    const QrGeometryPassThroughType liquidType =
+        std::strcmp(label, "acid") == 0
+            ? QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT
+            : QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+
+    E2eViewSpec greyVs = vs;
+    greyVs.fixedAlbedo = 2.0f;
+    float greyRefMinG = 0.0f;
+    float greyRefMeanLum = 0.0f;
+    float greyRefMaxLum = 0.0f;
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, true, false));
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(greyVs);
+    h.MeasureRoiGreenAndLum(cx, cy, 24u, greyRefMinG, greyRefMeanLum, greyRefMaxLum);
+
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, false, false));
+    float greyMinG = 0.0f;
+    float greyMeanLum = 0.0f;
+    float greyMaxLum = 0.0f;
+    h.ResetAndSpawnBursts({ MakeRestingFloorBurst(floorPos, 0.55f, { { 0.04f, 0.04f, 0.04f } },
+                                                  QR_GPU_PARTICLE_RENDER_NAIL_3D, restFlags) });
+    h.RunAndCapture(greyVs);
+    h.MeasureRoiGreenAndLum(cx, cy, 24u, greyMinG, greyMeanLum, greyMaxLum);
+    std::cout << "qray_gpu_particles_smoke [e2e_murky_" << label << "_grey_nail]: greyMinG="
+              << greyMinG << " greyMeanLum=" << greyMeanLum << " greyMaxLum=" << greyMaxLum
+              << " greyRefMinG=" << greyRefMinG << " greyRefMaxLum=" << greyRefMaxLum
+              << " refMinG=" << refMinG << '\n';
+    Require(greyMinG >= darkFloor,
+            std::string("Grey-mode submerged nail punched below murk floor in ") + label);
+    Require(greyMaxLum <= std::max(baseLum, greyRefMaxLum) * 1.18f + 8.0f,
+            std::string("Grey-mode submerged nail exceeded 3D reference brightness in ") + label);
+}
+
+void VerifyMurkyPoolSubmergedParticles(
+    GpuParticleE2eHarness &h,
+    const E2eViewSpec &vs,
+    const char *label,
+    float baseLum,
+    float refMinG,
+    float refMaxLum)
+{
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT;
+    const std::array<float, 3> floorPos = { { -0.7124f, -1.20f, -0.8918f } };
+
+    auto checkParticle = [&](const char *tag,
+                             const std::vector<QrParticleBurstInfo> &bursts,
+                             const E2eViewSpec &view,
+                             float allowedDarkFloor,
+                             float allowedBrightCeil) {
+        float minG = 0.0f;
+        float meanLum = 0.0f;
+        float maxLum = 0.0f;
+        h.ResetAndSpawnBursts(bursts);
+        h.RunAndCapture(view);
+        h.MeasureRoiGreenAndLum(cx, cy, 24u, minG, meanLum, maxLum);
+        std::cout << "qray_gpu_particles_smoke [e2e_murky_" << label << "_" << tag << "]: minG="
+                  << minG << " meanLum=" << meanLum << " maxLum=" << maxLum
+                  << " refMinG=" << refMinG << " refMaxLum=" << refMaxLum << '\n';
+        Require(minG >= allowedDarkFloor,
+                std::string("Submerged ") + tag + " punched dark hole through murky " + label);
+        Require(maxLum <= allowedBrightCeil,
+                std::string("Submerged ") + tag + " exceeded murky " + label + " brightness cap");
+    };
+
+    const float darkFloor = std::max(0.0f, refMinG * 0.85f - 4.0f);
+    const float brightCeil = std::max(baseLum, refMaxLum) * 1.18f + 8.0f;
+
+    checkParticle("nail", { MakeRestingFloorBurst(floorPos, 0.55f, { { 0.04f, 0.04f, 0.04f } },
+                                                  QR_GPU_PARTICLE_RENDER_NAIL_3D, restFlags) },
+                  vs, darkFloor, brightCeil);
+    checkParticle("blood", { MakeRestingFloorBurst(floorPos, 0.45f, { { 0.068f, 0.0f, 0.0f } },
+                                                   QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, restFlags) },
+                  vs, darkFloor, brightCeil);
+    checkParticle("chip", { MakeRestingFloorBurst(floorPos, 0.45f, { { 0.64f, 0.59f, 0.50f } },
+                                                  QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, restFlags) },
+                  vs, darkFloor, brightCeil);
+
+    E2eViewSpec classicVs = vs;
+    classicVs.uploadClassicProxy = true;
+    classicVs.classicPos = floorPos;
+    classicVs.classicSize = 0.55f;
+    classicVs.classicPackedColor = 0xFF0A0A20u;
+    checkParticle("classic", {}, classicVs, darkFloor, brightCeil);
+
+    // Emissive particle should still glow visibly through the murk, matching the 3D emissive LED.
+    float emisMinG = 0.0f;
+    float emisMeanLum = 0.0f;
+    float emisMaxLum = 0.0f;
+    h.ResetAndSpawnBursts({ MakeRestingFloorBurst(
+        floorPos, 0.60f, { { 0.9f, 1.0f, 0.45f } },
+        QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, restFlags | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT, 24.0f) });
+    h.RunAndCapture(vs);
+    h.MeasureRoiGreenAndLum(cx, cy, 24u, emisMinG, emisMeanLum, emisMaxLum);
+    std::cout << "qray_gpu_particles_smoke [e2e_murky_" << label << "_emis_part]: maxLum="
+              << emisMaxLum << " baseLum=" << baseLum << '\n';
+    Require(emisMaxLum > baseLum + 20.0f,
+            std::string("Emissive underwater particle must glow through murky ") + label);
+
+    // Dynamic camera pan and flat/grey albedo mode must preserve parity with the 3D reference.
+    E2eViewSpec panVs = vs;
+    panVs.camPos[0] += 0.35f;
+    panVs.yawRad += 0.06f;
+    checkParticle("pan_nail", { MakeRestingFloorBurst(floorPos, 0.55f, { { 0.04f, 0.04f, 0.04f } },
+                                                      QR_GPU_PARTICLE_RENDER_NAIL_3D, restFlags) },
+                  panVs, darkFloor, brightCeil);
+
+    VerifyMurkyPoolGreyMode(h, vs, label, baseLum, refMinG);
+}
+
+void VerifySubmergedMurkyLiquidNailCase(
+    GpuParticleE2eHarness &h,
+    QrGeometryPassThroughType liquidType,
+    const char *label)
+{
+    const bool isAcid = (liquidType == QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT);
+    const E2eViewSpec vs = MakeMurkyPoolView(isAcid);
+    const uint32_t cx = h.Width() / 2u;
+    const uint32_t cy = h.Height() / 2u;
+
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, false, false));
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(vs);
+    const E2eRoiStats baseRoi = h.AnalyzeRoi(cx, cy, 18u);
+    const float baseLum = 0.2126f * baseRoi.meanRgb[0] +
+                          0.7152f * baseRoi.meanRgb[1] +
+                          0.0722f * baseRoi.meanRgb[2];
+
+    float refMinG = 0.0f;
+    float refMeanLum = 0.0f;
+    float refMaxLum = 0.0f;
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, true, false));
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(vs);
+    h.MeasureRoiGreenAndLum(cx, cy, 24u, refMinG, refMeanLum, refMaxLum);
+
+    float emisRefMinG = 0.0f;
+    float emisRefMeanLum = 0.0f;
+    float emisRefMaxLum = 0.0f;
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, false, true));
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(vs);
+    h.MeasureRoiGreenAndLum(cx, cy, 24u, emisRefMinG, emisRefMeanLum, emisRefMaxLum);
+
+    std::cout << "qray_gpu_particles_smoke [e2e_murky_" << label << "_refs]: baseRgb=("
+              << baseRoi.meanRgb[0] << "," << baseRoi.meanRgb[1] << "," << baseRoi.meanRgb[2]
+              << ") refMinG=" << refMinG << " refMaxLum=" << refMaxLum
+              << " emisRefMaxLum=" << emisRefMaxLum << '\n';
+    Require(baseRoi.meanRgb[1] > 15.0f,
+            std::string("Murky ") + label + " baseline pool floor must be visibly lit");
+    Require(emisRefMaxLum > baseLum + 20.0f,
+            std::string("Emissive 3D reference must glow through murky ") + label);
+
+    h.UploadStaticQuads(BuildMurkyPoolQuads(h, liquidType, false, false));
+    VerifyMurkyPoolSubmergedParticles(h, vs, label, baseLum, refMinG, refMaxLum);
+
+    // Dry ledge dark nail must remain crisp above water.
+    const float degToRad = 3.14159265f / 180.0f;
+    E2eViewSpec ledgeVs = vs;
+    ledgeVs.camPos = { { -1.2f, 1.55f, 2.5f } };
+    ledgeVs.pitchRad = -45.0f * degToRad;
+    ledgeVs.yawRad = -18.0f * degToRad;
+    float ledgeBaseMinG = 0.0f;
+    float ledgeBaseLum = 0.0f;
+    float ledgeBaseMaxLum = 0.0f;
+    h.ResetAndSpawnBursts({});
+    h.RunAndCapture(ledgeVs);
+    h.MeasureRoiGreenAndLum(cx, cy, 18u, ledgeBaseMinG, ledgeBaseLum, ledgeBaseMaxLum);
+
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT;
+    h.ResetAndSpawnBursts({ MakeRestingFloorBurst(
+        { { -0.72f, 0.14f, 1.03f } }, 0.55f, { { 0.04f, 0.04f, 0.04f } },
+        QR_GPU_PARTICLE_RENDER_NAIL_3D, restFlags) });
+    h.RunAndCapture(ledgeVs);
+    float aboveMinG = 0.0f;
+    const uint32_t aboveDarkPx = h.CountDarkPixels(cx, cy, 24u, ledgeBaseLum * 0.50f, aboveMinG);
+    std::cout << "qray_gpu_particles_smoke [e2e_murky_" << label << "_ledge]: ledgeBaseLum="
+              << ledgeBaseLum << " aboveDarkPx=" << aboveDarkPx << " aboveMinG=" << aboveMinG << '\n';
+    Require(aboveDarkPx >= 10u && aboveMinG < ledgeBaseLum * 0.55f,
+            std::string("Above-water dark nail on dry ledge must stay crisp for ") + label);
+}
+
+void VerifySubmergedMurkyLiquidNailOcclusion(GpuParticleE2eHarness &h)
+{
+    VerifySubmergedMurkyLiquidNailCase(
+        h, QR_GEOMETRY_PASS_THROUGH_TYPE_ACID_REFLECT_REFRACT, "acid");
+    VerifySubmergedMurkyLiquidNailCase(
+        h, QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT, "water");
+}
+
 void RunGpuParticleReflRefrEndToEndTests(const std::string &shaderDir, const char *assetsArg)
 {
     std::string blueNoisePath;
@@ -4596,6 +5005,7 @@ void RunGpuParticleReflRefrEndToEndTests(const std::string &shaderDir, const cha
     VerifyCompactedVolumetricSmokeBehindGlass(harness);
     VerifyWaterlineDecalAndWaterContactWetness(harness);
     VerifyNail3DConeShapeAndSkinUvThroughWater(harness);
+    VerifySubmergedMurkyLiquidNailOcclusion(harness);
 
     Require(harness.validationErrors.load(std::memory_order_relaxed) == 0u,
             "Vulkan validation errors during E2E GPU particle reflect/refract suite");

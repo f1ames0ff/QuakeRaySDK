@@ -599,6 +599,7 @@ public:
     bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
     void FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) const;
     void FillComposePostGpuTimings(QrComposePostGpuTimings &outTimings) const;
+    void FillWaterGpuTimings(QrWaterGpuTimings &outTimings) const;
 
     void SetParallelCommandRecordingEnabled(bool enable) { commandRecorder.SetEnabled(enable); }
     bool IsParallelCommandRecordingEnabled() const { return commandRecorder.IsEnabled(); }
@@ -1095,6 +1096,9 @@ private:
         INTERNAL_GPU_PASS_COMPOSE_OPTICAL = rhi::IDTECH8_TIMER_COMPOSE_OPTICAL,
         INTERNAL_GPU_PASS_POST_FINISH = rhi::IDTECH8_TIMER_POST_FINISH,
         INTERNAL_GPU_PASS_POST_COPY = rhi::IDTECH8_TIMER_POST_COPY,
+        INTERNAL_GPU_PASS_WATER_CAUSTICS = rhi::IDTECH8_TIMER_WATER_CAUSTICS,
+        INTERNAL_GPU_PASS_WATER_MURK = rhi::IDTECH8_TIMER_WATER_MURK,
+        INTERNAL_GPU_PASS_LIQUID_WAVES = rhi::IDTECH8_TIMER_LIQUID_WAVES,
         INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT
     };
 

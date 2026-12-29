@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -285,6 +286,12 @@ public:
     void SetVolumetricSmoke(const VolumetricSmokeInput &input) { volumetricSmokeInput = input; }
     void SetGpuParticlePool(nvrhi::IBuffer *pBuffer);
     void SetParticlesAndSmokeActive(bool active) { particlesAndSmokeActive = active; }
+    void SetSceneFeatureFlags(bool hasWater, bool hasGlass, bool hasPortals)
+    {
+        waterActive = hasWater;
+        glassActive = hasGlass;
+        portalsActive = hasPortals;
+    }
 
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
@@ -384,6 +391,7 @@ private:
                               const char *pName,
                               nvrhi::ComputePipelineHandle &outPipeline);
     bool CreateRtPipeline();
+    nvrhi::IComputePipeline *GetOrCreatePipeline(uint32_t variantMask);
 
     bool ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
                               nvrhi::rt::IAccelStruct *pTopLevel,
@@ -451,10 +459,10 @@ private:
     rhi::RhiTextureTable *textureTable = nullptr;
     const RhiRtPrimaryPass *primaryPass = nullptr;
 
-    // The reflect/refraction compute shader with SpecId 0 set to primaryRaysMaxAlbedoLayers (2).
+    // The reflect/refraction compute shader specialized on (particles, water, glass, portals).
+    static constexpr uint32_t kPipelineVariantCount = 16u;
     nvrhi::ShaderHandle raygenShader;
-    nvrhi::ShaderHandle specializedRaygenShader;
-    nvrhi::ShaderHandle specializedRaygenNoParticlesShader;
+    std::array<nvrhi::ShaderHandle, kPipelineVariantCount> specializedShaders;
 
     // The four layouts this module owns: set 1 (the exact 24 items above), set 9 (the one portal
     // constant buffer), set 7 (a bindless cube table like the siblings' placeholder) and set 8
@@ -516,11 +524,13 @@ private:
     nvrhi::BindingSetHandle renderCubemapSet;
     bool dummyCubemapCleared = false;
 
-    // Specialized compute pipelines for reflection/refraction (Compute + inline RayQuery):
-    // with and without particle/smoke proxy tracing.
-    nvrhi::ComputePipelineHandle pipeline;
-    nvrhi::ComputePipelineHandle pipelineNoParticles;
+    // Specialized compute pipelines for reflection/refraction (Compute + inline RayQuery),
+    // keyed by bitmask: bit0=particles/smoke, bit1=water/acid, bit2=glass, bit3=portals.
+    std::array<nvrhi::ComputePipelineHandle, kPipelineVariantCount> pipelines;
     bool particlesAndSmokeActive = true;
+    bool waterActive = true;
+    bool glassActive = true;
+    bool portalsActive = true;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

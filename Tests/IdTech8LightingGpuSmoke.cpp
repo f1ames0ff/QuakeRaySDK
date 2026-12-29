@@ -6996,86 +6996,127 @@ bool RunScenario23RayOnlyNonEmissiveWrcCache(SmokeHarness &h)
 
 }
 
-bool UploadScenario30TwoRooms(QrInstance instance, QrMaterial whiteMat, bool openDoorway)
+bool UploadScenario30ClusterQuad(QrInstance instance, const QuadSpec &spec, uint32_t cluster)
+{
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(spec.pts[i], 3, verts[i].position);
+        std::copy_n(spec.normal, 3, verts[i].normal);
+        verts[i].texCoord[0] = uvs[i][0];
+        verts[i].texCoord[1] = uvs[i][1];
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = cluster;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = spec.uniqueID;
+    geom.flags = spec.flags;
+    geom.geomType = spec.geomType;
+    geom.passThroughType = spec.passThrough;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { spec.color[0], spec.color[1], spec.color[2], 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = spec.mat0;
+    geom.defaultRoughness = spec.roughness;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "Scenario 30 upload cluster quad");
+}
+
+bool UploadScenario30Face(QrInstance instance, QrMaterial mat, uint64_t id,
+                          uint32_t cluster, const float pts[4][3], const float n[3])
+{
+    QuadSpec q = {};
+    q.mat0 = mat;
+    q.uniqueID = id;
+    q.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    q.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, q.pts[i]);
+    }
+    std::copy_n(n, 3, q.normal);
+    q.color[0] = 0.65f;
+    q.color[1] = 0.65f;
+    q.color[2] = 0.65f;
+    q.roughness = 0.85f;
+    return UploadScenario30ClusterQuad(instance, q, cluster);
+}
+
+bool UploadScenario30Box(QrInstance instance, QrMaterial mat, uint64_t idBase,
+                         uint32_t cluster, const float lo[3], const float hi[3])
+{
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f }, nDn[3] = { 0.0f, 0.0f, -1.0f };
+    const float nR[3] = { 1.0f, 0.0f, 0.0f }, nL[3] = { -1.0f, 0.0f, 0.0f };
+    const float nF[3] = { 0.0f, -1.0f, 0.0f }, nB[3] = { 0.0f, 1.0f, 0.0f };
+    const float fS[4][3] = { { lo[0], lo[1], lo[2] }, { hi[0], lo[1], lo[2] },
+                             { hi[0], lo[1], hi[2] }, { lo[0], lo[1], hi[2] } };
+    const float bS[4][3] = { { hi[0], hi[1], lo[2] }, { lo[0], hi[1], lo[2] },
+                             { lo[0], hi[1], hi[2] }, { hi[0], hi[1], hi[2] } };
+    const float lS[4][3] = { { lo[0], hi[1], lo[2] }, { lo[0], lo[1], lo[2] },
+                             { lo[0], lo[1], hi[2] }, { lo[0], hi[1], hi[2] } };
+    const float rS[4][3] = { { hi[0], lo[1], lo[2] }, { hi[0], hi[1], lo[2] },
+                             { hi[0], hi[1], hi[2] }, { hi[0], lo[1], hi[2] } };
+    const float tS[4][3] = { { lo[0], lo[1], hi[2] }, { hi[0], lo[1], hi[2] },
+                             { hi[0], hi[1], hi[2] }, { lo[0], hi[1], hi[2] } };
+    const float dS[4][3] = { { lo[0], hi[1], lo[2] }, { hi[0], hi[1], lo[2] },
+                             { hi[0], lo[1], lo[2] }, { lo[0], lo[1], lo[2] } };
+    return UploadScenario30Face(instance, mat, idBase + 0u, cluster, fS, nF) &&
+           UploadScenario30Face(instance, mat, idBase + 1u, cluster, bS, nB) &&
+           UploadScenario30Face(instance, mat, idBase + 2u, cluster, lS, nL) &&
+           UploadScenario30Face(instance, mat, idBase + 3u, cluster, rS, nR) &&
+           UploadScenario30Face(instance, mat, idBase + 4u, cluster, tS, nUp) &&
+           UploadScenario30Face(instance, mat, idBase + 5u, cluster, dS, nDn);
+}
+
+bool UploadScenario30XSlab(QrInstance instance, QrMaterial mat, uint64_t idBase,
+                           uint32_t cluster, float x0, float x1)
+{
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f }, nDn[3] = { 0.0f, 0.0f, -1.0f };
+    const float nF[3] = { 0.0f, -1.0f, 0.0f }, nB[3] = { 0.0f, 1.0f, 0.0f };
+    const float fl[4][3] = { { x0, -6.0f, 0.0f }, { x1, -6.0f, 0.0f },
+                             { x1, 6.0f, 0.0f }, { x0, 6.0f, 0.0f } };
+    const float ce[4][3] = { { x0, 6.0f, 4.0f }, { x1, 6.0f, 4.0f },
+                             { x1, -6.0f, 4.0f }, { x0, -6.0f, 4.0f } };
+    const float wB[4][3] = { { x0, 6.0f, 0.0f }, { x1, 6.0f, 0.0f },
+                             { x1, 6.0f, 4.0f }, { x0, 6.0f, 4.0f } };
+    const float wF[4][3] = { { x1, -6.0f, 0.0f }, { x0, -6.0f, 0.0f },
+                             { x0, -6.0f, 4.0f }, { x1, -6.0f, 4.0f } };
+    return UploadScenario30Face(instance, mat, idBase + 0u, cluster, fl, nUp) &&
+           UploadScenario30Face(instance, mat, idBase + 1u, cluster, ce, nDn) &&
+           UploadScenario30Face(instance, mat, idBase + 2u, cluster, wB, nF) &&
+           UploadScenario30Face(instance, mat, idBase + 3u, cluster, wF, nB);
+}
+
+bool UploadScenario30PillarRoom(QrInstance instance, QrMaterial mat)
 {
     if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 30 begin static geometries"))
     {
         return false;
     }
+    const float nR[3] = { 1.0f, 0.0f, 0.0f }, nL[3] = { -1.0f, 0.0f, 0.0f };
+    const float wR[4][3] = { { 6.0f, 6.0f, 0.0f }, { 6.0f, -6.0f, 0.0f },
+                             { 6.0f, -6.0f, 4.0f }, { 6.0f, 6.0f, 4.0f } };
+    const float wL[4][3] = { { -6.0f, -6.0f, 0.0f }, { -6.0f, 6.0f, 0.0f },
+                             { -6.0f, 6.0f, 4.0f }, { -6.0f, -6.0f, 4.0f } };
 
-    const uint32_t flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
-    const auto wall = [&](uint64_t id,
-                          const float p0[3], const float p1[3],
-                          const float p2[3], const float p3[3],
-                          const float n[3]) -> bool {
-        QuadSpec q = {};
-        q.mat0 = whiteMat;
-        q.uniqueID = id;
-        q.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        q.flags = flags;
-        std::copy_n(p0, 3, q.pts[0]);
-        std::copy_n(p1, 3, q.pts[1]);
-        std::copy_n(p2, 3, q.pts[2]);
-        std::copy_n(p3, 3, q.pts[3]);
-        std::copy_n(n, 3, q.normal);
-        q.color[0] = 0.65f;
-        q.color[1] = 0.65f;
-        q.color[2] = 0.65f;
-        q.roughness = 0.85f;
-        return UploadQuad(instance, q);
-    };
-
-    const auto uploadBoxShell = [&](uint64_t idBase, float y0, float y1) -> bool {
-        const float nUp[3] = { 0.0f, 0.0f, 1.0f };
-        const float nDn[3] = { 0.0f, 0.0f, -1.0f };
-        const float nR[3] = { 1.0f, 0.0f, 0.0f };
-        const float nL[3] = { -1.0f, 0.0f, 0.0f };
-        const float f0[3] = { -3.0f, y0, 0.0f }, f1[3] = { 3.0f, y0, 0.0f },
-                    f2[3] = { 3.0f, y1, 0.0f }, f3[3] = { -3.0f, y1, 0.0f };
-        const float c0[3] = { -3.0f, y1, 3.5f }, c1[3] = { 3.0f, y1, 3.5f },
-                    c2[3] = { 3.0f, y0, 3.5f }, c3[3] = { -3.0f, y0, 3.5f };
-        const float l0[3] = { -3.0f, y0, 0.0f }, l1[3] = { -3.0f, y1, 0.0f },
-                    l2[3] = { -3.0f, y1, 3.5f }, l3[3] = { -3.0f, y0, 3.5f };
-        const float r0[3] = { 3.0f, y1, 0.0f }, r1[3] = { 3.0f, y0, 0.0f },
-                    r2[3] = { 3.0f, y0, 3.5f }, r3[3] = { 3.0f, y1, 3.5f };
-        return wall(idBase + 0u, f0, f1, f2, f3, nUp) &&
-               wall(idBase + 1u, c0, c1, c2, c3, nDn) &&
-               wall(idBase + 2u, l0, l1, l2, l3, nR) &&
-               wall(idBase + 3u, r0, r1, r2, r3, nL);
-    };
-
-    const auto uploadDividingWall = [&](uint64_t idBase, float y, float ny) -> bool {
-        const float n[3] = { 0.0f, ny, 0.0f };
-        if (!openDoorway)
-        {
-            const float a[3] = { -3.0f, y, 0.0f }, b[3] = { 3.0f, y, 0.0f },
-                        c[3] = { 3.0f, y, 3.5f }, d[3] = { -3.0f, y, 3.5f };
-            return wall(idBase, a, b, c, d, n);
-        }
-        const float lj0[3] = { -3.0f, y, 0.0f }, lj1[3] = { -0.9f, y, 0.0f },
-                    lj2[3] = { -0.9f, y, 3.5f }, lj3[3] = { -3.0f, y, 3.5f };
-        const float rj0[3] = { 0.9f, y, 0.0f }, rj1[3] = { 3.0f, y, 0.0f },
-                    rj2[3] = { 3.0f, y, 3.5f }, rj3[3] = { 0.9f, y, 3.5f };
-        const float tl0[3] = { -0.9f, y, 2.4f }, tl1[3] = { 0.9f, y, 2.4f },
-                    tl2[3] = { 0.9f, y, 3.5f }, tl3[3] = { -0.9f, y, 3.5f };
-        return wall(idBase + 0u, lj0, lj1, lj2, lj3, n) &&
-               wall(idBase + 1u, rj0, rj1, rj2, rj3, n) &&
-               wall(idBase + 2u, tl0, tl1, tl2, tl3, n);
-    };
-
-    const float nBackA[3] = { 0.0f, 1.0f, 0.0f };
-    const float ba0[3] = { 3.0f, -8.0f, 0.0f }, ba1[3] = { -3.0f, -8.0f, 0.0f },
-                ba2[3] = { -3.0f, -8.0f, 3.5f }, ba3[3] = { 3.0f, -8.0f, 3.5f };
-    const float nFarB[3] = { 0.0f, -1.0f, 0.0f };
-    const float fb0[3] = { -3.0f, 8.5f, 0.0f }, fb1[3] = { 3.0f, 8.5f, 0.0f },
-                fb2[3] = { 3.0f, 8.5f, 3.5f }, fb3[3] = { -3.0f, 8.5f, 3.5f };
-
-    const bool ok = uploadBoxShell(30100ull, -8.0f, 0.0f) &&
-                    wall(30104ull, ba0, ba1, ba2, ba3, nBackA) &&
-                    uploadDividingWall(30110ull, 0.0f, -1.0f) &&
-                    uploadBoxShell(30200ull, 0.5f, 8.5f) &&
-                    wall(30204ull, fb0, fb1, fb2, fb3, nFarB) &&
-                    uploadDividingWall(30210ull, 0.5f, 1.0f);
+    // Multi-cluster open room (e1m1 entrance topology): 4 disjoint X-slabs guarantee active
+    // VisibilityChunkGraph chunks where pillar cluster 2 blocks rays between clusters 1 and 4.
+    const float pillarLo[3] = { 0.6f, 0.2f, 0.0f }, pillarHi[3] = { 1.8f, 1.4f, 4.0f };
+    const float platLo[3] = { -5.5f, 0.0f, 0.0f }, platHi[3] = { -2.5f, 3.0f, 0.8f };
+    const bool ok = UploadScenario30XSlab(instance, mat, 30100ull, 1u, 1.8f, 6.0f) &&
+                    UploadScenario30XSlab(instance, mat, 30110ull, 2u, 0.6f, 1.8f) &&
+                    UploadScenario30XSlab(instance, mat, 30120ull, 4u, -2.5f, 0.6f) &&
+                    UploadScenario30XSlab(instance, mat, 30130ull, 3u, -6.0f, -2.5f) &&
+                    UploadScenario30Face(instance, mat, 30140ull, 1u, wR, nL) &&
+                    UploadScenario30Face(instance, mat, 30141ull, 3u, wL, nR) &&
+                    UploadScenario30Box(instance, mat, 30200ull, 2u, pillarLo, pillarHi) &&
+                    UploadScenario30Box(instance, mat, 30300ull, 3u, platLo, platHi);
     return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 30 submit static geometries");
 }
 
@@ -7104,89 +7145,53 @@ bool CellListContainsLight(QrInstance instance, const QrLightGridStats &stats,
     return false;
 }
 
-struct Scenario30PassResult
+bool UploadScenario30Lights(QrInstance instance)
 {
-    Rgba16fImage     refImg;
-    Rgba16fImage     withBImg;
-    QrLightGridStats stats = {};
-};
+    static constexpr float kLampPos[3] = { 3.2f, -0.2f, 1.4f };
+    static constexpr float kLampCol[3] = { 24.0f, 20.0f, 16.0f };
+    static constexpr float kFillPos[3] = { -4.5f, -3.5f, 2.5f };
+    static constexpr float kFillCol[3] = { 0.25f, 0.25f, 0.25f };
+    return UploadSpherical(instance, 30001ull, kLampPos, kLampCol, 0.20f) &&
+           UploadSpherical(instance, 30002ull, kFillPos, kFillCol, 0.15f);
+}
 
-struct Scenario30Captures
+bool VerifyScenario30FloorMonotonic(const Rgba16fImage &img, const char *label)
 {
-    Scenario30PassResult sealed;
-    Scenario30PassResult door;
-    bool                 sealedHasA = false;
-    bool                 sealedHasB = false;
-};
+    // Unoccluded foreground floor strip (y ~ -1.2 m, in front of pillar y in [0.2, 1.4]):
+    // samples four adjacent 2m LightGrid cells (x = +2.2, +0.8, -0.8, -2.2).
+    const RoiStats r2 = AnalyzeRoi(img, 480u, 276u, 524u, 294u);
+    const RoiStats r1 = AnalyzeRoi(img, 384u, 276u, 428u, 294u);
+    const RoiStats r0 = AnalyzeRoi(img, 270u, 276u, 314u, 294u);
+    const RoiStats rL = AnalyzeRoi(img, 172u, 276u, 216u, 294u);
 
-bool UploadScenario30Lights(QrInstance instance, bool includeRoomB)
+    std::printf("Scenario 30 [%s]: x+2.2=%.4f x+0.8=%.4f x-0.8=%.4f x-2.2=%.4f\n",
+                label, r2.meanLum, r1.meanLum, r0.meanLum, rL.meanLum);
+
+    constexpr double kTol = 0.03;
+    return Require(r2.meanLum > 0.15 && rL.meanLum > 0.02,
+                   "Scenario 30 foreground floor must receive smooth illumination") &&
+           Require(r1.meanLum + kTol >= r0.meanLum && r0.meanLum + kTol >= rL.meanLum &&
+                       r2.meanLum + kTol >= r1.meanLum,
+                   "Scenario 30 floor falloff across 2m cells must be monotonic with zero dark notch");
+}
+
+bool Scenario30AllCellsContainLamp(QrInstance instance,
+                                  const QrLightGridStats &stats,
+                                  uint64_t lampUid)
 {
-    constexpr uint64_t kUidRoomA = 30001ull;
-    constexpr uint64_t kUidRoomB = 30002ull;
-    static constexpr float kPosA[3] = { 0.0f, -4.5f, 2.2f };
-    static constexpr float kColA[3] = { 0.35f, 0.35f, 0.35f };
-    static constexpr float kPosB[3] = { 0.0f, 3.0f, 1.8f };
-    static constexpr float kColB[3] = { 28.0f, 22.0f, 16.0f };
-    const float reachOverrideB = 30.0f;
-    const uint64_t overrideUidB = kUidRoomB;
-
-    if (!includeRoomB)
+    const float cellXs[4] = { 2.5f, 0.5f, -1.5f, -3.5f };
+    bool allCellsHaveLamp = stats.enabled != 0u && stats.sources == 2u;
+    for (float cx : cellXs)
     {
-        return UploadSpherical(instance, kUidRoomA, kPosA, kColA, 0.15f);
+        const float q[3] = { cx, -2.2f, 0.5f };
+        allCellsHaveLamp = allCellsHaveLamp && CellListContainsLight(instance, stats, q, lampUid);
     }
-    return UploadSpherical(instance, kUidRoomA, kPosA, kColA, 0.15f) &&
-           UploadSpherical(instance, kUidRoomB, kPosB, kColB, 0.20f) &&
-           CheckQr(qrSetLightGridReachOverrides(instance, &overrideUidB, &reachOverrideB, 1u),
-                   "Scenario 30 set Room B reach override");
+    return allCellsHaveLamp;
 }
 
-bool CaptureScenario30Pass(SmokeHarness &h,
-                           const QrDrawFrameIlluminationParams &illum,
-                           bool doorway,
-                           Scenario30PassResult &out)
+bool RunScenario30MultiClusterPillarRoomSmoothLightGrid(SmokeHarness &h)
 {
-    static constexpr float kEye[3] = { 0.0f, -5.0f, 1.6f };
-    auto uploadOnlyA = [&](uint32_t) -> bool { return UploadScenario30Lights(h.Instance(), false); };
-    auto uploadAandB = [&](uint32_t) -> bool { return UploadScenario30Lights(h.Instance(), true); };
-    const char *statsLabel = doorway ? "Scenario 30 doorway grid stats" : "Scenario 30 sealed grid stats";
-    return UploadScenario30TwoRooms(h.Instance(), h.WhiteMat(), doorway) &&
-           h.RunFramesAndCapture(8u, kEye, &illum, kWidth, kHeight, false, uploadOnlyA, out.refImg) &&
-           h.RunFramesAndCapture(8u, kEye, &illum, kWidth, kHeight, false, uploadAandB, out.withBImg) &&
-           CheckQr(qrGetLightGridStats(h.Instance(), &out.stats), statsLabel);
-}
-
-bool VerifyScenario30Results(SmokeHarness &h, const Scenario30Captures &cap)
-{
-    const RoiStats sRef = AnalyzeRoi(cap.sealed.refImg, 120u, 140u, 520u, 320u);
-    const RoiStats sWithB = AnalyzeRoi(cap.sealed.withBImg, 120u, 140u, 520u, 320u);
-    const RoiStats dRef = AnalyzeRoi(cap.door.refImg, 240u, 120u, 400u, 280u);
-    const RoiStats dWithB = AnalyzeRoi(cap.door.withBImg, 240u, 120u, 400u, 280u);
-
-    std::printf(
-        "Scenario 30 (Chunk LightGrid Wall): sealedSrc=%u hasA=%d hasB=%d lumRef=%.4f lumWithB=%.4f | doorSrc=%u lumRef=%.4f lumWithB=%.4f\n",
-        cap.sealed.stats.sources, int(cap.sealedHasA), int(cap.sealedHasB), sRef.meanLum, sWithB.meanLum,
-        cap.door.stats.sources, dRef.meanLum, dWithB.meanLum);
-
-    return Require(cap.sealed.stats.enabled != 0u && cap.sealed.stats.sources == 1u,
-                   "Scenario 30 sealed Room B light pruned from LightGrid") &&
-           Require(cap.sealedHasA && !cap.sealedHasB,
-                   "Scenario 30 Room A cell keeps Room A light and excludes sealed Room B light") &&
-           Require(sWithB.meanLum <= sRef.meanLum + 0.025,
-                   "Scenario 30 zero light leak into sealed Room A") &&
-           Require(cap.door.stats.enabled != 0u && cap.door.stats.sources >= 2u,
-                   "Scenario 30 doorway connects Room A/B so LightGrid retains Room B light") &&
-           Require(dWithB.meanLum > dRef.meanLum + 0.15,
-                   "Scenario 30 doorway lets Room B light illuminate doorway cleanly") &&
-           Require(h.ValidationErrors() == 0u,
-                   "Scenario 30 zero Vulkan/NVRHI validation errors");
-}
-
-bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
-{
-    constexpr uint64_t kUidRoomA = 30001ull;
-    constexpr uint64_t kUidRoomB = 30002ull;
-    const uint64_t overrideUidB = kUidRoomB;
-
+    constexpr uint64_t kUidLamp = 30001ull;
     QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
     illum.lightGridEnabled = 1u;
     illum.restirEnabled = QR_TRUE;
@@ -7195,21 +7200,45 @@ bool RunScenario30ChunkOccludedLightGridWallIsolation(SmokeHarness &h)
     illum.lightVolumeEnabled = 1u;
 
     h.ResetSkyAppearance();
-    Scenario30Captures cap;
-    bool ok = CaptureScenario30Pass(h, illum, false, cap.sealed);
-    const float cellQueryA[3] = { 0.0f, -2.0f, 1.0f };
-    cap.sealedHasA = ok && CellListContainsLight(h.Instance(), cap.sealed.stats, cellQueryA, kUidRoomA);
-    cap.sealedHasB = ok && CellListContainsLight(h.Instance(), cap.sealed.stats, cellQueryA, kUidRoomB);
-    ok = ok && CaptureScenario30Pass(h, illum, true, cap.door);
+    static constexpr float kEye[3] = { -0.4f, -5.6f, 1.45f };
+    auto uploadLights = [&](uint32_t) -> bool { return UploadScenario30Lights(h.Instance()); };
 
-    const float dummyReach = 1.0f;
-    (void)qrSetLightGridReachOverrides(h.Instance(), &overrideUidB, &dummyReach, 0u);
+    Rgba16fImage texImg;
+    Rgba16fImage greyImg;
+    Rgba16fImage movedGreyImg;
+    QrLightGridStats stats = {};
+    h.SetDebugDrawFlags(0u);
+    h.StartLinearEyeMotionY(0.03f);
+    bool ok = UploadScenario30PillarRoom(h.Instance(), h.WhiteMat()) &&
+              h.RunFramesAndCapture(10u, kEye, &illum, kWidth, kHeight, false, uploadLights, texImg) &&
+              CheckQr(qrGetLightGridStats(h.Instance(), &stats), "Scenario 30 grid stats");
+
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ALBEDO_WHITE_BIT);
+    ok = ok &&
+         h.RunFramesAndCapture(6u, kEye, &illum, kWidth, kHeight, false, uploadLights, greyImg) &&
+         h.RunFramesAndCapture(4u, kEye, &illum, kWidth, kHeight, false, uploadLights, movedGreyImg);
+    h.StopLinearEyeMotionY();
+    h.SetDebugDrawFlags(0u);
+
+    const bool allCellsHaveLamp = ok && Scenario30AllCellsContainLamp(h.Instance(), stats, kUidLamp);
+
     ok = ok && h.RestoreScene();
     if (!ok)
     {
         return false;
     }
-    return VerifyScenario30Results(h, cap);
+
+    std::printf("Scenario 30 (Multi-Cluster Pillar Room): sources=%u allCells=%d\n",
+                stats.sources, int(allCellsHaveLamp));
+    return Require(stats.enabled != 0u && stats.sources == 2u,
+                   "Scenario 30 LightGrid must keep all open-room lights without chunk pruning") &&
+           Require(allCellsHaveLamp,
+                   "Scenario 30 every 2m foreground floor cell must contain the right lamp") &&
+           VerifyScenario30FloorMonotonic(texImg, "textured") &&
+           VerifyScenario30FloorMonotonic(greyImg, "grey-static") &&
+           VerifyScenario30FloorMonotonic(movedGreyImg, "grey-motion") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 30 zero Vulkan/NVRHI validation errors");
 }
 
 bool UploadScenario31Quad(QrInstance instance, const QuadSpec &spec,
@@ -7723,6 +7752,188 @@ bool RunScenario18gReachFalloffSdrAndHdr(SmokeHarness &h)
                    "Scenario 18g zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario32DistractorRoom(QrInstance instance, QrMaterial mat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 32 begin static geometries"))
+    {
+        return false;
+    }
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f }, nDn[3] = { 0.0f, 0.0f, -1.0f };
+    const float nR[3] = { 1.0f, 0.0f, 0.0f }, nL[3] = { -1.0f, 0.0f, 0.0f };
+    const float nF[3] = { 0.0f, -1.0f, 0.0f }, nB[3] = { 0.0f, 1.0f, 0.0f };
+    const float fl[4][3] = { { -6.0f, -6.0f, 0.0f }, { 6.0f, -6.0f, 0.0f },
+                             { 6.0f, 6.0f, 0.0f }, { -6.0f, 6.0f, 0.0f } };
+    const float ce[4][3] = { { -6.0f, 6.0f, 4.0f }, { 6.0f, 6.0f, 4.0f },
+                             { 6.0f, -6.0f, 4.0f }, { -6.0f, -6.0f, 4.0f } };
+    const float wB[4][3] = { { -6.0f, 6.0f, 0.0f }, { 6.0f, 6.0f, 0.0f },
+                             { 6.0f, 6.0f, 4.0f }, { -6.0f, 6.0f, 4.0f } };
+    const float wF[4][3] = { { 6.0f, -6.0f, 0.0f }, { -6.0f, -6.0f, 0.0f },
+                             { -6.0f, -6.0f, 4.0f }, { 6.0f, -6.0f, 4.0f } };
+    // Mirror-symmetric room x in [-2.1, +2.1] hides behind-wall distractors on both sides.
+    const float wR[4][3] = { { 2.1f, 6.0f, 0.0f }, { 2.1f, -6.0f, 0.0f },
+                             { 2.1f, -6.0f, 4.0f }, { 2.1f, 6.0f, 4.0f } };
+    const float wL[4][3] = { { -2.1f, -6.0f, 0.0f }, { -2.1f, 6.0f, 0.0f },
+                             { -2.1f, 6.0f, 4.0f }, { -2.1f, -6.0f, 4.0f } };
+    const bool ok = UploadScenario30Face(instance, mat, 32100ull, 1u, fl, nUp) &&
+                    UploadScenario30Face(instance, mat, 32101ull, 1u, ce, nDn) &&
+                    UploadScenario30Face(instance, mat, 32102ull, 1u, wB, nF) &&
+                    UploadScenario30Face(instance, mat, 32103ull, 1u, wF, nB) &&
+                    UploadScenario30Face(instance, mat, 32104ull, 1u, wR, nL) &&
+                    UploadScenario30Face(instance, mat, 32105ull, 1u, wL, nR);
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 32 submit static geometries");
+}
+
+bool UploadScenario32DenseDistractorLights(QrInstance instance)
+{
+    static constexpr uint32_t kTotalLights = 12u;
+    std::array<uint64_t, kTotalLights> uids = {};
+    std::array<float, kTotalLights> reaches = {};
+    for (uint32_t i = 0u; i < kTotalLights; i++)
+    {
+        uids[i] = 32200ull + i;
+        reaches[i] = 25.0f;
+    }
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, uids.data(), reaches.data(), kTotalLights),
+                 "Scenario 32 set 25m reach overrides"))
+    {
+        return false;
+    }
+
+    const float visPos[3] = { 0.0f, 0.5f, 2.2f };
+    const float visCol[3] = { 0.22f, 0.20f, 0.18f };
+    const float occPos0[3] = { -2.35f, -1.0f, 0.8f };
+    const float occPos1[3] = { -2.35f, -1.0f, 1.3f };
+    const float occCol[3] = { 16.0f, 15.0f, 14.0f };
+    bool ok = UploadSpherical(instance, uids[0], visPos, visCol, 0.22f) &&
+              UploadSpherical(instance, uids[1], occPos0, occCol, 0.20f) &&
+              UploadSpherical(instance, uids[2], occPos1, occCol, 0.20f);
+
+    // Coplanar upward-facing floor button right inside Cell A (zero direct irradiance on z = 0 floor).
+    const float p0[3] = { -1.2f, -1.2f, 0.004f };
+    const float p1[3] = { -0.8f, -1.2f, 0.004f };
+    const float p3[3] = { -1.2f, -0.8f, 0.004f };
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+    const QrDtalMemberUpload btnMember = MakeScenario18DtalMember(p0, p1, p3, nUp, 1.0f, 1.0f, 0u);
+    QrDtalGroupUploadInfo btn = {};
+    btn.uniqueID = uids[3];
+    btn.color = { { 16.0f, 15.0f, 14.0f } };
+    btn.center = { { -1.0f, -1.0f, 0.004f } };
+    btn.normal = { { 0.0f, 0.0f, 1.0f } };
+    btn.boundsMin = { { -1.2f, -1.2f, 0.0f } };
+    btn.boundsMax = { { -0.8f, -0.8f, 0.02f } };
+    btn.material = QR_NO_MATERIAL;
+    btn.area = btnMember.area;
+    btn.meanEmiss = 1.0f;
+    btn.reach = 25.0f;
+    btn.estimatedPower = btn.area * 15.0f;
+    btn.boundsRadius = 0.28f;
+    btn.memberBase = 0u;
+    btn.memberCount = 1u;
+    QrDtalGroupUploadBatch batch = { 1u, &btn, 1u, &btnMember };
+    ok = ok && CheckQr(qrUploadDtalGroups(instance, &batch), "Scenario 32 upload coplanar button DTAL");
+
+    // Behind-wall distractors hidden past x = +2.1m so fastCount == 12 in both cells.
+    const float fillCol[3] = { 0.75f, 0.70f, 0.65f };
+    for (uint32_t i = 4u; i < kTotalLights; i++)
+    {
+        const float fx = 2.4f + 0.3f * float(i - 4u);
+        const float fy = -1.2f + 0.6f * float((i - 4u) & 3u);
+        const float fPos[3] = { fx, fy, 2.5f };
+        ok = ok && UploadSpherical(instance, uids[i], fPos, fillCol, 0.18f);
+    }
+    return ok;
+}
+
+bool UploadScenario32SparseDistractorLights(QrInstance instance)
+{
+    static constexpr uint32_t kSparseLights = 3u;
+    const uint64_t uids[kSparseLights] = { 32300ull, 32301ull, 32302ull };
+    const float reaches[kSparseLights] = { 25.0f, 25.0f, 25.0f };
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, uids, reaches, kSparseLights),
+                 "Scenario 32 set sparse reach overrides"))
+    {
+        return false;
+    }
+    const float visPos[3] = { 0.0f, 0.5f, 2.2f };
+    const float visCol[3] = { 0.22f, 0.20f, 0.18f };
+    const float occPos0[3] = { -2.35f, -1.0f, 0.8f };
+    const float occPos1[3] = { -2.35f, -1.0f, 1.3f };
+    const float occCol[3] = { 16.0f, 15.0f, 14.0f };
+    return UploadSpherical(instance, uids[0], visPos, visCol, 0.22f) &&
+           UploadSpherical(instance, uids[1], occPos0, occCol, 0.20f) &&
+           UploadSpherical(instance, uids[2], occPos1, occCol, 0.20f);
+}
+
+bool VerifyScenario32Symmetry(const Rgba16fImage &img, const char *label)
+{
+    const RoiStats cellA = AnalyzeRoi(img, 215u, 272u, 295u, 298u);
+    const RoiStats cellB = AnalyzeRoi(img, 345u, 272u, 425u, 298u);
+    const double ratio = cellA.meanLum / std::max(cellB.meanLum, 1.0e-4);
+    std::printf("Scenario 32 [%s]: cellA=%.4f cellB=%.4f ratio=%.3f\n",
+                label, cellA.meanLum, cellB.meanLum, ratio);
+    const std::string pfx = std::string("Scenario 32 ") + label;
+    return Require(cellA.nonFiniteCount == 0u && cellB.nonFiniteCount == 0u,
+                   (pfx + " finite pixels").c_str()) &&
+           Require(cellB.meanLum > 0.12 && cellB.meanLum < 0.92,
+                   (pfx + " reference cell B in unsaturated mid-range").c_str()) &&
+           Require(ratio >= 0.80 && ratio <= 1.25,
+                   (pfx + " occluded/coplanar distractors must keep 2m Cell A symmetric with Cell B").c_str());
+}
+
+bool RunScenario32LightGridCellBoundaryContinuity(SmokeHarness &h)
+{
+    static constexpr float kEye[3] = { 0.0f, -5.6f, 1.45f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.restirEnabled = QR_TRUE;
+    illum.restirAdaptive = 1u;
+    illum.neeLightSamples = 1u;
+    QrDrawFrameIlluminationParams illumGrey = illum;
+    illumGrey.fixedAlbedo = 0.5f;
+
+    h.ResetSkyAppearance();
+    h.SetTonemapMode(QR_TONEMAP_MODE_SDR);
+    h.SetDebugDrawFlags(0u);
+    bool ok = UploadScenario32DistractorRoom(h.Instance(), h.WhiteMat()) &&
+              FlushScenario21LightingCaches(h);
+
+    auto uploadDense = [&](uint32_t) -> bool { return UploadScenario32DenseDistractorLights(h.Instance()); };
+    auto uploadSparse = [&](uint32_t) -> bool { return UploadScenario32SparseDistractorLights(h.Instance()); };
+
+    Rgba16fImage texImg, greyDirectImg, greyImg, movedGreyImg, sparseGreyDirectImg;
+    h.StartLinearEyeMotionY(0.03f);
+    ok = ok && h.RunFramesAndCapture(10u, kEye, &illum, kWidth, kHeight, false, uploadDense, texImg);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
+    ok = ok && h.RunFramesAndCapture(6u, kEye, &illumGrey, kWidth, kHeight, false, uploadDense, greyDirectImg);
+    h.SetDebugDrawFlags(0u);
+    ok = ok &&
+         h.RunFramesAndCapture(6u, kEye, &illumGrey, kWidth, kHeight, false, uploadDense, greyImg) &&
+         h.RunFramesAndCapture(6u, kEye, &illumGrey, kWidth, kHeight, false, uploadDense, movedGreyImg);
+    h.StopLinearEyeMotionY();
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
+    ok = ok &&
+         FlushScenario21LightingCaches(h) &&
+         h.RunFramesAndCapture(8u, kEye, &illumGrey, kWidth, kHeight, false, uploadSparse, sparseGreyDirectImg);
+    h.SetDebugDrawFlags(0u);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+
+    const uint64_t dummyUid = 32200ull;
+    const float dummyReach = 1.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &dummyUid, &dummyReach, 0u);
+    const bool restored = h.RestoreScene();
+    if (!ok || !restored)
+    {
+        return false;
+    }
+
+    return VerifyScenario32Symmetry(texImg, "dense-textured") &&
+           VerifyScenario32Symmetry(greyDirectImg, "dense-grey-direct") &&
+           VerifyScenario32Symmetry(greyImg, "dense-grey-static") &&
+           VerifyScenario32Symmetry(movedGreyImg, "dense-grey-motion") &&
+           VerifyScenario32Symmetry(sparseGreyDirectImg, "sparse-3light-grey-direct") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 32 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -7771,9 +7982,10 @@ int main(int argc, char **argv)
         RunScenario21DarkRoomBlotchesAndCornerMicroLeak,
         RunScenario22PbrRoughGlossNoPlasticWashSdrAndAgx,
         RunScenario23RayOnlyNonEmissiveWrcCache,
-        RunScenario30ChunkOccludedLightGridWallIsolation,
+        RunScenario30MultiClusterPillarRoomSmoothLightGrid,
         RunScenario31SunlitWindowRoomMultiBounceGi,
         RunScenario18gReachFalloffSdrAndHdr,
+        RunScenario32LightGridCellBoundaryContinuity,
     };
 
     size_t firstIdx = 0u;

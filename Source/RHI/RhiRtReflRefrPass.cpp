@@ -152,6 +152,9 @@ constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
 // maxAlbedoLayerCount = 0. Set to `primaryRaysMaxAlbedoLayers` (2) via createShaderSpecialization.
 constexpr uint32_t MAX_ALBEDO_LAYERS_SPEC_ID = 0;
 constexpr uint32_t ENABLE_PARTICLES_SMOKE_SPEC_ID = 1;
+constexpr uint32_t ENABLE_WATER_SPEC_ID = 2;
+constexpr uint32_t ENABLE_GLASS_SPEC_ID = 3;
+constexpr uint32_t ENABLE_PORTALS_SPEC_ID = 4;
 constexpr uint32_t PRIMARY_RAYS_MAX_ALBEDO_LAYERS = 2;
 
 // The engine's cubemap capacity: CubemapManager.cpp:30 MAX_CUBEMAP_COUNT. The placeholder table of
@@ -222,14 +225,18 @@ void LogMessage(const RhiRtReflRefrPass::PrintFunction &print, const std::string
     }
 }
 
-nvrhi::IComputePipeline *SelectReflRefrPipeline(
+uint32_t ComputeReflRefrVariantMask(
     bool particlesAndSmokeActive,
     uint32_t puffCount,
-    const nvrhi::ComputePipelineHandle &withParticles,
-    const nvrhi::ComputePipelineHandle &withoutParticles)
+    bool waterActive,
+    bool glassActive,
+    bool portalsActive)
 {
     const bool useParticles = particlesAndSmokeActive || (puffCount > 0u);
-    return useParticles ? withParticles.Get() : withoutParticles.Get();
+    return (useParticles ? 1u : 0u) |
+           (waterActive ? 2u : 0u) |
+           (glassActive ? 4u : 0u) |
+           (portalsActive ? 8u : 0u);
 }
 
 void RestoreSrvFramebufferStates(nvrhi::ICommandList *pCommandList,
@@ -260,9 +267,14 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     }
 
     // The compute pipelines are released directly; the host waits for idle before destroying.
-    pipeline = nullptr;
-    pipelineNoParticles = nullptr;
+    for (nvrhi::ComputePipelineHandle &p : pipelines)
+    {
+        p = nullptr;
+    }
     particlesAndSmokeActive = true;
+    waterActive = true;
+    glassActive = true;
+    portalsActive = true;
 
     for (Target &target : targets)
     {
@@ -312,8 +324,10 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     cubemapLayout = nullptr;
     portalLayout = nullptr;
     framebufferLayout = nullptr;
-    specializedRaygenNoParticlesShader = nullptr;
-    specializedRaygenShader = nullptr;
+    for (nvrhi::ShaderHandle &s : specializedShaders)
+    {
+        s = nullptr;
+    }
     raygenShader = nullptr;
 }
 
@@ -411,29 +425,12 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The raygen is the one stage with a specialization constant (SpecId 0 = 2, see above). The
-    // backend's createShaderSpecialization returns a derived shader that carries the constant into
-    // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
-    // and keeps the base module alive through its reference.
+    // Pipelines are specialized lazily per (particles, water, glass, portals) bitmask; mask 0xFu
+    // (all enabled) is pre-created inside CreateRtPipeline() to validate startup immediately.
+    if (raygenShader == nullptr)
     {
-        const nvrhi::ShaderSpecialization withParticlesSpec[2] = {
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
-            nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, 1u),
-        };
-        const nvrhi::ShaderSpecialization noParticlesSpec[2] = {
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
-            nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, 0u),
-        };
-
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), withParticlesSpec, 2);
-        specializedRaygenNoParticlesShader =
-            device->createShaderSpecialization(raygenShader.Get(), noParticlesSpec, 2);
-
-        if (specializedRaygenShader == nullptr || specializedRaygenNoParticlesShader == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the reflect/refract RT pass raygen");
-            return false;
-        }
+        LogMessage(print, "Warning: RHI: missing reflect/refract base raygen shader");
+        return false;
     }
 
     // Module-owned binding layouts use `ShaderType::Compute` visibility (inline RayQuery).
@@ -866,6 +863,51 @@ bool EnsureReflRefrFramebufferSet(nvrhi::IDevice *device,
     }
     return true;
 }
+bool WrapReflRefrFramebuffers(nvrhi::IDevice *device,
+                               uint32_t frameIndex,
+                               const ReflRefrFramebufferHandles &fbHandles,
+                               nvrhi::TextureHandle outTextures[],
+                               const RhiRtReflRefrPass::PrintFunction &print)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtReflRefrPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        outTextures[i] = rhi::wrapEngineStorageImage(
+            device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
+            fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
+
+        if (outTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReflRefrFramebuffersChanged(uint32_t targetWidth,
+                                 uint32_t targetHeight,
+                                 const uint64_t targetHandles[],
+                                 uint32_t width,
+                                 uint32_t height,
+                                 const uint64_t nextHandles[])
+{
+    if (targetWidth != width || targetHeight != height)
+    {
+        return true;
+    }
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (targetHandles[i] != nextHandles[i])
+        {
+            return true;
+        }
+    }
+    return false;
+}
 } // namespace
 
 void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
@@ -919,35 +961,17 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     }
     const ReflRefrFramebufferHandles &fbHandles = collectState.handles;
 
-    bool framebuffersChanged = target.width != width || target.height != height;
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != fbHandles.imageHandles[i];
-    }
-
-    if (framebuffersChanged)
+    if (ReflRefrFramebuffersChanged(target.width, target.height, target.imageHandles,
+                                    width, height, fbHandles.imageHandles))
     {
         // The engine re-created its framebuffers (a resize or an image-format change): the wraps
         // and the set over them are retired and rebuilt. Retiring first is safe even if the rebuild
         // below fails - the next frame retries, and the trace is skipped until it succeeds.
         ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        if (!WrapReflRefrFramebuffers(device, frameIndex, fbHandles, target.framebufferTextures, print))
         {
-            const std::string debugName = std::string("RhiRtReflRefrPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
-                fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
+            ReleaseFramebufferTarget(target);
+            return;
         }
 
         std::memcpy(target.imageHandles, fbHandles.imageHandles, sizeof(target.imageHandles));
@@ -1023,9 +1047,17 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
     liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
+    const uint32_t variantMask = ComputeReflRefrVariantMask(
+        particlesAndSmokeActive, volumetricSmokeInput.puffCount,
+        waterActive, glassActive, portalsActive);
+    nvrhi::IComputePipeline *activePipeline = GetOrCreatePipeline(variantMask);
+    if (activePipeline == nullptr)
+    {
+        return;
+    }
+
     nvrhi::ComputeState state;
-    state.pipeline = SelectReflRefrPipeline(
-        particlesAndSmokeActive, volumetricSmokeInput.puffCount, pipeline, pipelineNoParticles);
+    state.pipeline = activePipeline;
     state.setIndirectParams(primaryPass->GetReflRefrIndirectArgsBuffer(frameIndex));
     state.addBindingSet(target.tlasSet);                  // 0
     state.addBindingSet(target.framebufferSet);           // 1
@@ -1817,6 +1849,42 @@ bool RhiRtReflRefrPass::BuildComputePipeline(nvrhi::IShader *pShader,
     return true;
 }
 
+nvrhi::IComputePipeline *RhiRtReflRefrPass::GetOrCreatePipeline(uint32_t variantMask)
+{
+    const uint32_t mask = variantMask & (kPipelineVariantCount - 1u);
+    if (pipelines[mask] != nullptr)
+    {
+        return pipelines[mask].Get();
+    }
+    if (device == nullptr || raygenShader == nullptr)
+    {
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+
+    const nvrhi::ShaderSpecialization specs[5] = {
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, (mask & 1u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_WATER_SPEC_ID, (mask & 2u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_GLASS_SPEC_ID, (mask & 4u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_PORTALS_SPEC_ID, (mask & 8u) != 0u ? 1u : 0u),
+    };
+    nvrhi::ShaderHandle shader = device->createShaderSpecialization(raygenShader.Get(), specs, 5);
+    if (shader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize reflect/refract variant " + std::to_string(mask));
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+    const std::string name = "RhiRtReflRefrPass reflect/refract variant " + std::to_string(mask);
+    nvrhi::ComputePipelineHandle built;
+    if (!BuildComputePipeline(shader.Get(), name.c_str(), built))
+    {
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+    specializedShaders[mask] = std::move(shader);
+    pipelines[mask] = std::move(built);
+    return pipelines[mask].Get();
+}
+
 bool RhiRtReflRefrPass::CreateRtPipeline()
 {
     if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
@@ -1830,12 +1898,7 @@ bool RhiRtReflRefrPass::CreateRtPipeline()
         return false;
     }
 
-    return BuildComputePipeline(specializedRaygenShader.Get(),
-                                "RhiRtReflRefrPass reflect/refract",
-                                pipeline) &&
-           BuildComputePipeline(specializedRaygenNoParticlesShader.Get(),
-                                "RhiRtReflRefrPass reflect/refract (no particles)",
-                                pipelineNoParticles);
+    return GetOrCreatePipeline(kPipelineVariantCount - 1u) != nullptr;
 }
 
 bool RhiRtReflRefrPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

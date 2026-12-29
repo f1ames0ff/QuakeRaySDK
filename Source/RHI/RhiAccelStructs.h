@@ -433,6 +433,7 @@ public:
     bool HasReflRefrGeometry(uint32_t frameIndex) const;
     bool HasGlassGeometry(uint32_t frameIndex) const;
     bool HasWaterOrAcidGeometry(uint32_t frameIndex) const;
+    bool HasPortalGeometry(uint32_t frameIndex) const;
     bool HasRefractInstances() const { return hasRefractInstances; }
     bool HasLiquidInstances() const { return hasLiquidInstances; }
     bool HasVisibleLiquidInFrustum(const float viewProj[16]) const;
@@ -905,6 +906,7 @@ private:
         bool hasReflRefr = false;
         bool hasGlass = false;
         bool hasWaterOrAcid = false;
+        bool hasPortal = false;
     };
 
     struct DynamicParallelPrepContext
@@ -1274,6 +1276,7 @@ private:
         bool hasReflRefr = false;
         bool hasGlass = false;
         bool hasWaterOrAcid = false;
+        bool hasPortal = false;
     };
 
     void RefreshStaticSceneFeatures(uint32_t frameIndex, bool refreshNonMovable, bool refreshMovable);
