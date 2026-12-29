@@ -1848,13 +1848,14 @@ static void FillSunBounceCeilingAndGiGuiding(ShGlobalUniform *gu, const LightMan
     }
 
     float skyLum = 0.0f;
-    if (gu->skyColorMultiplier > 0.0f)
+    if (gu->skyColorMultiplier > 0.0f && gu->skyLightMultiplier > 0.0f)
     {
         const float skyDefLum =
             std::max(0.0f, 0.2126f * gu->skyColorDefault[0] + 0.7152f * gu->skyColorDefault[1] +
                                0.0722f * gu->skyColorDefault[2]);
-        const float skyMult = std::max(gu->skyColorMultiplier, 0.0f) * std::max(gu->skyLightMultiplier, 1.0f);
-        skyLum = std::min(std::max(skyDefLum, 0.35f) * skyMult, 64.0f);
+        const float baseSkyLum = (gu->skyType == SKY_TYPE_COLOR) ? skyDefLum : std::max(skyDefLum, 0.35f);
+        const float skyMult = std::max(gu->skyColorMultiplier, 0.0f) * std::max(gu->skyLightMultiplier, 0.0f);
+        skyLum = std::min(baseSkyLum * skyMult, 64.0f);
     }
 
     if (sunLum + skyLum > 0.0f)

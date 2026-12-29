@@ -672,6 +672,21 @@ void TestDirtyLightPolicyFlashesAndWeight()
               flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
           "bright light move keeps mode-2 short screen-stale recovery");
 
+    // 4b. Bright muzzle-flash onset stays on gentle mode 0 while extinction expands up to 16 m.
+    const DirtyLightDecision flash10Onset = ClassifyDirtyLightChange(10.0f, 10.0f, false, false);
+    const DirtyLightDecision flash28Onset = ClassifyDirtyLightChange(28.0f, 28.0f, false, false);
+    const float flash10OnsetExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, false);
+    const float flash10ExtinctExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, true);
+    CHECK(flash10Onset.emit && flash10Onset.screenStaleFrames == 0u && flash10Onset.probeStaleFrames == 0u &&
+              flash10Onset.ttlFrames == qray::kDirtyLightTtlMinorFrames &&
+              flash28Onset.emit && flash28Onset.screenStaleFrames == 0u && flash28Onset.probeStaleFrames == 0u &&
+              flash28Onset.ttlFrames == qray::kDirtyLightTtlMinorFrames,
+          "bright muzzle-flash onset uses mode-0 geometry freshness without flushing probes");
+    CHECK(flash10ExtinctExtent > 8.5f && flash10ExtinctExtent <= 16.0f &&
+              flash10ExtinctExtent > flash10OnsetExtent,
+          "bright flash extinction expands half-extent (onset=%.2f extinct=%.2f)",
+          double(flash10OnsetExtent), double(flash10ExtinctExtent));
+
     // 5b. screenStale decays in 2 frames while probeStale covers all 6 cascade rotations over the 8-frame TTL.
     uint32_t ttl = flashToggle.ttlFrames;
     uint32_t screenStale = flashToggle.screenStaleFrames;
@@ -837,7 +852,7 @@ uint32_t CountAddedOrMovedDirtyLightEvents(const std::vector<SyntheticDirtyLight
         uint32_t prevIdx = 0u;
         if (!uidTable.Find(cur.uid, &prevIdx))
         {
-            if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false).emit)
+            if (qray::ClassifyDirtyLightChange(cur.power, cur.power, false, false).emit)
             {
                 emittedEvents++;
             }
@@ -864,7 +879,7 @@ uint32_t CountRemovedDirtyLightEvents(const std::vector<SyntheticDirtyLight> &pr
     for (uint32_t i = 0u; i < uint32_t(prevLights.size()); ++i)
     {
         if (matched[i] == 0u &&
-            qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false).emit)
+            qray::ClassifyDirtyLightChange(prevLights[i].power, prevLights[i].power, false, true).emit)
         {
             emittedEvents++;
         }

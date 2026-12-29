@@ -45,15 +45,18 @@ struct DirtyLightDecision
 };
 
 // Bounds the dirty AABB half-extent in metres from light reach and luminous power.
-inline float ComputeDirtyLightHalfExtent(float reach, float power)
+inline float ComputeDirtyLightHalfExtent(float reach, float power, bool isExtinction = false)
 {
-    const float reachBound = std::clamp(std::isfinite(reach) ? reach : 4.0f, 1.5f, 12.0f);
-    const float powerBound = std::clamp(std::sqrt(std::max(power, 0.0f) * 3.5f), 0.75f, 12.0f);
+    const float maxExtent = isExtinction ? 16.0f : 12.0f;
+    const float powerScale = isExtinction ? 8.0f : 3.5f;
+    const float reachBound = std::clamp(std::isfinite(reach) ? reach : 4.0f, 1.5f, maxExtent);
+    const float powerBound = std::clamp(std::sqrt(std::max(power, 0.0f) * powerScale), 0.75f, maxExtent);
     return std::min(reachBound, powerBound);
 }
 
 // Classifies a light-grid change into suppress / geometry-only / probe-flush / screen-stale tiers.
-inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower, bool movedOnly)
+inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower,
+                                                   bool movedOnly, bool isPowerDrop = true)
 {
     if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < kDirtyLightMinPower)
     {
@@ -70,6 +73,10 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
     if (deltaPower < kDirtyLightMinDeltaPower)
     {
         return {};
+    }
+    if (!isPowerDrop)
+    {
+        return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
     }
     if (effectivePower >= kDirtyLightScreenStalePower)
     {

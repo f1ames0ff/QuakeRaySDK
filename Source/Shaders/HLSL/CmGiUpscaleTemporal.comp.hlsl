@@ -549,19 +549,55 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 }
                 else
                 {
-                    outDiffHistLen = min(histLenAcc + 1.0, maxHistLen);
-                    const float alphaDiff = max(1.0 / outDiffHistLen, 1.0 / maxHistLen);
+                    float stationaryMaxHist = maxHistLen;
+                    const float stationaryRefHi = hasConsensusBounds
+                        ? max(currLum, max(prevFast, getLuminance(diffMax)))
+                        : max(currLum, prevFast);
+                    if (!isSplitSurface && !isMovingEntity && histLenAcc >= 6.0 &&
+                        histLum > stationaryRefHi * 2.5 + 0.025 &&
+                        globalUniform.lightVolumeParams.x > 0.0)
+                    {
+                        float3 lvStatIrr = (float3)0.0;
+                        if (q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, lvStatIrr))
+                        {
+                            const float lvStatLum = getLuminance(max(lvStatIrr * (1.0 / M_PI), (float3)0.0));
+                            if (histLum > lvStatLum * 1.8 + 0.025)
+                            {
+                                const float staleT = saturate((histLum - max(stationaryRefHi * 2.5, lvStatLum * 1.8) - 0.025) /
+                                                              max(histLum, 0.05));
+                                stationaryMaxHist = lerp(maxHistLen, 6.0, staleT);
+                            }
+                        }
+                    }
+                    outDiffHistLen = min(histLenAcc + 1.0, stationaryMaxHist);
+                    const float alphaDiff = max(1.0 / outDiffHistLen, 1.0 / stationaryMaxHist);
                     outDiff = lerp(histDiff, currDiff, alphaDiff);
                 }
             }
             else
             {
+                float3 lvFloorDiff = (float3)0.0;
+                float lvFloorLum = 0.0;
+                if (surfDirty && !dynMoving && globalUniform.lightVolumeParams.x > 0.0)
+                {
+                    float3 lvFloorIrr = (float3)0.0;
+                    if (q2EvaluateLightVolumeIrradianceGeo(surfPos, evalN, surfGeoNorm, lvFloorIrr))
+                    {
+                        const float lvScale = (dirtyMode > 1.5) ? 0.55 : 0.88;
+                        lvFloorDiff = max(lvFloorIrr * (1.0 / M_PI), (float3)0.0) * lvScale;
+                        lvFloorLum = getLuminance(lvFloorDiff);
+                    }
+                }
+
                 const float tapTrust = hasValidTaps ? saturate((effTaps - 1.25) / 2.75) : 0.0;
                 const float rawCurrLum = currLum;
                 const float minTapLum = hasConsensusBounds ? getLuminance(diffMin) : min(prevFast, rawCurrLum);
+                const float riseTapLum = (surfDirty && hasConsensusBounds && globalUniform.sunBounce.z > 0.0)
+                    ? min(rawCurrLum, max(minTapLum, prevFast))
+                    : minTapLum;
                 const float riseConf = (surfDirty && !af && histLum < 0.015)
                     ? rawCurrLum
-                    : (hasConsensusBounds ? min(minTapLum, surfDirty ? rawCurrLum : min(prevFast, rawCurrLum)) : 0.0);
+                    : (hasConsensusBounds ? min(riseTapLum, surfDirty ? rawCurrLum : min(prevFast, rawCurrLum)) : 0.0);
                 const float riseMult = af ? 1.25 : 1.22;
                 const float riseBias = af ? 0.004 : 0.006;
                 const bool riseTriggered = surfDirty
@@ -572,8 +608,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     : 0.0;
 
                 const float spikeMult = isSplitSurface ? lerp(1.35, 1.85, tapTrust) : lerp(1.55, 2.35, tapTrust);
-                const float spikeBias = max(histLum * 0.15, af ? 0.0018 : 0.010);
-                const float histSpikeCap = histLum * spikeMult + spikeBias;
+                const float baseSpikeBias = max(histLum * 0.15, af ? 0.0018 : 0.010);
+                const float sunSpikeAllowance = globalUniform.sunBounce.z * 0.35;
+                const float refHistForSpike = max(histLum, lvFloorLum);
+                const float spikeBias = (globalUniform.sunBounce.z > 0.0)
+                    ? max(baseSpikeBias, min(sunSpikeAllowance, refHistForSpike * 4.0 + sunSpikeAllowance * 0.25))
+                    : baseSpikeBias;
+                const float histSpikeCap = refHistForSpike * spikeMult + spikeBias;
                 const float consensusCap = minTapLum * (af ? 1.60 : 1.85) + spikeBias;
                 const float spikeCap = lerp(histSpikeCap, max(histSpikeCap, consensusCap), dirtyWeight);
                 if ((riseRatio * dirtyWeight) < 0.40 && wAcc > 0.2 && histLenAcc >= 2.0)
@@ -581,19 +622,27 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     if (currLum > spikeCap && currLum > 1e-6)
                     {
                         const float excess = currLum - spikeCap;
-                        const float softLum = spikeCap + (excess * spikeCap * 0.6) / (excess + spikeCap * 2.0);
+                        const float kneeGain = (globalUniform.sunBounce.z > 0.0 && currLum <= globalUniform.sunBounce.z)
+                            ? 0.65
+                            : 0.60;
+                        const float kneeDenom = (globalUniform.sunBounce.z > 0.0) ? 1.5 : 2.0;
+                        const float softLum = spikeCap + (excess * spikeCap * kneeGain) / (excess + spikeCap * kneeDenom);
                         currDiff *= (softLum / currLum);
                         currLum = softLum;
                     }
                 }
 
                 const float refCurrHi = hasConsensusBounds ? max(currLum, getLuminance(diffMax)) : currLum;
-                const float dropRatio = (histLum > refCurrHi)
-                    ? saturate((histLum - refCurrHi) / max(histLum, af ? 0.040 : 0.030))
+                const float refDropHi = max(refCurrHi, lvFloorLum);
+                const float dropRatio = (histLum > refDropHi)
+                    ? saturate((histLum - refDropHi) / max(histLum, af ? 0.040 : 0.030))
                     : 0.0;
                 const float candFast = lerp(prevFast, currLum, 0.55);
                 outFastLum = candFast;
-                const float fastGrad = abs(candFast - prevSlow) / max(max(candFast, prevSlow), 0.04);
+                const float effCandFast = (!dynMoving && surfDirty)
+                    ? max(candFast, min(prevSlow, lvFloorLum))
+                    : candFast;
+                const float fastGrad = abs(effCandFast - prevSlow) / max(max(effCandFast, prevSlow), 0.04);
 
                 const float nbSpanLum = hasConsensusBounds ? getLuminance(max(diffMax - diffMin, (float3)0.0)) : 0.0;
                 const float coherentNb = hasConsensusBounds
@@ -610,14 +659,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 float antilag = min(rawAntilag * effectiveTapTrust * coherentNb, nonDirtyCap) * activeWeight;
                 if (surfDirty)
                 {
-                    const float dirtyDropRatio = (histLum > refCurrHi)
-                        ? saturate((histLum - refCurrHi) / max(histLum, af ? 0.010 : 0.004))
+                    const float dirtyDropRatio = (histLum > refDropHi)
+                        ? saturate((histLum - refDropHi) / max(histLum, af ? 0.010 : 0.004))
                         : 0.0;
                     const float dropCap = af
                         ? lerp(0.18, 1.0, smoothstep(0.035, 0.22, histLum))
                         : lerp(0.35, 1.0, smoothstep(0.010, 0.045, histLum));
                     const float riseCap = af
-                        ? lerp(0.12, 1.0, smoothstep(0.080, 0.32, minTapLum))
+                        ? lerp(0.12, 1.0, smoothstep(0.080, 0.32, riseTapLum))
                         : 1.0;
                     const float modeCap = (dirtyMode >= 0.5) ? 1.0 : 0.65;
                     const float dirtyCoherence = max(
@@ -635,20 +684,24 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 const float maxHistLen = lerp(baseMaxHist, dirtyMaxHist, activeWeight);
                 if (!hasValidTaps && dirtyWeight < 0.5)
                 {
-                    const float clearDrop = (!isSplitSurface && histLum > currLum * 2.5 + 0.015)
+                    const float clearDrop = (!isSplitSurface && histLum > max(currLum, lvFloorLum) * 2.5 + 0.015)
                         ? smoothstep(0.35, 0.70, dropRatio)
                         : 0.0;
                     outDiffHistLen = min(histLenAcc * (1.0 - clearDrop * 0.65) + 0.25, maxHistLen);
                     const float alphaDiff = max(
                         min(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 0.10),
                         clearDrop * 0.65);
-                    outDiff = lerp(histDiff, currDiff, alphaDiff);
+                    const float3 flushTarget = (surfDirty && !dynMoving) ? max(currDiff, lvFloorDiff) : currDiff;
+                    outDiff = lerp(histDiff, flushTarget, alphaDiff);
                 }
                 else
                 {
                     outDiffHistLen = min(histLenAcc * pow(1.0 - antilag, 4.0) + 1.0, maxHistLen);
-                    const float alphaDiff = lerp(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 1.0, antilag);
-                    outDiff = lerp(histDiff, currDiff, alphaDiff);
+                    const float baseAlpha = max(1.0 / outDiffHistLen, 1.0 / maxHistLen);
+                    const float3 normalOut = lerp(histDiff, currDiff, baseAlpha);
+                    const float3 flushTarget = (surfDirty && !dynMoving) ? max(currDiff, lvFloorDiff) : currDiff;
+                    const float excessAntilag = saturate((antilag - baseAlpha) / max(1.0 - baseAlpha, 1e-4));
+                    outDiff = lerp(normalOut, flushTarget, excessAntilag);
                 }
             }
         }

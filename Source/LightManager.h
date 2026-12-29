@@ -528,7 +528,7 @@ private:
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
                                   uint32_t frameId, const DirtyLightDecision &dec,
-                                  float deltaPower);
+                                  float deltaPower, bool isPowerDrop);
     void AgeDirtyLightAabbs(uint32_t frameId);
     void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);
