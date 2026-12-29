@@ -25,6 +25,7 @@
 #include "GpuParticles.hlsli"
 #include "LiquidOptics.hlsli"
 #include "LightVolumeGpu.hlsli"
+#include "WaterMurkCommon.hlsli"
 
 // Like DESC_SET_RANDOM in RaygenPrimary.hlsli this is the position itself: the reflect/refract
 // pipeline's fifth layout is this module's proxy/smoke/GPU-particle layout.
@@ -339,6 +340,24 @@ float3 q2EvalSegmentMediaTransmittance(const ShSegmentMediaDesc media, const flo
         return exp(-dist * ext * max(media.waterDensity, 0.0));
     }
     return getMediaTransmittance(media.mediaType, dist);
+}
+
+void q2EvalSegmentForegroundVisibility(const ShSegmentMediaDesc media,
+                                       const float              dist,
+                                       out float3               outTotalTrans,
+                                       out float                outCoverageScale)
+{
+    const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, dist);
+    const float murkTrans = q2EvalWaterMurkTransmittance(media.mediaType, dist);
+    outTotalTrans = mediaTrans * murkTrans;
+    if (media.mediaType == MEDIA_TYPE_WATER || media.mediaType == MEDIA_TYPE_ACID)
+    {
+        outCoverageScale = saturate(getLuminance(mediaTrans) * murkTrans);
+    }
+    else
+    {
+        outCoverageScale = 1.0;
+    }
 }
 
 float3 q2RotateAroundAxis(const float3 v, const float3 axis, const float angle)
@@ -1372,9 +1391,11 @@ void q2ApplyOneParticleHit(const ShSegmentParticleHit    hit,
         }
     }
 
-    const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, hit.t);
-    state.rgb += state.trans * (hitPremulRgb * mediaTrans);
-    state.trans *= saturate(1.0 - saturate(hitCoverage));
+    float3 totalTrans;
+    float coverageScale;
+    q2EvalSegmentForegroundVisibility(media, hit.t, totalTrans, coverageScale);
+    state.rgb += state.trans * (hitPremulRgb * totalTrans);
+    state.trans *= saturate(1.0 - saturate(hitCoverage) * coverageScale);
 }
 
 void q2ApplyOneSmokeStep(const ShRayFrame              rf,
@@ -1424,10 +1445,13 @@ void q2ApplyOneSmokeStep(const ShRayFrame              rf,
     if (totalSigmaT > 1e-4)
     {
         const float stepTrans = exp(-totalSigmaT * dt);
+        const float stepOpacity = 1.0 - stepTrans;
         const float3 avgEmission = weightedLight / totalSigmaT;
-        const float3 mediaTrans = q2EvalSegmentMediaTransmittance(media, tStep);
-        state.rgb += state.trans * (avgEmission * (1.0 - stepTrans) * mediaTrans);
-        state.trans *= stepTrans;
+        float3 totalTrans;
+        float coverageScale;
+        q2EvalSegmentForegroundVisibility(media, tStep, totalTrans, coverageScale);
+        state.rgb += state.trans * (avgEmission * stepOpacity * totalTrans);
+        state.trans *= saturate(1.0 - stepOpacity * coverageScale);
     }
 }
 

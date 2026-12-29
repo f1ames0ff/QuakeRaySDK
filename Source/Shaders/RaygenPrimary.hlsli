@@ -687,7 +687,9 @@ bool q2ProcessPrimaryPixel(const int2 regularPix)
 #endif
     if (globalUniform.glassBlur == 0u && 
         globalUniform.reflectRefractMaxDepth > 0u &&
-        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+                                    GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+                                    GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u)
     {
         const float field = isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
@@ -989,7 +991,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const bool primaryRouteToParticleLayer =
         globalUniform.glassBlur == 0u &&
         (((reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u) ||
-         ((reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0u)) &&
+         ((reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u)) &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u;
     float4 particleLayerAccum = (float4)0.0;
     float splitBranchAlphaWeight = 1.0;

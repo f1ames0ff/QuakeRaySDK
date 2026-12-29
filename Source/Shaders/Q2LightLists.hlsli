@@ -823,30 +823,6 @@ struct Q2GridRestirCellInfo
     bool  hasTail;
 };
 
-// Inverts CmBuildLightGrid's 0.75 * scoreFrac + 0.25 * unifFrac 14-bit mixed CDF packing in O(1)
-// using the sorted descending fast-list prefix (slots 0..kCount-1).
-float q2GetLightGridTopKScoreFrac(const int gridCell, const uint kCount)
-{
-    const uint fastCount = q2GetLightGridCount(gridCell);
-    if (kCount == 0u || fastCount == 0u)
-    {
-        return 0.0;
-    }
-    if (kCount >= fastCount)
-    {
-        return 1.0;
-    }
-
-    const uint cell = uint(gridCell);
-    const uint base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
-    const uint packed = q2LightGridIds[base + (kCount - 1u)];
-    const uint cdfVal = (packed >> 16u) & 0x3FFFu;
-    const float denom = max(float(16383u - fastCount), 1.0);
-    const float mixFrac = float(max(int(cdfVal) - int(kCount), 0)) / denom;
-    const float unifFrac = float(kCount) / float(fastCount);
-    return saturate((mixFrac - 0.25 * unifFrac) * (4.0 / 3.0));
-}
-
 Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
 {
     Q2GridRestirCellInfo info;
