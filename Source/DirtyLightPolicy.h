@@ -30,7 +30,8 @@ namespace qray
 constexpr float kDirtyLightMinPower = 0.25f;
 constexpr float kDirtyLightMinDeltaPower = 0.20f;
 constexpr float kDirtyLightProbeFlushPower = 0.50f;
-constexpr float kDirtyLightScreenStalePower = 1.0f;
+constexpr float kDirtyLightScreenStalePower = 6.0f;
+constexpr float kDirtyLightMoveScreenStalePower = 16.0f;
 constexpr uint32_t kDirtyLightTtlMajorFrames = 8u;
 constexpr uint32_t kDirtyLightTtlModerateFrames = 5u;
 constexpr uint32_t kDirtyLightTtlMinorFrames = 4u;
@@ -60,7 +61,7 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
     }
     if (movedOnly)
     {
-        if (effectivePower >= kDirtyLightScreenStalePower)
+        if (effectivePower >= kDirtyLightMoveScreenStalePower)
         {
             return { true, 1u, 0u, kDirtyLightTtlMinorFrames };
         }

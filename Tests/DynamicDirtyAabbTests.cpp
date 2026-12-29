@@ -306,6 +306,45 @@ void TestMovingAndTeleportingDynamicModels()
     CHECK(!dNewMatched.emit, "new matched dynamic -> not emitted");
 }
 
+void TestTinyProjectilesIgnored()
+{
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz) {
+        std::vector<std::array<float, 3>> v;
+        v.reserve(8);
+        for (int i = 0; i < 8; i++)
+        {
+            v.push_back({ cx + ((i & 1) ? hx : -hx),
+                          cy + ((i & 2) ? hy : -hy),
+                          cz + ((i & 4) ? hz : -hz) });
+        }
+        return v;
+    };
+
+    const auto nailPrev = makeBox(0.0f, 0.0f, 1.0f, 0.04f, 0.15f, 0.04f);
+    const auto nailMid = makeBox(0.0f, 0.50f, 1.0f, 0.04f, 0.15f, 0.04f);
+    const auto nailFast = makeBox(0.0f, 1.50f, 1.0f, 0.04f, 0.15f, 0.04f);
+    CHECK(!Decide(nailMid, &nailPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "nail-sized dynamic mesh moving 0.50 m/frame emits no dirty AABB");
+    CHECK(!Decide(nailFast, &nailPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "nail-sized dynamic mesh jumping 1.50 m/frame emits no dirty AABB");
+    CHECK(!Decide(nailPrev, nullptr, DynamicDirtyKind::Dynamic, true).emit,
+          "newly spawned nail-sized dynamic mesh emits no dirty AABB");
+
+    const auto rocketPrev = makeBox(0.0f, 0.0f, 1.0f, 0.075f, 0.25f, 0.075f);
+    const auto rocketFast = makeBox(0.0f, 1.20f, 1.0f, 0.075f, 0.25f, 0.075f);
+    CHECK(!Decide(rocketFast, &rocketPrev, DynamicDirtyKind::Dynamic, true).emit,
+          "rocket-sized dynamic mesh jumping 1.20 m/frame emits no dirty AABB");
+
+    // Flat dynamic panel (1.0 x 0.0 x 1.0 m) has face area 1.0 m^2 and still emits mode 1 / mode 2.
+    const auto panelPrev = makeBox(0.0f, 0.0f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const auto panelMove = makeBox(0.0f, 0.20f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const auto panelJump = makeBox(0.0f, 1.50f, 1.0f, 0.50f, 0.0f, 0.50f);
+    const DynamicDirtyDecision dPanelMove = Decide(panelMove, &panelPrev, DynamicDirtyKind::Dynamic);
+    const DynamicDirtyDecision dPanelJump = Decide(panelJump, &panelPrev, DynamicDirtyKind::Dynamic);
+    CHECK(dPanelMove.emit && dPanelMove.mode == 1.0f, "flat 1x1 m dynamic panel move -> mode 1");
+    CHECK(dPanelJump.emit && dPanelJump.mode == 2.0f, "flat 1x1 m dynamic panel jump -> mode 2");
+}
+
 void TestBrushMovers()
 {
     // Sliding door at 2.5 m/s (60 fps = 0.042 m/frame): probe flush, no cascade-0 starvation.
@@ -590,15 +629,41 @@ void TestDirtyLightPolicyFlashesAndWeight()
     using qray::ComputeDirtyLightHalfExtent;
     using qray::DirtyLightDecision;
 
-    // 4. Ramp-tail / bright muzzle flashes / explosions keep short screen-stale + probe flush invalidation.
-    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
+    // 4. Projectile lights stay off screen-stale; muzzle flashes / ramp tails / explosions keep mode 2.
+    const DirtyLightDecision nailMove = ClassifyDirtyLightChange(3.5f, 0.0f, true);
+    const DirtyLightDecision nailOff = ClassifyDirtyLightChange(3.5f, 3.5f, false);
+    const DirtyLightDecision proj55Off = ClassifyDirtyLightChange(5.5f, 5.5f, false);
+    const DirtyLightDecision flash65Off = ClassifyDirtyLightChange(6.5f, 6.5f, false);
+    const DirtyLightDecision boltMove = ClassifyDirtyLightChange(10.0f, 0.0f, true);
+    const DirtyLightDecision boltOff = ClassifyDirtyLightChange(10.0f, 10.0f, false);
+    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(28.0f, 1.68f, false);
     const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
     const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
     const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
+    CHECK(nailMove.emit && nailMove.screenStaleFrames == 0u && nailMove.probeStaleFrames == 0u &&
+              nailMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
+          "nail projectile move (power=3.5) keeps multi-bounce GI and screen cache active");
+    CHECK(nailOff.emit && nailOff.screenStaleFrames == 0u &&
+              nailOff.probeStaleFrames == qray::kDirtyLightTtlModerateFrames &&
+              nailOff.ttlFrames == qray::kDirtyLightTtlModerateFrames,
+          "nail projectile extinguish (power=3.5) avoids screen-stale multi-bounce drop");
+    CHECK(proj55Off.emit && proj55Off.screenStaleFrames == 0u &&
+              proj55Off.probeStaleFrames == qray::kDirtyLightTtlModerateFrames,
+          "projectile extinguish (power=5.5) stays on mode 1 without multi-bounce drop");
+    CHECK(flash65Off.emit && flash65Off.screenStaleFrames == 2u &&
+              flash65Off.probeStaleFrames == qray::kDirtyLightTtlMajorFrames,
+          "bright extinguish (power=6.5) promotes to mode 2");
+    CHECK(boltMove.emit && boltMove.screenStaleFrames == 0u && boltMove.probeStaleFrames == 0u &&
+              boltMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
+          "moderate projectile move (power=10.0) avoids screen-stale multi-bounce drop");
+    CHECK(boltOff.emit && boltOff.screenStaleFrames == 2u &&
+              boltOff.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
+              boltOff.ttlFrames == qray::kDirtyLightTtlMajorFrames,
+          "bright light extinguish (power=10.0) keeps mode-2 invalidation");
     CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u &&
               rampTailToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
               rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
-          "muzzle-flash ramp tail (power=1.68) keeps mode-2 invalidation");
+          "muzzle-flash ramp tail (lifetimePeak=28.0, delta=1.68) keeps mode-2 invalidation");
     CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u &&
               flashToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
               flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
@@ -858,6 +923,7 @@ int main()
     TestFirstPersonIgnoredCompletely();
     TestIdleMonstersNeverOverInvalidate();
     TestMovingAndTeleportingDynamicModels();
+    TestTinyProjectilesIgnored();
     TestBrushMovers();
     TestRobustnessAndPriority();
     TestCachedLocalBoundsParity();

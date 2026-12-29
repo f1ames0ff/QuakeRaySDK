@@ -5422,10 +5422,10 @@ bool CheckScenario18eActiveBrightDirtyBox(SmokeHarness &h,
                                           const float eye[3],
                                           const QrDrawFrameIlluminationParams &illum)
 {
-    // Place the toggled 3.86 light outside the opaque x=-3.2 wall so ground-truth GI stays constant
+    // Place the toggled 9.16 light outside the opaque x=-3.2 wall so ground-truth GI stays constant
     // while a live mode-2 DirtyLightAabb overlaps the high-contrast left floor ROI.
     const float occludedPos[3] = { -3.60f, 4.0f, 1.5f };
-    const float brightCol[3] = { 4.2f, 3.8f, 3.5f };
+    const float brightCol[3] = { 10.0f, 9.0f, 8.2f };
     auto uploadOccludedPulse = [&](uint32_t frameIdx) -> bool {
         return UploadScenario18eRoom(h.Instance(), h.WhiteMat(), (frameIdx % 6u) < 3u, occludedPos, brightCol);
     };
@@ -7993,6 +7993,142 @@ bool CheckScenario32IndirectWall(SmokeHarness &h)
                    "Scenario 32 gi-wall post-extinguish wall recovers cleanly to baseline");
 }
 
+bool UploadScenario32TinyNailMesh(QrInstance instance, QrMaterial whiteMat, float yCenter)
+{
+    constexpr float kHx = 0.04f;
+    constexpr float kHy = 0.15f;
+    constexpr float kHz = 0.04f;
+    const float cx = 180.0f;
+    const float cz = 1.65f;
+    QrVertex verts[8] = {};
+    for (int i = 0; i < 8; i++)
+    {
+        verts[i].position[0] = cx + ((i & 1) ? kHx : -kHx);
+        verts[i].position[1] = yCenter + ((i & 2) ? kHy : -kHy);
+        verts[i].position[2] = cz + ((i & 4) ? kHz : -kHz);
+        verts[i].normal[1] = (i & 2) ? 1.0f : -1.0f;
+        verts[i].texCoord[0] = float(i & 1);
+        verts[i].texCoord[1] = float((i >> 2) & 1);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 3u;
+    }
+    static constexpr uint32_t kIndices[36] = {
+        0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6,
+        0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3,
+        0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5,
+    };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = 0x4000000000032300ull;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 8;
+    geom.pVertices = verts;
+    geom.indexCount = 36;
+    geom.pIndices = kIndices;
+    geom.layerColors[0] = { 0.45f, 0.42f, 0.40f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = whiteMat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.geomMaterial.layerMaterials[2] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.6f;
+    geom.defaultMetallicity = 0.8f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "Scenario 32 upload tiny nail mesh");
+}
+
+bool CheckScenario32FlyingNailGiWall(SmokeHarness &h, float fixedAlbedo, const char *label)
+{
+    const float eye[3] = { 180.0f, 0.5f, 1.65f };
+    const float lampA[3] = { 176.8f, 1.2f, 2.2f };
+    const float colA[3] = { 32.0f, 28.0f, 24.0f };
+    const float lampB[3] = { 183.2f, 1.2f, 2.2f };
+    const float colB[3] = { 28.0f, 26.0f, 24.0f };
+    const float nailCol[3] = { 3.2f, 3.5f, 4.2f };
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.enableSecondBounceForIndirect = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeRays = 32u;
+    illum.fixedAlbedo = fixedAlbedo;
+
+    uint64_t nailUid = 0ull;
+    float nailY = 2.6f;
+    auto upload = [&](uint32_t) -> bool {
+        const bool baseOk = UploadScenario32Baffles(h.Instance(), h.WhiteMat()) &&
+                            UploadSpherical(h.Instance(), 32030ull, lampA, colA, 0.30f) &&
+                            UploadSpherical(h.Instance(), 32031ull, lampB, colB, 0.30f);
+        if (!baseOk || nailUid == 0ull)
+        {
+            return baseOk;
+        }
+        const float nailPos[3] = { 180.0f, nailY, 1.65f };
+        return UploadScenario32TinyNailMesh(h.Instance(), h.WhiteMat(), nailY) &&
+               UploadSpherical(h.Instance(), nailUid, nailPos, nailCol, 0.10f);
+    };
+
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.18f);
+    Rgba16fImage baseImg, flightImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, upload, baseImg);
+    nailUid = 32097ull;
+    double minFlightLum = 1e9;
+    for (int f = 0; ok && f < 5; f++)
+    {
+        nailY = 2.6f + 0.7f * float(f);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, flightImg);
+        if (ok)
+        {
+            const RoiStats st = AnalyzeRoi(flightImg, 280u, 140u, 360u, 220u);
+            minFlightLum = std::min(minFlightLum, st.meanLum);
+        }
+    }
+
+    nailUid = 0ull;
+    static constexpr uint32_t kPostSteps[5] = { 1u, 1u, 1u, 2u, 4u };
+    std::array<Rgba16fImage, 5> postImgs;
+    for (size_t i = 0u; ok && i < postImgs.size(); i++)
+    {
+        ok = h.RunFramesAndCapture(kPostSteps[i], eye, &illum, kWidth, kHeight, false, upload, postImgs[i]);
+    }
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats baseRoi = AnalyzeRoi(baseImg, 280u, 140u, 360u, 220u);
+    const RoiStats nailRoi = AnalyzeRoi(flightImg, 280u, 140u, 360u, 220u);
+    double minPostLum = 1e9;
+    for (const Rgba16fImage &img : postImgs)
+    {
+        const RoiStats st = AnalyzeRoi(img, 280u, 140u, 360u, 220u);
+        if (st.nonFiniteCount != 0u)
+        {
+            return false;
+        }
+        minPostLum = std::min(minPostLum, st.meanLum);
+    }
+    const RoiStats finalRoi = AnalyzeRoi(postImgs.back(), 280u, 140u, 360u, 220u);
+    const double nailDelta = nailRoi.meanLum - baseRoi.meanLum;
+    std::printf(
+        "Scenario 32 [nail-gi-%s]: base=%.4f minFlight=%.4f nail=%.4f (d=%.4f) minPost=%.4f (%.2fx) final=%.4f\n",
+        label, baseRoi.meanLum, minFlightLum, nailRoi.meanLum, nailDelta, minPostLum,
+        minPostLum / std::max(baseRoi.meanLum, 1e-4), finalRoi.meanLum);
+
+    const std::string pfx = std::string("Scenario 32 nail-gi-") + label;
+    return Require(baseRoi.meanLum > 0.05 && nailDelta > 0.02,
+                   (pfx + " flying nail light visibly brightens GI wall").c_str()) &&
+           Require(minFlightLum >= 0.90 * baseRoi.meanLum,
+                   (pfx + " flying nail keeps multi-bounce GI active in flight").c_str()) &&
+           Require(minPostLum >= 0.90 * baseRoi.meanLum,
+                   (pfx + " extinguished flying nail leaves no dark spot").c_str()) &&
+           Require(std::fabs(finalRoi.meanLum - baseRoi.meanLum) < 0.18 * nailDelta + 0.02,
+                   (pfx + " post-extinguish GI wall recovers cleanly to baseline").c_str());
+}
+
 bool RunScenario32ExtinguishedDlightNoDarkSpot(SmokeHarness &h)
 {
     h.SetSuppressAutoEyeJitter(true);
@@ -8001,7 +8137,9 @@ bool RunScenario32ExtinguishedDlightNoDarkSpot(SmokeHarness &h)
     const bool ok = UploadScenario32Room(h.Instance(), h.WhiteMat()) &&
                     CheckScenario32Mode(h, 0.0f, "tex") &&
                     CheckScenario32Mode(h, 0.5f, "grey") &&
-                    CheckScenario32IndirectWall(h);
+                    CheckScenario32IndirectWall(h) &&
+                    CheckScenario32FlyingNailGiWall(h, 0.0f, "tex") &&
+                    CheckScenario32FlyingNailGiWall(h, 0.5f, "grey");
     h.SetAdaptedLuminance(0.25f);
     h.ResetSkyAppearance();
     h.SetSuppressAutoEyeJitter(false);

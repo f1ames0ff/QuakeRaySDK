@@ -351,7 +351,7 @@ void main(
                 const float prevIrLum = getLuminance(prevIrr);
                 const float curIrLum = getLuminance(curIrr);
                 const float texelAlpha =
-                    (blendAlpha > 0.5 && prevIrLum > 0.03 && curIrLum < prevIrLum * 0.25)
+                    (blendAlpha > 0.5 && prevIrLum > 0.008 && curIrLum < prevIrLum * 0.25)
                     ? 1.0
                     : blendAlpha;
                 curIrr = lerp(prevIrr, curIrr, texelAlpha);

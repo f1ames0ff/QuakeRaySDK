@@ -478,6 +478,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
     lightVolumeTeleportAnchorValid = false;
     lightVolumeLocalClearPending = false;
     lightVolumeLocalUploadPending = false;
+    lightVolumeScreenStaleStreak = 0u;
+    lightVolumePendingFlushCascade = -1;
     hasStagedLocalLightVolumes = false;
     radianceCache = nullptr;
     radianceCacheActiveTags = nullptr;
@@ -2519,6 +2521,28 @@ uint32_t RhiRtDirectPass::SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::Dirty
     }
 
     dirtyDynamicAabbCount = total;
+    bool hasScreenStale = false;
+    for (uint32_t i = 0u; i < dirtyDynamicAabbCount; i++)
+    {
+        if (dirtyDynamicAabbs[i].min[3] > 1.5f)
+        {
+            hasScreenStale = true;
+            break;
+        }
+    }
+    if (hasScreenStale)
+    {
+        // Flush Cascade 0 on the first screen-stale frame and Cascade 1 on the second while
+        // multi-bounce is suppressed so near and mid-range probes clear cleanly before T+2.
+        const uint32_t flushCascade = (lightVolumeScreenStaleStreak == 0u) ? 0u : 1u;
+        lightVolumeScreenStaleStreak = (lightVolumeScreenStaleStreak + 1u) & 1u;
+        lightVolumePendingFlushCascade = static_cast<int32_t>(flushCascade);
+    }
+    else
+    {
+        lightVolumeScreenStaleStreak = 0u;
+        lightVolumePendingFlushCascade = -1;
+    }
     return dirtyDynamicAabbCount;
 }
 
@@ -2692,6 +2716,23 @@ void PopulateSelectorFromStaging(const QrLightVolumeLocal *authored, uint32_t co
 
 } // namespace
 
+uint32_t RhiRtDirectPass::SelectNextLightVolumeCascade()
+{
+    static constexpr uint32_t kCutCascades[6] = { 0u, 1u, 2u, 0u, 1u, 3u };
+    if (lightVolumePendingFlushCascade >= 0)
+    {
+        const uint32_t cascade = static_cast<uint32_t>(lightVolumePendingFlushCascade) % LightVolume::kCascades;
+        lightVolumeCascadeTick = (cascade + 1u) % LightVolume::kCascades;
+        lightVolumePendingFlushCascade = -1;
+        return cascade;
+    }
+    if (lightVolumeCameraCutAge < 6u)
+    {
+        return kCutCascades[lightVolumeCameraCutAge];
+    }
+    return (lightVolumeCascadeTick++) % LightVolume::kCascades;
+}
+
 void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3])
 {
     LightVolume selector(false);
@@ -2747,10 +2788,7 @@ void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3
         }
     }
 
-    static constexpr uint32_t kCutCascades[6] = { 0u, 1u, 2u, 0u, 1u, 3u };
-    const uint32_t scheduledCascade = (lightVolumeCameraCutAge < 6u)
-        ? kCutCascades[lightVolumeCameraCutAge]
-        : ((lightVolumeCascadeTick++) % LightVolume::kCascades);
+    const uint32_t scheduledCascade = SelectNextLightVolumeCascade();
 
     std::fill_n(&lightVolumeGpuLocalUpload[0][0], (QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1) * 4, 0.0f);
     lightVolumeGpuLocalUpload[0][0] = float(activeSpan);

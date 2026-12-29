@@ -36,6 +36,7 @@
 namespace qray
 {
 
+struct DirtyLightDecision;
 struct ShDtalMember;
 struct ShLightEncoded;
 
@@ -509,6 +510,7 @@ private:
     {
         float peakPower;
         float peakReach;
+        float lifetimePeakPower = 0.0f;
     };
     robin_hood::unordered_flat_map<uint64_t, PeakLightState> peakGridSources;
     struct ActiveDirtyLightAabb
@@ -518,13 +520,15 @@ private:
         uint32_t ttlFrames;
         uint32_t screenStaleFrames;
         uint32_t probeStaleFrames;
+        uint32_t lastFrameId = 0u;
+        float    sameFrameDeltaPower = 0.0f;
     };
     static constexpr uint32_t   kDirtyLightTtlFrames = 8u;
     static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
-                                  uint32_t frameId, uint32_t screenStaleFrames,
-                                  uint32_t probeStaleFrames, uint32_t ttlFrames);
+                                  uint32_t frameId, const DirtyLightDecision &dec,
+                                  float deltaPower);
     void AgeDirtyLightAabbs(uint32_t frameId);
     void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);

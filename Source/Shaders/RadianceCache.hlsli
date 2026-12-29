@@ -525,28 +525,28 @@ void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const
                         {
                             clampedSample *= maxAllowed / sampleLum;
                         }
-                        if (allowFastReset)
+                    }
+                    if (allowFastReset)
+                    {
+                        if (prevLum > 0.004 && sampleLum < prevLum * 0.25)
                         {
-                            if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
-                            {
-                                samples = 1u;
-                                blend = 1.0;
-                            }
-                            else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
-                            {
-                                samples = max(prevSamples / 2u, 2u);
-                                blend = max(1.0 / float(samples), 0.25);
-                            }
-                            else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
-                            {
-                                samples = 2u;
-                                blend = 0.75;
-                            }
-                            else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
-                            {
-                                samples = max(prevSamples / 2u, 2u);
-                                blend = 1.0 / float(samples);
-                            }
+                            samples = 1u;
+                            blend = 1.0;
+                        }
+                        else if (prevSamples >= 2u && prevLum > 0.015 && sampleLum < prevLum * 0.5)
+                        {
+                            samples = max(prevSamples / 2u, 2u);
+                            blend = max(1.0 / float(samples), 0.25);
+                        }
+                        else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
+                        {
+                            samples = 2u;
+                            blend = 0.75;
+                        }
+                        else if (prevSamples >= 2u && sampleLum > max(prevLum * 2.5, prevLum + 0.25))
+                        {
+                            samples = max(prevSamples / 2u, 2u);
+                            blend = 1.0 / float(samples);
                         }
                     }
                     value = lerp(prevRad, clampedSample, blend);
