@@ -4638,12 +4638,14 @@ void VerifyNail3DConeShapeAndSkinUvThroughWater(GpuParticleE2eHarness &h)
     }
 }
 
+using E2eFloat4 = std::array<float, 4>;
+
 E2eQuadSpec MakeHorizontalQuad(uint64_t id,
                                QrGeometryPassThroughType pt,
                                QrMaterial mat,
                                float y,
-                               std::array<float, 4> xzBounds,
-                               std::array<float, 4> color0 = { { 1.0f, 1.0f, 1.0f, 1.0f } },
+                               E2eFloat4 xzBounds,
+                               E2eFloat4 color0 = { { 1.0f, 1.0f, 1.0f, 1.0f } },
                                float emission = 0.0f)
 {
     const float x0 = xzBounds[0];

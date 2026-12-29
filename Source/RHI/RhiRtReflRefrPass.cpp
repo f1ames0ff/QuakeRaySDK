@@ -863,6 +863,51 @@ bool EnsureReflRefrFramebufferSet(nvrhi::IDevice *device,
     }
     return true;
 }
+bool WrapReflRefrFramebuffers(nvrhi::IDevice *device,
+                               uint32_t frameIndex,
+                               const ReflRefrFramebufferHandles &fbHandles,
+                               nvrhi::TextureHandle outTextures[],
+                               const RhiRtReflRefrPass::PrintFunction &print)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtReflRefrPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        outTextures[i] = rhi::wrapEngineStorageImage(
+            device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
+            fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
+
+        if (outTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReflRefrFramebuffersChanged(uint32_t targetWidth,
+                                 uint32_t targetHeight,
+                                 const uint64_t targetHandles[],
+                                 uint32_t width,
+                                 uint32_t height,
+                                 const uint64_t nextHandles[])
+{
+    if (targetWidth != width || targetHeight != height)
+    {
+        return true;
+    }
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (targetHandles[i] != nextHandles[i])
+        {
+            return true;
+        }
+    }
+    return false;
+}
 } // namespace
 
 void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
@@ -916,35 +961,17 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     }
     const ReflRefrFramebufferHandles &fbHandles = collectState.handles;
 
-    bool framebuffersChanged = target.width != width || target.height != height;
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != fbHandles.imageHandles[i];
-    }
-
-    if (framebuffersChanged)
+    if (ReflRefrFramebuffersChanged(target.width, target.height, target.imageHandles,
+                                    width, height, fbHandles.imageHandles))
     {
         // The engine re-created its framebuffers (a resize or an image-format change): the wraps
         // and the set over them are retired and rebuilt. Retiring first is safe even if the rebuild
         // below fails - the next frame retries, and the trace is skipped until it succeeds.
         ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        if (!WrapReflRefrFramebuffers(device, frameIndex, fbHandles, target.framebufferTextures, print))
         {
-            const std::string debugName = std::string("RhiRtReflRefrPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
-                fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
+            ReleaseFramebufferTarget(target);
+            return;
         }
 
         std::memcpy(target.imageHandles, fbHandles.imageHandles, sizeof(target.imageHandles));

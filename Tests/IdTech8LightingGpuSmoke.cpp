@@ -7175,6 +7175,20 @@ bool VerifyScenario30FloorMonotonic(const Rgba16fImage &img, const char *label)
                    "Scenario 30 floor falloff across 2m cells must be monotonic with zero dark notch");
 }
 
+bool Scenario30AllCellsContainLamp(QrInstance instance,
+                                  const QrLightGridStats &stats,
+                                  uint64_t lampUid)
+{
+    const float cellXs[4] = { 2.5f, 0.5f, -1.5f, -3.5f };
+    bool allCellsHaveLamp = stats.enabled != 0u && stats.sources == 2u;
+    for (float cx : cellXs)
+    {
+        const float q[3] = { cx, -2.2f, 0.5f };
+        allCellsHaveLamp = allCellsHaveLamp && CellListContainsLight(instance, stats, q, lampUid);
+    }
+    return allCellsHaveLamp;
+}
+
 bool RunScenario30MultiClusterPillarRoomSmoothLightGrid(SmokeHarness &h)
 {
     constexpr uint64_t kUidLamp = 30001ull;
@@ -7206,13 +7220,7 @@ bool RunScenario30MultiClusterPillarRoomSmoothLightGrid(SmokeHarness &h)
     h.StopLinearEyeMotionY();
     h.SetDebugDrawFlags(0u);
 
-    const float cellXs[4] = { 2.5f, 0.5f, -1.5f, -3.5f };
-    bool allCellsHaveLamp = ok && stats.enabled != 0u && stats.sources == 2u;
-    for (float cx : cellXs)
-    {
-        const float q[3] = { cx, -2.2f, 0.5f };
-        allCellsHaveLamp = allCellsHaveLamp && CellListContainsLight(h.Instance(), stats, q, kUidLamp);
-    }
+    const bool allCellsHaveLamp = ok && Scenario30AllCellsContainLamp(h.Instance(), stats, kUidLamp);
 
     ok = ok && h.RestoreScene();
     if (!ok)

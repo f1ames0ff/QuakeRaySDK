@@ -97,6 +97,17 @@ OverlayState &O()
     return state;
 }
 
+void PushWaterTimings(OverlayState &o, const QrProfilerSnapshot &snap)
+{
+    if (snap.haveWater && snap.water.valid)
+    {
+        const QrWaterGpuTimings &w = snap.water;
+        o.id8[QR_PROFILER_ID8_WATER_CAUSTICS].Push(w.waterCausticsMs);
+        o.id8[QR_PROFILER_ID8_WATER_MURK].Push(w.waterMurkMs);
+        o.id8[QR_PROFILER_ID8_LIQUID_WAVES].Push(w.liquidWavesMs);
+    }
+}
+
 void PushSnapshot(OverlayState &o, const QrProfilerSnapshot &snap)
 {
     o.snapshot = snap;
@@ -130,13 +141,7 @@ void PushSnapshot(OverlayState &o, const QrProfilerSnapshot &snap)
         o.id8[QR_PROFILER_ID8_GI_COMPOSE].Push(t.streamlinedComposeMs);
     }
 
-    if (snap.haveWater && snap.water.valid)
-    {
-        const QrWaterGpuTimings &w = snap.water;
-        o.id8[QR_PROFILER_ID8_WATER_CAUSTICS].Push(w.waterCausticsMs);
-        o.id8[QR_PROFILER_ID8_WATER_MURK].Push(w.waterMurkMs);
-        o.id8[QR_PROFILER_ID8_LIQUID_WAVES].Push(w.liquidWavesMs);
-    }
+    PushWaterTimings(o, snap);
 
     if (snap.haveComposePost && snap.composePost.valid)
     {
