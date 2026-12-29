@@ -4640,27 +4640,31 @@ void VerifyNail3DConeShapeAndSkinUvThroughWater(GpuParticleE2eHarness &h)
 
 using E2eFloat4 = std::array<float, 4>;
 
+struct E2eHorizQuadBounds
+{
+    float y = 0.0f;
+    float x0 = 0.0f;
+    float x1 = 0.0f;
+    float z0 = 0.0f;
+    float z1 = 0.0f;
+};
+
 E2eQuadSpec MakeHorizontalQuad(uint64_t id,
                                QrGeometryPassThroughType pt,
                                QrMaterial mat,
-                               float y,
-                               E2eFloat4 xzBounds,
-                               E2eFloat4 color0 = { { 1.0f, 1.0f, 1.0f, 1.0f } },
-                               float emission = 0.0f)
+                               const E2eHorizQuadBounds &b,
+                               E2eFloat4 color0,
+                               float emission)
 {
-    const float x0 = xzBounds[0];
-    const float x1 = xzBounds[1];
-    const float z0 = xzBounds[2];
-    const float z1 = xzBounds[3];
     E2eQuadSpec q = {};
     q.uniqueID = id;
     q.passThrough = pt;
     q.material = mat;
     q.normal = { { 0.0f, 1.0f, 0.0f } };
-    q.corners[0] = { { x0, y, z1 } };
-    q.corners[1] = { { x1, y, z1 } };
-    q.corners[2] = { { x1, y, z0 } };
-    q.corners[3] = { { x0, y, z0 } };
+    q.corners[0] = { { b.x0, b.y, b.z1 } };
+    q.corners[1] = { { b.x1, b.y, b.z1 } };
+    q.corners[2] = { { b.x1, b.y, b.z0 } };
+    q.corners[3] = { { b.x0, b.y, b.z0 } };
     q.color0 = color0;
     q.roughness = 0.75f;
     q.emission = emission;
@@ -4700,27 +4704,27 @@ std::vector<E2eQuadSpec> BuildMurkyPoolQuads(
     bool addDarkRef,
     bool addEmissiveRef)
 {
+    const E2eFloat4 white = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const E2eFloat4 grey = { { 0.45f, 0.45f, 0.45f, 1.0f } };
     std::vector<E2eQuadSpec> quads = {
         MakeHorizontalQuad(310ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
-                           -1.25f, { { -8.0f, 8.0f, -8.0f, 2.0f } },
-                           { { 0.45f, 0.45f, 0.45f, 1.0f } }),
+                           { -1.25f, -8.0f, 8.0f, -8.0f, 2.0f }, grey, 0.0f),
         MakeHorizontalQuad(311ull, liquidType, h.waterMat,
-                           0.0f, { { -8.0f, 8.0f, -8.0f, 0.9f } }),
+                           { 0.0f, -8.0f, 8.0f, -8.0f, 0.9f }, white, 0.0f),
         MakeHorizontalQuad(312ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
-                           0.05f, { { -8.0f, 8.0f, 0.9f, 5.0f } },
-                           { { 0.45f, 0.45f, 0.45f, 1.0f } }),
+                           { 0.05f, -8.0f, 8.0f, 0.9f, 5.0f }, grey, 0.0f),
     };
     if (addDarkRef)
     {
         quads.push_back(MakeHorizontalQuad(
             313ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.darkMat,
-            -1.22f, { { -1.06f, -0.36f, -1.24f, -0.54f } }));
+            { -1.22f, -1.06f, -0.36f, -1.24f, -0.54f }, white, 0.0f));
     }
     if (addEmissiveRef)
     {
         quads.push_back(MakeHorizontalQuad(
             314ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, h.whiteMat,
-            -1.22f, { { -0.96f, -0.46f, -1.14f, -0.64f } },
+            { -1.22f, -0.96f, -0.46f, -1.14f, -0.64f },
             { { 0.9f, 1.0f, 0.45f, 1.0f } }, 18.0f));
     }
     return quads;
