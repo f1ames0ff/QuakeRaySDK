@@ -4630,19 +4630,12 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         return;
     }
 
-    const bool filterActive =
-        visibilityChunkGraph.IsCullingActive() && (lastVisibilityStaticGeneration == staticGeneration);
-    const VisibilityMask512 activeMask = filterActive ? visibilityChunkGraph.GetSnapshot().activeMask : VisibilityMask512{};
     VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
     uint8_t templateState[MAX_TOP_LEVEL_INSTANCE_COUNT] = {}; // 0 = unknown, 1 = keep, 2 = skip
 
     for (const StaticChunkBlas &chunk : staticChunkBlas)
     {
         if (chunk.handle == nullptr || chunk.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
-        {
-            continue;
-        }
-        if (filterActive && !activeMask.Test(chunk.chunkId))
         {
             continue;
         }
@@ -6686,13 +6679,7 @@ uint32_t RhiAccelStructs::GetActiveStaticChunkCount() const
 
 uint32_t RhiAccelStructs::GetCulledStaticChunkCount() const
 {
-    if (!visibilityChunkGraph.IsCullingActive())
-    {
-        return 0u;
-    }
-    const uint32_t total = visibilityChunkGraph.GetChunkCount();
-    const uint32_t active = visibilityChunkGraph.GetSnapshot().activeMask.PopCount();
-    return active < total ? (total - active) : 0u;
+    return 0u;
 }
 
 uint32_t RhiAccelStructs::GetCulledInstancedDrawCount() const

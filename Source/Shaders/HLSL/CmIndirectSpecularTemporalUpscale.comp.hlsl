@@ -306,7 +306,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const float3 anisoParams = float3(anisoAxis, anisoRatio);
 
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
-    const float NdotV = saturate(dot(surfNorm, -viewDir));
+    const float NdotV = q2MacroBoundedNdotV(surfNorm, surfGeoNorm, -viewDir, roughness);
     const float3 specColorFallback = getSpecularColor(float3(0.5, 0.5, 0.5), metalRough.x);
     float3 giSpecEnv = giDiffuse;
     if (globalUniform.sdrLightingParams.x > 0.0)

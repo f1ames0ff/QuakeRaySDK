@@ -627,8 +627,8 @@ private:
                      closedDiag.uploadedSmokePuffCount);
 
         return CheckCond(closedDiag.staticChunkCount >= 4u, "expected >= 4 static chunks") &&
-               CheckCond(closedDiag.culledStaticChunkCount >= 2u,
-                         "expected >= 2 culled static chunks with door closed") &&
+               CheckCond(closedDiag.culledStaticChunkCount == 0u,
+                         "expected static chunk TLAS culling disabled (culledStaticChunkCount == 0)") &&
                CheckCond(closedDiag.culledGridLightCount == 0u,
                          "expected chunk/portal light culling disabled (culledGridLightCount == 0)") &&
                CheckCond(closedDiag.culledDecalCount >= 1u && closedDiag.uploadedDecalCount >= 1u,
