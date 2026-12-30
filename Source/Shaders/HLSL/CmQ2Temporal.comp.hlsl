@@ -548,7 +548,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
         // Cap grazing depth tolerance strictly below 0.50 so genuine coplanar depth discontinuities (e.g. 2.4x step) stay rejected.
         const float grazing_depth_tol = lerp(0.10, 0.35, grazing_factor);
-        const bool specDiscarded = false;
+        const bool specDiscarded = (globalUniform.finalGatherParams.x != 0u)
+            && (metal_rough.x <= 0.002 && metal_rough.y >= 0.795);
 
         if (globalUniform.restirParams.z == 0u && abs(depth_curr) <= globalUniform.rayLength)
         {
@@ -847,12 +848,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             color_curr_lf = q2LoadSH(framebufQ2ColorLF_SH_Sampled, framebufQ2ColorLF_COCG_Sampled, ipos);
         }
         float3 color_curr_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float3 color_curr_spec = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
+        float3 color_curr_spec = specDiscarded
+            ? (float3)0.0
+            : q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
+        if (specDiscarded)
+        {
+            lum_curr_spec = 0.0;
+        }
 
         // Unified post-gradient 3x3 same-surface neighborhood pass for SPEC:
         // rank-2 neighbor ceiling, gradient infill, RCRS firefly clamp, and NRD-ReBLUR spatial pre-filter.
         float2 spatial_moments_spec = float2(lum_curr_spec, lum_curr_spec * lum_curr_spec);
-        if (is_grad_curr || !specDiscarded)
+        if (!specDiscarded)
         {
             const float spatial_depth_tol_s = lerp(2.0, 3.5, grazing_factor);
             const float roughT = smoothstep(0.04, 0.35, metal_rough.y);

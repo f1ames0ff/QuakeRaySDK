@@ -58,14 +58,15 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
                             const float lightPdf, const LightSample light,
                             const float3 vis, const float contactDist,
                             const float oneOverPdf, const float hitDist,
-                            const bool isMirrorSurface, const float areaSpecSolidAngle)
+                            const bool isMirrorSurface, const bool skipAnalyticSpec,
+                            const float areaSpecSolidAngle)
 {
     const bool hasVis = (getLuminance(vis) > 0.0);
     const float contactVis = (hasVis && contactDist > 1e-4)
         ? traceScreenContactShadow(pix, surf.instCustomIndex, surf.normalGeom,
                                    safeNormalize(light.position - surf.position), contactDist)
         : 1.0;
-    if (isMirrorSurface)
+    if (isMirrorSurface || skipAnalyticSpec)
     {
         float3 d = (float3)0.0;
         shadeDiffuse(surf, light, oneOverPdf, d);
@@ -404,7 +405,7 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
 // ReSTIR off: neeLightSamples light-grid samples, each with its own shadow ray.
 void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
                     const int gridCell, const Q2RestirShadeParams params,
-                    const float4 sssData, const bool isMirrorSurface)
+                    const float4 sssData, const bool isMirrorSurface, const bool skipAnalyticSpec)
 {
     const int numNeeSamples = clamp((int)globalUniform.neeLightSamples, 1, 2);
     const bool allowBackFace = (getSubsurfaceMask(sssData) > 0.0);
@@ -467,7 +468,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
         const float areaSpecDw = q2DirectAreaSpecularSolidAngle(lightIndex, false, light.dw, memberPdf);
         accumulateDirectSample(acc, pix, surf, lightIndex, false, allowBackFace, seed, (uint)s, lightPdf,
                                light, vis, lightDist, oneOverPdf,
-                               min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST), isMirrorSurface, areaSpecDw);
+                               min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST), isMirrorSurface, skipAnalyticSpec, areaSpecDw);
         if (!lightTraced && directSssFeatureActive())
         {
             acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
@@ -498,7 +499,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
 
             accumulateDirectSample(acc, pix, surf, uint(LIGHT_INDEX_NONE), true, false, seed, 0u, 1.0,
                                    sunLight, sunVis, globalUniform.rayLength, 1.0,
-                                   Q2_MAX_VIEW_DIR_HIT_DIST, isMirrorSurface, 0.0);
+                                   Q2_MAX_VIEW_DIR_HIT_DIST, isMirrorSurface, skipAnalyticSpec, 0.0);
             if (!sunTraced && directSssFeatureActive())
             {
                 acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
@@ -547,7 +548,7 @@ float3 restirWinnerVisibility(const Surface surf, const LightSample light, const
 // light or the sun), and the final reservoir for the next frame.
 void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
                        const bool isGradient, const int gridCell, const Q2RestirShadeParams params,
-                       const float4 sssData, const bool isMirrorSurface)
+                       const float4 sssData, const bool isMirrorSurface, const bool skipAnalyticSpec)
 {
     uint flags;
     uint canonicalLight;
@@ -629,7 +630,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
                                    light, vis,
                                    isSun ? globalUniform.rayLength : lightDist, oneOverPdf,
                                    isSun ? Q2_MAX_VIEW_DIR_HIT_DIST : min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST),
-                                   isMirrorSurface, areaSpecDw);
+                                   isMirrorSurface, skipAnalyticSpec, areaSpecDw);
             if (!facing && !isSun && directSssFeatureActive())
             {
                 acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
@@ -710,11 +711,13 @@ uint q2DirectShadePixel(const int2 pix)
     acc.shadowRayCount = 0u;
 
     const bool isMirrorSurface = (surf.roughness <= 0.025);
+    const bool skipAnalyticSpec = (globalUniform.finalGatherParams.x != 0u) &&
+                                  (surfMetallic <= 0.002) && (surf.roughness >= 0.795);
     const bool useAdaptiveNee = useRestir && q2RestirShouldUseAdaptiveNee(gridCell, surf.cluster);
 
     if (useRestir && !useAdaptiveNee)
     {
-        shadeDirectRestir(acc, pix, seed, surf, isGradient, gridCell, params, sssData, isMirrorSurface);
+        shadeDirectRestir(acc, pix, seed, surf, isGradient, gridCell, params, sssData, isMirrorSurface, skipAnalyticSpec);
     }
     else
     {
@@ -722,7 +725,7 @@ uint q2DirectShadePixel(const int2 pix)
         {
             q2RestirStoreEmpty(pix);
         }
-        shadeDirectNee(acc, pix, seed, surf, gridCell, params, sssData, isMirrorSurface);
+        shadeDirectNee(acc, pix, seed, surf, gridCell, params, sssData, isMirrorSurface, skipAnalyticSpec);
     }
 
     if (isMirrorSurface)
@@ -734,14 +737,22 @@ uint q2DirectShadePixel(const int2 pix)
         ? min(max(acc.diffuse, (float3)0.0), (float3)32768.0)
         : (float3)0.0;
     imageStoreUnfilteredDirect(pix, safeDirectDiffuse);
-    const float3 demodDirectSpec = demodulateSpecular(acc.specular, surf.specularColor);
-    const float3 safeDirectSpec = (globalUniform.antiFireflyEnabled != 0u)
-        ? q2RegularizeDemodulatedSpecular(demodDirectSpec, surf.roughness)
-        : min(max(demodDirectSpec, (float3)0.0), (float3)32768.0);
-    imageStoreUnfilteredSpecular(pix, safeDirectSpec);
-    const float directHitDist = acc.specHitLumSum > 1e-6
-        ? clamp(acc.specHitDistSum / acc.specHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
-        : -1.0;
+    float directHitDist = -1.0;
+    if (skipAnalyticSpec)
+    {
+        framebufUnfilteredSpecular[pix] = (uint4)0;
+    }
+    else
+    {
+        const float3 demodDirectSpec = demodulateSpecular(acc.specular, surf.specularColor);
+        const float3 safeDirectSpec = (globalUniform.antiFireflyEnabled != 0u)
+            ? q2RegularizeDemodulatedSpecular(demodDirectSpec, surf.roughness)
+            : min(max(demodDirectSpec, (float3)0.0), (float3)32768.0);
+        imageStoreUnfilteredSpecular(pix, safeDirectSpec);
+        directHitDist = acc.specHitLumSum > 1e-6
+            ? clamp(acc.specHitDistSum / acc.specHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
+            : -1.0;
+    }
     framebufViewDirection[pix] = float4(-surf.toViewerDir, directHitDist);
     return acc.shadowRayCount;
 }

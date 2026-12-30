@@ -276,6 +276,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         return;
     }
 
+    const float2 metalRough = g_spMetallicRoughness.Load(int3(cbPix, 0)).xy;
+    const float roughness = metalRough.y;
+    if (metalRough.x <= 0.002 && roughness >= 0.795)
+    {
+        g_spOutSpecular[regPix] = (float4)0.0;
+        g_spOutMoments[regPix] = (float4)0.0;
+        return;
+    }
+
     const float3 surfNorm = decodeNormal(g_spNormal.Load(int3(cbPix, 0)).r);
     const float3 surfGeoNorm = decodeNormal(g_spNormalGeometry.Load(int3(cbPix, 0)).r);
     const float4 surfPosEnc = g_spSurfacePosition.Load(int3(cbPix, 0));
@@ -290,8 +299,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const bool isMovable = (instFlags & SURFACE_FLAG_MOVABLE) != 0u;
     const bool isFirstPerson = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const bool isViewer = (instFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) != 0u;
-    const float2 metalRough = g_spMetallicRoughness.Load(int3(cbPix, 0)).xy;
-    const float roughness = metalRough.y;
     const float4 viewDirAndDist = g_spViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
 
