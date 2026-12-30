@@ -87,7 +87,43 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
     if (analyticOk)
     {
         shadeDiffuse(surf, light, oneOverPdf, d);
-        q2SoftClampAreaSpecular(surf, d, areaSpecSolidAngle, s);
+        float3 dClampRef = d;
+        if (!isSun && lightIndex < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+        {
+            const ShLightEncoded enc = lightSources[lightIndex];
+            if ((enc.lightType == LIGHT_TYPE_TEXTURED_AREA || enc.lightType == LIGHT_TYPE_DTAL_GROUP) &&
+                asuint(enc.data_0.w) != 0u)
+            {
+                const float proj = (enc.lightType == LIGHT_TYPE_TEXTURED_AREA)
+                    ? enc.projector
+                    : enc.data_2.w;
+                const float meanEm = (enc.lightType == LIGHT_TYPE_TEXTURED_AREA)
+                    ? max(enc.data_1.w, 0.0)
+                    : max(enc.data_1.x, 0.0);
+                if (proj <= 0.5 && meanEm > 1e-5)
+                {
+                    const float3 emitN = safeNormalize(enc.data_7.xyz);
+                    const float cosNL = max(dot(emitN, safeNormalize(surf.position - light.position)), 0.0);
+                    float spotRef = (enc.coneCosOuter > 0.0)
+                        ? getSpotFactor(cosNL, enc.coneCosInner, enc.coneCosOuter)
+                        : sqrt(cosNL);
+                    if (enc.lightType == LIGHT_TYPE_DTAL_GROUP && enc.coneCosOuter <= 0.0)
+                    {
+                        spotRef = max(spotRef, 0.25);
+                    }
+                    if (spotRef > 0.0)
+                    {
+                        LightSample meanSample = light;
+                        const float sdrGain = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
+                        meanSample.color = enc.color * (meanEm * spotRef * sdrGain);
+                        float3 dMean = (float3)0.0;
+                        shadeDiffuse(surf, meanSample, oneOverPdf, dMean);
+                        dClampRef = max(d, dMean);
+                    }
+                }
+            }
+        }
+        q2SoftClampAreaSpecular(surf, dClampRef, areaSpecSolidAngle, s);
     }
     else
     {
@@ -656,8 +692,10 @@ uint q2DirectShadePixel(const int2 pix)
         ? getRandomSeed(pix, globalUniform.frameId)
         : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
 
+    const float3 gridNormalGeom = surf.normalGeom;
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
-    const int  gridCell = q2GetLightGridCell(surf.position);
+    const int  gridCell =
+        q2GetLightGridCellForPixel(surf.position, gridNormalGeom, pix, globalUniform.frameId);
     const float4 sssData = directSssFeatureActive()
         ? framebufQ2Subsurface_Sampled.Load(int3(pix, 0))
         : (float4)0.0;

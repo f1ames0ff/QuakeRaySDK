@@ -454,7 +454,10 @@ float q2LightSelectionMassGeomPrecomp(
 
             const float3 relFast = p - boxCenter;
             const float distSqFast = dot(relFast, relFast);
-            if (distSqFast > 9.0 * max(lightArea, 0.04))
+            halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
+            halfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
+            const float maxSpanSq = max(4.0 * max(halfU * halfU, halfV * halfV), 0.04);
+            if (encoded.projector <= 0.5 && distSqFast > 25.0 * maxSpanSq)
             {
                 const float effR = max(sqrt(lightArea * (1.0 / M_PI)), 0.03);
                 if (!allowBackFace && dot(nGeom, -relFast) + effR <= 1e-4)
@@ -494,9 +497,6 @@ float q2LightSelectionMassGeomPrecomp(
                 const float rawDw = safeSolidAngle(lightArea * cosDisk * safePositiveRcp(effDistSq + areaReg));
                 return q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW * brdfW * max(meanEmiss, 1e-4) * reachWFast;
             }
-
-            halfU = 0.005 * exp2(float(qU - 1u) * (14.643856 / 254.0));
-            halfV = 0.005 * exp2(float(qV - 1u) * (14.643856 / 254.0));
         }
         else if (!q2DecodeTexturedAreaLocalObb(encoded, unitN, uAxis, vAxis, boxCenter, halfU, halfV))
         {
@@ -524,38 +524,60 @@ float q2LightSelectionMassGeomPrecomp(
 
         const float du = dot(rel, uAxis);
         const float dv = dot(rel, vAxis);
-        const float3 closestPt = boxCenter + uAxis * clamp(du, -halfU, halfU) + vAxis * clamp(dv, -halfV, halfV);
-        const float exU = max(abs(du) - halfU, 0.0);
-        const float exV = max(abs(dv) - halfV, 0.0);
-        const float dClosest = sqrt(max(h * h + exU * exU + exV * exV, square(DTAL_MIN_DISTANCE)));
-        const float reachW = q2EvalReachWindow(dClosest, q2DecodeLightReach(encoded));
+        float projFrustumW = 1.0;
+        if (encoded.projector > 0.5)
+        {
+            const float maxRad = max(sqrt(halfU * halfU + halfV * halfV), 1e-4);
+            const float cOuter = (coneCosOuter > 0.0) ? clamp(coneCosOuter, 0.001, 0.999999) : 0.5;
+            const float tanOuter = max(sqrt(max(1.0 - cOuter * cOuter, 0.0)) / cOuter, 1e-3);
+            const float focal = maxRad / tanOuter;
+            const float projScale = focal / (h + focal);
+            const float projU = du * projScale;
+            const float projV = dv * projScale;
+            const float obbSlack = (int(rawNumVerts) == 3) ? 1.36 : 1.04;
+            const float edgeFrac = max(
+                max(abs(projU) / max(halfU * obbSlack, 1e-4), abs(projV) / max(halfV * obbSlack, 1e-4)),
+                sqrt(projU * projU + projV * projV) / (maxRad * obbSlack));
+            if (edgeFrac >= 1.0)
+            {
+                return 0.0;
+            }
+            projFrustumW = smoothstep(1.0, 0.85, edgeFrac);
+        }
+
+        const float distCenter = sqrt(max(dot(rel, rel), square(DTAL_MIN_DISTANCE)));
+        const float maxHalf = max(max(halfU, halfV), 0.05);
+        const float minHalf = min(halfU, halfV);
+        const float spineFade = 0.5 * (1.0 - smoothstep(1.5, 4.5, distCenter / maxHalf));
+        const float spineU = clamp(du, -spineFade * max(halfU - minHalf, 0.0), spineFade * max(halfU - minHalf, 0.0));
+        const float spineV = clamp(dv, -spineFade * max(halfV - minHalf, 0.0), spineFade * max(halfV - minHalf, 0.0));
+        const float3 effRel = rel - uAxis * spineU - vAxis * spineV;
+        const float dEff = sqrt(max(dot(effRel, effRel), square(DTAL_MIN_DISTANCE)));
+        const float reachW = q2EvalReachWindow(dEff, q2DecodeLightReach(encoded));
         if (!(reachW > 0.0))
         {
             return 0.0;
         }
-        const float cosRect = saturate(h / dClosest);
+        const float cosEff = saturate(h / dEff);
 
-        const float spotW = (coneCosOuter > 0.0)
-            ? getSpotFactor(cosRect, coneCosInner, coneCosOuter)
-            : sqrt(cosRect);
+        const float spotW = ((coneCosOuter > 0.0)
+            ? getSpotFactor(cosEff, coneCosInner, coneCosOuter)
+            : sqrt(cosEff)) * projFrustumW;
         if (!(spotW > 0.0))
         {
             return 0.0;
         }
 
-        const float uDiff = clamp(du + dot(n, uAxis) * dClosest, -halfU, halfU);
-        const float vDiff = clamp(dv + dot(n, vAxis) * dClosest, -halfV, halfV);
-        const float3 toDiff = (boxCenter + uAxis * uDiff + vAxis * vDiff) - p;
-        const float diffDist = sqrt(max(dot(toDiff, toDiff), 1e-12));
-        const float diffuseTerm = max(
-            max(dot(n, toDiff / diffDist), 0.0),
-            0.15 * saturate((dot(n, -rel) + shadProjR) / max(2.0 * shadProjR, 1e-3)));
+        const float effR = max(sqrt(lightArea * (1.0 / M_PI)), 0.03);
+        float diffuseTerm = q2EvalBrdfSelectionWeightPrecomp(
+            p, n, V, R, baseAlpha, boxCenter + uAxis * spineU + vAxis * spineV, effR,
+            phongExp, phongScale, 0.0);
 
         float specTerm = diffuseTerm;
         if ((baseAlpha < 0.45 || phongWeight > 0.15) && phongWeight > 1e-4 && dot(V, V) > 0.5)
         {
             const float rDotN = dot(R, unitN);
-            const float tSpec = (rDotN < -1e-4) ? min(-h / rDotN, 64.0) : dClosest;
+            const float tSpec = (rDotN < -1e-4) ? min(-h / rDotN, 64.0) : dEff;
             const float3 specRel = rel + R * tSpec;
             const float3 specPt = boxCenter +
                 uAxis * clamp(dot(specRel, uAxis), -halfU, halfU) +
@@ -564,7 +586,7 @@ float q2LightSelectionMassGeomPrecomp(
             if (dot(n, L_spec) > 0.0)
             {
                 const float rFoot = sqrt(halfU * halfV);
-                const float sinTheta = saturate(rFoot / max(dClosest, rFoot));
+                const float sinTheta = saturate(rFoot / max(dEff, rFoot));
                 const float effAlpha = saturate(baseAlpha + 0.5 * sinTheta);
                 const float selExp = min(q2RoughnessSquareToSpecPower(effAlpha), 64.0);
                 const float selScale = min(phongScale, (selExp + 2.0) / (2.0 * M_PI));
@@ -582,8 +604,8 @@ float q2LightSelectionMassGeomPrecomp(
         }
 
         const float areaReg = max(lightArea * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
-        const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dClosest) : square(dClosest);
-        const float rawDw = safeSolidAngle(lightArea * cosRect * safePositiveRcp(distSq + areaReg));
+        const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dEff) : square(dEff);
+        const float rawDw = safeSolidAngle(lightArea * cosEff * safePositiveRcp(distSq + areaReg));
         const float mass = q2CapAreaLightSolidAngle(lightArea, rawDw) * spotW;
 
         return mass * brdfW * max(meanEmiss, 1e-4) * reachW;

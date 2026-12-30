@@ -1311,7 +1311,23 @@ LightSample sampleLightNeeSecondary(const ShLightEncoded encoded, const float3 s
     return sampleLightFullDomain(encoded, surfPosition, pointRnd);
 }
 
+float q2TexturedAreaRecvWeight(const float3 surfPosition, const float3 lightPos,
+                               const float3 surfNormal, const float3 surfNormalGeom,
+                               const bool hasSurfNormals, const bool allowBackFace)
+{
+    if (!hasSurfNormals || allowBackFace)
+    {
+        return 1.0;
+    }
+    const float3 toLight = safeNormalize(lightPos - surfPosition);
+    const float nl = dot(surfNormal, toLight);
+    const float ngl = dot(surfNormalGeom, toLight);
+    return (nl > 0.0 && ngl > 0.0) ? max(nl, 0.05) : 0.0;
+}
+
 LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 surfPosition,
+                                       const float3 surfNormal, const float3 surfNormalGeom,
+                                       const bool hasSurfNormals, const bool allowBackFace,
                                        const uint sampleSeed, const uint saltBase, const float capArea)
 {
     if (l.projector > 0.5)
@@ -1321,38 +1337,53 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
         return proj;
     }
 
-    const uint textureIndex = asuint(l.textureIndex);
-    const float emiss = (textureIndex != 0u) ? 1.0 : l.meanEmiss;
-    const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
+    const float2 centerUv = getTexturedAreaLightCenterUv(l);
+    const float3 centerPos = texturedAreaLightWorldPos(l, centerUv);
+    const float3 centerToSurf = surfPosition - centerPos;
+    const float refArea = max(l.area, 0.04);
+    const float L = sqrt(refArea);
+    if (dot(l.normal, centerToSurf) <= -1e-4 * L)
+    {
+        return emptyLightSample();
+    }
 
-    // Sample 0 measures true distance from the polygon instead of l.C (UV origin).
+    const uint textureIndex = asuint(l.textureIndex);
+    const float sdrScale = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
+    const float dCenter = length(centerToSurf);
+    const float relDist = dCenter / L;
+
     const float2 pointRnd0 = rnd16_2(sampleSeed, saltBase);
     const float2 uv0 = sampleConvexPolygon(l.uvVerts, l.numVerts, pointRnd0.x, pointRnd0.y);
     const float3 pos0 = texturedAreaLightWorldPos(l, uv0);
     const DirectionAndLength lightToSurf0 = calcDirectionAndLength(pos0, surfPosition);
-    const float distSq0 = square(lightToSurf0.len);
-    const float refArea = max(l.area, 0.04);
+    const float recvW0 = q2TexturedAreaRecvWeight(
+        surfPosition, pos0, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace);
 
-    if (textureIndex == 0u && distSq0 > 6.0 * refArea)
+    if (textureIndex == 0u && l.coneCosOuter <= 0.0 && relDist > 2.45)
     {
         const float cosNL0 = max(dot(l.normal, lightToSurf0.dir), 0.0);
-        const float spotlight0 = (l.coneCosOuter > 0.0)
-            ? getSpotFactor(cosNL0, l.coneCosInner, l.coneCosOuter)
-            : sqrt(cosNL0);
+        const float spotlight0 = sqrt(cosNL0);
         const float rawDw0 = l.meanEmiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf0.dir, lightToSurf0.len);
         const float cappedDw0 = q2CapAreaLightSolidAngle(capArea, rawDw0);
-        if (!(spotlight0 > 0.0) || !(cappedDw0 > 0.0))
+        if (spotlight0 > 0.0 && cappedDw0 > 0.0 && recvW0 > 0.0)
         {
-            return emptyLightSample();
+            LightSample r;
+            r.position = pos0;
+            r.color = l.color * spotlight0 * sdrScale;
+            r.dw = cappedDw0;
+            return r;
         }
-        LightSample r;
-        r.position = pos0;
-        r.color = l.color * spotlight0 * sdrScale;
-        r.dw = cappedDw0;
-        return r;
     }
 
-    if (textureIndex != 0u && distSq0 > 9.0 * refArea)
+    const float effMeanEmiss = (textureIndex != 0u)
+        ? ((l.meanEmiss > 1e-5) ? l.meanEmiss : getTextureSampleLod(textureIndex, centerUv, 6.0).b)
+        : l.meanEmiss;
+    const float lod = lerp(2.2, 7.5, smoothstep(0.25, 3.5, relDist));
+    const float wFar = (textureIndex != 0u && effMeanEmiss > 1e-5)
+        ? smoothstep(0.6, 3.8, relDist)
+        : 0.0;
+
+    if (textureIndex != 0u && wFar >= 1.0)
     {
         const float cosNL0 = max(dot(l.normal, lightToSurf0.dir), 0.0);
         const float spotlight0 = (l.coneCosOuter > 0.0)
@@ -1360,31 +1391,36 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
             : sqrt(cosNL0);
         const float rawDw0 = getTexturedAreaLightDw(l.area, l.normal, lightToSurf0.dir, lightToSurf0.len);
         const float cappedDw0 = q2CapAreaLightSolidAngle(capArea, rawDw0);
-        if (!(spotlight0 > 0.0) || !(cappedDw0 > 0.0))
+        if (spotlight0 > 0.0 && cappedDw0 > 0.0 && recvW0 > 0.0)
         {
-            return emptyLightSample();
+            LightSample r;
+            r.position = pos0;
+            r.color = l.color * (effMeanEmiss * spotlight0) * sdrScale;
+            r.dw = cappedDw0;
+            return r;
         }
-        float mask0;
-        if (l.meanEmiss > 1e-5 && distSq0 > 49.0 * refArea)
+
+        const DirectionAndLength lightToSurfC = calcDirectionAndLength(centerPos, surfPosition);
+        const float recvWC = q2TexturedAreaRecvWeight(
+            surfPosition, centerPos, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace);
+        const float cosNLC = max(dot(l.normal, lightToSurfC.dir), 0.0);
+        const float spotlightC = (l.coneCosOuter > 0.0)
+            ? getSpotFactor(cosNLC, l.coneCosInner, l.coneCosOuter)
+            : sqrt(cosNLC);
+        const float cappedDwC = q2CapAreaLightSolidAngle(
+            capArea, getTexturedAreaLightDw(l.area, l.normal, lightToSurfC.dir, lightToSurfC.len));
+        if (spotlightC > 0.0 && cappedDwC > 0.0 && recvWC > 0.0)
         {
-            mask0 = l.meanEmiss;
+            LightSample r;
+            r.position = centerPos;
+            r.color = l.color * (effMeanEmiss * spotlightC) * sdrScale;
+            r.dw = cappedDwC;
+            return r;
         }
-        else
-        {
-            const float coarseLod = clamp(0.5 * log2(distSq0 / max(l.area, 1e-4)) + 1.0, 2.0, 6.0);
-            mask0 = getTextureSampleLod(textureIndex, uv0, coarseLod).b;
-        }
-        if (!(mask0 > 0.0))
-        {
-            return emptyLightSample();
-        }
-        LightSample r;
-        r.position = pos0;
-        r.color = l.color * (mask0 * spotlight0) * sdrScale;
-        r.dw = cappedDw0;
-        return r;
+        return emptyLightSample();
     }
 
+    const float emiss = (textureIndex != 0u) ? 1.0 : l.meanEmiss;
     float wSum = 0.0;
     float chosenW = 0.0;
     float chosenMaskSpot = 0.0;
@@ -1392,16 +1428,32 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
     float3 chosenPos = surfPosition;
     bool hasWinner = false;
 
+    float bestFrontScore = 0.0;
+    float3 bestFrontPos = centerPos;
+    float bestFrontSpot = 0.0;
+    float bestFrontDw = 0.0;
+
     {
-        const float mask0 = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv0, 1.0).b : 1.0;
+        const float rawMask0 = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv0, lod).b : 1.0;
+        const float mask0 = (textureIndex != 0u && effMeanEmiss > 1e-5)
+            ? lerp(rawMask0, effMeanEmiss, wFar)
+            : rawMask0;
         const float cosNL0 = max(dot(l.normal, lightToSurf0.dir), 0.0);
         const float spotlight0 = (l.coneCosOuter > 0.0)
             ? getSpotFactor(cosNL0, l.coneCosInner, l.coneCosOuter)
             : sqrt(cosNL0);
         const float rawDw0 = emiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf0.dir, lightToSurf0.len);
         const float cappedDw0 = q2CapAreaLightSolidAngle(capArea, rawDw0);
+        const float geomScore0 = spotlight0 * cappedDw0 * recvW0;
+        if (geomScore0 > bestFrontScore)
+        {
+            bestFrontScore = geomScore0;
+            bestFrontPos = pos0;
+            bestFrontSpot = spotlight0;
+            bestFrontDw = cappedDw0;
+        }
         const float maskSpot0 = max(mask0 * spotlight0, 0.0);
-        const float w0 = maskSpot0 * cappedDw0;
+        const float w0 = maskSpot0 * cappedDw0 * recvW0;
 
         wSum = w0;
         if (w0 > 0.0 && rnd16(sampleSeed, saltBase + 2u) * wSum < w0)
@@ -1421,17 +1473,30 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
         const uint salt = saltBase + k * 4u;
         const float2 pointRnd = rnd16_2(sampleSeed, salt);
         const float2 uv = sampleConvexPolygon(l.uvVerts, l.numVerts, pointRnd.x, pointRnd.y);
-        const float mask = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv, 1.0).b : 1.0;
+        const float rawMask = (textureIndex != 0u) ? getTextureSampleLod(textureIndex, uv, lod).b : 1.0;
+        const float mask = (textureIndex != 0u && effMeanEmiss > 1e-5)
+            ? lerp(rawMask, effMeanEmiss, wFar)
+            : rawMask;
         const float3 pos = texturedAreaLightWorldPos(l, uv);
         const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, surfPosition);
+        const float recvW = q2TexturedAreaRecvWeight(
+            surfPosition, pos, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace);
         const float cosNL = max(dot(l.normal, lightToSurf.dir), 0.0);
         const float spotlight = (l.coneCosOuter > 0.0)
             ? getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter)
             : sqrt(cosNL);
         const float rawDw = emiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf.dir, lightToSurf.len);
         const float cappedDw = q2CapAreaLightSolidAngle(capArea, rawDw);
+        const float geomScore = spotlight * cappedDw * recvW;
+        if (geomScore > bestFrontScore)
+        {
+            bestFrontScore = geomScore;
+            bestFrontPos = pos;
+            bestFrontSpot = spotlight;
+            bestFrontDw = cappedDw;
+        }
         const float maskSpot = max(mask * spotlight, 0.0);
-        const float w = maskSpot * cappedDw;
+        const float w = maskSpot * cappedDw * recvW;
 
         wSum += w;
         if (w > 0.0 && rnd16(sampleSeed, salt + 2u) * wSum < w)
@@ -1446,6 +1511,66 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
 
     if (!hasWinner || !(chosenW > 0.0))
     {
+        if (textureIndex != 0u && effMeanEmiss > 1e-5)
+        {
+            const DirectionAndLength lightToSurfC = calcDirectionAndLength(centerPos, surfPosition);
+            const float recvWC = q2TexturedAreaRecvWeight(
+                surfPosition, centerPos, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace);
+            const float cosNLC = max(dot(l.normal, lightToSurfC.dir), 0.0);
+            const float spotlightC = (l.coneCosOuter > 0.0)
+                ? getSpotFactor(cosNLC, l.coneCosInner, l.coneCosOuter)
+                : sqrt(cosNLC);
+            const float cappedDwC = q2CapAreaLightSolidAngle(
+                capArea, getTexturedAreaLightDw(l.area, l.normal, lightToSurfC.dir, lightToSurfC.len));
+            if (spotlightC > 0.0 && cappedDwC > 0.0 && recvWC > 0.0)
+            {
+                LightSample rCenter;
+                rCenter.position = centerPos;
+                rCenter.color = l.color * (0.02 * effMeanEmiss * spotlightC) * sdrScale;
+                rCenter.dw = cappedDwC;
+                return rCenter;
+            }
+
+            if (bestFrontScore <= 0.0 && hasSurfNormals && !allowBackFace)
+            {
+                for (int vi = 0; vi < MAX_TEXTURED_AREA_LIGHT_VERTS; vi++)
+                {
+                    if (vi >= l.numVerts)
+                    {
+                        break;
+                    }
+                    const float3 vPos = lerp(centerPos, texturedAreaLightWorldPos(l, l.uvVerts[vi]), 0.85);
+                    const float vRecvW = q2TexturedAreaRecvWeight(
+                        surfPosition, vPos, surfNormal, surfNormalGeom, true, false);
+                    if (vRecvW > 0.0)
+                    {
+                        const DirectionAndLength vToSurf = calcDirectionAndLength(vPos, surfPosition);
+                        const float vCosNL = max(dot(l.normal, vToSurf.dir), 0.0);
+                        const float vSpot = (l.coneCosOuter > 0.0)
+                            ? getSpotFactor(vCosNL, l.coneCosInner, l.coneCosOuter)
+                            : sqrt(vCosNL);
+                        const float vDw = q2CapAreaLightSolidAngle(
+                            capArea, getTexturedAreaLightDw(l.area, l.normal, vToSurf.dir, vToSurf.len));
+                        if (vSpot * vDw * vRecvW > bestFrontScore)
+                        {
+                            bestFrontScore = vSpot * vDw * vRecvW;
+                            bestFrontPos = vPos;
+                            bestFrontSpot = vSpot;
+                            bestFrontDw = vDw;
+                        }
+                    }
+                }
+            }
+
+            if (bestFrontScore > 0.0)
+            {
+                LightSample rFront;
+                rFront.position = bestFrontPos;
+                rFront.color = l.color * (0.02 * effMeanEmiss * bestFrontSpot) * sdrScale;
+                rFront.dw = bestFrontDw;
+                return rFront;
+            }
+        }
         return emptyLightSample();
     }
 
@@ -1455,6 +1580,13 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
     r.color = l.color * (chosenMaskSpot * risWeight) * sdrScale;
     r.dw = chosenDw;
     return r;
+}
+
+LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 surfPosition,
+                                       const uint sampleSeed, const uint saltBase, const float capArea)
+{
+    return sampleTexturedAreaLightRis(l, surfPosition, float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 1.0),
+                                      false, true, sampleSeed, saltBase, capArea);
 }
 
 float3 q2EvalDtalMemberCenter(const ShDtalMember m)
@@ -1693,7 +1825,9 @@ LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPo
         tal.uvVerts[i] = m.uv[i];
     }
 
-    LightSample memberSample = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, g.area);
+    LightSample memberSample = sampleTexturedAreaLightRis(
+        tal, surfPosition, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace,
+        sampleSeed, pointSaltBase, g.area);
     const float reachW = q2EvalReachWindow(length(surfPosition - memberSample.position), g.reach);
     if (!(g.reach > 0.0) || !(reachW > 0.0))
     {
@@ -1722,7 +1856,9 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
     {
         const TexturedAreaLight tal = decodeAsTexturedAreaLight(encoded);
         const uint pointSaltBase = 640u + sampleOrd * 32u;
-        LightSample r = sampleTexturedAreaLightRis(tal, surfPosition, sampleSeed, pointSaltBase, tal.area);
+        LightSample r = sampleTexturedAreaLightRis(
+            tal, surfPosition, surfNormal, surfNormalGeom, hasSurfNormals, allowBackFace,
+            sampleSeed, pointSaltBase, tal.area);
         if (r.dw > 0.0)
         {
             const float reachW = q2EvalReachWindow(length(surfPosition - r.position), q2DecodeLightReach(encoded));
