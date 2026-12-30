@@ -2224,7 +2224,7 @@ void VulkanDevice::FillUniformSceneFeatureFlags(ShGlobalUniform *gu,
         featureFlags |= SCENE_FEATURE_HAS_LIQUID_WAVES;
     }
     gu->sceneFeatureParams[0] = featureFlags;
-    gu->sceneFeatureParams[1] = 0u;
+    gu->sceneFeatureParams[1] = renderResolution.GetPerformanceTier();
     gu->sceneFeatureParams[2] = 0u;
     gu->sceneFeatureParams[3] = 0u;
 }
@@ -2313,6 +2313,15 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
               drawInfo.pIlluminationParams->lightUniqueIdIgnoreFirstPersonViewerShadows)
         : LIGHT_INDEX_NONE;
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
+    const uint32_t perfTier = renderResolution.GetPerformanceTier();
+    if (perfTier == 1u)
+    {
+        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 6u);
+    }
+    else if (perfTier >= 2u)
+    {
+        gu->restirParams[1] = std::min<uint32_t>(gu->restirParams[1], 4u);
+    }
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
     FillSunBounceCeilingAndGiGuiding(gu, scene->GetLightManager().get());

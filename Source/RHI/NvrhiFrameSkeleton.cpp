@@ -2162,7 +2162,9 @@ void NvrhiFrameSkeleton::RecordDirectPass(nvrhi::ICommandList *pCommandList,
         worldUniformBuffer.Get(),
         passVertexData,
         sky.framebuffers,
-        sky.width, sky.height);
+        sky.width, sky.height,
+        pUniform->restirParams[0],
+        pUniform->sceneFeatureParams[0]);
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_DIRECT);
 }
 

@@ -24,6 +24,10 @@
 #define ALPHA_INLINE_SHADOW_EPS (2.5e-4 * globalUniform.sceneUnitsPerHostUnit)
 #define ALPHA_INLINE_GLASS_SHADOW_MAX_SEGMENTS 3
 
+#ifndef QR_DIRECT_SPEC_SHADOW_MODE
+#define QR_DIRECT_SPEC_SHADOW_MODE 2u
+#endif
+
 // Single shared Private RayQuery object reused sequentially across inline traces in a shader
 // so drivers allocate one BVH traversal stack per workgroup instead of one per inlined call site.
 static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> g_q2InlineRayQuery;
@@ -410,8 +414,10 @@ float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, 
 
     float3 transmittance = (float3)1.0;
     const uint sceneFlags = globalUniform.sceneFeatureParams.x;
-    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
-    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    const bool hasGlass = (QR_DIRECT_SPEC_SHADOW_MODE >= 2u) &&
+                          ((sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u);
+    const bool hasAlphaTested = (QR_DIRECT_SPEC_SHADOW_MODE >= 1u) &&
+                                ((sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u);
     if (!hasGlass && !hasAlphaTested)
     {
         g_q2InlineRayQuery.TraceRayInline(
@@ -505,8 +511,10 @@ float3 traceInlineShadowRayFull(uint surfInstCustomIndex, float3 start, float3 e
     const float tMinBase = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
     const float maxRayRange = max(globalUniform.rayLength, 16.0);
     const uint sceneFlags = globalUniform.sceneFeatureParams.x;
-    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
-    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    const bool hasGlass = (QR_DIRECT_SPEC_SHADOW_MODE >= 2u) &&
+                          ((sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u);
+    const bool hasAlphaTested = (QR_DIRECT_SPEC_SHADOW_MODE >= 1u) &&
+                                ((sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u);
 
     if (!hasGlass && !hasAlphaTested)
     {

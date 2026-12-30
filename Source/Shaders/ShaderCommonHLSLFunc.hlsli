@@ -222,6 +222,11 @@ float2 getPrevScreenPos(Texture2D<float4> motionTexture, const int2 pix)
 #ifdef DESC_SET_GLOBAL_UNIFORM
     #define CHECKERBOARD_FULL_WIDTH globalUniform.renderWidth
     #define CHECKERBOARD_FULL_HEIGHT globalUniform.renderHeight
+
+uint q2GetPerfTier()
+{
+    return globalUniform.sceneFeatureParams.y;
+}
 #endif
 
 #ifdef CHECKERBOARD_FULL_WIDTH

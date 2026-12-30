@@ -90,7 +90,7 @@ Q2RestirShadeParams q2DirectPixelShadeParams(const Surface surf, const float met
 
 bool q2DirectUsesSampleSeed(const uint lightIndex)
 {
-    if (q2RestirIsSun(lightIndex))
+    if (QR_DIRECT_SPEC_AREA_LIGHTS == 0u || q2RestirIsSun(lightIndex))
     {
         return false;
     }
@@ -176,6 +176,11 @@ float traceScreenContactShadow(
     }
 
     const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
+    const uint perfTier = q2GetPerfTier();
+    if (perfTier >= 1u && depthCurr > ((perfTier >= 2u) ? 10.0 : 18.0))
+    {
+        return 1.0;
+    }
     const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
     if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
     {
@@ -201,18 +206,20 @@ float traceScreenContactShadow(
     const float2 renderSize = float2(float(globalUniform.renderWidth), float(globalUniform.renderHeight));
     const float2 jitter = float2(globalUniform.jitterX, globalUniform.jitterY);
 
+    const int numSteps = (perfTier >= 2u) ? 2 : ((perfTier == 1u) ? 3 : 5);
+    const float invSteps = 1.0 / float(numSteps);
+
     // View and projection are linear over the contact ray: hoist all matrix multiplies out of the
-    // 5-step march and step linearly in view/clip space.
+    // contact march and step linearly in view/clip space.
     const float4 viewOrigin = mul(globalUniform.view, float4(pomOrigin, 1.0));
-    const float4 viewStep = mul(globalUniform.view, float4(lightDir * (marchLen * 0.2), 0.0));
+    const float4 viewStep = mul(globalUniform.view, float4(lightDir * (marchLen * invSteps), 0.0));
     const float4 clipOrigin = mul(globalUniform.projection, viewOrigin);
     const float4 clipStep = mul(globalUniform.projection, viewStep);
     float4 sampleView = viewOrigin + viewStep * 0.5;
     float4 clip = clipOrigin + clipStep * 0.5;
 
     float contactVis = 1.0;
-    [unroll]
-    for (int step = 0; step < 5; step++)
+    for (int step = 0; step < numSteps; step++)
     {
         if (sampleView.z >= -1e-4 || abs(clip.w) <= 1e-4)
         {
@@ -243,7 +250,7 @@ float traceScreenContactShadow(
                 const float depthDiff = sampleDepth - sceneDepth;
                 if (depthDiff > depthBias && depthDiff < maxThickness)
                 {
-                    const float tNorm = (float(step) + 0.5) * 0.2;
+                    const float tNorm = (float(step) + 0.5) * invSteps;
                     const float stepOcc =
                         saturate((depthDiff - depthBias) / max(0.005, depthBias * 0.5)) *
                         saturate(1.0 - tNorm * 0.30);
