@@ -5651,6 +5651,14 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.sssBlurEnabled = ComputeComposeSssBlurEnabled(
         accelStructs, surfaceStainPass, frameIndex, sky.surfaceStains.cpuStainCount);
     composeInputs.glassBlurEnabled = ComputeGlassBlurEnabled(uniform, filterEnabled, accelStructs);
+    composeInputs.skipExposureHistogram = (sky.tonemapType == QR_TONEMAP_MODE_SDR);
+    composeInputs.coreQ2Rtx = (uniform != nullptr && uniform->coreQ2RTX != 0u);
+    composeInputs.debugShowActive = (uniform != nullptr && uniform->debugShowFlags != 0u);
+    if (rtPrimaryPass != nullptr && rtPrimaryPass->IsCreated())
+    {
+        composeInputs.pReflRefrActiveTiles = rtPrimaryPass->GetReflRefrActiveTilesBuffer(frameIndex);
+        composeInputs.pReflRefrIndirectArgs = rtPrimaryPass->GetReflRefrIndirectArgsBuffer(frameIndex);
+    }
     composeInputs.pUniformBuffer = worldUniformBuffer.Get();
     composeInputs.postEffectParams = sky.postEffectParams;
     composeInputs.pDistortionPrimitives = sky.distortionPrimitives;

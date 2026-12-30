@@ -1611,6 +1611,16 @@ nvrhi::ITexture *RhiRtPrimaryPass::GetOccluderDepthTexture(uint32_t frameIndex) 
     return targets[frameIndex].occluderDepthTexture.Get();
 }
 
+nvrhi::IBuffer *RhiRtPrimaryPass::GetReflRefrActiveTilesBuffer(uint32_t frameIndex) const
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && targets[frameIndex].reflRefrActiveTiles != nullptr)
+    {
+        return targets[frameIndex].reflRefrActiveTiles.Get();
+    }
+
+    return nullptr;
+}
+
 nvrhi::IBuffer *RhiRtPrimaryPass::GetReflRefrIndirectArgsBuffer(uint32_t frameIndex) const
 {
     if (frameIndex < MAX_FRAMES_IN_FLIGHT && targets[frameIndex].reflRefrIndirectArgs != nullptr)

@@ -108,6 +108,8 @@ public:
 
     bool IsCreated() const { return created; }
 
+    bool WillRender(const RenderInputs &inputs) const;
+    void MarkInactive(uint32_t frameIndex, const WavesInput &waves, float currentTime);
     void Render(const RenderInputs &inputs);
 
     bool WasActive(uint32_t frameIndex) const;
@@ -172,6 +174,7 @@ private:
     bool CreateLayouts();
     bool CreatePipelines();
 
+    static WavesEval EvaluateWavesState(const WavesInput &waves, float currentTime, WavesTransition &ioTransition);
     WavesEval EvaluateWaves(const WavesInput &waves, float currentTime);
     uint32_t PackFramePrimitives(const RenderInputs &inputs, GpuDistortionPrimitive *outPacked) const;
 

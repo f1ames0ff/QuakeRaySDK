@@ -340,6 +340,11 @@ public:
         bool filterEnabled = false;
         bool sssBlurEnabled = true;
         bool glassBlurEnabled = false;
+        bool skipExposureHistogram = false;
+        bool coreQ2Rtx = false;
+        bool debugShowActive = false;
+        nvrhi::IBuffer *pReflRefrActiveTiles = nullptr;
+        nvrhi::IBuffer *pReflRefrIndirectArgs = nullptr;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams postEffectParams = {};
         float currentTime = 0.0f;
@@ -465,10 +470,14 @@ private:
         nvrhi::BindingSetHandle histogramFusedSet;
         nvrhi::BindingSetHandle checkerboardSet;
         nvrhi::BindingSetHandle prepareHdrSet;
+        nvrhi::BindingSetHandle prepareHdrFinalSet;
         nvrhi::BindingSetHandle glassBlurSet;
         nvrhi::BindingSetHandle sssBlurSet;
         nvrhi::BindingSetHandle prepareFinalSet;
         nvrhi::BindingSetHandle taauSet;
+
+        nvrhi::IBuffer *checkerboardTilesBuffer = nullptr;
+        nvrhi::BindingSetHandle checkerboardTilesSet;
 
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
         nvrhi::ITexture *taauReactiveTexture = nullptr;
@@ -543,8 +552,11 @@ private:
 
     bool PreparePrepareFinalSet(Target &target, nvrhi::ITexture *pBloomTexture);
     bool PrepareTaauSet(Target &target, nvrhi::ITexture *pReactiveTexture);
+    bool PrepareCheckerboardTilesSet(Target &target, nvrhi::IBuffer *pActiveTiles);
+    bool PreparePrepareHdrFinalRadianceSet(uint32_t frameIndex, nvrhi::ITexture *pScreenRadianceMip0);
     void EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandList);
     void EnsureReactiveDummyCleared(nvrhi::ICommandList *pCommandList);
+    bool WillBloomRun(const RenderInputs &inputs) const;
     void RunDistortionPass(const RenderInputs &inputs, Target &target);
     nvrhi::ITexture *DispatchBloomPass(const RenderInputs &inputs,
                                        nvrhi::ITexture *pHdrSource,
@@ -552,7 +564,8 @@ private:
     void RunOpticalAndPrepareFinal(const RenderInputs &inputs,
                                    Target &target,
                                    uint32_t groupsX,
-                                   uint32_t groupsY);
+                                   uint32_t groupsY,
+                                   float opticalCaStrength);
     float EvaluateOpticalCa(const QrPostEffectChromaticAberration *pChromaticAberration,
                             float currentTime);
 
@@ -565,6 +578,11 @@ private:
                               Target &target,
                               uint32_t groupsX,
                               uint32_t groupsY);
+    void RecordPrepareHdrFinalPass(const RenderInputs &inputs,
+                                   Target &target,
+                                   uint32_t groupsX,
+                                   uint32_t groupsY,
+                                   bool directAcidFogRt);
     void ReleaseIndirectResources();
     bool EnsureLazyPipeline(uint32_t bitIndex,
                             const char *pShaderFile,
@@ -579,6 +597,8 @@ private:
     bool EnsureSssBlurPipeline();
     bool EnsureInterleavePipeline();
     bool EnsureTaauPipeline();
+    bool EnsureCheckerboardTilesPipeline();
+    bool EnsurePrepareHdrFinalPipeline();
     bool PrepareBlurSets(Target &target);
     bool PrepareSssBlurSet(Target &target);
     void RecordSssBlur(nvrhi::ICommandList *pCommandList,
@@ -607,13 +627,19 @@ private:
         uint32_t gradientGroupsY = 0;
     };
 
+    struct AsvgfDispatchOptions
+    {
+        bool writeDirectFinal = false;
+        bool fuseAdapterIntoTemporal = false;
+    };
+
     void RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                              Target &target,
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet,
                              nvrhi::IBindingSet *pWaterCausticsSet,
                              const rhi::SubpassTimerSink &timerSink,
-                             bool writeDirectFinal);
+                             const AsvgfDispatchOptions &options);
     void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
                                      Target &target,
                                      const ComposeDispatchDims &dims);
@@ -634,8 +660,7 @@ private:
     nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
     nvrhi::IBindingLayout *GetActiveWaterCausticsLayout() const;
     nvrhi::IBindingSet *GetWaterCausticsSetForFrame(uint32_t frameIndex) const;
-    void RecordExposurePasses(nvrhi::ICommandList *pCommandList,
-                              uint32_t frameIndex,
+    void RecordExposurePasses(const RenderInputs &inputs,
                               const Target &target,
                               uint32_t groupsX,
                               uint32_t groupsY,
@@ -644,6 +669,8 @@ private:
     {
         bool fuseInterleave = false;
         bool dryDirectFinal = false;
+        bool tileCheckerboard = false;
+        bool hasReflRefr = false;
     };
     void RecordComposePostFilterPasses(const RenderInputs &inputs,
                                        Target &target,
@@ -705,7 +732,9 @@ private:
     nvrhi::ShaderHandle histogramShader;
     nvrhi::ShaderHandle averageShader;
     nvrhi::ShaderHandle checkerboardShader;
+    nvrhi::ShaderHandle checkerboardTilesShader;
     nvrhi::ShaderHandle prepareHdrShader;
+    nvrhi::ShaderHandle prepareHdrFinalShader;
     nvrhi::ShaderHandle glassBlurShader;
     nvrhi::ShaderHandle sssBlurShader;
     nvrhi::ShaderHandle prepareFinalShader;
@@ -726,8 +755,12 @@ private:
     nvrhi::BindingLayoutHandle interleaveFramebufferLayout;
     nvrhi::BindingLayoutHandle histogramFramebufferLayout;
     nvrhi::BindingLayoutHandle checkerboardFramebufferLayout;
+    nvrhi::BindingLayoutHandle checkerboardTilesInputLayout;
     nvrhi::BindingLayoutHandle prepareHdrFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareHdrIndirectLayout;
+    nvrhi::BindingLayoutHandle prepareHdrFinalFramebufferLayout;
+    nvrhi::BindingLayoutHandle prepareHdrFinalRadianceLayout;
+    nvrhi::BindingLayoutHandle prepareHdrFinalControlLayout;
     nvrhi::BindingLayoutHandle glassBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle sssBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareFinalFramebufferLayout;
@@ -755,7 +788,9 @@ private:
     nvrhi::ComputePipelineHandle histogramPipeline;
     nvrhi::ComputePipelineHandle averagePipeline;
     nvrhi::ComputePipelineHandle checkerboardPipeline;
+    nvrhi::ComputePipelineHandle checkerboardTilesPipeline;
     nvrhi::ComputePipelineHandle prepareHdrPipeline;
+    nvrhi::ComputePipelineHandle prepareHdrFinalPipeline;
     nvrhi::ComputePipelineHandle glassBlurPipeline;
     nvrhi::ComputePipelineHandle sssBlurPipeline;
     nvrhi::ComputePipelineHandle prepareFinalPipeline;
@@ -771,6 +806,8 @@ private:
     nvrhi::BufferHandle glassBlurIndirectBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle prepareHdrIndirectSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::ITexture *prepareHdrScreenRadianceKeys[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::BindingSetHandle prepareHdrFinalRadianceSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::ITexture *prepareHdrFinalRadianceKeys[MAX_FRAMES_IN_FLIGHT] = {};
     nvrhi::TextureHandle screenRadianceFallbackTex;
     bool screenRadianceFallbackCleared = false;
     uint32_t lazyPipelineFailedMask = 0u;

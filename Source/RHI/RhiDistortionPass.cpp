@@ -351,50 +351,52 @@ bool RhiDistortionPass::CreatePipelines()
     return true;
 }
 
-RhiDistortionPass::WavesEval RhiDistortionPass::EvaluateWaves(const WavesInput &waves, float currentTime)
+RhiDistortionPass::WavesEval RhiDistortionPass::EvaluateWavesState(const WavesInput &waves,
+                                                                  float currentTime,
+                                                                  WavesTransition &ioTransition)
 {
     WavesEval result;
     const float safeTime = std::isfinite(currentTime) ? currentTime : 0.0f;
 
     if (!waves.present || !std::isfinite(waves.amplitude) || !(waves.amplitude > 0.0f))
     {
-        wavesTransition.isCurrentlyActive = false;
-        wavesTransition.transitionType = 0;
-        wavesTransition.transitionDuration = 0.0f;
+        ioTransition.isCurrentlyActive = false;
+        ioTransition.transitionType = 0;
+        ioTransition.transitionDuration = 0.0f;
         return result;
     }
 
-    const bool wasActivePrev = wavesTransition.isCurrentlyActive;
-    wavesTransition.isCurrentlyActive = waves.isActive;
+    const bool wasActivePrev = ioTransition.isCurrentlyActive;
+    ioTransition.isCurrentlyActive = waves.isActive;
 
-    if (!wasActivePrev && wavesTransition.isCurrentlyActive)
+    if (!wasActivePrev && ioTransition.isCurrentlyActive)
     {
-        wavesTransition.transitionType = 0;
-        wavesTransition.transitionBeginTime = safeTime;
-        wavesTransition.transitionDuration = SanitizeNonNeg(waves.durationIn);
+        ioTransition.transitionType = 0;
+        ioTransition.transitionBeginTime = safeTime;
+        ioTransition.transitionDuration = SanitizeNonNeg(waves.durationIn);
     }
-    else if (wasActivePrev && !wavesTransition.isCurrentlyActive)
+    else if (wasActivePrev && !ioTransition.isCurrentlyActive)
     {
-        wavesTransition.transitionType = 1;
-        wavesTransition.transitionBeginTime = safeTime;
-        wavesTransition.transitionDuration = SanitizeNonNeg(waves.durationOut);
+        ioTransition.transitionType = 1;
+        ioTransition.transitionBeginTime = safeTime;
+        ioTransition.transitionDuration = SanitizeNonNeg(waves.durationOut);
     }
 
-    if (safeTime < wavesTransition.transitionBeginTime)
+    if (safeTime < ioTransition.transitionBeginTime)
     {
-        if (!wavesTransition.isCurrentlyActive)
+        if (!ioTransition.isCurrentlyActive)
         {
-            wavesTransition = {};
+            ioTransition = {};
             return result;
         }
-        wavesTransition.transitionBeginTime = safeTime;
+        ioTransition.transitionBeginTime = safeTime;
     }
 
     const float progress = ComputeTransitionProgress(
-        wavesTransition.isCurrentlyActive,
-        wavesTransition.transitionType,
-        wavesTransition.transitionBeginTime,
-        wavesTransition.transitionDuration,
+        ioTransition.isCurrentlyActive,
+        ioTransition.transitionType,
+        ioTransition.transitionBeginTime,
+        ioTransition.transitionDuration,
         safeTime);
     if (!(progress > 1e-5f))
     {
@@ -407,6 +409,41 @@ RhiDistortionPass::WavesEval RhiDistortionPass::EvaluateWaves(const WavesInput &
     result.xMultiplier = std::isfinite(waves.xMultiplier) ? std::max(waves.xMultiplier, 0.01f) : 1.0f;
     result.progress = progress;
     return result;
+}
+
+RhiDistortionPass::WavesEval RhiDistortionPass::EvaluateWaves(const WavesInput &waves, float currentTime)
+{
+    return EvaluateWavesState(waves, currentTime, wavesTransition);
+}
+
+bool RhiDistortionPass::WillRender(const RenderInputs &inputs) const
+{
+    if (!created || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    if (!(ResolveMaxPixelOffset(inputs.settings) > 1e-5f))
+    {
+        return false;
+    }
+
+    if (inputs.pPrimitives != nullptr && inputs.primitiveCount > 0u)
+    {
+        return true;
+    }
+
+    WavesTransition preview = wavesTransition;
+    return EvaluateWavesState(inputs.waves, inputs.currentTime, preview).active;
+}
+
+void RhiDistortionPass::MarkInactive(uint32_t frameIndex, const WavesInput &waves, float currentTime)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        wasActive[frameIndex] = false;
+    }
+    (void)EvaluateWaves(waves, currentTime);
 }
 
 uint32_t RhiDistortionPass::PackFramePrimitives(const RenderInputs &inputs,

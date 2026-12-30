@@ -278,7 +278,8 @@ filter_image(
 
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
-    const bool is_split_center = wasSplit(framebufThroughput_Sampled.Load(int3( ipos, 0 )).a);
+    const bool hasReflRefrFeature = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
+    const bool is_split_center = hasReflRefrFeature && wasSplit(framebufThroughput_Sampled.Load(int3( ipos, 0 )).a);
     const int center_parity = (ipos.x + ipos.y) & 1;
 
     // Pre-filter per-pixel temporal HF and SPEC variance over a bilateral 3x3 checkerboard
@@ -998,7 +999,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         float3 sssDiffuse = (float3)0.0;
 
         const bool hasReflRefr = (globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u;
-        if(!isSkyPix(ipos))
+        const bool isSkyCenter = isSkyPix(ipos);
+        float3 screenEmisRt = (float3)0.0;
+        if (!isSkyCenter || push.writeDirectFinal != 0u)
+        {
+            screenEmisRt = texelFetchScreenEmisRT(regPix);
+        }
+        if(!isSkyCenter)
         {
             const float2 mrFb = framebufMetallicRoughness_Sampled.Load(int3( ipos, 0 )).xy;
             const float3 normal = texelFetchNormal(ipos);
@@ -1043,7 +1050,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             float directSpecOcc = 1.0;
             float wave1SpecOcc = 1.0;
             const bool allowSpecOcc = !wasSplit(throughputSample.a) &&
-                getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05;
+                getLuminance(screenEmisRt) <= 0.05;
             if (allowSpecOcc && pomCavityAo < 0.995)
             {
                 const float pomSpecOcc = saturate(
@@ -1124,7 +1131,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         if (push.writeDirectFinal != 0u)
         {
             framebufFinal[ipos] = float4(outColor, 0.0);
-            framebufScreenEmission[ipos] = float4(texelFetchScreenEmisRT(ipos), 0.0);
+            framebufScreenEmission[ipos] = float4(screenEmisRt, 0.0);
         }
         if ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_SUBSURFACE) != 0u)
         {

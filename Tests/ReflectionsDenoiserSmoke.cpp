@@ -203,7 +203,7 @@ constexpr std::array<FbEntry, 4> kGradAtrousBindings = {{
     { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PONG, true },
 }};
 
-constexpr std::array<FbEntry, 37> kTemporalBindings = {{
+constexpr std::array<FbEntry, 39> kTemporalBindings = {{
     { FB_IMAGE_INDEX_Q2_HIST_MOMENTS_SPEC, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_C_O_C_G, true },
@@ -222,6 +222,8 @@ constexpr std::array<FbEntry, 37> kTemporalBindings = {{
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false },
     { FB_IMAGE_INDEX_DEPTH_GRAD, false },
     { FB_IMAGE_INDEX_MOTION, false },
+    { FB_IMAGE_INDEX_UNFILTERED_DIRECT, false },
+    { FB_IMAGE_INDEX_UNFILTERED_SPECULAR, false },
     { FB_IMAGE_INDEX_SURFACE_POSITION, false },
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV, false },
     { FB_IMAGE_INDEX_VIEW_DIRECTION, false },
@@ -1497,7 +1499,7 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, true, giDummyLayout, nullptr, waterCausticsDummyLayout);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
-    temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
+    temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, true, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
@@ -1551,7 +1553,8 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 2>{ fb[p0], fb[p1] });
         }
     }
-    DispatchBundle(cmd, temporal, nullptr, temporalGroupsX, temporalGroupsY, nullptr);
+    const uint32_t zeroPush = 0u;
+    DispatchBundle(cmd, temporal, nullptr, temporalGroupsX, temporalGroupsY, &zeroPush);
     for (uint32_t iter = 0; iter < 4; iter++)
     {
         DispatchBundle(cmd, atrousLf, nullptr, atrousLfGroups, atrousLfGroups, &iter);
@@ -1567,7 +1570,6 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
         { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PING_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PING_MOMENTS },
         { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, FB_IMAGE_INDEX_Q2_ATROUS_PONG_SPEC, FB_IMAGE_INDEX_Q2_ATROUS_PONG_MOMENTS },
     };
-    const uint32_t zeroPush = 0u;
     for (uint32_t iter = 0; iter < 4; iter++)
     {
         DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, &zeroPush, waterCausticsDummySet);

@@ -1053,6 +1053,7 @@ if(QR_BUILD_TESTS)
         Source/Shaders/ColorCompositing.hlsli
         Source/Shaders/Volumetric.hlsli
         Source/Shaders/NearDof.hlsli
+        Source/Shaders/PrepareFinalCommon.hlsli
         Source/Shaders/LPM/ffx_a.h)
     set(QR_REFLECTIONS_PROD_SHADERS
         CmQ2GradientReproject
