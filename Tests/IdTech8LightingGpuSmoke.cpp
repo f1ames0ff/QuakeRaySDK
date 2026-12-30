@@ -8101,13 +8101,27 @@ bool UploadScenario33Lights(QrInstance instance, bool asGroup)
                    "Scenario 33 upload singleton area lights");
 }
 
-void ComputeRoiSpatialNoise(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
-                            double &outMean, double &outRelStd, double &outHfLap)
+struct RoiRect
 {
-    const uint32_t ex0 = std::max(x0, 1u);
-    const uint32_t ey0 = std::max(y0, 1u);
-    const uint32_t ex1 = std::min(x1, img.width > 1u ? img.width - 1u : 0u);
-    const uint32_t ey1 = std::min(y1, img.height > 1u ? img.height - 1u : 0u);
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+};
+
+struct RoiNoiseStats
+{
+    double mean;
+    double relStd;
+    double hfLap;
+};
+
+RoiNoiseStats ComputeRoiSpatialNoise(const Rgba16fImage &img, const RoiRect &roi)
+{
+    const uint32_t ex0 = std::max(roi.x0, 1u);
+    const uint32_t ey0 = std::max(roi.y0, 1u);
+    const uint32_t ex1 = std::min(roi.x1, img.width > 1u ? img.width - 1u : 0u);
+    const uint32_t ey1 = std::min(roi.y1, img.height > 1u ? img.height - 1u : 0u);
     auto pxLum = [&](uint32_t x, uint32_t y) -> double {
         const size_t idx = (size_t(y) * img.width + x) * 4u;
         return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
@@ -8134,36 +8148,87 @@ void ComputeRoiSpatialNoise(const Rgba16fImage &img, uint32_t x0, uint32_t y0, u
     }
     if (count == 0u)
     {
-        outMean = outRelStd = outHfLap = 0.0;
-        return;
+        return {};
     }
-    outMean = sum / double(count);
-    const double var = std::max(sumSq / double(count) - outMean * outMean, 0.0);
-    outRelStd = std::sqrt(var) / std::max(outMean, 1e-4);
-    outHfLap = lapSum / double(count);
+    const double mean = sum / double(count);
+    const double var = std::max(sumSq / double(count) - mean * mean, 0.0);
+    return { mean, std::sqrt(var) / std::max(mean, 1e-4), lapSum / double(count) };
 }
 
 bool VerifyScenario33Pair(const Rgba16fImage &grpImg, const Rgba16fImage &singImg, const char *label)
 {
-    const RoiStats grpStats = AnalyzeRoi(grpImg, 260u, 245u, 380u, 290u);
-    const RoiStats singStats = AnalyzeRoi(singImg, 260u, 245u, 380u, 290u);
-    double grpMean = 0.0, grpRelStd = 0.0, grpLap = 0.0;
-    double singMean = 0.0, singRelStd = 0.0, singLap = 0.0;
-    ComputeRoiSpatialNoise(grpImg, 260u, 245u, 380u, 290u, grpMean, grpRelStd, grpLap);
-    ComputeRoiSpatialNoise(singImg, 260u, 245u, 380u, 290u, singMean, singRelStd, singLap);
-    const double ratio = grpMean / std::max(singMean, 1e-6);
+    static constexpr RoiRect kRoi = { 260u, 245u, 380u, 290u };
+    const RoiStats grpStats = AnalyzeRoi(grpImg, kRoi.x0, kRoi.y0, kRoi.x1, kRoi.y1);
+    const RoiStats singStats = AnalyzeRoi(singImg, kRoi.x0, kRoi.y0, kRoi.x1, kRoi.y1);
+    const RoiNoiseStats grpNoise = ComputeRoiSpatialNoise(grpImg, kRoi);
+    const RoiNoiseStats singNoise = ComputeRoiSpatialNoise(singImg, kRoi);
+    const double ratio = grpNoise.mean / std::max(singNoise.mean, 1e-6);
     std::printf("Scenario 33 [%s]: grpMean=%.4f singMean=%.4f (ratio=%.3f) grpRelStd=%.4f singRelStd=%.4f grpLap=%.4f singLap=%.4f\n",
-                label, grpMean, singMean, ratio, grpRelStd, singRelStd, grpLap, singLap);
+                label, grpNoise.mean, singNoise.mean, ratio, grpNoise.relStd, singNoise.relStd, grpNoise.hfLap, singNoise.hfLap);
 
     const std::string pfx = std::string("Scenario 33 [") + label + "]";
     return Require(grpStats.nonFiniteCount == 0u && singStats.nonFiniteCount == 0u,
                    (pfx + " finite pixels").c_str()) &&
-           Require(singMean > 0.05 && ratio >= 0.85 && ratio <= 1.15,
+           Require(singNoise.mean > 0.05 && ratio >= 0.85 && ratio <= 1.15,
                    (pfx + " DTAL_GROUP ROI mean matches singleton ground truth within 15%").c_str()) &&
-           Require(grpRelStd <= std::max(singRelStd * 1.30, singRelStd + 0.02),
+           Require(grpNoise.relStd <= std::max(singNoise.relStd * 1.30, singNoise.relStd + 0.02),
                    (pfx + " DTAL_GROUP relative stdDev bounded vs singletons").c_str()) &&
-           Require(grpLap <= std::max(singLap * 1.30, singLap + 0.005),
+           Require(grpNoise.hfLap <= std::max(singNoise.hfLap * 1.30, singNoise.hfLap + 0.005),
                    (pfx + " DTAL_GROUP high-frequency Laplacian bounded vs singletons").c_str());
+}
+
+template <typename UploadFn>
+bool CaptureScenario33Triplet(SmokeHarness &h, const float eye[3],
+                              const QrDrawFrameIlluminationParams &illum,
+                              const QrDrawFrameIlluminationParams &illumGrey,
+                              UploadFn &&upload,
+                              Rgba16fImage &outFull, Rgba16fImage &outGrey, Rgba16fImage &outDirect)
+{
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, upload, outFull) ||
+        !h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, outGrey))
+    {
+        return false;
+    }
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
+    const bool directOk = h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, outDirect);
+    h.SetDebugDrawFlags(0u);
+    return directOk;
+}
+
+template <typename UploadFn>
+bool VerifyScenario33MotionStability(SmokeHarness &h, const float eye[3],
+                                     const QrDrawFrameIlluminationParams &illumGrey,
+                                     UploadFn &&upload)
+{
+    std::array<double, 4> motionMeans = {};
+    h.StartLinearEyeMotionY(0.05f);
+    for (double &motionMean : motionMeans)
+    {
+        Rgba16fImage mImg;
+        if (!h.RunFramesAndCapture(2u, eye, &illumGrey, kWidth, kHeight, false, upload, mImg))
+        {
+            h.StopLinearEyeMotionY();
+            return false;
+        }
+        const RoiStats ms = AnalyzeRoi(mImg, 260u, 245u, 380u, 290u);
+        if (!Require(ms.nonFiniteCount == 0u, "Scenario 33 motion finite pixels"))
+        {
+            h.StopLinearEyeMotionY();
+            return false;
+        }
+        motionMean = ms.meanLum;
+    }
+    h.StopLinearEyeMotionY();
+    for (size_t step = 1u; step < motionMeans.size(); step++)
+    {
+        const double jump = std::fabs(motionMeans[step] - motionMeans[step - 1u]) /
+                            std::max(motionMeans[step - 1u], 1e-4);
+        if (!Require(jump <= 0.25, "Scenario 33 motion luminance jump <= 25%"))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool RunScenario33DisjointDtalGroupVsLocalSphereNoBlotch(SmokeHarness &h)
@@ -8179,57 +8244,26 @@ bool RunScenario33DisjointDtalGroupVsLocalSphereNoBlotch(SmokeHarness &h)
     h.ResetSkyAppearance();
     h.SetTonemapMode(QR_TONEMAP_MODE_SDR);
     h.SetDebugDrawFlags(0u);
-    bool ok = UploadScenario32DistractorRoom(h.Instance(), h.WhiteMat()) &&
-              FlushScenario21LightingCaches(h);
-
     auto uploadGroup = [&](uint32_t) -> bool { return UploadScenario33Lights(h.Instance(), true); };
     auto uploadSing = [&](uint32_t) -> bool { return UploadScenario33Lights(h.Instance(), false); };
 
     Rgba16fImage grpFull, grpGrey, grpDirect, singFull, singGrey, singDirect;
-    ok = ok && h.RunFramesAndCapture(12u, kEye, &illum, kWidth, kHeight, false, uploadGroup, grpFull) &&
-         h.RunFramesAndCapture(8u, kEye, &illumGrey, kWidth, kHeight, false, uploadGroup, grpGrey);
-    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
-    ok = ok && h.RunFramesAndCapture(8u, kEye, &illumGrey, kWidth, kHeight, false, uploadGroup, grpDirect);
-    h.SetDebugDrawFlags(0u);
-
-    std::array<double, 4> motionMeans = {};
-    h.StartLinearEyeMotionY(0.05f);
-    for (size_t step = 0u; step < motionMeans.size(); step++)
-    {
-        Rgba16fImage mImg;
-        ok = ok && h.RunFramesAndCapture(2u, kEye, &illumGrey, kWidth, kHeight, false, uploadGroup, mImg);
-        const RoiStats ms = AnalyzeRoi(mImg, 260u, 245u, 380u, 290u);
-        ok = ok && Require(ms.nonFiniteCount == 0u, "Scenario 33 motion finite pixels");
-        motionMeans[step] = ms.meanLum;
-    }
-    h.StopLinearEyeMotionY();
-
-    ok = ok && FlushScenario21LightingCaches(h) &&
-         h.RunFramesAndCapture(12u, kEye, &illum, kWidth, kHeight, false, uploadSing, singFull) &&
-         h.RunFramesAndCapture(8u, kEye, &illumGrey, kWidth, kHeight, false, uploadSing, singGrey);
-    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
-    ok = ok && h.RunFramesAndCapture(8u, kEye, &illumGrey, kWidth, kHeight, false, uploadSing, singDirect);
-    h.SetDebugDrawFlags(0u);
+    const bool ok = UploadScenario32DistractorRoom(h.Instance(), h.WhiteMat()) &&
+                    FlushScenario21LightingCaches(h) &&
+                    CaptureScenario33Triplet(h, kEye, illum, illumGrey, uploadGroup, grpFull, grpGrey, grpDirect) &&
+                    VerifyScenario33MotionStability(h, kEye, illumGrey, uploadGroup) &&
+                    FlushScenario21LightingCaches(h) &&
+                    CaptureScenario33Triplet(h, kEye, illum, illumGrey, uploadSing, singFull, singGrey, singDirect);
     h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
 
     const uint64_t dummyUid = 33100ull;
     const float dummyReach = 1.0f;
     (void)qrSetLightGridReachOverrides(h.Instance(), &dummyUid, &dummyReach, 0u);
-    const bool restored = h.RestoreScene();
-    if (!ok || !restored)
+    if (!h.RestoreScene() || !ok)
     {
         return false;
     }
 
-    for (size_t step = 1u; step < motionMeans.size(); step++)
-    {
-        const double jump = std::fabs(motionMeans[step] - motionMeans[step - 1u]) /
-                            std::max(motionMeans[step - 1u], 1e-4);
-        if (!Require(jump <= 0.25, "Scenario 33 motion luminance jump <= 25%"))
-        {
-            return false;
-        }
-    }
     return VerifyScenario33Pair(grpFull, singFull, "full") &&
            VerifyScenario33Pair(grpGrey, singGrey, "grey") &&
            VerifyScenario33Pair(grpDirect, singDirect, "grey-direct") &&
@@ -8399,79 +8433,48 @@ uint32_t CountRoiZeroHoles(const Rgba16fImage &img, uint32_t x0, uint32_t y0, ui
     return zeros;
 }
 
-bool VerifyScenario34aSparseLampSweep(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
-                                      QrMaterial sparseMat, float meanEmiss)
+bool VerifyScenario34aSingleDistance(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                    QrMaterial sparseMat, float meanEmiss, float dist,
+                                    double &outPhysIrr, double &outRelStd)
 {
     static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
-    static constexpr std::array<float, 9> kDists = {
-        0.5f, 1.0f, 1.8f, 2.6f, 3.5f, 4.5f, 6.5f, 7.5f, 10.0f,
+    static constexpr RoiRect kDirRoi = { 296u, 158u, 344u, 202u };
+    const float scale = 0.35f + dist * dist;
+    Rgba16fImage dirImg, specImg;
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
+    auto upDir = [&](uint32_t) {
+        return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, dist, 8.0f * scale, false);
     };
-    const uint64_t reachUids[2] = { 34100ull, 34101ull };
-    const float reaches[2] = { 25.0f, 25.0f };
-    if (!CheckQr(qrSetLightGridReachOverrides(h.Instance(), reachUids, reaches, 2u),
-                 "Scenario 34a set reach overrides"))
+    if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upDir, dirImg))
     {
         return false;
     }
-
-    std::array<double, kDists.size()> physIrr = {};
-    std::array<double, kDists.size()> relStds = {};
-    for (size_t i = 0u; i < kDists.size(); i++)
-    {
-        const float d = kDists[i];
-        const float scale = 0.35f + d * d;
-        Rgba16fImage dirImg, specImg;
-        h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
-        auto upDir = [&](uint32_t) {
-            return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, d, 8.0f * scale, false);
-        };
-        if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upDir, dirImg))
-        {
-            return false;
-        }
-        h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT);
-        const float specIntensity = 2.4f + 0.70f * d * d;
-        auto upSpec = [&](uint32_t) {
-            return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, d, specIntensity, false);
-        };
-        if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upSpec, specImg))
-        {
-            return false;
-        }
-        double meanDir = 0.0, relStd = 0.0, hfLap = 0.0;
-        ComputeRoiSpatialNoise(dirImg, 296u, 158u, 344u, 202u, meanDir, relStd, hfLap);
-        const RoiStats specRoi = AnalyzeRoi(specImg, 300u, 162u, 340u, 198u);
-        const uint32_t specZeros = CountRoiZeroHoles(specImg, 300u, 162u, 340u, 198u);
-        physIrr[i] = meanDir / double(scale);
-        relStds[i] = relStd;
-        std::printf("Scenario 34a [TAL d=%.1fL]: meanDir=%.4f phys=%.5f relStd=%.4f specMean=%.4f specZeros=%u\n",
-                    d, meanDir, physIrr[i], relStd, specRoi.meanLum, specZeros);
-        if (!Require(meanDir > 0.08 && meanDir < 0.92, "Scenario 34a unfiltered_direct unsaturated") ||
-            !Require(specRoi.meanLum > 0.04 && specZeros == 0u,
-                     "Scenario 34a TEXTURED_AREA unfiltered_specular has 0 black holes across 0.5L..10L"))
-        {
-            return false;
-        }
-    }
-
-    for (size_t i = 1u; i < kDists.size(); i++)
-    {
-        if (!Require(physIrr[i] < physIrr[i - 1u] * 1.03,
-                     "Scenario 34a radial irradiance decreases monotonically across 0.5L..10L"))
-        {
-            return false;
-        }
-    }
-    const double ratio7L = (physIrr[7] * double(kDists[7] * kDists[7])) /
-                           std::max(physIrr[6] * double(kDists[6] * kDists[6]), 1e-8);
-    if (!Require(ratio7L >= 0.85 && ratio7L <= 1.15,
-                 "Scenario 34a smooth radial energy continuity across 7L boundary") ||
-        !Require(relStds[4] <= relStds[2] + 0.05 && relStds[4] <= 0.25 && relStds[6] <= 0.08,
-                 "Scenario 34a no [3L..7L] black-noise variance shell in unfiltered_direct"))
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT);
+    const float specIntensity = 2.4f + 0.70f * dist * dist;
+    auto upSpec = [&](uint32_t) {
+        return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, dist, specIntensity, false);
+    };
+    if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upSpec, specImg))
     {
         return false;
     }
+    const RoiNoiseStats dirNoise = ComputeRoiSpatialNoise(dirImg, kDirRoi);
+    const RoiStats specRoi = AnalyzeRoi(specImg, 300u, 162u, 340u, 198u);
+    const uint32_t specZeros = CountRoiZeroHoles(specImg, 300u, 162u, 340u, 198u);
+    outPhysIrr = dirNoise.mean / double(scale);
+    outRelStd = dirNoise.relStd;
+    std::printf("Scenario 34a [TAL d=%.1fL]: meanDir=%.4f phys=%.5f relStd=%.4f specMean=%.4f specZeros=%u\n",
+                dist, dirNoise.mean, outPhysIrr, outRelStd, specRoi.meanLum, specZeros);
+    return Require(dirNoise.mean > 0.08 && dirNoise.mean < 0.92,
+                   "Scenario 34a unfiltered_direct unsaturated") &&
+           Require(specRoi.meanLum > 0.04 && specZeros == 0u,
+                   "Scenario 34a TEXTURED_AREA unfiltered_specular has 0 black holes across 0.5L..10L");
+}
 
+bool VerifyScenario34aGroupSpecular(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                    QrMaterial sparseMat, float meanEmiss)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
     for (float gd : { 1.0f, 3.8f, 6.5f })
     {
         Rgba16fImage grpSpec;
@@ -8492,6 +8495,44 @@ bool VerifyScenario34aSparseLampSweep(SmokeHarness &h, const QrDrawFrameIllumina
         }
     }
     return true;
+}
+
+bool VerifyScenario34aSparseLampSweep(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                      QrMaterial sparseMat, float meanEmiss)
+{
+    static constexpr std::array<float, 9> kDists = {
+        0.5f, 1.0f, 1.8f, 2.6f, 3.5f, 4.5f, 6.5f, 7.5f, 10.0f,
+    };
+    const uint64_t reachUids[2] = { 34100ull, 34101ull };
+    const float reaches[2] = { 25.0f, 25.0f };
+    if (!CheckQr(qrSetLightGridReachOverrides(h.Instance(), reachUids, reaches, 2u),
+                 "Scenario 34a set reach overrides"))
+    {
+        return false;
+    }
+
+    std::array<double, kDists.size()> physIrr = {};
+    std::array<double, kDists.size()> relStds = {};
+    for (size_t i = 0u; i < kDists.size(); i++)
+    {
+        if (!VerifyScenario34aSingleDistance(h, illum, sparseMat, meanEmiss, kDists[i],
+                                             physIrr[i], relStds[i]))
+        {
+            return false;
+        }
+        if (i > 0u && !Require(physIrr[i] < physIrr[i - 1u] * 1.03,
+                               "Scenario 34a radial irradiance decreases monotonically across 0.5L..10L"))
+        {
+            return false;
+        }
+    }
+    const double ratio7L = (physIrr[7] * double(kDists[7] * kDists[7])) /
+                           std::max(physIrr[6] * double(kDists[6] * kDists[6]), 1e-8);
+    return Require(ratio7L >= 0.85 && ratio7L <= 1.15,
+                   "Scenario 34a smooth radial energy continuity across 7L boundary") &&
+           Require(relStds[4] <= relStds[2] + 0.05 && relStds[4] <= 0.25 && relStds[6] <= 0.08,
+                   "Scenario 34a no [3L..7L] black-noise variance shell in unfiltered_direct") &&
+           VerifyScenario34aGroupSpecular(h, illum, sparseMat, meanEmiss);
 }
 
 bool UploadScenario34bMultiLightCell(QrInstance instance)

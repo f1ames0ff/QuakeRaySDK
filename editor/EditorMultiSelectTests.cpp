@@ -20671,6 +20671,7 @@ bool TestBuildPreparedEditorEmissiveBatchStrictFixtureRules()
 
     // 5. Long coplanar touching strip (20 x 0.2 m = 4.0 m) must split into compact groups <= 0.65 m.
     std::vector<EditorEmissiveLight> strip;
+    strip.reserve(20);
     for (int i = 0; i < 20; i++)
     {
         strip.push_back(MakeUnitQuadEmissiveLight(id0 + 100u + uint64_t(i),
