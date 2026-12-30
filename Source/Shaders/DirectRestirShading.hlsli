@@ -111,7 +111,7 @@ uint q2DirectEffectiveSeed(const uint lightIndex, const uint sampleSeed16, const
 // The light sample this pixel shades for 'lightIndex' (the sun's disk point for the directional
 // slot). Deterministic per pixel and frame: both dispatches draw the same point.
 LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, const Surface surf,
-                                const uint pixelSeed, out float memberPdf)
+                                const bool allowBackFace, const uint pixelSeed, out float memberPdf)
 {
     memberPdf = 1.0;
 
@@ -124,7 +124,8 @@ LightSample q2DirectLightSample(const uint lightIndex, const uint sampleSeed16, 
 
     const ShLightEncoded encoded = lightSources[lightIndex];
     const uint effectiveSeed = q2DirectEffectiveSeed(lightIndex, sampleSeed16, pixelSeed);
-    return sampleLightDirectRis(encoded, surf.position, effectiveSeed, 0u, memberPdf);
+    return sampleLightDirectRis(encoded, surf.position, surf.normal, surf.normalGeom,
+                                true, allowBackFace, effectiveSeed, 0u, memberPdf);
 }
 
 // Whether a shadow ray toward the sample is needed at all: the same front-face test

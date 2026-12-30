@@ -252,25 +252,28 @@ float q2AreaDiskSelectionMassCore(const float3 rel, const float distSq, const fl
                                   const float3 normal, const float nLenSq, const float area,
                                   const float radius, const float normalSpread, out float outCosDisk)
 {
-    const float effDist = max(distCenter - radius, max(0.35 * radius, 0.15));
+    const float spreadSq = max(square(radius) - max(area, 0.0) * (1.0 / M_PI), 0.0);
+    const float areaReg = max(area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+    const float rmsDistSq = distSq + 0.5 * spreadSq;
+    const float effDist = sqrt(max(rmsDistSq, square(DTAL_MIN_DISTANCE)));
 
     outCosDisk = 0.0;
+    const float isoCos = 0.28;
     float effCosNL = 0.0;
     if (normalSpread >= 0.999 || !(nLenSq > 1e-6))
     {
-        effCosNL = 1.0;
+        effCosNL = isoCos;
     }
     else
     {
         const float3 unitN = normal * rsqrt(nLenSq);
         const float h = dot(rel, unitN);
-        const float hEff = h + radius * normalSpread;
         float cosDisk = 0.0;
-        if (hEff > 0.0)
+        if (h > 0.0)
         {
             const float rPerp = sqrt(max(distSq - h * h, 0.0));
             const float dRim = max(rPerp - radius, 0.0);
-            cosDisk = hEff * rsqrt(max(hEff * hEff + dRim * dRim, 1e-12));
+            cosDisk = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
         }
         outCosDisk = cosDisk;
         float cosTilt = 0.0;
@@ -281,10 +284,10 @@ float q2AreaDiskSelectionMassCore(const float3 rel, const float distSq, const fl
             const float s = sqrt(max(1.0 - c * c, 0.0));
             cosTilt = (c >= cosAlpha) ? 1.0 : max(0.0, c * cosAlpha + s * normalSpread);
         }
-        effCosNL = saturate(max(cosDisk, cosTilt));
+        effCosNL = saturate(lerp(max(cosDisk, cosTilt * 0.5), isoCos, normalSpread * normalSpread));
     }
 
-    const float effDistSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(effDist) : square(effDist);
+    const float effDistSq = (isSdrLightingMode() ? sdrEffectiveDistanceSq(effDist) : rmsDistSq) + areaReg;
     return safeSolidAngle(area * effCosNL * safePositiveRcp(effDistSq));
 }
 
@@ -605,10 +608,12 @@ float q2LightSelectionMassGeomPrecomp(
         const float shadSin = hasGroupDir
             ? saturate(sqrt(max(1.0 - square(dot(n, unitN)), 0.0)) + normalSpread)
             : 1.0;
+        const float areaEqR = max(sqrt(max(l.area, 0.0) * (1.0 / M_PI)), 0.03);
+        const float brdfRadius = clamp(areaEqR + 0.25 * max(radius * shadSin - areaEqR, 0.0), 0.02, radius);
         float distSq;
         float dist;
         const float brdfW = q2EvalBrdfSelectionWeightPrecompDist(
-            p, n, V, R, baseAlpha, l.center, max(radius * shadSin, 0.01), phongExp, phongScale, phongWeight, distSq, dist);
+            p, n, V, R, baseAlpha, l.center, brdfRadius, phongExp, phongScale, phongWeight, distSq, dist);
         if (brdfW <= 0.0)
         {
             return 0.0;
@@ -624,23 +629,27 @@ float q2LightSelectionMassGeomPrecomp(
         float unusedCosDisk;
         float mass = q2CapAreaLightSolidAngle(
             l.area, q2AreaDiskSelectionMassCore(rel, distSq, dist, l.normal, nLenSq, l.area, radius, normalSpread, unusedCosDisk));
-        if (normalSpread < 0.05 && mass > 0.0)
+        if (mass > 0.0 && hasGroupDir)
         {
             const float h = dot(unitN, rel);
-            if (!(h > 1e-4))
+            if (normalSpread < 0.05 && !(h > 1e-4))
             {
                 return 0.0;
             }
-            const float rPerp = length(rel - unitN * h);
-            const float dRim = max(rPerp - radius, 0.0);
-            const float cosRim = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
-            if (l.coneCosOuter > 0.0)
+            const float spreadBlend = saturate(normalSpread * 2.0);
+            if (h > 1e-4)
             {
-                mass *= getSpotFactor(cosRim, l.coneCosInner, l.coneCosOuter);
+                const float rPerp = length(rel - unitN * h);
+                const float dRim = max(rPerp - radius, 0.0);
+                const float cosRim = h * rsqrt(max(h * h + dRim * dRim, 1e-12));
+                const float dirFactor = (l.coneCosOuter > 0.0)
+                    ? getSpotFactor(cosRim, l.coneCosInner, l.coneCosOuter)
+                    : sqrt(max(cosRim, 0.0));
+                mass *= lerp(dirFactor, 1.0, spreadBlend * spreadBlend);
             }
-            else
+            else if (l.coneCosOuter > 0.0)
             {
-                mass *= sqrt(max(cosRim, 0.0));
+                mass *= spreadBlend * spreadBlend;
             }
         }
 

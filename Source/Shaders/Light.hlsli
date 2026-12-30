@@ -1457,31 +1457,222 @@ LightSample sampleTexturedAreaLightRis(const TexturedAreaLight l, const float3 s
     return r;
 }
 
+float3 q2EvalDtalMemberCenter(const ShDtalMember m)
+{
+    const int nv = clamp((int)m.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (nv < 3)
+    {
+        return m.C + 0.5 * (m.A + m.B);
+    }
+    float2 uvAvg = (float2)0.0;
+    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+    {
+        if (i >= nv)
+        {
+            break;
+        }
+        uvAvg += m.uv[i];
+    }
+    uvAvg /= float(nv);
+    return m.C + m.A * uvAvg.x + m.B * uvAvg.y;
+}
+
+float q2EvalDtalMemberImportance(const DtalGroupLight g, const ShDtalMember m,
+                                 const float3 surfPos, const float3 surfNormal,
+                                 const float3 surfNormalGeom, const bool hasSurfNormals,
+                                 const bool allowBackFace)
+{
+    const float nLenSq = dot(m.normal, m.normal);
+    if (!(m.area > 1e-8) || !(nLenSq > 1e-12))
+    {
+        return 0.0;
+    }
+
+    const float3 unitN = m.normal * rsqrt(nLenSq);
+    const float3 mCenter = q2EvalDtalMemberCenter(m);
+    const float mRadius = max(sqrt(m.area * (1.0 / M_PI)), 0.03);
+    const float3 rel = surfPos - mCenter;
+    const float h = dot(rel, unitN);
+    if (!(h > 1e-5))
+    {
+        return 0.0;
+    }
+
+    if (hasSurfNormals && !allowBackFace)
+    {
+        if (dot(surfNormalGeom, -rel) + mRadius <= 1e-4 ||
+            dot(surfNormal, -rel) + mRadius <= 1e-4)
+        {
+            return 0.0;
+        }
+    }
+
+    const float distSq = dot(rel, rel);
+    const float rPerp = sqrt(max(distSq - h * h, 0.0));
+    const float dRim = max(rPerp - mRadius, 0.0);
+    const float dClose = sqrt(max(h * h + dRim * dRim, square(DTAL_MIN_DISTANCE)));
+    const float reachW = q2EvalReachWindow(dClose, g.reach);
+    if (!(g.reach > 0.0) || !(reachW > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float cosRim = saturate(h / dClose);
+    const float spotW = (g.coneCosOuter > 0.0)
+        ? getSpotFactor(cosRim, g.coneCosInner, g.coneCosOuter)
+        : sqrt(cosRim);
+    if (!(spotW > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float invDist = rsqrt(max(distSq, square(DTAL_MIN_DISTANCE)));
+    const float recvCos = (hasSurfNormals && !allowBackFace)
+        ? max(saturate(max(dot(surfNormal, -rel * invDist), 0.0) + mRadius * invDist), 0.05)
+        : 1.0;
+
+    const float areaReg = max(m.area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+    const float effDistSq =
+        (isSdrLightingMode() ? sdrEffectiveDistanceSq(dClose) : (dClose * dClose)) + areaReg;
+    const float dw = q2CapAreaLightSolidAngle(
+        m.area, safeSolidAngle(m.area * cosRim * safePositiveRcp(effDistSq)));
+    return max(dw * spotW * reachW * recvCos, 1e-7 * m.area);
+}
+
+uint q2DtalMemberSaltBase(const uint sampleOrd)
+{
+    return (sampleOrd == 0u) ? 632u : (800u + sampleOrd * 32u);
+}
+
+bool q2SelectDtalGroupMember(const DtalGroupLight g, const float3 surfPos,
+                             const float3 surfNormal, const float3 surfNormalGeom,
+                             const bool hasSurfNormals, const bool allowBackFace,
+                             const uint sampleSeed, const uint memberSaltBase,
+                             out uint outChosen, out float outMemberPdf)
+{
+    outChosen = 0u;
+    outMemberPdf = 1.0;
+    if (g.memberCount == 0u || !(g.reach > 0.0))
+    {
+        return false;
+    }
+
+    if (g.memberCount == 1u)
+    {
+        return q2EvalDtalMemberImportance(
+            g, dtalMembers[g.memberBase], surfPos, surfNormal, surfNormalGeom,
+            hasSurfNormals, allowBackFace) > 0.0;
+    }
+
+    if (g.memberCount <= 16u)
+    {
+        float wArr[16];
+        float wSum = 0.0;
+        for (uint i = 0u; i < 16u; i++)
+        {
+            if (i >= g.memberCount)
+            {
+                wArr[i] = 0.0;
+                break;
+            }
+            const float wi = q2EvalDtalMemberImportance(
+                g, dtalMembers[g.memberBase + i], surfPos, surfNormal, surfNormalGeom,
+                hasSurfNormals, allowBackFace);
+            wArr[i] = wi;
+            wSum += wi;
+        }
+        if (!(wSum > 0.0))
+        {
+            return false;
+        }
+
+        const float target = clamp(rnd24(sampleSeed, memberSaltBase), 0.0, 0.999999) * wSum;
+        float accum = 0.0;
+        uint chosen = 0u;
+        float chosenW = 0.0;
+        for (uint i = 0u; i < 16u; i++)
+        {
+            if (i >= g.memberCount)
+            {
+                break;
+            }
+            if (wArr[i] > 0.0)
+            {
+                chosen = i;
+                chosenW = wArr[i];
+                accum += wArr[i];
+                if (accum >= target)
+                {
+                    break;
+                }
+            }
+        }
+        if (!(chosenW > 0.0))
+        {
+            return false;
+        }
+        outChosen = chosen;
+        outMemberPdf = chosenW / wSum;
+        return true;
+    }
+
+    static const uint kRisProposals = 8u;
+    float wRisSum = 0.0;
+    float chosenPHat = 0.0;
+    uint winIdx = 0u;
+    bool hasWin = false;
+    for (uint k = 0u; k < kRisProposals; k++)
+    {
+        const float memberU = rnd24(sampleSeed, memberSaltBase + k);
+        const int column = aliasColumn(memberU, (int)g.memberCount);
+        const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
+        const uint cand = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
+                                      columnMember.aliasIndex);
+        if (cand >= g.memberCount)
+        {
+            continue;
+        }
+        const ShDtalMember cm = dtalMembers[g.memberBase + cand];
+        const float q = max(cm.marginalProb, 1e-7);
+        const float pHat = (cm.marginalProb > 0.0)
+            ? q2EvalDtalMemberImportance(g, cm, surfPos, surfNormal, surfNormalGeom,
+                                         hasSurfNormals, allowBackFace)
+            : 0.0;
+        const float wRis = (pHat > 0.0) ? (pHat / q) : 0.0;
+        wRisSum += wRis;
+        if (wRis > 0.0 && rnd16(sampleSeed, memberSaltBase + 128u + k) * wRisSum < wRis)
+        {
+            winIdx = cand;
+            chosenPHat = pHat;
+            hasWin = true;
+        }
+    }
+    if (!hasWin || !(chosenPHat > 0.0) || !(wRisSum > 0.0))
+    {
+        return false;
+    }
+    outChosen = winIdx;
+    outMemberPdf = chosenPHat / (wRisSum * (1.0 / float(kRisProposals)));
+    return true;
+}
+
 LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPosition,
+                               const float3 surfNormal, const float3 surfNormalGeom,
+                               const bool hasSurfNormals, const bool allowBackFace,
                                const uint sampleSeed, const uint pointSaltBase,
                                const uint memberSaltBase, out float outMemberPdf)
 {
     const DtalGroupLight g = decodeAsDtalGroupLight(encoded);
     outMemberPdf = 1.0;
 
-    if (g.memberCount == 0u)
-    {
-        return emptyLightSample();
-    }
-
-    const float        memberU = rnd24(sampleSeed, memberSaltBase);
-    const int          column = aliasColumn(memberU, (int)g.memberCount);
-    const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
-    const uint         chosen = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
-                                            columnMember.aliasIndex);
-
-    if (chosen >= g.memberCount)
+    uint chosen = 0u;
+    if (!q2SelectDtalGroupMember(g, surfPosition, surfNormal, surfNormalGeom, hasSurfNormals,
+                                allowBackFace, sampleSeed, memberSaltBase, chosen, outMemberPdf))
     {
         return emptyLightSample();
     }
 
     const ShDtalMember m = dtalMembers[g.memberBase + chosen];
-    outMemberPdf = max(m.marginalProb, 0.0);
 
     TexturedAreaLight tal;
     tal.A = m.A;
@@ -1512,7 +1703,17 @@ LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPo
     return memberSample;
 }
 
+LightSample sampleDtalGroupRis(const ShLightEncoded encoded, const float3 surfPosition,
+                               const uint sampleSeed, const uint pointSaltBase,
+                               const uint memberSaltBase, out float outMemberPdf)
+{
+    return sampleDtalGroupRis(encoded, surfPosition, float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 1.0),
+                              false, true, sampleSeed, pointSaltBase, memberSaltBase, outMemberPdf);
+}
+
 LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surfPosition,
+                                 const float3 surfNormal, const float3 surfNormalGeom,
+                                 const bool hasSurfNormals, const bool allowBackFace,
                                  const uint sampleSeed, const uint sampleOrd, out float outMemberPdf)
 {
     outMemberPdf = 1.0;
@@ -1537,8 +1738,10 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
     if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
         const uint pointSaltBase = 640u + sampleOrd * 32u;
-        const uint memberSaltBase = 632u + sampleOrd * 4u;
-        return sampleDtalGroupRis(encoded, surfPosition, sampleSeed, pointSaltBase, memberSaltBase, outMemberPdf);
+        const uint memberSaltBase = q2DtalMemberSaltBase(sampleOrd);
+        return sampleDtalGroupRis(encoded, surfPosition, surfNormal, surfNormalGeom,
+                                  hasSurfNormals, allowBackFace, sampleSeed, pointSaltBase,
+                                  memberSaltBase, outMemberPdf);
     }
 
     const float2 pointRnd = rnd16_2(sampleSeed, 208u + sampleOrd * 2u);
@@ -1553,6 +1756,13 @@ LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surf
         r.dw = q2CapAreaLightSolidAngle(triArea, r.dw);
     }
     return r;
+}
+
+LightSample sampleLightDirectRis(const ShLightEncoded encoded, const float3 surfPosition,
+                                 const uint sampleSeed, const uint sampleOrd, out float outMemberPdf)
+{
+    return sampleLightDirectRis(encoded, surfPosition, float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 1.0),
+                                false, true, sampleSeed, sampleOrd, outMemberPdf);
 }
 
 #endif

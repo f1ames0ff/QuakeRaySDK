@@ -829,7 +829,7 @@ float3 q2EvalRepPointDiskSpecular(const Surface surf, const float3 diskCenter, c
 }
 
 float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
-                                  const float encodedNormalSpread,
+                                  const float encodedNormalSpread, const bool allowBackFace,
                                   const uint effectiveSeed, const uint sampleOrd,
                                   const float lightPdf, const float oneOverPdf,
                                   out bool outHandled, out float outRepDist)
@@ -870,19 +870,20 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
             return diskSpec * q2EvalReachWindow(outRepDist, g.reach);
         }
 
-        const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
-        const int column = aliasColumn(memberU, (int)g.memberCount);
-        const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
-        const uint chosen = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
-                                        columnMember.aliasIndex);
-        if (chosen >= g.memberCount)
+        uint chosen = 0u;
+        float chosenMemberPdf = 1.0;
+        if (!q2SelectDtalGroupMember(g, surf.position, surf.normal, surf.normalGeom, true,
+                                      allowBackFace, effectiveSeed, q2DtalMemberSaltBase(sampleOrd),
+                                      chosen, chosenMemberPdf))
         {
+            outHandled = true;
+            outRepDist = dGroup;
             return (float3)0.0;
         }
 
         const ShDtalMember m0 = dtalMembers[g.memberBase + chosen];
         outHandled = true;
-        outRepDist = max(length(surf.position - m0.C), DTAL_MIN_DISTANCE);
+        outRepDist = max(length(surf.position - q2EvalDtalMemberCenter(m0)), DTAL_MIN_DISTANCE);
         const int numVerts = clamp((int)m0.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
         const float nLenSq = dot(m0.normal, m0.normal);
         if (numVerts < 3 || !(nLenSq > 1e-12))
@@ -936,7 +937,7 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
             outRepDist = max(boxDist, DTAL_MIN_DISTANCE);
             return (float3)0.0;
         }
-        const float invPdf = 1.0 / max(lightPdf * max(m0.marginalProb, 1e-6), 1e-9);
+        const float invPdf = 1.0 / max(lightPdf * max(chosenMemberPdf, 1e-6), 1e-9);
         const float3 rectSpec = q2EvalRepPointRectSpecular(
             surf, boxCenter, unitN, uAxis, vAxis, halfU, halfV, m0.area,
             g.color, g.meanEmiss, textureIndex, centerUv,
@@ -944,27 +945,45 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
         return rectSpec * q2EvalReachWindow(outRepDist, g.reach);
     }
 
-    const float memberU = rnd24(effectiveSeed, 632u + sampleOrd * 4u);
-    const int column = aliasColumn(memberU, (int)g.memberCount);
-    const ShDtalMember columnMember = dtalMembers[g.memberBase + (uint)column];
-    const uint chosen = aliasChoice(memberU, (int)g.memberCount, column, columnMember.prob,
-                                    columnMember.aliasIndex);
-    if (chosen >= g.memberCount)
+    uint chosen = 0u;
+    float chosenMemberPdf = 1.0;
+    if (!q2SelectDtalGroupMember(g, surf.position, surf.normal, surf.normalGeom, true,
+                                  allowBackFace, effectiveSeed, q2DtalMemberSaltBase(sampleOrd),
+                                  chosen, chosenMemberPdf))
     {
+        outHandled = true;
+        outRepDist = dGroup;
         return (float3)0.0;
     }
 
     const float3 envBrdf = q2EvalEnvBrdf(surf.specularColor, surf.roughness, q2MacroBoundedNdotV(surf.normal, surf.normalGeom, surf.toViewerDir, surf.roughness));
     const ShDtalMember m0 = dtalMembers[g.memberBase + chosen];
+    const float3 m0UnitN = safeNormalize(m0.normal);
+    const float3 m0Center = q2EvalDtalMemberCenter(m0);
 
     // Sum LTC over all coplanar members within reach so a strip fixture produces zero member-choice
     // noise while sharing the single shadow ray vis. Weight by 1 / (lightPdf * P_coplanar) for an
     // exact unbiased estimator across disjoint planes.
     float3 specSum = (float3)0.0;
-    float probSum = 0.0;
+    float wCoplanar = 0.0;
+    float totalWSum = 0.0;
     float distSum = 0.0;
     float weightLumSum = 0.0;
     const uint loopCount = (g.memberCount <= 16u) ? g.memberCount : 1u;
+
+    if (loopCount > 1u)
+    {
+        for (uint wi = 0u; wi < 16u; wi++)
+        {
+            if (wi >= g.memberCount)
+            {
+                break;
+            }
+            totalWSum += q2EvalDtalMemberImportance(
+                g, dtalMembers[g.memberBase + wi], surf.position, surf.normal, surf.normalGeom,
+                true, allowBackFace);
+        }
+    }
 
     for (uint k = 0u; k < loopCount; k++)
     {
@@ -972,11 +991,13 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
         const ShDtalMember m = dtalMembers[g.memberBase + mi];
         if (mi != chosen)
         {
-            if (dot(m.normal, m0.normal) <= 0.99 || abs(dot(m.C - m0.C, m0.normal)) >= 0.05)
+            const float3 mUnitN = safeNormalize(m.normal);
+            const float3 mCenter = q2EvalDtalMemberCenter(m);
+            if (dot(mUnitN, m0UnitN) <= 0.99 || abs(dot(mCenter - m0Center, m0UnitN)) >= 0.05)
             {
                 continue;
             }
-            if (length(surf.position - m.C) > g.reach + sqrt(max(m.area, 0.0)))
+            if (length(surf.position - mCenter) > g.reach + sqrt(max(m.area, 0.0)))
             {
                 continue;
             }
@@ -998,16 +1019,23 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
         specSum += contrib;
         distSum += repDist * cLum;
         weightLumSum += cLum;
-        probSum += max(m.marginalProb, 0.0);
+        if (loopCount > 1u)
+        {
+            wCoplanar += q2EvalDtalMemberImportance(
+                g, m, surf.position, surf.normal, surf.normalGeom, true, allowBackFace);
+        }
     }
 
+    const float probSum = (loopCount == 1u)
+        ? max(chosenMemberPdf, 0.0)
+        : ((totalWSum > 0.0) ? (wCoplanar / totalWSum) : 0.0);
     if (!(probSum > 0.0))
     {
         return (float3)0.0;
     }
 
     outHandled = true;
-    outRepDist = (weightLumSum > 1e-6) ? (distSum / weightLumSum) : length(surf.position - m0.C);
+    outRepDist = (weightLumSum > 1e-6) ? (distSum / weightLumSum) : length(surf.position - m0Center);
     const float invPdf = (loopCount == 1u) ? oneOverPdf : (1.0 / max(lightPdf * probSum, 1e-9));
     return specSum * invPdf;
 }
@@ -1015,6 +1043,7 @@ float3 q2EvalDtalGroupLtcSpecular(const Surface surf, const DtalGroupLight g,
 // Entry point called by RtRaygenDirect.rgen.hlsl for non-mirror surfaces (r > 0.025).
 // Returns true when analytic specular was computed (caller still evaluates diffuse via shadeDiffuse).
 bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, const bool isSun,
+                                  const bool allowBackFace,
                                   const uint effectiveSeed, const uint sampleOrd,
                                   const float lightPdf, const float oneOverPdf,
                                   out float3 outSpecular, out float outRepDist)
@@ -1105,7 +1134,7 @@ bool q2EvalDirectAnalyticSpecular(const Surface surf, const uint lightIndex, con
     {
         bool handled = false;
         outSpecular = q2EvalDtalGroupLtcSpecular(
-            surf, decodeAsDtalGroupLight(encoded), encoded.data_7.w,
+            surf, decodeAsDtalGroupLight(encoded), encoded.data_7.w, allowBackFace,
             effectiveSeed, sampleOrd, lightPdf, oneOverPdf, handled, outRepDist);
         return handled;
     }

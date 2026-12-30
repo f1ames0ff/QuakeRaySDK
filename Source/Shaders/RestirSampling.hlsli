@@ -428,6 +428,116 @@ float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 
     return mass * max(getLuminance(encoded.color), 0.0);
 }
 
+float q2RestirDtalGroupMemberMass(const ShLightEncoded encoded, const Q2RestirShadeParams params)
+{
+    const DtalGroupLight g = decodeAsDtalGroupLight(encoded);
+    if (g.memberCount == 0u || !(g.reach > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float radius = max(g.boundsRadius, 0.05);
+    const float groupDist = length(params.position - g.center);
+    if (groupDist > g.reach + radius)
+    {
+        return 0.0;
+    }
+
+    const float normalSpread = saturate(encoded.data_7.w);
+    const float gnLenSq = dot(g.normal, g.normal);
+    const bool hasGroupDir = (normalSpread < 0.999 && gnLenSq > 1e-6);
+    const float3 groupUnitN = hasGroupDir ? (g.normal * rsqrt(gnLenSq)) : float3(0.0, 0.0, 1.0);
+    const float geomSin = hasGroupDir
+        ? saturate(sqrt(max(1.0 - square(dot(params.normalGeom, groupUnitN)), 0.0)) + normalSpread)
+        : 1.0;
+    if (!params.allowBackFace && dot(params.normalGeom, g.center - params.position) + radius * geomSin <= 1e-4)
+    {
+        return 0.0;
+    }
+
+    const bool isStrided = (g.memberCount > 16u);
+    const uint stepCount = isStrided ? 16u : g.memberCount;
+    float massSum = 0.0;
+    float subAreaSum = 0.0;
+
+    for (uint k = 0u; k < 16u; k++)
+    {
+        if (k >= stepCount)
+        {
+            break;
+        }
+        const uint mi = isStrided ? ((k * g.memberCount) / 16u) : k;
+        const ShDtalMember m = dtalMembers[g.memberBase + mi];
+        if (isStrided)
+        {
+            subAreaSum += max(m.area, 0.0);
+        }
+        const float nLenSq = dot(m.normal, m.normal);
+        if (!(m.area > 1e-8) || !(nLenSq > 1e-12))
+        {
+            continue;
+        }
+
+        const float3 unitN = m.normal * rsqrt(nLenSq);
+        const float3 mCenter = q2EvalDtalMemberCenter(m);
+        const float mRadius = max(sqrt(m.area * (1.0 / M_PI)), 0.03);
+        const float3 rel = params.position - mCenter;
+        const float h = dot(rel, unitN);
+        if (!(h > 1e-5))
+        {
+            continue;
+        }
+        if (!params.allowBackFace && dot(params.normalGeom, -rel) + mRadius <= 1e-4)
+        {
+            continue;
+        }
+
+        const float distSq = dot(rel, rel);
+        const float rPerp = sqrt(max(distSq - h * h, 0.0));
+        const float dRim = max(rPerp - mRadius, 0.0);
+        const float dClose = sqrt(max(h * h + dRim * dRim, square(DTAL_MIN_DISTANCE)));
+        const float reachW = q2EvalReachWindow(dClose, g.reach);
+        if (!(reachW > 0.0))
+        {
+            continue;
+        }
+
+        const float cosRim = saturate(h / dClose);
+        const float spotW = (g.coneCosOuter > 0.0)
+            ? getSpotFactor(cosRim, g.coneCosInner, g.coneCosOuter)
+            : sqrt(cosRim);
+        if (!(spotW > 0.0))
+        {
+            continue;
+        }
+
+        const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+            params.position, params.normal, params.toViewerDir, params.reflectDir, params.baseAlpha,
+            mCenter, mRadius, params.phongExp, params.phongScale, params.phongWeight);
+        if (!(brdfW > 0.0))
+        {
+            continue;
+        }
+
+        const float areaReg = max(m.area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+        const float effDistSq =
+            (isSdrLightingMode() ? sdrEffectiveDistanceSq(dClose) : (dClose * dClose)) + areaReg;
+        const float dw = q2CapAreaLightSolidAngle(
+            m.area, safeSolidAngle(m.area * cosRim * safePositiveRcp(effDistSq)));
+        massSum += dw * spotW * brdfW * reachW;
+    }
+
+    if (isStrided)
+    {
+        if (!(subAreaSum > 1e-6))
+        {
+            return 0.0;
+        }
+        massSum *= g.area / subAreaSum;
+    }
+    return massSum * max(g.meanEmiss, 1e-4);
+}
+
 float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadeParams params)
 {
     if (encoded.lightType == LIGHT_TYPE_DIRECTIONAL)
@@ -435,10 +545,13 @@ float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadePar
         return 0.0;
     }
 
-    const float mass = min(q2LightSelectionMassGeomPrecomp(
-        encoded, params.position, params.normal, params.normalGeom, params.allowBackFace,
-        params.toViewerDir, params.reflectDir, params.baseAlpha,
-        params.phongExp, params.phongScale, params.phongWeight), 2.0 * M_PI);
+    const float rawMass = (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+        ? q2RestirDtalGroupMemberMass(encoded, params)
+        : q2LightSelectionMassGeomPrecomp(
+              encoded, params.position, params.normal, params.normalGeom, params.allowBackFace,
+              params.toViewerDir, params.reflectDir, params.baseAlpha,
+              params.phongExp, params.phongScale, params.phongWeight);
+    const float mass = min(rawMass, 2.0 * M_PI);
     if (!(mass > 0.0))
     {
         return 0.0;
