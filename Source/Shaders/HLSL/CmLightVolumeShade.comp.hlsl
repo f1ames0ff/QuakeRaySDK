@@ -83,7 +83,10 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const float hitDist = length(hit.position - inv.probePosition);
     const float3 rayOnlyEmis = volumeHitRayOnlyEmissionScaled(hit, hitDist, inv.cellSize);
 
-    const float lvRadCap = max(28.0, globalUniform.sunBounce.z);
+    const float sunShadeCap = (globalUniform.directionalLightExists != 0u)
+        ? globalUniform.sunBounce.z
+        : 0.0;
+    const float lvRadCap = max(28.0, sunShadeCap);
     float3 storedReflected = clamp(reflectedRad, (float3)0.0, (float3)lvRadCap);
     if (cell.cacheSlot < Q2_RADIANCE_CACHE_SIZE && globalUniform.radianceCacheParams.x > 0.0)
     {

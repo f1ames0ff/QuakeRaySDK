@@ -8644,6 +8644,317 @@ bool CheckScenario34MuzzleBurst(SmokeHarness &h, const QrDrawFrameIlluminationPa
                    (pfx + " distant wall and ceiling recover cleanly after burst").c_str());
 }
 
+RoiStats AnalyzeAnnulus(const Rgba16fImage &img, float cx, float cy, float rMin, float rMax)
+{
+    RoiStats stats = {};
+    const uint32_t x0 = uint32_t(std::clamp(int(std::floor(cx - rMax)), 0, int(img.width) - 1));
+    const uint32_t x1 = uint32_t(std::clamp(int(std::ceil(cx + rMax)) + 1, 0, int(img.width)));
+    const uint32_t y0 = uint32_t(std::clamp(int(std::floor(cy - rMax)), 0, int(img.height) - 1));
+    const uint32_t y1 = uint32_t(std::clamp(int(std::ceil(cy + rMax)) + 1, 0, int(img.height)));
+    const float rMinSq = rMin * rMin;
+    const float rMaxSq = rMax * rMax;
+    double sumR = 0.0;
+    double sumG = 0.0;
+    double sumB = 0.0;
+    double sumLum = 0.0;
+    double maxLum = 0.0;
+    uint64_t count = 0u;
+    for (uint32_t y = y0; y < y1; y++)
+    {
+        for (uint32_t x = x0; x < x1; x++)
+        {
+            const float dx = float(x) + 0.5f - cx;
+            const float dy = float(y) + 0.5f - cy;
+            const float dSq = dx * dx + dy * dy;
+            if (dSq < rMinSq || dSq > rMaxSq)
+            {
+                continue;
+            }
+            const size_t idx = (size_t(y) * size_t(img.width) + size_t(x)) * 4u;
+            const float r = img.rgba[idx + 0u];
+            const float g = img.rgba[idx + 1u];
+            const float b = img.rgba[idx + 2u];
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b))
+            {
+                stats.nonFiniteCount++;
+                continue;
+            }
+            const double lum = 0.2126 * double(r) + 0.7152 * double(g) + 0.0722 * double(b);
+            sumR += double(r);
+            sumG += double(g);
+            sumB += double(b);
+            sumLum += lum;
+            maxLum = std::max(maxLum, lum);
+            count++;
+        }
+    }
+    stats.pixelCount = count;
+    if (count > 0u)
+    {
+        stats.meanR = sumR / double(count);
+        stats.meanG = sumG / double(count);
+        stats.meanB = sumB / double(count);
+        stats.meanLum = sumLum / double(count);
+        stats.maxLum = maxLum;
+        stats.maxImpulseRatio = maxLum / std::max(stats.meanLum, 1e-4);
+    }
+    return stats;
+}
+
+void FindPeakCenter(const Rgba16fImage &litImg, const Rgba16fImage &baseImg,
+                    float &outCx, float &outCy)
+{
+    double bestDelta = -1e9;
+    outCx = float(litImg.width) * 0.5f;
+    outCy = float(litImg.height) * 0.5f;
+    for (uint32_t y = 115u; y < 235u; y += 2u)
+    {
+        for (uint32_t x = 220u; x < 420u; x += 2u)
+        {
+            const size_t idx = (size_t(y) * size_t(litImg.width) + size_t(x)) * 4u;
+            const float lr = litImg.rgba[idx + 0u];
+            const float lg = litImg.rgba[idx + 1u];
+            const float lb = litImg.rgba[idx + 2u];
+            const float br = baseImg.rgba[idx + 0u];
+            const float bg = baseImg.rgba[idx + 1u];
+            const float bb = baseImg.rgba[idx + 2u];
+            const double delta = (0.2126 * double(lr - br) + 0.7152 * double(lg - bg) + 0.0722 * double(lb - bb));
+            if (delta > bestDelta)
+            {
+                bestDelta = delta;
+                outCx = float(x) + 0.5f;
+                outCy = float(y) + 0.5f;
+            }
+        }
+    }
+}
+
+struct Scenario34PureLightState
+{
+    bool  explosionOn = false;
+    bool  explosionFade = false;
+    bool  muzzleOn = false;
+    bool  nailOn = false;
+    float nailY = 13.0f;
+    bool  burstNailsOn = false;
+    float burstNailBaseY = 9.0f;
+};
+
+bool UploadScenario34PureLights(QrInstance instance, const Scenario34PureLightState &st)
+{
+    if (st.explosionOn)
+    {
+        const float expPos[3] = { 320.0f, 19.3f, 2.4f };
+        const float dlCol[3] = { 10.0f, 10.0f, 10.0f };
+        const float spScale = st.explosionFade ? 0.5f : 1.0f;
+        const float spCol[3] = { 4.0f * spScale, 3.6f * spScale, 3.1f * spScale };
+        if (!UploadSpherical(instance, 34301ull, expPos, dlCol, 0.10f) ||
+            !UploadSpherical(instance, 34302ull, expPos, spCol, 0.10f))
+        {
+            return false;
+        }
+    }
+    if (st.nailOn)
+    {
+        const float nPos[3] = { 320.0f, st.nailY, 2.4f };
+        const float nCol[3] = { 0.10f, 0.10f, 0.10f };
+        if (!UploadSpherical(instance, 34305ull, nPos, nCol, 0.025f))
+        {
+            return false;
+        }
+    }
+    if (st.muzzleOn)
+    {
+        const float muzPos[3] = { 320.0f, 8.6f, 1.8f };
+        const float muzCol[3] = { 10.0f, 10.0f, 10.0f };
+        if (!UploadSpherical(instance, 34303ull, muzPos, muzCol, 0.10f))
+        {
+            return false;
+        }
+    }
+    if (st.burstNailsOn)
+    {
+        static constexpr float kNailCol[3] = { 0.10f, 0.10f, 0.10f };
+        for (uint32_t i = 0u; i < 4u; i++)
+        {
+            const float ny = std::min(st.burstNailBaseY + float(i) * 1.4f, 17.5f);
+            const float nPos[3] = { 320.0f, ny, 2.0f };
+            if (!UploadSpherical(instance, 34310ull + uint64_t(i), nPos, kNailCol, 0.025f))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CheckScenario34PureSkylightRadialRings(SmokeHarness &h,
+                                             QrDrawFrameIlluminationParams illum,
+                                             const char *label)
+{
+    const float eye12[3] = { 320.0f, 8.0f, 2.0f };
+    const float cyanSky[3] = { 0.0f, 0.66f, 1.0f };
+    h.SetSkyAppearance(cyanSky, 30.0f, 1.0f);
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.045f);
+
+    Scenario34PureLightState st = {};
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario34PureLights(h.Instance(), st);
+    };
+
+    Rgba16fImage baseImg, litImg, postImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(96u, eye12, &illum, kWidth, kHeight, false, upload, baseImg);
+    if (!ok)
+    {
+        return false;
+    }
+
+    // Subtest A: 36-frame (0.6 s) stationary rocket explosion at Y=19.3 (D=12 m, Cascade 1), then extinguish.
+    st.explosionOn = true;
+    st.explosionFade = false;
+    ok = h.RunFramesAndCapture(18u, eye12, &illum, kWidth, kHeight, false, upload, litImg);
+    st.explosionFade = true;
+    ok = ok && h.RunFramesAndCapture(18u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+    if (!ok)
+    {
+        return false;
+    }
+    float cx = 0.0f;
+    float cy = 0.0f;
+    FindPeakCenter(litImg, baseImg, cx, cy);
+    const RoiStats baseCenter = AnalyzeAnnulus(baseImg, cx, cy, 0.0f, 20.0f);
+    const RoiStats baseInner = AnalyzeAnnulus(baseImg, cx, cy, 26.0f, 62.0f);
+    const RoiStats baseOuter = AnalyzeAnnulus(baseImg, cx, cy, 66.0f, 115.0f);
+    const RoiStats baseCeil = AnalyzeRoi(baseImg, 250u, 75u, 390u, 115u);
+    const RoiStats baseWall = AnalyzeRoi(baseImg, 260u, 145u, 380u, 215u);
+
+    st.explosionOn = false;
+    st.explosionFade = false;
+    double minCenterR = 1e9;
+    double minInnerR = 1e9;
+    double minOuterR = 1e9;
+    double minCeilR = 1e9;
+    double minHaloRatio = 1e9;
+    double f6CenterR = 0.0;
+    double f6InnerR = 0.0;
+    static constexpr uint32_t kExpFrames[8] = { 1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u };
+    uint32_t curFrame = 0u;
+    for (uint32_t target : kExpFrames)
+    {
+        const uint32_t delta = target - curFrame;
+        curFrame = target;
+        ok = ok && h.RunFramesAndCapture(delta, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+        if (!ok)
+        {
+            break;
+        }
+        const RoiStats cRoi = AnalyzeAnnulus(postImg, cx, cy, 0.0f, 20.0f);
+        const RoiStats iRoi = AnalyzeAnnulus(postImg, cx, cy, 26.0f, 62.0f);
+        const RoiStats oRoi = AnalyzeAnnulus(postImg, cx, cy, 66.0f, 115.0f);
+        const RoiStats ceRoi = AnalyzeRoi(postImg, 250u, 75u, 390u, 115u);
+        const double cr = cRoi.meanLum / std::max(baseCenter.meanLum, 1e-4);
+        const double ir = iRoi.meanLum / std::max(baseInner.meanLum, 1e-4);
+        const double orr = oRoi.meanLum / std::max(baseOuter.meanLum, 1e-4);
+        const double cer = ceRoi.meanLum / std::max(baseCeil.meanLum, 1e-4);
+        minCenterR = std::min(minCenterR, cr);
+        minInnerR = std::min(minInnerR, ir);
+        minOuterR = std::min(minOuterR, orr);
+        minCeilR = std::min(minCeilR, cer);
+        minHaloRatio = std::min(minHaloRatio, ir / std::max(cr, 1e-4));
+        if (target == 6u)
+        {
+            f6CenterR = cr;
+            f6InnerR = ir;
+        }
+        ok = Require(cRoi.nonFiniteCount == 0u && iRoi.nonFiniteCount == 0u &&
+                         oRoi.nonFiniteCount == 0u && ceRoi.nonFiniteCount == 0u,
+                     "Scenario 34 radial rings finite");
+    }
+
+    // Subtest B: 12-frame flying nail (power = 0.10, r = 0.025) extinguishing on wall.
+    st.nailOn = true;
+    for (int f = 0; ok && f < 12; f++)
+    {
+        st.nailY = 13.0f + float(f) * (6.7f / 11.0f);
+        ok = h.RunFramesAndCapture(1u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+    }
+    st.nailOn = false;
+    double nailMinCenterR = 1e9;
+    double nailMinInnerR = 1e9;
+    double nailF4CenterR = 0.0;
+    static constexpr uint32_t kNailFrames[6] = { 1u, 2u, 3u, 4u, 6u, 8u };
+    curFrame = 0u;
+    for (uint32_t target : kNailFrames)
+    {
+        const uint32_t delta = target - curFrame;
+        curFrame = target;
+        ok = ok && h.RunFramesAndCapture(delta, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+        if (!ok)
+        {
+            break;
+        }
+        const double cr = AnalyzeAnnulus(postImg, cx, cy, 0.0f, 20.0f).meanLum / std::max(baseCenter.meanLum, 1e-4);
+        const double ir = AnalyzeAnnulus(postImg, cx, cy, 26.0f, 62.0f).meanLum / std::max(baseInner.meanLum, 1e-4);
+        nailMinCenterR = std::min(nailMinCenterR, cr);
+        nailMinInnerR = std::min(nailMinInnerR, ir);
+        if (target == 4u)
+        {
+            nailF4CenterR = cr;
+        }
+    }
+
+    // Subtest C: 10 Hz muzzle-flash + flying nails burst (4 pulses, 2 on / 4 off).
+    double burstPeakR = 0.0;
+    double burstPeakImp = 0.0;
+    for (int p = 0; ok && p < 4; p++)
+    {
+        st.muzzleOn = true;
+        st.burstNailsOn = true;
+        st.burstNailBaseY = 9.0f + float(p) * 1.2f;
+        ok = h.RunFramesAndCapture(2u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+        if (ok)
+        {
+            const RoiStats w = AnalyzeRoi(postImg, 260u, 145u, 380u, 215u);
+            burstPeakR = std::max(burstPeakR, w.meanLum / std::max(baseWall.meanLum, 1e-4));
+            burstPeakImp = std::max(burstPeakImp, w.maxImpulseRatio);
+        }
+        st.muzzleOn = false;
+        st.burstNailsOn = false;
+        ok = ok && h.RunFramesAndCapture(4u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+    }
+    ok = ok && h.RunFramesAndCapture(6u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+    const double burstPostR = AnalyzeRoi(postImg, 260u, 145u, 380u, 215u).meanLum / std::max(baseWall.meanLum, 1e-4);
+
+    std::printf("Scenario 34 [radial-%s] center=(%.1f,%.1f) base(C=%.4f I=%.4f O=%.4f Ceil=%.4f W=%.4f): "
+                "expMin(C=%.2fx I=%.2fx O=%.2fx Ceil=%.2fx halo=%.2fx f6C=%.2fx f6I=%.2fx) "
+                "nail(minC=%.2fx minI=%.2fx f4C=%.2fx) "
+                "burst(peak=%.2fx imp=%.2f post=%.2fx)\n",
+                label, double(cx), double(cy),
+                baseCenter.meanLum, baseInner.meanLum, baseOuter.meanLum, baseCeil.meanLum, baseWall.meanLum,
+                minCenterR, minInnerR, minOuterR, minCeilR, minHaloRatio, f6CenterR, f6InnerR,
+                nailMinCenterR, nailMinInnerR, nailF4CenterR,
+                burstPeakR, burstPeakImp, burstPostR);
+
+    const std::string pfx = std::string("Scenario 34 radial-") + label;
+    return ok &&
+           Require(baseCenter.meanLum > 0.01 && baseInner.meanLum > 0.01 && baseCeil.meanLum > 0.01,
+                   (pfx + " skylight-only baseline lit").c_str()) &&
+           Require(minCenterR >= 0.90 && minInnerR >= 0.90 && minOuterR >= 0.90 && minCeilR >= 0.90,
+                   (pfx + " rocket explosion rings stay >= 0.90x baseline").c_str()) &&
+           Require(minHaloRatio >= 0.88,
+                   (pfx + " rocket explosion leaves no concentric dark bullseye halo").c_str()) &&
+           Require(f6CenterR <= 1.20 && f6InnerR <= 1.15,
+                   (pfx + " rocket explosion glow clears by frame 6").c_str()) &&
+           Require(nailMinCenterR >= 0.92 && nailMinInnerR >= 0.92 && nailF4CenterR <= 1.15,
+                   (pfx + " flying nail extinction leaves no dark ring and clears by frame 4").c_str()) &&
+           Require(burstPeakR <= 1.35 && burstPeakImp < 2.1,
+                   (pfx + " 10Hz muzzle+nail burst does not flare distant wall").c_str()) &&
+           Require(burstPostR >= 0.92 && burstPostR <= 1.12,
+                   (pfx + " distant wall recovers cleanly after burst").c_str());
+}
+
 bool RunScenario34SkylightExplosionNailAndMuzzleBurst(SmokeHarness &h)
 {
     const float eye[3] = { 320.0f, 0.0f, 2.0f };
@@ -8669,7 +8980,9 @@ bool RunScenario34SkylightExplosionNailAndMuzzleBurst(SmokeHarness &h)
                     CheckScenario34ExplosionAndNail(h, illumTex, eye, "tex") &&
                     CheckScenario34ExplosionAndNail(h, illumGrey, eye, "grey") &&
                     CheckScenario34MuzzleBurst(h, illumTex, eye, "tex") &&
-                    CheckScenario34MuzzleBurst(h, illumGrey, eye, "grey");
+                    CheckScenario34MuzzleBurst(h, illumGrey, eye, "grey") &&
+                    CheckScenario34PureSkylightRadialRings(h, illumTex, "tex") &&
+                    CheckScenario34PureSkylightRadialRings(h, illumGrey, "grey");
 
     h.SetForceAntiFirefly(false);
     h.SetAdaptedLuminance(0.25f);

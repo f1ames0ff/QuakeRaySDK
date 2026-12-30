@@ -224,7 +224,7 @@ void main(
         const bool probeStale = q2LightVolumeIsProbeHistoryStale(inv.probePosition, inv.cellSize * 1.5);
         const bool isLightDirty = q2LightVolumeIsLightDirty(inv.probePosition, inv.cellSize * 1.5);
         const bool isGeomDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
-        const float baseAlpha = probeStale ? 0.65 : (isLightDirty ? 0.35 : (isGeomDirty ? 0.16 : 0.08));
+        const float baseAlpha = probeStale ? 1.0 : (isLightDirty ? 0.35 : (isGeomDirty ? 0.16 : 0.08));
         s_probeHasValidHistory = hasHistory;
         s_probeBlendAlpha = hasHistory
             ? saturate(max(baseAlpha, inv.convergeAlpha))
@@ -264,9 +264,12 @@ void main(
             const float trimmedDenom = float(max(int(validRays) - 2, 1));
             const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
             const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
-            const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
+            const float consensusLum = max(trimmedMean * 2.0, secondMaxRayLum * lerp(1.0, 0.65, af));
             const float baseCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
-            const float cap = max(baseCap, globalUniform.sunBounce.z);
+            const float sunOutlierFloor = (globalUniform.directionalLightExists != 0u)
+                ? globalUniform.sunBounce.z
+                : 0.0;
+            const float cap = max(baseCap, sunOutlierFloor);
             if (maxRayLum > cap)
             {
                 outlierCap = cap;

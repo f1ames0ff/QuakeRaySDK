@@ -518,7 +518,7 @@ void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const
                     samples = min(baseSamples + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
                     float3 clampedSample = cleanRad;
                     float blend = 1.0 / float(samples);
-                    if (prevSamples >= 2u)
+                    if (prevSamples >= 2u && !allowFastReset)
                     {
                         const float maxAllowed = max(prevLum, 0.5) * 6.0;
                         if (sampleLum > maxAllowed)
@@ -538,10 +538,23 @@ void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const
                             samples = max(prevSamples / 2u, 2u);
                             blend = max(1.0 / float(samples), 0.25);
                         }
+                        else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
+                        {
+                            if (prevSamples >= 2u)
+                            {
+                                const float fastMaxAllowed = max(prevLum, 1.5) * 8.0;
+                                if (sampleLum > fastMaxAllowed)
+                                {
+                                    clampedSample *= fastMaxAllowed / sampleLum;
+                                }
+                            }
+                            samples = 2u;
+                            blend = 0.75;
+                        }
                         else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
                         {
-                            samples = max(prevSamples / 2u, 4u);
-                            blend = min(max(1.0 / float(samples), 0.18), 0.25);
+                            samples = max(prevSamples / 2u, 2u);
+                            blend = 1.0 / float(samples);
                         }
                     }
                     value = lerp(prevRad, clampedSample, blend);

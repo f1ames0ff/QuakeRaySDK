@@ -732,10 +732,43 @@ void TestDirtyLightPolicyFlashesAndWeight()
           double(wCore), double(wMid), double(wOut));
 }
 
+void TestDirtyLightExtinctionAndRocketFlux()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
+    // Weak flying nail (power = 0.10): silent during spawn and flight, localized mode-0 flush on extinction.
+    const DirtyLightDecision nailOnset = ClassifyDirtyLightChange(0.10f, 0.10f, false, false, false);
+    const DirtyLightDecision nailMove = ClassifyDirtyLightChange(0.10f, 0.0f, true, false, false);
+    const DirtyLightDecision nailExt = ClassifyDirtyLightChange(0.10f, 0.10f, false, true, true);
+    const float nailExtent = ComputeDirtyLightHalfExtent(10.0f, 0.10f, true);
+    CHECK(!nailOnset.emit, "weak nail onset emits no dirty AABB");
+    CHECK(!nailMove.emit, "weak nail movement emits no dirty AABB");
+    CHECK(nailExt.emit && nailExt.screenStaleFrames == 0u &&
+              nailExt.probeStaleFrames == 0u && nailExt.ttlFrames == 4u,
+          "weak nail extinction emits localized mode-0 dirty AABB");
+    CHECK(nailExtent < 1.0f,
+          "weak nail extinction half-extent stays compact (r=%.2f)", double(nailExtent));
+
+    // Rocket explosion dlight (power = 10.0, reach = 64.0): onset stays mode-0, extinction gets full mode-2 flush.
+    const DirtyLightDecision rocketOnset = ClassifyDirtyLightChange(10.0f, 10.0f, false, false, false);
+    const DirtyLightDecision rocketExt = ClassifyDirtyLightChange(10.0f, 10.0f, false, true, true);
+    const float rocketExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, true);
+    CHECK(rocketOnset.emit && rocketOnset.screenStaleFrames == 0u && rocketOnset.probeStaleFrames == 0u,
+          "rocket dlight onset stays mode-0 without screen-stale flush");
+    CHECK(rocketExt.emit && rocketExt.screenStaleFrames == 2u &&
+              rocketExt.probeStaleFrames == 8u && rocketExt.ttlFrames == 8u,
+          "rocket dlight extinction emits full mode-2 screen-stale flush");
+    CHECK(rocketExtent >= 8.5f,
+          "rocket dlight extinction keeps full half-extent (r=%.2f)", double(rocketExtent));
+}
+
 void TestDirtyLightPolicy()
 {
     TestDirtyLightPolicyTiers();
     TestDirtyLightPolicyFlashesAndWeight();
+    TestDirtyLightExtinctionAndRocketFlux();
 }
 
 void VerifyFlatUidTableLookups(const qray::FlatUidTable<4096u> &table, uint32_t gen, uint32_t count)

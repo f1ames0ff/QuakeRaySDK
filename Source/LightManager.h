@@ -500,6 +500,7 @@ private:
     robin_hood::unordered_flat_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;
+    std::vector<LightGridSource> currentDirtyGridSources;
     std::vector<LightGridSource> prevFinalizedGridSources;
     static constexpr uint32_t kPrevGridSourceTableCapacity = 8192u;
     FlatUidTable<kPrevGridSourceTableCapacity> prevGridSourceTable;
@@ -520,6 +521,7 @@ private:
         uint32_t ttlFrames;
         uint32_t screenStaleFrames;
         uint32_t probeStaleFrames;
+        uint32_t postScreenStaleRestoreFrames = 0u;
         uint32_t lastFrameId = 0u;
         float    sameFrameDeltaPower = 0.0f;
     };

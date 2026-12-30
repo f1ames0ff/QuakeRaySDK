@@ -2115,6 +2115,7 @@ void qray::LightManager::ResetLightGridState()
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
     finalizedGridSources.clear();
+    currentDirtyGridSources.clear();
     prevFinalizedGridSources.clear();
     prevGridSourceTable.ResetForNextGeneration();
     prevGridSourceMatched.clear();
@@ -3292,6 +3293,7 @@ uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridB
 
     uint32_t emittedCount = 0u;
     finalizedGridSources.reserve(ctx.candidateCount);
+    currentDirtyGridSources.reserve(ctx.candidateCount);
     for (uint32_t i = 0; i < ctx.candidateCount; i++)
     {
         LightGridSource source = nativeGridSources[i];
@@ -3299,6 +3301,7 @@ uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridB
             i < nativeGridAutoPlanarReach.size() && nativeGridAutoPlanarReach[i] != 0u;
         const uint32_t lightIndex = ResolveLightUid(ctx.frameIndex, source.uid, resolveCache.data(), gen);
         ApplyPlanarAutoReachAndSyncDtal(source, autoPlanarReach, lightIndex, pEncodedLights, reachCfg);
+        currentDirtyGridSources.push_back(source);
         uint32_t *pMaskOut = ctx.pDstChunkMasks + size_t(emittedCount) * kVisibilityChunkMaskWords;
         const bool hasLightEntry = lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr;
         if (ctx.chunkCullActive)
@@ -3397,13 +3400,14 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
 
     if (lastGridEnabled)
     {
-        std::swap(prevFinalizedGridSources, finalizedGridSources);
+        std::swap(prevFinalizedGridSources, currentDirtyGridSources);
     }
     else
     {
         prevFinalizedGridSources.clear();
     }
     finalizedGridSources.clear();
+    currentDirtyGridSources.clear();
     lastCulledGridLightCount = 0u;
 
     const uint32_t candidateCount = enabled
@@ -3449,6 +3453,7 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
 void qray::LightManager::ClearDirtyLightAabbs()
 {
     activeDirtyLightAabbs.clear();
+    currentDirtyGridSources.clear();
     prevFinalizedGridSources.clear();
     prevFinalizedGridSourcesValid = false;
     peakGridSources.clear();
@@ -3520,6 +3525,10 @@ void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const flo
         entry.screenStaleFrames = std::max(entry.screenStaleFrames, dec.screenStaleFrames);
         entry.probeStaleFrames = std::max(entry.probeStaleFrames, dec.probeStaleFrames);
         entry.ttlFrames = std::max(entry.ttlFrames, dec.ttlFrames);
+        if (dec.screenStaleFrames > 0u)
+        {
+            entry.postScreenStaleRestoreFrames = 0u;
+        }
         if (entry.lastFrameId == frameId)
         {
             entry.sameFrameDeltaPower += dropDelta;
@@ -3530,6 +3539,10 @@ void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const flo
                 entry.screenStaleFrames = std::max(entry.screenStaleFrames, promoted.screenStaleFrames);
                 entry.probeStaleFrames = std::max(entry.probeStaleFrames, promoted.probeStaleFrames);
                 entry.ttlFrames = std::max(entry.ttlFrames, promoted.ttlFrames);
+                if (promoted.screenStaleFrames > 0u)
+                {
+                    entry.postScreenStaleRestoreFrames = 0u;
+                }
             }
         }
         else
@@ -3591,7 +3604,12 @@ void qray::LightManager::AgeDirtyLightAabbs(uint32_t frameId)
         }
         if (screenStaleEnded)
         {
+            entry.postScreenStaleRestoreFrames = 2u;
+        }
+        if (entry.postScreenStaleRestoreFrames > 0u)
+        {
             entry.max[3] = std::bit_cast<float>(frameId + 1u);
+            entry.postScreenStaleRestoreFrames--;
         }
         if (entry.probeStaleFrames > 0u)
         {
@@ -3659,6 +3677,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
 
     if (!lastGridEnabled)
     {
+        currentDirtyGridSources.clear();
         prevFinalizedGridSources.clear();
         prevFinalizedGridSourcesValid = false;
         peakGridSources.clear();
@@ -3669,7 +3688,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
     {
         prevFinalizedGridSourcesValid = true;
         peakGridSources.clear();
-        for (const LightGridSource &cur : finalizedGridSources)
+        for (const LightGridSource &cur : currentDirtyGridSources)
         {
             peakGridSources[cur.uid] = { cur.power, cur.reach, cur.power };
         }
@@ -3688,7 +3707,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         }
     }
 
-    for (const LightGridSource &cur : finalizedGridSources)
+    for (const LightGridSource &cur : currentDirtyGridSources)
     {
         uint32_t prevIdx = 0u;
         if (!prevGridSourceTable.Find(cur.uid, &prevIdx))
@@ -3723,7 +3742,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
             (peakIt != peakGridSources.end()) ? peakIt->second.lifetimePeakPower : prev.power;
         const float deltaPower = std::max(prev.power, peakPower);
         const float effectivePower = std::max(deltaPower, lifetimePeakPower);
-        const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, deltaPower, false, true);
+        const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, deltaPower, false, true, true);
         if (dec.emit)
         {
             const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power, true),

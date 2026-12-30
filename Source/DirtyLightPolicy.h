@@ -28,6 +28,7 @@ namespace qray
 {
 
 constexpr float kDirtyLightMinPower = 0.25f;
+constexpr float kDirtyLightExtinctionMinPower = 0.08f;
 constexpr float kDirtyLightMinDeltaPower = 0.20f;
 constexpr float kDirtyLightProbeFlushPower = 0.50f;
 constexpr float kDirtyLightScreenStalePower = 6.0f;
@@ -48,7 +49,9 @@ struct DirtyLightDecision
 inline float ComputeDirtyLightHalfExtent(float reach, float power, bool isExtinction = false)
 {
     const float maxExtent = isExtinction ? 16.0f : 12.0f;
-    const float powerScale = isExtinction ? 8.0f : 3.5f;
+    const float powerScale = (isExtinction && power >= kDirtyLightMinPower)
+        ? 24.0f
+        : (isExtinction ? 8.0f : 3.5f);
     const float reachBound = std::clamp(std::isfinite(reach) ? reach : 4.0f, 1.5f, maxExtent);
     const float powerBound = std::clamp(std::sqrt(std::max(power, 0.0f) * powerScale), 0.75f, maxExtent);
     return std::min(reachBound, powerBound);
@@ -56,9 +59,16 @@ inline float ComputeDirtyLightHalfExtent(float reach, float power, bool isExtinc
 
 // Classifies a light-grid change into suppress / geometry-only / probe-flush / screen-stale tiers.
 inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower,
-                                                   bool movedOnly, bool isPowerDrop = true)
+                                                   bool movedOnly, bool isPowerDrop = true,
+                                                   bool isExtinction = false)
 {
-    if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < kDirtyLightMinPower)
+    const float minPower = (!movedOnly && isPowerDrop && isExtinction)
+        ? kDirtyLightExtinctionMinPower
+        : kDirtyLightMinPower;
+    const float minDelta = (!movedOnly && isPowerDrop && isExtinction)
+        ? kDirtyLightExtinctionMinPower
+        : kDirtyLightMinDeltaPower;
+    if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < minPower)
     {
         return {};
     }
@@ -70,7 +80,7 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
         }
         return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
     }
-    if (deltaPower < kDirtyLightMinDeltaPower)
+    if (deltaPower < minDelta)
     {
         return {};
     }

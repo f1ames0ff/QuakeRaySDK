@@ -1827,7 +1827,9 @@ static void FillSunBounceCeilingAndGiGuiding(ShGlobalUniform *gu, const LightMan
     gu->sunBounce[2] = 0.0f;
     gu->sunBounce[3] = 0.0f;
 
-    if (gu->lightVolumeParams[0] > 0.0f && gu->finalGatherParams[0] != 0u)
+    if (gu->directionalLightExists != 0u &&
+        gu->lightVolumeParams[0] > 0.0f &&
+        gu->finalGatherParams[0] != 0u)
     {
         gu->sunBounce[3] = (gu->indirSecondBounce != 0u) ? 0.50f : 0.25f;
     }

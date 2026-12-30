@@ -359,7 +359,7 @@ void fgSampleGuidedHemisphere(const float3 surfPos, const float3 surfNormal,
     }
 
     float dirtyMode = 0.0;
-    const float dirtyW = q2LightVolumePointDirtyWeight(surfPos, 0.15, 0.50, dirtyMode);
+    const float dirtyW = q2LightVolumePointDirtyWeight(surfPos, 1.0, 1.5, dirtyMode);
     if (dirtyW >= 0.98)
     {
         return;
