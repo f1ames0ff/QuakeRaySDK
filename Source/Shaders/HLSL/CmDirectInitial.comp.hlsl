@@ -60,7 +60,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const int gridCell = q2GetLightGridCell(surf.position);
+    const int gridCell =
+        q2GetLightGridCellForPixel(surf.position, surf.normalGeom, pix, globalUniform.frameId);
     if (q2RestirShouldUseAdaptiveNee(gridCell, surf.cluster))
     {
         q2RestirStoreIntermediate(
@@ -143,7 +144,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const bool isSun = q2RestirIsSun(canonicalLight);
         float memberPdf;
         const LightSample light = q2DirectLightSample(
-            canonicalLight, canonSeed16, surf, seed, memberPdf);
+            canonicalLight, canonSeed16, surf, params.allowBackFace, seed, memberPdf);
 
         if (getLuminance(light.color) > 0.0 && q2DirectLightFacing(surf, light, isSun))
         {
@@ -207,6 +208,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     if (canonWasVisibleInRes &&
+        !q2DirectUsesSampleSeed(canonicalLight) &&
         q2RestirIsUsable(reservoir) &&
         q2RestirLightId(reservoir.lightIndex) == canonicalLight)
     {

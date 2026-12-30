@@ -53,7 +53,7 @@ float q2DirectAreaSpecularSolidAngle(const uint lightIndex, const bool isSun,
 // their direct specular analytically in shadeMirrorDirectSpecular; non-mirror surfaces evaluate
 // analytic Representative-Point GGX / LTC specular (zero extra shadow rays).
 void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface surf,
-                            const uint lightIndex, const bool isSun,
+                            const uint lightIndex, const bool isSun, const bool allowBackFace,
                             const uint effectiveSeed, const uint sampleOrd,
                             const float lightPdf, const LightSample light,
                             const float3 vis, const float contactDist,
@@ -80,14 +80,50 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
     if (hasVis)
     {
         analyticOk = q2EvalDirectAnalyticSpecular(
-            surf, lightIndex, isSun, effectiveSeed, sampleOrd,
+            surf, lightIndex, isSun, allowBackFace, effectiveSeed, sampleOrd,
             lightPdf, oneOverPdf, s, specDist);
     }
 
     if (analyticOk)
     {
         shadeDiffuse(surf, light, oneOverPdf, d);
-        q2SoftClampAreaSpecular(surf, d, areaSpecSolidAngle, s);
+        float3 dClampRef = d;
+        if (!isSun && lightIndex < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+        {
+            const ShLightEncoded enc = lightSources[lightIndex];
+            if ((enc.lightType == LIGHT_TYPE_TEXTURED_AREA || enc.lightType == LIGHT_TYPE_DTAL_GROUP) &&
+                asuint(enc.data_0.w) != 0u)
+            {
+                const float proj = (enc.lightType == LIGHT_TYPE_TEXTURED_AREA)
+                    ? enc.projector
+                    : enc.data_2.w;
+                const float meanEm = (enc.lightType == LIGHT_TYPE_TEXTURED_AREA)
+                    ? max(enc.data_1.w, 0.0)
+                    : max(enc.data_1.x, 0.0);
+                if (proj <= 0.5 && meanEm > 1e-5)
+                {
+                    const float3 emitN = safeNormalize(enc.data_7.xyz);
+                    const float cosNL = max(dot(emitN, safeNormalize(surf.position - light.position)), 0.0);
+                    float spotRef = (enc.coneCosOuter > 0.0)
+                        ? getSpotFactor(cosNL, enc.coneCosInner, enc.coneCosOuter)
+                        : sqrt(cosNL);
+                    if (enc.lightType == LIGHT_TYPE_DTAL_GROUP && enc.coneCosOuter <= 0.0)
+                    {
+                        spotRef = max(spotRef, 0.25);
+                    }
+                    if (spotRef > 0.0)
+                    {
+                        LightSample meanSample = light;
+                        const float sdrGain = isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0;
+                        meanSample.color = enc.color * (meanEm * spotRef * sdrGain);
+                        float3 dMean = (float3)0.0;
+                        shadeDiffuse(surf, meanSample, oneOverPdf, dMean);
+                        dClampRef = max(d, dMean);
+                    }
+                }
+            }
+        }
+        q2SoftClampAreaSpecular(surf, dClampRef, areaSpecSolidAngle, s);
     }
     else
     {
@@ -411,7 +447,8 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
 
         float memberPdf = 1.0;
         LightSample light = sampleLightDirectRis(
-            lightSources[lightIndex], surf.position, seed, (uint)s, memberPdf);
+            lightSources[lightIndex], surf.position, surf.normal, surf.normalGeom,
+            true, allowBackFace, seed, (uint)s, memberPdf);
 
         if (!(getLuminance(light.color) > 0.0))
         {
@@ -428,7 +465,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
         const float lightDist = length(light.position - surf.position);
         const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
         const float areaSpecDw = q2DirectAreaSpecularSolidAngle(lightIndex, false, light.dw, memberPdf);
-        accumulateDirectSample(acc, pix, surf, lightIndex, false, seed, (uint)s, lightPdf,
+        accumulateDirectSample(acc, pix, surf, lightIndex, false, allowBackFace, seed, (uint)s, lightPdf,
                                light, vis, lightDist, oneOverPdf,
                                min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST), isMirrorSurface, areaSpecDw);
         if (!lightTraced && directSssFeatureActive())
@@ -459,7 +496,7 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
                 acc.shadowRayCount++;
             }
 
-            accumulateDirectSample(acc, pix, surf, uint(LIGHT_INDEX_NONE), true, seed, 0u, 1.0,
+            accumulateDirectSample(acc, pix, surf, uint(LIGHT_INDEX_NONE), true, false, seed, 0u, 1.0,
                                    sunLight, sunVis, globalUniform.rayLength, 1.0,
                                    Q2_MAX_VIEW_DIR_HIT_DIST, isMirrorSurface, 0.0);
             if (!sunTraced && directSssFeatureActive())
@@ -535,7 +572,8 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
     if (reservoirWeight > 0.0)
     {
         const uint canonSeed16 = q2RestirDeriveSeed16(seed);
-        if (canonWasVisibleInRes && q2RestirLightId(chosen.lightIndex) == canonicalLight)
+        if (canonWasVisibleInRes && !q2DirectUsesSampleSeed(canonicalLight) &&
+            q2RestirLightId(chosen.lightIndex) == canonicalLight)
         {
             chosen.lightIndex = q2RestirPackLightSample(canonicalLight, canonSeed16);
         }
@@ -546,7 +584,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
         const bool isSun = q2RestirIsSun(lightIndex);
         float memberPdf;
         const LightSample light = q2DirectLightSample(
-            lightIndex, winnerSeed16, surf, seed, memberPdf);
+            lightIndex, winnerSeed16, surf, params.allowBackFace, seed, memberPdf);
 
         if (getLuminance(light.color) > 0.0)
         {
@@ -587,7 +625,7 @@ void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, c
             const float lightDist = length(light.position - surf.position);
             const float areaSpecDw = q2DirectAreaSpecularSolidAngle(lightIndex, isSun, light.dw, memberPdf);
             const uint effectiveSeed = q2DirectEffectiveSeed(lightIndex, winnerSeed16, seed);
-            accumulateDirectSample(acc, pix, surf, lightIndex, isSun, effectiveSeed, 0u, lightPdf,
+            accumulateDirectSample(acc, pix, surf, lightIndex, isSun, params.allowBackFace, effectiveSeed, 0u, lightPdf,
                                    light, vis,
                                    isSun ? globalUniform.rayLength : lightDist, oneOverPdf,
                                    isSun ? Q2_MAX_VIEW_DIR_HIT_DIST : min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST),
@@ -654,8 +692,10 @@ uint q2DirectShadePixel(const int2 pix)
         ? getRandomSeed(pix, globalUniform.frameId)
         : framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
 
+    const float3 gridNormalGeom = surf.normalGeom;
     const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
-    const int  gridCell = q2GetLightGridCell(surf.position);
+    const int  gridCell =
+        q2GetLightGridCellForPixel(surf.position, gridNormalGeom, pix, globalUniform.frameId);
     const float4 sssData = directSssFeatureActive()
         ? framebufQ2Subsurface_Sampled.Load(int3(pix, 0))
         : (float4)0.0;

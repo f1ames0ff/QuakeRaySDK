@@ -20492,8 +20492,8 @@ EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, 
     EditorEmissiveLight entry = {};
     entry.info.uniqueID = uniqueID;
     entry.info.color = { colorR, colorR * 0.5f, colorR * 0.25f };
-    entry.info.A = { 20.0f, 0.0f, 0.0f };
-    entry.info.B = { 0.0f, 20.0f, 0.0f };
+    entry.info.A = { 8.0f, 0.0f, 0.0f };
+    entry.info.B = { 0.0f, 8.0f, 0.0f };
     entry.info.C = { cxUnits, cyUnits, 40.0f };
     entry.info.normal = { 0.0f, 0.0f, 1.0f };
     entry.info.numVerts = 4;
@@ -20501,10 +20501,11 @@ EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, 
     entry.info.uvVerts[1] = { 1.0f, 0.0f };
     entry.info.uvVerts[2] = { 1.0f, 1.0f };
     entry.info.uvVerts[3] = { 0.0f, 1.0f };
-    entry.info.area = 400.0f;
+    entry.info.area = 64.0f;
     entry.info.meanEmiss = meanEmiss;
     entry.info.material = QR_NO_MATERIAL;
     entry.info.projector = projector;
+    entry.cluster = 1u;
     return entry;
 }
 
@@ -20515,8 +20516,8 @@ std::vector<EditorEmissiveLight> MakePreparedBatchGroupingTestLights(uint64_t ex
     {
         const int gridCol = i % 4;
         const int gridRow = i / 4;
-        const float cx = static_cast<float>(gridCol) * 16.0f;
-        const float cy = static_cast<float>(gridRow) * 16.0f;
+        const float cx = static_cast<float>(gridCol) * 8.0f;
+        const float cy = static_cast<float>(gridRow) * 8.0f;
         // Alternate (color, meanEmiss) pairs that share identical effective radiance (4.0).
         const float meanEmiss = (i % 2 == 0) ? 0.5f : 1.0f;
         const float colorR = 4.0f / meanEmiss;
@@ -20540,8 +20541,8 @@ bool VerifyPreparedBatchGroupMetadata(const EditorPreparedEmissiveBatch &batch,
 
     const QrDtalGroupUploadInfo &grp = batch.groups[0];
     return Check(grp.memberCount == 12u && grp.uniqueID == expectedMinId &&
-                     Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 3.5f,
-                 "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=3.5m");
+                     Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 0.65f,
+                 "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=0.65m");
 }
 
 bool VerifyPreparedBatchAliasProbabilities(const EditorPreparedEmissiveBatch &batch)
@@ -20610,6 +20611,91 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
     return VerifyPreparedBatchGroupMetadata(batch, expectedMinId) &&
            VerifyPreparedBatchAliasProbabilities(batch) &&
            VerifyPreparedBatchRuntimeUploadCaching(lights);
+}
+
+bool CheckStrictSplitBatch(const std::vector<EditorEmissiveLight> &lights, size_t expectedSingletons,
+                           const char *msg)
+{
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, lights, 64, batch);
+    return Check(batch.groups.empty() && batch.members.empty() &&
+                     batch.singletons.size() == expectedSingletons,
+                 msg);
+}
+
+bool TestBuildPreparedEditorEmissiveBatchStrictFixtureRules()
+{
+    const uint64_t id0 = kEditorFirstEmissiveLightUniqueID + 500u;
+
+    // 1. Misaligned normals with angleOuter == 0 must stay separate singletons.
+    EditorEmissiveLight nUp = MakeUnitQuadEmissiveLight(id0 + 0u, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    EditorEmissiveLight nSide = MakeUnitQuadEmissiveLight(id0 + 1u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    nSide.info.normal = { 1.0f, 0.0f, 0.0f };
+    EditorEmissiveLight nDown = MakeUnitQuadEmissiveLight(id0 + 2u, 0.0f, 8.0f, 4.0f, 1.0f, 0.0f);
+    nDown.info.normal = { 0.0f, 0.0f, -1.0f };
+    if (!CheckStrictSplitBatch({ nUp, nSide, nDown }, 3u,
+                               "misaligned normals with angleOuter==0 must not group"))
+    {
+        return false;
+    }
+
+    // 2. Parallel normals on offset planes (> 0.02 m) must not group.
+    EditorEmissiveLight pOff = MakeUnitQuadEmissiveLight(id0 + 3u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    pOff.info.C.data[2] = 46.0f; // 6 u = 0.15 m offset
+    if (!CheckStrictSplitBatch({ nUp, pOff }, 2u,
+                               "parallel polygons on offset planes must not group"))
+    {
+        return false;
+    }
+
+    // 3. Coplanar disjoint fixtures with 0.25 m gap (> 0.025 m) must not group.
+    EditorEmissiveLight pGap = MakeUnitQuadEmissiveLight(id0 + 4u, 18.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    if (!CheckStrictSplitBatch({ nUp, pGap }, 2u,
+                               "coplanar polygons separated by >2.5cm gap must not group"))
+    {
+        return false;
+    }
+
+    // 4. Touching coplanar polygons in different PVS clusters must not group.
+    EditorEmissiveLight cA = MakeUnitQuadEmissiveLight(id0 + 5u, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    EditorEmissiveLight cB = MakeUnitQuadEmissiveLight(id0 + 6u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    cA.cluster = 2u;
+    cB.cluster = 3u;
+    if (!CheckStrictSplitBatch({ cA, cB }, 2u,
+                               "touching coplanar polygons in different clusters must not group"))
+    {
+        return false;
+    }
+
+    // 5. Long coplanar touching strip (20 x 0.2 m = 4.0 m) must split into compact groups <= 0.65 m.
+    std::vector<EditorEmissiveLight> strip;
+    strip.reserve(20);
+    for (int i = 0; i < 20; i++)
+    {
+        strip.push_back(MakeUnitQuadEmissiveLight(id0 + 100u + uint64_t(i),
+                                                  float(i) * 8.0f, 0.0f, 4.0f, 1.0f, 0.0f));
+    }
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, strip, 64, batch);
+    if (!Check(batch.groups.size() >= 2u &&
+                   batch.members.size() + batch.singletons.size() == strip.size(),
+               "long coplanar strip must split into multiple compact groups preserving count"))
+    {
+        return false;
+    }
+    for (const QrDtalGroupUploadInfo &grp : batch.groups)
+    {
+        if (!Check(grp.boundsRadius <= 0.65f + 1e-3f,
+                   "every split DTAL group must respect boundsRadius <= 0.65 m"))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool TestEditorSurfaceHasAnimatedTcMods()
@@ -21289,6 +21375,7 @@ constexpr TestFn kTests[] = {
     TestFinalizeEditorGlowUniformity,
     TestUniformGlowUnbindingAndEnergyPreservation,
     TestBuildPreparedEditorEmissiveBatchGroupingAndAlias,
+    TestBuildPreparedEditorEmissiveBatchStrictFixtureRules,
     TestEditorSurfaceHasAnimatedTcMods,
     TestSurfaceGenerateAsAndDlightRadiusYaml,
     TestSurfaceDlightCentroidClustering,

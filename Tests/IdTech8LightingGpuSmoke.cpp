@@ -7934,6 +7934,927 @@ bool RunScenario32LightGridCellBoundaryContinuity(SmokeHarness &h)
                    "Scenario 32 zero Vulkan/NVRHI validation errors");
 }
 
+struct Scenario33Poly
+{
+    float p0[3];
+    float p1[3];
+    float p3[3];
+    float n[3];
+};
+
+const std::array<Scenario33Poly, 8> &Scenario33Polys()
+{
+    static constexpr std::array<Scenario33Poly, 8> kPolys = { {
+        { { -2.0f, 4.0f, 1.0f }, { -2.0f, 4.6f, 1.0f }, { -2.0f, 4.0f, 1.6f }, { 1.0f, 0.0f, 0.0f } },
+        { { 2.0f, 4.6f, 1.0f }, { 2.0f, 4.0f, 1.0f }, { 2.0f, 4.6f, 1.6f }, { -1.0f, 0.0f, 0.0f } },
+        { { -1.5f, -1.8f, 3.9f }, { -0.9f, -1.8f, 3.9f }, { -1.5f, -1.2f, 3.9f }, { 0.0f, 0.0f, -1.0f } },
+        { { 0.9f, 3.8f, 3.9f }, { 1.5f, 3.8f, 3.9f }, { 0.9f, 4.4f, 3.9f }, { 0.0f, 0.0f, -1.0f } },
+        { { -2.6f, 1.0f, 1.2f }, { -2.6f, 1.6f, 1.2f }, { -2.6f, 1.0f, 1.8f }, { 1.0f, 0.0f, 0.0f } },
+        { { 2.6f, 1.6f, 1.2f }, { 2.6f, 1.0f, 1.2f }, { 2.6f, 1.6f, 1.8f }, { -1.0f, 0.0f, 0.0f } },
+        { { -0.3f, 4.2f, 2.2f }, { 0.3f, 4.2f, 2.2f }, { -0.3f, 4.2f, 2.8f }, { 0.0f, 1.0f, 0.0f } },
+        { { -0.3f, 5.2f, 2.4f }, { 0.3f, 5.2f, 2.4f }, { -0.3f, 5.2f, 3.0f }, { 0.0f, -1.0f, 0.0f } },
+    } };
+    return kPolys;
+}
+
+void ComputeScenario33GroupBounds(const std::array<Scenario33Poly, 8> &polys,
+                                  const std::array<QrDtalMemberUpload, 8> &members,
+                                  QrDtalGroupUploadInfo &g)
+{
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    double nx = 0.0, ny = 0.0, nz = 0.0;
+    float bmin[3] = { 1e30f, 1e30f, 1e30f };
+    float bmax[3] = { -1e30f, -1e30f, -1e30f };
+    g.area = 0.0f;
+    for (size_t i = 0u; i < polys.size(); i++)
+    {
+        const QrDtalMemberUpload &m = members[i];
+        g.area += m.area;
+        const float px = m.C.data[0] + 0.5f * (m.A.data[0] + m.B.data[0]);
+        const float py = m.C.data[1] + 0.5f * (m.A.data[1] + m.B.data[1]);
+        const float pz = m.C.data[2] + 0.5f * (m.A.data[2] + m.B.data[2]);
+        cx += double(px) * m.area;
+        cy += double(py) * m.area;
+        cz += double(pz) * m.area;
+        nx += double(m.normal.data[0]) * m.area;
+        ny += double(m.normal.data[1]) * m.area;
+        nz += double(m.normal.data[2]) * m.area;
+        for (int corner = 0; corner < 4; corner++)
+        {
+            const float u = m.uv[corner].data[0];
+            const float v = m.uv[corner].data[1];
+            for (int a = 0; a < 3; a++)
+            {
+                const float c = m.C.data[a] + m.A.data[a] * u + m.B.data[a] * v;
+                bmin[a] = std::min(bmin[a], c);
+                bmax[a] = std::max(bmax[a], c);
+            }
+        }
+    }
+    const float gc[3] = { float(cx / g.area), float(cy / g.area), float(cz / g.area) };
+    g.center = { { gc[0], gc[1], gc[2] } };
+    g.boundsMin = { { bmin[0], bmin[1], bmin[2] } };
+    g.boundsMax = { { bmax[0], bmax[1], bmax[2] } };
+    const float nLen = std::sqrt(float(nx * nx + ny * ny + nz * nz));
+    if (nLen > 1e-6f)
+    {
+        g.normal = { { float(nx / nLen), float(ny / nLen), float(nz / nLen) } };
+    }
+    else
+    {
+        g.normal = { { 0.0f, 0.0f, 1.0f } };
+    }
+    float maxRadSq = 0.0f;
+    for (const QrDtalMemberUpload &m : members)
+    {
+        for (int corner = 0; corner < 4; corner++)
+        {
+            const float u = m.uv[corner].data[0];
+            const float v = m.uv[corner].data[1];
+            float d2 = 0.0f;
+            for (int a = 0; a < 3; a++)
+            {
+                const float d = (m.C.data[a] + m.A.data[a] * u + m.B.data[a] * v) - gc[a];
+                d2 += d * d;
+            }
+            maxRadSq = std::max(maxRadSq, d2);
+        }
+    }
+    g.boundsRadius = std::sqrt(maxRadSq);
+}
+
+bool UploadScenario33Lights(QrInstance instance, bool asGroup)
+{
+    static constexpr uint64_t kSphereUid = 33000ull;
+    static constexpr uint64_t kGroupUid = 33100ull;
+    static constexpr uint64_t kSingBaseUid = 33200ull;
+    static constexpr float kReach = 8.0f;
+    const std::array<uint64_t, 9> reachUids = {
+        kGroupUid, kSingBaseUid + 0u, kSingBaseUid + 1u, kSingBaseUid + 2u, kSingBaseUid + 3u,
+        kSingBaseUid + 4u, kSingBaseUid + 5u, kSingBaseUid + 6u, kSingBaseUid + 7u,
+    };
+    const std::array<float, 9> reaches = {
+        kReach, kReach, kReach, kReach, kReach, kReach, kReach, kReach, kReach,
+    };
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, reachUids.data(), reaches.data(),
+                                              uint32_t(reachUids.size())),
+                 "Scenario 33 set reach overrides"))
+    {
+        return false;
+    }
+
+    const float spherePos[3] = { 0.0f, 1.5f, 0.9f };
+    const float sphereCol[3] = { 0.55f, 0.50f, 0.45f };
+    if (!UploadSpherical(instance, kSphereUid, spherePos, sphereCol, 0.22f))
+    {
+        return false;
+    }
+
+    const auto &polys = Scenario33Polys();
+    const QrFloat3D emissCol = { { 12.0f, 10.5f, 9.0f } };
+    if (asGroup)
+    {
+        std::array<QrDtalMemberUpload, 8> members = {};
+        for (size_t i = 0u; i < polys.size(); i++)
+        {
+            members[i] = MakeScenario18DtalMember(
+                polys[i].p0, polys[i].p1, polys[i].p3, polys[i].n, 1.0f, 0.125f, uint32_t(i));
+        }
+        QrDtalGroupUploadInfo g = {};
+        g.uniqueID = kGroupUid;
+        g.color = emissCol;
+        g.material = QR_NO_MATERIAL;
+        g.meanEmiss = 1.0f;
+        g.reach = kReach;
+        g.memberBase = 0u;
+        g.memberCount = uint32_t(members.size());
+        ComputeScenario33GroupBounds(polys, members, g);
+        const float lum = 0.2126f * emissCol.data[0] + 0.7152f * emissCol.data[1] + 0.0722f * emissCol.data[2];
+        g.estimatedPower = g.area * lum;
+        QrDtalGroupUploadBatch batch = { 1u, &g, uint32_t(members.size()), members.data() };
+        return CheckQr(qrUploadDtalGroups(instance, &batch), "Scenario 33 upload disjoint DTAL group");
+    }
+
+    std::array<QrTexturedAreaLightUploadInfo, 8> singles = {};
+    for (size_t i = 0u; i < polys.size(); i++)
+    {
+        const QrDtalMemberUpload m = MakeScenario18DtalMember(
+            polys[i].p0, polys[i].p1, polys[i].p3, polys[i].n, 1.0f, 1.0f, 0u);
+        QrTexturedAreaLightUploadInfo &s = singles[i];
+        s.uniqueID = kSingBaseUid + i;
+        s.color = emissCol;
+        s.A = m.A;
+        s.B = m.B;
+        s.C = m.C;
+        s.normal = m.normal;
+        s.area = m.area;
+        s.numVerts = 4;
+        for (int k = 0; k < 4; k++)
+        {
+            s.uvVerts[k] = m.uv[k];
+        }
+        s.material = QR_NO_MATERIAL;
+        s.meanEmiss = 1.0f;
+        s.isStatic = 1;
+    }
+    return CheckQr(qrUploadTexturedAreaLights(instance, singles.data(), uint32_t(singles.size())),
+                   "Scenario 33 upload singleton area lights");
+}
+
+struct RoiRect
+{
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+};
+
+struct RoiNoiseStats
+{
+    double mean;
+    double relStd;
+    double hfLap;
+};
+
+RoiNoiseStats ComputeRoiSpatialNoise(const Rgba16fImage &img, const RoiRect &roi)
+{
+    const uint32_t ex0 = std::max(roi.x0, 1u);
+    const uint32_t ey0 = std::max(roi.y0, 1u);
+    const uint32_t ex1 = std::min(roi.x1, img.width > 1u ? img.width - 1u : 0u);
+    const uint32_t ey1 = std::min(roi.y1, img.height > 1u ? img.height - 1u : 0u);
+    auto pxLum = [&](uint32_t x, uint32_t y) -> double {
+        const size_t idx = (size_t(y) * img.width + x) * 4u;
+        return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+    };
+    double sum = 0.0, sumSq = 0.0, lapSum = 0.0;
+    uint64_t count = 0u;
+    for (uint32_t y = ey0; y < ey1; y++)
+    {
+        for (uint32_t x = ex0; x < ex1; x++)
+        {
+            const double c = pxLum(x, y);
+            const double l = pxLum(x - 1u, y), r = pxLum(x + 1u, y);
+            const double u = pxLum(x, y - 1u), d = pxLum(x, y + 1u);
+            if (!std::isfinite(c) || !std::isfinite(l) || !std::isfinite(r) ||
+                !std::isfinite(u) || !std::isfinite(d))
+            {
+                continue;
+            }
+            sum += c;
+            sumSq += c * c;
+            lapSum += std::fabs(4.0 * c - l - r - u - d);
+            count++;
+        }
+    }
+    if (count == 0u)
+    {
+        return {};
+    }
+    const double mean = sum / double(count);
+    const double var = std::max(sumSq / double(count) - mean * mean, 0.0);
+    return { mean, std::sqrt(var) / std::max(mean, 1e-4), lapSum / double(count) };
+}
+
+bool VerifyScenario33Pair(const Rgba16fImage &grpImg, const Rgba16fImage &singImg, const char *label)
+{
+    static constexpr RoiRect kRoi = { 260u, 245u, 380u, 290u };
+    const RoiStats grpStats = AnalyzeRoi(grpImg, kRoi.x0, kRoi.y0, kRoi.x1, kRoi.y1);
+    const RoiStats singStats = AnalyzeRoi(singImg, kRoi.x0, kRoi.y0, kRoi.x1, kRoi.y1);
+    const RoiNoiseStats grpNoise = ComputeRoiSpatialNoise(grpImg, kRoi);
+    const RoiNoiseStats singNoise = ComputeRoiSpatialNoise(singImg, kRoi);
+    const double ratio = grpNoise.mean / std::max(singNoise.mean, 1e-6);
+    std::printf("Scenario 33 [%s]: grpMean=%.4f singMean=%.4f (ratio=%.3f) grpRelStd=%.4f singRelStd=%.4f grpLap=%.4f singLap=%.4f\n",
+                label, grpNoise.mean, singNoise.mean, ratio, grpNoise.relStd, singNoise.relStd, grpNoise.hfLap, singNoise.hfLap);
+
+    const std::string pfx = std::string("Scenario 33 [") + label + "]";
+    return Require(grpStats.nonFiniteCount == 0u && singStats.nonFiniteCount == 0u,
+                   (pfx + " finite pixels").c_str()) &&
+           Require(singNoise.mean > 0.05 && ratio >= 0.85 && ratio <= 1.15,
+                   (pfx + " DTAL_GROUP ROI mean matches singleton ground truth within 15%").c_str()) &&
+           Require(grpNoise.relStd <= std::max(singNoise.relStd * 1.30, singNoise.relStd + 0.02),
+                   (pfx + " DTAL_GROUP relative stdDev bounded vs singletons").c_str()) &&
+           Require(grpNoise.hfLap <= std::max(singNoise.hfLap * 1.30, singNoise.hfLap + 0.005),
+                   (pfx + " DTAL_GROUP high-frequency Laplacian bounded vs singletons").c_str());
+}
+
+template <typename UploadFn>
+bool CaptureScenario33Triplet(SmokeHarness &h, const float eye[3],
+                              const QrDrawFrameIlluminationParams &illum,
+                              const QrDrawFrameIlluminationParams &illumGrey,
+                              UploadFn &&upload,
+                              Rgba16fImage &outFull, Rgba16fImage &outGrey, Rgba16fImage &outDirect)
+{
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, upload, outFull) ||
+        !h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, outGrey))
+    {
+        return false;
+    }
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT);
+    const bool directOk = h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, outDirect);
+    h.SetDebugDrawFlags(0u);
+    return directOk;
+}
+
+template <typename UploadFn>
+bool VerifyScenario33MotionStability(SmokeHarness &h, const float eye[3],
+                                     const QrDrawFrameIlluminationParams &illumGrey,
+                                     UploadFn &&upload)
+{
+    std::array<double, 4> motionMeans = {};
+    h.StartLinearEyeMotionY(0.05f);
+    for (double &motionMean : motionMeans)
+    {
+        Rgba16fImage mImg;
+        if (!h.RunFramesAndCapture(2u, eye, &illumGrey, kWidth, kHeight, false, upload, mImg))
+        {
+            h.StopLinearEyeMotionY();
+            return false;
+        }
+        const RoiStats ms = AnalyzeRoi(mImg, 260u, 245u, 380u, 290u);
+        if (!Require(ms.nonFiniteCount == 0u, "Scenario 33 motion finite pixels"))
+        {
+            h.StopLinearEyeMotionY();
+            return false;
+        }
+        motionMean = ms.meanLum;
+    }
+    h.StopLinearEyeMotionY();
+    for (size_t step = 1u; step < motionMeans.size(); step++)
+    {
+        const double jump = std::fabs(motionMeans[step] - motionMeans[step - 1u]) /
+                            std::max(motionMeans[step - 1u], 1e-4);
+        if (!Require(jump <= 0.25, "Scenario 33 motion luminance jump <= 25%"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RunScenario33DisjointDtalGroupVsLocalSphereNoBlotch(SmokeHarness &h)
+{
+    static constexpr float kEye[3] = { 0.0f, -4.5f, 1.55f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.restirEnabled = QR_TRUE;
+    illum.restirAdaptive = 1u;
+    illum.neeLightSamples = 1u;
+    QrDrawFrameIlluminationParams illumGrey = illum;
+    illumGrey.fixedAlbedo = 0.5f;
+
+    h.ResetSkyAppearance();
+    h.SetTonemapMode(QR_TONEMAP_MODE_SDR);
+    h.SetDebugDrawFlags(0u);
+    auto uploadGroup = [&](uint32_t) -> bool { return UploadScenario33Lights(h.Instance(), true); };
+    auto uploadSing = [&](uint32_t) -> bool { return UploadScenario33Lights(h.Instance(), false); };
+
+    Rgba16fImage grpFull, grpGrey, grpDirect, singFull, singGrey, singDirect;
+    const bool ok = UploadScenario32DistractorRoom(h.Instance(), h.WhiteMat()) &&
+                    FlushScenario21LightingCaches(h) &&
+                    CaptureScenario33Triplet(h, kEye, illum, illumGrey, uploadGroup, grpFull, grpGrey, grpDirect) &&
+                    VerifyScenario33MotionStability(h, kEye, illumGrey, uploadGroup) &&
+                    FlushScenario21LightingCaches(h) &&
+                    CaptureScenario33Triplet(h, kEye, illum, illumGrey, uploadSing, singFull, singGrey, singDirect);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+
+    const uint64_t dummyUid = 33100ull;
+    const float dummyReach = 1.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &dummyUid, &dummyReach, 0u);
+    if (!h.RestoreScene() || !ok)
+    {
+        return false;
+    }
+
+    return VerifyScenario33Pair(grpFull, singFull, "full") &&
+           VerifyScenario33Pair(grpGrey, singGrey, "grey") &&
+           VerifyScenario33Pair(grpDirect, singDirect, "grey-direct") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 33 zero Vulkan/NVRHI validation errors");
+}
+
+bool CreateScenario34SparseDiskMaterial(QrInstance instance, QrMaterial &outMat, float &outMeanEmiss)
+{
+    static constexpr uint32_t kSize = 64u;
+    static constexpr float kDiskRadSq = 0.15f / 3.14159265f;
+    std::vector<uint8_t> albedo(size_t(kSize) * kSize * 4u, 0u);
+    std::vector<uint8_t> rme(size_t(kSize) * kSize * 4u, 0u);
+    uint32_t litTexels = 0u;
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        const float dy = (float(y) + 0.5f) / float(kSize) - 0.5f;
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const float dx = (float(x) + 0.5f) / float(kSize) - 0.5f;
+            const bool active = (dx * dx + dy * dy) <= kDiskRadSq;
+            litTexels += active ? 1u : 0u;
+            const size_t idx = (size_t(y) * kSize + x) * 4u;
+            albedo[idx + 0u] = active ? 255u : 20u;
+            albedo[idx + 1u] = active ? 245u : 20u;
+            albedo[idx + 2u] = active ? 230u : 22u;
+            albedo[idx + 3u] = 255u;
+            rme[idx + 0u] = 190u;
+            rme[idx + 1u] = 0u;
+            rme[idx + 2u] = active ? 255u : 0u;
+            rme[idx + 3u] = 255u;
+        }
+    }
+    outMeanEmiss = float(litTexels) / float(kSize * kSize);
+    QrMaterialCreateInfo info = {};
+    info.size = { kSize, kSize };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    return CheckQr(qrCreateMaterial(instance, &info, &outMat),
+                   "Scenario 34 create 15% disk / 85% black frame material");
+}
+
+bool UploadScenario34Hall(QrInstance instance, QrMaterial mat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 34 begin static geometries"))
+    {
+        return false;
+    }
+    const std::array<QuadSpec, 6> quads = { {
+        { mat, QR_NO_MATERIAL, 34000ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { -4.5f, -2.0f, 0.0f }, { 4.5f, -2.0f, 0.0f }, { 4.5f, 10.0f, 0.0f }, { -4.5f, 10.0f, 0.0f } },
+          { 0.0f, 0.0f, 1.0f }, { 0.45f, 0.45f, 0.45f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { mat, QR_NO_MATERIAL, 34001ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { -4.5f, 10.0f, 4.2f }, { 4.5f, 10.0f, 4.2f }, { 4.5f, -2.0f, 4.2f }, { -4.5f, -2.0f, 4.2f } },
+          { 0.0f, 0.0f, -1.0f }, { 0.45f, 0.45f, 0.45f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { mat, QR_NO_MATERIAL, 34002ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { -4.5f, 10.0f, 0.0f }, { 4.5f, 10.0f, 0.0f }, { 4.5f, 10.0f, 4.2f }, { -4.5f, 10.0f, 4.2f } },
+          { 0.0f, -1.0f, 0.0f }, { 0.50f, 0.50f, 0.50f }, 0.25f, 0.25f, 0.0f, 0.0f },
+        { mat, QR_NO_MATERIAL, 34003ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 4.5f, -2.0f, 0.0f }, { -4.5f, -2.0f, 0.0f }, { -4.5f, -2.0f, 4.2f }, { 4.5f, -2.0f, 4.2f } },
+          { 0.0f, 1.0f, 0.0f }, { 0.40f, 0.40f, 0.40f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { mat, QR_NO_MATERIAL, 34004ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { -4.5f, -2.0f, 0.0f }, { -4.5f, 10.0f, 0.0f }, { -4.5f, 10.0f, 4.2f }, { -4.5f, -2.0f, 4.2f } },
+          { 1.0f, 0.0f, 0.0f }, { 0.40f, 0.40f, 0.40f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { mat, QR_NO_MATERIAL, 34005ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 4.5f, 10.0f, 0.0f }, { 4.5f, -2.0f, 0.0f }, { 4.5f, -2.0f, 4.2f }, { 4.5f, 10.0f, 4.2f } },
+          { -1.0f, 0.0f, 0.0f }, { 0.40f, 0.40f, 0.40f }, 0.85f, 0.0f, 0.0f, 0.0f },
+    } };
+    for (const QuadSpec &q : quads)
+    {
+        if (!UploadQuad(instance, q))
+        {
+            return false;
+        }
+    }
+    return CheckQr(qrSubmitStaticGeometries(instance), "Scenario 34 submit static geometries");
+}
+
+bool UploadScenario34SparseLamp(QrInstance instance, QrMaterial sparseMat, float meanEmiss,
+                                float distFromWall, float intensity, bool asDtalGroup)
+{
+    const float yLamp = 10.0f - distFromWall;
+    if (!asDtalGroup)
+    {
+        QrTexturedAreaLightUploadInfo lamp = {};
+        lamp.uniqueID = 34100ull;
+        lamp.color = { { intensity, intensity, intensity } };
+        lamp.A = { { 1.0f, 0.0f, 0.0f } };
+        lamp.B = { { 0.0f, 0.0f, 1.0f } };
+        lamp.C = { { -0.5f, yLamp, 1.05f } };
+        lamp.normal = { { 0.0f, 1.0f, 0.0f } };
+        lamp.area = 1.0f;
+        lamp.numVerts = 4;
+        lamp.uvVerts[0] = { { 0.0f, 0.0f } };
+        lamp.uvVerts[1] = { { 1.0f, 0.0f } };
+        lamp.uvVerts[2] = { { 1.0f, 1.0f } };
+        lamp.uvVerts[3] = { { 0.0f, 1.0f } };
+        lamp.material = sparseMat;
+        lamp.meanEmiss = meanEmiss;
+        return CheckQr(qrUploadTexturedAreaLight(instance, &lamp), "Scenario 34a upload sparse TEXTURED_AREA");
+    }
+
+    std::array<QrDtalMemberUpload, 2> members = {};
+    for (uint32_t i = 0u; i < 2u; i++)
+    {
+        QrDtalMemberUpload &m = members[i];
+        m.A = { { 1.0f, 0.0f, 0.0f } };
+        m.B = { { 0.0f, 0.0f, 1.0f } };
+        m.C = { { -0.5f, yLamp, 1.05f } };
+        m.normal = { { 0.0f, 1.0f, 0.0f } };
+        m.area = 0.5f;
+        m.prob = 1.0f;
+        m.marginalProb = 0.5f;
+        m.aliasIndex = i;
+        m.numVerts = 4u;
+        const float u0 = (i == 0u) ? 0.0f : 0.5f;
+        const float u1 = (i == 0u) ? 0.5f : 1.0f;
+        m.uv[0] = { { u0, 0.0f } };
+        m.uv[1] = { { u1, 0.0f } };
+        m.uv[2] = { { u1, 1.0f } };
+        m.uv[3] = { { u0, 1.0f } };
+    }
+    QrDtalGroupUploadInfo g = {};
+    g.uniqueID = 34101ull;
+    g.color = { { intensity, intensity, intensity } };
+    g.center = { { 0.0f, yLamp, 1.55f } };
+    g.normal = { { 0.0f, 1.0f, 0.0f } };
+    g.boundsMin = { { -0.5f, yLamp - 0.02f, 1.05f } };
+    g.boundsMax = { { 0.5f, yLamp + 0.02f, 2.05f } };
+    g.material = sparseMat;
+    g.area = 1.0f;
+    g.meanEmiss = meanEmiss;
+    g.reach = 25.0f;
+    g.estimatedPower = intensity * meanEmiss;
+    g.boundsRadius = 0.71f;
+    g.memberBase = 0u;
+    g.memberCount = 2u;
+    QrDtalGroupUploadBatch batch = { 1u, &g, 2u, members.data() };
+    return CheckQr(qrUploadDtalGroups(instance, &batch), "Scenario 34a upload sparse DTAL_GROUP");
+}
+
+uint32_t CountRoiZeroHoles(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    uint32_t zeros = 0u;
+    for (uint32_t y = y0; y < std::min(y1, img.height); y++)
+    {
+        for (uint32_t x = x0; x < std::min(x1, img.width); x++)
+        {
+            const size_t idx = (size_t(y) * img.width + x) * 4u;
+            const double lum =
+                0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+            if (!(lum > 1e-4))
+            {
+                zeros++;
+            }
+        }
+    }
+    return zeros;
+}
+
+bool VerifyScenario34aSingleDistance(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                    QrMaterial sparseMat, float meanEmiss, float dist,
+                                    double &outPhysIrr, double &outRelStd)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
+    static constexpr RoiRect kDirRoi = { 296u, 158u, 344u, 202u };
+    const float scale = 0.35f + dist * dist;
+    Rgba16fImage dirImg, specImg;
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
+    auto upDir = [&](uint32_t) {
+        return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, dist, 8.0f * scale, false);
+    };
+    if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upDir, dirImg))
+    {
+        return false;
+    }
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT);
+    const float specIntensity = 2.4f + 0.70f * dist * dist;
+    auto upSpec = [&](uint32_t) {
+        return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, dist, specIntensity, false);
+    };
+    if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upSpec, specImg))
+    {
+        return false;
+    }
+    const RoiNoiseStats dirNoise = ComputeRoiSpatialNoise(dirImg, kDirRoi);
+    const RoiStats specRoi = AnalyzeRoi(specImg, 300u, 162u, 340u, 198u);
+    const uint32_t specZeros = CountRoiZeroHoles(specImg, 300u, 162u, 340u, 198u);
+    outPhysIrr = dirNoise.mean / double(scale);
+    outRelStd = dirNoise.relStd;
+    std::printf("Scenario 34a [TAL d=%.1fL]: meanDir=%.4f phys=%.5f relStd=%.4f specMean=%.4f specZeros=%u\n",
+                dist, dirNoise.mean, outPhysIrr, outRelStd, specRoi.meanLum, specZeros);
+    return Require(dirNoise.mean > 0.08 && dirNoise.mean < 0.92,
+                   "Scenario 34a unfiltered_direct unsaturated") &&
+           Require(specRoi.meanLum > 0.04 && specZeros == 0u,
+                   "Scenario 34a TEXTURED_AREA unfiltered_specular has 0 black holes across 0.5L..10L");
+}
+
+bool VerifyScenario34aGroupSpecular(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                    QrMaterial sparseMat, float meanEmiss)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
+    for (float gd : { 1.0f, 3.8f, 6.5f })
+    {
+        Rgba16fImage grpSpec;
+        h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT);
+        const float specIntensity = 2.4f + 0.70f * gd * gd;
+        auto upGrp = [&](uint32_t) {
+            return UploadScenario34SparseLamp(h.Instance(), sparseMat, meanEmiss, gd, specIntensity, true);
+        };
+        if (!h.RunFramesAndCapture(2u, kEye, &illum, kWidth, kHeight, false, upGrp, grpSpec))
+        {
+            return false;
+        }
+        const uint32_t grpZeros = CountRoiZeroHoles(grpSpec, 300u, 162u, 340u, 198u);
+        std::printf("Scenario 34a [DTAL_GROUP d=%.1fL]: specZeros=%u\n", gd, grpZeros);
+        if (!Require(grpZeros == 0u, "Scenario 34a DTAL_GROUP unfiltered_specular has 0 black holes"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyScenario34aSparseLampSweep(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                      QrMaterial sparseMat, float meanEmiss)
+{
+    static constexpr std::array<float, 9> kDists = {
+        0.5f, 1.0f, 1.8f, 2.6f, 3.5f, 4.5f, 6.5f, 7.5f, 10.0f,
+    };
+    const uint64_t reachUids[2] = { 34100ull, 34101ull };
+    const float reaches[2] = { 25.0f, 25.0f };
+    if (!CheckQr(qrSetLightGridReachOverrides(h.Instance(), reachUids, reaches, 2u),
+                 "Scenario 34a set reach overrides"))
+    {
+        return false;
+    }
+
+    std::array<double, kDists.size()> physIrr = {};
+    std::array<double, kDists.size()> relStds = {};
+    for (size_t i = 0u; i < kDists.size(); i++)
+    {
+        if (!VerifyScenario34aSingleDistance(h, illum, sparseMat, meanEmiss, kDists[i],
+                                             physIrr[i], relStds[i]))
+        {
+            return false;
+        }
+        if (i > 0u && !Require(physIrr[i] < physIrr[i - 1u] * 1.03,
+                               "Scenario 34a radial irradiance decreases monotonically across 0.5L..10L"))
+        {
+            return false;
+        }
+    }
+    const double ratio7L = (physIrr[7] * double(kDists[7] * kDists[7])) /
+                           std::max(physIrr[6] * double(kDists[6] * kDists[6]), 1e-8);
+    return Require(ratio7L >= 0.85 && ratio7L <= 1.15,
+                   "Scenario 34a smooth radial energy continuity across 7L boundary") &&
+           Require(relStds[4] <= relStds[2] + 0.05 && relStds[4] <= 0.25 && relStds[6] <= 0.08,
+                   "Scenario 34a no [3L..7L] black-noise variance shell in unfiltered_direct") &&
+           VerifyScenario34aGroupSpecular(h, illum, sparseMat, meanEmiss);
+}
+
+bool UploadScenario34bMultiLightCell(QrInstance instance)
+{
+    static constexpr uint32_t kLights = 13u;
+    std::array<uint64_t, kLights> uids = {};
+    std::array<float, kLights> reaches = {};
+    for (uint32_t i = 0u; i < kLights; i++)
+    {
+        uids[i] = 34200ull + i;
+        reaches[i] = 25.0f;
+    }
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, uids.data(), reaches.data(), kLights),
+                 "Scenario 34b set reach overrides"))
+    {
+        return false;
+    }
+    const float domPos[3] = { 0.0f, 9.25f, 1.95f };
+    const float domCol[3] = { 0.22f, 0.22f, 0.22f };
+    if (!UploadSpherical(instance, uids[0], domPos, domCol, 0.14f))
+    {
+        return false;
+    }
+    for (uint32_t i = 1u; i < kLights; i++)
+    {
+        const bool midTier = (i <= 6u);
+        const float ang = float(i - 1u) * (6.2831853f / 12.0f);
+        const float pos[3] = {
+            1.8f * std::cos(ang),
+            7.8f + 0.5f * std::sin(ang),
+            1.55f + 0.7f * std::sin(ang * 2.0f),
+        };
+        const float c = midTier ? 0.048f : 0.010f;
+        const float col[3] = { c, c, c };
+        if (!UploadSpherical(instance, uids[i], pos, col, 0.15f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyScenario34bMultiLightNoWhiteSpeckles(SmokeHarness &h,
+                                                const QrDrawFrameIlluminationParams &illum)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
+    auto upload = [&](uint32_t) { return UploadScenario34bMultiLightCell(h.Instance()); };
+
+    std::vector<double> samples;
+    double worstMaxRatio = 0.0;
+    for (uint32_t f = 0u; f < 3u; f++)
+    {
+        Rgba16fImage img;
+        if (!h.RunFramesAndCapture((f == 0u) ? 4u : 1u, kEye, &illum, kWidth, kHeight, false, upload, img))
+        {
+            return false;
+        }
+        samples.clear();
+        double maxLum = 0.0;
+        for (uint32_t y = 168u; y < 192u; y++)
+        {
+            for (uint32_t x = 302u; x < 338u; x++)
+            {
+                const size_t idx = (size_t(y) * img.width + x) * 4u;
+                const double lum =
+                    0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+                samples.push_back(lum);
+                maxLum = std::max(maxLum, lum);
+            }
+        }
+        std::nth_element(samples.begin(), samples.begin() + samples.size() / 2u, samples.end());
+        const double median = samples[samples.size() / 2u];
+        const double ratio = maxLum / std::max(median, 1e-6);
+        worstMaxRatio = std::max(worstMaxRatio, ratio);
+        std::printf("Scenario 34b [frame %u]: median=%.4f max=%.4f max/median=%.3f\n",
+                    f, median, maxLum, ratio);
+        if (!Require(median > 0.12 && median < 0.45 && maxLum < 0.98,
+                     "Scenario 34b near-lamp wall ROI unsaturated (zero RGBA8 clipping)"))
+        {
+            return false;
+        }
+    }
+    return Require(worstMaxRatio <= 2.5,
+                   "Scenario 34b unfiltered_direct max/median <= 2.5x without blind-suffix white speckles");
+}
+
+bool UploadScenario34cCellBoundaryScene(QrInstance instance, QrMaterial whiteMat)
+{
+    QuadSpec shield = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000034300ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+        { { 2.15f, 10.0f, 0.0f }, { 2.15f, 5.0f, 0.0f }, { 2.15f, 5.0f, 4.2f }, { 2.15f, 10.0f, 4.2f } },
+        { -1.0f, 0.0f, 0.0f }, { 0.35f, 0.35f, 0.35f }, 0.85f, 0.0f, 0.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    if (!UploadQuad(instance, shield))
+    {
+        return false;
+    }
+
+    static constexpr uint32_t kLights = 8u;
+    std::array<uint64_t, kLights> uids = {};
+    std::array<float, kLights> reaches = {};
+    for (uint32_t i = 0u; i < kLights; i++)
+    {
+        uids[i] = 34310ull + i;
+        reaches[i] = (i < 4u) ? 25.0f : 2.15f;
+    }
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, uids.data(), reaches.data(), kLights),
+                 "Scenario 34c set 4-vs-8 cell reach overrides"))
+    {
+        return false;
+    }
+
+    const float visPos[4][3] = {
+        { -1.1f, 7.6f, 1.1f }, { 1.1f, 7.6f, 1.1f },
+        { -1.1f, 7.6f, 2.0f }, { 1.1f, 7.6f, 2.0f },
+    };
+    const float visCol[3] = { 1.00f, 1.00f, 1.00f };
+    for (uint32_t i = 0u; i < 4u; i++)
+    {
+        if (!UploadSpherical(instance, uids[i], visPos[i], visCol, 0.16f))
+        {
+            return false;
+        }
+    }
+    const float occCol[3] = { 8.0f, 8.0f, 8.0f };
+    for (uint32_t i = 0u; i < 4u; i++)
+    {
+        const float occPos[3] = { 2.35f, 9.0f, 0.8f + 0.5f * float(i) };
+        if (!UploadSpherical(instance, uids[4u + i], occPos, occCol, 0.16f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void MeasureScenario34cBand(const Rgba16fImage &img, uint32_t x0, uint32_t x1,
+                            double &outMean, double &outHfNoise)
+{
+    auto lumAt = [&](uint32_t x, uint32_t y) -> double {
+        const size_t idx = (size_t(y) * img.width + x) * 4u;
+        return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+    };
+    double meanSum = 0.0, hfSum = 0.0;
+    uint32_t cols = 0u;
+    for (uint32_t x = x0; x < x1; x++)
+    {
+        double s1 = 0.0, diffSq = 0.0;
+        for (uint32_t y = 120u; y < 240u; y++)
+        {
+            const double cur = lumAt(x, y);
+            const double nxt = lumAt(x, y + 1u);
+            s1 += cur;
+            diffSq += (nxt - cur) * (nxt - cur);
+        }
+        meanSum += s1 / 120.0;
+        hfSum += std::sqrt(diffSq / 120.0);
+        cols++;
+    }
+    outMean = meanSum / double(std::max(cols, 1u));
+    outHfNoise = hfSum / double(std::max(cols, 1u));
+}
+
+bool VerifyScenario34cCellBoundaryNoSeam(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
+    auto upload = [&](uint32_t) { return UploadScenario34cCellBoundaryScene(h.Instance(), h.WhiteMat()); };
+    Rgba16fImage img;
+    if (!h.RunFramesAndCapture(4u, kEye, &illum, kWidth, kHeight, false, upload, img))
+    {
+        return false;
+    }
+
+    double meanFarL = 0.0, hfFarL = 0.0;
+    double meanNearL = 0.0, hfNearL = 0.0;
+    double meanNearR = 0.0, hfNearR = 0.0;
+    double meanFarR = 0.0, hfFarR = 0.0;
+    MeasureScenario34cBand(img, 232u, 256u, meanFarL, hfFarL);
+    MeasureScenario34cBand(img, 312u, 320u, meanNearL, hfNearL);
+    MeasureScenario34cBand(img, 320u, 328u, meanNearR, hfNearR);
+    MeasureScenario34cBand(img, 384u, 408u, meanFarR, hfFarR);
+
+    const double meanStep = std::fabs(meanNearR - meanNearL) /
+                            std::max(0.5 * (meanNearL + meanNearR), 1e-5);
+    const double totalHfSpan = std::fabs(hfFarR - hfFarL);
+    const double seamHfJump = std::fabs(hfNearR - hfNearL);
+    std::printf("Scenario 34c: mean=(farL=%.4f nearL=%.4f nearR=%.4f farR=%.4f step=%.3f) "
+                "hfNoise=(farL=%.4f nearL=%.4f nearR=%.4f farR=%.4f seamJump=%.4f span=%.4f)\n",
+                meanFarL, meanNearL, meanNearR, meanFarR, meanStep,
+                hfFarL, hfNearL, hfNearR, hfFarR, seamHfJump, totalHfSpan);
+
+    return Require(meanNearL > 0.10 && meanNearL < 0.75,
+                   "Scenario 34c wall boundary unsaturated") &&
+           Require(meanStep < 0.08 && std::fabs(meanFarL - meanFarR) / meanNearL < 0.14,
+                   "Scenario 34c unbiased mean continuity across 4-light vs 8-light 2m cell plane") &&
+           Require(totalHfSpan <= 0.012 || seamHfJump < 0.45 * totalHfSpan,
+                   "Scenario 34c tangent jitter eliminates hard 1-pixel straight seam on 2m LightGrid plane");
+}
+
+bool UploadScenario34dCeilingProjectorAndFill(QrInstance instance, QrMaterial sparseMat, float meanEmiss)
+{
+    const uint64_t uids[2] = { 34400ull, 34401ull };
+    const float reaches[2] = { 25.0f, 25.0f };
+    if (!CheckQr(qrSetLightGridReachOverrides(instance, uids, reaches, 2u),
+                 "Scenario 34d set reach overrides"))
+    {
+        return false;
+    }
+
+    QrTexturedAreaLightUploadInfo proj = {};
+    proj.uniqueID = uids[0];
+    proj.color = { { 18.0f, 18.0f, 18.0f } };
+    proj.A = { { 1.0f, 0.0f, 0.0f } };
+    proj.B = { { 0.0f, -1.0f, 0.0f } };
+    proj.C = { { -0.5f, 9.95f, 2.95f } };
+    proj.normal = { { 0.0f, 0.0f, -1.0f } };
+    proj.material = sparseMat;
+    proj.numVerts = 4;
+    proj.uvVerts[0] = { { 0.0f, 0.0f } };
+    proj.uvVerts[1] = { { 1.0f, 0.0f } };
+    proj.uvVerts[2] = { { 1.0f, 1.0f } };
+    proj.uvVerts[3] = { { 0.0f, 1.0f } };
+    proj.area = 1.0f;
+    proj.meanEmiss = meanEmiss;
+    proj.angleInner = 0.0f;
+    proj.angleOuter = 1.0471976f;
+    proj.projector = 1.0f;
+    if (!CheckQr(qrUploadTexturedAreaLight(instance, &proj), "Scenario 34d upload ceiling projector"))
+    {
+        return false;
+    }
+
+    const float fillPos[3] = { 0.0f, 7.6f, 1.55f };
+    const float fillCol[3] = { 1.4f, 1.4f, 1.4f };
+    return UploadSpherical(instance, uids[1], fillPos, fillCol, 0.16f);
+}
+
+bool VerifyScenario34dProjectorNoCloseCrescentHoles(SmokeHarness &h,
+                                                    const QrDrawFrameIlluminationParams &illum,
+                                                    QrMaterial sparseMat, float meanEmiss)
+{
+    static constexpr float kEye[3] = { 0.0f, 6.2f, 1.55f };
+    auto upload = [&](uint32_t) {
+        return UploadScenario34dCeilingProjectorAndFill(h.Instance(), sparseMat, meanEmiss);
+    };
+
+    Rgba16fImage dirImg, specImg;
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT);
+    if (!h.RunFramesAndCapture(3u, kEye, &illum, kWidth, kHeight, false, upload, dirImg))
+    {
+        return false;
+    }
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT);
+    if (!h.RunFramesAndCapture(3u, kEye, &illum, kWidth, kHeight, false, upload, specImg))
+    {
+        return false;
+    }
+
+    const RoiStats dirStats = AnalyzeRoi(dirImg, 240u, 70u, 400u, 220u);
+    const RoiStats specStats = AnalyzeRoi(specImg, 260u, 90u, 380u, 210u);
+    const uint32_t dirZeros = CountRoiZeroHoles(dirImg, 240u, 70u, 400u, 220u);
+    const uint32_t specZeros = CountRoiZeroHoles(specImg, 260u, 90u, 380u, 210u);
+    std::printf("Scenario 34d [Projector <=3L wall]: dirMean=%.4f dirZeros=%u specMean=%.4f specZeros=%u\n",
+                dirStats.meanLum, dirZeros, specStats.meanLum, specZeros);
+
+    return Require(dirStats.meanLum > 0.08 && dirZeros == 0u,
+                   "Scenario 34d masked ceiling projector causes 0 black crescent holes in unfiltered_direct") &&
+           Require(specStats.meanLum > 0.05 && specZeros == 0u,
+                   "Scenario 34d masked ceiling projector causes 0 black crescent holes in unfiltered_specular");
+}
+
+bool RunScenario34DirectSmoothnessNoStepsOrSpeckles(SmokeHarness &h)
+{
+    QrMaterial sparseMat = QR_NO_MATERIAL;
+    float meanEmiss = 0.0f;
+    if (!CreateScenario34SparseDiskMaterial(h.Instance(), sparseMat, meanEmiss))
+    {
+        return false;
+    }
+
+    QrDrawFrameIlluminationParams illumRestir = MakeW36FullStackIllum(h, 1u);
+    illumRestir.denoiserEnabled = QR_FALSE;
+    illumRestir.restirEnabled = QR_TRUE;
+    illumRestir.restirAdaptive = 0u;
+    illumRestir.restirCandidates = 8u;
+    illumRestir.neeLightSamples = 1u;
+
+    QrDrawFrameIlluminationParams illumAdaptive = illumRestir;
+    illumAdaptive.restirAdaptive = 1u;
+
+    h.ResetSkyAppearance();
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(false);
+
+    bool ok = UploadScenario34Hall(h.Instance(), h.WhiteMat()) &&
+              FlushScenario21LightingCaches(h) &&
+              VerifyScenario34aSparseLampSweep(h, illumRestir, sparseMat, meanEmiss) &&
+              FlushScenario21LightingCaches(h) &&
+              VerifyScenario34bMultiLightNoWhiteSpeckles(h, illumRestir) &&
+              FlushScenario21LightingCaches(h) &&
+              VerifyScenario34cCellBoundaryNoSeam(h, illumAdaptive) &&
+              FlushScenario21LightingCaches(h) &&
+              VerifyScenario34dProjectorNoCloseCrescentHoles(h, illumRestir, sparseMat, meanEmiss);
+
+    h.SetDebugDrawFlags(0u);
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const uint64_t dummyUid = 34100ull;
+    const float dummyReach = 1.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &dummyUid, &dummyReach, 0u);
+    qrDestroyMaterial(h.Instance(), sparseMat);
+    const bool restored = h.RestoreScene();
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 34 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -7986,6 +8907,8 @@ int main(int argc, char **argv)
         RunScenario31SunlitWindowRoomMultiBounceGi,
         RunScenario18gReachFalloffSdrAndHdr,
         RunScenario32LightGridCellBoundaryContinuity,
+        RunScenario33DisjointDtalGroupVsLocalSphereNoBlotch,
+        RunScenario34DirectSmoothnessNoStepsOrSpeckles,
     };
 
     size_t firstIdx = 0u;

@@ -4529,11 +4529,13 @@ bool CanBuildDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request, 
 }
 
 constexpr uint32_t kDtalGroupMaxMembers = 32u;
-constexpr float kDtalGroupMaxRadiusMeters = 3.5f;
-constexpr float kDtalSpatialCellSizeMeters = 7.0f;
+constexpr float kDtalGroupMaxRadiusMeters = 0.65f;
+constexpr float kDtalSpatialCellSizeMeters = 1.30f;
 constexpr int32_t kDefaultDtalMaxGroups = 2048;
 constexpr float kDtalGroupRelTol = 1.0e-2f;
 constexpr float kDtalGroupMinConeNormalDot = 0.98f;
+constexpr float kDtalGroupMaxPlaneOffsetMeters = 0.02f;
+constexpr float kDtalGroupMaxAdjacencyGapMeters = 0.025f;
 
 struct DtalGroupCandidate
 {
@@ -4541,7 +4543,10 @@ struct DtalGroupCandidate
     QrFloat3D worldVerts[MAX_TEXTURED_AREA_LIGHT_VERTS] = {};
     int numVerts = 0;
     float center[3] = {};
+    float bmin[3] = {};
+    float bmax[3] = {};
     float unitNormal[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t cluster = QR_CLUSTER_NONE;
 };
 
 struct DtalSpatialCellKey
@@ -4597,7 +4602,7 @@ bool AreDtalGroupCandidatesCompatible(const DtalGroupCandidate &a, const DtalGro
 {
     const QrTexturedAreaLightUploadInfo &la = a.info;
     const QrTexturedAreaLightUploadInfo &lb = b.info;
-    if (la.material != lb.material || !IsDtalGroupShaftCompatible(la, lb))
+    if (a.cluster != b.cluster || la.material != lb.material || !IsDtalGroupShaftCompatible(la, lb))
     {
         return false;
     }
@@ -4613,19 +4618,17 @@ bool AreDtalGroupCandidatesCompatible(const DtalGroupCandidate &a, const DtalGro
     {
         return false;
     }
-    if (la.angleOuter > 0.0f && Dot3(a.unitNormal, b.unitNormal) < kDtalGroupMinConeNormalDot)
-    {
-        return false;
-    }
-    return true;
+    return Dot3(a.unitNormal, b.unitNormal) >= kDtalGroupMinConeNormalDot;
 }
 
-uint64_t MakeDtalGroupBucketKey(const QrTexturedAreaLightUploadInfo &info)
+uint64_t MakeDtalGroupBucketKey(const QrTexturedAreaLightUploadInfo &info, uint32_t cluster)
 {
-    return (uint64_t(info.material) << 1u) | (info.lightShafts != 0u ? 1ull : 0ull);
+    const uint64_t base = (uint64_t(info.material) << 1u) | (info.lightShafts != 0u ? 1ull : 0ull);
+    return base ^ (uint64_t(cluster) * 0x9e3779b97f4a7c15ull);
 }
 
-bool InitDtalGroupCandidate(const QrTexturedAreaLightUploadInfo &info, DtalGroupCandidate &out)
+bool InitDtalGroupCandidate(const QrTexturedAreaLightUploadInfo &info, uint32_t cluster,
+                            DtalGroupCandidate &out)
 {
     if (info.projector > 0.5f || info.numVerts < 3 ||
         info.numVerts > MAX_TEXTURED_AREA_LIGHT_VERTS || !std::isfinite(info.area) ||
@@ -4636,17 +4639,25 @@ bool InitDtalGroupCandidate(const QrTexturedAreaLightUploadInfo &info, DtalGroup
     out = {};
     out.info = info;
     out.numVerts = info.numVerts;
+    out.cluster = cluster;
     double cx = 0.0;
     double cy = 0.0;
     double cz = 0.0;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        out.bmin[axis] = std::numeric_limits<float>::max();
+        out.bmax[axis] = -std::numeric_limits<float>::max();
+    }
     for (int k = 0; k < info.numVerts; k++)
     {
         const float u = info.uvVerts[k].data[0];
         const float v = info.uvVerts[k].data[1];
         for (int axis = 0; axis < 3; axis++)
         {
-            out.worldVerts[k].data[axis] =
-                info.C.data[axis] + info.A.data[axis] * u + info.B.data[axis] * v;
+            const float coord = info.C.data[axis] + info.A.data[axis] * u + info.B.data[axis] * v;
+            out.worldVerts[k].data[axis] = coord;
+            out.bmin[axis] = std::min(out.bmin[axis], coord);
+            out.bmax[axis] = std::max(out.bmax[axis], coord);
         }
         cx += double(out.worldVerts[k].data[0]);
         cy += double(out.worldVerts[k].data[1]);
@@ -4665,6 +4676,40 @@ bool InitDtalGroupCandidate(const QrTexturedAreaLightUploadInfo &info, DtalGroup
     return true;
 }
 
+bool IsCandidateCoplanarWithSeed(const DtalGroupCandidate &seed, const DtalGroupCandidate &cand)
+{
+    if (Dot3(seed.unitNormal, cand.unitNormal) < kDtalGroupMinConeNormalDot)
+    {
+        return false;
+    }
+    for (int k = 0; k < cand.numVerts; k++)
+    {
+        const float dx = cand.worldVerts[k].data[0] - seed.center[0];
+        const float dy = cand.worldVerts[k].data[1] - seed.center[1];
+        const float dz = cand.worldVerts[k].data[2] - seed.center[2];
+        const float planeDist =
+            std::fabs(dx * seed.unitNormal[0] + dy * seed.unitNormal[1] + dz * seed.unitNormal[2]);
+        if (planeDist > kDtalGroupMaxPlaneOffsetMeters)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsCandidateAdjacentToBounds(const DtalGroupCandidate &cand, const float clusterMin[3],
+                                 const float clusterMax[3])
+{
+    float gapSq = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float gap =
+            std::max({ 0.0f, cand.bmin[axis] - clusterMax[axis], clusterMin[axis] - cand.bmax[axis] });
+        gapSq += gap * gap;
+    }
+    return gapSq <= kDtalGroupMaxAdjacencyGapMeters * kDtalGroupMaxAdjacencyGapMeters;
+}
+
 float MaxVertexDistSqToCenter(const DtalGroupCandidate &cand, const float center[3])
 {
     float maxDistSq = 0.0f;
@@ -4676,39 +4721,6 @@ float MaxVertexDistSqToCenter(const DtalGroupCandidate &cand, const float center
         maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
     }
     return maxDistSq;
-}
-
-bool CanAddToDtalCluster(const std::vector<DtalGroupCandidate> &candidates,
-                         const std::vector<size_t> &cluster, double areaSum,
-                         const double weightedCenterSum[3], const DtalGroupCandidate &cand)
-{
-    if (cluster.size() >= kDtalGroupMaxMembers)
-    {
-        return false;
-    }
-    const double nextArea = areaSum + double(cand.info.area);
-    if (!(nextArea > 0.0))
-    {
-        return false;
-    }
-    const float nextCenter[3] = {
-        float((weightedCenterSum[0] + double(cand.center[0]) * double(cand.info.area)) / nextArea),
-        float((weightedCenterSum[1] + double(cand.center[1]) * double(cand.info.area)) / nextArea),
-        float((weightedCenterSum[2] + double(cand.center[2]) * double(cand.info.area)) / nextArea),
-    };
-    const float maxRadSq = kDtalGroupMaxRadiusMeters * kDtalGroupMaxRadiusMeters;
-    if (MaxVertexDistSqToCenter(cand, nextCenter) > maxRadSq)
-    {
-        return false;
-    }
-    for (size_t idx : cluster)
-    {
-        if (MaxVertexDistSqToCenter(candidates[idx], nextCenter) > maxRadSq)
-        {
-            return false;
-        }
-    }
-    return true;
 }
 
 void BuildDtalGroupAliasTable(std::vector<QrDtalMemberUpload> &members, size_t base, size_t count,
@@ -4871,16 +4883,53 @@ struct DtalClusterAccum
     std::vector<size_t> members;
     double areaSum = 0.0;
     double weightedCenter[3] = {};
+    float bmin[3] = {};
+    float bmax[3] = {};
 };
+
+bool CanAddToDtalCluster(const std::vector<DtalGroupCandidate> &candidates,
+                         const DtalClusterAccum &acc, const DtalGroupCandidate &cand)
+{
+    if (acc.members.size() >= kDtalGroupMaxMembers ||
+        !IsCandidateCoplanarWithSeed(candidates[acc.members[0]], cand) ||
+        !IsCandidateAdjacentToBounds(cand, acc.bmin, acc.bmax))
+    {
+        return false;
+    }
+    const double nextArea = acc.areaSum + double(cand.info.area);
+    if (!(nextArea > 0.0))
+    {
+        return false;
+    }
+    const float nextCenter[3] = {
+        float((acc.weightedCenter[0] + double(cand.center[0]) * double(cand.info.area)) / nextArea),
+        float((acc.weightedCenter[1] + double(cand.center[1]) * double(cand.info.area)) / nextArea),
+        float((acc.weightedCenter[2] + double(cand.center[2]) * double(cand.info.area)) / nextArea),
+    };
+    const float maxRadSq = kDtalGroupMaxRadiusMeters * kDtalGroupMaxRadiusMeters;
+    if (MaxVertexDistSqToCenter(cand, nextCenter) > maxRadSq)
+    {
+        return false;
+    }
+    for (size_t idx : acc.members)
+    {
+        if (MaxVertexDistSqToCenter(candidates[idx], nextCenter) > maxRadSq)
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 using DtalSpatialGrid =
     std::unordered_map<DtalSpatialCellKey, std::vector<size_t>, DtalSpatialCellKeyHash>;
 
-void TryGrowDtalClusterFromCell(const std::vector<DtalGroupCandidate> &candidates,
+bool TryGrowDtalClusterFromCell(const std::vector<DtalGroupCandidate> &candidates,
                                 const std::vector<size_t> &bucket, const std::vector<size_t> &slots,
                                 std::vector<uint8_t> &assigned, DtalClusterAccum &acc,
                                 size_t existingMembers)
 {
+    bool addedAny = false;
     for (size_t slot : slots)
     {
         if (assigned[slot] != 0u || acc.members.size() >= kDtalGroupMaxMembers ||
@@ -4889,7 +4938,7 @@ void TryGrowDtalClusterFromCell(const std::vector<DtalGroupCandidate> &candidate
             continue;
         }
         const DtalGroupCandidate &cand = candidates[bucket[slot]];
-        if (!CanAddToDtalCluster(candidates, acc.members, acc.areaSum, acc.weightedCenter, cand))
+        if (!CanAddToDtalCluster(candidates, acc, cand))
         {
             continue;
         }
@@ -4897,10 +4946,15 @@ void TryGrowDtalClusterFromCell(const std::vector<DtalGroupCandidate> &candidate
         acc.members.push_back(bucket[slot]);
         const double w = double(cand.info.area);
         acc.areaSum += w;
-        acc.weightedCenter[0] += w * double(cand.center[0]);
-        acc.weightedCenter[1] += w * double(cand.center[1]);
-        acc.weightedCenter[2] += w * double(cand.center[2]);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            acc.weightedCenter[axis] += w * double(cand.center[axis]);
+            acc.bmin[axis] = std::min(acc.bmin[axis], cand.bmin[axis]);
+            acc.bmax[axis] = std::max(acc.bmax[axis], cand.bmax[axis]);
+        }
+        addedAny = true;
     }
+    return addedAny;
 }
 
 void GrowDtalClusterFromNeighbors(const std::vector<DtalGroupCandidate> &candidates,
@@ -4909,22 +4963,28 @@ void GrowDtalClusterFromNeighbors(const std::vector<DtalGroupCandidate> &candida
                                   size_t existingMembers)
 {
     const DtalSpatialCellKey baseCell = SpatialCellForPoint(candidates[acc.members[0]].center);
-    for (int64_t dz = -1; dz <= 1 && acc.members.size() < kDtalGroupMaxMembers; dz++)
+    bool added = false;
+    do
     {
-        for (int64_t dy = -1; dy <= 1 && acc.members.size() < kDtalGroupMaxMembers; dy++)
+        added = false;
+        for (int64_t dz = -1; dz <= 1 && acc.members.size() < kDtalGroupMaxMembers; dz++)
         {
-            for (int64_t dx = -1; dx <= 1 && acc.members.size() < kDtalGroupMaxMembers; dx++)
+            for (int64_t dy = -1; dy <= 1 && acc.members.size() < kDtalGroupMaxMembers; dy++)
             {
-                const auto it = grid.find(
-                    DtalSpatialCellKey{ baseCell.x + dx, baseCell.y + dy, baseCell.z + dz });
-                if (it != grid.end())
+                for (int64_t dx = -1; dx <= 1 && acc.members.size() < kDtalGroupMaxMembers; dx++)
                 {
-                    TryGrowDtalClusterFromCell(candidates, bucket, it->second, assigned, acc,
-                                               existingMembers);
+                    const auto it = grid.find(
+                        DtalSpatialCellKey{ baseCell.x + dx, baseCell.y + dy, baseCell.z + dz });
+                    if (it != grid.end() &&
+                        TryGrowDtalClusterFromCell(candidates, bucket, it->second, assigned, acc,
+                                                   existingMembers))
+                    {
+                        added = true;
+                    }
                 }
             }
         }
-    }
+    } while (added && acc.members.size() < kDtalGroupMaxMembers);
 }
 
 void ClusterDtalCompatibilityBucket(const std::vector<DtalGroupCandidate> &candidates,
@@ -4961,9 +5021,12 @@ void ClusterDtalCompatibilityBucket(const std::vector<DtalGroupCandidate> &candi
         acc.members.clear();
         acc.members.push_back(bucket[slot]);
         acc.areaSum = double(seed.info.area);
-        acc.weightedCenter[0] = acc.areaSum * double(seed.center[0]);
-        acc.weightedCenter[1] = acc.areaSum * double(seed.center[1]);
-        acc.weightedCenter[2] = acc.areaSum * double(seed.center[2]);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            acc.weightedCenter[axis] = acc.areaSum * double(seed.center[axis]);
+            acc.bmin[axis] = seed.bmin[axis];
+            acc.bmax[axis] = seed.bmax[axis];
+        }
         if (out.groups.size() < size_t(out.maxGroups) &&
             out.members.size() + 2u <= QR_DTAL_MAX_UPLOAD_MEMBERS)
         {
@@ -4974,21 +5037,21 @@ void ClusterDtalCompatibilityBucket(const std::vector<DtalGroupCandidate> &candi
     }
 }
 
-void AppendStaticDtalCandidate(const QrTexturedAreaLightUploadInfo &info,
+void AppendStaticDtalCandidate(const QrTexturedAreaLightUploadInfo &info, uint32_t cluster,
                                std::vector<DtalGroupCandidate> &candidates,
                                std::vector<std::vector<size_t>> &subBuckets,
                                std::unordered_map<uint64_t, std::vector<size_t>> &bucketLookup,
                                EditorPreparedEmissiveBatch &out)
 {
     DtalGroupCandidate cand;
-    if (out.maxGroups <= 0 || !InitDtalGroupCandidate(info, cand))
+    if (out.maxGroups <= 0 || !InitDtalGroupCandidate(info, cluster, cand))
     {
         out.singletons.push_back(info);
         return;
     }
     const size_t candIndex = candidates.size();
     candidates.push_back(cand);
-    std::vector<size_t> &subBucketIds = bucketLookup[MakeDtalGroupBucketKey(info)];
+    std::vector<size_t> &subBucketIds = bucketLookup[MakeDtalGroupBucketKey(info, cluster)];
     for (size_t subId : subBucketIds)
     {
         const size_t repIndex = subBuckets[subId][0];
@@ -5067,7 +5130,7 @@ void BuildPreparedEditorEmissiveBatch(const EditorScene &scene,
             }
             info.meanEmiss = 1.0f;
         }
-        AppendStaticDtalCandidate(info, candidates, subBuckets, bucketLookup, out);
+        AppendStaticDtalCandidate(info, entry.cluster, candidates, subBuckets, bucketLookup, out);
     }
 
     for (const std::vector<size_t> &bucket : subBuckets)
