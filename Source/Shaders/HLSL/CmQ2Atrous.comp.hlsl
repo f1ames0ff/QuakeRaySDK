@@ -95,6 +95,7 @@ struct AtrousPush_BT
 // 18x18 cooperative tile for iteration 0 (radius 1 variance prefilter + step_size 1 atrous).
 // s_atMoments stores FP16-packed (mean_hf, std_hf, mean_spec, std_spec).
 groupshared float  s_atDepth[ATROUS_TILE_SIZE][ATROUS_TILE_SIZE];
+groupshared uint   s_atHf[ATROUS_TILE_SIZE][ATROUS_TILE_SIZE];
 groupshared uint   s_atSpec[ATROUS_TILE_SIZE][ATROUS_TILE_SIZE];
 groupshared uint2  s_atMoments[ATROUS_TILE_SIZE][ATROUS_TILE_SIZE];
 groupshared uint2  s_atNormGeo[ATROUS_TILE_SIZE][ATROUS_TILE_SIZE];
@@ -132,6 +133,7 @@ void preloadAtrousTile(const uint3 groupID, const uint linearIdx)
         const int2 loadPix = clamp(groupBase + int2(xx, yy), int2(0, 0), maxCoord);
 
         const float depth = framebufQ2ViewDepth_Sampled.Load(int3(loadPix, 0)).r;
+        const uint encHf = framebufQ2AtrousPingHF.Load(loadPix).r;
         const uint encSpec = framebufQ2AtrousPingSpec.Load(loadPix).r;
         const float4 mom = framebufQ2AtrousPingMoments.Load(loadPix);
         const uint2 encNormGeo = uint2(texelFetchEncNormal(loadPix), texelFetchEncNormalGeometry(loadPix));
@@ -140,6 +142,7 @@ void preloadAtrousTile(const uint3 groupID, const uint linearIdx)
 
         const bool isFp = ((asuint(posEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
         s_atDepth[yy][xx] = depth;
+        s_atHf[yy][xx] = encHf;
         s_atSpec[yy][xx] = encSpec;
         s_atMoments[yy][xx] = q2PackHalf4(mom);
         s_atNormGeo[yy][xx] = encNormGeo;
@@ -177,25 +180,26 @@ Q2SH q2LoadSH(Texture2D<float4> img_shY, Texture2D<float4> img_CoCg, int2 p)
     return r;
 }
 
+
 float q2ComputeSymmetricHfLumExp(
-    const float centerLum,
-    const float tapLum,
     const float centerMean,
+    const float tapLum,
     const float tapMean,
     const float centerVar,
     const float tapVar,
-    const float effHistBase)
+    const float effHistBase,
+    const float shortHistFloorFrac)
 {
     if (effHistBase <= 0.0)
     {
         return 0.0;
     }
-    const float pairVar = max(centerVar, tapVar);
-    const float pairMean = max(max(centerMean, tapMean), max(centerLum, tapLum));
+    const float pairMean = max(max(centerMean, tapMean), tapLum);
+    const float pairVar = max(max(centerVar, tapVar), shortHistFloorFrac * pairMean * pairMean);
     const float relVar = pairVar / max(pairMean * pairMean, 1e-4);
     const float varRelax = 1.0 + 3.0 * smoothstep(0.015, 0.25, relVar);
     const float sigmaPair = (effHistBase / varRelax) / (2.0 * pairVar);
-    const float distLum = abs(centerLum - tapLum);
+    const float distLum = abs(centerMean - tapLum);
     return distLum * distLum * sigmaPair;
 }
 
@@ -227,12 +231,12 @@ filter_image(
         depth_center = s_atDepth[centerLds.y][centerLds.x];
         if (abs(depth_center) > globalUniform.rayLength)
         {
-            filtered_hf = (float3)0.0;
+            filtered_hf = q2UnpackRGBE(s_atHf[centerLds.y][centerLds.x]);
             filtered_spec = q2UnpackRGBE(s_atSpec[centerLds.y][centerLds.x]);
             filtered_moments = q2UnpackHalf4(s_atMoments[centerLds.y][centerLds.x]);
             return;
         }
-        color_center_hf = (float3)0.0;
+        color_center_hf = q2UnpackRGBE(s_atHf[centerLds.y][centerLds.x]);
         color_center_spec = q2UnpackRGBE(s_atSpec[centerLds.y][centerLds.x]);
         moments_center = q2UnpackHalf4(s_atMoments[centerLds.y][centerLds.x]);
         unpackRoughFp(s_atRoughFp[centerLds.y][centerLds.x], roughness_center, is_first_person_center);
@@ -277,6 +281,7 @@ filter_image(
 
     float lum_mean_hf = moments_center.x;
     float eff_hist_hf_base = 0.0;
+    float short_hist_var_floor_hf = 0.0;
 
     float hist_len_hf = framebufQ2HistMomentsHF_Sampled.Load(int3( ipos, 0 )).b;
     float hist_len_spec = specActive ? max(framebufQ2FilteredSpec_Sampled.Load(int3( ipos, 0 )).a, 1.0) : 1.0;
@@ -288,13 +293,17 @@ filter_image(
     const bool is_split_center = wasSplit(framebufThroughput_Sampled.Load(int3( ipos, 0 )).a);
     const int center_parity = (ipos.x + ipos.y) & 1;
 
-    // Pre-filter per-pixel temporal SPEC variance over a bilateral 3x3 checkerboard
-    // neighbourhood on iteration 0 (HF history stays unfiltered on iteration 0;
-    // iterations 1..3 reuse already-filtered ping/pong moments).
+    // Pre-filter per-pixel temporal HF and SPEC variance over a bilateral 3x3 checkerboard
+    // neighbourhood on iteration 0 (iterations 1..3 reuse already-filtered ping/pong moments).
     static const float kGauss3x3[3] = { 0.25, 0.5, 0.25 };
     const float center_gw = kGauss3x3[1] * kGauss3x3[1];
     const float center_var_hf = max(1e-8, moments_center.y * moments_center.y);
-    const float center_l_hf = (q2AtrousIteration > 0u) ? getLuminance(color_center_hf) : 0.0;
+    const float center_l_hf = getLuminance(color_center_hf);
+    float sum_var_hf = center_var_hf * center_gw;
+    float sum_var_w = center_gw;
+    float spatial_s1 = center_l_hf * center_gw;
+    float spatial_s2 = center_l_hf * center_l_hf * center_gw;
+    float spatial_w = center_gw;
 
     const float center_var_spec = specActive ? max(1e-8, moments_center.w * moments_center.w) : 1e-8;
     const float center_l_spec = specActive ? getLuminance(color_center_spec) : 0.0;
@@ -304,7 +313,7 @@ filter_image(
     float sp_spec_s2 = 0.0;
     float sp_spec_w = 0.0;
 
-    if (q2AtrousIteration == 0u && specActive && Q2_FLT_ATROUS_LUM_SPEC != 0.0)
+    if (q2AtrousIteration == 0u && ((Q2_FLT_ATROUS_LUM_HF != 0 && hist_len_hf > 1) || (specActive && Q2_FLT_ATROUS_LUM_SPEC != 0.0)))
     {
         [unroll]
         for(int dy = -1; dy <= 1; dy++)
@@ -336,26 +345,52 @@ filter_image(
                 const float gw = kGauss3x3[dx + 1] * kGauss3x3[dy + 1] * exp(-dist_z_n);
                 const float4 nMom = q2UnpackHalf4(s_atMoments[nLds.y][nLds.x]);
                 const uint2 nNg = s_atNormGeo[nLds.y][nLds.x];
-                const float3 nGeoNormal = decodeNormal(nNg.y);
-                if(dot(geo_normal_center, nGeoNormal) > 0.85 && abs(nRough - roughness_center) <= 0.20)
+                const float3 nNormal = decodeNormal(nNg.x);
+                const float n_dot = max(0.0, dot(normal_center, nNormal));
+                if(n_dot >= 0.85)
                 {
-                    const float nVarSpec = max(1e-8, nMom.w * nMom.w);
-                    sum_var_spec += nVarSpec * gw;
-                    sum_var_spec_w += gw;
+                    const float nVar = max(1e-8, nMom.y * nMom.y);
+                    sum_var_hf += nVar * gw;
+                    sum_var_w += gw;
 
-                    const float nLumSpec = getLuminance(q2UnpackRGBE(s_atSpec[nLds.y][nLds.x]));
-                    sp_spec_s1 += nLumSpec * gw;
-                    sp_spec_s2 += nLumSpec * nLumSpec * gw;
-                    sp_spec_w += gw;
+                    const float nLum = getLuminance(q2UnpackRGBE(s_atHf[nLds.y][nLds.x]));
+                    spatial_s1 += nLum * gw;
+                    spatial_s2 += nLum * nLum * gw;
+                    spatial_w += gw;
+                }
+
+                if (specActive)
+                {
+                    const float3 nGeoNormal = decodeNormal(nNg.y);
+                    if(dot(geo_normal_center, nGeoNormal) > 0.85 && abs(nRough - roughness_center) <= 0.20)
+                    {
+                        const float nVarSpec = max(1e-8, nMom.w * nMom.w);
+                        sum_var_spec += nVarSpec * gw;
+                        sum_var_spec_w += gw;
+
+                        const float nLumSpec = getLuminance(q2UnpackRGBE(s_atSpec[nLds.y][nLds.x]));
+                        sp_spec_s1 += nLumSpec * gw;
+                        sp_spec_s2 += nLumSpec * nLumSpec * gw;
+                        sp_spec_w += gw;
+                    }
                 }
             }
         }
     }
 
-    float lum_variance_hf = center_var_hf;
-    if(q2AtrousIteration > 0u && Q2_FLT_ATROUS_LUM_HF != 0 && hist_len_hf > 1.0)
+    float lum_variance_hf = max(1e-8, sum_var_hf / max(sum_var_w, 1e-6));
+    if(Q2_FLT_ATROUS_LUM_HF != 0 && hist_len_hf > 1.0)
     {
-        eff_hist_hf_base = min(hist_len_hf, Q2_FLT_ATROUS_LUM_HF);
+        if(q2AtrousIteration == 0u && hist_len_hf < 8.0)
+        {
+            const float sp_mean = spatial_s1 / max(spatial_w, 1e-6);
+            const float sp_var = max(0.0, spatial_s2 / max(spatial_w, 1e-6) - sp_mean * sp_mean);
+            const float short_hist_weight = lerp(1.0, 0.15, saturate((hist_len_hf - 1.0) / 7.0));
+            lum_variance_hf = max(lum_variance_hf, sp_var * short_hist_weight);
+        }
+        const float hist_ramp_hf = smoothstep(1.0, 6.0, hist_len_hf);
+        eff_hist_hf_base = min(hist_len_hf, Q2_FLT_ATROUS_LUM_HF) * hist_ramp_hf;
+        short_hist_var_floor_hf = (1.0 - hist_ramp_hf) * 0.5;
     }
 
     float inv_lum_scale_spec = 0.0;
@@ -405,7 +440,6 @@ filter_image(
     float rough_sharpness = 12.0;
 
     const int step_size = (int)(1u << q2AtrousIteration);
-    const int hf_step_size = (q2AtrousIteration > 0u) ? (int)(1u << (q2AtrousIteration - 1u)) : 1;
 
     float3 sum_color_hf = color_center_hf.rgb;
     float3 sum_color_spec = color_center_spec.rgb;
@@ -516,8 +550,8 @@ filter_image(
     // Zero-mean centrosymmetric 2x2 Bayer tap rotation for HF on coarser iterations
     // breaks dyadic square grid ringing without adding temporal jitter; SPEC stays exact
     // to preserve specular impulse monotonicity across atrous iterations.
-    const int hf_rot_hi = (!is_split_center && q2AtrousIteration >= 2u) ? max(1, hf_step_size / 2) : 0;
-    const int hf_rot_lo = (!is_split_center && q2AtrousIteration >= 3u) ? max(1, hf_step_size / 4) : 0;
+    const int hf_rot_hi = (!is_split_center && q2AtrousIteration >= 1u) ? max(1, step_size / 2) : 0;
+    const int hf_rot_lo = (!is_split_center && q2AtrousIteration >= 2u) ? max(1, step_size / 4) : 0;
     const uint hf_tile_hash = (((uint(ipos.x) & 1u) | ((uint(ipos.y) & 1u) << 1u)) + q2AtrousIteration) & 3u;
     int hf_rot = 0;
     if (hf_rot_hi > 0)
@@ -527,7 +561,7 @@ filter_image(
         else if (hf_tile_hash == 2u) hf_rot =  hf_rot_lo;
         else                         hf_rot = -hf_rot_lo;
     }
-    const float hf_eff_step = sqrt((float)(hf_step_size * hf_step_size + hf_rot * hf_rot));
+    const float hf_eff_step = sqrt((float)(step_size * step_size + hf_rot * hf_rot));
 
     // Compute the weighted average of color and moments from a sparse 3x3 pattern around the target pixel
     const int r = 1;
@@ -597,16 +631,53 @@ filter_image(
                     sum_var_accum_spec += (tapMom.w * tapMom.w + d_mom_s * d_mom_s) * w_spec;
                     sum_w_spec         += w_spec;
                 }
+
+                if (Q2_ATROUS_ITERATIONS_HF > q2AtrousIteration)
+                {
+                    const float dot_geo_hf = dot(geo_normal_center, geo_normal_tap);
+                    if (dot_geo_hf >= 0.25)
+                    {
+                        const float3 pos_hf = s_atPos[pLds.y][pLds.x];
+                        const float3 delta_pos_hf = pos_hf - pos_center;
+                        const float plane_dist_hf =
+                            max(abs(dot(delta_pos_hf, geo_normal_center)), abs(dot(delta_pos_hf, geo_normal_tap))) /
+                            max(min(abs(depth_center), abs(depth_tap)), 1e-3);
+                        const float geomExpArg = dist_z + plane_dist_hf * 50.0;
+                        if (geomExpArg <= 9.0)
+                        {
+                            float w_hf_geom = kernel_w * q2Pow8(dot_geo_hf);
+                            const float NdotN_hf = max(0.0, dot(normal_center, normal_tap));
+                            if(normal_weight_hf > 0)
+                            {
+                                w_hf_geom *= q2SafePow(NdotN_hf, normal_weight_hf);
+                            }
+
+                            const float3 c_hf = q2UnpackRGBE(s_atHf[pLds.y][pLds.x]);
+                            const float l_hf = getLuminance(c_hf.rgb);
+                            const float tap_var_hf = max(1e-8, tapMom.y * tapMom.y);
+                            const float hfLumExp = q2ComputeSymmetricHfLumExp(
+                                lum_mean_hf, l_hf, tapMom.x, lum_variance_hf, tap_var_hf,
+                                eff_hist_hf_base, short_hist_var_floor_hf);
+                            const float w_hf = w_hf_geom * exp(-(geomExpArg + hfLumExp));
+
+                            const float d_mom_hf = tapMom.x - moments_center.x;
+                            sum_color_hf     += c_hf.rgb * w_hf;
+                            sum_m1_hf        += tapMom.x * w_hf;
+                            sum_var_accum_hf += (tapMom.y * tapMom.y + d_mom_hf * d_mom_hf) * w_hf;
+                            sum_w_hf         += w_hf;
+                        }
+                    }
+                }
                 continue;
             }
 
-            const bool hfTapEnabled = (q2AtrousIteration == 2u)
+            const bool hfTapEnabled = (q2AtrousIteration == 1u)
                 ? (xx == 0 || yy == 0)
-                : true;
-            const float hf_kernel_w = kernel_w;
+                : ((q2AtrousIteration == 2u) ? (xx != 0 && yy != 0) : true);
+            const float hf_kernel_w = (q2AtrousIteration == 2u) ? 0.5 : kernel_w;
 
             const bool do_hf = (Q2_ATROUS_ITERATIONS_HF > q2AtrousIteration) && hfTapEnabled;
-            const int2 p_hf = ipos + int2(xx * hf_step_size + yy * hf_rot, yy * hf_step_size - xx * hf_rot);
+            const int2 p_hf = ipos + int2(xx * step_size + yy * hf_rot, yy * step_size - xx * hf_rot);
             const bool hf_in_bounds = do_hf
                 && all(p_hf >= int2(0, 0))
                 && all(p_hf < int2(width, height));
@@ -727,7 +798,8 @@ filter_image(
                             const float l_hf = getLuminance(c_hf.rgb);
                             const float tap_var_hf = max(1e-8, c_mom_hf.y * c_mom_hf.y);
                             const float hfLumExp = q2ComputeSymmetricHfLumExp(
-                                center_l_hf, l_hf, lum_mean_hf, c_mom_hf.x, lum_variance_hf, tap_var_hf, eff_hist_hf_base);
+                                lum_mean_hf, l_hf, c_mom_hf.x, lum_variance_hf, tap_var_hf,
+                                eff_hist_hf_base, short_hist_var_floor_hf);
                             const float w_hf = w_geom * exp(-hfLumExp);
 
                             sum_color_hf += c_hf.rgb * w_hf;
@@ -888,12 +960,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         switch(q2AtrousIteration)
         {
         case 0:
-            // NRD-ReBLUR pure temporal HF history: forward unfiltered HF color and moments so
-            // bilateral energy loss does not compound across frames; HF spatial filtering runs on
-            // iterations 1..3 at step sizes 1, 2, 4.
-            framebufQ2HistColorHF[ipos] = framebufQ2AtrousPingHF.Load(ipos);
+            framebufQ2HistColorHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
             framebufQ2AtrousPongSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
-            framebufQ2AtrousPongMoments[ipos] = float4(framebufQ2AtrousPingMoments.Load(ipos).xy, filtered_moments.zw);
+            framebufQ2AtrousPongMoments[ipos] = filtered_moments;
             break;
         case 1:
             framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
