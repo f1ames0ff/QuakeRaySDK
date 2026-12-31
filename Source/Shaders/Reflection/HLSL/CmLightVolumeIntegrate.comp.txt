@@ -176,8 +176,16 @@
 v3(int32)
 === builtin LocalInvocationIndex
 int32
+=== builtin SubgroupLocalInvocationId
+int32
+=== builtin SubgroupSize
+int32
 === builtin WorkgroupId
 v3(int32)
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformArithmetic
+declared
 === capability RuntimeDescriptorArray
 declared
 === capability SampledImageArrayNonUniformIndexing

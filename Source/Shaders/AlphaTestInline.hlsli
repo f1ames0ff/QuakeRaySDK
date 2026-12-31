@@ -76,6 +76,47 @@ float3 q2InlineGlassTransmissionInst(const ShGeometryInstance inst, const float2
     return overlayTransmission * glassTransmissionFilter(tint, inst.materialColors[1].xyz, transparency);
 }
 
+// Opaque-only inline ray fast path for callers passing RAY_FLAG_FORCE_OPAQUE (zero cutout/glass/texture code).
+ShPayload traceInlineRayOpaque(
+    const float3 origin,
+    const float3 direction,
+    const uint extraFlags,
+    const uint cullMask,
+    const float tMin,
+    const float tMax,
+    out float outHitT)
+{
+    ShPayload payload;
+    resetPayload(payload);
+    outHitT = tMax;
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(
+        topLevelAS,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | extraFlags,
+        cullMask,
+        ray);
+    q.Proceed();
+
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        payload.baryCoords = q.CommittedTriangleBarycentrics();
+        payload.instIdAndIndex = packInstanceIdAndCustomIndex(
+            (int)q.CommittedInstanceIndex(), (int)q.CommittedInstanceID());
+        payload.geomAndPrimIndex = packGeometryAndPrimitiveIndex(
+            (int)q.CommittedGeometryIndex(), (int)q.CommittedPrimitiveIndex());
+        outHitT = q.CommittedRayT();
+    }
+
+    return payload;
+}
+
 ShPayload traceInlineRay(
     const float3 origin,
     const float3 direction,

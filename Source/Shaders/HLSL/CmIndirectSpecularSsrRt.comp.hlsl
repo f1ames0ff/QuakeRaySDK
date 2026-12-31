@@ -196,6 +196,18 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
         return max(getSkyAmbientMultiplied(rayDir, skyLod), (float3)0.0);
     }
 
+    int hitInstId = 0;
+    int hitCustomIdx = 0;
+    unpackInstanceIdAndCustomIndex(payload.instIdAndIndex, hitInstId, hitCustomIdx);
+    if ((hitCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0)
+    {
+        if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
+        {
+            return (float3)0.0;
+        }
+        return max(getSkyAmbientMultiplied(rayDir, skyLod), (float3)0.0);
+    }
+
     float3 hitPos = (float3)0.0;
     float3 hitNormalGeom = float3(0.0, 0.0, 1.0);
     uint hitCluster = 0u;
@@ -344,9 +356,26 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
         }
 
         const float rayDist = sqrt(max(origDistSq + (origDotDir2 + rayDirLenSq * tTry) * tTry, 0.0));
-        const uint2 mipDim = max(uint2(uint(width) >> uint(mip), uint(height) >> uint(mip)), uint2(1u, 1u));
-        const int2 mipPix = clamp(int2(probeUv * float2(mipDim)), int2(0, 0), int2(mipDim) - int2(1, 1));
-        const float2 depthInterval = g_specHiZDepth.Load(int3(mipPix, mip));
+        float2 depthInterval;
+        if (mip == 0)
+        {
+            const int2 fullPix = clamp(int2(probeUv * float2(float(width), float(height))),
+                                       int2(0, 0), int2(width - 1, height - 1));
+            const int2 cbPix = getCheckerboardPix(fullPix);
+            const float d0 = g_specViewDepth.Load(int3(cbPix, 0)).r;
+            const bool sky0 = g_specIsSky.Load(int3(cbPix, 0)).r != 0u;
+            depthInterval = (!sky0 && d0 > 0.0 && d0 <= globalUniform.rayLength)
+                ? float2(d0, d0)
+                : float2(65000.0, 0.0);
+        }
+        else
+        {
+            const uint hizMip = uint(mip - 1);
+            const uint2 hiZBase = max(uint2(uint(width) >> 1u, uint(height) >> 1u), uint2(1u, 1u));
+            const uint2 mipDim = max(hiZBase >> hizMip, uint2(1u, 1u));
+            const int2 mipPix = clamp(int2(probeUv * float2(mipDim)), int2(0, 0), int2(mipDim) - int2(1, 1));
+            depthInterval = g_specHiZDepth.Load(int3(mipPix, int(hizMip)));
+        }
         const float minDepth = depthInterval.x;
         const float maxDepth = depthInterval.y;
         const float thickMargin = max(0.14, stepAtMip * 2.5 + 0.04 * rayDist);
@@ -379,7 +408,10 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
             }
             const int2 midPix = clamp(int2(midUv * float2(float(width), float(height))),
                                       int2(0, 0), int2(width - 1, height - 1));
-            const float midDepth = g_specHiZDepth.Load(int3(midPix, 0)).x;
+            const int2 midCb = getCheckerboardPix(midPix);
+            const float midD = g_specViewDepth.Load(int3(midCb, 0)).r;
+            const bool midSky = g_specIsSky.Load(int3(midCb, 0)).r != 0u;
+            const float midDepth = (!midSky && midD > 0.0 && midD <= globalUniform.rayLength) ? midD : 65000.0;
             const float midRayDist = sqrt(max(origDistSq + (origDotDir2 + rayDirLenSq * mid) * mid, 0.0));
             if (midRayDist >= midDepth && (midRayDist - midDepth) <= thickMargin)
             {
@@ -587,6 +619,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 surfNormal = decodeNormal(g_specNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_specNormalGeometry.Load(int3(cbPix, 0)).r);
     const float2 metalRough = g_specMetallicRoughness.Load(int3(cbPix, 0)).xy;
+    if (metalRough.x <= 0.002 && metalRough.y >= 0.795)
+    {
+        g_specOutRaw[specPix] = float4(0.0, 0.0, 0.0, -9999.0);
+        return;
+    }
     const float surfRoughness = metalRough.y;
     const float3 toViewerDir = (viewDepth > 0.0)
         ? (-primaryRayDir)
@@ -681,6 +718,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 fallbackRad = ssrRad;
     float fallbackHitDist = ssrHitDist;
+    bool hasLvFallback = false;
+    float3 cachedLvRad = (float3)0.0;
     bool rtHitMoved = false;
     bool usedSingleRayRt = false;
     if (ssrWeight < 0.98)
@@ -716,8 +755,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             if (!doesPayloadContainHitInfo(specPayload) && specTMax < globalUniform.rayLength)
             {
-                fallbackRad = q2EvalRefitLightVolumeSpecular(
+                cachedLvRad = q2EvalRefitLightVolumeSpecular(
                     surfPos, specDir, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
+                hasLvFallback = true;
+                fallbackRad = cachedLvRad;
                 fallbackHitDist = clamp(specTMax, 0.0, 64.0);
             }
             else
@@ -730,8 +771,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         else
         {
-            fallbackRad = q2EvalRefitLightVolumeSpecular(
+            cachedLvRad = q2EvalRefitLightVolumeSpecular(
                 surfPos, specDir, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
+            hasLvFallback = true;
+            fallbackRad = cachedLvRad;
             fallbackHitDist = 4.0;
         }
     }
@@ -780,10 +823,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float lvBlend = lerp(lvBlendFallback, lvBlendSsr, ssrWeight);
     if (lvBlend > 1e-3)
     {
-        const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
-        const float3 lvDemod = q2EvalRefitLightVolumeSpecular(
-            surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster)
-            * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
+        float3 lvRad = cachedLvRad;
+        if (!hasLvFallback)
+        {
+            const float3 evalR = specSafeDominantReflDir(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
+            lvRad = q2EvalRefitLightVolumeSpecular(
+                surfPos, evalR, surfNormal, surfNormalGeom, toViewerDir, giDiffuse, surfRoughness, cluster);
+        }
+        const float3 lvDemod = lvRad * q2EvalEnvBrdfDemod(specColor, surfRoughness, ndotv);
         demodSpec = lerp(tracedDemod, lvDemod, lvBlend);
         specHitDist = lerp(specHitDist, 4.0, lvBlend);
     }

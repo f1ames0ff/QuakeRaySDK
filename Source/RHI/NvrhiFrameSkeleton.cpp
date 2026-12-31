@@ -2176,6 +2176,73 @@ void NvrhiFrameSkeleton::RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCom
                                                        bool filterEnabled)
 {
     (void)filterEnabled;
+    const bool finalGatherActive =
+        pUniform != nullptr && pUniform->finalGatherParams[0] != 0u &&
+        idTech8GiPass != nullptr && idTech8GiPass->IsCreated();
+    const bool ssdoActive =
+        pUniform != nullptr && pUniform->ssdoParams[0] > 0.5f &&
+        idTech8GiPass != nullptr && idTech8GiPass->IsCreated();
+    const bool canAsyncSsdo =
+        ssdoActive && finalGatherActive && pUniform->finalGatherParams[3] != 0u &&
+        frameContext != nullptr && frameContext->HasAsyncCompute() &&
+        rtDirectPass != nullptr && pCommandList != nullptr;
+
+    if (canAsyncSsdo)
+    {
+        RhiIdTech8GiPass::RenderInputs giInputs;
+        giInputs.topLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
+        giInputs.uniformBuffer = worldUniformBuffer.Get();
+        giInputs.vertexData = passVertexData;
+        giInputs.framebuffers = sky.framebuffers;
+        giInputs.width = sky.width;
+        giInputs.height = sky.height;
+        giInputs.finalGatherEnabled = true;
+        giInputs.finalGatherQuality = pUniform->finalGatherParams[1];
+        giInputs.ssdoEnabled = true;
+
+        if (idTech8GiPass->PrepareForAsyncSsdo(pCommandList, frameIndex, giInputs) &&
+            rtDirectPass->PreTransitionGbuffersForAsyncOverlap(
+                pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height))
+        {
+            const uint64_t setupInstance = frameContext->SubmitAndReopenGraphics(frameIndex);
+            nvrhi::ICommandList *computeCmd = frameContext->BeginAsyncCompute(frameIndex, setupInstance);
+            if (computeCmd != nullptr)
+            {
+                idTech8GiPass->DispatchSsdoAsync(
+                    computeCmd, frameIndex, giInputs, MakeSubpassTimerSink(frameIndex, true));
+                const uint64_t ssdoAsyncInst = frameContext->EndAsyncCompute(frameIndex);
+                if (ssdoAsyncInst != 0)
+                {
+                    slotUsedAsyncCompute[frameIndex] = true;
+                }
+
+                RecordDirectPass(pCommandList, frameIndex, sky, pUniform, passVertexData);
+
+                if (ssdoAsyncInst != 0)
+                {
+                    frameContext->WaitGraphicsOnAsyncCompute(frameIndex, ssdoAsyncInst);
+                }
+                idTech8GiPass->RestoreAfterAsyncSsdo(pCommandList, frameIndex);
+                rtDirectPass->RestoreGbuffersAfterAsyncOverlap(pCommandList, frameIndex);
+                pCommandList->commitBarriers();
+
+                BeginGpuPass(pCommandList, frameIndex, GPU_PASS_INDIRECT);
+                if (rtIndirectPass != nullptr)
+                {
+                    rtIndirectPass->PrepareCubemapSets(pCommandList);
+                    rtIndirectPass->EnsureBlueNoiseSet(pCommandList);
+                }
+                idTech8GiPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
+                idTech8GiPass->DispatchFinalGatherAndUpscale(pCommandList, frameIndex, giInputs);
+                EndGpuPass(pCommandList, frameIndex, GPU_PASS_INDIRECT);
+                return;
+            }
+            idTech8GiPass->RestoreAfterAsyncSsdo(pCommandList, frameIndex);
+            rtDirectPass->RestoreGbuffersAfterAsyncOverlap(pCommandList, frameIndex);
+            pCommandList->commitBarriers();
+        }
+    }
+
     RecordDirectPass(pCommandList, frameIndex, sky, pUniform, passVertexData);
     RecordIndirectOrIdTech8GiPass(pCommandList, frameIndex, sky, pUniform, passVertexData);
 }
@@ -2229,8 +2296,7 @@ void NvrhiFrameSkeleton::RecordIndirectOrIdTech8GiPass(nvrhi::ICommandList *pCom
         giInputs.finalGatherEnabled = finalGatherActive;
         giInputs.finalGatherQuality = pUniform->finalGatherParams[1];
         giInputs.ssdoEnabled = ssdoActive;
-        idTech8GiPass->DispatchSsdo(pCommandList, frameIndex, giInputs);
-        idTech8GiPass->DispatchFinalGatherAndUpscale(pCommandList, frameIndex, giInputs);
+        idTech8GiPass->Render(pCommandList, frameIndex, giInputs);
     }
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_INDIRECT);
 }

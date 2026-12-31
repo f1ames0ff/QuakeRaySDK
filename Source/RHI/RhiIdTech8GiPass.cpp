@@ -277,7 +277,7 @@ bool RhiIdTech8GiPass::CreateLayouts()
     finalGatherLayout = CreateFinalGatherLayout(device);
     denoiseLayout = CreateSrvUavLayout(8u, 16u, 4u);
     upscaleLayout = CreateSrvUavLayout(17u, 20u, 2u);
-    ssdoTraceLayout = CreateSrvUavLayout(7u, 16u, 1u);
+    ssdoTraceLayout = CreateSrvUavLayout(6u, 16u, 1u);
     ssdoDenoiseLayout = CreateSsdoDenoiseLayout(device);
     composeBindingLayout = CreateSrvUavLayout(3u, 0u, 0u);
 
@@ -321,7 +321,7 @@ bool RhiIdTech8GiPass::CreateFallbackTextures()
 {
     fallbackBlackTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback black");
     fallbackBlackUIntTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::R32_UINT, "IdTech8 fallback black uint");
-    fallbackHiZTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RG32_FLOAT, "IdTech8 fallback HiZ");
+    fallbackHiZTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RG16_FLOAT, "IdTech8 fallback HiZ");
     fallbackSsdoTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback SSDO");
     fallbackZeroRgTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RG16_FLOAT, "IdTech8 fallback RG");
     if (fallbackBlackTex == nullptr || fallbackBlackUIntTex == nullptr ||
@@ -357,24 +357,16 @@ bool RhiIdTech8GiPass::CreateWrcWarmupResources()
     wrcWarmupCells = rhi::createBuffer(device, cellsDesc, cellsDesc.debugName);
 
     nvrhi::BufferDesc argsDesc;
-    argsDesc.byteSize = 16u;
+    argsDesc.byteSize = 256u;
     argsDesc.structStride = 4u;
     argsDesc.canHaveUAVs = true;
+    argsDesc.isDrawIndirectArgs = true;
     argsDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     argsDesc.keepInitialState = true;
     argsDesc.debugName = "IdTech8 WRC warmup indirect args";
     wrcWarmupIndirectArgs = rhi::createBuffer(device, argsDesc, argsDesc.debugName);
 
-    nvrhi::BufferDesc dispDesc;
-    dispDesc.byteSize = 256u;
-    dispDesc.structStride = 4u;
-    dispDesc.isDrawIndirectArgs = true;
-    dispDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
-    dispDesc.keepInitialState = true;
-    dispDesc.debugName = "IdTech8 WRC warmup dispatch args";
-    wrcWarmupDispatchArgsBuf = rhi::createBuffer(device, dispDesc, dispDesc.debugName);
-
-    if (wrcWarmupCells == nullptr || wrcWarmupIndirectArgs == nullptr || wrcWarmupDispatchArgsBuf == nullptr)
+    if (wrcWarmupCells == nullptr || wrcWarmupIndirectArgs == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create WRC warmup buffers");
         return false;
@@ -699,7 +691,6 @@ void RhiIdTech8GiPass::Destroy()
     RetireBindingSet(wrcWarmupShadeSet);
     RetireBuffer(wrcWarmupCells);
     RetireBuffer(wrcWarmupIndirectArgs);
-    RetireBuffer(wrcWarmupDispatchArgsBuf);
     RetireTexture(fallbackBlackTex);
     RetireTexture(fallbackBlackUIntTex);
     RetireTexture(fallbackHiZTex);
@@ -1196,13 +1187,13 @@ void RhiIdTech8GiPass::DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint
     }
 
     BarrierWrcWarmupBuffers(pCommandList);
-    pCommandList->copyBuffer(wrcWarmupDispatchArgsBuf, 0u, wrcWarmupIndirectArgs, 0u, 16u);
-    BarrierWrcWarmupBuffers(pCommandList);
+    pCommandList->setBufferState(wrcWarmupIndirectArgs, nvrhi::ResourceStates::IndirectArgument);
+    pCommandList->commitBarriers();
 
     {
         nvrhi::ComputeState state;
         state.pipeline = wrcWarmupShadePipeline;
-        state.setIndirectParams(wrcWarmupDispatchArgsBuf);
+        state.setIndirectParams(wrcWarmupIndirectArgs);
         state.addBindingSet(target.tlasSet);
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(target.uniformSet);
@@ -1279,8 +1270,6 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
     const uint32_t fgH = (height + fgStep - 1u) / fgStep;
     pCommandList->dispatch((fgW + 7u) / 8u, (fgH + 7u) / 8u, 1u);
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_FINAL_GATHER);
-
-    DispatchWrcWarmup(pCommandList, frameIndex, target);
 }
 
 struct DenoiseIoTextures
@@ -1393,8 +1382,10 @@ void RhiIdTech8GiPass::DispatchSeparableDenoisePair(nvrhi::ICommandList *pComman
 {
     const uint32_t fgW = fgDims[0];
     const uint32_t fgH = fgDims[1];
-    const uint32_t groupsH = (((fgW + stride - 1u) / stride + 63u) / 64u) * stride;
-    const uint32_t groupsV = (((fgH + stride - 1u) / stride + 63u) / 64u) * stride;
+    const uint32_t groupsH = (((fgW + stride - 1u) / stride + 7u) / 8u) * stride;
+    const uint32_t groupsHY = (fgH + 7u) / 8u;
+    const uint32_t groupsV = (((fgH + stride - 1u) / stride + 7u) / 8u) * stride;
+    const uint32_t groupsVX = (fgW + 7u) / 8u;
     const uint32_t pushH = stride << 1u;
     const uint32_t pushV = (stride << 1u) | 1u;
 
@@ -1405,7 +1396,7 @@ void RhiIdTech8GiPass::DispatchSeparableDenoisePair(nvrhi::ICommandList *pComman
         state.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(state);
         pCommandList->setPushConstants(&pushH, sizeof(pushH));
-        pCommandList->dispatch(groupsH, fgH, 1u);
+        pCommandList->dispatch(groupsH, groupsHY, 1u);
     }
 
     {
@@ -1415,7 +1406,7 @@ void RhiIdTech8GiPass::DispatchSeparableDenoisePair(nvrhi::ICommandList *pComman
         state.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(state);
         pCommandList->setPushConstants(&pushV, sizeof(pushV));
-        pCommandList->dispatch(groupsV, fgW, 1u);
+        pCommandList->dispatch(groupsV, groupsVX, 1u);
     }
 }
 
@@ -1471,9 +1462,8 @@ bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &ta
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, target.fbTextures[3]));  // SurfacePosition
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, target.fbTextures[5]));  // Throughput
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.fbTextures[9]));  // ViewDepth
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[8]));  // Motion
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[13])); // IsSky
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[14])); // ScreenEmisRT
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[13])); // IsSky
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[14])); // ScreenEmisRT
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, ssdoRaw));
         ssdoTraceSet[frameIndex] = device->createBindingSet(desc, ssdoTraceLayout);
     }
@@ -1814,6 +1804,7 @@ void RhiIdTech8GiPass::DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pComma
 
     DispatchFinalGather(pCommandList, frameIndex, target, inputs.width, inputs.height, fgStep);
     DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, fgStep, curSlot, inputs.ssdoEnabled, resetHistory);
+    DispatchWrcWarmup(pCommandList, frameIndex, target);
 
     SpecularDispatchParams specParams;
     specParams.fgStep = fgStep;
@@ -1838,8 +1829,84 @@ void RhiIdTech8GiPass::DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pComma
 
 void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
 {
-    DispatchSsdo(pCommandList, frameIndex, inputs);
-    DispatchFinalGatherAndUpscale(pCommandList, frameIndex, inputs);
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    const bool runSsdo = ValidateSsdoInputs(frameIndex, inputs);
+    const bool runFg = ValidateFinalGatherInputs(frameIndex, inputs);
+    if (!runSsdo && !runFg)
+    {
+        return;
+    }
+    if (!runSsdo)
+    {
+        DispatchFinalGatherAndUpscale(pCommandList, frameIndex, inputs);
+        return;
+    }
+    if (!runFg)
+    {
+        DispatchSsdo(pCommandList, frameIndex, inputs);
+        return;
+    }
+
+    UpdateSsdoEnableTransition(true);
+    UpdateFgEnableTransition(true);
+
+    const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
+    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, true, true))
+    {
+        return;
+    }
+
+    ClearPendingTextures(pCommandList);
+
+    FrameTarget &target = targets[frameIndex];
+    if (!EnsureFramebufferWraps(target, frameIndex, inputs) || !PrepareSharedSets(target, inputs))
+    {
+        return;
+    }
+
+    for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->beginTrackingTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    textureTable->TrackPendingTextures(pCommandList);
+
+    DispatchSsdoPasses(pCommandList, frameIndex, target, inputs.width, inputs.height, subpassTimers);
+    prevSsdoEnabled = true;
+
+    const uint32_t curSlot = giTemporalSeq & 1u;
+    const bool resetHistory = fgHistoryResetPending;
+    nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
+        ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
+        : fallbackBlackTex.Get();
+
+    DispatchFinalGather(pCommandList, frameIndex, target, inputs.width, inputs.height, fgStep);
+    DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, fgStep, curSlot, true, resetHistory);
+    DispatchWrcWarmup(pCommandList, frameIndex, target);
+
+    SpecularDispatchParams specParams;
+    specParams.fgStep = fgStep;
+    specParams.curSlot = curSlot;
+    specParams.resetHistory = resetHistory;
+    specParams.pScreenPrev = pScreenPrev;
+    specParams.screenPrevValid = screenCaptureCount > 0;
+    DispatchHiZAndSpecular(pCommandList, frameIndex, target, specParams);
+
+    fgHistoryResetPending = false;
+    giTemporalSeq++;
+
+    prevFinalGatherEnabled = true;
+    RefreshComposeSets(frameIndex, true, true);
+
+    for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->setTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
 }
 
 bool RhiIdTech8GiPass::ValidateParallelFrameInputs(uint32_t frameIndex, const RenderInputs &inputs)

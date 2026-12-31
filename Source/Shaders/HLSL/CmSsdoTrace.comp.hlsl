@@ -27,9 +27,8 @@
 [[vk::binding(1, DESC_SET_SSDO_TRACE)]] Texture2D<float4> g_ssdoSurfacePosition;
 [[vk::binding(2, DESC_SET_SSDO_TRACE)]] Texture2D<float4> g_ssdoThroughput;
 [[vk::binding(3, DESC_SET_SSDO_TRACE)]] Texture2D<float4> g_ssdoViewDepth;
-[[vk::binding(4, DESC_SET_SSDO_TRACE)]] Texture2D<float4> g_ssdoMotion;
-[[vk::binding(5, DESC_SET_SSDO_TRACE)]] Texture2D<uint4>  g_ssdoIsSky;
-[[vk::binding(6, DESC_SET_SSDO_TRACE)]] Texture2D<uint4>  g_ssdoScreenEmisRT;
+[[vk::binding(4, DESC_SET_SSDO_TRACE)]] Texture2D<uint4>  g_ssdoIsSky;
+[[vk::binding(5, DESC_SET_SSDO_TRACE)]] Texture2D<uint4>  g_ssdoScreenEmisRT;
 
 [[vk::binding(16, DESC_SET_SSDO_TRACE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outSsdoRaw;
 
@@ -59,12 +58,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 surfNorm = decodeNormal(g_ssdoNormal.Load(int3(cbPix, 0)).r);
     const float depthCurr = g_ssdoViewDepth.Load(int3(cbPix, 0)).r;
     const bool invalidOrReflRefr =
+        (globalUniform.ssdoParams.x <= 0.5) ||
         (g_ssdoIsSky.Load(int3(cbPix, 0)).r != 0u) ||
         !(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) ||
         (g_ssdoThroughput.Load(int3(cbPix, 0)).a > 0.5);
-    const bool isEmissive = getLuminance(decodeE5B9G9R9(g_ssdoScreenEmisRT.Load(int3(regPix, 0)).r)) > 0.05;
 
-    if (globalUniform.ssdoParams.x <= 0.5 || invalidOrReflRefr || isEmissive)
+    if (invalidOrReflRefr)
+    {
+        g_outSsdoRaw[outPix] = float4(surfNorm, 1.0);
+        return;
+    }
+
+    if (getLuminance(decodeE5B9G9R9(g_ssdoScreenEmisRT.Load(int3(regPix, 0)).r)) > 0.05)
     {
         g_outSsdoRaw[outPix] = float4(surfNorm, 1.0);
         return;

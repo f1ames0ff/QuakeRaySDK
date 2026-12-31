@@ -472,7 +472,6 @@ RhiRtDirectPass::~RhiRtDirectPass()
     lightVolumeHits = nullptr;
     wrcActiveCells = nullptr;
     wrcIndirectArgs = nullptr;
-    wrcDispatchArgsBuf = nullptr;
     lightVolumeLocalBuf = nullptr;
     dirtyAabbsBuf = nullptr;
     lightVolumeOctaColor = nullptr;
@@ -2344,7 +2343,6 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
           "RhiRtDirectPass radiance-cache active tags", &RhiRtDirectPass::radianceCacheActiveTags },
         { uint64_t(WRC_MAX_ACTIVE_CELLS) * 8ull,
           8u, "RhiRtDirectPass WRC active cells", &RhiRtDirectPass::wrcActiveCells },
-        { 256u, 4u, "RhiRtDirectPass WRC indirect args", &RhiRtDirectPass::wrcIndirectArgs },
         { sizeof(TransparencyFroxelProbe),
           static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
           "RhiRtDirectPass transparency froxels", &RhiRtDirectPass::transparencyFroxels },
@@ -2360,11 +2358,12 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     nvrhi::BufferDesc indirectDesc;
     indirectDesc.byteSize = 256u;
     indirectDesc.structStride = 4u;
+    indirectDesc.canHaveUAVs = true;
     indirectDesc.isDrawIndirectArgs = true;
-    indirectDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
+    indirectDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     indirectDesc.keepInitialState = true;
-    indirectDesc.debugName = "RhiRtDirectPass WRC indirect dispatch";
-    wrcDispatchArgsBuf = rhi::createBuffer(device, indirectDesc, indirectDesc.debugName);
+    indirectDesc.debugName = "RhiRtDirectPass WRC indirect args";
+    wrcIndirectArgs = rhi::createBuffer(device, indirectDesc, indirectDesc.debugName);
 
     nvrhi::BufferDesc localSrvDesc;
     localSrvDesc.byteSize = uint64_t(QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1) * 16ull;
@@ -2379,7 +2378,7 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     dirtySrvDesc.debugName = "RhiRtDirectPass light-volume dirty AABBs";
     dirtyAabbsBuf = rhi::createBuffer(device, dirtySrvDesc, dirtySrvDesc.debugName);
 
-    if (wrcDispatchArgsBuf == nullptr || lightVolumeLocalBuf == nullptr || dirtyAabbsBuf == nullptr ||
+    if (wrcIndirectArgs == nullptr || lightVolumeLocalBuf == nullptr || dirtyAabbsBuf == nullptr ||
         !EnsureOctahedralAtlasCapacity(OCTA_LOCAL_CHUNK))
     {
         return false;
@@ -2980,7 +2979,7 @@ bool RhiRtDirectPass::CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
                                              const RhiRtPrimaryPass::VertexData &vertexData) const
 {
     if (!created || !lightVolumeEnabled || !IsVolumeSplitReady() || cubemapSource == nullptr ||
-        wrcActiveCells == nullptr || wrcIndirectArgs == nullptr || wrcDispatchArgsBuf == nullptr)
+        wrcActiveCells == nullptr || wrcIndirectArgs == nullptr)
     {
         return false;
     }
@@ -2989,9 +2988,9 @@ bool RhiRtDirectPass::CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
            pTopLevel != nullptr && pUniformBuffer != nullptr && vertexData.IsComplete();
 }
 
-void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList)
+void RhiRtDirectPass::BarrierLightVolumeBuffers(nvrhi::ICommandList *pCommandList, uint32_t mask)
 {
-    const nvrhi::BufferHandle outputs[] = {
+    const nvrhi::BufferHandle outputs[6] = {
         lightVolumeProbes,
         lightVolumeHits,
         radianceCache,
@@ -3000,24 +2999,32 @@ void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandLis
         wrcIndirectArgs,
     };
 
-    for (const nvrhi::BufferHandle &buf : outputs)
+    for (uint32_t i = 0u; i < 6u; i++)
     {
-        if (buf != nullptr)
+        if ((mask & (1u << i)) != 0u && outputs[i] != nullptr)
         {
-            pCommandList->setBufferState(buf, nvrhi::ResourceStates::UnorderedAccess);
+            pCommandList->setBufferState(outputs[i], nvrhi::ResourceStates::UnorderedAccess);
         }
     }
-    if (lightVolumeOctaColor != nullptr)
+    if ((mask & (1u << 6u)) != 0u)
     {
-        pCommandList->setTextureState(
-            lightVolumeOctaColor, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-    }
-    if (lightVolumeOctaVis != nullptr)
-    {
-        pCommandList->setTextureState(
-            lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        if (lightVolumeOctaColor != nullptr)
+        {
+            pCommandList->setTextureState(
+                lightVolumeOctaColor, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        if (lightVolumeOctaVis != nullptr)
+        {
+            pCommandList->setTextureState(
+                lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
     }
     pCommandList->commitBarriers();
+}
+
+void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList)
+{
+    BarrierLightVolumeBuffers(pCommandList, 0x7Fu);
 }
 
 void RhiRtDirectPass::BarrierRadianceCache(nvrhi::ICommandList *pCommandList) const
@@ -3086,7 +3093,7 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
     }
 
     pCommandList->clearBufferUInt(wrcIndirectArgs, 0u);
-    BarrierLightVolumeOutputs(pCommandList);
+    BarrierLightVolumeBuffers(pCommandList, (1u << 5u)); // wrcIndirectArgs before trace
 
     const uint32_t activeProbes = GetActiveLightVolumeProbeCount();
     const uint32_t totalRays = activeProbes * lightVolumeRaysPerProbe;
@@ -3110,7 +3117,8 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
         pCommandList->dispatch((totalRays + 63u) / 64u, 1u, 1u);
     }
 
-    BarrierLightVolumeOutputs(pCommandList);
+    // hits, radianceCache, activeTags, wrcActiveCells, wrcIndirectArgs after trace
+    BarrierLightVolumeBuffers(pCommandList, 0x3Eu);
 
     {
         nvrhi::ComputeState state;
@@ -3124,8 +3132,8 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
         pCommandList->dispatch(1u, 1u, 1u);
     }
 
-    pCommandList->copyBuffer(wrcDispatchArgsBuf, 0u, wrcIndirectArgs, 0u, 16u);
-    BarrierLightVolumeOutputs(pCommandList);
+    pCommandList->setBufferState(wrcIndirectArgs, nvrhi::ResourceStates::IndirectArgument);
+    pCommandList->commitBarriers();
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_LV_TRACE);
     return true;
 }
@@ -3158,7 +3166,7 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
     {
         nvrhi::ComputeState state;
         state.pipeline = volumeShadePipeline;
-        state.setIndirectParams(wrcDispatchArgsBuf);
+        state.setIndirectParams(wrcIndirectArgs);
         state.addBindingSet(target.tlasSet);
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(target.uniformSet);
@@ -3175,7 +3183,8 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
         rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatchIndirect(0u);
     }
-    BarrierLightVolumeOutputs(pCommandList);
+    // hits, radianceCache, wrcIndirectArgs (restore UAV) after shade before integrate
+    BarrierLightVolumeBuffers(pCommandList, (1u << 1u) | (1u << 2u) | (1u << 5u));
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_LV_SHADE);
 
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_LV_INTEGRATE);
@@ -3194,7 +3203,8 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
         rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatch(activeProbes, 1u, 1u);
     }
-    BarrierLightVolumeOutputs(pCommandList);
+    // probes + octaColor/octaVis after integrate
+    BarrierLightVolumeBuffers(pCommandList, (1u << 0u) | (1u << 6u));
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_LV_INTEGRATE);
 }
 

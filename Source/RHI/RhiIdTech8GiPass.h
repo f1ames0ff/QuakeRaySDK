@@ -292,7 +292,6 @@ private:
 
     nvrhi::BufferHandle wrcWarmupCells;
     nvrhi::BufferHandle wrcWarmupIndirectArgs;
-    nvrhi::BufferHandle wrcWarmupDispatchArgsBuf;
     nvrhi::BindingSetHandle wrcWarmupPrepSet;
     nvrhi::BindingSetHandle wrcWarmupShadeSet;
 

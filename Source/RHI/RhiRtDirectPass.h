@@ -421,6 +421,7 @@ private:
                                 nvrhi::IBuffer *pUniformBuffer,
                                 const RhiRtPrimaryPass::VertexData &vertexData) const;
     void BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList);
+    void BarrierLightVolumeBuffers(nvrhi::ICommandList *pCommandList, uint32_t mask);
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -465,7 +466,6 @@ private:
     nvrhi::BufferHandle lightVolumeHits;
     nvrhi::BufferHandle wrcActiveCells;
     nvrhi::BufferHandle wrcIndirectArgs;
-    nvrhi::BufferHandle wrcDispatchArgsBuf;
     nvrhi::BufferHandle lightVolumeLocalBuf;
     nvrhi::BufferHandle dirtyAabbsBuf;
     nvrhi::TextureHandle lightVolumeOctaColor;

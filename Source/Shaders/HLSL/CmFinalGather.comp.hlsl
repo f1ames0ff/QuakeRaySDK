@@ -205,6 +205,16 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
             skyShoulder);
     }
 
+    int hitInstId = 0;
+    int hitCustomIdx = 0;
+    unpackInstanceIdAndCustomIndex(payload.instIdAndIndex, hitInstId, hitCustomIdx);
+    if ((hitCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0)
+    {
+        return fgSoftClampRadiance(
+            max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
+            skyShoulder);
+    }
+
     float3 hitPos = (float3)0.0;
     float3 hitNormalGeom = float3(0.0, 0.0, 1.0);
     uint hitCluster = 0u;
@@ -496,8 +506,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             ? min(globalUniform.rayLength, indoorCapDist)
             : globalUniform.rayLength;
         float hitT = fgTMax;
-        const ShPayload diffPayload = traceInlineRay(
-            rayOrigin, diffDir, rayFlags | RAY_FLAG_FORCE_OPAQUE, cullMask, rayTMin, fgTMax, hitT);
+        const ShPayload diffPayload = traceInlineRayOpaque(
+            rayOrigin, diffDir, rayFlags, cullMask, rayTMin, fgTMax, hitT);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
         if (doesPayloadContainHitInfo(diffPayload))
         {

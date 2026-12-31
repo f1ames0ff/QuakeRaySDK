@@ -121,8 +121,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         ? min(globalUniform.rayLength, max(inv.cellSize * 32.0, 48.0))
         : min(globalUniform.rayLength, max(inv.cellSize * 24.0, 32.0));
     float hitT = lvTMax;
-    const ShPayload payload = traceInlineRay(
-        inv.probePosition, direction, RAY_FLAG_FORCE_OPAQUE, getIndirectIlluminationCullMask(0u),
+    const ShPayload payload = traceInlineRayOpaque(
+        inv.probePosition, direction, 0u, getIndirectIlluminationCullMask(0u),
         tMin, lvTMax, hitT);
     rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 

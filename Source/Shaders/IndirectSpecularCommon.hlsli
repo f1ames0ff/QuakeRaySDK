@@ -54,8 +54,7 @@ float3 q2EvalRefitLightVolumeSpecular(
 {
     float3 lvReflIrr = (float3)0.0;
     float3 lvNormIrr = (float3)0.0;
-    q2SampleLightVolumeOctahedralGeo(surfPos, reflDir, surfGeoNormal, toViewerDir, lvReflIrr);
-    q2SampleLightVolumeOctahedralGeo(surfPos, surfNormal, surfGeoNormal, toViewerDir, lvNormIrr);
+    q2SampleLightVolumeOctahedralPairGeo(surfPos, reflDir, surfNormal, surfGeoNormal, toViewerDir, lvReflIrr, lvNormIrr);
 
     float3 fallbackRad = max(lvReflIrr * (1.0 / M_PI), (float3)0.0);
     const float giLum = getLuminance(max(giDiffuse, (float3)0.0));

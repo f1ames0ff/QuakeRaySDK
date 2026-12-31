@@ -128,7 +128,7 @@ void AddHiZBatchBindings(nvrhi::BindingSetDesc &desc,
     else
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(
-            2u, pHiZ, nvrhi::Format::RG32_FLOAT,
+            2u, pHiZ, nvrhi::Format::RG16_FLOAT,
             nvrhi::TextureSubresourceSet(nvrhi::MipLevel(batch.baseMip - 1u), nvrhi::MipLevel(1u), 0u, 1u)));
     }
     for (uint32_t i = 0u; i < RhiIdTech8GiPass::MAX_HIZ_BATCH_MIPS; i++)
@@ -137,7 +137,7 @@ void AddHiZBatchBindings(nvrhi::BindingSetDesc &desc,
         if (i < batch.mipCount)
         {
             desc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-                slot, pHiZ, nvrhi::Format::RG32_FLOAT,
+                slot, pHiZ, nvrhi::Format::RG16_FLOAT,
                 nvrhi::TextureSubresourceSet(nvrhi::MipLevel(batch.baseMip + i), nvrhi::MipLevel(1u), 0u, 1u)));
         }
         else
@@ -154,7 +154,7 @@ nvrhi::TextureHandle CreateDummyHiZUavTexture(nvrhi::IDevice *pDevice)
     desc.width = 1u;
     desc.height = 1u;
     desc.mipLevels = 1u;
-    desc.format = nvrhi::Format::RG32_FLOAT;
+    desc.format = nvrhi::Format::RG16_FLOAT;
     desc.isShaderResource = false;
     desc.isUAV = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
@@ -351,11 +351,13 @@ bool RhiIdTech8GiPass::EnsureSpecularTargets(uint32_t width, uint32_t height, ui
     RetireTexture(specRawTex);
     specRawTex = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 spec raw");
 
-    const uint32_t newMips = ComputeHiZMipCount(width, height);
+    const uint32_t hiZW = std::max(width >> 1u, 1u);
+    const uint32_t hiZH = std::max(height >> 1u, 1u);
+    const uint32_t newMips = ComputeHiZMipCount(hiZW, hiZH);
     if (hiZDepth == nullptr || hiZMipCount != newMips)
     {
         RetireTexture(hiZDepth);
-        hiZDepth = CreateOwnedTexture(width, height, newMips, nvrhi::Format::RG32_FLOAT, "IdTech8 HiZ depth");
+        hiZDepth = CreateOwnedTexture(hiZW, hiZH, newMips, nvrhi::Format::RG16_FLOAT, "IdTech8 HiZ depth");
         hiZMipCount = (hiZDepth != nullptr) ? newMips : 0u;
     }
 
@@ -472,7 +474,9 @@ bool RhiIdTech8GiPass::EnsureHiZSets(uint32_t frameIndex, const FrameTarget &tar
     }
 
     std::array<HiZBatch, MAX_HIZ_MIPS> batches{};
-    const uint32_t batchCount = BuildHiZBatches(target.width, target.height, hiZMipCount, batches);
+    const uint32_t hiZW = std::max(target.width >> 1u, 1u);
+    const uint32_t hiZH = std::max(target.height >> 1u, 1u);
+    const uint32_t batchCount = BuildHiZBatches(hiZW, hiZH, hiZMipCount, batches);
     for (uint32_t b = 0u; b < batchCount; b++)
     {
         if (hiZBuildSets[frameIndex][b] == nullptr)
@@ -646,13 +650,15 @@ void RhiIdTech8GiPass::DispatchHiZMips(nvrhi::ICommandList *pCommandList,
                                        const FrameTarget &target)
 {
     std::array<HiZBatch, MAX_HIZ_MIPS> batches{};
-    const uint32_t batchCount = BuildHiZBatches(target.width, target.height, hiZMipCount, batches);
+    const uint32_t hiZW = std::max(target.width >> 1u, 1u);
+    const uint32_t hiZH = std::max(target.height >> 1u, 1u);
+    const uint32_t batchCount = BuildHiZBatches(hiZW, hiZH, hiZMipCount, batches);
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
     for (uint32_t b = 0u; b < batchCount; b++)
     {
         const HiZBatch &batch = batches[b];
-        const uint32_t baseW = std::max(target.width >> batch.baseMip, 1u);
-        const uint32_t baseH = std::max(target.height >> batch.baseMip, 1u);
+        const uint32_t baseW = std::max(hiZW >> batch.baseMip, 1u);
+        const uint32_t baseH = std::max(hiZH >> batch.baseMip, 1u);
         const HiZPushConstants push{ batch.baseMip, batch.mipCount };
         nvrhi::ComputeState state;
         state.pipeline = hiZBuildPipeline;
@@ -694,7 +700,7 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_TRACE);
     {
         const uint32_t screenMips = std::clamp(screenHistMipCount, 1u, RhiIdTech8GiPass::MAX_SCREEN_RADIANCE_MIPS);
-        const uint32_t specFlags = (hiZMipCount & 0xFFu) |
+        const uint32_t specFlags = ((hiZMipCount + 1u) & 0xFFu) |
                                    (params.screenPrevValid ? 0x100u : 0u) |
                                    ((screenMips & 0xFFu) << 16u);
         const uint32_t fgW = (target.width + params.fgStep - 1u) / params.fgStep;
