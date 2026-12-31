@@ -1668,6 +1668,21 @@ RhiRtGodRaysPass::Target *RhiRtGodRaysPass::PrepareFrame(uint32_t frameIndex,
 
         for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
         {
+            uint32_t duplicateOf = GOD_RAYS_IMAGE_COUNT;
+            for (uint32_t j = 0; j < i; j++)
+            {
+                if (imageHandles[j] == imageHandles[i] && imageViews[j] == imageViews[i])
+                {
+                    duplicateOf = j;
+                    break;
+                }
+            }
+            if (duplicateOf < GOD_RAYS_IMAGE_COUNT)
+            {
+                target.engineTextures[i] = target.engineTextures[duplicateOf];
+                continue;
+            }
+
             const std::string debugName = std::string("RhiRtGodRaysPass ") +
                                           ShFramebuffers_DebugNames[GOD_RAYS_IMAGES[i]] +
                                           " frame " + std::to_string(frameIndex);
@@ -1707,6 +1722,19 @@ void RhiRtGodRaysPass::AnnounceFrameImages(nvrhi::ICommandList *pCommandList, co
     // announcement is the truth and the bindings' automatic transitions start from it.
     for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
     {
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+        {
+            if (target.engineTextures[j] == target.engineTextures[i])
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+        {
+            continue;
+        }
         pCommandList->beginTrackingTextureState(
             target.engineTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
@@ -2517,11 +2545,24 @@ void RhiRtGodRaysPass::ReleaseFramebufferTarget(Target &target)
 
     if (frameContext != nullptr)
     {
-        for (nvrhi::TextureHandle &texture : target.engineTextures)
+        for (uint32_t i = 0; i < GOD_RAYS_IMAGE_COUNT; i++)
         {
-            if (texture != nullptr)
+            if (target.engineTextures[i] == nullptr)
             {
-                frameContext->Retire(texture);
+                continue;
+            }
+            bool seen = false;
+            for (uint32_t j = 0; j < i; j++)
+            {
+                if (target.engineTextures[j] == target.engineTextures[i])
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+            {
+                frameContext->Retire(target.engineTextures[i]);
             }
         }
         if (target.idleFilteredTexture != nullptr)

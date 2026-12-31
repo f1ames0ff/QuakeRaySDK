@@ -1061,6 +1061,20 @@ void RhiPostEffectPass::RecordUnderwater(RenderState &state)
 
     for (uint32_t i = 0; i < UNDERWATER_SRV_COUNT; i++)
     {
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+        {
+            if (state.pTarget->textures[UNDERWATER_SRV_SLOTS[j]] ==
+                state.pTarget->textures[UNDERWATER_SRV_SLOTS[i]])
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+        {
+            continue;
+        }
         state.inputs.pCommandList->beginTrackingTextureState(
             state.pTarget->textures[UNDERWATER_SRV_SLOTS[i]], nvrhi::AllSubresources,
             nvrhi::ResourceStates::UnorderedAccess);
@@ -1396,6 +1410,21 @@ bool RhiPostEffectPass::UpdateTargetImages(Target &target,
     {
         if (info.handles[i] == 0)
         {
+            continue;
+        }
+
+        uint32_t duplicateOf = IMAGE_COUNT;
+        for (uint32_t j = 0; j < i; j++)
+        {
+            if (info.handles[j] == info.handles[i] && info.views[j] == info.views[i])
+            {
+                duplicateOf = j;
+                break;
+            }
+        }
+        if (duplicateOf < IMAGE_COUNT)
+        {
+            target.textures[i] = target.textures[duplicateOf];
             continue;
         }
 
@@ -1950,11 +1979,24 @@ void RhiPostEffectPass::ReleaseTarget(Target &target)
 
     if (frameContext != nullptr)
     {
-        for (nvrhi::TextureHandle &texture : target.textures)
+        for (uint32_t i = 0; i < IMAGE_COUNT; i++)
         {
-            if (texture != nullptr)
+            if (target.textures[i] == nullptr)
             {
-                frameContext->Retire(texture);
+                continue;
+            }
+            bool seen = false;
+            for (uint32_t j = 0; j < i; j++)
+            {
+                if (target.textures[j] == target.textures[i])
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+            {
+                frameContext->Retire(target.textures[i]);
             }
         }
 

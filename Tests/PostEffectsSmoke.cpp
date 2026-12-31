@@ -2816,8 +2816,10 @@ nvrhi::Format MapFbVkFormat(VkFormat fmt)
     case VK_FORMAT_R32G32B32A32_SFLOAT: return nvrhi::Format::RGBA32_FLOAT;
     case VK_FORMAT_R32G32B32A32_UINT: return nvrhi::Format::RGBA32_UINT;
     case VK_FORMAT_R32G32_SFLOAT: return nvrhi::Format::RG32_FLOAT;
+    case VK_FORMAT_R32G32_UINT: return nvrhi::Format::RG32_UINT;
     case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
     case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
+    case VK_FORMAT_R16_UINT: return nvrhi::Format::R16_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
     default: Require(false, "unsupported framebuffer VkFormat"); return nvrhi::Format::UNKNOWN;
     }
@@ -3683,7 +3685,7 @@ public:
         cmd->open();
         cmd->writeTexture(finalTex, 0, 0, packedFinal.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(emisTex, 0, 0, packedEmis.data(), size_t(W) * 4u * sizeof(uint16_t));
-        cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 4u * sizeof(uint32_t));
+        cmd->writeTexture(reflRefrTex, 0, 0, zeroUint.data(), size_t(W) * 2u * sizeof(uint32_t));
         cmd->writeTexture(throughputTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(godRaysTex, 0, 0, zeroHalf.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(glassTex, 0, 0, glassHalf.data(), size_t(W) * 4u * sizeof(uint16_t));

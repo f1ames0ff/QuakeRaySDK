@@ -41,6 +41,8 @@ public:
     const VkPhysicalDeviceDriverProperties &GetDriverProperties() const;
     const VkPhysicalDeviceMemoryProperties &GetMemoryProperties() const;
     const VkPhysicalDeviceAccelerationStructurePropertiesKHR &GetASProperties() const;
+    bool SupportsOpacityMicromap() const;
+    const VkPhysicalDeviceOpacityMicromapPropertiesEXT &GetOpacityMicromapProperties() const;
 
     uint32_t GetMemoryTypeIndex(uint32_t memoryTypeBits,
                                 VkFlags requirementsMask,
@@ -52,6 +54,8 @@ private:
     VkPhysicalDeviceDriverProperties driverProperties;
     VkPhysicalDeviceMemoryProperties memoryProperties;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties;
+    VkPhysicalDeviceOpacityMicromapPropertiesEXT opacityMicromapProperties;
+    bool opacityMicromapSupported;
 };
 
 }

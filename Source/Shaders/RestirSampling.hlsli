@@ -2298,7 +2298,7 @@ Surface q2RestirFetchTapSurface(const int2 pix, out float outMetallic)
     s.roughness = mr.y;
     s.normalGeom = texelFetchNormalGeometry(pix);
     s.normal = texelFetchNormal(pix);
-    s.cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    s.cluster = unpackQ2Cluster(framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r);
     return s;
 }
 

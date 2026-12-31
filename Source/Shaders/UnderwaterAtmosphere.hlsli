@@ -213,7 +213,7 @@ void computeUnderwaterDistanceSample(
     out bool outWasSplit)
 {
     const int2 cbPix = getCheckerboardPix(renderPix);
-    const float depthWorld = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
+    const float depthWorld = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x);
     const float q2ViewDepth = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).x;
     const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
     const float4 surfPos = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0));

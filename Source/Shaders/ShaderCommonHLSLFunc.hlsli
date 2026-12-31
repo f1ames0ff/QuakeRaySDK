@@ -119,7 +119,30 @@ void unpackGeometryAndPrimitiveIndex(uint geomAndPrimIndex, out int geometryInde
     geometryIndex = int(geomAndPrimIndex & (MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT - 1));
 }
 
+uint packPrimaryPortalAndEmis(const uint portalIndex, const uint emissionBlendCode)
+{
+    return (portalIndex & 0xFFFFu) | ((emissionBlendCode & 0xFFu) << 16u);
+}
 
+uint unpackPrimaryPortalIndex(const uint packed)
+{
+    return packed & 0xFFFFu;
+}
+
+uint unpackPrimaryEmisBlendCode(const uint packed)
+{
+    return (packed >> 16u) & 0xFFu;
+}
+
+uint packQ2Cluster(const uint cluster)
+{
+    return (cluster >= 0xFFFFu) ? 0xFFFFu : cluster;
+}
+
+uint unpackQ2Cluster(const uint raw)
+{
+    return (raw >= 0xFFFFu) ? 0xFFFFFFFFu : raw;
+}
 
 #ifdef DESC_SET_GLOBAL_UNIFORM
 #ifdef DESC_SET_VERTEX_DATA
@@ -226,6 +249,13 @@ float2 getPrevScreenPos(Texture2D<float4> motionTexture, const int2 pix)
 uint q2GetPerfTier()
 {
     return globalUniform.sceneFeatureParams.y;
+}
+
+uint q2GetSecondaryNearCullMask(const uint baseMask)
+{
+    return (globalUniform.sceneFeatureParams.z != 0u)
+        ? (baseMask & ~uint(INSTANCE_MASK_WORLD_1))
+        : baseMask;
 }
 #endif
 

@@ -81,7 +81,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     bool isSky = false;
     if( needVol || needFog || needSkyForTonemap )
     {
-        virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+        virtualdepth = abs(framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r);
         isSky = isSkyPix( pix, virtualdepth );
     }
 

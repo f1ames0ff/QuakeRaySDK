@@ -78,7 +78,7 @@ float sampleWeaponDofRadius( const int2 pix )
         return 0.0;
     }
     const float resScale = ( globalUniform.renderHeight >= 256.0 ) ? ( globalUniform.renderHeight / 1080.0 ) : 1.0;
-    const float depth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+    const float depth = abs(framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r);
     return nearDofRadius( depth * getViewAxisFactor( pix ),
                           postEffectsControl.suitControl.y,
                           postEffectsControl.suitControl.z,
@@ -215,7 +215,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     bool isSky = false;
     if( needVol || needFog || needSkyForTonemap )
     {
-        virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+        virtualdepth = abs(framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r);
         isSky = isSkyPix( pix, virtualdepth );
     }
 
@@ -313,7 +313,7 @@ bool q2PrepareEvalNeighborWeight(const int2 nCbPix, const float depth_c, const f
 {
     outWDepth = 0.0;
     outWBi = 0.0;
-    const float depth_n = framebufDepthWorld_Sampled.Load(int3(nCbPix, 0)).r;
+    const float depth_n = abs(framebufDepthWorld_Sampled.Load(int3(nCbPix, 0)).r);
     if (depth_n > globalUniform.rayLength || q2PrepareIsCurrGradientSample(nCbPix, width, height))
     {
         return false;
@@ -340,7 +340,7 @@ float3 q2PrepareUnfilteredIndirectSpec(const int2 pix, const int2 cbPix)
         return raw.rgb;
     }
 
-    const float depth_c = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+    const float depth_c = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
     if (depth_c > globalUniform.rayLength)
     {
         return (float3)0.0;
@@ -440,7 +440,7 @@ SH q2PrepareUnfilteredIndirectSH(const int2 pix, const int2 cbPix)
         return newSH();
     }
 
-    const float depth_c = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r;
+    const float depth_c = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
     if (depth_c > globalUniform.rayLength)
     {
         return newSH();

@@ -469,13 +469,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);
-    const uint cluster = g_fgCluster.Load(int3(cbPix, 0)).r;
+    const uint cluster = unpackQ2Cluster(g_fgCluster.Load(int3(cbPix, 0)).r);
 
     const float3 toCam = safeNormalize(globalUniform.cameraPosition.xyz - surfPos);
     const float3 viewPush = (dot(toCam, surfNormalGeom) > 0.0) ? toCam : (float3)0.0;
     const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
     const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-    const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
+    const uint cullMask = q2GetSecondaryNearCullMask(getIndirectIlluminationCullMask(instCustomIndex));
     const uint rayFlags = getAdditionalRayFlags();
 
     const int2 bnCoord = int2(uint2(fgPix) & (BLUE_NOISE_TEXTURE_SIZE - 1u));

@@ -79,6 +79,7 @@ public:
 
     // Logs the capabilities that the RHI layer exposes.
     void LogCapabilities() const;
+    bool SupportsOpacityMicromap() const;
 
 private:
     void Print(const char *pMessage) const;

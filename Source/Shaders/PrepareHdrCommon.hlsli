@@ -101,7 +101,7 @@ float3 evalBounceSampleEmissionDelta( const int2 regSamplePix, const int2 cbSamp
     }
 
     const uint mode = decodeEmissionBlendMode(
-        framebufPrimaryToReflRefr_Sampled.Load( int3( cbSamplePix, 0 ) ).a );
+        unpackPrimaryEmisBlendCode( framebufPrimaryToReflRefr_Sampled.Load( int3( cbSamplePix, 0 ) ).g ) );
     if( mode == 0u )
     {
         return (float3)0.0;
@@ -175,7 +175,7 @@ float3 sampleGlassBackground( const int2 pix,
     outWasSplit = checkReflRefr && wasSplit( tpCenter.a );
     const bool needOwnCode = anyScreenEmis || ( checkReflRefr && tpCenter.a != 0.0 );
     const uint ownCode = needOwnCode
-        ? framebufPrimaryToReflRefr_Sampled.Load( int3( cbPix, 0 ) ).a
+        ? unpackPrimaryEmisBlendCode( framebufPrimaryToReflRefr_Sampled.Load( int3( cbPix, 0 ) ).g )
         : 0u;
     const uint emisBlendMode = decodeEmissionBlendMode( ownCode );
 #ifndef FUSED_PREPARE_HDR_NO_GLASS_BLUR

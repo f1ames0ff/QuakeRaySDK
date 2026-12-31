@@ -628,7 +628,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 toViewerDir = (viewDepth > 0.0)
         ? (-primaryRayDir)
         : safeNormalize(-g_specViewDirection.Load(int3(cbPix, 0)).xyz);
-    const uint cluster = g_specCluster.Load(int3(cbPix, 0)).r;
+    const uint cluster = unpackQ2Cluster(g_specCluster.Load(int3(cbPix, 0)).r);
     const float3 giDiffuse = decodeE5B9G9R9(g_specGiDiffuse.Load(int3(regPix, 0)).r);
     const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
     const float3 specColor = getSpecularColor(albedo, metalRough.x);
@@ -733,7 +733,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float3 viewPush = (dot(toViewerDir, surfNormalGeom) > 0.0) ? toViewerDir : (float3)0.0;
             const float3 rayOrigin = surfPos + (surfNormalGeom + viewPush) * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
             const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
-            const uint cullMask = getIndirectIlluminationCullMask(instCustomIndex);
+            const uint baseCullMask = getIndirectIlluminationCullMask(instCustomIndex);
+            const uint cullMask = (surfRoughness >= 0.25) ? q2GetSecondaryNearCullMask(baseCullMask) : baseCullMask;
             const uint rayFlags = getAdditionalRayFlags() | ((surfRoughness > 0.25) ? RAY_FLAG_FORCE_OPAQUE : 0u);
             const bool specIndoorCapped = (cluster > 0u) && !q2ClusterSeesSky(cluster);
             const float specTMax = specIndoorCapped

@@ -108,6 +108,7 @@ set(renderer_SOURCES
     Source/CubemapUploader.cpp
     Source/GeomInfoManager.cpp
     Source/VisibilityChunkGraph.cpp
+    Source/OpacityMicromap.cpp
     Source/UserFunction.cpp
     Source/QrException.cpp
     Source/DLSS.cpp
@@ -473,6 +474,14 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_light_grid_tests PRIVATE Include Source)
     add_test(NAME qray_light_grid_tests COMMAND qray_light_grid_tests)
     set_tests_properties(qray_light_grid_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_opacity_micromap_tests Tests/OpacityMicromapTests.cpp Source/OpacityMicromap.cpp)
+    target_compile_features(qray_opacity_micromap_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_opacity_micromap_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_opacity_micromap_tests PRIVATE Include Source)
+    target_link_libraries(qray_opacity_micromap_tests PRIVATE Vulkan::Headers)
+    add_test(NAME qray_opacity_micromap_tests COMMAND qray_opacity_micromap_tests)
+    set_tests_properties(qray_opacity_micromap_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_restir_reservoir_tests Tests/RestirReservoirTests.cpp)
     target_compile_features(qray_restir_reservoir_tests PRIVATE cxx_std_20)
@@ -1949,6 +1958,7 @@ install(FILES
     docs/spatial-contract.md
     docs/embedding.md
     cmake/nvrhi-max-binding-layouts.patch
+    cmake/nvrhi-opacity-micromap.patch
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 install(DIRECTORY

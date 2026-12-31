@@ -372,7 +372,7 @@ void updateRestingOnStaticMovable(
         rayDesc.TMin      = 0.0;
         rayDesc.TMax      = sweepLen + rClear;
 
-        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
         while (query.Proceed())
         {
         }
@@ -432,7 +432,7 @@ void updateRestingOnDynamic(
     rayDesc.TMin      = 0.0;
     rayDesc.TMax      = probeUp + rClear + probeDown;
 
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
     while (query.Proceed())
     {
     }
@@ -837,7 +837,7 @@ void advanceWithWorldCollision(
         rayDesc.TMin      = 0.0;
         rayDesc.TMax      = stepLen + rClear;
 
-        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, q2GetSecondaryNearCullMask(globalUniform.rayCullMaskWorld), rayDesc);
         while (query.Proceed())
         {
         }

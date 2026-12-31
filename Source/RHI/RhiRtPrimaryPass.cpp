@@ -76,9 +76,9 @@ static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 
               SET_OCCLUDER_DEPTH == 14 && PIPELINE_SET_COUNT == 15,
               "the RT set order is frozen by the engine's RT shaders");
 
-// The 30 storage images `CmPrimary.comp` writes (including `framebufQ2ParticleLayer`, cleared
+// The 29 storage images `CmPrimary.comp` writes (including `framebufQ2ParticleLayer`, cleared
 // here because inactive tiles skip `CmReflRefr`), by the engine's image indices.
-constexpr uint32_t FRAMEBUFFER_UAV_COUNT = 30;
+constexpr uint32_t FRAMEBUFFER_UAV_COUNT = 29;
 constexpr FramebufferImageIndex FRAMEBUFFER_UAV_IMAGES[FRAMEBUFFER_UAV_COUNT] =
 {
     FB_IMAGE_INDEX_ALBEDO,                       //  0  framebufAlbedo
@@ -86,7 +86,6 @@ constexpr FramebufferImageIndex FRAMEBUFFER_UAV_IMAGES[FRAMEBUFFER_UAV_COUNT] =
     FB_IMAGE_INDEX_NORMAL,                       //  3  framebufNormal
     FB_IMAGE_INDEX_NORMAL_GEOMETRY,              //  5  framebufNormalGeometry
     FB_IMAGE_INDEX_METALLIC_ROUGHNESS,           //  7  framebufMetallicRoughness
-    FB_IMAGE_INDEX_DEPTH_WORLD,                  //  9  framebufDepthWorld
     FB_IMAGE_INDEX_DEPTH_GRAD,                   // 11  framebufDepthGrad
     FB_IMAGE_INDEX_DEPTH_NDC,                    // 12  framebufDepthNdc
     FB_IMAGE_INDEX_MOTION,                       // 13  framebufMotion
@@ -112,7 +111,7 @@ constexpr FramebufferImageIndex FRAMEBUFFER_UAV_IMAGES[FRAMEBUFFER_UAV_COUNT] =
     FB_IMAGE_INDEX_Q2_SUBSURFACE,
     FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,            // 131 framebufQ2ParticleLayer (cleared for indirect reflrefr)
 };
-constexpr uint32_t VISIBILITY_BUFFER_UAV_SLOT = 10u;
+constexpr uint32_t VISIBILITY_BUFFER_UAV_SLOT = 9u;
 static_assert(FRAMEBUFFER_UAV_IMAGES[VISIBILITY_BUFFER_UAV_SLOT] == FB_IMAGE_INDEX_VISIBILITY_BUFFER,
               "VISIBILITY_BUFFER_UAV_SLOT must match FRAMEBUFFER_UAV_IMAGES");
 

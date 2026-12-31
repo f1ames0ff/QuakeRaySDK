@@ -165,7 +165,16 @@ void PatchUniformBeforeUpload(ShGlobalUniform *data, const rhi::RhiAccelStructs 
     if (!tracedFrame || accelStructs == nullptr)
     {
         data->finalGatherParams[2] = 0u;
+        data->sceneFeatureParams[2] = 0u;
         return;
+    }
+
+    const bool farChunkSplit = accelStructs->IsSecondaryFarChunkSplitActive(frameIndex);
+    data->sceneFeatureParams[2] = farChunkSplit ? 1u : 0u;
+    if (farChunkSplit)
+    {
+        data->rayCullMaskWorld |= INSTANCE_MASK_WORLD_1;
+        data->rayCullMaskWorld_Shadow |= INSTANCE_MASK_WORLD_1;
     }
 
     rhi::RhiAccelStructs::DirtyDynamicAabb dirtyAabbs[rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs] = {};
@@ -3944,6 +3953,10 @@ bool NvrhiFrameSkeleton::RecordParallelBridgeAndPrepass(uint32_t frameIndex,
     cmdBridge->open();
     BeginGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
     AssignPendingGpuParticlesToAccelStructs(sky);
+    if (sky.uniform != nullptr)
+    {
+        accelStructs->SetPerformanceTier(sky.uniform->GetData()->sceneFeatureParams[1]);
+    }
     accelStructs->BuildTopLevelFromPreparedDynamic(cmdBridge, dynInputs, worldUniformBuffer.Get());
     EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
 
@@ -4745,6 +4758,10 @@ void NvrhiFrameSkeleton::RecordSetupAccelStructs(nvrhi::ICommandList *commandLis
     BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_TLAS);
     AssignSmokeToAccelStructs(sky);
     AssignPendingGpuParticlesToAccelStructs(sky);
+    if (sky.uniform != nullptr)
+    {
+        accelStructs->SetPerformanceTier(sky.uniform->GetData()->sceneFeatureParams[1]);
+    }
     accelStructs->BuildTopLevel(commandList, frameIndex, sky.rayCullMaskWorld,
                                 sky.allowGeometryWithSkyFlag, sky.disableRayTracedGeometry,
                                 sky.particleProxies, sky.particleProxyCount);

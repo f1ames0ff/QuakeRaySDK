@@ -22,6 +22,7 @@
 #include "RHI/NvrhiRequirements.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,8 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
     , driverProperties{}
     , memoryProperties{}
     , asProperties{}
+    , opacityMicromapProperties{}
+    , opacityMicromapSupported(false)
 {
     const QrayGpuRequirements defaultRequirements = {};
     const QrayGpuRequirements &requirements =
@@ -118,6 +121,35 @@ PhysicalDevice::PhysicalDevice(VkInstance instance, VkSurfaceKHR surface,
 
         vkGetPhysicalDeviceMemoryProperties(physDevice, &memoryProperties);
 
+        uint32_t extCount = 0;
+        if (vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0)
+        {
+            std::vector<VkExtensionProperties> exts(extCount);
+            vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &extCount, exts.data());
+            const bool hasOmmExt = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties &e) {
+                return std::strcmp(e.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0;
+            });
+            if (hasOmmExt)
+            {
+                VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeatures{};
+                ommFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+                VkPhysicalDeviceFeatures2 ommFeatures2{};
+                ommFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                ommFeatures2.pNext = &ommFeatures;
+                vkGetPhysicalDeviceFeatures2(physDevice, &ommFeatures2);
+                if (ommFeatures.micromap == VK_TRUE)
+                {
+                    opacityMicromapSupported = true;
+                    opacityMicromapProperties.sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
+                    VkPhysicalDeviceProperties2 ommProps2{};
+                    ommProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                    ommProps2.pNext = &opacityMicromapProperties;
+                    vkGetPhysicalDeviceProperties2(physDevice, &ommProps2);
+                }
+            }
+        }
+
         break;
     }
 
@@ -198,4 +230,14 @@ const VkPhysicalDeviceMemoryProperties &PhysicalDevice::GetMemoryProperties() co
 const VkPhysicalDeviceAccelerationStructurePropertiesKHR &PhysicalDevice::GetASProperties() const
 {
     return asProperties;
+}
+
+bool PhysicalDevice::SupportsOpacityMicromap() const
+{
+    return opacityMicromapSupported;
+}
+
+const VkPhysicalDeviceOpacityMicromapPropertiesEXT &PhysicalDevice::GetOpacityMicromapProperties() const
+{
+    return opacityMicromapProperties;
 }

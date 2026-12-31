@@ -166,7 +166,7 @@ struct ComposeImage
 // the three are part of the union so the per-list announcement below names their resting state and
 // the restore lists return the ones this module moves to it. The god-rays module owns their
 // contents and has to leave them in GENERAL (see the class comment).
-constexpr uint32_t COMPOSE_IMAGE_COUNT = 98;
+constexpr uint32_t COMPOSE_IMAGE_COUNT = 97;
 constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
 {
     { FB_IMAGE_INDEX_ALBEDO,                ComposeImageSize::Render }, //   0  framebufAlbedo           (adapter/gradient-reproj/atrous/PF)
@@ -178,7 +178,6 @@ constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,  ComposeImageSize::Render }, //   6  framebufNormalGeometry_Prev
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,    ComposeImageSize::Render }, //   7  framebufMetallicRoughness (reproj UAV, adapter/temporal/atrous SRV)
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, ComposeImageSize::Render }, // 8 framebufMetallicRoughness_Prev
-    { FB_IMAGE_INDEX_DEPTH_WORLD,           ComposeImageSize::Render }, //   9  framebufDepthWorld       (final SRV)
     { FB_IMAGE_INDEX_DEPTH_GRAD,            ComposeImageSize::Render }, //  11  framebufDepthGrad        (temporal/atrousLF/atrous SRV)
     { FB_IMAGE_INDEX_MOTION,                ComposeImageSize::Render }, //  13  framebufMotion           (reproj/gradientImg/temporal/final SRV)
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,     ComposeImageSize::Render }, //  14  framebufUnfilteredDirect  (adapter/final SRV)
@@ -269,8 +268,8 @@ constexpr ComposeImage COMPOSE_IMAGES[COMPOSE_IMAGE_COUNT] =
     { FB_IMAGE_INDEX_Q2_SSS_TEMP,                ComposeImageSize::Render }, // 134  framebufQ2SssTemp (sssBlur UAV)
 };
 
-static_assert(COMPOSE_IMAGE_COUNT == 98,
-              "the per-slot image arrays of RhiRtComposePass.h are sized 98 (COMPOSE_IMAGES)");
+static_assert(COMPOSE_IMAGE_COUNT == 97,
+              "the per-slot image arrays of RhiRtComposePass.h are sized 97 (COMPOSE_IMAGES)");
 
 // One item of a pass's set 0: the engine image, the binding kind and whether the item is a sampler
 // (only the TAAU history carries one). 'isUAV' selects both the layout item and the set item type;
@@ -670,6 +669,10 @@ constexpr uint32_t COMPOSE_IMAGE_NONE = COMPOSE_IMAGE_COUNT;
 // the union (which the tables' static assertions rule out for every binding).
 constexpr uint32_t FindComposeImage(FramebufferImageIndex image)
 {
+    if (image == FB_IMAGE_INDEX_DEPTH_WORLD)
+    {
+        image = FB_IMAGE_INDEX_Q2_VIEW_DEPTH;
+    }
     for (uint32_t i = 0; i < COMPOSE_IMAGE_COUNT; i++)
     {
         if (COMPOSE_IMAGES[i].image == image)

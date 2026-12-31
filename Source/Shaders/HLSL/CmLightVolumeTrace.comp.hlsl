@@ -121,8 +121,12 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         ? min(globalUniform.rayLength, max(inv.cellSize * 32.0, 48.0))
         : min(globalUniform.rayLength, max(inv.cellSize * 24.0, 32.0));
     float hitT = lvTMax;
+    const uint baseCullMask = getIndirectIlluminationCullMask(0u);
+    const uint lvCullMask = (inv.probeIndex < 2u * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
+        ? q2GetSecondaryNearCullMask(baseCullMask)
+        : baseCullMask;
     const ShPayload payload = traceInlineRayOpaque(
-        inv.probePosition, direction, 0u, getIndirectIlluminationCullMask(0u),
+        inv.probePosition, direction, 0u, lvCullMask,
         tMin, lvTMax, hitT);
     rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 

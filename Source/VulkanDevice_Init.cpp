@@ -1698,6 +1698,26 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
                            &physicalDeviceFeatures2.pNext, deviceExtensions, mlFeatures);
     Print(DescribeMlDeviceFeatures(mlFeatures).c_str());
 
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT opacityMicromapFeatures{};
+    if (physDevice->SupportsOpacityMicromap())
+    {
+        const bool ommInSupported = std::any_of(
+            supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
+            [](const VkExtensionProperties &ext) {
+                return std::strcmp(ext.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0;
+            });
+        if (ommInSupported)
+        {
+            opacityMicromapFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
+            opacityMicromapFeatures.micromap = VK_TRUE;
+            opacityMicromapFeatures.pNext = physicalDeviceFeatures2.pNext;
+            physicalDeviceFeatures2.pNext = &opacityMicromapFeatures;
+            deviceExtensions.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+        }
+    }
+#endif
+
     enabledDeviceExtensions.clear();
     for (const char *n : deviceExtensions)
     {

@@ -156,8 +156,8 @@ RsWorldFragOutput main( [[vk::location(0)]] float4 vertColor    : TEXCOORD0,
     if( emisBlendCode != 0u )
     {
         const int2  pix  = getCheckerboardPix( int2( fragCoord.xy ) );
-        const uint4 prev = framebufPrimaryToReflRefr[ pix ];
-        framebufPrimaryToReflRefr[ pix ] = uint4( prev.rgb, emisBlendCode );
+        const uint2 prev = framebufPrimaryToReflRefr[ pix ].xy;
+        framebufPrimaryToReflRefr[ pix ] = uint4( prev.x, packPrimaryPortalAndEmis( unpackPrimaryPortalIndex( prev.y ), emisBlendCode ), 0u, 0u );
     }
 
     return o;

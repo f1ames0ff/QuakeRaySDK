@@ -64,7 +64,7 @@ float3 nearDofFilter(Texture2D<float4> source, Texture2D<float4> depthTexture,
     }
 
     const float resScale = (height >= 256u) ? (float(height) / 1080.0) : 1.0;
-    const float depth = depthTexture.Load(int3(nearDofCheckerboardPix(pix, int(width)), 0)).r;
+    const float depth = abs(depthTexture.Load(int3(nearDofCheckerboardPix(pix, int(width)), 0)).r);
     const float radius = nearDofRadius(depth * axisFactor, strength, focusDistance, maxRadius * resScale);
     if (radius <= 1e-4)
     {
@@ -111,7 +111,7 @@ float3 nearDofFilter(Texture2D<float4> source, Texture2D<float4> depthTexture,
                     continue;
                 }
 
-                const float sampleDepth = depthTexture.Load(int3(cbPix, 0)).r;
+                const float sampleDepth = abs(depthTexture.Load(int3(cbPix, 0)).r);
                 if (!isfinite(sampleDepth) || sampleDepth <= 0.0 || sampleDepth * axisFactor >= focusDistance)
                 {
                     continue;

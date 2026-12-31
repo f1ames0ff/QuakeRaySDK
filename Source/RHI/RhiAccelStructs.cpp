@@ -27,7 +27,10 @@
 #include "../ASManager.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../GeomInfoManager.h"
+#include "../OpacityMicromap.h"
 #include "../VertexCollector.h"
+
+#include <nvrhi/vulkan.h>
 
 #include <algorithm>
 #include <chrono>
@@ -742,6 +745,7 @@ RhiAccelStructs::~RhiAccelStructs()
         }
     }
     staticBlas.clear();
+    staticOmms.clear();
     for (StaticChunkBlas &cb : staticChunkBlas)
     {
         cb.handle = nullptr;
@@ -916,6 +920,11 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
     device = pDevice;
     frameContext = pFrameContext;
     asManager = pAsManager;
+#ifdef NVRHI_VULKAN_OMM_PATCHED
+    supportsOpacityMicromap = pDevice->queryFeatureSupport(nvrhi::Feature::RayTracingOpacityMicromap);
+#else
+    supportsOpacityMicromap = false;
+#endif
 
     // The vertex-data set (RT set 3) the traced passes read. The static buffers are wrapped a second
     // time, with the stride the StructuredBuffer bindings need and the state the engine's own level
@@ -1202,6 +1211,7 @@ void RhiAccelStructs::RetireStaticSet()
     }
 
     staticBlas.clear();
+    staticOmms.clear();
     for (StaticChunkBlas &cb : staticChunkBlas)
     {
         if (cb.handle != nullptr)
@@ -1210,6 +1220,14 @@ void RhiAccelStructs::RetireStaticSet()
         }
     }
     staticChunkBlas.clear();
+    for (nvrhi::rt::OpacityMicromapHandle &omm : staticOmms)
+    {
+        if (omm != nullptr)
+        {
+            frameContext->Retire(std::move(omm));
+        }
+    }
+    staticOmms.clear();
     for (ChunkedFilterLayout &layout : chunkOrderByFilter)
     {
         layout = ChunkedFilterLayout{};
@@ -1859,6 +1877,10 @@ void AccumulateFilterFlags(uint32_t filter, FlagsT &out)
     {
         out.hasReflRefr = true;
     }
+    if ((filter & uint32_t(VertexCollectorFilterTypeFlagBits::PV_WORLD_1)) != 0u)
+    {
+        out.hasWorld1 = true;
+    }
 }
 
 template <typename FlagsT>
@@ -1889,6 +1911,7 @@ void MergeSceneFlags(FlagsT &dst, const FlagsT &src)
     dst.hasGlass |= src.hasGlass;
     dst.hasWaterOrAcid |= src.hasWaterOrAcid;
     dst.hasPortal |= src.hasPortal;
+    dst.hasWorld1 |= src.hasWorld1;
 }
 
 struct StagingRecordView
@@ -2044,6 +2067,21 @@ bool RhiAccelStructs::HasWaterOrAcidGeometry(uint32_t frameIndex) const
 bool RhiAccelStructs::HasPortalGeometry(uint32_t frameIndex) const
 {
     return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasPortal;
+}
+
+bool RhiAccelStructs::HasWorld1Geometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasWorld1;
+}
+
+bool RhiAccelStructs::IsSecondaryFarChunkSplitActive(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && secondaryFarChunkSplitActive[frameIndex];
+}
+
+bool RhiAccelStructs::ShouldDropForceNoOpaqueForOmm(uint32_t filterFlags, bool hasAttachedOmm) noexcept
+{
+    return hasAttachedOmm && IsGeometryEligibleForOmm(filterFlags, 0u, false);
 }
 
 void RhiAccelStructs::ResetStaticBuildStateForGeneration(uint32_t generation)
@@ -2542,7 +2580,14 @@ void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStruc
         geomMeta.isPartitionedNonLiquid = (liquidHandle != nullptr && liquidGeomCount > 0u);
         geomMeta.isPartitionedLiquid = false;
         RecordStaticInstanceSlot(static_cast<uint32_t>(instances.size()), geomMeta);
-        instances.push_back(MakeInstanceDesc(record, blasHandle));
+        nvrhi::rt::InstanceDesc instDesc = MakeInstanceDesc(record, blasHandle);
+        if (ShouldDropForceNoOpaqueForOmm(filter, blas != nullptr && blas->hasAttachedOmm))
+        {
+            instDesc.flags = static_cast<nvrhi::rt::InstanceFlags>(
+                static_cast<uint32_t>(instDesc.flags) &
+                ~static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque));
+        }
+        instances.push_back(instDesc);
         hasGlassInstances |= isGlassFilter;
         const bool isRefractMask = (record.mask & INSTANCE_MASK_REFRACT) != 0u;
         hasRefractInstances |= isRefractMask;
@@ -4624,11 +4669,33 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
                                                  bool disableRayTracedGeometry,
                                                  std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
-    (void)frameIndex;
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        secondaryFarChunkSplitActive[frameIndex] = false;
+    }
     if (disableRayTracedGeometry || staticChunkBlas.empty())
     {
         return;
     }
+
+    const bool sceneHasWorld1 =
+        staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1 ||
+        (frameIndex < MAX_FRAMES_IN_FLIGHT && dynamicFeatures[frameIndex].hasWorld1);
+    const VisibilityChunkDesc *chunks = visibilityChunkGraph.GetChunks();
+    const uint32_t chunkCount = visibilityChunkGraph.GetChunkCount();
+    const bool splitActive =
+        !sceneHasWorld1 &&
+        visibilityChunkGraph.IsCullingActive() &&
+        hasLastVisibilityCamera &&
+        lastVisibilityStaticGeneration == staticGeneration &&
+        chunks != nullptr && chunkCount > 0u &&
+        (rayCullMaskWorld & INSTANCE_MASK_WORLD_0) != 0u;
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        secondaryFarChunkSplitActive[frameIndex] = splitActive;
+    }
+    const float farDist = (performanceTier >= 1u) ? 48.0f : 64.0f;
+    const float farDistSq = farDist * farDist;
 
     VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
     uint8_t templateState[MAX_TOP_LEVEL_INSTANCE_COUNT] = {}; // 0 = unknown, 1 = keep, 2 = skip
@@ -4671,8 +4738,23 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
                           ((chunk.globalGeomBase & uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK))
                            << uint32_t(INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT));
         inst.instanceMask = templateInst.mask;
+        if (splitActive &&
+            (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PV_WORLD_0)) != 0u &&
+            (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_REFRACT)) == 0u &&
+            inst.instanceMask == INSTANCE_MASK_WORLD_0 &&
+            chunk.chunkId < chunkCount &&
+            PointToAabbDistanceSq(lastCameraPos, chunks[chunk.chunkId].aabbMin, chunks[chunk.chunkId].aabbMax) > farDistSq)
+        {
+            inst.instanceMask = INSTANCE_MASK_WORLD_1;
+        }
         inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
         inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
+        if (ShouldDropForceNoOpaqueForOmm(chunk.filter, chunk.hasAttachedOmm))
+        {
+            inst.flags = static_cast<nvrhi::rt::InstanceFlags>(
+                static_cast<uint32_t>(inst.flags) &
+                ~static_cast<uint32_t>(nvrhi::rt::InstanceFlags::ForceNonOpaque));
+        }
         inst.setBLAS(chunk.handle.Get());
         instances.push_back(inst);
         hasGlassInstances |= (chunk.filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
@@ -4890,11 +4972,26 @@ void RhiAccelStructs::FinalizeTopLevelBuild(nvrhi::ICommandList *pCommandList,
     filterInstanceCount = static_cast<uint32_t>(instances.size());
     RegisterChunkedStaticPreprocessSlots();
 
+    const size_t chunkStartIdx = instances.size();
     AppendStaticChunkInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
                                disableRayTracedGeometry, instances);
+    const size_t chunkEndIdx = instances.size();
     AppendInstancedTlasInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
                                  disableRayTracedGeometry, instances);
     UpdateCombinedSceneFeatures(frameIndex);
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT &&
+        secondaryFarChunkSplitActive[frameIndex] &&
+        instancedFeatures[frameIndex].hasWorld1)
+    {
+        for (size_t i = chunkStartIdx; i < chunkEndIdx; i++)
+        {
+            if (instances[i].instanceMask == INSTANCE_MASK_WORLD_1)
+            {
+                instances[i].instanceMask = INSTANCE_MASK_WORLD_0;
+            }
+        }
+        secondaryFarChunkSplitActive[frameIndex] = false;
+    }
     TryAppendPendingGpuParticleInstance(pCommandList, frameIndex, disableRayTracedGeometry, instances);
 
     tlasInstanceCount = static_cast<uint32_t>(instances.size());
@@ -5160,7 +5257,9 @@ bool RhiAccelStructs::FinalizePreparedDynamicBucket(const DynamicBucketPrep &pre
     const nvrhi::rt::AccelStructBuildFlags buildFlags =
         SelectDynamicBuildFlagsAndCommitId(createdThisFrame, blas);
     AddDynamicBuiltCounters(blas, prep.vertexCount, prep.primitiveCount);
-    const SceneFeatureFlags bucketFlags{ prep.hasReflRefr, prep.hasGlass, prep.hasWaterOrAcid, prep.hasPortal };
+    const SceneFeatureFlags bucketFlags{
+        prep.hasReflRefr, prep.hasGlass, prep.hasWaterOrAcid, prep.hasPortal, prep.hasWorld1
+    };
     MergeSceneFlags(dynamicFeatures[frameIndex], bucketFlags);
 
     if (outBatch.count < outBatch.entries.size())
