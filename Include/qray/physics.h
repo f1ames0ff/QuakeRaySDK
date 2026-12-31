@@ -75,6 +75,10 @@ typedef struct qr_kinematic_sync_s
 	qr_mesh_desc_t mesh; /* only used when brush_key is not yet registered */
 	float          origin_qu[3];
 	float          angles_deg[3]; /* pitch, yaw, roll in degrees */
+	int            user_tag;
+	int            is_static;
+	int            has_quat;
+	float          quat_xyzw[4];
 } qr_kinematic_sync_t;
 
 typedef struct qr_ragdoll_impulse_s
@@ -190,6 +194,9 @@ typedef struct qr_physics_stats_s
 	uint32_t active_chunks;
 	uint32_t dynamic_chunks;
 	uint32_t sleeping_chunks;
+	uint32_t active_rigid_bodies;
+	uint32_t awake_rigid_bodies;
+	uint32_t sleeping_rigid_bodies;
 } qr_physics_stats_t;
 
 enum
@@ -199,7 +206,9 @@ enum
 	QR_PHYS_DEBUG_FROZEN_CHUNKS     = 1u << 2,
 	QR_PHYS_DEBUG_KINEMATIC_BRUSHES = 1u << 3,
 	QR_PHYS_DEBUG_GENERIC_BODIES    = 1u << 4,
-	QR_PHYS_DEBUG_ALL               = 0x1Fu
+	QR_PHYS_DEBUG_RIGID_BODIES      = 1u << 5,
+	QR_PHYS_DEBUG_KINEMATIC_ACTORS  = 1u << 6,
+	QR_PHYS_DEBUG_ALL               = 0x7Fu
 };
 
 typedef enum qr_physics_debug_category_e
@@ -208,7 +217,10 @@ typedef enum qr_physics_debug_category_e
 	QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC   = 1,
 	QR_PHYS_DEBUG_CAT_CHUNK_FROZEN    = 2,
 	QR_PHYS_DEBUG_CAT_KINEMATIC_BRUSH = 3,
-	QR_PHYS_DEBUG_CAT_GENERIC_BODY    = 4
+	QR_PHYS_DEBUG_CAT_GENERIC_BODY    = 4,
+	QR_PHYS_DEBUG_CAT_RIGID_BODY      = 5,
+	QR_PHYS_DEBUG_CAT_RIGID_DEBRIS    = 6,
+	QR_PHYS_DEBUG_CAT_KINEMATIC_ACTOR = 7
 } qr_physics_debug_category_t;
 
 typedef enum qr_physics_debug_shape_e
@@ -305,7 +317,80 @@ typedef struct qr_physics_explosion_desc_s
 	int   weapon_class;
 	int   has_quad;
 	int   allow_dismember;
+	int   affect_rigid_bodies;
 } qr_physics_explosion_desc_t;
+
+typedef enum qr_rigid_shape_type_e
+{
+	QR_RIGID_SHAPE_BOX         = 0,
+	QR_RIGID_SHAPE_CYLINDER    = 1,
+	QR_RIGID_SHAPE_CONVEX_HULL = 2
+} qr_rigid_shape_type_t;
+
+enum
+{
+	QR_RIGID_FLAG_DEBRIS          = 1u << 0,
+	QR_RIGID_FLAG_START_SLEEPING  = 1u << 1,
+	QR_RIGID_FLAG_START_KINEMATIC = 1u << 2,
+	QR_RIGID_FLAG_CONTINUOUS      = 1u << 3,
+	QR_RIGID_FLAG_NO_SLEEP        = 1u << 4
+};
+
+typedef struct qr_rigid_body_desc_s
+{
+	int                   user_tag;
+	qr_rigid_shape_type_t shape_type;
+	uint32_t              flags;
+	float                 pos_qu[3];
+	float                 quat_xyzw[4];
+	float                 half_extents_qu[3];
+	float                 local_offset_qu[3];
+	float                 radius_qu;
+	float                 half_height_qu;
+	int                   cylinder_axis; /* 0 = X, 1 = Y, 2 = Z */
+	const float          *hull_points_local_qu;
+	uint32_t              num_hull_points;
+	float                 mass_kg;
+	float                 friction;
+	float                 restitution;
+	float                 linear_damping;
+	float                 angular_damping;
+	float                 gravity_factor;
+	float                 lin_vel_qu[3];
+	float                 ang_vel_rad[3];
+} qr_rigid_body_desc_t;
+
+typedef struct qr_rigid_body_state_s
+{
+	float pos_qu[3];
+	float quat_xyzw[4];
+	float lin_vel_qu[3];
+	float ang_vel_rad[3];
+	int   is_active;
+	int   is_kinematic;
+	int   has_ground_contact;
+} qr_rigid_body_state_t;
+
+typedef struct qr_rigid_body_contact_s
+{
+	uint32_t handle;
+	int      user_tag;
+	int      other_user_tag;
+	int      other_is_rigid_body;
+	int      other_is_kinematic;
+	float    contact_pos_qu[3];
+	float    normal_into_body[3];
+	float    closing_speed_qu;
+} qr_rigid_body_contact_t;
+
+typedef struct qr_kinematic_actor_sync_s
+{
+	uint64_t actor_key;
+	int      user_tag;
+	int      is_player;
+	float    center_qu[3];
+	float    half_extents_qu[3];
+} qr_kinematic_actor_sync_t;
 
 typedef struct qr_physics_explosion_out_s
 {
@@ -348,7 +433,30 @@ void QR_PhysicsCore_ClearRagdollsOnly (void);
 void QR_PhysicsCore_SyncKinematicBrushes (const qr_kinematic_sync_t *brushes, uint32_t count, float dt);
 int  QR_PhysicsCore_HasKinematicBrush (uint64_t brush_key);
 void QR_PhysicsCore_Step (float dt);
+void QR_PhysicsCore_StepFixed (float dt);
 void QR_PhysicsCore_GetStats (qr_physics_stats_t *out_stats);
+void QR_PhysicsCore_WakeBodiesInBox (const float mins_qu[3], const float maxs_qu[3]);
+
+uint32_t QR_PhysicsCore_CreateRigidBody (const qr_rigid_body_desc_t *desc);
+void     QR_PhysicsCore_DestroyRigidBody (uint32_t handle);
+void     QR_PhysicsCore_ClearRigidBodies (void);
+void     QR_PhysicsCore_SetRigidBodyPose (uint32_t handle, const float pos_qu[3], const float quat_xyzw[4], int wake);
+void     QR_PhysicsCore_MoveRigidBodyKinematic (uint32_t handle, const float pos_qu[3], const float quat_xyzw[4],
+                                                float dt);
+void     QR_PhysicsCore_SetRigidBodyVelocity (uint32_t handle, const float lin_vel_qu[3], const float ang_vel_rad[3],
+                                              int wake);
+void     QR_PhysicsCore_SetRigidBodyMotion (uint32_t handle, int is_kinematic);
+void     QR_PhysicsCore_SetRigidBodyGravityFactor (uint32_t handle, float gravity_factor);
+void     QR_PhysicsCore_SetRigidBodyCollisionEnabled (uint32_t handle, int enabled);
+void     QR_PhysicsCore_SetRigidBodyLiquid (uint32_t handle, int in_liquid);
+void     QR_PhysicsCore_SetRigidBodySleeping (uint32_t handle, int sleeping);
+void     QR_PhysicsCore_ApplyRigidBodyImpulse (uint32_t handle, const float impulse_ns[3],
+                                               const float world_point_qu[3]);
+void     QR_PhysicsCore_ApplyRigidBodyForce (uint32_t handle, const float force_n[3],
+                                             const float world_point_qu[3]);
+int      QR_PhysicsCore_GetRigidBodyState (uint32_t handle, qr_rigid_body_state_t *out_state);
+int      QR_PhysicsCore_PopRigidBodyContact (qr_rigid_body_contact_t *out_contact);
+void     QR_PhysicsCore_SyncKinematicActors (const qr_kinematic_actor_sync_t *actors, uint32_t count, float dt);
 
 int  QR_PhysicsCore_SpawnRagdoll (const qr_ragdoll_spawn_desc_t *desc);
 void QR_PhysicsCore_RetireRagdoll (int entnum);

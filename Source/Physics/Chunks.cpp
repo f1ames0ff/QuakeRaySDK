@@ -1695,11 +1695,13 @@ int QR_PhysicsCore_ApplyExplosionEx (const qr_physics_explosion_desc_t *desc, qr
 	                          desc->pos_qu[2] - desc->radius_qu};
 	const float maxs_qu[3] = {desc->pos_qu[0] + desc->radius_qu, desc->pos_qu[1] + desc->radius_qu,
 	                          desc->pos_qu[2] + desc->radius_qu};
-	QR_PhysicsCore_WakeRagdollsInBox (mins_qu, maxs_qu);
+	QR_PhysicsCore_WakeBodiesInBox (mins_qu, maxs_qu);
 
 	int retired = 0;
 	ChunksInternal_ApplyBlast (desc->pos_qu, desc->radius_qu, desc->damage);
 	RagdollInternal_ApplyBlast (desc, out, &retired);
+	if (desc->affect_rigid_bodies != 0)
+		RigidBodiesInternal_ApplyBlast (desc);
 	return retired;
 }
 
@@ -1715,6 +1717,7 @@ int QR_PhysicsCore_ApplyExplosion (const float pos_qu[3], float radius_qu, float
 		qr_phys::GetWorldState ().config.default_explosion_weapon_class,
 		0,
 		allow_dismember,
+		1,
 	};
 	qr_physics_explosion_out_t out {out_retired_ents, nullptr, nullptr, max_retired, 0};
 	return QR_PhysicsCore_ApplyExplosionEx (&desc, &out);

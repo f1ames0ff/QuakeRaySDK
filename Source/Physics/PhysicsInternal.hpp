@@ -38,6 +38,12 @@
 #include <algorithm>
 #include <memory>
 
+namespace JPH
+{
+class Body;
+class ContactManifold;
+} // namespace JPH
+
 namespace qr_phys
 {
 
@@ -58,7 +64,10 @@ static constexpr JPH::ObjectLayer NON_MOVING = 0;
 static constexpr JPH::ObjectLayer KINEMATIC_BRUSH = 1;
 static constexpr JPH::ObjectLayer RAGDOLL = 2;
 static constexpr JPH::ObjectLayer CHUNKS = 3; /* Phase 2 dismembered chunk layer */
-static constexpr JPH::ObjectLayer NUM_LAYERS = 4;
+static constexpr JPH::ObjectLayer RIGID_BODY = 4;
+static constexpr JPH::ObjectLayer RIGID_DEBRIS = 5;
+static constexpr JPH::ObjectLayer KINEMATIC_ACTOR = 6;
+static constexpr JPH::ObjectLayer NUM_LAYERS = 7;
 } // namespace Layers
 
 namespace BroadPhaseLayers
@@ -143,7 +152,25 @@ inline uint32_t EvalHitFlags (int weapon_class, float damage, int has_quad)
 		flags |= QR_PHYSICS_HIT_HEAVY_SEVER;
 	return flags;
 }
+struct DebugColliderCollector;
 bool               WorldInternal_BoxTouchesKinematicBrush (const JPH::AABox &box);
+void               WorldInternal_WakeBodiesAroundBox (const JPH::AABox &raw_box, uint64_t wake_gen);
+void               RigidBodiesInternal_ClearAll ();
+void               RigidBodiesInternal_WakeInBox (const JPH::AABox &box);
+void               RigidBodiesInternal_BeginSubstepContacts ();
+void               RigidBodiesInternal_RecordContact (const JPH::Body &inBody1, const JPH::Body &inBody2,
+                                                      const JPH::ContactManifold &inManifold, bool is_added);
+void               RigidBodiesInternal_ApplyLiquidForces (float dt);
+void               RigidBodiesInternal_ApplyBlast (const qr_physics_explosion_desc_t *desc);
+uint32_t           RigidBodiesInternal_CountActive (uint32_t *out_awake, uint32_t *out_sleeping);
+bool               RigidBodiesInternal_HasPendingKinematicMove ();
+void               RigidBodiesInternal_ClearPendingKinematicMove ();
+bool               RigidBodiesInternal_IsPlayerActorBody (uint32_t body_raw);
+int                RigidBodiesInternal_FindOtherUserTag (uint32_t body_raw, int *out_is_rb, int *out_is_kin);
+void               RigidBodiesInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
+void               WorldInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
+void               RagdollInternal_CollectDebugColliders (DebugColliderCollector &out);
+void               ChunksInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
 void               RagdollInternal_ClearAll ();
 void               RagdollInternal_WakeInBox (const JPH::AABox &box);
 void               RagdollInternal_AdvanceAges (float dt);
@@ -218,10 +245,6 @@ void DebugCollector_AddShapeHullEdges (DebugColliderCollector &col, qr_physics_d
                                        const JPH::Vec3 &local_shift_m, float units_per_meter);
 void DebugCollector_SetBoundsFromAABox (const JPH::AABox &box_m, float units_per_meter,
                                         qr_physics_debug_collider_t &out);
-
-void WorldInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
-void RagdollInternal_CollectDebugColliders (DebugColliderCollector &out);
-void ChunksInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
 
 } // namespace qr_phys
 
