@@ -820,16 +820,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                     float dist_z = abs(depth_curr - depth) * gradDepth;
                     const float spatial_depth_tol = lerp(2.0, 3.5, grazing_factor);
-                    if(dist_z < spatial_depth_tol)
+                    const bool geoOk = !validAnySurface ||
+                        (dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xx, yy))) > 0.85);
+                    if(dist_z < spatial_depth_tol && geoOk)
                     {
                         const float nh1 = max(0.0, dot(normal, normal_curr));
                         const float nh2 = nh1 * nh1;
                         const float nh4 = nh2 * nh2;
                         const float nh8 = nh4 * nh4;
-                        const float nh16 = nh8 * nh8;
-                        const float nh32 = nh16 * nh16;
-                        const float nh64 = nh32 * nh32;
-                        float w_hf = nh64 * nh64;
+                        float w_hf = nh8 * nh8;
 
                         spatial_moments_hf += float2(lum_p_hf * w_hf, lum_p_hf * lum_p_hf * w_hf);
                         spatial_sum_w_hf  += w_hf;
@@ -1030,9 +1029,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
 
+        const float var_temp_hf_base = temporal_sample_valid_diff
+            ? max(0.0, temporal_moments_histlen_hf.y -
+                       temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x)
+            : 0.0;
         const bool useVarianceAntilag = (globalUniform.fltEnable.y >= 0.5);
         float grad_lf = 0.0;
         float2 grad_hf_spec = (float2)0.0;
+        bool hf_patch_drop = false;
+        bool hf_tile_lit = false;
         if (!useVarianceAntilag)
         {
             const int2 grad_ipos = q2ClampGradPos(ipos, width, height);
@@ -1131,24 +1136,62 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 {
                     const float mu_hf5 = hf5_m1 / max(hf5_w, 1e-6);
                     const float var_hf5 = max(0.0, hf5_m2 / max(hf5_w, 1e-6) - mu_hf5 * mu_hf5);
-                    const float var_temp_hf = max(0.0, temporal_moments_histlen_hf.y -
-                                                  temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x);
-                    const bool is_clear_drop_hf = (lum_hist_hf > mu_hf5 * 1.35 + 0.003 * Q2_STORAGE_SCALE_HF);
-                    const float var_eff_hf = is_clear_drop_hf
-                        ? max(var_hf5, min(var_temp_hf * 0.5, max(var_hf5 * 2.0, mu_hf5 * mu_hf5 * 0.5 + 1e-5 * square(Q2_STORAGE_SCALE_HF))))
-                        : max(var_temp_hf, var_hf5);
-                    // Spatial/temporal ReSTIR correlates pixels across small neighborhoods, reducing
-                    // independent CLT samples inside noisy zones; dampen effective n only when ReSTIR
-                    // is active and within-patch noise is high so step/flash clears stay crisp.
-                    const float eff_hf5_n = (restirActive && var_hf5 > 0.20 * mu_hf5 * mu_hf5)
+                    const float max_lum_hf = max(lum_hist_hf, mu_hf5);
+                    const float rel_var_temp_hf =
+                        var_temp_hf_base / max(temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x, 1e-4);
+                    const bool spatial_noisy_hf = (var_hf5 > 0.20 * mu_hf5 * mu_hf5);
+                    // Check whether the same-plane 24x12 LDS tile still receives any direct light
+                    // (0 extra global reads): an extinguished light on a dark/GI-only wall has
+                    // tileHasLight == false and clears at full speed, whereas sparse correlated ReSTIR
+                    // on a lit wall has lit samples elsewhere in the tile and keeps correlation dampening.
+                    bool tileHasLightHf = (mu_hf5 > 0.002 * Q2_STORAGE_SCALE_HF);
+                    if (restirActive && !tileHasLightHf && mu_hf5 < lum_hist_hf &&
+                        abs(depth_curr) <= globalUniform.rayLength)
+                    {
+                        const int2 tileOrigin = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y);
+                        const float depthDenT = max(abs(depth_curr), 0.10);
+                        for (int ty = 1; ty < GROUP_SIZE_Y && !tileHasLightHf; ty += 3)
+                        {
+                            for (int tx = 2; tx < GROUP_SIZE_X; tx += 4)
+                            {
+                                const int2 tp = tileOrigin + int2(tx, ty);
+                                if (tp.x >= width || tp.y >= height)
+                                    continue;
+                                if (is_checkerboarded_surface && (((tp.x + tp.y) & 1) != center_parity))
+                                    continue;
+                                const int2 addrT = int2(tx + PRELOAD_RADIUS, ty + PRELOAD_RADIUS);
+                                const float l_t = unpackHalf2x16(ldsLoadNormalLum(addrT.y, addrT.x).y).y;
+                                if (l_t <= 0.002 * Q2_STORAGE_SCALE_HF)
+                                    continue;
+                                const float d_t = s_depth[addrT.y][addrT.x];
+                                if (abs(d_t) > globalUniform.rayLength || (depth_curr * d_t) <= 0.0)
+                                    continue;
+                                if (abs(depth_curr - d_t) / depthDenT >= 0.12)
+                                    continue;
+                                const bool fp_t = (s_spec_rough[addrT.y][addrT.x] >= 3.5);
+                                if (validPrimarySurface && (fp_t != isFirstPersonPrimary))
+                                    continue;
+                                const float3 gn_t = decodeNormal(ldsLoadGeoNormal(addrT.y, addrT.x));
+                                if (validAnySurface && dot(geo_normal_curr, gn_t) <= 0.85)
+                                    continue;
+                                tileHasLightHf = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool noisy_zone_hf = spatial_noisy_hf || (tileHasLightHf && rel_var_temp_hf > 0.15);
+                    const float var_eff_hf = max(var_temp_hf_base, var_hf5);
+                    const float eff_hf5_n = (restirActive && noisy_zone_hf)
                         ? (hf5_n / (1.0 + 0.18 * max(hf5_n - 1.0, 0.0)))
                         : hf5_n;
                     const float se_hf5 = sqrt(var_eff_hf) / sqrt(eff_hf5_n);
-                    const float max_lum_hf = max(lum_hist_hf, mu_hf5);
                     const float k_hf = lerp(3.25, 2.50, saturate(globalUniform.gradientMultDiffuse));
                     const float tol_hf = max(k_hf * se_hf5, 0.12 * max_lum_hf) + 0.003 * Q2_STORAGE_SCALE_HF;
                     const float excess_hf = max(0.0, abs(lum_hist_hf - mu_hf5) - tol_hf);
                     grad_hf_spec.x = saturate(excess_hf / max(0.65 * max_lum_hf, 1e-4));
+                    const bool hf_sparse_zero_hole = (mu_hf5 <= 0.002 * Q2_STORAGE_SCALE_HF) && tileHasLightHf;
+                    hf_patch_drop = (mu_hf5 < lum_hist_hf) && (noisy_zone_hf || hf_sparse_zero_hole);
+                    hf_tile_lit = tileHasLightHf;
                 }
 
                 if ((hf5_n < 4.0 || (isDynamicSurf && hf5_n < 8.0)) &&
@@ -1219,6 +1262,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             float antilag_alpha_lf = clamp(lerp(1.0, antilag_lf_mult * grad_lf, Q2_FLT_TEMPORAL_LF), 0, 1);
             const float grad_hf_clean = saturate((grad_hf_spec.x - 0.02) / 0.98);
             float antilag_alpha_hf = clamp(lerp(1.0, antilag_hf_mult * grad_hf_clean, Q2_FLT_TEMPORAL_HF), 0, 1);
+            if (globalUniform.restirParams.x != 0u && hf_patch_drop && hf_tile_lit)
+            {
+                // Bound single-frame downward antilag under ReSTIR while the same-plane tile
+                // still receives direct light, so sparse correlated zeros cannot ratchet below steady
+                // lighting while extinguished lights on dark/GI-only walls clear at full speed.
+                antilag_alpha_hf = min(antilag_alpha_hf, 0.30);
+            }
 
             // Adjust the history length, taking the antilag factors into account
             float hist_len_hf = min(temporal_moments_histlen_hf.b * pow(1.0 - antilag_alpha_hf, 10) + 1.0, 256.0);
@@ -1238,7 +1288,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             out_color_lf = q2MixSH(temporal_color_lf, color_curr_lf, alpha_color_lf);
             out_color_hf.rgb = lerp(temporal_color_hf.rgb, color_curr_hf.rgb, alpha_color_hf);
 
-            out_moments_histlen_hf.rg = lerp(temporal_moments_histlen_hf.rg, spatial_moments_hf.rg, alpha_moments_hf);
+            const float out_m1_hf = lerp(temporal_moments_histlen_hf.x, lum_curr_hf, alpha_moments_hf);
+            const float step_var_w_hf = 1.0 - smoothstep(0.05, 0.35, grad_hf_clean);
+            const float diff_m1_hf = temporal_moments_histlen_hf.x - lum_curr_hf;
+            const float spatial_var3_hf = max(0.0, spatial_moments_hf.y - spatial_moments_hf.x * spatial_moments_hf.x);
+            const float out_var_hf = (temporal_moments_histlen_hf.b <= 3.0)
+                ? lerp(var_temp_hf_base, spatial_var3_hf, alpha_moments_hf)
+                : (var_temp_hf_base * (1.0 - alpha_moments_hf)
+                   + step_var_w_hf * alpha_moments_hf * (1.0 - alpha_moments_hf) * diff_m1_hf * diff_m1_hf);
+            out_moments_histlen_hf.x = out_m1_hf;
+            out_moments_histlen_hf.y = out_m1_hf * out_m1_hf + out_var_hf;
             out_moments_histlen_hf.b = hist_len_hf;
             out_moments_histlen_hf.a = hist_len_lf;
         }
@@ -1325,13 +1384,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         continue;
                     const float dz5 = abs(depth_curr - d5) * gradDepth;
                     const float nd5 = max(0.0, dot(normal_curr, n5));
-                    if (dz5 < sp5_depth_tol && nd5 > 0.7)
+                    const bool geoOk5 = !validAnySurface ||
+                        (dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xx5, yy5))) > 0.85);
+                    if (dz5 < sp5_depth_tol && geoOk5 && nd5 > 0.5)
                     {
                         const float nd2 = nd5 * nd5;
                         const float nd4 = nd2 * nd2;
-                        const float nd8 = nd4 * nd4;
-                        const float nd16 = nd8 * nd8;
-                        const float w5 = nd16 * nd16;
+                        const float w5 = nd4 * nd4;
                         sum_mom5 += float2(l5, l5 * l5) * w5;
                         sum_w5 += w5;
                     }
