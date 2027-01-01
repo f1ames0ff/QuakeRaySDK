@@ -388,6 +388,7 @@ private:
                                   float deltaPower, bool isPowerDrop);
     void AgeDirtyLightAabbs(uint32_t frameId);
     void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
+    void RecordExtinguishedLightAabb(const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;

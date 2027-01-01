@@ -126,6 +126,36 @@ struct DynamicDirtyDecision
     float mode = kDynamicDirtyModeGeometry;
 };
 
+inline DynamicDirtyDecision ClassifyMovedDynamicDirtyAabb(const DynamicDirtyMotion &motion)
+{
+    if (motion.kind == DynamicDirtyKind::BrushMover)
+    {
+        if (motion.maxDisplacement >= kDynamicDirtyScreenStaleTranslation)
+        {
+            return { true, kDynamicDirtyModeScreenStale };
+        }
+        if (motion.maxDisplacement >= kDynamicDirtyMoverMinDisplacement)
+        {
+            return { true, kDynamicDirtyModeProbeFlush };
+        }
+        return {};
+    }
+    if (motion.bulkTranslation >= kDynamicDirtyScreenStaleTranslation)
+    {
+        return { true, kDynamicDirtyModeScreenStale };
+    }
+    if (motion.bulkTranslation >= kDynamicDirtyProbeFlushTranslation)
+    {
+        return { true, kDynamicDirtyModeProbeFlush };
+    }
+    if (motion.bulkTranslation >= kDynamicDirtyDynamicMinTranslation ||
+        motion.aabbShift >= kDynamicDirtyInPlaceAabbShift)
+    {
+        return { true, kDynamicDirtyModeGeometry };
+    }
+    return {};
+}
+
 inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &motion, bool unmatchedFallback)
 {
     if (motion.kind == DynamicDirtyKind::FirstPerson)
@@ -146,34 +176,7 @@ inline DynamicDirtyDecision ClassifyDynamicDirtyAabb(const DynamicDirtyMotion &m
     {
         return { unmatchedFallback, kDynamicDirtyModeGeometry };
     }
-
-    if (motion.kind == DynamicDirtyKind::BrushMover)
-    {
-        if (motion.maxDisplacement >= kDynamicDirtyScreenStaleTranslation)
-        {
-            return { true, kDynamicDirtyModeScreenStale };
-        }
-        if (motion.maxDisplacement >= kDynamicDirtyMoverMinDisplacement)
-        {
-            return { true, kDynamicDirtyModeProbeFlush };
-        }
-        return {};
-    }
-
-    if (motion.bulkTranslation >= kDynamicDirtyScreenStaleTranslation)
-    {
-        return { true, kDynamicDirtyModeScreenStale };
-    }
-    if (motion.bulkTranslation >= kDynamicDirtyProbeFlushTranslation)
-    {
-        return { true, kDynamicDirtyModeProbeFlush };
-    }
-    if (motion.bulkTranslation >= kDynamicDirtyDynamicMinTranslation ||
-        motion.aabbShift >= kDynamicDirtyInPlaceAabbShift)
-    {
-        return { true, kDynamicDirtyModeGeometry };
-    }
-    return {};
+    return ClassifyMovedDynamicDirtyAabb(motion);
 }
 
 inline float ClassifyDynamicDirtyAabbMode(const DynamicDirtyMotion &motion)

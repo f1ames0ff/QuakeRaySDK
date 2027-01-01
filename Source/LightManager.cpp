@@ -3410,6 +3410,30 @@ void qray::LightManager::RecordDynamicLightDeltaAabb(const LightGridSource &cur,
     }
 }
 
+void qray::LightManager::RecordExtinguishedLightAabb(const LightGridSource &prev, uint32_t frameId)
+{
+    auto peakIt = peakGridSources.find(prev.uid);
+    const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
+    const float peakPower = (peakIt != peakGridSources.end()) ? peakIt->second.peakPower : prev.power;
+    const float lifetimePeakPower =
+        (peakIt != peakGridSources.end()) ? peakIt->second.lifetimePeakPower : prev.power;
+    const float deltaPower = std::max(prev.power, peakPower);
+    const float effectivePower = std::max(deltaPower, lifetimePeakPower);
+    const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, deltaPower, false, true, true);
+    if (dec.emit)
+    {
+        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power, true),
+                                     ComputeDirtyLightHalfExtent(peakReach, peakPower, true));
+        const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
+        const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, dec, deltaPower, true);
+    }
+    if (peakIt != peakGridSources.end())
+    {
+        peakGridSources.erase(peakIt);
+    }
+}
+
 void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
 {
     AgeDirtyLightAabbs(frameId);
@@ -3469,30 +3493,9 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
 
     for (uint32_t i = 0u; i < prevCount; i++)
     {
-        if (prevGridSourceMatched[i] != 0u)
+        if (prevGridSourceMatched[i] == 0u)
         {
-            continue;
-        }
-        const LightGridSource &prev = prevFinalizedGridSources[i];
-        auto peakIt = peakGridSources.find(prev.uid);
-        const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
-        const float peakPower = (peakIt != peakGridSources.end()) ? peakIt->second.peakPower : prev.power;
-        const float lifetimePeakPower =
-            (peakIt != peakGridSources.end()) ? peakIt->second.lifetimePeakPower : prev.power;
-        const float deltaPower = std::max(prev.power, peakPower);
-        const float effectivePower = std::max(deltaPower, lifetimePeakPower);
-        const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, deltaPower, false, true, true);
-        if (dec.emit)
-        {
-            const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power, true),
-                                         ComputeDirtyLightHalfExtent(peakReach, peakPower, true));
-            const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
-            const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
-            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, dec, deltaPower, true);
-        }
-        if (peakIt != peakGridSources.end())
-        {
-            peakGridSources.erase(peakIt);
+            RecordExtinguishedLightAabb(prevFinalizedGridSources[i], frameId);
         }
     }
 

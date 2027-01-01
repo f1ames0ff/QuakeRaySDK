@@ -623,102 +623,86 @@ void TestDirtyLightPolicyTiers()
     CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
 }
 
-void TestDirtyLightPolicyFlashesAndWeight()
+void CheckDirtyDecision(const qray::DirtyLightDecision &d, uint32_t expScreen,
+                        uint32_t expProbe, uint32_t expTtl, const char *msg)
+{
+    const bool ok = d.emit && d.screenStaleFrames == expScreen &&
+                    d.probeStaleFrames == expProbe && d.ttlFrames == expTtl;
+    CHECK(ok, "%s", msg);
+}
+
+void TestDirtyLightPolicyProjectilesAndFlashes()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+
+    CheckDirtyDecision(ClassifyDirtyLightChange(3.5f, 0.0f, true), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "nail projectile move (power=3.5) keeps multi-bounce GI and screen cache active");
+    CheckDirtyDecision(ClassifyDirtyLightChange(3.5f, 3.5f, false), 0u, qray::kDirtyLightTtlModerateFrames,
+                       qray::kDirtyLightTtlModerateFrames,
+                       "nail projectile extinguish (power=3.5) avoids screen-stale multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(5.5f, 5.5f, false), 0u, qray::kDirtyLightTtlModerateFrames,
+                       qray::kDirtyLightTtlModerateFrames,
+                       "projectile extinguish (power=5.5) stays on mode 1 without multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(6.5f, 6.5f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright extinguish (power=6.5) promotes to mode 2");
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 0.0f, true), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "moderate projectile move (power=10.0) avoids screen-stale multi-bounce drop");
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 10.0f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright light extinguish (power=10.0) keeps mode-2 invalidation");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 1.68f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "muzzle-flash ramp tail (lifetimePeak=28.0, delta=1.68) keeps mode-2 invalidation");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 28.0f, false), 2u, qray::kDirtyLightTtlMajorFrames,
+                       qray::kDirtyLightTtlMajorFrames,
+                       "bright flash toggle keeps mode-2 invalidation");
+    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
+    CHECK(flashExtent >= 9.0f, "bright flash keeps full extent (r=%.2f)", double(flashExtent));
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 0.0f, true), 1u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright light move keeps mode-2 short screen-stale recovery");
+}
+
+void TestDirtyLightPolicyOnsetAndDecay()
 {
     using qray::ClassifyDirtyLightChange;
     using qray::ComputeDirtyLightHalfExtent;
     using qray::DirtyLightDecision;
 
-    // 4. Projectile lights stay off screen-stale; muzzle flashes / ramp tails / explosions keep mode 2.
-    const DirtyLightDecision nailMove = ClassifyDirtyLightChange(3.5f, 0.0f, true);
-    const DirtyLightDecision nailOff = ClassifyDirtyLightChange(3.5f, 3.5f, false);
-    const DirtyLightDecision proj55Off = ClassifyDirtyLightChange(5.5f, 5.5f, false);
-    const DirtyLightDecision flash65Off = ClassifyDirtyLightChange(6.5f, 6.5f, false);
-    const DirtyLightDecision boltMove = ClassifyDirtyLightChange(10.0f, 0.0f, true);
-    const DirtyLightDecision boltOff = ClassifyDirtyLightChange(10.0f, 10.0f, false);
-    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(28.0f, 1.68f, false);
-    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
-    const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
-    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
-    CHECK(nailMove.emit && nailMove.screenStaleFrames == 0u && nailMove.probeStaleFrames == 0u &&
-              nailMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
-          "nail projectile move (power=3.5) keeps multi-bounce GI and screen cache active");
-    CHECK(nailOff.emit && nailOff.screenStaleFrames == 0u &&
-              nailOff.probeStaleFrames == qray::kDirtyLightTtlModerateFrames &&
-              nailOff.ttlFrames == qray::kDirtyLightTtlModerateFrames,
-          "nail projectile extinguish (power=3.5) avoids screen-stale multi-bounce drop");
-    CHECK(proj55Off.emit && proj55Off.screenStaleFrames == 0u &&
-              proj55Off.probeStaleFrames == qray::kDirtyLightTtlModerateFrames,
-          "projectile extinguish (power=5.5) stays on mode 1 without multi-bounce drop");
-    CHECK(flash65Off.emit && flash65Off.screenStaleFrames == 2u &&
-              flash65Off.probeStaleFrames == qray::kDirtyLightTtlMajorFrames,
-          "bright extinguish (power=6.5) promotes to mode 2");
-    CHECK(boltMove.emit && boltMove.screenStaleFrames == 0u && boltMove.probeStaleFrames == 0u &&
-              boltMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
-          "moderate projectile move (power=10.0) avoids screen-stale multi-bounce drop");
-    CHECK(boltOff.emit && boltOff.screenStaleFrames == 2u &&
-              boltOff.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
-              boltOff.ttlFrames == qray::kDirtyLightTtlMajorFrames,
-          "bright light extinguish (power=10.0) keeps mode-2 invalidation");
-    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u &&
-              rampTailToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
-              rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
-          "muzzle-flash ramp tail (lifetimePeak=28.0, delta=1.68) keeps mode-2 invalidation");
-    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u &&
-              flashToggle.probeStaleFrames == qray::kDirtyLightTtlMajorFrames &&
-              flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
-          "bright flash toggle keeps mode-2 invalidation and full extent (r=%.2f)", double(flashExtent));
-    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && flashMove.probeStaleFrames == 0u &&
-              flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
-          "bright light move keeps mode-2 short screen-stale recovery");
-
-    // 4b. Bright muzzle-flash onset stays on gentle mode 0 while extinction expands up to 16 m.
-    const DirtyLightDecision flash10Onset = ClassifyDirtyLightChange(10.0f, 10.0f, false, false);
-    const DirtyLightDecision flash28Onset = ClassifyDirtyLightChange(28.0f, 28.0f, false, false);
+    CheckDirtyDecision(ClassifyDirtyLightChange(10.0f, 10.0f, false, false), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright muzzle-flash onset (10) uses mode-0 geometry freshness");
+    CheckDirtyDecision(ClassifyDirtyLightChange(28.0f, 28.0f, false, false), 0u, 0u, qray::kDirtyLightTtlMinorFrames,
+                       "bright muzzle-flash onset (28) uses mode-0 geometry freshness");
     const float flash10OnsetExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, false);
     const float flash10ExtinctExtent = ComputeDirtyLightHalfExtent(64.0f, 10.0f, true);
-    CHECK(flash10Onset.emit && flash10Onset.screenStaleFrames == 0u && flash10Onset.probeStaleFrames == 0u &&
-              flash10Onset.ttlFrames == qray::kDirtyLightTtlMinorFrames &&
-              flash28Onset.emit && flash28Onset.screenStaleFrames == 0u && flash28Onset.probeStaleFrames == 0u &&
-              flash28Onset.ttlFrames == qray::kDirtyLightTtlMinorFrames,
-          "bright muzzle-flash onset uses mode-0 geometry freshness without flushing probes");
     CHECK(flash10ExtinctExtent > 8.5f && flash10ExtinctExtent <= 16.0f &&
               flash10ExtinctExtent > flash10OnsetExtent,
           "bright flash extinction expands half-extent (onset=%.2f extinct=%.2f)",
           double(flash10OnsetExtent), double(flash10ExtinctExtent));
 
-    // 5b. screenStale decays in 2 frames while probeStale covers all 6 cascade rotations over the 8-frame TTL.
+    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
     uint32_t ttl = flashToggle.ttlFrames;
     uint32_t screenStale = flashToggle.screenStaleFrames;
     uint32_t probeStale = flashToggle.probeStaleFrames;
-    uint32_t screenStaleActiveFrames = 0u;
-    uint32_t probeStaleActiveFrames = 0u;
+    uint32_t screenActive = 0u;
+    uint32_t probeActive = 0u;
     for (uint32_t step = 0u; step < 8u && ttl > 0u; step++)
     {
-        if (screenStale > 0u)
-        {
-            screenStaleActiveFrames++;
-        }
-        if (probeStale > 0u)
-        {
-            probeStaleActiveFrames++;
-        }
+        screenActive += (screenStale > 0u) ? 1u : 0u;
+        probeActive += (probeStale > 0u) ? 1u : 0u;
         ttl--;
-        if (screenStale > 0u)
-        {
-            screenStale--;
-        }
-        if (probeStale > 0u)
-        {
-            probeStale--;
-        }
+        screenStale -= (screenStale > 0u) ? 1u : 0u;
+        probeStale -= (probeStale > 0u) ? 1u : 0u;
     }
-    CHECK(screenStaleActiveFrames == 2u && probeStaleActiveFrames == qray::kDirtyLightTtlMajorFrames &&
-              probeStale == 0u && screenStale == 0u && ttl == 0u,
+    CHECK(screenActive == 2u && probeActive == qray::kDirtyLightTtlMajorFrames,
           "screenStale lasts 2 frames and probeStale covers 8-frame TTL (screen=%u probe=%u)",
-          screenStaleActiveFrames, probeStaleActiveFrames);
+          screenActive, probeActive);
+    CHECK(probeStale == 0u && screenStale == 0u && ttl == 0u, "stale counters decay to zero");
+}
 
-    // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
+void TestDirtyLightPolicyFeatherWeight()
+{
     const float bmin[3] = { -1.0f, -1.0f, -1.0f };
     const float bmax[3] = { 1.0f, 1.0f, 1.0f };
     const float pCore[3] = { 1.10f, 0.0f, 0.0f };
@@ -730,6 +714,13 @@ void TestDirtyLightPolicyFlashesAndWeight()
     CHECK(std::fabs(wCore - 1.0f) < 1e-5f && wMid > 0.0f && wMid < 1.0f && wOut == 0.0f,
           "rounded-box dirtyWeight smoothly feathers (core=%.2f mid=%.2f out=%.2f)",
           double(wCore), double(wMid), double(wOut));
+}
+
+void TestDirtyLightPolicyFlashesAndWeight()
+{
+    TestDirtyLightPolicyProjectilesAndFlashes();
+    TestDirtyLightPolicyOnsetAndDecay();
+    TestDirtyLightPolicyFeatherWeight();
 }
 
 void TestDirtyLightExtinctionAndRocketFlux()

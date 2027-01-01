@@ -57,37 +57,8 @@ inline float ComputeDirtyLightHalfExtent(float reach, float power, bool isExtinc
     return std::min(reachBound, powerBound);
 }
 
-// Classifies a light-grid change into suppress / geometry-only / probe-flush / screen-stale tiers.
-inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower,
-                                                   bool movedOnly, bool isPowerDrop = true,
-                                                   bool isExtinction = false)
+inline DirtyLightDecision ClassifyDirtyLightDropTier(float effectivePower)
 {
-    const float minPower = (!movedOnly && isPowerDrop && isExtinction)
-        ? kDirtyLightExtinctionMinPower
-        : kDirtyLightMinPower;
-    const float minDelta = (!movedOnly && isPowerDrop && isExtinction)
-        ? kDirtyLightExtinctionMinPower
-        : kDirtyLightMinDeltaPower;
-    if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < minPower)
-    {
-        return {};
-    }
-    if (movedOnly)
-    {
-        if (effectivePower >= kDirtyLightMoveScreenStalePower)
-        {
-            return { true, 1u, 0u, kDirtyLightTtlMinorFrames };
-        }
-        return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
-    }
-    if (deltaPower < minDelta)
-    {
-        return {};
-    }
-    if (!isPowerDrop)
-    {
-        return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
-    }
     if (effectivePower >= kDirtyLightScreenStalePower)
     {
         return { true, 2u, kDirtyLightTtlMajorFrames, kDirtyLightTtlMajorFrames };
@@ -97,6 +68,34 @@ inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float d
         return { true, 0u, kDirtyLightTtlModerateFrames, kDirtyLightTtlModerateFrames };
     }
     return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
+}
+
+// Classifies a light-grid change into suppress / geometry-only / probe-flush / screen-stale tiers.
+inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower,
+                                                   bool movedOnly, bool isPowerDrop = true,
+                                                   bool isExtinction = false)
+{
+    const bool useExtFloor = (!movedOnly && isPowerDrop && isExtinction);
+    const float minPower = useExtFloor ? kDirtyLightExtinctionMinPower : kDirtyLightMinPower;
+    const float minDelta = useExtFloor ? kDirtyLightExtinctionMinPower : kDirtyLightMinDeltaPower;
+    if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < minPower)
+    {
+        return {};
+    }
+    if (movedOnly)
+    {
+        const uint32_t stale = (effectivePower >= kDirtyLightMoveScreenStalePower) ? 1u : 0u;
+        return { true, stale, 0u, kDirtyLightTtlMinorFrames };
+    }
+    if (deltaPower < minDelta)
+    {
+        return {};
+    }
+    if (!isPowerDrop)
+    {
+        return { true, 0u, 0u, kDirtyLightTtlMinorFrames };
+    }
+    return ClassifyDirtyLightDropTier(effectivePower);
 }
 
 } // namespace qray
