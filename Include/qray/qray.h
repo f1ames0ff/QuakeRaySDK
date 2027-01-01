@@ -44,7 +44,7 @@
 
 #define QR_API_VERSION "1.12.0000"
 /* Keep in sync with project(qray_renderer VERSION ...) in renderer/CMakeLists.txt. */
-#define QR_SDK_VERSION "0.97.2"
+#define QR_SDK_VERSION "0.97.6"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -2855,6 +2855,18 @@ typedef struct QrComposePostGpuTimings
 QRAPI QrResult QRCONV qrGetComposePostGpuTimings(
     QrInstance                          qrInstance,
     QrComposePostGpuTimings            *pTimings);
+
+typedef struct QrWaterGpuTimings
+{
+    QrBool32                valid;
+    float                   waterCausticsMs;
+    float                   waterMurkMs;
+    float                   liquidWavesMs;
+} QrWaterGpuTimings;
+
+QRAPI QrResult QRCONV qrGetWaterGpuTimings(
+    QrInstance                          qrInstance,
+    QrWaterGpuTimings                  *pTimings);
 
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);

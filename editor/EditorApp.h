@@ -980,6 +980,44 @@ private:
     int32_t EnsurePreviewSkinTexture(const EditorTexture &skin);
     int32_t EnsureModelSkinMaterial(const std::string &skinName);
     bool SelectPreviewModel(int32_t catalogIndex);
+    bool SelectPreviewModelByPath(const std::string &modelPath, const std::string &skinName = {},
+                                  const std::string &animName = {});
+    bool LoadStandalonePreviewModel(const std::string &modelPath);
+    void ApplyPreviewModelAnimAndSkin(const std::string &animName, const std::string &skinName);
+    bool SelectLevelEntityPart(int32_t entityIndex, int32_t partIndex);
+    void FocusCameraOnLevelEntity(int32_t entityIndex);
+    int32_t FindBoundLightIndexForEntityName(const std::string &entityName);
+    bool TryPickLevelEntity(const EditorFacePick &facePick, const float direction[3]);
+    bool TrySelectBoundLightFromEntityPick(const std::string &lightEntityName);
+    void ClearSceneSelectionForEntityPick();
+    void DrawLevelEntityPreviewLayerControls();
+    void DrawModelsTabLevelEntityInspector();
+    void DrawModelsTabLevelEntityPartSelector(const EditorLevelEntity &ent);
+    void DrawModelsTabLevelEntityBoundLightButton(const EditorLevelEntity &ent);
+    void DrawModelsTabCatalogSelector();
+    void AdvancePreviewModelMotion(float deltaSeconds);
+    void AdvancePreviewGroupAnimation(float deltaSeconds);
+    void DrawPerfOverlayIfEnabled();
+    void SubmitDynamicSceneLayers(double currentTime, float cameraFar, bool isolateModel);
+    void UploadPreviewAssemblySiblings(
+        float timeSeconds, uint32_t cluster, float scale, const float worldCenter[3],
+        const float rotation[3][3], const EditorPreviewModelFrame &rootFrame,
+        const std::vector<EditorPreviewModelJointPose> *animJoints);
+    struct PreviewSiblingPoseContext;
+    static void ComputeAssemblySiblingWorldPose(const EditorLevelEntity &ent,
+                                                const EditorLevelEntityPart &sib,
+                                                const PreviewSiblingPoseContext &ctx,
+                                                bool applyBindJoint, float outCenter[3],
+                                                float outRot[3][3], float &outScale);
+    void UploadSinglePreviewAssemblySibling(const PreviewSiblingPoseContext &ctx,
+                                            const EditorLevelEntity &ent, size_t partIdx);
+    struct ActivePreviewFrameState;
+    void UploadPreviewMultiSectionModel(const ActivePreviewFrameState &frameState,
+                                        float timeSeconds, uint32_t cluster, float scale,
+                                        const float worldCenter[3], const float rotation[3][3]);
+    void UploadPreviewSingleMeshModel(const ActivePreviewFrameState &frameState, uint32_t cluster,
+                                      float scale, const float worldCenter[3],
+                                      const float rotation[3][3]);
     void SelectPreviewModelSkin(int32_t skinIndex);
     void SelectPreviewModelSection(int32_t sectionIndex);
     std::string ActivePreviewSectionMaterialName(const EditorPreviewModelSection &section) const;
@@ -1224,6 +1262,20 @@ private:
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
     bool m_previewIsolateModel = false;
+    bool m_showDynamicLevelEntities = true;
+    uint32_t m_levelEntityCategoryMask =
+        (1u << uint32_t(EditorEntityCategory::LightFixture)) |
+        (1u << uint32_t(EditorEntityCategory::Environment)) |
+        (1u << uint32_t(EditorEntityCategory::MoveableProp));
+    int32_t m_selectedLevelEntity = -1;
+    int32_t m_selectedLevelEntityPart = 0;
+    bool m_modelsTabLevelEntitiesOnly = false;
+    int32_t m_modelsEntityCategoryFilter = -1;
+    bool m_previewFullAssembly = true;
+    bool m_previewAnimate = true;
+    int32_t m_previewSubFrame = 0;
+    float m_previewAnimTime = 0.0f;
+    std::vector<EditorEmissiveLight> m_previewLevelEntityDtalLights;
     EditorMaterialBakes m_previewMaterialBakes;
 
     // The texture browser: the request the Browse button leaves for the window, which opens on

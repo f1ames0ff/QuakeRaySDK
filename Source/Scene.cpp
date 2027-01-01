@@ -21,11 +21,51 @@
 #include "QrException.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
 
 using namespace qray;
+
+namespace
+{
+    void AtomicMinFloat(std::atomic<uint32_t> &target, float value) noexcept
+    {
+        if (!std::isfinite(value))
+        {
+            return;
+        }
+        uint32_t curBits = target.load(std::memory_order_relaxed);
+        while (value < std::bit_cast<float>(curBits))
+        {
+            const uint32_t desiredBits = std::bit_cast<uint32_t>(value);
+            if (target.compare_exchange_weak(
+                    curBits, desiredBits, std::memory_order_release, std::memory_order_relaxed))
+            {
+                return;
+            }
+        }
+    }
+
+    void AtomicMaxFloat(std::atomic<uint32_t> &target, float value) noexcept
+    {
+        if (!std::isfinite(value))
+        {
+            return;
+        }
+        uint32_t curBits = target.load(std::memory_order_relaxed);
+        while (value > std::bit_cast<float>(curBits))
+        {
+            const uint32_t desiredBits = std::bit_cast<uint32_t>(value);
+            if (target.compare_exchange_weak(
+                    curBits, desiredBits, std::memory_order_release, std::memory_order_relaxed))
+            {
+                return;
+            }
+        }
+    }
+}
 
 qray::Scene::Scene(
     VkDevice _device,
@@ -36,14 +76,12 @@ qray::Scene::Scene(
 :
     isRecordingStatic(false),
     submittedStaticInCurrentFrame(false),
-    staticAabbInitialized(false),
-    dynamicAabbInitialized(false)
+    staticAabbInitialized(false)
 {
     const float maxF = std::numeric_limits<float>::max();
     staticAabbMin[0] = staticAabbMin[1] = staticAabbMin[2] = maxF;
     staticAabbMax[0] = staticAabbMax[1] = staticAabbMax[2] = -maxF;
-    dynamicAabbMin[0] = dynamicAabbMin[1] = dynamicAabbMin[2] = maxF;
-    dynamicAabbMax[0] = dynamicAabbMax[1] = dynamicAabbMax[2] = -maxF;
+    ResetDynamicAabb();
 
     VertexCollectorFilterTypeFlags_Init();
 
@@ -60,13 +98,7 @@ qray::Scene::~Scene()
 void qray::Scene::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex)
 {
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
-    {
-        const float maxF = std::numeric_limits<float>::max();
-        std::lock_guard<std::mutex> lock(aabbMutex);
-        dynamicAabbInitialized = false;
-        dynamicAabbMin[0] = dynamicAabbMin[1] = dynamicAabbMin[2] = maxF;
-        dynamicAabbMax[0] = dynamicAabbMax[1] = dynamicAabbMax[2] = -maxF;
-    }
+    ResetDynamicAabb();
 
     geomInfoMgr->PrepareForFrame(frameIndex);
     lightManager->PrepareForFrame(cmd, frameIndex);
@@ -129,10 +161,51 @@ void qray::Scene::MergeStaticBounds(const float localMin[3], const float localMa
     MergeBoundsInto(staticAabbInitialized, staticAabbMin, staticAabbMax, localMin, localMax);
 }
 
+void qray::Scene::ResetDynamicAabb() noexcept
+{
+    const uint32_t posInfBits = std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity());
+    const uint32_t negInfBits = std::bit_cast<uint32_t>(-std::numeric_limits<float>::infinity());
+    dynamicAabbInitialized.store(false, std::memory_order_release);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        dynamicAabbMin[axis].store(posInfBits, std::memory_order_relaxed);
+        dynamicAabbMax[axis].store(negInfBits, std::memory_order_relaxed);
+    }
+}
+
+bool qray::Scene::TryLoadDynamicAabb(float outMin[3], float outMax[3]) const noexcept
+{
+    if (!dynamicAabbInitialized.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        outMin[axis] = std::bit_cast<float>(dynamicAabbMin[axis].load(std::memory_order_acquire));
+        outMax[axis] = std::bit_cast<float>(dynamicAabbMax[axis].load(std::memory_order_acquire));
+        if (!std::isfinite(outMin[axis]) || !std::isfinite(outMax[axis]) || outMin[axis] > outMax[axis])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 void qray::Scene::MergeDynamicBounds(const float localMin[3], const float localMax[3]) noexcept
 {
-    std::lock_guard<std::mutex> lock(aabbMutex);
-    MergeBoundsInto(dynamicAabbInitialized, dynamicAabbMin, dynamicAabbMax, localMin, localMax);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(localMin[axis]) || !std::isfinite(localMax[axis]) || localMin[axis] > localMax[axis])
+        {
+            return;
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        AtomicMinFloat(dynamicAabbMin[axis], localMin[axis]);
+        AtomicMaxFloat(dynamicAabbMax[axis], localMax[axis]);
+    }
+    dynamicAabbInitialized.store(true, std::memory_order_release);
 }
 
 void qray::Scene::MergeInstancedBounds(
@@ -398,19 +471,27 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
 
 bool qray::Scene::HasAABB() const
 {
+    if (dynamicAabbInitialized.load(std::memory_order_acquire))
+    {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(aabbMutex);
-    return staticAabbInitialized || dynamicAabbInitialized;
+    return staticAabbInitialized;
 }
 
 void qray::Scene::GetAABB(float outMin[3], float outMax[3]) const
 {
+    float dynMin[3] = {};
+    float dynMax[3] = {};
+    const bool hasDyn = TryLoadDynamicAabb(dynMin, dynMax);
+
     std::lock_guard<std::mutex> lock(aabbMutex);
-    if (staticAabbInitialized && dynamicAabbInitialized)
+    if (staticAabbInitialized && hasDyn)
     {
         for (int axis = 0; axis < 3; ++axis)
         {
-            outMin[axis] = std::min(staticAabbMin[axis], dynamicAabbMin[axis]);
-            outMax[axis] = std::max(staticAabbMax[axis], dynamicAabbMax[axis]);
+            outMin[axis] = std::min(staticAabbMin[axis], dynMin[axis]);
+            outMax[axis] = std::max(staticAabbMax[axis], dynMax[axis]);
         }
     }
     else if (staticAabbInitialized)
@@ -418,10 +499,10 @@ void qray::Scene::GetAABB(float outMin[3], float outMax[3]) const
         std::copy(staticAabbMin, staticAabbMin + 3, outMin);
         std::copy(staticAabbMax, staticAabbMax + 3, outMax);
     }
-    else if (dynamicAabbInitialized)
+    else if (hasDyn)
     {
-        std::copy(dynamicAabbMin, dynamicAabbMin + 3, outMin);
-        std::copy(dynamicAabbMax, dynamicAabbMax + 3, outMax);
+        std::copy(dynMin, dynMin + 3, outMin);
+        std::copy(dynMax, dynMax + 3, outMax);
     }
     else
     {
@@ -592,10 +673,8 @@ void qray::Scene::StartNewStatic()
         staticAabbInitialized = false;
         staticAabbMin[0] = staticAabbMin[1] = staticAabbMin[2] = maxF;
         staticAabbMax[0] = staticAabbMax[1] = staticAabbMax[2] = -maxF;
-        dynamicAabbInitialized = false;
-        dynamicAabbMin[0] = dynamicAabbMin[1] = dynamicAabbMin[2] = maxF;
-        dynamicAabbMax[0] = dynamicAabbMax[1] = dynamicAabbMax[2] = -maxF;
     }
+    ResetDynamicAabb();
 
     staticUniqueIDToSimpleIndex.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();

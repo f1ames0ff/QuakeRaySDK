@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <list>
 #include <shared_mutex>
@@ -77,6 +78,7 @@ public:
     void CheckForHotReload(const std::function<VkCommandBuffer()> &getCmd, uint32_t frameIndex);
 
     MaterialTextures GetMaterialTextures(uint32_t materialIndex) const;
+    std::array<MaterialTextures, 3> GetLayeredMaterialTextures(const QrLayeredMaterial &layered) const;
 
     VkBuffer GetTalCdfBuffer() const;
 

@@ -76,6 +76,37 @@ struct EditorDecorationBuildContext
     EditorRuntimeLogFn log;
 };
 
+struct EditorLevelEntityPreviewOptions
+{
+    uint32_t categoryMask = 0xFFFFFFFFu;
+    bool animate = true;
+    uint32_t maxGeometries = 512u;
+    int32_t maxDtalLights = 64;
+    const uint8_t *palette768 = nullptr;
+    const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
+    const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    std::vector<EditorEmissiveLight> *outDynamicDtalLights = nullptr;
+    EditorRuntimeLogFn log;
+};
+
+struct EditorLevelEntityPickHit
+{
+    bool hit = false;
+    int32_t entityIndex = -1;
+    int32_t partIndex = -1;
+    int32_t sectionIndex = -1;
+    float distance = 0.0f;
+    std::string materialName;
+    std::string linkedLightEntityName;
+};
+
+bool ComputeEditorJointDeltaTransform(
+    const std::vector<EditorPreviewModelJointPose> &baseJoints,
+    const std::vector<EditorPreviewModelJointPose> &animJoints,
+    std::string_view jointName,
+    const float rootOrigin[3], const float rootRotation[3][3],
+    float ioOrigin[3], float ioRotation[3][3]);
+
 struct EditorResolvedMediumVolume
 {
     std::string materialName;
@@ -222,7 +253,8 @@ public:
     static QrResult UploadSingleLight(QrInstance instance, const EditorLight &light,
                                       uint64_t uniqueID, float styleScale = 1.0f);
     QrResult UploadLights(QrInstance instance, double timeSeconds, bool animateLightStyles,
-                          const EditorRuntimeLogFn &log = {}) const;
+                          const EditorRuntimeLogFn &log = {},
+                          bool skipDynamicEntityLights = false) const;
     QrResult UploadEmissiveLights(
         QrInstance instance, float timeSeconds,
         const std::vector<EditorEmissiveLight> *extraDynamicLights = nullptr,
@@ -297,6 +329,14 @@ public:
                                   QrMaterial fallbackMaterial,
                                   const EditorRuntimeLogFn &log = {},
                                   const uint8_t *palette768 = nullptr);
+    uint32_t UploadPreviewLevelEntities(
+        QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
+        float timeSeconds, QrMaterial fallbackMaterial,
+        const EditorLevelEntityPreviewOptions &options);
+    EditorLevelEntityPickHit PickPreviewLevelEntity(
+        const float origin[3], const float direction[3], const EditorAssetSource &assets,
+        uint32_t categoryMask, float timeSeconds, bool animate,
+        const uint8_t *palette768 = nullptr);
 
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
@@ -383,6 +423,44 @@ private:
     struct DynamicDecorationFrameContext;
     struct DynamicDecorationSectionReq;
 
+    struct DynamicDecorationPreparedSection
+    {
+        size_t sectionIndex = 0u;
+        uint32_t cluster = 0u;
+        const EditorPreviewModelSection *section = nullptr;
+        std::string matName;
+        EditorMaterialParams params;
+        bool promoteToTraced = false;
+        bool uploadTraced = false;
+        bool uploadBacking = false;
+        bool uploadOverlay = false;
+        bool deformOverlayAutoSprite = false;
+        std::vector<QrVertex> worldVerts;
+        std::vector<uint32_t> worldIndices;
+        std::vector<QrVertex> tracedVerts;
+        std::vector<uint32_t> tracedIndices;
+        std::vector<QrVertex> backingVerts;
+        std::vector<QrVertex> overlayVerts;
+        std::vector<uint32_t> overlayIndices;
+    };
+
+    struct DynamicDecorationPreparedSlot
+    {
+        size_t decorationIndex = 0u;
+        const EditorModelDecoration *dec = nullptr;
+        const EditorPreviewModel *model = nullptr;
+        EditorDecorationPoseRef pose;
+        uint32_t cluster = 0u;
+        uint32_t aliasInstanceId = 0u;
+        bool isMultiSection = false;
+        bool singleActive = false;
+        std::string singleMatName;
+        EditorMaterialParams singleParams;
+        std::vector<QrVertex> singleVerts;
+        std::vector<DynamicDecorationPreparedSection> sections;
+        size_t sectionCount = 0u;
+    };
+
     int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
     void EnsureDecorationMaterial(const std::string &matName,
                                   const EditorMaterialsDocument *activeMaterialsDoc,
@@ -417,6 +495,10 @@ private:
                                               const std::vector<QrVertex> &tracedVerts,
                                               const std::vector<uint32_t> &tracedIndices,
                                               std::vector<QrVertex> &meterVertices);
+    void SubmitDynamicDecorationCutoutBacking(QrInstance instance, uint64_t backingUid,
+                                              bool hasAuthoredNormals,
+                                              const std::vector<QrVertex> &backingVerts,
+                                              const std::vector<uint32_t> &tracedIndices);
     void UploadDynamicMultiSectionTracedAndBacking(DynamicDecorationFrameContext &frame,
                                                    const EditorPreviewModelSection &sec,
                                                    const std::string &matName,
@@ -438,6 +520,26 @@ private:
                                            const EditorDecorationPoseRef &pose);
     void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
                                          const EditorModelDecoration &dec, size_t index);
+    size_t CollectActiveDynamicDecorations(float timeSeconds, const EditorAssetSource &assets,
+                                           const uint8_t *palette768);
+    void PopulateDynamicMultiSectionMetadata(DynamicDecorationPreparedSlot &slot) const;
+    void PrepareDynamicDecorationSlotMetadata(DynamicDecorationPreparedSlot &slot) const;
+    static void PrepareDynamicDecorationSectionCpu(float timeSeconds, const EditorCameraBasis &cam,
+                                                   const EditorModelDecoration &dec,
+                                                   const float poseCenter[3],
+                                                   DynamicDecorationPreparedSection &prep);
+    static void PrepareDynamicDecorationSlotCpu(float timeSeconds, const EditorCameraBasis &cam,
+                                                DynamicDecorationPreparedSlot &slot);
+    void UploadDynamicDecorationFromSlot(DynamicDecorationFrameContext &frame,
+                                         const DynamicDecorationPreparedSlot &slot);
+    void SubmitPreparedDynamicOverlay(const DynamicDecorationFrameContext &frame,
+                                      const EditorPreviewModel &model,
+                                      const DynamicDecorationPreparedSection &prep);
+    void SubmitPreparedDynamicMultiSection(DynamicDecorationFrameContext &frame,
+                                           const DynamicDecorationPreparedSlot &slot,
+                                           const DynamicDecorationPreparedSection &prep);
+    void SubmitPreparedDynamicDecoration(DynamicDecorationFrameContext &frame,
+                                         const DynamicDecorationPreparedSlot &slot);
     void ResolveUnbakedDynamicMaterial(QrInstance instance, const EditorAssetSource &assets,
                                        const std::string &shaderName,
                                        EditorDynamicMaterialResult &result);
@@ -463,6 +565,38 @@ private:
         }
     };
 
+    struct LevelEntityUploadState;
+    struct LevelEntityPartTransform;
+    struct LevelEntityPickState;
+    void UploadLevelEntityPart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx);
+    void UploadLevelEntitySection(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                  size_t secIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntityTracedSection(LevelEntityUploadState &state, size_t entIdx,
+                                        size_t partIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntitySectionOverlay(LevelEntityUploadState &state,
+                                         const EditorPreviewModel &model, bool promoteToTraced);
+    void UploadLevelEntitySimplePart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                     const LevelEntityPartTransform &xf);
+    void TryBuildLevelEntitySectionDtal(LevelEntityUploadState &state,
+                                        const LevelEntityPartTransform &xf,
+                                        bool forceEnvBase, EditorSurfaceKind kind,
+                                        bool hasAuthoredNormals);
+    struct RootJointLookup
+    {
+        const EditorLevelEntity *ent = nullptr;
+        const EditorAssetSource *assets = nullptr;
+        float timeSeconds = 0.0f;
+        bool animate = false;
+        const uint8_t *palette768 = nullptr;
+    };
+    void ResolveLevelEntityRootJoints(const RootJointLookup &lookup,
+                                      const std::vector<EditorPreviewModelJointPose> *&outBase,
+                                      const std::vector<EditorPreviewModelJointPose> *&outAnim);
+    void PickLevelEntityPart(LevelEntityPickState &state, size_t entIdx, size_t partIdx);
+    void PickLevelEntitySections(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                 const LevelEntityPartTransform &xf);
+    void PickLevelEntitySimpleMesh(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                   const LevelEntityPartTransform &xf);
     void ClearDynamicMaterialCache();
     void InvalidatePreparedEmissiveCache();
     void ClearPreparedEmissiveCache();
@@ -480,6 +614,8 @@ private:
     mutable float m_cachedScrollingSkyHalfExtent = -1.0f;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    std::vector<DynamicDecorationPreparedSlot> m_dynDecorationSlots;
+    std::unordered_set<std::string> m_registeredLevelEntityModels;
     mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;
     mutable std::vector<QrDistortionPrimitive> m_distortionScratch;
     mutable const EditorSurface *m_heatHazeCachedSurfacesData = nullptr;

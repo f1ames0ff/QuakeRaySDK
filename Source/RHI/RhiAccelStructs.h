@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -44,6 +45,7 @@ class VertexCollector;
 namespace qray::rhi
 {
 
+class RhiCommandRecorder;
 class RhiFrameContext;
 
 // The RHI copy of the engine's acceleration structures, on the RHI side of the `rhiframe` split: one
@@ -385,7 +387,33 @@ public:
         uint32_t smokePuffCount = 0;
     };
 
+    static constexpr uint32_t kMaxPreparedDynamicBuckets = 20u;
+
+    struct PreparedDynamicBatch
+    {
+        struct Entry
+        {
+            nvrhi::rt::IAccelStruct *handle = nullptr;
+            const nvrhi::rt::GeometryDesc *geometries = nullptr;
+            uint32_t geometryCount = 0u;
+            nvrhi::rt::AccelStructBuildFlags buildFlags = nvrhi::rt::AccelStructBuildFlags{};
+        };
+
+        std::array<Entry, kMaxPreparedDynamicBuckets> entries = {};
+        uint32_t count = 0u;
+    };
+
     bool PrepareDynamicTopLevelStage(nvrhi::ICommandList *pCommandList, const TopLevelDynamicInputs &inputs);
+    bool PrepareDynamicBlasParallel(nvrhi::ICommandList *pPrefixCommandList,
+                                    const TopLevelDynamicInputs &inputs,
+                                    RhiCommandRecorder *pRecorder,
+                                    PreparedDynamicBatch &outBatch);
+    void RecordDynamicTopLevelProxies(nvrhi::ICommandList *pCommandList,
+                                      const TopLevelDynamicInputs &inputs);
+    void RecordDynamicBlasShard(nvrhi::ICommandList *pCommandList,
+                                const PreparedDynamicBatch &batch,
+                                uint32_t begin,
+                                uint32_t end) const;
     bool BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCommandList,
                                           const TopLevelDynamicInputs &inputs,
                                           nvrhi::IBuffer *pUniformBuffer);
@@ -405,6 +433,7 @@ public:
     bool HasReflRefrGeometry(uint32_t frameIndex) const;
     bool HasGlassGeometry(uint32_t frameIndex) const;
     bool HasWaterOrAcidGeometry(uint32_t frameIndex) const;
+    bool HasPortalGeometry(uint32_t frameIndex) const;
     bool HasRefractInstances() const { return hasRefractInstances; }
     bool HasLiquidInstances() const { return hasLiquidInstances; }
     bool HasVisibleLiquidInFrustum(const float viewProj[16]) const;
@@ -564,8 +593,10 @@ private:
         std::vector<uint32_t> shape;
         std::vector<uint32_t> sortedEnvelopeCounts;
         std::vector<uint32_t> shapeScratch;
+        std::vector<uint32_t> sortedShapeScratch;
         std::vector<uint32_t> peakPrims;
         std::vector<uint32_t> peakVerts;
+        std::vector<uint32_t> peakVertScratch;
 
         // The topology identity of the last build and the current frame's scratch copy: equal,
         // the frame refits this structure with PerformUpdate instead of a full build.
@@ -854,6 +885,58 @@ private:
         bool allowGeometryWithSkyFlag = false;
     };
 
+    struct DynamicCopyStageInfo
+    {
+        const VertexCollector *collector = nullptr;
+        VkDeviceAddress vertexBufferAddress = 0;
+        VkDeviceAddress indexBufferAddress = 0;
+        VkDeviceAddress transformsBufferAddress = 0;
+        const VkTransformMatrixKHR *transforms = nullptr;
+    };
+
+    struct DynamicBucketPrep
+    {
+        uint32_t filter = 0u;
+        DynamicBlas *blas = nullptr;
+        const std::vector<VkAccelerationStructureGeometryKHR> *geoms = nullptr;
+        const std::vector<VkAccelerationStructureBuildRangeInfoKHR> *ranges = nullptr;
+        uint32_t listPrimitives = 0u;
+        uint64_t vertexCount = 0u;
+        uint64_t primitiveCount = 0u;
+        bool hasReflRefr = false;
+        bool hasGlass = false;
+        bool hasWaterOrAcid = false;
+        bool hasPortal = false;
+    };
+
+    struct DynamicParallelPrepContext
+    {
+        const DynamicFilterBuildContext *buildCtx = nullptr;
+        const ShGeometryInstance *stagingRecords = nullptr;
+        uint32_t stagingCapacity = 0u;
+    };
+
+    void ResetDynamicPrepareState(uint32_t frameIndex);
+    bool PrepareDynamicCopyStage(nvrhi::ICommandList *pCommandList,
+                                 const TopLevelDynamicInputs &inputs,
+                                 DynamicCopyStageInfo &outInfo);
+    uint32_t GatherDynamicBucketPreps(uint32_t frameIndex,
+                                      const DynamicFilterBuildContext &ctx,
+                                      std::array<DynamicBucketPrep, kMaxPreparedDynamicBuckets> &outPreps);
+    void PrepareDynamicBucketCpu(DynamicBucketPrep &prep, const DynamicParallelPrepContext &prepCtx);
+    void ExecuteDynamicBucketsParallel(RhiCommandRecorder *pRecorder,
+                                       DynamicBucketPrep *preps,
+                                       uint32_t prepCount,
+                                       const DynamicParallelPrepContext &prepCtx);
+    nvrhi::rt::AccelStructBuildFlags SelectDynamicBuildFlagsAndCommitId(bool createdThisFrame,
+                                                                        DynamicBlas &blas) const;
+    void AddDynamicBuiltCounters(const DynamicBlas &blas,
+                                 uint64_t vertexCount,
+                                 uint64_t primitiveCount);
+    bool FinalizePreparedDynamicBucket(const DynamicBucketPrep &prep,
+                                       uint32_t frameIndex,
+                                       PreparedDynamicBatch &outBatch);
+
     void PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, const TopLevelDynamicInputs &inputs);
     DynamicBlas *FindOrCreateDynamicBlas(uint32_t frameIndex, uint32_t filter);
     uint32_t PopulateDynamicBlasGeometry(DynamicBlas &blas,
@@ -1072,8 +1155,7 @@ private:
         float max[3];
     };
 
-    // Per-frame scratch vectors reused across AppendDynamicSlot / BuildParticleProxies.
-    std::vector<uint32_t> sortedShapeScratch;
+    // Per-frame scratch vectors reused across BuildParticleProxies / BuildVolumetricSmokeProxies.
     std::vector<ParticleAabb> particleAabbScratch;
     std::vector<ParticleAabb> smokeAabbScratch;
     const VolumetricSmokePuff *pendingSmokePuffs = nullptr;
@@ -1194,6 +1276,7 @@ private:
         bool hasReflRefr = false;
         bool hasGlass = false;
         bool hasWaterOrAcid = false;
+        bool hasPortal = false;
     };
 
     void RefreshStaticSceneFeatures(uint32_t frameIndex, bool refreshNonMovable, bool refreshMovable);

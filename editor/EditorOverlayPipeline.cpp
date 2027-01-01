@@ -18,6 +18,7 @@
 #include "EditorOverlayPipeline.h"
 
 #include "EditorLightSelection.h"
+#include "EditorParallel.h"
 #include "EditorSpatial.h"
 
 #include <algorithm>
@@ -1680,6 +1681,7 @@ void EditorOverlayCache::InvalidateOverlayGeometryCaches()
     m_cachedOverlaysData = nullptr;
     m_cachedOverlaysSize = 0;
     m_overlayCentroidsValid = false;
+    m_parallelSlots.clear();
 }
 
 void EditorOverlayCache::ClearStaticEmissiveOverlays()
@@ -2585,6 +2587,374 @@ void UploadSingleMapOverlaySurface(const MapOverlayUploadCtx &ctx, size_t surfac
                                   *ctx.scratch, ctx.staticOverlayCache);
 }
 
+constexpr size_t kParallelOverlayMinCount = 8u;
+
+void PopulateOverlayUploadMetadata(const EditorOverlaySurface &surf,
+                                   EditorOverlayUploadInput &input)
+{
+    input.cutoutUnderlay = surf.cutoutUnderlay;
+    input.tracedBase = surf.tracedBase;
+    input.metallicEnvBase = surf.metallicEnvBase;
+    input.surfaceLight = surf.surfaceLight;
+    input.baseStageIndex = surf.baseStageIndex;
+    input.firstStage = surf.firstOverlayStage;
+    input.endStage = surf.endOverlayStage;
+    input.stages = &surf.stages;
+    input.vertices = nullptr;
+    input.indices = nullptr;
+}
+
+bool ResolveMapOverlaySlotState(const MapOverlayUploadCtx &ctx, size_t surfaceIndex,
+                                EditorResolvedOverlayState &outResolved)
+{
+    const EditorOverlaySceneUploadOptions &options = *ctx.options;
+    const EditorScene &scene = *options.scene;
+    const EditorOverlaySurface &surf = scene.overlaySurfaces[surfaceIndex];
+    outResolved = {};
+    if (surf.hasInstanceColor)
+    {
+        std::copy_n(surf.instanceColor, 3, outResolved.effectiveColor);
+        outResolved.hasEffectiveColor = true;
+    }
+    if (options.overlayState != nullptr && surfaceIndex < ctx.mapCount)
+    {
+        const int32_t matchedOv =
+            (surfaceIndex < ctx.overrideMap->size()) ? (*ctx.overrideMap)[surfaceIndex] : -1;
+        outResolved = ResolveEditorOverlayInstanceState(scene, *options.overlayState, surfaceIndex,
+                                                        matchedOv);
+        return outResolved.effectiveVisible && outResolved.opacity > 1.0e-4f;
+    }
+    return true;
+}
+
+void ApplyOverlayBlendAlphaToRgbScale(const OverlayStageBlendState &blend, float effectiveAlpha,
+                                      float &ioRgbScale)
+{
+    if (blend.source == QR_BLEND_FACTOR_ONE &&
+        (blend.destination == QR_BLEND_FACTOR_ONE ||
+         blend.destination == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR))
+    {
+        ioRgbScale *= effectiveAlpha;
+    }
+}
+
+void PopulateParallelStageEmissive(const EditorOverlayCache *staticOverlayCache,
+                                   const EditorOverlayUploadInput &input,
+                                   const EditorOverlayStage &stage,
+                                   const OverlayStageBlendState &blend,
+                                   EditorOverlayParallelStage &outStage)
+{
+    outStage.uploadDynamicEmissive = false;
+    const bool addScreenEmission =
+        ShouldAddScreenEmissionToOverlayStage(input, outStage.stageIndex, stage, blend);
+    const bool useScaledDynamic =
+        blend.source == QR_BLEND_FACTOR_SRC_ALPHA && blend.destination == QR_BLEND_FACTOR_ONE;
+    const float dynamicScale =
+        useScaledDynamic ? (outStage.rgbScale * outStage.effectiveAlpha) : outStage.rgbScale;
+    if (!ShouldUploadDynamicEmissiveStage(input, addScreenEmission, dynamicScale))
+    {
+        return;
+    }
+    const float tr = std::max(0.0f, input.tintColor[0]);
+    const float tg = std::max(0.0f, input.tintColor[1]);
+    const float tb = std::max(0.0f, input.tintColor[2]);
+    if (std::max({ tr, tg, tb }) <= 1.0e-4f)
+    {
+        return;
+    }
+    const float emissionScale = std::max(0.0f, dynamicScale);
+    const QrGeometryPassThroughType passThroughType = OverlayEmissivePassThrough(stage, blend);
+    const EditorStaticEmissiveOverlayEntry staticEntry =
+        MakeStaticEmissiveEntry(input, stage, outStage.material, passThroughType, emissionScale);
+    if (staticOverlayCache != nullptr &&
+        staticOverlayCache->IsStaticEmissiveOverlayUploaded(input.overlaySurfaceIndex,
+                                                            outStage.stageIndex, staticEntry))
+    {
+        return;
+    }
+    outStage.uploadDynamicEmissive = true;
+    outStage.duplicateBackfaces = input.twoSided || !HasEffectiveTracedBase(input);
+    outStage.emissivePassThrough = passThroughType;
+    outStage.emissiveEmissionScale = emissionScale;
+    outStage.emissiveTint[0] = tr;
+    outStage.emissiveTint[1] = tg;
+    outStage.emissiveTint[2] = tb;
+}
+
+bool ShouldSkipParallelOverlayStage(const MapOverlayUploadCtx &ctx,
+                                    const EditorOverlayUploadInput &input,
+                                    const std::string &baseMap, size_t stageIndex,
+                                    OverlayStageBlendState &outBlend)
+{
+    if (ShouldSkipOverlayStagePreCheck(input, stageIndex))
+    {
+        return true;
+    }
+    const EditorOverlayStage &stage = (*input.stages)[stageIndex];
+    const std::string &activeTexture = ActiveOverlayStageTexture(stage, ctx.options->timeSeconds);
+    if (activeTexture.empty() || stage.isLightmap)
+    {
+        return true;
+    }
+    outBlend = ResolveOverlayStageBlendAndState(input, stage);
+    return !input.cutoutUnderlay && input.blendModeOverride == EditorOverlayBlendMode::Inherit &&
+           ShouldSkipTracedOverlayStage(input, baseMap, stageIndex, stage, outBlend.isAdditive,
+                                        ctx.scratch->pathScratchA, ctx.scratch->pathScratchB);
+}
+
+bool TryPrepareOverlayParallelStage(const MapOverlayUploadCtx &ctx, const std::string &baseMap,
+                                    size_t stageIndex, EditorOverlayParallelSlot &slot,
+                                    EditorOverlayParallelStage &outStage)
+{
+    const EditorOverlayUploadInput &input = slot.input;
+    OverlayStageBlendState blend;
+    if (ShouldSkipParallelOverlayStage(ctx, input, baseMap, stageIndex, blend))
+    {
+        return false;
+    }
+    const float timeSeconds = ctx.options->timeSeconds;
+    const EditorOverlayStage &stage = (*input.stages)[stageIndex];
+    float rgbScale = ComputeOverlayStageRgbScale(input, stageIndex, stage, blend, timeSeconds);
+    if (rgbScale <= 1.0e-4f)
+    {
+        return false;
+    }
+    const std::string &activeTexture = ActiveOverlayStageTexture(stage, timeSeconds);
+    const std::string &textureName =
+        ResolveOverlayStageTextureName(input, stageIndex, stage, blend, activeTexture,
+                                       ctx.scratch->pathScratchA, ctx.scratch->pathScratchB);
+    EditorOverlayMaterialRequest matReq;
+    matReq.imageName = textureName;
+    matReq.clampMap = stage.clampMap;
+    matReq.cleanAdditiveBlack = blend.cleanAdditiveBlack;
+    matReq.addScreenEmission =
+        ShouldAddScreenEmissionToOverlayStage(input, stageIndex, stage, blend);
+    matReq.invertForDarken = blend.invertForDarken;
+    matReq.alphaMatteMode = blend.alphaMatteMode;
+    matReq.alphaMatteThreshold = blend.alphaMatteThreshold;
+    matReq.alphaMatteSoftness = blend.alphaMatteSoftness;
+    const QrMaterial material = (*ctx.resolveMat)(matReq);
+    if (material == QR_NO_MATERIAL)
+    {
+        return false;
+    }
+    const float alphaWave = EvaluateEditorWave(stage.alphaWave, stage.alphaWaveBase,
+                                               stage.alphaWaveAmplitude, stage.alphaWavePhase,
+                                               stage.alphaWaveFrequency, timeSeconds);
+    const float effectiveAlpha = std::clamp(alphaWave * input.alphaScale, 0.0f, 1.0f);
+    ApplyOverlayBlendAlphaToRgbScale(blend, effectiveAlpha, rgbScale);
+    outStage.stageIndex = stageIndex;
+    outStage.material = material;
+    outStage.blendSrc = blend.source;
+    outStage.blendDst = blend.destination;
+    outStage.pipelineState = blend.pipelineState;
+    outStage.useDarkenStrength = blend.useDarkenStrength;
+    outStage.rgbScale = rgbScale;
+    outStage.effectiveAlpha = effectiveAlpha;
+    PopulateParallelStageEmissive(ctx.staticOverlayCache, input, stage, blend, outStage);
+    return true;
+}
+
+bool CanPrepareOverlaySurface(const EditorOverlaySurface &surf)
+{
+    return !surf.vertices.empty() && !surf.indices.empty() && !surf.stages.empty();
+}
+
+void PrepareOverlayParallelSlot(const MapOverlayUploadCtx &ctx, size_t surfaceIndex,
+                                EditorOverlayParallelSlot &slot)
+{
+    slot.active = false;
+    slot.stageCount = 0u;
+    slot.surface = nullptr;
+    const OverlayMaterialScale *scale = FindMapOverlayScale(ctx, surfaceIndex);
+    EditorResolvedOverlayState resolved;
+    if (scale == nullptr || !ResolveMapOverlaySlotState(ctx, surfaceIndex, resolved))
+    {
+        return;
+    }
+    const EditorOverlaySurface &surf = ctx.options->scene->overlaySurfaces[surfaceIndex];
+    if (!CanPrepareOverlaySurface(surf))
+    {
+        return;
+    }
+    slot.surface = &surf;
+    PopulateOverlayUploadMetadata(surf, slot.input);
+    ApplyOverlayScaleAndResolvedState(*scale, resolved, surf, surfaceIndex, slot.input);
+    const size_t firstStage = slot.input.firstStage;
+    const size_t endStage = std::min(slot.input.endStage, slot.input.stages->size());
+    if (slot.input.skipAllRasterStages || firstStage >= endStage)
+    {
+        return;
+    }
+    if (slot.stages.capacity() < endStage - firstStage)
+    {
+        slot.stages.reserve(endStage - firstStage);
+    }
+    static const std::string kEmpty;
+    const std::string &baseMap = slot.input.baseStageIndex < slot.input.stages->size()
+                                     ? (*slot.input.stages)[slot.input.baseStageIndex].map
+                                     : kEmpty;
+    for (size_t stageIndex = firstStage; stageIndex < endStage; ++stageIndex)
+    {
+        if (slot.stageCount >= slot.stages.size())
+        {
+            slot.stages.emplace_back();
+        }
+        if (TryPrepareOverlayParallelStage(ctx, baseMap, stageIndex, slot,
+                                           slot.stages[slot.stageCount]))
+        {
+            slot.stageCount++;
+        }
+    }
+    slot.active = (slot.stageCount > 0u);
+}
+
+void DeformOverlayUploadGeometry(const EditorOverlaySurface &surf, const EditorCameraBasis &cam,
+                                 float timeSeconds, EditorOverlayParallelSlot &slot)
+{
+    const bool needsDeform =
+        surf.deformWave != EditorWaveType::None || surf.autoSprite || surf.autoSprite2;
+    if (!needsDeform)
+    {
+        slot.input.vertices = &surf.vertices;
+        slot.input.indices = &surf.indices;
+        return;
+    }
+    slot.deformedVerts = surf.vertices;
+    slot.deformedIndices = surf.indices;
+    const EditorWaveDeformParams deform{
+        surf.deformWave,      surf.deformSpread, surf.deformBase,
+        surf.deformAmplitude, surf.deformPhase,  surf.deformFrequency,
+    };
+    DeformEditorWaveVertices(slot.deformedVerts, deform, timeSeconds);
+    DeformEditorAutoSpriteVertices(slot.deformedVerts, slot.deformedIndices, surf.autoSprite,
+                                   surf.autoSprite2, cam);
+    slot.input.vertices = &slot.deformedVerts;
+    slot.input.indices = &slot.deformedIndices;
+}
+
+void ExecuteOverlayParallelSlot(const EditorCameraBasis &cam, float timeSeconds,
+                                EditorOverlayParallelSlot &slot)
+{
+    if (!slot.active || slot.surface == nullptr || slot.input.stages == nullptr)
+    {
+        return;
+    }
+    DeformOverlayUploadGeometry(*slot.surface, cam, timeSeconds, slot);
+    if (slot.input.vertices == nullptr || slot.input.vertices->empty() ||
+        slot.input.indices == nullptr || slot.input.indices->empty())
+    {
+        slot.active = false;
+        return;
+    }
+    for (size_t i = 0u; i < slot.stageCount; ++i)
+    {
+        EditorOverlayParallelStage &st = slot.stages[i];
+        const EditorOverlayStage &stage = (*slot.input.stages)[st.stageIndex];
+        PrepareOverlayStageVertices(slot.input, stage, cam, timeSeconds, st.stageVertices,
+                                    slot.modVertices);
+        if (st.uploadDynamicEmissive)
+        {
+            BuildEmissiveOverlayStageGeometry(st.stageVertices, *slot.input.indices, st.stageIndex,
+                                              st.duplicateBackfaces, st.rayVertices, st.rayIndices);
+        }
+    }
+}
+
+void FlushOverlayParallelStage(QrInstance instance, const EditorOverlayUploadInput &input,
+                               const EditorOverlayParallelStage &st)
+{
+    if (input.stages == nullptr || input.indices == nullptr || input.indices->empty() ||
+        st.stageVertices.empty() || st.stageIndex >= input.stages->size())
+    {
+        return;
+    }
+    const EditorOverlayStage &stage = (*input.stages)[st.stageIndex];
+    OverlayStageBlendState blend;
+    blend.useDarkenStrength = st.useDarkenStrength;
+    QrRasterizedGeometryUploadInfo info = {};
+    info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    info.vertexCount = uint32_t(st.stageVertices.size());
+    info.pVertices = st.stageVertices.data();
+    info.indexCount = uint32_t(input.indices->size());
+    info.pIndices = input.indices->data();
+    info.transform.matrix[0][0] = 1.0f;
+    info.transform.matrix[1][1] = 1.0f;
+    info.transform.matrix[2][2] = 1.0f;
+    AssignOverlayStageInfoColor(input, blend, st.rgbScale, st.effectiveAlpha, info);
+    info.material = st.material;
+    info.pipelineState = st.pipelineState;
+    ApplyOverlayRasterTexCoordTransform(input, stage, info);
+    info.blendFuncSrc = st.blendSrc;
+    info.blendFuncDst = st.blendDst;
+    qrUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
+    if (!st.uploadDynamicEmissive || st.rayVertices.empty() || st.rayIndices.empty())
+    {
+        return;
+    }
+    const float tr = st.emissiveTint[0];
+    const float tg = st.emissiveTint[1];
+    const float tb = st.emissiveTint[2];
+    const float maxTint = std::max({ tr, tg, tb });
+    QrGeometryUploadInfo dynInfo = {};
+    dynInfo.uniqueID = 0x50000000ull + (uint64_t(input.overlaySurfaceIndex) << 8u) +
+                       uint64_t(st.stageIndex & 0xFFu);
+    dynInfo.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
+                    QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+    dynInfo.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    dynInfo.passThroughType = st.emissivePassThrough;
+    dynInfo.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER;
+    dynInfo.vertexCount = uint32_t(st.rayVertices.size());
+    dynInfo.pVertices = st.rayVertices.data();
+    dynInfo.indexCount = uint32_t(st.rayIndices.size());
+    dynInfo.pIndices = st.rayIndices.data();
+    dynInfo.layerColors[0] = { st.emissiveEmissionScale * tr, st.emissiveEmissionScale * tg,
+                               st.emissiveEmissionScale * tb, 1.0f };
+    dynInfo.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    ApplyOverlayDynamicTexCoordTransform(input, stage, dynInfo);
+    dynInfo.defaultRoughness = kEditorDefaultRoughness;
+    dynInfo.defaultEmission = std::clamp(st.emissiveEmissionScale * maxTint, 0.0f, 1.0f);
+    dynInfo.geomMaterial.layerMaterials[0] = st.material;
+    dynInfo.transform.matrix[0][0] = 1.0f;
+    dynInfo.transform.matrix[1][1] = 1.0f;
+    dynInfo.transform.matrix[2][2] = 1.0f;
+    qrUploadGeometry(instance, &dynInfo);
+}
+
+void UploadMapOverlaysParallel(const MapOverlayUploadCtx &ctx,
+                               std::vector<EditorOverlayParallelSlot> &slots)
+{
+    const size_t orderCount = ctx.scratch->order.size();
+    if (slots.size() < orderCount)
+    {
+        slots.resize(orderCount);
+    }
+    for (size_t i = 0u; i < orderCount; ++i)
+    {
+        PrepareOverlayParallelSlot(ctx, ctx.scratch->order[i].index, slots[i]);
+    }
+    const EditorCameraBasis &cam = *ctx.options->camera;
+    const float timeSeconds = ctx.options->timeSeconds;
+    EditorParallelFor(uint32_t(orderCount), 1u, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i)
+        {
+            ExecuteOverlayParallelSlot(cam, timeSeconds, slots[i]);
+        }
+    });
+    for (size_t i = 0u; i < orderCount; ++i)
+    {
+        const EditorOverlayParallelSlot &slot = slots[i];
+        if (!slot.active)
+        {
+            continue;
+        }
+        for (size_t s = 0u; s < slot.stageCount; ++s)
+        {
+            FlushOverlayParallelStage(ctx.instance, slot.input, slot.stages[s]);
+        }
+    }
+}
+
 struct StaticEmissiveBatchKey
 {
     QrMaterial material = QR_NO_MATERIAL;
@@ -3188,9 +3558,16 @@ void UploadEditorOverlaySurfaces(QrInstance instance,
         instance, &options, &resolveOverlayMat, &overrideMap, mapCount, &scales,
         &scratch, &cache,   &input,
     };
-    for (const EditorOverlayOrderItem &item : scratch.order)
+    if (scratch.order.size() >= kParallelOverlayMinCount && EditorIsParallelEnabled())
     {
-        UploadSingleMapOverlaySurface(uploadCtx, item.index);
+        UploadMapOverlaysParallel(uploadCtx, cache.ParallelSlots());
+    }
+    else
+    {
+        for (const EditorOverlayOrderItem &item : scratch.order)
+        {
+            UploadSingleMapOverlaySurface(uploadCtx, item.index);
+        }
     }
 
     UploadAuthoredDecalOverlays(instance, options, resolveOverlayMat, scratch);

@@ -29,6 +29,7 @@
 RWTexture2D<float4> g_outWaterCaustics;
 [[vk::binding(6, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint> g_causticsTileMask;
 [[vk::binding(7, DESC_SET_CAUSTICS_UPSAMPLE)]] StructuredBuffer<uint> g_causticsBboxState;
+[[vk::binding(8, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<float4> g_causticsThroughput;
 
 groupshared uint s_tileActive;
 
@@ -175,7 +176,8 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         return;
     }
 
-    const bool isOddField = (((fullPix.x + fullPix.y) & 1u) != 0u);
+    const bool isOddField = (((fullPix.x + fullPix.y) & 1u) != 0u) &&
+                            (g_causticsThroughput.Load(int3(ipos, 0)).a > 0.5);
     const uint xOffset = isOddField ? 1u : 0u;
     const uint lastParityX = (fullW > xOffset) ? (fullW - 1u - (((fullW - 1u) ^ xOffset) & 1u)) : 0u;
     const uint lastEvenY = (fullH - 1u) & ~1u;

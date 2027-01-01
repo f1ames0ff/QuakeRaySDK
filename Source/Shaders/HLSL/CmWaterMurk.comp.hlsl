@@ -137,33 +137,14 @@ bool waterMurkSunVisible(const float3 origin, const float3 toSun, const float ma
     return !usesSky;
 }
 
-float waterMurkTraceOpaqueDist(const float3 origin, const float3 dir, const float maxDistance)
-{
-    if (!(maxDistance > 5e-4))
-    {
-        return maxDistance;
-    }
-
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
-    RayDesc rayDesc;
-    rayDesc.Origin = origin;
-    rayDesc.Direction = dir;
-    rayDesc.TMin = 2.5e-4;
-    rayDesc.TMax = maxDistance;
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, waterMurkShadowMask(), rayDesc);
-
-    while (query.Proceed())
-    {
-    }
-
-    return (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? query.CommittedRayT() : maxDistance;
-}
-
 float3 waterMurkDiffuseStepPos(
     const float3 stepPos,
     const float3 segOrigin,
+    const float3 segDir,
     const float3 worldUp,
     const float  tSample,
+    const float  tStart,
+    const float  effEnd,
     const bool   isAcid,
     const float  murkSoftness,
     inout uint   rng)
@@ -194,16 +175,13 @@ float3 waterMurkDiffuseStepPos(
         }
     }
 
-    const float offLen = length(offset);
-    if (!(offLen > 1e-4))
-    {
-        return stepPos;
-    }
+    const float maxAlong = max(effEnd - 0.06, tStart);
+    const float curAlong = dot(stepPos - segOrigin, segDir);
+    const float offAlong = dot(offset, segDir);
+    const float clampedAlong = clamp(curAlong + offAlong, tStart, maxAlong);
+    offset += segDir * (clampedAlong - (curAlong + offAlong));
 
-    const float3 offDir = offset / offLen;
-    const float hitDist = waterMurkTraceOpaqueDist(stepPos, offDir, offLen);
-    const float safeLen = (hitDist < offLen) ? max(hitDist - 0.06, 0.0) : offLen;
-    return stepPos + offDir * safeLen;
+    return stepPos + offset;
 }
 
 float3 waterMurkSampleStepLighting(
@@ -451,46 +429,44 @@ bool findOddLiquidPixel(
     const int maxX = sep + max((int)murkParams.dims.z, 1) - 1;
     const int maxY = max((int)murkParams.dims.w, 1) - 1;
 
+    // Mixed-parity offsets with odd parity first so split fallback liquid (odd field) is always sampled.
+    const int2 kOffsets[4] = { int2(1, 0), int2(2, 1), int2(0, 2), int2(3, 3) };
     [unroll]
-    for (int dy = 0; dy <= 1; dy++)
+    for (int k = 0; k < 4; k++)
     {
-        [unroll]
-        for (int dx = 0; dx <= 1; dx++)
+        const int2 cbPix = int2(
+            clamp(sep + halfCoord.x * 4 + kOffsets[k].x, minX, maxX),
+            clamp(halfCoord.y * 4 + kOffsets[k].y, 0, maxY));
+        const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
+        const uint media = waterMurkDecodeLiquidMedia(throughputSample);
+        if (media == MEDIA_TYPE_VACUUM)
         {
-            const int2 cbPix = int2(
-                clamp(sep + halfCoord.x * 2 + dx, minX, maxX),
-                clamp(halfCoord.y * 2 + dy, 0, maxY));
-            const float4 throughputSample = g_murkThroughput.Load(int3(cbPix, 0));
-            const uint media = waterMurkDecodeLiquidMedia(throughputSample);
-            if (media == MEDIA_TYPE_VACUUM)
-            {
-                continue;
-            }
-
-            if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
-            {
-                continue;
-            }
-
-            const float4 segData = g_murkGodRaysThroughputDist.Load(int3(cbPix, 0));
-            const float segLen = segData.a;
-            const float3 segEnd = g_murkSurfacePosition.Load(int3(cbPix, 0)).xyz;
-            const float3 rawDir = g_murkViewDirection.Load(int3(cbPix, 0)).xyz;
-            const float dirLen2 = dot(rawDir, rawDir);
-            if (!isfinite(segLen) || !(segLen > 0.05) ||
-                !all(isfinite(segEnd)) || !(dirLen2 > 1e-6))
-            {
-                continue;
-            }
-
-            outMedia = media;
-            outSegEnd = segEnd;
-            outSegDir = rawDir * rsqrt(dirLen2);
-            outSegLen = segLen;
-            outEntryT = segData.rgb;
-            outExitT = throughputSample.rgb;
-            return true;
+            continue;
         }
+
+        if (g_murkIsSky.Load(int3(cbPix, 0)).r != 0u)
+        {
+            continue;
+        }
+
+        const float4 segData = g_murkGodRaysThroughputDist.Load(int3(cbPix, 0));
+        const float segLen = segData.a;
+        const float3 segEnd = g_murkSurfacePosition.Load(int3(cbPix, 0)).xyz;
+        const float3 rawDir = g_murkViewDirection.Load(int3(cbPix, 0)).xyz;
+        const float dirLen2 = dot(rawDir, rawDir);
+        if (!isfinite(segLen) || !(segLen > 0.05) ||
+            !all(isfinite(segEnd)) || !(dirLen2 > 1e-6))
+        {
+            continue;
+        }
+
+        outMedia = media;
+        outSegEnd = segEnd;
+        outSegDir = rawDir * rsqrt(dirLen2);
+        outSegLen = segLen;
+        outEntryT = segData.rgb;
+        outExitT = throughputSample.rgb;
+        return true;
     }
 
     return false;
@@ -605,7 +581,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
 
     float4 prevColor = (float4)0.0;
     const bool hasHistory = waterMurkReprojectHistory(segOrigin, segLen, isAcid, prevColor);
-    const int stepCount = hasHistory ? 2 : 3;
+    const int stepCount = hasHistory ? 1 : 2;
     const bool isShallowSegment = (effEnd - tStart) < 0.95;
 
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
@@ -642,7 +618,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         if (sigma > 1e-5)
         {
             const float depthFrac = saturate(tSample / 3.0);
-            const float3 litPos = waterMurkDiffuseStepPos(stepPos, segOrigin, worldUp, tSample, isAcid, murkSoftness, rng);
+            const float3 litPos = waterMurkDiffuseStepPos(
+                stepPos, segOrigin, segDir, worldUp, tSample, tStart, effEnd, isAcid, murkSoftness, rng);
             const bool reuseVis = isShallowSegment && ((step & 1) != 0);
             const float3 lEnv = waterMurkSampleStepLighting(litPos, depthFrac, murkSoftness, msGain, reuseVis, cachedVisFlags, rng);
             const float3 totalExt = mediaExt + (float3)sigma;

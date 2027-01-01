@@ -1277,6 +1277,8 @@ EditorLight SanitizeLightForCopy(const EditorLight &src)
         copy.hasOffset = false;
     }
     copy.className.clear();
+    copy.entityName.clear();
+    copy.dynamicEntity = false;
     copy.emitterUniqueID = 0;
     copy.modelSizeMeters = 0.0f;
     copy.enabled = true;

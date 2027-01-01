@@ -294,6 +294,38 @@ struct EditorOverlayScratch
     std::string pathScratchB;
 };
 
+struct EditorOverlayParallelStage
+{
+    size_t stageIndex = 0u;
+    QrMaterial material = QR_NO_MATERIAL;
+    QrBlendFactor blendSrc = QR_BLEND_FACTOR_ONE;
+    QrBlendFactor blendDst = QR_BLEND_FACTOR_ZERO;
+    uint32_t pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+    bool useDarkenStrength = false;
+    bool uploadDynamicEmissive = false;
+    bool duplicateBackfaces = false;
+    QrGeometryPassThroughType emissivePassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    float rgbScale = 1.0f;
+    float effectiveAlpha = 1.0f;
+    float emissiveEmissionScale = 0.0f;
+    float emissiveTint[3] = { 1.0f, 1.0f, 1.0f };
+    std::vector<QrVertex> stageVertices;
+    std::vector<QrVertex> rayVertices;
+    std::vector<uint32_t> rayIndices;
+};
+
+struct EditorOverlayParallelSlot
+{
+    const EditorOverlaySurface *surface = nullptr;
+    EditorOverlayUploadInput input;
+    std::vector<QrVertex> deformedVerts;
+    std::vector<uint32_t> deformedIndices;
+    std::vector<QrVertex> modVertices;
+    std::vector<EditorOverlayParallelStage> stages;
+    size_t stageCount = 0u;
+    bool active = false;
+};
+
 class EditorOverlayCache
 {
 public:
@@ -314,6 +346,7 @@ public:
     bool GetOverlayBounds(const std::vector<EditorOverlaySurface> &surfaces, size_t index,
                           float outMin[3], float outMax[3]);
     EditorOverlayScratch &Scratch() { return m_scratch; }
+    std::vector<EditorOverlayParallelSlot> &ParallelSlots() { return m_parallelSlots; }
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,
@@ -348,6 +381,7 @@ private:
     bool m_overlayCentroidsValid = false;
     std::unordered_map<uint64_t, EditorStaticEmissiveOverlayEntry> m_staticEmissiveOverlays;
     EditorOverlayScratch m_scratch;
+    std::vector<EditorOverlayParallelSlot> m_parallelSlots;
 };
 
 bool LoadEditorExternalImageRgba(const EditorAssetSource &assets, const std::string &key,

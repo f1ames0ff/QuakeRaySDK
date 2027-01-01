@@ -248,4 +248,87 @@ bool q2IsLightGridCellPopulated(const int gridCell)
     return q2HasLightGridTail(uint(gridCell));
 }
 
+void q2LightGridTangentBasis(const float3 nRaw, out float3 b1, out float3 b2)
+{
+    const float nLenSq = dot(nRaw, nRaw);
+    const float3 n = (nLenSq > 1e-12) ? (nRaw * rsqrt(nLenSq)) : float3(0.0, 0.0, 1.0);
+    if (n.z < 0.0)
+    {
+        const float a = 1.0 / (1.0 - n.z);
+        const float b = n.x * n.y * a;
+        b1 = float3(1.0 - n.x * n.x * a, -b, n.x);
+        b2 = float3(b, n.y * n.y * a - 1.0, -n.y);
+    }
+    else
+    {
+        const float a = 1.0 / (1.0 + n.z);
+        const float b = -n.x * n.y * a;
+        b1 = float3(1.0 - n.x * n.x * a, b, -n.x);
+        b2 = float3(b, 1.0 - n.y * n.y * a, -n.y);
+    }
+}
+
+int q2GetLightGridCellForPixel(const float3 p, const float3 normalGeom, const int2 pix, const uint frameId)
+{
+    if (q2LightGridOffsets[0] == 0u)
+    {
+        return -1;
+    }
+
+    float3 b1;
+    float3 b2;
+    q2LightGridTangentBasis(normalGeom, b1, b2);
+
+    const uint hx = q2LightGridTailHash(
+        uint(pix.x) ^ (uint(pix.y) * 0x27d4eb2du) ^ (frameId * 0x9e3779b9u) ^ 0x517cc1b7u);
+    const uint hy = q2LightGridTailHash(hx ^ 0xb5297a4du);
+    const float2 u2 = float2(
+        float(hx >> 8u) * (1.0 / 16777216.0) - 0.5,
+        float(hy >> 8u) * (1.0 / 16777216.0) - 0.5);
+    const float viewDepth = length(p - globalUniform.cameraPosition.xyz);
+
+    const uint cascades = min(q2LightGridOffsets[1], uint(Q2_LIGHT_GRID_CASCADES));
+    const uint cellsPerCascade =
+        uint(Q2_LIGHT_GRID_DIM) * uint(Q2_LIGHT_GRID_DIM) * uint(Q2_LIGHT_GRID_DIM);
+    int jitteredCell = -1;
+
+    for (uint cascade = 0u; cascade < cascades; cascade++)
+    {
+        const float3 origin = float3(
+            asfloat(q2LightGridOffsets[2u + cascade * 3u + 0u]),
+            asfloat(q2LightGridOffsets[2u + cascade * 3u + 1u]),
+            asfloat(q2LightGridOffsets[2u + cascade * 3u + 2u]));
+        const float cell =
+            asfloat(q2LightGridOffsets[2u + uint(Q2_LIGHT_GRID_CASCADES) * 3u + cascade]);
+        if (!(cell > 0.0))
+        {
+            continue;
+        }
+
+        const float span = min(0.5 * cell, 0.5 * viewDepth);
+        const float3 pShift = p + (b1 * u2.x + b2 * u2.y) * span;
+        const float3 local = (pShift - origin) / cell;
+        if (!(local.x >= 0.0 && local.y >= 0.0 && local.z >= 0.0 &&
+              local.x < float(Q2_LIGHT_GRID_DIM) && local.y < float(Q2_LIGHT_GRID_DIM) &&
+              local.z < float(Q2_LIGHT_GRID_DIM)))
+        {
+            continue;
+        }
+
+        const uint x = uint(local.x);
+        const uint y = uint(local.y);
+        const uint z = uint(local.z);
+        jitteredCell = int(cascade * cellsPerCascade +
+                           (z * uint(Q2_LIGHT_GRID_DIM) + y) * uint(Q2_LIGHT_GRID_DIM) + x);
+        break;
+    }
+
+    if (jitteredCell >= 0 && q2IsLightGridCellPopulated(jitteredCell))
+    {
+        return jitteredCell;
+    }
+
+    return q2GetLightGridCell(p);
+}
+
 #endif

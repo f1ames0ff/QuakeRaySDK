@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.97.2 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.97.6 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -396,7 +396,7 @@ if(QR_BUILD_TESTS)
 
     add_executable(qray_light_chunk_culling_tests
         Tests/LightChunkCullingTests.cpp
-        Source/VisibilityChunkGraph.cpp)
+        Source/LightGrid.cpp)
     target_compile_features(qray_light_chunk_culling_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_light_chunk_culling_tests PRIVATE QR_STATIC)
     target_include_directories(qray_light_chunk_culling_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
@@ -513,6 +513,7 @@ if(QR_BUILD_TESTS)
         Source/Vma/vk_mem_alloc_imp.cpp
         Source/PhysicalDevice.cpp
         Source/RHI/NvrhiRequirements.cpp
+        Source/RHI/RhiCommandRecorder.cpp
         Source/GpuContext.cpp
         Source/Common.cpp)
     target_compile_features(qray_multithreading_upload_tests PRIVATE cxx_std_20)
@@ -1789,7 +1790,8 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
             Source/Physics/Chunks.cpp
-            Source/Physics/PhysicsDebug.cpp)
+            Source/Physics/PhysicsDebug.cpp
+            Source/Physics/PhysicsSave.cpp)
         add_library(qray_physics STATIC
             ${QRAY_PHYSICS_SOURCES}
             ${QRAY_PHYSICS_PUBLIC_HEADERS})
@@ -1832,7 +1834,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.97.2")
+set(QRAY_RENDERER_VERSION "0.97.6")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

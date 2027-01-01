@@ -60,6 +60,20 @@ void CpuRelax()
 #endif
 }
 
+void InvokeTasksInline(const RhiCommandRecorder::Task *pTasks, uint32_t count)
+{
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        pTasks[i].Invoke();
+    }
+}
+
+struct DispatchActiveGuard
+{
+    std::atomic<bool> &flag;
+    ~DispatchActiveGuard() { flag.store(false, std::memory_order_release); }
+};
+
 bool ReadEnvParallelEnabled()
 {
     const char *env = std::getenv("QRAY_PARALLEL_CMD_RECORD");
@@ -147,12 +161,18 @@ void RhiCommandRecorder::Dispatch(const Task *pTasks, uint32_t taskCount)
 
     if (!enabled.load(std::memory_order_acquire) || clampedCount == 1u || workers.empty())
     {
-        for (uint32_t i = 0u; i < clampedCount; ++i)
-        {
-            pTasks[i].Invoke();
-        }
+        InvokeTasksInline(pTasks, clampedCount);
         return;
     }
+
+    bool expected = false;
+    if (!dispatchActive.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed))
+    {
+        InvokeTasksInline(pTasks, clampedCount);
+        return;
+    }
+    DispatchActiveGuard guard{ dispatchActive };
 
     for (uint32_t i = 0u; i < clampedCount; ++i)
     {

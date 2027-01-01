@@ -80,7 +80,7 @@
 #define Q2_RESTIR_VIS_SCREEN_OCC_WEIGHT 0.05
 #define Q2_RESTIR_OCC_PREFIX_PROB       0.03
 #define Q2_RESTIR_TOP_SLOTS             8u
-#define Q2_RESTIR_TOP_SCAN_LIMIT        14u
+#define Q2_RESTIR_TOP_SCAN_LIMIT        16u
 
 // Distance of the stand-in sphere the sun's selection weight is evaluated against: far enough
 // that the direction is constant over a surface, near enough to stay well inside float range.
@@ -428,6 +428,250 @@ float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 
     return mass * max(getLuminance(encoded.color), 0.0);
 }
 
+float q2EvalProjectedAreaMaskGate(const TexturedAreaLight l, const float reach,
+                                  const Q2RestirShadeParams params)
+{
+    const float3 center = getTexturedAreaLightCenter(l);
+    const float3 centerToSurf = params.position - center;
+    const float h = dot(l.normal, centerToSurf);
+    if (!(h > 1e-4))
+    {
+        return 0.0;
+    }
+
+    const int verts = clamp(l.numVerts, 1, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (verts < 3)
+    {
+        return 0.0;
+    }
+
+    float3 uAxis = l.A - l.normal * dot(l.A, l.normal);
+    const float uLen2 = dot(uAxis, uAxis);
+    if (uLen2 > 1e-10)
+    {
+        uAxis *= rsqrt(uLen2);
+    }
+    else
+    {
+        uAxis = getColumn(getONB(l.normal), 0);
+    }
+    const float3 vAxis = normalize(cross(l.normal, uAxis));
+
+    float2 poly2D[MAX_TEXTURED_AREA_LIGHT_VERTS];
+    float maxRadiusSq = 0.0;
+    for (int i = 0; i < MAX_TEXTURED_AREA_LIGHT_VERTS; i++)
+    {
+        if (i >= verts)
+        {
+            break;
+        }
+        const float3 cornerOffset = texturedAreaLightWorldPos(l, l.uvVerts[i]) - center;
+        const float2 p2 = float2(dot(cornerOffset, uAxis), dot(cornerOffset, vAxis));
+        poly2D[i] = p2;
+        maxRadiusSq = max(maxRadiusSq, dot(p2, p2));
+    }
+
+    const float maskRadius = sqrt(maxRadiusSq);
+    if (!(maskRadius > 2.5e-6))
+    {
+        return 0.0;
+    }
+
+    const float angleOuter = max(acos(clamp(l.coneCosOuter, 0.001, 1.0)), 1e-3);
+    const float angleInner = max(acos(clamp(l.coneCosInner, 0.001, 1.0)), 1e-3);
+    const float softRatio = clamp((angleOuter - angleInner) / angleOuter, 0.0, 1.0);
+    const float maskLod = softRatio * 8.0;
+    const float focal = maskRadius / tan(angleOuter);
+    const float hApex = h + focal;
+    const float3 tangentOffset = centerToSurf - l.normal * h;
+    const float2 proj2D = float2(dot(tangentOffset, uAxis), dot(tangentOffset, vAxis)) * (focal / hApex);
+    if (dot(proj2D, proj2D) > maxRadiusSq)
+    {
+        return 0.0;
+    }
+
+    const float spotlight = evalProjectedPolygonSpotFactor(poly2D, verts, proj2D, softRatio);
+    if (!(spotlight > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float3 pos = center + tangentOffset * (focal / hApex);
+    if (!params.allowBackFace && dot(params.normalGeom, pos - params.position) <= 1e-4)
+    {
+        return 0.0;
+    }
+
+    const DirectionAndLength lightToSurf = calcDirectionAndLength(pos, params.position);
+    if (!(dot(params.normal, -lightToSurf.dir) > 1e-4) ||
+        !(q2EvalReachWindow(lightToSurf.len, reach) > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float3 rel = pos - l.C;
+    const float a11 = dot(l.A, l.A);
+    const float a12 = dot(l.A, l.B);
+    const float a22 = dot(l.B, l.B);
+    const float b1 = dot(l.A, rel);
+    const float b2 = dot(l.B, rel);
+    const float det = a11 * a22 - a12 * a12;
+    if (!(abs(det) > 1e-12))
+    {
+        return 0.0;
+    }
+
+    const float2 uv = float2(b1 * a22 - b2 * a12, b2 * a11 - b1 * a12) / det;
+    const uint textureIndex = asuint(l.textureIndex);
+    if (textureIndex == 0u)
+    {
+        return (l.meanEmiss > 1e-6) ? spotlight : 0.0;
+    }
+
+    const float mask = getTextureSampleLod(textureIndex, uv, maskLod).b;
+    if (!(mask > 1e-4))
+    {
+        return 0.0;
+    }
+    return saturate(mask / max(l.meanEmiss, 0.05)) * spotlight;
+}
+
+float q2RestirDtalGroupMemberMass(const ShLightEncoded encoded, const Q2RestirShadeParams params)
+{
+    const DtalGroupLight g = decodeAsDtalGroupLight(encoded);
+    if (g.memberCount == 0u || !(g.reach > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float radius = max(g.boundsRadius, 0.05);
+    const float groupDist = length(params.position - g.center);
+    if (groupDist > g.reach + radius)
+    {
+        return 0.0;
+    }
+
+    const float normalSpread = saturate(encoded.data_7.w);
+    const float gnLenSq = dot(g.normal, g.normal);
+    const bool hasGroupDir = (normalSpread < 0.999 && gnLenSq > 1e-6);
+    const float3 groupUnitN = hasGroupDir ? (g.normal * rsqrt(gnLenSq)) : float3(0.0, 0.0, 1.0);
+    const float geomSin = hasGroupDir
+        ? saturate(sqrt(max(1.0 - square(dot(params.normalGeom, groupUnitN)), 0.0)) + normalSpread)
+        : 1.0;
+    if (!params.allowBackFace && dot(params.normalGeom, g.center - params.position) + radius * geomSin <= 1e-4)
+    {
+        return 0.0;
+    }
+
+    const bool isStrided = (g.memberCount > 16u);
+    const uint stepCount = isStrided ? 16u : g.memberCount;
+    const bool isProjector = (g.projector > 0.5);
+    float massSum = 0.0;
+    float subAreaSum = 0.0;
+
+    for (uint k = 0u; k < 16u; k++)
+    {
+        if (k >= stepCount)
+        {
+            break;
+        }
+        const uint mi = isStrided ? ((k * g.memberCount) / 16u) : k;
+        const ShDtalMember m = dtalMembers[g.memberBase + mi];
+        if (isStrided)
+        {
+            subAreaSum += max(m.area, 0.0);
+        }
+        const float nLenSq = dot(m.normal, m.normal);
+        if (!(m.area > 1e-8) || !(nLenSq > 1e-12))
+        {
+            continue;
+        }
+
+        float projGate = 1.0;
+        if (isProjector)
+        {
+            TexturedAreaLight tal;
+            tal.A = m.A;
+            tal.B = m.B;
+            tal.C = m.C;
+            tal.normal = m.normal;
+            tal.area = m.area;
+            tal.textureIndex = g.textureIndex;
+            tal.meanEmiss = g.meanEmiss;
+            tal.coneCosInner = g.coneCosInner;
+            tal.coneCosOuter = g.coneCosOuter;
+            tal.projector = g.projector;
+            tal.numVerts = clamp((int)m.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+            tal.color = g.color;
+            for (int vi = 0; vi < MAX_TEXTURED_AREA_LIGHT_VERTS; vi++)
+            {
+                tal.uvVerts[vi] = m.uv[vi];
+            }
+            projGate = q2EvalProjectedAreaMaskGate(tal, g.reach, params);
+            if (!(projGate > 0.0))
+            {
+                continue;
+            }
+        }
+
+        const float3 unitN = m.normal * rsqrt(nLenSq);
+        const float3 mCenter = q2EvalDtalMemberCenter(m);
+        const float mRadius = max(sqrt(m.area * (1.0 / M_PI)), 0.03);
+        const float3 rel = params.position - mCenter;
+        const float h = dot(rel, unitN);
+        if (!(h > 1e-5))
+        {
+            continue;
+        }
+        if (!params.allowBackFace && dot(params.normalGeom, -rel) + mRadius <= 1e-4)
+        {
+            continue;
+        }
+
+        const float distSq = dot(rel, rel);
+        const float dEff = sqrt(max(distSq, square(DTAL_MIN_DISTANCE)));
+        const float reachW = q2EvalReachWindow(dEff, g.reach);
+        if (!(reachW > 0.0))
+        {
+            continue;
+        }
+
+        const float cosEff = saturate(h / dEff);
+        const float spotW = ((g.coneCosOuter > 0.0)
+            ? getSpotFactor(cosEff, g.coneCosInner, g.coneCosOuter)
+            : sqrt(cosEff)) * projGate;
+        if (!(spotW > 0.0))
+        {
+            continue;
+        }
+
+        const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+            params.position, params.normal, params.toViewerDir, params.reflectDir, params.baseAlpha,
+            mCenter, mRadius, params.phongExp, params.phongScale, params.phongWeight);
+        if (!(brdfW > 0.0))
+        {
+            continue;
+        }
+
+        const float areaReg = max(m.area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
+        const float effDistSq =
+            (isSdrLightingMode() ? sdrEffectiveDistanceSq(dEff) : (dEff * dEff)) + areaReg;
+        const float dw = q2CapAreaLightSolidAngle(
+            m.area, safeSolidAngle(m.area * cosEff * safePositiveRcp(effDistSq)));
+        massSum += dw * spotW * brdfW * reachW;
+    }
+
+    if (isStrided)
+    {
+        if (!(subAreaSum > 1e-6))
+        {
+            return 0.0;
+        }
+        massSum *= g.area / subAreaSum;
+    }
+    return massSum * max(g.meanEmiss, 1e-4);
+}
+
 float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadeParams params)
 {
     if (encoded.lightType == LIGHT_TYPE_DIRECTIONAL)
@@ -435,10 +679,22 @@ float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadePar
         return 0.0;
     }
 
-    const float mass = min(q2LightSelectionMassGeomPrecomp(
-        encoded, params.position, params.normal, params.normalGeom, params.allowBackFace,
-        params.toViewerDir, params.reflectDir, params.baseAlpha,
-        params.phongExp, params.phongScale, params.phongWeight), 2.0 * M_PI);
+    float rawMass = (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+        ? q2RestirDtalGroupMemberMass(encoded, params)
+        : q2LightSelectionMassGeomPrecomp(
+              encoded, params.position, params.normal, params.normalGeom, params.allowBackFace,
+              params.toViewerDir, params.reflectDir, params.baseAlpha,
+              params.phongExp, params.phongScale, params.phongWeight);
+    if (!(rawMass > 0.0))
+    {
+        return 0.0;
+    }
+    if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA && encoded.projector > 0.5)
+    {
+        rawMass *= q2EvalProjectedAreaMaskGate(
+            decodeAsTexturedAreaLight(encoded), q2DecodeLightReach(encoded), params);
+    }
+    const float mass = min(rawMass, 2.0 * M_PI);
     if (!(mass > 0.0))
     {
         return 0.0;
@@ -482,9 +738,8 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     return q2MakeRestirShadeParamsFull(surf, metallic, toViewerDir, cluster, false);
 }
 
-#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS       4u
-#define Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS  24u
-#define Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD 0.93
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_MULTI_NEE  4u
+#define Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_SINGLE_NEE 1u
 
 bool q2RestirShouldUseAdaptiveNee(const int gridCell, const uint surfCluster)
 {
@@ -500,20 +755,10 @@ bool q2RestirShouldUseAdaptiveNee(const int gridCell, const uint surfCluster)
     }
 
     const uint fastCount = q2GetLightGridCount(gridCell);
-    if (fastCount <= Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS)
-    {
-        return true;
-    }
-    if (fastCount > Q2_RESTIR_ADAPTIVE_DOMINANCE_MAX_LIGHTS)
-    {
-        return false;
-    }
-    if (globalUniform.directionalLightExists != 0u && q2ClusterSeesSky(surfCluster))
-    {
-        return false;
-    }
-
-    return q2GetLightGridTopKScoreFrac(gridCell, 3u) >= Q2_RESTIR_ADAPTIVE_TOP3_ENERGY_THRESHOLD;
+    const uint maxAdaptiveLights = (globalUniform.neeLightSamples >= 2u)
+        ? Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_MULTI_NEE
+        : Q2_RESTIR_ADAPTIVE_MAX_CELL_LIGHTS_SINGLE_NEE;
+    return fastCount <= maxAdaptiveLights;
 }
 
 bool q2RestirShouldUseAdaptiveNee(const int gridCell)
@@ -1329,24 +1574,27 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
         }
 
         uint  needsScreenCheckMask = 0u;
-        uint  occHintMask = 0u;
         float bestKnownVisTarget = 0.0;
         float maxTopUnocc = 0.0;
+        float topAllUnoccSum = 0.0;
+        float topScoreFracSum = 0.0;
+        float peakSlotScoreFrac = 0.0;
+        const float totalCdfInv = 1.0 / float(max(prep.gridInfo.totalCdf, 1u));
+        const float slotUnifPad = 0.25 / float(max(prep.gridInfo.fastCount, 1u));
         const uint scanLimit = min(prep.gridInfo.fastCount, Q2_RESTIR_TOP_SCAN_LIMIT);
         uint  topFilled = 0u;
         uint  scanSlot = 0u;
+        uint  prevScanCdf = 0u;
 
         // Compact up to Q2_RESTIR_TOP_SLOTS front-facing lights from the top sorted cell slots so
         // back-facing zero-weight wall/ceiling lamps do not waste Top-8 vector capacity.
         for (; scanSlot < scanLimit && topFilled < Q2_RESTIR_TOP_SLOTS; scanSlot++)
         {
-            if (topFilled == 4u && prep.candidates <= 8u && occHintMask == 0u &&
-                unocc[3] < maxTopUnocc * 0.25)
-            {
-                break;
-            }
-
             const uint packedEntry = q2LightGridIds[prep.gridInfo.base + scanSlot];
+            const uint curScanCdf = (packedEntry >> 16u) & 0x3FFFu;
+            const uint slotBinWidth = (curScanCdf > prevScanCdf) ? (curScanCdf - prevScanCdf) : 1u;
+            prevScanCdf = curScanCdf;
+
             if (((packedEntry >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) !=
                 uint(Q2_LIGHT_GRID_ID_TYPE_LIGHT))
             {
@@ -1366,16 +1614,25 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
                 continue;
             }
 
+            const float slotRawFrac = float(slotBinWidth) * totalCdfInv;
+            const float slotScoreFrac =
+                max((slotRawFrac - slotUnifPad) * (1.0 / 0.75), slotRawFrac * 0.02);
+
             ids[topFilled] = domLi;
             unocc[topFilled] = domTarget;
-            maxTopUnocc = max(maxTopUnocc, domTarget);
+            topAllUnoccSum += domTarget;
+            topScoreFracSum += slotScoreFrac;
+            if (domTarget > maxTopUnocc)
+            {
+                maxTopUnocc = domTarget;
+                peakSlotScoreFrac = slotScoreFrac;
+            }
             const bool inOcc = q2RestirHintListContainsOcc(visCtx, domLi);
             const bool inVis = q2RestirHintListContainsVis(visCtx, domLi);
             if (inOcc)
             {
                 vis[topFilled] = domTarget * (inVis ? Q2_RESTIR_VIS_PENUMBRA_WEIGHT
                                                     : Q2_RESTIR_VIS_UMBRA_WEIGHT);
-                occHintMask |= (1u << topFilled);
             }
             else if (inVis)
             {
@@ -1392,9 +1649,7 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
 
         prep.topCount = topFilled;
         prep.suffixStart = scanSlot;
-        prep.topEndCdf = (prep.suffixStart > 0u)
-            ? ((q2LightGridIds[prep.gridInfo.base + prep.suffixStart - 1u] >> 16u) & 0x3FFFu)
-            : 0u;
+        prep.topEndCdf = prevScanCdf;
 
         uint marchesUsed = 0u;
         uint lastPosSlot = 0u;
@@ -1463,8 +1718,22 @@ Q2RestirCanonicalPrep q2RestirPrepareCanonical(const int gridCell, const Q2Resti
                 (q2LightGridIds[prep.gridInfo.base + prep.gridInfo.fastCount - 1u] >> 16u) & 0x3FFFu;
             prep.suffixCount = prep.gridInfo.fastCount - prep.suffixStart;
             prep.suffixCdf = (maxSuffixCdf > prep.topEndCdf) ? (maxSuffixCdf - prep.topEndCdf) : 0u;
-            const float avgTopVis = (prep.topCount > 0u) ? (prep.topVisSum / float(prep.topCount)) : 0.0;
-            prep.tailTargetEst = avgTopVis * 0.015;
+
+            const float rawSuffixFrac = float(prep.suffixCdf) * totalCdfInv;
+            const float unifSuffixFrac = float(prep.suffixCount) * (slotUnifPad * 4.0);
+            const float suffixScoreFrac =
+                max(saturate((rawSuffixFrac - 0.25 * unifSuffixFrac) * (1.0 / 0.75)),
+                    rawSuffixFrac * 0.02);
+            const float fullRate = topAllUnoccSum / max(topScoreFracSum, 1e-3);
+            float calRate = fullRate;
+            if (prep.topCount >= 3u && topScoreFracSum > peakSlotScoreFrac + 1e-4)
+            {
+                const float nonPeakRate =
+                    max(topAllUnoccSum - maxTopUnocc, 0.0) / (topScoreFracSum - peakSlotScoreFrac);
+                calRate = clamp(nonPeakRate, 0.05 * fullRate, fullRate);
+            }
+            const float suffixMassEst = calRate * suffixScoreFrac;
+            prep.tailTargetEst = suffixMassEst / float(max(prep.suffixCount, 1u));
         }
     }
 
@@ -1541,6 +1810,7 @@ void q2ProposeRemainderStage1(const Q2RestirCanonicalPrep prep,
                               const float pTailGivenRem,
                               const bool hasSuffix,
                               const bool isUniformFallback,
+                              const bool useCdfSearch,
                               out uint outLightIndex,
                               out float outP1Proxy,
                               out float outW1,
@@ -1595,26 +1865,61 @@ void q2ProposeRemainderStage1(const Q2RestirCanonicalPrep prep,
         return;
     }
 
-    const uint nearCount = min(prep.suffixCount, 16u);
-    const uint farCount = prep.suffixCount - nearCount;
-    const float pNear = (farCount > 0u) ? 0.65 : 1.0;
-    const float uTier = clamp(rng.y, 0.0, 0.999999);
-    uint relSlot = 0u;
-    float qTier = 0.0;
-    if (uTier < pNear)
+    const float uSuf = clamp(rng.y, 0.0, 0.999999);
+    uint slot = prep.suffixStart;
+    float qTier = 1.0;
+    if (useCdfSearch)
     {
-        const float uLocal = clamp(uTier / pNear, 0.0, 0.999999);
-        relSlot = min(uint(uLocal * float(nearCount)), nearCount - 1u);
-        qTier = pNear / float(nearCount);
+        if (prep.suffixCdf > 0u)
+        {
+            const uint targetCdf =
+                prep.topEndCdf + min(uint(uSuf * float(prep.suffixCdf)) + 1u, prep.suffixCdf);
+            uint lo = prep.suffixStart;
+            uint hi = info.fastCount - 1u;
+
+            for (uint step = 0u; step < 7u; step++)
+            {
+                if (lo >= hi)
+                {
+                    break;
+                }
+                const uint mid = (lo + hi) >> 1u;
+                const uint midCdf = (q2LightGridIds[info.base + mid] >> 16u) & 0x3FFFu;
+                if (midCdf < targetCdf)
+                {
+                    lo = mid + 1u;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            slot = lo;
+        }
+        else
+        {
+            slot = prep.suffixStart + min(uint(uSuf * float(prep.suffixCount)), prep.suffixCount - 1u);
+        }
     }
     else
     {
-        const float uLocal = clamp((uTier - pNear) / max(1.0 - pNear, 1e-6), 0.0, 0.999999);
-        relSlot = nearCount + min(uint(uLocal * float(farCount)), farCount - 1u);
-        qTier = (1.0 - pNear) / float(farCount);
+        const uint nearCount = min(prep.suffixCount, 16u);
+        const uint farCount = prep.suffixCount - nearCount;
+        const float pNear = (farCount > 0u) ? 0.65 : 1.0;
+        if (uSuf < pNear)
+        {
+            const float uLocal = clamp(uSuf / pNear, 0.0, 0.999999);
+            slot = prep.suffixStart + min(uint(uLocal * float(nearCount)), nearCount - 1u);
+            qTier = pNear / float(nearCount);
+        }
+        else
+        {
+            const float uLocal = clamp((uSuf - pNear) / max(1.0 - pNear, 1e-6), 0.0, 0.999999);
+            slot = prep.suffixStart + nearCount + min(uint(uLocal * float(farCount)), farCount - 1u);
+            qTier = (1.0 - pNear) / float(farCount);
+        }
     }
 
-    const uint slot = prep.suffixStart + relSlot;
     const uint packedCur = q2LightGridIds[info.base + slot];
     if (((packedCur >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) !=
         uint(Q2_LIGHT_GRID_ID_TYPE_LIGHT))
@@ -1632,8 +1937,11 @@ void q2ProposeRemainderStage1(const Q2RestirCanonicalPrep prep,
     if (prep.suffixCdf > 0u)
     {
         const uint curCdf = (packedCur >> 16u) & 0x3FFFu;
-        const uint prevCdf = (slot > 0u) ? ((q2LightGridIds[info.base + slot - 1u] >> 16u) & 0x3FFFu) : 0u;
-        const uint binWidth = (curCdf > prevCdf) ? (curCdf - prevCdf) : 1u;
+        const uint prevCdf = (slot > prep.suffixStart)
+            ? ((q2LightGridIds[info.base + slot - 1u] >> 16u) & 0x3FFFu)
+            : prep.topEndCdf;
+        const uint effPrev = max(prevCdf, prep.topEndCdf);
+        const uint binWidth = (curCdf > effPrev) ? (curCdf - effPrev) : 1u;
         binProb = float(binWidth) / float(prep.suffixCdf);
     }
 
@@ -1642,7 +1950,7 @@ void q2ProposeRemainderStage1(const Q2RestirCanonicalPrep prep,
     outLightIndex = li;
     outHintVis = hintVis;
     outP1Proxy = pSufGivenRem * binProb * hintVis;
-    outW1 = (binProb / max(qTier, 1e-12)) * hintVis;
+    outW1 = useCdfSearch ? hintVis : ((binProb / max(qTier, 1e-12)) * hintVis);
 }
 
 // Samples this pixel's canonical candidates via O(1) analytical Top-8 folding + O(log2 M)
@@ -1698,7 +2006,7 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
             {
                 pTopInsideFast = clamp(
                     prep.topVisSum / max(prep.topVisSum + float(prep.suffixCount) * prep.tailTargetEst, 1e-12),
-                    0.70, 0.94);
+                    0.68, 0.995);
             }
         }
 
@@ -1780,7 +2088,7 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
                     float candW1 = 0.0;
                     float candHintVis = 1.0;
                     q2ProposeRemainderStage1(prep, visCtx, propRng, pTailGivenRem, hasSuffix,
-                                             isUniformFallback, candLi, candP1, candW1, candHintVis);
+                                             isUniformFallback, true, candLi, candP1, candW1, candHintVis);
 
                     float stratumVisW = 0.0;
                     float subUnoccTarget = 0.0;
@@ -1846,7 +2154,7 @@ ShRestirReservoir q2RestirSampleCanonicalFilteredEx(const uint seed, const uint 
                         float candW1 = 0.0;
                         float candHintVis = 1.0;
                         q2ProposeRemainderStage1(prep, visCtx, propRng, pTailGivenRem, hasSuffix,
-                                                 isUniformFallback, candLi, candP1, candW1, candHintVis);
+                                                 isUniformFallback, false, candLi, candP1, candW1, candHintVis);
                         if (candW1 > 0.0 && candP1 > 0.0 && q2RestirIsRegularLight(candLi))
                         {
                             subW1Sum += candW1;

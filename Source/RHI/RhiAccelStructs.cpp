@@ -19,6 +19,7 @@
 
 #include "DynamicBlasShape.h"
 #include "DynamicDirtyAabb.h"
+#include "RhiCommandRecorder.h"
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
 
@@ -1875,6 +1876,10 @@ void AccumulateGeomFlags(uint32_t geomFlags, FlagsT &out)
     {
         out.hasWaterOrAcid = true;
     }
+    if ((geomFlags & GEOM_INST_FLAG_PORTAL) != 0u)
+    {
+        out.hasPortal = true;
+    }
 }
 
 template <typename FlagsT>
@@ -1883,6 +1888,7 @@ void MergeSceneFlags(FlagsT &dst, const FlagsT &src)
     dst.hasReflRefr |= src.hasReflRefr;
     dst.hasGlass |= src.hasGlass;
     dst.hasWaterOrAcid |= src.hasWaterOrAcid;
+    dst.hasPortal |= src.hasPortal;
 }
 
 struct StagingRecordView
@@ -2033,6 +2039,11 @@ bool RhiAccelStructs::HasGlassGeometry(uint32_t frameIndex) const
 bool RhiAccelStructs::HasWaterOrAcidGeometry(uint32_t frameIndex) const
 {
     return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasWaterOrAcid;
+}
+
+bool RhiAccelStructs::HasPortalGeometry(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && sceneFeatures[frameIndex].hasPortal;
 }
 
 void RhiAccelStructs::ResetStaticBuildStateForGeneration(uint32_t generation)
@@ -2802,6 +2813,23 @@ bool HasValidCollectorAddresses(VkDeviceAddress vertexAddr,
     return vertexAddr != 0 && indexAddr != 0 && transformsAddr != 0 && transforms != nullptr;
 }
 
+void AccumulateBucketCounts(const std::vector<VkAccelerationStructureGeometryKHR> &geoms,
+                            const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges,
+                            const std::vector<uint8_t> &keptMask,
+                            uint64_t &outVertexCount,
+                            uint64_t &outPrimitiveCount)
+{
+    for (size_t i = 0; i < geoms.size(); i++)
+    {
+        if (i < keptMask.size() && keptMask[i] == 0u)
+        {
+            continue;
+        }
+        outVertexCount += geoms[i].geometry.triangles.maxVertex;
+        outPrimitiveCount += ranges[i].primitiveCount;
+    }
+}
+
 template <typename FlagsT>
 void AccumulateDynamicFilterFeatures(const VertexCollector &collector,
                                      VertexCollectorFilterTypeFlags filter,
@@ -2923,7 +2951,7 @@ void RhiAccelStructs::RecordDynamicShapeFailure(DynamicBlas &blas, const std::ve
         failures.failDeltaMin = int32_t(failDelta);
     }
 
-    if (!sortedShapeReuse && DynamicShapeSortedFitsCached(blas.sortedEnvelopeCounts, shape, sortedShapeScratch))
+    if (!sortedShapeReuse && DynamicShapeSortedFitsCached(blas.sortedEnvelopeCounts, shape, blas.sortedShapeScratch))
     {
         failures.sortedPassPositionalFails++;
         return;
@@ -2948,9 +2976,8 @@ bool RhiAccelStructs::RecreateDynamicBlasHandle(DynamicBlas &blas, const std::ve
 
     if (dynamicHeadroomPercent > 0)
     {
-        std::vector<uint32_t> peakVertScratch;
         MergeMonotonicPeakCounts(shape, blas.peakPrims, blas.peakVerts,
-                                 sortedShapeScratch, peakVertScratch);
+                                 blas.sortedShapeScratch, blas.peakVertScratch);
         BuildDynamicHeadroom(blas.geometries, shape, dynamicHeadroomPercent,
                              blas.peakPrims, blas.peakVerts,
                              headroomGeometries, headroomShape);
@@ -3090,7 +3117,7 @@ bool RhiAccelStructs::EnsureDynamicBlasReady(DynamicBlas &blas,
     const bool replacingHandle = blas.handle != nullptr;
     const bool shapeFits =
         replacingHandle && (sortedShapeReuse
-                                ? DynamicShapeSortedFitsCached(blas.sortedEnvelopeCounts, shape, sortedShapeScratch)
+                                ? DynamicShapeSortedFitsCached(blas.sortedEnvelopeCounts, shape, blas.sortedShapeScratch)
                                 : DynamicShapeFits(blas.shape, shape));
 
     DynamicFilterCounters &predecessor = FilterCountersFor(blas.filter);
@@ -3130,15 +3157,7 @@ void RhiAccelStructs::RecordDynamicBlasBuiltStats(
     builtCounters.geometryCount = uint32_t(blas.geometries.size());
     dynamicBlasCount++;
     dynamicGeometryCount += uint32_t(blas.geometries.size());
-    for (size_t i = 0; i < geoms.size(); i++)
-    {
-        if (i < blas.keptMaskScratch.size() && blas.keptMaskScratch[i] == 0u)
-        {
-            continue;
-        }
-        dynamicVertexCount += geoms[i].geometry.triangles.maxVertex;
-        dynamicPrimitiveCount += ranges[i].primitiveCount;
-    }
+    AccumulateBucketCounts(geoms, ranges, blas.keptMaskScratch, dynamicVertexCount, dynamicPrimitiveCount);
 }
 
 void RhiAccelStructs::BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pCommandList,
@@ -4611,19 +4630,12 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         return;
     }
 
-    const bool filterActive =
-        visibilityChunkGraph.IsCullingActive() && (lastVisibilityStaticGeneration == staticGeneration);
-    const VisibilityMask512 activeMask = filterActive ? visibilityChunkGraph.GetSnapshot().activeMask : VisibilityMask512{};
     VkAccelerationStructureInstanceKHR cachedTemplates[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
     uint8_t templateState[MAX_TOP_LEVEL_INSTANCE_COUNT] = {}; // 0 = unknown, 1 = keep, 2 = skip
 
     for (const StaticChunkBlas &chunk : staticChunkBlas)
     {
         if (chunk.handle == nullptr || chunk.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
-        {
-            continue;
-        }
-        if (filterActive && !activeMask.Test(chunk.chunkId))
         {
             continue;
         }
@@ -4940,6 +4952,319 @@ bool RhiAccelStructs::PrepareDynamicTopLevelStage(nvrhi::ICommandList *pCommandL
     }
 
     return true;
+}
+
+void RhiAccelStructs::ResetDynamicPrepareState(uint32_t frameIndex)
+{
+    preparedDynamicReady[frameIndex] = false;
+    preparedParticleReady[frameIndex] = false;
+    preparedSmokeReady[frameIndex] = false;
+    dynamicBlasCount = 0;
+    dynamicActiveFilterCount = 0;
+    dynamicGeometryCount = 0;
+    dynamicVertexCount = 0;
+    dynamicPrimitiveCount = 0;
+    dynamicCopyBytes = 0;
+    dynamicFeatures[frameIndex] = {};
+    for (DynamicBlas &blas : dynamicBlas[frameIndex])
+    {
+        blas.active = false;
+    }
+}
+
+bool RhiAccelStructs::PrepareDynamicCopyStage(nvrhi::ICommandList *pCommandList,
+                                              const TopLevelDynamicInputs &inputs,
+                                              DynamicCopyStageInfo &outInfo)
+{
+    outInfo = {};
+    if (inputs.disableRayTracedGeometry || inputs.disableDynCollector ||
+        dynamicCreationFailed || asManager == nullptr)
+    {
+        return false;
+    }
+    const uint32_t frameIndex = inputs.frameIndex;
+    const std::shared_ptr<VertexCollector> &collector = asManager->GetDynamicCollector(frameIndex);
+    if (collector == nullptr)
+    {
+        return false;
+    }
+
+    DynamicCopies &copies = dynamicCopies[frameIndex];
+    copies.vertexBytes = 0;
+    copies.indexBytes = 0;
+
+    outInfo.collector = collector.get();
+    outInfo.vertexBufferAddress = collector->GetVertexBufferAddress();
+    outInfo.indexBufferAddress = collector->GetIndexBufferAddress();
+    outInfo.transformsBufferAddress = collector->GetTransformsBufferAddress();
+    outInfo.transforms = collector->GetTransformsStaging();
+
+    if (!HasValidCollectorAddresses(outInfo.vertexBufferAddress, outInfo.indexBufferAddress,
+                                    outInfo.transformsBufferAddress, outInfo.transforms))
+    {
+        dynamicCreationFailed = true;
+        print("Warning: RHI: the engine's dynamic geometry buffers have no device address, no "
+              "dynamic BLAS is built");
+        return false;
+    }
+
+    return CopyDynamicPrefixBuffers(pCommandList, frameIndex, *collector, copies);
+}
+
+uint32_t RhiAccelStructs::GatherDynamicBucketPreps(
+    uint32_t frameIndex,
+    const DynamicFilterBuildContext &ctx,
+    std::array<DynamicBucketPrep, kMaxPreparedDynamicBuckets> &outPreps)
+{
+    if (dynamicBlas[frameIndex].capacity() < MAX_DYNAMIC_FILTER_COUNTERS)
+    {
+        dynamicBlas[frameIndex].reserve(MAX_DYNAMIC_FILTER_COUNTERS);
+    }
+
+    uint32_t outCount = 0u;
+    VertexCollectorFilterTypeFlags_IterateOverFlags(
+        [&](VertexCollectorFilterTypeFlags filter)
+        {
+            if (!(filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) || outCount >= outPreps.size())
+            {
+                return;
+            }
+            const auto &geoms = ctx.collector.GetASGeometries(filter);
+            const auto &ranges = ctx.collector.GetASBuildRangeInfos(filter);
+            assert(geoms.size() == ranges.size());
+            if (geoms.empty() || geoms.size() != ranges.size())
+            {
+                return;
+            }
+            VkAccelerationStructureInstanceKHR record = {};
+            if (!ASManager::GetTLASInstanceForFilter(
+                    filter, ctx.rayCullMaskWorld, ctx.allowGeometryWithSkyFlag, record))
+            {
+                return;
+            }
+
+            DynamicBucketPrep &prep = outPreps[outCount++];
+            prep.filter = filter;
+            prep.blas = FindOrCreateDynamicBlas(frameIndex, filter);
+            prep.geoms = &geoms;
+            prep.ranges = &ranges;
+        });
+    return outCount;
+}
+
+void RhiAccelStructs::PrepareDynamicBucketCpu(DynamicBucketPrep &prep,
+                                              const DynamicParallelPrepContext &prepCtx)
+{
+    if (prep.blas == nullptr || prep.geoms == nullptr || prep.ranges == nullptr ||
+        prepCtx.buildCtx == nullptr)
+    {
+        return;
+    }
+
+    prep.listPrimitives = PopulateDynamicBlasGeometry(
+        *prep.blas, *prep.geoms, *prep.ranges, *prepCtx.buildCtx);
+    if (prep.listPrimitives == 0u)
+    {
+        return;
+    }
+
+    AccumulateBucketCounts(*prep.geoms, *prep.ranges, prep.blas->keptMaskScratch,
+                           prep.vertexCount, prep.primitiveCount);
+    const StagingRecordView staging{ prepCtx.stagingRecords, prepCtx.stagingCapacity };
+    AccumulateDynamicFilterFeatures(prepCtx.buildCtx->collector,
+                                    static_cast<VertexCollectorFilterTypeFlags>(prep.filter),
+                                    prep.blas->keptMaskScratch, staging, prep);
+}
+
+void RhiAccelStructs::ExecuteDynamicBucketsParallel(RhiCommandRecorder *pRecorder,
+                                                    DynamicBucketPrep *preps,
+                                                    uint32_t prepCount,
+                                                    const DynamicParallelPrepContext &prepCtx)
+{
+    if (preps == nullptr || prepCount == 0u)
+    {
+        return;
+    }
+    if (pRecorder != nullptr && prepCount > 1u)
+    {
+        pRecorder->ParallelFor(prepCount, 1u, [this, preps, &prepCtx](uint32_t begin, uint32_t end) {
+            for (uint32_t i = begin; i < end; ++i)
+            {
+                PrepareDynamicBucketCpu(preps[i], prepCtx);
+            }
+        });
+        return;
+    }
+    for (uint32_t i = 0u; i < prepCount; ++i)
+    {
+        PrepareDynamicBucketCpu(preps[i], prepCtx);
+    }
+}
+
+nvrhi::rt::AccelStructBuildFlags RhiAccelStructs::SelectDynamicBuildFlagsAndCommitId(
+    bool createdThisFrame,
+    DynamicBlas &blas) const
+{
+    nvrhi::rt::AccelStructBuildFlags buildFlags = DYNAMIC_BLAS_BUILD_FLAGS;
+    const bool canUpdate =
+        shapeRefit && !createdThisFrame && !blas.lastBuildId.empty() &&
+        blas.lastBuildId == blas.buildIdScratch;
+    if (canUpdate)
+    {
+        buildFlags = buildFlags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate;
+    }
+    if (shapeRefit)
+    {
+        blas.lastBuildId.swap(blas.buildIdScratch);
+    }
+    else
+    {
+        blas.lastBuildId.clear();
+    }
+    return buildFlags;
+}
+
+void RhiAccelStructs::AddDynamicBuiltCounters(const DynamicBlas &blas,
+                                              uint64_t vertexCount,
+                                              uint64_t primitiveCount)
+{
+    dynamicFrameBuilds++;
+    DynamicFilterCounters &builtCounters = FilterCountersFor(blas.filter);
+    builtCounters.builds++;
+    builtCounters.geometryCount = uint32_t(blas.geometries.size());
+    dynamicBlasCount++;
+    dynamicGeometryCount += uint32_t(blas.geometries.size());
+    dynamicVertexCount += vertexCount;
+    dynamicPrimitiveCount += primitiveCount;
+}
+
+bool RhiAccelStructs::FinalizePreparedDynamicBucket(const DynamicBucketPrep &prep,
+                                                    uint32_t frameIndex,
+                                                    PreparedDynamicBatch &outBatch)
+{
+    if (prep.listPrimitives == 0u || prep.blas == nullptr)
+    {
+        return true;
+    }
+
+    DynamicBlas &blas = *prep.blas;
+    dynamicActiveFilterCount++;
+
+    bool createdThisFrame = false;
+    if (!EnsureDynamicBlasReady(blas, blas.shapeScratch, prep.listPrimitives, createdThisFrame))
+    {
+        return false;
+    }
+
+    blas.active = true;
+    const nvrhi::rt::AccelStructBuildFlags buildFlags =
+        SelectDynamicBuildFlagsAndCommitId(createdThisFrame, blas);
+    AddDynamicBuiltCounters(blas, prep.vertexCount, prep.primitiveCount);
+    const SceneFeatureFlags bucketFlags{ prep.hasReflRefr, prep.hasGlass, prep.hasWaterOrAcid, prep.hasPortal };
+    MergeSceneFlags(dynamicFeatures[frameIndex], bucketFlags);
+
+    if (outBatch.count < outBatch.entries.size())
+    {
+        outBatch.entries[outBatch.count++] = {
+            blas.handle.Get(), blas.geometries.data(), uint32_t(blas.geometries.size()), buildFlags
+        };
+    }
+    return true;
+}
+
+bool RhiAccelStructs::PrepareDynamicBlasParallel(nvrhi::ICommandList *pPrefixCommandList,
+                                                 const TopLevelDynamicInputs &inputs,
+                                                 RhiCommandRecorder *pRecorder,
+                                                 PreparedDynamicBatch &outBatch)
+{
+    static_assert(kMaxPreparedDynamicBuckets >= MAX_DYNAMIC_FILTER_COUNTERS,
+                  "PreparedDynamicBatch must hold every CF_DYNAMIC filter bucket");
+    outBatch = {};
+    if (device == nullptr || pPrefixCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    const uint32_t frameIndex = inputs.frameIndex;
+    ResetDynamicPrepareState(frameIndex);
+
+    DynamicCopyStageInfo copyInfo;
+    if (!PrepareDynamicCopyStage(pPrefixCommandList, inputs, copyInfo))
+    {
+        return true;
+    }
+
+    const DynamicFilterBuildContext ctx{
+        *copyInfo.collector, dynamicCopies[frameIndex], copyInfo.vertexBufferAddress,
+        copyInfo.indexBufferAddress, copyInfo.transformsBufferAddress, copyInfo.transforms,
+        inputs.rayCullMaskWorld, inputs.allowGeometryWithSkyFlag
+    };
+    std::array<DynamicBucketPrep, kMaxPreparedDynamicBuckets> preps = {};
+    const uint32_t prepCount = GatherDynamicBucketPreps(frameIndex, ctx, preps);
+
+    const StagingRecordView staging =
+        MakeStagingRecordView(asManager->GetGeomInfoManager().get(), frameIndex);
+    const DynamicParallelPrepContext prepCtx{ &ctx, staging.records, staging.capacity };
+    ExecuteDynamicBucketsParallel(pRecorder, preps.data(), prepCount, prepCtx);
+
+    for (uint32_t i = 0u; i < prepCount; ++i)
+    {
+        if (!FinalizePreparedDynamicBucket(preps[i], frameIndex, outBatch))
+        {
+            break;
+        }
+    }
+    preparedDynamicReady[frameIndex] = true;
+    return true;
+}
+
+void RhiAccelStructs::RecordDynamicTopLevelProxies(nvrhi::ICommandList *pCommandList,
+                                                   const TopLevelDynamicInputs &inputs)
+{
+    if (device == nullptr || pCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+    if (inputs.disableRayTracedGeometry)
+    {
+        return;
+    }
+
+    const uint32_t frameIndex = inputs.frameIndex;
+    if (inputs.pParticleProxies != nullptr && inputs.particleProxyCount > 0)
+    {
+        preparedParticleReady[frameIndex] = BuildParticleProxies(
+            pCommandList, frameIndex, inputs.pParticleProxies, inputs.particleProxyCount);
+    }
+
+    if (inputs.pSmokePuffs != nullptr && inputs.smokePuffCount > 0)
+    {
+        const uint32_t clampedPuffs = std::min(inputs.smokePuffCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
+        preparedSmokeReady[frameIndex] = BuildVolumetricSmokeProxies(
+            pCommandList, frameIndex, inputs.pSmokePuffs, clampedPuffs);
+    }
+}
+
+void RhiAccelStructs::RecordDynamicBlasShard(nvrhi::ICommandList *pCommandList,
+                                             const PreparedDynamicBatch &batch,
+                                             uint32_t begin,
+                                             uint32_t end) const
+{
+    if (pCommandList == nullptr)
+    {
+        return;
+    }
+    const uint32_t clampedEnd = std::min(end, batch.count);
+    for (uint32_t i = begin; i < clampedEnd; ++i)
+    {
+        const PreparedDynamicBatch::Entry &entry = batch.entries[i];
+        if (entry.handle == nullptr || entry.geometries == nullptr || entry.geometryCount == 0u)
+        {
+            continue;
+        }
+        pCommandList->buildBottomLevelAccelStruct(
+            entry.handle, entry.geometries, entry.geometryCount, entry.buildFlags);
+    }
 }
 
 bool RhiAccelStructs::BuildTopLevelFromPreparedDynamic(nvrhi::ICommandList *pCommandList,
@@ -6354,13 +6679,7 @@ uint32_t RhiAccelStructs::GetActiveStaticChunkCount() const
 
 uint32_t RhiAccelStructs::GetCulledStaticChunkCount() const
 {
-    if (!visibilityChunkGraph.IsCullingActive())
-    {
-        return 0u;
-    }
-    const uint32_t total = visibilityChunkGraph.GetChunkCount();
-    const uint32_t active = visibilityChunkGraph.GetSnapshot().activeMask.PopCount();
-    return active < total ? (total - active) : 0u;
+    return 0u;
 }
 
 uint32_t RhiAccelStructs::GetCulledInstancedDrawCount() const

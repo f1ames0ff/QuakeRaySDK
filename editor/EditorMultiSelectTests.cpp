@@ -33,6 +33,7 @@
 #include "EditorMaterial.h"
 #include "EditorModes.h"
 #include "EditorOverlayPipeline.h"
+#include "EditorParallel.h"
 #include "EditorPhysicsDebug.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
@@ -47,6 +48,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <thread>
 
 #if !defined(_WIN32)
 #    include <sys/stat.h>
@@ -20489,8 +20492,8 @@ EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, 
     EditorEmissiveLight entry = {};
     entry.info.uniqueID = uniqueID;
     entry.info.color = { colorR, colorR * 0.5f, colorR * 0.25f };
-    entry.info.A = { 20.0f, 0.0f, 0.0f };
-    entry.info.B = { 0.0f, 20.0f, 0.0f };
+    entry.info.A = { 8.0f, 0.0f, 0.0f };
+    entry.info.B = { 0.0f, 8.0f, 0.0f };
     entry.info.C = { cxUnits, cyUnits, 40.0f };
     entry.info.normal = { 0.0f, 0.0f, 1.0f };
     entry.info.numVerts = 4;
@@ -20498,10 +20501,11 @@ EditorEmissiveLight MakeUnitQuadEmissiveLight(uint64_t uniqueID, float cxUnits, 
     entry.info.uvVerts[1] = { 1.0f, 0.0f };
     entry.info.uvVerts[2] = { 1.0f, 1.0f };
     entry.info.uvVerts[3] = { 0.0f, 1.0f };
-    entry.info.area = 400.0f;
+    entry.info.area = 64.0f;
     entry.info.meanEmiss = meanEmiss;
     entry.info.material = QR_NO_MATERIAL;
     entry.info.projector = projector;
+    entry.cluster = 1u;
     return entry;
 }
 
@@ -20512,8 +20516,8 @@ std::vector<EditorEmissiveLight> MakePreparedBatchGroupingTestLights(uint64_t ex
     {
         const int gridCol = i % 4;
         const int gridRow = i / 4;
-        const float cx = static_cast<float>(gridCol) * 16.0f;
-        const float cy = static_cast<float>(gridRow) * 16.0f;
+        const float cx = static_cast<float>(gridCol) * 8.0f;
+        const float cy = static_cast<float>(gridRow) * 8.0f;
         // Alternate (color, meanEmiss) pairs that share identical effective radiance (4.0).
         const float meanEmiss = (i % 2 == 0) ? 0.5f : 1.0f;
         const float colorR = 4.0f / meanEmiss;
@@ -20537,8 +20541,8 @@ bool VerifyPreparedBatchGroupMetadata(const EditorPreparedEmissiveBatch &batch,
 
     const QrDtalGroupUploadInfo &grp = batch.groups[0];
     return Check(grp.memberCount == 12u && grp.uniqueID == expectedMinId &&
-                     Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 3.5f,
-                 "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=3.5m");
+                     Near(grp.reach, 0.0f, 1e-6f) && grp.boundsRadius <= 0.65f,
+                 "DTAL group metadata must preserve min uniqueID, reach==0, and boundsRadius<=0.65m");
 }
 
 bool VerifyPreparedBatchAliasProbabilities(const EditorPreparedEmissiveBatch &batch)
@@ -20607,6 +20611,91 @@ bool TestBuildPreparedEditorEmissiveBatchGroupingAndAlias()
     return VerifyPreparedBatchGroupMetadata(batch, expectedMinId) &&
            VerifyPreparedBatchAliasProbabilities(batch) &&
            VerifyPreparedBatchRuntimeUploadCaching(lights);
+}
+
+bool CheckStrictSplitBatch(const std::vector<EditorEmissiveLight> &lights, size_t expectedSingletons,
+                           const char *msg)
+{
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, lights, 64, batch);
+    return Check(batch.groups.empty() && batch.members.empty() &&
+                     batch.singletons.size() == expectedSingletons,
+                 msg);
+}
+
+bool TestBuildPreparedEditorEmissiveBatchStrictFixtureRules()
+{
+    const uint64_t id0 = kEditorFirstEmissiveLightUniqueID + 500u;
+
+    // 1. Misaligned normals with angleOuter == 0 must stay separate singletons.
+    EditorEmissiveLight nUp = MakeUnitQuadEmissiveLight(id0 + 0u, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    EditorEmissiveLight nSide = MakeUnitQuadEmissiveLight(id0 + 1u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    nSide.info.normal = { 1.0f, 0.0f, 0.0f };
+    EditorEmissiveLight nDown = MakeUnitQuadEmissiveLight(id0 + 2u, 0.0f, 8.0f, 4.0f, 1.0f, 0.0f);
+    nDown.info.normal = { 0.0f, 0.0f, -1.0f };
+    if (!CheckStrictSplitBatch({ nUp, nSide, nDown }, 3u,
+                               "misaligned normals with angleOuter==0 must not group"))
+    {
+        return false;
+    }
+
+    // 2. Parallel normals on offset planes (> 0.02 m) must not group.
+    EditorEmissiveLight pOff = MakeUnitQuadEmissiveLight(id0 + 3u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    pOff.info.C.data[2] = 46.0f; // 6 u = 0.15 m offset
+    if (!CheckStrictSplitBatch({ nUp, pOff }, 2u,
+                               "parallel polygons on offset planes must not group"))
+    {
+        return false;
+    }
+
+    // 3. Coplanar disjoint fixtures with 0.25 m gap (> 0.025 m) must not group.
+    EditorEmissiveLight pGap = MakeUnitQuadEmissiveLight(id0 + 4u, 18.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    if (!CheckStrictSplitBatch({ nUp, pGap }, 2u,
+                               "coplanar polygons separated by >2.5cm gap must not group"))
+    {
+        return false;
+    }
+
+    // 4. Touching coplanar polygons in different PVS clusters must not group.
+    EditorEmissiveLight cA = MakeUnitQuadEmissiveLight(id0 + 5u, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    EditorEmissiveLight cB = MakeUnitQuadEmissiveLight(id0 + 6u, 8.0f, 0.0f, 4.0f, 1.0f, 0.0f);
+    cA.cluster = 2u;
+    cB.cluster = 3u;
+    if (!CheckStrictSplitBatch({ cA, cB }, 2u,
+                               "touching coplanar polygons in different clusters must not group"))
+    {
+        return false;
+    }
+
+    // 5. Long coplanar touching strip (20 x 0.2 m = 4.0 m) must split into compact groups <= 0.65 m.
+    std::vector<EditorEmissiveLight> strip;
+    strip.reserve(20);
+    for (int i = 0; i < 20; i++)
+    {
+        strip.push_back(MakeUnitQuadEmissiveLight(id0 + 100u + uint64_t(i),
+                                                  float(i) * 8.0f, 0.0f, 4.0f, 1.0f, 0.0f));
+    }
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorPreparedEmissiveBatch batch;
+    BuildPreparedEditorEmissiveBatch(scene, mats, strip, 64, batch);
+    if (!Check(batch.groups.size() >= 2u &&
+                   batch.members.size() + batch.singletons.size() == strip.size(),
+               "long coplanar strip must split into multiple compact groups preserving count"))
+    {
+        return false;
+    }
+    for (const QrDtalGroupUploadInfo &grp : batch.groups)
+    {
+        if (!Check(grp.boundsRadius <= 0.65f + 1e-3f,
+                   "every split DTAL group must respect boundsRadius <= 0.65 m"))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool TestEditorSurfaceHasAnimatedTcMods()
@@ -20950,6 +21039,208 @@ bool TestEditorCameraSpeedWheelAdjust()
                  "AdjustEditorCameraSpeedForWheel scaling or clamping mismatch");
 }
 
+bool VerifyEditorParallelBasicRange()
+{
+    uint32_t emptyCalls = 0u;
+    EditorParallelFor(0u, 1u, [&](uint32_t, uint32_t) { ++emptyCalls; });
+    uint32_t singleCalls = 0u;
+    bool singleRangeOk = false;
+    EditorParallelFor(1u, 1u, [&](uint32_t b, uint32_t e) {
+        singleRangeOk = (b == 0u && e == 1u);
+        ++singleCalls;
+    });
+    if (!Check(emptyCalls == 0u && singleCalls == 1u && singleRangeOk,
+               "EditorParallelFor empty/single edge cases mismatch"))
+    {
+        return false;
+    }
+
+    constexpr uint32_t kItems = 257u;
+    std::array<std::atomic<uint32_t>, kItems> itemHits{};
+    std::atomic<uint64_t> itemSum{ 0u };
+    EditorParallelFor(kItems, 1u, [&](uint32_t b, uint32_t e) {
+        uint64_t local = 0u;
+        for (uint32_t i = b; i < e; ++i)
+        {
+            itemHits[i].fetch_add(1u, std::memory_order_relaxed);
+            local += i;
+        }
+        itemSum.fetch_add(local, std::memory_order_relaxed);
+    });
+    uint32_t badHits = 0u;
+    for (uint32_t i = 0u; i < kItems; ++i)
+    {
+        badHits += (itemHits[i].load(std::memory_order_relaxed) != 1u) ? 1u : 0u;
+    }
+    constexpr uint64_t kExpectedItemSum = uint64_t(kItems) * uint64_t(kItems - 1u) / 2u;
+    return Check(badHits == 0u && itemSum.load(std::memory_order_relaxed) == kExpectedItemSum,
+                 "EditorParallelFor must cover every index exactly once");
+}
+
+bool VerifyEditorParallelNestedInline()
+{
+    constexpr uint32_t kOuter = 16u;
+    constexpr uint32_t kInner = 12u;
+    constexpr size_t kTotalCells = static_cast<size_t>(kOuter) * static_cast<size_t>(kInner);
+    std::array<std::atomic<uint32_t>, 192u> nestedHits{};
+    static_assert(kTotalCells == 192u, "nestedHits size mismatch");
+    std::atomic<bool> nestedInline{ true };
+    EditorParallelFor(kOuter, 1u, [&](uint32_t ob, uint32_t oe) {
+        const std::thread::id outerTid = std::this_thread::get_id();
+        for (uint32_t o = ob; o < oe; ++o)
+        {
+            EditorParallelFor(kInner, 1u, [&](uint32_t ib, uint32_t ie) {
+                if (std::this_thread::get_id() != outerTid)
+                {
+                    nestedInline.store(false, std::memory_order_relaxed);
+                }
+                for (uint32_t i = ib; i < ie; ++i)
+                {
+                    const size_t cell = static_cast<size_t>(o) * static_cast<size_t>(kInner) + static_cast<size_t>(i);
+                    nestedHits[cell].fetch_add(1u, std::memory_order_relaxed);
+                }
+            });
+        }
+    });
+    uint32_t badNested = 0u;
+    for (size_t idx = 0u; idx < nestedHits.size(); ++idx)
+    {
+        badNested += (nestedHits[idx].load(std::memory_order_relaxed) != 1u) ? 1u : 0u;
+    }
+    std::atomic<uint32_t> postWaveCount{ 0u };
+    EditorParallelFor(32u, 1u, [&](uint32_t b, uint32_t e) {
+        postWaveCount.fetch_add(e - b, std::memory_order_relaxed);
+    });
+    return Check(nestedInline.load(std::memory_order_relaxed) && badNested == 0u,
+                 "Nested EditorParallelFor must run inline and cover all cells exactly once") &&
+           Check(postWaveCount.load(std::memory_order_relaxed) == 32u,
+                 "EditorParallelFor must recover cleanly after nested wave");
+}
+
+bool TestEditorParallelForAndWorkerCount()
+{
+    const bool workerCountOk = EditorIsParallelEnabled()
+                                   ? (EditorGetParallelWorkerCount() >= 1u)
+                                   : (EditorGetParallelWorkerCount() == 0u);
+    return Check(workerCountOk,
+                 "EditorGetParallelWorkerCount must match EditorIsParallelEnabled") &&
+           VerifyEditorParallelBasicRange() &&
+           VerifyEditorParallelNestedInline();
+}
+
+void BuildParallelOrderTestOverlayScene(EditorScene &scene,
+                                        EditorMaterialTable &mats,
+                                        const float *depths,
+                                        size_t count)
+{
+    EditorOverlayStage stage;
+    stage.map = "textures/decals/par_order";
+    stage.blended = true;
+    stage.blendSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+    stage.blendDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+
+    EditorTexture tex;
+    tex.name = "textures/decals/par_order";
+    tex.isNonTracedOverlay = true;
+    tex.baseStageIndex = 0u;
+    tex.shaderStages.push_back(stage);
+    tex.width = 2u;
+    tex.height = 1u;
+    tex.rgba = { 200u, 120u, 60u, 200u, 200u, 120u, 60u, 200u };
+    scene.textures.push_back(std::move(tex));
+    mats.Ensure("textures/decals/par_order");
+
+    scene.overlaySurfaces.reserve(count);
+    for (size_t i = 0u; i < count; ++i)
+    {
+        EditorOverlaySurface surf;
+        surf.shaderName = "textures/decals/par_order";
+        surf.instanceKey = "par_" + std::to_string(i);
+        surf.baseStageIndex = 0u;
+        surf.firstOverlayStage = 0u;
+        surf.endOverlayStage = 1u;
+        surf.stages.push_back(stage);
+        const float y = depths[i];
+        surf.vertices.resize(4u);
+        const float xs[4] = { -0.5f, 0.5f, 0.5f, -0.5f };
+        const float zs[4] = { -0.5f, -0.5f, 0.5f, 0.5f };
+        for (size_t v = 0u; v < 4u; ++v)
+        {
+            surf.vertices[v].position[0] = xs[v] + float(i) * 0.001f;
+            surf.vertices[v].position[1] = y;
+            surf.vertices[v].position[2] = zs[v];
+            surf.vertices[v].normal[1] = -1.0f;
+            surf.vertices[v].packedColor = 0xFFFFFFFFu;
+        }
+        surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+        scene.overlaySurfaces.push_back(std::move(surf));
+    }
+}
+
+bool TestParallelOverlayUploadOrderDeterminism()
+{
+    struct LogResetGuard
+    {
+        ~LogResetGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    constexpr size_t kOverlayCount = 12u;
+    const float depths[kOverlayCount] = {
+        10.0f, 50.0f, 20.0f, 80.0f, 30.0f, 120.0f, 40.0f, 100.0f, 60.0f, 110.0f, 70.0f, 90.0f
+    };
+    EditorScene scene;
+    EditorMaterialTable mats;
+    BuildParallelOrderTestOverlayScene(scene, mats, depths, kOverlayCount);
+
+    std::vector<float> expectedOrder(depths, depths + kOverlayCount);
+    std::sort(expectedOrder.begin(), expectedOrder.end(), [](float a, float b) { return a > b; });
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+
+    EditorOverlaySceneUploadOptions opts;
+    opts.scene = &scene;
+    opts.materials = &mats;
+    opts.assets = &assets;
+    opts.camera = &cam;
+
+    EditorOverlayCache cache;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x3344));
+    bool allOk = true;
+    for (int iter = 0; iter < 5 && allOk; ++iter)
+    {
+        ResetRuntimeUploadLog(true);
+        UploadEditorOverlaySurfaces(dummyInstance, opts, cache);
+        if (g_recordedRasterUploads.size() != kOverlayCount)
+        {
+            std::fprintf(stderr, "Overlay order test iter=%d size mismatch: got %zu expected %zu\n",
+                         iter, g_recordedRasterUploads.size(), kOverlayCount);
+            allOk = false;
+            break;
+        }
+        for (size_t i = 0u; i < kOverlayCount; ++i)
+        {
+            const auto &verts = g_recordedRasterUploads[i].vertices;
+            const float expectedMeters = EditorMetersLength(expectedOrder[i]);
+            if (verts.empty() || !Near(verts[0].position[1], expectedMeters, 1e-3f))
+            {
+                const float actualMeters = verts.empty() ? -1.0f : verts[0].position[1];
+                std::fprintf(stderr,
+                             "Overlay order test iter=%d idx=%zu depth mismatch: got %.4f expected %.4f\n",
+                             iter, i, double(actualMeters), double(expectedMeters));
+                allOk = false;
+                break;
+            }
+        }
+    }
+    cache.Destroy(dummyInstance);
+    return Check(allOk,
+                 "Parallel UploadEditorOverlaySurfaces (>=8) must preserve back-to-front draw order deterministically");
+}
+
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
     TestMixedAggregationAndBatchOverwrite,
@@ -21084,10 +21375,13 @@ constexpr TestFn kTests[] = {
     TestFinalizeEditorGlowUniformity,
     TestUniformGlowUnbindingAndEnergyPreservation,
     TestBuildPreparedEditorEmissiveBatchGroupingAndAlias,
+    TestBuildPreparedEditorEmissiveBatchStrictFixtureRules,
     TestEditorSurfaceHasAnimatedTcMods,
     TestSurfaceGenerateAsAndDlightRadiusYaml,
     TestSurfaceDlightCentroidClustering,
     TestEditorCameraSpeedWheelAdjust,
+    TestEditorParallelForAndWorkerCount,
+    TestParallelOverlayUploadOrderDeterminism,
 };
 
 } // namespace

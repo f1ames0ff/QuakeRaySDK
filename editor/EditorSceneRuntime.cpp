@@ -18,6 +18,7 @@
 #include "EditorSceneRuntime.h"
 
 #include "EditorLightSelection.h"
+#include "EditorParallel.h"
 #include "EditorSpatial.h"
 
 #include <algorithm>
@@ -285,6 +286,8 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
     light.forceRasterize = entry.forceRasterize;
     light.enabled = entry.enabled;
     light.className = entry.className.empty() ? defaultClassName : entry.className;
+    light.entityName = entry.entityName;
+    light.dynamicEntity = entry.dynamicEntity;
     light.hasColor = true;
     ResolveLightClusterFromEffectivePos(scene, light);
 
@@ -1246,6 +1249,58 @@ int EditorSceneRuntime::ApplyConfigText(const std::string &text)
     return applied;
 }
 
+namespace
+{
+void InheritBspLightEntityMetadata(const std::vector<EditorLight> &bspLights, EditorLight &light)
+{
+    if (bspLights.empty())
+    {
+        return;
+    }
+    if (!light.entityName.empty())
+    {
+        const std::string target = LowerAsciiRuntime(light.entityName);
+        for (const EditorLight &bsp : bspLights)
+        {
+            if (!bsp.entityName.empty() && LowerAsciiRuntime(bsp.entityName) == target)
+            {
+                light.dynamicEntity = light.dynamicEntity || bsp.dynamicEntity;
+                return;
+            }
+        }
+        return;
+    }
+    const std::string cls = LowerAsciiRuntime(light.className);
+    float bestDist2 = 1.0f;
+    const EditorLight *best = nullptr;
+    for (const EditorLight &bsp : bspLights)
+    {
+        if (bsp.entityName.empty())
+        {
+            continue;
+        }
+        if (!cls.empty() && !bsp.className.empty() && LowerAsciiRuntime(bsp.className) != cls)
+        {
+            continue;
+        }
+        const float dx = light.position[0] - bsp.position[0];
+        const float dy = light.position[1] - bsp.position[1];
+        const float dz = light.position[2] - bsp.position[2];
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= bestDist2)
+        {
+            bestDist2 = d2;
+            best = &bsp;
+        }
+    }
+    if (best != nullptr)
+    {
+        light.entityName = best->entityName;
+        light.dynamicEntity = light.dynamicEntity || best->dynamicEntity;
+    }
+}
+} // namespace
+
 EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelDocument &levelDoc,
                                                               const std::string &levelKey)
 {
@@ -1283,7 +1338,9 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
         {
             if (hasStandard && IsSavedStandardLightEntry(entry))
             {
-                scene.lights.push_back(EditorLightFromLevelEntry(scene, entry, "light"));
+                EditorLight light = EditorLightFromLevelEntry(scene, entry, "light");
+                InheritBspLightEntityMetadata(scene.bspLights, light);
+                scene.lights.push_back(std::move(light));
             }
             else
             {
@@ -3650,53 +3707,70 @@ QrResult EditorSceneRuntime::UploadSingleLight(QrInstance instance, const Editor
     return qrUploadSphericalLight(instance, &info);
 }
 
+namespace
+{
+
+struct LightListUploadCtx
+{
+    QrInstance instance = nullptr;
+    double timeSeconds = 0.0;
+    bool animateLightStyles = false;
+    float globalScale = 1.0f;
+    bool skipDynamic = false;
+    EditorRuntimeLogFn log;
+};
+
+template <typename IdFn>
+QrResult UploadEditorLightList(const LightListUploadCtx &ctx,
+                               const std::vector<EditorLight> &lights, IdFn makeId)
+{
+    QrResult lastResult = QR_SUCCESS;
+    for (size_t index = 0; index < lights.size(); index++)
+    {
+        const EditorLight &light = lights[index];
+        if (!light.enabled || (ctx.skipDynamic && light.dynamicEntity))
+        {
+            continue;
+        }
+        const float style = (ctx.animateLightStyles && light.hasStyle && light.style > 0)
+                                ? EvaluateEditorLightStyle(light.style, ctx.timeSeconds)
+                                : 1.0f;
+        lastResult = EditorSceneRuntime::UploadSingleLight(
+            ctx.instance, light, makeId(index), style * ctx.globalScale);
+        if (lastResult != QR_SUCCESS)
+        {
+            EmitLog(ctx.log, "lights: " + std::string(qrGetResultDescription(lastResult)));
+            return lastResult;
+        }
+    }
+    return lastResult;
+}
+
+} // namespace
+
 QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSeconds,
                                           bool animateLightStyles,
-                                          const EditorRuntimeLogFn &log) const
+                                          const EditorRuntimeLogFn &log,
+                                          bool skipDynamicEntityLights) const
 {
     if (instance == nullptr)
     {
         return QR_SUCCESS;
     }
 
-    const float globalScale = ComputeEditorGlobalLightScale(settings);
-    QrResult lastResult = QR_SUCCESS;
-    for (size_t index = 0; index < scene.lights.size(); index++)
+    LightListUploadCtx ctx{ instance, timeSeconds, animateLightStyles,
+                            ComputeEditorGlobalLightScale(settings), skipDynamicEntityLights, log };
+    const QrResult sceneResult = UploadEditorLightList(ctx, scene.lights, &EditorLightUniqueID);
+    if (sceneResult != QR_SUCCESS)
     {
-        const EditorLight &light = scene.lights[index];
-        if (!light.enabled)
-        {
-            continue;
-        }
-        const float style = (animateLightStyles && light.hasStyle && light.style > 0)
-                                ? EvaluateEditorLightStyle(light.style, timeSeconds)
-                                : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorLightUniqueID(index),
-                                       style * globalScale);
-        if (lastResult != QR_SUCCESS)
-        {
-            EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));
-            return lastResult;
-        }
+        return sceneResult;
     }
-
-    for (size_t index = 0; index < customLights.size(); index++)
+    ctx.skipDynamic = false;
+    const QrResult customResult =
+        UploadEditorLightList(ctx, customLights, &EditorCustomLightUniqueID);
+    if (customResult != QR_SUCCESS)
     {
-        const EditorLight &light = customLights[index];
-        if (!light.enabled)
-        {
-            continue;
-        }
-        const float style = (animateLightStyles && light.hasStyle && light.style > 0)
-                                ? EvaluateEditorLightStyle(light.style, timeSeconds)
-                                : 1.0f;
-        lastResult = UploadSingleLight(instance, light, EditorCustomLightUniqueID(index),
-                                       style * globalScale);
-        if (lastResult != QR_SUCCESS)
-        {
-            EmitLog(log, "lights: " + std::string(qrGetResultDescription(lastResult)));
-            return lastResult;
-        }
+        return customResult;
     }
 
     const QrResult fxLightResult = entityEffectsRuntime.SubmitLights(instance);
@@ -3705,7 +3779,7 @@ QrResult EditorSceneRuntime::UploadLights(QrInstance instance, double timeSecond
         EmitLog(log, "entity fx lights: " + std::string(qrGetResultDescription(fxLightResult)));
         return fxLightResult;
     }
-    return lastResult;
+    return QR_SUCCESS;
 }
 
 namespace
@@ -4207,6 +4281,7 @@ void EditorSceneRuntime::DestroyPoolMaterials(QrInstance instance)
     textureEmissions.clear();
     textureIndexByName.clear();
     missingExternalTextures.clear();
+    m_registeredLevelEntityModels.clear();
     ClearDynamicMaterialCache();
     while (!scene.textures.empty() && scene.textures.back().isExternal)
     {
@@ -5924,6 +5999,8 @@ void EditorSceneRuntime::ClearTransientGpuCaches()
     ClearDynamicMaterialCache();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();
+    m_dynDecorationSlots.clear();
+    m_registeredLevelEntityModels.clear();
     InvalidateHeatHazeCache();
     m_distortionScratch.clear();
     particlesDirty = true;
@@ -6865,19 +6942,15 @@ void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
     }
 }
 
-void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
+void EditorSceneRuntime::SubmitDynamicDecorationCutoutBacking(
     QrInstance instance, uint64_t backingUid, bool hasAuthoredNormals,
-    const std::vector<QrVertex> &tracedVerts, const std::vector<uint32_t> &tracedIndices,
-    std::vector<QrVertex> &meterVertices)
+    const std::vector<QrVertex> &backingVerts, const std::vector<uint32_t> &tracedIndices)
 {
     const QrMaterial backingMat = overlayCache.GetCutoutBackingMaterial(instance);
-    if (backingMat == QR_NO_MATERIAL)
+    if (backingMat == QR_NO_MATERIAL || backingVerts.empty() || tracedIndices.empty())
     {
         return;
     }
-
-    std::vector<QrVertex> backingVerts = tracedVerts;
-    OffsetEditorVerticesAlongSmoothNormals(backingVerts, tracedIndices, -1.6f);
 
     QrGeometryUploadInfo backingUpload = {};
     backingUpload.uniqueID = backingUid;
@@ -6898,9 +6971,25 @@ void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
     backingUpload.defaultRoughness = 0.9f;
     backingUpload.geomMaterial.layerMaterials[0] = backingMat;
     SetIdentityMatrix3x4(backingUpload.transform);
-    (void)meterVertices;
     EditorMetersGeometryTransformOnly(backingUpload);
     qrUploadGeometry(instance, &backingUpload);
+}
+
+void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
+    QrInstance instance, uint64_t backingUid, bool hasAuthoredNormals,
+    const std::vector<QrVertex> &tracedVerts, const std::vector<uint32_t> &tracedIndices,
+    std::vector<QrVertex> &meterVertices)
+{
+    (void)meterVertices;
+    if (overlayCache.GetCutoutBackingMaterial(instance) == QR_NO_MATERIAL)
+    {
+        return;
+    }
+
+    std::vector<QrVertex> backingVerts = tracedVerts;
+    OffsetEditorVerticesAlongSmoothNormals(backingVerts, tracedIndices, -1.6f);
+    SubmitDynamicDecorationCutoutBacking(instance, backingUid, hasAuthoredNormals, backingVerts,
+                                         tracedIndices);
 }
 
 void EditorSceneRuntime::UploadDynamicMultiSectionTracedAndBacking(
@@ -6944,6 +7033,44 @@ void EditorSceneRuntime::UploadDynamicMultiSectionTracedAndBacking(
     }
 }
 
+namespace
+{
+
+constexpr size_t kParallelDecorationMinCount = 4u;
+
+void PopulateDynamicOverlayUploadInput(const EditorPreviewModelSection &sec,
+                                       const EditorMaterialParams &params, bool promoteToTraced,
+                                       EditorOverlayUploadInput &ovInput)
+{
+    ovInput.cutoutUnderlay = sec.cutoutFrameUnderlay;
+    ovInput.tracedBase = sec.tracedBase;
+    ovInput.metallicEnvBase = sec.metallicEnvBase;
+    ovInput.suppressEnvironmentStages = EditorMaterialSuppressesEnvironmentStages(params);
+    ovInput.promotedOverlayToTraced =
+        promoteToTraced &&
+        !(params.type == EditorMaterialType::Water && params.waterKeepOverlays);
+    ovInput.twoSided = sec.twoSided;
+    ovInput.surfaceLight = sec.surfaceLight;
+    ovInput.colorScale = params.baseFactor;
+    ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
+    ovInput.disabledStagesMask = params.disabledStagesMask;
+    ovInput.baseTextureOverride = params.baseTexture;
+    ovInput.alphaMatteMode = params.alphaMatteMode;
+    ovInput.alphaMatteThreshold = params.alphaMatteThreshold;
+    ovInput.alphaMatteSoftness = params.alphaMatteSoftness;
+    ovInput.texCoordScale[0] = params.textureScaleU;
+    ovInput.texCoordScale[1] = params.textureScaleV;
+    ovInput.texCoordOffset[0] = params.textureOffsetU;
+    ovInput.texCoordOffset[1] = params.textureOffsetV;
+    ovInput.baseStageIndex = sec.baseStageIndex;
+    ovInput.firstStage =
+        (sec.tracedBase && sec.baseStageIndex < sec.stages.size()) ? (sec.baseStageIndex + 1u) : 0u;
+    ovInput.endStage = sec.stages.size();
+    ovInput.stages = &sec.stages;
+}
+
+} // namespace
+
 void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
     const DynamicDecorationFrameContext &frame, const EditorPreviewModel &model,
     const EditorPreviewModelSection &sec, const EditorMaterialParams &params, bool promoteToTraced)
@@ -6971,31 +7098,7 @@ void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
                                    *frame.cam);
 
     EditorOverlayUploadInput ovInput;
-    ovInput.cutoutUnderlay = sec.cutoutFrameUnderlay;
-    ovInput.tracedBase = sec.tracedBase;
-    ovInput.metallicEnvBase = sec.metallicEnvBase;
-    ovInput.suppressEnvironmentStages = EditorMaterialSuppressesEnvironmentStages(params);
-    ovInput.promotedOverlayToTraced =
-        promoteToTraced &&
-        !(params.type == EditorMaterialType::Water && params.waterKeepOverlays);
-    ovInput.twoSided = sec.twoSided;
-    ovInput.surfaceLight = sec.surfaceLight;
-    ovInput.colorScale = params.baseFactor;
-    ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
-    ovInput.disabledStagesMask = params.disabledStagesMask;
-    ovInput.baseTextureOverride = params.baseTexture;
-    ovInput.alphaMatteMode = params.alphaMatteMode;
-    ovInput.alphaMatteThreshold = params.alphaMatteThreshold;
-    ovInput.alphaMatteSoftness = params.alphaMatteSoftness;
-    ovInput.texCoordScale[0] = params.textureScaleU;
-    ovInput.texCoordScale[1] = params.textureScaleV;
-    ovInput.texCoordOffset[0] = params.textureOffsetU;
-    ovInput.texCoordOffset[1] = params.textureOffsetV;
-    ovInput.baseStageIndex = sec.baseStageIndex;
-    ovInput.firstStage =
-        (sec.tracedBase && sec.baseStageIndex < sec.stages.size()) ? (sec.baseStageIndex + 1u) : 0u;
-    ovInput.endStage = sec.stages.size();
-    ovInput.stages = &sec.stages;
+    PopulateDynamicOverlayUploadInput(sec, params, promoteToTraced, ovInput);
     ovInput.vertices = &overlayVerts;
     ovInput.indices = &overlayIndices;
     UploadEditorOverlayStageSet(frame.instance, ovInput, *frame.cam, frame.timeSeconds,
@@ -7109,6 +7212,311 @@ void EditorSceneRuntime::UploadDynamicDecorationInstance(DynamicDecorationFrameC
     }
 }
 
+size_t EditorSceneRuntime::CollectActiveDynamicDecorations(float timeSeconds,
+                                                           const EditorAssetSource &assets,
+                                                           const uint8_t *palette768)
+{
+    size_t activeCount = 0u;
+    for (size_t i = 0u; i < decorations.size(); i++)
+    {
+        const EditorModelDecoration &dec = decorations[i];
+        if (!dec.enabled || dec.model.empty())
+        {
+            continue;
+        }
+        const EditorPreviewModel *model =
+            GetOrLoadDecorationModel(dec.model, assets, palette768, nullptr);
+        if (model == nullptr)
+        {
+            continue;
+        }
+        const bool liveDrag = (int32_t(i) == liveDynamicDecorationIndex);
+        const bool isAnimated = dec.animate && EditorDecorationModelCanAnimate(*model, dec.frame);
+        if (!liveDrag && !isAnimated)
+        {
+            continue;
+        }
+        const EditorDecorationPoseRef pose = ResolveEditorDecorationPose(
+            dec, *model, double(timeSeconds), uint32_t(i + 1u), !isAnimated);
+        if (!pose.valid)
+        {
+            continue;
+        }
+        if (activeCount >= m_dynDecorationSlots.size())
+        {
+            m_dynDecorationSlots.emplace_back();
+        }
+        DynamicDecorationPreparedSlot &slot = m_dynDecorationSlots[activeCount++];
+        slot.decorationIndex = i;
+        slot.dec = &dec;
+        slot.model = model;
+        slot.pose = pose;
+        slot.cluster = ResolveDecorationVertexCluster(scene, dec.origin);
+        slot.aliasInstanceId = m_baseMaxAliasInstanceId + 1u + uint32_t(i);
+        slot.isMultiSection = HasMultiSectionPoseData(*model, pose);
+        slot.singleActive = false;
+        slot.sectionCount = 0u;
+    }
+    return activeCount;
+}
+
+void EditorSceneRuntime::PopulateDynamicMultiSectionMetadata(
+    DynamicDecorationPreparedSlot &slot) const
+{
+    const auto &sections = *slot.pose.sections;
+    if (slot.sections.capacity() < sections.size())
+    {
+        slot.sections.reserve(sections.size());
+    }
+    for (size_t s = 0u; s < sections.size(); ++s)
+    {
+        const EditorPreviewModelSection &sec = sections[s];
+        if (sec.vertices.empty() || sec.indices.empty())
+        {
+            continue;
+        }
+        const std::string matName = ResolveDecorationSectionMatName(*slot.model, sec, slot.dec->skin);
+        EditorMaterialParams params;
+        if (!ResolveEnabledDecorationMaterial(*slot.model, matName, params))
+        {
+            continue;
+        }
+        if (slot.sectionCount >= slot.sections.size())
+        {
+            slot.sections.emplace_back();
+        }
+        DynamicDecorationPreparedSection &prep = slot.sections[slot.sectionCount++];
+        prep.sectionIndex = s;
+        prep.cluster = slot.cluster;
+        prep.section = &sec;
+        prep.matName = matName;
+        prep.params = params;
+        prep.promoteToTraced =
+            sec.isNonTracedOverlay && EditorMaterialPromotesOverlayToTraced(params);
+        prep.uploadTraced = !(sec.isNonTracedOverlay && !prep.promoteToTraced) &&
+                            !IsBaseStageDisabled(sec, params.disabledStagesMask);
+        prep.uploadBacking =
+            prep.uploadTraced && DecorationSectionHasEnabledUnderlay(sec, params.disabledStagesMask);
+        prep.uploadOverlay = sec.usesOverlay && !sec.stages.empty();
+        prep.deformOverlayAutoSprite = prep.uploadOverlay && (sec.autoSprite || sec.autoSprite2);
+    }
+}
+
+void EditorSceneRuntime::PrepareDynamicDecorationSlotMetadata(
+    DynamicDecorationPreparedSlot &slot) const
+{
+    slot.sectionCount = 0u;
+    slot.singleActive = false;
+    if (slot.dec == nullptr || slot.model == nullptr)
+    {
+        return;
+    }
+    if (slot.isMultiSection)
+    {
+        PopulateDynamicMultiSectionMetadata(slot);
+        return;
+    }
+    if (!HasSingleSkinPoseData(*slot.model, slot.pose))
+    {
+        return;
+    }
+    const size_t skinIdx =
+        std::clamp<size_t>(size_t(std::max(0, slot.dec->skin)), 0, slot.model->skins.size() - 1);
+    slot.singleMatName = slot.model->skins[skinIdx].name;
+    slot.singleActive =
+        ResolveEnabledDecorationMaterial(*slot.model, slot.singleMatName, slot.singleParams);
+}
+
+void EditorSceneRuntime::UploadDynamicDecorationFromSlot(
+    DynamicDecorationFrameContext &frame, const DynamicDecorationPreparedSlot &slot)
+{
+    if (slot.dec == nullptr || slot.model == nullptr)
+    {
+        return;
+    }
+    frame.decorationIndex = slot.decorationIndex;
+    frame.cluster = slot.cluster;
+    frame.aliasInstanceId = slot.aliasInstanceId;
+    if (slot.isMultiSection)
+    {
+        for (size_t s = 0u; s < slot.pose.sections->size(); ++s)
+        {
+            UploadDynamicMultiSectionEntry(frame, *slot.model, *slot.dec, (*slot.pose.sections)[s],
+                                           s, slot.pose.center);
+        }
+    }
+    else if (HasSingleSkinPoseData(*slot.model, slot.pose))
+    {
+        UploadDynamicSingleSkinDecoration(frame, *slot.dec, *slot.model, slot.pose);
+    }
+}
+
+void EditorSceneRuntime::SubmitPreparedDynamicOverlay(
+    const DynamicDecorationFrameContext &frame, const EditorPreviewModel &model,
+    const DynamicDecorationPreparedSection &prep)
+{
+    if (prep.section == nullptr)
+    {
+        return;
+    }
+    const EditorPreviewModelSection &sec = *prep.section;
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveOverlayMat =
+        [&](const EditorOverlayMaterialRequest &baseReq) {
+            const std::vector<const std::vector<EditorTexture> *> extraLists = {
+                &model.surfaceTextures,
+                &model.skins,
+            };
+            EditorOverlayMaterialRequest request = baseReq;
+            request.extraTextureLists = &extraLists;
+            return overlayCache.GetOverlayStageMaterial(frame.instance, *frame.assets, scene,
+                                                        request);
+        };
+    EditorOverlayUploadInput ovInput;
+    PopulateDynamicOverlayUploadInput(sec, prep.params, prep.promoteToTraced, ovInput);
+    ovInput.vertices = prep.deformOverlayAutoSprite ? &prep.overlayVerts : &prep.worldVerts;
+    ovInput.indices = prep.deformOverlayAutoSprite ? &prep.overlayIndices : &prep.worldIndices;
+    UploadEditorOverlayStageSet(frame.instance, ovInput, *frame.cam, frame.timeSeconds,
+                                resolveOverlayMat, &overlayCache.Scratch());
+}
+
+void EditorSceneRuntime::SubmitPreparedDynamicMultiSection(
+    DynamicDecorationFrameContext &frame, const DynamicDecorationPreparedSlot &slot,
+    const DynamicDecorationPreparedSection &prep)
+{
+    if (prep.section == nullptr || slot.model == nullptr)
+    {
+        return;
+    }
+    const EditorPreviewModelSection &sec = *prep.section;
+    if (prep.uploadTraced)
+    {
+        const std::vector<QrVertex> &tracedVerts = sec.twoSided ? prep.tracedVerts : prep.worldVerts;
+        const std::vector<uint32_t> &tracedIndices =
+            sec.twoSided ? prep.tracedIndices : prep.worldIndices;
+        DynamicDecorationSectionReq req;
+        req.uniqueId = 0x60000000ull + (uint64_t(slot.decorationIndex) << 8) +
+                       uint64_t(prep.sectionIndex & 0xFFu);
+        req.aliasInstanceId = slot.aliasInstanceId;
+        req.matName = prep.matName;
+        req.params = prep.params;
+        req.kind = sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+        req.hasAuthoredNormals = sec.hasAuthoredNormals;
+        req.forceEnvBase =
+            sec.baseStageIndex < sec.stages.size() && sec.stages[sec.baseStageIndex].isEnvironment;
+        req.vertices = &tracedVerts;
+        req.indices = &tracedIndices;
+        UploadDynamicDecorationSectionGeometry(frame, req, frame.meterVertices);
+        if (prep.uploadBacking)
+        {
+            const uint64_t backingUid = 0x61000000ull + (uint64_t(slot.decorationIndex) << 8) +
+                                        uint64_t(prep.sectionIndex & 0xFFu);
+            SubmitDynamicDecorationCutoutBacking(frame.instance, backingUid, sec.hasAuthoredNormals,
+                                                 prep.backingVerts, tracedIndices);
+        }
+    }
+    if (prep.uploadOverlay)
+    {
+        SubmitPreparedDynamicOverlay(frame, *slot.model, prep);
+    }
+}
+
+void EditorSceneRuntime::SubmitPreparedDynamicDecoration(
+    DynamicDecorationFrameContext &frame, const DynamicDecorationPreparedSlot &slot)
+{
+    if (slot.model == nullptr)
+    {
+        return;
+    }
+    frame.decorationIndex = slot.decorationIndex;
+    frame.cluster = slot.cluster;
+    frame.aliasInstanceId = slot.aliasInstanceId;
+    if (slot.isMultiSection)
+    {
+        for (size_t s = 0u; s < slot.sectionCount; ++s)
+        {
+            SubmitPreparedDynamicMultiSection(frame, slot, slot.sections[s]);
+        }
+        return;
+    }
+    if (!slot.singleActive || slot.pose.indices == nullptr)
+    {
+        return;
+    }
+    DynamicDecorationSectionReq req;
+    req.uniqueId = 0x60000000ull + (uint64_t(slot.decorationIndex) << 8);
+    req.aliasInstanceId = slot.aliasInstanceId;
+    req.matName = slot.singleMatName;
+    req.params = slot.singleParams;
+    req.kind = slot.model->holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    req.hasAuthoredNormals = true;
+    req.forceEnvBase = false;
+    req.vertices = &slot.singleVerts;
+    req.indices = slot.pose.indices;
+    UploadDynamicDecorationSectionGeometry(frame, req, frame.meterVertices);
+}
+
+void EditorSceneRuntime::PrepareDynamicDecorationSectionCpu(
+    float timeSeconds, const EditorCameraBasis &cam, const EditorModelDecoration &dec,
+    const float poseCenter[3], DynamicDecorationPreparedSection &prep)
+{
+    if (prep.section == nullptr)
+    {
+        return;
+    }
+    const EditorPreviewModelSection &sec = *prep.section;
+    TransformDecorationVertices(dec, poseCenter, sec.vertices, prep.cluster, prep.worldVerts);
+    prep.worldIndices = sec.indices;
+    const EditorWaveDeformParams deform{
+        sec.deformWave,      sec.deformSpread, sec.deformBase,
+        sec.deformAmplitude, sec.deformPhase,  sec.deformFrequency,
+    };
+    DeformEditorWaveVertices(prep.worldVerts, deform, timeSeconds);
+    if (prep.uploadTraced && sec.twoSided)
+    {
+        prep.tracedVerts = prep.worldVerts;
+        prep.tracedIndices = prep.worldIndices;
+        AppendTwoSidedBackfaces(prep.tracedVerts, prep.tracedIndices);
+    }
+    if (prep.uploadBacking)
+    {
+        const std::vector<QrVertex> &srcVerts = sec.twoSided ? prep.tracedVerts : prep.worldVerts;
+        const std::vector<uint32_t> &srcIndices =
+            sec.twoSided ? prep.tracedIndices : prep.worldIndices;
+        prep.backingVerts = srcVerts;
+        OffsetEditorVerticesAlongSmoothNormals(prep.backingVerts, srcIndices, -1.6f);
+    }
+    if (prep.deformOverlayAutoSprite)
+    {
+        prep.overlayVerts = prep.worldVerts;
+        prep.overlayIndices = prep.worldIndices;
+        DeformEditorAutoSpriteVertices(prep.overlayVerts, prep.overlayIndices, sec.autoSprite,
+                                       sec.autoSprite2, cam);
+    }
+}
+
+void EditorSceneRuntime::PrepareDynamicDecorationSlotCpu(
+    float timeSeconds, const EditorCameraBasis &cam, DynamicDecorationPreparedSlot &slot)
+{
+    if (slot.dec == nullptr)
+    {
+        return;
+    }
+    if (!slot.isMultiSection)
+    {
+        if (slot.singleActive && slot.pose.vertices != nullptr)
+        {
+            TransformDecorationVertices(*slot.dec, slot.pose.center, *slot.pose.vertices,
+                                        slot.cluster, slot.singleVerts);
+        }
+        return;
+    }
+    for (size_t s = 0u; s < slot.sectionCount; ++s)
+    {
+        PrepareDynamicDecorationSectionCpu(timeSeconds, cam, *slot.dec, slot.pose.center,
+                                           slot.sections[s]);
+    }
+}
+
 void EditorSceneRuntime::UploadDynamicDecorations(QrInstance instance,
                                                     const EditorAssetSource &assets,
                                                     const EditorCameraBasis &cam,
@@ -7130,9 +7538,28 @@ void EditorSceneRuntime::UploadDynamicDecorations(QrInstance instance,
     frame.log = log;
     frame.palette768 = palette768;
 
-    for (size_t i = 0; i < decorations.size(); i++)
+    const size_t activeCount = CollectActiveDynamicDecorations(timeSeconds, assets, palette768);
+    if (activeCount < kParallelDecorationMinCount || !EditorIsParallelEnabled())
     {
-        UploadDynamicDecorationInstance(frame, decorations[i], i);
+        for (size_t i = 0u; i < activeCount; ++i)
+        {
+            UploadDynamicDecorationFromSlot(frame, m_dynDecorationSlots[i]);
+        }
+        return;
+    }
+    for (size_t i = 0u; i < activeCount; ++i)
+    {
+        PrepareDynamicDecorationSlotMetadata(m_dynDecorationSlots[i]);
+    }
+    EditorParallelFor(uint32_t(activeCount), 1u, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i)
+        {
+            PrepareDynamicDecorationSlotCpu(timeSeconds, cam, m_dynDecorationSlots[i]);
+        }
+    });
+    for (size_t i = 0u; i < activeCount; ++i)
+    {
+        SubmitPreparedDynamicDecoration(frame, m_dynDecorationSlots[i]);
     }
 }
 
@@ -7619,4 +8046,933 @@ void EditorSceneRuntime::UploadPromotedOverlayGeometries(QrInstance instance,
     {
         UploadPromotedSingleAuthoredDecal(instance, assets, fallbackMaterial, i, meterVertices);
     }
+}
+
+namespace
+{
+
+constexpr EditorEntityCategory kLevelEntityPriorityOrder[] = {
+    EditorEntityCategory::LightFixture,
+    EditorEntityCategory::Environment,
+    EditorEntityCategory::MoveableProp,
+    EditorEntityCategory::ItemWeapon,
+    EditorEntityCategory::CharacterMonster,
+};
+
+uint64_t HashLevelEntityModelKey(const std::string &path)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : path)
+    {
+        h ^= uint64_t(std::tolower(c));
+        h *= 1099511628211ull;
+    }
+    return h | (1ull << 62u);
+}
+
+std::string NormalizeSkinToken(std::string_view raw)
+{
+    std::string s = LowerAsciiRuntime(NormalizeEditorAssetPath(raw));
+    if (s.rfind("skins/", 0u) == 0u)
+    {
+        s.erase(0u, 6u);
+    }
+    if (s.size() > 5u && s.compare(s.size() - 5u, 5u, ".skin") == 0)
+    {
+        s.resize(s.size() - 5u);
+    }
+    return s;
+}
+
+int32_t ResolveLevelEntitySkinIndex(const EditorPreviewModel &model, std::string_view skinName)
+{
+    if (skinName.empty() || model.skinPresets.empty())
+    {
+        return 0;
+    }
+    const std::string wantExact = LowerAsciiRuntime(NormalizeEditorAssetPath(skinName));
+    const std::string wantNorm = NormalizeSkinToken(skinName);
+    for (size_t i = 0u; i < model.skinPresets.size(); ++i)
+    {
+        const std::string presetLower =
+            LowerAsciiRuntime(NormalizeEditorAssetPath(model.skinPresets[i].name));
+        if (presetLower == wantExact || NormalizeSkinToken(presetLower) == wantNorm)
+        {
+            return int32_t(i);
+        }
+    }
+    return 0;
+}
+
+struct LevelEntityResolvedPose
+{
+    size_t frameIndex = 0u;
+    size_t groupPoseIndex = 0u;
+    bool usingGroupPose = false;
+    const std::vector<QrVertex> *vertices = nullptr;
+    const std::vector<uint32_t> *indices = nullptr;
+    const std::vector<EditorPreviewModelSection> *sections = nullptr;
+    const std::vector<EditorPreviewModelJointPose> *baseJoints = nullptr;
+    const std::vector<EditorPreviewModelJointPose> *animJoints = nullptr;
+};
+
+LevelEntityResolvedPose SelectLevelEntityModelPose(const EditorPreviewModel &model,
+                                                   std::string_view animName, float timeSeconds,
+                                                   bool animate)
+{
+    LevelEntityResolvedPose out;
+    if (model.frames.empty())
+    {
+        return out;
+    }
+    if (!animName.empty())
+    {
+        const std::string want = LowerAsciiRuntime(animName);
+        for (size_t i = 0u; i < model.frames.size(); ++i)
+        {
+            if (LowerAsciiRuntime(model.frames[i].name) == want)
+            {
+                out.frameIndex = i;
+                break;
+            }
+        }
+    }
+    const EditorPreviewModelFrame &frame = model.frames[out.frameIndex];
+    out.baseJoints = !model.frames[0].joints.empty() ? &model.frames[0].joints : &frame.joints;
+    if (animate && !frame.groupPoses.empty())
+    {
+        double total = 0.0;
+        for (const EditorPreviewModelGroupPose &gp : frame.groupPoses)
+        {
+            total += std::max(0.01, double(gp.intervalSeconds));
+        }
+        double t = total > 0.0 ? std::fmod(std::max(0.0, double(timeSeconds)), total) : 0.0;
+        size_t chosen = 0u;
+        for (size_t i = 0u; i < frame.groupPoses.size(); ++i)
+        {
+            const double step = std::max(0.01, double(frame.groupPoses[i].intervalSeconds));
+            if (t < step)
+            {
+                chosen = i;
+                break;
+            }
+            t -= step;
+        }
+        const EditorPreviewModelGroupPose &gp = frame.groupPoses[chosen];
+        out.usingGroupPose = true;
+        out.groupPoseIndex = chosen;
+        out.vertices = &gp.vertices;
+        out.indices = &gp.indices;
+        out.sections = &gp.sections;
+        out.animJoints = !gp.joints.empty() ? &gp.joints : &frame.joints;
+        return out;
+    }
+    if (!frame.groupPoses.empty())
+    {
+        const EditorPreviewModelGroupPose &gp = frame.groupPoses[0];
+        out.usingGroupPose = true;
+        out.groupPoseIndex = 0u;
+        out.vertices = &gp.vertices;
+        out.indices = &gp.indices;
+        out.sections = &gp.sections;
+        out.animJoints = !gp.joints.empty() ? &gp.joints : &frame.joints;
+        return out;
+    }
+    out.vertices = &frame.vertices;
+    out.indices = &frame.indices;
+    out.sections = &frame.sections;
+    out.animJoints = &frame.joints;
+    return out;
+}
+
+void Mat3Mul(const float a[3][3], const float b[3][3], float out[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+}
+
+void Mat3TransposeMul(const float a[3][3], const float b[3][3], float out[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r][c] = a[0][r] * b[0][c] + a[1][r] * b[1][c] + a[2][r] * b[2][c];
+        }
+    }
+}
+
+void Mat3MulTranspose(const float a[3][3], const float b[3][3], float out[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r][c] = a[r][0] * b[c][0] + a[r][1] * b[c][1] + a[r][2] * b[c][2];
+        }
+    }
+}
+
+void Mat3MulVec(const float m[3][3], const float v[3], float out[3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        out[r] = m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2];
+    }
+}
+
+void Mat3TransposeMulVec(const float m[3][3], const float v[3], float out[3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        out[r] = m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2];
+    }
+}
+
+const EditorPreviewModelJointPose *FindJointPoseByName(
+    const std::vector<EditorPreviewModelJointPose> &joints, std::string_view jointName)
+{
+    const std::string want = LowerAsciiRuntime(jointName);
+    for (const EditorPreviewModelJointPose &jp : joints)
+    {
+        if (LowerAsciiRuntime(jp.name) == want)
+        {
+            return &jp;
+        }
+    }
+    return nullptr;
+}
+
+void TransformRawPartVerticesToWorld(const float rotation[3][3], float scale,
+                                     const float origin[3], const std::vector<QrVertex> &src,
+                                     std::vector<QrVertex> &dst)
+{
+    dst = src;
+    for (QrVertex &v : dst)
+    {
+        const float lx = v.position[0];
+        const float ly = v.position[1];
+        const float lz = v.position[2];
+        for (int row = 0; row < 3; ++row)
+        {
+            v.position[row] = origin[row] +
+                              scale * (rotation[row][0] * lx + rotation[row][1] * ly +
+                                       rotation[row][2] * lz);
+        }
+        const float nx = v.normal[0];
+        const float ny = v.normal[1];
+        const float nz = v.normal[2];
+        float wn[3] = {};
+        for (int row = 0; row < 3; ++row)
+        {
+            wn[row] = rotation[row][0] * nx + rotation[row][1] * ny + rotation[row][2] * nz;
+        }
+        const float nlen = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+        if (nlen > 1.0e-6f)
+        {
+            v.normal[0] = wn[0] / nlen;
+            v.normal[1] = wn[1] / nlen;
+            v.normal[2] = wn[2] / nlen;
+        }
+    }
+}
+
+void BuildPartTransform3x4(const float rotation[3][3], float scale, const float origin[3],
+                           QrTransform &out)
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out.matrix[r][c] = rotation[r][c] * scale;
+        }
+        out.matrix[r][3] = origin[r];
+    }
+}
+
+bool RayIntersectTriangleMT(const float orig[3], const float dir[3], const float v0[3],
+                            const float v1[3], const float v2[3], float &outT)
+{
+    const float e1[3] = { v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2] };
+    const float e2[3] = { v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2] };
+    const float p[3] = {
+        dir[1] * e2[2] - dir[2] * e2[1],
+        dir[2] * e2[0] - dir[0] * e2[2],
+        dir[0] * e2[1] - dir[1] * e2[0],
+    };
+    const float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if (std::fabs(det) < 1.0e-7f)
+    {
+        return false;
+    }
+    const float invDet = 1.0f / det;
+    const float tvec[3] = { orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2] };
+    const float u = (tvec[0] * p[0] + tvec[1] * p[1] + tvec[2] * p[2]) * invDet;
+    if (u < 0.0f || u > 1.0f)
+    {
+        return false;
+    }
+    const float q[3] = {
+        tvec[1] * e1[2] - tvec[2] * e1[1],
+        tvec[2] * e1[0] - tvec[0] * e1[2],
+        tvec[0] * e1[1] - tvec[1] * e1[0],
+    };
+    const float v = (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]) * invDet;
+    if (v < 0.0f || u + v > 1.0f)
+    {
+        return false;
+    }
+    const float t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * invDet;
+    if (t <= 1.0e-4f)
+    {
+        return false;
+    }
+    outT = t;
+    return true;
+}
+
+bool TestTransformedMeshRayHit(const std::vector<QrVertex> &verts,
+                               const std::vector<uint32_t> &indices, const float orig[3],
+                               const float dir[3], float &ioBestDist)
+{
+    bool any = false;
+    const size_t triCount = indices.size() / 3u;
+    for (size_t t = 0u; t < triCount; ++t)
+    {
+        const uint32_t i0 = indices[t * 3u + 0u];
+        const uint32_t i1 = indices[t * 3u + 1u];
+        const uint32_t i2 = indices[t * 3u + 2u];
+        if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size())
+        {
+            continue;
+        }
+        float dist = 0.0f;
+        if (RayIntersectTriangleMT(orig, dir, verts[i0].position, verts[i1].position,
+                                   verts[i2].position, dist) &&
+            dist < ioBestDist)
+        {
+            ioBestDist = dist;
+            any = true;
+        }
+    }
+    return any;
+}
+
+} // namespace
+
+bool ComputeEditorJointDeltaTransform(
+    const std::vector<EditorPreviewModelJointPose> &baseJoints,
+    const std::vector<EditorPreviewModelJointPose> &animJoints,
+    std::string_view jointName,
+    const float rootOrigin[3], const float rootRotation[3][3],
+    float ioOrigin[3], float ioRotation[3][3])
+{
+    if (jointName.empty() || baseJoints.empty() || animJoints.empty())
+    {
+        return false;
+    }
+    const EditorPreviewModelJointPose *j0 = FindJointPoseByName(baseJoints, jointName);
+    const EditorPreviewModelJointPose *j1 = FindJointPoseByName(animJoints, jointName);
+    if (j0 == nullptr || j1 == nullptr)
+    {
+        return false;
+    }
+
+    float rDelta[3][3] = {};
+    Mat3MulTranspose(j1->rotation, j0->rotation, rDelta);
+
+    const float worldOffset[3] = {
+        ioOrigin[0] - rootOrigin[0],
+        ioOrigin[1] - rootOrigin[1],
+        ioOrigin[2] - rootOrigin[2],
+    };
+    float rPos[3] = {};
+    Mat3TransposeMulVec(rootRotation, worldOffset, rPos);
+    float rRot[3][3] = {};
+    Mat3TransposeMul(rootRotation, ioRotation, rRot);
+
+    const float fromJ0[3] = {
+        rPos[0] - j0->origin[0],
+        rPos[1] - j0->origin[1],
+        rPos[2] - j0->origin[2],
+    };
+    float rotated[3] = {};
+    Mat3MulVec(rDelta, fromJ0, rotated);
+    const float rPosAnim[3] = {
+        j1->origin[0] + rotated[0],
+        j1->origin[1] + rotated[1],
+        j1->origin[2] + rotated[2],
+    };
+    float rRotAnim[3][3] = {};
+    Mat3Mul(rDelta, rRot, rRotAnim);
+
+    float worldAnimOffset[3] = {};
+    Mat3MulVec(rootRotation, rPosAnim, worldAnimOffset);
+    ioOrigin[0] = rootOrigin[0] + worldAnimOffset[0];
+    ioOrigin[1] = rootOrigin[1] + worldAnimOffset[1];
+    ioOrigin[2] = rootOrigin[2] + worldAnimOffset[2];
+    Mat3Mul(rootRotation, rRotAnim, ioRotation);
+    return true;
+}
+
+struct EditorSceneRuntime::LevelEntityPartTransform
+{
+    float origin[3] = {};
+    float rotation[3][3] = {};
+    float scale = 1.0f;
+    bool flipWinding = false;
+    bool hasAuthoredNormals = false;
+    int32_t skinIndex = 0;
+    const EditorPreviewModel *model = nullptr;
+    LevelEntityResolvedPose pose;
+    uint64_t modelHash = 0u;
+};
+
+struct EditorSceneRuntime::LevelEntityUploadState
+{
+    DynamicDecorationFrameContext frame;
+    StaticDecorationBatchContext regCtx;
+    const EditorLevelEntityPreviewOptions *options = nullptr;
+    uint32_t uploadedGeoms = 0u;
+    int32_t dtalBudget = 0;
+    uint64_t nextDtalId = 0x76000000ull;
+    std::vector<QrVertex> worldVerts;
+    std::vector<uint32_t> worldIndices;
+    std::vector<QrVertex> overlayVerts;
+    std::vector<uint32_t> overlayIndices;
+    const std::vector<EditorPreviewModelJointPose> *rootBaseJoints = nullptr;
+    const std::vector<EditorPreviewModelJointPose> *rootAnimJoints = nullptr;
+    const EditorPreviewModelSection *activeSec = nullptr;
+    std::string activeMatName;
+    EditorMaterialParams activeParams;
+    size_t activeSecIdx = 0u;
+};
+
+struct EditorSceneRuntime::LevelEntityPickState
+{
+    const float *origin = nullptr;
+    const float *direction = nullptr;
+    const EditorAssetSource *assets = nullptr;
+    float timeSeconds = 0.0f;
+    bool animate = false;
+    const uint8_t *palette768 = nullptr;
+    const std::vector<EditorPreviewModelJointPose> *rootBaseJoints = nullptr;
+    const std::vector<EditorPreviewModelJointPose> *rootAnimJoints = nullptr;
+    EditorLevelEntityPickHit best;
+    float bestDist = 1.0e30f;
+    std::vector<QrVertex> worldVerts;
+};
+
+namespace
+{
+
+void SwapTriangleWinding(std::vector<uint32_t> &indices)
+{
+    for (size_t t = 0u; t + 2u < indices.size(); t += 3u)
+    {
+        std::swap(indices[t + 1u], indices[t + 2u]);
+    }
+}
+
+float ComputeMat3Determinant(const float m[3][3])
+{
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+           m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+}
+
+bool ShouldProcessLevelEntity(const EditorLevelEntity &ent, uint32_t categoryMask)
+{
+    if (!ent.isDynamic || ent.bakedIntoWorld || ent.parts.empty())
+    {
+        return false;
+    }
+    return (categoryMask & (1u << uint32_t(ent.category))) != 0u;
+}
+
+void ApplyPartJointAndWinding(const EditorLevelEntity &ent, size_t partIdx,
+                              const std::vector<EditorPreviewModelJointPose> *rootBase,
+                              const std::vector<EditorPreviewModelJointPose> *rootAnim,
+                              float outOrigin[3], float outRot[3][3], bool &outFlipWinding)
+{
+    const EditorLevelEntityPart &part = ent.parts[partIdx];
+    std::copy_n(part.origin, 3, outOrigin);
+    std::memcpy(outRot, part.rotation, sizeof(part.rotation));
+    if (partIdx > 0u && !part.bindJoint.empty() && rootBase != nullptr && rootAnim != nullptr)
+    {
+        ComputeEditorJointDeltaTransform(*rootBase, *rootAnim, part.bindJoint, ent.origin,
+                                         ent.rotation, outOrigin, outRot);
+    }
+    outFlipWinding = (ComputeMat3Determinant(outRot) < 0.0f) ^ (part.scale < 0.0f);
+}
+
+bool ShouldUploadLevelEntityTracedSection(const EditorPreviewModelSection &sec,
+                                          const EditorMaterialParams &params, bool promoteToTraced)
+{
+    if (sec.isNonTracedOverlay && !promoteToTraced)
+    {
+        return false;
+    }
+    return !IsBaseStageDisabled(sec, params.disabledStagesMask);
+}
+
+void RecordLevelEntityPickHit(const EditorLevelEntity &ent, size_t partIdx, int32_t entIdx,
+                              int32_t secIdx, float dist, const std::string &matName,
+                              EditorLevelEntityPickHit &best)
+{
+    const EditorLevelEntityPart &part = ent.parts[partIdx];
+    best.hit = true;
+    best.entityIndex = entIdx;
+    best.partIndex = int32_t(partIdx);
+    best.sectionIndex = secIdx;
+    best.distance = dist;
+    best.materialName = matName;
+    best.linkedLightEntityName = !part.linkedLightEntityName.empty()
+                                     ? part.linkedLightEntityName
+                                     : ent.linkedLightEntityName;
+}
+
+} // namespace
+
+void EditorSceneRuntime::ResolveLevelEntityRootJoints(
+    const RootJointLookup &lookup,
+    const std::vector<EditorPreviewModelJointPose> *&outBase,
+    const std::vector<EditorPreviewModelJointPose> *&outAnim)
+{
+    outBase = nullptr;
+    outAnim = nullptr;
+    const EditorLevelEntity &ent = *lookup.ent;
+    if (ent.parts.empty() || ent.parts[0].modelPath.empty())
+    {
+        return;
+    }
+    const EditorPreviewModel *rootModel =
+        GetOrLoadDecorationModel(ent.parts[0].modelPath, *lookup.assets, lookup.palette768, nullptr);
+    if (rootModel == nullptr)
+    {
+        return;
+    }
+    const LevelEntityResolvedPose rootPose =
+        SelectLevelEntityModelPose(*rootModel, ent.parts[0].animName, lookup.timeSeconds,
+                                   lookup.animate);
+    outBase = rootPose.baseJoints;
+    outAnim = rootPose.animJoints;
+}
+
+void EditorSceneRuntime::UploadLevelEntitySectionOverlay(LevelEntityUploadState &state,
+                                                         const EditorPreviewModel &model,
+                                                         bool promoteToTraced)
+{
+    const EditorPreviewModelSection &sec = *state.activeSec;
+    const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveOverlayMat =
+        [&](const EditorOverlayMaterialRequest &base) {
+            const std::vector<const std::vector<EditorTexture> *> extraLists = {
+                &model.surfaceTextures,
+                &model.skins,
+            };
+            EditorOverlayMaterialRequest request = base;
+            request.extraTextureLists = &extraLists;
+            return overlayCache.GetOverlayStageMaterial(state.frame.instance, *state.frame.assets,
+                                                        scene, request);
+        };
+    EditorOverlayUploadInput ovInput;
+    PopulateDynamicOverlayUploadInput(sec, state.activeParams, promoteToTraced, ovInput);
+    if (sec.autoSprite || sec.autoSprite2)
+    {
+        state.overlayVerts = state.worldVerts;
+        state.overlayIndices = state.worldIndices;
+        DeformEditorAutoSpriteVertices(state.overlayVerts, state.overlayIndices, sec.autoSprite,
+                                       sec.autoSprite2, *state.frame.cam);
+        ovInput.vertices = &state.overlayVerts;
+        ovInput.indices = &state.overlayIndices;
+    }
+    else
+    {
+        ovInput.vertices = &state.worldVerts;
+        ovInput.indices = &state.worldIndices;
+    }
+    UploadEditorOverlayStageSet(state.frame.instance, ovInput, *state.frame.cam,
+                                state.frame.timeSeconds, resolveOverlayMat,
+                                &overlayCache.Scratch());
+}
+
+void EditorSceneRuntime::TryBuildLevelEntitySectionDtal(LevelEntityUploadState &state,
+                                                        const LevelEntityPartTransform &xf,
+                                                        bool forceEnvBase, EditorSurfaceKind kind,
+                                                        bool hasAuthoredNormals)
+{
+    if (state.options->outDynamicDtalLights == nullptr || state.dtalBudget <= 0)
+    {
+        return;
+    }
+    const EditorMaterialParams &params = state.activeParams;
+    if (!params.emissiveEnabled || params.emissiveFactor <= 0.0f || settings.truelight <= 0.0f ||
+        !settings.emissiveNee)
+    {
+        return;
+    }
+    EditorSurface metaSurface;
+    metaSurface.textureName = state.activeMatName;
+    metaSurface.texture = TextureIndexByName(state.activeMatName);
+    metaSurface.kind = kind;
+    metaSurface.hasAuthoredNormals = hasAuthoredNormals;
+    const EditorSurfaceEmissionUploadMode emMode =
+        ResolveEditorSurfaceEmissionUploadMode(scene, metaSurface, params, true, true);
+    if (emMode.suppressBaseSurfaceEmission)
+    {
+        return;
+    }
+    const QrMaterial dynMat = ResolveDynamicDecorationMaterial(
+        state.frame.instance, *state.frame.assets, state.activeMatName, params,
+        state.frame.fallbackMaterial, forceEnvBase);
+    QrTransform localToWorld = {};
+    BuildPartTransform3x4(xf.rotation, xf.scale, xf.origin, localToWorld);
+    EditorDynamicMeshDtalRequest dtalReq;
+    dtalReq.settings = &settings;
+    dtalReq.params = &params;
+    dtalReq.lightMaterial = dynMat;
+    dtalReq.emission = MaterialEmissionOf(dynMat);
+    dtalReq.vertices = &state.activeSec->vertices;
+    dtalReq.indices = &state.activeSec->indices;
+    dtalReq.cluster = state.frame.cluster;
+    dtalReq.budgetRemaining = &state.dtalBudget;
+    dtalReq.nextUniqueId = &state.nextDtalId;
+    dtalReq.modelKey = xf.modelHash ^ (uint64_t(state.activeSecIdx) << 32u);
+    dtalReq.skin = uint32_t(std::max(0, xf.skinIndex));
+    dtalReq.frame = uint32_t(xf.pose.frameIndex * 256u + xf.pose.groupPoseIndex);
+    dtalReq.modelTransform = &localToWorld;
+    BuildEditorDynamicMeshAreaLights(dtalReq, *state.options->outDynamicDtalLights);
+}
+
+void EditorSceneRuntime::UploadLevelEntityTracedSection(LevelEntityUploadState &state,
+                                                        size_t entIdx, size_t partIdx,
+                                                        const LevelEntityPartTransform &xf)
+{
+    const EditorPreviewModelSection &sec = *state.activeSec;
+    if (sec.twoSided)
+    {
+        AppendTwoSidedBackfaces(state.worldVerts, state.worldIndices);
+    }
+    const uint64_t partBits =
+        (uint64_t(entIdx & 0xFFu) << 16u) + (uint64_t(partIdx & 0xFFu) << 8u) +
+        uint64_t(state.activeSecIdx & 0xFFu);
+    DynamicDecorationSectionReq req;
+    req.uniqueId = 0x74000000ull + partBits;
+    req.matName = state.activeMatName;
+    req.params = state.activeParams;
+    req.kind = sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    req.hasAuthoredNormals = xf.hasAuthoredNormals && sec.hasAuthoredNormals;
+    req.forceEnvBase = sec.baseStageIndex < sec.stages.size() &&
+                       sec.stages[sec.baseStageIndex].isEnvironment;
+    req.vertices = &state.worldVerts;
+    req.indices = &state.worldIndices;
+    UploadDynamicDecorationSectionGeometry(state.frame, req, state.frame.meterVertices);
+    ++state.uploadedGeoms;
+
+    if (DecorationSectionHasEnabledUnderlay(sec, state.activeParams.disabledStagesMask))
+    {
+        UploadDynamicDecorationCutoutBacking(state.frame.instance, 0x75000000ull + partBits,
+                                             req.hasAuthoredNormals, state.worldVerts,
+                                             state.worldIndices, state.frame.meterVertices);
+    }
+    TryBuildLevelEntitySectionDtal(state, xf, req.forceEnvBase, req.kind, req.hasAuthoredNormals);
+}
+
+void EditorSceneRuntime::UploadLevelEntitySection(LevelEntityUploadState &state, size_t entIdx,
+                                                  size_t partIdx, size_t secIdx,
+                                                  const LevelEntityPartTransform &xf)
+{
+    const EditorPreviewModelSection &sec = (*xf.pose.sections)[secIdx];
+    if (sec.vertices.empty() || sec.indices.empty())
+    {
+        return;
+    }
+    state.activeSec = &sec;
+    state.activeSecIdx = secIdx;
+    state.activeMatName = ResolveDecorationSectionMatName(*xf.model, sec, xf.skinIndex);
+    if (!ResolveEnabledDecorationMaterial(*xf.model, state.activeMatName, state.activeParams))
+    {
+        return;
+    }
+    TransformRawPartVerticesToWorld(xf.rotation, xf.scale, xf.origin, sec.vertices,
+                                    state.worldVerts);
+    for (QrVertex &v : state.worldVerts)
+    {
+        v.cluster = state.frame.cluster;
+    }
+    state.worldIndices = sec.indices;
+    if (xf.flipWinding)
+    {
+        SwapTriangleWinding(state.worldIndices);
+    }
+    const EditorWaveDeformParams deform{
+        sec.deformWave,      sec.deformSpread, sec.deformBase,
+        sec.deformAmplitude, sec.deformPhase,  sec.deformFrequency,
+    };
+    DeformEditorWaveVertices(state.worldVerts, deform, state.frame.timeSeconds);
+
+    const bool promoteToTraced =
+        sec.isNonTracedOverlay && EditorMaterialPromotesOverlayToTraced(state.activeParams);
+    if (ShouldUploadLevelEntityTracedSection(sec, state.activeParams, promoteToTraced))
+    {
+        UploadLevelEntityTracedSection(state, entIdx, partIdx, xf);
+    }
+
+    if (sec.usesOverlay && !sec.stages.empty())
+    {
+        UploadLevelEntitySectionOverlay(state, *xf.model, promoteToTraced);
+    }
+}
+
+void EditorSceneRuntime::UploadLevelEntitySimplePart(LevelEntityUploadState &state, size_t entIdx,
+                                                     size_t partIdx,
+                                                     const LevelEntityPartTransform &xf)
+{
+    if (xf.pose.vertices == nullptr || xf.pose.indices == nullptr || xf.pose.vertices->empty() ||
+        xf.pose.indices->empty() || xf.model->skins.empty())
+    {
+        return;
+    }
+    const size_t clampedSkin =
+        std::clamp<size_t>(size_t(std::max(0, xf.skinIndex)), 0u, xf.model->skins.size() - 1u);
+    const std::string &matName = xf.model->skins[clampedSkin].name;
+    EditorMaterialParams params;
+    if (!ResolveEnabledDecorationMaterial(*xf.model, matName, params))
+    {
+        return;
+    }
+    TransformRawPartVerticesToWorld(xf.rotation, xf.scale, xf.origin, *xf.pose.vertices,
+                                    state.worldVerts);
+    for (QrVertex &v : state.worldVerts)
+    {
+        v.cluster = state.frame.cluster;
+    }
+    state.worldIndices = *xf.pose.indices;
+    if (xf.flipWinding)
+    {
+        SwapTriangleWinding(state.worldIndices);
+    }
+    DynamicDecorationSectionReq req;
+    req.uniqueId =
+        0x74000000ull + (uint64_t(entIdx & 0xFFu) << 16u) + (uint64_t(partIdx & 0xFFu) << 8u);
+    req.matName = matName;
+    req.params = params;
+    req.kind = xf.model->holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    req.hasAuthoredNormals = xf.hasAuthoredNormals;
+    req.vertices = &state.worldVerts;
+    req.indices = &state.worldIndices;
+    UploadDynamicDecorationSectionGeometry(state.frame, req, state.frame.meterVertices);
+    ++state.uploadedGeoms;
+}
+
+void EditorSceneRuntime::UploadLevelEntityPart(LevelEntityUploadState &state, size_t entIdx,
+                                               size_t partIdx)
+{
+    const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+    const EditorLevelEntityPart &part = ent.parts[partIdx];
+    if (part.hidden || part.modelPath.empty())
+    {
+        return;
+    }
+    const EditorPreviewModel *model = GetOrLoadDecorationModel(
+        part.modelPath, *state.frame.assets, state.options->palette768, nullptr);
+    if (model == nullptr || model->frames.empty())
+    {
+        return;
+    }
+    const std::string modelKeyLower = LowerAsciiRuntime(NormalizeEditorAssetPath(part.modelPath));
+    if (m_registeredLevelEntityModels.insert(modelKeyLower).second)
+    {
+        RegisterDecorationModelAssets(*model, state.regCtx);
+    }
+
+    LevelEntityPartTransform xf;
+    xf.model = model;
+    xf.modelHash = HashLevelEntityModelKey(modelKeyLower);
+    xf.scale = part.scale;
+    xf.hasAuthoredNormals = part.hasAuthoredNormals;
+    xf.skinIndex = ResolveLevelEntitySkinIndex(*model, part.skinName);
+    xf.pose = SelectLevelEntityModelPose(*model, part.animName, state.frame.timeSeconds,
+                                         state.options->animate);
+    ApplyPartJointAndWinding(ent, partIdx, state.rootBaseJoints, state.rootAnimJoints, xf.origin,
+                             xf.rotation, xf.flipWinding);
+    state.frame.cluster = ResolveDecorationVertexCluster(scene, xf.origin);
+    state.frame.aliasInstanceId = 0u;
+
+    if (!model->hasMultiSections || xf.pose.sections == nullptr || xf.pose.sections->empty())
+    {
+        UploadLevelEntitySimplePart(state, entIdx, partIdx, xf);
+        return;
+    }
+    for (size_t secIdx = 0u; secIdx < xf.pose.sections->size(); ++secIdx)
+    {
+        if (state.uploadedGeoms >= state.options->maxGeometries)
+        {
+            return;
+        }
+        UploadLevelEntitySection(state, entIdx, partIdx, secIdx, xf);
+    }
+}
+
+uint32_t EditorSceneRuntime::UploadPreviewLevelEntities(
+    QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
+    float timeSeconds, QrMaterial fallbackMaterial,
+    const EditorLevelEntityPreviewOptions &options)
+{
+    if (options.outDynamicDtalLights != nullptr)
+    {
+        options.outDynamicDtalLights->clear();
+    }
+    if (instance == nullptr || scene.levelEntities.empty() || options.maxGeometries == 0u)
+    {
+        return 0u;
+    }
+
+    LevelEntityUploadState state;
+    state.options = &options;
+    state.frame = { instance, &assets, &cam, timeSeconds, fallbackMaterial, options.log,
+                    options.palette768 };
+    state.regCtx = { instance, &assets, options.palette768, options.activeMaterialsDoc,
+                     options.baseMaterialsDoc, options.log };
+    state.dtalBudget = std::max<int32_t>(0, options.maxDtalLights);
+
+    for (EditorEntityCategory cat : kLevelEntityPriorityOrder)
+    {
+        if ((options.categoryMask & (1u << uint32_t(cat))) == 0u)
+        {
+            continue;
+        }
+        for (size_t entIdx = 0u; entIdx < scene.levelEntities.size(); ++entIdx)
+        {
+            const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+            if (ent.category != cat || !ShouldProcessLevelEntity(ent, options.categoryMask))
+            {
+                continue;
+            }
+            ResolveLevelEntityRootJoints(
+                { &ent, &assets, timeSeconds, options.animate, options.palette768 },
+                state.rootBaseJoints, state.rootAnimJoints);
+            for (size_t partIdx = 0u; partIdx < ent.parts.size(); ++partIdx)
+            {
+                if (state.uploadedGeoms >= options.maxGeometries)
+                {
+                    return state.uploadedGeoms;
+                }
+                UploadLevelEntityPart(state, entIdx, partIdx);
+            }
+        }
+    }
+    return state.uploadedGeoms;
+}
+
+void EditorSceneRuntime::PickLevelEntitySections(LevelEntityPickState &state, size_t entIdx,
+                                                 size_t partIdx,
+                                                 const LevelEntityPartTransform &xf)
+{
+    const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+    const auto &sections = *xf.pose.sections;
+    for (size_t secIdx = 0u; secIdx < sections.size(); ++secIdx)
+    {
+        const EditorPreviewModelSection &sec = sections[secIdx];
+        if (sec.vertices.empty() || sec.indices.empty())
+        {
+            continue;
+        }
+        TransformRawPartVerticesToWorld(xf.rotation, xf.scale, xf.origin, sec.vertices,
+                                        state.worldVerts);
+        if (TestTransformedMeshRayHit(state.worldVerts, sec.indices, state.origin, state.direction,
+                                      state.bestDist))
+        {
+            RecordLevelEntityPickHit(ent, partIdx, int32_t(entIdx), int32_t(secIdx), state.bestDist,
+                                     ResolveDecorationSectionMatName(*xf.model, sec, xf.skinIndex),
+                                     state.best);
+        }
+    }
+}
+
+void EditorSceneRuntime::PickLevelEntitySimpleMesh(LevelEntityPickState &state, size_t entIdx,
+                                                   size_t partIdx,
+                                                   const LevelEntityPartTransform &xf)
+{
+    if (xf.pose.vertices == nullptr || xf.pose.indices == nullptr || xf.pose.vertices->empty() ||
+        xf.pose.indices->empty() || xf.model->skins.empty())
+    {
+        return;
+    }
+    TransformRawPartVerticesToWorld(xf.rotation, xf.scale, xf.origin, *xf.pose.vertices,
+                                    state.worldVerts);
+    if (TestTransformedMeshRayHit(state.worldVerts, *xf.pose.indices, state.origin, state.direction,
+                                  state.bestDist))
+    {
+        const size_t clampedSkin =
+            std::clamp<size_t>(size_t(std::max(0, xf.skinIndex)), 0u, xf.model->skins.size() - 1u);
+        RecordLevelEntityPickHit(scene.levelEntities[entIdx], partIdx, int32_t(entIdx), 0,
+                                 state.bestDist, xf.model->skins[clampedSkin].name, state.best);
+    }
+}
+
+void EditorSceneRuntime::PickLevelEntityPart(LevelEntityPickState &state, size_t entIdx,
+                                             size_t partIdx)
+{
+    const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+    const EditorLevelEntityPart &part = ent.parts[partIdx];
+    if (part.hidden || part.modelPath.empty())
+    {
+        return;
+    }
+    const EditorPreviewModel *model =
+        GetOrLoadDecorationModel(part.modelPath, *state.assets, state.palette768, nullptr);
+    if (model == nullptr || model->frames.empty())
+    {
+        return;
+    }
+    LevelEntityPartTransform xf;
+    xf.model = model;
+    xf.scale = part.scale;
+    xf.skinIndex = ResolveLevelEntitySkinIndex(*model, part.skinName);
+    xf.pose = SelectLevelEntityModelPose(*model, part.animName, state.timeSeconds, state.animate);
+    ApplyPartJointAndWinding(ent, partIdx, state.rootBaseJoints, state.rootAnimJoints, xf.origin,
+                             xf.rotation, xf.flipWinding);
+
+    if (model->hasMultiSections && xf.pose.sections != nullptr && !xf.pose.sections->empty())
+    {
+        PickLevelEntitySections(state, entIdx, partIdx, xf);
+        return;
+    }
+    PickLevelEntitySimpleMesh(state, entIdx, partIdx, xf);
+}
+
+EditorLevelEntityPickHit EditorSceneRuntime::PickPreviewLevelEntity(
+    const float origin[3], const float direction[3], const EditorAssetSource &assets,
+    uint32_t categoryMask, float timeSeconds, bool animate, const uint8_t *palette768)
+{
+    LevelEntityPickState state;
+    state.origin = origin;
+    state.direction = direction;
+    state.assets = &assets;
+    state.timeSeconds = timeSeconds;
+    state.animate = animate;
+    state.palette768 = palette768;
+
+    for (size_t entIdx = 0u; entIdx < scene.levelEntities.size(); ++entIdx)
+    {
+        const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+        if (!ShouldProcessLevelEntity(ent, categoryMask))
+        {
+            continue;
+        }
+        ResolveLevelEntityRootJoints(
+            { &ent, &assets, timeSeconds, animate, palette768 },
+            state.rootBaseJoints, state.rootAnimJoints);
+        for (size_t partIdx = 0u; partIdx < ent.parts.size(); ++partIdx)
+        {
+            PickLevelEntityPart(state, entIdx, partIdx);
+        }
+    }
+    return state.best;
 }

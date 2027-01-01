@@ -234,8 +234,8 @@ WaterMurkGrid ComputeWaterMurkGrid(uint32_t fullWidth, uint32_t fullHeight)
     grid.fullHeight = fullHeight;
     grid.sep = 0u;
     grid.oddWidth = fullWidth;
-    grid.halfOddWidth = std::max(1u, (fullWidth + 1u) / 2u);
-    grid.halfHeight = std::max(1u, (fullHeight + 1u) / 2u);
+    grid.halfOddWidth = std::max(1u, (fullWidth + 3u) / 4u);
+    grid.halfHeight = std::max(1u, (fullHeight + 3u) / 4u);
     return grid;
 }
 

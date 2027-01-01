@@ -34,9 +34,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +80,8 @@ struct RagdollSlot
 	std::vector<std::vector<uint32_t>>  surf_indices_owned;
 	std::vector<float>                  ref_positions_xyz;
 	std::vector<qr_vert_skin_t>         sanitized_vert_skins;
+	std::vector<float>                  world_mats_scratch;
+	std::vector<float>                  skin_mats_scratch;
 	qr_chunk_surf_render_t              severed_cap_view {};
 	qr_cut_piece_t                      severed_body {};
 	qr_dismember_preset_t               preset_copy {};
@@ -121,9 +123,9 @@ std::unordered_map<int, int>                    g_ent_to_slot_overflow;
 bool                                            g_dismember_enabled = true;
 uint64_t                                        g_next_spawn_seq = 1u;
 JPH::CollisionGroup::GroupID                    g_next_group_id = 1u;
-std::mutex                                      g_contact_mutex;
-std::vector<RagdollEnvContact>                  g_substep_contacts;
-std::vector<RagdollEnvContact>                  g_eval_contacts_scratch;
+constexpr size_t                                   kMaxSubstepContacts = 4096u;
+std::array<RagdollEnvContact, kMaxSubstepContacts> g_substep_contacts_ring;
+std::atomic<uint32_t>                              g_substep_contact_count {0u};
 std::array<std::vector<const RagdollEnvContact *>, QR_MAX_ACTIVE_RAGDOLLS> g_slot_contacts_scratch;
 std::vector<qr_ragdoll_crush_t>                 g_crushed_queue;
 std::vector<qr_wall_pin_event_t>                g_wall_pin_events;
@@ -397,6 +399,8 @@ void RetireSlot (RagdollSlot &slot)
 	slot.has_preset = false;
 	slot.ref_positions_xyz.clear ();
 	slot.sanitized_vert_skins.clear ();
+	slot.world_mats_scratch.clear ();
+	slot.skin_mats_scratch.clear ();
 }
 
 RagdollSlot *FindSlotByEnt (int entnum)
@@ -1265,9 +1269,8 @@ void ExtractSlotWorldAndSkinMats (const RagdollSlot &slot, std::vector<float> &w
 
 void UpdateSlotSkinning (RagdollSlot &slot)
 {
-	const qr_rig_t    &rig = *slot.rig;
-	std::vector<float> world_mats, skin_mats;
-	ExtractSlotWorldAndSkinMats (slot, world_mats, skin_mats, slot.pelvis_world_qu, true);
+	const qr_rig_t &rig = *slot.rig;
+	ExtractSlotWorldAndSkinMats (slot, slot.world_mats_scratch, slot.skin_mats_scratch, slot.pelvis_world_qu, true);
 
 	std::memset (&slot.render_transform, 0, sizeof (slot.render_transform));
 	slot.render_transform.matrix[0][0] = 1.0f;
@@ -1284,14 +1287,14 @@ void UpdateSlotSkinning (RagdollSlot &slot)
 		{
 			if (slot.severed_surf_verts[s].empty ())
 				continue;
-			QR_MeshCut_EvalSurface (&slot.severed_body.surfaces[s], skin_mats.data (), rig.num_bones,
+			QR_MeshCut_EvalSurface (&slot.severed_body.surfaces[s], slot.skin_mats_scratch.data (), rig.num_bones,
 			                        nullptr, slot.severed_surf_verts[s].data ());
 			for (QrVertex &qv : slot.severed_surf_verts[s])
 				qv.cluster = cl_u;
 		}
 		if (!slot.severed_cap_verts.empty ())
 		{
-			QR_MeshCut_EvalSurface (&slot.severed_body.meat_cap, skin_mats.data (), rig.num_bones,
+			QR_MeshCut_EvalSurface (&slot.severed_body.meat_cap, slot.skin_mats_scratch.data (), rig.num_bones,
 			                        nullptr, slot.severed_cap_verts.data ());
 			for (QrVertex &qv : slot.severed_cap_verts)
 				qv.cluster = cl_u;
@@ -1302,7 +1305,7 @@ void UpdateSlotSkinning (RagdollSlot &slot)
 		const qr_vert_skin_t *skins =
 		    (slot.sanitized_vert_skins.size () == rig.num_vbo_verts) ? slot.sanitized_vert_skins.data () : rig.vert_skins;
 		for (uint32_t v = 0u; v < rig.num_vbo_verts && v < slot.skinned_verts.size (); v++)
-			SkinVertexLBS (skins[v], slot.skinned_verts[v], skin_mats, slot.cluster, slot.skinned_verts[v]);
+			SkinVertexLBS (skins[v], slot.skinned_verts[v], slot.skin_mats_scratch, slot.cluster, slot.skinned_verts[v]);
 	}
 
 	slot.skin_eval_count++;
@@ -1442,42 +1445,59 @@ void InitSeveredRenderBuffers (RagdollSlot &slot)
 	}
 }
 
-void SaveSlotMeshMeta (RagdollSlot &slot, const qr_ragdoll_spawn_desc_t &desc)
+struct SlotMeshMetaParams
 {
-	slot.rig = desc.rig;
-	slot.model_key = desc.model_key;
-	slot.skinnum = desc.skinnum;
-	slot.total_mass_kg = desc.total_mass_kg;
-	slot.is_large = (desc.tier_hint == 2) || (desc.tier_hint == 0 && desc.total_mass_kg >= 110.0f);
-	slot.allow_post_death_dismember = (desc.disable_post_death_dismember == 0);
-	if (desc.preset)
+	const qr_rig_t              *rig = nullptr;
+	const void                  *model_key = nullptr;
+	const QrVertex              *template_verts = nullptr;
+	uint32_t                     num_template_verts = 0u;
+	const qr_cut_surf_in_t      *surfaces = nullptr;
+	uint32_t                     num_surfaces = 0u;
+	const float                 *ref_positions_xyz = nullptr;
+	const qr_dismember_preset_t *preset = nullptr;
+	const float                 *meat_uv_box = nullptr;
+	int                          skinnum = 0;
+	float                        total_mass_kg = 75.0f;
+	bool                         is_large = false;
+	bool                         allow_post_death_dismember = true;
+};
+
+void AssignSlotMeshMeta (RagdollSlot &slot, const SlotMeshMetaParams &p)
+{
+	slot.rig = p.rig;
+	slot.model_key = p.model_key;
+	slot.skinnum = p.skinnum;
+	slot.total_mass_kg = p.total_mass_kg;
+	slot.is_large = p.is_large;
+	slot.allow_post_death_dismember = p.allow_post_death_dismember;
+	if (p.preset)
 	{
 		slot.has_preset = true;
-		slot.preset_copy = *desc.preset;
+		slot.preset_copy = *p.preset;
 	}
 	else
 		slot.has_preset = false;
-	if (desc.ref_positions_xyz && desc.num_template_verts > 0u)
-		slot.ref_positions_xyz.assign (desc.ref_positions_xyz,
-		                               desc.ref_positions_xyz + static_cast<size_t> (desc.num_template_verts) * 3u);
+	if (p.ref_positions_xyz && p.num_template_verts > 0u)
+		slot.ref_positions_xyz.assign (p.ref_positions_xyz,
+		                               p.ref_positions_xyz + static_cast<size_t> (p.num_template_verts) * 3u);
 	else
 		slot.ref_positions_xyz.clear ();
-	const bool has_uv = (desc.meat_uv_box[2] > desc.meat_uv_box[0] && desc.meat_uv_box[3] > desc.meat_uv_box[1]);
+	const bool has_uv = p.meat_uv_box && (p.meat_uv_box[2] > p.meat_uv_box[0] && p.meat_uv_box[3] > p.meat_uv_box[1]);
 	const float def_uv[4] = {0.14f, 0.25f, 0.36f, 0.75f};
 	for (int k = 0; k < 4; k++)
-		slot.meat_uv_box[k] = has_uv ? desc.meat_uv_box[k] : def_uv[k];
+		slot.meat_uv_box[k] = has_uv ? p.meat_uv_box[k] : def_uv[k];
 
-	slot.tpl_verts.assign (desc.template_verts, desc.template_verts + desc.num_template_verts);
+	slot.tpl_verts.assign (p.template_verts, p.template_verts + p.num_template_verts);
 	slot.surf_slices.clear ();
 	slot.surf_indices_owned.clear ();
-	if (!desc.surfaces || desc.num_surfaces == 0u)
+	if (!p.surfaces || p.num_surfaces == 0u)
 		return;
 
-	slot.surf_slices.resize (desc.num_surfaces);
-	slot.surf_indices_owned.resize (desc.num_surfaces);
-	for (uint32_t s = 0u; s < desc.num_surfaces; s++)
+	slot.surf_slices.resize (p.num_surfaces);
+	slot.surf_indices_owned.resize (p.num_surfaces);
+	for (uint32_t s = 0u; s < p.num_surfaces; s++)
 	{
-		const qr_cut_surf_in_t &in_s = desc.surfaces[s];
+		const qr_cut_surf_in_t &in_s = p.surfaces[s];
 		slot.surf_indices_owned[s].assign (in_s.local_indices, in_s.local_indices + in_s.num_indices);
 		slot.surf_slices[s] = {
 			in_s.first_vert,
@@ -1486,6 +1506,26 @@ void SaveSlotMeshMeta (RagdollSlot &slot, const qr_ragdoll_spawn_desc_t &desc)
 			slot.surf_indices_owned[s].data (),
 		};
 	}
+}
+
+void SaveSlotMeshMeta (RagdollSlot &slot, const qr_ragdoll_spawn_desc_t &desc)
+{
+	const SlotMeshMetaParams p {
+		desc.rig,
+		desc.model_key,
+		desc.template_verts,
+		desc.num_template_verts,
+		desc.surfaces,
+		desc.num_surfaces,
+		desc.ref_positions_xyz,
+		desc.preset,
+		desc.meat_uv_box,
+		desc.skinnum,
+		desc.total_mass_kg,
+		(desc.tier_hint == 2) || (desc.tier_hint == 0 && desc.total_mass_kg >= 110.0f),
+		(desc.disable_post_death_dismember == 0),
+	};
+	AssignSlotMeshMeta (slot, p);
 }
 
 bool TryBuildSlotCutInput (const RagdollSlot &slot, qr_cut_mesh_in_t &out_cin)
@@ -2338,6 +2378,49 @@ bool SweepRagdollSlot (const RagdollSweepReq &req, RagdollSweepHit &out_hit)
 	return true;
 }
 
+size_t CollectDirtyRagdollSlots (std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> &out_indices)
+{
+	size_t count = 0u;
+	for (size_t s = 0u; s < g_slots.size (); s++)
+	{
+		RagdollSlot &slot = g_slots[s];
+		if (!slot.active || !slot.ragdoll)
+			continue;
+
+		const bool awake = slot.ragdoll->IsActive (true);
+		slot.sleeping = !awake;
+		if (!awake && slot.skinned_at_rest && slot.skin_eval_count > 0u)
+			continue;
+		slot.skinned_at_rest = !awake;
+		out_indices[count++] = s;
+	}
+	return count;
+}
+
+void DispatchParallelRagdollSkinning (JPH::JobSystem &js,
+                                      const std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> &dirty_indices,
+                                      size_t dirty_count)
+{
+	JPH::JobSystem::Barrier *barrier = js.CreateBarrier ();
+	if (!barrier)
+	{
+		for (size_t i = 0u; i < dirty_count; i++)
+			UpdateSlotSkinning (g_slots[dirty_indices[i]]);
+		return;
+	}
+
+	std::array<JPH::JobSystem::JobHandle, QR_MAX_ACTIVE_RAGDOLLS> handles {};
+	for (size_t i = 0u; i < dirty_count; i++)
+	{
+		RagdollSlot *slot = &g_slots[dirty_indices[i]];
+		handles[i] = js.CreateJob ("RagdollSkinLBS", JPH::Color::sCyan,
+		                           [slot] () { UpdateSlotSkinning (*slot); });
+	}
+	barrier->AddJobs (handles.data (), static_cast<JPH::uint> (dirty_count));
+	js.WaitForJobs (barrier);
+	js.DestroyBarrier (barrier);
+}
+
 } // namespace
 
 void RagdollInternal_AdvanceAges (float dt)
@@ -2380,16 +2463,333 @@ void RagdollInternal_ClearAll ()
 	}
 	g_ent_to_slot.fill (-1);
 	g_ent_to_slot_overflow.clear ();
-	{
-		std::lock_guard<std::mutex> lock (g_contact_mutex);
-		g_substep_contacts.clear ();
-	}
-	g_eval_contacts_scratch.clear ();
+	g_substep_contact_count.store (0u, std::memory_order_release);
 	for (auto &bucket : g_slot_contacts_scratch)
 		bucket.clear ();
 	g_crushed_queue.clear ();
 	g_wall_pin_events.clear ();
 	g_next_spawn_seq = 1u;
+}
+
+static bool ValidateCutSurfaceBones (const qr_cut_surface_t &surf, uint32_t num_bones)
+{
+	if (!surf.verts && surf.num_verts > 0u)
+		return false;
+	for (uint32_t v = 0u; v < surf.num_verts; v++)
+	{
+		for (uint32_t k = 0u; k < QR_RIG_MAX_WEIGHTS; k++)
+		{
+			if (surf.verts[v].skin.weight[k] > 0.0f && surf.verts[v].skin.bone_idx[k] >= num_bones)
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool ValidateCutPieceBones (const qr_cut_piece_t &piece, uint32_t num_bones)
+{
+	if (piece.num_surfaces > 0u && !piece.surfaces)
+		return false;
+	for (uint32_t s = 0u; s < piece.num_surfaces; s++)
+	{
+		if (!ValidateCutSurfaceBones (piece.surfaces[s], num_bones))
+			return false;
+	}
+	return ValidateCutSurfaceBones (piece.meat_cap, num_bones);
+}
+
+static void CopyVec3FromJolt (const JPH::Vec3 &v, float out[3])
+{
+	out[0] = v.GetX ();
+	out[1] = v.GetY ();
+	out[2] = v.GetZ ();
+}
+
+static void CopyRVec3FromJolt (const JPH::RVec3 &v, float out[3])
+{
+	out[0] = static_cast<float> (v.GetX ());
+	out[1] = static_cast<float> (v.GetY ());
+	out[2] = static_cast<float> (v.GetZ ());
+}
+
+static void FillSavedRagdollRecord (const RagdollSlot &slot, const JPH::BodyInterface &bi, SavedRagdollRecord &rec)
+{
+	rec.model_key = slot.model_key;
+	rec.entnum = slot.entnum;
+	rec.skinnum = slot.skinnum;
+	rec.cluster = slot.cluster;
+	rec.in_liquid = slot.in_liquid;
+	rec.total_mass_kg = slot.total_mass_kg;
+	std::memcpy (rec.meat_uv_box, slot.meat_uv_box, sizeof (rec.meat_uv_box));
+	rec.disabled_part_mask = slot.disabled_part_mask;
+	rec.severed_preset_cut_mask = slot.severed_preset_cut_mask;
+	rec.sever_gen = slot.sever_gen;
+	rec.post_death_damage = slot.post_death_damage;
+	rec.age_sec = slot.age_sec;
+	rec.last_sever_age = slot.last_sever_age;
+	rec.sleeping = !slot.ragdoll->IsActive (true);
+	rec.is_severed = slot.is_severed;
+	rec.limb_severed = slot.limb_severed;
+	rec.weapons_extracted = slot.weapons_extracted;
+	rec.is_large = slot.is_large;
+	rec.allow_post_death_dismember = slot.allow_post_death_dismember;
+	rec.wall_pin_state = static_cast<uint8_t> (slot.wall_pin_state);
+	rec.pin_part_idx = slot.pin_part_idx;
+	rec.pin_part_radius_m = slot.pin_part_radius_m;
+	rec.pin_flight_sec = slot.pin_flight_sec;
+	CopyRVec3FromJolt (slot.pin_wall_pos_m, rec.pin_wall_pos_m);
+	CopyRVec3FromJolt (slot.pin_anchor_m, rec.pin_anchor_m);
+	CopyVec3FromJolt (slot.pin_wall_normal, rec.pin_wall_normal);
+	CopyVec3FromJolt (slot.pin_dir, rec.pin_dir);
+	CopyVec3FromJolt (slot.pin_local_com_m, rec.pin_local_com_m);
+	rec.rig_num_parts = slot.rig->num_parts;
+
+	const size_t body_count = slot.ragdoll->GetBodyCount ();
+	rec.bodies.resize (body_count);
+	for (size_t i = 0u; i < body_count; i++)
+	{
+		const JPH::BodyID bid = slot.ragdoll->GetBodyID (static_cast<int> (i));
+		SavedRagdollBodyState &bs = rec.bodies[i];
+		CopyRVec3FromJolt (bi.GetPosition (bid), bs.pos_m);
+		const JPH::Quat rot = bi.GetRotation (bid);
+		bs.rot[0] = rot.GetX ();
+		bs.rot[1] = rot.GetY ();
+		bs.rot[2] = rot.GetZ ();
+		bs.rot[3] = rot.GetW ();
+		CopyVec3FromJolt (bi.GetLinearVelocity (bid), bs.lin_vel_m);
+		CopyVec3FromJolt (bi.GetAngularVelocity (bid), bs.ang_vel_m);
+	}
+	if (slot.is_severed)
+		rec.severed_body = slot.severed_body;
+}
+
+void RagdollInternal_CollectSaveRecords (std::vector<SavedRagdollRecord> &out)
+{
+	out.clear ();
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	for (const auto &slot : g_slots)
+	{
+		if (!slot.active || !slot.ragdoll || !slot.rig)
+			continue;
+		SavedRagdollRecord rec;
+		FillSavedRagdollRecord (slot, bi, rec);
+		out.push_back (std::move (rec));
+	}
+}
+
+static bool IsFiniteVec3 (const float v[3])
+{
+	return std::isfinite (v[0]) && std::isfinite (v[1]) && std::isfinite (v[2]);
+}
+
+static bool BuildRestoredBodyMats (const SavedRagdollRecord &rec, std::vector<JPH::Mat44> &mats)
+{
+	mats.resize (rec.bodies.size ());
+	for (size_t i = 0u; i < rec.bodies.size (); i++)
+	{
+		const SavedRagdollBodyState &b = rec.bodies[i];
+		if (!IsFiniteVec3 (b.pos_m) || !std::isfinite (b.rot[0]) || !std::isfinite (b.rot[1]) ||
+		    !std::isfinite (b.rot[2]) || !std::isfinite (b.rot[3]))
+			return false;
+		const JPH::Quat rot = QuatFromArray (b.rot);
+		mats[i] = JPH::Mat44::sRotationTranslation (rot, JPH::Vec3 (b.pos_m[0], b.pos_m[1], b.pos_m[2]));
+	}
+	return true;
+}
+
+static void RepopulateRestoredClassicSkins (RagdollSlot &slot, const qr_physics_resolved_model_t &resolved)
+{
+	qr_cut_mesh_in_t cin {};
+	qr_cut_piece_t   init {};
+	if (!TryBuildSlotCutInput (slot, cin) || !QR_MeshCut_BuildInitialPiece (&cin, &init))
+		return;
+	QR_MeshCut_SanitizeClassicBodyWeights (resolved.rig, &init);
+	if (resolved.rig->vert_skins && resolved.rig->num_vbo_verts > 0u)
+	{
+		slot.sanitized_vert_skins.assign (resolved.rig->vert_skins,
+		                                  resolved.rig->vert_skins + resolved.rig->num_vbo_verts);
+		for (uint32_t s = 0u; s < init.num_surfaces && s < resolved.num_surfaces; s++)
+		{
+			const uint32_t          fv = resolved.surfaces[s].first_vert;
+			const qr_cut_surface_t &ss = init.surfaces[s];
+			for (uint32_t v = 0u; v < ss.num_verts; v++)
+			{
+				const uint32_t gv = fv + v;
+				if (gv < resolved.rig->num_vbo_verts)
+					slot.sanitized_vert_skins[gv] = ss.verts[v].skin;
+			}
+		}
+	}
+	QR_MeshCut_FreePiece (&init);
+}
+
+static void ApplyRestoredSlotMetadata (RagdollSlot &slot, const SavedRagdollRecord &rec)
+{
+	slot.active = true;
+	slot.entnum = rec.entnum;
+	RegisterSlotEnt (slot, rec.entnum);
+	slot.disabled_part_mask = rec.disabled_part_mask;
+	slot.severed_preset_cut_mask = rec.severed_preset_cut_mask;
+	slot.is_severed = rec.is_severed;
+	slot.limb_severed = rec.limb_severed;
+	slot.weapons_extracted = rec.weapons_extracted;
+	slot.sever_gen = rec.sever_gen;
+	slot.post_death_damage = rec.post_death_damage;
+	slot.age_sec = rec.age_sec;
+	slot.last_sever_age = rec.last_sever_age;
+	slot.cluster = rec.cluster;
+	slot.in_liquid = rec.in_liquid;
+	slot.crush_ticks = 0;
+	slot.skin_eval_count = 0u;
+	slot.spawn_seq = g_next_spawn_seq++;
+	const uint8_t pin_st = (rec.wall_pin_state <= static_cast<uint8_t> (RagdollSlot::WallPinState::Pinned))
+	                           ? rec.wall_pin_state
+	                           : 0u;
+	slot.wall_pin_state = static_cast<RagdollSlot::WallPinState> (pin_st);
+	slot.pin_part_idx = rec.pin_part_idx;
+	slot.pin_part_radius_m = rec.pin_part_radius_m;
+	slot.pin_flight_sec = rec.pin_flight_sec;
+	slot.pin_wall_pos_m = JPH::RVec3 (rec.pin_wall_pos_m[0], rec.pin_wall_pos_m[1], rec.pin_wall_pos_m[2]);
+	slot.pin_anchor_m = JPH::RVec3 (rec.pin_anchor_m[0], rec.pin_anchor_m[1], rec.pin_anchor_m[2]);
+	slot.pin_wall_normal = JPH::Vec3 (rec.pin_wall_normal[0], rec.pin_wall_normal[1], rec.pin_wall_normal[2]);
+	slot.pin_dir = JPH::Vec3 (rec.pin_dir[0], rec.pin_dir[1], rec.pin_dir[2]);
+	slot.pin_local_com_m = JPH::Vec3 (rec.pin_local_com_m[0], rec.pin_local_com_m[1], rec.pin_local_com_m[2]);
+}
+
+static bool IsResolvedModelValidForRagdoll (const SavedRagdollRecord &rec,
+                                            const qr_physics_resolved_model_t &resolved)
+{
+	if (!resolved.rig || !resolved.model_key || !resolved.template_verts || !resolved.surfaces)
+		return false;
+	if (resolved.num_template_verts != resolved.rig->num_vbo_verts || resolved.num_surfaces == 0u)
+		return false;
+	if (rec.rig_num_parts != resolved.rig->num_parts || rec.entnum < 0)
+		return false;
+	return !rec.is_severed || ValidateCutPieceBones (rec.severed_body, resolved.rig->num_bones);
+}
+
+static void ApplyRestoredBodyVelocities (RagdollSlot &slot, const SavedRagdollRecord &rec,
+                                         JPH::BodyInterface &bi)
+{
+	for (size_t i = 0u; i < rec.bodies.size (); i++)
+	{
+		const SavedRagdollBodyState &bs = rec.bodies[i];
+		const JPH::Vec3 lv = IsFiniteVec3 (bs.lin_vel_m)
+		                         ? JPH::Vec3 (bs.lin_vel_m[0], bs.lin_vel_m[1], bs.lin_vel_m[2])
+		                         : JPH::Vec3::sZero ();
+		const JPH::Vec3 av = IsFiniteVec3 (bs.ang_vel_m)
+		                         ? JPH::Vec3 (bs.ang_vel_m[0], bs.ang_vel_m[1], bs.ang_vel_m[2])
+		                         : JPH::Vec3::sZero ();
+		bi.SetLinearAndAngularVelocity (slot.ragdoll->GetBodyID (static_cast<int> (i)), lv, av);
+	}
+}
+
+static std::unique_ptr<JPH::Ragdoll> CreateRagdollInstanceForRecord (
+    PhysicsWorldState &w, const SavedRagdollRecord &rec, const qr_physics_resolved_model_t &resolved,
+    std::vector<int> &out_part_to_body)
+{
+	const bool                     use_filtered = (rec.disabled_part_mask != 0ull || rec.limb_severed);
+	JPH::Ref<JPH::RagdollSettings> filtered_holder;
+	JPH::RagdollSettings          *settings = nullptr;
+	if (use_filtered)
+	{
+		filtered_holder = BuildFilteredRagdollSettings (resolved.rig, rec.total_mass_kg,
+		                                                rec.disabled_part_mask, out_part_to_body);
+		settings = filtered_holder.GetPtr ();
+	}
+	else
+		settings = GetOrBuildSettings (resolved.rig, rec.total_mass_kg, out_part_to_body);
+	if (!settings)
+		return nullptr;
+
+	std::unique_ptr<JPH::Ragdoll> rag (
+		settings->CreateRagdoll (g_next_group_id++, static_cast<uint64_t> (rec.entnum), w.physics_system.get ()));
+	if (!rag || rag->GetBodyCount () != rec.bodies.size ())
+		return nullptr;
+	return rag;
+}
+
+static void PopulateRestoredSlotMeshes (RagdollSlot &slot, SavedRagdollRecord &rec,
+                                        const qr_physics_resolved_model_t &resolved)
+{
+	if (rec.is_severed)
+	{
+		slot.severed_body = rec.severed_body;
+		rec.severed_body = {};
+		InitSeveredRenderBuffers (slot);
+	}
+	if (!rec.limb_severed)
+	{
+		slot.skinned_verts.assign (resolved.template_verts, resolved.template_verts + resolved.num_template_verts);
+		if (resolved.rig->is_native_md5 == 0u && !rec.is_severed)
+			RepopulateRestoredClassicSkins (slot, resolved);
+	}
+}
+
+static void FinalizeRestoredRagdollPhysics (RagdollSlot &slot, const SavedRagdollRecord &rec,
+                                            const std::vector<JPH::Mat44> &mats, JPH::BodyInterface &bi)
+{
+	slot.ragdoll->SetPose (JPH::RVec3::sZero (), mats.data (), true);
+	slot.ragdoll->AddToPhysicsSystem (rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate, true);
+	slot.ragdoll->ResetWarmStart ();
+	if (!rec.sleeping)
+		ApplyRestoredBodyVelocities (slot, rec, bi);
+	if (slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
+	{
+		if (slot.pin_part_idx >= slot.part_to_body.size () || slot.part_to_body[slot.pin_part_idx] < 0 ||
+		    !AttachSlotWallPinConstraint (slot))
+			slot.wall_pin_state = RagdollSlot::WallPinState::None;
+	}
+	UpdateSlotSkinning (slot);
+	const bool now_sleeping = !slot.ragdoll->IsActive (true);
+	slot.sleeping = now_sleeping;
+	slot.skinned_at_rest = now_sleeping;
+}
+
+bool RagdollInternal_RestoreFromRecord (SavedRagdollRecord &rec, const qr_physics_resolved_model_t &resolved)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system || !IsResolvedModelValidForRagdoll (rec, resolved))
+		return false;
+
+	std::vector<JPH::Mat44> mats;
+	if (!BuildRestoredBodyMats (rec, mats))
+		return false;
+
+	std::vector<int>              part_to_body;
+	std::unique_ptr<JPH::Ragdoll> rag = CreateRagdollInstanceForRecord (w, rec, resolved, part_to_body);
+	if (!rag)
+		return false;
+
+	RagdollSlot *slot = AllocateRagdollSlot (rec.entnum);
+	if (!slot)
+		return false;
+
+	const SlotMeshMetaParams mp {
+		resolved.rig,
+		resolved.model_key,
+		resolved.template_verts,
+		resolved.num_template_verts,
+		resolved.surfaces,
+		resolved.num_surfaces,
+		resolved.ref_positions_xyz,
+		resolved.preset,
+		rec.meat_uv_box,
+		rec.skinnum,
+		rec.total_mass_kg,
+		rec.is_large,
+		rec.allow_post_death_dismember,
+	};
+	AssignSlotMeshMeta (*slot, mp);
+	ApplyRestoredSlotMetadata (*slot, rec);
+	slot->ragdoll = std::move (rag);
+	slot->part_to_body = std::move (part_to_body);
+	PopulateRestoredSlotMeshes (*slot, rec, resolved);
+	FinalizeRestoredRagdollPhysics (*slot, rec, mats, w.physics_system->GetBodyInterface ());
+	return true;
 }
 
 void RagdollInternal_PreStepWallPins (float dt)
@@ -2471,14 +2871,17 @@ void RagdollInternal_PostStepWallPins ()
 
 void RagdollInternal_BeginSubstepContacts ()
 {
-	std::lock_guard<std::mutex> lock (g_contact_mutex);
-	g_substep_contacts.clear ();
+	g_substep_contact_count.store (0u, std::memory_order_release);
 }
 
 void RagdollInternal_RecordEnvContact (const RagdollEnvContact &c)
 {
-	std::lock_guard<std::mutex> lock (g_contact_mutex);
-	g_substep_contacts.push_back (c);
+	constexpr uint32_t kCap = static_cast<uint32_t> (kMaxSubstepContacts);
+	if (g_substep_contact_count.load (std::memory_order_relaxed) >= kCap)
+		return;
+	const uint32_t idx = g_substep_contact_count.fetch_add (1u, std::memory_order_relaxed);
+	if (idx < kCap)
+		g_substep_contacts_ring[idx] = c;
 }
 
 bool IsSlotEligibleForCrushEval (const RagdollSlot &slot)
@@ -2530,16 +2933,15 @@ void RagdollInternal_EvaluateCrushes ()
 	if (!w.initialized || !w.physics_system)
 		return;
 
-	{
-		std::lock_guard<std::mutex> lock (g_contact_mutex);
-		g_eval_contacts_scratch.swap (g_substep_contacts);
-	}
+	const uint32_t raw_count = g_substep_contact_count.exchange (0u, std::memory_order_acq_rel);
+	const uint32_t count = std::min (raw_count, static_cast<uint32_t> (kMaxSubstepContacts));
 
 	for (auto &bucket : g_slot_contacts_scratch)
 		bucket.clear ();
-	for (const RagdollEnvContact &c : g_eval_contacts_scratch)
+	for (uint32_t i = 0u; i < count; i++)
 	{
-		const int slot_idx = FindSlotIdxByEnt (c.entnum);
+		const RagdollEnvContact &c = g_substep_contacts_ring[i];
+		const int                slot_idx = FindSlotIdxByEnt (c.entnum);
 		if (slot_idx < 0 || slot_idx >= QR_MAX_ACTIVE_RAGDOLLS)
 			continue;
 		const RagdollSlot &slot = g_slots[static_cast<size_t> (slot_idx)];
@@ -2551,7 +2953,6 @@ void RagdollInternal_EvaluateCrushes ()
 	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
 	for (size_t s = 0u; s < g_slots.size (); s++)
 		EvaluateSingleSlotCrush (g_slots[s], g_slot_contacts_scratch[s], bi);
-	g_eval_contacts_scratch.clear ();
 }
 
 void RagdollInternal_ApplyLiquidForces (float dt)
@@ -3311,19 +3712,18 @@ void QR_PhysicsCore_UpdateRagdollsSkinning (int max_active_limit)
 	const uint32_t limit = static_cast<uint32_t> (std::clamp (max_active_limit, 1, QR_MAX_ACTIVE_RAGDOLLS));
 	EnforceActiveRagdollLimit (limit);
 
-	for (auto &slot : g_slots)
+	std::array<size_t, QR_MAX_ACTIVE_RAGDOLLS> dirty_indices {};
+	const size_t                               dirty_count = CollectDirtyRagdollSlots (dirty_indices);
+	if (dirty_count == 0u)
+		return;
+
+	if (dirty_count >= 2u && w.job_system != nullptr && w.job_system->GetMaxConcurrency () > 1)
 	{
-		if (!slot.active || !slot.ragdoll)
-			continue;
-
-		const bool awake = slot.ragdoll->IsActive (true);
-		slot.sleeping = !awake;
-		if (!awake && slot.skinned_at_rest && slot.skin_eval_count > 0u)
-			continue;
-
-		UpdateSlotSkinning (slot);
-		slot.skinned_at_rest = !awake;
+		DispatchParallelRagdollSkinning (*w.job_system, dirty_indices, dirty_count);
+		return;
 	}
+	for (size_t i = 0u; i < dirty_count; i++)
+		UpdateSlotSkinning (g_slots[dirty_indices[i]]);
 }
 
 void QR_PhysicsCore_SetDismemberEnabled (int enabled)

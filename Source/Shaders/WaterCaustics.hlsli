@@ -401,9 +401,25 @@ CausticsOpticalResult causticsSolveOpticalJacobian(const float3 surfPos,
 
     const float2 w2 = w0 - 0.95 * def1;
     res.landedXY = w2;
-    const float cG = causticsEvalJacobianConcentration(
-        w2, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb);
+
+    float3 dummyN;
+    const float2 defXp = causticsEvalDeflectionAt(
+        w2 + float2(eps, 0.0), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 defXm = causticsEvalDeflectionAt(
+        w2 - float2(eps, 0.0), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 defYp = causticsEvalDeflectionAt(
+        w2 + float2(0.0, eps), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 defYm = causticsEvalDeflectionAt(
+        w2 - float2(0.0, eps), zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, isReflected, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float invEps = 1.0 / max(eps, 1e-4);
+    const float inv2Eps = 0.5 * invEps;
+    const float2 dWx = (defXp - defXm) * inv2Eps;
+    const float2 dWy = (defYp - defYm) * inv2Eps;
+    const float cG = causticsConcentrationFromGrad(dWx, dWy, isReflected, isAcid);
 
     res.dynCrest = dynCrestVal;
     res.focusMean = cG;
@@ -435,12 +451,27 @@ CausticsOpticalResult causticsSolveOpticalJacobian(const float3 surfPos,
         return res;
     }
 
-    const float cR = causticsEvalJacobianConcentrationForward(
-        w2 + dispShift, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isAcid, wp, scaleMul, derivU, dynWavePerturb);
-    const float cB = causticsEvalJacobianConcentrationForward(
-        w2 - dispShift, eps, zW, worldUp, lwAx, lwAy, triX, triY,
-        toLight, flatOutDir, dEff, etaInv, isAcid, wp, scaleMul, derivU, dynWavePerturb);
+    // Reuse the 4 finite-difference deflections with 1 center tap to approximate chromatic Jacobian shift.
+    const float2 defC = causticsEvalDeflectionAt(
+        w2, zW, worldUp, lwAx, lwAy, triX, triY,
+        toLight, flatOutDir, dEff, etaInv, false, isAcid, wp, scaleMul, derivU, dynWavePerturb, dummyN);
+    const float2 dWx_p = (defXp - defC) * invEps;
+    const float2 dWx_m = (defC - defXm) * invEps;
+    const float2 dWy_p = (defYp - defC) * invEps;
+    const float2 dWy_m = (defC - defYm) * invEps;
+    const float cXp = causticsConcentrationFromGrad(dWx_p, dWy, false, isAcid);
+    const float cXm = causticsConcentrationFromGrad(dWx_m, dWy, false, isAcid);
+    const float cYp = causticsConcentrationFromGrad(dWx, dWy_p, false, isAcid);
+    const float cYm = causticsConcentrationFromGrad(dWx, dWy_m, false, isAcid);
+    float2 s = dispShift * invEps;
+    const float sLen = length(s);
+    if (sLen > 1.2)
+    {
+        s *= (1.2 / sLen);
+    }
+    const float dC = (cXp - cXm) * s.x + (cYp - cYm) * s.y;
+    const float cR = max(cG + dC, 0.18);
+    const float cB = max(cG - dC, 0.18);
 
     res.focusRGB = float3(cR, cG, cB);
     res.focusMean = (cR + cG + cB) * (1.0 / 3.0);

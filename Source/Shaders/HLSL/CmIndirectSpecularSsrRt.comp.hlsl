@@ -595,7 +595,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 giDiffuse = decodeE5B9G9R9(g_specGiDiffuse.Load(int3(regPix, 0)).r);
     const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
     const float3 specColor = getSpecularColor(albedo, metalRough.x);
-    const float ndotv = saturate(dot(surfNormal, toViewerDir));
+    const float ndotv = q2MacroBoundedNdotV(surfNormal, surfNormalGeom, toViewerDir, surfRoughness);
 
     if (surfRoughness >= Q2_SPEC_SSR_ROUGHNESS_MAX)
     {

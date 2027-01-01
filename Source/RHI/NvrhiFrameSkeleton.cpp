@@ -756,7 +756,8 @@ bool HasCpuParticleOrSmokeDraws(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
 bool HasGpuParticlesOrRefractiveGeometry(uint32_t frameIndex,
                                          const RhiGpuParticlePass *pGpuPass,
                                          uint32_t spawnCount,
-                                         const rhi::RhiAccelStructs *pAccelStructs)
+                                         const rhi::RhiAccelStructs *pAccelStructs,
+                                         const float *viewProj)
 {
     if (pGpuPass != nullptr && pGpuPass->IsCreated() &&
         (pGpuPass->GetLastSimulatedAabbCount() > 0u ||
@@ -767,7 +768,7 @@ bool HasGpuParticlesOrRefractiveGeometry(uint32_t frameIndex,
     }
     return pAccelStructs == nullptr ||
            pAccelStructs->HasGlassGeometry(frameIndex) ||
-           pAccelStructs->HasWaterOrAcidGeometry(frameIndex);
+           pAccelStructs->HasVisibleLiquidInFrustum(viewProj);
 }
 
 }
@@ -1877,6 +1878,19 @@ void NvrhiFrameSkeleton::FillComposePostGpuTimings(QrComposePostGpuTimings &outT
     outTimings.postCopyMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_COPY];
 }
 
+void NvrhiFrameSkeleton::FillWaterGpuTimings(QrWaterGpuTimings &outTimings) const
+{
+    outTimings.valid = gpuTimingValid ? QR_TRUE : QR_FALSE;
+    if (!gpuTimingValid)
+    {
+        return;
+    }
+
+    outTimings.waterCausticsMs = internalGpuPassMs[INTERNAL_GPU_PASS_WATER_CAUSTICS];
+    outTimings.waterMurkMs = internalGpuPassMs[INTERNAL_GPU_PASS_WATER_MURK];
+    outTimings.liquidWavesMs = internalGpuPassMs[INTERNAL_GPU_PASS_LIQUID_WAVES];
+}
+
 bool NvrhiFrameSkeleton::PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 const ShGlobalUniform *pUniform)
@@ -2752,6 +2766,7 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
         gpuParticlePass != nullptr && gpuParticlePass->IsCreated() &&
         (gpuParticlePass->GetActiveSlotLimit() > 0u || sky.gpuParticles.spawnCount > 0u);
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_LIQUID_WAVES);
     liquidWavePass->Update(commandList, liq);
 
     if (liquidWavePass->DidUpdateLastFrame() && accelStructs->HasLiquidWaveBlases())
@@ -2759,6 +2774,7 @@ void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList
         const uint32_t advancedRing = accelStructs->AdvanceLiquidWaveRing();
         accelStructs->RefitLiquidBlases(commandList, advancedRing);
     }
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_LIQUID_WAVES);
 
     const uint32_t activeAtlas = liquidWavePass->GetActiveAtlasIndex();
     if (rtPrimaryPass != nullptr)
@@ -2839,7 +2855,9 @@ void NvrhiFrameSkeleton::RecordWaterCaustics(nvrhi::ICommandList *commandList,
     inputs.width = sky.width;
     inputs.height = sky.height;
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_CAUSTICS);
     waterCausticsPass->Render(commandList, frameIndex, inputs);
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_CAUSTICS);
 }
 
 void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
@@ -2878,7 +2896,9 @@ void NvrhiFrameSkeleton::RecordWaterMurk(nvrhi::ICommandList *commandList,
         cameraSubmerged || (accelStructs == nullptr) ||
         accelStructs->HasVisibleLiquidInFrustum(viewProj);
 
+    BeginInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_MURK);
     waterMurkPass->Render(commandList, frameIndex, inputs);
+    EndInternalGpuPass(commandList, frameIndex, INTERNAL_GPU_PASS_WATER_MURK);
 }
 
 void NvrhiFrameSkeleton::RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList,
@@ -3253,6 +3273,10 @@ void NvrhiFrameSkeleton::RecordReflRefrPass(nvrhi::ICommandList *pCommandList,
 
     reflRefrPass->SetParticlesAndSmokeActive((pUniform->glassParticles != 0u) ||
                                              (sky.volumetricSmokePuffCount > 0u));
+    reflRefrPass->SetSceneFeatureFlags(
+        accelStructs == nullptr || accelStructs->HasWaterOrAcidGeometry(frameIndex),
+        accelStructs == nullptr || accelStructs->HasGlassGeometry(frameIndex),
+        accelStructs == nullptr || accelStructs->HasPortalGeometry(frameIndex));
 
     reflRefrPass->Render(pCommandList, frameIndex,
                          accelStructs != nullptr
@@ -3493,8 +3517,149 @@ void NvrhiFrameSkeleton::RecordParallelSetupPrefix(nvrhi::ICommandList *cmdPrefi
     }
 
     EnsureParallelSharedWraps(frameIndex, sky);
-    cmdPrefix->close();
 }
+
+namespace
+{
+
+constexpr uint32_t kMaxDynamicBlasWaveShards = 4u;
+constexpr uint32_t kDynamicBlasShardAuxBase = 15u;
+
+struct DynamicShardTaskCtx
+{
+    rhi::RhiAccelStructs *accelStructs = nullptr;
+    nvrhi::ICommandList *cmd = nullptr;
+    const rhi::RhiAccelStructs::PreparedDynamicBatch *batch = nullptr;
+    const rhi::RhiAccelStructs::TopLevelDynamicInputs *dynInputs = nullptr;
+    uint32_t begin = 0u;
+    uint32_t end = 0u;
+    bool includeProxies = false;
+};
+
+struct DynamicShardSetupArgs
+{
+    uint32_t frameIndex = 0u;
+    rhi::RhiFrameContext *frameContext = nullptr;
+    nvrhi::ICommandList *cmdDynamic = nullptr;
+    rhi::RhiAccelStructs *accelStructs = nullptr;
+    const rhi::RhiAccelStructs::PreparedDynamicBatch *batch = nullptr;
+    const rhi::RhiAccelStructs::TopLevelDynamicInputs *dynInputs = nullptr;
+};
+
+struct Wave1PendingBatch
+{
+    nvrhi::ICommandList *cmdStatic = nullptr;
+    const DynamicShardTaskCtx *dynShards = nullptr;
+    uint32_t dynShardCount = 0u;
+    nvrhi::ICommandList *cmdLiquid = nullptr;
+    nvrhi::ICommandList *cmdProcSky = nullptr;
+};
+
+rhi::RhiAccelStructs::TopLevelDynamicInputs BuildWave1DynamicInputs(
+    uint32_t frameIndex,
+    const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+    bool smokePuffsActive)
+{
+    rhi::RhiAccelStructs::TopLevelDynamicInputs dynInputs = {};
+    dynInputs.frameIndex = frameIndex;
+    dynInputs.rayCullMaskWorld = sky.rayCullMaskWorld;
+    dynInputs.allowGeometryWithSkyFlag = sky.allowGeometryWithSkyFlag;
+    dynInputs.disableRayTracedGeometry = sky.disableRayTracedGeometry;
+    dynInputs.disableDynCollector = false;
+    dynInputs.pParticleProxies = sky.particleProxies;
+    dynInputs.particleProxyCount = sky.particleProxyCount;
+    dynInputs.pSmokePuffs = smokePuffsActive ? sky.volumetricSmokePuffs : nullptr;
+    dynInputs.smokePuffCount = smokePuffsActive ? sky.volumetricSmokePuffCount : 0u;
+    return dynInputs;
+}
+
+void RunDynamicShardTask(void *userData)
+{
+    const auto *ctx = static_cast<const DynamicShardTaskCtx *>(userData);
+    if (ctx == nullptr || ctx->cmd == nullptr || ctx->accelStructs == nullptr)
+    {
+        return;
+    }
+    ctx->cmd->open();
+    if (ctx->includeProxies && ctx->dynInputs != nullptr)
+    {
+        ctx->accelStructs->RecordDynamicTopLevelProxies(ctx->cmd, *ctx->dynInputs);
+    }
+    if (ctx->batch != nullptr && ctx->end > ctx->begin)
+    {
+        ctx->accelStructs->RecordDynamicBlasShard(ctx->cmd, *ctx->batch, ctx->begin, ctx->end);
+    }
+    ctx->cmd->close();
+}
+
+uint32_t ResolveDynamicShardCount(const rhi::RhiAccelStructs::PreparedDynamicBatch &batch,
+                                  uint32_t maxShards)
+{
+    if (batch.count <= 1u)
+    {
+        return 1u;
+    }
+    return std::min(batch.count, maxShards);
+}
+
+uint32_t SetupDynamicShardContexts(
+    const DynamicShardSetupArgs &args,
+    std::array<DynamicShardTaskCtx, kMaxDynamicBlasWaveShards> &outCtxs)
+{
+    uint32_t shardCount = ResolveDynamicShardCount(*args.batch, kMaxDynamicBlasWaveShards);
+    std::array<nvrhi::ICommandList *, kMaxDynamicBlasWaveShards> shardLists = {};
+    shardLists[0] = args.cmdDynamic;
+    for (uint32_t s = 1u; s < shardCount; ++s)
+    {
+        shardLists[s] = args.frameContext->GetAuxGraphicsCommandList(
+            args.frameIndex, kDynamicBlasShardAuxBase + (s - 1u));
+        if (shardLists[s] == nullptr)
+        {
+            shardCount = 1u;
+            break;
+        }
+    }
+
+    const uint32_t count = args.batch->count;
+    const uint32_t base = count / shardCount;
+    const uint32_t rem = count % shardCount;
+    uint32_t cursor = 0u;
+    for (uint32_t s = 0u; s < shardCount; ++s)
+    {
+        const uint32_t span = base + (s < rem ? 1u : 0u);
+        outCtxs[s] = {
+            args.accelStructs, shardLists[s], args.batch, args.dynInputs,
+            cursor, cursor + span, s == 0u
+        };
+        cursor += span;
+    }
+    return shardCount;
+}
+
+void AppendWave1PendingLists(nvrhi::ICommandList **pendingLists,
+                             uint32_t &pendingCount,
+                             uint32_t capacity,
+                             const Wave1PendingBatch &batch)
+{
+    if (pendingCount < capacity)
+    {
+        pendingLists[pendingCount++] = batch.cmdStatic;
+    }
+    for (uint32_t s = 0u; s < batch.dynShardCount && pendingCount < capacity; ++s)
+    {
+        pendingLists[pendingCount++] = batch.dynShards[s].cmd;
+    }
+    if (pendingCount < capacity)
+    {
+        pendingLists[pendingCount++] = batch.cmdLiquid;
+    }
+    if (batch.cmdProcSky != nullptr && pendingCount < capacity)
+    {
+        pendingLists[pendingCount++] = batch.cmdProcSky;
+    }
+}
+
+} // namespace
 
 bool NvrhiFrameSkeleton::RecordParallelSetupWave(uint32_t frameIndex,
                                                  const SkyFrameInputs &sky,
@@ -3515,23 +3680,26 @@ bool NvrhiFrameSkeleton::RecordParallelSetupWave(uint32_t frameIndex,
     nvrhi::ICommandList *cmdLiquid = waveLists[3];
     nvrhi::ICommandList *cmdProcSky = waveLists[4];
 
-    RecordParallelSetupPrefix(cmdPrefix, frameIndex, sky, gpuFrameTimerStarted, outFrameQuery);
-    state.pendingLists[state.pendingCount++] = cmdPrefix;
-
     state.smokePuffsActive = UseVolumetricSmoke(sky) &&
                              sky.volumetricSmokePuffs != nullptr &&
                              sky.volumetricSmokePuffCount > 0u;
+    const rhi::RhiAccelStructs::TopLevelDynamicInputs dynInputs =
+        BuildWave1DynamicInputs(frameIndex, sky, state.smokePuffsActive);
 
-    rhi::RhiAccelStructs::TopLevelDynamicInputs dynInputs = {};
-    dynInputs.frameIndex = frameIndex;
-    dynInputs.rayCullMaskWorld = sky.rayCullMaskWorld;
-    dynInputs.allowGeometryWithSkyFlag = sky.allowGeometryWithSkyFlag;
-    dynInputs.disableRayTracedGeometry = sky.disableRayTracedGeometry;
-    dynInputs.disableDynCollector = false;
-    dynInputs.pParticleProxies = sky.particleProxies;
-    dynInputs.particleProxyCount = sky.particleProxyCount;
-    dynInputs.pSmokePuffs = state.smokePuffsActive ? sky.volumetricSmokePuffs : nullptr;
-    dynInputs.smokePuffCount = state.smokePuffsActive ? sky.volumetricSmokePuffCount : 0u;
+    RecordParallelSetupPrefix(cmdPrefix, frameIndex, sky, gpuFrameTimerStarted, outFrameQuery);
+    rhi::RhiAccelStructs::PreparedDynamicBatch dynBatch;
+    if (!accelStructs->PrepareDynamicBlasParallel(cmdPrefix, dynInputs, &commandRecorder, dynBatch))
+    {
+        dynBatch = {};
+    }
+    cmdPrefix->close();
+    state.pendingLists[state.pendingCount++] = cmdPrefix;
+
+    std::array<DynamicShardTaskCtx, kMaxDynamicBlasWaveShards> shardCtxs = {};
+    const DynamicShardSetupArgs shardArgs{
+        frameIndex, frameContext, cmdDynamic, accelStructs, &dynBatch, &dynInputs
+    };
+    const uint32_t dynShardCount = SetupDynamicShardContexts(shardArgs, shardCtxs);
 
     auto taskStatic = [&]()
     {
@@ -3540,12 +3708,6 @@ bool NvrhiFrameSkeleton::RecordParallelSetupWave(uint32_t frameIndex,
         accelStructs->BuildStatic(cmdStatic, frameIndex);
         EndGpuPass(cmdStatic, frameIndex, GPU_PASS_SETUP_BLAS);
         cmdStatic->close();
-    };
-    auto taskDynamic = [&]()
-    {
-        cmdDynamic->open();
-        accelStructs->PrepareDynamicTopLevelStage(cmdDynamic, dynInputs);
-        cmdDynamic->close();
     };
     auto taskLiquid = [&]()
     {
@@ -3560,22 +3722,23 @@ bool NvrhiFrameSkeleton::RecordParallelSetupWave(uint32_t frameIndex,
         cmdProcSky->close();
     };
 
-    std::array<rhi::RhiCommandRecorder::Task, 4> wave1Tasks = {
-        rhi::RhiCommandRecorder::MakeTask(taskStatic),
-        rhi::RhiCommandRecorder::MakeTask(taskDynamic),
-        rhi::RhiCommandRecorder::MakeTask(taskLiquid),
-        rhi::RhiCommandRecorder::MakeTask(taskProcSky),
-    };
-    const uint32_t wave1Count = state.proceduralSkyInWave1 ? 4u : 3u;
-    commandRecorder.Dispatch(wave1Tasks.data(), wave1Count);
-
-    state.pendingLists[state.pendingCount++] = cmdStatic;
-    state.pendingLists[state.pendingCount++] = cmdDynamic;
-    state.pendingLists[state.pendingCount++] = cmdLiquid;
-    if (cmdProcSky != nullptr)
+    std::array<rhi::RhiCommandRecorder::Task, 7> wave1Tasks = {};
+    uint32_t taskCount = 0u;
+    wave1Tasks[taskCount++] = rhi::RhiCommandRecorder::MakeTask(taskStatic);
+    for (uint32_t s = 0u; s < dynShardCount; ++s)
     {
-        state.pendingLists[state.pendingCount++] = cmdProcSky;
+        wave1Tasks[taskCount++] = { RunDynamicShardTask, &shardCtxs[s] };
     }
+    wave1Tasks[taskCount++] = rhi::RhiCommandRecorder::MakeTask(taskLiquid);
+    if (state.proceduralSkyInWave1)
+    {
+        wave1Tasks[taskCount++] = rhi::RhiCommandRecorder::MakeTask(taskProcSky);
+    }
+    commandRecorder.Dispatch(wave1Tasks.data(), taskCount);
+
+    const Wave1PendingBatch batch{ cmdStatic, shardCtxs.data(), dynShardCount, cmdLiquid, cmdProcSky };
+    AppendWave1PendingLists(state.pendingLists.data(), state.pendingCount,
+                            static_cast<uint32_t>(state.pendingLists.size()), batch);
     return true;
 }
 
@@ -6673,8 +6836,10 @@ bool NvrhiFrameSkeleton::ShouldRunDryTransparencyFroxels(uint32_t frameIndex,
     {
         return true;
     }
+    float viewProj[16] = {};
+    Matrix::Multiply(viewProj, pUniform->view, pUniform->projection);
     return HasGpuParticlesOrRefractiveGeometry(
-        frameIndex, gpuParticlePass, sky.gpuParticles.spawnCount, accelStructs);
+        frameIndex, gpuParticlePass, sky.gpuParticles.spawnCount, accelStructs, viewProj);
 }
 
 void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,

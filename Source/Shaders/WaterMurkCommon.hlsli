@@ -18,6 +18,7 @@
 #define WATER_MURK_COMMON_HLSLI_
 
 #include "Media.hlsli"
+#include "UnderwaterAtmosphere.hlsli"
 
 struct WaterMurkParams_BT
 {
@@ -62,6 +63,50 @@ float3 waterMurkRecoverMediaExt(
 
     outActiveWaterColor = globalUniform.waterColorAndDensity.rgb;
     return -log(max(outActiveWaterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
+}
+
+float q2EvalWaterMurkTransmittance(const uint mediaType, const float distMeters)
+{
+    if ((mediaType != MEDIA_TYPE_WATER && mediaType != MEDIA_TYPE_ACID) ||
+        !(distMeters > 0.0) ||
+        globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
+        globalUniform.cameraMediaType == MEDIA_TYPE_ACID ||
+        globalUniform.debugShowFlags != 0u ||
+        (globalUniform.sceneFeatureParams.x & uint(SCENE_FEATURE_HAS_WATER_OR_ACID)) == 0u)
+    {
+        return 1.0;
+    }
+
+    const float murkIntensity = isfinite(globalUniform.transparencyFroxelBlendParams.y)
+        ? clamp(globalUniform.transparencyFroxelBlendParams.y, 0.0, 2.0)
+        : 0.0;
+    const float murkDensity = isfinite(globalUniform.transparencyFroxelBlendParams.z)
+        ? clamp(globalUniform.transparencyFroxelBlendParams.z, 0.0, 3.0)
+        : 0.0;
+    if (!(murkIntensity > 1e-4) || !(murkDensity > 1e-4))
+    {
+        return 1.0;
+    }
+
+    const bool isAcid = (mediaType == MEDIA_TYPE_ACID);
+    const float clearStart = isAcid ? 0.15 : 0.35;
+    const float clearRamp = isAcid ? 0.55 : 1.15;
+    const float maxMarchedDist = isAcid ? 10.0 : 20.0;
+    const float effEnd = min(distMeters, maxMarchedDist);
+    if (!(effEnd > clearStart + 0.02))
+    {
+        return 1.0;
+    }
+
+    // Exact integral of smoothstep(clearStart, clearStart + clearRamp, s) over [clearStart, effEnd].
+    const float d = effEnd - clearStart;
+    const float u = saturate(d / clearRamp);
+    const float effDist = clearRamp * (u * u * u - 0.5 * u * u * u * u) + max(d - clearRamp, 0.0);
+    const float sigma = (isAcid ? 0.17 : 0.078) * murkDensity * saturate(murkIntensity);
+    const float rawAlpha = saturate(1.0 - exp(-sigma * effDist));
+    const float maxAlpha = isAcid ? 0.72 : 0.58;
+    const float murkAlpha = min(rawAlpha, maxAlpha);
+    return saturate(1.0 - murkAlpha);
 }
 
 #if defined(DESC_SET_LIGHT_SOURCES)

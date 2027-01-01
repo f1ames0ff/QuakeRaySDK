@@ -284,6 +284,16 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Slowly spin the previewed model on the turntable." },
     { "model_preview.isolate", "Isolate Model",
       "Hide level walls and props around the previewed model." },
+    { "model_preview.level_entities_only", "Level Entities Only",
+      "Browse only entities placed on the current level instead of all asset models." },
+    { "model_preview.full_assembly", "Full Assembly",
+      "Render attached sibling parts (bulbs, shades, mounts) together with the selected entity." },
+    { "model_preview.animate", "Play Animation",
+      "Play skeletal or group pose animation in the preview viewport." },
+    { "model_preview.subframe", "Sub-Frame",
+      "Scrub animation frames inside the selected clip." },
+    { "model_preview.show_dynamic_layer", "Show Entities in 3D",
+      "Overlay dynamic level entities directly in the 3D scene viewport." },
 
     // -------------------------------------------------------------------------
     // Light Editor: Map Entity & Custom Lights
