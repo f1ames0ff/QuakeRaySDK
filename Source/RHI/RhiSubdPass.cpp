@@ -205,7 +205,8 @@ void RhiSubdPass::AppendBatch(uint32_t frameIndex, SubdDynamicBatchSubmit &&batc
 {
     if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
         batch.table == nullptr || batch.table->isPassThrough ||
-        batch.table->subdVertexCount == 0u || batch.coarseVertices.empty())
+        batch.table->subdVertexCount == 0u || batch.coarseVertices.empty() ||
+        batch.coarseVertices.size() < batch.table->coarseVertexCount)
     {
         return;
     }
@@ -232,6 +233,7 @@ void RhiSubdPass::AppendBatch(uint32_t frameIndex, SubdDynamicBatchSubmit &&batc
     desc.firstWorkgroup = slot.totalWorkgroups;
     desc.flags = batch.bakedNormalBasis ? SUBD_BATCH_FLAG_BAKED_NORMALS : 0u;
     desc.phongStrength = std::clamp(batch.phongStrength, 0.0f, 1.0f);
+    desc.stencilWeightOffset = slice.weightOffset;
     slot.batches.push_back(desc);
 
     slot.workgroupBatchMap.resize(size_t(slot.totalWorkgroups) + groupCount, batchIdx);
@@ -325,6 +327,11 @@ bool RhiSubdPass::EnsureSlotBuffer(nvrhi::BufferHandle &buffer,
 
 void RhiSubdPass::FlushPendingTableUploads(nvrhi::ICommandList *pCommandList)
 {
+    if (pendingUploads.empty() && weightsBuffer != nullptr && outVertsBuffer != nullptr &&
+        indicesBuffer != nullptr)
+    {
+        return;
+    }
     const uint64_t wBytes = uint64_t(arenaWeightCount) * sizeof(ShSubdWeightEntry);
     const uint64_t oBytes = uint64_t(arenaOutVertCount) * sizeof(ShSubdOutputVertexDesc);
     const uint64_t iBytes = uint64_t(arenaIndexCount) * sizeof(uint32_t);
@@ -359,14 +366,20 @@ void RhiSubdPass::FlushPendingTableUploads(nvrhi::ICommandList *pCommandList)
         {
             continue;
         }
-        pCommandList->writeBuffer(weightsBuffer.Get(),
-                                  up.table->weights.data(),
-                                  up.table->weights.size() * sizeof(ShSubdWeightEntry),
-                                  uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
-        pCommandList->writeBuffer(outVertsBuffer.Get(),
-                                  up.table->outVerts.data(),
-                                  up.table->outVerts.size() * sizeof(ShSubdOutputVertexDesc),
-                                  uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
+        if (!up.table->weights.empty())
+        {
+            pCommandList->writeBuffer(weightsBuffer.Get(),
+                                      up.table->weights.data(),
+                                      up.table->weights.size() * sizeof(ShSubdWeightEntry),
+                                      uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
+        }
+        if (!up.table->outVerts.empty())
+        {
+            pCommandList->writeBuffer(outVertsBuffer.Get(),
+                                      up.table->outVerts.data(),
+                                      up.table->outVerts.size() * sizeof(ShSubdOutputVertexDesc),
+                                      uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
+        }
         if (!up.table->indices.empty())
         {
             pCommandList->writeBuffer(indicesBuffer.Get(),

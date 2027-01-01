@@ -4384,6 +4384,56 @@ bool IsExplicitSubdRequested(const QrGeometryUploadInfo &info, const QrSubdivisi
     return IsSubdEligiblePassThrough(info.passThroughType);
 }
 
+uint64_t ComputeInstancedSubdMeshKey(const QrGeometryUploadInfo &info,
+                                     const QrSubdivisionParams &params) noexcept
+{
+    uint32_t scheme = static_cast<uint32_t>(params.scheme);
+    if ((info.flags & QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT) != 0u)
+    {
+        scheme = QR_SUBDIVISION_SCHEME_CATMULL_CLARK;
+    }
+    else if ((info.flags & QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT) != 0u)
+    {
+        scheme = QR_SUBDIVISION_SCHEME_LOOP;
+    }
+
+    uint32_t reqLevel = params.maxLevel;
+    if ((info.flags & QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT) != 0u)
+    {
+        reqLevel = std::min(reqLevel, 1u);
+    }
+    else if ((info.flags & QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT) != 0u)
+    {
+        reqLevel = std::min(reqLevel, 2u);
+    }
+
+    const uint32_t creaseQ10 = ResolveSubdEffectiveCreaseQ10(info.subdCreaseAngleDeg, params.creaseAngleDeg);
+    const float effPhong = (info.flags & QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT) != 0u
+                               ? std::clamp(info.subdPhongStrength, 0.0f, 1.0f)
+                               : std::clamp(params.phongStrength, 0.0f, 1.0f);
+    const uint32_t phongQ1000 = static_cast<uint32_t>(std::lround(effPhong * 1000.0f));
+    const uint32_t bakedNormals =
+        ((info.flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT) != 0u ||
+         (params.bakedNormalBasis != QR_FALSE))
+            ? 1u
+            : 0u;
+    const uint32_t genNormals =
+        ((info.flags & QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT) != 0u) ? 1u : 0u;
+
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&h](uint64_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(info.instancedMeshKey);
+    mix(scheme);
+    mix(reqLevel);
+    mix(creaseQ10);
+    mix(phongQ1000);
+    mix(bakedNormals | (genNormals << 1u));
+    return (h != 0ull) ? h : 1ull;
+}
+
 void TransformAabbForLod(const QrTransform &t,
                          const float localMin[3],
                          const float localMax[3],
@@ -5001,7 +5051,10 @@ bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &upload
 
     const QrSubdivisionParams subdSnapshot = GetSubdivisionParamsSnapshot();
     const bool wantsSubd = IsExplicitSubdRequested(uploadInfo, subdSnapshot);
+    const uint64_t effectiveMeshKey =
+        wantsSubd ? ComputeInstancedSubdMeshKey(uploadInfo, subdSnapshot) : uploadInfo.instancedMeshKey;
     QrGeometryUploadInfo hitInfo = uploadInfo;
+    hitInfo.instancedMeshKey = effectiveMeshKey;
     if (!spatialFrame.IsIdentity())
     {
         hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
@@ -5042,6 +5095,7 @@ bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &upload
     if (!cacheHit)
     {
         missInfo = !spatialFrame.IsIdentity() ? spatialFrame.Geometry(uploadInfo) : uploadInfo;
+        missInfo.instancedMeshKey = effectiveMeshKey;
         const bool didSubd = wantsSubd &&
                              PrepareCpuSubdividedGeometry(missInfo, subdMissInfo, subdMissVerts, subdMissIndices);
         if (!didSubd)

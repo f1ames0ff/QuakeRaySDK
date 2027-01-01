@@ -57,7 +57,7 @@ struct ShSubdBatchDesc
     uint32_t firstWorkgroup;
     uint32_t flags;
     float    phongStrength;
-    float    pad0;
+    uint32_t stencilWeightOffset;
 };
 static_assert(sizeof(ShSubdBatchDesc) == 32, "ShSubdBatchDesc layout mismatch");
 

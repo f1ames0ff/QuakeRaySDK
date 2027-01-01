@@ -110,10 +110,9 @@ uint64_t ComputeSubdTopologyHashRaw(const QrVertex *pVertices,
     }
     if (pVertices != nullptr && vertexCount > 0u)
     {
-        // Sample vertex UV seam topology bits deterministically to distinguish split-UV layouts
-        // sharing the same index count.
-        const uint32_t stride = std::max(1u, vertexCount / 64u);
-        for (uint32_t i = 0u; i < vertexCount; i += stride)
+        // Hash all vertex UV seam topology bits deterministically to distinguish split-UV layouts
+        // sharing the same index count while remaining animation-invariant.
+        for (uint32_t i = 0u; i < vertexCount; ++i)
         {
             uint64_t uvBits = 0ull;
             std::memcpy(&uvBits, pVertices[i].texCoord, sizeof(uvBits));

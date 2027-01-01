@@ -386,7 +386,7 @@ struct MeshData
     std::vector<uint32_t> indices;
 };
 
-MeshData MakeOctahedron(float radius, float deformZ)
+MeshData MakeOctahedron(float radius, float deformZ, float uvOffset = 0.0f)
 {
     MeshData m;
     auto push = [&](float x, float y, float z, float u, float v) -> uint32_t {
@@ -401,8 +401,8 @@ MeshData MakeOctahedron(float radius, float deformZ)
         q.normal[0] = nx;
         q.normal[1] = ny;
         q.normal[2] = nz;
-        q.texCoord[0] = u;
-        q.texCoord[1] = v;
+        q.texCoord[0] = u + uvOffset;
+        q.texCoord[1] = v + uvOffset;
         q.packedColor = 0xFFFFFFFFu;
         q.cluster = 1u;
         m.verts.push_back(q);
@@ -423,6 +423,85 @@ MeshData MakeOctahedron(float radius, float deformZ)
         m.indices.insert(m.indices.end(), { r[i], r[i + 1], n, r[i + 1], r[i], s });
     }
     return m;
+}
+
+MeshData MakeCylinderMesh(uint32_t segs, uint32_t rings, float radius, float halfLen, float uvOffset)
+{
+    MeshData m;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    m.verts.reserve(size_t(segs + 1u) * size_t(rings + 1u));
+    for (uint32_t r = 0u; r <= rings; ++r)
+    {
+        const float t = float(r) / float(rings);
+        const float z = -halfLen + 2.0f * halfLen * t;
+        for (uint32_t s = 0u; s <= segs; ++s)
+        {
+            const float u = float(s) / float(segs);
+            const float a = u * kTwoPi;
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            QrVertex q = {};
+            q.position[0] = radius * ca;
+            q.position[1] = radius * sa;
+            q.position[2] = z;
+            q.normal[0] = ca;
+            q.normal[1] = sa;
+            q.normal[2] = 0.0f;
+            q.texCoord[0] = u + uvOffset;
+            q.texCoord[1] = t + uvOffset;
+            q.packedColor = 0xFFFFFFFFu;
+            q.cluster = 1u;
+            m.verts.push_back(q);
+        }
+    }
+    const uint32_t stride = segs + 1u;
+    for (uint32_t r = 0u; r < rings; ++r)
+    {
+        for (uint32_t s = 0u; s < segs; ++s)
+        {
+            const uint32_t i0 = r * stride + s;
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + stride;
+            const uint32_t i3 = i2 + 1u;
+            m.indices.insert(m.indices.end(), { i0, i1, i3, i0, i3, i2 });
+        }
+    }
+    return m;
+}
+
+void ComputeMarginSpikeStats(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
+                             uint32_t width, uint32_t height, uint32_t rowPitch,
+                             float &outMeanDiff, float &outSpikeRatio)
+{
+    const uint32_t topRows = std::max(1u, (height * 16u) / 100u);
+    const uint32_t sideCols = std::max(1u, (width * 8u) / 100u);
+    double sum = 0.0;
+    uint64_t pixels = 0u;
+    uint64_t spikes = 0u;
+    for (uint32_t y = 0u; y < height; ++y)
+    {
+        const uint8_t *ra = a.data() + size_t(y) * rowPitch;
+        const uint8_t *rb = b.data() + size_t(y) * rowPitch;
+        for (uint32_t x = 0u; x < width; ++x)
+        {
+            if (y >= topRows && x >= sideCols && x < width - sideCols)
+            {
+                continue;
+            }
+            const float d0 = std::fabs(float(ra[x * 4u + 0u]) - float(rb[x * 4u + 0u]));
+            const float d1 = std::fabs(float(ra[x * 4u + 1u]) - float(rb[x * 4u + 1u]));
+            const float d2 = std::fabs(float(ra[x * 4u + 2u]) - float(rb[x * 4u + 2u]));
+            const float dMax = std::max({ d0, d1, d2 });
+            sum += double(d0 + d1 + d2) / 3.0;
+            if (dMax > 20.0f)
+            {
+                spikes++;
+            }
+            pixels++;
+        }
+    }
+    outMeanDiff = float(sum / double(std::max<uint64_t>(1u, pixels)));
+    outSpikeRatio = float(double(spikes) / double(std::max<uint64_t>(1u, pixels)));
 }
 
 float MeanAbsDiff(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
@@ -781,20 +860,19 @@ public:
         return Require(false, "Timed out waiting for frame readback");
     }
 
-    bool UploadOctahedron(uint64_t uid, uint32_t flags, float x, float y, float z,
-                          float deformZ, uint64_t instancedKey = 0ull)
+    bool UploadMesh(uint64_t uid, const MeshData &mesh, uint32_t flags,
+                    float x, float y, float z, uint64_t instancedKey = 0ull)
     {
-        const MeshData oct = MakeOctahedron(1.25f, deformZ);
         QrGeometryUploadInfo g = {};
         g.uniqueID = uid;
         g.flags = flags;
         g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
         g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
         g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-        g.vertexCount = uint32_t(oct.verts.size());
-        g.pVertices = oct.verts.data();
-        g.indexCount = uint32_t(oct.indices.size());
-        g.pIndices = oct.indices.data();
+        g.vertexCount = uint32_t(mesh.verts.size());
+        g.pVertices = mesh.verts.data();
+        g.indexCount = uint32_t(mesh.indices.size());
+        g.pIndices = mesh.indices.data();
         g.instancedMeshKey = instancedKey;
         g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
         g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
@@ -803,7 +881,168 @@ public:
         g.geomMaterial.layerMaterials[0] = m_checkerMat;
         g.defaultRoughness = 0.5f;
         g.transform = MakeTranslation(x, y, z);
-        return CheckQr(qrUploadGeometry(m_instance, &g), "qrUploadGeometry octahedron");
+        return CheckQr(qrUploadGeometry(m_instance, &g), "qrUploadGeometry mesh");
+    }
+
+    bool UploadOctahedron(uint64_t uid, uint32_t flags, float x, float y, float z,
+                          float deformZ, uint64_t instancedKey = 0ull,
+                          float radius = 1.25f, float uvOffset = 0.0f)
+    {
+        const MeshData oct = MakeOctahedron(radius, deformZ, uvOffset);
+        return UploadMesh(uid, oct, flags, x, y, z, instancedKey);
+    }
+
+    bool RunWeightOffsetAndArenaGrowthTest(double &simTime, const float eye[3])
+    {
+        const MeshData cylMed = MakeCylinderMesh(16u, 8u, 0.55f, 0.65f, 0.0f);
+        const MeshData cylBig = MakeCylinderMesh(32u, 12u, 0.55f, 0.65f, 0.1f);
+        std::vector<uint8_t> imgRefOct;
+        std::vector<uint8_t> imgWarm;
+        std::vector<uint8_t> imgOffsetOct;
+
+        if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 0.0f, 0.0f) ||
+            !CaptureScenario(simTime, eye, true,
+                             [&]() {
+                                 return UploadOctahedron(401ull,
+                                                         QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                             QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                         0.0f, 0.0f, 0.0f, 1.0f);
+                             },
+                             imgRefOct) ||
+            // Push multiple distinct stencil tables past 64 KB arena capacity to force growth + copyBuffer.
+            !CaptureScenario(simTime, eye, true,
+                             [&]() {
+                                 return UploadMesh(402ull, cylMed,
+                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                   -1.0f, 0.0f, 0.0f) &&
+                                        UploadMesh(403ull, cylMed,
+                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT,
+                                                   1.0f, 0.0f, 0.0f) &&
+                                        UploadMesh(404ull, cylBig,
+                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                   0.0f, 0.8f, 0.0f);
+                             },
+                             imgWarm) ||
+            // Same 3D octahedron with shifted UVs -> new tableId with stencilWeightOffset > 0.
+            !CaptureScenario(simTime, eye, true,
+                             [&]() {
+                                 return UploadOctahedron(405ull,
+                                                         QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                             QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                         0.0f, 0.0f, 0.0f, 1.0f, 0ull, 1.25f, 0.17f);
+                             },
+                             imgOffsetOct))
+        {
+            return false;
+        }
+
+        const float diffOffsetOct = MeanAbsDiff(imgRefOct, imgOffsetOct, m_rbWidth, m_rbHeight, m_rbRowPitch);
+        std::printf("SubdGPU weightOffset+growth diffOffsetOct=%.3f\n", diffOffsetOct);
+        return Require(diffOffsetOct < 2.0f,
+                       "Shifted-UV octahedron with non-zero weightOffset after arena growth must match ref");
+    }
+
+    bool CheckMultiSectionVariant(double &simTime, const float eye[3], bool greyMode,
+                                  const MeshData &cyl, const std::vector<uint8_t> &baseImg,
+                                  float baseLuma, uint32_t subdFlags, const char *label)
+    {
+        std::vector<uint8_t> img;
+        const bool ok = CaptureScenario(
+            simTime, eye, greyMode,
+            [&]() {
+                return UploadNonSubdBox(500ull, 0.0f, 0.0f, -0.35f) &&
+                       UploadMesh(501ull, cyl, subdFlags, -1.05f, 0.0f, -0.15f) &&
+                       UploadOctahedron(502ull, subdFlags, 1.05f, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f);
+            },
+            img);
+        if (!ok)
+        {
+            return false;
+        }
+        float marginMean = 0.0f;
+        float marginSpikes = 0.0f;
+        ComputeMarginSpikeStats(baseImg, img, m_rbWidth, m_rbHeight, m_rbRowPitch,
+                                marginMean, marginSpikes);
+        const float interiorDiff = MeanAbsDiff(baseImg, img, m_rbWidth, m_rbHeight, m_rbRowPitch);
+        const float luma = MeanLuma(img, m_rbWidth, m_rbHeight, m_rbRowPitch);
+        std::printf("SubdGPU multi[%s] grey=%d diff=%.3f marginMean=%.3f spikeRatio=%.5f luma=%.2f\n",
+                    label, greyMode ? 1 : 0, interiorDiff, marginMean, marginSpikes, luma);
+        return Require(marginMean < 2.0f && marginSpikes < 0.005f, "Background margin must have no spikes") &&
+               Require(interiorDiff > 0.2f, "Multi-section subdivision must visibly affect scene") &&
+               Require(luma >= baseLuma * 0.6f && luma <= baseLuma * 1.5f,
+                       "Multi-section luma must remain consistent");
+    }
+
+    bool RunMultiSectionAntiSpikeAndInstancedTest(double &simTime)
+    {
+        const float eye[3] = { 0.0f, -5.0f, 0.4f };
+        const MeshData cyl = MakeCylinderMesh(12u, 6u, 0.45f, 0.45f, 0.05f);
+        if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 0.0f, 0.0f))
+        {
+            return false;
+        }
+        const struct Variant { uint32_t flags; const char *name; } variants[4] = {
+            { QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT |
+                  QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT, "LoopL1" },
+            { QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT |
+                  QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT, "LoopL2" },
+            { QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
+                  QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT, "CCL1" },
+            { QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
+                  QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT, "CCL2" },
+        };
+        for (bool greyMode : { false, true })
+        {
+            std::vector<uint8_t> baseImg;
+            if (!CaptureScenario(simTime, eye, greyMode,
+                                 [&]() {
+                                     return UploadNonSubdBox(500ull, 0.0f, 0.0f, -0.35f) &&
+                                            UploadMesh(501ull, cyl, 0u, -1.05f, 0.0f, -0.15f) &&
+                                            UploadOctahedron(502ull, 0u, 1.05f, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f);
+                                 },
+                                 baseImg))
+            {
+                return false;
+            }
+            const float baseLuma = MeanLuma(baseImg, m_rbWidth, m_rbHeight, m_rbRowPitch);
+            for (const Variant &v : variants)
+            {
+                if (!CheckMultiSectionVariant(simTime, eye, greyMode, cyl, baseImg, baseLuma, v.flags, v.name))
+                {
+                    return false;
+                }
+            }
+        }
+
+        // Moving multi-section frames + instanced mesh key variant toggle (OFF -> Loop L2 -> CC L2).
+        const uint64_t sharedKey = 0xDEADBEEF1234ull;
+        const uint32_t toggleFlags[3] = {
+            0u,
+            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT |
+                QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT | QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
+            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
+                QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT | QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
+        };
+        for (int f = 0; f < 4; ++f)
+        {
+            simTime += 1.0 / 60.0;
+            const float moveEye[3] = { 0.15f * float(f) - 0.2f, -5.0f + 0.1f * float(f), 0.4f };
+            const float dx = 0.08f * float(f);
+            const uint32_t mFlags = (f % 2 == 0) ? variants[1].flags : variants[3].flags;
+            if (!StepFrame(simTime, moveEye, (f == 2), [&]() {
+                    return UploadNonSubdBox(500ull, dx, 0.0f, -0.35f) &&
+                           UploadMesh(501ull, cyl, mFlags, -1.05f + dx, 0.0f, -0.15f) &&
+                           UploadOctahedron(502ull, mFlags, 1.05f + dx, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f) &&
+                           UploadOctahedron(503ull, toggleFlags[f % 3], 0.0f, 1.2f, -0.15f, 1.0f, sharedKey, 0.35f);
+                }))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool UploadNonSubdBox(uint64_t uid, float x, float y, float z)
@@ -994,6 +1233,12 @@ public:
             {
                 return false;
             }
+        }
+
+        if (!RunWeightOffsetAndArenaGrowthTest(simTime, eye) ||
+            !RunMultiSectionAntiSpikeAndInstancedTest(simTime))
+        {
+            return false;
         }
 
         return Require(g_validationErrors.load(std::memory_order_relaxed) == 0u,

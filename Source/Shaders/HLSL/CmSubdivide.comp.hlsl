@@ -48,7 +48,7 @@ struct ShSubdBatchDesc
     uint  firstWorkgroup;
     uint  flags;
     float phongStrength;
-    float pad0;
+    uint  stencilWeightOffset;
 };
 
 struct ShSubdPushConstants
@@ -159,7 +159,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     }
 
     const ShSubdOutputVertexDesc desc = g_stencilOutVerts[batch.stencilVertOffset + localVert];
-    const uint posOffset = desc.posWeightOffset;
+    const uint posOffset = batch.stencilWeightOffset + desc.posWeightOffset;
+    const uint normOffset = batch.stencilWeightOffset + desc.normWeightOffset;
     const uint posCount = desc.posCountNormCountPhong & 0xFFFFu;
     const uint normCount = (desc.posCountNormCountPhong >> 16u) & 0xFFu;
     const float phongMask = float((desc.posCountNormCountPhong >> 24u) & 0xFFu) / 255.0;
@@ -182,7 +183,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         [loop]
         for (uint k = 0u; k < normCount; k++)
         {
-            const ShSubdWeightEntry w = g_stencilWeights[desc.normWeightOffset + k];
+            const ShSubdWeightEntry w = g_stencilWeights[normOffset + k];
             const ShVertex src = g_coarseVertices[batch.srcBaseVertex + w.baseVertex];
             nAcc += unpackOctNormalSnorm16(src.packedNormal) * w.weight;
         }
@@ -193,7 +194,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float effPhong = clamp(batch.phongStrength, 0.0, 1.0) * phongMask;
     if (effPhong > 1e-4)
     {
-        const uint phongOffset = (normCount > 0u) ? desc.normWeightOffset : posOffset;
+        const uint phongOffset = (normCount > 0u) ? normOffset : posOffset;
         const uint phongCount = (normCount > 0u) ? normCount : posCount;
         float proj = 0.0;
         float maxDistSq = 0.0;

@@ -618,6 +618,171 @@ bool TestPoseInvariantJointTwoSidedAndCache()
     return true;
 }
 
+bool CheckEvalInBounds(const TestMesh &mesh,
+                       const qray::SubdStencilTable &table,
+                       const std::vector<QrVertex> &out,
+                       float phongStrength,
+                       const char *label)
+{
+    for (const qray::ShSubdWeightEntry &w : table.weights)
+    {
+        if (!Check(w.baseVertex < table.coarseVertexCount, label))
+        {
+            return false;
+        }
+    }
+    float lo[3] = { mesh.verts[0].position[0], mesh.verts[0].position[1], mesh.verts[0].position[2] };
+    float hi[3] = { lo[0], lo[1], lo[2] };
+    for (const QrVertex &v : mesh.verts)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            lo[a] = std::min(lo[a], v.position[a]);
+            hi[a] = std::max(hi[a], v.position[a]);
+        }
+    }
+    const float pad = 0.35f * phongStrength * table.maxEdgeLength + 1e-3f;
+    for (const QrVertex &v : out)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            if (!Check(std::isfinite(v.position[a]) && std::isfinite(v.normal[a]) &&
+                           v.position[a] >= lo[a] - pad && v.position[a] <= hi[a] + pad,
+                       label))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+TestMesh MakeOpenCylinderIsland(float centerX, int segs, int rings)
+{
+    TestMesh m;
+    for (int r = 0; r <= rings; ++r)
+    {
+        const float z = -0.5f + float(r) / float(rings);
+        for (int s = 0; s <= segs; ++s)
+        {
+            const float a = (float(s) / float(segs)) * 2.0f * kPi;
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            m.verts.push_back(MakeVert(centerX + 0.5f * ca, 0.5f * sa, z,
+                                       ca, sa, 0.0f,
+                                       float(s) / float(segs), float(r) / float(rings)));
+        }
+    }
+    const uint32_t stride = uint32_t(segs + 1);
+    for (int r = 0; r < rings; ++r)
+    {
+        for (int s = 0; s < segs; ++s)
+        {
+            const uint32_t i0 = uint32_t(r) * stride + uint32_t(s);
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + stride;
+            const uint32_t i3 = i2 + 1u;
+            m.indices.insert(m.indices.end(), { i0, i1, i3, i0, i3, i2 });
+        }
+    }
+    return m;
+}
+
+void AppendMesh(TestMesh &dst, const TestMesh &src)
+{
+    const uint32_t base = uint32_t(dst.verts.size());
+    dst.verts.insert(dst.verts.end(), src.verts.begin(), src.verts.end());
+    for (uint32_t idx : src.indices)
+    {
+        dst.indices.push_back(base + idx);
+    }
+}
+
+bool TestDegenerateNonManifoldMultiIslandAndHash()
+{
+    // Mesh with a degenerate triangle (two distinct verts at identical coords) and a non-manifold edge (3 tris).
+    TestMesh bad;
+    bad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    bad.verts.push_back(MakeVert(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f));
+    bad.verts.push_back(MakeVert(0.0f, 1.0f, 0.2f, 0.0f, 0.2f, 0.98f, 0.0f, 1.0f));
+    bad.verts.push_back(MakeVert(0.0f, -1.0f, 0.2f, 0.0f, -0.2f, 0.98f, 0.5f, 0.0f));
+    bad.verts.push_back(MakeVert(0.5f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f));
+    bad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 0.25f)); // duplicate coord
+    bad.indices = { 0, 1, 2, 1, 0, 3, 0, 1, 4, 0, 5, 2 };
+
+    const float phong = 0.35f;
+    for (QrSubdivisionScheme scheme : { QR_SUBDIVISION_SCHEME_LOOP, QR_SUBDIVISION_SCHEME_CATMULL_CLARK })
+    {
+        for (uint32_t level : { 1u, 2u })
+        {
+            const qray::SubdBuildConfig cfg{ scheme, level, 45.0f, true };
+            const qray::SubdStencilTable tbl = qray::BuildSubdivisionStencilTable(
+                bad.verts.data(), uint32_t(bad.verts.size()),
+                bad.indices.data(), uint32_t(bad.indices.size()), cfg);
+            if (!Check(!tbl.isPassThrough, "Degenerate/non-manifold mesh must still subdivide"))
+            {
+                return false;
+            }
+            std::vector<QrVertex> out;
+            qray::EvaluateSubdivisionCpu(bad.verts.data(), uint32_t(bad.verts.size()), tbl,
+                                         { phong, false }, out);
+            if (!CheckEvalInBounds(bad, tbl, out, phong,
+                                   "Degenerate/non-manifold output must be finite and within padded AABB"))
+            {
+                return false;
+            }
+        }
+    }
+
+    // Two disconnected open-boundary cylinders (left [-2.5,-1.5], right [1.5,2.5]).
+    TestMesh twoIslands;
+    AppendMesh(twoIslands, MakeOpenCylinderIsland(-2.0f, 8, 2));
+    AppendMesh(twoIslands, MakeOpenCylinderIsland(2.0f, 8, 2));
+    for (QrSubdivisionScheme scheme : { QR_SUBDIVISION_SCHEME_LOOP, QR_SUBDIVISION_SCHEME_CATMULL_CLARK })
+    {
+        const qray::SubdBuildConfig cfg{ scheme, 2u, 45.0f, true };
+        const qray::SubdStencilTable tbl = qray::BuildSubdivisionStencilTable(
+            twoIslands.verts.data(), uint32_t(twoIslands.verts.size()),
+            twoIslands.indices.data(), uint32_t(twoIslands.indices.size()), cfg);
+        if (!Check(!tbl.isPassThrough, "Two-island cylinder mesh must subdivide"))
+        {
+            return false;
+        }
+        std::vector<QrVertex> out;
+        qray::EvaluateSubdivisionCpu(twoIslands.verts.data(), uint32_t(twoIslands.verts.size()), tbl,
+                                     { phong, false }, out);
+        const float pad = 0.35f * phong * tbl.maxEdgeLength + 1e-3f;
+        for (const QrVertex &v : out)
+        {
+            const bool inLeft = (v.position[0] >= -2.5f - pad && v.position[0] <= -1.5f + pad);
+            const bool inRight = (v.position[0] >= 1.5f - pad && v.position[0] <= 2.5f + pad);
+            if (!Check(std::isfinite(v.position[0]) && (inLeft || inRight),
+                       "Disconnected island vertex must never jump across islands"))
+            {
+                return false;
+            }
+        }
+    }
+
+    // Topology hash must detect UV changes at arbitrary non-strided indices (e.g. index 17 of 200).
+    std::vector<QrVertex> uvA(200u);
+    std::vector<uint32_t> idx(198u);
+    for (uint32_t i = 0u; i < 200u; ++i)
+    {
+        uvA[i].texCoord[0] = float(i) * 0.01f;
+        uvA[i].texCoord[1] = float(i) * 0.02f;
+    }
+    for (uint32_t i = 0u; i < 198u; ++i)
+    {
+        idx[i] = i;
+    }
+    std::vector<QrVertex> uvB = uvA;
+    uvB[17].texCoord[0] += 0.5f;
+    const uint64_t hA = qray::ComputeSubdTopologyHashRaw(uvA.data(), 200u, idx.data(), 198u, 0ull);
+    const uint64_t hB = qray::ComputeSubdTopologyHashRaw(uvB.data(), 200u, idx.data(), 198u, 0ull);
+    return Check(hA != hB, "Topology hash must distinguish UV difference at index 17 of 200");
+}
+
 } // namespace
 
 int main()
@@ -625,7 +790,8 @@ int main()
     if (!TestUvSeamWatertightAndShEval() ||
         !TestMultiMaterialOpenBoundary() ||
         !TestHardEdgesAndFlatPassThrough() ||
-        !TestPoseInvariantJointTwoSidedAndCache())
+        !TestPoseInvariantJointTwoSidedAndCache() ||
+        !TestDegenerateNonManifoldMultiIslandAndHash())
     {
         return 1;
     }

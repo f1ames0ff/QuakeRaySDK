@@ -328,10 +328,13 @@ std::vector<uint32_t> BuildPositionGroups(const QrVertex *pVerts, uint32_t vertC
     std::vector<uint32_t> groups(vertCount, 0u);
     for (uint32_t i = 0u; i < vertCount; ++i)
     {
+        const float px = pVerts[i].position[0];
+        const float py = pVerts[i].position[1];
+        const float pz = pVerts[i].position[2];
         const QuantPosKey key{
-            static_cast<int64_t>(std::llround(double(pVerts[i].position[0]) * kPosWeldScale)),
-            static_cast<int64_t>(std::llround(double(pVerts[i].position[1]) * kPosWeldScale)),
-            static_cast<int64_t>(std::llround(double(pVerts[i].position[2]) * kPosWeldScale)),
+            static_cast<int64_t>(std::llround((std::isfinite(px) ? double(px) : 0.0) * kPosWeldScale)),
+            static_cast<int64_t>(std::llround((std::isfinite(py) ? double(py) : 0.0) * kPosWeldScale)),
+            static_cast<int64_t>(std::llround((std::isfinite(pz) ? double(pz) : 0.0) * kPosWeldScale)),
         };
         const auto [it, inserted] = map.emplace(key, static_cast<uint32_t>(map.size()));
         (void)inserted;
@@ -675,9 +678,18 @@ EdgeTopologyMap BuildEdgeTopology(const std::vector<PolyFace> &faces,
                 TopoEdgeInfo info;
                 info.nodeA = key.a;
                 info.nodeB = key.b;
-                map.edges.push_back(info);
-                map.vertexEdges[key.a].push_back(it->second);
-                map.vertexEdges[key.b].push_back(it->second);
+                if (key.a == key.b)
+                {
+                    info.isBoundary = true;
+                    info.isCrease = true;
+                    map.edges.push_back(info);
+                }
+                else
+                {
+                    map.edges.push_back(info);
+                    map.vertexEdges[key.a].push_back(it->second);
+                    map.vertexEdges[key.b].push_back(it->second);
+                }
             }
             TopoEdgeInfo &edge = map.edges[it->second];
             if (edge.faceCount < 2u)
@@ -764,6 +776,10 @@ Stencil ComputeLoopVertexRule(uint32_t node,
     {
         const TopoEdgeInfo &e = topo.edges[eIdx];
         const uint32_t nbr = OtherEdgeNode(e, node);
+        if (nbr == node)
+        {
+            continue;
+        }
         allNbrs.push_back(nbr);
         if (e.isBoundary)
         {
@@ -825,6 +841,10 @@ Stencil ComputeCatmullVertexRule(uint32_t node,
     {
         const TopoEdgeInfo &e = topo.edges[eIdx];
         const uint32_t nbr = OtherEdgeNode(e, node);
+        if (nbr == node)
+        {
+            continue;
+        }
         allNbrs.push_back(nbr);
         if (e.isBoundary)
         {
@@ -1407,11 +1427,20 @@ void FinalizeStencilTable(const CoarseBuildData &data,
         }
         const Stencil &ps = state.posStencils[fc.posNode];
         const Stencil &ns = state.normStencils[fc.normNode];
+        Stencil fallbackPos;
+        const Stencil &effPs = [&]() -> const Stencil & {
+            if (!ps.empty())
+            {
+                return ps;
+            }
+            fallbackPos.push_back({ data.indices[fc.prov.triIndex * 3u], 1.0f });
+            return fallbackPos;
+        }();
         if (posOffsets[fc.posNode] == UINT32_MAX)
         {
-            posOffsets[fc.posNode] = AppendWeights(outTable.weights, ps);
+            posOffsets[fc.posNode] = AppendWeights(outTable.weights, effPs);
         }
-        const bool reusePos = StencilsEqual(ps, ns) || ns.size() > 255u;
+        const bool reusePos = ns.empty() || StencilsEqual(effPs, ns) || ns.size() > 255u;
         uint32_t normOffset = posOffsets[fc.posNode];
         uint32_t normCount = 0u;
         if (!reusePos)
@@ -1425,13 +1454,13 @@ void FinalizeStencilTable(const CoarseBuildData &data,
         }
 
         const uint8_t effPhongMask =
-            (posMultiNorm[fc.posNode] == 0u && (!reusePos || StencilsEqual(ps, ns)))
+            (posMultiNorm[fc.posNode] == 0u && (!reusePos || StencilsEqual(effPs, ns)))
                 ? state.posPhongMask[fc.posNode]
                 : 0u;
         ShSubdOutputVertexDesc desc = {};
         desc.posWeightOffset = posOffsets[fc.posNode];
         desc.posCountNormCountPhong = PackSubdCountsAndPhong(
-            static_cast<uint32_t>(ps.size()), normCount, effPhongMask);
+            static_cast<uint32_t>(effPs.size()), normCount, effPhongMask);
         desc.normWeightOffset = normOffset;
         desc.packedBary = packedBary;
         desc.corner0 = data.indices[fc.prov.triIndex * 3u + 0u];

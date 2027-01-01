@@ -44,7 +44,7 @@
 [4] offset 16 uint32
 [5] offset 20 uint32
 [6] offset 24 float32
-[7] offset 28 float32
+[7] offset 28 uint32
 === block set 0 binding 4
 
 [0] offset 0 array[](uint32) stride 4
