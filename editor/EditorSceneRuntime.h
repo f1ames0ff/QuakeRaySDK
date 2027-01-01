@@ -76,6 +76,37 @@ struct EditorDecorationBuildContext
     EditorRuntimeLogFn log;
 };
 
+struct EditorLevelEntityPreviewOptions
+{
+    uint32_t categoryMask = 0xFFFFFFFFu;
+    bool animate = true;
+    uint32_t maxGeometries = 512u;
+    int32_t maxDtalLights = 64;
+    const uint8_t *palette768 = nullptr;
+    const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
+    const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    std::vector<EditorEmissiveLight> *outDynamicDtalLights = nullptr;
+    EditorRuntimeLogFn log;
+};
+
+struct EditorLevelEntityPickHit
+{
+    bool hit = false;
+    int32_t entityIndex = -1;
+    int32_t partIndex = -1;
+    int32_t sectionIndex = -1;
+    float distance = 0.0f;
+    std::string materialName;
+    std::string linkedLightEntityName;
+};
+
+bool ComputeEditorJointDeltaTransform(
+    const std::vector<EditorPreviewModelJointPose> &baseJoints,
+    const std::vector<EditorPreviewModelJointPose> &animJoints,
+    std::string_view jointName,
+    const float rootOrigin[3], const float rootRotation[3][3],
+    float ioOrigin[3], float ioRotation[3][3]);
+
 struct EditorResolvedMediumVolume
 {
     std::string materialName;
@@ -222,7 +253,8 @@ public:
     static QrResult UploadSingleLight(QrInstance instance, const EditorLight &light,
                                       uint64_t uniqueID, float styleScale = 1.0f);
     QrResult UploadLights(QrInstance instance, double timeSeconds, bool animateLightStyles,
-                          const EditorRuntimeLogFn &log = {}) const;
+                          const EditorRuntimeLogFn &log = {},
+                          bool skipDynamicEntityLights = false) const;
     QrResult UploadEmissiveLights(
         QrInstance instance, float timeSeconds,
         const std::vector<EditorEmissiveLight> *extraDynamicLights = nullptr,
@@ -297,6 +329,14 @@ public:
                                   QrMaterial fallbackMaterial,
                                   const EditorRuntimeLogFn &log = {},
                                   const uint8_t *palette768 = nullptr);
+    uint32_t UploadPreviewLevelEntities(
+        QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
+        float timeSeconds, QrMaterial fallbackMaterial,
+        const EditorLevelEntityPreviewOptions &options);
+    EditorLevelEntityPickHit PickPreviewLevelEntity(
+        const float origin[3], const float direction[3], const EditorAssetSource &assets,
+        uint32_t categoryMask, float timeSeconds, bool animate,
+        const uint8_t *palette768 = nullptr);
 
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
@@ -525,6 +565,38 @@ private:
         }
     };
 
+    struct LevelEntityUploadState;
+    struct LevelEntityPartTransform;
+    struct LevelEntityPickState;
+    void UploadLevelEntityPart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx);
+    void UploadLevelEntitySection(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                  size_t secIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntityTracedSection(LevelEntityUploadState &state, size_t entIdx,
+                                        size_t partIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntitySectionOverlay(LevelEntityUploadState &state,
+                                         const EditorPreviewModel &model, bool promoteToTraced);
+    void UploadLevelEntitySimplePart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                     const LevelEntityPartTransform &xf);
+    void TryBuildLevelEntitySectionDtal(LevelEntityUploadState &state,
+                                        const LevelEntityPartTransform &xf,
+                                        bool forceEnvBase, EditorSurfaceKind kind,
+                                        bool hasAuthoredNormals);
+    struct RootJointLookup
+    {
+        const EditorLevelEntity *ent = nullptr;
+        const EditorAssetSource *assets = nullptr;
+        float timeSeconds = 0.0f;
+        bool animate = false;
+        const uint8_t *palette768 = nullptr;
+    };
+    void ResolveLevelEntityRootJoints(const RootJointLookup &lookup,
+                                      const std::vector<EditorPreviewModelJointPose> *&outBase,
+                                      const std::vector<EditorPreviewModelJointPose> *&outAnim);
+    void PickLevelEntityPart(LevelEntityPickState &state, size_t entIdx, size_t partIdx);
+    void PickLevelEntitySections(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                 const LevelEntityPartTransform &xf);
+    void PickLevelEntitySimpleMesh(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                   const LevelEntityPartTransform &xf);
     void ClearDynamicMaterialCache();
     void InvalidatePreparedEmissiveCache();
     void ClearPreparedEmissiveCache();
@@ -543,6 +615,7 @@ private:
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
     std::vector<DynamicDecorationPreparedSlot> m_dynDecorationSlots;
+    std::unordered_set<std::string> m_registeredLevelEntityModels;
     mutable std::vector<QrDistortionPrimitive> m_cachedHeatHazePrimitives;
     mutable std::vector<QrDistortionPrimitive> m_distortionScratch;
     mutable const EditorSurface *m_heatHazeCachedSurfacesData = nullptr;

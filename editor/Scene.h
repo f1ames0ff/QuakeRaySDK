@@ -476,12 +476,63 @@ struct EditorLight
     int32_t style = 0;
     bool hasStyle = true;
     std::string className;
+    std::string entityName;
+    bool dynamicEntity = false;
     uint64_t emitterUniqueID = 0;
     float modelSizeMeters = 0.0f;
     bool groupEdit = true;
     bool enabled = true;
 
     bool operator==(const EditorLight &) const = default;
+};
+
+enum class EditorEntityCategory : uint8_t
+{
+    LightFixture = 0,
+    Environment = 1,
+    MoveableProp = 2,
+    ItemWeapon = 3,
+    CharacterMonster = 4,
+    Count = 5,
+};
+
+const char *EditorEntityCategoryLabel(EditorEntityCategory category);
+
+struct EditorLevelEntityPart
+{
+    std::string name;
+    std::string modelPath;
+    std::string skinName;
+    std::string animName;
+    std::string bindJoint;
+    std::string linkedLightEntityName;
+    float origin[3] = {};
+    float rotation[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+    float scale = 1.0f;
+    bool hasAuthoredNormals = true;
+    bool hidden = false;
+    std::vector<std::string> materials;
+};
+
+struct EditorLevelEntity
+{
+    std::string name;
+    std::string className;
+    EditorEntityCategory category = EditorEntityCategory::Environment;
+    bool isDynamic = false;
+    bool bakedIntoWorld = false;
+    float origin[3] = {};
+    float rotation[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+    std::string linkedLightEntityName;
+    std::vector<EditorLevelEntityPart> parts;
 };
 
 // An alias (.mdl) entity instance placed in the scene, carrying its skin frame name,
@@ -650,6 +701,7 @@ struct EditorScene
     bool bspLightsExtracted = false;
     bool bspLightsMultiplayer = false;
     std::vector<EditorAliasInstance> aliasInstances;
+    std::vector<EditorLevelEntity> levelEntities;
     std::vector<EditorSpriteMarker> spriteMarkers;
     std::vector<EditorCollisionCollider> collisionColliders;
     bool hostOwnsMapPropColliders = false;
@@ -756,6 +808,17 @@ struct EditorPreviewModelSkinPreset
     std::unordered_map<std::string, std::string> surfaceMaterials;
 };
 
+struct EditorPreviewModelJointPose
+{
+    std::string name;
+    float origin[3] = {};
+    float rotation[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+};
+
 struct EditorPreviewModelGroupPose
 {
     std::string name;
@@ -763,6 +826,7 @@ struct EditorPreviewModelGroupPose
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<EditorPreviewModelSection> sections;
+    std::vector<EditorPreviewModelJointPose> joints;
     float center[3] = {};
     float radius = 16.0f;
 };
@@ -774,6 +838,7 @@ struct EditorPreviewModelFrame
     std::vector<uint32_t> indices;
     std::vector<EditorPreviewModelSection> sections;
     std::vector<EditorPreviewModelGroupPose> groupPoses;
+    std::vector<EditorPreviewModelJointPose> joints;
     float center[3] = {};
     float radius = 16.0f;
 };
