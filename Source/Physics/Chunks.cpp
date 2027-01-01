@@ -370,20 +370,34 @@ void UpdateChunkTransformFromJolt (ChunkSlot &slot, const JPH::BodyInterface &bi
 	slot.render_transform.matrix[2][3] = slot.curr_pos_qu[2];
 }
 
-JPH::BodyID CreateChunkBody (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
-                             const JPH::Quat &rot, float mass_kg, bool is_weapon_prop, bool is_heavy_remnant)
+struct ChunkBodyOpts
+{
+	float            mass_kg = 5.0f;
+	bool             is_weapon_prop = false;
+	bool             is_heavy_remnant = false;
+	JPH::EActivation activation = JPH::EActivation::Activate;
+};
+
+JPH::BodyID CreateChunkBodyEx (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
+                               const JPH::Quat &rot, const ChunkBodyOpts &opts)
 {
 	JPH::BodyCreationSettings bcs (shape, pos_m, rot, JPH::EMotionType::Dynamic, Layers::CHUNKS);
 	bcs.mMotionQuality = JPH::EMotionQuality::LinearCast;
-	bcs.mFriction = is_weapon_prop ? 0.80f : (is_heavy_remnant ? 0.85f : 0.65f);
-	bcs.mRestitution = is_weapon_prop ? 0.05f : (is_heavy_remnant ? 0.04f : 0.22f);
-	bcs.mLinearDamping = is_heavy_remnant ? 0.45f : 0.25f;
-	bcs.mAngularDamping = is_weapon_prop ? 2.0f : (is_heavy_remnant ? 1.40f : 0.35f);
+	bcs.mFriction = opts.is_weapon_prop ? 0.80f : (opts.is_heavy_remnant ? 0.85f : 0.65f);
+	bcs.mRestitution = opts.is_weapon_prop ? 0.05f : (opts.is_heavy_remnant ? 0.04f : 0.22f);
+	bcs.mLinearDamping = opts.is_heavy_remnant ? 0.45f : 0.25f;
+	bcs.mAngularDamping = opts.is_weapon_prop ? 2.0f : (opts.is_heavy_remnant ? 1.40f : 0.35f);
 	bcs.mAllowSleeping = true;
 	bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
 	bcs.mMassPropertiesOverride.mMass =
-	    is_heavy_remnant ? std::clamp (mass_kg, 10.0f, 55.0f) : std::clamp (mass_kg, 1.2f, 35.0f);
-	return bi.CreateAndAddBody (bcs, JPH::EActivation::Activate);
+	    opts.is_heavy_remnant ? std::clamp (opts.mass_kg, 10.0f, 55.0f) : std::clamp (opts.mass_kg, 1.2f, 35.0f);
+	return bi.CreateAndAddBody (bcs, opts.activation);
+}
+
+JPH::BodyID CreateChunkBody (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
+                             const JPH::Quat &rot, float mass_kg, bool is_weapon_prop, bool is_heavy_remnant)
+{
+	return CreateChunkBodyEx (bi, shape, pos_m, rot, {mass_kg, is_weapon_prop, is_heavy_remnant, JPH::EActivation::Activate});
 }
 
 bool ChunkProbeTouchesMover (const JPH::AABox &probe)
@@ -1482,6 +1496,301 @@ int SpawnPresetOrRigChunks (const DismemberSpawnPrep &prep, const qr_ragdoll_spa
 	}
 	(void)prep;
 	return 0;
+}
+
+static bool IsFiniteChunkVec3 (const float v[3])
+{
+	return std::isfinite (v[0]) && std::isfinite (v[1]) && std::isfinite (v[2]);
+}
+
+static JPH::Quat SanitizeChunkQuat (const float q[4])
+{
+	if (!std::isfinite (q[0]) || !std::isfinite (q[1]) || !std::isfinite (q[2]) || !std::isfinite (q[3]))
+		return JPH::Quat::sIdentity ();
+	const JPH::Quat out (q[0], q[1], q[2], q[3]);
+	return (out.LengthSq () > 1e-8f) ? out.Normalized () : JPH::Quat::sIdentity ();
+}
+
+static void BuildTransformFromPosRotQu (const JPH::RVec3 &pos_m, const JPH::Quat &rot, float out_pos_qu[3],
+                                        QrTransform &out_xf)
+{
+	const JPH::Mat44 m = JPH::Mat44::sRotation (rot);
+	for (int c = 0; c < 3; c++)
+	{
+		const JPH::Vec4 col = m.GetColumn4 (c);
+		out_xf.matrix[0][c] = col.GetX ();
+		out_xf.matrix[1][c] = col.GetY ();
+		out_xf.matrix[2][c] = col.GetZ ();
+	}
+	out_pos_qu[0] = static_cast<float> (pos_m.GetX ()) * UnitsPerMeter ();
+	out_pos_qu[1] = static_cast<float> (pos_m.GetY ()) * UnitsPerMeter ();
+	out_pos_qu[2] = static_cast<float> (pos_m.GetZ ()) * UnitsPerMeter ();
+	out_xf.matrix[0][3] = out_pos_qu[0];
+	out_xf.matrix[1][3] = out_pos_qu[1];
+	out_xf.matrix[2][3] = out_pos_qu[2];
+}
+
+static void AccumulateHullBounds (const std::vector<QrVertex> &verts, float min_p[3], float max_p[3], size_t &total_v)
+{
+	for (const QrVertex &qv : verts)
+	{
+		if (!IsFiniteChunkVec3 (qv.position))
+			continue;
+		for (int a = 0; a < 3; a++)
+		{
+			min_p[a] = std::min (min_p[a], qv.position[a]);
+			max_p[a] = std::max (max_p[a], qv.position[a]);
+		}
+		total_v++;
+	}
+}
+
+static void SampleHullPoints (const std::vector<QrVertex> &verts, size_t step, std::vector<JPH::Vec3> &out_hull_m,
+                              size_t &cursor)
+{
+	for (const QrVertex &qv : verts)
+	{
+		if (!IsFiniteChunkVec3 (qv.position))
+			continue;
+		if ((cursor % step) == 0u && out_hull_m.size () < QR_CUT_MAX_HULL_POINTS)
+		{
+			out_hull_m.emplace_back (qv.position[0] * MetersPerUnit (),
+			                         qv.position[1] * MetersPerUnit (),
+			                         qv.position[2] * MetersPerUnit ());
+		}
+		cursor++;
+	}
+}
+
+static void BuildChunkHullFromVerts (const std::vector<std::vector<QrVertex>> &surf_verts,
+                                     const std::vector<QrVertex> &cap_verts,
+                                     std::vector<JPH::Vec3> &out_hull_m, float out_he_qu[3])
+{
+	float  min_p[3] {1e30f, 1e30f, 1e30f};
+	float  max_p[3] {-1e30f, -1e30f, -1e30f};
+	size_t total_v = 0u;
+	for (const auto &sv : surf_verts)
+		AccumulateHullBounds (sv, min_p, max_p, total_v);
+	AccumulateHullBounds (cap_verts, min_p, max_p, total_v);
+
+	out_hull_m.clear ();
+	if (total_v == 0u)
+	{
+		out_he_qu[0] = out_he_qu[1] = out_he_qu[2] = 2.0f;
+		return;
+	}
+	for (int a = 0; a < 3; a++)
+		out_he_qu[a] = std::max (2.0f, 0.5f * (max_p[a] - min_p[a]));
+
+	const size_t step = std::max<size_t> (1u, total_v / QR_CUT_MAX_HULL_POINTS);
+	size_t       cursor = 0u;
+	for (const auto &sv : surf_verts)
+		SampleHullPoints (sv, step, out_hull_m, cursor);
+	SampleHullPoints (cap_verts, step, out_hull_m, cursor);
+}
+
+static void CopyDynamicChunkToRecord (const ChunkSlot &s, const JPH::BodyInterface &bi, SavedChunkRecord &rec)
+{
+	rec.model_key = s.model_key;
+	rec.skinnum = s.skinnum;
+	rec.is_frozen = false;
+	const JPH::RVec3 p = bi.GetPosition (s.body_id);
+	const JPH::Quat  r = bi.GetRotation (s.body_id);
+	const JPH::Vec3  lv = bi.GetLinearVelocity (s.body_id);
+	const JPH::Vec3  av = bi.GetAngularVelocity (s.body_id);
+	rec.pos_m[0] = static_cast<float> (p.GetX ());
+	rec.pos_m[1] = static_cast<float> (p.GetY ());
+	rec.pos_m[2] = static_cast<float> (p.GetZ ());
+	rec.rot[0] = r.GetX ();
+	rec.rot[1] = r.GetY ();
+	rec.rot[2] = r.GetZ ();
+	rec.rot[3] = r.GetW ();
+	rec.lin_vel_m[0] = lv.GetX ();
+	rec.lin_vel_m[1] = lv.GetY ();
+	rec.lin_vel_m[2] = lv.GetZ ();
+	rec.ang_vel_m[0] = av.GetX ();
+	rec.ang_vel_m[1] = av.GetY ();
+	rec.ang_vel_m[2] = av.GetZ ();
+	rec.mass_kg = s.mass_kg;
+	rec.age_sec = s.age_sec;
+	rec.settle_sec = s.settle_sec;
+	rec.mover_hold_sec = s.mover_hold_sec;
+	rec.cluster = s.cluster;
+	rec.in_liquid = s.in_liquid;
+	rec.sleeping = !bi.IsActive (s.body_id);
+	rec.is_weapon_prop = s.is_weapon_prop;
+	rec.is_heavy_remnant = s.is_heavy_remnant;
+	rec.surf_verts = s.surf_verts;
+	rec.surf_indices = s.surf_indices;
+	rec.cap_verts = s.cap_verts;
+	rec.cap_indices = s.cap_indices;
+}
+
+static void CopyFrozenChunkToRecord (const FrozenChunk &fc, SavedChunkRecord &rec)
+{
+	rec.model_key = fc.model_key;
+	rec.skinnum = fc.skinnum;
+	rec.is_frozen = true;
+	rec.pos_m[0] = static_cast<float> (fc.pos_m.GetX ());
+	rec.pos_m[1] = static_cast<float> (fc.pos_m.GetY ());
+	rec.pos_m[2] = static_cast<float> (fc.pos_m.GetZ ());
+	rec.rot[0] = fc.rot.GetX ();
+	rec.rot[1] = fc.rot.GetY ();
+	rec.rot[2] = fc.rot.GetZ ();
+	rec.rot[3] = fc.rot.GetW ();
+	rec.mass_kg = fc.mass_kg;
+	rec.cluster = fc.cluster;
+	rec.sleeping = true;
+	rec.is_weapon_prop = fc.is_weapon_prop;
+	rec.is_heavy_remnant = fc.is_heavy_remnant;
+	rec.allow_static_promote = fc.allow_static_promote;
+	rec.wall_pinned = fc.wall_pinned;
+	rec.surf_verts = fc.surf_verts;
+	rec.surf_indices = fc.surf_indices;
+	rec.cap_verts = fc.cap_verts;
+	rec.cap_indices = fc.cap_indices;
+}
+
+void ChunksInternal_CollectSaveRecords (std::vector<SavedChunkRecord> &out)
+{
+	out.clear ();
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+	const JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	for (const auto &s : g_chunks)
+	{
+		if (!s.active || s.body_id.IsInvalid ())
+			continue;
+		SavedChunkRecord rec;
+		CopyDynamicChunkToRecord (s, bi, rec);
+		out.push_back (std::move (rec));
+	}
+	for (const auto &fc : g_frozen_chunks)
+	{
+		SavedChunkRecord rec;
+		CopyFrozenChunkToRecord (fc, rec);
+		out.push_back (std::move (rec));
+	}
+}
+
+static bool RestoreDynamicChunkRecord (SavedChunkRecord &rec, const void *resolved_model_key,
+                                       const JPH::RVec3 &pos_m, const JPH::Quat &rot,
+                                       const JPH::RefConst<JPH::Shape> &shape, float mass_kg)
+{
+	PhysicsWorldState  &w = GetWorldState ();
+	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	ChunkSlot          *slot = AllocateChunkSlot (bi);
+	if (!slot)
+		return false;
+
+	const ChunkBodyOpts body_opts {
+		mass_kg,
+		rec.is_weapon_prop,
+		rec.is_heavy_remnant,
+		rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate,
+	};
+	slot->body_id = CreateChunkBodyEx (bi, shape, pos_m, rot, body_opts);
+	if (slot->body_id.IsInvalid ())
+	{
+		RetireChunkSlot (*slot);
+		return false;
+	}
+	if (!rec.sleeping)
+	{
+		const JPH::Vec3 lv = IsFiniteChunkVec3 (rec.lin_vel_m)
+		                         ? JPH::Vec3 (rec.lin_vel_m[0], rec.lin_vel_m[1], rec.lin_vel_m[2])
+		                         : JPH::Vec3::sZero ();
+		const JPH::Vec3 av = IsFiniteChunkVec3 (rec.ang_vel_m)
+		                         ? JPH::Vec3 (rec.ang_vel_m[0], rec.ang_vel_m[1], rec.ang_vel_m[2])
+		                         : JPH::Vec3::sZero ();
+		bi.SetLinearAndAngularVelocity (slot->body_id, lv, av);
+	}
+	slot->active = true;
+	slot->model_key = resolved_model_key;
+	slot->skinnum = rec.skinnum;
+	slot->shape = shape;
+	slot->mass_kg = mass_kg;
+	slot->age_sec = std::isfinite (rec.age_sec) ? std::max (0.0, rec.age_sec) : 0.0;
+	slot->last_impact_sound_age = slot->age_sec;
+	slot->impact_sound_count = 3;
+	slot->settle_sec = std::isfinite (rec.settle_sec) ? std::max (0.0f, rec.settle_sec) : 0.0f;
+	slot->mover_hold_sec = std::isfinite (rec.mover_hold_sec) ? std::max (0.0f, rec.mover_hold_sec) : 0.0f;
+	slot->sleeping = rec.sleeping;
+	slot->synced_at_rest = rec.sleeping;
+	slot->in_liquid = rec.in_liquid;
+	slot->cluster = rec.cluster;
+	slot->is_weapon_prop = rec.is_weapon_prop;
+	slot->is_heavy_remnant = rec.is_heavy_remnant;
+	slot->last_wake_gen = 0u;
+	slot->spawn_seq = g_chunk_seq++;
+	slot->surf_verts = std::move (rec.surf_verts);
+	slot->surf_indices = std::move (rec.surf_indices);
+	slot->cap_verts = std::move (rec.cap_verts);
+	slot->cap_indices = std::move (rec.cap_indices);
+	BuildChunkViews (slot->surf_verts, slot->surf_indices, slot->cap_verts, slot->cap_indices, slot->surf_views,
+	                 slot->cap_view);
+	UpdateChunkTransformFromJolt (*slot, bi);
+	for (int k = 0; k < 3; k++)
+		slot->prev_pos_qu[k] = slot->curr_pos_qu[k];
+	return true;
+}
+
+static bool RestoreFrozenChunkRecord (SavedChunkRecord &rec, const void *resolved_model_key,
+                                      const JPH::RVec3 &pos_m, const JPH::Quat &rot,
+                                      const JPH::RefConst<JPH::Shape> &shape, float mass_kg)
+{
+	EvictOneFrozenChunkIfFull ();
+	g_frozen_chunks.emplace_back ();
+	FrozenChunk &fc = g_frozen_chunks.back ();
+	fc.unique_slot_id = g_frozen_seq++;
+	if (g_frozen_seq == 0u)
+		g_frozen_seq = 1u;
+	fc.model_key = resolved_model_key;
+	fc.skinnum = rec.skinnum;
+	fc.pos_m = pos_m;
+	fc.rot = rot;
+	BuildTransformFromPosRotQu (pos_m, rot, fc.pos_qu, fc.render_transform);
+	fc.shape = shape;
+	fc.world_bounds_m = shape->GetLocalBounds ().Transformed (JPH::Mat44::sRotationTranslation (rot, JPH::Vec3 (pos_m)));
+	fc.mass_kg = mass_kg;
+	fc.cluster = rec.cluster;
+	fc.is_weapon_prop = rec.is_weapon_prop;
+	fc.is_heavy_remnant = rec.is_heavy_remnant;
+	fc.allow_static_promote = rec.allow_static_promote;
+	fc.promoted_to_static = false;
+	fc.wall_pinned = rec.wall_pinned;
+	fc.surf_verts = std::move (rec.surf_verts);
+	fc.surf_indices = std::move (rec.surf_indices);
+	fc.cap_verts = std::move (rec.cap_verts);
+	fc.cap_indices = std::move (rec.cap_indices);
+	BuildChunkViews (fc.surf_verts, fc.surf_indices, fc.cap_verts, fc.cap_indices, fc.surf_views, fc.cap_view);
+	GridInsertFrozenChunk (static_cast<uint32_t> (g_frozen_chunks.size () - 1u));
+	return true;
+}
+
+bool ChunksInternal_RestoreFromRecord (SavedChunkRecord &rec, const void *resolved_model_key)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system || !IsFiniteChunkVec3 (rec.pos_m))
+		return false;
+
+	const JPH::RVec3       pos_m (rec.pos_m[0], rec.pos_m[1], rec.pos_m[2]);
+	const JPH::Quat        rot = SanitizeChunkQuat (rec.rot);
+	const float            mass_kg = std::isfinite (rec.mass_kg)
+	                                     ? (rec.is_heavy_remnant ? std::clamp (rec.mass_kg, 10.0f, 55.0f)
+	                                                             : std::clamp (rec.mass_kg, 1.2f, 35.0f))
+	                                     : 5.0f;
+	std::vector<JPH::Vec3> hull_pts_m;
+	float                  he_qu[3] {};
+	BuildChunkHullFromVerts (rec.surf_verts, rec.cap_verts, hull_pts_m, he_qu);
+	JPH::RefConst<JPH::Shape> shape = BuildChunkShape (hull_pts_m, he_qu);
+	if (!shape)
+		return false;
+
+	if (rec.is_frozen)
+		return RestoreFrozenChunkRecord (rec, resolved_model_key, pos_m, rot, shape, mass_kg);
+	return RestoreDynamicChunkRecord (rec, resolved_model_key, pos_m, rot, shape, mass_kg);
 }
 
 } // namespace qr_phys

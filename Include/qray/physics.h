@@ -505,6 +505,31 @@ uint32_t QR_PhysicsCore_CreateTestBoxBody (const float center_qu[3], const float
 int      QR_PhysicsCore_GetTestBodyState (uint32_t body_id, float out_pos_qu[3], int *out_is_active);
 void     QR_PhysicsCore_DestroyTestBody (uint32_t body_id);
 
+typedef struct qr_physics_resolved_model_s
+{
+	const void                  *model_key;
+	qr_rig_t                    *rig;
+	const QrVertex              *template_verts;
+	uint32_t                     num_template_verts;
+	const qr_cut_surf_in_t      *surfaces;
+	uint32_t                     num_surfaces;
+	const float                 *ref_positions_xyz;
+	const qr_dismember_preset_t *preset;
+} qr_physics_resolved_model_t;
+
+typedef const char *(*qr_physics_model_key_to_id_fn) (const void *model_key, void *user_data);
+typedef int         (*qr_physics_resolve_model_fn) (const char *model_id, int for_ragdoll,
+                                                    qr_physics_resolved_model_t *out_model, void *user_data);
+typedef void        (*qr_physics_on_ragdoll_restored_fn) (int entnum, const void *model_key, int skinnum,
+                                                            void *user_data);
+
+int  QR_PhysicsCore_SerializeState (qr_physics_model_key_to_id_fn model_key_to_id, void *user_data,
+                                    uint8_t **out_buf, size_t *out_size);
+void QR_PhysicsCore_FreeSnapshot (uint8_t *buf);
+int  QR_PhysicsCore_DeserializeState (const uint8_t *buf, size_t size,
+                                      qr_physics_resolve_model_fn resolve_model,
+                                      qr_physics_on_ragdoll_restored_fn on_ragdoll_restored, void *user_data);
+
 uint32_t QR_PhysicsCore_CollectDebugColliders (const qr_physics_debug_query_t *query);
 int      QR_PhysicsCore_BuildChunkDebugCollider (const qr_chunk_collider_debug_in_t *in,
                                                  qr_chunk_collider_debug_out_t *out);

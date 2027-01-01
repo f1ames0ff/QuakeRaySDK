@@ -7327,26 +7327,310 @@ std::string FormatModelSkinComboLabel(const std::string &formattedSkinMaterialNa
                                       : formattedSkinMaterialName;
 }
 
-void DrawPreviewModelPoseControl(const EditorPreviewModel &model, int32_t &frameIndex)
+void DrawPreviewModelPoseControl(const EditorPreviewModel &model, int32_t &frameIndex,
+                                 bool &animate, int32_t &subFrame, float &animTime)
 {
-    if (model.frames.size() <= 1)
+    if (model.frames.empty())
     {
         return;
     }
 
+    if (model.frames.size() > 1)
+    {
+        int32_t chosenFrame = std::clamp(frameIndex, 0, int32_t(model.frames.size()) - 1);
+        EditorGuiComboModel poseModel{
+            int32_t(model.frames.size()),
+            [&model](int32_t idx) {
+                static std::string s_poseLabel;
+                const std::string &name = model.frames[size_t(idx)].name;
+                s_poseLabel = name.empty() ? ("Frame " + std::to_string(idx)) : name;
+                return s_poseLabel.c_str();
+            },
+        };
+        if (EditorGuiComboFiltered("model_preview.pose", &chosenFrame, poseModel, { false, true }) &&
+            chosenFrame != frameIndex)
+        {
+            frameIndex = chosenFrame;
+            subFrame = 0;
+            animTime = 0.0f;
+        }
+    }
+
     const size_t fIdx =
         std::clamp<size_t>(size_t(std::max(0, frameIndex)), 0, model.frames.size() - 1);
-    const std::string &fName = model.frames[fIdx].name;
-    char poseFmt[64] = "%d";
-    if (!fName.empty())
+    const auto &groupPoses = model.frames[fIdx].groupPoses;
+    if (groupPoses.size() > 1)
     {
-        std::snprintf(poseFmt, sizeof(poseFmt), "%%d (%s)", fName.c_str());
+        EditorGuiCheckbox("model_preview.animate", &animate, { false, true });
+        int32_t clampedSub = std::clamp(subFrame, 0, int32_t(groupPoses.size()) - 1);
+        if (EditorGuiSliderInt("model_preview.subframe", &clampedSub, 0,
+                               int32_t(groupPoses.size()) - 1, { false, true }))
+        {
+            subFrame = clampedSub;
+            animate = false;
+        }
     }
-    EditorGuiSliderInt("model_preview.pose", &frameIndex, 0, int32_t(model.frames.size()) - 1,
-                       { false, true, nullptr, poseFmt });
+}
+
+int32_t FindLevelEntityIndexForLight(const std::vector<EditorLevelEntity> &entities,
+                                     const std::string &lightEntityName, int32_t &outPartIdx)
+{
+    outPartIdx = 0;
+    if (lightEntityName.empty())
+    {
+        return -1;
+    }
+    const std::string want = LowercaseCopy(lightEntityName);
+    for (size_t i = 0u; i < entities.size(); ++i)
+    {
+        const EditorLevelEntity &ent = entities[i];
+        for (size_t p = 0u; p < ent.parts.size(); ++p)
+        {
+            if (!ent.parts[p].linkedLightEntityName.empty() &&
+                LowercaseCopy(ent.parts[p].linkedLightEntityName) == want)
+            {
+                outPartIdx = int32_t(p);
+                return int32_t(i);
+            }
+        }
+        if (!ent.linkedLightEntityName.empty() &&
+            LowercaseCopy(ent.linkedLightEntityName) == want)
+        {
+            outPartIdx = 0;
+            return int32_t(i);
+        }
+        if (!ent.name.empty() && LowercaseCopy(ent.name) == want)
+        {
+            outPartIdx = 0;
+            return int32_t(i);
+        }
+    }
+    return -1;
 }
 
 } // namespace
+
+void EditorApp::DrawLevelEntityPreviewLayerControls()
+{
+    if (m_scene.levelEntities.empty())
+    {
+        return;
+    }
+    EditorGuiCheckbox("model_preview.show_dynamic_layer", &m_showDynamicLevelEntities,
+                      { false, true });
+    if (!m_showDynamicLevelEntities)
+    {
+        return;
+    }
+    if (ImGui::CollapsingHeader("3D Entity Categories"))
+    {
+        for (uint32_t c = 0u; c < uint32_t(EditorEntityCategory::Count); ++c)
+        {
+            const uint32_t bit = 1u << c;
+            bool enabled = (m_levelEntityCategoryMask & bit) != 0u;
+            const char *label = EditorEntityCategoryLabel(EditorEntityCategory(c));
+            if (ImGui::Checkbox(label, &enabled))
+            {
+                if (enabled)
+                {
+                    m_levelEntityCategoryMask |= bit;
+                }
+                else
+                {
+                    m_levelEntityCategoryMask &= ~bit;
+                }
+            }
+        }
+    }
+}
+
+namespace
+{
+
+std::vector<int32_t> CollectFilteredLevelEntityIndices(
+    const std::vector<EditorLevelEntity> &entities, int32_t categoryFilter)
+{
+    std::vector<int32_t> filtered;
+    filtered.reserve(entities.size());
+    for (size_t i = 0u; i < entities.size(); ++i)
+    {
+        if (categoryFilter >= 0 && int32_t(entities[i].category) != categoryFilter)
+        {
+            continue;
+        }
+        filtered.push_back(int32_t(i));
+    }
+    return filtered;
+}
+
+std::string FormatLevelEntityComboLabel(const EditorLevelEntity &ent)
+{
+    std::string label = ent.name.empty() ? ent.className : (ent.name + " [" + ent.className + "]");
+    if (ent.isDynamic)
+    {
+        label += " *dyn";
+    }
+    if (ent.parts.size() > 1u)
+    {
+        label += " (" + std::to_string(ent.parts.size()) + " parts)";
+    }
+    return label;
+}
+
+std::string FormatLevelEntityPartLabel(const EditorLevelEntityPart &part)
+{
+    std::string label = part.name.empty() ? part.modelPath : (part.name + " (" + part.modelPath + ")");
+    if (!part.bindJoint.empty())
+    {
+        label += " @" + part.bindJoint;
+    }
+    return label;
+}
+
+const char *LevelEntityMobilityLabel(const EditorLevelEntity &ent)
+{
+    if (ent.isDynamic)
+    {
+        return "Dynamic";
+    }
+    return ent.bakedIntoWorld ? "Baked Static" : "Static";
+}
+
+} // namespace
+
+void EditorApp::DrawModelsTabLevelEntityPartSelector(const EditorLevelEntity &ent)
+{
+    if (ent.parts.size() <= 1u)
+    {
+        return;
+    }
+    int32_t chosenPart =
+        std::clamp(m_selectedLevelEntityPart, 0, int32_t(ent.parts.size()) - 1);
+    EditorGuiComboModel partModel{
+        int32_t(ent.parts.size()),
+        [&ent](int32_t idx) {
+            static std::string s_partLabel;
+            s_partLabel = FormatLevelEntityPartLabel(ent.parts[size_t(idx)]);
+            return s_partLabel.c_str();
+        },
+    };
+    if (EditorGuiComboFiltered("Part / Attachment", &chosenPart, partModel, { false, true }) &&
+        chosenPart != m_selectedLevelEntityPart)
+    {
+        SelectLevelEntityPart(m_selectedLevelEntity, chosenPart);
+    }
+    EditorGuiCheckbox("model_preview.full_assembly", &m_previewFullAssembly, { false, true });
+}
+
+void EditorApp::DrawModelsTabLevelEntityBoundLightButton(const EditorLevelEntity &ent)
+{
+    const EditorLevelEntityPart *selPart =
+        (m_selectedLevelEntityPart >= 0 && size_t(m_selectedLevelEntityPart) < ent.parts.size())
+            ? &ent.parts[size_t(m_selectedLevelEntityPart)]
+            : nullptr;
+    const std::string boundLightName =
+        (selPart != nullptr && !selPart->linkedLightEntityName.empty())
+            ? selPart->linkedLightEntityName
+            : ent.linkedLightEntityName;
+    if (boundLightName.empty())
+    {
+        return;
+    }
+    ImGui::SameLine();
+    if (!ImGui::Button("Edit Bound Light",
+                       ImVec2(EditorGuiFitButtonWidth("Edit Bound Light"), 0.0f)))
+    {
+        return;
+    }
+    const int32_t lightIdx = FindBoundLightIndexForEntityName(boundLightName);
+    if (lightIdx >= 0)
+    {
+        SelectLight(lightIdx, false);
+        m_editorMode = EditorMode::Light;
+        m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
+    }
+    else
+    {
+        Notify("Bound light '" + boundLightName + "' not found in map lights.");
+    }
+}
+
+void EditorApp::DrawModelsTabLevelEntityInspector()
+{
+    if (m_scene.levelEntities.empty())
+    {
+        return;
+    }
+
+    EditorGuiSectionHeader(
+        "Level Entities",
+        "Inspect entities placed on this map, including swinging lamps and attachments.");
+    DrawLevelEntityPreviewLayerControls();
+    EditorGuiCheckbox("model_preview.level_entities_only", &m_modelsTabLevelEntitiesOnly,
+                      { false, true });
+
+    static constexpr const char *kCatFilterItems[6] = {
+        "All Categories",
+        "Light Fixtures",
+        "Environment & Movers",
+        "Moveable Props",
+        "Items & Weapons",
+        "Characters & Monsters",
+    };
+    int32_t catChoice = m_modelsEntityCategoryFilter + 1;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::Combo("##LevelEntityCategoryFilter", &catChoice, kCatFilterItems, 6))
+    {
+        m_modelsEntityCategoryFilter = catChoice - 1;
+    }
+
+    const std::vector<int32_t> filtered =
+        CollectFilteredLevelEntityIndices(m_scene.levelEntities, m_modelsEntityCategoryFilter);
+    const auto matchIt = std::find(filtered.begin(), filtered.end(), m_selectedLevelEntity);
+    int32_t comboSel =
+        matchIt != filtered.end() ? int32_t(std::distance(filtered.begin(), matchIt)) : -1;
+    EditorGuiComboModel entModel{
+        int32_t(filtered.size()),
+        [this, &filtered](int32_t pos) {
+            static std::string s_entLabel;
+            s_entLabel =
+                FormatLevelEntityComboLabel(m_scene.levelEntities[size_t(filtered[size_t(pos)])]);
+            return s_entLabel.c_str();
+        },
+        [this, &filtered](int32_t pos) {
+            static std::string s_entFilter;
+            const EditorLevelEntity &ent = m_scene.levelEntities[size_t(filtered[size_t(pos)])];
+            s_entFilter = ent.name + " " + ent.className + " " + ent.linkedLightEntityName;
+            return s_entFilter.c_str();
+        },
+    };
+    if (EditorGuiComboFiltered("Level Entity", &comboSel, entModel, { false, true }) &&
+        comboSel >= 0 && size_t(comboSel) < filtered.size())
+    {
+        SelectLevelEntityPart(filtered[size_t(comboSel)], 0);
+    }
+
+    if (m_selectedLevelEntity < 0 ||
+        size_t(m_selectedLevelEntity) >= m_scene.levelEntities.size())
+    {
+        ImGui::Spacing();
+        return;
+    }
+
+    const EditorLevelEntity &ent = m_scene.levelEntities[size_t(m_selectedLevelEntity)];
+    ImGui::TextDisabled("%s | %s | %s", EditorEntityCategoryLabel(ent.category),
+                        LevelEntityMobilityLabel(ent), ent.className.c_str());
+    DrawModelsTabLevelEntityPartSelector(ent);
+    if (ImGui::Button("Focus in 3D scene",
+                      ImVec2(EditorGuiFitButtonWidth("Focus in 3D scene"), 0.0f)))
+    {
+        FocusCameraOnLevelEntity(m_selectedLevelEntity);
+    }
+    DrawModelsTabLevelEntityBoundLightButton(ent);
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+}
 
 void EditorApp::DrawModelTabSkinSelector()
 {
@@ -7422,14 +7706,8 @@ void EditorApp::DrawModelTabSurfaceSelector()
     ImGui::Spacing();
 }
 
-void EditorApp::DrawMaterialEditorModelsTab()
+void EditorApp::DrawModelsTabCatalogSelector()
 {
-    if (m_modelCatalog.empty())
-    {
-        ImGui::TextDisabled("No preview models found in mounted game assets.");
-        return;
-    }
-
     if (!m_previewModelLoaded)
     {
         const int32_t initialIdx =
@@ -7449,8 +7727,9 @@ void EditorApp::DrawMaterialEditorModelsTab()
         [this](int32_t idx) {
             static std::string s_label;
             const EditorAssetCatalogEntry &entry = m_modelCatalog[size_t(idx)];
-            s_label = FormatModelEntryComboLabel(entry.path, IsModelCatalogEntryInActiveMod(entry),
-                                                 IsModelCatalogEntryFromBaseMod(entry));
+            s_label =
+                FormatModelEntryComboLabel(entry.path, IsModelCatalogEntryInActiveMod(entry),
+                                           IsModelCatalogEntryFromBaseMod(entry));
             return s_label.c_str();
         },
         [this](int32_t idx) { return m_modelCatalog[size_t(idx)].path.c_str(); },
@@ -7459,6 +7738,21 @@ void EditorApp::DrawMaterialEditorModelsTab()
         chosenModel != m_selectedModelCatalog)
     {
         SelectPreviewModel(chosenModel);
+    }
+}
+
+void EditorApp::DrawMaterialEditorModelsTab()
+{
+    DrawModelsTabLevelEntityInspector();
+
+    if (!m_modelsTabLevelEntitiesOnly)
+    {
+        if (m_modelCatalog.empty())
+        {
+            ImGui::TextDisabled("No preview models found in mounted game assets.");
+            return;
+        }
+        DrawModelsTabCatalogSelector();
     }
 
     if (!m_previewModelLoaded)
@@ -7469,7 +7763,8 @@ void EditorApp::DrawMaterialEditorModelsTab()
     DrawModelTabSkinSelector();
     DrawModelTabSurfaceSelector();
 
-    DrawPreviewModelPoseControl(m_previewModel, m_previewModelFrame);
+    DrawPreviewModelPoseControl(m_previewModel, m_previewModelFrame, m_previewAnimate,
+                                m_previewSubFrame, m_previewAnimTime);
 
     bool zoomReset = false;
     EditorGuiSliderFloat("model_preview.zoom", &m_previewZoom, 0.10f, 12.0f,
@@ -8005,6 +8300,11 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
 
     EditorGuiSectionHeader("Emissive Tools");
     DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
+    if (!m_scene.levelEntities.empty())
+    {
+        EditorGuiSectionHeader("Dynamic Level Entities");
+        DrawLevelEntityPreviewLayerControls();
+    }
     ImGui::Spacing();
 }
 
@@ -8335,6 +8635,7 @@ std::vector<int32_t> CollectFilteredLightIndices(const std::vector<EditorLight> 
             const std::string idxTag = "#" + std::to_string(i);
             const std::string hexTag = FormatLightHexTag(l.color);
             if (!PanelContainsIgnoreCase(l.className, searchBuf) &&
+                !PanelContainsIgnoreCase(l.entityName, searchBuf) &&
                 !PanelContainsIgnoreCase(idxTag, searchBuf) &&
                 !PanelContainsIgnoreCase(hexTag, searchBuf))
             {
@@ -8399,10 +8700,12 @@ bool DrawFilteredLightCombo(const char *comboId, const std::vector<EditorLight> 
             const int32_t idx = filtered[size_t(pos)];
             const EditorLight &l = lights[size_t(idx)];
             const std::string hex = FormatLightHexTag(l.color);
-            const char *name = isCustom ? "custom" : l.className.c_str();
-            std::snprintf(buf, sizeof(buf), "#%d %s%s %s (%.0f %.0f %.0f)", idx, name,
-                          l.enabled ? "" : " [off]", hex.c_str(), double(l.position[0]),
-                          double(l.position[1]), double(l.position[2]));
+            const char *name = isCustom ? "custom"
+                                        : (!l.entityName.empty() ? l.entityName.c_str()
+                                                                 : l.className.c_str());
+            std::snprintf(buf, sizeof(buf), "#%d %s%s%s %s (%.0f %.0f %.0f)", idx, name,
+                          l.dynamicEntity ? " [Dyn]" : "", l.enabled ? "" : " [off]", hex.c_str(),
+                          double(l.position[0]), double(l.position[1]), double(l.position[2]));
             return buf;
         },
     };
@@ -9724,6 +10027,24 @@ void EditorApp::HandleEntityLightActionButton(EditorLight &light, int32_t action
 
 void EditorApp::DrawSelectedMapEntityLightSection(EditorLight &light, const EditorLight *base)
 {
+    if (!light.entityName.empty())
+    {
+        ImGui::Text("Entity: %s%s", light.entityName.c_str(),
+                    light.dynamicEntity ? "  [Dynamic / Bound]" : "");
+        int32_t entPartIdx = 0;
+        const int32_t entIdx =
+            FindLevelEntityIndexForLight(m_scene.levelEntities, light.entityName, entPartIdx);
+        if (entIdx >= 0)
+        {
+            if (ImGui::Button("Inspect Lamp / Entity Model",
+                              ImVec2(EditorGuiFitButtonWidth("Inspect Lamp / Entity Model"), 0.0f)))
+            {
+                SelectLevelEntityPart(entIdx, entPartIdx);
+                m_editorMode = EditorMode::Material;
+                m_materialTab = static_cast<int32_t>(EditorMaterialTab::Models);
+            }
+        }
+    }
     if (!light.className.empty())
     {
         EditorGuiCheckbox("light.group_edit", &m_mapLightGroupEdit, { false, true });
