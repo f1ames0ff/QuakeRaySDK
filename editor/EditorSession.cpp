@@ -2588,6 +2588,14 @@ void ApplyExtraLightEntryKey(std::string_view key, std::string_view value, std::
     {
         light.className = TextOf(value);
     }
+    else if (key == "entity")
+    {
+        light.entityName = TextOf(value);
+    }
+    else if (key == "dynamic")
+    {
+        light.dynamicEntity = BoolOf(value, light.dynamicEntity);
+    }
     else if (key == "offset")
     {
         light.hasOffset = true;
@@ -3027,6 +3035,16 @@ std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<st
     if (!light.className.empty())
     {
         text += field + "class: " + light.className + "\n";
+    }
+
+    if (!light.entityName.empty())
+    {
+        text += field + "entity: " + light.entityName + "\n";
+    }
+
+    if (light.dynamicEntity)
+    {
+        text += field + "dynamic: true\n";
     }
 
     if (light.hasOffset)

@@ -69,6 +69,8 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
 struct EditorLevelLight
 {
     std::string className;
+    std::string entityName;
+    bool dynamicEntity = false;
     float origin[3] = {};
     bool hasOffset = false;
     float offset[3] = {};

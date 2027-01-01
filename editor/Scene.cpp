@@ -6308,3 +6308,23 @@ void MergeEditorLevelSurfacesYaml(std::string &ioYamlText, const std::string &le
         ioYamlText = std::move(merged);
     }
 }
+
+const char *EditorEntityCategoryLabel(EditorEntityCategory category)
+{
+    switch (category)
+    {
+    case EditorEntityCategory::LightFixture:
+        return "Light Fixtures";
+    case EditorEntityCategory::Environment:
+        return "Environment & Movers";
+    case EditorEntityCategory::MoveableProp:
+        return "Moveable Props";
+    case EditorEntityCategory::ItemWeapon:
+        return "Items & Weapons";
+    case EditorEntityCategory::CharacterMonster:
+        return "Characters & Monsters";
+    case EditorEntityCategory::Count:
+        break;
+    }
+    return "Environment & Movers";
+}
