@@ -50,6 +50,9 @@ public:
 		mObjectToBroadPhase[Layers::KINEMATIC_BRUSH] = BroadPhaseLayers::MOVING;
 		mObjectToBroadPhase[Layers::RAGDOLL] = BroadPhaseLayers::MOVING;
 		mObjectToBroadPhase[Layers::CHUNKS] = BroadPhaseLayers::MOVING;
+		mObjectToBroadPhase[Layers::RIGID_BODY] = BroadPhaseLayers::MOVING;
+		mObjectToBroadPhase[Layers::RIGID_DEBRIS] = BroadPhaseLayers::MOVING;
+		mObjectToBroadPhase[Layers::KINEMATIC_ACTOR] = BroadPhaseLayers::MOVING;
 	}
 
 	JPH::uint GetNumBroadPhaseLayers () const override
@@ -82,10 +85,11 @@ class QrObjectVsBroadPhaseLayerFilter final : public JPH::ObjectVsBroadPhaseLaye
 public:
 	bool ShouldCollide (JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override
 	{
-		if (inLayer1 == Layers::NON_MOVING)
+		if (inLayer1 == Layers::NON_MOVING || inLayer1 == Layers::KINEMATIC_BRUSH ||
+		    inLayer1 == Layers::KINEMATIC_ACTOR)
+		{
 			return inLayer2 == BroadPhaseLayers::MOVING;
-		if (inLayer1 == Layers::KINEMATIC_BRUSH)
-			return inLayer2 == BroadPhaseLayers::MOVING;
+		}
 		return true;
 	}
 };
@@ -95,14 +99,23 @@ class QrObjectLayerPairFilter final : public JPH::ObjectLayerPairFilter
 public:
 	bool ShouldCollide (JPH::ObjectLayer inObject1, JPH::ObjectLayer inObject2) const override
 	{
-		if (inObject1 == Layers::NON_MOVING)
-			return inObject2 == Layers::RAGDOLL || inObject2 == Layers::CHUNKS;
-		if (inObject1 == Layers::KINEMATIC_BRUSH)
-			return inObject2 == Layers::RAGDOLL || inObject2 == Layers::CHUNKS;
-		if (inObject1 == Layers::CHUNKS || inObject2 == Layers::CHUNKS)
-			return inObject1 == Layers::NON_MOVING || inObject1 == Layers::KINEMATIC_BRUSH ||
-			       inObject2 == Layers::NON_MOVING || inObject2 == Layers::KINEMATIC_BRUSH;
-		return true;
+		if (inObject1 >= Layers::NUM_LAYERS || inObject2 >= Layers::NUM_LAYERS)
+			return false;
+		static constexpr uint32_t kLayerMask[Layers::NUM_LAYERS] = {
+			(1u << Layers::RAGDOLL) | (1u << Layers::CHUNKS) | (1u << Layers::RIGID_BODY) |
+			    (1u << Layers::RIGID_DEBRIS),
+			(1u << Layers::RAGDOLL) | (1u << Layers::CHUNKS) | (1u << Layers::RIGID_BODY) |
+			    (1u << Layers::RIGID_DEBRIS),
+			(1u << Layers::NON_MOVING) | (1u << Layers::KINEMATIC_BRUSH) | (1u << Layers::RAGDOLL) |
+			    (1u << Layers::RIGID_BODY),
+			(1u << Layers::NON_MOVING) | (1u << Layers::KINEMATIC_BRUSH) | (1u << Layers::RIGID_BODY),
+			(1u << Layers::NON_MOVING) | (1u << Layers::KINEMATIC_BRUSH) | (1u << Layers::RAGDOLL) |
+			    (1u << Layers::CHUNKS) | (1u << Layers::RIGID_BODY) | (1u << Layers::RIGID_DEBRIS) |
+			    (1u << Layers::KINEMATIC_ACTOR),
+			(1u << Layers::NON_MOVING) | (1u << Layers::KINEMATIC_BRUSH) | (1u << Layers::RIGID_BODY),
+			(1u << Layers::RIGID_BODY),
+		};
+		return (kLayerMask[inObject1] & (1u << inObject2)) != 0u;
 	}
 };
 
@@ -118,17 +131,41 @@ struct KinematicBrushEntry
 	uint64_t                  last_sync = 0u;
 	bool                      placed = false;
 	bool                      has_world_box = false;
+	bool                      is_static = false;
 };
 
 class QrContactListener final : public JPH::ContactListener
 {
 public:
+	JPH::ValidateResult OnContactValidate (const JPH::Body &inBody1, const JPH::Body &inBody2,
+	                                       JPH::RVec3Arg inBaseOffset,
+	                                       const JPH::CollideShapeResult &inCollisionResult) override
+	{
+		(void)inBaseOffset;
+		(void)inCollisionResult;
+		const JPH::ObjectLayer l1 = inBody1.GetObjectLayer ();
+		const JPH::ObjectLayer l2 = inBody2.GetObjectLayer ();
+		const bool actor1 = (l1 == Layers::KINEMATIC_ACTOR && l2 == Layers::RIGID_BODY &&
+		                     RigidBodiesInternal_IsPlayerActorBody (inBody1.GetID ().GetIndexAndSequenceNumber ()));
+		const bool actor2 = (l2 == Layers::KINEMATIC_ACTOR && l1 == Layers::RIGID_BODY &&
+		                     RigidBodiesInternal_IsPlayerActorBody (inBody2.GetID ().GetIndexAndSequenceNumber ()));
+		if (actor1 || actor2)
+		{
+			const JPH::Body &actor = actor1 ? inBody1 : inBody2;
+			const JPH::Body &rb = actor1 ? inBody2 : inBody1;
+			if (rb.GetWorldSpaceBounds ().mMax.GetZ () <= actor.GetWorldSpaceBounds ().mMin.GetZ () + 0.08f)
+				return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+		}
+		return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+	}
+
 	void OnContactAdded (const JPH::Body &inBody1, const JPH::Body &inBody2, const JPH::ContactManifold &inManifold,
 	                     JPH::ContactSettings &ioSettings) override
 	{
 		(void)ioSettings;
 		HandleContact (inBody1, inBody2, inManifold);
 		HandleChunkImpact (inBody1, inBody2, inManifold);
+		RigidBodiesInternal_RecordContact (inBody1, inBody2, inManifold, true);
 	}
 
 	void OnContactPersisted (const JPH::Body &inBody1, const JPH::Body &inBody2,
@@ -136,6 +173,7 @@ public:
 	{
 		(void)ioSettings;
 		HandleContact (inBody1, inBody2, inManifold);
+		RigidBodiesInternal_RecordContact (inBody1, inBody2, inManifold, false);
 	}
 
 private:
@@ -152,7 +190,8 @@ private:
 		const JPH::Body       &chunk_body = c1 ? inBody1 : inBody2;
 		const JPH::Body       &env_body = c1 ? inBody2 : inBody1;
 		const JPH::ObjectLayer env_layer = env_body.GetObjectLayer ();
-		if (env_layer != Layers::KINEMATIC_BRUSH && env_layer != Layers::NON_MOVING)
+		if (env_layer != Layers::KINEMATIC_BRUSH && env_layer != Layers::NON_MOVING &&
+		    env_layer != Layers::RIGID_BODY)
 			return;
 
 		const JPH::Vec3 n_raw = c1 ? inManifold.mWorldSpaceNormal : -inManifold.mWorldSpaceNormal;
@@ -420,23 +459,28 @@ JPH::AABox ComputeShapeWorldBox (const JPH::Shape *shape, const JPH::RVec3 &pos,
 
 void WakeBodiesAroundBox (const JPH::AABox &raw_box, uint64_t wake_gen)
 {
+	static uint64_t g_wake_gen = 1u;
+	const uint64_t  eff_gen = (wake_gen != 0u) ? wake_gen : ++g_wake_gen;
+
 	JPH::AABox world_box = raw_box;
 	world_box.mMin -= JPH::Vec3 (0.25f, 0.25f, 0.25f);
 	world_box.mMax += JPH::Vec3 (0.25f, 0.25f, 0.35f);
 
 	JPH::SpecifiedBroadPhaseLayerFilter bp_filter (BroadPhaseLayers::MOVING);
-	class RagdollOrChunkLayerFilter final : public JPH::ObjectLayerFilter
+	class DynamicBodyLayerFilter final : public JPH::ObjectLayerFilter
 	{
 	public:
 		bool ShouldCollide (JPH::ObjectLayer inLayer) const override
 		{
-			return inLayer == Layers::RAGDOLL || inLayer == Layers::CHUNKS;
+			return inLayer == Layers::RAGDOLL || inLayer == Layers::CHUNKS ||
+			       inLayer == Layers::RIGID_BODY || inLayer == Layers::RIGID_DEBRIS;
 		}
 	};
-	RagdollOrChunkLayerFilter obj_filter;
+	DynamicBodyLayerFilter obj_filter;
 	g_world.physics_system->GetBodyInterface ().ActivateBodiesInAABox (world_box, bp_filter, obj_filter);
 	RagdollInternal_WakeInBox (world_box);
-	ChunksInternal_WakeInBox (world_box, wake_gen);
+	ChunksInternal_WakeInBox (world_box, eff_gen);
+	RigidBodiesInternal_WakeInBox (world_box);
 }
 
 void ReaddCulledBrush (JPH::BodyInterface &bi, KinematicBrushEntry &entry, const JPH::RVec3 &target_pos,
@@ -478,23 +522,37 @@ void SyncSingleBrush (const qr_kinematic_sync_t &src, float dt, uint64_t sync_ge
 	const JPH::RVec3 target_pos (src.origin_qu[0] * MetersPerUnit (),
 	                             src.origin_qu[1] * MetersPerUnit (),
 	                             src.origin_qu[2] * MetersPerUnit ());
-	const JPH::Quat target_rot = BrushAnglesToQuat (src.angles_deg);
+	JPH::Quat target_rot = BrushAnglesToQuat (src.angles_deg);
+	if (src.has_quat != 0)
+	{
+		const JPH::Quat q (src.quat_xyzw[0], src.quat_xyzw[1], src.quat_xyzw[2], src.quat_xyzw[3]);
+		const float     len_sq = q.LengthSq ();
+		if (len_sq > 1.0e-8f)
+			target_rot = q / std::sqrt (len_sq);
+	}
+	const bool want_static = (src.is_static != 0);
 
 	if (entry.body_id.IsInvalid ())
 	{
 		JPH::BodyCreationSettings bcs (entry.shape, target_pos, target_rot,
-		                               JPH::EMotionType::Kinematic, Layers::KINEMATIC_BRUSH);
-		bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
-		bcs.mMassPropertiesOverride.mMass = 1000.0f;
-		bcs.mMassPropertiesOverride.mInertia = JPH::Mat44::sIdentity ();
+		                               want_static ? JPH::EMotionType::Static : JPH::EMotionType::Kinematic,
+		                               want_static ? Layers::NON_MOVING : Layers::KINEMATIC_BRUSH);
+		if (!want_static)
+		{
+			bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+			bcs.mMassPropertiesOverride.mMass = 1000.0f;
+			bcs.mMassPropertiesOverride.mInertia = JPH::Mat44::sIdentity ();
+		}
 		bcs.mFriction = 0.7f;
 		bcs.mRestitution = 0.05f;
+		bcs.mUserData = static_cast<uint64_t> (static_cast<int64_t> (src.user_tag));
 		entry.body_id = bi.CreateAndAddBody (bcs, JPH::EActivation::DontActivate);
 		entry.target_pos = target_pos;
 		entry.target_rot = target_rot;
 		entry.last_world_box = ComputeShapeWorldBox (entry.shape.GetPtr (), target_pos, target_rot);
 		entry.has_world_box = true;
 		entry.placed = true;
+		entry.is_static = want_static;
 		entry.last_sync = sync_gen;
 		return;
 	}
@@ -540,7 +598,7 @@ bool AnyKinematicBrushNeedsMove ()
 	for (const auto &kv : g_brushes)
 	{
 		const KinematicBrushEntry &e = kv.second;
-		if (!e.placed || e.body_id.IsInvalid () || !bi.IsAdded (e.body_id))
+		if (e.is_static || !e.placed || e.body_id.IsInvalid () || !bi.IsAdded (e.body_id))
 			continue;
 		JPH::RVec3 cur_p;
 		JPH::Quat  cur_r;
@@ -555,7 +613,7 @@ bool IsPhysicsWorldIdle ()
 {
 	return RagdollInternal_CountActive (nullptr, nullptr) == 0u && ChunksInternal_CountDynamic () == 0u &&
 	       g_world.physics_system->GetNumActiveBodies (JPH::EBodyType::RigidBody) == 0u &&
-	       !AnyKinematicBrushNeedsMove ();
+	       !AnyKinematicBrushNeedsMove () && !RigidBodiesInternal_HasPendingKinematicMove ();
 }
 
 int ConsumeSubstepPlan (double dt)
@@ -577,7 +635,7 @@ void RecordBrushStarts (JPH::BodyInterface &bi)
 	for (auto &kv : g_brushes)
 	{
 		KinematicBrushEntry &e = kv.second;
-		if (e.placed && !e.body_id.IsInvalid () && bi.IsAdded (e.body_id))
+		if (!e.is_static && e.placed && !e.body_id.IsInvalid () && bi.IsAdded (e.body_id))
 			bi.GetPositionAndRotation (e.body_id, e.step_start_pos, e.step_start_rot);
 	}
 }
@@ -587,7 +645,7 @@ void AdvanceBrushesSubstep (JPH::BodyInterface &bi, float alpha, float fixed_ste
 	for (auto &kv : g_brushes)
 	{
 		KinematicBrushEntry &e = kv.second;
-		if (!e.placed || e.body_id.IsInvalid () || !bi.IsAdded (e.body_id))
+		if (e.is_static || !e.placed || e.body_id.IsInvalid () || !bi.IsAdded (e.body_id))
 			continue;
 		const bool needs_move =
 		    !e.step_start_pos.IsClose (e.target_pos, 1e-6f) || !QuatRotClose (e.step_start_rot, e.target_rot);
@@ -603,6 +661,23 @@ void AdvanceBrushesSubstep (JPH::BodyInterface &bi, float alpha, float fixed_ste
 			bi.DeactivateBody (e.body_id);
 		}
 	}
+}
+
+void RunPhysicsSubstep (JPH::BodyInterface &bi, float fixed_step, float alpha)
+{
+	AdvanceBrushesSubstep (bi, alpha, fixed_step);
+	RagdollInternal_BeginSubstepContacts ();
+	ChunksInternal_BeginSubstepContacts ();
+	RigidBodiesInternal_BeginSubstepContacts ();
+	RagdollInternal_AdvanceAges (fixed_step);
+	RagdollInternal_ApplyLiquidForces (fixed_step);
+	ChunksInternal_ApplyLiquidForces (fixed_step);
+	RigidBodiesInternal_ApplyLiquidForces (fixed_step);
+	RagdollInternal_PreStepWallPins (fixed_step);
+	g_world.physics_system->Update (fixed_step, 1, g_world.temp_allocator.get (), g_world.job_system.get ());
+	RagdollInternal_PostStepWallPins ();
+	RagdollInternal_EvaluateCrushes ();
+	ChunksInternal_EvaluateImpacts ();
 }
 
 class QrExternalJobSystem final : public JPH::JobSystemWithBarrier
@@ -694,6 +769,11 @@ private:
 PhysicsWorldState &GetWorldState ()
 {
 	return g_world;
+}
+
+void WorldInternal_WakeBodiesAroundBox (const JPH::AABox &raw_box, uint64_t wake_gen)
+{
+	WakeBodiesAroundBox (raw_box, wake_gen);
 }
 
 bool WorldInternal_BoxTouchesKinematicBrush (const JPH::AABox &box)
@@ -831,7 +911,7 @@ void QR_PhysicsCore_InitEx (const qr_physics_config_t *config)
 	const unsigned int hw = std::thread::hardware_concurrency ();
 	const unsigned int worker_threads = std::clamp (hw > 2u ? hw - 2u : 1u, 1u, 8u);
 
-	g_world.temp_allocator = std::make_unique<JPH::TempAllocatorImpl> (16u * 1024u * 1024u);
+	g_world.temp_allocator = std::make_unique<JPH::TempAllocatorImpl> (24u * 1024u * 1024u);
 	if (g_world.config.submit_job != nullptr)
 	{
 		g_world.job_system = std::make_unique<QrExternalJobSystem> (
@@ -845,7 +925,7 @@ void QR_PhysicsCore_InitEx (const qr_physics_config_t *config)
 	}
 	g_world.physics_system = std::make_unique<JPH::PhysicsSystem> ();
 
-	g_world.physics_system->Init (4096, 0, 4096, 4096,
+	g_world.physics_system->Init (8192, 0, 16384, 16384,
 	                              g_broadphase_layers, g_obj_vs_bp_filter, g_obj_pair_filter);
 	g_world.physics_system->SetContactListener (&g_contact_listener);
 	g_world.physics_system->SetGravity (JPH::Vec3 (0.0f, 0.0f, -20.0f));
@@ -877,6 +957,7 @@ void QR_PhysicsCore_Shutdown (void)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	RigidBodiesInternal_ClearAll ();
 	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	DestroyWorldBody ();
@@ -907,6 +988,7 @@ void QR_PhysicsCore_ClearDynamic (void)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	RigidBodiesInternal_ClearAll ();
 	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	g_world.time_accum = 0.0;
@@ -929,6 +1011,7 @@ void QR_PhysicsCore_SetWorldMesh (const qr_mesh_desc_t *world_mesh)
 
 	RagdollInternal_ClearAll ();
 	ChunksInternal_ClearAll ();
+	RigidBodiesInternal_ClearAll ();
 	DestroyAllTestBodies ();
 	DestroyAllKinematicBrushes ();
 	DestroyWorldBody ();
@@ -945,6 +1028,7 @@ void QR_PhysicsCore_SetWorldMesh (const qr_mesh_desc_t *world_mesh)
 	                               JPH::EMotionType::Static, Layers::NON_MOVING);
 	bcs.mFriction = 0.68f;
 	bcs.mRestitution = 0.08f;
+	bcs.mUserData = static_cast<uint64_t> (static_cast<int64_t> (-1));
 	g_world.world_body_id = g_world.physics_system->GetBodyInterface ().CreateAndAddBody (
 		bcs, JPH::EActivation::DontActivate);
 	g_world.physics_system->OptimizeBroadPhase ();
@@ -966,7 +1050,13 @@ void QR_PhysicsCore_SyncKinematicBrushes (const qr_kinematic_sync_t *brushes, ui
 		if (kv.second.last_sync != g_brush_sync_gen && !kv.second.body_id.IsInvalid ())
 		{
 			if (bi.IsAdded (kv.second.body_id))
+			{
+				const JPH::AABox prev_box = kv.second.last_world_box;
+				const bool       had_box = kv.second.has_world_box;
 				bi.RemoveBody (kv.second.body_id);
+				if (had_box)
+					WakeBodiesAroundBox (prev_box, g_brush_sync_gen);
+			}
 			kv.second.placed = false;
 		}
 	}
@@ -1001,20 +1091,47 @@ void QR_PhysicsCore_Step (float dt)
 	for (int sub = 0; sub < planned_substeps; sub++)
 	{
 		const float alpha = static_cast<float> (sub + 1) / static_cast<float> (planned_substeps);
-		AdvanceBrushesSubstep (bi, alpha, static_cast<float> (kFixedStep));
-		RagdollInternal_BeginSubstepContacts ();
-		ChunksInternal_BeginSubstepContacts ();
-		RagdollInternal_AdvanceAges (static_cast<float> (kFixedStep));
-		RagdollInternal_ApplyLiquidForces (static_cast<float> (kFixedStep));
-		ChunksInternal_ApplyLiquidForces (static_cast<float> (kFixedStep));
-		RagdollInternal_PreStepWallPins (static_cast<float> (kFixedStep));
-		g_world.physics_system->Update (static_cast<float> (kFixedStep), 1,
-		                                g_world.temp_allocator.get (), g_world.job_system.get ());
-		RagdollInternal_PostStepWallPins ();
-		RagdollInternal_EvaluateCrushes ();
-		ChunksInternal_EvaluateImpacts ();
+		RunPhysicsSubstep (bi, static_cast<float> (kFixedStep), alpha);
 		g_world.time_accum -= kFixedStep;
 	}
+	RigidBodiesInternal_ClearPendingKinematicMove ();
+}
+
+void QR_PhysicsCore_StepFixed (float dt)
+{
+	using namespace qr_phys;
+	if (!g_world.initialized || !g_world.physics_system || dt <= 0.0f)
+		return;
+	if (IsPhysicsWorldIdle ())
+	{
+		g_world.time_accum = 0.0;
+		return;
+	}
+
+	const float         clamped_dt = std::clamp (dt, 1.0e-4f, 0.05f);
+	const int           substeps = (clamped_dt > 0.025f) ? 2 : 1;
+	const float         sub_dt = clamped_dt / static_cast<float> (substeps);
+	JPH::BodyInterface &bi = g_world.physics_system->GetBodyInterface ();
+	RecordBrushStarts (bi);
+
+	for (int sub = 0; sub < substeps; sub++)
+	{
+		const float alpha = static_cast<float> (sub + 1) / static_cast<float> (substeps);
+		RunPhysicsSubstep (bi, sub_dt, alpha);
+	}
+	g_world.time_accum = 0.0;
+	RigidBodiesInternal_ClearPendingKinematicMove ();
+}
+
+void QR_PhysicsCore_WakeBodiesInBox (const float mins_qu[3], const float maxs_qu[3])
+{
+	using namespace qr_phys;
+	if (!g_world.initialized || !g_world.physics_system || !mins_qu || !maxs_qu)
+		return;
+	const float mpu = MetersPerUnit ();
+	JPH::AABox  box (JPH::Vec3 (mins_qu[0] * mpu, mins_qu[1] * mpu, mins_qu[2] * mpu),
+	                 JPH::Vec3 (maxs_qu[0] * mpu, maxs_qu[1] * mpu, maxs_qu[2] * mpu));
+	WakeBodiesAroundBox (box, 0u);
 }
 
 void QR_PhysicsCore_GetStats (qr_physics_stats_t *out_stats)
@@ -1027,6 +1144,8 @@ void QR_PhysicsCore_GetStats (qr_physics_stats_t *out_stats)
 	out_stats->active_ragdolls = RagdollInternal_CountActive (&out_stats->awake_ragdolls, &out_stats->sleeping_ragdolls);
 	out_stats->active_chunks = ChunksInternal_CountActive (&out_stats->sleeping_chunks);
 	out_stats->dynamic_chunks = ChunksInternal_CountDynamic ();
+	out_stats->active_rigid_bodies =
+	    RigidBodiesInternal_CountActive (&out_stats->awake_rigid_bodies, &out_stats->sleeping_rigid_bodies);
 	for (const auto &kv : g_brushes)
 	{
 		if (kv.second.placed)

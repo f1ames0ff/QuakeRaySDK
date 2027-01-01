@@ -1790,6 +1790,7 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
             Source/Physics/Chunks.cpp
+            Source/Physics/RigidBodies.cpp
             Source/Physics/PhysicsDebug.cpp
             Source/Physics/PhysicsSave.cpp)
         add_library(qray_physics STATIC
