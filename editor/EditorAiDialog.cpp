@@ -4635,11 +4635,7 @@ void EditorApp::OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextur
 
     const std::string &matName = m_materials.NameAt(size_t(materialIndex));
     const EditorMaterialParams &params = m_materials.At(size_t(materialIndex));
-    int32_t diffuseIdx = ResolveOrLoadTexture(params.baseTexture);
-    if (diffuseIdx < 0)
-    {
-        diffuseIdx = ResolveOrLoadTexture(matName);
-    }
+    const int32_t diffuseIdx = ResolveMaterialDiffuseTexture(matName, params);
     if (diffuseIdx < 0 || size_t(diffuseIdx) >= m_scene.textures.size() ||
         m_scene.textures[size_t(diffuseIdx)].rgba.empty())
     {
@@ -4704,7 +4700,7 @@ QrMaterial EditorApp::ResolveAiCandidatePreviewMat(const std::string &matName, i
     if (texIdx < 0 && loadsBudget > 0)
     {
         --loadsBudget;
-        texIdx = ResolveOrLoadTexture(texName);
+        texIdx = ResolveMaterialTextureWithCatalogFallback(texName);
     }
     if (texIdx < 0 && texName != matName)
     {
@@ -4712,7 +4708,7 @@ QrMaterial EditorApp::ResolveAiCandidatePreviewMat(const std::string &matName, i
         if (texIdx < 0 && loadsBudget > 0)
         {
             --loadsBudget;
-            texIdx = ResolveOrLoadTexture(matName);
+            texIdx = ResolveMaterialTextureWithCatalogFallback(matName);
         }
     }
     if (texIdx >= 0 && size_t(texIdx) < m_textureMaterials.size())

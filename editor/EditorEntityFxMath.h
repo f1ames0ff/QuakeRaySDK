@@ -22,11 +22,89 @@
 #include "EditorSpatial.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
 // Shared coordinate-frame math between the Entity FX preview runtime, the preview model upload,
 // the viewport wireframe overlays, and the 3D transform gizmo.
+
+inline bool ShouldAppendEntityFxBuiltInCatalog(const EditorFormatAdapter *adapter)
+{
+    return adapter == nullptr || adapter->populateEffectCatalog == nullptr;
+}
+
+inline std::vector<std::string> CollectEntityFxBaseGameDirs()
+{
+    std::vector<std::string> baseDirs;
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+        adapter != nullptr && !adapter->extraBaseGameDirs.empty())
+    {
+        for (const std::string &dir : adapter->extraBaseGameDirs)
+        {
+            if (!dir.empty())
+            {
+                baseDirs.push_back(dir);
+            }
+        }
+    }
+    if (baseDirs.empty())
+    {
+        baseDirs.emplace_back("id1");
+    }
+    return baseDirs;
+}
+
+inline std::string ResolveEditorBaseEffectsYamlPath(const std::string &activePath,
+                                                    const std::string &gamePath,
+                                                    const std::string &initialGamePath)
+{
+    const std::vector<std::string> baseDirs = CollectEntityFxBaseGameDirs();
+    std::vector<std::filesystem::path> candidates;
+    if (!gamePath.empty())
+    {
+        const std::filesystem::path gp = std::filesystem::path(gamePath).lexically_normal();
+        for (const std::string &dir : baseDirs)
+        {
+            candidates.push_back(gp.parent_path() / dir / "qray.effects.yaml");
+            candidates.push_back(gp.parent_path().parent_path() / dir / "qray.effects.yaml");
+        }
+    }
+    if (!initialGamePath.empty())
+    {
+        const std::filesystem::path igp =
+            std::filesystem::path(initialGamePath).lexically_normal();
+        for (const std::string &dir : baseDirs)
+        {
+            candidates.push_back(igp / dir / "qray.effects.yaml");
+        }
+        candidates.push_back(igp / "qray.effects.yaml");
+    }
+    std::error_code activeEc;
+    const std::filesystem::path activeNorm =
+        activePath.empty() ? std::filesystem::path{}
+                           : std::filesystem::weakly_canonical(activePath, activeEc);
+    for (const std::filesystem::path &cand : candidates)
+    {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(cand, ec))
+        {
+            continue;
+        }
+        std::error_code cEc;
+        const std::filesystem::path cnorm = std::filesystem::weakly_canonical(cand, cEc);
+        if (cEc || activeEc || activeNorm.empty() || cnorm != activeNorm)
+        {
+            return cand.string();
+        }
+    }
+    return {};
+}
 
 inline float ComputeStablePreviewModelRadius(const EditorPreviewModel &model)
 {
@@ -245,4 +323,147 @@ inline EntityFxSlotWorldPose ComputeEntityFxSlotWorldPose(const EntityFxPreviewF
     }
     }
     return pose;
+}
+
+inline constexpr uint64_t kEntityFxLevelEntityBaseInstanceId = 0x30000000ull;
+
+struct EditorLevelEntityFxCollectOptions
+{
+    bool showDynamicLevelEntities = true;
+    uint32_t categoryMask = 0xFFFFFFFFu;
+};
+
+inline bool IsLevelEntityVisibleForEffects(const EditorLevelEntity &ent,
+                                           const EditorLevelEntityFxCollectOptions &opts)
+{
+    if (!ent.isDynamic || ent.bakedIntoWorld)
+    {
+        return true;
+    }
+    if (!opts.showDynamicLevelEntities)
+    {
+        return false;
+    }
+    const uint32_t bit = uint32_t(ent.category);
+    return bit < 32u && (opts.categoryMask & (1u << bit)) != 0u;
+}
+
+inline uint64_t MakeLevelEntityFxInstanceId(size_t entityIndex, size_t partIndexPlusOne)
+{
+    return kEntityFxLevelEntityBaseInstanceId | (uint64_t(entityIndex) << 16u) |
+           (uint64_t(partIndexPlusOne) & 0xFFFFull);
+}
+
+inline bool EndsWithPrtExtension(std::string_view path)
+{
+    if (path.size() < 4u)
+    {
+        return false;
+    }
+    const std::string_view ext = path.substr(path.size() - 4u);
+    return ext[0] == '.' &&
+           std::tolower(static_cast<unsigned char>(ext[1])) == 'p' &&
+           std::tolower(static_cast<unsigned char>(ext[2])) == 'r' &&
+           std::tolower(static_cast<unsigned char>(ext[3])) == 't';
+}
+
+inline void FillEntityObservationTransformFromRotation(const float originUnits[3],
+                                                       const float rotation[3][3],
+                                                       qray::fx::EntityObservation &outObs)
+{
+    for (int a = 0; a < 3; ++a)
+    {
+        outObs.origin[a] = originUnits[a] / kEditorUnitsPerMeter;
+        outObs.prevOrigin[a] = outObs.origin[a];
+    }
+    const float rawFwd[3] = { rotation[0][0], rotation[1][0], rotation[2][0] };
+    const float rawLeft[3] = { rotation[0][1], rotation[1][1], rotation[2][1] };
+    const float rawUp[3] = { rotation[0][2], rotation[1][2], rotation[2][2] };
+    const float fbFwd[3] = { 1.0f, 0.0f, 0.0f };
+    const float fbLeft[3] = { 0.0f, 1.0f, 0.0f };
+    const float fbUp[3] = { 0.0f, 0.0f, 1.0f };
+    NormalizeEntityFxVec3(rawFwd, fbFwd, outObs.forward);
+    NormalizeEntityFxVec3(rawLeft, fbLeft, outObs.left);
+    NormalizeEntityFxVec3(rawUp, fbUp, outObs.up);
+    outObs.transformValid = true;
+}
+
+inline void AppendPartlessLevelEntityFxObservation(
+    const EditorScene &scene, const qray::fx::EntityEffectsRuntime &fxRuntime, size_t entIdx,
+    const EditorLevelEntity &ent, std::vector<qray::fx::EntityObservation> &outObs)
+{
+    if (ent.className.empty() ||
+        !fxRuntime.HasBindingFor(qray::fx::EffectBindingSection::EntityFx, ent.className.c_str(),
+                                 nullptr, nullptr))
+    {
+        return;
+    }
+    qray::fx::EntityObservation o = {};
+    o.instanceId = MakeLevelEntityFxInstanceId(entIdx, 0u);
+    o.classname = ent.className.c_str();
+    FillEntityObservationTransformFromRotation(ent.origin, ent.rotation, o);
+    o.radius = 0.25f;
+    const uint32_t cluster = ResolveEditorLightCluster(scene, ent.origin);
+    o.cluster = cluster == QR_CLUSTER_NONE ? 0u : cluster;
+    o.isStatic = !ent.isDynamic || ent.bakedIntoWorld;
+    outObs.push_back(o);
+}
+
+inline void AppendPartLevelEntityFxObservations(
+    const EditorScene &scene, const qray::fx::EntityEffectsRuntime &fxRuntime, size_t entIdx,
+    const EditorLevelEntity &ent, std::vector<qray::fx::EntityObservation> &outObs)
+{
+    bool consumedClassname = false;
+    for (size_t partIdx = 0u; partIdx < ent.parts.size(); ++partIdx)
+    {
+        const EditorLevelEntityPart &part = ent.parts[partIdx];
+        if (part.hidden)
+        {
+            continue;
+        }
+        const char *clsPtr =
+            (!consumedClassname && !ent.className.empty()) ? ent.className.c_str() : nullptr;
+        consumedClassname = true;
+        const char *mdlPtr = part.modelPath.empty() ? nullptr : part.modelPath.c_str();
+        const char *declPtr =
+            (mdlPtr != nullptr && EndsWithPrtExtension(part.modelPath)) ? mdlPtr : nullptr;
+        if (!fxRuntime.HasBindingFor(qray::fx::EffectBindingSection::EntityFx, clsPtr, mdlPtr,
+                                     declPtr))
+        {
+            continue;
+        }
+        qray::fx::EntityObservation o = {};
+        o.instanceId = MakeLevelEntityFxInstanceId(entIdx, partIdx + 1u);
+        o.classname = clsPtr;
+        o.model = mdlPtr;
+        o.particleDecl = declPtr;
+        FillEntityObservationTransformFromRotation(part.origin, part.rotation, o);
+        o.radius = std::max(0.05f, 0.25f * std::fabs(part.scale));
+        const uint32_t cluster = ResolveEditorLightCluster(scene, part.origin);
+        o.cluster = cluster == QR_CLUSTER_NONE ? 0u : cluster;
+        o.isStatic = !ent.isDynamic || ent.bakedIntoWorld;
+        outObs.push_back(o);
+    }
+}
+
+inline void CollectLevelEntityFxObservations(
+    const EditorScene &scene, const qray::fx::EntityEffectsRuntime &fxRuntime,
+    const EditorLevelEntityFxCollectOptions &opts, std::vector<qray::fx::EntityObservation> &outObs)
+{
+    for (size_t entIdx = 0u; entIdx < scene.levelEntities.size(); ++entIdx)
+    {
+        const EditorLevelEntity &ent = scene.levelEntities[entIdx];
+        if (!IsLevelEntityVisibleForEffects(ent, opts))
+        {
+            continue;
+        }
+        if (ent.parts.empty())
+        {
+            AppendPartlessLevelEntityFxObservation(scene, fxRuntime, entIdx, ent, outObs);
+        }
+        else
+        {
+            AppendPartLevelEntityFxObservations(scene, fxRuntime, entIdx, ent, outObs);
+        }
+    }
 }

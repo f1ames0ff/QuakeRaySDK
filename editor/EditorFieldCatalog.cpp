@@ -42,6 +42,8 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     // Material Editor: Selector, Textures, UV & Parallax
     // -------------------------------------------------------------------------
     { "material.selector", "Material", "Pick material to inspect or edit." },
+    { "material.extra_selector", "Extra Material",
+      "Pick a non-level material (particle, sprite, decal, or effect) to inspect or edit." },
     { "material.anim_frame", "Texture Frame",
       "Select which frame of an animated texture is edited and previewed." },
     { "material.enabled", "Enabled",
@@ -903,6 +905,11 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "entity_fx.event_filter", "Event Filter", "Optional sub-event filter (e.g. fly, impact, muzzle)." },
     { "entity_fx.hide_original", "Hide Original Effect", "Suppress the game's original model sprite, particles, or effect." },
     { "entity_fx.keep_original_light", "Keep Original Light", "Keep the original effect light when hiding the original effect." },
+    { "entity_fx.original_color_scale", "Orig. Color Scale", "Multiplier applied to the original sprite or effect color when kept visible." },
+    { "entity_fx.original_emissive_scale", "Orig. Emissive Scale", "Multiplier applied to the original sprite or effect emission when kept visible." },
+    { "entity_fx.original_light_color_tint", "Orig. Light Tint", "RGB tint multiplied onto the original effect light." },
+    { "entity_fx.original_light_intensity_scale", "Orig. Light Intensity", "Intensity multiplier applied to the original effect light." },
+    { "entity_fx.original_light_radius_scale", "Orig. Light Radius", "Radius multiplier applied to the original effect light." },
     { "entity_fx.scale", "Master Scale", "Global spatial scale multiplier applied to all slots in this binding." },
     { "entity_fx.slot.enabled", "Slot Enabled", "Enable or mute this effect layer." },
     { "entity_fx.slot.name", "Slot Name", "Identifier name of this effect layer." },
@@ -935,6 +942,7 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "entity_fx.smoke_emit_per_meter", "Smoke Emit / Meter", "Trail emission density per meter traveled." },
     { "entity_fx.gpu_enabled", "GPU Enabled", "Emit GPU particles from this slot." },
     { "entity_fx.gpu_render_mode", "Render Mode", "GPU particle rendering shader mode." },
+    { "entity_fx.gpu_texture", "Particle Texture", "Optional texture or material path for GPU particles (leave empty for procedural shape)." },
     { "entity_fx.gpu_color_start", "Start Color", "Particle tint color at spawn." },
     { "entity_fx.gpu_color_end", "End Color", "Particle tint color at end of lifetime." },
     { "entity_fx.gpu_alpha_start", "Start Alpha", "Particle opacity at spawn." },

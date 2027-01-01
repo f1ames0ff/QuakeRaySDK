@@ -266,6 +266,13 @@ public:
     void StepAndUploadLevelEffects(QrInstance instance, const float cameraUnits[3],
                                      float deltaSeconds);
     void SyncEntityEffectsCallbacks();
+    void SetEntityEffectsAssetSource(const EditorAssetSource *assets)
+    {
+        m_boundEntityEffectsAssets = assets;
+    }
+    QrMaterial ResolveParticleTextureMaterial(QrInstance instance,
+                                              const EditorAssetSource *assets,
+                                              const char *texturePath);
     void ConfigureEntityEffectsWatchPaths(const std::string &activePath,
                                           const std::string &basePath = {});
     bool PollEntityEffectsHotReload(double nowSeconds, float intervalSeconds = 0.25f,
@@ -273,7 +280,7 @@ public:
     bool ReloadEntityEffectsNow(std::string *outSummary = nullptr);
     void StepEntityEffects(QrInstance instance, const float cameraUnits[3], float deltaSeconds,
                            const qray::fx::EntityObservation *entities = nullptr,
-                           size_t entityCount = 0);
+                           size_t entityCount = 0, const EditorAssetSource *assets = nullptr);
     void UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                bool force = false, const EditorRuntimeLogFn &log = {});
     void UploadMediumVolumes(QrInstance instance,
@@ -600,9 +607,13 @@ private:
     void ClearDynamicMaterialCache();
     void InvalidatePreparedEmissiveCache();
     void ClearPreparedEmissiveCache();
+    static QrMaterial EditorResolveTextureMaterial(const char *texturePath, void *user);
 
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
+    QrInstance m_entityEffectsInstance = nullptr;
+    const EditorAssetSource *m_entityEffectsAssets = nullptr;
+    const EditorAssetSource *m_boundEntityEffectsAssets = nullptr;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::unordered_map<std::string, const EditorDynamicMaterialResult *,
                        TransparentStringHash, std::equal_to<>>

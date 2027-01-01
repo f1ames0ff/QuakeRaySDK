@@ -1333,6 +1333,92 @@ int32_t EditorApp::EnsureModelSkinMaterial(const std::string &skinName)
     return idx;
 }
 
+int32_t EditorApp::EnsureExtraMaterial(const EditorExtraMaterialEntry &entry)
+{
+    return EnsureModelSkinMaterial(entry.materialName);
+}
+
+void EditorApp::RebuildExtraMaterialCatalog()
+{
+    m_extraMaterialCatalog.clear();
+    m_extraMaterialCategories.clear();
+    m_extraMaterialPreviewByName.clear();
+
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (adapter != nullptr && adapter->populateMaterialCatalog != nullptr)
+    {
+        adapter->populateMaterialCatalog(m_assets, m_scene, m_extraMaterialCatalog);
+        NormalizeAndSortExtraMaterialCatalog(m_extraMaterialCatalog, m_extraMaterialCategories);
+    }
+    for (const EditorExtraMaterialEntry &entry : m_extraMaterialCatalog)
+    {
+        if (!entry.previewTexture.empty())
+        {
+            m_extraMaterialPreviewByName.emplace(LowercaseName(entry.materialName),
+                                                 entry.previewTexture);
+        }
+    }
+    if (m_extraMaterialCategories.empty() ||
+        m_matExtraCategoryFilter >= int32_t(m_extraMaterialCategories.size()))
+    {
+        m_matExtraCategoryFilter = 0;
+    }
+    if (m_extraMaterialCatalog.empty())
+    {
+        m_selectedExtraMaterial = -1;
+        m_matSourceMode = 0;
+    }
+    else if (m_selectedExtraMaterial < 0 ||
+             size_t(m_selectedExtraMaterial) >= m_extraMaterialCatalog.size())
+    {
+        m_selectedExtraMaterial = 0;
+    }
+}
+
+std::string EditorApp::FindExtraMaterialPreviewTexture(const std::string &matName) const
+{
+    const std::string key = LowercaseName(NormalizeEditorAssetPath(matName));
+    if (const auto it = m_extraMaterialPreviewByName.find(key);
+        it != m_extraMaterialPreviewByName.end())
+    {
+        return it->second;
+    }
+    return {};
+}
+
+int32_t EditorApp::ResolveMaterialTextureWithCatalogFallback(const std::string &name)
+{
+    if (name.empty())
+    {
+        return -1;
+    }
+    int32_t idx = ResolveOrLoadTexture(name);
+    if (idx >= 0)
+    {
+        return idx;
+    }
+    const std::string preview = FindExtraMaterialPreviewTexture(name);
+    if (!preview.empty())
+    {
+        idx = ResolveOrLoadTexture(preview);
+    }
+    return idx;
+}
+
+int32_t EditorApp::ResolveMaterialDiffuseTexture(const std::string &matName,
+                                                 const EditorMaterialParams &params)
+{
+    if (!params.baseTexture.empty())
+    {
+        const int32_t baseIdx = ResolveOrLoadTexture(params.baseTexture);
+        if (baseIdx >= 0)
+        {
+            return baseIdx;
+        }
+    }
+    return ResolveMaterialTextureWithCatalogFallback(matName);
+}
+
 int32_t EditorApp::ActivePreviewSkinCount() const
 {
     if (m_previewModel.hasMultiSections)
@@ -2748,6 +2834,14 @@ void EditorApp::UnloadSceneResources()
     m_surfacesChanged = false;
     m_baselineSurfaceState = EditorSurfaceLevelState{};
     m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+    m_entityFx.textureBrowserSlotIndex = -1;
+    m_levelMaterialNames.clear();
+    m_extraMaterialCatalog.clear();
+    m_extraMaterialCategories.clear();
+    m_extraMaterialPreviewByName.clear();
+    m_matSourceMode = 0;
+    m_matExtraCategoryFilter = 0;
+    m_selectedExtraMaterial = -1;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
     m_selectedParticleEmitter = -1;
@@ -2837,7 +2931,14 @@ bool EditorApp::OpenSceneNow(const std::string &path)
                  this);
 
     m_materials.Rebuild(m_scene);
+    m_levelMaterialNames.clear();
+    m_levelMaterialNames.reserve(m_materials.Count());
+    for (size_t i = 0; i < m_materials.Count(); i++)
+    {
+        m_levelMaterialNames.insert(LowercaseName(m_materials.NameAt(i)));
+    }
     m_selectedMaterial = m_materials.Empty() ? -1 : 0;
+    RebuildExtraMaterialCatalog();
 
     m_sun = EditorSunState{};
     m_settings.skyType = EditorRenderSettings{}.skyType;
@@ -3003,6 +3104,7 @@ bool EditorApp::OpenModNow(const std::string &modPath, bool useModYamlPaths)
                   m_fileBrowserDir.c_str());
 
     RebuildAssetMounts();
+    RebuildExtraMaterialCatalog();
     LoadGameConfigGlobals();
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,
                                                  m_modelsOverride, m_effectsOverride, m_gamePath,
@@ -6763,6 +6865,7 @@ void EditorApp::CommitSurfaceMarqueeSelection()
         if (matIdx >= 0)
         {
             m_selectedMaterial = matIdx;
+            m_matSourceMode = 0;
         }
         std::copy_n(first.center, 3, m_pickPoint);
         m_hasPickPoint = true;
@@ -6776,6 +6879,7 @@ void EditorApp::CommitSurfaceMarqueeSelection()
         if (matIdx >= 0)
         {
             m_selectedMaterial = matIdx;
+            m_matSourceMode = 0;
         }
         if (m_selectedFace >= 0 && size_t(m_selectedFace) < surf.faces.size())
         {
@@ -7415,6 +7519,7 @@ void EditorApp::ApplyMaterialModePickTarget(const EditorFacePick &facePick)
     if (pickedMaterial >= 0)
     {
         m_selectedMaterial = pickedMaterial;
+        m_matSourceMode = 0;
     }
     m_hasPickPoint = true;
     m_pickCluster = facePick.cluster;
@@ -10674,6 +10779,7 @@ void EditorApp::OpenAuthoredDecalTextureBrowser()
         {
             m_textureBrowserMaterial.clear();
             m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+            m_entityFx.textureBrowserSlotIndex = -1;
             return;
         }
         target = decals[size_t(m_selectedAuthoredDecal)].texture;
@@ -10687,10 +10793,58 @@ void EditorApp::OpenAuthoredDecalTextureBrowser()
     PrintMessage("texture browser: authored decal texture", this);
 }
 
+void EditorApp::OpenEntityFxTextureBrowser()
+{
+    m_textureBrowserRequested = false;
+    std::string target;
+    const int32_t slotIdx = m_entityFx.textureBrowserSlotIndex;
+    if (m_textureBrowserTarget == TextureBrowserTarget::EntityFxGpuSlot)
+    {
+        if (m_entityFx.selectedBinding < 0 ||
+            size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
+        {
+            m_textureBrowserMaterial.clear();
+            m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+            m_entityFx.textureBrowserSlotIndex = -1;
+            return;
+        }
+        const auto &slots = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)].slots;
+        if (slotIdx < 0 || size_t(slotIdx) >= slots.size())
+        {
+            m_textureBrowserMaterial.clear();
+            m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+            m_entityFx.textureBrowserSlotIndex = -1;
+            return;
+        }
+        target = slots[size_t(slotIdx)].gpu.texture;
+    }
+    else
+    {
+        const auto &slots = m_entityFx.workingRecipe.slots;
+        if (slotIdx < 0 || size_t(slotIdx) >= slots.size())
+        {
+            m_textureBrowserMaterial.clear();
+            m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+            m_entityFx.textureBrowserSlotIndex = -1;
+            return;
+        }
+        target = slots[size_t(slotIdx)].gpu.texture;
+    }
+
+    SelectTextureBrowserCatalogTarget(target);
+    PrintMessage("texture browser: GPU particle texture", this);
+}
+
 void EditorApp::OpenTextureBrowserIfRequested()
 {
     if (!m_textureBrowserRequested)
     {
+        return;
+    }
+    if (m_textureBrowserTarget == TextureBrowserTarget::EntityFxGpuSlot ||
+        m_textureBrowserTarget == TextureBrowserTarget::EntityFxRecipeGpuSlot)
+    {
+        OpenEntityFxTextureBrowser();
         return;
     }
     if (m_textureBrowserTarget != TextureBrowserTarget::MaterialSlot)
@@ -10974,6 +11128,7 @@ void EditorApp::DrawTextureBrowser()
     m_textureBrowserMaterial.clear();
     m_textureBrowserSelection = -1;
     m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
+    m_entityFx.textureBrowserSlotIndex = -1;
 }
 
 void EditorApp::AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot)
@@ -11000,6 +11155,32 @@ void EditorApp::AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextu
     }
 }
 
+void EditorApp::ApplyEntityFxTextureBrowserSelection(const std::string &chosen)
+{
+    ResolveOrLoadTexture(chosen);
+    const int32_t slotIdx = m_entityFx.textureBrowserSlotIndex;
+    if (m_textureBrowserTarget == TextureBrowserTarget::EntityFxGpuSlot &&
+        m_entityFx.selectedBinding >= 0 &&
+        size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+    {
+        auto &slots = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)].slots;
+        if (slotIdx >= 0 && size_t(slotIdx) < slots.size())
+        {
+            slots[size_t(slotIdx)].gpu.texture = chosen;
+            MarkEntityFxEdited(true);
+            PrintMessage(("texture browser: entity FX GPU particle -> " + chosen).c_str(), this);
+        }
+        return;
+    }
+    if (m_textureBrowserTarget == TextureBrowserTarget::EntityFxRecipeGpuSlot &&
+        slotIdx >= 0 && size_t(slotIdx) < m_entityFx.workingRecipe.slots.size())
+    {
+        m_entityFx.workingRecipe.slots[size_t(slotIdx)].gpu.texture = chosen;
+        m_entityFx.recipeModified = true;
+        PrintMessage(("texture browser: recipe GPU particle -> " + chosen).c_str(), this);
+    }
+}
+
 void EditorApp::ApplyTextureBrowserSelection()
 {
     if (m_textureBrowserSelection < 0 ||
@@ -11008,6 +11189,12 @@ void EditorApp::ApplyTextureBrowserSelection()
         return;
     }
     const std::string &chosen = m_textureBrowserCatalog[size_t(m_textureBrowserSelection)].name;
+    if (m_textureBrowserTarget == TextureBrowserTarget::EntityFxGpuSlot ||
+        m_textureBrowserTarget == TextureBrowserTarget::EntityFxRecipeGpuSlot)
+    {
+        ApplyEntityFxTextureBrowserSelection(chosen);
+        return;
+    }
     if (m_textureBrowserTarget == TextureBrowserTarget::AuthoredDecalNew)
     {
         ResolveOrLoadTexture(chosen);

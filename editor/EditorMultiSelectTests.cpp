@@ -21241,6 +21241,389 @@ bool TestParallelOverlayUploadOrderDeterminism()
                  "Parallel UploadEditorOverlaySurfaces (>=8) must preserve back-to-front draw order deterministically");
 }
 
+bool TestResolveBaseEffectsYamlAndBuiltInCatalogPolicy()
+{
+    struct AdapterGuard
+    {
+        ~AdapterGuard() { UnregisterEditorFormatAdapter(); }
+    } guard;
+
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "qray_universal_effects_base_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    const std::filesystem::path dirs[] = {
+        root / "base", root / "d3xp", root / "baseq3", root / "missionpack", root / "id1",
+    };
+    for (const std::filesystem::path &d : dirs)
+    {
+        std::filesystem::create_directories(d, ec);
+        std::ofstream f(d / "qray.effects.yaml", std::ios::binary | std::ios::trunc);
+        f << "version: 1\n";
+    }
+
+    auto dummyCatalog = [](const EditorAssetSource &, const EditorScene &,
+                           std::vector<EditorEffectCatalogEntry> &) {};
+
+    EditorFormatAdapter d3Adapter;
+    d3Adapter.extraBaseGameDirs = { "base" };
+    d3Adapter.populateEffectCatalog = dummyCatalog;
+    RegisterEditorFormatAdapter(d3Adapter);
+
+    const std::string d3Base = ResolveEditorBaseEffectsYamlPath(
+        (root / "d3xp" / "qray.effects.yaml").string(), (root / "d3xp").string(),
+        root.string());
+    const std::string d3Self = ResolveEditorBaseEffectsYamlPath(
+        (root / "base" / "qray.effects.yaml").string(), (root / "base").string(),
+        (root / "base").string());
+    const bool d3SkipBuiltIn = !ShouldAppendEntityFxBuiltInCatalog(GetEditorFormatAdapter());
+
+    EditorFormatAdapter q3Adapter;
+    q3Adapter.extraBaseGameDirs = { "baseq3" };
+    RegisterEditorFormatAdapter(q3Adapter);
+    const std::string q3Base = ResolveEditorBaseEffectsYamlPath(
+        (root / "missionpack" / "qray.effects.yaml").string(), (root / "missionpack").string(),
+        root.string());
+    const bool q3KeepBuiltIn = ShouldAppendEntityFxBuiltInCatalog(GetEditorFormatAdapter());
+
+    UnregisterEditorFormatAdapter();
+    const std::string fallbackBase = ResolveEditorBaseEffectsYamlPath(
+        (root / "hipnotic" / "qray.effects.yaml").string(), (root / "hipnotic").string(),
+        root.string());
+    const bool noAdapterKeepBuiltIn = ShouldAppendEntityFxBuiltInCatalog(nullptr);
+
+    std::filesystem::remove_all(root, ec);
+
+    bool ok = true;
+    ok &= Check(std::filesystem::path(d3Base) == (root / "base" / "qray.effects.yaml"),
+                "d3xp inherits base/qray.effects.yaml via extraBaseGameDirs");
+    ok &= Check(d3Self.empty(), "base/qray.effects.yaml does not inherit itself");
+    ok &= Check(d3SkipBuiltIn, "adapter with populateEffectCatalog suppresses built-in stubs");
+    ok &= Check(std::filesystem::path(q3Base) == (root / "baseq3" / "qray.effects.yaml"),
+                "missionpack inherits baseq3/qray.effects.yaml via extraBaseGameDirs");
+    ok &= Check(q3KeepBuiltIn, "adapter without populateEffectCatalog keeps built-in stubs");
+    ok &= Check(std::filesystem::path(fallbackBase) == (root / "id1" / "qray.effects.yaml"),
+                "no adapter falls back to id1/qray.effects.yaml");
+    ok &= Check(noAdapterKeepBuiltIn, "null adapter keeps built-in stubs");
+    return ok;
+}
+
+bool TestRuntimeStepEntityEffectsResolvesParticleTexture()
+{
+    EditorSceneRuntime rt;
+    EditorTexture tex;
+    tex.name = "textures/particles/spark";
+    tex.width = 4u;
+    tex.height = 4u;
+    tex.rgba.assign(4u * 4u * 4u, 255u);
+    rt.scene.textures.push_back(std::move(tex));
+    constexpr QrMaterial kPoolMat = 777u;
+    rt.textureMaterials.push_back(kPoolMat);
+    rt.textureEmissions.emplace_back();
+    rt.textureIndexByName.emplace("textures/particles/spark", 0);
+
+    qray::fx::EntityEffectsDocument doc;
+    qray::fx::EffectBinding b;
+    b.name = "spark_entity";
+    b.matchType = qray::fx::EffectMatchType::Classname;
+    b.match = "fx_spark_test";
+
+    qray::fx::EffectSlot texSlot = qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
+    texSlot.trigger = qray::fx::EffectSlotTrigger::Continuous;
+    texSlot.gpu.emitter.spawnRate = 20.0f;
+    texSlot.gpu.texture = "textures/particles/spark";
+
+    qray::fx::EffectSlot plainSlot = qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
+    plainSlot.trigger = qray::fx::EffectSlotTrigger::Continuous;
+    plainSlot.gpu.emitter.spawnRate = 10.0f;
+
+    b.slots = { texSlot, plainSlot };
+    doc.bindings.push_back(b);
+    rt.entityEffectsRuntime.SetDocument(doc);
+
+    qray::fx::EntityObservation obs = {};
+    obs.instanceId = 101u;
+    obs.classname = "fx_spark_test";
+    obs.forward[0] = 1.0f;
+    obs.left[1] = 1.0f;
+    obs.up[2] = 1.0f;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x5566));
+    const float camUnits[3] = { 0.0f, 0.0f, 0.0f };
+    rt.StepEntityEffects(dummyInstance, camUnits, 0.016f, &obs, 1u, nullptr);
+
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.entityEffectsRuntime.CollectGpuEmitters(emitters, fields, 16u);
+
+    const char *kFieldIds[] = {
+        "entity_fx.gpu_texture",
+        "material.extra_selector",
+        "entity_fx.original_color_scale",
+        "entity_fx.original_emissive_scale",
+        "entity_fx.original_light_color_tint",
+        "entity_fx.original_light_intensity_scale",
+        "entity_fx.original_light_radius_scale",
+    };
+    bool fieldsOk = true;
+    for (const char *id : kFieldIds)
+    {
+        fieldsOk &= (EditorFindFieldSpec(id) != nullptr);
+    }
+
+    return Check(emitters.size() == 2u, "EditorSceneRuntime emits both GPU particle slots") &&
+           Check(emitters.size() == 2u && emitters[0].burst.material == kPoolMat,
+                 "StepEntityEffects resolves GPU particle texture to pool QrMaterial") &&
+           Check(emitters.size() == 2u && emitters[1].burst.material == QR_NO_MATERIAL,
+                 "StepEntityEffects leaves empty particle texture as QR_NO_MATERIAL") &&
+           Check(fieldsOk, "all new SDK-3/4/5 field catalog IDs are registered");
+}
+
+bool TestExtraMaterialCatalogAndYamlPersistence()
+{
+    struct AdapterGuard
+    {
+        ~AdapterGuard() { UnregisterEditorFormatAdapter(); }
+    } guard;
+
+    EditorFormatAdapter adapter;
+    adapter.populateMaterialCatalog = [](const EditorAssetSource &, const EditorScene &,
+                                         std::vector<EditorExtraMaterialEntry> &out) {
+        out.push_back({ "textures/particles/billow3_glow", "Particle", "", "billow3_glow", "test" });
+        out.push_back({ "textures\\decals\\ballburn01", "Decal", "textures/decals/ballburn01.tga", "", "test" });
+        out.push_back({ "textures/particles/billow3_glow", "Particle", "textures/particles/billow3.tga", "", "test" });
+        out.push_back({ "textures/misc/custom", "", "", "", "test" });
+        out.push_back({ "", "Ignored", "", "", "test" });
+    };
+    RegisterEditorFormatAdapter(adapter);
+
+    EditorAssetSource assets;
+    EditorScene scene;
+    std::vector<EditorExtraMaterialEntry> entries;
+    std::vector<std::string> categories;
+    GetEditorFormatAdapter()->populateMaterialCatalog(assets, scene, entries);
+    NormalizeAndSortExtraMaterialCatalog(entries, categories);
+
+    const std::filesystem::path tmpYaml =
+        std::filesystem::temp_directory_path() / "qray_extra_material_catalog_test.yaml";
+    std::error_code ec;
+    std::filesystem::remove(tmpYaml, ec);
+
+    EditorMaterialsDocument saveDoc;
+    std::string err;
+    saveDoc.Load(tmpYaml.string(), err);
+    EditorMaterialEntry edited;
+    edited.name = entries.size() == 3u ? entries[2].materialName : std::string("textures/particles/billow3_glow");
+    edited.params.baseFactor = 1.75f;
+    edited.params.emissiveEnabled = true;
+    edited.params.emissiveFactor = 3.5f;
+    edited.params.baseTexture = "textures/particles/billow3_hd.png";
+    const std::string merged = saveDoc.WriteMerged({ edited });
+    {
+        std::ofstream out(tmpYaml, std::ios::binary | std::ios::trunc);
+        out << merged;
+    }
+
+    EditorMaterialsDocument loadedDoc;
+    const bool loadedOk = loadedDoc.Load(tmpYaml.string(), err);
+    EditorMaterialParams readParams;
+    const bool readOk = loadedDoc.ReadMaterial("textures/particles/billow3_glow", readParams);
+    std::filesystem::remove(tmpYaml, ec);
+
+    bool ok = true;
+    ok &= Check(entries.size() == 3u, "extra material catalog deduped to 3 entries");
+    if (entries.size() == 3u)
+    {
+        ok &= Check(entries[0].materialName == "textures/decals/ballburn01", "decal entry sorted first");
+        ok &= Check(entries[0].category == "Decal", "decal category preserved");
+        ok &= Check(entries[1].materialName == "textures/misc/custom", "custom entry sorted second");
+        ok &= Check(entries[1].category == "Extra", "empty category defaults to Extra");
+        ok &= Check(entries[2].materialName == "textures/particles/billow3_glow", "particle entry sorted third");
+        ok &= Check(entries[2].previewTexture == "textures/particles/billow3.tga", "duplicate preserves non-empty previewTexture");
+    }
+    ok &= Check(categories.size() == 4u, "categories contain All + 3 unique entries");
+    if (categories.size() == 4u)
+    {
+        ok &= Check(categories[0] == "All", "first category is All");
+        ok &= Check(categories[1] == "Decal", "second category is Decal");
+        ok &= Check(categories[2] == "Extra", "third category is Extra");
+        ok &= Check(categories[3] == "Particle", "fourth category is Particle");
+    }
+    ok &= Check(loadedOk, "reloaded qray.materials.yaml loads cleanly");
+    ok &= Check(readOk, "reloaded extra material entry found");
+    ok &= Check(Near(readParams.baseFactor, 1.75f), "reloaded extra material keeps baseFactor");
+    ok &= Check(readParams.emissiveEnabled, "reloaded extra material keeps emissiveEnabled");
+    ok &= Check(Near(readParams.emissiveFactor, 3.5f),
+                "reloaded extra material keeps emissiveFactor");
+    ok &= Check(readParams.baseTexture == "textures/particles/billow3_hd.png",
+                "reloaded extra material keeps baseTexture");
+    return ok;
+}
+
+void BuildLevelEntityFxTestFixture(EditorScene &scene, qray::fx::EntityEffectsDocument &doc)
+{
+    auto setRotZ90 = [](float rot[3][3]) {
+        rot[0][0] = 0.0f;  rot[0][1] = -1.0f; rot[0][2] = 0.0f;
+        rot[1][0] = 1.0f;  rot[1][1] = 0.0f;  rot[1][2] = 0.0f;
+        rot[2][0] = 0.0f;  rot[2][1] = 0.0f;  rot[2][2] = 1.0f;
+    };
+
+    EditorLevelEntity staticEnt;
+    staticEnt.name = "brazier_1";
+    staticEnt.className = "func_static";
+    staticEnt.category = EditorEntityCategory::Environment;
+    staticEnt.isDynamic = false;
+    staticEnt.bakedIntoWorld = true;
+    EditorLevelEntityPart p0;
+    p0.name = "body";
+    p0.modelPath = "models/props/brazier.lwo";
+    p0.origin[0] = 80.0f; p0.origin[1] = 0.0f; p0.origin[2] = 40.0f;
+    setRotZ90(p0.rotation);
+    EditorLevelEntityPart p1;
+    p1.name = "tip";
+    p1.modelPath = "models/props/flame_tip.lwo";
+    p1.origin[0] = 120.0f; p1.origin[1] = 0.0f; p1.origin[2] = 40.0f;
+    staticEnt.parts = { p0, p1 };
+    scene.levelEntities.push_back(staticEnt);
+
+    EditorLevelEntity monster;
+    monster.name = "imp_1";
+    monster.className = "monster_imp";
+    monster.category = EditorEntityCategory::CharacterMonster;
+    monster.isDynamic = true;
+    monster.bakedIntoWorld = false;
+    EditorLevelEntityPart mp0;
+    mp0.name = "hidden_part";
+    mp0.modelPath = "models/monsters/imp_hidden.md5mesh";
+    mp0.hidden = true;
+    EditorLevelEntityPart mp1;
+    mp1.name = "visible_part";
+    mp1.modelPath = "models/monsters/imp_fireball.md5mesh";
+    mp1.origin[0] = 0.0f; mp1.origin[1] = 40.0f; mp1.origin[2] = 80.0f;
+    monster.parts = { mp0, mp1 };
+    scene.levelEntities.push_back(monster);
+
+    EditorLevelEntity emitter;
+    emitter.name = "emitter_1";
+    emitter.className = "func_emitter";
+    emitter.category = EditorEntityCategory::Environment;
+    emitter.isDynamic = false;
+    emitter.origin[0] = 40.0f; emitter.origin[1] = 80.0f; emitter.origin[2] = 0.0f;
+    scene.levelEntities.push_back(emitter);
+
+    EditorLevelEntity barrel;
+    barrel.name = "barrel_1";
+    barrel.className = "moveable_barrel";
+    barrel.category = EditorEntityCategory::MoveableProp;
+    barrel.isDynamic = true;
+    EditorLevelEntityPart bp;
+    bp.name = "fx";
+    bp.modelPath = "fx/barrel_fire.prt";
+    bp.origin[0] = 160.0f; bp.origin[1] = 40.0f; bp.origin[2] = 0.0f;
+    barrel.parts = { bp };
+    scene.levelEntities.push_back(barrel);
+
+    auto addGpuBinding = [&](const char *name, qray::fx::EffectMatchType mt, const char *match) {
+        qray::fx::EffectBinding b;
+        b.name = name;
+        b.matchType = mt;
+        b.match = match;
+        qray::fx::EffectSlot gpu =
+            qray::fx::MakeDefaultEffectSlot(qray::fx::EffectSlotType::GpuParticles);
+        gpu.trigger = qray::fx::EffectSlotTrigger::Continuous;
+        gpu.gpu.emitter.spawnRate = 12.0f;
+        b.slots = { gpu };
+        doc.bindings.push_back(b);
+    };
+    addGpuBinding("b_static", qray::fx::EffectMatchType::Classname, "func_static");
+    addGpuBinding("b_tip", qray::fx::EffectMatchType::Model, "flame_tip.lwo");
+    addGpuBinding("b_imp", qray::fx::EffectMatchType::Classname, "monster_imp");
+    addGpuBinding("b_emitter", qray::fx::EffectMatchType::Classname, "func_emitter");
+    addGpuBinding("b_barrel_prt", qray::fx::EffectMatchType::ParticleDecl, "barrel_fire.prt");
+}
+
+bool TestCollectLevelEntityFxObservationsAndRuntimeStep()
+{
+    EditorSceneRuntime rt;
+    qray::fx::EntityEffectsDocument doc;
+    BuildLevelEntityFxTestFixture(rt.scene, doc);
+    rt.entityEffectsRuntime.SetDocument(doc);
+
+    const uint32_t defaultMask = (1u << uint32_t(EditorEntityCategory::LightFixture)) |
+                                 (1u << uint32_t(EditorEntityCategory::Environment)) |
+                                 (1u << uint32_t(EditorEntityCategory::MoveableProp));
+    std::vector<qray::fx::EntityObservation> obsDefault;
+    CollectLevelEntityFxObservations(rt.scene, rt.entityEffectsRuntime,
+                                     { true, defaultMask }, obsDefault);
+
+    bool ok = Check(obsDefault.size() == 4u, "default mask collects 4 observations (skips monster_imp)");
+    const uint64_t idE0P0 = MakeLevelEntityFxInstanceId(0u, 1u);
+    const uint64_t idE0P1 = MakeLevelEntityFxInstanceId(0u, 2u);
+    const uint64_t idE1P1 = MakeLevelEntityFxInstanceId(1u, 2u);
+    const uint64_t idE2 = MakeLevelEntityFxInstanceId(2u, 0u);
+    const uint64_t idE3P0 = MakeLevelEntityFxInstanceId(3u, 1u);
+
+    if (obsDefault.size() == 4u)
+    {
+        const auto &o0 = obsDefault[0];
+        ok &= Check(o0.instanceId == idE0P0, "entity 0 part 0 stable instanceId");
+        ok &= Check(o0.classname != nullptr && std::string(o0.classname) == "func_static",
+                    "entity 0 part 0 carries classname");
+        ok &= Check(Near(o0.origin[0], 2.0f) && Near(o0.origin[1], 0.0f) && Near(o0.origin[2], 1.0f),
+                    "entity 0 part 0 converts origin to meters");
+        ok &= Check(Near(o0.forward[0], 0.0f) && Near(o0.forward[1], 1.0f) && Near(o0.forward[2], 0.0f),
+                    "entity 0 part 0 extracts rotated forward axis");
+        ok &= Check(Near(o0.left[0], -1.0f) && Near(o0.left[1], 0.0f) && Near(o0.left[2], 0.0f),
+                    "entity 0 part 0 extracts rotated left axis");
+        ok &= Check(obsDefault[1].instanceId == idE0P1 && obsDefault[1].classname == nullptr,
+                    "entity 0 part 1 does not duplicate classname");
+        ok &= Check(obsDefault[2].instanceId == idE2 && obsDefault[2].model == nullptr,
+                    "partless func_emitter collected");
+        ok &= Check(obsDefault[3].instanceId == idE3P0 && obsDefault[3].particleDecl != nullptr,
+                    "moveable_barrel .prt exposes particleDecl");
+    }
+
+    const uint32_t allMask = defaultMask | (1u << uint32_t(EditorEntityCategory::CharacterMonster));
+    std::vector<qray::fx::EntityObservation> obsAll;
+    CollectLevelEntityFxObservations(rt.scene, rt.entityEffectsRuntime,
+                                     { true, allMask }, obsAll);
+    ok &= Check(obsAll.size() == 5u, "enabling CharacterMonster adds monster_imp");
+    if (obsAll.size() == 5u)
+    {
+        ok &= Check(obsAll[0].instanceId == idE0P0 && obsAll[1].instanceId == idE0P1 &&
+                        obsAll[3].instanceId == idE2 && obsAll[4].instanceId == idE3P0,
+                    "instanceIds stay invariant when category filter changes");
+        ok &= Check(obsAll[2].instanceId == idE1P1, "monster_imp skips hidden part 0");
+    }
+
+    std::vector<qray::fx::EntityObservation> obsStaticOnly;
+    CollectLevelEntityFxObservations(rt.scene, rt.entityEffectsRuntime,
+                                     { false, allMask }, obsStaticOnly);
+    ok &= Check(obsStaticOnly.size() == 3u, "hiding dynamic entities keeps static/baked only");
+    if (obsStaticOnly.size() == 3u)
+    {
+        ok &= Check(obsStaticOnly[0].instanceId == idE0P0 && obsStaticOnly[1].instanceId == idE0P1 &&
+                        obsStaticOnly[2].instanceId == idE2,
+                    "static entity instanceIds remain unchanged when dynamics hidden");
+    }
+
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x7788));
+    const float camUnits[3] = { 0.0f, 0.0f, 0.0f };
+    rt.StepEntityEffects(dummyInstance, camUnits, 0.016f, obsDefault.data(), obsDefault.size(),
+                         nullptr);
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.entityEffectsRuntime.CollectGpuEmitters(emitters, fields, 16u);
+    ok &= Check(emitters.size() == 4u, "StepEntityEffects emits 4 live GPU emitters from levelEntities");
+    if (!emitters.empty())
+    {
+        ok &= Check(Near(emitters[0].burst.origin.data[0], 2.0f) &&
+                        Near(emitters[0].burst.direction.data[1], 1.0f),
+                    "rotated levelEntity emitter inherits metric origin and rotated direction");
+    }
+    return ok;
+}
+
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
     TestMixedAggregationAndBatchOverwrite,
@@ -21382,6 +21765,10 @@ constexpr TestFn kTests[] = {
     TestEditorCameraSpeedWheelAdjust,
     TestEditorParallelForAndWorkerCount,
     TestParallelOverlayUploadOrderDeterminism,
+    TestResolveBaseEffectsYamlAndBuiltInCatalogPolicy,
+    TestRuntimeStepEntityEffectsResolvesParticleTexture,
+    TestExtraMaterialCatalogAndYamlPersistence,
+    TestCollectLevelEntityFxObservationsAndRuntimeStep,
 };
 
 } // namespace

@@ -201,6 +201,11 @@ struct EffectBinding
     bool                           hideOriginal = false;
     bool                           keepOriginalLight = false;
     float                          scale = 1.0f;
+    float                          originalColorScale = 1.0f;
+    float                          originalEmissiveScale = 1.0f;
+    float                          originalLightColorTint[3] = { 1.0f, 1.0f, 1.0f };
+    float                          originalLightIntensityScale = 1.0f;
+    float                          originalLightRadiusScale = 1.0f;
     std::vector<EffectSlot>        slots;
     std::vector<std::string>       extraLines;
 
@@ -1366,6 +1371,45 @@ inline bool ApplyEffectSlotField(std::string_view key, std::string_view value, E
     return ApplyEffectSlotLightField(key, value, slot.light);
 }
 
+inline bool ApplyBindingOriginalModifierField(std::string_view key, std::string_view value,
+                                              EffectBinding &binding)
+{
+    if (key == "original_color_scale")
+    {
+        binding.originalColorScale =
+            std::clamp(FloatOf(value, binding.originalColorScale), 0.0f, 20.0f);
+        return true;
+    }
+    if (key == "original_emissive_scale")
+    {
+        binding.originalEmissiveScale =
+            std::clamp(FloatOf(value, binding.originalEmissiveScale), 0.0f, 20.0f);
+        return true;
+    }
+    if (key == "original_light_color_tint")
+    {
+        ParseVec3(value, binding.originalLightColorTint);
+        for (float &ch : binding.originalLightColorTint)
+        {
+            ch = std::clamp(ch, 0.0f, 4.0f);
+        }
+        return true;
+    }
+    if (key == "original_light_intensity_scale")
+    {
+        binding.originalLightIntensityScale =
+            std::clamp(FloatOf(value, binding.originalLightIntensityScale), 0.0f, 20.0f);
+        return true;
+    }
+    if (key == "original_light_radius_scale")
+    {
+        binding.originalLightRadiusScale =
+            std::clamp(FloatOf(value, binding.originalLightRadiusScale), 0.05f, 20.0f);
+        return true;
+    }
+    return false;
+}
+
 inline bool ApplyBindingField(std::string_view key, std::string_view value, EffectBinding &binding)
 {
     if (key == "name")
@@ -1413,7 +1457,7 @@ inline bool ApplyBindingField(std::string_view key, std::string_view value, Effe
         binding.scale = std::clamp(FloatOf(value, binding.scale), 0.05f, 20.0f);
         return true;
     }
-    return false;
+    return ApplyBindingOriginalModifierField(key, value, binding);
 }
 
 inline bool ApplyRecipeField(std::string_view key, std::string_view value, EffectRecipe &recipe)
@@ -2041,6 +2085,34 @@ inline void RenderEffectSlotYaml(const EffectSlot &slot, const std::string &head
     }
 }
 
+inline void RenderBindingOriginalModifierYaml(const EffectBinding &binding, std::string &out)
+{
+    if (std::fabs(binding.originalColorScale - 1.0f) > 1e-4f)
+    {
+        out += "    original_color_scale: " + FormatFloat(binding.originalColorScale) + "\n";
+    }
+    if (std::fabs(binding.originalEmissiveScale - 1.0f) > 1e-4f)
+    {
+        out += "    original_emissive_scale: " + FormatFloat(binding.originalEmissiveScale) + "\n";
+    }
+    if (std::fabs(binding.originalLightColorTint[0] - 1.0f) > 1e-4f ||
+        std::fabs(binding.originalLightColorTint[1] - 1.0f) > 1e-4f ||
+        std::fabs(binding.originalLightColorTint[2] - 1.0f) > 1e-4f)
+    {
+        out += "    original_light_color_tint: " + FormatVec3(binding.originalLightColorTint) + "\n";
+    }
+    if (std::fabs(binding.originalLightIntensityScale - 1.0f) > 1e-4f)
+    {
+        out += "    original_light_intensity_scale: " +
+               FormatFloat(binding.originalLightIntensityScale) + "\n";
+    }
+    if (std::fabs(binding.originalLightRadiusScale - 1.0f) > 1e-4f)
+    {
+        out += "    original_light_radius_scale: " +
+               FormatFloat(binding.originalLightRadiusScale) + "\n";
+    }
+}
+
 inline void RenderEffectBindingYaml(const EffectBinding &binding, std::string &out)
 {
     out += "  - name: " + (binding.name.empty() ? std::string("effect") : binding.name) + "\n";
@@ -2070,6 +2142,7 @@ inline void RenderEffectBindingYaml(const EffectBinding &binding, std::string &o
     {
         out += "    scale: " + FormatFloat(binding.scale) + "\n";
     }
+    RenderBindingOriginalModifierYaml(binding, out);
     for (const std::string &extra : binding.extraLines)
     {
         out += "    " + extra + "\n";
@@ -2220,7 +2293,20 @@ struct EntityEffectHostCallbacks
     uint32_t (*clusterAt)(const float posMeters[3], void *user) = nullptr;
     bool (*resolveAttachTag)(const char *tag, const EntityObservation &obs,
                              float outLocalOffsetMeters[3], void *user) = nullptr;
+    QrMaterial (*resolveTextureMaterial)(const char *texturePath, void *user) = nullptr;
     void *user = nullptr;
+};
+
+struct OriginalEffectModifiers
+{
+    bool  matched = false;
+    bool  hideOriginal = false;
+    bool  keepOriginalLight = false;
+    float colorScale = 1.0f;
+    float emissiveScale = 1.0f;
+    float lightColorTint[3] = { 1.0f, 1.0f, 1.0f };
+    float lightIntensityScale = 1.0f;
+    float lightRadiusScale = 1.0f;
 };
 
 struct EntityEffectLightOutput
@@ -2421,6 +2507,44 @@ public:
             return true;
         }
         return false;
+    }
+
+    OriginalEffectModifiers QueryOriginalModifiers(const char *classname, const char *model,
+                                                   const char *particleDecl,
+                                                   const char *eventTag = nullptr) const
+    {
+        OriginalEffectModifiers out;
+        const CompiledTable *t = table_.load(std::memory_order_acquire);
+        if (!t)
+        {
+            return out;
+        }
+        const std::string cls = detail::Lowercase(detail::Trim(classname ? classname : ""));
+        const std::string mdl = NormalizeEffectMatchKey(model ? model : "");
+        const std::string decl = NormalizeEffectMatchKey(particleDecl ? particleDecl : "");
+        const std::string ev = NormalizeEffectMatchKey(eventTag ? eventTag : "");
+
+        std::vector<size_t> cand;
+        GatherMatchingRules(*t, cls, mdl, decl, "", cand);
+        for (size_t idx : cand)
+        {
+            const CompiledRule &rule = t->rules[idx];
+            if (!MatchEventFilter(rule.filterNorm, ev))
+            {
+                continue;
+            }
+            out.matched = true;
+            out.hideOriginal = out.hideOriginal || rule.binding.hideOriginal;
+            out.keepOriginalLight = out.keepOriginalLight || rule.binding.keepOriginalLight;
+            out.colorScale *= rule.binding.originalColorScale;
+            out.emissiveScale *= rule.binding.originalEmissiveScale;
+            out.lightColorTint[0] *= rule.binding.originalLightColorTint[0];
+            out.lightColorTint[1] *= rule.binding.originalLightColorTint[1];
+            out.lightColorTint[2] *= rule.binding.originalLightColorTint[2];
+            out.lightIntensityScale *= rule.binding.originalLightIntensityScale;
+            out.lightRadiusScale *= rule.binding.originalLightRadiusScale;
+        }
+        return out;
     }
 
     bool ShouldHideEvent(const char *eventName, const char *particleDecl,
@@ -3697,6 +3821,15 @@ private:
         return std::clamp(1.0f + light.flickerAmplitude * float(wave), 0.05f, 2.5f);
     }
 
+    QrMaterial ResolveParticleTextureMaterial(const std::string &texturePath) const
+    {
+        if (texturePath.empty() || host_.resolveTextureMaterial == nullptr)
+        {
+            return QR_NO_MATERIAL;
+        }
+        return host_.resolveTextureMaterial(texturePath.c_str(), host_.user);
+    }
+
     QrParticleEmitterInfo BuildGpuEmitterInfo(const GpuParticleSlotSpec &gpu, const SlotPose &pose,
                                               const float velocity[3], uint64_t uid) const
     {
@@ -3708,6 +3841,7 @@ private:
         info.burst = layer.burst;
         info.burst.origin = { { pose.origin.x, pose.origin.y, pose.origin.z } };
         info.burst.direction = { { pose.direction.x, pose.direction.y, pose.direction.z } };
+        info.burst.material = ResolveParticleTextureMaterial(gpu.texture);
         info.burst.cluster = pose.cluster;
         info.burst.count = 1u;
         info.burst.sizeStartMin *= pose.scale;
@@ -3831,6 +3965,7 @@ private:
             QrParticleBurstInfo b = layer.burst;
             b.origin = { { pose.origin.x, pose.origin.y, pose.origin.z } };
             b.direction = { { pose.direction.x, pose.direction.y, pose.direction.z } };
+            b.material = ResolveParticleTextureMaterial(slot.gpu.texture);
             b.cluster = pose.cluster;
             b.count = std::max(1u, slot.gpu.burstCount);
             b.sizeStartMin *= pose.scale;

@@ -887,6 +887,15 @@ struct EditorEffectCatalogEntry
     std::string source;
 };
 
+struct EditorExtraMaterialEntry
+{
+    std::string materialName;
+    std::string category;
+    std::string previewTexture;
+    std::string displayName;
+    std::string source;
+};
+
 struct EditorLaunchCommand
 {
     std::string executable;
@@ -946,7 +955,12 @@ struct EditorFormatAdapter
     std::string (*findDefaultGameDir)() = nullptr;
     void (*populateEffectCatalog)(const EditorAssetSource &assets, const EditorScene &scene,
                                   std::vector<EditorEffectCatalogEntry> &outEntries) = nullptr;
+    void (*populateMaterialCatalog)(const EditorAssetSource &assets, const EditorScene &scene,
+                                    std::vector<EditorExtraMaterialEntry> &outEntries) = nullptr;
 };
+
+void NormalizeAndSortExtraMaterialCatalog(std::vector<EditorExtraMaterialEntry> &entries,
+                                          std::vector<std::string> &outCategories);
 
 void RegisterEditorFormatAdapter(const EditorFormatAdapter &adapter);
 const EditorFormatAdapter *GetEditorFormatAdapter();

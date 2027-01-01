@@ -104,6 +104,8 @@ public:
         MaterialSlot = 0,
         AuthoredDecalNew = 1,
         AuthoredDecalSelected = 2,
+        EntityFxGpuSlot = 3,
+        EntityFxRecipeGpuSlot = 4,
     };
 
     static void AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot);
@@ -604,6 +606,17 @@ private:
     bool MatchesMaterialStatusFilter(const std::string &matName,
                                      const EditorMaterialParams &mp) const;
     std::vector<int32_t> CollectFilteredMaterialIndices(int32_t &outComboSel) const;
+    void RebuildExtraMaterialCatalog();
+    int32_t EnsureExtraMaterial(const EditorExtraMaterialEntry &entry);
+    std::string FindExtraMaterialPreviewTexture(const std::string &matName) const;
+    int32_t ResolveMaterialTextureWithCatalogFallback(const std::string &name);
+    int32_t ResolveMaterialDiffuseTexture(const std::string &matName,
+                                          const EditorMaterialParams &params);
+    std::vector<int32_t> CollectFilteredExtraMaterials(int32_t &outComboSel) const;
+    std::string FormatExtraMaterialListLabel(const EditorExtraMaterialEntry &entry) const;
+    void DrawExtraMaterialsTabSection();
+    void DrawMaterialLiveTexturePreviewCard(int32_t materialIndex,
+                                            const EditorExtraMaterialEntry *extraEntry);
     void DrawMaterialEditorMaterialsTab();
     void DrawMaterialEditorModelsTab();
     void DrawModelTabSkinSelector();
@@ -721,7 +734,12 @@ private:
     void DrawEntityFxSlotActions(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
                                  size_t slotIndex, int32_t &deleteSlot, bool &ioEdited);
     bool DrawEntityFxSlotBody(qray::fx::EffectSlot &slot, const qray::fx::EffectSlot *baseSlot,
-                              qray::fx::EffectBindingSection section);
+                              qray::fx::EffectBindingSection section,
+                              bool *outBrowseGpuTexture = nullptr);
+    static uint32_t PreviewClusterAtMeters(const float posMeters[3], void *user);
+    static bool PreviewPointInSolidMeters(const float posMeters[3], void *user);
+    static QrMaterial PreviewResolveTextureMaterial(const char *texturePath, void *user);
+    void OpenEntityFxTextureBrowser();
     void DrawEntityFxRecipesSection();
     void DrawEntityFxRecipeCreateButtons();
     void DrawEntityFxRecipeSelector();
@@ -912,6 +930,7 @@ private:
     void HandleLightModePick(const float direction[3], float surfaceDistance, bool hitSurface);
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
     void OpenTextureBrowserForAuthoredDecal(bool forSelectedDecal);
+    void ApplyEntityFxTextureBrowserSelection(const std::string &chosen);
     void ApplyTextureBrowserSelection();
     void ClearOverlayModeTransientState();
     void DrawOverlaysEditorPanel();
@@ -1607,6 +1626,7 @@ private:
 
         int32_t selectedBinding = -1;
         int32_t selectedSlot = -1;
+        int32_t textureBrowserSlotIndex = -1;
         qray::fx::EffectBinding bindingClipboard;
         bool hasBindingClipboard = false;
         qray::fx::EffectSlot slotClipboard;
@@ -1724,6 +1744,13 @@ private:
     bool m_surfacesChanged = false;
     EditorSurfaceLevelState m_baselineSurfaceState;
 
+    std::unordered_set<std::string> m_levelMaterialNames;
+    std::vector<EditorExtraMaterialEntry> m_extraMaterialCatalog;
+    std::vector<std::string> m_extraMaterialCategories;
+    std::unordered_map<std::string, std::string> m_extraMaterialPreviewByName;
+    int32_t m_matSourceMode = 0;
+    int32_t m_matExtraCategoryFilter = 0;
+    int32_t m_selectedExtraMaterial = -1;
     int32_t m_matStatusFilter = 0;
     bool m_matEmissiveOnly = false;
     bool m_matModifiedOnly = false;

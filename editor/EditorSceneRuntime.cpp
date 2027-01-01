@@ -5702,6 +5702,69 @@ void EditorSceneRuntime::StepAndUploadLevelEffects(QrInstance instance, const fl
     }
 }
 
+QrMaterial EditorSceneRuntime::EditorResolveTextureMaterial(const char *texturePath, void *user)
+{
+    auto *rt = static_cast<EditorSceneRuntime *>(user);
+    if (rt == nullptr)
+    {
+        return QR_NO_MATERIAL;
+    }
+    const EditorAssetSource *assets =
+        rt->m_entityEffectsAssets != nullptr ? rt->m_entityEffectsAssets
+                                             : rt->m_boundEntityEffectsAssets;
+    return rt->ResolveParticleTextureMaterial(rt->m_entityEffectsInstance, assets, texturePath);
+}
+
+QrMaterial EditorSceneRuntime::ResolveParticleTextureMaterial(QrInstance instance,
+                                                              const EditorAssetSource *assets,
+                                                              const char *texturePath)
+{
+    if (instance == nullptr || texturePath == nullptr || texturePath[0] == '\0')
+    {
+        return QR_NO_MATERIAL;
+    }
+    auto resolveOne = [&](const std::string &path) -> QrMaterial {
+        if (path.empty())
+        {
+            return QR_NO_MATERIAL;
+        }
+        int32_t texIdx = -1;
+        if (assets != nullptr)
+        {
+            texIdx = ResolveOrLoadTexture(instance, *assets, path, true);
+        }
+        else
+        {
+            texIdx = TextureIndexByName(NormalizeEditorAssetPath(path));
+            if (texIdx >= 0)
+            {
+                MaterializeDeferredPoolSlot(instance, size_t(texIdx), scene, textureMaterials,
+                                            textureEmissions);
+            }
+        }
+        if (texIdx >= 0 && size_t(texIdx) < textureMaterials.size())
+        {
+            return textureMaterials[size_t(texIdx)];
+        }
+        return QR_NO_MATERIAL;
+    };
+
+    const int32_t matIdx = materials.IndexOf(texturePath);
+    if (matIdx >= 0)
+    {
+        const EditorMaterialParams &params = materials.At(size_t(matIdx));
+        if (!params.baseTexture.empty())
+        {
+            if (const QrMaterial resolved = resolveOne(params.baseTexture);
+                resolved != QR_NO_MATERIAL)
+            {
+                return resolved;
+            }
+        }
+    }
+    return resolveOne(texturePath);
+}
+
 void EditorSceneRuntime::SyncEntityEffectsCallbacks()
 {
     if (entityEffectsCallbacksBound)
@@ -5711,6 +5774,7 @@ void EditorSceneRuntime::SyncEntityEffectsCallbacks()
     qray::fx::EntityEffectHostCallbacks cb;
     cb.pointInSolid = EditorPointInSolidMeters;
     cb.clusterAt = EditorClusterAtMeters;
+    cb.resolveTextureMaterial = EditorResolveTextureMaterial;
     cb.user = this;
     entityEffectsRuntime.SetHostCallbacks(cb);
     entityEffectsCallbacksBound = true;
@@ -5757,9 +5821,25 @@ bool EditorSceneRuntime::ReloadEntityEffectsNow(std::string *outSummary)
 void EditorSceneRuntime::StepEntityEffects(QrInstance instance, const float cameraUnits[3],
                                            float deltaSeconds,
                                            const qray::fx::EntityObservation *entities,
-                                           size_t entityCount)
+                                           size_t entityCount, const EditorAssetSource *assets)
 {
     SyncEntityEffectsCallbacks();
+    struct EntityEffectsCallScope
+    {
+        QrInstance &dstInstance;
+        const EditorAssetSource *&dstAssets;
+        QrInstance prevInstance;
+        const EditorAssetSource *prevAssets;
+        ~EntityEffectsCallScope()
+        {
+            dstInstance = prevInstance;
+            dstAssets = prevAssets;
+        }
+    } scope{ m_entityEffectsInstance, m_entityEffectsAssets, m_entityEffectsInstance,
+             m_entityEffectsAssets };
+    m_entityEffectsInstance = instance;
+    m_entityEffectsAssets = assets;
+
     const float dt = std::clamp(deltaSeconds, 0.0f, 0.1f);
     entityEffectsSimTime += double(dt);
     const float camMeters[3] = {
@@ -6092,6 +6172,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     levelEffectsRuntime.Reset();
     entityEffectsRuntime.Reset();
     entityEffectsSimTime = 0.0;
+    m_entityEffectsInstance = nullptr;
+    m_entityEffectsAssets = nullptr;
     particleEmitters.clear();
     vectorFields.clear();
     resolvedMediumVolumes.clear();
@@ -6115,6 +6197,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
 void EditorSceneRuntime::ResetGpuHandlesOnly()
 {
     ResetDerivedGpuHandles();
+    m_entityEffectsInstance = nullptr;
+    m_entityEffectsAssets = nullptr;
     textureMaterials.clear();
     textureEmissions.clear();
     textureIndexByName.clear();

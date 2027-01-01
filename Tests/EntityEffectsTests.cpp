@@ -1235,6 +1235,207 @@ void TestSubmitBurstsDrainsOnce()
     Check(leftover.empty(), "TakeBursts empty after SubmitBursts");
 }
 
+void TestGpuParticleTextureCallback()
+{
+    struct TexCtx
+    {
+        int calls = 0;
+        std::string lastPath;
+        QrMaterial returned = 42u;
+    } ctx;
+
+    auto resolveTex = [](const char *path, void *user) -> QrMaterial {
+        auto *c = static_cast<TexCtx *>(user);
+        ++c->calls;
+        c->lastPath = path ? path : "";
+        return c->lastPath == "textures/particles/spark" ? c->returned : QR_NO_MATERIAL;
+    };
+
+    EntityEffectsDocument doc;
+    EffectBinding b;
+    b.name = "textured_particles";
+    b.matchType = EffectMatchType::Classname;
+    b.match = "plasma_bolt";
+
+    EffectSlot contTextured = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    contTextured.name = "cont_tex";
+    contTextured.trigger = EffectSlotTrigger::Continuous;
+    contTextured.gpu.emitter.spawnRate = 20.0f;
+    contTextured.gpu.texture = "textures/particles/spark";
+
+    EffectSlot contPlain = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    contPlain.name = "cont_plain";
+    contPlain.trigger = EffectSlotTrigger::Continuous;
+    contPlain.gpu.emitter.spawnRate = 10.0f;
+
+    EffectSlot burstTextured = MakeDefaultEffectSlot(EffectSlotType::GpuParticles);
+    burstTextured.name = "burst_tex";
+    burstTextured.trigger = EffectSlotTrigger::OnSpawn;
+    burstTextured.gpu.burstCount = 8u;
+    burstTextured.gpu.texture = "textures/particles/spark";
+
+    b.slots = { contTextured, contPlain, burstTextured };
+    doc.bindings.push_back(b);
+
+    EntityEffectsRuntime rt;
+    EntityEffectHostCallbacks cb;
+    cb.resolveTextureMaterial = resolveTex;
+    cb.user = &ctx;
+    rt.SetHostCallbacks(cb);
+    rt.SetDocument(doc);
+
+    const float cam[3] = { 0.0f, 0.0f, 0.0f };
+    EntityObservation obs = {};
+    obs.instanceId = 7u;
+    obs.classname = "plasma_bolt";
+    obs.forward[0] = 1.0f;
+    obs.left[1] = 1.0f;
+    obs.up[2] = 1.0f;
+    rt.Step(0.016, 0.016f, false, cam, &obs, 1);
+
+    std::vector<QrParticleEmitterInfo> emitters;
+    std::vector<QrVectorFieldVolume> fields;
+    rt.CollectGpuEmitters(emitters, fields, 16u);
+    Check(emitters.size() == 2u, "two continuous GPU emitters emitted");
+    if (emitters.size() == 2u)
+    {
+        Check(emitters[0].burst.material == 42u, "continuous textured emitter resolves material");
+        Check(emitters[1].burst.material == QR_NO_MATERIAL,
+              "continuous untextured emitter keeps QR_NO_MATERIAL");
+    }
+
+    std::vector<QrParticleBurstInfo> bursts;
+    rt.TakeBursts(bursts);
+    Check(bursts.size() == 1u && bursts[0].material == 42u,
+          "OnSpawn burst resolves textured material");
+    Check(ctx.calls == 2, "callback skipped for empty texture path");
+
+    EntityEffectsRuntime rtNoCb;
+    rtNoCb.SetDocument(doc);
+    rtNoCb.Step(0.016, 0.016f, false, cam, &obs, 1);
+    emitters.clear();
+    rtNoCb.CollectGpuEmitters(emitters, fields, 16u);
+    Check(emitters.size() == 2u && emitters[0].burst.material == QR_NO_MATERIAL,
+          "null resolveTextureMaterial falls back safely to QR_NO_MATERIAL");
+}
+
+void CheckOriginalModifierDefaultsOmitted()
+{
+    EntityEffectsDocument defaultDoc;
+    EffectBinding defB;
+    defB.name = "neutral";
+    defB.matchType = EffectMatchType::Classname;
+    defB.match = "torch";
+    defaultDoc.bindings.push_back(defB);
+    const std::string defYaml = FormatEntityEffectsYaml(defaultDoc);
+    Check(defYaml.find("original_color_scale") == std::string::npos,
+          "neutral original_color_scale omitted");
+    Check(defYaml.find("original_emissive_scale") == std::string::npos,
+          "neutral original_emissive_scale omitted");
+    Check(defYaml.find("original_light_color_tint") == std::string::npos,
+          "neutral original_light_color_tint omitted");
+    Check(defYaml.find("original_light_intensity_scale") == std::string::npos,
+          "neutral original_light_intensity_scale omitted");
+    Check(defYaml.find("original_light_radius_scale") == std::string::npos,
+          "neutral original_light_radius_scale omitted");
+}
+
+void CheckOriginalModifierClamping()
+{
+    const char *clampYaml = R"(
+version: 1
+entity_fx:
+  - name: clamped
+    match_type: classname
+    match: flare
+    original_color_scale: -5
+    original_emissive_scale: 99
+    original_light_color_tint: -1 2 9
+    original_light_intensity_scale: -2
+    original_light_radius_scale: 0.001
+)";
+    EntityEffectsDocument clampedDoc;
+    Check(ParseEntityEffectsYaml(clampYaml, clampedDoc), "parse out-of-range modifiers");
+    if (clampedDoc.bindings.size() != 1u)
+    {
+        Check(false, "clamped doc has 1 binding");
+        return;
+    }
+    const EffectBinding &cb = clampedDoc.bindings[0];
+    Check(Near(cb.originalColorScale, 0.0f), "color scale clamped to 0");
+    Check(Near(cb.originalEmissiveScale, 20.0f), "emissive scale clamped to 20");
+    Check(Near(cb.originalLightColorTint[0], 0.0f), "tint R clamped to 0");
+    Check(Near(cb.originalLightColorTint[1], 2.0f), "tint G preserved");
+    Check(Near(cb.originalLightColorTint[2], 4.0f), "tint B clamped to 4");
+    Check(Near(cb.originalLightIntensityScale, 0.0f), "intensity scale clamped to 0");
+    Check(Near(cb.originalLightRadiusScale, 0.05f), "radius scale clamped to 0.05");
+}
+
+void CheckOriginalModifierQueries(const EntityEffectsDocument &parsed)
+{
+    EntityEffectsRuntime rt;
+    rt.SetDocument(parsed);
+    const OriginalEffectModifiers miss = rt.QueryOriginalModifiers("other", "other.mdl", nullptr);
+    Check(!miss.matched, "unmatched QueryOriginalModifiers matched is false");
+    Check(Near(miss.colorScale, 1.0f), "unmatched colorScale neutral");
+    Check(Near(miss.lightIntensityScale, 1.0f), "unmatched lightIntensityScale neutral");
+
+    const OriginalEffectModifiers single =
+        rt.QueryOriginalModifiers("torch_fire", "other.mdl", nullptr);
+    Check(single.matched, "single-rule matched is true");
+    Check(Near(single.colorScale, 0.5f), "single-rule colorScale");
+    Check(Near(single.emissiveScale, 2.0f), "single-rule emissiveScale");
+    Check(Near(single.lightColorTint[0], 1.0f), "single-rule tint R");
+    Check(Near(single.lightColorTint[1], 0.5f), "single-rule tint G");
+    Check(Near(single.lightColorTint[2], 0.25f), "single-rule tint B");
+    Check(Near(single.lightIntensityScale, 1.5f), "single-rule intensity");
+    Check(Near(single.lightRadiusScale, 0.8f), "single-rule radius");
+
+    const OriginalEffectModifiers multi =
+        rt.QueryOriginalModifiers("torch_fire", "flame.mdl", nullptr);
+    Check(multi.matched, "multi-rule matched is true");
+    Check(multi.keepOriginalLight, "multi-rule ORs keepOriginalLight");
+    Check(Near(multi.lightIntensityScale, 3.0f), "multi-rule multiplies intensity");
+    Check(Near(multi.colorScale, 0.5f), "multi-rule preserves colorScale");
+    Check(Near(multi.lightRadiusScale, 0.8f), "multi-rule preserves radiusScale");
+}
+
+void TestOriginalEffectModifiersYamlAndQuery()
+{
+    CheckOriginalModifierDefaultsOmitted();
+
+    const char *modYaml = R"(
+version: 1
+entity_fx:
+  - name: tint_a
+    match_type: classname
+    match: torch_fire
+    original_color_scale: 0.5
+    original_emissive_scale: 2.0
+    original_light_color_tint: 1 0.5 0.25
+    original_light_intensity_scale: 1.5
+    original_light_radius_scale: 0.8
+  - name: tint_b
+    match_type: model
+    match: flame.mdl
+    keep_original_light: true
+    original_light_intensity_scale: 2.0
+)";
+    EntityEffectsDocument parsed;
+    Check(ParseEntityEffectsYaml(modYaml, parsed), "parse original modifiers YAML");
+    Check(parsed.bindings.size() == 2u, "parsed 2 modifier bindings");
+    if (parsed.bindings.size() == 2u)
+    {
+        const std::string saved = FormatEntityEffectsYaml(parsed);
+        EntityEffectsDocument reparsed;
+        Check(ParseEntityEffectsYaml(saved, reparsed), "reparse original modifiers YAML");
+        Check(reparsed == parsed, "original modifiers round-trip identically");
+    }
+
+    CheckOriginalModifierClamping();
+    CheckOriginalModifierQueries(parsed);
+}
+
 } // namespace
 
 int main()
@@ -1254,6 +1455,8 @@ int main()
     TestSmokeDisabledRoundTrip();
     TestBaseDocumentMergeAndFallback();
     TestSubmitBurstsDrainsOnce();
+    TestGpuParticleTextureCallback();
+    TestOriginalEffectModifiersYamlAndQuery();
     TestHotReload();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

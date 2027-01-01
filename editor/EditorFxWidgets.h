@@ -25,7 +25,8 @@ bool DrawFxSmokeSpecFields(qray::fx::SmokeSlotSpec &smoke,
                            const qray::fx::SmokeSlotSpec *base, bool timedEvent);
 
 bool DrawFxGpuSpecFields(qray::fx::GpuParticleSlotSpec &gpu,
-                         const qray::fx::GpuParticleSlotSpec *base, bool timedEvent);
+                         const qray::fx::GpuParticleSlotSpec *base, bool timedEvent,
+                         bool *outBrowseTexture = nullptr);
 
 bool DrawFxDistortionSpecFields(qray::fx::DistortionSlotSpec &dist,
                                 const qray::fx::DistortionSlotSpec *base, bool timedEvent);

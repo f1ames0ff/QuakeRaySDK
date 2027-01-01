@@ -28,6 +28,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace
 {
@@ -6327,4 +6328,86 @@ const char *EditorEntityCategoryLabel(EditorEntityCategory category)
         break;
     }
     return "Environment & Movers";
+}
+
+namespace
+{
+
+std::string LowerExtraMatKey(std::string_view s)
+{
+    std::string out(s);
+    for (char &ch : out)
+    {
+        ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+} // namespace
+
+void NormalizeAndSortExtraMaterialCatalog(std::vector<EditorExtraMaterialEntry> &entries,
+                                          std::vector<std::string> &outCategories)
+{
+    std::vector<EditorExtraMaterialEntry> deduped;
+    deduped.reserve(entries.size());
+    std::unordered_map<std::string, size_t> seen;
+    seen.reserve(entries.size());
+
+    for (const EditorExtraMaterialEntry &raw : entries)
+    {
+        const std::string matName = NormalizeEditorAssetPath(raw.materialName);
+        if (matName.empty())
+        {
+            continue;
+        }
+        const std::string preview = NormalizeEditorAssetPath(raw.previewTexture);
+        const std::string key = LowerExtraMatKey(matName);
+        if (const auto it = seen.find(key); it != seen.end())
+        {
+            if (deduped[it->second].previewTexture.empty() && !preview.empty())
+            {
+                deduped[it->second].previewTexture = preview;
+            }
+            continue;
+        }
+        EditorExtraMaterialEntry clean;
+        clean.materialName = matName;
+        clean.category = raw.category.empty() ? std::string("Extra") : raw.category;
+        clean.previewTexture = preview;
+        clean.displayName = raw.displayName.empty() ? matName : raw.displayName;
+        clean.source = raw.source;
+        seen.emplace(key, deduped.size());
+        deduped.push_back(std::move(clean));
+    }
+
+    std::sort(deduped.begin(), deduped.end(),
+              [](const EditorExtraMaterialEntry &a, const EditorExtraMaterialEntry &b) {
+                  return LowerExtraMatKey(a.materialName) < LowerExtraMatKey(b.materialName);
+              });
+
+    outCategories.clear();
+    outCategories.emplace_back("All");
+    std::vector<std::string> uniqueCats;
+    std::unordered_set<std::string> seenCats;
+    for (const EditorExtraMaterialEntry &e : deduped)
+    {
+        if (e.category.empty())
+        {
+            continue;
+        }
+        const std::string catKey = LowerExtraMatKey(e.category);
+        if (seenCats.insert(catKey).second)
+        {
+            uniqueCats.push_back(e.category);
+        }
+    }
+    std::sort(uniqueCats.begin(), uniqueCats.end(),
+              [](const std::string &a, const std::string &b) {
+                  return LowerExtraMatKey(a) < LowerExtraMatKey(b);
+              });
+    for (std::string &cat : uniqueCats)
+    {
+        outCategories.push_back(std::move(cat));
+    }
+    entries = std::move(deduped);
 }

@@ -65,75 +65,6 @@ std::string NormalizeMatchKeyEff(const std::string &s)
     return out;
 }
 
-std::string ResolveBaseEffectsYamlPath(const std::string &activePath, const std::string &gamePath,
-                                       const std::string &initialGamePath)
-{
-    std::vector<std::filesystem::path> candidates;
-    if (!gamePath.empty())
-    {
-        const std::filesystem::path gp = std::filesystem::path(gamePath).lexically_normal();
-        candidates.push_back(gp.parent_path() / "id1" / "qray.effects.yaml");
-        candidates.push_back(gp.parent_path().parent_path() / "id1" / "qray.effects.yaml");
-    }
-    if (!initialGamePath.empty())
-    {
-        candidates.push_back(std::filesystem::path(initialGamePath) / "id1" / "qray.effects.yaml");
-        candidates.push_back(std::filesystem::path(initialGamePath) / "qray.effects.yaml");
-    }
-    std::error_code ec;
-    const std::filesystem::path activeNorm =
-        activePath.empty() ? std::filesystem::path{}
-                           : std::filesystem::weakly_canonical(activePath, ec);
-    for (const std::filesystem::path &cand : candidates)
-    {
-        if (std::filesystem::is_regular_file(cand, ec))
-        {
-            const std::filesystem::path cnorm = std::filesystem::weakly_canonical(cand, ec);
-            if (ec || activeNorm.empty() || cnorm != activeNorm)
-            {
-                return cand.string();
-            }
-        }
-    }
-    return {};
-}
-
-uint32_t PreviewClusterAtMeters(const float posMeters[3], void *user)
-{
-    const auto *rt = static_cast<const EditorSceneRuntime *>(user);
-    if (!rt || !posMeters)
-    {
-        return 0u;
-    }
-    const float pt[3] = {
-        posMeters[0] * kEditorUnitsPerMeter,
-        posMeters[1] * kEditorUnitsPerMeter,
-        posMeters[2] * kEditorUnitsPerMeter,
-    };
-    const uint32_t cluster = ResolveEditorLightCluster(rt->scene, pt);
-    return cluster == QR_CLUSTER_NONE ? 0u : cluster;
-}
-
-bool PreviewPointInSolidMeters(const float posMeters[3], void *user)
-{
-    const auto *rt = static_cast<const EditorSceneRuntime *>(user);
-    if (!rt || !posMeters || rt->scene.nodes.empty())
-    {
-        return false;
-    }
-    const float pt[3] = {
-        posMeters[0] * kEditorUnitsPerMeter,
-        posMeters[1] * kEditorUnitsPerMeter,
-        posMeters[2] * kEditorUnitsPerMeter,
-    };
-    const int32_t leaf = FindEditorSceneLeafAtPoint(rt->scene, pt);
-    if (leaf < 0 || size_t(leaf) >= rt->scene.worldClusters.contents.size())
-    {
-        return false;
-    }
-    return rt->scene.worldClusters.contents[size_t(leaf)] == -2; // CONTENTS_SOLID
-}
-
 std::string UniqueBindingName(const std::vector<qray::fx::EffectBinding> &list,
                               const std::string &baseName)
 {
@@ -382,8 +313,8 @@ void EditorApp::LoadEffectsSession()
     std::string error;
     m_entityFx.baseDoc = qray::fx::EntityEffectsDocument{};
     m_entityFx.activeDoc = qray::fx::EntityEffectsDocument{};
-    m_entityFx.baseEffectsPath = ResolveBaseEffectsYamlPath(m_sessionPaths.effects, m_gamePath,
-                                                            m_initialGamePath);
+    m_entityFx.baseEffectsPath = ResolveEditorBaseEffectsYamlPath(
+        m_sessionPaths.effects, m_gamePath, m_initialGamePath);
     if (!m_entityFx.baseEffectsPath.empty())
     {
         std::string baseErr;
@@ -674,15 +605,55 @@ void EditorApp::AppendEntityFxSceneCatalog()
             AddEntityFxCatalogItem(item);
         }
     }
+    for (const EditorLevelEntity &ent : m_scene.levelEntities)
+    {
+        std::string firstVisibleModel;
+        for (const EditorLevelEntityPart &part : ent.parts)
+        {
+            if (part.hidden || part.modelPath.empty())
+            {
+                continue;
+            }
+            const bool isPrt = EndsWithPrtExtension(part.modelPath);
+            if (!isPrt && firstVisibleModel.empty())
+            {
+                firstVisibleModel = part.modelPath;
+            }
+            EntityFxCatalogItem item;
+            item.displayName = part.modelPath;
+            item.category = isPrt ? "Particle Decl" : "Model";
+            item.matchKey = part.modelPath;
+            item.matchType = isPrt ? qray::fx::EffectMatchType::ParticleDecl
+                                   : qray::fx::EffectMatchType::Model;
+            item.section = qray::fx::EffectBindingSection::EntityFx;
+            item.previewModel = isPrt ? std::string{} : part.modelPath;
+            AddEntityFxCatalogItem(item);
+        }
+        if (!ent.className.empty())
+        {
+            EntityFxCatalogItem item;
+            item.displayName =
+                firstVisibleModel.empty() ? ent.className : (ent.className + " (" + firstVisibleModel + ")");
+            item.category = "Entity";
+            item.matchKey = ent.className;
+            item.matchType = qray::fx::EffectMatchType::Classname;
+            item.section = qray::fx::EffectBindingSection::EntityFx;
+            item.previewModel = firstVisibleModel;
+            AddEntityFxCatalogItem(item);
+        }
+    }
 }
 
 void EditorApp::RebuildEntityFxCatalog()
 {
     m_entityFx.catalog.clear();
-    AppendEntityFxBuiltInCatalog();
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (ShouldAppendEntityFxBuiltInCatalog(adapter))
+    {
+        AppendEntityFxBuiltInCatalog();
+    }
 
-    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
-        adapter != nullptr && adapter->populateEffectCatalog != nullptr)
+    if (adapter != nullptr && adapter->populateEffectCatalog != nullptr)
     {
         std::vector<EditorEffectCatalogEntry> adapterEntries;
         adapter->populateEffectCatalog(m_assets, m_scene, adapterEntries);
@@ -921,14 +892,62 @@ bool EditorApp::IsLiveSyncPlayProcess() const
     return m_playProcess.handle != 0 && m_entityFx.liveSyncPlayLevel;
 }
 
+uint32_t EditorApp::PreviewClusterAtMeters(const float posMeters[3], void *user)
+{
+    const auto *app = static_cast<const EditorApp *>(user);
+    if (!app || !posMeters)
+    {
+        return 0u;
+    }
+    const float pt[3] = {
+        posMeters[0] * kEditorUnitsPerMeter,
+        posMeters[1] * kEditorUnitsPerMeter,
+        posMeters[2] * kEditorUnitsPerMeter,
+    };
+    const uint32_t cluster = ResolveEditorLightCluster(app->m_runtime.scene, pt);
+    return cluster == QR_CLUSTER_NONE ? 0u : cluster;
+}
+
+bool EditorApp::PreviewPointInSolidMeters(const float posMeters[3], void *user)
+{
+    const auto *app = static_cast<const EditorApp *>(user);
+    if (!app || !posMeters || app->m_runtime.scene.nodes.empty())
+    {
+        return false;
+    }
+    const float pt[3] = {
+        posMeters[0] * kEditorUnitsPerMeter,
+        posMeters[1] * kEditorUnitsPerMeter,
+        posMeters[2] * kEditorUnitsPerMeter,
+    };
+    const int32_t leaf = FindEditorSceneLeafAtPoint(app->m_runtime.scene, pt);
+    if (leaf < 0 || size_t(leaf) >= app->m_runtime.scene.worldClusters.contents.size())
+    {
+        return false;
+    }
+    return app->m_runtime.scene.worldClusters.contents[size_t(leaf)] == -2; // CONTENTS_SOLID
+}
+
+QrMaterial EditorApp::PreviewResolveTextureMaterial(const char *texturePath, void *user)
+{
+    auto *app = static_cast<EditorApp *>(user);
+    if (!app || app->m_instance == nullptr)
+    {
+        return QR_NO_MATERIAL;
+    }
+    return app->m_runtime.ResolveParticleTextureMaterial(app->m_instance, &app->m_assets,
+                                                         texturePath);
+}
+
 void EditorApp::SyncEntityFxRuntime()
 {
     if (!m_entityFx.previewCallbacksBound)
     {
         qray::fx::EntityEffectHostCallbacks cb;
-        cb.pointInSolid = PreviewPointInSolidMeters;
-        cb.clusterAt = PreviewClusterAtMeters;
-        cb.user = &m_runtime;
+        cb.pointInSolid = &EditorApp::PreviewPointInSolidMeters;
+        cb.clusterAt = &EditorApp::PreviewClusterAtMeters;
+        cb.resolveTextureMaterial = &EditorApp::PreviewResolveTextureMaterial;
+        cb.user = this;
         m_entityFx.previewRuntime.SetHostCallbacks(cb);
         m_entityFx.previewCallbacksBound = true;
     }
@@ -990,7 +1009,8 @@ void EditorApp::StepMapEntityEffects(float deltaSeconds)
         return;
     }
     std::vector<qray::fx::EntityObservation> obs;
-    obs.reserve(m_scene.aliasInstances.size() + m_scene.spriteMarkers.size());
+    obs.reserve(m_scene.aliasInstances.size() + m_scene.spriteMarkers.size() +
+                m_scene.levelEntities.size());
     for (size_t i = 0; i < m_scene.aliasInstances.size(); ++i)
     {
         const EditorAliasInstance &inst = m_scene.aliasInstances[i];
@@ -1041,7 +1061,12 @@ void EditorApp::StepMapEntityEffects(float deltaSeconds)
         o.transformValid = true;
         obs.push_back(o);
     }
-    m_runtime.StepEntityEffects(m_instance, m_cameraPosition, deltaSeconds, obs.data(), obs.size());
+    EditorLevelEntityFxCollectOptions entOpts;
+    entOpts.showDynamicLevelEntities = m_showDynamicLevelEntities;
+    entOpts.categoryMask = m_levelEntityCategoryMask;
+    CollectLevelEntityFxObservations(m_scene, m_runtime.entityEffectsRuntime, entOpts, obs);
+    m_runtime.StepEntityEffects(m_instance, m_cameraPosition, deltaSeconds, obs.data(), obs.size(),
+                                &m_assets);
 }
 
 void EditorApp::TriggerEntityFxPreviewEvent()
@@ -1660,6 +1685,75 @@ void EditorApp::DrawEntityFxPreviewSection()
     }
 }
 
+namespace
+{
+
+bool HasNonDefaultOriginalModifiers(const qray::fx::EffectBinding &b)
+{
+    return std::fabs(b.originalColorScale - 1.0f) > 1e-4f ||
+           std::fabs(b.originalEmissiveScale - 1.0f) > 1e-4f ||
+           std::fabs(b.originalLightColorTint[0] - 1.0f) > 1e-4f ||
+           std::fabs(b.originalLightColorTint[1] - 1.0f) > 1e-4f ||
+           std::fabs(b.originalLightColorTint[2] - 1.0f) > 1e-4f ||
+           std::fabs(b.originalLightIntensityScale - 1.0f) > 1e-4f ||
+           std::fabs(b.originalLightRadiusScale - 1.0f) > 1e-4f;
+}
+
+bool DrawOriginalModifierSlider(const char *id, float &value, float minV, float maxV)
+{
+    bool reset = false;
+    const bool changed = std::fabs(value - 1.0f) > 1e-4f;
+    bool edited = EditorGuiSliderFloat(id, &value, minV, maxV,
+                                       { changed, true, nullptr, "%.2f", &reset });
+    if (reset)
+    {
+        value = 1.0f;
+        edited = true;
+    }
+    return edited;
+}
+
+void DrawEntityFxOriginalModifiersBlock(qray::fx::EffectBinding &b, bool &edited)
+{
+    if (b.hideOriginal && !b.keepOriginalLight)
+    {
+        return;
+    }
+    const ImGuiTreeNodeFlags flags =
+        HasNonDefaultOriginalModifiers(b) ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+    if (!ImGui::TreeNodeEx("Original Sprite / Light Modifiers", flags))
+    {
+        return;
+    }
+    if (!b.hideOriginal)
+    {
+        edited |= DrawOriginalModifierSlider("entity_fx.original_color_scale",
+                                             b.originalColorScale, 0.0f, 5.0f);
+        edited |= DrawOriginalModifierSlider("entity_fx.original_emissive_scale",
+                                             b.originalEmissiveScale, 0.0f, 10.0f);
+    }
+    bool resetTint = false;
+    const bool tintChanged = std::fabs(b.originalLightColorTint[0] - 1.0f) > 1e-4f ||
+                             std::fabs(b.originalLightColorTint[1] - 1.0f) > 1e-4f ||
+                             std::fabs(b.originalLightColorTint[2] - 1.0f) > 1e-4f;
+    edited |= EditorGuiColorHex("entity_fx.original_light_color_tint", b.originalLightColorTint,
+                                { tintChanged, true, nullptr, nullptr, &resetTint });
+    if (resetTint)
+    {
+        b.originalLightColorTint[0] = 1.0f;
+        b.originalLightColorTint[1] = 1.0f;
+        b.originalLightColorTint[2] = 1.0f;
+        edited = true;
+    }
+    edited |= DrawOriginalModifierSlider("entity_fx.original_light_intensity_scale",
+                                         b.originalLightIntensityScale, 0.0f, 10.0f);
+    edited |= DrawOriginalModifierSlider("entity_fx.original_light_radius_scale",
+                                         b.originalLightRadiusScale, 0.05f, 5.0f);
+    ImGui::TreePop();
+}
+
+} // namespace
+
 void EditorApp::DrawEntityFxBindingMatchFields(qray::fx::EffectBinding &b, bool &edited)
 {
     static constexpr const char *kSections[] = { "entity_fx", "event_bindings" };
@@ -1697,6 +1791,7 @@ void EditorApp::DrawEntityFxBindingMatchFields(qray::fx::EffectBinding &b, bool 
     }
     edited |= EditorGuiSliderFloat("entity_fx.scale", &b.scale, 0.05f, 5.0f,
                                    { false, true, nullptr, "%.2f" });
+    DrawEntityFxOriginalModifiersBlock(b, edited);
 }
 
 void EditorApp::DrawEntityFxBindingInspector()
@@ -1847,13 +1942,15 @@ bool IsEntityFxSlotTimedEvent(const qray::fx::EffectSlot &slot,
 }
 
 bool DrawEntityFxSlotSpecFields(qray::fx::EffectSlot &slot, const qray::fx::EffectSlot *baseSlot,
-                                qray::fx::EffectBindingSection section)
+                                qray::fx::EffectBindingSection section,
+                                bool *outBrowseGpuTexture)
 {
     const bool timedEvent = IsEntityFxSlotTimedEvent(slot, section);
     const bool sameBaseType = baseSlot != nullptr && baseSlot->type == slot.type;
     if (slot.type == qray::fx::EffectSlotType::GpuParticles)
     {
-        return DrawFxGpuSpecFields(slot.gpu, sameBaseType ? &baseSlot->gpu : nullptr, timedEvent);
+        return DrawFxGpuSpecFields(slot.gpu, sameBaseType ? &baseSlot->gpu : nullptr, timedEvent,
+                                   outBrowseGpuTexture);
     }
     if (slot.type == qray::fx::EffectSlotType::VolumetricSmoke)
     {
@@ -1874,11 +1971,12 @@ bool DrawEntityFxSlotSpecFields(qray::fx::EffectSlot &slot, const qray::fx::Effe
 
 bool EditorApp::DrawEntityFxSlotBody(qray::fx::EffectSlot &slot,
                                      const qray::fx::EffectSlot *baseSlot,
-                                     qray::fx::EffectBindingSection section)
+                                     qray::fx::EffectBindingSection section,
+                                     bool *outBrowseGpuTexture)
 {
     bool edited = DrawEntityFxSlotIdentityFields(slot);
     edited |= DrawEntityFxSlotPoseFields(slot);
-    edited |= DrawEntityFxSlotSpecFields(slot, baseSlot, section);
+    edited |= DrawEntityFxSlotSpecFields(slot, baseSlot, section, outBrowseGpuTexture);
     return edited;
 }
 
@@ -2055,7 +2153,17 @@ void EditorApp::DrawEntityFxSlotList(std::vector<qray::fx::EffectSlot> &slots,
         {
             ImGui::Indent(8.0f * EditorGuiScale());
             DrawEntityFxSlotActions(slots, selectedSlot, si, deleteSlot, ioEdited);
-            ioEdited |= DrawEntityFxSlotBody(slot, baseSlot, section);
+            bool browseGpuTex = false;
+            ioEdited |= DrawEntityFxSlotBody(slot, baseSlot, section, &browseGpuTex);
+            if (browseGpuTex)
+            {
+                m_textureBrowserTarget = allowRecipePopup
+                                             ? TextureBrowserTarget::EntityFxGpuSlot
+                                             : TextureBrowserTarget::EntityFxRecipeGpuSlot;
+                m_entityFx.textureBrowserSlotIndex = int32_t(si);
+                m_textureBrowserMaterial = "##entity_fx_gpu_texture";
+                m_textureBrowserRequested = true;
+            }
             ImGui::Unindent(8.0f * EditorGuiScale());
         }
         ImGui::PopID();

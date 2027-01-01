@@ -267,9 +267,14 @@ bool DrawFxSmokeSpecFields(qray::fx::SmokeSlotSpec &smoke,
 }
 
 bool DrawFxGpuSpecFields(qray::fx::GpuParticleSlotSpec &gpu,
-                         const qray::fx::GpuParticleSlotSpec *base, bool timedEvent)
+                         const qray::fx::GpuParticleSlotSpec *base, bool timedEvent,
+                         bool *outBrowseTexture)
 {
     using namespace qray::fx;
+    if (outBrowseTexture != nullptr)
+    {
+        *outBrowseTexture = false;
+    }
     GpuEmitterSpec &em = gpu.emitter;
     static constexpr const char *kModes[] = {
         "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb"
@@ -293,6 +298,28 @@ bool DrawFxGpuSpecFields(qray::fx::GpuParticleSlotSpec &gpu,
     if (resetMode && base)
     {
         em.renderMode = base->emitter.renderMode;
+        edited = true;
+    }
+
+    const bool texChanged = base ? (gpu.texture != base->texture) : !gpu.texture.empty();
+    bool resetTex = false;
+    const EditorGuiRowOpts texOpts{ texChanged, true, nullptr, nullptr, &resetTex };
+    if (outBrowseTexture != nullptr)
+    {
+        bool browseTex = false;
+        edited |= EditorGuiTexturePath("entity_fx.gpu_texture", gpu.texture, &browseTex, texOpts);
+        if (browseTex)
+        {
+            *outBrowseTexture = true;
+        }
+    }
+    else
+    {
+        edited |= EditorGuiTextInput("entity_fx.gpu_texture", gpu.texture, 256u, texOpts);
+    }
+    if (resetTex)
+    {
+        gpu.texture = base ? base->texture : std::string{};
         edited = true;
     }
 

@@ -5523,7 +5523,7 @@ void EditorApp::DrawMaterialEditorLumaBlocks(const std::string &name, EditorMate
 {
     const MaskBlockContext ctx = BuildMaskBlockContext(
         m_baselineMaterials, m_scene, m_textureMaterials, name, params,
-        [this](const std::string &n) { return ResolveOrLoadTexture(n); });
+        [this](const std::string &n) { return ResolveMaterialTextureWithCatalogFallback(n); });
     const bool edited = RunMaskBlockPanel(
         nullptr, params.emissiveBlocks.size() < kEditorEmissiveBlockMax,
         [&] {
@@ -5546,7 +5546,7 @@ void EditorApp::DrawMaterialEditorGlossBlocks(const std::string &name, EditorMat
 {
     const MaskBlockContext ctx = BuildMaskBlockContext(
         m_baselineMaterials, m_scene, m_textureMaterials, name, params,
-        [this](const std::string &n) { return ResolveOrLoadTexture(n); });
+        [this](const std::string &n) { return ResolveMaterialTextureWithCatalogFallback(n); });
     const bool edited = RunMaskBlockPanel(
         "gloss_blocks", params.glossBlocks.size() < kEditorGlossBlockMax,
         [&] {
@@ -5569,7 +5569,7 @@ void EditorApp::DrawMaterialEditorSssBlocks(const std::string &name, EditorMater
 {
     const MaskBlockContext ctx = BuildMaskBlockContext(
         m_baselineMaterials, m_scene, m_textureMaterials, name, params,
-        [this](const std::string &n) { return ResolveOrLoadTexture(n); });
+        [this](const std::string &n) { return ResolveMaterialTextureWithCatalogFallback(n); });
     const bool edited = RunMaskBlockPanel(
         "sss_blocks", params.sssBlocks.size() < kEditorSssBlockMax,
         [&] {
@@ -6067,8 +6067,9 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
     const bool hasBaseModEntry = m_baseMaterialsDocument.ReadMaterial(matName, baseModParams);
     const bool inheritedFromBaseMod = IsMaterialFromBaseMod(matName);
 
-    DrawMaterialTextureInfoHeader(m_scene, params, matName, showFaceHeader ? m_selectedSurface : -1,
-                                  [this](const std::string &n) { return TextureIndexByName(n); });
+    DrawMaterialTextureInfoHeader(
+        m_scene, params, matName, showFaceHeader ? m_selectedSurface : -1,
+        [this](const std::string &n) { return ResolveMaterialTextureWithCatalogFallback(n); });
 
     if (inheritedFromBaseMod)
     {
@@ -6134,11 +6135,7 @@ void EditorApp::DrawMaterialPbrSectionsTail(const std::string &matName,
                                             const EditorMaterialParams &base,
                                             int32_t materialIndex)
 {
-    int32_t glossTexIdx = ResolveOrLoadTexture(params.baseTexture);
-    if (glossTexIdx < 0)
-    {
-        glossTexIdx = ResolveOrLoadTexture(matName);
-    }
+    const int32_t glossTexIdx = ResolveMaterialDiffuseTexture(matName, params);
     const EditorTexture *glossPreviewTex = GetSceneTexturePtr(m_scene, glossTexIdx);
 
     if (DrawMaterialGlossSection(params, base, m_selectedGlossBlock, glossPreviewTex))
@@ -7232,14 +7229,119 @@ bool EditorApp::MatchesMaterialStatusFilter(const std::string &matName,
            MaterialFilterHue(mp) == EditorColorHueBucket(m_matColorFilter);
 }
 
+namespace
+{
+
+void DrawCheckerPreviewThumb(const EditorTexture *tex, QrMaterial handle, float maxSide,
+                             ImU32 tintCol)
+{
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(maxSide, maxSide));
+    const ImVec2 p1(pos.x + maxSide, pos.y + maxSide);
+    dl->AddRectFilled(pos, p1, IM_COL32(34, 38, 46, 255), 3.0f);
+    const float cell = std::max(6.0f, std::round(maxSide / 12.0f));
+    for (float y = 0.0f; y < maxSide; y += cell)
+    {
+        for (float x = 0.0f; x < maxSide; x += cell)
+        {
+            const int ix = int(std::floor(x / cell));
+            const int iy = int(std::floor(y / cell));
+            if (((ix + iy) & 1) != 0)
+            {
+                const ImVec2 c0(pos.x + x, pos.y + y);
+                const ImVec2 c1(std::min(pos.x + x + cell, p1.x),
+                                std::min(pos.y + y + cell, p1.y));
+                dl->AddRectFilled(c0, c1, IM_COL32(50, 56, 66, 255));
+            }
+        }
+    }
+    if (handle != QR_NO_MATERIAL && tex != nullptr && tex->width > 0u && tex->height > 0u)
+    {
+        const float aspect = float(tex->width) / float(tex->height);
+        const float drawW = aspect >= 1.0f ? maxSide : maxSide * aspect;
+        const float drawH = aspect >= 1.0f ? (maxSide / aspect) : maxSide;
+        const ImVec2 q0(pos.x + 0.5f * (maxSide - drawW), pos.y + 0.5f * (maxSide - drawH));
+        dl->AddImage(ImTextureRef(ImTextureID(uintptr_t(handle))), q0,
+                     ImVec2(q0.x + drawW, q0.y + drawH), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                     tintCol);
+    }
+    else
+    {
+        const char *na = "No preview";
+        const ImVec2 ts = ImGui::CalcTextSize(na);
+        dl->AddText(ImVec2(pos.x + 0.5f * (maxSide - ts.x), pos.y + 0.5f * (maxSide - ts.y)),
+                    IM_COL32(150, 158, 170, 255), na);
+    }
+    dl->AddRect(pos, p1, IM_COL32(82, 92, 108, 255), 3.0f);
+}
+
+ImU32 MaterialPreviewTintColor(const EditorMaterialParams &params)
+{
+    const float bf = std::max(0.0f, params.baseFactor);
+    const float r = std::clamp(bf * (params.hasBaseTint ? params.baseTint[0] : 1.0f), 0.0f, 1.0f);
+    const float g = std::clamp(bf * (params.hasBaseTint ? params.baseTint[1] : 1.0f), 0.0f, 1.0f);
+    const float b = std::clamp(bf * (params.hasBaseTint ? params.baseTint[2] : 1.0f), 0.0f, 1.0f);
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, 1.0f));
+}
+
+bool DrawMaterialSourceModeSwitcher(int32_t &mode, size_t levelCount, size_t extraCount)
+{
+    const float scale = EditorGuiScale();
+    char lvlLabel[64] = {};
+    char extLabel[64] = {};
+    std::snprintf(lvlLabel, sizeof(lvlLabel), "Level (%zu)##MatSrcLevel", levelCount);
+    std::snprintf(extLabel, sizeof(extLabel), "Extra / FX (%zu)##MatSrcExtra", extraCount);
+    const float btnW = std::max(96.0f * scale,
+                                0.5f * (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x));
+    const ImVec4 activeCol = ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive);
+    const bool levelActive = (mode == 0);
+    if (levelActive)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, activeCol);
+    }
+    if (ImGui::Button(lvlLabel, ImVec2(btnW, 0.0f)))
+    {
+        mode = 0;
+    }
+    if (levelActive)
+    {
+        ImGui::PopStyleColor();
+    }
+    ImGui::SameLine();
+    const bool extraActive = (mode == 1);
+    if (extraActive)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, activeCol);
+    }
+    if (ImGui::Button(extLabel, ImVec2(btnW, 0.0f)))
+    {
+        mode = 1;
+    }
+    if (extraActive)
+    {
+        ImGui::PopStyleColor();
+    }
+    ImGui::Spacing();
+    return mode == 1;
+}
+
+} // namespace
+
 std::vector<int32_t> EditorApp::CollectFilteredMaterialIndices(int32_t &outComboSel) const
 {
     outComboSel = -1;
     std::vector<int32_t> filteredMats;
     filteredMats.reserve(m_materials.Count());
+    const bool restrictToLevel = !m_levelMaterialNames.empty();
     for (size_t i = 0; i < m_materials.Count(); i++)
     {
-        if (!MatchesMaterialStatusFilter(m_materials.NameAt(i), m_materials.At(i)))
+        const std::string &name = m_materials.NameAt(i);
+        if (restrictToLevel && m_levelMaterialNames.count(PanelLowerAscii(name)) == 0u)
+        {
+            continue;
+        }
+        if (!MatchesMaterialStatusFilter(name, m_materials.At(i)))
         {
             continue;
         }
@@ -7252,11 +7354,223 @@ std::vector<int32_t> EditorApp::CollectFilteredMaterialIndices(int32_t &outCombo
     return filteredMats;
 }
 
+void EditorApp::DrawMaterialLiveTexturePreviewCard(int32_t materialIndex,
+                                                   const EditorExtraMaterialEntry *extraEntry)
+{
+    if (materialIndex < 0 || size_t(materialIndex) >= m_materials.Count())
+    {
+        return;
+    }
+    const std::string &matName = m_materials.NameAt(size_t(materialIndex));
+    const EditorMaterialParams &params = m_materials.At(size_t(materialIndex));
+    int32_t diffuseIdx = ResolveMaterialDiffuseTexture(matName, params);
+    if (diffuseIdx < 0 && extraEntry != nullptr && !extraEntry->previewTexture.empty())
+    {
+        diffuseIdx = ResolveOrLoadTexture(extraEntry->previewTexture);
+    }
+    const EditorTexture *diffuseTex = GetSceneTexturePtr(m_scene, diffuseIdx);
+    const QrMaterial diffuseHandle =
+        (diffuseIdx >= 0 && size_t(diffuseIdx) < m_textureMaterials.size())
+            ? m_textureMaterials[size_t(diffuseIdx)]
+            : QR_NO_MATERIAL;
+
+    const float scale = EditorGuiScale();
+    DrawCheckerPreviewThumb(diffuseTex, diffuseHandle, 144.0f * scale,
+                            MaterialPreviewTintColor(params));
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    if (extraEntry != nullptr && !extraEntry->category.empty())
+    {
+        ImGui::Text("Category: %s", extraEntry->category.c_str());
+    }
+    if (diffuseTex != nullptr)
+    {
+        ImGui::Text("%u x %u px", diffuseTex->width, diffuseTex->height);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", diffuseTex->name.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    else
+    {
+        ImGui::TextDisabled("Texture unresolved");
+    }
+    ImGui::BeginDisabled(diffuseIdx < 0);
+    if (ImGui::Button("AI Upscale / Generate"))
+    {
+        OpenAiTextureGeneratorDialog(materialIndex, EditorTextureSlot::Base);
+    }
+    ImGui::EndDisabled();
+    if (!params.emissiveTexture.empty())
+    {
+        const int32_t emisIdx = ResolveOrLoadTexture(params.emissiveTexture);
+        const EditorTexture *emisTex = GetSceneTexturePtr(m_scene, emisIdx);
+        const QrMaterial emisHandle =
+            (emisIdx >= 0 && size_t(emisIdx) < m_textureMaterials.size())
+                ? m_textureMaterials[size_t(emisIdx)]
+                : QR_NO_MATERIAL;
+        if (emisHandle != QR_NO_MATERIAL)
+        {
+            ImGui::TextDisabled("Emissive:");
+            DrawCheckerPreviewThumb(emisTex, emisHandle, 64.0f * scale,
+                                    IM_COL32(255, 255, 255, 255));
+        }
+    }
+    ImGui::EndGroup();
+    ImGui::Separator();
+}
+
+std::vector<int32_t> EditorApp::CollectFilteredExtraMaterials(int32_t &outComboSel) const
+{
+    outComboSel = -1;
+    std::vector<int32_t> filtered;
+    filtered.reserve(m_extraMaterialCatalog.size());
+    const std::string activeCat = m_extraMaterialCategories[size_t(m_matExtraCategoryFilter)];
+    const std::string activeCatLower = PanelLowerAscii(activeCat);
+    for (size_t i = 0; i < m_extraMaterialCatalog.size(); ++i)
+    {
+        const EditorExtraMaterialEntry &e = m_extraMaterialCatalog[i];
+        if (m_matExtraCategoryFilter > 0 && PanelLowerAscii(e.category) != activeCatLower)
+        {
+            continue;
+        }
+        if (m_matModifiedOnly)
+        {
+            const bool touched = std::find(m_touchedMaterials.begin(), m_touchedMaterials.end(),
+                                           e.materialName) != m_touchedMaterials.end();
+            if (!touched && !IsMaterialInActiveMod(e.materialName))
+            {
+                continue;
+            }
+        }
+        if (int32_t(i) == m_selectedExtraMaterial)
+        {
+            outComboSel = int32_t(filtered.size());
+        }
+        filtered.push_back(int32_t(i));
+    }
+    return filtered;
+}
+
+std::string EditorApp::FormatExtraMaterialListLabel(const EditorExtraMaterialEntry &entry) const
+{
+    std::string label = entry.displayName + "  [" + entry.category + "]";
+    if (IsMaterialInActiveMod(entry.materialName))
+    {
+        label += "  *";
+    }
+    else if (IsMaterialFromBaseMod(entry.materialName))
+    {
+        label += "  [base]";
+    }
+    const int32_t mIdx = m_materials.IndexOf(entry.materialName);
+    if (mIdx >= 0 && !m_materials.At(size_t(mIdx)).enabled)
+    {
+        label += "  [off]";
+    }
+    return label;
+}
+
+void EditorApp::DrawExtraMaterialsTabSection()
+{
+    if (m_extraMaterialCatalog.empty())
+    {
+        ImGui::TextDisabled("No extra materials registered by active adapter.");
+        return;
+    }
+    if (m_extraMaterialCategories.empty())
+    {
+        m_extraMaterialCategories.emplace_back("All");
+    }
+    m_matExtraCategoryFilter = std::clamp(m_matExtraCategoryFilter, 0,
+                                          int32_t(m_extraMaterialCategories.size()) - 1);
+    std::vector<const char *> catLabels;
+    catLabels.reserve(m_extraMaterialCategories.size());
+    for (const std::string &cat : m_extraMaterialCategories)
+    {
+        catLabels.push_back(cat.c_str());
+    }
+    const float scale = EditorGuiScale();
+    ImGui::SetNextItemWidth(std::max(120.0f * scale, ImGui::GetContentRegionAvail().x * 0.5f));
+    ImGui::Combo("##ExtraMatCatFilter", &m_matExtraCategoryFilter, catLabels.data(),
+                 int32_t(catLabels.size()));
+    ImGui::SameLine();
+    ImGui::Checkbox("Modified Only##ExtraMatMod", &m_matModifiedOnly);
+    const bool anyFilter = m_matExtraCategoryFilter != 0 || m_matModifiedOnly;
+    if (anyFilter)
+    {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear##ExtraMatFilters"))
+        {
+            m_matExtraCategoryFilter = 0;
+            m_matModifiedOnly = false;
+        }
+    }
+
+    int32_t comboSel = -1;
+    const std::vector<int32_t> filtered = CollectFilteredExtraMaterials(comboSel);
+    if (anyFilter)
+    {
+        ImGui::TextDisabled("Showing %zu of %zu extra materials", filtered.size(),
+                            m_extraMaterialCatalog.size());
+    }
+    if (comboSel < 0 && !filtered.empty())
+    {
+        comboSel = 0;
+        m_selectedExtraMaterial = filtered[0];
+    }
+
+    EditorGuiComboModel model{
+        int32_t(filtered.size()),
+        [this, &filtered](int32_t idx) {
+            static std::string s_label;
+            const EditorExtraMaterialEntry &e =
+                m_extraMaterialCatalog[size_t(filtered[size_t(idx)])];
+            s_label = FormatExtraMaterialListLabel(e);
+            return s_label.c_str();
+        },
+        [this, &filtered](int32_t idx) {
+            return m_extraMaterialCatalog[size_t(filtered[size_t(idx)])].materialName.c_str();
+        },
+    };
+    if (EditorGuiComboFiltered("material.extra_selector", &comboSel, model, { false, true }) &&
+        comboSel >= 0 && size_t(comboSel) < filtered.size())
+    {
+        m_selectedExtraMaterial = filtered[size_t(comboSel)];
+    }
+    if (m_selectedExtraMaterial < 0 ||
+        size_t(m_selectedExtraMaterial) >= m_extraMaterialCatalog.size())
+    {
+        return;
+    }
+    const EditorExtraMaterialEntry &entry =
+        m_extraMaterialCatalog[size_t(m_selectedExtraMaterial)];
+    const int32_t matIdx = EnsureExtraMaterial(entry);
+    DrawMaterialLiveTexturePreviewCard(matIdx, &entry);
+    DrawMaterialEditorBody(matIdx, false);
+}
+
 void EditorApp::DrawMaterialEditorMaterialsTab()
 {
-    if (m_materials.Count() == 0)
+    const size_t levelCount =
+        !m_levelMaterialNames.empty() ? m_levelMaterialNames.size() : m_materials.Count();
+    const size_t extraCount = m_extraMaterialCatalog.size();
+    if (levelCount == 0 && extraCount == 0)
     {
         ImGui::TextDisabled("No scene materials loaded.");
+        return;
+    }
+    if (levelCount == 0 && extraCount > 0)
+    {
+        m_matSourceMode = 1;
+    }
+    if (extraCount > 0 && DrawMaterialSourceModeSwitcher(m_matSourceMode, levelCount, extraCount))
+    {
+        DrawExtraMaterialsTabSection();
+        return;
+    }
+    if (m_materials.Count() == 0)
+    {
+        ImGui::TextDisabled("No level materials loaded.");
         return;
     }
 
@@ -7271,7 +7585,7 @@ void EditorApp::DrawMaterialEditorMaterialsTab()
 
     if (anyMatFilter)
     {
-        ImGui::TextDisabled("Showing %zu of %zu materials", filteredMats.size(), m_materials.Count());
+        ImGui::TextDisabled("Showing %zu of %zu materials", filteredMats.size(), levelCount);
     }
 
     EditorGuiComboModel matModel{
@@ -7282,7 +7596,9 @@ void EditorApp::DrawMaterialEditorMaterialsTab()
             s_label = FormatMaterialListLabel(m_materials.NameAt(size_t(matIdx)));
             return s_label.c_str();
         },
-        [this](int32_t idx) { return m_materials.NameAt(size_t(idx)).c_str(); },
+        [this, &filteredMats](int32_t idx) {
+            return m_materials.NameAt(size_t(filteredMats[size_t(idx)])).c_str();
+        },
     };
     if (EditorGuiComboFiltered("material.selector", &comboSel, matModel, { false, true }) &&
         comboSel >= 0 && size_t(comboSel) < filteredMats.size())
