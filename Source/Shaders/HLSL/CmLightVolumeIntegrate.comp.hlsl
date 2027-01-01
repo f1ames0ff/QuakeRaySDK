@@ -264,9 +264,12 @@ void main(
             const float trimmedDenom = float(max(int(validRays) - 2, 1));
             const float trimmedMean = max(sumRayLum - maxRayLum - secondMaxRayLum, 0.0) / trimmedDenom;
             const float af = (globalUniform.antiFireflyEnabled != 0u) ? 1.0 : 0.0;
-            const float consensusLum = max(trimmedMean * 2.0, thirdMaxRayLum);
+            const float consensusLum = max(trimmedMean * 2.0, secondMaxRayLum * lerp(1.0, 0.65, af));
             const float baseCap = consensusLum * lerp(4.0, 2.5, af) + trimmedMean * 2.0 + lerp(0.10, 0.04, af);
-            const float cap = max(baseCap, globalUniform.sunBounce.z);
+            const float sunOutlierFloor = (globalUniform.directionalLightExists != 0u)
+                ? globalUniform.sunBounce.z
+                : 0.0;
+            const float cap = max(baseCap, sunOutlierFloor);
             if (maxRayLum > cap)
             {
                 outlierCap = cap;
@@ -351,7 +354,7 @@ void main(
                 const float prevIrLum = getLuminance(prevIrr);
                 const float curIrLum = getLuminance(curIrr);
                 const float texelAlpha =
-                    (blendAlpha > 0.5 && prevIrLum > 0.03 && curIrLum < prevIrLum * 0.25)
+                    (blendAlpha > 0.5 && prevIrLum > 0.008 && curIrLum < prevIrLum * 0.25)
                     ? 1.0
                     : blendAlpha;
                 curIrr = lerp(prevIrr, curIrr, texelAlpha);

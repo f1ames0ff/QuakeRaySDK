@@ -75,9 +75,9 @@
 
 #define Q2_RESTIR_MAX_OCC_HINTS         5u
 #define Q2_RESTIR_MAX_VIS_HINTS         5u
-#define Q2_RESTIR_VIS_UMBRA_WEIGHT      0.0002
+#define Q2_RESTIR_VIS_UMBRA_WEIGHT      0.002
 #define Q2_RESTIR_VIS_PENUMBRA_WEIGHT   0.30
-#define Q2_RESTIR_VIS_SCREEN_OCC_WEIGHT 0.008
+#define Q2_RESTIR_VIS_SCREEN_OCC_WEIGHT 0.05
 #define Q2_RESTIR_OCC_PREFIX_PROB       0.03
 #define Q2_RESTIR_TOP_SLOTS             8u
 #define Q2_RESTIR_TOP_SCAN_LIMIT        16u
@@ -1138,8 +1138,15 @@ void q2RestirEnableScreenMarch(const int2 pix, const int2 regularPix, const Surf
 // (x + 2*y) % 5 with 55% fewer neighbor reads than a 3x3 block.
 void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBoundsX,
                                     const bool isSplitSurface, const Surface matchSurf,
-                                    inout Q2RestirCandidateVisContext ctx)
+                                    inout Q2RestirCandidateVisContext ctx,
+                                    out ShRestirReservoir outFallbackRes,
+                                    out int2 outFallbackPix,
+                                    out bool outHasFallback)
 {
+    outFallbackRes = q2RestirMakeEmpty();
+    outFallbackPix = historyPacked;
+    outHasFallback = false;
+
     const uint2 resolution = q2RestirResolution();
     if (resolution.x == 0u || resolution.y == 0u)
     {
@@ -1204,6 +1211,20 @@ void q2RestirGatherCardinalVisHints(const int2 historyPacked, const int2 fieldBo
         uint nOccPrev = uint(LIGHT_INDEX_NONE);
         const ShRestirReservoir nRes = q2RestirLoadFinal(nPix, resolution, nOccPrev);
         q2RestirRecordPrevReservoirHints(nRes, nOccPrev, ctx);
+        if (!outHasFallback && q2RestirHasValidHistory(nRes) && q2RestirIsUsable(nRes))
+        {
+            const uint nPrevId = q2RestirLightId(nRes.lightIndex);
+            const uint nRemappedId = q2RestirRemapPrevLight(nPrevId);
+            if (nRemappedId != uint(LIGHT_INDEX_NONE))
+            {
+                ShRestirReservoir salvaged = nRes;
+                salvaged.lightIndex = q2RestirPackLightSample(nRemappedId, q2RestirSampleSeed16(nRes.lightIndex));
+                q2RestirClampSamples(salvaged, 4u);
+                outFallbackRes = salvaged;
+                outFallbackPix = nPix;
+                outHasFallback = true;
+            }
+        }
     }
 }
 
@@ -1395,8 +1416,12 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
         q2RestirSurfaceMatches(previousSurface, matchSurf, isSplitSurface);
 
     q2RestirEnableScreenMarch(pix, regularPix, surf, isSplitSurface, inoutVisCtx);
+    ShRestirReservoir fallbackRes;
+    int2 fallbackPix;
+    bool hasFallback;
     q2RestirGatherCardinalVisHints(
-        historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx);
+        historyPacked, fieldBoundsX, isSplitSurface, matchSurf, inoutVisCtx,
+        fallbackRes, fallbackPix, hasFallback);
 
     if (centerSurfaceOk)
     {
@@ -1415,12 +1440,24 @@ bool q2RestirFetchTemporalHistoryEx(const int2 pix, const int2 regularPix, const
         const uint remappedId = q2RestirRemapPrevLight(prevLightId);
         if (remappedId == uint(LIGHT_INDEX_NONE))
         {
-            return false;
+            if (!hasFallback)
+            {
+                return false;
+            }
+            history = fallbackRes;
+            historyPacked = fallbackPix;
+            const uint fbId = q2RestirLightId(history.lightIndex);
+            outSunHint = q2RestirIsSun(fbId)
+                ? Q2_RESTIR_SUN_HINT_VISIBLE
+                : Q2_RESTIR_SUN_HINT_OTHER;
         }
-        history.lightIndex = q2RestirPackLightSample(remappedId, prevSeed16);
-        outSunHint = q2RestirIsSun(remappedId)
-            ? Q2_RESTIR_SUN_HINT_VISIBLE
-            : Q2_RESTIR_SUN_HINT_OTHER;
+        else
+        {
+            history.lightIndex = q2RestirPackLightSample(remappedId, prevSeed16);
+            outSunHint = q2RestirIsSun(remappedId)
+                ? Q2_RESTIR_SUN_HINT_VISIBLE
+                : Q2_RESTIR_SUN_HINT_OTHER;
+        }
     }
     else
     {

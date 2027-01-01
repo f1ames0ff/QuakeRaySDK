@@ -403,7 +403,9 @@ private:
     void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
     void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
+    uint32_t SelectNextLightVolumeCascade(const float cameraPosition[3]);
     void StreamAndScheduleLightVolumes(const float cameraPosition[3]);
+    void CommitLightVolumeFrameSchedule();
     void UpdateLightVolumeOrigin(const float cameraPosition[3]);
     uint32_t GetActiveLightVolumeProbeCount() const;
     bool CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
@@ -488,6 +490,11 @@ private:
     bool     lightVolumePrevCameraValid = false;
     uint32_t lightVolumeCameraCutAge = 1000u;
     uint32_t lightVolumeCascadeTick = 0u;
+    uint32_t lightVolumeScreenStaleStreak = 0u;
+    uint32_t lightVolumePostStaleRestoreRemaining = 0u;
+    uint32_t lightVolumeRestoreCascades[2] = { 0u, 1u };
+    float    lightVolumeLastCameraPos[3] = {};
+    bool     lightVolumeSchedulePending = false;
     uint32_t lightVolumeLocalRoundRobin = 0u;
     uint32_t lightVolumeLocalCount = 0;
     uint32_t lightVolumeActiveSlotSpan = 0;

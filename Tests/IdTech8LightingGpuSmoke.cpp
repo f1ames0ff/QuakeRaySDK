@@ -8855,6 +8855,1992 @@ bool RunScenario34DirectSmoothnessNoStepsOrSpeckles(SmokeHarness &h)
                    "Scenario 34 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario32Room(QrInstance instance, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 32 begin static geometries"))
+    {
+        return false;
+    }
+
+    constexpr float kX0 = 176.0f;
+    constexpr float kX1 = 184.0f;
+    constexpr float kY0 = 0.0f;
+    constexpr float kY1 = 6.0f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 3.4f;
+    constexpr uint32_t kCluster = 3u;
+    const std::array<QuadSpec, 6> walls = { {
+        { whiteMat, QR_NO_MATERIAL, 32100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.50f, 0.46f, 0.42f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 32101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 0.50f, 0.48f, 0.46f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 32102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.55f, 0.48f, 0.42f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 32103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.52f, 0.48f, 0.44f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 32104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 0.56f, 0.52f, 0.46f }, 0.85f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 32105ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.50f, 0.48f, 0.45f }, 0.85f, 0.0f, 0.0f, 0.0f },
+    } };
+    bool ok = true;
+    for (const QuadSpec &q : walls)
+    {
+        ok = ok && UploadScenario31Quad(instance, q, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kCluster);
+    }
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 32 submit static geometries");
+}
+
+bool CheckScenario32Mode(SmokeHarness &h, float fixedAlbedo, const char *label)
+{
+    const float eye[3] = { 180.0f, 0.5f, 1.65f };
+    const float lampA[3] = { 178.4f, 3.6f, 2.75f };
+    const float colA[3] = { 18.0f, 16.0f, 13.0f };
+    const float lampB[3] = { 181.8f, 2.5f, 2.40f };
+    const float colB[3] = { 8.0f, 9.0f, 11.0f };
+    const float nailCol[3] = { 10.0f, 10.0f, 12.0f };
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.enableSecondBounceForIndirect = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeRays = 32u;
+    illum.fixedAlbedo = fixedAlbedo;
+
+    uint64_t nailUid = 0ull;
+    float nailY = 3.0f;
+    auto upload = [&](uint32_t) -> bool {
+        const bool baseOk = UploadSpherical(h.Instance(), 32010ull, lampA, colA, 0.30f) &&
+                            UploadSpherical(h.Instance(), 32011ull, lampB, colB, 0.25f);
+        if (!baseOk || nailUid == 0ull)
+        {
+            return baseOk;
+        }
+        const float nailPos[3] = { 180.0f, nailY, 1.65f };
+        return UploadSpherical(h.Instance(), nailUid, nailPos, nailCol, 0.15f);
+    };
+
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.18f);
+    Rgba16fImage baseImg, nailImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(20u, eye, &illum, kWidth, kHeight, false, upload, baseImg);
+    nailUid = 32099ull;
+    for (int f = 0; ok && f < 5; f++)
+    {
+        nailY = 3.0f + 0.6f * float(f);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, nailImg);
+    }
+
+    nailUid = 0ull;
+    static constexpr uint32_t kPostSteps[5] = { 1u, 1u, 1u, 2u, 4u };
+    std::array<Rgba16fImage, 5> postImgs;
+    for (size_t i = 0u; ok && i < postImgs.size(); i++)
+    {
+        ok = h.RunFramesAndCapture(kPostSteps[i], eye, &illum, kWidth, kHeight, false, upload, postImgs[i]);
+    }
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats baseRoi = AnalyzeRoi(baseImg, 280u, 140u, 360u, 220u);
+    const RoiStats nailRoi = AnalyzeRoi(nailImg, 280u, 140u, 360u, 220u);
+    double minPostLum = 1e9;
+    for (const Rgba16fImage &img : postImgs)
+    {
+        const RoiStats st = AnalyzeRoi(img, 280u, 140u, 360u, 220u);
+        if (st.nonFiniteCount != 0u)
+        {
+            return false;
+        }
+        minPostLum = std::min(minPostLum, st.meanLum);
+    }
+    const RoiStats finalRoi = AnalyzeRoi(postImgs.back(), 280u, 140u, 360u, 220u);
+    const double nailDelta = nailRoi.meanLum - baseRoi.meanLum;
+    std::printf(
+        "Scenario 32 [%s]: base=%.4f nail=%.4f (d=%.4f) minPost=%.4f (%.2fx) final=%.4f\n",
+        label, baseRoi.meanLum, nailRoi.meanLum, nailDelta, minPostLum,
+        minPostLum / std::max(baseRoi.meanLum, 1e-4), finalRoi.meanLum);
+
+    const std::string pfx = std::string("Scenario 32 ") + label;
+    return Require(baseRoi.meanLum > 0.05 && nailDelta > 0.03,
+                   (pfx + " moving nail light visibly brightens lit wall").c_str()) &&
+           Require(minPostLum >= 0.85 * baseRoi.meanLum,
+                   (pfx + " extinguished nail light leaves no dark spot/halo").c_str()) &&
+           Require(std::fabs(finalRoi.meanLum - baseRoi.meanLum) < 0.18 * nailDelta + 0.02,
+                   (pfx + " post-extinguish wall recovers cleanly to baseline").c_str());
+}
+
+bool UploadScenario32Baffles(QrInstance instance, QrMaterial whiteMat)
+{
+    const std::array<QuadSpec, 4> baffles = { {
+        { whiteMat, QR_NO_MATERIAL, 0x4000000000032201ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 177.6f, 0.0f, 0.0f }, { 177.6f, 4.5f, 0.0f }, { 177.6f, 4.5f, 3.4f }, { 177.6f, 0.0f, 3.4f } },
+          { 1.0f, 0.0f, 0.0f }, { 0.50f, 0.48f, 0.44f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, 0x4000000000032202ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 177.6f, 4.5f, 0.0f }, { 177.6f, 0.0f, 0.0f }, { 177.6f, 0.0f, 3.4f }, { 177.6f, 4.5f, 3.4f } },
+          { -1.0f, 0.0f, 0.0f }, { 0.50f, 0.48f, 0.44f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, 0x4000000000032203ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 182.4f, 4.5f, 0.0f }, { 182.4f, 0.0f, 0.0f }, { 182.4f, 0.0f, 3.4f }, { 182.4f, 4.5f, 3.4f } },
+          { -1.0f, 0.0f, 0.0f }, { 0.50f, 0.48f, 0.44f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+        { whiteMat, QR_NO_MATERIAL, 0x4000000000032204ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 182.4f, 0.0f, 0.0f }, { 182.4f, 4.5f, 0.0f }, { 182.4f, 4.5f, 3.4f }, { 182.4f, 0.0f, 3.4f } },
+          { 1.0f, 0.0f, 0.0f }, { 0.50f, 0.48f, 0.44f }, 0.85f, 0.0f, 0.0f, 0.0f,
+          QR_GEOMETRY_TYPE_DYNAMIC },
+    } };
+    bool ok = true;
+    for (const QuadSpec &q : baffles)
+    {
+        ok = ok && UploadQuad(instance, q);
+    }
+    return ok;
+}
+
+bool MeasureScenario32MinPostLum(const std::array<Rgba16fImage, 5> &postImgs, double &outMinPost)
+{
+    outMinPost = 1e9;
+    for (const Rgba16fImage &img : postImgs)
+    {
+        const RoiStats st = AnalyzeRoi(img, 280u, 140u, 360u, 220u);
+        if (st.nonFiniteCount != 0u)
+        {
+            return false;
+        }
+        outMinPost = std::min(outMinPost, st.meanLum);
+    }
+    return true;
+}
+
+bool CheckScenario32IndirectWall(SmokeHarness &h)
+{
+    const float eye[3] = { 180.0f, 0.5f, 1.65f };
+    const float lampA[3] = { 176.8f, 1.2f, 2.2f };
+    const float colA[3] = { 32.0f, 28.0f, 24.0f };
+    const float lampB[3] = { 183.2f, 1.2f, 2.2f };
+    const float colB[3] = { 28.0f, 26.0f, 24.0f };
+    const float nailCol[3] = { 10.0f, 10.0f, 12.0f };
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.enableSecondBounceForIndirect = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeRays = 32u;
+
+    uint64_t nailUid = 0ull;
+    float nailY = 3.0f;
+    auto upload = [&](uint32_t) -> bool {
+        const bool baseOk = UploadScenario32Baffles(h.Instance(), h.WhiteMat()) &&
+                            UploadSpherical(h.Instance(), 32020ull, lampA, colA, 0.30f) &&
+                            UploadSpherical(h.Instance(), 32021ull, lampB, colB, 0.30f);
+        if (!baseOk || nailUid == 0ull)
+        {
+            return baseOk;
+        }
+        const float nailPos[3] = { 180.0f, nailY, 1.65f };
+        return UploadSpherical(h.Instance(), nailUid, nailPos, nailCol, 0.15f);
+    };
+
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.18f);
+    Rgba16fImage baseImg, nailImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, upload, baseImg);
+    nailUid = 32098ull;
+    for (int f = 0; ok && f < 5; f++)
+    {
+        nailY = 3.0f + 0.6f * float(f);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, nailImg);
+    }
+
+    nailUid = 0ull;
+    static constexpr uint32_t kPostSteps[5] = { 1u, 1u, 1u, 2u, 4u };
+    std::array<Rgba16fImage, 5> postImgs;
+    for (size_t i = 0u; ok && i < postImgs.size(); i++)
+    {
+        ok = h.RunFramesAndCapture(kPostSteps[i], eye, &illum, kWidth, kHeight, false, upload, postImgs[i]);
+    }
+    double minPostLum = 1e9;
+    if (!ok || !MeasureScenario32MinPostLum(postImgs, minPostLum))
+    {
+        return false;
+    }
+
+    const RoiStats baseRoi = AnalyzeRoi(baseImg, 280u, 140u, 360u, 220u);
+    const RoiStats nailRoi = AnalyzeRoi(nailImg, 280u, 140u, 360u, 220u);
+    const RoiStats finalRoi = AnalyzeRoi(postImgs.back(), 280u, 140u, 360u, 220u);
+    const double nailDelta = nailRoi.meanLum - baseRoi.meanLum;
+    std::printf(
+        "Scenario 32 [gi-wall]: base=%.4f nail=%.4f (d=%.4f) minPost=%.4f (%.2fx) final=%.4f\n",
+        baseRoi.meanLum, nailRoi.meanLum, nailDelta, minPostLum,
+        minPostLum / std::max(baseRoi.meanLum, 1e-4), finalRoi.meanLum);
+
+    return Require(baseRoi.meanLum > 0.05 && nailDelta > 0.03,
+                   "Scenario 32 gi-wall moving nail light visibly brightens indirect-lit wall") &&
+           Require(minPostLum >= 0.85 * baseRoi.meanLum,
+                   "Scenario 32 gi-wall extinguished nail light leaves no dark spot/halo") &&
+           Require(std::fabs(finalRoi.meanLum - baseRoi.meanLum) < 0.18 * nailDelta + 0.02,
+                   "Scenario 32 gi-wall post-extinguish wall recovers cleanly to baseline");
+}
+
+bool UploadScenario32TinyNailMesh(QrInstance instance, QrMaterial whiteMat, float yCenter)
+{
+    constexpr float kHx = 0.04f;
+    constexpr float kHy = 0.15f;
+    constexpr float kHz = 0.04f;
+    const float cx = 180.0f;
+    const float cz = 1.65f;
+    QrVertex verts[8] = {};
+    for (int i = 0; i < 8; i++)
+    {
+        verts[i].position[0] = cx + ((i & 1) ? kHx : -kHx);
+        verts[i].position[1] = yCenter + ((i & 2) ? kHy : -kHy);
+        verts[i].position[2] = cz + ((i & 4) ? kHz : -kHz);
+        verts[i].normal[1] = (i & 2) ? 1.0f : -1.0f;
+        verts[i].texCoord[0] = float(i & 1);
+        verts[i].texCoord[1] = float((i >> 2) & 1);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 3u;
+    }
+    static constexpr uint32_t kIndices[36] = {
+        0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6,
+        0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3,
+        0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5,
+    };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = 0x4000000000032300ull;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 8;
+    geom.pVertices = verts;
+    geom.indexCount = 36;
+    geom.pIndices = kIndices;
+    geom.layerColors[0] = { 0.45f, 0.42f, 0.40f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = whiteMat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.geomMaterial.layerMaterials[2] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.6f;
+    geom.defaultMetallicity = 0.8f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "Scenario 32 upload tiny nail mesh");
+}
+
+bool VerifyScenario32FlyingNailGiResults(const RoiStats &baseRoi, const RoiStats &nailRoi,
+                                          const RoiStats &finalRoi, double minFlightLum,
+                                          double minPostLum, const char *label)
+{
+    const double nailDelta = nailRoi.meanLum - baseRoi.meanLum;
+    std::printf(
+        "Scenario 32 [nail-gi-%s]: base=%.4f minFlight=%.4f nail=%.4f (d=%.4f) minPost=%.4f (%.2fx) final=%.4f\n",
+        label, baseRoi.meanLum, minFlightLum, nailRoi.meanLum, nailDelta, minPostLum,
+        minPostLum / std::max(baseRoi.meanLum, 1e-4), finalRoi.meanLum);
+
+    const std::string pfx = std::string("Scenario 32 nail-gi-") + label;
+    return Require(baseRoi.meanLum > 0.05 && nailDelta > 0.02,
+                   (pfx + " flying nail light visibly brightens GI wall").c_str()) &&
+           Require(minFlightLum >= 0.90 * baseRoi.meanLum,
+                   (pfx + " flying nail keeps multi-bounce GI active in flight").c_str()) &&
+           Require(minPostLum >= 0.90 * baseRoi.meanLum,
+                   (pfx + " extinguished flying nail leaves no dark spot").c_str()) &&
+           Require(std::fabs(finalRoi.meanLum - baseRoi.meanLum) < 0.18 * nailDelta + 0.02,
+                   (pfx + " post-extinguish GI wall recovers cleanly to baseline").c_str());
+}
+
+bool CheckScenario32FlyingNailGiWall(SmokeHarness &h, float fixedAlbedo, const char *label)
+{
+    const float eye[3] = { 180.0f, 0.5f, 1.65f };
+    const float lampA[3] = { 176.8f, 1.2f, 2.2f };
+    const float colA[3] = { 32.0f, 28.0f, 24.0f };
+    const float lampB[3] = { 183.2f, 1.2f, 2.2f };
+    const float colB[3] = { 28.0f, 26.0f, 24.0f };
+    const float nailCol[3] = { 3.2f, 3.5f, 4.2f };
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.enableSecondBounceForIndirect = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeRays = 32u;
+    illum.fixedAlbedo = fixedAlbedo;
+
+    uint64_t nailUid = 0ull;
+    float nailY = 2.6f;
+    auto upload = [&](uint32_t) -> bool {
+        const bool baseOk = UploadScenario32Baffles(h.Instance(), h.WhiteMat()) &&
+                            UploadSpherical(h.Instance(), 32030ull, lampA, colA, 0.30f) &&
+                            UploadSpherical(h.Instance(), 32031ull, lampB, colB, 0.30f);
+        if (!baseOk || nailUid == 0ull)
+        {
+            return baseOk;
+        }
+        const float nailPos[3] = { 180.0f, nailY, 1.65f };
+        return UploadScenario32TinyNailMesh(h.Instance(), h.WhiteMat(), nailY) &&
+               UploadSpherical(h.Instance(), nailUid, nailPos, nailCol, 0.10f);
+    };
+
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.18f);
+    Rgba16fImage baseImg, flightImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, upload, baseImg);
+    nailUid = 32097ull;
+    double minFlightLum = 1e9;
+    for (int f = 0; ok && f < 5; f++)
+    {
+        nailY = 2.6f + 0.7f * float(f);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, flightImg);
+        if (ok)
+        {
+            minFlightLum = std::min(minFlightLum, AnalyzeRoi(flightImg, 280u, 140u, 360u, 220u).meanLum);
+        }
+    }
+
+    nailUid = 0ull;
+    static constexpr uint32_t kPostSteps[5] = { 1u, 1u, 1u, 2u, 4u };
+    std::array<Rgba16fImage, 5> postImgs;
+    for (size_t i = 0u; ok && i < postImgs.size(); i++)
+    {
+        ok = h.RunFramesAndCapture(kPostSteps[i], eye, &illum, kWidth, kHeight, false, upload, postImgs[i]);
+    }
+    double minPostLum = 1e9;
+    if (!ok || !MeasureScenario32MinPostLum(postImgs, minPostLum))
+    {
+        return false;
+    }
+
+    return VerifyScenario32FlyingNailGiResults(
+        AnalyzeRoi(baseImg, 280u, 140u, 360u, 220u),
+        AnalyzeRoi(flightImg, 280u, 140u, 360u, 220u),
+        AnalyzeRoi(postImgs.back(), 280u, 140u, 360u, 220u),
+        minFlightLum, minPostLum, label);
+}
+
+bool RunScenario32ExtinguishedDlightNoDarkSpot(SmokeHarness &h)
+{
+    h.SetSuppressAutoEyeJitter(true);
+    const float darkSky[3] = { 0.0f, 0.0f, 0.0f };
+    h.SetSkyAppearance(darkSky, 0.0f, 1.0f);
+    const bool ok = UploadScenario32Room(h.Instance(), h.WhiteMat()) &&
+                    CheckScenario32Mode(h, 0.0f, "tex") &&
+                    CheckScenario32Mode(h, 0.5f, "grey") &&
+                    CheckScenario32IndirectWall(h) &&
+                    CheckScenario32FlyingNailGiWall(h, 0.0f, "tex") &&
+                    CheckScenario32FlyingNailGiWall(h, 0.5f, "grey");
+    h.SetAdaptedLuminance(0.25f);
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 32 zero Vulkan/NVRHI validation errors");
+}
+
+bool CreateScenario33FloorMat(QrInstance instance, float roughness, QrMaterial *outMat)
+{
+    constexpr uint32_t kSize = 32u;
+    std::vector<uint8_t> albedo(size_t(kSize) * kSize * 4u, 255u);
+    std::vector<uint8_t> rme(size_t(kSize) * kSize * 4u, 255u);
+    const uint8_t rByte = static_cast<uint8_t>(std::lround(std::clamp(roughness, 0.0f, 1.0f) * 255.0f));
+    for (size_t i = 0u; i < size_t(kSize) * kSize; i++)
+    {
+        // Dark saturated copper/rust (linear ~ (0.14, 0.04, 0.02)).
+        albedo[i * 4u + 0u] = 105u;
+        albedo[i * 4u + 1u] = 58u;
+        albedo[i * 4u + 2u] = 38u;
+        albedo[i * 4u + 3u] = 255u;
+        rme[i * 4u + 0u] = rByte;
+        rme[i * 4u + 1u] = 0u;
+        rme[i * 4u + 2u] = 0u;
+        rme[i * 4u + 3u] = 255u;
+    }
+    QrMaterialCreateInfo info = {};
+    info.size = { kSize, kSize };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    return CheckQr(qrCreateMaterial(instance, &info, outMat), "create Scenario 33 copper material");
+}
+
+bool UploadScenario33Room(QrInstance instance, QrMaterial r80Mat, QrMaterial r100Mat,
+                          QrMaterial r20Mat, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 33 begin static geometries"))
+    {
+        return false;
+    }
+    constexpr float kX0 = 238.2f;
+    constexpr float kX1 = 241.8f;
+    constexpr float kY0 = 0.0f;
+    constexpr float kY1 = 5.8f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 2.8f;
+    constexpr uint32_t kCluster = 4u;
+    const std::array<QuadSpec, 8> quads = { {
+        // Floor strips: left r=0.80, center glossy r=0.20, right r=1.00.
+        { r80Mat, QR_NO_MATERIAL, 33100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { 239.5f, kY0, kZ0 }, { 239.5f, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, 0.80f, 0.0f, 0.0f, 0.0f },
+        { r20Mat, QR_NO_MATERIAL, 33101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 239.5f, kY0, kZ0 }, { 240.5f, kY0, kZ0 }, { 240.5f, kY1, kZ0 }, { 239.5f, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, 0.20f, 0.0f, 0.0f, 0.0f },
+        { r100Mat, QR_NO_MATERIAL, 33102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 240.5f, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { 240.5f, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, 1.00f, 0.0f, 0.0f, 0.0f },
+        // Ceiling, dark red grazing left wall, right wall, back wall, front wall.
+        { r80Mat, QR_NO_MATERIAL, 33103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 1.0f, 1.0f, 1.0f }, 0.80f, 0.0f, 0.0f, 0.0f },
+        { r80Mat, QR_NO_MATERIAL, 33104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.72f, 0.58f }, 0.80f, 0.0f, 0.0f, 0.0f },
+        { r80Mat, QR_NO_MATERIAL, 33105ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 1.0f }, 0.80f, 0.0f, 0.0f, 0.0f },
+        { r80Mat, QR_NO_MATERIAL, 33106ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 1.0f, 1.0f, 1.0f }, 0.80f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 33107ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.14f, 0.05f, 0.02f }, 0.85f, 0.0f, 0.0f, 0.0f },
+    } };
+    bool ok = true;
+    for (const QuadSpec &q : quads)
+    {
+        ok = ok && UploadScenario31Quad(instance, q, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kCluster);
+    }
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 33 submit static geometries");
+}
+
+bool UploadScenario33TeleporterLight(QrInstance instance, QrMaterial whiteMat)
+{
+    QrTexturedAreaLightUploadInfo panel = {};
+    panel.uniqueID = 33050ull;
+    panel.color = { { 16.0f, 16.0f, 16.0f } };
+    panel.A = { { 1.2f, 0.0f, 0.0f } };
+    panel.B = { { 0.0f, 0.0f, 1.8f } };
+    panel.C = { { 239.4f, 5.75f, 0.35f } };
+    panel.normal = { { 0.0f, -1.0f, 0.0f } };
+    panel.area = 1.2f * 1.8f;
+    panel.numVerts = 4;
+    panel.uvVerts[0] = { { 0.0f, 0.0f } };
+    panel.uvVerts[1] = { { 1.0f, 0.0f } };
+    panel.uvVerts[2] = { { 1.0f, 1.0f } };
+    panel.uvVerts[3] = { { 0.0f, 1.0f } };
+    panel.material = whiteMat;
+    panel.meanEmiss = 1.0f;
+    return CheckQr(qrUploadTexturedAreaLight(instance, &panel), "Scenario 33 upload teleporter DTAL");
+}
+
+bool VerifyScenario33Mode(SmokeHarness &h, QrTonemapMode mode, const char *label)
+{
+    const float eye[3] = { 240.0f, 0.4f, 1.05f };
+    QrDrawFrameIlluminationParams illumOn = MakeW36FullStackIllum(h, 1u);
+    illumOn.enableSecondBounceForIndirect = QR_TRUE;
+    illumOn.finalGatherEnabled = 1u;
+    illumOn.lightVolumeEnabled = 1u;
+    illumOn.radianceCacheEnabled = 1u;
+    illumOn.lightVolumeRays = 32u;
+    QrDrawFrameIlluminationParams illumOff = illumOn;
+    illumOff.finalGatherEnabled = 0u;
+    QrDrawFrameIlluminationParams illumGrey = illumOn;
+    illumGrey.fixedAlbedo = 0.5f;
+
+    auto upload = [&](uint32_t) -> bool {
+        return UploadScenario33TeleporterLight(h.Instance(), h.WhiteMat());
+    };
+
+    h.SetTonemapMode(mode);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetDebugDrawFlags(0u);
+    Rgba16fImage imgOn, imgOff, imgSpec, imgGrey;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(12u, eye, &illumOn, kWidth, kHeight, false, upload, imgOn) &&
+              h.RunFramesAndCapture(12u, eye, &illumOff, kWidth, kHeight, false, upload, imgOff);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_SPECULAR_BIT);
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illumOn, kWidth, kHeight, false, upload, imgSpec);
+    h.SetDebugDrawFlags(0u);
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, upload, imgGrey);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats f80On = AnalyzeRoi(imgOn, 210u, 255u, 275u, 295u);
+    const RoiStats f80Off = AnalyzeRoi(imgOff, 210u, 255u, 275u, 295u);
+    const RoiStats f100On = AnalyzeRoi(imgOn, 365u, 255u, 430u, 295u);
+    const RoiStats f100Off = AnalyzeRoi(imgOff, 365u, 255u, 430u, 295u);
+    const RoiStats wallOn = AnalyzeRoi(imgOn, 85u, 130u, 175u, 220u);
+    const RoiStats wallOff = AnalyzeRoi(imgOff, 85u, 130u, 175u, 220u);
+    const RoiStats spGloss = AnalyzeRoi(imgSpec, 295u, 255u, 345u, 295u);
+    const RoiStats spMatte = AnalyzeRoi(imgSpec, 210u, 255u, 275u, 295u);
+    const RoiStats grey80 = AnalyzeRoi(imgGrey, 210u, 255u, 275u, 295u);
+
+    const double ratio80 = f80On.meanLum / std::max(f80Off.meanLum, 1e-4);
+    const double ratio100 = f100On.meanLum / std::max(f100Off.meanLum, 1e-4);
+    const double rb80On = f80On.meanR / std::max(f80On.meanB, 1e-5);
+    const double rb80Off = f80Off.meanR / std::max(f80Off.meanB, 1e-5);
+    const double rbWallOn = wallOn.meanR / std::max(wallOn.meanB, 1e-5);
+    const double rbWallOff = wallOff.meanR / std::max(wallOff.meanB, 1e-5);
+    const double glossSpecRatio = SrgbToLinear(spGloss.meanLum) / std::max(SrgbToLinear(spMatte.meanLum), 1e-6);
+
+    std::printf(
+        "Scenario 33 [%s]: f80 on=%.3f/off=%.3f (%.2fx RB %.2f vs %.2f) "
+        "f100=%.3f/%.3f (%.2fx) wallRB %.2f vs %.2f glossSep=%.2fx grey80=%.3f\n",
+        label, f80On.meanLum, f80Off.meanLum, ratio80, rb80On, rb80Off,
+        f100On.meanLum, f100Off.meanLum, ratio100, rbWallOn, rbWallOff, glossSpecRatio, grey80.meanLum);
+
+    const std::string pfx = std::string("Scenario 33 ") + label;
+    return Require(ratio80 <= 1.50 && ratio100 <= 1.50,
+                   (pfx + " FG ON grazing rough copper floor has no white film blowout").c_str()) &&
+           Require(rb80On >= 0.72 * rb80Off && rbWallOn >= 0.72 * rbWallOff,
+                   (pfx + " FG ON preserves warm copper/red chroma on grazing rough surfaces").c_str()) &&
+           Require(glossSpecRatio > 4.0,
+                   (pfx + " glossy floor strip stays >4x brighter than rough matte floor in specular").c_str()) &&
+           Require(grey80.nonFiniteCount == 0u && grey80.meanLum < 0.85,
+                   (pfx + " grey view remains neutral without white wash").c_str());
+}
+
+bool RunScenario33FgRoughDielectricNoWhiteFilm(SmokeHarness &h)
+{
+    QrMaterial r80Mat = QR_NO_MATERIAL;
+    QrMaterial r100Mat = QR_NO_MATERIAL;
+    QrMaterial r20Mat = QR_NO_MATERIAL;
+    if (!CreateScenario33FloorMat(h.Instance(), 0.80f, &r80Mat) ||
+        !CreateScenario33FloorMat(h.Instance(), 1.00f, &r100Mat) ||
+        !CreateScenario33FloorMat(h.Instance(), 0.20f, &r20Mat))
+    {
+        return false;
+    }
+
+    const float darkSky[3] = { 0.0f, 0.0f, 0.0f };
+    h.SetSkyAppearance(darkSky, 0.0f, 1.0f);
+    h.SetSuppressAutoEyeJitter(true);
+    bool ok = UploadScenario33Room(h.Instance(), r80Mat, r100Mat, r20Mat, h.WhiteMat()) &&
+              VerifyScenario33Mode(h, QR_TONEMAP_MODE_Q2RTX, "Q2RTX") &&
+              VerifyScenario33Mode(h, QR_TONEMAP_MODE_AGX, "AgX") &&
+              VerifyScenario33Mode(h, QR_TONEMAP_MODE_SDR, "SDR");
+
+    if (ok)
+    {
+        const float eye[3] = { 240.0f, 0.4f, 1.05f };
+        QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+        illum.finalGatherEnabled = 1u;
+        illum.lightVolumeEnabled = 1u;
+        illum.radianceCacheEnabled = 1u;
+        auto upload = [&](uint32_t) -> bool {
+            return UploadScenario33TeleporterLight(h.Instance(), h.WhiteMat());
+        };
+        h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+        h.StartLinearEyeMotionY(0.03f);
+        Rgba16fImage m0, m1;
+        ok = h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, upload, m0) &&
+             h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, m1);
+        h.StopLinearEyeMotionY();
+        if (ok)
+        {
+            const TemporalDiffStats dt = AnalyzeTemporalDiffRoi(m0, m1, 210u, 255u, 430u, 295u);
+            std::printf("Scenario 33 [Q2RTX motion]: meanAbsDiff=%.4f\n", dt.meanAbsLumDiff);
+            ok = Require(dt.meanAbsLumDiff < 0.04, "Scenario 33 grazing floor motion stability clean");
+        }
+    }
+
+    h.SetDebugDrawFlags(0u);
+    h.SetAdaptedLuminance(0.25f);
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    qrDestroyMaterial(h.Instance(), r80Mat);
+    qrDestroyMaterial(h.Instance(), r100Mat);
+    qrDestroyMaterial(h.Instance(), r20Mat);
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 33 zero Vulkan/NVRHI validation errors");
+}
+
+bool UploadScenario34SkylightCeiling(QrInstance instance, QrMaterial whiteMat)
+{
+    constexpr float kX0 = 315.0f;
+    constexpr float kX1 = 325.0f;
+    constexpr float kY0 = -2.0f;
+    constexpr float kY1 = 20.0f;
+    constexpr float kZ1 = 6.0f;
+    constexpr float kSX0 = 318.0f;
+    constexpr float kSX1 = 322.0f;
+    constexpr float kSY0 = 8.0f;
+    constexpr float kSY1 = 14.0f;
+    constexpr uint32_t kCluster = 5u;
+
+    auto ceilQuad = [&](uint64_t id, float xa, float xb, float ya, float yb,
+                        QrGeometryPrimaryVisibilityType vis) -> bool {
+        QuadSpec q = {};
+        q.mat0 = whiteMat;
+        q.uniqueID = id;
+        q.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+        q.pts[0][0] = xa; q.pts[0][1] = yb; q.pts[0][2] = kZ1;
+        q.pts[1][0] = xb; q.pts[1][1] = yb; q.pts[1][2] = kZ1;
+        q.pts[2][0] = xb; q.pts[2][1] = ya; q.pts[2][2] = kZ1;
+        q.pts[3][0] = xa; q.pts[3][1] = ya; q.pts[3][2] = kZ1;
+        q.normal[2] = -1.0f;
+        const float alb = (vis == QR_GEOMETRY_VISIBILITY_TYPE_SKY) ? 1.0f : 0.16f;
+        q.color[0] = alb;
+        q.color[1] = alb * 0.96f;
+        q.color[2] = alb * 0.92f;
+        q.roughness = 0.88f;
+        return UploadScenario31Quad(instance, q, vis, kCluster);
+    };
+
+    return ceilQuad(34110ull, kX0, kX1, kY0, kSY0, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0) &&
+           ceilQuad(34111ull, kX0, kX1, kSY1, kY1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0) &&
+           ceilQuad(34112ull, kX0, kSX0, kSY0, kSY1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0) &&
+           ceilQuad(34113ull, kSX1, kX1, kSY0, kSY1, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0) &&
+           ceilQuad(34114ull, kSX0, kSX1, kSY0, kSY1, QR_GEOMETRY_VISIBILITY_TYPE_SKY);
+}
+
+bool UploadScenario34SkylightHall(QrInstance instance, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 34 begin static geometries"))
+    {
+        return false;
+    }
+    constexpr float kX0 = 315.0f;
+    constexpr float kX1 = 325.0f;
+    constexpr float kY0 = -2.0f;
+    constexpr float kY1 = 20.0f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 6.0f;
+    constexpr uint32_t kCluster = 5u;
+
+    const std::array<QuadSpec, 5> shell = { {
+        { whiteMat, QR_NO_MATERIAL, 34100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.14f, 0.13f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 34101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 34102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 34103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 0.18f, 0.17f, 0.15f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 34104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.15f, 0.14f, 0.13f }, 0.88f, 0.0f, 0.0f, 0.0f },
+    } };
+
+    bool ok = true;
+    for (const QuadSpec &q : shell)
+    {
+        ok = ok && UploadScenario31Quad(instance, q, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kCluster);
+    }
+    ok = ok && UploadScenario34SkylightCeiling(instance, whiteMat);
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 34 submit static geometries");
+}
+
+struct Scenario34LightState
+{
+    bool  explosionOn = false;
+    float explosionScale = 0.0f;
+    bool  nailOn = false;
+    float nailY = 17.5f;
+    bool  muzzleOn = false;
+};
+
+bool UploadScenario34Lights(QrInstance instance, const Scenario34LightState &st)
+{
+    const float fillPos[3] = { 316.2f, 17.5f, 2.2f };
+    const float fillCol[3] = { 3.5f, 3.2f, 2.8f };
+    if (!UploadSpherical(instance, 34200ull, fillPos, fillCol, 0.30f))
+    {
+        return false;
+    }
+    if (st.explosionOn && st.explosionScale > 0.0f)
+    {
+        const float expPos[3] = { 320.0f, 19.3f, 2.4f };
+        const float expCol[3] = { 12.0f * st.explosionScale, 7.5f * st.explosionScale, 3.0f * st.explosionScale };
+        if (!UploadSpherical(instance, 34201ull, expPos, expCol, 0.25f))
+        {
+            return false;
+        }
+    }
+    if (st.nailOn)
+    {
+        const float nailPos[3] = { 320.0f, st.nailY, 2.0f };
+        const float nailCol[3] = { 0.10f, 0.10f, 0.10f };
+        if (!UploadSpherical(instance, 34202ull, nailPos, nailCol, 0.08f))
+        {
+            return false;
+        }
+    }
+    if (st.muzzleOn)
+    {
+        const float muzPos[3] = { 320.0f, 0.8f, 1.8f };
+        const float muzCol[3] = { 42.0f, 28.0f, 12.0f };
+        if (!UploadSpherical(instance, 34203ull, muzPos, muzCol, 0.18f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Scenario34ExpMetrics
+{
+    double minWall = 1e9;
+    double minCeil = 1e9;
+    double lastWall = 0.0;
+};
+
+bool MeasureScenario34PostExpAndNail(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                     const float eye[3], Scenario34LightState &st,
+                                     Scenario34ExpMetrics &expOut, double &minNailWall)
+{
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34Lights(h.Instance(), st); };
+    Rgba16fImage tmpImg;
+    static constexpr uint32_t kPostSteps[4] = { 1u, 1u, 2u, 4u };
+    for (uint32_t step : kPostSteps)
+    {
+        if (!h.RunFramesAndCapture(step, eye, &illum, kWidth, kHeight, false, upload, tmpImg))
+        {
+            return false;
+        }
+        const RoiStats w = AnalyzeRoi(tmpImg, 260u, 145u, 380u, 215u);
+        const RoiStats c = AnalyzeRoi(tmpImg, 250u, 75u, 390u, 115u);
+        expOut.minWall = std::min(expOut.minWall, w.meanLum);
+        expOut.minCeil = std::min(expOut.minCeil, c.meanLum);
+        expOut.lastWall = w.meanLum;
+        if (!Require(w.nonFiniteCount == 0u && c.nonFiniteCount == 0u,
+                     "Scenario 34 post-explosion pixels finite"))
+        {
+            return false;
+        }
+    }
+    st.nailOn = true;
+    for (int f = 0; f < 4; f++)
+    {
+        st.nailY = 18.0f + 0.6f * float(f);
+        if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, tmpImg))
+        {
+            return false;
+        }
+    }
+    st.nailOn = false;
+    minNailWall = 1e9;
+    static constexpr uint32_t kNailPost[3] = { 1u, 1u, 2u };
+    for (uint32_t step : kNailPost)
+    {
+        if (!h.RunFramesAndCapture(step, eye, &illum, kWidth, kHeight, false, upload, tmpImg))
+        {
+            return false;
+        }
+        minNailWall = std::min(minNailWall, AnalyzeRoi(tmpImg, 260u, 145u, 380u, 215u).meanLum);
+    }
+    return true;
+}
+
+bool CheckScenario34ExplosionAndNail(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                     const float eye[3], const char *label)
+{
+    Scenario34LightState st = {};
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34Lights(h.Instance(), st); };
+    Rgba16fImage baseImg, tmpImg;
+    if (!FlushScenario21LightingCaches(h) ||
+        !h.RunFramesAndCapture(16u, eye, &illum, kWidth, kHeight, false, upload, baseImg))
+    {
+        return false;
+    }
+    const RoiStats baseWall = AnalyzeRoi(baseImg, 260u, 145u, 380u, 215u);
+    const RoiStats baseCeil = AnalyzeRoi(baseImg, 250u, 75u, 390u, 115u);
+
+    st.explosionOn = true;
+    st.explosionScale = 1.0f;
+    bool ok = h.RunFramesAndCapture(2u, eye, &illum, kWidth, kHeight, false, upload, tmpImg);
+    st.explosionScale = 0.36f;
+    ok = ok && h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, tmpImg);
+    st.explosionOn = false;
+    st.explosionScale = 0.0f;
+
+    Scenario34ExpMetrics expM;
+    double minNailWall = 1e9;
+    ok = ok && MeasureScenario34PostExpAndNail(h, illum, eye, st, expM, minNailWall);
+
+    std::printf("Scenario 34 [exp+nail-%s]: baseW=%.4f minExpW=%.4f(%.2fx) lastW=%.4f "
+                "baseC=%.4f minExpC=%.4f(%.2fx) minNailW=%.4f(%.2fx)\n",
+                label, baseWall.meanLum, expM.minWall, expM.minWall / std::max(baseWall.meanLum, 1e-4),
+                expM.lastWall, baseCeil.meanLum, expM.minCeil, expM.minCeil / std::max(baseCeil.meanLum, 1e-4),
+                minNailWall, minNailWall / std::max(baseWall.meanLum, 1e-4));
+
+    const std::string pfx = std::string("Scenario 34 ") + label;
+    return ok &&
+           Require(baseWall.meanLum > 0.02 && baseCeil.meanLum > 0.02,
+                   (pfx + " skylight hall baseline lit").c_str()) &&
+           Require(expM.minWall >= 0.88 * baseWall.meanLum,
+                   (pfx + " rocket explosion leaves no dark dome on wall").c_str()) &&
+           Require(expM.minCeil >= 0.88 * baseCeil.meanLum,
+                   (pfx + " rocket explosion leaves no dark dome on ceiling").c_str()) &&
+           Require(minNailWall >= 0.90 * baseWall.meanLum,
+                   (pfx + " weak nail impact leaves no dark spot on wall").c_str());
+}
+
+bool CheckScenario34MuzzleBurst(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                const float eye[3], const char *label)
+{
+    Scenario34LightState st = {};
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34Lights(h.Instance(), st); };
+    Rgba16fImage baseImg, peakImg, postImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(16u, eye, &illum, kWidth, kHeight, false, upload, baseImg);
+    if (!ok)
+    {
+        return false;
+    }
+    const RoiStats baseWall = AnalyzeRoi(baseImg, 260u, 145u, 380u, 215u);
+    const RoiStats baseCeil = AnalyzeRoi(baseImg, 250u, 75u, 390u, 115u);
+
+    double peakWall = 0.0;
+    for (int p = 0; ok && p < 3; p++)
+    {
+        st.muzzleOn = true;
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, upload, peakImg);
+        if (ok)
+        {
+            peakWall = std::max(peakWall, AnalyzeRoi(peakImg, 260u, 145u, 380u, 215u).meanLum);
+        }
+        st.muzzleOn = false;
+        ok = ok && h.RunFramesAndCapture(2u, eye, &illum, kWidth, kHeight, false, upload, postImg);
+    }
+    ok = ok && h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, upload, postImg);
+    if (!ok)
+    {
+        return false;
+    }
+    const RoiStats postWall = AnalyzeRoi(postImg, 260u, 145u, 380u, 215u);
+    const RoiStats postCeil = AnalyzeRoi(postImg, 250u, 75u, 390u, 115u);
+    const double peakRatio = peakWall / std::max(baseWall.meanLum, 1e-4);
+    const double postWallErr = std::fabs(postWall.meanLum - baseWall.meanLum) / std::max(baseWall.meanLum, 1e-4);
+    const double postCeilErr = std::fabs(postCeil.meanLum - baseCeil.meanLum) / std::max(baseCeil.meanLum, 1e-4);
+
+    std::printf("Scenario 34 [burst-%s]: baseW=%.4f peakW=%.4f(%.2fx) postW=%.4f(err=%.2f%%) "
+                "baseC=%.4f postC=%.4f(err=%.2f%%)\n",
+                label, baseWall.meanLum, peakWall, peakRatio, postWall.meanLum, postWallErr * 100.0,
+                baseCeil.meanLum, postCeil.meanLum, postCeilErr * 100.0);
+
+    const std::string pfx = std::string("Scenario 34 burst-") + label;
+    return Require(peakRatio <= 1.75,
+                   (pfx + " distant wall does not flare excessively during 10Hz muzzle burst").c_str()) &&
+           Require(postWallErr <= 0.15 && postCeilErr <= 0.15,
+                   (pfx + " distant wall and ceiling recover cleanly after burst").c_str());
+}
+
+RoiStats AnalyzeAnnulus(const Rgba16fImage &img, float cx, float cy, float rMin, float rMax)
+{
+    RoiStats stats = {};
+    const uint32_t x0 = uint32_t(std::clamp(int(std::floor(cx - rMax)), 0, int(img.width) - 1));
+    const uint32_t x1 = uint32_t(std::clamp(int(std::ceil(cx + rMax)) + 1, 0, int(img.width)));
+    const uint32_t y0 = uint32_t(std::clamp(int(std::floor(cy - rMax)), 0, int(img.height) - 1));
+    const uint32_t y1 = uint32_t(std::clamp(int(std::ceil(cy + rMax)) + 1, 0, int(img.height)));
+    const float rMinSq = rMin * rMin;
+    const float rMaxSq = rMax * rMax;
+    double sumR = 0.0;
+    double sumG = 0.0;
+    double sumB = 0.0;
+    double sumLum = 0.0;
+    double maxLum = 0.0;
+    uint64_t count = 0u;
+    for (uint32_t y = y0; y < y1; y++)
+    {
+        for (uint32_t x = x0; x < x1; x++)
+        {
+            const float dx = float(x) + 0.5f - cx;
+            const float dy = float(y) + 0.5f - cy;
+            const float dSq = dx * dx + dy * dy;
+            if (dSq < rMinSq || dSq > rMaxSq)
+            {
+                continue;
+            }
+            const size_t idx = (size_t(y) * size_t(img.width) + size_t(x)) * 4u;
+            const float r = img.rgba[idx + 0u];
+            const float g = img.rgba[idx + 1u];
+            const float b = img.rgba[idx + 2u];
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b))
+            {
+                stats.nonFiniteCount++;
+                continue;
+            }
+            const double lum = 0.2126 * double(r) + 0.7152 * double(g) + 0.0722 * double(b);
+            sumR += double(r);
+            sumG += double(g);
+            sumB += double(b);
+            sumLum += lum;
+            maxLum = std::max(maxLum, lum);
+            count++;
+        }
+    }
+    stats.pixelCount = count;
+    if (count > 0u)
+    {
+        stats.meanR = sumR / double(count);
+        stats.meanG = sumG / double(count);
+        stats.meanB = sumB / double(count);
+        stats.meanLum = sumLum / double(count);
+        stats.maxLum = maxLum;
+        stats.maxImpulseRatio = maxLum / std::max(stats.meanLum, 1e-4);
+    }
+    return stats;
+}
+
+void FindPeakCenter(const Rgba16fImage &litImg, const Rgba16fImage &baseImg,
+                    float &outCx, float &outCy)
+{
+    double bestDelta = -1e9;
+    outCx = float(litImg.width) * 0.5f;
+    outCy = float(litImg.height) * 0.5f;
+    for (uint32_t y = 115u; y < 235u; y += 2u)
+    {
+        for (uint32_t x = 220u; x < 420u; x += 2u)
+        {
+            const size_t idx = (size_t(y) * size_t(litImg.width) + size_t(x)) * 4u;
+            const float lr = litImg.rgba[idx + 0u];
+            const float lg = litImg.rgba[idx + 1u];
+            const float lb = litImg.rgba[idx + 2u];
+            const float br = baseImg.rgba[idx + 0u];
+            const float bg = baseImg.rgba[idx + 1u];
+            const float bb = baseImg.rgba[idx + 2u];
+            const double delta = (0.2126 * double(lr - br) + 0.7152 * double(lg - bg) + 0.0722 * double(lb - bb));
+            if (delta > bestDelta)
+            {
+                bestDelta = delta;
+                outCx = float(x) + 0.5f;
+                outCy = float(y) + 0.5f;
+            }
+        }
+    }
+}
+
+struct Scenario34PureLightState
+{
+    bool  explosionOn = false;
+    bool  explosionFade = false;
+    bool  muzzleOn = false;
+    bool  nailOn = false;
+    float nailY = 13.0f;
+    bool  burstNailsOn = false;
+    float burstNailBaseY = 9.0f;
+};
+
+bool UploadScenario34PureLights(QrInstance instance, const Scenario34PureLightState &st)
+{
+    if (st.explosionOn)
+    {
+        const float expPos[3] = { 320.0f, 19.3f, 2.4f };
+        const float dlCol[3] = { 10.0f, 10.0f, 10.0f };
+        const float spScale = st.explosionFade ? 0.5f : 1.0f;
+        const float spCol[3] = { 4.0f * spScale, 3.6f * spScale, 3.1f * spScale };
+        if (!UploadSpherical(instance, 34301ull, expPos, dlCol, 0.10f) ||
+            !UploadSpherical(instance, 34302ull, expPos, spCol, 0.10f))
+        {
+            return false;
+        }
+    }
+    if (st.nailOn)
+    {
+        const float nPos[3] = { 320.0f, st.nailY, 2.4f };
+        const float nCol[3] = { 0.10f, 0.10f, 0.10f };
+        if (!UploadSpherical(instance, 34305ull, nPos, nCol, 0.025f))
+        {
+            return false;
+        }
+    }
+    if (st.muzzleOn)
+    {
+        const float muzPos[3] = { 320.0f, 8.6f, 1.8f };
+        const float muzCol[3] = { 10.0f, 10.0f, 10.0f };
+        if (!UploadSpherical(instance, 34303ull, muzPos, muzCol, 0.10f))
+        {
+            return false;
+        }
+    }
+    if (st.burstNailsOn)
+    {
+        static constexpr float kNailCol[3] = { 0.10f, 0.10f, 0.10f };
+        for (uint32_t i = 0u; i < 4u; i++)
+        {
+            const float ny = std::min(st.burstNailBaseY + float(i) * 1.4f, 17.5f);
+            const float nPos[3] = { 320.0f, ny, 2.0f };
+            if (!UploadSpherical(instance, 34310ull + uint64_t(i), nPos, kNailCol, 0.025f))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct Scenario34PureBaseline
+{
+    float    cx = 0.0f;
+    float    cy = 0.0f;
+    RoiStats center;
+    RoiStats inner;
+    RoiStats outer;
+    RoiStats ceil;
+    RoiStats wall;
+};
+
+struct Scenario34PureMetrics
+{
+    double minCenterR = 1e9;
+    double minInnerR = 1e9;
+    double minOuterR = 1e9;
+    double minCeilR = 1e9;
+    double minHaloRatio = 1e9;
+    double f6CenterR = 0.0;
+    double f6InnerR = 0.0;
+    double nailMinCenterR = 1e9;
+    double nailMinInnerR = 1e9;
+    double nailF4CenterR = 0.0;
+    double burstPeakR = 0.0;
+    double burstPeakImp = 0.0;
+    double burstPostR = 0.0;
+};
+
+bool MeasureScenario34PureExplosion(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                    Scenario34PureLightState &st, const Scenario34PureBaseline &base,
+                                    Scenario34PureMetrics &m)
+{
+    const float eye12[3] = { 320.0f, 8.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34PureLights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st.explosionOn = false;
+    st.explosionFade = false;
+    static constexpr uint32_t kExpFrames[8] = { 1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u };
+    uint32_t curFrame = 0u;
+    for (uint32_t target : kExpFrames)
+    {
+        if (!h.RunFramesAndCapture(target - curFrame, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        curFrame = target;
+        const RoiStats cRoi = AnalyzeAnnulus(postImg, base.cx, base.cy, 0.0f, 20.0f);
+        const RoiStats iRoi = AnalyzeAnnulus(postImg, base.cx, base.cy, 26.0f, 62.0f);
+        const RoiStats oRoi = AnalyzeAnnulus(postImg, base.cx, base.cy, 66.0f, 115.0f);
+        const RoiStats ceRoi = AnalyzeRoi(postImg, 250u, 75u, 390u, 115u);
+        const double cr = cRoi.meanLum / std::max(base.center.meanLum, 1e-4);
+        const double ir = iRoi.meanLum / std::max(base.inner.meanLum, 1e-4);
+        m.minCenterR = std::min(m.minCenterR, cr);
+        m.minInnerR = std::min(m.minInnerR, ir);
+        m.minOuterR = std::min(m.minOuterR, oRoi.meanLum / std::max(base.outer.meanLum, 1e-4));
+        m.minCeilR = std::min(m.minCeilR, ceRoi.meanLum / std::max(base.ceil.meanLum, 1e-4));
+        m.minHaloRatio = std::min(m.minHaloRatio, ir / std::max(cr, 1e-4));
+        if (target == 6u)
+        {
+            m.f6CenterR = cr;
+            m.f6InnerR = ir;
+        }
+        if (!Require(cRoi.nonFiniteCount == 0u && iRoi.nonFiniteCount == 0u &&
+                         oRoi.nonFiniteCount == 0u && ceRoi.nonFiniteCount == 0u,
+                     "Scenario 34 radial rings finite"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MeasureScenario34PureNail(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                               Scenario34PureLightState &st, const Scenario34PureBaseline &base,
+                               Scenario34PureMetrics &m)
+{
+    const float eye12[3] = { 320.0f, 8.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34PureLights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st.nailOn = true;
+    for (int f = 0; f < 12; f++)
+    {
+        st.nailY = 13.0f + float(f) * (6.7f / 11.0f);
+        if (!h.RunFramesAndCapture(1u, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+    }
+    st.nailOn = false;
+    static constexpr uint32_t kNailFrames[6] = { 1u, 2u, 3u, 4u, 6u, 8u };
+    uint32_t curFrame = 0u;
+    for (uint32_t target : kNailFrames)
+    {
+        if (!h.RunFramesAndCapture(target - curFrame, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        curFrame = target;
+        const double cr = AnalyzeAnnulus(postImg, base.cx, base.cy, 0.0f, 20.0f).meanLum / std::max(base.center.meanLum, 1e-4);
+        const double ir = AnalyzeAnnulus(postImg, base.cx, base.cy, 26.0f, 62.0f).meanLum / std::max(base.inner.meanLum, 1e-4);
+        m.nailMinCenterR = std::min(m.nailMinCenterR, cr);
+        m.nailMinInnerR = std::min(m.nailMinInnerR, ir);
+        if (target == 4u)
+        {
+            m.nailF4CenterR = cr;
+        }
+    }
+    return true;
+}
+
+bool MeasureScenario34PureBurst(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum,
+                                Scenario34PureLightState &st, const Scenario34PureBaseline &base,
+                                Scenario34PureMetrics &m)
+{
+    const float eye12[3] = { 320.0f, 8.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34PureLights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    for (int p = 0; p < 4; p++)
+    {
+        st.muzzleOn = true;
+        st.burstNailsOn = true;
+        st.burstNailBaseY = 9.0f + float(p) * 1.2f;
+        if (!h.RunFramesAndCapture(2u, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        const RoiStats w = AnalyzeRoi(postImg, 260u, 145u, 380u, 215u);
+        m.burstPeakR = std::max(m.burstPeakR, w.meanLum / std::max(base.wall.meanLum, 1e-4));
+        m.burstPeakImp = std::max(m.burstPeakImp, w.maxImpulseRatio);
+        st.muzzleOn = false;
+        st.burstNailsOn = false;
+        if (!h.RunFramesAndCapture(4u, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+    }
+    if (!h.RunFramesAndCapture(6u, eye12, &illum, kWidth, kHeight, false, upload, postImg))
+    {
+        return false;
+    }
+    m.burstPostR = AnalyzeRoi(postImg, 260u, 145u, 380u, 215u).meanLum / std::max(base.wall.meanLum, 1e-4);
+    return true;
+}
+
+bool VerifyScenario34PureExpResults(const Scenario34PureBaseline &base,
+                                    const Scenario34PureMetrics &m, const std::string &pfx)
+{
+    const bool baseOk = base.center.meanLum > 0.01 && base.inner.meanLum > 0.01 && base.ceil.meanLum > 0.01;
+    const bool ringsOk = m.minCenterR >= 0.90 && m.minInnerR >= 0.90 &&
+                         m.minOuterR >= 0.90 && m.minCeilR >= 0.90;
+    return Require(baseOk, (pfx + " skylight-only baseline lit").c_str()) &&
+           Require(ringsOk, (pfx + " rocket explosion rings stay >= 0.90x baseline").c_str()) &&
+           Require(m.minHaloRatio >= 0.88,
+                   (pfx + " rocket explosion leaves no concentric dark bullseye halo").c_str()) &&
+           Require(m.f6CenterR <= 1.20 && m.f6InnerR <= 1.15,
+                   (pfx + " rocket explosion glow clears by frame 6").c_str());
+}
+
+bool VerifyScenario34PureResults(const Scenario34PureBaseline &base,
+                                 const Scenario34PureMetrics &m, const char *label)
+{
+    std::printf("Scenario 34 [radial-%s] center=(%.1f,%.1f) base(C=%.4f I=%.4f O=%.4f Ceil=%.4f W=%.4f): "
+                "expMin(C=%.2fx I=%.2fx O=%.2fx Ceil=%.2fx halo=%.2fx f6C=%.2fx f6I=%.2fx) "
+                "nail(minC=%.2fx minI=%.2fx f4C=%.2fx) "
+                "burst(peak=%.2fx imp=%.2f post=%.2fx)\n",
+                label, double(base.cx), double(base.cy),
+                base.center.meanLum, base.inner.meanLum, base.outer.meanLum, base.ceil.meanLum, base.wall.meanLum,
+                m.minCenterR, m.minInnerR, m.minOuterR, m.minCeilR, m.minHaloRatio, m.f6CenterR, m.f6InnerR,
+                m.nailMinCenterR, m.nailMinInnerR, m.nailF4CenterR,
+                m.burstPeakR, m.burstPeakImp, m.burstPostR);
+
+    const std::string pfx = std::string("Scenario 34 radial-") + label;
+    return VerifyScenario34PureExpResults(base, m, pfx) &&
+           Require(m.nailMinCenterR >= 0.92 && m.nailMinInnerR >= 0.92 && m.nailF4CenterR <= 1.15,
+                   (pfx + " flying nail extinction leaves no dark ring and clears by frame 4").c_str()) &&
+           Require(m.burstPeakR <= 1.35 && m.burstPeakImp < 2.1,
+                   (pfx + " 10Hz muzzle+nail burst does not flare distant wall").c_str()) &&
+           Require(m.burstPostR >= 0.92 && m.burstPostR <= 1.12,
+                   (pfx + " distant wall recovers cleanly after burst").c_str());
+}
+
+bool CheckScenario34PureSkylightRadialRings(SmokeHarness &h,
+                                             const QrDrawFrameIlluminationParams &illum,
+                                             const char *label)
+{
+    const float eye12[3] = { 320.0f, 8.0f, 2.0f };
+    const float cyanSky[3] = { 0.0f, 0.66f, 1.0f };
+    h.SetSkyAppearance(cyanSky, 30.0f, 1.0f);
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetAdaptedLuminance(0.045f);
+
+    Scenario34PureLightState st = {};
+    auto upload = [&](uint32_t) -> bool { return UploadScenario34PureLights(h.Instance(), st); };
+    Rgba16fImage baseImg, litImg, postImg;
+    if (!FlushScenario21LightingCaches(h) ||
+        !h.RunFramesAndCapture(96u, eye12, &illum, kWidth, kHeight, false, upload, baseImg))
+    {
+        return false;
+    }
+
+    st.explosionOn = true;
+    st.explosionFade = false;
+    bool ok = h.RunFramesAndCapture(18u, eye12, &illum, kWidth, kHeight, false, upload, litImg);
+    st.explosionFade = true;
+    ok = ok && h.RunFramesAndCapture(18u, eye12, &illum, kWidth, kHeight, false, upload, postImg);
+    if (!ok)
+    {
+        return false;
+    }
+
+    Scenario34PureBaseline base;
+    FindPeakCenter(litImg, baseImg, base.cx, base.cy);
+    base.center = AnalyzeAnnulus(baseImg, base.cx, base.cy, 0.0f, 20.0f);
+    base.inner = AnalyzeAnnulus(baseImg, base.cx, base.cy, 26.0f, 62.0f);
+    base.outer = AnalyzeAnnulus(baseImg, base.cx, base.cy, 66.0f, 115.0f);
+    base.ceil = AnalyzeRoi(baseImg, 250u, 75u, 390u, 115u);
+    base.wall = AnalyzeRoi(baseImg, 260u, 145u, 380u, 215u);
+
+    Scenario34PureMetrics m;
+    ok = MeasureScenario34PureExplosion(h, illum, st, base, m) &&
+         MeasureScenario34PureNail(h, illum, st, base, m) &&
+         MeasureScenario34PureBurst(h, illum, st, base, m);
+    return ok && VerifyScenario34PureResults(base, m, label);
+}
+
+bool RunScenario34SkylightExplosionNailAndMuzzleBurst(SmokeHarness &h)
+{
+    const float eye[3] = { 320.0f, 0.0f, 2.0f };
+    const float cyanSky[3] = { 0.0f, 0.66f, 1.0f };
+    h.SetSkyAppearance(cyanSky, 1.0f, 1.0f);
+    h.SetTonemapMode(QR_TONEMAP_MODE_SDR);
+    h.SetForceAntiFirefly(true);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetAdaptedLuminance(0.22f);
+
+    QrDrawFrameIlluminationParams illumTex = MakeW36FullStackIllum(h, 1u);
+    illumTex.enableSecondBounceForIndirect = QR_TRUE;
+    illumTex.finalGatherEnabled = 1u;
+    illumTex.lightVolumeEnabled = 1u;
+    illumTex.radianceCacheEnabled = 1u;
+    illumTex.lightVolumeRays = 32u;
+    illumTex.fixedAlbedo = 0.0f;
+
+    QrDrawFrameIlluminationParams illumGrey = illumTex;
+    illumGrey.fixedAlbedo = 0.5f;
+
+    const bool ok = UploadScenario34SkylightHall(h.Instance(), h.WhiteMat()) &&
+                    CheckScenario34ExplosionAndNail(h, illumTex, eye, "tex") &&
+                    CheckScenario34ExplosionAndNail(h, illumGrey, eye, "grey") &&
+                    CheckScenario34MuzzleBurst(h, illumTex, eye, "tex") &&
+                    CheckScenario34MuzzleBurst(h, illumGrey, eye, "grey") &&
+                    CheckScenario34PureSkylightRadialRings(h, illumTex, "tex") &&
+                    CheckScenario34PureSkylightRadialRings(h, illumGrey, "grey");
+
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.25f);
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 34 zero Vulkan/NVRHI validation errors");
+}
+
+bool UploadScenario35MultiLightRoom(QrInstance instance, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 35 begin static geometries"))
+    {
+        return false;
+    }
+    constexpr float kX0 = 395.0f;
+    constexpr float kX1 = 405.0f;
+    constexpr float kY0 = -2.0f;
+    constexpr float kY1 = 20.0f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 6.0f;
+    constexpr uint32_t kCluster = 5u;
+
+    const std::array<QuadSpec, 8> quads = { {
+        // Floor, left wall, right wall, back wall, front wall, ceiling
+        { whiteMat, QR_NO_MATERIAL, 35100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 0.22f, 0.21f, 0.19f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35105ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 0.16f, 0.15f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        // Two side baffles shielding 24 bright side lights from the central back wall (y=20)
+        { whiteMat, QR_NO_MATERIAL, 35106ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 396.3f, 10.0f, kZ0 }, { 396.3f, 19.99f, kZ0 }, { 396.3f, 19.99f, kZ1 }, { 396.3f, 10.0f, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.14f, 0.14f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 35107ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 403.7f, 19.99f, kZ0 }, { 403.7f, 10.0f, kZ0 }, { 403.7f, 10.0f, kZ1 }, { 403.7f, 19.99f, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.14f, 0.14f, 0.14f }, 0.88f, 0.0f, 0.0f, 0.0f },
+    } };
+    bool ok = true;
+    for (const QuadSpec &q : quads)
+    {
+        ok = ok && UploadScenario31Quad(instance, q, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kCluster);
+    }
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 35 submit static geometries");
+}
+
+struct Scenario35State
+{
+    bool  explosionOn = false;
+    bool  nailOn = false;
+    float nailY = 13.0f;
+};
+
+bool UploadScenario35Lights(QrInstance instance, const Scenario35State &st)
+{
+    static constexpr float kVisA[3] = { 398.5f, 17.5f, 3.0f };
+    static constexpr float kVisB[3] = { 401.5f, 17.5f, 3.0f };
+    static constexpr float kVisCol[3] = { 0.8f, 1.0f, 1.3f };
+    bool ok = UploadSpherical(instance, 35200ull, kVisA, kVisCol, 0.25f) &&
+              UploadSpherical(instance, 35201ull, kVisB, kVisCol, 0.25f);
+    // 24 occluded lights in the same LightGrid cell so ReSTIR runs (Adaptive NEE bypassed).
+    static constexpr float kOccCol[3] = { 4.0f, 3.2f, 2.2f };
+    for (uint32_t i = 0u; ok && i < 24u; i++)
+    {
+        const bool left = (i < 12u);
+        const uint32_t idx = left ? i : (i - 12u);
+        const float pos[3] = {
+            left ? 395.5f : 404.5f,
+            11.0f + float(idx) * 0.72f,
+            1.5f + float(idx % 3u) * 1.2f,
+        };
+        ok = UploadSpherical(instance, 35210ull + uint64_t(i), pos, kOccCol, 0.15f);
+    }
+    if (ok && st.explosionOn)
+    {
+        static constexpr float kExpPos[3] = { 400.0f, 19.3f, 2.2f };
+        static constexpr float kExpCol[3] = { 16.0f, 8.0f, 3.0f };
+        ok = UploadSpherical(instance, 35250ull, kExpPos, kExpCol, 0.25f);
+    }
+    if (ok && st.nailOn)
+    {
+        const float nailPos[3] = { 400.0f, st.nailY, 2.0f };
+        static constexpr float kNailCol[3] = { 0.15f, 0.15f, 0.15f };
+        ok = UploadSpherical(instance, 35251ull, nailPos, kNailCol, 0.05f);
+    }
+    return ok;
+}
+
+struct Scenario35Baseline
+{
+    float  cx = 0.0f;
+    float  cy = 0.0f;
+    double baseC = 0.0;
+    double baseI = 0.0;
+    double baseO = 0.0;
+};
+
+struct Scenario35Ratios
+{
+    double minC = 1e9;
+    double minI = 1e9;
+    double minO = 1e9;
+};
+
+bool MeasureScenario35PostExplosion(SmokeHarness &h,
+                                    const QrDrawFrameIlluminationParams &onIllum,
+                                    Scenario35State &st,
+                                    const Scenario35Baseline &base,
+                                    Scenario35Ratios &out)
+{
+    const float eye[3] = { 400.0f, 8.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario35Lights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st.explosionOn = false;
+    static constexpr uint32_t kPost[9] = { 1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u, 24u };
+    uint32_t cur = 0u;
+    for (uint32_t target : kPost)
+    {
+        if (!h.RunFramesAndCapture(target - cur, eye, &onIllum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        cur = target;
+        const RoiStats cR = AnalyzeAnnulus(postImg, base.cx, base.cy, 0.0f, 20.0f);
+        const RoiStats iR = AnalyzeAnnulus(postImg, base.cx, base.cy, 26.0f, 62.0f);
+        const RoiStats oR = AnalyzeAnnulus(postImg, base.cx, base.cy, 66.0f, 115.0f);
+        if (!Require(cR.nonFiniteCount == 0u && iR.nonFiniteCount == 0u && oR.nonFiniteCount == 0u,
+                     "Scenario 35 post-explosion finite"))
+        {
+            return false;
+        }
+        out.minC = std::min(out.minC, cR.meanLum / std::max(base.baseC, 1e-4));
+        out.minI = std::min(out.minI, iR.meanLum / std::max(base.baseI, 1e-4));
+        out.minO = std::min(out.minO, oR.meanLum / std::max(base.baseO, 1e-4));
+    }
+    return true;
+}
+
+bool MeasureScenario35PostNail(SmokeHarness &h,
+                               const QrDrawFrameIlluminationParams &onIllum,
+                               Scenario35State &st,
+                               const Scenario35Baseline &base,
+                               Scenario35Ratios &out)
+{
+    const float eye[3] = { 400.0f, 8.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario35Lights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st.nailOn = true;
+    for (int f = 0; f < 6; f++)
+    {
+        st.nailY = 13.0f + float(f) * (6.7f / 5.0f);
+        if (!h.RunFramesAndCapture(1u, eye, &onIllum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+    }
+    st.nailOn = false;
+    static constexpr uint32_t kNailPost[5] = { 1u, 2u, 4u, 8u, 12u };
+    uint32_t cur = 0u;
+    for (uint32_t target : kNailPost)
+    {
+        if (!h.RunFramesAndCapture(target - cur, eye, &onIllum, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        cur = target;
+        const double cRatio = AnalyzeAnnulus(postImg, base.cx, base.cy, 0.0f, 20.0f).meanLum / std::max(base.baseC, 1e-4);
+        const double iRatio = AnalyzeAnnulus(postImg, base.cx, base.cy, 26.0f, 62.0f).meanLum / std::max(base.baseI, 1e-4);
+        out.minC = std::min(out.minC, cRatio);
+        out.minI = std::min(out.minI, iRatio);
+    }
+    return true;
+}
+
+bool CheckScenario35Mode(SmokeHarness &h,
+                         const QrDrawFrameIlluminationParams &baseIllum,
+                         uint32_t debugFlags,
+                         const char *label)
+{
+    const float eye[3] = { 400.0f, 8.0f, 2.0f };
+    Scenario35State st = {};
+    auto upload = [&](uint32_t) -> bool { return UploadScenario35Lights(h.Instance(), st); };
+
+    // Capture denoiser-off reference baseline.
+    QrDrawFrameIlluminationParams offIllum = baseIllum;
+    offIllum.denoiserEnabled = QR_FALSE;
+    h.SetDebugDrawFlags(debugFlags);
+    Rgba16fImage refBaseImg, litImg, postImg;
+    bool ok = FlushScenario21LightingCaches(h) &&
+              h.RunFramesAndCapture(24u, eye, &offIllum, kWidth, kHeight, false, upload, refBaseImg);
+
+    // Run denoiser-on steady -> explosion (16f) -> extinguish -> post frames.
+    QrDrawFrameIlluminationParams onIllum = baseIllum;
+    onIllum.denoiserEnabled = QR_TRUE;
+    ok = ok && FlushScenario21LightingCaches(h) &&
+         h.RunFramesAndCapture(24u, eye, &onIllum, kWidth, kHeight, false, upload, postImg);
+    st.explosionOn = true;
+    ok = ok && h.RunFramesAndCapture(16u, eye, &onIllum, kWidth, kHeight, false, upload, litImg);
+    if (!ok)
+    {
+        h.SetDebugDrawFlags(0u);
+        return false;
+    }
+
+    Scenario35Baseline base;
+    FindPeakCenter(litImg, refBaseImg, base.cx, base.cy);
+    base.baseC = AnalyzeAnnulus(refBaseImg, base.cx, base.cy, 0.0f, 20.0f).meanLum;
+    base.baseI = AnalyzeAnnulus(refBaseImg, base.cx, base.cy, 26.0f, 62.0f).meanLum;
+    base.baseO = AnalyzeAnnulus(refBaseImg, base.cx, base.cy, 66.0f, 115.0f).meanLum;
+
+    Scenario35Ratios expR, nailR;
+    ok = MeasureScenario35PostExplosion(h, onIllum, st, base, expR) &&
+         MeasureScenario35PostNail(h, onIllum, st, base, nailR);
+    h.SetDebugDrawFlags(0u);
+
+    std::printf("Scenario 35 [%s] base(C=%.4f I=%.4f O=%.4f) expMin(C=%.2fx I=%.2fx O=%.2fx) "
+                "nailMin(C=%.2fx I=%.2fx)\n",
+                label, base.baseC, base.baseI, base.baseO,
+                expR.minC, expR.minI, expR.minO, nailR.minC, nailR.minI);
+    const std::string pfx = std::string("Scenario 35 ") + label;
+    return ok &&
+           Require(base.baseC > 0.005 && base.baseI > 0.005 && base.baseO > 0.005,
+                   (pfx + " baseline lit").c_str()) &&
+           Require(expR.minC >= 0.85 && expR.minI >= 0.85 && expR.minO >= 0.85,
+                   (pfx + " post-explosion annuli >= 0.85x denoiser-off baseline").c_str()) &&
+           Require(nailR.minC >= 0.85 && nailR.minI >= 0.85,
+                   (pfx + " post-nail annuli >= 0.85x denoiser-off baseline").c_str());
+}
+
+bool RunScenario35DirectRestirMultiLightPostExplosionNoDarkRing(SmokeHarness &h)
+{
+    const float darkSky[3] = { 0.0f, 0.0f, 0.0f };
+    h.SetSkyAppearance(darkSky, 0.0f, 1.0f);
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetForceAntiFirefly(true);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetAdaptedLuminance(0.08f);
+
+    QrDrawFrameIlluminationParams illumTex = MakeW36FullStackIllum(h, 1u);
+    illumTex.enableSecondBounceForIndirect = QR_TRUE;
+    illumTex.finalGatherEnabled = 1u;
+    illumTex.lightVolumeEnabled = 1u;
+    illumTex.radianceCacheEnabled = 1u;
+    illumTex.lightVolumeRays = 32u;
+    illumTex.directDiffuseSensitivityToChange = 0.4f;
+    illumTex.restirEnabled = 1u;
+    illumTex.fixedAlbedo = 0.0f;
+
+    QrDrawFrameIlluminationParams illumGrey = illumTex;
+    illumGrey.fixedAlbedo = 0.5f;
+
+    const bool ok = UploadScenario35MultiLightRoom(h.Instance(), h.WhiteMat()) &&
+                    CheckScenario35Mode(h, illumTex, QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT, "direct-only") &&
+                    CheckScenario35Mode(h, illumTex, 0u, "full-tex") &&
+                    CheckScenario35Mode(h, illumGrey, 0u, "full-grey");
+
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.25f);
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 35 zero Vulkan/NVRHI validation errors");
+}
+
+bool UploadScenario36DarkRoom(QrInstance instance, QrMaterial whiteMat)
+{
+    if (!CheckQr(qrBeginStaticGeometries(instance), "Scenario 36 begin static geometries"))
+    {
+        return false;
+    }
+    constexpr float kX0 = 393.0f;
+    constexpr float kX1 = 407.0f;
+    constexpr float kY0 = -2.0f;
+    constexpr float kY1 = 20.0f;
+    constexpr float kZ0 = 0.0f;
+    constexpr float kZ1 = 6.0f;
+    constexpr uint32_t kCluster = 5u;
+    const std::array<QuadSpec, 8> quads = { {
+        { whiteMat, QR_NO_MATERIAL, 36100ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY1, kZ0 }, { kX0, kY1, kZ0 } },
+          { 0.0f, 0.0f, 1.0f }, { 0.14f, 0.14f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36101ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY0, kZ0 }, { kX0, kY1, kZ0 }, { kX0, kY1, kZ1 }, { kX0, kY0, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.14f, 0.14f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36102ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY1, kZ0 }, { kX1, kY0, kZ0 }, { kX1, kY0, kZ1 }, { kX1, kY1, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.14f, 0.14f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36103ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ0 }, { kX1, kY1, kZ0 }, { kX1, kY1, kZ1 }, { kX0, kY1, kZ1 } },
+          { 0.0f, -1.0f, 0.0f }, { 0.20f, 0.19f, 0.17f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36104ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX1, kY0, kZ0 }, { kX0, kY0, kZ0 }, { kX0, kY0, kZ1 }, { kX1, kY0, kZ1 } },
+          { 0.0f, 1.0f, 0.0f }, { 0.14f, 0.14f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36105ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { kX0, kY1, kZ1 }, { kX1, kY1, kZ1 }, { kX1, kY0, kZ1 }, { kX0, kY0, kZ1 } },
+          { 0.0f, 0.0f, -1.0f }, { 0.18f, 0.14f, 0.11f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        // Two side baffles shielding 60 bright occluded map lights from the central room
+        { whiteMat, QR_NO_MATERIAL, 36106ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 395.5f, 8.0f, kZ0 }, { 395.5f, 19.99f, kZ0 }, { 395.5f, 19.99f, kZ1 }, { 395.5f, 8.0f, kZ1 } },
+          { 1.0f, 0.0f, 0.0f }, { 0.12f, 0.12f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+        { whiteMat, QR_NO_MATERIAL, 36107ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+          QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+          { { 404.5f, 19.99f, kZ0 }, { 404.5f, 8.0f, kZ0 }, { 404.5f, 8.0f, kZ1 }, { 404.5f, 19.99f, kZ1 } },
+          { -1.0f, 0.0f, 0.0f }, { 0.12f, 0.12f, 0.12f }, 0.88f, 0.0f, 0.0f, 0.0f },
+    } };
+    bool ok = true;
+    for (const QuadSpec &q : quads)
+    {
+        ok = ok && UploadScenario31Quad(instance, q, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0, kCluster);
+    }
+    return ok && CheckQr(qrSubmitStaticGeometries(instance), "Scenario 36 submit static geometries");
+}
+
+struct Scenario36State
+{
+    float expScale = 0.0f;
+    bool  nailOn = false;
+    float nailY = 12.0f;
+};
+
+bool UploadScenario36Lights(QrInstance instance, const Scenario36State &st)
+{
+    static constexpr float kVisA[3] = { 397.0f, 12.0f, 1.8f };
+    static constexpr float kVisB[3] = { 403.0f, 12.0f, 1.8f };
+    static constexpr float kVisCol[3] = { 0.16f, 0.22f, 0.24f };
+    bool ok = UploadSpherical(instance, 36200ull, kVisA, kVisCol, 0.25f) &&
+              UploadSpherical(instance, 36201ull, kVisB, kVisCol, 0.25f);
+    static constexpr float kOccCol[3] = { 4.0f, 3.0f, 2.0f };
+    for (uint32_t i = 0u; ok && i < 60u; i++)
+    {
+        const bool left = (i < 30u);
+        const uint32_t idx = left ? i : (i - 30u);
+        const uint32_t row = idx / 15u;
+        const float pos[3] = {
+            left ? 394.2f : 405.8f,
+            9.0f + float(idx % 15u) * 0.72f,
+            1.0f + float(row) * 2.5f + float(idx % 3u) * 0.5f,
+        };
+        ok = UploadSpherical(instance, 36210ull + uint64_t(i), pos, kOccCol, 0.15f);
+    }
+    if (ok && st.expScale > 0.0f)
+    {
+        static constexpr float kExpPos[3] = { 400.0f, 19.65f, 2.3f };
+        const float col[3] = { 60.0f * st.expScale, 24.0f * st.expScale, 6.0f * st.expScale };
+        ok = UploadSpherical(instance, 36300ull, kExpPos, col, 0.20f);
+    }
+    if (ok && st.nailOn)
+    {
+        const float pos[3] = { 400.0f, st.nailY, 2.3f };
+        static constexpr float kNailCol[3] = { 0.8f, 0.65f, 0.45f };
+        ok = UploadSpherical(instance, 36301ull, pos, kNailCol, 0.06f);
+    }
+    return ok;
+}
+
+struct Scenario36Baseline
+{
+    float  cx = 0.0f;
+    float  cy = 0.0f;
+    double ann[5] = {};
+};
+
+struct Scenario36Metrics
+{
+    double minEarly = 1e9;
+    double ratioT2 = 0.0;
+    double ratioT4 = 0.0;
+    double maxT16 = 0.0;
+    double minLate = 1e9;
+    double maxLate = 0.0;
+};
+
+bool EvalScenario36Annuli(const Rgba16fImage &img,
+                          const Scenario36Baseline &base,
+                          double &outMin,
+                          double &outMax)
+{
+    static constexpr float kR0[5] = { 0.0f, 22.0f, 55.0f, 100.0f, 150.0f };
+    static constexpr float kR1[5] = { 20.0f, 52.0f, 95.0f, 145.0f, 210.0f };
+    outMin = 1e9;
+    outMax = 0.0;
+    for (int k = 0; k < 5; k++)
+    {
+        const RoiStats stats = AnalyzeAnnulus(img, base.cx, base.cy, kR0[k], kR1[k]);
+        if (!Require(stats.nonFiniteCount == 0u, "Scenario 36 finite annulus pixels"))
+        {
+            return false;
+        }
+        const double ratio = stats.meanLum / std::max(base.ann[k], 1e-4);
+        outMin = std::min(outMin, ratio);
+        outMax = std::max(outMax, ratio);
+    }
+    return true;
+}
+
+bool CaptureScenario36Baseline(SmokeHarness &h,
+                               const QrDrawFrameIlluminationParams &il,
+                               Scenario36State &st,
+                               Scenario36Baseline &base)
+{
+    const float eye[3] = { 400.0f, 7.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario36Lights(h.Instance(), st); };
+    Rgba16fImage baseImg;
+    Rgba16fImage litImg;
+    st = {};
+    if (!FlushScenario21LightingCaches(h) ||
+        !h.RunFramesAndCapture(40u, eye, &il, kWidth, kHeight, false, upload, baseImg))
+    {
+        return false;
+    }
+    st.expScale = 1.0f;
+    if (!h.RunFramesAndCapture(15u, eye, &il, kWidth, kHeight, false, upload, litImg))
+    {
+        return false;
+    }
+    FindPeakCenter(litImg, baseImg, base.cx, base.cy);
+    static constexpr float kR0[5] = { 0.0f, 22.0f, 55.0f, 100.0f, 150.0f };
+    static constexpr float kR1[5] = { 20.0f, 52.0f, 95.0f, 145.0f, 210.0f };
+    for (int k = 0; k < 5; k++)
+    {
+        base.ann[k] = std::max(AnalyzeAnnulus(baseImg, base.cx, base.cy, kR0[k], kR1[k]).meanLum, 1e-4);
+    }
+    return true;
+}
+
+bool MeasureScenario36InstantRocket(SmokeHarness &h,
+                                    const QrDrawFrameIlluminationParams &il,
+                                    Scenario36State &st,
+                                    const Scenario36Baseline &base,
+                                    Scenario36Metrics &out)
+{
+    const float eye[3] = { 400.0f, 7.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario36Lights(h.Instance(), st); };
+    static constexpr uint32_t kTargets[5] = { 2u, 4u, 8u, 16u, 32u };
+    Rgba16fImage postImg;
+    st.expScale = 0.0f;
+    uint32_t cur = 0u;
+    for (uint32_t t : kTargets)
+    {
+        if (!h.RunFramesAndCapture(t - cur, eye, &il, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        cur = t;
+        double mn = 0.0;
+        double mx = 0.0;
+        if (!EvalScenario36Annuli(postImg, base, mn, mx))
+        {
+            return false;
+        }
+        if (t <= 8u)
+        {
+            out.minEarly = std::min(out.minEarly, mn);
+        }
+        if (t == 2u)
+        {
+            out.ratioT2 = mx / std::max(mn, 1e-3);
+        }
+        if (t == 4u)
+        {
+            out.ratioT4 = mx / std::max(mn, 1e-3);
+        }
+        if (t == 16u)
+        {
+            out.maxT16 = mx;
+        }
+        if (t == 32u)
+        {
+            out.minLate = mn;
+            out.maxLate = mx;
+        }
+    }
+    return true;
+}
+
+bool MeasureScenario36DecayingRocket(SmokeHarness &h,
+                                     const QrDrawFrameIlluminationParams &il,
+                                     Scenario36State &st,
+                                     const Scenario36Baseline &base,
+                                     Scenario36Metrics &out)
+{
+    const float eye[3] = { 400.0f, 7.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario36Lights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st = {};
+    if (!FlushScenario21LightingCaches(h) ||
+        !h.RunFramesAndCapture(30u, eye, &il, kWidth, kHeight, false, upload, postImg))
+    {
+        return false;
+    }
+    for (int f = 0; f < 20; f++)
+    {
+        st.expScale = 1.0f - float(f) / 20.0f;
+        if (!h.RunFramesAndCapture(1u, eye, &il, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+    }
+    return MeasureScenario36InstantRocket(h, il, st, base, out);
+}
+
+bool MeasureScenario36RapidNailgun(SmokeHarness &h,
+                                   const QrDrawFrameIlluminationParams &il,
+                                   Scenario36State &st,
+                                   const Scenario36Baseline &base,
+                                   Scenario36Metrics &out)
+{
+    const float eye[3] = { 400.0f, 7.0f, 2.0f };
+    auto upload = [&](uint32_t) -> bool { return UploadScenario36Lights(h.Instance(), st); };
+    Rgba16fImage postImg;
+    st = {};
+    if (!FlushScenario21LightingCaches(h) ||
+        !h.RunFramesAndCapture(30u, eye, &il, kWidth, kHeight, false, upload, postImg))
+    {
+        return false;
+    }
+    for (int burst = 0; burst < 3; burst++)
+    {
+        st.nailOn = true;
+        for (int f = 0; f < 6; f++)
+        {
+            st.nailY = 12.0f + float(f) * (7.6f / 5.0f);
+            if (!h.RunFramesAndCapture(1u, eye, &il, kWidth, kHeight, false, upload, postImg))
+            {
+                return false;
+            }
+        }
+        st.nailOn = false;
+        if (!h.RunFramesAndCapture(2u, eye, &il, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+    }
+    static constexpr uint32_t kTargets[4] = { 1u, 4u, 16u, 32u };
+    uint32_t cur = 0u;
+    for (uint32_t t : kTargets)
+    {
+        if (!h.RunFramesAndCapture(t - cur, eye, &il, kWidth, kHeight, false, upload, postImg))
+        {
+            return false;
+        }
+        cur = t;
+        double mn = 0.0;
+        double mx = 0.0;
+        if (!EvalScenario36Annuli(postImg, base, mn, mx))
+        {
+            return false;
+        }
+        if (t <= 4u)
+        {
+            out.minEarly = std::min(out.minEarly, mn);
+        }
+        if (t == 16u)
+        {
+            out.maxT16 = mx;
+        }
+        if (t == 32u)
+        {
+            out.minLate = mn;
+            out.maxLate = mx;
+        }
+    }
+    return true;
+}
+
+bool CheckScenario36Mode(SmokeHarness &h,
+                         const QrDrawFrameIlluminationParams &illum,
+                         uint32_t debugFlags,
+                         const char *label)
+{
+    QrDrawFrameIlluminationParams il = illum;
+    il.denoiserEnabled = QR_TRUE;
+    h.SetDebugDrawFlags(debugFlags);
+
+    Scenario36State st = {};
+    Scenario36Baseline base;
+    Scenario36Metrics instM;
+    Scenario36Metrics decayM;
+    Scenario36Metrics nailM;
+    const bool ok = CaptureScenario36Baseline(h, il, st, base) &&
+                    MeasureScenario36InstantRocket(h, il, st, base, instM) &&
+                    MeasureScenario36DecayingRocket(h, il, st, base, decayM) &&
+                    MeasureScenario36RapidNailgun(h, il, st, base, nailM);
+    h.SetDebugDrawFlags(0u);
+
+    std::printf("Scenario 36 [%s] inst(minE=%.2fx r2=%.2fx r4=%.2fx t32=[%.2fx,%.2fx]) "
+                "decay(minE=%.2fx r2=%.2fx t32=[%.2fx,%.2fx]) "
+                "nail(t16=%.2fx t32=[%.2fx,%.2fx])\n",
+                label,
+                instM.minEarly, instM.ratioT2, instM.ratioT4, instM.minLate, instM.maxLate,
+                decayM.minEarly, decayM.ratioT2, decayM.minLate, decayM.maxLate,
+                nailM.maxT16, nailM.minLate, nailM.maxLate);
+    const std::string pfx = std::string("Scenario 36 ") + label;
+    return ok &&
+           Require(instM.minEarly >= 0.72 && instM.ratioT4 <= 1.65 &&
+                       instM.minLate >= 0.85 && instM.maxLate <= 1.20,
+                   (pfx + " instant rocket recovery & no stuck glow").c_str()) &&
+           Require(decayM.minEarly >= 0.85 && decayM.ratioT2 <= 1.50 &&
+                       decayM.minLate >= 0.85 && decayM.maxLate <= 1.25,
+                   (pfx + " decaying rocket recovery & no stuck glow").c_str()) &&
+           Require(nailM.maxT16 <= 1.25 && nailM.minLate >= 0.85 && nailM.maxLate <= 1.18,
+                   (pfx + " rapid nailgun recovery & no stuck glow").c_str());
+}
+
+bool RunScenario36DarkRoomFlashRecoveryAndNoStuckGlow(SmokeHarness &h)
+{
+    const float darkSky[3] = { 0.0f, 0.0f, 0.0f };
+    h.SetSkyAppearance(darkSky, 0.0f, 1.0f);
+    h.SetTonemapMode(QR_TONEMAP_MODE_Q2RTX);
+    h.SetForceAntiFirefly(true);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetAdaptedLuminance(0.03f);
+
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.enableSecondBounceForIndirect = QR_TRUE;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeRays = 32u;
+    illum.directDiffuseSensitivityToChange = 0.4f;
+    illum.restirEnabled = 1u;
+    illum.fixedAlbedo = 0.0f;
+
+    const bool ok = UploadScenario36DarkRoom(h.Instance(), h.WhiteMat()) &&
+                    CheckScenario36Mode(h, illum, QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT, "direct-only") &&
+                    CheckScenario36Mode(h, illum, 0u, "full-tex");
+
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.25f);
+    h.ResetSkyAppearance();
+    h.SetSuppressAutoEyeJitter(false);
+    h.SetTonemapMode(QR_TONEMAP_MODE_OFF);
+    const bool restored = h.RestoreScene();
+    return ok && restored &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 36 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -8909,6 +10895,11 @@ int main(int argc, char **argv)
         RunScenario32LightGridCellBoundaryContinuity,
         RunScenario33DisjointDtalGroupVsLocalSphereNoBlotch,
         RunScenario34DirectSmoothnessNoStepsOrSpeckles,
+        RunScenario32ExtinguishedDlightNoDarkSpot,
+        RunScenario33FgRoughDielectricNoWhiteFilm,
+        RunScenario34SkylightExplosionNailAndMuzzleBurst,
+        RunScenario35DirectRestirMultiLightPostExplosionNoDarkRing,
+        RunScenario36DarkRoomFlashRecoveryAndNoStuckGlow,
     };
 
     size_t firstIdx = 0u;
