@@ -606,12 +606,8 @@ bool ReadChunkRecord (ByteReader &r, uint32_t model_count, ParsedChunk &out)
 	return ReadChunkMesh (r, rec.cap_verts, rec.cap_indices) && r.ok ();
 }
 
-bool ParseAndValidateSnapshot (const uint8_t *buf, size_t size, std::vector<std::string> &models,
-                               std::vector<ParsedRagdoll> &ragdolls, std::vector<ParsedChunk> &chunks)
+bool ReadModelTable (ByteReader &r, std::vector<std::string> &models)
 {
-	ByteReader r (buf, size);
-	if (r.ReadU32 () != kSnapshotMagic || r.ReadU32 () != kSnapshotVersion)
-		return false;
 	const uint32_t model_count = r.ReadU32 ();
 	if (!r.ok () || model_count > kMaxModels)
 		return false;
@@ -623,6 +619,11 @@ bool ParseAndValidateSnapshot (const uint8_t *buf, size_t size, std::vector<std:
 			return false;
 		models.push_back (std::move (id));
 	}
+	return true;
+}
+
+bool ReadRagdollRecords (ByteReader &r, uint32_t model_count, std::vector<ParsedRagdoll> &ragdolls)
+{
 	const uint32_t rag_count = r.ReadU32 ();
 	if (!r.ok () || rag_count > QR_MAX_ACTIVE_RAGDOLLS)
 		return false;
@@ -632,6 +633,11 @@ bool ParseAndValidateSnapshot (const uint8_t *buf, size_t size, std::vector<std:
 		if (!ReadRagdollRecord (r, model_count, ragdolls[i]))
 			return false;
 	}
+	return true;
+}
+
+bool ReadChunkRecords (ByteReader &r, uint32_t model_count, std::vector<ParsedChunk> &chunks)
+{
 	const uint32_t chunk_count = r.ReadU32 ();
 	if (!r.ok () || chunk_count > kMaxRecords)
 		return false;
@@ -641,7 +647,115 @@ bool ParseAndValidateSnapshot (const uint8_t *buf, size_t size, std::vector<std:
 		if (!ReadChunkRecord (r, model_count, chunks[i]))
 			return false;
 	}
-	return r.ok ();
+	return true;
+}
+
+bool ParseAndValidateSnapshot (const uint8_t *buf, size_t size, std::vector<std::string> &models,
+                               std::vector<ParsedRagdoll> &ragdolls, std::vector<ParsedChunk> &chunks)
+{
+	ByteReader r (buf, size);
+	if (r.ReadU32 () != kSnapshotMagic || r.ReadU32 () != kSnapshotVersion)
+		return false;
+	if (!ReadModelTable (r, models))
+		return false;
+	const uint32_t model_count = static_cast<uint32_t> (models.size ());
+	return ReadRagdollRecords (r, model_count, ragdolls) && ReadChunkRecords (r, model_count, chunks) && r.ok ();
+}
+
+struct ChunkEntry
+{
+	bool     has_model = false;
+	uint32_t model_idx = 0u;
+	size_t   idx = 0u;
+};
+
+void CollectSaveEntries (const std::vector<SavedRagdollRecord> &ragdolls, const std::vector<SavedChunkRecord> &chunks,
+                         qr_physics_model_key_to_id_fn fn, void *ud, ModelTable &table,
+                         std::vector<std::pair<uint32_t, size_t>> &rag_entries, std::vector<ChunkEntry> &chunk_entries)
+{
+	rag_entries.reserve (ragdolls.size ());
+	for (size_t i = 0u; i < ragdolls.size (); i++)
+	{
+		uint32_t mid = 0u;
+		if (table.ResolveOrAdd (ragdolls[i].model_key, fn, ud, mid))
+			rag_entries.emplace_back (mid, i);
+	}
+	chunk_entries.reserve (chunks.size ());
+	for (size_t i = 0u; i < chunks.size (); i++)
+	{
+		uint32_t   mid = 0u;
+		const bool has_m = table.ResolveOrAdd (chunks[i].model_key, fn, ud, mid);
+		if (chunks[i].model_key != nullptr && !has_m)
+			continue;
+		chunk_entries.push_back ({has_m, mid, i});
+	}
+}
+
+bool CopyBytesToSnapshot (const std::vector<uint8_t> &bytes, uint8_t **out_buf, size_t *out_size)
+{
+	auto *copy = static_cast<uint8_t *> (std::malloc (bytes.size ()));
+	if (!copy)
+		return false;
+	std::memcpy (copy, bytes.data (), bytes.size ());
+	*out_buf = copy;
+	*out_size = bytes.size ();
+	return true;
+}
+
+bool WriteSnapshotPayload (const ModelTable &table, const std::vector<SavedRagdollRecord> &ragdolls,
+                           const std::vector<std::pair<uint32_t, size_t>> &rag_entries,
+                           const std::vector<SavedChunkRecord> &chunks,
+                           const std::vector<ChunkEntry> &chunk_entries, ByteWriter &w)
+{
+	w.WriteU32 (kSnapshotMagic);
+	w.WriteU32 (kSnapshotVersion);
+	w.WriteU32 (static_cast<uint32_t> (table.ids.size ()));
+	for (const std::string &id : table.ids)
+		w.WriteString (id);
+	w.WriteU32 (static_cast<uint32_t> (rag_entries.size ()));
+	for (const auto &entry : rag_entries)
+		WriteRagdollRecord (w, entry.first, ragdolls[entry.second]);
+	w.WriteU32 (static_cast<uint32_t> (chunk_entries.size ()));
+	for (const ChunkEntry &entry : chunk_entries)
+		WriteChunkRecord (w, entry.has_model, entry.model_idx, chunks[entry.idx]);
+	return w.ok ();
+}
+
+bool IsResolvedRagdollModelValid (const ParsedRagdoll &item, const qr_physics_resolved_model_t &resolved)
+{
+	return resolved.rig && resolved.model_key && resolved.template_verts &&
+	       resolved.num_template_verts == resolved.rig->num_vbo_verts &&
+	       resolved.surfaces && resolved.num_surfaces > 0u &&
+	       item.rec.rig_num_parts == resolved.rig->num_parts;
+}
+
+bool ResolveAllRagdolls (const std::vector<std::string> &models, std::vector<ParsedRagdoll> &ragdolls,
+                         qr_physics_resolve_model_fn resolve_model, void *user_data)
+{
+	for (ParsedRagdoll &item : ragdolls)
+	{
+		qr_physics_resolved_model_t resolved {};
+		if (!resolve_model (models[item.model_idx].c_str (), 1, &resolved, user_data) ||
+		    !IsResolvedRagdollModelValid (item, resolved))
+			return false;
+		item.resolved = resolved;
+	}
+	return true;
+}
+
+bool ResolveAllChunks (const std::vector<std::string> &models, std::vector<ParsedChunk> &chunks,
+                       qr_physics_resolve_model_fn resolve_model, void *user_data)
+{
+	for (ParsedChunk &item : chunks)
+	{
+		if (!item.has_model)
+			continue;
+		qr_physics_resolved_model_t resolved {};
+		if (!resolve_model (models[item.model_idx].c_str (), 0, &resolved, user_data) || !resolved.model_key)
+			return false;
+		item.resolved_model_key = resolved.model_key;
+	}
+	return true;
 }
 
 } // namespace
@@ -665,60 +779,19 @@ int QR_PhysicsCore_SerializeState (qr_physics_model_key_to_id_fn model_key_to_id
 	if (!world.initialized || !world.physics_system)
 		return 0;
 
-	std::vector<SavedRagdollRecord> ragdolls;
-	std::vector<SavedChunkRecord>   chunks;
+	std::vector<SavedRagdollRecord>          ragdolls;
+	std::vector<SavedChunkRecord>            chunks;
+	ModelTable                               table;
+	std::vector<std::pair<uint32_t, size_t>> rag_entries;
+	std::vector<ChunkEntry>                  chunk_entries;
 	RagdollInternal_CollectSaveRecords (ragdolls);
 	ChunksInternal_CollectSaveRecords (chunks);
-
-	ModelTable table;
-	std::vector<std::pair<uint32_t, size_t>> rag_entries;
-	rag_entries.reserve (ragdolls.size ());
-	for (size_t i = 0u; i < ragdolls.size (); i++)
-	{
-		uint32_t mid = 0u;
-		if (table.ResolveOrAdd (ragdolls[i].model_key, model_key_to_id, user_data, mid))
-			rag_entries.emplace_back (mid, i);
-	}
-	struct ChunkEntry
-	{
-		bool     has_model = false;
-		uint32_t model_idx = 0u;
-		size_t   idx = 0u;
-	};
-	std::vector<ChunkEntry> chunk_entries;
-	chunk_entries.reserve (chunks.size ());
-	for (size_t i = 0u; i < chunks.size (); i++)
-	{
-		uint32_t   mid = 0u;
-		const bool has_m = table.ResolveOrAdd (chunks[i].model_key, model_key_to_id, user_data, mid);
-		if (chunks[i].model_key != nullptr && !has_m)
-			continue;
-		chunk_entries.push_back ({has_m, mid, i});
-	}
+	CollectSaveEntries (ragdolls, chunks, model_key_to_id, user_data, table, rag_entries, chunk_entries);
 
 	ByteWriter w;
-	w.WriteU32 (kSnapshotMagic);
-	w.WriteU32 (kSnapshotVersion);
-	w.WriteU32 (static_cast<uint32_t> (table.ids.size ()));
-	for (const std::string &id : table.ids)
-		w.WriteString (id);
-	w.WriteU32 (static_cast<uint32_t> (rag_entries.size ()));
-	for (const auto &entry : rag_entries)
-		WriteRagdollRecord (w, entry.first, ragdolls[entry.second]);
-	w.WriteU32 (static_cast<uint32_t> (chunk_entries.size ()));
-	for (const ChunkEntry &entry : chunk_entries)
-		WriteChunkRecord (w, entry.has_model, entry.model_idx, chunks[entry.idx]);
-	if (!w.ok ())
+	if (!WriteSnapshotPayload (table, ragdolls, rag_entries, chunks, chunk_entries, w))
 		return 0;
-
-	const std::vector<uint8_t> &bytes = w.data ();
-	auto *copy = static_cast<uint8_t *> (std::malloc (bytes.size ()));
-	if (!copy)
-		return 0;
-	std::memcpy (copy, bytes.data (), bytes.size ());
-	*out_buf = copy;
-	*out_size = bytes.size ();
-	return 1;
+	return CopyBytesToSnapshot (w.data (), out_buf, out_size) ? 1 : 0;
 }
 
 void QR_PhysicsCore_FreeSnapshot (uint8_t *buf)
@@ -739,37 +812,12 @@ int QR_PhysicsCore_DeserializeState (const uint8_t *buf, size_t size,
 	std::vector<std::string>   models;
 	std::vector<ParsedRagdoll> ragdolls;
 	std::vector<ParsedChunk>   chunks;
-	if (!ParseAndValidateSnapshot (buf, size, models, ragdolls, chunks))
+	if (!ParseAndValidateSnapshot (buf, size, models, ragdolls, chunks) ||
+	    !ResolveAllRagdolls (models, ragdolls, resolve_model, user_data) ||
+	    !ResolveAllChunks (models, chunks, resolve_model, user_data))
 	{
 		FreeParsedRagdolls (ragdolls);
 		return 0;
-	}
-
-	for (ParsedRagdoll &item : ragdolls)
-	{
-		qr_physics_resolved_model_t resolved {};
-		if (!resolve_model (models[item.model_idx].c_str (), 1, &resolved, user_data) ||
-		    !resolved.rig || !resolved.model_key || !resolved.template_verts ||
-		    resolved.num_template_verts != resolved.rig->num_vbo_verts ||
-		    !resolved.surfaces || resolved.num_surfaces == 0u ||
-		    item.rec.rig_num_parts != resolved.rig->num_parts)
-		{
-			FreeParsedRagdolls (ragdolls);
-			return 0;
-		}
-		item.resolved = resolved;
-	}
-	for (ParsedChunk &item : chunks)
-	{
-		if (!item.has_model)
-			continue;
-		qr_physics_resolved_model_t resolved {};
-		if (!resolve_model (models[item.model_idx].c_str (), 0, &resolved, user_data) || !resolved.model_key)
-		{
-			FreeParsedRagdolls (ragdolls);
-			return 0;
-		}
-		item.resolved_model_key = resolved.model_key;
 	}
 
 	QR_PhysicsCore_ClearDynamic ();

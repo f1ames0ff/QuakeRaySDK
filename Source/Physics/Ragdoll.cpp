@@ -2687,6 +2687,68 @@ static void ApplyRestoredBodyVelocities (RagdollSlot &slot, const SavedRagdollRe
 	}
 }
 
+static std::unique_ptr<JPH::Ragdoll> CreateRagdollInstanceForRecord (
+    PhysicsWorldState &w, const SavedRagdollRecord &rec, const qr_physics_resolved_model_t &resolved,
+    std::vector<int> &out_part_to_body)
+{
+	const bool                     use_filtered = (rec.disabled_part_mask != 0ull || rec.limb_severed);
+	JPH::Ref<JPH::RagdollSettings> filtered_holder;
+	JPH::RagdollSettings          *settings = nullptr;
+	if (use_filtered)
+	{
+		filtered_holder = BuildFilteredRagdollSettings (resolved.rig, rec.total_mass_kg,
+		                                                rec.disabled_part_mask, out_part_to_body);
+		settings = filtered_holder.GetPtr ();
+	}
+	else
+		settings = GetOrBuildSettings (resolved.rig, rec.total_mass_kg, out_part_to_body);
+	if (!settings)
+		return nullptr;
+
+	std::unique_ptr<JPH::Ragdoll> rag (
+		settings->CreateRagdoll (g_next_group_id++, static_cast<uint64_t> (rec.entnum), w.physics_system.get ()));
+	if (!rag || rag->GetBodyCount () != rec.bodies.size ())
+		return nullptr;
+	return rag;
+}
+
+static void PopulateRestoredSlotMeshes (RagdollSlot &slot, SavedRagdollRecord &rec,
+                                        const qr_physics_resolved_model_t &resolved)
+{
+	if (rec.is_severed)
+	{
+		slot.severed_body = rec.severed_body;
+		rec.severed_body = {};
+		InitSeveredRenderBuffers (slot);
+	}
+	if (!rec.limb_severed)
+	{
+		slot.skinned_verts.assign (resolved.template_verts, resolved.template_verts + resolved.num_template_verts);
+		if (resolved.rig->is_native_md5 == 0u && !rec.is_severed)
+			RepopulateRestoredClassicSkins (slot, resolved);
+	}
+}
+
+static void FinalizeRestoredRagdollPhysics (RagdollSlot &slot, const SavedRagdollRecord &rec,
+                                            const std::vector<JPH::Mat44> &mats, JPH::BodyInterface &bi)
+{
+	slot.ragdoll->SetPose (JPH::RVec3::sZero (), mats.data (), true);
+	slot.ragdoll->AddToPhysicsSystem (rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate, true);
+	slot.ragdoll->ResetWarmStart ();
+	if (!rec.sleeping)
+		ApplyRestoredBodyVelocities (slot, rec, bi);
+	if (slot.wall_pin_state == RagdollSlot::WallPinState::Pinned)
+	{
+		if (slot.pin_part_idx >= slot.part_to_body.size () || slot.part_to_body[slot.pin_part_idx] < 0 ||
+		    !AttachSlotWallPinConstraint (slot))
+			slot.wall_pin_state = RagdollSlot::WallPinState::None;
+	}
+	UpdateSlotSkinning (slot);
+	const bool now_sleeping = !slot.ragdoll->IsActive (true);
+	slot.sleeping = now_sleeping;
+	slot.skinned_at_rest = now_sleeping;
+}
+
 bool RagdollInternal_RestoreFromRecord (SavedRagdollRecord &rec, const qr_physics_resolved_model_t &resolved)
 {
 	PhysicsWorldState &w = GetWorldState ();
@@ -2697,24 +2759,9 @@ bool RagdollInternal_RestoreFromRecord (SavedRagdollRecord &rec, const qr_physic
 	if (!BuildRestoredBodyMats (rec, mats))
 		return false;
 
-	std::vector<int>               part_to_body;
-	const bool                     use_filtered = (rec.disabled_part_mask != 0ull || rec.limb_severed);
-	JPH::Ref<JPH::RagdollSettings> filtered_holder;
-	JPH::RagdollSettings          *settings = nullptr;
-	if (use_filtered)
-	{
-		filtered_holder = BuildFilteredRagdollSettings (resolved.rig, rec.total_mass_kg,
-		                                                rec.disabled_part_mask, part_to_body);
-		settings = filtered_holder.GetPtr ();
-	}
-	else
-		settings = GetOrBuildSettings (resolved.rig, rec.total_mass_kg, part_to_body);
-	if (!settings)
-		return false;
-
-	std::unique_ptr<JPH::Ragdoll> rag (
-		settings->CreateRagdoll (g_next_group_id++, static_cast<uint64_t> (rec.entnum), w.physics_system.get ()));
-	if (!rag || rag->GetBodyCount () != rec.bodies.size ())
+	std::vector<int>              part_to_body;
+	std::unique_ptr<JPH::Ragdoll> rag = CreateRagdollInstanceForRecord (w, rec, resolved, part_to_body);
+	if (!rag)
 		return false;
 
 	RagdollSlot *slot = AllocateRagdollSlot (rec.entnum);
@@ -2740,34 +2787,8 @@ bool RagdollInternal_RestoreFromRecord (SavedRagdollRecord &rec, const qr_physic
 	ApplyRestoredSlotMetadata (*slot, rec);
 	slot->ragdoll = std::move (rag);
 	slot->part_to_body = std::move (part_to_body);
-	if (rec.is_severed)
-	{
-		slot->severed_body = rec.severed_body;
-		rec.severed_body = {};
-		InitSeveredRenderBuffers (*slot);
-	}
-	if (!rec.limb_severed)
-	{
-		slot->skinned_verts.assign (resolved.template_verts, resolved.template_verts + resolved.num_template_verts);
-		if (resolved.rig->is_native_md5 == 0u && !rec.is_severed)
-			RepopulateRestoredClassicSkins (*slot, resolved);
-	}
-
-	slot->ragdoll->SetPose (JPH::RVec3::sZero (), mats.data (), true);
-	slot->ragdoll->AddToPhysicsSystem (rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate, true);
-	slot->ragdoll->ResetWarmStart ();
-	if (!rec.sleeping)
-		ApplyRestoredBodyVelocities (*slot, rec, w.physics_system->GetBodyInterface ());
-	if (slot->wall_pin_state == RagdollSlot::WallPinState::Pinned)
-	{
-		if (slot->pin_part_idx >= slot->part_to_body.size () || slot->part_to_body[slot->pin_part_idx] < 0 ||
-		    !AttachSlotWallPinConstraint (*slot))
-			slot->wall_pin_state = RagdollSlot::WallPinState::None;
-	}
-	UpdateSlotSkinning (*slot);
-	const bool now_sleeping = !slot->ragdoll->IsActive (true);
-	slot->sleeping = now_sleeping;
-	slot->skinned_at_rest = now_sleeping;
+	PopulateRestoredSlotMeshes (*slot, rec, resolved);
+	FinalizeRestoredRagdollPhysics (*slot, rec, mats, w.physics_system->GetBodyInterface ());
 	return true;
 }
 

@@ -370,21 +370,34 @@ void UpdateChunkTransformFromJolt (ChunkSlot &slot, const JPH::BodyInterface &bi
 	slot.render_transform.matrix[2][3] = slot.curr_pos_qu[2];
 }
 
-JPH::BodyID CreateChunkBody (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
-                             const JPH::Quat &rot, float mass_kg, bool is_weapon_prop, bool is_heavy_remnant,
-                             JPH::EActivation activation = JPH::EActivation::Activate)
+struct ChunkBodyOpts
+{
+	float            mass_kg = 5.0f;
+	bool             is_weapon_prop = false;
+	bool             is_heavy_remnant = false;
+	JPH::EActivation activation = JPH::EActivation::Activate;
+};
+
+JPH::BodyID CreateChunkBodyEx (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
+                               const JPH::Quat &rot, const ChunkBodyOpts &opts)
 {
 	JPH::BodyCreationSettings bcs (shape, pos_m, rot, JPH::EMotionType::Dynamic, Layers::CHUNKS);
 	bcs.mMotionQuality = JPH::EMotionQuality::LinearCast;
-	bcs.mFriction = is_weapon_prop ? 0.80f : (is_heavy_remnant ? 0.85f : 0.65f);
-	bcs.mRestitution = is_weapon_prop ? 0.05f : (is_heavy_remnant ? 0.04f : 0.22f);
-	bcs.mLinearDamping = is_heavy_remnant ? 0.45f : 0.25f;
-	bcs.mAngularDamping = is_weapon_prop ? 2.0f : (is_heavy_remnant ? 1.40f : 0.35f);
+	bcs.mFriction = opts.is_weapon_prop ? 0.80f : (opts.is_heavy_remnant ? 0.85f : 0.65f);
+	bcs.mRestitution = opts.is_weapon_prop ? 0.05f : (opts.is_heavy_remnant ? 0.04f : 0.22f);
+	bcs.mLinearDamping = opts.is_heavy_remnant ? 0.45f : 0.25f;
+	bcs.mAngularDamping = opts.is_weapon_prop ? 2.0f : (opts.is_heavy_remnant ? 1.40f : 0.35f);
 	bcs.mAllowSleeping = true;
 	bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
 	bcs.mMassPropertiesOverride.mMass =
-	    is_heavy_remnant ? std::clamp (mass_kg, 10.0f, 55.0f) : std::clamp (mass_kg, 1.2f, 35.0f);
-	return bi.CreateAndAddBody (bcs, activation);
+	    opts.is_heavy_remnant ? std::clamp (opts.mass_kg, 10.0f, 55.0f) : std::clamp (opts.mass_kg, 1.2f, 35.0f);
+	return bi.CreateAndAddBody (bcs, opts.activation);
+}
+
+JPH::BodyID CreateChunkBody (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
+                             const JPH::Quat &rot, float mass_kg, bool is_weapon_prop, bool is_heavy_remnant)
+{
+	return CreateChunkBodyEx (bi, shape, pos_m, rot, {mass_kg, is_weapon_prop, is_heavy_remnant, JPH::EActivation::Activate});
 }
 
 bool ChunkProbeTouchesMover (const JPH::AABox &probe)
@@ -1671,8 +1684,13 @@ static bool RestoreDynamicChunkRecord (SavedChunkRecord &rec, const void *resolv
 	if (!slot)
 		return false;
 
-	const JPH::EActivation act = rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate;
-	slot->body_id = CreateChunkBody (bi, shape, pos_m, rot, mass_kg, rec.is_weapon_prop, rec.is_heavy_remnant, act);
+	const ChunkBodyOpts body_opts {
+		mass_kg,
+		rec.is_weapon_prop,
+		rec.is_heavy_remnant,
+		rec.sleeping ? JPH::EActivation::DontActivate : JPH::EActivation::Activate,
+	};
+	slot->body_id = CreateChunkBodyEx (bi, shape, pos_m, rot, body_opts);
 	if (slot->body_id.IsInvalid ())
 	{
 		RetireChunkSlot (*slot);

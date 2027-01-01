@@ -835,14 +835,45 @@ void TestOnRagdollRestored (int, const void *, int, void *ud)
 	static_cast<SnapshotTestCtx *> (ud)->restored_ragdolls++;
 }
 
-void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
+struct SnapshotBaseline
 {
-	QR_PhysicsCore_Init ();
-	QR_PhysicsCore_SetDismemberEnabled (1);
-	BuildFloorAndWall ();
+	qr_ragdoll_render_t    intact {};
+	qr_ragdoll_render_t    partial {};
+	uint32_t               part_surfs = 0u;
+	int                    part_has_cap = 0;
+	qr_chunk_surf_render_t part_cap {};
+	uint32_t               frozen = 0u;
+	uint32_t               dyn = 0u;
+	uint32_t               cap_verts = 0u;
+	uint32_t               cap_idx = 0u;
+	float                  first_frozen_pos[3] {};
+	bool                   have_first_frozen = false;
+};
 
-	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
-	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+void MeasureFrozenChunkCaps (uint32_t count, uint32_t &out_verts, uint32_t &out_idx, float *out_first_pos,
+                             bool *out_have_first)
+{
+	out_verts = 0u;
+	out_idx = 0u;
+	if (out_have_first)
+		*out_have_first = false;
+	for (uint32_t i = 0u; i < count; i++)
+	{
+		qr_chunk_render_t fc {};
+		if (!QR_PhysicsCore_GetFrozenChunkRender (i, &fc) || !fc.active)
+			continue;
+		if (out_have_first && !*out_have_first && out_first_pos)
+		{
+			std::memcpy (out_first_pos, fc.curr_pos_qu, 3u * sizeof (float));
+			*out_have_first = true;
+		}
+		out_verts += fc.meat_cap.num_vertices;
+		out_idx += fc.meat_cap.num_indices;
+	}
+}
+
+SnapshotBaseline SpawnSnapshotTestScene (const TestMonsterFixture &fix, const qr_cut_surf_in_t &surf_in)
+{
 	auto fill_cut_desc = [&] (int eid, float x, float z) {
 		qr_ragdoll_spawn_desc_t d = MakeSpawnDesc (eid, fix, x, z);
 		d.surfaces = &surf_in;
@@ -853,11 +884,9 @@ void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
 		return d;
 	};
 
-	// 1. Intact ragdoll settled to sleep
 	qr_ragdoll_spawn_desc_t d_intact = fill_cut_desc (20, -120.0f, 30.0f);
 	Check (QR_PhysicsCore_SpawnRagdoll (&d_intact) == 1, "Snapshot: spawn intact ragdoll");
 
-	// 2. Partially dismembered ragdoll with meat cap
 	qr_ragdoll_spawn_desc_t d_part = fill_cut_desc (21, 0.0f, 30.0f);
 	d_part.sever_closest_limb = 1;
 	d_part.impulse.has_impulse = 1;
@@ -870,7 +899,6 @@ void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
 	d_part.impulse.hit_dir[0] = 1.0f;
 	Check (QR_PhysicsCore_SpawnRagdoll (&d_part) == 1, "Snapshot: spawn partial dismembered ragdoll");
 
-	// 3. Full dismemberment chunks (some settle & freeze)
 	qr_ragdoll_spawn_desc_t d_full = fill_cut_desc (22, 120.0f, 30.0f);
 	d_full.impulse.has_impulse = 1;
 	d_full.impulse.is_explosion = 1;
@@ -886,33 +914,108 @@ void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
 		QR_PhysicsCore_UpdateChunks (1.0f / 60.0f, QR_MAX_ACTIVE_CHUNKS);
 	}
 
-	qr_ragdoll_render_t intact_before {}, part_before {};
-	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &intact_before) == 1, "Snapshot: intact before active");
-	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &part_before) == 1, "Snapshot: partial before active");
-	Check (part_before.is_severed == 1 && part_before.limb_severed == 1, "Snapshot: partial before severed");
-	const uint32_t         part_surf_before = QR_PhysicsCore_GetSeveredRagdollSurfaceCount (21, fix.rig);
-	qr_chunk_surf_render_t part_cap_before {};
-	const int              part_has_cap_before = QR_PhysicsCore_GetSeveredRagdollCap (21, fix.rig, &part_cap_before);
-	const uint32_t         frozen_before = QR_PhysicsCore_GetFrozenChunkCount ();
-	const uint32_t         dyn_before = QR_PhysicsCore_GetDynamicChunkCount ();
-	uint32_t               cap_verts_before = 0u, cap_idx_before = 0u;
-	float                  first_frozen_pos_before[3] {};
-	bool                   have_first_frozen = false;
-	for (uint32_t i = 0u; i < frozen_before; i++)
+	SnapshotBaseline base;
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &base.intact) == 1, "Snapshot: intact before active");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &base.partial) == 1, "Snapshot: partial before active");
+	Check (base.partial.is_severed == 1 && base.partial.limb_severed == 1, "Snapshot: partial before severed");
+	base.part_surfs = QR_PhysicsCore_GetSeveredRagdollSurfaceCount (21, fix.rig);
+	base.part_has_cap = QR_PhysicsCore_GetSeveredRagdollCap (21, fix.rig, &base.part_cap);
+	base.frozen = QR_PhysicsCore_GetFrozenChunkCount ();
+	base.dyn = QR_PhysicsCore_GetDynamicChunkCount ();
+	MeasureFrozenChunkCaps (base.frozen, base.cap_verts, base.cap_idx, base.first_frozen_pos,
+	                        &base.have_first_frozen);
+	Check (base.frozen + base.dyn > 0u, "Snapshot: chunks exist before save");
+	return base;
+}
+
+void VerifyRestoredSnapshot (const TestMonsterFixture &fix, const SnapshotBaseline &base,
+                             qr_ragdoll_render_t &out_intact, uint32_t &out_dyn)
+{
+	qr_ragdoll_render_t part_after {};
+	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &out_intact) == 1, "Snapshot: intact after active");
+	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &part_after) == 1, "Snapshot: partial after active");
+	Check (std::fabs (out_intact.pelvis_world_qu[0] - base.intact.pelvis_world_qu[0]) < 0.05f &&
+	           std::fabs (out_intact.pelvis_world_qu[2] - base.intact.pelvis_world_qu[2]) < 0.05f,
+	       "Snapshot: intact pelvis position matches");
+	Check (out_intact.sleeping == base.intact.sleeping, "Snapshot: intact sleep state preserved");
+	Check (part_after.is_severed == 1 && part_after.limb_severed == 1, "Snapshot: partial severed flags preserved");
+	Check (std::fabs (part_after.pelvis_world_qu[0] - base.partial.pelvis_world_qu[0]) < 0.05f &&
+	           std::fabs (part_after.pelvis_world_qu[2] - base.partial.pelvis_world_qu[2]) < 0.05f,
+	       "Snapshot: partial pelvis position matches");
+	Check (QR_PhysicsCore_GetSeveredRagdollSurfaceCount (21, fix.rig) == base.part_surfs,
+	       "Snapshot: partial severed surface count preserved");
+	qr_chunk_surf_render_t part_cap_after {};
+	const int              part_has_cap_after = QR_PhysicsCore_GetSeveredRagdollCap (21, fix.rig, &part_cap_after);
+	Check (part_has_cap_after == base.part_has_cap &&
+	           part_cap_after.num_vertices == base.part_cap.num_vertices &&
+	           part_cap_after.num_indices == base.part_cap.num_indices,
+	       "Snapshot: partial meat cap geometry preserved");
+
+	const uint32_t frozen_after = QR_PhysicsCore_GetFrozenChunkCount ();
+	out_dyn = QR_PhysicsCore_GetDynamicChunkCount ();
+	Check (frozen_after == base.frozen && out_dyn == base.dyn, "Snapshot: chunk counts preserved");
+	uint32_t cap_verts_after = 0u, cap_idx_after = 0u;
+	MeasureFrozenChunkCaps (frozen_after, cap_verts_after, cap_idx_after, nullptr, nullptr);
+	Check (cap_verts_after == base.cap_verts && cap_idx_after == base.cap_idx,
+	       "Snapshot: frozen chunk meat caps preserved");
+}
+
+void VerifyPostRestoreBehavior (const TestMonsterFixture &fix, const SnapshotBaseline &base,
+                                const qr_ragdoll_render_t &intact_after, uint32_t dyn_after)
+{
+	if (intact_after.sleeping)
 	{
-		qr_chunk_render_t fc {};
-		if (QR_PhysicsCore_GetFrozenChunkRender (i, &fc) && fc.active)
-		{
-			if (!have_first_frozen)
-			{
-				std::memcpy (first_frozen_pos_before, fc.curr_pos_qu, sizeof (first_frozen_pos_before));
-				have_first_frozen = true;
-			}
-			cap_verts_before += fc.meat_cap.num_vertices;
-			cap_idx_before += fc.meat_cap.num_indices;
-		}
+		for (int f = 0; f < 10; f++)
+			QR_PhysicsCore_Step (1.0f / 60.0f);
+		QR_PhysicsCore_UpdateRagdollsSkinning (32);
+		qr_ragdoll_render_t intact_stepped {};
+		QR_PhysicsCore_GetRagdollRender (20, fix.rig, &intact_stepped);
+		Check (std::fabs (intact_stepped.pelvis_world_qu[2] - intact_after.pelvis_world_qu[2]) < 0.05f,
+		       "Snapshot: sleeping ragdoll stays at rest");
 	}
-	Check (frozen_before + dyn_before > 0u, "Snapshot: chunks exist before save");
+	if (base.have_first_frozen)
+	{
+		const float box_v[] = {
+			-24.0f, -24.0f, -24.0f, 24.0f, -24.0f, -24.0f, 24.0f, 24.0f, -24.0f, -24.0f, 24.0f, -24.0f,
+			-24.0f, -24.0f,  24.0f, 24.0f, -24.0f,  24.0f, 24.0f, 24.0f,  24.0f, -24.0f, 24.0f,  24.0f,
+		};
+		const uint32_t box_i[] = {
+			0u, 2u, 1u, 0u, 3u, 2u, 4u, 5u, 6u, 4u, 6u, 7u, 0u, 1u, 5u, 0u, 5u, 4u,
+			2u, 3u, 7u, 2u, 7u, 6u, 1u, 2u, 6u, 1u, 6u, 5u, 3u, 0u, 4u, 3u, 4u, 7u,
+		};
+		qr_kinematic_sync_t brush {};
+		brush.brush_key = 9001ull;
+		brush.mesh = {box_v, 8u, box_i, 36u};
+		std::memcpy (brush.origin_qu, base.first_frozen_pos, sizeof (brush.origin_qu));
+		QR_PhysicsCore_SyncKinematicBrushes (&brush, 1u, 1.0f / 60.0f);
+		brush.origin_qu[2] += 4.0f;
+		QR_PhysicsCore_SyncKinematicBrushes (&brush, 1u, 1.0f / 60.0f);
+		Check (QR_PhysicsCore_GetDynamicChunkCount () > dyn_after,
+		       "Snapshot: restored frozen chunk wakes into dynamic pool");
+	}
+	const float s[3] = {intact_after.pelvis_world_qu[0] - 80.0f, intact_after.pelvis_world_qu[1],
+	                    intact_after.pelvis_world_qu[2] + 4.0f};
+	const float e[3] = {intact_after.pelvis_world_qu[0] + 80.0f, intact_after.pelvis_world_qu[1],
+	                    intact_after.pelvis_world_qu[2] + 4.0f};
+	int         hit_ent = -1, retired_cnt = 0, severed = 0;
+	float       hit_pos[3] {};
+	const qr_physics_hit_ray_desc_t rdesc {
+		{s[0], s[1], s[2]}, {e[0], e[1], e[2]}, 4.0f, 80.0f, -1, 0, 0, 456u, 1,
+	};
+	qr_physics_hit_ray_out_t rout {&hit_ent, nullptr, &retired_cnt, hit_pos, &severed, 0};
+	Check (QR_PhysicsCore_ApplyHitRay (&rdesc, &rout) == 1 && hit_ent == 20,
+	       "Snapshot: post-load hit ray detects restored ragdoll");
+}
+
+void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
+{
+	QR_PhysicsCore_Init ();
+	QR_PhysicsCore_SetDismemberEnabled (1);
+	BuildFloorAndWall ();
+
+	const qr_cut_surf_in_t surf_in = {0u, static_cast<uint32_t> (fix.template_verts.size ()),
+	                                  static_cast<uint32_t> (fix.indices.size ()), fix.indices.data ()};
+	const SnapshotBaseline base = SpawnSnapshotTestScene (fix, surf_in);
 
 	SnapshotTestCtx ctx {&fix, &surf_in, 0};
 	uint8_t        *blob = nullptr;
@@ -920,7 +1023,6 @@ void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
 	Check (QR_PhysicsCore_SerializeState (&TestModelKeyToId, &ctx, &blob, &blob_size) == 1 && blob && blob_size > 0u,
 	       "Snapshot: serialize succeeds");
 
-	// Corrupt/truncated snapshots must fail without clobbering live state.
 	const uint8_t bad_magic[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 	Check (QR_PhysicsCore_DeserializeState (bad_magic, sizeof (bad_magic), &TestResolveModel,
 	                                        &TestOnRagdollRestored, &ctx) == 0,
@@ -940,89 +1042,10 @@ void TestSnapshotRoundTrip (const TestMonsterFixture &fix)
 	Check (ctx.restored_ragdolls == 2, "Snapshot: both ragdolls reported restored");
 	QR_PhysicsCore_FreeSnapshot (blob);
 
-	qr_ragdoll_render_t intact_after {}, part_after {};
-	Check (QR_PhysicsCore_GetRagdollRender (20, fix.rig, &intact_after) == 1, "Snapshot: intact after active");
-	Check (QR_PhysicsCore_GetRagdollRender (21, fix.rig, &part_after) == 1, "Snapshot: partial after active");
-	Check (std::fabs (intact_after.pelvis_world_qu[0] - intact_before.pelvis_world_qu[0]) < 0.05f &&
-	           std::fabs (intact_after.pelvis_world_qu[2] - intact_before.pelvis_world_qu[2]) < 0.05f,
-	       "Snapshot: intact pelvis position matches");
-	Check (intact_after.sleeping == intact_before.sleeping, "Snapshot: intact sleep state preserved");
-	Check (part_after.is_severed == 1 && part_after.limb_severed == 1, "Snapshot: partial severed flags preserved");
-	Check (std::fabs (part_after.pelvis_world_qu[0] - part_before.pelvis_world_qu[0]) < 0.05f &&
-	           std::fabs (part_after.pelvis_world_qu[2] - part_before.pelvis_world_qu[2]) < 0.05f,
-	       "Snapshot: partial pelvis position matches");
-	Check (QR_PhysicsCore_GetSeveredRagdollSurfaceCount (21, fix.rig) == part_surf_before,
-	       "Snapshot: partial severed surface count preserved");
-	qr_chunk_surf_render_t part_cap_after {};
-	const int              part_has_cap_after = QR_PhysicsCore_GetSeveredRagdollCap (21, fix.rig, &part_cap_after);
-	Check (part_has_cap_after == part_has_cap_before &&
-	           part_cap_after.num_vertices == part_cap_before.num_vertices &&
-	           part_cap_after.num_indices == part_cap_before.num_indices,
-	       "Snapshot: partial meat cap geometry preserved");
-
-	const uint32_t frozen_after = QR_PhysicsCore_GetFrozenChunkCount ();
-	const uint32_t dyn_after = QR_PhysicsCore_GetDynamicChunkCount ();
-	Check (frozen_after == frozen_before && dyn_after == dyn_before, "Snapshot: chunk counts preserved");
-	uint32_t cap_verts_after = 0u, cap_idx_after = 0u;
-	for (uint32_t i = 0u; i < frozen_after; i++)
-	{
-		qr_chunk_render_t fc {};
-		if (QR_PhysicsCore_GetFrozenChunkRender (i, &fc) && fc.active)
-		{
-			cap_verts_after += fc.meat_cap.num_vertices;
-			cap_idx_after += fc.meat_cap.num_indices;
-		}
-	}
-	Check (cap_verts_after == cap_verts_before && cap_idx_after == cap_idx_before,
-	       "Snapshot: frozen chunk meat caps preserved");
-
-	// Restored sleeping intact ragdoll stays at rest across stepping.
-	if (intact_after.sleeping)
-	{
-		for (int f = 0; f < 10; f++)
-			QR_PhysicsCore_Step (1.0f / 60.0f);
-		QR_PhysicsCore_UpdateRagdollsSkinning (32);
-		qr_ragdoll_render_t intact_stepped {};
-		QR_PhysicsCore_GetRagdollRender (20, fix.rig, &intact_stepped);
-		Check (std::fabs (intact_stepped.pelvis_world_qu[2] - intact_after.pelvis_world_qu[2]) < 0.05f,
-		       "Snapshot: sleeping ragdoll stays at rest");
-	}
-
-	// Thawing a restored frozen chunk via a moving kinematic brush works.
-	if (have_first_frozen)
-	{
-		const float box_v[] = {
-			-24.0f, -24.0f, -24.0f, 24.0f, -24.0f, -24.0f, 24.0f, 24.0f, -24.0f, -24.0f, 24.0f, -24.0f,
-			-24.0f, -24.0f,  24.0f, 24.0f, -24.0f,  24.0f, 24.0f, 24.0f,  24.0f, -24.0f, 24.0f,  24.0f,
-		};
-		const uint32_t box_i[] = {
-			0u, 2u, 1u, 0u, 3u, 2u, 4u, 5u, 6u, 4u, 6u, 7u, 0u, 1u, 5u, 0u, 5u, 4u,
-			2u, 3u, 7u, 2u, 7u, 6u, 1u, 2u, 6u, 1u, 6u, 5u, 3u, 0u, 4u, 3u, 4u, 7u,
-		};
-		qr_kinematic_sync_t brush {};
-		brush.brush_key = 9001ull;
-		brush.mesh = {box_v, 8u, box_i, 36u};
-		std::memcpy (brush.origin_qu, first_frozen_pos_before, sizeof (brush.origin_qu));
-		QR_PhysicsCore_SyncKinematicBrushes (&brush, 1u, 1.0f / 60.0f);
-		brush.origin_qu[2] += 4.0f;
-		QR_PhysicsCore_SyncKinematicBrushes (&brush, 1u, 1.0f / 60.0f);
-		Check (QR_PhysicsCore_GetDynamicChunkCount () > dyn_after,
-		       "Snapshot: restored frozen chunk wakes into dynamic pool");
-	}
-
-	// Progressive dismemberment still hits restored ragdoll.
-	const float s[3] = {intact_after.pelvis_world_qu[0] - 80.0f, intact_after.pelvis_world_qu[1],
-	                    intact_after.pelvis_world_qu[2] + 4.0f};
-	const float e[3] = {intact_after.pelvis_world_qu[0] + 80.0f, intact_after.pelvis_world_qu[1],
-	                    intact_after.pelvis_world_qu[2] + 4.0f};
-	int         hit_ent = -1, retired_cnt = 0, severed = 0;
-	float       hit_pos[3] {};
-	const qr_physics_hit_ray_desc_t rdesc {
-		{s[0], s[1], s[2]}, {e[0], e[1], e[2]}, 4.0f, 80.0f, -1, 0, 0, 456u, 1,
-	};
-	qr_physics_hit_ray_out_t rout {&hit_ent, nullptr, &retired_cnt, hit_pos, &severed, 0};
-	Check (QR_PhysicsCore_ApplyHitRay (&rdesc, &rout) == 1 && hit_ent == 20,
-	       "Snapshot: post-load hit ray detects restored ragdoll");
+	qr_ragdoll_render_t intact_after {};
+	uint32_t            dyn_after = 0u;
+	VerifyRestoredSnapshot (fix, base, intact_after, dyn_after);
+	VerifyPostRestoreBehavior (fix, base, intact_after, dyn_after);
 
 	QR_PhysicsCore_ClearDynamic ();
 	QR_PhysicsCore_Shutdown ();
