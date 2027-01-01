@@ -40,21 +40,9 @@ public:
 
     VkBuffer GetBuffer() const;
 
-    VkDescriptorSet GetDescSet(uint32_t frameIndex) const;
-    VkDescriptorSetLayout GetDescSetLayout() const;
-
 private:
-    void CreateDescriptors();
-
-private:
-    VkDevice device;
-
     std::shared_ptr<ShGlobalUniform> uniformData;
     std::shared_ptr<AutoBuffer> uniformBuffer;
-
-    VkDescriptorPool        descPool;
-    VkDescriptorSetLayout   descSetLayout;
-    VkDescriptorSet         descSet;
 };
 
 }

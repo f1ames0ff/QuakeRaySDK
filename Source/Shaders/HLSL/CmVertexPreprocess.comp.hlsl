@@ -34,11 +34,13 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
     if (isDynamic)
     {
-        #define VERTEX_PREPROCESS_PARTIAL_DYNAMIC
-        #include "VertexPreprocessPartial.hlsli"
+        if (preprocessMode != VERT_PREPROC_MODE_ONLY_STATIC)
+        {
+            #define VERTEX_PREPROCESS_PARTIAL_DYNAMIC
+            #include "VertexPreprocessPartial.hlsli"
+        }
     }
-
-    else if (preprocessMode == VERT_PREPROC_MODE_ALL)
+    else if (preprocessMode == VERT_PREPROC_MODE_ALL || preprocessMode == VERT_PREPROC_MODE_ONLY_STATIC)
     {
         #define VERTEX_PREPROCESS_PARTIAL_STATIC_ALL
         #include "VertexPreprocessPartial.hlsli"

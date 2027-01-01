@@ -162,11 +162,10 @@ void NvrhiContext::LogCapabilities() const
 
     char buf[512];
     snprintf(buf, sizeof(buf) / sizeof(buf[0]),
-        "NVRHI: API %s; queues: compute %s, copy %s; ray tracing: pipeline %s, acceleration structures %s, ray query %s\n",
+        "NVRHI: API %s; queues: compute %s, copy %s; ray tracing: acceleration structures %s, ray query %s\n",
         GetGraphicsAPIName(device->getGraphicsAPI()),
         device->queryFeatureSupport(nvrhi::Feature::ComputeQueue) ? "yes" : "no",
         device->queryFeatureSupport(nvrhi::Feature::CopyQueue) ? "yes" : "no",
-        device->queryFeatureSupport(nvrhi::Feature::RayTracingPipeline) ? "yes" : "no",
         device->queryFeatureSupport(nvrhi::Feature::RayTracingAccelStruct) ? "yes" : "no",
         device->queryFeatureSupport(nvrhi::Feature::RayQuery) ? "yes" : "no");
 

@@ -40,7 +40,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint axis = glassBlurDirection.axis;
     if (globalUniform.glassBlur == 0u)
     {
-        if (!isRtGlass(glass))
+        if (!isRtGlass(glass) || abs(glass.a) - 4.0 < 0.02)
         {
             return;
         }

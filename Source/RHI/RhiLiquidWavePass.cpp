@@ -168,25 +168,100 @@ bool RhiLiquidWavePass::Create(const CreateInfo &info)
         return false;
     }
 
-    if (!LoadShaders() || !CreateLayouts() || !CreateResources() ||
-        !CreatePipelines() || !CreateStaticBindingSets())
+    if (!LoadShaders() || !CreateLayouts() || !CreatePlaceholderResources() ||
+        !CreatePipelines())
     {
         ReleaseTargets();
         return false;
     }
 
+    fullResourcesAllocated = false;
+    placeholderNeedGpuInit = true;
     needGpuInit = true;
     pendingClear = false;
     pingPongIndex = 0u;
     simStepSeq = 0u;
+    ResetSplashDedupState();
     created = true;
     return true;
+}
+
+void RhiLiquidWavePass::SetOnResourcesAllocated(std::function<void()> callback)
+{
+    onResourcesAllocated = std::move(callback);
 }
 
 void RhiLiquidWavePass::RequestClear()
 {
     pendingClear = true;
     cameraState = {};
+    ResetSplashDedupState();
+}
+
+void RhiLiquidWavePass::ResetSplashDedupState()
+{
+    recentSplashSpots.fill(RecentSplashSpot{});
+    recentSplashCursor = 0u;
+    lastSplashSimTime = -1e9f;
+    rawAutoSplashesScratch.clear();
+    pendingAutoSplashEvents.clear();
+    std::lock_guard<std::mutex> lock(hostSplashMutex);
+    pendingHostAutoSplashes.clear();
+}
+
+void RhiLiquidWavePass::RecordRecentSplashSpot(const float pos[3],
+                                               float simTime,
+                                               bool explicitHost,
+                                               float sizeScale)
+{
+    if (pos == nullptr)
+    {
+        return;
+    }
+    RecentSplashSpot &spot = recentSplashSpots[recentSplashCursor];
+    spot.pos[0] = pos[0];
+    spot.pos[1] = pos[1];
+    spot.pos[2] = pos[2];
+    spot.time = simTime;
+    spot.sizeScale = std::max(sizeScale, 0.25f);
+    spot.explicitHost = explicitHost;
+    recentSplashCursor = (recentSplashCursor + 1u) % MAX_RECENT_SPLASH_SPOTS;
+}
+
+bool RhiLiquidWavePass::ShouldSuppressAutoSplash(const LiquidAutoSplashEvent &ev, float simTime) const
+{
+    for (const RecentSplashSpot &spot : recentSplashSpots)
+    {
+        const float age = simTime - spot.time;
+        if (age < 0.0f || age > 0.25f)
+        {
+            continue;
+        }
+        const float dx = ev.position[0] - spot.pos[0];
+        const float dy = ev.position[1] - spot.pos[1];
+        const float dz = ev.position[2] - spot.pos[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float radius = spot.explicitHost ? 0.95f : 0.55f;
+        const float sizeAllowance = spot.explicitHost ? 1.75f : 1.35f;
+        if (distSq < radius * radius && ev.sizeScale <= spot.sizeScale * sizeAllowance)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RhiLiquidWavePass::ConsumeAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents)
+{
+    outEvents.swap(pendingAutoSplashEvents);
+    pendingAutoSplashEvents.clear();
+}
+
+void RhiLiquidWavePass::ConsumeHostAutoSplashEvents(std::vector<LiquidAutoSplashEvent> &outEvents)
+{
+    outEvents.clear();
+    std::lock_guard<std::mutex> lock(hostSplashMutex);
+    outEvents.swap(pendingHostAutoSplashes);
 }
 
 bool RhiLiquidWavePass::LoadShaders()
@@ -272,6 +347,166 @@ bool RhiLiquidWavePass::CreateLayouts()
            mipGenLayout != nullptr && displaceLayout != nullptr;
 }
 
+bool RhiLiquidWavePass::CreatePlaceholderBuffers()
+{
+    countersBuffer = CreateWaveBuffer(
+        device, COUNTER_UINTS * sizeof(uint32_t), sizeof(uint32_t), true,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave placeholder counters");
+    hashTableBuffer = CreateWaveBuffer(
+        device, sizeof(ShLiquidWaveHashEntry), sizeof(ShLiquidWaveHashEntry), true,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave placeholder hash");
+    tileMetaBuffer = CreateWaveBuffer(
+        device, sizeof(ShLiquidWaveTileMeta), sizeof(ShLiquidWaveTileMeta), true,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave placeholder tileMeta");
+    gpuImpulseCounterBuffer = CreateWaveBuffer(
+        device, 16u, sizeof(uint32_t), true,
+        nvrhi::ResourceStates::UnorderedAccess, "Liquid wave placeholder gpuImpulseCounter");
+    gpuImpulseBuffer = CreateWaveBuffer(
+        device, sizeof(ShLiquidWaveImpulse), sizeof(ShLiquidWaveImpulse), true,
+        nvrhi::ResourceStates::UnorderedAccess, "Liquid wave placeholder gpuImpulses");
+
+    fallbackRestVertexBuffer = CreateWaveBuffer(
+        device, sizeof(ShLiquidWaveRestVertex), sizeof(ShLiquidWaveRestVertex), false,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback restVerts");
+    fallbackTransformBuffer = CreateWaveBuffer(
+        device, sizeof(ShLiquidWaveGeomTransform), sizeof(ShLiquidWaveGeomTransform), false,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback transforms");
+
+    return countersBuffer != nullptr && hashTableBuffer != nullptr && tileMetaBuffer != nullptr &&
+           gpuImpulseCounterBuffer != nullptr && gpuImpulseBuffer != nullptr &&
+           fallbackRestVertexBuffer != nullptr && fallbackTransformBuffer != nullptr;
+}
+
+bool RhiLiquidWavePass::CreatePlaceholderPerFrameResources()
+{
+    for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+    {
+        const std::string tag = " frame " + std::to_string(slot);
+        allocParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
+                                                            "Liquid wave allocParams" + tag);
+        simParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
+                                                          "Liquid wave simParams" + tag);
+        displaceParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(DisplaceParams),
+                                                               "Liquid wave displaceParams" + tag);
+        cpuImpulseBuffers[slot] = CreateWaveBuffer(
+            device, sizeof(ShLiquidWaveImpulse), sizeof(ShLiquidWaveImpulse), false,
+            nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave placeholder cpuImpulses" + tag);
+        if (allocParamsBuffers[slot] == nullptr || simParamsBuffers[slot] == nullptr ||
+            displaceParamsBuffers[slot] == nullptr || cpuImpulseBuffers[slot] == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiLiquidWavePass::CreatePlaceholderResources()
+{
+    nvrhi::TextureDesc atlasDesc;
+    atlasDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
+    atlasDesc.width = 1u;
+    atlasDesc.height = 1u;
+    atlasDesc.arraySize = 1u;
+    atlasDesc.mipLevels = 1u;
+    atlasDesc.format = nvrhi::Format::RGBA16_FLOAT;
+    atlasDesc.isUAV = true;
+    atlasDesc.isShaderResource = true;
+    atlasDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    atlasDesc.keepInitialState = true;
+
+    waveAtlas[0] = rhi::createTexture(device, atlasDesc, "Liquid wave placeholder atlas 0");
+    waveAtlas[1] = rhi::createTexture(device, atlasDesc, "Liquid wave placeholder atlas 1");
+
+    waveSampler = rhi::createSampler(
+        device,
+        nvrhi::SamplerDesc()
+            .setMinFilter(true)
+            .setMagFilter(true)
+            .setMipFilter(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
+        "Liquid wave sampler");
+
+    if (waveAtlas[0] == nullptr || waveAtlas[1] == nullptr || waveSampler == nullptr)
+    {
+        return false;
+    }
+
+    return CreatePlaceholderBuffers() && CreatePlaceholderPerFrameResources();
+}
+
+bool RhiLiquidWavePass::EnsureFullResourcesAllocated()
+{
+    if (!created)
+    {
+        return false;
+    }
+    if (fullResourcesAllocated)
+    {
+        return true;
+    }
+
+    auto retireTex = [this](nvrhi::TextureHandle &h) {
+        if (h != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(h);
+            }
+            h = nullptr;
+        }
+    };
+    auto retireBuf = [this](nvrhi::BufferHandle &h) {
+        if (h != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(h);
+            }
+            h = nullptr;
+        }
+    };
+
+    for (uint32_t s = 0u; s < MAX_FRAMES_IN_FLIGHT; s++)
+    {
+        for (uint32_t a = 0u; a < 2u; a++)
+        {
+            if (displaceSets[s][a] != nullptr)
+            {
+                if (frameContext != nullptr)
+                {
+                    frameContext->Retire(displaceSets[s][a]);
+                }
+                displaceSets[s][a] = nullptr;
+            }
+            displaceVertexRef[s][a] = nullptr;
+            displaceRestRef[s][a] = nullptr;
+            displaceTransformRef[s][a] = nullptr;
+        }
+        retireBuf(cpuImpulseBuffers[s]);
+    }
+    retireTex(waveAtlas[0]);
+    retireTex(waveAtlas[1]);
+    retireBuf(countersBuffer);
+    retireBuf(hashTableBuffer);
+    retireBuf(tileMetaBuffer);
+    retireBuf(gpuImpulseCounterBuffer);
+    retireBuf(gpuImpulseBuffer);
+
+    if (!CreateResources() || !CreateStaticBindingSets())
+    {
+        ReleaseTargets();
+        return false;
+    }
+
+    fullResourcesAllocated = true;
+    needGpuInit = true;
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
+    return true;
+}
+
 bool RhiLiquidWavePass::CreateResources()
 {
     nvrhi::TextureDesc atlasDesc;
@@ -289,14 +524,17 @@ bool RhiLiquidWavePass::CreateResources()
     waveAtlas[0] = rhi::createTexture(device, atlasDesc, "Liquid wave atlas 0");
     waveAtlas[1] = rhi::createTexture(device, atlasDesc, "Liquid wave atlas 1");
 
-    waveSampler = rhi::createSampler(
-        device,
-        nvrhi::SamplerDesc()
-            .setMinFilter(true)
-            .setMagFilter(true)
-            .setMipFilter(true)
-            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
-        "Liquid wave sampler");
+    if (waveSampler == nullptr)
+    {
+        waveSampler = rhi::createSampler(
+            device,
+            nvrhi::SamplerDesc()
+                .setMinFilter(true)
+                .setMagFilter(true)
+                .setMipFilter(true)
+                .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
+            "Liquid wave sampler");
+    }
 
     countersBuffer = CreateWaveBuffer(
         device, COUNTER_UINTS * sizeof(uint32_t), sizeof(uint32_t), true,
@@ -314,12 +552,18 @@ bool RhiLiquidWavePass::CreateResources()
         device, uint64_t(MAX_GPU_IMPULSES) * sizeof(ShLiquidWaveImpulse), sizeof(ShLiquidWaveImpulse), true,
         nvrhi::ResourceStates::UnorderedAccess, "Liquid wave gpuImpulses");
 
-    fallbackRestVertexBuffer = CreateWaveBuffer(
-        device, sizeof(ShLiquidWaveRestVertex), sizeof(ShLiquidWaveRestVertex), false,
-        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback restVerts");
-    fallbackTransformBuffer = CreateWaveBuffer(
-        device, sizeof(ShLiquidWaveGeomTransform), sizeof(ShLiquidWaveGeomTransform), false,
-        nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback transforms");
+    if (fallbackRestVertexBuffer == nullptr)
+    {
+        fallbackRestVertexBuffer = CreateWaveBuffer(
+            device, sizeof(ShLiquidWaveRestVertex), sizeof(ShLiquidWaveRestVertex), false,
+            nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback restVerts");
+    }
+    if (fallbackTransformBuffer == nullptr)
+    {
+        fallbackTransformBuffer = CreateWaveBuffer(
+            device, sizeof(ShLiquidWaveGeomTransform), sizeof(ShLiquidWaveGeomTransform), false,
+            nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave fallback transforms");
+    }
 
     if (waveAtlas[0] == nullptr || waveAtlas[1] == nullptr || waveSampler == nullptr ||
         countersBuffer == nullptr || hashTableBuffer == nullptr || tileMetaBuffer == nullptr ||
@@ -337,12 +581,21 @@ bool RhiLiquidWavePass::CreatePerFrameResources()
     for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
     {
         const std::string tag = " frame " + std::to_string(slot);
-        allocParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
-                                                            "Liquid wave allocParams" + tag);
-        simParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
-                                                          "Liquid wave simParams" + tag);
-        displaceParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(DisplaceParams),
-                                                               "Liquid wave displaceParams" + tag);
+        if (allocParamsBuffers[slot] == nullptr)
+        {
+            allocParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
+                                                                "Liquid wave allocParams" + tag);
+        }
+        if (simParamsBuffers[slot] == nullptr)
+        {
+            simParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(AllocSimParams),
+                                                              "Liquid wave simParams" + tag);
+        }
+        if (displaceParamsBuffers[slot] == nullptr)
+        {
+            displaceParamsBuffers[slot] = CreateWaveConstantBuffer(device, sizeof(DisplaceParams),
+                                                                   "Liquid wave displaceParams" + tag);
+        }
         cpuImpulseBuffers[slot] = CreateWaveBuffer(
             device, uint64_t(MAX_CPU_IMPULSES) * sizeof(ShLiquidWaveImpulse), sizeof(ShLiquidWaveImpulse), false,
             nvrhi::ResourceStates::NonPixelShaderResource, "Liquid wave cpuImpulses" + tag);
@@ -441,6 +694,38 @@ bool RhiLiquidWavePass::CreateStaticBindingSets()
     }
 
     return true;
+}
+
+void RhiLiquidWavePass::RecordPlaceholderInit(nvrhi::ICommandList *pCommandList)
+{
+    const uint32_t zeroCounters[COUNTER_UINTS] = {};
+    rhi::writeBuffer(pCommandList, countersBuffer, zeroCounters, sizeof(zeroCounters));
+    const ShLiquidWaveHashEntry zeroHash = {};
+    rhi::writeBuffer(pCommandList, hashTableBuffer, &zeroHash, sizeof(zeroHash));
+    const ShLiquidWaveTileMeta zeroMeta = {};
+    rhi::writeBuffer(pCommandList, tileMetaBuffer, &zeroMeta, sizeof(zeroMeta));
+    const uint32_t zeroGpuCount[4] = {};
+    rhi::writeBuffer(pCommandList, gpuImpulseCounterBuffer, zeroGpuCount, sizeof(zeroGpuCount));
+    const ShLiquidWaveImpulse zeroImp = {};
+    rhi::writeBuffer(pCommandList, gpuImpulseBuffer, &zeroImp, sizeof(zeroImp));
+    const ShLiquidWaveRestVertex dummyRv = {};
+    rhi::writeBuffer(pCommandList, fallbackRestVertexBuffer, &dummyRv, sizeof(dummyRv));
+    const ShLiquidWaveGeomTransform dummyTr = {};
+    rhi::writeBuffer(pCommandList, fallbackTransformBuffer, &dummyTr, sizeof(dummyTr));
+
+    pCommandList->clearTextureFloat(waveAtlas[0], nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    pCommandList->clearTextureFloat(waveAtlas[1], nvrhi::AllSubresources, nvrhi::Color(0.0f));
+
+    pCommandList->setTextureState(waveAtlas[0], nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setTextureState(waveAtlas[1], nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(countersBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(hashTableBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(tileMetaBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(gpuImpulseCounterBuffer, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setBufferState(gpuImpulseBuffer, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    placeholderNeedGpuInit = false;
 }
 
 void RhiLiquidWavePass::RecordClearState(nvrhi::ICommandList *pCommandList)
@@ -566,41 +851,14 @@ bool RhiLiquidWavePass::EnsureDisplaceSet(uint32_t slot, uint32_t atlasIdx, nvrh
     return true;
 }
 
-void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
-                                            const LiquidWaveBuildResult *pBuild,
-                                            std::vector<ShLiquidWaveImpulse> &outImpulses)
+static void PackGpuWaveImpulses(const std::vector<QrLiquidWaveImpulseInfo> &srcList,
+                                std::vector<RhiLiquidWavePass::ShLiquidWaveImpulse> &outImpulses)
 {
-    mergedImpulsesScratch.clear();
-    const uint32_t explicitCount = std::min(inputs.cpuImpulseCount, MAX_CPU_IMPULSES);
-    for (uint32_t i = 0u; i < explicitCount && inputs.pCpuImpulses != nullptr; i++)
-    {
-        QrLiquidWaveImpulseInfo imp = inputs.pCpuImpulses[i];
-        if (imp.medium == QR_PARTICLE_MEDIUM_AIR)
-        {
-            const QrParticleMediumKind resolved = ResolveImpulseMedium(imp, pBuild);
-            if (resolved != QR_PARTICLE_MEDIUM_AIR)
-            {
-                imp.medium = resolved;
-            }
-        }
-        mergedImpulsesScratch.push_back(imp);
-    }
-
-    if (pBuild != nullptr && !pBuild->pools.empty() && mergedImpulsesScratch.size() < MAX_CPU_IMPULSES)
-    {
-        static const std::vector<LiquidWakeMoverBounds> kEmptyMovers;
-        const std::vector<LiquidWakeMoverBounds> &movers =
-            inputs.pMovers != nullptr ? *inputs.pMovers : kEmptyMovers;
-        GenerateAutomaticLiquidWakeImpulses(
-            pBuild->pools, pBuild->sceneUp, inputs.cameraPos, inputs.hasCameraPos,
-            movers, inputs.dt, cameraState, mergedImpulsesScratch, MAX_CPU_IMPULSES);
-    }
-
     outImpulses.clear();
-    outImpulses.reserve(mergedImpulsesScratch.size());
-    for (const QrLiquidWaveImpulseInfo &src : mergedImpulsesScratch)
+    outImpulses.reserve(srcList.size());
+    for (const QrLiquidWaveImpulseInfo &src : srcList)
     {
-        ShLiquidWaveImpulse dst = {};
+        RhiLiquidWavePass::ShLiquidWaveImpulse dst = {};
         dst.posAndRadius[0] = src.position.data[0];
         dst.posAndRadius[1] = src.position.data[1];
         dst.posAndRadius[2] = src.position.data[2];
@@ -613,6 +871,128 @@ void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
         dst.mediumFlagsAndPad[1] = src.flags;
         outImpulses.push_back(dst);
     }
+}
+
+static void EnqueueHostAutoSplashes(std::mutex &mutex,
+                                    const std::vector<LiquidAutoSplashEvent> &events,
+                                    std::vector<LiquidAutoSplashEvent> &hostQueue,
+                                    size_t maxHostSplashes)
+{
+    if (events.empty())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const LiquidAutoSplashEvent &ev : events)
+    {
+        if (hostQueue.size() >= maxHostSplashes)
+        {
+            hostQueue.erase(hostQueue.begin());
+        }
+        hostQueue.push_back(ev);
+    }
+}
+
+static void SortAutoSplashesBySize(std::vector<LiquidAutoSplashEvent> &splashes)
+{
+    std::stable_sort(splashes.begin(), splashes.end(),
+                     [](const LiquidAutoSplashEvent &a, const LiquidAutoSplashEvent &b)
+                     {
+                         return a.sizeScale > b.sizeScale;
+                     });
+}
+
+static void RunAutoWakeGeneration(const RhiLiquidWavePass::UpdateInputs &inputs,
+                                  const LiquidWaveBuildResult *pBuild,
+                                  LiquidWakeCameraState &cameraState,
+                                  std::vector<QrLiquidWaveImpulseInfo> &mergedImpulses,
+                                  std::vector<LiquidAutoSplashEvent> &rawAutoSplashes)
+{
+    if (pBuild == nullptr || pBuild->pools.empty() ||
+        mergedImpulses.size() >= RhiLiquidWavePass::MAX_CPU_IMPULSES)
+    {
+        return;
+    }
+    static const std::vector<LiquidWakeMoverBounds> kEmptyMovers;
+    const std::vector<LiquidWakeMoverBounds> &movers =
+        inputs.pMovers != nullptr ? *inputs.pMovers : kEmptyMovers;
+    const LiquidWakeGenerateInput wakeIn = {
+        &pBuild->pools, pBuild->sceneUp, inputs.cameraPos, inputs.hasCameraPos, &movers, inputs.dt,
+    };
+    LiquidWakeGenerateOutput wakeOut = {};
+    wakeOut.cameraState = &cameraState;
+    wakeOut.impulses = &mergedImpulses;
+    wakeOut.autoSplashes = &rawAutoSplashes;
+    wakeOut.maxImpulses = RhiLiquidWavePass::MAX_CPU_IMPULSES;
+    wakeOut.maxAutoSplashes = 32u;
+    GenerateAutomaticLiquidWake(wakeIn, wakeOut);
+}
+
+static float ComputeHostSplashSizeScale(const QrLiquidWaveImpulseInfo &imp)
+{
+    return (imp.medium == QR_PARTICLE_MEDIUM_LAVA)
+        ? (imp.radius / 0.65f)
+        : (imp.radius / 0.36f);
+}
+
+void RhiLiquidWavePass::BuildGpuImpulseList(const UpdateInputs &inputs,
+                                            const LiquidWaveBuildResult *pBuild,
+                                            std::vector<ShLiquidWaveImpulse> &outImpulses)
+{
+    mergedImpulsesScratch.clear();
+    rawAutoSplashesScratch.clear();
+    pendingAutoSplashEvents.clear();
+
+    if (inputs.simTime < lastSplashSimTime - 0.1f)
+    {
+        ResetSplashDedupState();
+    }
+    lastSplashSimTime = inputs.simTime;
+
+    const uint32_t explicitCount = inputs.pCpuImpulses != nullptr
+        ? std::min(inputs.cpuImpulseCount, MAX_CPU_IMPULSES)
+        : 0u;
+    for (uint32_t i = 0u; i < explicitCount; i++)
+    {
+        QrLiquidWaveImpulseInfo imp = inputs.pCpuImpulses[i];
+        if (imp.medium == QR_PARTICLE_MEDIUM_AIR)
+        {
+            const QrParticleMediumKind resolved = ResolveImpulseMedium(imp, pBuild);
+            if (resolved != QR_PARTICLE_MEDIUM_AIR)
+            {
+                imp.medium = resolved;
+            }
+        }
+        if ((imp.flags & QR_LIQUID_WAVE_IMPULSE_RING_BIT) != 0u)
+        {
+            RecordRecentSplashSpot(
+                imp.position.data, inputs.simTime, true, ComputeHostSplashSizeScale(imp));
+        }
+        mergedImpulsesScratch.push_back(imp);
+    }
+
+    RunAutoWakeGeneration(inputs, pBuild, cameraState, mergedImpulsesScratch, rawAutoSplashesScratch);
+
+    SortAutoSplashesBySize(rawAutoSplashesScratch);
+
+    for (const LiquidAutoSplashEvent &ev : rawAutoSplashesScratch)
+    {
+        if (pendingAutoSplashEvents.size() >= MAX_AUTO_SPLASHES_PER_FRAME)
+        {
+            break;
+        }
+        if (ShouldSuppressAutoSplash(ev, inputs.simTime))
+        {
+            continue;
+        }
+        pendingAutoSplashEvents.push_back(ev);
+        RecordRecentSplashSpot(ev.position, inputs.simTime, false, ev.sizeScale);
+    }
+
+    EnqueueHostAutoSplashes(
+        hostSplashMutex, pendingAutoSplashEvents, pendingHostAutoSplashes, MAX_HOST_AUTO_SPLASHES);
+
+    PackGpuWaveImpulses(mergedImpulsesScratch, outImpulses);
 }
 
 void RhiLiquidWavePass::DispatchWaveSimulation(nvrhi::ICommandList *pCommandList,
@@ -696,30 +1076,59 @@ void RhiLiquidWavePass::DispatchVertexDisplacement(nvrhi::ICommandList *pCommand
     pCommandList->dispatch((uploadedRestVertexCount + 63u) / 64u, 1u, 1u);
 }
 
-void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs)
+bool RhiLiquidWavePass::EnsureReadyForUpdate(nvrhi::ICommandList *pCommandList,
+                                             const UpdateInputs &inputs)
 {
-    if (!created || pCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (fullResourcesAllocated)
     {
-        return;
+        return true;
     }
+    const bool hasPools = (inputs.pWaveBuild != nullptr && !inputs.pWaveBuild->pools.empty());
+    if (!hasPools)
+    {
+        if (placeholderNeedGpuInit)
+        {
+            RecordPlaceholderInit(pCommandList);
+        }
+        updatedLastFrame = false;
+        return false;
+    }
+    if (!EnsureFullResourcesAllocated())
+    {
+        updatedLastFrame = false;
+        return false;
+    }
+    return true;
+}
 
-    const uint32_t slot = inputs.frameIndex;
-    if (needGpuInit || pendingClear)
-    {
-        RecordClearState(pCommandList);
-    }
-    if (!UploadStaticMeshDataIfChanged(pCommandList, inputs.staticGeneration, inputs.pWaveBuild))
-    {
-        return;
-    }
-
+bool RhiLiquidWavePass::PrepareWaveImpulsesForUpdate(nvrhi::ICommandList *pCommandList,
+                                                     const UpdateInputs &inputs,
+                                                     bool clearedOrRebuilt,
+                                                     uint32_t &outCpuImpulseCount)
+{
     BuildGpuImpulseList(inputs, inputs.pWaveBuild, gpuImpulsesScratch);
+    outCpuImpulseCount = static_cast<uint32_t>(gpuImpulsesScratch.size());
+    if (clearedOrRebuilt || outCpuImpulseCount > 0u || inputs.hasActiveGpuParticleImpulses)
+    {
+        activeWaveFramesRemaining = kActiveWaveFramesOnImpulse;
+    }
+    if (activeWaveFramesRemaining == 0u)
+    {
+        updatedLastFrame = false;
+        return false;
+    }
     if (!gpuImpulsesScratch.empty())
     {
-        rhi::writeBuffer(pCommandList, cpuImpulseBuffers[slot],
+        rhi::writeBuffer(pCommandList, cpuImpulseBuffers[inputs.frameIndex],
                          gpuImpulsesScratch.data(), gpuImpulsesScratch.size() * sizeof(ShLiquidWaveImpulse));
     }
+    return true;
+}
 
+RhiLiquidWavePass::AllocSimParams RhiLiquidWavePass::BuildWaveAllocSimParams(
+    const UpdateInputs &inputs,
+    uint32_t cpuImpulseCount)
+{
     const float *upSrc = (inputs.pWaveBuild != nullptr) ? inputs.pWaveBuild->sceneUp : inputs.sceneUp;
     float up[3] = {};
     NormalizeWaveUp(upSrc, up);
@@ -728,7 +1137,6 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
     float axisY[3] = {};
     BuildLiquidWaveBasis(up, axisX, axisY);
 
-    const uint32_t cpuImpulseCount = static_cast<uint32_t>(gpuImpulsesScratch.size());
     if (inputs.dt > 0.0f || cpuImpulseCount > 0u || simStepSeq == 0u)
     {
         simStepSeq++;
@@ -750,7 +1158,15 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
     std::memcpy(&ap.axisYAndCpuCount[3], &cpuImpulseCount, sizeof(uint32_t));
     ap.stepAndLimits[0] = simStepSeq;
     ap.stepAndLimits[1] = MAX_GPU_IMPULSES;
+    return ap;
+}
 
+void RhiLiquidWavePass::DispatchWaveStep(nvrhi::ICommandList *pCommandList,
+                                         const UpdateInputs &inputs,
+                                         uint32_t cpuImpulseCount)
+{
+    const uint32_t slot = inputs.frameIndex;
+    const AllocSimParams ap = BuildWaveAllocSimParams(inputs, cpuImpulseCount);
     rhi::writeBuffer(pCommandList, allocParamsBuffers[slot], &ap, sizeof(ap));
     rhi::writeBuffer(pCommandList, simParamsBuffers[slot], &ap, sizeof(ap));
 
@@ -758,6 +1174,46 @@ void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateIn
         HasActiveWaveWork(inputs.pWaveBuild, uploadedRestVertexCount, cpuImpulseCount);
     DispatchWaveSimulation(pCommandList, slot, hasPoolsOrImpulses);
     DispatchVertexDisplacement(pCommandList, slot, inputs, ap);
+    updatedLastFrame = hasPoolsOrImpulses || (uploadedRestVertexCount > 0u && inputs.pStaticVertexDataBuffer != nullptr);
+    if (inputs.dt > 0.0f && cpuImpulseCount == 0u && !inputs.hasActiveGpuParticleImpulses &&
+        activeWaveFramesRemaining > 0u)
+    {
+        activeWaveFramesRemaining--;
+    }
+}
+
+void RhiLiquidWavePass::Update(nvrhi::ICommandList *pCommandList, const UpdateInputs &inputs)
+{
+    if (!created || pCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    if (!EnsureReadyForUpdate(pCommandList, inputs))
+    {
+        return;
+    }
+
+    const bool needClear = needGpuInit || pendingClear;
+    const bool clearedOrRebuilt = needClear ||
+                                  (inputs.staticGeneration != lastUploadedStaticGeneration);
+    if (needClear)
+    {
+        RecordClearState(pCommandList);
+    }
+    if (!UploadStaticMeshDataIfChanged(pCommandList, inputs.staticGeneration, inputs.pWaveBuild))
+    {
+        updatedLastFrame = false;
+        return;
+    }
+
+    uint32_t cpuImpulseCount = 0u;
+    if (!PrepareWaveImpulsesForUpdate(pCommandList, inputs, clearedOrRebuilt, cpuImpulseCount))
+    {
+        return;
+    }
+
+    DispatchWaveStep(pCommandList, inputs, cpuImpulseCount);
 }
 
 void RhiLiquidWavePass::ReleaseTargets()
@@ -819,11 +1275,16 @@ void RhiLiquidWavePass::ReleaseTargets()
 
     uploadedRestVertexCount = 0u;
     lastUploadedStaticGeneration = 0u;
+    activeWaveFramesRemaining = 0u;
+    updatedLastFrame = false;
+    fullResourcesAllocated = false;
+    placeholderNeedGpuInit = true;
     needGpuInit = true;
     pendingClear = false;
     pingPongIndex = 0u;
     simStepSeq = 0u;
     cameraState = {};
+    ResetSplashDedupState();
     created = false;
 }
 

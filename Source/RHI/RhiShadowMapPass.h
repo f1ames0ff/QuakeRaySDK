@@ -75,8 +75,11 @@ public:
         const float *aabbMin = nullptr;
         const float *aabbMax = nullptr;
         std::span<const DrawBatch> staticBatches = {};
+        std::span<const DrawBatch> instancedBatches = {};
         std::span<const DrawBatch> dynamicBatches = {};
         GeometryBuffers geometryBuffers = {};
+        bool useStaticCache = false;
+        uint64_t staticGeneration = 0u;
     };
 
     RhiShadowMapPass();
@@ -109,6 +112,7 @@ public:
     const float *GetViewProjection() const { return lastViewProjection.data(); }
     float GetDepthScale() const { return lastDepthScale; }
     bool IsReadyForParallel() const { return created && renderedOnce; }
+    uint64_t GetStaticCacheBuildCount() const { return staticCacheBuildCount; }
 
     static void ComputeShadowViewProjection(const float sunDirection[3],
                                             const float aabbMin[3],
@@ -125,6 +129,7 @@ private:
     void UpdateDrawLists(const VertexCollector *pStaticCollector,
                          const VertexCollector *pDynamicCollector,
                          const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws);
+    void UpdateDrawListsFromBatches(const BatchRenderInputs &inputs);
 
     bool ValidateGeometryBuffers(std::span<const DrawBatch> staticBatches,
                                  std::span<const DrawBatch> dynamicBatches,
@@ -170,12 +175,13 @@ private:
     nvrhi::IBuffer *cachedStaticIndices = nullptr;
     bool staticDepthValid = false;
     bool depthMatchesStaticOnly = false;
+    bool cachedFromBatches = false;
+    uint64_t staticCacheBuildCount = 0u;
 
     std::vector<VertexCollector::GeometryDrawInfo> scratchDrawInfos;
     std::vector<DrawBatch> nonMovableDraws;
     std::vector<DrawBatch> movableStaticDraws;
     std::vector<DrawBatch> instancedDraws;
-    std::vector<DrawBatch> cachedInstancedDraws;
     std::vector<DrawBatch> dynamicDraws;
 
     bool warnedMissingGeometryBuffers = false;

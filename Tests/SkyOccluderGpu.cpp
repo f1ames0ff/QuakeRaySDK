@@ -430,7 +430,7 @@ public:
         info.originalAlbedoAlphaTextureIsSRGB = QR_TRUE;
         info.overridenAlbedoAlphaTextureIsSRGB = QR_TRUE;
 
-        const nvrhi::Feature requiredFeature = nvrhi::Feature::RayTracingPipeline;
+        const nvrhi::Feature requiredFeature = nvrhi::Feature::RayQuery;
         const char *requiredInstExt = VK_KHR_SURFACE_EXTENSION_NAME;
         const char *requiredDevExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         qray::QrayGpuRequirements reqs = {};

@@ -232,6 +232,7 @@ QrGpuParticleRenderMode ParseRenderModeName(std::string_view val)
         { "liquid", QR_GPU_PARTICLE_RENDER_LIQUID },
         { "nail_3d", QR_GPU_PARTICLE_RENDER_NAIL_3D },
         { "glow_orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+        { "bubble", QR_GPU_PARTICLE_RENDER_BUBBLE },
     };
     val = UnquoteSv(val);
     for (const auto &entry : kModes)
@@ -457,8 +458,34 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "stain_wetness", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainWetness = ParseFloatValue(v, d.stainWetness); } },
         { "stain_heat", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainHeat = ParseFloatValue(v, d.stainHeat); } },
         { "stain_color", [](EditorParticleEmitterDef &d, std::string_view v) { ParseFloatArray(v, d.stainColor, 3); } },
+        { "preset_ref", [](EditorParticleEmitterDef &d, std::string_view v) { d.presetRef = std::string(UnquoteSv(v)); } },
+        { "event", [](EditorParticleEmitterDef &d, std::string_view v) { d.eventName = std::string(UnquoteSv(v)); } },
+        { "event_name", [](EditorParticleEmitterDef &d, std::string_view v) { d.eventName = std::string(UnquoteSv(v)); } },
+        { "target_entity", [](EditorParticleEmitterDef &d, std::string_view v) { d.targetEntity = std::string(UnquoteSv(v)); } },
+        { "target_class", [](EditorParticleEmitterDef &d, std::string_view v) { d.targetClass = std::string(UnquoteSv(v)); } },
+        { "trigger", [](EditorParticleEmitterDef &d, std::string_view v) {
+            const std::string_view u = UnquoteSv(v);
+            d.triggerMode = (u == "1" || u == "true" || u == "on_event" || u == "event") ? 1 : 0;
+        } },
+        { "trigger_mode", [](EditorParticleEmitterDef &d, std::string_view v) {
+            const std::string_view u = UnquoteSv(v);
+            d.triggerMode = (u == "1" || u == "true" || u == "on_event" || u == "event") ? 1 : 0;
+        } },
+        { "replace_global", [](EditorParticleEmitterDef &d, std::string_view v) { d.replaceGlobal = ParseBoolValue(v, d.replaceGlobal); } },
     };
     ApplyYamlBinding(kBindings, key, val, dst);
+}
+
+void ApplyEffectBindingField(std::string_view key, std::string_view val, EditorEffectBindingDef &dst)
+{
+    if (key == "event") dst.event = std::string(UnquoteSv(val));
+    else if (key == "asset") dst.asset = std::string(UnquoteSv(val));
+    else if (key == "target_entity") dst.targetEntity = std::string(UnquoteSv(val));
+    else if (key == "target_class") dst.targetClass = std::string(UnquoteSv(val));
+    else if (key == "preset") dst.preset = std::string(UnquoteSv(val));
+    else if (key == "scale") dst.scale = ParseFloatValue(val, dst.scale);
+    else if (key == "offset") ParseFloatArray(val, dst.offset, 3);
+    else if (key == "replace_global") dst.replaceGlobal = ParseBoolValue(val, dst.replaceGlobal);
 }
 
 void ApplyVectorFieldKey(std::string_view key, std::string_view val, EditorVectorFieldDef &dst)
@@ -795,6 +822,16 @@ constexpr PresetTemplate kPresetTemplates[] = {
         { { 48.0f, 48.0f, 24.0f }, 4.0f, false, false, false, false, true },
         { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
+    {
+        EditorParticlePreset::UnderwaterBubbles, QR_GPU_PARTICLE_RENDER_BUBBLE,
+        28.0f, 10.0f, 14u, 10.0f, 28.0f, 0.7f, 1.5f, 1.15f, 0.0f, 1.5f, 3.2f,
+        -0.16f, 1.6f, 0.0f, 0.2f,
+        { 0.85f, 0.94f, 1.0f, 0.85f }, { 0.85f, 0.94f, 1.0f, 0.50f },
+        0.0f, 0.0f, true, false, true, false, false,
+        { true, false, true, false, true, 0.85f, 1.2f, 0.0f, 0.0f, 0.50f, 0.90f },
+        { { 0.0f, 0.0f, 0.0f }, 3.5f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
+    },
 };
 
 void AppendEmitterMediumYaml(std::string &out, const EditorParticleEmitterDef &e)
@@ -835,6 +872,34 @@ void AppendEmitterFlagsYaml(std::string &out, const EditorParticleEmitterDef &e)
         {
             out += entry.line;
         }
+    }
+}
+
+void AppendEmitterEventBindingYaml(std::string &out, const EditorParticleEmitterDef &e)
+{
+    if (!e.presetRef.empty())
+    {
+        out += "      preset_ref: \"" + e.presetRef + "\"\n";
+    }
+    if (!e.eventName.empty())
+    {
+        out += "      event: \"" + e.eventName + "\"\n";
+    }
+    if (!e.targetEntity.empty())
+    {
+        out += "      target_entity: \"" + e.targetEntity + "\"\n";
+    }
+    if (!e.targetClass.empty())
+    {
+        out += "      target_class: \"" + e.targetClass + "\"\n";
+    }
+    if (e.triggerMode != 0)
+    {
+        out += "      trigger: on_event\n";
+    }
+    if (e.replaceGlobal)
+    {
+        out += "      replace_global: 1\n";
     }
 }
 
@@ -896,6 +961,7 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
         out += "      stain_heat: " + FormatFloatCompact(e.stainHeat) + "\n";
         out += "      stain_color: " + FormatVec(e.stainColor, 3) + "\n";
     }
+    AppendEmitterEventBindingYaml(out, e);
 }
 
 void AppendVectorFieldYaml(std::string &out, const EditorVectorFieldDef &f)
@@ -1137,6 +1203,7 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
         "WeatherRain",
         "WaterDrip",
         "VolumetricSmoke",
+        "UnderwaterBubbles",
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
@@ -1154,7 +1221,7 @@ const char *EditorSurfaceStainKindLabel(QrSurfaceStainKind kind)
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
 {
     static constexpr const char *kLabels[] = {
-        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d", "glow_orb"
+        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d", "glow_orb", "bubble"
     };
     const uint32_t idx = uint32_t(mode);
     return idx < std::size(kLabels) ? kLabels[idx] : "spark";
@@ -1839,4 +1906,346 @@ void MergeEditorLevelParticlesYaml(std::string &ioYamlText, const std::string &l
     {
         ioYamlText = std::move(merged);
     }
+}
+
+namespace
+{
+
+std::string FormatBindingString(const std::string &v)
+{
+    return "\"" + v + "\"";
+}
+
+void AppendEffectBindingYaml(std::string &out, const EditorEffectBindingDef &b,
+                             const std::string &itemIndent, const std::string &fieldIndent)
+{
+    out += itemIndent + "- event: " + FormatBindingString(b.event) + "\n";
+    out += fieldIndent + "asset: " + FormatBindingString(b.asset) + "\n";
+    out += fieldIndent + "target_entity: " + FormatBindingString(b.targetEntity) + "\n";
+    out += fieldIndent + "target_class: " + FormatBindingString(b.targetClass) + "\n";
+    out += fieldIndent + "preset: " + FormatBindingString(b.preset) + "\n";
+    out += fieldIndent + "scale: " + FormatFloatCompact(b.scale) + "\n";
+    out += fieldIndent + "offset: " + FormatVec(b.offset, 3) + "\n";
+    out += fieldIndent + "replace_global: " + (b.replaceGlobal ? "1" : "0") + "\n";
+}
+
+std::string RenderLevelEffectBindingsYaml(const std::vector<EditorEffectBindingDef> &bindings)
+{
+    std::string out;
+    if (bindings.empty())
+    {
+        return out;
+    }
+    out += "  effect_bindings:\n";
+    for (const EditorEffectBindingDef &b : bindings)
+    {
+        AppendEffectBindingYaml(out, b, "    ", "      ");
+    }
+    return out;
+}
+
+bool IsSubBlockHeader(std::string_view line, const char *name)
+{
+    const std::string_view clean = StripLineEnd(line);
+    if (!IsMeaningfulYamlLine(clean) || LeadingSpaces(clean) > 2)
+    {
+        return false;
+    }
+    std::string_view k, v;
+    if (!SplitKeyVal(TrimSv(clean), k, v))
+    {
+        return false;
+    }
+    return UnquoteSv(k) == name;
+}
+
+void ParseBindingsRange(const std::vector<std::string_view> &lines, size_t head, size_t end,
+                        std::vector<EditorEffectBindingDef> &outBindings)
+{
+    bool inBindings = false;
+    for (size_t i = head; i < end; ++i)
+    {
+        const std::string_view clean = StripLineEnd(lines[i]);
+        if (!IsMeaningfulYamlLine(clean))
+        {
+            continue;
+        }
+        const size_t indent = LeadingSpaces(clean);
+        const std::string_view trimmed = TrimSv(clean);
+        if (IsSubBlockHeader(clean, "effect_bindings"))
+        {
+            inBindings = true;
+            continue;
+        }
+        if (inBindings && indent <= 2)
+        {
+            inBindings = false;
+            continue;
+        }
+        if (!inBindings)
+        {
+            continue;
+        }
+        if (indent == 4 && !trimmed.empty() && trimmed[0] == '-')
+        {
+            outBindings.emplace_back();
+        }
+        if (outBindings.empty())
+        {
+            continue;
+        }
+        std::string_view logical = trimmed;
+        if (!logical.empty() && logical[0] == '-')
+        {
+            logical = TrimSv(logical.substr(1));
+        }
+        std::string_view k, v;
+        if (SplitKeyVal(logical, k, v))
+        {
+            ApplyEffectBindingField(k, v, outBindings.back());
+        }
+    }
+}
+
+} // namespace
+
+std::string RenderEditorLevelEffectBindingsYaml(const std::vector<EditorEffectBindingDef> &bindings)
+{
+    return RenderLevelEffectBindingsYaml(bindings);
+}
+
+void ReadEditorLevelEffectBindingsYaml(std::string_view yamlText, const std::string &levelKey,
+                                       std::vector<EditorEffectBindingDef> &outBindings)
+{
+    outBindings.clear();
+    const std::vector<std::string_view> lines = SplitLinesKeepEnd(yamlText);
+    size_t head = 0, end = 0;
+    if (!FindLevelSectionRange(lines, levelKey, head, end))
+    {
+        return;
+    }
+    ParseBindingsRange(lines, head, end, outBindings);
+}
+
+bool SkipEffectBindingsBlock(const std::string_view line, bool &skipping)
+{
+    const std::string_view clean = StripLineEnd(line);
+    if (IsMeaningfulYamlLine(clean) && LeadingSpaces(clean) <= 2)
+    {
+        if (IsSubBlockHeader(clean, "effect_bindings"))
+        {
+            skipping = true;
+            return true;
+        }
+        skipping = false;
+    }
+    return skipping;
+}
+
+void MergeEditorLevelEffectBindingsYaml(std::string &ioYamlText, const std::string &levelKey,
+                                        const std::vector<EditorEffectBindingDef> &bindings)
+{
+    const std::string rendered = RenderLevelEffectBindingsYaml(bindings);
+    const std::vector<std::string_view> lines = SplitLinesKeepEnd(ioYamlText);
+    size_t head = 0, end = 0;
+    if (!FindLevelSectionRange(lines, levelKey, head, end))
+    {
+        if (rendered.empty())
+        {
+            return;
+        }
+        if (!ioYamlText.empty() && ioYamlText.back() != '\n')
+        {
+            ioYamlText += '\n';
+        }
+        ioYamlText += levelKey + ":\n" + rendered;
+        return;
+    }
+
+    std::string merged;
+    for (size_t i = 0; i < head; ++i)
+    {
+        merged.append(lines[i]);
+    }
+    bool skipping = false;
+    for (size_t i = head; i < end; ++i)
+    {
+        if (!SkipEffectBindingsBlock(lines[i], skipping))
+        {
+            merged.append(lines[i]);
+        }
+    }
+    if (!rendered.empty())
+    {
+        if (!merged.empty() && merged.back() != '\n')
+        {
+            merged += '\n';
+        }
+        merged += rendered;
+    }
+    for (size_t i = end; i < lines.size(); ++i)
+    {
+        merged.append(lines[i]);
+    }
+    ioYamlText = std::move(merged);
+}
+
+int ParseGlobalEffectsHeaderSection(std::string_view trimmed)
+{
+    std::string_view k, v;
+    if (!SplitKeyVal(trimmed, k, v))
+    {
+        return -1;
+    }
+    const std::string_view key = UnquoteSv(k);
+    if (key == "effect_presets")
+    {
+        return 1;
+    }
+    if (key == "event_bindings")
+    {
+        return 2;
+    }
+    return 0;
+}
+
+void ParseGlobalPresetLine(std::string_view trimmed, size_t indent,
+                           std::vector<EditorEffectPresetDef> &outPresets,
+                           bool &inPresetEmitter)
+{
+    if (indent == 2 && trimmed[0] == '-')
+    {
+        outPresets.emplace_back();
+        inPresetEmitter = false;
+        std::string_view k, v;
+        if (SplitKeyVal(TrimSv(trimmed.substr(1)), k, v) && UnquoteSv(k) == "name")
+        {
+            outPresets.back().name = std::string(UnquoteSv(v));
+        }
+        return;
+    }
+    if (outPresets.empty())
+    {
+        return;
+    }
+    EditorEffectPresetDef &preset = outPresets.back();
+    std::string_view k, v;
+    if (!SplitKeyVal(trimmed, k, v))
+    {
+        return;
+    }
+    if (indent == 4)
+    {
+        const std::string_view key = UnquoteSv(k);
+        if (key == "name")
+        {
+            preset.name = std::string(UnquoteSv(v));
+            inPresetEmitter = false;
+        }
+        else if (key == "enabled")
+        {
+            preset.enabled = ParseBoolValue(v, preset.enabled);
+            inPresetEmitter = false;
+        }
+        else if (key == "emitter")
+        {
+            inPresetEmitter = true;
+        }
+    }
+    else if (inPresetEmitter && indent >= 6)
+    {
+        ApplyEmitterField(k, v, preset.emitter);
+    }
+}
+
+void ParseGlobalBindingLine(std::string_view trimmed, size_t indent,
+                            std::vector<EditorEffectBindingDef> &outBindings)
+{
+    if (indent == 2 && trimmed[0] == '-')
+    {
+        outBindings.emplace_back();
+    }
+    if (outBindings.empty())
+    {
+        return;
+    }
+    std::string_view logical = trimmed;
+    if (!logical.empty() && logical[0] == '-')
+    {
+        logical = TrimSv(logical.substr(1));
+    }
+    std::string_view k, v;
+    if (SplitKeyVal(logical, k, v))
+    {
+        ApplyEffectBindingField(k, v, outBindings.back());
+    }
+}
+
+void ReadEditorGlobalEffectsYaml(std::string_view yamlText,
+                                 std::vector<EditorEffectPresetDef> &outPresets,
+                                 std::vector<EditorEffectBindingDef> &outBindings)
+{
+    outPresets.clear();
+    outBindings.clear();
+    const std::vector<std::string_view> lines = SplitLinesKeepEnd(yamlText);
+    int section = 0; // 1 = effect_presets, 2 = event_bindings
+    bool inPresetEmitter = false;
+    for (std::string_view rawLine : lines)
+    {
+        const std::string_view clean = StripLineEnd(rawLine);
+        if (!IsMeaningfulYamlLine(clean))
+        {
+            continue;
+        }
+        const size_t indent = LeadingSpaces(clean);
+        const std::string_view trimmed = TrimSv(clean);
+        if (indent == 0)
+        {
+            const int next = ParseGlobalEffectsHeaderSection(trimmed);
+            if (next >= 0)
+            {
+                section = next;
+                inPresetEmitter = false;
+            }
+            continue;
+        }
+        if (section == 1)
+        {
+            ParseGlobalPresetLine(trimmed, indent, outPresets, inPresetEmitter);
+        }
+        else if (section == 2)
+        {
+            ParseGlobalBindingLine(trimmed, indent, outBindings);
+        }
+    }
+}
+
+std::string RenderEditorGlobalEffectsYaml(const std::vector<EditorEffectPresetDef> &presets,
+                                          const std::vector<EditorEffectBindingDef> &bindings)
+{
+    std::string out = "effect_presets:\n";
+    for (const EditorEffectPresetDef &preset : presets)
+    {
+        out += "  - name: " + FormatBindingString(preset.name) + "\n";
+        out += std::string("    enabled: ") + (preset.enabled ? "1" : "0") + "\n";
+        out += "    emitter:\n";
+        out += "      name: \"" + preset.emitter.name + "\"\n";
+        std::string emitterText;
+        AppendEmitterYaml(emitterText, preset.emitter);
+        const std::vector<std::string_view> lines = SplitLinesKeepEnd(emitterText);
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            if (i == 0)
+            {
+                continue; // skip the "    - name" item line; preset name owns the entry
+            }
+            out.append(lines[i]);
+        }
+    }
+    out += "event_bindings:\n";
+    for (const EditorEffectBindingDef &b : bindings)
+    {
+        AppendEffectBindingYaml(out, b, "  ", "    ");
+    }
+    return out;
 }

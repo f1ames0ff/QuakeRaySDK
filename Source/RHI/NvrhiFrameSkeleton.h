@@ -34,7 +34,9 @@
 #include "../Common.h"
 #include "../CpuFrameProfiler.h"
 #include "../ISwapchainDependency.h"
+#include "../LightManager.h"
 #include "../RasterizedDataCollector.h"
+#include "../UnderwaterBubbles.h"
 #include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiCommandRecorder.h"
@@ -45,6 +47,8 @@
 #include "RhiRtPrimaryPass.h"
 #include "RhiShadowMapPass.h"
 #include "RhiSubpassTimers.h"
+#include "RhiWaterCausticsPass.h"
+#include "RhiWaterMurkPass.h"
 
 namespace qray
 {
@@ -68,6 +72,8 @@ class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiIdTech8GiPass;
+class RhiWaterCausticsPass;
+class RhiWaterMurkPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -78,6 +84,7 @@ class Swapchain;
 class Tonemapping;
 class VertexCollector;
 struct DistortionPrimitive;
+struct ShTracedDecal;
 struct ShGlobalUniform;
 
 namespace rhi
@@ -204,6 +211,7 @@ public:
         uint32_t volumetricSmokePuffCount = 0;
         bool volumetricSmokeEnabled = true;
         bool volumetricSmokeCompacted = false;
+        bool hostVolumetricSmokeEnabled = true;
 
         struct GpuParticles
         {
@@ -224,6 +232,9 @@ public:
             const QrSurfaceStainInfo *pCpuStains = nullptr;
             uint32_t cpuStainCount = 0u;
             float dt = 0.0f;
+            uint64_t mediumVolumesVersion = 0u;
+            const ShTracedDecal *pTracedDecals = nullptr;
+            uint32_t tracedDecalCount = 0u;
         } surfaceStains;
 
         struct LiquidWaves
@@ -236,6 +247,8 @@ public:
             float dt = 0.0f;
             float simTime = 0.0f;
         } liquidWaves;
+
+        WaterCausticsSettings waterCaustics;
 
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
@@ -267,18 +280,7 @@ public:
         // takes it from the shadow pass's render of the same frame. Everything runs only under
         // 'hasAabb' (the legacy guard); with 'enabled' false the skeleton still records the clear
         // path so image 64 is never stale.
-        struct GodRaysLightShaft
-        {
-            float position[4] = {};
-            float direction[4] = {};
-            float color[4] = {};
-            float cone[4] = {};
-            float tangentU[4] = {};
-            float tangentV[4] = {};
-            float surface[4] = {};
-            float emission[4] = {};
-            float source[4] = {};
-        };
+        using GodRaysLightShaft = LightManager::LightShaft;
 
         struct GodRays
         {
@@ -294,6 +296,7 @@ public:
             float lightShaftEmissive[3] = {};
             float lightShaftHistoryWeight = 0.85f;
             bool lightShaftTemporal = true;
+            float murkSoftness = 1.0f;
             bool lightShaftSun = false;
             bool levelFogActive = false;
             float levelFogDensity = 0.0f;
@@ -303,7 +306,7 @@ public:
             uint32_t lightShaftSteps = 8;
             uint32_t lightShaftSamples = 1;
             uint32_t lightShaftCount = 0;
-            GodRaysLightShaft lightShafts[64] = {};
+            const GodRaysLightShaft *lightShafts = nullptr;
             float aabbMin[3] = {};
             float aabbMax[3] = {};
             float shadowLightDirection[3] = {};     // the shadow map's from-sun light direction
@@ -387,14 +390,14 @@ public:
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
         float exposureBias = QR_DEFAULT_EXPOSURE_BIAS;
         float tonemapPower = QR_DEFAULT_TONEMAP_POWER;
-        uint32_t tonemapType = QR_TONEMAP_MODE_SDR;
+        uint32_t tonemapType = QR_DEFAULT_TONEMAP_MODE;
         QrDrawFrameTonemappingParams exposureParams = {
             -12.0f, 8.0f, QR_DEFAULT_TONEMAP_WHITE_POINT,
             QR_DEFAULT_EXPOSURE_BIAS, QR_DEFAULT_TONEMAP_POWER,
             QR_DEFAULT_TONEMAP_DESAT, QR_DEFAULT_TONEMAP_CHROMA,
             1.0f, 0.5f, QR_DEFAULT_EXPOSURE_LOW_PERCENTILE, QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE,
             QR_DEFAULT_EXPOSURE_MIN_LUMINANCE, QR_DEFAULT_EXPOSURE_MAX_LUMINANCE,
-            QR_TONEMAP_MODE_SDR
+            QR_DEFAULT_TONEMAP_MODE
         };
         bool disableEyeAdaptation = false;
         QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
@@ -530,6 +533,8 @@ public:
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
     void SetIdTech8GiPass(RhiIdTech8GiPass *pPass) { idTech8GiPass = pPass; }
+    void SetWaterCausticsPass(RhiWaterCausticsPass *pPass) { waterCausticsPass = pPass; }
+    void SetWaterMurkPass(RhiWaterMurkPass *pPass) { waterMurkPass = pPass; }
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
@@ -594,10 +599,12 @@ public:
     bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
     void FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) const;
     void FillComposePostGpuTimings(QrComposePostGpuTimings &outTimings) const;
+    void FillWaterGpuTimings(QrWaterGpuTimings &outTimings) const;
 
     void SetParallelCommandRecordingEnabled(bool enable) { commandRecorder.SetEnabled(enable); }
     bool IsParallelCommandRecordingEnabled() const { return commandRecorder.IsEnabled(); }
     uint32_t GetCommandRecorderWorkerCount() const { return commandRecorder.GetWorkerCount(); }
+    rhi::RhiCommandRecorder &GetCommandRecorder() { return commandRecorder; }
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -657,6 +664,7 @@ private:
     {
         bool froxelSunActive = false;
         bool lightShaftsActive = false;
+        bool submergedMurkActive = false;
     };
 
     bool PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
@@ -702,9 +710,17 @@ private:
                                                  RhiRtGodRaysPass::Params &godRaysParams,
                                                  bool &outFroxelsDispatched,
                                                  const GodRaysShadowOverride &shadowOverride);
+    bool ShouldRunDryTransparencyFroxels(uint32_t frameIndex,
+                                         const SkyFrameInputs &sky,
+                                         const ShGlobalUniform *pUniform) const;
     void RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
                                       uint32_t frameIndex,
+                                      const SkyFrameInputs &sky,
                                       const ShGlobalUniform *pUniform);
+    void RecordDryTransparencyFroxelsWithDepth(nvrhi::ICommandList *pCommandList,
+                                               uint32_t frameIndex,
+                                               const ShGlobalUniform *pUniform,
+                                               const DepthBoundsInput &depthBounds);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);
@@ -739,6 +755,7 @@ private:
     std::string screenshotPath;
     nvrhi::StagingTextureHandle screenshotStaging;
     bool screenshotPending = false;
+    std::vector<RasterizedDataCollector::DrawInfo> filteredWorldDrawsScratch;
     float lastHdrPaperWhiteNits = 200.0f;
 
     struct ReadbackSlot
@@ -874,11 +891,18 @@ private:
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
+    RhiWaterCausticsPass *waterCausticsPass = nullptr;
+    RhiWaterMurkPass *waterMurkPass = nullptr;
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
     RhiLiquidWavePass *liquidWavePass = nullptr;
     std::vector<LiquidWakeMoverBounds> wakeMoversScratch;
+    std::vector<LiquidAutoSplashEvent> autoSplashScratch;
+    std::vector<RhiGpuParticlePass::SpawnSubmission> combinedParticleSpawnsScratch;
+    std::vector<QrParticleBurstInfo> moverBubbleBurstsScratch;
+    UnderwaterBubbleEmitter moverBubbleEmitter;
+    float prevMoverBubbleSimTime = 0.0f;
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
@@ -892,6 +916,7 @@ private:
                                         const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void AssignPendingGpuParticlesToAccelStructs(const SkyFrameInputs &sky);
     void RecordGpuParticleAccelStructFinalization(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                                   const SkyFrameInputs &sky, bool hostWantsGlassParticles);
     void UploadUniformAndRecordPreprocess(nvrhi::ICommandList *commandList, uint32_t frameIndex,
@@ -900,6 +925,10 @@ private:
                                 const SkyFrameInputs &sky, bool tracedFrame);
     void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                   const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordWaterCaustics(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                             const SkyFrameInputs &sky, const RhiRtPrimaryPass::VertexData &passVertexData);
+    void RecordWaterMurk(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                         const SkyFrameInputs &sky, const ShGlobalUniform *pUniform, bool resetHistory);
     void RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                          const SkyFrameInputs &sky, bool tracedFrame);
     void RenderRasterSkyAndWorld(nvrhi::ICommandList *commandList, uint32_t frameIndex,
@@ -915,6 +944,20 @@ private:
     // staging buffers (the UI is rewritten every frame, and the engine's device copy is recorded on
     // the legacy command buffer, submitted after this list), wrapped once per slot and re-wrapped
     // through the frame context if a handle ever changes. The handle arrays are the wrap keys.
+    bool ValidateCoreDependencies();
+    void CopyRasterGeometryAndBindSky(nvrhi::ICommandList *commandList,
+                                      uint32_t frameIndex,
+                                      const SkyFrameInputs &sky);
+    void EnsureWorldUniformBuffer(const SkyFrameInputs &sky);
+    void RecordSetupAccelStructs(nvrhi::ICommandList *commandList,
+                                 uint32_t frameIndex,
+                                 const SkyFrameInputs &sky,
+                                 bool tracedFrame);
+    void RecordTracedPrimaryPass(nvrhi::ICommandList *commandList,
+                                 uint32_t frameIndex,
+                                 const SkyFrameInputs &sky,
+                                 const ShGlobalUniform *uniform,
+                                 const RhiRtPrimaryPass::VertexData &passVertexData);
     bool PrepareAndCopyRasterGeometry(
         nvrhi::ICommandList *commandList, uint32_t frameIndex, const SkyFrameInputs &sky);
 
@@ -1053,6 +1096,9 @@ private:
         INTERNAL_GPU_PASS_COMPOSE_OPTICAL = rhi::IDTECH8_TIMER_COMPOSE_OPTICAL,
         INTERNAL_GPU_PASS_POST_FINISH = rhi::IDTECH8_TIMER_POST_FINISH,
         INTERNAL_GPU_PASS_POST_COPY = rhi::IDTECH8_TIMER_POST_COPY,
+        INTERNAL_GPU_PASS_WATER_CAUSTICS = rhi::IDTECH8_TIMER_WATER_CAUSTICS,
+        INTERNAL_GPU_PASS_WATER_MURK = rhi::IDTECH8_TIMER_WATER_MURK,
+        INTERNAL_GPU_PASS_LIQUID_WAVES = rhi::IDTECH8_TIMER_LIQUID_WAVES,
         INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT
     };
 
@@ -1099,17 +1145,16 @@ private:
                               const ShGlobalUniform *pUniform,
                               const RhiRtPrimaryPass::VertexData &passVertexData,
                               const AsyncPrepassState &state);
-    uint64_t TryLaunchAsyncSsdoOverlap(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                       const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
-                                       const RhiRtPrimaryPass::VertexData &passVertexData);
+    void RecordDirectPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                          const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                          const RhiRtPrimaryPass::VertexData &passVertexData);
     void RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                        const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                        const RhiRtPrimaryPass::VertexData &passVertexData,
-                                       bool filterEnabled, bool allowAsyncSsdo = true);
+                                       bool filterEnabled);
     void RecordIndirectOrIdTech8GiPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                        const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
-                                       const RhiRtPrimaryPass::VertexData &passVertexData,
-                                       bool ssdoAlreadyDispatched);
+                                       const RhiRtPrimaryPass::VertexData &passVertexData);
     void PrepareComposeIdTech8Gi(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                  const ShGlobalUniform *pUniform);
     void RecordGradientReprojectIfEnabled(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
@@ -1129,6 +1174,7 @@ private:
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
     nvrhi::ITexture *GetPrimaryOccluderDepth(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetReactiveMaskForUpscale(uint32_t frameIndex) const;
     void RecordGodRaysReflectionsIfPending(nvrhi::ICommandList *pCommandList,
                                            uint32_t frameIndex,
                                            const SkyFrameInputs &sky,
@@ -1151,16 +1197,15 @@ private:
 
     struct ParallelFrameState
     {
-        std::array<nvrhi::ICommandList *, 16> pendingLists = {};
+        std::array<nvrhi::ICommandList *, 24> pendingLists = {};
         uint32_t pendingCount = 0u;
         RhiRtPrimaryPass::VertexData passVertexData = {};
         RhiShadowMapPass::GeometryBuffers shadowGeometry = {};
         const ShGlobalUniform *pUniform = nullptr;
         GodRaysShadowOverride shadowOverride = {};
-        RhiRtGodRaysPass::Params godRaysParams = {};
+        RhiRtGodRaysPass::Params godRaysParams;
         AsyncPrepassState asyncPrepass = {};
         bool useAsyncCompute = false;
-        bool wantAsyncSsdo = false;
         bool smokePuffsActive = false;
         bool filterEnabled = false;
         bool godRaysReflectionsPending = false;
@@ -1266,18 +1311,19 @@ private:
     bool RecordParallelBridgeAndPrepass(uint32_t frameIndex,
                                         const SkyFrameInputs &sky,
                                         ParallelFrameState &state);
-    bool ComputeWantAsyncSsdo(const ParallelFrameState &state) const;
-    void SubmitParallelSceneMainGraphics(nvrhi::ICommandList *commandList,
-                                         uint32_t frameIndex,
-                                         const SkyFrameInputs &sky,
-                                         ParallelFrameState &state);
     void RecordParallelSceneWaveSync(uint32_t frameIndex,
                                      const SkyFrameInputs &sky,
                                      ParallelFrameState &state);
-    void RecordParallelSceneWaveAsync(nvrhi::ICommandList *commandList,
-                                      uint32_t frameIndex,
+    void RecordParallelSceneWaveAsync(uint32_t frameIndex,
                                       const SkyFrameInputs &sky,
                                       ParallelFrameState &state);
+    bool IsWaterPassActiveForParallel(const SkyFrameInputs &sky,
+                                      const ShGlobalUniform *pUniform) const;
+    void RecordParallelPostWave2Passes(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       ParallelFrameState &state,
+                                       bool resetHistory);
     bool RecordParallelComposeAndPresent(const Swapchain *pSwapchain,
                                          nvrhi::ICommandList *commandList,
                                          uint32_t frameIndex,
@@ -1314,6 +1360,7 @@ private:
     bool lastFrameUsedAsyncCompute = false;
     float lightShaftPrevCamera[3] = {};
     bool lightShaftPrevCameraValid = false;
+    uint32_t lightShaftPrevMediaType = QR_MEDIA_TYPE_VACUUM;
     uint32_t lightShaftIdleFrames = 0;
 
     // Set after the one-time warning that there is no ALBEDO wrap to present.

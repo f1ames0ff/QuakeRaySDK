@@ -57,4 +57,9 @@ bool GetInstanceDepthNdcImage(QrInstance qrInstance,
                               uint32_t frameIndex,
                               DepthNdcImageInfo &outInfo);
 
+bool GetInstanceMotionImages(QrInstance qrInstance,
+                             uint32_t frameIndex,
+                             DepthNdcImageInfo &outMotion,
+                             DepthNdcImageInfo &outMotionDlss);
+
 } // namespace qray::gpu

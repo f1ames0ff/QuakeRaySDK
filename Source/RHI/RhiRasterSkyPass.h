@@ -197,6 +197,8 @@ public:
                 nvrhi::ITexture *pVisibleCube,
                 PrintFunction pfnPrint);
 
+    void SetVisibleCubeProvider(std::function<nvrhi::ITexture *()> provider);
+
     bool IsCreated() const { return created; }
     bool IsReadyForParallel(const RasterizedDataCollector::DrawInfo *pDraws,
                             uint32_t drawCount,
@@ -245,6 +247,8 @@ public:
 
 private:
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool ValidateAndSetVisibleCube(nvrhi::ITexture *pCube);
+    bool EnsureCubeTargetsAllocated();
 
     void ReleaseResources();
 
@@ -270,6 +274,7 @@ private:
     // The borrowed cube (RhiProceduralSkyPass::GetCubemapTexture()); not owned, referenced by every
     // framebuffer, and never released or re-wrapped by this pass.
     nvrhi::ITexture *visibleCube = nullptr;
+    std::function<nvrhi::ITexture *()> visibleCubeProvider;
 
     // The geometry the draws bind; not owned, the caller keeps them alive.
     nvrhi::BufferHandle vertexBuffer;

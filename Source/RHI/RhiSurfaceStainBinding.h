@@ -33,7 +33,9 @@ public:
                       nvrhi::IBuffer *pHashTable,
                       nvrhi::ITexture *pAlbedo,
                       nvrhi::ITexture *pSurface,
-                      nvrhi::ISampler *pSampler);
+                      nvrhi::ISampler *pSampler,
+                      nvrhi::IBuffer *pWaterWetVolumes = nullptr,
+                      nvrhi::IBuffer *pTracedDecals = nullptr);
 
     nvrhi::IBindingLayout *GetLayout() const { return layout.Get(); }
     nvrhi::IBindingSet *GetSet() const { return set.Get(); }
@@ -49,12 +51,16 @@ private:
     nvrhi::TextureHandle fallbackAlbedo;
     nvrhi::TextureHandle fallbackSurface;
     nvrhi::SamplerHandle fallbackSampler;
+    nvrhi::BufferHandle fallbackWaterWetVolumes;
+    nvrhi::BufferHandle fallbackTracedDecals;
 
     nvrhi::BufferHandle countersBuffer;
     nvrhi::BufferHandle hashTableBuffer;
     nvrhi::TextureHandle albedoTexture;
     nvrhi::TextureHandle surfaceTexture;
     nvrhi::SamplerHandle sampler;
+    nvrhi::BufferHandle waterWetVolumesBuffer;
+    nvrhi::BufferHandle tracedDecalsBuffer;
     bool fallbackInitialized = false;
 };
 

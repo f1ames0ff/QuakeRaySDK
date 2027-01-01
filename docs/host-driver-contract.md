@@ -35,8 +35,8 @@ version and the sidecar schema version.
 - static and static-movable geometry;
 - authored light intent;
 - DTAL group and member arrays;
-- world cluster topology, PVS and world-light faces;
-- persistent fog volumes.
+- optional cluster sky-visibility (`QrClusterSkyVisibilityUploadInfo`);
+- persistent fog volumes and medium volumes;
 
 `QraySceneBinding::Bind` prevalidates the complete asset before opening the
 static-geometry window. It creates materials through `qrCreateMaterial` or
@@ -76,8 +76,8 @@ order:
 5. rasterized geometry, particles and decals;
 6. portals;
 7. replacement frame lights and DTAL;
-8. cluster light sources;
-9. fog volumes;
+8. fog volumes;
+9. GPU particle bursts, emitters, vector fields and medium volumes;
 10. `qrDrawFrame`.
 
 Material-content updates target persistent material keys and call

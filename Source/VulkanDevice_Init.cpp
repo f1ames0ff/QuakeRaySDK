@@ -80,6 +80,8 @@
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
 #include "RHI/RhiIdTech8GiPass.h"
+#include "RHI/RhiWaterCausticsPass.h"
+#include "RHI/RhiWaterMurkPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
 #include "RHI/RhiRtReflRefrPass.h"
 #include "RHI/RhiShadowMapPass.h"
@@ -139,31 +141,35 @@ void InitRhiSkyPasses(const RhiSkyInitContext &initCtx,
         print("Warning: RHI: the cloud layer pass is unavailable");
     }
 
-    nvrhi::ITexture *layerTex = cloudsPass != nullptr ? cloudsPass->GetLayerTexture() : nullptr;
-    nvrhi::ISampler *layerSampler = cloudsPass != nullptr ? cloudsPass->GetLayerSampler() : nullptr;
     proceduralSkyPass = std::make_shared<RhiProceduralSkyPass>();
     if (!proceduralSkyPass->Create(initCtx.device, initCtx.frameContext, initCtx.shaderFolderPath,
-                                     layerTex, layerSampler, print))
+                                     nullptr, nullptr, print))
     {
         proceduralSkyPass.reset();
         print("Warning: RHI: the procedural sky pass is unavailable, the RT passes keep the placeholder cubemaps");
         return;
     }
 
-    if (cloudsPass != nullptr && cloudsPass->IsCreated())
-    {
-        proceduralSkyPass->SetCloudNoise(cloudsPass->GetShapeNoiseTexture(),
-                                         cloudsPass->GetDetailNoiseTexture(),
-                                         cloudsPass->GetNoiseSampler(),
-                                         cloudsPass->GetWeatherTexture());
-    }
-
     rasterSkyPass = std::make_shared<RhiRasterSkyPass>();
     if (!rasterSkyPass->Create(initCtx.device, initCtx.textureTable, initCtx.shaderFolderPath,
-                               proceduralSkyPass->GetCubemapTexture(), print))
+                               nullptr, print))
     {
         rasterSkyPass.reset();
         print("Warning: RHI: the raster sky pass is unavailable, the raster sky cube is not written");
+    }
+    else
+    {
+        std::weak_ptr<RhiProceduralSkyPass> weakProcSky = proceduralSkyPass;
+        rasterSkyPass->SetVisibleCubeProvider([weakProcSky]() -> nvrhi::ITexture * {
+            if (auto procSky = weakProcSky.lock())
+            {
+                if (procSky->EnsureGpuResourcesAllocated())
+                {
+                    return procSky->GetCubemapTexture();
+                }
+            }
+            return nullptr;
+        });
     }
 }
 
@@ -213,17 +219,19 @@ void VulkanDevice::WireSurfaceStainPassToRtPasses()
     nvrhi::ITexture *pAlbedo = rhiSurfaceStainPass->GetAlbedoTexture();
     nvrhi::ITexture *pSurface = rhiSurfaceStainPass->GetSurfaceTexture();
     nvrhi::ISampler *pSampler = rhiSurfaceStainPass->GetSampler();
+    nvrhi::IBuffer *pWaterWet = rhiSurfaceStainPass->GetWaterWetVolumesBuffer();
+    nvrhi::IBuffer *pTracedDecals = rhiSurfaceStainPass->GetTracedDecalsBuffer();
     if (rhiRtPrimaryPass != nullptr)
     {
-        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtIndirectPass != nullptr)
     {
-        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
     if (rhiRtReflRefrPass != nullptr)
     {
-        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
     }
 }
 
@@ -367,8 +375,42 @@ void VulkanDevice::InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *inf
         }
     }
 
+    if (rhiRtDirectPass != nullptr && rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
+    {
+        rhiWaterCausticsPass = std::make_shared<RhiWaterCausticsPass>();
+        RhiWaterCausticsPass::CreateDesc causticsDesc;
+        causticsDesc.device = nvrhi->GetDevice();
+        causticsDesc.frameContext = rhiFrameContext.get();
+        causticsDesc.textureTable = rhiTextureTable.get();
+        causticsDesc.primaryPass = rhiRtPrimaryPass.get();
+        causticsDesc.directPass = rhiRtDirectPass.get();
+        causticsDesc.shaderFolderPath = info->pShaderFolderPath;
+        causticsDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiWaterCausticsPass->Create(causticsDesc))
+        {
+            rhiWaterCausticsPass.reset();
+            Print("Warning: RHI: the water caustics pass is unavailable");
+        }
+
+        rhiWaterMurkPass = std::make_shared<RhiWaterMurkPass>();
+        RhiWaterMurkPass::CreateDesc murkDesc;
+        murkDesc.device = nvrhi->GetDevice();
+        murkDesc.frameContext = rhiFrameContext.get();
+        murkDesc.textureTable = rhiTextureTable.get();
+        murkDesc.primaryPass = rhiRtPrimaryPass.get();
+        murkDesc.directPass = rhiRtDirectPass.get();
+        murkDesc.shaderFolderPath = info->pShaderFolderPath;
+        murkDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiWaterMurkPass->Create(murkDesc))
+        {
+            rhiWaterMurkPass.reset();
+            Print("Warning: RHI: the water murk pass is unavailable");
+        }
+    }
+
     rhiRtComposePass = std::make_shared<RhiRtComposePass>();
     rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+    rhiRtComposePass->SetWaterCausticsPass(rhiWaterCausticsPass.get());
     if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
                                   tonemapping.get(),
                                   info->pShaderFolderPath,
@@ -431,6 +473,196 @@ void VulkanDevice::InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *i
         instance, device, physDevice->Get(), info->pAppGUID, libconfig.dlssValidation);
 }
 
+void VulkanDevice::InitRhiFrameContextAndTextureTable(const QrInstanceCreateInfo *info)
+{
+    const uint32_t maxTextureCount =
+        std::clamp(info->maxTextureCount, TEXTURE_COUNT_MIN, TEXTURE_COUNT_MAX);
+
+    rhiFrameContext = std::make_shared<rhi::RhiFrameContext>();
+
+    if (!rhiFrameContext->Create(nvrhi->GetDevice(), MAX_FRAMES_IN_FLIGHT))
+    {
+        rhiFrameContext.reset();
+        Print("Warning: RHI: failed to create the frame context, the RHI renderer is unavailable");
+        return;
+    }
+
+    rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
+    rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
+
+    if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
+    {
+        rhiTextureTable.reset();
+        Print("Warning: RHI: failed to create the texture table, the RHI renderer will not see engine textures");
+    }
+}
+
+void VulkanDevice::BindProceduralSkyResourceCallbacks()
+{
+    if (rhiProceduralSkyPass == nullptr || !rhiProceduralSkyPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    std::weak_ptr<RhiVolumetricSmokePass> weakSmoke = rhiVolumetricSmokePass;
+    rhiProceduralSkyPass->SetOnResourcesAllocated(
+        [weakSky, weakPrimary, weakIndirect, weakRefl, weakSmoke]() {
+            auto sky = weakSky.lock();
+            if (sky == nullptr)
+            {
+                return;
+            }
+            nvrhi::ITexture *cube = sky->GetCubemapTexture();
+            nvrhi::ITexture *env = sky->GetEnvironmentTexture();
+            nvrhi::ISampler *samp = sky->GetCubemapSampler();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetRenderCubemaps(cube, env, samp);
+            }
+            if (auto p = weakSmoke.lock())
+            {
+                p->SetEnvironmentCubemap(env, samp);
+            }
+        });
+}
+
+void VulkanDevice::BindSurfaceStainResourceCallbacks()
+{
+    if (rhiSurfaceStainPass == nullptr || !rhiSurfaceStainPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiSurfaceStainPass> weakStain = rhiSurfaceStainPass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    rhiSurfaceStainPass->SetOnResourcesAllocated(
+        [weakStain, weakPrimary, weakIndirect, weakRefl]() {
+            auto stain = weakStain.lock();
+            if (stain == nullptr)
+            {
+                return;
+            }
+            nvrhi::IBuffer *pCounters = stain->GetCountersBuffer();
+            nvrhi::IBuffer *pHash = stain->GetHashTableBuffer();
+            nvrhi::ITexture *pAlbedo = stain->GetAlbedoTexture();
+            nvrhi::ITexture *pSurface = stain->GetSurfaceTexture();
+            nvrhi::ISampler *pSampler = stain->GetSampler();
+            nvrhi::IBuffer *pWaterWet = stain->GetWaterWetVolumesBuffer();
+            nvrhi::IBuffer *pTracedDecals = stain->GetTracedDecalsBuffer();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler, pWaterWet, pTracedDecals);
+            }
+        });
+}
+
+void VulkanDevice::BindLiquidWaveResourceCallbacks()
+{
+    if (rhiLiquidWavePass == nullptr || !rhiLiquidWavePass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiLiquidWavePass> weakWave = rhiLiquidWavePass;
+    std::weak_ptr<RhiRtPrimaryPass> weakPrimary = rhiRtPrimaryPass;
+    std::weak_ptr<RhiRtReflRefrPass> weakRefl = rhiRtReflRefrPass;
+    rhiLiquidWavePass->SetOnResourcesAllocated(
+        [weakWave, weakPrimary, weakRefl]() {
+            auto wave = weakWave.lock();
+            if (wave == nullptr)
+            {
+                return;
+            }
+            nvrhi::IBuffer *pCounters = wave->GetCountersBuffer();
+            nvrhi::IBuffer *pHash = wave->GetHashTableBuffer();
+            nvrhi::IBuffer *pTileMeta = wave->GetTileMetaBuffer();
+            nvrhi::ITexture *pAtlas0 = wave->GetAtlasTexture(0u);
+            nvrhi::ITexture *pAtlas1 = wave->GetAtlasTexture(1u);
+            nvrhi::ISampler *pSampler = wave->GetSampler();
+            if (auto p = weakPrimary.lock())
+            {
+                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+            }
+            if (auto p = weakRefl.lock())
+            {
+                p->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+            }
+        });
+}
+
+void VulkanDevice::BindCloudsResourceCallbacks()
+{
+    if (rhiCloudsPass == nullptr || !rhiCloudsPass->IsCreated())
+    {
+        return;
+    }
+    std::weak_ptr<RhiCloudsPass> weakClouds = rhiCloudsPass;
+    std::weak_ptr<RhiProceduralSkyPass> weakSky = rhiProceduralSkyPass;
+    std::weak_ptr<RhiRtDirectPass> weakDirect = rhiRtDirectPass;
+    std::weak_ptr<RhiRtIndirectPass> weakIndirect = rhiRtIndirectPass;
+    std::weak_ptr<RhiRtGodRaysPass> weakGodRays = rhiRtGodRaysPass;
+    std::weak_ptr<RhiLightShaftVolumePass> weakLightShaft = rhiLightShaftVolumePass;
+    std::weak_ptr<RhiWaterMurkPass> weakWaterMurk = rhiWaterMurkPass;
+    rhiCloudsPass->SetOnResourcesAllocated(
+        [weakClouds, weakSky, weakDirect, weakIndirect,
+         weakGodRays, weakLightShaft, weakWaterMurk]() {
+            auto clouds = weakClouds.lock();
+            if (clouds == nullptr)
+            {
+                return;
+            }
+            if (auto sky = weakSky.lock())
+            {
+                sky->SetCloudNoise(clouds->GetShapeNoiseTexture(),
+                                   clouds->GetDetailNoiseTexture(),
+                                   clouds->GetNoiseSampler(),
+                                   clouds->GetWeatherTexture());
+                sky->SetCloudLayer(clouds->GetLayerTexture(), clouds->GetLayerSampler());
+            }
+            nvrhi::ITexture *shadowTex = clouds->GetShadowTexture();
+            nvrhi::ISampler *shadowSamp = clouds->GetShadowSampler();
+            if (auto p = weakDirect.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakIndirect.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakGodRays.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakLightShaft.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+            if (auto p = weakWaterMurk.lock())
+            {
+                p->SetCloudShadow(shadowTex, shadowSamp);
+            }
+        });
+}
+
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             const QrayGpuRequirements* pGpuRequirements )
     : instance( VK_NULL_HANDLE )
@@ -486,29 +718,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     CreateNvrhiDevice( gpuRequirements );
 
-    {
-        const uint32_t maxTextureCount =
-            std::clamp(info->maxTextureCount, TEXTURE_COUNT_MIN, TEXTURE_COUNT_MAX);
-
-        rhiFrameContext = std::make_shared<rhi::RhiFrameContext>();
-
-        if (!rhiFrameContext->Create(nvrhi->GetDevice(), MAX_FRAMES_IN_FLIGHT))
-        {
-            rhiFrameContext.reset();
-            Print("Warning: RHI: failed to create the frame context, the RHI renderer is unavailable");
-        }
-        else
-        {
-            rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
-            rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
-
-            if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
-            {
-                rhiTextureTable.reset();
-                Print("Warning: RHI: failed to create the texture table, the RHI renderer will not see engine textures");
-            }
-        }
-    }
+    InitRhiFrameContextAndTextureTable( info );
 
     memAllocator        = std::make_shared<MemoryAllocator>(instance, device, physDevice);
     memAllocator->SetSharedQueueFamilies(queues->GetIndexGraphics(), queues->GetIndexCompute());
@@ -573,9 +783,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         physDevice,
         memAllocator,
         cmdManager,
-        textureManager,
-        uniform,
-        shaderManager);
+        textureManager);
 
     tonemapping         = std::make_shared<Tonemapping>(
         device,
@@ -609,7 +817,6 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     shaderManager->Subscribe(decalManager);
     shaderManager->Subscribe(tonemapping);
-    shaderManager->Subscribe(scene->GetVertexPreprocessing());
 
     framebuffers->Subscribe(decalManager);
     framebuffers->Subscribe(amdFsr);
@@ -761,32 +968,17 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     }
                 }
 
-                if (rhiProceduralSkyPass != nullptr && rhiProceduralSkyPass->IsCreated())
-                {
-                    if (rhiRtPrimaryPass != nullptr)
-                    {
-                        rhiRtPrimaryPass->SetRenderCubemaps(rhiProceduralSkyPass->GetCubemapTexture(),
-                                                            rhiProceduralSkyPass->GetEnvironmentTexture(),
-                                                            rhiProceduralSkyPass->GetCubemapSampler());
-                    }
-                    if (rhiRtIndirectPass != nullptr)
-                    {
-                        rhiRtIndirectPass->SetRenderCubemaps(rhiProceduralSkyPass->GetCubemapTexture(),
-                                                             rhiProceduralSkyPass->GetEnvironmentTexture(),
-                                                             rhiProceduralSkyPass->GetCubemapSampler());
-                    }
-                    if (rhiRtReflRefrPass != nullptr)
-                    {
-                        rhiRtReflRefrPass->SetRenderCubemaps(rhiProceduralSkyPass->GetCubemapTexture(),
-                                                             rhiProceduralSkyPass->GetEnvironmentTexture(),
-                                                             rhiProceduralSkyPass->GetCubemapSampler());
-                    }
-                    ConnectVolumetricSmokeEnvironment();
-                }
+                BindProceduralSkyResourceCallbacks();
 
                 WireSurfaceStainPassToRtPasses();
+                BindSurfaceStainResourceCallbacks();
+
                 WireLiquidWavePassToRtPasses();
+                BindLiquidWaveResourceCallbacks();
+
                 InitIdTech8GiAndComposePasses(info);
+
+                BindCloudsResourceCallbacks();
 
                 InitOpticalAndPostPasses(info);
 
@@ -830,6 +1022,8 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
             nvrhiFrameSkeleton->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+            nvrhiFrameSkeleton->SetWaterCausticsPass(rhiWaterCausticsPass.get());
+            nvrhiFrameSkeleton->SetWaterMurkPass(rhiWaterMurkPass.get());
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
@@ -931,6 +1125,8 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiWaterMurkPass.reset();
+    rhiWaterCausticsPass.reset();
     rhiIdTech8GiPass.reset();
     rhiMotionBlurPass.reset();
     rhiDistortionPass.reset();
@@ -1348,12 +1544,6 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         vkEnumerateDeviceExtensionProperties(physDevice->Get(), nullptr, &supportedExtensionsCount, supportedDeviceExtensions.data());
     }
 
-    const bool rayQuerySupported = std::any_of(supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
-        [](const VkExtensionProperties& ext)
-        {
-            return !std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
-        });
-
     const bool presentId2ExtensionSupported = std::any_of(supportedDeviceExtensions.cbegin(), supportedDeviceExtensions.cend(),
         [](const VkExtensionProperties& ext)
         {
@@ -1415,16 +1605,11 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = {};
     rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     rayQueryFeatures.pNext = &storage16;
-    rayQueryFeatures.rayQuery = rayQuerySupported ? 1 : 0;
-
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipelineFeatures = {};
-    rtPipelineFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-    rtPipelineFeatures.pNext = rayQuerySupported ? static_cast<void *>(&rayQueryFeatures) : static_cast<void *>(&storage16);
-    rtPipelineFeatures.rayTracingPipeline = 1;
+    rayQueryFeatures.rayQuery = 1;
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures = {};
     asFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-    asFeatures.pNext = &rtPipelineFeatures;
+    asFeatures.pNext = &rayQueryFeatures;
     asFeatures.accelerationStructure = 1;
 
     VkPhysicalDeviceFeatures2 physicalDeviceFeatures2 = {};
@@ -1448,9 +1633,8 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     std::vector<const char *> deviceExtensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
-        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
         VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
         VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
@@ -1473,11 +1657,6 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         }
 
         deviceExtensions.push_back(n);
-    }
-
-    if (rayQuerySupported)
-    {
-        deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     }
 
     if (presentWait2Supported)

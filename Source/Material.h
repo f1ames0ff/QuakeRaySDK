@@ -48,6 +48,7 @@ struct MaterialTextures
 {
     // Indices to use in shaders, each index represents QrTextureData from QrTextureSet
     uint32_t                indices[TEXTURES_PER_MATERIAL_COUNT];
+    bool                    hasEmissive = false;
 };
 
 
@@ -63,6 +64,7 @@ struct AnimatedMaterial
     // Indices of static materials.
     std::vector<uint32_t>   materialIndices;
     uint32_t                currentFrame = 0;
+    bool                    anyFrameHasEmissive = false;
 };
 
 

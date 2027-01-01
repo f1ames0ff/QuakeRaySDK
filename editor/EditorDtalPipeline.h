@@ -112,6 +112,12 @@ struct EditorDtalMaterialLookup
 {
     std::function<QrMaterial(const EditorSurface &, const EditorMaterialParams &)> surfaceMaterial;
     std::function<EditorMaterialEmission(QrMaterial)> materialEmission;
+    std::function<bool(size_t surfaceIndex, size_t faceIndex)> isFaceDtalEnabled;
+    std::function<int32_t(size_t surfaceIndex, size_t faceIndex)> faceMaterialGroup;
+    std::function<EditorMaterialParams(const EditorMaterialParams &, int32_t groupIndex)>
+        resolveGroupMaterial;
+    std::function<bool(size_t surfaceIndex, size_t faceIndex)> isFaceDlightEnabled;
+    std::function<float(size_t surfaceIndex, size_t faceIndex)> faceDlightRadius;
 };
 
 struct EditorDynamicMeshDtalRequest
@@ -125,12 +131,41 @@ struct EditorDynamicMeshDtalRequest
     uint32_t cluster = QR_CLUSTER_NONE;
     int32_t *budgetRemaining = nullptr;
     uint64_t *nextUniqueId = nullptr;
+    // Optional cache key and rigid/affine 3x4 local-to-world transform. When modelTransform is
+    // provided, vertices are treated as local-space and cached merged clusters are transformed
+    // per call without re-running triangle ranking or MergeDirectionalBrushClusters.
+    uint64_t modelKey = 0;
+    uint32_t skin = 0;
+    uint32_t frame = 0;
+    const QrTransform *modelTransform = nullptr;
+};
+
+struct EditorPreparedEmissiveBatch
+{
+    std::vector<QrDtalGroupUploadInfo> groups;
+    std::vector<QrDtalMemberUpload> members;
+    std::vector<QrTexturedAreaLightUploadInfo> singletons;
+    std::vector<size_t> animatedIndices;
+    int32_t maxGroups = 0;
 };
 
 bool ClipFaceUvToGlowPolygons(const std::vector<QrFloat2D> &surfUv, const float A[3],
                                const float B[3], const float C[3],
                                const EditorMaterialEmission &emission,
                                std::vector<EditorClippedGlowPoly> &outPolys);
+
+bool EditorSurfaceHasAnimatedTcMods(const EditorScene &scene,
+                                    const EditorMaterialTable &materials, size_t surfaceIndex);
+
+void ApplyEditorSurfaceAnimatedTcModsToAreaLight(const EditorScene &scene,
+                                                 const EditorMaterialTable &materials,
+                                                 size_t surfaceIndex, float timeSeconds,
+                                                 QrTexturedAreaLightUploadInfo &info);
+
+void BuildPreparedEditorEmissiveBatch(const EditorScene &scene,
+                                      const EditorMaterialTable &materials,
+                                      const std::vector<EditorEmissiveLight> &emissiveLights,
+                                      int32_t maxGroups, EditorPreparedEmissiveBatch &out);
 
 void BuildEditorSceneEmissiveLights(const EditorScene &scene,
                                     const EditorMaterialTable &materials,

@@ -124,6 +124,28 @@ std::wstring WideFromUtf8(const char *text)
     return wide;
 }
 
+std::wstring WideFromUtf8OrEmpty(const std::string &text)
+{
+    if (text.empty())
+    {
+        return {};
+    }
+
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (length <= 1)
+    {
+        return {};
+    }
+
+    std::wstring wide(size_t(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), length);
+    if (!wide.empty() && wide.back() == L'\0')
+    {
+        wide.pop_back();
+    }
+    return wide;
+}
+
 std::string Utf8FromWide(const wchar_t *text)
 {
     if (text == nullptr || text[0] == L'\0')
@@ -159,6 +181,30 @@ struct EditorWindow::Impl
     bool quitRequested = false;
     int exitCode = 0;
     bool cursorVisible = true;
+    std::wstring pausedOverlayText;
+
+    void PaintPausedOverlay(HDC dc, const RECT &rect) const
+    {
+        HBRUSH brush = CreateSolidBrush(RGB(22, 25, 32));
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(216, 222, 233));
+        HGDIOBJ oldFont = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+
+        const int margin = 24;
+        RECT calcRect = { rect.left + margin, rect.top, std::max(rect.left + margin + 1, rect.right - margin), rect.bottom };
+        const int textHeight = DrawTextW(
+            dc, pausedOverlayText.c_str(), -1, &calcRect, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+
+        const int clientHeight = std::max<LONG>(1, rect.bottom - rect.top);
+        const int topOffset = std::max(margin, (clientHeight - textHeight) / 2);
+        RECT drawRect = { rect.left + margin, rect.top + topOffset,
+                          std::max(rect.left + margin + 1, rect.right - margin), rect.bottom };
+        DrawTextW(dc, pausedOverlayText.c_str(), -1, &drawRect, DT_CENTER | DT_WORDBREAK);
+        SelectObject(dc, oldFont);
+    }
 
     void Emit(const EditorEvent &event) const
     {
@@ -310,7 +356,14 @@ struct EditorWindow::Impl
             HDC dc = BeginPaint(hwnd, &paint);
             RECT rect = {};
             GetClientRect(hwnd, &rect);
-            FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            if (impl != nullptr && !impl->pausedOverlayText.empty())
+            {
+                impl->PaintPausedOverlay(dc, rect);
+            }
+            else
+            {
+                FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            }
             EndPaint(hwnd, &paint);
             return 0;
         }
@@ -381,6 +434,7 @@ void EditorWindow::Destroy()
     }
 
     m_impl->hwnd = nullptr;
+    m_impl->pausedOverlayText.clear();
 }
 
 bool EditorWindow::IsValid() const
@@ -407,6 +461,39 @@ void EditorWindow::PollEvents(const EventHandler &handler)
     }
 
     m_impl->activeHandler = nullptr;
+}
+
+void EditorWindow::WaitEventsOrProcess(const EditorChildProcess &process, uint32_t timeoutMs)
+{
+    if (!process.directExited && process.handle != 0)
+    {
+        HANDLE h = reinterpret_cast<HANDLE>(process.handle);
+        MsgWaitForMultipleObjects(1u, &h, FALSE, DWORD(timeoutMs), QS_ALLINPUT);
+        return;
+    }
+
+    const DWORD effectiveMs = DWORD((timeoutMs < 150u) ? timeoutMs : 150u);
+    MsgWaitForMultipleObjects(0u, nullptr, FALSE, effectiveMs, QS_ALLINPUT);
+}
+
+void EditorWindow::SetTitle(const char *title)
+{
+    if (!IsValid())
+    {
+        return;
+    }
+
+    SetWindowTextW(m_impl->hwnd, WideFromUtf8(title).c_str());
+}
+
+void EditorWindow::SetPausedOverlay(const char *message)
+{
+    m_impl->pausedOverlayText = (message != nullptr) ? WideFromUtf8OrEmpty(message) : std::wstring();
+    if (IsValid())
+    {
+        InvalidateRect(m_impl->hwnd, nullptr, TRUE);
+        UpdateWindow(m_impl->hwnd);
+    }
 }
 
 bool EditorWindow::QuitRequested() const
@@ -610,28 +697,6 @@ std::string EditorExecutableDirectory()
 namespace
 {
 
-std::wstring WideFromUtf8OrEmpty(const std::string &text)
-{
-    if (text.empty())
-    {
-        return {};
-    }
-
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-    if (length <= 1)
-    {
-        return {};
-    }
-
-    std::wstring wide(size_t(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), length);
-    if (!wide.empty() && wide.back() == L'\0')
-    {
-        wide.pop_back();
-    }
-    return wide;
-}
-
 std::wstring QuoteWin32Arg(const std::wstring &arg)
 {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos)
@@ -681,7 +746,7 @@ std::wstring BuildWin32CommandLine(const EditorProcessLaunch &launch)
 bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &outProcess,
                         std::string &outError)
 {
-    outProcess.handle = 0;
+    outProcess = EditorChildProcess{};
     const std::wstring exeW = WideFromUtf8OrEmpty(launch.executable);
     if (exeW.empty())
     {
@@ -693,42 +758,84 @@ bool EditorSpawnProcess(const EditorProcessLaunch &launch, EditorChildProcess &o
     const std::wstring workDirW = WideFromUtf8OrEmpty(launch.workingDirectory);
     const wchar_t *workDirPtr = workDirW.empty() ? nullptr : workDirW.c_str();
 
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    const DWORD creationFlags = (hJob != nullptr) ? CREATE_SUSPENDED : 0u;
+
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exeW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                        workDirPtr, &si, &pi))
+    if (!CreateProcessW(exeW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, creationFlags,
+                        nullptr, workDirPtr, &si, &pi))
     {
+        if (hJob != nullptr)
+        {
+            CloseHandle(hJob);
+        }
         outError = "CreateProcessW failed (" + std::to_string(GetLastError()) + "): " +
                    launch.executable;
         return false;
     }
 
+    if (hJob != nullptr && !AssignProcessToJobObject(hJob, pi.hProcess))
+    {
+        CloseHandle(hJob);
+        hJob = nullptr;
+    }
+    if ((creationFlags & CREATE_SUSPENDED) != 0u)
+    {
+        ResumeThread(pi.hThread);
+    }
+
     CloseHandle(pi.hThread);
     outProcess.handle = intptr_t(pi.hProcess);
+    outProcess.groupHandle = intptr_t(hJob);
+    outProcess.exitCode = 0;
+    outProcess.directExited = false;
     return true;
 }
 
 bool EditorIsProcessRunning(EditorChildProcess &process, int *outExitCode)
 {
-    if (process.handle == 0)
+    if (!process.IsActive())
     {
         return false;
     }
 
-    HANDLE procHandle = reinterpret_cast<HANDLE>(process.handle);
-    if (WaitForSingleObject(procHandle, 0) == WAIT_TIMEOUT)
+    if (!process.directExited && process.handle != 0)
     {
-        return true;
+        HANDLE procHandle = reinterpret_cast<HANDLE>(process.handle);
+        if (WaitForSingleObject(procHandle, 0) == WAIT_TIMEOUT)
+        {
+            return true;
+        }
+
+        DWORD code = 0;
+        process.exitCode = GetExitCodeProcess(procHandle, &code) ? int32_t(code) : -1;
+        CloseHandle(procHandle);
+        process.handle = 0;
+        process.directExited = true;
     }
 
-    DWORD code = 0;
+    if (process.groupHandle != 0)
+    {
+        HANDLE jobHandle = reinterpret_cast<HANDLE>(process.groupHandle);
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = {};
+        if (QueryInformationJobObject(jobHandle, JobObjectBasicAccountingInformation, &info,
+                                      sizeof(info), nullptr) &&
+            info.ActiveProcesses > 0)
+        {
+            return true;
+        }
+        CloseHandle(jobHandle);
+        process.groupHandle = 0;
+    }
+
     if (outExitCode != nullptr)
     {
-        *outExitCode = GetExitCodeProcess(procHandle, &code) ? int(code) : -1;
+        *outExitCode = process.exitCode;
     }
-    CloseHandle(procHandle);
-    process.handle = 0;
+
+    process = EditorChildProcess{};
     return false;
 }
 
@@ -737,6 +844,10 @@ void EditorDetachProcess(EditorChildProcess &process)
     if (process.handle != 0)
     {
         CloseHandle(reinterpret_cast<HANDLE>(process.handle));
-        process.handle = 0;
     }
+    if (process.groupHandle != 0)
+    {
+        CloseHandle(reinterpret_cast<HANDLE>(process.groupHandle));
+    }
+    process = EditorChildProcess{};
 }

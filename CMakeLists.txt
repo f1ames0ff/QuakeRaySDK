@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.89.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.97.6 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -57,12 +57,17 @@ set(QR_JOLT_SOURCE_DIR "" CACHE PATH "Optional path to JoltPhysics source tree (
 set(renderer_PUBLIC_HEADERS
     Include/qray/qray.h
     Include/qray/host_contract.h
-    Include/qray/gpu_context.h)
+    Include/qray/gpu_context.h
+    Include/qray/profiler.h
+    Include/qray/profiler_overlay.h)
 
 set(renderer_SOURCES
     Source/qray.cpp
     Source/HostContracts.cpp
     Source/GpuContext.cpp
+    Source/Profiler/Profiler.cpp
+    Source/Profiler/ProfilerCsv.cpp
+    Source/Profiler/ProfilerSnapshot.cpp
     Source/VulkanDevice.cpp
     Source/VulkanDevice_Init.cpp
     Source/Buffer.cpp
@@ -102,7 +107,7 @@ set(renderer_SOURCES
     Source/CubemapManager.cpp
     Source/CubemapUploader.cpp
     Source/GeomInfoManager.cpp
-    Source/VertexPreprocessing.cpp
+    Source/VisibilityChunkGraph.cpp
     Source/UserFunction.cpp
     Source/QrException.cpp
     Source/DLSS.cpp
@@ -119,6 +124,8 @@ set(renderer_SOURCES
     Source/RayStats.cpp
     Source/ScreenLiquids.cpp
     Source/VolumetricSmoke.cpp
+    Source/UnderwaterLiquidClouds.cpp
+    Source/UnderwaterBubbles.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
     Source/RHI/NvrhiRequirements.cpp
@@ -153,6 +160,8 @@ set(renderer_SOURCES
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/SubdivisionCache.cpp
     Source/SubdivisionMesh.cpp
+    Source/RHI/RhiWaterCausticsPass.cpp
+    Source/RHI/RhiWaterMurkPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiIdTech8GiPass.cpp
     Source/RHI/RhiIdTech8Specular.cpp
@@ -287,6 +296,15 @@ if(QR_RENDERER_STANDALONE)
 endif()
 
 if(QR_BUILD_TESTS)
+    add_executable(qray_profiler_tests Tests/ProfilerTests.cpp
+        Source/Profiler/Profiler.cpp Source/Profiler/ProfilerCsv.cpp Source/Profiler/ProfilerSnapshot.cpp)
+    target_include_directories(qray_profiler_tests PRIVATE Include Source/Profiler)
+    target_compile_features(qray_profiler_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_profiler_tests PRIVATE QR_STATIC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(qray_profiler_tests PRIVATE Threads::Threads)
+    add_test(NAME qray_profiler_tests COMMAND qray_profiler_tests)
+
     add_executable(qray_host_contract_tests Tests/HostContractTests.cpp Source/HostContracts.cpp)
     target_compile_features(qray_host_contract_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_host_contract_tests PRIVATE QR_STATIC)
@@ -352,6 +370,42 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_spatial_contract_tests COMMAND qray_spatial_contract_tests)
     set_tests_properties(qray_spatial_contract_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_visibility_chunk_graph_tests
+        Tests/VisibilityChunkGraphTests.cpp
+        Source/VisibilityChunkGraph.cpp
+        Source/Matrix.cpp)
+    target_compile_features(qray_visibility_chunk_graph_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_visibility_chunk_graph_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_visibility_chunk_graph_tests PRIVATE Include Source)
+    add_test(NAME qray_visibility_chunk_graph_tests COMMAND qray_visibility_chunk_graph_tests)
+    set_tests_properties(qray_visibility_chunk_graph_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_fx_culling_tests
+        Tests/FxCullingTests.cpp
+        Source/Matrix.cpp
+        Source/VolumetricSmoke.cpp
+        editor/EditorOverlayPipeline.cpp)
+    target_compile_features(qray_fx_culling_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_fx_culling_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_fx_culling_tests PRIVATE Include Source editor ${Vulkan_INCLUDE_DIRS})
+    if(MSVC)
+        target_link_options(qray_fx_culling_tests PRIVATE /OPT:REF)
+    else()
+        target_compile_options(qray_fx_culling_tests PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(qray_fx_culling_tests PRIVATE -Wl,--gc-sections)
+    endif()
+    add_test(NAME qray_fx_culling_tests COMMAND qray_fx_culling_tests)
+    set_tests_properties(qray_fx_culling_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_light_chunk_culling_tests
+        Tests/LightChunkCullingTests.cpp
+        Source/LightGrid.cpp)
+    target_compile_features(qray_light_chunk_culling_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_light_chunk_culling_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_light_chunk_culling_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    add_test(NAME qray_light_chunk_culling_tests COMMAND qray_light_chunk_culling_tests)
+    set_tests_properties(qray_light_chunk_culling_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_distortion_tests Tests/DistortionTests.cpp)
     target_compile_features(qray_distortion_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_distortion_tests PRIVATE QR_STATIC)
@@ -388,6 +442,13 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_sprite_effects_tests PRIVATE Include)
     add_test(NAME qray_sprite_effects_tests COMMAND qray_sprite_effects_tests)
     set_tests_properties(qray_sprite_effects_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_entity_effects_tests Tests/EntityEffectsTests.cpp)
+    target_compile_features(qray_entity_effects_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_entity_effects_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_entity_effects_tests PRIVATE Include)
+    add_test(NAME qray_entity_effects_tests COMMAND qray_entity_effects_tests)
+    set_tests_properties(qray_entity_effects_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
@@ -463,6 +524,7 @@ if(QR_BUILD_TESTS)
         Source/Vma/vk_mem_alloc_imp.cpp
         Source/PhysicalDevice.cpp
         Source/RHI/NvrhiRequirements.cpp
+        Source/RHI/RhiCommandRecorder.cpp
         Source/GpuContext.cpp
         Source/Common.cpp)
     target_compile_features(qray_multithreading_upload_tests PRIVATE cxx_std_20)
@@ -548,6 +610,34 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_core_cleanroom_tests COMMAND qray_core_cleanroom_tests)
     set_tests_properties(qray_core_cleanroom_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_water_caustics_tests Tests/WaterCausticsTests.cpp)
+    target_compile_features(qray_water_caustics_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_water_caustics_tests PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_water_caustics_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_water_caustics_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_water_caustics_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_tests>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_water_caustics_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_water_caustics_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_water_caustics_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_tests>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_water_caustics_tests COMMAND qray_water_caustics_tests)
+    set_tests_properties(qray_water_caustics_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)
     target_include_directories(qray_spatial_twin_gpu PRIVATE Include Source)
@@ -613,6 +703,96 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_sky_occluder_gpu COMMAND qray_sky_occluder_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_sky_occluder_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_glass_water_regression_gpu Tests/GlassWaterRegressionGpu.cpp)
+    target_compile_features(qray_glass_water_regression_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_glass_water_regression_gpu PRIVATE Include Source .)
+    if(WIN32)
+        target_compile_definitions(qray_glass_water_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_glass_water_regression_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_glass_water_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_glass_water_regression_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_glass_water_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_glass_water_regression_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_glass_water_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_glass_water_regression_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_glass_water_regression_gpu COMMAND qray_glass_water_regression_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
+    set_tests_properties(qray_glass_water_regression_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_glass_emission_blend_gpu Tests/GlassEmissionBlendGpu.cpp)
+    target_compile_features(qray_glass_emission_blend_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_glass_emission_blend_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_glass_emission_blend_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_glass_emission_blend_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_glass_emission_blend_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_glass_emission_blend_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_glass_emission_blend_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_glass_emission_blend_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_glass_emission_blend_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_glass_emission_blend_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_glass_emission_blend_gpu COMMAND qray_glass_emission_blend_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
+    set_tests_properties(qray_glass_emission_blend_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_reflection_motion_gpu Tests/ReflectionMotionGpu.cpp)
+    target_compile_features(qray_reflection_motion_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_reflection_motion_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_reflection_motion_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_reflection_motion_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_reflection_motion_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_reflection_motion_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_reflection_motion_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_reflection_motion_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_reflection_motion_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_reflection_motion_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_reflection_motion_gpu COMMAND qray_reflection_motion_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
+    set_tests_properties(qray_reflection_motion_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     add_executable(qray_emissive_denoiser_benchmark Tests/EmissiveDenoiserBenchmark.cpp)
@@ -745,6 +925,57 @@ if(QR_BUILD_TESTS)
     endif()
     add_test(NAME qray_vertex_transform_gpu COMMAND qray_vertex_transform_gpu "${QR_VERTEX_TRANSFORM_PROBE}")
     set_tests_properties(qray_vertex_transform_gpu PROPERTIES TIMEOUT 60
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    set(QR_RAY_QUERY_PROBE "${QR_PROBE_DIR}/RayQueryRegressionProbe.comp.spv")
+    add_custom_command(OUTPUT "${QR_RAY_QUERY_PROBE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
+        COMMAND "${QR_DXC}" -spirv -fspv-target-env=vulkan1.2 -T cs_6_2 -E main
+            -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_ray_query
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/RayQueryRegressionProbe.comp.hlsl"
+            -Fo "${QR_RAY_QUERY_PROBE}"
+        DEPENDS
+            Tests/RayQueryRegressionProbe.comp.hlsl
+            Source/Shaders/AlphaTestInline.hlsli
+            Source/Shaders/Media.hlsli
+            Source/Shaders/Structs.hlsli
+            Source/Shaders/ShaderCommonHLSLFunc.hlsli
+            Source/Shaders/TurbWarp.hlsli
+            Source/Shaders/Utils.hlsli
+            Source/Shaders/VertexData.hlsli
+            Source/Shaders/VertexTransform.hlsli
+            Source/Generated/ShaderCommonHLSL.hlsli
+        VERBATIM)
+    add_executable(qray_ray_query_regression_gpu Tests/RayQueryRegressionGpu.cpp
+        "${QR_RAY_QUERY_PROBE}")
+    target_compile_features(qray_ray_query_regression_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_ray_query_regression_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_ray_query_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_ray_query_regression_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_ray_query_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_ray_query_regression_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_ray_query_regression_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_ray_query_regression_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_ray_query_regression_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_ray_query_regression_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_ray_query_regression_gpu COMMAND qray_ray_query_regression_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_RAY_QUERY_PROBE}")
+    set_tests_properties(qray_ray_query_regression_gpu PROPERTIES TIMEOUT 60
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     set(QR_PROBE_DEPENDENCIES
@@ -1135,6 +1366,96 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_liquid_wave_gpu_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_hybrid_culling_gpu Tests/HybridCullingGpuSmoke.cpp)
+    target_compile_features(qray_hybrid_culling_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_hybrid_culling_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_hybrid_culling_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_hybrid_culling_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_hybrid_culling_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_hybrid_culling_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_hybrid_culling_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_hybrid_culling_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_hybrid_culling_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_hybrid_culling_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_hybrid_culling_gpu COMMAND qray_hybrid_culling_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_hybrid_culling_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_stage32_pipeline_gpu Tests/Stage32PipelineGpuTests.cpp)
+    target_compile_features(qray_stage32_pipeline_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_stage32_pipeline_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_stage32_pipeline_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_stage32_pipeline_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_stage32_pipeline_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_stage32_pipeline_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_stage32_pipeline_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_stage32_pipeline_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_stage32_pipeline_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_stage32_pipeline_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_stage32_pipeline_gpu COMMAND qray_stage32_pipeline_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_stage32_pipeline_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_water_caustics_gpu_smoke Tests/WaterCausticsGpuSmoke.cpp)
+    target_compile_features(qray_water_caustics_gpu_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_water_caustics_gpu_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_water_caustics_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_water_caustics_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_water_caustics_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_gpu_smoke>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_water_caustics_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_water_caustics_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_water_caustics_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_water_caustics_gpu_smoke>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_water_caustics_gpu_smoke COMMAND qray_water_caustics_gpu_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_water_caustics_gpu_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     add_executable(qray_parallel_cmd_recording_gpu Tests/ParallelCommandRecordingGpu.cpp)
     target_compile_features(qray_parallel_cmd_recording_gpu PRIVATE cxx_std_20)
     target_include_directories(qray_parallel_cmd_recording_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} Include Source)
@@ -1266,6 +1587,15 @@ add_library(renderer STATIC
 )
 
 add_library(qray::renderer ALIAS renderer)
+
+# Shared six-tab performance overlay: compiled inside the consumer's target against the
+# consumer's Dear ImGui (the consumer provides <imgui.h>), so hosts and quakerayeditor draw the
+# same overlay without the SDK forcing its own ImGui copy on them.
+add_library(qray_profiler_overlay INTERFACE)
+add_library(qray::profiler_overlay ALIAS qray_profiler_overlay)
+target_sources(qray_profiler_overlay INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Source/Profiler/ProfilerOverlayImGui.cpp>)
+target_link_libraries(qray_profiler_overlay INTERFACE renderer)
 
 target_compile_features(renderer PRIVATE cxx_std_20)
 
@@ -1500,7 +1830,9 @@ if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
             Source/Physics/PhysicsInternal.hpp
             Source/Physics/PhysicsWorld.cpp
             Source/Physics/Ragdoll.cpp
-            Source/Physics/Chunks.cpp)
+            Source/Physics/Chunks.cpp
+            Source/Physics/PhysicsDebug.cpp
+            Source/Physics/PhysicsSave.cpp)
         add_library(qray_physics STATIC
             ${QRAY_PHYSICS_SOURCES}
             ${QRAY_PHYSICS_PUBLIC_HEADERS})
@@ -1543,7 +1875,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.89.0")
+set(QRAY_RENDERER_VERSION "0.97.6")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember
@@ -1596,8 +1928,11 @@ if(WIN32)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
-    install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+    install(FILES Include/qray/qray.h Include/qray/effects_policy.h
+        Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/entity_effects.h
+        Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
@@ -1616,8 +1951,11 @@ else()
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
-    install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+    install(FILES Include/qray/qray.h Include/qray/effects_policy.h
+        Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
+        Include/qray/entity_effects.h
+        Include/qray/profiler.h Include/qray/profiler_overlay.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_HEADERS_ROOT}/api/include")
         install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
@@ -1638,6 +1976,7 @@ install(FILES
     docs/README.md
     docs/agent-integration-guide.md
     docs/api.md
+    docs/concurrency.md
     docs/editor-parity.md
     docs/gpu-context.md
     docs/host-driver-contract.md
@@ -1651,6 +1990,12 @@ install(FILES
     docs/spatial-contract.md
     docs/embedding.md
     cmake/nvrhi-max-binding-layouts.patch
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
+install(DIRECTORY
+    docs/features
+    docs/examples
+    docs/media
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 

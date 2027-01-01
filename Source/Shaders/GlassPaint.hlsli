@@ -31,8 +31,13 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
     }
     int instanceId, customIndex, geometryIndex, primitiveIndex;
     float2 bary;
-    unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), instanceId, customIndex,
-                           geometryIndex, primitiveIndex, bary);
+    unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                              globalUniform.cameraPosition.xyz, rayDir,
+                              instanceId, customIndex, geometryIndex, primitiveIndex, bary);
+    if (!hasGeometryLayer1Albedo(instanceId, customIndex, geometryIndex))
+    {
+        return (float4)0.0;
+    }
     const ShTriangle tr = getTriangle(instanceId, customIndex, geometryIndex, primitiveIndex);
     const uint texture = tr.materials[1][MATERIAL_ALBEDO_ALPHA_INDEX];
     if (texture == MATERIAL_NO_TEXTURE)

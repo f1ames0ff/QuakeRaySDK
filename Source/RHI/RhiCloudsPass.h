@@ -119,9 +119,12 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool AreResourcesAllocated() const { return resourcesAllocated; }
+    void SetOnResourcesAllocated(std::function<void()> callback);
+    bool EnsureResourcesAllocated(uint32_t requestedQuality);
     bool IsReadyForParallel(uint32_t requestedQuality) const
     {
-        return created && layerTexture != nullptr && shadowTexture != nullptr &&
+        return created && resourcesAllocated && layerTexture != nullptr && shadowTexture != nullptr &&
                quality == std::min(requestedQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY));
     }
 
@@ -190,6 +193,8 @@ private:
     float shadowPlacement[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float renderedShadowPlacement[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
+    std::function<void()> onResourcesAllocated;
+    bool resourcesAllocated = false;
     bool created = false;
     bool layerValid = false;
     bool shadowValid = false;

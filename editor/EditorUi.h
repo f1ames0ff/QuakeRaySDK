@@ -63,10 +63,13 @@ class EditorUi
 public:
     bool Initialize(EditorWindow *window, QrInstance instance, const std::string &fontPath,
                     std::string &error, const std::string &iconFontPath = {});
+    void ReleaseGpuResources();
+    bool RecreateGpuResources(QrInstance instance, std::string &error);
     void Shutdown();
 
     void BeginFrame(float deltaSeconds, uint32_t clientWidth, uint32_t clientHeight);
-    bool EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight);
+    bool EndFrame(QrInstance instance, uint32_t clientWidth, uint32_t clientHeight,
+                  bool submitToRenderer = true);
 
     // Returns true when the event was consumed by the UI and must not reach
     // the editor's camera handling.
@@ -75,6 +78,8 @@ public:
     bool WantsMouse() const;
     bool WantsKeyboard() const;
     bool WantsTextInput() const;
+    bool HasOpenPopup() const;
+    bool RequestCloseTopPopup();
 
     float MouseX() const { return m_mouseX; }
     float MouseY() const { return m_mouseY; }
@@ -83,6 +88,7 @@ public:
     float DisplayScale() const { return m_scale; }
 
 private:
+    bool UploadFontAtlasMaterial(QrInstance instance, std::string &error);
     static const char *GetClipboardTextCallback(ImGuiContext *ctx);
     static void SetClipboardTextCallback(ImGuiContext *ctx, const char *text);
 
@@ -98,6 +104,7 @@ private:
     float m_mouseX = 0.0f;
     float m_mouseY = 0.0f;
     uint32_t m_mouseButtons = 0;
+    uint32_t m_pendingPopupCloseCount = 0;
     std::string m_clipboardCache;
     std::vector<QrVertex> m_vertices;
     std::vector<uint32_t> m_indices;

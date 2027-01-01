@@ -77,9 +77,6 @@ struct IterationInfo_BT
 float2 q2FilterGradientImage(RWTexture2D<float4> img, const int2 ipos)
 {
     const int2 grad_size = (int2((int)globalUniform.renderWidth, (int)globalUniform.renderHeight) + (int2)(Q2_GRAD_DWN - 1)) / Q2_GRAD_DWN;
-    const int half_width = grad_size.x / 2;
-    const int field_left = (ipos.x < half_width) ? 0 : half_width;
-    const int field_right = (ipos.x < half_width) ? half_width : grad_size.x;
 
     float2 sum_color = (float2)0;
     float sum_w = 0;
@@ -92,7 +89,7 @@ float2 q2FilterGradientImage(RWTexture2D<float4> img, const int2 ipos)
         for (int xx = -r; xx <= r; xx++)
         {
             const int2 p = ipos + int2(xx, yy) * step_size;
-            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= grad_size.y)
+            if (p.x < 0 || p.x >= grad_size.x || p.y < 0 || p.y >= grad_size.y)
             {
                 continue;
             }

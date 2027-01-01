@@ -26,12 +26,12 @@
 
 #if !defined(HITINFO_SUBD_BASIS_DEFINED) && (defined(HITINFO_INL_PRIM) || defined(HITINFO_INL_RFL))
 #define HITINFO_SUBD_BASIS_DEFINED
-float3 unpackSubdOctNormalSnorm16(uint packed)
+float3 unpackSubdOctNormalSnorm8(uint packed16)
 {
-    const int qx = (int(packed & 0xFFFFu) << 16) >> 16;
-    const int qy = (int((packed >> 16u) & 0xFFFFu) << 16) >> 16;
-    float x = max(-1.0, float(qx) / 32767.0);
-    float y = max(-1.0, float(qy) / 32767.0);
+    const int qx = (int(packed16 & 0xFFu) << 24) >> 24;
+    const int qy = (int((packed16 >> 8u) & 0xFFu) << 24) >> 24;
+    float x = max(-1.0, float(qx) / 127.0);
+    float y = max(-1.0, float(qy) / 127.0);
     const float z = 1.0 - abs(x) - abs(y);
     if (z < 0.0)
     {
@@ -57,19 +57,44 @@ float3 getSubdBakedNormalBasis(
     const uint3 vi = isDynamic
         ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId)
         : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId);
-    const uint p0 = isDynamic ? g_dynamicVertices[vi[0]].__pad0 : g_staticVertices[vi[0]].__pad0;
-    const uint p1 = isDynamic ? g_dynamicVertices[vi[1]].__pad0 : g_staticVertices[vi[1]].__pad0;
-    const uint p2 = isDynamic ? g_dynamicVertices[vi[2]].__pad0 : g_staticVertices[vi[2]].__pad0;
+    const uint p0 = (isDynamic ? g_dynamicVertices[vi[0]].cluster : g_staticVertices[vi[0]].cluster) >> 16u;
+    const uint p1 = (isDynamic ? g_dynamicVertices[vi[1]].cluster : g_staticVertices[vi[1]].cluster) >> 16u;
+    const uint p2 = (isDynamic ? g_dynamicVertices[vi[2]].cluster : g_staticVertices[vi[2]].cluster) >> 16u;
     const float3x3 model3 = (float3x3)inst.model;
-    const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p0)));
-    const float3 n1 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p1)));
-    const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p2)));
+    const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm8(p0)));
+    const float3 n1 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm8(p1)));
+    const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm8(p2)));
     float3 nBasis = safeNormalize(n0 * baryCoords.x + n1 * baryCoords.y + n2 * baryCoords.z);
     if (dot(fallbackNormalGeom, nBasis) < 0.0)
     {
         nBasis *= -1.0;
     }
     return nBasis;
+}
+#endif
+
+#if defined(HITINFO_INL_PRIM)
+float3 processAlbedoGradSingle(
+    uint geometryInstanceFlags,
+    const float2 texCoord0,
+    uint albedoTex0,
+    const float4 materialColor0,
+    const float2 dPdx0,
+    const float2 dPdy0)
+{
+    float3 dst = materialColor0.rgb;
+    if (albedoTex0 != MATERIAL_NO_TEXTURE)
+    {
+        const uint blend0 = geometryInstanceFlags & MATERIAL_BLENDING_MASK_FIRST_LAYER;
+        const float4 src = materialColor0 * getTextureSampleGrad(albedoTex0, texCoord0, dPdx0, dPdy0);
+        const bool opq = (blend0 & (MATERIAL_BLENDING_FLAG_OPAQUE | MATERIAL_BLENDING_FLAG_ALPHA)) != 0u;
+        const bool add = (blend0 & MATERIAL_BLENDING_FLAG_ADD) != 0u;
+        const bool shd = (blend0 & MATERIAL_BLENDING_FLAG_SHADE) != 0u;
+        dst = float(opq) * src.rgb +
+              float(add) * (src.rgb + (float3)1.0) +
+              float(shd) * (src.rgb * 2.0);
+    }
+    return clamp(dst, (float3)0.0, (float3)1.0);
 }
 #endif
 
@@ -81,6 +106,12 @@ float3 processAlbedoRayConeDeriv(uint geometryInstanceFlags, const float2 texCoo
 float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], const uint3 materials[3], const float4 materialColors[3], float lod)
 #endif
 {
+#if defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE)
+    return processAlbedoGradSingle(
+        geometryInstanceFlags, texCoords[0],
+        materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], materialColors[0],
+        dPdx[0], dPdy[0]);
+#else
     const uint blendsFlags[3] =
     {
         (geometryInstanceFlags & MATERIAL_BLENDING_MASK_FIRST_LAYER)  >> (MATERIAL_BLENDING_FLAG_BIT_COUNT * 0),
@@ -128,6 +159,7 @@ float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], cons
     dst = lerp(materialColors[0].rgb, dst, float(hasAnyAlbedoTexture));
 
     return clamp(dst, (float3)0.0, (float3)1.0);
+#endif
 }
 
 
@@ -168,7 +200,7 @@ ShPayload makePayloadFromCompactHit(
     return pl;
 }
 
-void getCompactHitSurfaceBasic(
+void getCompactHitSurfaceBasicEx(
     const uint instIdAndIndex,
     const uint geomAndPrimIndex,
     const float2 baryCoords,
@@ -177,7 +209,9 @@ void getCompactHitSurfaceBasic(
     out float3 normalGeom,
     out uint cluster,
     out bool isSky,
-    out bool isBackface)
+    out bool isBackface,
+    out uint geometryInstanceFlags,
+    out float geomEmission)
 {
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -190,6 +224,8 @@ void getCompactHitSurfaceBasic(
     const float3 bary = float3(1.0 - baryCoords.x - baryCoords.y, baryCoords.x, baryCoords.y);
     hitPos = mul(tr.positions, bary);
     cluster = tr.cluster;
+    geometryInstanceFlags = tr.geometryInstanceFlags;
+    geomEmission = tr.geomEmission;
 
     float3 faceN = safeNormalize(cross(
         getColumn(tr.positions, 1) - getColumn(tr.positions, 0),
@@ -215,26 +251,36 @@ void getCompactHitSurfaceBasic(
         normalGeom *= -1.0;
     }
 }
+
+void getCompactHitSurfaceBasic(
+    const uint instIdAndIndex,
+    const uint geomAndPrimIndex,
+    const float2 baryCoords,
+    const float3 rayOrigin,
+    out float3 hitPos,
+    out float3 normalGeom,
+    out uint cluster,
+    out bool isSky,
+    out bool isBackface)
+{
+    uint unusedFlags = 0u;
+    float unusedEmission = 0.0;
+    getCompactHitSurfaceBasicEx(
+        instIdAndIndex, geomAndPrimIndex, baryCoords, rayOrigin,
+        hitPos, normalGeom, cluster, isSky, isBackface, unusedFlags, unusedEmission);
+}
 #endif
 
 
 #if defined(HITINFO_INL_PRIM)
 float getBounceLOD(float roughness, float viewDist, float hitDist, float screenWidth, float bounceMipBias)
 {
-    const float range = 300.0 * pow((1.0 - roughness) * 0.9 + 0.1, 4.0);
-
-    float2 f = float2(viewDist, hitDist);
-    f = clamp(f / range, (float2)0.0, (float2)1.0);
-    f = sqrt(f);
-
-    float mip = max(log2(3840.0 / screenWidth), 0.0);
-
-    mip += f.x * 10.0;
-    mip += f.y * 10.0;
-
-    const float diffuseRoughMip = mip + bounceMipBias;
-    const float mirrorMip = max(0.0, log2(max((viewDist + hitDist) * 0.10, 1.0)));
-    return lerp(mirrorMip + bounceMipBias, diffuseRoughMip, smoothstep(0.02, 0.06, roughness));
+    const float alpha = square(saturate(roughness));
+    const float pixelScale = max(3840.0 / max(screenWidth, 1.0), 1.0);
+    const float coneWidth = ((viewDist + hitDist) * 0.10 +
+                             hitDist * alpha * 16.0 +
+                             viewDist * alpha * 2.0) * pixelScale;
+    return max(0.0, log2(max(coneWidth, 1.0)) + bounceMipBias);
 }
 #endif
 
@@ -274,6 +320,7 @@ bool setupParallaxGeometry(
     const float3 rayOrigin,
     out uint outNrmTex,
     out float outEffScale,
+    out float outOutwardBias,
     out float3 outToCam,
     out float3 outViewTS,
     out float outMaxWorldDepth,
@@ -281,6 +328,7 @@ bool setupParallaxGeometry(
 {
     outNrmTex = tr.materials[0][MATERIAL_NORMAL_INDEX];
     outEffScale = 0.0;
+    outOutwardBias = 0.0;
     outToCam = (float3)0.0;
     outViewTS = float3(0.0, 0.0, 1.0);
     outMaxWorldDepth = 0.0;
@@ -298,6 +346,9 @@ bool setupParallaxGeometry(
     {
         return false;
     }
+
+    // layerColors[2].w: 0 = emboss (outward, default), > 0.5 = bevel (inward)
+    outOutwardBias = (tr.materialColors[2].w > 0.5) ? 0.0 : 1.0;
 
     outToCam = safeNormalize(rayOrigin - hitPosition);
     const float3 bitangent = cross(normalGeom, tr.tangent.xyz) * tr.tangent.w;
@@ -345,7 +396,7 @@ bool setupParallaxGeometry(
 }
 #endif
 
-#if defined(HITINFO_INL_PRIM)
+#if defined(HITINFO_INL_PRIM) && !defined(HITINFO_PRIM_SIMPLE)
 void computeParallaxOcclusionPrimary(
     const ShTriangle tr,
     const float3 hitPosition,
@@ -363,20 +414,30 @@ void computeParallaxOcclusionPrimary(
     outHitHeight = 1.0;
 
     uint nrmTex = MATERIAL_NO_TEXTURE;
+    float outwardBias = 0.0;
     float3 viewTS = float3(0.0, 0.0, 1.0);
     float maxWorldDepth = 0.0;
     float2 maxDeltaUV = (float2)0.0;
-    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, outEffScale, outToCam, viewTS, maxWorldDepth, maxDeltaUV))
+    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, outEffScale, outwardBias, outToCam, viewTS, maxWorldDepth, maxDeltaUV))
     {
+        return;
+    }
+
+    const float duvPerPx = max(length(dTdx0), length(dTdy0));
+    const float screenPomPx = length(maxDeltaUV) / max(duvPerPx, 1e-6);
+    if (screenPomPx < 0.35)
+    {
+        outEffScale = 0.0;
         return;
     }
 
     const float2 baseUV = uv;
     const float hitDist = length(rayOrigin - hitPosition);
     const float nearFactor = 1.0 - smoothstep(1.5, 8.0, hitDist);
-    const float farLayers = lerp(24.0, 8.0, saturate(viewTS.z));
-    const float nearLayers = lerp(48.0, 20.0, saturate(viewTS.z));
-    const int numLayers = (int)round(lerp(farLayers, nearLayers, nearFactor));
+    const float farLayers = lerp(16.0, 6.0, saturate(viewTS.z));
+    const float nearLayers = lerp(32.0, 14.0, saturate(viewTS.z));
+    const float pomLayerScale = smoothstep(0.35, 2.5, screenPomPx);
+    const int numLayers = max(2, (int)round(lerp(farLayers, nearLayers, nearFactor) * pomLayerScale));
 
     const float2 texSize = max((float2)getTextureSize(nrmTex, 0), (float2)1.0);
     const float2 pxDx = dTdx0 * texSize;
@@ -386,11 +447,11 @@ void computeParallaxOcclusionPrimary(
     const float2 pomDx = dTdx0 * pomGradScale;
     const float2 pomDy = dTdy0 * pomGradScale;
 
-    float2 prevUV = baseUV;
+    float2 prevUV = baseUV - maxDeltaUV * outwardBias;
     float prevDepth = 0.0;
-    float2 curUV = baseUV;
+    float2 curUV = prevUV;
     float curDepth = 0.0;
-    float hVal = getTextureSampleGrad(nrmTex, baseUV, pomDx, pomDy).a;
+    float hVal = getTextureSampleGrad(nrmTex, prevUV, pomDx, pomDy).a;
     float prevSurfDepth = 1.0 - hVal;
     float curSurfDepth = prevSurfDepth;
     int hitStep = -1;
@@ -398,7 +459,7 @@ void computeParallaxOcclusionPrimary(
     for (int i = 0; i <= numLayers; i++)
     {
         curDepth = (i == numLayers) ? 1.0 : ((float)i / (float)numLayers);
-        curUV = baseUV + maxDeltaUV * curDepth;
+        curUV = baseUV + maxDeltaUV * (curDepth - outwardBias);
         hVal = getTextureSampleGrad(nrmTex, curUV, pomDx, pomDy).a;
         curSurfDepth = 1.0 - hVal;
         if (curDepth >= curSurfDepth)
@@ -421,7 +482,7 @@ void computeParallaxOcclusionPrimary(
         float loSurfD = prevSurfDepth;
         float hiSurfD = curSurfDepth;
         [unroll]
-        for (int b = 0; b < 5; b++)
+        for (int b = 0; b < 4; b++)
         {
             const float2 midUV = 0.5 * (loUV + hiUV);
             const float midD = 0.5 * (loD + hiD);
@@ -449,19 +510,21 @@ void computeParallaxOcclusionPrimary(
     }
     else if (hitStep == 0)
     {
-        uv = baseUV;
+        uv = baseUV - maxDeltaUV * outwardBias;
         hitDepth = 0.0;
         outHitHeight = hVal;
     }
     else
     {
-        uv = baseUV + maxDeltaUV;
+        uv = baseUV + maxDeltaUV * (1.0 - outwardBias);
         hitDepth = 1.0;
         outHitHeight = hVal;
     }
 
-    const float pomWorldDepth = maxWorldDepth * hitDepth;
+    const float signedDepth = hitDepth - outwardBias;
+    const float pomWorldDepth = maxWorldDepth * signedDepth;
     outPomRayDist = pomWorldDepth / max(viewTS.z, 0.25);
+    outPomRayDist = max(outPomRayDist, -max(hitDist - 0.02, 0.0));
 }
 
 float computeParallaxCavityAO(
@@ -481,7 +544,14 @@ float computeParallaxCavityAO(
     const float2 texel = 1.0 / texSize;
     const float2 pxDx = dTdx0 * texSize;
     const float2 pxDy = dTdy0 * texSize;
+    const float ssdoStrength = globalUniform.ssdoParams.x;
+    const bool ssdoActive = (ssdoStrength > 0.5);
     const float footPx = sqrt(max(dot(pxDx, pxDx), dot(pxDy, pxDy)));
+    const float maxFootPx = ssdoActive ? 1.25 : 2.25;
+    if (footPx > maxFootPx)
+    {
+        return 1.0;
+    }
     const float aoGradScale = (footPx > 1e-5) ? max(1.0, 2.5 / footPx) : 1.0;
     const float2 aoDx = dTdx0 * aoGradScale;
     const float2 aoDy = dTdy0 * aoGradScale;
@@ -491,13 +561,26 @@ float computeParallaxCavityAO(
         float2( 4.5,  4.5), float2(-4.5,  4.5), float2( 4.5, -4.5), float2(-4.5, -4.5)
     };
     float occ = 0.0;
-    [unroll]
-    for (int k = 0; k < 8; k++)
+    if (ssdoActive)
     {
-        const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
-        occ += max(0.0, (nh - centerH) - 0.045);
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
+            occ += max(0.0, (nh - centerH) - 0.045);
+        }
+        occ *= 0.25;
     }
-    occ *= 0.125;
+    else
+    {
+        [unroll]
+        for (int k = 0; k < 8; k++)
+        {
+            const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
+            occ += max(0.0, (nh - centerH) - 0.045);
+        }
+        occ *= 0.125;
+    }
     return clamp(1.0 - occ * saturate(effScale * 14.0) * 1.10, 0.45, 1.0);
 }
 #endif
@@ -513,27 +596,28 @@ void computeParallaxOcclusionRefl(
 {
     uint nrmTex = MATERIAL_NO_TEXTURE;
     float effScale = 0.0;
+    float outwardBias = 0.0;
     float3 toCam = (float3)0.0;
     float3 viewTS = float3(0.0, 0.0, 1.0);
     float maxWorldDepth = 0.0;
     float2 maxDeltaUV = (float2)0.0;
-    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, effScale, toCam, viewTS, maxWorldDepth, maxDeltaUV))
+    if (!setupParallaxGeometry(tr, hitPosition, normalGeom, rayOrigin, nrmTex, effScale, outwardBias, toCam, viewTS, maxWorldDepth, maxDeltaUV))
     {
         return;
     }
 
     const float2 baseUV = uv;
     const int numLayers = 8;
-    float2 prevUV = baseUV;
+    float2 prevUV = baseUV - maxDeltaUV * outwardBias;
     float prevDepth = 0.0;
-    float2 curUV = baseUV;
+    float2 curUV = prevUV;
     float curDepth = 0.0;
     int hitStep = -1;
 
     for (int i = 0; i <= numLayers; i++)
     {
         curDepth = (i == numLayers) ? 1.0 : ((float)i / (float)numLayers);
-        curUV = baseUV + maxDeltaUV * curDepth;
+        curUV = baseUV + maxDeltaUV * (curDepth - outwardBias);
         const float hVal = getTextureSampleDerivSet(nrmTex, curUV, derivSet, 0).a;
         if (curDepth >= (1.0 - hVal))
         {
@@ -571,11 +655,11 @@ void computeParallaxOcclusionRefl(
     }
     else if (hitStep == 0)
     {
-        uv = baseUV;
+        uv = baseUV - maxDeltaUV * outwardBias;
     }
     else
     {
-        uv = baseUV + maxDeltaUV;
+        uv = baseUV + maxDeltaUV * (1.0 - outwardBias);
     }
 }
 #endif
@@ -597,12 +681,16 @@ ShHitInfo getHitInfoPrimaryRay(
 ShHitInfo getHitInfoWithRayCone_ReflectionRefraction(
     const ShPayload pl, const RayCone rayCone,
     const float3 rayOrigin, const float3 rayDir, const float3 viewDir,
+    const float3x3 virtualMotionBasis,
+    const float3 virtualPosOffsetCurToPrev,
     inout float3 virtualPosForMotion,
+    out float3 outHitDeltaCurToPrev,
     out float rayLen,
     out float2 motion, out float motionDepthLinear,
     out float screenEmission,
     out uint emissionBlendCode,
-    float roughnessBlur)
+    float roughnessBlur,
+    bool enablePom = true)
 
 #elif defined(HITINFO_INL_INDIR)
 
@@ -617,6 +705,7 @@ ShHitInfo getHitInfoBounce(
     h.glassColor = (float3)1.0f;
     h.subsurface = (float4)0.0f;
     h.vertexEmission = (float3)0.0f;
+    h.cavityOcclusion = 0.0f;
 
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -629,14 +718,22 @@ ShHitInfo getHitInfoBounce(
     const float2 inBaryCoords = pl.baryCoords;
     const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
 
+#if defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE)
+    float2 texCoords[1] =
+    {
+        getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords))
+    };
+#else
     float2 texCoords[3] =
     {
         getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoords)),
         mul(tr.layerTexCoord[1], baryCoords),
         mul(tr.layerTexCoord[2], baryCoords)
     };
+#endif
 
     h.hitPosition = mul(tr.positions, baryCoords);
+#if !(defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE))
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0)
     {
         h.glassParams = tr.materialColors[2].xy;
@@ -644,6 +741,7 @@ ShHitInfo getHitInfoBounce(
            surface's unused second texture layer leaves free. */
         h.glassColor = tr.materialColors[1].xyz;
     }
+#endif
 
     if( ( tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS ) == 0 )
     {
@@ -672,6 +770,18 @@ ShHitInfo getHitInfoBounce(
     const float3 baryCoordsAX = intersectRayTriangle(tr.positions, rayOrigin, rayDirAX);
     const float3 baryCoordsAY = intersectRayTriangle(tr.positions, rayOrigin, rayDirAY);
 
+#if defined(HITINFO_PRIM_SIMPLE)
+    const float2 dTdx[1] =
+    {
+        (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAX)) - texCoords[0])
+    };
+    const float2 dTdy[1] =
+    {
+        (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAY)) - texCoords[0])
+    };
+    const float3 pomDepthShift = (float3)0.0;
+    outPomRayDist = 0.0;
+#else
     const float2 dTdx[3] =
     {
         (getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], baryCoordsAX)) - texCoords[0]),
@@ -697,6 +807,7 @@ ShHitInfo getHitInfoBounce(
 
     const float3 pomDepthShift = pomToCam * pomRayDist;
     outPomRayDist = pomRayDist;
+#endif
     const float3 pomPosCur = h.hitPosition - pomDepthShift;
     const float3 pomPosPrev = mul(tr.prevPositions, baryCoords) - pomDepthShift;
 
@@ -722,18 +833,22 @@ ShHitInfo getHitInfoBounce(
 
 #if defined(HITINFO_INL_RFL)
     rayLen = length(h.hitPosition - rayOrigin);
+    outHitDeltaCurToPrev = mul(tr.prevPositions, baryCoords) - h.hitPosition;
 #endif
 
 
 #if defined(HITINFO_INL_RFL)
     virtualPosForMotion += viewDir * rayLen;
+    const float3 virtualPosPrev = virtualPosForMotion + virtualPosOffsetCurToPrev + mul(virtualMotionBasis, outHitDeltaCurToPrev);
 
     const float4 viewSpacePosCur   = mul(globalUniform.view, float4(virtualPosForMotion, 1.0));
-    const float4 viewSpacePosPrev  = mul(globalUniform.viewPrev, float4(virtualPosForMotion, 1.0));
+    const float4 viewSpacePosPrev  = mul(globalUniform.viewPrev, float4(virtualPosPrev, 1.0));
     const float4 clipSpacePosCur   = mul(globalUniform.projection, viewSpacePosCur);
     const float4 clipSpacePosPrev  = mul(globalUniform.projectionPrev, viewSpacePosPrev);
     const float3 ndcCur            = clipSpacePosCur.xyz  / clipSpacePosCur.w;
-    const float3 ndcPrev           = clipSpacePosPrev.xyz / clipSpacePosPrev.w;
+    const float3 ndcPrev           = (clipSpacePosPrev.w > 1e-4)
+        ? (clipSpacePosPrev.xyz / clipSpacePosPrev.w)
+        : float3(-10.0, -10.0, 0.0);
     const float2 screenSpaceCur    = ndcCur.xy  * 0.5 + 0.5;
     const float2 screenSpacePrev   = ndcPrev.xy * 0.5 + 0.5;
 
@@ -769,6 +884,12 @@ ShHitInfo getHitInfoBounce(
 
 
 #if defined(HITINFO_INL_PRIM)
+#if defined(HITINFO_PRIM_SIMPLE)
+    h.albedo = processAlbedoGradSingle(
+        tr.geometryInstanceFlags, texCoords[0],
+        tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], tr.materialColors[0],
+        dTdx[0], dTdy[0]);
+#else
     h.albedo = processAlbedoGrad(
         tr.geometryInstanceFlags, texCoords,
             tr.materials, tr.materialColors,
@@ -782,11 +903,13 @@ ShHitInfo getHitInfoBounce(
             dTdy[0],
             pomEffScale,
             pomHitHeight);
+        h.cavityOcclusion = saturate(1.0 - cavityAo);
         const float ssdoCavityAtten = (globalUniform.ssdoParams.x > 0.05)
             ? min(saturate(globalUniform.ssdoParams.x) * 0.40, 0.45)
             : 0.0;
         h.albedo *= lerp(cavityAo, 1.0, ssdoCavityAtten);
     }
+#endif
 #endif
 
 
@@ -798,9 +921,12 @@ ShHitInfo getHitInfoBounce(
 
     DerivativeSet derivSet = getTriangleUVDerivativesFromRayCone(tr, h.normalGeom, blurredCone, rayDir);
 
-    computeParallaxOcclusionRefl(
-        tr, h.hitPosition, h.normalGeom, rayOrigin,
-        derivSet, texCoords[0]);
+    if (enablePom)
+    {
+        computeParallaxOcclusionRefl(
+            tr, h.hitPosition, h.normalGeom, rayOrigin,
+            derivSet, texCoords[0]);
+    }
 
     h.albedo = processAlbedoRayConeDeriv(
         tr.geometryInstanceFlags, texCoords,
@@ -1019,15 +1145,17 @@ ShHitInfo getHitInfoBounce(
             || h.roughness < globalUniform.minRoughness;
         if (!skipNormalRoughReg && globalUniform.normalMapStrength > 0.0 && (any(dTdx[0] != 0.0) || any(dTdy[0] != 0.0)))
         {
-            // Toksvig/LEADR bump-to-roughness regularization: apply only when normal texels are
-            // minified below pixel resolution so resolved close-up bump details keep crisp gloss.
+            // Toksvig/LEADR bump-to-roughness regularization: also cover nrmFootprint <= 1.0
+            // (above close-up magnification) where normal variance is non-zero so sub-pixel edges
+            // stay alias-free while smooth close-up normals keep crisp gloss.
             const uint nrmTex = tr.materials[0][MATERIAL_NORMAL_INDEX];
             const int2 nrmSize = getTextureSize(nrmTex, 0);
             const float2 nrmPxX = dTdx[0] * (float2)nrmSize;
             const float2 nrmPxY = dTdy[0] * (float2)nrmSize;
             const float nrmFootprint = sqrt(max(dot(nrmPxX, nrmPxX), dot(nrmPxY, nrmPxY)));
             const float nrmSubpixel = saturate((nrmFootprint - 1.0) * 0.5);
-            if (nrmSubpixel > 0.0)
+            const float regGain = 0.025 * smoothstep(0.25, 1.0, nrmFootprint) + 0.08 * nrmSubpixel;
+            if (regGain > 0.0)
             {
                 const float2 nrmFine0 = nrm.xy;
                 const float2 nrmFineDx = (getTextureSampleGrad(nrmTex, texCoords[0] + dTdx[0], dTdx[0], dTdy[0]).xy * 255.0 - 128.0) / 127.0;
@@ -1037,10 +1165,12 @@ ShHitInfo getHitInfoBounce(
                 const float toksvigStrength = min(globalUniform.normalMapStrength, 1.5);
                 const float slopeVar = square(toksvigStrength) *
                                        0.25 * (dot(diffDx, diffDx) + dot(diffDy, diffDy));
-                const float regGain = 0.08 * nrmSubpixel;
-                const float alpha0 = square(h.roughness);
-                const float alphaReg = sqrt(clamp(square(alpha0) + regGain * slopeVar, 0.0, 1.0));
-                h.roughness = clamp(max(h.roughness, sqrt(alphaReg)), MIN_GGX_ROUGHNESS, 1.0);
+                if (slopeVar > 0.0)
+                {
+                    const float alpha0 = square(h.roughness);
+                    const float alphaReg = sqrt(clamp(square(alpha0) + regGain * slopeVar, 0.0, 1.0));
+                    h.roughness = clamp(max(h.roughness, sqrt(alphaReg)), MIN_GGX_ROUGHNESS, 1.0);
+                }
             }
         }
     #endif
@@ -1063,7 +1193,7 @@ ShHitInfo getHitInfoBounce(
 
     h.cluster = tr.cluster;
 
-#if !defined(HITINFO_INL_INDIR)
+#if !defined(HITINFO_INL_INDIR) && !(defined(HITINFO_INL_PRIM) && defined(HITINFO_PRIM_SIMPLE))
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_SUBSURFACE) != 0u)
     {
         h.subsurface = buildSubsurfaceGBuffer(tr.subsurfacePacked, sssMaskAlpha);
@@ -1097,9 +1227,10 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
         ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
         : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
 
-    outCluster = inst.clusterOverride != 0u
-        ? inst.clusterOverride
-        : (isDynamic ? g_dynamicVertices[vertIndices[0]].cluster : g_staticVertices[vertIndices[0]].cluster);
+    const uint clusterOverride = inst.clusterOverride & 0xFFFFu;
+    outCluster = clusterOverride != 0u
+        ? clusterOverride
+        : ((isDynamic ? g_dynamicVertices[vertIndices[0]].cluster : g_staticVertices[vertIndices[0]].cluster) & 0xFFFFu);
 
     float3 faceNormal = safeNormalize(
         cross(getColumn(positions, 1) - getColumn(positions, 0),

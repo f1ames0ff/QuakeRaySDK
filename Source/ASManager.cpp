@@ -136,6 +136,7 @@ void ASManager::CreateDescriptors()
             { BINDING_GEOMETRY_INSTANCES_MATCH_PREV, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
             { BINDING_PREV_POSITIONS_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
             { BINDING_PREV_INDEX_BUFFER_DYNAMIC,     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr },
+            { BINDING_VERTEX_NORMAL_ACCUM,           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         };
 
         VkDescriptorSetLayoutCreateInfo layoutInfo = {};
@@ -155,7 +156,8 @@ void ASManager::CreateDescriptors()
         binding.binding = BINDING_ACCELERATION_STRUCTURE_MAIN;
         binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         binding.descriptorCount = 1;
-        binding.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_VERTEX_BIT;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT |
+                             VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutCreateInfo layoutInfo = {};
         layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -212,8 +214,9 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
         collectorDynamic[frameIndex]->GetIndexBuffer(),
         geomInfoMgr->GetBuffer(),
         geomInfoMgr->GetMatchPrevBuffer(),
-        previousDynamicPositions.GetBuffer(),
-        previousDynamicIndices.GetBuffer(),
+        previousDynamicPositions.IsInitted() ? previousDynamicPositions.GetBuffer() : VK_NULL_HANDLE,
+        previousDynamicIndices.IsInitted() ? previousDynamicIndices.GetBuffer() : VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
     };
 
     const uint32_t bindings[] =
@@ -226,32 +229,43 @@ void ASManager::UpdateBufferDescriptors(uint32_t frameIndex)
         BINDING_GEOMETRY_INSTANCES_MATCH_PREV,
         BINDING_PREV_POSITIONS_BUFFER_DYNAMIC,
         BINDING_PREV_INDEX_BUFFER_DYNAMIC,
+        BINDING_VERTEX_NORMAL_ACCUM,
     };
 
-    constexpr uint32_t bindingCount = 8;
+    constexpr uint32_t bindingCount = 9;
     static_assert(std::size(buffers) == bindingCount);
     static_assert(std::size(bindings) == bindingCount);
 
     std::array<VkDescriptorBufferInfo, bindingCount> bufferInfos{};
     std::array<VkWriteDescriptorSet, bindingCount> writes{};
+    uint32_t writeCount = 0;
 
     for (uint32_t i = 0; i < bindingCount; i++)
     {
-        bufferInfos[i].buffer = buffers[i];
-        bufferInfos[i].offset = 0;
-        bufferInfos[i].range = VK_WHOLE_SIZE;
+        if (buffers[i] == VK_NULL_HANDLE)
+        {
+            continue;
+        }
 
-        writes[i] = {};
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = buffersDescSets[frameIndex];
-        writes[i].dstBinding = bindings[i];
-        writes[i].dstArrayElement = 0;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].descriptorCount = 1;
-        writes[i].pBufferInfo = &bufferInfos[i];
+        bufferInfos[writeCount].buffer = buffers[i];
+        bufferInfos[writeCount].offset = 0;
+        bufferInfos[writeCount].range = VK_WHOLE_SIZE;
+
+        writes[writeCount] = {};
+        writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[writeCount].dstSet = buffersDescSets[frameIndex];
+        writes[writeCount].dstBinding = bindings[i];
+        writes[writeCount].dstArrayElement = 0;
+        writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[writeCount].descriptorCount = 1;
+        writes[writeCount].pBufferInfo = &bufferInfos[writeCount];
+        writeCount++;
     }
 
-    vkUpdateDescriptorSets(device, bindingCount, writes.data(), 0, nullptr);
+    if (writeCount > 0)
+    {
+        vkUpdateDescriptorSets(device, writeCount, writes.data(), 0, nullptr);
+    }
 }
 
 void ASManager::UpdateASDescriptors(uint32_t frameIndex)
@@ -315,45 +329,9 @@ ASManager::~ASManager()
     vkDestroyFence(device, staticCopyFence, nullptr);
 }
 
-bool ASManager::SetupBLAS(BLASComponent &blas, const std::shared_ptr<VertexCollector> &vertCollector)
-{
-    const VertexCollectorFilterTypeFlags filter = blas.GetFilter();
-    const std::vector<VkAccelerationStructureGeometryKHR> &geoms = vertCollector->GetASGeometries(filter);
-
-    blas.SetGeometryCount((uint32_t)geoms.size());
-
-    if (blas.IsEmpty())
-    {
-        return false;
-    }
-
-    const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges = vertCollector->GetASBuildRangeInfos(filter);
-    const std::vector<uint32_t> &primCounts = vertCollector->GetPrimitiveCounts(filter);
-
-    const bool fastTrace = !IsFastBuild(filter);
-    const bool update = false;
-
-    const auto buildSizes = asBuilder->GetBottomBuildSizes(geoms.size(), geoms.data(), primCounts.data(), fastTrace);
-
-    blas.RecreateIfNotValid(buildSizes, allocator);
-
-    assert(blas.GetAS() != VK_NULL_HANDLE);
-
-    asBuilder->AddBLAS(blas.GetAS(), (uint32_t)geoms.size(),
-                       geoms.data(), ranges.data(),
-                       buildSizes,
-                       fastTrace, update);
-
-    return true;
-}
-
 std::array<MaterialTextures, 3> ASManager::ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const
 {
-    return {
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[0]),
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[1]),
-        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[2]),
-    };
+    return textureMgr->GetLayeredMaterialTextures(geomMaterial);
 }
 
 uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
@@ -374,13 +352,7 @@ uint32_t ASManager::AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometr
 {
     if (info.geomType == QR_GEOMETRY_TYPE_STATIC)
     {
-        MaterialTextures materials[] =
-        {
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-        };
-
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorStatic->AddStaticLiquidGeometry(frameIndex, info, materials, outSlotMeta);
     }
 
@@ -415,12 +387,14 @@ bool ASManager::TryReserveDynamicGeometry(
     uint32_t frameIndex,
     const QrGeometryUploadInfo &info,
     const rhi::DynamicDirtyLocalBounds *precomputedBounds,
-    DynamicGeometryReservation &outReservation)
+    DynamicGeometryReservation &outReservation,
+    const VertexCollector::GeometryBounds *precomputedWorldBounds,
+    bool isGpuSubd)
 {
     if (frameIndex < MAX_FRAMES_IN_FLIGHT && info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
         return collectorDynamic[frameIndex]->TryReserveDynamicGeometry(
-            frameIndex, info, precomputedBounds, outReservation);
+            frameIndex, info, precomputedBounds, outReservation, precomputedWorldBounds, isGpuSubd);
     }
 
     assert(0);
@@ -500,21 +474,11 @@ void ASManager::SubmitStaticGeometry()
         return;
     }
 
+    // NVRHI builds all static BLASes and owns the GPU geometry/matchPrev copies;
+    // only upload the static device-local vertex/index buffers wrapped by NVRHI.
     VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
 
     collectorStatic->CopyFromStaging(cmd);
-
-    for (auto &staticBlas : allStaticBlas)
-    {
-        if (staticBlas->GetFilter() & staticFlags)
-        {
-            SetupBLAS(*staticBlas, collectorStatic);
-        }
-    }
-
-    asBuilder->BuildBottomLevel(cmd);
-
-    geomInfoMgr->CopyFromStaging(cmd, 0, false);
 
     cmdManager->SubmitMaintenance(cmd, staticCopyFence);
     Utils::WaitAndResetFence(device, staticCopyFence);
@@ -530,6 +494,8 @@ void ASManager::BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex)
     collectorDynamic[frameIndex]->Reset();
     collectorDynamic[frameIndex]->BeginCollecting(false);
     instancedFrameDraws[frameIndex].clear();
+    instancedFrameHasSubsurface[frameIndex].store(false, std::memory_order_relaxed);
+    instancedFeatureMask[frameIndex].store(0u, std::memory_order_relaxed);
 }
 
 void ASManager::UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo)
@@ -642,7 +608,7 @@ bool ASManager::GetTLASInstanceForFilter(VertexCollectorFilterTypeFlags filter, 
 
     if (filter & FT::PT_ALPHA_TESTED)
     {
-        instance.instanceShaderBindingTableRecordOffset = SBT_INDEX_HITGROUP_ALPHA_TESTED;
+        instance.instanceShaderBindingTableRecordOffset = 0u;
         instance.flags =
             VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR |
             VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;
@@ -651,7 +617,7 @@ bool ASManager::GetTLASInstanceForFilter(VertexCollectorFilterTypeFlags filter, 
     {
         assert((filter & FT::PT_OPAQUE) || (filter & FT::PT_REFRACT));
 
-        instance.instanceShaderBindingTableRecordOffset = SBT_INDEX_HITGROUP_FULLY_OPAQUE;
+        instance.instanceShaderBindingTableRecordOffset = 0u;
         instance.flags =
             VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR |
             VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;
@@ -803,10 +769,12 @@ void ASManager::BuildTLAS(VkCommandBuffer cmd, uint32_t frameIndex, const TLASPr
 
 void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frameIndex)
 {
+    const VkBuffer dynVert = collectorDynamic[frameIndex]->GetVertexBuffer();
+    const VkBuffer dynIdx = collectorDynamic[frameIndex]->GetIndexBuffer();
     const uint32_t vertCount = collectorDynamic[frameIndex]->GetCurrentVertexCount();
     const uint32_t indexCount = collectorDynamic[frameIndex]->GetCurrentIndexCount();
 
-    if (vertCount > 0)
+    if (vertCount > 0 && dynVert != VK_NULL_HANDLE && previousDynamicPositions.IsInitted())
     {
         VkBufferCopy vertRegion = {};
         vertRegion.srcOffset = 0;
@@ -815,12 +783,12 @@ void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frame
 
         vkCmdCopyBuffer(
             cmd,
-            collectorDynamic[frameIndex]->GetVertexBuffer(),
+            dynVert,
             previousDynamicPositions.GetBuffer(),
             1, &vertRegion);
     }
 
-    if (indexCount > 0)
+    if (indexCount > 0 && dynIdx != VK_NULL_HANDLE && previousDynamicIndices.IsInitted())
     {
         VkBufferCopy indexRegion = {};
         indexRegion.srcOffset = 0;
@@ -829,37 +797,10 @@ void ASManager::CopyDynamicDataToPrevBuffers(VkCommandBuffer cmd, uint32_t frame
 
         vkCmdCopyBuffer(
             cmd,
-            collectorDynamic[frameIndex]->GetIndexBuffer(),
+            dynIdx,
             previousDynamicIndices.GetBuffer(),
             1, &indexRegion);
     }
-}
-
-void ASManager::OnVertexPreprocessingBegin(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic)
-{
-    if (!onlyDynamic)
-    {
-        collectorStatic->InsertVertexPreprocessBeginBarrier(cmd);
-    }
-
-    collectorDynamic[frameIndex]->InsertVertexPreprocessBeginBarrier(cmd);
-}
-
-void ASManager::OnVertexPreprocessingFinish(VkCommandBuffer cmd, uint32_t frameIndex, bool onlyDynamic)
-{
-    if (!onlyDynamic)
-    {
-        collectorStatic->InsertVertexPreprocessFinishBarrier(cmd);
-    }
-
-    collectorDynamic[frameIndex]->InsertVertexPreprocessFinishBarrier(cmd);
-}
-
-bool ASManager::IsFastBuild(VertexCollectorFilterTypeFlags filter)
-{
-    typedef VertexCollectorFilterTypeFlagBits FT;
-
-    return (filter & FT::CF_DYNAMIC) != 0;
 }
 
 VkDescriptorSet ASManager::GetBuffersDescSet(uint32_t frameIndex) const
@@ -947,11 +888,11 @@ namespace
                 continue;
             }
 
-            const float *p0 = upload.vertices[i0].position;
-            const float *p1 = upload.vertices[i1].position;
-            const float *p2 = upload.vertices[i2].position;
-            const float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
-            const float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+            const ShVertex &v0 = upload.vertices[i0];
+            const ShVertex &v1 = upload.vertices[i1];
+            const ShVertex &v2 = upload.vertices[i2];
+            const float e1[3] = { v1.posX - v0.posX, v1.posY - v0.posY, v1.posZ - v0.posZ };
+            const float e2[3] = { v2.posX - v0.posX, v2.posY - v0.posY, v2.posZ - v0.posZ };
             const float raw[3] = {
                 e1[1] * e2[2] - e1[2] * e2[1],
                 e1[2] * e2[0] - e1[0] * e2[2],
@@ -971,9 +912,10 @@ namespace
             n[1] *= normalSign;
             n[2] *= normalSign;
 
+            const uint32_t packedN = PackOctNormalSnorm16(n[0], n[1], n[2]);
             for (uint32_t vi : { i0, i1, i2 })
             {
-                std::memcpy(upload.vertices[vi].normal, n, sizeof(n));
+                upload.vertices[vi].packedNormal = packedN;
             }
         }
     }
@@ -986,6 +928,8 @@ void ASManager::ResetInstancedMeshes()
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         instancedFrameDraws[i].clear();
+        instancedFrameHasSubsurface[i].store(false, std::memory_order_relaxed);
+        instancedFeatureMask[i].store(0u, std::memory_order_relaxed);
     }
     instancedVertexFloor = MAX_STATIC_VERTEX_COUNT;
     instancedIndexFloor = MAX_INDEXED_PRIMITIVE_COUNT * 3;
@@ -1029,7 +973,10 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     upload.opaque = (geomFlags & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0;
     upload.generation = generation;
     upload.vertices.resize(info.vertexCount);
-    std::memcpy(upload.vertices.data(), info.pVertices, info.vertexCount * sizeof(ShVertex));
+    for (uint32_t i = 0; i < info.vertexCount; i++)
+    {
+        upload.vertices[i] = PackQrVertexToShVertex(info.pVertices[i]);
+    }
     if (useIndices)
     {
         upload.indices.assign(info.pIndices, info.pIndices + info.indexCount);
@@ -1049,19 +996,20 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
     record.opaque = upload.opaque;
     record.generation = generation;
-    record.localMin[0] = upload.vertices[0].position[0];
-    record.localMin[1] = upload.vertices[0].position[1];
-    record.localMin[2] = upload.vertices[0].position[2];
+    record.localMin[0] = upload.vertices[0].posX;
+    record.localMin[1] = upload.vertices[0].posY;
+    record.localMin[2] = upload.vertices[0].posZ;
     record.localMax[0] = record.localMin[0];
     record.localMax[1] = record.localMin[1];
     record.localMax[2] = record.localMin[2];
     for (const ShVertex &v : upload.vertices)
     {
-        for (int axis = 0; axis < 3; axis++)
-        {
-            record.localMin[axis] = std::min(record.localMin[axis], v.position[axis]);
-            record.localMax[axis] = std::max(record.localMax[axis], v.position[axis]);
-        }
+        record.localMin[0] = std::min(record.localMin[0], v.posX);
+        record.localMin[1] = std::min(record.localMin[1], v.posY);
+        record.localMin[2] = std::min(record.localMin[2], v.posZ);
+        record.localMax[0] = std::max(record.localMax[0], v.posX);
+        record.localMax[1] = std::max(record.localMax[1], v.posY);
+        record.localMax[2] = std::max(record.localMax[2], v.posZ);
     }
 
     auto inserted = instancedMeshes.emplace(info.instancedMeshKey, record).first;
@@ -1145,8 +1093,39 @@ void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryU
     geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
     geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
 
+    if ((geomInfo.flags & GEOM_INST_FLAG_SUBSURFACE) != 0u)
+    {
+        instancedFrameHasSubsurface[frameIndex].store(true, std::memory_order_relaxed);
+    }
+    const uint32_t featureBits = VertexCollector::ComputeGeometryFeatureMask(
+        reservation.geomFlags, geomInfo.flags);
+    if ((instancedFeatureMask[frameIndex].load(std::memory_order_relaxed) & featureBits) != featureBits)
+    {
+        instancedFeatureMask[frameIndex].fetch_or(featureBits, std::memory_order_relaxed);
+    }
+
     geomInfoMgr->PopulateInstancedGeomInfo(
         frameIndex, info.uniqueID, reservation.instancedSlotIndex, geomInfo);
+}
+
+bool ASManager::HasInstancedSubsurfaceGeometries(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           instancedFrameHasSubsurface[frameIndex].load(std::memory_order_relaxed);
+}
+
+uint32_t ASManager::GetSceneFeatureFlags(uint32_t frameIndex) const
+{
+    uint32_t mask = (collectorStatic != nullptr) ? collectorStatic->GetUploadedFeatureMask() : 0u;
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        if (collectorDynamic[frameIndex] != nullptr)
+        {
+            mask |= collectorDynamic[frameIndex]->GetUploadedFeatureMask();
+        }
+        mask |= instancedFeatureMask[frameIndex].load(std::memory_order_relaxed);
+    }
+    return mask;
 }
 
 bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
@@ -1197,7 +1176,7 @@ void ASManager::AppendInstancedShadowDrawInfos(
 
     for (const InstancedFrameDraw &draw : instancedFrameDraws[frameIndex])
     {
-        if ((draw.filterFlags & (VertexCollectorFilterTypeFlags)VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0)
+        if (!VertexCollector::ShouldCastSunShadow(draw.filterFlags))
         {
             continue;
         }

@@ -176,6 +176,8 @@ void main(
     float3 worldNormal = -camForward;
     float2 uv = float2(0.5, 0.5);
 
+    float maxCornerRadius = curSize * 2.0;
+
     if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
     {
         const uint faceIdx = (vertexId / 3u) & 7u;
@@ -262,10 +264,18 @@ void main(
         }
         else if (renderMode == GPU_PARTICLE_MODE_BILLBOARD)
         {
-            const float c = cos(p.spinData.x);
-            const float s = sin(p.spinData.x);
-            const float2 rCorner = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
-            worldPos += (camRight * rCorner.x + camUp * rCorner.y) * (0.5 * curSize);
+            const bool isBubbleQuad = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_BUBBLE;
+            if (isBubbleQuad)
+            {
+                worldPos += (camRight * (corner.x * 1.03) + camUp * (corner.y * 0.92)) * (0.5 * curSize);
+            }
+            else
+            {
+                const float c = cos(p.spinData.x);
+                const float s = sin(p.spinData.x);
+                const float2 rCorner = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+                worldPos += (camRight * rCorner.x + camUp * rCorner.y) * (0.5 * curSize);
+            }
         }
         else
         {
@@ -283,6 +293,7 @@ void main(
                     worldPos += worldUp * (0.5 * (renderSize - curSize));
                 }
             }
+            maxCornerRadius = max(maxCornerRadius, renderSize * 1.5 + 0.05);
             if (isFloatingInLiquid)
             {
                 const float sideSign = (dot(globalUniform.cameraPosition.xyz - worldPos, worldUp) >= 0.0) ? 1.0 : -1.0;
@@ -298,34 +309,45 @@ void main(
         }
     }
 
+    outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    outViewDepth  = outPosition.w;
+
     const bool selfLit = (renderMode == GPU_PARTICLE_MODE_SPARK) ||
                          ((flags & GPU_PARTICLE_FLAG_SELF_LIT) != 0u);
 
     float3 lit = float3(0.0, 0.0, -1.0);
     if (!selfLit)
     {
-        const uint cluster = p.meta.z;
-        const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
-        const float3 direct = smokeLightAt(worldPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
-        if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+        const float cullRadius = max(maxCornerRadius, length(p.posAndAge.xyz - worldPos) + curSize);
+        if (smokeSphereOutsideFrustum(drawPush.viewProj, p.posAndAge.xyz, cullRadius))
         {
-            const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
-            const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(worldNormal, keyDir));
-            lit = direct * (0.45 * faceShade);
-        }
-        else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
-        {
-            const float3 nrm = safeNormalize(worldNormal);
-            const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
-            const float3 viewDir = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
-            const float3 halfDir = safeNormalize(keyDir + viewDir);
-            const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
-            const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
-            lit = direct * (2.0 * diffShade + specGlint);
+            lit = (float3)0.0;
         }
         else
         {
-            lit = direct * ((renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45);
+            const uint cluster = p.meta.z;
+            const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+            const float3 direct = smokeLightAt(worldPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
+            if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
+            {
+                const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+                const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(worldNormal, keyDir));
+                lit = direct * (0.45 * faceShade);
+            }
+            else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+            {
+                const float3 nrm = safeNormalize(worldNormal);
+                const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+                const float3 viewDir = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+                const float3 halfDir = safeNormalize(keyDir + viewDir);
+                const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
+                const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
+                lit = direct * (2.0 * diffShade + specGlint);
+            }
+            else
+            {
+                lit = direct * ((renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45);
+            }
         }
     }
 
@@ -334,6 +356,8 @@ void main(
     const uint corePreserveBits = (asuint(p.stainConfig.z) >> 26u) & 0x1Fu;
     const float coreWhiteness = 1.0 - float(corePreserveBits) / 31.0;
     const bool isGlowOrb = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_GLOW_ORB;
+    const bool isBubble  = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_BUBBLE;
+    const float modeOffset = isBubble ? 4.0 : (isGlowOrb ? 2.0 : 0.0);
 
     outColor      = col;
     outUv         = uv;
@@ -342,7 +366,5 @@ void main(
     outMeta       = float4(float(liquidKind), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
     outWorldPos   = worldPos;
     outSoftDepth  = float2(camDist, softRange);
-    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + (isGlowOrb ? 2.0 : 0.0));
-    outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
-    outViewDepth  = outPosition.w;
+    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + modeOffset);
 }

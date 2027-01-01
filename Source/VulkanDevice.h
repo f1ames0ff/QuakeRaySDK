@@ -44,6 +44,8 @@
 #include "Framebuffers.h"
 #include "MemoryAllocator.h"
 #include "TextureManager.h"
+#include "UnderwaterLiquidClouds.h"
+#include "UnderwaterBubbles.h"
 #include "BlueNoise.h"
 #include "Tonemapping.h"
 #include "CubemapManager.h"
@@ -88,6 +90,8 @@ class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiIdTech8GiPass;
+class RhiWaterCausticsPass;
+class RhiWaterMurkPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -172,6 +176,7 @@ public:
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
     QrResult SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo);
     QrResult AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo);
+    uint32_t ConsumeAutoLiquidSplashes(uint32_t maxEvents, QrAutoLiquidSplashEvent *pOutEvents);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
     QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
@@ -210,7 +215,10 @@ public:
 
     void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
     void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
+    void GetWaterGpuTimings(QrWaterGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
+    void GetHybridCullingDiagnostics(struct HybridCullingDiagnostics &outDiagnostics) const;
+    static uint32_t GetLastCulledDynamicGeomCount() noexcept;
 
     void UploadLanePush(uint32_t lane);
     void UploadLanePop();
@@ -245,6 +253,9 @@ public:
     QrResult SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks);
     bool GetDepthNdcImageHandles(uint32_t frameIndex,
                                  gpu::DepthNdcImageInfo &outInfo) const;
+    bool GetMotionImageHandles(uint32_t frameIndex,
+                               gpu::DepthNdcImageInfo &outMotion,
+                               gpu::DepthNdcImageInfo &outMotionDlss) const;
 
     void RequestScreenshot(const char *pFilePath);
 
@@ -271,9 +282,14 @@ private:
                         const QrayGpuRequirements &gpuRequirements);
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
+    void InitRhiFrameContextAndTextureTable(const QrInstanceCreateInfo *info);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
     void WireSurfaceStainPassToRtPasses();
     void WireLiquidWavePassToRtPasses();
+    void BindProceduralSkyResourceCallbacks();
+    void BindSurfaceStainResourceCallbacks();
+    void BindLiquidWaveResourceCallbacks();
+    void BindCloudsResourceCallbacks();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
@@ -294,14 +310,10 @@ private:
     void RecordHostWorldUp(const QrFloat3D &worldUp);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
-                                       const float localMin[3],
-                                       const float localMax[3],
-                                       bool localInit,
+                                       const struct DynamicGeometryBounds &bounds,
                                        bool waterNormalsPreSmoothed);
     bool TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
-                                    const float localMin[3],
-                                    const float localMax[3],
-                                    bool localInit);
+                                    const struct DynamicGeometryBounds &dynBounds);
     bool PrepareCpuSubdividedGeometry(const QrGeometryUploadInfo &info,
                                       QrGeometryUploadInfo &outInfo,
                                       std::vector<QrVertex> &outVertices,
@@ -317,6 +329,13 @@ private:
     QrSmokeRenderMode CopyFogAndSmokeSnapshot(ShGlobalUniform *gu,
                                               std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &outFogVolumes,
                                               uint32_t &outFogVolumeCount) const;
+    struct FrameParticleFeatureFlags;
+    bool HasVolumetricSmokeFeature(const FrameParticleFeatureFlags &flags) const;
+    bool HasActiveStainFeatureState(uint32_t frameIndex,
+                                    const FrameParticleFeatureFlags &flags) const;
+    void FillUniformSceneFeatureFlags(ShGlobalUniform *gu,
+                                      const QrDrawFrameInfo &drawInfo,
+                                      const FrameParticleFeatureFlags &flags) const;
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
     void UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
@@ -390,7 +409,10 @@ private:
     PFN_vkAcquireFullScreenExclusiveModeEXT acquireFullScreenExclusiveMode = nullptr;
     PFN_vkReleaseFullScreenExclusiveModeEXT releaseFullScreenExclusiveMode = nullptr;
     PFN_vkSetHdrMetadataEXT                 setHdrMetadata = nullptr;
-    std::string                             printedPresentModeName;
+    const char                             *printedPresentModeName = nullptr;
+    uint32_t                                printedPresentImageCount = 0;
+    bool                                    printedPresentWaitActive = false;
+    bool                                    hasPrintedPresentMode = false;
     bool                                    printedRasterUploadWithoutFrame = false;
     bool                                    printedRasterOverflow = false;
     bool                                    printedParticlePointOverflow = false;
@@ -449,6 +471,8 @@ private:
     std::shared_ptr<RhiRtDirectPass>        rhiRtDirectPass;
     std::shared_ptr<RhiRtIndirectPass>      rhiRtIndirectPass;
     std::shared_ptr<RhiIdTech8GiPass>       rhiIdTech8GiPass;
+    std::shared_ptr<RhiWaterCausticsPass>   rhiWaterCausticsPass;
+    std::shared_ptr<RhiWaterMurkPass>       rhiWaterMurkPass;
     std::shared_ptr<RhiRtComposePass>       rhiRtComposePass;
     std::shared_ptr<RhiBloomPass>           rhiBloomPass;
     std::shared_ptr<RhiDistortionPass>      rhiDistortionPass;
@@ -464,15 +488,17 @@ private:
     std::shared_ptr<RhiLiquidWavePass>      rhiLiquidWavePass;
 
     friend struct GpuParticleFrameBuilder;
+    friend struct RhiFrameInputBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
 
     uint32_t                                maxGpuParticleCount = 0u;
-    std::mutex                              gpuParticleMutex;
+    mutable std::mutex                      gpuParticleMutex;
     uint32_t                                nextVectorFieldHandle = 1u;
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
     std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
     std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
     std::vector<QrMediumVolume>                           activeMediumVolumes;
+    uint64_t                                              mediumVolumesVersion = 0u;
     std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
     std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
     std::vector<uint32_t>                                 activeEmitterTextureIndices;
@@ -480,9 +506,21 @@ private:
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
     std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
     std::vector<QrLiquidWaveImpulseInfo>    pendingLiquidWaveImpulses;
+    std::vector<RhiGpuParticlePass::SpawnSubmission>  frameParticleSpawnsScratch;
+    std::vector<RhiGpuParticlePass::VolumeSubmission> frameParticleVolumesScratch;
+    std::vector<QrMediumVolume>                       frameMediumVolumesScratch;
+    std::vector<QrSurfaceStainInfo>                   frameSurfaceStainsScratch;
+    std::vector<QrLiquidWaveImpulseInfo>              frameLiquidWaveImpulsesScratch;
+    std::vector<VolumetricSmokePuff>                  frameUnderwaterCloudPuffsScratch;
+    std::array<LightManager::LightShaft, LightManager::MAX_LIGHT_SHAFTS> godRaysLightShaftsScratch;
     float                                   lastHostWorldUp[3] = { 0.0f, 1.0f, 0.0f };
     bool                                    hasHostWorldUp = false;
     float                                   gpuParticleSimTime = 0.0f;
+    UnderwaterLiquidClouds                  underwaterLiquidClouds;
+    std::atomic<uint32_t>                   waterSlimeMediumVolumeCount{ 0u };
+    std::vector<UnderwaterSmokeEvent>       pendingUnderwaterSmokeEvents;
+    UnderwaterBubbleEmitter                 underwaterSmokeBubbleEmitter;
+    std::vector<VolumetricSmokePuff>        combinedVolumetricSmokePuffs;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;
 
@@ -562,6 +600,9 @@ private:
     mutable std::mutex                      frameStatsMutex;
     uint32_t                                statsRays = 0;
     uint32_t                                statsRaysPerCategory[RAY_STATS_CATEGORY_COUNT] = {};
+    uint32_t                                lastGpuChunkVisMask[RAY_STATS_CHUNK_VIS_WORDS] = {};
+    uint32_t                                lastUploadedSmokePuffCount = 0;
+    bool                                    hasValidGpuChunkFeedback = false;
     uint32_t                                statsFpsX10 = 0;
     float                                   statsSmoothedFps = 0.0f;
     bool                                    statsGpuTimingValid = false;

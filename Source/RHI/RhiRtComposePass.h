@@ -35,6 +35,7 @@ namespace qray
 class Framebuffers;
 class RhiBloomPass;
 class RhiIdTech8GiPass;
+class RhiWaterCausticsPass;
 class RhiDistortionPass;
 class Tonemapping;
 struct DistortionPrimitive;
@@ -244,6 +245,7 @@ public:
 
     void SetBloomPass(RhiBloomPass *pBloom);
     void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
+    void SetWaterCausticsPass(RhiWaterCausticsPass *pWaterCaustics);
     void SetFinalGatherActive(bool active) { finalGatherActive = active; }
     void SetVarianceAntilagActive(bool active) { varianceAntilagActive = active; }
     void SetDistortionPass(RhiDistortionPass *pDistortion);
@@ -336,6 +338,7 @@ public:
         uint32_t upscaledWidth = 0;
         uint32_t upscaledHeight = 0;
         bool filterEnabled = false;
+        bool sssBlurEnabled = true;
         bool glassBlurEnabled = false;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams postEffectParams = {};
@@ -421,6 +424,7 @@ public:
     // returns, so the present's beginTrackingTextureState/ setTextureState pair is all the state
     // churn the image needs).
     nvrhi::ITexture *GetUpscaledTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetSplitReactiveMaskTexture(uint32_t frameIndex) const;
 
     // Drops every slot's image wraps and the twelve sets over them and the per-slot uniform sets on
     // the shared uniform layout, and retires them through the frame context's queue. The caller has
@@ -458,6 +462,7 @@ private:
         nvrhi::BindingSetHandle atrousSet;
         nvrhi::BindingSetHandle interleaveSet;
         nvrhi::BindingSetHandle histogramSet;
+        nvrhi::BindingSetHandle histogramFusedSet;
         nvrhi::BindingSetHandle checkerboardSet;
         nvrhi::BindingSetHandle prepareHdrSet;
         nvrhi::BindingSetHandle glassBlurSet;
@@ -467,6 +472,8 @@ private:
 
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
         nvrhi::ITexture *taauReactiveTexture = nullptr;
+        nvrhi::TextureHandle splitReactiveTexture;
+        bool reactiveMaskCleared = false;
 
         // Set 1: the engine's global uniform never changes, but it is an argument here, so the
         // set follows the pointer the way the other passes' uniform sets do.
@@ -511,6 +518,19 @@ private:
     // first frame of a slot or after a framebuffer re-create). Returns false when a binding cannot
     // be filled - a table/image mismatch, which the module's static assertions make unreachable.
     bool PrepareFramebufferSets(Target &target);
+    struct ComposeTargetFrameData
+    {
+        const uint64_t *imageHandles = nullptr;
+        const uint64_t *imageViews = nullptr;
+        const VkFormat *imageFormats = nullptr;
+        const VkExtent2D *imageExtents = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+    };
+    bool RebuildTargetImages(Target &target, uint32_t frameIndex, const ComposeTargetFrameData &data);
+    bool CreateSplitReactiveTexture(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
 
     struct OpticalCaTransition
     {
@@ -538,6 +558,27 @@ private:
 
     bool CreateDummyResources();
     bool CreateSssBlurResources();
+    bool CreatePrepareHdrIndirectLayout();
+    bool CreatePrepareHdrIndirectResources();
+    bool PreparePrepareHdrIndirectSet(uint32_t frameIndex, nvrhi::ITexture *pScreenRadianceMip0);
+    void RecordPrepareHdrPass(const RenderInputs &inputs,
+                              Target &target,
+                              uint32_t groupsX,
+                              uint32_t groupsY);
+    void ReleaseIndirectResources();
+    bool EnsureLazyPipeline(uint32_t bitIndex,
+                            const char *pShaderFile,
+                            nvrhi::ShaderHandle &shader,
+                            nvrhi::ComputePipelineHandle &pipeline,
+                            std::initializer_list<nvrhi::IBindingLayout *> layouts);
+    bool EnsureGradientReprojectPipeline();
+    bool EnsureGradientImgPipeline();
+    bool EnsureGradientAtrousPipeline();
+    bool EnsureAtrousLfPipeline();
+    bool EnsureGlassBlurPipeline();
+    bool EnsureSssBlurPipeline();
+    bool EnsureInterleavePipeline();
+    bool EnsureTaauPipeline();
     bool PrepareBlurSets(Target &target);
     bool PrepareSssBlurSet(Target &target);
     void RecordSssBlur(nvrhi::ICommandList *pCommandList,
@@ -570,29 +611,49 @@ private:
                              Target &target,
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet,
-                             const rhi::SubpassTimerSink &timerSink);
+                             nvrhi::IBindingSet *pWaterCausticsSet,
+                             const rhi::SubpassTimerSink &timerSink,
+                             bool writeDirectFinal);
     void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
                                      Target &target,
                                      const ComposeDispatchDims &dims);
     void RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                               Target &target,
                               const ComposeDispatchDims &dims,
-                              nvrhi::IBindingSet *pGiComposeSet);
+                              nvrhi::IBindingSet *pGiComposeSet,
+                              nvrhi::IBindingSet *pWaterCausticsSet,
+                              bool writeDirectFinal);
     bool CreateAtrousSpecializations();
+    bool CreateComposeBindingLayouts();
     bool CreateFallbackGiComposeLayout();
     bool CreateFallbackGiComposeSet();
+    bool CreateFallbackWaterCausticsLayout();
+    bool CreateFallbackWaterCausticsSet();
     bool WrapTonemappingBuffers(const Tonemapping *pTonemapping);
     nvrhi::IBindingLayout *GetActiveGiComposeLayout() const;
     nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
-    void CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
-                                         const Target &target,
-                                         uint32_t width,
-                                         uint32_t height);
+    nvrhi::IBindingLayout *GetActiveWaterCausticsLayout() const;
+    nvrhi::IBindingSet *GetWaterCausticsSetForFrame(uint32_t frameIndex) const;
     void RecordExposurePasses(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               const Target &target,
                               uint32_t groupsX,
-                              uint32_t groupsY);
+                              uint32_t groupsY,
+                              bool fuseInterleave);
+    struct ComposeResolveMode
+    {
+        bool fuseInterleave = false;
+        bool dryDirectFinal = false;
+    };
+    void RecordComposePostFilterPasses(const RenderInputs &inputs,
+                                       Target &target,
+                                       uint32_t groupsX,
+                                       uint32_t groupsY,
+                                       const ComposeResolveMode &mode);
+    void RecordComposeRasterOverlay(const RenderInputs &inputs, const Target &target) const;
+    void RestoreComposeFrameImages(nvrhi::ICommandList *pCommandList,
+                                   const Target &target,
+                                   bool filterEnabled) const;
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,
@@ -602,6 +663,13 @@ private:
                         uint32_t groupsZ,
                         const uint32_t *pPushConstant = nullptr,
                         uint32_t pushConstantSize = sizeof(uint32_t));
+    void RecordDispatchIndirect(nvrhi::ICommandList *pCommandList,
+                                nvrhi::IComputePipeline *pPipeline,
+                                std::initializer_list<nvrhi::IBindingSet *> sets,
+                                nvrhi::IBuffer *pIndirectBuffer,
+                                uint64_t offsetBytes,
+                                const uint32_t *pPushConstant = nullptr,
+                                uint32_t pushConstantSize = sizeof(uint32_t));
 
     // Retires the slot's twelve framebuffer sets. Used by the framebuffer re-create path and by
     // ReleaseTargets.
@@ -618,6 +686,7 @@ private:
 
     RhiBloomPass *bloomPass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
+    RhiWaterCausticsPass *waterCausticsPass = nullptr;
     bool finalGatherActive = false;
     bool varianceAntilagActive = false;
     RhiDistortionPass *distortionPass = nullptr;
@@ -658,6 +727,7 @@ private:
     nvrhi::BindingLayoutHandle histogramFramebufferLayout;
     nvrhi::BindingLayoutHandle checkerboardFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareHdrFramebufferLayout;
+    nvrhi::BindingLayoutHandle prepareHdrIndirectLayout;
     nvrhi::BindingLayoutHandle glassBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle sssBlurFramebufferLayout;
     nvrhi::BindingLayoutHandle prepareFinalFramebufferLayout;
@@ -698,6 +768,12 @@ private:
     nvrhi::BufferHandle tonemappingBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle tonemappingUavSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle tonemappingSrvSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BufferHandle glassBlurIndirectBuffers[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle prepareHdrIndirectSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::ITexture *prepareHdrScreenRadianceKeys[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::TextureHandle screenRadianceFallbackTex;
+    bool screenRadianceFallbackCleared = false;
+    uint32_t lazyPipelineFailedMask = 0u;
     uint32_t previousExposureSlot = MAX_FRAMES_IN_FLIGHT;
 
     // The module-owned stand-ins: the real empty set, the 1x1x1 RGBA16F volumetric dummy with its
@@ -718,6 +794,8 @@ private:
     bool giDiffuseDummyCleared = false;
     nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
     nvrhi::BindingSetHandle fallbackGiComposeSet;
+    nvrhi::BindingLayoutHandle fallbackWaterCausticsLayout;
+    nvrhi::BindingSetHandle fallbackWaterCausticsSet;
     nvrhi::TextureHandle reactiveDummyTexture;
     bool reactiveDummyCleared = false;
     OpticalCaTransition opticalCaTransition;

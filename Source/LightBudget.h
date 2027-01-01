@@ -51,6 +51,24 @@ inline void ResolveEffectiveRestirParams(bool idTech8Configured,
     outCandidates = std::clamp(requestedCandidates, 1u, 64u);
 }
 
+// Encodes ShGlobalUniform::restirParams[0]:
+// 0 = Direct ReSTIR off (always NEE), 1 = Direct ReSTIR forced on everywhere,
+// 2 = Direct ReSTIR adaptive (NEE in sparse <=4-light LightGrid cells, ReSTIR in dense cells).
+inline uint32_t ResolveEffectiveRestirMode(bool idTech8Configured,
+                                           uint32_t effectiveRestirEnabled,
+                                           uint32_t requestedAdaptive)
+{
+    if (effectiveRestirEnabled == 0u)
+    {
+        return 0u;
+    }
+    if (!idTech8Configured)
+    {
+        return 2u;
+    }
+    return requestedAdaptive != 0u ? 2u : 1u;
+}
+
 // IEEE-754 safe packing of (poolBase < 262144, 1 <= poolCount <= 3968) into ShLightGridTail::
 // tailInvProb (float): bit 30 is forced to 1 and bit 31 to 0, while the top 7 bits of
 // (poolCount - 1) <= 0xF7F land in exponent bits [29:23] <= 123, so the resulting exponent lies

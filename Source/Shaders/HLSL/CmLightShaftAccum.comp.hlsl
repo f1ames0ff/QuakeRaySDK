@@ -161,13 +161,35 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int2 fullPos = halfRes ? min(pixelPos * 2, renderSize - 1) : pixelPos;
     const int2 cbPix = getCheckerboardPix(fullPos);
     const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
+    const float q2ViewDepth = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).x;
     bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
     float3 uvw = float3((float2(fullPos) + 0.5) / float2(renderSize), 1.0);
     const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
     const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     float maxDepthDist = farPlane;
 
-    if (!sky)
+    uint occW = 0u;
+    uint occH = 0u;
+    occluderDepthTex.GetDimensions(occW, occH);
+    const bool hasOcc = (occW == uint(renderSize.x) && occH == uint(renderSize.y));
+
+    if (q2ViewDepth < 0.0 && hasOcc)
+    {
+        const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
+        if (occDist > 0.0 && occDist < globalUniform.rayLength)
+        {
+            maxDepthDist = occDist;
+            uvw.z = shaftFroxelDistanceToSlice(occDist, nearPlane, farPlane);
+            sky = false;
+        }
+        else
+        {
+            maxDepthDist = farPlane;
+            uvw.z = 1.0;
+            sky = true;
+        }
+    }
+    else if (!sky)
     {
         const float4 surface = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0));
         const float3 surfacePos = surface.xyz;
@@ -184,20 +206,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         maxDepthDist = radialDistance;
         uvw.z = shaftFroxelDistanceToSlice(radialDistance, nearPlane, farPlane);
     }
-    else
+    else if (hasOcc)
     {
-        uint occW = 0u;
-        uint occH = 0u;
-        occluderDepthTex.GetDimensions(occW, occH);
-        if (occW == uint(renderSize.x) && occH == uint(renderSize.y))
+        const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
+        if (occDist > 0.0 && occDist < globalUniform.rayLength)
         {
-            const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
-            if (occDist > 0.0 && occDist < globalUniform.rayLength)
-            {
-                maxDepthDist = occDist;
-                uvw.z = shaftFroxelDistanceToSlice(occDist, nearPlane, farPlane);
-                sky = false;
-            }
+            maxDepthDist = occDist;
+            uvw.z = shaftFroxelDistanceToSlice(occDist, nearPlane, farPlane);
+            sky = false;
         }
     }
 

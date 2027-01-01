@@ -69,6 +69,8 @@
 struct SmokeRayStats
 {
     uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisPad[32 - RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
 };
 
 [[vk::binding(0, SMOKE_RAY_STATS_SET)]] RWStructuredBuffer<SmokeRayStats> smokeRayStats;
@@ -87,17 +89,39 @@ void smokeRayStatsAdd(const uint count)
 
 bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
 {
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    if (maxDistance <= SMOKE_SHADOW_RAY_EPS * 2.0)
+    {
+        return true;
+    }
+
+    const float maxRange = max(globalUniform.rayLength, 16.0);
 
     RayDesc rayDesc;
     rayDesc.Origin    = start;
     rayDesc.Direction = dir;
     rayDesc.TMin      = SMOKE_SHADOW_RAY_EPS;
-    rayDesc.TMax      = max(0.0, maxDistance - SMOKE_SHADOW_RAY_EPS);
+    rayDesc.TMax      = min(max(0.0, maxDistance - SMOKE_SHADOW_RAY_EPS), maxRange);
+
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(ALPHA_TEST_INLINE_HLSLI_)
+    g_q2InlineRayQuery.TraceRayInline(
+        topLevelAS,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
+        globalUniform.rayCullMaskWorld_Shadow | INSTANCE_MASK_REFRACT,
+        rayDesc);
+
+    smokeRayStatsAdd(1u);
+
+    while (g_q2InlineRayQuery.Proceed())
+    {
+    }
+
+    return g_q2InlineRayQuery.CommittedStatus() == COMMITTED_NOTHING;
+#else
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     query.TraceRayInline(topLevelAS,
                          RAY_FLAG_NONE,
-                         globalUniform.rayCullMaskWorld | INSTANCE_MASK_REFRACT,
+                         globalUniform.rayCullMaskWorld_Shadow | INSTANCE_MASK_REFRACT,
                          rayDesc);
 
     smokeRayStatsAdd(1u);
@@ -107,6 +131,43 @@ bool smokeVisible(const float3 start, const float3 dir, const float maxDistance)
     }
 
     return query.CommittedStatus() == COMMITTED_NOTHING;
+#endif
+}
+
+bool smokeSphereOutsidePlane(const float4 plane, const float3 center, const float radius)
+{
+    const float nLen = length(plane.xyz);
+    if (!(nLen > 1e-6))
+    {
+        return false;
+    }
+
+    const float4 normalizedPlane = plane / nLen;
+    return (dot(normalizedPlane.xyz, center) + normalizedPlane.w) < -radius;
+}
+
+// Conservative frustum test against Vulkan clip space (-w <= x, y <= w, 0 <= z <= w).
+// Extracts rows from column vectors via getColumn so CheckMatrixReads.py stays clean.
+bool smokeSphereOutsideFrustum(const float4x4 viewProj, const float3 center, const float radius)
+{
+    const float safeRadius = max(radius, 0.0);
+
+    const float4 c0 = getColumn(viewProj, 0);
+    const float4 c1 = getColumn(viewProj, 1);
+    const float4 c2 = getColumn(viewProj, 2);
+    const float4 c3 = getColumn(viewProj, 3);
+
+    const float4 r0 = float4(c0.x, c1.x, c2.x, c3.x);
+    const float4 r1 = float4(c0.y, c1.y, c2.y, c3.y);
+    const float4 r2 = float4(c0.z, c1.z, c2.z, c3.z);
+    const float4 r3 = float4(c0.w, c1.w, c2.w, c3.w);
+
+    return smokeSphereOutsidePlane(r3 + r0, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r0, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 + r1, center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r1, center, safeRadius) ||
+           smokeSphereOutsidePlane(r2,      center, safeRadius) ||
+           smokeSphereOutsidePlane(r3 - r2, center, safeRadius);
 }
 
 float smokeSafeSolidAngle(float a)
@@ -134,23 +195,13 @@ float3 smokeLightCenter(const ShLightEncoded e, out float radius)
 
     if (e.lightType == LIGHT_TYPE_TEXTURED_AREA)
     {
-        const int numVerts = clamp(int(e.data_2.w), 0, 8);
-
-        float2 uvs[8];
-        uvs[0] = e.data_3.xy;  uvs[1] = e.data_3.zw;
-        uvs[2] = e.data_4.xy;  uvs[3] = e.data_4.zw;
-        uvs[4] = e.data_5.xy;  uvs[5] = e.data_5.zw;
-        uvs[6] = e.data_6.xy;  uvs[7] = e.data_6.zw;
-
-        float2 uvCenter = (float2)0.0;
-        for (int i = 0; i < numVerts; i++)
-        {
-            uvCenter += uvs[i];
-        }
-        uvCenter /= max(float(numVerts), 1.0);
-
-        radius = max(0.025, 0.5 * (length(e.data_0.xyz) + length(e.data_1.xyz)));
-        return e.data_2.xyz + e.data_0.xyz * uvCenter.x + e.data_1.xyz * uvCenter.y;
+        float3 center;
+        float3 unitN;
+        float area;
+        float meanEmiss;
+        float2 midUv;
+        decodeTexturedAreaDiskProxy(e, center, unitN, area, radius, meanEmiss, midUv);
+        return center;
     }
 
     if (e.lightType == LIGHT_TYPE_DTAL_GROUP)
@@ -298,7 +349,7 @@ float3 smokeDirectLightAtEx(const float3 worldPos, const uint cluster, const flo
     {
         const float2 memberRnd = float2(smokeHash(float3(seed, 11.3, 13.7)), smokeHash(float3(seed, 17.9, 23.1)));
         float memberPdf = 1.0;
-        const LightSample lightSample = sampleLightNee(lightSources[bestLight], worldPos, rnd, memberRnd, memberPdf);
+        const LightSample lightSample = sampleLightNeeSecondary(lightSources[bestLight], worldPos, rnd, memberRnd, memberPdf);
         const float dw = memberPdf > 1e-6 ? (lightSample.dw / memberPdf) : 0.0;
 
         if (dw > 0.0)

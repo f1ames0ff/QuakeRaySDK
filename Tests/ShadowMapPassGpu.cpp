@@ -16,6 +16,7 @@
 //
 
 #include "VulkanTestContext.h"
+#include "Generated/ShaderCommonC.h"
 #include "RHI/RhiResources.h"
 #include "RHI/RhiShadowMapPass.h"
 
@@ -33,12 +34,12 @@
 namespace
 {
 
-QrVertex MakeVertex(float x, float y, float z)
+qray::ShVertex MakeVertex(float x, float y, float z)
 {
-    QrVertex v = {};
-    v.position[0] = x;
-    v.position[1] = y;
-    v.position[2] = z;
+    qray::ShVertex v = {};
+    v.posX = x;
+    v.posY = y;
+    v.posZ = z;
     return v;
 }
 
@@ -105,6 +106,134 @@ float ReadDepthTexel(const uint8_t *mapped, size_t rowPitch, uint32_t x, uint32_
     return depth;
 }
 
+void VerifyStaticCacheInstancedOverlay(qray::RhiShadowMapPass &pass,
+                                       nvrhi::IDevice *device,
+                                       nvrhi::ICommandList *cmd,
+                                       nvrhi::IStagingTexture *staging,
+                                       const qray::RhiShadowMapPass::GeometryBuffers &geomBufs,
+                                       const qray::RhiShadowMapPass::DrawBatch &staticBatch)
+{
+    const float sunDown[3] = {0.0f, 0.0f, -1.0f};
+    const float aabbMin[3] = {-10.0f, -10.0f, -10.0f};
+    const float aabbMax[3] = {10.0f, 10.0f, 10.0f};
+
+    qray::RhiShadowMapPass::DrawBatch instancedA = {};
+    MakeTranslationMatrix(-7.0f, 0.0f, 5.0f, instancedA.model);
+    instancedA.indexCount = 3u;
+    instancedA.vertexCount = 3u;
+
+    qray::RhiShadowMapPass::DrawBatch instancedB = {};
+    MakeTranslationMatrix(0.0f, -7.0f, 4.0f, instancedB.model);
+    instancedB.indexCount = 3u;
+    instancedB.vertexCount = 3u;
+
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> staticBatches = {staticBatch};
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> instBatchesA = {instancedA};
+    const std::array<qray::RhiShadowMapPass::DrawBatch, 1> instBatchesB = {instancedB};
+
+    auto renderAndSample = [&](const qray::RhiShadowMapPass::BatchRenderInputs &inputs,
+                               float &outStatic, float &outPosA, float &outPosB) {
+        float vp[16] = {};
+        float depthScale = 0.0f;
+        cmd->open();
+        Require(pass.RenderBatches(cmd, inputs, vp, &depthScale), "Cached RenderBatches failed");
+        cmd->copyTexture(staging, nvrhi::TextureSlice(), pass.GetTexture(), nvrhi::TextureSlice());
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), "waitForIdle failed in static cache regression");
+
+        size_t rowPitch = 0;
+        const auto *mapped = static_cast<const uint8_t *>(
+            device->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &rowPitch));
+        Require(mapped != nullptr, "mapStagingTexture failed in static cache regression");
+        outStatic = ReadDepthTexel(mapped, rowPitch, 2457u, 1638u);
+        outPosA = ReadDepthTexel(mapped, rowPitch, 2457u, 3072u);
+        outPosB = ReadDepthTexel(mapped, rowPitch, 1024u, 1638u);
+        device->unmapStagingTexture(staging);
+    };
+
+    qray::RhiShadowMapPass::BatchRenderInputs inputs = {};
+    inputs.sunDirection = sunDown;
+    inputs.aabbMin = aabbMin;
+    inputs.aabbMax = aabbMax;
+    inputs.staticBatches = staticBatches;
+    inputs.instancedBatches = instBatchesA;
+    inputs.geometryBuffers = geomBufs;
+    inputs.useStaticCache = true;
+    inputs.staticGeneration = 1u;
+
+    const uint64_t buildsBefore = pass.GetStaticCacheBuildCount();
+    float s = 0.0f, a = 0.0f, b = 0.0f;
+
+    // Frame 1: builds static cache once (static triangle only) and overlays instanced A.
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Frame 1 must build the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 1 static depth expected ~0.5");
+    Require(std::fabs(a - 0.25f) < 1e-3f, "Cache frame 1 instanced A depth expected ~0.25");
+    Require(std::fabs(b - 1.0f) < 1e-5f, "Cache frame 1 pos B expected clear 1.0");
+
+    // Frame 2: moving instanced caster to B must reuse static cache without rebuilding it.
+    inputs.instancedBatches = instBatchesB;
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Moving instancedDraws must NOT rebuild the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 2 static depth expected ~0.5");
+    Require(std::fabs(a - 1.0f) < 1e-5f,
+            "Cache frame 2 old instanced A position must be cleared (not baked into static cache), got " +
+                std::to_string(a));
+    Require(std::fabs(b - 0.30f) < 1e-3f,
+            "Cache frame 2 moved instanced B depth expected ~0.30, got " + std::to_string(b));
+
+    // Frame 3: removing instanced caster must restore static-only depth via early-out without rebuild.
+    inputs.instancedBatches = {};
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 1u,
+            "Clearing instancedDraws must NOT rebuild the static shadow map cache");
+    Require(std::fabs(s - 0.5f) < 1e-3f, "Cache frame 3 static depth expected ~0.5");
+    Require(std::fabs(b - 1.0f) < 1e-5f, "Cache frame 3 cleared pos B expected 1.0");
+
+    // Frame 4: bumping staticGeneration must rebuild the static cache.
+    inputs.staticGeneration = 2u;
+    renderAndSample(inputs, s, a, b);
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 2u,
+            "Changing staticGeneration must rebuild the static shadow map cache");
+
+    // Frame 5: Render() with no non-movable draws and only instancedDraws must take uncached path.
+    qray::VertexCollector::GeometryDrawInfo instDraw = {};
+    MakeTranslationMatrix(0.0f, -7.0f, 4.0f, instDraw.model);
+    instDraw.indexCount = 3u;
+    instDraw.vertexCount = 3u;
+    std::vector<qray::VertexCollector::GeometryDrawInfo> instVec = {instDraw};
+
+    qray::RhiShadowMapPass::RenderInputs renderInputs = {};
+    renderInputs.sunDirection = sunDown;
+    renderInputs.aabbMin = aabbMin;
+    renderInputs.aabbMax = aabbMax;
+    renderInputs.geometryBuffers = geomBufs;
+    renderInputs.instancedDraws = &instVec;
+
+    float vp[16] = {};
+    float depthScale = 0.0f;
+    cmd->open();
+    Require(pass.Render(cmd, renderInputs, vp, &depthScale), "Instanced-only Render failed");
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), pass.GetTexture(), nvrhi::TextureSlice());
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "waitForIdle failed in instanced-only Render");
+    Require(pass.GetStaticCacheBuildCount() == buildsBefore + 2u,
+            "Instanced-only Render must NOT build the static shadow map cache");
+
+    size_t rowPitch = 0;
+    const auto *mapped = static_cast<const uint8_t *>(
+        device->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &rowPitch));
+    Require(mapped != nullptr, "mapStagingTexture failed in instanced-only Render");
+    const float directB = ReadDepthTexel(mapped, rowPitch, 1024u, 1638u);
+    device->unmapStagingTexture(staging);
+    Require(std::fabs(directB - 0.30f) < 1e-3f,
+            "Instanced-only Render pos B depth expected ~0.30, got " + std::to_string(directB));
+}
+
 void RunShadowMapGpuVerification(const char *shaderFolder)
 {
     VulkanTestContext gpu;
@@ -131,7 +260,7 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
     // Static vertices:
     //  [0..2] CCW in framebuffer space -> visible at z = 0.0 (expected depth = 0.5).
     //  [3..5] CW in framebuffer space -> front-face culled (expected background depth = 1.0).
-    const std::array<QrVertex, 6> staticVerts = {
+    const std::array<qray::ShVertex, 6> staticVerts = {
         MakeVertex(0.5f, 0.5f, 0.0f),
         MakeVertex(0.5f, 6.5f, 0.0f),
         MakeVertex(6.5f, 0.5f, 0.0f),
@@ -143,7 +272,7 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
 
     // Dynamic non-indexed triangle translated by (-7, 0, 5) into [-6.5, -0.5] x [0.5, 6.5] at z = 5.0
     // (expected depth = 0.25).
-    const std::array<QrVertex, 3> dynamicVerts = {
+    const std::array<qray::ShVertex, 3> dynamicVerts = {
         MakeVertex(0.5f, 0.5f, 0.0f),
         MakeVertex(0.5f, 6.5f, 0.0f),
         MakeVertex(6.5f, 0.5f, 0.0f),
@@ -232,6 +361,8 @@ void RunShadowMapGpuVerification(const char *shaderFolder)
     cmd->close();
     device->executeCommandList(cmd);
     Require(device->waitForIdle(), "waitForIdle failed after second pass");
+
+    VerifyStaticCacheInstancedOverlay(pass, device, cmd, staging, batchInputs.geometryBuffers, staticBatch);
 
     Require(gpu.errors.load() == 0u,
             "Vulkan validation reported " + std::to_string(gpu.errors.load()) + " error(s)");

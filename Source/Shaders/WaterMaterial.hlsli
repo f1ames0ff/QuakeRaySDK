@@ -51,10 +51,14 @@ struct ShWaterParams
     float3 foamColor;
 };
 
-ShWaterParams unpackWaterParams(const ShTriangle tr)
+ShWaterParams unpackWaterParamsRaw(
+    const uint subsurfacePacked,
+    const float4 mc0,
+    const float4 mc1,
+    const float4 mc2)
 {
     ShWaterParams wp;
-    wp.valid          = (tr.subsurfacePacked & WATER_PACKED_VALID_BIT) != 0u;
+    wp.valid          = (subsurfacePacked & WATER_PACKED_VALID_BIT) != 0u;
     wp.mode           = WATER_MODE_AUTO;
     wp.useCustomColor = false;
     wp.color          = globalUniform.waterColorAndDensity.rgb;
@@ -78,15 +82,15 @@ ShWaterParams unpackWaterParams(const ShTriangle tr)
         return wp;
     }
 
-    wp.useCustomColor = (tr.materialColors[1].x >= 0.0);
+    wp.useCustomColor = (mc1.x >= 0.0);
     if (wp.useCustomColor)
     {
-        wp.color = clamp(tr.materialColors[1].xyz, (float3)0.0, (float3)1.0);
+        wp.color = clamp(mc1.xyz, (float3)0.0, (float3)1.0);
     }
-    wp.transparency = clamp(tr.materialColors[1].w, 0.0, 1.0);
-    wp.scrollSpeed  = tr.materialColors[2].xy;
+    wp.transparency = clamp(mc1.w, 0.0, 1.0);
+    wp.scrollSpeed  = mc2.xy;
 
-    const uint packedOptics = uint(max(tr.materialColors[2].z, 0.0));
+    const uint packedOptics = uint(max(mc2.z, 0.0));
     wp.mode = min(packedOptics & 3u, 2u);
     const uint iorCode = (packedOptics >> 2u) & 63u;
     if (iorCode != 0u)
@@ -97,25 +101,37 @@ ShWaterParams unpackWaterParams(const ShTriangle tr)
     wp.thickness  = thickSqrt * thickSqrt * 4.0;
     wp.reflection = (float((packedOptics >> 16u) & 255u) / 255.0) * 2.0;
 
-    const uint packedWaves = uint(max(tr.materialColors[2].w, 0.0));
+    const uint packedWaves = uint(max(mc2.w, 0.0));
     wp.waveSpeed    = (float(packedWaves & 63u) / 63.0) * 4.0;
     wp.waveStrength = (float((packedWaves >> 6u) & 63u) / 63.0) * 4.0;
     wp.waveScale    = 0.1 + (float((packedWaves >> 12u) & 63u) / 63.0) * 3.9;
     wp.flowStretch  = 1.0 + (float((packedWaves >> 18u) & 63u) / 63.0) * 7.0;
 
-    const uint packedFoam = uint(max(tr.materialColors[0].w, 0.0));
+    const uint packedFoam = uint(max(mc0.w, 0.0));
     const float fr = float(packedFoam & 63u) / 63.0;
     const float fg = float((packedFoam >> 6u) & 63u) / 63.0;
     const float fb = float((packedFoam >> 12u) & 63u) / 63.0;
     wp.foamColor = float3(fr * fr, fg * fg, fb * fb);
     wp.foamScale = 0.25 + (float((packedFoam >> 18u) & 63u) / 63.0) * 3.75;
 
-    const uint pw = tr.subsurfacePacked;
+    const uint pw = subsurfacePacked;
     wp.textureBlend  = float(pw & 255u) / 255.0;
     wp.foamIntensity = (float((pw >> 8u) & 255u) / 255.0) * 2.0;
     wp.foamWidth     = 0.05 + (float((pw >> 16u) & 255u) / 255.0) * 1.95;
 
     return wp;
+}
+
+ShWaterParams unpackWaterParams(const ShTriangle tr)
+{
+    return unpackWaterParamsRaw(
+        tr.subsurfacePacked, tr.materialColors[0], tr.materialColors[1], tr.materialColors[2]);
+}
+
+ShWaterParams unpackWaterParamsFromInstance(const ShGeometryInstance inst)
+{
+    return unpackWaterParamsRaw(
+        inst.subsurfacePacked, inst.materialColors[0], inst.materialColors[1], inst.materialColors[2]);
 }
 
 void buildWaterFlowBasis(
@@ -256,21 +272,27 @@ float3 getWaterNormalEnhanced(
     }
 
     const bool sideFlowsDown = isWaterfall || (verticality > 0.35);
+    const float3 activeW = float3(
+        tw.x > 0.02 ? tw.x : 0.0,
+        tw.y > 0.02 ? tw.y : 0.0,
+        tw.z > 0.02 ? tw.z : 0.0);
+    const float activeSum = activeW.x + activeW.y + activeW.z;
+    const float3 nw = (activeSum > 1e-5) ? (activeW / activeSum) : tw;
     float3 worldPerturb = (float3)0.0;
-    if (tw.x > 0.005)
+    if (nw.x > 0.0)
     {
         const float2 pX = sampleWaterWavePlane(float2(py, -pz), uvScale, baseSpeed, stretch, derivU, sideFlowsDown);
-        worldPerturb += tw.x * (axisY * pX.x - worldUp * pX.y);
+        worldPerturb += nw.x * (axisY * pX.x - worldUp * pX.y);
     }
-    if (tw.y > 0.005)
+    if (nw.y > 0.0)
     {
         const float2 pY = sampleWaterWavePlane(float2(px, -pz), uvScale, baseSpeed, stretch, derivU, sideFlowsDown);
-        worldPerturb += tw.y * (axisX * pY.x - worldUp * pY.y);
+        worldPerturb += nw.y * (axisX * pY.x - worldUp * pY.y);
     }
-    if (tw.z > 0.005)
+    if (nw.z > 0.0)
     {
         const float2 pZ = sampleWaterWavePlane(float2(px, py), uvScale, baseSpeed, 1.0, derivU, false);
-        worldPerturb += tw.z * (axisX * pZ.x + axisY * pZ.y);
+        worldPerturb += nw.z * (axisX * pZ.x + axisY * pZ.y);
     }
 
     worldPerturb -= orientedGeomN * dot(worldPerturb, orientedGeomN);
@@ -378,10 +400,15 @@ float computeWaterEdgeProximity(
     const float3 flowRight,
     const float3 flowDir,
     const bool isWaterfall,
-    const float foamWidth)
+    const float foamWidth,
+    const int2 pix)
 {
-    const float maxD = max(foamWidth, 0.02);
     const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
+    if (length(hitPos - globalUniform.cameraPosition.xyz) > 24.0 * unitScale)
+    {
+        return 0.0;
+    }
+    const float maxD = max(foamWidth, 0.02);
     const uint solidMask = globalUniform.rayCullMaskWorld & (~INSTANCE_MASK_REFRACT);
     const float lift = 0.01 * unitScale;
     const float3 probeOrigin = hitPos + trueTriN * lift;
@@ -389,22 +416,25 @@ float computeWaterEdgeProximity(
     const float depthMax = isWaterfall ? (maxD * 0.55) : (maxD * 0.85);
     const float dBack = max(traceClearance(probeOrigin, -trueTriN, depthMax + lift, solidMask) - lift, 0.0);
     float normDist = saturate(dBack / max(depthMax, 1e-3));
+    if (normDist <= 0.30)
+    {
+        return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
+    }
 
+    const float sideSign = (((pix.x + pix.y) & 1) == 0) ? 1.0 : -1.0;
     const float flowDownMax = isWaterfall ? (maxD * 1.45) : maxD;
-    const float3 dirDown = isWaterfall ? flowDir : safeNormalize(flowDir - orientedGeomN * 0.12);
-    const float3 dirUp = isWaterfall ? -flowDir : safeNormalize(-flowDir - orientedGeomN * 0.12);
-    const float3 dirRight = isWaterfall ? flowRight : safeNormalize(flowRight - orientedGeomN * 0.12);
-    const float3 dirLeft = isWaterfall ? -flowRight : safeNormalize(-flowRight - orientedGeomN * 0.12);
+    const float3 probeDirs[2] = {
+        isWaterfall ? flowDir : safeNormalize(flowDir * sideSign - orientedGeomN * 0.12),
+        isWaterfall ? flowRight : safeNormalize(flowRight * sideSign - orientedGeomN * 0.12),
+    };
+    const float probeMaxDs[2] = { flowDownMax, maxD };
 
-    const float dDown = traceClearance(probeOrigin, dirDown, flowDownMax, solidMask);
-    const float dUp = traceClearance(probeOrigin, dirUp, maxD, solidMask);
-    const float dRight = traceClearance(probeOrigin, dirRight, maxD, solidMask);
-    const float dLeft = traceClearance(probeOrigin, dirLeft, maxD, solidMask);
-
-    normDist = min(normDist, saturate(dDown / max(flowDownMax, 1e-3)));
-    normDist = min(normDist, saturate(dUp / maxD));
-    normDist = min(normDist, saturate(dRight / maxD));
-    normDist = min(normDist, saturate(dLeft / maxD));
+    [unroll]
+    for (int p = 0; p < 2; p++)
+    {
+        const float dProbe = traceClearance(probeOrigin, probeDirs[p], probeMaxDs[p], solidMask);
+        normDist = min(normDist, saturate(dProbe / max(probeMaxDs[p], 1e-3)));
+    }
 
     return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
 }
@@ -544,7 +574,11 @@ float3 shadeWaterSurfaceLighting(
 
 float4 shadeWaterSurfaceLayer(
     const ShHitInfo surfHit,
-    const ShTriangle tr,
+    const int wInstId,
+    const int wCustomIdx,
+    const int wGeomIdx,
+    const int wPrimIdx,
+    const uint wTexId,
     const float2 bary,
     const ShWaterParams wp,
     const RayCone rayCone,
@@ -573,16 +607,16 @@ float4 shadeWaterSurfaceLayer(
 
     float3 texColor = (float3)0.0;
     float texCov = 0.0;
-    const uint texId = tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX];
-    if (wantTex && texId != MATERIAL_NO_TEXTURE)
+    if (wantTex && wTexId != MATERIAL_NO_TEXTURE)
     {
+        const ShTriangle tr = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
         const float3 weights = float3(1.0 - bary.x - bary.y, bary);
         float2 uv = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], weights));
         const float3 ripple = waterN - orientedGeomN;
         uv += wp.scrollSpeed * globalUniform.time +
               float2(dot(ripple, flowRight), dot(ripple, flowDir)) * 0.025;
         const DerivativeSet derivs = getTriangleUVDerivativesFromRayCone(tr, trueTriN, rayCone, rayDir);
-        const float4 texSample = getTextureSampleDerivSet(texId, uv, derivs, 0);
+        const float4 texSample = getTextureSampleDerivSet(wTexId, uv, derivs, 0);
 
         texColor = clamp(texSample.rgb * tr.materialColors[0].rgb, (float3)0.0, (float3)1.0);
         if (wp.useCustomColor)
@@ -595,7 +629,7 @@ float4 shadeWaterSurfaceLayer(
 
     float foamCov = 0.0;
     const float edgeMask = wantEdgeFoam
-        ? computeWaterEdgeProximity(surfHit.hitPosition, orientedGeomN, trueTriN, flowRight, flowDir, isWaterfall, wp.foamWidth)
+        ? computeWaterEdgeProximity(surfHit.hitPosition, orientedGeomN, trueTriN, flowRight, flowDir, isWaterfall, wp.foamWidth, pix)
         : 0.0;
     const float dynMask = (effectiveDynFoam > 0.04) ? saturate(effectiveDynFoam * 0.70) : 0.0;
     const float foamMask = max(edgeMask, dynMask);

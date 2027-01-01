@@ -150,26 +150,7 @@ nvrhi::TextureHandle CreatePlaceholderNoiseTexture(nvrhi::IDevice *device,
     desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     desc.keepInitialState = true;
 
-    nvrhi::TextureHandle tex = rhi::createTexture(device, desc, pDebugName);
-    if (tex == nullptr)
-    {
-        return nullptr;
-    }
-
-    nvrhi::CommandListHandle cmd = device->createCommandList();
-    if (cmd == nullptr)
-    {
-        return nullptr;
-    }
-
-    const uint8_t midNoise[4] = { 128u, 128u, 128u, 128u };
-    cmd->open();
-    cmd->writeTexture(tex, 0, 0, midNoise, 4, 4);
-    cmd->setTextureState(tex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
-    cmd->close();
-    device->executeCommandList(cmd, nvrhi::CommandQueue::Graphics);
-    device->waitForIdle();
-    return tex;
+    return rhi::createTexture(device, desc, pDebugName);
 }
 
 struct SkyInitTextures
@@ -180,20 +161,13 @@ struct SkyInitTextures
     nvrhi::ITexture *atmoTrans = nullptr;
     nvrhi::ITexture *cosmic = nullptr;
     nvrhi::ITexture *placeholderCloud = nullptr;
+    nvrhi::ITexture *placeholderNoise3D = nullptr;
+    nvrhi::ITexture *placeholderWeather2D = nullptr;
 };
 
-// Initialize all procedural-sky textures into their declared initialState on the graphics queue
-// before any frame renders so async compute Phase 1b never races on UNDEFINED transitions.
-bool InitializeProceduralSkyTextures(nvrhi::IDevice *device, const SkyInitTextures &tex)
+void RecordProceduralSkyTextureInit(nvrhi::ICommandList *initList, const SkyInitTextures &tex)
 {
-    nvrhi::CommandListHandle initList = device->createCommandList();
-    if (initList == nullptr)
-    {
-        return false;
-    }
-
     const nvrhi::Color zeroColor(0.0f, 0.0f, 0.0f, 0.0f);
-    initList->open();
     initList->clearTextureFloat(tex.cubemap, nvrhi::AllSubresources, zeroColor);
     initList->clearTextureFloat(tex.environment, nvrhi::AllSubresources, zeroColor);
     initList->clearTextureFloat(tex.atmoSky, nvrhi::AllSubresources, zeroColor);
@@ -206,7 +180,50 @@ bool InitializeProceduralSkyTextures(nvrhi::IDevice *device, const SkyInitTextur
         {
             initList->writeTexture(tex.placeholderCloud, face, 0u, zeroTexel, sizeof(zeroTexel));
         }
+        initList->setTextureState(tex.placeholderCloud, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
     }
+    const uint8_t midNoise[4] = { 128u, 128u, 128u, 128u };
+    if (tex.placeholderNoise3D != nullptr)
+    {
+        initList->writeTexture(tex.placeholderNoise3D, 0, 0, midNoise, 4, 4);
+        initList->setTextureState(tex.placeholderNoise3D, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+    }
+    if (tex.placeholderWeather2D != nullptr)
+    {
+        initList->writeTexture(tex.placeholderWeather2D, 0, 0, midNoise, 4, 4);
+        initList->setTextureState(tex.placeholderWeather2D, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+    }
+    initList->setTextureState(tex.cubemap, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    initList->setTextureState(tex.environment, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    initList->setTextureState(tex.atmoSky, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    initList->setTextureState(tex.atmoTrans, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    initList->setTextureState(tex.cosmic, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    initList->commitBarriers();
+}
+
+// Initialize all procedural-sky textures into their declared initialState on the graphics queue
+// before any frame renders so async compute Phase 1b never races on UNDEFINED transitions.
+bool InitializeProceduralSkyTextures(nvrhi::IDevice *device,
+                                     nvrhi::ICommandList *pCommandList,
+                                     const SkyInitTextures &tex)
+{
+    if (pCommandList != nullptr)
+    {
+        RecordProceduralSkyTextureInit(pCommandList, tex);
+        return true;
+    }
+
+    nvrhi::CommandListHandle initList = device->createCommandList();
+    if (initList == nullptr)
+    {
+        return false;
+    }
+
+    initList->open();
+    RecordProceduralSkyTextureInit(initList, tex);
     initList->close();
     device->executeCommandList(initList, nvrhi::CommandQueue::Graphics);
     device->waitForIdle();
@@ -340,6 +357,8 @@ RhiProceduralSkyPass::~RhiProceduralSkyPass()
     cloudLayerSampler = nullptr;
     cloudLayerTexture = nullptr;
     cloudLayerReal = false;
+    onResourcesAllocated = nullptr;
+    resourcesAllocated = false;
 }
 
 bool RhiProceduralSkyPass::CreateShadersAndLayouts()
@@ -422,24 +441,6 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
 
 bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer, nvrhi::ISampler *pCloudLayerSampler)
 {
-    cubemapTexture = CreateCubemapTexture(
-        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass cubemap (RGBA16F 1024, 6x11)");
-    environmentTexture = CreateCubemapTexture(
-        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass env cubemap (RGBA16F 1024, 6x11)");
-    atmoSkyTexture = CreateCubemapTexture(
-        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo sky LUT (RGBA16F 256, 6x1)");
-    atmoTransTexture = CreateCubemapTexture(
-        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo trans LUT (RGBA16F 256, 6x1)");
-    cosmicCubemapTexture = CreateCubemapTexture(
-        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, false, "RhiProceduralSkyPass cosmic cubemap (RGBA16F 1024, 6x11)");
-
-    if (cubemapTexture == nullptr || environmentTexture == nullptr ||
-        atmoSkyTexture == nullptr || atmoTransTexture == nullptr || cosmicCubemapTexture == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cube images");
-        return false;
-    }
-
     const nvrhi::SamplerDesc samplerDesc = nvrhi::SamplerDesc()
         .setMinFilter(true)
         .setMagFilter(true)
@@ -452,15 +453,6 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
         return false;
     }
 
-    placeholderNoise3D = CreatePlaceholderNoiseTexture(
-        device, nvrhi::TextureDimension::Texture3D, "RhiProceduralSkyPass placeholder 3D noise (RGBA8 1^3)");
-    placeholderWeather2D = CreatePlaceholderNoiseTexture(
-        device, nvrhi::TextureDimension::Texture2D, "RhiProceduralSkyPass placeholder 2D weather (RGBA8 1^2)");
-    if (placeholderNoise3D == nullptr || placeholderWeather2D == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass noise placeholders");
-        return false;
-    }
     cloudShapeNoiseTexture = nullptr;
     cloudDetailNoiseTexture = nullptr;
     cloudWeatherTexture = nullptr;
@@ -470,14 +462,33 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
     cloudLayerTexture = pCloudLayer;
     cloudLayerSampler = pCloudLayerSampler != nullptr ? pCloudLayerSampler : skySampler.Get();
     cloudLayerReal = pCloudLayer != nullptr;
-    if (!cloudLayerReal)
+    return true;
+}
+
+bool RhiProceduralSkyPass::CreateCubemapResources(nvrhi::ICommandList *pCommandList)
+{
+    cubemapTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass cubemap (RGBA16F 1024, 6x11)");
+    environmentTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass env cubemap (RGBA16F 1024, 6x11)");
+    atmoSkyTexture = CreateCubemapTexture(
+        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo sky LUT (RGBA16F 256, 6x1)");
+    atmoTransTexture = CreateCubemapTexture(
+        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo trans LUT (RGBA16F 256, 6x1)");
+    cosmicCubemapTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, false, "RhiProceduralSkyPass cosmic cubemap (RGBA16F 1024, 6x11)");
+    placeholderNoise3D = CreatePlaceholderNoiseTexture(
+        device, nvrhi::TextureDimension::Texture3D, "RhiProceduralSkyPass placeholder 3D noise (RGBA8 1^3)");
+    placeholderWeather2D = CreatePlaceholderNoiseTexture(
+        device, nvrhi::TextureDimension::Texture2D, "RhiProceduralSkyPass placeholder 2D weather (RGBA8 1^2)");
+    placeholderCloudLayer = CreatePlaceholderCloudLayer(device);
+
+    if (cubemapTexture == nullptr || environmentTexture == nullptr ||
+        atmoSkyTexture == nullptr || atmoTransTexture == nullptr || cosmicCubemapTexture == nullptr ||
+        placeholderNoise3D == nullptr || placeholderWeather2D == nullptr || placeholderCloudLayer == nullptr)
     {
-        placeholderCloudLayer = CreatePlaceholderCloudLayer(device);
-        if (placeholderCloudLayer == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cloud placeholder");
-            return false;
-        }
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cube images");
+        return false;
     }
 
     const SkyInitTextures initTextures{
@@ -487,11 +498,73 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
         atmoTransTexture.Get(),
         cosmicCubemapTexture.Get(),
         placeholderCloudLayer.Get(),
+        placeholderNoise3D.Get(),
+        placeholderWeather2D.Get(),
     };
-    if (!InitializeProceduralSkyTextures(device, initTextures))
+    if (!InitializeProceduralSkyTextures(device, pCommandList, initTextures))
     {
         LogMessage(print, "Warning: RHI: failed to initialize procedural-sky pass textures");
         return false;
+    }
+    return true;
+}
+
+bool RhiProceduralSkyPass::CreateCubemapBindingSets()
+{
+    for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
+    {
+        atmoSets[frameIndex] = CreateAtmoSet(
+            device, atmoLayout, atmoSkyTexture, atmoTransTexture, paramsBuffers[frameIndex]);
+        cosmicSets[frameIndex] = CreateCosmicSet(
+            device, cosmicLayout, cosmicCubemapTexture, cosmicParamsBuffers[frameIndex]);
+        if (atmoSets[frameIndex] == nullptr || cosmicSets[frameIndex] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass binding set");
+            return false;
+        }
+    }
+    return RebuildSkySets();
+}
+
+void RhiProceduralSkyPass::SetOnResourcesAllocated(std::function<void()> callback)
+{
+    onResourcesAllocated = std::move(callback);
+}
+
+bool RhiProceduralSkyPass::EnsureGpuResourcesAllocated(nvrhi::ICommandList *pCommandList)
+{
+    if (!created)
+    {
+        return false;
+    }
+    if (resourcesAllocated)
+    {
+        return true;
+    }
+
+    if (!CreateCubemapResources(pCommandList) || !CreateCubemapBindingSets())
+    {
+        for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
+        {
+            skySets[frameIndex] = nullptr;
+            atmoSets[frameIndex] = nullptr;
+            cosmicSets[frameIndex] = nullptr;
+        }
+        placeholderCloudLayer = nullptr;
+        placeholderWeather2D = nullptr;
+        placeholderNoise3D = nullptr;
+        cosmicCubemapTexture = nullptr;
+        atmoTransTexture = nullptr;
+        atmoSkyTexture = nullptr;
+        environmentTexture = nullptr;
+        cubemapTexture = nullptr;
+        return false;
+    }
+
+    resourcesAllocated = true;
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
     }
     return true;
 }
@@ -551,18 +624,8 @@ bool RhiProceduralSkyPass::CreatePipelinesAndPerFrameResources()
             LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass params buffer");
             return false;
         }
-
-        atmoSets[frameIndex] = CreateAtmoSet(
-            device, atmoLayout, atmoSkyTexture, atmoTransTexture, paramsBuffers[frameIndex]);
-        cosmicSets[frameIndex] = CreateCosmicSet(
-            device, cosmicLayout, cosmicCubemapTexture, cosmicParamsBuffers[frameIndex]);
-        if (atmoSets[frameIndex] == nullptr || cosmicSets[frameIndex] == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass binding set");
-            return false;
-        }
     }
-    return RebuildSkySets();
+    return true;
 }
 
 bool RhiProceduralSkyPass::Create(nvrhi::IDevice *pDevice,
@@ -663,7 +726,7 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
     cloudLayerTexture = pTexture;
     cloudLayerSampler = pSampler;
     cloudLayerReal = true;
-    if (!RebuildSkySets())
+    if (resourcesAllocated && !RebuildSkySets())
     {
         return false;
     }
@@ -697,7 +760,7 @@ bool RhiProceduralSkyPass::SetCloudNoise(nvrhi::ITexture *pShapeTexture,
     cloudWeatherTexture = pWeatherTexture;
     cloudNoiseSampler = pNoiseSampler;
     cloudNoiseReal = true;
-    if (!RebuildSkySets())
+    if (resourcesAllocated && !RebuildSkySets())
     {
         return false;
     }
@@ -984,6 +1047,11 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
     lastSkyFaceCount = 0;
 
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    if (!EnsureGpuResourcesAllocated(pCommandList))
     {
         return;
     }

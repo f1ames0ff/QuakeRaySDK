@@ -46,9 +46,9 @@ enum class LightSetAccess : uint32_t
     // Every writable binding as an SRV / sampled image: reflect/refract, indirect specular,
     // GI upscale, volumetric smoke, raster smoke/particles, GPU particles / fluid resolve.
     ReadOnly = 0,
-    // RtRaygenDirect (+ initial candidate pass): ReSTIR reservoirs (17).
+    // CmDirect (+ CmDirectInitial): ReSTIR reservoirs (17).
     DirectRestir,
-    // RtQ2Indirect: q2RadianceCachePut (19 + 22).
+    // CmQ2Indirect: q2RadianceCachePut (19 + 22).
     IndirectWrc,
     // CmFinalGather: q2RadianceCacheGetOrClaimSlot exchanges radianceCacheActiveTags (22) only.
     FinalGatherClaim,
@@ -167,6 +167,8 @@ constexpr LightSetAccess LightShaftVolume = LightSetAccess::FroxelFill;
 constexpr LightSetAccess RasterOverlay = LightSetAccess::ReadOnly;
 constexpr LightSetAccess VolumetricSmoke = LightSetAccess::ReadOnly;
 constexpr LightSetAccess GpuParticles = LightSetAccess::ReadOnly;
+constexpr LightSetAccess WaterCaustics = LightSetAccess::ReadOnly;
+constexpr LightSetAccess WaterMurk = LightSetAccess::ReadOnly;
 } // namespace LightSetConsumer
 
 static_assert(LIGHT_SET_WRITABLE_BINDING_COUNT == 10u, "set 6 exposes ten writable bindings");

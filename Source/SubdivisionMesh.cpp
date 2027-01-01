@@ -1477,6 +1477,103 @@ uint32_t LerpPackedColor(uint32_t c0, uint32_t c1, uint32_t c2, float b0, float 
     return out;
 }
 
+Vec3 GetVertPos(const QrVertex &v) noexcept
+{
+    return { v.position[0], v.position[1], v.position[2] };
+}
+
+Vec3 GetVertPos(const ShVertex &v) noexcept
+{
+    return { v.posX, v.posY, v.posZ };
+}
+
+Vec3 GetVertNormal(const QrVertex &v) noexcept
+{
+    return { v.normal[0], v.normal[1], v.normal[2] };
+}
+
+Vec3 GetVertNormal(const ShVertex &v) noexcept
+{
+    float n[3] = {};
+    UnpackSubdOctNormalU32(v.packedNormal, n);
+    return { n[0], n[1], n[2] };
+}
+
+void GetVertUvs(const QrVertex &v, float uv0[2], float uv1[2], float uv2[2]) noexcept
+{
+    uv0[0] = v.texCoord[0];
+    uv0[1] = v.texCoord[1];
+    uv1[0] = v.texCoordLayer1[0];
+    uv1[1] = v.texCoordLayer1[1];
+    uv2[0] = v.texCoordLayer2[0];
+    uv2[1] = v.texCoordLayer2[1];
+}
+
+void GetVertUvs(const ShVertex &v, float uv0[2], float uv1[2], float uv2[2]) noexcept
+{
+    uv0[0] = v.texCoordU;
+    uv0[1] = v.texCoordV;
+    uv1[0] = v.texCoordLayer1U;
+    uv1[1] = v.texCoordLayer1V;
+    uv2[0] = v.texCoordLayer2U;
+    uv2[1] = v.texCoordLayer2V;
+}
+
+void WriteEvalVert(QrVertex &outV,
+                   const Vec3 &pOut,
+                   const Vec3 &nSubd,
+                   const float uv0[2],
+                   const float uv1[2],
+                   const float uv2[2],
+                   uint32_t packedColor,
+                   uint32_t cluster,
+                   uint32_t lightStyles) noexcept
+{
+    outV = {};
+    outV.position[0] = pOut.x;
+    outV.position[1] = pOut.y;
+    outV.position[2] = pOut.z;
+    outV.normal[0] = nSubd.x;
+    outV.normal[1] = nSubd.y;
+    outV.normal[2] = nSubd.z;
+    for (int i = 0; i < 2; ++i)
+    {
+        outV.texCoord[i] = uv0[i];
+        outV.texCoordLayer1[i] = uv1[i];
+        outV.texCoordLayer2[i] = uv2[i];
+    }
+    outV.packedColor = packedColor;
+    outV.cluster = cluster;
+    outV.lightStyles = lightStyles;
+}
+
+void WriteEvalVert(ShVertex &outV,
+                   const Vec3 &pOut,
+                   const Vec3 &nSubd,
+                   const float uv0[2],
+                   const float uv1[2],
+                   const float uv2[2],
+                   uint32_t packedColor,
+                   uint32_t cluster,
+                   uint32_t lightStyles) noexcept
+{
+    const float nArr[3] = { nSubd.x, nSubd.y, nSubd.z };
+    outV = {};
+    outV.posX = pOut.x;
+    outV.posY = pOut.y;
+    outV.posZ = pOut.z;
+    outV.packedNormal = PackSubdOctNormalU32(nArr);
+    outV.texCoordU = uv0[0];
+    outV.texCoordV = uv0[1];
+    outV.texCoordLayer1U = uv1[0];
+    outV.texCoordLayer1V = uv1[1];
+    outV.texCoordLayer2U = uv2[0];
+    outV.texCoordLayer2V = uv2[1];
+    outV.packedColor = packedColor;
+    outV.cluster = cluster;
+    outV.lightStyles = lightStyles;
+}
+
 template <typename TVert>
 void EvalSubdVertexCommon(const TVert *pCoarse,
                           const SubdStencilTable &table,
@@ -1496,14 +1593,16 @@ void EvalSubdVertexCommon(const TVert *pCoarse,
     {
         const ShSubdWeightEntry &w = table.weights[posOffset + k];
         const TVert &src = pCoarse[w.baseVertex];
-        pCC.x += src.position[0] * w.weight;
-        pCC.y += src.position[1] * w.weight;
-        pCC.z += src.position[2] * w.weight;
+        const Vec3 sp = GetVertPos(src);
+        pCC.x += sp.x * w.weight;
+        pCC.y += sp.y * w.weight;
+        pCC.z += sp.z * w.weight;
         if (normCount == 0u)
         {
-            nAcc.x += src.normal[0] * w.weight;
-            nAcc.y += src.normal[1] * w.weight;
-            nAcc.z += src.normal[2] * w.weight;
+            const Vec3 sn = GetVertNormal(src);
+            nAcc.x += sn.x * w.weight;
+            nAcc.y += sn.y * w.weight;
+            nAcc.z += sn.z * w.weight;
         }
     }
     if (normCount > 0u)
@@ -1511,10 +1610,10 @@ void EvalSubdVertexCommon(const TVert *pCoarse,
         for (uint32_t k = 0u; k < normCount; ++k)
         {
             const ShSubdWeightEntry &w = table.weights[desc.normWeightOffset + k];
-            const TVert &src = pCoarse[w.baseVertex];
-            nAcc.x += src.normal[0] * w.weight;
-            nAcc.y += src.normal[1] * w.weight;
-            nAcc.z += src.normal[2] * w.weight;
+            const Vec3 sn = GetVertNormal(pCoarse[w.baseVertex]);
+            nAcc.x += sn.x * w.weight;
+            nAcc.y += sn.y * w.weight;
+            nAcc.z += sn.z * w.weight;
         }
     }
     const Vec3 nSubd = SafeNormalize(nAcc);
@@ -1531,8 +1630,8 @@ void EvalSubdVertexCommon(const TVert *pCoarse,
         {
             const ShSubdWeightEntry &w = table.weights[phongOffset + k];
             const TVert &src = pCoarse[w.baseVertex];
-            const Vec3 d{ src.position[0] - pCC.x, src.position[1] - pCC.y, src.position[2] - pCC.z };
-            const Vec3 nk{ src.normal[0], src.normal[1], src.normal[2] };
+            const Vec3 d = Sub(GetVertPos(src), pCC);
+            const Vec3 nk = GetVertNormal(src);
             proj += w.weight * Dot(d, nk);
             maxDistSq = std::max(maxDistSq, LenSq(d));
         }
@@ -1548,41 +1647,45 @@ void EvalSubdVertexCommon(const TVert *pCoarse,
     const TVert &c1 = pCoarse[desc.corner1];
     const TVert &c2 = pCoarse[desc.corner2];
 
-    outV = {};
-    outV.position[0] = pOut.x;
-    outV.position[1] = pOut.y;
-    outV.position[2] = pOut.z;
-    outV.normal[0] = nSubd.x;
-    outV.normal[1] = nSubd.y;
-    outV.normal[2] = nSubd.z;
+    float c0Uv0[2] = {}, c0Uv1[2] = {}, c0Uv2[2] = {};
+    float c1Uv0[2] = {}, c1Uv1[2] = {}, c1Uv2[2] = {};
+    float c2Uv0[2] = {}, c2Uv1[2] = {}, c2Uv2[2] = {};
+    GetVertUvs(c0, c0Uv0, c0Uv1, c0Uv2);
+    GetVertUvs(c1, c1Uv0, c1Uv1, c1Uv2);
+    GetVertUvs(c2, c2Uv0, c2Uv1, c2Uv2);
+    float uv0[2] = {};
+    float uv1[2] = {};
+    float uv2[2] = {};
     for (int i = 0; i < 2; ++i)
     {
-        outV.texCoord[i] = c0.texCoord[i] * b0 + c1.texCoord[i] * b1 + c2.texCoord[i] * b2;
-        outV.texCoordLayer1[i] = c0.texCoordLayer1[i] * b0 + c1.texCoordLayer1[i] * b1 + c2.texCoordLayer1[i] * b2;
-        outV.texCoordLayer2[i] = c0.texCoordLayer2[i] * b0 + c1.texCoordLayer2[i] * b1 + c2.texCoordLayer2[i] * b2;
+        uv0[i] = c0Uv0[i] * b0 + c1Uv0[i] * b1 + c2Uv0[i] * b2;
+        uv1[i] = c0Uv1[i] * b0 + c1Uv1[i] * b1 + c2Uv1[i] * b2;
+        uv2[i] = c0Uv2[i] * b0 + c1Uv2[i] * b1 + c2Uv2[i] * b2;
     }
-    outV.packedColor = LerpPackedColor(c0.packedColor, c1.packedColor, c2.packedColor, b0, b1, b2);
-    const TVert &dom = (b1 >= b0 && b1 >= b2) ? c1 : ((b2 >= b0) ? c2 : c0);
-    outV.cluster = dom.cluster;
-    outV.lightStyles = dom.lightStyles;
 
+    const uint32_t packedColor = LerpPackedColor(c0.packedColor, c1.packedColor, c2.packedColor, b0, b1, b2);
+    const TVert &dom = (b1 >= b0 && b1 >= b2) ? c1 : ((b2 >= b0) ? c2 : c0);
+    uint32_t outCluster = dom.cluster & 0xFFFFu;
+    uint32_t packed16 = 0u;
+    if (options.bakedNormalBasis)
+    {
+        const Vec3 n0 = GetVertNormal(c0);
+        const Vec3 n1 = GetVertNormal(c1);
+        const Vec3 n2 = GetVertNormal(c2);
+        const Vec3 bn = SafeNormalize({
+            n0.x * b0 + n1.x * b1 + n2.x * b2,
+            n0.y * b0 + n1.y * b1 + n2.y * b2,
+            n0.z * b0 + n1.z * b1 + n2.z * b2,
+        });
+        const float arr[3] = { bn.x, bn.y, bn.z };
+        packed16 = static_cast<uint32_t>(PackSubdOctNormalU16(arr));
+        outCluster |= (packed16 << 16u);
+    }
     if (outPackedBaseN != nullptr)
     {
-        if (options.bakedNormalBasis)
-        {
-            const Vec3 bn = SafeNormalize({
-                c0.normal[0] * b0 + c1.normal[0] * b1 + c2.normal[0] * b2,
-                c0.normal[1] * b0 + c1.normal[1] * b1 + c2.normal[1] * b2,
-                c0.normal[2] * b0 + c1.normal[2] * b1 + c2.normal[2] * b2,
-            });
-            const float arr[3] = { bn.x, bn.y, bn.z };
-            *outPackedBaseN = PackSubdOctNormalU32(arr);
-        }
-        else
-        {
-            *outPackedBaseN = 0u;
-        }
+        *outPackedBaseN = packed16;
     }
+    WriteEvalVert(outV, pOut, nSubd, uv0, uv1, uv2, packedColor, outCluster, dom.lightStyles);
 }
 
 } // namespace
@@ -1799,13 +1902,7 @@ void EvaluateSubdivisionShVertexCpu(const ShVertex *pCoarseVertices,
     outVertices.resize(table.subdVertexCount);
     for (uint32_t i = 0u; i < table.subdVertexCount; ++i)
     {
-        uint32_t packed = 0u;
-        EvalSubdVertexCommon(pCoarseVertices, table, table.outVerts[i], options, outVertices[i], &packed);
-        outVertices[i].position[3] = 0.0f;
-        outVertices[i].normal[3] = 0.0f;
-        outVertices[i].__pad0 = packed;
-        outVertices[i].__pad1 = 0u;
-        outVertices[i].__pad2 = 0u;
+        EvalSubdVertexCommon(pCoarseVertices, table, table.outVerts[i], options, outVertices[i], nullptr);
     }
 }
 

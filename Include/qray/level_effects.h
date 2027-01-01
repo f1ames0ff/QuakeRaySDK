@@ -590,6 +590,8 @@ inline const char *RenderModeKeyName(uint32_t mode)
         return "nail_3d";
     case QR_GPU_PARTICLE_RENDER_GLOW_ORB:
         return "glow_orb";
+    case QR_GPU_PARTICLE_RENDER_BUBBLE:
+        return "bubble";
     case QR_GPU_PARTICLE_RENDER_SPARK:
     default:
         return "spark";
@@ -622,6 +624,8 @@ inline uint32_t RenderModeFromName(std::string_view value, uint32_t fallback)
         { "glow_orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
         { "orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
         { "6", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+        { "bubble", QR_GPU_PARTICLE_RENDER_BUBBLE },
+        { "7", QR_GPU_PARTICLE_RENDER_BUBBLE },
     };
     const std::string lower = detail::Lowercase(detail::TextOf(value));
     for (const Alias &a : kAliases)
@@ -714,6 +718,13 @@ inline GpuLayer ToGpuLayer(const GpuEmitterSpec &g)
     b.drag = g.drag;
     b.restitution = g.restitution;
     b.friction = g.friction;
+    if (b.renderMode == QR_GPU_PARTICLE_RENDER_BUBBLE)
+    {
+        b.mediumResponse.buoyancy = 0.85f;
+        b.mediumResponse.dragScale = 1.2f;
+        b.mediumResponse.entrySpeedRetention = 0.5f;
+        b.mediumResponse.turbulenceScale = 0.9f;
+    }
     return out;
 }
 

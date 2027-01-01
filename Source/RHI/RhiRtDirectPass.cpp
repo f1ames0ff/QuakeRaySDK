@@ -33,6 +33,7 @@
 #include "../TransparencyFroxelVolume.h"
 
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -44,44 +45,17 @@ using namespace qray;
 namespace
 {
 
-// The five engine blobs, by the file names the shader build writes into the folder the host passes
-// in (ShaderManager.cpp:41-49). The direct raygen is `RtRaygenDirect.rgen.spv`; the other four are
-// the same stage set the primary pass loads. `RtMiss` is never entered by this raygen - its rays
-// are shadow rays with `RAY_FLAG_SKIP_CLOSEST_HIT_SHADER`, and the misses they can reach are
-// SBT_INDEX_MISS_SHADOW = 1 (RaygenCommon.hlsli:465-473) - but it is loaded and tabled anyway: the
-// engine's SBT indices are fixed, so `RtMiss` has to fill index 0 for the shadow miss to stay at
-// index 1.
-const char *const RAYGEN_SHADER_FILE_NAME = "RtRaygenDirect.rgen.spv";
+// Direct lighting compute shaders (Compute + inline RayQuery) and the ReSTIR initial/temporal
+// dispatch 1 of 2. Hit/miss shaders are no longer needed since alpha-tested and glass shadow
+// evaluation now runs inline in the compute shaders via AlphaTestInline.hlsli.
+const char *const RAYGEN_SHADER_FILE_NAME = "CmDirect.comp.spv";
 // Direct ReSTIR dispatch 1 of 2: initial candidates, canonical shadow test, temporal reuse.
-const char *const RESTIR_INITIAL_SHADER_FILE_NAME = "RtRaygenDirectInitial.rgen.spv";
-const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
-const char *const SHADOW_MISS_SHADER_FILE_NAME = "RtMissShadowCheck.rmiss.spv";
-const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
-const char *const ANY_HIT_SHADER_FILE_NAME = "RtAlphaTest.rahit.spv";
-const char *const ANY_HIT_SHADOW_SHADER_FILE_NAME = "RtAlphaTestShadow.rahit.spv";
+const char *const RESTIR_INITIAL_SHADER_FILE_NAME = "CmDirectInitial.comp.spv";
 
-// Distinct export names are mandatory on Vulkan at this pin: the backend keys the pipeline's
-// shader groups by PipelineShaderDesc::exportName, falling back to the shader entry name
-// (vulkan-raytracing.cpp:1593-1603), and every engine blob's entry point is "main"
-// (RhiPipeline.cpp:23-24). The hit group's export name is asserted non-empty (:1641), and the two
-// hit groups need distinct names although they share the closest-hit shader - the order of the
-// addHitGroup calls is what makes offset 0 the fully-opaque group and offset 1 the alpha-tested
-// one, which is the order the engine's instance records address
-// (instanceShaderBindingTableRecordOffset 0/1, ASManager.cpp:976-991). The names carry this
-// module's prefix so a message or a capture can tell the two pipelines' groups apart.
-const char *const RAYGEN_EXPORT_NAME = "RhiRtDirectRGen";
-const char *const RESTIR_INITIAL_EXPORT_NAME = "RhiRtDirectRestirInitialRGen";
-const char *const MISS_EXPORT_NAME = "RhiRtDirectRMiss";
-const char *const SHADOW_MISS_EXPORT_NAME = "RhiRtDirectRMissShadow";
-const char *const HIT_GROUP_OPAQUE_EXPORT_NAME = "RhiRtDirectRClsOpaque";
-const char *const HIT_GROUP_ALPHA_TESTED_EXPORT_NAME = "RhiRtDirectRClsOpaqueAlphaTested";
-const char *const HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME = "RhiRtDirectRClsShadowOpaque";
-const char *const HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME = "RhiRtDirectRClsShadowAlphaTested";
-
-// The engine's RT set order (RayTracingPipeline.cpp:62-86), the same numbers every RT shader
-// transcribes as DESC_SET_*. The order is NOT the raster passes' order and is what the pipeline's
-// addBindingLayout calls have to follow, because the pinned backend's legacy binding mode makes the
-// list position the descriptor set number (vulkan-resource-bindings.cpp:1090-1099).
+// Shared descriptor-set order transcribed as DESC_SET_* by the compute RT shaders. The order is
+// NOT the raster passes' order and is what the pipeline's bindingLayouts order has to follow,
+// because the pinned backend's legacy binding mode makes the list position the descriptor set
+// number (vulkan-resource-bindings.cpp:1090-1099).
 constexpr uint32_t SET_TLAS = 0;
 constexpr uint32_t SET_FRAMEBUFFERS = 1;
 constexpr uint32_t SET_GLOBAL_UNIFORM = 2;
@@ -103,24 +77,8 @@ static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 
     PIPELINE_SET_COUNT == 13,
               "the RT set order is frozen by the engine's RT shaders");
 
-// The 12 images `RtRaygenDirect.rgen` references, measured 2026-09-25 with `spirv-dis` over the
-// blob the current sources build to (the command of GenerateShaders.py:157-164, dxc from Vulkan
-// SDK 1.4.321.1). The three UAVs first (the blob's set-1 storage images), then the nine SRVs (its
-// sampled images); the entry-point interface and the descriptor decorations name exactly these and
-// no other set-1 binding. The array order is not a requirement of NVRHI - a binding set's items are
-// keyed by slot - it only groups the writes and the reads the way the raygen uses them.
-//
-// The engine binding numbers are the identity for the UAVs (`ShFramebuffers_Bindings[index]`) and
-// `124 + index` for the sampled views (`ShFramebuffers_Sampled_Bindings[index]`), so the table
-// carries the image index and the kind and the module derives both the layout item and the set
-// item from the generated arrays; a hand-written binding number could drift from the shader build,
-// the generated ones cannot.
-//
-// The A4.2a shader-side fix is what makes this list 12 items and not 13: the sampled view of the
-// view direction (raw binding 147, the same image as the UAV at 23) is gone from the blob, so no
-// image is bound as both an SRV and a UAV and the set has no layout conflict (a42_recon.md §0.1.1,
-// §7.1). The sampled screen emission (185) is not on the list either - DXC dead-strips that load,
-// because the raygen never reads `surf.emission` (a42_recon.md §1).
+// The framebuffer bindings `CmDirect.comp` and `CmDirectInitial.comp` reference (UAVs first, then
+// sampled G-buffer SRVs).
 struct FramebufferBinding
 {
     FramebufferImageIndex image;
@@ -161,11 +119,8 @@ uint32_t GetFramebufferRawBinding(const FramebufferBinding &binding)
                          : ShFramebuffers_Sampled_Bindings[binding.image];
 }
 
-// Set 3's bindings: vertex data, indices and the geometry-instance buffer the alpha-tested any-hit
-// (`RtAlphaTest.rahit`) fetches triangles through when a shadow ray enters its group. Binding 5
-// (`geomIndexPrevToCur`) is left out because the any-hit's module does not reference it (measured:
-// the blob declares set 3 bindings 0-4); the rest are the declarations of VertexData.hlsli. The
-// list is the primary pass's, because the layout handle and the buffers are the primary's.
+// Set 3's bindings: vertex data, indices and the geometry-instance buffer `AlphaTestInline.hlsli`
+// fetches triangles through during inline shadow queries. Matches primary pass's set-3 layout.
 constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
 constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
 {
@@ -177,18 +132,6 @@ constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
     BINDING_PREV_POSITIONS_BUFFER_DYNAMIC,
     BINDING_PREV_INDEX_BUFFER_DYNAMIC,
 };
-
-// The engine's pipeline-wide RT limits (RayTracingPipeline.cpp:203 and the measured blob structs):
-// recursion depth 2; the payload is ShPayload = {float2 baryCoords; uint instIdAndIndex; uint
-// geomAndPrimIndex} = 16 B and the hit attribute HitAttributes = {float2 inBaryCoords} = 8 B
-// (Structs.hlsli:47-62). The direct raygen and the shadow miss statically carry only
-// ShPayloadShadow = {float3 transmittance; uint isShadowed; float3 glassNormal; float
-// glassDistance; float4 glassParams} = 48 B, while `RtMiss` and `RtClsOpaque` use the 16 B
-// `g_payload`, so the pipeline union is 48 B. NVRHI's two size fields are D3D12-only at this pin, so
-// on Vulkan they are documentation; they are kept exact for a future backend switch.
-constexpr uint32_t MAX_RECURSION_DEPTH = 2;
-constexpr uint32_t MAX_PAYLOAD_SIZE = 16 * sizeof(float);
-constexpr uint32_t MAX_ATTRIBUTE_SIZE = 2 * sizeof(float);
 
 // The eight device-local engine buffers of set 6, in the order of `LightManager::Buffers` and of
 // the engine's own descriptor writes (LightManager::CreateDescriptors / UpdateDescriptors): the
@@ -423,8 +366,7 @@ nvrhi::BindingLayoutDesc BuildLightLayoutDesc(rhi::LightSetAccess access)
     nvrhi::BindingLayoutDesc desc;
     desc.visibility = rhi::LightSetIsAsyncComputeProfile(access)
                           ? nvrhi::ShaderType::Compute
-                          : (nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
-                             nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute);
+                          : (nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute);
     desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                .setShaderResourceOffset(0)
                                .setUnorderedAccessViewOffset(0));
@@ -465,11 +407,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
         device->waitForIdle();
     }
 
-    // The shader table holds a reference to its pipeline (vulkan-backend.h:959), so it goes first;
-    // both are reference-counted and the order below only documents the dependency.
-    shaderTable = nullptr;
+    // The compute pipelines are released directly; the host waits for idle before destroying.
     pipeline = nullptr;
-    restirInitialShaderTable = nullptr;
     restirInitialPipeline = nullptr;
 
     for (Target &target : targets)
@@ -549,11 +488,6 @@ RhiRtDirectPass::~RhiRtDirectPass()
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     gridBuildDispatchCount = 0;
-    shadowAnyHitShader = nullptr;
-    anyHitShader = nullptr;
-    closestHitShader = nullptr;
-    shadowMissShader = nullptr;
-    missShader = nullptr;
     raygenShader = nullptr;
     restirInitialShader = nullptr;
 }
@@ -637,13 +571,8 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, raygenShader) ||
-        !LoadShader(RESTIR_INITIAL_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, restirInitialShader) ||
-        !LoadShader(MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, missShader) ||
-        !LoadShader(SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, shadowMissShader) ||
-        !LoadShader(CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, closestHitShader) ||
-        !LoadShader(ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, anyHitShader) ||
-        !LoadShader(ANY_HIT_SHADOW_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, shadowAnyHitShader))
+    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader) ||
+        !LoadShader(RESTIR_INITIAL_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, restirInitialShader))
     {
         return false;
     }
@@ -653,7 +582,7 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!CreateRayTracingPipelines())
+    if (!CreateLightingPipelines())
     {
         return false;
     }
@@ -661,6 +590,41 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
     created = true;
     return true;
 }
+
+namespace
+{
+void BeginDirectFramebufferTracking(nvrhi::ICommandList *pCommandList,
+                                    const nvrhi::TextureHandle textures[],
+                                    bool gbuffersPreTransitioned)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const nvrhi::ResourceStates initState =
+            (gbuffersPreTransitioned && !FRAMEBUFFER_BINDINGS[i].isUAV)
+                ? nvrhi::ResourceStates::NonPixelShaderResource
+                : nvrhi::ResourceStates::UnorderedAccess;
+        pCommandList->beginTrackingTextureState(textures[i], nvrhi::AllSubresources, initState);
+    }
+}
+
+void RestoreDirectFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                    const nvrhi::TextureHandle textures[],
+                                    bool gbuffersPreTransitioned)
+{
+    if (gbuffersPreTransitioned)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                textures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+} // namespace
 
 void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
                              uint32_t frameIndex,
@@ -705,72 +669,60 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    if (pipeline == nullptr)
     {
-        const nvrhi::ResourceStates initState =
-            (gbuffersPreTransitioned && !FRAMEBUFFER_BINDINGS[i].isUAV)
-                ? nvrhi::ResourceStates::NonPixelShaderResource
-                : nvrhi::ResourceStates::UnorderedAccess;
-        pCommandList->beginTrackingTextureState(target.framebufferTextures[i], nvrhi::AllSubresources, initState);
+        return;
     }
+
+    BeginDirectFramebufferTracking(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 
     textureTable->TrackPendingTextures(pCommandList);
 
-    nvrhi::rt::State state;
-    state.addBindingSet(target.tlasSet);                          // 0
-    state.addBindingSet(target.framebufferSet);                   // 1
-    state.addBindingSet(target.uniformSet);                       // 2
-    state.addBindingSet(target.vertexDataSet);                    // 3
-    state.addBindingSet(textureTable->GetTable());                // 4
-    state.addBindingSet(primaryPass->GetHoleSet());                               // 5
+    nvrhi::ComputeState state;
+    state.addBindingSet(target.tlasSet);                                              // 0
+    state.addBindingSet(target.framebufferSet);                                       // 1
+    state.addBindingSet(target.uniformSet);                                           // 2
+    state.addBindingSet(target.vertexDataSet);                                        // 3
+    state.addBindingSet(textureTable->GetTable());                                    // 4
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 5
     state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
-    state.addBindingSet(primaryPass->GetHoleSet());                               // 7
-    state.addBindingSet(primaryPass->GetHoleSet());               // 8
-    state.addBindingSet(primaryPass->GetHoleSet());               // 9
-    state.addBindingSet(primaryPass->GetHoleSet());               // 10
-    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(cloudShadowBinding.GetSet());             // 12
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 7
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 8
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 9
+    state.addBindingSet(primaryPass->GetHoleSet());                                   // 10
+    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));                     // 11
+    state.addBindingSet(cloudShadowBinding.GetSet());                                 // 12
 
-    DispatchDirectRayTracing(pCommandList, state, width, height);
+    DispatchDirectCompute(pCommandList, state, width, height);
 
-    if (!gbuffersPreTransitioned)
-    {
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-            {
-                pCommandList->setTextureState(
-                    target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-            }
-        }
-    }
+    RestoreDirectFramebufferStates(pCommandList, target.framebufferTextures, gbuffersPreTransitioned);
 }
 
-void RhiRtDirectPass::DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList,
-                                               nvrhi::rt::State &state,
-                                               uint32_t width,
-                                               uint32_t height) const
+void RhiRtDirectPass::DispatchDirectCompute(nvrhi::ICommandList *pCommandList,
+                                            nvrhi::ComputeState &state,
+                                            uint32_t width,
+                                            uint32_t height) const
 {
-    nvrhi::rt::DispatchRaysArguments args;
-    args.setDimensions(width, height, 1);
+    const uint32_t groupsX = (width + 8u - 1u) / 8u;
+    const uint32_t groupsY = (height + 4u - 1u) / 4u;
 
-    // Direct ReSTIR runs as two dispatches over the same sets: the initial/temporal raygen writes
-    // the intermediate reservoir slot (reading the previous frame's final slot), then the main
-    // raygen reuses current-frame neighbours from that slot and writes the final one. The UAV
-    // barrier on the reservoirs between them is what makes the spatial reads see this frame.
-    if (restirEnabled && restirReservoir != nullptr && restirInitialShaderTable != nullptr)
+    // Direct ReSTIR runs as two dispatches over the same sets: the initial/temporal compute shader
+    // writes the intermediate reservoir slot (reading the previous frame's final slot), then the
+    // main compute shader reuses current-frame neighbours from that slot and writes the final one.
+    // The UAV barrier on the reservoirs between them is what makes the spatial reads see this frame.
+    if (restirEnabled && restirReservoir != nullptr && restirInitialPipeline != nullptr)
     {
-        state.setShaderTable(restirInitialShaderTable);
-        pCommandList->setRayTracingState(state);
-        pCommandList->dispatchRays(args);
+        state.pipeline = restirInitialPipeline;
+        pCommandList->setComputeState(state);
+        pCommandList->dispatch(groupsX, groupsY, 1u);
 
         pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
         pCommandList->commitBarriers();
     }
 
-    state.setShaderTable(shaderTable);
-    pCommandList->setRayTracingState(state);
-    pCommandList->dispatchRays(args);
+    state.pipeline = pipeline;
+    pCommandList->setComputeState(state);
+    pCommandList->dispatch(groupsX, groupsY, 1u);
 }
 
 bool RhiRtDirectPass::EnsureFramebufferTarget(Target &target, uint32_t frameIndex,
@@ -1402,7 +1354,7 @@ bool RhiRtDirectPass::CreatePassLayouts()
 {
     {
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                    .setShaderResourceOffset(0)
                                    .setUnorderedAccessViewOffset(0));
@@ -1629,58 +1581,99 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
             target.lightStagingHandles[i] = copy.staging;
         }
 
-        pCommandList->copyBuffer(target.lightWraps[bufferIndex], 0, target.lightStagingWraps[i], 0, copy.size);
+        pCommandList->copyBuffer(target.lightWraps[bufferIndex], copy.offset,
+                                 target.lightStagingWraps[i], copy.offset, copy.size);
     }
 
-    RecordFrameGridObbCopy(pCommandList, target, copies.gridObbs.staging, copies.gridObbs.size, frameIndex);
+    RecordFrameGridAuxCopies(pCommandList, target, copies.gridObbs.staging, copies.gridObbs.size, frameIndex);
     lightManager->ConsumeFrameCopies(frameIndex);
     return true;
 }
 
-void RhiRtDirectPass::RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
-                                             VkBuffer obbStaging, uint64_t obbCopySize,
-                                             uint32_t frameIndex)
+namespace
 {
-    const VkBuffer gridObbsDevice = lightManager->GetBuffers().gridObbs;
-    if (gridObbsDevice != VK_NULL_HANDLE && target.gridBuildHandles[6] != gridObbsDevice)
+
+struct GridAuxCopyItem
+{
+    VkBuffer deviceBuffer;
+    VkBuffer prevDeviceHandle;
+    nvrhi::BufferHandle *pDeviceWrap;
+    VkBuffer *pStagingHandle;
+    nvrhi::BufferHandle *pStagingWrap;
+    uint64_t copySize;
+    VkBuffer stagingBuffer;
+    uint64_t byteSize;
+    uint32_t stride;
+    const char *pName;
+};
+
+void RecordOneGridAuxCopy(nvrhi::IDevice *pDevice,
+                          rhi::RhiFrameContext *pFrameContext,
+                          nvrhi::ICommandList *pCommandList,
+                          uint32_t frameIndex,
+                          const GridAuxCopyItem &item)
+{
+    if (item.deviceBuffer != VK_NULL_HANDLE &&
+        (*item.pDeviceWrap == nullptr || item.prevDeviceHandle != item.deviceBuffer))
     {
-        if (target.gridObbWrap != nullptr && frameContext != nullptr)
+        if (*item.pDeviceWrap != nullptr && pFrameContext != nullptr)
         {
-            frameContext->Retire(target.gridObbWrap);
+            pFrameContext->Retire(*item.pDeviceWrap);
         }
-        const LightBufferBinding obbBinding = {
-            0u, false,
-            uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
-            static_cast<uint32_t>(sizeof(ShLightGridObb)),
-        };
-        target.gridObbWrap = device->createHandleForNativeBuffer(
+        const LightBufferBinding binding = { 0u, false, item.byteSize, item.stride };
+        const std::string name = std::string("RhiRtDirectPass ") + item.pName + " frame " + std::to_string(frameIndex);
+        *item.pDeviceWrap = pDevice->createHandleForNativeBuffer(
             nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gridObbsDevice))),
-            MakeLightBufferDesc(obbBinding, "RhiRtDirectPass q2 light grid obbs frame " + std::to_string(frameIndex)));
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(item.deviceBuffer))),
+            MakeLightBufferDesc(binding, name));
     }
 
-    if (obbCopySize == 0 || target.gridObbWrap == nullptr || obbStaging == VK_NULL_HANDLE)
+    if (item.copySize == 0 || *item.pDeviceWrap == nullptr || item.stagingBuffer == VK_NULL_HANDLE)
     {
         return;
     }
 
-    if (target.gridObbStagingHandle != obbStaging)
+    if (*item.pStagingHandle != item.stagingBuffer)
     {
-        if (target.gridObbStagingWrap != nullptr && frameContext != nullptr)
+        if (*item.pStagingWrap != nullptr && pFrameContext != nullptr)
         {
-            frameContext->Retire(target.gridObbStagingWrap);
+            pFrameContext->Retire(*item.pStagingWrap);
         }
-        target.gridObbStagingWrap = device->createHandleForNativeBuffer(
+        const std::string name =
+            std::string("RhiRtDirectPass ") + item.pName + " staging frame " + std::to_string(frameIndex);
+        *item.pStagingWrap = pDevice->createHandleForNativeBuffer(
             nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obbStaging))),
-            MakeCopySourceBufferDesc(uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
-                                     "RhiRtDirectPass q2 light grid obbs staging frame " + std::to_string(frameIndex)));
-        target.gridObbStagingHandle = target.gridObbStagingWrap != nullptr ? obbStaging : VK_NULL_HANDLE;
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(item.stagingBuffer))),
+            MakeCopySourceBufferDesc(item.byteSize, name));
+        *item.pStagingHandle = (*item.pStagingWrap != nullptr) ? item.stagingBuffer : VK_NULL_HANDLE;
     }
-    if (target.gridObbStagingWrap != nullptr)
+    if (*item.pStagingWrap != nullptr)
     {
-        pCommandList->copyBuffer(target.gridObbWrap, 0, target.gridObbStagingWrap, 0, obbCopySize);
+        pCommandList->copyBuffer(*item.pDeviceWrap, 0, *item.pStagingWrap, 0, item.copySize);
     }
+}
+
+} // namespace
+
+void RhiRtDirectPass::RecordFrameGridAuxCopies(nvrhi::ICommandList *pCommandList, Target &target,
+                                               VkBuffer obbStaging, uint64_t obbCopySize,
+                                               uint32_t frameIndex)
+{
+    const LightManager::Buffers buffers = lightManager->GetBuffers();
+    const GridAuxCopyItem item = {
+        buffers.gridObbs,
+        target.gridBuildHandles[6],
+        std::addressof(target.gridObbWrap),
+        &target.gridObbStagingHandle,
+        std::addressof(target.gridObbStagingWrap),
+        obbCopySize,
+        obbStaging,
+        uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+        static_cast<uint32_t>(sizeof(ShLightGridObb)),
+        "q2 light grid obbs",
+    };
+
+    RecordOneGridAuxCopy(device, frameContext, pCommandList, frameIndex, item);
 }
 
 bool RhiRtDirectPass::CreateGridBuildPipeline()
@@ -2265,109 +2258,52 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     return true;
 }
 
-bool RhiRtDirectPass::BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
-                                              nvrhi::IBindingLayout *pSet1Layout,
-                                              nvrhi::rt::PipelineHandle &outPipeline,
-                                              nvrhi::rt::ShaderTableHandle &outTable)
+bool RhiRtDirectPass::BuildComputePipeline(const nvrhi::ShaderHandle &shader,
+                                           nvrhi::IBindingLayout *pSet1Layout,
+                                           nvrhi::ComputePipelineHandle &outPipeline)
 {
     if (shader == nullptr || pSet1Layout == nullptr)
     {
         return false;
     }
 
-    nvrhi::rt::PipelineDesc desc;
-    desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                       .setExportName(pExportName)
-                       .setShader(shader));
-    desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                       .setExportName(MISS_EXPORT_NAME)
-                       .setShader(missShader));
-    desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                       .setExportName(SHADOW_MISS_EXPORT_NAME)
-                       .setShader(shadowMissShader));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
-                         .setClosestHitShader(closestHitShader));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
-                         .setClosestHitShader(closestHitShader)
-                         .setAnyHitShader(anyHitShader));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME)
-                         .setAnyHitShader(shadowAnyHitShader));
+    nvrhi::ComputePipelineDesc desc;
+    desc.CS = shader;
+    desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());       // 0
+    desc.bindingLayouts.push_back(pSet1Layout);                        // 1
+    desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());    // 2
+    desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout()); // 3
+    desc.bindingLayouts.push_back(textureTable->GetLayout());          // 4
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 5
+    desc.bindingLayouts.push_back(GetLightLayout(rhi::LightSetConsumer::DirectTrace)); // 6
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 7
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 8
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 9
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 10
+    desc.bindingLayouts.push_back(primaryPass->GetRayStatsLayout());   // 11
+    desc.bindingLayouts.push_back(cloudShadowBinding.GetLayout());     // 12
 
-    desc.addBindingLayout(primaryPass->GetTlasLayout());
-    desc.addBindingLayout(pSet1Layout);
-    desc.addBindingLayout(primaryPass->GetUniformLayout());
-    desc.addBindingLayout(primaryPass->GetVertexDataLayout());
-    desc.addBindingLayout(textureTable->GetLayout());
-    desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(GetLightLayout(rhi::LightSetConsumer::DirectTrace));
-    desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(primaryPass->GetRayStatsLayout());
-    desc.addBindingLayout(cloudShadowBinding.GetLayout());
-
-    desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
-    desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
-    desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
-
-    outPipeline = device->createRayTracingPipeline(desc);
-
-    if (outPipeline == nullptr)
-    {
-        return false;
-    }
-
-    outTable = outPipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
-
-    if (outTable == nullptr)
-    {
-        outPipeline = nullptr;
-        return false;
-    }
-
-    outTable->setRayGenerationShader(pExportName);
-
-    if (outTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
-        outTable->addMissShader(SHADOW_MISS_EXPORT_NAME) != SBT_INDEX_MISS_SHADOW ||
-        outTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
-        outTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED ||
-        outTable->addHitGroup(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_FULLY_OPAQUE ||
-        outTable->addHitGroup(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_ALPHA_TESTED)
-    {
-        LogMessage(print, "Warning: RHI: light-volume shader table does not match engine SBT indices");
-        outTable = nullptr;
-        outPipeline = nullptr;
-        return false;
-    }
-
-    return true;
+    outPipeline = rhi::createComputePipeline(device, desc, "RhiRtDirectPass direct lighting");
+    return outPipeline != nullptr;
 }
 
-bool RhiRtDirectPass::CreateRayTracingPipelines()
+bool RhiRtDirectPass::CreateLightingPipelines()
 {
-    if (!cloudShadowBinding.Create(device, frameContext,
-                                   nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute))
+    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
     {
         return false;
     }
 
-    if (!BuildRayTracingPipeline(raygenShader, RAYGEN_EXPORT_NAME,
-                                 framebufferLayout, pipeline, shaderTable))
+    if (!BuildComputePipeline(raygenShader, framebufferLayout, pipeline))
     {
-        LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
+        LogMessage(print, "Warning: RHI: failed to create the direct lighting compute pipeline");
         return false;
     }
 
-    if (!BuildRayTracingPipeline(restirInitialShader, RESTIR_INITIAL_EXPORT_NAME,
-                                 framebufferLayout, restirInitialPipeline, restirInitialShaderTable))
+    if (!BuildComputePipeline(restirInitialShader, framebufferLayout, restirInitialPipeline))
     {
-        LogMessage(print, "Warning: RHI: failed to create the direct ReSTIR initial pipeline or shader table");
+        pipeline = nullptr;
+        LogMessage(print, "Warning: RHI: failed to create the direct ReSTIR initial compute pipeline");
         return false;
     }
 

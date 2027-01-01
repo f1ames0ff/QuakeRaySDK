@@ -22,7 +22,9 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Core/FixedSizeFreeList.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/JobSystemWithBarrier.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Geometry/AABox.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
@@ -35,6 +37,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <vector>
 
 namespace qr_phys
 {
@@ -73,8 +76,8 @@ struct PhysicsWorldState
 	float                              meters_per_unit = QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
 	float                              units_per_meter = 1.0f / QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
 	std::unique_ptr<JPH::TempAllocatorImpl> temp_allocator;
-	std::unique_ptr<JPH::JobSystemThreadPool> job_system;
-	std::unique_ptr<JPH::PhysicsSystem> physics_system;
+	std::unique_ptr<JPH::JobSystem>         job_system;
+	std::unique_ptr<JPH::PhysicsSystem>     physics_system;
 	JPH::BodyID                        world_body_id;
 	double                             time_accum = 0.0;
 };
@@ -198,6 +201,103 @@ uint32_t           ChunksInternal_CountDynamic ();
 uint32_t           ChunksInternal_CountActive (uint32_t *out_sleeping);
 void               ChunksInternal_ApplyBlast (const float pos_qu[3], float radius_qu, float damage);
 int                ChunksInternal_SpawnPiece (const ChunkSpawnReq &req);
+
+struct SavedRagdollBodyState
+{
+	float pos_m[3] {};
+	float rot[4] {0.0f, 0.0f, 0.0f, 1.0f};
+	float lin_vel_m[3] {};
+	float ang_vel_m[3] {};
+};
+
+struct SavedRagdollRecord
+{
+	const void                        *model_key = nullptr;
+	int                                entnum = -1;
+	int                                skinnum = 0;
+	int                                cluster = 0;
+	int                                in_liquid = 0;
+	float                              total_mass_kg = 75.0f;
+	float                              meat_uv_box[4] {0.14f, 0.25f, 0.36f, 0.75f};
+	uint64_t                           disabled_part_mask = 0ull;
+	uint64_t                           severed_preset_cut_mask = 0ull;
+	uint32_t                           sever_gen = 0u;
+	float                              post_death_damage = 0.0f;
+	double                             age_sec = 0.0;
+	double                             last_sever_age = -10.0;
+	bool                               sleeping = false;
+	bool                               is_severed = false;
+	bool                               limb_severed = false;
+	bool                               weapons_extracted = false;
+	bool                               is_large = false;
+	bool                               allow_post_death_dismember = true;
+	uint8_t                            wall_pin_state = 0u;
+	uint32_t                           pin_part_idx = 0u;
+	float                              pin_part_radius_m = 0.08f;
+	float                              pin_flight_sec = 0.0f;
+	float                              pin_wall_pos_m[3] {};
+	float                              pin_anchor_m[3] {};
+	float                              pin_wall_normal[3] {1.0f, 0.0f, 0.0f};
+	float                              pin_dir[3] {1.0f, 0.0f, 0.0f};
+	float                              pin_local_com_m[3] {};
+	uint32_t                           rig_num_parts = 0u;
+	std::vector<SavedRagdollBodyState> bodies;
+	qr_cut_piece_t                     severed_body {};
+};
+
+struct SavedChunkRecord
+{
+	const void                        *model_key = nullptr;
+	int                                skinnum = 0;
+	bool                               is_frozen = false;
+	float                              pos_m[3] {};
+	float                              rot[4] {0.0f, 0.0f, 0.0f, 1.0f};
+	float                              lin_vel_m[3] {};
+	float                              ang_vel_m[3] {};
+	float                              mass_kg = 5.0f;
+	double                             age_sec = 0.0;
+	float                              settle_sec = 0.0f;
+	float                              mover_hold_sec = 0.0f;
+	int                                cluster = 0;
+	int                                in_liquid = 0;
+	bool                               sleeping = false;
+	bool                               is_weapon_prop = false;
+	bool                               is_heavy_remnant = false;
+	bool                               allow_static_promote = true;
+	bool                               wall_pinned = false;
+	std::vector<std::vector<QrVertex>> surf_verts;
+	std::vector<std::vector<uint32_t>> surf_indices;
+	std::vector<QrVertex>              cap_verts;
+	std::vector<uint32_t>              cap_indices;
+};
+
+void               RagdollInternal_CollectSaveRecords (std::vector<SavedRagdollRecord> &out);
+bool               RagdollInternal_RestoreFromRecord (SavedRagdollRecord &rec,
+                                                      const qr_physics_resolved_model_t &resolved);
+void               ChunksInternal_CollectSaveRecords (std::vector<SavedChunkRecord> &out);
+bool               ChunksInternal_RestoreFromRecord (SavedChunkRecord &rec, const void *resolved_model_key);
+
+struct DebugColliderCollector
+{
+	qr_physics_debug_collider_t *colliders = nullptr;
+	uint32_t                     max_colliders = 0u;
+	uint32_t                     total_colliders = 0u;
+	qr_physics_debug_segment_t  *hull_edges = nullptr;
+	uint32_t                     max_hull_edges = 0u;
+	uint32_t                     total_hull_edges = 0u;
+};
+
+void DebugCollector_AddCollider (DebugColliderCollector &col, const qr_physics_debug_collider_t &desc);
+void DebugCollector_EmitSegment (DebugColliderCollector &col, const float p0_qu[3], const float p1_qu[3]);
+void DebugCollector_AddShapeHullEdges (DebugColliderCollector &col, qr_physics_debug_collider_t &desc,
+                                       const JPH::Shape *shape, const JPH::RMat44 &com_xf,
+                                       const JPH::Vec3 &local_shift_m, float units_per_meter);
+void DebugCollector_SetBoundsFromAABox (const JPH::AABox &box_m, float units_per_meter,
+                                        qr_physics_debug_collider_t &out);
+
+void WorldInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
+void RagdollInternal_CollectDebugColliders (DebugColliderCollector &out);
+void ChunksInternal_CollectDebugColliders (uint32_t mask, DebugColliderCollector &out);
 
 } // namespace qr_phys
 

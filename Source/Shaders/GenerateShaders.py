@@ -25,7 +25,7 @@ import pathlib
 CACHE_FOLDER_PATH = "Build/"
 OUTPUT_FOLDER_PATH = "../../Build/"
 CACHE_FILE_NAME = "GenerateShadersCache.txt"
-EXTENSIONS = [".comp", ".vert", "frag", ".rgen", ".rahit", ".rchit", ".rmiss"]
+EXTENSIONS = [".comp", ".vert", "frag"]
 DEPENDENCY_EXTENSIONS = [".h", ".inl", ".hlsl", ".hlsli"]
 DEPENDENCY_FOLDERS = {"", "../Generated/"}
 HLSL_FOLDER_PATH = "HLSL/"
@@ -38,14 +38,9 @@ HLSL_PROFILES = {
     ".comp": "cs_6_2",
     ".vert": "vs_6_2",
     "frag": "ps_6_2",
-    ".rgen": "lib_6_3",
-    ".rahit": "lib_6_3",
-    ".rchit": "lib_6_3",
-    ".rmiss": "lib_6_3",
 }
 
 SPIRV_EXTENSIONS = [
-    "SPV_KHR_ray_tracing",
     "SPV_EXT_descriptor_indexing",
     "SPV_KHR_compute_shader_derivatives",
 ]

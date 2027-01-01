@@ -56,7 +56,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const bool enableWetReflections = (probeParams.shadingNormalAndPad.w > 0.5);
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u &&
+    if ((stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u ||
+         asuint(waterWetVolumes[0].aabbMin.w) != 0u) &&
         surfaceStainCanReceive(instCustomIdx, geomFlags, portalIndexField))
     {
         const uint stainObjectId = surfaceStainUnpackObjectId(portalIndexField);
@@ -76,6 +77,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             {
                 applySurfaceStainSpace(
                     localPos,
+                    probeParams.posAndLod.xyz,
                     localNormal,
                     probeParams.normalAndCustomIdx.xyz,
                     stainObjectId,
@@ -92,6 +94,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         else
         {
             applySurfaceStainSpace(
+                probeParams.posAndLod.xyz,
                 probeParams.posAndLod.xyz,
                 probeParams.normalAndCustomIdx.xyz,
                 probeParams.normalAndCustomIdx.xyz,

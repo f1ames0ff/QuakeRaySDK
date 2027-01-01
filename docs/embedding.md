@@ -123,7 +123,7 @@ qrCreateInstance
   -> qrBeginStaticGeometries
        qrUploadGeometry (static world)
      qrSubmitStaticGeometries
-  -> qrUploadWorldLights / qrUploadClusterLightSources
+  -> optional qrUploadClusterSkyVisibility / qrSetLightGridReachOverrides
   -> qrUploadDirectionalLight / point / spot / area / DTAL
   -> qrSetFogVolumes
 ```
@@ -164,6 +164,8 @@ follow each producer call's ordering and synchronization rules. The SDK owns
 the swapchain and acquired image, while the host owns the task graph, producer
 lifetimes and the producer join. Use one explicit-acquire caller per frame; the
 SDK's acquire gate makes a later `qrDrawFrame` join idempotently at present.
+See [concurrency.md](concurrency.md) for the full host threading, deferred-light,
+and upload-ordering matrix.
 
 The original single-threaded sequence remains compatible:
 
@@ -235,8 +237,7 @@ parse the effect / select the animation frame
 - **Traced path (`ALPHA_TESTED` cutouts):** `qrUploadGeometry` with
   `QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED` gives binary cutout visibility,
   cutout shadows, and GI for solid silhouette geometry (grates, fences,
-  foliage, ironwork). In `RtAlphaTest.rahit.hlsl` and
-  `RtAlphaTestShadow.rahit.hlsl`, default cutout rejection tests
+  foliage, ironwork). In `AlphaTestInline.hlsli`, default cutout rejection tests
   `(color.r + color.g + color.b) / 3 * color.a + color.a < 0.5`
   (`ALPHA_THRESHOLD = 0.5`, where `color` is the sampled layer-0 albedo/alpha
   multiplied by `layerColors[0]`) — note that bright RGB pixels pass down to

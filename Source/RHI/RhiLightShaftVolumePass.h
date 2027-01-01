@@ -47,6 +47,7 @@ struct DepthBoundsInput
     nvrhi::ITexture *occluderDepth = nullptr;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
+    bool hasLiquidGeometry = true;
 };
 
 class RhiLightShaftVolumePass final
@@ -175,6 +176,7 @@ public:
         }
         const Target &slot = targets[frameIndex];
         return IsTargetReady(slot) && slot.depthBoundsSet != nullptr &&
+               slot.primaryToReflRefrTexture != nullptr && slot.primaryToReflRefrHandle != 0 &&
                slot.depthWorldWidth == renderWidth && slot.depthWorldHeight == renderHeight;
     }
     bool IsDryReadyForParallel() const
@@ -195,6 +197,7 @@ public:
         const Params *pParams = nullptr;
         DepthBoundsInput depthBounds = {};
         bool mediumActive = true;
+        bool submergedMurkActive = false;
         const uint32_t *froxelDims = nullptr;
         bool froxelPrepopulated = false;
     };
@@ -229,6 +232,7 @@ private:
         nvrhi::TextureHandle integratedTexture;
         nvrhi::TextureHandle depthBoundsTexture;
         nvrhi::TextureHandle depthWorldTexture;
+        nvrhi::TextureHandle primaryToReflRefrTexture;
         nvrhi::BindingSetHandle uavSet;
         nvrhi::BindingSetHandle integratedUavSet;
         nvrhi::BindingSetHandle prefixSet;
@@ -251,6 +255,7 @@ private:
         nvrhi::ITexture *boundSmokeNoise3D = nullptr;
         nvrhi::ISampler *boundSmokeSampler = nullptr;
         uint64_t depthWorldHandle = 0;
+        uint64_t primaryToReflRefrHandle = 0;
         uint32_t depthWorldWidth = 0;
         uint32_t depthWorldHeight = 0;
         nvrhi::ITexture *occluderDepthTexture = nullptr;
@@ -283,13 +288,47 @@ private:
     void DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
                                  Target &target,
                                  nvrhi::IBindingSet *pLightSet,
-                                 const uint32_t froxelDims[3]);
+                                 const uint32_t froxelDims[3],
+                                 bool submergedMurkActive);
     bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               nvrhi::IBuffer *pUniformBuffer,
                               nvrhi::rt::IAccelStruct *pTopLevel,
                               nvrhi::IBindingSet *pLightSet,
-                              const uint32_t froxelDims[3]);
+                              const uint32_t froxelDims[3],
+                              const DepthBoundsInput &depthBounds);
+    struct DryDepthBoundsImages
+    {
+        uint64_t depthHandle = 0;
+        uint64_t depthView = 0;
+        VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+        VkExtent2D depthExtent = {};
+        uint64_t primaryHandle = 0;
+        uint64_t primaryView = 0;
+        VkFormat primaryFormat = VK_FORMAT_UNDEFINED;
+        VkExtent2D primaryExtent = {};
+        nvrhi::ITexture *pEffectiveOccluder = nullptr;
+        uint64_t occluderHandle = 0;
+    };
+
+    void RetireDryDepthBoundsSlot(uint32_t slot);
+    bool FetchDryDepthBoundsImages(uint32_t frameIndex,
+                                   const DepthBoundsInput &depthBounds,
+                                   DryDepthBoundsImages &outImages) const;
+    bool AreDryDepthBoundsBindingsStale(uint32_t frameIndex,
+                                        const DryDepthBoundsImages &images) const;
+    bool RebuildDryDepthBoundsSlot(uint32_t frameIndex,
+                                   const DryDepthBoundsImages &images,
+                                   const uint32_t froxelDims[3],
+                                   bool sizeChanged);
+    void DispatchDryDepthBounds(nvrhi::ICommandList *pCommandList,
+                                uint32_t frameIndex,
+                                const uint32_t froxelDims[3],
+                                bool hasLiquidGeometry);
+    bool PrepareDryDepthBounds(nvrhi::ICommandList *pCommandList,
+                               uint32_t frameIndex,
+                               const DepthBoundsInput &depthBounds,
+                               const uint32_t froxelDims[3]);
     void RetireDepthBoundsResources(Target &target);
     bool PrepareDepthBoundsSet(Target &target,
                                uint32_t frameIndex,
@@ -309,7 +348,7 @@ private:
     ResolvedSmokeBindings ResolveSmokeBindings() const;
     bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
     bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
-    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
+    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target, bool hasLiquidGeometry);
     bool BuildDepthBoundsSet(Target &target, uint32_t frameIndex,
                              const DepthBoundsInput &depthBounds, nvrhi::ITexture *pEffectiveOccluder);
 
@@ -322,6 +361,8 @@ private:
     bool created = false;
 
     nvrhi::ShaderHandle volumeShader;
+    nvrhi::ShaderHandle volumeSubmergedShader;
+    nvrhi::ShaderHandle dryFroxelShader;
     nvrhi::ShaderHandle prefixShader;
     nvrhi::ShaderHandle assignShader;
     nvrhi::ShaderHandle depthBoundsShader;
@@ -335,6 +376,8 @@ private:
     nvrhi::BindingLayoutHandle smokeAssignLayout;
     nvrhi::BindingLayoutHandle smokeVolumeLayout;
     nvrhi::ComputePipelineHandle volumePipeline;
+    nvrhi::ComputePipelineHandle volumeSubmergedPipeline;
+    nvrhi::ComputePipelineHandle dryFroxelPipeline;
     nvrhi::ComputePipelineHandle prefixPipeline;
     nvrhi::ComputePipelineHandle assignPipeline;
     nvrhi::ComputePipelineHandle depthBoundsPipeline;
@@ -376,6 +419,19 @@ private:
         nvrhi::IBuffer *uniformBuffer[MAX_FRAMES_IN_FLIGHT] = {};
         nvrhi::BindingSetHandle tlasSet[MAX_FRAMES_IN_FLIGHT];
         nvrhi::rt::IAccelStruct *topLevel[MAX_FRAMES_IN_FLIGHT] = {};
+        nvrhi::TextureHandle depthBoundsTex2D[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::TextureHandle depthWorldTexture[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::TextureHandle primaryToReflRefrTexture[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle depthBoundsSet[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle paramsWithDepthSet[MAX_FRAMES_IN_FLIGHT];
+        uint64_t depthWorldHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint64_t primaryToReflRefrHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthWorldWidth[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthWorldHeight[MAX_FRAMES_IN_FLIGHT] = {};
+        nvrhi::ITexture *occluderDepthTexture[MAX_FRAMES_IN_FLIGHT] = {};
+        uint64_t occluderDepthHandle[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthBoundsWidth[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t depthBoundsHeight[MAX_FRAMES_IN_FLIGHT] = {};
         bool initialized = false;
         bool cleared = false;
     };

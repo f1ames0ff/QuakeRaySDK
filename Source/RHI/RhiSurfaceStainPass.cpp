@@ -21,13 +21,19 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <limits>
 
+#include "../DecalManager.h"
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
 #include "RhiResources.h"
 
 namespace qray
 {
+
+static_assert(RhiSurfaceStainPass::MAX_TRACED_DECALS == DecalManager::MAX_TRACED_DECALS,
+              "Traced decal capacity mismatch");
 
 namespace
 {
@@ -117,6 +123,89 @@ nvrhi::BufferHandle CreateStructuredBuffer(nvrhi::IDevice *pDevice,
     desc.keepInitialState = true;
     desc.debugName = name;
     return rhi::createBuffer(pDevice, desc, name);
+}
+
+void ResolveNormalizedWorldUp(const float worldUp[3], float outUp[3])
+{
+    if (worldUp != nullptr)
+    {
+        const float lenSq = worldUp[0] * worldUp[0] + worldUp[1] * worldUp[1] + worldUp[2] * worldUp[2];
+        if (std::isfinite(lenSq) && lenSq > 1e-4f)
+        {
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            outUp[0] = worldUp[0] * invLen;
+            outUp[1] = worldUp[1] * invLen;
+            outUp[2] = worldUp[2] * invLen;
+            return;
+        }
+    }
+    outUp[0] = 0.0f;
+    outUp[1] = 0.0f;
+    outUp[2] = 1.0f;
+}
+
+bool BuildWaterWetVolumeEntry(const QrMediumVolume &v,
+                              const float up[3],
+                              RhiSurfaceStainPass::ShWaterWetVolume &out)
+{
+    if (v.kind != QR_PARTICLE_MEDIUM_WATER && v.kind != QR_PARTICLE_MEDIUM_SLIME)
+    {
+        return false;
+    }
+
+    const QrTransform &m = v.worldFromLocal;
+    if (!DecalManager::InvertAffineRows(m, out.invRow0, out.invRow1, out.invRow2))
+    {
+        return false;
+    }
+
+    const float capH = (v.kind == QR_PARTICLE_MEDIUM_WATER) ? 0.16f : 0.13f;
+    const float wetStrength = (v.kind == QR_PARTICLE_MEDIUM_WATER) ? 1.0f : 0.90f;
+    constexpr float kPad = 0.025f;
+    for (int r = 0; r < 3; r++)
+    {
+        const float halfExt = std::abs(m.matrix[r][0]) + std::abs(m.matrix[r][1]) + std::abs(m.matrix[r][2]);
+        out.aabbMin[r] = m.matrix[r][3] - halfExt - kPad - std::max(-up[r] * capH, 0.0f);
+        out.aabbMax[r] = m.matrix[r][3] + halfExt + kPad + std::max(up[r] * capH, 0.0f);
+    }
+    out.aabbMin[3] = capH;
+    out.aabbMax[3] = wetStrength;
+    return true;
+}
+
+template <typename EntryT>
+void FinalizeUnionHeader(std::vector<EntryT> &entries)
+{
+    if (entries.size() <= 1u)
+    {
+        entries.resize(1u);
+        entries[0] = {};
+        return;
+    }
+
+    float uMin[3] = {
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+    };
+    float uMax[3] = {
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest(),
+    };
+    for (size_t i = 1u; i < entries.size(); i++)
+    {
+        for (int r = 0; r < 3; r++)
+        {
+            uMin[r] = std::min(uMin[r], entries[i].aabbMin[r]);
+            uMax[r] = std::max(uMax[r], entries[i].aabbMax[r]);
+        }
+    }
+
+    entries[0] = {};
+    std::memcpy(entries[0].aabbMin, uMin, sizeof(uMin));
+    std::memcpy(entries[0].aabbMax, uMax, sizeof(uMax));
+    entries[0].aabbMin[3] = std::bit_cast<float>(uint32_t(entries.size() - 1u));
 }
 
 nvrhi::BufferHandle CreateConstantBuffer(nvrhi::IDevice *pDevice, uint64_t byteSize, const std::string &name)
@@ -255,13 +344,15 @@ bool RhiSurfaceStainPass::Create(const CreateInfo &info)
         return false;
     }
 
-    if (!LoadShaders() || !CreateLayouts() || !CreateResources() || !CreatePipelines() || !CreateBindingSets())
+    if (!LoadShaders() || !CreateLayouts() || !CreatePlaceholderResources() || !CreatePipelines())
     {
         ReleaseTargets();
         return false;
     }
 
     created = true;
+    fullResourcesAllocated = false;
+    placeholderInitialized = false;
     initialized = false;
     pendingClear = false;
     lastFrameDispatchedWork = false;
@@ -273,6 +364,12 @@ bool RhiSurfaceStainPass::Create(const CreateInfo &info)
     pendingStatsFrames = 0u;
     cachedDirtyTilesLastFrame = 0u;
     cachedStats = { 0u, MAX_TILES };
+    hasUploadedWaterWet = false;
+    uploadedWaterWetVersion = 0u;
+    uploadedWaterWetWorldUp[0] = 0.0f;
+    uploadedWaterWetWorldUp[1] = 0.0f;
+    uploadedWaterWetWorldUp[2] = 1.0f;
+    lastUploadedTracedDecalCount = 0u;
     return true;
 }
 
@@ -374,6 +471,183 @@ bool RhiSurfaceStainPass::CreateLayouts()
            stampLayout != nullptr && mipGenLayout != nullptr;
 }
 
+void RhiSurfaceStainPass::SetOnResourcesAllocated(std::function<void()> callback)
+{
+    onResourcesAllocated = std::move(callback);
+}
+
+bool RhiSurfaceStainPass::CreatePlaceholderResources()
+{
+    nvrhi::TextureDesc poolDesc;
+    poolDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
+    poolDesc.width = 1u;
+    poolDesc.height = 1u;
+    poolDesc.arraySize = 1u;
+    poolDesc.mipLevels = 1u;
+    poolDesc.format = nvrhi::Format::RGBA8_UNORM;
+    poolDesc.isUAV = true;
+    poolDesc.isShaderResource = true;
+    poolDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    poolDesc.keepInitialState = true;
+    stainAlbedoTex = rhi::createTexture(device, poolDesc, "Surface stain placeholder albedo");
+
+    poolDesc.format = nvrhi::Format::RG8_UNORM;
+    stainSurfaceTex = rhi::createTexture(device, poolDesc, "Surface stain placeholder surface");
+
+    nvrhi::TextureDesc atlasDesc;
+    atlasDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    atlasDesc.width = 1u;
+    atlasDesc.height = 1u;
+    atlasDesc.format = nvrhi::Format::RGBA8_UNORM;
+    atlasDesc.isShaderResource = true;
+    atlasDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    atlasDesc.keepInitialState = true;
+    stainBrushAtlasTex = rhi::createTexture(device, atlasDesc, "Surface stain placeholder brush atlas");
+
+    stainSampler = rhi::createSampler(
+        device,
+        nvrhi::SamplerDesc()
+            .setMinFilter(true)
+            .setMagFilter(true)
+            .setMipFilter(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
+        "Surface stain sampler");
+
+    countersBuffer = CreateStructuredBuffer(
+        device, COUNTER_UINTS * sizeof(uint32_t), sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain placeholder counters");
+    hashTableBuffer = CreateStructuredBuffer(
+        device, sizeof(ShStainHashEntry), sizeof(ShStainHashEntry), true, false,
+        nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain placeholder hash table");
+    gpuEventBuffer = CreateStructuredBuffer(
+        device, sizeof(ShSurfaceStainEvent), sizeof(ShSurfaceStainEvent), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder GPU events");
+    expandedStampsBuffer = CreateStructuredBuffer(
+        device, sizeof(ShExpandedTileStamp), sizeof(ShExpandedTileStamp), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder expanded stamps");
+    tileMetaBuffer = CreateStructuredBuffer(
+        device, sizeof(ShStainTileMeta), sizeof(ShStainTileMeta), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder tile meta");
+    tileHeadBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder tile head");
+    dirtyTileListBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder dirty list");
+    pendingFreeListBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder pending free list");
+    freeTileStackBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "Surface stain placeholder free tile stack");
+    dispatchArgsBuffer = CreateStructuredBuffer(
+        device, 8u * sizeof(uint32_t), sizeof(uint32_t), true, true,
+        nvrhi::ResourceStates::IndirectArgument, "Surface stain placeholder dispatch args");
+    waterWetVolumesBuffer = CreateStructuredBuffer(
+        device, sizeof(ShWaterWetVolume), sizeof(ShWaterWetVolume),
+        false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain placeholder water wet volumes");
+    tracedDecalsBuffer = CreateStructuredBuffer(
+        device, sizeof(ShTracedDecal), sizeof(ShTracedDecal),
+        false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain placeholder traced decals");
+
+    if (!CreateSlotResources())
+    {
+        return false;
+    }
+
+    const nvrhi::IBuffer *const coreBuffers[] = {
+        countersBuffer.Get(),
+        hashTableBuffer.Get(),
+        gpuEventBuffer.Get(),
+        expandedStampsBuffer.Get(),
+        tileMetaBuffer.Get(),
+        tileHeadBuffer.Get(),
+        dirtyTileListBuffer.Get(),
+        pendingFreeListBuffer.Get(),
+        freeTileStackBuffer.Get(),
+        dispatchArgsBuffer.Get(),
+        waterWetVolumesBuffer.Get(),
+        tracedDecalsBuffer.Get(),
+    };
+    const bool allBuffersValid = std::all_of(
+        std::begin(coreBuffers), std::end(coreBuffers),
+        [](const nvrhi::IBuffer *b) { return b != nullptr; });
+
+    return stainAlbedoTex != nullptr && stainSurfaceTex != nullptr &&
+           stainBrushAtlasTex != nullptr && stainSampler != nullptr &&
+           allBuffersValid;
+}
+
+bool RhiSurfaceStainPass::EnsureFullResourcesAllocated(nvrhi::ICommandList *pCommandList)
+{
+    if (!created || pCommandList == nullptr)
+    {
+        return false;
+    }
+    if (fullResourcesAllocated)
+    {
+        return true;
+    }
+
+    auto retireTex = [this](nvrhi::TextureHandle &h) {
+        if (h != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(h);
+            }
+            h = nullptr;
+        }
+    };
+    auto retireBuf = [this](nvrhi::BufferHandle &h) {
+        if (h != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(h);
+            }
+            h = nullptr;
+        }
+    };
+
+    retireTex(stainAlbedoTex);
+    retireTex(stainSurfaceTex);
+    retireTex(stainBrushAtlasTex);
+    retireBuf(countersBuffer);
+    retireBuf(hashTableBuffer);
+    retireBuf(gpuEventBuffer);
+    retireBuf(expandedStampsBuffer);
+    retireBuf(tileMetaBuffer);
+    retireBuf(tileHeadBuffer);
+    retireBuf(dirtyTileListBuffer);
+    retireBuf(pendingFreeListBuffer);
+    retireBuf(freeTileStackBuffer);
+    retireBuf(dispatchArgsBuffer);
+    retireBuf(waterWetVolumesBuffer);
+    retireBuf(tracedDecalsBuffer);
+    for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+    {
+        retireBuf(cpuEventBuffers[slot]);
+    }
+
+    if (!CreateResources() || !CreateBindingSets())
+    {
+        ReleaseTargets();
+        return false;
+    }
+
+    fullResourcesAllocated = true;
+    initialized = false;
+    pendingClear = false;
+    PrepareForFrame(pCommandList);
+
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
+    return true;
+}
+
 bool RhiSurfaceStainPass::CreateResources()
 {
     nvrhi::TextureDesc poolDesc;
@@ -402,14 +676,17 @@ bool RhiSurfaceStainPass::CreateResources()
     atlasDesc.keepInitialState = true;
     stainBrushAtlasTex = rhi::createTexture(device, atlasDesc, "Surface stain brush atlas");
 
-    stainSampler = rhi::createSampler(
-        device,
-        nvrhi::SamplerDesc()
-            .setMinFilter(true)
-            .setMagFilter(true)
-            .setMipFilter(true)
-            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
-        "Surface stain sampler");
+    if (stainSampler == nullptr)
+    {
+        stainSampler = rhi::createSampler(
+            device,
+            nvrhi::SamplerDesc()
+                .setMinFilter(true)
+                .setMagFilter(true)
+                .setMipFilter(true)
+                .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp),
+            "Surface stain sampler");
+    }
 
     countersBuffer = CreateStructuredBuffer(
         device, COUNTER_UINTS * sizeof(uint32_t), sizeof(uint32_t), true, false,
@@ -441,19 +718,47 @@ bool RhiSurfaceStainPass::CreateResources()
     dispatchArgsBuffer = CreateStructuredBuffer(
         device, 8u * sizeof(uint32_t), sizeof(uint32_t), true, true,
         nvrhi::ResourceStates::IndirectArgument, "Surface stain dispatch args");
+    waterWetVolumesBuffer = CreateStructuredBuffer(
+        device, uint64_t(MAX_WATER_WET_VOLUMES + 1u) * sizeof(ShWaterWetVolume), sizeof(ShWaterWetVolume),
+        false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain water wet volumes");
+    tracedDecalsBuffer = CreateStructuredBuffer(
+        device, uint64_t(MAX_TRACED_DECALS + 1u) * sizeof(ShTracedDecal), sizeof(ShTracedDecal),
+        false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain traced decals");
 
-    if (!CreateSlotResources())
+    for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
     {
-        return false;
+        const std::string tag = " slot " + std::to_string(slot);
+        cpuEventBuffers[slot] = CreateStructuredBuffer(
+            device, uint64_t(MAX_CPU_EVENTS) * sizeof(ShSurfaceStainEvent), sizeof(ShSurfaceStainEvent),
+            false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain CPU events" + tag);
+        if (cpuEventBuffers[slot] == nullptr || updateParamsBuffers[slot] == nullptr ||
+            statsReadbackBuffers[slot] == nullptr)
+        {
+            return false;
+        }
     }
+
+    const nvrhi::IBuffer *const coreBuffers[] = {
+        countersBuffer.Get(),
+        hashTableBuffer.Get(),
+        gpuEventBuffer.Get(),
+        expandedStampsBuffer.Get(),
+        tileMetaBuffer.Get(),
+        tileHeadBuffer.Get(),
+        dirtyTileListBuffer.Get(),
+        pendingFreeListBuffer.Get(),
+        freeTileStackBuffer.Get(),
+        dispatchArgsBuffer.Get(),
+        waterWetVolumesBuffer.Get(),
+        tracedDecalsBuffer.Get(),
+    };
+    const bool allBuffersValid = std::all_of(
+        std::begin(coreBuffers), std::end(coreBuffers),
+        [](const nvrhi::IBuffer *b) { return b != nullptr; });
 
     return stainAlbedoTex != nullptr && stainSurfaceTex != nullptr &&
            stainBrushAtlasTex != nullptr && stainSampler != nullptr &&
-           countersBuffer != nullptr && hashTableBuffer != nullptr &&
-           gpuEventBuffer != nullptr && expandedStampsBuffer != nullptr &&
-           tileMetaBuffer != nullptr && tileHeadBuffer != nullptr &&
-           dirtyTileListBuffer != nullptr && pendingFreeListBuffer != nullptr &&
-           freeTileStackBuffer != nullptr && dispatchArgsBuffer != nullptr;
+           allBuffersValid;
 }
 
 bool RhiSurfaceStainPass::CreateSlotResources()
@@ -461,19 +766,23 @@ bool RhiSurfaceStainPass::CreateSlotResources()
     for (uint32_t slot = 0u; slot < MAX_FRAMES_IN_FLIGHT; slot++)
     {
         const std::string tag = " slot " + std::to_string(slot);
-        updateParamsBuffers[slot] = CreateConstantBuffer(
-            device, sizeof(UpdateParams), "Surface stain update params" + tag);
+        updateParamsBuffers[slot] = updateParamsBuffers[slot] != nullptr
+            ? updateParamsBuffers[slot]
+            : CreateConstantBuffer(device, sizeof(UpdateParams), "Surface stain update params" + tag);
         cpuEventBuffers[slot] = CreateStructuredBuffer(
-            device, uint64_t(MAX_CPU_EVENTS) * sizeof(ShSurfaceStainEvent), sizeof(ShSurfaceStainEvent),
-            false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain CPU events" + tag);
+            device, sizeof(ShSurfaceStainEvent), sizeof(ShSurfaceStainEvent),
+            false, false, nvrhi::ResourceStates::NonPixelShaderResource, "Surface stain placeholder CPU events" + tag);
 
-        nvrhi::BufferDesc rbDesc;
-        rbDesc.byteSize = 32u;
-        rbDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
-        rbDesc.initialState = nvrhi::ResourceStates::CopyDest;
-        rbDesc.keepInitialState = true;
-        rbDesc.debugName = "Surface stain stats readback" + tag;
-        statsReadbackBuffers[slot] = rhi::createBuffer(device, rbDesc, rbDesc.debugName);
+        if (statsReadbackBuffers[slot] == nullptr)
+        {
+            nvrhi::BufferDesc rbDesc;
+            rbDesc.byteSize = 32u;
+            rbDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+            rbDesc.initialState = nvrhi::ResourceStates::CopyDest;
+            rbDesc.keepInitialState = true;
+            rbDesc.debugName = "Surface stain stats readback" + tag;
+            statsReadbackBuffers[slot] = rhi::createBuffer(device, rbDesc, rbDesc.debugName);
+        }
         statsReadbackPending[slot] = false;
 
         if (updateParamsBuffers[slot] == nullptr || cpuEventBuffers[slot] == nullptr ||
@@ -624,10 +933,57 @@ void RhiSurfaceStainPass::RequestClear()
     }
 }
 
+void RhiSurfaceStainPass::InitializePlaceholderResources(nvrhi::ICommandList *pCommandList)
+{
+    const uint8_t zeroTexel[4] = { 0u, 0u, 0u, 0u };
+    pCommandList->writeTexture(stainBrushAtlasTex, 0u, 0u, zeroTexel, 4u);
+    pCommandList->setTextureState(stainBrushAtlasTex, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+
+    pCommandList->clearTextureFloat(stainAlbedoTex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    pCommandList->clearTextureFloat(stainSurfaceTex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    pCommandList->setTextureState(stainAlbedoTex, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setTextureState(stainSurfaceTex, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::NonPixelShaderResource);
+
+    pCommandList->clearBufferUInt(countersBuffer, 0u);
+    pCommandList->clearBufferUInt(hashTableBuffer, 0u);
+    pCommandList->clearBufferUInt(gpuEventBuffer, 0u);
+    pCommandList->clearBufferUInt(expandedStampsBuffer, 0u);
+    pCommandList->clearBufferUInt(tileMetaBuffer, 0u);
+    pCommandList->clearBufferUInt(dirtyTileListBuffer, 0u);
+    pCommandList->clearBufferUInt(pendingFreeListBuffer, 0u);
+    pCommandList->clearBufferUInt(freeTileStackBuffer, 0u);
+    pCommandList->clearBufferUInt(dispatchArgsBuffer, 0u);
+    pCommandList->clearBufferUInt(tileHeadBuffer, 0xFFFFFFFFu);
+    pCommandList->clearBufferUInt(waterWetVolumesBuffer, 0u);
+    pCommandList->clearBufferUInt(tracedDecalsBuffer, 0u);
+
+    pCommandList->setBufferState(countersBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(hashTableBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(waterWetVolumesBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(tracedDecalsBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->setBufferState(gpuEventBuffer, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    placeholderInitialized = true;
+    pendingClear = false;
+}
+
 void RhiSurfaceStainPass::PrepareForFrame(nvrhi::ICommandList *pCommandList)
 {
     if (!created || pCommandList == nullptr)
     {
+        return;
+    }
+
+    if (!fullResourcesAllocated)
+    {
+        if (!placeholderInitialized)
+        {
+            InitializePlaceholderResources(pCommandList);
+        }
         return;
     }
 
@@ -656,12 +1012,18 @@ void RhiSurfaceStainPass::PrepareForFrame(nvrhi::ICommandList *pCommandList)
         pCommandList->clearBufferUInt(freeTileStackBuffer, 0u);
         pCommandList->clearBufferUInt(dispatchArgsBuffer, 0u);
         pCommandList->clearBufferUInt(tileHeadBuffer, 0xFFFFFFFFu);
+        pCommandList->clearBufferUInt(waterWetVolumesBuffer, 0u);
+        pCommandList->clearBufferUInt(tracedDecalsBuffer, 0u);
 
         pCommandList->setBufferState(countersBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
         pCommandList->setBufferState(hashTableBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+        pCommandList->setBufferState(waterWetVolumesBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+        pCommandList->setBufferState(tracedDecalsBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
         pCommandList->setBufferState(gpuEventBuffer, nvrhi::ResourceStates::UnorderedAccess);
         pCommandList->commitBarriers();
 
+        hasUploadedWaterWet = false;
+        lastUploadedTracedDecalCount = 0u;
         initialized = true;
         pendingClear = false;
         return;
@@ -824,6 +1186,20 @@ bool RhiSurfaceStainPass::Update(nvrhi::ICommandList *pCommandList, const Update
         return false;
     }
 
+    if (!fullResourcesAllocated)
+    {
+        if (inputs.cpuStainCount == 0u && !inputs.hasGpuStainCandidates)
+        {
+            PrepareForFrame(pCommandList);
+            lastFrameDispatchedWork = false;
+            return true;
+        }
+        if (!EnsureFullResourcesAllocated(pCommandList))
+        {
+            return false;
+        }
+    }
+
     PrepareForFrame(pCommandList);
     const uint32_t slot = inputs.frameIndex;
     ReadCompletedStats(slot);
@@ -947,6 +1323,125 @@ void RhiSurfaceStainPass::DispatchStainWork(nvrhi::ICommandList *pCommandList,
     pCommandList->commitBarriers();
 }
 
+namespace
+{
+bool IsWaterWetWorldUpEqual(const float a[3], const float b[3])
+{
+    return std::abs(a[0] - b[0]) < 1e-4f &&
+           std::abs(a[1] - b[1]) < 1e-4f &&
+           std::abs(a[2] - b[2]) < 1e-4f;
+}
+
+void PopulateWaterWetVolumeBuffer(const QrMediumVolume *pVolumes,
+                                  uint32_t count,
+                                  const float up[3],
+                                  std::vector<RhiSurfaceStainPass::ShWaterWetVolume> &gpuVols)
+{
+    gpuVols.resize(1u);
+    if (pVolumes == nullptr || count == 0u)
+    {
+        return;
+    }
+    const uint32_t clamped = std::min(count, RhiSurfaceStainPass::MAX_WATER_WET_VOLUMES);
+    gpuVols.reserve(size_t(clamped) + 1u);
+    for (uint32_t i = 0u; i < clamped; i++)
+    {
+        RhiSurfaceStainPass::ShWaterWetVolume entry = {};
+        if (BuildWaterWetVolumeEntry(pVolumes[i], up, entry))
+        {
+            gpuVols.push_back(entry);
+        }
+    }
+}
+} // namespace
+
+void RhiSurfaceStainPass::UpdateWaterWetVolumes(nvrhi::ICommandList *pCommandList,
+                                                  const QrMediumVolume *pVolumes,
+                                                  uint32_t count,
+                                                  const float worldUp[3],
+                                                  uint64_t version)
+{
+    if (!created || pCommandList == nullptr || waterWetVolumesBuffer == nullptr)
+    {
+        return;
+    }
+
+    float up[3] = {};
+    ResolveNormalizedWorldUp(worldUp, up);
+
+    const bool upMatches = IsWaterWetWorldUpEqual(up, uploadedWaterWetWorldUp);
+    if (hasUploadedWaterWet && version == uploadedWaterWetVersion && upMatches)
+    {
+        return;
+    }
+
+    std::vector<ShWaterWetVolume> gpuVols;
+    PopulateWaterWetVolumeBuffer(pVolumes, count, up, gpuVols);
+
+    if (!fullResourcesAllocated)
+    {
+        if (gpuVols.size() <= 1u)
+        {
+            return;
+        }
+        if (!EnsureFullResourcesAllocated(pCommandList))
+        {
+            return;
+        }
+    }
+
+    FinalizeUnionHeader(gpuVols);
+    rhi::writeBuffer(pCommandList, waterWetVolumesBuffer, gpuVols.data(),
+                     gpuVols.size() * sizeof(ShWaterWetVolume));
+    pCommandList->setBufferState(waterWetVolumesBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->commitBarriers();
+
+    hasUploadedWaterWet = true;
+    uploadedWaterWetVersion = version;
+    std::memcpy(uploadedWaterWetWorldUp, up, sizeof(up));
+}
+
+void RhiSurfaceStainPass::UpdateTracedDecals(nvrhi::ICommandList *pCommandList,
+                                             const ShTracedDecal *pDecals,
+                                             uint32_t count)
+{
+    if (!created || pCommandList == nullptr || tracedDecalsBuffer == nullptr)
+    {
+        return;
+    }
+
+    const uint32_t clamped = (pDecals != nullptr) ? std::min(count, MAX_TRACED_DECALS) : 0u;
+    if (clamped == 0u && lastUploadedTracedDecalCount == 0u)
+    {
+        return;
+    }
+
+    if (!fullResourcesAllocated)
+    {
+        if (clamped == 0u)
+        {
+            return;
+        }
+        if (!EnsureFullResourcesAllocated(pCommandList))
+        {
+            return;
+        }
+    }
+
+    std::vector<ShTracedDecal> gpuDecals(size_t(clamped) + 1u);
+    if (clamped > 0u)
+    {
+        std::memcpy(gpuDecals.data() + 1u, pDecals, size_t(clamped) * sizeof(ShTracedDecal));
+    }
+
+    FinalizeUnionHeader(gpuDecals);
+    rhi::writeBuffer(pCommandList, tracedDecalsBuffer, gpuDecals.data(),
+                     gpuDecals.size() * sizeof(ShTracedDecal));
+    pCommandList->setBufferState(tracedDecalsBuffer, nvrhi::ResourceStates::NonPixelShaderResource);
+    pCommandList->commitBarriers();
+    lastUploadedTracedDecalCount = clamped;
+}
+
 void RhiSurfaceStainPass::ReleaseTargets()
 {
     if (device != nullptr)
@@ -967,6 +1462,8 @@ void RhiSurfaceStainPass::ReleaseTargets()
         statsReadbackPending[slot] = false;
     }
 
+    tracedDecalsBuffer = nullptr;
+    waterWetVolumesBuffer = nullptr;
     dispatchArgsBuffer = nullptr;
     freeTileStackBuffer = nullptr;
     pendingFreeListBuffer = nullptr;
@@ -1004,9 +1501,14 @@ void RhiSurfaceStainPass::ReleaseTargets()
     device = nullptr;
     frameContext = nullptr;
     created = false;
+    fullResourcesAllocated = false;
+    placeholderInitialized = false;
     initialized = false;
     pendingClear = false;
     lastFrameDispatchedWork = false;
+    hasUploadedWaterWet = false;
+    uploadedWaterWetVersion = 0u;
+    lastUploadedTracedDecalCount = 0u;
 }
 
 } // namespace qray

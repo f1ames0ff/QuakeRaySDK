@@ -38,12 +38,16 @@ struct EditorSessionPaths
 {
     std::string materials;
     std::string materialsBackup;
+    std::string effects;
+    std::string effectsBackup;
     std::string lights;
     std::string lightsBackup;
     std::string dismember;
     std::string dismemberBackup;
     std::string models;
     std::string modelsBackup;
+    std::string fxRecipes;
+    std::string fxRecipesBackup;
     // The level section the lights file is keyed by: the map's base name without its extension,
     // lower case, exactly as RT_CustomLights_LevelKey derives it.
     std::string level;
@@ -52,7 +56,8 @@ struct EditorSessionPaths
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
                                            const std::string &scenePath,
-                                           const std::string &modelsOverride = {});
+                                           const std::string &modelsOverride = {},
+                                           const std::string &effectsOverride = {});
 
 // The level section of qray.lights.yaml, in the units the file uses: `origin` is a map-space
 // position, `radius` is metres (a Quake unit is 0.025 m, so RT_CUSTOM_RADIUS_DEFAULT's 0.4 is
@@ -64,6 +69,8 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
 struct EditorLevelLight
 {
     std::string className;
+    std::string entityName;
+    bool dynamicEntity = false;
     float origin[3] = {};
     bool hasOffset = false;
     float offset[3] = {};
@@ -153,6 +160,22 @@ struct EditorEmitterLightOverride
     bool hasAngles = false;
     float angleInner = 0.0f;
     float angleOuter = 30.0f;
+    bool hasLightShafts = false;
+    bool lightShafts = false;
+    bool hasLightShaftsPower = false;
+    float lightShaftsPower = 1.0f;
+    bool hasLightShaftsDistance = false;
+    float lightShaftsDistance = 0.0f;
+    bool hasLightShaftsFalloff = false;
+    float lightShaftsFalloff = 1.0f;
+    bool hasHeatHaze = false;
+    bool heatHaze = false;
+    bool hasHeatHazeStrength = false;
+    float heatHazeStrength = 1.0f;
+    bool hasHeatHazeRadius = false;
+    float heatHazeRadius = 0.75f;
+    bool hasHeatHazeHeight = false;
+    float heatHazeHeight = 1.5f;
     bool forceRasterize = false;
     bool hasStyle = false;
     int32_t style = 0;
@@ -239,6 +262,11 @@ struct EditorMaterialEntry
     std::string name;
     EditorMaterialParams params;
     bool clearDefaultEmissive = false;
+    bool clearDefaultEmissiveEnabled = false;
+    bool clearDefaultNormals = false;
+    bool clearDefaultHeight = false;
+    bool clearDefaultGloss = false;
+    bool clearDefaultGlossEnabled = false;
     bool clearDefaultMirror = false;
 };
 
@@ -267,9 +295,11 @@ public:
     std::string WriteMerged(const std::vector<EditorMaterialEntry> &entries) const;
 
 private:
+    void RebuildNameIndex();
     size_t FindEntry(const std::string &name) const;
 
     std::string m_text;
+    std::vector<std::string> m_sortedNames;
     bool m_exists = false;
 };
 

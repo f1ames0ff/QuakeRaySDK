@@ -25,22 +25,21 @@
    surface would start the next ray inside it and tear the junction. */
 float traceClearance(float3 origin, float3 direction, float maxDistance, uint cullMask)
 {
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
-
     RayDesc rayDesc;
     rayDesc.Origin = origin;
     rayDesc.Direction = direction;
     rayDesc.TMin = 2.5e-5;
     rayDesc.TMax = maxDistance;
 
-    query.TraceRayInline(topLevelAS, getAdditionalRayFlags(), cullMask, rayDesc);
+    g_q2InlineRayQuery.TraceRayInline(
+        topLevelAS, RAY_FLAG_FORCE_OPAQUE | getAdditionalRayFlags(), cullMask, rayDesc);
 
-    while (query.Proceed())
+    while (g_q2InlineRayQuery.Proceed())
     {
     }
 
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT
-        ? max(query.CommittedRayT() - RAY_CLEARANCE_BIAS, 0.0)
+    return g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT
+        ? max(g_q2InlineRayQuery.CommittedRayT() - RAY_CLEARANCE_BIAS, 0.0)
         : maxDistance;
 }
 
@@ -49,21 +48,23 @@ float traceClearance(float3 origin, float3 direction, float maxDistance, uint cu
    incoming segment hits an adjacent wall instead of jumping behind it into the void. */
 bool hasClearanceBlocker(float3 origin, float3 direction, float tMin, float maxDistance, uint cullMask)
 {
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-
     RayDesc rayDesc;
     rayDesc.Origin = origin;
     rayDesc.Direction = direction;
     rayDesc.TMin = tMin;
     rayDesc.TMax = maxDistance;
 
-    query.TraceRayInline(topLevelAS, getAdditionalRayFlags(), cullMask, rayDesc);
+    g_q2InlineRayQuery.TraceRayInline(
+        topLevelAS,
+        RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | getAdditionalRayFlags(),
+        cullMask,
+        rayDesc);
 
-    while (query.Proceed())
+    while (g_q2InlineRayQuery.Proceed())
     {
     }
 
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    return g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
 #endif

@@ -92,7 +92,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float worldRadius = max(globalUniform.ssdoParams.z, 0.05);
 
     const float4 clipCenter = mul(globalUniform.projection, float4(surfPosV, 1.0));
-    const float4 clipOffset = mul(globalUniform.projection, float4(surfPosV + float3(worldRadius, 0.0, 0.0), 1.0));
+    const float4 clipOffset = clipCenter + getColumn(globalUniform.projection, 0) * worldRadius;
     float radiusPx = 18.0;
     if (abs(clipCenter.w) > 1e-4 && abs(clipOffset.w) > 1e-4)
     {
@@ -104,7 +104,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float jitterRad = frac(jitterPhi * 1.61803399 + 0.5);
 
     const float baseAngle = jitterPhi * (2.0 * M_PI);
-    const float stepAngle = (2.0 * M_PI) / 4.0;
+    float s0, c0;
+    sincos(baseAngle, s0, c0);
+    const float2 dirs[4] = {
+        float2(c0, s0),
+        float2(-s0, c0),
+        float2(-c0, -s0),
+        float2(s0, -c0)
+    };
     const float horizonBias = 0.04;
 
     float occSum = 0.0;
@@ -113,8 +120,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     [unroll]
     for (int a = 0; a < 4; a++)
     {
-        const float phi = baseAngle + float(a) * stepAngle;
-        const float2 dir2D = float2(cos(phi), sin(phi));
+        const float2 dir2D = dirs[a];
         float maxOcc = 0.0;
         float3 blockDirTangentV = (float3)0.0;
 
@@ -185,8 +191,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 maxOcc = occ;
                 const float3 tangV = deltaDirV - surfNormV * dot(deltaDirV, surfNormV);
-                const float tLen = length(tangV);
-                blockDirTangentV = (tLen > 1e-4) ? (tangV / tLen) : (float3)0.0;
+                const float tLen2 = dot(tangV, tangV);
+                blockDirTangentV = (tLen2 > 1e-8) ? (tangV * rsqrt(tLen2)) : (float3)0.0;
                 if (maxOcc >= 0.99)
                 {
                     break;

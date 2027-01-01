@@ -249,8 +249,22 @@ bool TestUvSeamWatertightAndShEval()
             std::vector<qray::ShVertex> coarseSh(oct.verts.size());
             for (size_t i = 0u; i < oct.verts.size(); ++i)
             {
-                std::memcpy(&coarseSh[i], &oct.verts[i], sizeof(qray::ShVertex));
-                coarseSh[i].__pad0 = 0u;
+                const QrVertex &src = oct.verts[i];
+                qray::ShVertex dst = {};
+                dst.posX = src.position[0];
+                dst.posY = src.position[1];
+                dst.posZ = src.position[2];
+                dst.packedNormal = qray::PackSubdOctNormalU32(src.normal);
+                dst.texCoordU = src.texCoord[0];
+                dst.texCoordV = src.texCoord[1];
+                dst.texCoordLayer1U = src.texCoordLayer1[0];
+                dst.texCoordLayer1V = src.texCoordLayer1[1];
+                dst.texCoordLayer2U = src.texCoordLayer2[0];
+                dst.texCoordLayer2V = src.texCoordLayer2[1];
+                dst.packedColor = src.packedColor;
+                dst.cluster = src.cluster;
+                dst.lightStyles = src.lightStyles;
+                coarseSh[i] = dst;
             }
             std::vector<qray::ShVertex> outSh;
             qray::EvaluateSubdivisionShVertexCpu(
@@ -261,19 +275,20 @@ bool TestUvSeamWatertightAndShEval()
             }
             for (size_t i = 0u; i < outSh.size(); ++i)
             {
-                if (!Check(Dist3(outSh[i].position, outQr[i].position) < 1e-6f,
+                const float shPos[3] = { outSh[i].posX, outSh[i].posY, outSh[i].posZ };
+                if (!Check(Dist3(shPos, outQr[i].position) < 5e-4f,
                            "ShVertex position must match QrVertex position"))
                 {
                     return false;
                 }
                 float unpacked[3] = {};
-                qray::UnpackSubdOctNormalU32(outSh[i].__pad0, unpacked);
-                if (!Check(std::fabs(Len3(unpacked) - 1.0f) < 1e-3f,
+                qray::UnpackSubdOctNormalU16(static_cast<uint16_t>(outSh[i].cluster >> 16u), unpacked);
+                if (!Check(std::fabs(Len3(unpacked) - 1.0f) < 1e-2f,
                            "Unpacked octahedral base normal must be unit length"))
                 {
                     return false;
                 }
-                if (!Check(outSh[i].cluster == 7u, "Dominant cluster must propagate"))
+                if (!Check((outSh[i].cluster & 0xFFFFu) == 7u, "Dominant cluster must propagate"))
                 {
                     return false;
                 }

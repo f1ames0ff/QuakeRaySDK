@@ -18,6 +18,7 @@
 #include "VulkanDevice.h"
 #include "GpuContextInternal.h"
 #include "LightBudget.h"
+#include "VisibilityChunkGraph.h"
 #include "QrException.h"
 #include "LightVolume.h"
 #include <qray/gpu_context.h>
@@ -168,6 +169,27 @@ bool qray::gpu::GetInstanceDepthNdcImage(
     }
     catch (...)
     {
+        return false;
+    }
+}
+
+bool qray::gpu::GetInstanceMotionImages(
+    QrInstance qrInstance,
+    uint32_t frameIndex,
+    DepthNdcImageInfo &outMotion,
+    DepthNdcImageInfo &outMotionDlss)
+{
+    outMotion = {};
+    outMotionDlss = {};
+
+    try
+    {
+        return GetDevice(qrInstance).GetMotionImageHandles(frameIndex, outMotion, outMotionDlss);
+    }
+    catch (...)
+    {
+        outMotion = {};
+        outMotionDlss = {};
         return false;
     }
 }
@@ -483,6 +505,11 @@ QrResult qrGetComposePostGpuTimings(QrInstance qrInstance, QrComposePostGpuTimin
     return Call(qrInstance, &VulkanDevice::GetComposePostGpuTimings, pTimings);
 }
 
+QrResult qrGetWaterGpuTimings(QrInstance qrInstance, QrWaterGpuTimings *pTimings)
+{
+    return Call(qrInstance, &VulkanDevice::GetWaterGpuTimings, pTimings);
+}
+
 QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
                             uint32_t *pCount)
 {
@@ -694,6 +721,27 @@ QrResult qrAddLiquidWaveImpulse(QrInstance qrInstance, const QrLiquidWaveImpulse
     return CallParticleApi(qrInstance, &VulkanDevice::AddLiquidWaveImpulse, pImpulseInfo);
 }
 
+uint32_t qrConsumeAutoLiquidSplashes(QrInstance qrInstance,
+                                     uint32_t maxEvents,
+                                     QrAutoLiquidSplashEvent *pOutEvents)
+{
+    if (pOutEvents == nullptr || maxEvents == 0u)
+    {
+        return 0u;
+    }
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return dev.ConsumeAutoLiquidSplashes(maxEvents, pOutEvents);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return 0u;
+    }
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
@@ -900,5 +948,17 @@ bool qray::GetLightMemoryDiagnostics(QrInstance qrInstance, LightMemoryDiagnosti
     }
 
     it->second->GetLightMemoryDiagnostics(outDiagnostics);
+    return true;
+}
+
+bool qray::GetHybridCullingDiagnostics(void *qrInstance, HybridCullingDiagnostics &outDiagnostics)
+{
+    const auto it = G_DEVICES.find(static_cast<QrInstance>(qrInstance));
+    if (it == G_DEVICES.end() || it->second == nullptr)
+    {
+        return false;
+    }
+
+    it->second->GetHybridCullingDiagnostics(outDiagnostics);
     return true;
 }

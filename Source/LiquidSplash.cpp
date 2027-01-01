@@ -49,6 +49,7 @@ struct SplashScaleFactors
     float dropSizeMul = 1.0f;
     float mistSizeMul = 1.0f;
     float ringMul = 1.0f;
+    float lifetimeMul = 1.0f;
 };
 
 void NormalizeSafe3(const float in[3], float out[3], const float fallback[3])
@@ -74,13 +75,17 @@ SplashScaleFactors ComputeSplashScales(float sizeScale, float impactEnergy)
 {
     const float s = std::clamp(SanitizePositiveOrOne(sizeScale), 0.15f, 6.0f);
     const float e = std::clamp(SanitizePositiveOrOne(impactEnergy), 0.25f, 4.0f);
+    const float volumeFactor = (s < 1.0f) ? std::pow(s, 2.75f) : std::pow(s, 1.85f);
+    const float speedCountFactor = 0.86f + 0.14f * std::pow(e, 0.75f);
+    const float speedVelFactor = 0.82f + 0.18f * std::pow(e, 0.75f);
     SplashScaleFactors f;
-    f.countMul = std::pow(s, 1.35f) * (0.60f + 0.40f * e);
-    f.speedMul = std::clamp(std::pow(s, 0.32f) * (0.45f + 0.55f * e), 0.45f, 2.25f);
+    f.countMul = volumeFactor * speedCountFactor;
+    f.speedMul = std::clamp(std::pow(s, 0.62f) * speedVelFactor, 0.32f, 2.35f);
     // Larger objects produce more droplets rather than giant individual droplets.
-    f.dropSizeMul = std::clamp(std::pow(std::min(s, 1.0f), 0.22f), 0.72f, 1.0f);
-    f.mistSizeMul = std::clamp(std::pow(s, 0.28f), 0.55f, 1.55f);
-    f.ringMul = std::pow(s, 0.85f);
+    f.dropSizeMul = std::clamp(std::pow(std::min(s, 1.0f), 0.38f), 0.52f, 1.0f);
+    f.mistSizeMul = std::clamp(std::pow(s, 0.42f), 0.45f, 1.85f);
+    f.ringMul = std::clamp(std::pow(s, 1.00f), 0.22f, 4.80f);
+    f.lifetimeMul = std::clamp(std::pow(s, 0.25f), 0.68f, 1.35f);
     return f;
 }
 
@@ -202,7 +207,7 @@ constexpr WaterOrSlimeStyle kWaterSplashStyle = {
     kDefaultWaterLinear,
     QR_SURFACE_STAIN_WATER,
     45.0f,
-    30u,
+    42u,
     5.5f,
     65.0f,
     195.0f,
@@ -227,7 +232,7 @@ constexpr WaterOrSlimeStyle kWaterSplashStyle = {
     0.0f,
     0.95f,
     0.0f,
-    0.42f,
+    0.85f,
     1.65f,
     { 0.85f, 0.94f, 1.0f },
 };
@@ -237,7 +242,7 @@ constexpr WaterOrSlimeStyle kSlimeSplashStyle = {
     kDefaultAcidLinear,
     QR_SURFACE_STAIN_ACID,
     44.0f,
-    28u,
+    40u,
     5.0f,
     55.0f,
     165.0f,
@@ -262,7 +267,7 @@ constexpr WaterOrSlimeStyle kSlimeSplashStyle = {
     0.40f,
     0.75f,
     0.12f,
-    0.48f,
+    0.82f,
     1.35f,
     { 0.0f, 0.0f, 0.0f },
 };
@@ -301,7 +306,7 @@ QrParticleBurstInfo BuildWaterOrSlimeDropsBurst(const QrLiquidSplashInfo &info,
     QrParticleBurstInfo drops = MakeBaseSplashBurst(
         info, pl.surfNormal, 1.5f * kUnitInMeters, pl.sprayDir, QR_GPU_PARTICLE_RENDER_LIQUID, dropFlags);
     drops.coneHalfAngleRadians = ClampConeToNormalBudget(st.dropConeDeg, pl.tiltRad);
-    drops.count = ScaleSplashCount(st.dropBaseCount, pl.sc.countMul, 8u, 260u);
+    drops.count = ScaleSplashCount(st.dropBaseCount, pl.sc.countMul, 2u, 420u);
     drops.originJitterRadius = st.dropJitterUnits * kUnitInMeters * pl.sc.ringMul;
     drops.speedMin = st.dropSpeedMinUnits * kUnitInMeters * pl.sc.speedMul;
     drops.speedMax = st.dropSpeedMaxUnits * kUnitInMeters * pl.sc.speedMul;
@@ -309,8 +314,8 @@ QrParticleBurstInfo BuildWaterOrSlimeDropsBurst(const QrLiquidSplashInfo &info,
     drops.sizeStartMax = st.dropSizeMaxUnits * kUnitInMeters * pl.sc.dropSizeMul;
     drops.sizeEndScale = st.dropSizeEndScale;
     drops.velocityStretch = st.dropVelocityStretch;
-    drops.lifetimeMin = st.dropLifetimeMin;
-    drops.lifetimeMax = st.dropLifetimeMax;
+    drops.lifetimeMin = st.dropLifetimeMin * pl.sc.lifetimeMul;
+    drops.lifetimeMax = st.dropLifetimeMax * pl.sc.lifetimeMul;
     drops.gravityScale = st.dropGravityScale;
     drops.drag = st.dropDrag;
     drops.restitution = st.dropRestitution;
@@ -355,7 +360,7 @@ void AppendSlimeMist(const QrLiquidSplashInfo &info,
     QrParticleBurstInfo mist = MakeBaseSplashBurst(
         info, pl.surfNormal, 1.5f * kUnitInMeters, pl.sprayDir, QR_GPU_PARTICLE_RENDER_BILLBOARD, mistFlags);
     mist.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, pl.tiltRad);
-    mist.count = ScaleSplashCount(9u, pl.sc.countMul, 3u, 56u);
+    mist.count = ScaleSplashCount(10u, pl.sc.countMul, 2u, 80u);
     mist.originJitterRadius = 5.5f * kUnitInMeters * pl.sc.ringMul;
     mist.speedMin = 20.0f * kUnitInMeters * pl.sc.speedMul;
     mist.speedMax = 65.0f * kUnitInMeters * pl.sc.speedMul;
@@ -370,12 +375,12 @@ void AppendSlimeMist(const QrLiquidSplashInfo &info,
     mist.friction = dropsTemplate.friction;
     mist.mediumResponse = dropsTemplate.mediumResponse;
     mist.colorStart = { {
-        std::min(lin[0] * 1.15f, 1.0f),
-        std::min(lin[1] * 1.15f, 1.0f),
-        lin[2],
-        0.24f,
+        lin[0] * 0.85f,
+        lin[1] * 0.85f,
+        lin[2] * 0.85f,
+        0.11f,
     } };
-    mist.colorEnd = { { lin[0] * 0.90f, lin[1] * 0.90f, lin[2], 0.0f } };
+    mist.colorEnd = { { lin[0] * 0.65f, lin[1] * 0.65f, lin[2] * 0.65f, 0.0f } };
     outBursts.push_back(mist);
 }
 
@@ -391,17 +396,17 @@ void AppendWaterOrSlimeBubbles(const QrLiquidSplashInfo &info,
         QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT;
     QrParticleBurstInfo bubbles = MakeBaseSplashBurst(
         info, pl.surfNormal, -4.0f * kUnitInMeters * pl.sc.ringMul, pl.surfNormal,
-        QR_GPU_PARTICLE_RENDER_BILLBOARD, bubbleFlags);
+        QR_GPU_PARTICLE_RENDER_BUBBLE, bubbleFlags);
     bubbles.coneHalfAngleRadians = 40.0f * kDegToRad;
-    bubbles.count = ScaleSplashCount(12u, pl.sc.countMul, 3u, 80u);
+    bubbles.count = ScaleSplashCount(16u, pl.sc.countMul, 1u, 140u);
     bubbles.originJitterRadius = 5.0f * kUnitInMeters * pl.sc.ringMul;
     bubbles.speedMin = 14.0f * kUnitInMeters * pl.sc.speedMul;
     bubbles.speedMax = 42.0f * kUnitInMeters * pl.sc.speedMul;
     bubbles.sizeStartMin = 1.3f * kUnitInMeters * pl.sc.dropSizeMul;
     bubbles.sizeStartMax = 2.5f * kUnitInMeters * pl.sc.dropSizeMul;
     bubbles.sizeEndScale = 1.15f;
-    bubbles.lifetimeMin = 0.45f;
-    bubbles.lifetimeMax = 1.15f;
+    bubbles.lifetimeMin = 0.45f * pl.sc.lifetimeMul;
+    bubbles.lifetimeMax = 1.15f * pl.sc.lifetimeMul;
     bubbles.gravityScale = 0.25f;
     bubbles.drag = 1.6f;
     bubbles.friction = 0.2f;
@@ -464,7 +469,7 @@ void AppendLavaSplash(const QrLiquidSplashInfo &info,
     QrParticleBurstInfo clots = MakeBaseSplashBurst(
         info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_LIQUID, clotFlags);
     clots.coneHalfAngleRadians = ClampConeToNormalBudget(42.0f, tiltRad);
-    clots.count = ScaleSplashCount(26u, sc.countMul, 6u, 220u);
+    clots.count = ScaleSplashCount(36u, sc.countMul, 2u, 360u);
     clots.originJitterRadius = 5.0f * kUnitInMeters * sc.ringMul;
     clots.speedMin = 65.0f * kUnitInMeters * sc.speedMul;
     clots.speedMax = 195.0f * kUnitInMeters * sc.speedMul;
@@ -472,8 +477,8 @@ void AppendLavaSplash(const QrLiquidSplashInfo &info,
     clots.sizeStartMax = 2.7f * kUnitInMeters * sc.dropSizeMul;
     clots.sizeEndScale = 0.60f;
     clots.velocityStretch = 0.015f;
-    clots.lifetimeMin = 1.2f;
-    clots.lifetimeMax = 2.6f;
+    clots.lifetimeMin = 1.2f * sc.lifetimeMul;
+    clots.lifetimeMax = 2.6f * sc.lifetimeMul;
     clots.gravityScale = 1.15f;
     clots.drag = 0.35f;
     clots.restitution = 0.20f;
@@ -506,7 +511,7 @@ void AppendLavaSplash(const QrLiquidSplashInfo &info,
     QrParticleBurstInfo cinders = MakeBaseSplashBurst(
         info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_SPARK, cinderFlags);
     cinders.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, tiltRad);
-    cinders.count = ScaleSplashCount(28u, sc.countMul, 6u, 200u);
+    cinders.count = ScaleSplashCount(34u, sc.countMul, 2u, 320u);
     cinders.originJitterRadius = 5.2f * kUnitInMeters * sc.ringMul;
     cinders.speedMin = 95.0f * kUnitInMeters * sc.speedMul;
     cinders.speedMax = 250.0f * kUnitInMeters * sc.speedMul;
@@ -538,7 +543,7 @@ void AppendLavaSplash(const QrLiquidSplashInfo &info,
         QrParticleBurstInfo smoke = MakeBaseSplashBurst(
             info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_BILLBOARD, smokeFlags);
         smoke.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, tiltRad);
-        smoke.count = ScaleSplashCount(8u, sc.countMul, 3u, 48u);
+        smoke.count = ScaleSplashCount(9u, sc.countMul, 2u, 64u);
         smoke.originJitterRadius = 5.5f * kUnitInMeters * sc.ringMul;
         smoke.speedMin = 16.0f * kUnitInMeters * sc.speedMul;
         smoke.speedMax = 52.0f * kUnitInMeters * sc.speedMul;

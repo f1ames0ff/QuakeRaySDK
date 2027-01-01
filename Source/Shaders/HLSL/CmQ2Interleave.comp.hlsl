@@ -54,45 +54,39 @@ float4 safe_load(int2 pos)
 
 float4 resolveQ2Color(int2 opos)
 {
-    // position of this output pixel in the checkerboarded Q2Color
-    const int2 ipos = getCheckerboardPix(opos);
+    const float4 center = framebufQ2Color_Sampled.Load(int3(opos, 0));
 
-    float4 center = framebufQ2Color_Sampled.Load(int3( ipos, 0 ));
-
-    // Split surfaces (water/glass) contain refl/refr in different checkerboard fields -
-    // cross-resolve them from the other parity side.
-    float4 color = center;
-    if (wasSplit(framebufThroughput_Sampled.Load(int3( ipos, 0 )).a))
+    // Split surfaces (water/glass) store refl/refr on opposite pixel parities -
+    // cross-resolve from the 4 direct cardinal linear neighbors.
+    if (!wasSplit(framebufThroughput_Sampled.Load(int3(opos, 0)).a))
     {
-        const int sep = getCheckerboardSeparatorX();
-        const int other_side_offset = (ipos.x < sep) ? sep : -sep;
-
-        float4 a = safe_load(ipos + int2(other_side_offset, 1));
-        float4 b = safe_load(ipos + int2(other_side_offset, -1));
-        float4 c = safe_load(ipos + int2(other_side_offset, 0));
-        float4 d = safe_load(ipos + int2(other_side_offset + (((opos.x & 1) != 0) ? 1 : -1), 0));
-
-        if(opos.x == 0 || opos.x == (int)(globalUniform.renderWidth) - 1)
-        {
-            c = (float4)0;
-            d = (float4)0;
-        }
-
-        float4 neighbors = (a + b + c + d) * 0.25;
-
-        color.rgb = lerp(center.rgb, neighbors.rgb, 0.5);
-        color.a = center.a;
+        return center;
     }
 
-    return color;
+    const int width = (int)globalUniform.renderWidth;
+    const int height = (int)globalUniform.renderHeight;
+    const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    float4 accum = (float4)0.0;
+    float weightSum = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const int2 tap = opos + offsets[k];
+        if (tap.x >= 0 && tap.x < width && tap.y >= 0 && tap.y < height)
+        {
+            accum += framebufQ2Color_Sampled.Load(int3(tap, 0));
+            weightSum += 1.0;
+        }
+    }
+    const float4 neighbors = (weightSum > 0.0) ? (accum / weightSum) : center;
+    return float4(lerp(center.rgb, neighbors.rgb, 0.5), center.a);
 }
 
 float4 sampleGlassLayer(int2 pix, bool reflection)
 {
-    const int2 ipos = getCheckerboardPix(pix);
-    float3 color = framebufQ2Color_Sampled.Load(int3(ipos, 0)).rgb;
-    const uint flags = framebufPrimaryToReflRefr_Sampled.Load(int3(ipos, 0)).r;
-    if (wasSplit(framebufThroughput_Sampled.Load(int3(ipos, 0)).a) &&
+    float3 color = framebufQ2Color_Sampled.Load(int3(pix, 0)).rgb;
+    const uint flags = framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).r;
+    if (wasSplit(framebufThroughput_Sampled.Load(int3(pix, 0)).a) &&
         (flags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u)
     {
         color *= 0.5;
@@ -117,7 +111,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
     float3 color = resolveQ2Color(pix).rgb;
-    const float glass = framebufQ2GlassFilter_Sampled.Load(int3(getCheckerboardPix(pix), 0)).a;
+    const float glass = framebufQ2GlassFilter_Sampled.Load(int3(pix, 0)).a;
     if (globalUniform.glassBlur != 0u && abs(glass) >= 1.0)
     {
         color = reconstructGlassLayer(pix, false).rgb;

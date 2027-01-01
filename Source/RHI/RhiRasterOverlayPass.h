@@ -463,6 +463,7 @@ private:
 
         // The glass mask and the traced pane depth the particle vertex stage reads to
         // shift lit particles like the traced background behind the same pane.
+        VkImage glassMaskImage = VK_NULL_HANDLE;
         nvrhi::TextureHandle glassMaskTexture;
 
         // Set 4 of the smoke pipeline (the six sampled items over those three images) and set 5

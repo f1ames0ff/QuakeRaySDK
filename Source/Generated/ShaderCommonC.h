@@ -24,6 +24,7 @@ namespace qray
 #define BINDING_GEOMETRY_INSTANCES_MATCH_PREV (5)
 #define BINDING_PREV_POSITIONS_BUFFER_DYNAMIC (6)
 #define BINDING_PREV_INDEX_BUFFER_DYNAMIC (7)
+#define BINDING_VERTEX_NORMAL_ACCUM (8)
 #define BINDING_GLOBAL_UNIFORM (0)
 #define BINDING_ACCELERATION_STRUCTURE_MAIN (0)
 #define BINDING_TEXTURES (0)
@@ -82,6 +83,11 @@ namespace qray
 #define INSTANCE_CUSTOM_INDEX_FLAGS_MASK (0x1F)
 #define INSTANCE_CUSTOM_INDEX_GEOM_SHIFT (6)
 #define INSTANCE_CUSTOM_INDEX_GEOM_MASK (0x1FFF)
+#define INSTANCE_CUSTOM_INDEX_FLAG_STATIC_CHUNK (1 << 23)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_SHIFT (6)
+#define INSTANCE_CUSTOM_INDEX_STATIC_CHUNK_MASK (0x1FFFF)
+#define CHUNK_VIS_MASK_WORDS (16)
+#define VISIBILITY_CHUNK_MAX_COUNT (512)
 #define MAX_INSTANCED_GEOMETRIES_COUNT (8192)
 #define INSTANCED_GEOM_OFFSET (153600)
 #define INSTANCE_MASK_WORLD_0 (1)
@@ -92,20 +98,6 @@ namespace qray
 #define INSTANCE_MASK_REFRACT (32)
 #define INSTANCE_MASK_FIRST_PERSON (64)
 #define INSTANCE_MASK_FIRST_PERSON_VIEWER (128)
-#define PAYLOAD_INDEX_DEFAULT (0)
-#define PAYLOAD_INDEX_SHADOW (1)
-#define SBT_INDEX_RAYGEN_PRIMARY (0)
-#define SBT_INDEX_RAYGEN_REFL_REFR (1)
-#define SBT_INDEX_RAYGEN_DIRECT (2)
-#define SBT_INDEX_RAYGEN_Q2_REFL_REFR (3)
-#define SBT_INDEX_RAYGEN_Q2_INDIRECT (4)
-#define SBT_INDEX_MISS_DEFAULT (0)
-#define SBT_INDEX_MISS_SHADOW (1)
-#define SBT_INDEX_HITGROUP_FULLY_OPAQUE (0)
-#define SBT_INDEX_HITGROUP_ALPHA_TESTED (1)
-#define SBT_INDEX_HITGROUP_SHADOW_OFFSET (2)
-#define SBT_INDEX_HITGROUP_SHADOW_FULLY_OPAQUE (2)
-#define SBT_INDEX_HITGROUP_SHADOW_ALPHA_TESTED (3)
 #define MATERIAL_ALBEDO_ALPHA_INDEX (0)
 #define MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX (1)
 #define MATERIAL_NORMAL_INDEX (2)
@@ -163,6 +155,7 @@ namespace qray
 #define VERT_PREPROC_MODE_ONLY_DYNAMIC (0)
 #define VERT_PREPROC_MODE_DYNAMIC_AND_MOVABLE (1)
 #define VERT_PREPROC_MODE_ALL (2)
+#define VERT_PREPROC_MODE_ONLY_STATIC (3)
 #define GRADIENT_ESTIMATION_ENABLED (0)
 #define COMPUTE_GRADIENT_ATROUS_GROUP_SIZE_X (16)
 #define COMPUTE_ANTIFIREFLY_GROUP_SIZE_X (16)
@@ -233,20 +226,31 @@ namespace qray
 #define VOLUME_ENABLE_NONE (0)
 #define VOLUME_ENABLE_SIMPLE (1)
 #define VOLUME_ENABLE_VOLUMETRIC (2)
+#define SCENE_FEATURE_HAS_GLASS (1 << 0)
+#define SCENE_FEATURE_HAS_ALPHA_TESTED (1 << 1)
+#define SCENE_FEATURE_HAS_REFL_REFR (1 << 2)
+#define SCENE_FEATURE_HAS_SUBSURFACE (1 << 3)
+#define SCENE_FEATURE_HAS_FOG_VOLUMES (1 << 4)
+#define SCENE_FEATURE_HAS_GOD_RAYS (1 << 5)
+#define SCENE_FEATURE_HAS_WATER_OR_ACID (1 << 6)
+#define SCENE_FEATURE_HAS_SURFACE_STAINS (1 << 7)
+#define SCENE_FEATURE_HAS_LIQUID_WAVES (1 << 8)
 
 struct ShVertex
 {
-    float position[4];
-    float normal[4];
-    float texCoord[2];
-    float texCoordLayer1[2];
-    float texCoordLayer2[2];
+    float posX;
+    float posY;
+    float posZ;
+    uint32_t packedNormal;
+    float texCoordU;
+    float texCoordV;
+    float texCoordLayer1U;
+    float texCoordLayer1V;
+    float texCoordLayer2U;
+    float texCoordLayer2V;
     uint32_t packedColor;
     uint32_t cluster;
     uint32_t lightStyles;
-    uint32_t __pad0;
-    uint32_t __pad1;
-    uint32_t __pad2;
 };
 
 struct ShGlobalUniform
@@ -398,6 +402,7 @@ struct ShGlobalUniform
     float proceduralPlanetRingNormalInner[16];
     float proceduralPlanetRingColorOuter[16];
     float proceduralPlanetMeta[16];
+    uint32_t sceneFeatureParams[4];
 };
 
 struct ShGeometryInstance
@@ -535,6 +540,9 @@ struct ShIndirectDrawCommand
 struct ShDecalInstance
 {
     float transform[16];
+    float invRow0[4];
+    float invRow1[4];
+    float invRow2[4];
     uint32_t textureAlbedoAlpha;
     uint32_t textureRougnessMetallic;
     uint32_t textureNormals;
@@ -547,6 +555,12 @@ struct ShPortalInstance
     float outPosition[4];
     float outDirection[4];
     float outUp[4];
+};
+
+struct ShVisibilityChunkAabb
+{
+    float aabbMinPad[4];
+    float aabbMaxPad[4];
 };
 
 }

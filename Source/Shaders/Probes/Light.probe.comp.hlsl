@@ -128,6 +128,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += calcSolidAngleForSphere(1.0, 2.0);
     v += calcSolidAngleForArea(1.0, float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 0.0));
     v += getLightColorWeight(float3(0.5, 0.5, 0.5));
+    v += q2EvalReachWindow(1.0, 4.0) + q2DecodeLightReach(encoded);
 
     // The per shape weights
     v += getDirectionalLightWeight(sphLight, cellCenter, cellRadius);

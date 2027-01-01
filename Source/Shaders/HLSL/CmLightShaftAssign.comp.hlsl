@@ -72,7 +72,7 @@ bool lightShaftTraceVisible(float3 origin, float3 target)
     }
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
-             RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+             RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 
     RayDesc ray;
     ray.Origin = origin;
@@ -81,7 +81,7 @@ bool lightShaftTraceVisible(float3 origin, float3 target)
     ray.TMax = distance - 0.001;
 
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE,
-                         (globalUniform.rayCullMaskWorld_Shadow & ~(uint)INSTANCE_MASK_GLASS), ray);
+                         (globalUniform.rayCullMaskWorld_Shadow & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT)), ray);
 
     while (query.Proceed())
     {
@@ -217,7 +217,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (params.rayBudget == 0u || slot < params.rayBudget)
         {
             const float3 direction = normalize(params.sunDirection.xyz);
-            visible = lightShaftTraceVisible(clusterCenter, clusterCenter + direction * MAX_RAY_LENGTH);
+            const float sunDist = max(globalUniform.rayLength, 16.0);
+            visible = lightShaftTraceVisible(clusterCenter, clusterCenter + direction * sunDist);
         }
         sun = visible ? 1.0 : 0.0;
     }

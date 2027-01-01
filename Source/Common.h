@@ -39,12 +39,9 @@ constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
 	VK_EXTENSION_FUNCTION(vkCmdPipelineBarrier2KHR) \
 	VK_EXTENSION_FUNCTION(vkCreateAccelerationStructureKHR) \
 	VK_EXTENSION_FUNCTION(vkDestroyAccelerationStructureKHR) \
-	VK_EXTENSION_FUNCTION(vkGetRayTracingShaderGroupHandlesKHR) \
-	VK_EXTENSION_FUNCTION(vkCreateRayTracingPipelinesKHR) \
 	VK_EXTENSION_FUNCTION(vkGetAccelerationStructureDeviceAddressKHR) \
 	VK_EXTENSION_FUNCTION(vkGetAccelerationStructureBuildSizesKHR) \
-	VK_EXTENSION_FUNCTION(vkCmdBuildAccelerationStructuresKHR) \
-	VK_EXTENSION_FUNCTION(vkCmdTraceRaysKHR)
+	VK_EXTENSION_FUNCTION(vkCmdBuildAccelerationStructuresKHR)
 
 #define VK_DEVICE_DEBUG_UTILS_FUNCTION_LIST \
 	VK_EXTENSION_FUNCTION(vkSetDebugUtilsObjectNameEXT) \

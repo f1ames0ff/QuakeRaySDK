@@ -239,8 +239,32 @@ bool RhiVolumetricSmokePass::CreateSharedResources()
 
 void RhiVolumetricSmokePass::SetEnvironmentCubemap(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler)
 {
+    if (externalEnvCubemap.Get() == pTexture && externalEnvSampler.Get() == pSampler)
+    {
+        return;
+    }
+
     externalEnvCubemap = pTexture;
     externalEnvSampler = pSampler;
+
+    nvrhi::ITexture *const envTex =
+        externalEnvCubemap != nullptr ? externalEnvCubemap.Get() : dummyEnvCubemap.Get();
+    nvrhi::ISampler *const envSamp =
+        externalEnvSampler != nullptr ? externalEnvSampler.Get() : dummyEnvSampler.Get();
+    for (FrameSlot &slot : slots)
+    {
+        if (slot.lightPassSet != nullptr &&
+            (slot.boundEnvTexture != envTex || slot.boundEnvSampler != envSamp))
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(std::move(slot.lightPassSet));
+            }
+            slot.lightPassSet = nullptr;
+            slot.boundEnvTexture = nullptr;
+            slot.boundEnvSampler = nullptr;
+        }
+    }
 }
 
 void RhiVolumetricSmokePass::EnsureDummyResourcesInitialized(nvrhi::ICommandList *pCommandList)

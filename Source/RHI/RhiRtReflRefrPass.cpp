@@ -39,35 +39,10 @@ using namespace qray;
 namespace
 {
 
-// The four engine blobs, by the file names the shader build writes into the folder the host passes
-// in (ShaderManager.cpp:41-49). The reflrefr raygen is `RtQ2ReflectRefract.rgen.spv`, the Q2 twin
-// of the family; the legacy twin `RtRaygenReflRefr.rgen.spv` is deliberately not loaded (its
-// raygen has no dispatch site, a5b §3.1). The other three are the same stage set the primary and
-// the indirect passes load. There is no shadow miss: the raygen traces no shadow rays (measured:
-// one OpTraceRayKHR with miss index 0), so `RtMissShadowCheck` is neither needed nor tabled.
-const char *const RAYGEN_SHADER_FILE_NAME = "RtQ2ReflectRefract.rgen.spv";
-const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
-const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
-const char *const ANY_HIT_SHADER_FILE_NAME = "RtAlphaTest.rahit.spv";
+// The reflect/refract compute shader (Compute + inline RayQuery).
+const char *const RAYGEN_SHADER_FILE_NAME = "CmReflRefr.comp.spv";
 
-// Distinct export names are mandatory on Vulkan at this pin: the backend keys the pipeline's shader
-// groups by PipelineShaderDesc::exportName, falling back to the shader entry name
-// (vulkan-raytracing.cpp:1593-1603), and every engine blob's entry point is "main"
-// (RhiPipeline.cpp:23-24). The hit group's export name is asserted non-empty (:1641), and the two
-// hit groups need distinct names although they share the closest-hit shader - the order of the
-// addHitGroup calls is what makes offset 0 the fully-opaque group and offset 1 the alpha-tested
-// one, which is the order the engine's instance records address
-// (instanceShaderBindingTableRecordOffset 0/1, ASManager.cpp:976-991). The names carry this
-// module's prefix so a message or a capture can tell the four pipelines' groups apart.
-const char *const RAYGEN_EXPORT_NAME = "RhiRtReflRefrRGen";
-const char *const MISS_EXPORT_NAME = "RhiRtReflRefrRMiss";
-const char *const HIT_GROUP_OPAQUE_EXPORT_NAME = "RhiRtReflRefrRClsOpaque";
-const char *const HIT_GROUP_ALPHA_TESTED_EXPORT_NAME = "RhiRtReflRefrRClsOpaqueAlphaTested";
-
-// The engine's RT set order (RayTracingPipeline.cpp:62-86), the same numbers every RT shader
-// transcribes as DESC_SET_*. The order is NOT the raster passes' order and is what the pipeline's
-// addBindingLayout calls have to follow, because the pinned backend's legacy binding mode makes the
-// list position the descriptor set number (vulkan-resource-bindings.cpp:1090-1099).
+// Shared descriptor-set order transcribed as DESC_SET_* by the compute RT shaders.
 constexpr uint32_t SET_TLAS = 0;
 constexpr uint32_t SET_FRAMEBUFFERS = 1;
 constexpr uint32_t SET_GLOBAL_UNIFORM = 2;
@@ -93,15 +68,9 @@ static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 
               SET_OCCLUDER_DEPTH == 14 && PIPELINE_SET_COUNT == 15,
               "the RT set order is frozen by the engine's RT shaders");
 
-// The 24 images `RtQ2ReflectRefract.rgen` references AFTER stream S1's fix: the 23 storage images
-// the raygen writes and reads (the UAVs) and the one image it only reads (image 25, the primary's
-// `framebufPrimaryToReflRefr` scratch, an SRV at raw 149). The pre-fix blob had 39 set-1 items -
-// the fifteen same-image SRV/UAV pairs (images 0, 2, 3, 5, 7, 9, 13, 19, 26, 59, 61, 83, 87, 88,
-// 90) are gone after S1's storage-image reads and DXC's dead-stripping; the one SRV that remains
-// has no UAV of the same image. The order is not a requirement of NVRHI - a binding set's items are
-// keyed by slot - it only groups the UAVs by engine image index and puts the SRV last so the
-// post-dispatch restore list is easy to read (the code does not depend on the position: it
-// restores every entry whose isUAV is false).
+// The framebuffer images `CmReflRefr.comp` reads and writes (UAVs first, including image 25
+// `framebufPrimaryToReflRefr` read/written to propagate bounce emission blend codes, plus the two
+// 1/3-res LF ping SRVs marked false).
 //
 // The engine binding numbers are the identity for the UAVs (`ShFramebuffers_Bindings[index]`) and
 // `124 + index` for the sampled views (`ShFramebuffers_Sampled_Bindings[index]`), so the table
@@ -147,7 +116,7 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM,                true  }, //  90  framebufQ2FogAccum
     { FB_IMAGE_INDEX_Q2_RNG_SEED,                 true  }, // 121  framebufQ2RngSeed
     { FB_IMAGE_INDEX_Q2_CLUSTER,                  true  }, // 123  framebufQ2Cluster
-    { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,        false }, // 149  framebufPrimaryToReflRefr_Sampled
+    { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR,        true  }, //  25  framebufPrimaryToReflRefr
     { FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,            true }, // 130  framebufQ2ParticleLayer
     // The two LF pings are the one third-sized pair the raygen reads by explicit texel (the traced
     // particles' ambient term), so the render-sized guard has to let them through.
@@ -164,13 +133,9 @@ uint32_t GetFramebufferRawBinding(const FramebufferBinding &binding)
                          : ShFramebuffers_Sampled_Bindings[binding.image];
 }
 
-// Set 3's bindings: vertex data, indices and the geometry-instance buffer the alpha-tested any-hit
-// (`RtAlphaTest.rahit`) fetches triangles through when a reflective ray enters its group. The blob
-// declares bindings 0-4 only, but the layout handle is the primary's seven-item one and NVRHI
-// refuses a set that leaves any item of its layout unfilled (validation-device.cpp:1855-1871), so
-// this module builds its own full seven-item set over that handle - the shape RhiRtIndirectPass
-// uses for the same reason. Binding 5 (`geomIndexPrevToCur`) is left out of the blob and stays
-// unread here too.
+// Set 3's bindings: vertex data, indices and the geometry-instance buffer `AlphaTestInline.hlsli`
+// fetches triangles through during inline reflection/refraction queries. Matches primary pass's
+// 7-item set-3 layout.
 constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
 constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
 {
@@ -183,25 +148,14 @@ constexpr uint32_t VERTEX_DATA_BINDINGS[VERTEX_DATA_BUFFER_COUNT] =
     BINDING_PREV_INDEX_BUFFER_DYNAMIC,
 };
 
-// The specialization constant of `RtQ2ReflectRefract.rgen`: [[vk::constant_id(0)]] const uint
-// maxAlbedoLayerCount = 0 (SpecId 0, uint; the blob declares exactly that, measured). The engine
-// passes `primaryRaysMaxAlbedoLayers` - the reflrefr twins share the `RaygenPrimary.hlsli` module
-// with the primary, unlike the indirect raygen - which the game sets to 2 (gl_vidsdl.c:1458,
-// RayTracingPipeline.cpp:96-98), and it has to reach the shader through createShaderSpecialization,
-// because SpecId 0's SPIR-V default is 0 (a materially different multi-layer path; a5b §6 risk 6).
+// Specialization constant of `CmReflRefr.comp`: [[vk::constant_id(0)]] const uint
+// maxAlbedoLayerCount = 0. Set to `primaryRaysMaxAlbedoLayers` (2) via createShaderSpecialization.
 constexpr uint32_t MAX_ALBEDO_LAYERS_SPEC_ID = 0;
+constexpr uint32_t ENABLE_PARTICLES_SMOKE_SPEC_ID = 1;
+constexpr uint32_t ENABLE_WATER_SPEC_ID = 2;
+constexpr uint32_t ENABLE_GLASS_SPEC_ID = 3;
+constexpr uint32_t ENABLE_PORTALS_SPEC_ID = 4;
 constexpr uint32_t PRIMARY_RAYS_MAX_ALBEDO_LAYERS = 2;
-
-// The engine's pipeline-wide RT limits (RayTracingPipeline.cpp:203 and the measured blob structs):
-// recursion depth 2; the payloads are ShPayload = {float2 baryCoords; uint instIdAndIndex; uint
-// geomAndPrimIndex} = 16 B and ShPayloadShadow = {float3 transmittance; uint isShadowed; float3
-// glassNormal; float glassDistance; float4 glassParams} = 48 B, and the hit attribute
-// HitAttributes = {float2 inBaryCoords} = 8 B (Structs.hlsli:47-62); the pipeline union is 48 B.
-// NVRHI's two size fields are D3D12-only at this pin, so on Vulkan they are documentation; they
-// are kept exact for a future backend switch, as in the sibling passes.
-constexpr uint32_t MAX_RECURSION_DEPTH = 2;
-constexpr uint32_t MAX_PAYLOAD_SIZE = 16 * sizeof(float);
-constexpr uint32_t MAX_ATTRIBUTE_SIZE = 2 * sizeof(float);
 
 // The engine's cubemap capacity: CubemapManager.cpp:30 MAX_CUBEMAP_COUNT. The placeholder table of
 // set 7 is filled up to this capacity, so any `skyCubemapIndex` the uniform can carry stays inside
@@ -271,6 +225,33 @@ void LogMessage(const RhiRtReflRefrPass::PrintFunction &print, const std::string
     }
 }
 
+uint32_t ComputeReflRefrVariantMask(
+    bool particlesAndSmokeActive,
+    uint32_t puffCount,
+    bool waterActive,
+    bool glassActive,
+    bool portalsActive)
+{
+    const bool useParticles = particlesAndSmokeActive || (puffCount > 0u);
+    return (useParticles ? 1u : 0u) |
+           (waterActive ? 2u : 0u) |
+           (glassActive ? 4u : 0u) |
+           (portalsActive ? 8u : 0u);
+}
+
+void RestoreSrvFramebufferStates(nvrhi::ICommandList *pCommandList,
+                                 const nvrhi::TextureHandle *framebufferTextures)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        {
+            pCommandList->setTextureState(
+                framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
 }
 
 RhiRtReflRefrPass::RhiRtReflRefrPass() = default;
@@ -285,10 +266,15 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
         device->waitForIdle();
     }
 
-    // The shader table holds a reference to its pipeline (vulkan-backend.h:959), so it goes first;
-    // both are reference-counted and the order below only documents the dependency.
-    shaderTable = nullptr;
-    pipeline = nullptr;
+    // The compute pipelines are released directly; the host waits for idle before destroying.
+    for (nvrhi::ComputePipelineHandle &p : pipelines)
+    {
+        p = nullptr;
+    }
+    particlesAndSmokeActive = true;
+    waterActive = true;
+    glassActive = true;
+    portalsActive = true;
 
     for (Target &target : targets)
     {
@@ -338,10 +324,10 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     cubemapLayout = nullptr;
     portalLayout = nullptr;
     framebufferLayout = nullptr;
-    anyHitShader = nullptr;
-    closestHitShader = nullptr;
-    missShader = nullptr;
-    specializedRaygenShader = nullptr;
+    for (nvrhi::ShaderHandle &s : specializedShaders)
+    {
+        s = nullptr;
+    }
     raygenShader = nullptr;
 }
 
@@ -353,7 +339,8 @@ static bool HasRequiredPrimaryPassResources(const RhiRtPrimaryPass *pPrimaryPass
            pPrimaryPass->GetHoleSet() != nullptr && pPrimaryPass->GetRayStatsLayout() != nullptr &&
            pPrimaryPass->GetRayStatsSet(0) != nullptr &&
            pPrimaryPass->GetOccluderDepthLayout() != nullptr &&
-           pPrimaryPass->GetOccluderDepthSet(0) != nullptr;
+           pPrimaryPass->GetOccluderDepthSet(0) != nullptr &&
+           pPrimaryPass->GetReflRefrIndirectArgsBuffer(0) != nullptr;
 }
 
 bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
@@ -433,35 +420,20 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, raygenShader) ||
-        !LoadShader(MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, missShader) ||
-        !LoadShader(CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, closestHitShader) ||
-        !LoadShader(ANY_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::AnyHit, anyHitShader))
+    if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
     {
         return false;
     }
 
-    // The raygen is the one stage with a specialization constant (SpecId 0 = 2, see above). The
-    // backend's createShaderSpecialization returns a derived shader that carries the constant into
-    // the pipeline's VkSpecializationInfo (vulkan-raytracing.cpp:1591, vulkan-graphics.cpp:167-214)
-    // and keeps the base module alive through its reference.
+    // Pipelines are specialized lazily per (particles, water, glass, portals) bitmask; mask 0xFu
+    // (all enabled) is pre-created inside CreateRtPipeline() to validate startup immediately.
+    if (raygenShader == nullptr)
     {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
-
-        specializedRaygenShader = device->createShaderSpecialization(raygenShader.Get(), &specialization, 1);
-
-        if (specializedRaygenShader == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the reflect/refract RT pass raygen (maxAlbedoLayerCount)");
-            return false;
-        }
+        LogMessage(print, "Warning: RHI: missing reflect/refract base raygen shader");
+        return false;
     }
 
-    // The four layouts this module owns. Every one is AllRayTracing visibility, for the reason
-    // RhiDebugTracePass documents: the acceleration-structure-read barrier names the compute stage
-    // too (vulkan-constants.cpp:282-285) and this device has no rayQuery feature to make that legal
-    // (the A3.1 fix).
+    // Module-owned binding layouts use `ShaderType::Compute` visibility (inline RayQuery).
     {
         // Set 1: one item per image of the post-S1 raygen, at the engine's raw binding of that
         // image. A partial layout in the same sense the primary's and the indirect's set 1 are -
@@ -469,7 +441,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         // an item's slot is exactly the raw binding the generated arrays carry (the UAV offset's
         // default is 384, nvrhi.h:2063-2066).
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                    .setShaderResourceOffset(0)
                                    .setUnorderedAccessViewOffset(0));
@@ -492,7 +464,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         // too (PortalList.cpp:98-104). A constant-buffer offset of 0 keeps the slot as the raw
         // binding.
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_PORTAL_INSTANCES));
 
@@ -506,7 +478,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         // 1x1 placeholder cube (a5b §3.4). The register-space order makes the textures binding 0
         // and the samplers binding 1, the numbers the shader declares.
         nvrhi::BindlessLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.maxCapacity = CUBEMAP_TABLE_CAPACITY;
         desc.layoutType = nvrhi::BindlessLayoutDesc::LayoutType::Immutable;
         desc.addRegisterSpace(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_CUBEMAPS));
@@ -520,7 +492,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         // this module owns its own layout instead of reusing the primary's; the shape is the
         // indirect pass's. A sampler offset of 0 keeps the slot as the raw binding.
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setSamplerOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV));
@@ -536,7 +508,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         // array in its own buffer (Tonemapping::GetBuffer), so the skeleton wraps it per slot and
         // the set follows the pointer exactly as set 5 does.
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::Compute;
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
 
         tonemappingLayout = device->createBindingLayout(desc);
@@ -656,35 +628,6 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
 
     if (!CreateRtPipeline())
     {
-        return false;
-    }
-
-    // The table: one raygen, one miss and two hit groups, at the engine's own SBT indices. The
-    // returned indices are verified against the SBT_INDEX_* contract, so a shader-table shape
-    // regression cannot pass silently. There is no shadow miss: the raygen's single trace site
-    // addresses miss 0, so index 1 is never entered and the engine's `RtMissShadowCheck` stays out
-    // of this pipeline. Uncached (the ShaderTableDesc default): with four entries the per-list bake
-    // of the uncached path is cheaper than a cached buffer (vulkan-raytracing.cpp:1710-1736). The
-    // per-entry binding-set argument must stay null on Vulkan (:1771-1836). NVRHI has one raygen
-    // per table, so this module owns its own; the engine's SBT_INDEX_RAYGEN_Q2_REFL_REFR = 3 has no
-    // counterpart here.
-    shaderTable = pipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
-    if (shaderTable == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass shader table");
-        return false;
-    }
-
-    shaderTable->setRayGenerationShader(RAYGEN_EXPORT_NAME);
-
-    if (shaderTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
-        shaderTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
-        shaderTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED)
-    {
-        // findShaderGroup already logged the missing export name through the device's message
-        // callback; the pass only records that its table is unusable.
-        LogMessage(print, "Warning: RHI: the reflect/refract RT pass shader table does not match the engine's SBT indices");
-        shaderTable = nullptr;
         return false;
     }
 
@@ -830,6 +773,143 @@ bool RhiRtReflRefrPass::ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
     return true;
 }
 
+namespace
+{
+struct ReflRefrFramebufferHandles
+{
+    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
+    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
+};
+
+struct ReflRefrCollectState
+{
+    ReflRefrFramebufferHandles handles;
+    bool &warnedUnexpectedSize;
+    bool &warnedMissingFramebuffers;
+    const RhiRtReflRefrPass::PrintFunction &print;
+};
+
+bool CollectReflRefrFramebufferHandles(const Framebuffers *pFramebuffers,
+                                       uint32_t frameIndex,
+                                       const ResolutionState &resolutionState,
+                                       ReflRefrCollectState &state)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const FramebufferImageIndex index = FRAMEBUFFER_BINDINGS[i].image;
+        const bool isLazyStub = pFramebuffers->IsLazyStubImage(index);
+
+        if (!isLazyStub &&
+            (ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
+            !FRAMEBUFFER_BINDINGS[i].allowNotRenderSized)
+        {
+            if (!state.warnedUnexpectedSize)
+            {
+                state.warnedUnexpectedSize = true;
+                LogMessage(state.print, std::string("Warning: RHI: the reflect/refract RT pass touches \"") +
+                                            ShFramebuffers_DebugNames[index] +
+                                            "\", which is not render-sized; the trace is skipped");
+            }
+            return false;
+        }
+
+        const auto [image, view, format, extent] = pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
+
+        state.handles.imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        state.handles.imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        state.handles.imageFormats[i] = format;
+        state.handles.imageExtents[i] = isLazyStub ? VkExtent2D{ 1u, 1u } : extent;
+
+        if (state.handles.imageHandles[i] == 0)
+        {
+            if (!state.warnedMissingFramebuffers)
+            {
+                state.warnedMissingFramebuffers = true;
+                LogMessage(state.print, "Warning: RHI: the reflect/refract RT pass got no framebuffer image, the trace is skipped");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EnsureReflRefrFramebufferSet(nvrhi::IDevice *device,
+                                  nvrhi::IBindingLayout *framebufferLayout,
+                                  const nvrhi::TextureHandle textures[],
+                                  nvrhi::BindingSetHandle &outSet,
+                                  const RhiRtReflRefrPass::PrintFunction &print)
+{
+    if (outSet != nullptr)
+    {
+        return true;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+        setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, textures[i])
+                            : nvrhi::BindingSetItem::Texture_SRV(rawBinding, textures[i]));
+    }
+
+    outSet = device->createBindingSet(setDesc, framebufferLayout);
+    if (outSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass framebuffer binding set");
+        return false;
+    }
+    return true;
+}
+bool WrapReflRefrFramebuffers(nvrhi::IDevice *device,
+                               uint32_t frameIndex,
+                               const ReflRefrFramebufferHandles &fbHandles,
+                               nvrhi::TextureHandle outTextures[],
+                               const RhiRtReflRefrPass::PrintFunction &print)
+{
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtReflRefrPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        outTextures[i] = rhi::wrapEngineStorageImage(
+            device, fbHandles.imageHandles[i], fbHandles.imageViews[i], fbHandles.imageFormats[i],
+            fbHandles.imageExtents[i].width, fbHandles.imageExtents[i].height, debugName);
+
+        if (outTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReflRefrFramebuffersChanged(uint32_t targetWidth,
+                                 uint32_t targetHeight,
+                                 const uint64_t targetHandles[],
+                                 uint32_t width,
+                                 uint32_t height,
+                                 const uint64_t nextHandles[])
+{
+    if (targetWidth != width || targetHeight != height)
+    {
+        return true;
+    }
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        if (targetHandles[i] != nextHandles[i])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                nvrhi::IBuffer *pParticleProxies,
@@ -874,78 +954,27 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     static_assert(sizeof(Target::framebufferTextures) / sizeof(Target::framebufferTextures[0]) == FRAMEBUFFER_BINDING_COUNT);
 
     const ResolutionState resolutionState = { width, height, width, height };
-    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
-    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
-
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    ReflRefrCollectState collectState = { {}, warnedUnexpectedSize, warnedMissingFramebuffers, print };
+    if (!CollectReflRefrFramebufferHandles(pFramebuffers, frameIndex, resolutionState, collectState))
     {
-        const FramebufferImageIndex index = FRAMEBUFFER_BINDINGS[i].image;
-
-        if ((ShFramebuffers_Flags[index] & NOT_RENDER_SIZED_FLAGS) != 0 &&
-            !FRAMEBUFFER_BINDINGS[i].allowNotRenderSized)
-        {
-            if (!warnedUnexpectedSize)
-            {
-                warnedUnexpectedSize = true;
-                LogMessage(print, std::string("Warning: RHI: the reflect/refract RT pass touches \"") +
-                                      ShFramebuffers_DebugNames[index] +
-                                      "\", which is not render-sized; the trace is skipped");
-            }
-            return;
-        }
-
-        const auto [image, view, format, extent] = pFramebuffers->GetImageHandles(index, frameIndex, resolutionState);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = extent;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the reflect/refract RT pass got no framebuffer image, the trace is skipped");
-            }
-            return;
-        }
+        return;
     }
+    const ReflRefrFramebufferHandles &fbHandles = collectState.handles;
 
-    bool framebuffersChanged = target.width != width || target.height != height;
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
-    }
-
-    if (framebuffersChanged)
+    if (ReflRefrFramebuffersChanged(target.width, target.height, target.imageHandles,
+                                    width, height, fbHandles.imageHandles))
     {
         // The engine re-created its framebuffers (a resize or an image-format change): the wraps
         // and the set over them are retired and rebuilt. Retiring first is safe even if the rebuild
         // below fails - the next frame retries, and the trace is skipped until it succeeds.
         ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        if (!WrapReflRefrFramebuffers(device, frameIndex, fbHandles, target.framebufferTextures, print))
         {
-            const std::string debugName = std::string("RhiRtReflRefrPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a reflect/refract RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
+            ReleaseFramebufferTarget(target);
+            return;
         }
 
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
+        std::memcpy(target.imageHandles, fbHandles.imageHandles, sizeof(target.imageHandles));
         target.width = width;
         target.height = height;
     }
@@ -953,26 +982,10 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     // Set 1 over the wraps; rebuilt exactly when ReleaseFramebufferTarget nulled it. The item slots
     // are the raw bindings, because the layout's offsets are both 0. Image 25 is bound once, as its
     // sampled view - the post-fix blob has no UAV for it.
-    if (target.framebufferSet == nullptr)
+    if (!EnsureReflRefrFramebufferSet(device, framebufferLayout, target.framebufferTextures,
+                                      target.framebufferSet, print))
     {
-        nvrhi::BindingSetDesc setDesc;
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            setDesc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                                ? nvrhi::BindingSetItem::Texture_UAV(rawBinding, target.framebufferTextures[i])
-                                : nvrhi::BindingSetItem::Texture_SRV(rawBinding, target.framebufferTextures[i]));
-        }
-
-        target.framebufferSet = device->createBindingSet(setDesc, framebufferLayout);
-
-        if (target.framebufferSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass framebuffer binding set");
-            return;
-        }
+        return;
     }
 
     // The per-slot sets 0, 2 and 3, over the primary's layout handles. Their keys are the pointers
@@ -1034,8 +1047,18 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
     liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
-    nvrhi::rt::State state;
-    state.setShaderTable(shaderTable);
+    const uint32_t variantMask = ComputeReflRefrVariantMask(
+        particlesAndSmokeActive, volumetricSmokeInput.puffCount,
+        waterActive, glassActive, portalsActive);
+    nvrhi::IComputePipeline *activePipeline = GetOrCreatePipeline(variantMask);
+    if (activePipeline == nullptr)
+    {
+        return;
+    }
+
+    nvrhi::ComputeState state;
+    state.pipeline = activePipeline;
+    state.setIndirectParams(primaryPass->GetReflRefrIndirectArgsBuffer(frameIndex));
     state.addBindingSet(target.tlasSet);                  // 0
     state.addBindingSet(target.framebufferSet);           // 1
     state.addBindingSet(target.uniformSet);               // 2
@@ -1052,29 +1075,162 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
     state.addBindingSet(primaryPass->GetOccluderDepthSet(frameIndex)); // 14
 
-    pCommandList->setRayTracingState(state);
+    pCommandList->setComputeState(state);
 
-    // One ray per pixel at the full render resolution, the legacy `PathTracer.cpp:154` shape: the
-    // raygen's DispatchRaysIndex is the regular pixel, the shader maps it to the checkerboard slot
-    // itself, and its own early-outs (sky pixels, `reflectRefractMaxDepth == 0`, `reflRefrEarlyOut`)
-    // stay in charge - the module holds no uniform gate.
-    nvrhi::rt::DispatchRaysArguments args;
-    args.setDimensions(width, height, 1);
-    pCommandList->dispatchRays(args);
+    // Indirect dispatch over the active linear 8x8 tiles emitted by the primary pass.
+    pCommandList->dispatchIndirect(0u);
+    target.particleLayerCleared = false;
 
-    // The SRV-only image ends the list in the read-only layout (vulkan-resource-bindings.cpp:
-    // 398-435), but the engine's framebuffer images rest in GENERAL and the next frame's primary
-    // pass writes image 25 as a storage image. Move every image that is bound as an SRV and by no
-    // UAV back to UnorderedAccess; the 23 UAV images are already there. The restore list is exactly
-    // {25}.
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    // Move any SRV-only images (currently the two 1/3-res LF ping SRVs; image 25 is bound as a UAV)
+    // back to UnorderedAccess; all UAV images are already in GENERAL.
+    RestoreSrvFramebufferStates(pCommandList, target.framebufferTextures);
+}
+
+namespace
+{
+struct ParticleLayerClearArgs
+{
+    bool created = false;
+    nvrhi::ICommandList *pCommandList = nullptr;
+    uint32_t frameIndex = 0;
+    const Framebuffers *pFramebuffers = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+bool AreParticleLayerClearArgsValid(const ParticleLayerClearArgs &args)
+{
+    return args.created && args.pCommandList != nullptr && args.frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           args.pFramebuffers != nullptr && args.width != 0 && args.height != 0;
+}
+
+bool IsParticleLayerClearSupported(const Framebuffers *pFramebuffers)
+{
+    return (ShFramebuffers_Flags[FB_IMAGE_INDEX_Q2_PARTICLE_LAYER] &
+            FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER) != 0u &&
+           !pFramebuffers->IsLazyStubImage(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER);
+}
+
+struct ParticleLayerClearWrapState
+{
+    nvrhi::ITexture *cachedFramebufferTex = nullptr;
+    uint64_t cachedFramebufferHandle = 0;
+    nvrhi::TextureHandle &clearTexture;
+    uint64_t &clearHandle;
+    bool &cleared;
+};
+
+struct ParticleLayerImageDesc
+{
+    uint64_t handle = 0;
+    uint64_t view = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent = {};
+};
+
+nvrhi::ITexture *ResolveParticleLayerClearTexture(nvrhi::IDevice *device,
+                                                  rhi::RhiFrameContext *frameContext,
+                                                  uint32_t frameIndex,
+                                                  const ParticleLayerImageDesc &desc,
+                                                  ParticleLayerClearWrapState &state)
+{
+    if (state.cachedFramebufferTex != nullptr && state.cachedFramebufferHandle == desc.handle)
     {
-        if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+        return state.cachedFramebufferTex;
+    }
+
+    const bool needsWrap = state.clearTexture == nullptr || state.clearHandle != desc.handle ||
+                           state.clearTexture->getDesc().width != desc.extent.width ||
+                           state.clearTexture->getDesc().height != desc.extent.height;
+    if (needsWrap)
+    {
+        if (frameContext != nullptr && state.clearTexture != nullptr)
         {
-            pCommandList->setTextureState(
-                target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            frameContext->Retire(state.clearTexture);
+        }
+        const std::string debugName =
+            "RhiRtReflRefrPass Q2ParticleLayer clear frame " + std::to_string(frameIndex);
+        state.clearTexture = rhi::wrapEngineStorageImage(
+            device, desc.handle, desc.view, desc.format, desc.extent.width, desc.extent.height, debugName);
+        if (state.clearTexture == nullptr)
+        {
+            state.clearHandle = 0;
+            state.cleared = false;
+            return nullptr;
         }
     }
+    return state.clearTexture.Get();
+}
+} // namespace
+
+void RhiRtReflRefrPass::ClearParticleLayerIfNeeded(nvrhi::ICommandList *pCommandList,
+                                                   uint32_t frameIndex,
+                                                   const Framebuffers *pFramebuffers,
+                                                   uint32_t width,
+                                                   uint32_t height)
+{
+    const ParticleLayerClearArgs args = { created, pCommandList, frameIndex, pFramebuffers, width, height };
+    if (!AreParticleLayerClearArgsValid(args))
+    {
+        return;
+    }
+
+    // Q2ParticleLayer is created without VK_IMAGE_USAGE_TRANSFER_DST_BIT (flags == 0 in
+    // GenerateShaderCommon.py), so vkCmdClearColorImage would fail Vulkan validation. That is
+    // safe to skip because CmCheckerboard.comp.hlsl:126 only reads Q2ParticleLayer when
+    // abs(glass) >= 4.0, RaygenPrimary.hlsli zeroes Q2GlassFilter every frame before any
+    // early-out, and only GLASS/WATER hits (which force HasReflRefrGeometry == true and run
+    // RtQ2ReflectRefract, clearing Q2ParticleLayer) write >= 4.0.
+    if (!IsParticleLayerClearSupported(pFramebuffers))
+    {
+        return;
+    }
+
+    const ResolutionState resolutionState = { width, height, width, height };
+    const auto [image, view, format, extent] =
+        pFramebuffers->GetImageHandles(FB_IMAGE_INDEX_Q2_PARTICLE_LAYER, frameIndex, resolutionState);
+    const uint64_t handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    if (handle == 0 || extent.width == 0 || extent.height == 0)
+    {
+        return;
+    }
+
+    Target &target = targets[frameIndex];
+    if (target.particleLayerCleared && target.particleLayerClearHandle == handle)
+    {
+        return;
+    }
+
+    constexpr uint32_t kParticleLayerSlot = 25u;
+    static_assert(FRAMEBUFFER_BINDINGS[kParticleLayerSlot].image == FB_IMAGE_INDEX_Q2_PARTICLE_LAYER,
+                  "Update kParticleLayerSlot if FRAMEBUFFER_BINDINGS changes");
+    const ParticleLayerImageDesc imageDesc = {
+        handle, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)), format, extent
+    };
+    ParticleLayerClearWrapState wrapState = {
+        target.framebufferTextures[kParticleLayerSlot].Get(),
+        target.imageHandles[kParticleLayerSlot],
+        target.particleLayerClearTexture,
+        target.particleLayerClearHandle,
+        target.particleLayerCleared,
+    };
+    nvrhi::ITexture *clearTarget =
+        ResolveParticleLayerClearTexture(device, frameContext, frameIndex, imageDesc, wrapState);
+    if (clearTarget == nullptr)
+    {
+        return;
+    }
+
+    pCommandList->beginTrackingTextureState(
+        clearTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->clearTextureFloat(
+        clearTarget, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    pCommandList->setTextureState(
+        clearTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    target.particleLayerClearHandle = handle;
+    target.particleLayerCleared = true;
 }
 
 void RhiRtReflRefrPass::ReleaseTargets()
@@ -1105,6 +1261,10 @@ void RhiRtReflRefrPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+        if (target.particleLayerClearTexture != nullptr)
+        {
+            frameContext->Retire(target.particleLayerClearTexture);
+        }
     }
 
     target.framebufferSet = nullptr;
@@ -1114,6 +1274,9 @@ void RhiRtReflRefrPass::ReleaseFramebufferTarget(Target &target)
         texture = nullptr;
     }
 
+    target.particleLayerClearTexture = nullptr;
+    target.particleLayerClearHandle = 0;
+    target.particleLayerCleared = false;
     std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
     target.width = 0;
     target.height = 0;
@@ -1360,7 +1523,7 @@ bool RhiRtReflRefrPass::PreparePortalSet(Target &target)
 nvrhi::BindingLayoutHandle RhiRtReflRefrPass::CreateParticleAndSmokeLayout()
 {
     nvrhi::BindingLayoutDesc desc;
-    desc.visibility = nvrhi::ShaderType::AllRayTracing;
+    desc.visibility = nvrhi::ShaderType::Compute;
     desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                .setConstantBufferOffset(0)
                                .setShaderResourceOffset(0)
@@ -1655,61 +1818,87 @@ bool RhiRtReflRefrPass::PrepareRenderCubemapSet()
     return true;
 }
 
+bool RhiRtReflRefrPass::BuildComputePipeline(nvrhi::IShader *pShader,
+                                              const char *pName,
+                                              nvrhi::ComputePipelineHandle &outPipeline)
+{
+    nvrhi::ComputePipelineDesc desc;
+    desc.CS = pShader;
+    desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());       // 0
+    desc.bindingLayouts.push_back(framebufferLayout);                  // 1
+    desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());    // 2
+    desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout()); // 3
+    desc.bindingLayouts.push_back(textureTable->GetLayout());          // 4
+    desc.bindingLayouts.push_back(particleLayout);                     // 5
+    desc.bindingLayouts.push_back(lightLayout);                        // 6
+    desc.bindingLayouts.push_back(cubemapLayout);                      // 7
+    desc.bindingLayouts.push_back(renderCubemapLayout);                // 8
+    desc.bindingLayouts.push_back(portalLayout);                       // 9
+    desc.bindingLayouts.push_back(tonemappingLayout);                  // 10
+    desc.bindingLayouts.push_back(primaryPass->GetRayStatsLayout());   // 11
+    desc.bindingLayouts.push_back(surfaceStainBinding.GetLayout());    // 12
+    desc.bindingLayouts.push_back(liquidWaveBinding.GetLayout());      // 13
+    desc.bindingLayouts.push_back(primaryPass->GetOccluderDepthLayout()); // 14
+
+    outPipeline = rhi::createComputePipeline(device, desc, pName);
+    if (outPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass compute pipeline");
+        return false;
+    }
+    return true;
+}
+
+nvrhi::IComputePipeline *RhiRtReflRefrPass::GetOrCreatePipeline(uint32_t variantMask)
+{
+    const uint32_t mask = variantMask & (kPipelineVariantCount - 1u);
+    if (pipelines[mask] != nullptr)
+    {
+        return pipelines[mask].Get();
+    }
+    if (device == nullptr || raygenShader == nullptr)
+    {
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+
+    const nvrhi::ShaderSpecialization specs[5] = {
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_PARTICLES_SMOKE_SPEC_ID, (mask & 1u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_WATER_SPEC_ID, (mask & 2u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_GLASS_SPEC_ID, (mask & 4u) != 0u ? 1u : 0u),
+        nvrhi::ShaderSpecialization::UInt32(ENABLE_PORTALS_SPEC_ID, (mask & 8u) != 0u ? 1u : 0u),
+    };
+    nvrhi::ShaderHandle shader = device->createShaderSpecialization(raygenShader.Get(), specs, 5);
+    if (shader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize reflect/refract variant " + std::to_string(mask));
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+    const std::string name = "RhiRtReflRefrPass reflect/refract variant " + std::to_string(mask);
+    nvrhi::ComputePipelineHandle built;
+    if (!BuildComputePipeline(shader.Get(), name.c_str(), built))
+    {
+        return pipelines[kPipelineVariantCount - 1u].Get();
+    }
+    specializedShaders[mask] = std::move(shader);
+    pipelines[mask] = std::move(built);
+    return pipelines[mask].Get();
+}
+
 bool RhiRtReflRefrPass::CreateRtPipeline()
 {
-    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
     {
         LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass surface-stain binding");
         return false;
     }
-    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
     {
         LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass liquid-wave binding");
         return false;
     }
 
-    nvrhi::rt::PipelineDesc desc;
-    desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                       .setExportName(RAYGEN_EXPORT_NAME)
-                       .setShader(specializedRaygenShader));
-    desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                       .setExportName(MISS_EXPORT_NAME)
-                       .setShader(missShader));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
-                         .setClosestHitShader(closestHitShader));
-    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                         .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
-                         .setClosestHitShader(closestHitShader)
-                         .setAnyHitShader(anyHitShader));
-
-    desc.addBindingLayout(primaryPass->GetTlasLayout());       // 0
-    desc.addBindingLayout(framebufferLayout);                  // 1
-    desc.addBindingLayout(primaryPass->GetUniformLayout());    // 2
-    desc.addBindingLayout(primaryPass->GetVertexDataLayout()); // 3
-    desc.addBindingLayout(textureTable->GetLayout());          // 4
-    desc.addBindingLayout(particleLayout);                     // 5
-    desc.addBindingLayout(lightLayout);                        // 6
-    desc.addBindingLayout(cubemapLayout);                      // 7
-    desc.addBindingLayout(renderCubemapLayout);                // 8
-    desc.addBindingLayout(portalLayout);                       // 9
-    desc.addBindingLayout(tonemappingLayout);                  // 10
-    desc.addBindingLayout(primaryPass->GetRayStatsLayout());   // 11
-    desc.addBindingLayout(surfaceStainBinding.GetLayout());    // 12
-    desc.addBindingLayout(liquidWaveBinding.GetLayout());      // 13
-    desc.addBindingLayout(primaryPass->GetOccluderDepthLayout()); // 14
-
-    desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
-    desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
-    desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
-
-    pipeline = device->createRayTracingPipeline(desc);
-    if (pipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the reflect/refract RT pass ray-tracing pipeline");
-        return false;
-    }
-    return true;
+    return GetOrCreatePipeline(kPipelineVariantCount - 1u) != nullptr;
 }
 
 bool RhiRtReflRefrPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

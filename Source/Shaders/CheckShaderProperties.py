@@ -62,7 +62,7 @@ import sys
 
 HLSL_FOLDER_PATH = "HLSL/"
 PROBES_FOLDER_PATH = "Probes/"
-STAGE_EXTENSIONS = [".comp", ".vert", ".frag", ".rgen", ".rahit", ".rchit", ".rmiss"]
+STAGE_EXTENSIONS = [".comp", ".vert", ".frag"]
 HLSL_SUFFIX = ".hlsl"
 TEMP_FOLDER_PATH = "Build/"
 REFLECTION_FOLDER_PATH = "Reflection/"
@@ -73,18 +73,11 @@ HLSL_PROFILES = {
     ".comp":    "cs_6_2",
     ".vert":    "vs_6_2",
     ".frag":    "ps_6_2",
-    ".rgen":    "lib_6_3",
-    ".rahit":   "lib_6_3",
-    ".rchit":   "lib_6_3",
-    ".rmiss":   "lib_6_3",
 }
 
 # The same extension allow-list GenerateShaders.py passes to dxc, so that the HLSL half is built
-# with the flags the host build uses. Without it dxc declares SPV_KHR_ray_query/RayQueryKHR for
-# every module that has an OpTypeAccelerationStructureKHR, even one that only calls OpTraceRayKHR,
-# which is what the capability comparison below is there to catch.
+# with the flags the host build uses.
 SPIRV_EXTENSIONS = [
-    "SPV_KHR_ray_tracing",
     "SPV_EXT_descriptor_indexing",
     "SPV_KHR_compute_shader_derivatives",
 ]
@@ -97,14 +90,13 @@ SPIRV_CORE_EXTENSIONS = [
 
 # SPV_KHR_ray_query can not join SPIRV_EXTENSIONS, the list above. It is an allow-list entry of
 # the compiler, and with the ray query extension permitted dxc declares RayQueryKHR and
-# SPV_KHR_ray_query for every module that carries OpTypeAccelerationStructureKHR, TraceRay-only
-# ones included (measured: RtRaygenDirect.rgen gets the extension beside SPV_KHR_ray_tracing once
-# it is allowed), which is exactly the kind of unused capability the comparison is there to
-# reject. The extension is therefore allowed per translation unit: a source whose
-# comment-stripped text, or the text of anything it includes, uses the RayQuery type gets it
-# (RsSmoke.vert.hlsl through SmokeLight.hlsli), everything else keeps the shared list. The scan
-# has to answer the same question as the one in GenerateShaders.py, or the checker and the host
-# build would compile the HLSL half with different flags.
+# SPV_KHR_ray_query for every module that carries OpTypeAccelerationStructureKHR, even ones that
+# never invoke RayQuery, which is what the capability comparison below is there to catch. The
+# extension is therefore allowed per translation unit: a source whose comment-stripped text, or
+# the text of anything it includes, uses the RayQuery type gets it (RsSmoke.vert.hlsl through
+# SmokeLight.hlsli, and the compute RT passes through AlphaTestInline.hlsli), everything else
+# keeps the shared list. The scan has to answer the same question as the one in GenerateShaders.py,
+# or the checker and the host build would compile the HLSL half with different flags.
 SPIRV_RAY_QUERY_EXTENSION = "SPV_KHR_ray_query"
 
 # The folders both compiler command lines pass with -I, in the order they pass them.

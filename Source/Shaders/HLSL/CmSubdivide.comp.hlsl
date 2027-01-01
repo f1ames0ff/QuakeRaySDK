@@ -91,6 +91,43 @@ uint packOctNormalSnorm16(float3 n)
     return (uint(qx) & 0xFFFFu) | ((uint(qy) & 0xFFFFu) << 16u);
 }
 
+float3 unpackOctNormalSnorm16(uint packed)
+{
+    const int qx = int(packed << 16u) >> 16;
+    const int qy = int(packed) >> 16;
+    float2 o = max(float2(-1.0, -1.0), float2(qx, qy) * (1.0 / 32767.0));
+    float3 n = float3(o.x, o.y, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0)
+    {
+        const float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return safeNormalize(n);
+}
+
+uint packSubdOctNormalSnorm8(float3 n)
+{
+    const float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (!(l1 > 1e-12) || !isfinite(l1))
+    {
+        n = float3(0.0, 0.0, 1.0);
+    }
+    else
+    {
+        n /= l1;
+    }
+    if (n.z < 0.0)
+    {
+        const float ox = (1.0 - abs(n.y)) * ((n.x >= 0.0) ? 1.0 : -1.0);
+        const float oy = (1.0 - abs(n.x)) * ((n.y >= 0.0) ? 1.0 : -1.0);
+        n.x = ox;
+        n.y = oy;
+    }
+    const int qx = int(round(clamp(n.x, -1.0, 1.0) * 127.0));
+    const int qy = int(round(clamp(n.y, -1.0, 1.0) * 127.0));
+    return (uint(qx) & 0xFFu) | ((uint(qy) & 0xFFu) << 8u);
+}
+
 uint lerpPackedColor(uint c0, uint c1, uint c2, float b0, float b1, float b2)
 {
     uint outC = 0u;
@@ -134,10 +171,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     {
         const ShSubdWeightEntry w = g_stencilWeights[posOffset + k];
         const ShVertex src = g_coarseVertices[batch.srcBaseVertex + w.baseVertex];
-        pCC += src.position.xyz * w.weight;
+        pCC += float3(src.posX, src.posY, src.posZ) * w.weight;
         if (normCount == 0u)
         {
-            nAcc += src.normal.xyz * w.weight;
+            nAcc += unpackOctNormalSnorm16(src.packedNormal) * w.weight;
         }
     }
     if (normCount > 0u)
@@ -147,7 +184,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             const ShSubdWeightEntry w = g_stencilWeights[desc.normWeightOffset + k];
             const ShVertex src = g_coarseVertices[batch.srcBaseVertex + w.baseVertex];
-            nAcc += src.normal.xyz * w.weight;
+            nAcc += unpackOctNormalSnorm16(src.packedNormal) * w.weight;
         }
     }
     const float3 nSubd = safeNormalize(nAcc);
@@ -165,8 +202,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             const ShSubdWeightEntry w = g_stencilWeights[phongOffset + k];
             const ShVertex src = g_coarseVertices[batch.srcBaseVertex + w.baseVertex];
-            const float3 d = src.position.xyz - pCC;
-            proj += w.weight * dot(d, src.normal.xyz);
+            const float3 d = float3(src.posX, src.posY, src.posZ) - pCC;
+            proj += w.weight * dot(d, unpackOctNormalSnorm16(src.packedNormal));
             maxDistSq = max(maxDistSq, dot(d, d));
         }
         const float maxOff = 0.35 * sqrt(maxDistSq);
@@ -182,29 +219,32 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const ShVertex c2 = g_coarseVertices[batch.srcBaseVertex + desc.corner2];
 
     ShVertex outV;
-    outV.position = float4(pOut, 0.0);
-    outV.normal = float4(nSubd, 0.0);
-    outV.texCoord = c0.texCoord * b0 + c1.texCoord * b1 + c2.texCoord * b2;
-    outV.texCoordLayer1 = c0.texCoordLayer1 * b0 + c1.texCoordLayer1 * b1 + c2.texCoordLayer1 * b2;
-    outV.texCoordLayer2 = c0.texCoordLayer2 * b0 + c1.texCoordLayer2 * b1 + c2.texCoordLayer2 * b2;
+    outV.posX = pOut.x;
+    outV.posY = pOut.y;
+    outV.posZ = pOut.z;
+    outV.packedNormal = packOctNormalSnorm16(nSubd);
+    outV.texCoordU = c0.texCoordU * b0 + c1.texCoordU * b1 + c2.texCoordU * b2;
+    outV.texCoordV = c0.texCoordV * b0 + c1.texCoordV * b1 + c2.texCoordV * b2;
+    outV.texCoordLayer1U = c0.texCoordLayer1U * b0 + c1.texCoordLayer1U * b1 + c2.texCoordLayer1U * b2;
+    outV.texCoordLayer1V = c0.texCoordLayer1V * b0 + c1.texCoordLayer1V * b1 + c2.texCoordLayer1V * b2;
+    outV.texCoordLayer2U = c0.texCoordLayer2U * b0 + c1.texCoordLayer2U * b1 + c2.texCoordLayer2U * b2;
+    outV.texCoordLayer2V = c0.texCoordLayer2V * b0 + c1.texCoordLayer2V * b1 + c2.texCoordLayer2V * b2;
     outV.packedColor = lerpPackedColor(c0.packedColor, c1.packedColor, c2.packedColor, b0, b1, b2);
 
     const bool c1Dom = (b1 >= b0 && b1 >= b2);
     const bool c2Dom = (!c1Dom && b2 >= b0);
-    outV.cluster = c1Dom ? c1.cluster : (c2Dom ? c2.cluster : c0.cluster);
+    uint domCluster = (c1Dom ? c1.cluster : (c2Dom ? c2.cluster : c0.cluster)) & 0xFFFFu;
     outV.lightStyles = c1Dom ? c1.lightStyles : (c2Dom ? c2.lightStyles : c0.lightStyles);
 
     if ((batch.flags & SUBD_BATCH_FLAG_BAKED_NORMALS) != 0u)
     {
-        const float3 baseN = safeNormalize(c0.normal.xyz * b0 + c1.normal.xyz * b1 + c2.normal.xyz * b2);
-        outV.__pad0 = packOctNormalSnorm16(baseN);
+        const float3 bn0 = unpackOctNormalSnorm16(c0.packedNormal);
+        const float3 bn1 = unpackOctNormalSnorm16(c1.packedNormal);
+        const float3 bn2 = unpackOctNormalSnorm16(c2.packedNormal);
+        const float3 baseN = safeNormalize(bn0 * b0 + bn1 * b1 + bn2 * b2);
+        domCluster |= (packSubdOctNormalSnorm8(baseN) << 16u);
     }
-    else
-    {
-        outV.__pad0 = 0u;
-    }
-    outV.__pad1 = 0u;
-    outV.__pad2 = 0u;
+    outV.cluster = domCluster;
 
     g_dstDynamicVertices[batch.dstBaseVertex + localVert] = outV;
 }

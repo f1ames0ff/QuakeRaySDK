@@ -17,12 +17,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <qray/qray.h>
@@ -30,10 +33,13 @@
 #include "Assets.h"
 #include "EditorDismember.h"
 #include "EditorDecorations.h"
+#include "EditorEntityFxMath.h"
 #include "EditorGizmo.h"
+#include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
+#include "EditorPhysicsDebug.h"
 #include "EditorPlatform.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
@@ -50,6 +56,24 @@ struct EditorAiDialogDeleter
 {
     void operator()(EditorAiDialogState *ptr) const;
 };
+
+inline constexpr float kEditorCameraSpeedMin = 16.0f;
+inline constexpr float kEditorCameraSpeedMax = 8192.0f;
+inline constexpr float kEditorCameraSpeedWheelStep = 1.15f;
+
+inline float AdjustEditorCameraSpeedForWheel(float currentSpeed, float wheelY)
+{
+    if (!std::isfinite(currentSpeed))
+    {
+        currentSpeed = 450.0f;
+    }
+    if (!std::isfinite(wheelY) || wheelY == 0.0f)
+    {
+        return std::clamp(currentSpeed, kEditorCameraSpeedMin, kEditorCameraSpeedMax);
+    }
+    return std::clamp(currentSpeed * std::pow(kEditorCameraSpeedWheelStep, wheelY),
+                      kEditorCameraSpeedMin, kEditorCameraSpeedMax);
+}
 
 class EditorApp
 {
@@ -73,6 +97,13 @@ public:
         Overlay,
         Gloss,
         Subsurface,
+    };
+
+    enum class TextureBrowserTarget : uint8_t
+    {
+        MaterialSlot = 0,
+        AuthoredDecalNew = 1,
+        AuthoredDecalSelected = 2,
     };
 
     static void AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot);
@@ -159,8 +190,21 @@ public:
         std::vector<int32_t> children;
     };
 
+    struct EntityFxCatalogItem
+    {
+        std::string displayName;
+        std::string category;
+        std::string matchKey;
+        qray::fx::EffectMatchType matchType = qray::fx::EffectMatchType::Classname;
+        qray::fx::EffectBindingSection section = qray::fx::EffectBindingSection::EntityFx;
+        std::string defaultEvent;
+        std::string previewModel;
+        std::string source;
+    };
+
 private:
     friend struct EditorParticleBridge;
+
 
     static void PrintMessage(const char *message, void *userData);
     // Logs the last ImGui item's screen rectangle as "panel rect: <name> x0,y0 x1,y1" whenever it
@@ -228,6 +272,8 @@ private:
     // The game editor's texture browser: the scene's and game archives' images as a searchable,
     // folder-browsed grid of previews, opened from any texture_* row of a material.
     void RebuildTextureBrowserCatalog();
+    void SelectTextureBrowserCatalogTarget(const std::string &target);
+    void OpenAuthoredDecalTextureBrowser();
     void OpenTextureBrowserIfRequested();
     int32_t DrawTextureBrowserGrid(const std::vector<int32_t> &visible, float height);
     void DrawTextureBrowser();
@@ -239,6 +285,7 @@ private:
     // written back only for the blocks the live state no longer matches.
     void LoadLightsSession();
     void LoadModelsSession();
+    void LoadEffectsSession();
     // The global set the panel starts from: the `name "value"` lines of the game's config.cfg,
     // which is where the cvars the Global tab drives are archived. Reads the file once, before
     // the first level scope, because after that the panel's own values are the live state.
@@ -278,8 +325,12 @@ private:
     bool SaveMaterialsSession();
     bool SaveLevelLightsSession();
     bool SaveModelsSession();
+    bool SaveEffectsSession();
+    bool HasUnsavedEffectsChanges() const;
+    std::string EffectsFingerprint() const;
     bool SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged, bool modelsChanged,
-                                  bool systemChanged, bool dismemberChanged);
+                                  bool systemChanged, bool dismemberChanged,
+                                  bool effectsChanged = false);
     bool ApplySession();
     void DiscardSession();
     void RequestExit();
@@ -314,6 +365,10 @@ private:
     // the nearest surface polygon along the ray wins, and a light in front of that surface wins.
     bool TryHandleModeSpecificPick(const EditorFacePick &facePick, const float direction[3]);
     void Pick();
+    void ApplyMaterialPickIslandSelection(int32_t islandIdx, const EditorFacePick &facePick);
+    void ApplyMaterialPickFaceSelection(const EditorFacePick &facePick);
+    void ApplyMaterialModePickTarget(const EditorFacePick &facePick);
+    void LogMaterialModePickResult();
     void ResolveMaterialModePick(const EditorFacePick &facePick);
     void UpdateHoverPick();
     void AdvancePreviewEffects(float deltaSeconds);
@@ -361,6 +416,9 @@ private:
     bool ResolveGrabTargetLight(int32_t &outIndex, bool &outCustom) const;
     void UpdateLightGrab();
     void FinishLightGrab(bool kept);
+    bool TryBeginEffectsViewportManipulator();
+    bool TryBeginLightViewportManipulator();
+    bool TryBeginOverlayViewportManipulator();
     bool TryBeginModeViewportManipulator(bool additive);
     void UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
     bool BeginParticleGizmoDrag(float cursorX, float cursorY);
@@ -415,12 +473,20 @@ private:
     void CopySelectedLights();
     void PasteCopiedLights();
     void RemoveSelectedLights();
+    void RemoveAllMapLights();
     void RemoveSelectedCustomLight();
+    void HandleEffectsDeleteKey();
+    void HandleOverlaysUnmodifiedKey(EditorKey key);
+    void HandleMaterialUnmodifiedKey(EditorKey key);
     void HandleUnmodifiedEditorKey(EditorKey key);
 
+    void UpdatePendingUndoResetOrCommit();
     void Frame();
     void RenderSceneFrameContents(float deltaSeconds);
     void SubmitSceneFrame();
+    void RequestInteractiveScreenshot();
+    bool ShouldSuppressUiForScreenshot() const;
+    void ClearInteractiveScreenshotState();
     void TryRequestScreenshot();
     void TryCompleteScreenshot();
     void AdvanceRenderedFrameCount();
@@ -428,6 +494,7 @@ private:
     QrMaterial GetCutoutBackingMaterial();
     QrMaterial GetOverlayStageMaterial(const std::string &imageName, bool clampMap,
                                        bool cleanAdditiveBlack, bool addScreenEmission = false);
+    QrMaterial GetOverlayStageMaterial(const EditorOverlayMaterialRequest &request);
     void DestroyOverlayMaterials();
     void UploadOverlayGeometry(float timeSeconds);
 
@@ -440,8 +507,10 @@ private:
     void HandleMouseButtonEvent(const EditorEvent &event);
     void HandleViewportLeftPress(const EditorEvent &event);
     void HandleViewportLeftRelease(const EditorEvent &event);
+    bool TryHandleCameraSpeedWheel(const EditorEvent &event);
     void HandleMouseWheelEvent(const EditorEvent &event);
     void UpdatePreviewOrbitDrag(int32_t x, int32_t y);
+    void UpdatePreviewPanDrag(int32_t x, int32_t y);
     void HandlePreviewOrbitMouseButton(const EditorEvent &event);
     void HandleKeyEvent(const EditorEvent &event);
     bool CanDispatchCtrlShortcut(bool ctrl, bool alt) const;
@@ -449,7 +518,10 @@ private:
     void HandleModePasteShortcut();
     void HandleModeCtrlShortcut(EditorKey key);
     bool HasActiveViewportDrag() const;
+    bool HasActiveGizmoDrag() const;
     void HandleUndoRedoShortcut(bool shift);
+    bool HandlePerfOverlayShortcut(EditorKey key, bool shift);
+    bool HandleEffectsCopyPasteShortcut(EditorKey key, bool shift);
     void HandleCtrlShortcut(EditorKey key, bool shift);
     void HandleFocusLost();
     bool HasPickableSceneContent() const;
@@ -522,9 +594,16 @@ private:
     void DrawEditorOverlay(float deltaSeconds);
     void DrawModeChooser();
     void DrawMaterialEditorPanel();
+    bool DrawMaterialOverlayCategoryShortcut(const std::string &matName,
+                                             const EditorTexture *matTex);
+    void ResetMaterialInspectionIfChanged(int32_t materialIndex);
     void DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeader);
     void DrawMaterialPbrSectionsTail(const std::string &matName, EditorMaterialParams &params,
                                      const EditorMaterialParams &base, int32_t materialIndex);
+    bool DrawMaterialFilterControlsBar();
+    bool MatchesMaterialStatusFilter(const std::string &matName,
+                                     const EditorMaterialParams &mp) const;
+    std::vector<int32_t> CollectFilteredMaterialIndices(int32_t &outComboSel) const;
     void DrawMaterialEditorMaterialsTab();
     void DrawMaterialEditorModelsTab();
     void DrawModelTabSkinSelector();
@@ -537,6 +616,7 @@ private:
     void DrawMaterialEditorSssBlocks(const std::string &name, EditorMaterialParams &params,
                                      int32_t materialIndex);
     void DrawMaterialEditorEntitiesTab();
+    void DrawMaterialEditorLiquidsTab();
     void DrawMaterialEditorSystemTab();
     void DrawSystemTab();
     void DrawSystemAiProvidersSection();
@@ -544,6 +624,7 @@ private:
     void TriggerTestShockwave();
     void TriggerTestWaterDrops();
     void UploadDistortions();
+    void ResetLiquidsTab();
     void ResetSystemTab();
     void ResetActiveLightEditorTab();
     void DrawSelectedLocalVolumeGizmo(ImDrawList *draw, const EditorLocalLightVolume &sel);
@@ -564,12 +645,11 @@ private:
         std::vector<const EditorLight *> constPtrs;
         std::vector<bool> isCustomFlags;
         std::vector<EditorLight *> directLightPtrs;
-        std::vector<EditorLight *> directSceneLightPtrs;
-        std::vector<EditorLight *> customLightPtrs;
         std::vector<int32_t> emitterIndices;
     };
 
     void DrawLightEditorPanel();
+    bool DrawEntityLightFilterAndSelector();
     void DrawLightEditorEntityTab();
     void DrawLightEditorLocalVolumesTab();
     void DrawLocalVolumesViewportExtras();
@@ -595,12 +675,17 @@ private:
     bool DrawMultiEmitterSpotAndRasterFields(const std::vector<int32_t> &emitterIndices,
                                              std::vector<EditorEmitterLightOverride> &ovs,
                                              const MultiEmitterAggregate &agg);
+    bool DrawMultiEmitterEffectsAndRasterFields(const std::vector<int32_t> &emitterIndices,
+                                                std::vector<EditorEmitterLightOverride> &ovs,
+                                                const MultiEmitterAggregate &agg);
     bool DrawMultiLightBasicFields(const MultiLightAggregate &agg,
                                    const MultiLightEditTargets &targets);
     bool DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg,
                                            const MultiLightEditTargets &targets);
-    bool DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
-                                          const MultiLightEditTargets &targets);
+    bool DrawMultiLightSpotFields(const MultiLightAggregate &agg,
+                                  const MultiLightEditTargets &targets);
+    bool DrawMultiLightEffectsFields(const MultiLightAggregate &agg,
+                                     const MultiLightEditTargets &targets);
     void DrawMultiSelectedLightsInspector();
     void DrawMultiSelectedEmitterFields(const std::vector<int32_t> &emitterIndices);
     void DrawLightEditorCustomTab();
@@ -609,6 +694,75 @@ private:
     void DrawLightEditorSkySunTab();
     void DrawLightEditorCloudsFogTab();
     void DrawEffectsEditorPanel();
+    void DrawEffectsEntityFxTab();
+    void DrawEntityFxCatalogSection();
+    void DrawEntityFxCatalogToolbar();
+    void DrawEntityFxCatalogList(const std::string &needle);
+    bool EntityFxCatalogMatchesCategory(const EntityFxCatalogItem &item, int32_t filter) const;
+    bool EntityFxCatalogMatchesFilter(const EntityFxCatalogItem &item, int32_t filter,
+                                      const std::string &needle) const;
+    int32_t FindEntityFxCatalogBinding(const EntityFxCatalogItem &item) const;
+    int32_t CreateEntityFxBindingFromCatalog(const EntityFxCatalogItem &item);
+    void SelectEntityFxCatalogItem(const EntityFxCatalogItem &item);
+    void AddEntityFxCatalogItem(const EntityFxCatalogItem &item);
+    void AppendEntityFxBuiltInCatalog();
+    void AppendEntityFxSceneCatalog();
+    void DrawEntityFxPreviewSection();
+    void DrawEntityFxBindingInspector();
+    void DrawEntityFxBindingMatchFields(qray::fx::EffectBinding &b, bool &edited);
+    void DrawEntityFxSlotsSection();
+    void DrawEntityFxSlotList(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                              qray::fx::EffectBindingSection section,
+                              const std::vector<qray::fx::EffectSlot> *baseSlots,
+                              bool allowRecipePopup, bool &ioEdited);
+    void DrawEntityFxSlotToolbar(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                                 bool &ioEdited);
+    void DrawEntityFxRecipePopupMenu(bool &ioEdited);
+    void DrawEntityFxSlotActions(std::vector<qray::fx::EffectSlot> &slots, int32_t &selectedSlot,
+                                 size_t slotIndex, int32_t &deleteSlot, bool &ioEdited);
+    bool DrawEntityFxSlotBody(qray::fx::EffectSlot &slot, const qray::fx::EffectSlot *baseSlot,
+                              qray::fx::EffectBindingSection section);
+    void DrawEntityFxRecipesSection();
+    void DrawEntityFxRecipeCreateButtons();
+    void DrawEntityFxRecipeSelector();
+    void DrawEntityFxRecipeApplyButtons();
+    void DrawEntityFxRecipeEditorFields();
+    void DrawEntityFxRecipeEditorActions();
+    void SaveWorkingEntityFxRecipe();
+    void RevertEntityFxWorkingRecipe(int32_t savedIdx);
+    void DeleteEntityFxWorkingRecipeOverride();
+    int32_t FindEntityFxRecipeIndex(const std::string &name, bool userOnly) const;
+    void ReloadEntityFxMergedRecipes();
+    void RebuildEntityFxCatalog();
+    void SyncEntityFxRuntime();
+    void SyncMapEntityEffectsDocument();
+    void StepMapEntityEffects(float deltaSeconds);
+    void MarkEntityFxEdited(bool rebuildPreview = true);
+    void ResetActiveEntityFx();
+    void SelectEntityFxBinding(int32_t idx, bool updatePreviewModel);
+    void EnsureEntityFxPreviewModel(const std::string &modelPath);
+    std::string ResolveEntityFxWantedModelPath(const std::string &modelPath) const;
+    bool TrySelectEntityFxPreviewModel(const std::string &wanted);
+    int32_t FindModelCatalogIndexForPath(const std::string &modelPath) const;
+    void LoadFallbackEntityFxPreviewModel();
+    bool IsEntityFxPreviewActive() const;
+    bool IsPreviewAutoRotateEnabled() const;
+    bool IsLiveSyncPlayProcess() const;
+    void AdvanceEntityFxPreview(float deltaSeconds);
+    EntityFxPreviewFrame ComputeEntityFxPreviewFrame() const;
+    void StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &cam);
+    void RefreshEntityFxPreviewEmitters();
+    void TriggerEntityFxPreviewEvent();
+    void ApplyEntityFxRecipeToBinding(int32_t recipeIndex, bool replaceSlots);
+    void SaveEntityFxRecipesToDisk();
+    void ProcessPendingEntityFxAutoSave();
+    void DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void HandleEntityFxViewportMouseButton(const EditorEvent &event);
+    bool BeginEntityFxGizmoDrag(const EditorEvent &event);
+    bool UpdateEntityFxGizmoDrag(float cursorX, float cursorY);
+    bool UpdateEntityFxGizmoDragFromEvent(const EditorEvent &event);
+    void FinishEntityFxGizmoDrag(bool kept);
+    void UpdateEntityFxGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
     void ResetActiveEffectsTab();
     void DrawEffectsVolumesTab();
     void DrawEffectsVolumeToolbar(bool hasSelection);
@@ -657,13 +811,17 @@ private:
     void SyncPhysicsPresetForCurrentModel();
     void MarkPhysicsPresetEdited();
     void AdvancePhysicsPreview(float deltaSeconds);
+    void EnsurePhysicsJoltInitialized();
     void DrawPhysicsEditorPanel();
+    void DrawPhysicsGlobalSystemSection();
     void DrawPhysicsModelBrowserSection();
     void DrawPhysicsPresetPreviewSection();
     void DrawPhysicsCutListSection();
     void DrawSelectedPhysicsCutInspector();
     bool DrawSelectedCutClipboardActions(EditorCutPlaneDef &cut);
     bool DrawSelectedCutParentCombo(EditorCutPlaneDef &cut);
+    void DrawGlobalPhysicsCollisionOverlay(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void DrawMaterialPreviewCollisionBoxes(ImDrawList *drawList, const EditorCameraBasis &cam);
     void DrawPhysicsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
     bool HandlePhysicsViewportMouseButton(const EditorEvent &event);
     bool TryBeginPhysicsGizmoDrag(const EditorEvent &event);
@@ -741,6 +899,11 @@ private:
     void UploadTorchLight(QrResult &lastResult);
     void BuildPreviewLight(EditorLight &outLight) const;
     void UploadPreviewLight(QrResult &lastResult);
+    bool HasActiveViewportPlacement() const;
+    EditorEscapeState BuildEscapeState() const;
+    bool DismissModalOrDialogEscape(EditorEscapeAction action);
+    bool DismissViewportOrPanelEscape(EditorEscapeAction action);
+    bool DismissActiveEditorWindow(EditorEscapeAction action);
     bool CancelActivePlacementOrDialog();
     bool HandleEditorModeKeyDown(int key);
     void PlaceLightOrSunFromPick(const float direction[3], float surfaceDistance, bool hitSurface);
@@ -748,7 +911,50 @@ private:
     void SetSingleLightSelection(int32_t light, bool lightCustom);
     void HandleLightModePick(const float direction[3], float surfaceDistance, bool hitSurface);
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
+    void OpenTextureBrowserForAuthoredDecal(bool forSelectedDecal);
     void ApplyTextureBrowserSelection();
+    void ClearOverlayModeTransientState();
+    void DrawOverlaysEditorPanel();
+    void DrawOverlaysLevelTab();
+    void DrawOverlaysPlaceNewDecalSection();
+    void DrawOverlaysAuthoredDecalListSection();
+    void DrawOverlaysAuthoredTab();
+    void DrawOverlaysEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void UpdateAuthoredDecalGizmoHover();
+    void UpdateOverlaysViewportHoverPick();
+    void UpdateOverlaysHover();
+    void HandleOverlaysModePick(const EditorFacePick &facePick, const float direction[3]);
+    void CommitOverlayMarqueeSelection();
+    bool BeginOverlayGizmoDrag(float cursorX, float cursorY);
+    void UpdateOverlayGizmoDrag(float cursorX, float cursorY);
+    void FinishOverlayGizmoDrag(bool kept);
+    bool BeginOverlayGrab();
+    void UpdateOverlayGrab();
+    void FinishOverlayGrab(bool kept);
+    void CopySelectedAuthoredDecal();
+    void PasteCopiedAuthoredDecal();
+    void DuplicateSelectedAuthoredDecals();
+    void RemoveSelectedOverlaysOrDecals();
+    void ToggleHideSelectedOverlaysOrDecals();
+    void FocusSelectedOverlayOrDecal();
+    void ResetActiveOverlaysTab();
+    void MarkOverlaysEdited(bool needsStaticReupload = false);
+    void ClearSurfaceSelection();
+    void CommitSurfaceMarqueeSelection();
+    void MarkSurfacesEdited();
+    void ToggleHideSelectedSurfaceIslands();
+    void ToggleHideSelectedSurfaceFaces();
+    void ToggleHideSelectedSurfaces();
+    void DisableSelectedSurfaces();
+    void FocusSelectedSurface();
+    void DrawMaterialSelectedSurfaceCard();
+    void DrawSurfaceGroupCreateAndList(const std::unordered_map<std::string, size_t> &memberCounts);
+    void HandleSurfaceGroupMembershipActions();
+    void DrawSelectedSurfaceGroupOverridesPanel();
+    void SelectSurfaceIslandRow(int32_t idx, bool additive);
+    void DrawLevelSurfaceIslandListSection(
+        const std::unordered_map<std::string, std::string> &islandGroupMap);
+    void DrawMaterialSurfacesAndGroupsTab();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
     QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
@@ -764,6 +970,9 @@ private:
                                              uint32_t height, const std::vector<uint8_t> &rgba);
     void MarkMaterialsEdited();
     void MarkMaterialEdited(int32_t materialIndex);
+    void InvalidateMaterialOverlayCache(const std::string &matName,
+                                        const EditorMaterialParams &params,
+                                        const EditorTexture *matTex);
 
     bool IsModelPreviewActive() const;
     bool IsModelOrbitMode() const;
@@ -771,6 +980,44 @@ private:
     int32_t EnsurePreviewSkinTexture(const EditorTexture &skin);
     int32_t EnsureModelSkinMaterial(const std::string &skinName);
     bool SelectPreviewModel(int32_t catalogIndex);
+    bool SelectPreviewModelByPath(const std::string &modelPath, const std::string &skinName = {},
+                                  const std::string &animName = {});
+    bool LoadStandalonePreviewModel(const std::string &modelPath);
+    void ApplyPreviewModelAnimAndSkin(const std::string &animName, const std::string &skinName);
+    bool SelectLevelEntityPart(int32_t entityIndex, int32_t partIndex);
+    void FocusCameraOnLevelEntity(int32_t entityIndex);
+    int32_t FindBoundLightIndexForEntityName(const std::string &entityName);
+    bool TryPickLevelEntity(const EditorFacePick &facePick, const float direction[3]);
+    bool TrySelectBoundLightFromEntityPick(const std::string &lightEntityName);
+    void ClearSceneSelectionForEntityPick();
+    void DrawLevelEntityPreviewLayerControls();
+    void DrawModelsTabLevelEntityInspector();
+    void DrawModelsTabLevelEntityPartSelector(const EditorLevelEntity &ent);
+    void DrawModelsTabLevelEntityBoundLightButton(const EditorLevelEntity &ent);
+    void DrawModelsTabCatalogSelector();
+    void AdvancePreviewModelMotion(float deltaSeconds);
+    void AdvancePreviewGroupAnimation(float deltaSeconds);
+    void DrawPerfOverlayIfEnabled();
+    void SubmitDynamicSceneLayers(double currentTime, float cameraFar, bool isolateModel);
+    void UploadPreviewAssemblySiblings(
+        float timeSeconds, uint32_t cluster, float scale, const float worldCenter[3],
+        const float rotation[3][3], const EditorPreviewModelFrame &rootFrame,
+        const std::vector<EditorPreviewModelJointPose> *animJoints);
+    struct PreviewSiblingPoseContext;
+    static void ComputeAssemblySiblingWorldPose(const EditorLevelEntity &ent,
+                                                const EditorLevelEntityPart &sib,
+                                                const PreviewSiblingPoseContext &ctx,
+                                                bool applyBindJoint, float outCenter[3],
+                                                float outRot[3][3], float &outScale);
+    void UploadSinglePreviewAssemblySibling(const PreviewSiblingPoseContext &ctx,
+                                            const EditorLevelEntity &ent, size_t partIdx);
+    struct ActivePreviewFrameState;
+    void UploadPreviewMultiSectionModel(const ActivePreviewFrameState &frameState,
+                                        float timeSeconds, uint32_t cluster, float scale,
+                                        const float worldCenter[3], const float rotation[3][3]);
+    void UploadPreviewSingleMeshModel(const ActivePreviewFrameState &frameState, uint32_t cluster,
+                                      float scale, const float worldCenter[3],
+                                      const float rotation[3][3]);
     void SelectPreviewModelSkin(int32_t skinIndex);
     void SelectPreviewModelSection(int32_t sectionIndex);
     std::string ActivePreviewSectionMaterialName(const EditorPreviewModelSection &section) const;
@@ -787,8 +1034,16 @@ private:
     void DrawFilePlayMenuItem();
     bool CanPlayCurrentLevel() const;
     void RequestPlayLevel();
+    bool PreparePlayLevelLaunch(EditorProcessLaunch &outLaunch, std::string &outLogLine,
+                                std::string &outError) const;
     bool PlayLevelNow();
     bool PollPlayProcess();
+    bool ShouldTickLiveSyncFrame() const;
+    void TickLiveSyncPlayFrame();
+    void SuspendRendererForPlay();
+    bool TryResumeRendererAfterPlay();
+    bool ResumeRendererFromPlay();
+    bool StepMainLoopIteration();
     void ApplyBaselineCapture();
     bool HasUnsavedEditorChanges() const;
     bool IsUndoGestureInProgress() const;
@@ -797,7 +1052,12 @@ private:
     void ResetUndoHistory();
     void ClearUndoHistory();
     void CommitPendingUndoSnapshotIfNeeded();
+    void RestoreUndoSurfaceSelection(const EditorUndoSelection &selection);
+    void ClearAllViewportHoverState();
     void RestoreUndoSelectionAndClearHover(const EditorUndoSelection &selection);
+    void ApplyUndoSnapshotStateFields(const EditorUndoSnapshot &snapshot);
+    void FinalizeUndoSnapshotSceneSync(bool materialsChanged, bool decorationsChanged,
+                                       bool overlayStaticChanged, bool surfacesChanged);
     void ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot);
     void RebuildDirtyFlagsAfterUndo();
     void FlushPendingSceneUpdatesIfDirty();
@@ -833,6 +1093,8 @@ private:
     std::string m_defaultGameDir;
 
     bool m_choosingMode = true;
+    bool m_hideEmptySceneChooser = false;
+    bool m_escapeForwardedToUi = false;
     EditorMode m_editorMode = EditorMode::Material;
     int32_t m_materialTab = 0;
     int32_t m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
@@ -847,6 +1109,8 @@ private:
     bool m_previewLightStyles = true;
     float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };
     bool m_torchMode = false;
+    bool m_showPerfOverlay = false; // shared qray::profiler overlay (View > Performance Overlay)
+    int  m_perfOverlayTab = 0;
     bool m_customPlacing = false;
     int32_t m_customCloning = -1;
     bool m_placingSun = false;
@@ -894,6 +1158,10 @@ private:
     std::vector<EditorEmitterLightOverride> m_baselineEmitterOverrides;
     std::vector<EditorParticleEmitterDef> m_baselineParticleEmitters;
     std::vector<EditorVectorFieldDef> m_baselineVectorFields;
+    std::vector<EditorEffectPresetDef> m_effectPresets;
+    std::vector<EditorEffectBindingDef> m_globalEffectBindings;
+    std::string m_effectsFingerprint;
+    bool m_effectsTouched = false;
     std::vector<EditorModelDecoration> m_baselineDecorations;
     EditorRenderSettings m_lastLightBuildSettings;
     bool m_hasLightBuildSettings = false;
@@ -906,6 +1174,7 @@ private:
     std::string m_waterNormalPath;
     std::string m_fontPath;
     EditorChildProcess m_playProcess;
+    bool m_rendererSuspended = false;
     // --tab opens one panel tab on the first frame. A script cannot click a tab without knowing
     // where ImGui laid it out, so it names the tab it wants instead.
     std::string m_initialTab;
@@ -929,6 +1198,8 @@ private:
     uint32_t m_renderedFrames = 0;
     std::string m_screenshotPath;
     bool m_noPanel = false;
+    bool m_screenshotInteractive = false;
+    bool m_screenshotHideUi = false;
     bool m_screenshotRequested = false;
     bool m_screenshotWritten = false;
     uint64_t m_screenshotRequestId = 0;
@@ -984,10 +1255,27 @@ private:
     float m_previewYaw = -0.35f;
     float m_previewPitch = 0.12f;
     float m_previewZoom = 1.0f;
+    float m_previewPan[2] = {};
     bool m_previewModelDragging = false;
+    bool m_previewPanDragging = false;
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
     bool m_previewSubdivide = false;
+    bool m_previewIsolateModel = false;
+    bool m_showDynamicLevelEntities = true;
+    uint32_t m_levelEntityCategoryMask =
+        (1u << uint32_t(EditorEntityCategory::LightFixture)) |
+        (1u << uint32_t(EditorEntityCategory::Environment)) |
+        (1u << uint32_t(EditorEntityCategory::MoveableProp));
+    int32_t m_selectedLevelEntity = -1;
+    int32_t m_selectedLevelEntityPart = 0;
+    bool m_modelsTabLevelEntitiesOnly = false;
+    int32_t m_modelsEntityCategoryFilter = -1;
+    bool m_previewFullAssembly = true;
+    bool m_previewAnimate = true;
+    int32_t m_previewSubFrame = 0;
+    float m_previewAnimTime = 0.0f;
+    std::vector<EditorEmissiveLight> m_previewLevelEntityDtalLights;
     EditorMaterialBakes m_previewMaterialBakes;
 
     // The texture browser: the request the Browse button leaves for the window, which opens on
@@ -996,6 +1284,7 @@ private:
     bool m_textureBrowserRequested = false;
     bool m_textureBrowserFocus = false;
     bool m_textureBrowserCatalogBuilt = false;
+    TextureBrowserTarget m_textureBrowserTarget = TextureBrowserTarget::MaterialSlot;
     std::string m_textureBrowserMaterial;
     int32_t m_textureBrowserSelection = -1;
     int32_t m_textureBrowserFolder = -1;
@@ -1026,6 +1315,7 @@ private:
     std::string m_physicsModelOverride;
     int32_t m_physicsCutOverride = -1;
     std::string m_modelsOverride;
+    std::string m_effectsOverride;
     EditorSessionPaths m_sessionPaths;
     EditorMaterialsDocument m_materialsDocument;
     EditorMaterialsDocument m_baseMaterialsDocument;
@@ -1065,6 +1355,7 @@ private:
     bool m_notifyActive = false;
 
     float m_frameTimeMs = 0.0f;
+    EditorFpsCounter m_fpsCounter;
     double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;
@@ -1235,6 +1526,17 @@ private:
         float simElapsed = 0.0f;
         float simFloorZ = -24.0f;
         std::vector<PhysicsSimPiece> simPieces;
+        bool showCollisionBoxes = false;
+        bool joltInitialized = false;
+        EditorPreviewModelColliderCache previewModelColliderCache;
+        std::string previewModelColliderKey;
+        struct CollisionStats
+        {
+            uint32_t previewPieceCount = 0;
+            uint32_t joltCount = 0;
+            uint32_t hostPropCount = 0;
+            uint32_t scenePropCount = 0;
+        } lastCollisionStats;
         uint64_t loggedPhysicsLayout = 0;
     };
     PhysicsEditorState m_physics;
@@ -1275,6 +1577,178 @@ private:
     float m_decorGrabOriginStart[3] = {};
     int32_t m_decorGrabAttachedLightIndex = -1;
     float m_decorGrabLightStartPos[3] = {};
+
+    struct EntityFxEditorState
+    {
+        qray::fx::EntityEffectsDocument baseDoc;
+        qray::fx::EntityEffectsDocument activeDoc;
+        std::string baseEffectsPath;
+        std::vector<qray::fx::EffectBinding> bindings;
+        std::vector<qray::fx::EffectBinding> baselineBindings;
+        bool hasLoadedSession = false;
+
+        std::vector<qray::fx::EffectRecipe> builtInRecipes;
+        qray::fx::EffectRecipeDocument userRecipesDoc;
+        std::vector<qray::fx::EffectRecipe> recipes;
+        int32_t selectedRecipe = -1;
+        qray::fx::EffectRecipe workingRecipe;
+        std::string recipeOriginalName;
+        bool recipeEditing = false;
+        bool recipeModified = false;
+        bool hasRecipeClipboard = false;
+        qray::fx::EffectRecipe recipeClipboard;
+        std::string recipeMessage;
+
+        std::vector<EntityFxCatalogItem> catalog;
+        EntityFxCatalogItem selectedCatalogItem;
+        bool hasSelectedCatalogItem = false;
+        char searchBuf[64] = {};
+        int32_t categoryFilter = 0;
+        bool catalogDirty = true;
+
+        int32_t selectedBinding = -1;
+        int32_t selectedSlot = -1;
+        qray::fx::EffectBinding bindingClipboard;
+        bool hasBindingClipboard = false;
+        qray::fx::EffectSlot slotClipboard;
+        bool hasSlotClipboard = false;
+
+        bool liveSyncPlayLevel = false;
+        bool autoSaveLive = true;
+        bool pendingAutoSave = false;
+        double pendingAutoSaveTime = 0.0;
+        std::string statusNotice;
+        double statusNoticeTime = 0.0;
+
+        int32_t motionMode = 0; // 0 Stationary, 1 WindTunnel, 2 OrbitFlight, 3 Oscillate
+        float flightSpeed = 6.0f;
+        bool applyHideInPreview = true;
+        bool previewLight = true;
+        bool previewAutoRotate = false;
+        bool previewPlayAnim = true;
+        float animAccumulator = 0.0f;
+        float autoPulseInterval = 0.0f;
+        double autoPulseTimer = 0.0;
+        double previewSimTime = 0.0;
+        float previewOrbitPhase = 0.0f;
+        qray::fx::EntityEffectsRuntime previewRuntime;
+        qray::fx::EntityEffectsDocument syncedPreviewDoc;
+        std::string previewFailedModel;
+        bool previewDocDirty = true;
+        bool mapDocDirty = true;
+        bool wasPreviewActive = false;
+        bool previewCallbacksBound = false;
+        float previewPrevOrigin[3] = {};
+        bool previewHasPrevOrigin = false;
+        float previewSimulatedTravelMeters = -1.0f;
+        float previewOrigin[3] = {};
+        float previewVelocity[3] = {};
+        float previewForward[3] = { 1.0f, 0.0f, 0.0f };
+        float previewLeft[3] = { 0.0f, 1.0f, 0.0f };
+        float previewUp[3] = { 0.0f, 0.0f, 1.0f };
+        float previewWorldCenter[3] = {};
+        float previewEntityOriginUnits[3] = {};
+        float previewMotionOffsetUnits[3] = {};
+        float previewScale = 1.0f;
+        float previewVisualScale = 1.0f;
+        float previewRotation[3][3] = {};
+        uint32_t previewCluster = 0;
+
+        EditorTransformGizmo gizmo;
+        float gizmoStartOffset[3] = {};
+        float gizmoStartDirection[3] = { 1.0f, 0.0f, 0.0f };
+        float gizmoStartScale = 1.0f;
+        qray::fx::EffectOffsetSpace gizmoStartOffsetSpace = qray::fx::EffectOffsetSpace::Local;
+        qray::fx::EffectDirectionMode gizmoStartDirMode = qray::fx::EffectDirectionMode::Local;
+        float gizmoStartRot[3][3] = {
+            { 1.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+        };
+        bool orbitPressWasClick = false;
+        float orbitPressCursor[2] = {};
+        uint64_t loggedLayout = 0;
+    };
+    EntityFxEditorState m_entityFx;
+
+    int32_t m_overlaysTab = 0;
+    int32_t m_overlayCategoryFilter = -1;
+    char m_overlaySearch[64] = {};
+    bool m_overlayShowHidden = true;
+    bool m_overlayModifiedOnly = false;
+    bool m_overlayShowBounds = true;
+    int32_t m_selectedOverlay = -1;
+    std::vector<int32_t> m_selectedOverlays;
+    int32_t m_hoverOverlay = -1;
+    int32_t m_selectedAuthoredDecal = -1;
+    std::vector<int32_t> m_selectedAuthoredDecals;
+    int32_t m_hoverAuthoredDecal = -1;
+
+    bool m_overlayPlacing = false;
+    std::string m_overlayPlaceTexture;
+    EditorOverlayCategory m_overlayPlaceCategory = EditorOverlayCategory::Decal;
+    EditorOverlayBlendMode m_overlayPlaceBlend = EditorOverlayBlendMode::Alpha;
+    float m_overlayPlaceWidth = 48.0f;
+    float m_overlayPlaceHeight = 48.0f;
+    float m_overlayPlaceNormalOffset = 0.35f;
+    bool m_overlayPlaceClip = true;
+    bool m_overlayPlacePromote = false;
+
+    EditorAuthoredDecal m_authoredDecalClipboard;
+    bool m_hasAuthoredDecalClipboard = false;
+
+    EditorGizmoPart m_hoverOverlayGizmoPart = EditorGizmoPart::None;
+    int32_t m_hoverOverlayGizmoAxis = -1;
+    bool m_overlayGizmoDragging = false;
+    int32_t m_overlayGizmoAxis = 0;
+    float m_overlayGizmoStart[2] = {};
+    float m_overlayGizmoDir[2] = {};
+    float m_overlayGizmoPixelsPerUnit = 0.0f;
+    float m_overlayGizmoOriginStart[3] = {};
+
+    bool m_overlayGrabDragging = false;
+    bool m_overlayGrabMoved = false;
+    float m_overlayGrabStart[2] = {};
+    float m_overlayGrabOriginStart[3] = {};
+    float m_overlayGrabNormalStart[3] = { 0.0f, 0.0f, 1.0f };
+    float m_overlayGrabTangentStart[3] = { 1.0f, 0.0f, 0.0f };
+
+    bool m_overlaysChanged = false;
+    bool m_overlaysNeedStaticReupload = false;
+    EditorOverlayLevelState m_baselineOverlayState;
+
+    EditorSurfaceTargetGranularity m_surfacePickGranularity =
+        EditorSurfaceTargetGranularity::Island;
+    bool m_surfaceShowDisabled = false;
+    std::vector<int32_t> m_selectedSurfaceIslands;
+    std::vector<std::pair<int32_t, int32_t>> m_selectedSurfaceFaces;
+    bool m_surfacesChanged = false;
+    EditorSurfaceLevelState m_baselineSurfaceState;
+
+    int32_t m_matStatusFilter = 0;
+    bool m_matEmissiveOnly = false;
+    bool m_matModifiedOnly = false;
+    int32_t m_matColorFilter = 0;
+    int32_t m_surfaceStatusFilter = 0;
+    int32_t m_surfaceGroupFilter = 0;
+    char m_surfaceSearch[64] = {};
+    char m_newSurfaceGroupName[64] = {};
+    int32_t m_selectedSurfaceGroup = -1;
+    EditorLightColorMode m_surfaceGroupLightColorMode = EditorLightColorMode::Rgb;
+
+    int32_t m_lightStatusFilter = 0;
+    int32_t m_lightColorFilter = 0;
+    int32_t m_lightKindFilter = 0;
+    char m_lightSearch[64] = {};
+
+    int32_t m_overlayStatusFilter = 0;
+    int32_t m_overlayGroupFilter = 0;
+    int32_t m_overlayColorFilter = 0;
+    char m_newOverlayGroupName[64] = {};
+    int32_t m_selectedOverlayGroup = -1;
+
+    int32_t m_effectsStatusFilter = 0;
+    int32_t m_decorStatusFilter = 0;
 
     EditorUndoHistory m_undoHistory;
     int32_t m_pendingUndoDelta = 0;

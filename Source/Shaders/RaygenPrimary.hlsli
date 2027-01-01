@@ -21,15 +21,20 @@
 
 
 
-#if defined(RAYGEN_PRIMARY_SHADER) && defined(RAYGEN_REFL_REFR_SHADER)
-    #error Only one of RAYGEN_PRIMARY_SHADER and RAYGEN_REFL_REFR_SHADER must be defined
+#if defined(RAYGEN_PRIMARY_SHADER) && defined(Q2_REFL_REFR_SHADER)
+    #error Only one of RAYGEN_PRIMARY_SHADER and Q2_REFL_REFR_SHADER must be defined
 #endif
-#if !defined(RAYGEN_PRIMARY_SHADER) && !defined(RAYGEN_REFL_REFR_SHADER) && !defined(Q2_REFL_REFR_SHADER)
-    #error RAYGEN_PRIMARY_SHADER, RAYGEN_REFL_REFR_SHADER or Q2_REFL_REFR_SHADER must be defined
+#if !defined(RAYGEN_PRIMARY_SHADER) && !defined(Q2_REFL_REFR_SHADER)
+    #error RAYGEN_PRIMARY_SHADER or Q2_REFL_REFR_SHADER must be defined
 #endif
 #ifndef MATERIAL_MAX_ALBEDO_LAYERS
     #error MATERIAL_MAX_ALBEDO_LAYERS is not defined
 #endif
+
+#define PRIMARY_COMPUTE_TILE_X 8
+#define PRIMARY_COMPUTE_TILE_Y 8
+#define REFLREFR_COMPUTE_TILE_X 8
+#define REFLREFR_COMPUTE_TILE_Y 8
 
 
 
@@ -48,9 +53,17 @@
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_NONE)
 
 #ifndef RAYGEN_PRIMARY_ENTRY_ATTR
-    #define RAYGEN_PRIMARY_ENTRY_ATTR [shader("raygeneration")]
+    #define RAYGEN_PRIMARY_ENTRY_ATTR
     #define DESC_SET_LIQUID_WAVES 13
     #define DESC_SET_OCCLUDER_DEPTH 14
+#endif
+
+#ifdef RAYGEN_PRIMARY_PROBE
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR
+#elif defined(Q2_REFL_REFR_SHADER)
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR [numthreads(REFLREFR_COMPUTE_TILE_X, REFLREFR_COMPUTE_TILE_Y, 1)]
+#else
+    #define RAYGEN_PRIMARY_COMPUTE_ATTR [numthreads(PRIMARY_COMPUTE_TILE_X, PRIMARY_COMPUTE_TILE_Y, 1)]
 #endif
 
 #include "ShaderCommonHLSLFunc.hlsli"
@@ -65,6 +78,10 @@
 
 #if defined(DESC_SET_OCCLUDER_DEPTH)
 [[vk::binding(0, DESC_SET_OCCLUDER_DEPTH), vk::image_format("r32f")]] RWTexture2D<float> g_occluderDepth;
+#if defined(COMPUTE_SHADER_INLINE_RT)
+[[vk::binding(1, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrActiveTiles;
+[[vk::binding(2, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrIndirectArgs;
+#endif
 #endif
 
 float q2ComputePayloadHitDistance(const ShPayload pl, const float3 rayOrigin)
@@ -205,29 +222,33 @@ void prepareSeamSafeReflRefrLaunch(
 
     if (isRefraction && crossInterface)
     {
-        const float hAbove = max(dot(safeOrigin - hitPosition, geomN), 0.0);
-        const float cosExit = max(-dot(outDir, geomN), 0.05);
-        const float tCross = (hAbove + baseTMin) / cosExit;
-
-        if (hasClearanceBlocker(safeOrigin, outDir, 0.0, tCross + 2.0 * baseTMin, opaqueMask))
+        if ((fullMask & INSTANCE_MASK_REFRACT) == 0u)
         {
             launchOrigin = safeOrigin;
-            launchMask = opaqueMask;
             launchTMin = 0.0;
         }
         else
         {
-            launchOrigin = safeOrigin + outDir * tCross;
+            const float hAbove = max(dot(safeOrigin - hitPosition, geomN), 0.0);
+            const float cosExit = max(-dot(outDir, geomN), 0.05);
+            const float tCross = (hAbove + baseTMin) / cosExit;
+
+            if (hasClearanceBlocker(safeOrigin, outDir, 0.0, tCross + 2.0 * baseTMin, opaqueMask))
+            {
+                launchOrigin = safeOrigin;
+                launchMask = opaqueMask;
+                launchTMin = 0.0;
+            }
+            else
+            {
+                launchOrigin = safeOrigin + outDir * tCross;
+            }
         }
     }
     else
     {
         launchOrigin = safeOrigin;
-        if (hasClearanceBlocker(safeOrigin, outDir, 0.0, 2.0 * baseTMin, opaqueMask))
-        {
-            launchMask = opaqueMask;
-            launchTMin = 0.0;
-        }
+        launchTMin = baseTMin;
     }
 }
 
@@ -239,6 +260,30 @@ float2 getMotionVectorForUpscaler(const float2 motionCurToPrev)
 }
 
 #include "SkyMotion.hlsli"
+
+bool q2NeedLegacyGi()
+{
+    return (globalUniform.finalGatherParams.x == 0u) ||
+           ((globalUniform.debugShowFlags & (1u << 19)) != 0u);
+}
+
+bool q2NeedGradient()
+{
+    return (globalUniform.fltEnable.x >= 0.5) && (globalUniform.fltEnable.y < 0.5);
+}
+
+bool q2NeedReflRefr()
+{
+    return ((globalUniform.sceneFeatureParams.x & SCENE_FEATURE_HAS_REFL_REFR) != 0u) ||
+           q2NeedGradient() || q2NeedLegacyGi();
+}
+
+bool q2NeedGodRays()
+{
+    return (globalUniform.sceneFeatureParams.x &
+            (SCENE_FEATURE_HAS_GOD_RAYS | SCENE_FEATURE_HAS_WATER_OR_ACID |
+             SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
+}
 
 void storeQ2GBuffer(
     const int2 pix,
@@ -256,19 +301,74 @@ void storeQ2GBuffer(
         return;
     }
 
+    const uint sceneFeatures = globalUniform.sceneFeatureParams.x;
+    const bool needLegacyGi = q2NeedLegacyGi();
+    const bool needGradient = q2NeedGradient();
+    const bool needReflRefr = q2NeedReflRefr();
+    const bool needSss = (sceneFeatures & SCENE_FEATURE_HAS_SUBSURFACE) != 0u;
+    const bool needFogVolumes = (sceneFeatures & (SCENE_FEATURE_HAS_FOG_VOLUMES |
+                                                  SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
+    const bool needGodRays = q2NeedGodRays();
+
     framebufQ2ViewDepth[pix]                = (float4)depth;
-    framebufQ2BaseColor[pix]                = float4(baseColor, transparency);
-    /* The metallic buffer's free tail and the bounce throughput's third channel carry the
-       pane's glass colour to the reflect/refract pass, which reads it back for the tint. */
-    framebufQ2Subsurface[pix]               = subsurface;
-    framebufQ2Metallic[pix]                 = float4(metallic, roughness, glassColor.g, glassColor.b);
-    framebufQ2BounceThroughput[pix]         = float4(glassParams, glassColor.r, halfConeAngle);
-    framebufQ2Transparent[pix]              = float4(transparentColor, transparentAlpha);
-    framebufQ2GodRaysThroughputDist[pix]    = float4(1.0, 1.0, 1.0, distToLight);
-    framebufQ2RngSeed[pix]                  = (uint4)getRandomSeed(pix, globalUniform.frameId);
-    framebufQ2FogAccum[pix]                 = fogAccum;
+    if (needReflRefr)
+    {
+        framebufQ2BaseColor[pix]            = float4(baseColor, transparency);
+        /* The metallic buffer's free tail and the bounce throughput's third channel carry the
+           pane's glass colour to the reflect/refract pass, which reads it back for the tint. */
+        framebufQ2Metallic[pix]             = float4(metallic, roughness, glassColor.g, glassColor.b);
+        framebufQ2BounceThroughput[pix]     = float4(glassParams, glassColor.r, halfConeAngle);
+    }
+    if (needSss)
+    {
+        framebufQ2Subsurface[pix]           = subsurface;
+    }
+    if (needReflRefr)
+    {
+        framebufQ2Transparent[pix]          = float4(transparentColor, transparentAlpha);
+    }
+    if (needGodRays)
+    {
+        framebufQ2GodRaysThroughputDist[pix] = float4(1.0, 1.0, 1.0, distToLight);
+    }
+    if (needGradient)
+    {
+        framebufQ2RngSeed[pix]              = (uint4)getRandomSeed(pix, globalUniform.frameId);
+    }
+    if (needFogVolumes)
+    {
+        framebufQ2FogAccum[pix]             = fogAccum;
+    }
     framebufQ2Cluster[pix]                  = (uint4)cluster;
 }
+
+#if !defined(RAYGEN_PRIMARY_SHADER)
+float3x3 makeHouseholderReflection(const float3 n)
+{
+    return float3x3(
+        1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y,       -2.0 * n.x * n.z,
+        -2.0 * n.y * n.x,       1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z,
+        -2.0 * n.z * n.x,      -2.0 * n.z * n.y,        1.0 - 2.0 * n.z * n.z);
+}
+
+float3 getPrimaryHitDeltaCurToPrev(const int2 pix, const float3 hitPosition,
+                                   const uint instCustomIndex, const float3 cameraRayDir)
+{
+    if ((instCustomIndex & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) == 0u)
+    {
+        return (float3)0.0;
+    }
+    int vInstId, vCustomIdx, vGeomIdx, vPrimIdx;
+    float2 vBary;
+    unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                              globalUniform.cameraPosition.xyz, cameraRayDir,
+                              vInstId, vCustomIdx, vGeomIdx, vPrimIdx, vBary);
+    const int vGlobalGeomIdx = getGeometryIndex(vInstId, vCustomIdx, vGeomIdx);
+    const float3x3 vPrevPos = getOnlyPrevPositions(vGlobalGeomIdx, vCustomIdx, vPrimIdx);
+    const float3 vBary3 = float3(1.0 - vBary.x - vBary.y, vBary.x, vBary.y);
+    return mul(vPrevPos, vBary3) - hitPosition;
+}
+#endif
 
 void storeSky(
     const int2 pix, const float3 rayDir, bool calculateSkyAndStoreToAlbedo, const float3 throughput,
@@ -276,9 +376,11 @@ void storeSky(
     float firstHitDepthNDC,
 #else
     bool wasSplit,
+    const float3 motionRayDir,
 #endif
     const float4 fogAccum,
-    const bool writeQ2GBuffer = true )
+    const bool writeQ2GBuffer = true,
+    const uint segmentMedia = MEDIA_TYPE_VACUUM )
 {
     framebufIsSky[pix] = (uint4)1;
 
@@ -302,6 +404,7 @@ void storeSky(
         }
     }
 
+#if defined(RAYGEN_PRIMARY_SHADER)
     float2 m = getMotionForInfinitePoint(rayDir);
     if (globalUniform.skyType == SKY_TYPE_PROCEDURAL && globalUniform.cloudLayerMotion.w > 0.0)
     {
@@ -310,6 +413,9 @@ void storeSky(
         float discShare = renderCubemap.SampleLevel(renderCubemap_Sampler, rayDir, 0.0).a;
         m = lerp(m, getMotionForCloudLayer(rayDir, m), discShare * cloudCover);
     }
+#else
+    float2 m = getMotionForInfinitePoint(motionRayDir);
+#endif
 
     imageStoreNormal(                       pix, (float3)0.0);
     imageStoreNormalGeometry(               pix, (float3)0.0);
@@ -317,10 +423,13 @@ void storeSky(
     framebufDepthWorld[pix]                 = (float4)(globalUniform.rayLength * 2.0);
     framebufMotion[pix]                     = float4(m, 0.0, 0.0);
     framebufSurfacePosition[pix]            = (float4)SURFACE_POSITION_INCORRECT;
-    framebufVisibilityBuffer[pix]           = (float4)UINT32_MAX;
+    framebufVisibilityBuffer[pix]           = uint4(UINT32_MAX, UINT32_MAX, 0u, 0u);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
     imageStoreScreenEmisRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
-    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
+    if ((globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u)
+    {
+        imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
+    }
 #if defined(RAYGEN_PRIMARY_SHADER)
     framebufPrimaryToReflRefr[pix]          = uint4(0, 0, PORTAL_INDEX_NONE, 0);
     framebufDepthGrad[pix]                  = (float4)0.0;
@@ -328,7 +437,10 @@ void storeSky(
     framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
     framebufThroughput[pix]                 = float4(throughput, 0.0);
 #else
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
+#if defined(Q2_REFL_REFR_SHADER)
+    framebufMotionDlss[getRegularPixFromCheckerboardPix(pix)] = float4(getMotionVectorForUpscaler(m), 0.0, 0.0);
+#endif
+    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(segmentMedia)));
 #endif
 }
 
@@ -470,6 +582,10 @@ float3 getNormal(const float3 position, const float3 normalFromMap, const float3
     }
 }
 
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+groupshared uint g_primaryTileNeedsReflRefr;
+#endif
+
 #if defined(RAYGEN_PRIMARY_SHADER)
 float2 rtGlassPaneNormalOct(float3 normal)
 {
@@ -482,10 +598,8 @@ float2 rtGlassPaneNormalOct(float3 normal)
     return oct;
 }
 
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+bool q2ProcessPrimaryPixel(const int2 regularPix)
 {
-    const int2 regularPix = (int2)DispatchRaysIndex().xy;
     const int2 pix = getCheckerboardPix(regularPix);
     const float2 inUV = getPixelUVWithJitter(regularPix);
 
@@ -497,10 +611,17 @@ void main()
     const uint randomSeed = getRandomSeed(pix, globalUniform.frameId);
 
 
-    const ShPayload primaryPayload = tracePrimaryRay(cameraOrigin, cameraRayDir);
+    const ShPayload primaryPayload = tracePrimaryRay(cameraOrigin, cameraRayDir, regularPix);
     rayStatsAdd(RAY_STATS_CATEGORY_PRIMARY, 1);
+    if (q2NeedReflRefr())
+    {
+        framebufQ2ParticleLayer[regularPix] = (float4)0.0;
+    }
     framebufQ2GlassFilter[pix] = (float4)0.0;
-    framebufQ2GlassReflection[regularPix] = (float4)0.0;
+    if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+    {
+        framebufQ2GlassReflection[regularPix] = (float4)0.0;
+    }
 
 
     const uint currentRayMedia = globalUniform.cameraMediaType;
@@ -528,9 +649,12 @@ void main()
         if (primaryPayload.glassFilter.z != 0.0)
         {
             framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, 1.0 + primaryPayload.glassFilter.x);
-            framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+            if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+            {
+                framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+            }
         }
-        return;
+        return false;
     }
 
 
@@ -543,6 +667,12 @@ void main()
     uint emissionBlendCode;
     float pomRayDist = 0.0;
     ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
+    {
+        int primInstId, primCustomIdx, primGeomIdx, primPrimIdx;
+        unpackInstanceIdAndCustomIndex(primaryPayload.instIdAndIndex, primInstId, primCustomIdx);
+        unpackGeometryAndPrimitiveIndex(primaryPayload.geomAndPrimIndex, primGeomIdx, primPrimIdx);
+        rayStatsMarkHitChunk(primInstId, primCustomIdx, primGeomIdx);
+    }
 #if defined(DESC_SET_OCCLUDER_DEPTH)
     g_occluderDepth[regularPix] = firstHitDepthLinear;
 #endif
@@ -557,7 +687,9 @@ void main()
 #endif
     if (globalUniform.glassBlur == 0u && 
         globalUniform.reflectRefractMaxDepth > 0u &&
-        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+                                    GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+                                    GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u)
     {
         const float field = isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
@@ -570,14 +702,20 @@ void main()
         const float paneViewDepth = -mul(globalUniform.view, float4(h.hitPosition, 1.0)).z;
         framebufQ2GlassFilter[pix] = float4(rtGlassPaneNormalOct(h.normalGeom), paneViewDepth,
                                           field * (4.0 + h.roughness));
-        framebufQ2GlassReflection[regularPix] = float4(motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+        if (globalUniform.glassDenoise != 0u)
+        {
+            framebufQ2GlassReflection[regularPix] = float4(motionCurToPrev, firstHitDepthLinear, motionDepthLinearCurToPrev);
+        }
     }
     if (primaryPayload.glassFilter.z != 0.0 && (primaryPayload.glassDistance < length(h.hitPosition - cameraOrigin) ||
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u))
     {
         const float field = globalUniform.reflectRefractMaxDepth > 0u && isRegularPixOdd(regularPix) == 0 ? -1.0 : 1.0;
         framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, field * (1.0 + primaryPayload.glassFilter.x));
-        framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+        if (globalUniform.glassBlur != 0u || globalUniform.glassDenoise != 0u)
+        {
+            framebufQ2GlassReflection[regularPix] = float4(0.0, 0.0, 0.0, primaryPayload.glassFilter.w);
+        }
     }
 
 
@@ -586,16 +724,19 @@ void main()
 
 
     framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
+    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, h.cavityOcclusion);
     imageStoreScreenEmisRT(
         getRegularPixFromCheckerboardPix(pix),
         max((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
                 ? ((float3)screenEmission + h.vertexEmission)
                 : (h.albedo * screenEmission + h.vertexEmission) * throughput,
             (float3)0.0));
-    imageStoreAcidFogRT(
-        getRegularPixFromCheckerboardPix(pix),
-        max(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), (float3)0.0));
+    if ((globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u)
+    {
+        imageStoreAcidFogRT(
+            getRegularPixFromCheckerboardPix(pix),
+            max(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), (float3)0.0));
+    }
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
@@ -623,291 +764,84 @@ void main()
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,
                    firstHitDepthLinear, 0.5 * length(cameraRayDir - cameraRayDirAX), firstHitDepthLinear,
                    (float3)0.0, 0.0, q2FogAccum, h.cluster);
-}
+
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    bool needsReflRefr = false;
+    if (globalUniform.reflectRefractMaxDepth > 0u)
+    {
+        if (globalUniform.reflRefrEarlyOut == 0u)
+        {
+            needsReflRefr = true;
+        }
+        else
+        {
+            const uint primaryFlags = h.geometryInstanceFlags;
+            needsReflRefr =
+                (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                                 GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0u ||
+                (isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE);
+            if (!needsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
+            {
+                const float quantizedRoughness = floor(saturate(h.roughness) * 255.0 + 0.5) / 255.0;
+                needsReflRefr = quantizedRoughness < globalUniform.minRoughness;
+            }
+        }
+    }
+    return needsReflRefr;
+#else
+    return false;
 #endif
+}
 
-
-#if defined(RAYGEN_REFL_REFR_SHADER)
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+RAYGEN_PRIMARY_COMPUTE_ATTR
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-    if (globalUniform.reflectRefractMaxDepth == 0)
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    if (groupIndex == 0u)
     {
-        return;
+        g_primaryTileNeedsReflRefr = 0u;
     }
-
-
-    const int2 regularPix = (int2)DispatchRaysIndex().xy;
-    const int2 pix = getCheckerboardPix(regularPix);
-    const float2 inUV = getPixelUVWithJitter(regularPix);
-
-    const float3 cameraRayDir = getRayDir(inUV);
-
-    if (isSkyPix(pix))
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    const int2 regularPix = int2(dispatchThreadID.xy);
+    if (regularPix.x < int(globalUniform.renderWidth) && regularPix.y < int(globalUniform.renderHeight))
     {
-        return;
+        const bool needsReflRefr = q2ProcessPrimaryPixel(regularPix);
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+        if (needsReflRefr)
+        {
+            g_primaryTileNeedsReflRefr = 1u;
+        }
+#endif
     }
-
-
-
-    const uint3 primaryToReflRefrBuf        = framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).rgb;
-    ShHitInfo h;
-    h.albedo                                = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
-    h.hitPosition                           = framebufSurfacePosition_Sampled.Load(int3(pix, 0)).xyz;
-    h.geometryInstanceFlags                 = primaryToReflRefrBuf.r;
-    h.portalIndex                           = primaryToReflRefrBuf.b;
-    h.normalGeom                            = texelFetchNormalGeometry(pix);
-    h.normal                                = texelFetchNormal(pix);
-    h.roughness                             = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).g;
-    const float3  motionBuf                 = framebufMotion_Sampled.Load(int3(pix, 0)).rgb;
-    float2        motionCurToPrev           = motionBuf.rg;
-    float         motionDepthLinearCurToPrev = motionBuf.b;
-    float         firstHitDepthLinear        = framebufDepthWorld_Sampled.Load(int3(pix, 0)).r;
-    float3        screenEmission            = texelFetchScreenEmisRT(getRegularPixFromCheckerboardPix(pix));
-    float3        acidFog                   = texelFetchAcidFogRT(getRegularPixFromCheckerboardPix(pix));
-    float3        throughput                = framebufThroughput_Sampled.Load(int3(pix, 0)).rgb;
-    ShPayload currentPayload;
-    currentPayload.instIdAndIndex           = primaryToReflRefrBuf.g;
-
-    float4 q2FogAccum = framebufQ2FogAccum_Sampled.Load(int3(pix, 0));
-
-
-
-    RayCone rayCone;
-    rayCone.width = 0;
-    rayCone.spreadAngle = globalUniform.cameraRayConeSpreadAngle;
-
-    float fullPathLength = firstHitDepthLinear;
-    float q2LastSegmentLen = 0.0;
-    float3 prevHitPosition = h.hitPosition;
-    bool wasSplit = false;
-    bool wasPortal = false;
-    float3 virtualPos = h.hitPosition;
-    float3 rayDir = cameraRayDir;
-    uint currentRayMedia = globalUniform.cameraMediaType;
-    bool hitInfoWasOverwritten = false;
-
-
-    propagateRayCone(rayCone, firstHitDepthLinear);
-
-
-
-    for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
+#if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u && g_primaryTileNeedsReflRefr != 0u)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
-
-
-        bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
-
-
-        uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
-
-        bool isPortal = isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
-        bool toRefract = isRefractFromFlags(h.geometryInstanceFlags);
-        bool toReflect = isReflectFromFlags( h.geometryInstanceFlags ) &&
-                         h.roughness < globalUniform.minRoughness;
-
-
-        if (!toReflect && !toRefract && !isPortal)
-        {
-            break;
-        }
-
-
-        const float curIndexOfRefraction = getIndexOfRefraction(currentRayMedia);
-        const float newIndexOfRefraction = getIndexOfRefraction(newRayMedia);
-
-        const float3 normal = getNormal(
-            h.hitPosition,
-            h.normal,
-            h.normalGeom,
-            rayCone,
-            rayDir,
-            !isPortal && ( newRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_WATER ||
-                           newRayMedia == MEDIA_TYPE_ACID || currentRayMedia == MEDIA_TYPE_ACID ),
-            wasPortal );
-
-
-        bool delaySplitOnNextTime = false;
-
-        if ((h.geometryInstanceFlags & GEOM_INST_FLAG_NO_MEDIA_CHANGE) != 0)
-        {
-            throughput *= getMediaTransmittance(newRayMedia, 1.0);
-            newRayMedia = currentRayMedia;
-
-            delaySplitOnNextTime = (globalUniform.noBackfaceReflForNoMediaChange != 0) && isBackface(h.normalGeom, rayDir);
-        }
-
-
-
-        float3 rayOrigin = h.hitPosition;
-        bool doSplit = !wasSplit;
-        bool doRefraction;
-        float3 refractionDir;
-        float F;
-
-        if (delaySplitOnNextTime)
-        {
-            doSplit = false;
-            toRefract = true;
-            isPixOdd = true;
-        }
-
-        if (toRefract && calcRefractionDirection(curIndexOfRefraction, newIndexOfRefraction, rayDir, normal, refractionDir))
-        {
-            doRefraction = isPixOdd;
-            F = getFresnelSchlick(curIndexOfRefraction, newIndexOfRefraction, -rayDir, normal);
-        }
-        else
-        {
-            doRefraction = false;
-            doSplit = false;
-            F = 1.0;
-        }
-
-        if (doRefraction)
-        {
-            rayDir = refractionDir;
-            throughput *= (1 - F);
-
-            currentRayMedia = newRayMedia;
-        }
-        else if (isPortal)
-        {
-            const ShPortalInstance portal = portalInstances.g_portals[h.portalIndex];
-
-            const float3 inCenter = portal.inPosition.xyz;
-            const float3 inWorldOffset = h.hitPosition - inCenter;
-
-            float3x3 inLookAt = lookAt(getPortalNormal(normal, inWorldOffset), globalUniform.worldUpVector.xyz);
-
-            const float3 outCenter = portal.outPosition.xyz;
-            const float3x3 outLookAt = lookAt(portal.outDirection.xyz,
-                                              portal.outUp.xyz);
-
-            rayDir = mul(outLookAt, mul(transpose(inLookAt), rayDir));
-
-            const float2 localOffset = float2(dot(inWorldOffset, getColumn(inLookAt, 0)),
-                                              dot(inWorldOffset, getColumn(inLookAt, 1)));
-
-            rayOrigin = outCenter + localOffset.x * getColumn(outLookAt, 0) + localOffset.y * getColumn(outLookAt, 1);
-
-            wasPortal = true;
-        }
-        else
-        {
-            rayDir = reflect(rayDir, normal);
-            throughput *= F;
-        }
-
-        if (doSplit)
-        {
-            throughput *= 2;
-            wasSplit = true;
-        }
-
-
-        if ((h.geometryInstanceFlags & GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT) != 0)
-        {
-            throughput *= h.albedo;
-        }
-        else if ((h.geometryInstanceFlags & GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD) != 0)
-        {
-            throughput += h.albedo;
-        }
-
-
-        currentPayload = traceReflectionRefractionRay(rayOrigin, rayDir, instIndex, h.geometryInstanceFlags, doRefraction);
-        rayStatsMark(RAY_STATS_CATEGORY_REFLECTION_REFRACTION);
-
-
-        if (!doesPayloadContainHitInfo(currentPayload))
-        {
-            throughput *= getMediaTransmittance(currentRayMedia, pow(abs(dot(rayDir, globalUniform.worldUpVector.xyz)), -3));
-
-            uint4 q2SegFog1, q2SegFog2;
-            q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
-            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
-
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum);
-            return;
-        }
-
-        float rayLen;
-        float emis;
-        uint emisBlendCode;
-
-        h = getHitInfoWithRayCone_ReflectionRefraction(
-            currentPayload, rayCone,
-            rayOrigin, rayDir, cameraRayDir,
-            virtualPos,
-            rayLen,
-            motionCurToPrev, motionDepthLinearCurToPrev,
-            emis,
-            emisBlendCode,
-            0.0f
-        );
-        {
-            const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
-            float3 stainEmis;
-            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
-            h.vertexEmission += stainEmis;
-        }
-
-        uint4 q2SegFog1, q2SegFog2;
-        q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
-        q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, rayLen));
-
-        hitInfoWasOverwritten = true;
-        throughput *= getMediaTransmittance(currentRayMedia, rayLen);
-        propagateRayCone(rayCone, rayLen);
-        fullPathLength += rayLen;
-        q2LastSegmentLen = rayLen;
-        prevHitPosition = h.hitPosition;
-        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
-        acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
+        uint slot = 0u;
+        InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+        g_reflRefrActiveTiles[slot] = (groupID.x & 0x7FFFu) | ((groupID.y & 0x7FFFu) << 15u);
     }
-
-
-    if (!hitInfoWasOverwritten)
-    {
-        return;
-    }
-
-
-    framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    imageStoreScreenEmisRT(
-        getRegularPixFromCheckerboardPix(pix),
-        max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
-    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
-    imageStoreNormal(                       pix, h.normal);
-    imageStoreNormalGeometry(               pix, h.normalGeom);
-    framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
-    framebufDepthWorld[pix]                 = (float4)fullPathLength;
-    framebufQ2GodRaysThroughputDist[pix]    = float4(rayOrigin, q2LastSegmentLen);
-    framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0);
-    framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
-    framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
-    framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
-
-    const float q2HalfConeAngle = framebufQ2BounceThroughput_Sampled.Load(int3(pix, 0)).w;
-    storeQ2GBuffer(pix, h.albedo, 1.0, (float2)0.0, (float3)1.0, h.subsurface, h.metallic, h.roughness,
-                   -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
-                   (float3)0.0, 0.0, q2FogAccum, h.cluster);
+#endif
 }
 #endif
+
+
 
 
 #if defined(Q2_REFL_REFR_SHADER)
+[[vk::constant_id(1)]] const uint reflRefrEnableParticlesAndSmoke = 1u;
+[[vk::constant_id(2)]] const uint reflRefrEnableWater = 1u;
+[[vk::constant_id(3)]] const uint reflRefrEnableGlass = 1u;
+[[vk::constant_id(4)]] const uint reflRefrEnablePortals = 1u;
+
 void q2FlushParticleLayerAndPaint(const int2   cbPix,
                                   const bool   routeToParticleLayer,
                                   const float4 particleLayerAccum,
                                   const float  splitBranchAlphaWeight,
                                   const float4 surfaceOverlay)
 {
-    if (routeToParticleLayer &&
+    if (q2NeedReflRefr() && routeToParticleLayer &&
         (particleLayerAccum.a > 0.0 ||
          max(particleLayerAccum.r, max(particleLayerAccum.g, particleLayerAccum.b)) > 0.0))
     {
@@ -918,22 +852,27 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
     compositeGlassPaint(cbPix, surfaceOverlay);
 }
 
-RAYGEN_PRIMARY_ENTRY_ATTR
-void main()
+RAYGEN_PRIMARY_COMPUTE_ATTR
+void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 {
     if (globalUniform.reflectRefractMaxDepth == 0)
     {
         return;
     }
 
-    const int2 regularPix = (int2)DispatchRaysIndex().xy;
-    const int2 pix = getCheckerboardPix(regularPix);
+    const uint packedTile = g_reflRefrActiveTiles[groupID.x];
+    const uint tileX = packedTile & 0x7FFFu;
+    const uint tileY = (packedTile >> 15u) & 0x7FFFu;
+    const int2 pix = int2(int(tileX) * REFLREFR_COMPUTE_TILE_X + int(groupThreadID.x),
+                          int(tileY) * REFLREFR_COMPUTE_TILE_Y + int(groupThreadID.y));
+    const int2 regularPix = pix;
+    if (regularPix.x < 0 || regularPix.y < 0 ||
+        regularPix.x >= int(globalUniform.renderWidth) ||
+        regularPix.y >= int(globalUniform.renderHeight))
+    {
+        return;
+    }
     const float2 inUV = getPixelUVWithJitter(regularPix);
-    /* This pass owns the traced particle stand-ins' layer, and this zero is its per-frame clear:
-       it runs before every early-out, so every regular pixel the composite can read is reset,
-       and the writes of q2BlendParticleProxies below accumulate on top. A pixel that leaves the
-       loop early keeps the zero, which is the composite's identity. */
-    framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
     const float3 cameraRayDir = getRayDir(inUV);
 
     if (framebufIsSky.Load(pix).r != 0)
@@ -941,16 +880,17 @@ void main()
         return;
     }
 
-    const uint3 primaryToReflRefrBuf = framebufPrimaryToReflRefr_Sampled.Load(int3(pix, 0)).rgb;
+    const uint4 primaryToReflRefrRaw = framebufPrimaryToReflRefr.Load(pix);
+    const uint3 primaryToReflRefrBuf = primaryToReflRefrRaw.rgb;
 
 
     if (globalUniform.reflRefrEarlyOut != 0u)
     {
         const uint primaryFlags = primaryToReflRefrBuf.r;
         bool primaryNeedsReflRefr =
-            (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
-                             GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0 ||
-            (isPortalFromFlags(primaryFlags) && primaryToReflRefrBuf.b != PORTAL_INDEX_NONE);
+            ((reflRefrEnableWater != 0u) && (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0) ||
+            ((reflRefrEnableGlass != 0u) && (primaryFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0) ||
+            ((reflRefrEnablePortals != 0u) && isPortalFromFlags(primaryFlags) && primaryToReflRefrBuf.b != PORTAL_INDEX_NONE);
         if (!primaryNeedsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0)
         {
             primaryNeedsReflRefr = framebufMetallicRoughness.Load(pix).g < globalUniform.minRoughness;
@@ -961,8 +901,19 @@ void main()
         }
     }
 
+    /* This pass owns the traced particle stand-ins' layer, and this zero is its per-frame clear:
+       it runs after the sky/non-refl-refr early-outs (CmCheckerboard only reads it where abs(glass)
+       >= 4.0, which passes primaryNeedsReflRefr above), so every pixel the composite can read is
+       reset, and the writes of q2BlendParticleProxies below accumulate on top. */
+    if (q2NeedReflRefr())
+    {
+        framebufQ2ParticleLayer[getRegularPixFromCheckerboardPix(pix)] = (float4)0.0;
+    }
+
     ShHitInfo h;
-    h.albedo                            = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix)).rgb;
+    const float4 primAlbedoEnc          = framebufAlbedo.Load(getRegularPixFromCheckerboardPix(pix));
+    h.albedo                            = primAlbedoEnc.rgb;
+    h.cavityOcclusion                   = primAlbedoEnc.a;
     h.hitPosition                       = framebufSurfacePosition.Load(pix).xyz;
     h.geometryInstanceFlags             = primaryToReflRefrBuf.r;
     h.portalIndex                       = primaryToReflRefrBuf.b;
@@ -975,6 +926,8 @@ void main()
     float         motionDepthLinearCurToPrev = motionBuf.b;
     const float   firstHitDepthLinear     = framebufDepthWorld.Load(pix).r;
     float3        screenEmission          = decodeE5B9G9R9(framebufScreenEmisRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
+    uint          pathEmisBlendCode       = primaryToReflRefrRaw.a;
+    float         pathEmisBestLum         = getLuminance(screenEmission);
     float3        acidFog                 = decodeE5B9G9R9(framebufAcidFogRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
     float3        throughput              = framebufThroughput.Load(pix).rgb;
     ShPayload currentPayload;
@@ -992,7 +945,10 @@ void main()
     const float q2HalfConeAngle           = q2BounceThroughput.w;
     float4 q2Transparent                  = framebufQ2Transparent.Load(pix);
 
-    float4 q2FogAccum                     = framebufQ2FogAccum.Load(pix);
+    const uint fogMask = SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID;
+    float4 q2FogAccum = ((globalUniform.sceneFeatureParams.x & fogMask) != 0u)
+        ? framebufQ2FogAccum.Load(pix)
+        : (float4)0.0;
 
     RayCone rayCone;
     rayCone.width = 0;
@@ -1001,14 +957,18 @@ void main()
     float fullPathLength = firstHitDepthLinear;
     float q2LastSegmentLen = 0.0;
     float3 prevHitPosition = h.hitPosition;
+    float3 lastSegmentEntryThroughput = throughput;
     bool wasSplit = false;
     bool wasPortal = false;
     float3 virtualPos = h.hitPosition;
+    float3x3 virtualMotionBasis = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    float3 virtualPosOffsetCurToPrev = (float3)0.0;
+    float3 surfDeltaCurToPrev = (float3)0.0;
     float3 rayDir = cameraRayDir;
     uint currentRayMedia = globalUniform.cameraMediaType;
     bool hitInfoWasOverwritten = false;
     bool pathReachedRefraction = false;
-    const bool shaderGlassReflection = globalUniform.glassBlur != 0u &&
+    const bool shaderGlassReflection = (reflRefrEnableGlass != 0u) && globalUniform.glassBlur != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
     float3 refrHitPosition = h.hitPosition;
 
@@ -1021,31 +981,68 @@ void main()
         ((h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
     h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | movableCustomFlag;
     h.emission = 0.0;
-    const float4 panePaint = shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0);
+    const float4 panePaint = (reflRefrEnableGlass != 0u)
+        ? (shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0))
+        : (float4)0.0;
     float4 surfaceOverlay = panePaint;
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     float activeWaterDensity = 1.0;
     uint liquidBounceCount = 0u;
     const bool primaryRouteToParticleLayer =
         globalUniform.glassBlur == 0u &&
-        (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
+        (reflRefrEnableGlass != 0u) &&
+        (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
         (h.geometryInstanceFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) == 0u;
     float4 particleLayerAccum = (float4)0.0;
     float splitBranchAlphaWeight = 1.0;
 
-    for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
+    uint prevGlassMat0A = MATERIAL_NO_TEXTURE;
+    float3 prevGlassColor = paneGlassColor;
+    float3 prevGlassGeomN = h.normalGeom;
+    float prevGlassThickness = max(h.glassParams.y, 0.0);
+    bool hasPrevGlassMeta = false;
+    if ((reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
+    {
+        int visInstId, visCustomIdx, visGeomIdx, visPrimIdx;
+        float2 visBary;
+        unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                                  globalUniform.cameraPosition.xyz, cameraRayDir,
+                                  visInstId, visCustomIdx, visGeomIdx, visPrimIdx, visBary);
+        const ShGeometryInstance visInst =
+            geometryInstances[getGeometryIndex(visInstId, visCustomIdx, visGeomIdx)];
+        rayStatsMarkStaticChunkFromGeom(visInst.clusterOverride);
+        prevGlassMat0A = visInst.materials0A;
+        prevGlassColor = visInst.materialColors[1].xyz;
+        prevGlassGeomN = isBackface(h.normalGeom, rayDir) ? -h.normalGeom : h.normalGeom;
+        hasPrevGlassMeta = true;
+    }
+
+    int maxIters = globalUniform.reflectRefractMaxDepth;
+    if ((reflRefrEnableGlass != 0u) && maxIters > 0 && globalUniform.glassBlur == 0u &&
+        (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
+        ((regularPix.x + regularPix.y) & 1) != 0)
+    {
+        maxIters = max(maxIters, 8);
+    }
+
+    [loop]
+    for (int i = 0; i < maxIters; i++)
     {
         const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
-        bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
+        const bool isPixOdd = ((regularPix.x + regularPix.y) & 1) != 0;
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
-        bool isPortal = isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
+        bool isPortal = (reflRefrEnablePortals != 0u) && isPortalFromFlags(h.geometryInstanceFlags) && h.portalIndex != PORTAL_INDEX_NONE;
 
-        const bool primaryIsWater  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0;
-        const bool primaryIsSlime  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_ACID) != 0;
-        const bool primaryIsGlass  = (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
-    /* the roughness of the surface this iteration leaves, for the next cone */
-    float traversalBlur = 0.0f;
+        const bool primaryIsWater  = (reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_WATER) != 0;
+        const bool primaryIsSlime  = (reflRefrEnableWater != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_ACID) != 0;
+        const bool primaryIsGlass  = (reflRefrEnableGlass != 0u) && (h.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0;
+        float traversalBlur = 0.0f;
+        if (i >= globalUniform.reflectRefractMaxDepth &&
+            (!primaryIsGlass || globalUniform.reflectRefractMaxDepth < 2))
+        {
+            break;
+        }
         const bool primaryIsChrome = (h.geometryInstanceFlags & GEOM_INST_FLAG_REFLECT) != 0 &&
                                      h.roughness < globalUniform.minRoughness;
 
@@ -1070,14 +1067,16 @@ void main()
         const float3 loopWorldUp = safeNormalize(globalUniform.worldUpVector.xyz);
         float3 macroLiquidUp = loopWorldUp;
         bool isHorizontalLiquid = false;
+        int wInstId = 0, wCustomIdx = 0, wGeomIdx = 0, wPrimIdx = 0;
+        uint wTexId = MATERIAL_NO_TEXTURE;
+        float2 wBary = (float2)0.0;
         if ((primaryIsWater || primaryIsSlime) && !isPortal)
         {
-            int wInstId, wCustomIdx, wGeomIdx, wPrimIdx;
-            float2 wBary;
             if (i == 0)
             {
-                unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), wInstId, wCustomIdx,
-                                       wGeomIdx, wPrimIdx, wBary);
+                unpackVisibilityBufferRay(framebufVisibilityBuffer.Load(pix),
+                                          globalUniform.cameraPosition.xyz, cameraRayDir,
+                                          wInstId, wCustomIdx, wGeomIdx, wPrimIdx, wBary);
             }
             else
             {
@@ -1085,10 +1084,13 @@ void main()
                 unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, wGeomIdx, wPrimIdx);
                 wBary = currentPayload.baryCoords;
             }
-            const ShTriangle trWater = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
+            const int wGlobalIdx = getGeometryIndex(wInstId, wCustomIdx, wGeomIdx);
+            const ShGeometryInstance wInst = geometryInstances[wGlobalIdx];
+            wTexId = wInst.materials0A;
+            const float3x3 wPositions = getOnlyCurPositions(wGlobalIdx, wCustomIdx, wPrimIdx);
             const float3 rawTriN = cross(
-                getColumn(trWater.positions, 1) - getColumn(trWater.positions, 0),
-                getColumn(trWater.positions, 2) - getColumn(trWater.positions, 0));
+                getColumn(wPositions, 1) - getColumn(wPositions, 0),
+                getColumn(wPositions, 2) - getColumn(wPositions, 0));
             if (dot(rawTriN, rawTriN) > 0.0)
             {
                 trueTriN = safeNormalize(rawTriN);
@@ -1132,7 +1134,7 @@ void main()
 #endif
             if (primaryIsWater)
             {
-                wp = unpackWaterParams(trWater);
+                wp = unpackWaterParamsFromInstance(wInst);
                 if (wp.valid)
                 {
                     const float verticality = 1.0 - abs(upDotSmooth);
@@ -1178,17 +1180,8 @@ void main()
                  ((primaryIsWater || primaryIsSlime) && !useEnhancedWater && dynamicWaveFoam > 0.04));
             if (wantWaterOverlay)
             {
-                ShTriangle trOverlay = (ShTriangle)0;
-                float2 overlayBary = (float2)0.0;
-                if (useEnhancedWater)
-                {
-                    int oInstId, oCustomIdx, oGeomIdx, oPrimIdx;
-                    unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), oInstId, oCustomIdx,
-                                           oGeomIdx, oPrimIdx, overlayBary);
-                    trOverlay = getTriangle(oInstId, oCustomIdx, oGeomIdx, oPrimIdx);
-                }
                 const float4 layerOverlay = shadeWaterSurfaceLayer(
-                    h, trOverlay, overlayBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
+                    h, wInstId, wCustomIdx, wGeomIdx, wPrimIdx, wTexId, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
                     useEnhancedWater ? waterSurfaceN : normal, wpWaterfall, dynamicWaveFoam,
                     useEnhancedWater, primaryIsSlime, pix) * float4(throughput, 1.0);
                 surfaceOverlay = float4(
@@ -1202,6 +1195,8 @@ void main()
         bool doRefraction = false;
         bool skipSeamSafeLaunch = false;
         int correctMotionVector = 0;
+        float3x3 portalInLookAt = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        float3x3 portalOutLookAt = portalInLookAt;
 
         if (isPortal)
         {
@@ -1215,6 +1210,9 @@ void main()
             const float3 outCenter = portal.outPosition.xyz;
             const float3x3 outLookAt = lookAt(portal.outDirection.xyz,
                                               portal.outUp.xyz);
+
+            portalInLookAt = inLookAt;
+            portalOutLookAt = outLookAt;
 
             rayDir = mul(outLookAt, mul(transpose(inLookAt), rayDir));
 
@@ -1550,7 +1548,7 @@ void main()
                     if (dot(refr2, refr2) > 0.0)
                     {
                         rayDir = refr2;
-                        if (thickness > 0.0)
+                        if (thickness > 0.0 && abs(ior - 1.0) >= 1e-3)
                         {
                             /* the pane has depth: the ray leaves it at the virtual far
                                face, pulled back in front of whatever the pane covers --
@@ -1566,7 +1564,8 @@ void main()
                            blocks it outright) and the diffuse texture times the glass colour
                            is the tint it is filtered into. */
                         throughput *= (1.0 - F);
-                        throughput *= glassTransmissionFilter(h.albedo, paneGlassColor, h.transparency);
+                        const float3 activeGlassColor = (i == 0) ? paneGlassColor : h.glassColor;
+                        throughput *= glassTransmissionFilter(h.albedo, activeGlassColor, h.transparency);
                         correctMotionVector = 2;
                     }
                     else
@@ -1604,6 +1603,26 @@ void main()
             correctMotionVector = 1;
         }
 
+        if (correctMotionVector == 1)
+        {
+            if (i == 0)
+            {
+                surfDeltaCurToPrev = getPrimaryHitDeltaCurToPrev(pix, h.hitPosition, h.instCustomIndex, cameraRayDir);
+            }
+            if (dot(surfDeltaCurToPrev, surfDeltaCurToPrev) > 0.0)
+            {
+                const float3 planeShift = (2.0 * dot(surfDeltaCurToPrev, orientedGeomN)) * orientedGeomN;
+                virtualPosOffsetCurToPrev += mul(virtualMotionBasis, planeShift);
+            }
+            const float3 diffDir = inDir - rayDir;
+            const float3 reflectN = (dot(diffDir, diffDir) > 1e-6) ? normalize(diffDir) : orientedGeomN;
+            virtualMotionBasis = mul(virtualMotionBasis, makeHouseholderReflection(reflectN));
+        }
+        else if (isPortal)
+        {
+            virtualMotionBasis = mul(virtualMotionBasis, mul(portalInLookAt, transpose(portalOutLookAt)));
+        }
+
         if (doSplit)
         {
             wasSplit = true;
@@ -1622,8 +1641,13 @@ void main()
         }
         float launchTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
 
-        if (!isPortal && !skipSeamSafeLaunch &&
-            (primaryIsWater || primaryIsSlime || (!doRefraction && (primaryIsGlass || primaryIsChrome))))
+        if (!isPortal && !skipSeamSafeLaunch && !doRefraction && primaryIsGlass)
+        {
+            const float pullback = min(2.5e-4 * globalUniform.sceneUnitsPerHostUnit, prevSegmentLen * 0.25);
+            rayOrigin = h.hitPosition - inDir * pullback;
+        }
+        else if (!isPortal && !skipSeamSafeLaunch &&
+                 (primaryIsWater || primaryIsSlime || (!doRefraction && primaryIsChrome)))
         {
             prepareSeamSafeReflRefrLaunch(
                 h.hitPosition,
@@ -1639,7 +1663,24 @@ void main()
                 launchTMin);
         }
 
-        currentPayload = traceReflectionRefractionRayWithMask(rayOrigin, rayDir, launchMask, launchTMin);
+        float4 glassSkipFilter = (float4)0.0;
+        float3 glassSkipTint = (float3)0.0;
+        float glassSkipMaxT = 0.0;
+        if ((reflRefrEnableGlass != 0u) && wasSplit && doRefraction && primaryIsGlass && globalUniform.glassBlur == 0u && hasPrevGlassMeta)
+        {
+            const float unitScale = globalUniform.sceneUnitsPerHostUnit;
+            const float expectedBrushPath =
+                prevGlassThickness / max(abs(dot(rayDir, prevGlassGeomN)), 0.1);
+            glassSkipFilter = float4(asfloat(prevGlassMat0A), 2.0, 0.0, 0.0);
+            glassSkipTint = prevGlassColor;
+            glassSkipMaxT = (prevGlassThickness > 0.0)
+                ? (expectedBrushPath * 1.35 + 0.005 * unitScale)
+                : (0.005 * unitScale);
+        }
+
+        currentPayload = traceReflectionRefractionRayWithMaskEx(
+            rayOrigin, rayDir, launchMask, launchTMin,
+            glassSkipFilter, glassSkipTint, glassSkipMaxT);
         rayStatsMark(RAY_STATS_CATEGORY_REFLECTION_REFRACTION);
 
         const bool segHitSurface = doesPayloadContainHitInfo(currentPayload);
@@ -1649,6 +1690,7 @@ void main()
         float rayLen = 0.0;
         float emis = 0.0;
         uint emisBlendCode = 0u;
+        bool handledLightGlass = false;
 
         if (!segHitSurface)
         {
@@ -1658,33 +1700,162 @@ void main()
                 : (globalUniform.rayLength * 2.0);
             segDist = skySegDist;
         }
-        else
+        else if ((reflRefrEnableGlass != 0u) && wasSplit && doRefraction && globalUniform.glassBlur == 0u && (i + 1 < maxIters))
         {
+            int hitInstId, hitCustomIdx;
+            int hitGeomIdx, hitPrimIdx;
+            unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+            unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+
+            const uint hitFlags = getGeometryInstanceFlagsOnly(hitInstId, hitCustomIdx, hitGeomIdx);
+            if ((hitFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u &&
+                (hitFlags & (GEOM_INST_FLAG_IGNORE_REFRACT_AFTER | GEOM_INST_FLAG_PORTAL)) == 0u)
+            {
+                const int globalIdx = getGeometryIndex(hitInstId, hitCustomIdx, hitGeomIdx);
+                const ShGeometryInstance inst = geometryInstances[globalIdx];
+                rayStatsMarkStaticChunkFromGeom(inst.clusterOverride);
+                if (inst.materials1A == MATERIAL_NO_TEXTURE)
+                {
+                    const float3 hitBary = float3(
+                        1.0 - currentPayload.baryCoords.x - currentPayload.baryCoords.y,
+                        currentPayload.baryCoords.x,
+                        currentPayload.baryCoords.y);
+                    const float3x3 positions = getOnlyCurPositions(globalIdx, hitCustomIdx, hitPrimIdx);
+                    const float3 hitPos = mul(positions, hitBary);
+                    float3 rawFaceN = safeNormalize(cross(
+                        getColumn(positions, 1) - getColumn(positions, 0),
+                        getColumn(positions, 2) - getColumn(positions, 0)));
+                    if ((inst.flags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+                    {
+                        rawFaceN *= -1.0;
+                    }
+
+                    const float segLen = length(hitPos - rayOrigin);
+                    const float3 hitGeomN = (dot(rawFaceN, rayDir) > 0.0) ? -rawFaceN : rawFaceN;
+                    const float unitScale = globalUniform.sceneUnitsPerHostUnit;
+                    const bool sameGlassMat = hasPrevGlassMeta &&
+                        (inst.materials0A == prevGlassMat0A) &&
+                        all(abs(inst.materialColors[1].xyz - prevGlassColor) < (float3)0.01);
+
+                    if (sameGlassMat && dot(rawFaceN, rayDir) > 0.0 && segLen <= 0.25 * unitScale)
+                    {
+                        h.hitPosition = hitPos;
+                        h.normalGeom = rawFaceN;
+                        h.normal = rawFaceN;
+                        h.geometryInstanceFlags = inst.flags;
+                        h.instCustomIndex = uint(hitCustomIdx);
+                        h.portalIndex = PORTAL_INDEX_NONE;
+                        h.albedo = (float3)1.0;
+                        h.transparency = 1.0;
+                        h.glassColor = (float3)1.0;
+                        h.glassParams = float2(1.0, 0.0);
+                        h.vertexEmission = (float3)0.0;
+                        rayLen = segLen;
+                        segDist = segLen;
+                        virtualPos += cameraRayDir * segLen;
+                        hasPrevGlassMeta = false;
+                        handledLightGlass = true;
+                    }
+                    else if (globalUniform.reflectRefractMaxDepth >= 2)
+                    {
+                        float2 paneUv = (float2)0.0;
+                        if (inst.materials0A != MATERIAL_NO_TEXTURE || inst.materials0B != MATERIAL_NO_TEXTURE)
+                        {
+                            paneUv = getSurfaceTexCoord(inst.flags,
+                                getTriangleLayer0TexCoord(inst, hitCustomIdx, hitPrimIdx, hitBary));
+                        }
+                        const float mipLod = clamp(log2(max(rayCone.width, 1e-4) * 64.0), 0.0, 6.0);
+                        float3 paneAlbedo = inst.materialColors[0].rgb;
+                        if (inst.materials0A != MATERIAL_NO_TEXTURE)
+                        {
+                            paneAlbedo = clamp(paneAlbedo * getTextureSampleLod(inst.materials0A, paneUv, mipLod).rgb,
+                                               (float3)0.0, (float3)1.0);
+                        }
+                        else
+                        {
+                            paneAlbedo = clamp(paneAlbedo, (float3)0.0, (float3)1.0);
+                        }
+                        const float paneTrans = (inst.materials0B != MATERIAL_NO_TEXTURE)
+                            ? clamp(getTextureSampleLod(inst.materials0B, paneUv, mipLod).a, 0.0, 1.0)
+                            : 1.0;
+
+                        if (paneTrans > 0.0)
+                        {
+                            h.hitPosition = hitPos;
+                            h.normalGeom = rawFaceN;
+                            h.normal = rawFaceN;
+                            h.geometryInstanceFlags = inst.flags;
+                            h.instCustomIndex = uint(hitCustomIdx);
+                            h.portalIndex = PORTAL_INDEX_NONE;
+                            h.albedo = paneAlbedo;
+                            h.transparency = paneTrans;
+                            h.glassColor = inst.materialColors[1].xyz;
+                            h.glassParams = inst.materialColors[2].xy;
+                            h.vertexEmission = (float3)0.0;
+                            rayLen = segLen;
+                            segDist = segLen;
+                            virtualPos += cameraRayDir * segLen;
+
+                            prevGlassMat0A = inst.materials0A;
+                            prevGlassColor = inst.materialColors[1].xyz;
+                            prevGlassGeomN = hitGeomN;
+                            prevGlassThickness = max(inst.materialColors[2].y, 0.0);
+                            hasPrevGlassMeta = true;
+                            handledLightGlass = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (segHitSurface && !handledLightGlass)
+        {
+            int hitInstId, hitCustomIdx, hitGeomIdx, hitPrimIdx;
+            unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex, hitInstId, hitCustomIdx);
+            unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, hitGeomIdx, hitPrimIdx);
+            rayStatsMarkHitChunk(hitInstId, hitCustomIdx, hitGeomIdx);
+
+            float3 hitDeltaCurToPrev = (float3)0.0;
             h = getHitInfoWithRayCone_ReflectionRefraction(
                 currentPayload, rayCone,
                 rayOrigin, rayDir, cameraRayDir,
+                virtualMotionBasis,
+                virtualPosOffsetCurToPrev,
                 virtualPos,
+                hitDeltaCurToPrev,
                 rayLen,
                 motionCurToPrev, motionDepthLinearCurToPrev,
                 emis,
                 emisBlendCode,
-                traversalBlur
+                traversalBlur,
+                !(primaryIsWater || primaryIsSlime)
             );
+            surfDeltaCurToPrev = hitDeltaCurToPrev;
             {
                 const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
                 float3 stainEmis;
                 applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
                 h.vertexEmission += stainEmis;
+                float3 decalEmis;
+                applyTracedDecals(h.hitPosition, h.instCustomIndex, h.geometryInstanceFlags, stainLod * 0.5, h.albedo, decalEmis);
+                h.vertexEmission = max(h.vertexEmission, decalEmis);
             }
             segDist = rayLen;
         }
 
-        /* The particle stand-ins between the pane and the segment end: blended front-to-back
-           across CPU proxies, GPU particles, and volumetric smoke along [rayOrigin, rayOrigin + dir * segDist]. */
-        const float4 segLayer = q2TraceSegmentParticlesAndSmoke(
-            rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, pix);
-        q2FoldSegmentParticleSmokeLayer(segLayer, throughput, primaryRouteToParticleLayer,
-                                        particleLayerAccum, q2Transparent);
+        if (reflRefrEnableParticlesAndSmoke != 0u)
+        {
+            /* The particle stand-ins between the pane and the segment end: blended front-to-back
+               across CPU proxies, GPU particles, and volumetric smoke along [rayOrigin, rayOrigin + dir * segDist]. */
+            const float4 segLayer = q2TraceSegmentParticlesAndSmoke(
+                rayOrigin, rayDir, segDist, currentRayMedia, activeWaterColor, activeWaterDensity, pix);
+            const bool segRouteToParticleLayer =
+                primaryRouteToParticleLayer &&
+                currentRayMedia != MEDIA_TYPE_WATER &&
+                currentRayMedia != MEDIA_TYPE_ACID;
+            q2FoldSegmentParticleSmokeLayer(segLayer, throughput, segRouteToParticleLayer,
+                                            particleLayerAccum, q2Transparent);
+        }
 
         if (!segHitSurface)
         {
@@ -1694,7 +1865,7 @@ void main()
 
             uint4 q2SegFog1, q2SegFog2;
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
-            q2FogAccum = q2AlphaBlendPremultiplied(q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0), q2FogAccum);
+            q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, 25000.0));
 
             if (correctMotionVector == 2 && isPixOdd)
             {
@@ -1711,14 +1882,17 @@ void main()
 #endif
             }
 
-            storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, false);
+            storeSky(pix, rayDir, true, throughput, wasSplit, cameraRayDir, q2FogAccum, false, currentRayMedia);
             storeQ2GBuffer(pix, (float3)0.0, 1.0, (float2)0.0, (float3)1.0, (float4)0.0, 0.0, 1.0, -globalUniform.rayLength * 2.0, q2HalfConeAngle, globalUniform.rayLength * 2.0,
                            q2Transparent.rgb, q2Transparent.a, q2FogAccum, ~0u);
 
             /* The transport's spare RGB carries the segment's own origin to the
                god-rays reflection pass, whose sky continuation would otherwise
                march from the camera and count the primary segment twice. */
-            framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
+            if (q2NeedGodRays())
+            {
+                framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
+            }
             q2FlushParticleLayerAndPaint(
                 pix, primaryRouteToParticleLayer, particleLayerAccum, splitBranchAlphaWeight, surfaceOverlay);
             return;
@@ -1726,7 +1900,7 @@ void main()
 
         uint4 q2SegFog1, q2SegFog2;
         q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
-        q2FogAccum = q2AlphaBlendPremultiplied(q2SegmentFog(q2SegFog1, q2SegFog2, rayLen), q2FogAccum);
+        q2FogAccum = q2AlphaBlendPremultiplied(q2FogAccum, q2SegmentFog(q2SegFog1, q2SegFog2, rayLen));
 
         hitInfoWasOverwritten = true;
         if (correctMotionVector == 2 && isPixOdd)
@@ -1734,6 +1908,7 @@ void main()
             pathReachedRefraction = true;
             refrHitPosition = h.hitPosition;
         }
+        lastSegmentEntryThroughput = throughput;
         if (currentRayMedia == MEDIA_TYPE_WATER)
         {
             const float3 ext = -log(max(activeWaterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
@@ -1747,8 +1922,19 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
+        const float3 segEmission = (h.albedo * emis + h.vertexEmission) * throughput;
+        screenEmission += segEmission;
+        const float segEmisLum = getLuminance(segEmission);
+        if (emisBlendCode != 0u && (pathEmisBlendCode == 0u || segEmisLum >= pathEmisBestLum))
+        {
+            pathEmisBlendCode = emisBlendCode;
+            pathEmisBestLum = max(pathEmisBestLum, segEmisLum);
+        }
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
+        if ((h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID | GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_REFLECT | GEOM_INST_FLAG_PORTAL)) == 0u)
+        {
+            break;
+        }
     }
 
 
@@ -1760,11 +1946,14 @@ void main()
     }
 
     framebufIsSky[pix]                      = (uint4)0;
-    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
+    framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, h.cavityOcclusion);
     imageStoreScreenEmisRT(
         getRegularPixFromCheckerboardPix(pix),
         max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
-    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
+    if ((globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u)
+    {
+        imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
+    }
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
@@ -1790,11 +1979,16 @@ void main()
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(currentPayload);
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufThroughput[pix]                 = float4(throughput, wasSplit ? 1.0 : -1.0);
+    framebufPrimaryToReflRefr[pix]          = uint4(primaryToReflRefrBuf, pathEmisBlendCode);
+    framebufThroughput[pix]                 = float4(throughput, (wasSplit ? 1.0 : -1.0) * (1.0 + float(currentRayMedia)));
 
     storeQ2GBuffer(pix, h.albedo, h.transparency, h.glassParams, h.glassColor, h.subsurface, h.metallic, h.roughness,
                    -fullPathLength, q2HalfConeAngle, q2LastSegmentLen,
                    q2Transparent.rgb, q2Transparent.a, q2FogAccum, h.cluster);
+    if (q2NeedGodRays())
+    {
+        framebufQ2GodRaysThroughputDist[pix] = float4(lastSegmentEntryThroughput, q2LastSegmentLen);
+    }
 }
 #endif
 

@@ -22,7 +22,7 @@
 #include <mutex>
 #include <vector>
 
-#include "AutoBuffer.h"
+#include "Buffer.h"
 #include "Common.h"
 #include "Containers.h"
 #include "FlatUidTable.h"
@@ -189,8 +189,9 @@ private:
     uint32_t staticGeomCount;
     uint32_t dynamicGeomCount;
 
-    std::shared_ptr<AutoBuffer> buffer;
-    std::shared_ptr<AutoBuffer> matchPrev;
+    Buffer geomStaging[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceSize geomBufferByteSize = 0;
+    VkDeviceSize matchPrevByteSize = 0;
     std::unique_ptr<int32_t[]> matchPrevShadow;
     mutable std::mutex staticMaterialMutex;
     MatchPrevCopyInfo matchPrevCopyInfo;

@@ -48,10 +48,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // neither side may declare these four buffers as read only
     setStaticVerticesNormals(0u, float3(0.0, 0.0, 1.0));
     setDynamicVerticesNormals(0u, float3(0.0, 0.0, 1.0));
+    clearStaticVertexNormalAccum(0u);
+    accumStaticVertexNormal(0u, int3(1, 0, 0));
+    v += float(readStaticVertexNormalAccum(0u).x);
 
-    g_staticVertices[0].normal = float4(0.0, 0.0, 0.0, 0.0);
-    g_dynamicVertices[0].normal = float4(0.0, 0.0, 0.0, 0.0);
-    g_dynamicVertices_Prev[0].normal = float4(0.0, 0.0, 0.0, 0.0);
+    g_staticVertices[0].packedNormal = 0u;
+    g_dynamicVertices[0].packedNormal = 0u;
+    g_dynamicVertices_Prev[0].packedNormal = 0u;
     prevDynamicIndices[0] = 0u;
 
     v += getDynamicVerticesNormals(0u).x + getPrevDynamicVerticesPositions(0u).y;

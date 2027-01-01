@@ -143,4 +143,64 @@ inline void UnpackSubdOctNormalU32(uint32_t packed, float out[3])
     }
 }
 
+inline uint16_t PackSubdOctNormalU16(const float n[3])
+{
+    float nx = n[0];
+    float ny = n[1];
+    float nz = n[2];
+    const float l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
+    if (!(l1 > 1e-12f) || !std::isfinite(l1))
+    {
+        nx = 0.0f;
+        ny = 0.0f;
+        nz = 1.0f;
+    }
+    else
+    {
+        nx /= l1;
+        ny /= l1;
+        nz /= l1;
+    }
+    if (nz < 0.0f)
+    {
+        const float ox = (1.0f - std::fabs(ny)) * (nx >= 0.0f ? 1.0f : -1.0f);
+        const float oy = (1.0f - std::fabs(nx)) * (ny >= 0.0f ? 1.0f : -1.0f);
+        nx = ox;
+        ny = oy;
+    }
+    const int32_t qx = static_cast<int32_t>(std::lround(std::clamp(nx, -1.0f, 1.0f) * 127.0f));
+    const int32_t qy = static_cast<int32_t>(std::lround(std::clamp(ny, -1.0f, 1.0f) * 127.0f));
+    return static_cast<uint16_t>((static_cast<uint32_t>(qx) & 0xFFu) |
+                                 ((static_cast<uint32_t>(qy) & 0xFFu) << 8u));
+}
+
+inline void UnpackSubdOctNormalU16(uint16_t packed, float out[3])
+{
+    const int8_t qx = static_cast<int8_t>(packed & 0xFFu);
+    const int8_t qy = static_cast<int8_t>((packed >> 8u) & 0xFFu);
+    float x = std::max(-1.0f, static_cast<float>(qx) / 127.0f);
+    float y = std::max(-1.0f, static_cast<float>(qy) / 127.0f);
+    const float z = 1.0f - std::fabs(x) - std::fabs(y);
+    if (z < 0.0f)
+    {
+        const float ox = (1.0f - std::fabs(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+        const float oy = (1.0f - std::fabs(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+        x = ox;
+        y = oy;
+    }
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (len > 1e-12f)
+    {
+        out[0] = x / len;
+        out[1] = y / len;
+        out[2] = z / len;
+    }
+    else
+    {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = 1.0f;
+    }
+}
+
 } // namespace qray

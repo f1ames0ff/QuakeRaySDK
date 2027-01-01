@@ -93,6 +93,8 @@ void TestProfileMasksAndCounts()
     Check(C::RasterOverlay == LightSetAccess::ReadOnly, "RasterOverlay is ReadOnly");
     Check(C::VolumetricSmoke == LightSetAccess::ReadOnly, "VolumetricSmoke is ReadOnly");
     Check(C::GpuParticles == LightSetAccess::ReadOnly, "GpuParticles is ReadOnly");
+    Check(C::WaterCaustics == LightSetAccess::ReadOnly, "WaterCaustics is ReadOnly");
+    Check(C::WaterMurk == LightSetAccess::ReadOnly, "WaterMurk is ReadOnly");
     Check(C::DirectTrace == LightSetAccess::DirectRestir, "DirectTrace is DirectRestir");
     Check(C::IndirectTrace == LightSetAccess::IndirectWrc, "IndirectTrace is IndirectWrc");
     Check(C::FinalGather == LightSetAccess::FinalGatherClaim, "FinalGather is FinalGatherClaim");
@@ -221,7 +223,7 @@ void TestReflectionParity(const std::string &reflectionDir)
     {
         { "CmGiUpscaleTemporal.comp.txt",      2u, C::GiUpscale },
         { "CmIndirectSpecularSsrRt.comp.txt",  6u, C::IndirectSpecular },
-        { "RtQ2ReflectRefract.rgen.txt",       6u, C::ReflRefr },
+        { "CmReflRefr.comp.txt",               6u, C::ReflRefr },
         { "RsGpuFluidResolve.frag.txt",        2u, C::GpuParticles },
         { "RsGpuParticle.frag.txt",            5u, C::GpuParticles },
         { "RsGpuParticle.vert.txt",            5u, C::GpuParticles },
@@ -231,16 +233,20 @@ void TestReflectionParity(const std::string &reflectionDir)
         { "RsParticle.frag.txt",               6u, C::RasterOverlay },
         { "RsParticlePoints.vert.txt",         6u, C::RasterOverlay },
         { "CmSmokeLight.comp.txt",             3u, C::VolumetricSmoke },
-        { "RtRaygenDirect.rgen.txt",           6u, C::DirectTrace },
-        { "RtRaygenDirectInitial.rgen.txt",    6u, C::DirectTrace },
-        { "RtQ2Indirect.rgen.txt",             6u, C::IndirectTrace },
+        { "CmDirect.comp.txt",                 6u, C::DirectTrace },
+        { "CmDirectInitial.comp.txt",          6u, C::DirectTrace },
+        { "CmQ2Indirect.comp.txt",             6u, C::IndirectTrace },
         { "CmFinalGather.comp.txt",            6u, C::FinalGather },
         { "CmWrcWarmupShade.comp.txt",         6u, C::WrcWarmupShade },
         { "CmLightShaftVolume.comp.txt",       5u, C::LightShaftVolume },
+        { "CmLightShaftVolumeSubmerged.comp.txt", 5u, C::LightShaftVolume },
+        { "CmTransparencyFroxels.comp.txt",    5u, C::LightShaftVolume },
         { "CmLightVolumeTrace.comp.txt",       6u, C::LightVolume },
         { "CmPrepareWrcIndirect.comp.txt",     6u, C::LightVolume },
         { "CmLightVolumeShade.comp.txt",       6u, C::LightVolume },
         { "CmLightVolumeIntegrate.comp.txt",   6u, C::LightVolume },
+        { "CmWaterCaustics.comp.txt",          5u, C::WaterCaustics },
+        { "CmWaterMurk.comp.txt",              4u, C::WaterMurk },
     };
 
     for (const ShaderProfileExpectation &spec : kSpecs)

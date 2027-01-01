@@ -2239,11 +2239,25 @@ void CheckLowQualitySoftnessAndLowAltThick(nvrhi::IDevice *device,
         maxDriftFaces = std::max(maxDriftFaces, clouds.GetLastUpdatedFaceCount());
     }
 
+    renderAtQuality(1, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.0f);
+    uint32_t maxLowFpsDriftFaces = 0u;
+    for (uint32_t f = 1u; f <= 5u; ++f)
+    {
+        const bool updated = renderAtQuality(f % 2u, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.04f * float(f));
+        Require(updated, "animated 25 FPS ultra clouds must update");
+        maxLowFpsDriftFaces = std::max(maxLowFpsDriftFaces, clouds.GetLastUpdatedFaceCount());
+    }
+    const bool jumpUpdated = renderAtQuality(0, 3u, 3500.0f, 2250.0f, 0.55f, 5.0f, 0.04f * 5.0f + 2.0f);
+    Require(jumpUpdated, "large cloud time jump must update");
+    const uint32_t jumpFaces = clouds.GetLastUpdatedFaceCount();
+
     std::cout << "Low/medium/low-alt/ultra check: lowRipple=" << lowRipple
               << ", medRipple=" << medRipple
               << ", lowAltCov=" << lowAltMetrics.coveredFraction
               << " (coh=" << lowAltMetrics.coherence << ")"
-              << ", ultraMaxDriftFaces=" << maxDriftFaces << '\n';
+              << ", ultraMaxDriftFaces=" << maxDriftFaces
+              << ", ultraLowFpsMaxDriftFaces=" << maxLowFpsDriftFaces
+              << ", jumpFaces=" << jumpFaces << '\n';
 
     Require(lowRipple < 0.020, "low quality cloud sky shows slicing/dithering ripple: " + std::to_string(lowRipple));
     Require(medRipple < 0.015, "medium quality cloud sky shows slicing/dithering ripple: " + std::to_string(medRipple));
@@ -2253,6 +2267,10 @@ void CheckLowQualitySoftnessAndLowAltThick(nvrhi::IDevice *device,
             "low-altitude thick cloud layer stretched into fragmented streaks: " + std::to_string(lowAltMetrics.coherence));
     Require(maxDriftFaces >= 1u && maxDriftFaces <= 2u,
             "ultra quality rebuilt all faces every animated frame instead of staggering: " + std::to_string(maxDriftFaces));
+    Require(maxLowFpsDriftFaces >= 1u && maxLowFpsDriftFaces <= 2u,
+            "25 FPS ultra quality rebuilt all faces instead of staggering: " + std::to_string(maxLowFpsDriftFaces));
+    Require(jumpFaces == 5u,
+            "large cloud time jump must rebuild all 5 sky faces: " + std::to_string(jumpFaces));
 }
 
 struct TodCloudStats
@@ -3016,6 +3034,10 @@ std::array<float, 4> RenderAndProbeCloudShadowCase(nvrhi::IDevice *device,
     Require(placement[0] > 0.5f, "active celestial caster must enable cloud shadow placement");
     Require(clouds.ResolveShadowPlacement(cfg.layer, cfg.shadow, cfg.quality)[0] > 0.5f,
             "ResolveShadowPlacement must enable active celestial caster");
+    qray::RhiCloudsPass::ShadowParams disabledShadow = cfg.shadow;
+    disabledShadow.cloudMarch[2] = -1.0f;
+    Require(qray::RhiCloudsPass::MakeShadowPlacement(cfg.layer, disabledShadow)[0] < 0.5f,
+            "disabled celestial caster must turn off cloud shadow placement");
     const auto uniform = BuildCloudShadowProbeUniform(cfg.layer, placement, cfg.customDir, cfg.camPos);
     const auto probe = Probe(device, frames, clouds, sky, uniform, probePath, false);
     return { probe[36], probe[37], probe[38], probe[39] };
@@ -3455,6 +3477,78 @@ void RunAaaAndCosmicSkyProbes(nvrhi::IDevice *device,
     CheckCloudsOccludeCosmicAndStars(device, frames, clouds, sky, probePath, captureDir);
 }
 
+static void CreateAndVerifyLazyCloudAndSkyPasses(nvrhi::IDevice *device,
+                                                 qray::rhi::RhiFrameContext &frames,
+                                                 const std::string &shaders,
+                                                 qray::RhiCloudsPass &clouds,
+                                                 qray::RhiProceduralSkyPass &sky)
+{
+    auto print = [](const char *s) { std::cerr << s << '\n'; };
+    Require(clouds.Create(device, &frames, shaders.c_str(), print), "create cloud passes");
+    Require(!clouds.AreResourcesAllocated() && clouds.GetLayerTexture() == nullptr &&
+                clouds.GetShadowTexture() == nullptr && clouds.GetNoiseBakeCount() == 0u,
+            "clouds pass must allocate lazily");
+    Require(clouds.EnsureResourcesAllocated(2u), "allocate cloud resources");
+    Require(sky.Create(device, &frames, shaders.c_str(), clouds.GetLayerTexture(), clouds.GetLayerSampler(), print),
+            "create sky pass");
+    Require(!sky.AreGpuResourcesAllocated() && sky.GetCubemapTexture() == nullptr &&
+                sky.GetEnvironmentTexture() == nullptr,
+            "procedural sky pass must allocate cubemaps lazily");
+    Require(sky.SetCloudNoise(clouds.GetShapeNoiseTexture(), clouds.GetDetailNoiseTexture(),
+                              clouds.GetNoiseSampler(), clouds.GetWeatherTexture()),
+            "bind 3D cloud noise and weather map");
+}
+
+static void CheckSunDiscContrastAndEnergy(nvrhi::IDevice *device,
+                                          qray::rhi::RhiFrameContext &frames,
+                                          qray::RhiProceduralSkyPass &sky,
+                                          const qray::RhiProceduralSkyPass::Params &baseParams)
+{
+    auto discParams = baseParams;
+    discParams.skyTint[0] = discParams.skyTint[1] = discParams.skyTint[2] = 0;
+    discParams.cloudParams[3] = 0;
+    discParams.sunDirection[0] = discParams.sunDirection[1] = 0;
+    discParams.sunDirection[2] = discParams.sunDirection[3] = 1;
+    discParams.skyParams[0] = discParams.skyParams[2] = 1;
+    std::array<double, 4> discEnergies{};
+    const float discSizes[] = {0, 0.5f, 1, 2};
+    for (uint32_t sizeIndex = 0; sizeIndex < std::size(discSizes); ++sizeIndex)
+    {
+        discParams.skyParams[3] = 0.025f * discSizes[sizeIndex];
+        const uint32_t slot = sizeIndex % 2;
+        frames.BeginSlot(slot);
+        sky.Render(frames.GetCommandList(slot), slot, discParams);
+        frames.EndSlot(slot);
+        const auto discPixels = ReadCube(device, sky.GetCubemapTexture(), 0, 128);
+        if (sizeIndex == 2)
+        {
+            auto discAt = [&](uint32_t x, uint32_t y)
+            {
+                return discPixels[(size_t(4) * 128 * 128 + size_t(y) * 128 + x) * 4];
+            };
+            Require(discAt(74, 64) > 0.95f, "sun disc fades across its body instead of at the rim");
+            Require(discAt(76, 64) > 0.05f && discAt(76, 64) < 0.95f,
+                    "sun-disc rim lost its antialiasing transition");
+            Require(discAt(80, 64) == 0.0f, "sun disc leaks beyond its angular outline");
+            std::cout << "Sun-disc contrast: interior=" << discAt(74, 64)
+                      << ", rim=" << discAt(76, 64) << ", outside=" << discAt(80, 64) << '\n';
+        }
+        for (size_t i = 0; i < discPixels.size(); i += 4)
+        {
+            Require(std::isfinite(discPixels[i]), "sun-disc size produced non-finite light");
+            discEnergies[sizeIndex] += discPixels[i];
+            if (sizeIndex == 0)
+                Require(discPixels[i] == 0 && discPixels[i + 3] == 1,
+                        "zero sun-disc size retains the disc or its stationary motion region");
+        }
+    }
+    Require(discEnergies[2] > 10 && std::abs(discEnergies[1] / discEnergies[2] - 0.25) < 0.02 &&
+            std::abs(discEnergies[3] / discEnergies[2] - 4.0) < 0.08,
+            "sun-disc area does not scale with its configured diameter");
+    std::cout << "Sun-disc energy at size 0/0.5/1/2: " << discEnergies[0] << '/' << discEnergies[1]
+              << '/' << discEnergies[2] << '/' << discEnergies[3] << '\n';
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -3466,16 +3560,11 @@ int main(int argc, char **argv)
             auto device = gpu.context.GetDevice();
             qray::rhi::RhiFrameContext frames;
             Require(frames.Create(device, 2), "create frame context");
-            auto print = [](const char *s) { std::cerr << s << '\n'; };
             const std::string shaders = std::filesystem::absolute(argv[1]).string() + "/";
             const std::string probes = std::filesystem::absolute(argv[2]).string() + "/";
             qray::RhiCloudsPass clouds;
-            Require(clouds.Create(device, &frames, shaders.c_str(), print), "create cloud passes");
             qray::RhiProceduralSkyPass sky;
-            Require(sky.Create(device, &frames, shaders.c_str(), clouds.GetLayerTexture(), clouds.GetLayerSampler(), print), "create sky pass");
-            Require(sky.SetCloudNoise(clouds.GetShapeNoiseTexture(), clouds.GetDetailNoiseTexture(),
-                                      clouds.GetNoiseSampler(), clouds.GetWeatherTexture()),
-                    "bind 3D cloud noise and weather map");
+            CreateAndVerifyLazyCloudAndSkyPasses(device, frames, shaders, clouds, sky);
             auto captureSky = [&](const std::string &name)
             {
                 if (cliOpts.captureDir.empty()) return;
@@ -3709,49 +3798,7 @@ int main(int argc, char **argv)
             }
             std::cout << "Sun motion remains anchored under cloud occlusion at wind speeds 2 and 4\n";
 
-            auto discParams = p;
-            discParams.skyTint[0] = discParams.skyTint[1] = discParams.skyTint[2] = 0;
-            discParams.cloudParams[3] = 0;
-            discParams.sunDirection[0] = discParams.sunDirection[1] = 0;
-            discParams.sunDirection[2] = discParams.sunDirection[3] = 1;
-            discParams.skyParams[0] = discParams.skyParams[2] = 1;
-            std::array<double, 4> discEnergies{};
-            const float discSizes[] = {0, 0.5f, 1, 2};
-            for (uint32_t sizeIndex = 0; sizeIndex < std::size(discSizes); ++sizeIndex)
-            {
-                discParams.skyParams[3] = 0.025f * discSizes[sizeIndex];
-                const uint32_t slot = sizeIndex % 2;
-                frames.BeginSlot(slot);
-                sky.Render(frames.GetCommandList(slot), slot, discParams);
-                frames.EndSlot(slot);
-                const auto discPixels = ReadCube(device, sky.GetCubemapTexture(), 0, 128);
-                if (sizeIndex == 2)
-                {
-                    auto discAt = [&](uint32_t x, uint32_t y)
-                    {
-                        return discPixels[(size_t(4) * 128 * 128 + size_t(y) * 128 + x) * 4];
-                    };
-                    Require(discAt(74, 64) > 0.95f, "sun disc fades across its body instead of at the rim");
-                    Require(discAt(76, 64) > 0.05f && discAt(76, 64) < 0.95f,
-                            "sun-disc rim lost its antialiasing transition");
-                    Require(discAt(80, 64) == 0.0f, "sun disc leaks beyond its angular outline");
-                    std::cout << "Sun-disc contrast: interior=" << discAt(74, 64)
-                              << ", rim=" << discAt(76, 64) << ", outside=" << discAt(80, 64) << '\n';
-                }
-                for (size_t i = 0; i < discPixels.size(); i += 4)
-                {
-                    Require(std::isfinite(discPixels[i]), "sun-disc size produced non-finite light");
-                    discEnergies[sizeIndex] += discPixels[i];
-                    if (sizeIndex == 0)
-                        Require(discPixels[i] == 0 && discPixels[i + 3] == 1,
-                                "zero sun-disc size retains the disc or its stationary motion region");
-                }
-            }
-            Require(discEnergies[2] > 10 && std::abs(discEnergies[1] / discEnergies[2] - 0.25) < 0.02 &&
-                    std::abs(discEnergies[3] / discEnergies[2] - 4.0) < 0.08,
-                    "sun-disc area does not scale with its configured diameter");
-            std::cout << "Sun-disc energy at size 0/0.5/1/2: " << discEnergies[0] << '/' << discEnergies[1]
-                      << '/' << discEnergies[2] << '/' << discEnergies[3] << '\n';
+            CheckSunDiscContrastAndEnergy(device, frames, sky, p);
 
             p.cloudParams[0] = layer.cloudParams[0] = shadow.cloudLayer[1] = 0.4f;
             p.cloudParams[2] = layer.cloudParams[2] = shadow.cloudMarch[1] = 0;

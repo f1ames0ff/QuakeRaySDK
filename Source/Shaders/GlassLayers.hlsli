@@ -20,7 +20,7 @@
 
 bool glassLayerMatches(int2 pix, bool reflection)
 {
-    const float field = framebufQ2GlassFilter_Sampled.Load(int3(getCheckerboardPix(pix), 0)).a;
+    const float field = framebufQ2GlassFilter_Sampled.Load(int3(pix, 0)).a;
     return reflection ? field <= -1.0 : field >= 1.0;
 }
 

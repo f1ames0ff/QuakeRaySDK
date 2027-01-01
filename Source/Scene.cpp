@@ -21,28 +21,67 @@
 #include "QrException.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
 
 using namespace qray;
 
+namespace
+{
+    void AtomicMinFloat(std::atomic<uint32_t> &target, float value) noexcept
+    {
+        if (!std::isfinite(value))
+        {
+            return;
+        }
+        uint32_t curBits = target.load(std::memory_order_relaxed);
+        while (value < std::bit_cast<float>(curBits))
+        {
+            const uint32_t desiredBits = std::bit_cast<uint32_t>(value);
+            if (target.compare_exchange_weak(
+                    curBits, desiredBits, std::memory_order_release, std::memory_order_relaxed))
+            {
+                return;
+            }
+        }
+    }
+
+    void AtomicMaxFloat(std::atomic<uint32_t> &target, float value) noexcept
+    {
+        if (!std::isfinite(value))
+        {
+            return;
+        }
+        uint32_t curBits = target.load(std::memory_order_relaxed);
+        while (value > std::bit_cast<float>(curBits))
+        {
+            const uint32_t desiredBits = std::bit_cast<uint32_t>(value);
+            if (target.compare_exchange_weak(
+                    curBits, desiredBits, std::memory_order_release, std::memory_order_relaxed))
+            {
+                return;
+            }
+        }
+    }
+}
+
 qray::Scene::Scene(
     VkDevice _device,
     std::shared_ptr<PhysicalDevice> _physDevice,
     std::shared_ptr<MemoryAllocator> &_allocator,
     std::shared_ptr<CommandBufferManager> &_cmdManager,
-    std::shared_ptr<TextureManager> &_textureManager,
-    const std::shared_ptr<const GlobalUniform> &_uniform,
-    const std::shared_ptr<const ShaderManager> &_shaderManager)
+    std::shared_ptr<TextureManager> &_textureManager)
 :
     isRecordingStatic(false),
     submittedStaticInCurrentFrame(false),
-    aabbInitialized(false)
+    staticAabbInitialized(false)
 {
     const float maxF = std::numeric_limits<float>::max();
-    aabbMin[0] = aabbMin[1] = aabbMin[2] = maxF;
-    aabbMax[0] = aabbMax[1] = aabbMax[2] = -maxF;
+    staticAabbMin[0] = staticAabbMin[1] = staticAabbMin[2] = maxF;
+    staticAabbMax[0] = staticAabbMax[1] = staticAabbMax[2] = -maxF;
+    ResetDynamicAabb();
 
     VertexCollectorFilterTypeFlags_Init();
 
@@ -50,8 +89,6 @@ qray::Scene::Scene(
     geomInfoMgr = std::make_shared<GeomInfoManager>(_device, _allocator);
 
     asManager = std::make_shared<ASManager>(_device, _physDevice, _allocator, _cmdManager, _textureManager, geomInfoMgr);
-
-    vertPreproc = std::make_shared<VertexPreprocessing>(_device, _uniform, asManager, _shaderManager);
 }
 
 qray::Scene::~Scene()
@@ -61,19 +98,12 @@ qray::Scene::~Scene()
 void qray::Scene::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex)
 {
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
+    ResetDynamicAabb();
 
     geomInfoMgr->PrepareForFrame(frameIndex);
     lightManager->PrepareForFrame(cmd, frameIndex);
 
     asManager->BeginDynamicGeometry(cmd, frameIndex);
-}
-
-void qray::Scene::PreprocessVertices(VkCommandBuffer cmd, uint32_t frameIndex,
-                                     const std::shared_ptr<GlobalUniform> &uniform,
-                                     const ShVertPreprocessing &push)
-{
-    vertPreproc->Preprocess(cmd, frameIndex, GetVertexPreprocessingMode(), uniform, asManager, push);
-    submittedStaticInCurrentFrame = false;
 }
 
 uint32_t qray::Scene::GetVertexPreprocessingMode() const
@@ -106,39 +136,108 @@ bool qray::Scene::Upload(uint32_t frameIndex, const QrGeometryUploadInfo &upload
     return UploadWithBounds(frameIndex, uploadInfo, localInit, localMin, localMax);
 }
 
-void qray::Scene::MergeWorldBounds(const float localMin[3], const float localMax[3]) noexcept
+static void MergeBoundsInto(bool &initialized, float dstMin[3], float dstMax[3],
+                            const float localMin[3], const float localMax[3]) noexcept
 {
-    if (!aabbInitialized)
+    if (!initialized)
     {
-        aabbInitialized = true;
-        std::copy(localMin, localMin + 3, aabbMin);
-        std::copy(localMax, localMax + 3, aabbMax);
+        initialized = true;
+        std::copy(localMin, localMin + 3, dstMin);
+        std::copy(localMax, localMax + 3, dstMax);
     }
     else
     {
         for (int axis = 0; axis < 3; ++axis)
         {
-            aabbMin[axis] = std::min(aabbMin[axis], localMin[axis]);
-            aabbMax[axis] = std::max(aabbMax[axis], localMax[axis]);
+            dstMin[axis] = std::min(dstMin[axis], localMin[axis]);
+            dstMax[axis] = std::max(dstMax[axis], localMax[axis]);
         }
     }
+}
+
+void qray::Scene::MergeStaticBounds(const float localMin[3], const float localMax[3]) noexcept
+{
+    std::lock_guard<std::mutex> lock(aabbMutex);
+    MergeBoundsInto(staticAabbInitialized, staticAabbMin, staticAabbMax, localMin, localMax);
+}
+
+void qray::Scene::ResetDynamicAabb() noexcept
+{
+    const uint32_t posInfBits = std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity());
+    const uint32_t negInfBits = std::bit_cast<uint32_t>(-std::numeric_limits<float>::infinity());
+    dynamicAabbInitialized.store(false, std::memory_order_release);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        dynamicAabbMin[axis].store(posInfBits, std::memory_order_relaxed);
+        dynamicAabbMax[axis].store(negInfBits, std::memory_order_relaxed);
+    }
+}
+
+bool qray::Scene::TryLoadDynamicAabb(float outMin[3], float outMax[3]) const noexcept
+{
+    if (!dynamicAabbInitialized.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        outMin[axis] = std::bit_cast<float>(dynamicAabbMin[axis].load(std::memory_order_acquire));
+        outMax[axis] = std::bit_cast<float>(dynamicAabbMax[axis].load(std::memory_order_acquire));
+        if (!std::isfinite(outMin[axis]) || !std::isfinite(outMax[axis]) || outMin[axis] > outMax[axis])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void qray::Scene::MergeDynamicBounds(const float localMin[3], const float localMax[3]) noexcept
+{
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(localMin[axis]) || !std::isfinite(localMax[axis]) || localMin[axis] > localMax[axis])
+        {
+            return;
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        AtomicMinFloat(dynamicAabbMin[axis], localMin[axis]);
+        AtomicMaxFloat(dynamicAabbMax[axis], localMax[axis]);
+    }
+    dynamicAabbInitialized.store(true, std::memory_order_release);
 }
 
 void qray::Scene::MergeInstancedBounds(
     const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept
 {
+    float worldMin[3] = {
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+    };
+    float worldMax[3] = {
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max(),
+    };
+    const auto &m = transform.matrix;
     for (uint32_t corner = 0; corner < 8; corner++)
     {
         const float lx = (corner & 1u) ? localMax[0] : localMin[0];
         const float ly = (corner & 2u) ? localMax[1] : localMin[1];
         const float lz = (corner & 4u) ? localMax[2] : localMin[2];
-        const auto &m = transform.matrix;
         const float wx = m[0][0] * lx + m[0][1] * ly + m[0][2] * lz + m[0][3];
         const float wy = m[1][0] * lx + m[1][1] * ly + m[1][2] * lz + m[1][3];
         const float wz = m[2][0] * lx + m[2][1] * ly + m[2][2] * lz + m[2][3];
-        const float pt[3] = { wx, wy, wz };
-        MergeWorldBounds(pt, pt);
+        worldMin[0] = std::min(worldMin[0], wx);
+        worldMin[1] = std::min(worldMin[1], wy);
+        worldMin[2] = std::min(worldMin[2], wz);
+        worldMax[0] = std::max(worldMax[0], wx);
+        worldMax[1] = std::max(worldMax[1], wy);
+        worldMax[2] = std::max(worldMax[2], wz);
     }
+    MergeDynamicBounds(worldMin, worldMax);
 }
 
 bool qray::Scene::TryReserveInstancedUpload(
@@ -213,7 +312,8 @@ bool qray::Scene::TryReserveDynamicUpload(
     uint32_t frameIndex,
     const QrGeometryUploadInfo &uploadInfo,
     const DynamicUploadBounds &bounds,
-    DynamicGeometryReservation &outReservation)
+    DynamicGeometryReservation &outReservation,
+    bool isGpuSubd)
 {
     if (isRecordingStatic)
     {
@@ -225,16 +325,25 @@ bool qray::Scene::TryReserveDynamicUpload(
         return false;
     }
 
-    if (bounds.localInit)
-    {
-        MergeWorldBounds(bounds.localMin, bounds.localMax);
-    }
-
     const rhi::DynamicDirtyLocalBounds *pDirty =
         bounds.localDirtyBounds.valid ? &bounds.localDirtyBounds : nullptr;
-    if (!asManager->TryReserveDynamicGeometry(frameIndex, uploadInfo, pDirty, outReservation))
+    VertexCollector::GeometryBounds worldBounds = {};
+    if (bounds.localInit)
+    {
+        std::memcpy(worldBounds.aabbMin, bounds.localMin, sizeof(worldBounds.aabbMin));
+        std::memcpy(worldBounds.aabbMax, bounds.localMax, sizeof(worldBounds.aabbMax));
+        worldBounds.valid = true;
+    }
+    if (!asManager->TryReserveDynamicGeometry(
+            frameIndex, uploadInfo, pDirty, outReservation,
+            bounds.localInit ? &worldBounds : nullptr, isGpuSubd))
     {
         return false;
+    }
+
+    if (bounds.localInit)
+    {
+        MergeDynamicBounds(bounds.localMin, bounds.localMax);
     }
 
     bool insertedNew = false;
@@ -316,7 +425,7 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
 
         if (localInit)
         {
-            MergeWorldBounds(localMin, localMax);
+            MergeDynamicBounds(localMin, localMax);
         }
 
         const uint32_t simpleIndex = asManager->AddDynamicGeometry(frameIndex, uploadInfo, waterNormalsPreSmoothed);
@@ -334,7 +443,7 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
     {
         if (localInit)
         {
-            MergeWorldBounds(localMin, localMax);
+            MergeStaticBounds(localMin, localMax);
         }
 
         if (!isRecordingStatic)
@@ -374,17 +483,44 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
 
 bool qray::Scene::HasAABB() const
 {
-    return aabbInitialized;
+    if (dynamicAabbInitialized.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(aabbMutex);
+    return staticAabbInitialized;
 }
 
 void qray::Scene::GetAABB(float outMin[3], float outMax[3]) const
 {
-    outMin[0] = aabbMin[0];
-    outMin[1] = aabbMin[1];
-    outMin[2] = aabbMin[2];
-    outMax[0] = aabbMax[0];
-    outMax[1] = aabbMax[1];
-    outMax[2] = aabbMax[2];
+    float dynMin[3] = {};
+    float dynMax[3] = {};
+    const bool hasDyn = TryLoadDynamicAabb(dynMin, dynMax);
+
+    std::lock_guard<std::mutex> lock(aabbMutex);
+    if (staticAabbInitialized && hasDyn)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            outMin[axis] = std::min(staticAabbMin[axis], dynMin[axis]);
+            outMax[axis] = std::max(staticAabbMax[axis], dynMax[axis]);
+        }
+    }
+    else if (staticAabbInitialized)
+    {
+        std::copy(staticAabbMin, staticAabbMin + 3, outMin);
+        std::copy(staticAabbMax, staticAabbMax + 3, outMax);
+    }
+    else if (hasDyn)
+    {
+        std::copy(dynMin, dynMin + 3, outMin);
+        std::copy(dynMax, dynMax + 3, outMax);
+    }
+    else
+    {
+        outMin[0] = outMin[1] = outMin[2] = 0.0f;
+        outMax[0] = outMax[1] = outMax[2] = 0.0f;
+    }
 }
 
 uint64_t qray::Scene::GetBoundsScanSumNs() const
@@ -543,6 +679,15 @@ void qray::Scene::StartNewStatic()
     asManager->BeginStaticGeometry();
     lightManager->Reset();
 
+    {
+        const float maxF = std::numeric_limits<float>::max();
+        std::lock_guard<std::mutex> lock(aabbMutex);
+        staticAabbInitialized = false;
+        staticAabbMin[0] = staticAabbMin[1] = staticAabbMin[2] = maxF;
+        staticAabbMax[0] = staticAabbMax[1] = staticAabbMax[2] = -maxF;
+    }
+    ResetDynamicAabb();
+
     staticUniqueIDToSimpleIndex.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
@@ -560,11 +705,6 @@ const std::shared_ptr<ASManager> &qray::Scene::GetASManager()
 const std::shared_ptr<LightManager> &qray::Scene::GetLightManager()
 {
     return lightManager;
-}
-
-const std::shared_ptr<VertexPreprocessing> &qray::Scene::GetVertexPreprocessing()
-{
-    return vertPreproc;
 }
 
 bool qray::Scene::DoesUniqueIDExist(uint64_t uniqueID) const

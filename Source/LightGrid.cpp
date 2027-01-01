@@ -17,6 +17,7 @@
 #include "LightGrid.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 
@@ -538,6 +539,15 @@ uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t /*frameId*/)
     seed *= 0x846ca68bu;
     seed ^= seed >> 16u;
     return seed;
+}
+
+uint32_t QuantizePowerForGridHash(float power)
+{
+    if (!(power > 0.0f) || !std::isfinite(power))
+    {
+        return 0u;
+    }
+    return std::max<uint32_t>(1u, std::bit_cast<uint32_t>(power) >> 21u);
 }
 
 bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash)

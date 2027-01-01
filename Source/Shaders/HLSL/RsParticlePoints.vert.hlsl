@@ -56,6 +56,8 @@ void main(
 
     const float3 worldPos = position + cornerOffset;
 
+    outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
+    outViewDepth = outPosition.w;
     outColor    = unpackLittleEndianUintColor(packedColor);
     outTexCoord = cornerTexCoord;
     // Single-count froxel contract (TransparencyFroxels.hlsli): a lit sprite's outLit is
@@ -67,6 +69,10 @@ void main(
     {
         outLit = float3(0.0, 0.0, -1.0);
     }
+    else if (smokeSphereOutsideFrustum(rasterizerVertInfo.viewProj, position, max(size, 0.0) * 2.0))
+    {
+        outLit = (float3)0.0;
+    }
     else
     {
         const float directStrength = rasterizerVertInfo.particleLook[1];
@@ -74,7 +80,4 @@ void main(
                                      smokeFroxelGain(directStrength, SMOKE_AMBIENT_GAIN), 0.0,
                                      outFroxelBlend);
     }
-
-    outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
-    outViewDepth = outPosition.w;
 }

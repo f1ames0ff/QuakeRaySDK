@@ -1300,7 +1300,7 @@ void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
     res.outputWidth = outW;
     res.outputHeight = outH;
 
-    if (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals)
+    if (req.mapKind == EditorAiMapKind::Height)
     {
         ExtractEditorHeightFromRgba(cropRgba, cropW, cropH, outW, outH, res.rawHeight);
         if (req.seamless)
@@ -1308,6 +1308,13 @@ void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
             HealEditorHeightPeriodicSeams(res.rawHeight, outW, outH);
         }
         NormalizeEditorHeightPercentile01(res.rawHeight);
+        return;
+    }
+
+    if (req.mapKind == EditorAiMapKind::Normals)
+    {
+        SanitizeEditorTangentNormalMapAxes(
+            { cropRgba, cropW, cropH, outW, outH, req.seamless, true, true }, res.rawColorRgba);
         return;
     }
 
@@ -1351,6 +1358,45 @@ void MirrorFirstActiveGeminiStripToLegacy(EditorAiInferenceResult &res)
     }
 }
 
+struct StitchedStripDims
+{
+    uint32_t srcW = 0u;
+    uint32_t srcH = 0u;
+    uint32_t dstW = 0u;
+    uint32_t dstH = 0u;
+};
+
+void PopulateStitchedPbrStripOutput(EditorAiMapKind mapKind, const EditorAiGridStripMeta &meta,
+                                  const std::vector<uint8_t> &stripRgba,
+                                  const StitchedStripDims &dims, EditorAiStripOutput &dst)
+{
+    dst.present = true;
+    dst.edge = meta.edge;
+    dst.gridCell = meta.gridCell;
+    dst.width = dims.dstW;
+    dst.height = dims.dstH;
+    dst.cropU0 = meta.srcU0;
+    dst.cropV0 = meta.srcV0;
+    dst.cropU1 = meta.srcU1;
+    dst.cropV1 = meta.srcV1;
+    if (mapKind == EditorAiMapKind::Height)
+    {
+        ExtractEditorHeightFromRgba(stripRgba, dims.srcW, dims.srcH, dims.dstW, dims.dstH,
+                                    dst.heightField);
+        return;
+    }
+    if (mapKind == EditorAiMapKind::Normals)
+    {
+        SanitizeEditorTangentNormalMapAxes(
+            { stripRgba, dims.srcW, dims.srcH, dims.dstW, dims.dstH, false, false, false },
+            dst.normalRgba);
+        return;
+    }
+    std::vector<float> stripGloss;
+    ExtractEditorHeightFromRgba(stripRgba, dims.srcW, dims.srcH, dims.dstW, dims.dstH, stripGloss);
+    EncodeScalarFieldToGrayRgba8(stripGloss, dst.colorRgba);
+}
+
 void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
                                          const EditorAiGridSeamLayout &layout,
                                          const SplitGeminiGridImages &split,
@@ -1366,9 +1412,7 @@ void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
     res.outputHeight = outH;
     res.activeCardinalMask = layout.activeCardinalMask;
 
-    const bool isHeight =
-        (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals);
-    if (isHeight)
+    if (req.mapKind == EditorAiMapKind::Height)
     {
         ExtractEditorHeightFromRgba(split.targetRgba, split.targetW, split.targetH, outW, outH,
                                     res.rawHeight);
@@ -1376,6 +1420,13 @@ void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
         {
             HealEditorHeightPeriodicSeamsAxes(res.rawHeight, outW, outH, wrapX, wrapY);
         }
+    }
+    else if (req.mapKind == EditorAiMapKind::Normals)
+    {
+        SanitizeEditorTangentNormalMapAxes(
+            { split.targetRgba, split.targetW, split.targetH, outW, outH, req.seamless, wrapX,
+              wrapY },
+            res.rawColorRgba);
     }
     else
     {
@@ -1408,30 +1459,15 @@ void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
                                                       double(split.targetH))));
 
         EditorAiStripOutput &dst = res.refStrips[k];
-        dst.present = true;
-        dst.edge = m.edge;
-        dst.gridCell = m.gridCell;
-        dst.width = refOutW;
-        dst.height = refOutH;
-        dst.cropU0 = m.srcU0;
-        dst.cropV0 = m.srcV0;
-        dst.cropU1 = m.srcU1;
-        dst.cropV1 = m.srcV1;
-        if (isHeight)
+        PopulateStitchedPbrStripOutput(
+            req.mapKind, m, split.stripRgbas[k],
+            { split.stripW[k], split.stripH[k], refOutW, refOutH }, dst);
+        if (req.mapKind == EditorAiMapKind::Height)
         {
-            ExtractEditorHeightFromRgba(split.stripRgbas[k], split.stripW[k], split.stripH[k],
-                                        refOutW, refOutH, dst.heightField);
             heightStripPtrs.push_back(&dst.heightField);
         }
-        else
-        {
-            std::vector<float> stripGloss;
-            ExtractEditorHeightFromRgba(split.stripRgbas[k], split.stripW[k], split.stripH[k],
-                                        refOutW, refOutH, stripGloss);
-            EncodeScalarFieldToGrayRgba8(stripGloss, dst.colorRgba);
-        }
     }
-    if (isHeight)
+    if (req.mapKind == EditorAiMapKind::Height)
     {
         NormalizeEditorHeightGroupPercentile01(res.rawHeight, heightStripPtrs);
     }
@@ -1443,25 +1479,47 @@ void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
 const std::vector<EditorAiPromptPreset> &GetEditorAiPromptPresets()
 {
     static const std::vector<EditorAiPromptPreset> kPresets = {
-        { "auto", "Auto (None)", "", false, EditorAiTextureStyle::Realism },
+        { "auto", "Auto (None)", "", false, EditorAiTextureStyle::Realism, "", "", "" },
         { "metal_rust", "Metal + Rust",
-          "Flat industrial metal panels: keep plates completely flat without doming; brown rust "
-          "and seams are recessed and matte (black in gloss); clean scratched metal edges and "
-          "bolts are slightly raised and polished (white in gloss).",
-          false, EditorAiTextureStyle::Realism },
+          "Industrial painted metal panels with bolted seams, scratched bare steel edges, and "
+          "weathered brown rust patches.",
+          false, EditorAiTextureStyle::Realism,
+          "Keep metal plates completely flat without doming; brown rust patches and panel seams "
+          "are recessed dark; bolts and raised trim are bright.",
+          "Crisp beveled panel edges, subtle brushed metal grain and fine pitting on rust areas; "
+          "keep main plate interiors flat neutral (128, 128, 255).",
+          "Brown rust, grime, and recessed seams are completely matte (black); painted plates are "
+          "satin-matte; bare scratched metal edges and bolts are polished and bright." },
         { "pixel_art", "Pixel-Art Faithful",
           "Preserve the original retro pixel-art style, palette, and crisp texel boundaries "
-          "without blurring or repainting into photorealism; keep 1:1 pixel alignment on Height "
-          "and Gloss maps.",
-          true, EditorAiTextureStyle::PixelArt },
+          "without blurring or repainting into photorealism.",
+          true, EditorAiTextureStyle::PixelArt,
+          "Keep 1:1 texel-aligned discrete height steps matching the pixel-art silhouettes without "
+          "blurry gradients.",
+          "Keep crisp texel-aligned bevels matching the pixel-art edges with flat neutral (128, "
+          "128, 255) interiors and no noisy photorealistic grit.",
+          "Keep 1:1 texel-aligned gloss mask matching material boundaries cleanly without smooth "
+          "painterly gradients." },
         { "stone_brick", "Stone / Brick",
-          "Stone/brick masonry: flat rough stone faces with deeply recessed mortar seams; keep "
-          "stone completely matte (near black in gloss) except metallic trim or damp highlights.",
-          false, EditorAiTextureStyle::Realism },
+          "Weathered stone and brick masonry with rough chiselled block faces and deep mortar "
+          "joints.",
+          false, EditorAiTextureStyle::Realism,
+          "Flat rough stone faces at high relief with deeply recessed dark mortar seams and "
+          "chipped cracks.",
+          "Chiseled beveled brick edges, fine stone surface grain and micro-cracks, neutral flat "
+          "block centers.",
+          "Keep dry stone and mortar completely matte (near black), with subtle brighter specular "
+          "only on metallic trim or damp spots." },
         { "tech_panel", "Tech Panel",
-          "Industrial tech panel: flat beveled metal plates, recessed vents and seams, glossy "
-          "metallic frames and screens, matte dark housings.",
-          false, EditorAiTextureStyle::Realism },
+          "Sci-fi industrial tech panel with beveled metal plates, recessed vents, fasteners, and "
+          "dark display housings.",
+          false, EditorAiTextureStyle::Realism,
+          "Flat beveled metal plates with sharply recessed vents, seams, and recessed housing "
+          "cavities; raised fasteners and frames.",
+          "Sharp mechanical 45-degree plate bevels, crisp recessed vent louvers, and flat neutral "
+          "(128, 128, 255) panel surfaces.",
+          "Glossy metallic frames, polished trims, and smooth screens (bright); matte dark "
+          "housings and recessed vents (dark)." },
     };
     return kPresets;
 }
@@ -1937,7 +1995,7 @@ void AppendTextureStyleAlignmentPrompt(EditorAiMapKind kind, EditorAiTextureStyl
     if (style == EditorAiTextureStyle::RetroGame)
     {
         outTask += " Preserve the classic retro game surface character while keeping continuous "
-                   "bevels and height/gloss boundaries faithful to the artwork.";
+                   "bevels and height/normal/gloss boundaries faithful to the artwork.";
     }
     else if (style == EditorAiTextureStyle::CartoonComic)
     {
@@ -2151,9 +2209,19 @@ void AppendReferencePromptInstructions(const EditorAiInferenceRequest &req,
         AppendUpscaleReferencePromptInstructions(req, refSummary, outTask);
         return;
     }
+    if (refSummary.cardinalMask != 0u && req.mapKind == EditorAiMapKind::Normals)
+    {
+        const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
+        outTask += " The input image is a stitched canvas combining finished adjacent " + sides +
+                   " strip(s) around the center target panel. Produce one globally consistent "
+                   "tangent-space RGB normal map across the ENTIRE stitched canvas with uniform "
+                   "bevel strength, neutral (128, 128, 255) flat baseline, and zero slope or "
+                   "normal discontinuity across every boundary between the strips and the center "
+                   "panel.";
+        return;
+    }
     if (refSummary.cardinalMask != 0u &&
-        (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals ||
-         req.mapKind == EditorAiMapKind::Gloss))
+        (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Gloss))
     {
         const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
         outTask += " The input image is a stitched canvas combining finished adjacent " + sides +
@@ -2236,6 +2304,22 @@ bool EncodeGeminiInputImages(const EditorAiInferenceRequest &req,
     }
     return true;
 }
+const char *GeminiMapPromptPrefix(EditorAiMapKind kind)
+{
+    switch (kind)
+    {
+    case EditorAiMapKind::Height:
+        return "Height map instructions";
+    case EditorAiMapKind::Normals:
+        return "Normal map instructions";
+    case EditorAiMapKind::Gloss:
+        return "Gloss map instructions";
+    case EditorAiMapKind::Upscale:
+        return "Upscale instructions";
+    default:
+        return "Map instructions";
+    }
+}
 } // namespace
 
 std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
@@ -2246,12 +2330,22 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
     switch (req.mapKind)
     {
     case EditorAiMapKind::Height:
-    case EditorAiMapKind::Normals:
         task = "Convert the input diffuse surface texture into a monochrome PBR displacement "
                "height map (grayscale: white = raised plates, bevels, rivets, trim; black = "
                "recessed seams, mortar joints, deep cracks and corrosion pits). Keep flat stone "
                "faces and metal plates crisp and planar without artificial doming, pillowing, or "
                "bubbling.";
+        break;
+    case EditorAiMapKind::Normals:
+        task = "Convert the input diffuse surface texture into a tangent-space RGB PBR normal "
+               "map (DirectX +Y down tangent space: neutral flat surfaces = lavender-blue RGB "
+               "(128, 128, 255); R encodes X slope where right-facing bevels are reddish/pink "
+               "and left-facing bevels are cyan/blue; G encodes Y slope where downward-facing "
+               "bevels are bright green and upward-facing bevels are purple/magenta; B is "
+               "always positive > 128 pointing out of the surface). Keep flat stone faces and "
+               "metal plates crisp and neutral (128, 128, 255) without artificial pillowing or "
+               "doming, and encode fine micro-surface relief, bevels, seams, cracks, and rivets "
+               "faithfully.";
         break;
     case EditorAiMapKind::Gloss:
         task = "Generate a monochrome PBR gloss/smoothness map from the input surface texture "
@@ -2285,6 +2379,14 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
     {
         task += " User material instructions: ";
         task += extra;
+    }
+    const std::string mapExtra = TrimString(req.mapPrompt);
+    if (!mapExtra.empty())
+    {
+        task += " ";
+        task += GeminiMapPromptPrefix(req.mapKind);
+        task += ": ";
+        task += mapExtra;
     }
     return task;
 }
@@ -2379,6 +2481,11 @@ bool ValidateGeminiInferenceInputs(const EditorAiInferenceRequest &req,
         outErr = "De-lighting uses local StableDelight (GGUF) and is disabled for Gemini API.";
         return false;
     }
+    if (!req.useReference && req.mapKind != EditorAiMapKind::Upscale)
+    {
+        outErr = "Generating without a diffuse reference is only supported for Upscale or Generate.";
+        return false;
+    }
     const size_t expectedBytes = size_t(req.width) * size_t(req.height) * 4u;
     if (!IsFromScratchGenerationRequest(req) &&
         (req.width == 0u || req.height == 0u || req.diffuseRgba.size() != expectedBytes))
@@ -2435,6 +2542,7 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
     const std::atomic<bool> *cancelRequested)
 {
     EditorAiInferenceResult res;
+    res.mapKind = req.mapKind;
     std::string apiKey;
     if (!ValidateGeminiInferenceInputs(req, transport, apiKey, res.errorMessage))
     {
@@ -2506,6 +2614,103 @@ EditorAiInferenceResult RunEditorAiGeminiInference(
 {
     return RunEditorAiGeminiInferenceWithTransport(req, PostGeminiGenerateContentHttps,
                                                    cancelRequested);
+}
+
+namespace
+{
+const char *BatchPassDisplayName(EditorAiMapKind kind)
+{
+    switch (kind)
+    {
+    case EditorAiMapKind::Height:
+        return "Height";
+    case EditorAiMapKind::Normals:
+        return "Normals";
+    case EditorAiMapKind::Gloss:
+        return "Gloss";
+    case EditorAiMapKind::Upscale:
+        return "Upscale";
+    case EditorAiMapKind::Delight:
+        return "De-lighting";
+    case EditorAiMapKind::Emissive:
+        return "Emissive";
+    default:
+        return "Map";
+    }
+}
+
+template <typename RunOneFn>
+EditorAiBatchResult RunAiRequestBatchImpl(const std::vector<EditorAiInferenceRequest> &requests,
+                                          const RunOneFn &runOne,
+                                          const EditorAiProgressCallback &progressCb,
+                                          const std::atomic<bool> *cancelRequested)
+{
+    EditorAiBatchResult out;
+    const size_t total = requests.size();
+    for (size_t i = 0u; i < total; i++)
+    {
+        if (IsCancelled(cancelRequested))
+        {
+            out.cancelled = true;
+            break;
+        }
+        EditorAiInferenceRequest passReq = requests[i];
+        const char *passName = BatchPassDisplayName(passReq.mapKind);
+        if (progressCb)
+        {
+            passReq.progressCb = [&, i, total, passName](int32_t pct, const std::string &stage) {
+                const int32_t clamped = std::clamp(pct, 0, 100);
+                const int32_t overall = int32_t((i * 100u + size_t(clamped)) / total);
+                std::string label = passName;
+                if (total > 1u)
+                {
+                    label += " (" + std::to_string(i + 1u) + "/" + std::to_string(total) + ")";
+                }
+                if (!stage.empty())
+                {
+                    label += ": " + stage;
+                }
+                progressCb(overall, label);
+            };
+        }
+        EditorAiInferenceResult r = runOne(passReq, cancelRequested);
+        if (r.cancelled)
+        {
+            out.cancelled = true;
+            break;
+        }
+        if (!r.ok)
+        {
+            const std::string detail = r.errorMessage.empty() ? "AI inference failed." : r.errorMessage;
+            out.errorMessage = (total > 1u) ? (std::string(passName) + " pass failed: " + detail)
+                                            : detail;
+            break;
+        }
+        out.items.push_back(std::move(r));
+    }
+    return out;
+}
+} // namespace
+
+EditorAiBatchResult RunEditorAiGeminiBatchWithTransport(
+    const std::vector<EditorAiInferenceRequest> &requests,
+    const EditorAiGeminiTransportFn &transport, const EditorAiProgressCallback &progressCb,
+    const std::atomic<bool> *cancelRequested)
+{
+    return RunAiRequestBatchImpl(
+        requests,
+        [&](const EditorAiInferenceRequest &r, const std::atomic<bool> *c) {
+            return RunEditorAiGeminiInferenceWithTransport(r, transport, c);
+        },
+        progressCb, cancelRequested);
+}
+
+EditorAiBatchResult RunEditorAiInferenceBatch(const std::vector<EditorAiInferenceRequest> &requests,
+                                              const EditorAiProgressCallback &progressCb,
+                                              const std::atomic<bool> *cancelRequested)
+{
+    return RunAiRequestBatchImpl(requests, RunEditorAiTextureInference, progressCb,
+                                 cancelRequested);
 }
 
 void CancelActiveEditorAiGeminiRequest()

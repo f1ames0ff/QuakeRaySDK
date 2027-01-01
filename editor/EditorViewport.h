@@ -18,10 +18,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include <qray/qray.h>
 
+#include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "Scene.h"
 
@@ -51,6 +54,32 @@ void EmitClippedAabbOutline(ImDrawList *drawList, const EditorCameraBasis &cam,
                             float thickness);
 
 // Picks the nearest enabled surface polygon along the ray (whole face, without backface culling).
-EditorFacePick PickSceneFace(const EditorScene &scene, const float origin[3],
-                             const float direction[3],
-                             const EditorMaterialTable *materials = nullptr);
+EditorFacePick PickSceneFace(
+    const EditorScene &scene, const float origin[3], const float direction[3],
+    const EditorMaterialTable *materials = nullptr,
+    const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &isFaceSelectable = {});
+
+struct EditorSurfaceMarqueeQuery
+{
+    float startX = 0.0f;
+    float startY = 0.0f;
+    float endX = 0.0f;
+    float endY = 0.0f;
+    bool additive = false;
+    bool singleFaceMode = false;
+    bool includeDisabled = false;
+    const std::vector<int32_t> *existingIslands = nullptr;
+    const std::vector<std::pair<int32_t, int32_t>> *existingFaces = nullptr;
+};
+
+struct EditorSurfaceMarqueeResult
+{
+    std::vector<int32_t> islandIndices;
+    std::vector<std::pair<int32_t, int32_t>> faceRefs;
+};
+
+EditorSurfaceMarqueeResult SelectVisibleSurfacesInMarquee(
+    const LightProjectionCamera &cam, const EditorScene &scene,
+    const EditorMaterialTable *materials,
+    const std::function<bool(size_t surfaceIndex, size_t faceIndex)> &isFaceEnabled,
+    const EditorSurfaceMarqueeQuery &query);

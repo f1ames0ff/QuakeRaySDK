@@ -357,7 +357,10 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
-    bool IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const;
+    bool IsReadyForParallel(uint32_t frameIndex,
+                            uint32_t width,
+                            uint32_t height,
+                            nvrhi::ITexture *pExpectedOccluder = nullptr) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {
@@ -418,6 +421,7 @@ public:
         const Params *pParams = nullptr;
         bool traceReflections = false;
         bool debugShowGodRays = false;
+        bool hasRefractGeometry = true;
     };
 
     bool RenderInput(const RenderInputs &inputs);
@@ -487,7 +491,14 @@ private:
         // RenderReflections. The wraps and sets above stay valid across the reflect/refract block
         // in between; this flag is what keeps the second call safe against a missing input call.
         bool reflectionsPending = false;
+        bool sunReflectionsPending = false;
+        bool volumeShaftsPending = false;
         bool halfResLightShafts = false;
+        nvrhi::TextureHandle idleFilteredTexture;
+        uint64_t idleFilteredHandle = 0;
+        uint32_t idleFilteredWidth = 0;
+        uint32_t idleFilteredHeight = 0;
+        bool idleFilteredCleared = false;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -530,9 +541,14 @@ private:
     bool PrepareLightShaftVolumeSet(Target &target, uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
 
     bool PrepareLightShaftHistory(uint32_t width, uint32_t height);
+    bool CreateLightShaftPlaceholderSets();
+    bool EnsureLightShaftPlaceholderBindings(uint32_t width, uint32_t height);
+    void TickIdleLightShaftHistory();
     bool CreateBlurTargets(uint32_t width, uint32_t height);
     bool RebuildBlurFilterSlotSets(uint32_t slot, nvrhi::ITexture *pOccluderDepth, uint64_t occluderHandle);
     bool EnsureOccluderDependentSets(uint32_t frameIndex, nvrhi::ICommandList *pCommandList);
+    bool AreBlurSetsReadyForOccluder(uint32_t frameIndex, nvrhi::ITexture *pExpectedOccluder) const;
+    static bool AreTargetSetsReady(const Target &target, uint32_t width, uint32_t height);
     void EnsureOccluderDepthFallbackCleared(nvrhi::ICommandList *pCommandList);
     void ReleaseLightShaftHistory();
     bool CreateLightShaftFallbackTextures();
@@ -550,6 +566,11 @@ private:
                               bool volumeActive,
                               bool halfRes);
     static void ClearFilteredGodRaysDirect(nvrhi::ICommandList *pCommandList, const Target &target);
+    void ClearFilteredGodRaysIdle(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  const Framebuffers *pFramebuffers,
+                                  uint32_t width,
+                                  uint32_t height);
     void RecordVolumeShaftsDispatch(nvrhi::ICommandList *pCommandList,
                                     uint32_t frameIndex,
                                     const Target &target,
@@ -561,11 +582,23 @@ private:
                                    bool halfRes,
                                    bool sunGodRaysActive,
                                    bool reflectionsFollow);
-    bool PrepareActiveRenderSets(const RenderInputs &inputs, Target &target);
+    bool PrepareActiveRenderSets(const RenderInputs &inputs,
+                                 Target &target,
+                                 bool sunGodRaysActive,
+                                 bool volumeShaftsActive);
     bool RecordActiveRenderInput(const RenderInputs &inputs,
                                  Target &target,
                                  bool sunGodRaysActive,
                                  bool volumeShaftsActive);
+    bool ConsumePendingReflections(uint32_t frameIndex,
+                                   bool &outRunSunRefl,
+                                   bool &outRunVolumeShafts);
+    void RecordReflectionDispatches(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const Target &target,
+                                    bool runSunRefl,
+                                    bool runVolumeShafts,
+                                    uint32_t godRaysEnabled);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.
@@ -675,7 +708,10 @@ private:
     nvrhi::ITexture *lightShaftBlurFilterOccluderTextures[MAX_FRAMES_IN_FLIGHT] = {};
     uint64_t lightShaftBlurFilterOccluderHandles[MAX_FRAMES_IN_FLIGHT] = {};
 
+    static constexpr uint32_t kLightShaftIdleReleaseFrames = 60u;
+
     nvrhi::SamplerHandle lightShaftHistorySampler;
+    nvrhi::TextureHandle lightShaftPlaceholderTextures[2];
     nvrhi::TextureHandle lightShaftHistoryTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::TextureHandle lightShaftBlurTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftHistorySets[MAX_FRAMES_IN_FLIGHT];
@@ -685,6 +721,8 @@ private:
     nvrhi::BindingSetHandle lightShaftFilterHalfSets[MAX_FRAMES_IN_FLIGHT];
     uint32_t lightShaftHistoryWidth = 0;
     uint32_t lightShaftHistoryHeight = 0;
+    uint32_t lightShaftInactiveFrames = 0;
+    bool lightShaftHistoryIsPlaceholder = false;
     bool lightShaftHistoryCleared = false;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).

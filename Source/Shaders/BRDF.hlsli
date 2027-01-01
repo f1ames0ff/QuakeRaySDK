@@ -44,6 +44,37 @@ float3 getSpecularColor(const float3 albedo, float metallic)
     return lerp(minSpec, albedo, metallic);
 }
 
+// Analytic Lazarov 2013 / Doom Eternal Split-Sum EnvBRDF approximation, continuous
+// across all roughness in [0, 1] and NdotV in [0, 1].
+float2 q2EnvBrdfAB(float roughness, float NdotV)
+{
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4( 1.0,  0.0425,  1.04, -0.04);
+    const float4 r = saturate(roughness) * c0 + c1;
+    const float a004 = min(r.x * r.x, exp2(-9.28 * saturate(NdotV))) * r.x + r.y;
+    return saturate(float2(-1.04, 1.04) * a004 + r.zw);
+}
+
+float3 q2EvalEnvBrdf(const float3 f0, float roughness, float NdotV)
+{
+    const float2 ab = q2EnvBrdfAB(roughness, NdotV);
+    const float grazingFade = 1.0 - smoothstep(0.28, 0.55, roughness);
+    return max(f0 * ab.x + ab.y * lerp((float3)grazingFade, (float3)1.0, saturate(f0)), (float3)0.0);
+}
+
+float3 q2EvalEnvBrdfDemod(const float3 f0, float roughness, float NdotV)
+{
+    return q2EvalEnvBrdf(f0, roughness, NdotV) / max((float3)0.01, f0);
+}
+
+float q2MacroBoundedNdotV(const float3 shadingNormal, const float3 geomNormal,
+                          const float3 toViewerDir, float roughness)
+{
+    const float ndotv = saturate(dot(shadingNormal, toViewerDir));
+    const float ndotvGeom = saturate(dot(geomNormal, toViewerDir));
+    return lerp(ndotv, max(ndotv, ndotvGeom), smoothstep(0.06, 0.24, roughness));
+}
+
 // Effective specular reflectance for compositing: glossy dielectrics (roughness <= 0.5)
 // keep full F0 = 0.04 and metals keep full albedo F0 at all roughnesses, while matte
 // dielectrics (roughness 0.5..0.85+) smoothly fade their achromatic 0.04 plastic coat
@@ -116,6 +147,7 @@ float3 q2ComposeIlluminatedSurface(
     const float3 specularIrr,
     const float3 ro_d_in,
     const float3 ro_s,
+    float metallic,
     float roughness,
     float sssMask,
     float fixedAlbedoX,
@@ -151,9 +183,18 @@ float3 q2ComposeIlluminatedSurface(
 
     const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
     const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
+    const float3 cavityAlbedo = (fixedAlbedoX != 0.0) ? ro_d : albedo;
+    const float roughDielectricT = smoothstep(0.35, 0.80, roughness) * (1.0 - saturate(metallic));
+    const float microCavity = lerp(0.50, 1.0, smoothstep(0.02, 0.28, getLuminance(max(cavityAlbedo, (float3)0.0))));
+    const float specMicroOcc = lerp(1.0, microCavity, roughDielectricT);
+    float3 specRad = effectiveSpecularIrr * ro_s * (specAmbient * specMicroOcc);
+    if (sdrActive)
+    {
+        specRad = sdrBoundSurfaceRadiance(specRad, 0.95);
+    }
     float3 illuminated =
         totalDiffuseIrr * ((1.0 - sssMask) * ro_d) * matAmbient +
-        effectiveSpecularIrr * ro_s * specAmbient;
+        specRad;
     outSssDiffuse = (sssMask > 0.0) ? max(totalDiffuseIrr, (float3)0.0) : (float3)0.0;
 
     if (onlyDirectDiffuse)
@@ -162,7 +203,7 @@ float3 q2ComposeIlluminatedSurface(
     }
     else if (onlySpecular)
     {
-        illuminated = effectiveSpecularIrr * ro_s * specAmbient;
+        illuminated = specRad;
     }
     else if (onlyIndirectDiffuse)
     {
@@ -191,12 +232,12 @@ float3 q2RegularizeDemodulatedSpecular(const float3 demodSpec, float roughness)
     {
         return (float3)0.0;
     }
-    const float roughT = smoothstep(0.05, 0.40, roughness);
+    const float roughT = smoothstep(0.05, 0.45, roughness);
     if (roughT <= 0.0)
     {
         return min(demodSpec, (float3)32768.0);
     }
-    const float cap = lerp(48.0, 8.0, roughT);
+    const float cap = lerp(48.0, 7.5, roughT);
     if (lum <= cap)
     {
         return demodSpec;

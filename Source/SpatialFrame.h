@@ -42,6 +42,7 @@ public:
     float InvScale() const { return invScale; }
 
     QrFloat3D Point(const QrFloat3D &value) const;
+    QrFloat3D PointToHost(const QrFloat3D &value) const;
     QrFloat3D Direction(const QrFloat3D &value) const;
     QrFloat3D SceneUpInHost() const;
     float Length(float value) const;

@@ -345,24 +345,12 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    layerTexture = CreateLayerTexture(device, "RhiCloudsPass layer cubemap (RGBA16F 1024, 6x1)");
-    shadowTexture = CreateShadowTexture(device, "RhiCloudsPass shadow volume (R16F 1024x1024x8)");
-    if (layerTexture == nullptr || shadowTexture == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the cloud images");
-        return false;
-    }
-
     layerSampler = CreateCloudSampler(device, "RhiCloudsPass layer sampler (linear, clamp)");
     shadowSampler = CreateCloudSampler(device, "RhiCloudsPass shadow sampler (linear, clamp)");
-    if (layerSampler == nullptr || shadowSampler == nullptr)
+    noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    if (layerSampler == nullptr || shadowSampler == nullptr || noiseSampler == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the cloud samplers");
-        return false;
-    }
-
-    if (!BakeNoiseTextures())
-    {
         return false;
     }
 
@@ -374,13 +362,76 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
                                                 "RhiCloudsPass shadow compute",
                                                 "Warning: RHI: failed to create the cloud shadow pipeline",
                                                 print);
-    if (layerPipeline == nullptr || shadowPipeline == nullptr || !CreateSlotResources())
+    if (layerPipeline == nullptr || shadowPipeline == nullptr)
     {
         return false;
     }
 
+    resourcesAllocated = false;
     created = true;
 
+    return true;
+}
+
+void RhiCloudsPass::SetOnResourcesAllocated(std::function<void()> callback)
+{
+    onResourcesAllocated = std::move(callback);
+}
+
+bool RhiCloudsPass::EnsureResourcesAllocated(uint32_t requestedQuality)
+{
+    if (!created)
+    {
+        return false;
+    }
+    if (resourcesAllocated)
+    {
+        return SetQuality(requestedQuality);
+    }
+
+    constexpr uint32_t layerSizes[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 384, 512, 1024, 2048 };
+    constexpr uint32_t shadowSizes[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 512, 1024, 1024, 2048 };
+    const uint32_t clampedQuality = std::min(requestedQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY));
+
+    layerTexture = CreateLayerTexture(device, "RhiCloudsPass layer cubemap", layerSizes[clampedQuality]);
+    shadowTexture = CreateShadowTexture(device, "RhiCloudsPass shadow volume", shadowSizes[clampedQuality]);
+    if (layerTexture == nullptr || shadowTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud images");
+        layerTexture = nullptr;
+        shadowTexture = nullptr;
+        return false;
+    }
+
+    if (!BakeNoiseTextures() || !CreateSlotResources())
+    {
+        for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
+        {
+            layerSets[frame] = nullptr;
+            shadowSets[frame] = nullptr;
+            layerParamsBuffers[frame] = nullptr;
+            shadowParamsBuffers[frame] = nullptr;
+        }
+        shapeNoiseTexture = nullptr;
+        detailNoiseTexture = nullptr;
+        weatherMapTexture = nullptr;
+        layerTexture = nullptr;
+        shadowTexture = nullptr;
+        return false;
+    }
+
+    quality = clampedQuality;
+    layerValid = false;
+    shadowValid = false;
+    pendingLayerPhases = 0;
+    lastUpdatedFaceOffset = 0;
+    lastUpdatedFaceCount = 0;
+    resourcesAllocated = true;
+
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
     return true;
 }
 
@@ -497,7 +548,10 @@ bool RhiCloudsPass::BakeNoiseTextures()
     shapeNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass shape noise (RGBA8 128^3)", SHAPE_NOISE_SIZE);
     detailNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass detail noise (RGBA8 64^3)", DETAIL_NOISE_SIZE);
     weatherMapTexture = CreateWeatherTexture(device, "RhiCloudsPass weather map (RGBA8 512^2)", WEATHER_MAP_SIZE);
-    noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    if (noiseSampler == nullptr)
+    {
+        noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    }
     if (shapeNoiseTexture == nullptr || detailNoiseTexture == nullptr ||
         weatherMapTexture == nullptr || noiseSampler == nullptr)
     {
@@ -619,6 +673,10 @@ bool RhiCloudsPass::SetQuality(uint32_t requestedQuality)
     pendingLayerPhases = 0;
     lastUpdatedFaceOffset = 0;
     lastUpdatedFaceCount = 0;
+    if (onResourcesAllocated)
+    {
+        onResourcesAllocated();
+    }
     return true;
 }
 
@@ -645,7 +703,11 @@ std::array<float, 4> RhiCloudsPass::MakeShadowPlacement(const LayerParams &param
     const float refScale = std::max(params.cloudLayer[0], params.cloudLayer[1] * 0.75f);
     const float extent = std::max(refScale * SHADOW_VOLUME_EXTENT_PER_ALTITUDE, 0.025f);
     bool enabled = false;
-    if (shadowParams.cloudMarch[2] > 0.5f)
+    if (shadowParams.cloudMarch[2] < -0.5f)
+    {
+        enabled = false;
+    }
+    else if (shadowParams.cloudMarch[2] > 0.5f)
     {
         const float dirLenSq = shadowParams.sunDirection[0] * shadowParams.sunDirection[0] +
                                shadowParams.sunDirection[1] * shadowParams.sunDirection[1] +
@@ -747,14 +809,17 @@ ShadowUpdateState AnalyzeShadowUpdate(const RhiCloudsPass::ShadowParams &shadow,
     shadowStructural.mapProjection[1] = lastShadowStructural.mapProjection[1] = 0.0f;
 
     const float shadowTexelWorld = std::max(placement[3] / float(shadowWidth), 0.001f);
-    const float shadowRebuildThreshold = 0.75f * shadowTexelWorld;
+    const float anchorRebuildThreshold = 0.75f * shadowTexelWorld;
+    // Soft cloud shadow maps vary over many meters; avoid rebuilding 2048x2048 every frame from
+    // continuous wind drift alone when frame times exceed 20 ms.
+    const float windRebuildThreshold = 2.5f * shadowTexelWorld;
     // Wind displaces coordinates in world space by time * speed * (0.75, 0.30).
     const float windDrift = std::abs(shadow.cloudMarch[0] - lastShadowParams.cloudMarch[0]) *
                             std::abs(shadow.cloudMarch[1]) * 0.8078f;
     const float anchorDrift = std::max(std::abs(shadow.mapProjection[0] - lastShadowParams.mapProjection[0]),
                                        std::abs(shadow.mapProjection[1] - lastShadowParams.mapProjection[1]));
     const bool structural = !shadowValid || !ShadowParamsEqual(shadowStructural, lastShadowStructural);
-    const bool drift = windDrift >= shadowRebuildThreshold || anchorDrift >= shadowRebuildThreshold;
+    const bool drift = windDrift >= windRebuildThreshold || anchorDrift >= anchorRebuildThreshold;
     return { structural || drift, structural };
 }
 
@@ -778,11 +843,12 @@ CloudLayerUpdate AnalyzeCloudLayerUpdate(const RhiCloudsPass::LayerParams &layer
     const float layerHalfTexel = std::max(
         refScale * 0.5f * (3.14159265358979323846f * 0.5f) / float(layerWidth),
         0.025f);
-    const float windJump =
-        std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]) *
-        std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float dtSec = std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]);
+    const float windJump = dtSec * std::abs(layer.cloudParams[2]) * 0.8078f;
+    const float windJumpThreshold = std::max(refScale * 0.04f, layerHalfTexel * 24.0f);
     const bool layerJump =
-        windJump > layerHalfTexel * 6.0f ||
+        dtSec > 0.5f ||
+        windJump > windJumpThreshold ||
         std::abs(layer.cloudAnchor[0] - lastLayerParams.cloudAnchor[0]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[1] - lastLayerParams.cloudAnchor[1]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[2] - lastLayerParams.cloudAnchor[2]) > layerHalfTexel;
@@ -966,7 +1032,7 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         shadowPlacement[0] = 0.0f;
         return false;
     }
-    if (!SetQuality(requestedQuality))
+    if (!EnsureResourcesAllocated(requestedQuality))
     {
         return false;
     }
@@ -1031,7 +1097,7 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         uint32_t faceCount = LAYER_CUBEMAP_FACE_COUNT;
         const bool rebuildDirty = layerUpdate.dirty;
         const bool rebuildSkyFaces = layerUpdate.skyJump || shadowUpdate.structural;
-        const bool motionChanged = layerUpdate.motionChanged || shadowUpdate.needsUpdate;
+        const bool motionChanged = layerUpdate.motionChanged || shadowUpdate.structural;
         AdvanceLayerFaceSchedule(rebuildDirty, rebuildSkyFaces, motionChanged,
                                  nextLayerFacePhase, pendingLayerPhases, faceOffset, faceCount);
         lastUpdatedFaceOffset = faceOffset;

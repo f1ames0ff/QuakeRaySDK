@@ -60,6 +60,16 @@ public:
     static constexpr uint32_t VECTOR_FIELD_ATLAS_DEPTH = MAX_VECTOR_FIELD_SLOTS * VECTOR_FIELD_BRICK_RES;
     static constexpr uint32_t DRAW_BUCKET_COUNT = 7u;
     static constexpr uint32_t STANDARD_BUCKET_COUNT = 6u;
+    static constexpr uint32_t MAX_LIQUID_WATER_EVENTS = 16u;
+    static constexpr uint32_t SCREEN_HIT_BUFFER_UINTS = 68u;
+
+    struct LiquidWaterEvent
+    {
+        uint32_t kind = 0u;
+        float position[3] = {};
+        float size = 0.03f;
+        float tint[3] = {};
+    };
 
     struct alignas(16) ShGpuParticle
     {
@@ -259,6 +269,7 @@ public:
     void RequestReset();
     void NotifyStaticGeometryChanged();
     void ConsumeScreenHits(uint32_t &outBloodHits, uint32_t &outAcidHits);
+    void ConsumeLiquidWaterEvents(std::vector<LiquidWaterEvent> &outEvents);
 
     bool Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList, const RenderInputs &inputs);
@@ -462,6 +473,8 @@ private:
     std::atomic<uint32_t> pendingBloodHits{ 0u };
     std::atomic<uint32_t> pendingAcidHits{ 0u };
     std::atomic<uint32_t> screenHitResetEpoch{ 1u };
+    std::mutex liquidWaterMutex;
+    std::vector<LiquidWaterEvent> pendingLiquidWaterEvents;
 };
 
 static_assert(sizeof(RhiGpuParticlePass::ShGpuParticle) == 160, "ShGpuParticle must be 160 bytes");

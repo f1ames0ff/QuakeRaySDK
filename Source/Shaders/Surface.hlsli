@@ -37,13 +37,28 @@ struct Surface
 };
 
 
+float3 applyPomTangentPositionOffset(
+    const float3 flatPos, const float3 normalGeom,
+    const float3 toViewerDir, const float pomRayDist)
+{
+    if (!(abs(pomRayDist) > 1e-5) || !isfinite(pomRayDist))
+    {
+        return flatPos;
+    }
+    const float3 rayDir = -toViewerDir;
+    const float3 tangentStep = rayDir - normalGeom * dot(rayDir, normalGeom);
+    return flatPos + clamp(pomRayDist, -0.25, 0.25) * tangentStep;
+}
+
+
 #if defined(DESC_SET_FRAMEBUFFERS)
 #if !defined(FRAMEBUF_IGNORE_ATTACHMENTS)
 #if defined(CHECKERBOARD_FULL_WIDTH) && defined(CHECKERBOARD_FULL_HEIGHT)
 
-Surface fetchGbufferSurface(const int2 pix)
+Surface fetchGbufferSurfaceWithMetallic(const int2 pix, out float outMetallic)
 {
     Surface s = (Surface)0;
+    outMetallic = 0.0;
     s.isSky = isSkyPix(pix);
 
     if (s.isSky)
@@ -61,7 +76,8 @@ Surface fetchGbufferSurface(const int2 pix)
     }
     {
         float2 metallicRoughness  = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).xy;
-        s.specularColor           = getSpecularColor(s.albedo, metallicRoughness[0]);
+        outMetallic               = metallicRoughness[0];
+        s.specularColor           = getSpecularColor(s.albedo, outMetallic);
         s.roughness               = metallicRoughness[1];
     }
     s.normalGeom                = texelFetchNormalGeometry(pix);
@@ -69,7 +85,21 @@ Surface fetchGbufferSurface(const int2 pix)
     s.toViewerDir               = -framebufViewDirection.Load(pix).xyz;
     s.cluster                   = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
     s.geometryInstanceFlags     = 0u;
+#if defined(LIGHT_SAMPLE_METHOD) && defined(LIGHT_SAMPLE_METHOD_DIRECT)
+#if LIGHT_SAMPLE_METHOD == LIGHT_SAMPLE_METHOD_DIRECT
+    {
+        const float pomRayDist = framebufMotion_Sampled.Load(int3(pix, 0)).w;
+        s.position = applyPomTangentPositionOffset(s.position, s.normalGeom, s.toViewerDir, pomRayDist);
+    }
+#endif
+#endif
     return s;
+}
+
+Surface fetchGbufferSurface(const int2 pix)
+{
+    float metallic;
+    return fetchGbufferSurfaceWithMetallic(pix, metallic);
 }
 
 Surface fetchGbufferSurface_NoAlbedoViewDir_Prev(const int2 pix)
