@@ -20,6 +20,59 @@
 #ifdef DESC_SET_TEXTURES
 #include "Subsurface.hlsli"
 
+#ifndef PORTAL_FLAG_SUBD_BAKED_NORMALS
+#define PORTAL_FLAG_SUBD_BAKED_NORMALS (1u << 9)
+#endif
+
+#if !defined(HITINFO_SUBD_BASIS_DEFINED) && (defined(HITINFO_INL_PRIM) || defined(HITINFO_INL_RFL))
+#define HITINFO_SUBD_BASIS_DEFINED
+float3 unpackSubdOctNormalSnorm16(uint packed)
+{
+    const int qx = (int(packed & 0xFFFFu) << 16) >> 16;
+    const int qy = (int((packed >> 16u) & 0xFFFFu) << 16) >> 16;
+    float x = max(-1.0, float(qx) / 32767.0);
+    float y = max(-1.0, float(qy) / 32767.0);
+    const float z = 1.0 - abs(x) - abs(y);
+    if (z < 0.0)
+    {
+        const float ox = (1.0 - abs(y)) * ((x >= 0.0) ? 1.0 : -1.0);
+        const float oy = (1.0 - abs(x)) * ((y >= 0.0) ? 1.0 : -1.0);
+        x = ox;
+        y = oy;
+    }
+    return safeNormalize(float3(x, y, z));
+}
+
+float3 getSubdBakedNormalBasis(
+    int instanceId,
+    int instCustomIndex,
+    int localGeometryIndex,
+    int primitiveId,
+    float3 baryCoords,
+    float3 fallbackNormalGeom)
+{
+    const int globalGeometryIndex = getGeometryIndex(instanceId, instCustomIndex, localGeometryIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    const uint3 vi = isDynamic
+        ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId)
+        : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primitiveId);
+    const uint p0 = isDynamic ? g_dynamicVertices[vi[0]].__pad0 : g_staticVertices[vi[0]].__pad0;
+    const uint p1 = isDynamic ? g_dynamicVertices[vi[1]].__pad0 : g_staticVertices[vi[1]].__pad0;
+    const uint p2 = isDynamic ? g_dynamicVertices[vi[2]].__pad0 : g_staticVertices[vi[2]].__pad0;
+    const float3x3 model3 = (float3x3)inst.model;
+    const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p0)));
+    const float3 n1 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p1)));
+    const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3, unpackSubdOctNormalSnorm16(p2)));
+    float3 nBasis = safeNormalize(n0 * baryCoords.x + n1 * baryCoords.y + n2 * baryCoords.z);
+    if (dot(fallbackNormalGeom, nBasis) < 0.0)
+    {
+        nBasis *= -1.0;
+    }
+    return nBasis;
+}
+#endif
+
 #if defined(HITINFO_INL_PRIM)
 float3 processAlbedoGrad(uint geometryInstanceFlags, const float2 texCoords[3], const uint3 materials[3], const float4 materialColors[3], const float2 dPdx[3], const float2 dPdy[3])
 #elif defined(HITINFO_INL_RFL)
@@ -922,13 +975,21 @@ ShHitInfo getHitInfoBounce(
     #endif
         nrm.xy = (nrmSample.xy * 255.0 - 128.0) / 127.0;
 
-        const float3 bitangent = cross(h.normalGeom, tr.tangent.xyz) * tr.tangent.w;
+        float3 nBasis = h.normalGeom;
+        float3 tBasis = tr.tangent.xyz;
+        if ((tr.portalIndex & PORTAL_FLAG_SUBD_BAKED_NORMALS) != 0u)
+        {
+            nBasis = getSubdBakedNormalBasis(
+                instanceId, instCustomIndex, geomIndex, primIndex, baryCoords, h.normalGeom);
+            tBasis = safeNormalize(tBasis - nBasis * dot(tBasis, nBasis));
+        }
+        const float3 bitangent = cross(nBasis, tBasis) * tr.tangent.w;
         if (isGlassNormal)
         {
             float3 mappedNormal = (nrmSample.xyz * 255.0 - 128.0) / 127.0;
             mappedNormal.z = max(mappedNormal.z, 0.01);
-            h.normal = safeNormalize(tr.tangent.xyz * mappedNormal.x + bitangent * mappedNormal.y + h.normalGeom * mappedNormal.z);
-            h.normal = safeNormalize(lerp(h.normalGeom, h.normal, globalUniform.normalMapStrength));
+            h.normal = safeNormalize(tBasis * mappedNormal.x + bitangent * mappedNormal.y + nBasis * mappedNormal.z);
+            h.normal = safeNormalize(lerp(nBasis, h.normal, globalUniform.normalMapStrength));
         }
         else
         {
@@ -940,7 +1001,7 @@ ShHitInfo getHitInfoBounce(
             {
                 scaledSlope *= (3.5 / slopeLen);
             }
-            h.normal = safeNormalize(tr.tangent.xyz * scaledSlope.x + bitangent * scaledSlope.y + h.normalGeom);
+            h.normal = safeNormalize(tBasis * scaledSlope.x + bitangent * scaledSlope.y + nBasis);
             const float3 toCam = safeNormalize(rayOrigin - h.hitPosition);
             const float geomNdotV = dot(h.normalGeom, toCam);
             const float shadeNdotV = dot(h.normal, toCam);

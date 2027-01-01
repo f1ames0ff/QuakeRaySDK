@@ -87,6 +87,16 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "material.force_rasterize", "Force Rasterize",
       "Draw models using this material in the rasterized path instead of ray-tracing "
       "(prevents self-shadowing from attached lights)." },
+    { "material.subd_mode", "Subdivision",
+      "Explicit stencil-based GPU surface subdivision mode (inherit leaves host flag in charge)." },
+    { "material.subd_level", "Subd Level",
+      "Maximum subdivision iterations for this material (1 = 4x, 2 = 16x triangles)." },
+    { "material.subd_crease_angle", "Crease Angle",
+      "Hard-edge threshold in degrees (0 inherits global, < 0 smooths all internal edges)." },
+    { "material.subd_phong", "Phong Compensation",
+      "Shrinkage compensation push-out factor along smooth normals (-0.02 inherits global)." },
+    { "material.subd_baked_normals", "Baked Normal Basis",
+      "Keep coarse triangle basis for baked tangent-space normal maps." },
 
     // -------------------------------------------------------------------------
     // Material Editor: Water Optics, Flow & Foam
@@ -265,6 +275,8 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Illuminate the previewed model with a front key light." },
     { "model_preview.auto_rotate", "Auto Rotate",
       "Slowly spin the previewed model on the turntable." },
+    { "model_preview.subdivide", "Subdivide Preview",
+      "Preview GPU surface subdivision on this model without modifying its material YAML." },
 
     // -------------------------------------------------------------------------
     // Light Editor: Map Entity & Custom Lights
@@ -627,6 +639,22 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Camera look speed multiplier in editor fly mode." },
     { "rt_normalmap_stren", "Normal Strength",
       "Global normal-map and bump strength multiplier." },
+    { "rt_subd", "GPU Subdivision",
+      "Master toggle for explicit stencil-based GPU surface subdivision." },
+    { "rt_subd_scheme", "Subd Scheme",
+      "Default subdivision scheme for flagged uploads (Loop or auto-quadrangulated Catmull-Clark)." },
+    { "rt_subd_level", "Subd Max Level",
+      "Global cap on subdivision levels (0 = off, 1 = 4x, 2 = 16x)." },
+    { "rt_subd_crease_angle", "Subd Crease Angle",
+      "Default hard-edge preservation threshold in degrees." },
+    { "rt_subd_phong", "Subd Phong",
+      "Default Phong volume-preservation push-out factor (0..1)." },
+    { "rt_subd_baked_normals", "Subd Baked Normals",
+      "Preserve coarse basis for baked normal maps by default on subdivided meshes." },
+    { "rt_subd_lod_near", "Subd LOD2 Distance",
+      "Maximum distance in meters for level-2 subdivision." },
+    { "rt_subd_lod_far", "Subd LOD1 Distance",
+      "Maximum distance in meters for level-1 subdivision." },
 
     // -------------------------------------------------------------------------
     // Post-Processing (cvars)

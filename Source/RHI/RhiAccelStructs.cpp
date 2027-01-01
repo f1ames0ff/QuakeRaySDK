@@ -652,6 +652,11 @@ RhiAccelStructs::~RhiAccelStructs()
     vertexPreprocessUniformLayout = nullptr;
     vertexPreprocessUniformSet = nullptr;
     vertexPreprocessUniformBuffer = nullptr;
+    if (subdPass != nullptr)
+    {
+        subdPass->Release();
+        subdPass.reset();
+    }
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -1016,6 +1021,15 @@ bool RhiAccelStructs::CreateVertexPreprocessing(const char *pShaderFolderPath)
                   "geometry keeps the uploaded normals");
             return false;
         }
+    }
+
+    if (subdPass == nullptr)
+    {
+        subdPass = std::make_unique<RhiSubdPass>();
+    }
+    if (!subdPass->IsCreated())
+    {
+        subdPass->Create(device, frameContext, folder.c_str(), print);
     }
 
     return true;
@@ -2076,6 +2090,7 @@ bool RhiAccelStructs::CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList
     // running counters starting at 0 (VertexCollector.cpp:221-232) and BeginDynamicGeometry resets
     // the slot's collector before the game fills it (ASManager.cpp:736-737), so one copy per buffer
     // describes the frame exactly.
+    const bool hasSubd = collector.HasSubdDynamicEntries() && subdPass != nullptr && subdPass->IsCreated();
     if (vertexBytes > 0)
     {
         if (!EnsureDynamicCopyBuffer(copies.vertex, copies.vertexCapacity, vertexBytes,
@@ -2086,8 +2101,21 @@ bool RhiAccelStructs::CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList
             return false;
         }
 
-        pCommandList->copyBuffer(copies.vertex.Get(), 0, stagingVertexBuffer[frameIndex].Get(), 0, vertexBytes);
-        dynamicCopyBytes += vertexBytes;
+        if (!hasSubd)
+        {
+            pCommandList->copyBuffer(copies.vertex.Get(), 0, stagingVertexBuffer[frameIndex].Get(), 0, vertexBytes);
+            dynamicCopyBytes += vertexBytes;
+        }
+        else
+        {
+            for (const VertexCollector::NonSubdividedCopySpan &span : collector.GetNonSubdVertexSpans())
+            {
+                const uint64_t byteOff = uint64_t(span.offset) * sizeof(ShVertex);
+                const uint64_t byteSize = uint64_t(span.count) * sizeof(ShVertex);
+                pCommandList->copyBuffer(copies.vertex.Get(), byteOff, stagingVertexBuffer[frameIndex].Get(), byteOff, byteSize);
+                dynamicCopyBytes += byteSize;
+            }
+        }
     }
 
     if (indexBytes > 0)
@@ -2100,8 +2128,26 @@ bool RhiAccelStructs::CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList
             return false;
         }
 
-        pCommandList->copyBuffer(copies.index.Get(), 0, stagingIndexBuffer[frameIndex].Get(), 0, indexBytes);
-        dynamicCopyBytes += indexBytes;
+        if (!hasSubd)
+        {
+            pCommandList->copyBuffer(copies.index.Get(), 0, stagingIndexBuffer[frameIndex].Get(), 0, indexBytes);
+            dynamicCopyBytes += indexBytes;
+        }
+        else
+        {
+            for (const VertexCollector::NonSubdividedCopySpan &span : collector.GetNonSubdIndexSpans())
+            {
+                const uint64_t byteOff = uint64_t(span.offset) * sizeof(uint32_t);
+                const uint64_t byteSize = uint64_t(span.count) * sizeof(uint32_t);
+                pCommandList->copyBuffer(copies.index.Get(), byteOff, stagingIndexBuffer[frameIndex].Get(), byteOff, byteSize);
+                dynamicCopyBytes += byteSize;
+            }
+        }
+    }
+
+    if (hasSubd)
+    {
+        subdPass->RecordDynamic(pCommandList, frameIndex, copies.vertex.Get(), copies.index.Get());
     }
 
     return true;

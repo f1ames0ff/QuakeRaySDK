@@ -70,6 +70,8 @@ uint32_t g_lastBakedWidth = 0;
 uint32_t g_lastBakedHeight = 0;
 uint32_t g_testBakeCreateCount = 0;
 QrDrawFrameSkyParams g_lastDrawSkyParams = {};
+QrSubdivisionParams g_lastSubdivisionParams = {};
+uint32_t g_setSubdivisionParamsCalls = 0u;
 
 struct RecordedTracedUpload
 {
@@ -429,6 +431,29 @@ QrResult QRCONV qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus 
         return QR_WRONG_ARGUMENT;
     }
     *pStatus = {};
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSetSubdivisionParams(QrInstance qrInstance, const QrSubdivisionParams *pParams)
+{
+    (void)qrInstance;
+    if (pParams == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    g_lastSubdivisionParams = *pParams;
+    g_setSubdivisionParamsCalls++;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrGetSubdivisionParams(QrInstance qrInstance, QrSubdivisionParams *pParams)
+{
+    (void)qrInstance;
+    if (pParams == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *pParams = g_lastSubdivisionParams;
     return QR_SUCCESS;
 }
 
@@ -12612,6 +12637,110 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
+bool TestMaterialSubdivisionYamlAndRuntimeSync()
+{
+    EditorMaterialParams edited;
+    edited.subdMode = EditorSubdMode::CatmullClark;
+    edited.subdLevel = 2;
+    edited.subdCreaseAngle = 38.0f;
+    edited.subdPhong = 0.45f;
+    edited.subdBakedNormals = 1;
+
+    EditorMaterialsDocument doc;
+    doc.LoadFromText("qray_materials:\n");
+    EditorMaterialEntry entry;
+    entry.name = "models/imp";
+    entry.params = edited;
+    const std::string saved = doc.WriteMerged({ entry });
+
+    EditorMaterialsDocument reloaded;
+    reloaded.LoadFromText(saved);
+    EditorMaterialParams parsed;
+    if (!Check(reloaded.ReadMaterial("models/imp", parsed), "ReadMaterial must find models/imp") ||
+        !Check(parsed.subdMode == EditorSubdMode::CatmullClark, "subd_mode round-trip mismatch") ||
+        !Check(parsed.subdLevel == 2, "subd_level round-trip mismatch") ||
+        !Check(Near(parsed.subdCreaseAngle, 38.0f), "subd_crease_angle round-trip mismatch") ||
+        !Check(Near(parsed.subdPhong, 0.45f), "subd_phong round-trip mismatch") ||
+        !Check(parsed.subdBakedNormals == 1, "subd_baked_normals round-trip mismatch"))
+    {
+        return false;
+    }
+
+    QrGeometryUploadInfo upload = {};
+    ApplyEditorMaterial(parsed, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    const uint32_t expectedFlags =
+        QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+        QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
+        QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT |
+        QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT |
+        QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+    if (!Check((upload.flags & expectedFlags) == expectedFlags,
+               "ApplyEditorMaterial must emit expected subd flags") ||
+        !Check(Near(upload.subdCreaseAngleDeg, 38.0f), "subdCreaseAngleDeg mismatch") ||
+        !Check(Near(upload.subdPhongStrength, 0.45f), "subdPhongStrength mismatch"))
+    {
+        return false;
+    }
+
+    QrGeometryUploadInfo defaultUpload = {};
+    ApplyEditorMaterial(EditorMaterialParams{}, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, defaultUpload);
+    if (!Check((defaultUpload.flags & (QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                       QR_GEOMETRY_UPLOAD_NO_SUBDIVIDE_BIT |
+                                       QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT)) == 0u,
+               "Default Inherit material must emit no subd flags"))
+    {
+        return false;
+    }
+
+    // Resetting back to default must strip all 5 subd_* keys from YAML (IsEmittedMaterialKey check).
+    EditorMaterialEntry resetEntry;
+    resetEntry.name = "models/imp";
+    resetEntry.params = EditorMaterialParams{};
+    const std::string cleared = reloaded.WriteMerged({ resetEntry });
+    for (const char *key : { "subd_mode", "subd_level", "subd_crease_angle", "subd_phong",
+                             "subd_baked_normals" })
+    {
+        if (!Check(cleared.find(key) == std::string::npos,
+                   "Resetting subd material must remove stale YAML key"))
+        {
+            return false;
+        }
+    }
+
+    // Config parsing + EditorSceneRuntime::PopulateDrawFrame sync to qrSetSubdivisionParams.
+    EditorSceneRuntime rt;
+    EditorSunState sun;
+    const int applied = ApplyEditorConfigText(
+        "rt_subd \"1\"\n"
+        "rt_subd_scheme \"1\"\n"
+        "rt_subd_level \"2\"\n"
+        "rt_subd_crease_angle \"52\"\n"
+        "rt_subd_phong \"0.6\"\n"
+        "rt_subd_baked_normals \"1\"\n"
+        "rt_subd_lod_near \"9\"\n"
+        "rt_subd_lod_far \"25\"\n",
+        rt.settings, sun);
+    if (!Check(applied == 8, "ApplyEditorConfigText must parse all 8 rt_subd* cvars"))
+    {
+        return false;
+    }
+    EditorFrameParams fp;
+    QrDrawFrameInfo draw = {};
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+    g_setSubdivisionParamsCalls = 0u;
+    rt.PopulateDrawFrame(QrInstance(uintptr_t(1)), viewer, 1280u, 720u, fp, draw);
+    return Check(g_setSubdivisionParamsCalls == 1u, "PopulateDrawFrame must sync subdivision params") &&
+           Check(g_lastSubdivisionParams.enabled == QR_TRUE, "synced enabled mismatch") &&
+           Check(g_lastSubdivisionParams.scheme == QR_SUBDIVISION_SCHEME_CATMULL_CLARK,
+                 "synced scheme mismatch") &&
+           Check(g_lastSubdivisionParams.maxLevel == 2u, "synced maxLevel mismatch") &&
+           Check(Near(g_lastSubdivisionParams.creaseAngleDeg, 52.0f), "synced crease mismatch") &&
+           Check(Near(g_lastSubdivisionParams.phongStrength, 0.6f), "synced phong mismatch") &&
+           Check(g_lastSubdivisionParams.bakedNormalBasis == QR_TRUE, "synced baked normals mismatch") &&
+           Check(Near(g_lastSubdivisionParams.lodLevel2Distance, 9.0f), "synced lodNear mismatch") &&
+           Check(Near(g_lastSubdivisionParams.lodLevel1Distance, 25.0f), "synced lodFar mismatch");
+}
+
 } // namespace
 
 int main()
@@ -12697,6 +12826,7 @@ int main()
         TestSteamDiscoveryAndBrowserLabels,
         TestFormatEditorSwitchModLabels,
         TestLightEditorTabsAndScopedReset,
+        TestMaterialSubdivisionYamlAndRuntimeSync,
     };
 
     for (TestFn test : kTests)

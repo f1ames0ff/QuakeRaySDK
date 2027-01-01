@@ -643,6 +643,72 @@ bool DrawMaterialWaterSection(EditorMaterialParams &params, const EditorMaterial
     return edited;
 }
 
+bool DrawMaterialSubdControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    static constexpr const char *kSubdModes[] = { "inherit", "off", "loop", "catmull-clark" };
+    int32_t modeIdx = int32_t(params.subdMode);
+    bool modeReset = false;
+    if (EditorGuiCombo("material.subd_mode", &modeIdx, kSubdModes, 4,
+                       { params.subdMode != base.subdMode, true, nullptr, nullptr, &modeReset }))
+    {
+        params.subdMode = static_cast<EditorSubdMode>(std::clamp(modeIdx, 0, 3));
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.subdMode, base.subdMode, &modeReset);
+
+    if (params.subdMode == EditorSubdMode::Off)
+    {
+        return edited;
+    }
+
+    static constexpr const char *kSubdLevels[] = { "inherit", "1 (4x)", "2 (16x)" };
+    int32_t levelIdx = std::clamp(params.subdLevel, 0, 2);
+    bool levelReset = false;
+    if (EditorGuiCombo("material.subd_level", &levelIdx, kSubdLevels, 3,
+                       { params.subdLevel != base.subdLevel, true, nullptr, nullptr, &levelReset }))
+    {
+        params.subdLevel = levelIdx;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.subdLevel, base.subdLevel, &levelReset);
+
+    bool creaseReset = false;
+    const char *creaseFmt = params.subdCreaseAngle == 0.0f
+                                ? "inherit"
+                                : (params.subdCreaseAngle < 0.0f ? "smooth all" : "%.0f deg");
+    edited |= EditorGuiSliderFloat(
+        "material.subd_crease_angle", &params.subdCreaseAngle, -1.0f, 180.0f,
+        { !AlmostEq(params.subdCreaseAngle, base.subdCreaseAngle), true, nullptr, creaseFmt,
+          &creaseReset });
+    edited |= ResetIfClicked(params.subdCreaseAngle, base.subdCreaseAngle, &creaseReset);
+
+    bool phongReset = false;
+    const char *phongFmt = params.subdPhong < 0.0f ? "inherit" : "%.2f";
+    edited |= EditorGuiSliderFloat(
+        "material.subd_phong", &params.subdPhong, -0.02f, 1.0f,
+        { !AlmostEq(params.subdPhong, base.subdPhong), true, nullptr, phongFmt, &phongReset });
+    if (params.subdPhong < 0.0f)
+    {
+        params.subdPhong = -1.0f;
+    }
+    edited |= ResetIfClicked(params.subdPhong, base.subdPhong, &phongReset);
+
+    static constexpr const char *kBakedItems[] = { "inherit", "off", "on" };
+    int32_t bakedIdx = std::clamp(params.subdBakedNormals + 1, 0, 2);
+    bool bakedReset = false;
+    if (EditorGuiCombo("material.subd_baked_normals", &bakedIdx, kBakedItems, 3,
+                       { params.subdBakedNormals != base.subdBakedNormals, true, nullptr, nullptr,
+                         &bakedReset }))
+    {
+        params.subdBakedNormals = bakedIdx - 1;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.subdBakedNormals, base.subdBakedNormals, &bakedReset);
+    return edited;
+}
+
 bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base,
                                 bool isDerivedWater, const EditorTexture *tex)
 {
@@ -718,6 +784,7 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
                                 { params.forceRasterize != base.forceRasterize, true, nullptr,
                                   nullptr, &frReset });
     edited |= ResetIfClicked(params.forceRasterize, base.forceRasterize, &frReset);
+    edited |= DrawMaterialSubdControls(params, base);
     return edited;
 }
 
@@ -2124,6 +2191,60 @@ void DrawVolumetricShaftsControls(EditorRenderSettings &s, const EditorRenderSet
     ResetIfClicked(s.lightShaftsResolution, b.lightShaftsResolution, &lsrReset);
 }
 
+void DrawSystemSubdivisionSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    EditorGuiSectionHeader("Model Subdivision",
+                           "Explicit stencil-based GPU subdivision for flagged models.");
+
+    bool enReset = false;
+    EditorGuiCheckbox("rt_subd", &s.subdEnabled,
+                      { s.subdEnabled != b.subdEnabled, true, nullptr, nullptr, &enReset });
+    ResetIfClicked(s.subdEnabled, b.subdEnabled, &enReset);
+
+    static constexpr const char *kSchemes[] = { "Loop", "Catmull-Clark" };
+    bool schReset = false;
+    EditorGuiCombo("rt_subd_scheme", &s.subdScheme, kSchemes, 2,
+                   { s.subdScheme != b.subdScheme, s.subdEnabled, nullptr, nullptr, &schReset });
+    ResetIfClicked(s.subdScheme, b.subdScheme, &schReset);
+
+    static constexpr const char *kLevels[] = { "0 (off)", "1 (4x)", "2 (16x)" };
+    bool lvlReset = false;
+    EditorGuiCombo("rt_subd_level", &s.subdLevel, kLevels, 3,
+                   { s.subdLevel != b.subdLevel, s.subdEnabled, nullptr, nullptr, &lvlReset });
+    ResetIfClicked(s.subdLevel, b.subdLevel, &lvlReset);
+
+    bool crReset = false;
+    EditorGuiSliderFloat("rt_subd_crease_angle", &s.subdCreaseAngle, 0.0f, 180.0f,
+                         { !AlmostEq(s.subdCreaseAngle, b.subdCreaseAngle), s.subdEnabled,
+                           nullptr, "%.0f deg", &crReset });
+    ResetIfClicked(s.subdCreaseAngle, b.subdCreaseAngle, &crReset);
+
+    bool phReset = false;
+    EditorGuiSliderFloat("rt_subd_phong", &s.subdPhong, 0.0f, 1.0f,
+                         { !AlmostEq(s.subdPhong, b.subdPhong), s.subdEnabled, nullptr, "%.2f",
+                           &phReset });
+    ResetIfClicked(s.subdPhong, b.subdPhong, &phReset);
+
+    bool bnReset = false;
+    EditorGuiCheckbox("rt_subd_baked_normals", &s.subdBakedNormals,
+                      { s.subdBakedNormals != b.subdBakedNormals, s.subdEnabled, nullptr, nullptr,
+                        &bnReset });
+    ResetIfClicked(s.subdBakedNormals, b.subdBakedNormals, &bnReset);
+
+    bool nReset = false;
+    EditorGuiSliderFloat("rt_subd_lod_near", &s.subdLodNear, 0.0f, 64.0f,
+                         { !AlmostEq(s.subdLodNear, b.subdLodNear), s.subdEnabled, nullptr,
+                           "%.1f m", &nReset });
+    ResetIfClicked(s.subdLodNear, b.subdLodNear, &nReset);
+
+    bool fReset = false;
+    EditorGuiSliderFloat("rt_subd_lod_far", &s.subdLodFar, 0.0f, 128.0f,
+                         { !AlmostEq(s.subdLodFar, b.subdLodFar), s.subdEnabled, nullptr,
+                           "%.1f m", &fReset });
+    ResetIfClicked(s.subdLodFar, b.subdLodFar, &fReset);
+    s.subdLodFar = std::max(s.subdLodFar, s.subdLodNear);
+}
+
 void DrawSystemRenderSection(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     DrawSystemIndirectGiSection(s, b);
@@ -2183,6 +2304,7 @@ void DrawSystemRenderSection(QrInstance instance, EditorRenderSettings &s, const
     ResetIfClicked(s.mouseSensitivity, b.mouseSensitivity, &sensReset);
 
     DrawSystemSurfaceAndPostControls(s, b);
+    DrawSystemSubdivisionSection(s, b);
 }
 
 struct FloatSettingRow
@@ -5972,6 +6094,7 @@ void EditorApp::DrawMaterialEditorModelsTab()
 
     EditorGuiCheckbox("model_preview.light", &m_previewLight, { false, true });
     EditorGuiCheckbox("model_preview.auto_rotate", &m_previewAutoRotate, { false, true });
+    EditorGuiCheckbox("model_preview.subdivide", &m_previewSubdivide, { false, true });
     ImGui::Spacing();
     if (ImGui::Button("Reset view", ImVec2(EditorGuiFitButtonWidth("Reset view"), 0.0f)))
     {

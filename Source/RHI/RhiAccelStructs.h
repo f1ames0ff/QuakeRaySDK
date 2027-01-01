@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "../LiquidWaveMesh.h"
 #include "../ParticleProxies.h"
 #include "../VolumetricSmoke.h"
+#include "RhiSubdPass.h"
 
 namespace qray
 {
@@ -227,6 +229,7 @@ public:
     // uploads with QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT). Unlike a Create failure this is not
     // fatal for the frame - only the generated normals are lost.
     bool CreateVertexPreprocessing(const char *pShaderFolderPath);
+    RhiSubdPass *GetSubdPass() const noexcept { return subdPass.get(); }
 
     // Records the static BLAS of the current static geometry: one rt::IAccelStruct per non-empty
     // static component, one NVRHI geometry per surface. Retires and recreates the whole set when
@@ -1028,6 +1031,7 @@ private:
     std::vector<DirtyDynamicAabb> dirtyDynamicAabbs;
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
     mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
+    std::unique_ptr<RhiSubdPass> subdPass;
 };
 
 }

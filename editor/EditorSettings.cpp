@@ -1166,6 +1166,10 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "m_yaw", &EditorRenderSettings::mouseYaw },
         { "m_pitch", &EditorRenderSettings::mousePitch },
         { "rt_light_shafts_intensity", &EditorRenderSettings::lightShaftsIntensity },
+        { "rt_subd_crease_angle", &EditorRenderSettings::subdCreaseAngle },
+        { "rt_subd_phong", &EditorRenderSettings::subdPhong },
+        { "rt_subd_lod_near", &EditorRenderSettings::subdLodNear },
+        { "rt_subd_lod_far", &EditorRenderSettings::subdLodFar },
     };
     if (ApplyNamedFloat(name, value, kGlobalFloats,
                         sizeof(kGlobalFloats) / sizeof(kGlobalFloats[0]), settings))
@@ -1205,6 +1209,8 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_framegen", &EditorRenderSettings::frameGenMode, 0, 2 },
         { "rt_upscale_dlss", &EditorRenderSettings::upscaleDlss, 0, 5 },
         { "rt_sharpen", &EditorRenderSettings::sharpenMode, 0, 2 },
+        { "rt_subd_scheme", &EditorRenderSettings::subdScheme, 0, 1 },
+        { "rt_subd_level", &EditorRenderSettings::subdLevel, 0, 2 },
     };
     for (const IntBinding &b : kIntBindings)
     {
@@ -1244,6 +1250,8 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_async_compute", &EditorRenderSettings::asyncCompute },
         { "rt_framegen_async", &EditorRenderSettings::frameGenAsync },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
+        { "rt_subd", &EditorRenderSettings::subdEnabled },
+        { "rt_subd_baked_normals", &EditorRenderSettings::subdBakedNormals },
     };
     for (const auto &entry : kBoolBindings)
     {

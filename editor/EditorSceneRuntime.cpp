@@ -887,6 +887,26 @@ void ApplyEditorFrameGeneration(QrInstance instance, const EditorRenderSettings 
     qrSetFrameGeneration(instance, &fgInfo);
 }
 
+void SyncEditorSubdivisionParams(QrInstance instance, const EditorRenderSettings &settings)
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+    QrSubdivisionParams subd = {};
+    subd.enabled = settings.subdEnabled ? QR_TRUE : QR_FALSE;
+    subd.scheme = (settings.subdScheme == 1)
+                      ? QR_SUBDIVISION_SCHEME_CATMULL_CLARK
+                      : QR_SUBDIVISION_SCHEME_LOOP;
+    subd.maxLevel = uint32_t(std::clamp(settings.subdLevel, 0, 2));
+    subd.creaseAngleDeg = std::clamp(settings.subdCreaseAngle, 0.0f, 180.0f);
+    subd.phongStrength = std::clamp(settings.subdPhong, 0.0f, 1.0f);
+    subd.bakedNormalBasis = settings.subdBakedNormals ? QR_TRUE : QR_FALSE;
+    subd.lodLevel2Distance = std::max(0.0f, settings.subdLodNear);
+    subd.lodLevel1Distance = std::max(subd.lodLevel2Distance, settings.subdLodFar);
+    qrSetSubdivisionParams(instance, &subd);
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -1542,6 +1562,11 @@ EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterized
     {
         batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
     }
+    if (params.subdMode == EditorSubdMode::Loop ||
+        params.subdMode == EditorSubdMode::CatmullClark)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_SUBDIVIDE;
+    }
     return batch;
 }
 
@@ -1820,6 +1845,7 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
         return false;
     }
 
+    SyncEditorSubdivisionParams(instance, settings);
     materialBakes.BeginPass();
     m_forceRasterizedBatches.clear();
     BuildEmissiveLights(instance, assets, fallbackMaterial, log);
@@ -2465,6 +2491,7 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
             settings.hdrPaperWhiteNits
         };
         qrSetHdrDisplay(instance, &hdrInfo);
+        SyncEditorSubdivisionParams(instance, settings);
     }
 
     float toSun[3] = {};

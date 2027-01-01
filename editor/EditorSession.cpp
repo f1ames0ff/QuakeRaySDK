@@ -762,6 +762,40 @@ void AppendOwnedSectionToggleValues(
     }
 }
 
+void AppendOwnedSubdTailValues(const EditorMaterialParams &params,
+                               std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.subdMode == EditorSubdMode::Off)
+    {
+        values.emplace_back("subd_mode", "off");
+    }
+    else if (params.subdMode == EditorSubdMode::Loop)
+    {
+        values.emplace_back("subd_mode", "loop");
+    }
+    else if (params.subdMode == EditorSubdMode::CatmullClark)
+    {
+        values.emplace_back("subd_mode", "catmull_clark");
+    }
+    if (params.subdLevel == 1 || params.subdLevel == 2)
+    {
+        values.emplace_back("subd_level", std::to_string(params.subdLevel));
+    }
+    if (params.subdCreaseAngle != 0.0f)
+    {
+        values.emplace_back("subd_crease_angle", FormatFloat(params.subdCreaseAngle));
+    }
+    if (params.subdPhong >= 0.0f)
+    {
+        values.emplace_back("subd_phong", FormatFloat(params.subdPhong));
+    }
+    if (params.subdBakedNormals >= 0)
+    {
+        values.emplace_back("subd_baked_normals",
+                            params.subdBakedNormals != 0 ? "true" : "false");
+    }
+}
+
 void AppendOwnedTailValues(const EditorMaterialParams &params,
                            std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -798,6 +832,7 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
     AppendSssOwnedValues(params, values);
     AppendWaterOwnedValues(params, values);
     AppendOwnedParticleMediumTailValues(params, values);
+    AppendOwnedSubdTailValues(params, values);
 }
 
 void AppendOwnedTextureAndBumpValues(
@@ -2081,6 +2116,61 @@ struct MaterialReadToggleFlags
     bool hasSssEnabled = false;
 };
 
+void ApplySubdScalarKey(std::string_view key, std::string_view value, EditorMaterialParams &params)
+{
+    if (key == "subd_mode")
+    {
+        const std::string mode = Lowercase(TextOf(value));
+        if (mode == "off" || mode == "none" || mode == "0" || mode == "false")
+        {
+            params.subdMode = EditorSubdMode::Off;
+        }
+        else if (mode == "loop")
+        {
+            params.subdMode = EditorSubdMode::Loop;
+        }
+        else if (mode == "catmull_clark" || mode == "catmull-clark" || mode == "cc")
+        {
+            params.subdMode = EditorSubdMode::CatmullClark;
+        }
+        else if (mode == "inherit")
+        {
+            params.subdMode = EditorSubdMode::Inherit;
+        }
+    }
+    else if (key == "subd_level")
+    {
+        const int32_t raw = int32_t(std::lround(FloatOf(value, float(params.subdLevel))));
+        params.subdLevel = std::clamp(raw, 0, 2);
+    }
+    else if (key == "subd_crease_angle")
+    {
+        const float raw = FloatOf(value, params.subdCreaseAngle);
+        params.subdCreaseAngle = std::isfinite(raw) ? std::clamp(raw, -1.0f, 180.0f) : 0.0f;
+    }
+    else if (key == "subd_phong")
+    {
+        const float raw = FloatOf(value, params.subdPhong);
+        params.subdPhong = (!std::isfinite(raw) || raw < 0.0f) ? -1.0f : std::clamp(raw, 0.0f, 1.0f);
+    }
+    else if (key == "subd_baked_normals")
+    {
+        const std::string text = Lowercase(TextOf(value));
+        if (text == "inherit" || text == "-1")
+        {
+            params.subdBakedNormals = -1;
+        }
+        else if (text == "true" || text == "1" || text == "yes")
+        {
+            params.subdBakedNormals = 1;
+        }
+        else if (text == "false" || text == "0" || text == "no")
+        {
+            params.subdBakedNormals = 0;
+        }
+    }
+}
+
 void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
                                  EditorMaterialParams &params, MaterialReadToggleFlags &flags)
 {
@@ -2145,6 +2235,7 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
         ApplyWaterOpticsScalarKey(key, value, params);
         ApplyWaterFlowFoamScalarKey(key, value, params);
         ApplyParticleMediumScalarKey(key, value, params);
+        ApplySubdScalarKey(key, value, params);
     }
 }
 
@@ -3340,6 +3431,11 @@ bool IsEmittedMaterialKey(std::string_view key,
         "particle_medium_hazard",
         "particle_medium_depth",
         "particle_medium_pass_through",
+        "subd_mode",
+        "subd_level",
+        "subd_crease_angle",
+        "subd_phong",
+        "subd_baked_normals",
     };
 
     for (const char *owned : kOwnedMaterialKeys)

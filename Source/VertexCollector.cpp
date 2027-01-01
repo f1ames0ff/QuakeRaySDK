@@ -25,6 +25,7 @@
 
 #include "Generated/ShaderCommonC.h"
 #include "Matrix.h"
+#include "SubdivisionDefs.h"
 #include "SubsurfacePacking.h"
 #include "WaterPacking.h"
 #include "WaterSmoothing.h"
@@ -441,6 +442,9 @@ void VertexCollector::BeginCollecting( bool isStatic )
     assert( ( isStatic && geomInfoMgr->GetStaticCount() == 0 ) ||
             ( !isStatic && geomInfoMgr->GetDynamicCount() == 0 ) );
     assert( GetAllGeometryCount() == 0 );
+    hasSubdDynamicEntries = false;
+    nonSubdVertexSpans.clear();
+    nonSubdIndexSpans.clear();
 }
 
 ShGeometryInstance VertexCollector::BuildGeometryInstance(
@@ -491,6 +495,11 @@ ShGeometryInstance VertexCollector::BuildGeometryInstance(
     ApplyWaterInstanceParams( info, geomInfo );
 
     geomInfo.portalIndex     = PackPortalIndexField( info );
+    if( ( info.flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT ) != 0u )
+    {
+        geomInfo.portalIndex |= PORTAL_FLAG_SUBD_BAKED_NORMALS;
+        geomInfo.flags &= ~uint32_t( GEOM_INST_FLAG_GENERATE_NORMALS );
+    }
     geomInfo.clusterOverride = info.clusterOverride;
     return geomInfo;
 }
@@ -659,6 +668,27 @@ bool VertexCollector::TryReserveDynamicGeometry(
     return true;
 }
 
+namespace
+{
+void AppendCopySpan( std::vector< VertexCollector::NonSubdividedCopySpan >& spans,
+                     uint32_t                                                offset,
+                     uint32_t                                                count )
+{
+    if( count == 0u )
+    {
+        return;
+    }
+    if( !spans.empty() && spans.back().offset + spans.back().count == offset )
+    {
+        spans.back().count += count;
+    }
+    else
+    {
+        spans.push_back( { offset, count } );
+    }
+}
+} // namespace
+
 void VertexCollector::PopulateDynamicGeometry(
     uint32_t                               frameIndex,
     const QrGeometryUploadInfo&            info,
@@ -668,6 +698,7 @@ void VertexCollector::PopulateDynamicGeometry(
 {
     assert( mappedVertexData != nullptr );
     CopyDataToStaging( info, reservation.baseVertexIndex, waterNormalsPreSmoothed );
+    AppendCopySpan( nonSubdVertexSpans, reservation.baseVertexIndex, reservation.vertexCount );
 
     if( reservation.useIndices )
     {
@@ -675,6 +706,7 @@ void VertexCollector::PopulateDynamicGeometry(
         memcpy( mappedIndexData + reservation.baseIndexIndex,
                 info.pIndices,
                 info.indexCount * sizeof( uint32_t ) );
+        AppendCopySpan( nonSubdIndexSpans, reservation.baseIndexIndex, reservation.indexCount );
     }
 
     static_assert( sizeof( QrTransform ) == sizeof( VkTransformMatrixKHR ),
@@ -692,6 +724,38 @@ void VertexCollector::PopulateDynamicGeometry(
         reservation.baseIndexIndex,
         reservation.vertexCount,
         reservation.indexCount );
+
+    geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
+}
+
+void VertexCollector::PopulateDynamicGeometryGpuSubd(
+    uint32_t                               frameIndex,
+    const QrGeometryUploadInfo&            info,
+    std::span< const MaterialTextures, 3 > materials,
+    const DynamicGeometryReservation&      reservation,
+    bool                                   bakedNormalBasis )
+{
+    hasSubdDynamicEntries = true;
+    static_assert( sizeof( QrTransform ) == sizeof( VkTransformMatrixKHR ),
+                   "QrTransform and VkTransformMatrixKHR must have the same structure to be used in AS building" );
+    assert( mappedTransformData != nullptr );
+    memcpy( mappedTransformData + reservation.transformIndex,
+            &info.transform,
+            sizeof( VkTransformMatrixKHR ) );
+
+    ShGeometryInstance geomInfo = BuildGeometryInstance(
+        info,
+        reservation.geomFlags,
+        materials,
+        reservation.baseVertexIndex,
+        reservation.baseIndexIndex,
+        reservation.vertexCount,
+        reservation.indexCount );
+    geomInfo.flags &= ~uint32_t( GEOM_INST_FLAG_GENERATE_NORMALS );
+    if( bakedNormalBasis )
+    {
+        geomInfo.portalIndex |= PORTAL_FLAG_SUBD_BAKED_NORMALS;
+    }
 
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
 }
@@ -940,6 +1004,9 @@ void VertexCollector::Reset()
     }
 
     nonMovableGeneration = NextNonMovableGeneration();
+    hasSubdDynamicEntries = false;
+    nonSubdVertexSpans.clear();
+    nonSubdIndexSpans.clear();
 }
 
 bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )

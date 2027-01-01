@@ -987,6 +987,7 @@ private:
     bool m_previewModelDragging = false;
     bool m_previewLight = true;
     bool m_previewAutoRotate = false;
+    bool m_previewSubdivide = false;
     EditorMaterialBakes m_previewMaterialBakes;
 
     // The texture browser: the request the Browse button leaves for the window, which opens on

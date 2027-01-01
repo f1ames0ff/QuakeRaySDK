@@ -809,6 +809,16 @@ QrResult qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatu
     return CallAlways(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
 }
 
+QrResult qrSetSubdivisionParams(QrInstance qrInstance, const QrSubdivisionParams *pParams)
+{
+    return Call(qrInstance, &VulkanDevice::SetSubdivisionParams, pParams);
+}
+
+QrResult qrGetSubdivisionParams(QrInstance qrInstance, QrSubdivisionParams *pParams)
+{
+    return CallAlways(qrInstance, &VulkanDevice::GetSubdivisionParams, pParams);
+}
+
 const char *qrGetCpuPassName(uint32_t passIndex)
 {
     static const char *const names[QR_CPU_PASS_COUNT] =

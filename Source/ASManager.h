@@ -133,6 +133,12 @@ public:
         std::span<const MaterialTextures, 3> materials,
         const DynamicGeometryReservation &reservation,
         bool waterNormalsPreSmoothed = false);
+    void PopulateDynamicGeometryGpuSubd(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool bakedNormalBasis);
     bool TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                  bool allowCacheMiss,
                                  float outLocalMin[3], float outLocalMax[3]);

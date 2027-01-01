@@ -1609,6 +1609,7 @@ struct PreviewSectionUploadContext
     const std::function<QrMaterial(const std::string &, bool, bool, bool)> *resolveOverlayMat =
         nullptr;
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
+    bool previewSubdivide = false;
 };
 
 struct PreviewSectionState
@@ -1657,7 +1658,8 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = 0x70000000u + uint64_t(state.secIndex);
     upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
-                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+                   (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT) |
+                   (ctx.previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -1965,7 +1967,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         const PreviewSectionUploadContext secCtx{
             m_instance, &m_previewModel, &pose, &cam, timeSeconds,
             &m_materials, cutoutBacking, &resolveMat, &resolveOverlayMat,
-            &hasMaterialEmission,
+            &hasMaterialEmission, m_previewSubdivide,
         };
         UploadPreviewModelSections(secCtx, frame);
         m_previewMaterialBakes.EndPass(m_instance);
@@ -1996,7 +1998,8 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
 
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = kPreviewModelUniqueId;
-    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
+                   (m_previewSubdivide ? uint32_t(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT) : 0u);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
@@ -9793,6 +9796,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
         { "rt_volume_scatter", s.volumeScatter },
         { "rt_volume_ambient", s.volumeAmbient },
         { "rt_volume_far", s.volumeFar },
+        { "rt_subd_crease_angle", s.subdCreaseAngle },
+        { "rt_subd_phong", s.subdPhong },
+        { "rt_subd_lod_near", s.subdLodNear },
+        { "rt_subd_lod_far", s.subdLodFar },
     };
     for (const FPair &item : floats)
     {
@@ -9806,6 +9813,10 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_framegen", std::to_string(s.frameGenMode));
     out.emplace_back("rt_framegen_async", s.frameGenAsync ? "1" : "0");
     out.emplace_back("rt_sharpen", std::to_string(s.sharpenMode));
+    out.emplace_back("rt_subd", s.subdEnabled ? "1" : "0");
+    out.emplace_back("rt_subd_scheme", std::to_string(s.subdScheme));
+    out.emplace_back("rt_subd_level", std::to_string(s.subdLevel));
+    out.emplace_back("rt_subd_baked_normals", s.subdBakedNormals ? "1" : "0");
     out.emplace_back("rt_shadowrays", std::to_string(s.shadowRays));
     out.emplace_back("rt_model_lights", s.modelLights ? "1" : "0");
     out.emplace_back("rt_level_lights", s.levelLights ? "1" : "0");

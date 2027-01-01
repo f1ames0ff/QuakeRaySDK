@@ -93,6 +93,21 @@ public:
         std::span<const MaterialTextures, 3> materials,
         const DynamicGeometryReservation &reservation,
         bool waterNormalsPreSmoothed = false);
+    void PopulateDynamicGeometryGpuSubd(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool bakedNormalBasis);
+
+    struct NonSubdividedCopySpan
+    {
+        uint32_t offset = 0u;
+        uint32_t count  = 0u;
+    };
+    bool HasSubdDynamicEntries() const noexcept { return hasSubdDynamicEntries; }
+    const std::vector<NonSubdividedCopySpan> &GetNonSubdVertexSpans() const noexcept { return nonSubdVertexSpans; }
+    const std::vector<NonSubdividedCopySpan> &GetNonSubdIndexSpans() const noexcept { return nonSubdIndexSpans; }
     uint32_t AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                      std::span<const MaterialTextures, 3> materials,
                                      LiquidWaveGeomSlotMeta &outSlotMeta);
@@ -294,6 +309,9 @@ private:
     rgl::unordered_map<uint64_t, LiquidWaveGeomSlotMeta> liquidWaveGeomSlots;
     rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;
     uint64_t nonMovableGeneration = 0;
+    bool hasSubdDynamicEntries = false;
+    std::vector<NonSubdividedCopySpan> nonSubdVertexSpans;
+    std::vector<NonSubdividedCopySpan> nonSubdIndexSpans;
 };
 
 }

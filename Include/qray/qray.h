@@ -408,6 +408,33 @@ typedef enum QrGeometryUploadFlagBits
     /* Allow dynamic world-brush surfaces (e.g. doors, platforms, dynamic bmodels)
        to receive projected decals when framebufSurfacePosition marks them dynamic. */
     QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT = 32768,
+
+    /* Explicitly request stencil-based GPU/CPU subdivision for this geometry upload.
+       Subdivision never runs implicitly without this flag. */
+    QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT = 65536,
+
+    /* Explicitly opt out of subdivision (overrides QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT). */
+    QR_GEOMETRY_UPLOAD_NO_SUBDIVIDE_BIT = 131072,
+
+    /* Override default subdivision scheme to Loop (triangles). */
+    QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT = 262144,
+
+    /* Override default subdivision scheme to auto-quadrangulated Catmull-Clark. */
+    QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT = 524288,
+
+    /* Preserve linearly interpolated coarse normals in ShVertex::__pad0 so baked
+       tangent-space normal maps (e.g. Doom 3 .md5mesh) decode against the coarse
+       cage while silhouette, shadows, and reflections use smooth SubD normals. */
+    QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT = 1048576,
+
+    /* Per-upload override clamping target subdivision level to 1 (4x triangles). */
+    QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT = 2097152,
+
+    /* Per-upload override requesting target subdivision level 2 (16x triangles). */
+    QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT = 4194304,
+
+    /* Use QrGeometryUploadInfo::subdPhongStrength instead of global phongStrength. */
+    QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT = 8388608,
 } QrGeometryUploadFlagBits;
 typedef QrFlags QrGeometryUploadFlags;
 
@@ -506,6 +533,15 @@ typedef struct QrGeometryUploadInfo
        non-zero on QR_GEOMETRY_TYPE_DYNAMIC, the renderer caches the mesh into a
        resident BLAS on first sight and instances it via TLAS transform updates. */
     uint64_t                        instancedMeshKey;
+    /* Optional per-upload crease angle override in degrees when SUBDIVIDE_BIT is set:
+       0 inherits QrSubdivisionParams::creaseAngleDeg; < 0 disables dihedral creases;
+       > 0 uses explicit threshold in [1..179]. */
+    float                           subdCreaseAngleDeg;
+    /* Optional per-upload Phong shrinkage compensation in [0..1] when
+       QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT is set. */
+    float                           subdPhongStrength;
+    /* Optional stable host-supplied topology key (0 = automatic hash over indices/seams). */
+    uint64_t                        subdTopologyKey;
 } QrGeometryUploadInfo;
 
 typedef struct QrUpdateTransformInfo
@@ -720,6 +756,9 @@ typedef enum QrRasterizedGeometryStateFlagBits
        Valid only for DEFAULT and mutually exclusive with SMOKE and
        PARTICLE/PARTICLE_SPRITE. */
     QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY         = 512,
+    /* Explicitly subdivide DEFAULT world rasterized triangle overlay geometry using
+       the instance subdivision configuration so shells match subdivided RT meshes. */
+    QR_RASTERIZED_GEOMETRY_STATE_SUBDIVIDE          = 1024,
 } QrRasterizedGeometryStateFlagBits;
 typedef uint32_t QrRasterizedGeometryStateFlags;
 
@@ -2844,6 +2883,32 @@ QRAPI QrResult QRCONV qrSetHdrDisplay(
 QRAPI QrResult QRCONV qrGetHdrDisplayStatus(
     QrInstance                          qrInstance,
     QrHdrDisplayStatus                 *pStatus);
+
+typedef enum QrSubdivisionScheme QR_ENUM_UINT32
+{
+    QR_SUBDIVISION_SCHEME_LOOP          = 0,
+    QR_SUBDIVISION_SCHEME_CATMULL_CLARK = 1,
+} QrSubdivisionScheme;
+
+typedef struct QrSubdivisionParams
+{
+    QrBool32            enabled;           /* Master enable for explicit SUBDIVIDE_BIT uploads */
+    QrSubdivisionScheme scheme;            /* Default scheme (LOOP or CATMULL_CLARK) */
+    uint32_t            maxLevel;          /* Max subdivision level in [0..2] */
+    float               creaseAngleDeg;    /* Dihedral crease angle in degrees [0..180] (default 45.0f) */
+    float               phongStrength;     /* Shrinkage compensation in [0..1] (default 0.25f) */
+    QrBool32            bakedNormalBasis;  /* Default coarse-normal basis preservation for baked normal maps */
+    float               lodLevel2Distance; /* Max distance in meters for Level 2 (<= 0 disables LOD downgrade; default 8.0f) */
+    float               lodLevel1Distance; /* Max distance in meters for Level 1 (<= 0 disables LOD downgrade; default 22.0f) */
+} QrSubdivisionParams;
+
+QRAPI QrResult QRCONV qrSetSubdivisionParams(
+    QrInstance                          qrInstance,
+    const QrSubdivisionParams          *pParams);
+
+QRAPI QrResult QRCONV qrGetSubdivisionParams(
+    QrInstance                          qrInstance,
+    QrSubdivisionParams                *pParams);
 
 #ifdef __cplusplus
 }

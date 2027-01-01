@@ -255,6 +255,17 @@ void qray::Scene::PopulateDynamicUpload(
         frameIndex, uploadInfo, materials, reservation, waterNormalsPreSmoothed);
 }
 
+void qray::Scene::PopulateDynamicUploadGpuSubd(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool bakedNormalBasis)
+{
+    asManager->PopulateDynamicGeometryGpuSubd(
+        frameIndex, uploadInfo, materials, reservation, bakedNormalBasis);
+}
+
 bool qray::Scene::TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                              bool localInit, const float localMin[3], const float localMax[3],
                                              bool waterNormalsPreSmoothed)

@@ -439,6 +439,18 @@ void ASManager::PopulateDynamicGeometry(
         frameIndex, info, materials, reservation, waterNormalsPreSmoothed);
 }
 
+void ASManager::PopulateDynamicGeometryGpuSubd(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool bakedNormalBasis)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    collectorDynamic[frameIndex]->PopulateDynamicGeometryGpuSubd(
+        frameIndex, info, materials, reservation, bakedNormalBasis);
+}
+
 void ASManager::ResetStaticGeometry()
 {
     collectorStatic->Reset();
