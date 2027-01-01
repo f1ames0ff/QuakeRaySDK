@@ -85,6 +85,8 @@ struct EditorLevelEntityPreviewOptions
     const uint8_t *palette768 = nullptr;
     const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
     const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    std::vector<EditorEmissiveLight> *outDynamicDtalLights = nullptr;
+    EditorRuntimeLogFn log;
 };
 
 struct EditorLevelEntityPickHit
@@ -330,9 +332,7 @@ public:
     uint32_t UploadPreviewLevelEntities(
         QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
         float timeSeconds, QrMaterial fallbackMaterial,
-        const EditorLevelEntityPreviewOptions &options,
-        std::vector<EditorEmissiveLight> *outDynamicDtalLights = nullptr,
-        const EditorRuntimeLogFn &log = {});
+        const EditorLevelEntityPreviewOptions &options);
     EditorLevelEntityPickHit PickPreviewLevelEntity(
         const float origin[3], const float direction[3], const EditorAssetSource &assets,
         uint32_t categoryMask, float timeSeconds, bool animate,
@@ -565,6 +565,38 @@ private:
         }
     };
 
+    struct LevelEntityUploadState;
+    struct LevelEntityPartTransform;
+    struct LevelEntityPickState;
+    void UploadLevelEntityPart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx);
+    void UploadLevelEntitySection(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                  size_t secIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntityTracedSection(LevelEntityUploadState &state, size_t entIdx,
+                                        size_t partIdx, const LevelEntityPartTransform &xf);
+    void UploadLevelEntitySectionOverlay(LevelEntityUploadState &state,
+                                         const EditorPreviewModel &model, bool promoteToTraced);
+    void UploadLevelEntitySimplePart(LevelEntityUploadState &state, size_t entIdx, size_t partIdx,
+                                     const LevelEntityPartTransform &xf);
+    void TryBuildLevelEntitySectionDtal(LevelEntityUploadState &state,
+                                        const LevelEntityPartTransform &xf,
+                                        bool forceEnvBase, EditorSurfaceKind kind,
+                                        bool hasAuthoredNormals);
+    struct RootJointLookup
+    {
+        const EditorLevelEntity *ent = nullptr;
+        const EditorAssetSource *assets = nullptr;
+        float timeSeconds = 0.0f;
+        bool animate = false;
+        const uint8_t *palette768 = nullptr;
+    };
+    void ResolveLevelEntityRootJoints(const RootJointLookup &lookup,
+                                      const std::vector<EditorPreviewModelJointPose> *&outBase,
+                                      const std::vector<EditorPreviewModelJointPose> *&outAnim);
+    void PickLevelEntityPart(LevelEntityPickState &state, size_t entIdx, size_t partIdx);
+    void PickLevelEntitySections(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                 const LevelEntityPartTransform &xf);
+    void PickLevelEntitySimpleMesh(LevelEntityPickState &state, size_t entIdx, size_t partIdx,
+                                   const LevelEntityPartTransform &xf);
     void ClearDynamicMaterialCache();
     void InvalidatePreparedEmissiveCache();
     void ClearPreparedEmissiveCache();
