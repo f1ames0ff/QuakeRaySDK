@@ -1497,7 +1497,199 @@ bool EditorApp::SelectPreviewModel(int32_t catalogIndex)
                   std::to_string(m_previewModel.frames.size()) + " frames)")
                      .c_str(),
                  this);
+    m_previewSubFrame = 0;
+    m_previewAnimTime = 0.0f;
     return true;
+}
+
+namespace
+{
+
+std::string NormalizeModelLookupKey(std::string_view raw)
+{
+    std::string s = LowercaseName(NormalizeEditorAssetPath(raw));
+    if (s.rfind("skins/", 0u) == 0u)
+    {
+        s.erase(0u, 6u);
+    }
+    if (s.size() > 5u && s.compare(s.size() - 5u, 5u, ".skin") == 0)
+    {
+        s.resize(s.size() - 5u);
+    }
+    return s;
+}
+
+} // namespace
+
+bool EditorApp::SelectPreviewModelByPath(const std::string &modelPath, const std::string &skinName,
+                                         const std::string &animName)
+{
+    if (modelPath.empty())
+    {
+        return false;
+    }
+    const std::string want = LowercaseName(NormalizeEditorAssetPath(modelPath));
+    int32_t catalogIndex = -1;
+    for (size_t i = 0u; i < m_modelCatalog.size(); ++i)
+    {
+        if (LowercaseName(NormalizeEditorAssetPath(m_modelCatalog[i].path)) == want)
+        {
+            catalogIndex = int32_t(i);
+            break;
+        }
+    }
+
+    if (catalogIndex >= 0)
+    {
+        if (!SelectPreviewModel(catalogIndex))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        EditorPreviewModel loaded;
+        std::string error;
+        if (!LoadEditorPreviewModel(modelPath, m_assets,
+                                    m_palette.empty() ? nullptr : m_palette.data(), loaded, error))
+        {
+            PrintMessage(("preview model failed: " + error).c_str(), this);
+            Notify(error);
+            return false;
+        }
+        for (const EditorTexture &skin : loaded.skins)
+        {
+            EnsurePreviewSkinTexture(skin);
+            EnsureModelSkinMaterial(skin.name);
+        }
+        for (const EditorTexture &tex : loaded.surfaceTextures)
+        {
+            EnsurePreviewSkinTexture(tex);
+            EnsureModelSkinMaterial(tex.name);
+        }
+        for (const EditorPreviewModelSkinPreset &preset : loaded.skinPresets)
+        {
+            for (const auto &kv : preset.surfaceMaterials)
+            {
+                if (!kv.second.empty())
+                {
+                    EnsureModelSkinMaterial(kv.second);
+                }
+            }
+        }
+        m_previewModel = std::move(loaded);
+        m_previewModelLoaded = true;
+        m_selectedModelCatalog = -1;
+        m_previewModelPath = modelPath;
+        m_previewModelFrame = 0;
+        m_previewModelSection = 0;
+        m_previewSubFrame = 0;
+        m_previewAnimTime = 0.0f;
+        SelectPreviewModelSkin(0);
+        ResetPreviewView();
+    }
+
+    if (!animName.empty())
+    {
+        const std::string wantAnim = LowercaseName(animName);
+        for (size_t i = 0u; i < m_previewModel.frames.size(); ++i)
+        {
+            if (LowercaseName(m_previewModel.frames[i].name) == wantAnim)
+            {
+                m_previewModelFrame = int32_t(i);
+                break;
+            }
+        }
+    }
+    if (!skinName.empty() && !m_previewModel.skinPresets.empty())
+    {
+        const std::string wantExact = LowercaseName(NormalizeEditorAssetPath(skinName));
+        const std::string wantNorm = NormalizeModelLookupKey(skinName);
+        for (size_t i = 0u; i < m_previewModel.skinPresets.size(); ++i)
+        {
+            const std::string presetLower =
+                LowercaseName(NormalizeEditorAssetPath(m_previewModel.skinPresets[i].name));
+            if (presetLower == wantExact || NormalizeModelLookupKey(presetLower) == wantNorm)
+            {
+                SelectPreviewModelSkin(int32_t(i));
+                break;
+            }
+        }
+    }
+    m_previewSubFrame = 0;
+    m_previewAnimTime = 0.0f;
+    return true;
+}
+
+bool EditorApp::SelectLevelEntityPart(int32_t entityIndex, int32_t partIndex)
+{
+    if (entityIndex < 0 || size_t(entityIndex) >= m_scene.levelEntities.size())
+    {
+        return false;
+    }
+    const EditorLevelEntity &ent = m_scene.levelEntities[size_t(entityIndex)];
+    if (ent.parts.empty())
+    {
+        return false;
+    }
+    const int32_t clampedPart = std::clamp(partIndex, 0, int32_t(ent.parts.size()) - 1);
+    m_selectedLevelEntity = entityIndex;
+    m_selectedLevelEntityPart = clampedPart;
+    const EditorLevelEntityPart &part = ent.parts[size_t(clampedPart)];
+    if (part.modelPath.empty())
+    {
+        return false;
+    }
+    return SelectPreviewModelByPath(part.modelPath, part.skinName, part.animName);
+}
+
+void EditorApp::FocusCameraOnLevelEntity(int32_t entityIndex)
+{
+    if (entityIndex < 0 || size_t(entityIndex) >= m_scene.levelEntities.size())
+    {
+        return;
+    }
+    const EditorLevelEntity &ent = m_scene.levelEntities[size_t(entityIndex)];
+    const float cosPitch = std::cos(m_cameraPitch);
+    const float forward[3] = {
+        cosPitch * std::cos(m_cameraYaw),
+        cosPitch * std::sin(m_cameraYaw),
+        std::sin(m_cameraPitch),
+    };
+    constexpr float kFocusDist = 140.0f;
+    for (int a = 0; a < 3; ++a)
+    {
+        m_cameraPosition[a] = ent.origin[a] - forward[a] * kFocusDist;
+        m_pickPoint[a] = ent.origin[a];
+    }
+    m_hasPickPoint = true;
+    m_pickCluster = ResolveEditorLightCluster(m_scene, ent.origin);
+}
+
+int32_t EditorApp::FindBoundLightIndexForEntityName(const std::string &entityName)
+{
+    if (entityName.empty())
+    {
+        return -1;
+    }
+    const std::string target = LowercaseName(entityName);
+    auto search = [&](const std::vector<EditorLight> &lights) -> int32_t {
+        for (size_t i = 0u; i < lights.size(); ++i)
+        {
+            if (!lights[i].entityName.empty() && LowercaseName(lights[i].entityName) == target)
+            {
+                return int32_t(i);
+            }
+        }
+        return -1;
+    };
+    int32_t idx = search(m_scene.lights);
+    if (idx < 0 && !m_scene.bspLightsExtracted)
+    {
+        EnsureBspLightsExtracted();
+        idx = search(m_scene.lights);
+    }
+    return idx;
 }
 
 void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
@@ -1674,6 +1866,8 @@ struct PreviewSectionUploadContext
     const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> *resolveOverlayMat =
         nullptr;
     const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
+    uint64_t baseUniqueId = 0x70000000u;
+    uint64_t baseBackingUniqueId = 0x71000000u;
 };
 
 struct PreviewSectionState
@@ -1721,7 +1915,7 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     const bool isEnvBase =
         sec.baseStageIndex < sec.stages.size() && sec.stages[sec.baseStageIndex].isEnvironment;
     QrGeometryUploadInfo upload = {};
-    upload.uniqueID = 0x70000000u + uint64_t(state.secIndex);
+    upload.uniqueID = ctx.baseUniqueId + uint64_t(state.secIndex);
     upload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
                    (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
@@ -1754,7 +1948,7 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
     std::vector<QrVertex> backingVerts = verts;
     OffsetEditorVerticesAlongSmoothNormals(backingVerts, sec.indices, -1.6f);
     QrGeometryUploadInfo backingUpload = {};
-    backingUpload.uniqueID = 0x71000000u + uint64_t(state.secIndex);
+    backingUpload.uniqueID = ctx.baseBackingUniqueId + uint64_t(state.secIndex);
     backingUpload.flags = QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT |
                           (sec.hasAuthoredNormals ? 0u : QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
     backingUpload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
@@ -1936,13 +2130,63 @@ void UploadOnePreviewModelSection(const PreviewSectionUploadContext &ctx, size_t
 }
 
 void UploadPreviewModelSections(const PreviewSectionUploadContext &ctx,
-                                const EditorPreviewModelFrame &frame)
+                                const std::vector<EditorPreviewModelSection> &sections)
 {
     std::vector<QrVertex> verts;
-    for (size_t s = 0; s < frame.sections.size(); s++)
+    for (size_t s = 0; s < sections.size(); s++)
     {
-        UploadOnePreviewModelSection(ctx, s, frame.sections[s], verts);
+        UploadOnePreviewModelSection(ctx, s, sections[s], verts);
     }
+}
+
+void Mat3MulApp(const float a[3][3], const float b[3][3], float out[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+}
+
+void Mat3TransposeMulApp(const float a[3][3], const float b[3][3], float out[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r][c] = a[0][r] * b[0][c] + a[1][r] * b[1][c] + a[2][r] * b[2][c];
+        }
+    }
+}
+
+void Mat3TransposeMulVecApp(const float m[3][3], const float v[3], float out[3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        out[r] = m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2];
+    }
+}
+
+int32_t MatchPresetSkinIndexApp(const EditorPreviewModel &model, const std::string &skinName)
+{
+    if (skinName.empty() || model.skinPresets.empty())
+    {
+        return 0;
+    }
+    const std::string wantExact = LowercaseName(NormalizeEditorAssetPath(skinName));
+    const std::string wantNorm = NormalizeModelLookupKey(skinName);
+    for (size_t i = 0u; i < model.skinPresets.size(); ++i)
+    {
+        const std::string p =
+            LowercaseName(NormalizeEditorAssetPath(model.skinPresets[i].name));
+        if (p == wantExact || NormalizeModelLookupKey(p) == wantNorm)
+        {
+            return int32_t(i);
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -1994,6 +2238,147 @@ void EditorApp::UploadOverlayGeometry(float timeSeconds)
     m_runtime.UploadWorldOverlays(m_instance, m_assets, cam, timeSeconds, &extraLists);
 }
 
+void EditorApp::UploadPreviewAssemblySiblings(
+    float timeSeconds, uint32_t cluster, float scale, const float worldCenter[3],
+    const float rotation[3][3], const EditorPreviewModelFrame &rootFrame,
+    const std::vector<EditorPreviewModelJointPose> *animJoints)
+{
+    if (!m_previewFullAssembly || m_selectedLevelEntity < 0 ||
+        size_t(m_selectedLevelEntity) >= m_scene.levelEntities.size())
+    {
+        return;
+    }
+    const EditorLevelEntity &ent = m_scene.levelEntities[size_t(m_selectedLevelEntity)];
+    if (ent.parts.size() <= 1u || m_selectedLevelEntityPart < 0 ||
+        size_t(m_selectedLevelEntityPart) >= ent.parts.size())
+    {
+        return;
+    }
+    const EditorLevelEntityPart &selPart = ent.parts[size_t(m_selectedLevelEntityPart)];
+    if (LowercaseName(NormalizeEditorAssetPath(selPart.modelPath)) !=
+        LowercaseName(NormalizeEditorAssetPath(m_previewModelPath)))
+    {
+        return;
+    }
+
+    const std::vector<EditorPreviewModelJointPose> *baseJoints =
+        (!m_previewModel.frames.empty() && !m_previewModel.frames[0].joints.empty())
+            ? &m_previewModel.frames[0].joints
+            : &rootFrame.joints;
+    const EditorCameraBasis cam = CameraBasis();
+    const QrMaterial cutoutBacking = GetCutoutBackingMaterial();
+    const std::function<bool(QrMaterial)> hasMaterialEmission = [this](QrMaterial mat) {
+        return HasPreviewMaterialEmission(m_previewMaterialBakes, m_runtime, mat);
+    };
+    const uint8_t *palettePtr = m_palette.empty() ? nullptr : m_palette.data();
+
+    for (size_t partIdx = 0u; partIdx < ent.parts.size(); ++partIdx)
+    {
+        if (int32_t(partIdx) == m_selectedLevelEntityPart)
+        {
+            continue;
+        }
+        const EditorLevelEntityPart &sib = ent.parts[partIdx];
+        if (sib.hidden || sib.modelPath.empty())
+        {
+            continue;
+        }
+        const EditorPreviewModel *sibModel =
+            m_runtime.GetOrLoadDecorationModel(sib.modelPath, m_assets, palettePtr, nullptr);
+        if (sibModel == nullptr || sibModel->frames.empty())
+        {
+            continue;
+        }
+
+        float sibWorldPos[3] = { sib.origin[0], sib.origin[1], sib.origin[2] };
+        float sibWorldRot[3][3] = {};
+        std::memcpy(sibWorldRot, sib.rotation, sizeof(sibWorldRot));
+        if (m_selectedLevelEntityPart == 0 && !sib.bindJoint.empty() && baseJoints != nullptr &&
+            animJoints != nullptr)
+        {
+            ComputeEditorJointDeltaTransform(*baseJoints, *animJoints, sib.bindJoint, ent.origin,
+                                             ent.rotation, sibWorldPos, sibWorldRot);
+        }
+
+        // Convert sibling world transform into selected part's local space, then shift by
+        // -rootFrame.center so it aligns with the preview orbit model.
+        const float relW[3] = {
+            sibWorldPos[0] - selPart.origin[0],
+            sibWorldPos[1] - selPart.origin[1],
+            sibWorldPos[2] - selPart.origin[2],
+        };
+        float relLocal[3] = {};
+        Mat3TransposeMulVecApp(selPart.rotation, relW, relLocal);
+        const float relScale = selPart.scale > 1.0e-5f ? (sib.scale / selPart.scale) : sib.scale;
+        relLocal[0] = (relLocal[0] / std::max(selPart.scale, 1.0e-5f)) - rootFrame.center[0];
+        relLocal[1] = (relLocal[1] / std::max(selPart.scale, 1.0e-5f)) - rootFrame.center[1];
+        relLocal[2] = (relLocal[2] / std::max(selPart.scale, 1.0e-5f)) - rootFrame.center[2];
+
+        float relRot[3][3] = {};
+        Mat3TransposeMulApp(selPart.rotation, sibWorldRot, relRot);
+        float finalRot[3][3] = {};
+        Mat3MulApp(rotation, relRot, finalRot);
+        float finalCenter[3] = {};
+        for (int row = 0; row < 3; ++row)
+        {
+            finalCenter[row] = worldCenter[row] +
+                               scale * (rotation[row][0] * relLocal[0] +
+                                        rotation[row][1] * relLocal[1] +
+                                        rotation[row][2] * relLocal[2]);
+        }
+
+        const int32_t sibSkin = MatchPresetSkinIndexApp(*sibModel, sib.skinName);
+        const EditorPreviewModelFrame &sibFrame = sibModel->frames[0];
+        if (!sibModel->hasMultiSections || sibFrame.sections.empty())
+        {
+            continue;
+        }
+        const std::function<QrMaterial(const std::string &, const EditorMaterialParams &, bool)>
+            resolveSibMat = [this, sibModel](const std::string &name,
+                                             const EditorMaterialParams &p, bool forceEnvBase) {
+                for (const EditorTexture &tex : sibModel->surfaceTextures)
+                {
+                    if (LowercaseName(NormalizeEditorAssetPath(tex.name)) ==
+                        LowercaseName(NormalizeEditorAssetPath(name)))
+                    {
+                        EnsurePreviewSkinTexture(tex);
+                        break;
+                    }
+                }
+                return ResolvePreviewMaterial(name, p, forceEnvBase);
+            };
+        const std::function<QrMaterial(const EditorOverlayMaterialRequest &)> resolveSibOverlay =
+            [this, sibModel](const EditorOverlayMaterialRequest &request) {
+                const std::vector<const std::vector<EditorTexture> *> extraLists = {
+                    &sibModel->surfaceTextures,
+                    &sibModel->skins,
+                };
+                EditorOverlayMaterialRequest req = request;
+                req.extraTextureLists = &extraLists;
+                return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene,
+                                                                      req);
+            };
+        PreviewSectionUploadPose sibPose{ cluster, sibSkin, scale * relScale, {}, {} };
+        std::memcpy(sibPose.rotation, finalRot, sizeof(sibPose.rotation));
+        std::memcpy(sibPose.worldCenter, finalCenter, sizeof(sibPose.worldCenter));
+        const PreviewSectionUploadContext sibCtx{
+            m_instance,
+            sibModel,
+            &sibPose,
+            &cam,
+            timeSeconds,
+            &m_materials,
+            cutoutBacking,
+            &resolveSibMat,
+            &resolveSibOverlay,
+            &hasMaterialEmission,
+            0x70800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
+            0x71800000ull + (uint64_t(partIdx & 0xFFu) << 12u),
+        };
+        UploadPreviewModelSections(sibCtx, sibFrame.sections);
+    }
+}
+
 void EditorApp::UploadPreviewModel(float timeSeconds)
 {
     if (!IsModelPreviewActive() || m_instance == nullptr)
@@ -2005,16 +2390,28 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0,
                            m_previewModel.frames.size() - 1);
     const EditorPreviewModelFrame &frame = m_previewModel.frames[frameIdx];
+    const bool hasGroupPoses = !frame.groupPoses.empty();
+    const size_t subIdx = hasGroupPoses
+                              ? std::clamp<size_t>(size_t(std::max(0, m_previewSubFrame)), 0u,
+                                                   frame.groupPoses.size() - 1u)
+                              : 0u;
+    const EditorPreviewModelGroupPose *groupPose =
+        hasGroupPoses ? &frame.groupPoses[subIdx] : nullptr;
+    const auto &activeSections = groupPose != nullptr ? groupPose->sections : frame.sections;
+    const auto &activeVerts = groupPose != nullptr ? groupPose->vertices : frame.vertices;
+    const auto &activeIndices = groupPose != nullptr ? groupPose->indices : frame.indices;
+    const auto *activeJoints =
+        (groupPose != nullptr && !groupPose->joints.empty()) ? &groupPose->joints : &frame.joints;
 
     float worldCenter[3] = {};
     float scale = 1.0f;
     float rotation[3][3] = {};
     if (IsEntityFxPreviewActive())
     {
-        const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
-        std::copy_n(frame.worldCenter, 3, worldCenter);
-        scale = frame.visualScale;
-        std::memcpy(rotation, frame.rotation, sizeof(rotation));
+        const EntityFxPreviewFrame fxFrame = ComputeEntityFxPreviewFrame();
+        std::copy_n(fxFrame.worldCenter, 3, worldCenter);
+        scale = fxFrame.visualScale;
+        std::memcpy(rotation, fxFrame.rotation, sizeof(rotation));
     }
     else
     {
@@ -2031,7 +2428,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     }
     std::vector<QrVertex> verts;
 
-    if (m_previewModel.hasMultiSections && !frame.sections.empty())
+    if (m_previewModel.hasMultiSections && !activeSections.empty())
     {
         PreviewSectionUploadPose pose{ cluster, m_previewModelSkin, scale, {}, {} };
         std::memcpy(pose.rotation, rotation, sizeof(pose.rotation));
@@ -2055,12 +2452,17 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
             &m_materials, cutoutBacking, &resolveMat, &resolveOverlayMat,
             &hasMaterialEmission,
         };
-        UploadPreviewModelSections(secCtx, frame);
+        UploadPreviewModelSections(secCtx, activeSections);
+        if (m_editorMode == EditorMode::Material && m_materialTab == 1)
+        {
+            UploadPreviewAssemblySiblings(timeSeconds, cluster, scale, worldCenter, rotation, frame,
+                                          activeJoints);
+        }
         m_previewMaterialBakes.EndPass(m_instance);
         return;
     }
 
-    if (m_previewModel.skins.empty() || frame.vertices.empty() || frame.indices.empty())
+    if (m_previewModel.skins.empty() || activeVerts.empty() || activeIndices.empty())
     {
         m_previewMaterialBakes.EndPass(m_instance);
         return;
@@ -2076,7 +2478,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         params = m_materials.At(size_t(m_previewMaterialIndex));
     }
 
-    verts = frame.vertices;
+    verts = activeVerts;
     for (QrVertex &v : verts)
     {
         v.cluster = cluster;
@@ -2089,8 +2491,8 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
     upload.vertexCount = uint32_t(verts.size());
     upload.pVertices = verts.data();
-    upload.indexCount = uint32_t(frame.indices.size());
-    upload.pIndices = frame.indices.data();
+    upload.indexCount = uint32_t(activeIndices.size());
+    upload.pIndices = activeIndices.data();
     upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = ResolvePreviewMaterial(skinName, params);
@@ -2301,6 +2703,11 @@ void EditorApp::UnloadSceneResources()
     m_previewModelLoaded = false;
     m_previewMaterialIndex = -1;
     m_previewModel = EditorPreviewModel{};
+    m_selectedLevelEntity = -1;
+    m_selectedLevelEntityPart = 0;
+    m_previewSubFrame = 0;
+    m_previewAnimTime = 0.0f;
+    m_previewLevelEntityDtalLights.clear();
     ResetPhysicsRuntimeResources();
 
     m_previewMaterialBakes.Destroy(m_instance);
@@ -2813,6 +3220,33 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         {
             m_previewYaw += deltaSeconds * 0.65f;
         }
+        if (IsModelPreviewActive() && m_previewAnimate && m_editorMode == EditorMode::Material &&
+            m_materialTab == 1 && !m_previewModel.frames.empty())
+        {
+            const size_t fIdx = std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0u,
+                                                   m_previewModel.frames.size() - 1u);
+            const auto &gps = m_previewModel.frames[fIdx].groupPoses;
+            if (gps.size() > 1u)
+            {
+                m_previewAnimTime += std::max(0.0f, deltaSeconds);
+                double total = 0.0;
+                for (const EditorPreviewModelGroupPose &gp : gps)
+                {
+                    total += std::max(0.01, double(gp.intervalSeconds));
+                }
+                double t = total > 0.0 ? std::fmod(double(m_previewAnimTime), total) : 0.0;
+                for (size_t i = 0u; i < gps.size(); ++i)
+                {
+                    const double step = std::max(0.01, double(gps[i].intervalSeconds));
+                    if (t < step)
+                    {
+                        m_previewSubFrame = int32_t(i);
+                        break;
+                    }
+                    t -= step;
+                }
+            }
+        }
         AdvancePhysicsPreview(deltaSeconds);
         AdvanceEntityFxPreview(deltaSeconds);
         StepMapEntityEffects(deltaSeconds);
@@ -2821,7 +3255,6 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UpdateOverlayGrab();
         UploadSun();
         UploadLights();
-        UploadEmissiveLights();
         m_runtime.StepAndUploadLevelEffects(m_instance, m_cameraPosition, deltaSeconds);
         RefreshEntityFxPreviewEmitters();
         m_runtime.UploadParticleSystems(
@@ -3655,13 +4088,28 @@ void EditorApp::SubmitSceneFrame()
             UploadOverlayGeometry(float(draw.currentTime));
         }
         UploadPreviewModel(float(draw.currentTime));
+        m_previewLevelEntityDtalLights.clear();
         if (!isolateModel)
         {
             m_runtime.UploadDynamicDecorations(
                 m_instance, m_assets, CameraBasis(), float(draw.currentTime), m_material,
                 [this](const char *msg) { PrintMessage(msg, this); },
                 m_palette.size() >= 768 ? m_palette.data() : nullptr);
+            if (m_showDynamicLevelEntities && !m_scene.levelEntities.empty())
+            {
+                EditorLevelEntityPreviewOptions entOpts;
+                entOpts.categoryMask = m_levelEntityCategoryMask;
+                entOpts.animate = m_previewAnimate;
+                entOpts.palette768 = m_palette.size() >= 768 ? m_palette.data() : nullptr;
+                entOpts.activeMaterialsDoc = &m_materialsDocument;
+                entOpts.baseMaterialsDoc = &m_baseMaterialsDocument;
+                m_runtime.UploadPreviewLevelEntities(
+                    m_instance, m_assets, CameraBasis(), float(draw.currentTime), m_material,
+                    entOpts, &m_previewLevelEntityDtalLights,
+                    [this](const char *msg) { PrintMessage(msg, this); });
+            }
         }
+        UploadEmissiveLights();
         UploadDistortions();
     }
 
@@ -5446,7 +5894,8 @@ void EditorApp::RefreshGeneratedLightsIfSettingsChanged()
 void EditorApp::UploadEmissiveLights()
 {
     m_runtime.UploadEmissiveLights(
-        m_instance, float(m_frameTimeSeconds), nullptr,
+        m_instance, float(m_frameTimeSeconds),
+        m_previewLevelEntityDtalLights.empty() ? nullptr : &m_previewLevelEntityDtalLights,
         [this](const char *msg) { PrintMessage(msg, this); });
 }
 
@@ -6989,6 +7438,63 @@ bool EditorApp::TryPickDecorationMaterial(const EditorFacePick &facePick, const 
     return true;
 }
 
+bool EditorApp::TryPickLevelEntity(const EditorFacePick &facePick, const float direction[3])
+{
+    if (!m_showDynamicLevelEntities || m_scene.levelEntities.empty() ||
+        (m_editorMode != EditorMode::Material && m_editorMode != EditorMode::Light))
+    {
+        return false;
+    }
+    const EditorLevelEntityPickHit hit = m_runtime.PickPreviewLevelEntity(
+        m_cameraPosition, direction, m_assets, m_levelEntityCategoryMask, float(m_frameTimeSeconds),
+        m_previewAnimate, m_palette.size() >= 768 ? m_palette.data() : nullptr);
+    const float faceDist = (facePick.surface >= 0) ? facePick.distance : 1.0e30f;
+    if (!hit.hit || hit.distance >= faceDist)
+    {
+        return false;
+    }
+
+    m_selectedLevelEntity = hit.entityIndex;
+    m_selectedLevelEntityPart = hit.partIndex;
+    m_hasPickPoint = true;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        m_pickPoint[axis] = m_cameraPosition[axis] + direction[axis] * hit.distance;
+    }
+    m_pickCluster = ResolveEditorLightCluster(m_scene, m_pickPoint);
+
+    if (m_editorMode == EditorMode::Light && !hit.linkedLightEntityName.empty())
+    {
+        const int32_t lightIdx = FindBoundLightIndexForEntityName(hit.linkedLightEntityName);
+        if (lightIdx >= 0)
+        {
+            SelectLight(lightIdx, false);
+            m_lightTab = static_cast<int32_t>(EditorLightTab::Entity);
+            PrintMessage(("pick: bound light " + hit.linkedLightEntityName).c_str(), this);
+            return true;
+        }
+    }
+
+    const int32_t matIdx = hit.materialName.empty() ? -1 : m_materials.IndexOf(hit.materialName);
+    m_selectedSurface = -1;
+    m_selectedFace = -1;
+    m_selectedSurfaceIslands.clear();
+    m_selectedSurfaceFaces.clear();
+    m_selectedLight = -1;
+    m_selectedCustomLight = -1;
+    m_selectedLights.clear();
+    m_selectedCustomLights.clear();
+    if (matIdx >= 0)
+    {
+        m_selectedMaterial = matIdx;
+    }
+    PrintMessage(("pick: level entity " + m_scene.levelEntities[size_t(hit.entityIndex)].name +
+                  (hit.materialName.empty() ? "" : (" (" + hit.materialName + ")")))
+                     .c_str(),
+                 this);
+    return true;
+}
+
 void EditorApp::Pick()
 {
     if (m_choosingMode || !HasPickableSceneContent())
@@ -7009,6 +7515,7 @@ void EditorApp::Pick()
     const EditorFacePick facePick =
         PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials, selectable);
     if (TryHandleModeSpecificPick(facePick, direction) ||
+        TryPickLevelEntity(facePick, direction) ||
         TryPickDecorationMaterial(facePick, direction))
     {
         return;
@@ -10771,6 +11278,8 @@ EditorLevelLight EditorApp::LevelLight(const EditorLight &light, bool isCustom) 
         level.className = (!light.className.empty() && LowercaseName(light.className) != "custom")
                               ? light.className
                               : std::string("light");
+        level.entityName = light.entityName;
+        level.dynamicEntity = light.dynamicEntity;
     }
 
     level.hasOffset = light.hasOffset;
