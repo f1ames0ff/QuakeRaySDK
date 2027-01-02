@@ -87,7 +87,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
 
     if (globalUniform.cameraMediaType == MEDIA_TYPE_WATER ||
         globalUniform.cameraMediaType == MEDIA_TYPE_ACID ||
-        globalUniform.debugShowFlags != 0u)
+        (globalUniform.debugShowFlags & ~uint(DEBUG_SHOW_FLAG_RAY_STATS)) != 0u)
     {
         return;
     }

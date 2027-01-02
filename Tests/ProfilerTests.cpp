@@ -280,6 +280,8 @@ void TestCsvAndRecorder()
     Require(std::strstr(shBuf.data(), "host_total") == nullptr, "stats header skips gauge scopes");
     Require(std::strstr(shBuf.data(), ",cpu.draw.cpu_pass_0_avg_ms,cpu.draw.cpu_pass_0_max_ms") != nullptr,
             "stats header includes sanitized draw passes");
+    Require(std::strstr(shBuf.data(), ",gpu.water_caustics_ms,gpu.water_murk_ms,gpu.liquid_waves_ms,rays_water") != nullptr,
+            "stats header includes water timings and rays_water");
 
     QrProfilerSnapshot snap {};
     snap.haveRenderer = QR_TRUE;
@@ -290,6 +292,12 @@ void TestCsvAndRecorder()
     snap.renderer.apiCallsGeometry = 4;
     snap.renderer.apiCallsRasterized = 3;
     snap.renderer.apiCallsLights = 1;
+    snap.renderer.raysWater = 420;
+    snap.haveWater = QR_TRUE;
+    snap.water.valid = QR_TRUE;
+    snap.water.waterCausticsMs = 1.25f;
+    snap.water.waterMurkMs = 0.50f;
+    snap.water.liquidWavesMs = 0.125f;
     snap.haveReport = QR_TRUE;
     snap.report.valid = QR_TRUE;
     snap.report.scopeCount = qrProfilerGetScopeCount();
@@ -300,6 +308,7 @@ void TestCsvAndRecorder()
     std::vector<char> srBuf(srLen + 1u);
     qrProfilerFormatStatsCsvRow(1.25, &snap, srBuf.data(), (uint32_t)srBuf.size());
     Require(CountCsvColumns(shBuf.data()) == CountCsvColumns(srBuf.data()), "stats header and row column counts match");
+    Require(std::strstr(srBuf.data(), ",1.250,0.500,0.125,420") != nullptr, "stats row includes water timings and rays_water");
 
     const uint32_t bhLen = qrProfilerFormatBenchCsvHeader(nullptr, 0);
     std::vector<char> bhBuf(bhLen + 1u);

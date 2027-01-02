@@ -3086,11 +3086,16 @@ void RhiRtComposePass::RecordComposePostFilterPasses(const RenderInputs &inputs,
         {
             RequireImageUnorderedAccess(pCommandList, target, FB_IMAGE_INDEX_FINAL);
             RequireImageUnorderedAccess(pCommandList, target, FB_IMAGE_INDEX_SCREEN_EMISSION);
-            const uint32_t checkerboardPush = 1u;
+            const uint32_t basePush = mode.fuseInterleave ? 1u : 0u;
             RecordDispatchIndirect(pCommandList, checkerboardTilesPipeline,
                                    { target.checkerboardSet, target.uniformSet, target.checkerboardTilesSet },
                                    inputs.pReflRefrIndirectArgs, 0u,
-                                   &checkerboardPush, sizeof(checkerboardPush));
+                                   &basePush, sizeof(basePush));
+            const uint32_t complexPush = basePush | 2u;
+            RecordDispatchIndirect(pCommandList, checkerboardTilesPipeline,
+                                   { target.checkerboardSet, target.uniformSet, target.checkerboardTilesSet },
+                                   inputs.pReflRefrIndirectArgs, 4u * sizeof(uint32_t),
+                                   &complexPush, sizeof(complexPush));
         }
     }
     else

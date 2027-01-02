@@ -302,182 +302,18 @@ float3 getWaterNormalEnhanced(
 
 #if defined(Q2_REFL_REFR_SHADER)
 
-float waterHash21(float2 p)
-{
-    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
-}
-
-float waterValueNoise(float2 p)
-{
-    const float2 i = floor(p);
-    const float2 f = frac(p);
-    const float2 u = f * f * (3.0 - 2.0 * f);
-
-    const float a = waterHash21(i);
-    const float b = waterHash21(i + float2(1.0, 0.0));
-    const float c = waterHash21(i + float2(0.0, 1.0));
-    const float d = waterHash21(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
-
-float evalWaterFoamFbm(
-    const float2 planeUV,
-    const float flowTime,
-    const float foamScale,
-    const bool isVerticalPlane)
-{
-    float2 posUV;
-    if (isVerticalPlane)
-    {
-        posUV = float2(planeUV.x * 3.8, planeUV.y * 2.1) * foamScale +
-                float2(0.0, -flowTime * 2.2);
-    }
-    else
-    {
-        posUV = planeUV * (2.6 * foamScale) + float2(flowTime * 0.25, flowTime * 0.18);
-    }
-
-    const float n1 = waterValueNoise(posUV);
-    const float n2 = waterValueNoise(posUV * 2.31 + float2(5.2, 1.3));
-    const float n3 = waterValueNoise(posUV * 5.17 + float2(-2.7, 3.8));
-    return 0.55 * n1 + 0.30 * n2 + 0.15 * n3;
-}
-
-float sampleWaterFoamPattern(
-    const float3 hitPos,
-    const float3 orientedGeomN,
-    const float flowTime,
-    const float foamScale,
-    const float edgeMask,
-    const bool isWaterfall)
-{
-    const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
-    float3 axisX;
-    float3 axisY;
-    buildWaterTriplanarFrame(worldUp, axisX, axisY);
-
-    const float px = dot(hitPos, axisX);
-    const float py = dot(hitPos, axisY);
-    const float pz = dot(hitPos, worldUp);
-
-    float3 tw = float3(
-        abs(dot(orientedGeomN, axisX)),
-        abs(dot(orientedGeomN, axisY)),
-        abs(dot(orientedGeomN, worldUp)));
-    const float verticality = 1.0 - tw.z;
-    tw = tw * tw;
-    tw = tw * tw;
-    tw /= max(tw.x + tw.y + tw.z, 1e-5);
-
-    const bool sideFlowsDown = isWaterfall || (verticality > 0.35);
-    float fbm = 0.0;
-    if (tw.x > 0.005)
-    {
-        fbm += tw.x * evalWaterFoamFbm(float2(py, -pz), flowTime, foamScale, sideFlowsDown);
-    }
-    if (tw.y > 0.005)
-    {
-        fbm += tw.y * evalWaterFoamFbm(float2(px, -pz), flowTime, foamScale, sideFlowsDown);
-    }
-    if (tw.z > 0.005)
-    {
-        fbm += tw.z * evalWaterFoamFbm(float2(px, py), flowTime, foamScale, false);
-    }
-
-    const float lap = isWaterfall ? 0.0 : (sin(flowTime * 1.4 + (px + py) * 1.8) * 0.08 * tw.z);
-    const float shoreBand = smoothstep(0.05, 0.92, saturate(edgeMask + lap));
-    const float lace = smoothstep(lerp(0.68, 0.14, shoreBand), lerp(0.86, 0.42, shoreBand), fbm);
-    const float solidRim = smoothstep(0.76, 0.96, shoreBand) * (0.65 + 0.35 * fbm);
-    return saturate(max(lace * shoreBand, solidRim));
-}
-
-float computeWaterEdgeProximity(
-    const float3 hitPos,
-    const float3 orientedGeomN,
-    const float3 trueTriN,
-    const float3 flowRight,
-    const float3 flowDir,
-    const bool isWaterfall,
-    const float foamWidth,
-    const int2 pix)
-{
-    const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
-    if (length(hitPos - globalUniform.cameraPosition.xyz) > 24.0 * unitScale)
-    {
-        return 0.0;
-    }
-    const float maxD = max(foamWidth, 0.02);
-    const uint solidMask = globalUniform.rayCullMaskWorld & (~INSTANCE_MASK_REFRACT);
-    const float lift = 0.01 * unitScale;
-    const float3 probeOrigin = hitPos + trueTriN * lift;
-
-    const float depthMax = isWaterfall ? (maxD * 0.55) : (maxD * 0.85);
-    const float dBack = max(traceClearance(probeOrigin, -trueTriN, depthMax + lift, solidMask) - lift, 0.0);
-    float normDist = saturate(dBack / max(depthMax, 1e-3));
-    if (normDist <= 0.30)
-    {
-        return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
-    }
-
-    const float sideSign = (((pix.x + pix.y) & 1) == 0) ? 1.0 : -1.0;
-    const float flowDownMax = isWaterfall ? (maxD * 1.45) : maxD;
-    const float3 probeDirs[2] = {
-        isWaterfall ? flowDir : safeNormalize(flowDir * sideSign - orientedGeomN * 0.12),
-        isWaterfall ? flowRight : safeNormalize(flowRight * sideSign - orientedGeomN * 0.12),
-    };
-    const float probeMaxDs[2] = { flowDownMax, maxD };
-
-    [unroll]
-    for (int p = 0; p < 2; p++)
-    {
-        const float dProbe = traceClearance(probeOrigin, probeDirs[p], probeMaxDs[p], solidMask);
-        normDist = min(normDist, saturate(dProbe / max(probeMaxDs[p], 1e-3)));
-    }
-
-    return pow(1.0 - smoothstep(0.0, 1.0, normDist), 1.35);
-}
-
-bool waterSurfaceLightVisible(const float3 surfPos, const float3 direction, const float distance, const uint solidMask)
-{
-    const float eps = 2.5e-4 * max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
-    if (distance <= 2.0 * eps)
-    {
-        return true;
-    }
-    return !hasClearanceBlocker(surfPos, direction, eps, distance - eps, solidMask);
-}
-
 float3 shadeWaterSurfaceLighting(
     const ShHitInfo surfHit,
     const float3 orientedGeomN,
-    const float3 trueTriN,
-    const float3 surfAlbedo,
-    const int2 pix)
+    const float3 surfAlbedo)
 {
-    Surface surf = hitInfoToSurface_Indirect(surfHit, (float3)0.0);
-    surf.normalGeom = orientedGeomN;
-    surf.normal = orientedGeomN;
-    surf.position = surfHit.hitPosition;
-    surf.albedo = surfAlbedo;
-    surf.roughness = 1.0;
-
-    // Froxel replacement of direct + ambient, counted once (TransparencyFroxels.hlsli), like the
-    // painted glass (GlassPaint.hlsli). The froxel field is weighted with the same two-sided wrap
-    // kernel the direct lights use below (0.75 max(n.l, 0) + 0.25 max(-n.l, 0), Lambert 1 / PI),
-    // which for an L1 field is 0.75 E(n) + 0.25 E(-n); an isotropic field keeps its E / PI exactly
-    // like glass. Full froxel coverage (>= 0.999) returns early without tracing the direct shadow
-    // rays, while invalid probes (sh[0][0] < 0), disabled froxels, or points outside the froxel
-    // frustum fall through to the traced lighting.
-    bool   hasFroxel = false;
-    float3 froxelLight = (float3)0.0;
-    float  froxelBlend = 0.0;
+    // Optional animated water texture overlay lit strictly with 0 BVH rays via
+    // TransparencyFroxels / LightVolume SH / sky ambient (shoreline foam removed).
     if (globalUniform.transparencyFroxelParams.x != 0u)
     {
         float froxSh[4][3];
         float froxFade;
-        if (q2SampleTransparencyFroxelSh(surf.position, froxSh, froxFade))
+        if (q2SampleTransparencyFroxelSh(surfHit.hitPosition, froxSh, froxFade))
         {
             if (globalUniform.transparencyFroxelParams.x == 2u)
             {
@@ -486,90 +322,39 @@ float3 shadeWaterSurfaceLighting(
 
             const float3 froxelWrap = 0.75 * q2TransparencyFroxelIrradiance(froxSh, orientedGeomN) +
                                       0.25 * q2TransparencyFroxelIrradiance(froxSh, -orientedGeomN);
-            froxelLight = froxelWrap * (1.0 / M_PI);
-            froxelBlend = q2TransparencyFroxelBlendWeight(froxFade);
-            hasFroxel = true;
+            const float froxelBlend = q2TransparencyFroxelBlendWeight(froxFade);
             if (froxelBlend >= 0.999)
             {
-                return max(surfAlbedo * froxelLight, (float3)0.0);
+                return max(surfAlbedo * (froxelWrap * (1.0 / M_PI)), (float3)0.0);
             }
-        }
-    }
 
-    const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
-    const uint solidMask = globalUniform.rayCullMaskWorld & (~INSTANCE_MASK_REFRACT);
-    const float3 frontPos = surfHit.hitPosition + trueTriN * (5e-4 * unitScale);
-    const float3 backPos = surfHit.hitPosition - trueTriN * (5e-4 * unitScale);
-
-    float3 direct = (float3)0.0;
-    if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(surf.cluster))
-    {
-        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
-        const LightSample light = sampleDirectionalLight(sun, surf.position, float2(0.5, 0.5));
-        const float3 direction = safeNormalize(light.position - surf.position);
-        const float nDotL = dot(orientedGeomN, direction);
-        const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
-        if (wrap > 0.0)
-        {
-            const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
-            const float dist = length(light.position - startPos);
-            if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
+            float3 ambient = (surfHit.cluster == 0u || q2ClusterSeesSky(surfHit.cluster))
+                ? getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD)
+                : (float3)0.0;
+            if (globalUniform.lightVolumeParams.x > 0.5)
             {
-                const float3 color = boostChroma(light.color);
-                direct += light.dw * wrap * color * evalBRDFLambertian(1.0);
+                float lvSh[4][3];
+                if (q2SampleLightVolumeShChebyshev(surfHit.hitPosition, lvSh))
+                {
+                    ambient = max(q2EvalLightVolumeShIrradiance(lvSh, orientedGeomN) * (1.0 / M_PI), (float3)0.0);
+                }
             }
+            return max(surfAlbedo * lerp(ambient, froxelWrap * (1.0 / M_PI), froxelBlend), (float3)0.0);
         }
     }
 
-    const int  gridCell = q2GetLightGridCell(surf.position);
-    const uint gridCount = q2GetLightGridCount(gridCell);
-    const uint candidateCount = min(gridCount, uint(SMOKE_CLUSTER_SCAN));
-
-    for (uint i = 0u; i < candidateCount; i++)
-    {
-        const uint index = q2GetLightGridLight(gridCell, i);
-        if (index == uint(LIGHT_INDEX_NONE) ||
-            index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
-            index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
-        {
-            continue;
-        }
-        float memberPdf = 1.0;
-        const LightSample light = sampleLightNee(lightSources[index], surf.position,
-                                               float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
-        const float3 direction = safeNormalize(light.position - surf.position);
-        const float nDotL = dot(orientedGeomN, direction);
-        const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
-        if (light.dw > 0.0 && wrap > 0.0)
-        {
-            const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
-            const float dist = length(light.position - startPos);
-            if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
-            {
-                const float3 color = boostChroma(light.color);
-                direct += light.dw * wrap * color * evalBRDFLambertian(1.0) / max(memberPdf, 1e-9);
-            }
-        }
-    }
-
-    float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+    float3 ambient = (surfHit.cluster == 0u || q2ClusterSeesSky(surfHit.cluster))
         ? getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD)
         : (float3)0.0;
     if (globalUniform.lightVolumeParams.x > 0.5)
     {
         float lvSh[4][3];
-        if (q2SampleLightVolumeShChebyshev(surf.position, lvSh))
+        if (q2SampleLightVolumeShChebyshev(surfHit.hitPosition, lvSh))
         {
             ambient = max(q2EvalLightVolumeShIrradiance(lvSh, orientedGeomN) * (1.0 / M_PI), (float3)0.0);
         }
     }
-
-    float3 totalLight = direct + ambient;
-    if (hasFroxel)
-    {
-        totalLight = lerp(totalLight, froxelLight, froxelBlend);
-    }
-    return max(surfAlbedo * totalLight, (float3)0.0);
+    return max(surfAlbedo * ambient, (float3)0.0);
 }
 
 float4 shadeWaterSurfaceLayer(
@@ -586,16 +371,9 @@ float4 shadeWaterSurfaceLayer(
     const float3 orientedGeomN,
     const float3 trueTriN,
     const float3 waterN,
-    const bool isWaterfall,
-    const float dynamicWaveFoam,
-    const bool useEnhancedWater,
-    const bool isSlime,
-    const int2 pix)
+    const bool useEnhancedWater)
 {
-    const float effectiveDynFoam = (globalUniform.fixedAlbedo.x == 0.0) ? saturate(dynamicWaveFoam) : 0.0;
-    const bool wantTex = useEnhancedWater && wp.textureBlend > 1e-4;
-    const bool wantEdgeFoam = useEnhancedWater && wp.foamIntensity > 1e-4;
-    if (!wantTex && !wantEdgeFoam && effectiveDynFoam <= 0.01)
+    if (!useEnhancedWater || wp.textureBlend <= 1e-4 || wTexId == MATERIAL_NO_TEXTURE)
     {
         return (float4)0.0;
     }
@@ -605,71 +383,34 @@ float4 shadeWaterSurfaceLayer(
     float verticality;
     buildWaterFlowBasis(orientedGeomN, flowRight, flowDir, verticality);
 
-    float3 texColor = (float3)0.0;
-    float texCov = 0.0;
-    if (wantTex && wTexId != MATERIAL_NO_TEXTURE)
+    const ShTriangle tr = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
+    const float3 weights = float3(1.0 - bary.x - bary.y, bary);
+    float2 uv = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], weights));
+    const float3 ripple = waterN - orientedGeomN;
+    uv += wp.scrollSpeed * globalUniform.time +
+          float2(dot(ripple, flowRight), dot(ripple, flowDir)) * 0.025;
+    const DerivativeSet derivs = getTriangleUVDerivativesFromRayCone(tr, trueTriN, rayCone, rayDir);
+    const float4 texSample = getTextureSampleDerivSet(wTexId, uv, derivs, 0);
+
+    float3 texColor = clamp(texSample.rgb * tr.materialColors[0].rgb, (float3)0.0, (float3)1.0);
+    if (wp.useCustomColor)
     {
-        const ShTriangle tr = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
-        const float3 weights = float3(1.0 - bary.x - bary.y, bary);
-        float2 uv = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], weights));
-        const float3 ripple = waterN - orientedGeomN;
-        uv += wp.scrollSpeed * globalUniform.time +
-              float2(dot(ripple, flowRight), dot(ripple, flowDir)) * 0.025;
-        const DerivativeSet derivs = getTriangleUVDerivativesFromRayCone(tr, trueTriN, rayCone, rayDir);
-        const float4 texSample = getTextureSampleDerivSet(wTexId, uv, derivs, 0);
-
-        texColor = clamp(texSample.rgb * tr.materialColors[0].rgb, (float3)0.0, (float3)1.0);
-        if (wp.useCustomColor)
-        {
-            texColor *= lerp((float3)1.0, wp.color, 0.4);
-        }
-        const float lum = saturate(getLuminance(texColor));
-        texCov = saturate(wp.textureBlend * texSample.a * (0.55 + 0.45 * lum));
+        texColor *= lerp((float3)1.0, wp.color, 0.4);
     }
-
-    float foamCov = 0.0;
-    const float edgeMask = wantEdgeFoam
-        ? computeWaterEdgeProximity(surfHit.hitPosition, orientedGeomN, trueTriN, flowRight, flowDir, isWaterfall, wp.foamWidth, pix)
-        : 0.0;
-    const float dynMask = (effectiveDynFoam > 0.04) ? saturate(effectiveDynFoam * 0.70) : 0.0;
-    const float foamMask = max(edgeMask, dynMask);
-    if (foamMask > 1e-3)
-    {
-        const float rawWaveSpeed = useEnhancedWater ? (globalUniform.waterWaveSpeed * wp.waveSpeed) : globalUniform.waterWaveSpeed;
-        const float flowTime = globalUniform.time * max(rawWaveSpeed, 0.25);
-        const float patternScale = (useEnhancedWater && wp.foamScale > 0.0) ? wp.foamScale : 1.8;
-        const float foamNoise = sampleWaterFoamPattern(
-            surfHit.hitPosition, orientedGeomN, flowTime, patternScale, foamMask, isWaterfall);
-        if (edgeMask > 1e-3)
-        {
-            const float edgeAtten = saturate(edgeMask / foamMask);
-            foamCov = saturate(foamNoise * edgeAtten * wp.foamIntensity);
-        }
-        if (dynMask > 1e-3)
-        {
-            const float dynAtten = saturate(dynMask / foamMask);
-            const float dynCov = saturate(foamNoise * dynAtten * (useEnhancedWater ? 0.65 : 0.52));
-            foamCov = saturate(foamCov + dynCov * (1.0 - foamCov));
-        }
-    }
-
-    const float combinedCov = saturate(foamCov + texCov * (1.0 - foamCov));
-    if (combinedCov <= 1e-4)
+    const float lum = saturate(getLuminance(texColor));
+    const float texCov = saturate(wp.textureBlend * texSample.a * (0.55 + 0.45 * lum));
+    if (texCov <= 1e-4)
     {
         return (float4)0.0;
     }
 
     if (globalUniform.fixedAlbedo.x != 0.0)
     {
-        return float4((float3)combinedCov, 1.0);
+        return float4((float3)texCov, 1.0);
     }
 
-    const float3 foamColor = useEnhancedWater
-        ? wp.foamColor
-        : (isSlime ? float3(0.45, 0.78, 0.24) : float3(0.82, 0.88, 0.92));
-    const float3 surfAlbedo = (foamColor * foamCov + texColor * texCov * (1.0 - foamCov)) / combinedCov;
-    const float3 lit = shadeWaterSurfaceLighting(surfHit, orientedGeomN, trueTriN, surfAlbedo, pix);
-    return float4(lit * combinedCov, combinedCov);
+    const float3 lit = shadeWaterSurfaceLighting(surfHit, orientedGeomN, texColor);
+    return float4(lit * texCov, texCov);
 }
 
 #endif // Q2_REFL_REFR_SHADER

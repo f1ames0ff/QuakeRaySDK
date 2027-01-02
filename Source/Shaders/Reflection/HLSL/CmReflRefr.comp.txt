@@ -442,10 +442,16 @@
 [1] offset 16 v4(float32)
 [2] offset 32 v4(float32)
 [3] offset 48 v4(float32)
-=== builtin LocalInvocationId
-v3(int32)
+=== builtin LocalInvocationIndex
+int32
 === builtin WorkgroupId
 v3(int32)
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformArithmetic
+declared
+=== capability GroupNonUniformBallot
+declared
 === capability ImageQuery
 declared
 === capability RayQueryKHR

@@ -929,12 +929,14 @@ ShHitInfo getHitInfoBounce(
 
     DerivativeSet derivSet = getTriangleUVDerivativesFromRayCone(tr, h.normalGeom, blurredCone, rayDir);
 
+#if !defined(HITINFO_REFL_WATER_FAST)
     if (enablePom)
     {
         computeParallaxOcclusionRefl(
             tr, h.hitPosition, h.normalGeom, rayOrigin,
             derivSet, texCoords[0]);
     }
+#endif
 
     h.albedo = processAlbedoRayConeDeriv(
         tr.geometryInstanceFlags, texCoords,

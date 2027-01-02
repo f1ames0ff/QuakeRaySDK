@@ -178,14 +178,17 @@ private:
 
         nvrhi::IBuffer *causticsUniformRef = nullptr;
         nvrhi::IBuffer *causticsPoolRef = nullptr;
-        nvrhi::IBuffer *causticsBboxRef = nullptr;
-        nvrhi::IBuffer *causticsIndirectArgsRef = nullptr;
+        nvrhi::IBuffer *activeTraceTilesRef = nullptr;
+        nvrhi::IBuffer *traceArgsRef = nullptr;
+        nvrhi::IBuffer *activeUpsampleTilesRef = nullptr;
+        nvrhi::IBuffer *upsampleArgsRef = nullptr;
+        nvrhi::IBuffer *upsampleSeenRef = nullptr;
         nvrhi::ITexture *causticsHalfRef = nullptr;
         nvrhi::ITexture *causticsOutRef = nullptr;
-        nvrhi::ITexture *causticsTileMaskRef = nullptr;
-        nvrhi::BindingSetHandle causticsSet;
-        nvrhi::BindingSetHandle indirectSet;
-        nvrhi::BindingSetHandle upsampleSet;
+        std::array<nvrhi::ITexture *, 2u> tileMaskRefs = {};
+        std::array<nvrhi::BindingSetHandle, 2u> classifySets = {};
+        std::array<nvrhi::BindingSetHandle, 2u> causticsSets = {};
+        std::array<nvrhi::BindingSetHandle, 2u> upsampleSets = {};
 
         nvrhi::rt::IAccelStruct *topLevelRef = nullptr;
         nvrhi::BindingSetHandle tlasSet;
@@ -258,21 +261,24 @@ private:
     bool created = false;
     bool warnedMissingLightSet = false;
 
+    nvrhi::ShaderHandle classifyShader;
     nvrhi::ShaderHandle computeShader;
-    nvrhi::ShaderHandle indirectShader;
     nvrhi::ShaderHandle upsampleShader;
+    nvrhi::BindingLayoutHandle classifyLayout;
     nvrhi::BindingLayoutHandle causticsLayout;
-    nvrhi::BindingLayoutHandle indirectLayout;
     nvrhi::BindingLayoutHandle upsampleLayout;
     nvrhi::BindingLayoutHandle composeLayout;
+    nvrhi::ComputePipelineHandle classifyPipeline;
     nvrhi::ComputePipelineHandle pipeline;
-    nvrhi::ComputePipelineHandle indirectPipeline;
     nvrhi::ComputePipelineHandle upsamplePipeline;
     rhi::RhiLiquidWaveBinding liquidWaveBinding;
 
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> paramsBuffers = {};
-    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> bboxStateBuffers = {};
-    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> indirectArgsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> traceIndirectArgsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> upsampleIndirectArgsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> activeTraceTilesBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> activeUpsampleTilesBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> upsampleSeenBuffers = {};
     nvrhi::BufferHandle poolBuffer;
     nvrhi::TextureHandle fallbackBlackTex;
     nvrhi::BindingSetHandle fallbackComposeSet;
@@ -281,7 +287,9 @@ private:
 
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> halfCausticsTextures = {};
     std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> causticsTextures = {};
-    std::array<nvrhi::TextureHandle, MAX_FRAMES_IN_FLIGHT> tileMaskTextures = {};
+    std::array<std::array<nvrhi::TextureHandle, 2u>, MAX_FRAMES_IN_FLIGHT> tileMaskTextures = {};
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> tileMaskParity = {};
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> upsampleFrameTag = {};
     std::array<nvrhi::BindingSetHandle, MAX_FRAMES_IN_FLIGHT> composeBindingSets = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> textureClearPending = {};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> frameActive = {};

@@ -1742,14 +1742,10 @@ void ApplyEditorWater(const EditorMaterialParams &material, QrGeometryUploadInfo
             : 0.0f;
     wp.scrollU = clampRange(material.waterScrollU, -8.0f, 8.0f, 0.0f);
     wp.scrollV = clampRange(material.waterScrollV, -8.0f, 8.0f, 0.0f);
-    wp.foamIntensity = clampRange(material.waterFoamIntensity, 0.0f, 2.0f, 0.0f);
-    wp.foamWidth = clampRange(material.waterFoamWidth, 0.05f, 2.0f, 0.45f);
-    wp.foamScale = clampRange(material.waterFoamScale, 0.25f, 4.0f, 1.0f);
-    wp.foamColor = { {
-        clampRange(material.waterFoamColor[0], 0.0f, 1.0f, 0.92f),
-        clampRange(material.waterFoamColor[1], 0.0f, 1.0f, 0.96f),
-        clampRange(material.waterFoamColor[2], 0.0f, 1.0f, 1.0f),
-    } };
+    wp.foamIntensity = 0.0f;
+    wp.foamWidth = 0.45f;
+    wp.foamScale = 1.0f;
+    wp.foamColor = { { 0.92f, 0.96f, 1.0f } };
 }
 
 void ResolveEditorWaterShaderScroll(const EditorTexture *texture, float &outScrollU,

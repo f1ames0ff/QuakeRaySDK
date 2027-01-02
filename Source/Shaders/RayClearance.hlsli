@@ -33,6 +33,7 @@ float traceClearance(float3 origin, float3 direction, float maxDistance, uint cu
 
     g_q2InlineRayQuery.TraceRayInline(
         topLevelAS, RAY_FLAG_FORCE_OPAQUE | getAdditionalRayFlags(), cullMask, rayDesc);
+    rayStatsAdd(RAY_STATS_CATEGORY_REFLECTION_REFRACTION, 1u);
 
     while (g_q2InlineRayQuery.Proceed())
     {
@@ -59,6 +60,7 @@ bool hasClearanceBlocker(float3 origin, float3 direction, float tMin, float maxD
         RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | getAdditionalRayFlags(),
         cullMask,
         rayDesc);
+    rayStatsAdd(RAY_STATS_CATEGORY_REFLECTION_REFRACTION, 1u);
 
     while (g_q2InlineRayQuery.Proceed())
     {

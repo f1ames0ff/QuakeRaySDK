@@ -274,6 +274,26 @@ void WriteStatsWindowAndCache(BufferWriter &w, const QrProfilerSnapshot *pSnap)
     {
         EmptyFields(w, 3u);
     }
+
+    if (pSnap && pSnap->haveWater && pSnap->water.valid)
+    {
+        w.Field();
+        w.Printf("%.3f", pSnap->water.waterCausticsMs);
+        w.Field();
+        w.Printf("%.3f", pSnap->water.waterMurkMs);
+        w.Field();
+        w.Printf("%.3f", pSnap->water.liquidWavesMs);
+    }
+    else
+    {
+        EmptyFields(w, 3u);
+    }
+
+    w.Field();
+    if (pSnap && pSnap->haveRenderer)
+    {
+        w.Printf("%u", pSnap->renderer.raysWater);
+    }
 }
 
 void WriteBenchPassTimings(BufferWriter &w, const QrFrameStats *pRenderer,
@@ -369,7 +389,8 @@ uint32_t qrProfilerFormatStatsCsvHeader(char *pOut, uint32_t capacity)
              ",calls,calls_geometry,calls_raster,calls_lights,calls_other,rays_particle"
              ",raster_upload_bytes,raster_upload_dropped_batches"
              ",cpu.window_id,cpu.window_frames,cpu.renderer_samples"
-             ",rays_cache_hit,rays_cache_miss,rays_cache_active");
+             ",rays_cache_hit,rays_cache_miss,rays_cache_active"
+             ",gpu.water_caustics_ms,gpu.water_murk_ms,gpu.liquid_waves_ms,rays_water");
     return w.Finish();
 }
 

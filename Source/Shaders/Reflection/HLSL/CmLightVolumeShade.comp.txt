@@ -291,6 +291,8 @@
 v3(int32)
 === capability GroupNonUniform
 declared
+=== capability GroupNonUniformArithmetic
+declared
 === capability GroupNonUniformBallot
 declared
 === capability ImageQuery

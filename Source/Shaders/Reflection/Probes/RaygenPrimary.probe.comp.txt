@@ -259,6 +259,10 @@
 [1] offset 16 v4(float32)
 [2] offset 32 v4(float32)
 [3] offset 48 v4(float32)
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformArithmetic
+declared
 === capability ImageQuery
 declared
 === capability RayQueryKHR

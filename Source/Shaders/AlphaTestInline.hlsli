@@ -209,71 +209,86 @@ ShPayload traceSecondaryRayInlineFullEx(
     ray.TMin = tMin;
     ray.TMax = tMax;
 
-    g_q2InlineRayQuery.TraceRayInline(topLevelAS, rayFlags, cullMask, ray);
-
-    while (g_q2InlineRayQuery.Proceed())
+    const uint sceneFlags = globalUniform.sceneFeatureParams.x;
+    const bool hasGlass = (sceneFlags & uint(SCENE_FEATURE_HAS_GLASS)) != 0u;
+    const bool hasAlphaTested = (sceneFlags & uint(SCENE_FEATURE_HAS_ALPHA_TESTED)) != 0u;
+    if (glassDistance <= 0.0 && !hasGlass && !hasAlphaTested)
     {
-        if (g_q2InlineRayQuery.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+        g_q2InlineRayQuery.TraceRayInline(
+            topLevelAS,
+            rayFlags | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+            cullMask,
+            ray);
+        g_q2InlineRayQuery.Proceed();
+    }
+    else
+    {
+        g_q2InlineRayQuery.TraceRayInline(topLevelAS, rayFlags, cullMask, ray);
+
+        while (g_q2InlineRayQuery.Proceed())
         {
-            continue;
-        }
-
-        const int instId = (int)g_q2InlineRayQuery.CandidateInstanceIndex();
-        const int instCustom = (int)g_q2InlineRayQuery.CandidateInstanceID();
-        const int geomIdx = (int)g_q2InlineRayQuery.CandidateGeometryIndex();
-        const int primIdx = (int)g_q2InlineRayQuery.CandidatePrimitiveIndex();
-
-        const uint geomFlags = getGeometryInstanceFlagsOnly(instId, instCustom, geomIdx);
-        const bool isGlass = (geomFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
-        const bool glassCutout = (geomFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
-        const bool shaderGlass = isGlass && globalUniform.glassBlur != 0u;
-
-        if (isGlass)
-        {
-            if ((geomFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
+            if (g_q2InlineRayQuery.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
                 continue;
             }
-            if (payload.glassFilter.y == 2.0 && g_q2InlineRayQuery.CandidateTriangleRayT() <= payload.glassDistance)
+
+            const int instId = (int)g_q2InlineRayQuery.CandidateInstanceIndex();
+            const int instCustom = (int)g_q2InlineRayQuery.CandidateInstanceID();
+            const int geomIdx = (int)g_q2InlineRayQuery.CandidateGeometryIndex();
+            const int primIdx = (int)g_q2InlineRayQuery.CandidatePrimitiveIndex();
+
+            const uint geomFlags = getGeometryInstanceFlagsOnly(instId, instCustom, geomIdx);
+            const bool isGlass = (geomFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+            const bool glassCutout = (geomFlags & GEOM_INST_FLAG_GLASS_CUTOUT) != 0u;
+            const bool shaderGlass = isGlass && globalUniform.glassBlur != 0u;
+
+            if (isGlass)
             {
-                const ShGeometryInstance skipInst =
-                    geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
-                if (skipInst.materials1A == MATERIAL_NO_TEXTURE &&
-                    skipInst.materials0A == asuint(payload.glassFilter.x) &&
-                    all(abs(skipInst.materialColors[1].xyz - payload.glassTint) < (float3)0.01))
+                if ((geomFlags & GEOM_INST_FLAG_IGNORE_REFRACT_AFTER) != 0u)
+                {
+                    g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
+                    continue;
+                }
+                if (payload.glassFilter.y == 2.0 && g_q2InlineRayQuery.CandidateTriangleRayT() <= payload.glassDistance)
+                {
+                    const ShGeometryInstance skipInst =
+                        geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
+                    if (skipInst.materials1A == MATERIAL_NO_TEXTURE &&
+                        skipInst.materials0A == asuint(payload.glassFilter.x) &&
+                        all(abs(skipInst.materialColors[1].xyz - payload.glassTint) < (float3)0.01))
+                    {
+                        continue;
+                    }
+                }
+                if (!glassCutout && !shaderGlass)
+                {
+                    g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
+                    continue;
+                }
+            }
+
+            const ShGeometryInstance inst = geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
+            const float2 bary = g_q2InlineRayQuery.CandidateTriangleBarycentrics();
+            const float3 baryCoords = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            const float2 texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustom, primIdx, baryCoords));
+
+            if (!isGlass || glassCutout)
+            {
+                if (!q2InlineCutoutPassesInst(inst, uint(instCustom), uint(primIdx), texCoord))
                 {
                     continue;
                 }
             }
-            if (!glassCutout && !shaderGlass)
-            {
-                g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
-                continue;
-            }
-        }
 
-        const ShGeometryInstance inst = geometryInstances[getGeometryIndex(instId, instCustom, geomIdx)];
-        const float2 bary = g_q2InlineRayQuery.CandidateTriangleBarycentrics();
-        const float3 baryCoords = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        const float2 texCoord = getSurfaceTexCoord(inst.flags, getTriangleLayer0TexCoord(inst, instCustom, primIdx, baryCoords));
-
-        if (!isGlass || glassCutout)
-        {
-            if (!q2InlineCutoutPassesInst(inst, uint(instCustom), uint(primIdx), texCoord))
+            // Secondary rays have glassFilter.y != 1.0, so shaderReflection is always false:
+            // glassBlur mode ignores glass hits on secondary rays (matches RtAlphaTest.rahit).
+            if (shaderGlass)
             {
                 continue;
             }
-        }
 
-        // Secondary rays have glassFilter.y != 1.0, so shaderReflection is always false:
-        // glassBlur mode ignores glass hits on secondary rays (matches RtAlphaTest.rahit).
-        if (shaderGlass)
-        {
-            continue;
+            g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
         }
-
-        g_q2InlineRayQuery.CommitNonOpaqueTriangleHit();
     }
 
     if (g_q2InlineRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

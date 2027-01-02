@@ -669,7 +669,7 @@ void RhiRtPrimaryPass::ResetReflRefrIndirectArgs(nvrhi::ICommandList *pCommandLi
         return;
     }
 
-    const uint32_t initArgs[4] = { 0u, 1u, 1u, 0u };
+    const uint32_t initArgs[8] = { 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u };
     pCommandList->writeBuffer(target.reflRefrIndirectArgs.Get(), initArgs, sizeof(initArgs), 0u);
 }
 
@@ -700,7 +700,7 @@ bool RhiRtPrimaryPass::EnsureReflRefrTileBuffers(Target &target, uint32_t frameI
     if (target.reflRefrIndirectArgs == nullptr)
     {
         nvrhi::BufferDesc argsDesc;
-        argsDesc.byteSize = 4u * sizeof(uint32_t);
+        argsDesc.byteSize = 8u * sizeof(uint32_t);
         argsDesc.structStride = sizeof(uint32_t);
         argsDesc.canHaveUAVs = true;
         argsDesc.isDrawIndirectArgs = true;

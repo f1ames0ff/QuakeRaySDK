@@ -582,7 +582,7 @@ float3 getNormal(const float3 position, const float3 normalFromMap, const float3
 }
 
 #if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
-groupshared uint g_primaryTileNeedsReflRefr;
+groupshared uint g_primaryTileReflRefrMask;
 #endif
 
 #if defined(RAYGEN_PRIMARY_SHADER)
@@ -597,8 +597,9 @@ float2 rtGlassPaneNormalOct(float3 normal)
     return oct;
 }
 
-bool q2ProcessPrimaryPixel(const int2 regularPix)
+bool q2ProcessPrimaryPixel(const int2 regularPix, out uint outReflRefrClass)
 {
+    outReflRefrClass = 0u;
     const int2 pix = getCheckerboardPix(regularPix);
     const float2 inUV = getPixelUVWithJitter(regularPix);
 
@@ -764,28 +765,43 @@ bool q2ProcessPrimaryPixel(const int2 regularPix)
                    (float3)0.0, 0.0, q2FogAccum, h.cluster);
 
 #if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
-    bool needsReflRefr = false;
     if (globalUniform.reflectRefractMaxDepth > 0u)
     {
         if (globalUniform.reflRefrEarlyOut == 0u)
         {
-            needsReflRefr = true;
+            outReflRefrClass = 2u;
         }
         else
         {
             const uint primaryFlags = h.geometryInstanceFlags;
-            needsReflRefr =
-                (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
-                                 GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0u ||
-                (isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE);
-            if (!needsReflRefr && (primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
+            const bool isWaterOrAcid =
+                (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u;
+            const bool isGlass = (primaryFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+            const bool isPortal = isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE;
+            if (isGlass || isPortal)
+            {
+                outReflRefrClass = 2u;
+            }
+            else if (isWaterOrAcid)
+            {
+                if (globalUniform.cameraMediaType != MEDIA_TYPE_VACUUM)
+                {
+                    outReflRefrClass = 2u;
+                }
+                else
+                {
+                    const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
+                    outReflRefrClass = (abs(dot(h.normalGeom, worldUp)) >= 0.55) ? 1u : 2u;
+                }
+            }
+            else if ((primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
             {
                 const float quantizedRoughness = floor(saturate(h.roughness) * 255.0 + 0.5) / 255.0;
-                needsReflRefr = quantizedRoughness < globalUniform.minRoughness;
+                outReflRefrClass = (quantizedRoughness < globalUniform.minRoughness) ? 2u : 0u;
             }
         }
     }
-    return needsReflRefr;
+    return outReflRefrClass != 0u;
 #else
     return false;
 #endif
@@ -797,28 +813,41 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 #if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
     if (groupIndex == 0u)
     {
-        g_primaryTileNeedsReflRefr = 0u;
+        g_primaryTileReflRefrMask = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 #endif
     const int2 regularPix = int2(dispatchThreadID.xy);
     if (regularPix.x < int(globalUniform.renderWidth) && regularPix.y < int(globalUniform.renderHeight))
     {
-        const bool needsReflRefr = q2ProcessPrimaryPixel(regularPix);
+        uint reflRefrClass = 0u;
+        q2ProcessPrimaryPixel(regularPix, reflRefrClass);
 #if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
-        if (needsReflRefr)
+        if (reflRefrClass != 0u)
         {
-            g_primaryTileNeedsReflRefr = 1u;
+            InterlockedOr(g_primaryTileReflRefrMask, reflRefrClass);
         }
 #endif
     }
 #if defined(COMPUTE_SHADER_INLINE_RT) && defined(DESC_SET_OCCLUDER_DEPTH)
     GroupMemoryBarrierWithGroupSync();
-    if (groupIndex == 0u && g_primaryTileNeedsReflRefr != 0u)
+    if (groupIndex == 0u && g_primaryTileReflRefrMask != 0u)
     {
+        const uint tilesX = (uint(globalUniform.renderWidth) + 7u) / 8u;
+        const uint tilesY = (uint(globalUniform.renderHeight) + 7u) / 8u;
+        const uint maxTiles = tilesX * tilesY;
+        const uint packedOut = (groupID.x & 0x7FFFu) | ((groupID.y & 0x7FFFu) << 15u);
         uint slot = 0u;
-        InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
-        g_reflRefrActiveTiles[slot] = (groupID.x & 0x7FFFu) | ((groupID.y & 0x7FFFu) << 15u);
+        if ((g_primaryTileReflRefrMask & 2u) != 0u)
+        {
+            InterlockedAdd(g_reflRefrIndirectArgs[4], 1u, slot);
+            g_reflRefrActiveTiles[maxTiles + slot] = packedOut;
+        }
+        else
+        {
+            InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+            g_reflRefrActiveTiles[slot] = packedOut;
+        }
     }
 #endif
 }
@@ -851,18 +880,26 @@ void q2FlushParticleLayerAndPaint(const int2   cbPix,
 }
 
 RAYGEN_PRIMARY_COMPUTE_ATTR
-void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
+void main(uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     if (globalUniform.reflectRefractMaxDepth == 0)
     {
         return;
     }
 
-    const uint packedTile = g_reflRefrActiveTiles[groupID.x];
+    const uint tilesX = (uint(globalUniform.renderWidth) + 7u) / 8u;
+    const uint tilesY = (uint(globalUniform.renderHeight) + 7u) / 8u;
+    const uint maxTiles = tilesX * tilesY;
+    const uint packedTile = g_reflRefrActiveTiles[maxTiles + groupID.x];
     const uint tileX = packedTile & 0x7FFFu;
     const uint tileY = (packedTile >> 15u) & 0x7FFFu;
-    const int2 pix = int2(int(tileX) * REFLREFR_COMPUTE_TILE_X + int(groupThreadID.x),
-                          int(tileY) * REFLREFR_COMPUTE_TILE_Y + int(groupThreadID.y));
+    // Remap lanes so Wave 0 handles all 32 even (reflect) pixels and Wave 1 handles all 32 odd (refract) pixels.
+    const uint parity = groupIndex >> 5u;
+    const uint lane = groupIndex & 31u;
+    const uint localY = lane >> 2u;
+    const uint localX = ((lane & 3u) << 1u) | ((localY & 1u) ^ parity);
+    const int2 pix = int2(int(tileX) * REFLREFR_COMPUTE_TILE_X + int(localX),
+                          int(tileY) * REFLREFR_COMPUTE_TILE_Y + int(localY));
     const int2 regularPix = pix;
     if (regularPix.x < 0 || regularPix.y < 0 ||
         regularPix.x >= int(globalUniform.renderWidth) ||
@@ -1173,15 +1210,12 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             const bool useEnhancedWater = (primaryIsWater && wp.valid);
             const bool wantWaterOverlay =
-                i == 0 && !isPortal &&
-                ((useEnhancedWater && (wp.textureBlend > 1e-4 || wp.foamIntensity > 1e-4 || dynamicWaveFoam > 0.04)) ||
-                 ((primaryIsWater || primaryIsSlime) && !useEnhancedWater && dynamicWaveFoam > 0.04));
+                i == 0 && !isPortal && useEnhancedWater && (wp.textureBlend > 1e-4);
             if (wantWaterOverlay)
             {
                 const float4 layerOverlay = shadeWaterSurfaceLayer(
                     h, wInstId, wCustomIdx, wGeomIdx, wPrimIdx, wTexId, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
-                    useEnhancedWater ? waterSurfaceN : normal, wpWaterfall, dynamicWaveFoam,
-                    useEnhancedWater, primaryIsSlime, pix) * float4(throughput, 1.0);
+                    waterSurfaceN, true) * float4(throughput, 1.0);
                 surfaceOverlay = float4(
                     layerOverlay.rgb + surfaceOverlay.rgb * (1.0 - layerOverlay.a),
                     saturate(layerOverlay.a + surfaceOverlay.a * (1.0 - layerOverlay.a)));
@@ -1858,7 +1892,9 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         if (!segHitSurface)
         {
             const float skyLod = primaryIsGlass && globalUniform.glassBlur == 0u ? 0.0 : h.roughness * (SKY_MIP_COUNT - 1.0);
-            const float3 env = getSkyVisibleFiltered(rayDir, skyLod);
+            const float3 env = (primaryIsWater || primaryIsSlime)
+                ? getSkyVisibleFast(rayDir, skyLod)
+                : getSkyVisibleFiltered(rayDir, skyLod);
             q2Transparent = q2AlphaBlendPremultiplied(q2Transparent, float4(env * throughput, 1.0));
 
             uint4 q2SegFog1, q2SegFog2;

@@ -41,6 +41,7 @@ namespace
 
 // The reflect/refract compute shader (Compute + inline RayQuery).
 const char *const RAYGEN_SHADER_FILE_NAME = "CmReflRefr.comp.spv";
+const char *const WATER_FAST_SHADER_FILE_NAME = "CmReflRefrWaterFast.comp.spv";
 
 // Shared descriptor-set order transcribed as DESC_SET_* by the compute RT shaders.
 constexpr uint32_t SET_TLAS = 0;
@@ -327,6 +328,9 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     {
         s = nullptr;
     }
+    waterFastPipeline = nullptr;
+    waterFastSpecializedShader = nullptr;
+    waterFastShader = nullptr;
     raygenShader = nullptr;
 }
 
@@ -420,6 +424,10 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
     }
 
     if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, raygenShader))
+    {
+        return false;
+    }
+    if (!LoadShader(WATER_FAST_SHADER_FILE_NAME, nvrhi::ShaderType::Compute, waterFastShader))
     {
         return false;
     }
@@ -1046,38 +1054,52 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
     liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
+    nvrhi::IBuffer *indirectArgs = primaryPass->GetReflRefrIndirectArgsBuffer(frameIndex);
+
+    auto bindCommonSets = [&](nvrhi::ComputeState &st) {
+        st.setIndirectParams(indirectArgs);
+        st.addBindingSet(target.tlasSet);                  // 0
+        st.addBindingSet(target.framebufferSet);           // 1
+        st.addBindingSet(target.uniformSet);               // 2
+        st.addBindingSet(target.vertexDataSet);            // 3
+        st.addBindingSet(textureTable->GetTable());        // 4
+        st.addBindingSet(target.particleSet);              // 5
+        st.addBindingSet(pLightSet);                       // 6
+        st.addBindingSet(cubemapTable);                    // 7
+        st.addBindingSet(renderCubemapSet);                // 8
+        st.addBindingSet(target.portalSet);                // 9
+        st.addBindingSet(target.tonemappingSet);           // 10
+        st.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
+        st.addBindingSet(surfaceStainBinding.GetSet());    // 12
+        st.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
+        st.addBindingSet(primaryPass->GetOccluderDepthSet(frameIndex)); // 14
+    };
+
+    if (waterActive)
+    {
+        nvrhi::IComputePipeline *wfPipeline = GetOrCreateWaterFastPipeline();
+        if (wfPipeline != nullptr)
+        {
+            nvrhi::ComputeState wfState;
+            wfState.pipeline = wfPipeline;
+            bindCommonSets(wfState);
+            pCommandList->setComputeState(wfState);
+            pCommandList->dispatchIndirect(0u);
+        }
+    }
+
     const uint32_t variantMask = ComputeReflRefrVariantMask(
         particlesAndSmokeActive, volumetricSmokeInput.puffCount,
         waterActive, glassActive, portalsActive);
     nvrhi::IComputePipeline *activePipeline = GetOrCreatePipeline(variantMask);
-    if (activePipeline == nullptr)
+    if (activePipeline != nullptr)
     {
-        return;
+        nvrhi::ComputeState state;
+        state.pipeline = activePipeline;
+        bindCommonSets(state);
+        pCommandList->setComputeState(state);
+        pCommandList->dispatchIndirect(4u * sizeof(uint32_t));
     }
-
-    nvrhi::ComputeState state;
-    state.pipeline = activePipeline;
-    state.setIndirectParams(primaryPass->GetReflRefrIndirectArgsBuffer(frameIndex));
-    state.addBindingSet(target.tlasSet);                  // 0
-    state.addBindingSet(target.framebufferSet);           // 1
-    state.addBindingSet(target.uniformSet);               // 2
-    state.addBindingSet(target.vertexDataSet);            // 3
-    state.addBindingSet(textureTable->GetTable());        // 4
-    state.addBindingSet(target.particleSet);              // 5
-    state.addBindingSet(pLightSet);                       // 6
-    state.addBindingSet(cubemapTable);                    // 7
-    state.addBindingSet(renderCubemapSet);                // 8
-    state.addBindingSet(target.portalSet);                // 9
-    state.addBindingSet(target.tonemappingSet);           // 10
-    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(surfaceStainBinding.GetSet());    // 12
-    state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
-    state.addBindingSet(primaryPass->GetOccluderDepthSet(frameIndex)); // 14
-
-    pCommandList->setComputeState(state);
-
-    // Indirect dispatch over the active linear 8x8 tiles emitted by the primary pass.
-    pCommandList->dispatchIndirect(0u);
     target.particleLayerCleared = false;
 
     // Move any SRV-only images (currently the two 1/3-res LF ping SRVs; image 25 is bound as a UAV)
@@ -1884,6 +1906,35 @@ nvrhi::IComputePipeline *RhiRtReflRefrPass::GetOrCreatePipeline(uint32_t variant
     return pipelines[mask].Get();
 }
 
+nvrhi::IComputePipeline *RhiRtReflRefrPass::GetOrCreateWaterFastPipeline()
+{
+    if (waterFastPipeline != nullptr)
+    {
+        return waterFastPipeline.Get();
+    }
+    if (device == nullptr || waterFastShader == nullptr)
+    {
+        return nullptr;
+    }
+
+    const nvrhi::ShaderSpecialization spec =
+        nvrhi::ShaderSpecialization::UInt32(MAX_ALBEDO_LAYERS_SPEC_ID, PRIMARY_RAYS_MAX_ALBEDO_LAYERS);
+    nvrhi::ShaderHandle shader = device->createShaderSpecialization(waterFastShader.Get(), &spec, 1);
+    if (shader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize water-fast reflect/refract shader");
+        return nullptr;
+    }
+    nvrhi::ComputePipelineHandle built;
+    if (!BuildComputePipeline(shader.Get(), "RhiRtReflRefrPass water-fast", built))
+    {
+        return nullptr;
+    }
+    waterFastSpecializedShader = std::move(shader);
+    waterFastPipeline = std::move(built);
+    return waterFastPipeline.Get();
+}
+
 bool RhiRtReflRefrPass::CreateRtPipeline()
 {
     if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::Compute))
@@ -1897,7 +1948,8 @@ bool RhiRtReflRefrPass::CreateRtPipeline()
         return false;
     }
 
-    return GetOrCreatePipeline(kPipelineVariantCount - 1u) != nullptr;
+    return GetOrCreatePipeline(kPipelineVariantCount - 1u) != nullptr &&
+           GetOrCreateWaterFastPipeline() != nullptr;
 }
 
 bool RhiRtReflRefrPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

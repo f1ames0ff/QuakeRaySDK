@@ -34,7 +34,10 @@ struct CheckerboardPush_BT
 [numthreads(8, 8, 1)]
 void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 {
-    const uint packedTile = g_reflRefrActiveTiles[groupID.x];
+    const uint tilesX = (uint(globalUniform.renderWidth) + 7u) >> 3u;
+    const uint tilesY = (uint(globalUniform.renderHeight) + 7u) >> 3u;
+    const uint queueBase = ((push.fusedInterleave & 2u) != 0u) ? (tilesX * tilesY) : 0u;
+    const uint packedTile = g_reflRefrActiveTiles[queueBase + groupID.x];
     const int2 tileBase = int2(int(packedTile & 0x7FFFu), int((packedTile >> 15u) & 0x7FFFu)) * 8;
     runCheckerboardPixel(tileBase + int2(groupThreadID.xy));
 }

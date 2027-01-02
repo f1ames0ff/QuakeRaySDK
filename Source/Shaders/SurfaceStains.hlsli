@@ -634,10 +634,19 @@ void applySurfaceStain(
 {
     outStainEmission = (float3)0.0;
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u &&
-        asuint(waterWetVolumes[0].aabbMin.w) == 0u)
+    const bool hasDynamicStains = (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u);
+    if (!hasDynamicStains)
     {
-        return;
+        const ShWaterWetVolume wetHdr = waterWetVolumes[0];
+        if (asuint(wetHdr.aabbMin.w) == 0u)
+        {
+            return;
+        }
+        const float3 probePos = worldPos + normalGeom * 0.018;
+        if (any(probePos < wetHdr.aabbMin.xyz) || any(probePos > wetHdr.aabbMax.xyz))
+        {
+            return;
+        }
     }
 
     if (!surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags, 0u))
@@ -668,10 +677,19 @@ void applySurfaceStainForPayload(
 {
     outStainEmission = (float3)0.0;
 
-    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u &&
-        asuint(waterWetVolumes[0].aabbMin.w) == 0u)
+    const bool hasDynamicStains = (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u);
+    if (!hasDynamicStains)
     {
-        return;
+        const ShWaterWetVolume wetHdr = waterWetVolumes[0];
+        if (asuint(wetHdr.aabbMin.w) == 0u)
+        {
+            return;
+        }
+        const float3 probePos = worldPos + normalGeom * 0.018;
+        if (any(probePos < wetHdr.aabbMin.xyz) || any(probePos > wetHdr.aabbMax.xyz))
+        {
+            return;
+        }
     }
 
     const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;

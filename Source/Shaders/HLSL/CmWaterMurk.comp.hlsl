@@ -22,6 +22,7 @@
 #define DESC_SET_TEXTURES       3
 #define DESC_SET_LIGHT_SOURCES  4
 #define DESC_SET_CLOUD_SHADOW   5
+#define DESC_SET_RAY_STATS      6
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "BRDF.hlsli"
@@ -48,10 +49,31 @@ RaytracingAccelerationStructure topLevelAS;
 RWTexture2D<float4> g_murkColorOut;
 [[vk::binding(9, DESC_SET_WATER_MURK), vk::image_format("rgba32f")]]
 RWTexture2D<float4> g_murkGuideOut;
-[[vk::binding(10, DESC_SET_WATER_MURK)]] Texture2D<uint> g_murkTileMaskPrev;
-[[vk::binding(11, DESC_SET_WATER_MURK), vk::image_format("r8ui")]]
-RWTexture2D<uint> g_murkTileMask;
-[[vk::binding(12, DESC_SET_WATER_MURK)]] RWStructuredBuffer<uint> g_murkBboxState;
+[[vk::binding(10, DESC_SET_WATER_MURK)]] StructuredBuffer<uint> g_murkActiveTiles;
+
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> g_murkRayQuery;
+
+#define WATER_RAY_STATS_CATEGORY 9u
+struct WaterMurkRayStats
+{
+    uint counts[RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisPad[32 - RAY_STATS_CATEGORY_COUNT];
+    uint chunkVisMask[CHUNK_VIS_MASK_WORDS];
+};
+[[vk::binding(0, DESC_SET_RAY_STATS)]] RWStructuredBuffer<WaterMurkRayStats> g_murkRayStats;
+static uint g_murkRayCount;
+
+void murkFlushRayStats()
+{
+    if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0u)
+    {
+        const uint total = WaveActiveSum(g_murkRayCount);
+        if (WaveIsFirstLane() && total > 0u)
+        {
+            InterlockedAdd(g_murkRayStats[0].counts[WATER_RAY_STATS_CATEGORY], total);
+        }
+    }
+}
 
 groupshared uint s_tileHasLiquid;
 groupshared uint s_tilePrevNonZero;
@@ -92,19 +114,17 @@ bool waterMurkShadowVisible(const float3 origin, const float3 dir, const float m
         return true;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
     RayDesc rayDesc;
     rayDesc.Origin = origin;
     rayDesc.Direction = dir;
     rayDesc.TMin = 2.5e-4;
     rayDesc.TMax = max(2.5e-4, maxDistance - 2.5e-4);
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, waterMurkShadowMask(), rayDesc);
+    g_murkRayQuery.TraceRayInline(
+        topLevelAS, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, waterMurkShadowMask(), rayDesc);
+    g_murkRayCount++;
+    g_murkRayQuery.Proceed();
 
-    while (query.Proceed())
-    {
-    }
-
-    return query.CommittedStatus() == COMMITTED_NOTHING;
+    return g_murkRayQuery.CommittedStatus() == COMMITTED_NOTHING;
 }
 
 bool waterMurkSunVisible(const float3 origin, const float3 toSun, const float maxDistance)
@@ -117,21 +137,18 @@ bool waterMurkSunVisible(const float3 origin, const float3 toSun, const float ma
         return !usesSky;
     }
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
     RayDesc rayDesc;
     rayDesc.Origin = origin;
     rayDesc.Direction = toSun;
     rayDesc.TMin = 2.5e-4;
     rayDesc.TMax = max(5e-4, maxDistance - 2.5e-4);
-    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, waterMurkSunMask(), rayDesc);
+    g_murkRayQuery.TraceRayInline(topLevelAS, RAY_FLAG_NONE, waterMurkSunMask(), rayDesc);
+    g_murkRayCount++;
+    g_murkRayQuery.Proceed();
 
-    while (query.Proceed())
+    if (g_murkRayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-    }
-
-    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        return usesSky && ((query.CommittedInstanceID() & uint(INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u);
+        return usesSky && ((g_murkRayQuery.CommittedInstanceID() & uint(INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u);
     }
 
     return !usesSky;
@@ -287,7 +304,7 @@ float3 waterMurkSampleStepLighting(
                 }
             }
 
-            if (selWeight > 1e-6 && weightSum > 1e-6)
+            if (selWeight > 1e-6 && weightSum * inv4Pi >= 0.015)
             {
                 const float3 diff = selPos - litPos;
                 const float dist = length(diff);
@@ -473,19 +490,19 @@ bool findOddLiquidPixel(
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID,
-          uint3 groupID : SV_GroupID,
-          uint groupIndex : SV_GroupIndex)
+void main(uint3 groupThreadID : SV_GroupThreadID,
+          uint3 groupID : SV_GroupID)
 {
-    if (groupIndex == 0u)
-    {
-        s_tileHasLiquid = 0u;
-        s_tilePrevNonZero = (g_murkTileMaskPrev.Load(int3(int2(groupID.xy), 0)) != 0u) ? 1u : 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    const int2 tid = int2(dispatchThreadID.xy);
+    g_murkRayCount = 0u;
+    const uint packedTile = g_murkActiveTiles[groupID.x];
+    const uint tileX = packedTile & 0xFFFFu;
+    const uint tileY = packedTile >> 16u;
+    const int2 tid = int2(int(tileX * 8u + groupThreadID.x), int(tileY * 8u + groupThreadID.y));
     const bool inBounds = (tid.x < (int)murkParams.dims.x && tid.y < (int)murkParams.dims.y);
+    if (!inBounds)
+    {
+        return;
+    }
 
     const float murkIntensity = isfinite(globalUniform.transparencyFroxelBlendParams.y)
         ? clamp(globalUniform.transparencyFroxelBlendParams.y, 0.0, 2.0)
@@ -493,9 +510,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     const float murkDensity = isfinite(globalUniform.transparencyFroxelBlendParams.z)
         ? clamp(globalUniform.transparencyFroxelBlendParams.z, 0.0, 3.0)
         : 0.0;
-    const bool cameraDry =
-        globalUniform.cameraMediaType != MEDIA_TYPE_WATER &&
-        globalUniform.cameraMediaType != MEDIA_TYPE_ACID;
 
     uint media = MEDIA_TYPE_VACUUM;
     float3 segEnd = (float3)0.0;
@@ -506,55 +520,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     float3 segOrigin = (float3)0.0;
     bool pixelHasLiquid = false;
 
-    if (inBounds &&
-        cameraDry &&
-        globalUniform.debugShowFlags == 0u &&
-        (murkIntensity > 1e-4) && (murkDensity > 1e-4) &&
-        findOddLiquidPixel(tid, media, segEnd, segDir, segLen, entryT, exitT))
+    if (findOddLiquidPixel(tid, media, segEnd, segDir, segLen, entryT, exitT))
     {
         segOrigin = segEnd - segDir * segLen;
         if (all(isfinite(segOrigin)))
         {
             pixelHasLiquid = true;
-            InterlockedOr(s_tileHasLiquid, 1u);
         }
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    const bool tileHasLiquid = (s_tileHasLiquid != 0u);
-    const bool tilePrevNonZero = (s_tilePrevNonZero != 0u);
-    if (groupIndex == 0u)
-    {
-        g_murkTileMask[int2(groupID.xy)] = tileHasLiquid ? 1u : 0u;
-        if (tileHasLiquid)
-        {
-            const uint maxHxLimit = max(murkParams.dims.x, 1u) - 1u;
-            const uint maxHyLimit = max(murkParams.dims.y, 1u) - 1u;
-            const uint minHx = min(groupID.x * 8u, maxHxLimit);
-            const uint minHy = min(groupID.y * 8u, maxHyLimit);
-            const uint maxHx = min(groupID.x * 8u + 7u, maxHxLimit);
-            const uint maxHy = min(groupID.y * 8u + 7u, maxHyLimit);
-            InterlockedMin(g_murkBboxState[6], minHx);
-            InterlockedMin(g_murkBboxState[7], minHy);
-            InterlockedMax(g_murkBboxState[8], maxHx);
-            InterlockedMax(g_murkBboxState[9], maxHy);
-        }
-    }
-
-    if (!tileHasLiquid)
-    {
-        if (inBounds && tilePrevNonZero)
-        {
-            g_murkColorOut[tid] = (float4)0.0;
-            g_murkGuideOut[tid] = (float4)0.0;
-        }
-        return;
-    }
-
-    if (!inBounds)
-    {
-        return;
     }
 
     if (!pixelHasLiquid)
@@ -653,6 +625,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         result = lerp(curVal, prevColor, blendW);
     }
 
+    murkFlushRayStats();
     g_murkColorOut[tid] = float4(min(max(result.rgb, (float3)0.0), (float3)60000.0), saturate(result.a));
     g_murkGuideOut[tid] = float4(segOrigin, signedLen);
 }

@@ -4021,6 +4021,7 @@ void VulkanDevice::GetFrameStatsEx(QrFrameStats *pStats) const
             pStats->raysPerCategory[i] = statsRaysPerCategory[i];
         }
         pStats->raysParticle = statsRaysPerCategory[RAY_STATS_CATEGORY_PARTICLE];
+        pStats->raysWater = statsRaysPerCategory[RAY_STATS_CATEGORY_WATER];
         pStats->fpsX10 = statsFpsX10;
 
         pStats->gpuTimingValid = statsGpuTimingValid ? 1 : 0;

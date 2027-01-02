@@ -49,7 +49,7 @@
 [[vk::binding(1, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrActiveTiles;
 [[vk::binding(2, DESC_SET_OCCLUDER_DEPTH)]] RWStructuredBuffer<uint> g_reflRefrIndirectArgs;
 
-groupshared uint g_primaryTileNeedsReflRefr;
+groupshared uint g_primaryTileReflRefrMask;
 
 #include "PrimaryShadeCommon.hlsli"
 
@@ -130,7 +130,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
 {
     if (groupIndex == 0u)
     {
-        g_primaryTileNeedsReflRefr = 0u;
+        g_primaryTileReflRefrMask = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -147,7 +147,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
         int(tileX * 8u + groupThreadID.x),
         int(tileY * 8u + groupThreadID.y));
 
-    bool needsReflRefr = false;
+    uint reflRefrClass = 0u;
     if (uint(regularPix.x) < width && uint(regularPix.y) < height)
     {
         const int2 pix = getCheckerboardPix(regularPix);
@@ -265,19 +265,28 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
                 motionCurToPrev, motionDepthLinearCurToPrev, gradDepth,
                 firstHitDepthNDC, firstHitDepthLinear, screenEmission,
                 emissionBlendCode, pomRayDist, q2FogAccum);
-            needsReflRefr = primaryHitNeedsReflRefr(h);
+            reflRefrClass = primaryHitReflRefrClass(h);
         }
     }
 
-    if (needsReflRefr)
+    if (reflRefrClass != 0u)
     {
-        g_primaryTileNeedsReflRefr = 1u;
+        InterlockedOr(g_primaryTileReflRefrMask, reflRefrClass);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (groupIndex == 0u && g_primaryTileNeedsReflRefr != 0u)
+    if (groupIndex == 0u && g_primaryTileReflRefrMask != 0u)
     {
+        const uint packedOut = (tileX & 0x7FFFu) | ((tileY & 0x7FFFu) << 15u);
         uint slot = 0u;
-        InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
-        g_reflRefrActiveTiles[slot] = (tileX & 0x7FFFu) | ((tileY & 0x7FFFu) << 15u);
+        if ((g_primaryTileReflRefrMask & 2u) != 0u)
+        {
+            InterlockedAdd(g_reflRefrIndirectArgs[4], 1u, slot);
+            g_reflRefrActiveTiles[maxTiles + slot] = packedOut;
+        }
+        else
+        {
+            InterlockedAdd(g_reflRefrIndirectArgs[0], 1u, slot);
+            g_reflRefrActiveTiles[slot] = packedOut;
+        }
     }
 }

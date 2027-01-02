@@ -110,7 +110,7 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Keep coarse triangle basis for baked tangent-space normal maps." },
 
     // -------------------------------------------------------------------------
-    // Material Editor: Water Optics, Flow & Foam
+    // Material Editor: Water Optics & Flow
     // -------------------------------------------------------------------------
     { "material.water_mode", "Water Mode",
       "Auto: vertical surfaces render as thin waterfalls; horizontal surfaces stay volumetric." },
@@ -140,14 +140,6 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
       "Vertical texture scroll speed for flowing water." },
     { "material.water_keep_overlays", "Keep Overlays",
       "Keep original multi-stage overlay passes drawn above traced water." },
-    { "material.water_foam_intensity", "Foam Intensity",
-      "Shoreline, edge, and waterfall-impact foam intensity." },
-    { "material.water_foam_width", "Foam Width",
-      "Distance from solid walls and edges where foam forms (meters)." },
-    { "material.water_foam_scale", "Foam Scale",
-      "Procedural foam cellular pattern scale." },
-    { "material.water_foam_color", "Foam Color",
-      "Tint color of shoreline and waterfall foam." },
 
     // -------------------------------------------------------------------------
     // Material Editor: Particle Medium

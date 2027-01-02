@@ -135,7 +135,7 @@ void runCheckerboardPixel(const int2 pix)
 
     const bool hasFogVolumes =
         (globalUniform.sceneFeatureParams.x & (SCENE_FEATURE_HAS_FOG_VOLUMES | SCENE_FEATURE_HAS_WATER_OR_ACID)) != 0u;
-    float3 hdr  = (push.fusedInterleave != 0u)
+    float3 hdr  = ((push.fusedInterleave & 1u) != 0u)
         ? resolveFusedQ2Color(pix)
         : framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
     float3 emis = texelFetchScreenEmisRT(pix);

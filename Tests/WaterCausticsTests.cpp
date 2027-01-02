@@ -16,6 +16,8 @@
 
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiWaterCausticsPass.h"
+#include "RHI/RhiWaterMurkPass.h"
+#include "Generated/ShaderCommonC.h"
 #include "Matrix.h"
 
 #include <cmath>
@@ -236,6 +238,26 @@ void TestWorldAabbFrustumCull()
           "AABB far off-side must be culled");
 }
 
+void TestWaterMurkRayStatsFlag()
+{
+    qray::ShGlobalUniform u = {};
+    u.reflectRefractMaxDepth = 2u;
+    u.cameraMediaType = MEDIA_TYPE_VACUUM;
+    u.transparencyFroxelBlendParams[1] = 1.0f;
+    u.transparencyFroxelBlendParams[2] = 1.0f;
+    u.debugShowFlags = 0u;
+    Check(qray::RhiWaterMurkPass::IsActiveForUniform(&u),
+          "above-water murk must be active when debugShowFlags == 0");
+
+    u.debugShowFlags = static_cast<uint32_t>(DEBUG_SHOW_FLAG_RAY_STATS);
+    Check(qray::RhiWaterMurkPass::IsActiveForUniform(&u),
+          "above-water murk must stay active when only DEBUG_SHOW_FLAG_RAY_STATS is set");
+
+    u.debugShowFlags = static_cast<uint32_t>(DEBUG_SHOW_FLAG_RAY_STATS | DEBUG_SHOW_FLAG_LUMA);
+    Check(!qray::RhiWaterMurkPass::IsActiveForUniform(&u),
+          "above-water murk must still disable for non-ray-stats debug views");
+}
+
 } // namespace
 
 int main()
@@ -246,6 +268,7 @@ int main()
     TestCoplanarPoolMerging();
     TestBuildWaterCausticsPools();
     TestWorldAabbFrustumCull();
+    TestWaterMurkRayStatsFlag();
 
     if (g_failures > 0)
     {

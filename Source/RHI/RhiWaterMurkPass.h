@@ -107,6 +107,8 @@ public:
     void SkipFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
     void Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
 
+    static bool IsActiveForUniform(const ShGlobalUniform *uniform);
+
 private:
     struct MurkFbCapture
     {
@@ -127,7 +129,10 @@ private:
         nvrhi::IBuffer *murkUniformRef = nullptr;
         nvrhi::IBuffer *bboxStateRef = nullptr;
         nvrhi::IBuffer *indirectArgsRef = nullptr;
+        nvrhi::IBuffer *activeTilesRef = nullptr;
+        nvrhi::IBuffer *traceArgsRef = nullptr;
         nvrhi::BindingSetHandle indirectSet;
+        std::array<nvrhi::BindingSetHandle, 2u> classifySets = {};
         std::array<nvrhi::BindingSetHandle, 2u> murkSets = {};
         std::array<nvrhi::BindingSetHandle, 2u> upsampleSets = {};
         std::array<nvrhi::ITexture *, 2u> colorRefs = {};
@@ -182,12 +187,15 @@ private:
     bool created = false;
     bool warnedMissingLightSet = false;
 
+    nvrhi::ShaderHandle classifyShader;
     nvrhi::ShaderHandle computeShader;
     nvrhi::ShaderHandle indirectShader;
     nvrhi::ShaderHandle upsampleShader;
+    nvrhi::BindingLayoutHandle classifyLayout;
     nvrhi::BindingLayoutHandle murkLayout;
     nvrhi::BindingLayoutHandle indirectLayout;
     nvrhi::BindingLayoutHandle upsampleLayout;
+    nvrhi::ComputePipelineHandle classifyPipeline;
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::ComputePipelineHandle indirectPipeline;
     nvrhi::ComputePipelineHandle upsamplePipeline;
@@ -196,6 +204,8 @@ private:
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> paramsBuffers = {};
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> bboxStateBuffers = {};
     std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> indirectArgsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> traceArgsBuffers = {};
+    std::array<nvrhi::BufferHandle, MAX_FRAMES_IN_FLIGHT> activeTilesBuffers = {};
     std::array<nvrhi::TextureHandle, 2u> murkColorTextures = {};
     std::array<nvrhi::TextureHandle, 2u> murkGuideTextures = {};
     std::array<nvrhi::TextureHandle, 2u> tileMaskTextures = {};

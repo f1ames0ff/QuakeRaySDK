@@ -28,7 +28,7 @@
 [[vk::binding(5, DESC_SET_CAUSTICS_UPSAMPLE), vk::image_format("rgba16f")]]
 RWTexture2D<float4> g_outWaterCaustics;
 [[vk::binding(6, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<uint> g_causticsTileMask;
-[[vk::binding(7, DESC_SET_CAUSTICS_UPSAMPLE)]] StructuredBuffer<uint> g_causticsBboxState;
+[[vk::binding(7, DESC_SET_CAUSTICS_UPSAMPLE)]] StructuredBuffer<uint> g_causticsUpsampleTiles;
 [[vk::binding(8, DESC_SET_CAUSTICS_UPSAMPLE)]] Texture2D<float4> g_causticsThroughput;
 
 groupshared uint s_tileActive;
@@ -110,10 +110,9 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     const uint halfSep = params.halfAndSepSize.z;
     const uint sep = params.halfAndSepSize.w;
 
-    const uint originGx = g_causticsBboxState[0];
-    const uint originGy = g_causticsBboxState[1];
-    const uint gx0 = (originGx + groupID.x) * 8u;
-    const uint gy0 = (originGy + groupID.y) * 8u;
+    const uint packedTile = g_causticsUpsampleTiles[groupID.x];
+    const uint gx0 = (packedTile & 0xFFFFu) * 8u;
+    const uint gy0 = (packedTile >> 16u) * 8u;
     const uint2 fullPix = uint2(gx0 + groupThreadID.x, gy0 + groupThreadID.y);
 
     const bool activeConfig = (params.countsAndSize.x != 0u && params.axisXAndIntensity.w > 1e-4 &&
@@ -129,7 +128,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
             const int maxHx = int(halfSep) - 1;
             const int maxHy = int(halfH) - 1;
             const int tapStep = clamp(int(round(float(halfH) / 300.0)), 1, 3);
-            const int radius = 2 * tapStep;
+            const int radius = tapStep;
             const int tileMaxX = int((params.halfAndSepSize.x + 7u) >> 3u) - 1;
             const int tileMaxY = int((halfH + 7u) >> 3u) - 1;
             const int cx0 = clamp(int(round(float(gx0) * 0.25)) - 1, 0, maxHx);
@@ -200,7 +199,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
     float accumW = 0.0;
 
     [unroll]
-    for (int dy = -2; dy <= 2; dy++)
+    for (int dy = -1; dy <= 1; dy++)
     {
         const int thy = cy + dy * tapStep;
         if (thy < 0 || thy > maxHy)
@@ -208,7 +207,7 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
             continue;
         }
         [unroll]
-        for (int dx = -2; dx <= 2; dx++)
+        for (int dx = -1; dx <= 1; dx++)
         {
             const int thx = cx + dx * tapStep;
             if (thx < 0 || thx > maxHx)

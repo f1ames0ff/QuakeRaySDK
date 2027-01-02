@@ -2778,6 +2778,7 @@ typedef struct QrFrameStats
     uint32_t    instancedMeshCount;
     uint32_t    instancedInstanceCount;
     uint32_t    tlasRecreations;
+    uint32_t    raysWater;
 } QrFrameStats;
 
 QRAPI QrResult QRCONV qrGetFrameStatsEx(

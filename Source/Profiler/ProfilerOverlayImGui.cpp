@@ -613,6 +613,7 @@ void TabRaysWorld()
         Count("RAYS", st.raysTotal, kWhite);
         for (uint32_t i = 0; i < sizeof(cats) / sizeof(cats[0]) && i < QR_RAY_STATS_CATEGORY_COUNT; i++)
             Count(cats[i], st.raysPerCategory[i], kWhite);
+        Count("WATER", st.raysWater, kWhite);
         Count("CALLS", st.apiCalls, kWhite);
         Count(" geometry", st.apiCallsGeometry, kWhite);
         Count(" raster", st.apiCallsRasterized, kWhite);

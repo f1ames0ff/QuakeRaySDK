@@ -610,48 +610,13 @@ bool DrawMaterialWaterFlowControls(EditorMaterialParams &params, const EditorMat
     return edited;
 }
 
-bool DrawMaterialWaterFoamControls(EditorMaterialParams &params, const EditorMaterialParams &base)
-{
-    bool edited = false;
-
-    bool fiReset = false;
-    edited |= EditorGuiSliderFloat(
-        "material.water_foam_intensity", &params.waterFoamIntensity, 0.0f, 2.0f,
-        { !AlmostEq(params.waterFoamIntensity, base.waterFoamIntensity), true, nullptr, "%.2f",
-          &fiReset });
-    edited |= ResetIfClicked(params.waterFoamIntensity, base.waterFoamIntensity, &fiReset);
-
-    bool fwReset = false;
-    edited |= EditorGuiSliderFloat(
-        "material.water_foam_width", &params.waterFoamWidth, 0.05f, 2.0f,
-        { !AlmostEq(params.waterFoamWidth, base.waterFoamWidth), true, nullptr, "%.2f m",
-          &fwReset });
-    edited |= ResetIfClicked(params.waterFoamWidth, base.waterFoamWidth, &fwReset);
-
-    bool fscReset = false;
-    edited |= EditorGuiSliderFloat(
-        "material.water_foam_scale", &params.waterFoamScale, 0.25f, 4.0f,
-        { !AlmostEq(params.waterFoamScale, base.waterFoamScale), true, nullptr, "%.2f",
-          &fscReset });
-    edited |= ResetIfClicked(params.waterFoamScale, base.waterFoamScale, &fscReset);
-
-    bool fcReset = false;
-    edited |= EditorGuiColorHex(
-        "material.water_foam_color", params.waterFoamColor,
-        { !ColorEq(params.waterFoamColor, base.waterFoamColor), true, nullptr, nullptr, &fcReset });
-    edited |= ResetVec3IfClicked(params.waterFoamColor, base.waterFoamColor, &fcReset);
-
-    return edited;
-}
-
 bool DrawMaterialWaterSection(EditorMaterialParams &params, const EditorMaterialParams &base,
                               const EditorTexture *tex)
 {
-    EditorGuiSectionHeader("Water", "Per-material flow, optics, texture blend, and edge foam.");
+    EditorGuiSectionHeader("Water", "Per-material flow, optics, and texture blend.");
     bool edited = false;
     edited |= DrawMaterialWaterOpticsControls(params, base);
     edited |= DrawMaterialWaterFlowControls(params, base, tex);
-    edited |= DrawMaterialWaterFoamControls(params, base);
     return edited;
 }
 

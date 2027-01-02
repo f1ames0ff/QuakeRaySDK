@@ -678,25 +678,6 @@ void AppendWaterFlowAndFoamOwnedValues(
         values.emplace_back("water_scroll_u", FormatFloat(params.waterScrollU));
         values.emplace_back("water_scroll_v", FormatFloat(params.waterScrollV));
     }
-    if (params.waterFoamIntensity != 0.0f)
-    {
-        values.emplace_back("water_foam_intensity", FormatFloat(params.waterFoamIntensity));
-    }
-    if (params.waterFoamWidth != 0.45f)
-    {
-        values.emplace_back("water_foam_width", FormatFloat(params.waterFoamWidth));
-    }
-    if (params.waterFoamScale != 1.0f)
-    {
-        values.emplace_back("water_foam_scale", FormatFloat(params.waterFoamScale));
-    }
-    const bool defaultFoamColor = params.waterFoamColor[0] == 0.92f &&
-                                  params.waterFoamColor[1] == 0.96f &&
-                                  params.waterFoamColor[2] == 1.0f;
-    if (!defaultFoamColor)
-    {
-        values.emplace_back("water_foam_color", FormatColor(params.waterFoamColor));
-    }
     if (params.waterKeepOverlays)
     {
         values.emplace_back("water_keep_overlays", "true");
@@ -2007,22 +1988,10 @@ void ApplyWaterFlowFoamScalarKey(std::string_view key, std::string_view value,
         params.hasWaterScroll = true;
         params.waterScrollV = std::clamp(FloatOf(value, params.waterScrollV), -8.0f, 8.0f);
     }
-    else if (key == "water_foam_intensity")
+    else if (key == "water_foam_intensity" || key == "water_foam_width" ||
+             key == "water_foam_scale" || key == "water_foam_color")
     {
-        params.waterFoamIntensity =
-            std::clamp(FloatOf(value, params.waterFoamIntensity), 0.0f, 2.0f);
-    }
-    else if (key == "water_foam_width")
-    {
-        params.waterFoamWidth = std::clamp(FloatOf(value, params.waterFoamWidth), 0.05f, 2.0f);
-    }
-    else if (key == "water_foam_scale")
-    {
-        params.waterFoamScale = std::clamp(FloatOf(value, params.waterFoamScale), 0.25f, 4.0f);
-    }
-    else if (key == "water_foam_color")
-    {
-        ParseColor(value, params.waterFoamColor);
+        // Shoreline foam removed; ignore legacy YAML keys on load so WriteMerged strips them.
     }
     else if (key == "water_keep_overlays")
     {

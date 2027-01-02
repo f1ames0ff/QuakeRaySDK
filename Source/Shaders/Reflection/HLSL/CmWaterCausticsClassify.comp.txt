@@ -1,0 +1,95 @@
+# Format: 1
+# Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
+=== block set 0 binding 0
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(uint32)
+[5] offset 80 v4(uint32)
+=== block set 0 binding 1
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+=== block set 0 binding 10
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 0 binding 11
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 0 binding 12
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 0 binding 13
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 0 binding 9
+
+[0] offset 0 array[](uint32) stride 4
+=== builtin GlobalInvocationId
+v3(int32)
+=== builtin LocalInvocationIndex
+int32
+=== builtin WorkgroupId
+v3(int32)
+=== capability Shader
+declared
+=== capability StorageImageExtendedFormats
+declared
+=== descriptor set 0 binding 0
+struct
+=== descriptor set 0 binding 0: storage class
+Uniform
+=== descriptor set 0 binding 1
+struct nonwritable
+=== descriptor set 0 binding 10
+struct
+=== descriptor set 0 binding 10: storage class
+StorageBuffer
+=== descriptor set 0 binding 11
+struct
+=== descriptor set 0 binding 11: storage class
+StorageBuffer
+=== descriptor set 0 binding 12
+struct
+=== descriptor set 0 binding 12: storage class
+StorageBuffer
+=== descriptor set 0 binding 13
+struct
+=== descriptor set 0 binding 13: storage class
+StorageBuffer
+=== descriptor set 0 binding 1: storage class
+StorageBuffer
+=== descriptor set 0 binding 2
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 2: storage class
+UniformConstant
+=== descriptor set 0 binding 4
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 4: storage class
+UniformConstant
+=== descriptor set 0 binding 5
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 5: storage class
+UniformConstant
+=== descriptor set 0 binding 6
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 6: storage class
+UniformConstant
+=== descriptor set 0 binding 7
+image:2D:0:0:0:2:Rgba16f
+=== descriptor set 0 binding 7: storage class
+UniformConstant
+=== descriptor set 0 binding 8
+image:2D:0:0:0:2:R8ui
+=== descriptor set 0 binding 8: storage class
+UniformConstant
+=== descriptor set 0 binding 9
+struct
+=== descriptor set 0 binding 9: storage class
+StorageBuffer
+=== entry point
+GLCompute main
+=== workgroup size
+8 8 1

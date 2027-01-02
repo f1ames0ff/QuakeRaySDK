@@ -392,6 +392,7 @@ private:
                               nvrhi::ComputePipelineHandle &outPipeline);
     bool CreateRtPipeline();
     nvrhi::IComputePipeline *GetOrCreatePipeline(uint32_t variantMask);
+    nvrhi::IComputePipeline *GetOrCreateWaterFastPipeline();
 
     bool ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
                               nvrhi::rt::IAccelStruct *pTopLevel,
@@ -463,6 +464,8 @@ private:
     static constexpr uint32_t kPipelineVariantCount = 16u;
     nvrhi::ShaderHandle raygenShader;
     std::array<nvrhi::ShaderHandle, kPipelineVariantCount> specializedShaders;
+    nvrhi::ShaderHandle waterFastShader;
+    nvrhi::ShaderHandle waterFastSpecializedShader;
 
     // The four layouts this module owns: set 1 (the exact 24 items above), set 9 (the one portal
     // constant buffer), set 7 (a bindless cube table like the siblings' placeholder) and set 8
@@ -527,6 +530,7 @@ private:
     // Specialized compute pipelines for reflection/refraction (Compute + inline RayQuery),
     // keyed by bitmask: bit0=particles/smoke, bit1=water/acid, bit2=glass, bit3=portals.
     std::array<nvrhi::ComputePipelineHandle, kPipelineVariantCount> pipelines;
+    nvrhi::ComputePipelineHandle waterFastPipeline;
     bool particlesAndSmokeActive = true;
     bool waterActive = true;
     bool glassActive = true;

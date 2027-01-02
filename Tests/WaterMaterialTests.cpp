@@ -263,7 +263,7 @@ bool TestApplyEditorMaterialWater()
         (uploadWater.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT) != 0u &&
         uploadWater.waterParams.mode == QR_WATER_MODE_WATERFALL &&
         uploadWater.waterParams.useCustomColor == QR_TRUE &&
-        NearlyEqual(uploadWater.waterParams.foamIntensity, 0.8f) &&
+        NearlyEqual(uploadWater.waterParams.foamIntensity, 0.0f) &&
         uploadWater.layerColors[2].data[2] == 0.0f;
     if (!Check(waterSet, "ApplyEditorMaterial failed to populate waterParams"))
     {
@@ -271,12 +271,14 @@ bool TestApplyEditorMaterialWater()
     }
 
     EditorMaterialParams derivedWater;
+    derivedWater.waterWaveStrength = 1.4f;
     derivedWater.waterFoamIntensity = 0.5f;
     QrGeometryUploadInfo uploadDerived = {};
     ApplyEditorMaterial(derivedWater, QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT,
                         uploadDerived);
     if (!Check((uploadDerived.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT) != 0u &&
-                   NearlyEqual(uploadDerived.waterParams.foamIntensity, 0.5f),
+                   NearlyEqual(uploadDerived.waterParams.waveStrength, 1.4f) &&
+                   NearlyEqual(uploadDerived.waterParams.foamIntensity, 0.0f),
                "ApplyEditorMaterial failed for derived water pass-through"))
     {
         return false;
@@ -446,10 +448,6 @@ bool TestWaterYamlSessionRoundTrip()
         "water_texture_blend:",
         "water_scroll_u:",
         "water_scroll_v:",
-        "water_foam_intensity:",
-        "water_foam_width:",
-        "water_foam_scale:",
-        "water_foam_color: ffffff",
         "water_keep_overlays: true",
     };
     for (const char *key : expectedKeys)
@@ -461,12 +459,41 @@ bool TestWaterYamlSessionRoundTrip()
         }
     }
 
+    const char *omittedFoamKeys[] = {
+        "water_foam_intensity",
+        "water_foam_width",
+        "water_foam_scale",
+        "water_foam_color",
+    };
+    for (const char *key : omittedFoamKeys)
+    {
+        if (!Check(written.find(key) == std::string::npos,
+                   (std::string("foam key should not be emitted: ") + key).c_str()))
+        {
+            return false;
+        }
+    }
+
+    // Legacy foam keys present in existing YAML files must be ignored on load and stripped on save.
+    const std::string legacyYaml =
+        written +
+        "    water_foam_intensity: 1.5\n"
+        "    water_foam_width: 0.9\n"
+        "    water_foam_scale: 1.8\n"
+        "    water_foam_color: ffffff\n";
     EditorMaterialsDocument reloaded;
-    reloaded.LoadFromText(written);
+    reloaded.LoadFromText(legacyYaml);
     EditorMaterialParams parsed;
+    EditorMaterialParams expectedParsed = authored;
+    expectedParsed.waterFoamIntensity = 0.0f;
+    expectedParsed.waterFoamWidth = 0.45f;
+    expectedParsed.waterFoamScale = 1.0f;
+    expectedParsed.waterFoamColor[0] = 0.92f;
+    expectedParsed.waterFoamColor[1] = 0.96f;
+    expectedParsed.waterFoamColor[2] = 1.0f;
     if (!Check(reloaded.ReadMaterial("textures/liquids/waterfall", parsed),
                "failed to read back water YAML entry") ||
-        !Check(parsed == authored, "water YAML round-trip mismatch"))
+        !Check(parsed == expectedParsed, "water YAML round-trip mismatch"))
     {
         return false;
     }
@@ -809,6 +836,34 @@ bool TestConcurrentWaterSmoothing()
     return Check(allOk.load(), "concurrent water smoothing failed");
 }
 
+bool TestWave32EvenOddParityBijection()
+{
+    bool seen[8][8] = {};
+    for (uint32_t groupIndex = 0u; groupIndex < 64u; ++groupIndex)
+    {
+        const uint32_t parity = groupIndex >> 5u;
+        const uint32_t lane = groupIndex & 31u;
+        const uint32_t localY = lane >> 2u;
+        const uint32_t localX = ((lane & 3u) << 1u) | ((localY & 1u) ^ parity);
+        if (!Check(localX < 8u && localY < 8u, "Wave32 parity coordinate out of 8x8 bounds"))
+        {
+            return false;
+        }
+        if (!Check(!seen[localY][localX], "Wave32 parity mapping produced duplicate coordinate"))
+        {
+            return false;
+        }
+        seen[localY][localX] = true;
+        const uint32_t expectedParity = (groupIndex < 32u) ? 0u : 1u;
+        if (!Check(((localX + localY) & 1u) == expectedParity,
+                   "Wave32 parity lane does not match wave even/odd assignment"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C"
@@ -838,6 +893,7 @@ int main()
                     TestSpatialFrameWaterConversion() && TestWaterYamlSessionRoundTrip() &&
                     TestWaterSmoothNormalsCylinder() && TestWaterSmoothNormalsNearSeamAndScale() &&
                     TestWaterSmoothNormalsCreaseAndDoubleSided() &&
-                    TestCoplanarWaterFastPathAndAlternation() && TestConcurrentWaterSmoothing();
+                    TestCoplanarWaterFastPathAndAlternation() && TestConcurrentWaterSmoothing() &&
+                    TestWave32EvenOddParityBijection();
     return ok ? 0 : 1;
 }

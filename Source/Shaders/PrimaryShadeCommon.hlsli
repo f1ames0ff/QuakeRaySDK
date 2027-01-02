@@ -53,29 +53,44 @@ bool primaryNeedGodRays()
              SCENE_FEATURE_HAS_REFL_REFR)) != 0u;
 }
 
-bool primaryHitNeedsReflRefr(const ShHitInfo h)
+uint primaryHitReflRefrClass(const ShHitInfo h)
 {
     if (globalUniform.reflectRefractMaxDepth == 0u)
     {
-        return false;
+        return 0u;
     }
     if (globalUniform.reflRefrEarlyOut == 0u)
     {
-        return true;
+        return 2u;
     }
     const uint primaryFlags = h.geometryInstanceFlags;
-    if ((primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID |
-                         GEOM_INST_FLAG_MEDIA_TYPE_GLASS)) != 0u ||
-        (isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE))
+    const bool isWaterOrAcid = (primaryFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER | GEOM_INST_FLAG_MEDIA_TYPE_ACID)) != 0u;
+    const bool isGlass = (primaryFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u;
+    const bool isPortal = isPortalFromFlags(primaryFlags) && h.portalIndex != PORTAL_INDEX_NONE;
+    if (isGlass || isPortal)
     {
-        return true;
+        return 2u;
+    }
+    if (isWaterOrAcid)
+    {
+        if (globalUniform.cameraMediaType != MEDIA_TYPE_VACUUM)
+        {
+            return 2u;
+        }
+        const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
+        return (abs(dot(h.normalGeom, worldUp)) >= 0.55) ? 1u : 2u;
     }
     if ((primaryFlags & GEOM_INST_FLAG_REFLECT) != 0u)
     {
         const float quantizedRoughness = floor(saturate(h.roughness) * 255.0 + 0.5) / 255.0;
-        return quantizedRoughness < globalUniform.minRoughness;
+        return (quantizedRoughness < globalUniform.minRoughness) ? 2u : 0u;
     }
-    return false;
+    return 0u;
+}
+
+bool primaryHitNeedsReflRefr(const ShHitInfo h)
+{
+    return primaryHitReflRefrClass(h) != 0u;
 }
 
 float2 rtGlassPaneNormalOctCompute(float3 normal)

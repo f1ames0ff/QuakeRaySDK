@@ -412,6 +412,28 @@ float3 getSkyFiltered(float3 direction, float lod)
     return globalUniform.skyColorDefault.xyz;
 }
 
+/* Fast visible sky lookup for water reflections/refractions: reads the pre-rendered
+   renderCubemap directly without evaluating procedural clouds/stars/planets per pixel. */
+float3 getSkyVisibleFast(float3 direction, float lod)
+{
+    uint skyType = globalUniform.skyType;
+
+#ifdef DESC_SET_RENDER_CUBEMAP
+    if (skyType == SKY_TYPE_PROCEDURAL || skyType == SKY_TYPE_RASTERIZED_GEOMETRY)
+    {
+        return renderCubemap.SampleLevel(renderCubemap_Sampler, direction, lod).rgb;
+    }
+#endif
+
+    if (skyType == SKY_TYPE_CUBEMAP)
+    {
+        direction = mul((float3x3)globalUniform.skyCubemapRotationTransform, direction);
+        return globalCubemaps[NonUniformResourceIndex(globalUniform.skyCubemapIndex)].SampleLevel(globalCubemaps_Sampler[NonUniformResourceIndex(globalUniform.skyCubemapIndex)], direction, lod).rgb;
+    }
+
+    return globalUniform.skyColorDefault.xyz;
+}
+
 /* The visible sky: the cube the frame drew, sun, moon and clouds included.
    getSkyFiltered samples the disc-less environment cube for the ambient, so
    reflections and refractions ask this one instead. */
@@ -689,6 +711,7 @@ void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf,
 #define RAY_STATS_CATEGORY_CACHE_HIT          6
 #define RAY_STATS_CATEGORY_CACHE_MISS         7
 #define RAY_STATS_CATEGORY_CACHE_ACTIVE       8
+#define RAY_STATS_CATEGORY_WATER              9
 
 struct RtRayStats
 {
@@ -703,7 +726,15 @@ void rayStatsAdd(const uint category, const uint count)
 {
     if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
     {
+#if defined(COMPUTE_SHADER_INLINE_RT)
+        const uint total = WaveActiveSum(count);
+        if (WaveIsFirstLane() && total > 0u)
+        {
+            InterlockedAdd(rtStats[0].counts[category], total);
+        }
+#else
         InterlockedAdd(rtStats[0].counts[category], count);
+#endif
     }
 }
 
@@ -723,14 +754,29 @@ void rayStatsMark(const uint category)
 {
     if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_RAY_STATS) != 0)
     {
-        InterlockedAdd(rtStats[0].counts[category], 1);
+#if defined(COMPUTE_SHADER_INLINE_RT)
+        const uint total = WaveActiveCountBits(true);
+        if (WaveIsFirstLane() && total > 0u)
+        {
+            InterlockedAdd(rtStats[0].counts[category], total);
+        }
+#else
+        InterlockedAdd(rtStats[0].counts[category], 1u);
+#endif
     }
     else
     {
+#if defined(COMPUTE_SHADER_INLINE_RT)
+        if (WaveIsFirstLane() && rtStats[0].counts[category] == 0u)
+        {
+            rtStats[0].counts[category] = 1u;
+        }
+#else
         if (rtStats[0].counts[category] == 0u)
         {
-            rtStats[0].counts[category] = 1;
+            rtStats[0].counts[category] = 1u;
         }
+#endif
     }
 }
 

@@ -285,6 +285,10 @@ v3(int32)
 int32
 === builtin WorkgroupId
 v3(int32)
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformArithmetic
+declared
 === capability ImageQuery
 declared
 === capability RayQueryKHR

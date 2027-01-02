@@ -42,8 +42,8 @@ namespace qray
 namespace
 {
 
+constexpr const char *CLASSIFY_SHADER_FILE_NAME = "CmWaterCausticsClassify.comp.spv";
 constexpr const char *SHADER_FILE_NAME = "CmWaterCaustics.comp.spv";
-constexpr const char *INDIRECT_SHADER_FILE_NAME = "CmWaterCausticsIndirect.comp.spv";
 constexpr const char *UPSAMPLE_SHADER_FILE_NAME = "CmWaterCausticsUpsample.comp.spv";
 
 constexpr float kCoplanarHeightEps = 0.06f;
@@ -394,6 +394,8 @@ bool HasValidPassDependencies(const RhiWaterCausticsPass::CreateDesc &desc)
     return desc.primaryPass->GetTlasLayout() != nullptr &&
            desc.primaryPass->GetUniformLayout() != nullptr &&
            desc.primaryPass->GetVertexDataLayout() != nullptr &&
+           desc.primaryPass->GetRayStatsLayout() != nullptr &&
+           desc.primaryPass->GetRayStatsSet(0) != nullptr &&
            desc.directPass->GetLightLayout(rhi::LightSetConsumer::WaterCaustics) != nullptr;
 }
 
@@ -406,19 +408,19 @@ bool RhiWaterCausticsPass::ValidateCreateDesc(const CreateDesc &desc) const
 
 bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
 {
+    const std::string classifyPath = BuildShaderPath(shaderFolderPath, CLASSIFY_SHADER_FILE_NAME);
+    classifyShader = rhi::loadShader(device, classifyPath, nvrhi::ShaderType::Compute, "RhiWaterCausticsPass classify");
+    if (classifyShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to load " + classifyPath);
+        return false;
+    }
+
     const std::string shaderPath = BuildShaderPath(shaderFolderPath, SHADER_FILE_NAME);
     computeShader = rhi::loadShader(device, shaderPath, nvrhi::ShaderType::Compute, "RhiWaterCausticsPass shader");
     if (computeShader == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to load " + shaderPath);
-        return false;
-    }
-
-    const std::string indirectPath = BuildShaderPath(shaderFolderPath, INDIRECT_SHADER_FILE_NAME);
-    indirectShader = rhi::loadShader(device, indirectPath, nvrhi::ShaderType::Compute, "RhiWaterCausticsPass indirect");
-    if (indirectShader == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to load " + indirectPath);
         return false;
     }
 
@@ -440,11 +442,15 @@ bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5u));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(6u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(6u));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(7u));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8u));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(9u));
-        causticsLayout = device->createBindingLayout(desc);
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(8u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(9u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(11u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(12u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(13u));
+        classifyLayout = device->createBindingLayout(desc);
     }
 
     {
@@ -452,9 +458,20 @@ bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
         desc.visibility = nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(DirectRawOffsets());
         desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0u));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1u));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2u));
-        indirectLayout = device->createBindingLayout(desc);
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(6u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(7u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(9u));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(10u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(11u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(12u));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(13u));
+        causticsLayout = device->createBindingLayout(desc);
     }
 
     {
@@ -487,7 +504,7 @@ bool RhiWaterCausticsPass::CreateShaderAndLayouts(const char *shaderFolderPath)
         return false;
     }
 
-    if (causticsLayout == nullptr || indirectLayout == nullptr ||
+    if (classifyLayout == nullptr || causticsLayout == nullptr ||
         upsampleLayout == nullptr || composeLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create caustics binding layouts");
@@ -501,6 +518,20 @@ bool RhiWaterCausticsPass::CreatePipelines()
 {
     {
         nvrhi::ComputePipelineDesc desc;
+        desc.CS = classifyShader;
+        desc.bindingLayouts = {
+            classifyLayout,
+        };
+        classifyPipeline = rhi::createComputePipeline(device, desc, "RhiWaterCausticsPass classify pipeline");
+        if (classifyPipeline == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create RhiWaterCausticsPass classify pipeline");
+            return false;
+        }
+    }
+
+    {
+        nvrhi::ComputePipelineDesc desc;
         desc.CS = computeShader;
         desc.bindingLayouts = {
             primaryPass->GetTlasLayout(),
@@ -510,25 +541,12 @@ bool RhiWaterCausticsPass::CreatePipelines()
             textureTable->GetLayout(),
             directPass->GetLightLayout(rhi::LightSetConsumer::WaterCaustics),
             liquidWaveBinding.GetLayout(),
+            primaryPass->GetRayStatsLayout(),
         };
         pipeline = rhi::createComputePipeline(device, desc, "RhiWaterCausticsPass pipeline");
         if (pipeline == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create RhiWaterCausticsPass compute pipeline");
-            return false;
-        }
-    }
-
-    {
-        nvrhi::ComputePipelineDesc desc;
-        desc.CS = indirectShader;
-        desc.bindingLayouts = {
-            indirectLayout,
-        };
-        indirectPipeline = rhi::createComputePipeline(device, desc, "RhiWaterCausticsPass indirect pipeline");
-        if (indirectPipeline == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create RhiWaterCausticsPass indirect pipeline");
             return false;
         }
     }
@@ -567,19 +585,6 @@ bool RhiWaterCausticsPass::CreatePersistentResources()
             return false;
         }
 
-        nvrhi::BufferDesc bboxDesc;
-        bboxDesc.byteSize = 10u * sizeof(uint32_t);
-        bboxDesc.structStride = sizeof(uint32_t);
-        bboxDesc.canHaveUAVs = true;
-        bboxDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-        bboxDesc.keepInitialState = true;
-        bboxDesc.debugName = "RhiWaterCausticsPass bbox state";
-        bboxStateBuffers[f] = rhi::createBuffer(device, bboxDesc, bboxDesc.debugName);
-        if (bboxStateBuffers[f] == nullptr)
-        {
-            return false;
-        }
-
         nvrhi::BufferDesc indDesc;
         indDesc.byteSize = 4u * sizeof(uint32_t);
         indDesc.structStride = sizeof(uint32_t);
@@ -587,9 +592,11 @@ bool RhiWaterCausticsPass::CreatePersistentResources()
         indDesc.isDrawIndirectArgs = true;
         indDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
         indDesc.keepInitialState = true;
-        indDesc.debugName = "RhiWaterCausticsPass indirect args";
-        indirectArgsBuffers[f] = rhi::createBuffer(device, indDesc, indDesc.debugName);
-        if (indirectArgsBuffers[f] == nullptr)
+        indDesc.debugName = "RhiWaterCausticsPass trace args";
+        traceIndirectArgsBuffers[f] = rhi::createBuffer(device, indDesc, indDesc.debugName);
+        indDesc.debugName = "RhiWaterCausticsPass upsample args";
+        upsampleIndirectArgsBuffers[f] = rhi::createBuffer(device, indDesc, indDesc.debugName);
+        if (traceIndirectArgsBuffers[f] == nullptr || upsampleIndirectArgsBuffers[f] == nullptr)
         {
             return false;
         }
@@ -666,17 +673,20 @@ void RhiWaterCausticsPass::RetireFrameTargetSets(FrameTarget &target)
                 frameContext->Retire(target.fbTextures[i]);
             }
         }
-        if (target.causticsSet != nullptr)
+        for (uint32_t p = 0u; p < 2u; p++)
         {
-            frameContext->Retire(target.causticsSet);
-        }
-        if (target.indirectSet != nullptr)
-        {
-            frameContext->Retire(target.indirectSet);
-        }
-        if (target.upsampleSet != nullptr)
-        {
-            frameContext->Retire(target.upsampleSet);
+            if (target.classifySets[p] != nullptr)
+            {
+                frameContext->Retire(target.classifySets[p]);
+            }
+            if (target.causticsSets[p] != nullptr)
+            {
+                frameContext->Retire(target.causticsSets[p]);
+            }
+            if (target.upsampleSets[p] != nullptr)
+            {
+                frameContext->Retire(target.upsampleSets[p]);
+            }
         }
         if (target.tlasSet != nullptr)
         {
@@ -713,15 +723,35 @@ void RhiWaterCausticsPass::RetireFrameTexturesAndSets()
             {
                 frameContext->Retire(causticsTextures[f]);
             }
-            if (tileMaskTextures[f] != nullptr)
+            for (uint32_t p = 0u; p < 2u; p++)
             {
-                frameContext->Retire(tileMaskTextures[f]);
+                if (tileMaskTextures[f][p] != nullptr)
+                {
+                    frameContext->Retire(tileMaskTextures[f][p]);
+                }
+            }
+            if (activeTraceTilesBuffers[f] != nullptr)
+            {
+                frameContext->Retire(activeTraceTilesBuffers[f]);
+            }
+            if (activeUpsampleTilesBuffers[f] != nullptr)
+            {
+                frameContext->Retire(activeUpsampleTilesBuffers[f]);
+            }
+            if (upsampleSeenBuffers[f] != nullptr)
+            {
+                frameContext->Retire(upsampleSeenBuffers[f]);
             }
         }
         composeBindingSets[f] = nullptr;
         halfCausticsTextures[f] = nullptr;
         causticsTextures[f] = nullptr;
-        tileMaskTextures[f] = nullptr;
+        tileMaskTextures[f] = {};
+        tileMaskParity[f] = 0u;
+        upsampleFrameTag[f] = 0u;
+        activeTraceTilesBuffers[f] = nullptr;
+        activeUpsampleTilesBuffers[f] = nullptr;
+        upsampleSeenBuffers[f] = nullptr;
         textureClearPending[f] = false;
         frameActive[f] = false;
     }
@@ -742,10 +772,15 @@ void RhiWaterCausticsPass::Destroy()
         composeBindingSets[f] = nullptr;
         halfCausticsTextures[f] = nullptr;
         causticsTextures[f] = nullptr;
-        tileMaskTextures[f] = nullptr;
+        tileMaskTextures[f] = {};
+        tileMaskParity[f] = 0u;
+        upsampleFrameTag[f] = 0u;
+        activeTraceTilesBuffers[f] = nullptr;
+        activeUpsampleTilesBuffers[f] = nullptr;
+        upsampleSeenBuffers[f] = nullptr;
         paramsBuffers[f] = nullptr;
-        bboxStateBuffers[f] = nullptr;
-        indirectArgsBuffers[f] = nullptr;
+        traceIndirectArgsBuffers[f] = nullptr;
+        upsampleIndirectArgsBuffers[f] = nullptr;
         textureClearPending[f] = false;
         frameActive[f] = false;
     }
@@ -754,14 +789,14 @@ void RhiWaterCausticsPass::Destroy()
     fallbackBlackTex = nullptr;
     poolBuffer = nullptr;
     upsamplePipeline = nullptr;
-    indirectPipeline = nullptr;
+    classifyPipeline = nullptr;
     pipeline = nullptr;
     composeLayout = nullptr;
     upsampleLayout = nullptr;
-    indirectLayout = nullptr;
+    classifyLayout = nullptr;
     causticsLayout = nullptr;
     upsampleShader = nullptr;
-    indirectShader = nullptr;
+    classifyShader = nullptr;
     computeShader = nullptr;
 
     targetWidth = 0u;
@@ -784,15 +819,33 @@ void RhiWaterCausticsPass::Destroy()
 
 namespace
 {
-bool AreCausticsSlotResourcesComplete(const nvrhi::TextureHandle *halfTex,
-                                      const nvrhi::TextureHandle *causticsTex,
-                                      const nvrhi::TextureHandle *tileMaskTex,
-                                      const nvrhi::BindingSetHandle *composeSets)
+nvrhi::BufferHandle CreateUintUavBuffer(nvrhi::IDevice *device, uint32_t elemCount, const std::string &name)
 {
-    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
+    nvrhi::BufferDesc desc;
+    desc.byteSize = uint64_t(std::max(elemCount, 1u)) * sizeof(uint32_t);
+    desc.structStride = sizeof(uint32_t);
+    desc.canHaveUAVs = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.keepInitialState = true;
+    desc.debugName = name;
+    return rhi::createBuffer(device, desc, name);
+}
+
+bool AreCausticsSlotResourcesComplete(
+    const std::array<nvrhi::TextureHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &halfTex,
+    const std::array<nvrhi::TextureHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &causticsTex,
+    const std::array<std::array<nvrhi::TextureHandle, 2u>, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &tileMasks,
+    const std::array<nvrhi::BufferHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &traceTiles,
+    const std::array<nvrhi::BufferHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &upsampleTiles,
+    const std::array<nvrhi::BufferHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &upsampleSeen,
+    const std::array<nvrhi::BindingSetHandle, RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT> &composeSets)
+{
+    for (uint32_t f = 0u; f < RhiWaterCausticsPass::MAX_FRAMES_IN_FLIGHT; f++)
     {
         if (halfTex[f] == nullptr || causticsTex[f] == nullptr ||
-            tileMaskTex[f] == nullptr || composeSets[f] == nullptr)
+            tileMasks[f][0] == nullptr || tileMasks[f][1] == nullptr ||
+            traceTiles[f] == nullptr || upsampleTiles[f] == nullptr ||
+            upsampleSeen[f] == nullptr || composeSets[f] == nullptr)
         {
             return false;
         }
@@ -800,39 +853,26 @@ bool AreCausticsSlotResourcesComplete(const nvrhi::TextureHandle *halfTex,
     return true;
 }
 
-template <typename Target>
-bool IsCausticsSetCacheValid(const Target &target,
-                             nvrhi::IBuffer *cb,
-                             nvrhi::IBuffer *poolBuf,
-                             nvrhi::IBuffer *bboxBuf,
-                             nvrhi::IBuffer *indArgsBuf)
-{
-    return target.causticsSet != nullptr &&
-           target.indirectSet != nullptr &&
-           target.upsampleSet != nullptr &&
-           target.causticsUniformRef == cb &&
-           target.causticsPoolRef == poolBuf &&
-           target.causticsBboxRef == bboxBuf &&
-           target.causticsIndirectArgsRef == indArgsBuf;
-}
-
 template <typename Ctx, typename Target>
 void RetireCausticsTargetSets(Ctx *frameContext, Target &target)
 {
-    if (target.causticsSet != nullptr)
+    for (uint32_t p = 0u; p < 2u; p++)
     {
-        frameContext->Retire(target.causticsSet);
-        target.causticsSet = nullptr;
-    }
-    if (target.indirectSet != nullptr)
-    {
-        frameContext->Retire(target.indirectSet);
-        target.indirectSet = nullptr;
-    }
-    if (target.upsampleSet != nullptr)
-    {
-        frameContext->Retire(target.upsampleSet);
-        target.upsampleSet = nullptr;
+        if (target.classifySets[p] != nullptr)
+        {
+            frameContext->Retire(target.classifySets[p]);
+            target.classifySets[p] = nullptr;
+        }
+        if (target.causticsSets[p] != nullptr)
+        {
+            frameContext->Retire(target.causticsSets[p]);
+            target.causticsSets[p] = nullptr;
+        }
+        if (target.upsampleSets[p] != nullptr)
+        {
+            frameContext->Retire(target.upsampleSets[p]);
+            target.upsampleSets[p] = nullptr;
+        }
     }
 }
 } // namespace
@@ -846,16 +886,21 @@ bool RhiWaterCausticsPass::EnsureRenderTargets(uint32_t width, uint32_t height)
     }
 
     if (targetWidth == width && targetHeight == height &&
-        AreCausticsSlotResourcesComplete(halfCausticsTextures.data(), causticsTextures.data(),
-                                         tileMaskTextures.data(), composeBindingSets.data()))
+        AreCausticsSlotResourcesComplete(halfCausticsTextures, causticsTextures, tileMaskTextures,
+                                         activeTraceTilesBuffers, activeUpsampleTilesBuffers,
+                                         upsampleSeenBuffers, composeBindingSets))
     {
         return true;
     }
 
     RetireFrameTexturesAndSets();
 
-    const uint32_t tileW = (grid.halfWidth + 7u) / 8u;
-    const uint32_t tileH = (grid.halfHeight + 7u) / 8u;
+    const uint32_t halfTileW = (grid.halfWidth + 7u) / 8u;
+    const uint32_t halfTileH = (grid.halfHeight + 7u) / 8u;
+    const uint32_t halfTileCount = std::max(1u, halfTileW * halfTileH);
+    const uint32_t fullTileW = (width + 7u) / 8u;
+    const uint32_t fullTileH = (height + 7u) / 8u;
+    const uint32_t fullTileCount = std::max(1u, fullTileW * fullTileH);
     for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; f++)
     {
         halfCausticsTextures[f] = CreateRgba16fTarget(
@@ -864,11 +909,22 @@ bool RhiWaterCausticsPass::EnsureRenderTargets(uint32_t width, uint32_t height)
         causticsTextures[f] = CreateRgba16fTarget(
             device, width, height,
             "RhiWaterCausticsPass irradiance " + std::to_string(f));
-        tileMaskTextures[f] = CreateR8UintTarget(
-            device, tileW, tileH,
-            "RhiWaterCausticsPass tile mask " + std::to_string(f));
+        tileMaskTextures[f][0] = CreateR8UintTarget(
+            device, halfTileW, halfTileH,
+            "RhiWaterCausticsPass tile mask A " + std::to_string(f));
+        tileMaskTextures[f][1] = CreateR8UintTarget(
+            device, halfTileW, halfTileH,
+            "RhiWaterCausticsPass tile mask B " + std::to_string(f));
+        activeTraceTilesBuffers[f] = CreateUintUavBuffer(
+            device, halfTileCount, "RhiWaterCausticsPass active trace tiles " + std::to_string(f));
+        activeUpsampleTilesBuffers[f] = CreateUintUavBuffer(
+            device, fullTileCount, "RhiWaterCausticsPass active upsample tiles " + std::to_string(f));
+        upsampleSeenBuffers[f] = CreateUintUavBuffer(
+            device, fullTileCount, "RhiWaterCausticsPass upsample seen " + std::to_string(f));
         if (halfCausticsTextures[f] == nullptr || causticsTextures[f] == nullptr ||
-            tileMaskTextures[f] == nullptr)
+            tileMaskTextures[f][0] == nullptr || tileMaskTextures[f][1] == nullptr ||
+            activeTraceTilesBuffers[f] == nullptr || activeUpsampleTilesBuffers[f] == nullptr ||
+            upsampleSeenBuffers[f] == nullptr)
         {
             RetireFrameTexturesAndSets();
             return false;
@@ -883,6 +939,8 @@ bool RhiWaterCausticsPass::EnsureRenderTargets(uint32_t width, uint32_t height)
             return false;
         }
 
+        tileMaskParity[f] = 0u;
+        upsampleFrameTag[f] = 0u;
         textureClearPending[f] = true;
         frameActive[f] = false;
     }
@@ -916,23 +974,25 @@ void RhiWaterCausticsPass::ClearPendingResources(nvrhi::ICommandList *pCommandLi
         {
             pCommandList->clearTextureFloat(causticsTextures[frameIndex], nvrhi::AllSubresources, zero);
         }
-        if (tileMaskTextures[frameIndex] != nullptr)
+        for (uint32_t p = 0u; p < 2u; p++)
         {
-            pCommandList->clearTextureUInt(tileMaskTextures[frameIndex], nvrhi::AllSubresources, 0u);
+            if (tileMaskTextures[frameIndex][p] != nullptr)
+            {
+                pCommandList->clearTextureUInt(tileMaskTextures[frameIndex][p], nvrhi::AllSubresources, 0u);
+            }
         }
-        if (bboxStateBuffers[frameIndex] != nullptr)
+        if (upsampleSeenBuffers[frameIndex] != nullptr)
         {
-            static constexpr uint32_t kInitBboxState[10] = {
-                0u, 0u, 0xFFFFu, 0xFFFFu, 0u, 0u, 0xFFFFu, 0xFFFFu, 0u, 0u
-            };
-            rhi::writeBuffer(pCommandList, bboxStateBuffers[frameIndex],
-                             kInitBboxState, sizeof(kInitBboxState));
+            pCommandList->clearBufferUInt(upsampleSeenBuffers[frameIndex], 0u);
         }
-        if (indirectArgsBuffers[frameIndex] != nullptr)
+        static constexpr uint32_t kInitArgs[4] = { 0u, 1u, 1u, 0u };
+        if (traceIndirectArgsBuffers[frameIndex] != nullptr)
         {
-            static constexpr uint32_t kZeroArgs[4] = {};
-            rhi::writeBuffer(pCommandList, indirectArgsBuffers[frameIndex],
-                             kZeroArgs, sizeof(kZeroArgs));
+            rhi::writeBuffer(pCommandList, traceIndirectArgsBuffers[frameIndex], kInitArgs, sizeof(kInitArgs));
+        }
+        if (upsampleIndirectArgsBuffers[frameIndex] != nullptr)
+        {
+            rhi::writeBuffer(pCommandList, upsampleIndirectArgsBuffers[frameIndex], kInitArgs, sizeof(kInitArgs));
         }
         textureClearPending[frameIndex] = false;
     }
@@ -985,16 +1045,7 @@ bool RhiWaterCausticsPass::CollectCausticsFramebufferChanges(const FrameTarget &
 
 void RhiWaterCausticsPass::RetireFramebufferResources(FrameTarget &target)
 {
-    if (target.causticsSet != nullptr)
-    {
-        frameContext->Retire(target.causticsSet);
-        target.causticsSet = nullptr;
-    }
-    if (target.upsampleSet != nullptr)
-    {
-        frameContext->Retire(target.upsampleSet);
-        target.upsampleSet = nullptr;
-    }
+    RetireCausticsTargetSets(frameContext, target);
 }
 
 bool RhiWaterCausticsPass::WrapCausticsFramebufferImages(FrameTarget &target,
@@ -1146,78 +1197,112 @@ bool RhiWaterCausticsPass::PrepareSharedSets(FrameTarget &target, const RenderIn
 bool RhiWaterCausticsPass::PrepareCausticsSets(FrameTarget &target, uint32_t frameIndex)
 {
     nvrhi::IBuffer *const cb = paramsBuffers[frameIndex].Get();
-    nvrhi::IBuffer *const bboxBuf = bboxStateBuffers[frameIndex].Get();
-    nvrhi::IBuffer *const indArgsBuf = indirectArgsBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const traceTiles = activeTraceTilesBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const traceArgs = traceIndirectArgsBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const upsampleTiles = activeUpsampleTilesBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const upsampleArgs = upsampleIndirectArgsBuffers[frameIndex].Get();
+    nvrhi::IBuffer *const upsampleSeen = upsampleSeenBuffers[frameIndex].Get();
     nvrhi::ITexture *const halfTex = halfCausticsTextures[frameIndex].Get();
     nvrhi::ITexture *const outTex = causticsTextures[frameIndex].Get();
-    nvrhi::ITexture *const tileMaskTex = tileMaskTextures[frameIndex].Get();
-    if (cb == nullptr || bboxBuf == nullptr || indArgsBuf == nullptr ||
+    nvrhi::ITexture *const mask0 = tileMaskTextures[frameIndex][0].Get();
+    nvrhi::ITexture *const mask1 = tileMaskTextures[frameIndex][1].Get();
+    if (cb == nullptr || traceTiles == nullptr || traceArgs == nullptr ||
+        upsampleTiles == nullptr || upsampleArgs == nullptr || upsampleSeen == nullptr ||
         poolBuffer == nullptr || halfTex == nullptr || outTex == nullptr ||
-        tileMaskTex == nullptr)
+        mask0 == nullptr || mask1 == nullptr)
     {
         return false;
     }
 
-    if (IsCausticsSetCacheValid(target, cb, poolBuffer.Get(), bboxBuf, indArgsBuf) &&
-        target.causticsHalfRef == halfTex &&
+    if (target.classifySets[0] != nullptr && target.causticsSets[0] != nullptr &&
+        target.upsampleSets[0] != nullptr &&
+        target.causticsUniformRef == cb && target.causticsPoolRef == poolBuffer.Get() &&
+        target.activeTraceTilesRef == traceTiles && target.traceArgsRef == traceArgs &&
+        target.activeUpsampleTilesRef == upsampleTiles && target.upsampleArgsRef == upsampleArgs &&
+        target.upsampleSeenRef == upsampleSeen && target.causticsHalfRef == halfTex &&
         target.causticsOutRef == outTex &&
-        target.causticsTileMaskRef == tileMaskTex)
+        target.tileMaskRefs[0] == mask0 && target.tileMaskRefs[1] == mask1)
     {
         return true;
     }
 
     RetireCausticsTargetSets(frameContext, target);
 
+    for (uint32_t p = 0u; p < 2u; p++)
     {
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
-        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1u, poolBuffer));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[0]));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[1]));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[2]));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[3]));
-        d.addItem(nvrhi::BindingSetItem::Texture_UAV(6u, halfTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_UAV(7u, tileMaskTex));
-        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8u, bboxBuf));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, target.fbTextures[4]));
-        target.causticsSet = device->createBindingSet(d, causticsLayout);
-    }
+        nvrhi::ITexture *const maskWrite = (p == 0u) ? mask0 : mask1;
+        nvrhi::ITexture *const maskRead = (p == 0u) ? mask1 : mask0;
 
-    {
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
-        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1u, bboxBuf));
-        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2u, indArgsBuf));
-        target.indirectSet = device->createBindingSet(d, indirectLayout);
-    }
+        {
+            nvrhi::BindingSetDesc d;
+            d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1u, poolBuffer));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[0]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[2]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[4]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, maskRead));
+            d.addItem(nvrhi::BindingSetItem::Texture_UAV(7u, halfTex));
+            d.addItem(nvrhi::BindingSetItem::Texture_UAV(8u, maskWrite));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(9u, traceTiles));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10u, traceArgs));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(11u, upsampleTiles));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(12u, upsampleArgs));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(13u, upsampleSeen));
+            target.classifySets[p] = device->createBindingSet(d, classifyLayout);
+        }
 
-    {
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, halfTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[0]));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[2]));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
-        d.addItem(nvrhi::BindingSetItem::Texture_UAV(5u, outTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, tileMaskTex));
-        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7u, bboxBuf));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, target.fbTextures[4]));
-        target.upsampleSet = device->createBindingSet(d, upsampleLayout);
-    }
+        {
+            nvrhi::BindingSetDesc d;
+            d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1u, poolBuffer));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[0]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[1]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[2]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[3]));
+            d.addItem(nvrhi::BindingSetItem::Texture_UAV(6u, halfTex));
+            d.addItem(nvrhi::BindingSetItem::Texture_UAV(7u, maskWrite));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8u, traceTiles));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, target.fbTextures[4]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(10u, maskRead));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(11u, upsampleTiles));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(12u, upsampleArgs));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(13u, upsampleSeen));
+            target.causticsSets[p] = device->createBindingSet(d, causticsLayout);
+        }
 
-    if (target.causticsSet == nullptr || target.indirectSet == nullptr ||
-        target.upsampleSet == nullptr)
-    {
-        return false;
+        {
+            nvrhi::BindingSetDesc d;
+            d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0u, cb));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, halfTex));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[0]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[2]));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[3]));
+            d.addItem(nvrhi::BindingSetItem::Texture_UAV(5u, outTex));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, maskWrite));
+            d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7u, upsampleTiles));
+            d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, target.fbTextures[4]));
+            target.upsampleSets[p] = device->createBindingSet(d, upsampleLayout);
+        }
+
+        if (target.classifySets[p] == nullptr || target.causticsSets[p] == nullptr ||
+            target.upsampleSets[p] == nullptr)
+        {
+            return false;
+        }
     }
 
     target.causticsUniformRef = cb;
     target.causticsPoolRef = poolBuffer.Get();
-    target.causticsBboxRef = bboxBuf;
-    target.causticsIndirectArgsRef = indArgsBuf;
+    target.activeTraceTilesRef = traceTiles;
+    target.traceArgsRef = traceArgs;
+    target.activeUpsampleTilesRef = upsampleTiles;
+    target.upsampleArgsRef = upsampleArgs;
+    target.upsampleSeenRef = upsampleSeen;
     target.causticsHalfRef = halfTex;
     target.causticsOutRef = outTex;
-    target.causticsTileMaskRef = tileMaskTex;
+    target.tileMaskRefs[0] = mask0;
+    target.tileMaskRefs[1] = mask1;
     return true;
 }
 
@@ -1389,7 +1474,7 @@ WaterCausticsHalfGrid RhiWaterCausticsPass::WriteParams(nvrhi::ICommandList *pCo
     params.countsAndSize[0] = uploadedPoolCount;
     params.countsAndSize[1] = grid.fullWidth;
     params.countsAndSize[2] = grid.fullHeight;
-    params.countsAndSize[3] = 0u;
+    params.countsAndSize[3] = upsampleFrameTag[frameIndex];
 
     params.halfAndSepSize[0] = grid.halfWidth;
     params.halfAndSepSize[1] = grid.halfHeight;
@@ -1455,35 +1540,50 @@ void RhiWaterCausticsPass::DispatchCausticsPasses(nvrhi::ICommandList *pCommandL
     }
     textureTable->TrackPendingTextures(pCommandList);
 
+    upsampleFrameTag[frameIndex]++;
+    if (upsampleFrameTag[frameIndex] == 0u)
+    {
+        pCommandList->clearBufferUInt(upsampleSeenBuffers[frameIndex], 0u);
+        upsampleFrameTag[frameIndex] = 1u;
+    }
+
+    static constexpr uint32_t kInitArgs[4] = { 0u, 1u, 1u, 0u };
+    rhi::writeBuffer(pCommandList, traceIndirectArgsBuffers[frameIndex], kInitArgs, sizeof(kInitArgs));
+    rhi::writeBuffer(pCommandList, upsampleIndirectArgsBuffers[frameIndex], kInitArgs, sizeof(kInitArgs));
+
+    const uint32_t maskWrite = tileMaskParity[frameIndex] & 1u;
+    tileMaskParity[frameIndex] ^= 1u;
     const WaterCausticsHalfGrid grid = WriteParams(pCommandList, frameIndex, inputs);
+
+    {
+        nvrhi::ComputeState clsState;
+        clsState.pipeline = classifyPipeline;
+        clsState.addBindingSet(target.classifySets[maskWrite]);
+        pCommandList->setComputeState(clsState);
+        pCommandList->dispatch((grid.halfWidth + 7u) / 8u, (grid.halfHeight + 7u) / 8u, 1u);
+    }
 
     {
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
+        state.setIndirectParams(traceIndirectArgsBuffers[frameIndex]);
         state.addBindingSet(target.tlasSet);
-        state.addBindingSet(target.causticsSet);
+        state.addBindingSet(target.causticsSets[maskWrite]);
         state.addBindingSet(target.uniformSet);
         state.addBindingSet(target.vertexDataSet);
         state.addBindingSet(textureTable->GetTable());
         state.addBindingSet(lightSet);
         state.addBindingSet(liquidWaveBinding.GetSet(activeAtlas));
+        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
         pCommandList->setComputeState(state);
-        pCommandList->dispatch((grid.halfWidth + 7u) / 8u, (grid.halfHeight + 7u) / 8u, 1u);
-    }
-
-    {
-        nvrhi::ComputeState indState;
-        indState.pipeline = indirectPipeline;
-        indState.addBindingSet(target.indirectSet);
-        pCommandList->setComputeState(indState);
-        pCommandList->dispatch(1u, 1u, 1u);
+        pCommandList->dispatchIndirect(0u);
     }
 
     {
         nvrhi::ComputeState upState;
         upState.pipeline = upsamplePipeline;
-        upState.setIndirectParams(indirectArgsBuffers[frameIndex]);
-        upState.addBindingSet(target.upsampleSet);
+        upState.setIndirectParams(upsampleIndirectArgsBuffers[frameIndex]);
+        upState.addBindingSet(target.upsampleSets[maskWrite]);
         upState.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(upState);
         pCommandList->dispatchIndirect(0u);

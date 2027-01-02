@@ -1608,6 +1608,7 @@ float4 q2TraceSegmentParticlesAndSmoke(const float3 origin,
     ray.TMin = 2.5e-4;
     ray.TMax = tMax;
     query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, INSTANCE_MASK_PARTICLE, ray);
+    rayStatsAdd(RAY_STATS_CATEGORY_PARTICLE, 1u);
 
     ShSegmentParticleHit hits[MAX_SEGMENT_PARTICLE_HITS];
     uint hitCount = 0u;

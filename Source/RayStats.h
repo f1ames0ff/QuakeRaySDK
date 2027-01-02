@@ -46,6 +46,9 @@ constexpr uint32_t RAY_STATS_CATEGORY_CACHE_HIT = 6;
 constexpr uint32_t RAY_STATS_CATEGORY_CACHE_MISS = 7;
 constexpr uint32_t RAY_STATS_CATEGORY_CACHE_ACTIVE = 8;
 
+// Water caustics and above-water murk rays (inside RAY_STATS_CATEGORY_COUNT == 10).
+constexpr uint32_t RAY_STATS_CATEGORY_WATER = 9;
+
 class RayStats
 {
 public:

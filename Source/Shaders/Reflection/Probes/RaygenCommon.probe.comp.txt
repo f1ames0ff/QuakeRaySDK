@@ -222,6 +222,10 @@
 === block set 6 binding 8
 
 [0] offset 0 array[](uint32) stride 4
+=== capability GroupNonUniform
+declared
+=== capability GroupNonUniformArithmetic
+declared
 === capability RayQueryKHR
 declared
 === capability RuntimeDescriptorArray
