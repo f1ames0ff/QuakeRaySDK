@@ -533,6 +533,38 @@ QrResult qrUploadClusterSkyVisibility(QrInstance qrInstance, const QrClusterSkyV
     return Call(qrInstance, &VulkanDevice::UploadClusterSkyVisibility, pUploadInfo);
 }
 
+QrResult qrUploadVisibilityTopology(QrInstance qrInstance, const QrVisibilityTopologyUploadInfo *pUploadInfo)
+{
+    return Call(qrInstance, &VulkanDevice::UploadVisibilityTopology, pUploadInfo);
+}
+
+QrResult qrSetVisibilityPortalStates(QrInstance qrInstance, const uint32_t *pPortalIndices,
+                                     const QrVisibilityPortalFlags *pFlags, uint32_t count)
+{
+    return Call(qrInstance, &VulkanDevice::SetVisibilityPortalStates, pPortalIndices, pFlags, count);
+}
+
+QrResult qrSetVisibilityCameraZone(QrInstance qrInstance, uint32_t zoneIndex)
+{
+    return Call(qrInstance, &VulkanDevice::SetVisibilityCameraZone, zoneIndex);
+}
+
+QrResult qrSetLightVisibilityZones(QrInstance qrInstance, const uint64_t *pLightUniqueIds,
+                                   const uint32_t *pZoneIds, uint32_t count)
+{
+    return Call(qrInstance, &VulkanDevice::SetLightVisibilityZones, pLightUniqueIds, pZoneIds, count);
+}
+
+QrResult qrGetVisibilityCullingStats(QrInstance qrInstance, QrVisibilityCullingStats *pOutStats)
+{
+    if (pOutStats == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    return Call(qrInstance, &VulkanDevice::GetVisibilityCullingStats, pOutStats);
+}
+
 QrResult qrCreateMaterial(QrInstance qrInstance, const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult)
 {
     if (pResult == nullptr)

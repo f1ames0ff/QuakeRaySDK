@@ -832,6 +832,10 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 rhiAccelStructs.reset();
                 Print("Warning: RHI: the acceleration structures are unavailable, the frame skeleton will be unavailable");
             }
+            else
+            {
+                rhiAccelStructs->SetVisibilityZoneGraph(&visibilityZoneGraph);
+            }
 
             {
                 const RhiSkyInitContext skyInitCtx{

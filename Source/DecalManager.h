@@ -32,6 +32,8 @@
 namespace qray
 {
 
+struct VisibilityZoneEvalContext;
+
 namespace decal_math_detail
 {
 
@@ -197,7 +199,9 @@ public:
     void PrepareForFrame(uint32_t frameIndex);
     void Upload(uint32_t frameIndex, const QrDecalUploadInfo &uploadInfo,
                 const std::shared_ptr<TextureManager> &textureManager);
-    void FinalizeForFrame(uint32_t frameIndex, const float *pViewProjColMajor);
+    void FinalizeForFrame(uint32_t frameIndex,
+                          const float *pViewProjColMajor,
+                          const VisibilityZoneEvalContext *pZoneCtx = nullptr);
 
     VkBuffer GetStagingBuffer(uint32_t frameIndex);
     VkBuffer GetDeviceLocalBuffer() const;
@@ -206,6 +210,7 @@ public:
     uint32_t GetDecalCount() const;
     uint32_t GetLastUploadedDecalCount() const;
     uint32_t GetLastCulledDecalCount() const;
+    uint32_t GetLastZoneCulledDecalCount() const;
     const ShTracedDecal *GetTracedDecals(uint32_t frameIndex) const;
     uint32_t GetTracedDecalCount(uint32_t frameIndex) const;
 
@@ -228,6 +233,7 @@ private:
     uint32_t decalCount;
     uint32_t lastUploadedDecalCount;
     uint32_t lastCulledDecalCount;
+    uint32_t lastZoneCulledDecalCount;
 };
 
 }

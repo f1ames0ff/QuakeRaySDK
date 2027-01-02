@@ -33,6 +33,7 @@
 #include "../LiquidWaveMesh.h"
 #include "../ParticleProxies.h"
 #include "../VisibilityChunkGraph.h"
+#include "../VisibilityZoneGraph.h"
 #include "../VolumetricSmoke.h"
 
 namespace qray
@@ -253,6 +254,11 @@ public:
     bool ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
                                     const float worldMin[3],
                                     const float worldMax[3]) const;
+
+    void SetVisibilityZoneGraph(const VisibilityZoneGraph *pGraph);
+    void SetFrameVisibilityZoneState(const VisibilityZoneFrameState &state);
+    void CollectOpaqueDoorBlockerAabbs(uint32_t frameIndex,
+                                       std::vector<std::array<float, 6>> &outBlockers) const;
 
     // Records the static BLAS of the current static geometry: one rt::IAccelStruct per non-empty
     // static component, one NVRHI geometry per surface. Retires and recreates the whole set when
@@ -565,6 +571,15 @@ private:
         std::vector<uint32_t> origGeomIndices;
         nvrhi::rt::AccelStructHandle handle;
         bool hasAttachedOmm = false;
+        bool hasZoneAssignment = false;
+        bool zoneAlwaysActive = false;
+        std::vector<uint32_t> zoneIds;
+    };
+
+    struct ChunkZoneMeta
+    {
+        bool alwaysActive = false;
+        std::vector<uint32_t> zoneIds;
     };
 
     struct ChunkOrderEntry
@@ -750,10 +765,19 @@ private:
     bool BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandList,
                                     const VertexCollector &collector,
                                     std::vector<StaticBlas> &candidates);
+    static void AssignHostZoneChunkBuckets(const VisibilityZoneGraph &zoneGraph,
+                                           const std::vector<VisibilityChunkInputGeom> &chunkInputs,
+                                           std::vector<ChunkZoneMeta> &outZoneMetas,
+                                           std::vector<uint32_t> &outGeomChunkIds);
+    bool BuildHostZoneChunkVisibility(nvrhi::ICommandList *pCommandList,
+                                      const std::vector<VisibilityChunkInputGeom> &chunkInputs,
+                                      const std::vector<std::vector<size_t>> &inputSlices,
+                                      std::vector<StaticBlas> &candidates);
     bool TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommandList,
                                       const StaticBlas &srcBlas,
                                       const std::vector<uint32_t> &chunkIds,
-                                      uint32_t chunkCount);
+                                      uint32_t chunkCount,
+                                      const std::vector<ChunkZoneMeta> *pZoneMetas = nullptr);
     bool UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList);
     void RegisterChunkedStaticPreprocessSlots();
     void AppendStaticChunkInstances(uint32_t frameIndex,
@@ -1345,6 +1369,11 @@ private:
     float lastCameraPos[3] = {};
     FrustumPlanes lastFrustum;
     bool hasLastVisibilityCamera = false;
+
+    const VisibilityZoneGraph *pZoneGraph = nullptr;
+    uint64_t builtZoneTopologyGeneration = 0u;
+    VisibilityZoneFrameState frameZoneState;
+    uint32_t frameCulledStaticChunkCount = 0u;
 
     nvrhi::ShaderHandle visibilityProbeShader;
     nvrhi::BindingLayoutHandle visibilityProbeTlasLayout;

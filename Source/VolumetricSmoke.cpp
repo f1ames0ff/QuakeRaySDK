@@ -16,6 +16,7 @@
 //
 
 #include "VolumetricSmoke.h"
+#include "VisibilityZoneGraph.h"
 
 #include <algorithm>
 #include <bit>
@@ -460,6 +461,22 @@ namespace
         const float cy = p.centerRadius[1];
         const float cz = p.centerRadius[2];
         const float r = p.centerRadius[3];
+        if (pCullParams->pZoneGraph != nullptr && pCullParams->pZoneState != nullptr &&
+            pCullParams->pZoneState->cullEffectsActive && !pCullParams->pZoneState->failSafeAllActive)
+        {
+            const float padR = std::max(r, 0.05f);
+            const float pMin[3] = { cx - padR, cy - padR, cz - padR };
+            const float pMax[3] = { cx + padR, cy + padR, cz + padR };
+            if (!pCullParams->pZoneGraph->IsWorldAabbVisible(
+                    *pCullParams->pZoneState, pMin, pMax, pCullParams->pZoneState->visibleZones, false))
+            {
+                if (pCullParams->pOutZoneCulledCount != nullptr)
+                {
+                    ++(*pCullParams->pOutZoneCulledCount);
+                }
+                return false;
+            }
+        }
         if (pCullParams->enableFrustumCull)
         {
             const float cullRadius = r * 1.35f;
@@ -712,6 +729,10 @@ namespace qray
         const VolumetricSmokeCullParams *pCullParams)
     {
         outPuffs.clear();
+        if (pCullParams != nullptr && pCullParams->pOutZoneCulledCount != nullptr)
+        {
+            *pCullParams->pOutZoneCulledCount = 0u;
+        }
         if (pInPuffs == nullptr || inCount == 0u || maxActivePuffs == 0u)
         {
             return;

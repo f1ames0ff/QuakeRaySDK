@@ -18,6 +18,7 @@
 #include "DecalManager.h"
 
 #include "Matrix.h"
+#include "VisibilityZoneGraph.h"
 #include "Generated/ShaderCommonC.h"
 
 #include <algorithm>
@@ -50,7 +51,8 @@ qray::DecalManager::DecalManager(
     const std::shared_ptr<TextureManager> &_textureManager)
     : decalCount(0),
       lastUploadedDecalCount(0),
-      lastCulledDecalCount(0)
+      lastCulledDecalCount(0),
+      lastZoneCulledDecalCount(0)
 {
     instanceBuffer = std::make_unique<AutoBuffer>(_allocator);
     instanceBuffer->Create(
@@ -66,6 +68,7 @@ void qray::DecalManager::PrepareForFrame(uint32_t frameIndex)
     decalCount = 0;
     lastUploadedDecalCount = 0;
     lastCulledDecalCount = 0;
+    lastZoneCulledDecalCount = 0;
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         pendingDecals[frameIndex].clear();
@@ -123,39 +126,65 @@ void qray::DecalManager::Upload(uint32_t frameIndex, const QrDecalUploadInfo &up
     }
 }
 
-void qray::DecalManager::FinalizeForFrame(uint32_t frameIndex, const float *pViewProjColMajor)
+void qray::DecalManager::FinalizeForFrame(uint32_t frameIndex,
+                                          const float *pViewProjColMajor,
+                                          const VisibilityZoneEvalContext *pZoneCtx)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
+    const bool zoneCull =
+        pZoneCtx != nullptr && pZoneCtx->pGraph != nullptr && pZoneCtx->pState != nullptr &&
+        pZoneCtx->pState->cullEffectsActive && !pZoneCtx->pState->failSafeAllActive;
+    const bool hasFrustum = (pViewProjColMajor != nullptr);
+    const FrustumPlanes frustum = hasFrustum ? ExtractFrustumPlanes(pViewProjColMajor) : FrustumPlanes{};
+
     const std::vector<PendingDecal> &pending = pendingDecals[frameIndex];
     ShDecalInstance *pFrameInstances = static_cast<ShDecalInstance *>(instanceBuffer->GetMapped(frameIndex));
-    if (pViewProjColMajor == nullptr)
-    {
-        for (size_t i = 0; i < pending.size(); i++)
-        {
-            pFrameInstances[i] = pending[i].instance;
-        }
-        decalCount = static_cast<uint32_t>(pending.size());
-        lastUploadedDecalCount = decalCount;
-        lastCulledDecalCount = 0u;
-        return;
-    }
-
-    const FrustumPlanes frustum = ExtractFrustumPlanes(pViewProjColMajor);
     uint32_t visibleCount = 0u;
+    uint32_t zoneCulledCount = 0u;
     for (const PendingDecal &entry : pending)
     {
-        if (IsAabbInsideFrustum(frustum, entry.aabbMin, entry.aabbMax))
+        if (zoneCull && !pZoneCtx->pGraph->IsWorldAabbVisible(
+                            *pZoneCtx->pState, entry.aabbMin, entry.aabbMax,
+                            pZoneCtx->pState->visibleZones, false))
         {
-            pFrameInstances[visibleCount++] = entry.instance;
+            ++zoneCulledCount;
+            continue;
         }
+        if (hasFrustum && !IsAabbInsideFrustum(frustum, entry.aabbMin, entry.aabbMax))
+        {
+            continue;
+        }
+        pFrameInstances[visibleCount++] = entry.instance;
     }
+
+    if (zoneCull)
+    {
+        std::vector<ShTracedDecal> &traced = tracedDecals[frameIndex];
+        size_t kept = 0u;
+        for (size_t i = 0u; i < traced.size(); ++i)
+        {
+            if (pZoneCtx->pGraph->IsWorldAabbVisible(
+                    *pZoneCtx->pState, traced[i].aabbMin, traced[i].aabbMax,
+                    pZoneCtx->pState->visibleZones, false))
+            {
+                if (kept != i)
+                {
+                    traced[kept] = traced[i];
+                }
+                ++kept;
+            }
+        }
+        traced.resize(kept);
+    }
+
     decalCount = visibleCount;
     lastUploadedDecalCount = visibleCount;
     lastCulledDecalCount = static_cast<uint32_t>(pending.size()) - visibleCount;
+    lastZoneCulledDecalCount = zoneCulledCount;
 }
 
 VkBuffer qray::DecalManager::GetStagingBuffer(uint32_t frameIndex)
@@ -193,6 +222,11 @@ uint32_t qray::DecalManager::GetLastCulledDecalCount() const
     return lastCulledDecalCount;
 }
 
+uint32_t qray::DecalManager::GetLastZoneCulledDecalCount() const
+{
+    return lastZoneCulledDecalCount;
+}
+
 const qray::ShTracedDecal *qray::DecalManager::GetTracedDecals(uint32_t frameIndex) const
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT || tracedDecals[frameIndex].empty())
@@ -216,6 +250,7 @@ void qray::DecalManager::ResetUploads()
     decalCount = 0;
     lastUploadedDecalCount = 0;
     lastCulledDecalCount = 0;
+    lastZoneCulledDecalCount = 0;
     for (std::vector<PendingDecal> &slotPending : pendingDecals)
     {
         slotPending.clear();

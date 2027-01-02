@@ -1462,6 +1462,105 @@ QRAPI QrResult QRCONV qrUploadClusterSkyVisibility(
     QrInstance                              qrInstance,
     const QrClusterSkyVisibilityUploadInfo *pUploadInfo);
 
+#define QR_VISIBILITY_ZONE_NONE   (~0u)
+#define QR_VISIBILITY_ZONE_GLOBAL (0xFFFFFFFEu)
+#define QR_VISIBILITY_MAX_ZONES   4096u
+
+typedef enum QrVisibilityZoneFlagBits
+{
+    QR_VISIBILITY_ZONE_ALWAYS_ACTIVE_BIT = 1 << 0,
+    QR_VISIBILITY_ZONE_OUTDOOR_BIT       = 1 << 1,
+    QR_VISIBILITY_ZONE_SOLID_BIT         = 1 << 2,
+} QrVisibilityZoneFlagBits;
+typedef QrFlags QrVisibilityZoneFlags;
+
+typedef struct QrVisibilityZoneDesc
+{
+    QrFloat3D             aabbMin;
+    QrFloat3D             aabbMax;
+    QrVisibilityZoneFlags flags;
+} QrVisibilityZoneDesc;
+
+typedef enum QrVisibilityPortalFlagBits
+{
+    QR_VISIBILITY_PORTAL_CLOSED_BIT       = 1 << 0,
+    QR_VISIBILITY_PORTAL_AUTO_BLOCKER_BIT = 1 << 1,
+} QrVisibilityPortalFlagBits;
+typedef QrFlags QrVisibilityPortalFlags;
+
+typedef struct QrVisibilityPortalDesc
+{
+    uint32_t                zoneA;
+    uint32_t                zoneB;
+    QrFloat3D               aabbMin;
+    QrFloat3D               aabbMax;
+    QrVisibilityPortalFlags initialFlags;
+} QrVisibilityPortalDesc;
+
+typedef enum QrVisibilityTopologyFlagBits
+{
+    QR_VISIBILITY_TOPOLOGY_CULL_STATIC_BIT  = 1 << 0,
+    QR_VISIBILITY_TOPOLOGY_CULL_LIGHTS_BIT  = 1 << 1,
+    QR_VISIBILITY_TOPOLOGY_CULL_DYNAMIC_BIT = 1 << 2,
+    QR_VISIBILITY_TOPOLOGY_CULL_EFFECTS_BIT = 1 << 3,
+    QR_VISIBILITY_TOPOLOGY_CULL_ALL_BITS    = 0xFu,
+} QrVisibilityTopologyFlagBits;
+typedef QrFlags QrVisibilityTopologyFlags;
+
+typedef struct QrVisibilityTopologyUploadInfo
+{
+    uint32_t                        zoneCount;
+    const QrVisibilityZoneDesc     *pZones;
+    uint32_t                        portalCount;
+    const QrVisibilityPortalDesc   *pPortals;
+    const uint8_t                  *pPvsMatrix;
+    uint32_t                        pvsRowStrideBytes;
+    uint32_t                        clusterToZoneCount;
+    const uint32_t                 *pClusterToZone;
+    QrVisibilityTopologyFlags       flags;
+} QrVisibilityTopologyUploadInfo;
+
+typedef struct QrVisibilityCullingStats
+{
+    uint32_t active;
+    uint32_t failSafeActive;
+    uint32_t totalZones;
+    uint32_t activeZones;
+    uint32_t culledZones;
+    uint32_t totalPortals;
+    uint32_t closedPortals;
+    uint32_t culledLights;
+    uint32_t culledStaticChunks;
+    uint32_t culledDynamicGeoms;
+    uint32_t culledInstancedDraws;
+    uint32_t culledDecals;
+    uint32_t culledSmokePuffs;
+} QrVisibilityCullingStats;
+
+QRAPI QrResult QRCONV qrUploadVisibilityTopology(
+    QrInstance                              qrInstance,
+    const QrVisibilityTopologyUploadInfo   *pUploadInfo);
+
+QRAPI QrResult QRCONV qrSetVisibilityPortalStates(
+    QrInstance                              qrInstance,
+    const uint32_t                         *pPortalIndices,
+    const QrVisibilityPortalFlags          *pFlags,
+    uint32_t                                count);
+
+QRAPI QrResult QRCONV qrSetVisibilityCameraZone(
+    QrInstance                              qrInstance,
+    uint32_t                                zoneIndex);
+
+QRAPI QrResult QRCONV qrSetLightVisibilityZones(
+    QrInstance                              qrInstance,
+    const uint64_t                         *pLightUniqueIds,
+    const uint32_t                         *pZoneIds,
+    uint32_t                                count);
+
+QRAPI QrResult QRCONV qrGetVisibilityCullingStats(
+    QrInstance                              qrInstance,
+    QrVisibilityCullingStats               *pOutStats);
+
 typedef enum QrSamplerAddressMode
 {
     QR_SAMPLER_ADDRESS_MODE_REPEAT,

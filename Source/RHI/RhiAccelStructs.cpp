@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -2148,9 +2149,11 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     SyncAndBuildInstancedBlas(pCommandList);
 
     const uint32_t generation = asManager->GetStaticGeneration();
-    if (generation != staticGeneration)
+    const uint64_t zoneTopoGen = (pZoneGraph != nullptr) ? pZoneGraph->GetTopologyGeneration() : 0u;
+    if (generation != staticGeneration || (staticBuilt && zoneTopoGen != builtZoneTopologyGeneration))
     {
         ResetStaticBuildStateForGeneration(generation);
+        builtZoneTopologyGeneration = zoneTopoGen;
     }
 
     const uint32_t movableRevision = asManager->GetStaticMovableRevision();
@@ -2340,7 +2343,8 @@ bool RhiAccelStructs::UploadChunkAabbBuffer(nvrhi::ICommandList *pCommandList)
 bool RhiAccelStructs::TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommandList,
                                                    const StaticBlas &srcBlas,
                                                    const std::vector<uint32_t> &chunkIds,
-                                                   uint32_t chunkCount)
+                                                   uint32_t chunkCount,
+                                                   const std::vector<ChunkZoneMeta> *pZoneMetas)
 {
     const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(srcBlas.filter);
     const uint32_t bucketOffset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(srcBlas.filter);
@@ -2388,6 +2392,12 @@ bool RhiAccelStructs::TryBuildChunkedBlasForFilter(nvrhi::ICommandList *pCommand
         chunkBlas.geomCount = static_cast<uint32_t>(bucket.size());
         chunkBlas.filterId = filterId;
         chunkBlas.origGeomIndices.reserve(bucket.size());
+        if (pZoneMetas != nullptr && cid < pZoneMetas->size())
+        {
+            chunkBlas.hasZoneAssignment = true;
+            chunkBlas.zoneAlwaysActive = (*pZoneMetas)[cid].alwaysActive;
+            chunkBlas.zoneIds = (*pZoneMetas)[cid].zoneIds;
+        }
 
         for (size_t localSlot : bucket)
         {
@@ -2456,6 +2466,8 @@ bool RhiAccelStructs::GatherStaticChunkInputs(const VertexCollector &collector,
                 std::copy_n(boundsVec[origIdx].aabbMin, 3, in.aabbMin);
                 std::copy_n(boundsVec[origIdx].aabbMax, 3, in.aabbMax);
                 in.primaryCluster = boundsVec[origIdx].primaryCluster;
+                in.hasCluster = boundsVec[origIdx].hasCluster;
+                in.multiCluster = boundsVec[origIdx].multiCluster;
             }
             else
             {
@@ -2474,6 +2486,140 @@ bool RhiAccelStructs::GatherStaticChunkInputs(const VertexCollector &collector,
     return true;
 }
 
+void RhiAccelStructs::AssignHostZoneChunkBuckets(
+    const VisibilityZoneGraph &zoneGraph,
+    const std::vector<VisibilityChunkInputGeom> &chunkInputs,
+    std::vector<ChunkZoneMeta> &outZoneMetas,
+    std::vector<uint32_t> &outGeomChunkIds)
+{
+    const uint32_t zoneCount = zoneGraph.GetZoneCount();
+    const uint32_t directZoneCap = std::min<uint32_t>(zoneCount, kMaxVisibilityChunks);
+    outZoneMetas.assign(directZoneCap, {});
+    outGeomChunkIds.assign(chunkInputs.size(), 0u);
+    std::vector<uint32_t> overlap;
+    std::map<std::vector<uint32_t>, uint32_t> multiZoneBuckets;
+    uint32_t fallbackBucket = UINT32_MAX;
+
+    const auto ensureFallbackBucket = [&]() -> uint32_t {
+        if (fallbackBucket == UINT32_MAX)
+        {
+            if (outZoneMetas.size() < kMaxVisibilityChunks)
+            {
+                fallbackBucket = static_cast<uint32_t>(outZoneMetas.size());
+                outZoneMetas.push_back({ true, {} });
+            }
+            else
+            {
+                fallbackBucket = kMaxVisibilityChunks - 1u;
+                outZoneMetas[fallbackBucket].alwaysActive = true;
+            }
+        }
+        return fallbackBucket;
+    };
+
+    for (size_t i = 0u; i < chunkInputs.size(); ++i)
+    {
+        const VisibilityChunkInputGeom &in = chunkInputs[i];
+        overlap.clear();
+        if (in.hasCluster && !in.multiCluster)
+        {
+            const uint32_t mapped = zoneGraph.MapClusterToZone(in.primaryCluster);
+            if (mapped < zoneCount)
+            {
+                overlap.push_back(mapped);
+            }
+        }
+        if (overlap.empty())
+        {
+            zoneGraph.CollectOverlappingZones(in.aabbMin, in.aabbMax, overlap);
+        }
+
+        if (overlap.empty())
+        {
+            outGeomChunkIds[i] = ensureFallbackBucket();
+        }
+        else if (overlap.size() == 1u)
+        {
+            const uint32_t z = overlap[0];
+            const uint32_t cid = (z < directZoneCap) ? z : (z % directZoneCap);
+            ChunkZoneMeta &meta = outZoneMetas[cid];
+            if (std::find(meta.zoneIds.begin(), meta.zoneIds.end(), z) == meta.zoneIds.end())
+            {
+                meta.zoneIds.push_back(z);
+            }
+            outGeomChunkIds[i] = cid;
+        }
+        else
+        {
+            std::sort(overlap.begin(), overlap.end());
+            overlap.erase(std::unique(overlap.begin(), overlap.end()), overlap.end());
+            const auto it = multiZoneBuckets.find(overlap);
+            if (it != multiZoneBuckets.end())
+            {
+                outGeomChunkIds[i] = it->second;
+            }
+            else if (outZoneMetas.size() < kMaxVisibilityChunks)
+            {
+                const uint32_t cid = static_cast<uint32_t>(outZoneMetas.size());
+                outZoneMetas.push_back({ false, overlap });
+                multiZoneBuckets.emplace(overlap, cid);
+                outGeomChunkIds[i] = cid;
+            }
+            else
+            {
+                outGeomChunkIds[i] = ensureFallbackBucket();
+            }
+        }
+    }
+}
+
+bool RhiAccelStructs::BuildHostZoneChunkVisibility(
+    nvrhi::ICommandList *pCommandList,
+    const std::vector<VisibilityChunkInputGeom> &chunkInputs,
+    const std::vector<std::vector<size_t>> &inputSlices,
+    std::vector<StaticBlas> &candidates)
+{
+    if (pZoneGraph == nullptr || !pZoneGraph->HasTopology())
+    {
+        return true;
+    }
+
+    std::vector<ChunkZoneMeta> zoneMetas;
+    std::vector<uint32_t> geomChunkIds;
+    AssignHostZoneChunkBuckets(*pZoneGraph, chunkInputs, zoneMetas, geomChunkIds);
+
+    const uint32_t chunkCount = static_cast<uint32_t>(zoneMetas.size());
+    std::vector<StaticBlas> remaining;
+    remaining.reserve(candidates.size());
+    for (size_t cIdx = 0u; cIdx < candidates.size(); cIdx++)
+    {
+        StaticBlas &cand = candidates[cIdx];
+        if (!IsChunkEligibleStaticFilter(cand.filter))
+        {
+            remaining.push_back(std::move(cand));
+            continue;
+        }
+        std::vector<uint32_t> filterChunkIds;
+        filterChunkIds.reserve(inputSlices[cIdx].size());
+        for (size_t globalSlot : inputSlices[cIdx])
+        {
+            filterChunkIds.push_back(globalSlot < geomChunkIds.size() ? geomChunkIds[globalSlot] : 0u);
+        }
+        if (!TryBuildChunkedBlasForFilter(pCommandList, cand, filterChunkIds, chunkCount, &zoneMetas))
+        {
+            return false;
+        }
+    }
+    candidates = std::move(remaining);
+    builtZoneTopologyGeneration = pZoneGraph->GetTopologyGeneration();
+    {
+        std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+        visibilityChunkGraph.Reset();
+        lastVisibilityStaticGeneration = staticGeneration;
+    }
+    return true;
+}
+
 bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandList,
                                                  const VertexCollector &collector,
                                                  std::vector<StaticBlas> &candidates)
@@ -2486,6 +2632,12 @@ bool RhiAccelStructs::BuildStaticChunkVisibility(nvrhi::ICommandList *pCommandLi
     {
         return true;
     }
+
+    if (pZoneGraph != nullptr && pZoneGraph->HasTopology())
+    {
+        return BuildHostZoneChunkVisibility(pCommandList, chunkInputs, inputSlices, candidates);
+    }
+    builtZoneTopologyGeneration = (pZoneGraph != nullptr) ? pZoneGraph->GetTopologyGeneration() : 0u;
 
     std::vector<uint32_t> geomChunkIds;
     bool cullingActive = false;
@@ -4596,12 +4748,28 @@ bool RhiAccelStructs::ShouldKeepInstancedDraw(uint32_t filterFlags,
                                               const QrTransform &transform,
                                               const CachedInstancedBlas &cached) const
 {
-    if (!visibilityChunkGraph.IsCullingActive() ||
-        !hasLastVisibilityCamera ||
-        lastVisibilityStaticGeneration != staticGeneration ||
-        !cached.boundsValid ||
+    if (!cached.boundsValid ||
         IsFirstPersonFilter(filterFlags) ||
         (filterFlags & VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0u)
+    {
+        return true;
+    }
+
+    if (pZoneGraph != nullptr && frameZoneState.cullDynamicActive)
+    {
+        float worldMin[3] = {};
+        float worldMax[3] = {};
+        if (!TransformLocalAabbToWorld(transform, cached.localMin, cached.localMax, worldMin, worldMax))
+        {
+            return true;
+        }
+        return pZoneGraph->IsWorldAabbVisible(
+            frameZoneState, worldMin, worldMax, frameZoneState.activeGeomZones, true);
+    }
+
+    if (!visibilityChunkGraph.IsCullingActive() ||
+        !hasLastVisibilityCamera ||
+        lastVisibilityStaticGeneration != staticGeneration)
     {
         return true;
     }
@@ -4669,6 +4837,7 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
                                                  bool disableRayTracedGeometry,
                                                  std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
+    frameCulledStaticChunkCount = 0u;
     if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
         secondaryFarChunkSplitActive[frameIndex] = false;
@@ -4677,6 +4846,9 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
     {
         return;
     }
+
+    const bool zoneCullStatic =
+        pZoneGraph != nullptr && frameZoneState.cullStaticActive && !frameZoneState.failSafeAllActive;
 
     const bool sceneHasWorld1 =
         staticNonMovableFeatures.hasWorld1 || staticMovableFeatures.hasWorld1 ||
@@ -4705,6 +4877,24 @@ void RhiAccelStructs::AppendStaticChunkInstances(uint32_t frameIndex,
         if (chunk.handle == nullptr || chunk.filterId >= MAX_TOP_LEVEL_INSTANCE_COUNT)
         {
             continue;
+        }
+        if (zoneCullStatic && chunk.hasZoneAssignment &&
+            !chunk.zoneAlwaysActive && !chunk.zoneIds.empty())
+        {
+            bool anyActive = false;
+            for (uint32_t z : chunk.zoneIds)
+            {
+                if (frameZoneState.activeGeomZones.Test(z))
+                {
+                    anyActive = true;
+                    break;
+                }
+            }
+            if (!anyActive)
+            {
+                ++frameCulledStaticChunkCount;
+                continue;
+            }
         }
         if (instances.size() >= MAX_TOTAL_TLAS_INSTANCES)
         {
@@ -6778,7 +6968,7 @@ uint32_t RhiAccelStructs::GetActiveStaticChunkCount() const
 
 uint32_t RhiAccelStructs::GetCulledStaticChunkCount() const
 {
-    return 0u;
+    return frameCulledStaticChunkCount;
 }
 
 uint32_t RhiAccelStructs::GetCulledInstancedDrawCount() const
@@ -6813,6 +7003,11 @@ bool RhiAccelStructs::ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
     }
 
     std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+    if (pZoneGraph != nullptr && frameZoneState.cullDynamicActive)
+    {
+        return pZoneGraph->IsWorldAabbVisible(
+            frameZoneState, worldMin, worldMax, frameZoneState.activeGeomZones, true);
+    }
     if (!visibilityChunkGraph.IsCullingActive() ||
         !hasLastVisibilityCamera ||
         lastVisibilityStaticGeneration != staticGeneration)
@@ -6839,6 +7034,101 @@ bool RhiAccelStructs::ShouldKeepDynamicWorldAabb(uint32_t filterFlags,
         }
     }
     return false;
+}
+
+void RhiAccelStructs::SetVisibilityZoneGraph(const VisibilityZoneGraph *pGraph)
+{
+    std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+    pZoneGraph = pGraph;
+}
+
+void RhiAccelStructs::SetFrameVisibilityZoneState(const VisibilityZoneFrameState &state)
+{
+    std::lock_guard<std::mutex> lock(visibilitySnapshotMutex);
+    frameZoneState = state;
+}
+
+namespace
+{
+bool IsOpaqueDoorBlockerFilter(uint32_t filter) noexcept
+{
+    if ((filter & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) == 0u)
+    {
+        return false;
+    }
+    if ((filter & VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0u)
+    {
+        return false;
+    }
+    const bool isFp =
+        (filter & VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON) != 0u ||
+        (filter & VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON_VIEWER) != 0u;
+    return !isFp;
+}
+
+void AppendCollectorOpaqueBlockerAabbs(const VertexCollector *collector,
+                                       bool movableOnly,
+                                       std::vector<std::array<float, 6>> &outBlockers)
+{
+    if (collector == nullptr)
+    {
+        return;
+    }
+    VertexCollectorFilterTypeFlags_IterateOverFlags(
+        [&](VertexCollectorFilterTypeFlags filter) {
+            if (!IsOpaqueDoorBlockerFilter(filter))
+            {
+                return;
+            }
+            if (movableOnly && (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) == 0u)
+            {
+                return;
+            }
+            for (const VertexCollector::GeometryBounds &b : collector->GetGeometryBounds(filter))
+            {
+                if (b.valid)
+                {
+                    outBlockers.push_back({
+                        b.aabbMin[0], b.aabbMin[1], b.aabbMin[2],
+                        b.aabbMax[0], b.aabbMax[1], b.aabbMax[2],
+                    });
+                }
+            }
+        });
+}
+} // namespace
+
+void RhiAccelStructs::CollectOpaqueDoorBlockerAabbs(
+    uint32_t frameIndex,
+    std::vector<std::array<float, 6>> &outBlockers) const
+{
+    outBlockers.clear();
+    if (asManager == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    AppendCollectorOpaqueBlockerAabbs(asManager->GetDynamicCollector(frameIndex).get(), false, outBlockers);
+    AppendCollectorOpaqueBlockerAabbs(asManager->GetStaticCollector().get(), true, outBlockers);
+
+    for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
+    {
+        if (!IsOpaqueDoorBlockerFilter(draw.filterFlags))
+        {
+            continue;
+        }
+        const auto blasIt = instancedBlas.find(draw.meshKey);
+        if (blasIt == instancedBlas.end() || !blasIt->second.boundsValid)
+        {
+            continue;
+        }
+        float wMin[3] = {};
+        float wMax[3] = {};
+        if (TransformLocalAabbToWorld(draw.transform, blasIt->second.localMin, blasIt->second.localMax, wMin, wMax))
+        {
+            outBlockers.push_back({ wMin[0], wMin[1], wMin[2], wMax[0], wMax[1], wMax[2] });
+        }
+    }
 }
 
 static bool CreateVisibilityProbeLayoutsImpl(nvrhi::IDevice *device,

@@ -108,6 +108,7 @@ set(renderer_SOURCES
     Source/CubemapUploader.cpp
     Source/GeomInfoManager.cpp
     Source/VisibilityChunkGraph.cpp
+    Source/VisibilityZoneGraph.cpp
     Source/OpacityMicromap.cpp
     Source/UserFunction.cpp
     Source/QrException.cpp
@@ -378,9 +379,19 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_visibility_chunk_graph_tests COMMAND qray_visibility_chunk_graph_tests)
     set_tests_properties(qray_visibility_chunk_graph_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_visibility_zone_tests
+        Tests/VisibilityZoneGraphTests.cpp
+        Source/VisibilityZoneGraph.cpp)
+    target_compile_features(qray_visibility_zone_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_visibility_zone_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_visibility_zone_tests PRIVATE Include Source)
+    add_test(NAME qray_visibility_zone_tests COMMAND qray_visibility_zone_tests)
+    set_tests_properties(qray_visibility_zone_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_fx_culling_tests
         Tests/FxCullingTests.cpp
         Source/Matrix.cpp
+        Source/VisibilityZoneGraph.cpp
         Source/VolumetricSmoke.cpp
         editor/EditorOverlayPipeline.cpp)
     target_compile_features(qray_fx_culling_tests PRIVATE cxx_std_20)
@@ -1393,6 +1404,36 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_hybrid_culling_gpu COMMAND qray_hybrid_culling_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
     set_tests_properties(qray_hybrid_culling_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_closed_room_culling_gpu Tests/ClosedRoomCullingGpuSmoke.cpp)
+    target_compile_features(qray_closed_room_culling_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_closed_room_culling_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_closed_room_culling_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_closed_room_culling_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_closed_room_culling_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_closed_room_culling_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_closed_room_culling_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_closed_room_culling_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_closed_room_culling_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_closed_room_culling_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
+    endif()
+    add_test(NAME qray_closed_room_culling_gpu COMMAND qray_closed_room_culling_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_closed_room_culling_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     add_executable(qray_stage32_pipeline_gpu Tests/Stage32PipelineGpuTests.cpp)

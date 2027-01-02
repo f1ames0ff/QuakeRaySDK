@@ -63,6 +63,7 @@
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
 #include "ScreenLiquids.h"
+#include "VisibilityZoneGraph.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiSurfaceStainPass.h"
 
@@ -162,6 +163,16 @@ public:
     void SetLightGridReachOverrides(const uint64_t *pLightUniqueIds, const float *pReaches, uint32_t count);
 
     void UploadClusterSkyVisibility(const QrClusterSkyVisibilityUploadInfo *pInfo);
+
+    void UploadVisibilityTopology(const QrVisibilityTopologyUploadInfo *pInfo);
+    void SetVisibilityPortalStates(const uint32_t *pPortalIndices,
+                                   const QrVisibilityPortalFlags *pFlags,
+                                   uint32_t count);
+    void SetVisibilityCameraZone(uint32_t zoneIndex);
+    void SetLightVisibilityZones(const uint64_t *pLightUniqueIds,
+                                 const uint32_t *pZoneIds,
+                                 uint32_t count);
+    void GetVisibilityCullingStats(QrVisibilityCullingStats *pOutStats) const;
 
     void SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes);
     void UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives);
@@ -321,7 +332,9 @@ private:
                                       const QrDrawFrameInfo &drawInfo,
                                       const FrameParticleFeatureFlags &flags) const;
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
-    void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
+    void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo,
+                                  uint32_t frameIndex,
+                                  const VisibilityZoneEvalContext *pZoneCtx = nullptr);
     void UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
     bool UpdateWorldSamplers(uint32_t frameIndex, const QrDrawFrameTexturesParams *pTexturesParams);
 
@@ -571,7 +584,11 @@ private:
     uint32_t                                statsRaysPerCategory[RAY_STATS_CATEGORY_COUNT] = {};
     uint32_t                                lastGpuChunkVisMask[RAY_STATS_CHUNK_VIS_WORDS] = {};
     uint32_t                                lastUploadedSmokePuffCount = 0;
+    uint32_t                                lastZoneCulledSmokePuffCount = 0;
     bool                                    hasValidGpuChunkFeedback = false;
+    mutable std::mutex                      visibilityZoneMutex;
+    VisibilityZoneGraph                     visibilityZoneGraph;
+    VisibilityZoneFrameState                frameVisibilityZoneState;
     uint32_t                                statsFpsX10 = 0;
     float                                   statsSmoothedFps = 0.0f;
     bool                                    statsGpuTimingValid = false;

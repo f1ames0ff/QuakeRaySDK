@@ -48,6 +48,8 @@ struct LightGridSource
     float        radius;
     float        power;
     LightGridObb obb = {};
+    float        emitNormal[3] = {};
+    bool         hasEmitNormal = false;
 };
 
 struct LightGridCellTail

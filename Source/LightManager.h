@@ -37,6 +37,10 @@ namespace qray
 
 struct ShDtalMember;
 struct ShLightEncoded;
+struct VisibilityZoneEvalContext;
+struct VisibilityZoneFrameState;
+class VisibilityZoneGraph;
+class ZoneBitset;
 
 constexpr uint64_t kLightUidHole = ~0ull;
 constexpr double kLightMathPi = 3.1415926535897932384626433;
@@ -168,14 +172,17 @@ public:
     };
 
     void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
+    void SetLightVisibilityZones(const uint64_t *pUids, const uint32_t *pZoneIds, uint32_t count);
     void FinalizeLightGrid(uint32_t frameIndex,
                            bool enabled,
                            const float viewOrigin[3],
                            uint32_t frameId,
                            float luminanceWhitePoint = 20.0f,
-                           bool sdrLightingMode = false);
+                           bool sdrLightingMode = false,
+                           const VisibilityZoneEvalContext *pZoneCtx = nullptr);
     bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
     uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
+    uint32_t GetLastCulledGridLightCount() const noexcept { return lastCulledGridLightCount; }
     uint32_t GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const;
     void ClearDirtyLightAabbs();
 
@@ -253,8 +260,8 @@ private:
                           const LightGridSource &gridSource, bool autoPlanarReach = false);
     void AddLightWithGridUnlocked(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
                                   const LightGridSource &gridSource, bool autoPlanarReach = false);
-    void AddLightShaft(const LightShaft &shaft);
-    void AddLightShaftUnlocked(const LightShaft &shaft);
+    void AddLightShaft(const LightShaft &shaft, uint64_t ownerUid = kLightUidHole);
+    void AddLightShaftUnlocked(const LightShaft &shaft, uint64_t ownerUid = kLightUidHole);
     void AddDtalGroupLightShaftsUnlocked(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
                                          uint32_t textureIndex);
     void InvalidateDtalRangeCachesLocked(uint32_t diffBegin, uint32_t diffEnd);
@@ -270,6 +277,10 @@ private:
     void ResolveCachedLightGridGeomLocked(const ShLightEncoded &encoded, const LightGridSource &source,
                                           const ShDtalMember *pDtalMembers, uint32_t dtalCount,
                                           LightGridObb &outObb, uint32_t &outDirBits);
+    bool ShouldCullLightByZoneLocked(const LightGridBuildContext &ctx,
+                                     const LightGridSource &source,
+                                     ZoneBitset &ioSurvivingLightZones,
+                                     ZoneBitset &ioBridgeZones) const;
     uint32_t PopulateFinalizedGridSourcesLocked(const LightGridBuildContext &ctx);
     void PublishFinalizedLightGridLocked(const LightGridBuildContext &ctx,
                                          uint32_t emittedCount,
@@ -299,6 +310,8 @@ private:
     std::shared_ptr<AutoBuffer> dtalMembersBuffer;
     std::vector<ShDtalMember>   dtalMembersCpu;
     std::vector<LightShaft>     lightShafts;
+    std::vector<uint64_t>       lightShaftOwnerUids;
+    std::vector<uint8_t>        lightShaftCulled;
     uint32_t                    dtalMemberCount = 0;
     uint64_t                    dtalGeneration = 1;
     uint64_t                    dtalUploadedGeneration[MAX_FRAMES_IN_FLIGHT] = {};
@@ -355,6 +368,8 @@ private:
     std::vector<uint8_t>         nativeGridAutoPlanarReach;
     robin_hood::unordered_flat_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
+    robin_hood::unordered_flat_map<uint64_t, uint32_t> lightVisibilityZones;
+    uint32_t                    lastCulledGridLightCount = 0u;
     std::vector<LightGridSource> finalizedGridSources;
     std::vector<LightGridSource> prevFinalizedGridSources;
     static constexpr uint32_t kPrevGridSourceTableCapacity = 8192u;

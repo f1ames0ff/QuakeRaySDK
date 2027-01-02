@@ -3110,8 +3110,20 @@ struct RhiFrameInputBuilder
             pSmokeCull = &smokeCull;
         }
         NvrhiFrameSkeleton::SkyFrameInputs smokeSky = {};
-        FillVolumetricSmokeInputs(dev.rasterizedDataCollector.get(), localSmokeRenderMode,
-                                  dev.compactedVolumetricSmokePuffs, pSmokeCull, smokeSky);
+        {
+            std::lock_guard<std::mutex> zoneLock(dev.visibilityZoneMutex);
+            dev.lastZoneCulledSmokePuffCount = 0u;
+            if (dev.frameVisibilityZoneState.cullEffectsActive &&
+                !dev.frameVisibilityZoneState.failSafeAllActive)
+            {
+                smokeCull.pZoneGraph = &dev.visibilityZoneGraph;
+                smokeCull.pZoneState = &dev.frameVisibilityZoneState;
+                smokeCull.pOutZoneCulledCount = &dev.lastZoneCulledSmokePuffCount;
+                pSmokeCull = &smokeCull;
+            }
+            FillVolumetricSmokeInputs(dev.rasterizedDataCollector.get(), localSmokeRenderMode,
+                                      dev.compactedVolumetricSmokePuffs, pSmokeCull, smokeSky);
+        }
         dev.lastUploadedSmokePuffCount = smokeSky.volumetricSmokePuffCount;
         out.puffs = smokeSky.volumetricSmokePuffs;
         out.puffCount = smokeSky.volumetricSmokePuffCount;
@@ -3786,16 +3798,38 @@ void VulkanDevice::PrepareDrawFrameRenderInputs(const QrDrawFrameInfo &drawInfo,
         const ShGlobalUniform *gu = uniform->GetData();
         float viewProj[16] = {};
         Matrix::Multiply(viewProj, gu->view, gu->projection);
+        {
+            std::lock_guard<std::mutex> zoneLock(visibilityZoneMutex);
+            if (visibilityZoneGraph.HasTopology())
+            {
+                std::vector<std::array<float, 6>> doorBlockers;
+                if (visibilityZoneGraph.HasAutoBlockerPortals() && rhiAccelStructs != nullptr)
+                {
+                    rhiAccelStructs->CollectOpaqueDoorBlockerAabbs(frameIndex, doorBlockers);
+                }
+                visibilityZoneGraph.EvaluateFrame(gu->cameraPosition, doorBlockers, frameVisibilityZoneState);
+            }
+            else
+            {
+                frameVisibilityZoneState = {};
+            }
+
+            const VisibilityZoneEvalContext zoneCtx{ &visibilityZoneGraph, &frameVisibilityZoneState };
+            PrepareLightGridForFrame(drawInfo, frameIndex, &zoneCtx);
+            if (rhiAccelStructs != nullptr)
+            {
+                rhiAccelStructs->SetFrameVisibilityZoneState(frameVisibilityZoneState);
+            }
+            if (decalManager != nullptr)
+            {
+                decalManager->FinalizeForFrame(frameIndex, viewProj, &zoneCtx);
+            }
+        }
         if (rhiAccelStructs != nullptr)
         {
             rhiAccelStructs->UpdateFrameChunkVisibility(
                 frameIndex, gu->cameraPosition, viewProj, lastGpuChunkVisMask, hasValidGpuChunkFeedback, gu->frameId);
         }
-        if (decalManager != nullptr)
-        {
-            decalManager->FinalizeForFrame(frameIndex, viewProj);
-        }
-        PrepareLightGridForFrame(drawInfo, frameIndex);
     }
 
     {
@@ -5398,7 +5432,9 @@ void VulkanDevice::UploadDtalGroups(const QrDtalGroupUploadBatch *pUploadInfo)
     }
 }
 
-void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex)
+void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo,
+                                            uint32_t frameIndex,
+                                            const VisibilityZoneEvalContext *pZoneCtx)
 {
     if (scene == nullptr || scene->GetLightManager() == nullptr || uniform == nullptr)
     {
@@ -5412,7 +5448,8 @@ void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uin
     scene->GetLightManager()->FinalizeLightGrid(
         frameIndex, gridEnabled, gu->cameraPosition, gu->frameId,
         gu->luminanceWhitePoint,
-        gu->sdrLightingParams[0] > 0.0f);
+        gu->sdrLightingParams[0] > 0.0f,
+        pZoneCtx);
 }
 
 void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)
@@ -5503,7 +5540,10 @@ void VulkanDevice::GetHybridCullingDiagnostics(HybridCullingDiagnostics &outDiag
     {
         g_lastCulledDynamicGeomCount.store(0u, std::memory_order_relaxed);
     }
-    outDiagnostics.culledGridLightCount = 0u;
+    outDiagnostics.culledGridLightCount =
+        (scene != nullptr && scene->GetLightManager() != nullptr)
+            ? scene->GetLightManager()->GetLastCulledGridLightCount()
+            : 0u;
     if (decalManager != nullptr)
     {
         outDiagnostics.uploadedDecalCount = decalManager->GetLastUploadedDecalCount();
@@ -5561,6 +5601,230 @@ void VulkanDevice::UploadClusterSkyVisibility(const QrClusterSkyVisibilityUpload
     if (scene != nullptr && scene->GetLightManager() != nullptr)
     {
         scene->GetLightManager()->SetClusterSkyVisibility(pInfo->pClusterSkyVisibility, pInfo->numClusters);
+    }
+}
+
+namespace
+{
+bool IsFiniteFloat3(const QrFloat3D &v) noexcept
+{
+    return std::isfinite(v.data[0]) && std::isfinite(v.data[1]) && std::isfinite(v.data[2]);
+}
+
+bool TransformSpatialAabb(const SpatialFrame &frame,
+                          const QrFloat3D &inMin,
+                          const QrFloat3D &inMax,
+                          float outMin[3],
+                          float outMax[3])
+{
+    if (!IsFiniteFloat3(inMin) || !IsFiniteFloat3(inMax))
+    {
+        return false;
+    }
+    if (frame.IsIdentity())
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            outMin[k] = std::min(inMin.data[k], inMax.data[k]);
+            outMax[k] = std::max(inMin.data[k], inMax.data[k]);
+        }
+        return true;
+    }
+
+    const float lo[3] = {
+        std::min(inMin.data[0], inMax.data[0]),
+        std::min(inMin.data[1], inMax.data[1]),
+        std::min(inMin.data[2], inMax.data[2]),
+    };
+    const float hi[3] = {
+        std::max(inMin.data[0], inMax.data[0]),
+        std::max(inMin.data[1], inMax.data[1]),
+        std::max(inMin.data[2], inMax.data[2]),
+    };
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const QrFloat3D src = { {
+            (corner & 1) ? hi[0] : lo[0],
+            (corner & 2) ? hi[1] : lo[1],
+            (corner & 4) ? hi[2] : lo[2],
+        } };
+        const QrFloat3D dst = SpatialPoint(frame, src);
+        if (!IsFiniteFloat3(dst))
+        {
+            return false;
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            if (corner == 0)
+            {
+                outMin[k] = dst.data[k];
+                outMax[k] = dst.data[k];
+            }
+            else
+            {
+                outMin[k] = std::min(outMin[k], dst.data[k]);
+                outMax[k] = std::max(outMax[k], dst.data[k]);
+            }
+        }
+    }
+    return true;
+}
+
+bool HasPortalBounds(const QrFloat3D &inMin, const QrFloat3D &inMax) noexcept
+{
+    if (!IsFiniteFloat3(inMin) || !IsFiniteFloat3(inMax))
+    {
+        return false;
+    }
+    int nonZeroAxes = 0;
+    for (int k = 0; k < 3; ++k)
+    {
+        if (std::fabs(inMax.data[k] - inMin.data[k]) > 1.0e-6f)
+        {
+            ++nonZeroAxes;
+        }
+    }
+    return nonZeroAxes >= 2;
+}
+} // namespace
+
+void VulkanDevice::UploadVisibilityTopology(const QrVisibilityTopologyUploadInfo *pInfo)
+{
+    LockSpatialFrame();
+    std::lock_guard<std::mutex> zoneLock(visibilityZoneMutex);
+
+    if (pInfo == nullptr || pInfo->zoneCount == 0u)
+    {
+        visibilityZoneGraph.Clear();
+        frameVisibilityZoneState = {};
+        return;
+    }
+    if (pInfo->pZones == nullptr || pInfo->zoneCount > QR_VISIBILITY_MAX_ZONES ||
+        (pInfo->portalCount > 0u && pInfo->pPortals == nullptr) ||
+        (pInfo->clusterToZoneCount > 0u && pInfo->pClusterToZone == nullptr))
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid visibility topology upload arguments");
+    }
+
+    std::vector<VisibilityZoneMetric> zones(pInfo->zoneCount);
+    for (uint32_t i = 0u; i < pInfo->zoneCount; ++i)
+    {
+        if (!TransformSpatialAabb(spatialFrame, pInfo->pZones[i].aabbMin, pInfo->pZones[i].aabbMax,
+                                  zones[i].aabbMin, zones[i].aabbMax))
+        {
+            throw QrException(QR_WRONG_ARGUMENT, "Visibility zone AABB contains non-finite values");
+        }
+        zones[i].flags = pInfo->pZones[i].flags;
+    }
+
+    std::vector<VisibilityPortalMetric> portals(pInfo->portalCount);
+    for (uint32_t i = 0u; i < pInfo->portalCount; ++i)
+    {
+        const QrVisibilityPortalDesc &src = pInfo->pPortals[i];
+        VisibilityPortalMetric &dst = portals[i];
+        dst.zoneA = src.zoneA;
+        dst.zoneB = src.zoneB;
+        dst.flags = src.initialFlags;
+        dst.hasBounds = HasPortalBounds(src.aabbMin, src.aabbMax);
+        if (dst.hasBounds &&
+            !TransformSpatialAabb(spatialFrame, src.aabbMin, src.aabbMax, dst.aabbMin, dst.aabbMax))
+        {
+            throw QrException(QR_WRONG_ARGUMENT, "Visibility portal AABB contains non-finite values");
+        }
+    }
+
+    std::vector<uint32_t> clusterToZone;
+    if (pInfo->clusterToZoneCount > 0u)
+    {
+        clusterToZone.assign(pInfo->pClusterToZone, pInfo->pClusterToZone + pInfo->clusterToZoneCount);
+    }
+
+    if (!visibilityZoneGraph.UploadTopology(zones, portals, pInfo->pPvsMatrix,
+                                            pInfo->pvsRowStrideBytes, clusterToZone, pInfo->flags))
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid visibility topology graph");
+    }
+    frameVisibilityZoneState = {};
+}
+
+void VulkanDevice::SetVisibilityPortalStates(const uint32_t *pPortalIndices,
+                                             const QrVisibilityPortalFlags *pFlags,
+                                             uint32_t count)
+{
+    std::lock_guard<std::mutex> zoneLock(visibilityZoneMutex);
+    if (count == 0u)
+    {
+        return;
+    }
+    if (pPortalIndices == nullptr || pFlags == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+    if (!visibilityZoneGraph.SetPortalStates(pPortalIndices, pFlags, count))
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid visibility portal index");
+    }
+}
+
+void VulkanDevice::SetVisibilityCameraZone(uint32_t zoneIndex)
+{
+    std::lock_guard<std::mutex> zoneLock(visibilityZoneMutex);
+    if (!visibilityZoneGraph.SetCameraZone(zoneIndex))
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid visibility camera zone index");
+    }
+}
+
+void VulkanDevice::SetLightVisibilityZones(const uint64_t *pLightUniqueIds,
+                                           const uint32_t *pZoneIds,
+                                           uint32_t count)
+{
+    if (scene == nullptr || scene->GetLightManager() == nullptr)
+    {
+        return;
+    }
+    if (count > 0u && (pLightUniqueIds == nullptr || pZoneIds == nullptr))
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+    scene->GetLightManager()->SetLightVisibilityZones(pLightUniqueIds, pZoneIds, count);
+}
+
+void VulkanDevice::GetVisibilityCullingStats(QrVisibilityCullingStats *pOutStats) const
+{
+    if (pOutStats == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+    *pOutStats = {};
+    {
+        std::lock_guard<std::mutex> zoneLock(visibilityZoneMutex);
+        const VisibilityZoneFrameState &st = frameVisibilityZoneState;
+        pOutStats->active = st.active ? 1u : 0u;
+        pOutStats->failSafeActive = st.failSafeAllActive ? 1u : 0u;
+        pOutStats->totalZones = st.zoneCount;
+        pOutStats->activeZones = st.active ? st.activeGeomZones.PopCount() : 0u;
+        pOutStats->culledZones =
+            (st.active && !st.failSafeAllActive && st.zoneCount >= pOutStats->activeZones)
+                ? (st.zoneCount - pOutStats->activeZones)
+                : 0u;
+        pOutStats->totalPortals = st.totalPortals;
+        pOutStats->closedPortals = st.closedPortals;
+        pOutStats->culledSmokePuffs = lastZoneCulledSmokePuffCount;
+    }
+    if (scene != nullptr && scene->GetLightManager() != nullptr)
+    {
+        pOutStats->culledLights = scene->GetLightManager()->GetLastCulledGridLightCount();
+    }
+    if (rhiAccelStructs != nullptr)
+    {
+        pOutStats->culledStaticChunks = rhiAccelStructs->GetCulledStaticChunkCount();
+        pOutStats->culledDynamicGeoms = rhiAccelStructs->GetCulledDynamicGeomCount();
+        pOutStats->culledInstancedDraws = rhiAccelStructs->GetCulledInstancedDrawCount();
+    }
+    if (decalManager != nullptr)
+    {
+        pOutStats->culledDecals = decalManager->GetLastZoneCulledDecalCount();
     }
 }
 

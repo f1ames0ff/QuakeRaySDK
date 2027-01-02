@@ -25,6 +25,9 @@
 
 namespace qray
 {
+    class VisibilityZoneGraph;
+    struct VisibilityZoneFrameState;
+
     inline constexpr uint32_t MAX_VOLUMETRIC_SMOKE_PUFFS        = 2048u;
     inline constexpr uint32_t MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS = 1024u;
     inline constexpr uint32_t SMOKE_FROXEL_CLUSTER_MAX_PUFFS    = 256u;
@@ -92,6 +95,9 @@ namespace qray
         float maxDistance = 0.0f;
         bool enableFrustumCull = false;
         bool enableDistanceCull = false;
+        const VisibilityZoneGraph *pZoneGraph = nullptr;
+        const VisibilityZoneFrameState *pZoneState = nullptr;
+        uint32_t *pOutZoneCulledCount = nullptr;
     };
 
     VolumetricSmokeCullParams ExtractSmokeCullParams(

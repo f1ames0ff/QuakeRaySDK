@@ -30,6 +30,7 @@
 #include "LightShaftMath.h"
 #include "QrException.h"
 #include "Utils.h"
+#include "VisibilityZoneGraph.h"
 
 namespace qray
 {
@@ -746,30 +747,46 @@ namespace
         return std::clamp(std::sqrt(power / 1.0e-3f) + radius, 4.0f, 64.0f);
     }
 
+    void SetGridSourceNormal(LightGridSource &src, const float normal[3]) noexcept
+    {
+        const float lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+        if (std::isfinite(lenSq) && lenSq > 1.0e-8f)
+        {
+            src.emitNormal[0] = normal[0];
+            src.emitNormal[1] = normal[1];
+            src.emitNormal[2] = normal[2];
+            src.hasEmitNormal = true;
+        }
+    }
+
     LightGridSource MakeSphereGridSource(const QrSphericalLightUploadInfo &info)
     {
         const float radius = std::max(kMinSphereRadius, SafePositiveFloat(info.radius));
         const float power = ComputeColorLuminance(info.color.data);
-        return {
+        LightGridSource src = {
             info.uniqueID,
             { info.position.data[0], info.position.data[1], info.position.data[2] },
             EstimateNativeLightReach(power, radius),
             radius,
             power,
         };
+        SetGridSourceNormal(src, info.normal.data);
+        return src;
     }
 
     LightGridSource MakeSpotGridSource(const QrSpotLightUploadInfo &info)
     {
         const float radius = std::max(kMinSphereRadius, SafePositiveFloat(info.radius));
         const float power = ComputeColorLuminance(info.color.data);
-        return {
+        LightGridSource src = {
             info.uniqueID,
             { info.position.data[0], info.position.data[1], info.position.data[2] },
             EstimateNativeLightReach(power, radius),
             radius,
             power,
         };
+        SetGridSourceNormal(src, info.direction.data);
+        return src;
     }
 
     LightGridSource MakeTriangleGridSource(const QrPolygonalLightUploadInfo &info)
@@ -793,13 +810,16 @@ namespace
         }
 
         const float power = ComputeColorLuminance(info.color.data);
-        return {
+        LightGridSource src = {
             info.uniqueID,
             { origin[0], origin[1], origin[2] },
             EstimateNativeLightReach(power, radius),
             radius,
             power,
         };
+        const QrFloat3D triNormal = Utils::GetUnnormalizedNormal(info.positions);
+        SetGridSourceNormal(src, triNormal.data);
+        return src;
     }
 
     float ComputeAreaLightGridPower(const float color[3], float rawArea, float rawMeanEmiss, float radius)
@@ -843,13 +863,15 @@ namespace
 
         const float power =
             std::max(ComputeAreaLightGridPower(info.color.data, info.area, info.meanEmiss, radius), 1.0e-6f);
-        return {
+        LightGridSource src = {
             info.uniqueID,
             { origin[0], origin[1], origin[2] },
             EstimatePlanarAreaLightReach(power, radius, 20.0f),
             radius,
             power,
         };
+        SetGridSourceNormal(src, info.normal.data);
+        return src;
     }
 
     LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info, bool &outAutoPlanarReach)
@@ -865,13 +887,15 @@ namespace
                                 ? info.reach
                                 : EstimatePlanarAreaLightReach(power, radius, 20.0f);
         outAutoPlanarReach = !hasExplicitReach;
-        return {
+        LightGridSource src = {
             info.uniqueID,
             { info.center.data[0], info.center.data[1], info.center.data[2] },
             reach,
             radius,
             power,
         };
+        SetGridSourceNormal(src, info.normal.data);
+        return src;
     }
 }
 
@@ -928,18 +952,20 @@ qray::LightManager::LightManager(
 
 qray::LightManager::~LightManager() = default;
 
-void qray::LightManager::AddLightShaftUnlocked(const LightShaft &shaft)
+void qray::LightManager::AddLightShaftUnlocked(const LightShaft &shaft, uint64_t ownerUid)
 {
     if (lightShafts.size() < MAX_LIGHT_SHAFT_CANDIDATES)
     {
         lightShafts.push_back(shaft);
+        lightShaftOwnerUids.push_back(ownerUid);
+        lightShaftCulled.push_back(0u);
     }
 }
 
-void qray::LightManager::AddLightShaft(const LightShaft &shaft)
+void qray::LightManager::AddLightShaft(const LightShaft &shaft, uint64_t ownerUid)
 {
     std::lock_guard<std::mutex> registryLock(registryMutex);
-    AddLightShaftUnlocked(shaft);
+    AddLightShaftUnlocked(shaft, ownerUid);
 }
 
 uint32_t qray::LightManager::CollectLightShafts(LightShaft *out, uint32_t max)
@@ -958,10 +984,14 @@ uint32_t qray::LightManager::CollectLightShafts(LightShaft *out, uint32_t max,
     std::lock_guard<std::mutex> registryLock(registryMutex);
     if (cameraPos == nullptr || !(volumeFar > 0.0f) || lightShafts.empty())
     {
-        const uint32_t count = std::min(max, static_cast<uint32_t>(lightShafts.size()));
-        for (uint32_t i = 0; i < count; i++)
+        uint32_t count = 0u;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(lightShafts.size()) && count < max; i++)
         {
-            out[i] = lightShafts[i];
+            if (i < lightShaftCulled.size() && lightShaftCulled[i] != 0u)
+            {
+                continue;
+            }
+            out[count++] = lightShafts[i];
         }
         return count;
     }
@@ -970,6 +1000,10 @@ uint32_t qray::LightManager::CollectLightShafts(LightShaft *out, uint32_t max,
     ranked.reserve(lightShafts.size());
     for (uint32_t i = 0; i < static_cast<uint32_t>(lightShafts.size()); i++)
     {
+        if (i < lightShaftCulled.size() && lightShaftCulled[i] != 0u)
+        {
+            continue;
+        }
         float surfaceDist = 0.0f;
         if (EvaluateLightShaftCandidate(lightShafts[i], cameraPos, volumeFar, surfaceDist))
         {
@@ -1011,6 +1045,8 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
     frameLightTypeMask[frameIndex] = 0u;
     frameHasProjectorLight[frameIndex] = false;
     lightShafts.clear();
+    lightShaftOwnerUids.clear();
+    lightShaftCulled.clear();
 
     if (!g_arrayOverflowed)
     {
@@ -1038,6 +1074,10 @@ void qray::LightManager::Reset()
     std::lock_guard<std::mutex> registryLock(registryMutex);
     deferredQueue.ClearAll();
     lightShafts.clear();
+    lightShaftOwnerUids.clear();
+    lightShaftCulled.clear();
+    lightVisibilityZones.clear();
+    lastCulledGridLightCount = 0u;
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         registeredLightOrder[i].clear();
@@ -1306,7 +1346,7 @@ void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSpherica
         if (FindRegisteredLight(frameIndex, info.uniqueID, lightIndex) &&
             TryBuildSphereLightShaft(info, lightIndex, shaft))
         {
-            AddLightShaft(shaft);
+            AddLightShaft(shaft, info.uniqueID);
         }
     }
 }
@@ -1356,7 +1396,7 @@ void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTextu
     LightShaft shaft = {};
     if (TryBuildTexturedAreaLightShaft(info, textureIndex, areaLightRegistered, areaLightIndex, shaft))
     {
-        AddLightShaft(shaft);
+        AddLightShaft(shaft, info.uniqueID);
     }
 }
 
@@ -1510,7 +1550,7 @@ void qray::LightManager::AddDtalGroupLightShaftsUnlocked(const QrDtalGroupUpload
         LightShaft shaft = {};
         if (TryBuildDtalMemberLightShaft(info, pMembers[memberIndex], memberIndex, textureIndex, shaft))
         {
-            AddLightShaftUnlocked(shaft);
+            AddLightShaftUnlocked(shaft, info.uniqueID);
         }
     }
 }
@@ -1735,7 +1775,7 @@ void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUplo
         LightShaft shaft = {};
         if (TryBuildSpotLightShaft(info, registered, lightIndex, shaft))
         {
-            AddLightShaft(shaft);
+            AddLightShaft(shaft, info.uniqueID);
         }
     }
 }
@@ -2153,6 +2193,25 @@ void qray::LightManager::SetGridReachOverrides(const uint64_t *pUids, const floa
         if (pReaches[i] > 0.0f)
         {
             gridReachOverrides[pUids[i]] = pReaches[i];
+        }
+    }
+}
+
+void qray::LightManager::SetLightVisibilityZones(const uint64_t *pUids, const uint32_t *pZoneIds, uint32_t count)
+{
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    lightVisibilityZones.clear();
+    if (count == 0u || pUids == nullptr || pZoneIds == nullptr)
+    {
+        return;
+    }
+
+    lightVisibilityZones.reserve(count * 2u);
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        if (pZoneIds[i] != QR_VISIBILITY_ZONE_NONE)
+        {
+            lightVisibilityZones[pUids[i]] = pZoneIds[i];
         }
     }
 }
@@ -3069,7 +3128,27 @@ struct qray::LightManager::LightGridBuildContext
     bool sdrLightingMode = false;
     ShLightGridSource *pDst = nullptr;
     ShLightGridObb *pDstObbs = nullptr;
+    const VisibilityZoneGraph *pZoneGraph = nullptr;
+    VisibilityZoneFrameState *pZoneState = nullptr;
+    uint32_t culledCount = 0u;
 };
+
+bool qray::LightManager::ShouldCullLightByZoneLocked(const LightGridBuildContext &ctx,
+                                                     const LightGridSource &source,
+                                                     ZoneBitset &ioSurvivingLightZones,
+                                                     ZoneBitset &ioBridgeZones) const
+{
+    VisibilityZoneLightQuery query = {};
+    std::copy_n(source.origin, 3, query.origin);
+    std::copy_n(source.emitNormal, 3, query.emitNormal);
+    query.hasEmitNormal = source.hasEmitNormal;
+    query.radius = source.radius;
+    query.reach = source.reach;
+    query.pObb = &source.obb;
+    const auto zIt = lightVisibilityZones.find(source.uid);
+    query.explicitZoneId = (zIt != lightVisibilityZones.end()) ? zIt->second : QR_VISIBILITY_ZONE_NONE;
+    return !ctx.pZoneGraph->IsLightVisible(*ctx.pZoneState, query, ioSurvivingLightZones, ioBridgeZones);
+}
 
 uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridBuildContext &ctx)
 {
@@ -3081,7 +3160,20 @@ uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridB
         ctx.luminanceWhitePoint, ctx.sdrLightingMode, gridReachOverridesActive, gridReachOverrides,
     };
 
+    const bool zoneCullLights =
+        ctx.pZoneGraph != nullptr && ctx.pZoneState != nullptr &&
+        ctx.pZoneState->cullLightsActive && !ctx.pZoneState->failSafeAllActive;
+    ZoneBitset survivingLightZones;
+    ZoneBitset lightBridgeZones;
+    std::vector<uint64_t> culledUids;
+    if (zoneCullLights)
+    {
+        survivingLightZones.Resize(ctx.pZoneState->zoneCount);
+        lightBridgeZones.Resize(ctx.pZoneState->zoneCount);
+    }
+
     uint32_t emittedCount = 0u;
+    uint32_t culledCount = 0u;
     finalizedGridSources.reserve(ctx.candidateCount);
     for (uint32_t i = 0; i < ctx.candidateCount; i++)
     {
@@ -3099,10 +3191,37 @@ uint32_t qray::LightManager::PopulateFinalizedGridSourcesLocked(const LightGridB
                                              pDtalMembers, dtalMemberCount,
                                              source.obb, dirBits);
         }
+
+        if (zoneCullLights && ShouldCullLightByZoneLocked(ctx, source, survivingLightZones, lightBridgeZones))
+        {
+            ++culledCount;
+            if (!lightShaftOwnerUids.empty())
+            {
+                culledUids.push_back(source.uid);
+            }
+            continue;
+        }
+
         finalizedGridSources.push_back(source);
         EncodeFinalizedGridEntry(source, lightIndex, ctx.snapOrigin, dirBits, ctx.pDst[emittedCount]);
         EncodeShLightGridObb(source.obb, ctx.pDstObbs[emittedCount]);
         emittedCount++;
+    }
+
+    lastCulledGridLightCount = culledCount;
+    if (zoneCullLights)
+    {
+        if (!culledUids.empty())
+        {
+            for (size_t s = 0u; s < lightShaftOwnerUids.size(); ++s)
+            {
+                if (std::find(culledUids.begin(), culledUids.end(), lightShaftOwnerUids[s]) != culledUids.end())
+                {
+                    lightShaftCulled[s] = 1u;
+                }
+            }
+        }
+        ctx.pZoneGraph->FinalizeGeomZones(*ctx.pZoneState, survivingLightZones, lightBridgeZones);
     }
     return emittedCount;
 }
@@ -3153,12 +3272,18 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
                                            const float viewOrigin[3],
                                            uint32_t frameId,
                                            float luminanceWhitePoint,
-                                           bool sdrLightingMode)
+                                           bool sdrLightingMode,
+                                           const VisibilityZoneEvalContext *pZoneCtx)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     std::lock_guard<std::mutex> registryLock(registryMutex);
 
+    const VisibilityZoneGraph *pZoneGraph = (pZoneCtx != nullptr) ? pZoneCtx->pGraph : nullptr;
+    VisibilityZoneFrameState *pZoneState = (pZoneCtx != nullptr) ? pZoneCtx->pState : nullptr;
+
     FlushPrevToCurStagingLocked(frameIndex);
+    std::fill(lightShaftCulled.begin(), lightShaftCulled.end(), 0u);
+    lastCulledGridLightCount = 0u;
 
     if (lastGridEnabled)
     {
@@ -3182,6 +3307,8 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
     ctx.sdrLightingMode = sdrLightingMode;
     ctx.pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
     ctx.pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
+    ctx.pZoneGraph = pZoneGraph;
+    ctx.pZoneState = pZoneState;
     ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, ctx.snapOrigin);
 
     uint32_t emittedCount = 0u;
@@ -3189,14 +3316,26 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex,
     {
         emittedCount = PopulateFinalizedGridSourcesLocked(ctx);
     }
-    else if (!enabled)
+    else
     {
-        ClearEncodedLightReaches(
-            static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex)),
-            regLightCount, dirLightCount);
+        if (pZoneGraph != nullptr && pZoneState != nullptr && pZoneState->active)
+        {
+            ZoneBitset emptyZones;
+            emptyZones.Resize(pZoneState->zoneCount);
+            pZoneGraph->FinalizeGeomZones(*pZoneState, emptyZones, emptyZones);
+        }
+        if (!enabled)
+        {
+            ClearEncodedLightReaches(
+                static_cast<ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex)),
+                regLightCount, dirLightCount);
+        }
     }
 
-    finalizedGridEnabled = enabled && emittedCount > 0u;
+    const bool keepEmptyCulledGrid =
+        pZoneState != nullptr && pZoneState->cullLightsActive && !pZoneState->failSafeAllActive &&
+        candidateCount > 0u;
+    finalizedGridEnabled = enabled && (emittedCount > 0u || keepEmptyCulledGrid);
     PublishFinalizedLightGridLocked(ctx, emittedCount, frameId);
     UpdateDirtyLightAabbs(frameId);
 }
