@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.98.1 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.98.2 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -547,6 +547,32 @@ if(QR_BUILD_TESTS)
     target_link_libraries(qray_multithreading_upload_tests PRIVATE Vulkan::Vulkan nvrhi)
     add_test(NAME qray_multithreading_upload_tests COMMAND qray_multithreading_upload_tests)
     set_tests_properties(qray_multithreading_upload_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(qray_geom_info_tests
+        Tests/GeomInfoManagerTests.cpp
+        Source/GeomInfoManager.cpp
+        Source/VertexCollectorFilterType.cpp
+        Source/Matrix.cpp
+        Source/QrException.cpp
+        Source/Buffer.cpp
+        Source/AutoBuffer.cpp
+        Source/MemoryAllocator.cpp
+        Source/Vma/vk_mem_alloc_imp.cpp
+        Source/PhysicalDevice.cpp
+        Source/RHI/NvrhiRequirements.cpp
+        Source/GpuContext.cpp
+        Source/Common.cpp)
+    target_compile_features(qray_geom_info_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_geom_info_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_geom_info_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_geom_info_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_geom_info_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    target_link_libraries(qray_geom_info_tests PRIVATE Vulkan::Vulkan nvrhi)
+    add_test(NAME qray_geom_info_tests COMMAND qray_geom_info_tests)
+    set_tests_properties(qray_geom_info_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
     target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
@@ -1886,7 +1912,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.98.1")
+set(QRAY_RENDERER_VERSION "0.98.2")
 
 if(TARGET qray_dismember)
     install(TARGETS qray_dismember

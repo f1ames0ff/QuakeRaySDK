@@ -386,6 +386,7 @@ bool qray::Scene::TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeomet
     }
 
     QueuedStaticLiquidUpload queued;
+    queued.sourceUniqueID = uploadInfo.uniqueID;
     queued.info = uploadInfo;
     queued.vertices.assign(uploadInfo.pVertices, uploadInfo.pVertices + uploadInfo.vertexCount);
     if (uploadInfo.indexCount > 0u && uploadInfo.pIndices != nullptr)
@@ -577,6 +578,80 @@ bool qray::Scene::UpdateTexCoords(const QrUpdateTexCoordsInfo &texCoordsInfo)
     return true;
 }
 
+bool qray::Scene::UpdateMaterial(const QrGeometryMaterialUpdateInfo &updateInfo)
+{
+    if (isRecordingStatic)
+    {
+        throw QrException(QR_WRONG_FUNCTION_CALL,
+                          "Static geometry materials must not be updated between qrBeginStaticGeometries and qrSubmitStaticGeometries calls");
+    }
+
+    bool found = false;
+    uint32_t primarySimpleIndex = UINT32_MAX;
+    if (TryGetStaticSimpleIndex(updateInfo.staticUniqueID, &primarySimpleIndex))
+    {
+        found = true;
+        if (!asManager->UpdateStaticMaterial(primarySimpleIndex, updateInfo))
+        {
+            throw QrException(QR_CANT_UPDATE_MATERIAL,
+                              "Incompatible material update for static geometry with unique ID=" +
+                                  std::to_string(updateInfo.staticUniqueID));
+        }
+    }
+
+    const auto extraIt = staticUniqueIDToExtraSimpleIndices.find(updateInfo.staticUniqueID);
+    if (extraIt != staticUniqueIDToExtraSimpleIndices.end())
+    {
+        for (uint32_t extraSimpleIndex : extraIt->second)
+        {
+            found = true;
+            if (!asManager->UpdateStaticMaterial(extraSimpleIndex, updateInfo))
+            {
+                throw QrException(QR_CANT_UPDATE_MATERIAL,
+                                  "Incompatible material update for split static geometry with unique ID=" +
+                                      std::to_string(updateInfo.staticUniqueID));
+            }
+        }
+    }
+
+    if (!found)
+    {
+        throw QrException(QR_CANT_UPDATE_MATERIAL,
+                          "Can't find static geometry with unique ID=" +
+                              std::to_string(updateInfo.staticUniqueID));
+    }
+    return true;
+}
+
+namespace
+{
+
+void RecordStaticLiquidSimpleIndex(
+    rgl::unordered_map<uint64_t, uint32_t> &primaryMap,
+    rgl::unordered_map<uint64_t, std::vector<uint32_t>> &extraMap,
+    uint64_t uniqueID,
+    uint64_t sourceUniqueID,
+    uint32_t simpleIndex)
+{
+    if (simpleIndex == UINT32_MAX)
+    {
+        return;
+    }
+    const auto [it, inserted] = primaryMap.emplace(uniqueID, simpleIndex);
+    (void)it;
+    if (!inserted)
+    {
+        const uint64_t ownerId = sourceUniqueID != 0u ? sourceUniqueID : uniqueID;
+        extraMap[ownerId].push_back(simpleIndex);
+    }
+    else if (sourceUniqueID != 0u && sourceUniqueID != uniqueID)
+    {
+        extraMap[sourceUniqueID].push_back(simpleIndex);
+    }
+}
+
+} // namespace
+
 void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
 {
     if (pendingStaticLiquids.empty())
@@ -611,7 +686,9 @@ void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
 
             if (simpleIndex != UINT32_MAX)
             {
-                staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, simpleIndex);
+                RecordStaticLiquidSimpleIndex(
+                    staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                    out.info.uniqueID, out.sourceUniqueID, simpleIndex);
                 meta.baseSlot0Vertex = slotMeta.baseSlot0Vertex;
                 meta.ringStrideVertices = slotMeta.ringStrideVertices;
                 meta.filter = slotMeta.filter;
@@ -630,20 +707,18 @@ void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
             {
                 meta.restVertexCount = 0u;
                 const uint32_t fallbackSimple = asManager->AddStaticGeometry(fallbackFrameIndex, out.info, true);
-                if (fallbackSimple != UINT32_MAX)
-                {
-                    staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, fallbackSimple);
-                }
+                RecordStaticLiquidSimpleIndex(
+                    staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                    out.info.uniqueID, out.sourceUniqueID, fallbackSimple);
             }
         }
         else
         {
             const uint32_t simpleIndex =
                 asManager->AddStaticGeometry(fallbackFrameIndex, out.info, allPreSmoothed);
-            if (simpleIndex != UINT32_MAX)
-            {
-                staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, simpleIndex);
-            }
+            RecordStaticLiquidSimpleIndex(
+                staticUniqueIDToSimpleIndex, staticUniqueIDToExtraSimpleIndices,
+                out.info.uniqueID, out.sourceUniqueID, simpleIndex);
         }
     }
 
@@ -689,6 +764,7 @@ void qray::Scene::StartNewStatic()
     ResetDynamicAabb();
 
     staticUniqueIDToSimpleIndex.clear();
+    staticUniqueIDToExtraSimpleIndices.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
     pendingStaticLiquids.clear();

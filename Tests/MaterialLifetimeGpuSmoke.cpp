@@ -955,6 +955,214 @@ bool RunTest2InFrameUiChurn(LifetimeHarness &h, QrMaterial &deferredUiMat)
                    "zero Vulkan validation errors after 60 frames of bindless slot churn");
 }
 
+bool ReplaceSolidMaterialEx(QrInstance instance, QrMaterial targetMat, uint32_t width,
+                            uint32_t height, const uint8_t rgbaPixel[4], bool withPbrMaps)
+{
+    const size_t pixelsCount = size_t(width) * size_t(height);
+    std::vector<uint8_t> albedo(pixelsCount * 4u);
+    std::vector<uint8_t> rme;
+    std::vector<uint8_t> normal;
+    for (size_t i = 0; i < pixelsCount; i++)
+    {
+        albedo[i * 4u + 0u] = rgbaPixel[0];
+        albedo[i * 4u + 1u] = rgbaPixel[1];
+        albedo[i * 4u + 2u] = rgbaPixel[2];
+        albedo[i * 4u + 3u] = rgbaPixel[3];
+    }
+    QrMaterialCreateInfo info = {};
+    info.size = { width, height };
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    if (withPbrMaps)
+    {
+        rme.assign(pixelsCount * 4u, 0u);
+        normal.assign(pixelsCount * 4u, 0u);
+        for (size_t i = 0; i < pixelsCount; i++)
+        {
+            rme[i * 4u + 0u] = 160u;
+            rme[i * 4u + 2u] = 255u;
+            normal[i * 4u + 0u] = 128u;
+            normal[i * 4u + 1u] = 128u;
+            normal[i * 4u + 2u] = 255u;
+            normal[i * 4u + 3u] = 255u;
+        }
+        info.textures.pDataRoughnessMetallicEmission = rme.data();
+        info.textures.pDataNormal = normal.data();
+    }
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+    return CheckQr(qrReplaceMaterialContents(instance, targetMat, &info),
+                   "replace material contents");
+}
+
+bool RunTest3ReplaceMaterialContents(LifetimeHarness &h, QrMaterial &staticMat)
+{
+    static constexpr uint32_t kResolutions[5] = { 256u, 512u, 1024u, 2048u, 512u };
+    static constexpr uint8_t kRed[4] = { 235u, 25u, 25u, 255u };
+    static constexpr uint8_t kGreen[4] = { 25u, 235u, 25u, 255u };
+
+    if (!CheckQr(qrBeginStaticGeometries(h.Instance()), "Test 3 begin static") ||
+        !UploadStaticWallQuad(h.Instance(), 1ull, staticMat) ||
+        !CheckQr(qrSubmitStaticGeometries(h.Instance()), "Test 3 submit static"))
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < 40u; i++)
+    {
+        const uint32_t dim = kResolutions[i % 5u];
+        const bool withPbr = (i % 2u) == 0u;
+        const uint8_t *px = (i % 2u == 0u) ? kRed : kGreen;
+        if (!ReplaceSolidMaterialEx(h.Instance(), staticMat, dim, dim, px, withPbr) ||
+            !h.StartFrame() || !h.SubmitFrame(true))
+        {
+            return false;
+        }
+    }
+
+    ColorStats redStats;
+    if (!ReplaceSolidMaterialEx(h.Instance(), staticMat, 512u, 512u, kRed, true) ||
+        !h.StartFrame() || !h.SubmitFrame(true) ||
+        !h.CaptureNextFrameAndWait(redStats))
+    {
+        return false;
+    }
+    std::printf("Test 3 red replace ROI: rgb=(%.3f, %.3f, %.3f)\n",
+                redStats.meanR, redStats.meanG, redStats.meanB);
+    return Require(redStats.meanR > redStats.meanG * 1.3 && redStats.meanR > 0.15,
+                   "Test 3 replaced red material visible without static re-upload") &&
+           Require(h.ValidationErrors() == 0u,
+                   "zero Vulkan validation errors after 40 qrReplaceMaterialContents calls");
+}
+
+QrGeometryMaterialUpdateInfo BuildTest4MaterialUpdate(uint32_t i,
+                                                      QrMaterial staticMat,
+                                                      QrMaterial altMat)
+{
+    QrGeometryMaterialUpdateInfo upd = {};
+    upd.staticUniqueID = 1ull;
+    upd.updateMask = QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS;
+    upd.geomMaterial.layerMaterials[0] = (i % 2u == 0u) ? altMat : staticMat;
+    upd.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upd.layerColors[0] = { (i % 3u == 0u) ? 0.2f : 1.0f,
+                           (i % 3u == 1u) ? 0.2f : 1.0f,
+                           (i % 3u == 2u) ? 0.2f : 1.0f, 1.0f };
+    upd.defaultRoughness = 0.15f + 0.01f * float(i % 50u);
+    upd.defaultMetallicity = (i % 4u == 0u) ? 0.8f : 0.0f;
+    upd.defaultEmission = 4.0f;
+    upd.passThroughType = (i % 5u == 0u) ? QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR
+                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    upd.subsurfaceColor = { 1.0f, 0.3f, 0.2f };
+    upd.subsurfaceRadius = 0.05f;
+    upd.subsurfaceStrength = (i % 6u == 0u) ? 0.5f : 0.0f;
+    upd.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT |
+                ((i % 6u == 0u) ? QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT : 0u);
+    return upd;
+}
+
+bool RunTest4UpdateGeometryMaterials(LifetimeHarness &h, QrMaterial staticMat)
+{
+    static constexpr uint8_t kWhite[4] = { 240u, 240u, 240u, 255u };
+    QrMaterial altMat = QR_NO_MATERIAL;
+    if (!CreateSolidMaterial(h.Instance(), 256u, 256u, kWhite, altMat))
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < 60u; i++)
+    {
+        const QrGeometryMaterialUpdateInfo upd = BuildTest4MaterialUpdate(i, staticMat, altMat);
+        if (!CheckQr(qrUpdateGeometryMaterials(h.Instance(), 1u, &upd),
+                     "Test 4 update geometry material") ||
+            !h.StartFrame() || !h.SubmitFrame(true))
+        {
+            qrDestroyMaterial(h.Instance(), altMat);
+            return false;
+        }
+    }
+
+    // Verify incompatible BLAS bucket switch (OPAQUE -> GLASS) is rejected cleanly.
+    QrGeometryMaterialUpdateInfo glassAttempt = {};
+    glassAttempt.staticUniqueID = 1ull;
+    glassAttempt.updateMask = QR_GEOMETRY_MATERIAL_UPDATE_FLAGS_BIT;
+    glassAttempt.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+    const QrResult glassRes = qrUpdateGeometryMaterials(h.Instance(), 1u, &glassAttempt);
+    if (!Require(glassRes == QR_CANT_UPDATE_MATERIAL,
+                 "Test 4 OPAQUE->GLASS must return QR_CANT_UPDATE_MATERIAL"))
+    {
+        qrDestroyMaterial(h.Instance(), altMat);
+        return false;
+    }
+
+    // Switch to bright blue-tinted white material and verify readback reflects update.
+    QrGeometryMaterialUpdateInfo tintUpd = {};
+    tintUpd.staticUniqueID = 1ull;
+    tintUpd.updateMask = QR_GEOMETRY_MATERIAL_UPDATE_ALL_BITS;
+    tintUpd.geomMaterial.layerMaterials[0] = altMat;
+    tintUpd.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    tintUpd.layerColors[0] = { 0.1f, 0.1f, 1.0f, 1.0f };
+    tintUpd.defaultRoughness = 0.7f;
+    tintUpd.defaultEmission = 4.0f;
+    tintUpd.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    tintUpd.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    ColorStats blueStats;
+    const bool ok = CheckQr(qrUpdateGeometryMaterials(h.Instance(), 1u, &tintUpd),
+                            "Test 4 tint update") &&
+                    h.StartFrame() && h.SubmitFrame(true) &&
+                    h.CaptureNextFrameAndWait(blueStats) &&
+                    Require(blueStats.meanB > blueStats.meanR * 1.3 && blueStats.meanB > 0.1,
+                            "Test 4 updated layerColors visible without static re-upload") &&
+                    Require(h.ValidationErrors() == 0u,
+                            "zero Vulkan validation errors after 60 qrUpdateGeometryMaterials calls");
+    qrDestroyMaterial(h.Instance(), altMat);
+    std::printf("Test 4 blue tint ROI: rgb=(%.3f, %.3f, %.3f)\n",
+                blueStats.meanR, blueStats.meanG, blueStats.meanB);
+    return ok;
+}
+
+bool RunTest5RepeatedOutOfFrameDestroy(LifetimeHarness &h,
+                                       const uint8_t colorA[4],
+                                       const uint8_t colorB[4])
+{
+    for (uint32_t i = 0u; i < 30u; i++)
+    {
+        QrMaterial tmp = QR_NO_MATERIAL;
+        if (!CreateSolidMaterial(h.Instance(), 512u, 512u, (i & 1u) ? colorA : colorB, tmp) ||
+            !CheckQr(qrDestroyMaterial(h.Instance(), tmp), "Test 5 out-of-frame destroy") ||
+            !h.StartFrame() || !h.SubmitFrame(true))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RunTest5OutOfFrameDestroyAnd4kAllocation(LifetimeHarness &h)
+{
+    static constexpr uint8_t kCyan[4] = { 20u, 220u, 220u, 255u };
+    static constexpr uint8_t kMagenta[4] = { 220u, 20u, 220u, 255u };
+
+    if (!RunTest5RepeatedOutOfFrameDestroy(h, kCyan, kMagenta))
+    {
+        return false;
+    }
+
+    // 4096x4096 RGBA8 mipmapped (~85.3 MiB) verifies removal of the 64 MiB VMA buddy ceiling.
+    QrMaterial tex4k = QR_NO_MATERIAL;
+    if (!CreateSolidMaterial(h.Instance(), 4096u, 4096u, kCyan, tex4k) ||
+        !h.StartFrame() || !h.SubmitFrame(true) ||
+        !ReplaceSolidMaterialEx(h.Instance(), tex4k, 4096u, 4096u, kMagenta, false) ||
+        !h.StartFrame() || !h.SubmitFrame(true) ||
+        !CheckQr(qrDestroyMaterial(h.Instance(), tex4k), "Test 5 destroy 4k texture") ||
+        !h.StartFrame() || !h.SubmitFrame(true))
+    {
+        return false;
+    }
+
+    return Require(h.ValidationErrors() == 0u,
+                   "zero Vulkan validation errors after Test 5 out-of-frame destroy + 4K texture");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -976,7 +1184,10 @@ int main(int argc, char **argv)
     QrMaterial deferredUiMat = QR_NO_MATERIAL;
 
     bool ok = RunTest1OutOfFrameStaticUploads(harness, staticMat) &&
-              RunTest2InFrameUiChurn(harness, deferredUiMat);
+              RunTest2InFrameUiChurn(harness, deferredUiMat) &&
+              RunTest3ReplaceMaterialContents(harness, staticMat) &&
+              RunTest4UpdateGeometryMaterials(harness, staticMat) &&
+              RunTest5OutOfFrameDestroyAnd4kAllocation(harness);
 
     if (staticMat != QR_NO_MATERIAL)
     {

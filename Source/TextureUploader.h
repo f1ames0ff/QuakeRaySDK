@@ -91,7 +91,8 @@ protected:
 
     static void PrepareMipmaps(
         VkCommandBuffer cmd, VkImage image,
-        uint32_t baseWidth, uint32_t baseHeight, uint32_t mipmapCount, uint32_t layerCount);
+        uint32_t baseWidth, uint32_t baseHeight, uint32_t mipmapCount, uint32_t layerCount,
+        bool isUpdate);
 
     static void CopyStagingToImage(
         VkCommandBuffer cmd, VkBuffer staging, VkImage image, const QrExtent2D &size, uint32_t baseLayer, uint32_t layerCount,

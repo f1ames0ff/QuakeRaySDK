@@ -215,6 +215,9 @@ public:
 
     void UpdateTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo);
     void UpdateTexCoords(uint32_t simpleIndex, const QrUpdateTexCoordsInfo &texCoordsInfo, bool isStatic);
+    bool UpdateStaticMaterial(uint32_t simpleIndex,
+                              const QrGeometryMaterialUpdateInfo &updateInfo,
+                              std::span<const MaterialTextures, 3> resolvedMaterials);
 
 
     void OnMaterialChange(uint32_t materialIndex, const MaterialTextures &newInfo) override;
@@ -346,6 +349,11 @@ private:
     bool CopyTransformsFromStaging(VkCommandBuffer cmd);
 
     void AddMaterialDependency(uint32_t simpleIndex, uint32_t layer, uint32_t materialIndex);
+    void RemoveMaterialDependency(uint32_t simpleIndex, uint32_t layer, uint32_t materialIndex);
+    void RecordStaticGeomMaterialState(uint32_t simpleIndex,
+                                       VertexCollectorFilterTypeFlags geomFlags,
+                                       const QrGeometryUploadInfo &info,
+                                       bool layer0HasEmissive);
     void TrackStaticMaterialDependencies(uint32_t simpleIndex,
                                          const QrGeometryUploadInfo &info,
                                          std::span<const MaterialTextures, 3> materials,
@@ -384,10 +392,36 @@ private:
     uint32_t GetAllGeometryCount() const;
 
 private:
+    struct StaticGeomMaterialState;
+    void ApplyStaticMaterialUpdateFields(uint32_t simpleIndex,
+                                         const QrGeometryMaterialUpdateInfo &updateInfo,
+                                         std::span<const MaterialTextures, 3> resolvedMaterials,
+                                         StaticGeomMaterialPatch &patch);
+    static void RebuildStaticMaterialDerivedPatch(const StaticGeomMaterialState &state,
+                                                  StaticGeomMaterialPatch &patch);
+
     struct MaterialRef
     {
         uint32_t simpleIndex;
         uint32_t layer;
+    };
+
+    struct StaticGeomMaterialState
+    {
+        QrLayeredMaterial boundMaterials = {};
+        QrGeometryPassThroughType passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        QrGeometryUploadFlags uploadFlags = 0u;
+        QrFloat4D layerColors[MATERIALS_MAX_LAYER_COUNT] = {};
+        QrGeometryMaterialBlendType layerBlendingTypes[MATERIALS_MAX_LAYER_COUNT] = {};
+        float defaultRoughness = 0.0f;
+        float defaultMetallicity = 0.0f;
+        float defaultEmission = 0.0f;
+        QrFloat3D subsurfaceColor = {};
+        float subsurfaceRadius = 0.0f;
+        float subsurfaceStrength = 0.0f;
+        QrWaterMaterialParams waterParams = {};
+        VertexCollectorFilterTypeFlags geomFlags = 0u;
+        bool layer0HasEmissive = false;
     };
 
 private:
@@ -426,6 +460,7 @@ private:
 
     mutable std::mutex materialDependencyMutex;
     rgl::unordered_map<uint32_t, std::vector<MaterialRef>> materialDependencies;
+    std::vector<StaticGeomMaterialState> staticGeomStates;
     rgl::unordered_map<VertexCollectorFilterTypeFlags, std::shared_ptr<VertexCollectorFilter>> filters;
     std::array<VertexCollectorFilter *, MAX_TOP_LEVEL_INSTANCE_COUNT> filtersById{};
 

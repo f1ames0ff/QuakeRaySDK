@@ -338,6 +338,7 @@ struct TriIndices
 
 struct WorkBatch
 {
+    uint64_t sourceUniqueID = 0;
     QrGeometryUploadInfo info = {};
     QrParticleMediumKind medium = QR_PARTICLE_MEDIUM_AIR;
     bool hasLocalBounds = false;
@@ -362,6 +363,7 @@ void AppendCompactSubmesh(const QueuedStaticLiquidUpload &src,
                           bool isSteepSplit,
                           WorkBatch &dst)
 {
+    dst.sourceUniqueID = src.sourceUniqueID != 0 ? src.sourceUniqueID : src.info.uniqueID;
     dst.info = src.info;
     if (isSteepSplit)
     {
@@ -1279,6 +1281,7 @@ void ComputeShoreAndNormals(const ExtractedBatches &batches,
 void FinalizeWorkBatchUpload(const WorkBatch &src, bool isWaveSurface, LiquidWaveBuildResult &out)
 {
     QueuedStaticLiquidUpload upload;
+    upload.sourceUniqueID = src.sourceUniqueID != 0 ? src.sourceUniqueID : src.info.uniqueID;
     upload.info = src.info;
     if (isWaveSurface)
     {

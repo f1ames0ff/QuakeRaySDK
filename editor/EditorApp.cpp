@@ -589,6 +589,53 @@ void EditorApp::FlushDeferredDestroyMaterials()
     m_deferredDestroyMaterials.clear();
 }
 
+void EditorApp::UpdateExistingGeneratedTexture(int32_t existing, const std::string &key,
+                                                 uint32_t width, uint32_t height,
+                                                 const std::vector<uint8_t> &rgba)
+{
+    EditorTexture &tex = m_scene.textures[size_t(existing)];
+    tex.width = width;
+    tex.height = height;
+    tex.rgba = rgba;
+    tex.fullbright.clear();
+    tex.roughnessMask.clear();
+    tex.metallicMask.clear();
+
+    if (m_instance == nullptr || size_t(existing) >= m_textureMaterials.size())
+    {
+        return;
+    }
+
+    EditorMaterialEmission emission;
+    std::vector<uint8_t> rme;
+    QrMaterialCreateInfo createInfo = {};
+    const QrMaterial existingMat = m_textureMaterials[size_t(existing)];
+    const bool replacedInPlace =
+        existingMat != QR_NO_MATERIAL &&
+        EditorSceneRuntime::BuildPoolMaterialCreateInfo(tex, rme, emission, createInfo) &&
+        qrReplaceMaterialContents(m_instance, existingMat, &createInfo) == QR_SUCCESS;
+    if (!replacedInPlace)
+    {
+        DeferDestroyMaterial(m_textureMaterials[size_t(existing)]);
+        EditorSceneRuntime::CreatePoolMaterial(m_instance, tex,
+                                               m_textureMaterials[size_t(existing)], emission);
+    }
+    if (size_t(existing) < m_textureEmissions.size())
+    {
+        m_textureEmissions[size_t(existing)] = emission;
+    }
+    m_runtime.MarkTextureContentReplaced(existing);
+    m_previewMaterialBakes.InvalidateTextureDeferred(existing, m_deferredDestroyMaterials);
+    m_runtime.dynamicMaterialBakes.InvalidateTextureDeferred(existing, m_deferredDestroyMaterials);
+    m_runtime.overlayCache.InvalidateTexture(key, m_deferredDestroyMaterials);
+    if (tex.name != key)
+    {
+        m_runtime.overlayCache.InvalidateTexture(tex.name, m_deferredDestroyMaterials);
+    }
+    m_runtime.overlayCache.InvalidateSceneTextureIndex();
+    m_materialsChanged = true;
+}
+
 int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, uint32_t width,
                                                     uint32_t height,
                                                     const std::vector<uint8_t> &rgba)
@@ -605,34 +652,7 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
     const int32_t existing = TextureIndexByName(key);
     if (existing >= 0 && size_t(existing) < m_scene.textures.size())
     {
-        EditorTexture &tex = m_scene.textures[size_t(existing)];
-        tex.width = width;
-        tex.height = height;
-        tex.rgba = rgba;
-        tex.fullbright.clear();
-        tex.roughnessMask.clear();
-        tex.metallicMask.clear();
-
-        if (m_instance != nullptr && size_t(existing) < m_textureMaterials.size())
-        {
-            DeferDestroyMaterial(m_textureMaterials[size_t(existing)]);
-            EditorMaterialEmission emission;
-            EditorSceneRuntime::CreatePoolMaterial(m_instance, tex,
-                                                   m_textureMaterials[size_t(existing)], emission);
-            if (size_t(existing) < m_textureEmissions.size())
-            {
-                m_textureEmissions[size_t(existing)] = emission;
-            }
-            m_materialBakes.InvalidateTexture(m_instance, existing);
-            m_previewMaterialBakes.InvalidateTexture(m_instance, existing);
-            m_runtime.dynamicMaterialBakes.InvalidateTexture(m_instance, existing);
-            m_runtime.overlayCache.InvalidateImage(m_instance, key);
-            if (tex.name != key)
-            {
-                m_runtime.overlayCache.InvalidateImage(m_instance, tex.name);
-            }
-            m_materialsChanged = true;
-        }
+        UpdateExistingGeneratedTexture(existing, key, width, height, rgba);
         return existing;
     }
 
@@ -3217,6 +3237,60 @@ bool EditorApp::UploadStaticGeometry()
     return true;
 }
 
+bool EditorApp::ApplyMaterialUpdatesWithLightSelectionPreservation(bool forceFullStaticUpload)
+{
+    if (m_instance == nullptr)
+    {
+        return false;
+    }
+
+    const std::vector<SavedLightToken> savedSel =
+        CaptureLightSelectionTokens(m_scene.lights, m_selectedLights, m_selectedLight);
+    const auto logFn = [this](const char *msg) { PrintMessage(msg, this); };
+
+    EditorIncrementalUpdateResult result;
+    bool ok = false;
+    if (forceFullStaticUpload)
+    {
+        result.didFullStaticUpload = true;
+        result.didDtalRebuild = true;
+        ok = m_runtime.UploadStaticGeometry(m_instance, m_assets, m_material, logFn);
+    }
+    else
+    {
+        ok = m_runtime.ApplyIncrementalMaterialUpdates(
+            m_instance, m_assets, m_material, m_deferredDestroyMaterials, result, logFn);
+    }
+    if (!ok)
+    {
+        return false;
+    }
+
+    if (result.didFullStaticUpload || result.didDtalRebuild)
+    {
+        m_lastLightBuildSettings = m_settings;
+        m_hasLightBuildSettings = true;
+        m_selectedLights.clear();
+        m_selectedLight = -1;
+        for (const SavedLightToken &s : savedSel)
+        {
+            const int32_t matched = MatchSavedLightTokenIndex(m_scene.lights, s);
+            if (matched >= 0 &&
+                std::find(m_selectedLights.begin(), m_selectedLights.end(), matched) ==
+                    m_selectedLights.end())
+            {
+                m_selectedLights.push_back(matched);
+            }
+        }
+        SyncPrimaryLightSelection();
+    }
+    if (result.didFullStaticUpload)
+    {
+        PrintMessage("materials applied: static scene re-uploaded", this);
+    }
+    return true;
+}
+
 bool EditorApp::UploadWorldClusters()
 {
     return m_runtime.UploadWorldClusters(
@@ -3766,7 +3840,14 @@ void EditorApp::FinalizeUndoSnapshotSceneSync(bool materialsChanged, bool decora
         m_surfacesChanged = false;
         if (m_instance != nullptr)
         {
-            UploadStaticGeometry();
+            if (decorationsChanged || overlayStaticChanged || surfacesChanged)
+            {
+                UploadStaticGeometry();
+            }
+            else
+            {
+                ApplyMaterialUpdatesWithLightSelectionPreservation(false);
+            }
         }
         return;
     }
@@ -3777,7 +3858,7 @@ void EditorApp::FinalizeUndoSnapshotSceneSync(bool materialsChanged, bool decora
     if (m_materialsChanged && m_instance != nullptr)
     {
         m_materialsChanged = false;
-        UploadStaticGeometry();
+        ApplyMaterialUpdatesWithLightSelectionPreservation(false);
     }
 }
 
@@ -3945,48 +4026,90 @@ void EditorApp::ProcessPendingUndoRedo()
     Notify(actionVerb + ": " + summary);
 }
 
-void EditorApp::FlushPendingSceneUpdates()
+void EditorApp::FlushActiveItemMaterialUpdates()
 {
-    if (!m_sceneLoaded || ImGui::IsAnyItemActive())
+    if (m_decorationsChanged || m_overlaysChanged || m_surfacesChanged ||
+        (!m_materialsChanged && !m_runtime.HasDirtyTextures()))
     {
         return;
     }
+    const EditorMaterialUpdatePlan plan = m_runtime.ClassifyMaterialChanges(false);
+    if (plan.tier != EditorMaterialUpdateTier::GpuOnlyFast || plan.needsCpuBake)
+    {
+        return;
+    }
+    m_materialsChanged = false;
+    ApplyMaterialUpdatesWithLightSelectionPreservation(false);
+}
 
+bool EditorApp::ConsumeStructuralSceneDirtyFlags()
+{
+    const bool decorationsDirty = m_decorationsChanged;
     if (m_decorationsChanged)
     {
         m_decorationsChanged = false;
+        const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
+        m_runtime.RebuildDecorationSceneGeometry(m_instance, m_assets, pal, &m_materialsDocument,
+                                                 &m_baseMaterialsDocument);
+        SyncNewDecorationMaterialsToBaseline();
         m_materialsChanged = true;
     }
 
+    bool overlayStaticDirty = false;
     if (m_overlaysChanged)
     {
         m_overlaysChanged = false;
         if (m_overlaysNeedStaticReupload)
         {
             m_overlaysNeedStaticReupload = false;
+            overlayStaticDirty = true;
             m_materialsChanged = true;
         }
     }
 
+    const bool surfacesDirty = m_surfacesChanged;
     if (m_surfacesChanged)
     {
         m_surfacesChanged = false;
         m_runtime.RebuildSurfaceMask();
         m_materialsChanged = true;
     }
+    return decorationsDirty || overlayStaticDirty || surfacesDirty;
+}
 
-    if (!m_materialsChanged)
+void EditorApp::FlushDeferredDestroyMaterialsIfIdle()
+{
+    if (!m_materialsChanged && !m_decorationsChanged && !m_overlaysChanged &&
+        !m_surfacesChanged && !m_runtime.HasDirtyTextures())
+    {
+        FlushDeferredDestroyMaterials();
+    }
+}
+
+void EditorApp::FlushPendingSceneUpdates()
+{
+    if (!m_sceneLoaded)
+    {
+        return;
+    }
+
+    if (ImGui::IsAnyItemActive())
+    {
+        FlushActiveItemMaterialUpdates();
+        return;
+    }
+
+    const bool structuralDirty = ConsumeStructuralSceneDirtyFlags();
+
+    if (!m_materialsChanged && !m_runtime.HasDirtyTextures())
     {
         RefreshGeneratedLightsIfSettingsChanged();
     }
 
-    if (m_materialsChanged || m_runtime.HasForceRasterizedSetChanged())
+    if (m_materialsChanged || m_runtime.HasDirtyTextures() || m_runtime.HasForceRasterizedSetChanged())
     {
         m_materialsChanged = false;
-        if (UploadStaticGeometry())
-        {
-            PrintMessage("materials applied: static scene re-uploaded", this);
-        }
+        ApplyMaterialUpdatesWithLightSelectionPreservation(structuralDirty);
     }
 }
 
@@ -4046,9 +4169,9 @@ void EditorApp::Frame()
 
     m_frameTimeMs = deltaSeconds * 1000.0f;
 
-    FlushDeferredDestroyMaterials();
     ProcessPendingUndoRedo();
     FlushPendingSceneUpdates();
+    FlushDeferredDestroyMaterialsIfIdle();
     UpdatePendingUndoResetOrCommit();
     MaintainFlyLookCapture();
 

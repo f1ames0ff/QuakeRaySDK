@@ -116,6 +116,31 @@ struct EditorResolvedMediumVolume
     QrMediumVolume gpuVolume = {};
 };
 
+enum class EditorMaterialUpdateTier : uint8_t
+{
+    None = 0,
+    GpuOnlyFast,
+    GpuWithSecondary,
+    FullStaticUpload,
+};
+
+struct EditorMaterialUpdatePlan
+{
+    EditorMaterialUpdateTier tier = EditorMaterialUpdateTier::None;
+    bool needsCpuBake = false;
+    bool needsDtalRebuild = false;
+    bool needsMediumVolumes = false;
+    bool needsTexCoordUpdate = false;
+    std::vector<size_t> dirtySurfaces;
+    std::vector<size_t> dirtyTexCoordSurfaces;
+};
+
+struct EditorIncrementalUpdateResult
+{
+    bool didFullStaticUpload = false;
+    bool didDtalRebuild = false;
+};
+
 void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
                                      const EditorMaterialTable &materials,
                                      std::vector<EditorResolvedMediumVolume> &outVolumes);
@@ -201,6 +226,10 @@ public:
                                               const std::string &levelKey);
     void ReapplyGeneratedLights();
 
+    static bool BuildPoolMaterialCreateInfo(const EditorTexture &texture,
+                                            std::vector<uint8_t> &outRme,
+                                            EditorMaterialEmission &outEmission,
+                                            QrMaterialCreateInfo &outInfo);
     static bool CreatePoolMaterial(QrInstance instance, const EditorTexture &texture,
                                    QrMaterial &outMaterial, EditorMaterialEmission &outEmission);
     static QrGeometryPassThroughType PassThroughTypeForSurface(EditorSurfaceKind kind);
@@ -230,6 +259,14 @@ public:
 
     bool UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                               QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
+    void MarkTextureContentReplaced(int32_t textureIndex);
+    bool HasDirtyTextures() const { return !m_dirtyTextureIndices.empty(); }
+    EditorMaterialUpdatePlan ClassifyMaterialChanges(bool decorationsChanged = false) const;
+    bool ApplyIncrementalMaterialUpdates(QrInstance instance, const EditorAssetSource &assets,
+                                         QrMaterial fallbackMaterial,
+                                         std::vector<QrMaterial> &outDeferredDestroy,
+                                         EditorIncrementalUpdateResult &outResult,
+                                         const EditorRuntimeLogFn &log = {});
     bool HasForceRasterizedSurfaces() const;
     bool HasForceRasterizedSetChanged() const;
     void UploadForceRasterizedSurfaces(QrInstance instance) const;
@@ -601,6 +638,73 @@ private:
     void InvalidatePreparedEmissiveCache();
     void ClearPreparedEmissiveCache();
 
+    struct UploadedSurfaceState
+    {
+        bool uploaded = false;
+        bool hasCutoutBacking = false;
+        bool isLiquidWaveSubdivided = false;
+        bool hasMaterialGroups = false;
+        bool isChunkSplit = false;
+        bool skipProxy = false;
+        QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        QrMaterial boundMaterial = QR_NO_MATERIAL;
+        EditorMaterialParams rawParams;
+        EditorMaterialParams effectiveParams;
+        bool emitRayOnly = false;
+        bool suppressBaseEmission = false;
+        bool hasActiveBake = false;
+        std::vector<uint64_t> uploadedUniqueIds;
+    };
+
+    struct SurfaceUploadStateRecord;
+    struct SurfacePlanDeltaInput;
+    struct IncrementalUpdateBatchContext;
+
+    void RecordSkippedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                   const SurfaceUploadStateRecord &rec);
+    void RecordUploadedSurfaceState(size_t surfaceIndex, int32_t slot,
+                                    const EditorSurface &surface,
+                                    SurfaceUploadStateRecord rec);
+    bool ShouldEscalateSplitSurfaceUv(size_t surfaceIndex, const EditorSurface &surface,
+                                      const EditorMaterialParams &params,
+                                      const UploadedSurfaceState &prev) const;
+    static bool HasSurfaceMaterialChanged(const UploadedSurfaceState &prev,
+                                          const EditorMaterialParams &params,
+                                          const EditorMaterialParams &nextEffective,
+                                          const EditorSurfaceEmissionUploadMode &nextMode,
+                                          bool dirtyTex);
+    bool ClassifySingleSurfaceMaterialChange(size_t surfaceIndex,
+                                             EditorMaterialUpdatePlan &plan) const;
+    void RecordSurfacePlanDelta(size_t surfaceIndex, const EditorSurface &surface,
+                                const SurfacePlanDeltaInput &delta,
+                                EditorMaterialUpdatePlan &plan) const;
+    void CountActiveBakeMaterialRefs(const std::vector<size_t> &dirtySurfaces,
+                                     std::unordered_map<QrMaterial, uint32_t> &totalRefs,
+                                     std::unordered_map<QrMaterial, uint32_t> &dirtyRefs) const;
+    QrMaterial ResolveSurfacePoolFallback(QrInstance instance, const EditorAssetSource &assets,
+                                          const EditorSurface &surface,
+                                          const EditorMaterialParams &effectiveParams,
+                                          const std::string &effectiveName,
+                                          QrMaterial fallbackMaterial);
+    void BuildSingleIncrementalSurfaceUpdate(IncrementalUpdateBatchContext &ctx, size_t surfIdx);
+
+    bool SurfaceUsesDirtyTexture(const EditorSurface &surface,
+                                 const EditorMaterialParams &params) const;
+    void BuildSurfaceGeometryProps(const EditorSurface &surface,
+                                   const EditorMaterialParams &effectiveParams,
+                                   const EditorSurfaceEmissionUploadMode &emissionMode,
+                                   QrMaterial material,
+                                   QrGeometryUploadInfo &ioUpload) const;
+    bool ApplyDirtyTextureRebakes(QrInstance instance, const EditorAssetSource &assets,
+                                  std::vector<QrMaterial> &outDeferredDestroy);
+    bool BuildIncrementalSurfaceUpdates(QrInstance instance, const EditorAssetSource &assets,
+                                        const EditorMaterialUpdatePlan &plan,
+                                        QrMaterial fallbackMaterial,
+                                        std::vector<QrGeometryMaterialUpdateInfo> &outUpdates,
+                                        std::vector<UploadedSurfaceState> &outNextStates);
+    bool ApplyDirtyTexCoordUpdates(QrInstance instance, const EditorMaterialUpdatePlan &plan);
+    void SweepUnusedMaterialBakesDeferred(std::vector<QrMaterial> &outDeferredDestroy);
+
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
@@ -627,6 +731,11 @@ private:
     std::vector<std::vector<uint8_t>> m_faceDlightMask;
     std::vector<std::vector<float>> m_faceDlightRadius;
     std::vector<std::vector<int32_t>> m_faceGroupIndex;
+    std::vector<UploadedSurfaceState> m_uploadedSurfaces;
+    std::unordered_set<int32_t> m_dirtyTextureIndices;
+    bool m_staticGeometryUploaded = false;
+    float m_uploadedTruelight = 0.0f;
+    bool m_uploadedEmissiveNee = false;
     size_t m_baseSurfaceCount = 0;
     size_t m_baseOverlaySurfaceCount = 0;
     size_t m_baseAliasInstanceCount = 0;

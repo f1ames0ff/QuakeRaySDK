@@ -91,6 +91,7 @@ public:
     void RecordBoundsScan(uint64_t durationNs, uint32_t vertexCount);
     bool UpdateTransform(const QrUpdateTransformInfo &updateInfo);
     bool UpdateTexCoords(const QrUpdateTexCoordsInfo &texCoordsInfo);
+    bool UpdateMaterial(const QrGeometryMaterialUpdateInfo &updateInfo);
 
     void UploadLight(uint32_t frameIndex, const QrSphericalLightUploadInfo &lightInfo);
     void UploadLight(uint32_t frameIndex, const QrPolygonalLightUploadInfo &lightInfo);
@@ -141,6 +142,7 @@ private:
 
     FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;
+    rgl::unordered_map<uint64_t, std::vector<uint32_t>> staticUniqueIDToExtraSimpleIndices;
     std::vector<QueuedStaticLiquidUpload> pendingStaticLiquids;
     std::vector<uint32_t> pendingStaticLiquidFrameIndices;
     std::vector<uint8_t> pendingStaticLiquidPreSmoothed;

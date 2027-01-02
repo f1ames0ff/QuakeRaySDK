@@ -222,6 +222,7 @@ private:
     bool LoadScene();
     bool UploadScene();
     bool UploadStaticGeometry();
+    bool ApplyMaterialUpdatesWithLightSelectionPreservation(bool forceFullStaticUpload = false);
     bool UploadWorldClusters();
     QrMaterial SurfaceMaterial(const EditorSurface &surface) const;
     // The image a material's texture_base names, or -1 when the value is empty or names a
@@ -320,6 +321,11 @@ private:
     bool IsPreviewPresetFromBaseMod(int32_t skinIndex) const;
     std::string FormatMaterialListLabel(const std::string &name) const;
     void TouchMaterial(const std::string &name);
+    void UpdateExistingGeneratedTexture(int32_t existing, const std::string &key, uint32_t width,
+                                        uint32_t height, const std::vector<uint8_t> &rgba);
+    void FlushActiveItemMaterialUpdates();
+    bool ConsumeStructuralSceneDirtyFlags();
+    void FlushDeferredDestroyMaterialsIfIdle();
     void SyncNewDecorationMaterialsToBaseline();
     void MarkDecorationsEdited(bool rebuildNow = false);
     bool SaveMaterialsSession();

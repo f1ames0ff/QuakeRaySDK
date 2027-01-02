@@ -180,9 +180,12 @@ void qray::GeomInfoManager::ResetWithStatic()
 
     geomType.clear();
     simpleToLocalIndex.clear();
+    staticGeomShadow.clear();
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
+        staticDirtyIndices[i].clear();
+        staticDirtyMarked[i].clear();
         dynamicFrameKeys[i].ResetForNextGeneration();
         ResetOnlyDynamic(i);
     }
@@ -236,6 +239,7 @@ void qray::GeomInfoManager::PrepareForFrame(uint32_t frameIndex)
 
     dynamicFrameKeys[frameIndex].ResetForNextGeneration();
     ResetOnlyDynamic(frameIndex);
+    FlushStaticStagingForFrameLocked(frameIndex);
 
     instancedFrameKeys[frameIndex].ResetForNextGeneration();
     instancedGeomCount[frameIndex] = 0;
@@ -252,6 +256,12 @@ void qray::GeomInfoManager::PrepareForFrame(uint32_t frameIndex)
 
         memcpy(dst->prevModel, info.model, sizeof(float) * 16);
         MarkMovableHasPrevInfo(*dst);
+
+        if (info.simpleIndex < staticGeomShadow.size())
+        {
+            memcpy(staticGeomShadow[info.simpleIndex].prevModel, info.model, sizeof(float) * 16);
+            MarkMovableHasPrevInfo(staticGeomShadow[info.simpleIndex]);
+        }
     }
 }
 
@@ -304,9 +314,12 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
         memcpy(dst, &src, sizeof(ShGeometryInstance));
 
         MarkGeomInfoIndexToCopy(i, localGeomIndex, flagsId);
+        staticDirtyMarked[i].push_back(0u);
     }
 
-    WriteInfoForNextUsage(flags, geomUniqueID, globalGeomIndex, src, frameIndex);
+    staticGeomShadow.push_back(src);
+
+    WriteInfoForNextUsage(flags, geomUniqueID, globalGeomIndex, simpleIndex, src);
 
     return simpleIndex;
 }
@@ -480,9 +493,8 @@ void qray::GeomInfoManager::MarkMovableHasPrevInfo(ShGeometryInstance &dst)
 
 void qray::GeomInfoManager::WriteInfoForNextUsage(
     VertexCollectorFilterTypeFlags flags, uint64_t geomUniqueID,
-    uint32_t currentGlobalGeomIndex, const ShGeometryInstance &src, int32_t frameIndex)
+    uint32_t currentGlobalGeomIndex, uint32_t simpleIndex, const ShGeometryInstance &src)
 {
-    (void)frameIndex;
     assert(!(flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
 
     if (!(flags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE))
@@ -497,10 +509,63 @@ void qray::GeomInfoManager::WriteInfoForNextUsage(
     frameInfo.vertexCount = src.vertexCount;
     frameInfo.indexCount = src.indexCount;
     frameInfo.prevGlobalGeomIndex = currentGlobalGeomIndex;
+    frameInfo.simpleIndex = simpleIndex;
 
     const auto inserted = movableIDToGeomFrameInfo.insert_or_assign(geomUniqueID, frameInfo);
     assert(inserted.second);
     (void)inserted;
+}
+
+void qray::GeomInfoManager::MarkStaticShadowDirtyLocked(uint32_t simpleIndex)
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        if (simpleIndex >= staticDirtyMarked[i].size())
+        {
+            staticDirtyMarked[i].resize(staticGeomShadow.size(), 0u);
+        }
+        if (staticDirtyMarked[i][simpleIndex] == 0u)
+        {
+            staticDirtyMarked[i][simpleIndex] = 1u;
+            staticDirtyIndices[i].push_back(simpleIndex);
+        }
+    }
+    staticContentRevision.fetch_add(1u, std::memory_order_release);
+}
+
+void qray::GeomInfoManager::FlushStaticStagingForFrameLocked(uint32_t frameIndex)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    auto &dirty = staticDirtyIndices[frameIndex];
+    if (dirty.empty())
+    {
+        return;
+    }
+
+    auto &marked = staticDirtyMarked[frameIndex];
+    for (uint32_t simpleIndex : dirty)
+    {
+        if (simpleIndex < staticGeomShadow.size() && simpleIndex < geomType.size() &&
+            !(geomType[simpleIndex] & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC))
+        {
+            const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(geomType[simpleIndex]);
+            const uint32_t globalIndex = ConvertSimpleIndexToGlobal(simpleIndex);
+            ShGeometryInstance *dst = GetGeomInfoAddressByGlobalIndex(frameIndex, globalIndex);
+            memcpy(dst, &staticGeomShadow[simpleIndex], sizeof(ShGeometryInstance));
+            MarkGeomInfoIndexToCopy(frameIndex, simpleToLocalIndex[simpleIndex], flagsId);
+        }
+        if (simpleIndex < marked.size())
+        {
+            marked[simpleIndex] = 0u;
+        }
+    }
+    dirty.clear();
+}
+
+void qray::GeomInfoManager::FlushStaticStagingForFrame(uint32_t frameIndex)
+{
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+    FlushStaticStagingForFrameLocked(frameIndex);
 }
 
 void qray::GeomInfoManager::WriteStaticGeomInfoMaterials(
@@ -509,23 +574,87 @@ void qray::GeomInfoManager::WriteStaticGeomInfoMaterials(
     std::lock_guard<std::mutex> lock(staticMaterialMutex);
 
     assert(simpleIndex < staticGeomCount);
+    if (simpleIndex >= staticGeomShadow.size() || simpleIndex >= geomType.size())
+    {
+        assert(0);
+        return;
+    }
     assert(!(geomType[simpleIndex] & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
 
-    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(geomType[simpleIndex]);
-    const uint32_t globalIndex = ConvertSimpleIndexToGlobal(simpleIndex);
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    ShGeometryInstance &dst = staticGeomShadow[simpleIndex];
+    if (layer == 0u)
     {
-        ShGeometryInstance *dst = GetGeomInfoAddressByGlobalIndex(i, globalIndex);
-
-        uint32_t *pMatArr = &dst->materials0A;
-
-        memcpy(&pMatArr[layer * TEXTURES_PER_MATERIAL_COUNT], src.indices, TEXTURES_PER_MATERIAL_COUNT * sizeof(uint32_t));
-
-        MarkGeomInfoIndexToCopy(i, simpleToLocalIndex[simpleIndex], flagsId);
+        dst.materials0A = src.indices[0];
+        dst.materials0B = src.indices[1];
+        dst.materials0C = src.indices[2];
+    }
+    else if (layer == 1u)
+    {
+        dst.materials1A = src.indices[0];
+        dst.materials1B = src.indices[1];
+    }
+    else if (layer == 2u)
+    {
+        dst.materials2A = src.indices[0];
+        dst.materials2B = src.indices[1];
+    }
+    else
+    {
+        assert(0);
+        return;
     }
 
-    staticContentRevision.fetch_add(1u, std::memory_order_release);
+    MarkStaticShadowDirtyLocked(simpleIndex);
+}
+
+void qray::GeomInfoManager::UpdateStaticGeomMaterial(
+    uint32_t simpleIndex, const StaticGeomMaterialPatch &patch)
+{
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+
+    if (simpleIndex >= staticGeomShadow.size() || simpleIndex >= geomType.size())
+    {
+        assert(0);
+        return;
+    }
+    assert(!(geomType[simpleIndex] & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
+
+    ShGeometryInstance &dst = staticGeomShadow[simpleIndex];
+    if (patch.updateMaterials)
+    {
+        dst.materials0A = patch.materialIndices[0][0];
+        dst.materials0B = patch.materialIndices[0][1];
+        dst.materials0C = patch.materialIndices[0][2];
+        dst.materials1A = patch.materialIndices[1][0];
+        dst.materials1B = patch.materialIndices[1][1];
+        dst.materials2A = patch.materialIndices[2][0];
+        dst.materials2B = patch.materialIndices[2][1];
+    }
+    if (patch.updateColors)
+    {
+        memcpy(dst.materialColors, patch.materialColors, sizeof(dst.materialColors));
+    }
+    if (patch.updatePbrScalars)
+    {
+        dst.defaultRoughness = patch.defaultRoughness;
+        dst.defaultMetallicity = patch.defaultMetallicity;
+        dst.defaultEmission = patch.defaultEmission;
+    }
+    if (patch.updateFlags)
+    {
+        constexpr uint32_t kStructuralFlagsMask =
+            GEOM_INST_FLAG_GENERATE_NORMALS |
+            GEOM_INST_FLAG_INVERTED_NORMALS |
+            GEOM_INST_FLAG_PORTAL |
+            GEOM_INST_FLAG_IS_MOVABLE;
+        dst.flags = (dst.flags & kStructuralFlagsMask) | (patch.materialFlags & ~kStructuralFlagsMask);
+    }
+    if (patch.updateSubsurfaceOrWater)
+    {
+        dst.subsurfacePacked = patch.subsurfacePacked;
+    }
+
+    MarkStaticShadowDirtyLocked(simpleIndex);
 }
 
 void qray::GeomInfoManager::WriteStaticGeomInfoTransform(
@@ -533,7 +662,7 @@ void qray::GeomInfoManager::WriteStaticGeomInfoTransform(
 {
     std::lock_guard<std::mutex> lock(staticMaterialMutex);
 
-    if (simpleIndex >= geomType.size())
+    if (simpleIndex >= staticGeomShadow.size() || simpleIndex >= geomType.size())
     {
         assert(0);
         return;
@@ -542,8 +671,6 @@ void qray::GeomInfoManager::WriteStaticGeomInfoTransform(
     assert(geomType.size() == simpleToLocalIndex.size());
 
     const auto flags = geomType[simpleIndex];
-    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(flags);
-
     if (!(flags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE))
     {
         assert(0);
@@ -562,21 +689,12 @@ void qray::GeomInfoManager::WriteStaticGeomInfoTransform(
     }
 
     float *prevModelMatrix = prev->second.model;
+    ShGeometryInstance &dst = staticGeomShadow[simpleIndex];
 
-    const uint32_t localGeomIndex = simpleToLocalIndex[simpleIndex];
-    const uint32_t globalIndex = GetGlobalGeomIndex(localGeomIndex, flags);
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        ShGeometryInstance *dst = GetGeomInfoAddressByGlobalIndex(i, globalIndex);
-
-        memcpy(dst->model, modelMatrix, 16 * sizeof(float));
-        memcpy(dst->prevModel, prevModelMatrix, 16 * sizeof(float));
-
-        MarkMovableHasPrevInfo(*dst);
-
-        MarkGeomInfoIndexToCopy(i, localGeomIndex, flagsId);
-    }
+    memcpy(dst.model, modelMatrix, 16 * sizeof(float));
+    memcpy(dst.prevModel, prevModelMatrix, 16 * sizeof(float));
+    MarkMovableHasPrevInfo(dst);
+    MarkStaticShadowDirtyLocked(simpleIndex);
 
     memcpy(prevModelMatrix, modelMatrix, 16 * sizeof(float));
 }
@@ -735,7 +853,9 @@ void qray::GeomInfoManager::GetMatchPrevCopyBounds(uint32_t &outMaxStatic, uint3
 
 uint32_t qray::GeomInfoManager::GetStaticGeomBaseVertexIndex(uint32_t simpleIndex)
 {
-    return GetGeomInfoAddressByGlobalIndex(0, ConvertSimpleIndexToGlobal(simpleIndex))->baseVertexIndex;
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+    assert(simpleIndex < staticGeomShadow.size());
+    return staticGeomShadow[simpleIndex].baseVertexIndex;
 }
 
 void qray::GeomInfoManager::GetStaticGeomVertexInfo(uint32_t simpleIndex,
@@ -743,7 +863,9 @@ void qray::GeomInfoManager::GetStaticGeomVertexInfo(uint32_t simpleIndex,
                                                      uint32_t *outVertexCount,
                                                      uint32_t *outFlags)
 {
-    const ShGeometryInstance *geom = GetGeomInfoAddressByGlobalIndex(0, ConvertSimpleIndexToGlobal(simpleIndex));
+    std::lock_guard<std::mutex> lock(staticMaterialMutex);
+    assert(simpleIndex < staticGeomShadow.size());
+    const ShGeometryInstance *geom = &staticGeomShadow[simpleIndex];
 
     if (outBaseVertex != nullptr)
     {

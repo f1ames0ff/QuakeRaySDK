@@ -5429,6 +5429,36 @@ void VulkanDevice::UpdateGeometryTexCoords(const QrUpdateTexCoordsInfo *updateIn
     scene->UpdateTexCoords(*updateInfo);
 }
 
+void VulkanDevice::UpdateGeometryMaterial(const QrGeometryMaterialUpdateInfo *pUpdateInfo)
+{
+    std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
+    if (pUpdateInfo == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    scene->UpdateMaterial(*pUpdateInfo);
+}
+
+void VulkanDevice::UpdateGeometryMaterials(uint32_t count, const QrGeometryMaterialUpdateInfo *pUpdateInfos)
+{
+    if (count == 0u)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
+    if (pUpdateInfos == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        scene->UpdateMaterial(pUpdateInfos[i]);
+    }
+}
+
 static void ReverseRasterizedWinding(const QrRasterizedGeometryUploadInfo &uploadInfo,
                                      std::vector<QrVertex> &convertedVertices,
                                      std::vector<uint32_t> &convertedIndices,
@@ -6895,6 +6925,21 @@ void VulkanDevice::UpdateMaterial(const QrMaterialUpdateInfo *updateInfo)
     // exactly like CreateMaterial does.
     bool wasUpdated = textureManager->UpdateMaterial(
         currentFrameState.GetCmdBufferForMaterials(cmdManager), currentFrameState.GetFrameIndex(), *updateInfo);
+}
+
+void VulkanDevice::ReplaceMaterialContents(QrMaterial targetMaterial, const QrMaterialCreateInfo *pCreateInfo)
+{
+    std::lock_guard<std::mutex> materialLock(materialUploadMutex);
+    if (pCreateInfo == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    textureManager->ReplaceMaterialContents(
+        currentFrameState.GetCmdBufferForMaterials(cmdManager),
+        currentFrameState.GetFrameIndex(),
+        targetMaterial,
+        *pCreateInfo);
 }
 
 bool VulkanDevice::CanUpdateMaterialContents(QrMaterial material, QrExtent2D size) const

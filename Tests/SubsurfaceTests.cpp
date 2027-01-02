@@ -533,6 +533,13 @@ QrResult QRCONV qrDestroyMaterial(QrInstance, QrMaterial)
     return QR_SUCCESS;
 }
 
+QrResult QRCONV qrReplaceMaterialContents(QrInstance inst, QrMaterial,
+                                          const QrMaterialCreateInfo *pCreateInfo)
+{
+    QrMaterial dummy = QR_NO_MATERIAL;
+    return qrCreateMaterial(inst, pCreateInfo, &dummy);
+}
+
 } // extern "C"
 
 int main()

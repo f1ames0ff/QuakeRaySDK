@@ -4012,6 +4012,7 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
         copies.uploadedStaticFilterMask = 0;
     }
 
+    geomInfoMgr.FlushStaticStagingForFrame(frameIndex);
     SyncStaticGeomInstanceCache(frameIndex, geomInfoMgr, copies);
 
     const ShGeometryInstance *stagingRecords = geomInfoMgr.GetStagingData(frameIndex);

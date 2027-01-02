@@ -515,6 +515,16 @@ void ASManager::UpdateStaticTexCoords(uint32_t simpleIndex, const QrUpdateTexCoo
     collectorStatic->UpdateTexCoords(simpleIndex, texCoordsInfo, true);
 }
 
+bool ASManager::UpdateStaticMaterial(uint32_t simpleIndex, const QrGeometryMaterialUpdateInfo &updateInfo)
+{
+    std::array<MaterialTextures, 3> resolved = {};
+    if ((updateInfo.updateMask & QR_GEOMETRY_MATERIAL_UPDATE_MATERIALS_BIT) != 0u)
+    {
+        resolved = ResolveLayerMaterials(updateInfo.geomMaterial);
+    }
+    return collectorStatic->UpdateStaticMaterial(simpleIndex, updateInfo, resolved);
+}
+
 bool ASManager::GetTLASInstanceForFilter(VertexCollectorFilterTypeFlags filter, uint32_t rayCullMaskWorld, bool allowGeometryWithSkyFlag, VkAccelerationStructureInstanceKHR &instance)
 {
     typedef VertexCollectorFilterTypeFlagBits FT;

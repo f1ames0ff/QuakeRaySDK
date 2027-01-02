@@ -553,10 +553,25 @@ public:
     // was invalidated so the caller knows whether static scene geometry needs a re-upload.
     bool InvalidateTexture(QrInstance instance, int32_t textureIndex);
 
+    // Removes entries referencing `textureIndex` without immediately calling qrDestroyMaterial,
+    // appending their handles to `outDeferredDestroy` for post-frame destruction.
+    bool InvalidateTextureDeferred(int32_t textureIndex, std::vector<QrMaterial> &outDeferredDestroy);
+
+    // Returns true if any cached bake entry reads from `textureIndex`.
+    bool ReferencesTexture(int32_t textureIndex) const;
+
+    // Re-rasterizes cached bakes referencing `textureIndex` in-place via qrReplaceMaterialContents,
+    // preserving QrMaterial handles across resolution/channel changes.
+    bool RebakeForTexture(QrInstance instance, int32_t textureIndex, const EditorScene &scene,
+                          const std::function<int32_t(const std::string &)> &resolveTexture,
+                          std::vector<QrMaterial> *deferredDestroy = nullptr);
+
     // Call before re-uploading the scene: Get marks what the pass keeps, EndPass releases the
     // bakes no geometry uses any more, which is how a slider drag does not pile up materials.
     void BeginPass() { for (Entry &entry : m_entries) { entry.used = false; } }
+    void MarkUsed(QrMaterial material);
     void EndPass(QrInstance instance);
+    void EndPassDeferred(std::vector<QrMaterial> &outDeferredDestroy);
 
     // The bakes that are alive, which is what a scripted session reads to tell an upload that
     // used them from one that fell back to the pool.
@@ -569,6 +584,16 @@ public:
                    const EditorScene &scene, const std::vector<QrMaterial> &pool,
                    const std::function<int32_t(const std::string &)> &resolveTexture,
                    bool forceEnvBase = false);
+
+    // Like Get, but if no exact cache hit exists and `reusableHandle` identifies an existing bake
+    // owned exclusively by the caller, updates that QrMaterial in-place via qrReplaceMaterialContents.
+    QrMaterial GetOrReplace(QrInstance instance, const std::string &name,
+                            const EditorMaterialParams &params, const EditorScene &scene,
+                            const std::function<int32_t(const std::string &)> &resolveTexture,
+                            QrMaterial reusableHandle, bool forceEnvBase = false);
+
+    // Returns true if `material` is a live cached bake managed by this object.
+    bool Contains(QrMaterial material) const;
 
     // The emission the bake behind this handle carries, or an invalid record when the handle is
     // no bake of this pass. A textured area light reads the mask off the material it is handed,
@@ -594,6 +619,7 @@ private:
         EditorAlphaMatteMode alphaMatteMode = EditorAlphaMatteMode::None;
         float alphaMatteThreshold = kEditorDefaultAlphaMatteThreshold;
         float alphaMatteSoftness = kEditorDefaultAlphaMatteSoftness;
+        float baseFactor = 1.0f;
         float roughness = 0.0f;
         float metallic = 0.0f;
         float emission = 0.0f;
@@ -623,8 +649,14 @@ private:
         Key key;
         QrMaterial material = QR_NO_MATERIAL;
         EditorMaterialEmission emission;
+        std::string materialName;
+        EditorMaterialParams params;
+        bool forceEnvBase = false;
         bool used = false;
     };
+
+    static bool KeyReferencesTexture(const Key &k, int32_t textureIndex);
+    static void ApplyParamsToBakeKey(const EditorMaterialParams &params, Key &nextKey);
 
     std::vector<Entry> m_entries;
 };

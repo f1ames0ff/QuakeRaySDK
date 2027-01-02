@@ -353,6 +353,16 @@ QrResult qrUpdateGeometryTexCoords(QrInstance qrInstance, const QrUpdateTexCoord
     return Call(qrInstance, &VulkanDevice::UpdateGeometryTexCoords, pUpdateInfo);
 }
 
+QrResult qrUpdateGeometryMaterial(QrInstance qrInstance, const QrGeometryMaterialUpdateInfo *pUpdateInfo)
+{
+    return Call(qrInstance, &VulkanDevice::UpdateGeometryMaterial, pUpdateInfo);
+}
+
+QrResult qrUpdateGeometryMaterials(QrInstance qrInstance, uint32_t count, const QrGeometryMaterialUpdateInfo *pUpdateInfos)
+{
+    return Call(qrInstance, &VulkanDevice::UpdateGeometryMaterials, count, pUpdateInfos);
+}
+
 QrResult qrUploadRasterizedGeometry(QrInstance qrInstance, const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                     const float *pViewProjection, const QrViewport *pViewport)
 {
@@ -563,6 +573,11 @@ QrResult qrChangeAnimatedMaterialFrame(QrInstance qrInstance, QrMaterial animate
 QrResult qrUpdateMaterialContents(QrInstance qrInstance, const QrMaterialUpdateInfo *pUpdateInfo)
 {
     return Call(qrInstance, &VulkanDevice::UpdateMaterial, pUpdateInfo);
+}
+
+QrResult qrReplaceMaterialContents(QrInstance qrInstance, QrMaterial targetMaterial, const QrMaterialCreateInfo *pCreateInfo)
+{
+    return Call(qrInstance, &VulkanDevice::ReplaceMaterialContents, targetMaterial, pCreateInfo);
 }
 
 QrResult qrCanUpdateMaterialContents(QrInstance qrInstance, QrMaterial material, QrExtent2D size)

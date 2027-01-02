@@ -72,6 +72,7 @@ public:
     uint32_t CreateAnimatedMaterial(VkCommandBuffer cmd, uint32_t frameIndex, const QrAnimatedMaterialCreateInfo &createInfo);
     bool ChangeAnimatedMaterialFrame(uint32_t animMaterial, uint32_t materialFrame);
     bool UpdateMaterial(VkCommandBuffer cmd, uint32_t frameIndex, const QrMaterialUpdateInfo &updateInfo);
+    void ReplaceMaterialContents(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t materialIndex, const QrMaterialCreateInfo &createInfo);
     bool CanUpdateMaterialContents(uint32_t materialIndex, QrExtent2D size) const;
     void DestroyMaterial(uint32_t currentFrameIndex, uint32_t materialIndex);
 
@@ -113,17 +114,32 @@ private:
         uint32_t   mipLevels = 1;
     };
 
+    enum class PendingTexturePhase : uint8_t
+    {
+        WaitUnbind,
+        WaitDestroy,
+    };
+
     struct PendingTextureDestroy
     {
         uint32_t slot = UINT32_MAX;
         Texture texture = {};
-        uint32_t framesRemaining = MAX_FRAMES_IN_FLIGHT;
+        uint32_t framesRemaining = MAX_FRAMES_IN_FLIGHT + 1u;
+        PendingTexturePhase phase = PendingTexturePhase::WaitUnbind;
     };
 
     uint32_t InsertTexture(uint32_t frameIndex, VkImage image, VkImageView view,
                            SamplerManager::Handle samplerHandle, const TextureImageSpec &spec,
                            std::optional<QrTextureSwizzling> swizzling = std::nullopt);
+    void UploadMaterialTexturesFromOverrides(VkCommandBuffer cmd, uint32_t frameIndex,
+                                             const QrMaterialCreateInfo &createInfo,
+                                             TextureOverrides &ovrd,
+                                             MaterialTextures &outTextures,
+                                             bool &outIsUpdateable);
+    void RegisterMaterialObserverPaths(uint32_t materialIndex, TextureOverrides &ovrd);
+    void NotifyMaterialSubscribers(uint32_t materialIndex, const MaterialTextures &newTextures);
     void DestroyTexture(const Texture &texture);
+    void UnbindPendingTexture(const PendingTextureDestroy &entry);
     void RetirePendingTexture(const PendingTextureDestroy &entry);
 
     void MarkDescDirty(uint32_t textureIndex);

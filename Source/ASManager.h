@@ -170,6 +170,8 @@ public:
 
     void UpdateStaticTexCoords(uint32_t simpleIndex, const QrUpdateTexCoordsInfo &texCoordsInfo);
 
+    bool UpdateStaticMaterial(uint32_t simpleIndex, const QrGeometryMaterialUpdateInfo &updateInfo);
+
 
     std::pair<TLASPrepareResult, ShVertPreprocessing> PrepareForBuildingTLAS(
         uint32_t frameIndex,

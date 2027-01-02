@@ -134,6 +134,8 @@ public:
     void UploadGeometry(const QrGeometryUploadInfo *pUploadInfo);
     void UpdateGeometryTransform(const QrUpdateTransformInfo *pUpdateInfo);
     void UpdateGeometryTexCoords(const QrUpdateTexCoordsInfo *pUpdateInfo);
+    void UpdateGeometryMaterial(const QrGeometryMaterialUpdateInfo *pUpdateInfo);
+    void UpdateGeometryMaterials(uint32_t count, const QrGeometryMaterialUpdateInfo *pUpdateInfos);
 
     void UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                   const float *pViewProjection, const QrViewport *pViewport);
@@ -192,6 +194,7 @@ public:
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void ChangeAnimatedMaterialFrame(QrMaterial animatedMaterial, uint32_t frameIndex);
     void UpdateMaterial(const QrMaterialUpdateInfo *pUpdateInfo);
+    void ReplaceMaterialContents(QrMaterial targetMaterial, const QrMaterialCreateInfo *pCreateInfo);
     bool CanUpdateMaterialContents(QrMaterial material, QrExtent2D size) const;
     void DestroyMaterial(QrMaterial material);
 

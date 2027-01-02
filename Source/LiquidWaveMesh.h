@@ -36,6 +36,7 @@ constexpr float LIQUID_WAVE_WELD_QUANT_METERS = 0.002f;
 
 struct QueuedStaticLiquidUpload
 {
+    uint64_t sourceUniqueID = 0;
     QrGeometryUploadInfo info = {};
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;

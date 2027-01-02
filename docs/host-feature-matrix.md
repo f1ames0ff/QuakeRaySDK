@@ -4,7 +4,7 @@
 
 Use this file in two ways:
 1. **Quick Feature -> SDK Header Lookup** (Section 1).
-2. **Master Host Audit Scorecard** (Section 2) when auditing or signing off a host engine port across all 12 SDK areas (`122` total check IDs).
+2. **Master Host Audit Scorecard** (Section 2) when auditing or signing off a host engine port across all 12 SDK areas (`126` total check IDs).
 
 ---
 
@@ -14,7 +14,7 @@ Use this file in two ways:
 |---|---|---|---|---|
 | 1 | [features/build-packaging-and-assets.md](features/build-packaging-and-assets.md) | `BLD-01`..`BLD-08` | `CMakeLists.txt`, `editor/CMakeLists.txt`, `cmake/nvrhi-max-binding-layouts.patch` | `QR_BUILD_AUDIO`, `QR_BUILD_DISMEMBER`, `QR_BUILD_PHYSICS`, `QR_BUILD_EDITOR`, `QR_STATIC`, `QR_USE_SURFACE_WIN32` / `QR_USE_SURFACE_XLIB`, runtime `.spv`/BlueNoise/WaterNormal/font/HRTF/FFX/`quakeray_ai_worker` staging |
 | 2 | [features/core-rendering-and-world.md](features/core-rendering-and-world.md) | `CORE-01`..`CORE-12` | `Include/qray/qray.h`, `Include/qray/host_contract.h`, `Include/qray/gpu_context.h` | `qrCreateInstance`, `qray::qrCreateInstanceWithGpuRequirements`, `qray::qrGetGpuContext`, `qray::qrSetGpuFrameHooks`, `qrSetSpatialConvention`, `qrStartFrame`, `qrIsSuspended`, `qrBeginStaticGeometries`, `qrUploadGeometry`, `qrSubmitStaticGeometries`, `qrUpdateGeometryTransform`, `qrUpdateGeometryTexCoords`, `qrUploadRasterizedGeometry`, `qrUploadPortal`, `qrUploadLanePush`/`qrUploadLanePop`, `qrDrawFrame`, `qrDestroyInstance` |
-| 3 | [features/materials-and-optics.md](features/materials-and-optics.md) | `MAT-01`..`MAT-10` | `Include/qray/qray.h`, `editor/EditorMaterial.h`, `editor/EditorOverlayPipeline.h` | `qrCreateMaterial`, `qrCreateAnimatedMaterial`, `qrChangeAnimatedMaterialFrame`, `qrCanUpdateMaterialContents`, `qrUpdateMaterialContents`, `qrDestroyMaterial`, `QrWaterMaterialParams`, `QrDrawFrameReflectRefractParams`, `QrDrawFrameTexturesParams`, `EditorOverlayBlendMode` |
+| 3 | [features/materials-and-optics.md](features/materials-and-optics.md) | `MAT-01`..`MAT-11` | `Include/qray/qray.h`, `editor/EditorMaterial.h`, `editor/EditorOverlayPipeline.h` | `qrCreateMaterial`, `qrCreateAnimatedMaterial`, `qrChangeAnimatedMaterialFrame`, `qrCanUpdateMaterialContents`, `qrUpdateMaterialContents`, `qrReplaceMaterialContents`, `qrUpdateGeometryMaterial`, `qrUpdateGeometryMaterials`, `qrDestroyMaterial`, `QrGeometryMaterialUpdateInfo`, `QrWaterMaterialParams`, `QrDrawFrameReflectRefractParams`, `QrDrawFrameTexturesParams`, `EditorOverlayBlendMode` |
 | 4 | [features/lighting-and-gi.md](features/lighting-and-gi.md) | `LGT-01`..`LGT-14` | `Include/qray/qray.h`, `editor/EditorDtalPipeline.h` | `QrDrawFrameIlluminationParams`, `qrUploadDirectionalLight`, `qrUploadSphericalLight`, `qrUploadSpotLight`, `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight`, `qrUploadTexturedAreaLights`, `qrUploadDtalGroups`, `qrSetLightGridReachOverrides`, `qrGenerateLocalLightVolumes`, `qrUploadClusterSkyVisibility`, `qrBeginDeferredLightUploads`/`qrEndDeferredLightUploads`/`qrFlushDeferredLightUploads` |
 | 5 | [features/sky-fog-and-atmosphere.md](features/sky-fog-and-atmosphere.md) | `SKY-01`..`SKY-08` | `Include/qray/qray.h` | `QR_GEOMETRY_VISIBILITY_TYPE_SKY`, `QrDrawFrameSkyParams`, `QrSkyPlanet`, `qrCreateCubemap`, `qrDestroyCubemap`, `QrDrawFrameLevelFogParams`, `qrSetFogVolumes`, `QrDrawFrameVolumetricParams` |
 | 6 | [features/particles-fx-and-decals.md](features/particles-fx-and-decals.md) | `FX-01`..`FX-10` | `Include/qray/qray.h`, `Include/qray/level_effects.h`, `Include/qray/sprite_effects.h` | `qrUploadDecal`, `qrUploadParticles`, `qrSetParticleProxyGate`, `qrSetSmokeRenderMode`, `qrSetSmokeWindDirection`, `qrSpawnParticleBurst`, `qrUploadParticleEmitters`, `qrResetGpuParticles`, `qrCreateVectorField`, `qrSetVectorFieldVolumes`, `qrSetMediumVolumes`, `qray::fx::ParseLevelEffectsYaml`, `qray::fx::Runtime` (`SubmitSmoke`, `CollectGpu`, `TakeBursts`) |
@@ -36,7 +36,7 @@ Copy this table when auditing a host repository and link each area to its filled
 |---|---|---|---|---|---|---|---|---|
 | 1 | `build-packaging-and-assets.md` (`BLD-01`..`BLD-08`) | 8 | 0 | 0 | 0 | 0 | 0 | |
 | 2 | `core-rendering-and-world.md` (`CORE-01`..`CORE-12`) | 12 | 0 | 0 | 0 | 0 | 0 | |
-| 3 | `materials-and-optics.md` (`MAT-01`..`MAT-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
+| 3 | `materials-and-optics.md` (`MAT-01`..`MAT-11`) | 11 | 0 | 0 | 0 | 0 | 0 | |
 | 4 | `lighting-and-gi.md` (`LGT-01`..`LGT-14`) | 14 | 0 | 0 | 0 | 0 | 0 | |
 | 5 | `sky-fog-and-atmosphere.md` (`SKY-01`..`SKY-08`) | 8 | 0 | 0 | 0 | 0 | 0 | |
 | 6 | `particles-fx-and-decals.md` (`FX-01`..`FX-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
@@ -46,7 +46,7 @@ Copy this table when auditing a host repository and link each area to its filled
 | 10 | `physics-and-dismemberment.md` (`PHYS-00`..`PHYS-15`) | 16 | 0 | 0 | 0 | 0 | 0 | |
 | 11 | `editor-runtime-and-adapter.md` (`ED-01`..`ED-11`) | 11 | 0 | 0 | 0 | 0 | 0 | |
 | 12 | `diagnostics-and-profiling.md` (`PROF-01`..`PROF-10`) | 10 | 0 | 0 | 0 | 0 | 0 | |
-| **Total** | **All 12 Checklists** | **125** | **0** | **0** | **0** | **0** | **0** | |
+| **Total** | **All 12 Checklists** | **126** | **0** | **0** | **0** | **0** | **0** | |
 ```
 
 ---

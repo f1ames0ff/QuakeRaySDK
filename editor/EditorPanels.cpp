@@ -3254,33 +3254,30 @@ void EditorApp::StartEditorMode(EditorMode mode)
     FinishDecorationGrab(false);
     FinishOverlayGizmoDrag(false);
     FinishOverlayGrab(false);
-    if (m_sceneLoaded && m_decorationsChanged)
+    if (m_sceneLoaded && m_instance == nullptr)
     {
-        m_decorationsChanged = false;
-        const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
-        m_runtime.RebuildDecorationSceneGeometry(m_instance, m_assets, pal, &m_materialsDocument,
-                                                 &m_baseMaterialsDocument);
-        SyncNewDecorationMaterialsToBaseline();
-        m_materialsChanged = true;
-    }
-    if (m_sceneLoaded && m_overlaysChanged)
-    {
-        m_overlaysChanged = false;
-        if (m_overlaysNeedStaticReupload)
+        if (m_decorationsChanged)
         {
-            m_overlaysNeedStaticReupload = false;
+            m_decorationsChanged = false;
+            const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
+            m_runtime.RebuildDecorationSceneGeometry(m_instance, m_assets, pal,
+                                                     &m_materialsDocument,
+                                                     &m_baseMaterialsDocument);
+            SyncNewDecorationMaterialsToBaseline();
             m_materialsChanged = true;
         }
-    }
-    if (m_sceneLoaded && m_materialsChanged)
-    {
-        m_materialsChanged = false;
-        if (m_instance != nullptr)
+        if (m_overlaysChanged)
         {
-            UploadStaticGeometry();
+            m_overlaysChanged = false;
+            if (m_overlaysNeedStaticReupload)
+            {
+                m_overlaysNeedStaticReupload = false;
+                m_materialsChanged = true;
+            }
         }
-        else
+        if (m_materialsChanged)
         {
+            m_materialsChanged = false;
             BuildEmissiveLights();
         }
     }

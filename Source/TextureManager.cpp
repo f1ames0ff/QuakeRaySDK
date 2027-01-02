@@ -385,32 +385,44 @@ TextureManager::~TextureManager()
     }
 }
 
-void TextureManager::RetirePendingTexture(const PendingTextureDestroy &entry)
+void TextureManager::UnbindPendingTexture(const PendingTextureDestroy &entry)
 {
-    if (entry.slot < textures.size())
+    if (entry.slot >= textures.size())
     {
-        if (rhiTextureTable != nullptr)
-        {
-            rhiTextureTable->ResetSlot(entry.slot, true);
-        }
-
-        Texture &slotTex = textures[entry.slot];
-        slotTex.image = VK_NULL_HANDLE;
-        slotTex.view = VK_NULL_HANDLE;
-        slotTex.samplerHandle = SamplerManager::Handle();
-        slotTex.swizzling = std::nullopt;
-        slotPendingDestroy[entry.slot] = 0;
-        freeTextureSearchCursor = std::min(freeTextureSearchCursor, entry.slot);
-
-        if (textureDesc != nullptr)
-        {
-            MarkDescDirty(entry.slot);
-        }
+        return;
     }
 
+    // Overwrite the bindless descriptor with the fallback texture while keeping the underlying
+    // VkImage/VkImageView alive and the slot reserved until all frames that could still sample
+    // the previous table contents have completed.
+    if (rhiTextureTable != nullptr)
+    {
+        rhiTextureTable->ResetSlot(entry.slot, false);
+    }
+
+    Texture &slotTex = textures[entry.slot];
+    slotTex.image = VK_NULL_HANDLE;
+    slotTex.view = VK_NULL_HANDLE;
+    slotTex.samplerHandle = SamplerManager::Handle();
+    slotTex.swizzling = std::nullopt;
+
+    if (textureDesc != nullptr)
+    {
+        MarkDescDirty(entry.slot);
+    }
+}
+
+void TextureManager::RetirePendingTexture(const PendingTextureDestroy &entry)
+{
     if (entry.texture.image != VK_NULL_HANDLE)
     {
         DestroyTexture(entry.texture);
+    }
+
+    if (entry.slot < textures.size())
+    {
+        slotPendingDestroy[entry.slot] = 0;
+        freeTextureSearchCursor = std::min(freeTextureSearchCursor, entry.slot);
     }
 }
 
@@ -426,6 +438,15 @@ void TextureManager::PrepareForFrame(uint32_t frameIndex)
         }
         if (entry.framesRemaining > 0)
         {
+            pendingTextureDestroys[writeIdx++] = entry;
+            continue;
+        }
+
+        if (entry.phase == PendingTexturePhase::WaitUnbind)
+        {
+            UnbindPendingTexture(entry);
+            entry.phase = PendingTexturePhase::WaitDestroy;
+            entry.framesRemaining = MAX_FRAMES_IN_FLIGHT;
             pendingTextureDestroys[writeIdx++] = entry;
             continue;
         }
@@ -462,6 +483,41 @@ void TextureManager::MarkAllDescDirty()
     }
 }
 
+namespace
+{
+
+void ApplyDescriptorSlotUpdate(uint32_t frameIndex,
+                               const rhi::RhiTextureTable::SlotDesc &slotDesc,
+                               VkImageView view,
+                               SamplerManager::Handle samplerHandle,
+                               TextureDescriptors *textureDesc,
+                               rhi::RhiTextureTable *rhiTextureTable)
+{
+    if (slotDesc.image != VK_NULL_HANDLE)
+    {
+        if (textureDesc != nullptr)
+        {
+            textureDesc->UpdateTextureDesc(frameIndex, slotDesc.slot, view, samplerHandle);
+        }
+        if (rhiTextureTable != nullptr)
+        {
+            rhiTextureTable->SetSlot(slotDesc);
+        }
+        return;
+    }
+
+    if (textureDesc != nullptr)
+    {
+        textureDesc->ResetTextureDesc(frameIndex, slotDesc.slot);
+    }
+    if (rhiTextureTable != nullptr)
+    {
+        rhiTextureTable->ResetSlot(slotDesc.slot);
+    }
+}
+
+} // namespace
+
 void TextureManager::SubmitDescriptors(uint32_t frameIndex,
                                        const QrDrawFrameTexturesParams *pTexturesParams,
                                        bool forceUpdateAllDescriptors)
@@ -493,6 +549,10 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
     {
         if (i < slotPendingDestroy.size() && slotPendingDestroy[i] != 0)
         {
+            if (textures[i].image == VK_NULL_HANDLE && textureDesc != nullptr)
+            {
+                textureDesc->ResetTextureDesc(frameIndex, i);
+            }
             texturesToUpdateDescMarked[frameIndex][i] = 0;
             continue;
         }
@@ -501,39 +561,18 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
 
         texture.samplerHandle.SetIfHasDynamicSamplerFilter(newDynamicSamplerFilter);
 
-        if (texture.image != VK_NULL_HANDLE)
-        {
-            if (textureDesc != nullptr)
-            {
-                textureDesc->UpdateTextureDesc(frameIndex, i, texture.view, texture.samplerHandle);
-            }
-
-            if (rhiTextureTable != nullptr)
-            {
-                rhiTextureTable->SetSlot({
-                    .slot = i,
-                    .image = texture.image,
-                    .format = texture.format,
-                    .width = texture.baseSize.width,
-                    .height = texture.baseSize.height,
-                    .mipLevels = texture.mipLevels,
-                    .samplerIndex = texture.samplerHandle.GetIndex(),
-                    .swizzling = texture.swizzling,
-                });
-            }
-        }
-        else
-        {
-            if (textureDesc != nullptr)
-            {
-                textureDesc->ResetTextureDesc(frameIndex, i);
-            }
-
-            if (rhiTextureTable != nullptr)
-            {
-                rhiTextureTable->ResetSlot(i);
-            }
-        }
+        const rhi::RhiTextureTable::SlotDesc slotDesc{
+            .slot = i,
+            .image = texture.image,
+            .format = texture.format,
+            .width = texture.baseSize.width,
+            .height = texture.baseSize.height,
+            .mipLevels = texture.mipLevels,
+            .samplerIndex = texture.samplerHandle.GetIndex(),
+            .swizzling = texture.swizzling,
+        };
+        ApplyDescriptorSlotUpdate(frameIndex, slotDesc, texture.view, texture.samplerHandle,
+                                  textureDesc.get(), rhiTextureTable);
 
         texturesToUpdateDescMarked[frameIndex][i] = 0;
     }
@@ -543,6 +582,90 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
     if (hasDescWrites && textureDesc != nullptr)
     {
         textureDesc->FlushDescWrites();
+    }
+}
+
+void TextureManager::UploadMaterialTexturesFromOverrides(VkCommandBuffer cmd,
+                                                         uint32_t frameIndex,
+                                                         const QrMaterialCreateInfo &createInfo,
+                                                         TextureOverrides &ovrd,
+                                                         MaterialTextures &outTextures,
+                                                         bool &outIsUpdateable)
+{
+    const auto samplerHandle = SamplerManager::Handle(
+        createInfo.filter, createInfo.addressModeU, createInfo.addressModeV, createInfo.flags );
+
+    const auto normalMapSamplerHandle = SamplerManager::Handle(
+        forceNormalMapFilterLinear ? QR_SAMPLER_FILTER_LINEAR : createInfo.filter,
+        createInfo.addressModeU,
+        createInfo.addressModeV,
+        createInfo.flags & ( ~QR_MATERIAL_CREATE_DYNAMIC_SAMPLER_FILTER_BIT ) );
+
+    outIsUpdateable = ( createInfo.flags & QR_MATERIAL_CREATE_UPDATEABLE_BIT ) != 0;
+    if( observer )
+    {
+        outIsUpdateable = true;
+    }
+
+    outTextures = EmptyMaterialTextures;
+    try
+    {
+        for( uint32_t i = 0; i < TEXTURES_PER_MATERIAL_COUNT; i++ )
+        {
+            const auto& texSampler =
+                i != MATERIAL_NORMAL_INDEX ? samplerHandle : normalMapSamplerHandle;
+
+            outTextures.indices[ i ] = PrepareTexture(
+                cmd,
+                frameIndex,
+                ovrd.GetResult( i ),
+                texSampler,
+                !( createInfo.flags & QR_MATERIAL_CREATE_DONT_GENERATE_MIPMAPS_BIT ),
+                ovrd.GetDebugName(),
+                outIsUpdateable,
+                i == MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX ? std::optional( pbrSwizzling )
+                                                                : std::nullopt );
+        }
+    }
+    catch( ... )
+    {
+        std::unique_lock<std::shared_mutex> lock(materialsMutex);
+        DestroyMaterialTextures(frameIndex, Material{ .textures = outTextures, .isUpdateable = 0u });
+        throw;
+    }
+
+    const uint32_t rmeIndex = outTextures.indices[ MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX ];
+    if( rmeIndex != EMPTY_TEXTURE_INDEX )
+    {
+        const auto& rmeInfo = ovrd.GetResult( MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX );
+        const bool rmeHasEmissive = rmeInfo.has_value()
+            ? RebuildTalCdf( cmd, frameIndex, rmeIndex, rmeInfo->pData + rmeInfo->levelOffsets[ 0 ] )
+            : true;
+        outTextures.hasEmissive = outIsUpdateable || rmeHasEmissive;
+    }
+}
+
+void TextureManager::RegisterMaterialObserverPaths(uint32_t materialIndex, TextureOverrides &ovrd)
+{
+    if( !observer )
+    {
+        return;
+    }
+    for( uint32_t i = 0; i < TEXTURES_PER_MATERIAL_COUNT; i++ )
+    {
+        observer->RegisterPath(
+            materialIndex, ovrd.GetPathAndRemove( i ), ovrd.GetResult( i ), i );
+    }
+}
+
+void TextureManager::NotifyMaterialSubscribers(uint32_t materialIndex, const MaterialTextures &newTextures)
+{
+    for( auto &weakSubscriber : subscribers )
+    {
+        if( auto subscriber = weakSubscriber.lock() )
+        {
+            subscriber->OnMaterialChange( materialIndex, newTextures );
+        }
     }
 }
 
@@ -556,15 +679,6 @@ uint32_t TextureManager::CreateMaterial( VkCommandBuffer             cmd,
             QR_WRONG_MATERIAL_PARAMETER,
             R"(At least one of 'pRelativePath' or 'textures' members must be not null)" );
     }
-
-    const auto samplerHandle = SamplerManager::Handle(
-        createInfo.filter, createInfo.addressModeU, createInfo.addressModeV, createInfo.flags );
-
-    const auto normalMapSamplerHandle = SamplerManager::Handle(
-        forceNormalMapFilterLinear ? QR_SAMPLER_FILTER_LINEAR : createInfo.filter,
-        createInfo.addressModeU,
-        createInfo.addressModeV,
-        createInfo.flags & ( ~QR_MATERIAL_CREATE_DYNAMIC_SAMPLER_FILTER_BIT ) );
 
     TextureOverrides::OverrideInfo parseInfo = {};
     parseInfo.commonFolderPath = defaultTexturesPath.c_str();
@@ -584,52 +698,98 @@ uint32_t TextureManager::CreateMaterial( VkCommandBuffer             cmd,
                            parseInfo,
                            GetLoader( imageLoader, imageLoaderDev ) );
 
-    bool isUpdateable = ( createInfo.flags & QR_MATERIAL_CREATE_UPDATEABLE_BIT ) != 0;
-    if( observer )
-    {
-        isUpdateable = true;
-    }
-
     MaterialTextures mtextures = {};
-    for( uint32_t i = 0; i < TEXTURES_PER_MATERIAL_COUNT; i++ )
-    {
-        const auto& texSampler =
-            i != MATERIAL_NORMAL_INDEX ? samplerHandle : normalMapSamplerHandle;
-
-        mtextures.indices[ i ] = PrepareTexture(
-            cmd,
-            frameIndex,
-            ovrd.GetResult( i ),
-            texSampler,
-            !( createInfo.flags & QR_MATERIAL_CREATE_DONT_GENERATE_MIPMAPS_BIT ),
-            ovrd.GetDebugName(),
-            isUpdateable,
-            i == MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX ? std::optional( pbrSwizzling )
-                                                            : std::nullopt );
-    }
-
-    const uint32_t rmeIndex = mtextures.indices[ MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX ];
-    if( rmeIndex != EMPTY_TEXTURE_INDEX )
-    {
-        const auto& rmeInfo = ovrd.GetResult( MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX );
-        const bool rmeHasEmissive = rmeInfo.has_value()
-            ? RebuildTalCdf( cmd, frameIndex, rmeIndex, rmeInfo->pData + rmeInfo->levelOffsets[ 0 ] )
-            : true;
-        mtextures.hasEmissive = isUpdateable || rmeHasEmissive;
-    }
+    bool isUpdateable = false;
+    UploadMaterialTexturesFromOverrides( cmd, frameIndex, createInfo, ovrd, mtextures, isUpdateable );
 
     const uint32_t materialIndex = InsertMaterial( mtextures, isUpdateable );
+    RegisterMaterialObserverPaths( materialIndex, ovrd );
+    return materialIndex;
+}
 
-    if( observer )
+void TextureManager::ReplaceMaterialContents( VkCommandBuffer             cmd,
+                                              uint32_t                    frameIndex,
+                                              uint32_t                    materialIndex,
+                                              const QrMaterialCreateInfo& createInfo )
+{
+    if( createInfo.pRelativePath == nullptr && IsTextureSetEmpty( createInfo.textures ) )
     {
-        for( uint32_t i = 0; i < TEXTURES_PER_MATERIAL_COUNT; i++ )
+        throw QrException(
+            QR_WRONG_MATERIAL_PARAMETER,
+            R"(At least one of 'pRelativePath' or 'textures' members must be not null)" );
+    }
+
+    if( materialIndex == QR_NO_MATERIAL )
+    {
+        throw QrException( QR_CANT_UPDATE_MATERIAL, "Cannot replace QR_NO_MATERIAL" );
+    }
+
+    {
+        std::shared_lock<std::shared_mutex> lock( materialsMutex );
+        if( animatedMaterials.find( materialIndex ) != animatedMaterials.end() )
         {
-            observer->RegisterPath(
-                materialIndex, ovrd.GetPathAndRemove( i ), ovrd.GetResult( i ), i );
+            throw QrException( QR_CANT_UPDATE_MATERIAL,
+                               "Material with ID=" + std::to_string( materialIndex ) + " is animated" );
+        }
+        if( materials.find( materialIndex ) == materials.end() )
+        {
+            throw QrException( QR_CANT_UPDATE_MATERIAL,
+                               "Material with ID=" + std::to_string( materialIndex ) + " was not created" );
         }
     }
 
-    return materialIndex;
+    TextureOverrides::OverrideInfo parseInfo = {};
+    parseInfo.commonFolderPath = defaultTexturesPath.c_str();
+    parseInfo.postfixes[0] = postfixes[0].c_str();
+    parseInfo.postfixes[1] = postfixes[1].c_str();
+    parseInfo.postfixes[2] = postfixes[2].c_str();
+    parseInfo.overridenIsSRGB[0] = overridenIsSRGB[0];
+    parseInfo.overridenIsSRGB[1] = overridenIsSRGB[1];
+    parseInfo.overridenIsSRGB[2] = overridenIsSRGB[2];
+    parseInfo.originalIsSRGB[0] = originalIsSRGB[0];
+    parseInfo.originalIsSRGB[1] = originalIsSRGB[1];
+    parseInfo.originalIsSRGB[2] = originalIsSRGB[2];
+
+    TextureOverrides ovrd( createInfo.pRelativePath,
+                           createInfo.textures,
+                           createInfo.size,
+                           parseInfo,
+                           GetLoader( imageLoader, imageLoaderDev ) );
+
+    MaterialTextures newTextures = {};
+    bool newIsUpdateable = false;
+    UploadMaterialTexturesFromOverrides( cmd, frameIndex, createInfo, ovrd, newTextures, newIsUpdateable );
+
+    const bool isEmpty = std::none_of(
+        newTextures.indices, newTextures.indices + TEXTURES_PER_MATERIAL_COUNT,
+        []( uint32_t textureIndex ) { return textureIndex != EMPTY_TEXTURE_INDEX; } );
+    if( isEmpty )
+    {
+        throw QrException( QR_WRONG_MATERIAL_PARAMETER, "Replacement material produced no valid textures" );
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lock( materialsMutex );
+        const auto it = materials.find( materialIndex );
+        if( it == materials.end() )
+        {
+            DestroyMaterialTextures( frameIndex, Material{ .textures = newTextures, .isUpdateable = newIsUpdateable ? 1u : 0u } );
+            throw QrException( QR_CANT_UPDATE_MATERIAL,
+                               "Material with ID=" + std::to_string( materialIndex ) + " no longer exists" );
+        }
+
+        const Material oldMaterial = it->second;
+        it->second = Material{ .textures = newTextures, .isUpdateable = newIsUpdateable ? 1u : 0u };
+        DestroyMaterialTextures( frameIndex, oldMaterial );
+    }
+
+    if( observer )
+    {
+        observer->Remove( materialIndex );
+        RegisterMaterialObserverPaths( materialIndex, ovrd );
+    }
+
+    NotifyMaterialSubscribers( materialIndex, newTextures );
 }
 
 bool TextureManager::CanUpdateMaterialContents(uint32_t materialIndex, QrExtent2D size) const
@@ -870,6 +1030,24 @@ bool TextureManager::RebuildTalCdf(VkCommandBuffer cmd, uint32_t frameIndex, uin
     std::memcpy(pStaging, talCdfScratch.data(), size_t(lutSize));
 
     talCdfBuffer->CopyFromStaging(cmd, frameIndex, lutSize, offset);
+    VkBufferMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.buffer = talCdfBuffer->GetDeviceLocal();
+    barrier.offset = offset;
+    barrier.size = lutSize;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0,
+        0, nullptr,
+        1, &barrier,
+        0, nullptr);
     return hasEmissive;
 }
 
@@ -1043,7 +1221,8 @@ void TextureManager::DestroyMaterialTextures(uint32_t frameIndex, const Material
         pendingTextureDestroys.push_back(PendingTextureDestroy{
             .slot = textureIndex,
             .texture = textures[textureIndex],
-            .framesRemaining = MAX_FRAMES_IN_FLIGHT,
+            .framesRemaining = MAX_FRAMES_IN_FLIGHT + 1u,
+            .phase = PendingTexturePhase::WaitUnbind,
         });
     }
 }
@@ -1148,7 +1327,8 @@ uint32_t TextureManager::InsertTexture(uint32_t frameIndex, VkImage image, VkIma
         pendingTextureDestroys.push_back(PendingTextureDestroy{
             .slot = UINT32_MAX,
             .texture = pending,
-            .framesRemaining = MAX_FRAMES_IN_FLIGHT,
+            .framesRemaining = MAX_FRAMES_IN_FLIGHT + 1u,
+            .phase = PendingTexturePhase::WaitDestroy,
         });
 
         assert(false && "Too many textures");
