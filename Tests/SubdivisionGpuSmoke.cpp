@@ -861,13 +861,15 @@ public:
     }
 
     bool UploadMesh(uint64_t uid, const MeshData &mesh, uint32_t flags,
-                    float x, float y, float z, uint64_t instancedKey = 0ull)
+                    float x, float y, float z, uint64_t instancedKey = 0ull,
+                    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+                    float metallicity = 0.0f, float roughness = 0.5f)
     {
         QrGeometryUploadInfo g = {};
         g.uniqueID = uid;
         g.flags = flags;
         g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-        g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        g.passThroughType = passThrough;
         g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
         g.vertexCount = uint32_t(mesh.verts.size());
         g.pVertices = mesh.verts.data();
@@ -879,9 +881,76 @@ public:
         g.texCoordScale[0] = 1.0f;
         g.texCoordScale[1] = 1.0f;
         g.geomMaterial.layerMaterials[0] = m_checkerMat;
-        g.defaultRoughness = 0.5f;
+        g.defaultMetallicity = metallicity;
+        g.defaultRoughness = roughness;
         g.transform = MakeTranslation(x, y, z);
         return CheckQr(qrUploadGeometry(m_instance, &g), "qrUploadGeometry mesh");
+    }
+
+    bool RunMetallicMirrorPassThroughTest(double &simTime, const float eye[3])
+    {
+        const MeshData oct = MakeOctahedron(1.25f, 1.0f, 0.31f);
+        const uint32_t baseFlags = QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT;
+        const uint32_t loopFlags = baseFlags | QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                   QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT |
+                                   QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT |
+                                   QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+        const uint32_t ccFlags = baseFlags | QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                 QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
+                                 QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT |
+                                 QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+
+        if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 0.0f, 0.0f))
+        {
+            return false;
+        }
+        for (bool greyMode : { false, true })
+        {
+            std::vector<uint8_t> imgCoarse;
+            std::vector<uint8_t> imgLoop;
+            std::vector<uint8_t> imgCC;
+            if (!CaptureScenario(simTime, eye, greyMode,
+                                 [&]() {
+                                     return UploadMesh(601ull, oct, baseFlags, 0.0f, 0.0f, 0.0f, 0ull,
+                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
+                                 },
+                                 imgCoarse) ||
+                !CaptureScenario(simTime, eye, greyMode,
+                                 [&]() {
+                                     return UploadMesh(601ull, oct, loopFlags, 0.0f, 0.0f, 0.0f, 0ull,
+                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
+                                 },
+                                 imgLoop) ||
+                !CaptureScenario(simTime, eye, greyMode,
+                                 [&]() {
+                                     return UploadMesh(601ull, oct, ccFlags, 0.0f, 0.0f, 0.0f, 0ull,
+                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
+                                 },
+                                 imgCC))
+            {
+                return false;
+            }
+            const float diffLoop = MeanAbsDiff(imgCoarse, imgLoop, m_rbWidth, m_rbHeight, m_rbRowPitch);
+            const float diffCC = MeanAbsDiff(imgCoarse, imgCC, m_rbWidth, m_rbHeight, m_rbRowPitch);
+            float marginLoop = 0.0f;
+            float spikesLoop = 0.0f;
+            float marginCC = 0.0f;
+            float spikesCC = 0.0f;
+            ComputeMarginSpikeStats(imgCoarse, imgLoop, m_rbWidth, m_rbHeight, m_rbRowPitch,
+                                    marginLoop, spikesLoop);
+            ComputeMarginSpikeStats(imgCoarse, imgCC, m_rbWidth, m_rbHeight, m_rbRowPitch,
+                                    marginCC, spikesCC);
+            std::printf("SubdGPU mirror grey=%d diffLoop=%.3f diffCC=%.3f spikesLoop=%.5f spikesCC=%.5f\n",
+                        greyMode ? 1 : 0, diffLoop, diffCC, spikesLoop, spikesCC);
+            if (!Require(diffLoop > 1.0f && diffCC > 1.0f,
+                         "MIRROR metallic weapon geometry must visibly subdivide for Loop and Catmull-Clark") ||
+                !Require(spikesLoop < 0.005f && spikesCC < 0.005f,
+                         "MIRROR subdivided geometry must have no background spikes"))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool UploadOctahedron(uint64_t uid, uint32_t flags, float x, float y, float z,
@@ -1236,7 +1305,8 @@ public:
         }
 
         if (!RunWeightOffsetAndArenaGrowthTest(simTime, eye) ||
-            !RunMultiSectionAntiSpikeAndInstancedTest(simTime))
+            !RunMultiSectionAntiSpikeAndInstancedTest(simTime) ||
+            !RunMetallicMirrorPassThroughTest(simTime, eye))
         {
             return false;
         }

@@ -783,6 +783,116 @@ bool TestDegenerateNonManifoldMultiIslandAndHash()
     return Check(hA != hB, "Topology hash must distinguish UV difference at index 17 of 200");
 }
 
+bool TestSpatialSeamWeldingAcrossGridBoundary()
+{
+    // 10-unit-scale curved open cylinder where seam duplicate vertices have 2e-5f / 3e-6f offsets
+    // that straddle rigid 1e-5 quantization boundaries.
+    constexpr int kSegs = 10;
+    constexpr int kRings = 3;
+    TestMesh cyl;
+    for (int r = 0; r <= kRings; ++r)
+    {
+        const float z = -5.0f + 10.0f * (float(r) / float(kRings));
+        for (int s = 0; s <= kSegs; ++s)
+        {
+            const float a = (float(s) / float(kSegs)) * 2.0f * kPi;
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            const float seamJitter = (s == kSegs) ? ((r % 2 == 0) ? 2e-5f : 3e-6f) : 0.0f;
+            const float baseShift = (s == 0 && r % 2 == 1) ? -2e-6f : 0.0f;
+            cyl.verts.push_back(MakeVert(5.0f * ca + seamJitter + baseShift, 5.0f * sa, z,
+                                         ca, sa, 0.0f,
+                                         float(s) / float(kSegs), float(r) / float(kRings)));
+        }
+    }
+    const uint32_t stride = uint32_t(kSegs + 1);
+    for (int r = 0; r < kRings; ++r)
+    {
+        for (int s = 0; s < kSegs; ++s)
+        {
+            const uint32_t i0 = uint32_t(r) * stride + uint32_t(s);
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + stride;
+            const uint32_t i3 = i2 + 1u;
+            cyl.indices.insert(cyl.indices.end(), { i0, i1, i3, i0, i3, i2 });
+        }
+    }
+
+    for (QrSubdivisionScheme scheme : { QR_SUBDIVISION_SCHEME_LOOP, QR_SUBDIVISION_SCHEME_CATMULL_CLARK })
+    {
+        const qray::SubdBuildConfig cfg{ scheme, 2u, 45.0f, true };
+        const qray::SubdStencilTable tbl = qray::BuildSubdivisionStencilTable(
+            cyl.verts.data(), uint32_t(cyl.verts.size()),
+            cyl.indices.data(), uint32_t(cyl.indices.size()), cfg);
+        if (!Check(!tbl.isPassThrough, "Seam-jittered 10u cylinder must subdivide"))
+        {
+            return false;
+        }
+        std::vector<QrVertex> out;
+        qray::EvaluateSubdivisionCpu(cyl.verts.data(), uint32_t(cyl.verts.size()), tbl,
+                                     { 0.25f, false }, out);
+        // Verify all non-rim edges (including the jittered UV seam) are strictly watertight.
+        std::unordered_map<QuantKey, uint32_t, QuantKeyHash> posId;
+        std::vector<uint32_t> pid(out.size(), 0u);
+        for (size_t i = 0u; i < out.size(); ++i)
+        {
+            const QuantKey k{
+                int64_t(std::llround(double(out[i].position[0]) * 10000.0)),
+                int64_t(std::llround(double(out[i].position[1]) * 10000.0)),
+                int64_t(std::llround(double(out[i].position[2]) * 10000.0)),
+            };
+            auto [it, ins] = posId.emplace(k, uint32_t(posId.size()));
+            (void)ins;
+            pid[i] = it->second;
+        }
+        std::unordered_map<uint64_t, int32_t> dirEdges;
+        for (size_t t = 0u; t + 2u < tbl.indices.size(); t += 3u)
+        {
+            const uint32_t tri[3] = { pid[tbl.indices[t]], pid[tbl.indices[t + 1u]], pid[tbl.indices[t + 2u]] };
+            for (int e = 0; e < 3; ++e)
+            {
+                dirEdges[(uint64_t(tri[e]) << 32u) | uint64_t(tri[(e + 1) % 3])]++;
+            }
+        }
+        std::vector<float> pidZ(posId.size(), 0.0f);
+        for (size_t i = 0u; i < out.size(); ++i)
+        {
+            pidZ[pid[i]] = out[i].position[2];
+        }
+        for (const auto &[key, count] : dirEdges)
+        {
+            const uint32_t a = uint32_t(key >> 32u);
+            const uint32_t b = uint32_t(key & 0xFFFFFFFFu);
+            const bool onRim = (std::fabs(pidZ[a]) > 4.99f && std::fabs(pidZ[b]) > 4.99f);
+            if (onRim)
+            {
+                continue;
+            }
+            const auto rev = dirEdges.find((uint64_t(b) << 32u) | uint64_t(a));
+            if (!Check(count == 1 && rev != dirEdges.end() && rev->second == 1,
+                       "Non-rim seam edge straddling quantization grid must stay watertight"))
+            {
+                std::fprintf(stderr, "  scheme=%d edge (%u -> %u) count=%d z=(%.3f, %.3f)\n",
+                             int(scheme), a, b, count, pidZ[a], pidZ[b]);
+                return false;
+            }
+        }
+    }
+
+    // Flat 2-triangle quad (e.g. wall mirror) must remain pass-through.
+    TestMesh flatQuad;
+    flatQuad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    flatQuad.verts.push_back(MakeVert(4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f));
+    flatQuad.verts.push_back(MakeVert(4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f));
+    flatQuad.verts.push_back(MakeVert(0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f));
+    flatQuad.indices = { 0, 1, 2, 0, 2, 3 };
+    const qray::SubdStencilTable flatTbl = qray::BuildSubdivisionStencilTable(
+        flatQuad.verts.data(), uint32_t(flatQuad.verts.size()),
+        flatQuad.indices.data(), uint32_t(flatQuad.indices.size()),
+        { QR_SUBDIVISION_SCHEME_LOOP, 2u, 45.0f, true });
+    return Check(flatTbl.isPassThrough, "Flat mirror quad must remain pass-through");
+}
+
 } // namespace
 
 int main()
@@ -791,7 +901,8 @@ int main()
         !TestMultiMaterialOpenBoundary() ||
         !TestHardEdgesAndFlatPassThrough() ||
         !TestPoseInvariantJointTwoSidedAndCache() ||
-        !TestDegenerateNonManifoldMultiIslandAndHash())
+        !TestDegenerateNonManifoldMultiIslandAndHash() ||
+        !TestSpatialSeamWeldingAcrossGridBoundary())
     {
         return 1;
     }

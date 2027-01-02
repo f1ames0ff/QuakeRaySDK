@@ -4366,6 +4366,7 @@ bool IsSubdEligiblePassThrough(QrGeometryPassThroughType pt) noexcept
 {
     return pt == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE ||
            pt == QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED ||
+           pt == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR ||
            pt == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
 }
 

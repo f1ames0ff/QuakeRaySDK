@@ -36,7 +36,6 @@ namespace
 {
 
 constexpr float kPi                = 3.14159265358979323846f;
-constexpr float kPosWeldScale      = 100000.0f; // 1e-5 m quantization
 constexpr float kSmoothNormalCos25 = 0.906307787f; // cos(25 deg)
 constexpr float kCreaseTurnCos60   = 0.5f;         // cos(60 deg)
 constexpr float kFlatFaceCos       = 0.9999f;
@@ -321,24 +320,95 @@ struct CoarseBuildData
     std::vector<uint32_t>     coarseSectorRep;
 };
 
+Vec3 SanitizePos(const QrVertex &v) noexcept
+{
+    return {
+        std::isfinite(v.position[0]) ? v.position[0] : 0.0f,
+        std::isfinite(v.position[1]) ? v.position[1] : 0.0f,
+        std::isfinite(v.position[2]) ? v.position[2] : 0.0f,
+    };
+}
+
+float ComputeWeldEpsilon(const QrVertex *pVerts, uint32_t vertCount) noexcept
+{
+    if (vertCount == 0u)
+    {
+        return 1e-5f;
+    }
+    Vec3 lo = SanitizePos(pVerts[0]);
+    Vec3 hi = lo;
+    for (uint32_t i = 1u; i < vertCount; ++i)
+    {
+        const Vec3 p = SanitizePos(pVerts[i]);
+        lo.x = std::min(lo.x, p.x);
+        lo.y = std::min(lo.y, p.y);
+        lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x);
+        hi.y = std::max(hi.y, p.y);
+        hi.z = std::max(hi.z, p.z);
+    }
+    const float diag = Len(Sub(hi, lo));
+    return std::max(1e-5f, diag * 1e-5f);
+}
+
+uint32_t FindNearbyPosGroup(const QuantPosKey &cell,
+                            const Vec3 &p,
+                            float epsSq,
+                            const std::unordered_map<QuantPosKey, std::vector<uint32_t>, QuantPosKeyHash> &grid,
+                            const std::vector<Vec3> &groupPos)
+{
+    for (int64_t dz = -1; dz <= 1; ++dz)
+    {
+        for (int64_t dy = -1; dy <= 1; ++dy)
+        {
+            for (int64_t dx = -1; dx <= 1; ++dx)
+            {
+                const auto it = grid.find({ cell.x + dx, cell.y + dy, cell.z + dz });
+                if (it == grid.end())
+                {
+                    continue;
+                }
+                for (uint32_t g : it->second)
+                {
+                    if (LenSq(Sub(p, groupPos[g])) <= epsSq)
+                    {
+                        return g;
+                    }
+                }
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
 std::vector<uint32_t> BuildPositionGroups(const QrVertex *pVerts, uint32_t vertCount)
 {
-    std::unordered_map<QuantPosKey, uint32_t, QuantPosKeyHash> map;
-    map.reserve(vertCount);
+    const float eps = ComputeWeldEpsilon(pVerts, vertCount);
+    const float epsSq = eps * eps;
+    const double invCell = 1.0 / double(eps);
+
+    std::unordered_map<QuantPosKey, std::vector<uint32_t>, QuantPosKeyHash> grid;
+    grid.reserve(vertCount);
+    std::vector<Vec3> groupPos;
+    groupPos.reserve(vertCount);
     std::vector<uint32_t> groups(vertCount, 0u);
+
     for (uint32_t i = 0u; i < vertCount; ++i)
     {
-        const float px = pVerts[i].position[0];
-        const float py = pVerts[i].position[1];
-        const float pz = pVerts[i].position[2];
-        const QuantPosKey key{
-            static_cast<int64_t>(std::llround((std::isfinite(px) ? double(px) : 0.0) * kPosWeldScale)),
-            static_cast<int64_t>(std::llround((std::isfinite(py) ? double(py) : 0.0) * kPosWeldScale)),
-            static_cast<int64_t>(std::llround((std::isfinite(pz) ? double(pz) : 0.0) * kPosWeldScale)),
+        const Vec3 p = SanitizePos(pVerts[i]);
+        const QuantPosKey cell{
+            static_cast<int64_t>(std::floor(double(p.x) * invCell)),
+            static_cast<int64_t>(std::floor(double(p.y) * invCell)),
+            static_cast<int64_t>(std::floor(double(p.z) * invCell)),
         };
-        const auto [it, inserted] = map.emplace(key, static_cast<uint32_t>(map.size()));
-        (void)inserted;
-        groups[i] = it->second;
+        uint32_t g = FindNearbyPosGroup(cell, p, epsSq, grid, groupPos);
+        if (g == UINT32_MAX)
+        {
+            g = static_cast<uint32_t>(groupPos.size());
+            groupPos.push_back(p);
+            grid[cell].push_back(g);
+        }
+        groups[i] = g;
     }
     return groups;
 }
