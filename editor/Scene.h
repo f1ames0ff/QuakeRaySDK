@@ -896,6 +896,143 @@ struct EditorExtraMaterialEntry
     std::string source;
 };
 
+enum class EditorNativeEffectBlend : uint8_t
+{
+    Additive = 0,
+    AdditiveOne,
+    Alpha,
+    PremultipliedAlpha,
+    Modulate,
+    AlphaTested,
+    Opaque,
+};
+
+enum class EditorNativeEffectOrientation : uint8_t
+{
+    CameraBillboard = 0,
+    VelocityAligned,
+    CustomQuad,
+    Beam,
+};
+
+struct EditorNativeEffectSprite
+{
+    std::string materialName;
+    float origin[3] = {};
+    float endOrigin[3] = {};
+    float axisRight[3] = { 1.0f, 0.0f, 0.0f };
+    float axisUp[3] = { 0.0f, 0.0f, 1.0f };
+    float width = 8.0f;
+    float height = 8.0f;
+    float rotationDeg = 0.0f;
+    float uvMin[2] = { 0.0f, 0.0f };
+    float uvMax[2] = { 1.0f, 1.0f };
+    float color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float emissive = 1.0f;
+    EditorNativeEffectOrientation orientation = EditorNativeEffectOrientation::CameraBillboard;
+    EditorNativeEffectBlend blend = EditorNativeEffectBlend::Additive;
+    bool depthTest = true;
+    bool depthWrite = false;
+    bool cleanAdditiveBlack = true;
+    bool worldSpace = false;
+    bool affectedByHideOriginal = true;
+};
+
+struct EditorNativeEffectMesh
+{
+    std::string materialName;
+    std::vector<QrVertex> vertices;
+    std::vector<uint32_t> indices;
+    float color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float emissive = 1.0f;
+    EditorNativeEffectBlend blend = EditorNativeEffectBlend::Additive;
+    bool twoSided = true;
+    bool depthTest = true;
+    bool depthWrite = false;
+    bool cleanAdditiveBlack = true;
+    bool worldSpace = false;
+    bool raytraced = false;
+    bool affectedByHideOriginal = true;
+};
+
+struct EditorNativeEffectLight
+{
+    float origin[3] = {};
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    float intensity = 150.0f;
+    float radius = 8.0f;
+    bool isSpot = false;
+    float direction[3] = { 1.0f, 0.0f, 0.0f };
+    float coneInnerDeg = 25.0f;
+    float coneOuterDeg = 45.0f;
+    bool worldSpace = false;
+    bool affectedByKeepOriginalLight = true;
+};
+
+struct EditorNativeEffectDistortion
+{
+    QrDistortionType type = QR_DISTORTION_TYPE_SHOCKWAVE;
+    float origin[3] = {};
+    float direction[3] = { 0.0f, 0.0f, 1.0f };
+    float radius = 12.0f;
+    float height = 16.0f;
+    float boxSize[3] = { 16.0f, 16.0f, 16.0f };
+    float strength = 0.04f;
+    float speed = 1.0f;
+    float frequency = 3.0f;
+    float fade = 1.0f;
+    float dispersion = 0.0f;
+    float rimHighlight = 0.0f;
+    float seed = 0.0f;
+    bool worldSpace = false;
+    bool affectedByHideOriginal = true;
+};
+
+struct EditorNativeEffectEvalRequest
+{
+    const EditorAssetSource *assets = nullptr;
+    const EditorScene *scene = nullptr;
+    uint8_t section = 0;
+    uint8_t matchType = 0;
+    std::string matchKey;
+    std::string eventFilter;
+    std::string previewModel;
+    double simTime = 0.0;
+    float deltaTime = 0.0f;
+    double eventAge = -1.0;
+    uint32_t eventTriggerCount = 0;
+    uint64_t selectionGeneration = 0;
+    bool resetRequested = false;
+    int32_t motionMode = 0;
+    float flightSpeedUnits = 240.0f;
+    float originUnits[3] = {};
+    float prevOriginUnits[3] = {};
+    float forward[3] = { 1.0f, 0.0f, 0.0f };
+    float left[3] = { 0.0f, 1.0f, 0.0f };
+    float up[3] = { 0.0f, 0.0f, 1.0f };
+    float velocityUnits[3] = {};
+    float localVelocityUnits[3] = {};
+    float visualScale = 1.0f;
+    float cameraOriginUnits[3] = {};
+    float cameraForward[3] = { 1.0f, 0.0f, 0.0f };
+    float cameraRight[3] = { 0.0f, -1.0f, 0.0f };
+    float cameraUp[3] = { 0.0f, 0.0f, 1.0f };
+};
+
+struct EditorNativeEffectFrame
+{
+    bool hasEffect = false;
+    bool isOneShotEvent = false;
+    bool hidePreviewModel = false;
+    float referenceRadiusUnits = 0.0f;
+    std::string previewModelPath;
+    std::string statusLabel;
+    std::vector<EditorNativeEffectSprite> sprites;
+    std::vector<EditorNativeEffectMesh> meshes;
+    std::vector<EditorNativeEffectLight> lights;
+    std::vector<EditorNativeEffectDistortion> distortions;
+};
+
 struct EditorLaunchCommand
 {
     std::string executable;
@@ -957,6 +1094,9 @@ struct EditorFormatAdapter
                                   std::vector<EditorEffectCatalogEntry> &outEntries) = nullptr;
     void (*populateMaterialCatalog)(const EditorAssetSource &assets, const EditorScene &scene,
                                     std::vector<EditorExtraMaterialEntry> &outEntries) = nullptr;
+    bool (*evaluateNativeEffectPreview)(const EditorNativeEffectEvalRequest &request,
+                                        EditorNativeEffectFrame &outFrame) = nullptr;
+    void (*resetNativeEffectPreview)() = nullptr;
 };
 
 void NormalizeAndSortExtraMaterialCatalog(std::vector<EditorExtraMaterialEntry> &entries,

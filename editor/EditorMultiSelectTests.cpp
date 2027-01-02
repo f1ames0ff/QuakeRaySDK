@@ -32,6 +32,7 @@
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorModes.h"
+#include "EditorNativeEffectPreview.h"
 #include "EditorOverlayPipeline.h"
 #include "EditorParallel.h"
 #include "EditorPhysicsDebug.h"
@@ -21624,6 +21625,323 @@ bool TestCollectLevelEntityFxObservationsAndRuntimeStep()
     return ok;
 }
 
+bool CheckNativeEffectSuppressAndRadius()
+{
+    bool ok = true;
+    EditorNativeEffectFrame nf;
+    nf.hasEffect = true;
+    qray::fx::EffectBinding b;
+    ok &= Check(ShouldSuppressEntityFxPreviewModel(false, nf, true, nullptr, true),
+                "suppresses preview model when no wanted model exists");
+    ok &= Check(!ShouldSuppressEntityFxPreviewModel(true, nf, true, &b, true),
+                "keeps wanted preview model visible by default");
+    nf.hidePreviewModel = true;
+    ok &= Check(ShouldSuppressEntityFxPreviewModel(true, nf, true, &b, false),
+                "suppresses preview model when native frame hides it");
+    ok &= Check(!ShouldSuppressEntityFxPreviewModel(true, nf, false, &b, false),
+                "ignores native hidePreviewModel when native preview is disabled");
+    nf.hidePreviewModel = false;
+    b.hideOriginal = true;
+    ok &= Check(ShouldSuppressEntityFxPreviewModel(true, nf, true, &b, true),
+                "suppresses preview model when hideOriginal and applyHideInPreview are enabled");
+    ok &= Check(!ShouldSuppressEntityFxPreviewModel(true, nf, true, &b, false),
+                "keeps preview model when applyHideInPreview is disabled");
+    b.enabled = false;
+    ok &= Check(!ShouldSuppressEntityFxPreviewModel(true, nf, true, &b, true),
+                "disabled binding does not suppress preview model even with hideOriginal");
+    ok &= Check(Near(ComputeNativeEffectPreviewModifiers(&b, true).lightIntensityScale, 1.0f, 1e-5f),
+                "disabled binding restores default identity native modifiers");
+
+    EditorNativeEffectFrame rf;
+    EditorNativeEffectSprite s;
+    s.origin[0] = 20.0f;
+    s.width = 8.0f;
+    s.height = 6.0f;
+    rf.sprites.push_back(s);
+    const float est = EstimateNativeEffectReferenceRadiusUnits(rf);
+    ok &= Check(Near(est, 25.0f, 1e-3f),
+                "EstimateNativeEffectReferenceRadiusUnits uses local sprite half-diagonal");
+    rf.referenceRadiusUnits = 42.0f;
+    ok &= Check(Near(EstimateNativeEffectReferenceRadiusUnits(rf), 42.0f, 1e-3f),
+                "EstimateNativeEffectReferenceRadiusUnits honors explicit referenceRadiusUnits");
+    return ok;
+}
+
+bool CheckNativeEffectRasterAndRaytracedGeometry(const EntityFxPreviewFrame &previewFrame,
+                                                 const EditorCameraBasis &cam)
+{
+    bool ok = true;
+    EditorNativeEffectFrame nf;
+    nf.hasEffect = true;
+    EditorNativeEffectSprite nearSp;
+    nearSp.materialName = "fx/fire";
+    nearSp.origin[1] = 10.0f;
+    nearSp.width = 4.0f;
+    nearSp.height = 4.0f;
+    nearSp.color[0] = 1.0f;
+    nearSp.color[1] = 0.5f;
+    nearSp.color[2] = 0.0f;
+    nearSp.color[3] = 0.8f;
+    nearSp.emissive = 2.0f;
+    nearSp.blend = EditorNativeEffectBlend::Additive;
+
+    EditorNativeEffectSprite farSp = nearSp;
+    farSp.origin[1] = 20.0f;
+    farSp.orientation = EditorNativeEffectOrientation::VelocityAligned;
+    farSp.axisUp[0] = 1.0f;
+    farSp.axisUp[2] = 0.0f;
+
+    EditorNativeEffectSprite customSp;
+    customSp.materialName = "fx/ring";
+    customSp.orientation = EditorNativeEffectOrientation::CustomQuad;
+    customSp.blend = EditorNativeEffectBlend::Alpha;
+    customSp.width = 6.0f;
+    customSp.height = 6.0f;
+
+    EditorNativeEffectSprite beamSp;
+    beamSp.materialName = "fx/beam";
+    beamSp.orientation = EditorNativeEffectOrientation::Beam;
+    beamSp.origin[0] = -4.0f;
+    beamSp.origin[1] = -10.0f;
+    beamSp.endOrigin[0] = 12.0f;
+    beamSp.endOrigin[1] = -10.0f;
+    beamSp.width = 2.0f;
+    beamSp.blend = EditorNativeEffectBlend::AdditiveOne;
+
+    nf.sprites = { nearSp, farSp, customSp, beamSp };
+
+    EditorNativeEffectMesh rasterMesh;
+    rasterMesh.materialName = "fx/shell";
+    rasterMesh.vertices.resize(3u);
+    rasterMesh.vertices[0].position[0] = 0.0f;
+    rasterMesh.vertices[1].position[0] = 40.0f;
+    rasterMesh.vertices[2].position[1] = 40.0f;
+    rasterMesh.vertices[0].normal[2] = 1.0f;
+    rasterMesh.vertices[1].normal[2] = 1.0f;
+    rasterMesh.vertices[2].normal[2] = 1.0f;
+    rasterMesh.indices = { 0u, 1u, 2u };
+    rasterMesh.blend = EditorNativeEffectBlend::Opaque;
+    nf.meshes.push_back(rasterMesh);
+
+    EditorNativeEffectMesh rtMesh = rasterMesh;
+    rtMesh.raytraced = true;
+    rtMesh.twoSided = true;
+    rtMesh.emissive = 1.5f;
+    rtMesh.blend = EditorNativeEffectBlend::AlphaTested;
+    nf.meshes.push_back(rtMesh);
+
+    NativeEffectPreviewModifiers mods;
+    mods.colorScale = 2.0f;
+    mods.emissiveScale = 1.5f;
+    mods.vertexColorGamma = true;
+
+    std::vector<NativeEffectRasterBatch> batches;
+    BuildNativeEffectRasterBatches(nf, previewFrame, cam, mods, batches);
+    ok &= Check(batches.size() == 4u,
+                "BuildNativeEffectRasterBatches emits opaque mesh before merged/sorted translucent sprites");
+    if (batches.size() == 4u)
+    {
+        ok &= Check(batches[0].materialName == "fx/shell",
+                    "opaque raster mesh is emitted before translucent sprites");
+        ok &= Check(batches[1].materialName == "fx/fire" && batches[1].vertices.size() == 8u,
+                    "adjacent matching additive sprites merge into one batch");
+        ok &= Check(batches[2].materialName == "fx/ring" && batches[3].materialName == "fx/beam",
+                    "remaining translucent sprites preserve far-to-near order");
+        if (batches[1].vertices.size() == 8u)
+        {
+            const float yFirst = batches[1].vertices[0].position[1];
+            const float ySecond = batches[1].vertices[4].position[1];
+            ok &= Check(yFirst > ySecond,
+                        "translucent sprites sort far-to-near along camera forward");
+            ok &= Check(Near(batches[1].color[0], 6.0f, 1e-3f),
+                        "HDR batch color captures colorScale * emissive * emissiveScale peak");
+            const uint32_t packed = batches[1].vertices[0].packedColor;
+            const uint32_t green8 = (packed >> 8u) & 0xFFu;
+            const float expectedGamma = std::pow(0.5f, 1.0f / 2.2f) * 255.0f;
+            ok &= Check(std::fabs(float(green8) - expectedGamma) <= 1.5f,
+                        "packedColor encodes linear RGB with inverse gamma for RsRasterizer.vert");
+        }
+    }
+
+    mods.hideOriginal = true;
+    BuildNativeEffectRasterBatches(nf, previewFrame, cam, mods, batches);
+    ok &= Check(batches.empty(),
+                "hideOriginal skips affected native sprites and raster meshes");
+
+    mods.hideOriginal = false;
+    std::vector<NativeEffectRaytracedMeshUpload> rtOut;
+    BuildNativeEffectRaytracedMeshes(nf, previewFrame, mods, rtOut);
+    ok &= Check(rtOut.size() == 1u && rtOut[0].vertices.size() == 6u &&
+                    rtOut[0].indices.size() == 6u,
+                "twoSided raytraced mesh duplicates vertices and reverses backface indices");
+    if (rtOut.size() == 1u && rtOut[0].vertices.size() == 6u)
+    {
+        ok &= Check(Near(rtOut[0].vertices[3].normal[2], -1.0f, 1e-4f) &&
+                        rtOut[0].indices[4] == 5u && rtOut[0].indices[5] == 4u,
+                    "duplicated raytraced backface negates normals and flips winding");
+        ok &= Check(Near(rtOut[0].vertices[1].position[0], 0.5f, 1e-4f),
+                    "raytraced mesh converts local units at visualScale to world meters");
+    }
+    return ok;
+}
+
+bool CheckNativeEffectLightsAndDistortions(const EntityFxPreviewFrame &previewFrame)
+{
+    bool ok = true;
+    EditorNativeEffectFrame nf;
+    nf.hasEffect = true;
+    EditorNativeEffectLight l;
+    l.origin[0] = 4.0f;
+    l.color[0] = 1.0f;
+    l.color[1] = 0.5f;
+    l.color[2] = 0.2f;
+    l.intensity = 100.0f;
+    l.radius = 10.0f;
+    l.isSpot = true;
+    l.direction[0] = 1.0f;
+    l.coneInnerDeg = 20.0f;
+    l.coneOuterDeg = 40.0f;
+    nf.lights.push_back(l);
+
+    EditorNativeEffectDistortion dShock;
+    dShock.type = QR_DISTORTION_TYPE_SHOCKWAVE;
+    dShock.origin[0] = 4.0f;
+    dShock.radius = 20.0f;
+    dShock.height = 8.0f;
+    dShock.frequency = 6.0f;
+    dShock.speed = 2.0f;
+    dShock.seed = 0.75f;
+    nf.distortions.push_back(dShock);
+
+    EditorNativeEffectDistortion dBox;
+    dBox.type = QR_DISTORTION_TYPE_HEAT_BOX;
+    dBox.boxSize[0] = 40.0f;
+    dBox.boxSize[1] = 20.0f;
+    dBox.boxSize[2] = 10.0f;
+    nf.distortions.push_back(dBox);
+
+    qray::fx::EffectBinding binding;
+    binding.hideOriginal = true;
+    binding.keepOriginalLight = true;
+    binding.originalLightColorTint[0] = 0.5f;
+    binding.originalLightIntensityScale = 2.0f;
+    binding.originalLightRadiusScale = 1.5f;
+    const NativeEffectPreviewModifiers modsKeep =
+        ComputeNativeEffectPreviewModifiers(&binding, true);
+
+    std::vector<EditorLight> lights;
+    BuildNativeEffectPreviewLights(nf, previewFrame, modsKeep, 7u, lights);
+    ok &= Check(lights.size() == 1u,
+                "keepOriginalLight preserves native light when hideOriginal is set");
+    if (lights.size() == 1u)
+    {
+        ok &= Check(Near(lights[0].position[0], 2.0f, 1e-4f),
+                    "local light origin scales by visualScale");
+        ok &= Check(Near(lights[0].intensity, 50.0f, 1e-3f),
+                    "local light intensity scales by visualScale^2 * originalLightIntensityScale");
+        ok &= Check(Near(lights[0].radius, 7.5f, 1e-4f),
+                    "local light radius scales by visualScale * originalLightRadiusScale");
+        ok &= Check(Near(lights[0].tint[0], 0.5f, 1e-4f) && lights[0].spot &&
+                        lights[0].cluster == 7u,
+                    "light applies originalLightColorTint, spot flag, and default cluster");
+    }
+
+    binding.keepOriginalLight = false;
+    const NativeEffectPreviewModifiers modsDrop =
+        ComputeNativeEffectPreviewModifiers(&binding, true);
+    BuildNativeEffectPreviewLights(nf, previewFrame, modsDrop, 7u, lights);
+    ok &= Check(lights.empty(),
+                "hideOriginal without keepOriginalLight suppresses native lights");
+
+    std::vector<QrDistortionPrimitive> dist;
+    BuildNativeEffectPreviewDistortions(nf, previewFrame, NativeEffectPreviewModifiers{}, dist);
+    ok &= Check(dist.size() == 2u, "builds both shockwave and heat box distortion primitives");
+    if (dist.size() == 2u)
+    {
+        ok &= Check(Near(dist[0].position.data[0], 2.0f / kEditorUnitsPerMeter, 1e-4f) &&
+                        Near(dist[0].radius, 10.0f / kEditorUnitsPerMeter, 1e-4f) &&
+                        Near(dist[0].frequency, 12.0f, 1e-4f) &&
+                        Near(dist[0].speed, 1.0f, 1e-4f) &&
+                        Near(dist[0].seed, 0.75f, 1e-4f),
+                    "shockwave distortion scales position/radius/frequency/speed to world meters");
+        ok &= Check(dist[1].type == QR_DISTORTION_TYPE_HEAT_BOX &&
+                        Near(dist[1].axis.data[0], 10.0f / kEditorUnitsPerMeter, 1e-4f) &&
+                        Near(dist[1].height, 5.0f / kEditorUnitsPerMeter, 1e-4f),
+                    "heat box distortion converts boxSize to metric half-extents and height");
+    }
+    BuildNativeEffectPreviewDistortions(nf, previewFrame, modsDrop, dist);
+    ok &= Check(dist.empty(), "hideOriginal suppresses affected native distortions");
+    return ok;
+}
+
+bool CheckNativeEffectAdapterRoundTrip()
+{
+    const EditorFormatAdapter *prev = GetEditorFormatAdapter();
+    const bool hadPrev = prev != nullptr;
+    EditorFormatAdapter saved = hadPrev ? *prev : EditorFormatAdapter{};
+
+    static int s_resetCalls = 0;
+    s_resetCalls = 0;
+    EditorFormatAdapter adapter;
+    adapter.evaluateNativeEffectPreview = [](const EditorNativeEffectEvalRequest &req,
+                                             EditorNativeEffectFrame &out) -> bool {
+        out.hasEffect = (req.matchKey == "imp_fireball");
+        out.isOneShotEvent = (req.eventFilter == "impact");
+        return out.hasEffect;
+    };
+    adapter.resetNativeEffectPreview = []() { ++s_resetCalls; };
+    RegisterEditorFormatAdapter(adapter);
+
+    const EditorFormatAdapter *active = GetEditorFormatAdapter();
+    bool ok = Check(active != nullptr && active->evaluateNativeEffectPreview != nullptr &&
+                        active->resetNativeEffectPreview != nullptr,
+                    "EditorFormatAdapter stores native effect preview hooks");
+    if (ok)
+    {
+        EditorNativeEffectEvalRequest req;
+        req.matchKey = "imp_fireball";
+        req.eventFilter = "impact";
+        EditorNativeEffectFrame out;
+        ok &= Check(active->evaluateNativeEffectPreview(req, out) && out.hasEffect &&
+                        out.isOneShotEvent,
+                    "registered evaluateNativeEffectPreview hook returns expected native frame");
+        active->resetNativeEffectPreview();
+        ok &= Check(s_resetCalls == 1, "registered resetNativeEffectPreview hook invokes callback");
+    }
+
+    if (hadPrev)
+    {
+        RegisterEditorFormatAdapter(saved);
+    }
+    else
+    {
+        UnregisterEditorFormatAdapter();
+    }
+    return ok;
+}
+
+bool TestNativeEffectPreviewPipelineAndModifiers()
+{
+    const EditorCameraBasis cam = MakeEntityFxTestCamera();
+    const float centerUnits[3] = { 0.0f, 0.0f, 0.0f };
+    const float identityRot[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+    };
+    const float zeroVec[3] = {};
+    const EntityFxPreviewFrame previewFrame =
+        BuildEntityFxPreviewFrame(centerUnits, 0.5f, identityRot, zeroVec, zeroVec, false);
+
+    bool ok = Check(Near(previewFrame.visualScale, 0.5f, 1e-5f),
+                    "BuildEntityFxPreviewFrame keeps modelScale when hasModel is false");
+    ok &= CheckNativeEffectSuppressAndRadius();
+    ok &= CheckNativeEffectRasterAndRaytracedGeometry(previewFrame, cam);
+    ok &= CheckNativeEffectLightsAndDistortions(previewFrame);
+    ok &= CheckNativeEffectAdapterRoundTrip();
+    return ok;
+}
+
 constexpr TestFn kTests[] = {
     TestMarqueeVisibilityAndSelection,
     TestMixedAggregationAndBatchOverwrite,
@@ -21769,6 +22087,7 @@ constexpr TestFn kTests[] = {
     TestRuntimeStepEntityEffectsResolvesParticleTexture,
     TestExtraMaterialCatalogAndYamlPersistence,
     TestCollectLevelEntityFxObservationsAndRuntimeStep,
+    TestNativeEffectPreviewPipelineAndModifiers,
 };
 
 } // namespace

@@ -898,6 +898,8 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "entity_fx.auto_save", "Auto-Save Live", "Automatically write qray.effects.yaml 150ms after an edit during Play Level." },
     { "entity_fx.preview_light", "Preview Light", "Show the viewport preview fill light." },
     { "entity_fx.preview_autorotate", "Auto-Rotate", "Slowly rotate the preview model." },
+    { "entity_fx.show_native_preview", "Show Native Effect", "Preview the game's original native effect provided by the host adapter." },
+    { "entity_fx.apply_hide_original", "Apply Hide Original", "Apply the binding's Hide Original / Keep Original Light flags inside the preview." },
     { "entity_fx.name", "Binding Name", "Display name of this entity effect binding." },
     { "entity_fx.section", "Section", "YAML section for this binding: entity effects or event bindings." },
     { "entity_fx.match_type", "Match Type", "Key type to match: classname, model, particle declaration, or event." },

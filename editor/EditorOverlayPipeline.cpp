@@ -1645,6 +1645,10 @@ void EditorOverlayCache::Destroy(QrInstance instance)
         {
             qrDestroyMaterial(instance, m_cutoutBackingMaterial);
         }
+        if (m_softParticleFallbackMaterial != QR_NO_MATERIAL)
+        {
+            qrDestroyMaterial(instance, m_softParticleFallbackMaterial);
+        }
         for (auto &kv : m_overlayMaterials)
         {
             if (kv.second != QR_NO_MATERIAL)
@@ -1659,6 +1663,7 @@ void EditorOverlayCache::Destroy(QrInstance instance)
 void EditorOverlayCache::ResetHandlesOnly()
 {
     m_cutoutBackingMaterial = QR_NO_MATERIAL;
+    m_softParticleFallbackMaterial = QR_NO_MATERIAL;
     m_overlayMaterials.clear();
     m_staticEmissiveOverlays.clear();
     InvalidateSceneTextureIndex();
@@ -1947,6 +1952,52 @@ QrMaterial EditorOverlayCache::GetCutoutBackingMaterial(QrInstance instance)
     info.textures.pDataRoughnessMetallicEmission = rme.data();
     qrCreateMaterial(instance, &info, &m_cutoutBackingMaterial);
     return m_cutoutBackingMaterial;
+}
+
+QrMaterial EditorOverlayCache::GetSoftParticleFallbackMaterial(QrInstance instance)
+{
+    if (instance == nullptr)
+    {
+        return QR_NO_MATERIAL;
+    }
+    if (m_softParticleFallbackMaterial != QR_NO_MATERIAL)
+    {
+        return m_softParticleFallbackMaterial;
+    }
+
+    static constexpr uint32_t kSize = 64u;
+    const size_t pxCount = size_t(kSize) * size_t(kSize);
+    std::vector<uint8_t> albedo(pxCount * 4u);
+    std::vector<uint8_t> rme(pxCount * 4u, 0u);
+    for (uint32_t y = 0u; y < kSize; ++y)
+    {
+        const float v = ((float(y) + 0.5f) / float(kSize)) * 2.0f - 1.0f;
+        for (uint32_t x = 0u; x < kSize; ++x)
+        {
+            const float u = ((float(x) + 0.5f) / float(kSize)) * 2.0f - 1.0f;
+            const float r2 = std::min(1.0f, u * u + v * v);
+            const float falloff = 1.0f - r2;
+            const float a = falloff * falloff;
+            const uint8_t alpha8 = uint8_t(std::clamp(std::lround(a * 255.0f), 0l, 255l));
+            const size_t off = (size_t(y) * size_t(kSize) + size_t(x)) * 4u;
+            albedo[off + 0u] = 255u;
+            albedo[off + 1u] = 255u;
+            albedo[off + 2u] = 255u;
+            albedo[off + 3u] = alpha8;
+            rme[off + 0u] = 255u;
+            rme[off + 2u] = alpha8;
+        }
+    }
+
+    QrMaterialCreateInfo info = {};
+    info.size = { kSize, kSize };
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    info.addressModeU = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeV = QR_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.textures.pDataAlbedoAlpha = albedo.data();
+    info.textures.pDataRoughnessMetallicEmission = rme.data();
+    qrCreateMaterial(instance, &info, &m_softParticleFallbackMaterial);
+    return m_softParticleFallbackMaterial;
 }
 
 QrMaterial EditorOverlayCache::GetOverlayStageMaterial(

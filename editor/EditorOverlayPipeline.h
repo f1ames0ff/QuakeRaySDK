@@ -349,6 +349,7 @@ public:
     std::vector<EditorOverlayParallelSlot> &ParallelSlots() { return m_parallelSlots; }
 
     QrMaterial GetCutoutBackingMaterial(QrInstance instance);
+    QrMaterial GetSoftParticleFallbackMaterial(QrInstance instance);
     QrMaterial GetOverlayStageMaterial(QrInstance instance, const EditorAssetSource &assets,
                                        const EditorScene &scene,
                                        const EditorOverlayMaterialRequest &request);
@@ -368,6 +369,7 @@ private:
                                           size_t index);
 
     QrMaterial m_cutoutBackingMaterial = QR_NO_MATERIAL;
+    QrMaterial m_softParticleFallbackMaterial = QR_NO_MATERIAL;
     std::unordered_map<std::string, QrMaterial> m_overlayMaterials;
     std::unordered_map<std::string, int32_t> m_sceneTextureIndexByLowerName;
     const std::vector<EditorTexture> *m_cachedTexturesOwner = nullptr;

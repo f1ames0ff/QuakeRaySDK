@@ -28,6 +28,7 @@
 #include "EditorGizmo.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
+#include "EditorNativeEffectPreview.h"
 #include "EditorSpatial.h"
 
 #include <algorithm>
@@ -1261,6 +1262,11 @@ bool EditorApp::IsModelPreviewActive() const
            (!m_previewModel.skins.empty() || m_previewModel.hasMultiSections) && !m_choosingMode;
 }
 
+bool EditorApp::IsPreviewStageActive() const
+{
+    return IsModelPreviewActive() || IsEntityFxPreviewActive();
+}
+
 bool EditorApp::IsPreviewAutoRotateEnabled() const
 {
     return m_editorMode == EditorMode::Effects ? m_entityFx.previewAutoRotate : m_previewAutoRotate;
@@ -1268,7 +1274,7 @@ bool EditorApp::IsPreviewAutoRotateEnabled() const
 
 bool EditorApp::IsModelOrbitMode() const
 {
-    return IsModelPreviewActive() && m_showPanel && !HasModalOpen();
+    return IsPreviewStageActive() && m_showPanel && !HasModalOpen();
 }
 
 void EditorApp::ResetPreviewView()
@@ -1793,8 +1799,8 @@ int32_t EditorApp::FindBoundLightIndexForEntityName(const std::string &entityNam
     return idx;
 }
 
-void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
-                                     float outRotation[3][3]) const
+void EditorApp::ComputePreviewStageCenterAndRotation(float outCenter[3],
+                                                     float outRotation[3][3]) const
 {
     const EditorCameraBasis cam = CameraBasis();
     const float clientW = cam.viewportWidth > 1.0f ? cam.viewportWidth : 1.0f;
@@ -1810,9 +1816,15 @@ void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
                           cam.right[axis] * rightOffset + cam.up[axis] * upOffset;
     }
 
+    ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
+}
+
+void EditorApp::ComputePreviewPose(float outCenter[3], float &outScale,
+                                     float outRotation[3][3]) const
+{
+    ComputePreviewStageCenterAndRotation(outCenter, outRotation);
     const float radius = ComputeStablePreviewModelRadius(m_previewModel);
     outScale = kPreviewWorldRadius / radius;
-    ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, outRotation);
 }
 
 EntityFxPreviewFrame EditorApp::ComputeEntityFxPreviewFrame() const
@@ -1821,10 +1833,12 @@ EntityFxPreviewFrame EditorApp::ComputeEntityFxPreviewFrame() const
     float modelScale = 1.0f;
     float rotation[3][3] = {};
     float frameCenterRaw[3] = {};
-    const bool hasModel = IsModelPreviewActive();
+    const bool hasModel = ShouldRenderEntityFxPreviewModel();
+    ComputePreviewStageCenterAndRotation(centerUnits, rotation);
     if (hasModel)
     {
-        ComputePreviewPose(centerUnits, modelScale, rotation);
+        const float radius = ComputeStablePreviewModelRadius(m_previewModel);
+        modelScale = kPreviewWorldRadius / radius;
         if (!m_previewModel.frames.empty())
         {
             const size_t frameIdx = std::clamp<size_t>(
@@ -1834,12 +1848,10 @@ EntityFxPreviewFrame EditorApp::ComputeEntityFxPreviewFrame() const
     }
     else
     {
-        const EditorCameraBasis cam = CameraBasis();
-        for (int a = 0; a < 3; ++a)
-        {
-            centerUnits[a] = cam.origin[a] + cam.forward[a] * 96.0f;
-        }
-        ComputePreviewOrbitRotation(cam, m_previewYaw, m_previewPitch, rotation);
+        const float refRadius =
+            m_entityFx.nativeReferenceRadiusUnits > 1e-3f ? m_entityFx.nativeReferenceRadiusUnits
+                                                          : 16.0f;
+        modelScale = kPreviewWorldRadius / refRadius;
     }
     return BuildEntityFxPreviewFrame(centerUnits, modelScale, rotation, frameCenterRaw,
                                      m_entityFx.previewMotionOffsetUnits, hasModel);
@@ -2627,6 +2639,10 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     {
         return;
     }
+    if (IsEntityFxPreviewActive() && !ShouldRenderEntityFxPreviewModel())
+    {
+        return;
+    }
 
     const size_t frameIdx =
         std::clamp<size_t>(size_t(std::max(0, m_previewModelFrame)), 0,
@@ -2685,7 +2701,15 @@ void EditorApp::BuildPreviewLight(EditorLight &outLight) const
     float worldCenter[3] = {};
     float scale = 1.0f;
     float rotation[3][3] = {};
-    ComputePreviewPose(worldCenter, scale, rotation);
+    if (IsEntityFxPreviewActive())
+    {
+        const EntityFxPreviewFrame fxFrame = ComputeEntityFxPreviewFrame();
+        std::copy_n(fxFrame.worldCenter, 3, worldCenter);
+    }
+    else
+    {
+        ComputePreviewPose(worldCenter, scale, rotation);
+    }
     (void)scale;
     (void)rotation;
 
@@ -2875,6 +2899,12 @@ void EditorApp::UnloadSceneResources()
     m_previewSubFrame = 0;
     m_previewAnimTime = 0.0f;
     m_previewLevelEntityDtalLights.clear();
+    ResetNativeEntityFxPreviewState(true);
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+        adapter != nullptr && adapter->resetNativeEffectPreview != nullptr)
+    {
+        adapter->resetNativeEffectPreview();
+    }
     ResetPhysicsRuntimeResources();
 
     m_previewMaterialBakes.Destroy(m_instance);
@@ -3432,7 +3462,7 @@ void EditorApp::DrawPerfOverlayIfEnabled()
 
 void EditorApp::AdvancePreviewModelMotion(float deltaSeconds)
 {
-    if (IsModelPreviewActive() && IsPreviewAutoRotateEnabled() && !m_previewModelDragging &&
+    if (IsPreviewStageActive() && IsPreviewAutoRotateEnabled() && !m_previewModelDragging &&
         !m_previewPanDragging)
     {
         m_previewYaw += deltaSeconds * 0.65f;
@@ -4236,6 +4266,7 @@ void EditorApp::SubmitDynamicSceneLayers(double currentTime, float cameraFar, bo
         UploadOverlayGeometry(float(currentTime));
     }
     UploadPreviewModel(float(currentTime));
+    UploadNativeEffectPreviewGeometry();
     m_previewLevelEntityDtalLights.clear();
     if (!isolateModel)
     {
@@ -4279,7 +4310,7 @@ void EditorApp::SubmitSceneFrame()
 
     const float up[3] = { 0.0f, 0.0f, 1.0f };
     const float sceneExtent = ComputeSceneExtent(m_scene);
-    const bool previewActive = IsModelPreviewActive();
+    const bool previewActive = IsPreviewStageActive();
     const bool isolateModel = previewActive && m_previewIsolateModel;
     const float worldNear = std::clamp(sceneExtent * 0.0005f, 1.0f, 2.5f);
 
@@ -5529,6 +5560,21 @@ void EditorApp::UploadDistortions()
     if (IsEntityFxPreviewActive())
     {
         m_entityFx.previewRuntime.CollectDistortions(extras);
+        if (m_entityFx.showNativePreview && m_entityFx.nativePreview.hasEffect)
+        {
+            const qray::fx::EffectBinding *binding =
+                (m_entityFx.selectedBinding >= 0 &&
+                 size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+                    ? &m_entityFx.bindings[size_t(m_entityFx.selectedBinding)]
+                    : nullptr;
+            const NativeEffectPreviewModifiers mods =
+                ComputeNativeEffectPreviewModifiers(binding, m_entityFx.applyHideInPreview);
+            std::vector<QrDistortionPrimitive> nativeDistortions;
+            BuildNativeEffectPreviewDistortions(m_entityFx.nativePreview,
+                                                ComputeEntityFxPreviewFrame(), mods,
+                                                nativeDistortions);
+            extras.insert(extras.end(), nativeDistortions.begin(), nativeDistortions.end());
+        }
     }
 
     const QrResult result =
@@ -5562,16 +5608,17 @@ void EditorApp::UploadLights()
         UploadTorchLight(lastResult);
     }
 
-    const bool previewFillLight = (m_editorMode == EditorMode::Effects)
-                                      ? m_entityFx.previewLight
-                                      : m_previewLight;
-    if (IsModelPreviewActive() && previewFillLight && lastResult == QR_SUCCESS)
+    const bool showFillLight = (m_editorMode == EditorMode::Effects)
+                                   ? (IsPreviewStageActive() && m_entityFx.previewLight)
+                                   : (IsModelPreviewActive() && m_previewLight);
+    if (showFillLight && lastResult == QR_SUCCESS)
     {
         UploadPreviewLight(lastResult);
     }
     if (IsEntityFxPreviewActive() && m_instance != nullptr)
     {
         m_entityFx.previewRuntime.SubmitLights(m_instance);
+        UploadNativeEffectPreviewLights(lastResult);
     }
 
     if (lastResult != QR_SUCCESS)
@@ -7355,7 +7402,7 @@ void EditorApp::UpdateHoverPick()
 
     UpdatePhysicsGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
 
-    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()) ||
+    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsPreviewStageActive()) ||
         DispatchModeSpecificHover())
     {
         return;
@@ -8209,7 +8256,7 @@ void EditorApp::DrawSelectionOverlay()
     }
 
     const EditorCameraBasis cam = CameraBasis();
-    const bool showWorldExtras = !m_choosingMode && !IsModelPreviewActive();
+    const bool showWorldExtras = !m_choosingMode && !IsPreviewStageActive();
     if (showWorldExtras && m_editorMode == EditorMode::Material)
     {
         const MaterialPickOutlineState state{

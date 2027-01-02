@@ -18,6 +18,7 @@
 #include "EditorApp.h"
 #include "EditorFxWidgets.h"
 #include "EditorGui.h"
+#include "EditorNativeEffectPreview.h"
 #include "EditorSession.h"
 #include "EditorViewport.h"
 
@@ -384,6 +385,7 @@ void EditorApp::LoadEffectsSession()
     m_entityFx.previewDocDirty = true;
     m_entityFx.mapDocDirty = true;
     m_entityFx.previewRuntime.Reset();
+    ResetNativeEntityFxPreviewState(true);
 
     if (!m_entityFx.bindings.empty())
     {
@@ -780,6 +782,12 @@ std::string EditorApp::ResolveEntityFxWantedModelPath(const std::string &modelPa
     {
         return modelPath;
     }
+    if (m_entityFx.showNativePreview && m_entityFx.nativePreview.hasEffect &&
+        !m_entityFx.nativePreview.hidePreviewModel &&
+        !m_entityFx.nativePreview.previewModelPath.empty())
+    {
+        return m_entityFx.nativePreview.previewModelPath;
+    }
     if (m_entityFx.selectedBinding >= 0 &&
         size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
     {
@@ -806,6 +814,24 @@ std::string EditorApp::ResolveEntityFxWantedModelPath(const std::string &modelPa
         }
     }
     return {};
+}
+
+bool EditorApp::ShouldRenderEntityFxPreviewModel() const
+{
+    if (!IsModelPreviewActive())
+    {
+        return false;
+    }
+    const std::string wanted = ResolveEntityFxWantedModelPath({});
+    const bool hasWantedModel = !wanted.empty() && SameModelKey(m_previewModelPath, wanted);
+    const qray::fx::EffectBinding *binding =
+        (m_entityFx.selectedBinding >= 0 &&
+         size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+            ? &m_entityFx.bindings[size_t(m_entityFx.selectedBinding)]
+            : nullptr;
+    return !ShouldSuppressEntityFxPreviewModel(hasWantedModel, m_entityFx.nativePreview,
+                                               m_entityFx.showNativePreview, binding,
+                                               m_entityFx.applyHideInPreview);
 }
 
 bool EditorApp::TrySelectEntityFxPreviewModel(const std::string &wanted)
@@ -835,31 +861,46 @@ void EditorApp::EnsureEntityFxPreviewModel(const std::string &modelPath)
         return;
     }
     const std::string wanted = ResolveEntityFxWantedModelPath(modelPath);
-    if (m_previewModelLoaded && (wanted.empty() || SameModelKey(m_previewModelPath, wanted)))
+    if (wanted.empty())
     {
         return;
     }
-    if (!m_previewModelLoaded && !wanted.empty() && wanted == m_entityFx.previewFailedModel)
+    if (m_previewModelLoaded && SameModelKey(m_previewModelPath, wanted))
     {
         return;
     }
-    if (TrySelectEntityFxPreviewModel(wanted))
+    if (wanted == m_entityFx.previewFailedModel)
     {
         return;
     }
-    if (!m_previewModelLoaded)
+    TrySelectEntityFxPreviewModel(wanted);
+}
+
+void EditorApp::ResetNativeEntityFxPreviewState(bool bumpGeneration)
+{
+    m_entityFx.nativePreview = EditorNativeEffectFrame{};
+    m_entityFx.nativeReferenceRadiusUnits = 16.0f;
+    m_entityFx.nativeLastEventSimTime = -1.0;
+    m_entityFx.nativeResetRequested = true;
+    m_entityFx.nativeAutoTriggeredForSelection = false;
+    if (bumpGeneration)
     {
-        LoadFallbackEntityFxPreviewModel();
+        ++m_entityFx.nativeSelectionGeneration;
     }
 }
 
 void EditorApp::SelectEntityFxBinding(int32_t idx, bool updatePreviewModel)
 {
+    const bool bindingChanged = (idx != m_entityFx.selectedBinding);
     if (idx < 0 || size_t(idx) >= m_entityFx.bindings.size())
     {
         m_entityFx.selectedBinding = -1;
         m_entityFx.selectedSlot = -1;
         m_entityFx.previewDocDirty = true;
+        if (bindingChanged)
+        {
+            ResetNativeEntityFxPreviewState(true);
+        }
         return;
     }
     m_entityFx.selectedBinding = idx;
@@ -868,6 +909,10 @@ void EditorApp::SelectEntityFxBinding(int32_t idx, bool updatePreviewModel)
     m_entityFx.previewRuntime.Reset();
     m_entityFx.previewHasPrevOrigin = false;
     m_entityFx.previewDocDirty = true;
+    if (bindingChanged)
+    {
+        ResetNativeEntityFxPreviewState(true);
+    }
     if (updatePreviewModel)
     {
         if (!b.previewModel.empty())
@@ -1071,6 +1116,8 @@ void EditorApp::StepMapEntityEffects(float deltaSeconds)
 
 void EditorApp::TriggerEntityFxPreviewEvent()
 {
+    ++m_entityFx.nativeEventTriggerCount;
+    m_entityFx.nativeLastEventSimTime = m_entityFx.previewSimTime;
     if (m_entityFx.selectedBinding < 0 ||
         size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
     {
@@ -1173,6 +1220,7 @@ void EditorApp::ResetActiveEntityFx()
             : std::clamp(m_entityFx.selectedBinding, 0, int32_t(m_entityFx.bindings.size()) - 1);
     m_entityFx.selectedSlot = -1;
     m_entityFx.previewRuntime.Reset();
+    ResetNativeEntityFxPreviewState(true);
     m_entityFx.previewHasPrevOrigin = false;
     m_entityFx.previewDocDirty = true;
     m_entityFx.mapDocDirty = true;
@@ -1188,39 +1236,42 @@ void EditorApp::StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &ca
         cam.origin[1] / kEditorUnitsPerMeter,
         cam.origin[2] / kEditorUnitsPerMeter,
     };
-    if (m_entityFx.selectedBinding < 0 ||
-        size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
+    const bool hasBinding = m_entityFx.selectedBinding >= 0 &&
+                            size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size();
+    if (!hasBinding)
     {
         m_entityFx.previewRuntime.Step(m_entityFx.previewSimTime, dt, false, camMeters, nullptr, 0);
-        return;
     }
-    const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
-    qray::fx::EntityObservation obs = {};
-    obs.instanceId = 1;
-    obs.classname = b.matchType == qray::fx::EffectMatchType::Classname ? b.match.c_str() : "";
-    obs.model = b.matchType == qray::fx::EffectMatchType::Model
-                    ? b.match.c_str()
-                    : (b.previewModel.empty() ? m_previewModelPath.c_str() : b.previewModel.c_str());
-    obs.particleDecl = b.matchType == qray::fx::EffectMatchType::ParticleDecl
-                           ? b.match.c_str()
-                           : "";
-    obs.eventTag = b.eventFilter.empty() ? nullptr : b.eventFilter.c_str();
-    std::copy_n(m_entityFx.previewOrigin, 3, obs.origin);
-    std::copy_n(m_entityFx.previewPrevOrigin, 3, obs.prevOrigin);
-    std::copy_n(m_entityFx.previewVelocity, 3, obs.velocity);
-    std::copy_n(m_entityFx.previewForward, 3, obs.forward);
-    std::copy_n(m_entityFx.previewLeft, 3, obs.left);
-    std::copy_n(m_entityFx.previewUp, 3, obs.up);
-    std::copy_n(m_entityFx.previewForward, 3, obs.surfaceNormal);
-    obs.radius = 0.25f;
-    obs.prevDt = dt;
-    obs.cluster = m_entityFx.previewCluster;
-    obs.hasPrevOrigin = m_entityFx.previewHasPrevOrigin;
-    obs.simulatedTravelMeters = m_entityFx.previewSimulatedTravelMeters;
-    obs.transformValid = true;
-
-    m_entityFx.previewRuntime.Step(m_entityFx.previewSimTime, dt, false, camMeters, &obs, 1);
-    if (m_entityFx.autoPulseInterval <= 0.01f)
+    else
+    {
+        const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
+        qray::fx::EntityObservation obs = {};
+        obs.instanceId = 1;
+        obs.classname = b.matchType == qray::fx::EffectMatchType::Classname ? b.match.c_str() : "";
+        obs.model = b.matchType == qray::fx::EffectMatchType::Model
+                        ? b.match.c_str()
+                        : (b.previewModel.empty() ? m_previewModelPath.c_str() : b.previewModel.c_str());
+        obs.particleDecl = b.matchType == qray::fx::EffectMatchType::ParticleDecl
+                               ? b.match.c_str()
+                               : "";
+        obs.eventTag = b.eventFilter.empty() ? nullptr : b.eventFilter.c_str();
+        std::copy_n(m_entityFx.previewOrigin, 3, obs.origin);
+        std::copy_n(m_entityFx.previewPrevOrigin, 3, obs.prevOrigin);
+        std::copy_n(m_entityFx.previewVelocity, 3, obs.velocity);
+        std::copy_n(m_entityFx.previewForward, 3, obs.forward);
+        std::copy_n(m_entityFx.previewLeft, 3, obs.left);
+        std::copy_n(m_entityFx.previewUp, 3, obs.up);
+        std::copy_n(m_entityFx.previewForward, 3, obs.surfaceNormal);
+        obs.radius = 0.25f;
+        obs.prevDt = dt;
+        obs.cluster = m_entityFx.previewCluster;
+        obs.hasPrevOrigin = m_entityFx.previewHasPrevOrigin;
+        obs.simulatedTravelMeters = m_entityFx.previewSimulatedTravelMeters;
+        obs.transformValid = true;
+        m_entityFx.previewRuntime.Step(m_entityFx.previewSimTime, dt, false, camMeters, &obs, 1);
+    }
+    if ((!hasBinding && !m_entityFx.nativePreview.hasEffect) ||
+        m_entityFx.autoPulseInterval <= 0.01f)
     {
         return;
     }
@@ -1229,6 +1280,280 @@ void EditorApp::StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &ca
     {
         m_entityFx.autoPulseTimer = 0.0;
         TriggerEntityFxPreviewEvent();
+    }
+}
+
+void EditorApp::EvaluateNativeEntityFxPreview(float dt, const EditorCameraBasis &cam,
+                                              const EntityFxPreviewFrame &frame,
+                                              const float localVelocityUnits[3])
+{
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (!m_entityFx.showNativePreview || adapter == nullptr ||
+        adapter->evaluateNativeEffectPreview == nullptr)
+    {
+        m_entityFx.nativePreview = EditorNativeEffectFrame{};
+        m_entityFx.nativeReferenceRadiusUnits = 16.0f;
+        return;
+    }
+
+    EditorNativeEffectEvalRequest req;
+    if (m_entityFx.selectedBinding >= 0 &&
+        size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+    {
+        const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
+        req.section = uint8_t(b.section);
+        req.matchType = uint8_t(b.matchType);
+        req.matchKey = b.match;
+        req.eventFilter = b.eventFilter;
+        req.previewModel = b.previewModel;
+    }
+    else if (m_entityFx.hasSelectedCatalogItem)
+    {
+        const EntityFxCatalogItem &item = m_entityFx.selectedCatalogItem;
+        req.section = uint8_t(item.section);
+        req.matchType = uint8_t(item.matchType);
+        req.matchKey = item.matchKey;
+        req.eventFilter = item.defaultEvent;
+        req.previewModel = item.previewModel;
+    }
+    else
+    {
+        m_entityFx.nativePreview = EditorNativeEffectFrame{};
+        m_entityFx.nativeReferenceRadiusUnits = 16.0f;
+        return;
+    }
+
+    req.assets = &m_assets;
+    req.scene = &m_scene;
+    req.simTime = m_entityFx.previewSimTime;
+    req.deltaTime = dt;
+    req.eventAge = (m_entityFx.nativeLastEventSimTime >= 0.0)
+                       ? (m_entityFx.previewSimTime - m_entityFx.nativeLastEventSimTime)
+                       : -1.0;
+    req.eventTriggerCount = m_entityFx.nativeEventTriggerCount;
+    req.selectionGeneration = m_entityFx.nativeSelectionGeneration;
+    req.resetRequested = m_entityFx.nativeResetRequested;
+    req.motionMode = m_entityFx.motionMode;
+    req.flightSpeedUnits = std::max(0.5f, m_entityFx.flightSpeed) * kEditorUnitsPerMeter;
+    std::copy_n(frame.entityOriginUnits, 3, req.originUnits);
+    for (int a = 0; a < 3; ++a)
+    {
+        req.velocityUnits[a] = m_entityFx.previewVelocity[a] * kEditorUnitsPerMeter;
+        req.prevOriginUnits[a] = req.originUnits[a] - req.velocityUnits[a] * dt;
+    }
+    std::copy_n(frame.forward, 3, req.forward);
+    std::copy_n(frame.left, 3, req.left);
+    std::copy_n(frame.up, 3, req.up);
+    std::copy_n(localVelocityUnits, 3, req.localVelocityUnits);
+    req.visualScale = frame.visualScale;
+    std::copy_n(cam.origin, 3, req.cameraOriginUnits);
+    std::copy_n(cam.forward, 3, req.cameraForward);
+    std::copy_n(cam.right, 3, req.cameraRight);
+    std::copy_n(cam.up, 3, req.cameraUp);
+
+    m_entityFx.nativeResetRequested = false;
+    m_entityFx.nativePreview = EditorNativeEffectFrame{};
+    if (!adapter->evaluateNativeEffectPreview(req, m_entityFx.nativePreview) ||
+        !m_entityFx.nativePreview.hasEffect)
+    {
+        m_entityFx.nativePreview = EditorNativeEffectFrame{};
+        m_entityFx.nativeReferenceRadiusUnits = 16.0f;
+        return;
+    }
+
+    if (m_entityFx.nativePreview.isOneShotEvent && !m_entityFx.nativeAutoTriggeredForSelection)
+    {
+        m_entityFx.nativeAutoTriggeredForSelection = true;
+        ++m_entityFx.nativeEventTriggerCount;
+        m_entityFx.nativeLastEventSimTime = m_entityFx.previewSimTime;
+        req.eventAge = 0.0;
+        req.eventTriggerCount = m_entityFx.nativeEventTriggerCount;
+        req.resetRequested = false;
+        m_entityFx.nativePreview = EditorNativeEffectFrame{};
+        if (!adapter->evaluateNativeEffectPreview(req, m_entityFx.nativePreview) ||
+            !m_entityFx.nativePreview.hasEffect)
+        {
+            m_entityFx.nativePreview = EditorNativeEffectFrame{};
+            m_entityFx.nativeReferenceRadiusUnits = 16.0f;
+            return;
+        }
+    }
+
+    m_entityFx.nativeReferenceRadiusUnits =
+        EstimateNativeEffectReferenceRadiusUnits(m_entityFx.nativePreview);
+    if (!m_entityFx.nativePreview.hidePreviewModel &&
+        !m_entityFx.nativePreview.previewModelPath.empty())
+    {
+        EnsureEntityFxPreviewModel(m_entityFx.nativePreview.previewModelPath);
+    }
+}
+
+QrMaterial EditorApp::ResolveNativeEffectMaterial(const std::string &materialName,
+                                                  bool cleanAdditiveBlack, bool addScreenEmission)
+{
+    if (m_instance == nullptr)
+    {
+        return QR_NO_MATERIAL;
+    }
+    auto tryOverlay = [&](const std::string &imageName) -> QrMaterial {
+        if (imageName.empty())
+        {
+            return QR_NO_MATERIAL;
+        }
+        EditorOverlayMaterialRequest req;
+        req.imageName = imageName;
+        req.clampMap = true;
+        req.cleanAdditiveBlack = cleanAdditiveBlack;
+        req.addScreenEmission = addScreenEmission;
+        return m_runtime.overlayCache.GetOverlayStageMaterial(m_instance, m_assets, m_scene, req);
+    };
+    if (!materialName.empty())
+    {
+        const int32_t matIdx = m_materials.IndexOf(materialName);
+        if (matIdx >= 0)
+        {
+            const EditorMaterialParams &params = m_materials.At(size_t(matIdx));
+            if (!params.baseTexture.empty())
+            {
+                if (const QrMaterial mat = tryOverlay(params.baseTexture); mat != QR_NO_MATERIAL)
+                {
+                    return mat;
+                }
+                if (const QrMaterial mat = m_runtime.ResolveParticleTextureMaterial(
+                        m_instance, &m_assets, params.baseTexture.c_str());
+                    mat != QR_NO_MATERIAL)
+                {
+                    return mat;
+                }
+            }
+        }
+        const std::string catalogTex = FindExtraMaterialPreviewTexture(materialName);
+        if (const QrMaterial mat = tryOverlay(catalogTex); mat != QR_NO_MATERIAL)
+        {
+            return mat;
+        }
+        if (const QrMaterial mat = tryOverlay(materialName); mat != QR_NO_MATERIAL)
+        {
+            return mat;
+        }
+        if (const QrMaterial mat = m_runtime.ResolveParticleTextureMaterial(
+                m_instance, &m_assets, materialName.c_str());
+            mat != QR_NO_MATERIAL)
+        {
+            return mat;
+        }
+    }
+    return m_runtime.overlayCache.GetSoftParticleFallbackMaterial(m_instance);
+}
+
+void EditorApp::UploadNativeEffectPreviewGeometry()
+{
+    if (!IsEntityFxPreviewActive() || !m_entityFx.showNativePreview ||
+        !m_entityFx.nativePreview.hasEffect || m_instance == nullptr)
+    {
+        return;
+    }
+    const qray::fx::EffectBinding *binding =
+        (m_entityFx.selectedBinding >= 0 &&
+         size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+            ? &m_entityFx.bindings[size_t(m_entityFx.selectedBinding)]
+            : nullptr;
+    NativeEffectPreviewModifiers mods =
+        ComputeNativeEffectPreviewModifiers(binding, m_entityFx.applyHideInPreview);
+    mods.vertexColorGamma = true;
+
+    const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
+    const EditorCameraBasis cam = CameraBasis();
+
+    std::vector<NativeEffectRasterBatch> rasterBatches;
+    BuildNativeEffectRasterBatches(m_entityFx.nativePreview, frame, cam, mods, rasterBatches);
+    for (const NativeEffectRasterBatch &batch : rasterBatches)
+    {
+        if (batch.vertices.empty() || batch.indices.empty())
+        {
+            continue;
+        }
+        const QrMaterial mat = ResolveNativeEffectMaterial(
+            batch.materialName, batch.cleanAdditiveBlack, batch.addScreenEmission);
+        if (mat == QR_NO_MATERIAL)
+        {
+            continue;
+        }
+        QrRasterizedGeometryUploadInfo upload = {};
+        upload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        upload.vertexCount = uint32_t(batch.vertices.size());
+        upload.pVertices = batch.vertices.data();
+        upload.indexCount = uint32_t(batch.indices.size());
+        upload.pIndices = batch.indices.data();
+        upload.transform.matrix[0][0] = 1.0f;
+        upload.transform.matrix[1][1] = 1.0f;
+        upload.transform.matrix[2][2] = 1.0f;
+        upload.color = { { batch.color[0], batch.color[1], batch.color[2], batch.color[3] } };
+        upload.texCoordScale[0] = 1.0f;
+        upload.texCoordScale[1] = 1.0f;
+        upload.material = mat;
+        upload.pipelineState = batch.pipelineState;
+        upload.blendFuncSrc = batch.blendSrc;
+        upload.blendFuncDst = batch.blendDst;
+        qrUploadRasterizedGeometry(m_instance, &upload, nullptr, nullptr);
+    }
+
+    std::vector<NativeEffectRaytracedMeshUpload> rtMeshes;
+    BuildNativeEffectRaytracedMeshes(m_entityFx.nativePreview, frame, mods, rtMeshes);
+    for (size_t mi = 0u; mi < rtMeshes.size(); ++mi)
+    {
+        const NativeEffectRaytracedMeshUpload &m = rtMeshes[mi];
+        const QrMaterial mat = ResolveNativeEffectMaterial(
+            m.materialName, m.cleanAdditiveBlack, m.addScreenEmission);
+        if (mat == QR_NO_MATERIAL)
+        {
+            continue;
+        }
+        QrGeometryUploadInfo upload = {};
+        upload.uniqueID = kNativeEffectPreviewMeshBaseUniqueId + uint64_t(mi);
+        upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+        upload.passThroughType = m.passThrough;
+        upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
+        upload.vertexCount = uint32_t(m.vertices.size());
+        upload.pVertices = m.vertices.data();
+        upload.indexCount = uint32_t(m.indices.size());
+        upload.pIndices = m.indices.data();
+        upload.transform.matrix[0][0] = 1.0f;
+        upload.transform.matrix[1][1] = 1.0f;
+        upload.transform.matrix[2][2] = 1.0f;
+        upload.layerColors[0] = { { m.color[0], m.color[1], m.color[2], m.color[3] } };
+        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        upload.geomMaterial.layerMaterials[0] = mat;
+        upload.texCoordScale[0] = 1.0f;
+        upload.texCoordScale[1] = 1.0f;
+        upload.defaultRoughness = 0.8f;
+        upload.defaultEmission = m.emissive;
+        upload.clusterOverride = m_entityFx.previewCluster;
+        qrUploadGeometry(m_instance, &upload);
+    }
+}
+
+void EditorApp::UploadNativeEffectPreviewLights(QrResult &lastResult)
+{
+    if (!IsEntityFxPreviewActive() || !m_entityFx.showNativePreview ||
+        !m_entityFx.nativePreview.hasEffect || m_instance == nullptr || lastResult != QR_SUCCESS)
+    {
+        return;
+    }
+    const qray::fx::EffectBinding *binding =
+        (m_entityFx.selectedBinding >= 0 &&
+         size_t(m_entityFx.selectedBinding) < m_entityFx.bindings.size())
+            ? &m_entityFx.bindings[size_t(m_entityFx.selectedBinding)]
+            : nullptr;
+    const NativeEffectPreviewModifiers mods =
+        ComputeNativeEffectPreviewModifiers(binding, m_entityFx.applyHideInPreview);
+    std::vector<EditorLight> nativeLights;
+    BuildNativeEffectPreviewLights(m_entityFx.nativePreview, ComputeEntityFxPreviewFrame(), mods,
+                                   m_entityFx.previewCluster, nativeLights);
+    for (size_t i = 0u; i < nativeLights.size() && lastResult == QR_SUCCESS; ++i)
+    {
+        UploadLight(nativeLights[i], kNativeEffectPreviewLightBaseUniqueId + uint64_t(i),
+                    lastResult);
     }
 }
 
@@ -1266,7 +1591,8 @@ void EditorApp::AdvanceEntityFxPreview(float deltaSeconds)
     const float dt = std::clamp(deltaSeconds, 0.0f, 0.1f);
     m_entityFx.previewSimTime += double(dt);
 
-    if (IsModelPreviewActive() && m_entityFx.previewPlayAnim && m_previewModel.frames.size() > 1)
+    if (ShouldRenderEntityFxPreviewModel() && m_entityFx.previewPlayAnim &&
+        m_previewModel.frames.size() > 1)
     {
         m_entityFx.animAccumulator += dt;
         constexpr float kInterval = 0.10f;
@@ -1314,6 +1640,15 @@ void EditorApp::AdvanceEntityFxPreview(float deltaSeconds)
     m_entityFx.previewHasPrevOrigin = dt > 1e-4f;
     m_entityFx.previewSimulatedTravelMeters = motion.simulatedTravelMeters;
 
+    const float worldVelUnits[3] = {
+        motion.velocity[0] * kEditorUnitsPerMeter,
+        motion.velocity[1] * kEditorUnitsPerMeter,
+        motion.velocity[2] * kEditorUnitsPerMeter,
+    };
+    float localVelUnits[3] = {};
+    RotateEntityFxWorldToLocal(frame.rotation, worldVelUnits, localVelUnits);
+    EvaluateNativeEntityFxPreview(dt, cam, frame, localVelUnits);
+
     StepEntityFxPreviewRuntime(dt, cam);
     if (m_instance != nullptr)
     {
@@ -1330,7 +1665,7 @@ void EditorApp::DrawEffectsEntityFxTab()
     {
         RebuildEntityFxCatalog();
     }
-    EnsureEntityFxPreviewModel(m_previewModelPath);
+    EnsureEntityFxPreviewModel({});
 
     EditorGuiSectionHeader("Live Sync & File",
                            "qray.effects.yaml is hot-reloaded by hosts; Live Sync keeps the "
@@ -1534,6 +1869,9 @@ void EditorApp::SelectEntityFxCatalogItem(const EntityFxCatalogItem &item)
 {
     m_entityFx.selectedCatalogItem = item;
     m_entityFx.hasSelectedCatalogItem = true;
+    m_entityFx.previewSimTime = 0.0;
+    m_entityFx.autoPulseTimer = 0.0;
+    ResetNativeEntityFxPreviewState(true);
     const int32_t found = FindEntityFxCatalogBinding(item);
     if (found >= 0)
     {
@@ -1640,9 +1978,9 @@ void EditorApp::DrawEntityFxCatalogSection()
 void EditorApp::DrawEntityFxPreviewSection()
 {
     EditorGuiSectionHeader("Model & Motion Preview",
-                           "Preview trails, smoke, distortion and light flashes live on the "
-                           "bound model in the 3D viewport.");
-    if (IsModelPreviewActive())
+                           "Preview native game effects and bound SDK trails, smoke, distortion "
+                           "and light flashes live in the 3D viewport.");
+    if (ShouldRenderEntityFxPreviewModel())
     {
         if (m_previewModel.frames.size() > 1)
         {
@@ -1653,6 +1991,9 @@ void EditorApp::DrawEntityFxPreviewSection()
         }
         DrawModelTabSkinSelector();
     }
+    EditorGuiCheckbox("entity_fx.show_native_preview", &m_entityFx.showNativePreview);
+    ImGui::SameLine();
+    EditorGuiCheckbox("entity_fx.apply_hide_original", &m_entityFx.applyHideInPreview);
     EditorGuiCheckbox("entity_fx.preview_light", &m_entityFx.previewLight);
     ImGui::SameLine();
     EditorGuiCheckbox("entity_fx.preview_autorotate", &m_entityFx.previewAutoRotate);
@@ -1661,6 +2002,9 @@ void EditorApp::DrawEntityFxPreviewSection()
         ResetPreviewView();
         m_entityFx.previewRuntime.Reset();
         m_entityFx.previewHasPrevOrigin = false;
+        m_entityFx.previewSimTime = 0.0;
+        m_entityFx.autoPulseTimer = 0.0;
+        ResetNativeEntityFxPreviewState(false);
     }
 
     static constexpr const char *kMotionModes[] = {
@@ -1682,6 +2026,36 @@ void EditorApp::DrawEntityFxPreviewSection()
     {
         m_entityFx.previewRuntime.Reset();
         m_entityFx.previewHasPrevOrigin = false;
+        m_entityFx.previewSimTime = 0.0;
+        m_entityFx.autoPulseTimer = 0.0;
+        ResetNativeEntityFxPreviewState(false);
+    }
+
+    const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+    if (!m_entityFx.showNativePreview)
+    {
+        ImGui::TextDisabled("Native effect preview hidden.");
+    }
+    else if (adapter == nullptr || adapter->evaluateNativeEffectPreview == nullptr)
+    {
+        ImGui::TextDisabled("Native preview: host adapter does not provide evaluateNativeEffectPreview.");
+    }
+    else if (m_entityFx.nativePreview.hasEffect)
+    {
+        const EditorNativeEffectFrame &nf = m_entityFx.nativePreview;
+        ImGui::TextColored(ImVec4(0.55f, 0.90f, 1.0f, 1.0f),
+                           "Native FX: %zu sprite(s), %zu mesh(es), %zu light(s), %zu distortion(s)%s",
+                           nf.sprites.size(), nf.meshes.size(), nf.lights.size(),
+                           nf.distortions.size(),
+                           nf.isOneShotEvent ? " [Space/Auto-Pulse]" : "");
+        if (!nf.statusLabel.empty())
+        {
+            ImGui::TextDisabled("%s", nf.statusLabel.c_str());
+        }
+    }
+    else if (m_entityFx.hasSelectedCatalogItem || m_entityFx.selectedBinding >= 0)
+    {
+        ImGui::TextDisabled("Native preview: no native effect data reported for this selection.");
     }
 }
 
@@ -2927,12 +3301,6 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
     {
         return;
     }
-    if (m_entityFx.selectedBinding < 0 ||
-        size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
-    {
-        return;
-    }
-    const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
     const EntityFxPreviewFrame frame = ComputeEntityFxPreviewFrame();
     const float triadLen = ComputeScreenRelativeWorldUnits(cam, frame.entityOriginUnits, 40.0f);
     const float tx[3] = { frame.entityOriginUnits[0] + triadLen, frame.entityOriginUnits[1],
@@ -2944,6 +3312,13 @@ void EditorApp::DrawEntityFxViewportExtras(ImDrawList *drawList, const EditorCam
     DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, tx, IM_COL32(235, 84, 84, 210), 1.6f);
     DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, ty, IM_COL32(84, 224, 96, 210), 1.6f);
     DrawClippedSegFx(drawList, cam, frame.entityOriginUnits, tz, IM_COL32(92, 152, 255, 210), 1.6f);
+
+    if (m_entityFx.selectedBinding < 0 ||
+        size_t(m_entityFx.selectedBinding) >= m_entityFx.bindings.size())
+    {
+        return;
+    }
+    const qray::fx::EffectBinding &b = m_entityFx.bindings[size_t(m_entityFx.selectedBinding)];
 
     for (size_t si = 0; si < b.slots.size(); ++si)
     {

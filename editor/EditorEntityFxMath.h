@@ -208,14 +208,14 @@ inline EntityFxPreviewFrame BuildEntityFxPreviewFrame(const float centerUnits[3]
     EntityFxPreviewFrame frame;
     frame.valid = true;
     frame.hasModel = hasModel;
-    frame.visualScale = hasModel ? std::max(modelScale, 1e-4f) : 1.0f;
+    frame.visualScale = std::max(modelScale, 1e-4f);
     std::copy_n(motionOffsetUnits, 3, frame.motionOffsetUnits);
     std::copy_n(frameCenterRaw, 3, frame.frameCenterRaw);
     std::memcpy(frame.rotation, rotation, sizeof(frame.rotation));
     const float scaledRaw[3] = {
-        frameCenterRaw[0] * frame.visualScale,
-        frameCenterRaw[1] * frame.visualScale,
-        frameCenterRaw[2] * frame.visualScale,
+        hasModel ? frameCenterRaw[0] * frame.visualScale : 0.0f,
+        hasModel ? frameCenterRaw[1] * frame.visualScale : 0.0f,
+        hasModel ? frameCenterRaw[2] * frame.visualScale : 0.0f,
     };
     for (int a = 0; a < 3; ++a)
     {

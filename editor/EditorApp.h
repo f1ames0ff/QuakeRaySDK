@@ -764,9 +764,21 @@ private:
     int32_t FindModelCatalogIndexForPath(const std::string &modelPath) const;
     void LoadFallbackEntityFxPreviewModel();
     bool IsEntityFxPreviewActive() const;
+    bool IsPreviewStageActive() const;
+    bool ShouldRenderEntityFxPreviewModel() const;
     bool IsPreviewAutoRotateEnabled() const;
     bool IsLiveSyncPlayProcess() const;
     void AdvanceEntityFxPreview(float deltaSeconds);
+    void ResetNativeEntityFxPreviewState(bool bumpGeneration);
+    void EvaluateNativeEntityFxPreview(float dt, const EditorCameraBasis &cam,
+                                       const EntityFxPreviewFrame &frame,
+                                       const float localVelocityUnits[3]);
+    QrMaterial ResolveNativeEffectMaterial(const std::string &materialName,
+                                           bool cleanAdditiveBlack, bool addScreenEmission);
+    void UploadNativeEffectPreviewGeometry();
+    void UploadNativeEffectPreviewLights(QrResult &lastResult);
+    void ComputePreviewStageCenterAndRotation(float outCenter[3],
+                                              float outRotation[3][3]) const;
     EntityFxPreviewFrame ComputeEntityFxPreviewFrame() const;
     void StepEntityFxPreviewRuntime(float dt, const EditorCameraBasis &cam);
     void RefreshEntityFxPreviewEmitters();
@@ -1642,6 +1654,14 @@ private:
         int32_t motionMode = 0; // 0 Stationary, 1 WindTunnel, 2 OrbitFlight, 3 Oscillate
         float flightSpeed = 6.0f;
         bool applyHideInPreview = true;
+        bool showNativePreview = true;
+        EditorNativeEffectFrame nativePreview;
+        float nativeReferenceRadiusUnits = 16.0f;
+        uint64_t nativeSelectionGeneration = 1;
+        uint32_t nativeEventTriggerCount = 0;
+        double nativeLastEventSimTime = -1.0;
+        bool nativeResetRequested = true;
+        bool nativeAutoTriggeredForSelection = false;
         bool previewLight = true;
         bool previewAutoRotate = false;
         bool previewPlayAnim = true;
