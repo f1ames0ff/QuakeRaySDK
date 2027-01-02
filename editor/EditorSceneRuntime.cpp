@@ -7080,7 +7080,11 @@ void PopulateDynamicOverlayUploadInput(const EditorPreviewModelSection &sec,
     ovInput.surfaceLight = sec.surfaceLight;
     ovInput.colorScale = params.baseFactor;
     ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
+    ovInput.emissiveScale =
+        params.emissiveEnabled ? std::max(0.0f, params.emissiveFactor) : 1.0f;
     ovInput.disabledStagesMask = params.disabledStagesMask;
+    ovInput.emissiveTextureOverride =
+        params.emissiveEnabled ? params.emissiveTexture : std::string();
     ovInput.baseTextureOverride = params.baseTexture;
     ovInput.alphaMatteMode = params.alphaMatteMode;
     ovInput.alphaMatteThreshold = params.alphaMatteThreshold;

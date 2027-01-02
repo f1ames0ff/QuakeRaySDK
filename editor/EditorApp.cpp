@@ -2019,7 +2019,11 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.colorScale = state.params.baseFactor;
     input.alphaScale =
         (state.params.type == EditorMaterialType::Glass) ? state.params.transparency : 1.0f;
+    input.emissiveScale =
+        state.params.emissiveEnabled ? std::max(0.0f, state.params.emissiveFactor) : 1.0f;
     input.disabledStagesMask = state.params.disabledStagesMask;
+    input.emissiveTextureOverride =
+        state.params.emissiveEnabled ? state.params.emissiveTexture : std::string();
     input.baseTextureOverride = state.params.baseTexture;
     input.alphaMatteMode = state.params.alphaMatteMode;
     input.alphaMatteThreshold = state.params.alphaMatteThreshold;
