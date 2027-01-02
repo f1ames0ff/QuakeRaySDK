@@ -2174,27 +2174,49 @@ struct MaterialReadToggleFlags
     bool hasSssEnabled = false;
 };
 
+void ParseSubdModeToken(std::string_view value, EditorSubdMode &outMode)
+{
+    const std::string mode = Lowercase(TextOf(value));
+    if (mode == "off" || mode == "none" || mode == "0" || mode == "false")
+    {
+        outMode = EditorSubdMode::Off;
+    }
+    else if (mode == "loop")
+    {
+        outMode = EditorSubdMode::Loop;
+    }
+    else if (mode == "catmull_clark" || mode == "catmull-clark" || mode == "cc")
+    {
+        outMode = EditorSubdMode::CatmullClark;
+    }
+    else if (mode == "inherit")
+    {
+        outMode = EditorSubdMode::Inherit;
+    }
+}
+
+void ParseSubdBakedNormalsToken(std::string_view value, int32_t &outBaked)
+{
+    const std::string text = Lowercase(TextOf(value));
+    if (text == "inherit" || text == "-1")
+    {
+        outBaked = -1;
+    }
+    else if (text == "true" || text == "1" || text == "yes")
+    {
+        outBaked = 1;
+    }
+    else if (text == "false" || text == "0" || text == "no")
+    {
+        outBaked = 0;
+    }
+}
+
 void ApplySubdScalarKey(std::string_view key, std::string_view value, EditorMaterialParams &params)
 {
     if (key == "subd_mode")
     {
-        const std::string mode = Lowercase(TextOf(value));
-        if (mode == "off" || mode == "none" || mode == "0" || mode == "false")
-        {
-            params.subdMode = EditorSubdMode::Off;
-        }
-        else if (mode == "loop")
-        {
-            params.subdMode = EditorSubdMode::Loop;
-        }
-        else if (mode == "catmull_clark" || mode == "catmull-clark" || mode == "cc")
-        {
-            params.subdMode = EditorSubdMode::CatmullClark;
-        }
-        else if (mode == "inherit")
-        {
-            params.subdMode = EditorSubdMode::Inherit;
-        }
+        ParseSubdModeToken(value, params.subdMode);
     }
     else if (key == "subd_level")
     {
@@ -2213,19 +2235,7 @@ void ApplySubdScalarKey(std::string_view key, std::string_view value, EditorMate
     }
     else if (key == "subd_baked_normals")
     {
-        const std::string text = Lowercase(TextOf(value));
-        if (text == "inherit" || text == "-1")
-        {
-            params.subdBakedNormals = -1;
-        }
-        else if (text == "true" || text == "1" || text == "yes")
-        {
-            params.subdBakedNormals = 1;
-        }
-        else if (text == "false" || text == "0" || text == "no")
-        {
-            params.subdBakedNormals = 0;
-        }
+        ParseSubdBakedNormalsToken(value, params.subdBakedNormals);
     }
 }
 

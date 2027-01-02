@@ -58,17 +58,17 @@ float Len3(const float a[3])
     return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
 }
 
-QrVertex MakeVert(float x, float y, float z, float nx, float ny, float nz, float u, float v)
+QrVertex MakeVert(std::array<float, 3> p, std::array<float, 3> n, std::array<float, 2> uv)
 {
     QrVertex out = {};
-    out.position[0] = x;
-    out.position[1] = y;
-    out.position[2] = z;
-    out.normal[0] = nx;
-    out.normal[1] = ny;
-    out.normal[2] = nz;
-    out.texCoord[0] = u;
-    out.texCoord[1] = v;
+    out.position[0] = p[0];
+    out.position[1] = p[1];
+    out.position[2] = p[2];
+    out.normal[0] = n[0];
+    out.normal[1] = n[1];
+    out.normal[2] = n[2];
+    out.texCoord[0] = uv[0];
+    out.texCoord[1] = uv[1];
     out.packedColor = 0xFFFFFFFFu;
     out.cluster = 7u;
     return out;
@@ -89,7 +89,7 @@ TestMesh MakeUvSeamOctahedron()
         const float nx = x / len;
         const float ny = y / len;
         const float nz = z / len;
-        m.verts.push_back(MakeVert(nx, ny, nz, nx, ny, nz, u, v));
+        m.verts.push_back(MakeVert({ nx, ny, nz }, { nx, ny, nz }, { u, v }));
         return uint32_t(m.verts.size() - 1u);
     };
 
@@ -173,130 +173,125 @@ bool VerifyClosedWatertight(const std::vector<QrVertex> &verts, const std::vecto
     return true;
 }
 
+bool VerifyShVertexParity(const TestMesh &oct,
+                          const qray::SubdStencilTable &table,
+                          const qray::SubdEvalOptions &evalOpts,
+                          const std::vector<QrVertex> &outQr)
+{
+    std::vector<qray::ShVertex> coarseSh(oct.verts.size());
+    for (size_t i = 0u; i < oct.verts.size(); ++i)
+    {
+        const QrVertex &src = oct.verts[i];
+        qray::ShVertex dst = {};
+        dst.posX = src.position[0];
+        dst.posY = src.position[1];
+        dst.posZ = src.position[2];
+        dst.packedNormal = qray::PackSubdOctNormalU32(src.normal);
+        dst.texCoordU = src.texCoord[0];
+        dst.texCoordV = src.texCoord[1];
+        dst.texCoordLayer1U = src.texCoordLayer1[0];
+        dst.texCoordLayer1V = src.texCoordLayer1[1];
+        dst.texCoordLayer2U = src.texCoordLayer2[0];
+        dst.texCoordLayer2V = src.texCoordLayer2[1];
+        dst.packedColor = src.packedColor;
+        dst.cluster = src.cluster;
+        dst.lightStyles = src.lightStyles;
+        coarseSh[i] = dst;
+    }
+    std::vector<qray::ShVertex> outSh;
+    qray::EvaluateSubdivisionShVertexCpu(
+        coarseSh.data(), uint32_t(coarseSh.size()), table, evalOpts, outSh);
+    if (!Check(outSh.size() == outQr.size(), "ShVertex output size mismatch"))
+    {
+        return false;
+    }
+    for (size_t i = 0u; i < outSh.size(); ++i)
+    {
+        const float shPos[3] = { outSh[i].posX, outSh[i].posY, outSh[i].posZ };
+        if (!Check(Dist3(shPos, outQr[i].position) < 5e-4f,
+                   "ShVertex position must match QrVertex position"))
+        {
+            return false;
+        }
+        float unpacked[3] = {};
+        qray::UnpackSubdOctNormalU16(static_cast<uint16_t>(outSh[i].cluster >> 16u), unpacked);
+        if (!Check(std::fabs(Len3(unpacked) - 1.0f) < 1e-2f,
+                   "Unpacked octahedral base normal must be unit length") ||
+            !Check((outSh[i].cluster & 0xFFFFu) == 7u, "Dominant cluster must propagate"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyOctahedronSubdCase(const TestMesh &oct, QrSubdivisionScheme scheme, uint32_t level)
+{
+    qray::SubdBuildConfig cfg;
+    cfg.scheme = scheme;
+    cfg.level = level;
+    cfg.creaseAngleDeg = 45.0f;
+    cfg.hasAuthoredNormals = true;
+
+    const qray::SubdStencilTable table = qray::BuildSubdivisionStencilTable(
+        oct.verts.data(), uint32_t(oct.verts.size()),
+        oct.indices.data(), uint32_t(oct.indices.size()), cfg);
+    if (!Check(!table.isPassThrough, "Octahedron should not be pass-through") ||
+        !Check(table.subdIndexCount > oct.indices.size(), "Subdivided index count should grow"))
+    {
+        return false;
+    }
+
+    qray::SubdEvalOptions evalOpts;
+    evalOpts.phongStrength = 0.35f;
+    evalOpts.bakedNormalBasis = true;
+
+    std::vector<QrVertex> outQr;
+    std::vector<uint32_t> packedBase;
+    qray::EvaluateSubdivisionCpu(
+        oct.verts.data(), uint32_t(oct.verts.size()), table, evalOpts, outQr, &packedBase);
+    if (!Check(VerifyClosedWatertight(outQr, table.indices),
+               "UV-seam octahedron must remain strictly watertight"))
+    {
+        return false;
+    }
+
+    bool foundLowU = false;
+    bool foundHighU = false;
+    float meanRadius = 0.0f;
+    for (const QrVertex &v : outQr)
+    {
+        meanRadius += Len3(v.position);
+        foundLowU = foundLowU || (v.texCoord[0] < 0.1f);
+        foundHighU = foundHighU || (v.texCoord[0] > 0.9f);
+    }
+    meanRadius /= float(outQr.size());
+    if (!Check(foundLowU && foundHighU, "UV seam interpolation must keep u=0 and u=1 distinct") ||
+        !Check(meanRadius > 0.55f && meanRadius < 1.15f, "Smooth radius out of expected range"))
+    {
+        return false;
+    }
+    if (!VerifyShVertexParity(oct, table, evalOpts, outQr))
+    {
+        return false;
+    }
+    std::printf("UV-seam octahedron scheme=%u level=%u: verts %zu->%zu tris %zu->%zu meanR=%.3f\n",
+                unsigned(scheme), level, oct.verts.size(), outQr.size(),
+                oct.indices.size() / 3u, table.indices.size() / 3u, meanRadius);
+    return true;
+}
+
 bool TestUvSeamWatertightAndShEval()
 {
     const TestMesh oct = MakeUvSeamOctahedron();
-    const QrSubdivisionScheme schemes[2] = {
-        QR_SUBDIVISION_SCHEME_LOOP,
-        QR_SUBDIVISION_SCHEME_CATMULL_CLARK,
-    };
-
-    for (QrSubdivisionScheme scheme : schemes)
+    for (QrSubdivisionScheme scheme : { QR_SUBDIVISION_SCHEME_LOOP, QR_SUBDIVISION_SCHEME_CATMULL_CLARK })
     {
         for (uint32_t level = 1u; level <= 2u; ++level)
         {
-            qray::SubdBuildConfig cfg;
-            cfg.scheme = scheme;
-            cfg.level = level;
-            cfg.creaseAngleDeg = 45.0f;
-            cfg.hasAuthoredNormals = true;
-
-            const qray::SubdStencilTable table = qray::BuildSubdivisionStencilTable(
-                oct.verts.data(), uint32_t(oct.verts.size()),
-                oct.indices.data(), uint32_t(oct.indices.size()), cfg);
-            if (!Check(!table.isPassThrough, "Octahedron should not be pass-through"))
+            if (!VerifyOctahedronSubdCase(oct, scheme, level))
             {
                 return false;
             }
-            if (!Check(table.subdIndexCount > oct.indices.size(), "Subdivided index count should grow"))
-            {
-                return false;
-            }
-
-            qray::SubdEvalOptions evalOpts;
-            evalOpts.phongStrength = 0.35f;
-            evalOpts.bakedNormalBasis = true;
-
-            std::vector<QrVertex> outQr;
-            std::vector<uint32_t> packedBase;
-            qray::EvaluateSubdivisionCpu(
-                oct.verts.data(), uint32_t(oct.verts.size()), table, evalOpts, outQr, &packedBase);
-
-            if (!Check(VerifyClosedWatertight(outQr, table.indices),
-                       "UV-seam octahedron must remain strictly watertight"))
-            {
-                return false;
-            }
-
-            bool foundLowU = false;
-            bool foundHighU = false;
-            float meanRadius = 0.0f;
-            for (size_t i = 0u; i < outQr.size(); ++i)
-            {
-                meanRadius += Len3(outQr[i].position);
-                if (outQr[i].texCoord[0] < 0.1f)
-                {
-                    foundLowU = true;
-                }
-                if (outQr[i].texCoord[0] > 0.9f)
-                {
-                    foundHighU = true;
-                }
-            }
-            meanRadius /= float(outQr.size());
-            if (!Check(foundLowU && foundHighU, "UV seam interpolation must keep u=0 and u=1 distinct"))
-            {
-                return false;
-            }
-            if (!Check(meanRadius > 0.55f && meanRadius < 1.15f, "Smooth radius out of expected range"))
-            {
-                std::fprintf(stderr, "  scheme=%u level=%u meanRadius=%.4f\n",
-                             unsigned(scheme), level, meanRadius);
-                return false;
-            }
-
-            // ShVertex CPU eval must match QrVertex eval and pack valid octahedral base normals.
-            std::vector<qray::ShVertex> coarseSh(oct.verts.size());
-            for (size_t i = 0u; i < oct.verts.size(); ++i)
-            {
-                const QrVertex &src = oct.verts[i];
-                qray::ShVertex dst = {};
-                dst.posX = src.position[0];
-                dst.posY = src.position[1];
-                dst.posZ = src.position[2];
-                dst.packedNormal = qray::PackSubdOctNormalU32(src.normal);
-                dst.texCoordU = src.texCoord[0];
-                dst.texCoordV = src.texCoord[1];
-                dst.texCoordLayer1U = src.texCoordLayer1[0];
-                dst.texCoordLayer1V = src.texCoordLayer1[1];
-                dst.texCoordLayer2U = src.texCoordLayer2[0];
-                dst.texCoordLayer2V = src.texCoordLayer2[1];
-                dst.packedColor = src.packedColor;
-                dst.cluster = src.cluster;
-                dst.lightStyles = src.lightStyles;
-                coarseSh[i] = dst;
-            }
-            std::vector<qray::ShVertex> outSh;
-            qray::EvaluateSubdivisionShVertexCpu(
-                coarseSh.data(), uint32_t(coarseSh.size()), table, evalOpts, outSh);
-            if (!Check(outSh.size() == outQr.size(), "ShVertex output size mismatch"))
-            {
-                return false;
-            }
-            for (size_t i = 0u; i < outSh.size(); ++i)
-            {
-                const float shPos[3] = { outSh[i].posX, outSh[i].posY, outSh[i].posZ };
-                if (!Check(Dist3(shPos, outQr[i].position) < 5e-4f,
-                           "ShVertex position must match QrVertex position"))
-                {
-                    return false;
-                }
-                float unpacked[3] = {};
-                qray::UnpackSubdOctNormalU16(static_cast<uint16_t>(outSh[i].cluster >> 16u), unpacked);
-                if (!Check(std::fabs(Len3(unpacked) - 1.0f) < 1e-2f,
-                           "Unpacked octahedral base normal must be unit length"))
-                {
-                    return false;
-                }
-                if (!Check((outSh[i].cluster & 0xFFFFu) == 7u, "Dominant cluster must propagate"))
-                {
-                    return false;
-                }
-            }
-
-            std::printf("UV-seam octahedron scheme=%u level=%u: verts %zu->%zu tris %zu->%zu meanR=%.3f\n",
-                        unsigned(scheme), level, oct.verts.size(), outQr.size(),
-                        oct.indices.size() / 3u, table.indices.size() / 3u, meanRadius);
         }
     }
     return true;
@@ -319,8 +314,8 @@ TestMesh MakeCylinderBand(float z0, float z1, int segs, bool withInternalCrease)
             nx0 = (i == 0) ? 1.0f : 0.0f;
             ny0 = (i == 0) ? 0.0f : 1.0f;
         }
-        m.verts.push_back(MakeVert(cx, sy, z0, nx0, ny0, 0.0f, float(i) / float(segs), 0.0f));
-        m.verts.push_back(MakeVert(cx, sy, z1, nx1, ny1, 0.0f, float(i) / float(segs), 1.0f));
+        m.verts.push_back(MakeVert({ cx, sy, z0 }, { nx0, ny0, 0.0f }, { float(i) / float(segs), 0.0f }));
+        m.verts.push_back(MakeVert({ cx, sy, z1 }, { nx1, ny1, 0.0f }, { float(i) / float(segs), 1.0f }));
     }
     for (int i = 0; i < segs; ++i)
     {
@@ -339,8 +334,8 @@ bool TestMultiMaterialOpenBoundary()
     TestMesh bandB = MakeCylinderBand(-1.0f, 0.0f, 8, false);
     // Add an internal hard split edge on bandB that intersects the shared ring at z = 0.
     const uint32_t extraBase = uint32_t(bandB.verts.size());
-    bandB.verts.push_back(MakeVert(1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f));
-    bandB.verts.push_back(MakeVert(1.0f, 0.0f, -1.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f));
+    bandB.verts.push_back(MakeVert({ 1.0f, 0.0f, 0.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 1.0f }));
+    bandB.verts.push_back(MakeVert({ 1.0f, 0.0f, -1.0f }, { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f }));
     bandB.indices[0] = extraBase + 1u;
     bandB.indices[1] = 2u;
     bandB.indices[2] = 3u;
@@ -409,10 +404,10 @@ TestMesh MakeSplitNormalBox()
     TestMesh m;
     auto addFace = [&](std::array<std::array<float, 3>, 4> p, std::array<float, 3> n) {
         const uint32_t base = uint32_t(m.verts.size());
-        m.verts.push_back(MakeVert(p[0][0], p[0][1], p[0][2], n[0], n[1], n[2], 0.0f, 0.0f));
-        m.verts.push_back(MakeVert(p[1][0], p[1][1], p[1][2], n[0], n[1], n[2], 1.0f, 0.0f));
-        m.verts.push_back(MakeVert(p[2][0], p[2][1], p[2][2], n[0], n[1], n[2], 1.0f, 1.0f));
-        m.verts.push_back(MakeVert(p[3][0], p[3][1], p[3][2], n[0], n[1], n[2], 0.0f, 1.0f));
+        m.verts.push_back(MakeVert(p[0], n, { 0.0f, 0.0f }));
+        m.verts.push_back(MakeVert(p[1], n, { 1.0f, 0.0f }));
+        m.verts.push_back(MakeVert(p[2], n, { 1.0f, 1.0f }));
+        m.verts.push_back(MakeVert(p[3], n, { 0.0f, 1.0f }));
         m.indices.insert(m.indices.end(), { base, base + 1u, base + 2u, base, base + 2u, base + 3u });
     };
     addFace({ { { -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 } } }, { 0, 0, 1 });
@@ -433,8 +428,8 @@ TestMesh MakeCappedCylinder(int segs)
         const float a = (float(i) / float(segs)) * 2.0f * kPi;
         const float cx = std::cos(a);
         const float sy = std::sin(a);
-        m.verts.push_back(MakeVert(cx, sy, 0.0f, cx, sy, 0.0f, float(i) / float(segs), 0.0f));
-        m.verts.push_back(MakeVert(cx, sy, 2.0f, cx, sy, 0.0f, float(i) / float(segs), 1.0f));
+        m.verts.push_back(MakeVert({ cx, sy, 0.0f }, { cx, sy, 0.0f }, { float(i) / float(segs), 0.0f }));
+        m.verts.push_back(MakeVert({ cx, sy, 2.0f }, { cx, sy, 0.0f }, { float(i) / float(segs), 1.0f }));
     }
     for (int i = 0; i < segs; ++i)
     {
@@ -443,13 +438,13 @@ TestMesh MakeCappedCylinder(int segs)
     }
     // Flat top cap (z = 2) with split vertical normals (90 deg crease to barrel).
     const uint32_t topCenter = uint32_t(m.verts.size());
-    m.verts.push_back(MakeVert(0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f));
+    m.verts.push_back(MakeVert({ 0.0f, 0.0f, 2.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.5f }));
     const uint32_t topRingBase = uint32_t(m.verts.size());
     for (int i = 0; i <= segs; ++i)
     {
         const float a = (float(i) / float(segs)) * 2.0f * kPi;
-        m.verts.push_back(MakeVert(std::cos(a), std::sin(a), 2.0f, 0.0f, 0.0f, 1.0f,
-                                   0.5f + 0.5f * std::cos(a), 0.5f + 0.5f * std::sin(a)));
+        m.verts.push_back(MakeVert({ std::cos(a), std::sin(a), 2.0f }, { 0.0f, 0.0f, 1.0f },
+                                   { 0.5f + 0.5f * std::cos(a), 0.5f + 0.5f * std::sin(a) }));
     }
     for (int i = 0; i < segs; ++i)
     {
@@ -514,48 +509,10 @@ bool TestHardEdgesAndFlatPassThrough()
     return true;
 }
 
-bool TestPoseInvariantJointTwoSidedAndCache()
+bool VerifyTwoSidedJointSubd(const TestMesh &joint,
+                             const qray::SubdBuildConfig &authCfg,
+                             uint32_t expectedSingleIdx)
 {
-    // Bent 2-segment quad strip with shared smooth vertices bent at 100 degrees (> 45 deg).
-    TestMesh joint;
-    const float cos100 = std::cos(100.0f * kPi / 180.0f);
-    const float sin100 = std::sin(100.0f * kPi / 180.0f);
-    joint.verts.push_back(MakeVert(0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f));
-    joint.verts.push_back(MakeVert(0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f));
-    joint.verts.push_back(MakeVert(1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f));
-    joint.verts.push_back(MakeVert(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f));
-    joint.verts.push_back(MakeVert(1.0f + cos100, -1.0f, sin100, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f));
-    joint.verts.push_back(MakeVert(1.0f + cos100, 1.0f, sin100, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f));
-    joint.indices = { 0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3 };
-
-    qray::SubdBuildConfig authCfg{ QR_SUBDIVISION_SCHEME_LOOP, 1u, 45.0f, true };
-    const qray::SubdStencilTable authTable = qray::BuildSubdivisionStencilTable(
-        joint.verts.data(), uint32_t(joint.verts.size()),
-        joint.indices.data(), uint32_t(joint.indices.size()), authCfg);
-    if (!Check(!authTable.isPassThrough, "Bent joint should subdivide"))
-    {
-        return false;
-    }
-    std::vector<QrVertex> jointOut;
-    qray::EvaluateSubdivisionCpu(joint.verts.data(), uint32_t(joint.verts.size()), authTable,
-                                 { 0.0f, false }, jointOut);
-    // With a smooth shared vertex rule, the middle ridge vertex at x=1,z=0 pulls inward (z > 0.05).
-    bool pulledInward = false;
-    for (const QrVertex &v : jointOut)
-    {
-        if (std::fabs(v.position[1]) < 0.1f && v.position[2] > 0.05f && v.position[0] > 0.5f &&
-            v.position[0] < 1.1f)
-        {
-            pulledInward = true;
-            break;
-        }
-    }
-    if (!Check(pulledInward, "Pose-invariant smooth joint edge must NOT crease at 100 degrees"))
-    {
-        return false;
-    }
-
-    // Double-sided (twoSided) curved patch: front and reversed back shells separate cleanly.
     TestMesh twoSided = joint;
     const size_t baseTris = joint.indices.size();
     for (size_t t = 0u; t < baseTris; t += 3u)
@@ -567,25 +524,12 @@ bool TestPoseInvariantJointTwoSidedAndCache()
     const qray::SubdStencilTable tsTable = qray::BuildSubdivisionStencilTable(
         twoSided.verts.data(), uint32_t(twoSided.verts.size()),
         twoSided.indices.data(), uint32_t(twoSided.indices.size()), authCfg);
-    if (!Check(!tsTable.isPassThrough && tsTable.subdIndexCount == authTable.subdIndexCount * 2u,
-               "twoSided shells must subdivide independently with exact 2x triangle count"))
-    {
-        return false;
-    }
+    return Check(!tsTable.isPassThrough && tsTable.subdIndexCount == expectedSingleIdx * 2u,
+                 "twoSided shells must subdivide independently with exact 2x triangle count");
+}
 
-    // Cache reuse + LOD hysteresis deadband check.
-    qray::SubdivisionCache cache;
-    const auto t1 = cache.GetOrBuildRaw(
-        joint.verts.data(), uint32_t(joint.verts.size()),
-        joint.indices.data(), uint32_t(joint.indices.size()), 12345ull, authCfg, 1u);
-    const auto t2 = cache.GetOrBuildRaw(
-        joint.verts.data(), uint32_t(joint.verts.size()),
-        joint.indices.data(), uint32_t(joint.indices.size()), 12345ull, authCfg, 2u);
-    if (!Check(t1 != nullptr && t1.get() == t2.get(), "SubdivisionCache must reuse stencil table"))
-    {
-        return false;
-    }
-
+bool VerifySubdLodHysteresis(qray::SubdivisionCache &cache)
+{
     qray::SubdLodRequest lod = {};
     lod.uniqueID = 42ull;
     lod.requestedLevel = 2u;
@@ -611,11 +555,59 @@ bool TestPoseInvariantJointTwoSidedAndCache()
         return false;
     }
     lod.cameraPos[0] = 30.0f;
-    if (!Check(cache.ResolveLodLevel(lod) == 0u, "Far distance must drop to LOD 0"))
+    return Check(cache.ResolveLodLevel(lod) == 0u, "Far distance must drop to LOD 0");
+}
+
+bool TestPoseInvariantJointTwoSidedAndCache()
+{
+    // Bent 2-segment quad strip with shared smooth vertices bent at 100 degrees (> 45 deg).
+    TestMesh joint;
+    const float cos100 = std::cos(100.0f * kPi / 180.0f);
+    const float sin100 = std::sin(100.0f * kPi / 180.0f);
+    joint.verts.push_back(MakeVert({ 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f }));
+    joint.verts.push_back(MakeVert({ 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f }));
+    joint.verts.push_back(MakeVert({ 1.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 0.0f }));
+    joint.verts.push_back(MakeVert({ 1.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 1.0f }));
+    joint.verts.push_back(MakeVert({ 1.0f + cos100, -1.0f, sin100 }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f }));
+    joint.verts.push_back(MakeVert({ 1.0f + cos100, 1.0f, sin100 }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f }));
+    joint.indices = { 0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3 };
+
+    qray::SubdBuildConfig authCfg{ QR_SUBDIVISION_SCHEME_LOOP, 1u, 45.0f, true };
+    const qray::SubdStencilTable authTable = qray::BuildSubdivisionStencilTable(
+        joint.verts.data(), uint32_t(joint.verts.size()),
+        joint.indices.data(), uint32_t(joint.indices.size()), authCfg);
+    if (!Check(!authTable.isPassThrough, "Bent joint should subdivide"))
     {
         return false;
     }
-    return true;
+    std::vector<QrVertex> jointOut;
+    qray::EvaluateSubdivisionCpu(joint.verts.data(), uint32_t(joint.verts.size()), authTable,
+                                 { 0.0f, false }, jointOut);
+    bool pulledInward = false;
+    for (const QrVertex &v : jointOut)
+    {
+        if (std::fabs(v.position[1]) < 0.1f && v.position[2] > 0.05f &&
+            v.position[0] > 0.5f && v.position[0] < 1.1f)
+        {
+            pulledInward = true;
+            break;
+        }
+    }
+    if (!Check(pulledInward, "Pose-invariant smooth joint edge must NOT crease at 100 degrees") ||
+        !VerifyTwoSidedJointSubd(joint, authCfg, authTable.subdIndexCount))
+    {
+        return false;
+    }
+
+    qray::SubdivisionCache cache;
+    const auto t1 = cache.GetOrBuildRaw(
+        joint.verts.data(), uint32_t(joint.verts.size()),
+        joint.indices.data(), uint32_t(joint.indices.size()), 12345ull, authCfg, 1u);
+    const auto t2 = cache.GetOrBuildRaw(
+        joint.verts.data(), uint32_t(joint.verts.size()),
+        joint.indices.data(), uint32_t(joint.indices.size()), 12345ull, authCfg, 2u);
+    return Check(t1 != nullptr && t1.get() == t2.get(), "SubdivisionCache must reuse stencil table") &&
+           VerifySubdLodHysteresis(cache);
 }
 
 bool CheckEvalInBounds(const TestMesh &mesh,
@@ -668,9 +660,9 @@ TestMesh MakeOpenCylinderIsland(float centerX, int segs, int rings)
             const float a = (float(s) / float(segs)) * 2.0f * kPi;
             const float ca = std::cos(a);
             const float sa = std::sin(a);
-            m.verts.push_back(MakeVert(centerX + 0.5f * ca, 0.5f * sa, z,
-                                       ca, sa, 0.0f,
-                                       float(s) / float(segs), float(r) / float(rings)));
+            m.verts.push_back(MakeVert({ centerX + 0.5f * ca, 0.5f * sa, z },
+                                       { ca, sa, 0.0f },
+                                       { float(s) / float(segs), float(r) / float(rings) }));
         }
     }
     const uint32_t stride = uint32_t(segs + 1);
@@ -702,12 +694,12 @@ bool TestDegenerateNonManifoldMultiIslandAndHash()
 {
     // Mesh with a degenerate triangle (two distinct verts at identical coords) and a non-manifold edge (3 tris).
     TestMesh bad;
-    bad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f));
-    bad.verts.push_back(MakeVert(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f));
-    bad.verts.push_back(MakeVert(0.0f, 1.0f, 0.2f, 0.0f, 0.2f, 0.98f, 0.0f, 1.0f));
-    bad.verts.push_back(MakeVert(0.0f, -1.0f, 0.2f, 0.0f, -0.2f, 0.98f, 0.5f, 0.0f));
-    bad.verts.push_back(MakeVert(0.5f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f));
-    bad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 0.25f)); // duplicate coord
+    bad.verts.push_back(MakeVert({ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f }));
+    bad.verts.push_back(MakeVert({ 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f }));
+    bad.verts.push_back(MakeVert({ 0.0f, 1.0f, 0.2f }, { 0.0f, 0.2f, 0.98f }, { 0.0f, 1.0f }));
+    bad.verts.push_back(MakeVert({ 0.0f, -1.0f, 0.2f }, { 0.0f, -0.2f, 0.98f }, { 0.5f, 0.0f }));
+    bad.verts.push_back(MakeVert({ 0.5f, 0.2f, 1.0f }, { 0.0f, 0.0f, 1.0f }, { 0.5f, 1.0f }));
+    bad.verts.push_back(MakeVert({ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.25f, 0.25f })); // duplicate coord
     bad.indices = { 0, 1, 2, 1, 0, 3, 0, 1, 4, 0, 5, 2 };
 
     const float phong = 0.35f;
@@ -783,32 +775,28 @@ bool TestDegenerateNonManifoldMultiIslandAndHash()
     return Check(hA != hB, "Topology hash must distinguish UV difference at index 17 of 200");
 }
 
-bool TestSpatialSeamWeldingAcrossGridBoundary()
+TestMesh MakeJitteredOpenCylinder(int segs, int rings)
 {
-    // 10-unit-scale curved open cylinder where seam duplicate vertices have 2e-5f / 3e-6f offsets
-    // that straddle rigid 1e-5 quantization boundaries.
-    constexpr int kSegs = 10;
-    constexpr int kRings = 3;
     TestMesh cyl;
-    for (int r = 0; r <= kRings; ++r)
+    for (int r = 0; r <= rings; ++r)
     {
-        const float z = -5.0f + 10.0f * (float(r) / float(kRings));
-        for (int s = 0; s <= kSegs; ++s)
+        const float z = -5.0f + 10.0f * (float(r) / float(rings));
+        for (int s = 0; s <= segs; ++s)
         {
-            const float a = (float(s) / float(kSegs)) * 2.0f * kPi;
+            const float a = (float(s) / float(segs)) * 2.0f * kPi;
             const float ca = std::cos(a);
             const float sa = std::sin(a);
-            const float seamJitter = (s == kSegs) ? ((r % 2 == 0) ? 2e-5f : 3e-6f) : 0.0f;
+            const float seamJitter = (s == segs) ? ((r % 2 == 0) ? 2e-5f : 3e-6f) : 0.0f;
             const float baseShift = (s == 0 && r % 2 == 1) ? -2e-6f : 0.0f;
-            cyl.verts.push_back(MakeVert(5.0f * ca + seamJitter + baseShift, 5.0f * sa, z,
-                                         ca, sa, 0.0f,
-                                         float(s) / float(kSegs), float(r) / float(kRings)));
+            cyl.verts.push_back(MakeVert({ 5.0f * ca + seamJitter + baseShift, 5.0f * sa, z },
+                                         { ca, sa, 0.0f },
+                                         { float(s) / float(segs), float(r) / float(rings) }));
         }
     }
-    const uint32_t stride = uint32_t(kSegs + 1);
-    for (int r = 0; r < kRings; ++r)
+    const uint32_t stride = uint32_t(segs + 1);
+    for (int r = 0; r < rings; ++r)
     {
-        for (int s = 0; s < kSegs; ++s)
+        for (int s = 0; s < segs; ++s)
         {
             const uint32_t i0 = uint32_t(r) * stride + uint32_t(s);
             const uint32_t i1 = i0 + 1u;
@@ -817,7 +805,63 @@ bool TestSpatialSeamWeldingAcrossGridBoundary()
             cyl.indices.insert(cyl.indices.end(), { i0, i1, i3, i0, i3, i2 });
         }
     }
+    return cyl;
+}
 
+bool VerifyNonRimEdgesWatertight(const std::vector<QrVertex> &out,
+                                 const std::vector<uint32_t> &indices,
+                                 int scheme)
+{
+    std::unordered_map<QuantKey, uint32_t, QuantKeyHash> posId;
+    std::vector<uint32_t> pid(out.size(), 0u);
+    for (size_t i = 0u; i < out.size(); ++i)
+    {
+        const QuantKey k{
+            int64_t(std::llround(double(out[i].position[0]) * 10000.0)),
+            int64_t(std::llround(double(out[i].position[1]) * 10000.0)),
+            int64_t(std::llround(double(out[i].position[2]) * 10000.0)),
+        };
+        auto [it, ins] = posId.emplace(k, uint32_t(posId.size()));
+        (void)ins;
+        pid[i] = it->second;
+    }
+    std::unordered_map<uint64_t, int32_t> dirEdges;
+    for (size_t t = 0u; t + 2u < indices.size(); t += 3u)
+    {
+        const uint32_t tri[3] = { pid[indices[t]], pid[indices[t + 1u]], pid[indices[t + 2u]] };
+        for (int e = 0; e < 3; ++e)
+        {
+            dirEdges[(uint64_t(tri[e]) << 32u) | uint64_t(tri[(e + 1) % 3])]++;
+        }
+    }
+    std::vector<float> pidZ(posId.size(), 0.0f);
+    for (size_t i = 0u; i < out.size(); ++i)
+    {
+        pidZ[pid[i]] = out[i].position[2];
+    }
+    for (const auto &[key, count] : dirEdges)
+    {
+        const uint32_t a = uint32_t(key >> 32u);
+        const uint32_t b = uint32_t(key & 0xFFFFFFFFu);
+        if (std::fabs(pidZ[a]) > 4.99f && std::fabs(pidZ[b]) > 4.99f)
+        {
+            continue;
+        }
+        const auto rev = dirEdges.find((uint64_t(b) << 32u) | uint64_t(a));
+        if (!Check(count == 1 && rev != dirEdges.end() && rev->second == 1,
+                   "Non-rim seam edge straddling quantization grid must stay watertight"))
+        {
+            std::fprintf(stderr, "  scheme=%d edge (%u -> %u) count=%d z=(%.3f, %.3f)\n",
+                         scheme, a, b, count, pidZ[a], pidZ[b]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestSpatialSeamWeldingAcrossGridBoundary()
+{
+    const TestMesh cyl = MakeJitteredOpenCylinder(10, 3);
     for (QrSubdivisionScheme scheme : { QR_SUBDIVISION_SCHEME_LOOP, QR_SUBDIVISION_SCHEME_CATMULL_CLARK })
     {
         const qray::SubdBuildConfig cfg{ scheme, 2u, 45.0f, true };
@@ -831,60 +875,17 @@ bool TestSpatialSeamWeldingAcrossGridBoundary()
         std::vector<QrVertex> out;
         qray::EvaluateSubdivisionCpu(cyl.verts.data(), uint32_t(cyl.verts.size()), tbl,
                                      { 0.25f, false }, out);
-        // Verify all non-rim edges (including the jittered UV seam) are strictly watertight.
-        std::unordered_map<QuantKey, uint32_t, QuantKeyHash> posId;
-        std::vector<uint32_t> pid(out.size(), 0u);
-        for (size_t i = 0u; i < out.size(); ++i)
+        if (!VerifyNonRimEdgesWatertight(out, tbl.indices, int(scheme)))
         {
-            const QuantKey k{
-                int64_t(std::llround(double(out[i].position[0]) * 10000.0)),
-                int64_t(std::llround(double(out[i].position[1]) * 10000.0)),
-                int64_t(std::llround(double(out[i].position[2]) * 10000.0)),
-            };
-            auto [it, ins] = posId.emplace(k, uint32_t(posId.size()));
-            (void)ins;
-            pid[i] = it->second;
-        }
-        std::unordered_map<uint64_t, int32_t> dirEdges;
-        for (size_t t = 0u; t + 2u < tbl.indices.size(); t += 3u)
-        {
-            const uint32_t tri[3] = { pid[tbl.indices[t]], pid[tbl.indices[t + 1u]], pid[tbl.indices[t + 2u]] };
-            for (int e = 0; e < 3; ++e)
-            {
-                dirEdges[(uint64_t(tri[e]) << 32u) | uint64_t(tri[(e + 1) % 3])]++;
-            }
-        }
-        std::vector<float> pidZ(posId.size(), 0.0f);
-        for (size_t i = 0u; i < out.size(); ++i)
-        {
-            pidZ[pid[i]] = out[i].position[2];
-        }
-        for (const auto &[key, count] : dirEdges)
-        {
-            const uint32_t a = uint32_t(key >> 32u);
-            const uint32_t b = uint32_t(key & 0xFFFFFFFFu);
-            const bool onRim = (std::fabs(pidZ[a]) > 4.99f && std::fabs(pidZ[b]) > 4.99f);
-            if (onRim)
-            {
-                continue;
-            }
-            const auto rev = dirEdges.find((uint64_t(b) << 32u) | uint64_t(a));
-            if (!Check(count == 1 && rev != dirEdges.end() && rev->second == 1,
-                       "Non-rim seam edge straddling quantization grid must stay watertight"))
-            {
-                std::fprintf(stderr, "  scheme=%d edge (%u -> %u) count=%d z=(%.3f, %.3f)\n",
-                             int(scheme), a, b, count, pidZ[a], pidZ[b]);
-                return false;
-            }
+            return false;
         }
     }
 
-    // Flat 2-triangle quad (e.g. wall mirror) must remain pass-through.
     TestMesh flatQuad;
-    flatQuad.verts.push_back(MakeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f));
-    flatQuad.verts.push_back(MakeVert(4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f));
-    flatQuad.verts.push_back(MakeVert(4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f));
-    flatQuad.verts.push_back(MakeVert(0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f));
+    flatQuad.verts.push_back(MakeVert({ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f }));
+    flatQuad.verts.push_back(MakeVert({ 4.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f }));
+    flatQuad.verts.push_back(MakeVert({ 4.0f, 4.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f }));
+    flatQuad.verts.push_back(MakeVert({ 0.0f, 4.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f }));
     flatQuad.indices = { 0, 1, 2, 0, 2, 3 };
     const qray::SubdStencilTable flatTbl = qray::BuildSubdivisionStencilTable(
         flatQuad.verts.data(), uint32_t(flatQuad.verts.size()),

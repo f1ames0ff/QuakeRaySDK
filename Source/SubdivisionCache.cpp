@@ -178,14 +178,29 @@ std::shared_ptr<const SubdStencilTable> SubdivisionCache::GetOrBuildRaw(const Qr
     return built;
 }
 
+namespace
+{
+uint32_t SelectLodWithHysteresis(uint32_t maxLvl, uint8_t prevLvl, float dist, float d2, float d1) noexcept
+{
+    const float hyst2 = (prevLvl >= 2u) ? (d2 * 1.06f) : (d2 * 0.94f);
+    const float hyst1 = (prevLvl >= 1u) ? (d1 * 1.06f) : (d1 * 0.94f);
+    if (maxLvl >= 2u && dist <= hyst2)
+    {
+        return 2u;
+    }
+    if (maxLvl >= 1u && dist <= hyst1)
+    {
+        return 1u;
+    }
+    return 0u;
+}
+} // namespace
+
 uint32_t SubdivisionCache::ResolveLodLevel(const SubdLodRequest &req)
 {
     const uint32_t maxLvl = std::min(req.requestedLevel, 2u);
-    if (maxLvl == 0u || req.isFirstPerson || !req.hasCameraPos)
-    {
-        return maxLvl;
-    }
-    if (req.lodLevel2Distance <= 0.0f && req.lodLevel1Distance <= 0.0f)
+    if (maxLvl == 0u || req.isFirstPerson || !req.hasCameraPos ||
+        (req.lodLevel2Distance <= 0.0f && req.lodLevel1Distance <= 0.0f))
     {
         return maxLvl;
     }
@@ -204,18 +219,7 @@ uint32_t SubdivisionCache::ResolveLodLevel(const SubdLodRequest &req)
         }
     }
 
-    uint32_t chosen = 0u;
-    const float hyst2 = (prevLvl >= 2u) ? (d2 * 1.06f) : (d2 * 0.94f);
-    const float hyst1 = (prevLvl >= 1u) ? (d1 * 1.06f) : (d1 * 0.94f);
-    if (maxLvl >= 2u && dist <= hyst2)
-    {
-        chosen = 2u;
-    }
-    else if (maxLvl >= 1u && dist <= hyst1)
-    {
-        chosen = 1u;
-    }
-
+    const uint32_t chosen = SelectLodWithHysteresis(maxLvl, prevLvl, dist, d2, d1);
     if (chosen != prevLvl)
     {
         std::unique_lock<std::shared_mutex> writeLock(mutex);

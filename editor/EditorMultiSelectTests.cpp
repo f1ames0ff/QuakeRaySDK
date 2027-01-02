@@ -14626,7 +14626,7 @@ bool TestLightEditorTabsAndScopedReset()
            VerifyLightTabBarLayoutAtResolution(3840.0f, 2160.0f);
 }
 
-bool TestMaterialSubdivisionYamlAndRuntimeSync()
+bool TestMaterialSubdYamlAndFlags()
 {
     EditorMaterialParams edited;
     edited.subdMode = EditorSubdMode::CatmullClark;
@@ -14695,8 +14695,11 @@ bool TestMaterialSubdivisionYamlAndRuntimeSync()
             return false;
         }
     }
+    return true;
+}
 
-    // Config parsing + EditorSceneRuntime::PopulateDrawFrame sync to qrSetSubdivisionParams.
+bool TestRuntimeSubdConfigSync()
+{
     EditorSceneRuntime rt;
     EditorSunState sun;
     const int applied = ApplyEditorConfigText(
@@ -14728,6 +14731,11 @@ bool TestMaterialSubdivisionYamlAndRuntimeSync()
            Check(g_lastSubdivisionParams.bakedNormalBasis == QR_TRUE, "synced baked normals mismatch") &&
            Check(Near(g_lastSubdivisionParams.lodLevel2Distance, 9.0f), "synced lodNear mismatch") &&
            Check(Near(g_lastSubdivisionParams.lodLevel1Distance, 25.0f), "synced lodFar mismatch");
+}
+
+bool TestMaterialSubdivisionYamlAndRuntimeSync()
+{
+    return TestMaterialSubdYamlAndFlags() && TestRuntimeSubdConfigSync();
 }
 
 void FillSolidRgbaTexture(EditorTexture &tex, uint32_t w, uint32_t h, const uint8_t rgba[4])

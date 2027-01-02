@@ -308,6 +308,28 @@ private:
 
     void LockSpatialFrame();
     void RecordHostWorldUp(const QrFloat3D &worldUp);
+    struct InstancedMissScratch;
+    void UpdateSubdCameraAndPrune(const float view[16]);
+    bool TryUploadDynamicSubdividedCpuFallback(const QrGeometryUploadInfo &info);
+    std::shared_ptr<const SubdStencilTable> SelectDynamicSubdTable(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        const QrVertex *coarseQrPtr,
+        SubdBuildConfig &buildCfg);
+    bool TryReserveInstancedCacheMiss(uint32_t frameIndex,
+                                      const QrGeometryUploadInfo &uploadInfo,
+                                      uint64_t effectiveMeshKey,
+                                      bool wantsSubd,
+                                      InstancedMissScratch &scratch);
+    void UploadDynamicGeometryPath(const QrGeometryUploadInfo *uploadInfo,
+                                   QrGeometryUploadInfo &converted,
+                                   std::vector<QrVertex> &convertedVertices,
+                                   const struct DynamicGeometryBounds &dynBounds);
+    void TrySubdivideRasterizedUpload(const QrRasterizedGeometryUploadInfo *&pUploadInfo,
+                                      QrRasterizedGeometryUploadInfo &converted,
+                                      std::vector<QrVertex> &coarseScratch,
+                                      std::vector<QrVertex> &subdVerts,
+                                      std::shared_ptr<const SubdStencilTable> &outTable);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
                                        const struct DynamicGeometryBounds &bounds,

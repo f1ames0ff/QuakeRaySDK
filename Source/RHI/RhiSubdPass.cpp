@@ -325,6 +325,60 @@ bool RhiSubdPass::EnsureSlotBuffer(nvrhi::BufferHandle &buffer,
     return true;
 }
 
+bool RhiSubdPass::EnsureArenaBuffers(nvrhi::ICommandList *pCommandList,
+                                     uint64_t wBytes,
+                                     uint64_t oBytes,
+                                     uint64_t iBytes)
+{
+    uint64_t oldUsedW = wBytes;
+    uint64_t oldUsedO = oBytes;
+    uint64_t oldUsedI = iBytes;
+    for (const PendingTableUpload &up : pendingUploads)
+    {
+        oldUsedW = std::min(oldUsedW, uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
+        oldUsedO = std::min(oldUsedO, uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
+        oldUsedI = std::min(oldUsedI, uint64_t(up.slice.indexOffset) * sizeof(uint32_t));
+    }
+
+    return EnsureArenaBuffer(pCommandList, weightsBuffer, weightsCapacity, wBytes, oldUsedW,
+                             sizeof(ShSubdWeightEntry), "RHI SubD weights") &&
+           EnsureArenaBuffer(pCommandList, outVertsBuffer, outVertsCapacity, oBytes, oldUsedO,
+                             sizeof(ShSubdOutputVertexDesc), "RHI SubD outVerts") &&
+           EnsureArenaBuffer(pCommandList, indicesBuffer, indicesCapacity,
+                             std::max<uint64_t>(iBytes, 16u), oldUsedI,
+                             sizeof(uint32_t), "RHI SubD indices");
+}
+
+void RhiSubdPass::WritePendingTableUpload(nvrhi::ICommandList *pCommandList,
+                                          const PendingTableUpload &up)
+{
+    if (up.table == nullptr || up.table->isPassThrough)
+    {
+        return;
+    }
+    if (!up.table->weights.empty())
+    {
+        pCommandList->writeBuffer(weightsBuffer.Get(),
+                                  up.table->weights.data(),
+                                  up.table->weights.size() * sizeof(ShSubdWeightEntry),
+                                  uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
+    }
+    if (!up.table->outVerts.empty())
+    {
+        pCommandList->writeBuffer(outVertsBuffer.Get(),
+                                  up.table->outVerts.data(),
+                                  up.table->outVerts.size() * sizeof(ShSubdOutputVertexDesc),
+                                  uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
+    }
+    if (!up.table->indices.empty())
+    {
+        pCommandList->writeBuffer(indicesBuffer.Get(),
+                                  up.table->indices.data(),
+                                  up.table->indices.size() * sizeof(uint32_t),
+                                  uint64_t(up.slice.indexOffset) * sizeof(uint32_t));
+    }
+}
+
 void RhiSubdPass::FlushPendingTableUploads(nvrhi::ICommandList *pCommandList)
 {
     if (pendingUploads.empty() && weightsBuffer != nullptr && outVertsBuffer != nullptr &&
@@ -339,56 +393,86 @@ void RhiSubdPass::FlushPendingTableUploads(nvrhi::ICommandList *pCommandList)
     {
         return;
     }
-
-    uint64_t oldUsedW = wBytes;
-    uint64_t oldUsedO = oBytes;
-    uint64_t oldUsedI = iBytes;
-    for (const PendingTableUpload &up : pendingUploads)
-    {
-        oldUsedW = std::min(oldUsedW, uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
-        oldUsedO = std::min(oldUsedO, uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
-        oldUsedI = std::min(oldUsedI, uint64_t(up.slice.indexOffset) * sizeof(uint32_t));
-    }
-
-    if (!EnsureArenaBuffer(pCommandList, weightsBuffer, weightsCapacity, wBytes, oldUsedW,
-                           sizeof(ShSubdWeightEntry), "RHI SubD weights") ||
-        !EnsureArenaBuffer(pCommandList, outVertsBuffer, outVertsCapacity, oBytes, oldUsedO,
-                           sizeof(ShSubdOutputVertexDesc), "RHI SubD outVerts") ||
-        !EnsureArenaBuffer(pCommandList, indicesBuffer, indicesCapacity, std::max<uint64_t>(iBytes, 16u), oldUsedI,
-                           sizeof(uint32_t), "RHI SubD indices"))
+    if (!EnsureArenaBuffers(pCommandList, wBytes, oBytes, iBytes))
     {
         return;
     }
-
     for (const PendingTableUpload &up : pendingUploads)
     {
-        if (up.table == nullptr || up.table->isPassThrough)
-        {
-            continue;
-        }
-        if (!up.table->weights.empty())
-        {
-            pCommandList->writeBuffer(weightsBuffer.Get(),
-                                      up.table->weights.data(),
-                                      up.table->weights.size() * sizeof(ShSubdWeightEntry),
-                                      uint64_t(up.slice.weightOffset) * sizeof(ShSubdWeightEntry));
-        }
-        if (!up.table->outVerts.empty())
-        {
-            pCommandList->writeBuffer(outVertsBuffer.Get(),
-                                      up.table->outVerts.data(),
-                                      up.table->outVerts.size() * sizeof(ShSubdOutputVertexDesc),
-                                      uint64_t(up.slice.outVertOffset) * sizeof(ShSubdOutputVertexDesc));
-        }
-        if (!up.table->indices.empty())
-        {
-            pCommandList->writeBuffer(indicesBuffer.Get(),
-                                      up.table->indices.data(),
-                                      up.table->indices.size() * sizeof(uint32_t),
-                                      uint64_t(up.slice.indexOffset) * sizeof(uint32_t));
-        }
+        WritePendingTableUpload(pCommandList, up);
     }
     pendingUploads.clear();
+}
+
+bool RhiSubdPass::UploadSlotBuffersAndCopyIndices(nvrhi::ICommandList *pCommandList,
+                                                  SlotStaging &slot,
+                                                  nvrhi::IBuffer *pDstIndices)
+{
+    const uint64_t coarseBytes = slot.coarseVertices.size() * sizeof(ShVertex);
+    const uint64_t batchBytes = slot.batches.size() * sizeof(ShSubdBatchDesc);
+    const uint64_t mapBytes = slot.workgroupBatchMap.size() * sizeof(uint32_t);
+    if (!EnsureSlotBuffer(slot.coarseVertexBuffer, slot.coarseVertexCapacity, coarseBytes, sizeof(ShVertex), "RHI SubD coarse") ||
+        !EnsureSlotBuffer(slot.batchBuffer, slot.batchCapacity, batchBytes, sizeof(ShSubdBatchDesc), "RHI SubD batches") ||
+        !EnsureSlotBuffer(slot.workgroupMapBuffer, slot.workgroupMapCapacity, mapBytes, sizeof(uint32_t), "RHI SubD wgMap"))
+    {
+        return false;
+    }
+
+    pCommandList->writeBuffer(slot.coarseVertexBuffer.Get(), slot.coarseVertices.data(), size_t(coarseBytes), 0);
+    pCommandList->writeBuffer(slot.batchBuffer.Get(), slot.batches.data(), size_t(batchBytes), 0);
+    pCommandList->writeBuffer(slot.workgroupMapBuffer.Get(), slot.workgroupBatchMap.data(), size_t(mapBytes), 0);
+
+    for (const IndexCopyCmd &cp : slot.indexCopies)
+    {
+        pCommandList->copyBuffer(pDstIndices,
+                                 uint64_t(cp.dstIndexOffset) * sizeof(uint32_t),
+                                 indicesBuffer.Get(),
+                                 uint64_t(cp.srcIndexOffset) * sizeof(uint32_t),
+                                 uint64_t(cp.indexCount) * sizeof(uint32_t));
+    }
+    return true;
+}
+
+bool RhiSubdPass::EnsureSlotBindingSet(SlotStaging &slot, nvrhi::IBuffer *pDstVertices)
+{
+    nvrhi::IBuffer *refs[6] = {
+        slot.coarseVertexBuffer.Get(),
+        weightsBuffer.Get(),
+        outVertsBuffer.Get(),
+        slot.batchBuffer.Get(),
+        slot.workgroupMapBuffer.Get(),
+        pDstVertices,
+    };
+    bool same = (slot.bindingSet != nullptr);
+    for (int i = 0; i < 6; ++i)
+    {
+        same = same && (slot.cachedRefs[i] == refs[i]);
+    }
+    if (same)
+    {
+        return true;
+    }
+    if (slot.bindingSet != nullptr)
+    {
+        frameContext->Retire(std::move(slot.bindingSet));
+    }
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, refs[0]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, refs[1]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, refs[2]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, refs[3]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, refs[4]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, refs[5]));
+    slot.bindingSet = device->createBindingSet(setDesc, bindingLayout);
+    if (slot.bindingSet == nullptr)
+    {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i)
+    {
+        slot.cachedRefs[i] = refs[i];
+    }
+    return true;
 }
 
 void RhiSubdPass::RecordDynamic(nvrhi::ICommandList *pCommandList,
@@ -414,65 +498,10 @@ void RhiSubdPass::RecordDynamic(nvrhi::ICommandList *pCommandList,
     {
         return;
     }
-
-    const uint64_t coarseBytes = slot.coarseVertices.size() * sizeof(ShVertex);
-    const uint64_t batchBytes = slot.batches.size() * sizeof(ShSubdBatchDesc);
-    const uint64_t mapBytes = slot.workgroupBatchMap.size() * sizeof(uint32_t);
-    if (!EnsureSlotBuffer(slot.coarseVertexBuffer, slot.coarseVertexCapacity, coarseBytes, sizeof(ShVertex), "RHI SubD coarse") ||
-        !EnsureSlotBuffer(slot.batchBuffer, slot.batchCapacity, batchBytes, sizeof(ShSubdBatchDesc), "RHI SubD batches") ||
-        !EnsureSlotBuffer(slot.workgroupMapBuffer, slot.workgroupMapCapacity, mapBytes, sizeof(uint32_t), "RHI SubD wgMap"))
+    if (!UploadSlotBuffersAndCopyIndices(pCommandList, slot, pDstIndices) ||
+        !EnsureSlotBindingSet(slot, pDstVertices))
     {
         return;
-    }
-
-    pCommandList->writeBuffer(slot.coarseVertexBuffer.Get(), slot.coarseVertices.data(), size_t(coarseBytes), 0);
-    pCommandList->writeBuffer(slot.batchBuffer.Get(), slot.batches.data(), size_t(batchBytes), 0);
-    pCommandList->writeBuffer(slot.workgroupMapBuffer.Get(), slot.workgroupBatchMap.data(), size_t(mapBytes), 0);
-
-    for (const IndexCopyCmd &cp : slot.indexCopies)
-    {
-        pCommandList->copyBuffer(pDstIndices,
-                                 uint64_t(cp.dstIndexOffset) * sizeof(uint32_t),
-                                 indicesBuffer.Get(),
-                                 uint64_t(cp.srcIndexOffset) * sizeof(uint32_t),
-                                 uint64_t(cp.indexCount) * sizeof(uint32_t));
-    }
-
-    nvrhi::IBuffer *refs[6] = {
-        slot.coarseVertexBuffer.Get(),
-        weightsBuffer.Get(),
-        outVertsBuffer.Get(),
-        slot.batchBuffer.Get(),
-        slot.workgroupMapBuffer.Get(),
-        pDstVertices,
-    };
-    bool same = (slot.bindingSet != nullptr);
-    for (int i = 0; i < 6; ++i)
-    {
-        same = same && (slot.cachedRefs[i] == refs[i]);
-    }
-    if (!same)
-    {
-        if (slot.bindingSet != nullptr)
-        {
-            frameContext->Retire(std::move(slot.bindingSet));
-        }
-        nvrhi::BindingSetDesc setDesc;
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, refs[0]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, refs[1]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, refs[2]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, refs[3]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, refs[4]));
-        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, refs[5]));
-        slot.bindingSet = device->createBindingSet(setDesc, bindingLayout);
-        if (slot.bindingSet == nullptr)
-        {
-            return;
-        }
-        for (int i = 0; i < 6; ++i)
-        {
-            slot.cachedRefs[i] = refs[i];
-        }
     }
 
     ShSubdPushConstants push = {};

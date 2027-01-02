@@ -860,30 +860,37 @@ public:
         return Require(false, "Timed out waiting for frame readback");
     }
 
-    bool UploadMesh(uint64_t uid, const MeshData &mesh, uint32_t flags,
-                    float x, float y, float z, uint64_t instancedKey = 0ull,
-                    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
-                    float metallicity = 0.0f, float roughness = 0.5f)
+    struct MeshUploadOpts
+    {
+        uint32_t flags = 0u;
+        float pos[3] = { 0.0f, 0.0f, 0.0f };
+        uint64_t instancedKey = 0ull;
+        QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        float metallicity = 0.0f;
+        float roughness = 0.5f;
+    };
+
+    bool UploadMesh(uint64_t uid, const MeshData &mesh, const MeshUploadOpts &opts)
     {
         QrGeometryUploadInfo g = {};
         g.uniqueID = uid;
-        g.flags = flags;
+        g.flags = opts.flags;
         g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-        g.passThroughType = passThrough;
+        g.passThroughType = opts.passThrough;
         g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
         g.vertexCount = uint32_t(mesh.verts.size());
         g.pVertices = mesh.verts.data();
         g.indexCount = uint32_t(mesh.indices.size());
         g.pIndices = mesh.indices.data();
-        g.instancedMeshKey = instancedKey;
+        g.instancedMeshKey = opts.instancedKey;
         g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
         g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
         g.texCoordScale[0] = 1.0f;
         g.texCoordScale[1] = 1.0f;
         g.geomMaterial.layerMaterials[0] = m_checkerMat;
-        g.defaultMetallicity = metallicity;
-        g.defaultRoughness = roughness;
-        g.transform = MakeTranslation(x, y, z);
+        g.defaultMetallicity = opts.metallicity;
+        g.defaultRoughness = opts.roughness;
+        g.transform = MakeTranslation(opts.pos[0], opts.pos[1], opts.pos[2]);
         return CheckQr(qrUploadGeometry(m_instance, &g), "qrUploadGeometry mesh");
     }
 
@@ -899,6 +906,14 @@ public:
                                  QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
                                  QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT |
                                  QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+        const auto makeOpts = [](uint32_t flags) {
+            MeshUploadOpts opts;
+            opts.flags = flags;
+            opts.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
+            opts.metallicity = 0.85f;
+            opts.roughness = 0.25f;
+            return opts;
+        };
 
         if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 0.0f, 0.0f))
         {
@@ -910,22 +925,13 @@ public:
             std::vector<uint8_t> imgLoop;
             std::vector<uint8_t> imgCC;
             if (!CaptureScenario(simTime, eye, greyMode,
-                                 [&]() {
-                                     return UploadMesh(601ull, oct, baseFlags, 0.0f, 0.0f, 0.0f, 0ull,
-                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
-                                 },
+                                 [&]() { return UploadMesh(601ull, oct, makeOpts(baseFlags)); },
                                  imgCoarse) ||
                 !CaptureScenario(simTime, eye, greyMode,
-                                 [&]() {
-                                     return UploadMesh(601ull, oct, loopFlags, 0.0f, 0.0f, 0.0f, 0ull,
-                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
-                                 },
+                                 [&]() { return UploadMesh(601ull, oct, makeOpts(loopFlags)); },
                                  imgLoop) ||
                 !CaptureScenario(simTime, eye, greyMode,
-                                 [&]() {
-                                     return UploadMesh(601ull, oct, ccFlags, 0.0f, 0.0f, 0.0f, 0ull,
-                                                       QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR, 0.85f, 0.25f);
-                                 },
+                                 [&]() { return UploadMesh(601ull, oct, makeOpts(ccFlags)); },
                                  imgCC))
             {
                 return false;
@@ -953,12 +959,22 @@ public:
         return true;
     }
 
-    bool UploadOctahedron(uint64_t uid, uint32_t flags, float x, float y, float z,
-                          float deformZ, uint64_t instancedKey = 0ull,
-                          float radius = 1.25f, float uvOffset = 0.0f)
+    bool UploadOctahedron(uint64_t uid, const MeshUploadOpts &opts,
+                          float deformZ = 1.0f, float radius = 1.25f, float uvOffset = 0.0f)
     {
         const MeshData oct = MakeOctahedron(radius, deformZ, uvOffset);
-        return UploadMesh(uid, oct, flags, x, y, z, instancedKey);
+        return UploadMesh(uid, oct, opts);
+    }
+
+    static MeshUploadOpts MakeOpts(uint32_t flags, float x, float y, float z, uint64_t instancedKey = 0ull)
+    {
+        MeshUploadOpts opts;
+        opts.flags = flags;
+        opts.pos[0] = x;
+        opts.pos[1] = y;
+        opts.pos[2] = z;
+        opts.instancedKey = instancedKey;
+        return opts;
     }
 
     bool RunWeightOffsetAndArenaGrowthTest(double &simTime, const float eye[3])
@@ -973,35 +989,36 @@ public:
             !CaptureScenario(simTime, eye, true,
                              [&]() {
                                  return UploadOctahedron(401ull,
-                                                         QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                             QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                                         0.0f, 0.0f, 0.0f, 1.0f);
+                                                         MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                      QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                                  0.0f, 0.0f, 0.0f));
                              },
                              imgRefOct) ||
             // Push multiple distinct stencil tables past 64 KB arena capacity to force growth + copyBuffer.
             !CaptureScenario(simTime, eye, true,
                              [&]() {
                                  return UploadMesh(402ull, cylMed,
-                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                                   -1.0f, 0.0f, 0.0f) &&
+                                                   MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                            -1.0f, 0.0f, 0.0f)) &&
                                         UploadMesh(403ull, cylMed,
-                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT,
-                                                   1.0f, 0.0f, 0.0f) &&
+                                                   MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT,
+                                                            1.0f, 0.0f, 0.0f)) &&
                                         UploadMesh(404ull, cylBig,
-                                                   QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                       QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                                   0.0f, 0.8f, 0.0f);
+                                                   MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                            0.0f, 0.8f, 0.0f));
                              },
                              imgWarm) ||
             // Same 3D octahedron with shifted UVs -> new tableId with stencilWeightOffset > 0.
             !CaptureScenario(simTime, eye, true,
                              [&]() {
                                  return UploadOctahedron(405ull,
-                                                         QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                             QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                                         0.0f, 0.0f, 0.0f, 1.0f, 0ull, 1.25f, 0.17f);
+                                                         MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                      QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                                  0.0f, 0.0f, 0.0f),
+                                                         1.0f, 1.25f, 0.17f);
                              },
                              imgOffsetOct))
         {
@@ -1023,8 +1040,8 @@ public:
             simTime, eye, greyMode,
             [&]() {
                 return UploadNonSubdBox(500ull, 0.0f, 0.0f, -0.35f) &&
-                       UploadMesh(501ull, cyl, subdFlags, -1.05f, 0.0f, -0.15f) &&
-                       UploadOctahedron(502ull, subdFlags, 1.05f, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f);
+                       UploadMesh(501ull, cyl, MakeOpts(subdFlags, -1.05f, 0.0f, -0.15f)) &&
+                       UploadOctahedron(502ull, MakeOpts(subdFlags, 1.05f, 0.0f, -0.15f), 1.0f, 0.45f, 0.23f);
             },
             img);
         if (!ok)
@@ -1069,8 +1086,9 @@ public:
             if (!CaptureScenario(simTime, eye, greyMode,
                                  [&]() {
                                      return UploadNonSubdBox(500ull, 0.0f, 0.0f, -0.35f) &&
-                                            UploadMesh(501ull, cyl, 0u, -1.05f, 0.0f, -0.15f) &&
-                                            UploadOctahedron(502ull, 0u, 1.05f, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f);
+                                            UploadMesh(501ull, cyl, MakeOpts(0u, -1.05f, 0.0f, -0.15f)) &&
+                                            UploadOctahedron(502ull, MakeOpts(0u, 1.05f, 0.0f, -0.15f),
+                                                             1.0f, 0.45f, 0.23f);
                                  },
                                  baseImg))
             {
@@ -1103,9 +1121,11 @@ public:
             const uint32_t mFlags = (f % 2 == 0) ? variants[1].flags : variants[3].flags;
             if (!StepFrame(simTime, moveEye, (f == 2), [&]() {
                     return UploadNonSubdBox(500ull, dx, 0.0f, -0.35f) &&
-                           UploadMesh(501ull, cyl, mFlags, -1.05f + dx, 0.0f, -0.15f) &&
-                           UploadOctahedron(502ull, mFlags, 1.05f + dx, 0.0f, -0.15f, 1.0f, 0ull, 0.45f, 0.23f) &&
-                           UploadOctahedron(503ull, toggleFlags[f % 3], 0.0f, 1.2f, -0.15f, 1.0f, sharedKey, 0.35f);
+                           UploadMesh(501ull, cyl, MakeOpts(mFlags, -1.05f + dx, 0.0f, -0.15f)) &&
+                           UploadOctahedron(502ull, MakeOpts(mFlags, 1.05f + dx, 0.0f, -0.15f),
+                                            1.0f, 0.45f, 0.23f) &&
+                           UploadOctahedron(503ull, MakeOpts(toggleFlags[f % 3], 0.0f, 1.2f, -0.15f, sharedKey),
+                                            1.0f, 0.35f);
                 }))
             {
                 return false;
@@ -1171,10 +1191,29 @@ public:
         return CheckQr(qrSetSubdivisionParams(m_instance, &p), "qrSetSubdivisionParams");
     }
 
-    bool RunAll()
+    bool CaptureBaseOctahedronSet(double &simTime, const float eye[3], bool greyMode,
+                                  std::vector<uint8_t> &imgCoarse,
+                                  std::vector<uint8_t> &imgLoop,
+                                  std::vector<uint8_t> &imgCC)
     {
-        double simTime = 0.0;
-        const float eye[3] = { 0.0f, -4.2f, 1.1f };
+        const uint32_t bakedBit = greyMode ? 0u : QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+        const uint32_t loopFlags = QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                   QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT | bakedBit;
+        const uint32_t ccFlags = QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                 QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT | bakedBit;
+        return CaptureScenario(simTime, eye, greyMode,
+                               [&]() { return UploadOctahedron(101ull, MakeOpts(0u, 0.0f, 0.0f, 0.0f)); },
+                               imgCoarse) &&
+               CaptureScenario(simTime, eye, greyMode,
+                               [&]() { return UploadOctahedron(101ull, MakeOpts(loopFlags, 0.0f, 0.0f, 0.0f)); },
+                               imgLoop) &&
+               CaptureScenario(simTime, eye, greyMode,
+                               [&]() { return UploadOctahedron(101ull, MakeOpts(ccFlags, 0.0f, 0.0f, 0.0f)); },
+                               imgCC);
+    }
+
+    bool RunBaseOctahedronScenarios(double &simTime, const float eye[3])
+    {
         std::vector<uint8_t> imgCoarse;
         std::vector<uint8_t> imgDisabled;
         std::vector<uint8_t> imgLoop;
@@ -1183,68 +1222,18 @@ public:
         std::vector<uint8_t> imgGreyLoop;
         std::vector<uint8_t> imgGreyCC;
 
-        // 1) Textured + normal map (baked normal basis enabled).
-        if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 8.0f, 22.0f) ||
-            !CaptureScenario(simTime, eye, false,
-                             [&]() { return UploadOctahedron(101ull, 0u, 0.0f, 0.0f, 0.0f, 1.0f); },
-                             imgCoarse) ||
-            !SetSubd(false, QR_SUBDIVISION_SCHEME_LOOP, 2u, 8.0f, 22.0f) ||
+        if (!SetSubd(false, QR_SUBDIVISION_SCHEME_LOOP, 2u, 8.0f, 22.0f) ||
             !CaptureScenario(simTime, eye, false,
                              [&]() {
-                                 return UploadOctahedron(
-                                     101ull,
-                                     QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
-                                     0.0f, 0.0f, 0.0f, 1.0f);
+                                 return UploadOctahedron(101ull,
+                                                         MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                                      QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
+                                                                  0.0f, 0.0f, 0.0f));
                              },
                              imgDisabled) ||
             !SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 8.0f, 22.0f) ||
-            !CaptureScenario(simTime, eye, false,
-                             [&]() {
-                                 return UploadOctahedron(
-                                     101ull,
-                                     QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
-                                     0.0f, 0.0f, 0.0f, 1.0f);
-                             },
-                             imgLoop) ||
-            !CaptureScenario(simTime, eye, false,
-                             [&]() {
-                                 return UploadOctahedron(
-                                     101ull,
-                                     QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
-                                     0.0f, 0.0f, 0.0f, 1.0f);
-                             },
-                             imgCC))
-        {
-            return false;
-        }
-
-        // 2) Isolated untextured lighting mode (noTextures / grey mode).
-        if (!CaptureScenario(simTime, eye, true,
-                             [&]() { return UploadOctahedron(101ull, 0u, 0.0f, 0.0f, 0.0f, 1.0f); },
-                             imgGreyCoarse) ||
-            !CaptureScenario(simTime, eye, true,
-                             [&]() {
-                                 return UploadOctahedron(
-                                     101ull,
-                                     QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                     0.0f, 0.0f, 0.0f, 1.0f);
-                             },
-                             imgGreyLoop) ||
-            !CaptureScenario(simTime, eye, true,
-                             [&]() {
-                                 return UploadOctahedron(
-                                     101ull,
-                                     QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT,
-                                     0.0f, 0.0f, 0.0f, 1.0f);
-                             },
-                             imgGreyCC))
+            !CaptureBaseOctahedronSet(simTime, eye, false, imgCoarse, imgLoop, imgCC) ||
+            !CaptureBaseOctahedronSet(simTime, eye, true, imgGreyCoarse, imgGreyLoop, imgGreyCC))
         {
             return false;
         }
@@ -1259,17 +1248,16 @@ public:
             "SubdGPU luma=%.2f diffDisabled=%.3f diffLoop=%.3f diffCC=%.3f greyLoop=%.3f greyCC=%.3f\n",
             lumaCoarse, diffDisabled, diffLoop, diffCC, diffGreyLoop, diffGreyCC);
 
-        if (!Require(lumaCoarse > 1.0f, "Rendered image must be non-black") ||
-            !Require(diffDisabled < 1.0f, "Disabled subdivision must match unflagged render") ||
-            !Require(diffLoop > 1.5f, "Loop subdivision must visibly change silhouette/shading") ||
-            !Require(diffCC > 1.5f, "Catmull-Clark subdivision must visibly change silhouette/shading") ||
-            !Require(diffGreyLoop > 1.5f, "Untextured Loop render must visibly change silhouette/shading") ||
-            !Require(diffGreyCC > 1.5f, "Untextured Catmull-Clark render must visibly change silhouette/shading"))
-        {
-            return false;
-        }
+        return Require(lumaCoarse > 1.0f, "Rendered image must be non-black") &&
+               Require(diffDisabled < 1.0f, "Disabled subdivision must match unflagged render") &&
+               Require(diffLoop > 1.5f, "Loop subdivision must visibly change silhouette/shading") &&
+               Require(diffCC > 1.5f, "Catmull-Clark subdivision must visibly change silhouette/shading") &&
+               Require(diffGreyLoop > 1.5f, "Untextured Loop render must visibly change silhouette/shading") &&
+               Require(diffGreyCC > 1.5f, "Untextured Catmull-Clark render must visibly change silhouette/shading");
+    }
 
-        // 3) Animated motion + mixed non-subd box + instanced subd prop + LOD L2->L1->L0 + raster subd overlay.
+    bool RunAnimatedLodAndOverlayScenario(double &simTime)
+    {
         if (!SetSubd(true, QR_SUBDIVISION_SCHEME_LOOP, 2u, 5.0f, 12.0f))
         {
             return false;
@@ -1285,32 +1273,40 @@ public:
                                            : QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT;
             if (!StepFrame(simTime, animEye, (f == 3), [&]() {
                     return UploadOctahedron(101ull,
-                                            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | schemeBit |
-                                                QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
-                                            -0.6f + 0.25f * float(f), 0.0f, 0.0f, deform) &&
+                                            MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | schemeBit |
+                                                         QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT,
+                                                     -0.6f + 0.25f * float(f), 0.0f, 0.0f),
+                                            deform) &&
                            UploadNonSubdBox(202ull, 2.0f, 0.2f * float(f), 0.0f) &&
                            UploadOctahedron(303ull,
-                                            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                            -2.0f, 1.5f, 0.0f, 1.0f, 0xCAFEBABE0001ull) &&
+                                            MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                     -2.0f, 1.5f, 0.0f, 0xCAFEBABE0001ull)) &&
                            UploadOctahedron(304ull,
-                                            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                                                QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
-                                            2.2f, 1.5f, 0.0f, 1.0f, 0xCAFEBABE0001ull) &&
+                                            MakeOpts(QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                                                         QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT,
+                                                     2.2f, 1.5f, 0.0f, 0xCAFEBABE0001ull)) &&
                            UploadSubdOverlay();
                 }))
             {
                 return false;
             }
         }
+        return true;
+    }
 
-        if (!RunWeightOffsetAndArenaGrowthTest(simTime, eye) ||
+    bool RunAll()
+    {
+        double simTime = 0.0;
+        const float eye[3] = { 0.0f, -4.2f, 1.1f };
+        if (!RunBaseOctahedronScenarios(simTime, eye) ||
+            !RunAnimatedLodAndOverlayScenario(simTime) ||
+            !RunWeightOffsetAndArenaGrowthTest(simTime, eye) ||
             !RunMultiSectionAntiSpikeAndInstancedTest(simTime) ||
             !RunMetallicMirrorPassThroughTest(simTime, eye))
         {
             return false;
         }
-
         return Require(g_validationErrors.load(std::memory_order_relaxed) == 0u,
                        "Expected 0 Vulkan validation errors");
     }

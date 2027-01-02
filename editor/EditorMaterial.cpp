@@ -1889,6 +1889,54 @@ float ComputeEditorMaterialEmissionScale(const EditorMaterialParams &material)
     return hdrEmissiveGain > 1.0f ? std::clamp(hdrEmissiveGain, 1.0f, 1000.0f) : 0.0f;
 }
 
+namespace
+{
+
+void ApplyEditorSubdivisionParams(const EditorMaterialParams &material, QrGeometryUploadInfo &upload)
+{
+    if (material.subdMode == EditorSubdMode::Off)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_NO_SUBDIVIDE_BIT;
+    }
+    else if (material.subdMode == EditorSubdMode::Loop)
+    {
+        upload.flags |=
+            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT;
+    }
+    else if (material.subdMode == EditorSubdMode::CatmullClark)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
+                        QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT;
+    }
+    if (material.subdLevel == 1)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT;
+    }
+    else if (material.subdLevel == 2)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT;
+    }
+    if (material.subdCreaseAngle != 0.0f)
+    {
+        upload.subdCreaseAngleDeg = material.subdCreaseAngle;
+    }
+    if (material.subdPhong >= 0.0f)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT;
+        upload.subdPhongStrength = std::clamp(material.subdPhong, 0.0f, 1.0f);
+    }
+    if (material.subdBakedNormals > 0)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+    }
+    else if (material.subdBakedNormals == 0)
+    {
+        upload.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
+    }
+}
+
+} // namespace
+
 void ApplyEditorMaterial(const EditorMaterialParams &material,
                          QrGeometryPassThroughType derivedPassThrough,
                          QrGeometryUploadInfo &upload)
@@ -1932,46 +1980,7 @@ void ApplyEditorMaterial(const EditorMaterialParams &material,
         upload.flags |= QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
     }
 
-    if (material.subdMode == EditorSubdMode::Off)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_NO_SUBDIVIDE_BIT;
-    }
-    else if (material.subdMode == EditorSubdMode::Loop)
-    {
-        upload.flags |=
-            QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT | QR_GEOMETRY_UPLOAD_SUBD_SCHEME_LOOP_BIT;
-    }
-    else if (material.subdMode == EditorSubdMode::CatmullClark)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_SUBDIVIDE_BIT |
-                        QR_GEOMETRY_UPLOAD_SUBD_SCHEME_CATMULL_CLARK_BIT;
-    }
-    if (material.subdLevel == 1)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_LEVEL_1_BIT;
-    }
-    else if (material.subdLevel == 2)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_LEVEL_2_BIT;
-    }
-    if (material.subdCreaseAngle != 0.0f)
-    {
-        upload.subdCreaseAngleDeg = material.subdCreaseAngle;
-    }
-    if (material.subdPhong >= 0.0f)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_CUSTOM_PHONG_BIT;
-        upload.subdPhongStrength = std::clamp(material.subdPhong, 0.0f, 1.0f);
-    }
-    if (material.subdBakedNormals > 0)
-    {
-        upload.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
-    }
-    else if (material.subdBakedNormals == 0)
-    {
-        upload.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-    }
-
+    ApplyEditorSubdivisionParams(material, upload);
     ApplyEditorSubsurface(material, upload);
     ApplyEditorWater(material, upload);
 }

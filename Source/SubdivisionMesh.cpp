@@ -504,7 +504,8 @@ void BuildCoarseHalfEdgesAndWeld(CoarseBuildData &data, UnionFind &posUf)
             const uint32_t va = vArr[c];
             const uint32_t vb = vArr[(c + 1u) % 3u];
             data.halfEdges[heIdx] = { t, c, va, vb, data.triShells[t], -1 };
-            idxBuckets[{ va, vb, data.triShells[t] }].push_back(heIdx);
+            const EdgeKeyU32 idxKey{ va, vb, data.triShells[t] };
+            idxBuckets[idxKey].push_back(heIdx);
         }
     }
     data.maxEdgeLen = std::sqrt(maxEdgeSq);
@@ -519,7 +520,8 @@ void BuildCoarseHalfEdgesAndWeld(CoarseBuildData &data, UnionFind &posUf)
             continue;
         }
         const HalfEdgeRec &he = data.halfEdges[i];
-        posBuckets[{ data.posGroups[he.v0], data.posGroups[he.v1], he.shell }].push_back(i);
+        const EdgeKeyU32 posKey{ data.posGroups[he.v0], data.posGroups[he.v1], he.shell };
+        posBuckets[posKey].push_back(i);
     }
     PairUniqueEdges(data.indices, posBuckets, data.halfEdges);
 
@@ -1787,6 +1789,105 @@ void EvalSubdVertexCommon(const TVert *pCoarse,
     WriteEvalVert(outV, pOut, nSubd, uv0, uv1, uv2, packedColor, outCluster, dom.lightStyles);
 }
 
+bool PopulateCoarseIndices(const QrVertex *pVertices,
+                           uint32_t vertexCount,
+                           const uint32_t *pIndices,
+                           uint32_t indexCount,
+                           CoarseBuildData &data)
+{
+    data.verts = pVertices;
+    data.vertCount = vertexCount;
+    if (pIndices != nullptr && indexCount >= 3u)
+    {
+        const uint32_t clampedIdx = (indexCount / 3u) * 3u;
+        data.indices.assign(pIndices, pIndices + clampedIdx);
+    }
+    else
+    {
+        const uint32_t clampedIdx = (vertexCount / 3u) * 3u;
+        data.indices.resize(clampedIdx);
+        std::iota(data.indices.begin(), data.indices.end(), 0u);
+    }
+    if (data.indices.size() < 3u)
+    {
+        return false;
+    }
+    for (uint32_t idx : data.indices)
+    {
+        if (idx >= vertexCount)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void InitLevel0StateAndCorners(const CoarseBuildData &data,
+                               MeshLevelState &state,
+                               std::vector<FaceCorner> &triCorners)
+{
+    state.posStencils.resize(data.posNodeCount);
+    state.posPhongMask.assign(data.posNodeCount, 255u);
+    state.posNodeRepVert = data.posNodeRepVert;
+    for (uint32_t n = 0u; n < data.posNodeCount; ++n)
+    {
+        state.posStencils[n].push_back({ data.posNodeRepVert[n], 1.0f });
+    }
+    state.normStencils.resize(data.normNodeCount);
+    for (uint32_t n = 0u; n < data.normNodeCount; ++n)
+    {
+        state.normStencils[n].push_back({ data.normNodeRepVert[n], 1.0f });
+    }
+
+    const uint32_t triCount = static_cast<uint32_t>(data.indices.size() / 3u);
+    triCorners.resize(size_t(triCount) * 3u);
+    constexpr float kU[3] = { 0.0f, 1.0f, 0.0f };
+    constexpr float kV[3] = { 0.0f, 0.0f, 1.0f };
+    for (uint32_t t = 0u; t < triCount; ++t)
+    {
+        for (uint32_t c = 0u; c < 3u; ++c)
+        {
+            const uint32_t corner = t * 3u + c;
+            const uint32_t v = data.indices[corner];
+            triCorners[corner] = { data.vertToPosNode[v], data.cornerToNormNode[corner], v, { t, kU[c], kV[c] } };
+        }
+    }
+}
+
+void RunSubdSchemeIterations(const CoarseBuildData &data,
+                             const std::vector<FaceCorner> &triCorners,
+                             const SubdBuildConfig &config,
+                             uint32_t level,
+                             MeshLevelState &state)
+{
+    std::vector<uint8_t> faceEdgeCrease;
+    if (config.scheme == QR_SUBDIVISION_SCHEME_CATMULL_CLARK)
+    {
+        BuildAutoQuadrangulatedFaces(data, triCorners, state.faces, faceEdgeCrease);
+        for (uint32_t it = 0u; it < level; ++it)
+        {
+            RunCatmullClarkIteration(state, faceEdgeCrease, data);
+        }
+        return;
+    }
+
+    const uint32_t triCount = static_cast<uint32_t>(data.indices.size() / 3u);
+    state.faces.reserve(triCount);
+    for (uint32_t t = 0u; t < triCount; ++t)
+    {
+        PolyFace pf;
+        pf.count = 3u;
+        pf.shell = data.triShells[t];
+        pf.corners = { triCorners[t * 3u + 0u], triCorners[t * 3u + 1u], triCorners[t * 3u + 2u], {} };
+        state.faces.push_back(pf);
+    }
+    faceEdgeCrease = BuildLevel0CreaseFlags(data, state.faces);
+    for (uint32_t it = 0u; it < level; ++it)
+    {
+        RunLoopIteration(state, faceEdgeCrease, data.verts);
+    }
+}
+
 } // namespace
 
 SubdStencilTable BuildSubdivisionStencilTable(const QrVertex *pVertices,
@@ -1803,30 +1904,9 @@ SubdStencilTable BuildSubdivisionStencilTable(const QrVertex *pVertices,
     }
 
     CoarseBuildData data;
-    data.verts = pVertices;
-    data.vertCount = vertexCount;
-    if (pIndices != nullptr && indexCount >= 3u)
-    {
-        const uint32_t clampedIdx = (indexCount / 3u) * 3u;
-        data.indices.assign(pIndices, pIndices + clampedIdx);
-    }
-    else
-    {
-        const uint32_t clampedIdx = (vertexCount / 3u) * 3u;
-        data.indices.resize(clampedIdx);
-        std::iota(data.indices.begin(), data.indices.end(), 0u);
-    }
-    const uint32_t triCount = static_cast<uint32_t>(data.indices.size() / 3u);
-    if (triCount == 0u)
+    if (!PopulateCoarseIndices(pVertices, vertexCount, pIndices, indexCount, data))
     {
         return result;
-    }
-    for (uint32_t idx : data.indices)
-    {
-        if (idx >= vertexCount)
-        {
-            return result;
-        }
     }
 
     data.posGroups = BuildPositionGroups(pVertices, vertexCount);
@@ -1842,59 +1922,9 @@ SubdStencilTable BuildSubdivisionStencilTable(const QrVertex *pVertices,
     }
 
     MeshLevelState state;
-    state.posStencils.resize(data.posNodeCount);
-    state.posPhongMask.assign(data.posNodeCount, 255u);
-    state.posNodeRepVert = data.posNodeRepVert;
-    for (uint32_t n = 0u; n < data.posNodeCount; ++n)
-    {
-        state.posStencils[n].push_back({ data.posNodeRepVert[n], 1.0f });
-    }
-    state.normStencils.resize(data.normNodeCount);
-    for (uint32_t n = 0u; n < data.normNodeCount; ++n)
-    {
-        state.normStencils[n].push_back({ data.normNodeRepVert[n], 1.0f });
-    }
-
-    std::vector<FaceCorner> triCorners(size_t(triCount) * 3u);
-    for (uint32_t t = 0u; t < triCount; ++t)
-    {
-        constexpr float kU[3] = { 0.0f, 1.0f, 0.0f };
-        constexpr float kV[3] = { 0.0f, 0.0f, 1.0f };
-        for (uint32_t c = 0u; c < 3u; ++c)
-        {
-            const uint32_t corner = t * 3u + c;
-            const uint32_t v = data.indices[corner];
-            triCorners[corner] = { data.vertToPosNode[v], data.cornerToNormNode[corner], v, { t, kU[c], kV[c] } };
-        }
-    }
-
-    std::vector<uint8_t> faceEdgeCrease;
-    if (config.scheme == QR_SUBDIVISION_SCHEME_CATMULL_CLARK)
-    {
-        BuildAutoQuadrangulatedFaces(data, triCorners, state.faces, faceEdgeCrease);
-        for (uint32_t it = 0u; it < level; ++it)
-        {
-            RunCatmullClarkIteration(state, faceEdgeCrease, data);
-        }
-    }
-    else
-    {
-        state.faces.reserve(triCount);
-        for (uint32_t t = 0u; t < triCount; ++t)
-        {
-            PolyFace pf;
-            pf.count = 3u;
-            pf.shell = data.triShells[t];
-            pf.corners = { triCorners[t * 3u + 0u], triCorners[t * 3u + 1u], triCorners[t * 3u + 2u], {} };
-            state.faces.push_back(pf);
-        }
-        faceEdgeCrease = BuildLevel0CreaseFlags(data, state.faces);
-        for (uint32_t it = 0u; it < level; ++it)
-        {
-            RunLoopIteration(state, faceEdgeCrease, pVertices);
-        }
-    }
-
+    std::vector<FaceCorner> triCorners;
+    InitLevel0StateAndCorners(data, state, triCorners);
+    RunSubdSchemeIterations(data, triCorners, config, level, state);
     FinalizeStencilTable(data, state, result);
     return result;
 }

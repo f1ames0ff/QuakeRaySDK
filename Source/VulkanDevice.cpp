@@ -3742,21 +3742,7 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
     const uint32_t frameIndex = currentFrameState.GetFrameIndex();
 
     UpdateFrameStatsAndResolution(*drawInfo, frameIndex);
-
-    {
-        float invView[16] = {};
-        Matrix::Inverse(invView, drawInfo->view);
-        std::lock_guard<std::mutex> lock(subdParamsMutex);
-        prevCameraPos[0] = invView[12];
-        prevCameraPos[1] = invView[13];
-        prevCameraPos[2] = invView[14];
-        hasPrevCameraPos = true;
-    }
-    if ((frameId & 127u) == 0u)
-    {
-        subdCache.Prune(frameId);
-    }
-
+    UpdateSubdCameraAndPrune(drawInfo->view);
     prepare.Finish();
     RunDrawFrameHotReload(frameIndex, cpuProfiler);
 
@@ -4710,6 +4696,90 @@ bool VulkanDevice::PrepareCpuSubdividedGeometry(const QrGeometryUploadInfo &info
     return true;
 }
 
+void VulkanDevice::UpdateSubdCameraAndPrune(const float view[16])
+{
+    float invView[16] = {};
+    Matrix::Inverse(invView, view);
+    {
+        std::lock_guard<std::mutex> lock(subdParamsMutex);
+        prevCameraPos[0] = invView[12];
+        prevCameraPos[1] = invView[13];
+        prevCameraPos[2] = invView[14];
+        hasPrevCameraPos = true;
+    }
+    if ((frameId & 127u) == 0u)
+    {
+        subdCache.Prune(frameId);
+    }
+}
+
+bool VulkanDevice::TryUploadDynamicSubdividedCpuFallback(const QrGeometryUploadInfo &info)
+{
+    QrGeometryUploadInfo cpuInfo = {};
+    std::vector<QrVertex> cpuVerts;
+    std::vector<uint32_t> cpuIndices;
+    if (!PrepareCpuSubdividedGeometry(info, cpuInfo, cpuVerts, cpuIndices))
+    {
+        return false;
+    }
+    const DynamicGeometryBounds cpuBounds = ComputeDynamicGeometryBounds(cpuInfo);
+    UploadDynamicGeometryPrepared(cpuInfo, cpuBounds, false);
+    return true;
+}
+
+std::shared_ptr<const SubdStencilTable> VulkanDevice::SelectDynamicSubdTable(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    const QrVertex *coarseQrPtr,
+    SubdBuildConfig &buildCfg)
+{
+    const auto collector = scene->GetASManager()->GetDynamicCollector(frameIndex);
+    const uint32_t usedVerts = collector != nullptr ? collector->GetCurrentVertexCount() : 0u;
+    const uint32_t usedIndices = collector != nullptr ? collector->GetCurrentIndexCount() : 0u;
+    for (uint32_t lvl = buildCfg.level; lvl >= 1u; --lvl)
+    {
+        buildCfg.level = lvl;
+        auto candidate = subdCache.GetOrBuildRaw(
+            coarseQrPtr, info.vertexCount, info.pIndices, info.indexCount, info.subdTopologyKey, buildCfg, frameId);
+        if (candidate == nullptr || candidate->isPassThrough)
+        {
+            return nullptr;
+        }
+        if (uint64_t(usedVerts) + candidate->subdVertexCount <= MAX_DYNAMIC_VERTEX_COUNT &&
+            uint64_t(usedIndices) + candidate->subdIndexCount <= MAX_INDEXED_PRIMITIVE_COUNT * 3u)
+        {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+static void SetSubdBakedNormalsFlag(QrGeometryUploadInfo &info, bool bakedNormalBasis) noexcept
+{
+    if (bakedNormalBasis)
+    {
+        info.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+    }
+    else
+    {
+        info.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
+    }
+}
+
+static void ClearSubdBakedNormalsIfSet(const QrGeometryUploadInfo *&uploadInfo,
+                                       QrGeometryUploadInfo &converted) noexcept
+{
+    if ((uploadInfo->flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT) != 0u)
+    {
+        if (uploadInfo != &converted)
+        {
+            converted = *uploadInfo;
+        }
+        converted.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
+        uploadInfo = &converted;
+    }
+}
+
 bool VulkanDevice::TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
                                               const DynamicGeometryBounds &dynBounds)
 {
@@ -4725,16 +4795,7 @@ bool VulkanDevice::TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
         (rhiAccelStructs != nullptr) ? rhiAccelStructs->GetSubdPass() : nullptr;
     if (subdPass == nullptr || !subdPass->IsCreated())
     {
-        QrGeometryUploadInfo cpuInfo = {};
-        std::vector<QrVertex> cpuVerts;
-        std::vector<uint32_t> cpuIndices;
-        if (!PrepareCpuSubdividedGeometry(info, cpuInfo, cpuVerts, cpuIndices))
-        {
-            return false;
-        }
-        const DynamicGeometryBounds cpuBounds = ComputeDynamicGeometryBounds(cpuInfo);
-        UploadDynamicGeometryPrepared(cpuInfo, cpuBounds, false);
-        return true;
+        return TryUploadDynamicSubdividedCpuFallback(info);
     }
 
     std::vector<QrVertex> coarseQrScratch;
@@ -4742,28 +4803,8 @@ bool VulkanDevice::TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
     PrepareSubdCoarseShVertices(info, coarseQrScratch, coarseSh);
     const QrVertex *coarseQrPtr = coarseQrScratch.empty() ? info.pVertices : coarseQrScratch.data();
 
-    std::shared_ptr<const SubdStencilTable> table;
     const uint32_t frameIndex = currentFrameState.GetFrameIndex();
-    const auto collector = scene->GetASManager()->GetDynamicCollector(frameIndex);
-    const uint32_t usedVerts = collector != nullptr ? collector->GetCurrentVertexCount() : 0u;
-    const uint32_t usedIndices = collector != nullptr ? collector->GetCurrentIndexCount() : 0u;
-
-    for (uint32_t lvl = buildCfg.level; lvl >= 1u; --lvl)
-    {
-        buildCfg.level = lvl;
-        auto candidate = subdCache.GetOrBuildRaw(
-            coarseQrPtr, info.vertexCount, info.pIndices, info.indexCount, info.subdTopologyKey, buildCfg, frameId);
-        if (candidate == nullptr || candidate->isPassThrough)
-        {
-            return false;
-        }
-        if (uint64_t(usedVerts) + candidate->subdVertexCount <= MAX_DYNAMIC_VERTEX_COUNT &&
-            uint64_t(usedIndices) + candidate->subdIndexCount <= MAX_INDEXED_PRIMITIVE_COUNT * 3u)
-        {
-            table = std::move(candidate);
-            break;
-        }
-    }
+    auto table = SelectDynamicSubdTable(frameIndex, info, coarseQrPtr, buildCfg);
     if (table == nullptr)
     {
         return false;
@@ -4775,19 +4816,11 @@ bool VulkanDevice::TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
     reserveInfo.pIndices = table->indices.data();
     reserveInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
                                    QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT);
-    if (evalOpts.bakedNormalBasis)
-    {
-        reserveInfo.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
-    }
-    else
-    {
-        reserveInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-    }
+    SetSubdBakedNormalsFlag(reserveInfo, evalOpts.bakedNormalBasis);
 
     const float pad = 0.35f * evalOpts.phongStrength * table->maxEdgeLength;
     const Scene::DynamicUploadBounds dynamicBounds =
         BuildSubdDynamicBounds(info, reserveInfo, dynBounds, pad);
-
     const std::array<MaterialTextures, 3> layerMaterials =
         scene->GetASManager()->ResolveLayerMaterials(reserveInfo.geomMaterial);
 
@@ -4812,12 +4845,8 @@ bool VulkanDevice::TryUploadDynamicSubdivided(const QrGeometryUploadInfo &info,
     scene->PopulateDynamicUploadGpuSubd(
         frameIndex, reserveInfo, layerMaterials, reservation, evalOpts.bakedNormalBasis);
     subdPass->AppendBatch(frameIndex, {
-        table,
-        std::move(coarseSh),
-        reservation.baseVertexIndex,
-        reservation.baseIndexIndex,
-        evalOpts.phongStrength,
-        evalOpts.bakedNormalBasis,
+        table, std::move(coarseSh), reservation.baseVertexIndex, reservation.baseIndexIndex,
+        evalOpts.phongStrength, evalOpts.bakedNormalBasis,
     });
     return true;
 }
@@ -5044,6 +5073,77 @@ void ValidateRasterizedUploadArgs(const QrRasterizedGeometryUploadInfo *pUploadI
 
 } // namespace
 
+struct VulkanDevice::InstancedMissScratch
+{
+    ASManager::InstancedGeometryReservation reservation = {};
+    QrGeometryUploadInfo missInfo = {};
+    QrGeometryUploadInfo subdMissInfo = {};
+    std::vector<QrVertex> subdMissVerts;
+    std::vector<uint32_t> subdMissIndices;
+    const QrGeometryUploadInfo *resolvedInfo = nullptr;
+    bool alreadyUploaded = false;
+};
+
+static QrGeometryUploadInfo PrepareInstancedHitInfo(const QrGeometryUploadInfo &uploadInfo,
+                                                    const SpatialFrame &frame,
+                                                    const QrSubdivisionParams &subdSnapshot,
+                                                    bool wantsSubd,
+                                                    uint64_t effectiveMeshKey)
+{
+    QrGeometryUploadInfo hitInfo = uploadInfo;
+    hitInfo.instancedMeshKey = effectiveMeshKey;
+    if (!frame.IsIdentity())
+    {
+        hitInfo.transform = SpatialTransform(frame, uploadInfo.transform);
+    }
+    if (!wantsSubd)
+    {
+        hitInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
+    }
+    else if (subdSnapshot.bakedNormalBasis != QR_FALSE)
+    {
+        hitInfo.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
+    }
+    return hitInfo;
+}
+
+bool VulkanDevice::TryReserveInstancedCacheMiss(uint32_t frameIndex,
+                                                const QrGeometryUploadInfo &uploadInfo,
+                                                uint64_t effectiveMeshKey,
+                                                bool wantsSubd,
+                                                InstancedMissScratch &scratch)
+{
+    using namespace std::string_literals;
+    scratch.missInfo = !spatialFrame.IsIdentity() ? spatialFrame.Geometry(uploadInfo) : uploadInfo;
+    scratch.missInfo.instancedMeshKey = effectiveMeshKey;
+    const bool didSubd = wantsSubd &&
+                         PrepareCpuSubdividedGeometry(scratch.missInfo, scratch.subdMissInfo,
+                                                      scratch.subdMissVerts, scratch.subdMissIndices);
+    if (!didSubd)
+    {
+        scratch.missInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
+    }
+    const QrGeometryUploadInfo &effectiveMiss = didSubd ? scratch.subdMissInfo : scratch.missInfo;
+
+    UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+    if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
+    {
+        if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
+        {
+            scratch.alreadyUploaded = true;
+            return true;
+        }
+        throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
+    }
+    LockSpatialFrame();
+    if (!scene->TryReserveInstancedUpload(frameIndex, effectiveMiss, true, scratch.reservation))
+    {
+        return false;
+    }
+    scratch.resolvedInfo = &effectiveMiss;
+    return true;
+}
+
 bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding)
 {
     using namespace std::string_literals;
@@ -5065,32 +5165,14 @@ bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &upload
     const bool wantsSubd = IsExplicitSubdRequested(uploadInfo, subdSnapshot);
     const uint64_t effectiveMeshKey =
         wantsSubd ? ComputeInstancedSubdMeshKey(uploadInfo, subdSnapshot) : uploadInfo.instancedMeshKey;
-    QrGeometryUploadInfo hitInfo = uploadInfo;
-    hitInfo.instancedMeshKey = effectiveMeshKey;
-    if (!spatialFrame.IsIdentity())
-    {
-        hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
-    }
-    if (!wantsSubd)
-    {
-        hitInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-    }
-    else if (subdSnapshot.bakedNormalBasis != QR_FALSE)
-    {
-        hitInfo.flags |= QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT;
-    }
+    const QrGeometryUploadInfo hitInfo =
+        PrepareInstancedHitInfo(uploadInfo, spatialFrame, subdSnapshot, wantsSubd, effectiveMeshKey);
 
-    ASManager::InstancedGeometryReservation reservation = {};
-    const QrGeometryUploadInfo *resolvedInfo = &hitInfo;
-    QrGeometryUploadInfo missInfo = {};
-    QrGeometryUploadInfo subdMissInfo = {};
-    std::vector<QrVertex> subdMissVerts;
-    std::vector<uint32_t> subdMissIndices;
+    InstancedMissScratch scratch;
+    scratch.resolvedInfo = &hitInfo;
     bool cacheHit = false;
-
     {
         UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
-
         if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
         {
             if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
@@ -5099,41 +5181,23 @@ bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &upload
             }
             throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
         }
-
         LockSpatialFrame();
-        cacheHit = scene->TryReserveInstancedUpload(frameIndex, hitInfo, false, reservation);
+        cacheHit = scene->TryReserveInstancedUpload(frameIndex, hitInfo, false, scratch.reservation);
     }
 
     if (!cacheHit)
     {
-        missInfo = !spatialFrame.IsIdentity() ? spatialFrame.Geometry(uploadInfo) : uploadInfo;
-        missInfo.instancedMeshKey = effectiveMeshKey;
-        const bool didSubd = wantsSubd &&
-                             PrepareCpuSubdividedGeometry(missInfo, subdMissInfo, subdMissVerts, subdMissIndices);
-        if (!didSubd)
-        {
-            missInfo.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-        }
-        const QrGeometryUploadInfo &effectiveMiss = didSubd ? subdMissInfo : missInfo;
-
-        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
-        if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
-        {
-            if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
-            {
-                return true;
-            }
-            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
-        }
-        LockSpatialFrame();
-        if (!scene->TryReserveInstancedUpload(frameIndex, effectiveMiss, true, reservation))
+        if (!TryReserveInstancedCacheMiss(frameIndex, uploadInfo, effectiveMeshKey, wantsSubd, scratch))
         {
             return false;
         }
-        resolvedInfo = &effectiveMiss;
+        if (scratch.alreadyUploaded)
+        {
+            return true;
+        }
     }
 
-    scene->PopulateInstancedUpload(frameIndex, *resolvedInfo, layerMaterials, reservation);
+    scene->PopulateInstancedUpload(frameIndex, *scratch.resolvedInfo, layerMaterials, scratch.reservation);
     return true;
 }
 
@@ -5217,6 +5281,20 @@ void ReverseGeometryWinding(const QrGeometryUploadInfo &src,
 
 } // namespace
 
+void VulkanDevice::UploadDynamicGeometryPath(const QrGeometryUploadInfo *uploadInfo,
+                                             QrGeometryUploadInfo &converted,
+                                             std::vector<QrVertex> &convertedVertices,
+                                             const DynamicGeometryBounds &dynBounds)
+{
+    if (TryUploadDynamicSubdivided(*uploadInfo, dynBounds))
+    {
+        return;
+    }
+    ClearSubdBakedNormalsIfSet(uploadInfo, converted);
+    const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
+    UploadDynamicGeometryPrepared(*uploadInfo, dynBounds, waterNormalsPreSmoothed);
+}
+
 void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 {
     statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
@@ -5274,21 +5352,7 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 
     if (isDynamic)
     {
-        if (TryUploadDynamicSubdivided(*uploadInfo, dynBounds))
-        {
-            return;
-        }
-        if ((uploadInfo->flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT) != 0u)
-        {
-            if (uploadInfo != &converted)
-            {
-                converted = *uploadInfo;
-            }
-            converted.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-            uploadInfo = &converted;
-        }
-        const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
-        UploadDynamicGeometryPrepared(*uploadInfo, dynBounds, waterNormalsPreSmoothed);
+        UploadDynamicGeometryPath(uploadInfo, converted, convertedVertices, dynBounds);
         return;
     }
 
@@ -5302,14 +5366,9 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         AccumulateGeometryBounds(subdStaticInfo, localInit, localMin, localMax);
         uploadInfo = &subdStaticInfo;
     }
-    else if ((uploadInfo->flags & QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT) != 0u)
+    else
     {
-        if (uploadInfo != &converted)
-        {
-            converted = *uploadInfo;
-        }
-        converted.flags &= ~uint32_t(QR_GEOMETRY_UPLOAD_SUBD_BAKED_NORMALS_BIT);
-        uploadInfo = &converted;
+        ClearSubdBakedNormalsIfSet(uploadInfo, converted);
     }
 
     const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
@@ -5468,6 +5527,63 @@ static const QrRasterizedGeometryUploadInfo *ApplyRasterizedSpatialConversion(
     return (spatialConversion || reversesWinding) ? &converted : pUploadInfo;
 }
 
+void VulkanDevice::TrySubdivideRasterizedUpload(const QrRasterizedGeometryUploadInfo *&pUploadInfo,
+                                                QrRasterizedGeometryUploadInfo &converted,
+                                                std::vector<QrVertex> &coarseScratch,
+                                                std::vector<QrVertex> &subdVerts,
+                                                std::shared_ptr<const SubdStencilTable> &outTable)
+{
+    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SUBDIVIDE) == 0u)
+    {
+        return;
+    }
+    const QrSubdivisionParams sp = GetSubdivisionParamsSnapshot();
+    if (sp.enabled == QR_FALSE || sp.maxLevel == 0u || pUploadInfo->vertexCount < 3u)
+    {
+        return;
+    }
+
+    const QrVertex *srcVerts = pUploadInfo->pVertices;
+    const uint32_t *srcIdx = static_cast<const uint32_t *>(pUploadInfo->pIndices);
+    bool hasNormals = false;
+    for (uint32_t v = 0u; v < pUploadInfo->vertexCount; ++v)
+    {
+        const float *n = srcVerts[v].normal;
+        if (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1e-8f)
+        {
+            hasNormals = true;
+            break;
+        }
+    }
+    if (!hasNormals)
+    {
+        GenerateCoarseSectorNormals(srcVerts, pUploadInfo->vertexCount, srcIdx,
+                                    pUploadInfo->indexCount, false, coarseScratch);
+        srcVerts = coarseScratch.data();
+    }
+
+    SubdBuildConfig cfg;
+    cfg.scheme = sp.scheme;
+    cfg.level = std::min(sp.maxLevel, 2u);
+    cfg.creaseAngleDeg = sp.creaseAngleDeg;
+    cfg.hasAuthoredNormals = hasNormals;
+    outTable = subdCache.GetOrBuildRaw(
+        srcVerts, pUploadInfo->vertexCount, srcIdx, pUploadInfo->indexCount, 0ull, cfg, frameId);
+    if (outTable == nullptr || outTable->isPassThrough)
+    {
+        return;
+    }
+
+    EvaluateSubdivisionCpu(srcVerts, pUploadInfo->vertexCount, *outTable,
+                           { sp.phongStrength, false }, subdVerts, nullptr);
+    converted = *pUploadInfo;
+    converted.pVertices = subdVerts.data();
+    converted.vertexCount = static_cast<uint32_t>(subdVerts.size());
+    converted.pIndices = outTable->indices.data();
+    converted.indexCount = outTable->subdIndexCount;
+    pUploadInfo = &converted;
+}
+
 void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                                 const float *pViewProjection, const QrViewport *pViewport)
 {
@@ -5550,49 +5666,7 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     thread_local std::vector<QrVertex> subdRasterCoarse;
     thread_local std::vector<QrVertex> subdRasterVerts;
     std::shared_ptr<const SubdStencilTable> subdRasterTable;
-    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SUBDIVIDE) != 0u)
-    {
-        const QrSubdivisionParams sp = GetSubdivisionParamsSnapshot();
-        if (sp.enabled != QR_FALSE && sp.maxLevel > 0u && pUploadInfo->vertexCount >= 3u)
-        {
-            const QrVertex *srcVerts = pUploadInfo->pVertices;
-            const uint32_t *srcIdx = static_cast<const uint32_t *>(pUploadInfo->pIndices);
-            bool hasNormals = false;
-            for (uint32_t v = 0u; v < pUploadInfo->vertexCount; ++v)
-            {
-                const float *n = srcVerts[v].normal;
-                if (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1e-8f)
-                {
-                    hasNormals = true;
-                    break;
-                }
-            }
-            if (!hasNormals)
-            {
-                GenerateCoarseSectorNormals(srcVerts, pUploadInfo->vertexCount, srcIdx,
-                                            pUploadInfo->indexCount, false, subdRasterCoarse);
-                srcVerts = subdRasterCoarse.data();
-            }
-            SubdBuildConfig cfg;
-            cfg.scheme = sp.scheme;
-            cfg.level = std::min(sp.maxLevel, 2u);
-            cfg.creaseAngleDeg = sp.creaseAngleDeg;
-            cfg.hasAuthoredNormals = hasNormals;
-            subdRasterTable = subdCache.GetOrBuildRaw(
-                srcVerts, pUploadInfo->vertexCount, srcIdx, pUploadInfo->indexCount, 0ull, cfg, frameId);
-            if (subdRasterTable != nullptr && !subdRasterTable->isPassThrough)
-            {
-                EvaluateSubdivisionCpu(srcVerts, pUploadInfo->vertexCount, *subdRasterTable,
-                                       { sp.phongStrength, false }, subdRasterVerts, nullptr);
-                converted = *pUploadInfo;
-                converted.pVertices = subdRasterVerts.data();
-                converted.vertexCount = static_cast<uint32_t>(subdRasterVerts.size());
-                converted.pIndices = subdRasterTable->indices.data();
-                converted.indexCount = subdRasterTable->subdIndexCount;
-                pUploadInfo = &converted;
-            }
-        }
-    }
+    TrySubdivideRasterizedUpload(pUploadInfo, converted, subdRasterCoarse, subdRasterVerts, subdRasterTable);
 
     UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
     if (!currentFrameState.WasFrameStarted())

@@ -127,7 +127,17 @@ private:
                           uint64_t requiredBytes,
                           uint32_t stride,
                           const char *name);
+    bool EnsureArenaBuffers(nvrhi::ICommandList *pCommandList,
+                            uint64_t wBytes,
+                            uint64_t oBytes,
+                            uint64_t iBytes);
+    void WritePendingTableUpload(nvrhi::ICommandList *pCommandList,
+                                 const PendingTableUpload &up);
     void FlushPendingTableUploads(nvrhi::ICommandList *pCommandList);
+    bool UploadSlotBuffersAndCopyIndices(nvrhi::ICommandList *pCommandList,
+                                         SlotStaging &slot,
+                                         nvrhi::IBuffer *pDstIndices);
+    bool EnsureSlotBindingSet(SlotStaging &slot, nvrhi::IBuffer *pDstVertices);
 
     nvrhi::IDevice          *device       = nullptr;
     RhiFrameContext         *frameContext = nullptr;
